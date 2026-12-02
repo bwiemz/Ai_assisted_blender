@@ -14,6 +14,7 @@
 
 #include <Python.h>
 
+#include "BLI_compiler_attrs.hh"
 #include "BLI_math_matrix_types.hh"
 #include "BLI_span.hh"
 
@@ -83,7 +84,11 @@ template<typename T> PyObject *bytes_from(Span<T> data)
                                    Py_ssize_t(data.size_in_bytes()));
 }
 
-/** Set a `ValueError` and return nullptr (for `return error(...)` one-liners). */
-PyObject *value_error(const char *format, ...);
+/**
+ * Set a `ValueError` and return nullptr (for `return error(...)` one-liners). The message is
+ * formatted by C `printf` rules (so `%g` works; Python's `%R` and the like do not), checked by
+ * the compiler.
+ */
+PyObject *value_error(const char *format, ...) ATTR_PRINTF_FORMAT(1, 2);
 
 }  // namespace blender::agent

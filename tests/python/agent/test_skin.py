@@ -12,10 +12,11 @@ import unittest
 from collections.abc import Sequence
 from typing import override
 
+import _agent
 import bmesh
 import bpy
 import numpy as np
-from agent import rig, sculpt, skin
+from agent import _posing, rig, sculpt, skin
 from mathutils import Matrix, Vector
 from test_rig_builder import humanoid, truth
 
@@ -244,6 +245,57 @@ class BindTest(unittest.TestCase):
         result = skin.bind(body, arm, twist_share=False)
         self.assertEqual(result["bones"], ["limb", "twist_01"])
         self.assertEqual(result["twist_bones"], [])
+        # Both bones pass through the middle of the limb: shared there, not handed over.
+        w, z = weights(body, ["limb", "twist_01"]), z_of(body)
+        middle = np.abs(z - 0.6) < 0.02
+        self.assertGreater(float(w[middle, 0].min()), 0.3)
+        self.assertGreater(float(w[middle, 1].min()), 0.3)
+        np.testing.assert_allclose(w[z < 0.01, 0], 1.0, atol=0.02)
+
+    def test_listed_bone_outside_the_body_is_bound(self) -> None:
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 33, True)])
+        arm = armature("Rig", [*TWO_BONES, ("prop", None, (0.6, 0.0, 0.0), (0.6, 0.0, 2.0))])
+        default = skin.bind(body, arm)
+        self.assertEqual(default["outside_bones"], ["prop"])
+        self.assertNotIn("prop", body.vertex_groups)
+        listed = skin.bind(body, arm, bones=["lower", "upper", "prop"])
+        self.assertEqual(listed["outside_bones"], ["prop"])
+        self.assertGreater(float(weights(body, ["prop"]).max()), 0.05)  # From its nearest voxels.
+
+    def test_weights_hold_at_any_scale_and_falloff(self) -> None:
+        for size in (0.01, 1.0, 500.0):
+            with self.subTest(size=size):
+                bm = bmesh.new()
+                tube(bm, 0.2 * size, 0.0, 2.0 * size, 33)
+                mesh = bpy.data.meshes.new("Tube")
+                bm.to_mesh(mesh)
+                bm.free()
+                bones = np.array([0.0, 0.0, 0.0, 0.0, 0.0, size, 0.0, 0.0, size, 0.0, 0.0, 2.0 * size],
+                                 dtype=np.float32)
+                raw, _unreached, _outside = _agent.voxel_bind(mesh, bones, falloff=40.0)
+                w = np.frombuffer(raw, dtype=np.float32).reshape(-1, 2)
+                self.assertTrue(np.all(np.isfinite(w)))
+                np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=1e-4)
+
+    def test_native_arguments(self) -> None:
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 9, True)])
+        assert isinstance(body.data, bpy.types.Mesh)
+        bones = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+        for falloff in (0.0, 64.0):
+            with self.subTest(falloff=falloff), self.assertRaisesRegex(ValueError, "falloff"):
+                _agent.voxel_bind(body.data, bones, falloff=falloff)
+        with self.assertRaisesRegex(ValueError, "max_influences"):
+            _agent.voxel_bind(body.data, bones, max_influences=0)
+        with self.assertRaisesRegex(ValueError, "smooth_iterations"):
+            _agent.voxel_bind(body.data, bones, smooth_iterations=-1)
+        with self.assertRaisesRegex(ValueError, "resolution"):
+            _agent.voxel_bind(body.data, bones, resolution=2000)
+        with self.assertRaisesRegex(ValueError, "6 floats"):
+            _agent.voxel_bind(body.data, np.zeros(7, dtype=np.float32))
+        with self.assertRaisesRegex(ValueError, "finite"):
+            _agent.voxel_bind(body.data, np.array([0.0, 0.0, 0.0, 0.0, 0.0, np.nan], dtype=np.float32))
+        with self.assertRaises((TypeError, ValueError)):
+            _agent.voxel_bind(body.data, np.zeros(6, dtype=np.float64))
 
     def test_separate_shell_falls_back_to_straight_distances(self) -> None:
         # An open sleeve around the tube, not touching it: no path through the volume.
@@ -304,6 +356,64 @@ class BindTest(unittest.TestCase):
         bpy.ops.object.mode_set(mode='OBJECT')
         self.assertEqual(len(body.vertex_groups), 0)
         self.assertEqual(len(body.modifiers), 0)
+
+
+class PosingTest(unittest.TestCase):
+    """``agent._posing.posing``: forward kinematics with the control layer cut, and state put back."""
+    body: bpy.types.Object
+    arm: bpy.types.Object
+    constraints: dict[str, bpy.types.Constraint]
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.body = mesh_object("Tube", [(0.2, 0.0, 2.0, 17, True)])
+        self.arm = armature("Rig", [*TWO_BONES, ("twist", "lower", (0.0, 0.0, 0.5), (0.0, 0.0, 0.7)),
+                                    ("ctrl", None, (1.0, 0.0, 0.0), (1.0, 0.0, 0.5))])
+        data = self.arm.data
+        assert isinstance(data, bpy.types.Armature)
+        data.bones["ctrl"].use_deform = False
+        skin.bind(self.body, self.arm)
+        target = bpy.data.objects.new("Target", None)
+        bpy.context.collection.objects.link(target)
+        bones = pose_bones(self.arm)
+        ik = bones["upper"].constraints.new('IK')
+        assert isinstance(ik, bpy.types.KinematicConstraint)
+        ik.target = target  # Another object: muted for being IK.
+        follow = bones["lower"].constraints.new('COPY_ROTATION')
+        assert isinstance(follow, bpy.types.CopyRotationConstraint)
+        follow.target, follow.subtarget = self.arm, "ctrl"  # Follows a control: muted.
+        twist = bones["twist"].constraints.new('COPY_ROTATION')
+        assert isinstance(twist, bpy.types.CopyRotationConstraint)
+        twist.target, twist.subtarget = self.arm, "upper"  # Follows a deform bone: kept.
+        self.constraints = {"ik": ik, "follow": follow, "twist": twist}
+        hidden = self.body.modifiers.new("Hidden", 'SUBSURF')
+        assert hidden is not None
+        hidden.show_viewport = False
+        self.body.modifiers.new("Shown", 'SMOOTH')
+
+    def assert_restored(self) -> None:
+        self.assertFalse(any(c.mute for c in self.constraints.values()))
+        self.assertFalse(self.body.modifiers["Hidden"].show_viewport)
+        self.assertTrue(self.body.modifiers["Shown"].show_viewport)
+        self.assertTrue(all(pb.matrix_basis == Matrix.Identity(4) for pb in pose_bones(self.arm)))
+
+    def test_control_layer_cut(self) -> None:
+        with _posing.posing(self.arm, self.body) as apply:
+            apply({"upper": Matrix.Rotation(0.5, 3, 'X')})
+            self.assertTrue(self.constraints["ik"].mute)
+            self.assertTrue(self.constraints["follow"].mute)
+            self.assertFalse(self.constraints["twist"].mute)
+            self.assertFalse(self.body.modifiers["Shown"].show_viewport)
+            apply({"twist": Matrix.Rotation(0.5, 3, 'Y')})
+            self.assertTrue(self.constraints["twist"].mute)  # A posed bone's own constraints are off.
+        self.assert_restored()
+
+    def test_restored_after_an_error(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "midway"), _posing.posing(self.arm, self.body) as apply:
+            apply({"upper": Matrix.Rotation(0.5, 3, 'X')})
+            raise RuntimeError("midway")
+        self.assert_restored()
 
 
 class CheckWeightsTest(unittest.TestCase):

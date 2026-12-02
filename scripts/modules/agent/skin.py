@@ -12,8 +12,7 @@ range-of-motion deformation checks (``check_deformation`` with ``ROM_HUMANOID``)
 from __future__ import annotations
 
 import math
-from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import _agent
@@ -21,6 +20,8 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from mathutils import Euler, Matrix
+
+from ._posing import evaluated_positions, posing
 
 __all__ = (
     "ROM_HUMANOID",
@@ -333,78 +334,8 @@ ROM_HUMANOID: dict[str, dict[str, tuple[float, float, float]]] = {
 }
 
 
-@contextmanager
-def _posing(armature_obj: bpy.types.Object, mesh_obj: bpy.types.Object) -> Generator[dict[tuple[str, str], bool]]:
-    """Evaluate only the armature's deformation of the mesh, in Pose Position; afterwards put back
-    the pose, constraint mutes, the mesh's modifiers and the pose position. Yields the constraint
-    mutes as they were, by (bone, constraint)."""
-    pose = armature_obj.pose
-    assert pose is not None
-    # The channels themselves: a matrix written back is decomposed again, not bit for bit.
-    saved = {pb.name: (pb.location.copy(), pb.rotation_quaternion.copy(), pb.rotation_euler.copy(),
-                       pb.scale.copy()) for pb in pose.bones}
-    axis_angles = np.zeros(len(pose.bones) * 4, dtype=np.float32)
-    pose.bones.foreach_get("rotation_axis_angle", axis_angles)
-    mutes = {(pb.name, c.name): c.mute for pb in pose.bones for c in pb.constraints}
-    shown = {m.name: m.show_viewport for m in mesh_obj.modifiers}
-    position = _armature(armature_obj).pose_position
-    try:
-        # Only the armature deforms: later modifiers could change the vertex count.
-        for m in mesh_obj.modifiers:
-            if not (isinstance(m, bpy.types.ArmatureModifier) and m.object == armature_obj):
-                m.show_viewport = False
-        _armature(armature_obj).pose_position = 'POSE'
-        yield mutes
-    finally:
-        for pb in pose.bones:
-            pb.location, pb.rotation_quaternion, pb.rotation_euler, pb.scale = saved[pb.name]
-            for c in pb.constraints:
-                c.mute = mutes[(pb.name, c.name)]
-        pose.bones.foreach_set("rotation_axis_angle", axis_angles)
-        for m in mesh_obj.modifiers:
-            m.show_viewport = shown[m.name]
-        _armature(armature_obj).pose_position = position
-        bpy.context.view_layer.update()
-
-
-def _follows_control(constraint: bpy.types.Constraint, armature_obj: bpy.types.Object, deform: set[str]) -> bool:
-    """Whether a constraint makes its bone follow one of the armature's non-deform bones (an IK
-    target, a control), rather than another deform bone (as twist bones follow a limb)."""
-    subtarget = getattr(constraint, "subtarget", "")
-    return getattr(constraint, "target", None) == armature_obj and bool(subtarget) and subtarget not in deform
-
-
-def _apply_pose(armature_obj: bpy.types.Object, rotations: Mapping[str, tuple[float, float, float]],
-                mutes: Mapping[tuple[str, str], bool]) -> None:
-    pose = armature_obj.pose
-    assert pose is not None
-    deform = {b.name for b in _armature(armature_obj).bones if b.use_deform}
-    for pb in pose.bones:
-        posed = pb.name in rotations
-        for c in pb.constraints:
-            # Posing is forward kinematics: IK, constraints following controls and a posed
-            # bone's own constraints would override the rotations.
-            off = posed or c.type == 'IK' or _follows_control(c, armature_obj, deform)
-            c.mute = True if off else mutes[(pb.name, c.name)]
-        if posed:
-            x, y, z = (math.radians(a) for a in rotations[pb.name])
-            # Through the matrix, so whatever the bone's rotation mode.
-            pb.matrix_basis = Euler((x, y, z), 'XYZ').to_matrix().to_4x4()
-        else:
-            pb.matrix_basis = Matrix.Identity(4)
-
-
-def _evaluated_positions(mesh_obj: bpy.types.Object) -> Array:
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    evaluated = mesh_obj.evaluated_get(depsgraph)
-    mesh = evaluated.to_mesh()
-    try:
-        if mesh is None:
-            raise ValueError(f"{mesh_obj.name!r} has no evaluated mesh")
-        co = _positions(mesh)
-    finally:
-        evaluated.to_mesh_clear()
-    return co
+def _rotations(pose: Mapping[str, tuple[float, float, float]]) -> dict[str, Matrix]:
+    return {b: Euler(tuple(math.radians(a) for a in xyz), 'XYZ').to_matrix() for b, xyz in pose.items()}
 
 
 def _self_intersections(mesh: bpy.types.Mesh, co: Array) -> int:
@@ -461,10 +392,6 @@ def check_deformation(
             raise ValueError(f"pose {pose_name!r}: {armature_obj.name!r} has no bones {', '.join(unknown)}")
     if not any(isinstance(m, bpy.types.ArmatureModifier) and m.object == armature_obj for m in mesh_obj.modifiers):
         raise ValueError(f"{mesh_obj.name!r} has no Armature modifier using {armature_obj.name!r}")
-    if armature_obj.pose is None:
-        bpy.context.view_layer.update()  # A new armature object has its pose once evaluated.
-        if armature_obj.pose is None:
-            raise ValueError(f"{armature_obj.name!r} has no pose (is it in the view layer?)")
 
     edges = _edges(mesh)
     mesh.calc_loop_triangles()
@@ -484,20 +411,16 @@ def check_deformation(
 
     worst = np.zeros(len(mesh.vertices))
     results: dict[str, dict[str, Any]] = {}
-    with _posing(armature_obj, mesh_obj) as mutes:
-        _apply_pose(armature_obj, {}, mutes)
-        bpy.context.view_layer.update()
-        rest = _evaluated_positions(mesh_obj)
-        if len(rest) != len(mesh.vertices):
-            raise ValueError(f"{mesh_obj.name!r}'s modifiers change its vertex count")
+    with posing(armature_obj, mesh_obj) as apply:
+        apply({})
+        rest = evaluated_positions(mesh_obj)
         rest_lengths = edge_lengths(rest)
         rest_areas = face_areas(rest)
         rest_pairs = _self_intersections(mesh, rest)
         usable = rest_lengths > 1e-9
         for pose_name, rotations in poses.items():
-            _apply_pose(armature_obj, rotations, mutes)
-            bpy.context.view_layer.update()
-            co = _evaluated_positions(mesh_obj)
+            apply(_rotations(rotations))
+            co = evaluated_positions(mesh_obj)
             ratio = np.ones(len(edges))
             ratio[usable] = edge_lengths(co)[usable] / rest_lengths[usable]
             error_edge = np.maximum(np.log(np.maximum(ratio, 1e-12)) / math.log(stretch_limit),

@@ -319,7 +319,8 @@ PyDoc_STRVAR(
     "\n"
     "   Skin weights by geodesic voxel binding: distances to each bone measured through the\n"
     "   mesh's voxelized volume (surface and inside), so no bone reaches a vertex across empty\n"
-    "   space. Weights are ``1 / (d + h/2) ** falloff`` (h: the voxel size), cut to the\n"
+    "   space. Weights are proportional to ``1 / (d + h/2) ** falloff`` (h: the voxel size), cut "
+    "to the\n"
     "   ``max_influences`` largest per vertex and normalized, then smoothed over the mesh's "
     "edges\n"
     "   (each pass blends a vertex half way to its neighbours' mean, weighted by inverse edge\n"
@@ -542,9 +543,16 @@ static PyObject *py_voxel_bind(PyObject * /*self*/, PyObject *args, PyObject *kw
           d[b] = skipped(b) ? INF : dist_to_segment(positions[v], bone_head(b), bone_tail(b));
         }
       }
+      /* Relative to the nearest bone, so the values stay in (0, 1] whatever the mesh's scale:
+       * absolute ``(d + epsilon) ** -falloff`` overflows (small meshes, high falloff) or
+       * underflows to an all-zero row (large ones). */
+      float nearest = INF;
+      for (const int b : IndexRange(bones_num)) {
+        nearest = std::min(nearest, d[b]);
+      }
       MutableSpan<float> row = weights.as_mutable_span().slice(int64_t(v) * bones_num, bones_num);
       for (const int b : IndexRange(bones_num)) {
-        row[b] = d[b] == INF ? 0.0f : std::pow(d[b] + epsilon, -falloff);
+        row[b] = d[b] == INF ? 0.0f : std::pow((nearest + epsilon) / (d[b] + epsilon), falloff);
       }
       keep_largest(row, keep, order);
     }

@@ -7,6 +7,7 @@
  */
 
 #include <cstdarg>
+#include <cstdio>
 #include <cstring>
 
 #include "BLI_endian_defines.hh"
@@ -186,10 +187,13 @@ int64_t PyBuf::size() const
 
 PyObject *value_error(const char *format, ...)
 {
+  /* PyErr_FormatV knows only a subset of printf (no %g or %f), so format in C. */
+  char message[1024];
   va_list args;
   va_start(args, format);
-  PyErr_FormatV(PyExc_ValueError, format, args);
+  std::vsnprintf(message, sizeof(message), format, args);
   va_end(args);
+  PyErr_SetString(PyExc_ValueError, message);
   return nullptr;
 }
 
