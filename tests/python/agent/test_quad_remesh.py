@@ -255,6 +255,36 @@ class QuadRemeshTest(unittest.TestCase):
         radii = np.linalg.norm(positions(mesh_of(cube)), axis=1)
         self.assertLess(float(np.abs(radii - 1.05).max()), 0.01)
 
+    def test_project_to_surface_moves_shape_keys_with_the_basis(self) -> None:
+        source = add_icosphere()
+        bpy.ops.mesh.primitive_cube_add(size=1.0)
+        cube = bpy.context.active_object
+        assert cube is not None
+        _ = cube.shape_key_add(name="Basis")
+        up = cube.shape_key_add(name="Up")
+        up.value = 0.0  # Shown: the Basis alone.
+        lift = np.zeros(len(up.data) * 3)
+        up.data.foreach_get("co", lift)
+        up.data.foreach_set("co", (lift.reshape(-1, 3) + (0.0, 0.0, 0.2)).reshape(-1))
+        agent.retopo.project_to_surface(cube, source, offset=0.05)
+
+        # What Blender shows (evaluated from the key blocks), not only mesh.vertices.
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        shown = cube.evaluated_get(depsgraph).to_mesh()
+        assert shown is not None
+        try:
+            radii = np.linalg.norm(positions(shown), axis=1)
+        finally:
+            cube.evaluated_get(depsgraph).to_mesh_clear()
+        self.assertLess(float(np.abs(radii - 1.05).max()), 0.01)
+        keys = mesh_of(cube).shape_keys
+        assert keys is not None
+        basis, moved = (np.zeros(len(up.data) * 3) for _ in range(2))
+        keys.key_blocks["Basis"].data.foreach_get("co", basis)
+        keys.key_blocks["Up"].data.foreach_get("co", moved)
+        np.testing.assert_allclose(moved.reshape(-1, 3) - basis.reshape(-1, 3),
+                                   np.tile((0.0, 0.0, 0.2), (len(up.data), 1)), atol=1e-6)
+
     def test_native_returns_an_unused_mesh(self) -> None:
         source = add_icosphere()
         result = _agent.quad_remesh(mesh_of(source), 600)

@@ -397,7 +397,8 @@ def _transfer_materials(mesh: bpy.types.Mesh, source: bpy.types.Object) -> None:
 def _project_mesh(mesh: bpy.types.Mesh, target: bpy.types.Object, to_target: Matrix,
                             offset: float = 0.0) -> None:
     """
-    Move ``mesh``'s vertices to the nearest points of ``target``'s evaluated surface.
+    Move ``mesh``'s vertices to the nearest points of ``target``'s evaluated surface. With shape
+    keys, the reference key is projected and every key moves with it, keeping its shape.
 
     :param to_target: Maps ``mesh`` coordinates into ``target``'s object space.
     :param offset: Distance along the surface normal, in ``target``'s object space.
@@ -405,13 +406,27 @@ def _project_mesh(mesh: bpy.types.Mesh, target: bpy.types.Object, to_target: Mat
     depsgraph = bpy.context.evaluated_depsgraph_get()
     tree = bvhtree.BVHTree.FromObject(target, depsgraph)
     from_target = to_target.inverted()
-    co = positions(mesh)
+    keys = mesh.shape_keys
+    if keys is not None:
+        # In Object mode the shape comes from the key blocks: mesh.vertices alone is not shown.
+        rest = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
+        keys.reference_key.data.foreach_get("co", rest)
+        co = rest.reshape(-1, 3)
+    else:
+        co = positions(mesh)
+    before = co.copy()
     for i, p in enumerate(co.tolist()):
         location, normal, _index, _distance = tree.find_nearest(to_target @ Vector(p))
         if location is None or normal is None:
             continue
         co[i] = xyz(from_target @ (location + normal * offset))
     mesh.vertices.foreach_set("co", co.reshape(-1))
+    if keys is not None:
+        delta = co - before
+        for block in keys.key_blocks:
+            shape = np.zeros(len(block.data) * 3, dtype=np.float64)
+            block.data.foreach_get("co", shape)
+            block.data.foreach_set("co", (shape.reshape(-1, 3) + delta).reshape(-1))
     mesh.update()
 
 
@@ -419,7 +434,9 @@ def project_to_surface(obj: bpy.types.Object, target: bpy.types.Object, *, offse
     """
     Move a mesh object's vertices onto the nearest points of another object's surface.
 
-    Works in world space, so the two objects may be placed and scaled differently.
+    Works in world space, so the two objects may be placed and scaled differently. On a mesh
+    with shape keys, the reference (Basis) shape is projected and every key moves by the same
+    amount per vertex, so each keeps its shape relative to the Basis.
 
     :param target: Any object with a surface (mesh, or curve/text with geometry); its evaluated
         shape is used.
