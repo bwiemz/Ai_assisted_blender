@@ -277,7 +277,7 @@ void QFLOW_quadriflow_remesh(QuadriflowRemeshData *qrd,
   if (field.flag_preserve_boundary || use_guides) {
     Hierarchy &mRes = field.hierarchy;
     mRes.clearConstraints();
-    for (uint32_t i = 0; i < 3 * mRes.mF.cols(); ++i) {
+    for (uint32_t i = 0; field.flag_preserve_boundary && i < 3 * mRes.mF.cols(); ++i) {
       if (mRes.mE2E[i] == -1) {
         uint32_t i0 = mRes.mF(i % 3, i / 3);
         uint32_t i1 = mRes.mF((i + 1) % 3, i / 3);

@@ -10,10 +10,12 @@
 
 import math
 import unittest
+import warnings
 from typing import override
 
 import _agent
 import agent
+import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
@@ -103,9 +105,79 @@ class QuadRemeshTest(unittest.TestCase):
 
     def test_equator_guide_becomes_an_edge_loop(self) -> None:
         source = add_icosphere()
-        result = agent.retopo.quad_remesh(source, 1500, guides=[equator()])
+        unguided = length_along_equator(mesh_of(agent.retopo.quad_remesh(source, 1500)))
+        self.assertLess(unguided, 0.5 * 2 * math.pi)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # every guide edge must be used
+            result = agent.retopo.quad_remesh(source, 1500, guides=[equator()])
         along = length_along_equator(mesh_of(result))
         self.assertGreaterEqual(along, 0.8 * 2 * math.pi, f"only {along:.3f} along the guide")
+
+    def test_guides_in_world_space_on_a_transformed_object(self) -> None:
+        source = add_icosphere()
+        source.location = (1.0, 2.0, 3.0)
+        source.rotation_euler = (0.0, 0.0, math.radians(30.0))
+        source.scale = (2.0, 2.0, 2.0)
+        bpy.context.view_layer.update()
+        world_loop = [Vector((1.0, 2.0, 3.0)) + 2.0 * p for p in equator()]
+        result = agent.retopo.quad_remesh(source, 1500, guides=[world_loop])
+        self.assertEqual(result.matrix_world, source.matrix_world)
+        along = length_along_equator(mesh_of(result))  # object space: the unit equator
+        self.assertGreaterEqual(along, 0.8 * 2 * math.pi, f"only {along:.3f} along the guide")
+
+    def test_rerun_replaces_the_previous_result(self) -> None:
+        source = add_icosphere()
+        first = agent.retopo.quad_remesh(source, 800)
+        old_mesh_name = mesh_of(first).name
+        second = agent.retopo.quad_remesh(source, 1200)
+        self.assertEqual(first, second)
+        self.assertEqual([o.name for o in bpy.data.objects if o.name.startswith(source.name + "_retopo")],
+                         [f"{source.name}_retopo"])
+        self.assertEqual(mesh_of(second).name, old_mesh_name)
+        self.assertEqual(len([m for m in bpy.data.meshes if m.name.startswith(old_mesh_name)]), 1)
+
+    def test_decimates_large_sources_first(self) -> None:
+        source = add_icosphere()
+        result = agent.retopo.quad_remesh(source, 600, decimate_to=1000)
+        self.assertGreaterEqual(float(np.mean(face_sizes(mesh_of(result)) == 4)), 0.95)
+        radii = np.linalg.norm(positions(mesh_of(result)), axis=1)
+        self.assertLess(float(np.abs(radii - 1.0).max()), 0.01)  # projected onto the full surface
+
+    def test_materials_follow_the_source_faces(self) -> None:
+        source = add_icosphere()
+        mesh = mesh_of(source)
+        mesh.materials.append(bpy.data.materials.new("Bottom"))
+        mesh.materials.append(bpy.data.materials.new("Top"))
+        centers = face_centers(mesh)
+        mesh.polygons.foreach_set("material_index", (centers[:, 2] > 0.0).astype(np.int32))
+        result = mesh_of(agent.retopo.quad_remesh(source, 1500))
+        self.assertEqual([m.name for m in result.materials if m is not None], ["Bottom", "Top"])
+        indices = np.zeros(len(result.polygons), dtype=np.int32)
+        result.polygons.foreach_get("material_index", indices)
+        z = face_centers(result)[:, 2]
+        self.assertTrue(bool(np.all(indices[z > 0.1] == 1)))
+        self.assertTrue(bool(np.all(indices[z < -0.1] == 0)))
+
+    def test_open_mesh_without_boundary_preservation(self) -> None:
+        source = add_icosphere()
+        mesh = mesh_of(source)
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.calc_center_median().z < -0.5], context='FACES')
+        bm.to_mesh(mesh)
+        bm.free()
+        result = agent.retopo.quad_remesh(source, 1000, guides=[equator()], preserve_boundary=False)
+        self.assertGreaterEqual(float(np.mean(face_sizes(mesh_of(result)) == 4)), 0.95)
+
+    def test_non_manifold_source_is_refused(self) -> None:
+        mesh = bpy.data.meshes.new("Fin")
+        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1)], [],
+                         [(0, 1, 2), (1, 0, 3), (0, 1, 4)])
+        obj = bpy.data.objects.new("Fin", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        with self.assertRaises(ValueError) as caught:
+            _ = agent.retopo.quad_remesh(obj, 500)
+        self.assertIn("non-manifold", str(caught.exception))
 
     def test_guide_off_the_existing_edges(self) -> None:
         # Tilted 25 degrees, the circle crosses the icosphere's edges instead of following them.

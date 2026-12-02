@@ -33,8 +33,8 @@ __all__ = (
 Guide = bpy.types.Object | Sequence[Vector] | Sequence[Sequence[float]]
 
 #: Edges shorter than this fraction of the bounding box diagonal are merged before remeshing
-#: (the native call refuses them).
-_MERGE_FRACTION = 2e-5
+#: (the native call refuses edges up to 5e-5 of it).
+_MERGE_FRACTION = 6e-5
 _TEMP_NAME = "__agent_retopo_work"
 #: With density weights, a result further than this from the target is remeshed once more.
 _COUNT_TOLERANCE = 0.25
@@ -271,6 +271,7 @@ def _result_object(source: bpy.types.Object, mesh: bpy.types.Mesh) -> bpy.types.
         existing.data = mesh
         if old.users == 0:
             bpy.data.meshes.remove(old)
+            mesh.name = name  # The old mesh held the name while both existed.
         result = existing
     else:
         result = bpy.data.objects.new(name, mesh)
@@ -371,35 +372,71 @@ def quad_remesh(
         remeshed = run(wanted)
         got = len(remeshed["mesh"].polygons)
         if density is not None and abs(got / wanted - 1.0) > _COUNT_TOLERANCE:
-            # Density weights can pull the count away from the target; one corrected run.
-            bpy.data.meshes.remove(remeshed["mesh"])
-            remeshed = run(max(1, round(wanted * wanted / max(got, 1))))
+            # Density weights can pull the count away from the target; one corrected run,
+            # keeping the first result if QuadriFlow fails on the new target.
+            try:
+                corrected = run(max(1, round(wanted * wanted / max(got, 1))))
+            except RuntimeError:
+                corrected = None
+            if corrected is not None:
+                bpy.data.meshes.remove(remeshed["mesh"])
+                remeshed = corrected
     finally:
         bpy.data.meshes.remove(work)
 
     mesh: bpy.types.Mesh = remeshed["mesh"]
+    try:
+        mesh.name = f"{obj.name}_retopo"
+        _project_mesh(mesh, obj, Matrix.Identity(4))
+        if symmetry_x:
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(mesh)
+                _snap_seam_and_mirror(bm)
+                bm.to_mesh(mesh)
+            finally:
+                bm.free()
+        _transfer_materials(mesh, obj)
+        result = _result_object(obj, mesh)
+    except BaseException:
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+        raise
     if guide_edges is not None and len(guide_edges) > 0:
         requested = len(guide_edges) // 2
         applied: int = remeshed["guide_edges_applied"]
         if applied < requested:
             warnings.warn(f"{requested - applied} of {requested} guide edges were not used",
                           stacklevel=2)
+    return result
 
-    mesh.name = f"{obj.name}_retopo"
-    _project_mesh(mesh, obj, Matrix.Identity(4))
-    if symmetry_x:
-        bm = bmesh.new()
-        try:
-            bm.from_mesh(mesh)
-            _snap_seam_and_mirror(bm)
-            bm.to_mesh(mesh)
-        finally:
-            bm.free()
-    source_mesh = _mesh_object(obj, "the source")
+
+def _transfer_materials(mesh: bpy.types.Mesh, source: bpy.types.Object) -> None:
+    """Give ``mesh`` (in ``source``'s object space) the source's materials, each face the
+    material of the nearest source face."""
+    source_mesh = _mesh_object(source, "the source")
     for material in source_mesh.materials:
         mesh.materials.append(material)
-    mesh.update()
-    return _result_object(obj, mesh)
+    if len(source_mesh.materials) < 2:
+        return
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    evaluated = source.evaluated_get(depsgraph)
+    evaluated_mesh = evaluated.to_mesh()
+    assert evaluated_mesh is not None
+    try:
+        indices = np.zeros(len(evaluated_mesh.polygons), dtype=np.int32)
+        evaluated_mesh.polygons.foreach_get("material_index", indices)
+        tree = bvhtree.BVHTree.FromObject(source, depsgraph)
+        centers = np.zeros(len(mesh.polygons) * 3, dtype=np.float64)
+        mesh.polygons.foreach_get("center", centers)
+        result = np.zeros(len(mesh.polygons), dtype=np.int32)
+        for i, center in enumerate(centers.reshape(-1, 3).tolist()):
+            _location, _normal, index, _distance = tree.find_nearest(center)
+            if index is not None and 0 <= index < len(indices):
+                result[i] = indices[index]
+        mesh.polygons.foreach_set("material_index", result)
+    finally:
+        evaluated.to_mesh_clear()
 
 
 def _project_mesh(mesh: bpy.types.Mesh, target: bpy.types.Object, to_target: Matrix,
