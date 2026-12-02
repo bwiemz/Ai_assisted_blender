@@ -316,11 +316,8 @@ static float3 snap_to_surface(const bke::BVHTreeFromMesh &bvh, const float3 &co)
   BVHTreeNearest nearest;
   nearest.index = -1;
   nearest.dist_sq = std::numeric_limits<float>::max();
-  BLI_bvhtree_find_nearest(bvh.tree,
-                           co,
-                           &nearest,
-                           bvh.nearest_callback,
-                           const_cast<bke::BVHTreeFromMesh *>(&bvh));
+  BLI_bvhtree_find_nearest(
+      bvh.tree, co, &nearest, bvh.nearest_callback, const_cast<bke::BVHTreeFromMesh *>(&bvh));
   return nearest.index == -1 ? co : float3(nearest.co);
 }
 
@@ -564,11 +561,8 @@ static void dab_mask(StrokeData &d, const float3 &center, const float pressure, 
 }
 
 /** GRAB: the vertices around \a first move by \a delta, weighted by the falloff. */
-static void grab(StrokeData &d,
-                 const float3 &first,
-                 const float3 &delta,
-                 const float pressure,
-                 Scratch &tmp)
+static void grab(
+    StrokeData &d, const float3 &first, const float3 &delta, const float pressure, Scratch &tmp)
 {
   const StrokeSettings &s = d.settings;
   gather(d, first, s.radius * 1.25f, tmp);
@@ -699,8 +693,9 @@ static StrokeResult run_stroke(const Mesh &mesh, const StrokeInput &input, Strok
         mesh.edges(), mesh.verts_num, edge_offsets, edge_indices);
   }
   Array<float> layer_height(s.brush == Brush::Layer ? mesh.verts_num : 0, 0.0f);
-  const Array<float> mask_start = s.brush == Brush::Mask ? Array<float>(targets.mask_write.as_span()) :
-                                                           Array<float>();
+  const Array<float> mask_start = s.brush == Brush::Mask ?
+                                      Array<float>(targets.mask_write.as_span()) :
+                                      Array<float>();
 
   StrokeData d{s,
                targets.positions,
@@ -1003,8 +998,9 @@ static PyObject *py_sculpt_stroke(PyObject * /*self*/, PyObject *args, PyObject 
     /* `PyErr_Format` has no floating-point conversions. */
     char count[32];
     SNPRINTF(count, "%.3g", estimated_dabs);
-    return value_error(
-        "stroke needs %s dabs (limit %lld): raise spacing or shorten it", count, (long long)MAX_DABS);
+    return value_error("stroke needs %s dabs (limit %lld): raise spacing or shorten it",
+                       count,
+                       (long long)MAX_DABS);
   }
 
   /* Where the stroke writes. */
@@ -1040,8 +1036,7 @@ static PyObject *py_sculpt_stroke(PyObject * /*self*/, PyObject *args, PyObject 
       targets.followers.append(mesh->vert_positions_for_write());
     }
     const int index = BLI_findindex(&key->block, target_key);
-    if (const std::optional<Array<bool>> dependent = BKE_keyblock_get_dependent_keys(key, index))
-    {
+    if (const std::optional<Array<bool>> dependent = BKE_keyblock_get_dependent_keys(key, index)) {
       for (const auto [i, other] : key->block.enumerate()) {
         if (&other != target_key && (*dependent)[i] && other.totelem == mesh->verts_num) {
           targets.followers.append({static_cast<float3 *>(other.data), other.totelem});

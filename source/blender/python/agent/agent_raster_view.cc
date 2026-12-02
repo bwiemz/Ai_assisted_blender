@@ -284,8 +284,7 @@ static void rasterize(const Span<ScreenVert> sv,
             /* Perspective-correct weights, mapped to the mesh triangle's corners. */
             const float p0 = w0 * a.inv_w, p1 = w1 * b.inv_w, p2 = w2 * c.inv_w;
             const float sum = p0 + p1 + p2;
-            const float3 weights = (e.weights[0] * p0 + e.weights[1] * p1 +
-                                    e.weights[2] * p2) /
+            const float3 weights = (e.weights[0] * p0 + e.weights[1] * p1 + e.weights[2] * p2) /
                                    sum;
             vb.depth[i] = z;
             vb.tri[i] = e.tri;
@@ -301,9 +300,11 @@ static void rasterize(const Span<ScreenVert> sv,
 static float3 ramp(float t)
 {
   /* Blue, cyan, green, yellow, red. */
-  static const float3 stops[5] = {
-      {0.05f, 0.15f, 0.9f}, {0.0f, 0.8f, 0.9f}, {0.1f, 0.85f, 0.2f}, {0.95f, 0.9f, 0.1f},
-      {0.9f, 0.1f, 0.05f}};
+  static const float3 stops[5] = {{0.05f, 0.15f, 0.9f},
+                                  {0.0f, 0.8f, 0.9f},
+                                  {0.1f, 0.85f, 0.2f},
+                                  {0.95f, 0.9f, 0.1f},
+                                  {0.9f, 0.1f, 0.05f}};
   t = std::clamp(t, 0.0f, 1.0f) * 4.0f;
   const int i = std::min(3, int(t));
   return math::interpolate(stops[i], stops[i + 1], t - i);
@@ -531,8 +532,8 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
   }
   const std::optional<ViewMode> mode = parse_mode(mode_str);
   if (!mode) {
-    return value_error(
-        "unknown mode '%s' (CLAY, NORMAL, ATTRIBUTE, UV_CHECKER, ISLANDS, DEPTH)", mode_str);
+    return value_error("unknown mode '%s' (CLAY, NORMAL, ATTRIBUTE, UV_CHECKER, ISLANDS, DEPTH)",
+                       mode_str);
   }
   float4x4 matrix, view_matrix;
   if (!matrix_from_py(py_matrix, "matrix", matrix)) {
@@ -625,8 +626,7 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
     const Span<float3> positions = mesh->vert_positions();
     const Span<int> corner_verts = mesh->corner_verts();
     const Span<int3> tris = mesh->corner_tris();
-    const Span<float3> corner_normals = mesh->faces_num ? mesh->corner_normals() :
-                                                          Span<float3>();
+    const Span<float3> corner_normals = mesh->faces_num ? mesh->corner_normals() : Span<float3>();
 
     Array<float4> clip(positions.size());
     Array<ScreenVert> sv(positions.size());
@@ -636,8 +636,7 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
         sv[v] = project(clip[v], width, height);
       }
     });
-    const Vector<ClippedTri> clipped = clip_triangles(
-        clip, sv, tris, corner_verts, width, height);
+    const Vector<ClippedTri> clipped = clip_triangles(clip, sv, tris, corner_verts, width, height);
 
     VisBuffer vb{width,
                  height,
@@ -683,8 +682,7 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
       }
     }
 
-    const float3x3 normal_matrix = math::transpose(
-        math::invert(float3x3(view_matrix)));
+    const float3x3 normal_matrix = math::transpose(math::invert(float3x3(view_matrix)));
     const float3 light = math::normalize(float3(-0.4f, 0.6f, 0.7f));
 
     threading::parallel_for(IndexRange(num_pixels), 8192, [&](const IndexRange range) {
@@ -784,10 +782,7 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
 #endif
 
 PyMethodDef raster_view_methods[] = {
-    {"raster_view",
-     (PyCFunction)py_raster_view,
-     METH_VARARGS | METH_KEYWORDS,
-     py_raster_view_doc},
+    {"raster_view", (PyCFunction)py_raster_view, METH_VARARGS | METH_KEYWORDS, py_raster_view_doc},
     {nullptr, nullptr, 0, nullptr},
 };
 

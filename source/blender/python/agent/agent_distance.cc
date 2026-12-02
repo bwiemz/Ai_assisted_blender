@@ -130,9 +130,9 @@ void distance_transform_squared(const Span<bool> is_feature,
       for (int x = 0; x < width; x++) {
         r_dist_sq[row + x] = float(d[x]);
         if (!r_nearest.is_empty()) {
-          r_nearest[row + x] = arg[x] < 0 ? -1 :
-                                            int(int64_t(column_nearest[row + arg[x]]) * width +
-                                                arg[x]);
+          r_nearest[row + x] = arg[x] < 0 ?
+                                   -1 :
+                                   int(int64_t(column_nearest[row + arg[x]]) * width + arg[x]);
         }
       }
     }
@@ -172,16 +172,22 @@ static PyObject *py_distance_transform(PyObject * /*self*/, PyObject *args, PyOb
   PyObject *py_mask = nullptr;
   int width = 0, height = 0;
   static const char *kwlist[] = {"mask", "width", "height", nullptr};
-  if (!PyArg_ParseTupleAndKeywords(
-          args, kw, "Oii:distance_transform", const_cast<char **>(kwlist), &py_mask, &width, &height))
+  if (!PyArg_ParseTupleAndKeywords(args,
+                                   kw,
+                                   "Oii:distance_transform",
+                                   const_cast<char **>(kwlist),
+                                   &py_mask,
+                                   &width,
+                                   &height))
   {
     return nullptr;
   }
   if (width < 1 || height < 1 || int64_t(width) * height > MAX_PIXELS) {
-    return value_error("width and height must be at least 1 and give at most %lld pixels, not %d x %d",
-                       (long long)MAX_PIXELS,
-                       width,
-                       height);
+    return value_error(
+        "width and height must be at least 1 and give at most %lld pixels, not %d x %d",
+        (long long)MAX_PIXELS,
+        width,
+        height);
   }
   const int64_t num = int64_t(width) * height;
   PyBuf mask_buf;
@@ -208,8 +214,7 @@ static PyObject *py_distance_transform(PyObject * /*self*/, PyObject *args, PyOb
   threading::parallel_for(IndexRange(num), 8192, [&](const IndexRange range) {
     for (const int64_t i : range) {
       /* sqrt(inf) is inf: an absent kind stays infinite. */
-      result[i] = inside[i] ? -(std::sqrt(to_outside[i]) - 0.5f) :
-                              std::sqrt(to_inside[i]) - 0.5f;
+      result[i] = inside[i] ? -(std::sqrt(to_outside[i]) - 0.5f) : std::sqrt(to_inside[i]) - 0.5f;
     }
   });
   Py_END_ALLOW_THREADS;

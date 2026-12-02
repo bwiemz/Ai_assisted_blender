@@ -233,11 +233,10 @@ static Vector<int2> self_intersections(const Mesh &mesh)
   if (bvh.tree == nullptr) {
     return {};
   }
-  SelfIsectData data{mesh.vert_positions(), mesh.corner_verts(), mesh.corner_tris(),
-                     mesh.corner_tri_faces()};
+  SelfIsectData data{
+      mesh.vert_positions(), mesh.corner_verts(), mesh.corner_tris(), mesh.corner_tri_faces()};
   uint overlap_num = 0;
-  BVHTreeOverlap *overlap = BLI_bvhtree_overlap_self(
-      bvh.tree, &overlap_num, self_isect_cb, &data);
+  BVHTreeOverlap *overlap = BLI_bvhtree_overlap_self(bvh.tree, &overlap_num, self_isect_cb, &data);
 
   Set<int2> pairs;
   for (const uint i : IndexRange(overlap_num)) {
@@ -433,7 +432,8 @@ static UVReport uv_report(const Mesh &mesh, const Span<float2> uvs, const int te
     if (texture_size > 0) {
       r.has_density = true;
       r.density_mean = sum / weight;
-      r.density_stdev = std::sqrt(std::max(0.0, sum_sq / weight - r.density_mean * r.density_mean));
+      r.density_stdev = std::sqrt(
+          std::max(0.0, sum_sq / weight - r.density_mean * r.density_mean));
     }
   }
   return r;
@@ -523,7 +523,8 @@ static PyObject *py_mesh_health(PyObject * /*self*/, PyObject *args, PyObject *k
             dict_int(result, "faces", mesh->faces_num) && dict_int(result, "tris", topo.tris) &&
             dict_int(result, "quads", topo.quads) && dict_int(result, "ngons", topo.ngons) &&
             dict_int(poles, "3", topo.poles3) && dict_int(poles, "5", topo.poles5) &&
-            dict_int(poles, "6+", topo.poles6) && PyDict_SetItemString(result, "poles", poles) == 0 &&
+            dict_int(poles, "6+", topo.poles6) &&
+            PyDict_SetItemString(result, "poles", poles) == 0 &&
             dict_int(result, "boundary_edges", topo.boundary_edges) &&
             dict_int(result, "non_manifold_edges", topo.non_manifold_edges) &&
             dict_int(result, "wire_edges", topo.wire_edges) &&
@@ -595,10 +596,7 @@ static PyObject *py_mesh_health(PyObject * /*self*/, PyObject *args, PyObject *k
 #endif
 
 PyMethodDef mesh_health_methods[] = {
-    {"mesh_health",
-     (PyCFunction)py_mesh_health,
-     METH_VARARGS | METH_KEYWORDS,
-     py_mesh_health_doc},
+    {"mesh_health", (PyCFunction)py_mesh_health, METH_VARARGS | METH_KEYWORDS, py_mesh_health_doc},
     {nullptr, nullptr, 0, nullptr},
 };
 

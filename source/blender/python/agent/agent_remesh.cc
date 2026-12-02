@@ -194,7 +194,8 @@ static PyObject *py_quad_remesh(PyObject * /*self*/, PyObject *args, PyObject *k
     guides = Array<int>(buf.span<int>());
     for (const int v : guides) {
       if (v < 0 || v >= verts_num) {
-        return value_error("guide_edges: vertex %d is out of range (the mesh has %d)", v, verts_num);
+        return value_error(
+            "guide_edges: vertex %d is out of range (the mesh has %d)", v, verts_num);
       }
     }
   }
@@ -248,8 +249,7 @@ static PyObject *py_quad_remesh(PyObject * /*self*/, PyObject *args, PyObject *k
     return nullptr;
   }
 
-  Mesh *result = BKE_mesh_new_nomain(
-      qrd.out_totverts, 0, qrd.out_totfaces, qrd.out_totfaces * 4);
+  Mesh *result = BKE_mesh_new_nomain(qrd.out_totverts, 0, qrd.out_totfaces, qrd.out_totfaces * 4);
   BKE_mesh_copy_parameters(result, mesh);
   offset_indices::fill_constant_group_size(4, 0, result->face_offsets_for_write());
   result->vert_positions_for_write().copy_from(
@@ -283,10 +283,7 @@ static PyObject *py_quad_remesh(PyObject * /*self*/, PyObject *args, PyObject *k
 
 PyMethodDef remesh_methods[] = {
 #ifdef WITH_QUADRIFLOW
-    {"quad_remesh",
-     (PyCFunction)py_quad_remesh,
-     METH_VARARGS | METH_KEYWORDS,
-     py_quad_remesh_doc},
+    {"quad_remesh", (PyCFunction)py_quad_remesh, METH_VARARGS | METH_KEYWORDS, py_quad_remesh_doc},
 #endif
     {nullptr, nullptr, 0, nullptr},
 };

@@ -256,9 +256,9 @@ static bool restore_main(bContext *C, MemFileUndoData *target)
       }
     }
 
-    uint recalc_flags = id->recalc | ((id->tag & ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE) ?
-                                          ID_RECALC_SYNC_TO_EVAL :
-                                          IDRecalcFlag(0));
+    uint recalc_flags = id->recalc |
+                        ((id->tag & ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE) ? ID_RECALC_SYNC_TO_EVAL :
+                                                                          IDRecalcFlag(0));
     if (recalc_flags != 0) {
       DEG_id_tag_update_ex(bmain, id, recalc_flags);
     }
@@ -432,7 +432,9 @@ static PyObject *py_checkpoint_list(PyObject * /*self*/, PyObject * /*args*/)
   PyObject *result = PyList_New(list.size());
   for (const int64_t i : list.index_range()) {
     PyList_SET_ITEM(
-        result, i, Py_BuildValue("(sn)", list[i].name.c_str(), Py_ssize_t(list[i].data->undo_size)));
+        result,
+        i,
+        Py_BuildValue("(sn)", list[i].name.c_str(), Py_ssize_t(list[i].data->undo_size)));
   }
   return result;
 }
