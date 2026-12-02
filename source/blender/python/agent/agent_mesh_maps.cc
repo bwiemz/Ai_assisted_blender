@@ -73,9 +73,13 @@ struct Surface {
  * Per-vertex signed mean dihedral angle (radians) of the edges around the vertex, weighted by
  * their length: positive where the surface is convex (bends away from its normals), negative
  * where concave, 0 where flat. Boundary and non-manifold edges do not count. Unlike curvature
- * in 1/length it does not depend on the mesh's size.
+ * in 1/length it does not depend on the mesh's size. \a mirrored: the positions went through a
+ * matrix with a negative determinant, which turns the faces' winding (and so their normals) inside
+ * out.
  */
-static Array<float> vertex_curvature(const Mesh &mesh, const Span<float3> positions)
+static Array<float> vertex_curvature(const Mesh &mesh,
+                                     const Span<float3> positions,
+                                     const bool mirrored)
 {
   const OffsetIndices<int> faces = mesh.faces();
   const Span<int> corner_verts = mesh.corner_verts();
@@ -86,7 +90,8 @@ static Array<float> vertex_curvature(const Mesh &mesh, const Span<float3> positi
   threading::parallel_for(faces.index_range(), 1024, [&](const IndexRange range) {
     for (const int f : range) {
       const Span<int> verts = corner_verts.slice(faces[f]);
-      face_normals[f] = bke::mesh::face_normal_calc(positions, verts);
+      const float3 normal = bke::mesh::face_normal_calc(positions, verts);
+      face_normals[f] = mirrored ? -normal : normal;
       float3 center(0.0f);
       for (const int v : verts) {
         center += positions[v];
@@ -163,7 +168,7 @@ static void build_surface(const Mesh &mesh,
   }
   s.diagonal = math::distance(s.bounds_min, s.bounds_max);
   if (need_curvature) {
-    s.curvature = vertex_curvature(mesh, s.positions);
+    s.curvature = vertex_curvature(mesh, s.positions, math::determinant(float3x3(matrix)) < 0.0f);
   }
 }
 
@@ -669,10 +674,14 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
   if (high != nullptr && high->faces_num == 0) {
     return value_error("mesh '%s' has no faces", high->id.name + 2);
   }
-  if (math::determinant(float3x3(low_matrix)) == 0.0f ||
-      math::determinant(float3x3(high_matrix)) == 0.0f)
-  {
-    return value_error("the object matrices must be invertible");
+  for (const float4x4 *matrix : {&low_matrix, &high_matrix}) {
+    const float det = math::determinant(float3x3(*matrix));
+    if (!(det != 0.0f && std::isfinite(det)) ||
+        !std::all_of(
+            &(*matrix)[0][0], &(*matrix)[0][0] + 16, [](float v) { return std::isfinite(v); }))
+    {
+      return value_error("the object matrices must be finite and invertible");
+    }
   }
   const VArray<float2> uv_varray = *low->attributes().lookup<float2>(uv_map,
                                                                      bke::AttrDomain::Corner);

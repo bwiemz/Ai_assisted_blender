@@ -82,7 +82,10 @@ def bump(radius: float = 0.5, cuts: int = 128) -> bpy.types.Object:
 
 
 def cube(name: str = "Cube", *, cuts: int = 0, scale: Sequence[float] = (1.0, 1.0, 1.0)) -> bpy.types.Object:
-    """A 2 x 2 cube with Blender's default UV cross, its faces split ``cuts`` times."""
+    """
+    A 2 x 2 cube with Blender's default UV cross, its faces split ``cuts`` times; ``scale`` goes
+    into the mesh (keep it positive: a negative one turns the mesh inside out).
+    """
     bpy.ops.mesh.primitive_cube_add(size=2.0, scale=tuple(scale))
     obj = active()
     obj.name = name
@@ -199,6 +202,11 @@ class NativeTest(unittest.TestCase):
             _ = bake(mesh, "Nope", 8, 8, ["AO"], low_matrix=m)
         with self.assertRaises(ValueError):
             _ = bake(mesh, "UVMap", 8, 8, ["AO"], low_matrix=Matrix.Diagonal((1.0, 0.0, 1.0, 1.0)))
+        for value in (math.nan, math.inf):
+            broken = Matrix.Identity(4)
+            broken[0][3] = value
+            with self.assertRaises(ValueError):
+                _ = bake(mesh, "UVMap", 8, 8, ["AO"], low_matrix=broken)
         with self.assertRaises(ValueError):  # tangent normals need tangents
             _ = bake(mesh, "UVMap", 8, 8, ["TANGENT_NORMAL"], low_matrix=m)
         with self.assertRaises(ValueError):  # 4 per corner
@@ -435,6 +443,18 @@ class CurvatureTest(unittest.TestCase):
         self.assertGreater(float(at(curvature, *edge)[0]), 0.55)
 
 
+    def test_mirrored_objects_keep_edges_convex(self) -> None:
+        # A negative scale turns the faces' winding inside out; convex must stay convex.
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        low = cube("Low")
+        high = cube("High", cuts=7)
+        for obj in (low, high):
+            obj.scale.x = -1.0  # on the object: the operator's scale would go into the mesh
+        curvature = agent.texture.bake_mesh_maps(low, high_obj=high, size=128, maps=("CURVATURE",))["CURVATURE"]
+        top = face_along(low, 2, 1.0)
+        self.assertAlmostEqual(float(at(curvature, *face_uv(low, top, (0.25,) * 4))[0]), 0.5, delta=0.02)
+        self.assertGreater(float(at(curvature, *face_uv(low, top, (0.48, 0.48, 0.02, 0.02)))[0]), 0.55)
+
     def test_edges_of_three_faces_do_not_count(self) -> None:
         # Two coplanar quads with a fin standing on the edge between them: the fin's edge is
         # neither convex nor concave, and every other edge is open, so all of it reads flat.
@@ -477,6 +497,12 @@ class OutputTest(unittest.TestCase):
                 np.testing.assert_allclose(levels, np.rint(levels), atol=1e-3)
                 # Rounded to the nearest of the 65536 levels.
                 np.testing.assert_allclose(pixels(image), pixels(memory[map_name]), atol=0.51 / 65535.0)
+            # A name that is a path stays a file name inside out_dir.
+            sneaky = agent.texture.bake_mesh_maps(box, size=8, samples=4, maps=("AO",), name="../up/x.y",
+                                                  out_dir=str(Path(folder) / "maps"))["AO"]
+            self.assertEqual(Path(sneaky.filepath), Path(folder) / "maps" / "___up_x_y_ao.png")
+            self.assertEqual(sorted(f.name for f in Path(folder).iterdir()), ["maps"])
+            bpy.data.images.remove(sneaky)
         again = agent.texture.bake_mesh_maps(box, size=16, maps=("AO",))["AO"]
         self.assertEqual(again, files["AO"])
         self.assertEqual(again.source, 'GENERATED')

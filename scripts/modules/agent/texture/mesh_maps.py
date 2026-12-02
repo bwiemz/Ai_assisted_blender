@@ -199,9 +199,10 @@ def bake_mesh_maps(
     :param padding: Pixels past the UV islands' edges that take their nearest texel's value.
     :param name: Images are named ``<name>_<map>`` in lower case (default: ``low_obj``'s name),
         replacing images of those names.
-    :param out_dir: If given, each map is also written there as ``<image name>.png``, 16 bits
-        per channel, and its image then loads from that file (otherwise images live only in
-        memory; pack or save them to keep them).
+    :param out_dir: If given, each map is also written there as ``<image name>.png`` (the name
+        cleaned by ``bpy.path.clean_name``: letters, digits and ``_`` only), 16 bits per channel,
+        and its image then loads from that file (otherwise images live only in memory; pack or
+        save them to keep them).
     :return: Map name to its image (float, Non-Color, alpha 1), in the order of ``maps``. Each
         image's ``agent_mesh_map`` property records the settings, ``coverage`` (the share of
         texels that got a sample: lower than the UV layout's own coverage when rays missed the
@@ -296,7 +297,9 @@ def bake_mesh_maps(
         image.update()
         if out_dir is not None:
             channels = pixels[..., :1] if map_name in _GREY else pixels[..., :3]
-            path = write_png(Path(bpy.path.abspath(out_dir)) / f"{image.name}.png", channels, bit_depth=16)
+            # Object names may hold "/" or "..": keep the file inside out_dir.
+            path = write_png(Path(bpy.path.abspath(out_dir)) / f"{bpy.path.clean_name(image.name)}.png", channels,
+                             bit_depth=16)
             image.source = 'FILE'
             image.filepath = str(path)  # frees the buffer: it loads from the file
         image["agent_mesh_map"] = info
