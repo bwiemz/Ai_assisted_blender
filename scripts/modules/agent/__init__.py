@@ -31,6 +31,9 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``vfx``         vertex animation textures (VAT) and flipbook sprite sheets for game engines
 - ``mocap``       characterisation and retargeting between humanoid rigs, BVH included
 - ``export``      game-engine export: pre-flight checks and fixes, LODs, collision, sockets
+- ``usd``         layered USD assets: variants, override layers, Storm look-dev renders
+- ``dense``       region edits on dense meshes without Edit mode; masked bulk operations
+- ``scene_scale`` massive scenes: audit, shared meshes, instancing, display budget, frozen rigs
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -54,6 +57,7 @@ if TYPE_CHECKING:
     # Submodules load lazily through ``__getattr__`` below; this tells type checkers they exist.
     # Add each submodule here when it is created.
     from . import checkpoint as checkpoint
+    from . import dense as dense
     from . import export as export
     from . import face_sdf as face_sdf
     from . import foliage as foliage
@@ -64,6 +68,7 @@ if TYPE_CHECKING:
     from . import pdg as pdg
     from . import retopo as retopo
     from . import rig as rig
+    from . import scene_scale as scene_scale
     from . import schema as schema
     from . import sculpt as sculpt
     from . import sim as sim
@@ -72,6 +77,7 @@ if TYPE_CHECKING:
     from . import terrain as terrain
     from . import texgraph as texgraph
     from . import texture as texture
+    from . import usd as usd
     from . import uv as uv
     from . import vfx as vfx
     from . import wrangle as wrangle
@@ -104,6 +110,9 @@ SUBMODULES: tuple[str, ...] = (
     "vfx",
     "mocap",
     "export",
+    "usd",
+    "dense",
+    "scene_scale",
 )
 
 

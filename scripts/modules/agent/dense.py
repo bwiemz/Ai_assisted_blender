@@ -33,7 +33,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector
 
-from . import health
+from .health import report as _health_report
 
 __all__ = (
     "SELECT_FUNCTIONS",
@@ -552,7 +552,7 @@ def merge_region(patch: bpy.types.Object, *, delete_patch: bool = True) -> dict[
         mesh, patch_mesh, faces, region_hash,
         material_map=np.asarray(material_map, dtype=np.int32) if material_map else None)
     if result["mode"] == "replace":
-        report = health.report(source, evaluated=False, check_uv=False, self_intersections=False)
+        report = _health_report(source, evaluated=False, check_uv=False, self_intersections=False)
         result["health"] = {key: report[key] for key in
                             ("boundary_edges", "non_manifold_edges", "loose_verts", "degenerate_faces")}
     del patch[_REGION]
