@@ -67,7 +67,7 @@ static Mesh *remesh_quadriflow(const Mesh *input_mesh,
   mesh::vert_tris_from_corner_tris(input_corner_verts, corner_tris, vert_tris);
 
   /* Fill out the required input data */
-  QuadriflowRemeshData qrd;
+  QuadriflowRemeshData qrd = {};
 
   qrd.totfaces = corner_tris.size();
   qrd.totverts = input_positions.size();

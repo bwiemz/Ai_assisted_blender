@@ -11,18 +11,28 @@
 namespace qflow {
 
 void subdivide(MatrixXi &F, MatrixXd &V, VectorXd& rho, VectorXi &V2E, VectorXi &E2E, VectorXi &boundary,
-               VectorXi &nonmanifold, double maxLength) {
+               VectorXi &nonmanifold, double maxLength, bool rho_scales_length,
+               double length_cap) {
     typedef std::pair<double, int> Edge;
 
     std::priority_queue<Edge> queue;
 
+    const double baseLength = maxLength;
     maxLength *= maxLength;
+
+    auto too_long = [&](int v0, int v1, double length) {
+        if (rho_scales_length) {
+            double limit = std::min(baseLength * std::min(rho[v0], rho[v1]), length_cap);
+            return length > limit * limit;
+        }
+        return length > maxLength || length > std::max(maxLength * 0.75, std::min(rho[v0], rho[v1]) * 1.0);
+    };
 
     for (int i = 0; i < E2E.size(); ++i) {
         int v0 = F(i % 3, i / 3), v1 = F((i + 1) % 3, i / 3);
         if (nonmanifold[v0] || nonmanifold[v1]) continue;
         double length = (V.col(v0) - V.col(v1)).squaredNorm();
-        if (length > maxLength || length > std::max(maxLength * 0.75, std::min(rho[v0], rho[v1]) * 1.0)) {
+        if (too_long(v0, v1, length)) {
             int other = E2E[i];
             if (other == -1 || other > i) queue.push(Edge(length, i));
         }
@@ -71,7 +81,11 @@ void subdivide(MatrixXi &F, MatrixXd &V, VectorXd& rho, VectorXi &V2E, VectorXi 
 
         /* Update V */
         V.col(vn) = (V.col(v0) + V.col(v1)) * 0.5f;
-        rho[vn] = 0.5f * (rho[v0], rho[v1]);
+        if (rho_scales_length) {
+            rho[vn] = 0.5 * (rho[v0] + rho[v1]);
+        } else {
+            rho[vn] = 0.5f * (rho[v0], rho[v1]);
+        }
         nonmanifold[vn] = false;
         boundary[vn] = is_boundary;
 
@@ -123,8 +137,7 @@ void subdivide(MatrixXi &F, MatrixXd &V, VectorXd& rho, VectorXi &V2E, VectorXi 
         auto schedule = [&](int f) {
             for (int i = 0; i < 3; ++i) {
                 double length = (V.col(F(i, f)) - V.col(F((i + 1) % 3, f))).squaredNorm();
-                if (length > maxLength
-                    || length > std::max(maxLength * 0.75, std::min(rho[F(i, f)], rho[F((i + 1) % 3, f)]) * 1.0))
+                if (too_long(F(i, f), F((i + 1) % 3, f), length))
                     queue.push(Edge(length, f * 3 + i));
             }
         };

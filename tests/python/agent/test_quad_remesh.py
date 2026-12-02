@@ -1,0 +1,225 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# unittest builds fixtures in setUp(), not __init__, so instance attributes set there are expected:
+# pyright: reportUninitializedInstanceVariable=false
+
+"""Guided quad remesh: QuadriFlow with loop guides, density weights and X symmetry."""
+
+import math
+import unittest
+from typing import override
+
+import _agent
+import agent
+import bpy
+import numpy as np
+import numpy.typing as npt
+from mathutils import Matrix, Vector, kdtree
+
+Positions = npt.NDArray[np.float64]
+
+
+def add_icosphere() -> bpy.types.Object:
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=5, radius=1.0)
+    obj = bpy.context.active_object
+    assert obj is not None and isinstance(obj.data, bpy.types.Mesh)
+    return obj
+
+
+def mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
+    assert isinstance(obj.data, bpy.types.Mesh)
+    return obj.data
+
+
+def positions(mesh: bpy.types.Mesh) -> Positions:
+    co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
+    mesh.vertices.foreach_get("co", co)
+    return co.reshape(-1, 3)
+
+
+def face_sizes(mesh: bpy.types.Mesh) -> npt.NDArray[np.int32]:
+    sizes = np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", sizes)
+    return sizes
+
+
+def face_centers(mesh: bpy.types.Mesh) -> Positions:
+    centers = np.zeros(len(mesh.polygons) * 3, dtype=np.float64)
+    mesh.polygons.foreach_get("center", centers)
+    return centers.reshape(-1, 3)
+
+
+def edge_vertices(mesh: bpy.types.Mesh) -> npt.NDArray[np.int32]:
+    verts = np.zeros(len(mesh.edges) * 2, dtype=np.int32)
+    mesh.edges.foreach_get("vertices", verts)
+    return verts.reshape(-1, 2)
+
+
+def equator(points: int = 96, radius: float = 1.0) -> list[Vector]:
+    return [Vector((radius * math.cos(2 * math.pi * i / points),
+                    radius * math.sin(2 * math.pi * i / points), 0.0)) for i in range(points)]
+
+
+def length_along_plane(mesh: bpy.types.Mesh, normal: Vector) -> float:
+    """Total length of edges lying in the plane through the origin and running along it."""
+    n = np.array(normal.normalized())
+    co = positions(mesh)
+    edges = edge_vertices(mesh)
+    a, b = co[edges[:, 0]], co[edges[:, 1]]
+    d = b - a
+    length = np.linalg.norm(d, axis=1)
+    on_plane = (np.abs(a @ n) < 0.02) & (np.abs(b @ n) < 0.02)
+    flat = np.abs(d @ n) < 0.1 * np.maximum(length, 1e-12)
+    return float(length[on_plane & flat].sum())
+
+
+def length_along_equator(mesh: bpy.types.Mesh) -> float:
+    return length_along_plane(mesh, Vector((0.0, 0.0, 1.0)))
+
+
+class QuadRemeshTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_quads_and_face_count(self) -> None:
+        source = add_icosphere()
+        result = agent.retopo.quad_remesh(source, 1500)
+        mesh = mesh_of(result)
+        sizes = face_sizes(mesh)
+        self.assertEqual(result.name, f"{source.name}_retopo")
+        self.assertGreaterEqual(float(np.mean(sizes == 4)), 0.95)
+        self.assertTrue(1000 <= len(sizes) <= 2200, len(sizes))
+        self.assert_outward(mesh)
+        # Projected back onto the source surface (an icosphere is within 0.5% of the unit sphere).
+        radii = np.linalg.norm(positions(mesh), axis=1)
+        self.assertLess(float(np.abs(radii - 1.0).max()), 0.01)
+        # The source is untouched and the result sits where it does.
+        self.assertEqual(len(mesh_of(source).polygons), 5120)
+        self.assertEqual(result.matrix_world, source.matrix_world)
+
+    def test_equator_guide_becomes_an_edge_loop(self) -> None:
+        source = add_icosphere()
+        result = agent.retopo.quad_remesh(source, 1500, guides=[equator()])
+        along = length_along_equator(mesh_of(result))
+        self.assertGreaterEqual(along, 0.8 * 2 * math.pi, f"only {along:.3f} along the guide")
+
+    def test_guide_off_the_existing_edges(self) -> None:
+        # Tilted 25 degrees, the circle crosses the icosphere's edges instead of following them.
+        source = add_icosphere()
+        tilt = Matrix.Rotation(math.radians(25.0), 3, 'X')
+        loop = [tilt @ p for p in equator()]
+        result = agent.retopo.quad_remesh(source, 1500, guides=[loop])
+        along = length_along_plane(mesh_of(result), tilt @ Vector((0.0, 0.0, 1.0)))
+        self.assertGreaterEqual(along, 0.8 * 2 * math.pi, f"only {along:.3f} along the guide")
+        unguided = agent.retopo.quad_remesh(source, 1500, seed=0)
+        self.assertLess(length_along_plane(mesh_of(unguided), tilt @ Vector((0.0, 0.0, 1.0))),
+                        0.5 * 2 * math.pi)
+
+    def test_curve_object_guide(self) -> None:
+        source = add_icosphere()
+        bpy.ops.curve.primitive_bezier_circle_add(radius=1.0)
+        circle = bpy.context.active_object
+        assert circle is not None
+        result = agent.retopo.quad_remesh(source, 1500, guides=[circle])
+        along = length_along_equator(mesh_of(result))
+        self.assertGreaterEqual(along, 0.8 * 2 * math.pi, f"only {along:.3f} along the guide")
+
+    def test_density_group_concentrates_faces(self) -> None:
+        source = add_icosphere()
+        group = source.vertex_groups.new(name="detail")
+        co = positions(mesh_of(source))
+        # Painted with a soft falloff: 0 below z = -0.5, 1 above z = 0.5.
+        for i, z in enumerate(co[:, 2].tolist()):
+            group.add([i], min(max(z + 0.5, 0.0), 1.0), 'REPLACE')
+        uniform = face_centers(mesh_of(agent.retopo.quad_remesh(source, 1500)))
+        result = agent.retopo.quad_remesh(source, 1500, density_group="detail")
+        centers = face_centers(mesh_of(result))
+        upper = int(np.count_nonzero(centers[:, 2] > 0.1))
+        lower = int(np.count_nonzero(centers[:, 2] < -0.1))
+        uniform_ratio = np.count_nonzero(uniform[:, 2] > 0.1) / np.count_nonzero(uniform[:, 2] < -0.1)
+        # A hint, not an exact ratio (see the docstring): clearly more faces where painted.
+        self.assertGreater(upper / lower, 1.25 * uniform_ratio, f"{upper} faces above, {lower} below")
+        # Density moves faces around; the total stays near the target.
+        self.assertTrue(1000 <= len(centers) <= 2200, len(centers))
+
+    def test_symmetry_x(self) -> None:
+        source = add_icosphere()
+        result = agent.retopo.quad_remesh(source, 1500, symmetry_x=True)
+        co = positions(mesh_of(result))
+        tree = kdtree.KDTree(len(co))
+        for i, p in enumerate(co.tolist()):
+            tree.insert(p, i)
+        tree.balance()
+        worst = 0.0
+        for x, y, z in co.tolist():
+            found = tree.find((-x, y, z))
+            distance = found[2]
+            assert distance is not None
+            worst = max(worst, distance)
+        self.assertLess(worst, 1e-4)
+        self.assertGreaterEqual(float(np.mean(face_sizes(mesh_of(result)) == 4)), 0.95)
+        self.assert_outward(mesh_of(result))
+        # Welded at the seam: a closed surface.
+        report = agent.health.report(result, check_uv=False, self_intersections=False)
+        self.assertEqual(report["boundary_edges"], 0)
+
+    def assert_outward(self, mesh: bpy.types.Mesh) -> None:
+        normals = np.zeros(len(mesh.polygons) * 3, dtype=np.float64)
+        mesh.polygons.foreach_get("normal", normals)
+        normals = normals.reshape(-1, 3)
+        outward = np.einsum("ij,ij->i", normals, face_centers(mesh)) > 0.0
+        self.assertTrue(bool(outward.all()), f"{int((~outward).sum())} faces point inward")
+
+    def test_project_to_surface(self) -> None:
+        source = add_icosphere()
+        bpy.ops.mesh.primitive_cube_add(size=1.0)
+        cube = bpy.context.active_object
+        assert cube is not None
+        agent.retopo.project_to_surface(cube, source, offset=0.05)
+        radii = np.linalg.norm(positions(mesh_of(cube)), axis=1)
+        self.assertLess(float(np.abs(radii - 1.05).max()), 0.01)
+
+    def test_native_returns_an_unused_mesh(self) -> None:
+        source = add_icosphere()
+        result = _agent.quad_remesh(mesh_of(source), 600)
+        mesh = result["mesh"]
+        self.assertIsInstance(mesh, bpy.types.Mesh)
+        self.assertEqual(result["guide_edges_applied"], 0)
+        self.assertEqual(mesh.users, 0)
+        self.assertGreater(len(mesh.polygons), 300)
+        bpy.data.meshes.remove(mesh)
+
+    def test_native_rejects_bad_input(self) -> None:
+        source = add_icosphere()
+        mesh = mesh_of(source)
+        with self.assertRaises(ValueError):
+            _ = _agent.quad_remesh(mesh, 0)
+        with self.assertRaises(ValueError):
+            _ = _agent.quad_remesh(mesh, 500, guide_edges=np.array([0, 999999], dtype=np.int32))
+        with self.assertRaises(ValueError):
+            _ = _agent.quad_remesh(mesh, 500, guide_edges=np.array([0, 1, 2], dtype=np.int32))
+        with self.assertRaises(ValueError):
+            _ = _agent.quad_remesh(mesh, 500, density=np.ones(3, dtype=np.float32))
+        with self.assertRaises(ValueError):
+            density = np.ones(len(mesh.vertices), dtype=np.float32)
+            density[0] = -1.0
+            _ = _agent.quad_remesh(mesh, 500, density=density)
+        with self.assertRaises(TypeError):
+            _ = agent.retopo.quad_remesh(bpy.data.objects.new("Empty", None), 500)
+        with self.assertRaises(ValueError):
+            _ = agent.retopo.quad_remesh(source, 500, density_group="missing")
+
+    def test_stock_operator_still_works(self) -> None:
+        source = add_icosphere()
+        result = bpy.ops.object.quadriflow_remesh(target_faces=800)
+        self.assertEqual(result, {'FINISHED'})
+        sizes = face_sizes(mesh_of(source))
+        self.assertGreaterEqual(float(np.mean(sizes == 4)), 0.95)
+
+
+if __name__ == "__main__":
+    unittest.main()

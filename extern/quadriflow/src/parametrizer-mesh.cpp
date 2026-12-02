@@ -47,9 +47,14 @@ void Parametrizer::Load(const char* filename) {
 void Parametrizer::Initialize(int faces) {
     ComputeMeshStatus();
     //ComputeCurvature(V, F, rho);
-    rho.resize(V.cols(), 1);
-    for (int i = 0; i < V.cols(); ++i) {
-        rho[i] = 1;
+    if (flag_custom_density && rho.size() != V.cols()) {
+        flag_custom_density = 0;
+    }
+    if (!flag_custom_density) {
+        rho.resize(V.cols(), 1);
+        for (int i = 0; i < V.cols(); ++i) {
+            rho[i] = 1;
+        }
     }
 #ifdef PERFORMANCE_TEST
     scale = sqrt(surface_area / (V.cols() * 10));
@@ -65,7 +70,13 @@ void Parametrizer::Initialize(int faces) {
     scale = sqrt(surface_area / V.cols());
 #endif
 
-    if (target_len < max_edge_length) {
+    if (flag_custom_density) {
+        // Refine where the output will be dense, so the fields have samples between its edges.
+        while (!compute_direct_graph(V, F, V2E, E2E, boundary, nonManifold))
+            ;
+        subdivide(F, V, rho, V2E, E2E, boundary, nonManifold, scale / 2, true,
+                  average_edge_length * 2);
+    } else if (target_len < max_edge_length) {
         while (!compute_direct_graph(V, F, V2E, E2E, boundary, nonManifold))
             ;
         subdivide(F, V, rho, V2E, E2E, boundary, nonManifold, target_len);
@@ -75,7 +86,7 @@ void Parametrizer::Initialize(int faces) {
         ;
     generate_adjacency_matrix_uniform(F, V2E, E2E, nonManifold, adj);
 
-    for (int iter = 0; iter < 5; ++iter) {
+    for (int iter = 0; iter < (flag_custom_density ? 0 : 5); ++iter) {
         VectorXd r(rho.size());
         for (int i = 0; i < rho.size(); ++i) {
             r[i] = rho[i];
@@ -101,7 +112,7 @@ void Parametrizer::Initialize(int faces) {
     hierarchy.mV[0] = std::move(V);
     hierarchy.mE2E = std::move(E2E);
     hierarchy.mF = std::move(F);
-    hierarchy.Initialize(scale, flag_adaptive_scale);
+    hierarchy.Initialize(scale, flag_adaptive_scale || flag_custom_density);
 }
 
 void Parametrizer::ComputeMeshStatus() {

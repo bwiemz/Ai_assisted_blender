@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include <algorithm>
+#include <cmath>
 #include <unordered_map>
 
 #include "MEM_guardedalloc.h"
@@ -41,6 +43,133 @@ struct ObjVertexHash {
 };
 
 using VertexMap = std::unordered_map<ObjVertex, uint32_t, ObjVertexHash>;
+
+/**
+ * Turn per-vertex face density weights into the edge-length multipliers QuadriFlow's scale field
+ * starts from, normalized by vertex area so the total face count stays near the target.
+ */
+static void set_density(Parametrizer &field,
+                        const QuadriflowRemeshData &qrd,
+                        const std::vector<ObjVertex> &vertices)
+{
+  const MatrixXd &V = field.V;
+  const MatrixXi &F = field.F;
+  VectorXd area = VectorXd::Zero(V.cols());
+  for (int f = 0; f < F.cols(); f++) {
+    const Vector3d a = V.col(F(0, f)), b = V.col(F(1, f)), c = V.col(F(2, f));
+    const double third = (b - a).cross(c - a).norm() / 6.0;
+    for (int k = 0; k < 3; k++) {
+      area[F(k, f)] += third;
+    }
+  }
+  VectorXd density(V.cols());
+  double weighted = 0.0, total = 0.0;
+  for (int i = 0; i < V.cols(); i++) {
+    const double d = qrd.vert_density[vertices[i].p];
+    density[i] = std::isfinite(d) ? std::clamp(d, 1.0 / 256.0, 256.0) : 1.0;
+    weighted += area[i] * density[i];
+    total += area[i];
+  }
+  const double mean = (weighted > 0.0 && total > 0.0) ? weighted / total : 1.0;
+  field.rho.resize(V.cols());
+  for (int i = 0; i < V.cols(); i++) {
+    /* Faces per area go with one over the edge length squared. */
+    field.rho[i] = std::clamp(1.0 / std::sqrt(density[i] / mean), 0.25, 4.0);
+  }
+  field.flag_custom_density = 1;
+}
+
+/**
+ * Constrain the fields along the guide edges as along a boundary: orientation along the guide,
+ * positions on it, and the guide marked sharp so the extracted quads keep an edge loop on it.
+ * Each input edge may have been split by Initialize(); the walk follows its pieces.
+ */
+static int apply_guides(Parametrizer &field,
+                        const QuadriflowRemeshData &qrd,
+                        const VertexMap &vertexMap)
+{
+  Hierarchy &mRes = field.hierarchy;
+  const MatrixXi &F = mRes.mF;
+  const MatrixXd &V = mRes.mV[0];
+  const int nV = int(V.cols());
+
+  /* Vertex -> (neighbor, directed edge) in both directions. */
+  std::vector<std::vector<std::pair<int, int>>> adjacency(nV);
+  for (int de = 0; de < F.cols() * 3; de++) {
+    const int a = F(de % 3, de / 3), b = F((de + 1) % 3, de / 3);
+    adjacency[a].emplace_back(b, de);
+    adjacency[b].emplace_back(a, de);
+  }
+
+  std::vector<Vector3d> tangent(nV, Vector3d::Zero());
+  int applied = 0;
+  std::vector<std::pair<int, int>> chain;
+  for (int g = 0; g < qrd.totguide_edges; g++) {
+    const auto it_a = vertexMap.find(ObjVertex(uint32_t(qrd.guide_edges[g * 2])));
+    const auto it_b = vertexMap.find(ObjVertex(uint32_t(qrd.guide_edges[g * 2 + 1])));
+    if (it_a == vertexMap.end() || it_b == vertexMap.end() || it_a->second == it_b->second) {
+      continue;
+    }
+    const int a = int(it_a->second), b = int(it_b->second);
+    const Vector3d origin = V.col(a);
+    const Vector3d dir = V.col(b) - origin;
+    const double len2 = dir.squaredNorm();
+    if (len2 <= 0.0) {
+      continue;
+    }
+    chain.clear();
+    int current = a;
+    double t_current = 0.0;
+    while (current != b) {
+      int best = -1;
+      double t_best = t_current;
+      for (const auto &[n, de] : adjacency[current]) {
+        const Vector3d rel = V.col(n) - origin;
+        const double t = rel.dot(dir) / len2;
+        if (t <= t_best || t > 1.0 + 1e-9) {
+          continue;
+        }
+        /* Split points are midpoints, so the pieces lie on the segment up to rounding. */
+        if ((rel - t * dir).squaredNorm() > 1e-16 * len2) {
+          continue;
+        }
+        t_best = t;
+        best = n;
+      }
+      if (best < 0) {
+        break;
+      }
+      chain.emplace_back(current, best);
+      current = best;
+      t_current = t_best;
+    }
+    if (current != b) {
+      continue; /* Not an edge of the mesh. */
+    }
+    applied++;
+    const Vector3d d = dir / std::sqrt(len2);
+    for (const auto &[i, j] : chain) {
+      for (const auto &[n, de] : adjacency[i]) {
+        if (n == j) {
+          field.sharp_edges[de] = 1;
+        }
+      }
+      for (const int v : {i, j}) {
+        tangent[v] += (tangent[v].dot(d) < 0.0) ? -d : d;
+      }
+    }
+  }
+
+  for (int v = 0; v < nV; v++) {
+    if (tangent[v].squaredNorm() <= 0.0) {
+      continue;
+    }
+    mRes.mCO[0].col(v) = V.col(v);
+    mRes.mCQ[0].col(v) = tangent[v].normalized();
+    mRes.mCQw[0][v] = mRes.mCOw[0][v] = 1.0;
+  }
+  return applied;
+}
 
 static int check_if_canceled(float progress,
                              void (*update_cb)(void *, float progress, int *cancel),
@@ -130,6 +259,12 @@ void QFLOW_quadriflow_remesh(QuadriflowRemeshData *qrd,
     return;
   }
 
+  if (qrd->vert_density != nullptr) {
+    set_density(field, *qrd, vertices);
+  }
+  qrd->out_totguide_edges_applied = 0;
+  const bool use_guides = qrd->guide_edges != nullptr && qrd->totguide_edges > 0;
+
   /* Start processing the input mesh data */
   field.NormalizeMesh();
   field.Initialize(faces);
@@ -139,7 +274,7 @@ void QFLOW_quadriflow_remesh(QuadriflowRemeshData *qrd,
   }
 
   /* Setup mesh boundary constraints if needed */
-  if (field.flag_preserve_boundary) {
+  if (field.flag_preserve_boundary || use_guides) {
     Hierarchy &mRes = field.hierarchy;
     mRes.clearConstraints();
     for (uint32_t i = 0; i < 3 * mRes.mF.cols(); ++i) {
@@ -156,6 +291,9 @@ void QFLOW_quadriflow_remesh(QuadriflowRemeshData *qrd,
           mRes.mCQw[0][i0] = mRes.mCQw[0][i1] = mRes.mCOw[0][i0] = mRes.mCOw[0][i1] = 1.0;
         }
       }
+    }
+    if (use_guides) {
+      qrd->out_totguide_edges_applied = apply_guides(field, *qrd, vertexMap);
     }
     mRes.propagateConstraints();
   }
@@ -176,7 +314,10 @@ void QFLOW_quadriflow_remesh(QuadriflowRemeshData *qrd,
     return;
   }
 
-  Optimizer::optimize_scale(field.hierarchy, field.rho, field.flag_adaptive_scale);
+  Optimizer::optimize_scale(field.hierarchy,
+                            field.rho,
+                            field.flag_adaptive_scale || field.flag_custom_density,
+                            field.flag_custom_density);
   field.flag_adaptive_scale = 1;
 
   Optimizer::optimize_positions(field.hierarchy, field.flag_adaptive_scale);

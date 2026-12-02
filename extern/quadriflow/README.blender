@@ -2,5 +2,7 @@ Project: QuadriFlow
 URL: https://github.com/hjwdzh/QuadriFlow
 License: SPDX:MIT
 Upstream version: 27a6867
-Local modifications: Apply patches/blender.patch
+Local modifications: Apply patches/blender.patch, then patches/agent_guides.patch (BlenderAgent:
+  per-vertex density through `rho` and `flag_custom_density`; guide constraints live in
+  intern/quadriflow/quadriflow_capi.cpp)
 Copyright: Copyright (c) 2018 Jingwei Huang, Yichao Zhou, Matthias Niessner, Jonathan Shewchuk and Leonidas Guibas. All rights reserved.

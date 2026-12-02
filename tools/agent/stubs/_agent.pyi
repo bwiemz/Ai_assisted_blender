@@ -60,6 +60,16 @@ def sculpt_stroke(
     layer_key: str | None = None,
     invert: bool = False,
 ) -> dict[str, Any]: ...
+def quad_remesh(
+    mesh: Mesh,
+    target_faces: int,
+    *,
+    guide_edges: Any = None,
+    density: Any = None,
+    preserve_sharp: bool = False,
+    preserve_boundary: bool = True,
+    seed: int = 0,
+) -> dict[str, Any]: ...
 def checkpoint_push(name: str, context: Context, /) -> int: ...
 def checkpoint_restore(name: str, context: Context, /) -> None: ...
 def checkpoint_drop(name: str, /) -> None: ...
