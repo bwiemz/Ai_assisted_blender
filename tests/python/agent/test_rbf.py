@@ -13,12 +13,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, override
+from unittest import mock
 
 import bpy
 import numpy as np
 from agent import _posing, skin
 from agent.rig import rbf
-from mathutils import Matrix, Quaternion
+from mathutils import Matrix, Quaternion, Vector
 from test_skin import TWO_BONES, armature, mesh_object, place, pose_bones
 
 REST = (1.0, 0.0, 0.0, 0.0)
@@ -162,16 +163,125 @@ class PoseDriverTest(unittest.TestCase):
                     sorted(p for p in key.keys() if p.startswith("agent_rbf:")),  # noqa: SIM118
                     sum(len(c.driver.variables) for c in drivers if c.driver is not None))
 
-        renamed = [ELBOW_POSES[0], {**ELBOW_POSES[1], "name": "bent"}]
-        rbf.add_pose_driver(self.arm, self.body, "elbow", ["upper"], renamed)
         expected = state()
-        self.assertTrue(any(":bent:" in p for p in expected[1]))
+        self.assertEqual(expected[1], ["agent_rbf:elbow:p0", "agent_rbf:elbow:p0:b0", "agent_rbf:elbow:p1",
+                                       "agent_rbf:elbow:p1:b0"])
+        # Broken by hand (its first angle driver and its properties deleted): what is left is
+        # replaced, not added to.
+        first = key.animation_data.drivers.find('["agent_rbf:elbow:p0:b0"]')
+        assert first is not None
+        key.animation_data.drivers.remove(first)
+        for prop in expected[1]:
+            del key[prop]
+        rbf.add_pose_driver(self.arm, self.body, "elbow", ["upper"], ELBOW_POSES)
+        self.assertEqual(state(), expected)
+        renamed = [ELBOW_POSES[0], {**ELBOW_POSES[1], "name": "bent"}]
         rbf.add_pose_driver(self.arm, self.body, "elbow", ["upper"], renamed, radius=1.0)
         self.assertEqual(state(), expected)  # Replaced: nothing left over from either version.
-        self.assertFalse(any(":bent90" in p for p in expected[1]))
         self.assertEqual(json.loads(self.arm["agent_rbf"]["elbow"])["radius"], 1.0)
         self.set_upper(90.0)
         self.assertAlmostEqual(shape_value(self.body, "elbow_fix"), 1.0, delta=0.02)
+        # Found by its drivers even when the mesh and the shape key were renamed.
+        self.body.name = "Renamed"
+        key.key_blocks["elbow_fix"].name = "fix_renamed"
+        with tempfile.TemporaryDirectory() as folder:
+            (driver,) = rbf.export_pose_drivers(self.arm, Path(folder) / "d.json")["drivers"]
+        self.assertEqual((driver["mesh"], [p["curve"] for p in driver["poses"]]), ("Renamed", [None, "fix_renamed"]))
+        # Replacing it then removes all of it, the renamed shape key's driver too, and drives the
+        # shape key the poses name (made again).
+        rbf.add_pose_driver(self.arm, self.body, "elbow", ["upper"], renamed)
+        self.assertEqual(state(), expected)
+        self.assertAlmostEqual(shape_value(self.body, "elbow_fix"), 1.0, delta=0.02)
+        self.assertAlmostEqual(shape_value(self.body, "fix_renamed"), 0.0, delta=1e-6)
+
+    def test_moving_a_driver_to_another_mesh(self) -> None:
+        rbf.add_pose_driver(self.arm, self.body, "elbow", ["upper"], ELBOW_POSES)
+        self.set_upper(90.0)
+        self.assertAlmostEqual(shape_value(self.body, "elbow_fix"), 1.0, delta=0.02)
+        other = mesh_object("Other", [(0.2, 0.0, 2.0, 9, True)])
+        skin.bind(other, self.arm)
+        rbf.add_pose_driver(self.arm, other, "elbow", ["upper"], ELBOW_POSES)
+        key = key_of(self.body)
+        self.assertEqual([p for p in key.keys() if p.startswith("agent_rbf")], [])  # noqa: SIM118
+        self.assertTrue(key.animation_data is None or len(key.animation_data.drivers) == 0)
+        self.assertAlmostEqual(shape_value(self.body, "elbow_fix"), 0.0, delta=1e-6)  # Off, not stuck on.
+        self.assertAlmostEqual(shape_value(other, "elbow_fix"), 1.0, delta=0.02)
+
+    def test_names(self) -> None:
+        """Names of any length or with quotes: properties are named by index."""
+        long_bones = [("l" * 60, None, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)), ("u" * 60, "l" * 60, (0.0, 0.0, 1.0),
+                                                                          (0.0, 0.0, 2.0))]
+        arm = armature("Long", long_bones)
+        body = mesh_object("Body", [(0.2, 0.0, 2.0, 9, True)])
+        skin.bind(body, arm)
+        shape = 'fix "quoted" \\ back'
+        poses = [ELBOW_POSES[0], {"name": "p" * 80, "rotations": {"u" * 60: bend(90.0)}, "shape_key": shape}]
+        rbf.add_pose_driver(arm, body, "n" * 40, ["u" * 60], poses)
+        pose_bones(arm)["u" * 60].rotation_quaternion = bend(90.0)
+        self.assertAlmostEqual(shape_value(body, shape), 1.0, delta=0.02)
+        with self.assertRaisesRegex(ValueError, "too long"):
+            rbf.add_pose_driver(arm, body, "n" * 50, ["u" * 60], poses)
+        with self.assertRaisesRegex(ValueError, "':'"):
+            rbf.add_pose_driver(arm, body, "a:b", ["u" * 60], poses)
+        with self.assertRaisesRegex(ValueError, "longer than 63"):
+            rbf.add_pose_driver(arm, body, "x", ["u" * 60], [poses[0], {**poses[1], "shape_key": "s" * 64}])
+
+    def test_shape_keys_have_one_driver(self) -> None:
+        rbf.add_pose_driver(self.arm, self.body, "elbow", ["upper"], ELBOW_POSES)
+        key = key_of(self.body)
+        with self.assertRaisesRegex(ValueError, "already driven"):  # By another pose driver.
+            rbf.add_pose_driver(self.arm, self.body, "other", ["upper"], ELBOW_POSES)
+        self.body.shape_key_add(name="mine", from_mix=False)
+        key.driver_add('key_blocks["mine"].value')
+        with self.assertRaisesRegex(ValueError, "already driven"):  # By the user.
+            rbf.add_pose_driver(self.arm, self.body, "other", ["upper"],
+                                [ELBOW_POSES[0], {**ELBOW_POSES[1], "shape_key": "mine"}])
+        with self.assertRaisesRegex(ValueError, "repeated shape keys"):
+            rbf.add_pose_driver(self.arm, self.body, "other", ["upper"], [
+                {**ELBOW_POSES[0], "shape_key": "a"}, {**ELBOW_POSES[1], "shape_key": "a"}])
+        other = armature("Other", TWO_BONES)
+        with self.assertRaisesRegex(ValueError, "already has a pose driver 'elbow' of 'Rig'"):
+            rbf.add_pose_driver(other, self.body, "elbow", ["upper"], [ELBOW_POSES[0], {**ELBOW_POSES[1],
+                                                                                        "shape_key": "b"}])
+        self.assertEqual(sorted(key.key_blocks.keys()), ["Basis", "elbow_fix", "mine"])
+        self.assertEqual(list(self.arm["agent_rbf"].keys()), ["elbow"])
+        self.assertIsNone(other.get("agent_rbf"))
+
+    def test_a_failure_while_building_leaves_nothing(self) -> None:
+        self.body.shape_key_add(name="Basis", from_mix=False)
+        calls = 0
+
+        def failing(*args: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise RuntimeError("injected")
+            original(*args)
+
+        original = rbf._prop_variable  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(rbf, "_prop_variable", failing), self.assertRaisesRegex(RuntimeError, "injected"):
+            rbf.add_pose_driver(self.arm, self.body, "elbow", ["upper"], ELBOW_POSES)
+        key = key_of(self.body)
+        self.assertEqual(list(key.key_blocks.keys()), ["Basis"])
+        self.assertEqual([p for p in key.keys() if p.startswith("agent_rbf")], [])  # noqa: SIM118
+        self.assertTrue(key.animation_data is None or len(key.animation_data.drivers) == 0)
+        self.assertIsNone(self.arm.get("agent_rbf"))
+        # And on a mesh without shape keys, not even the basis stays.
+        bare = mesh_object("Bare", [(0.2, 0.0, 2.0, 9, True)])
+        calls = 0
+        with mock.patch.object(rbf, "_prop_variable", failing), self.assertRaises(RuntimeError):
+            rbf.add_pose_driver(self.arm, bare, "elbow", ["upper"], ELBOW_POSES)
+        assert isinstance(bare.data, bpy.types.Mesh)
+        self.assertIsNone(bare.data.shape_keys)
+
+    def test_a_failure_keeps_the_old_driver(self) -> None:
+        rbf.add_pose_driver(self.arm, self.body, "elbow", ["upper"], ELBOW_POSES)
+        with self.assertRaisesRegex(ValueError, "basis"):
+            rbf.add_pose_driver(self.arm, self.body, "elbow", ["upper"],
+                                [ELBOW_POSES[0], {**ELBOW_POSES[1], "shape_key": "Basis"}])
+        self.set_upper(90.0)
+        self.assertAlmostEqual(shape_value(self.body, "elbow_fix"), 1.0, delta=0.02)
+        self.assertEqual(json.loads(self.arm["agent_rbf"]["elbow"])["poses"][1]["shape_key"], "elbow_fix")
 
     def test_bad_input(self) -> None:
         def add(poses: list[dict[str, Any]], **kwargs: Any) -> None:
@@ -200,6 +310,8 @@ class PoseDriverTest(unittest.TestCase):
             add(many)
         with self.assertRaises(TypeError):
             rbf.add_pose_driver(self.body, self.body, "x", ["upper"], ELBOW_POSES)
+        with self.assertRaisesRegex(ValueError, "basis"):  # The name the basis would get.
+            add([ELBOW_POSES[0], {**ELBOW_POSES[1], "shape_key": "Basis"}])
         # Nothing was made.
         assert isinstance(self.body.data, bpy.types.Mesh)
         self.assertIsNone(self.body.data.shape_keys)
@@ -285,23 +397,53 @@ class CorrectiveTest(unittest.TestCase):
         lost, after = rest_volume - volume(body, bent), rest_volume - volume(body, fixed)
         self.assertGreater(lost, 0.05 * rest_volume)  # Linear blend skinning collapses the joint.
         self.assertLess(abs(after), 0.2 * lost)
+        # Again (with the fix on): measured without it, so the same shape, not a doubled one.
+        first, again = np.zeros(len(body.data.vertices) * 3), np.zeros(len(body.data.vertices) * 3)
+        block.data.foreach_get("co", first)
+        rbf.volume_fix(body, arm, {"upper": bend(100.0)}, "elbow").data.foreach_get("co", again)
+        np.testing.assert_allclose(again, first, atol=1e-5)
 
     def test_bad_input(self) -> None:
         body = mesh_object("Tube", [(0.2, 0.0, 2.0, 9, True)])
         arm = armature("Rig", TWO_BONES)
         skin.bind(body, arm)
         co, _normals = self.posed(body, arm, 30.0)
+        upper = {"upper": bend(30.0)}
+
+        def wrong(p: np.ndarray) -> np.ndarray:
+            return p[:-1]
+
         with self.assertRaisesRegex(ValueError, "no bones nope"):
             rbf.make_corrective(body, arm, {"nope": REST}, "fix", co)
         with self.assertRaisesRegex(ValueError, "positions"):
-            rbf.make_corrective(body, arm, {"upper": bend(30.0)}, "fix", co[:-1])
+            rbf.make_corrective(body, arm, upper, "fix", co[:-1])
+        with self.assertRaisesRegex(ValueError, "positions"):  # Found once posed.
+            rbf.make_corrective(body, arm, upper, "fix", wrong)
+        with self.assertRaisesRegex(ValueError, "not finite"):
+            rbf.make_corrective(body, arm, upper, "fix", co * np.nan)
         with self.assertRaisesRegex(ValueError, "basis"):
-            rbf.make_corrective(body, arm, {"upper": bend(30.0)}, "Basis", co)
+            rbf.make_corrective(body, arm, upper, "Basis", co)
         with self.assertRaisesRegex(ValueError, "no vertex group"):
-            rbf.volume_fix(body, arm, {"upper": bend(30.0)}, "nope")
+            rbf.volume_fix(body, arm, upper, "nope")
         with self.assertRaises(TypeError):
             rbf.make_corrective(arm, arm, {}, "fix", co)
-        self.assertEqual(sorted(key_of(body).key_blocks.keys()), ["Basis", "fix"])
+        assert isinstance(body.data, bpy.types.Mesh)
+        self.assertIsNone(body.data.shape_keys)  # Nothing was made, not even a basis.
+        # Nor with shape keys, and existing ones keep their settings.
+        body.shape_key_add(name="Basis", from_mix=False)
+        other = body.shape_key_add(name="other", from_mix=False)
+        relative = body.shape_key_add(name="relative", from_mix=False)
+        relative.relative_key = other
+        limited = body.shape_key_add(name="limited", from_mix=False)
+        limited.vertex_group = body.vertex_groups[0].name
+        with self.assertRaisesRegex(ValueError, "positions"):
+            rbf.make_corrective(body, arm, upper, "fix", wrong)
+        with self.assertRaisesRegex(ValueError, "relative to 'other'"):
+            rbf.make_corrective(body, arm, upper, "relative", co)
+        with self.assertRaisesRegex(ValueError, "vertex group"):
+            rbf.make_corrective(body, arm, upper, "limited", co)
+        self.assertEqual(list(key_of(body).key_blocks.keys()), ["Basis", "other", "relative", "limited"])
+        self.assertFalse(any(block.mute for block in key_of(body).key_blocks))
 
 
 class ExportTest(unittest.TestCase):
@@ -322,20 +464,6 @@ class ExportTest(unittest.TestCase):
         self.assertEqual((driver["name"], driver["mesh"], driver["driver_bones"]), ("elbow", "Tube", ["upper"]))
         self.assertEqual([p["curve"] for p in driver["poses"]], [None, "elbow_fix"])
         np.testing.assert_allclose(driver["poses"][1]["rotations"]["upper"], bend(90.0), atol=1e-6)
-        # A rolled bone: its X axis is world Y, so the rotation is about Y (which mirroring keeps).
-        rolled = armature("Rolled", TWO_BONES)
-        data = rolled.data
-        assert isinstance(data, bpy.types.Armature)
-        bpy.context.view_layer.objects.active = rolled
-        bpy.ops.object.mode_set(mode='EDIT')
-        data.edit_bones["upper"].roll = math.pi / 2
-        bpy.ops.object.mode_set(mode='OBJECT')
-        rbf.add_pose_driver(rolled, body, "elbow", ["upper"], ELBOW_POSES)
-        with tempfile.TemporaryDirectory() as folder:
-            x, y, z, w = rbf.export_pose_drivers(rolled, Path(folder) / "d.json")["drivers"][0]["poses"][1][
-                "ue_rotations"]["upper"]
-        np.testing.assert_allclose([abs(x), abs(y), abs(z), w], [0.0, math.sin(math.pi / 4), 0.0, math.cos(math.pi / 4)],
-                                   atol=1e-5)
         # 90 degrees about the bone's X axis, which for this upright bone is world +X. Mirroring Y
         # (Blender to UE) makes it -90 degrees about X: (X, Y, Z, W) = (-sin 45, 0, 0, cos 45).
         x, y, z, w = driver["poses"][1]["ue_rotations"]["upper"]
@@ -344,6 +472,29 @@ class ExportTest(unittest.TestCase):
         self.assertAlmostEqual(y, 0.0, places=5)
         self.assertAlmostEqual(z, 0.0, places=5)
         self.assertEqual(len(driver["weights"]), 2)
+
+    def test_export_generic_bone(self) -> None:
+        """A bone in no special direction, rolled: its local X axis (the axis of the posed
+        rotation) in armature space, mirrored in Y: (X, Y, Z, W) = (-s ax, s ay, -s az, c)."""
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 9, True)])
+        arm = armature("Rig", [("bone", None, (0.0, 0.0, 0.0), (0.3, 0.5, 0.8))])
+        data = arm.data
+        assert isinstance(data, bpy.types.Armature)
+        bpy.context.view_layer.objects.active = arm
+        bpy.ops.object.mode_set(mode='EDIT')
+        data.edit_bones["bone"].roll = 0.7
+        bpy.ops.object.mode_set(mode='OBJECT')
+        rbf.add_pose_driver(arm, body, "elbow", ["bone"], [
+            {"name": "rest", "rotations": {}, "shape_key": None},
+            {"name": "bent", "rotations": {"bone": bend(90.0)}, "shape_key": "fix"}])
+        with tempfile.TemporaryDirectory() as folder:
+            (driver,) = rbf.export_pose_drivers(arm, Path(folder) / "d.json")["drivers"]
+        ax, ay, az = (data.bones["bone"].matrix_local.to_3x3() @ Vector((1.0, 0.0, 0.0))).normalized().to_tuple()
+        self.assertGreater(min(abs(ax), abs(ay), abs(az)), 0.1)  # No axis is trivially zero.
+        s, c = math.sin(math.pi / 4), math.cos(math.pi / 4)
+        np.testing.assert_allclose(driver["poses"][1]["ue_rotations"]["bone"], [-s * ax, s * ay, -s * az, c],
+                                   atol=1e-5)
 
 
 if __name__ == "__main__":
