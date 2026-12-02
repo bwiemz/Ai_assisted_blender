@@ -25,6 +25,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <new>
 
 #include "BLI_array.hh"
 #include "BLI_kdopbvh.hh"
@@ -230,7 +231,7 @@ static int color_constraints(const Span<Distance> constraints,
 /** Each particle's neighbours up to two constraint hops away, sorted: they never contact. */
 static void two_ring(const Span<Distance> constraints,
                      const int64_t particles,
-                     Array<int> &r_offsets,
+                     Array<int64_t> &r_offsets,
                      Array<int> &r_ring)
 {
   Array<Vector<int>> one(particles);
@@ -250,9 +251,9 @@ static void two_ring(const Span<Distance> constraints,
       ring.resize(std::unique(ring.begin(), ring.end()) - ring.begin());
     }
   });
-  r_offsets = Array<int>(particles + 1, 0);
+  r_offsets = Array<int64_t>(particles + 1, 0);
   for (const int64_t i : IndexRange(particles)) {
-    r_offsets[i + 1] = r_offsets[i] + int(two[i].size());
+    r_offsets[i + 1] = r_offsets[i] + two[i].size();
   }
   r_ring = Array<int>(r_offsets.last());
   for (const int64_t i : IndexRange(particles)) {
@@ -274,7 +275,7 @@ static uint64_t cell_hash(const int3 &cell)
 static void solve_contacts(MutableSpan<float3> x,
                            const Span<float> w,
                            const float radius,
-                           const Span<int> ring_offsets,
+                           const Span<int64_t> ring_offsets,
                            const Span<int> ring,
                            Array<float3> &delta)
 {
@@ -489,7 +490,8 @@ static Report solve(MutableSpan<float3> x,
   const int64_t n = x.size();
   Array<int> order, offsets;
   report.colors = color_constraints(constraints, n, order, offsets);
-  Array<int> ring_offsets, ring;
+  Array<int64_t> ring_offsets;
+  Array<int> ring;
   if (s.self_radius > 0.0f) {
     two_ring(constraints, n, ring_offsets, ring);
   }
@@ -625,6 +627,17 @@ static bool check_indices(const Span<int> indices, const int64_t n, const char *
   return true;
 }
 
+static bool check_finite(const Span<float> values, const char *name)
+{
+  for (const float value : values) {
+    if (!std::isfinite(value)) {
+      value_error("%s: every value must be finite, found %g", name, value);
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool check_non_negative(const Span<float> values, const char *name)
 {
   for (const float value : values) {
@@ -714,6 +727,11 @@ static bool collider_from_py(PyObject *item, const int64_t index, Collider &r_co
   }
   if (pos.size() % 3 != 0 || tris.size() % 3 != 0) {
     value_error("colliders[%lld]: positions and tris must hold whole triples", (long long)index);
+    return false;
+  }
+  if (!check_finite(pos.span<float>(), "collider positions") ||
+      !check_finite(end.span<float>(), "collider end_positions"))
+  {
     return false;
   }
   const int64_t verts = pos.size() / 3;
@@ -964,6 +982,9 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
   {
     return nullptr;
   }
+  if (!check_finite(Span<float>(&gravity.x, 3), "gravity")) {
+    return nullptr;
+  }
 
   Vector<Distance> constraints;
   const float zero = 0.0f;
@@ -1024,11 +1045,8 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
                        (long long)(pins.size() * 3),
                        (long long)pin_targets.size());
   }
-  for (const int64_t k : pins.index_range()) {
-    w[pins[k]] = 0.0f;
-    if (!pin_targets.is_empty()) {
-      x[pins[k]] = float3(pin_targets.slice(3 * k, 3).data());
-    }
+  if (!check_finite(pin_targets, "pin_targets")) {
+    return nullptr;
   }
 
   Array<float3> v_local;
@@ -1038,6 +1056,9 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
       return value_error("velocities: expected %lld values (3 per particle), got %lld",
                          (long long)(3 * n),
                          (long long)velocities_buf.size());
+    }
+    if (!check_finite(velocities_buf.span<float>(), "velocities")) {
+      return nullptr;
     }
     v = MutableSpan<float3>(
         reinterpret_cast<float3 *>(velocities_buf.mutable_span<float>().data()), n);
@@ -1070,6 +1091,14 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
                        (long long)work);
   }
 
+  /* Everything is valid: only now write to the caller's positions. */
+  for (const int64_t k : pins.index_range()) {
+    w[pins[k]] = 0.0f;
+    if (!pin_targets.is_empty()) {
+      x[pins[k]] = float3(pin_targets.slice(3 * k, 3).data());
+    }
+  }
+
   Settings settings;
   settings.gravity = gravity;
   settings.dt = float(dt);
@@ -1082,10 +1111,20 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
   settings.attach_ramp = attach_ramp;
 
   Report report;
+  bool out_of_memory = false;
   const auto t0 = std::chrono::steady_clock::now();
   Py_BEGIN_ALLOW_THREADS;
-  report = solve(x, v, w, constraints, attach_target, colliders, settings);
+  /* An exception must not cross back into Python without the GIL. */
+  try {
+    report = solve(x, v, w, constraints, attach_target, colliders, settings);
+  }
+  catch (const std::bad_alloc &) {
+    out_of_memory = true;
+  }
   Py_END_ALLOW_THREADS;
+  if (out_of_memory) {
+    return PyErr_NoMemory();
+  }
   const double seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 

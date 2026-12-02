@@ -239,6 +239,51 @@ class DrapeTest(unittest.TestCase):
         plain = bpy.data.objects.new("Plain", bpy.data.meshes.new("Plain"))
         with self.assertRaisesRegex(ValueError, "build_pattern"):
             garment.drape(plain, self.body)
+        with self.assertRaisesRegex(ValueError, "gravity"):
+            garment.drape(skirt, self.body, gravity=math.nan)
+
+    def test_edited_pattern_refused(self) -> None:
+        skirt = dressed(self.body)
+        before = evaluated_world(skirt)
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(mesh_of(skirt))
+            bm.verts.ensure_lookup_table()
+            bmesh.ops.delete(bm, geom=[bm.verts[0]], context='VERTS')
+            bm.to_mesh(mesh_of(skirt))
+        finally:
+            bm.free()
+        with self.assertRaisesRegex(ValueError, "vertices"):
+            garment.drape(skirt, self.body)
+        with self.assertRaisesRegex(ValueError, "vertices"):
+            garment.weld_seams(skirt)
+        self.assertEqual(len(evaluated_world(skirt)), len(before) - 1)
+
+    def test_weld_twice_says_why(self) -> None:
+        skirt = dressed(self.body)
+        garment.weld_seams(skirt)
+        with self.assertRaisesRegex(ValueError, "welded already"):
+            garment.weld_seams(skirt)
+
+    def test_arrange_humanoid_undoes_partial_work(self) -> None:
+        data = bpy.data.armatures.new("Humanoid")
+        rig = bpy.data.objects.new("Humanoid", data)
+        bpy.context.collection.objects.link(rig)
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode='EDIT')
+        for name, z0, z1 in (("pelvis", -0.1, 0.1), ("spine_02", 0.1, 0.3), ("neck_01", 0.45, 0.55)):
+            bone = data.edit_bones.new(name)
+            bone.head = BODY_MATRIX @ Vector((0.0, 0.0, z0))
+            bone.tail = BODY_MATRIX @ Vector((0.0, 0.0, z1))
+        bpy.ops.object.mode_set(mode='OBJECT')
+        skirt = dressed(self.body)
+        before = evaluated_world(skirt)
+        with self.assertRaisesRegex(ValueError, "slot"):
+            garment.arrange_humanoid(skirt, rig, self.body, {"front": "hips_front", "back": "hips_bak"})
+        # The front panel arranges, then the back's leg slot needs bones this rig lacks.
+        with self.assertRaisesRegex(ValueError, "thigh_l|foot_l|calf_l"):
+            garment.arrange_humanoid(skirt, rig, self.body, {"front": "hips_front", "back": "leg_l_back"})
+        np.testing.assert_allclose(evaluated_world(skirt), before, atol=1e-6)
 
     def _rig(self) -> bpy.types.Object:
         data = bpy.data.armatures.new("Rig")

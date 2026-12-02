@@ -188,9 +188,24 @@ class XpbdTest(unittest.TestCase):
             ({"attach": np.array([[0, 1]], dtype=np.int32),
               "attach_rest": np.array([0.0, 0.0], dtype=np.float32)}, "attach_rest"),
         ]
+        nan3 = np.array([math.nan, 0.0, 0.0], dtype=np.float32)
+        bad_tri = (np.array([0, 0, 0, 1, 0, 0, 0, 1, math.inf], dtype=np.float32), np.array([0, 1, 2], dtype=np.int32))
+        cases += [
+            ({"gravity": (0.0, 0.0, math.nan)}, "gravity"),
+            ({"pins": np.array([4], dtype=np.int32), "pin_targets": nan3}, "pin_targets"),
+            ({"velocities": np.full(27, math.inf, dtype=np.float32)}, "velocities"),
+            ({"colliders": [bad_tri]}, "collider positions"),
+            # Pins are valid, but a later argument is not: the positions must stay untouched.
+            ({"pins": np.array([4], dtype=np.int32), "pin_targets": np.ones(3, dtype=np.float32),
+              "velocities": np.zeros(5, dtype=np.float32)}, "velocities"),
+        ]
         for kwargs, needle in cases:
             with self.subTest(needle=needle, kwargs=list(kwargs)), self.assertRaisesRegex(ValueError, needle):
-                _agent.xpbd_solve(c.positions.copy(), inv_mass, **kwargs)
+                positions = c.positions.copy()
+                try:
+                    _agent.xpbd_solve(positions, inv_mass, **kwargs)
+                finally:
+                    np.testing.assert_array_equal(positions, c.positions, "a failed call leaves positions alone")
         with self.assertRaisesRegex(ValueError, "inv_mass"):
             _agent.xpbd_solve(c.positions.copy(), np.ones(8, dtype=np.float32))
         with self.assertRaises(TypeError):

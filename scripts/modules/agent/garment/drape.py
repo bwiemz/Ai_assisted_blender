@@ -33,7 +33,7 @@ from mathutils.bvhtree import BVHTree
 
 from ..schema import suggest
 from .fabric import FABRICS, Fabric
-from .pattern import pattern_of, seam_pairs
+from .pattern import pattern_of, require_unchanged, seam_pairs
 
 __all__ = ("SLOTS", "arrange", "arrange_humanoid", "bind_to_avatar", "drape", "weld_seams")
 
@@ -87,6 +87,7 @@ def _pattern_data(garment: bpy.types.Object) -> tuple[F64, npt.NDArray[np.int64]
     co_attr, panel_attr = mesh.attributes["pattern_co"], mesh.attributes["panel"]
     if not isinstance(co_attr, bpy.types.Float2Attribute) or not isinstance(panel_attr, bpy.types.IntAttribute):
         raise TypeError(f"{garment.name!r}'s pattern_co / panel attributes have the wrong types")
+    require_unchanged(garment)
     co = np.zeros(len(mesh.vertices) * 2, dtype=np.float64)
     co_attr.data.foreach_get("vector", co)
     ids = np.zeros(len(mesh.vertices), dtype=np.int64)
@@ -241,10 +242,27 @@ def arrange_humanoid(garment: bpy.types.Object, armature: bpy.types.Object, avat
     -Y axis. See ``arrange`` for how each panel is placed.
 
     :return: Panel name to the radius used.
-    :raises ValueError: For an unknown slot or a bone the slot needs that the armature lacks.
+    :raises ValueError: For an unknown slot or panel, or a bone a slot needs that the armature
+        lacks. The garment is left as it was.
     """
     if armature.type != 'ARMATURE':
         raise TypeError(f"armature must be an armature object, not {armature.type}")
+    for slot in slots.values():
+        if slot not in SLOTS:
+            raise ValueError(f"unknown slot {slot!r}{suggest(slot, SLOTS)}; slots: {', '.join(SLOTS)}")
+    mesh = _mesh(garment, "garment")
+    before = _positions(mesh)
+    try:
+        return _arrange_slots(garment, armature, avatar, slots, clearance)
+    except BaseException:
+        if len(mesh.vertices) == len(before) and mesh.shape_keys is None:
+            mesh.vertices.foreach_set("co", before.astype(np.float32).ravel())
+            mesh.update()
+        raise
+
+
+def _arrange_slots(garment: bpy.types.Object, armature: bpy.types.Object, avatar: bpy.types.Object,
+                   slots: Mapping[str, str], clearance: float) -> dict[str, float]:
     front = armature.matrix_world.to_3x3() @ Vector((0.0, -1.0, 0.0))
     pelvis = _need(armature, ("pelvis", "hips", "Hips"))
     neck = _need(armature, ("neck_01", "neck", "head"))
@@ -252,8 +270,6 @@ def arrange_humanoid(garment: bpy.types.Object, armature: bpy.types.Object, avat
     up = (neck - pelvis).normalized()
     radii: dict[str, float] = {}
     for panel, slot in slots.items():
-        if slot not in SLOTS:
-            raise ValueError(f"unknown slot {slot!r}{suggest(slot, SLOTS)}; slots: {', '.join(SLOTS)}")
         side = math.pi if slot.endswith("back") else 0.0
         span = math.pi
         if slot.startswith("torso"):
@@ -344,13 +360,17 @@ def drape(garment: bpy.types.Object, avatar: bpy.types.Object, *, colliders: Seq
     :return: The solver's report for the settled garment (``max_edge_strain``,
         ``mean_edge_strain``, ``min_collider_distance``, ``penetrations``, ``seconds`` of both
         phases) plus ``seam_gap_max`` (metres between the farthest seam pair).
-    :raises ValueError: For a garment that is not a pattern, has shape keys or was welded, an
-        unknown fabric, a negative layer or step count, or ``substeps`` below 1.
+    :raises ValueError: For a garment that is not a pattern, has shape keys, was welded or had
+        vertices added or removed since ``build_pattern``, an unknown fabric, a negative layer
+        or step count, ``substeps`` below 1, gravity that is not finite, a collider with
+        non-finite vertices, or a solve that diverged (the garment is then unchanged).
     """
     mesh = _mesh(garment, "garment")
     _mesh(avatar, "avatar")
     if layer < 0 or sew_steps < 0 or settle_steps < 0 or substeps < 1:
         raise ValueError("layer and step counts must not be negative, and substeps must be at least 1")
+    if not math.isfinite(gravity):
+        raise ValueError(f"gravity must be finite, got {gravity}")
     if mesh.shape_keys is not None:
         raise ValueError(f"{garment.name!r} has shape keys; drape it before adding any")
     panels, _ = pattern_of(garment)
@@ -423,6 +443,9 @@ def drape(garment: bpy.types.Object, avatar: bpy.types.Object, *, colliders: Seq
                                gravity=(0.0, 0.0, -gravity), damping=damping, **common)
     report["seconds"] = seconds + report["seconds"]
     final = positions.reshape(-1, 3).astype(np.float64)
+    if not np.isfinite(final).all():
+        raise ValueError(f"draping {garment.name!r} diverged (non-finite positions); the garment is unchanged. "
+                         "Try more substeps or stiffer fabric")
     gaps = np.linalg.norm(final[pairs[:, 0]] - final[pairs[:, 1]], axis=1) if len(pairs) else np.zeros(1)
     report["seam_gap_max"] = float(gaps.max())
     _set_world_positions(garment, final)
@@ -462,8 +485,12 @@ def weld_seams(garment: bpy.types.Object) -> int:
         bm.from_mesh(mesh)
         bm.verts.ensure_lookup_table()
         targetmap: dict[_Element, _Element] = {}
-        for root in np.unique(roots[roots != np.arange(len(roots))]):
-            members = np.flatnonzero(roots == root)
+        order = np.argsort(roots, kind="stable")
+        starts = np.flatnonzero(np.r_[True, roots[order][1:] != roots[order][:-1]])
+        for members in np.split(order, starts[1:]):
+            if len(members) < 2:
+                continue
+            root = int(roots[members[0]])
             centre = np.mean([_vec(bm.verts[int(m)].co).to_tuple() for m in members], axis=0)
             bm.verts[int(root)].co = Vector((float(centre[0]), float(centre[1]), float(centre[2])))
             for m in members:
@@ -478,6 +505,7 @@ def weld_seams(garment: bpy.types.Object) -> int:
         if key in garment:
             del garment[key]
     garment["agent_welded"] = True
+    garment["agent_pattern_vertices"] = len(mesh.vertices)
     return len(targetmap)
 
 

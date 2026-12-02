@@ -349,8 +349,8 @@ def build_pattern(panels: Sequence[Panel], seams: Sequence[Seam] = (), *, edge_l
     - point attributes ``pattern_co`` (FLOAT2: the point in its panel's pattern space, metres)
       and ``panel`` (INT: the panel's index);
     - custom properties ``agent_seams`` (vertex index pairs, flattened), ``agent_seam_index``
-      (the seam each pair belongs to) and ``agent_pattern`` (the panels and seams as JSON; see
-      ``pattern_of``).
+      (the seam each pair belongs to), ``agent_pattern`` (the panels and seams as JSON; see
+      ``pattern_of``) and ``agent_pattern_vertices`` (the vertex count the seams index into).
 
     The object is linked into the active collection.
 
@@ -426,6 +426,7 @@ def build_pattern(panels: Sequence[Panel], seams: Sequence[Seam] = (), *, edge_l
                 pair_seam.append(index)
     obj["agent_seams"] = pairs
     obj["agent_seam_index"] = pair_seam
+    obj["agent_pattern_vertices"] = len(mesh.vertices)
     obj["agent_pattern"] = json.dumps({
         "panels": [{"name": p.name, "outline": [list(pt) for pt in p.outline], "grain": p.grain,
                     "fabric": p.fabric} for p in panels],
@@ -451,11 +452,33 @@ def pattern_of(obj: bpy.types.Object) -> tuple[list[Panel], list[Seam]]:
     return panels, seams
 
 
+def require_unchanged(obj: bpy.types.Object) -> None:
+    """
+    Raise ``ValueError`` if vertices were added to or removed from ``obj`` since
+    ``build_pattern`` (or ``weld_seams``) recorded its count: its seam pairs and pattern
+    attributes would then name the wrong vertices.
+    """
+    expected = obj.get("agent_pattern_vertices")
+    mesh = obj.data
+    if expected is None or not isinstance(mesh, bpy.types.Mesh):
+        return
+    if len(mesh.vertices) != expected:
+        raise ValueError(f"{obj.name!r} has {len(mesh.vertices)} vertices but its pattern was built with {expected}; "
+                         "rebuild it with agent.garment.build_pattern instead of editing its vertices")
+
+
 def seam_pairs(obj: bpy.types.Object) -> npt.NDArray[np.int32]:
-    """The vertex pairs ``build_pattern`` recorded for ``obj``'s seams, shape (S, 2)."""
+    """
+    The vertex pairs ``build_pattern`` recorded for ``obj``'s seams, shape (S, 2).
+
+    :raises ValueError: If it has none (it was not made by ``build_pattern``, or its seams were
+        welded already), or its vertex count changed since.
+    """
     pairs = obj.get("agent_seams")
     if pairs is None:
-        raise ValueError(f"{obj.name!r} has no seams recorded (not made by agent.garment.build_pattern)")
+        why = "its seams were welded already" if obj.get("agent_welded") else "not made by agent.garment.build_pattern"
+        raise ValueError(f"{obj.name!r} has no seams recorded ({why})")
+    require_unchanged(obj)
     return np.array(list(pairs), dtype=np.int32).reshape(-1, 2)
 
 
