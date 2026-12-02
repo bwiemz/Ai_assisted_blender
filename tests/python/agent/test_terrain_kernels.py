@@ -146,6 +146,15 @@ class ThermalTest(unittest.TestCase):
         self.assertEqual(float(talus[:4, :4].max()), 0.0, "far from the block nothing moves")
         self.assertGreater(result["moved"], 0.0)
 
+    def test_settles_high_up(self) -> None:
+        # The same block on a plateau 2000 m up: float32 heights there are 0.0001 m apart, too
+        # coarse for a fixed settling tolerance, and the run must still end once settled.
+        heights = np.full((64, 64), 2000.0, dtype=np.float32)
+        heights[24:40, 24:40] += 30.0
+        result = _agent.terrain_thermal(heights, 64, 64, talus_angle=35.0, iterations=50000, strength=0.5)
+        self.assertLess(result["iterations"], 50000)
+        self.assertLessEqual(steepest(heights), math.tan(math.radians(36.0)))
+
     def test_cell_size_sets_the_slope(self) -> None:
         # The same 1 m step is a 45 degree slope at 1 m cells and a gentle one at 10 m cells.
         for cell_size, moves in ((1.0, True), (10.0, False)):
@@ -234,6 +243,12 @@ class ArgumentTest(unittest.TestCase):
                        {"evaporate": -0.1}, {"friction": 1.0}):
             with self.assertRaises(ValueError, msg=str(kwargs)):
                 _ = hydraulic(good.copy(), 8, 8, **kwargs)  # pyright: ignore[reportArgumentType]
+        # Runs that would take minutes, with no way to interrupt them, are refused.
+        big = np.zeros((256, 256), dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "minutes"):
+            _ = hydraulic(big, 256, 256, droplets=1 << 30, max_steps=1024, radius=32)
+        with self.assertRaisesRegex(ValueError, "minutes"):
+            _ = thermal(big, 256, 256, iterations=1000000)
         for kwargs in ({"talus_angle": 90.0}, {"iterations": 0}, {"strength": 0.0}):
             with self.assertRaises(ValueError, msg=str(kwargs)):
                 _ = thermal(good.copy(), 8, 8, **kwargs)  # pyright: ignore[reportArgumentType]

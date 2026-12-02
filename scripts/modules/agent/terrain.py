@@ -61,6 +61,8 @@ UNITY_SIZES: tuple[int, ...] = (33, 65, 129, 257, 513, 1025, 2049, 4097)
 # real terrain of the kind (mountains about 28 degrees; dune slip faces about 31).
 _RELIEF = {"MOUNTAINS": 0.10, "HILLS": 0.06, "DUNES": 0.012, "PLATEAU": 0.08}
 _MAX_SIDE = 16384
+_MAX_CELLS = 1 << 26  # as the native kernels: a float32 field of 256 MiB
+_MAX_GENERATE_SIDE = 8192  # generate() works on a square tile of the longer side
 _MAX_MESH_VERTICES = 1 << 24
 _MAX_CANDIDATES = 10_000_000
 _HYDRAULIC_KEYS = frozenset((
@@ -84,9 +86,11 @@ class Heightfield:
     cell_size: float = 1.0
 
     def __post_init__(self) -> None:
+        shape = np.shape(self.data)  # checked before copying
+        if len(shape) != 2 or min(shape) < 2 or max(shape) > _MAX_SIDE or shape[0] * shape[1] > _MAX_CELLS:
+            raise ValueError(f"data must be a 2D grid of 2 to {_MAX_SIDE} cells a side and at most {_MAX_CELLS} "
+                             f"cells, not shape {shape}")
         data = np.array(self.data, dtype=np.float32, order="C")
-        if data.ndim != 2 or min(data.shape) < 2 or max(data.shape) > _MAX_SIDE:
-            raise ValueError(f"data must be a 2D grid of 2 to {_MAX_SIDE} cells a side, not shape {data.shape}")
         if not np.isfinite(data).all():
             raise ValueError("heights must be finite")
         if not (math.isfinite(self.cell_size) and self.cell_size > 0.0):
@@ -244,8 +248,9 @@ def generate(
     :raises ValueError: For an unknown kind, or a size, range, octave count or warp out of range.
     """
     width, height = (size, size) if isinstance(size, int) else size
-    if not (2 <= width <= _MAX_SIDE and 2 <= height <= _MAX_SIDE):
-        raise ValueError(f"size must be 2 to {_MAX_SIDE} cells a side, not {width} x {height}")
+    if not (2 <= width <= _MAX_GENERATE_SIDE and 2 <= height <= _MAX_GENERATE_SIDE):
+        raise ValueError(f"size must be 2 to {_MAX_GENERATE_SIDE} cells a side, not {width} x {height} (the noise "
+                         "is made on a square tile of the longer side); for a bigger field, resample one")
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r} (kinds: {', '.join(KINDS)})")
     if not (math.isfinite(cell_size) and cell_size > 0.0):
@@ -374,30 +379,38 @@ def masks(
     :raises ValueError: If a map's shape is not the field's, or ``flow_exponent`` is outside
         0 to 20.
     """
-    data = hf.data.astype(np.float64)
-    grad_y, grad_x = np.gradient(data, hf.cell_size)
-    steepness = np.hypot(grad_x, grad_y)
-    result: dict[str, F32] = {}
-    result["slope"] = (np.degrees(np.arctan(steepness)) / 90.0).astype(np.float32)
-    raw = _agent.terrain_flow(hf.data, hf.width, hf.height, exponent=flow_exponent)
-    area = np.frombuffer(raw, dtype=np.float32).reshape(data.shape)
-    result["flow"] = np.clip(np.log(area) / math.log(hf.width * hf.height), 0.0, 1.0).astype(np.float32)
+    shape = hf.data.shape
+    eroded: dict[str, F32] = {}
     for name in ("deposition", "erosion", "talus"):
         if eroded_maps is not None and name in eroded_maps:
             values = np.asarray(eroded_maps[name], dtype=np.float32)
-            if values.shape != data.shape:
-                raise ValueError(f"eroded map {name!r} has shape {values.shape}, not the field's {data.shape}")
-            result[name] = _robust_unit(values)
-        else:
-            result[name] = np.zeros(data.shape, dtype=np.float32)
-    laplacian = np.gradient(grad_x, hf.cell_size, axis=1) + np.gradient(grad_y, hf.cell_size, axis=0)
+            if values.shape != shape:
+                raise ValueError(f"eroded map {name!r} has shape {values.shape}, not the field's {shape}")
+            eroded[name] = values
+    result: dict[str, F32] = {}
+    # Flow first (it checks the exponent), then the rest in float32 to keep big fields in memory.
+    area = np.frombuffer(_agent.terrain_flow(hf.data, hf.width, hf.height, exponent=flow_exponent),
+                         dtype=np.float32).reshape(shape)
+    result["flow"] = np.clip(np.log(area) / np.float32(math.log(hf.width * hf.height)), 0.0, 1.0).astype(np.float32)
+    del area
+    for name in ("deposition", "erosion", "talus"):
+        result[name] = _robust_unit(eroded[name]) if name in eroded else np.zeros(shape, dtype=np.float32)
+    cell = np.float32(hf.cell_size)
+    grad_y, grad_x = np.gradient(hf.data, cell)
+    steepness = np.hypot(grad_x, grad_y)
+    result["slope"] = (np.degrees(np.arctan(steepness)) / np.float32(90.0)).astype(np.float32)
+    facing = np.mod(np.arctan2(-grad_x, -grad_y), np.float32(2.0 * math.pi)) / np.float32(2.0 * math.pi)
+    result["aspect"] = np.where(steepness > 0.0, facing, np.float32(0.0)).astype(np.float32)
+    del facing, steepness
+    laplacian = np.gradient(grad_x, cell, axis=1)
+    laplacian += np.gradient(grad_y, cell, axis=0)
+    del grad_x, grad_y
     # Below this, curvature is the float32 rounding of the heights (planes would come out noisy).
-    noise = 1e-5 * max(float(np.abs(data).max()), 1e-6) / hf.cell_size ** 2
+    noise = 1e-5 * max(float(np.abs(hf.data).max()), 1e-6) / hf.cell_size ** 2
     spread = max(float(np.percentile(np.abs(laplacian), 99.0)), noise)
-    result["curvature"] = np.clip(0.5 - laplacian / (2.0 * spread), 0.0, 1.0).astype(np.float32)
-    facing = np.mod(np.arctan2(-grad_x, -grad_y), 2.0 * math.pi) / (2.0 * math.pi)
-    result["aspect"] = np.where(steepness > 1e-9, facing, 0.0).astype(np.float32)
-    result["height"] = _normalised(hf.data.astype(np.float32))
+    result["curvature"] = np.clip(0.5 - laplacian / np.float32(2.0 * spread), 0.0, 1.0).astype(np.float32)
+    del laplacian
+    result["height"] = _normalised(hf.data)
     return {name: result[name] for name in MASKS}
 
 
@@ -436,8 +449,9 @@ def _target_size(hf: Heightfield, engine: str, resample_to: int | tuple[int, int
     if engine == "UNITY":
         side = _nearest(UNITY_SIZES, max(wanted))  # Unity heightmaps are square
         return side, side
-    if not (2 <= wanted[0] <= _MAX_SIDE and 2 <= wanted[1] <= _MAX_SIDE):
-        raise ValueError(f"resample_to must be 2 to {_MAX_SIDE} cells a side, not {wanted}")
+    if not (2 <= wanted[0] <= _MAX_SIDE and 2 <= wanted[1] <= _MAX_SIDE and wanted[0] * wanted[1] <= _MAX_CELLS):
+        raise ValueError(f"resample_to must be 2 to {_MAX_SIDE} cells a side and at most {_MAX_CELLS} cells, "
+                         f"not {wanted}")
     return wanted
 
 
@@ -516,7 +530,7 @@ def export_heightmap(
     elif engine == "UNITY":
         manifest["unity"] = {
             "heightmap_resolution": width,
-            "size": [extent_x, span, extent_y],
+            "size": [extent_x, max(span, 1e-3), extent_y],  # a flat field still needs a valid size
             "position": [-extent_x / 2.0, low, -extent_y / 2.0],
             "byte_order": "Windows (little-endian)",
             "flip_vertically": False,
@@ -650,10 +664,16 @@ def _bilinear(field: F32, column: npt.NDArray[np.float64], row: npt.NDArray[np.f
     c0 = np.minimum(np.floor(c).astype(np.int64), width - 2)
     r0 = np.minimum(np.floor(r).astype(np.int64), height - 2)
     fc, fr = c - c0, r - r0
-    f = field.astype(np.float64)
-    top = f[r0, c0] * (1.0 - fc) + f[r0, c0 + 1] * fc
-    bottom = f[r0 + 1, c0] * (1.0 - fc) + f[r0 + 1, c0 + 1] * fc
+
+    def at(rows: npt.NDArray[np.int64], columns: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
+        return field[rows, columns].astype(np.float64)
+
+    top = at(r0, c0) * (1.0 - fc) + at(r0, c0 + 1) * fc
+    bottom = at(r0 + 1, c0) * (1.0 - fc) + at(r0 + 1, c0 + 1) * fc
     return top * (1.0 - fr) + bottom * fr
+
+
+_SPACING_GRID_LIMIT = 1 << 24  # cells of a flat spacing grid; past it, a dict of the used ones
 
 
 def _spaced(xs: list[float], ys: list[float], min_distance: float) -> npt.NDArray[np.int64]:
@@ -664,15 +684,32 @@ def _spaced(xs: list[float], ys: list[float], min_distance: float) -> npt.NDArra
     """
     cell = min_distance / math.sqrt(2.0)
     limit = min_distance * min_distance
-    grid: dict[tuple[int, int], tuple[float, float]] = {}
+    x0, y0 = min(xs), min(ys)
+    columns = int((max(xs) - x0) / cell) + 5
+    rows = int((max(ys) - y0) / cell) + 5
     kept: list[int] = []
+    if columns * rows <= _SPACING_GRID_LIMIT:
+        # Flat lists (infinity: empty, never near) are several times faster than a dict here.
+        grid_x = [math.inf] * (columns * rows)
+        grid_y = [0.0] * (columns * rows)
+        around = [ox + oy * columns for oy in range(-2, 3) for ox in range(-2, 3)]
+        for index, (x, y) in enumerate(zip(xs, ys, strict=True)):
+            here = int((x - x0) / cell) + 2 + (int((y - y0) / cell) + 2) * columns
+            for offset in around:
+                if (grid_x[here + offset] - x) ** 2 + (grid_y[here + offset] - y) ** 2 < limit:
+                    break
+            else:
+                grid_x[here], grid_y[here] = x, y
+                kept.append(index)
+        return np.array(kept, dtype=np.int64)
+    used: dict[tuple[int, int], tuple[float, float]] = {}
     for index, (x, y) in enumerate(zip(xs, ys, strict=True)):
-        gx, gy = math.floor(x / cell), math.floor(y / cell)
+        gx, gy = int((x - x0) / cell), int((y - y0) / cell)
         clear = all(
-            (other := grid.get((gx + ox, gy + oy))) is None or (other[0] - x) ** 2 + (other[1] - y) ** 2 >= limit
+            (other := used.get((gx + ox, gy + oy))) is None or (other[0] - x) ** 2 + (other[1] - y) ** 2 >= limit
             for ox in range(-2, 3) for oy in range(-2, 3))
         if clear:
-            grid[(gx, gy)] = (x, y)
+            used[(gx, gy)] = (x, y)
             kept.append(index)
     return np.array(kept, dtype=np.int64)
 
@@ -711,9 +748,10 @@ def scatter(
     if not (math.isfinite(min_distance) and min_distance >= 0.0):
         raise ValueError(f"min_distance must be a distance in metres, not {min_distance}")
     extent_x, extent_y = hf.extent
-    count = round(density * extent_x * extent_y)
-    if count > _MAX_CANDIDATES:
-        raise ValueError(f"density gives {count} candidates, more than {_MAX_CANDIDATES}")
+    expected = density * extent_x * extent_y
+    if expected > _MAX_CANDIDATES:
+        raise ValueError(f"density gives {expected:.0f} candidates, more than {_MAX_CANDIDATES}")
+    count = round(expected)
     rng = np.random.default_rng(seed)
     column = rng.random(count) * (hf.width - 1)
     row = rng.random(count) * (hf.height - 1)

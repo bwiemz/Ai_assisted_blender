@@ -38,6 +38,12 @@ namespace blender::agent {
 static constexpr int MAX_SIDE = 16384;
 /** 8192 x 8192 cells: a float32 heightfield of this size is 256 MiB. */
 static constexpr int64_t MAX_CELLS = int64_t(1) << 26;
+/**
+ * Work limits of one call, in droplet steps x brush cells and in thermal iterations x cells: about
+ * two minutes on 16 threads. The kernels run with the GIL released and cannot be interrupted.
+ */
+static constexpr double HYDRAULIC_MAX_WORK = 1e12;
+static constexpr double THERMAL_MAX_WORK = 2e10;
 
 static bool check_size(const int width, const int height)
 {
@@ -425,7 +431,11 @@ PyDoc_STRVAR(
     "   :arg heights: Writable buffer of ``width * height`` float32 heights in metres, "
     "row-major.\n"
     "   :arg cell_size: Metres between cells.\n"
-    "   :arg droplets: How many droplets (0: one per cell).\n"
+    "   :arg droplets: How many droplets (0: one per cell). ``droplets * max_steps * (2 *\n"
+    "      radius + 1) ** 2`` may be at most 1e12 (minutes of work); the map is split into tiles\n"
+    "      ``2 * (max_steps + radius + 2) + 2`` cells wide, processed in parallel, so a map only "
+    "a\n"
+    "      few tiles wide runs on few threads.\n"
     "   :arg max_steps: Steps a droplet takes at most.\n"
     "   :arg inertia: 0..0.99: how much of its direction a droplet keeps from step to step.\n"
     "   :arg capacity: Sediment a droplet can carry per unit of slope, speed and water.\n"
@@ -506,12 +516,23 @@ static PyObject *py_terrain_hydraulic(PyObject * /*self*/, PyObject *args, PyObj
     return value_error("radius must be 0 to 32, got %d", radius);
   }
   const int64_t cells = int64_t(width) * height;
+  const int64_t droplet_count = droplets == 0 ? cells : int64_t(droplets);
+  /* The run cannot be interrupted (the GIL is released): refuse one that would take minutes. */
+  const double work = double(droplet_count) * max_steps * double(2 * radius + 1) *
+                      (2 * radius + 1);
+  if (work > HYDRAULIC_MAX_WORK) {
+    return value_error(
+        "droplets x max_steps x brush cells is %.3g, more than %.0e (minutes of work): use fewer "
+        "droplets, steps or a smaller radius, or erode in several calls",
+        work,
+        HYDRAULIC_MAX_WORK);
+  }
   PyBuf heights_buf;
   if (!acquire_heights(heights_buf, py_heights, cells, true)) {
     return nullptr;
   }
   HydraulicSettings settings;
-  settings.droplets = droplets == 0 ? cells : int64_t(droplets);
+  settings.droplets = droplet_count;
   settings.max_steps = max_steps;
   settings.radius = radius;
   settings.inertia = float(inertia);
@@ -580,8 +601,14 @@ static int thermal(MutableSpan<float> h,
   for (const int k : IndexRange(8)) {
     drop_limit[k] = talus_tan * NEIGHBOUR_DISTANCE[k] * cell_size;
   }
-  /* Settled when no cell stands more than this above the talus slope. */
-  const float tolerance = 1e-5f * cell_size;
+  /* Settled when no cell stands more than this above the talus slope (or float32 rounding of the
+   * heights cannot tell). */
+  float highest = 0.0f;
+  for (const float value : h) {
+    highest = std::max(highest, std::abs(value));
+  }
+  const float tolerance = std::max(1e-5f * cell_size,
+                                   8.0f * std::numeric_limits<float>::epsilon() * highest);
   r_moved = 0.0;
   int run = 0;
   for (; run < iterations; run++) {
@@ -660,7 +687,7 @@ PyDoc_STRVAR(
     "row-major.\n"
     "   :arg cell_size: Metres between cells.\n"
     "   :arg talus_angle: Steepest stable slope in degrees, 0 to 89.\n"
-    "   :arg iterations: Most steps to run.\n"
+    "   :arg iterations: Most steps to run; ``iterations * width * height`` may be at most 2e10.\n"
     "   :arg strength: Over 0 to 1: how much of the excess moves per step.\n"
     "   :return: ``talus`` (``width * height`` float32 bytes: metres of material that came to\n"
     "      rest on each cell), ``iterations`` (steps run: fewer once settled) and ``moved``\n"
@@ -695,6 +722,13 @@ static PyObject *py_terrain_thermal(PyObject * /*self*/, PyObject *args, PyObjec
   }
   if (iterations < 1 || iterations > 1000000) {
     return value_error("iterations must be 1 to 1000000, got %d", iterations);
+  }
+  if (double(iterations) * width * height > THERMAL_MAX_WORK) {
+    return value_error(
+        "iterations x cells is %.3g, more than %.0e (minutes of work): use fewer "
+        "iterations or erode in several calls",
+        double(iterations) * width * height,
+        THERMAL_MAX_WORK);
   }
   const int64_t cells = int64_t(width) * height;
   PyBuf heights_buf;

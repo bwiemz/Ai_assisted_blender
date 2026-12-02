@@ -109,6 +109,10 @@ class GenerateTest(unittest.TestCase):
             _ = terrain.generate(64, octaves=0)
         with self.assertRaises(ValueError):
             _ = terrain.generate(64, cell_size=math.nan)
+        with self.assertRaisesRegex(ValueError, "square tile"):
+            _ = terrain.generate((8193, 2))
+        with self.assertRaisesRegex(ValueError, "at most"):  # refused before copying 268 MB
+            _ = Heightfield(np.broadcast_to(np.float32(0.0), (16384, 4097)))
         with self.assertRaises(ValueError):
             _ = Heightfield(np.zeros(8, dtype=np.float32))
         with self.assertRaises(ValueError):
@@ -276,6 +280,9 @@ class ExportTest(unittest.TestCase):
                 _ = terrain.export_heightmap(field, path, engine="CRYENGINE")
             with self.assertRaises(ValueError):
                 _ = terrain.export_heightmap(field, path, engine="RAW16", resample_to=1)
+            flat = terrain.export_heightmap(Heightfield(np.full((9, 9), 4.0, dtype=np.float32)), Path(tmp, "f.raw"),
+                                            engine="UNITY")
+            self.assertGreater(flat["unity"]["size"][1], 0.0, "Unity needs a terrain height above 0")
 
 
 class MeshTest(unittest.TestCase):
@@ -370,6 +377,24 @@ class ScatterTest(unittest.TestCase):
         self.assertAlmostEqual(len(loose) / (0.5 * 23.5 * 47.0), 1.0, delta=0.12)
         self.assertEqual(len(terrain.scatter(field, mask, density=0.0)), 0)
 
+    def test_spacing_grids_agree(self) -> None:
+        # Dense spacing grids are flat lists; past a limit, a dict of the cells in use.
+        rng = np.random.default_rng(4)
+        xs, ys = (rng.random(4000) * 50.0).tolist(), (rng.random(4000) * 30.0 - 10.0).tolist()
+        flat = terrain._spaced(xs, ys, 0.8)  # pyright: ignore[reportPrivateUsage]
+        limit = terrain._SPACING_GRID_LIMIT  # pyright: ignore[reportPrivateUsage]
+        terrain._SPACING_GRID_LIMIT = 0  # pyright: ignore[reportPrivateUsage]
+        try:
+            sparse = terrain._spaced(xs, ys, 0.8)  # pyright: ignore[reportPrivateUsage]
+        finally:
+            terrain._SPACING_GRID_LIMIT = limit  # pyright: ignore[reportPrivateUsage]
+        np.testing.assert_array_equal(flat, sparse)
+        points = np.stack((np.array(xs)[flat], np.array(ys)[flat]), axis=1)
+        gaps = np.linalg.norm(points[:, None] - points[None], axis=-1)
+        np.fill_diagonal(gaps, np.inf)
+        self.assertGreaterEqual(float(gaps.min()), 0.8)
+        self.assertGreater(len(flat), 500)
+
     def test_scatter_bad_input(self) -> None:
         field = ramp(16, 16)
         with self.assertRaises(ValueError):
@@ -380,6 +405,8 @@ class ScatterTest(unittest.TestCase):
             _ = terrain.scatter(field, np.ones((16, 16), dtype=np.float32), density=-1.0)
         with self.assertRaises(ValueError):
             _ = terrain.scatter(field, np.ones((16, 16), dtype=np.float32), density=1e9)
+        with self.assertRaises(ValueError):
+            _ = terrain.scatter(field, np.ones((16, 16), dtype=np.float32), density=1e308)
 
 
 if __name__ == "__main__":
