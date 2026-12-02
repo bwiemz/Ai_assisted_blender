@@ -259,6 +259,7 @@ def _shape_op(ctx: Context, _ins: Mapping[str, Image], f: Mapping[str, Any]) -> 
 
 
 def _pattern(shape: str, aspect: float = 1.0, resolution: int = 64) -> Image:
+    """``shape`` drawn in a ``resolution`` square, for stamping."""
     if aspect <= 0.0:
         raise ValueError("aspect must be above 0")
     x, y = _grid(resolution)
@@ -294,7 +295,11 @@ def _tiles(ctx: Context, _ins: Mapping[str, Image], f: Mapping[str, Any]) -> Ima
     A grid of shapes, each randomised on its own (as ``tile_sampler``, with a built-in
     ``shape`` as the pattern, ``aspect`` times as wide as tall within its cell).
     """
-    return _sample_tiles(ctx, _pattern(str(f["shape"]), float(f["aspect"])), f)
+    # As many pattern pixels as the stamp covers in the image (within limits), so hard shapes
+    # keep hard edges at any size.
+    cell = ctx.size / min(int(f["x_count"]), int(f["y_count"])) * float(f["scale"])
+    resolution = int(np.clip(math.ceil(cell), 16, 1024)) if math.isfinite(cell) else 64
+    return _sample_tiles(ctx, _pattern(str(f["shape"]), float(f["aspect"]), resolution), f)
 
 
 @op("gradient", category="generator", fields={"axis": "U", "mirror": False, "repeat": 1, "offset": [0.0, 0.0]},
@@ -559,7 +564,8 @@ def _bevel(ctx: Context, ins: Mapping[str, Image], f: Mapping[str, Any]) -> Imag
     width = float(f["width"]) * ctx.size
     if width <= 0.0:
         raise ValueError("bevel width must be above 0")
-    to_outside, _ = _signed_edge_distance(ctx, ins["input"], float(f["threshold"]), width + 2.0)
+    inside = _f32(_coerce_gray(ins["input"]) > float(f["threshold"]))
+    to_outside = _distance(1.0 - inside, ctx.size, 0.5, width + 2.0)
     # A distance field from a hard mask steps along diagonal edges; a normal map would show the
     # steps as dashes, so soften it by about a pixel first.
     t = np.clip((_blur(to_outside, 1.0) - 0.5) / width, 0.0, 1.0)
@@ -722,17 +728,25 @@ def _height_to_ao(ctx: Context, ins: Mapping[str, Image], f: Mapping[str, Any]) 
     return _f32(np.clip(1.0 - float(f["strength"]) * occlusion, 0.0, 1.0))
 
 
+#: Divergence per tile times this goes into tanh: 1/64 matches 8 per pixel at 512 pixels.
+_CURVATURE_GAIN = 1.0 / 64.0
+
+
 @op("normal_to_curvature", category="material", inputs=(Input("input", "normal"),),
     fields={"format": "OPENGL", "strength": 1.0}, choices={"format": ("OPENGL", "DIRECTX")})
-def _normal_to_curvature(ctx: Context, ins: Mapping[str, Image], f: Mapping[str, Any]) -> Image:
-    """Curvature from a normal map: 0.5 flat, brighter on ridges (convex), darker in creases."""
+def _normal_to_curvature(_ctx: Context, ins: Mapping[str, Image], f: Mapping[str, Any]) -> Image:
+    """
+    Curvature from a normal map: 0.5 flat, brighter on ridges (convex), darker in creases. It
+    is measured per tile, so the same relief gives the same map at any size; at ``strength`` 1
+    an edge whose normal turns 45 degrees within 1/64 of the tile is near white (or black).
+    """
     normal = ins["input"][:, :, :3].astype(np.float64) * 2.0 - 1.0
     if f["format"] == "DIRECTX":
         normal[:, :, 1] *= -1.0
     du, _ = _gradient(_f32(normal[:, :, 0]))
     _, dv = _gradient(_f32(normal[:, :, 1]))
-    divergence = (du.astype(np.float64) + dv.astype(np.float64)) / ctx.size
-    return _f32(0.5 + 0.5 * np.tanh(float(f["strength"]) * 8.0 * divergence))
+    divergence = du.astype(np.float64) + dv.astype(np.float64)  # per tile
+    return _f32(0.5 + 0.5 * np.tanh(float(f["strength"]) * _CURVATURE_GAIN * divergence))
 
 
 @op("height_blend", category="material", inputs=(Input("a", "gray"), Input("b", "gray")),

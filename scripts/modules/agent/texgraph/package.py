@@ -15,6 +15,7 @@ tangent space), ``height``, ``roughness``, ``metallic``, ``ao``, ``opacity`` (gr
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -180,8 +181,28 @@ def to_material(maps: Mapping[str, npt.ArrayLike | str | Path], name: str, *, ti
 
     :param tiling: Repeats across the UV square.
     :raises ValueError: For a map that is not an image, or a size that differs from the others.
+        Nothing is left in ``bpy.data`` when it raises.
     """
+    prepared: dict[str, Image | str | Path] = {}
+    for key, value in maps.items():
+        prepared[key] = value if isinstance(value, (str, Path)) else _as_array(value, key)
+    shapes = {v.shape[:2] for v in prepared.values() if isinstance(v, np.ndarray)}
+    if len(shapes) > 1:
+        raise ValueError(f"the maps differ in size: {sorted(shapes)}")
+    images_before = {image.as_pointer() for image in bpy.data.images}
     material = bpy.data.materials.new(name)
+    try:
+        _build_material(material, prepared, name, tiling, height_scale)
+    except BaseException:
+        bpy.data.materials.remove(material)
+        for image in [i for i in bpy.data.images if i.as_pointer() not in images_before]:
+            bpy.data.images.remove(image)
+        raise
+    return material
+
+
+def _build_material(material: bpy.types.Material, maps: Mapping[str, Image | str | Path], name: str,
+                    tiling: float, height_scale: float) -> None:
     tree = material.node_tree
     assert tree is not None
     nodes, links = tree.nodes, tree.links
@@ -202,7 +223,7 @@ def to_material(maps: Mapping[str, npt.ArrayLike | str | Path], name: str, *, ti
                "emissive": "Emission Color"}
     sizes: set[tuple[int, int]] = set()
     for row, (key, value) in enumerate(maps.items()):
-        image = _image(key, value if isinstance(value, (str, Path)) else _as_array(value, key), name)
+        image = _image(key, value, name)
         size = np.zeros(2, dtype=np.int32)  # foreach_get wants the C int
         image.size.foreach_get(size)
         sizes.add((int(size[0]), int(size[1])))
@@ -232,7 +253,6 @@ def to_material(maps: Mapping[str, npt.ArrayLike | str | Path], name: str, *, ti
             _ = links.new(displacement.outputs["Displacement"], output.inputs["Displacement"])
     if len(sizes) > 1:
         raise ValueError(f"the maps differ in size: {sorted(sizes)}")
-    return material
 
 
 # --------------------------------------------------------------------------------------------
@@ -400,10 +420,15 @@ def export_package(graph: Mapping[str, Any], out_dir: str | Path, *, presets: Ma
     - ``package.json``: what is where, which parameters are runtime sliders and which need the
       graph evaluated again (``rebake_params``).
 
+    Exporting again into the same folder replaces the package: files the previous
+    ``package.json`` listed that the new one does not (a preset since dropped) are deleted;
+    other files are left alone.
+
     :param size: Pixels per side; default the graph's.
     :return: The path of package.json.
     :raises ValueError: For anything ``evaluate`` rejects, a preset named ``default``, an unknown
-        engine, or a graph without a ``name`` made of letters or digits.
+        engine, a graph without a ``name`` made of letters or digits, or two presets (or two
+        outputs) whose names clean to the same file name.
     """
     unknown = [e for e in engines if e not in ENGINES]
     if unknown:
@@ -413,12 +438,77 @@ def export_package(graph: Mapping[str, Any], out_dir: str | Path, *, presets: Ma
         raise ValueError("a preset may not be called 'default': that name holds the graph's own defaults")
     stem = _stem(str(graph.get("name", "texgraph")))
     folder = Path(bpy.path.abspath(str(out_dir)))
+    _require_distinct_stems(["default", *presets], "presets")
     evaluated = {"default": evaluate(graph, size=size)}
+    _require_distinct_stems(list(evaluated["default"]), "outputs")
     for preset, values in presets.items():
-        _ = _stem(preset)
         evaluated[preset] = evaluate(graph, size=size, params=values)
     side = next(iter(evaluated["default"].values())).shape[0]
+    previous = _listed_files(folder)
+    created = not folder.exists()
     folder.mkdir(parents=True, exist_ok=True)
+    try:
+        written = _write_package(folder, graph, stem, side, presets, evaluated, engines)
+    except BaseException:
+        if created:
+            with contextlib.suppress(OSError):  # only if still empty
+                folder.rmdir()
+        raise
+    _remove_stale(folder, previous - written)
+    return folder / "package.json"
+
+
+def _require_distinct_stems(names: Sequence[str], what: str) -> None:
+    seen: dict[str, str] = {}
+    for name in names:
+        stem = _stem(name)
+        if stem in seen:
+            raise ValueError(f"{what} {seen[stem]!r} and {name!r} would both be written as {stem!r}")
+        seen[stem] = name
+
+
+def _listed_files(folder: Path) -> set[Path]:
+    """The files (resolved, inside ``folder``) that a package.json already there lists."""
+    try:
+        manifest: object = json.loads((folder / "package.json").read_text())
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(manifest, dict):
+        return set()
+    listed: list[object] = [manifest.get("graph"), manifest.get("material"), "package.json"]
+    for group in ("maps", "engines"):
+        entries = manifest.get(group)
+        for files in entries.values() if isinstance(entries, dict) else ():
+            if isinstance(files, dict):
+                listed.extend(files.values())
+    root = folder.resolve()
+    found: set[Path] = set()
+    for item in listed:
+        if isinstance(item, str):
+            path = (folder / item).resolve()
+            if path != root and path.is_relative_to(root):  # a hand-edited manifest stays inside
+                found.add(path)
+    return found
+
+
+def _remove_stale(folder: Path, stale: set[Path]) -> None:
+    """Delete files an earlier export wrote and this one did not, and the folders they leave empty."""
+    root = folder.resolve()
+    for path in stale:
+        path.unlink(missing_ok=True)
+        parent = path.parent
+        while parent != root and parent.is_relative_to(root):
+            try:
+                parent.rmdir()
+            except OSError:
+                break  # not empty: other files still live there
+            parent = parent.parent
+
+
+def _write_package(folder: Path, graph: Mapping[str, Any], stem: str, side: int,
+                   presets: Mapping[str, Mapping[str, Any]], evaluated: Mapping[str, Mapping[str, Image]],
+                   engines: Sequence[str]) -> set[Path]:
+    """Write the package's files into ``folder`` (all or none); return their resolved paths."""
     with _staging(folder) as stage:
         _ = stage("graph.json").write_text(json.dumps(graph, indent=2))
         maps: dict[str, dict[str, str]] = {}
@@ -446,4 +536,8 @@ def export_package(graph: Mapping[str, Any], out_dir: str | Path, *, presets: Ma
             "rebake_params": {k: dict(v) for k, v in declared.items()},
         }
         _ = stage("package.json").write_text(json.dumps(manifest, indent=2))
-    return folder / "package.json"
+        written = {(folder / "graph.json").resolve(), (folder / "material.mtlx").resolve(),
+                   (folder / "package.json").resolve()}
+        written |= {(folder / relative).resolve() for files in maps.values() for relative in files.values()}
+        written |= {(folder / relative).resolve() for files in engine_files.values() for relative in files.values()}
+    return written

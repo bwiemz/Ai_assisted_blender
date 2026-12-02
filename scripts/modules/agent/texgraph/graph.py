@@ -339,6 +339,9 @@ def evaluate(graph: Mapping[str, Any], *, size: int | None = None, params: Mappi
     # Every node, not only those the outputs reach: a cycle anywhere is a broken graph.
     _check_acyclic(plan)
     done: dict[tuple[str, bool], Image] = {}
+    # How many consumers will still ask for each result: one is dropped from ``done`` once the
+    # last has run, so a long graph at a large size holds only the images still needed.
+    wanted = _consumers(plan)
 
     def run(node_id: str, shifted: bool) -> Image:
         key = (node_id, shifted)
@@ -346,11 +349,18 @@ def evaluate(graph: Mapping[str, Any], *, size: int | None = None, params: Mappi
             return done[key]
         item, links, fields = plan.nodes[node_id]
         ins: dict[str, Image] = {}
+        sources: list[tuple[str, bool]] = []
         for spec in item.inputs:
             if spec.name in links:
-                source = run(links[spec.name], shifted and spec.kind != "pattern")
+                source_key = (links[spec.name], shifted and spec.kind != "pattern")
+                source = run(*source_key)
+                sources.append(source_key)
                 ins[spec.name] = _coerce(source, spec.kind, side, f"node {node_id!r} input {spec.name!r}")
         out = np.ascontiguousarray(item.fn(contexts[shifted], ins, fields), dtype=np.float32)
+        for source_key in sources:
+            wanted[source_key] -= 1
+            if wanted[source_key] == 0:
+                _ = done.pop(source_key, None)
         if out.shape[:2] != (side, side):
             raise ValueError(f"node {node_id!r} ({item.name}) made a {out.shape} image, not {side} x {side}")
         if not np.isfinite(out).all():
@@ -359,6 +369,32 @@ def evaluate(graph: Mapping[str, Any], *, size: int | None = None, params: Mappi
         return out
 
     return {output: run(node_id, True) for output, node_id in plan.outputs.items()}
+
+
+def _consumers(plan: _Plan) -> dict[tuple[str, bool], int]:
+    """
+    For each (node, shifted) result ``evaluate`` will make, how many times it is asked for: once
+    per input linked to it, and once more for each output (which keeps outputs to the end).
+    """
+    count: dict[tuple[str, bool], int] = {}
+    seen: set[tuple[str, bool]] = set()
+
+    def visit(key: tuple[str, bool]) -> None:
+        if key in seen:
+            return
+        seen.add(key)
+        item, links, _ = plan.nodes[key[0]]
+        for spec in item.inputs:
+            if spec.name in links:
+                source = (links[spec.name], key[1] and spec.kind != "pattern")
+                count[source] = count.get(source, 0) + 1
+                visit(source)
+
+    for node_id in plan.outputs.values():
+        key = (node_id, True)
+        count[key] = count.get(key, 0) + 1
+        visit(key)
+    return count
 
 
 def _check_acyclic(plan: _Plan) -> None:

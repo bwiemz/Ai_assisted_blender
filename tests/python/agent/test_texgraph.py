@@ -9,6 +9,7 @@
 import json
 import math
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from typing import Any, override
@@ -22,8 +23,8 @@ from agent import texgraph
 F32 = npt.NDArray[np.float32]
 SIZE = 64
 
-# A source node for each input kind; flood fills get compact islands (a band that wraps all
-# the way round the tile has no single bounding box, so its values are not shift-invariant).
+# A source node for each input kind; flood fills get compact islands here (test_tex2d checks
+# islands that wrap all the way round the tile).
 SOURCES: dict[str, dict[str, Any]] = {
     "gray": {"op": "noise", "scale": 4, "octaves": 3, "seed": 1},
     "color": {"op": "gradient_map", "input": "src_gray",
@@ -185,6 +186,48 @@ class GraphTest(unittest.TestCase):
         green = out["dx"][:, 0, 1].astype(np.float64) * 2.0 - 1.0
         np.testing.assert_allclose(green, -expected[:, 0], atol=0.02)
 
+    def test_size_independent_ops_look_the_same_at_any_size(self) -> None:
+        """Lengths are in tiles: the same graph at 4x the size, averaged back down, matches."""
+        # Smooth relief: a crease (a bevel's ridge) has unbounded curvature at any size.
+        graph = {"nodes": {"height": {"op": "noise", "scale": 4, "octaves": 2},
+                           "normal": {"op": "height_to_normal", "input": "height", "depth": 0.05},
+                           "curvature": {"op": "normal_to_curvature", "input": "normal"}},
+                 "outputs": {"curvature": "curvature"}}
+        small = texgraph.evaluate(graph, size=128)
+        large = texgraph.evaluate(graph, size=512)
+
+        def down(image: F32) -> F32:
+            return image.reshape(128, 4, 128, 4).mean(axis=(1, 3))
+
+        contrast = [float(np.abs(c - 0.5).mean()) for c in (small["curvature"], large["curvature"])]
+        self.assertGreater(contrast[0], 0.01, "the relief shows")
+        self.assertAlmostEqual(contrast[1] / contrast[0], 1.0, delta=0.1)  # per pixel, it would be 1/4
+        self.assertLess(float(np.abs(down(large["curvature"]) - small["curvature"]).mean()), 0.005)
+        # A stamped shape is drawn at the stamp's own resolution: one square across 0.6 of a 512
+        # image keeps edges about a pixel wide (a fixed 64-pixel pattern would smear them ~5 wide).
+        one = texgraph.evaluate({"nodes": {"t": {"op": "tiles", "shape": "square", "x_count": 1, "y_count": 1,
+                                                 "scale": 0.6}}, "outputs": {"t": "t"}}, size=512)["t"]
+        soft = int(((one > 0.02) & (one < 0.98)).sum())
+        perimeter = 4.0 * 0.6 * 512
+        self.assertLess(soft, 2.5 * perimeter)
+        self.assertGreater(int((one >= 0.98).sum()), 0.9 * (0.6 * 512) ** 2)
+
+    def test_long_graphs_hold_only_the_images_still_needed(self) -> None:
+        size, length = 512, 30
+        nodes: dict[str, Any] = {"n0": {"op": "noise", "scale": 4}}
+        for i in range(1, length):
+            nodes[f"n{i}"] = {"op": "invert", "input": f"n{i - 1}"}
+        graph = {"nodes": nodes, "outputs": {"out": f"n{length - 1}", "first": "n0"}}
+        image_bytes = size * size * 4
+        tracemalloc.start()
+        try:
+            out = texgraph.evaluate(graph, size=size)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 10 * image_bytes, f"peak {peak / image_bytes:.1f} images for a {length}-node chain")
+        np.testing.assert_allclose(out["out"], 1.0 - out["first"], atol=1e-6, err_msg="an odd number of inverts")
+
     def test_describe_ops_lists_every_op(self) -> None:
         text = texgraph.describe_ops()
         for name in texgraph.OPS:
@@ -318,6 +361,68 @@ class OutputTest(unittest.TestCase):
             np.testing.assert_allclose(mask_map[:, :, 3], 1.0 - roughness, atol=1.0 / 255 + 1e-4,
                                        err_msg="smoothness is 1 - roughness")
             self.assertFalse(any(p.name.startswith(".texgraph-") for p in folder.iterdir()), "staging removed")
+
+    def test_material_leaves_nothing_behind_when_it_fails(self) -> None:
+        maps = texgraph.evaluate(texgraph.load_example("wood_planks"), size=32)
+        materials, images = len(bpy.data.materials), len(bpy.data.images)
+        cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+            ({**maps, "roughness": np.zeros((16, 16), dtype=np.float32)}, ValueError, "differ in size"),
+            ({**maps, "roughness": np.zeros((32, 32, 7), dtype=np.float32)}, ValueError, "shape"),
+            ({**maps, "extra": "/nonexistent/folder/missing.png"}, RuntimeError, "missing"),
+        ]
+        for bad, error, needle in cases:
+            with self.subTest(needle=needle), self.assertRaisesRegex(error, needle):
+                _ = texgraph.to_material(bad, "Broken")
+            self.assertEqual((len(bpy.data.materials), len(bpy.data.images)), (materials, images))
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = texgraph.write_outputs({"roughness": np.zeros((16, 16), dtype=np.float32)}, tmp)
+            loaded = bpy.data.images.load(str(paths["roughness"]))  # someone else's image, already loaded
+            with self.assertRaisesRegex(ValueError, "differ in size"):
+                _ = texgraph.to_material({"basecolor": maps["basecolor"], "roughness": paths["roughness"]}, "Mixed")
+            self.assertIn(loaded, list(bpy.data.images), "an image that was there before stays")
+            self.assertEqual(len(bpy.data.materials), materials)
+
+    def test_package_names_that_collide_or_go_stale(self) -> None:
+        graph = texgraph.load_example("anime_grass")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "pkg"
+            for presets in ({"wet 1": {"blades": 20}, "wet_1": {"blades": 30}}, {"default!": {}, "default?": {}}):
+                with self.subTest(presets=list(presets)), self.assertRaisesRegex(ValueError, "both be written"):
+                    _ = texgraph.export_package(graph, target, size=32, presets=presets, engines=())
+            twin = {**graph, "outputs": {**graph["outputs"], "base color": graph["outputs"]["basecolor"],
+                                         "base_color": graph["outputs"]["basecolor"]}}
+            with self.assertRaisesRegex(ValueError, "outputs .* both be written"):
+                _ = texgraph.export_package(twin, target, size=32, engines=())
+            self.assertFalse(target.exists())
+            # A failure while writing removes the folder it made.
+            from agent.texgraph import package
+
+            original = package._materialx  # pyright: ignore[reportPrivateUsage]
+
+            def broken(*_args: object) -> object:
+                raise RuntimeError("MaterialX failed")
+
+            package._materialx = broken  # pyright: ignore[reportPrivateUsage]
+            try:
+                with self.assertRaisesRegex(RuntimeError, "MaterialX failed"):
+                    _ = texgraph.export_package(graph, target, size=32, engines=())
+            finally:
+                package._materialx = original  # pyright: ignore[reportPrivateUsage]
+            self.assertFalse(target.exists())
+            # Exporting again replaces the package's own files and keeps everything else.
+            _ = texgraph.export_package(graph, target, size=32, presets={"dry": {"blades": 20}}, engines=("GODOT",))
+            (target / "notes.txt").write_text("mine")
+            (target / "maps" / "dry" / "keep.txt").write_text("mine too")
+            manifest = json.loads(texgraph.export_package(graph, target, size=32, presets={"wet": {"blades": 30}},
+                                                          engines=("UE5",)).read_text())
+            self.assertEqual(set(manifest["maps"]), {"default", "wet"})
+            self.assertFalse((target / "maps" / "dry" / "height.png").exists(), "the dropped preset's maps go")
+            self.assertTrue((target / "maps" / "dry" / "keep.txt").exists(), "with files the package never listed")
+            self.assertFalse((target / "engines" / "GODOT").exists(), "a dropped engine's folder goes when empty")
+            self.assertTrue((target / "notes.txt").exists())
+            for files in manifest["maps"].values():
+                for relative in files.values():
+                    self.assertTrue((target / relative).is_file(), relative)
 
     def test_package_refuses_bad_input_without_writing(self) -> None:
         graph = texgraph.load_example("anime_grass")

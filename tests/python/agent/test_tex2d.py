@@ -135,6 +135,24 @@ class TileSamplerTest(unittest.TestCase):
         np.testing.assert_allclose(bricks[64:128], np.roll(self.sample(x_count=4, y_count=4)[64:128], 32, axis=1),
                                    atol=1e-5, err_msg="odd rows shift half a cell")
 
+    def test_stamps_bigger_than_the_tile_and_far_offsets(self) -> None:
+        # One stamp three tiles wide wraps onto itself; the same pixels in every run.
+        big = self.sample(size=64, x_count=1, y_count=1, scale=3.0, blend="ADD")
+        np.testing.assert_array_equal(big, self.sample(size=64, x_count=1, y_count=1, scale=3.0, blend="ADD"))
+        self.assertGreater(float(big.max()), 1.5, "it overlaps itself")
+        # Whole-tile shifts change nothing, however far (the centre is wrapped before any int cast).
+        plain = self.sample(x_count=4, y_count=4)
+        far: list[dict[str, Any]] = [{"row_offset": 1e6}, {"offset": (1e6, -1e6)}, {"row_offset": -4e5}]
+        for kwargs in far:
+            with self.subTest(**kwargs):
+                np.testing.assert_allclose(self.sample(x_count=4, y_count=4, **kwargs), plain, atol=1e-4)
+        with self.assertRaises(ValueError):
+            _ = self.sample(x_count=4, y_count=4, offset=(2e6, 0.0))
+        # Work past the cap is refused up front, not ground through: one stamp 16 tiles across an
+        # 8192 image would visit about 3e10 pixels.
+        with self.assertRaisesRegex(ValueError, "2\\^32"):
+            _ = self.sample(size=8192, x_count=1, y_count=1, scale=16.0)
+
 
 class FloodFillTest(unittest.TestCase):
     def test_flood_fill_wraps(self) -> None:
@@ -165,6 +183,32 @@ class FloodFillTest(unittest.TestCase):
         for i, value in per_island.items():
             self.assertTrue((found["random"][ids == i] == value).all(), "one random value per island")
 
+    def test_islands_winding_round_the_tile_keep_their_values_when_shifted(self) -> None:
+        size = 64
+        stripes = np.zeros((size, size), dtype=np.float32)
+        stripes[10:14] = 1.0  # winds round along x only
+        stripes[40:42, :] = 1.0
+        stripes[30:50, 20:24] = 1.0  # joins the second stripe: still winds along x
+        mortar = np.ones((size, size), dtype=np.float32)
+        mortar[np.arange(size) % 16 > 2] = 0.0  # rows of bricks...
+        mortar[:, np.arange(size) % 16 <= 2] = 1.0  # ...and joints: one island winding both ways
+        diagonal = (((np.arange(size)[:, None] + np.arange(size)[None, :]) % 32) < 4).astype(np.float32)
+        for name, mask in (("stripes", stripes), ("mortar", mortar), ("diagonal", diagonal)):
+            with self.subTest(mask=name):
+                found = islands(mask, seed=5)
+                inside = found["ids"] >= 0
+                self.assertTrue(((found["bbox_uv"][inside] > 0.0) & (found["bbox_uv"][inside] < 1.0)).all())
+                self.assertEqual(len(np.unique(found["random"][inside])), found["count"], "one value per island")
+                for dy, dx in ((0, 7), (13, 0), (21, 37)):
+                    rolled = islands(np.roll(mask, (-dy, -dx), axis=(0, 1)), seed=5, offset=(dx / size, dy / size))
+                    for key in ("random", "bbox_uv", "size"):
+                        np.testing.assert_array_equal(rolled[key], np.roll(found[key], (-dy, -dx), axis=(0, 1)),
+                                                      err_msg=f"{key} after a ({dx}, {dy}) shift")
+        # Along a winding axis the box is the whole tile from its own edge: u is the pixel's place.
+        found = islands(stripes)
+        np.testing.assert_allclose(found["bbox_uv"][11, :, 0], (np.arange(size) + 0.5) / size, atol=1e-6)
+        np.testing.assert_allclose(found["bbox_uv"][10:14, 5, 1], (np.arange(4) + 0.5) / 4, atol=1e-6)
+
     def test_diagonal_joins_corners(self) -> None:
         mask = np.eye(16, dtype=np.float32)
         self.assertEqual(islands(mask)["count"], 16)
@@ -187,6 +231,12 @@ class SlopeBlurTest(unittest.TestCase):
         flat = np.zeros_like(slope)
         np.testing.assert_allclose(image(_agent.tex_slope_blur(line, flat, size, size, intensity=0.5), size, size),
                                    line, atol=1e-6, err_msg="no slope, no change")
+        # Displacements far past the tile (a cliff in the slope at the largest intensity) are
+        # bounded rather than overflowing the sample coordinates.
+        cliff = np.zeros_like(slope)
+        cliff[:, size // 2:] = 1e30
+        out = image(_agent.tex_slope_blur(line, cliff, size, size, intensity=1e3, samples=4), size, size)
+        self.assertTrue(np.isfinite(out).all())
 
     def test_channels_and_modes(self) -> None:
         size = 32

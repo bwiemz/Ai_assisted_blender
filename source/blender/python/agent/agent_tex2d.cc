@@ -69,9 +69,7 @@ static bool acquire_image(
 }
 
 /** Index of \a value among \a names, or -1 with `ValueError` set. */
-static int parse_choice(const char *value,
-                        const char *arg_name,
-                        const Span<const char *> names)
+static int parse_choice(const char *value, const char *arg_name, const Span<const char *> names)
 {
   for (const int i : names.index_range()) {
     if (std::strcmp(value, names[i]) == 0) {
@@ -199,11 +197,8 @@ static float perlin(const double u, const double v, const int period, const uint
 
 /** Cellular (Worley) noise: distances in cell widths to the nearest and second-nearest feature
  * points, one per cell of a lattice that wraps every \a period cells. */
-static float cells(const double u,
-                   const double v,
-                   const int period,
-                   const uint32_t seed,
-                   const NoiseKind kind)
+static float cells(
+    const double u, const double v, const int period, const uint32_t seed, const NoiseKind kind)
 {
   const int iu = int(std::floor(u)), iv = int(std::floor(v));
   const float fu = float(u - iu), fv = float(v - iv);
@@ -361,7 +356,8 @@ struct TileSettings {
 };
 
 /** Bilinear sample of a pattern at (u, v) in [0, 1), clamped to its edge pixels. */
-static float sample_pattern(const Span<float> pattern, const int pw, const int ph, float u, float v)
+static float sample_pattern(
+    const Span<float> pattern, const int pw, const int ph, float u, float v)
 {
   const float x = u * pw - 0.5f, y = v * ph - 0.5f;
   const int x0 = int(std::floor(x)), y0 = int(std::floor(y));
@@ -374,15 +370,24 @@ static float sample_pattern(const Span<float> pattern, const int pw, const int p
   return a + fy * (b - a);
 }
 
-static void tile_sample(MutableSpan<float> out,
-                        const int width,
-                        const int height,
-                        const Span<float> pattern,
-                        const int pw,
-                        const int ph,
-                        const TileSettings &s)
+/** One stamp, placed: its centre wrapped into the tile, and the pixels its square can reach. */
+struct Stamp {
+  double cx, cy;
+  float w, h, cos, sin, luminance;
+  int x_lo, x_hi, y_lo, y_hi;
+};
+
+/** The most pixel visits all stamps together may make (each visit is a bilinear sample). */
+static constexpr double MAX_STAMP_WORK = 4294967296.0;
+
+/** Place the stamps in their blending order; \a r_work: the pixels they visit in all. */
+static Vector<Stamp> plan_stamps(const int width,
+                                 const int height,
+                                 const TileSettings &s,
+                                 double &r_work)
 {
-  out.fill(0.0f);
+  Vector<Stamp> stamps;
+  r_work = 0.0;
   const double cell_w = double(width) / s.x_count, cell_h = double(height) / s.y_count;
   for (int j = 0; j < s.y_count; j++) {
     const float row_random = unit(hash3(uint32_t(j), 0xfffffu, s.seed));
@@ -397,50 +402,124 @@ static void tile_sample(MutableSpan<float> out,
       if (size <= 0.0f) {
         continue;
       }
-      const double cx = ((i + 0.5 + row_shift + s.position_random * (random(1) - 0.5)) /
-                             s.x_count -
-                         s.offset[0]) *
-                        width;
-      const double cy = ((j + 0.5 + s.position_random * (random(2) - 0.5)) / s.y_count -
-                         s.offset[1]) *
-                        height;
+      Stamp st;
+      st.cx = ((i + 0.5 + row_shift + s.position_random * (random(1) - 0.5)) / s.x_count -
+               s.offset[0]) *
+              width;
+      st.cy = ((j + 0.5 + s.position_random * (random(2) - 0.5)) / s.y_count - s.offset[1]) *
+              height;
+      /* Output wraps, so only the centre's place within the tile matters; this also keeps the
+       * pixel bounds below in int range however far the offsets move it. */
+      st.cx -= std::floor(st.cx / width) * width;
+      st.cy -= std::floor(st.cy / height) * height;
       const float angle = s.rotation + s.rotation_random * (2.0f * random(4) - 1.0f);
-      const float luminance = 1.0f - s.luminance_random * random(5);
-      const float w = float(cell_w) * size, h = float(cell_h) * size;
-      const float c = std::cos(angle), sn = std::sin(angle);
-      const double radius = 0.5 * std::sqrt(double(w) * w + double(h) * h);
-      const int x_lo = int(std::floor(cx - radius)), x_hi = int(std::ceil(cx + radius));
-      const int y_lo = int(std::floor(cy - radius)), y_hi = int(std::ceil(cy + radius));
-      for (int py = y_lo; py <= y_hi; py++) {
-        const float dy = float(py + 0.5 - cy);
-        float *row = &out[int64_t(wrap(py, height)) * width];
-        for (int px = x_lo; px <= x_hi; px++) {
-          const float dx = float(px + 0.5 - cx);
-          /* Into the instance's frame: rotate back, then scale to the unit square. */
-          const float lu = (c * dx + sn * dy) / w + 0.5f;
-          const float lv = (-sn * dx + c * dy) / h + 0.5f;
-          if (lu < 0.0f || lu >= 1.0f || lv < 0.0f || lv >= 1.0f) {
-            continue;
-          }
-          const float coverage = sample_pattern(pattern, pw, ph, lu, lv);
-          float &dst = row[wrap(px, width)];
-          switch (s.blend) {
-            case BLEND_MAX:
-              dst = std::max(dst, coverage * luminance);
-              break;
-            case BLEND_ADD:
-              dst += coverage * luminance;
-              break;
-            case BLEND_ALPHA: {
-              const float a = std::clamp(coverage, 0.0f, 1.0f);
-              dst = dst * (1.0f - a) + luminance * a;
-              break;
-            }
-          }
+      st.luminance = 1.0f - s.luminance_random * random(5);
+      st.w = float(cell_w) * size;
+      st.h = float(cell_h) * size;
+      st.cos = std::cos(angle);
+      st.sin = std::sin(angle);
+      const double radius = 0.5 * std::sqrt(double(st.w) * st.w + double(st.h) * st.h);
+      st.x_lo = int(std::floor(st.cx - radius));
+      st.x_hi = int(std::ceil(st.cx + radius));
+      st.y_lo = int(std::floor(st.cy - radius));
+      st.y_hi = int(std::ceil(st.cy + radius));
+      r_work += double(st.x_hi - st.x_lo + 1) * double(st.y_hi - st.y_lo + 1);
+      stamps.append(st);
+    }
+  }
+  return stamps;
+}
+
+/** Draw the stamps' rows \a py that wrap to output row \a y. */
+static void stamp_row(float *row,
+                      const int y,
+                      const int width,
+                      const int height,
+                      const Span<float> pattern,
+                      const int pw,
+                      const int ph,
+                      const Stamp &st,
+                      const TileBlend blend)
+{
+  for (int py = st.y_lo + wrap(y - st.y_lo, height); py <= st.y_hi; py += height) {
+    const float dy = float(py + 0.5 - st.cy);
+    for (int px = st.x_lo; px <= st.x_hi; px++) {
+      const float dx = float(px + 0.5 - st.cx);
+      /* Into the instance's frame: rotate back, then scale to the unit square. */
+      const float lu = (st.cos * dx + st.sin * dy) / st.w + 0.5f;
+      const float lv = (-st.sin * dx + st.cos * dy) / st.h + 0.5f;
+      if (lu < 0.0f || lu >= 1.0f || lv < 0.0f || lv >= 1.0f) {
+        continue;
+      }
+      const float coverage = sample_pattern(pattern, pw, ph, lu, lv);
+      float &dst = row[wrap(px, width)];
+      switch (blend) {
+        case BLEND_MAX:
+          dst = std::max(dst, coverage * st.luminance);
+          break;
+        case BLEND_ADD:
+          dst += coverage * st.luminance;
+          break;
+        case BLEND_ALPHA: {
+          const float a = std::clamp(coverage, 0.0f, 1.0f);
+          dst = dst * (1.0f - a) + st.luminance * a;
+          break;
         }
       }
     }
   }
+}
+
+/**
+ * Draw the stamps, in parallel over bands of rows. Each band takes the stamps reaching it in
+ * their planned order, and within a stamp its rows and columns in increasing order: every pixel
+ * sees the same sequence of blends as a serial pass would, so ALPHA gives the same result.
+ */
+static void tile_sample(MutableSpan<float> out,
+                        const int width,
+                        const int height,
+                        const Span<float> pattern,
+                        const int pw,
+                        const int ph,
+                        const Span<Stamp> stamps,
+                        const TileBlend blend)
+{
+  out.fill(0.0f);
+  constexpr int BAND = 16;
+  const int bands = (height + BAND - 1) / BAND;
+  Array<Vector<int>> band_stamps(bands);
+  Array<int> last_added(bands, -1);
+  for (const int index : stamps.index_range()) {
+    const Stamp &st = stamps[index];
+    const int64_t span = int64_t(st.y_hi) - st.y_lo + 1;
+    if (span >= height) {
+      for (const int b : IndexRange(bands)) {
+        band_stamps[b].append(index);
+      }
+      continue;
+    }
+    /* The rows reached run from wrap(y_lo) for `span` rows, round the bottom edge if need be. */
+    for (int64_t r = 0; r < span;) {
+      const int row = wrap(int((st.y_lo + r) % height), height);
+      const int b = row / BAND;
+      if (last_added[b] != index) {
+        band_stamps[b].append(index);
+        last_added[b] = index;
+      }
+      r += std::min((b + 1) * BAND, height) - row;
+    }
+  }
+  threading::parallel_for(IndexRange(bands), 1, [&](const IndexRange range) {
+    for (const int b : range) {
+      const int y_end = std::min((b + 1) * BAND, height);
+      for (const int index : band_stamps[b]) {
+        for (int y = b * BAND; y < y_end; y++) {
+          stamp_row(
+              &out[int64_t(y) * width], y, width, height, pattern, pw, ph, stamps[index], blend);
+        }
+      }
+    }
+  });
 }
 
 PyDoc_STRVAR(
@@ -476,29 +555,16 @@ static PyObject *py_tex_tile_sample(PyObject * /*self*/, PyObject *args, PyObjec
   double row_offset = 0.0, offset_random = 0.0, position_random = 0.0;
   double mask_probability = 0.0, luminance_random = 0.0;
   const char *blend_name = "MAX";
-  static const char *kwlist[] = {"width",
-                                 "height",
-                                 "pattern",
-                                 "pattern_width",
-                                 "pattern_height",
-                                 "x_count",
-                                 "y_count",
-                                 "scale",
-                                 "scale_random",
-                                 "rotation",
-                                 "rotation_random",
-                                 "row_offset",
-                                 "offset_random",
-                                 "position_random",
-                                 "mask_probability",
-                                 "luminance_random",
-                                 "seed",
-                                 "blend",
-                                 "offset",
-                                 nullptr};
+  static const char *kwlist[] = {
+      "width",          "height",          "pattern",          "pattern_width",
+      "pattern_height", "x_count",         "y_count",          "scale",
+      "scale_random",   "rotation",        "rotation_random",  "row_offset",
+      "offset_random",  "position_random", "mask_probability", "luminance_random",
+      "seed",           "blend",           "offset",           nullptr};
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
-                                   "iiOii|$iiddddddddd" "isO:tex_tile_sample",
+                                   "iiOii|$iiddddddddd"
+                                   "isO:tex_tile_sample",
                                    const_cast<char **>(kwlist),
                                    &width,
                                    &height,
@@ -524,7 +590,8 @@ static PyObject *py_tex_tile_sample(PyObject * /*self*/, PyObject *args, PyObjec
   }
   TileSettings s;
   if (!check_size(width, height) || !float2_arg(py_offset, "offset", s.offset) ||
-      !finite_in(scale, 0.0, 16.0, "scale") ||
+      !finite_in(s.offset[0], -1e6, 1e6, "offset") ||
+      !finite_in(s.offset[1], -1e6, 1e6, "offset") || !finite_in(scale, 0.0, 16.0, "scale") ||
       !finite_in(scale_random, 0.0, 1.0, "scale_random") ||
       !finite_in(rotation, -1e6, 1e6, "rotation") ||
       !finite_in(rotation_random, 0.0, 1e6, "rotation_random") ||
@@ -537,10 +604,8 @@ static PyObject *py_tex_tile_sample(PyObject * /*self*/, PyObject *args, PyObjec
     return nullptr;
   }
   if (pw < 1 || ph < 1 || pw > MAX_SIDE || ph > MAX_SIDE) {
-    return value_error("pattern_width and pattern_height must be 1 to %d, got %d x %d",
-                       MAX_SIDE,
-                       pw,
-                       ph);
+    return value_error(
+        "pattern_width and pattern_height must be 1 to %d, got %d x %d", MAX_SIDE, pw, ph);
   }
   if (x_count < 1 || y_count < 1 || x_count > 1024 || y_count > 1024) {
     return value_error("x_count and y_count must be 1 to 1024, got %d x %d", x_count, y_count);
@@ -566,10 +631,18 @@ static PyObject *py_tex_tile_sample(PyObject * /*self*/, PyObject *args, PyObjec
   s.luminance_random = float(luminance_random);
   s.seed = uint32_t(seed);
   s.blend = TileBlend(blend);
+  double work = 0.0;
+  const Vector<Stamp> stamps = plan_stamps(width, height, s, work);
+  if (work > MAX_STAMP_WORK) {
+    return value_error(
+        "the stamps would visit %.3g pixels in all, more than 2^32: use fewer or smaller stamps, "
+        "or a smaller image",
+        work);
+  }
   Array<float> out(int64_t(width) * height);
   const Span<float> pattern = pattern_buf.span<float>();
   Py_BEGIN_ALLOW_THREADS;
-  tile_sample(out, width, height, pattern, pw, ph, s);
+  tile_sample(out, width, height, pattern, pw, ph, stamps, s.blend);
   Py_END_ALLOW_THREADS;
   return bytes_from(out.as_span());
 }
@@ -605,6 +678,13 @@ static Islands flood_fill(const Span<float> mask,
   struct Box {
     int x0, y0, x1, y1;
     int64_t pixels;
+    /* The island wraps all the way around the tile along x (y): reached by two paths, a pixel
+     * gets unwrapped coordinates a tile apart. Its box then depends on where the search began,
+     * so it spans the whole tile instead, from the unshifted domain's edge. */
+    bool winds_x, winds_y;
+    /* The island's first pixel in reading order in the unshifted domain: where its box no
+     * longer tells it apart (two islands winding both ways), this does. */
+    int64_t first;
   };
   Vector<Box> boxes;
   Vector<int64_t> queue;
@@ -617,7 +697,7 @@ static Islands flood_fill(const Span<float> mask,
     }
     const int island = int(boxes.size());
     const int sx = int(start % width), sy = int(start / width);
-    Box box = {sx, sy, sx, sy, 0};
+    Box box = {sx, sy, sx, sy, 0, false, false, n};
     result.ids[start] = island;
     ux[start] = sx;
     uy[start] = sy;
@@ -626,9 +706,17 @@ static Islands flood_fill(const Span<float> mask,
     for (int64_t head = 0; head < queue.size(); head++) {
       const int64_t p = queue[head];
       box.pixels++;
+      box.first = std::min(box.first,
+                           int64_t(wrap(int(p / width) + offset_y, height)) * width +
+                               wrap(int(p % width) + offset_x, width));
       for (int k = 0; k < steps; k++) {
         const int qx = ux[p] + STEPS[k][0], qy = uy[p] + STEPS[k][1];
         const int64_t q = int64_t(wrap(qy, height)) * width + wrap(qx, width);
+        if (result.ids[q] == island) {
+          box.winds_x |= ux[q] != qx;
+          box.winds_y |= uy[q] != qy;
+          continue;
+        }
         if (result.ids[q] >= 0 || !(mask[q] > threshold)) {
           continue;
         }
@@ -641,6 +729,14 @@ static Islands flood_fill(const Span<float> mask,
         box.y1 = std::max(box.y1, qy);
         queue.append(q);
       }
+    }
+    if (box.winds_x) {
+      box.x0 = -offset_x;
+      box.x1 = box.x0 + width - 1;
+    }
+    if (box.winds_y) {
+      box.y0 = -offset_y;
+      box.y1 = box.y0 + height - 1;
     }
     boxes.append(box);
   }
@@ -658,11 +754,15 @@ static Islands flood_fill(const Span<float> mask,
       /* Keyed by where the island sits in the (shifted) domain rather than by its id, which
        * follows reading order: the same island then gets the same value when the domain is
        * offset and it is found in another order. */
-      result.random[p] = unit(hash3(uint32_t(wrap(box.x0 + offset_x, width)),
-                                    uint32_t(wrap(box.y0 + offset_y, height)),
-                                    seed ^ mix32(uint32_t(box.pixels))));
-      result.bbox_uv[p * 2 + 0] = (float(ux[p] - box.x0) + 0.5f) / float(box.x1 - box.x0 + 1);
-      result.bbox_uv[p * 2 + 1] = (float(uy[p] - box.y0) + 0.5f) / float(box.y1 - box.y0 + 1);
+      const bool winds = box.winds_x || box.winds_y;
+      const uint32_t key_x = uint32_t(winds ? box.first % width : wrap(box.x0 + offset_x, width));
+      const uint32_t key_y = uint32_t(winds ? box.first / width : wrap(box.y0 + offset_y, height));
+      result.random[p] = unit(hash3(key_x, key_y, seed ^ mix32(uint32_t(box.pixels))));
+      /* Along a winding axis a pixel's unwrapped coordinate is only known up to whole tiles. */
+      const int x = box.winds_x ? wrap(ux[p] - box.x0, width) : ux[p] - box.x0;
+      const int y = box.winds_y ? wrap(uy[p] - box.y0, height) : uy[p] - box.y0;
+      result.bbox_uv[p * 2 + 0] = (float(x) + 0.5f) / float(box.x1 - box.x0 + 1);
+      result.bbox_uv[p * 2 + 1] = (float(y) + 0.5f) / float(box.y1 - box.y0 + 1);
       result.size[p] = float(double(box.pixels) / double(n));
     }
   });
@@ -723,14 +823,8 @@ static PyObject *py_tex_flood_fill(PyObject * /*self*/, PyObject *args, PyObject
   Py_BEGIN_ALLOW_THREADS;
   const int offset_x = int(std::lround(std::fmod(offset[0], 1.0) * width));
   const int offset_y = int(std::lround(std::fmod(offset[1], 1.0) * height));
-  islands = flood_fill(mask,
-                       width,
-                       height,
-                       float(threshold),
-                       diagonal != 0,
-                       uint32_t(seed),
-                       offset_x,
-                       offset_y);
+  islands = flood_fill(
+      mask, width, height, float(threshold), diagonal != 0, uint32_t(seed), offset_x, offset_y);
   Py_END_ALLOW_THREADS;
   return Py_BuildValue("{s:i,s:N,s:N,s:N,s:N}",
                        "count",
@@ -788,6 +882,7 @@ static void slope_blur(MutableSpan<float> out,
                        const int samples,
                        const SlopeMode mode)
 {
+  const float max_displacement = 4.0f * float(std::max(width, height));
   threading::parallel_for(IndexRange(height), 8, [&](const IndexRange rows) {
     float value[4], acc[4];
     for (const int y : rows) {
@@ -796,13 +891,20 @@ static void slope_blur(MutableSpan<float> out,
         const int x_left = wrap(x - 1, width), x_right = wrap(x + 1, width);
         /* The slope's gradient per tile (a ramp from 0 to 1 across the image has gradient 1),
          * times intensity, is how far uphill (in tiles) each pixel gathers from. */
-        const float gx = 0.5f * (slope[int64_t(y) * width + x_right] -
-                                 slope[int64_t(y) * width + x_left]) *
+        const float gx = 0.5f *
+                         (slope[int64_t(y) * width + x_right] -
+                          slope[int64_t(y) * width + x_left]) *
                          float(width);
-        const float gy = 0.5f * (slope[int64_t(y_down) * width + x] -
-                                 slope[int64_t(y_up) * width + x]) *
+        const float gy = 0.5f *
+                         (slope[int64_t(y_down) * width + x] - slope[int64_t(y_up) * width + x]) *
                          float(height);
-        const float dx = intensity * gx * float(width), dy = intensity * gy * float(height);
+        /* Past a few tiles a displacement only wraps around again. Bounding it keeps the sample
+         * coordinates in int range whatever the slope holds (a NaN gradient moves nothing). */
+        auto bounded = [&](const float d) {
+          return std::isnan(d) ? 0.0f : std::clamp(d, -max_displacement, max_displacement);
+        };
+        const float dx = bounded(intensity * gx * float(width));
+        const float dy = bounded(intensity * gy * float(height));
         for (int c = 0; c < channels; c++) {
           acc[c] = mode == SLOPE_MIN ? std::numeric_limits<float>::max() :
                    mode == SLOPE_MAX ? -std::numeric_limits<float>::max() :
@@ -893,10 +995,11 @@ static PyObject *py_tex_slope_blur(PyObject * /*self*/, PyObject *args, PyObject
   if (image_buf.size() % pixels != 0 || image_buf.size() / pixels < 1 ||
       image_buf.size() / pixels > 4)
   {
-    return value_error("image: expected width x height x 1 to 4 float32 values (%lld x n), "
-                       "got %lld",
-                       (long long)pixels,
-                       (long long)image_buf.size());
+    return value_error(
+        "image: expected width x height x 1 to 4 float32 values (%lld x n), "
+        "got %lld",
+        (long long)pixels,
+        (long long)image_buf.size());
   }
   const int channels = int(image_buf.size() / pixels);
   Array<float> out(image_buf.size());
@@ -1023,8 +1126,7 @@ static PyObject *py_tex_distance(PyObject * /*self*/, PyObject *args, PyObject *
   PyObject *py_mask = nullptr;
   int width = 0, height = 0;
   double threshold = 0.5, max_distance = 0.0;
-  static const char *kwlist[] = {
-      "mask", "width", "height", "threshold", "max_distance", nullptr};
+  static const char *kwlist[] = {"mask", "width", "height", "threshold", "max_distance", nullptr};
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
                                    "Oii|$dd:tex_distance",
@@ -1045,8 +1147,7 @@ static PyObject *py_tex_distance(PyObject * /*self*/, PyObject *args, PyObject *
     return nullptr;
   }
   const double half_diagonal = 0.5 * std::sqrt(double(width) * width + double(height) * height);
-  const double limit = max_distance > 0.0 ? std::min(max_distance, half_diagonal) :
-                                            half_diagonal;
+  const double limit = max_distance > 0.0 ? std::min(max_distance, half_diagonal) : half_diagonal;
   Array<float> out(int64_t(width) * height);
   const Span<float> mask = mask_buf.span<float>();
   Py_BEGIN_ALLOW_THREADS;
