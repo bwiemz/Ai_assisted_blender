@@ -10,8 +10,9 @@ Usage::
     blender -b --factory-startup --enable-autoexec --python-exit-code 1 \\
         --python tools/agent/test_bootstrap.py -- tests/python/agent/test_x.py [TestCase.test_name ...]
 
-The worktree's ``scripts/modules`` is put first on ``sys.path`` (and any already imported
-``agent`` package is dropped), so Python changes are tested without reinstalling the build.
+The worktree's ``scripts/modules`` and ``scripts/addons_core`` are put first on ``sys.path``
+(and any already imported ``agent`` package or ``agent_bridge`` add-on is dropped), so Python
+changes are tested without reinstalling the build.
 """
 
 import runpy
@@ -26,8 +27,10 @@ def _script_args() -> list[str]:
 
 def _use_worktree_modules() -> None:
     worktree = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(worktree / "scripts" / "addons_core"))
     sys.path.insert(0, str(worktree / "scripts" / "modules"))
-    for name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    packages = ("agent", "agent_bridge")
+    for name in [m for m in sys.modules if m in packages or m.startswith(tuple(f"{p}." for p in packages))]:
         del sys.modules[name]
 
 

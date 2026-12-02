@@ -16,6 +16,7 @@ import asyncio
 import base64
 import json
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -24,6 +25,7 @@ import time
 from pathlib import Path
 from typing import Any, cast
 
+from blmcp.tools_helpers.connection import token_path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import CallToolResult, ImageContent, TextContent
@@ -136,6 +138,42 @@ async def run(port: int, checks: Checks) -> None:
         checks.check("report" in text_of(reference), "toolkit reference for agent.health")
 
 
+def raw_request(port: int, request: dict[str, Any]) -> dict[str, Any]:
+    """One request straight to the bridge's socket, as any local process could send it."""
+    with socket.create_connection(("localhost", port), timeout=30.0) as sock:
+        sock.sendall(json.dumps(request).encode("utf-8") + b"\0")
+        buf = bytearray()
+        while b"\0" not in buf:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+    return cast("dict[str, Any]", json.loads(bytes(buf).partition(b"\0")[0]))
+
+
+def check_token(port: int, checks: Checks) -> None:
+    path = token_path(port)
+    mode = path.stat().st_mode & 0o777 if path.exists() else None
+    checks.check(mode == 0o600, f"the session token file is readable by this user only (mode {mode and oct(mode)})")
+    code = {"type": "execute", "code": "result = {'ran': True}", "strict_json": True}
+    for label, extra in (("no token", {}), ("a wrong token", {"token": "x" * 43})):
+        response = raw_request(port, {**code, **extra})
+        checks.check(response.get("status") == "error" and "Refused" in str(response.get("message")),
+                     f"a request with {label} is refused")
+    response = raw_request(port, {**code, "token": path.read_text(encoding="ascii")})
+    checks.check(response.get("result") == {"ran": True}, "a request with the session token runs")
+
+
+def stop_bridge(bridge: subprocess.Popen[bytes]) -> None:
+    """Ctrl+C, as a user stops it, so the bridge removes its token; kill it if that fails."""
+    bridge.send_signal(signal.SIGINT)
+    try:
+        _ = bridge.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        bridge.kill()
+        _ = bridge.wait(timeout=10)
+
+
 def main() -> int:
     for path in (BLENDER, SERVER):
         if not path.exists():
@@ -147,12 +185,10 @@ def main() -> int:
     checks = Checks()
     try:
         asyncio.run(run(port, checks))
+        check_token(port, checks)
     finally:
-        bridge.terminate()
-        try:
-            _ = bridge.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            bridge.kill()
+        stop_bridge(bridge)
+    checks.check(not token_path(port).exists(), "the token file is removed when the bridge stops")
     if checks.failures:
         print(f"{len(checks.failures)} failed")
         return 1

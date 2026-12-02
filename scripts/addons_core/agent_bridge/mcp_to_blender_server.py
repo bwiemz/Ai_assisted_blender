@@ -9,6 +9,12 @@ Listens for null-byte-delimited JSON requests, executes Python code
 directly in the calling thread, and returns JSON responses.
 All socket operations are non-blocking so the server never blocks
 Blender's main thread.
+
+Requests run arbitrary code, so the server only listens on the loopback interface, and only
+runs requests that carry this session's token. ``start`` writes a fresh random token to
+``token_path(port)``, a file only this user can read (in ``$XDG_RUNTIME_DIR``, or a private
+folder in the temporary directory), and ``stop`` removes it. The MCP server reads it from there.
+Processes that can reach the port but cannot read the user's files are refused.
 """
 
 __all__ = (
@@ -23,11 +29,17 @@ __all__ = (
     "timer_idle_interval",
     "timer_idle_reset",
     "timer_internal_vars_calc",
+    "token_path",
     "use_log",
 )
 
+import hmac
 import json
 import math
+import os
+import secrets
+import tempfile
+from pathlib import Path
 import select
 import socket
 import sys
@@ -36,6 +48,8 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 DEFAULT_HOST = "localhost"
+# Hosts the server may listen on: it runs the code it is sent, so never beyond this machine.
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 # Not 9876: that is the stock Blender MCP add-on's port, and both may run at once.
 DEFAULT_PORT = 9877
 
@@ -177,6 +191,8 @@ class _State:
     __slots__ = (
         "sock",
         "clients",
+        "token",
+        "token_file",
     )
 
     def __init__(self) -> None:
@@ -184,6 +200,9 @@ class _State:
         self.sock: socket.socket | None = None
         # Connected clients that have not yet sent a complete request.
         self.clients: list[_Client] = []
+        # This session's token (requests without it are refused), and the file holding it.
+        self.token: str | None = None
+        self.token_file: Path | None = None
 
 
 _state = _State()
@@ -373,6 +392,16 @@ def _execute_code_from_request(
     # Invalid JSON is not expected since the MCP server serializes requests with `json.dumps`.
     # Any error should be rare, the "default" exception path is fine.
     request = json.loads(data)
+
+    sent = request.get("token")
+    if _state.token is None or not isinstance(sent, str) or not hmac.compare_digest(sent, _state.token):
+        return _ExecResult({
+            "status": "error",
+            "message": (
+                "Refused: the request does not carry this bridge's session token "
+                "(the MCP server reads it from {:s})".format(str(token_path(_port_of_state())))
+            ),
+        }), False
 
     if request.get("type") != "execute":
         return _ExecResult({
@@ -632,6 +661,76 @@ def poll_blocking(timeout: float = _POLL_BLOCKING_TIMEOUT) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Session token.
+
+def _private_dir(path: Path) -> bool:
+    """Whether ``path`` is a folder owned by this user that no one else can enter."""
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    getuid = getattr(os, "getuid", None)
+    owned = getuid is None or info.st_uid == getuid()
+    return path.is_dir() and owned and (info.st_mode & 0o077) == 0
+
+
+def token_path(port: int) -> Path:
+    """
+    The file holding the session token of the server on ``port``: in ``$XDG_RUNTIME_DIR`` when
+    that is a private folder, else in a private ``blender-agent-<uid>`` folder in the temporary
+    directory. The MCP server's ``connection.py`` computes the same path; keep them in step.
+    """
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and _private_dir(Path(runtime)):
+        base = Path(runtime)
+    else:
+        getuid = getattr(os, "getuid", None)
+        user = str(getuid()) if getuid is not None else os.environ.get("USERNAME", "user")
+        base = Path(tempfile.gettempdir()) / "blender-agent-{:s}".format(user)
+    return base / "blender-agent-bridge-{:d}.token".format(port)
+
+
+def _port_of_state() -> int:
+    sock = _state.sock
+    return int(sock.getsockname()[1]) if sock is not None else DEFAULT_PORT
+
+
+def _write_token(port: int) -> tuple[str, Path]:
+    """Write a fresh token for ``port``, readable by this user only, and return it with its file."""
+    path = token_path(port)
+    if not path.parent.exists():
+        path.parent.mkdir(mode=0o700, parents=True)
+    if not _private_dir(path.parent):
+        raise RuntimeError(
+            "Cannot keep the bridge token private: {:s} is not a folder only this user can open".format(
+                str(path.parent))
+        )
+    token = secrets.token_urlsafe(32)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        os.write(fd, token.encode("ascii"))
+    finally:
+        os.close(fd)
+    return token, path
+
+
+def _remove_token() -> None:
+    path, token = _state.token_file, _state.token
+    _state.token = None
+    _state.token_file = None
+    if path is None or token is None:
+        return
+    try:
+        # Another instance may have taken the port (and the file) since: leave its token alone.
+        if path.read_text(encoding="ascii") == token:
+            path.unlink()
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
 # Public API.
 
 def start(host: str, port: int) -> None:
@@ -646,22 +745,32 @@ def start(host: str, port: int) -> None:
     since failures may be:
     - ``RuntimeError``, e.g. server already running.
     - ``OSError``, e.g. address already in use.
+    - ``ValueError``, a host beyond this machine.
     ...other exceptions that are difficult to predict exhaustively.
     """
     if is_running():
         raise RuntimeError("Server is already running")
+    if host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            "The bridge runs the code it is sent, so it only listens on this machine "
+            "({:s}), not on {!r}".format(", ".join(_LOOPBACK_HOSTS), host)
+        )
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.setblocking(False)
         sock.bind((host, port))
+        # Before listening, so a client that can connect also finds the token.
+        token, token_file = _write_token(int(sock.getsockname()[1]))
         sock.listen(_LISTEN_BACKLOG)
-    except OSError:
+    except BaseException:
         sock.close()
         raise
 
     _state.sock = sock
+    _state.token = token
+    _state.token_file = token_file
 
 
 def stop() -> None:
@@ -672,6 +781,7 @@ def stop() -> None:
 
     sock = _state.sock
     _state.sock = None
+    _remove_token()
     if sock is not None:
         try:
             sock.close()
