@@ -134,6 +134,16 @@ def components(obj: bpy.types.Object, faces: np.ndarray) -> int:
     return len({find(v) for v in parent})
 
 
+def signed_volume(co: np.ndarray, faces: list[np.ndarray]) -> float:
+    """The volume a closed mesh encloses: positive when its faces wind outward."""
+    total = 0.0
+    for face in faces:
+        a = co[face[0]]
+        for i in range(1, len(face) - 1):
+            total += float(a @ np.cross(co[face[i]], co[face[i + 1]]))
+    return total / 6.0
+
+
 def key_positions(key: bpy.types.ShapeKey) -> np.ndarray:
     co = np.zeros(len(key.data) * 3)
     key.data.foreach_get("co", co)
@@ -276,6 +286,53 @@ class InsertTest(unittest.TestCase):
         faces = np.flatnonzero(face_values(ball, "agent_insert") == chain["ids"][0])
         gaps = surface_distance(uv_sphere("Plain"), world_positions(ball)[face_vertices(ball, faces)])
         self.assertLessEqual(float(gaps.max()), 0.04 + 1e-3)
+
+    def test_mirrored_target(self) -> None:
+        hull, part = cube("Hull"), box_part("Stud")
+        hull.scale = (-1.0, 1.0, 1.0)  # mirrored: its top still faces +Z
+        old_verts, old_faces = len(mesh_of(hull).vertices), len(mesh_of(hull).polygons)
+        _ = insert.place(hull, part, (0.2, 0.1, 5.0), mode="JOIN")
+        added = world_positions(hull)[old_verts:]
+        self.assertAlmostEqual(float(added[:, 2].min()), 1.0, places=5)  # standing on the top face
+        self.assertAlmostEqual(float(added[:, 2].max()), 1.05, places=5)  # and out of it
+        self.assertGreater(signed_volume(positions(hull), polygons(mesh_of(hull))[old_faces:]), 0.0)  # faces out
+
+        vent = cube("Vent")
+        vent.scale = (-1.0, 1.0, 1.0)
+        result = insert.place(vent, box_part("Box", (0.6, 0.8, 0.3)), (0.2, 0.1, 1.5), mode="UNION", offset=-0.1)
+        self.assertTrue(result["manifold"])
+        self.assertAlmostEqual(signed_volume(positions(vent), polygons(mesh_of(vent))), 8.0 + 0.6 * 0.8 * 0.2, places=4)
+
+        tube = cylinder("Tube")
+        tube.scale = (-1.0, 1.0, 1.0)
+        theta = np.linspace(0.0, math.pi, 60)
+        points = np.stack([1.3 * np.cos(theta), 1.3 * np.sin(theta), np.full_like(theta, 0.5)], axis=1)
+        faces_before = len(mesh_of(tube).polygons)
+        chain = insert.along(tube, box_part("Strap", (0.06, 0.3, 0.04)), points.tolist(), deform=True, offset=0.005)
+        self.assertLessEqual(chain["max_surface_gap"], 0.005 + 1e-3)
+        self.assertGreater(signed_volume(positions(tube), polygons(mesh_of(tube))[faces_before:]), 0.0)
+
+    def test_chain_closes_any_part(self) -> None:
+        theta = np.linspace(0.0, math.pi, 60)
+        points = np.stack([1.3 * np.cos(theta), 1.3 * np.sin(theta), np.full_like(theta, 0.5)], axis=1)
+        triangulated = box_part("Tris", (0.06, 0.3, 0.04))  # its end walls are two triangles each
+        mesh = mesh_of(triangulated)
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        _ = bmesh.ops.triangulate(bm, faces=bm.faces[:])
+        bm.to_mesh(mesh)
+        bm.free()
+        mirrored = box_part("Mirrored", (0.06, 0.3, 0.04))
+        mirrored.scale = (-1.0, 1.0, 1.0)
+        for part in (triangulated, mirrored):
+            belt = cylinder(f"Belt{part.name}")
+            faces_before = len(mesh_of(belt).polygons)
+            chain = insert.along(belt, part, points.tolist(), deform=True)
+            health = _agent.mesh_health(mesh_of(belt), uv_map=None, self_intersections=False)
+            self.assertEqual((health["non_manifold_edges"], health["boundary_edges"]), (0, 0), part.name)
+            faces = polygons(mesh_of(belt))[faces_before:]
+            self.assertEqual(len(faces), chain["faces_added"])
+            self.assertGreater(signed_volume(positions(belt), faces), 0.0, part.name)  # facing out
 
     def test_join_keeps_shape_keys(self) -> None:
         target, part = cube("Face"), box_part("Nose")

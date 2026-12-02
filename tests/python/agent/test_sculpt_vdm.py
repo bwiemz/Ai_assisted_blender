@@ -183,6 +183,17 @@ class SculptVDMTest(unittest.TestCase):
         self.assertAlmostEqual(result["max_displacement"], float(np.linalg.norm(moved_world, axis=1).max()), places=4)
         self.assertAlmostEqual(result["max_displacement"], 0.4 * RADIUS, delta=0.02 * RADIUS)
 
+    def test_stamp_on_mirrored_target(self) -> None:
+        obj = grid("Mirrored", n=121)
+        obj.scale = (-1.0, 1.0, 1.0)  # mirrored: the world winding turns, its outside stays +Z
+        rest_world = world(obj, positions(obj))
+        centre = np.array([0.1, 0.2, 0.0])
+        _ = sculpt.vdm_stamp(obj, vdm_array(), centre.tolist(), RADIUS, densify=False)
+        moved_world = world(obj, positions(obj)) - rest_world
+        t, b, n = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
+        self.assertGreater(float(moved_world[:, 2].max()), 0.3 * RADIUS)  # the dome stands out, not in
+        np.testing.assert_allclose(moved_world, expected_world(rest_world, centre, t, b, n), atol=0.02 * RADIUS)
+
     def test_densify_local(self) -> None:
         obj = grid("Coarse", n=9)  # 0.25 m edges
         mesh = obj.data

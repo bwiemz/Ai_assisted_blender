@@ -49,8 +49,12 @@ def read_co(collection: Any, count: int) -> Array:
     return co.reshape(-1, 3)
 
 
-def face_areas(mesh: bpy.types.Mesh, points: Array) -> tuple[Array, Array]:
-    """Each face's area vector (normal times area, Newell's method) and centre, over ``points``."""
+def face_areas(mesh: bpy.types.Mesh, points: Array, linear: Array | None = None) -> tuple[Array, Array]:
+    """
+    Each face's area vector (normal times area, Newell's method) and centre, over ``points``.
+    When the points are the mesh's own moved by ``linear``, a mirroring ``linear`` (negative
+    determinant) reverses the faces' winding; the area vectors are turned back to point out.
+    """
     sizes = np.zeros(len(mesh.polygons), dtype=np.int64)
     starts = np.zeros(len(mesh.polygons), dtype=np.int64)
     mesh.polygons.foreach_get("loop_total", sizes)
@@ -68,6 +72,8 @@ def face_areas(mesh: bpy.types.Mesh, points: Array) -> tuple[Array, Array]:
     area[order] = 0.5 * np.add.reduceat(np.cross(here, there), starts[order], axis=0)
     centre = np.empty((len(sizes), 3))
     centre[order] = np.add.reduceat(here, starts[order], axis=0) / sizes[order, None]
+    if linear is not None and float(np.linalg.det(linear)) < 0.0:
+        area = -area
     return area, centre
 
 

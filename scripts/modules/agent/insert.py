@@ -147,7 +147,7 @@ class _Surface:
         try:
             world = world_matrix(target)
             points = read_co(mesh.vertices, len(mesh.vertices)) @ world[:3, :3].T + world[:3, 3]
-            self.area, centres = face_areas(mesh, points)
+            self.area, centres = face_areas(mesh, points, world[:3, :3])
             faces = _polygons(mesh)
         finally:
             evaluated.to_mesh_clear()
@@ -196,7 +196,8 @@ class _Part:
             raise ValueError(f"{part.name!r} has no faces to insert")
         self.co = co
         self.footprint = float(np.linalg.norm(co[:, :2], axis=1).max())
-        self.length = float(co[:, 1].max() - co[:, 1].min())
+        self.ends = (float(co[:, 1].min()), float(co[:, 1].max()))
+        self.length = self.ends[1] - self.ends[0]
         self.base = float(co[:, 2].min())
         self.base_points = co[co[:, 2] <= self.base + 1e-6 * max(1.0, float(np.abs(co).max()))]
 
@@ -304,7 +305,8 @@ def _commit(target: bpy.types.Object, part: _Part, make: Callable[[Array], bpy.t
             mode: str, name: str | None, basis: Array) -> dict[str, Any]:
     """
     Add the copies ``make`` builds to the target. ``make`` gets the matrix from world space to
-    the space its mesh is wanted in; ``basis`` is a SEPARATE object's world matrix.
+    the space its mesh is wanted in (reversing faces where that matrix mirrors); ``basis`` is a
+    SEPARATE object's world matrix.
     """
     collections = list(target.users_collection) or [bpy.context.scene.collection]
     if mode == "SEPARATE":
@@ -320,9 +322,13 @@ def _commit(target: bpy.types.Object, part: _Part, make: Callable[[Array], bpy.t
     target_mesh = target.data
     assert isinstance(target_mesh, bpy.types.Mesh)
     before = len(target_mesh.polygons)
-    mesh = make(np.eye(4))
+    # Built in the target's own space and placed where the target is: neither the join nor the
+    # Boolean then moves it, and a mirrored target gets faces that wind out in its space.
+    target_world = world_matrix(target)
+    mesh = make(np.linalg.inv(target_world))
     holder = bpy.data.objects.new(f"{target.name}.insert", mesh)
     collections[0].objects.link(holder)
+    holder.matrix_world = Matrix(target_world.tolist())
     holder_name = holder.name
     try:
         if mode == "JOIN":
@@ -422,30 +428,63 @@ class _Track:
         return point, t, b, n
 
 
+def _wall(faces: list[bmesh.types.BMFace], y: float, tolerance: float) -> list[bmesh.types.BMFace]:
+    """The faces lying wholly in the plane at ``y`` along +Y: a copy's end wall."""
+    return [face for face in faces if all(abs(vert.co.y - y) <= tolerance for vert in face.verts)]
+
+
+def _same_points(a: list[bmesh.types.BMFace], b: list[bmesh.types.BMFace], tolerance: float) -> bool:
+    """Whether two walls hold the same vertex positions, so welding closes the chain between them."""
+    ours = list({vert for face in a for vert in face.verts})
+    theirs = list({vert for face in b for vert in face.verts})
+    if len(ours) != len(theirs):
+        return False
+    tree = KDTree(len(theirs))
+    for index, vert in enumerate(theirs):
+        tree.insert(vert.co, index)
+    tree.balance()
+    matched: set[int] = set()
+    for vert in ours:
+        _, index, distance = tree.find(vert.co)
+        if index is None or distance is None or distance > tolerance:
+            return False
+        matched.add(index)
+    return len(matched) == len(theirs)
+
+
 def _chain(part: _Part, track: _Track, step: float, offset: float, ids: list[int],
            bm: bmesh.types.BMesh) -> tuple[Callable[[Array], bpy.types.Mesh], Array, Array]:
     """
-    Build into ``bm`` the part repeated every ``step`` along its +Y, merged where copies meet,
-    bent along the track and fitted to the surface: each vertex goes to the surface point
+    Build into ``bm`` the part repeated every ``step`` along its +Y, merged where copies meet end
+    to end (the end walls between them removed when they match), bent along the track and fitted to the surface: each vertex goes to the surface point
     closest to its place beside the path, then up the surface normal there by its height plus
     ``offset``. Returns the mesh maker, the chain's base points in world space and its frame at
     the start.
     """
     copies = max(1, round(track.length / step))
+    tolerance = 1e-5 * max(step, part.footprint)
+    spans: list[tuple[int, int]] = []
     for k in range(copies):
-        first = len(bm.verts)
+        first_vert, first_face = len(bm.verts), len(bm.faces)
         bm.from_mesh(part.mesh)
         bm.verts.ensure_lookup_table()
         shift = np.eye(4)
         shift[1, 3] = k * step
-        _ = bmesh.ops.transform(bm, matrix=Matrix((shift @ part.scale).tolist()), verts=bm.verts[first:])
-    _ = bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-5 * max(step, part.footprint))
-    # Where two copies' end walls met, welding keeps one of them inside the chain: every edge of
-    # it then holds a third face.
-    inner: list[bmesh.types.BMVert | bmesh.types.BMEdge | bmesh.types.BMFace] = [
-        face for face in bm.faces if all(len(edge.link_faces) > 2 for edge in face.edges)]
-    if inner:
-        _ = bmesh.ops.delete(bm, geom=inner, context='FACES_ONLY')
+        _ = bmesh.ops.transform(bm, matrix=Matrix((shift @ part.scale).tolist()), verts=bm.verts[first_vert:])
+        spans.append((first_face, len(bm.faces)))
+    bm.faces.ensure_lookup_table()
+    if abs(step - part.length) <= tolerance:  # the copies meet end to end: open the walls between them
+        walls: list[bmesh.types.BMVert | bmesh.types.BMEdge | bmesh.types.BMFace] = []
+        for k in range(copies - 1):
+            end = _wall(bm.faces[spans[k][0]:spans[k][1]], part.ends[1] + k * step, tolerance)
+            start = _wall(bm.faces[spans[k + 1][0]:spans[k + 1][1]], part.ends[0] + (k + 1) * step, tolerance)
+            if end and start and _same_points(end, start, tolerance):
+                walls.extend(end + start)
+        if walls:
+            _ = bmesh.ops.delete(bm, geom=walls, context='FACES_ONLY')
+    _ = bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=tolerance)
+    if np.linalg.det(part.scale[:3, :3]) < 0:  # a mirrored part: keep its faces facing out
+        _ = bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
     layer = bm.faces.layers.int.get(_ID) or bm.faces.layers.int.new(_ID)
     for face in bm.faces:
         face[layer] = ids[0]
@@ -470,6 +509,8 @@ def _chain(part: _Part, track: _Track, step: float, offset: float, ids: list[int
         placed = world @ space[:3, :3].T + space[:3, 3]
         for vert, co in zip(bm.verts, placed.tolist(), strict=True):
             vert.co = co
+        if np.linalg.det(space[:3, :3]) < 0:  # into a mirrored space: keep the faces facing out
+            _ = bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
         mesh = bpy.data.meshes.new(part.name)
         bm.to_mesh(mesh)
         for material in part.mesh.materials:

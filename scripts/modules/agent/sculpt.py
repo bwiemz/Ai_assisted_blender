@@ -448,7 +448,7 @@ def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], rad
     linear, offset = matrix[:3, :3], matrix[:3, 3]
     world = rest @ linear.T + offset
     if given_normal is None:
-        area, centres = face_areas(mesh, world)
+        area, centres = face_areas(mesh, world, linear)
         n = area_normal(area, centres, centre, 0.5 * radius, repr(obj.name))
     else:
         n = given_normal
