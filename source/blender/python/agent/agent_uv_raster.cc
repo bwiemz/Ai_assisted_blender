@@ -1,0 +1,309 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup pyagent
+ *
+ * UV-space rasterizer: per-corner values drawn into an image through a UV map, the basis of
+ * texture-space bakes made from mesh data (face shadow SDFs, masks). Texels are sampled at
+ * their centres; texels no triangle covers can be filled from the nearest covered texel.
+ */
+
+#include <algorithm>
+#include <cmath>
+
+#include "BLI_array.hh"
+#include "BLI_math_vector_types.hh"
+#include "BLI_task.hh"
+#include "BLI_vector.hh"
+#include "BLI_virtual_array.hh"
+
+#include "BKE_attribute.hh"
+#include "BKE_mesh.hh"
+
+#include "DNA_mesh_types.h"
+
+#include "agent_distance.hh"
+#include "agent_py_module.hh"
+#include "agent_py_util.hh"
+
+namespace blender::agent {
+
+/* -------------------------------------------------------------------- */
+/** \name Rasterizer
+ * \{ */
+
+/** Largest image accepted (pixels): 16384 x 16384. */
+static constexpr int64_t MAX_PIXELS = int64_t(1) << 28;
+static constexpr int MAX_CHANNELS = 64;
+static constexpr uint8_t COVERED = 255;
+
+struct UVRaster {
+  int width, height, channels;
+  Array<float> image;      /* width * height * channels, row-major, bottom row first. */
+  Array<uint8_t> coverage; /* COVERED where a triangle covers the texel centre, else 0. */
+};
+
+static int floor_clamped(const float v)
+{
+  return int(std::floor(std::clamp(v, -1e8f, 1e8f)));
+}
+static int ceil_clamped(const float v)
+{
+  return int(std::ceil(std::clamp(v, -1e8f, 1e8f)));
+}
+
+/**
+ * Draw every triangle into \a r. Rows are split into bands drawn in parallel; within a band,
+ * triangles are drawn in index order, so where UVs overlap the last triangle wins, the same on
+ * every run.
+ */
+static void rasterize(const Span<float2> uvs,
+                      const Span<int3> tris,
+                      const Span<int> tri_faces,
+                      const Span<uint8_t> face_mask,
+                      const Span<float> values,
+                      UVRaster &r)
+{
+  const int band_height = 16;
+  const int bands = (r.height + band_height - 1) / band_height;
+  const float2 scale(r.width, r.height);
+
+  Array<Vector<int>> band_tris(bands);
+  for (const int t : tris.index_range()) {
+    if (!face_mask.is_empty() && face_mask[tri_faces[t]] == 0) {
+      continue;
+    }
+    const float y0 = uvs[tris[t][0]].y * r.height, y1 = uvs[tris[t][1]].y * r.height,
+                y2 = uvs[tris[t][2]].y * r.height;
+    /* Texel row y samples at y + 0.5. */
+    const int row_min = std::max(0, ceil_clamped(std::min({y0, y1, y2}) - 0.5f));
+    const int row_max = std::min(r.height - 1, floor_clamped(std::max({y0, y1, y2}) - 0.5f));
+    if (row_min > row_max) {
+      continue;
+    }
+    for (int band = row_min / band_height; band <= row_max / band_height; band++) {
+      band_tris[band].append(t);
+    }
+  }
+
+  const int channels = r.channels;
+  threading::parallel_for(IndexRange(bands), 1, [&](const IndexRange range) {
+    for (const int band : range) {
+      const int band_begin = band * band_height;
+      const int band_end = std::min(r.height, band_begin + band_height);
+      for (const int t : band_tris[band]) {
+        const int3 &tri = tris[t];
+        const float2 a = uvs[tri[0]] * scale, b = uvs[tri[1]] * scale, c = uvs[tri[2]] * scale;
+        const float area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+        if (std::abs(area) < 1e-12f) {
+          continue;
+        }
+        const int x0 = std::max(0, ceil_clamped(std::min({a.x, b.x, c.x}) - 0.5f));
+        const int x1 = std::min(r.width - 1, floor_clamped(std::max({a.x, b.x, c.x}) - 0.5f));
+        const int y0 = std::max(band_begin, ceil_clamped(std::min({a.y, b.y, c.y}) - 0.5f));
+        const int y1 = std::min(band_end - 1, floor_clamped(std::max({a.y, b.y, c.y}) - 0.5f));
+        const float *va = &values[int64_t(tri[0]) * channels];
+        const float *vb = &values[int64_t(tri[1]) * channels];
+        const float *vc = &values[int64_t(tri[2]) * channels];
+        for (int y = y0; y <= y1; y++) {
+          const float py = y + 0.5f;
+          for (int x = x0; x <= x1; x++) {
+            const float px = x + 0.5f;
+            const float w0 = ((b.x - px) * (c.y - py) - (c.x - px) * (b.y - py)) / area;
+            const float w1 = ((c.x - px) * (a.y - py) - (a.x - px) * (c.y - py)) / area;
+            const float w2 = 1.0f - w0 - w1;
+            /* Centres on a shared edge belong to both triangles: no gaps between them. */
+            if (w0 < -1e-6f || w1 < -1e-6f || w2 < -1e-6f) {
+              continue;
+            }
+            const int64_t texel = int64_t(y) * r.width + x;
+            float *out = &r.image[texel * channels];
+            for (int ch = 0; ch < channels; ch++) {
+              out[ch] = w0 * va[ch] + w1 * vb[ch] + w2 * vc[ch];
+            }
+            r.coverage[texel] = COVERED;
+          }
+        }
+      }
+    }
+  });
+}
+
+/** Give uncovered texels within \a padding pixels of a covered one that texel's values. */
+static void pad(UVRaster &r, const int padding)
+{
+  const int64_t num = int64_t(r.width) * r.height;
+  Array<bool> covered(num);
+  bool any = false;
+  for (const int64_t i : IndexRange(num)) {
+    covered[i] = r.coverage[i] != 0;
+    any |= covered[i];
+  }
+  if (!any) {
+    return;
+  }
+  Array<float> dist_sq(num);
+  Array<int> nearest(num);
+  distance_transform_squared(covered, r.width, r.height, dist_sq, nearest);
+  const float limit = float(padding) * float(padding);
+  const int channels = r.channels;
+  threading::parallel_for(IndexRange(num), 8192, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      if (covered[i] || dist_sq[i] > limit) {
+        continue;
+      }
+      std::copy_n(&r.image[int64_t(nearest[i]) * channels], channels, &r.image[i * channels]);
+    }
+  });
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Python entry point
+ * \{ */
+
+PyDoc_STRVAR(
+    /* Wrap. */
+    py_uv_rasterize_doc,
+    ".. function:: uv_rasterize(mesh, uv_map, values, channels, width, height, *, padding=2, "
+    "face_mask=None)\n"
+    "\n"
+    "   Draw per-corner values into an image through a UV map.\n"
+    "\n"
+    "   Each texel is sampled at its centre, ``((x + 0.5) / width, (y + 0.5) / height)``; its\n"
+    "   value interpolates the corner values of the triangle covering it. Where UV triangles\n"
+    "   overlap, the one with the highest index wins. Images are row-major, bottom row first.\n"
+    "\n"
+    "   :arg mesh: The mesh (its corner triangles and UVs are used).\n"
+    "   :type mesh: :class:`bpy.types.Mesh`\n"
+    "   :arg uv_map: Name of the UV map.\n"
+    "   :arg values: float32 buffer of ``len(mesh.loops) * channels`` values, corner by corner.\n"
+    "   :arg channels: Values per corner (1-64).\n"
+    "   :arg width: Image width in pixels.\n"
+    "   :arg height: Image height in pixels.\n"
+    "   :arg padding: Uncovered texels up to this many pixels from a covered one take the values\n"
+    "      of the nearest covered texel (exact Euclidean); 0 for none. Their coverage stays 0.\n"
+    "   :arg face_mask: Optional uint8/bool buffer, one per face: faces at 0 are not drawn.\n"
+    "   :return: (image, coverage): float32 bytes of ``width * height * channels`` values and\n"
+    "      uint8 bytes of ``width * height`` (255 where a triangle covers the texel, else 0).\n"
+    "   :rtype: tuple[bytes, bytes]\n");
+static PyObject *py_uv_rasterize(PyObject * /*self*/, PyObject *args, PyObject *kw)
+{
+  PyObject *py_mesh = nullptr, *py_values = nullptr, *py_face_mask = Py_None;
+  const char *uv_map = nullptr;
+  int channels = 0, width = 0, height = 0, padding = 2;
+  static const char *kwlist[] = {
+      "mesh", "uv_map", "values", "channels", "width", "height", "padding", "face_mask", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args,
+                                   kw,
+                                   "OsOiii|$iO:uv_rasterize",
+                                   const_cast<char **>(kwlist),
+                                   &py_mesh,
+                                   &uv_map,
+                                   &py_values,
+                                   &channels,
+                                   &width,
+                                   &height,
+                                   &padding,
+                                   &py_face_mask))
+  {
+    return nullptr;
+  }
+  const Mesh *mesh = mesh_from_py(py_mesh, "mesh");
+  if (mesh == nullptr) {
+    return nullptr;
+  }
+  if (channels < 1 || channels > MAX_CHANNELS) {
+    return value_error("channels must be between 1 and %d, not %d", MAX_CHANNELS, channels);
+  }
+  if (width < 1 || height < 1 || int64_t(width) * height > MAX_PIXELS) {
+    return value_error(
+        "width and height must be at least 1 and give at most %lld pixels, not %d x %d",
+        (long long)MAX_PIXELS,
+        width,
+        height);
+  }
+  if (padding < 0) {
+    return value_error("padding must not be negative, not %d", padding);
+  }
+  if (mesh->faces_num == 0) {
+    return value_error("mesh '%s' has no faces", mesh->id.name + 2);
+  }
+
+  const bke::AttributeAccessor attributes = mesh->attributes();
+  const VArray<float2> uv_varray = *attributes.lookup<float2>(uv_map, bke::AttrDomain::Corner);
+  if (!uv_varray) {
+    return value_error("mesh '%s' has no UV map named '%s'", mesh->id.name + 2, uv_map);
+  }
+
+  const int64_t expected = int64_t(mesh->corners_num) * channels;
+  PyBuf values_buf;
+  if (!values_buf.acquire(py_values, 'f', expected, "values")) {
+    return nullptr;
+  }
+  if (values_buf.size() != expected) {
+    return value_error("values: expected %lld floats (%d corners x %d channels), got %lld",
+                       (long long)expected,
+                       mesh->corners_num,
+                       channels,
+                       (long long)values_buf.size());
+  }
+  PyBuf mask_buf;
+  Span<uint8_t> face_mask;
+  if (py_face_mask != Py_None) {
+    if (!mask_buf.acquire(py_face_mask, 'B', mesh->faces_num, "face_mask")) {
+      return nullptr;
+    }
+    if (mask_buf.size() != mesh->faces_num) {
+      return value_error("face_mask: expected %d values (one per face), got %lld",
+                         mesh->faces_num,
+                         (long long)mask_buf.size());
+    }
+    face_mask = mask_buf.span<uint8_t>();
+  }
+
+  const VArraySpan<float2> uvs(uv_varray);
+  const Span<int3> tris = mesh->corner_tris();
+  const Span<int> tri_faces = mesh->corner_tri_faces();
+  const int64_t num = int64_t(width) * height;
+  UVRaster r{width, height, channels, Array<float>(num * channels, 0.0f), Array<uint8_t>(num, 0)};
+  Py_BEGIN_ALLOW_THREADS;
+  rasterize(uvs, tris, tri_faces, face_mask, values_buf.span<float>(), r);
+  if (padding > 0) {
+    pad(r, padding);
+  }
+  Py_END_ALLOW_THREADS;
+
+  PyObject *image = bytes_from(r.image.as_span());
+  PyObject *coverage = bytes_from(r.coverage.as_span());
+  if (image == nullptr || coverage == nullptr) {
+    Py_XDECREF(image);
+    Py_XDECREF(coverage);
+    return nullptr;
+  }
+  return Py_BuildValue("(NN)", image, coverage);
+}
+
+#ifdef __GNUC__
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wcast-function-type"
+#endif
+
+PyMethodDef uv_raster_methods[] = {
+    {"uv_rasterize",
+     (PyCFunction)py_uv_rasterize,
+     METH_VARARGS | METH_KEYWORDS,
+     py_uv_rasterize_doc},
+    {nullptr, nullptr, 0, nullptr},
+};
+
+#ifdef __GNUC__
+#  pragma GCC diagnostic pop
+#endif
+
+/** \} */
+
+}  // namespace blender::agent

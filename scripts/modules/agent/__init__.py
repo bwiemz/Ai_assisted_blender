@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     # Submodules load lazily through ``__getattr__`` below; this tells type checkers they exist.
     # Add each submodule here when it is created.
     from . import checkpoint as checkpoint
+    from . import face_sdf as face_sdf
     from . import health as health
     from . import normals as normals
     from . import retopo as retopo

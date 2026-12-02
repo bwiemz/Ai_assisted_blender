@@ -15,7 +15,7 @@
 namespace blender::agent {
 
 /** Version of the native API; `agent.core_version` reports it. */
-static constexpr const char *CORE_VERSION = "1.0";
+static constexpr const char *CORE_VERSION = "1.1";
 
 /**
  * Every feature's method table. A feature file's table must be listed here: referencing it is
@@ -29,6 +29,8 @@ static Span<const PyMethodDef *> feature_tables()
       raster_view_methods,
       sculpt_methods,
       remesh_methods,
+      distance_methods,
+      uv_raster_methods,
   };
   return Span<const PyMethodDef *>(tables, ARRAY_SIZE(tables));
 }

@@ -15,13 +15,16 @@ set(INC_SYS
 
 set(SRC
   agent_checkpoint.cc
+  agent_distance.cc
   agent_mesh_health.cc
   agent_py_module.cc
   agent_py_util.cc
   agent_raster_view.cc
   agent_remesh.cc
   agent_sculpt.cc
+  agent_uv_raster.cc
 
+  agent_distance.hh
   agent_py_module.hh
   agent_py_util.hh
 )
