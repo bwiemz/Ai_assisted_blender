@@ -16,6 +16,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 #include "BLI_array.hh"
 #include "BLI_index_mask.hh"
@@ -24,6 +25,7 @@
 #include "BLI_math_vector.hh"
 #include "BLI_offset_indices.hh"
 #include "BLI_task.hh"
+#include "BLI_vector.hh"
 #include "BLI_virtual_array.hh"
 
 #include "BKE_attribute.hh"
@@ -69,7 +71,17 @@ static constexpr int MAX_SAMPLES = 4096;
 /** At most 2^30 floats (4 GiB) in all the maps together. */
 static constexpr int64_t MAX_FLOATS = int64_t(1) << 30;
 
-/** A mesh in world space, ready for ray casts and for interpolating its attributes. */
+/** A mesh and its object-to-world matrix. */
+struct MeshPart {
+  const Mesh *mesh;
+  float4x4 matrix;
+};
+
+/**
+ * One or more meshes in world space, as one: ready for ray casts and for interpolating their
+ * attributes. Vertices, corners, faces and triangles of several meshes follow each other in
+ * order.
+ */
 struct Surface {
   Array<float3> positions;      /* World space. */
   Array<float3> corner_normals; /* World space, unit length. */
@@ -77,6 +89,9 @@ struct Surface {
   Span<int> corner_verts;
   Span<int3> tris;
   Span<int> tri_faces;
+  /* The joined topology of several meshes (one mesh's own arrays are used as they are). */
+  Array<int> joined_corner_verts, joined_tri_faces, joined_face_offsets;
+  Array<int3> joined_tris;
   bke::BVHTreeFromMesh bvh;
   float3 bounds_min, bounds_max;
   float diagonal = 0.0f;
@@ -149,31 +164,98 @@ static Array<float> vertex_curvature(const Mesh &mesh,
   return curvature;
 }
 
-static void build_surface(const Mesh &mesh,
-                          const float4x4 &matrix,
-                          const bool need_curvature,
-                          Surface &s)
+/** World-space positions and corner normals of one mesh, into the given slices. */
+static void transform_part(const MeshPart &part,
+                           MutableSpan<float3> r_positions,
+                           MutableSpan<float3> r_corner_normals)
 {
-  const Span<float3> local = mesh.vert_positions();
-  s.positions.reinitialize(local.size());
+  const Span<float3> local = part.mesh->vert_positions();
   threading::parallel_for(local.index_range(), 4096, [&](const IndexRange range) {
     for (const int v : range) {
-      s.positions[v] = math::transform_point(matrix, local[v]);
+      r_positions[v] = math::transform_point(part.matrix, local[v]);
     }
   });
-  const float3x3 normal_matrix = math::transpose(math::invert(float3x3(matrix)));
-  const Span<float3> normals = mesh.corner_normals();
-  s.corner_normals.reinitialize(normals.size());
+  const float3x3 normal_matrix = math::transpose(math::invert(float3x3(part.matrix)));
+  const Span<float3> normals = part.mesh->corner_normals();
   threading::parallel_for(normals.index_range(), 4096, [&](const IndexRange range) {
     for (const int c : range) {
-      s.corner_normals[c] = math::normalize(normal_matrix * normals[c]);
+      r_corner_normals[c] = math::normalize(normal_matrix * normals[c]);
     }
   });
-  s.corner_verts = mesh.corner_verts();
-  s.tris = mesh.corner_tris();
-  s.tri_faces = mesh.corner_tri_faces();
+}
+
+static void build_surface(const Span<MeshPart> parts, const bool need_curvature, Surface &s)
+{
+  int64_t verts = 0, corners = 0, faces = 0, tris = 0;
+  for (const MeshPart &part : parts) {
+    verts += part.mesh->verts_num;
+    corners += part.mesh->corners_num;
+    faces += part.mesh->faces_num;
+    tris += part.mesh->corner_tris().size();
+  }
+  s.positions.reinitialize(verts);
+  s.corner_normals.reinitialize(corners);
+  if (need_curvature) {
+    s.curvature.reinitialize(verts);
+  }
+  if (parts.size() == 1) {
+    const Mesh &mesh = *parts[0].mesh;
+    s.corner_verts = mesh.corner_verts();
+    s.tris = mesh.corner_tris();
+    s.tri_faces = mesh.corner_tri_faces();
+  }
+  else {
+    s.joined_corner_verts.reinitialize(corners);
+    s.joined_tris.reinitialize(tris);
+    s.joined_tri_faces.reinitialize(tris);
+    s.joined_face_offsets.reinitialize(faces + 1);
+  }
+  int vert_start = 0, corner_start = 0, face_start = 0, tri_start = 0;
+  for (const MeshPart &part : parts) {
+    const Mesh &mesh = *part.mesh;
+    const IndexRange vert_range(vert_start, mesh.verts_num);
+    const IndexRange corner_range(corner_start, mesh.corners_num);
+    transform_part(part,
+                   s.positions.as_mutable_span().slice(vert_range),
+                   s.corner_normals.as_mutable_span().slice(corner_range));
+    if (need_curvature) {
+      s.curvature.as_mutable_span()
+          .slice(vert_range)
+          .copy_from(vertex_curvature(mesh,
+                                      s.positions.as_span().slice(vert_range),
+                                      math::determinant(float3x3(part.matrix)) < 0.0f));
+    }
+    if (parts.size() > 1) {
+      const Span<int> corner_verts = mesh.corner_verts();
+      for (const int c : corner_verts.index_range()) {
+        s.joined_corner_verts[corner_start + c] = corner_verts[c] + vert_start;
+      }
+      const Span<int3> part_tris = mesh.corner_tris();
+      const Span<int> tri_faces = mesh.corner_tri_faces();
+      for (const int t : part_tris.index_range()) {
+        s.joined_tris[tri_start + t] = part_tris[t] + int3(corner_start);
+        s.joined_tri_faces[tri_start + t] = tri_faces[t] + face_start;
+      }
+      const Span<int> face_offsets = mesh.face_offsets();
+      for (const int f : IndexRange(mesh.faces_num)) {
+        s.joined_face_offsets[face_start + f] = face_offsets[f] + corner_start;
+      }
+      tri_start += int(part_tris.size());
+    }
+    vert_start += mesh.verts_num;
+    corner_start += mesh.corners_num;
+    face_start += mesh.faces_num;
+  }
+  OffsetIndices<int> face_offsets = parts[0].mesh->faces();
+  if (parts.size() > 1) {
+    s.joined_face_offsets.last() = corner_start;
+    s.corner_verts = s.joined_corner_verts;
+    s.tris = s.joined_tris;
+    s.tri_faces = s.joined_tri_faces;
+    face_offsets = OffsetIndices<int>(s.joined_face_offsets);
+  }
   s.bvh = bke::bvhtree_from_mesh_corner_tris_ex(
-      s.positions, mesh.faces(), s.corner_verts, s.tris, IndexMask(mesh.faces_num));
+      s.positions, face_offsets, s.corner_verts, s.tris, IndexMask(face_start));
   s.bounds_min = float3(FLT_MAX);
   s.bounds_max = float3(-FLT_MAX);
   for (const float3 &p : s.positions) {
@@ -181,9 +263,6 @@ static void build_surface(const Mesh &mesh,
     s.bounds_max = math::max(s.bounds_max, p);
   }
   s.diagonal = math::distance(s.bounds_min, s.bounds_max);
-  if (need_curvature) {
-    s.curvature = vertex_curvature(mesh, s.positions, math::determinant(float3x3(matrix)) < 0.0f);
-  }
 }
 
 /** \} */
@@ -442,10 +521,13 @@ static void cage_ray(const LowMesh &low,
     for (int k = 0; k < 3; k++) {
       amount += low.skew[corners[k]] * weights[k];
     }
-    const float3 bent = math::interpolate(push, at_low.facing, std::clamp(amount, 0.0f, 1.0f));
-    const float length = math::length(bent);
-    if (length > 1e-6f) {
-      push = bent / length;
+    /* No skew leaves the ray exactly as without a skew array (no renormalising). */
+    if (amount > 0.0f) {
+      const float3 bent = math::interpolate(push, at_low.facing, std::min(amount, 1.0f));
+      const float length = math::length(bent);
+      if (length > 1e-6f) {
+        push = bent / length;
+      }
     }
   }
   r_origin = at_low.position + push * distance;
@@ -588,6 +670,67 @@ static bool bake_texel(const LowMesh &low,
 /** \name Python entry point
  * \{ */
 
+static bool matrix_usable(const float4x4 &matrix)
+{
+  const float det = math::determinant(float3x3(matrix));
+  return det != 0.0f && std::isfinite(det) &&
+         std::all_of(&matrix[0][0], &matrix[0][0] + 16, [](float v) { return std::isfinite(v); });
+}
+
+/**
+ * The high meshes: None (none), one mesh with an optional matrix, or a list or tuple of meshes
+ * with None (all identity) or a list or tuple of as many matrices.
+ */
+static bool parse_highs(PyObject *py_high, PyObject *py_high_matrix, Vector<MeshPart> &r_parts)
+{
+  if (py_high == Py_None) {
+    return true;
+  }
+  if (!PyList_Check(py_high) && !PyTuple_Check(py_high)) {
+    MeshPart part = {mesh_from_py(py_high, "high"), float4x4::identity()};
+    if (part.mesh == nullptr ||
+        (py_high_matrix != Py_None && !matrix_from_py(py_high_matrix, "high_matrix", part.matrix)))
+    {
+      return false;
+    }
+    r_parts.append(part);
+    return true;
+  }
+  const Py_ssize_t count = PySequence_Size(py_high);
+  if (count == 0) {
+    value_error("high is an empty list: give None to measure the low mesh itself");
+    return false;
+  }
+  const bool matrices = py_high_matrix != Py_None;
+  if (matrices && ((!PyList_Check(py_high_matrix) && !PyTuple_Check(py_high_matrix)) ||
+                   PySequence_Size(py_high_matrix) != count))
+  {
+    value_error(
+        "with a list of high meshes, high_matrix must be None or a list of as many "
+        "matrices (%zd)",
+        count);
+    return false;
+  }
+  for (Py_ssize_t i = 0; i < count; i++) {
+    /* Borrowed references: the list or tuple holds them. */
+    PyObject *item = PyList_Check(py_high) ? PyList_GET_ITEM(py_high, i) :
+                                             PyTuple_GET_ITEM(py_high, i);
+    MeshPart part = {mesh_from_py(item, "high"), float4x4::identity()};
+    if (part.mesh == nullptr) {
+      return false;
+    }
+    if (matrices) {
+      PyObject *matrix = PyList_Check(py_high_matrix) ? PyList_GET_ITEM(py_high_matrix, i) :
+                                                        PyTuple_GET_ITEM(py_high_matrix, i);
+      if (!matrix_from_py(matrix, "high_matrix", part.matrix)) {
+        return false;
+      }
+    }
+    r_parts.append(part);
+  }
+  return true;
+}
+
 /** Acquire a buffer that must hold exactly \a count elements of \a kind. */
 static bool acquire_exact(
     PyBuf &buf, PyObject *obj, const char kind, const int64_t count, const char *arg_name)
@@ -689,8 +832,9 @@ PyDoc_STRVAR(
     "   :arg uv_map: Name of its UV map.\n"
     "   :arg maps: Map names.\n"
     "   :arg low_matrix: Its object's world matrix (16 floats, row-major, or a Matrix).\n"
-    "   :arg high: The high mesh, or None to measure the low one.\n"
-    "   :arg high_matrix: Its world matrix (default: identity).\n"
+    "   :arg high: The high mesh, a list of high meshes (measured as one: rays meet the nearest\n"
+    "      of them), or None to measure the low one.\n"
+    "   :arg high_matrix: Its world matrix, or a list of one per high mesh (default: identity).\n"
     "   :arg cage_extrusion: How far out the rays start (world units).\n"
     "   :arg cage_positions: Instead of ``cage_extrusion``: float32, 3 per vertex of ``low``, "
     "the\n"
@@ -706,9 +850,10 @@ PyDoc_STRVAR(
     "   :arg samples: Rays per texel for AO and for thickness.\n"
     "   :arg tangents: For ``TANGENT_NORMAL``: float32, 4 per corner of ``low`` (tangent xyz in\n"
     "      object space and bitangent sign), as ``Mesh.calc_tangents`` gives them.\n"
-    "   :arg ids: For ``ID``: int32, one per face of the measured mesh (``high``, else ``low``).\n"
+    "   :arg ids: For ``ID``: int32, one per face of the measured mesh (``high``, else ``low``;\n"
+    "      of several high meshes, their faces one mesh after the other).\n"
     "   :arg colors: For ``COLOR``: float32, 4 per corner of the measured mesh (RGBA, as a\n"
-    "      corner colour attribute holds them).\n"
+    "      corner colour attribute holds them; of several, likewise in order).\n"
     "   :arg seed: Varies the per-texel sample rotation.\n"
     "   :arg padding: Texels without a sample, up to this many pixels from one, take its RGB.\n"
     "   :arg uncovered: RGB of the texels without a sample past ``padding``. NaN marks them for\n"
@@ -760,18 +905,17 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
   if (low == nullptr) {
     return nullptr;
   }
-  const Mesh *high = nullptr;
-  if (py_high != Py_None && (high = mesh_from_py(py_high, "high")) == nullptr) {
+  Vector<MeshPart> highs;
+  if (!parse_highs(py_high, py_high_matrix, highs)) {
     return nullptr;
   }
+  const bool has_high = !highs.is_empty();
   if (py_low_matrix == nullptr) {
     PyErr_SetString(PyExc_TypeError, "bake_mesh_maps() missing keyword argument 'low_matrix'");
     return nullptr;
   }
-  float4x4 low_matrix, high_matrix = float4x4::identity();
-  if (!matrix_from_py(py_low_matrix, "low_matrix", low_matrix) ||
-      (py_high_matrix != Py_None && !matrix_from_py(py_high_matrix, "high_matrix", high_matrix)))
-  {
+  float4x4 low_matrix;
+  if (!matrix_from_py(py_low_matrix, "low_matrix", low_matrix)) {
     return nullptr;
   }
   BakeSettings settings;
@@ -816,17 +960,26 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
   if (low->faces_num == 0) {
     return value_error("mesh '%s' has no faces", low->id.name + 2);
   }
-  if (high != nullptr && high->faces_num == 0) {
-    return value_error("mesh '%s' has no faces", high->id.name + 2);
-  }
-  for (const float4x4 *matrix : {&low_matrix, &high_matrix}) {
-    const float det = math::determinant(float3x3(*matrix));
-    if (!(det != 0.0f && std::isfinite(det)) ||
-        !std::all_of(
-            &(*matrix)[0][0], &(*matrix)[0][0] + 16, [](float v) { return std::isfinite(v); }))
-    {
-      return value_error("the object matrices must be finite and invertible");
+  int64_t high_verts = 0, high_corners = 0, high_faces = 0;
+  for (const MeshPart &part : highs) {
+    if (part.mesh->faces_num == 0) {
+      return value_error("mesh '%s' has no faces", part.mesh->id.name + 2);
     }
+    high_verts += part.mesh->verts_num;
+    high_corners += part.mesh->corners_num;
+    high_faces += part.mesh->faces_num;
+  }
+  if (high_corners > std::numeric_limits<int>::max() ||
+      high_verts > std::numeric_limits<int>::max())
+  {
+    return value_error("the high meshes have more than 2^31 corners or vertices in all");
+  }
+  if (!matrix_usable(low_matrix) ||
+      !std::all_of(highs.begin(),
+                   highs.end(),
+                   [](const MeshPart &part) { return matrix_usable(part.matrix); }))
+  {
+    return value_error("the object matrices must be finite and invertible");
   }
   const VArray<float2> uv_varray = *low->attributes().lookup<float2>(uv_map,
                                                                      bke::AttrDomain::Corner);
@@ -850,7 +1003,7 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
     }
   }
   /* The cage and skew shape the rays to the high mesh: without one they would do nothing. */
-  if (high == nullptr && (py_cage != Py_None || py_skew != Py_None)) {
+  if (!has_high && (py_cage != Py_None || py_skew != Py_None)) {
     return value_error("cage_positions and skew need a high mesh");
   }
   PyBuf cage_buf, skew_buf, id_buf, color_buf;
@@ -875,20 +1028,19 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
       return value_error("skew must be between 0 and 1");
     }
   }
-  const Mesh &measured_mesh = high != nullptr ? *high : *low;
+  const int64_t measured_faces = has_high ? high_faces : low->faces_num;
+  const int64_t measured_corners = has_high ? high_corners : low->corners_num;
   if (settings.maps[ID] && py_ids == Py_None) {
     return value_error("ID needs ids (one per face of the measured mesh)");
   }
-  if (py_ids != Py_None && !acquire_exact(id_buf, py_ids, 'i', measured_mesh.faces_num, "ids")) {
+  if (py_ids != Py_None && !acquire_exact(id_buf, py_ids, 'i', measured_faces, "ids")) {
     return nullptr;
   }
   if (settings.maps[COLOR] && py_colors == Py_None) {
     return value_error("COLOR needs colors (4 floats per corner of the measured mesh)");
   }
   if (py_colors != Py_None) {
-    if (!acquire_exact(
-            color_buf, py_colors, 'f', int64_t(measured_mesh.corners_num) * 4, "colors"))
-    {
+    if (!acquire_exact(color_buf, py_colors, 'f', measured_corners * 4, "colors")) {
       return nullptr;
     }
     const Span<float> colors = color_buf.span<float>();
@@ -915,10 +1067,10 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
   MeasuredAttributes attributes;
   attributes.face_ids = id_buf.span<int>();
   attributes.corner_colors = color_buf.span<float>();
-  if (high != nullptr) {
-    high->corner_tris();
-    high->corner_tri_faces();
-    high->corner_normals();
+  for (const MeshPart &part : highs) {
+    part.mesh->corner_tris();
+    part.mesh->corner_tri_faces();
+    part.mesh->corner_normals();
   }
   const bool curvature = settings.maps[CURVATURE];
   const int64_t num = int64_t(width) * height;
@@ -932,12 +1084,13 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
   }
 
   Py_BEGIN_ALLOW_THREADS;
-  build_surface(*low, low_matrix, curvature && high == nullptr, low_mesh.surface);
+  const MeshPart low_part = {low, low_matrix};
+  build_surface({low_part}, curvature && !has_high, low_mesh.surface);
   Surface high_surface;
-  if (high != nullptr) {
-    build_surface(*high, high_matrix, curvature, high_surface);
+  if (has_high) {
+    build_surface(highs, curvature, high_surface);
   }
-  const Surface *measured_high = high != nullptr ? &high_surface : nullptr;
+  const Surface *measured_high = has_high ? &high_surface : nullptr;
   Array<int> texel_tri(num);
   Array<float3> texel_weights(num);
   rasterize_uv_tris(uvs, low_tris, low_tri_faces, {}, {}, width, height, texel_tri, texel_weights);

@@ -4,13 +4,15 @@
 
 """
 Texturing: mesh maps baked from high to low poly (AO, thickness, curvature, position, normals,
-height), layer stacks on materials, one-call multi-channel bakes to texture files, and channel
-packing into engine texture sets (one object's, or a kit's).
+height), bake groups (several low/high pairs into one texture set, as in Marmoset Toolbag, with
+previews and cage views), layer stacks on materials, one-call multi-channel bakes to texture
+files, and channel packing into engine texture sets (one object's, or a kit's).
 """
 
 from __future__ import annotations
 
 from .bake import bake_channels
+from .bake_groups import GROUP_MAPS, BakeGroup, bake_groups, cage_view, match_groups
 from .layers import BLENDS, CHANNELS, PROCEDURALS, LayerStack, Mask
 from .mesh_maps import MESH_MAPS, bake_mesh_maps
 from .pack import (
@@ -25,16 +27,21 @@ from .pack import (
 __all__ = (
     "BLENDS",
     "CHANNELS",
+    "GROUP_MAPS",
     "MESH_MAPS",
     "PRESETS",
     "PROCEDURALS",
     "TEXTURE_SETS",
+    "BakeGroup",
     "LayerStack",
     "Mask",
     "bake_channels",
+    "bake_groups",
     "bake_mesh_maps",
+    "cage_view",
     "convert_normal",
     "export_kit",
     "export_texture_set",
+    "match_groups",
     "pack",
 )

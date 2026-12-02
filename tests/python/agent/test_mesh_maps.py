@@ -551,6 +551,51 @@ class BakerExtensionTest(unittest.TestCase):
         self.assertFalse(np.isnan(plain).any())
         np.testing.assert_array_equal(plain[plain[..., 3] == 0.0], 0.0)
 
+    def test_several_high_meshes_bake_as_one(self) -> None:
+        """A list of high meshes, each with its own matrix, bakes as their join would."""
+        low = grid("Low")
+        joined = boxes_mesh("Joined", [((-0.3, -0.3, 0.0), (0.3, 0.3, 0.3))])
+        ground = boxes_mesh("Ground", [])
+        box = boxes_mesh("Box", [((-0.3, -0.3, -0.15), (0.3, 0.3, 0.15))], ground=False)
+        box.location = (0.0, 0.0, 0.15)  # the same box, its mesh centred on its origin
+        view_layer = bpy.context.view_layer
+        assert view_layer is not None
+        view_layer.update()
+        maps = ["HEIGHT", "WORLD_NORMAL", "POSITION", "AO", "ID", "MISSED"]
+        ids = np.array([0] + [1] * 6, dtype=np.int32)  # the ground, then the box's 6 faces
+        one = self.bake(low, joined, maps, cage_extrusion=0.5, ids=ids, samples=16)
+        size = self.size
+        raw = _agent.bake_mesh_maps(mesh_of(low), "UVMap", size, size, maps, low_matrix=low.matrix_world,
+                                    high=[mesh_of(ground), mesh_of(box)],
+                                    high_matrix=(ground.matrix_world, box.matrix_world), cage_extrusion=0.5,
+                                    ids=ids, samples=16)
+        for name in maps:
+            parts = np.frombuffer(raw[name], dtype=np.float32).reshape(size, size, 4)
+            np.testing.assert_allclose(parts, one[name], atol=1e-5, err_msg=name)
+        centre = size // 2
+        self.assertAlmostEqual(float(one["HEIGHT"][centre, centre, 0]), 0.3, delta=1e-4)
+        np.testing.assert_allclose(one["ID"][centre, centre, :3], id_color(1), atol=1e-5)
+        # A one-item list is the same as the mesh alone.
+        single = _agent.bake_mesh_maps(mesh_of(low), "UVMap", size, size, ["HEIGHT"], low_matrix=low.matrix_world,
+                                       high=(mesh_of(joined),), cage_extrusion=0.5)
+        np.testing.assert_array_equal(np.frombuffer(single["HEIGHT"], dtype=np.float32).reshape(size, size, 4),
+                                      one["HEIGHT"])
+
+        def bake(**kwargs: object) -> object:
+            return _agent.bake_mesh_maps(mesh_of(low), "UVMap", 8, 8, ["HEIGHT"], low_matrix=low.matrix_world,
+                                         cage_extrusion=0.5, **kwargs)  # pyright: ignore[reportArgumentType]
+
+        with self.assertRaises(ValueError):
+            _ = bake(high=[])
+        with self.assertRaises(ValueError):  # one matrix per mesh
+            _ = bake(high=[mesh_of(ground), mesh_of(box)], high_matrix=[ground.matrix_world])
+        with self.assertRaises(ValueError):  # a list of meshes takes a list of matrices
+            _ = bake(high=[mesh_of(ground), mesh_of(box)], high_matrix=box.matrix_world)
+        with self.assertRaises(TypeError):
+            _ = bake(high=[mesh_of(ground), box])
+        with self.assertRaises(ValueError):  # ids cover every face of every high mesh
+            _ = bake(high=[mesh_of(ground), mesh_of(box)], ids=np.zeros(6, dtype=np.int32))
+
     def test_uv_dilate_fills_from_nearest(self) -> None:
         image = np.full((16, 16, 2), np.nan, dtype=np.float32)
         image[2, 2] = (1.0, 2.0)

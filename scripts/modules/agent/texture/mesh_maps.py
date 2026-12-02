@@ -33,7 +33,7 @@ __all__ = ("MESH_MAPS", "bake_mesh_maps")
 MESH_MAPS: tuple[str, ...] = (
     "AO", "THICKNESS", "CURVATURE", "POSITION", "WORLD_NORMAL", "TANGENT_NORMAL", "HEIGHT",
 )
-_GREY = frozenset(("AO", "THICKNESS", "CURVATURE", "HEIGHT"))
+_GREY = frozenset(("AO", "THICKNESS", "CURVATURE", "HEIGHT", "MISSED"))
 _MAX_SIZE = 16384
 _MAX_SAMPLES = 4096
 
@@ -59,7 +59,7 @@ def _check_maps(maps: Sequence[str]) -> tuple[str, ...]:
     return names
 
 
-def _distance(value: float | str, arg: str) -> float | None:
+def distance_arg(value: float | str, arg: str) -> float | None:
     """None for "AUTO", else the value, checked."""
     if isinstance(value, str):
         if value != "AUTO":
@@ -70,7 +70,7 @@ def _distance(value: float | str, arg: str) -> float | None:
     return float(value)
 
 
-def _evaluated(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph,
+def evaluated_mesh(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph,
                cleanup: ExitStack) -> tuple[bpy.types.Mesh, Matrix]:
     """The object's mesh with modifiers applied, and its world matrix, as the scene shows them."""
     evaluated = obj.evaluated_get(depsgraph)
@@ -81,18 +81,26 @@ def _evaluated(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph,
     return mesh, evaluated.matrix_world.copy()
 
 
-def _world_positions(mesh: bpy.types.Mesh, matrix: Matrix) -> Array:
+def world_positions(mesh: bpy.types.Mesh, matrix: Matrix) -> Array:
     co = np.zeros(len(mesh.vertices) * 3)
     mesh.vertices.foreach_get("co", co)
     m = np.array(matrix)
     return co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
 
 
-def _surface_tree(mesh: bpy.types.Mesh, positions: Array) -> BVHTree:
-    mesh.calc_loop_triangles()
-    tris = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
-    mesh.loop_triangles.foreach_get("vertices", tris)
-    return BVHTree.FromPolygons(positions.tolist(), tris.reshape(-1, 3).tolist(), all_triangles=True)
+def _surface_tree(parts: Sequence[tuple[bpy.types.Mesh, Array]]) -> BVHTree:
+    """A tree of the triangles of meshes, each with its world positions, as one surface."""
+    all_co: list[Array] = []
+    all_tris: list[npt.NDArray[np.int32]] = []
+    start = 0
+    for mesh, positions in parts:
+        mesh.calc_loop_triangles()
+        tris = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get("vertices", tris)
+        all_co.append(positions)
+        all_tris.append(tris.reshape(-1, 3) + start)
+        start += len(positions)
+    return BVHTree.FromPolygons(np.vstack(all_co).tolist(), np.vstack(all_tris).tolist(), all_triangles=True)
 
 
 def _farthest(points: Array, tree: BVHTree) -> float:
@@ -105,19 +113,21 @@ def _farthest(points: Array, tree: BVHTree) -> float:
     return farthest
 
 
-def _auto_cage(low: bpy.types.Mesh, low_co: Array, high: bpy.types.Mesh, high_co: Array) -> float:
+def auto_cage(low: bpy.types.Mesh, low_co: Array, highs: Sequence[tuple[bpy.types.Mesh, Array]]) -> float:
     """
     1.25 x the larger one-sided distance between the surfaces (low vertices to the high surface
     and high vertices to the low surface), so the cage clears both detail that rises above the
     low surface between its vertices and low vertices that stand off the high one; at least a
-    thousandth of the low mesh's size.
+    thousandth of the low mesh's size. ``highs``: the high meshes with their world positions,
+    taken as one surface.
     """
-    gap = max(_farthest(low_co, _surface_tree(high, high_co)), _farthest(high_co, _surface_tree(low, low_co)))
+    low_tree = _surface_tree([(low, low_co)])
+    gap = max(_farthest(low_co, _surface_tree(highs)), *(_farthest(co, low_tree) for _, co in highs))
     size = float(np.linalg.norm(low_co.max(axis=0) - low_co.min(axis=0)))
     return max(1.25 * gap, 1e-3 * size, 1e-6)
 
 
-def _triangulated_copy(mesh: bpy.types.Mesh, cleanup: ExitStack) -> bpy.types.Mesh:
+def triangulated_copy(mesh: bpy.types.Mesh, cleanup: ExitStack) -> bpy.types.Mesh:
     """A copy with faces of more than four corners triangulated (tangents need tris and quads)."""
     bm = bmesh.new()
     try:
@@ -131,7 +141,7 @@ def _triangulated_copy(mesh: bpy.types.Mesh, cleanup: ExitStack) -> bpy.types.Me
     return copy
 
 
-def _tangents(mesh: bpy.types.Mesh, uv_map: str) -> npt.NDArray[np.float32]:
+def corner_tangents(mesh: bpy.types.Mesh, uv_map: str) -> npt.NDArray[np.float32]:
     """Object-space MikkTSpace tangents and bitangent signs, 4 floats per corner."""
     mesh.calc_tangents(uvmap=uv_map)
     try:
@@ -143,6 +153,41 @@ def _tangents(mesh: bpy.types.Mesh, uv_map: str) -> npt.NDArray[np.float32]:
     finally:
         mesh.free_tangents()
     return np.hstack((tangent.reshape(-1, 3), sign[:, None])).astype(np.float32)
+
+
+def store_map(map_name: str, pixels: npt.NDArray[np.float32], image_name: str, info: dict[str, object],
+              bounds: tuple[Array, Array], out_dir: str | None) -> bpy.types.Image:
+    """
+    Make the image for one baked map: ``pixels`` (H x W x 4, alpha the coverage) as the native
+    bake gives them, HEIGHT scaled into 0..1 by its largest height and POSITION's ``bounds``
+    (world min and max) recorded; alpha set to 1. ``info`` gains ``coverage`` and, for those two
+    maps, how to decode them, and goes into the image's ``agent_mesh_map`` property. With
+    ``out_dir``, the map is also written there as a 16-bit PNG and the image loads from it.
+    """
+    size_y, size_x = pixels.shape[:2]
+    covered = pixels[..., 3] > 0.0
+    info["coverage"] = float(covered.mean())
+    if map_name == "HEIGHT":
+        largest = float(np.abs(pixels[covered, 0]).max()) if covered.any() else 0.0
+        span = largest if largest > 0.0 else 1.0
+        pixels[..., :3] = 0.5 + pixels[..., :3] / (2.0 * span)
+        info["range"] = span
+    elif map_name == "POSITION":
+        info["bounds"] = [bounds[0].tolist(), bounds[1].tolist()]
+    pixels[..., 3] = 1.0
+    image = data_image(image_name, size_x, size_y)
+    # foreach_set takes any buffer (the fast path); the stub only lists Sequence.
+    image.pixels.foreach_set(pixels.reshape(-1))  # pyright: ignore[reportArgumentType]
+    image.update()
+    if out_dir is not None:
+        channels = pixels[..., :1] if map_name in _GREY else pixels[..., :3]
+        # Object names may hold "/" or "..": keep the file inside out_dir.
+        path = write_png(Path(bpy.path.abspath(out_dir)) / f"{bpy.path.clean_name(image.name)}.png", channels,
+                         bit_depth=16)
+        image.source = 'FILE'
+        image.filepath = str(path)  # frees the buffer: it loads from the file
+    image["agent_mesh_map"] = info
+    return image
 
 
 def bake_mesh_maps(
@@ -223,8 +268,8 @@ def bake_mesh_maps(
         raise ValueError(f"samples must be between 1 and {_MAX_SAMPLES}, not {samples}")
     if padding < 0:
         raise ValueError(f"padding must not be negative, not {padding}")
-    cage = _distance(cage_extrusion, "cage_extrusion")
-    reach = _distance(max_distance, "max_distance")
+    cage = distance_arg(cage_extrusion, "cage_extrusion")
+    reach = distance_arg(max_distance, "max_distance")
     if not (math.isfinite(ao_distance) and ao_distance >= 0.0):
         raise ValueError(f"ao_distance must be finite and not negative, not {ao_distance}")
     prefix = low_obj.name if name is None else name
@@ -235,7 +280,7 @@ def bake_mesh_maps(
             if obj is not None:
                 obj.update_tag(refresh={'DATA'})
         depsgraph = bpy.context.evaluated_depsgraph_get()
-        low, low_matrix = _evaluated(low_obj, depsgraph, cleanup)
+        low, low_matrix = evaluated_mesh(low_obj, depsgraph, cleanup)
         if len(low.polygons) == 0:
             raise ValueError(f"{low_obj.name!r} has no faces")
         if uv_map is None:
@@ -251,21 +296,21 @@ def bake_mesh_maps(
             corners = np.zeros(len(low.polygons), dtype=np.int32)
             low.polygons.foreach_get("loop_total", corners)
             if corners.max() > 4:
-                low = _triangulated_copy(low, cleanup)
-            tangents = _tangents(low, uv_map)
+                low = triangulated_copy(low, cleanup)
+            tangents = corner_tangents(low, uv_map)
 
-        low_co = _world_positions(low, low_matrix)
+        low_co = world_positions(low, low_matrix)
         measured_co = low_co
         high = high_matrix = None
         if high_obj is None:
             cage = reach = 0.0
         else:
-            high, high_matrix = _evaluated(high_obj, depsgraph, cleanup)
+            high, high_matrix = evaluated_mesh(high_obj, depsgraph, cleanup)
             if len(high.polygons) == 0:
                 raise ValueError(f"{high_obj.name!r} has no faces")
-            measured_co = _world_positions(high, high_matrix)
+            measured_co = world_positions(high, high_matrix)
             if cage is None:
-                cage = _auto_cage(low, low_co, high, measured_co)
+                cage = auto_cage(low, low_co, [(high, measured_co)])
             if reach is None:
                 reach = 2.0 * cage
 
@@ -277,31 +322,11 @@ def bake_mesh_maps(
     images: dict[str, bpy.types.Image] = {}
     for map_name in names:
         pixels = np.frombuffer(result[map_name], dtype=np.float32).reshape(size, size, 4).copy()
-        covered = pixels[..., 3] > 0.0
         info: dict[str, object] = {
             "map": map_name, "low": low_obj.name, "high": "" if high_obj is None else high_obj.name,
             "uv_map": uv_map, "size": size, "samples": samples, "cage_extrusion": cage,
-            "max_distance": reach, "ao_distance": ao_distance, "coverage": float(covered.mean()),
+            "max_distance": reach, "ao_distance": ao_distance,
         }
-        if map_name == "HEIGHT":
-            largest = float(np.abs(pixels[covered, 0]).max()) if covered.any() else 0.0
-            span = largest if largest > 0.0 else 1.0
-            pixels[..., :3] = 0.5 + pixels[..., :3] / (2.0 * span)
-            info["range"] = span
-        elif map_name == "POSITION":
-            info["bounds"] = [measured_co.min(axis=0).tolist(), measured_co.max(axis=0).tolist()]
-        pixels[..., 3] = 1.0
-        image = data_image(f"{prefix}_{map_name.lower()}", size, size)
-        # foreach_set takes any buffer (the fast path); the stub only lists Sequence.
-        image.pixels.foreach_set(pixels.reshape(-1))  # pyright: ignore[reportArgumentType]
-        image.update()
-        if out_dir is not None:
-            channels = pixels[..., :1] if map_name in _GREY else pixels[..., :3]
-            # Object names may hold "/" or "..": keep the file inside out_dir.
-            path = write_png(Path(bpy.path.abspath(out_dir)) / f"{bpy.path.clean_name(image.name)}.png", channels,
-                             bit_depth=16)
-            image.source = 'FILE'
-            image.filepath = str(path)  # frees the buffer: it loads from the file
-        image["agent_mesh_map"] = info
-        images[map_name] = image
+        bounds = (measured_co.min(axis=0), measured_co.max(axis=0))
+        images[map_name] = store_map(map_name, pixels, f"{prefix}_{map_name.lower()}", info, bounds, out_dir)
     return images
