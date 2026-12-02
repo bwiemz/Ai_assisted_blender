@@ -591,13 +591,16 @@ static bool same_topology(const Mesh &mesh,
     return false;
   }
   r_edge.reinitialize(patch_edges.size());
+  /* Each region edge once: two patch edges on one would scatter into the same source edge. */
+  Array<bool> edge_seen(mesh.edges_num, false);
   for (const int edge : patch_edges.index_range()) {
     const int a = patch.src_vert[patch_edges[edge][0]];
     const int b = patch.src_vert[patch_edges[edge][1]];
     const int *src = region_edges.lookup_ptr(OrderedEdge(a, b));
-    if (src == nullptr) {
+    if (src == nullptr || edge_seen[*src]) {
       return false;
     }
+    edge_seen[*src] = true;
     r_edge[edge] = *src;
   }
   return true;
@@ -1134,7 +1137,8 @@ static Mesh *merge_replace(const Mesh &mesh,
     writer.finish();
   }
 
-  /* Vertex weights: the patch's for its vertices (welded ones too), the source's for the rest. */
+  /* Vertex weights: the patch's for its vertices (welded ones too), the source's for the rest.
+   * A patch without weights (every group removed) leaves welded vertices the source's. */
   const Span<MDeformVert> src_weights = mesh.deform_verts();
   const Span<MDeformVert> patch_weights = pm.deform_verts();
   if (!src_weights.is_empty() || !patch_weights.is_empty()) {
@@ -1142,10 +1146,8 @@ static Mesh *merge_replace(const Mesh &mesh,
     MutableSpan<MDeformVert> weights = result->deform_verts_for_write();
     threading::parallel_for(IndexRange(verts_num), 1024, [&](const IndexRange range) {
       for (const int v : range) {
-        if (new_vert_patch[v] != -1) {
-          if (!patch_weights.is_empty()) {
-            copy_deform_vert(patch_weights[new_vert_patch[v]], group_map, weights[v]);
-          }
+        if (new_vert_patch[v] != -1 && !patch_weights.is_empty()) {
+          copy_deform_vert(patch_weights[new_vert_patch[v]], group_map, weights[v]);
         }
         else if (new_vert_src[v] != -1 && !src_weights.is_empty()) {
           BKE_defvert_copy(&weights[v], &src_weights[new_vert_src[v]]);
@@ -1205,7 +1207,9 @@ static PyObject *py_dense_merge(PyObject * /*self*/, PyObject *args, PyObject *k
   if (patch_mesh == mesh) {
     return value_error("patch must be another mesh than the source");
   }
-  if (!check_positions_editable(*mesh) || !check_not_editing(*patch_mesh)) {
+  /* The patch may be in edit mode: only its arrays are read, which the caller brings up to date
+   * (#Object.update_from_editmode). */
+  if (!check_positions_editable(*mesh)) {
     return nullptr;
   }
   Vector<int> region;

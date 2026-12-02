@@ -362,6 +362,53 @@ class DenseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "shape keys"):
             _ = dense.extract_region(obj, faces=[0])
 
+    def test_merge_from_edit_mode_and_refusals(self) -> None:
+        obj = closed_box("src")
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        before = positions(obj)
+
+        # Merged straight from edit mode: the edits are read, the patch leaves edit mode and goes.
+        patch = dense.extract_region(obj, faces=[0, 1, 2, 3])
+        src = point_ints(patch, "agent_src_vert")
+        bpy.context.view_layer.objects.active = patch
+        patch.select_set(True)
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        pm = patch.data
+        assert isinstance(pm, bpy.types.Mesh)
+        bm = bmesh.from_edit_mesh(pm)
+        for vert in bm.verts:
+            vert.co.z += 0.25
+        bmesh.update_edit_mesh(pm)
+        result = dense.merge_region(patch)
+        self.assertEqual(result["mode"], "values")
+        self.assertNotIn("src_patch", bpy.data.objects)
+        self.assertEqual(bpy.context.mode, 'OBJECT')
+        np.testing.assert_allclose(positions(obj)[src], before[src] + [0.0, 0.0, 0.25], atol=1e-6)
+
+        # A refused merge leaves the source as it was and the patch mergeable (its record kept).
+        groups, slots = [g.name for g in obj.vertex_groups], len(mesh.materials)
+        patch = dense.extract_region(obj, faces=[0, 1, 2])
+        _ = patch.vertex_groups.new(name="added")
+        assert isinstance(patch.data, bpy.types.Mesh)
+        patch.data.materials.append(bpy.data.materials.new("Added"))
+        doomed = np.zeros(len(mesh.vertices), dtype=bool)
+        doomed[-1] = True
+        _ = dense.delete(obj, doomed)
+        with self.assertRaisesRegex(ValueError, "changed since"):
+            _ = dense.merge_region(patch)
+        self.assertEqual([g.name for g in obj.vertex_groups], groups)
+        self.assertEqual(len(mesh.materials), slots)
+        self.assertIsNotNone(patch.get("agent_region"))
+
+        # Expressions that fail inside numbers or the parser are SelectErrors, not other errors.
+        self.assertEqual(len(dense.select(obj, where="log(@P.x, 0) > 0")), len(mesh.vertices))
+        for bad in ("@P[True] > 0", "1" + "0" * 400 + " > 0", "-" * 1500 + "1 > 0", "1 > \x00"):
+            with self.subTest(bad=bad[:20]), self.assertRaises(dense.SelectError):
+                _ = dense.select(obj, where=bad)
+        with self.assertRaisesRegex(ValueError, "out of range"):
+            _ = dense.extract_region(obj, faces=np.array([2**33], dtype=np.int64))
+
     def test_speed_vs_edit_mode(self) -> None:
         """On 1 M faces, extract -> edit -> merge of a ~5 k face region against one full edit-mode
         round trip (enter and leave)."""

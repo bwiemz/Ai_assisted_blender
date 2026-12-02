@@ -215,13 +215,15 @@ def _time_evaluation(scene: bpy.types.Scene, view_layer: bpy.types.ViewLayer,
     start = time.perf_counter()
     view_layer.update()
     full = time.perf_counter() - start
-    frame = scene.frame_current
+    frame, subframe = scene.frame_current, scene.frame_subframe
     times: list[float] = []
-    for step in (1, 0, 1, 0, 1, 0):
-        start = time.perf_counter()
-        scene.frame_set(frame + step)
-        times.append(time.perf_counter() - start)
-    scene.frame_set(frame)
+    try:
+        for step in (1, 0, 1, 0, 1, 0):
+            start = time.perf_counter()
+            scene.frame_set(frame + step)
+            times.append(time.perf_counter() - start)
+    finally:
+        scene.frame_set(frame, subframe=subframe)
     return {"full_ms": full * 1000.0, "frame_ms": statistics.median(times) * 1000.0}
 
 
@@ -242,6 +244,9 @@ def _fingerprint(obj: bpy.types.Object, mesh: bpy.types.Mesh, tolerance: float) 
         digest.update(np.round(positions / tolerance).astype(np.int64).tobytes())
     else:
         digest.update((positions + np.float32(0.0)).tobytes())  # -0.0 == 0.0
+    face_starts = np.empty(counts[2], dtype=np.int32)
+    mesh.polygons.foreach_get("loop_start", face_starts)
+    digest.update(face_starts.tobytes())
     for attribute in sorted(mesh.attributes, key=lambda a: a.name):
         if attribute.name in ("position", ".select_vert", ".select_edge", ".select_poly"):
             continue
@@ -343,7 +348,7 @@ def _instance_key(obj: bpy.types.Object, by: str, tolerance: float) -> object | 
         if geometry is None:
             return None
     slots = tuple((slot.link, slot.material.name_full if slot.material else "") for slot in obj.material_slots)
-    looks = (obj.display_type, obj.hide_render, obj.visible_camera, obj.visible_shadow, obj.visible_diffuse,
+    looks = (obj.display_type, obj.hide_viewport, obj.hide_render, obj.visible_camera, obj.visible_shadow, obj.visible_diffuse,
              obj.visible_glossy, obj.visible_transmission, obj.visible_volume_scatter, obj.is_holdout)
     return (geometry, slots, looks, _modifier_signature(obj))
 
@@ -359,7 +364,8 @@ def to_collection_instances(objects: Iterable[bpy.types.Object], *, by: str = "M
     collection (not linked to the scene) holding the first object, renamed ``<name>_prototype``
     and moved to the origin; every object of the group is replaced by an empty of the same name,
     transform, parent and collections instancing it. Objects with children, constraints,
-    particles or animation are left alone.
+    particles or animation are left alone, and so are objects that other data points to
+    (modifier, constraint or driver targets, a camera's focus ...), which would lose them.
 
     :return: The number of objects replaced by instances.
     """
@@ -367,8 +373,12 @@ def to_collection_instances(objects: Iterable[bpy.types.Object], *, by: str = "M
         raise ValueError(f"by must be 'MESH' or 'GEOMETRY', got {by!r}")
     if not isinstance(cast(object, min_count), int) or min_count < 2:
         raise ValueError("min_count must be an int >= 2")
+    candidates = [obj for obj in _objects(objects) if obj.parent is None or obj.parent_type in _PARENT_TYPES]
+    referenced = _referenced(candidates)
     groups: dict[object, list[bpy.types.Object]] = defaultdict(list)
-    for obj in _objects(objects):
+    for obj in candidates:
+        if obj in referenced:
+            continue
         key = _instance_key(obj, by, float(tolerance))
         if key is not None and obj not in groups[key]:
             groups[key].append(obj)
@@ -380,21 +390,30 @@ def to_collection_instances(objects: Iterable[bpy.types.Object], *, by: str = "M
         prototype = members[0]
         collection = bpy.data.collections.new(f"{prototype.name}_instance")
         empties: list[tuple[bpy.types.Object, str]] = []
-        for obj in members:
-            empty = bpy.data.objects.new(f"{obj.name}_instance", None)
-            empty.instance_type = 'COLLECTION'
-            empty.instance_collection = collection
-            empty.empty_display_size = 0.25
-            for owner in obj.users_collection:
-                owner.objects.link(empty)
-            if obj.parent is not None:
-                empty.parent = obj.parent
-                empty.parent_type = _PARENT_TYPES[obj.parent_type]
-                empty.parent_bone = obj.parent_bone
-                empty.matrix_parent_inverse = obj.matrix_parent_inverse.copy()
-            empty.matrix_world = obj.matrix_world.copy()
-            empty.hide_viewport, empty.hide_render = obj.hide_viewport, obj.hide_render
-            empties.append((empty, obj.name))
+        try:
+            for obj in members:
+                empty = bpy.data.objects.new(f"{obj.name}_instance", None)
+                empties.append((empty, obj.name))
+                empty.instance_type = 'COLLECTION'
+                empty.instance_collection = collection
+                empty.empty_display_size = 0.25
+                for owner in obj.users_collection:
+                    owner.objects.link(empty)
+                if obj.parent is not None:
+                    empty.parent = obj.parent
+                    empty.parent_type = _PARENT_TYPES[obj.parent_type]
+                    empty.parent_bone = obj.parent_bone
+                    empty.parent_vertices = obj.parent_vertices
+                    empty.matrix_parent_inverse = obj.matrix_parent_inverse.copy()
+                # The local transform under the same parent relation, not matrix_world: solving a
+                # vertex parent's matrix needs its evaluated mesh, which a script does not have.
+                empty.matrix_basis = obj.matrix_basis.copy()
+                empty.hide_viewport, empty.hide_render = obj.hide_viewport, obj.hide_render
+        except BaseException:
+            for empty, _name in empties:
+                bpy.data.objects.remove(empty)
+            bpy.data.collections.remove(collection)
+            raise
         for owner in list(prototype.users_collection):
             owner.objects.unlink(prototype)
         collection.objects.link(prototype)
@@ -411,6 +430,21 @@ def to_collection_instances(objects: Iterable[bpy.types.Object], *, by: str = "M
             empty.name = name
             replaced += 1
     return replaced
+
+
+def _referenced(objects: Sequence[bpy.types.Object]) -> set[bpy.types.Object]:
+    """Those of ``objects`` that data other than the collections holding them points to."""
+    users = bpy.data.user_map(subset=objects)
+    referenced: set[bpy.types.Object] = set()
+    for obj in objects:
+        for user in users.get(obj, ()):
+            if isinstance(user, bpy.types.Collection):
+                continue
+            if isinstance(user, bpy.types.Scene) and obj.name in user.collection.objects:
+                continue  # the scene's own collection holds it; another use would be missed
+            referenced.add(obj)
+            break
+    return referenced
 
 
 # --------------------------------------------------------------------------------------------
@@ -430,7 +464,7 @@ def display_budget(scene: bpy.types.Scene | None = None, *, camera: bpy.types.Ob
     Make the viewport lighter, reversibly (``restore(token)``):
 
     1. objects farther than ``far`` from the camera draw as bounds and their armature modifiers
-       stop in the viewport;
+       stop in the viewport (also for objects that already draw as bounds or wire);
     2. objects smaller than ``small`` of their distance (bounding radius / distance) draw as bounds;
     3. if what still draws is over ``max_triangles``, Simplify turns on (viewport subdivision 1 at
        most), then the farthest objects draw as bounds until it fits.
@@ -468,55 +502,74 @@ def display_budget(scene: bpy.types.Scene | None = None, *, camera: bpy.types.Ob
             touched[obj] = {"token": token, "display_type": obj.display_type, "modifiers": []}
         return touched[obj]
 
-    before = 0
-    for obj in scene.objects:
-        if obj.type not in _GEOMETRY or not obj.visible_get(view_layer=view_layer) or not _editable(obj):
-            continue
-        triangles = _evaluated_triangles(obj, depsgraph)
-        before += triangles
-        if obj.display_type in ('BOUNDS', 'WIRE'):
-            continue
-        center, radius = _bounds(obj)
-        distance = (center - eye).length
-        if distance > far:
-            _ = record(obj)
-            obj.display_type = 'BOUNDS'
-            counts["far"] += 1
-            for modifier in obj.modifiers:
-                if isinstance(modifier, bpy.types.ArmatureModifier) and modifier.show_viewport:
-                    record(obj)["modifiers"].append(modifier.name)
-                    modifier.show_viewport = False
-                    counts["armatures_off"] += 1
-        elif radius < small * max(distance, 1e-6):
-            _ = record(obj)
-            obj.display_type = 'BOUNDS'
-            counts["small"] += 1
-        else:
-            drawn.append((distance, triangles, obj))
-
     render = scene.render
-    scene_record = {"token": token, "use_simplify": render.use_simplify,
-                    "simplify_subdivision": render.simplify_subdivision}
-    total = sum(triangles for _, triangles, _ in drawn)
-    simplify = False
-    if total > max_triangles:
-        render.use_simplify = True
-        render.simplify_subdivision = min(render.simplify_subdivision, 1) if scene_record["use_simplify"] else 1
-        simplify = True
-        view_layer.update()
-        drawn = [(distance, _evaluated_triangles(obj, depsgraph), obj) for distance, _, obj in drawn]
-        total = sum(triangles for _, triangles, _ in drawn)
-        for _distance, triangles, obj in sorted(drawn, key=lambda item: item[0], reverse=True):
-            if total <= max_triangles:
-                break
-            _ = record(obj)
-            obj.display_type = 'BOUNDS'
-            total -= triangles
-            counts["budget"] += 1
+    old_simplify, old_subdivision = bool(render.use_simplify), int(render.simplify_subdivision)
+    scene_record = {"token": token, "use_simplify": old_simplify, "simplify_subdivision": old_subdivision}
 
-    for obj, state in touched.items():
-        obj[_BUDGET] = state
-    scene[_BUDGET] = scene_record
+    def undo() -> None:
+        for obj, state in touched.items():
+            obj.display_type = state["display_type"]
+            for name in state["modifiers"]:
+                obj.modifiers[name].show_viewport = True
+            if _BUDGET in obj:
+                del obj[_BUDGET]
+        render.use_simplify = old_simplify
+        render.simplify_subdivision = old_subdivision
+        if _BUDGET in scene:
+            del scene[_BUDGET]
+
+    before = total = 0
+    simplify = False
+    try:
+        for obj in scene.objects:
+            if obj.type not in _GEOMETRY or not obj.visible_get(view_layer=view_layer) or not _editable(obj):
+                continue
+            triangles = _evaluated_triangles(obj, depsgraph)
+            before += triangles
+            bounded = obj.display_type in ('BOUNDS', 'WIRE')
+            center, radius = _bounds(obj)
+            distance = (center - eye).length
+            if distance > far:
+                if not bounded:
+                    _ = record(obj)
+                    obj.display_type = 'BOUNDS'
+                    counts["far"] += 1
+                for modifier in obj.modifiers:
+                    if isinstance(modifier, bpy.types.ArmatureModifier) and modifier.show_viewport:
+                        record(obj)["modifiers"].append(modifier.name)
+                        modifier.show_viewport = False
+                        counts["armatures_off"] += 1
+            elif bounded:
+                continue
+            elif radius < small * max(distance, 1e-6):
+                _ = record(obj)
+                obj.display_type = 'BOUNDS'
+                counts["small"] += 1
+            else:
+                drawn.append((distance, triangles, obj))
+
+        total = sum(triangles for _, triangles, _ in drawn)
+        if total > max_triangles:
+            render.use_simplify = True
+            render.simplify_subdivision = min(old_subdivision, 1) if old_simplify else 1
+            simplify = True
+            view_layer.update()
+            drawn = [(distance, _evaluated_triangles(obj, depsgraph), obj) for distance, _, obj in drawn]
+            total = sum(triangles for _, triangles, _ in drawn)
+            for _distance, triangles, obj in sorted(drawn, key=lambda item: item[0], reverse=True):
+                if total <= max_triangles:
+                    break
+                _ = record(obj)
+                obj.display_type = 'BOUNDS'
+                total -= triangles
+                counts["budget"] += 1
+
+        for obj, state in touched.items():
+            obj[_BUDGET] = state
+        scene[_BUDGET] = scene_record
+    except BaseException:
+        undo()
+        raise
     return {"token": token, **counts, "simplify": simplify, "triangles_before": before, "triangles_after": total}
 
 
@@ -559,10 +612,14 @@ def restore(token: str) -> dict[str, int]:
 
 def freeze_rigs(objects: Iterable[bpy.types.Object], *, hide_armatures: bool = True) -> str:
     """
-    Stop rigs from evaluating, keeping their current pose on screen: every mesh deformed by the
-    given armatures (or given itself) gets a baked copy of its evaluated shape and its viewport
-    modifiers switched off; the armatures are hidden in the viewport (``hide_armatures``).
-    Undo with ``thaw_rigs(token)``; edits made to a frozen mesh are lost when it thaws.
+    Stop rigs from evaluating, keeping their current pose on screen: every mesh in the view
+    layer deformed by the given armatures (or given itself) gets a baked copy of its evaluated
+    shape, and the modifiers that made it are switched off, in the viewport and in renders (a
+    render would otherwise deform the baked shape again); the armatures are hidden in the
+    viewport (``hide_armatures``). Until ``thaw_rigs(token)``, renders show the frozen pose and
+    ``agent.export`` and ``agent.usd`` refuse the frozen objects (their skin would deform the
+    baked pose again); edits made to a frozen mesh are lost when it thaws. If any bake fails, nothing
+    is frozen.
 
     :param objects: Armatures and/or meshes with armature modifiers.
     :return: The token for ``thaw_rigs``.
@@ -572,7 +629,8 @@ def freeze_rigs(objects: Iterable[bpy.types.Object], *, hide_armatures: bool = T
     for obj in given:
         armatures.update(m.object for m in obj.modifiers
                          if isinstance(m, bpy.types.ArmatureModifier) and m.object is not None)
-    deformed = [obj for obj in bpy.data.objects
+    view_layer = bpy.context.view_layer
+    deformed = [obj for obj in view_layer.objects
                 if isinstance(obj.data, bpy.types.Mesh) and _FROZEN not in obj and _editable(obj)
                 and any(isinstance(m, bpy.types.ArmatureModifier) and m.object in armatures and m.show_viewport
                         for m in obj.modifiers)]
@@ -583,16 +641,25 @@ def freeze_rigs(objects: Iterable[bpy.types.Object], *, hide_armatures: bool = T
     for obj in deformed:
         if obj.mode != 'OBJECT':
             raise ValueError(f"{obj.name!r} is in {obj.mode} mode; switch to Object mode first")
-    for obj in deformed:
-        original = cast(bpy.types.Mesh, obj.data)
-        baked = bpy.data.meshes.new_from_object(obj.evaluated_get(depsgraph), preserve_all_data_layers=True,
-                                                depsgraph=depsgraph)
-        baked.name = f"{original.name}_frozen"
+    bakes: list[bpy.types.Mesh] = []
+    try:
+        for obj in deformed:
+            baked = bpy.data.meshes.new_from_object(obj.evaluated_get(depsgraph), preserve_all_data_layers=True,
+                                                    depsgraph=depsgraph)
+            bakes.append(baked)
+            baked.name = f"{cast(bpy.types.Mesh, obj.data).name}_frozen"
+    except BaseException:
+        for baked in bakes:
+            bpy.data.meshes.remove(baked)
+        raise
+    for obj, baked in zip(deformed, bakes, strict=True):
         enabled = [m.name for m in obj.modifiers if m.show_viewport]
-        obj[_FROZEN] = {"token": token, "mesh": original, "modifiers": enabled}
+        rendered = [name for name in enabled if obj.modifiers[name].show_render]
+        obj[_FROZEN] = {"token": token, "mesh": obj.data, "modifiers": enabled, "render": rendered}
         obj.data = baked
         for name in enabled:
             obj.modifiers[name].show_viewport = False
+            obj.modifiers[name].show_render = False
     for rig in armatures:
         if _FROZEN not in rig and _editable(rig):
             rig[_FROZEN] = {"token": token, "hide_viewport": rig.hide_viewport}
@@ -622,6 +689,10 @@ def thaw_rigs(token: str) -> int:
                 modifier = obj.modifiers.get(name)
                 if modifier is not None:
                     modifier.show_viewport = True
+            for name in state.get("render", ()):
+                modifier = obj.modifiers.get(name)
+                if modifier is not None:
+                    modifier.show_render = True
             del obj[_FROZEN]
             if isinstance(baked, bpy.types.Mesh) and baked.users == 0:
                 bpy.data.meshes.remove(baked)

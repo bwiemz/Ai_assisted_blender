@@ -37,6 +37,7 @@ from .health import report as _health_report
 
 __all__ = (
     "SELECT_FUNCTIONS",
+    "SelectError",
     "delete",
     "extract_region",
     "fill_attribute",
@@ -216,7 +217,7 @@ class _Evaluator:
         if isinstance(node, ast.Subscript):
             value = _vector(self(node.value), node, "an index")
             index = node.slice
-            if not (isinstance(index, ast.Constant) and isinstance(index.value, int)
+            if not (isinstance(index, ast.Constant) and type(index.value) is int
                     and 0 <= index.value < value.shape[1]):
                 raise SelectError(f"in {_text(node)!r}: the index must be 0 to {value.shape[1] - 1}")
             return value[:, index.value]
@@ -314,7 +315,8 @@ class _Evaluator:
                 return simple[name](args[0])
             if name == "log":
                 x = _scalar(args[0], node, "log")
-                base = math.log(float(args[1])) if len(args) == 2 and args[1].ndim == 0 else None
+                base = (math.log(float(args[1])) if float(args[1]) > 0 else 1.0) if (
+                    len(args) == 2 and args[1].ndim == 0) else None
                 logs = np.log(np.where(x > 0, x, 1.0))
                 if len(args) == 2:
                     logs = logs / (base if base is not None else np.log(np.where(args[1] > 0, args[1], math.e)))
@@ -396,9 +398,16 @@ def select(obj: bpy.types.Object, *, where: str) -> npt.NDArray[np.bool_]:
         tree = ast.parse(code, mode="eval")
     except SyntaxError as ex:
         raise SelectError(f"syntax error at column {ex.offset or 0}: {ex.msg}") from None
+    except (ValueError, RecursionError) as ex:  # a null character; nesting too deep to parse
+        raise SelectError(f"the expression cannot be parsed: {type(ex).__name__}: {ex}") from None
     if sum(1 for _ in ast.walk(tree)) > _MAX_NODES:
         raise SelectError(f"the expression has more than {_MAX_NODES} parts")
-    result = np.asarray(_Evaluator(obj, mesh)(tree))
+    try:
+        result = np.asarray(_Evaluator(obj, mesh)(tree))
+    except SelectError:
+        raise
+    except (ValueError, ArithmeticError, RecursionError) as ex:  # a huge literal, nesting too deep
+        raise SelectError(f"the expression cannot be evaluated: {type(ex).__name__}: {ex}") from None
     if result.ndim == 2:
         raise SelectError("the expression gives a vector; compare a component, like @P.z > 0")
     return np.broadcast_to(result != 0, (len(mesh.vertices),)).copy()
@@ -468,6 +477,8 @@ def extract_region(
         array = np.asarray(faces)
         if array.ndim != 1 or (array.size and array.dtype.kind not in "iu"):
             raise TypeError("faces: expected a flat sequence of face indices")
+        if array.size and (int(array.min()) < 0 or int(array.max()) >= len(mesh.polygons)):
+            raise ValueError(f"faces: index out of range (0 to {len(mesh.polygons) - 1})")
         face_array = np.ascontiguousarray(array, dtype=np.int32)
     elif mask is not None:
         vert_mask = _mask(mesh, mask)
@@ -508,6 +519,19 @@ def _region_of(patch: bpy.types.Object) -> tuple[bpy.types.Object, npt.NDArray[n
     return source, faces, int(region["hash"], 16)
 
 
+def _leave_edit_mode(obj: bpy.types.Object) -> None:
+    """Take ``obj`` out of edit mode (the active object is kept)."""
+    view_layer = bpy.context.view_layer
+    active = view_layer.objects.active
+    view_layer.objects.active = obj
+    try:
+        with bpy.context.temp_override(active_object=obj, object=obj, edit_object=obj):
+            _ = bpy.ops.object.mode_set(mode='OBJECT')
+    finally:
+        if active is not None and active != obj:
+            view_layer.objects.active = active
+
+
 def merge_region(patch: bpy.types.Object, *, delete_patch: bool = True) -> dict[str, Any]:
     """
     Put a patch from ``extract_region`` back into its source.
@@ -519,7 +543,8 @@ def merge_region(patch: bpy.types.Object, *, delete_patch: bool = True) -> dict[
     then the result is checked with ``agent.health``.
 
     The patch may be in edit mode (its edits are read). Vertex groups and materials the patch
-    added are added to the source.
+    added are added to the source. If the merge is refused (the source changed since the
+    extraction, say), the source is left as it was and the patch can be merged later.
 
     :param delete_patch: Remove the patch object (and its mesh) afterwards; otherwise it is kept
         but can't be merged again.
@@ -537,26 +562,37 @@ def merge_region(patch: bpy.types.Object, *, delete_patch: bool = True) -> dict[
         patch.update_from_editmode()
     patch_mesh = patch.data
 
-    for group in patch.vertex_groups:
-        if group.name not in source.vertex_groups:
-            source.vertex_groups.new(name=group.name)
+    # The groups and slots the merge needs are added first and taken away again if it is refused.
+    added_groups = [source.vertex_groups.new(name=group.name) for group in patch.vertex_groups
+                    if group.name not in source.vertex_groups]
     slots = list(mesh.materials)
+    added_slots = 0
     material_map: list[int] = []
     for material in patch_mesh.materials:
         if material not in slots:
             mesh.materials.append(material)
             slots.append(material)
+            added_slots += 1
         material_map.append(slots.index(material))
-
-    result: dict[str, Any] = _agent.dense_merge(
-        mesh, patch_mesh, faces, region_hash,
-        material_map=np.asarray(material_map, dtype=np.int32) if material_map else None)
+    try:
+        result: dict[str, Any] = _agent.dense_merge(
+            mesh, patch_mesh, faces, region_hash,
+            material_map=np.asarray(material_map, dtype=np.int32) if material_map else None)
+    except BaseException:
+        for _ in range(added_slots):
+            _ = mesh.materials.pop()
+        for group in reversed(added_groups):
+            source.vertex_groups.remove(group)
+        raise
+    # Merged: the patch's record goes now, so nothing below can leave it pointing at a stale region.
+    del patch[_REGION]
     if result["mode"] == "replace":
         report = _health_report(source, evaluated=False, check_uv=False, self_intersections=False)
         result["health"] = {key: report[key] for key in
                             ("boundary_edges", "non_manifold_edges", "loose_verts", "degenerate_faces")}
-    del patch[_REGION]
     if delete_patch:
+        if patch.mode == 'EDIT':
+            _leave_edit_mode(patch)
         bpy.data.objects.remove(patch)
         if patch_mesh.users == 0:
             bpy.data.meshes.remove(patch_mesh)

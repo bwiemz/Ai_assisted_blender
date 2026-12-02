@@ -13,8 +13,9 @@ import statistics
 import tempfile
 import time
 import unittest
+from collections.abc import Iterable
 from pathlib import Path
-from typing import override
+from typing import cast, override
 
 import bmesh
 import bpy
@@ -228,6 +229,46 @@ class SceneScaleTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "by must"):
             _ = scene_scale.to_collection_instances(rocks, by="NAME")
 
+    def test_collection_instances_leave_used_and_hidden_objects(self) -> None:
+        shared, other = sphere_mesh("Stone", 8), sphere_mesh("Pebble", 8)
+        stones = [link(bpy.data.objects.new(f"Stone{i}", shared)) for i in range(4)]
+        for i, stone in enumerate(stones):
+            stone.location = (i * 2.0, 0.0, 0.0)
+        wall = link(bpy.data.objects.new("Wall", sphere_mesh("WallMesh", 8)))
+        cut = wall.modifiers.new("Boolean", 'BOOLEAN')
+        assert isinstance(cut, bpy.types.BooleanModifier)
+        cut.object = stones[1]  # a cutter: replacing it would leave the wall without one
+        pebbles = [link(bpy.data.objects.new(f"Pebble{i}", other)) for i in range(2)]
+        pebbles[0].hide_viewport = True  # as a prototype it would hide every instance
+        bpy.context.view_layer.update()
+
+        self.assertEqual(scene_scale.to_collection_instances([*stones, *pebbles]), 3)
+        self.assertEqual(bpy.data.objects["Stone1"].type, 'MESH')
+        self.assertEqual(cut.object, bpy.data.objects["Stone1"])
+        self.assertEqual(bpy.data.objects["Stone2"].instance_type, 'COLLECTION')
+        self.assertEqual([bpy.data.objects[f"Pebble{i}"].type for i in range(2)], ['MESH', 'MESH'])
+
+    def test_collection_instances_keep_vertex_parents(self) -> None:
+        anchor = link(bpy.data.objects.new("Anchor", sphere_mesh("AnchorMesh", 8)))
+        anchor.location = (0.0, 0.0, 3.0)
+        shared = sphere_mesh("Bead", 8)
+        beads = [link(bpy.data.objects.new(f"Bead{i}", shared)) for i in range(2)]
+        for i, bead in enumerate(beads):
+            bead.parent = anchor
+            bead.parent_type = 'VERTEX'
+            bead.parent_vertices = (5, 0, 0)  # pyright: ignore[reportAttributeAccessIssue]  # the stub wants its array class
+            bead.location = (float(i), 0.0, 0.0)
+        bpy.context.view_layer.update()
+        where = [bead.matrix_world.translation.copy() for bead in beads]
+
+        self.assertEqual(scene_scale.to_collection_instances(beads), 2)
+        bpy.context.view_layer.update()
+        for i, place in enumerate(where):
+            empty = bpy.data.objects[f"Bead{i}"]
+            self.assertEqual(empty.instance_type, 'COLLECTION')
+            self.assertEqual(tuple(cast(Iterable[int], cast(object, empty.parent_vertices))), (5, 0, 0))
+            self.assertLess((empty.matrix_world.translation - place).length, 1e-5)
+
     def test_display_budget_reversible(self) -> None:
         scene = bpy.context.scene
         camera = link(bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera")))
@@ -243,6 +284,9 @@ class SceneScaleTest(unittest.TestCase):
         tiny.scale = (0.01, 0.01, 0.01)
         rig, body = make_rig(0, segments=16)
         rig.location = (0.0, 300.0, 0.0)
+        rig_b, bounded = make_rig(1, segments=8)  # far, and drawn as bounds already: its rig still stops
+        rig_b.location = (0.0, 400.0, 0.0)
+        bounded.display_type = 'BOUNDS'
         subsurf = near.modifiers.new("Subdivision", 'SUBSURF')
         assert isinstance(subsurf, bpy.types.SubsurfModifier)
         subsurf.levels = 1
@@ -253,7 +297,7 @@ class SceneScaleTest(unittest.TestCase):
         budget = near_simplified + triangles(mesh_of(middle)) - 1  # still over once simplified
 
         result = scene_scale.display_budget(scene, max_triangles=budget, far=100.0)
-        self.assertEqual((result["far"], result["small"], result["armatures_off"]), (2, 1, 1))
+        self.assertEqual((result["far"], result["small"], result["armatures_off"]), (2, 1, 2))
         self.assertTrue(result["simplify"])
         self.assertEqual(result["budget"], 1)  # Middle had to go to bounds as well
         self.assertLessEqual(result["triangles_after"], budget)
@@ -261,14 +305,17 @@ class SceneScaleTest(unittest.TestCase):
         self.assertEqual([o.display_type for o in (near, middle, far_one, tiny, body)],
                          ['TEXTURED', 'BOUNDS', 'BOUNDS', 'BOUNDS', 'BOUNDS'])
         self.assertFalse(body.modifiers["Armature"].show_viewport)
+        self.assertFalse(bounded.modifiers["Armature"].show_viewport)
         self.assertTrue(scene.render.use_simplify)
         self.assertEqual(scene.render.simplify_subdivision, 1)
         with self.assertRaisesRegex(ValueError, "active"):
             _ = scene_scale.display_budget(scene)
 
-        self.assertEqual(scene_scale.restore(result["token"]), {"objects": 4, "modifiers": 1})
+        self.assertEqual(scene_scale.restore(result["token"]), {"objects": 5, "modifiers": 2})
         self.assertEqual({o.display_type for o in (near, middle, far_one, tiny, body)}, {'TEXTURED'})
+        self.assertEqual(bounded.display_type, 'BOUNDS')
         self.assertTrue(body.modifiers["Armature"].show_viewport)
+        self.assertTrue(bounded.modifiers["Armature"].show_viewport)
         self.assertFalse(scene.render.use_simplify)
         self.assertEqual(scene.render.simplify_subdivision, 6)
         self.assertFalse(any("agent_display_budget" in o for o in bpy.data.objects))
@@ -304,6 +351,8 @@ class SceneScaleTest(unittest.TestCase):
         token = scene_scale.freeze_rigs(rigs)
         self.assertTrue(all(rig.hide_viewport for rig in rigs))
         self.assertTrue(all(not body.modifiers["Armature"].show_viewport for body in bodies))
+        # Renders see the frozen pose, not the baked shape deformed again.
+        self.assertTrue(all(not body.modifiers["Armature"].show_render for body in bodies))
         np.testing.assert_allclose(positions(mesh_of(bodies[3])), posed, atol=1e-6)  # the pose stays
         frozen = statistics.median(frame_time() for _ in range(3))
         print(f"freeze_rigs: 50 rigs, frame {live * 1000:.2f} ms live, {frozen * 1000:.2f} ms frozen")
@@ -314,6 +363,7 @@ class SceneScaleTest(unittest.TestCase):
         self.assertEqual(scene_scale.thaw_rigs(token), 100)
         self.assertEqual([body.data for body in bodies], originals)
         self.assertTrue(all(body.modifiers["Armature"].show_viewport for body in bodies))
+        self.assertTrue(all(body.modifiers["Armature"].show_render for body in bodies))
         self.assertFalse(any(rig.hide_viewport for rig in rigs))
         self.assertFalse(any(m.name.endswith("_frozen") for m in bpy.data.meshes))
         with self.assertRaisesRegex(ValueError, "no frozen rigs"):
