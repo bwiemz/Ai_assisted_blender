@@ -515,7 +515,9 @@ def bind_to_avatar(garment: bpy.types.Object, avatar: bpy.types.Object, armature
     Skin the garment to ``armature`` by copying the body's weights: each garment vertex takes
     the weights of the nearest point on ``avatar``'s surface (interpolated across that
     triangle), then the weights are smoothed ``smooth`` times over the garment's edges, cut to
-    the ``max_influences`` largest and normalised. Adds (or reuses) an Armature modifier.
+    the ``max_influences`` largest and normalised. Adds (or reuses) an Armature modifier, and
+    parents the garment to ``armature`` with its world transform kept, as ``agent.skin.bind``
+    does (exporters then place it under the skeleton, as engines and USD's SkelRoot expect).
 
     Bind with the body in the pose the garment was draped on. Only vertex groups named after
     the armature's deform bones are copied.
@@ -601,4 +603,10 @@ def bind_to_avatar(garment: bpy.types.Object, avatar: bpy.types.Object, armature
     assert isinstance(modifier, bpy.types.ArmatureModifier)
     modifier.object = armature
     modifier.use_vertex_groups = True
+    if garment.parent != armature:
+        placed = garment.matrix_world.copy()
+        garment.parent = armature
+        garment.parent_type = 'OBJECT'
+        garment.matrix_parent_inverse = armature.matrix_world.inverted()
+        garment.matrix_world = placed
     return {"bones": used, "vertices": int(np.count_nonzero(totals > 1e-12))}

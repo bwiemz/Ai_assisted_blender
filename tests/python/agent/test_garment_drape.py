@@ -212,10 +212,14 @@ class DrapeTest(unittest.TestCase):
         self.assertGreater(merged, 20)
         self.assertIsNone(skirt.get("agent_seams"))
         self.assertEqual(self._pieces(skirt), 1)
+        unbound = evaluated_world(skirt)
         used = garment.bind_to_avatar(skirt, self.body, rig)
         self.assertEqual(used["bones"], 2)
         self.assertEqual(used["vertices"], len(mesh_of(skirt).vertices))
+        # Parented to the rig (exporters put it under the skeleton), where it was.
+        self.assertIs(skirt.parent, rig)
         rest = evaluated_world(skirt)
+        np.testing.assert_allclose(rest, unbound, atol=1e-5)
         before = signed_distances(rest, self.body)
         pose = rig.pose
         assert pose is not None
