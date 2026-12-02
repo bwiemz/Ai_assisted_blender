@@ -101,10 +101,11 @@ class Mask:
     """
     What limits a layer, as a 0..1 factor multiplying its opacity.
 
-    :param kind: ``IMAGE`` (an image's path or name, by the material's UV map), ``VERTEX_COLOR``
-        (a colour attribute's name), ``MESH_MAP`` (the name of an image from
-        ``bake_mesh_maps``, read by the UV map it was baked for) or ``PROCEDURAL`` (a kind from
-        ``PROCEDURALS``, its node's inputs and properties in ``params``).
+    :param kind: ``IMAGE`` (an image's path or name, by the material's UV map, read as
+        ``LayerStack.add_image`` reads data), ``VERTEX_COLOR`` (a colour attribute's name),
+        ``MESH_MAP`` (the name of an image from ``bake_mesh_maps``, read by the UV map it was
+        baked for) or ``PROCEDURAL`` (a kind from ``PROCEDURALS``, its node's inputs and
+        properties in ``params``).
     :param channel: Which component of the source: R, G, B or A (ignored for PROCEDURAL).
     :param invert: Use 1 - the factor.
     :param levels: Source values mapped to 0 and 1 (clamped), before ``invert``.
@@ -336,7 +337,10 @@ class LayerStack:
         "roughness": "G", "normal": "RGB"}``. COLOR channels take ``RGB``; FLOAT channels one
         component (R, G, B or A); ``normal`` takes ``RGB`` as an OpenGL tangent-space normal map.
         An image that feeds a COLOR channel keeps its colour space, so its R, G and B cannot also
-        feed data channels (A can); any other image is read as Non-Color.
+        feed data channels (A can); any other image is read as Non-Color. Channels are read as
+        stored: alpha is a channel of its own, never applied to the colour (a file is loaded with
+        its alpha mode Channel Packed; a loaded image named instead must have its alpha channel
+        packed, or no alpha, unless it is Non-Color).
 
         :param projection: ``UV`` (the stack's UV map) or ``BOX`` (triplanar in object space).
         :param scale: Tiling: texture coordinates are multiplied by it.
@@ -675,16 +679,23 @@ def _is_data(image: bpy.types.Image) -> bool:
     return settings is not None and bool(settings.is_data)
 
 
+def _has_alpha(image: bpy.types.Image) -> bool:
+    """Whether the image has an alpha channel (``depth`` is bits per pixel, x 4 for float)."""
+    return image.depth // (4 if image.is_float else 1) == 32
+
+
 def _image(source: str, *, data: bool) -> bpy.types.Image:
     """
-    The image ``source`` names, to read as data (Non-Color) or as colour. A file path gets an image
-    of its own per use (an already loaded one of that file and use, or a new one), so a colour and
-    a data read of one file never change each other's colour space; an image's name is used as it
-    is, if its colour space suits.
+    The image ``source`` names, to read as data (Non-Color) or as colour, its channels as stored:
+    its alpha is a channel of its own, never multiplied into its colour. A file path gets an image
+    of its own per use (an already loaded one of that file and use, its alpha channel packed, or a
+    new one), so a colour and a data read of one file never change each other's colour space; an
+    image's name is used as it is, if its colour space and alpha mode suit.
     """
     path = Path(bpy.path.abspath(source)).resolve()
     for image in bpy.data.images:
         if (image.source == 'FILE' and image.filepath and _is_data(image) == data
+                and image.alpha_mode == 'CHANNEL_PACKED'
                 and Path(bpy.path.abspath(image.filepath, library=image.library)).resolve() == path):
             return image
     if path.is_file():
@@ -692,6 +703,7 @@ def _image(source: str, *, data: bool) -> bpy.types.Image:
             image = bpy.data.images.load(str(path), check_existing=False)
         except RuntimeError as ex:
             raise ValueError(f"cannot load image {str(path)!r}: {ex}") from ex
+        image.alpha_mode = 'CHANNEL_PACKED'
         if data:
             settings = image.colorspace_settings
             assert settings is not None
@@ -704,6 +716,11 @@ def _image(source: str, *, data: bool) -> bpy.types.Image:
         space = getattr(image.colorspace_settings, "name", "?")
         raise ValueError(f"image {source!r} is read as data but its colour space is {space}: set it to Non-Color, "
                          "or give the file's path")
+    # Blender multiplies a colour image's colour by its alpha (straight alpha) or divides it out
+    # (premultiplied alpha, where the alpha is read too), unless the alpha is packed data.
+    if not _is_data(image) and image.alpha_mode in ('STRAIGHT', 'PREMUL') and _has_alpha(image):
+        raise ValueError(f"image {source!r} has alpha that Blender would apply to its colour ({image.alpha_mode} "
+                         "alpha): set its alpha mode to Channel Packed, or give the file's path")
     return image
 
 

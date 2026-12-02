@@ -587,6 +587,44 @@ class OwnershipTest(LayerTestCase):
             _ = self.stack.add_fill("Masked", {"metallic": 1.0}, mask=Mask("IMAGE", "Painted"))
         self.assertFalse(painted.colorspace_settings.is_data)  # pyright: ignore[reportOptionalMemberAccess]
 
+    def test_alpha_is_a_channel_of_its_own(self) -> None:
+        # A texture's alpha is packed data, not coverage: its colour is read as stored, whether or
+        # not the alpha is used, and the alpha reads as stored too.
+        path = str(Path(self.folder.name) / "packed.png")
+        stored = np.zeros((SIZE, SIZE, 4), dtype=np.float32)
+        stored[...] = (0.8, 0.4, 0.2, 0.05)
+        _ = write_png(path, stored, bit_depth=8)
+        theirs = bpy.data.images.load(path)  # the user's own, straight alpha: not used, not changed
+        _ = self.stack.add_image("Albedo", path, {"base_color": "RGB"})
+        _ = self.stack.add_image("Rough", path, {"roughness": "G"})
+        _ = self.stack.add_fill("Metal", {"metallic": 1.0}, mask=Mask("IMAGE", path, channel="A"))
+        baked = self.bake("base_color", "roughness", "metallic")
+        np.testing.assert_allclose(baked["base_color"][32, 32, :3], (0.8, 0.4, 0.2), atol=2 / 255)
+        self.assertAlmostEqual(float(baked["roughness"][32, 32, 0]), 0.4, delta=0.01)
+        self.assertAlmostEqual(float(baked["metallic"][32, 32, 0]), 0.05, delta=0.01)
+        self.assertEqual(theirs.alpha_mode, 'STRAIGHT')
+        self.assertEqual({i.alpha_mode for i in bpy.data.images if i.filepath and i != theirs}, {'CHANNEL_PACKED'})
+
+        # An image named, not a file: one whose alpha Blender would multiply into its colour is
+        # refused (and left as it is); with its alpha channel packed, or without alpha, it is read.
+        for mode in ('STRAIGHT', 'PREMUL'):
+            with self.subTest(mode):
+                named = bpy.data.images.new(f"Named{mode}", 4, 4, alpha=True)
+                named.alpha_mode = mode
+                with self.assertRaisesRegex(ValueError, "Channel Packed"):
+                    _ = self.stack.add_image("Named", named.name, {"base_color": "RGB"})
+                float_mask = bpy.data.images.new(f"Float{mode}", 4, 4, alpha=True, float_buffer=True)
+                float_mask.alpha_mode = mode
+                with self.assertRaisesRegex(ValueError, "Channel Packed"):  # a float colour image read as data
+                    _ = self.stack.add_fill("Masked", {"metallic": 1.0}, mask=Mask("IMAGE", float_mask.name))
+                self.assertEqual(named.alpha_mode, mode)
+                named.alpha_mode = 'CHANNEL_PACKED'
+                _ = self.stack.add_image(f"Named{mode}", named.name, {"base_color": "RGB"})
+        _ = self.stack.add_image("Opaque", bpy.data.images.new("Opaque", 4, 4, alpha=False).name, {"base_color": "RGB"})
+        data = bpy.data.images.new("DataMask", 4, 4, alpha=True)  # Non-Color: never multiplied
+        data.colorspace_settings.name = 'Non-Color'  # pyright: ignore[reportOptionalMemberAccess, reportAttributeAccessIssue]
+        _ = self.stack.add_fill("DataMasked", {"metallic": 1.0}, mask=Mask("IMAGE", "DataMask", channel="A"))
+
     def test_long_material_names(self) -> None:
         material = material_of(self.obj)
         material.name = "M" * 250
