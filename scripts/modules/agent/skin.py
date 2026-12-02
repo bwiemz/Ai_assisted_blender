@@ -152,6 +152,8 @@ def _twist_bones(limb: bpy.types.Bone, segments: Mapping[str, Segment]) -> list[
     axis = tail - head
     length = float(np.linalg.norm(axis))
     found: list[tuple[float, str]] = []
+    if length < 1e-12:
+        return found
     for child in limb.children:
         if not child.use_deform:
             continue
