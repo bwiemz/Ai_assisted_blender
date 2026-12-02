@@ -23,9 +23,10 @@ inline constexpr int64_t MAX_IMAGE_PIXELS = int64_t(1) << 28;
 
 /**
  * For each texel of a \a width x \a height image, the UV triangle covering its centre,
- * `((x + 0.5) / width, (y + 0.5) / height)`: the last such triangle in index order (so where UVs
- * overlap, every run gives the same result), and the centre's barycentric weights in it, or -1
- * where no triangle covers it. Centres on an edge shared by two triangles belong to both (no
+ * `((x + 0.5) / width, (y + 0.5) / height)`, and the centre's barycentric weights in it, or -1
+ * where no triangle covers it. Where UVs overlap, the triangle of the face with the highest
+ * \a face_priority wins (finite values; empty: all equal), then the last in index order, so every
+ * run gives the same result. Centres on an edge shared by two triangles belong to both (no
  * gaps). Triangles with a non-finite UV or no area are skipped, as are those of faces whose
  * \a face_mask is 0 (an empty mask skips none). Multi-threaded.
  */
@@ -33,6 +34,7 @@ void rasterize_uv_tris(Span<float2> uvs,
                        Span<int3> tris,
                        Span<int> tri_faces,
                        Span<uint8_t> face_mask,
+                       Span<float> face_priority,
                        int width,
                        int height,
                        MutableSpan<int> r_tri,

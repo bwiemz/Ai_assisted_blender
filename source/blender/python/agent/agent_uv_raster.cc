@@ -75,11 +75,12 @@ static int ceil_clamped(const float v)
 }
 
 /* Rows are split into bands drawn in parallel; within a band, triangles are drawn in index order,
- * so where UVs overlap the last triangle wins, the same on every run. */
+ * so where UVs overlap (and priorities tie) the last triangle wins, the same on every run. */
 void rasterize_uv_tris(const Span<float2> uvs,
                        const Span<int3> tris,
                        const Span<int> tri_faces,
                        const Span<uint8_t> face_mask,
+                       const Span<float> face_priority,
                        const int width,
                        const int height,
                        MutableSpan<int> r_tri,
@@ -138,6 +139,11 @@ void rasterize_uv_tris(const Span<float2> uvs,
               continue;
             }
             const int64_t texel = int64_t(y) * width + x;
+            if (!face_priority.is_empty() && r_tri[texel] >= 0 &&
+                face_priority[tri_faces[t]] < face_priority[tri_faces[r_tri[texel]]])
+            {
+              continue;
+            }
             r_tri[texel] = t;
             r_weights[texel] = float3(w0, w1, w2);
           }
@@ -182,13 +188,15 @@ PyDoc_STRVAR(
     /* Wrap. */
     py_uv_rasterize_doc,
     ".. function:: uv_rasterize(mesh, uv_map, values, channels, width, height, *, padding=2, "
-    "face_mask=None)\n"
+    "face_mask=None, face_priority=None)\n"
     "\n"
     "   Draw per-corner values into an image through a UV map.\n"
     "\n"
     "   Each texel is sampled at its centre, ``((x + 0.5) / width, (y + 0.5) / height)``; its\n"
     "   value interpolates the corner values of the triangle covering it. Where UV triangles\n"
-    "   overlap, the one with the highest index wins. Images are row-major, bottom row first.\n"
+    "   overlap, the one whose face has the highest ``face_priority`` wins, then the one with "
+    "the\n"
+    "   highest index. Images are row-major, bottom row first.\n"
     "\n"
     "   :arg mesh: The mesh (its corner triangles and UVs are used).\n"
     "   :type mesh: :class:`bpy.types.Mesh`\n"
@@ -200,19 +208,30 @@ PyDoc_STRVAR(
     "   :arg padding: Uncovered texels up to this many pixels from a covered one take the values\n"
     "      of the nearest covered texel (exact Euclidean); 0 for none. Their coverage stays 0.\n"
     "   :arg face_mask: Optional uint8/bool buffer, one per face: faces at 0 are not drawn.\n"
+    "   :arg face_priority: Optional float32 buffer of finite values, one per face: where UVs\n"
+    "      overlap, the face with the highest value wins (none: all equal).\n"
     "   :return: (image, coverage): float32 bytes of ``width * height * channels`` values and\n"
     "      uint8 bytes of ``width * height`` (255 where a triangle covers the texel, else 0).\n"
     "   :rtype: tuple[bytes, bytes]\n");
 static PyObject *py_uv_rasterize(PyObject * /*self*/, PyObject *args, PyObject *kw)
 {
-  PyObject *py_mesh = nullptr, *py_values = nullptr, *py_face_mask = Py_None;
+  PyObject *py_mesh = nullptr, *py_values = nullptr, *py_face_mask = Py_None,
+           *py_face_priority = Py_None;
   const char *uv_map = nullptr;
   int channels = 0, width = 0, height = 0, padding = 2;
-  static const char *kwlist[] = {
-      "mesh", "uv_map", "values", "channels", "width", "height", "padding", "face_mask", nullptr};
+  static const char *kwlist[] = {"mesh",
+                                 "uv_map",
+                                 "values",
+                                 "channels",
+                                 "width",
+                                 "height",
+                                 "padding",
+                                 "face_mask",
+                                 "face_priority",
+                                 nullptr};
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
-                                   "OsOiii|$iO:uv_rasterize",
+                                   "OsOiii|$iOO:uv_rasterize",
                                    const_cast<char **>(kwlist),
                                    &py_mesh,
                                    &uv_map,
@@ -221,7 +240,8 @@ static PyObject *py_uv_rasterize(PyObject * /*self*/, PyObject *args, PyObject *
                                    &width,
                                    &height,
                                    &padding,
-                                   &py_face_mask))
+                                   &py_face_mask,
+                                   &py_face_priority))
   {
     return nullptr;
   }
@@ -284,6 +304,25 @@ static PyObject *py_uv_rasterize(PyObject * /*self*/, PyObject *args, PyObject *
     }
     face_mask = mask_buf.span<uint8_t>();
   }
+  PyBuf priority_buf;
+  Span<float> face_priority;
+  if (py_face_priority != Py_None) {
+    if (!priority_buf.acquire(py_face_priority, 'f', mesh->faces_num, "face_priority")) {
+      return nullptr;
+    }
+    if (priority_buf.size() != mesh->faces_num) {
+      return value_error("face_priority: expected %d values (one per face), got %lld",
+                         mesh->faces_num,
+                         (long long)priority_buf.size());
+    }
+    face_priority = priority_buf.span<float>();
+    if (!std::all_of(face_priority.begin(),
+                     face_priority.end(),
+                     [](const float p) { return std::isfinite(p); }))
+    {
+      return value_error("face_priority: values must be finite");
+    }
+  }
 
   const VArraySpan<float2> uvs(uv_varray);
   const Span<int3> tris = mesh->corner_tris();
@@ -295,7 +334,8 @@ static PyObject *py_uv_rasterize(PyObject * /*self*/, PyObject *args, PyObject *
   Py_BEGIN_ALLOW_THREADS;
   Array<int> texel_tri(num);
   Array<float3> texel_weights(num);
-  rasterize_uv_tris(uvs, tris, tri_faces, face_mask, width, height, texel_tri, texel_weights);
+  rasterize_uv_tris(
+      uvs, tris, tri_faces, face_mask, face_priority, width, height, texel_tri, texel_weights);
   Array<bool> covered(num);
   threading::parallel_for(IndexRange(num), 4096, [&](const IndexRange range) {
     for (const int64_t i : range) {

@@ -47,9 +47,11 @@ def grid(subdivisions: int = 8) -> bpy.types.Object:
 
 
 def raster(obj: bpy.types.Object, values: npt.ArrayLike, channels: int, size: int, *, padding: int,
-           face_mask: npt.NDArray[np.uint8] | None = None) -> tuple[Image, npt.NDArray[np.uint8]]:
+           face_mask: npt.NDArray[np.uint8] | None = None,
+           face_priority: npt.NDArray[np.float32] | None = None) -> tuple[Image, npt.NDArray[np.uint8]]:
     image, coverage = _agent.uv_rasterize(mesh_of(obj), "UVMap", np.asarray(values, dtype=np.float32), channels,
-                                          size, size, padding=padding, face_mask=face_mask)
+                                          size, size, padding=padding, face_mask=face_mask,
+                                          face_priority=face_priority)
     return (np.frombuffer(image, dtype=np.float32).reshape(size, size, channels),
             np.frombuffer(coverage, dtype=np.uint8).reshape(size, size))
 
@@ -60,20 +62,22 @@ def signed_distance(mask: npt.NDArray[np.bool_]) -> Image:
     return np.frombuffer(raw, dtype=np.float32).reshape(height, width)
 
 
-def hemisphere() -> bpy.types.Object:
+def hemisphere(*, whole: bool = False) -> bpy.types.Object:
     """The front (-Y) half of a smooth unit sphere, UVs projected from the front:
-    u = (x + 1) / 2, v = (z + 1) / 2."""
+    u = (x + 1) / 2, v = (z + 1) / 2. With ``whole``, the back half too, its UVs on the front's
+    (as a head's back is often stacked on its face)."""
     bpy.ops.mesh.primitive_uv_sphere_add(segments=96, ring_count=48, radius=1.0)
     obj = bpy.context.active_object
     assert obj is not None
     mesh = mesh_of(obj)
-    bm = bmesh.new()
-    bm.from_mesh(mesh)
-    back: list[bmesh.types.BMVert | bmesh.types.BMEdge | bmesh.types.BMFace] = [
-        f for f in bm.faces if f.calc_center_median().y > 0.0]
-    bmesh.ops.delete(bm, geom=back, context='FACES')
-    bm.to_mesh(mesh)
-    bm.free()
+    if not whole:
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        back: list[bmesh.types.BMVert | bmesh.types.BMEdge | bmesh.types.BMFace] = [
+            f for f in bm.faces if f.calc_center_median().y > 0.0]
+        bmesh.ops.delete(bm, geom=back, context='FACES')
+        bm.to_mesh(mesh)
+        bm.free()
     bpy.ops.object.shade_smooth()
     co = np.zeros(len(mesh.vertices) * 3)
     mesh.vertices.foreach_get("co", co)
@@ -179,7 +183,7 @@ class UVRasterizeTest(unittest.TestCase):
             self.assertIn(float(value), candidates, (r, c))
 
     def test_face_mask_and_overlaps(self) -> None:
-        obj = grid(subdivisions=3)  # 2 x 2 faces
+        obj = grid(subdivisions=3)  # 3 x 3 faces
         mesh = mesh_of(obj)
         starts = np.zeros(len(mesh.polygons), dtype=np.int32)
         mesh.polygons.foreach_get("loop_start", starts)
@@ -193,6 +197,26 @@ class UVRasterizeTest(unittest.TestCase):
         mask[1] = 1
         image, _coverage = raster(obj, face.astype(np.float32), 1, 16, padding=0, face_mask=mask)
         self.assertTrue(np.all(image == 1))
+        # With priorities the highest wins, then the last drawn; masked faces are not drawn.
+        faces = len(mesh.polygons)
+
+        def priorities(base: float, **at: float) -> npt.NDArray[np.float32]:
+            values = np.full(faces, base, dtype=np.float32)
+            for key, value in at.items():
+                values[int(key[1:])] = value
+            return values
+
+        everywhere = np.ones(faces, dtype=np.uint8)
+        not_1 = everywhere.copy()
+        not_1[1] = 0
+        for priority, drawn, winner in ((priorities(0.0, f2=3.0, f6=3.0), everywhere, 6),
+                                        (priorities(-1.0, f1=2.0, f7=1.0), everywhere, 1),
+                                        (priorities(-6.0, f1=-4.0, f5=-5.0), everywhere, 1),
+                                        (priorities(0.0, f1=2.0, f3=1.0, f8=1.0), not_1, 8)):
+            with self.subTest(priority=priority.tolist(), drawn=drawn.tolist()):
+                image, _coverage = raster(obj, face.astype(np.float32), 1, 16, padding=0, face_mask=drawn,
+                                          face_priority=priority)
+                self.assertTrue(np.all(image == winner))
 
     def test_uvs_that_are_not_finite_or_slivers_are_skipped(self) -> None:
         obj = grid(subdivisions=5)  # 4 x 4 faces
@@ -234,6 +258,12 @@ class UVRasterizeTest(unittest.TestCase):
             _ = _agent.uv_rasterize(mesh, "UVMap", values, 1, 8, 8, padding=-1)
         with self.assertRaises(ValueError):
             _ = _agent.uv_rasterize(mesh, "UVMap", values, 1, 8, 8, face_mask=np.ones(3, dtype=np.uint8))
+        faces = len(mesh.polygons)
+        for priority, error in ((np.ones(faces - 1, dtype=np.float32), ValueError), (np.ones(faces), TypeError),
+                                (np.full(faces, np.nan, dtype=np.float32), ValueError),
+                                (np.full(faces, -np.inf, dtype=np.float32), ValueError)):
+            with self.subTest(priority=priority), self.assertRaisesRegex(error, "face_priority"):
+                _ = _agent.uv_rasterize(mesh, "UVMap", values, 1, 8, 8, face_priority=priority)
         with self.assertRaises(TypeError):
             _ = _agent.uv_rasterize(mesh, "UVMap", values.astype(np.float64), 1, 8, 8)
 
@@ -335,6 +365,31 @@ class FaceSDFTest(unittest.TestCase):
         bpy.context.view_layer.update()
         np.testing.assert_allclose(self.bake(turned, forward=(1.0, 0.0, 0.0), image_name="Turned"), plain,
                                    atol=1e-4)
+
+    def test_overlapping_islands_take_the_face_turned_to_the_front(self) -> None:
+        # The back half's UVs lie on the front's, its faces interleaved with them: the map is the
+        # front's alone, wherever the back's faces come in the face order.
+        front = self.bake(hemisphere(), image_name="Front")
+        whole = self.bake(hemisphere(whole=True), image_name="Whole")
+        u, v = np.meshgrid((np.arange(SIZE) + 0.5) / SIZE, (np.arange(SIZE) + 0.5) / SIZE)
+        disc = np.hypot(u * 2.0 - 1.0, v * 2.0 - 1.0) < 0.95
+        np.testing.assert_allclose(whole[disc], front[disc], atol=0.02)
+
+    def test_overlap_goes_by_direction_not_corner_count(self) -> None:
+        # A triangle turned a little further toward the front than a quad over it wins its texels.
+        mesh = bpy.data.meshes.new("Overlap")
+        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1), (0, 0, 0), (1, 0, 0), (0, 0, 1)], [],
+                         [(0, 1, 2, 3), (4, 5, 6)])
+        uv = mesh.uv_layers.new(name="UVMap")
+        assert uv is not None
+        uv.uv.foreach_set("vector", [0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1])
+        quad, tri = math.acos(0.3), math.acos(0.35)  # from the front (-Y): to the right, to the left
+        mesh.normals_split_custom_set([(-math.sin(quad), -0.3, 0.0)] * 4 + [(math.sin(tri), -0.35, 0.0)] * 3)
+        obj = bpy.data.objects.new("Overlap", mesh)
+        bpy.context.collection.objects.link(obj)
+        t = self.bake(obj)
+        self.assertGreater(float(t[column_of(0.25, SIZE), column_of(0.25, SIZE)]), 0.7)  # the triangle's
+        self.assertLess(float(t[column_of(0.75, SIZE), column_of(0.75, SIZE)]), 0.3)  # the quad's alone
 
     def test_face_group_limits_the_bake(self) -> None:
         obj = hemisphere()

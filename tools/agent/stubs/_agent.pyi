@@ -83,6 +83,7 @@ def uv_rasterize(
     *,
     padding: int = 2,
     face_mask: Any = None,
+    face_priority: Any = None,
 ) -> tuple[bytes, bytes]: ...
 def voxel_bind(
     mesh: Mesh,

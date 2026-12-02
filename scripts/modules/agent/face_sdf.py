@@ -179,7 +179,8 @@ def bake(
     the fraction of the sweep it stays lit, interpolated between steps by its distances (in
     texels) to the shadow edges, so the edge sweeps smoothly across the face. Texels outside
     the UV islands take the nearest island texel's normal, so edges near island borders are not
-    pulled in.
+    pulled in. Where islands overlap (the back of a head laid over the face, say), a texel takes
+    the face turned most toward ``forward``.
 
     :param obj: The face mesh object (its mesh as stored: modifiers and shape keys are not
         applied). ``forward`` and ``up`` are world directions.
@@ -228,9 +229,16 @@ def bake(
         raise ValueError(f"{mesh.name!r} has no UV map {uv_map!r} (UV maps: {names})")
     face_mask = _face_mask(obj, mesh, face_group) if face_group is not None else None
 
-    # Normals in texture space, the whole image filled from the nearest covered texel.
-    raw, coverage = _agent.uv_rasterize(mesh, uv_map, _world_corner_normals(obj, mesh), 3, size, size,
-                                        padding=2 * size, face_mask=face_mask)
+    # Normals in texture space, the whole image filled from the nearest covered texel; where UVs
+    # overlap, the face turned most toward the front (the cosine of its corners' mean normal).
+    corner_normals = _world_corner_normals(obj, mesh)
+    starts = np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_start", starts)
+    face_normals = np.add.reduceat(corner_normals.astype(np.float64), starts)
+    length = np.linalg.norm(face_normals, axis=1)
+    frontness = ((face_normals @ front) / np.where(length > 1e-12, length, 1.0)).astype(np.float32)
+    raw, coverage = _agent.uv_rasterize(mesh, uv_map, corner_normals, 3, size, size, padding=2 * size,
+                                        face_mask=face_mask, face_priority=frontness)
     if not np.frombuffer(coverage, dtype=np.uint8).any():
         raise ValueError(f"the UV map {uv_map!r} of {mesh.name!r} covers no texel centre at {size} px")
     normals = np.frombuffer(raw, dtype=np.float32).reshape(size, size, 3)

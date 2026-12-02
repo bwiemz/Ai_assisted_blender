@@ -742,7 +742,7 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
   const Surface *measured_high = high != nullptr ? &high_surface : nullptr;
   Array<int> texel_tri(num);
   Array<float3> texel_weights(num);
-  rasterize_uv_tris(uvs, low_tris, low_tri_faces, {}, width, height, texel_tri, texel_weights);
+  rasterize_uv_tris(uvs, low_tris, low_tri_faces, {}, {}, width, height, texel_tri, texel_weights);
   threading::parallel_for(IndexRange(num), 64, [&](const IndexRange range) {
     for (const int64_t texel : range) {
       if (texel_tri[texel] >= 0) {
