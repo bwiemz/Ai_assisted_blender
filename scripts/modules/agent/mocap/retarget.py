@@ -97,11 +97,20 @@ def _leg_length(obj: bpy.types.Object, ch: Characterization) -> float:
 
 
 def _floor(obj: bpy.types.Object, ch: Characterization, up: Vector) -> float:
-    """How high the rest skeleton's sole (its lowest foot or toe joint) is above the floor."""
+    """
+    How high the rest skeleton's sole is above the floor: 0 for a skeleton standing on it (its
+    foot and toe joints at or above it, or less than a quarter of a leg below); otherwise, for
+    one resting below it (a BVH file's, hips at the origin), its lowest foot or toe joint or bone
+    end. Bone ends count only there: an imported rig's tails can point anywhere (the right side
+    of an Unreal skeleton points its toes' tails down through the floor).
+    """
     bones = armature_bones(obj)
-    heights = [point.dot(up) for side in ("l", "r") for part in ("foot", "toe") if ch.bone(f"{part}_{side}")
-               for bone in (bones[ch.bone(f"{part}_{side}") or ""],) for point in (bone.head_local, bone.tail_local)]
-    return min(heights)
+    feet = [bones[name] for side in ("l", "r") for part in ("foot", "toe")
+            if (name := ch.bone(f"{part}_{side}"))]
+    lowest = min(bone.head_local.dot(up) for bone in feet)
+    if lowest > -0.25 * _leg_length(obj, ch):
+        return 0.0
+    return min(lowest, *(bone.tail_local.dot(up) for bone in feet))
 
 
 def _deltas(frame: Frame, ch_s: Characterization, t_s: dict[str, Quaternion], to_target: Quaternion

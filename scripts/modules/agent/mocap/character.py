@@ -19,6 +19,7 @@ Armature space is assumed to have +Z up, as Blender and its BVH importer give.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -71,6 +72,9 @@ _SIDED_PARTS: dict[str, str] = {"hip": "thigh", "arm": "upperarm", "leg": "calf"
 _FINGER_NAMES: dict[str, str] = {"thumb": "thumb", "index": "index", "pointer": "index", "middle": "middle",
                                  "ring": "ring", "pinky": "pinky", "little": "pinky", "small": "pinky"}
 _RIGIFY_SPINE = {0: "hips", 1: "spine", 2: "spine", 3: "spine", 4: "neck", 5: "neck", 6: "head"}
+#: A hips-to-head direction this close to an armature axis is taken as that axis (see
+#: ``canonical_frame``).
+_SNAP_UP_DEGREES = 15.0
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+")
 
 
@@ -209,6 +213,59 @@ def _direction(bone: bpy.types.Bone) -> Vector:
     return (bone.tail_local - bone.head_local).normalized()
 
 
+#: The slot whose joint a limb slot's bone points at.
+_NEXT_SLOT: dict[str, str] = {"clavicle": "upperarm", "upperarm": "forearm", "forearm": "hand", "thigh": "calf",
+                              "calf": "foot", "foot": "toe"}
+#: A bone with no mapped joint after it points along its tail unless the tail turns more than this
+#: from the way its parent leads into it.
+_TAIL_TRUST_DEGREES = 60.0
+
+
+def _next_joint(data: bpy.types.Armature, ch: Characterization, slot: str, index: int) -> Vector | None:
+    """Where (armature space) the mapped joint after bone ``index`` of ``slot`` is, if any."""
+    chain = ch.chain(slot)
+    following: str | None = None
+    if index + 1 < len(chain):
+        following = chain[index + 1]
+    elif slot == "spine":
+        following = (ch.chain("neck") or ch.chain("head") or (None,))[0]
+    elif slot == "neck":
+        following = ch.bone("head")
+    else:
+        part, _, rest = slot.partition("_")
+        side = rest[:1]
+        if part in _NEXT_SLOT:
+            following = ch.bone(f"{_NEXT_SLOT[part]}_{side}")
+        elif part == "hand":
+            bases = [data.bones[name].head_local for finger in FINGERS if finger != "thumb"
+                     if (name := ch.bone(f"{finger}_{side}_1")) is not None]
+            return sum(bases, Vector()) / len(bases) if bases else None
+        elif part in FINGERS:
+            following = ch.bone(f"{part}_{side}_{int(rest[2:]) + 1}")
+    return data.bones[following].head_local if following is not None else None
+
+
+def _pointing(data: bpy.types.Armature, ch: Characterization, slot: str, index: int) -> Vector:
+    """
+    The way bone ``index`` of ``slot`` points at rest: to the next mapped joint (the forearm's for
+    an upper arm, the next spine bone's, the finger bases' for a hand). A bone with none after it
+    (a head, a fingertip) points along its tail, unless the tail turns more than
+    ``_TAIL_TRUST_DEGREES`` from the way its parent leads into it: then it carries on that way.
+    Tails are not trusted for limbs because an imported rig's need not follow them (an FBX read
+    without automatic bone orientation points every tail along one axis).
+    """
+    bone = data.bones[ch.chain(slot)[index]]
+    joint = _next_joint(data, ch, slot, index)
+    if joint is not None and (joint - bone.head_local).length > 1e-6:
+        return (joint - bone.head_local).normalized()
+    tail = _direction(bone)
+    if bone.parent is not None:
+        lead = bone.head_local - bone.parent.head_local
+        if lead.length > 1e-6 and (tail.length < 0.5 or tail.angle(lead) > math.radians(_TAIL_TRUST_DEGREES)):
+            return lead.normalized()
+    return tail
+
+
 def _longest_path(bone: bpy.types.Bone) -> list[bpy.types.Bone]:
     """``bone`` and its descendants along the longest chain (by bone count, then length)."""
     best: list[bpy.types.Bone] = []
@@ -322,6 +379,10 @@ def canonical_frame(armature: bpy.types.Object, ch: Characterization) -> Matrix:
     """
     The character's axes in armature space, as the columns of a rotation: its left, its
     forward and up (Blender's convention for a character is left +X, forward -Y, up +Z).
+
+    Up is the way from the hips to the head, snapped to the nearest armature axis when within
+    ``_SNAP_UP_DEGREES`` of it: a spine leaning a little at rest does not tilt the ground, which
+    root motion would otherwise climb (1° over a 3 m walk is 5 cm).
     """
     data = _armature_data(armature)
     bones = data.bones
@@ -330,6 +391,11 @@ def canonical_frame(armature: bpy.types.Object, ch: Characterization) -> Matrix:
     up = (head.head_local - hips.head_local).normalized()
     if up.length < 0.5:
         up = Vector((0.0, 0.0, 1.0))
+    axis = max(range(3), key=lambda i: abs(up[i]))
+    if abs(up[axis]) >= math.cos(math.radians(_SNAP_UP_DEGREES)):
+        snapped = Vector((0.0, 0.0, 0.0))
+        snapped[axis] = math.copysign(1.0, up[axis])
+        up = snapped
     across = bones[ch.bone("upperarm_l") or ""].head_local - bones[ch.bone("upperarm_r") or ""].head_local
     left = (across - up * across.dot(up)).normalized()
     if left.length < 0.5:
@@ -363,17 +429,18 @@ def t_pose_rotations(armature: bpy.types.Object, ch: Characterization) -> dict[s
     and head up, arms and fingers straight out to the sides, legs straight down), facing as
     ``canonical_frame`` says. Hips, feet, toes and thumbs keep their rest rotation. Rest poses
     differ between rigs (A-pose, T-pose, bent knees); retargeting goes through this common pose.
+    A bone's direction is from its joint to the next mapped joint (see ``_pointing``), not its
+    own axis, which an imported rig need not line up with the limb.
     """
     data = _armature_data(armature)
     frame = canonical_frame(armature, ch)
     rotations: dict[str, Quaternion] = {}
     for slot, chain in ch.slots.items():
         target = _canonical_direction(slot, frame)
-        for name in chain:
-            bone = data.bones[name]
-            rest = bone.matrix_local.to_quaternion()
+        for index, name in enumerate(chain):
+            rest = data.bones[name].matrix_local.to_quaternion()
             if target is None:
                 rotations[name] = rest
             else:
-                rotations[name] = _direction(bone).rotation_difference(target) @ rest
+                rotations[name] = _pointing(data, ch, slot, index).rotation_difference(target) @ rest
     return rotations

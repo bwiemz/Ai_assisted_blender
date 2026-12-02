@@ -26,6 +26,7 @@ from mocap_rigs import (
     direction,
     key_location,
     key_rotation,
+    key_walk,
     leg_length,
     mixamo,
     pose_bone,
@@ -199,6 +200,58 @@ class RetargetTest(unittest.TestCase):
         _ = mocap.retarget(source, target, root_motion="NONE")
         bpy.context.scene.frame_set(11)
         self.assertLess((pose_bone(target, "pelvis").head - hips_rest).length, 1e-4)
+
+    def test_rig_with_stray_tails_and_a_leaning_spine(self) -> None:
+        """As an FBX read without automatic bone orientation gives it: every tail points behind
+        the character whatever the limb does, the right toe's down through the floor; and its
+        spine leans forward 1 degree. Limbs follow joints, the floor and the ground stay level."""
+        source_body = Body(arm_angle=45.0)
+        source = build("Source", mixamo, source_body)
+        contacts = key_walk(source, source_body, steps=4, half=12)
+        target_body = Body()
+        target = build("Target", ue, target_body)
+        data = target.data
+        assert isinstance(data, bpy.types.Armature)
+        bpy.context.view_layer.objects.active = target
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        hips_z = data.edit_bones["pelvis"].head.z
+        lean = math.tan(math.radians(1.0))
+        for bone in data.edit_bones:
+            bone.use_connect = False
+        for bone in data.edit_bones:
+            length = bone.length
+            if bone.head.z > hips_z:
+                bone.head.y -= (bone.head.z - hips_z) * lean
+            way = Vector((0.0, 0.0, -1.0)) if bone.name == "ball_r" else Vector((0.0, 1.0, 0.0))
+            bone.tail = bone.head + way * (0.66 * length)
+        _ = bpy.ops.object.mode_set(mode='OBJECT')
+
+        _ = mocap.retarget(source, target)
+        scene = bpy.context.scene
+        bones_t = armature_bones(target)
+        for side in ("l", "r"):
+            foot_s, foot_t = source_body.slots[f"foot_{side}"][0], target_body.slots[f"foot_{side}"][0]
+            rest = bones_t[foot_t].head_local
+            for first, last in contacts[foot_s]:
+                for frame in range(first, last + 1):
+                    scene.frame_set(frame)
+                    planted = pose_bone(target, foot_t).head
+                    self.assertAlmostEqual(planted.z, rest.z, delta=0.01, msg=f"{foot_t} at frame {frame}")
+        # The same phase two steps apart: no climb.
+        heights = []
+        for frame in (1, 25):
+            scene.frame_set(frame)
+            heights.append(pose_bone(target, "pelvis").head.z)
+        self.assertAlmostEqual(heights[0], heights[1], delta=0.002)
+
+        def joint_way(obj: bpy.types.Object, body: Body, a: str, b: str) -> Vector:
+            return (pose_bone(obj, body.slots[b][0]).head - pose_bone(obj, body.slots[a][0]).head).normalized()
+
+        scene.frame_set(7)
+        for a, b in (("upperarm_l", "forearm_l"), ("upperarm_r", "forearm_r"), ("forearm_l", "hand_l"),
+                     ("spine", "neck"), ("neck", "head"), ("thigh_l", "calf_l")):
+            with self.subTest(limb=f"{a}->{b}"):
+                self.assertLess(angle(joint_way(source, source_body, a, b), joint_way(target, target_body, a, b)), 5.0)
 
     def test_bvh_import_and_retarget(self) -> None:
         # Y up, the character facing +Z with its left at +X; the rest skeleton has the hips at the
