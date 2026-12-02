@@ -24,6 +24,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``garment``     2D pattern garments: panels, seams, sewing and draping onto a body
 - ``texgraph``    tiling texture graphs (Substance-style) to PBR maps, materials and engine packages
 - ``terrain``     heightfields, hydraulic/thermal erosion, terrain masks, engine heightmaps, scattering
+- ``foliage``     trees and plants from growth rules: bark, junctions, leaf cards, LODs, wind data
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
     # Add each submodule here when it is created.
     from . import checkpoint as checkpoint
     from . import face_sdf as face_sdf
+    from . import foliage as foliage
     from . import garment as garment
     from . import health as health
     from . import normals as normals
@@ -83,6 +85,7 @@ SUBMODULES: tuple[str, ...] = (
     "garment",
     "texgraph",
     "terrain",
+    "foliage",
 )
 
 
