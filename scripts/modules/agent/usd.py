@@ -114,7 +114,9 @@ def _selected(objects: Sequence[bpy.types.Object]) -> Generator[None]:
             if view_layer.objects.get(obj.name) is None:
                 raise ValueError(f"{obj.name!r} is not in the current view layer")
             # Hidden or unselectable objects would silently stay unselected and out of the file.
-            shown[obj] = (obj.hide_get(), obj.hide_select, obj.hide_viewport)
+            # Once only: an object listed twice would otherwise record the state just cleared.
+            if obj not in shown:
+                shown[obj] = (obj.hide_get(), obj.hide_select, obj.hide_viewport)
             obj.hide_set(False)
             obj.hide_select = False
             obj.hide_viewport = False
@@ -415,8 +417,9 @@ def export_asset(
       own opinions over the layers below it (look: materials and their bindings; rig: skeletons,
       skinning; anim: animated values and skeletal animation, over the scene's frame range);
     - ``<name>_<set>_<variant>.usda``: each variant's objects with their materials, and with
-      their skinning when an armature of the rig department deforms them (an outfit): such an
-      object must be parented under its armature, as ``agent.skin.bind`` and
+      their skinning when an armature of the rig department deforms them (an outfit, whose layer
+      keeps only what it adds over the model, look and rig layers): such an object must be
+      parented under its armature, as ``agent.skin.bind`` and
       ``agent.garment.bind_to_avatar`` leave it, so USD finds the skeleton's SkelRoot above it.
 
     Every layer puts its prims under ``/<name>``. Objects hidden from renders are left out (as
@@ -523,7 +526,9 @@ def export_asset(
                     raise RuntimeError(f"could not write {layer_path.name!r}")
                 raw.unlink()
             written.append(layer_path)
-        below = _composed(written[::-1]) if skinned else None
+        # What the variants' outfits are compared with: the asset at rest, as they are exported.
+        anim_layer = staging / f"{name}_anim.usda"
+        below = _composed([p for p in written[::-1] if p != anim_layer]) if skinned else None
         for set_name, picks in sets.items():
             for variant, objs in picks.items():
                 layer_path = staging / f"{name}_{set_name}_{variant}.usda"

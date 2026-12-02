@@ -288,7 +288,7 @@ class UsdTest(unittest.TestCase):
             modifier.object = rig
             outfits.append(outfit)
         departments: dict[str, list[bpy.types.Object]] = {"model": [body], "rig": [body, rig], "anim": [body, rig]}
-        variants = {"outfit": {"Coat": [outfits[0]], "Cape": [outfits[1]]}}
+        variants = {"outfit": {"Coat": [outfits[0]], "Cape": [outfits[1], rig]}}  # the rig twice: allowed
         out = self.folder / "outfit"
         with self.assertRaisesRegex(ValueError, "parent 'Coat' to 'Rig'"):
             _ = usd.export_asset("Crate", str(out), departments=departments, variants=variants)
@@ -296,7 +296,28 @@ class UsdTest(unittest.TestCase):
             outfit.parent = rig  # the rig is at the origin: nothing moves
         with self.assertRaisesRegex(ValueError, "rig department does not hold"):
             _ = usd.export_asset("Crate", str(out), departments={"model": [body]}, variants=variants)
+        rig.hide_set(True)
+        rig.hide_viewport = True
         asset = usd.export_asset("Crate", str(out), departments=departments, variants=variants)
+        self.assertEqual((rig.hide_get(), rig.hide_viewport), (True, True))  # hidden as before
+        rig.hide_viewport = False
+        rig.hide_set(False)
+        # The variants add the outfits' skinning, nothing of the skeleton or its animation.
+        composed = Usd.Stage.Open(str(asset))
+        for variant in ("Coat", "Cape"):
+            layer = Sdf.Layer.FindOrOpen(str(asset.parent / f"Crate_outfit_{variant}.usda"))
+            authored: list[Sdf.Path] = []
+
+            def collect(path: Sdf.Path, found: list[Sdf.Path] = authored) -> None:
+                if path.IsPropertyPath():
+                    found.append(path)
+
+            layer.Traverse(Sdf.Path.absoluteRootPath, collect)
+            self.assertTrue(authored, variant)
+            self.assertFalse([p for p in authored if layer.GetNumTimeSamplesForPath(p)], variant)
+            prims = [composed.GetPrimAtPath(p.GetPrimPath()) for p in authored]  # the other variant's: invalid
+            on_skeleton = [p for p in prims if p and p.GetTypeName() in ("Skeleton", "SkelAnimation")]
+            self.assertFalse(on_skeleton, variant)
 
         scene = bpy.context.scene
         scene.frame_set(5)
