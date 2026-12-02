@@ -25,6 +25,7 @@ set(SRC
   agent_sculpt.cc
   agent_uv_raster.cc
   agent_voxel_bind.cc
+  agent_xpbd.cc
 
   agent_distance.hh
   agent_py_module.hh

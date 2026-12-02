@@ -118,3 +118,30 @@ def checkpoint_restore(name: str, context: Context, /) -> None: ...
 def checkpoint_drop(name: str, /) -> None: ...
 def checkpoint_list() -> list[tuple[str, int]]: ...
 def checkpoint_clear() -> None: ...
+def xpbd_solve(
+    positions: Any,
+    inv_mass: Any,
+    *,
+    edges: Any = None,
+    edge_rest: Any = None,
+    edge_compliance: Any = None,
+    bends: Any = None,
+    bend_rest: Any = None,
+    bend_compliance: float = 0.0,
+    attach: Any = None,
+    attach_rest: Any = None,
+    attach_compliance: float = 0.0,
+    attach_ramp: int = 0,
+    pins: Any = None,
+    pin_targets: Any = None,
+    colliders: Sequence[tuple[Any, Any] | tuple[Any, Any, Any]] = (),
+    thickness: float = 0.005,
+    friction: float = 0.3,
+    self_radius: float = 0.0,
+    gravity: Sequence[float] = (0.0, 0.0, -9.81),
+    dt: float = 1.0 / 60.0,
+    substeps: int = 10,
+    steps: int = 60,
+    damping: float = 0.01,
+    velocities: Any = None,
+) -> dict[str, Any]: ...

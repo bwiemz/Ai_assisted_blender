@@ -33,6 +33,7 @@ static Span<const PyMethodDef *> feature_tables()
       uv_raster_methods,
       voxel_bind_methods,
       mesh_maps_methods,
+      xpbd_methods,
   };
   return Span<const PyMethodDef *>(tables, ARRAY_SIZE(tables));
 }
