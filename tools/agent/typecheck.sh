@@ -20,12 +20,36 @@ if [[ ! -x "${venv}/bin/python" ]]; then
 fi
 
 cd "${repo}"
-basedpyright --pythonpath "${venv}/bin/python" "$@"
+
+# Options go to both checks; file paths go to the check whose project holds them. With no
+# paths, both projects are checked whole.
+options=()
+toolkit_paths=()
+server_paths=()
+for arg in "$@"; do
+    if [[ "${arg}" == -* ]]; then
+        options+=("${arg}")
+    elif [[ "$(realpath -m "${arg}")" == "${repo}/tools/agent/mcp_server"* ]]; then
+        server_paths+=("${arg}")
+    else
+        toolkit_paths+=("${arg}")
+    fi
+done
+any_paths=$(( ${#toolkit_paths[@]} + ${#server_paths[@]} ))
+
+status=0
+if [[ ${any_paths} -eq 0 || ${#toolkit_paths[@]} -gt 0 ]]; then
+    basedpyright --pythonpath "${venv}/bin/python" "${options[@]}" "${toolkit_paths[@]}" || status=$?
+fi
 
 # BlenderAgent's own MCP server files, against the installed server's venv (it has `mcp`).
-mcp_venv_python="${root}/install/mcp_server/.venv/bin/python"
-if [[ -x "${mcp_venv_python}" ]]; then
-    basedpyright -p tools/agent/mcp_server --pythonpath "${mcp_venv_python}" "$@"
-else
-    echo "skipped MCP server files: run tools/agent/install.sh first (needs ${mcp_venv_python})" >&2
+if [[ ${any_paths} -eq 0 || ${#server_paths[@]} -gt 0 ]]; then
+    mcp_venv_python="${root}/install/mcp_server/.venv/bin/python"
+    if [[ -x "${mcp_venv_python}" ]]; then
+        basedpyright -p tools/agent/mcp_server --pythonpath "${mcp_venv_python}" "${options[@]}" \
+            "${server_paths[@]}" || status=$?
+    else
+        echo "skipped MCP server files: run tools/agent/install.sh first (needs ${mcp_venv_python})" >&2
+    fi
 fi
+exit "${status}"
