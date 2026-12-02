@@ -255,49 +255,104 @@ def _ribbon(parts: _Parts, index: int, branch: Branch, atlas: tuple[int, int]) -
     parts.materials.append(1)
 
 
-def _leaf_cards(parts: _Parts, skeleton: Skeleton, keep: set[int], atlas: tuple[int, int]) -> range:
-    """Leaf quads (crossed pairs for clusters), each in one atlas cell. Returns their vertices."""
+def _leaf_cards(parts: _Parts, skeleton: Skeleton, atlas: tuple[int, int], share: float) -> range:
+    """
+    Leaf quads (crossed pairs for clusters), each in one atlas cell; with ``share`` below 1, that
+    share of them, each grown by ``1 / sqrt(share)`` to cover the same area. Returns their
+    vertices.
+    """
     leaves = skeleton.leaves
     first = parts.count
     if len(leaves) == 0:
         return range(first, first)
     columns, rows = atlas
     cells = np.random.default_rng(skeleton.seed + 7919).integers(0, columns * rows, len(leaves))
+    kept = np.random.default_rng(skeleton.seed + 104729).random(len(leaves)) < share
+    grow = 1.0 / math.sqrt(share)
     crossed = skeleton.species.leaf_kind == "CLUSTER"
     level = len(skeleton.species.levels)
-    for i in range(len(leaves)):
+    for i in np.flatnonzero(kept):
         twig = int(leaves.branch[i])
-        if twig not in keep:
-            continue
         axis, normal = leaves.axes[i], leaves.normals[i]
         base = leaves.positions[i]
-        tip = base + axis * leaves.sizes[i]
-        half = 0.5 * leaves.widths[i]
+        tip = base + axis * (leaves.sizes[i] * grow)
+        half = 0.5 * leaves.widths[i] * grow
         sides = [np.cross(axis, normal)]
         if crossed:
             sides.append(normal)
         u0, u1, v0, v1 = _cell_uvs(int(cells[i]), columns, rows)
         for side in sides:
             quad = np.array((base - side * half, base + side * half, tip + side * half, tip - side * half))
-            start = parts.add_vertices(quad, twig, np.full(4, leaves.t[i]), level, leaf=i)
+            start = parts.add_vertices(quad, twig, np.full(4, leaves.t[i]), level, leaf=int(i))
             parts.faces.append([start, start + 1, start + 2, start + 3])
             parts.uvs.append([(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
             parts.materials.append(1)
     return range(first, parts.count)
 
 
-def _kept_branches(skeleton: Skeleton, min_radius: float) -> set[int]:
-    """Branches at least ``min_radius`` at the base whose parents are kept too (the trunk always)."""
+def _ancestor(skeleton: Skeleton, index: int, level: int) -> int:
+    """The branch at ``level`` that ``index`` grows from (itself if it is that shallow)."""
+    while skeleton.branches[index].level > level:
+        index = skeleton.branches[index].parent
+    return index
+
+
+def _cluster_cards(parts: _Parts, skeleton: Skeleton, level: int, atlas: tuple[int, int]) -> range:
+    """
+    Instead of leaves, two crossed upright cards per branch of ``level`` that has leaves: square,
+    covering its leaves, the first facing out of the crown. Returns their vertices.
+    """
+    leaves = skeleton.leaves
+    first = parts.count
+    groups: dict[int, list[int]] = {}
+    for i in range(len(leaves)):
+        groups.setdefault(_ancestor(skeleton, int(leaves.branch[i]), level), []).append(i)
+    columns, rows = atlas
+    rng = np.random.default_rng(skeleton.seed + 15485863)
+    up = np.array((0.0, 0.0, 1.0))
+    leaf_level = len(skeleton.species.levels)
+    for owner in sorted(groups):
+        members = np.array(groups[owner])
+        tips = leaves.positions[members] + leaves.axes[members] * leaves.sizes[members, None]
+        cloud = np.concatenate((leaves.positions[members], tips))
+        low, high = cloud.min(axis=0), cloud.max(axis=0)
+        center = (low + high) * 0.5
+        half = 0.5 * max(float((high - low).max()), skeleton.species.leaf_size)
+        facing = center - skeleton.crown_center
+        facing[2] = 0.0
+        facing = facing / float(np.linalg.norm(facing)) if float(np.linalg.norm(facing)) > 1e-6 else np.array(
+            (0.0, -1.0, 0.0))
+        u0, u1, v0, v1 = _cell_uvs(int(rng.integers(0, columns * rows)), columns, rows)
+        for side in (np.cross(up, facing), facing):
+            quad = np.array((center - side * half - up * half, center + side * half - up * half,
+                             center + side * half + up * half, center - side * half + up * half))
+            start = parts.add_vertices(quad, owner, np.ones(4), leaf_level, leaf=int(members[0]))
+            parts.faces.append([start, start + 1, start + 2, start + 3])
+            parts.uvs.append([(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
+            parts.materials.append(1)
+    return range(first, parts.count)
+
+
+def _kept_branches(skeleton: Skeleton, min_radius: float, max_level: int) -> set[int]:
+    """
+    Branches at least ``min_radius`` at the base and at most ``max_level`` deep whose parents are
+    kept too (the trunk always).
+    """
     keep: set[int] = set()
     for i, b in enumerate(skeleton.branches):
-        if i == 0 or (b.parent in keep and float(b.radii[0]) >= min_radius):
+        if i == 0 or (b.parent in keep and float(b.radii[0]) >= min_radius and b.level <= max_level):
             keep.add(i)
     return keep
 
 
 def _new_material(name: str, color: tuple[float, float, float]) -> bpy.types.Material:
+    """A material of one colour (the Principled BSDF's base colour, and the viewport's)."""
     material = bpy.data.materials.new(name)
     material.diffuse_color = (*color, 1.0)  # pyright: ignore[reportAttributeAccessIssue]  # stub types it as a fixed-size array
+    tree = material.node_tree
+    principled = next((n for n in tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None) if tree else None
+    if principled is not None:
+        principled.inputs["Base Color"].default_value = (*color, 1.0)  # pyright: ignore[reportAttributeAccessIssue]
     return material
 
 
@@ -311,7 +366,10 @@ def build_tree(
     junction_blend: bool = True,
     crown_normals: bool = True,
     min_radius: float = 0.0,
+    max_level: int | None = None,
     leaves: bool = True,
+    leaf_share: float = 1.0,
+    leaf_clusters: int | None = None,
 ) -> bpy.types.Object:
     """
     Build a tree mesh from a skeleton and link it to the scene.
@@ -338,10 +396,16 @@ def build_tree(
     :param ring_segments: Sides of the trunk's tube (3 to 64).
     :param bark_texel_density: Bark UV units per metre.
     :param leaf_atlas: Columns and rows of the leaf texture atlas (1 to 16 each).
-    :param min_radius: Leave out branches thinner than this at the base (and what grows on
-        them), in metres: for lower detail.
+    :param min_radius: Leave out the bark of branches thinner than this at the base (and of
+        what grows on them), in metres: for lower detail. Their leaves stay.
+    :param max_level: Leave out the bark of branches deeper than this level.
     :param leaves: Build the leaves.
-    :return: The object; ``agent_foliage`` records the species, height, seed and counts.
+    :param leaf_share: Keep this share of the leaves (0 to 1, chosen at random by the seed),
+        each grown to cover the same area: for lower detail.
+    :param leaf_clusters: Instead of leaves, two crossed upright cards for each branch of this
+        level that bears leaves, covering them (in a random atlas cell): for low detail.
+    :return: The object; ``agent_foliage`` records the species, height, seed, counts and the
+        build settings.
     :raises ValueError: For settings out of range, or more than 2^24 vertices.
     """
     if not 3 <= ring_segments <= 64:
@@ -353,8 +417,14 @@ def build_tree(
         raise ValueError(f"leaf_atlas must be 1 to 16 columns and rows, not {leaf_atlas}")
     if not (math.isfinite(min_radius) and min_radius >= 0.0):
         raise ValueError(f"min_radius must be 0 or more metres, not {min_radius}")
+    if not (math.isfinite(leaf_share) and 0.0 < leaf_share <= 1.0):
+        raise ValueError(f"leaf_share must be above 0 and at most 1, not {leaf_share}")
+    depth = len(skeleton.species.levels) - 1
+    for arg, value in (("max_level", max_level), ("leaf_clusters", leaf_clusters)):
+        if value is not None and not 0 <= value <= depth:
+            raise ValueError(f"{arg} must be a branch level, 0 to {depth}, not {value}")
     branches = skeleton.branches
-    keep = _kept_branches(skeleton, min_radius)
+    keep = _kept_branches(skeleton, min_radius, depth if max_level is None else max_level)
     trunk_radius = float(branches[0].radii[0])
     parts = _Parts()
     tubes: dict[int, tuple[_Tube, int]] = {}
@@ -379,7 +449,12 @@ def build_tree(
         tube = _tube(parts, index, branch, segments, bark_texel_density, parent, parent_radius, parent_segments,
                      normal)
         tubes[index] = (tube, segments)
-    leaf_vertices = _leaf_cards(parts, skeleton, keep, (columns, rows)) if leaves else range(0)
+    if not leaves:
+        leaf_vertices = range(0)
+    elif leaf_clusters is not None:
+        leaf_vertices = _cluster_cards(parts, skeleton, leaf_clusters, (columns, rows))
+    else:
+        leaf_vertices = _leaf_cards(parts, skeleton, (columns, rows), leaf_share)
 
     mesh = bpy.data.meshes.new(name)
     co = np.concatenate(parts.positions)
@@ -425,6 +500,11 @@ def build_tree(
         "seed": skeleton.seed,
         "branches": len(keep),
         "leaves": len(np.unique(leaf_ids[leaf_ids >= 0])),
+        "triangles": int((sizes - 2).sum()),
         "leaf_atlas": [columns, rows],
+        "ring_segments": ring_segments,
+        "bark_texel_density": bark_texel_density,
+        "junction_blend": junction_blend,
+        "crown_normals": crown_normals,
     }
     return obj
