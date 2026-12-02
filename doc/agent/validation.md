@@ -161,3 +161,116 @@ The run used a 1024² bake size and 256-pixel snapshot cells, on the CPU (Ryzen 
 
 The spring simulation is most of the run. It steps in Python, chain by chain, evaluates the
 body each frame, and keys the result (`bake=True`).
+
+# Dense meshes and massive scenes
+
+Gap list 2, Task 47: where the Agent build slows down on dense meshes and big scenes, measured
+before building anything for them. `tools/agent/bench_dense.py` reproduces every number here.
+
+## Setup
+
+- Blender 5.3.0 Agent, build 02f0899d78e3, Release.
+- Ryzen 7 9800X3D, 16 threads, 60 GB.
+- Background mode (`blender -b`).
+
+Background mode has no viewport, so these times leave out drawing: building GPU batches and the
+edit-mesh draw cache. An interactive session pays that on top. Each figure is the median of
+three runs (two at 4 M faces).
+
+```sh
+blender -b --factory-startup --python tools/agent/bench_dense.py -- bench --json results.json
+python3 tools/agent/bench_dense.py profile edit_toggle --faces 4000000
+```
+
+## Dense meshes
+
+The meshes are grids of quads, rippled so their normals vary.
+
+| Faces | Edit enter | Edit exit | BMesh round trip | Select all + move | foreach_set positions | Depsgraph update after | Evaluated normals after |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 250,000 | 48 ms | 11 ms | 35 ms | 26 ms | 25 ms | 0.1 ms | 1.8 ms |
+| 1,000,000 | 242 ms | 48 ms | 222 ms | 118 ms | 97 ms | 0.3 ms | 5.5 ms |
+| 4,000,000 | 1,488 ms | 319 ms | 1,179 ms | 720 ms | 387 ms | 0.9 ms | 29 ms |
+
+What each column measures:
+
+- **Edit enter** and **Edit exit**: the `mode_set` operator plus the evaluation after it.
+- **Select all + move**: `mesh.select_all` followed by `transform.translate`, in Edit mode.
+- **foreach_set positions**: a full position write from NumPy.
+
+The depsgraph update after a position edit is almost free, because a mesh with no modifiers
+evaluates to a shared copy. The cost appears when something first reads the evaluated mesh: its
+normals (last column), a draw, or a bake.
+
+What costs is the conversion to and from BMesh. A 4 M-face mesh takes 1.5 s to enter Edit mode,
+and an agent's every BMesh edit pays the 1.2 s round trip, whatever the size of the edit.
+
+## Scenes
+
+Each scene holds the stated number of objects, each with its own 512-face mesh, plus 50
+armatures. Each armature has a 24-bone chain and an animated action, and deforms a mesh of
+32,768 faces (a game character's weight).
+
+"Frame" is a `frame_set` with full evaluation. "Rigs off" means the armature modifiers are
+disabled in the viewport; poses still evaluate.
+
+| Objects (own mesh) | + rigs (faces each) | Faces | First evaluation | Frame, rigs on | Frame, rigs off |
+|---:|---:|---:|---:|---:|---:|
+| 500 | 50 (32,768) | 1,894,400 | 15 ms | 4.1 ms | 0.6 ms |
+| 2,000 | 50 (32,768) | 2,662,400 | 67 ms | 5.3 ms | 1.2 ms |
+| 5,000 | 50 (32,768) | 4,198,400 | 187 ms | 12 ms | 4.2 ms |
+
+With light characters (2,048 faces) the rigs barely register: 0.8 ms on and 0.6 ms off at 500
+objects, 5.0 ms and 4.1 ms at 5,000.
+
+What this shows:
+
+- **Evaluation is not the ceiling here.** Deforming the rigs dominates frame time up to a few
+  thousand objects. Past that, the per-frame walk over 5,000 objects takes 4 ms even with nothing
+  animated.
+- **The real cost is drawing,** which background mode cannot show. Task 49's display budget and
+  rig freezing target that cost, and also the evaluation cost seen here.
+
+## Profile: entering and leaving Edit mode at 4 M faces
+
+`perf` is not installed on this machine, and installing it needs root. `bench_dense.py profile`
+uses `eu-stack` from elfutils instead:
+
+- It runs the build in a loop of the operation.
+- The build calls `prctl(PR_SET_PTRACER)` so a sibling process may attach. Yama's ptrace scope
+  stays 1.
+- It samples every thread's stack 150 times.
+
+The build's binary keeps its symbols, so frames carry function names.
+
+Share of the main thread's samples (enter + exit is the loop):
+
+| Function | Inclusive | Self |
+|---|---:|---:|
+| `editmode_enter_ex` → `BKE_mesh_to_bmesh_ex` | 80% | |
+| `BM_mesh_bm_from_me` | 61% | 19% |
+| `BM_edge_create` → `bmesh_disk_edge_append` | 21% | 21% |
+| `BM_mesh_create` → `BLI_mempool_create` | 19% | 17% |
+| `BM_vert_select_set` | | 11% |
+| `bm_face_loop_table_build` | | 9% |
+| `editmode_exit_ex` → `BM_mesh_bm_to_me` | 17–18% | |
+
+Over all threads the picture is the same; the multithreaded part of the exit and the normals are
+small.
+
+**Decision: no core change.** The plan's bar was one contained function taking 30% or more, with
+a safe change available. Nothing clears it:
+
+- **`bmesh_disk_edge_append` (21%)** links each edge into its vertices' disk cycles. It is
+  serial by construction.
+- **`BLI_mempool_create` (17%)** pre-fills the free lists of the vertex, edge, loop and face
+  pools, about 32 M elements here, on one thread.
+- **`BM_mesh_bm_from_me`** has no single loop above 30%. The conversion as a whole is spread
+  over several loops.
+
+Changing mempool pre-allocation or BMesh construction would touch every BMesh user in Blender,
+which is not a safe change for a fork. The answer is to leave the conversion out:
+
+- **Task 48:** extract a region into a small patch mesh and merge it back, and do bulk edits as
+  array operations.
+- **Task 49:** scene budgets.
