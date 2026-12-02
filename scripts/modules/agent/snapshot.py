@@ -61,9 +61,13 @@ def _flatten(matrix: Matrix) -> list[float]:
     return [v for row in matrix for v in row]
 
 
-def _world_bounds(objects: Sequence[bpy.types.Object]) -> tuple[Vector, float]:
-    """Centre and radius of the combined world-space bounding boxes."""
-    corners = [obj.matrix_world @ Vector(c) for obj in objects for c in obj.bound_box]
+def _world_bounds(objects: Sequence[bpy.types.Object], depsgraph: bpy.types.Depsgraph) -> tuple[Vector, float]:
+    """
+    Centre and radius of the combined world-space bounding boxes of the evaluated objects (the
+    originals' matrices are stale until the depsgraph evaluates, e.g. right after a move).
+    """
+    evaluated = [obj.evaluated_get(depsgraph) for obj in objects]
+    corners = [obj.matrix_world @ Vector(c) for obj in evaluated for c in obj.bound_box]
     lo = Vector((min(c.x for c in corners), min(c.y for c in corners), min(c.z for c in corners)))
     hi = Vector((max(c.x for c in corners), max(c.y for c in corners), max(c.z for c in corners)))
     centre = (lo + hi) * 0.5
@@ -136,13 +140,13 @@ def view_pixels(
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}; modes: {', '.join(MODES)}")
     objs = _resolve(objects)
-    centre, radius = _world_bounds(objs)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    centre, radius = _world_bounds(objs, depsgraph)
     view_matrix, projection = _view_projection(view, centre, radius)
 
     color = np.empty((size, size, 4), dtype=np.uint8)
     color[:, :] = [round(c * 255) for c in _BACKGROUND]
     depth = np.full(size * size, np.inf, dtype=np.float32)
-    depsgraph = bpy.context.evaluated_depsgraph_get()
     for index, obj in enumerate(objs):
         obj_eval = obj.evaluated_get(depsgraph)
         mesh = obj_eval.to_mesh()

@@ -90,6 +90,18 @@ class SnapshotTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             agent.snapshot.view_pixels([self.cube], "front", "ATTRIBUTE", size=16, attribute="nope")
 
+    def test_frames_an_object_moved_just_before(self) -> None:
+        # The view is framed from the evaluated scene: an object moved since the last
+        # evaluation is framed where it now is, the same as it is drawn.
+        other, _ = add_cube()
+        other.location.x = 6.0
+        px = agent.snapshot.view_pixels([self.cube, other], "front", "CLAY", size=64)
+        drawn = np.flatnonzero(np.any(px[:, :, :3] != BACKGROUND[:3], axis=2).any(axis=0))
+        # Framed on x in [-1, 7], the cubes cover columns ~3-18 and ~46-61; framed on the stale
+        # bounds (x in [-1, 1]) the first would fill columns ~14-50 and the second be cut off.
+        self.assertLess(int(drawn.min()), 8, "the cube at x = 0 sits at the left")
+        self.assertGreater(int(drawn.max()), 56, "the moved cube sits at the right, inside the frame")
+
     def test_occlusion_between_objects(self) -> None:
         near, near_mesh = add_cube(location=(0.0, -3.0, 0.0), scale=(0.3, 0.3, 0.3))
         cube_mesh = self.cube.data
