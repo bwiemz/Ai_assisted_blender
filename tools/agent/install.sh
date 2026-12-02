@@ -66,6 +66,12 @@ if [[ -d "${src_dir}/tools/agent/mcp_server" ]]; then
   cp -r "${api_tmp}/sphinx-in/bpy_types_enum_items" "${api_dst}/"
   cp "${src_dir}"/doc/python_api/examples/*.py "${api_dst}/examples/"
   rm -rf "${api_tmp}"
+  # The agent toolkit's reference (agent.*.rst, _agent.rst), from the installed package's docstrings.
+  "${install_dir}/blender" --background --factory-startup -noaudio --python-exit-code 1 \
+    --python "${src_dir}/tools/agent/agent_api_rst.py" -- "${api_dst}" >/dev/null 2>&1 || {
+    echo "generating the agent API reference failed" >&2
+    exit 1
+  }
 
   # The user manual is not generated from code: copy the stock extension's copy once, if present.
   manual_src="${stock_mcp_dir}/blmcp/data/manual"
