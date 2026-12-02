@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from . import sculpt as sculpt
     from . import skin as skin
     from . import snapshot as snapshot
+    from . import texture as texture
 
 __all__ = (
     "core_version",

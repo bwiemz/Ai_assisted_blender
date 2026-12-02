@@ -27,6 +27,8 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from ._images import data_image
+
 __all__ = (
     "bake",
     "combine_masks",
@@ -154,24 +156,6 @@ def _world_corner_normals(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> npt.ND
     return world.astype(np.float32)
 
 
-def _target_image(name: str, size: int) -> bpy.types.Image:
-    image = bpy.data.images.get(name)
-    if image is None:
-        image = bpy.data.images.new(name, size, size, alpha=False, float_buffer=True, is_data=True)
-    else:
-        image.source = 'GENERATED'
-        image.generated_type = 'BLANK'
-        image.use_generated_float = True
-        image.generated_width = size
-        image.generated_height = size
-        image.filepath_raw = ""  # no longer the file an earlier bake saved
-    settings = image.colorspace_settings
-    assert settings is not None
-    # A runtime enum (OpenColorIO's spaces): the stub lists only its static "NONE".
-    settings.name = 'Non-Color'  # pyright: ignore[reportAttributeAccessIssue]
-    return image
-
-
 def bake(
     obj: bpy.types.Object,
     *,
@@ -261,7 +245,7 @@ def bake(
 
     thresholds = _thresholds(lit_masks(), steps)
 
-    image = _target_image(image_name, size)
+    image = data_image(image_name, size, size)
     pixels = np.ones((size, size, 4), dtype=np.float32)
     pixels[..., :3] = thresholds[..., None]
     # foreach_set takes any buffer (the fast path); the stub only lists Sequence.

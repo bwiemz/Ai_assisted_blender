@@ -28,6 +28,7 @@
 #include "agent_distance.hh"
 #include "agent_py_module.hh"
 #include "agent_py_util.hh"
+#include "agent_uv_raster.hh"
 
 namespace blender::agent {
 
@@ -35,17 +36,10 @@ namespace blender::agent {
 /** \name Rasterizer
  * \{ */
 
-/** Largest image accepted: 16384 x 16384 pixels, and 2^30 floats (4 GiB) in all channels. */
-static constexpr int64_t MAX_PIXELS = int64_t(1) << 28;
+/** At most 2^30 floats (4 GiB) in all channels. */
 static constexpr int64_t MAX_FLOATS = int64_t(1) << 30;
 static constexpr int MAX_CHANNELS = 64;
 static constexpr uint8_t COVERED = 255;
-
-struct UVRaster {
-  int width, height, channels;
-  Array<float> image;      /* width * height * channels, row-major, bottom row first. */
-  Array<uint8_t> coverage; /* COVERED where a triangle covers the texel centre, else 0. */
-};
 
 static bool finite(const float2 &v)
 {
@@ -80,21 +74,21 @@ static int ceil_clamped(const float v)
   return int(std::ceil(std::clamp(v, -1e8f, 1e8f)));
 }
 
-/**
- * Draw every triangle into \a r. Rows are split into bands drawn in parallel; within a band,
- * triangles are drawn in index order, so where UVs overlap the last triangle wins, the same on
- * every run.
- */
-static void rasterize(const Span<float2> uvs,
-                      const Span<int3> tris,
-                      const Span<int> tri_faces,
-                      const Span<uint8_t> face_mask,
-                      const Span<float> values,
-                      UVRaster &r)
+/* Rows are split into bands drawn in parallel; within a band, triangles are drawn in index order,
+ * so where UVs overlap the last triangle wins, the same on every run. */
+void rasterize_uv_tris(const Span<float2> uvs,
+                       const Span<int3> tris,
+                       const Span<int> tri_faces,
+                       const Span<uint8_t> face_mask,
+                       const int width,
+                       const int height,
+                       MutableSpan<int> r_tri,
+                       MutableSpan<float3> r_weights)
 {
+  r_tri.fill(-1);
   const int band_height = 16;
-  const int bands = (r.height + band_height - 1) / band_height;
-  const float2 scale(r.width, r.height);
+  const int bands = (height + band_height - 1) / band_height;
+  const float2 scale(width, height);
 
   Array<Vector<int>> band_tris(bands);
   for (const int t : tris.index_range()) {
@@ -106,11 +100,11 @@ static void rasterize(const Span<float2> uvs,
     {
       continue;
     }
-    const float y0 = uvs[tris[t][0]].y * r.height, y1 = uvs[tris[t][1]].y * r.height,
-                y2 = uvs[tris[t][2]].y * r.height;
+    const float y0 = uvs[tris[t][0]].y * height, y1 = uvs[tris[t][1]].y * height,
+                y2 = uvs[tris[t][2]].y * height;
     /* Texel row y samples at y + 0.5. */
     const int row_min = std::max(0, ceil_clamped(std::min({y0, y1, y2}) - 0.5f));
-    const int row_max = std::min(r.height - 1, floor_clamped(std::max({y0, y1, y2}) - 0.5f));
+    const int row_max = std::min(height - 1, floor_clamped(std::max({y0, y1, y2}) - 0.5f));
     if (row_min > row_max) {
       continue;
     }
@@ -119,22 +113,18 @@ static void rasterize(const Span<float2> uvs,
     }
   }
 
-  const int channels = r.channels;
   threading::parallel_for(IndexRange(bands), 1, [&](const IndexRange range) {
     for (const int band : range) {
       const int band_begin = band * band_height;
-      const int band_end = std::min(r.height, band_begin + band_height);
+      const int band_end = std::min(height, band_begin + band_height);
       for (const int t : band_tris[band]) {
         const int3 &tri = tris[t];
         const float2 a = uvs[tri[0]] * scale, b = uvs[tri[1]] * scale, c = uvs[tri[2]] * scale;
         const float area = drawable_area(a, b, c); /* Non-zero: binned triangles only. */
         const int x0 = std::max(0, ceil_clamped(std::min({a.x, b.x, c.x}) - 0.5f));
-        const int x1 = std::min(r.width - 1, floor_clamped(std::max({a.x, b.x, c.x}) - 0.5f));
+        const int x1 = std::min(width - 1, floor_clamped(std::max({a.x, b.x, c.x}) - 0.5f));
         const int y0 = std::max(band_begin, ceil_clamped(std::min({a.y, b.y, c.y}) - 0.5f));
         const int y1 = std::min(band_end - 1, floor_clamped(std::max({a.y, b.y, c.y}) - 0.5f));
-        const float *va = &values[int64_t(tri[0]) * channels];
-        const float *vb = &values[int64_t(tri[1]) * channels];
-        const float *vc = &values[int64_t(tri[2]) * channels];
         for (int y = y0; y <= y1; y++) {
           const float py = y + 0.5f;
           for (int x = x0; x <= x1; x++) {
@@ -147,12 +137,9 @@ static void rasterize(const Span<float2> uvs,
             if (!(w0 >= -1e-6f && w1 >= -1e-6f && w2 >= -1e-6f)) {
               continue;
             }
-            const int64_t texel = int64_t(y) * r.width + x;
-            float *out = &r.image[texel * channels];
-            for (int ch = 0; ch < channels; ch++) {
-              out[ch] = w0 * va[ch] + w1 * vb[ch] + w2 * vc[ch];
-            }
-            r.coverage[texel] = COVERED;
+            const int64_t texel = int64_t(y) * width + x;
+            r_tri[texel] = t;
+            r_weights[texel] = float3(w0, w1, w2);
           }
         }
       }
@@ -160,30 +147,27 @@ static void rasterize(const Span<float2> uvs,
   });
 }
 
-/** Give uncovered texels within \a padding pixels of a covered one that texel's values. */
-static void pad(UVRaster &r, const int padding)
+void pad_texels(const Span<bool> covered,
+                const int width,
+                const int height,
+                const int padding,
+                const int channels,
+                MutableSpan<float> image)
 {
-  const int64_t num = int64_t(r.width) * r.height;
-  Array<bool> covered(num);
-  bool any = false;
-  for (const int64_t i : IndexRange(num)) {
-    covered[i] = r.coverage[i] != 0;
-    any |= covered[i];
-  }
-  if (!any) {
+  const int64_t num = int64_t(width) * height;
+  if (padding <= 0 || !std::any_of(covered.begin(), covered.end(), [](bool c) { return c; })) {
     return;
   }
   Array<float> dist_sq(num);
   Array<int> nearest(num);
-  distance_transform_squared(covered, r.width, r.height, dist_sq, nearest);
+  distance_transform_squared(covered, width, height, dist_sq, nearest);
   const float limit = float(padding) * float(padding);
-  const int channels = r.channels;
   threading::parallel_for(IndexRange(num), 8192, [&](const IndexRange range) {
     for (const int64_t i : range) {
       if (covered[i] || dist_sq[i] > limit) {
         continue;
       }
-      std::copy_n(&r.image[int64_t(nearest[i]) * channels], channels, &r.image[i * channels]);
+      std::copy_n(&image[int64_t(nearest[i]) * channels], channels, &image[i * channels]);
     }
   });
 }
@@ -248,10 +232,10 @@ static PyObject *py_uv_rasterize(PyObject * /*self*/, PyObject *args, PyObject *
   if (channels < 1 || channels > MAX_CHANNELS) {
     return value_error("channels must be between 1 and %d, not %d", MAX_CHANNELS, channels);
   }
-  if (width < 1 || height < 1 || int64_t(width) * height > MAX_PIXELS) {
+  if (width < 1 || height < 1 || int64_t(width) * height > MAX_IMAGE_PIXELS) {
     return value_error(
         "width and height must be at least 1 and give at most %lld pixels, not %d x %d",
-        (long long)MAX_PIXELS,
+        (long long)MAX_IMAGE_PIXELS,
         width,
         height);
   }
@@ -304,17 +288,38 @@ static PyObject *py_uv_rasterize(PyObject * /*self*/, PyObject *args, PyObject *
   const VArraySpan<float2> uvs(uv_varray);
   const Span<int3> tris = mesh->corner_tris();
   const Span<int> tri_faces = mesh->corner_tri_faces();
+  const Span<float> values = values_buf.span<float>();
   const int64_t num = int64_t(width) * height;
-  UVRaster r{width, height, channels, Array<float>(num * channels, 0.0f), Array<uint8_t>(num, 0)};
+  Array<float> pixels(num * channels, 0.0f);
+  Array<uint8_t> coverage_mask(num, 0);
   Py_BEGIN_ALLOW_THREADS;
-  rasterize(uvs, tris, tri_faces, face_mask, values_buf.span<float>(), r);
-  if (padding > 0) {
-    pad(r, padding);
-  }
+  Array<int> texel_tri(num);
+  Array<float3> texel_weights(num);
+  rasterize_uv_tris(uvs, tris, tri_faces, face_mask, width, height, texel_tri, texel_weights);
+  Array<bool> covered(num);
+  threading::parallel_for(IndexRange(num), 4096, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      covered[i] = texel_tri[i] >= 0;
+      if (!covered[i]) {
+        continue;
+      }
+      const int3 &tri = tris[texel_tri[i]];
+      const float3 &w = texel_weights[i];
+      const float *va = &values[int64_t(tri[0]) * channels];
+      const float *vb = &values[int64_t(tri[1]) * channels];
+      const float *vc = &values[int64_t(tri[2]) * channels];
+      float *out = &pixels[i * channels];
+      for (int ch = 0; ch < channels; ch++) {
+        out[ch] = w[0] * va[ch] + w[1] * vb[ch] + w[2] * vc[ch];
+      }
+      coverage_mask[i] = COVERED;
+    }
+  });
+  pad_texels(covered, width, height, padding, channels, pixels);
   Py_END_ALLOW_THREADS;
 
-  PyObject *image = bytes_from(r.image.as_span());
-  PyObject *coverage = bytes_from(r.coverage.as_span());
+  PyObject *image = bytes_from(pixels.as_span());
+  PyObject *coverage = bytes_from(coverage_mask.as_span());
   if (image == nullptr || coverage == nullptr) {
     Py_XDECREF(image);
     Py_XDECREF(coverage);

@@ -13,10 +13,11 @@ from collections.abc import Sequence
 from typing import Any, TypeAlias
 
 from bpy.types import Context, Mesh
+from mathutils import Matrix
 
 __version__: str
 
-_Matrix: TypeAlias = Sequence[float] | Sequence[Sequence[float]]
+_Matrix: TypeAlias = Matrix | Sequence[float] | Sequence[Sequence[float]]
 _RGBA: TypeAlias = Sequence[float]
 
 def mesh_health(
@@ -92,6 +93,24 @@ def voxel_bind(
     smooth_iterations: int = 3,
     skip_outside: bool = False,
 ) -> tuple[bytes, int, list[int]]: ...
+def bake_mesh_maps(
+    low: Mesh,
+    uv_map: str,
+    width: int,
+    height: int,
+    maps: Sequence[str],
+    *,
+    low_matrix: _Matrix,
+    high: Mesh | None = None,
+    high_matrix: _Matrix | None = None,
+    cage_extrusion: float = 0.0,
+    max_distance: float = 0.0,
+    ao_distance: float = 0.0,
+    samples: int = 64,
+    tangents: Any = None,
+    seed: int = 0,
+    padding: int = 4,
+) -> dict[str, bytes]: ...
 def checkpoint_push(name: str, context: Context, /) -> int: ...
 def checkpoint_restore(name: str, context: Context, /) -> None: ...
 def checkpoint_drop(name: str, /) -> None: ...
