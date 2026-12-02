@@ -513,7 +513,10 @@ def test_import(self):
 
 **Files:**
 - Create: `scripts/modules/agent/rig/rbf.py`
-- Modify: `scripts/startup/bl_agent_startup.py` (register `agent_rbf` into `bpy.app.driver_namespace` on startup and in a persistent `load_post`)
+- (Changed while implementing: no `bpy.app.driver_namespace` function. Python-function drivers only run with
+  Python auto-run on, so a reopened file would lose its correctives. The drivers are plain expressions chained
+  through `agent_rbf:*` custom properties on the shape-key datablock: per-bone angle, then kernel, then
+  weighted sum. Each stays under the 256-character expression limit.)
 - Test: `tests/python/agent/test_rbf.py`
 
 **Interfaces:**

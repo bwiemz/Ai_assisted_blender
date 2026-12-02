@@ -3,13 +3,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """
-Rigging: body markers and a UE5-mannequin rig builder, secondary bone chains, and ARKit-52 face
-shapes for template heads (more to come: RBF correctives and spring bones).
+Rigging: body markers and a UE5-mannequin rig builder, secondary bone chains, ARKit-52 face
+shapes for template heads, and RBF pose-space correctives (more to come: spring bones).
 """
 
 from __future__ import annotations
 
-from . import builder, face_shapes, markers
+from . import builder, face_shapes, markers, rbf
 from .builder import (
     HUMANOID_UE,
     BoneSpec,
@@ -37,4 +37,5 @@ __all__ = (
     "face_shapes",
     "markers",
     "markers_from_mesh",
+    "rbf",
 )
