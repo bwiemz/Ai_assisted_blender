@@ -24,6 +24,7 @@ import numpy.typing as npt
 from mathutils import Matrix, Vector, bvhtree, kdtree
 
 from ..sculpt import curve_points
+from ._common import edge_pairs, mesh_object, positions, result_object, xyz
 
 __all__ = (
     "project_to_surface",
@@ -38,28 +39,6 @@ _MERGE_FRACTION = 6e-5
 _TEMP_NAME = "__agent_retopo_work"
 #: With density weights, a result further than this from the target is remeshed once more.
 _COUNT_TOLERANCE = 0.25
-
-
-def _xyz(v: Vector | Sequence[float]) -> tuple[float, float, float]:
-    return (float(v[0]), float(v[1]), float(v[2]))
-
-
-def _mesh_object(obj: bpy.types.Object, what: str) -> bpy.types.Mesh:
-    if not isinstance(obj.data, bpy.types.Mesh):
-        raise TypeError(f"{what} {obj.name!r} is not a mesh object (type {obj.type})")
-    return obj.data
-
-
-def _positions(mesh: bpy.types.Mesh) -> npt.NDArray[np.float64]:
-    co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
-    mesh.vertices.foreach_get("co", co)
-    return co.reshape(-1, 3)
-
-
-def _edges(mesh: bpy.types.Mesh) -> npt.NDArray[np.int32]:
-    pairs = np.zeros(len(mesh.edges) * 2, dtype=np.int32)
-    mesh.edges.foreach_get("vertices", pairs)
-    return pairs.reshape(-1, 2)
 
 
 def _evaluated_copy(obj: bpy.types.Object) -> bpy.types.Mesh:
@@ -129,7 +108,7 @@ def _guide_points(guide: Guide, spacing: float) -> list[Vector]:
         return curve_points(guide, resolution=count)
     if any(len(p) != 3 for p in guide):
         raise ValueError("guide points must be 3D")
-    points = [Vector(_xyz(p)) for p in guide]
+    points = [Vector(xyz(p)) for p in guide]
     if len(points) < 2:
         raise ValueError("a guide needs at least 2 points")
     # A point list whose ends are about one step apart is a loop that was not closed.
@@ -195,8 +174,8 @@ def _guide_edges(mesh: bpy.types.Mesh, guides: Sequence[Guide], to_local: Matrix
     is projected back onto the real surface), so the loop follows the guide rather than the
     zig-zag of the mesh edges near it.
     """
-    co = _positions(mesh)
-    edges = _edges(mesh)
+    co = positions(mesh)
+    edges = edge_pairs(mesh)
     if len(edges) == 0:
         return np.zeros(0, dtype=np.int32)
     spacing = float(np.mean(np.linalg.norm(co[edges[:, 0]] - co[edges[:, 1]], axis=1)))
@@ -216,10 +195,10 @@ def _guide_edges(mesh: bpy.types.Mesh, guides: Sequence[Guide], to_local: Matrix
             if symmetry_x:
                 local.x = abs(local.x)
             polyline.append(local)
-            _co, index, _dist = tree.find(_xyz(local))
+            _co, index, _dist = tree.find(xyz(local))
             if index is not None and (not mapped or mapped[-1][0] != index):
                 mapped.append((index, len(polyline) - 1))
-        line = np.array([_xyz(p) for p in polyline], dtype=np.float64)
+        line = np.array([xyz(p) for p in polyline], dtype=np.float64)
         for (a, i), (b, j) in itertools.pairwise(mapped):
             path = _shortest_path(adjacency, a, b)
             window = line[max(0, i - 1):min(len(line), j + 2)]
@@ -259,30 +238,6 @@ def _snap_seam_and_mirror(bm: bmesh.types.BMesh) -> None:
     bmesh.ops.reverse_faces(bm, faces=[f for f in copy if isinstance(f, bmesh.types.BMFace)])
     seam = [v for v in bm.verts if v.co.x == 0.0]
     bmesh.ops.remove_doubles(bm, verts=seam, dist=1e-6)
-
-
-def _result_object(source: bpy.types.Object, mesh: bpy.types.Mesh) -> bpy.types.Object:
-    """``<source>_retopo``, placed like the source; an existing one gets the new mesh."""
-    name = f"{source.name}_retopo"
-    existing = bpy.data.objects.get(name)
-    if existing is not None and existing.type == 'MESH':
-        old = existing.data
-        assert isinstance(old, bpy.types.Mesh)
-        existing.data = mesh
-        if old.users == 0:
-            bpy.data.meshes.remove(old)
-            mesh.name = name  # The old mesh held the name while both existed.
-        result = existing
-    else:
-        result = bpy.data.objects.new(name, mesh)
-        collections = list(source.users_collection) or [bpy.context.scene.collection]
-        for collection in collections:
-            collection.objects.link(result)
-    result.parent = source.parent
-    result.matrix_parent_inverse = source.matrix_parent_inverse.copy()
-    result.matrix_basis = source.matrix_basis.copy()
-    bpy.context.view_layer.update()
-    return result
 
 
 def quad_remesh(
@@ -328,7 +283,7 @@ def quad_remesh(
     :raises ValueError: For bad arguments, or when the mesh cannot be remeshed (non-manifold).
     :raises RuntimeError: When QuadriFlow fails (try another seed or face count).
     """
-    _mesh_object(obj, "the source")
+    mesh_object(obj, "the source")
     if target_faces <= 0:
         raise ValueError(f"target_faces must be positive, not {target_faces}")
     if not 1.0 <= density_ratio <= 256.0:
@@ -397,7 +352,7 @@ def quad_remesh(
             finally:
                 bm.free()
         _transfer_materials(mesh, obj)
-        result = _result_object(obj, mesh)
+        result = result_object(obj, mesh, "_retopo")
     except BaseException:
         if mesh.users == 0:
             bpy.data.meshes.remove(mesh)
@@ -414,7 +369,7 @@ def quad_remesh(
 def _transfer_materials(mesh: bpy.types.Mesh, source: bpy.types.Object) -> None:
     """Give ``mesh`` (in ``source``'s object space) the source's materials, each face the
     material of the nearest source face."""
-    source_mesh = _mesh_object(source, "the source")
+    source_mesh = mesh_object(source, "the source")
     for material in source_mesh.materials:
         mesh.materials.append(material)
     if len(source_mesh.materials) < 2:
@@ -450,12 +405,12 @@ def _project_mesh(mesh: bpy.types.Mesh, target: bpy.types.Object, to_target: Mat
     depsgraph = bpy.context.evaluated_depsgraph_get()
     tree = bvhtree.BVHTree.FromObject(target, depsgraph)
     from_target = to_target.inverted()
-    co = _positions(mesh)
+    co = positions(mesh)
     for i, p in enumerate(co.tolist()):
         location, normal, _index, _distance = tree.find_nearest(to_target @ Vector(p))
         if location is None or normal is None:
             continue
-        co[i] = _xyz(from_target @ (location + normal * offset))
+        co[i] = xyz(from_target @ (location + normal * offset))
     mesh.vertices.foreach_set("co", co.reshape(-1))
     mesh.update()
 
@@ -473,7 +428,7 @@ def project_to_surface(obj: bpy.types.Object, target: bpy.types.Object, *, offse
     :raises TypeError: If ``obj`` is not a mesh object.
     :raises ValueError: If ``obj`` is in Edit mode or is ``target``.
     """
-    mesh = _mesh_object(obj, "the object")
+    mesh = mesh_object(obj, "the object")
     if obj.mode == 'EDIT':
         raise ValueError(f"{obj.name!r} is in Edit mode, whose changes live in a separate copy; "
                          "switch to Object mode first")
