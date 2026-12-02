@@ -230,6 +230,7 @@ def _pose_sanity(arm: bpy.types.Object, poses: Mapping[str, Mapping[str, skin.Bo
     world = arm.matrix_world
     bones = arm.pose.bones
     report: dict[str, Any] = {}
+    view_layer.update()
     for name, (source, probe, pivot, expected) in _POSE_PROBES.items():
         pose = poses.get(source) if isinstance(source, str) else source
         needed = [probe, *([pivot] if pivot else []), *(pose or {})]
@@ -241,14 +242,17 @@ def _pose_sanity(arm: bpy.types.Object, poses: Mapping[str, Mapping[str, skin.Bo
             return world @ bones[bone].matrix.translation
 
         rest = head(probe)
-        for bone, xyz in skin.resolve_pose(arm, pose).items():
-            bones[bone].matrix_basis = Euler(tuple(math.radians(a) for a in xyz), "XYZ").to_matrix().to_4x4()
-        view_layer.update()
-        moved = head(probe) - rest
-        measured = moved if pivot is None else head(probe) - head(pivot)
-        for bone in pose:
-            bones[bone].matrix_basis = Matrix.Identity(4)
-        view_layer.update()
+        before = {bone: bones[bone].matrix_basis.copy() for bone in pose}
+        try:
+            for bone, xyz in skin.resolve_pose(arm, pose).items():
+                bones[bone].matrix_basis = Euler(tuple(math.radians(a) for a in xyz), "XYZ").to_matrix().to_4x4()
+            view_layer.update()
+            moved = head(probe) - rest
+            measured = moved if pivot is None else head(probe) - head(pivot)
+        finally:
+            for bone, basis in before.items():
+                bones[bone].matrix_basis = basis
+            view_layer.update()
         cosine = measured.normalized().dot(Vector(expected)) if measured.length > 1e-6 else 0.0
         report[name] = {"probe": probe, "pivot": pivot, "moved_m": [round(c, 3) for c in moved],
                         "measured": [round(c, 3) for c in measured], "expected": expected,
@@ -393,7 +397,12 @@ def main(argv: Sequence[str]) -> int:
 
     with rec.step("pose_sanity") as entry:
         entry.update(_pose_sanity(made["arm"], skin.ROM_HUMANOID))
-        entry["agreeing"] = sum(1 for v in entry.values() if isinstance(v, dict) and v.get("agrees"))
+        measured = {k: v for k, v in entry.items() if isinstance(v, dict) and "agrees" in v}
+        entry["agreeing"] = sum(1 for v in measured.values() if v["agrees"])
+        if not measured:
+            raise ValueError("no probe could run: the rig lacks the UE mannequin bones they use")
+        if entry["agreeing"] < len(measured):
+            raise ValueError(f"probes disagree: {', '.join(k for k, v in measured.items() if not v['agrees'])}")
 
     with rec.step("weights_existing") as entry:
         entry["full"] = _brief(skin.check_weights(made["full"], made["arm"]))
@@ -445,10 +454,14 @@ def main(argv: Sequence[str]) -> int:
         chains = rig.chains_from_strips(arm, strands, "head", root_hint=(head.x, head.y, top), bones_per_chain=5)
         made["chains"] = chains
         entry.update(chains=len(chains), bones=sum(len(c) for c in chains), first=chains[0] if chains else None)
+        if not chains:
+            raise ValueError(f"no hair chains: no strand is longer than {args.strand_length} m")
 
     with rec.step("springs") as entry:
         settings = SpringSettings(stiffness=1.0, drag=0.4, gravity_power=1.0, gravity_dir=(0.0, 0.0, -1.0),
                                   hit_radius=1.5)  # armature units: centimetres for a UE import
+        if not made.get("chains"):
+            raise ValueError("no hair chains to make springs of")
         joints = [rig.set_spring(made["arm"], chain, settings) for chain in made["chains"]]
         capsules = rig.fit_capsules(made["body"], made["arm"])
         entry.update(springs=len(joints), joints=sum(len(j) for j in joints), capsules=len(capsules))
@@ -489,6 +502,8 @@ def main(argv: Sequence[str]) -> int:
         layers.append(stack.add_fill("Cavity", {"base_color": (0.35, 0.3, 0.32, 1.0)}, blend="MULTIPLY", opacity=0.6,
                                      mask=Mask("MESH_MAP", made["ao"], invert=True, levels=(0.4, 1.0))))
         entry.update(layers=layers, albedo=str(albedo) if albedo.exists() else None)
+        if not albedo.exists():
+            entry["note"] = f"no albedo at {albedo}: the stack has no image layer"
 
     with rec.step("bake_channels") as entry:
         baked = bake_channels(made["body"], size=args.size, out_dir=str(out / "bake"))
@@ -509,7 +524,9 @@ def main(argv: Sequence[str]) -> int:
 
     if args.blend:
         with rec.step("save_blend") as entry:
-            _ = bpy.ops.wm.save_as_mainfile(filepath=str(out / "validated.blend"))
+            result = bpy.ops.wm.save_as_mainfile(filepath=str(out / "validated.blend"))
+            if "FINISHED" not in result or not (out / "validated.blend").exists():
+                raise RuntimeError(f"saving validated.blend returned {sorted(result)}")
             entry["file"] = "validated.blend"
 
     header = {"character": name, "fbx": fbx.name, "blender": bpy.app.version_string,
