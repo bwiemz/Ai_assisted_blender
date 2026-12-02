@@ -65,6 +65,8 @@ _log = logging.getLogger(__name__)
 
 def _objects(value: object, what: str) -> list[bpy.types.Object]:
     if isinstance(value, bpy.types.Collection):
+        if not value.all_objects:
+            raise ValueError(f"{what}: collection {value.name!r} has no objects")
         return list(value.all_objects)
     if isinstance(value, bpy.types.Object):
         return [value]
@@ -100,13 +102,21 @@ def _selected(objects: Sequence[bpy.types.Object]) -> Generator[None]:
     view_layer = bpy.context.view_layer
     before = [o for o in _layer_objects(view_layer) if o.select_get()]
     active = view_layer.objects.active
+    shown: dict[bpy.types.Object, tuple[bool, bool]] = {}
     try:
         for obj in before:
             obj.select_set(False)
         for obj in objects:
             if view_layer.objects.get(obj.name) is None:
                 raise ValueError(f"{obj.name!r} is not in the current view layer")
+            # Hidden or unselectable objects would silently stay unselected and out of the file.
+            shown[obj] = (obj.hide_get(), obj.hide_select)
+            obj.hide_set(False)
+            obj.hide_select = False
             obj.select_set(True)
+            if not obj.select_get():
+                raise ValueError(f"{obj.name!r} cannot be selected for the export (its collection is hidden or "
+                                 "unselectable?)")
         yield
     finally:
         for obj in _layer_objects(view_layer):
@@ -114,6 +124,9 @@ def _selected(objects: Sequence[bpy.types.Object]) -> Generator[None]:
                 obj.select_set(False)
         for obj in before:
             obj.select_set(True)
+        for obj, (hidden, unselectable) in shown.items():
+            obj.hide_set(hidden)
+            obj.hide_select = unselectable
         view_layer.objects.active = active
 
 
@@ -138,7 +151,10 @@ def _open(path: str | Path) -> Usd.Stage:
     file = Path(bpy.path.abspath(str(path)))
     if not file.is_file():
         raise ValueError(f"no USD file at {str(file)!r}")
-    stage = Usd.Stage.Open(str(file))
+    try:
+        stage = Usd.Stage.Open(str(file))
+    except Tf.ErrorException as ex:
+        raise ValueError(f"USD cannot open {str(file)!r}: {str(ex).strip()}") from ex
     if stage is None:
         raise ValueError(f"USD cannot open {str(file)!r}")
     stage.Reload()
@@ -155,15 +171,15 @@ def _composed(layers: Sequence[Path]) -> Usd.Stage:
 def _value_differs(a: object, b: object) -> bool:
     if a is None or b is None:
         return (a is None) != (b is None)
+    if isinstance(a, str) or isinstance(b, str):
+        return str(a) != str(b)  # before the numbers: "1" and "1.0" are different strings
     try:
         x = np.asarray(a, dtype=np.float64)
         y = np.asarray(b, dtype=np.float64)
     except (TypeError, ValueError):
         pass
     else:
-        return x.shape != y.shape or not np.allclose(x, y, rtol=1e-6, atol=1e-6)
-    if isinstance(a, str) or isinstance(b, str):
-        return str(a) != str(b)
+        return x.shape != y.shape or not np.allclose(x, y, rtol=1e-6, atol=1e-6, equal_nan=True)
     try:
         return list(cast(Iterable[object], a)) != list(cast(Iterable[object], b))
     except TypeError:
@@ -182,7 +198,7 @@ def _attribute_differs(edited: Usd.Attribute, base: Usd.Attribute) -> bool:
 
 def _department_of(prim_type: str, name: str, samples: int) -> str:
     """The department an opinion (a property ``name`` of a prim of ``prim_type``) belongs to."""
-    if samples > 1 or name == "skel:animationSource" or prim_type == "SkelAnimation":
+    if samples > 0 or name == "skel:animationSource" or prim_type == "SkelAnimation":
         return "anim"
     if name.startswith(("primvars:skel:", "skel:")):
         return "rig"
@@ -196,7 +212,9 @@ def _diff(base: Usd.Stage, edited_layer: Sdf.Layer, out: Sdf.Layer, keep: Callab
     Author in ``out`` what ``edited_layer`` says differently from the composed ``base``, as
     ``over`` opinions, for the departments ``keep`` accepts: prim types, applied schemas,
     attribute values (with their time samples) and relationship targets. Prims ``base`` lacks
-    are copied whole (as defined). Returns the number of prims touched.
+    are copied whole (as defined). A connection or relationship the base has and the edit drops
+    is authored as an explicit empty list, so it goes. Removed prims and removed applied schemas
+    are not expressed. Returns the number of prims touched.
     """
     edited = Usd.Stage.Open(edited_layer)
     touched = 0
@@ -243,12 +261,16 @@ def _diff(base: Usd.Stage, edited_layer: Sdf.Layer, out: Sdf.Layer, keep: Callab
             if not keep(_department_of(prim_type, name, attr.GetNumTimeSamples())):
                 continue
             base_attr = base_prim.GetAttribute(name)
-            links_differ = has_links and (not base_attr or list(base_attr.GetConnections()) != list(attr.GetConnections()))
-            if not links_differ and not (has_value and _attribute_differs(attr, base_attr)):
+            base_links = list(base_attr.GetConnections()) if base_attr else []
+            links_differ = has_links and base_links != list(attr.GetConnections())
+            links_dropped = bool(base_links) and not has_links
+            if not links_differ and not links_dropped and not (has_value and _attribute_differs(attr, base_attr)):
                 continue
             _ = over(path)
             if not Sdf.CopySpec(edited_layer, attr.GetPath(), out, attr.GetPath()):
                 raise RuntimeError(f"could not copy {attr.GetPath()} into the layer")
+            if links_dropped:  # the base's connection would still win over the value
+                out.GetAttributeAtPath(attr.GetPath()).connectionPathList.ClearEditsAndMakeExplicit()
         for rel in prim.GetRelationships():
             if not rel.HasAuthoredTargets():
                 continue
@@ -261,6 +283,15 @@ def _diff(base: Usd.Stage, edited_layer: Sdf.Layer, out: Sdf.Layer, keep: Callab
             _ = over(path)
             if not Sdf.CopySpec(edited_layer, rel.GetPath(), out, rel.GetPath()):
                 raise RuntimeError(f"could not copy {rel.GetPath()} into the layer")
+        for base_rel in base_prim.GetRelationships():
+            name = base_rel.GetName()
+            rel = prim.GetRelationship(name)
+            if (not base_rel.GetTargets() or (rel and rel.HasAuthoredTargets())
+                    or not keep(_department_of(prim_type, name, 0))):
+                continue
+            spec = over(path)  # the edit dropped the targets (a material unassigned, a skeleton unbound)
+            rel_spec = spec.relationships.get(name) or Sdf.RelationshipSpec(spec, name, custom=False)
+            rel_spec.targetPathList.ClearEditsAndMakeExplicit()
     return touched
 
 
@@ -279,6 +310,29 @@ def _timing(layer: Sdf.Layer, *, animated: bool) -> None:
 def _staged(folder: Path) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix=".agent_usd_", dir=folder))
+
+
+def _previous_layers(asset: Path, name: str) -> set[str]:
+    """The layer files (in its folder, named for the asset) an earlier export at ``asset`` uses:
+    its sublayers and the layers its variants reference."""
+    if not asset.is_file():
+        return set()
+    try:
+        layer = Sdf.Layer.OpenAsAnonymous(str(asset))
+    except Tf.ErrorException:
+        return set()
+    if layer is None:
+        return set()
+    found: list[str] = list(layer.subLayerPaths)
+    prim = layer.GetPrimAtPath(f"/{name}")
+    if prim is not None:
+        for variant_set in prim.variantSets.values():
+            for variant in variant_set.variants.values():
+                references = variant.primSpec.referenceList
+                for items in (references.prependedItems, references.appendedItems, references.explicitItems):
+                    found += [str(reference.assetPath) for reference in items]
+    bare = {item.removeprefix("./") for item in found}
+    return {item for item in bare if item.startswith(f"{name}_") and Path(item).name == item}
 
 
 def _publish(staging: Path, folder: Path, last: str) -> None:
@@ -320,7 +374,9 @@ def export_asset(
 
     Every layer puts its prims under ``/<name>``. Objects hidden from renders are left out (as
     Blender's USD exporter does). Files are written to a staging folder and moved into
-    ``out_dir`` once all are written.
+    ``out_dir`` once all are written, the asset file last; layers an earlier export of the asset
+    used and this one does not are removed. The anim department needs the rig department: its
+    layer holds animation only.
 
     :param departments: ``model`` (required), ``look``, ``rig``, ``anim`` to objects or a collection.
     :param variants: Variant set name to variant name to objects or a collection.
@@ -337,21 +393,36 @@ def export_asset(
             raise ValueError(f"unknown department {key!r}; departments: {', '.join(DEPARTMENTS)}")
     if "model" not in departments:
         raise ValueError("an asset needs the model department")
+    if "anim" in departments and "rig" not in departments:
+        # The anim layer keeps animation only: without a rig layer nothing binds the mesh to the skeleton.
+        raise ValueError("the anim department needs the rig department (the skeleton and skinning it animates)")
+    for what, value in (("variants", variants), ("default_variants", default_variants)):
+        if value is not None and not isinstance(cast(object, value), Mapping):  # MCP callers send any JSON type
+            raise TypeError(f"{what} must be a mapping, not {type(value).__name__}")
     chosen = {key: _objects(value, f"department {key!r}") for key, value in departments.items()}
     sets: dict[str, dict[str, list[bpy.types.Object]]] = {}
+    files = {f"{name}_{d}.usda" for d in chosen}
     for set_name, options in (variants or {}).items():
         _ = _identifier(set_name, "a variant set name")
         if not isinstance(options, Mapping) or not options:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
             raise ValueError(f"variant set {set_name!r} must map variant names to objects")
         sets[set_name] = {_identifier(v, f"a variant of {set_name!r}"): _objects(objs, f"variant {set_name}={v}")
                           for v, objs in options.items()}
+        for variant in sets[set_name]:
+            file = f"{name}_{set_name}_{variant}.usda"
+            if file in files:
+                raise ValueError(f"variant {set_name}={variant} would write {file!r}, which another layer of the "
+                                 "asset writes: rename the set or the variant")
+            files.add(file)
         for objs in sets[set_name].values():
             shared = [o.name for o in objs if o in chosen["model"]]
             if shared:
                 raise ValueError(f"{', '.join(shared)} cannot be both in the model and in variant set {set_name!r}")
     selections: dict[str, str] = {}
     for set_name, picks in sets.items():
-        pick = (default_variants or {}).get(set_name, next(iter(picks)))
+        pick = cast(object, (default_variants or {}).get(set_name, next(iter(picks))))
+        if not isinstance(pick, str):
+            raise TypeError(f"default variant of {set_name!r} must be a variant name, not {pick!r}")
         if pick not in picks:
             raise ValueError(f"default variant {pick!r} is not one of {set_name!r}'s ({', '.join(picks)})")
         selections[set_name] = pick
@@ -411,7 +482,10 @@ def export_asset(
         layer.customLayerData = {"agent": {"departments": Vt.StringArray([p.stem.rsplit("_", 1)[1] for p in written[::-1]])}}
         if not layer.Save():
             raise RuntimeError(f"could not save {name}.usda")
+        stale = _previous_layers(folder / f"{name}.usda", name) - files
         _publish(staging, folder, f"{name}.usda")
+        for file in stale:  # layers an earlier export of the asset wrote and this one does not
+            (folder / file).unlink(missing_ok=True)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return folder / f"{name}.usda"
@@ -426,8 +500,10 @@ def override_layer(base_path: str, edited_objects: Sequence[bpy.types.Object], o
     made invisible), look (material bindings and material values), rig (skeletons, skinning) or
     anim (animated values over the scene's frame range). Values within 1e-6 of the base are left
     out; so is everything the base already says. Prims the base lacks (a new material, say) are
-    copied whole. Put the layer above the asset's (a sublayer of a shot, or the asset's
-    strongest sublayer) to apply it.
+    copied whole. A material unassigned, a texture unlinked or a skeleton unbound is authored as
+    an explicit empty relationship or connection, so it goes; deleted objects are not expressed
+    (deactivate their prims). Put the layer above the asset's (a sublayer of a shot, or the
+    asset's strongest sublayer) to apply it.
 
     :return: The layer's path.
     """
@@ -547,6 +623,11 @@ def inspect(path: str) -> dict[str, Any]:
 
 
 def _variant_set(stage: Usd.Stage, prim: str | None, variant_set: str, selection: str) -> Usd.VariantSet:
+    for what, value in (("prim", prim), ("variant_set", variant_set), ("selection", selection)):
+        if not isinstance(cast(object, value), str) and not (what == "prim" and value is None):  # MCP callers
+            raise TypeError(f"{what} must be a string, not {value!r}")
+    if prim and not Sdf.Path.IsValidPathString(prim):
+        raise ValueError(f"prim must be a prim path such as '/Crate', not {prim!r}")
     target = stage.GetPrimAtPath(prim) if prim else stage.GetDefaultPrim()
     if not target:
         raise ValueError(f"no prim {prim!r}" if prim else "the file has no defaultPrim: name the prim")
@@ -578,7 +659,7 @@ def set_variant(path: str, prim: str | None, variant_set: str, selection: str, *
     layer = stage.GetRootLayer()
     stage.SetEditTarget(layer)
     _ = chosen.SetVariantSelection(selection)
-    if target == source:
+    if target.resolve() == source.resolve():
         if not layer.Save():
             raise RuntimeError(f"could not save {str(source)!r}")
     else:
@@ -625,8 +706,19 @@ def import_variant(path: str, selections: Mapping[str, str], *, prim: str | None
 # ---------------------------------------------------------------------------------------------
 # Lookdev
 
-_SCRATCH_DATA = ("objects", "meshes", "materials", "cameras", "lights", "images", "armatures", "actions", "node_groups",
-                 "curves", "worlds", "collections")
+_NOT_SCRATCH = ("window_managers", "workspaces", "screens", "libraries")
+
+
+def _all_ids() -> set[bpy.types.ID]:
+    """Every data-block in the file (to remove what a scratch import made, whatever its type)."""
+    found: set[bpy.types.ID] = set()
+    for name in dir(bpy.data):
+        if name.startswith("_") or name in _NOT_SCRATCH:
+            continue
+        value = cast(object, getattr(bpy.data, name, None))
+        if isinstance(value, bpy.types.bpy_prop_collection):
+            found.update(i for i in cast(Iterable[object], value) if isinstance(i, bpy.types.ID))
+    return found
 
 
 def _frame(scene: bpy.types.Scene, meshes: Sequence[bpy.types.Object]) -> bpy.types.Object:
@@ -651,7 +743,8 @@ def render_storm(path: str, out_png: str, *, camera: str | None = None, size: in
     Render the USD file at ``path`` with Hydra Storm (the ``hydra_storm`` add-on, enabled if
     need be) to ``out_png``: the stage is imported into a scratch scene, seen through the camera
     named ``camera`` or one framing every mesh from the front right, lit by its own lights or a
-    sun. The scratch scene and everything imported are removed afterwards.
+    sun. The scratch scene and everything imported are removed afterwards, and the add-on is
+    disabled again if this call enabled it. An existing ``out_png`` is removed first.
 
     Storm draws with the GPU. Blender in background mode still gets an offscreen GPU context where
     a GPU and its driver are present (as on a Linux workstation, where this was checked); where
@@ -668,21 +761,27 @@ def render_storm(path: str, out_png: str, *, camera: str | None = None, size: in
     source = Path(bpy.path.abspath(path))
     if not source.is_file():
         raise ValueError(f"no USD file at {str(source)!r}")
+    if camera is not None and not isinstance(cast(object, camera), str):  # MCP callers send any JSON type
+        raise TypeError(f"camera must be a camera's name, not {camera!r}")
     import addon_utils
 
-    if not addon_utils.check("hydra_storm")[1] and addon_utils.enable("hydra_storm", default_set=False) is None:
+    enabled_here = not addon_utils.check("hydra_storm")[1]
+    if enabled_here and addon_utils.enable("hydra_storm", default_set=False) is None:
         _log.warning("render_storm: the hydra_storm add-on would not enable (its error is in the console)")
         return None
     target = Path(bpy.path.abspath(out_png))
     target.parent.mkdir(parents=True, exist_ok=True)
-    before = {kind: set(cast(Iterable[bpy.types.ID], getattr(bpy.data, kind))) for kind in _SCRATCH_DATA}
+    target.unlink(missing_ok=True)  # an earlier image must not pass for this render
+    before = _all_ids()
     scene = bpy.data.scenes.new("agent_storm")
     try:
-        with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+        view_layer = scene.view_layers[0]
+        with bpy.context.temp_override(scene=scene, view_layer=view_layer):
             result = bpy.ops.wm.usd_import(filepath=str(source), import_materials=True)
         if result != {'FINISHED'}:
             _log.warning("render_storm: Blender's USD importer did not finish (%s)", result)
             return None
+        view_layer.update()  # world matrices for the framing
         meshes = [o for o in scene.objects if o.type == 'MESH']
         if not meshes:
             raise ValueError(f"{source.name!r} has no meshes to render")
@@ -710,16 +809,16 @@ def render_storm(path: str, out_png: str, *, camera: str | None = None, size: in
         try:
             _ = bpy.ops.render.render(write_still=True, scene=scene.name)
         except RuntimeError as ex:
-            _log.warning("render_storm: Storm could not render (no GPU context?): %s", ex)
+            _log.warning("render_storm: Storm could not render: %s", str(ex).strip())
             return None
         if not target.is_file():
-            _log.warning("render_storm: Storm wrote no image (no GPU context?)")
+            _log.warning("render_storm: Storm wrote no image (without a GPU context it draws nothing)")
             return None
         return target
     finally:
         bpy.data.scenes.remove(scene)
-        made: list[bpy.types.ID] = []
-        for kind in _SCRATCH_DATA:
-            made += [i for i in cast(Iterable[bpy.types.ID], getattr(bpy.data, kind)) if i not in before[kind]]
+        made = list(_all_ids() - before)
         if made:
             bpy.data.batch_remove(made)
+        if enabled_here:
+            addon_utils.disable("hydra_storm", default_set=False)

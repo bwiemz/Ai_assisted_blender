@@ -12,9 +12,11 @@ import logging
 import shutil
 import tempfile
 import unittest
+from collections.abc import Iterable
 from pathlib import Path
-from typing import override
+from typing import cast, override
 
+import addon_utils
 import bmesh
 import bpy
 import numpy as np
@@ -136,6 +138,15 @@ def mesh_under(prim: Usd.Prim) -> Usd.Prim:
     return next(p for p in Usd.PrimRange(prim) if p.IsA(UsdGeom.Mesh))
 
 
+def all_ids() -> set[bpy.types.ID]:
+    found: set[bpy.types.ID] = set()
+    for name in dir(bpy.data):
+        value = cast(object, getattr(bpy.data, name, None))
+        if not name.startswith("_") and isinstance(value, bpy.types.bpy_prop_collection):
+            found.update(i for i in cast(Iterable[object], value) if isinstance(i, bpy.types.ID))
+    return found
+
+
 def composed(*layers: Path) -> Usd.Stage:
     root = Sdf.Layer.CreateAnonymous(".usda")
     root.subLayerPaths = [str(p) for p in layers]
@@ -212,6 +223,11 @@ class UsdTest(unittest.TestCase):
         self.assertIn("SkelAnimation", spec_types(Sdf.Layer.FindOrOpen(str(out / "Crate_anim.usda"))))
         self.assertIn("Skeleton", spec_types(Sdf.Layer.FindOrOpen(str(out / "Crate_rig.usda"))))
 
+        with self.assertRaisesRegex(ValueError, "needs the rig"):
+            _ = usd.export_asset("Crate", str(out), departments={"model": [body], "anim": [body, rig]})
+        # Again with fewer departments: the layers it no longer uses go.
+        _ = usd.export_asset("Crate", str(out), departments={"model": [body], "look": [body]})
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["Crate.usda", "Crate_look.usda", "Crate_model.usda"])
         with self.assertRaisesRegex(ValueError, "identifier"):
             _ = usd.export_asset("My Crate", str(out), departments={"model": [body]})
         with self.assertRaisesRegex(ValueError, "model department"):
@@ -261,7 +277,10 @@ class UsdTest(unittest.TestCase):
         assert isinstance(lid_mesh, bpy.types.Mesh)
         lid_mesh.materials[0] = bpy.data.materials["Paint"]
         out = self.folder / "asset"
+        body.hide_set(True)  # hidden in the viewport: exported all the same, and still hidden after
         asset = usd.export_asset("Crate", str(out), departments={"model": [body, lid], "look": [body, lid]})
+        self.assertTrue(body.hide_get())
+        body.hide_set(False)
 
         # Model: a move and a hidden object.
         body.location = (0.25, 0.0, 0.5)
@@ -305,6 +324,11 @@ class UsdTest(unittest.TestCase):
         self.assertEqual(bound.GetPrim().GetName(), "Rust")
         bound = UsdShade.MaterialBindingAPI(mesh_under(by_object(stage, "Body"))).ComputeBoundMaterial()[0]
         self.assertEqual(bound.GetPrim().GetName(), "Paint")
+        # Unassigning the material removes the binding.
+        lid_mesh.materials.clear()
+        edit = usd.override_layer(str(asset), [lid], str(out / "edit_unassign.usda"), department="look")
+        stage = composed(edit, asset)
+        self.assertFalse(UsdShade.MaterialBindingAPI(mesh_under(by_object(stage, "Lid"))).ComputeBoundMaterial()[0])
         with self.assertRaisesRegex(ValueError, "department"):
             _ = usd.override_layer(str(asset), [lid], str(out / "x.usda"), department="lighting")
 
@@ -335,6 +359,39 @@ class UsdTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no USD file"):
             _ = usd.inspect(str(self.folder / "absent.usda"))
 
+    def test_textures_travel_with_the_asset(self) -> None:
+        image = bpy.data.images.new("Tex", 8, 8)
+        image.filepath_raw = str(self.folder / "tex.png")
+        image.file_format = 'PNG'
+        image.save()
+        body = box("Body")
+        material = paint(body, "Paint", (1.0, 1.0, 1.0, 1.0))
+        tree = material.node_tree
+        assert tree is not None
+        node = tree.nodes.new("ShaderNodeTexImage")
+        assert isinstance(node, bpy.types.ShaderNodeTexImage)
+        node.image = image
+        principled = tree.nodes.get("Principled BSDF")
+        assert isinstance(principled, bpy.types.ShaderNodeBsdfPrincipled)
+        outputs = node.outputs
+        assert outputs is not None
+        link = tree.links.new(outputs["Color"], principled.inputs["Base Color"])
+        assert link is not None
+        asset = usd.export_asset("Crate", str(self.folder / "asset"), departments={"model": [body], "look": [body]})
+        self.assertTrue((asset.parent / "textures" / "tex.png").is_file())
+        flat = usd.flatten(str(asset), str(self.folder / "elsewhere" / "flat.usda"))
+        stage = Usd.Stage.Open(str(flat))
+        files = [p.GetAttribute("inputs:file").Get() for p in stage.Traverse() if p.HasAttribute("inputs:file")]
+        self.assertTrue(files)
+        self.assertTrue(all(Path(f.resolvedPath).is_file() for f in files), files)
+
+        # Unlinking the texture: the override drops the connection, the colour's value shows.
+        tree.links.remove(link)
+        edit = usd.override_layer(str(asset), [body], str(asset.parent / "edit.usda"), department="look")
+        stage = composed(edit, asset)
+        surface = next(p for p in stage.Traverse() if p.GetAttribute("info:id").Get() == "UsdPreviewSurface")
+        self.assertEqual(list(surface.GetAttribute("inputs:diffuseColor").GetConnections()), [])
+
     def test_import_variant(self) -> None:
         asset = self.variant_asset()
         bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -348,8 +405,10 @@ class UsdTest(unittest.TestCase):
         body = box("Body")
         _ = paint(body, "Paint", (0.8, 0.3, 0.1, 1.0))
         asset = usd.export_asset("Crate", str(self.folder / "asset"), departments={"model": [body], "look": [body]})
-        scenes, objects = len(bpy.data.scenes), set(bpy.data.objects)
-        materials = set(bpy.data.materials)
+        before = all_ids()
+        enabled = bool(addon_utils.check("hydra_storm")[1])
+        stale = self.folder / "look.png"
+        _ = stale.write_bytes(b"not an image")  # an earlier file must not pass for this render
         records: list[logging.LogRecord] = []
         handler = logging.Handler()
         handler.emit = records.append  # pyright: ignore[reportAttributeAccessIssue] (a list's append is the handler)
@@ -359,11 +418,12 @@ class UsdTest(unittest.TestCase):
             png = usd.render_storm(str(asset), str(self.folder / "look.png"), size=64)
         finally:
             logger.removeHandler(handler)
-        self.assertEqual((len(bpy.data.scenes), set(bpy.data.objects), set(bpy.data.materials)),
-                         (scenes, objects, materials))
+        self.assertEqual(all_ids(), before)
+        self.assertEqual(bool(addon_utils.check("hydra_storm")[1]), enabled)
         if png is None:
             # No GPU context in this background session: the reason is logged.
             self.assertTrue(records)
+            self.assertFalse(stale.exists())
             print("render_storm: no Storm render here:", records[-1].getMessage())
             return
         print("render_storm: Storm rendered", png)
