@@ -106,6 +106,16 @@ def _shape_expression(weights: Array, j: int) -> str:
     return "+".join(f"{_number(weights[i, j])}*k{i}" for i in range(len(weights))).replace("+-", "-")
 
 
+def _add_key(mesh_obj: bpy.types.Object, name: str) -> bpy.types.ShapeKey:
+    """Add a shape key without making it the active one (``sculpt.stroke`` paints the active key)."""
+    had_keys = _mesh(mesh_obj).shape_keys is not None
+    active = mesh_obj.active_shape_key_index
+    block = mesh_obj.shape_key_add(name=name, from_mix=False)
+    if had_keys:
+        mesh_obj.active_shape_key_index = active
+    return block
+
+
 def _shape_keys(mesh_obj: bpy.types.Object) -> bpy.types.Key:
     mesh = _mesh(mesh_obj)
     if mesh.shape_keys is None:
@@ -263,9 +273,9 @@ def add_pose_driver(
     :param radius: Kernel radius in radians (default: the mean distance between the poses).
     :return: ``{"radius", "weights", "shape_keys"}``: ``weights[i][j]`` multiplies pose i's
         kernel in shape key j's sum.
-    :raises TypeError: If the objects are not an armature and a mesh.
+    :raises TypeError: If the objects are not an armature and a mesh, or a pose is not a mapping.
     :raises ValueError: For a bad name, unknown bones, bad quaternions, fewer than two poses,
-        repeated pose names or poses, no shape keys, the basis or a repeated shape key, a shape
+        a pose without a name, repeated pose names or poses, no shape keys, the basis or a repeated shape key, a shape
         key another driver drives, the same name used by another armature on this mesh, a bad
         kernel or radius, or more poses than a driver expression can hold.
     """
@@ -284,6 +294,12 @@ def add_pose_driver(
         raise ValueError(f"kernel must be one of {', '.join(KERNELS)}, not {kernel!r}")
     if len(poses) < 2:
         raise ValueError("need at least two poses")
+    for pose in poses:
+        # Poses arrive as JSON over MCP: the annotation does not hold by itself.
+        if not isinstance(pose, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError(f"each pose must be a mapping with 'name', 'rotations' and 'shape_key', not {pose!r}")
+        if not pose.get("name"):
+            raise ValueError(f"a pose has no 'name': {dict(pose)!r}")
     names = [str(p["name"]) for p in poses]
     if len(set(names)) != len(names):
         raise ValueError(f"repeated pose names in {names}")
@@ -344,7 +360,7 @@ def add_pose_driver(
         for j in shape_expr:
             block = key.key_blocks.get(str(shapes[j]))
             if block is None:
-                block = mesh_obj.shape_key_add(name=str(shapes[j]), from_mix=False)
+                block = _add_key(mesh_obj, str(shapes[j]))
                 created.append(block.name)
             blocks[j] = block
         for i in range(count):
@@ -449,7 +465,8 @@ def _corrective_delta(
     was_muted = block is not None and block.mute
     if block is not None:
         block.mute = True
-    probe = mesh_obj.shape_key_add(name="agent_probe", from_mix=False)
+    active = mesh_obj.active_shape_key_index
+    probe = _add_key(mesh_obj, "agent_probe")
     try:
         probe.relative_key = reference
         with posing(armature_obj, mesh_obj) as apply:
@@ -473,6 +490,7 @@ def _corrective_delta(
         return np.linalg.solve(jacobian, (target - base)[:, :, None])[:, :, 0]
     finally:
         mesh_obj.shape_key_remove(probe)
+        mesh_obj.active_shape_key_index = active
         if block is not None:
             block.mute = was_muted
 
@@ -493,7 +511,7 @@ def make_corrective(
     rest-space offsets undo each vertex's deformation, measured from the evaluated mesh
     (exact for linear blend and dual-quaternion skinning, which move each vertex affinely);
     other shape keys keep their (driven) values. An existing shape key keeps its settings and
-    drivers. If it raises, nothing is changed.
+    drivers, and the active shape key stays the active one. If it raises, nothing is changed.
 
     :param posed_target: World-space vertex positions (V, 3) in the pose, or a function taking
         the posed positions without this shape and returning them.
@@ -519,7 +537,7 @@ def make_corrective(
     basis = np.zeros(count * 3, dtype=np.float32)
     key.reference_key.data.foreach_get("co", basis)
     if block is None:
-        block = mesh_obj.shape_key_add(name=shape_name, from_mix=False)
+        block = _add_key(mesh_obj, shape_name)
     block.data.foreach_set("co", (basis.reshape(-1, 3) + delta).astype(np.float32).reshape(-1))
     mesh.update()
     return block

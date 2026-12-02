@@ -295,6 +295,10 @@ class PoseDriverTest(unittest.TestCase):
             add([*ELBOW_POSES, {"name": "again", "rotations": {"upper": bend(90.0)}, "shape_key": "s"}])
         with self.assertRaisesRegex(ValueError, "repeated"):
             add([ELBOW_POSES[0], {**ELBOW_POSES[1], "name": "rest"}])
+        with self.assertRaisesRegex(ValueError, "name"):
+            add([ELBOW_POSES[0], {k: v for k, v in ELBOW_POSES[1].items() if k != "name"}])
+        with self.assertRaisesRegex(TypeError, "mapping"):
+            add([ELBOW_POSES[0], ("bent", {"upper": bend(90.0)})])  # pyright: ignore[reportArgumentType]
         with self.assertRaisesRegex(ValueError, "no pose has a shape key"):
             add([ELBOW_POSES[0], {**ELBOW_POSES[1], "shape_key": None}])
         with self.assertRaisesRegex(ValueError, "not driver bones"):
@@ -352,6 +356,21 @@ class CorrectiveTest(unittest.TestCase):
                 rbf.make_corrective(body, arm, {"upper": bend(60.0)}, "fix", target)
                 after, _normals = self.posed(body, arm, 60.0)
                 np.testing.assert_allclose(after, target, atol=1e-4)
+
+    def test_the_active_shape_key_stays(self) -> None:
+        # sculpt.stroke paints the active key: making correctives must not move it.
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 33, True)])
+        arm = armature("Rig", TWO_BONES)
+        skin.bind(body, arm)
+        _ = body.shape_key_add(name="Basis", from_mix=False)
+        _ = body.shape_key_add(name="Smile", from_mix=False)
+        _ = body.shape_key_add(name="Frown", from_mix=False)
+        body.active_shape_key_index = 1
+        co, normals = self.posed(body, arm, 60.0)
+        _ = rbf.make_corrective(body, arm, {"upper": bend(60.0)}, "fix", co + 0.01 * normals)
+        self.assertEqual(body.active_shape_key_index, 1)
+        rbf.add_pose_driver(arm, body, "elbow", ["upper"], ELBOW_POSES)
+        self.assertEqual(body.active_shape_key_index, 1)
 
     def test_with_the_pose_driver(self) -> None:
         body = mesh_object("Tube", [(0.2, 0.0, 2.0, 33, True)])
