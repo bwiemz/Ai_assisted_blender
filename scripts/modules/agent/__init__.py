@@ -23,6 +23,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``uv``          islands, texel density, straightening, packing, trim sheets
 - ``garment``     2D pattern garments: panels, seams, sewing and draping onto a body
 - ``texgraph``    tiling texture graphs (Substance-style) to PBR maps, materials and engine packages
+- ``terrain``     heightfields, hydraulic/thermal erosion, terrain masks, engine heightmaps, scattering
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
     from . import sculpt as sculpt
     from . import skin as skin
     from . import snapshot as snapshot
+    from . import terrain as terrain
     from . import texgraph as texgraph
     from . import texture as texture
     from . import uv as uv
@@ -80,6 +82,7 @@ SUBMODULES: tuple[str, ...] = (
     "uv",
     "garment",
     "texgraph",
+    "terrain",
 )
 
 

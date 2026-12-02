@@ -726,14 +726,99 @@ static PyObject *py_terrain_thermal(PyObject * /*self*/, PyObject *args, PyObjec
  * \{ */
 
 /**
+ * Multiple flow directions (Freeman 1991, Holmgren 1994): each cell shares its area among all
+ * its lower neighbours by ``(slope / steepest slope) ^ exponent``, cells taken once every higher
+ * neighbour has given its share.
+ */
+static void spread_downstream(const Span<double> filled,
+                              const int width,
+                              const int height,
+                              const double exponent,
+                              MutableSpan<double> r_area)
+{
+  const int64_t cells = int64_t(width) * height;
+  auto lower = [&](const int64_t c, const int x, const int y, const int k, int64_t &r_n) {
+    const int nx = x + NEIGHBOURS[k].x, ny = y + NEIGHBOURS[k].y;
+    if (nx < 0 || ny < 0 || nx >= width || ny >= height) {
+      return false;
+    }
+    r_n = int64_t(ny) * width + nx;
+    return filled[r_n] < filled[c];
+  };
+  /* How many higher neighbours give to each cell. */
+  Array<uint8_t> upstream(cells, 0);
+  threading::parallel_for(IndexRange(height), 64, [&](const IndexRange rows) {
+    for (const int y : rows) {
+      for (int x = 0; x < width; x++) {
+        const int64_t c = int64_t(y) * width + x;
+        for (const int k : IndexRange(8)) {
+          const int nx = x + NEIGHBOURS[k].x, ny = y + NEIGHBOURS[k].y;
+          if (nx >= 0 && ny >= 0 && nx < width && ny < height &&
+              filled[int64_t(ny) * width + nx] > filled[c])
+          {
+            upstream[c]++;
+          }
+        }
+      }
+    }
+  });
+  r_area.fill(1.0);
+  Vector<int64_t> ready;
+  for (const int64_t c : IndexRange(cells)) {
+    if (upstream[c] == 0) {
+      ready.append(c);
+    }
+  }
+  while (!ready.is_empty()) {
+    const int64_t c = ready.pop_last();
+    const int x = int(c % width), y = int(c / width);
+    std::array<double, 8> slope{};
+    std::array<int64_t, 8> next{};
+    double steepest = 0.0;
+    for (const int k : IndexRange(8)) {
+      if (lower(c, x, y, k, next[k])) {
+        slope[k] = (filled[c] - filled[next[k]]) / double(NEIGHBOUR_DISTANCE[k]);
+        steepest = std::max(steepest, slope[k]);
+      }
+      else {
+        next[k] = -1;
+      }
+    }
+    std::array<double, 8> weight{};
+    double total = 0.0;
+    if (steepest > 0.0) {
+      for (const int k : IndexRange(8)) {
+        if (next[k] >= 0) {
+          weight[k] = std::pow(slope[k] / steepest, exponent);
+          total += weight[k];
+        }
+      }
+    }
+    for (const int k : IndexRange(8)) {
+      if (next[k] < 0) {
+        continue;
+      }
+      if (total > 0.0) {
+        r_area[next[k]] += r_area[c] * (weight[k] / total);
+      }
+      if (--upstream[next[k]] == 0) {
+        ready.append(next[k]);
+      }
+    }
+  }
+}
+
+/**
  * The area draining through each cell, in cells (itself included): depressions are filled with
  * Priority-Flood+epsilon (Barnes, Lehman and Mulla 2014) in double precision, so every cell has
  * a strictly lower neighbour on the way to the map's edge, then each cell drains to its steepest
- * lower neighbour (D8) and areas are summed downstream.
+ * lower neighbour (D8; or to all lower ones when ``exponent > 0``, see #spread_downstream) and
+ * areas are summed downstream.
  */
 static void flow_accumulation(const Span<float> h,
                               const int width,
                               const int height,
+                              const double exponent,
                               MutableSpan<double> r_area)
 {
   const int64_t cells = int64_t(width) * height;
@@ -783,6 +868,11 @@ static void flow_accumulation(const Span<float> h,
         open.emplace(filled[n], n);
       }
     }
+  }
+
+  if (exponent > 0.0) {
+    spread_downstream(filled, width, height, exponent, r_area);
+    return;
   }
 
   Array<int64_t> receiver(cells, -1);
@@ -837,15 +927,20 @@ static void flow_accumulation(const Span<float> h,
 PyDoc_STRVAR(
     /* Wrap. */
     py_terrain_flow_doc,
-    ".. function:: terrain_flow(heights, width, height, *, cell_size=1.0)\n"
+    ".. function:: terrain_flow(heights, width, height, *, cell_size=1.0, exponent=0.0)\n"
     "\n"
     "   Flow accumulation: the area that drains through each cell. Depressions are filled first\n"
     "   (Priority-Flood+epsilon, without changing the heights passed in), so all water reaches\n"
-    "   the edge of the map; each cell then drains to its steepest lower neighbour of eight\n"
-    "   (D8). Rivers are the cells with the most area upstream.\n"
+    "   the edge of the map. Rivers are the cells with the most area upstream.\n"
     "\n"
     "   :arg heights: ``width * height`` float32 heights in metres, row-major.\n"
     "   :arg cell_size: Metres between cells.\n"
+    "   :arg exponent: 0 for D8: each cell drains to its steepest lower neighbour of eight, so\n"
+    "      flow on open slopes runs in lines. Above 0 (to 20), multiple flow directions: each\n"
+    "      cell shares its water among all lower neighbours by slope to this power, so it "
+    "spreads\n"
+    "      over open slopes and gathers in valleys; 1 spreads widely, 4 to 8 keeps channels\n"
+    "      sharp.\n"
     "   :return: ``width * height`` float32 values: square metres draining through each cell,\n"
     "      its own included.\n"
     "   :rtype: bytes\n");
@@ -853,20 +948,23 @@ static PyObject *py_terrain_flow(PyObject * /*self*/, PyObject *args, PyObject *
 {
   PyObject *py_heights = nullptr;
   int width = 0, height = 0;
-  double cell_size = 1.0;
-  static const char *kwlist[] = {"heights", "width", "height", "cell_size", nullptr};
+  double cell_size = 1.0, exponent = 0.0;
+  static const char *kwlist[] = {"heights", "width", "height", "cell_size", "exponent", nullptr};
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
-                                   "Oii|$d:terrain_flow",
+                                   "Oii|$dd:terrain_flow",
                                    const_cast<char **>(kwlist),
                                    &py_heights,
                                    &width,
                                    &height,
-                                   &cell_size))
+                                   &cell_size,
+                                   &exponent))
   {
     return nullptr;
   }
-  if (!check_size(width, height) || !finite_in(cell_size, 1e-6, 1e6, "cell_size")) {
+  if (!check_size(width, height) || !finite_in(cell_size, 1e-6, 1e6, "cell_size") ||
+      !finite_in(exponent, 0.0, 20.0, "exponent"))
+  {
     return nullptr;
   }
   const int64_t cells = int64_t(width) * height;
@@ -878,7 +976,7 @@ static PyObject *py_terrain_flow(PyObject * /*self*/, PyObject *args, PyObject *
   Array<double> area(cells);
   Array<float> result(cells);
   Py_BEGIN_ALLOW_THREADS;
-  flow_accumulation(heights, width, height, area);
+  flow_accumulation(heights, width, height, exponent, area);
   const double cell_area = cell_size * cell_size;
   for (const int64_t i : IndexRange(cells)) {
     result[i] = float(area[i] * cell_area);

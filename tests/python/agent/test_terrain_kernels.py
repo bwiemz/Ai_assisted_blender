@@ -176,6 +176,37 @@ class FlowTest(unittest.TestCase):
         area = floats(_agent.terrain_flow(heights, 41, 40), (40, 41))
         self.assertGreater(float(area[1, 20]), 0.5 * 41 * 40, "most of the map drains down the valley")
         self.assertLess(float(area[20, 5]), 10.0)
+        spread = floats(_agent.terrain_flow(heights, 41, 40, exponent=4.0), (40, 41))
+        self.assertGreater(float(spread[1, 20]), 0.5 * 41 * 40, "spread flow gathers in the valley too")
+
+    def test_spread_flow_is_smooth_on_open_slopes(self) -> None:
+        # A smooth slope falling 25 degrees off the -X axis: D8 can only send water west or
+        # south-west, so it gathers in parallel lines; multiple flow directions spread it evenly.
+        size = 96
+        y, x = np.mgrid[0:size, 0:size].astype(np.float64)
+        angle = math.radians(25.0)
+        heights = np.ascontiguousarray(0.3 * (x * math.cos(angle) + y * math.sin(angle)), dtype=np.float32)
+        lines = floats(_agent.terrain_flow(heights, size, size), (size, size))[30:70, 50]
+        spread = floats(_agent.terrain_flow(heights, size, size, exponent=4.0), (size, size))[30:70, 50]
+        self.assertGreater(float(lines.std() / lines.mean()), 0.1)
+        self.assertLess(float(spread.std() / spread.mean()), 0.03)
+        # No water lost: on a rough ramp whose level west edge is the only outlet, it all
+        # arrives there.
+        width, height = 64, 48
+        noise = np.random.default_rng(2).uniform(-0.05, 0.05, (height, width))
+        noise[:, 0] = 0.0
+        ramp = np.ascontiguousarray(np.arange(width) * 0.3 + noise, dtype=np.float32)
+        for exponent in (1.0, 4.0, 8.0):
+            area = floats(_agent.terrain_flow(ramp, width, height, exponent=exponent), (height, width))
+            self.assertAlmostEqual(float(area[:, 0].sum(dtype=np.float64)), width * height, delta=0.05)
+        # The exponent sets how widely: 1 spreads the water, 8 gathers more of it into channels.
+        busiest = {exponent: float(np.percentile(
+            floats(_agent.terrain_flow(ramp, width, height, exponent=exponent), (height, width)), 99))
+            for exponent in (1.0, 8.0)}
+        self.assertGreater(busiest[8.0], 1.1 * busiest[1.0])
+        for bad in (-1.0, 21.0, math.nan):
+            with self.assertRaises(ValueError):
+                _ = _agent.terrain_flow(ramp, width, height, exponent=bad)
 
 
 class ArgumentTest(unittest.TestCase):
