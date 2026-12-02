@@ -21,3 +21,4 @@ fi
 
 cd "${repo}"
 exec basedpyright --pythonpath "${venv}/bin/python" "$@"
+

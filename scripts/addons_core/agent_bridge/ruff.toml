@@ -1,0 +1,8 @@
+# Forked from Blender Lab's MCP add-on. Its upstream style is kept so upstream changes merge
+# cleanly: str.format (UP032), hand-ordered imports (I001) and __all__ (RUF023), deliberate broad
+# excepts marked for pylint (BLE001, S110), implicit string concatenation in messages (ISC004),
+# socket.timeout (UP041) and upstream noqa markers for rules not enabled here (RUF100).
+# S102: running client code with exec() is what this add-on is for.
+# Code written for BlenderAgent in this folder follows the full rule set.
+[lint]
+ignore = ["UP032", "I001", "RUF023", "BLE001", "S110", "ISC004", "UP041", "RUF100", "S102"]

@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Install the BlenderAgent build next to (never over) the stock Blender 5.3.
 #
-#   tools/agent/install.sh [--reset-prefs]
+#   tools/agent/install.sh
 #
 # - installs the build into ${BLENDER_AGENT_INSTALL_DIR}
 # - copies Cycles GPU kernels from the stock 5.3.0 release (Cycles is unmodified)
 # - creates the portable config folder so this build never reads ~/.config/blender/5.3
-# - writes default preferences on first install (or with --reset-prefs)
-# - installs the MCP server copy and links ~/.local/bin/blender-agent
+# - applies the build's preferences (online access, auto-exec, Agent MCP Bridge enabled);
+#   other preferences are loaded and kept
+# - installs the MCP server copy with API docs generated from this build
+# - links ~/.local/bin/blender-agent
 set -euo pipefail
 
 src_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -17,6 +19,8 @@ readonly build_dir="${BLENDER_AGENT_BUILD_DIR:-${root}/build}"
 readonly install_dir="${BLENDER_AGENT_INSTALL_DIR:-${root}/install/blender-5.3-agent}"
 readonly stock_dir="${BLENDER_AGENT_STOCK_DIR:-${HOME}/Downloads/blender-5.3.0-linux-x64/blender-5.3.0-linux-x64}"
 readonly mcp_dst="${root}/install/mcp_server"
+# Stock Blender MCP extension: only read, to copy its bundled user manual.
+readonly stock_mcp_dir="${BLENDER_AGENT_STOCK_MCP_DIR:-${HOME}/.config/Claude/Claude Extensions/ant.dir.gh.blender.blender-mcp}"
 
 cmake --install "${build_dir}" >/dev/null
 
@@ -33,18 +37,42 @@ shopt -u nullglob
 
 # A folder named "portable" next to the binary makes Blender keep its config there.
 mkdir -p "${install_dir}/portable"
-if [[ ! -f "${install_dir}/portable/config/userpref.blend" || "${1:-}" == "--reset-prefs" ]]; then
-  "${install_dir}/blender" --background --python "${src_dir}/tools/agent/agent_userprefs.py" \
-    >/dev/null 2>&1 || {
-    echo "writing preferences failed; rerun: ${install_dir}/blender -b --python ${src_dir}/tools/agent/agent_userprefs.py" >&2
-    exit 1
-  }
-fi
+"${install_dir}/blender" --background --python-exit-code 1 \
+  --python "${src_dir}/tools/agent/agent_userprefs.py" >/dev/null 2>&1 || {
+  echo "writing preferences failed; rerun: ${install_dir}/blender -b --python ${src_dir}/tools/agent/agent_userprefs.py" >&2
+  exit 1
+}
 
 # MCP server: a stable copy outside the worktree, so the MCP entry survives worktree removal.
 if [[ -d "${src_dir}/tools/agent/mcp_server" ]]; then
   mkdir -p "${mcp_dst}"
-  rsync -a --delete --exclude ".venv" --exclude "__pycache__" "${src_dir}/tools/agent/mcp_server/" "${mcp_dst}/"
+  # Excluded paths are also protected from --delete: the venv and the docs made below.
+  rsync -a --delete --exclude ".venv" --exclude "__pycache__" --exclude "*.egg-info" \
+    --exclude "/blmcp/data/api" --exclude "/blmcp/data/manual" \
+    "${src_dir}/tools/agent/mcp_server/" "${mcp_dst}/"
+
+  # Python API reference generated from this build, in the layout the doc-search tools read.
+  api_dst="${mcp_dst}/blmcp/data/api"
+  api_tmp="$(mktemp -d)"
+  "${install_dir}/blender" --background --factory-startup -noaudio --python-exit-code 1 \
+    --python "${src_dir}/doc/python_api/sphinx_doc_gen.py" -- --output "${api_tmp}" >/dev/null 2>&1 || {
+    rm -rf "${api_tmp}"
+    echo "generating the API reference failed" >&2
+    exit 1
+  }
+  rm -rf "${api_dst}"
+  mkdir -p "${api_dst}/examples"
+  cp "${api_tmp}"/sphinx-in/*.rst "${api_dst}/"
+  cp -r "${api_tmp}/sphinx-in/bpy_types_enum_items" "${api_dst}/"
+  cp "${src_dir}"/doc/python_api/examples/*.py "${api_dst}/examples/"
+  rm -rf "${api_tmp}"
+
+  # The user manual is not generated from code: copy the stock extension's copy once, if present.
+  manual_src="${stock_mcp_dir}/blmcp/data/manual"
+  if [[ ! -d "${mcp_dst}/blmcp/data/manual" && -d "${manual_src}" ]]; then
+    cp -r "${manual_src}" "${mcp_dst}/blmcp/data/manual"
+  fi
+
   (cd "${mcp_dst}" && uv sync --quiet)
 fi
 

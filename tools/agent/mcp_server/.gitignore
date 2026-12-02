@@ -1,0 +1,6 @@
+# Bundled reference docs are generated (API) or copied (manual) by tools/agent/install.sh.
+/blmcp/data/api/
+/blmcp/data/manual/
+/.venv/
+*.egg-info/
+__pycache__/

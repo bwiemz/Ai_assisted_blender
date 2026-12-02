@@ -1,23 +1,33 @@
+// BlenderAgent: type checking for the agent toolkit only (the rest of Blender is not checked
+// here). Run tools/agent/typecheck.sh, which supplies a typing venv with fake-bpy-module stubs
+// for bpy, mathutils and bmesh.
+//
+// - tools/agent/typing holds a symlink to scripts/modules/agent, so 'agent' resolves without
+//   also exposing scripts/modules/bpy (untyped), which would shadow the bpy stubs.
+// - tools/agent/stubs holds the stub for the native _agent module.
+// - The forked Agent MCP Bridge add-on (scripts/addons_core/agent_bridge) and MCP server keep
+//   their upstream code as is and are not checked here.
 {
-  "//": "BlenderAgent: type checking for the agent toolkit only (the rest of Blender is not checked here). tools/agent/typing holds a symlink to scripts/modules/agent so 'agent' resolves without also exposing scripts/modules/bpy (untyped), which would shadow the fake-bpy-module stubs. tools/agent/stubs holds the stub for the native _agent module. Run tools/agent/typecheck.sh, which supplies the typing venv. Rules turned off: reportMissingModuleSource: _agent, bpy, mathutils and bmesh are compiled into Blender, only stubs exist. reportAny/reportExplicitAny: results are JSON-shaped dicts for MCP clients and bpy property values are dynamically typed. reportImplicitStringConcatenation: Blender wraps long messages that way. reportUnusedCallResult: bpy.ops and many data-API calls return status sets or objects that scripts ignore by design.",
   "include": [
     "scripts/modules/agent",
-    "scripts/addons_core/agent_bridge",
     "tests/python/agent",
     "tools/agent"
   ],
   "exclude": [
-    "tools/agent/mcp_server/.venv",
-    "tools/agent/typing"
+    "tools/agent/typing",
+    "tools/agent/mcp_server"
   ],
-  "extraPaths": [
-    "tools/agent/typing"
-  ],
+  "extraPaths": ["tools/agent/typing"],
   "stubPath": "tools/agent/stubs",
   "pythonVersion": "3.13",
+
+  // _agent, bpy, mathutils and bmesh are compiled into Blender: only stubs exist.
   "reportMissingModuleSource": "none",
+  // Results are JSON-shaped dicts for MCP clients; bpy property values are dynamically typed.
   "reportAny": "none",
   "reportExplicitAny": "none",
+  // Blender's style wraps long messages with implicit concatenation.
   "reportImplicitStringConcatenation": "none",
+  // bpy.ops and many data-API calls return status sets or objects that scripts ignore by design.
   "reportUnusedCallResult": "none"
 }
