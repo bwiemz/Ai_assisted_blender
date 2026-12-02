@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     # Add each submodule here when it is created.
     from . import checkpoint as checkpoint
     from . import health as health
+    from . import normals as normals
     from . import retopo as retopo
     from . import rig as rig
     from . import schema as schema
