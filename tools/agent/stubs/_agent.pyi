@@ -82,6 +82,16 @@ def uv_rasterize(
     padding: int = 2,
     face_mask: Any = None,
 ) -> tuple[bytes, bytes]: ...
+def voxel_bind(
+    mesh: Mesh,
+    bones: Any,
+    *,
+    resolution: int = 128,
+    falloff: float = 4.0,
+    max_influences: int = 4,
+    smooth_iterations: int = 3,
+    skip_outside: bool = False,
+) -> tuple[bytes, int, list[int]]: ...
 def checkpoint_push(name: str, context: Context, /) -> int: ...
 def checkpoint_restore(name: str, context: Context, /) -> None: ...
 def checkpoint_drop(name: str, /) -> None: ...

@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from . import rig as rig
     from . import schema as schema
     from . import sculpt as sculpt
+    from . import skin as skin
     from . import snapshot as snapshot
 
 __all__ = (

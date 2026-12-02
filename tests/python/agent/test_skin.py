@@ -1,0 +1,498 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# pyright: reportUninitializedInstanceVariable=false
+
+"""Geodesic voxel skinning, skin-weight checks and range-of-motion deformation checks."""
+
+import math
+import unittest
+from collections.abc import Sequence
+from typing import override
+
+import bmesh
+import bpy
+import numpy as np
+from agent import rig, sculpt, skin
+from mathutils import Matrix, Vector
+from test_rig_builder import humanoid, truth
+
+Point = tuple[float, float, float]
+
+
+def tube(bm: bmesh.types.BMesh, radius: float, z0: float, z1: float, rings: int, *, caps: bool = True,
+         segments: int = 24) -> list[bmesh.types.BMVert]:
+    """A tube along Z with ``rings`` rings of vertices, closed with n-gons if ``caps``."""
+    verts = [[bm.verts.new((radius * math.cos(2 * math.pi * k / segments),
+                            radius * math.sin(2 * math.pi * k / segments),
+                            z0 + (z1 - z0) * i / (rings - 1))) for k in range(segments)] for i in range(rings)]
+    for i in range(rings - 1):
+        for k in range(segments):
+            bm.faces.new((verts[i][k], verts[i][(k + 1) % segments], verts[i + 1][(k + 1) % segments],
+                          verts[i + 1][k]))
+    if caps:
+        bm.faces.new(list(reversed(verts[0])))
+        bm.faces.new(verts[-1])
+    return [v for ring in verts for v in ring]
+
+
+def mesh_object(name: str, build: "list[tuple[float, float, float, int, bool]]") -> bpy.types.Object:
+    """Tubes (radius, z0, z1, rings, caps) in one mesh."""
+    bm = bmesh.new()
+    for radius, z0, z1, rings, caps in build:
+        tube(bm, radius, z0, z1, rings, caps=caps)
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    return obj
+
+
+def armature(name: str, bones: Sequence[tuple[str, str | None, Point, Point]], *,
+             matrix: Matrix | None = None, parent: bpy.types.Object | None = None) -> bpy.types.Object:
+    """An armature of ``(name, parent, head, tail)`` bones, given in world space."""
+    data = bpy.data.armatures.new(name)
+    obj = bpy.data.objects.new(name, data)
+    bpy.context.collection.objects.link(obj)
+    obj.parent = parent
+    if matrix is not None:
+        obj.matrix_world = matrix
+    bpy.context.view_layer.update()
+    to_local = obj.matrix_world.inverted()
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode='EDIT')
+    for bone, bone_parent, head, tail in bones:
+        edit = data.edit_bones.new(bone)
+        edit.head = to_local @ Vector(head)
+        edit.tail = to_local @ Vector(tail)
+        if bone_parent is not None:
+            edit.parent = data.edit_bones[bone_parent]
+    bpy.ops.object.mode_set(mode='OBJECT')
+    return obj
+
+
+TWO_BONES: list[tuple[str, str | None, Point, Point]] = [
+    ("lower", None, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+    ("upper", "lower", (0.0, 0.0, 1.0), (0.0, 0.0, 2.0)),
+]
+
+
+def weights(obj: bpy.types.Object, names: Sequence[str]) -> np.ndarray:
+    assert isinstance(obj.data, bpy.types.Mesh)
+    result = np.zeros((len(obj.data.vertices), len(names)))
+    column = {g.index: names.index(g.name) for g in obj.vertex_groups if g.name in names}
+    for v in obj.data.vertices:
+        for element in v.groups:
+            if element.group in column:
+                result[v.index, column[element.group]] = element.weight
+    return result
+
+
+def vertex_count(obj: bpy.types.Object) -> int:
+    assert isinstance(obj.data, bpy.types.Mesh)
+    return len(obj.data.vertices)
+
+
+def z_of(obj: bpy.types.Object) -> np.ndarray:
+    """World-space heights of the vertices."""
+    assert isinstance(obj.data, bpy.types.Mesh)
+    return np.array([(obj.matrix_world @ v.co).z for v in obj.data.vertices])
+
+
+def place(obj: bpy.types.Object, matrix: Matrix) -> None:
+    """Give a mesh object ``matrix`` keeping its surface where it is in world space."""
+    assert isinstance(obj.data, bpy.types.Mesh)
+    obj.data.transform(matrix.inverted() @ obj.matrix_world)
+    obj.matrix_world = matrix
+    bpy.context.view_layer.update()
+
+
+def pose_bones(obj: bpy.types.Object) -> "bpy.types.bpy_prop_collection[bpy.types.PoseBone]":
+    assert obj.pose is not None
+    return obj.pose.bones
+
+
+class BindTest(unittest.TestCase):
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_tube_on_two_bones(self) -> None:
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 65, True)])
+        body.modifiers.new("Subdivision", 'SUBSURF')
+        arm = armature("Rig", TWO_BONES)
+        result = skin.bind(body, arm)
+        self.assertEqual(result["bones"], ["lower", "upper"])
+        self.assertEqual(result["twist_bones"], [])
+        self.assertEqual(result["unreached_vertices"], 0)
+        w = weights(body, ["lower", "upper"])
+        z = z_of(body)
+        np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=1e-4)
+        np.testing.assert_allclose(w[z < 0.01, 0], 1.0, atol=0.02)
+        np.testing.assert_allclose(w[z > 1.99, 1], 1.0, atol=0.02)
+        np.testing.assert_allclose(w[np.abs(z - 1.0) < 0.01, 0], 0.5, atol=0.15)
+        self.assertTrue(np.all(np.diff(w[np.argsort(z), 0][::24]) <= 1e-4), "lower's weight falls along the tube")
+        # Armature modifier first, mesh parented to the armature, world placement kept.
+        self.assertIsInstance(body.modifiers[0], bpy.types.ArmatureModifier)
+        self.assertEqual([m.type for m in body.modifiers], ['ARMATURE', 'SUBSURF'])
+        self.assertIs(body.parent, arm)
+        self.assertTrue(body.matrix_world == Matrix.Identity(4))
+        # Binding again replaces the weights and keeps the one modifier.
+        skin.bind(body, arm, falloff=8.0)
+        self.assertEqual([m.type for m in body.modifiers], ['ARMATURE', 'SUBSURF'])
+        np.testing.assert_allclose(weights(body, ["lower", "upper"]).sum(axis=1), 1.0, atol=1e-4)
+        # Fewer influences: the dropped ones are cleared, not left from the last bind.
+        skin.bind(body, arm, max_influences=1)
+        w = weights(body, ["lower", "upper"])
+        np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=1e-4)
+        self.assertTrue(np.all((w > 0.0).sum(axis=1) == 1))
+
+    def test_scaled_turned_parented_objects(self) -> None:
+        plain = mesh_object("Plain", [(0.2, 0.0, 2.0, 33, True)])
+        skin.bind(plain, armature("PlainRig", TWO_BONES))
+        expected = weights(plain, ["lower", "upper"])
+
+        holder = bpy.data.objects.new("Holder", None)
+        bpy.context.collection.objects.link(holder)
+        holder.matrix_world = Matrix.Translation((3.0, -1.0, 0.5)) @ Matrix.Rotation(0.7, 4, 'Z')
+        arm_matrix = Matrix.Translation((0.5, 0.2, -0.3)) @ Matrix.Rotation(0.4, 4, 'X') @ Matrix.Scale(2.0, 4)
+        arm = armature("Rig", TWO_BONES, matrix=arm_matrix, parent=holder)
+        body = mesh_object("Body", [(0.2, 0.0, 2.0, 33, True)])
+        body.parent = holder  # Parented elsewhere before binding.
+        # A quarter turn keeps the voxel grid (aligned with the mesh's axes) on the same cells; other
+        # angles voxelize the tube differently, changing weights by a few hundredths.
+        mesh_matrix = Matrix.Translation((1.0, 0.0, 0.0)) @ Matrix.Rotation(math.pi / 2, 4, 'X') @ Matrix.Scale(0.5, 4)
+        place(body, mesh_matrix)
+
+        skin.bind(body, arm)
+        np.testing.assert_allclose(weights(body, ["lower", "upper"]), expected, atol=0.02)
+        bpy.context.view_layer.update()
+        self.assertIs(body.parent, arm)
+        for a, b in ((body.matrix_world.to_translation(), mesh_matrix.to_translation()),
+                     (body.matrix_world.to_scale(), mesh_matrix.to_scale()),
+                     (body.matrix_world.to_euler(), mesh_matrix.to_euler())):
+            np.testing.assert_allclose(a[:], b[:], atol=1e-5)
+        # In the rest pose the skinned mesh stays where it was.
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        evaluated = body.evaluated_get(depsgraph).to_mesh()
+        assert evaluated is not None and isinstance(body.data, bpy.types.Mesh)
+        rest = np.zeros(len(body.data.vertices) * 3)
+        posed = np.zeros(len(evaluated.vertices) * 3)
+        body.data.vertices.foreach_get("co", rest)
+        evaluated.vertices.foreach_get("co", posed)
+        np.testing.assert_allclose(posed, rest, atol=1e-4)
+
+    def twist_limb(self, *, counter: bool, moved: bool = False) -> tuple[bpy.types.Object, np.ndarray, np.ndarray]:
+        """A limb with two twist bones, the objects moved (quarter turns, so the voxels stay the
+        same) if ``moved``."""
+        body = mesh_object("Arm", [(0.1, 0.0, 1.3, 66, True)])
+        arm_matrix = None
+        if moved:
+            place(body, Matrix.Translation((0.3, -0.2, 0.4)) @ Matrix.Rotation(math.pi / 2, 4, 'Y')
+                  @ Matrix.Scale(1.5, 4))
+            arm_matrix = Matrix.Translation((-1.0, 0.5, 0.0)) @ Matrix.Rotation(math.pi / 2, 4, 'Z') @ Matrix.Scale(0.5, 4)
+        arm = armature("Rig", [
+            ("limb", None, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+            ("twist_01", "limb", (0.0, 0.0, 1.0 / 3.0), (0.0, 0.0, 0.5)),
+            ("twist_02", "limb", (0.0, 0.0, 2.0 / 3.0), (0.0, 0.0, 0.8)),
+            ("end", "limb", (0.0, 0.0, 1.0), (0.0, 0.0, 1.3)),
+        ], matrix=arm_matrix)
+        if counter:
+            for name in ("twist_01", "twist_02"):
+                constraint = pose_bones(arm)[name].constraints.new('COPY_ROTATION')
+                assert isinstance(constraint, bpy.types.CopyRotationConstraint)
+                constraint.target = arm
+                constraint.subtarget = "limb"
+        result = skin.bind(body, arm)
+        self.assertEqual(result["bones"], ["limb", "end"])
+        self.assertEqual(result["twist_bones"], ["twist_01", "twist_02"])
+        return body, weights(body, ["limb", "twist_01", "twist_02", "end"]), z_of(body)
+
+    def test_twist_bones_follow_the_bone_below(self) -> None:
+        for moved in (False, True):
+            with self.subTest(moved=moved):
+                _body, w, z = self.twist_limb(counter=False, moved=moved)
+                np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=1e-4)
+                start = z < 0.005
+                np.testing.assert_allclose(w[start, 0], 1.0, atol=0.02)  # Untwisted at the limb's start.
+                middle = np.abs(z - 0.5) < 0.01
+                self.assertLess(float(w[middle, 0].max()), 0.01)
+                np.testing.assert_allclose(w[middle, 1], w[middle, 2], atol=0.02)
+                late = (z > 0.7) & (z < 0.8)
+                self.assertGreater(float(w[late, 2].min()), 0.9 * float(w[late, :3].sum(axis=1).min()))
+
+    def test_counter_twist_bones_lead_to_the_limb(self) -> None:
+        _body, w, z = self.twist_limb(counter=True)
+        np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=1e-4)
+        start = z < 0.3
+        np.testing.assert_allclose(w[start, 1], 1.0, atol=0.02)  # The limb's twist cancelled.
+        self.assertLess(float(w[start, 0].max()), 0.01)
+        middle = np.abs(z - 0.5) < 0.01
+        np.testing.assert_allclose(w[middle, 1], w[middle, 2], atol=0.02)
+        self.assertGreater(float(w[(z > 0.85) & (z < 0.9), 0].min()), 0.3)
+
+    def test_twist_share_off_binds_twist_bones_by_distance(self) -> None:
+        body = mesh_object("Arm", [(0.1, 0.0, 1.0, 34, True)])
+        arm = armature("Rig", [
+            ("limb", None, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+            ("twist_01", "limb", (0.0, 0.0, 0.5), (0.0, 0.0, 0.7)),
+        ])
+        result = skin.bind(body, arm, twist_share=False)
+        self.assertEqual(result["bones"], ["limb", "twist_01"])
+        self.assertEqual(result["twist_bones"], [])
+
+    def test_separate_shell_falls_back_to_straight_distances(self) -> None:
+        # An open sleeve around the tube, not touching it: no path through the volume.
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 33, True), (0.35, 1.4, 1.8, 9, False)])
+        arm = armature("Rig", TWO_BONES)
+        result = skin.bind(body, arm)
+        self.assertEqual(result["unreached_vertices"], 9 * 24)
+        report = skin.check_weights(body, arm)
+        self.assertEqual(report["zero_weight_verts"], 0)
+        self.assertEqual(report["unnormalized_verts"], 0)
+        w = weights(body, ["lower", "upper"])
+        self.assertGreater(float(w[-9 * 24:, 1].min()), 0.5)  # The sleeve sits on the upper bone.
+
+    def test_humanoid_on_the_ue_rig(self) -> None:
+        body = humanoid()
+        sculpt.remesh(body, 0.015)
+        arm = rig.build_rig(rig.markers_from_mesh(body))
+        result = skin.bind(body, arm, max_influences=4)
+        self.assertEqual(result["unreached_vertices"], 0)
+        self.assertIn("upperarm_twist_01_l", result["twist_bones"])
+        self.assertIn("calf_twist_02_r", result["twist_bones"])
+        self.assertNotIn("ctrl_ik_hand_l", result["bones"])
+        # The root lies on the ground between the feet; the box hands have no thumbs.
+        self.assertEqual(result["outside_bones"][0], "root")
+        self.assertTrue(all(b.startswith(("thumb_", "index_")) for b in result["outside_bones"][1:]))
+        self.assertNotIn("root", body.vertex_groups)
+        report = skin.check_weights(body, arm, max_influences=4)
+        self.assertEqual(report["unnormalized_verts"], 0)
+        self.assertEqual(report["over_influence_verts"], 0)
+        self.assertEqual(report["zero_weight_verts"], 0)
+        self.assertEqual(report["non_deform_groups"], [])
+        # Forearm skin goes to the forearm (or its twist bones), not the chest or thigh.
+        t = truth()
+        assert isinstance(body.data, bpy.types.Mesh)
+        forearm = [v.index for v in body.data.vertices
+                   if (v.co - (t["elbow_l"] + t["wrist_l"]) / 2.0).length < 0.05]
+        self.assertTrue(forearm)
+        names = ["lowerarm_l", "lowerarm_twist_01_l", "lowerarm_twist_02_l"]
+        self.assertGreater(float(weights(body, names)[forearm].sum(axis=1).min()), 0.9)
+
+    def test_bad_input(self) -> None:
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 9, True)])
+        arm = armature("Rig", TWO_BONES)
+        with self.assertRaises(TypeError):
+            skin.bind(arm, arm)
+        with self.assertRaises(TypeError):
+            skin.bind(body, body)
+        with self.assertRaisesRegex(ValueError, "no bones nope"):
+            skin.bind(body, arm, bones=["lower", "nope"])
+        with self.assertRaisesRegex(ValueError, "no bones to bind"):
+            skin.bind(body, arm, bones=[])
+        with self.assertRaisesRegex(ValueError, "resolution"):
+            skin.bind(body, arm, resolution=2)
+        bpy.context.view_layer.objects.active = body
+        bpy.ops.object.mode_set(mode='EDIT')
+        with self.assertRaisesRegex(ValueError, "Edit mode"):
+            skin.bind(body, arm)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        self.assertEqual(len(body.vertex_groups), 0)
+        self.assertEqual(len(body.modifiers), 0)
+
+
+class CheckWeightsTest(unittest.TestCase):
+    body: bpy.types.Object
+    arm: bpy.types.Object
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.body = mesh_object("Tube", [(0.2, 0.0, 2.0, 17, True)])
+        self.arm = armature("Rig", [*TWO_BONES, ("ctrl", None, (1.0, 0.0, 0.0), (1.0, 0.0, 0.5))])
+        data = self.arm.data
+        assert isinstance(data, bpy.types.Armature)
+        data.bones["ctrl"].use_deform = False
+        skin.bind(self.body, self.arm)
+
+    def test_clean_bind(self) -> None:
+        report = skin.check_weights(self.body, self.arm)
+        self.assertEqual(report["unnormalized_verts"], 0)
+        self.assertEqual(report["over_influence_verts"], 0)
+        self.assertEqual(report["zero_weight_verts"], 0)
+        self.assertEqual(report["non_deform_groups"], [])
+        self.assertEqual(report["missing_groups"], [])
+        self.assertLess(report["max_neighbor_jump"], 0.5)
+        self.assertEqual(report["edges_jump_over_0_5"], 0)
+
+    def test_problems_are_found(self) -> None:
+        groups = self.body.vertex_groups
+        groups["lower"].add([0], 0.3, 'REPLACE')
+        groups["upper"].add([0], 0.3, 'REPLACE')
+        groups["lower"].remove([1])
+        groups["upper"].remove([1])
+        extra = [groups.new(name=f"extra_{k}") for k in range(3)]
+        for group in extra:
+            group.add([2], 0.1, 'REPLACE')
+        groups.new(name="ctrl").add([3], 0.5, 'REPLACE')
+        report = skin.check_weights(self.body, self.arm, max_influences=2)
+        self.assertEqual(report["unnormalized_verts"], 1)  # Extra groups are not bones: not counted.
+        self.assertEqual(report["zero_weight_verts"], 1)
+        self.assertEqual(report["non_deform_groups"], ["ctrl"])
+        self.assertEqual(report["over_influence_verts"], 0)
+        groups["upper"].remove(list(range(vertex_count(self.body))))
+        report = skin.check_weights(self.body, self.arm, max_influences=1)
+        self.assertEqual(report["missing_groups"], ["upper"])
+        # Vertex 0 is now unnormalized at 0.3; vertex 1 has no weight; the others had some on "upper".
+        self.assertEqual(report["over_influence_verts"], 0)
+
+    def test_hard_seam(self) -> None:
+        groups = self.body.vertex_groups
+        z = z_of(self.body)
+        for v, height in enumerate(z.tolist()):
+            groups["lower"].add([v], 1.0 if height < 1.0 else 0.0, 'REPLACE')
+            groups["upper"].add([v], 0.0 if height < 1.0 else 1.0, 'REPLACE')
+        report = skin.check_weights(self.body, self.arm)
+        self.assertAlmostEqual(report["max_neighbor_jump"], 1.0)
+        self.assertGreaterEqual(report["edges_jump_over_0_5"], 24)
+        self.assertEqual(report["over_influence_verts"], 0)
+
+    def test_bad_input(self) -> None:
+        with self.assertRaises(TypeError):
+            skin.check_weights(self.arm, self.arm)
+        with self.assertRaises(TypeError):
+            skin.check_weights(self.body, self.body)
+
+
+class CheckDeformationTest(unittest.TestCase):
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_smooth_weights_stretch_less_than_rigid_ones(self) -> None:
+        bend = {"bend": {"upper": (-90.0, 0.0, 0.0)}}
+        smooth = mesh_object("Smooth", [(0.2, 0.0, 2.0, 65, True)])
+        arm = armature("Rig", TWO_BONES)
+        skin.bind(smooth, arm)
+        rigid = mesh_object("Rigid", [(0.2, 0.0, 2.0, 65, True)])
+        skin.bind(rigid, arm)
+        for v, height in enumerate(z_of(rigid).tolist()):
+            rigid.vertex_groups["lower"].add([v], 1.0 if height < 1.0 else 0.0, 'REPLACE')
+            rigid.vertex_groups["upper"].add([v], 0.0 if height < 1.0 else 1.0, 'REPLACE')
+        a = skin.check_deformation(smooth, arm, bend)["poses"]["bend"]
+        b = skin.check_deformation(rigid, arm, bend)["poses"]["bend"]
+        self.assertGreater(b["max_stretch"], 3.0)
+        self.assertLess(a["max_stretch"], 0.5 * b["max_stretch"])
+        self.assertGreater(b["overstretched_edges"], a["overstretched_edges"])
+        # The worst vertices are at the bend.
+        z = z_of(smooth)
+        self.assertTrue(all(abs(z[v] - 1.0) < 0.35 for v in a["worst_verts"]))
+
+    def test_state_is_restored(self) -> None:
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 33, True)])
+        arm = armature("Rig", TWO_BONES)
+        skin.bind(body, arm)
+        body.modifiers.new("Subdivision", 'SUBSURF')
+        bones = pose_bones(arm)
+        bones["lower"].rotation_mode = 'XYZ'
+        bones["lower"].rotation_euler = (0.1, 0.2, 0.3)
+        bones["upper"].location = (0.0, 0.05, 0.0)
+        bones["upper"].rotation_mode = 'AXIS_ANGLE'
+        bones["upper"].rotation_axis_angle.foreach_set([0.5, 0.0, 1.0, 0.0])
+        limit = bones["upper"].constraints.new('LIMIT_ROTATION')
+        damped = bones["lower"].constraints.new('DAMPED_TRACK')
+        damped.mute = True
+        data = arm.data
+        assert isinstance(data, bpy.types.Armature)
+        data.pose_position = 'REST'
+        before = {pb.name: pb.matrix_basis.copy() for pb in bones}
+
+        # The last pose mutes the Limit Rotation constraint (on its posed bone).
+        report = skin.check_deformation(body, arm, {"turn": {"lower": (0.0, 30.0, 0.0)},
+                                                   "bend": {"upper": (45.0, 0.0, 0.0)}})
+        self.assertEqual(list(report["poses"]), ["turn", "bend"])
+        for pb in bones:
+            self.assertTrue(pb.matrix_basis == before[pb.name], pb.name)
+        self.assertEqual(bones["lower"].rotation_mode, 'XYZ')
+        axis_angle = [0.0] * 4
+        bones["upper"].rotation_axis_angle.foreach_get(axis_angle)
+        self.assertEqual(axis_angle, [0.5, 0.0, 1.0, 0.0])
+        self.assertFalse(limit.mute)
+        self.assertTrue(damped.mute)
+        self.assertEqual(data.pose_position, 'REST')
+        self.assertTrue(all(m.show_viewport for m in body.modifiers))
+
+    def test_error_attribute_and_pose_results(self) -> None:
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 33, True)])
+        bm = bmesh.new()
+        bm.from_mesh(body.data)  # pyright: ignore[reportArgumentType]
+        bmesh.ops.translate(bm, verts=tube(bm, 0.15, 0.2, 0.6, 5), vec=(0.1, 0.0, 0.0))  # Crossing the tube.
+        bm.to_mesh(body.data)  # pyright: ignore[reportArgumentType]
+        bm.free()
+        arm = armature("Rig", TWO_BONES)
+        skin.bind(body, arm)
+        poses = {"still": {"lower": (0.0, 0.0, 0.0)}, "bend": {"upper": (60.0, 0.0, 0.0)}}
+        report = skin.check_deformation(body, arm, poses)
+        self.assertEqual(list(report["poses"]), ["still", "bend"])
+        still = report["poses"]["still"]
+        self.assertAlmostEqual(still["max_stretch"], 1.0, places=5)
+        self.assertAlmostEqual(still["min_stretch"], 1.0, places=5)
+        self.assertGreater(still["self_intersection_pairs"], 0)
+        self.assertEqual(still["new_intersections"], 0)
+        self.assertEqual(report["worst_pose"], "bend")
+        assert isinstance(body.data, bpy.types.Mesh)
+        attribute = body.data.attributes[skin.ERROR_ATTRIBUTE]
+        assert isinstance(attribute, bpy.types.FloatAttribute)
+        self.assertEqual((attribute.domain, attribute.data_type), ('POINT', 'FLOAT'))
+        values = np.zeros(len(body.data.vertices), dtype=np.float32)
+        attribute.data.foreach_get("value", values)
+        self.assertAlmostEqual(float(values.max()), report["max_error"], places=5)
+        self.assertGreaterEqual(int((values >= values.max() - 1e-6).sum()), 2)  # Both ends of the worst edge.
+        self.assertGreater(report["max_error"], 0.0)
+
+    def test_rom_on_the_humanoid(self) -> None:
+        body = humanoid()
+        sculpt.remesh(body, 0.015)
+        arm = rig.build_rig(rig.markers_from_mesh(body))
+        skin.bind(body, arm)
+        report = skin.check_deformation(body, arm)
+        self.assertEqual(list(report["poses"]), list(skin.ROM_HUMANOID))
+        assert isinstance(body.data, bpy.types.Mesh)
+        co = [v.co.copy() for v in body.data.vertices]
+        t = truth()
+        # Each pose bends the body where it should.
+        near = {"elbow_bend_140": ("elbow_l", "elbow_r"), "knee_bend_140": ("knee_l", "knee_r"),
+                "wrist_bend_70": ("wrist_l", "wrist_r")}
+        for pose_name, joints in near.items():
+            worst = report["poses"][pose_name]["worst_verts"]
+            distance = [min((co[v] - t[j]).length for j in joints) for v in worst]
+            self.assertLess(max(distance), 0.15, pose_name)
+        for pose_name, result in report["poses"].items():
+            self.assertGreater(result["max_stretch"], 1.0 + 1e-4, pose_name)
+
+    def test_bad_input(self) -> None:
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 9, True)])
+        arm = armature("Rig", TWO_BONES)
+        with self.assertRaisesRegex(ValueError, "no Armature modifier"):
+            skin.check_deformation(body, arm, {"a": {"lower": (1.0, 0.0, 0.0)}})
+        skin.bind(body, arm)
+        with self.assertRaisesRegex(ValueError, "pose 'a'.*no bones nope"):
+            skin.check_deformation(body, arm, {"a": {"nope": (1.0, 0.0, 0.0)}})
+        with self.assertRaisesRegex(ValueError, "stretch_limit"):
+            skin.check_deformation(body, arm, {}, stretch_limit=0.9)
+        with self.assertRaisesRegex(ValueError, "compress_limit"):
+            skin.check_deformation(body, arm, {}, compress_limit=1.0)
+        with self.assertRaises(TypeError):
+            skin.check_deformation(arm, arm, {})
+        assert isinstance(body.data, bpy.types.Mesh)
+        self.assertNotIn(skin.ERROR_ATTRIBUTE, body.data.attributes)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -19,7 +19,7 @@
     "tools/agent/mcp_server",
     "tools/agent/mcp_smoke.py"
   ],
-  "extraPaths": ["tools/agent/typing", "scripts/addons_core"],
+  "extraPaths": ["tools/agent/typing", "scripts/addons_core", "tests/python/agent"],
   "stubPath": "tools/agent/stubs",
   "pythonVersion": "3.13",
 
