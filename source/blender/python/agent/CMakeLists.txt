@@ -13,6 +13,7 @@ set(INC_SYS
 )
 
 set(SRC
+  agent_checkpoint.cc
   agent_mesh_health.cc
   agent_py_module.cc
   agent_py_util.cc

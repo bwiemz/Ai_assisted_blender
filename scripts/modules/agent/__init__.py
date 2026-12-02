@@ -41,6 +41,7 @@ from _agent import __version__ as core_version
 if TYPE_CHECKING:
     # Submodules load lazily through ``__getattr__`` below; this tells type checkers they exist.
     # Add each submodule here when it is created.
+    from . import checkpoint as checkpoint
     from . import health as health
     from . import schema as schema
     from . import snapshot as snapshot

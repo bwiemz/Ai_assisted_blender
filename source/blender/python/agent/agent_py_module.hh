@@ -20,6 +20,7 @@ namespace blender::agent {
  * here and list it in `feature_tables()` in agent_py_module.cc. */
 extern PyMethodDef mesh_health_methods[];
 extern PyMethodDef raster_view_methods[];
+extern PyMethodDef checkpoint_methods[];
 
 }  // namespace blender::agent
 
