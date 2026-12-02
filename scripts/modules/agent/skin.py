@@ -25,6 +25,7 @@ from ._posing import evaluated_positions, posing
 
 __all__ = (
     "ROM_HUMANOID",
+    "attach",
     "bind",
     "check_deformation",
     "check_weights",
@@ -219,19 +220,7 @@ def bind(
         for v in np.flatnonzero(column > 0.0).tolist():
             group.add([v], float(column[v]), 'REPLACE')
 
-    modifier = next((m for m in mesh_obj.modifiers
-                     if isinstance(m, bpy.types.ArmatureModifier) and m.object == armature_obj), None)
-    if modifier is None:
-        modifier = mesh_obj.modifiers.new("Armature", 'ARMATURE')
-        assert isinstance(modifier, bpy.types.ArmatureModifier)
-        modifier.object = armature_obj
-        mesh_obj.modifiers.move(len(mesh_obj.modifiers) - 1, 0)
-    if mesh_obj.parent != armature_obj:
-        world = mesh_obj.matrix_world.copy()
-        mesh_obj.parent = armature_obj
-        mesh_obj.parent_type = 'OBJECT'
-        mesh_obj.matrix_parent_inverse = armature_obj.matrix_world.inverted()
-        mesh_obj.matrix_world = world
+    attach(mesh_obj, armature_obj)
     return {
         "bones": names,
         "twist_bones": [t for twists in layout.values() for _f, t in twists],
@@ -240,6 +229,34 @@ def bind(
         "unreached_vertices": int(unreached),
         "max_influences": max_influences,
     }
+
+
+def attach(mesh_obj: bpy.types.Object, armature_obj: bpy.types.Object) -> bpy.types.ArmatureModifier:
+    """
+    Make ``armature_obj`` deform ``mesh_obj``: an Armature modifier first in the stack (unless
+    one already uses the armature, which stays where it is), and the mesh parented to the
+    armature keeping its world transform.
+
+    :return: The Armature modifier.
+    :raises TypeError: If the objects are not a mesh and an armature.
+    """
+    _mesh(mesh_obj)
+    _armature(armature_obj)
+    modifier = next((m for m in mesh_obj.modifiers
+                     if isinstance(m, bpy.types.ArmatureModifier) and m.object == armature_obj), None)
+    if modifier is None:
+        added = mesh_obj.modifiers.new("Armature", 'ARMATURE')
+        assert isinstance(added, bpy.types.ArmatureModifier)
+        modifier = added
+        modifier.object = armature_obj
+        mesh_obj.modifiers.move(len(mesh_obj.modifiers) - 1, 0)
+    if mesh_obj.parent != armature_obj:
+        world = mesh_obj.matrix_world.copy()
+        mesh_obj.parent = armature_obj
+        mesh_obj.parent_type = 'OBJECT'
+        mesh_obj.matrix_parent_inverse = armature_obj.matrix_world.inverted()
+        mesh_obj.matrix_world = world
+    return modifier
 
 
 # ---------------------------------------------------------------------------------------------

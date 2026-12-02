@@ -3,13 +3,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """
-Rigging: body markers and a UE5-mannequin rig builder, secondary bone chains, ARKit-52 face
-shapes for template heads, and RBF pose-space correctives (more to come: spring bones).
+Rigging: body markers and a UE5-mannequin rig builder, secondary bone chains (from curves or
+hair cards) with spring bones and collision capsules, ARKit-52 face shapes for template heads,
+and RBF pose-space correctives.
 """
 
 from __future__ import annotations
 
-from . import builder, face_shapes, markers, rbf
+from . import builder, face_shapes, markers, rbf, secondary, springbone
 from .builder import (
     HUMANOID_UE,
     BoneSpec,
@@ -21,21 +22,42 @@ from .builder import (
 )
 from .face_shapes import ARKIT_52, add_arkit_shapes
 from .markers import MARKERS, markers_from_mesh
+from .secondary import chains_from_curves, chains_from_strips
+from .springbone import (
+    Capsule,
+    SpringSettings,
+    export_springbones,
+    fit_capsules,
+    set_colliders,
+    set_spring,
+    simulate_springs,
+)
 
 __all__ = (
     "ARKIT_52",
     "HUMANOID_UE",
     "MARKERS",
     "BoneSpec",
+    "Capsule",
     "LimbSpec",
     "RigSpec",
+    "SpringSettings",
     "TwistSpec",
     "add_arkit_shapes",
     "add_chain",
     "build_rig",
     "builder",
+    "chains_from_curves",
+    "chains_from_strips",
+    "export_springbones",
     "face_shapes",
+    "fit_capsules",
     "markers",
     "markers_from_mesh",
     "rbf",
+    "secondary",
+    "set_colliders",
+    "set_spring",
+    "simulate_springs",
+    "springbone",
 )
