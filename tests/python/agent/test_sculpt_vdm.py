@@ -10,7 +10,7 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
-from typing import override
+from typing import Any, override
 
 import bpy
 import numpy as np
@@ -87,6 +87,26 @@ def expected_world(rest_world: np.ndarray, centre: np.ndarray, t: np.ndarray, b:
     inside = (np.abs(x) <= 1.0) & (np.abs(y) <= 1.0) & (np.abs(d @ n) <= RADIUS)
     rgb = analytic(x, y) * inside[:, None]
     return RADIUS * (rgb[:, :1] * t + rgb[:, 1:2] * b + rgb[:, 2:] * n)
+
+
+def size_of(image: bpy.types.Image) -> tuple[int, int]:
+    size = np.zeros(2, dtype=np.int32)
+    image.size.foreach_get(size)
+    return int(size[0]), int(size[1])
+
+
+def _exr_spec(path: Path) -> tuple[str, str] | None:
+    """The EXR's pixel type and compression, when OpenImageIO's module is there to read them."""
+    try:
+        import OpenImageIO as oiio  # pyright: ignore[reportMissingImports]  # bundled with Blender, not in the typing venv
+    except ImportError:
+        return None
+    reader: Any = oiio.ImageInput.open(str(path))
+    try:
+        spec = reader.spec()
+        return str(spec.format), str(spec.get_string_attribute("compression"))
+    finally:
+        reader.close()
 
 
 class SculptVDMTest(unittest.TestCase):
@@ -269,6 +289,88 @@ class SculptVDMTest(unittest.TestCase):
         self.assertGreater(float(np.abs(key_positions(coarse, "Detail") - key_positions(coarse, "Basis")).max()),
                            0.1 * RADIUS)
 
+
+    def test_bake_round_trip(self) -> None:
+        sculpted = sculpt.vdm_grid("Bump", resolution=64)
+        mesh = sculpted.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertEqual(len(mesh.vertices), 65 * 65)
+        rest = positions(sculpted)
+        self.assertLess(float(np.abs(rest[:, :2]).max()), 1.0)  # texel centres of the [-1, 1] square
+        self.assertTrue(np.all(rest[:, 2] == 0.0))
+        uv = np.zeros(len(mesh.loops) * 2)
+        mesh.uv_layers["UVMap"].data.foreach_get("uv", uv)
+        self.assertTrue(np.all((uv > 0.0) & (uv < 1.0)))
+        mesh.vertices.foreach_set("co", (rest + analytic(rest[:, 0], rest[:, 1])).ravel())  # an overhanging bump
+        mesh.update()
+        image = sculpt.bake_vdm(sculpted)
+        settings = image.colorspace_settings
+        assert settings is not None
+        self.assertEqual((size_of(image), settings.name), ((65, 65), 'Non-Color'))
+        fresh = sculpt.vdm_grid("Fresh", resolution=64)
+        _ = sculpt.vdm_stamp(fresh, image, (0.0, 0.0, 0.0), 1.0, densify=False)  # default frame on a floor
+        np.testing.assert_allclose(positions(fresh), positions(sculpted), atol=1e-3)
+
+        small = sculpt.bake_vdm(sculpted, resolution=32)  # resampled
+        self.assertEqual(size_of(small), (32, 32))
+        coarse = sculpt.vdm_grid("Coarse", resolution=64)
+        _ = sculpt.vdm_stamp(coarse, small, (0.0, 0.0, 0.0), 1.0, densify=False)
+        np.testing.assert_allclose(positions(coarse), positions(sculpted), atol=0.01)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bump.exr"
+            saved = sculpt.bake_vdm(sculpted, path=str(path))
+            spec = _exr_spec(path)
+            if spec is not None:
+                self.assertEqual(spec, ("float", "zip"))
+            on_disk = grid("OnDisk", n=65, half=1.0 - 1.0 / 65)
+            _ = sculpt.vdm_stamp(on_disk, str(path), (0.0, 0.0, 0.0), 1.0, densify=False)
+            np.testing.assert_allclose(positions(on_disk), positions(sculpted), atol=1e-3)
+            self.assertEqual(bpy.path.abspath(saved.filepath), str(path))
+
+    def test_bake_refuses_changed_grid(self) -> None:
+        cut = sculpt.vdm_grid("Cut", resolution=8)
+        _ = sculpt.densify(cut, (0.0, 0.0, 0.0), 0.3, 0.05)
+        with self.assertRaisesRegex(ValueError, "re-make the grid"):
+            _ = sculpt.bake_vdm(cut)
+        bare = sculpt.vdm_grid("Bare", resolution=8)
+        bare_mesh = bare.data
+        assert isinstance(bare_mesh, bpy.types.Mesh)
+        bare_mesh.attributes.remove(bare_mesh.attributes["agent_vdm_rest"])
+        with self.assertRaisesRegex(ValueError, "re-make the grid"):
+            _ = sculpt.bake_vdm(bare)
+        with self.assertRaisesRegex(ValueError, "re-make the grid"):
+            _ = sculpt.bake_vdm(grid("Plain", n=9))
+        with self.assertRaises(ValueError):
+            _ = sculpt.bake_vdm(sculpt.vdm_grid("Ok", resolution=8), resolution=1)
+        self.assertFalse([i.name for i in bpy.data.images])
+
+    def test_vdm_brush_settings(self) -> None:
+        sculpted = sculpt.vdm_grid("Bump", resolution=16)
+        image = sculpt.bake_vdm(sculpted)
+        brush = sculpt.vdm_brush(image, "Bump", radius=0.25)
+        self.assertEqual(brush.sculpt_brush_type, 'DRAW')
+        self.assertTrue(brush.use_color_as_displacement)
+        slot = brush.texture_slot
+        assert slot is not None
+        texture = slot.texture
+        assert isinstance(texture, bpy.types.ImageTexture)
+        self.assertEqual(texture.image, image)
+        self.assertEqual(brush.curve_distance_falloff_preset, 'CONSTANT')  # as vdm_stamp: no falloff
+        self.assertEqual((brush.use_locked_size, round(brush.unprojected_size, 6)), ('SCENE', 0.5))
+        self.assertIsNotNone(brush.asset_data)  # in the sculpt brush shelf
+        self.assertEqual(bpy.context.view_layer.objects.active, None)  # nothing left active
+        self.assertEqual(len(bpy.data.objects), 1)
+        # Map modes other than View Plane only read back in sculpt mode, as a user sees them.
+        bpy.context.view_layer.objects.active = sculpted
+        with bpy.context.temp_override(object=sculpted, active_object=sculpted):
+            _ = bpy.ops.object.mode_set(mode='SCULPT')
+        self.assertEqual(slot.map_mode, 'AREA_PLANE')
+        again = sculpt.vdm_brush(image, "Again")  # set from sculpt mode too
+        again_slot = again.texture_slot
+        assert again_slot is not None
+        self.assertEqual(again_slot.map_mode, 'AREA_PLANE')
+        self.assertEqual(sculpted.mode, 'SCULPT')
 
 if __name__ == "__main__":
     unittest.main()

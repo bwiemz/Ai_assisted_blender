@@ -15,7 +15,8 @@ from __future__ import annotations
 import itertools
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from typing import Any, Literal, cast
 
 import _agent
@@ -28,11 +29,14 @@ from mathutils import Matrix, Vector
 __all__ = (
     "BRUSHES",
     "FALLOFFS",
+    "bake_vdm",
     "curve_points",
     "densify",
     "layer",
     "remesh",
     "stroke",
+    "vdm_brush",
+    "vdm_grid",
     "vdm_stamp",
 )
 
@@ -448,7 +452,8 @@ def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], rad
     :param strength: Scales the displacement (negative pushes the other way).
     :param normal: The brush normal (default: the surface's, area-weighted within 0.5 * radius).
     :param up: The direction "up" in the image points, projected onto the brush plane (default:
-        world +Z; world +X where +Z is along the normal).
+        world +Z). Where it lies along the normal, the tangent ("right") is world +X instead, so
+        on a floor the image's right is +X and its up +Y.
     :param angle: Degrees to turn the stamp about the normal.
     :param densify: First split the edges in the square's reach to ``2 * radius / min(128, image
         side)``, so the mesh can hold the map (see ``densify``).
@@ -496,16 +501,20 @@ def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], rad
         n = given_normal
     n = n / np.linalg.norm(n)
     b = up_vector - (up_vector @ n) * n
-    if float(np.linalg.norm(b)) < 1e-6:
-        fallback = np.array([1.0, 0.0, 0.0])
-        b = fallback - (fallback @ n) * n
-    b /= np.linalg.norm(b)
-    t = np.cross(b, n)
+    if float(np.linalg.norm(b)) >= 1e-6:
+        b /= np.linalg.norm(b)
+        t = np.cross(b, n)
+    else:  # up along the normal: the tangent falls back to world +X (on a floor: +X right, +Y up)
+        t = np.array([1.0, 0.0, 0.0]) - n[0] * n
+        t /= np.linalg.norm(t)
+        b = np.cross(n, t)
     turn = math.radians(angle)
     t, b = math.cos(turn) * t + math.sin(turn) * b, -math.sin(turn) * t + math.cos(turn) * b
 
     d = world - centre
-    x, y, h = d @ t / radius, d @ b / radius, d @ n
+    x: Array = np.asarray(d @ t, dtype=np.float64) / radius
+    y: Array = np.asarray(d @ b, dtype=np.float64) / radius
+    h: Array = np.asarray(d @ n, dtype=np.float64)
     inside = (np.abs(x) <= 1.0) & (np.abs(y) <= 1.0) & (np.abs(h) <= radius)
     rgb = _bilinear(pixels, x[inside], y[inside])
     moves = strength * radius * (rgb[:, :1] * t + rgb[:, 1:2] * b + rgb[:, 2:] * n)
@@ -536,6 +545,214 @@ def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], rad
     elif key is not None and key != cast(bpy.types.Key, mesh.shape_keys).reference_key and (key.mute or key.value == 0.0):
         result["warning"] = f"shape key {target!r} is muted or at value 0: the change is stored but not visible"
     return result
+
+
+# --- baking VDMs ----------------------------------------------------------------------------------
+
+_VDM_REST = "agent_vdm_rest"
+_VDM_MAX_SIDE = 4096
+
+
+def _remake(grid: bpy.types.Object, why: str) -> ValueError:
+    return ValueError(f"{grid.name!r} is not an untouched vdm_grid ({why}): re-make the grid with "
+                      "agent.sculpt.vdm_grid and sculpt that")
+
+
+def _texel_centres(side: int) -> Array:
+    """The centres of ``side`` texels across the brush square [-1, 1]."""
+    return np.linspace(-1.0 + 1.0 / side, 1.0 - 1.0 / side, side)
+
+
+def vdm_grid(name: str, resolution: int = 128) -> bpy.types.Object:
+    """
+    A grid to sculpt a VDM on: the brush square [-1, 1]^2 in XY (normal +Z, radius 1), with
+    ``resolution`` quads a side and UVs 0..1, linked to the scene. Its vertices sit on the texel
+    centres of a ``resolution + 1`` texel square, so vertex (i, j) is texel (i, j) and
+    ``bake_vdm`` is exact. Its rest positions are kept in the point attribute ``agent_vdm_rest``.
+    Sculpt it with ``stroke`` or ``vdm_stamp`` (or in sculpt mode), without changing its topology.
+    """
+    if not isinstance(cast(object, name), str) or not name:
+        raise ValueError(f"name must be a name, not {name!r}")
+    side = _whole_number("resolution", resolution, 1, _VDM_MAX_SIDE - 1) + 1
+    t = _texel_centres(side)
+    x, y = np.meshgrid(t, t)  # vertex j * side + i is texel (i, j): row j, column i
+    points = np.stack([x.ravel(), y.ravel(), np.zeros(side * side)], axis=1)
+    j, i = np.meshgrid(np.arange(side - 1), np.arange(side - 1), indexing="ij")
+    first = (j * side + i).ravel()
+    faces = np.stack([first, first + 1, first + side + 1, first + side], axis=1)
+    mesh = bpy.data.meshes.new(name)
+    mesh.vertices.add(len(points))
+    mesh.vertices.foreach_set("co", points.ravel())
+    mesh.loops.add(faces.size)
+    mesh.loops.foreach_set("vertex_index", faces.ravel())
+    mesh.polygons.add(len(faces))
+    mesh.polygons.foreach_set("loop_start", np.arange(0, faces.size, 4))
+    mesh.update(calc_edges=True)
+    uv = mesh.uv_layers.new(name="UVMap")
+    assert uv is not None
+    uv.data.foreach_set("uv", (points[faces.ravel(), :2] * 0.5 + 0.5).ravel())
+    rest = mesh.attributes.new(_VDM_REST, 'FLOAT_VECTOR', 'POINT')
+    assert isinstance(rest, bpy.types.FloatVectorAttribute)
+    rest.data.foreach_set("vector", points.ravel())
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def _whole_number(what: str, value: object, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ValueError(f"{what} must be a whole number from {low} to {high}, not {value!r}")
+    return value
+
+
+def bake_vdm(grid: bpy.types.Object, *, resolution: int | None = None, path: str | None = None) -> bpy.types.Image:
+    """
+    Bake a sculpted ``vdm_grid`` into a VDM: a float RGB image (Non-Color) of each vertex's
+    displacement from its rest position, in units of the radius, in ``vdm_stamp``'s convention
+    (R along +X, G along +Y, B along +Z of the grid). The grid as evaluated counts (shape keys
+    mixed in).
+
+    :param resolution: Texels a side (default: the grid's vertices a side, exact); another value
+        resamples bilinearly.
+    :param path: Also save it there as an OpenEXR (32-bit float, ZIP); the image then reads from
+        that file. Without it the image is packed into the .blend file.
+    :raises ValueError: "re-make the grid" when the grid's topology or rest attribute changed.
+    """
+    if not isinstance(cast(object, grid), bpy.types.Object) or grid.type != 'MESH':
+        raise TypeError(f"grid must be a mesh object made by vdm_grid, not {grid!r}")
+    mesh = _mesh_of(grid)
+    side = math.isqrt(len(mesh.vertices))
+    rest_attribute = next((a for a in mesh.attributes if a.name == _VDM_REST), None)
+    if not isinstance(rest_attribute, bpy.types.FloatVectorAttribute) or rest_attribute.domain != 'POINT':
+        raise _remake(grid, f"it has no {_VDM_REST} point attribute")
+    if side < 2 or side * side != len(mesh.vertices):
+        raise _remake(grid, f"{len(mesh.vertices)} vertices is not a square grid")
+    rest = np.zeros(len(mesh.vertices) * 3)
+    rest_attribute.data.foreach_get("vector", rest)
+    rest = rest.reshape(-1, 3)
+    t = _texel_centres(side)
+    x, y = np.meshgrid(t, t)
+    if not np.allclose(rest, np.stack([x.ravel(), y.ravel(), np.zeros(side * side)], axis=1), atol=1e-6):
+        raise _remake(grid, "its vertices are not in grid order")
+    if resolution is not None:
+        resolution = _whole_number("resolution", resolution, 2, _VDM_MAX_SIDE)
+    if path is not None and (not isinstance(cast(object, path), str) or not path):
+        raise ValueError(f"path must be a file path, not {path!r}")
+    evaluated = grid.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+    assert isinstance(evaluated, bpy.types.Mesh)
+    if len(evaluated.vertices) != len(mesh.vertices):
+        raise _remake(grid, "its modifiers change its vertex count")
+    texels = (_co(evaluated.vertices, len(evaluated.vertices)) - rest).reshape(side, side, 3).astype(np.float32)
+    if resolution is not None and resolution != side:
+        u = _texel_centres(resolution)  # texel (i, j) of the result is row j, column i
+        texels = _bilinear(texels, np.tile(u, resolution), np.repeat(u, resolution))
+        texels = texels.reshape(resolution, resolution, 3).astype(np.float32)
+    height, width = texels.shape[:2]
+    rgba = np.ones((height, width, 4), dtype=np.float32)
+    rgba[..., :3] = texels
+    image = bpy.data.images.new(f"{grid.name}.vdm", width, height, alpha=False, float_buffer=True)
+    try:
+        settings = image.colorspace_settings
+        assert settings is not None
+        settings.name = 'Non-Color'  # pyright: ignore[reportAttributeAccessIssue]  # set before writing: data, stored as is
+        image.pixels.foreach_set(rgba.ravel())  # pyright: ignore[reportArgumentType] (takes any buffer)
+        image.file_format = 'OPEN_EXR'
+        if path is None:
+            image.pack()
+        else:
+            target = bpy.path.abspath(path)
+            scene = bpy.data.scenes.new("AgentVDM.save")
+            try:
+                output = scene.render.image_settings
+                output.file_format = 'OPEN_EXR'
+                output.color_mode = 'RGB'
+                output.color_depth = '32'
+                output.exr_codec = 'ZIP'
+                image.save_render(target, scene=scene)  # Image.save cannot pick the codec
+            finally:
+                bpy.data.scenes.remove(scene)
+            image.filepath_raw = target
+            image.source = 'FILE'
+    except Exception:
+        bpy.data.images.remove(image)
+        raise
+    return image
+
+
+@contextmanager
+def _sculpt_mode() -> Generator[None]:
+    """
+    Sculpt mode as the context sees it: a brush texture slot takes Area Plane mapping only then.
+    Already in sculpt mode, nothing changes; otherwise a throwaway object is active in sculpt
+    mode for the duration, and the previous active object comes back.
+    """
+    view_layer = bpy.context.view_layer
+    previous = view_layer.objects.active
+    if previous is not None and previous.mode == 'SCULPT':
+        yield
+        return
+    if previous is not None and previous.mode != 'OBJECT':
+        raise ValueError(f"{previous.name!r} is in {previous.mode.replace('_', ' ').title()} mode: leave it (or "
+                         "enter Sculpt mode) first")
+    mesh = bpy.data.meshes.new("AgentVDM.mode")
+    mesh.from_pydata([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)], [], [(0, 1, 2)])
+    obj = bpy.data.objects.new("AgentVDM.mode", mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    view_layer.objects.active = obj
+    try:
+        with bpy.context.temp_override(object=obj, active_object=obj):
+            _ = bpy.ops.object.mode_set(mode='SCULPT')
+        yield
+    finally:
+        if obj.mode != 'OBJECT':
+            with bpy.context.temp_override(object=obj, active_object=obj):
+                _ = bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.data.objects.remove(obj)
+        bpy.data.meshes.remove(mesh)
+        view_layer.objects.active = previous
+
+
+def vdm_brush(image: bpy.types.Image, name: str, *, radius: float | None = None) -> bpy.types.Brush:
+    """
+    A sculpt brush that stamps ``image`` (a VDM, as ``bake_vdm`` makes) in Blender's sculpt mode
+    the way ``vdm_stamp`` does: Draw, the image as its texture mapped to the Area Plane, colour as
+    displacement, constant falloff, strength 1, and an Anchored stroke (drag to place and size it,
+    like ZBrush's DragRect). It is marked as an asset, so it shows in the sculpt brush shelf
+    (Current File).
+
+    :param radius: Lock the brush size to this radius in scene units (for Space and Dots strokes;
+        an Anchored stroke sizes by the drag).
+    """
+    if not isinstance(cast(object, image), bpy.types.Image):
+        raise TypeError(f"image must be an Image, not {image!r}")
+    if not isinstance(cast(object, name), str) or not name:
+        raise ValueError(f"name must be a name, not {name!r}")
+    size = None if radius is None else 2.0 * _number("radius", radius, positive=True)
+    brush = bpy.data.brushes.new(name, mode='SCULPT')
+    texture = None
+    try:
+        brush.sculpt_brush_type = 'DRAW'
+        texture = cast(bpy.types.ImageTexture, bpy.data.textures.new(name, type='IMAGE'))
+        texture.image = image
+        brush.texture = texture
+        brush.use_color_as_displacement = True
+        brush.curve_distance_falloff_preset = 'CONSTANT'
+        brush.strength = 1.0
+        brush.stroke_method = 'ANCHORED'
+        if size is not None:
+            brush.use_locked_size = 'SCENE'
+            brush.unprojected_size = size
+        slot = brush.texture_slot
+        assert slot is not None
+        with _sculpt_mode():
+            slot.map_mode = 'AREA_PLANE'
+        brush.asset_mark()
+    except Exception:
+        bpy.data.brushes.remove(brush)
+        if texture is not None:
+            bpy.data.textures.remove(texture)
+        raise
+    return brush
 
 
 def _walk(neighbors: list[list[int]], start: int) -> list[int]:
