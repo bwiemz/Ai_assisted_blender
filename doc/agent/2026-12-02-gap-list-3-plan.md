@@ -2,12 +2,12 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Close the four commercial-tool gaps Brandon chose on 2026-12-02 (the "top group" of the comparison half of his first paste) in BlenderAgent. Each gap gets a headless, measurable toolkit that an agent can drive over MCP.
+**Goal:** Close five gaps in BlenderAgent: the four commercial-tool gaps Brandon chose on 2026-12-02 (the "top group" of the comparison half of his first paste), plus sculpting at 50–100M polygons, which he added the same day. Each gap gets a headless, measurable toolkit that an agent can drive over MCP. The 50–100M sculpting also covers his own sculpting in sculpt mode.
 
 **Architecture:** The same three layers as the earlier plans ([2026-12-01-blender-agent-plan.md](2026-12-01-blender-agent-plan.md), [2026-12-02-gap-list-2-plan.md](2026-12-02-gap-list-2-plan.md)).
 - Four new Python modules go in `agent`, listed in `agent.SUBMODULES`: `anim_layers`, `modstack`, `hardsurface` and `insert`. The VDM tools join `agent.sculpt`.
-- No new C++ is planned: every kernel here is numpy-sized or uses 5.3's own evaluators (NLA, Geometry Nodes, the Bevel and Weighted Normal modifiers, Boolean).
-- If one becomes too slow on a 1 M-vertex mesh, it moves into `_agent` like the earlier kernels.
+- G11–G14 need no new C++: every kernel there is numpy-sized or uses 5.3's own evaluators (NLA, Geometry Nodes, the Bevel and Weighted Normal modifiers, Boolean). If one becomes too slow on a 1 M-vertex mesh, it moves into `_agent` like the earlier kernels.
+- G15 is C++: a persistent sculpt index in `_agent`, and changes in Blender's sculpt and draw code where measurements show the time goes.
 - Where 5.3 has the feature, the module builds on it and its docstring says so.
 
 **Tech Stack:**
@@ -19,11 +19,16 @@
 2. **Non-destructive stack (3ds Max):** "Non-destructive parametric stack: Stackable Edit Poly modifiers and instanced modifier references let artists alter topology mid-stack without destroying downstream bevels or UVs."
 3. **Chamfer and weighted normals (3ds Max):** "superior chamfer/weighted-normal modifiers" (from the CAD and architectural row; only this part was chosen).
 4. **VDM and insert-mesh brushes (ZBrush):** "deep IMM/VDM brush ecosystems" (from the sculpt layers and HD Geometry row; only this part was chosen).
+5. **Sculpting at 50–100M polygons (ZBrush):** "Extreme polycount engine: Handles 50 to 100+ million polygons smoothly via its CPU-based architecture, whereas Blender slows sharply at high Multires/Dyntopo counts." Brandon's answers on 2026-12-02:
+   - both paths: the agent's headless strokes over MCP, and his own sculpting in sculpt mode;
+   - a single dense mesh, not Multires levels;
+   - benchmark windows on his desktop are fine at any time.
 
 Out of scope (not chosen):
 - HD Geometry, Sculptris Pro, ZModeler;
 - muscle and tissue solvers, GPU rig evaluation, NURBS, USD shot assembly;
-- CAD parametric splines, architectural scatter.
+- CAD parametric splines, architectural scatter;
+- Multires subdivision levels at 50–100M (Brandon chose a single dense mesh).
 
 ## Global Constraints
 
@@ -63,6 +68,9 @@ Out of scope (not chosen):
    - `sculpt.vdm_stamp` writes into `layer_key` the way `stroke` does.
 
    Tests: Task 54 `test_collapse_refuses_shape_keys`, Task 58 `test_join_keeps_shape_keys`, Task 56 `test_stamp_into_layer`.
+6. **Small meshes after the dense work.** Below `sculpt.DENSE_FACES`, strokes give exactly the results they gave before G15, and sculpt mode's results on small meshes are unchanged by the core changes.
+   - Task 60: `test_dense_stroke_matches_small_path`.
+   - Task 62: the full suite and Blender's own sculpt tests (`ctest -R bl_sculpt` (six tests, run from `~/BlenderAgent/build`)) pass, before and after.
 
 ---
 
@@ -328,9 +336,116 @@ Design decisions:
   - `test_join_keeps_shape_keys` (Review Focus 5); UNION with shape keys raises.
 - [ ] Implement, run, commit. Then review G14 and fix.
 
+## G15: Sculpting at 50–100M polygons (ZBrush)
+
+All numbers are for a single dense quad mesh on this machine: Ryzen 7 9800X3D (16 threads), 60 GB RAM, RTX PRO 4500 32 GB. "Possible" means these targets hold at 100M faces.
+
+| Path | Step | Target at 100M faces |
+|---|---|---|
+| Agent | first `sculpt.stroke` (builds the index) | ≤ 15 s |
+| Agent | a stroke after that: 20 dabs, brush covering ≤ 200k vertices | ≤ 1 s |
+| Agent | `vdm_stamp` covering ≤ 500k vertices, no densify | ≤ 1 s |
+| Agent | `health.report` / `snapshot.multiview` (4 views) | ≤ 10 s each |
+| Agent | checkpoint push + restore around a stroke | ≤ 2 s, extra memory ≤ one positions array |
+| Both | peak RSS through make, sculpt, checkpoint, save | ≤ 40 GB |
+| Both | save and reload the .blend | ≤ 90 s each |
+| By hand | enter sculpt mode | ≤ 20 s |
+| By hand | dab latency, Draw brush covering ≤ 500k vertices | median ≤ 33 ms, p95 ≤ 50 ms |
+| By hand | viewport while orbiting, solid shading | ≤ 50 ms a frame (20 fps) |
+| By hand | undo one stroke | ≤ 1 s; undo memory ≤ 3× the touched nodes' data |
+| By hand | exit sculpt mode | ≤ 10 s |
+
+If a target needs more than a contained change, measure the number, find where the time goes, and record both in `validation.md` and the README's known limits. Treat it as Task 47 was treated: a reported decision, not a silent miss.
+
+### Task 59: Measure 50–100M sculpting, headless and by hand
+
+**Files:**
+- Create `tools/agent/bench_sculpt.py` (headless) and `tools/agent/bench_sculpt_gui.py`. The GUI script runs inside a Blender window and quits when done.
+- Add `_agent.make_dense(mesh, faces, *, shape="SPHERE", spatial_order=True)` in `source/blender/python/agent/agent_dense.cc`. It writes a quad cube-sphere of about `faces` faces straight into `mesh`, vertices and faces in spatial (Morton) order unless told otherwise.
+
+Measure:
+- Every row of the table, at 25M, 50M and 100M faces.
+- For the GUI rows:
+  - strokes come from `bpy.ops.sculpt.brush_stroke` with a stroke list under a VIEW_3D `temp_override`;
+  - viewport time comes from `bpy.ops.wm.redraw_timer(type='DRAW_WIN', iterations=60)` while the view orbits;
+  - undo is `bpy.ops.ed.undo`;
+  - memory is `VmHWM` and `VmRSS` from `/proc/self/status`.
+
+Then profile every step over its target with `eu-stack` sampling (perf is not installed), as Task 47 did. Rank the contained functions by their share of the step.
+
+Candidates to confirm or rule out:
+- the global-undo memfile push when entering sculpt mode;
+- `pbvh::Tree::from_mesh` versus `from_spatially_organized_mesh`;
+- draw-cache creation for every node at once;
+- whole-mesh normal recalculation;
+- copying positions that are shared with an undo step or the evaluated mesh;
+- per-stroke KD-tree, corner-tri BVH and vertex-to-edge map builds in `agent_sculpt.cc`.
+
+- [ ] Record the baseline table and the ranked profile in `validation.md` under "Sculpting at 50–100M". Commit the tools and numbers. No product change yet.
+
+### Task 60: A persistent index for agent strokes
+
+**Files:**
+- Create `source/blender/python/agent/agent_sculpt_index.{hh,cc}`.
+- Modify `agent_sculpt.cc` and `scripts/modules/agent/sculpt.py`.
+- Test: `tests/python/agent/test_sculpt_dense.py`, using 2M-face meshes so the suite stays fast.
+
+**Interfaces:**
+- Produces:
+  - `sculpt.DENSE_FACES = 2_000_000`. At or above it, strokes and stamps use the index.
+  - `sculpt.index_info(obj) -> dict` with built, nodes, bytes and build_seconds.
+  - `sculpt.drop_index(obj) -> None`.
+  - `_agent.sculpt_query(mesh, center, radius) -> np.ndarray` of vertex indices, used by `vdm_stamp` on dense meshes.
+
+Design decisions:
+- **The cache.** `_agent` caches one `bke::pbvh::Tree::from_mesh` per mesh (by session UID). It uses `from_spatially_organized_mesh` when the mesh is spatially organized.
+  - It stays valid while the topology arrays (face offsets, corner vertices) are the same shared data.
+  - Positions edited outside agent strokes are detected by a sampled hash (4096 positions plus the bounds), which refreshes all node bounds.
+- **A stroke on the index:**
+  - queries nodes by sphere;
+  - snaps to the surface with a node-local triangle search;
+  - updates bounds and normals only for touched nodes;
+  - never copies the whole positions array when the mesh owns it alone.
+- **Smoothing** uses the vertex-to-edge topology cached alongside the tree.
+
+- [ ] Tests:
+  - `test_dense_stroke_matches_small_path` (Review Focus 6): every brush, with the threshold lowered for the test, matches the per-call path (positions atol 1e-6).
+  - `test_index_cached_across_strokes`: the second stroke's time is under a quarter of the first's, and `index_info` reports built.
+  - `test_index_invalidates_on_topology_change`: an edit-mode extrude rebuilds the index.
+  - `test_index_refreshes_after_outside_edit`: moving vertices with `foreach_set` is seen; a stroke there acts on the new positions.
+- [ ] Rerun `bench_sculpt.py`. The agent rows must hold at 100M, or the reason is recorded. Commit.
+
+### Task 61: Dense-safe checkpoints, health and snapshots
+
+**Files:** Modify the checkpoint code (`agent_checkpoint.cc`, `checkpoint.py`) and whatever Task 59 ranked under `health` and `snapshot`. Test: `test_sculpt_dense.py`.
+
+Design decisions (choose by Task 59's numbers):
+- If global-undo memfiles already share unchanged mesh arrays (implicit sharing), the fix is the size accounting: count shared arrays once against the 4 GiB checkpoint limit, and document the cost (one positions-array copy per checkpoint once a stroke writes).
+- Otherwise, add a positions-delta checkpoint for meshes at or above `DENSE_FACES` whose topology is unchanged between push and restore. It covers positions, the sculpt mask and the active shape key. Every other data-block still goes through the memfile.
+- `health.report` and `snapshot.multiview` get only the fixes their profile calls for.
+
+- [ ] Tests:
+  - `test_checkpoint_dense_round_trip`: a stroke inside `checkpoint.transaction` that raises restores the positions exactly. The checkpoint's reported size is at most one positions array.
+  - `test_checkpoint_limit_counts_shared_once`.
+- [ ] Rerun the benchmark and commit. Then review G15's agent half and fix.
+
+### Task 62: Sculpt mode at 50–100M (Blender core)
+
+**Files:** Blender's sculpt, paint-BVH, draw and undo sources, as Task 59's profile names them. Each change carries a `/* BlenderAgent: ... */` comment so a later rebase on a newer Blender finds it.
+
+- [ ] Fix the ranked bottlenecks one at a time, in order, until the "by hand" rows hold or the next one needs more than a contained change.
+- [ ] For each change: measure the step before and after at 25M and 100M, and keep it only for a gain of 30 % or more on that step.
+- [ ] Agent tools that make dense meshes (`make_dense`, `sculpt.remesh`, `dense` merges) leave them spatially organized when that is what makes sculpt mode's build fast. Test: `test_remesh_output_is_spatially_organized`.
+- [ ] Full suite, `ctest -R bl_sculpt` (six tests, run from `~/BlenderAgent/build`) and `tools/agent/bench_sculpt_gui.py`, before and after (Review Focus 6). Commit each change on its own.
+
+### Task 63: Validate at 100M, record, review
+
+- [ ] Rerun both benchmarks at 25M, 50M and 100M. Record the baseline and final tables side by side in `validation.md`, and any target still missed, with its reason, in the README's known limits.
+- [ ] Review G15 (`feature-dev:code-reviewer` on the C++ diff and the Python changes) and fix.
+
 ## Close
 
-### Task 59: Docs, real-asset validation, review, handover
+### Task 64: Docs, real-asset validation, review, handover
 
 - [ ] Add `anim_layers`, `modstack`, `hardsurface` and `insert` to `agent.SUBMODULES`. Check that `agent.docs()`, `agent_api_rst.py` and `test_api_rst` cover them and the new `sculpt` functions.
 - [ ] Update `doc/agent/README.md`: module rows, "The third gap list" status and known limits.
@@ -344,12 +459,15 @@ Design decisions:
     - `mid_poly`, with shading reports before and after.
     - Export UE5.
   - `SM_Shrine.fbx`: a baked VDM stamp (an ornament) and a curve insert of studs along an edge path, with face sets shown in a snapshot.
+  - A 100M-face `make_dense` sphere: an agent stroke, a VDM stamp and a checkpoint rollback, with timings, plus the G15 tables from Task 63.
   - Timings for each step.
-- [ ] Run a whole-branch review (`feature-dev:code-reviewer`) of the G11–G14 commits plus the export change. Fix what is high priority, and repeat until clean.
+- [ ] Run a whole-branch review (`feature-dev:code-reviewer`) of the G11–G15 commits plus the export change. Fix what is high priority, and repeat until clean.
 - [ ] Run the full suite and mcp_smoke, then build and install. Update memory (project, bugs, API notes) and hand over.
 
 ## Execution notes
 
 - Native execution in this session, in task order. Each gap ends with a `feature-dev:code-reviewer` pass on that gap's files.
-- No C++ is planned, so the tests need no rebuild. Task 59 still builds and installs, so the installed `agent` package matches.
+- G11–G14 are Python only, so their tests need no rebuild. G15 changes C++: run `tools/agent/build.sh` and `install.sh` before its tests and benchmarks. Task 64 builds and installs at the end either way.
+- GUI benchmarks (Tasks 59, 62, 63) may open Blender windows on Brandon's desktop at any time; he allowed it on 2026-12-02.
+- G15 benchmarks at 100M use up to about 40 GB of RAM: run them one at a time, never next to the test suite.
 - The GN groups and Bevel and Weighted Normal setups are made with 5.3's own nodes and modifiers, so `.blend` files saved with them open in stock 5.3. Only the `agent` helpers are custom.
