@@ -19,6 +19,26 @@ readonly build_dir="${BLENDER_AGENT_BUILD_DIR:-${root}/build}"
 readonly install_dir="${BLENDER_AGENT_INSTALL_DIR:-${root}/install/blender-5.3-agent}"
 readonly jobs="${BLENDER_AGENT_JOBS:-$(nproc)}"
 
+# Never install over the stock 5.3, its config or its MCP extension, whatever the environment says.
+refuse_protected() {
+  local path protected
+  path="$(realpath -m "$1")"
+  if [[ "${path}" == "/" || "${path}" == "$(realpath -m "${HOME}")" ]]; then
+    echo "refusing $2: ${path}" >&2
+    exit 1
+  fi
+  for protected in "${HOME}/Downloads/blender-5.3.0-linux-x64" "${HOME}/.config/blender" \
+      "${HOME}/.config/Claude/Claude Extensions" "${HOME}/.local/bin/blender"; do
+    protected="$(realpath -m "${protected}")"
+    if [[ "${path}" == "${protected}" || "${path}" == "${protected}/"* ]]; then
+      echo "refusing $2: ${path} is inside ${protected}, which belongs to the stock Blender setup" >&2
+      exit 1
+    fi
+  done
+}
+refuse_protected "${install_dir}" "the install directory"
+refuse_protected "${build_dir}" "the build directory"
+
 # Values that must win over blender_release.cmake, whose set(... FORCE) only runs on the
 # first configure; re-applying them as -D on every configure keeps them stable.
 overrides=(

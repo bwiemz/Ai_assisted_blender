@@ -19,6 +19,13 @@ import bpy
 
 
 def main() -> None:
+    # Only ever write the agent build's own portable config, never the stock one: a
+    # BLENDER_USER_* variable or the stock binary would point the user folder elsewhere.
+    portable = (Path(bpy.app.binary_path).parent / "portable").resolve()
+    config = Path(bpy.utils.user_resource('CONFIG')).resolve()
+    if not config.is_relative_to(portable):
+        raise SystemExit(f"refusing to save preferences to {config}: expected the portable config under {portable}")
+
     prefs = bpy.context.preferences
     prefs.system.use_online_access = True
     prefs.filepaths.use_scripts_auto_execute = True

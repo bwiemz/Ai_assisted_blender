@@ -22,6 +22,30 @@ readonly mcp_dst="${root}/install/mcp_server"
 # Stock Blender MCP extension: only read, to copy its bundled user manual.
 readonly stock_mcp_dir="${BLENDER_AGENT_STOCK_MCP_DIR:-${HOME}/.config/Claude/Claude Extensions/ant.dir.gh.blender.blender-mcp}"
 
+# Never install over the stock 5.3, its config or its MCP extension, whatever the environment says.
+refuse_protected() {
+  local path protected
+  path="$(realpath -m "$1")"
+  if [[ "${path}" == "/" || "${path}" == "$(realpath -m "${HOME}")" ]]; then
+    echo "refusing $2: ${path}" >&2
+    exit 1
+  fi
+  for protected in "${HOME}/Downloads/blender-5.3.0-linux-x64" "${HOME}/.config/blender" \
+      "${HOME}/.config/Claude/Claude Extensions" "${HOME}/.local/bin/blender"; do
+    protected="$(realpath -m "${protected}")"
+    if [[ "${path}" == "${protected}" || "${path}" == "${protected}/"* ]]; then
+      echo "refusing $2: ${path} is inside ${protected}, which belongs to the stock Blender setup" >&2
+      exit 1
+    fi
+  done
+}
+refuse_protected "${install_dir}" "the install directory"
+refuse_protected "${mcp_dst}" "the MCP server directory"
+
+# Blender's own variables would move the user config out of portable/; the agent build ignores them.
+agent_blender=(env -u BLENDER_USER_RESOURCES -u BLENDER_USER_CONFIG -u BLENDER_USER_SCRIPTS
+  -u BLENDER_USER_EXTENSIONS -u BLENDER_USER_DATAFILES "${install_dir}/blender")
+
 cmake --install "${build_dir}" >/dev/null
 
 # Cycles GPU kernels: same Cycles source as the stock 5.3.0, so its kernels are binary compatible.
@@ -37,7 +61,7 @@ shopt -u nullglob
 
 # A folder named "portable" next to the binary makes Blender keep its config there.
 mkdir -p "${install_dir}/portable"
-"${install_dir}/blender" --background --python-exit-code 1 \
+"${agent_blender[@]}" --background --python-exit-code 1 \
   --python "${src_dir}/tools/agent/agent_userprefs.py" >/dev/null 2>&1 || {
   echo "writing preferences failed; rerun: ${install_dir}/blender -b --python ${src_dir}/tools/agent/agent_userprefs.py" >&2
   exit 1
@@ -54,7 +78,7 @@ if [[ -d "${src_dir}/tools/agent/mcp_server" ]]; then
   # Python API reference generated from this build, in the layout the doc-search tools read.
   api_dst="${mcp_dst}/blmcp/data/api"
   api_tmp="$(mktemp -d)"
-  "${install_dir}/blender" --background --factory-startup -noaudio --python-exit-code 1 \
+  "${agent_blender[@]}" --background --factory-startup -noaudio --python-exit-code 1 \
     --python "${src_dir}/doc/python_api/sphinx_doc_gen.py" -- --output "${api_tmp}" >/dev/null 2>&1 || {
     rm -rf "${api_tmp}"
     echo "generating the API reference failed" >&2
@@ -67,7 +91,7 @@ if [[ -d "${src_dir}/tools/agent/mcp_server" ]]; then
   cp "${src_dir}"/doc/python_api/examples/*.py "${api_dst}/examples/"
   rm -rf "${api_tmp}"
   # The agent toolkit's reference (agent.*.rst, _agent.rst), from the installed package's docstrings.
-  "${install_dir}/blender" --background --factory-startup -noaudio --python-exit-code 1 \
+  "${agent_blender[@]}" --background --factory-startup -noaudio --python-exit-code 1 \
     --python "${src_dir}/tools/agent/agent_api_rst.py" -- "${api_dst}" >/dev/null 2>&1 || {
     echo "generating the agent API reference failed" >&2
     exit 1
