@@ -1,0 +1,135 @@
+# BlenderAgent: Blender 5.3 for agent-made game assets
+
+BlenderAgent is a source build of Blender 5.3.0, installed apart from the stock 5.3. It is for
+building anime game characters headlessly over MCP, and for checking them by measurement:
+modelling, retopology, rigging, skinning, spring bones, texturing and UVs.
+
+It adds the three parts below, and the stock install is untouched. Outside those parts, Blender
+itself changes in only two places:
+
+- The version string ends in `Agent`.
+- The bundled QuadriFlow takes optional guide and density inputs. Blender's own remesh leaves
+  them unset, so it behaves as before.
+
+| Part | Where | What |
+|---|---|---|
+| `_agent` | `source/blender/python/agent/` | A native module compiled into the binary for the heavy work: mesh health, CPU raster views, memfile checkpoints, a headless sculpt kernel, guided QuadriFlow, UV rasterizing and distance transforms, voxel skinning, mesh-map ray baking |
+| `agent` | `scripts/modules/agent/` | A Python package of workflows built on `_agent` and bpy |
+| MCP | `scripts/addons_core/agent_bridge/`, `tools/agent/mcp_server/` | A fork of Blender Lab's MCP bridge add-on and server, on port **9877**, with `agent_*` tools and rollback around code execution |
+
+## What the toolkit covers
+
+Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's functions, and
+`agent.docs("skin.bind")` for one function. Over MCP, the same text comes from
+`agent_api_reference`, `get_python_api_docs("agent.skin.bind")` and `search_api_docs`.
+
+| Module | Covers |
+|---|---|
+| `health` | Topology, poles, self-intersections, UV overlaps and flips, texel density |
+| `snapshot` | Multi-view sheets: clay, normals, attributes, UV checker, islands, depth, wireframe |
+| `schema` | Live node and RNA schema reflection, and a validated node-tree builder |
+| `checkpoint` | In-memory checkpoints and rollback transactions |
+| `sculpt` | Headless sculpt strokes along world-space paths, and sculpt layers as shape keys |
+| `retopo` | Guided quad remesh (loop guides, density), an anime head template, and template fitting |
+| `normals` | Stylized custom normals from proxies, and outline normals baked into colours or UVs |
+| `face_sdf` | Face shadow SDF threshold maps |
+| `rig` | UE5-mannequin rig builder, ARKit-52 face shapes, RBF correctives, secondary chains, spring bones with capsules, VRMC_springBone and UE export, and a preview simulation |
+| `skin` | Geodesic voxel binding, weight checks, and range-of-motion deformation checks |
+| `texture` | Mesh maps (AO, curvature, thickness, position, normals), layer stacks, one-call multi-channel bakes, channel packing, engine texture sets, and trim-sheet kits |
+| `uv` | Islands, texel density, straightening, packing, distortion, and trim-sheet alignment |
+
+The conventions:
+
+- Distances are world-space metres unless a docstring says "object space".
+- Images are row-major, with the bottom row first.
+- UVs are Blender UVs (v = 0 at the bottom).
+
+The MCP server adds these tools to the stock set:
+
+- `agent_mesh_health`
+- `agent_snapshot` (returns a PNG)
+- `agent_node_schema`, `agent_rna_schema` and `agent_build_node_tree`
+- `agent_checkpoint`
+- `agent_api_reference`
+
+`execute_blender_code` also takes `checkpoint`. A failed run then rolls the file back to how it
+was before the run.
+
+## Where it lives
+
+| What | Path |
+|---|---|
+| Source (worktree) | `~/BlenderAgent/blender/.claude/worktrees/agent`, branch `feat/agent-toolkit`, based on tag `v5.3.0` |
+| Build | `~/BlenderAgent/build` |
+| Install | `~/BlenderAgent/install/blender-5.3-agent` (`blender --version` reads `Blender 5.3.0 Agent`) |
+| Config | `~/BlenderAgent/install/blender-5.3-agent/portable/`. The stock 5.3's `~/.config/blender/5.3` is never read. |
+| Launcher | `~/.local/bin/blender-agent` |
+| MCP server | `~/BlenderAgent/install/mcp_server`. Its command is `.venv/bin/blender-agent-mcp`. |
+
+The two builds run side by side:
+
+| | Stock | BlenderAgent |
+|---|---|---|
+| Launcher | `blender` | `blender-agent` |
+| Config | `~/.config/blender/5.3` | `portable/` |
+| MCP bridge port | 9876 | 9877 |
+| MCP entry | `blender` | `blender-agent` |
+
+The Agent MCP Bridge add-on is enabled in the portable config and starts when the GUI starts.
+
+## Building, testing, installing
+
+```sh
+cd ~/BlenderAgent/blender/.claude/worktrees/agent
+tools/agent/build.sh        # configure on the first run, then Ninja
+tools/agent/install.sh      # install, portable config, MCP server copy, API reference
+tools/agent/run_tests.sh    # every tests/python/agent/test_*.py; or give one name
+tools/agent/typecheck.sh    # basedpyright over the package, tools and MCP server
+~/BlenderAgent/install/mcp_server/.venv/bin/python tools/agent/mcp_smoke.py   # end to end over MCP
+```
+
+The tests use the worktree's `scripts/modules`, so a Python change needs no reinstall. A C++
+change needs `build.sh`, then `install.sh`. `mcp_smoke.py` and the tests bind private ports,
+never 9876 or 9877.
+
+`tools/agent/validate_hero.py` runs every stage over a real character. See
+[validation.md](validation.md) for what it found on one.
+
+## Switching to BlenderAgent
+
+Until you switch, nothing changes for the stock setup. Switching takes two steps. Each one can be
+undone on its own.
+
+1. **The `blender` command.** Point it at this build:
+   `ln -sfn ~/BlenderAgent/install/blender-5.3-agent/blender ~/.local/bin/blender`.
+   To undo, point the link back at
+   `~/Downloads/blender-5.3.0-linux-x64/blender-5.3.0-linux-x64/blender`. You can also skip this
+   step and use `blender-agent`.
+2. **MCP.** The `blender-agent` entry is registered beside `blender`, at user scope. Open
+   BlenderAgent, so its bridge listens on 9877, and use the `blender-agent` tools. To make it
+   the only Blender MCP, remove the stock entry (`claude mcp remove blender -s user`). To undo,
+   add it back with its old command,
+   `~/.config/Claude/Claude Extensions/ant.dir.gh.blender.blender-mcp/.venv/bin/blender-mcp`.
+
+Preferences, add-ons and recent files are not shared: the portable config starts from the
+build's defaults. To bring the stock settings across, copy `userpref.blend` from
+`~/.config/blender/5.3/config/` into `portable/config/`, then run `install.sh` again. It
+reapplies the agent settings (online access, Python auto-exec, the bridge) over the copied file.
+Add-ons and extensions installed into the stock config do not come across with it.
+
+## Known limits
+
+- **Guided retopology** does not match ZRemesher. It is QuadriFlow with loop guides and a
+  density map: good quads, but edge flow follows the guides you give it.
+- **The layer stack is built from node groups.** Blender's Texture Layer System is unreleased.
+  Stacks survive copies and renames, but painting happens in images that the stack references.
+- **Auto-bind** is a first pass, as measured on a shipped character (see [validation.md](validation.md)):
+  - The 99th-percentile stretch is 1.5–1.8 on the big joints. Artist weights reach 1.0–1.24.
+  - Skirts between the legs tear on hip flex and squat.
+- **Per-texel bakes over stacked or mirrored UVs** need an ownership rule. The face SDF has one;
+  mesh maps do not yet.
+- **The spring preview simulation** steps in Python: 129 chains over 60 frames take about 16 s.
+  The exported springs are evaluated by the engine at run time and do not depend on this preview.
+- **Environment art** covers trim sheets and kit export so far. The second gap list is not
+  started: garments, texture graphs, interactive baking, terrain, foliage, VFX, mocap, an export
+  hub, USD and dense-mesh performance.
