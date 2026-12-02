@@ -1,0 +1,224 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""
+The Unreal Editor Python script ``export_asset`` writes beside a UE5 export: it imports the files
+the manifest lists with the options they need, sets the LOD screen sizes, adds bone sockets and
+makes a material instance from the texture set.
+"""
+
+from __future__ import annotations
+
+import pprint
+from collections.abc import Mapping
+from typing import Any
+
+__all__ = ("unreal_script",)
+
+# Unreal's Python API (5.x) as documented; the script is generated and compiled here, not run.
+_TEMPLATE = '''"""
+Import @NAME@ into Unreal Editor 5: its meshes, LOD levels and their screen sizes, collision,
+sockets, animations and texture set, as the manifest below lists them. Written by Blender's
+agent.export.export_asset. Run it in the Unreal Editor (Python Editor Script Plugin enabled) from
+the Output Log's Python console, py "<this file>", or File > Execute Python Script.
+"""
+
+import os
+
+import unreal
+
+#: Content folder the assets go to.
+DESTINATION = "/Game/@NAME@"
+#: A material with texture parameters BaseColor, Normal and ORM to make the material instance
+#: from (for example "/Game/Materials/M_Master"); empty: no material instance.
+PARENT_MATERIAL = ""
+#: The folder holding the exported files: this script's own, else where Blender wrote them.
+FOLDER = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else @FOLDER@
+
+MANIFEST = @MANIFEST@
+
+
+def _path(relative):
+    return os.path.join(FOLDER, relative)
+
+
+def _import(filename, options=None, destination=DESTINATION):
+    task = unreal.AssetImportTask()
+    task.set_editor_property("filename", filename)
+    task.set_editor_property("destination_path", destination)
+    task.set_editor_property("automated", True)
+    task.set_editor_property("replace_existing", True)
+    task.set_editor_property("save", True)
+    if options is not None:
+        task.set_editor_property("options", options)
+    unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+    paths = list(task.get_editor_property("imported_object_paths"))
+    if not paths:
+        raise RuntimeError("Unreal imported nothing from " + filename)
+    return [unreal.load_asset(path) for path in paths]
+
+
+def _first(assets, kind):
+    for asset in assets:
+        if isinstance(asset, kind):
+            return asset
+    raise RuntimeError("no %s among %s" % (kind.__name__, [asset.get_name() for asset in assets]))
+
+
+def _fbx_options(kind, skeleton=None):
+    ui = unreal.FbxImportUI()
+    ui.set_editor_property("import_materials", False)
+    ui.set_editor_property("import_textures", False)
+    ui.set_editor_property("automated_import_should_detect_type", False)
+    if kind == "static":
+        ui.set_editor_property("import_mesh", True)
+        ui.set_editor_property("import_as_skeletal", False)
+        ui.set_editor_property("mesh_type_to_import", unreal.FBXImportType.FBXIT_STATIC_MESH)
+        data = ui.get_editor_property("static_mesh_import_data")
+        data.set_editor_property("combine_meshes", True)
+        # The file's UCX_ / UBX_ / USP_ / UCP_ meshes are the collision.
+        data.set_editor_property("auto_generate_collision", False)
+        data.set_editor_property("import_mesh_lo_ds", False)
+        data.set_editor_property("normal_import_method",
+                                 unreal.FBXNormalImportMethod.FBXNIM_IMPORT_NORMALS_AND_TANGENTS)
+    elif kind == "skeletal":
+        ui.set_editor_property("import_mesh", True)
+        ui.set_editor_property("import_as_skeletal", True)
+        ui.set_editor_property("import_animations", False)
+        ui.set_editor_property("create_physics_asset", True)
+        ui.set_editor_property("mesh_type_to_import", unreal.FBXImportType.FBXIT_SKELETAL_MESH)
+        data = ui.get_editor_property("skeletal_mesh_import_data")
+        data.set_editor_property("import_morph_targets", True)
+        data.set_editor_property("normal_import_method",
+                                 unreal.FBXNormalImportMethod.FBXNIM_IMPORT_NORMALS_AND_TANGENTS)
+    else:  # an animation for an imported skeleton
+        ui.set_editor_property("import_mesh", False)
+        ui.set_editor_property("import_as_skeletal", True)
+        ui.set_editor_property("import_animations", True)
+        ui.set_editor_property("skeleton", skeleton)
+        ui.set_editor_property("mesh_type_to_import", unreal.FBXImportType.FBXIT_ANIMATION)
+        data = ui.get_editor_property("anim_sequence_import_data")
+        data.set_editor_property("animation_length", unreal.FBXAnimationLengthImportType.FBXALIT_EXPORTED_TIME)
+    return ui
+
+
+def import_textures():
+    textures = {}
+    for key, relative in MANIFEST.get("textures", {}).items():
+        texture = _first(_import(_path(relative)), unreal.Texture2D)
+        if key == "N":
+            texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_NORMALMAP)
+            texture.set_editor_property("srgb", False)
+        elif key != "BC":
+            texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_MASKS)
+            texture.set_editor_property("srgb", False)
+        unreal.EditorAssetLibrary.save_loaded_asset(texture)
+        textures[key] = texture
+    return textures
+
+
+def set_lods(mesh, kind):
+    lods = MANIFEST.get("lods", [])
+    if len(lods) < 2:
+        return
+    if kind == "static":
+        subsystem = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+        # Make the levels with the screen sizes, then put each level's own mesh in place.
+        options = unreal.EditorScriptingMeshReductionOptions()
+        options.set_editor_property("auto_compute_lod_screen_size", False)
+        options.set_editor_property("reduction_settings", [
+            unreal.EditorScriptingMeshReductionSettings(percent_triangles=lod["ratio"], screen_size=lod["screen_size"])
+            for lod in lods])
+        subsystem.set_lods_with_notification(mesh, options, True)
+        for lod in lods[1:]:
+            if subsystem.import_lod(mesh, lod["level"], _path(lod["file"])) < 0:
+                unreal.log_warning("LOD%d of %s did not import" % (lod["level"], mesh.get_name()))
+        return
+    subsystem = unreal.get_editor_subsystem(unreal.SkeletalMeshEditorSubsystem)
+    for lod in lods[1:]:
+        importer = getattr(subsystem, "import_lod", None) or getattr(unreal.EditorSkeletalMeshLibrary, "import_lod")
+        if importer(mesh, lod["level"], _path(lod["file"])) < 0:
+            unreal.log_warning("LOD%d of %s did not import" % (lod["level"], mesh.get_name()))
+    try:
+        infos = mesh.get_editor_property("lod_info")
+        for lod, info in zip(lods, infos):
+            info.set_editor_property("screen_size", unreal.PerPlatformFloat(default=lod["screen_size"]))
+        mesh.set_editor_property("lod_info", infos)
+    except Exception as ex:  # not exposed in every 5.x release
+        unreal.log_warning("set the LOD screen sizes of %s by hand (%s)" % (mesh.get_name(), ex))
+
+
+def add_bone_sockets(mesh):
+    for socket in MANIFEST.get("sockets", []):
+        if not socket.get("bone"):
+            continue
+        try:
+            made = unreal.new_object(unreal.SkeletalMeshSocket, outer=mesh)
+            made.set_editor_property("socket_name", socket["name"])
+            made.set_editor_property("bone_name", socket["bone"])
+            made.set_editor_property("relative_location", unreal.Vector(*socket["location"]))
+            mesh.add_socket(made, False)
+        except Exception as ex:
+            unreal.log_warning("add socket %s to bone %s by hand (%s)" % (socket["name"], socket["bone"], ex))
+
+
+def import_animations(skeleton):
+    for animation in MANIFEST.get("animations", []):
+        _import(_path(animation["file"]), _fbx_options("animation", skeleton), DESTINATION + "/Animations")
+
+
+def make_material_instance(textures, mesh, kind):
+    if not PARENT_MATERIAL or not textures:
+        return None
+    parent = unreal.load_asset(PARENT_MATERIAL)
+    if parent is None:
+        unreal.log_warning("no material at %s: no material instance made" % PARENT_MATERIAL)
+        return None
+    name = "MI_" + MANIFEST["name"]
+    if unreal.EditorAssetLibrary.does_asset_exist(DESTINATION + "/" + name):
+        instance = unreal.load_asset(DESTINATION + "/" + name)
+    else:
+        instance = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+            name, DESTINATION, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())
+    unreal.MaterialEditingLibrary.set_material_instance_parent(instance, parent)
+    for key, parameter in (("BC", "BaseColor"), ("N", "Normal"), ("ORM", "ORM")):
+        if key in textures:
+            unreal.MaterialEditingLibrary.set_material_instance_texture_parameter_value(
+                instance, parameter, textures[key])
+    unreal.EditorAssetLibrary.save_loaded_asset(instance)
+    if kind == "static":
+        mesh.set_material(0, instance)
+    else:
+        materials = list(mesh.get_editor_property("materials"))
+        if materials:
+            materials[0].set_editor_property("material_interface", instance)
+            mesh.set_editor_property("materials", materials)
+    return instance
+
+
+def main():
+    kind = MANIFEST["kind"]
+    textures = import_textures()
+    mesh_file = next(entry for entry in MANIFEST["files"] if entry["role"] == "mesh")
+    assets = _import(_path(mesh_file["path"]), _fbx_options(kind))
+    mesh = _first(assets, unreal.StaticMesh if kind == "static" else unreal.SkeletalMesh)
+    set_lods(mesh, kind)
+    if kind == "skeletal":
+        add_bone_sockets(mesh)
+        import_animations(mesh.get_editor_property("skeleton"))
+    make_material_instance(textures, mesh, kind)
+    unreal.EditorAssetLibrary.save_loaded_asset(mesh)
+    unreal.log("imported %s into %s" % (MANIFEST["name"], DESTINATION))
+
+
+main()
+'''
+
+
+def unreal_script(manifest: Mapping[str, Any], folder: str) -> str:
+    """The import script for ``manifest`` (written to ``folder``), as text."""
+    name = str(manifest["name"])
+    data = pprint.pformat(dict(manifest), width=100, sort_dicts=False)
+    # The manifest goes in last, so nothing in it is taken for a placeholder.
+    return _TEMPLATE.replace("@NAME@", name).replace("@FOLDER@", repr(folder)).replace("@MANIFEST@", data)

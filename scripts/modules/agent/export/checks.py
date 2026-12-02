@@ -22,6 +22,8 @@ import bmesh
 import bpy
 import numpy as np
 
+from ._records import armature_of, follow_rename
+
 __all__ = (
     "MAX_INFLUENCES",
     "TARGETS",
@@ -86,16 +88,6 @@ def _objects(objects: object) -> list[bpy.types.Object]:
     return out
 
 
-def _armature_of(obj: bpy.types.Object) -> bpy.types.Object | None:
-    """The armature deforming a mesh object, if any."""
-    for modifier in obj.modifiers:
-        if isinstance(modifier, bpy.types.ArmatureModifier) and modifier.object is not None:
-            return modifier.object
-    if obj.parent is not None and obj.parent.type == 'ARMATURE' and obj.parent_type == 'ARMATURE':
-        return obj.parent
-    return None
-
-
 def _images(material: bpy.types.Material) -> list[bpy.types.Image]:
     tree = material.node_tree
     if tree is None:
@@ -149,7 +141,7 @@ def _weighted_groups(armature_obj: bpy.types.Object) -> set[str]:
     """Names of the vertex groups with any weight, on the meshes ``armature_obj`` deforms."""
     names: set[str] = set()
     for obj in bpy.data.objects:
-        if obj.type != 'MESH' or _armature_of(obj) != armature_obj:
+        if obj.type != 'MESH' or armature_of(obj) != armature_obj:
             continue
         mesh = obj.data
         assert isinstance(mesh, bpy.types.Mesh)
@@ -184,7 +176,7 @@ def _mesh_issues(obj: bpy.types.Object, target: str) -> list[Issue]:
         issues.append(Issue("NGONS", obj.name, f"mesh {obj.name!r} has {ngons} faces of more than 4 sides: the "
                             "engine triangulates them its own way, which can fold or shade badly", "triangulate them",
                             {"target": target, "count": ngons}))
-    armature_obj = _armature_of(obj)
+    armature_obj = armature_of(obj)
     if armature_obj is not None:
         counts, most = _influences(obj, armature_obj)
         limit = MAX_INFLUENCES[target]
@@ -316,7 +308,7 @@ def _remove_leaves(obj: bpy.types.Object, bones: Sequence[str]) -> None:
 
 
 def _limit_influences(obj: bpy.types.Object, limit: int) -> None:
-    armature_obj = _armature_of(obj)
+    armature_obj = armature_of(obj)
     if armature_obj is None:
         return
     data = armature_obj.data
@@ -363,7 +355,9 @@ def _rename(obj: bpy.types.Object, issue: Issue) -> None:
         if image is not None and not image.name.startswith(prefix):
             image.name = prefix + image.name
     elif not obj.name.startswith(prefix):
+        old = obj.name
         obj.name = prefix + obj.name
+        follow_rename(old, obj.name)  # its LOD levels, collision and sockets go with it
 
 
 _ORDER = ("LEAF_BONES", "NGONS", "TOO_MANY_INFLUENCES", "SCALE_NEGATIVE", "SCALE_NON_UNIFORM", "SCALE_UNAPPLIED",

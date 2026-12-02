@@ -1,0 +1,423 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# pyright: reportUninitializedInstanceVariable=false
+
+"""Engine exports: ``agent.export.export_asset``, ``verify`` and ``export_materialx``."""
+
+import ast
+import json
+import shutil
+import tempfile
+import unittest
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, cast, override
+
+import bmesh
+import bpy
+import MaterialX as mx  # pyright: ignore[reportMissingImports]
+import numpy as np
+from agent import export
+from agent.texgraph.package import validate_materialx
+
+
+def link(obj: bpy.types.Object) -> bpy.types.Object:
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def bones_of(obj: bpy.types.Object) -> bpy.types.Armature:
+    data = obj.data
+    assert isinstance(data, bpy.types.Armature)
+    return data
+
+
+def crate(name: str = "Crate") -> bpy.types.Object:
+    """A 1 m cube standing on the origin, cut in three each way, with UVs, its front-top-right
+    corner (+X, -Y, top) pulled to (0.5, -0.8, 1.2): asymmetric every way."""
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    uv = bm.loops.layers.uv.new("UVMap")
+    del uv
+    _ = bmesh.ops.create_cube(bm, size=1.0, calc_uvs=True)
+    bmesh.ops.translate(bm, verts=list(bm.verts), vec=(0.0, 0.0, 0.5))
+    _ = bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=2, use_grid_fill=True)
+    corner = min(bm.verts, key=lambda v: (v.co.y, -v.co.z, -v.co.x))
+    corner.co = (0.5, -0.8, 1.2)
+    bm.to_mesh(mesh)
+    bm.free()
+    return link(bpy.data.objects.new(name, mesh))
+
+
+def colorspace(image: bpy.types.Image, name: str) -> None:
+    settings = image.colorspace_settings
+    assert settings is not None
+    settings.name = name  # pyright: ignore[reportAttributeAccessIssue] (the stub's enum lists only the default colour space)
+
+
+def png(path: Path, color: tuple[float, float, float, float], size: int = 8) -> str:
+    image = bpy.data.images.new(path.stem, size, size, alpha=True)
+    colorspace(image, 'Non-Color')
+    values = np.tile(np.array(color, dtype=np.float32), size * size)
+    image.pixels.foreach_set(cast(Sequence[float], cast(object, values)))
+    image.filepath_raw = str(path)
+    image.file_format = 'PNG'
+    image.save()
+    bpy.data.images.remove(image)
+    return str(path)
+
+
+def pixel(path: Path) -> np.ndarray:
+    image = bpy.data.images.load(str(path))
+    try:
+        colorspace(image, 'Non-Color')
+        size = np.zeros(2, dtype=np.int32)
+        image.size.foreach_get(size)
+        values = np.zeros(int(size[0]) * int(size[1]) * 4, dtype=np.float32)
+        image.pixels.foreach_get(values)
+        return values[:4]
+    finally:
+        bpy.data.images.remove(image)
+
+
+def rig_and_body() -> tuple[bpy.types.Object, bpy.types.Object]:
+    """root > spine > arm (deform) and root > ctrl (not deform), at the origin; a box skinned to the
+    deform bones, its front-top-right corner pulled out."""
+    data = bpy.data.armatures.new("Rig")
+    rig = link(bpy.data.objects.new("Rig", data))
+    bpy.context.view_layer.objects.active = rig
+    _ = bpy.ops.object.mode_set(mode='EDIT')
+    root = data.edit_bones.new("root")
+    root.head, root.tail = (0, 0, 0), (0, 0, 0.5)
+    spine = data.edit_bones.new("spine")
+    spine.head, spine.tail, spine.parent = (0, 0, 0.5), (0, 0, 1.2), root
+    arm = data.edit_bones.new("arm")
+    arm.head, arm.tail, arm.parent = (0, 0, 1.2), (0.6, 0, 1.2), spine
+    ctrl = data.edit_bones.new("ctrl")
+    ctrl.head, ctrl.tail, ctrl.parent, ctrl.use_deform = (0, -0.5, 0), (0, -0.5, 0.3), root, False
+    _ = bpy.ops.object.mode_set(mode='OBJECT')
+    mesh = bpy.data.meshes.new("Body")
+    bm = bmesh.new()
+    _ = bm.loops.layers.uv.new("UVMap")
+    _ = bmesh.ops.create_cube(bm, size=1.0, calc_uvs=True)
+    bmesh.ops.scale(bm, vec=(0.4, 0.3, 1.4), verts=list(bm.verts))
+    bmesh.ops.translate(bm, verts=list(bm.verts), vec=(0.0, 0.0, 0.7))
+    _ = bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=3, use_grid_fill=True)
+    corner = min(bm.verts, key=lambda v: (v.co.y, -v.co.z, -v.co.x))
+    corner.co = (0.2, -0.35, 1.5)
+    bm.to_mesh(mesh)
+    bm.free()
+    body = link(bpy.data.objects.new("Body", mesh))
+    groups = {name: body.vertex_groups.new(name=name) for name in ("root", "spine", "arm")}
+    for vertex in mesh.vertices:
+        name = "root" if vertex.co.z < 0.5 else "spine" if vertex.co.z < 1.2 else "arm"
+        groups[name].add([vertex.index], 1.0, 'REPLACE')
+    modifier = body.modifiers.new("Armature", 'ARMATURE')
+    assert isinstance(modifier, bpy.types.ArmatureModifier)
+    modifier.object = rig
+    return rig, body
+
+
+def key_action(rig: bpy.types.Object, name: str, bone: str, last: int) -> bpy.types.Action:
+    """An action turning ``bone`` about X between frame 1 and ``last``, then unassigned."""
+    data = rig.animation_data or rig.animation_data_create()
+    assert data is not None
+    action = bpy.data.actions.new(name)
+    action.use_fake_user = True
+    data.action = action
+    assert rig.pose is not None
+    pose = rig.pose.bones[bone]
+    pose.rotation_mode = 'XYZ'
+    for frame, angle in ((1, 0.0), (last // 2, 0.6), (last, 0.0)):
+        pose.rotation_euler = (angle, 0.0, 0.0)
+        _ = pose.keyframe_insert("rotation_euler", frame=frame)
+    data.action = None
+    pose.rotation_euler = (0.0, 0.0, 0.0)
+    return action
+
+
+def checks_of(report: dict[str, Any], file: str, name: str) -> dict[str, Any]:
+    found = [c for c in report["checks"] if c["file"] == file and c["check"] == name]
+    assert len(found) == 1, (file, name, [(c["file"], c["check"]) for c in report["checks"]])
+    return found[0]
+
+
+class ExportEnginesTest(unittest.TestCase):
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = Path(tempfile.mkdtemp(prefix="agent_export_test_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def _textures(self) -> dict[str, str]:
+        maps = self.folder / "baked"
+        maps.mkdir()
+        return {
+            "base_color": png(maps / "bc.png", (0.8, 0.4, 0.2, 1.0)),
+            "roughness": png(maps / "rough.png", (0.25, 0.25, 0.25, 1.0)),
+            "metallic": png(maps / "metal.png", (1.0, 1.0, 1.0, 1.0)),
+            "ao": png(maps / "ao.png", (0.5, 0.5, 0.5, 1.0)),
+            "normal": png(maps / "n.png", (0.5, 0.5, 1.0, 1.0)),
+        }
+
+    def test_static_mesh_ue5_roundtrip(self) -> None:
+        obj = crate()
+        _ = export.make_lods(obj, ratios=(1.0, 0.5))
+        _ = export.make_collision(obj, kind="BOX")
+        out = self.folder / "ue"
+        manifest = export.export_asset([obj], target="UE5", out_dir=str(out), textures=self._textures(),
+                                       sockets=[{"name": "Handle", "location": (0.0, 0.0, 1.2)}])
+        for name in ("SM_Crate.fbx", "SM_Crate_LOD1.fbx", "T_Crate_BC.png", "T_Crate_N.png", "T_Crate_ORM.png",
+                     "import_Crate.py", "manifest.json"):
+            self.assertTrue((out / name).is_file(), name)
+        self.assertEqual([p.name for p in out.iterdir() if p.name.startswith(".")], [])  # no staging left
+        self.assertEqual([c["name"] for c in manifest["collision"]], ["UBX_Crate_00"])
+        self.assertEqual([s["node"] for s in manifest["sockets"]], ["SOCKET_Handle"])
+        self.assertEqual([lod["level"] for lod in manifest["lods"]], [0, 1])
+        main = manifest["files"][0]
+        self.assertEqual(main["path"], "SM_Crate.fbx")
+        self.assertIn("UBX_Crate_00", main["nodes"])
+        self.assertIn("SOCKET_Handle", main["nodes"])
+        # Blender's front (-Y) is Unreal's +Y; 1 m is 100 units: the pulled corner lands at (50, 80, 120).
+        np.testing.assert_allclose(main["meshes"][0]["marker"], (50.0, 80.0, 120.0), atol=1e-6)
+        self.assertEqual(manifest["axes"]["front"], [0.0, 1.0, 0.0])
+
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+        size = checks_of(report, "SM_Crate.fbx", "scale Crate")["found"]
+        np.testing.assert_allclose(size, (100.0, 130.0, 120.0), atol=1e-3)
+        self.assertTrue(checks_of(report, "SM_Crate.fbx", "units")["ok"])
+        self.assertEqual(checks_of(report, "", "lod count")["found"], 2)
+        self.assertEqual(checks_of(report, "SM_Crate.fbx", "hull count")["found"], 1)
+        # The scene is as it was: names, selection.
+        self.assertEqual(obj.name, "Crate")
+        self.assertIsNotNone(bpy.data.objects.get("Crate_LOD1"))
+
+        # A file in metres (UnitScaleFactor 100) reads right only with Convert Scene Unit on: refused.
+        for o in bpy.context.view_layer.objects:
+            o.select_set(o is obj)
+        _ = bpy.ops.export_scene.fbx(filepath=str(out / "SM_Crate.fbx"), use_selection=True, apply_unit_scale=True,
+                                     apply_scale_options='FBX_SCALE_UNITS', use_triangles=True, bake_anim=False)
+        failed = {c["check"] for c in export.verify(manifest["manifest_path"])["failed"]}
+        self.assertIn("units", failed)
+        # A marker where a mirrored import would put it is caught.
+        bad = json.loads((out / "manifest.json").read_text())
+        marker = bad["files"][1]["meshes"][0]["marker"]
+        bad["files"][1]["meshes"][0]["marker"] = [marker[0], -marker[1], marker[2]]
+        (out / "mirrored.json").write_text(json.dumps(bad))
+        failed = {(c["file"], c["check"]) for c in export.verify(str(out / "mirrored.json"))["failed"]}
+        self.assertIn(("SM_Crate_LOD1.fbx", "forward Crate_LOD1"), failed)
+
+    def test_rename_keeps_helpers(self) -> None:
+        obj = crate()
+        _ = export.make_collision(obj, kind="BOX")
+        _ = export.make_lods(obj, ratios=(1.0, 0.5))
+        naming = [i for i in export.check([obj], target="UE5") if i.code == "NAMING"]
+        _ = export.fix(naming)
+        self.assertEqual(obj.name, "SM_Crate")
+        hull = bpy.data.objects.get("UBX_SM_Crate_00")
+        assert hull is not None
+        self.assertEqual(hull["agent_collision"]["of"], "SM_Crate")
+        level = bpy.data.objects.get("SM_Crate_LOD1")
+        assert level is not None
+        self.assertEqual(level["agent_lod"]["of"], "SM_Crate")
+        manifest = export.export_asset(obj, target="UE5", out_dir=str(self.folder / "renamed"))
+        self.assertEqual(manifest["files"][0]["path"], "SM_Crate.fbx")  # the prefix is not doubled
+        self.assertEqual([c["name"] for c in manifest["collision"]], ["UBX_SM_Crate_00"])
+        self.assertTrue(export.verify(manifest["manifest_path"])["ok"])
+
+    def test_skeletal_with_split_animations(self) -> None:
+        rig, body = rig_and_body()
+        _ = key_action(rig, "Walk", "spine", 31)
+        _ = key_action(rig, "Wave", "arm", 21)
+        _ = export.add_socket(rig, "Weapon", bone="arm", location=(0.0, 0.1, 0.0))
+        scene = bpy.context.scene
+        frames = (scene.frame_start, scene.frame_end)
+        out = self.folder / "skeletal"
+        manifest = export.export_asset([body], target="UE5", out_dir=str(out), animations=["Walk", "Wave"])
+        self.assertEqual(manifest["kind"], "skeletal")
+        self.assertEqual([a["file"] for a in manifest["animations"]], ["A_Walk.fbx", "A_Wave.fbx"])
+        self.assertEqual([a["frames"] for a in manifest["animations"]], [31, 21])
+        weapon = manifest["sockets"][0]
+        self.assertEqual((weapon["name"], weapon["bone"]), ("Weapon", "arm"))
+        np.testing.assert_allclose(weapon["location"], (0.0, -10.0, 0.0), atol=1e-6)
+        main = manifest["files"][0]
+        self.assertEqual(main["bones"], {"count": 3, "roots": ["root"]})  # ctrl deforms nothing
+        self.assertNotIn("SOCKET_Weapon", main["nodes"])  # bone sockets come from the import script
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+        for file, count in (("A_Walk.fbx", 31), ("A_Wave.fbx", 21)):
+            self.assertEqual(checks_of(report, file, "frames")["found"], count)
+            self.assertTrue(checks_of(report, file, "no mesh")["ok"])
+            self.assertEqual(checks_of(report, file, "root bone")["found"], ["root"])
+            self.assertTrue(checks_of(report, file, "armature node")["ok"])
+        # Put back: names, the action, the frame range.
+        self.assertEqual(rig.name, "Rig")
+        assert rig.animation_data is not None
+        self.assertIsNone(rig.animation_data.action)
+        self.assertEqual((scene.frame_start, scene.frame_end), frames)
+
+        # Blender's own importer: an action file has a skeleton and the action, no mesh.
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        _ = bpy.ops.import_scene.fbx(filepath=str(out / "A_Walk.fbx"))
+        self.assertEqual([o.type for o in bpy.data.objects if o.type == 'MESH'], [])
+        armatures = [o for o in bpy.data.objects if o.type == 'ARMATURE']
+        self.assertEqual(len(armatures), 1)
+        self.assertEqual(sorted(b.name for b in bones_of(armatures[0]).bones), ["arm", "root", "spine"])
+        data = armatures[0].animation_data
+        assert data is not None and data.action is not None
+        start, end = data.action.frame_range
+        self.assertEqual(round(end - start) + 1, 31)
+
+    def test_godot_gltf_roundtrip(self) -> None:
+        obj = crate()
+        hulls = export.make_collision(obj, kind="CONVEX")
+        out = self.folder / "godot"
+        manifest = export.export_asset([obj], target="GODOT", out_dir=str(out), lods=(1.0, 0.5))
+        for name in ("Crate.glb", "Crate_LOD1.glb", "manifest.json"):
+            self.assertTrue((out / name).is_file(), name)
+        # Godot's import hint: convex collision shapes only.
+        self.assertEqual([c["name"] for c in manifest["collision"]],
+                         [f"UCX_Crate_{i:02d}-convcolonly" for i in range(len(hulls))])
+        # glTF and Godot: Y up, models facing +Z: Blender's (x, y, z) is (x, z, -y), in metres.
+        np.testing.assert_allclose(manifest["files"][0]["meshes"][0]["marker"], (0.5, 1.2, 0.8), atol=1e-6)
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+        np.testing.assert_allclose(checks_of(report, "Crate.glb", "scale Crate")["found"], (1.0, 1.2, 1.3), atol=1e-5)
+        self.assertEqual(checks_of(report, "Crate.glb", "hull count")["found"], len(hulls))
+        self.assertEqual(obj.name, "Crate")
+        self.assertIsNotNone(bpy.data.objects.get("UCX_Crate_00"))
+
+        # A skinned asset with an action file.
+        rig, body = rig_and_body()
+        _ = key_action(rig, "Walk", "spine", 31)
+        manifest = export.export_asset(body, target="GODOT", out_dir=str(self.folder / "godot_rig"))
+        self.assertEqual([a["file"] for a in manifest["animations"]], ["Body@Walk.glb"])
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+        self.assertEqual(checks_of(report, "Body@Walk.glb", "frames")["found"], 31)
+        self.assertEqual(checks_of(report, "Body.glb", "bone count")["found"], 3)
+
+    def test_unity_mask_map_packing(self) -> None:
+        obj = crate()
+        _ = export.make_lods(obj, ratios=(1.0, 0.5))
+        _ = export.make_collision(obj, kind="BOX")
+        out = self.folder / "unity"
+        manifest = export.export_asset([obj], target="UNITY", out_dir=str(out), textures=self._textures())
+        self.assertEqual(manifest["textures"], {"Albedo": "Crate_Albedo.png", "Normal": "Crate_Normal.png",
+                                                "MaskMap": "Crate_MaskMap.png"})
+        # HDRP mask map: metallic, occlusion, detail mask, smoothness (1 - roughness).
+        np.testing.assert_allclose(pixel(out / "Crate_MaskMap.png"), (1.0, 0.5, 1.0, 0.75), atol=1.5 / 255)
+        np.testing.assert_allclose(pixel(out / "Crate_Normal.png")[:3], (0.5, 0.5, 1.0), atol=1.5 / 255)
+        main = manifest["files"][0]
+        self.assertEqual(main["path"], "Crate.fbx")
+        self.assertIn("Crate_LOD0", main["nodes"])  # Unity's LOD Group naming
+        self.assertIn("Crate_LOD1", main["nodes"])
+        self.assertEqual([f["path"] for f in manifest["files"] if f["role"] == "collision"], ["Crate_Collision.fbx"])
+        # Unity: Y up, Z forward, left-handed: Blender's (x, y, z) is (-x, z, -y), in metres.
+        np.testing.assert_allclose(main["meshes"][0]["marker"], (-0.5, 1.2, 0.8), atol=1e-6)
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+        np.testing.assert_allclose(checks_of(report, "Crate.fbx", "scale Crate_LOD0")["found"], (1.0, 1.2, 1.3),
+                                   atol=1e-5)
+        self.assertEqual(checks_of(report, "", "lod count")["found"], 2)
+        self.assertEqual(obj.name, "Crate")
+
+    def test_ue_script_compiles(self) -> None:
+        obj = crate()
+        _ = export.make_lods(obj, ratios=(1.0, 0.5, 0.25))
+        out = self.folder / "script"
+        manifest = export.export_asset([obj], target="UE5", out_dir=str(out), textures=self._textures())
+        text = (out / "import_Crate.py").read_text()
+        code = compile(text, "import_Crate.py", "exec")
+        self.assertIsNotNone(code)
+        tree = ast.parse(text)
+        assigned = {target.id: node.value for node in tree.body if isinstance(node, ast.Assign)
+                    for target in node.targets if isinstance(target, ast.Name)}
+        embedded = ast.literal_eval(assigned["MANIFEST"])
+        on_disk = json.loads((out / "manifest.json").read_text())
+        self.assertEqual(json.loads(json.dumps(embedded)), on_disk)
+        self.assertEqual(ast.literal_eval(assigned["DESTINATION"]), "/Game/Crate")
+        for needed in ("import unreal", "FBXIT_STATIC_MESH", "set_lods_with_notification", "import_lod",
+                       "TC_NORMALMAP", "set_material_instance_texture_parameter_value"):
+            self.assertIn(needed, text)
+        self.assertEqual([lod["screen_size"] for lod in manifest["lods"]], [1.0, 0.5 ** 0.5, 0.5])
+
+    def test_materialx_validates(self) -> None:
+        maps = self.folder / "textures"
+        maps.mkdir()
+        base = bpy.data.images.load(png(maps / "T_BC.png", (0.8, 0.4, 0.2, 1.0)))
+        colorspace(base, 'sRGB')
+        orm = bpy.data.images.load(png(maps / "T_ORM.png", (1.0, 0.25, 0.0, 1.0)))
+        colorspace(orm, 'Non-Color')
+        normal = bpy.data.images.load(png(maps / "T_N.png", (0.5, 0.5, 1.0, 1.0)))
+        colorspace(normal, 'Non-Color')
+        material = bpy.data.materials.new("M_Crate")
+        tree = material.node_tree
+        assert tree is not None
+        bsdf = next(n for n in tree.nodes if isinstance(n, bpy.types.ShaderNodeBsdfPrincipled))
+        node_bc = tree.nodes.new("ShaderNodeTexImage")
+        assert isinstance(node_bc, bpy.types.ShaderNodeTexImage)
+        node_bc.image = base
+        node_orm = tree.nodes.new("ShaderNodeTexImage")
+        assert isinstance(node_orm, bpy.types.ShaderNodeTexImage)
+        node_orm.image = orm
+        split: Any = tree.nodes.new("ShaderNodeSeparateColor")
+        node_n = tree.nodes.new("ShaderNodeTexImage")
+        assert isinstance(node_n, bpy.types.ShaderNodeTexImage)
+        node_n.image = normal
+        mapping: Any = tree.nodes.new("ShaderNodeNormalMap")
+        inputs: Any = bsdf.inputs
+        _ = tree.links.new(cast(Any, node_bc.outputs)["Color"], inputs["Base Color"])
+        _ = tree.links.new(cast(Any, node_orm.outputs)["Color"], split.inputs[0])
+        _ = tree.links.new(split.outputs["Green"], inputs["Roughness"])
+        _ = tree.links.new(cast(Any, node_n.outputs)["Color"], mapping.inputs["Color"])
+        _ = tree.links.new(mapping.outputs["Normal"], inputs["Normal"])
+        inputs["Metallic"].default_value = 0.3
+
+        path = export.export_materialx(material, str(self.folder / "M_Crate.mtlx"))
+        valid, message = validate_materialx(path)
+        self.assertTrue(valid, message)
+        doc = mx.createDocument()
+        mx.readFromXmlFile(doc, str(path))
+        shader = doc.getNode("SR_M_Crate")
+        self.assertEqual(shader.getCategory(), "standard_surface")
+        self.assertEqual(shader.getInput("metalness").getValueString(), "0.3")
+        graph = doc.getNodeGraph("NG_M_Crate")
+        files = sorted(n.getInput("file").getValueString() for n in graph.getNodes("image"))
+        self.assertEqual(files, ["textures/T_BC.png", "textures/T_N.png", "textures/T_ORM.png"])
+        extracts = graph.getNodes("extract")
+        self.assertEqual([e.getInput("index").getValueString() for e in extracts], ["1"])
+        colour = next(n for n in graph.getNodes("image") if n.getInput("file").getValueString().endswith("BC.png"))
+        self.assertEqual(colour.getInput("file").getColorSpace(), "srgb_texture")
+
+        # A texture set: ORM split into roughness (G) and metalness (B); a DirectX normal flipped back.
+        path = export.export_materialx({"BC": str(maps / "T_BC.png"), "N": str(maps / "T_N.png"),
+                                        "ORM": str(maps / "T_ORM.png")}, str(self.folder / "set.mtlx"))
+        valid, message = validate_materialx(path)
+        self.assertTrue(valid, message)
+        doc = mx.createDocument()
+        mx.readFromXmlFile(doc, str(path))
+        graph = doc.getNodeGraph("NG_set")
+        self.assertEqual(sorted(e.getInput("index").getValueString() for e in graph.getNodes("extract")), ["1", "2"])
+        self.assertEqual(len(graph.getNodes("multiply")), 1)  # green flipped
+
+        # Strict: a procedural roughness is refused; not strict, its value is written.
+        noise = tree.nodes.new("ShaderNodeTexNoise")
+        _ = tree.links.new(noise.outputs["Fac"], inputs["Roughness"])
+        with self.assertRaisesRegex(ValueError, "Roughness"):
+            _ = export.export_materialx(material, str(self.folder / "strict.mtlx"))
+        self.assertFalse((self.folder / "strict.mtlx").exists())
+        path = export.export_materialx(material, str(self.folder / "loose.mtlx"), strict=False)
+        self.assertTrue(validate_materialx(path)[0])
+        with self.assertRaisesRegex(ValueError, "unknown texture key"):
+            _ = export.export_materialx({"albedo": "x.png"}, str(self.folder / "bad.mtlx"))
+
+
+if __name__ == "__main__":
+    unittest.main()

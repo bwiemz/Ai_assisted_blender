@@ -19,6 +19,8 @@ from typing import Any
 import bpy
 import numpy as np
 
+from ._records import owned
+
 __all__ = (
     "lod_record",
     "make_lods",
@@ -116,9 +118,8 @@ def _numbers(name: str, values: object, count: int | None = None) -> list[float]
 
 def _remove_old(obj: bpy.types.Object) -> None:
     """Remove the LOD levels an earlier ``make_lods`` made of ``obj``."""
-    for other in list(bpy.data.objects):
-        record = other.get("agent_lod")
-        if other is obj or record is None or not hasattr(record, "get") or record.get("of") != obj.name:
+    for other in owned(obj.name, "agent_lod"):
+        if other is obj:
             continue
         mesh = other.data
         bpy.data.objects.remove(other)

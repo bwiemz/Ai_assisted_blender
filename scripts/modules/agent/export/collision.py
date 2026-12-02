@@ -25,6 +25,8 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
+from ._records import owned
+
 __all__ = (
     "COLLISION_KINDS",
     "add_socket",
@@ -369,12 +371,7 @@ def _capsule(name: str, points: np.ndarray) -> bpy.types.Mesh:
 
 
 def _owned(obj: bpy.types.Object, key: str) -> list[bpy.types.Object]:
-    out: list[bpy.types.Object] = []
-    for other in bpy.data.objects:
-        record = other.get(key)
-        if record is not None and hasattr(record, "get") and record.get("of") == obj.name:
-            out.append(other)
-    return out
+    return owned(obj.name, key)
 
 
 def _discard(obj: bpy.types.Object) -> None:
