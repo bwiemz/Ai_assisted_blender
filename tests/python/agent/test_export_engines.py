@@ -321,8 +321,8 @@ class ExportEnginesTest(unittest.TestCase):
         self.assertTrue(checks_of(report, Path(main["path"]).name, "armature node")["ok"])
         self.assertEqual(rig.name, "Rig")
 
-        # A root with nothing deforming under it is not in the FBX: one root in the file, so no
-        # root node above it (Unreal would add it as a bone), and the check refuses as before.
+        # A root with nothing deforming under it is not in the file (deform bones only): one root
+        # there, so nothing to refuse and no root node above it (Unreal would add it as a bone).
         bpy.context.view_layer.objects.active = rig
         _ = bpy.ops.object.mode_set(mode='EDIT')
         data.edit_bones["spine"].parent = data.edit_bones["Hips"]
@@ -330,7 +330,20 @@ class ExportEnginesTest(unittest.TestCase):
         target.head, target.tail, target.use_deform = (0.0, 0.5, 0.0), (0.0, 0.5, 0.3), False
         _ = bpy.ops.object.mode_set(mode='OBJECT')
         self.assertFalse(export.checks.ue_root_node(data))
-        self.assertIn("MULTIPLE_ROOT_BONES", codes("UE5"))
+        self.assertEqual(export.checks.file_roots(data, "FBX"), ["Hips"])
+        for engine in export.TARGETS:
+            self.assertNotIn("MULTIPLE_ROOT_BONES", codes(engine))
+        manifest = export.export_asset([body], target="UE5", out_dir=str(out), animations=False)
+        main = manifest["files"][0]
+        self.assertEqual((main["armature_node"], main["bones"]["roots"]), ("Armature", ["Hips"]))
+        self.assertTrue(export.verify(manifest["manifest_path"])["ok"])
+        # glTF also keeps a bone an exported object rides: then it is a second root there only.
+        socket = bpy.data.objects.new("grip", None)
+        bpy.context.scene.collection.objects.link(socket)
+        socket.parent, socket.parent_type, socket.parent_bone = rig, 'BONE', "ik_target"
+        self.assertEqual(export.checks.file_roots(data, "GLTF", ["ik_target"]), ["Hips", "ik_target"])
+        self.assertIn("MULTIPLE_ROOT_BONES", {i.code for i in export.check([rig, body, socket], target="GODOT")})
+        self.assertNotIn("MULTIPLE_ROOT_BONES", {i.code for i in export.check([rig, body, socket], target="UE5")})
 
     def test_guards_keep_scene_and_folder_sound(self) -> None:
         obj = crate()

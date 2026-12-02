@@ -34,7 +34,16 @@ from ._read import FileScene
 from ._read import read as read_file
 from ._records import armature_of, owned, record
 from ._unreal import unreal_script
-from .checks import TARGETS, UE_ROOT, Issue, check, ue_root_node
+from .checks import (
+    FILE_FORMAT,
+    TARGETS,
+    UE_ROOT,
+    Issue,
+    check,
+    file_roots,
+    kept_bones,
+    ue_root_node,
+)
 from .collision import COLLISION_KINDS, add_socket, make_collision, socket_args
 from .lod import make_lods
 
@@ -69,7 +78,7 @@ EXPORT_SETTINGS: dict[str, dict[str, Any]] = {
         # so a model facing Blender's -Y faces +Y there, as Unreal's skeletal meshes do. Blender's
         # "All Local" scaling writes UnitScaleFactor 1 (centimetres) with the 100x on the root
         # nodes: 1 m reads 100 units whether or not the import's "Convert Scene Unit" is on.
-        "format": "FBX",
+        "format": FILE_FORMAT["UE5"],
         "fbx": {**_FBX_COMMON, "apply_unit_scale": True, "apply_scale_options": 'FBX_SCALE_NONE',
                 "bake_space_transform": False},
         "per_meter": 100.0,
@@ -88,7 +97,7 @@ EXPORT_SETTINGS: dict[str, dict[str, Any]] = {
         # Static meshes bake Blender's Z up into their data ("Apply Transform"), so they import
         # without a -90 degree X turn; Blender's exporter cannot do that for armatures. LOD levels
         # go in the one file as <mesh>_LOD0, _LOD1...: Unity makes a LOD Group from those names.
-        "format": "FBX",
+        "format": FILE_FORMAT["UNITY"],
         "fbx": {**_FBX_COMMON, "apply_unit_scale": True, "apply_scale_options": 'FBX_SCALE_ALL',
                 "bake_space_transform": True},
         "per_meter": 1.0,
@@ -101,7 +110,7 @@ EXPORT_SETTINGS: dict[str, dict[str, Any]] = {
         # Godot: Y up, right-handed, 1 unit = 1 m, models facing +Z (Vector3.MODEL_FRONT): glTF's
         # own axes, which Godot's importer keeps. A "-convcolonly" name suffix makes a node a
         # convex collision shape only. Godot makes its own LODs of each mesh as well.
-        "format": "GLTF",
+        "format": FILE_FORMAT["GODOT"],
         "gltf": {"export_format": 'GLB', "export_yup": True, "export_apply": True, "export_tangents": True,
                  "export_def_bones": True, "export_skins": True, "export_morph": True, "export_extras": False,
                  "export_image_format": 'NONE'},
@@ -352,30 +361,11 @@ def _expect_mesh(obj: bpy.types.Object, node: str, target: str) -> dict[str, Any
 
 
 def _bones(armature: bpy.types.Object, file_format: str, exported: Sequence[bpy.types.Object]) -> dict[str, Any]:
-    """The bones a file holds: FBX keeps deform bones and their parents; glTF keeps deform bones
-    and bones carrying exported objects, a dropped bone's children going to the nearest kept one."""
+    """The bones a file holds (``checks.kept_bones``): how many, and its root bones."""
     data = armature.data
     assert isinstance(data, bpy.types.Armature)
-    kept: set[str] = set()
-    if file_format == "FBX":
-        for bone in data.bones:
-            if bone.use_deform:
-                walk: bpy.types.Bone | None = bone
-                while walk is not None:
-                    kept.add(walk.name)
-                    walk = walk.parent
-    else:
-        carriers = {o.parent_bone for o in exported if o.parent is armature and o.parent_type == 'BONE'}
-        kept = {b.name for b in data.bones if b.use_deform or b.name in carriers}
-
-    def kept_parent(bone: bpy.types.Bone) -> bpy.types.Bone | None:
-        parent = bone.parent
-        while parent is not None and parent.name not in kept:
-            parent = parent.parent
-        return parent
-
-    roots = sorted(b.name for b in data.bones if b.name in kept and kept_parent(b) is None)
-    return {"count": len(kept), "roots": roots}
+    carriers = {o.parent_bone for o in exported if o.parent is armature and o.parent_type == 'BONE'}
+    return {"count": len(kept_bones(data, file_format, carriers)), "roots": file_roots(data, file_format, carriers)}
 
 
 # ---------------------------------------------------------------------------------------------

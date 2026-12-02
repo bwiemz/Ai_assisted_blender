@@ -25,16 +25,21 @@ import numpy as np
 from ._records import armature_of, follow_rename
 
 __all__ = (
+    "FILE_FORMAT",
     "MAX_INFLUENCES",
     "TARGETS",
     "UE_ROOT",
     "Issue",
     "check",
+    "file_roots",
     "fix",
+    "kept_bones",
 )
 
 #: Engines checked for.
 TARGETS: tuple[str, ...] = ("UE5", "UNITY", "GODOT")
+#: The file each engine's export writes, which decides the bones it holds (``kept_bones``).
+FILE_FORMAT: dict[str, str] = {"UE5": "FBX", "UNITY": "FBX", "GODOT": "GLTF"}
 #: Bone influences per vertex each engine takes by default: Unreal's skeletal mesh import keeps
 #: 8 (MAX_TOTAL_INFLUENCES is 12, but 8 is its default budget); Unity's Quality setting "Skin
 #: Weights" defaults to 4 bones; Godot reads glTF's JOINTS_0 (4) unless told to take 8.
@@ -115,19 +120,44 @@ def _scale_issue(obj: bpy.types.Object, target: str) -> Issue | None:
                  {"target": target, "scale": [x, y, z]})
 
 
+def kept_bones(data: bpy.types.Armature, file_format: str, carriers: Iterable[str] = ()) -> set[str]:
+    """The bones of ``data`` a ``file_format`` (``FBX`` or ``GLTF``) file holds, as the engine
+    exports write them (deform bones only): FBX keeps deform bones and their parents; glTF keeps
+    deform bones and ``carriers`` (bones exported objects are parented to)."""
+    if file_format == "FBX":
+        kept: set[str] = set()
+        for bone in data.bones:
+            walk: bpy.types.Bone | None = bone if bone.use_deform else None
+            while walk is not None and walk.name not in kept:
+                kept.add(walk.name)
+                walk = walk.parent
+        return kept
+    carried = set(carriers)
+    return {b.name for b in data.bones if b.use_deform or b.name in carried}
+
+
+def file_roots(data: bpy.types.Armature, file_format: str, carriers: Iterable[str] = ()) -> list[str]:
+    """The root bones of the skeleton a ``file_format`` file holds (see ``kept_bones``; a dropped
+    bone's children go to its nearest kept ancestor), sorted."""
+    kept = kept_bones(data, file_format, carriers)
+
+    def kept_parent(bone: bpy.types.Bone) -> bpy.types.Bone | None:
+        parent = bone.parent
+        while parent is not None and parent.name not in kept:
+            parent = parent.parent
+        return parent
+
+    return sorted(b.name for b in data.bones if b.name in kept and kept_parent(b) is None)
+
+
 def ue_root_node(data: bpy.types.Armature) -> bool:
     """Whether a UE5 export names the armature node ``UE_ROOT``, for Unreal to keep as the root
-    bone: the FBX holds several root bones (it keeps deform bones and their parents, so a root
-    with nothing deforming under it is not one) and no bone is named so (Unreal's names ignore
-    case)."""
-    def deforms(bone: bpy.types.Bone) -> bool:
-        return bone.use_deform or any(child.use_deform for child in bone.children_recursive)
-
-    roots = sum(1 for b in data.bones if b.parent is None and deforms(b))
-    return roots > 1 and all(b.name.lower() != UE_ROOT for b in data.bones)
+    bone: the FBX holds several root bones (``file_roots``: a root with nothing deforming under
+    it is not one) and no bone is named so (Unreal's names ignore case)."""
+    return len(file_roots(data, "FBX")) > 1 and all(b.name.lower() != UE_ROOT for b in data.bones)
 
 
-def _armature_issues(obj: bpy.types.Object, target: str) -> list[Issue]:
+def _armature_issues(obj: bpy.types.Object, target: str, objects: Sequence[bpy.types.Object]) -> list[Issue]:
     issues: list[Issue] = []
     data = obj.data
     assert isinstance(data, bpy.types.Armature)
@@ -139,11 +169,14 @@ def _armature_issues(obj: bpy.types.Object, target: str) -> list[Issue]:
                             f"{math.degrees(turned):.3g} degrees: the engine's root motion and sockets start from the "
                             "origin; move it there (apply location and rotation) with its meshes",
                             None, {"target": target}))
-    roots = [b.name for b in data.bones if b.parent is None]
+    # The roots of the skeleton the file holds: bones that deform nothing are not written.
+    carriers = {o.parent_bone for o in objects if o.parent is obj and o.parent_type == 'BONE'}
+    roots = file_roots(data, FILE_FORMAT[target], carriers)
     if len(roots) > 1 and not (target == "UE5" and ue_root_node(data)):
         issues.append(Issue("MULTIPLE_ROOT_BONES", obj.name,
-                            f"armature {obj.name!r} has {len(roots)} root bones ({', '.join(roots[:6])}); engines want "
-                            "one: parent them under a single root bone", None, {"target": target, "roots": roots}))
+                            f"armature {obj.name!r} has {len(roots)} root bones in the exported file "
+                            f"({', '.join(roots[:6])}); engines want one: parent them under a single root bone",
+                            None, {"target": target, "roots": roots}))
     weighted = _weighted_groups(obj)
     leaves = [b.name for b in data.bones if not b.children and _LEAF.search(b.name) and b.name not in weighted]
     if leaves:
@@ -248,7 +281,9 @@ def check(objects: Sequence[bpy.types.Object] | bpy.types.Object, *, target: str
     objects are checked for scale only). Codes:
 
     - ``SCALE_NEGATIVE``, ``SCALE_NON_UNIFORM``, ``SCALE_UNAPPLIED``: fixable (applied);
-    - ``ARMATURE_NOT_AT_ORIGIN``, ``MULTIPLE_ROOT_BONES``: need a person. For UE5, several root
+    - ``ARMATURE_NOT_AT_ORIGIN``, ``MULTIPLE_ROOT_BONES``: need a person. Root bones are those
+      of the skeleton the file holds (``file_roots``: bones that deform nothing, and in glTF
+      carry no object of ``objects``, are not written). For UE5, several root
       bones are fine unless a bone is named ``root`` (in any case): the export makes the
       armature node the root bone ``UE_ROOT`` above them, as Blender's FBX importer leaves an
       Unreal mannequin (see ``ue_root_node``);
@@ -263,12 +298,13 @@ def check(objects: Sequence[bpy.types.Object] | bpy.types.Object, *, target: str
     """
     target = _target(target)
     issues: list[Issue] = []
-    for obj in _objects(objects):
+    checked = _objects(objects)
+    for obj in checked:
         scale = _scale_issue(obj, target)
         if scale is not None:
             issues.append(scale)
         if obj.type == 'ARMATURE':
-            issues += _armature_issues(obj, target)
+            issues += _armature_issues(obj, target, checked)
         elif obj.type == 'MESH':
             issues += _mesh_issues(obj, target)
     return issues
