@@ -1,0 +1,166 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# unittest builds fixtures in setUp(), not __init__, so instance attributes set there are expected:
+# pyright: reportUninitializedInstanceVariable=false
+
+"""Mesh health report: topology classes, intersections, UV checks, edge cases, speed."""
+
+import time
+import unittest
+from collections.abc import Callable
+from typing import override
+
+import _agent
+import bmesh
+import bpy
+from bmesh.types import BMesh
+from mathutils import Matrix
+
+
+def mesh_from_bmesh(name: str, build: Callable[[BMesh], None]) -> bpy.types.Mesh:
+    bm = bmesh.new()
+    build(bm)
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    return mesh
+
+
+def cube(bm: BMesh, offset: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> None:
+    bmesh.ops.create_cube(bm, size=2.0, matrix=Matrix.Translation(offset))
+
+
+class MeshHealthTopologyTest(unittest.TestCase):
+    def test_cube(self) -> None:
+        r = _agent.mesh_health(mesh_from_bmesh("cube", cube))
+        self.assertEqual((r["verts"], r["faces"], r["quads"], r["tris"], r["ngons"]), (8, 6, 6, 0, 0))
+        self.assertEqual(r["poles"], {"3": 8, "5": 0, "6+": 0})
+        self.assertEqual(r["boundary_edges"], 0)
+        self.assertEqual(r["non_manifold_edges"], 0)
+        self.assertEqual(r["inconsistent_winding_edges"], 0)
+        self.assertEqual(r["islands"], 1)
+        self.assertEqual(r["self_intersections"]["pairs"], 0)
+        self.assertIsNone(r["uv"])
+
+    def test_overlapping_cubes_intersect(self) -> None:
+        def build(bm: BMesh) -> None:
+            cube(bm)
+            cube(bm, (0.5, 0.3, 0.2))
+
+        r = _agent.mesh_health(mesh_from_bmesh("two_cubes", build))
+        self.assertGreater(r["self_intersections"]["pairs"], 0)
+        self.assertEqual(r["islands"], 2)
+        self.assertLessEqual(len(r["self_intersections"]["sample"]), r["self_intersections"]["pairs"])
+
+    def test_grid_boundary_and_no_poles(self) -> None:
+        def build(bm: BMesh) -> None:
+            bmesh.ops.create_grid(bm, x_segments=4, y_segments=4, size=1.0)
+
+        r = _agent.mesh_health(mesh_from_bmesh("grid", build))
+        self.assertEqual(r["faces"], 16)
+        self.assertEqual(r["boundary_edges"], 16)
+        self.assertEqual(r["poles"], {"3": 0, "5": 0, "6+": 0})
+
+    def test_non_manifold_fan(self) -> None:
+        def build(bm: BMesh) -> None:
+            a = bm.verts.new((0, 0, 0))
+            b = bm.verts.new((1, 0, 0))
+            for p in ((0.5, 1, 0), (0.5, -1, 0), (0.5, 0, 1)):
+                bm.faces.new((a, b, bm.verts.new(p)))
+
+        r = _agent.mesh_health(mesh_from_bmesh("fan", build))
+        self.assertGreaterEqual(r["non_manifold_edges"], 1)
+
+    def test_flipped_face_breaks_winding(self) -> None:
+        def build(bm: BMesh) -> None:
+            cube(bm)
+            bm.faces.ensure_lookup_table()
+            bmesh.ops.reverse_faces(bm, faces=[bm.faces[0]])
+
+        r = _agent.mesh_health(mesh_from_bmesh("flipped", build))
+        self.assertEqual(r["inconsistent_winding_edges"], 4)
+
+    def test_ngon(self) -> None:
+        def build(bm: BMesh) -> None:
+            bmesh.ops.create_circle(bm, cap_ends=True, segments=12, radius=1.0)
+
+        r = _agent.mesh_health(mesh_from_bmesh("ngon", build))
+        self.assertEqual(r["ngons"], 1)
+
+    def test_empty_mesh(self) -> None:
+        r = _agent.mesh_health(bpy.data.meshes.new("empty"))
+        self.assertEqual((r["verts"], r["faces"], r["islands"]), (0, 0, 0))
+        self.assertEqual(r["self_intersections"]["pairs"], 0)
+
+    def test_wrong_type(self) -> None:
+        with self.assertRaises(TypeError):
+            # Deliberately the wrong type: the native module must reject it, not crash.
+            _agent.mesh_health(bpy.data.objects)  # pyright: ignore[reportArgumentType]
+
+
+class MeshHealthUVTest(unittest.TestCase):
+    obj: bpy.types.Object
+    mesh: bpy.types.Mesh
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.mesh.primitive_cube_add()
+        obj = bpy.context.active_object
+        assert obj is not None and isinstance(obj.data, bpy.types.Mesh)
+        self.obj = obj
+        self.mesh = obj.data
+
+    @override
+    def tearDown(self) -> None:
+        bpy.data.objects.remove(self.obj)
+
+    def test_default_cube_uvs(self) -> None:
+        r = _agent.mesh_health(self.mesh, uv_map="UVMap", texture_size=1024)
+        uv = r["uv"]
+        self.assertEqual(uv["overlapping_faces"], 0)
+        self.assertEqual(uv["flipped_faces"], 0)
+        self.assertIsNotNone(uv["texel_density"])
+        self.assertGreater(uv["texel_density"]["mean"], 0.0)
+
+    def test_stacked_uvs_overlap(self) -> None:
+        uvs = self.mesh.uv_layers["UVMap"].data
+        square = [(0, 0), (1, 0), (1, 1), (0, 1)]
+        for face in self.mesh.polygons:
+            for i, loop in enumerate(face.loop_indices):
+                uvs[loop].uv = square[i]
+        r = _agent.mesh_health(self.mesh, uv_map="UVMap")
+        self.assertEqual(r["uv"]["overlapping_faces"], 6)
+
+    def test_missing_uv_map(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            _agent.mesh_health(self.mesh, uv_map="Nope")
+        self.assertIn("Nope", str(ctx.exception))
+
+    def test_report_wrapper_world_density(self) -> None:
+        import agent
+
+        base = agent.health.report(self.obj, texture_size=1024)["uv"]["texel_density"]["mean"]
+        self.obj.scale = (2.0, 2.0, 2.0)
+        bpy.context.view_layer.update()
+        scaled = agent.health.report(self.obj, texture_size=1024)
+        self.assertAlmostEqual(scaled["uv"]["texel_density"]["mean"], base / 2.0, places=3)
+        self.assertEqual(scaled["object"], self.obj.name)
+
+
+class MeshHealthSpeedTest(unittest.TestCase):
+    def test_two_million_triangles(self) -> None:
+        def build(bm: BMesh) -> None:
+            bmesh.ops.create_grid(bm, x_segments=1000, y_segments=1000, size=1.0)
+            bmesh.ops.triangulate(bm, faces=bm.faces[:])
+
+        mesh = mesh_from_bmesh("big", build)
+        self.assertGreaterEqual(len(mesh.polygons), 1_990_000)
+        start = time.perf_counter()
+        r = _agent.mesh_health(mesh)
+        elapsed = time.perf_counter() - start
+        self.assertEqual(r["self_intersections"]["pairs"], 0)
+        self.assertLess(elapsed, 5.0, f"{elapsed:.2f} s")
+

@@ -71,6 +71,7 @@
 #include "../generic/blf_py_api.hh"
 #include "../generic/idprop_py_api.hh"
 #include "../generic/imbuf_py_api.hh"
+#include "../agent/agent_py_module.hh"
 #include "../gpu/gpu_py_api.hh"
 #include "../mathutils/mathutils.hh"
 
@@ -331,6 +332,7 @@ static _inittab bpy_internal_modules[] = {
     {"blf", BPyInit_blf},
     {"bl_math", BPyInit_bl_math},
     {"imbuf", BPyInit_imbuf},
+    {"_agent", BPyInit__agent},
     {"bmesh", BPyInit_bmesh},
 #if 0
     {"bmesh.types", BPyInit_bmesh_types},

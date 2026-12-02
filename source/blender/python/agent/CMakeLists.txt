@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# BlenderAgent native core: the `_agent` Python module.
+
+set(INC
+  .
+  ../../makesrna
+)
+
+set(INC_SYS
+)
+
+set(SRC
+  agent_mesh_health.cc
+  agent_py_module.cc
+  agent_py_util.cc
+
+  agent_py_module.hh
+  agent_py_util.hh
+)
+
+set(LIB
+  PRIVATE bf::blenkernel
+  PRIVATE bf::blenlib
+  PRIVATE bf::blenloader
+  PRIVATE bf::depsgraph
+  PRIVATE bf::dna
+  PRIVATE bf::intern::guardedalloc
+  PRIVATE bf::dependencies::optional::python
+  PRIVATE bf::dependencies::optional::tbb
+  bf_python_ext
+)
+
+if(WITH_QUADRIFLOW)
+  list(APPEND INC
+    ../../../../intern/quadriflow
+  )
+  list(APPEND LIB
+    bf_intern_quadriflow
+  )
+  add_definitions(-DWITH_QUADRIFLOW)
+endif()
+
+blender_add_lib(bf_python_agent "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")

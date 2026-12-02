@@ -1,0 +1,23 @@
+{
+  "//": "BlenderAgent: type checking for the agent toolkit only (the rest of Blender is not checked here). tools/agent/typing holds a symlink to scripts/modules/agent so 'agent' resolves without also exposing scripts/modules/bpy (untyped), which would shadow the fake-bpy-module stubs. tools/agent/stubs holds the stub for the native _agent module. Run tools/agent/typecheck.sh, which supplies the typing venv. Rules turned off: reportMissingModuleSource: _agent, bpy, mathutils and bmesh are compiled into Blender, only stubs exist. reportAny/reportExplicitAny: results are JSON-shaped dicts for MCP clients and bpy property values are dynamically typed. reportImplicitStringConcatenation: Blender wraps long messages that way. reportUnusedCallResult: bpy.ops and many data-API calls return status sets or objects that scripts ignore by design.",
+  "include": [
+    "scripts/modules/agent",
+    "scripts/addons_core/agent_bridge",
+    "tests/python/agent",
+    "tools/agent"
+  ],
+  "exclude": [
+    "tools/agent/mcp_server/.venv",
+    "tools/agent/typing"
+  ],
+  "extraPaths": [
+    "tools/agent/typing"
+  ],
+  "stubPath": "tools/agent/stubs",
+  "pythonVersion": "3.13",
+  "reportMissingModuleSource": "none",
+  "reportAny": "none",
+  "reportExplicitAny": "none",
+  "reportImplicitStringConcatenation": "none",
+  "reportUnusedCallResult": "none"
+}

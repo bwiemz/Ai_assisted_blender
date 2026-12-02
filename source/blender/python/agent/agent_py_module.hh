@@ -1,0 +1,29 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup pyagent
+ *
+ * The `_agent` module: BlenderAgent's native core. Each feature lives in its own
+ * `agent_<feature>.cc` and contributes its functions through the declarations below.
+ * Python code uses the `agent` package (scripts/modules/agent), which wraps these.
+ */
+
+#pragma once
+
+#include <Python.h>
+
+namespace blender::agent {
+
+/* Each feature file defines a nullptr-terminated method table. Declare a new feature's table
+ * here and list it in `feature_tables()` in agent_py_module.cc. */
+extern PyMethodDef mesh_health_methods[];
+
+}  // namespace blender::agent
+
+namespace blender {
+
+PyMODINIT_FUNC BPyInit__agent();
+
+}  // namespace blender
