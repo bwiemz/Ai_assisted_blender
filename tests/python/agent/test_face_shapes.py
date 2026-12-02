@@ -6,6 +6,7 @@
 
 """ARKit-52 face shapes on template heads."""
 
+import math
 import unittest
 from typing import ClassVar, override
 
@@ -14,7 +15,7 @@ import agent
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import kdtree
+from mathutils import Matrix, kdtree
 
 Positions = npt.NDArray[np.float64]
 
@@ -93,6 +94,48 @@ def intersections(obj: bpy.types.Object, co: Positions) -> int:
         bpy.data.meshes.remove(mesh)
 
 
+#: Which way each shape moves the face (template frame: +X the character's left, -Y forward,
+#: +Z up): shape -> (probe, axis, sign). The probe is a landmark, or "*" for the vertex that
+#: moves most (one-sided lip shapes leave the midline landmarks still); "normal" checks the move
+#: against the surface normal there.
+DIRECTIONS: dict[str, tuple[str, str, float]] = {
+    "eyeBlinkLeft": ("eye_top_L", "z", -1.0),
+    "eyeLookDownLeft": ("eye_top_L", "z", -1.0),
+    "eyeLookInLeft": ("eye_top_L", "x", -1.0),
+    "eyeLookOutLeft": ("eye_top_L", "x", 1.0),
+    "eyeLookUpLeft": ("eye_top_L", "z", 1.0),
+    "eyeSquintLeft": ("eye_bottom_L", "z", 1.0),
+    "eyeWideLeft": ("eye_top_L", "z", 1.0),
+    "jawForward": ("chin", "y", -1.0),
+    "jawLeft": ("chin", "x", 1.0),
+    "jawRight": ("chin", "x", -1.0),
+    "jawOpen": ("chin", "z", -1.0),
+    "mouthClose": ("lip_bottom", "z", 1.0),
+    "mouthFunnel": ("mouth_corner_L", "x", -1.0),
+    "mouthPucker": ("lip_top", "y", -1.0),
+    "mouthLeft": ("lip_top", "x", 1.0),
+    "mouthRight": ("lip_top", "x", -1.0),
+    "mouthSmileLeft": ("mouth_corner_L", "z", 1.0),
+    "mouthFrownLeft": ("mouth_corner_L", "z", -1.0),
+    "mouthDimpleLeft": ("mouth_corner_L", "y", 1.0),
+    "mouthStretchLeft": ("mouth_corner_L", "x", 1.0),
+    "mouthRollLower": ("lip_bottom", "y", 1.0),
+    "mouthRollUpper": ("lip_top", "y", 1.0),
+    "mouthShrugLower": ("lip_bottom", "z", 1.0),
+    "mouthShrugUpper": ("lip_top", "z", 1.0),
+    "mouthPressLeft": ("*", "y", 1.0),
+    "mouthLowerDownLeft": ("*", "z", -1.0),
+    "mouthUpperUpLeft": ("*", "z", 1.0),
+    "browDownLeft": ("*", "z", -1.0),
+    "browInnerUp": ("*", "z", 1.0),
+    "browOuterUpLeft": ("*", "z", 1.0),
+    "cheekPuff": ("*", "normal", 1.0),
+    "cheekSquintLeft": ("*", "z", 1.0),
+    "noseSneerLeft": ("*", "z", 1.0),
+    "tongueOut": ("chin", "z", -1.0),
+}
+
+
 def partner(name: str) -> str:
     return name[:-4] + "Right" if name.endswith("Left") else name[:-5] + "Left"
 
@@ -148,6 +191,22 @@ class FaceShapesTest(unittest.TestCase):
             if name.endswith("Left") and name not in WHOLE_FACE_SIDEWAYS:
                 moved = float(np.linalg.norm(delta(self.head, name)[right_side], axis=1).max())
                 self.assertLess(moved, 1e-6, name)
+
+    def test_every_shape_moves_the_right_way(self) -> None:
+        # Right shapes are covered by the mirror test.
+        self.assertEqual(sorted(DIRECTIONS), sorted(n for n in APPLE_52 if not n.endswith("Right") or
+                                                   n in ("jawRight", "mouthRight")))
+        mesh = mesh_of(self.head)
+        normals = np.zeros(len(mesh.vertices) * 3)
+        mesh.vertex_normals.foreach_get("vector", normals)
+        normals = normals.reshape(-1, 3)
+        for name, (probe, axis, sign) in DIRECTIONS.items():
+            with self.subTest(name):
+                d = delta(self.head, name)
+                v = int(np.argmax(np.linalg.norm(d, axis=1))) if probe == "*" else \
+                    int(self.head["agent_landmarks"][probe])
+                along = float(d[v] @ normals[v]) if axis == "normal" else float(d[v, "xyz".index(axis)])
+                self.assertGreater(sign * along, 1e-4 * HEAD, f"{probe} moves {along:+.5f} along {axis}")
 
     def test_blink_closes_the_eye(self) -> None:
         rest = key_positions(self.head, "Basis")
@@ -208,26 +267,70 @@ class FaceShapesOptionsTest(unittest.TestCase):
         self.assertEqual([k.name for k in keys.key_blocks], ["Basis", "jawOpen", "eyeBlinkLeft"])
         np.testing.assert_allclose(delta(head, "jawOpen"), 0.5 * full, atol=1e-7)
 
-    def test_works_on_a_fitted_head(self) -> None:
-        template = agent.retopo.anime_head(name="Template", subdivisions=1)
-        sculpt = agent.retopo.anime_head(name="Sculpt", subdivisions=2)
+    def test_works_on_a_fitted_head_in_another_space(self) -> None:
+        # A wider, flatter, taller sculpt, fitted twice: as built, and with its mesh Y-up and
+        # turned (its object is not), so the second fitted head's object space is not the
+        # template's. The shapes must be the same shapes, turned.
+        turn = np.array(Matrix.Rotation(math.radians(30.0), 3, 'Y') @ Matrix.Rotation(math.radians(-90.0), 3, 'X'))
+        shapes = ["eyeBlinkRight", "jawOpen", "jawLeft", "mouthPucker", "mouthSmileLeft", "browInnerUp"]
+        plain = self.fitted_head("Plain", np.eye(3), shapes)
+        turned = self.fitted_head("Turned", turn, shapes)
+        np.testing.assert_allclose(key_positions(turned, "Basis"), key_positions(plain, "Basis") @ turn.T,
+                                   atol=1e-5 * HEAD)
+        for name in shapes:
+            np.testing.assert_allclose(delta(turned, name), delta(plain, name) @ turn.T, atol=1e-5 * HEAD,
+                                       err_msg=name)
+
+        # And they do what they say along the turned head's own axes.
+        lm = {name: int(i) for name, i in turned["agent_landmarks"].items()}
+        rest = key_positions(turned, "Basis")
+        up = rest[lm["crown"]] - rest[lm["chin"]]
+        up /= np.linalg.norm(up)
+        left = rest[lm["eye_outer_L"]] - rest[lm["eye_outer_R"]]
+        left -= (left @ up) * up
+        left /= np.linalg.norm(left)
+        forward = np.cross(left, up)
+        closed = key_positions(turned, "eyeBlinkRight")
+        gap = (closed[lm["eye_top_R"]] - closed[lm["eye_bottom_R"]]) @ up
+        rest_gap = (rest[lm["eye_top_R"]] - rest[lm["eye_bottom_R"]]) @ up
+        self.assertLess(abs(float(gap)), 0.15 * float(rest_gap))
+        # The chin swings down and forward: 4% of the head along crown-to-chin.
+        self.assertLess(float(delta(turned, "jawOpen")[lm["chin"]] @ up), -0.04 * HEAD)
+        self.assertGreater(float(delta(turned, "jawLeft")[lm["chin"]] @ left), 0.02 * HEAD)
+        self.assertGreater(float(delta(turned, "mouthPucker")[lm["lip_top"]] @ forward), 0.005 * HEAD)
+
+    @staticmethod
+    def fitted_head(name: str, turn: Positions, shapes: list[str]) -> bpy.types.Object:
+        template = agent.retopo.anime_head(name=f"{name}Template", subdivisions=1)
+        sculpt = agent.retopo.anime_head(name=f"{name}Sculpt", subdivisions=2)
         mesh = mesh_of(sculpt)
-        co = positions(mesh) * np.array([1.15, 0.95, 1.05])  # a wider, flatter, taller head
+        co = (positions(mesh) * np.array([1.15, 0.95, 1.05])) @ turn.T
         mesh.vertices.foreach_set("co", co.reshape(-1))
         mesh.update()
         sculpt.location = (0.0, 0.0, 1.5)
         bpy.context.view_layer.update()
         index = sculpt["agent_landmarks"]
-        landmarks = {name: sculpt.matrix_world @ mesh.vertices[int(i)].co for name, i in index.items()}
+        landmarks = {n: sculpt.matrix_world @ mesh.vertices[int(i)].co for n, i in index.items()}
         fitted = agent.retopo.fit_template(template, sculpt, landmarks, iterations=10)
-        _ = agent.rig.add_arkit_shapes(fitted, only=["eyeBlinkRight", "jawOpen"])
-        lm = {name: int(i) for name, i in fitted["agent_landmarks"].items()}
-        closed = key_positions(fitted, "eyeBlinkRight")
-        rest = key_positions(fitted, "Basis")
-        gap = closed[lm["eye_top_R"], 2] - closed[lm["eye_bottom_R"], 2]
-        rest_gap = rest[lm["eye_top_R"], 2] - rest[lm["eye_bottom_R"], 2]
-        self.assertLess(abs(float(gap)), 0.15 * float(rest_gap))
-        self.assertLess(float(delta(fitted, "jawOpen")[lm["chin"], 2]), -0.05 * HEAD)
+        _ = agent.rig.add_arkit_shapes(fitted, only=shapes)
+        return fitted
+
+    def test_keys_follow_the_basis_key_and_keep_others(self) -> None:
+        head = agent.retopo.anime_head(name="Head", subdivisions=0)
+        _ = head.shape_key_add(name="Basis", from_mix=False)
+        mine = head.shape_key_add(name="mine", from_mix=False)
+        keys = mesh_of(head).shape_keys
+        assert keys is not None
+        # The basis key differs from the plain vertex positions: shapes must be made from it.
+        basis = key_positions(head, "Basis") + np.array([0.0, 0.0, 0.01])
+        keys.key_blocks["Basis"].data.foreach_set("co", basis.reshape(-1))
+        mine.data.foreach_set("co", (basis + 0.001).reshape(-1))
+        _ = agent.rig.add_arkit_shapes(head, only=["jawOpen"])
+        crown = int(head["agent_landmarks"]["crown"])
+        self.assertLess(float(np.abs(delta(head, "jawOpen")[crown]).max()), 1e-7)
+        self.assertLess(float(delta(head, "jawOpen")[int(head["agent_landmarks"]["chin"]), 2]), -0.05 * HEAD)
+        np.testing.assert_allclose(key_positions(head, "mine"), basis + 0.001, atol=1e-7)
+        self.assertEqual([k.name for k in keys.key_blocks], ["Basis", "mine", "jawOpen"])
 
     def test_refuses_bad_input(self) -> None:
         head = agent.retopo.anime_head(name="Head", subdivisions=0)
@@ -243,6 +346,11 @@ class FaceShapesOptionsTest(unittest.TestCase):
         self.assertIsNone(mesh_of(cube).shape_keys)
         with self.assertRaises(TypeError):
             _ = agent.rig.add_arkit_shapes(bpy.data.objects.new("Empty", None))
+        landmarks = dict(head["agent_landmarks"])
+        del landmarks["jaw_angle_L"]
+        head["agent_landmarks"] = landmarks
+        with self.assertRaises(ValueError):  # a head missing template data
+            _ = agent.rig.add_arkit_shapes(head)
         self.assertIsNone(mesh_of(head).shape_keys)
 
 

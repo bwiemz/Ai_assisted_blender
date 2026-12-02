@@ -34,7 +34,7 @@ import numpy.typing as npt
 from mathutils import kdtree
 
 from ..retopo._common import edge_pairs, mesh_object, positions
-from ..retopo.templates import TEMPLATE_ID
+from ..retopo.templates import LANDMARKS, TEMPLATE_ID
 
 __all__ = (
     "ARKIT_52",
@@ -69,6 +69,8 @@ _JAW_OPEN = math.radians(20.0)
 _BLINK_MEET = 0.2
 #: Neighbour-average passes over vertex-group weights.
 _GROUP_SMOOTHING = 2
+#: Vertex groups the recipes read.
+_GROUPS = ("eye_ring_L", "eye_ring_R", "mouth_ring", "jaw", "lip_lower")
 
 
 def _smoothstep(x: Array) -> Array:
@@ -154,6 +156,12 @@ class _Face:
         raw = obj.get("agent_landmarks")
         if raw is None:
             raise ValueError(f"{obj.name!r} has no agent_landmarks")
+        missing = [n for n in LANDMARKS if n not in raw] + \
+            [f"group {g}" for g in _GROUPS if obj.vertex_groups.get(g) is None]
+        if missing:
+            raise ValueError(f"{obj.name!r} lacks the template's {', '.join(missing)}")
+        if any(not 0 <= int(i) < len(mesh.vertices) for i in raw.values()):
+            raise ValueError(f"{obj.name!r}: agent_landmarks point past its {len(mesh.vertices)} vertices")
         keys = mesh.shape_keys
         if keys is not None:
             co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
@@ -161,6 +169,7 @@ class _Face:
             self.co: Array = co.reshape(-1, 3)
         else:
             self.co = positions(mesh)
+        self._distances: dict[int, Array] = {}
         self.edges = edge_pairs(mesh)
         normals = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
         mesh.vertex_normals.foreach_get("vector", normals)
@@ -247,12 +256,19 @@ class _Face:
         order = np.argsort(border_angle, kind="stable")
         field = np.column_stack([np.interp(angle, border_angle[order], moves[order, c], period=2.0 * math.pi)
                                  for c in range(3)])
-        tree = kdtree.KDTree(len(opening.border))
-        for i, p in enumerate(self.co[opening.border].tolist()):
-            tree.insert((p[0], p[1], p[2]), i)
-        tree.balance()
-        distance = np.array([tree.find((p[0], p[1], p[2]))[2] for p in self.co.tolist()], dtype=np.float64)
-        return field * _smoothstep(1.0 - distance / radius)[:, None]
+        return field * _smoothstep(1.0 - self._distance_to(opening) / radius)[:, None]
+
+    def _distance_to(self, opening: _Opening) -> Array:
+        """Each vertex's distance to the opening's border (cached: most shapes need it)."""
+        key = id(opening)
+        if key not in self._distances:
+            tree = kdtree.KDTree(len(opening.border))
+            for i, p in enumerate(self.co[opening.border].tolist()):
+                tree.insert((p[0], p[1], p[2]), i)
+            tree.balance()
+            self._distances[key] = np.array([tree.find((p[0], p[1], p[2]))[2] for p in self.co.tolist()],
+                                            dtype=np.float64)
+        return self._distances[key]
 
     def lids(self, side: str, upper: Array, lower: Array, radius_scale: float = 1.5) -> Array:
         """An eye's border moves given per border vertex for the upper and lower lid, spread."""
@@ -535,8 +551,9 @@ def add_arkit_shapes(
     :param only: Make only these shapes (names from ``ARKIT_52``), in this order.
     :return: The names of the keys made, in order.
     :raises TypeError: If ``head_obj`` is not a mesh object.
-    :raises ValueError: For a non-template head, a head in Edit mode, unknown names or an
-        intensity that is not positive.
+    :raises ValueError: For a non-template head (or one missing the template's landmarks, groups
+        or open eye and mouth borders), a head in Edit mode, unknown names or an intensity that
+        is not positive.
     """
     names = list(ARKIT_52) if only is None else list(dict.fromkeys(only))
     unknown = [n for n in names if n not in _RECIPES]
