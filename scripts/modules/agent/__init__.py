@@ -21,6 +21,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``skin``        voxel skinning, weight checks, deformation diagnostics
 - ``texture``     mesh maps, layer stacks, multi-channel bakes, channel packing
 - ``uv``          islands, texel density, straightening, packing, trim sheets
+- ``garment``     2D pattern garments: panels, seams, sewing and draping onto a body
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     # Add each submodule here when it is created.
     from . import checkpoint as checkpoint
     from . import face_sdf as face_sdf
+    from . import garment as garment
     from . import health as health
     from . import normals as normals
     from . import retopo as retopo
@@ -74,6 +76,7 @@ SUBMODULES: tuple[str, ...] = (
     "skin",
     "texture",
     "uv",
+    "garment",
 )
 
 
