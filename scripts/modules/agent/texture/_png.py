@@ -9,14 +9,18 @@ scene's output settings). Linear values, no colour management.
 
 from __future__ import annotations
 
+import os
 import struct
+import uuid
 import zlib
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
 
-__all__ = ("write_png",)
+__all__ = ("staged_writes", "write_png")
 
 # PNG colour types by channel count: grey, grey + alpha, RGB, RGBA.
 _COLOR_TYPES = {1: 0, 2: 4, 3: 2, 4: 6}
@@ -37,7 +41,7 @@ def write_png(filepath: str | Path, pixels: npt.ArrayLike, *, bit_depth: int = 1
     """
     if bit_depth not in (8, 16):
         raise ValueError(f"bit_depth must be 8 or 16, not {bit_depth}")
-    array = np.asarray(pixels, dtype=np.float64)
+    array = np.asarray(pixels, dtype=np.float32)  # exact enough for 16 bits, half float64's memory
     if array.ndim == 2:
         array = array[:, :, None]
     if array.ndim != 3 or array.shape[2] not in _COLOR_TYPES or array.shape[0] < 1 or array.shape[1] < 1:
@@ -45,7 +49,7 @@ def write_png(filepath: str | Path, pixels: npt.ArrayLike, *, bit_depth: int = 1
     if not np.isfinite(array).all():
         raise ValueError("pixels must be finite")
     height, width, channels = array.shape
-    top = (2 ** bit_depth) - 1
+    top = np.float32((2 ** bit_depth) - 1)
     levels = np.rint(np.clip(array[::-1], 0.0, 1.0) * top)  # PNG rows run top to bottom
     rows = levels.astype(">u2" if bit_depth == 16 else "u1").reshape(height, width * channels)
     # Filter type 0 (none) before every row.
@@ -56,3 +60,28 @@ def write_png(filepath: str | Path, pixels: npt.ArrayLike, *, bit_depth: int = 1
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", header) + _chunk(b"IDAT", zlib.compress(raw, 6))
                      + _chunk(b"IEND", b""))
     return path
+
+
+@contextmanager
+def staged_writes() -> Generator[Callable[[Path], Path], None, None]:
+    """
+    Write several files all at once or not at all: the block gets ``stage(path)``, which returns a
+    temporary path beside ``path`` to write instead. When the block ends, every staged file is
+    moved into place; if it raises, they are deleted and the real paths are left as they were.
+    """
+    pending: list[tuple[Path, Path]] = []
+    tag = uuid.uuid4().hex[:8]
+
+    def stage(path: Path) -> Path:
+        temporary = path.with_name(f".{path.name}.{tag}.tmp")
+        pending.append((temporary, path))
+        return temporary
+
+    try:
+        yield stage
+    except BaseException:
+        for temporary, _path in pending:
+            temporary.unlink(missing_ok=True)
+        raise
+    for temporary, path in pending:
+        os.replace(temporary, path)

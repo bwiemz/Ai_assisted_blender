@@ -149,6 +149,10 @@ class StackTest(LayerTestCase):
             self.stack.set("Rough", colour=1.0)
         with self.assertRaises(ValueError):
             self.stack.set("Rough", blend="BURN")
+        with self.assertRaises(TypeError):
+            self.stack.set("Rough", enabled="False")
+        with self.assertRaises(ValueError):
+            _ = self.stack.add_fill("x" * 61, {"metallic": 0.0})
         with self.assertRaises(ValueError):
             self.stack.remove("Nope")
         with self.assertRaises(IndexError):
@@ -195,6 +199,9 @@ class StackTest(LayerTestCase):
             _ = self.stack.add_gradient("Bad", "X", [(1.5, (0, 0, 0))])
         with self.assertRaises(ValueError):
             _ = self.stack.add_procedural("Bad", "NOISE", {}, {"normal": (0.0, 0.0, 1.0)})
+        for size in (0, 8193, 2.5, True):
+            with self.assertRaises(ValueError, msg=str(size)):
+                _ = self.stack.add_paint("Bad", size=size, channels=("roughness",))  # pyright: ignore[reportArgumentType]
         with self.assertRaises(TypeError):
             _ = LayerStack.create(self.obj)  # pyright: ignore[reportArgumentType]
         with self.assertRaises(ValueError):
@@ -286,6 +293,10 @@ class SourcesTest(LayerTestCase):
         bpy.data.images.remove(position)
         with self.assertRaises(ValueError):
             _ = self.stack.add_fill("More", {"metallic": 1.0})
+        images = sorted(i.name for i in bpy.data.images)
+        with self.assertRaises(ValueError):  # nor are its new paint images kept
+            _ = self.stack.add_paint("More", size=8, channels=("metallic",))
+        self.assertEqual(sorted(i.name for i in bpy.data.images), images)
         self.assertEqual(self.stack.layers(), layers)
         self.assertEqual(LayerStack.load(material_of(self.obj)).layers(), layers)
         self.stack.set("Wet", mask=None)
@@ -301,6 +312,9 @@ class NormalTest(LayerTestCase):
         self.stack = LayerStack.create(material_of(self.obj), ("base_color", "normal", "height"), bump_distance=0.5)
 
     def test_normal_layers_combine(self) -> None:
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.render.bake.normal_g = 'NEG_Y'  # the scene's own setting does not leak into the bake
         _ = self.stack.add_fill("Tilt X", {"normal": (0.6, 0.0, 0.8)})
         np.testing.assert_allclose(self.bake("normal")["normal"][32, 32, :3], (0.8, 0.5, 0.9), atol=0.01)
         _ = self.stack.add_fill("Tilt Y", {"normal": (0.0, 0.6, 0.8)})
@@ -318,6 +332,123 @@ class NormalTest(LayerTestCase):
         # Height rises 1 over the plane's 2 m, times the 0.5 m distance: slope 0.25 along +x.
         expected = np.array([-0.25, 0.0, 1.0]) / math.sqrt(1.0625)
         np.testing.assert_allclose(self.bake("normal")["normal"][32, 32, :3], expected * 0.5 + 0.5, atol=0.01)
+
+
+class OwnershipTest(LayerTestCase):
+    stack: LayerStack
+
+    def test_a_new_material_under_an_old_name(self) -> None:
+        _ = self.stack.add_fill("Red", {"base_color": (1.0, 0.0, 0.0)})
+        first = material_of(self.obj)
+        group = first.node_tree.nodes["AGT_base_color"].node_tree  # pyright: ignore[reportOptionalMemberAccess, reportAttributeAccessIssue]
+        first.name = "Renamed"  # not recompiled: its groups keep the old name
+        other = plane("Other")
+        material_of(other).name = "PlaneMat"
+        theirs = LayerStack.create(material_of(other))
+        _ = theirs.add_fill("Blue", {"base_color": (0.0, 0.0, 1.0)})
+        self.assertNotEqual(theirs.group_name("base_color"), group.name)
+        np.testing.assert_allclose(self.bake("base_color")["base_color"][32, 32, :3], (1.0, 0.0, 0.0), atol=2 / 255)
+        self.stack.compile()
+        self.assertEqual(self.stack.group_name("base_color"), "AGT_Renamed_base_color")
+        self.assertEqual(bpy.data.node_groups["AGT_Renamed_base_color"], group)  # the same group, renamed
+
+    def test_a_copied_material_gets_its_own_paint(self) -> None:
+        _ = self.stack.add_paint("Paint", size=SIZE, channels=("roughness",))
+        image = self.stack.paint_image("Paint", "roughness")
+        self.assertTrue(image.use_fake_user)
+        paint = np.zeros((SIZE, SIZE, 4), dtype=np.float32)
+        paint[:, : SIZE // 2] = (0.9, 0.9, 0.9, 1.0)
+        image.pixels.foreach_set(paint.reshape(-1).tolist())
+        original = material_of(self.obj)
+        duplicate = original.copy()
+        assert isinstance(duplicate, bpy.types.Material)
+        other = plane("Other")
+        other.material_slots[0].material = duplicate
+        theirs = LayerStack.load(duplicate)
+        theirs.compile()
+        copied = theirs.paint_image("Paint", "roughness")
+        self.assertNotEqual(copied, image)
+        pixels = np.zeros(SIZE * SIZE * 4, dtype=np.float32)
+        copied.pixels.foreach_get(pixels)
+        np.testing.assert_array_equal(pixels, paint.reshape(-1))
+        self.assertNotEqual(theirs.group_name("roughness"), self.stack.group_name("roughness"))
+        theirs.remove("Paint")
+        self.assertIn(image.name, bpy.data.images)
+        self.assertEqual(LayerStack.load(original).paint_image("Paint", "roughness"), image)
+        self.assertAlmostEqual(float(self.bake("roughness")["roughness"][32, 10, 0]), 0.9, delta=0.01)
+
+    def test_the_original_committing_first_keeps_its_own(self) -> None:
+        _ = self.stack.add_paint("Paint", size=SIZE, channels=("roughness",))
+        image = self.stack.paint_image("Paint", "roughness")
+        original = material_of(self.obj)
+        duplicate = original.copy()
+        assert isinstance(duplicate, bpy.types.Material)
+        _ = LayerStack.load(original).add_fill("More", {"metallic": 1.0})
+        self.assertEqual(LayerStack.load(original).paint_image("Paint", "roughness"), image)
+        self.assertNotEqual(LayerStack.load(duplicate).paint_image("Paint", "roughness"), image)
+
+    def test_a_copy_removing_a_layer_leaves_the_original_s_image(self) -> None:
+        _ = self.stack.add_paint("Paint", size=SIZE, channels=("roughness",))
+        image = self.stack.paint_image("Paint", "roughness")
+        duplicate = material_of(self.obj).copy()
+        assert isinstance(duplicate, bpy.types.Material)
+        LayerStack.load(duplicate).remove("Paint")  # before the copy ever compiled
+        self.assertIn(image.name, bpy.data.images)
+        self.assertEqual(self.stack.paint_image("Paint", "roughness"), image)
+
+    def test_create_again_cleans_up(self) -> None:
+        _ = self.stack.add_paint("Paint", size=SIZE, channels=("roughness",))
+        image_name = self.stack.paint_image("Paint", "roughness").name
+        kept = bpy.data.node_groups[self.stack.group_name("roughness")]
+        dropped = self.stack.group_name("metallic")
+        self.stack = LayerStack.create(material_of(self.obj), ("base_color", "roughness"))
+        self.assertNotIn(image_name, bpy.data.images)
+        self.assertNotIn(dropped, bpy.data.node_groups)
+        self.assertEqual(bpy.data.node_groups[self.stack.group_name("roughness")], kept)
+        _ = self.stack.add_paint("Paint", size=8, channels=("roughness",))  # a fresh image, of its own size
+        size = np.zeros(2, dtype=np.int32)
+        self.stack.paint_image("Paint", "roughness").size.foreach_get(size)
+        self.assertEqual(size.tolist(), [8, 8])
+
+    def test_colour_and_data_reads_of_one_file(self) -> None:
+        path = str(Path(self.folder.name) / "albedo.png")
+        stored = np.zeros((SIZE, SIZE, 3), dtype=np.float32)
+        stored[...] = (0.8, 0.4, 0.2)
+        _ = write_png(path, stored, bit_depth=8)
+        _ = self.stack.add_image("Albedo", path, {"base_color": "RGB"})
+        _ = self.stack.add_image("Rough", path, {"roughness": "G"})
+        colour = [i for i in bpy.data.images if i.filepath and not i.colorspace_settings.is_data]  # pyright: ignore[reportOptionalMemberAccess]
+        data = [i for i in bpy.data.images if i.filepath and i.colorspace_settings.is_data]  # pyright: ignore[reportOptionalMemberAccess]
+        self.assertEqual((len(colour), len(data)), (1, 1))
+        baked = self.bake("base_color", "roughness")
+        np.testing.assert_allclose(baked["base_color"][32, 32, :3], (0.8, 0.4, 0.2), atol=2 / 255)  # sRGB through
+        self.assertAlmostEqual(float(baked["roughness"][32, 32, 0]), 0.4, delta=0.01)  # the stored value
+        self.stack.compile()
+        self.assertEqual(len([i for i in bpy.data.images if i.filepath]), 2)  # reused, not loaded again
+        # An sRGB image by name cannot be read as data, and is left as it is.
+        painted = bpy.data.images.new("Painted", 4, 4)
+        with self.assertRaises(ValueError):
+            _ = self.stack.add_fill("Masked", {"metallic": 1.0}, mask=Mask("IMAGE", "Painted"))
+        self.assertFalse(painted.colorspace_settings.is_data)  # pyright: ignore[reportOptionalMemberAccess]
+
+    def test_long_material_names(self) -> None:
+        material = material_of(self.obj)
+        material.name = "M" * 250
+        self.stack = LayerStack.create(material, ("base_color", "shadow_threshold", "specular_mask"))
+        _ = self.stack.add_fill("Fill", {"shadow_threshold": 0.25, "specular_mask": 0.75})
+        _ = self.stack.add_paint("A" * 59, size=8, channels=("base_color",))
+        names = {c: self.stack.group_name(c) for c in self.stack.channels}
+        for channel, name in names.items():  # cut to fit, keeping the channel readable
+            self.assertLessEqual(len(name.encode()), 255)
+            self.assertTrue(name.endswith(f"_{channel}"), name)
+        groups = len(bpy.data.node_groups)
+        self.stack.compile()
+        self.stack.compile()
+        self.assertEqual(len(bpy.data.node_groups), groups)
+        self.assertEqual({c: self.stack.group_name(c) for c in self.stack.channels}, names)
+        baked = self.bake("shadow_threshold", "specular_mask")
+        self.assertAlmostEqual(float(baked["shadow_threshold"][32, 32, 0]), 0.25, delta=0.001)
+        self.assertAlmostEqual(float(baked["specular_mask"][32, 32, 0]), 0.75, delta=0.001)
 
 
 class BakeTest(LayerTestCase):
@@ -422,6 +553,7 @@ class BakeTest(LayerTestCase):
         assert tree is not None
         self.assertFalse([n for n in tree.nodes if n.bl_idname in ("ShaderNodeEmission", "ShaderNodeTexImage")])
         self.assertFalse([i for i in bpy.data.images if i.name.startswith("AGT_bake")])
+        self.assertEqual(list(Path(self.folder.name).iterdir()), [])  # the first channel's file too
         self.assertTrue(getattr(material, "cycles").use_bump_map_correction)  # noqa: B009
         after = np.zeros(loops * 2)
         bpy.data.meshes["Plane"].uv_layers["UVMap"].uv.foreach_get("vector", after)
@@ -467,7 +599,7 @@ class BakeTest(LayerTestCase):
         out = self.folder.name
         with self.assertRaises(TypeError):
             _ = bake(bpy.data.objects.new("Empty", None), out_dir=out)
-        for kwargs in ({"size": 0}, {"margin": -1}, {"device": "TPU"}, {"uv_map": "Nope"},
+        for kwargs in ({"size": 0}, {"size": 8193}, {"size": 64.0}, {"margin": -1}, {"device": "TPU"}, {"uv_map": "Nope"},
                        {"channels": ()}, {"channels": ("roughness", "roughness")}):
             with self.assertRaises(ValueError, msg=str(kwargs)):
                 _ = bake(self.obj, out_dir=out, **kwargs)  # pyright: ignore[reportArgumentType]

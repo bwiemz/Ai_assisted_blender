@@ -21,12 +21,14 @@ import numpy as np
 import numpy.typing as npt
 
 from ..checkpoint import transaction
-from ._png import write_png
+from ._png import staged_writes, write_png
 from .layers import CHANNELS, PBR_INPUTS, LayerStack
 
 __all__ = ("bake_channels",)
 
 Pixels = npt.NDArray[np.float32]
+
+_MAX_SIZE = 8192  # an RGBA float bake buffer of 8192^2 is 1 GiB
 
 
 def _srgb(linear: Pixels) -> Pixels:
@@ -106,6 +108,7 @@ def _route(material: bpy.types.Material, channel: str, image: bpy.types.Image) -
     tree = material.node_tree
     if tree is None:
         raise ValueError(f"material {material.name!r} has no node tree")
+    source = None if channel == "normal" else _channel_source(material, channel)  # may raise: before any change
     nodes, links = tree.nodes, tree.links
     target = nodes.new("ShaderNodeTexImage")
     assert isinstance(target, bpy.types.ShaderNodeTexImage)
@@ -120,7 +123,7 @@ def _route(material: bpy.types.Material, channel: str, image: bpy.types.Image) -
     correction = getattr(cycles, "use_bump_map_correction", None)
     if correction is not None:
         setattr(cycles, "use_bump_map_correction", False)  # noqa: B010 (registered by the Cycles add-on)
-    if channel != "normal":
+    if source is not None:
         output = next((n for n in nodes if n.bl_idname == "ShaderNodeOutputMaterial"
                        and getattr(n, "is_active_output", False)), None)
         if output is None:
@@ -131,7 +134,6 @@ def _route(material: bpy.types.Material, channel: str, image: bpy.types.Image) -
         emission = nodes.new("ShaderNodeEmission")
         added.append(emission)
         setattr(emission.inputs["Strength"], "default_value", 1.0)  # noqa: B010
-        source = _channel_source(material, channel)
         if isinstance(source, list):
             setattr(emission.inputs["Color"], "default_value", source)  # noqa: B010
         else:
@@ -196,7 +198,8 @@ def _run_bake(kind: Literal["NORMAL", "EMIT"], uv_map: str, margin: int) -> None
     """One Cycles bake of the active object into its materials' active image nodes."""
     result = bpy.ops.object.bake(type=kind, uv_layer=uv_map, margin=margin, margin_type='EXTEND', use_clear=True,
                                  target='IMAGE_TEXTURES', use_selected_to_active=False, normal_space='TANGENT',
-                                 save_mode='INTERNAL')
+                                 # Unset, these come from the scene's bake settings.
+                                 normal_r='POS_X', normal_g='POS_Y', normal_b='POS_Z', save_mode='INTERNAL')
     if 'FINISHED' not in result:
         raise RuntimeError(f"the {kind} bake did not finish: {result}")
 
@@ -231,7 +234,7 @@ def bake_channels(
     BSDF's input for base_color, roughness, metallic and emission; anything else the channel's
     default from ``CHANNELS``. The scene, materials, UVs and selection are left as they were;
     if the bake fails they are rolled back (``agent.checkpoint.RolledBack``; references to the
-    materials are then stale: look them up by name).
+    materials are then stale: look them up by name) and no file is written or replaced.
 
     Files are ``<object>_<channel>.png`` (the object name cleaned by ``bpy.path.clean_name``),
     or ``<object>_<channel>.<tile>.png`` per UDIM tile. COLOR channels are 8-bit sRGB; the others
@@ -267,8 +270,8 @@ def bake_channels(
                 raise ValueError(f"unknown channel {channel!r}; channels: {', '.join(CHANNELS)}")
         if not chosen or len(set(chosen)) != len(chosen):
             raise ValueError(f"channels must be distinct and not empty, not {chosen}")
-    if not 1 <= size <= 16384:
-        raise ValueError(f"size must be between 1 and 16384, not {size}")
+    if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= _MAX_SIZE:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise ValueError(f"size must be a whole number from 1 to {_MAX_SIZE}, not {size!r}")
     if margin < 0:
         raise ValueError(f"margin must not be negative, not {margin}")
     if device not in ("GPU", "CPU"):
@@ -287,7 +290,8 @@ def bake_channels(
     stem = bpy.path.clean_name(obj.name)
 
     results: dict[str, str] = {}
-    with transaction(), _bake_context(obj, device):
+    # Files appear only once every channel has baked.
+    with transaction(), _bake_context(obj, device), staged_writes() as stage:
         for channel in chosen:
             image = bpy.data.images.new(f"AGT_bake_{channel}", size, size, alpha=True, float_buffer=True,
                                         is_data=True)
@@ -300,7 +304,7 @@ def bake_channels(
                     pixels = np.zeros(size * size * 4, dtype=np.float32)
                     image.pixels.foreach_get(pixels)
                     name = f"{stem}_{channel}.png" if tile is None else f"{stem}_{channel}.{tile}.png"
-                    _write(channel, pixels.reshape(size, size, 4), folder / name)
+                    _write(channel, pixels.reshape(size, size, 4), stage(folder / name))
             finally:
                 bpy.data.images.remove(image)
             results[channel] = str(folder / (f"{stem}_{channel}.png" if not udim else f"{stem}_{channel}.<UDIM>.png"))
