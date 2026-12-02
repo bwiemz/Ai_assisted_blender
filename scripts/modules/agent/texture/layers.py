@@ -18,7 +18,7 @@ import hashlib
 import json
 import math
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -79,6 +79,7 @@ _STATE = "agent_layers"
 _VERSION = 1
 # The stack id tagged on the node groups and paint images a stack made: only those are its own.
 _OWNER = "agent_layers_owner"
+_SLOT = "agent_layers_slot"  # on paint images: "<layer>\n<channel>", so a renamed one is still found
 _MAX_NAME = 255  # bytes in an ID name (MAX_ID_NAME less the type code and the terminator)
 _MAX_LAYER_NAME = 64  # bytes
 _MAX_SIZE = 8192  # paint images: 8192^2 RGBA floats are 1 GiB
@@ -245,15 +246,15 @@ class LayerStack:
         if len(set(names)) != len(names):
             raise ValueError(f"channels lists a channel twice: {names}")
         previous = cls.load(material) if cls.has_stack(material) else None
-        state = {"version": _VERSION, "id": previous._state["id"] if previous else uuid.uuid4().hex,
+        # The old stack's groups are reused (and its paint images swept) unless this material is a
+        # copy, whose old stack is the original's.
+        inherit = previous is not None and not _is_copy(material, previous._state)
+        state = {"version": _VERSION, "id": previous._state["id"] if previous and inherit else uuid.uuid4().hex,
                  "material": material.name, "channels": names, "uv_map": str(uv_map),
                  "bump_distance": _float(bump_distance, "bump_distance"), "layers": [],
-                 "groups": dict(previous._state["groups"]) if previous else {}}
+                 "groups": dict(previous._state["groups"]) if previous and inherit else {}}
         stack = cls(material, previous._state if previous else state)
-        stack._commit(state)
-        if previous is not None:  # the old stack's paint images (ours: a copy's id changes on commit)
-            for layer in previous._state["layers"]:
-                _remove_owned(bpy.data.images, (layer.get("images") or {}).values(), stack._state["id"])
+        stack._commit(state, fresh=previous is None)
         return stack
 
     @classmethod
@@ -377,8 +378,10 @@ class LayerStack:
         if layer["kind"] != "PAINT" or channel not in layer["channels"]:
             raise ValueError(f"layer {name!r} has no paint image for {channel!r}")
         image = bpy.data.images.get(layer["images"][channel])
-        # Removed since, or this is a copied material still sharing the original's: claim one.
-        if not _owned(image, self._state["id"]) or _is_copy(self._material, self._state):
+        # Renamed or removed since, or this is a copied material still sharing the original's:
+        # claim one.
+        if (not _owned(image, self._state["id"]) or image.get(_SLOT) != _slot(name, channel)
+                or _is_copy(self._material, self._state)):
             self.compile()
             image = bpy.data.images.get(self._layer(name)["images"][channel])
         assert image is not None
@@ -388,12 +391,10 @@ class LayerStack:
 
     def remove(self, name: str) -> None:
         """Remove layer ``name`` (and its paint images)."""
-        layer = self._layer(name)
+        _ = self._layer(name)
         state = copy.deepcopy(self._state)
         state["layers"] = [entry for entry in state["layers"] if entry["name"] != name]
-        self._commit(state)
-        if layer["kind"] == "PAINT":
-            _remove_owned(bpy.data.images, layer["images"].values(), self._state["id"])
+        self._commit(state)  # its paint images go with it (``_sweep``)
 
     def move(self, name: str, index: int) -> None:
         """Move layer ``name`` to ``index`` (0 is the bottom; negative counts from the top)."""
@@ -485,6 +486,8 @@ class LayerStack:
                                "enabled": enabled, "mask": layer.get("mask")}
         if out["mask"] is not None:
             out["mask"] = _mask_dict(Mask.from_dict(out["mask"]))
+            if out["mask"]["kind"] == "IMAGE":
+                out["mask"]["source"] = _image_source(out["mask"]["source"])
         if kind == "FILL":
             values = layer["values"]
             if not values:
@@ -532,8 +535,9 @@ class LayerStack:
         scale = _float(layer["scale"], "scale")
         if scale <= 0.0:
             raise ValueError(f"scale must be positive, not {scale}")
-        _ = _image(str(layer["path"]), data=not colour)  # readable now, not at compile time
-        return {"path": str(layer["path"]), "channels": mapping, "projection": layer["projection"], "scale": scale}
+        source = _image_source(str(layer["path"]))
+        _ = _image(source, data=not colour)  # readable now, not at compile time
+        return {"path": source, "channels": mapping, "projection": layer["projection"], "scale": scale}
 
     def _validate_procedural(self, layer: Mapping[str, Any]) -> dict[str, Any]:
         kind = layer["procedural"]
@@ -572,23 +576,37 @@ class LayerStack:
         return {"axis": layer["axis"], "space": layer["space"], "channels": channels,
                 "stops": [[pos, color] for pos, color in stops]}
 
-    def _commit(self, state: dict[str, Any]) -> None:
-        """Store and compile ``state``; if compiling fails, the previous stack stays."""
+    def _commit(self, state: dict[str, Any], *, fresh: bool = False) -> None:
+        """
+        Store and compile ``state``, then sweep away what the stack no longer uses. If compiling
+        fails, the previous stack stays (``fresh``: the material had none, and is left with none).
+        """
         previous = self._state
         self._state = state
         created: list[bpy.types.Image] = []
         try:
-            _identify(self._material, state)
-            created = _claim_paint(self._material, state)
+            source_owner = _identify(self._material, state)
+            _claim_paint(self._material, state, created, source_owner)
             _compile(self)
         except BaseException:
             for image in created:
                 bpy.data.images.remove(image)
             self._state = previous
-            self._material[_STATE] = json.dumps(previous)
-            with contextlib.suppress(Exception):  # e.g. a mask image removed since: the first error says
-                _compile(self)
+            if fresh or state["id"] != previous["id"]:
+                # A new id (a fresh stack, or a copy's first commit): what it made goes, and the
+                # previous stack is not recompiled, as its datablocks may be the original's.
+                _remove_all_owned(state["id"])
+                if fresh:
+                    if _STATE in self._material:
+                        del self._material[_STATE]
+                else:
+                    self._material[_STATE] = json.dumps(previous)
+            else:
+                self._material[_STATE] = json.dumps(previous)
+                with contextlib.suppress(Exception):  # e.g. a mask image removed since: the first error says
+                    _compile(self)
             raise
+        _sweep(state)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -681,12 +699,37 @@ def _owned[T: bpy.types.ID](block: T | None, owner: str) -> TypeGuard[T]:
     return block is not None and block.get(_OWNER) == owner
 
 
-def _remove_owned(blocks: Any, names: Iterable[str], owner: str) -> None:
-    """Remove the data-blocks of ``blocks`` (e.g. ``bpy.data.images``) named ``names`` that ``owner`` made."""
-    for name in list(names):
-        block = blocks.get(name)
-        if _owned(block, owner):
-            blocks.remove(block)
+def _slot(layer: str, channel: str) -> str:
+    return f"{layer}\n{channel}"
+
+
+def _remove_all_owned(owner: str) -> None:
+    """Remove every node group and image ``owner`` made."""
+    for group in [g for g in bpy.data.node_groups if g.get(_OWNER) == owner]:
+        bpy.data.node_groups.remove(group)
+    for image in [i for i in bpy.data.images if i.get(_OWNER) == owner]:
+        bpy.data.images.remove(image)
+
+
+def _sweep(state: Mapping[str, Any]) -> None:
+    """Remove the stack's node groups it no longer uses and its paint images of layers it no
+    longer has."""
+    owner = state["id"]
+    groups = set(state["groups"].values())
+    for group in [g for g in bpy.data.node_groups if g.get(_OWNER) == owner and g.name not in groups and g.users == 0]:
+        bpy.data.node_groups.remove(group)
+    slots = {_slot(layer["name"], ch) for layer in state["layers"] if layer["kind"] == "PAINT" for ch in layer["channels"]}
+    for image in [i for i in bpy.data.images if i.get(_OWNER) == owner and i.get(_SLOT) not in slots]:
+        bpy.data.images.remove(image)
+
+
+def _image_source(source: str) -> str:
+    """An image source as stored: a file's absolute path (so the stack survives Save As), or an
+    image's name."""
+    if source.startswith("//") and not bpy.data.filepath:
+        raise ValueError(f"{source!r} is relative to the .blend file, which is not saved: give an absolute path")
+    path = Path(bpy.path.abspath(source))
+    return str(path.resolve()) if path.is_file() else source
 
 
 def _id_name(material: str, suffix: str) -> str:
@@ -718,41 +761,65 @@ def _is_copy(material: bpy.types.Material, state: Mapping[str, Any]) -> bool:
         other != material and _stack_id(other) == state["id"] for other in bpy.data.materials)
 
 
-def _identify(material: bpy.types.Material, state: dict[str, Any]) -> None:
-    """Give a copied material's stack an id of its own, so it makes its own groups and images."""
+def _identify(material: bpy.types.Material, state: dict[str, Any]) -> str:
+    """Give a copied material's stack an id of its own, so it makes its own groups and images.
+    Returns the id it had (whose paint images a copy's are copied from)."""
+    old = str(state["id"])
     if _is_copy(material, state):
         state["id"] = uuid.uuid4().hex
     state["material"] = material.name
+    return old
 
 
-def _claim_paint(material: bpy.types.Material, state: dict[str, Any]) -> list[bpy.types.Image]:
+def _claim_paint(material: bpy.types.Material, state: dict[str, Any], created: list[bpy.types.Image],
+                 source_owner: str) -> None:
     """
-    Give every paint layer channel an image of the stack's own: a new transparent one, or a copy
-    of the pixels of one another stack made (a copied material's). Returns the images made.
+    Give every paint layer channel an image of the stack's own, found by its tags (it may have
+    been renamed), else a new one: a copy of the pixels of ``source_owner``'s (the original of a
+    copied material), or transparent. New images are added to ``created`` as they are made.
     """
-    created: list[bpy.types.Image] = []
+    owner = state["id"]
+    mine: dict[str, bpy.types.Image] = {}
+    sources: dict[str, bpy.types.Image] = {}
+    for image in bpy.data.images:
+        slot = image.get(_SLOT)
+        if isinstance(slot, str):
+            if image.get(_OWNER) == owner:
+                _ = mine.setdefault(slot, image)
+            elif image.get(_OWNER) == source_owner:
+                _ = sources.setdefault(slot, image)
     for layer in state["layers"]:
         if layer["kind"] != "PAINT":
             continue
         size = int(layer["size"])
         for channel in layer["channels"]:
+            slot = _slot(layer["name"], channel)
             current = bpy.data.images.get(layer["images"].get(channel, ""))
-            if _owned(current, state["id"]):
+            if _owned(current, owner) and current.get(_SLOT) == slot:
                 continue
+            if slot in mine:  # renamed
+                layer["images"][channel] = mine[slot].name
+                continue
+            source = sources.get(slot)  # by its tags: a name may now be another image's
             image = bpy.data.images.new(_id_name(material.name, f"{layer['name']}_{channel}"), size, size,
                                         alpha=True, float_buffer=True)
             created.append(image)
-            if current is not None and tuple(current.size) == (size, size):
+            image[_OWNER], image[_SLOT] = owner, slot
+            image.use_fake_user = True  # often the only copy of the painting
+            if source is not None and _image_size(source) == (size, size):
                 pixels = np.zeros(size * size * 4, dtype=np.float32)
-                current.pixels.foreach_get(pixels)
+                source.pixels.foreach_get(pixels)
                 image.pixels.foreach_set(pixels)  # pyright: ignore[reportArgumentType] (takes any buffer; a list would cost GBs)
             else:
                 # Transparent: unpainted texels leave the layers below. (Missing from the Image stub.)
                 setattr(image, "generated_color", (0.0, 0.0, 0.0, 0.0))  # noqa: B010
-            image[_OWNER] = state["id"]
-            image.use_fake_user = True  # often the only copy of the painting
             layer["images"][channel] = image.name
-    return created
+
+
+def _image_size(image: bpy.types.Image) -> tuple[int, int]:
+    size = np.zeros(2, dtype=np.int32)
+    image.size.foreach_get(size)
+    return int(size[0]), int(size[1])
 
 
 def _mask_source(mask: Mask) -> bpy.types.Image | None:
@@ -1039,7 +1106,6 @@ def _normal_blend(g: _Graph, key: str, current: str, value: str | list[float], f
 
 def _compile(stack: LayerStack) -> None:
     material = stack.material
-    old_groups = list(stack._state["groups"].values())  # pyright: ignore[reportPrivateUsage]
     groups = {channel: _channel_group(stack, channel) for channel in stack.channels}
     stack._state["groups"] = {channel: group.name for channel, group in groups.items()}  # pyright: ignore[reportPrivateUsage]
     material[_STATE] = json.dumps(stack._state)  # pyright: ignore[reportPrivateUsage]
@@ -1071,9 +1137,4 @@ def _compile(stack: LayerStack) -> None:
     if normal is not None:
         g.link(normal, "Principled BSDF.Normal")
     g.build(material)
-    # Our groups of channels the stack no longer has.
-    for name in old_groups:
-        group = bpy.data.node_groups.get(name)
-        if _owned(group, stack._state["id"]) and group not in groups.values() and group.users == 0:  # pyright: ignore[reportPrivateUsage]
-            bpy.data.node_groups.remove(group)
 

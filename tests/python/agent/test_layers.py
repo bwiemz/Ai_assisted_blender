@@ -15,6 +15,7 @@ from typing import override
 from unittest import mock
 
 import agent
+import agent.texture.layers as layers_module
 import bpy
 import numpy as np
 import numpy.typing as npt
@@ -395,6 +396,119 @@ class OwnershipTest(LayerTestCase):
         LayerStack.load(duplicate).remove("Paint")  # before the copy ever compiled
         self.assertIn(image.name, bpy.data.images)
         self.assertEqual(self.stack.paint_image("Paint", "roughness"), image)
+
+    def test_create_on_a_copy_leaves_the_original(self) -> None:
+        _ = self.stack.add_paint("Paint", size=SIZE, channels=("roughness",))
+        image = self.stack.paint_image("Paint", "roughness")
+        paint = np.full((SIZE * SIZE, 4), 0.9, dtype=np.float32)
+        paint[:, 3] = 1.0
+        image.pixels.foreach_set(paint.reshape(-1).tolist())
+        original = material_of(self.obj)
+        groups = {c: self.stack.group_name(c) for c in self.stack.channels}
+        duplicate = original.copy()
+        assert isinstance(duplicate, bpy.types.Material)
+        theirs = LayerStack.create(duplicate, ("base_color", "roughness"))
+        self.assertIn(image.name, bpy.data.images)
+        for channel, name in groups.items():
+            self.assertEqual(original.node_tree.nodes[f"AGT_{channel}"].node_tree.name, name)  # pyright: ignore[reportOptionalMemberAccess, reportAttributeAccessIssue]
+        self.assertNotEqual(theirs.group_name("roughness"), groups["roughness"])
+        self.assertAlmostEqual(float(self.bake("roughness")["roughness"][32, 32, 0]), 0.9, delta=0.01)
+
+    def test_a_renamed_paint_image_is_still_found(self) -> None:
+        _ = self.stack.add_paint("Paint", size=SIZE, channels=("roughness",))
+        image = self.stack.paint_image("Paint", "roughness")
+        image.name = "My painting"
+        self.assertEqual(self.stack.paint_image("Paint", "roughness"), image)
+        self.assertEqual(self.stack.layers()[0]["images"]["roughness"], "My painting")
+        self.stack.remove("Paint")
+        self.assertNotIn("My painting", bpy.data.images)
+
+    def test_a_failed_commit_on_a_copy_leaves_the_original(self) -> None:
+        position = agent.texture.bake_mesh_maps(self.obj, size=SIZE, maps=("POSITION",))["POSITION"]
+        _ = self.stack.add_fill("Wet", {"roughness": 1.0}, mask=Mask("MESH_MAP", position.name))
+        groups = {c: self.stack.group_name(c) for c in self.stack.channels}
+        duplicate = material_of(self.obj).copy()
+        assert isinstance(duplicate, bpy.types.Material)
+        count = len(bpy.data.node_groups)
+        bpy.data.images.remove(position)
+        with self.assertRaises(ValueError):
+            _ = LayerStack.load(duplicate).add_fill("More", {"metallic": 1.0})
+        self.assertEqual(len(bpy.data.node_groups), count)
+        self.assertEqual({c: bpy.data.node_groups[n].name for c, n in groups.items()}, groups)
+        self.assertEqual(LayerStack.load(duplicate).layers(), self.stack.layers())
+
+    def test_a_failed_create_leaves_no_stack(self) -> None:
+        groups = len(bpy.data.node_groups)
+        graph = layers_module._Graph  # pyright: ignore[reportPrivateUsage]
+        build = graph.build
+
+        def fail_on_the_material(self: object, tree: bpy.types.NodeTree | bpy.types.Material) -> object:
+            if not isinstance(tree, bpy.types.Material):
+                return build(self, tree)  # pyright: ignore[reportArgumentType]
+            raise RuntimeError("injected")
+
+        # Failing before anything is made, after the groups are, and after the state is stored too.
+        cases = {"compile": mock.patch.object(layers_module, "_compile", side_effect=RuntimeError("injected")),
+                 "groups": mock.patch.object(graph, "build", side_effect=RuntimeError("injected")),
+                 "material": mock.patch.object(graph, "build", fail_on_the_material)}
+        for case, patch in cases.items():
+            with self.subTest(case):
+                material = bpy.data.materials.new(f"Fresh {case}")
+                with patch, self.assertRaises(RuntimeError):
+                    _ = LayerStack.create(material)
+                self.assertFalse(LayerStack.has_stack(material))
+                self.assertEqual(len(bpy.data.node_groups), groups)
+
+    def test_a_dropped_channel_s_group_stays_while_a_copy_uses_it(self) -> None:
+        dropped = self.stack.group_name("metallic")
+        duplicate = material_of(self.obj).copy()
+        assert isinstance(duplicate, bpy.types.Material)
+        self.stack = LayerStack.create(material_of(self.obj), ("base_color", "roughness"))
+        self.assertIn(dropped, bpy.data.node_groups)  # the uncompiled copy still uses it
+        LayerStack.load(duplicate).compile()  # now it has its own
+        self.stack.compile()
+        self.assertNotIn(dropped, bpy.data.node_groups)
+
+    def test_a_copy_after_a_rename_copies_the_painting(self) -> None:
+        _ = self.stack.add_paint("Paint", size=SIZE, channels=("roughness",))
+        image = self.stack.paint_image("Paint", "roughness")
+        paint = np.full((SIZE * SIZE, 4), 0.7, dtype=np.float32)
+        image.pixels.foreach_set(paint.reshape(-1).tolist())
+        image.name = "Renamed painting"  # the stored name is now stale
+        duplicate = material_of(self.obj).copy()
+        assert isinstance(duplicate, bpy.types.Material)
+        copied = LayerStack.load(duplicate).paint_image("Paint", "roughness")
+        self.assertNotEqual(copied, image)
+        pixels = np.zeros(SIZE * SIZE * 4, dtype=np.float32)
+        copied.pixels.foreach_get(pixels)
+        np.testing.assert_allclose(pixels, paint.reshape(-1), atol=1e-6)
+
+    def test_swapped_paint_image_names(self) -> None:
+        _ = self.stack.add_paint("A", size=SIZE, channels=("roughness",))
+        _ = self.stack.add_paint("B", size=SIZE, channels=("roughness",))
+        a, b = self.stack.paint_image("A", "roughness"), self.stack.paint_image("B", "roughness")
+        a_name, b_name = a.name, b.name
+        a.name = "swap"
+        b.name = a_name
+        a.name = b_name
+        self.assertEqual(self.stack.paint_image("A", "roughness"), a)
+        self.assertEqual(self.stack.paint_image("B", "roughness"), b)
+        self.assertEqual(self.stack.layers()[0]["images"]["roughness"], b_name)
+
+    def test_image_paths_are_stored_absolute(self) -> None:
+        with self.assertRaisesRegex(ValueError, "not saved"):  # relative to an unsaved file
+            _ = self.stack.add_image("Rel", "//albedo.png", {"base_color": "RGB"})
+        folder = Path(self.folder.name)
+        _ = write_png(folder / "albedo.png", np.full((4, 4, 3), 0.5), bit_depth=8)
+        _ = bpy.ops.wm.save_as_mainfile(filepath=str(folder / "scene.blend"))
+        _ = self.stack.add_image("Rel", "//albedo.png", {"base_color": "RGB"})
+        _ = self.stack.add_fill("Masked", {"roughness": 1.0}, mask=Mask("IMAGE", "//albedo.png"))
+        absolute = str((folder / "albedo.png").resolve())
+        self.assertEqual(self.stack.layers()[0]["path"], absolute)
+        self.assertEqual(self.stack.layers()[1]["mask"]["source"], absolute)
+        (folder / "elsewhere").mkdir()
+        _ = bpy.ops.wm.save_as_mainfile(filepath=str(folder / "elsewhere" / "scene.blend"))
+        self.stack.compile()  # still finds the file
 
     def test_create_again_cleans_up(self) -> None:
         _ = self.stack.add_paint("Paint", size=SIZE, channels=("roughness",))

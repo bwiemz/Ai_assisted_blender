@@ -65,23 +65,22 @@ def write_png(filepath: str | Path, pixels: npt.ArrayLike, *, bit_depth: int = 1
 @contextmanager
 def staged_writes() -> Generator[Callable[[Path], Path], None, None]:
     """
-    Write several files all at once or not at all: the block gets ``stage(path)``, which returns a
-    temporary path beside ``path`` to write instead. When the block ends, every staged file is
-    moved into place; if it raises, they are deleted and the real paths are left as they were.
+    Write several files together: the block gets ``stage(path)``, which returns a temporary path
+    beside ``path`` to write instead (the same one for the same path). If the block raises, the
+    temporary files are deleted and the real paths left as they were; when it ends, each is
+    renamed into place. (Should a rename itself fail, the files renamed before it stay, and the
+    rest are deleted.)
     """
-    pending: list[tuple[Path, Path]] = []
+    pending: dict[Path, Path] = {}
     tag = uuid.uuid4().hex[:8]
 
     def stage(path: Path) -> Path:
-        temporary = path.with_name(f".{path.name}.{tag}.tmp")
-        pending.append((temporary, path))
-        return temporary
+        return pending.setdefault(path, path.with_name(f".{path.name}.{tag}.tmp"))
 
     try:
         yield stage
-    except BaseException:
-        for temporary, _path in pending:
-            temporary.unlink(missing_ok=True)
-        raise
-    for temporary, path in pending:
-        os.replace(temporary, path)
+        for path, temporary in pending.items():
+            os.replace(temporary, path)
+    finally:
+        for temporary in pending.values():
+            temporary.unlink(missing_ok=True)  # all of them on failure; none left after success

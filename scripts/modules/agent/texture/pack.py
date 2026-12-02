@@ -96,11 +96,16 @@ def _array(value: npt.ArrayLike, what: str) -> Pixels:
     return np.concatenate((rgb, alpha), axis=2)
 
 
-def _resize(pixels: Pixels, height: int, width: int) -> Pixels:
-    """Bilinear resampling between texel centres (edges clamped)."""
+def _resize(pixels: Pixels, height: int, width: int, resample: str = "LINEAR") -> Pixels:
+    """Bilinear (``LINEAR``) or nearest-texel (``NEAREST``) resampling between texel centres,
+    edges clamped."""
     h, w = pixels.shape[:2]
     if (h, w) == (height, width):
         return pixels
+    if resample == "NEAREST":
+        rows = np.minimum(((np.arange(height) + 0.5) * h / height).astype(np.int64), h - 1)
+        columns = np.minimum(((np.arange(width) + 0.5) * w / width).astype(np.int64), w - 1)
+        return pixels[rows][:, columns]
 
     def axis(count: int, source: int) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], Pixels]:
         position = np.clip((np.arange(count) + 0.5) * source / count - 0.5, 0.0, source - 1)
@@ -158,13 +163,16 @@ def _layout(layout: str | Mapping[str, str], sources: Mapping[str, object]) -> d
         if layout not in PRESETS:
             raise ValueError(f"unknown layout {layout!r}{suggest(layout, PRESETS)}; presets: {', '.join(PRESETS)}")
         layout = PRESETS[layout]
-    if not layout or any(key not in _COMPONENTS for key in layout):
+    if not layout or any(key not in tuple(_COMPONENTS) for key in layout):
         raise ValueError(f"a layout maps some of R, G, B, A to sources, not {dict(layout)}")
     resolved: dict[str, tuple[str, int | None]] = {}
     for key in _COMPONENTS:
         if key not in layout:
             continue
-        name, dot, component = str(layout[key]).partition(".")
+        value = str(layout[key])
+        name, dot, component = (value, "", "") if value in sources else value.rpartition(".")
+        if not dot:
+            name = value
         if name not in sources:
             raise ValueError(f"layout {key}: no source {name!r}{suggest(name, sources)}; sources: {', '.join(sources)}")
         if dot and (len(component) != 1 or component not in _COMPONENTS):
@@ -177,7 +185,10 @@ def _size(size: int | tuple[int, int] | None) -> tuple[int, int] | None:
     """(height, width) from ``size`` (a side, or (width, height))."""
     if size is None:
         return None
-    sides = (size, size) if isinstance(size, int) else tuple(size)
+    sides: tuple[object, ...] = (
+        (size, size) if isinstance(size, int)
+        else tuple(size) if isinstance(size, tuple | list)  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        else ())
     if len(sides) != 2 or not all(isinstance(s, int) and not isinstance(s, bool) and 1 <= s <= 8192 for s in sides):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise ValueError(f"size must be a side or (width, height) from 1 to 8192, not {size!r}")
     return sides[1], sides[0]
@@ -191,6 +202,7 @@ def pack(
     size: int | tuple[int, int] | None = None,
     bit_depth: int = 8,
     invert: Collection[str] = (),
+    resample: str = "LINEAR",
 ) -> str:
     """
     Pack sources into the components of one PNG.
@@ -206,6 +218,8 @@ def pack(
         sources must share one size.
     :param bit_depth: 8 or 16 bits per component.
     :param invert: Output components to write as 1 - the value (e.g. ``{"G"}`` for gloss).
+    :param resample: ``LINEAR`` or ``NEAREST`` (for IDs and masks, whose values must not blend),
+        when ``size`` differs from a source's.
     :return: The path written (with ``<UDIM>`` for the tile).
     :raises TypeError: For a string ``invert``.
     :raises ValueError: For an unknown preset or source, a bad layout, size, bit depth or path,
@@ -213,11 +227,15 @@ def pack(
         unreadable or non-finite sources. Nothing is written then.
     """
     with staged_writes() as stage:
-        return _pack(sources, layout, filepath, size=size, bit_depth=bit_depth, invert=invert, stage=stage)
+        return _pack(sources, layout, filepath, size=size, bit_depth=bit_depth, invert=invert, resample=resample,
+                     stage=stage)
 
 
 def _pack(sources: Mapping[str, str | npt.ArrayLike | float], layout: str | Mapping[str, str], filepath: str, *,
-          size: int | tuple[int, int] | None, bit_depth: int, invert: Collection[str], stage: Stage) -> str:
+          size: int | tuple[int, int] | None, bit_depth: int, invert: Collection[str], stage: Stage,
+          resample: str = "LINEAR") -> str:
+    if resample not in ("LINEAR", "NEAREST"):
+        raise ValueError(f"resample must be 'LINEAR' or 'NEAREST', not {resample!r}")
     if bit_depth not in (8, 16):
         raise ValueError(f"bit_depth must be 8 or 16, not {bit_depth}")
     if isinstance(invert, str):
@@ -256,7 +274,7 @@ def _pack(sources: Mapping[str, str | npt.ArrayLike | float], layout: str | Mapp
             height, width = next(iter(shapes.values()))
         else:
             height, width = shape
-        resized = {name: _resize(image, height, width) for name, image in images.items()}
+        resized = {name: _resize(image, height, width, resample) for name, image in images.items()}
         result = np.zeros((height, width, 4 if alpha else 3), dtype=np.float32)
         for index, key in enumerate(_COMPONENTS[: result.shape[2]]):
             if key not in resolved:
@@ -309,7 +327,10 @@ def export_texture_set(baked: Mapping[str, str], out_dir: str, name: str, *, pre
     bit depth; skipped without a normal) and ``ORM`` (ao, roughness, metallic; 8-bit linear).
     ``UE_ANIME`` adds ``ILM`` (the ``ANIME_LIGHTMAP`` packing; 8-bit linear) and ``SDF`` (the face
     SDF's first component; 16-bit grey) when ``face_sdf`` is given. Packed channels missing from
-    ``baked`` take their ``CHANNELS`` defaults.
+    ``baked`` take their ``CHANNELS`` defaults. Maps a set has no place for (``emission``,
+    ``height``, or ``face_sdf`` with ``UE_STANDARD``) are not written. The PNGs carry no colour
+    space: import BC as sRGB and the others as linear data. ILM's alpha is ``ramp_id`` (0 unless
+    baked), data rather than transparency.
 
     :return: Map name (``BC``, ``N``, ...) to the path written.
     :raises ValueError: For an unknown preset or baked key, no base_color, an empty name, or

@@ -20,7 +20,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from agent.texture import LayerStack, convert_normal, export_texture_set, pack
-from agent.texture._png import write_png
+from agent.texture._png import staged_writes, write_png
 
 Pixels = npt.NDArray[np.float64]
 
@@ -110,6 +110,16 @@ class PackTest(PackTestCase):
         ramp = np.array([[0.0, 1.0]])
         pixels, _, _ = decode(pack({"r": ramp}, {"R": "r"}, str(self.out / "ramp.png"), size=(4, 1), bit_depth=16))
         np.testing.assert_allclose(pixels[0, :, 0], [0.0, 0.25, 0.75, 1.0], atol=LSB16)
+        pixels, _, _ = decode(pack({"r": ramp}, {"R": "r"}, str(self.out / "near.png"), size=(4, 1), resample="NEAREST"))
+        np.testing.assert_array_equal(pixels[0, :, 0], [0.0, 0.0, 1.0, 1.0])
+        grid = np.array([[0.0, 1.0], [0.5, 0.25]])  # 2 to 3: texel centres pick 0, 1, 1 on both axes
+        pixels, _, _ = decode(pack({"g": grid}, {"R": "g"}, str(self.out / "grid.png"), size=3, resample="NEAREST",
+                                   bit_depth=16))
+        np.testing.assert_allclose(pixels[..., 0], grid[[0, 1, 1]][:, [0, 1, 1]], atol=LSB16)
+        # Source names with dots.
+        pixels, _, _ = decode(pack({"my.map": np.stack((small, small * 2), axis=2)}, {"R": "my.map", "G": "my.map.A"},
+                                   str(self.out / "dots.png")))
+        np.testing.assert_allclose(pixels[0, 0, :2], [0.25, 0.5], atol=LSB8)
         # Unused sources do not count.
         _ = pack({"a": small, "b": large}, {"R": "a"}, str(self.out / "y.png"))
 
@@ -163,13 +173,14 @@ class PackTest(PackTestCase):
     def test_bad_input(self) -> None:
         out = str(self.out / "x.png")
         constants = {"ao": 0.1, "roughness": 0.5, "metallic": 0.9}
-        bad_layouts: list[object] = ["OMR", {}, {"X": "ao"}, {"R": "gloss"}, {"R": "ao.Q"}, {"R": "ao.RG"}]
+        bad_layouts: list[object] = ["OMR", {}, {"X": "ao"}, {"R": "gloss"}, {"R": "ao.Q"}, {"R": "ao.RG"}, {"RG": "ao"},
+                                     {"": "ao"}]
         for layout in bad_layouts:
             with self.assertRaises(ValueError, msg=str(layout)):
                 _ = pack(constants, layout, out, size=4)  # pyright: ignore[reportArgumentType]
         bad: list[dict[str, object]] = [
             {"bit_depth": 12}, {"filepath": str(self.out / "x.jpg")}, {"invert": {"A"}}, {"size": 0},
-            {"size": (1, 2, 3)}, {"size": True}, {"sources": {**constants, "ao": math.nan}},
+            {"size": (1, 2, 3)}, {"size": True}, {"size": 2.0}, {"size": "64"}, {"resample": "CUBIC"}, {"sources": {**constants, "ao": math.nan}},
             {"sources": {**constants, "ao": np.full((2, 2), np.inf)}}, {"sources": {**constants, "ao": np.zeros((2, 2, 5))}},
             {"sources": {**constants, "ao": str(self.out / "missing.png")}},
             {"filepath": str(self.out / "<UDIM>" / "x.png")},
@@ -185,6 +196,24 @@ class PackTest(PackTestCase):
             _ = pack({**constants, "ao": str(self.out / "text.png")}, "ORM", out)
         self.assertFalse(Path(out).exists())
         self.assertEqual(len(bpy.data.images), 0)
+
+
+class StagedWritesTest(PackTestCase):
+    def test_all_or_nothing(self) -> None:
+        _ = (self.out / "a.png").write_text("old")
+        with self.assertRaises(RuntimeError), staged_writes() as stage:
+            _ = stage(self.out / "a.png").write_text("new")
+            _ = stage(self.out / "b.png").write_text("new")
+            raise RuntimeError("injected")
+        self.assertEqual(sorted(path.name for path in self.out.iterdir()), ["a.png"])  # no temporaries
+        self.assertEqual((self.out / "a.png").read_text(), "old")
+        with staged_writes() as stage:
+            _ = stage(self.out / "a.png").write_text("first")
+            _ = stage(self.out / "a.png").write_text("second")  # the same file again
+            _ = stage(self.out / "b.png").write_text("b")
+            self.assertFalse((self.out / "b.png").exists())  # not until the block ends
+        self.assertEqual(sorted(path.name for path in self.out.iterdir()), ["a.png", "b.png"])
+        self.assertEqual((self.out / "a.png").read_text(), "second")
 
 
 class TextureSetTest(PackTestCase):
