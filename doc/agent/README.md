@@ -2,7 +2,9 @@
 
 BlenderAgent is a source build of Blender 5.3.0, installed apart from the stock 5.3. It is for
 building anime game characters headlessly over MCP, and for checking them by measurement:
-modelling, retopology, rigging, skinning, spring bones, texturing and UVs.
+modelling, retopology, rigging, skinning, spring bones, texturing and UVs. The second gap list
+added the rest of a game's assets: garments, procedural textures, terrain and foliage, VFX,
+motion capture, engine export, USD, and meshes and scenes too big for Edit mode.
 
 It adds the three parts below, and the stock install is untouched. Outside those parts, Blender
 itself changes in only two places:
@@ -13,7 +15,7 @@ itself changes in only two places:
 
 | Part | Where | What |
 |---|---|---|
-| `_agent` | `source/blender/python/agent/` | A native module compiled into the binary for the heavy work: mesh health, CPU raster views, memfile checkpoints, a headless sculpt kernel, guided QuadriFlow, UV rasterizing and distance transforms, voxel skinning, mesh-map ray baking |
+| `_agent` | `source/blender/python/agent/` | A native module compiled into the binary for the heavy work: mesh health, CPU raster views, memfile checkpoints, a headless sculpt kernel, guided QuadriFlow, UV rasterizing and distance transforms, voxel skinning, mesh-map ray baking, an XPBD cloth and soft-body solver, 2D texture kernels, erosion and flow kernels, dense-mesh region editing |
 | `agent` | `scripts/modules/agent/` | A Python package of workflows built on `_agent` and bpy |
 | MCP | `scripts/addons_core/agent_bridge/`, `tools/agent/mcp_server/` | A fork of Blender Lab's MCP bridge add-on and server, on port **9877**, with `agent_*` tools and rollback around code execution |
 
@@ -35,8 +37,21 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `face_sdf` | Face shadow SDF threshold maps |
 | `rig` | UE5-mannequin rig builder, ARKit-52 face shapes, RBF correctives, secondary chains, spring bones with capsules, VRMC_springBone and UE export, and a preview simulation |
 | `skin` | Geodesic voxel binding, weight checks, and range-of-motion deformation checks |
-| `texture` | Mesh maps (AO, curvature, thickness, position, normals), layer stacks, one-call multi-channel bakes, channel packing, engine texture sets, and trim-sheet kits |
+| `texture` | Mesh maps (AO, curvature, thickness, position, normals), layer stacks, one-call multi-channel bakes, channel packing, engine texture sets, trim-sheet kits, and bake groups with quick previews and a cage view |
 | `uv` | Islands, texel density, straightening, packing, distortion, and trim-sheet alignment |
+| `garment` | 2D pattern garments: panels and seams, templates, arranging round a body, draping with fabric presets, welding, and binding to the body's skeleton |
+| `texgraph` | Tiling texture graphs (Substance-style) evaluated to PBR maps, materials, and packages with MaterialX and engine texture sets |
+| `terrain` | Heightfields, hydraulic and thermal erosion, masks, engine heightmaps, terrain meshes and Poisson-disc scattering |
+| `foliage` | Trees and plants grown from rules, bark and junctions, leaf cards, LOD chains down to billboards, and wind data |
+| `wrangle` | VEX-style attribute snippets compiled to Geometry Nodes modifiers |
+| `pdg` | Batch task graphs run in parallel background Blenders, cached by content |
+| `sim` | Cloth, soft bodies, grains and strands cached per frame, and headless Mantaflow and Bullet bakes |
+| `vfx` | Vertex animation textures (VAT) and flipbook sprite sheets |
+| `mocap` | Characterisation, retargeting (BVH included), cleanup, take splicing, and physical checks on motion |
+| `export` | Pre-flight checks and fixes, LODs, collision and sockets, and FBX/glTF exports for Unreal, Unity and Godot, verified by reading them back |
+| `usd` | Layered USD component assets, variants, override layers, composition checks, and Hydra Storm look-dev renders |
+| `dense` | Region edits on dense meshes without Edit mode, and masked bulk operations driven by expressions |
+| `scene_scale` | Scene audits, shared meshes and collection instances, a reversible display budget, and frozen rigs |
 
 The conventions:
 
@@ -83,6 +98,26 @@ The two builds run side by side:
 | MCP entry | `blender` | `blender-agent` |
 
 The Agent MCP Bridge add-on is enabled in the portable config and starts when the GUI starts.
+
+## The second gap list
+
+All ten gaps are closed. The plan is [2026-12-02-gap-list-2-plan.md](2026-12-02-gap-list-2-plan.md).
+
+| Gap | Module |
+|---|---|
+| G1 Pattern garments | `garment` |
+| G2 Tiling texture graphs | `texgraph` |
+| G3 Interactive baking | `texture` (bake groups, previews, cage view) |
+| G4 Terrain and erosion | `terrain` |
+| G5 Foliage and wind | `foliage` |
+| G6 VFX, wrangles, batch graphs | `wrangle`, `pdg`, `sim`, `vfx` |
+| G7 Mocap | `mocap` |
+| G8 Game export hub | `export` |
+| G9 USD | `usd` |
+| G10 Dense meshes and massive scenes | `dense`, `scene_scale` |
+
+[validation.md](validation.md) has the measurements: the dense-mesh and big-scene ceilings
+before and after G10, and the second-gap steps run on a shipped character.
 
 ## Building, testing, installing
 
@@ -139,6 +174,31 @@ Add-ons and extensions installed into the stock config do not come across with i
   mesh maps do not yet.
 - **The spring preview simulation** steps in Python: 129 chains over 60 frames take about 16 s.
   The exported springs are evaluated by the engine at run time and do not depend on this preview.
-- **Environment art** covers trim sheets and kit export so far. The second gap list is not
-  started: garments, texture graphs, interactive baking, terrain, foliage, VFX, mocap, an export
-  hub, USD and dense-mesh performance.
+- **Garments** drape by XPBD with self-collision, as a settle rather than a cloth animation; for
+  motion, `sim` runs the same solver per frame. On Lyra (see [validation.md](validation.md)):
+  - A skirt copies the body's weights, so it stretches between the legs as the body's own skirt
+    does: the 99th-percentile stretch is 6.2 on hip_flex_90 and 6.7 on squat.
+  - Panels are arranged round the body, not round clothing modelled into the body mesh. Where
+    that clothing stands off the body (Lyra's dress has a back panel), the new garment ends up
+    inside it: 112 vertices, up to 9.0 cm deep.
+  - The drape is sensitive to its input: rest-pose noise of 1e-8 in the bones' rotations moved
+    that count from 77 to 112. Compare drapes by region and depth, not by exact counts.
+- **Wrangles** are a subset of VEX: no loops, since a wrangle already runs once per element.
+- **Sizes are capped**: terrain generation at 8192 cells a side, VAT textures at 16,777,216
+  texels, flipbook sheets at 8192 pixels a side.
+- **Engine export** writes per-level LOD files for Unreal and Godot, because Blender's FBX
+  exporter has no LodGroup. The Unreal import script is generated and compiled here, but has not
+  been run inside Unreal.
+- **USD override layers** express edits and removed connections. Removed prims and schemas are
+  not expressed. A skinned outfit in a variant must be parented under its armature, as
+  `skin.bind` and `garment.bind_to_avatar` leave it; otherwise the export refuses it.
+- **Bone tails are not trusted by retargeting, but are still used by the mocap physics.**
+  Retargeting aims bones at the next joint, because an FBX read without automatic bone
+  orientation points tails along fixed axes. The centre of mass and the balance footprint still
+  end the hands, the head and the toes at their tails, and contact detection takes a foot's or
+  toe's lowest end. On such a rig these estimates are off.
+- **Dense-mesh edits** refuse meshes with shape keys where positions change, and `dense.select`
+  reads only point-domain attributes.
+- **The display budget** changes only the viewport. **Frozen rigs** hold a baked mesh until
+  `thaw_rigs`: a render in between shows the frozen pose, and the engine and USD exports refuse
+  frozen objects, whose skin would deform the baked pose again.

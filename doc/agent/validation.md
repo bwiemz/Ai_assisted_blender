@@ -274,3 +274,168 @@ which is not a safe change for a fork. The answer is to leave the conversion out
 - **Task 48:** extract a region into a small patch mesh and merge it back, and do bulk edits as
   array operations.
 - **Task 49:** scene budgets.
+
+## Region editing and scene tools
+
+What Tasks 48 and 49 gained, as their tests measure it. Same machine and background mode; the
+two runs on 2026-12-02 are both given, because the times vary between runs:
+
+| Test | Measure | Result |
+|---|---|---|
+| `test_dense.test_speed_vs_edit_mode` | 1 M faces: one full Edit-mode round trip (enter and leave) | 294–418 ms |
+| | the same mesh: `extract_region` of a ~4,500-face patch, Edit mode on the patch, `merge_region` | 27–29 ms (7–9%; the bar was 25%) |
+| `test_scene_scale.test_freeze_rigs_speeds_eval` | 50 rigs, each deforming a mesh: one frame, rigs live | 0.75–1.52 ms |
+| | the same scene with `freeze_rigs` | 0.28–0.33 ms |
+
+`merge_region` wrote values back in place here, since the edit did not change the patch's
+topology. A merge that does change topology rebuilds the region's faces. That costs more, but
+still stays clear of the whole-mesh BMesh conversion.
+
+# The second gap list on a real character
+
+Task 50 ran gap list 2's character steps on the same scratch copy of Lyra:
+
+- drape a skirt on her body;
+- retarget a BVH walk onto her skeleton;
+- export her for UE5 and check the round trip;
+- write her as a layered USD asset with an outfit variant set.
+
+`tools/agent/validate_gap2.py` reproduces every number here. They come from a run on
+2026-12-02, on the code at commit 6f80cab3 (the script itself came in the next commit).
+
+## Running it
+
+```sh
+~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup \
+    --python tools/agent/validate_gap2.py -- <character.fbx> <out_dir> \
+    [--name NAME] [--body Body] [--cell 320] [--blend]
+```
+
+It follows `validate_hero.py`'s rules:
+
+- `results.json` records each step's status, time and numbers, or its error.
+- A failed step is recorded, and the next one still runs.
+- The exit code is 0 only when every step passes.
+- It runs the worktree's `scripts/modules`, not the installed copy.
+
+The character needs UE mannequin bone names, must face −Y, and needs a body material (`--body`,
+default Body).
+
+The steps:
+
+1. **skirt.**
+   - Measure the waist and hip girths from the body, as convex hulls of 3 cm slabs.
+   - Draft a two-panel A-line skirt (`garment.skirt`), write its pattern sheet, and mesh it.
+   - Raise the upper arms 35°. In the rest A-pose the hands hang beside the hips, in the
+     skirt's way.
+   - Arrange the panels on `hips_front` and `hips_back`, drape, weld the seams, and bind to the
+     body.
+   - Put the arms back as they were, also when a step fails. Check the weights, then check
+     deformation over the 14 `ROM_HUMANOID` poses.
+2. **walk.**
+   - No motion capture ships with Lyra and none is on this machine, so the step makes a take: a
+     CMU-named skeleton keyed with the mocap tests' planted walk (six steps of 12 frames).
+   - Write it with Blender's BVH exporter and read it back with its importer.
+   - Characterise both skeletons, then retarget.
+3. **export_ue5.**
+   - Run `export.check` and mend only over-limit influences.
+   - Export the skeletal mesh with the walk (`export_asset`), then read the files back with
+     `verify`.
+4. **usd.**
+   - Write the departments model, look, rig and anim.
+   - Write an `outfit` variant set: Navy (the skirt) and Red (a red copy).
+   - Read the asset back with `inspect`, and render it with Hydra Storm.
+
+## What the run found and what changed
+
+| Finding | Fix | Before | After |
+|---|---|---|---|
+| The UE5 export was refused. Lyra's armature has five root bones: `pelvis`, the two IK roots, `interaction` and `center_of_mass`. That is the UE mannequin's own layout under its `root` bone. In the FBX, that bone is the armature's node: Unreal keeps a top node unless it is named `Armature`. | 32cf21b6: for UE5, an armature whose FBX holds several root bones, with none named `root`, is written with its node named `root`. The pre-flight check then passes it. Unity and Godot still need one root bone. | refused (`MULTIPLE_ROOT_BONES`) | exported; `verify` passes 22 checks |
+| Retargeting took the floor from the lowest bone head or tail. On this import the tails point along fixed axes, and `ball_r`'s points down through the floor. | e089e5ce: a skeleton whose foot and toe joints stand on z = 0, or less than a quarter of a leg below it, stands on z = 0. Bone ends count only for a skeleton resting below the floor, as a BVH's does. | planted feet 5.9 cm off the ground; pelvis up to 1.067 m (rest 0.987 m); 2 of 3 right contacts | pelvis 0.914–0.963 m; 3 of 3 contacts on each foot |
+| The character's up axis came from the spine, which leans about 1°. Retargeted root motion climbed along that tilt. | e089e5ce: up snaps to the nearest armature axis when it is within 15°. | the pelvis rose 1.8 cm a step | flat: the regression test holds the pelvis within 2 mm between frames 1 and 25 |
+| The retarget's T-pose aimed each bone along its tail. Here tails are arbitrary, so the arms and the spine came out about 90° off. | e089e5ce: each bone aims at the next joint of its chain: the next spine bone, the next limb segment, the hand's finger bases. A bone with no joint after it (a head, a fingertip) uses its tail, unless the tail turns more than 60° from the way its parent leads into it. | arms and spine about 90° off | the mid-stride snapshot is right; the test's limb directions are within 5° of the source's |
+| The USD model layer was written posed. Blender's USD exporter writes the evaluated mesh, and after the walk the rig was posed. Skinning on top of that deformed the character twice. | 01fcbdcf: every department but anim is written with editable armatures at rest. | the Storm render showed a crushed torso and head | the body's skinned points, by UsdSkel on the composed asset, match Blender's to 0.0 mm |
+| The outfit variant was written as geometry and materials only, so in USD the skirt stayed at rest while the body walked. | f21ca890: `bind_to_avatar` parents the garment to the armature, as `skin.bind` does. 01fcbdcf: a variant whose objects an armature of the rig department deforms is written with its skinning, reduced to what it adds. | skirt 0.56 m behind the body at frame 19 | skirt's skinned points match Blender's to 0.0 mm |
+
+The USD checks compare points, not pictures. On the composed asset, `UsdSkel.BakeSkinning`
+gives the body's and the skirt's points at frame 19, and they match Blender's evaluated meshes
+to 0.0 mm. Every joint matches as well, at frames 1 and 19. Blender's USD importer, which `render_storm`
+goes through, reproduces the same pose. The Storm render below shows the walk's first frame
+from the front right. From that angle the stride reads as crossed legs, and Storm and Workbench
+show the same thing when they render the original Blender scene.
+
+![The skirt at rest (top: front, right, back) and mid-stride (bottom)](img/validation_gap2_skirt.png)
+
+![The layered USD asset, Navy outfit, rendered by Hydra Storm at the walk's first frame](img/validation_gap2_usd.png)
+
+## The numbers
+
+**Skirt.**
+
+- Measured from the body: waist 0.709 m, hips 1.142 m, hip depth 0.195 m (waist at
+  z = 1.039 m). Skirt length 0.409 m.
+- Pattern: 2 panels, 2,518 vertices, 4,758 faces.
+- Drape: 120 sewing steps in 2.69 s. Edge strain is 0.011 on average and 0.28 at most. The seam
+  gap before welding is 2 mm, and 62 vertex pairs were welded.
+- Bind: 2,456 vertices on 8 bones. No vertex is unnormalised, over four influences or
+  unweighted. 6 edges jump more than 0.5 in weight between neighbours.
+- 112 skirt vertices end inside the body, the deepest by 9.0 cm. They are at the back, where
+  Lyra's own dress has a back panel. The skirt and the dress claim the same space; see the
+  limits below.
+
+The drape is sensitive to its input. Blender's FBX importer leaves float noise in 86 of the 88
+bones' rest pose: quaternion parts of about 1e-8. An earlier version of the script zeroed those
+rotations before draping. With them zeroed, 77 vertices ended inside, the deepest by 10.7 cm,
+and the bind used 9 bones. The region was the same.
+
+Deformation, as stretch (posed edge length over rest):
+
+| Pose | p99 | Max | Edges over the limit |
+|---|---:|---:|---:|
+| arms, elbows, wrists, knees, neck, fingers (9 poses) | 1.00 | 1.00 | 0 |
+| spine_bend_30 | 1.24 | 1.55 | 0 |
+| spine_twist_45 | 1.25 | 2.57 | 18 |
+| hip_abduct_45 | 4.00 | 14.6 | 431 |
+| hip_flex_90 | 6.18 | 16.2 | 566 |
+| squat | 6.68 | 17.5 | 597 |
+
+The skirt follows the thighs it takes its weights from. Where the legs part, they pull it apart:
+the same limit as the body's own skirt in the first validation.
+
+**Walk.**
+
+| Measure | Value |
+|---|---|
+| BVH | 25 bones, 73 frames, 108 KB |
+| Characterised | both by names; Lyra's spine is `spine_01`–`spine_05` |
+| Retarget | 0.05 s |
+| Foot slide while planted | 0.0 cm on each foot |
+| Root motion | Lyra travels 3.33 m: the source's 3.47 m scaled by her leg ratio 0.96 (agreement 1.000) |
+| Pelvis height | 0.914–0.963 m; rest 0.987 m |
+| Contacts found | 3 of 3 on each foot |
+| Static balance | never balanced; worst margin −0.23 m, at frame 1 |
+
+The balance result belongs to the test motion, not the retarget. The source walk scores the
+same: worst margin −0.235 m at frame 1, and about −0.07 m through each stance on the source
+against −0.10 m on Lyra. The synthetic walk keeps the hips centred between the feet, with no
+sway over the standing foot and a frame between steps with neither foot down. Its centre of mass
+stays about 10 cm beside the standing foot. A captured walk would sway; `balance_report`'s
+docstring already says walking leaves static balance by design.
+
+**UE5 export.** `check` reports 8 naming notes and an unapplied object scale. The scale is the
+FBX import's 0.01 and is not an error. The export writes `SK_Lyra.fbx` and `A_Lyra_Walk.fbx`,
+and `verify` passes all 22 checks.
+
+**USD.** Seven layers: the asset, model, look, rig, anim and the two outfit variants. The
+asset has 29 prims, and `inspect` finds no errors. The model layer is 28 MB because it is
+written as text (`.usda`).
+
+## Timings
+
+| Step | Seconds | Notes |
+|---|---:|---|
+| import | 0.14 | |
+| skirt | 2.95 | the drape is 2.69 |
+| walk | 0.26 | the retarget is 0.05 |
+| export_ue5 | 0.66 | |
+| usd | 2.27 | export 1.16, Storm render 0.91 |
