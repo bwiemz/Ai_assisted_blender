@@ -294,6 +294,10 @@ class RetargetTest(unittest.TestCase):
             _ = mocap.retarget(source, bpy.data.objects.new("Empty", None))
         with self.assertRaisesRegex(ValueError, "characterisation is of"):
             _ = mocap.retarget(source, target, target_map=mocap.characterize(source))
+        with self.assertRaises(TypeError):
+            _ = mocap.retarget(source, target, source_map={"hips": "mixamorig:Hips"})  # pyright: ignore[reportArgumentType]
+        with self.assertRaises(ValueError):
+            _ = mocap.retarget(source, target, frame_range=5)  # pyright: ignore[reportArgumentType]
         self.assertEqual(len(bpy.data.actions), actions)  # nothing made by the failures
         # The source keeps its own action and slot.
         before = (source.animation_data.action, source.animation_data.action_slot)  # pyright: ignore[reportOptionalMemberAccess]

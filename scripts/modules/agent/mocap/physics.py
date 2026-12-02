@@ -32,6 +32,8 @@ from ._pose import (
     action_slot,
     armature,
     check_action,
+    check_contacts,
+    check_ranges,
     frames_of,
     sample,
     xyz,
@@ -171,33 +173,9 @@ def _whole(name: str, value: object) -> int:
     return value
 
 
-def _ranges(name: str, ranges: object) -> list[tuple[int, int]]:
-    if isinstance(ranges, (str, bytes)) or not isinstance(ranges, Sequence):
-        raise TypeError(f"{name} must be a list of (first, last) frame pairs, not {type(ranges).__name__}")
-    out: list[tuple[int, int]] = []
-    for item in ranges:
-        if isinstance(item, (str, bytes)) or not isinstance(item, Sequence) or len(item) != 2:
-            raise ValueError(f"{name} must hold (first, last) frame pairs, not {item!r}")
-        first, last = _whole(name, item[0]), _whole(name, item[1])
-        if last < first:
-            raise ValueError(f"{name}: {first}-{last} runs backwards")
-        out.append((first, last))
-    return out
-
-
 def _contacts(obj: bpy.types.Object, action: bpy.types.Action, contacts: object
               ) -> dict[str, list[tuple[int, int]]]:
-    if contacts is None:
-        return detect_contacts(obj, action)
-    if not isinstance(contacts, Mapping):
-        raise TypeError(f"contacts must map bones to frame ranges, not {type(contacts).__name__}")
-    known = armature_bones(obj)
-    out: dict[str, list[tuple[int, int]]] = {}
-    for bone, ranges in contacts.items():
-        if not isinstance(bone, str) or bone not in known:
-            raise ValueError(f"contacts: {obj.name!r} has no bone {bone!r}")
-        out[bone] = _ranges(f"contacts[{bone!r}]", ranges)
-    return out
+    return detect_contacts(obj, action) if contacts is None else check_contacts(obj, contacts)
 
 
 # --------------------------------------------------------------------------------------------
@@ -255,7 +233,8 @@ def airborne_ranges(armature_obj: bpy.types.Object, action: bpy.types.Action | N
     touching = np.zeros(end - start + 1, dtype=bool)
     for ranges in _contacts(obj, action, contacts).values():
         for first, last in ranges:
-            touching[max(first, start) - start:min(last, end) - start + 1] = True
+            if last >= start and first <= end:
+                touching[max(first, start) - start:min(last, end) - start + 1] = True
     out: list[tuple[int, int]] = []
     first: int | None = None
     for k, flag in enumerate([*touching.tolist(), True]):
@@ -300,8 +279,7 @@ def _fly(obj: bpy.types.Object, action: bpy.types.Action, flights: Sequence[tupl
     start, end = frames_of(action, None)
     ch = characterize(obj)
     body = _Body(obj, ch)
-    hips = ch.bone("hips")
-    assert hips is not None  # a required slot
+    hips = _carrier(obj, ch, body)
     solver = Solver(obj)
     frames = sample(obj, action, range(start, end + 1))
     fps = _fps()
@@ -335,6 +313,20 @@ def _fly(obj: bpy.types.Object, action: bpy.types.Action, flights: Sequence[tupl
     return report
 
 
+def _carrier(obj: bpy.types.Object, ch: Characterization, body: _Body) -> str:
+    """The bone whose move carries the whole body: the hips, or else the lowest bone every segment hangs from."""
+    known = armature_bones(obj)
+    hips = ch.bone("hips")
+    lines = [[name, *(b.name for b in known[name].parent_recursive)] for name in body.names]
+    if hips is not None and all(hips in line for line in lines):
+        return hips
+    shared = set(lines[0]).intersection(*lines[1:])
+    if not shared:
+        raise ValueError(f"the body bones of {obj.name!r} hang from no one bone, so no bone carries them all: "
+                         "parent them under a root bone")
+    return max(shared, key=lambda name: len(known[name].parent_recursive))
+
+
 def _gravity(value: object) -> float:
     if not isinstance(value, (int, float)) or isinstance(value, bool) or not (math.isfinite(value) and value > 0):
         raise ValueError(f"gravity must be a positive number (m/s²), not {value!r}")
@@ -363,7 +355,7 @@ def ballistic_fix(armature_obj: bpy.types.Object, action: bpy.types.Action | Non
     action = _active(obj, action)
     g = _gravity(gravity)
     start, end = frames_of(action, None)
-    found = airborne_ranges(obj, action, contacts) if ranges is None else _ranges("ranges", ranges)
+    found = airborne_ranges(obj, action, contacts) if ranges is None else check_ranges("ranges", ranges)
     flights: list[tuple[int, int, float]] = []
     skipped: list[tuple[int, int]] = []
     for first, last in found:

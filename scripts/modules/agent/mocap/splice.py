@@ -132,9 +132,10 @@ def splice(
         previous clip's is at that frame, facing the same way (heights are left as they are).
         The root's parent, if any, should not move.
     :param name: The action's name (default ``Splice``).
-    :param as_nla: Also lay the clips out as NLA strips on the armature (each its own aligned,
-        retimed action, on alternating tracks, blending in and out over the overlaps), for
-        editing, instead of making the spliced action active.
+    :param as_nla: Also lay the clips out as NLA strips on two new tracks of the armature (each
+        its own aligned, retimed action, on alternating tracks, blending in and out over the
+        overlaps), for editing, instead of making the spliced action active. The armature's
+        active action is unassigned so that the strips play; its other tracks stay.
     :param root: The bone that carries the motion (default the characterised hips).
     :return: The spliced action.
     :raises ValueError: For a clip too short for its blends (it would overlap two others).
@@ -230,22 +231,39 @@ def splice(
 
 def _lay_out(obj: bpy.types.Object, name: str, takes: list[list[Frame]], offsets: list[int],
              keyed: dict[str, set[str]], order: list[str], blend: int, start: int) -> None:
-    """The aligned, retimed clips as NLA strips, cross-fading over their overlaps."""
+    """
+    The aligned, retimed clips as NLA strips on two new tracks, cross-fading over their overlaps
+    (clip k's last ``blend`` frames are clip k+1's first). All or nothing: on an error the tracks
+    and actions made so far are removed.
+    """
     animation = obj.animation_data or obj.animation_data_create()
     assert animation is not None
-    tracks = [animation.nla_tracks.new(), animation.nla_tracks.new()]
-    for k, track in enumerate(tracks):
-        track.name = f"{name} {'AB'[k]}"
-    for k, take in enumerate(takes):
-        keys = Keys(obj)
-        for frame in take:
-            for bone in order:
-                keys.basis(bone, frame.bases[bone], location="location" in keyed[bone], scale="scale" in keyed[bone])
-        action, slot = new_action(f"{name}.{k + 1:02d}", obj)
-        keys.write(action, slot, 1)
-        strip = tracks[k % 2].strips.new(action.name, start + offsets[k], action)
-        strip.action_slot = slot
-        strip.blend_in = float(blend) if k > 0 else 0.0
-        strip.blend_out = float(blend) if k < len(takes) - 1 else 0.0
-        strip.extrapolation = 'NOTHING' if k > 0 else 'HOLD_FORWARD'
+    tracks: list[bpy.types.NlaTrack] = []
+    actions: list[bpy.types.Action] = []
+    ramp = float(max(blend - 1, 0))  # the overlap spans blend frames: blend - 1 frames long
+    try:
+        for k in range(2):
+            track = animation.nla_tracks.new()
+            track.name = f"{name} {'AB'[k]}"
+            tracks.append(track)
+        for k, take in enumerate(takes):
+            keys = Keys(obj)
+            for frame in take:
+                for bone in order:
+                    keys.basis(bone, frame.bases[bone], location="location" in keyed[bone],
+                               scale="scale" in keyed[bone])
+            action, slot = new_action(f"{name}.{k + 1:02d}", obj)
+            actions.append(action)
+            keys.write(action, slot, 1)
+            strip = tracks[k % 2].strips.new(action.name, start + offsets[k], action)
+            strip.action_slot = slot
+            strip.blend_in = ramp if k > 0 else 0.0
+            strip.blend_out = ramp if k < len(takes) - 1 else 0.0
+            strip.extrapolation = 'NOTHING' if k > 0 else 'HOLD_FORWARD'
+    except BaseException:
+        for track in tracks:
+            animation.nla_tracks.remove(track)
+        for action in actions:
+            bpy.data.actions.remove(action)
+        raise
     animation.action = None

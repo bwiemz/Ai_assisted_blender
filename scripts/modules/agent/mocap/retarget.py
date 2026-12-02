@@ -193,6 +193,9 @@ def retarget(
             raise ValueError(f"{source.name!r} has no action: pass one")
     action = check_action(action)
     start, end = frames_of(action, frame_range)
+    for arg, given in (("source_map", source_map), ("target_map", target_map)):
+        if given is not None and not isinstance(given, Characterization):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+            raise TypeError(f"{arg} must be a mocap.Characterization (from characterize), not {type(given).__name__}")
     ch_s = source_map if source_map is not None else characterize(source)
     ch_t = target_map if target_map is not None else characterize(target)
     for ch, obj in ((ch_s, source), (ch_t, target)):

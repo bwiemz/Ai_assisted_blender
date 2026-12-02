@@ -32,10 +32,12 @@ from ._pose import (
     bone_path,
     channelbag,
     check_action,
+    check_contacts,
     frames_of,
     keyed_rotation,
     sample,
     two_bone_ik,
+    write_keys,
 )
 from ._pose import bones as armature_bones
 from .character import axes, canonical_frame, characterize
@@ -178,6 +180,7 @@ def foot_lock(
     action = _active(obj, action)
     if not isinstance(blend, int) or isinstance(blend, bool) or blend < 0:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise ValueError(f"blend must be an int >= 0, not {blend!r}")
+    contacts = check_contacts(obj, contacts)
     start, end = frames_of(action, None)
     ch = characterize(obj)
     legs: dict[str, tuple[str, str, str]] = {}
@@ -254,7 +257,10 @@ def foot_lock(
 
 def _curves(action: bpy.types.Action, bones: Sequence[str] | None) -> list[Any]:
     """The transform F-curves of every slot of ``action`` (only ``bones``' if given)."""
-    wanted = None if bones is None else {bone_path(b, "") for b in bones}
+    if bones is not None and (isinstance(bones, (str, bytes)) or not isinstance(bones, Sequence)):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise TypeError(f"bones must be a list of bone names, not {type(bones).__name__}")
+    wanted = None if bones is None else {bone_path(str(b), ""): str(b) for b in bones}
+    found: set[str] = set()
     out: list[Any] = []
     for slot in action.slots:
         bag = channelbag(action, slot)
@@ -265,9 +271,14 @@ def _curves(action: bpy.types.Action, bones: Sequence[str] | None) -> list[Any]:
             prop = path.rsplit(".", 1)[-1]
             if prop not in _TRANSFORMS:
                 continue
-            if wanted is not None and path[: len(path) - len(prop)] not in wanted:
-                continue
+            if wanted is not None:
+                bone = wanted.get(path[: len(path) - len(prop)])
+                if bone is None:
+                    continue
+                found.add(bone)
             out.append(curve)
+    if wanted is not None and (missing := sorted(set(wanted.values()) - found)):
+        raise ValueError(f"action {action.name!r} animates no bone named {', '.join(map(repr, missing))}")
     return out
 
 
@@ -278,14 +289,7 @@ def _read(curve: Any) -> tuple[F64, F64]:
 
 
 def _write(curve: Any, frames: F64, values: F64) -> None:
-    points = curve.keyframe_points
-    if len(points) != len(frames):
-        points.clear()
-        points.add(len(frames))
-    co = np.empty(len(frames) * 2, dtype=np.float64)
-    co[0::2], co[1::2] = frames, values
-    points.foreach_set("co", co)
-    curve.update()
+    write_keys(curve, frames.tolist(), values.tolist())
 
 
 def _lowpass(x: F64, cuts: F64, rate: float) -> F64:

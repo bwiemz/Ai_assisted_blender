@@ -109,6 +109,16 @@ class EditTest(unittest.TestCase):
             _ = mocap.foot_lock(self.rig, action, {HIPS: [(1, 3)]})
         with self.assertRaisesRegex(ValueError, "outside"):
             _ = mocap.foot_lock(self.rig, action, {FOOT_L: [(40, 90)]})
+        with self.assertRaises(TypeError):
+            _ = mocap.foot_lock(self.rig, action, [(1, 3)])  # pyright: ignore[reportArgumentType]
+        with self.assertRaises(TypeError):
+            _ = mocap.foot_lock(self.rig, action, {FOOT_L: [(1.5, 3)]})  # pyright: ignore[reportArgumentType]
+        # An action with several slots, none of them the rig's: which to use is not guessed.
+        several = bpy.data.actions.new("Several")
+        for name in ("A", "B"):
+            _ = several.slots.new(id_type='OBJECT', name=name)
+        with self.assertRaisesRegex(ValueError, "several slots"):
+            _ = mocap.detect_contacts(self.rig, several, [FOOT_L])
 
     def test_smooth_removes_jitter_keeps_motion(self) -> None:
         bpy.context.scene.render.fps = 60  # a capture rate: an arm swinging once a second, the hips swaying
@@ -130,6 +140,9 @@ class EditTest(unittest.TestCase):
             _ = hips.keyframe_insert("location", frame=int(frame))
         action = active(self.rig)
         bag = channels(action, self.rig)
+        x_curve = bag.fcurves.find('pose.bones["mixamorig:Hips"].location', index=0)
+        for point in x_curve.keyframe_points:
+            point.interpolation = 'CONSTANT'  # stepped keys: smoothing keeps them stepped
 
         def read() -> tuple[np.ndarray, np.ndarray]:
             path = 'pose.bones["mixamorig:LeftArm"].rotation_quaternion'
@@ -144,6 +157,7 @@ class EditTest(unittest.TestCase):
         before = (np.sqrt(np.mean((angles - clean_angle) ** 2)), np.sqrt(np.mean((x - clean_x) ** 2)))
         count = mocap.smooth(action)
         self.assertEqual(count, 4 + 3)  # the arm's quaternion, the hips' location
+        self.assertEqual({p.interpolation for p in x_curve.keyframe_points}, {'CONSTANT'})
         angles, x = read()
         after = (np.sqrt(np.mean((angles - clean_angle) ** 2)), np.sqrt(np.mean((x - clean_x) ** 2)))
         self.assertLess(after[0], 0.7 * before[0], (before, after))
@@ -159,6 +173,10 @@ class EditTest(unittest.TestCase):
         self.assertLess(np.sqrt(np.mean(np.diff(angles - clean_angle, 2) ** 2)), 0.5 * wobble)
         with self.assertRaises(ValueError):
             _ = mocap.smooth(action, cutoff=0.0)
+        with self.assertRaises(TypeError):
+            _ = mocap.smooth(action, bones=HIPS)  # a name, not a list of names
+        with self.assertRaisesRegex(ValueError, "no bone named 'nope'"):
+            _ = mocap.reduce_keys(action, bones=["nope"])
 
     def test_reduce_keys_within_tolerance(self) -> None:
         hips = pose_bone(self.rig, HIPS)
@@ -261,7 +279,7 @@ class EditTest(unittest.TestCase):
         self.assertIsNone(animation.action)
         strips = sorted((s for t in animation.nla_tracks for s in t.strips), key=lambda s: s.frame_start)
         self.assertEqual([(s.frame_start, s.frame_end, s.blend_in) for s in strips], [(1.0, 49.0, 0.0),
-                                                                                      (42.0, 90.0, 8.0)])
+                                                                                      (42.0, 90.0, 7.0)])
         bpy.context.scene.frame_set(20)
         nla_pose = pose_bone(self.rig, "mixamorig:LeftUpLeg").matrix.copy()
         animation.use_nla = False

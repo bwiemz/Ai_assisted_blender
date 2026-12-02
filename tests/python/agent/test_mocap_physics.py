@@ -94,8 +94,23 @@ class PhysicsTest(unittest.TestCase):
         self.assertEqual(len(flights), 1, flights)
         first, last = flights[0]
         self.assertTrue(9 <= first <= 12 and 24 <= last <= 27, flights)
+        # A key past the action's manual range survives the rewrite, stepped as it was.
+        key_location(self.rig, HIPS, 60, Vector((0.0, 0.0, 0.5)))
+        action.use_frame_range = True
+        action.frame_start, action.frame_end = 1.0, 40.0
+        from bpy_extras import anim_utils
+
+        bag = anim_utils.action_get_channelbag_for_slot(action, action.slots[0])
+        assert bag is not None
+        lift_z = bag.fcurves.find(f'pose.bones["{HIPS}"].location', index=1)
+        assert lift_z is not None
+        lift_z.keyframe_points[-1].interpolation = 'CONSTANT'
         report = mocap.ballistic_fix(self.rig, action)
         self.assertEqual(report["skipped"], [])
+        far = [p for p in lift_z.keyframe_points if p.co.x == 60.0]
+        self.assertEqual(len(far), 1)
+        self.assertAlmostEqual(far[0].co.y, 0.5, places=6)
+        self.assertEqual(far[0].interpolation, 'CONSTANT')
         (flight,) = report["flights"]
         self.assertEqual((flight["takeoff"], flight["landing"]), (first - 1, last + 1))
         self.assertGreater(abs(flight["acceleration_before"] + 9.81), 0.1 * 9.81)  # it was not ballistic
@@ -123,6 +138,9 @@ class PhysicsTest(unittest.TestCase):
             _ = mocap.ballistic_fix(self.rig, action, gravity=0.0)
         with self.assertRaises(ValueError):
             _ = mocap.airborne_ranges(self.rig, action, {"nope": [(1, 2)]})
+        # Contacts wholly before the range asked about leave all of it airborne.
+        self.assertEqual(mocap.airborne_ranges(self.rig, action, {FOOT_L: [(1, 3)]}, frame_range=(10, 20)),
+                         [(10, 20)])
 
     def test_jump_arc_hits_apex(self) -> None:
         action = stand(self.rig, 40)

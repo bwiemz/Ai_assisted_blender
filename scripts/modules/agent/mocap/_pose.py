@@ -12,15 +12,18 @@ bones from armature-space rotations, two-bone IK, and writing per-frame keys int
 from __future__ import annotations
 
 import math
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 import bpy
+import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
 MAX_FRAMES = 100_000
+#: Most bone poses ``sample`` keeps at once (frames times bones): about a gigabyte of matrices.
+MAX_SAMPLES = 4_000_000
 EulerOrder = Literal['XYZ', 'XZY', 'YXZ', 'YZX', 'ZXY', 'ZYX']
 #: The transform properties of a pose bone, by its rotation mode's.
 ROTATION_PROPS: tuple[str, ...] = ("rotation_quaternion", "rotation_euler", "rotation_axis_angle")
@@ -68,7 +71,7 @@ def frames_of(action: bpy.types.Action, frame_range: Sequence[int] | None) -> tu
         low, high = action.frame_range
         start, end = math.floor(low), math.ceil(high)
     else:
-        if len(frame_range) != 2:
+        if isinstance(frame_range, (str, bytes)) or not isinstance(frame_range, Sequence) or len(frame_range) != 2:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
             raise ValueError(f"frame_range must be (start, end), not {frame_range!r}")
         start, end = frame_range
         for value in (start, end):
@@ -89,7 +92,13 @@ def action_slot(action: bpy.types.Action, obj: bpy.types.Object) -> bpy.types.Ac
     slots = [s for s in action.slots if s.target_id_type == 'OBJECT'] or list(action.slots)
     if not slots:
         raise ValueError(f"action {action.name!r} animates nothing (it has no slots)")
-    return next((s for s in slots if s.name_display == obj.name), slots[0])
+    named = next((s for s in slots if s.name_display == obj.name), None)
+    if named is not None:
+        return named
+    if len(slots) > 1:
+        raise ValueError(f"action {action.name!r} has several slots ({', '.join(s.name_display for s in slots)}) and "
+                         f"none is named {obj.name!r}: assign it to {obj.name!r} with the slot to use")
+    return slots[0]
 
 
 def channelbag(action: bpy.types.Action, slot: bpy.types.ActionSlot, *, create: bool = False) -> Any:
@@ -152,6 +161,9 @@ def sample(obj: bpy.types.Object, action: bpy.types.Action, frames: Sequence[flo
     scene = bpy.context.scene
     bones_ = pose(obj).bones
     names = [b.name for b in bones_] if names is None else list(names)
+    if len(frames) * max(len(names), 1) > MAX_SAMPLES:
+        raise ValueError(f"{len(frames)} frames of {len(names)} bones is too many poses to hold (at most "
+                         f"{MAX_SAMPLES}); pass a shorter frame_range")
     out: list[Frame] = []
     with playing(obj, action):
         for frame in frames:
@@ -240,6 +252,92 @@ def keyed_rotation(bag: Any, name: str) -> str | None:
     return None
 
 
+_BEZIER = 2  # Keyframe.interpolation, as foreach_get gives it (DNA BEZT_IPO_BEZ)
+_AUTO_CLAMPED = 4  # Keyframe.handle_*_type (DNA HD_AUTO_ANIM)
+_COMPUTED_HANDLES = (1, 2, 4)  # AUTO, VECTOR, AUTO_CLAMPED: positions Blender works out
+
+
+def write_keys(curve: Any, frames: Sequence[float], values: Sequence[float]) -> None:
+    """
+    Set ``curve``'s keys at ``frames`` (rising) to ``values``. Its keys from the first frame to the
+    last are replaced; keys outside them stay as they were (interpolation, handles and all). Each
+    new key takes the interpolation and easing of the key it replaces or follows (Bezier if none),
+    and its handle types if Blender computes them (auto-clamped if not).
+    """
+    points = curve.keyframe_points
+    n = len(points)
+    old: dict[str, np.ndarray] = {}
+    for name in ("co", "handle_left", "handle_right"):
+        array = np.zeros(n * 2, dtype=np.float64)
+        if n:
+            points.foreach_get(name, array)
+        old[name] = array.reshape(n, 2)
+    for name in ("interpolation", "easing", "type", "handle_left_type", "handle_right_type"):
+        array = np.zeros(n, dtype=np.int32)
+        if n:
+            points.foreach_get(name, array)
+        old[name] = array
+    new_x = np.asarray(frames, dtype=np.float64)
+    if len(new_x) == 0:
+        return
+    x = old["co"][:, 0]
+    eps = 1e-4
+    keep = (x < new_x[0] - eps) | (x > new_x[-1] + eps)
+    # The old key each new one replaces or follows: its interpolation carries over.
+    ref = np.clip(np.searchsorted(x, new_x + eps, side="right") - 1, 0, max(n - 1, 0))
+
+    def carried(name: str, fallback: int) -> np.ndarray:
+        return old[name][ref] if n else np.full(len(new_x), fallback, dtype=np.int32)
+
+    left, right = carried("handle_left_type", _AUTO_CLAMPED), carried("handle_right_type", _AUTO_CLAMPED)
+    co = np.column_stack([new_x, np.asarray(values, dtype=np.float64)])
+    new: dict[str, np.ndarray] = {
+        "co": co, "handle_left": co, "handle_right": co,
+        "interpolation": carried("interpolation", _BEZIER), "easing": carried("easing", 0),
+        "type": np.zeros(len(new_x), dtype=np.int32),
+        "handle_left_type": np.where(np.isin(left, _COMPUTED_HANDLES), left, _AUTO_CLAMPED),
+        "handle_right_type": np.where(np.isin(right, _COMPUTED_HANDLES), right, _AUTO_CLAMPED),
+    }
+    order = np.argsort(np.concatenate([x[keep], new_x]), kind="stable")
+    points.clear()
+    points.add(len(order))
+    for name, array in new.items():
+        points.foreach_set(name, np.concatenate([old[name][keep], array])[order].ravel().tolist())
+    curve.update()
+
+
+def check_ranges(name: str, ranges: object) -> list[tuple[int, int]]:
+    """``ranges`` (typed loosely: MCP callers send anything) as inclusive (first, last) int frame pairs."""
+    if isinstance(ranges, (str, bytes)) or not isinstance(ranges, Sequence):
+        raise TypeError(f"{name} must be a list of (first, last) frame pairs, not {type(ranges).__name__}")
+    out: list[tuple[int, int]] = []
+    for item in ranges:
+        if isinstance(item, (str, bytes)) or not isinstance(item, Sequence) or len(item) != 2:
+            raise ValueError(f"{name} must hold (first, last) frame pairs, not {item!r}")
+        first, last = item[0], item[1]
+        for value in (first, last):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError(f"{name}: frames must be ints, not {type(value).__name__}")
+        assert isinstance(first, int) and isinstance(last, int)
+        if last < first:
+            raise ValueError(f"{name}: {first}-{last} runs backwards")
+        out.append((first, last))
+    return out
+
+
+def check_contacts(obj: bpy.types.Object, contacts: object) -> dict[str, list[tuple[int, int]]]:
+    """``contacts`` (bone to frame ranges, as ``detect_contacts`` gives them) checked against ``obj``'s bones."""
+    if not isinstance(contacts, Mapping):
+        raise TypeError(f"contacts must map bones to frame ranges, not {type(contacts).__name__}")
+    known = bones(obj)
+    out: dict[str, list[tuple[int, int]]] = {}
+    for bone, ranges in contacts.items():
+        if not isinstance(bone, str) or bone not in known:
+            raise ValueError(f"contacts: {obj.name!r} has no bone {bone!r}")
+        out[bone] = check_ranges(f"contacts[{bone!r}]", ranges)
+    return out
+
+
 class Keys:
     """Per-frame channel values, consecutive frames from a start, written as F-curves."""
 
@@ -288,7 +386,7 @@ class Keys:
             self.values.setdefault((name, prop, index), []).append(float(value))
 
     def write(self, action: bpy.types.Action, slot: bpy.types.ActionSlot, start: int) -> None:
-        """Each channel's keys replaced by the values gathered, one a frame from ``start``."""
+        """Each channel's keys over the frames gathered (one a frame from ``start``) replaced by them; keys outside kept."""
         bag = channelbag(action, slot, create=True)
         groups = {group.name: group for group in bag.groups}
         for (name, prop, index), values in self.values.items():
@@ -299,11 +397,7 @@ class Keys:
                 if name not in groups:
                     groups[name] = bag.groups.new(name)
                 curve.group = groups[name]
-            points = curve.keyframe_points
-            points.clear()
-            points.add(len(values))
-            points.foreach_set("co", [c for k, v in enumerate(values) for c in (float(start + k), v)])
-            curve.update()
+            write_keys(curve, [float(start + k) for k in range(len(values))], values)
 
 
 def new_action(name: str, obj: bpy.types.Object) -> tuple[bpy.types.Action, bpy.types.ActionSlot]:
