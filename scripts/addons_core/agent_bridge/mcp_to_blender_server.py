@@ -209,6 +209,25 @@ def _encode_response(response: dict[str, object]) -> bytes:
     return (json.dumps(response) + "\0").encode("utf-8")
 
 
+def _send_response(conn: socket.socket, response: dict[str, object]) -> None:
+    """
+    Send a whole response. Interactive clients are polled without blocking, but ``sendall`` on a
+    non-blocking socket stops part way through a large response (a contact sheet is megabytes),
+    so writes block, with a timeout.
+    """
+    conn.settimeout(_CLIENT_TIMEOUT)
+    conn.sendall(_encode_response(response))
+
+
+def _drop_checkpoint(checkpoint: str) -> None:
+    import agent.checkpoint
+
+    try:
+        agent.checkpoint.drop(checkpoint)
+    except KeyError:
+        pass  # The code itself may have called agent.checkpoint.clear().
+
+
 def _rollback(checkpoint: str) -> bool:
     """
     Restore and free the request checkpoint. Return False (and keep going) if that fails, so
@@ -222,10 +241,7 @@ def _rollback(checkpoint: str) -> bool:
         traceback.print_exc()
         return False
     finally:
-        try:
-            agent.checkpoint.drop(checkpoint)
-        except KeyError:
-            pass
+        _drop_checkpoint(checkpoint)
     return True
 
 
@@ -237,8 +253,9 @@ def _execute_code(
     """
     Execute *code* and return an ``_ExecResult``.
 
-    :param checkpoint: Snapshot the file first and restore it if *code* raises; the response
-        then carries ``rolled_back`` (True when the file is back as it was).
+    :param checkpoint: Snapshot the file first and restore it when the response is an error
+        (the code raised, or its ``result`` cannot be returned); the response then carries
+        ``rolled_back`` (True when the file is back as it was).
 
     :param strict_json: When true, the response *must* be serializable.
         Should always be true, when executing Python code we have full-control over,
@@ -269,15 +286,18 @@ def _execute_code(
             if captured.stderr:
                 response["stderr"] = captured.stderr
             return _ExecResult(response)
-
-    if checkpoint_name is not None:
-        # The code finished without raising: keep its changes.
-        import agent.checkpoint
-        agent.checkpoint.drop(checkpoint_name)
+        except BaseException:
+            # SystemExit, KeyboardInterrupt: undo, free the checkpoint, and let it propagate.
+            if checkpoint_name is not None:
+                _rollback(checkpoint_name)
+            raise
 
     # Check for a deferred response (background job in progress).
     check_fn_raw = namespace.get("check_is_finished")
     if check_fn_raw is not None and callable(check_fn_raw):
+        if checkpoint_name is not None:
+            # The job keeps running after this request: its changes cannot be rolled back.
+            _drop_checkpoint(checkpoint_name)
         check_fn: Callable[[], dict[str, object] | None] = check_fn_raw
         response = {}
         if captured.stdout:
@@ -314,6 +334,12 @@ def _execute_code(
             # (e.g. Blender ID types) appear as their string representation.
             result = json.loads(json.dumps(result, default=repr))
             response = {"status": "ok", "result": result}
+    if checkpoint_name is not None:
+        if response.get("status") == "error":
+            # The caller only sees an error, so the file must be as it was.
+            response["rolled_back"] = _rollback(checkpoint_name)
+        else:
+            _drop_checkpoint(checkpoint_name)
     if captured.stdout:
         response["stdout"] = captured.stdout
     if captured.stderr:
@@ -432,7 +458,7 @@ def _service_clients() -> bool:
                     "status": "error",
                     "message": "Client timed out",
                 }
-                client.conn.sendall(_encode_response(err))
+                _send_response(client.conn, err)
             except OSError:
                 pass
             _close_client(client)
@@ -461,7 +487,7 @@ def _service_clients() -> bool:
                     "status": "error",
                     "message": "Request exceeds {:d} byte limit".format(_MAX_REQUEST_BYTES),
                 }
-                client.conn.sendall(_encode_response(err))
+                _send_response(client.conn, err)
             except OSError:
                 pass
             _close_client(client)
@@ -496,7 +522,7 @@ def _service_clients() -> bool:
                 pass
         else:
             try:
-                client.conn.sendall(_encode_response(exec_result.response))
+                _send_response(client.conn, exec_result.response)
             except OSError:
                 pass
             _close_client(client)

@@ -7,14 +7,20 @@
 """
 In-memory checkpoints of the whole file, and transactions that roll back on error.
 
-A checkpoint is a memory snapshot in the format global undo uses. At most 16 are kept (4 GiB
-in total); the oldest go first. After ``restore`` every Python reference to data-blocks taken
-earlier is stale: look objects up again by name (``bpy.data.objects["Cube"]``).
+A checkpoint is a memory snapshot in the format global undo uses, and ``restore`` works like a
+global undo step: data-blocks that did not change since the checkpoint are kept as they are
+(unsaved image pixels included) and references to them stay valid. References to data-blocks
+that changed or were created after the checkpoint are stale afterwards (they raise
+ReferenceError): look them up again by name. Objects in Edit or Sculpt mode come back in Object
+mode.
+
+At most 16 user checkpoints are kept (4 GiB in total); the oldest go first. Names starting with
+``__`` are internal (transactions, the MCP bridge) and never count against that. Loading a file
+drops every checkpoint.
 """
 
 from __future__ import annotations
 
-import atexit
 import builtins
 import itertools
 from collections.abc import Generator
@@ -66,7 +72,8 @@ def restore(name: str) -> None:
     """
     Return the file to checkpoint ``name``; the checkpoint stays available.
 
-    All earlier Python references to data-blocks are stale afterwards.
+    Works like a global undo step: references to data-blocks unchanged since the checkpoint stay
+    valid; references to changed or newly created ones are stale (look them up again by name).
 
     :raises KeyError: When there is no such checkpoint.
     """
@@ -90,8 +97,15 @@ def list() -> builtins.list[tuple[str, int]]:  # shadows the builtin on purpose:
 
 
 def clear() -> None:
-    """Free every checkpoint."""
+    """Free every checkpoint, internal ones included."""
     _agent.checkpoint_clear()
+
+
+def _drop_quietly(name: str) -> None:
+    try:
+        drop(name)
+    except KeyError:
+        pass  # Already gone (e.g. the block called clear()).
 
 
 @contextmanager
@@ -99,26 +113,27 @@ def transaction(name: str | None = None, *, keep: bool = False) -> Generator[str
     """
     Run a block that is undone completely if it raises.
 
-    On entry a checkpoint is pushed. If the block raises, the file is restored to it and
-    ``RolledBack`` is raised with the original exception as cause. If the block succeeds the
-    checkpoint is dropped, unless ``keep`` is True.
+    On entry a checkpoint is pushed (an internal one unless ``name`` is given). If the block
+    raises, the file is restored to it and ``RolledBack`` is raised with the original exception
+    as cause. If the block succeeds the checkpoint is dropped, unless ``keep`` is True.
+    KeyboardInterrupt and SystemExit propagate without a rollback.
 
     Example::
 
         with agent.checkpoint.transaction():
             build_the_rig()          # any exception leaves the file as it was
     """
-    checkpoint = push(name)
+    checkpoint = push(name or f"__transaction_{next(_counter)}")
     try:
         yield checkpoint
+    except (KeyboardInterrupt, SystemExit):
+        _drop_quietly(checkpoint)
+        raise
     except BaseException as ex:
-        if isinstance(ex, (KeyboardInterrupt, SystemExit)):
-            raise
-        restore(checkpoint)
-        drop(checkpoint)
+        try:
+            restore(checkpoint)
+        finally:
+            _drop_quietly(checkpoint)
         raise RolledBack(ex, checkpoint) from ex
     if not keep:
-        drop(checkpoint)
-
-
-atexit.register(_agent.checkpoint_clear)
+        _drop_quietly(checkpoint)

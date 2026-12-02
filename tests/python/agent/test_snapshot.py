@@ -8,14 +8,17 @@
 
 """CPU raster views and multi-view contact sheets."""
 
+import math
 import os
 import struct
 import tempfile
 import unittest
 from typing import Any, override
 
+import _agent
 import agent
 import bpy
+import mathutils
 import numpy as np
 
 BACKGROUND = np.array([46, 46, 46, 255], dtype=np.uint8)
@@ -115,3 +118,52 @@ class SnapshotTest(unittest.TestCase):
             self.assertEqual(struct.unpack(">II", header[16:24]), (192, 128))  # IHDR width, height
             self.assertEqual(result["cells"][0], ["front", "CLAY"])
             self.assertEqual(result["cells"][3], ["front", "NORMAL"])
+
+
+def perspective_through_floor() -> list[float]:
+    """
+    Clip matrix (row-major) for a 90 degree camera at (0, 0, 1) looking along +Y over a floor at
+    z = 0: the floor runs from far in front of the camera to far behind it.
+    """
+    near, far = 0.1, 100.0
+    projection = mathutils.Matrix((
+        (1.0, 0.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0, 0.0),
+        (0.0, 0.0, (far + near) / (near - far), 2.0 * far * near / (near - far)),
+        (0.0, 0.0, -1.0, 0.0),
+    ))
+    camera = mathutils.Matrix.Translation((0.0, 0.0, 1.0)) @ mathutils.Matrix.Rotation(
+        math.radians(90.0), 4, 'X')
+    clip = projection @ camera.inverted()
+    return [v for row in clip for v in row]
+
+
+class RasterEdgeCaseTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_triangles_crossing_the_camera_plane_are_clipped(self) -> None:
+        bpy.ops.mesh.primitive_plane_add(size=100.0)
+        obj = bpy.context.active_object
+        assert obj is not None and isinstance(obj.data, bpy.types.Mesh)
+        # Both triangles of the floor have a corner behind the camera.
+        data = _agent.raster_view(obj.data, perspective_through_floor(), 64, 64, "CLAY", wire=True)
+        assert data is not None
+        px = np.frombuffer(data, dtype=np.uint8).reshape(64, 64, 4)
+        self.assertFalse(np.array_equal(px[4, 32], BACKGROUND), "floor below the horizon is drawn")
+        self.assertTrue(np.array_equal(px[60, 32], BACKGROUND), "nothing above the horizon")
+
+    def test_attribute_without_float_conversion(self) -> None:
+        _cube, mesh = add_cube()
+        _ = mesh.attributes.new("xform", 'FLOAT4X4', 'FACE')
+        with self.assertRaises(ValueError):
+            _ = _agent.raster_view(mesh, [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0],
+                                   16, 16, "ATTRIBUTE", attribute="xform")
+
+    def test_foreign_byte_order_buffer_is_refused(self) -> None:
+        _cube, mesh = add_cube()
+        depth = np.full(16 * 16, np.inf, dtype=">f4")
+        with self.assertRaises(TypeError):
+            _ = _agent.raster_view(mesh, [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0],
+                                   16, 16, "CLAY", depth_buffer=depth)

@@ -14,6 +14,7 @@ __all__ = (
     "call_agent",
 )
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from typing import cast
@@ -42,6 +43,9 @@ class AgentToolError(RuntimeError):
 
 
 def _check_json(value: object, path: str) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        # repr() would give `nan` / `inf`, which are not Python literals.
+        raise TypeError(f"{path:s}: {value!r} is not a finite number")
     if isinstance(value, _JSON_SCALARS):
         return
     if isinstance(value, (list, tuple)):

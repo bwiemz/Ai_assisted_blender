@@ -153,7 +153,10 @@ def register(mcp: FastMCP) -> None:
 
         push (name optional; replaces a same-named one), restore (name; the checkpoint stays),
         drop (name), list, clear. Returns the remaining checkpoints with their sizes. At most
-        16 are kept (oldest dropped first). Restoring makes earlier object references stale.
+        16 are kept (oldest dropped first). Restoring works like an undo step: data-blocks
+        unchanged since the checkpoint keep their state (unsaved image pixels included);
+        references to changed ones are stale, so look them up by name again. Loading a file
+        drops all checkpoints.
         """
         return _as_dict(call_agent("checkpoint", {"action": action, "name": name}))
 

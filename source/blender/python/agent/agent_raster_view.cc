@@ -69,6 +69,123 @@ struct ScreenVert {
   bool valid;
 };
 
+/**
+ * Inside the near clipping plane (clip z >= -w, both for perspective and orthographic
+ * projections) and in front of the camera. Geometry outside is clipped, never projected.
+ */
+static bool clip_inside(const float4 &clip)
+{
+  return clip.z + clip.w >= 0.0f && clip.w > 1e-6f;
+}
+
+static ScreenVert project(const float4 &clip, const int width, const int height)
+{
+  ScreenVert s;
+  s.valid = clip_inside(clip);
+  if (!s.valid) {
+    return s;
+  }
+  const float inv_w = 1.0f / clip.w;
+  s.x = (clip.x * inv_w * 0.5f + 0.5f) * width;
+  s.y = (clip.y * inv_w * 0.5f + 0.5f) * height;
+  s.z = clip.z * inv_w;
+  s.inv_w = inv_w;
+  return s;
+}
+
+/** Where the segment \a a -> \a b crosses the near plane, as a fraction from \a a. */
+static float near_crossing(const float4 &a, const float4 &b)
+{
+  const float da = a.z + a.w, db = b.z + b.w;
+  return da / (da - db);
+}
+
+/** Screen coordinates far outside any image are clamped before conversion to int. */
+static int to_pixel_floor(const float v)
+{
+  return int(std::floor(std::clamp(v, -1e8f, 1e8f)));
+}
+static int to_pixel_ceil(const float v)
+{
+  return int(std::ceil(std::clamp(v, -1e8f, 1e8f)));
+}
+
+/**
+ * Part of a mesh triangle that crosses the near plane: a triangle of the clipped polygon, with
+ * the mesh triangle's corner weights at each of its vertices.
+ */
+struct ClippedTri {
+  ScreenVert v[3];
+  float3 weights[3];
+  int tri;
+};
+
+/** Clip the mesh triangles that cross the near plane (those fully inside are not listed). */
+static Vector<ClippedTri> clip_triangles(const Span<float4> clip,
+                                         const Span<ScreenVert> sv,
+                                         const Span<int3> tris,
+                                         const Span<int> corner_verts,
+                                         const int width,
+                                         const int height)
+{
+  Vector<ClippedTri> result;
+  for (const int t : tris.index_range()) {
+    int v[3];
+    int inside = 0;
+    for (int k = 0; k < 3; k++) {
+      v[k] = corner_verts[tris[t][k]];
+      inside += sv[v[k]].valid;
+    }
+    if (inside == 0 || inside == 3) {
+      continue;
+    }
+    /* Sutherland-Hodgman against the near plane: at most 4 vertices. */
+    float4 poly_clip[4];
+    float3 poly_weights[4];
+    int poly_num = 0;
+    const float3 corner_weights[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    for (int k = 0; k < 3; k++) {
+      const int next = (k + 1) % 3;
+      const float4 &a = clip[v[k]], &b = clip[v[next]];
+      const bool a_in = sv[v[k]].valid, b_in = sv[v[next]].valid;
+      if (a_in) {
+        poly_clip[poly_num] = a;
+        poly_weights[poly_num++] = corner_weights[k];
+      }
+      if (a_in != b_in) {
+        const float f = near_crossing(a, b);
+        poly_clip[poly_num] = math::interpolate(a, b, f);
+        poly_weights[poly_num++] = math::interpolate(corner_weights[k], corner_weights[next], f);
+      }
+    }
+    ScreenVert poly[4];
+    bool ok = poly_num >= 3;
+    for (int k = 0; k < poly_num && ok; k++) {
+      /* On the plane itself: project even if rounding put it a hair outside. */
+      const float4 &c = poly_clip[k];
+      if (c.w <= 1e-6f) {
+        ok = false;
+        break;
+      }
+      const float inv_w = 1.0f / c.w;
+      poly[k] = {(c.x * inv_w * 0.5f + 0.5f) * width,
+                 (c.y * inv_w * 0.5f + 0.5f) * height,
+                 c.z * inv_w,
+                 inv_w,
+                 true};
+    }
+    if (!ok) {
+      continue;
+    }
+    for (int k = 1; k + 1 < poly_num; k++) {
+      result.append({{poly[0], poly[k], poly[k + 1]},
+                     {poly_weights[0], poly_weights[k], poly_weights[k + 1]},
+                     t});
+    }
+  }
+  return result;
+}
+
 struct VisBuffer {
   int width, height;
   Array<float> depth;
@@ -80,49 +197,74 @@ struct VisBuffer {
 static void rasterize(const Span<ScreenVert> sv,
                       const Span<int3> tris,
                       const Span<int> corner_verts,
+                      const Span<ClippedTri> clipped,
                       VisBuffer &vb)
 {
   const int band_height = 16;
   const int bands = (vb.height + band_height - 1) / band_height;
+  const float3 identity[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+
+  /* Entries >= 0 are mesh triangles fully inside the near plane, entries < 0 are clipped parts
+   * (`-1 - index` into \a clipped). */
+  struct Entry {
+    const ScreenVert *v[3];
+    const float3 *weights;
+    int tri;
+  };
+  auto entry = [&](const int id) -> Entry {
+    if (id >= 0) {
+      return {{&sv[corner_verts[tris[id][0]]],
+               &sv[corner_verts[tris[id][1]]],
+               &sv[corner_verts[tris[id][2]]]},
+              identity,
+              id};
+    }
+    const ClippedTri &c = clipped[-1 - id];
+    return {{&c.v[0], &c.v[1], &c.v[2]}, c.weights, c.tri};
+  };
 
   /* Bin triangles by the bands their screen bounding box touches. */
   Array<Vector<int>> band_tris(bands);
-  for (const int t : tris.index_range()) {
-    const ScreenVert &a = sv[corner_verts[tris[t][0]]];
-    const ScreenVert &b = sv[corner_verts[tris[t][1]]];
-    const ScreenVert &c = sv[corner_verts[tris[t][2]]];
+  auto bin = [&](const int id) {
+    const Entry e = entry(id);
+    const ScreenVert &a = *e.v[0], &b = *e.v[1], &c = *e.v[2];
     if (!a.valid || !b.valid || !c.valid) {
-      continue;
+      return;
     }
     const float ymin = std::min({a.y, b.y, c.y}), ymax = std::max({a.y, b.y, c.y});
     const float xmin = std::min({a.x, b.x, c.x}), xmax = std::max({a.x, b.x, c.x});
     if (ymax < 0.0f || ymin >= vb.height || xmax < 0.0f || xmin >= vb.width) {
-      continue;
+      return;
     }
-    const int b0 = std::max(0, int(std::floor(ymin)) / band_height);
-    const int b1 = std::min(bands - 1, int(std::floor(ymax)) / band_height);
+    const int b0 = std::max(0, to_pixel_floor(ymin) / band_height);
+    const int b1 = std::min(bands - 1, to_pixel_floor(ymax) / band_height);
     for (int band = b0; band <= b1; band++) {
-      band_tris[band].append(t);
+      band_tris[band].append(id);
     }
+  };
+  for (const int t : tris.index_range()) {
+    bin(t);
+  }
+  for (const int i : clipped.index_range()) {
+    bin(-1 - i);
   }
 
   threading::parallel_for(IndexRange(bands), 1, [&](const IndexRange range) {
     for (const int band : range) {
       const int y_begin = band * band_height;
       const int y_end = std::min(vb.height, y_begin + band_height);
-      for (const int t : band_tris[band]) {
-        const ScreenVert &a = sv[corner_verts[tris[t][0]]];
-        const ScreenVert &b = sv[corner_verts[tris[t][1]]];
-        const ScreenVert &c = sv[corner_verts[tris[t][2]]];
+      for (const int id : band_tris[band]) {
+        const Entry e = entry(id);
+        const ScreenVert &a = *e.v[0], &b = *e.v[1], &c = *e.v[2];
         const float area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
         if (std::abs(area) < 1e-12f) {
           continue;
         }
         const bool back = area < 0.0f;
-        const int x0 = std::max(0, int(std::floor(std::min({a.x, b.x, c.x}))));
-        const int x1 = std::min(vb.width - 1, int(std::ceil(std::max({a.x, b.x, c.x}))));
-        const int y0 = std::max(y_begin, int(std::floor(std::min({a.y, b.y, c.y}))));
-        const int y1 = std::min(y_end - 1, int(std::ceil(std::max({a.y, b.y, c.y}))));
+        const int x0 = std::max(0, to_pixel_floor(std::min({a.x, b.x, c.x})));
+        const int x1 = std::min(vb.width - 1, to_pixel_ceil(std::max({a.x, b.x, c.x})));
+        const int y0 = std::max(y_begin, to_pixel_floor(std::min({a.y, b.y, c.y})));
+        const int y1 = std::min(y_end - 1, to_pixel_ceil(std::max({a.y, b.y, c.y})));
         for (int y = y0; y <= y1; y++) {
           const float py = y + 0.5f;
           for (int x = x0; x <= x1; x++) {
@@ -139,12 +281,15 @@ static void rasterize(const Span<ScreenVert> sv,
             if (z >= vb.depth[i] || z < -1.0f || z > 1.0f) {
               continue;
             }
-            /* Perspective-correct weights for attributes. */
+            /* Perspective-correct weights, mapped to the mesh triangle's corners. */
             const float p0 = w0 * a.inv_w, p1 = w1 * b.inv_w, p2 = w2 * c.inv_w;
             const float sum = p0 + p1 + p2;
+            const float3 weights = (e.weights[0] * p0 + e.weights[1] * p1 +
+                                    e.weights[2] * p2) /
+                                   sum;
             vb.depth[i] = z;
-            vb.tri[i] = t;
-            vb.bary[i] = float2(p1 / sum, p2 / sum);
+            vb.tri[i] = e.tri;
+            vb.bary[i] = float2(weights.y, weights.z);
             vb.back[i] = back;
           }
         }
@@ -201,8 +346,39 @@ static uchar to_byte(const float v)
   return uchar(std::clamp(int(std::lround(v * 255.0f)), 0, 255));
 }
 
+/**
+ * Clip the screen segment \a a -> \a b to the rectangle [lo, hi] (Liang-Barsky).
+ * \return false when nothing is left; otherwise \a r_t0 and \a r_t1 bound the visible part.
+ */
+static bool clip_segment_2d(
+    const float2 a, const float2 b, const float2 lo, const float2 hi, float &r_t0, float &r_t1)
+{
+  r_t0 = 0.0f;
+  r_t1 = 1.0f;
+  const float2 d = b - a;
+  const float p[4] = {-d.x, d.x, -d.y, d.y};
+  const float q[4] = {a.x - lo.x, hi.x - a.x, a.y - lo.y, hi.y - a.y};
+  for (int k = 0; k < 4; k++) {
+    if (p[k] == 0.0f) {
+      if (q[k] < 0.0f) {
+        return false;
+      }
+      continue;
+    }
+    const float t = q[k] / p[k];
+    if (p[k] < 0.0f) {
+      r_t0 = std::max(r_t0, t);
+    }
+    else {
+      r_t1 = std::min(r_t1, t);
+    }
+  }
+  return r_t0 <= r_t1;
+}
+
 /** Draw the mesh's edges over \a pixels with a depth test against \a vb. */
-static void draw_wire(const Span<ScreenVert> sv,
+static void draw_wire(const Span<float4> clip,
+                      const Span<ScreenVert> sv,
                       const Span<int2> edges,
                       const VisBuffer &vb,
                       const float4 &color,
@@ -213,24 +389,56 @@ static void draw_wire(const Span<ScreenVert> sv,
   const float opacity = std::clamp(color.w, 0.0f, 1.0f);
   const float3 rgb(color.x, color.y, color.z);
   for (const int2 edge : edges) {
-    const ScreenVert &a = sv[edge[0]];
-    const ScreenVert &b = sv[edge[1]];
-    if (!a.valid || !b.valid) {
+    ScreenVert a = sv[edge[0]];
+    ScreenVert b = sv[edge[1]];
+    if (!a.valid && !b.valid) {
       continue;
     }
-    const float dx = b.x - a.x, dy = b.y - a.y;
-    const int steps = std::max(1, int(std::ceil(std::max(std::abs(dx), std::abs(dy)))));
-    if (steps > 4 * (vb.width + vb.height)) {
-      continue; /* Degenerate projection. */
+    if (!a.valid || !b.valid) {
+      /* Replace the endpoint behind the near plane by the crossing point. */
+      const float4 &ca = clip[edge[0]], &cb = clip[edge[1]];
+      const float4 cross = math::interpolate(ca, cb, near_crossing(ca, cb));
+      if (cross.w <= 1e-6f) {
+        continue;
+      }
+      const float inv_w = 1.0f / cross.w;
+      const ScreenVert s = {(cross.x * inv_w * 0.5f + 0.5f) * vb.width,
+                            (cross.y * inv_w * 0.5f + 0.5f) * vb.height,
+                            cross.z * inv_w,
+                            inv_w,
+                            true};
+      (a.valid ? b : a) = s;
     }
+    float t0, t1;
+    if (!clip_segment_2d(float2(a.x, a.y),
+                         float2(b.x, b.y),
+                         float2(-1.0f),
+                         float2(vb.width + 1.0f, vb.height + 1.0f),
+                         t0,
+                         t1))
+    {
+      continue;
+    }
+    const ScreenVert s0 = {math::interpolate(a.x, b.x, t0),
+                           math::interpolate(a.y, b.y, t0),
+                           math::interpolate(a.z, b.z, t0),
+                           0.0f,
+                           true};
+    const ScreenVert s1 = {math::interpolate(a.x, b.x, t1),
+                           math::interpolate(a.y, b.y, t1),
+                           math::interpolate(a.z, b.z, t1),
+                           0.0f,
+                           true};
+    const float dx = s1.x - s0.x, dy = s1.y - s0.y;
+    const int steps = std::max(1, int(std::ceil(std::max(std::abs(dx), std::abs(dy)))));
     for (int s = 0; s <= steps; s++) {
       const float f = float(s) / steps;
-      const int x = int(std::floor(a.x + dx * f));
-      const int y = int(std::floor(a.y + dy * f));
+      const int x = int(std::floor(s0.x + dx * f));
+      const int y = int(std::floor(s0.y + dy * f));
       if (x < 0 || y < 0 || x >= vb.width || y >= vb.height) {
         continue;
       }
-      const float z = a.z + (b.z - a.z) * f;
+      const float z = s0.z + (s1.z - s0.z) * f;
       const int64_t i = int64_t(y) * vb.width + x;
       if (z <= vb.depth[i] + depth_bias) {
         uchar *px = &pixels[i * 4];
@@ -359,11 +567,22 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
       return value_error("mesh '%s' has no attribute '%s'", mesh->id.name + 2, attribute);
     }
     if (ELEM(meta->data_type, bke::AttrType::ColorFloat, bke::AttrType::ColorByte)) {
-      attr_color.emplace(
-          *attributes.lookup<ColorGeometry4f>(attribute, bke::AttrDomain::Corner));
+      const VArray<ColorGeometry4f> varray = *attributes.lookup<ColorGeometry4f>(
+          attribute, bke::AttrDomain::Corner);
+      if (!varray) {
+        return value_error("attribute '%s' cannot be read per face corner", attribute);
+      }
+      attr_color.emplace(varray);
     }
     else {
-      attr_float.emplace(*attributes.lookup<float>(attribute, bke::AttrDomain::Corner));
+      /* Types without a conversion to float (e.g. matrices) give no array. */
+      const VArray<float> varray = *attributes.lookup<float>(attribute, bke::AttrDomain::Corner);
+      if (!varray) {
+        return value_error(
+            "attribute '%s' cannot be shown: it is neither a colour nor convertible to a float",
+            attribute);
+      }
+      attr_float.emplace(varray);
       if (!attr_float->is_empty()) {
         const auto [lo, hi] = std::minmax_element(attr_float->begin(), attr_float->end());
         attr_min = *lo;
@@ -409,22 +628,16 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
     const Span<float3> corner_normals = mesh->faces_num ? mesh->corner_normals() :
                                                           Span<float3>();
 
+    Array<float4> clip(positions.size());
     Array<ScreenVert> sv(positions.size());
     threading::parallel_for(positions.index_range(), 4096, [&](const IndexRange range) {
       for (const int v : range) {
-        const float4 clip = matrix * float4(positions[v], 1.0f);
-        ScreenVert &s = sv[v];
-        s.valid = clip.w > 1e-6f;
-        if (!s.valid) {
-          continue;
-        }
-        const float inv_w = 1.0f / clip.w;
-        s.x = (clip.x * inv_w * 0.5f + 0.5f) * width;
-        s.y = (clip.y * inv_w * 0.5f + 0.5f) * height;
-        s.z = clip.z * inv_w;
-        s.inv_w = inv_w;
+        clip[v] = matrix * float4(positions[v], 1.0f);
+        sv[v] = project(clip[v], width, height);
       }
     });
+    const Vector<ClippedTri> clipped = clip_triangles(
+        clip, sv, tris, corner_verts, width, height);
 
     VisBuffer vb{width,
                  height,
@@ -435,7 +648,7 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
     if (depth_buf.size() > 0) {
       vb.depth.as_mutable_span().copy_from(depth_buf.span<float>().take_front(num_pixels));
     }
-    rasterize(sv, tris, corner_verts, vb);
+    rasterize(sv, tris, corner_verts, clipped, vb);
     if (depth_buf.size() > 0) {
       depth_buf.mutable_span<float>().take_front(num_pixels).copy_from(vb.depth);
     }
@@ -554,7 +767,7 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
     });
 
     if (wire) {
-      draw_wire(sv, mesh->edges(), vb, wire_color, pixels);
+      draw_wire(clip, sv, mesh->edges(), vb, wire_color, pixels);
     }
   }
   Py_END_ALLOW_THREADS;

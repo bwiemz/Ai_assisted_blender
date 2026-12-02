@@ -9,6 +9,9 @@
 #include <cstdarg>
 #include <cstring>
 
+#include "BLI_endian_defines.hh"
+#include "BLI_utildefines.hh"
+
 #include "../generic/py_capi_utils.hh"
 
 #include "agent_py_util.hh"
@@ -115,8 +118,13 @@ static char format_kind(const char *format)
   if (format == nullptr) {
     return 'B'; /* Unformatted buffers (bytes) are bytes. */
   }
-  /* Skip byte-order / alignment prefixes. */
+  /* Skip byte-order / alignment prefixes; a byte order other than the machine's is refused
+   * (its values would be read wrong), as a kind no caller asks for. */
+  const bool little_endian = ENDIAN_ORDER == L_ENDIAN;
   while (*format && strchr("@=<>!", *format)) {
+    if ((*format == '<' && !little_endian) || (ELEM(*format, '>', '!') && little_endian)) {
+      return 'x'; /* Pad byte: matches no kind. */
+    }
     format++;
   }
   return *format;

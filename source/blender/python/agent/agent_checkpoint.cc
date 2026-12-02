@@ -6,32 +6,66 @@
  * \ingroup pyagent
  *
  * Named in-memory checkpoints of the whole file (memfile snapshots, the same format global undo
- * uses). A restore replaces #Main the way global undo does and keeps the UI. Every Python
- * reference to data-blocks taken before a restore is stale afterwards.
+ * uses). A restore works like a global undo step: data-blocks unchanged since the checkpoint are
+ * kept as they are (runtime data such as unsaved image pixels included, and Python references to
+ * them stay valid); changed ones are read back from the checkpoint.
  */
 
 #include <string>
 
+#include "BLI_ghash.hh"
+#include "BLI_listbase.hh"
 #include "BLI_vector.hh"
 
+#include "BKE_blender.hh"
 #include "BKE_blender_undo.hh"
+#include "BKE_callbacks.hh"
+#include "BKE_compositor.hh"
 #include "BKE_context.hh"
+#include "BKE_lib_query.hh"
+#include "BKE_main.hh"
+#include "BKE_node.hh"
+#include "BKE_object.hh"
+#include "BKE_scene.hh"
+#include "BKE_scene_runtime.hh"
 #include "BKE_undo_system.hh"
 
 #include "BLO_undofile.hh"
+
+#include "DEG_depsgraph.hh"
+
+#include "DNA_action_types.h"
+#include "DNA_collection_types.h"
+#include "DNA_object_types.h"
+#include "DNA_scene_types.h"
+
+#include "ED_render.hh"
+#include "ED_util.hh"
+
+#include "WM_api.hh"
+#include "WM_types.hh"
 
 #include "agent_py_module.hh"
 #include "agent_py_util.hh"
 
 namespace blender::agent {
 
-/** Limits: older checkpoints are dropped first once either is exceeded. */
+/**
+ * Limits: once either is exceeded the oldest user checkpoints are dropped. Internal checkpoints
+ * (names starting with "__", taken by transactions and the MCP bridge) are never dropped by
+ * the limits, so taking one cannot evict a checkpoint the user asked for.
+ */
 static constexpr int64_t MAX_CHECKPOINTS = 16;
 static constexpr size_t MAX_TOTAL_BYTES = size_t(4) << 30;
 
 struct Checkpoint {
   std::string name;
   MemFileUndoData *data = nullptr;
+
+  bool is_internal() const
+  {
+    return name.starts_with("__");
+  }
 };
 
 /** Oldest first. */
@@ -59,19 +93,201 @@ static void drop_index(const int64_t index)
   list.remove(index);
 }
 
+static void clear_all()
+{
+  while (!checkpoints().is_empty()) {
+    drop_index(0);
+  }
+}
+
 static void enforce_limits()
 {
   Vector<Checkpoint> &list = checkpoints();
-  auto total = [&]() {
+  while (true) {
+    int64_t user_count = 0, oldest_user = -1;
     size_t bytes = 0;
-    for (const Checkpoint &c : list) {
-      bytes += c.data->undo_size;
+    for (const int64_t i : list.index_range()) {
+      bytes += list[i].data->undo_size;
+      if (!list[i].is_internal()) {
+        user_count++;
+        if (oldest_user == -1) {
+          oldest_user = i;
+        }
+      }
     }
-    return bytes;
-  };
-  while (list.size() > MAX_CHECKPOINTS || (list.size() > 1 && total() > MAX_TOTAL_BYTES)) {
-    drop_index(0);
+    const bool over = user_count > MAX_CHECKPOINTS || (user_count > 1 && bytes > MAX_TOTAL_BYTES);
+    if (!over) {
+      return;
+    }
+    drop_index(oldest_user);
   }
+}
+
+/**
+ * Checkpoints belong to the file they were taken in: restoring one after another file was loaded
+ * would bring back the old contents under the new file's path.
+ */
+static void clear_on_load(Main * /*bmain*/,
+                          PointerRNA ** /*pointers*/,
+                          const int /*pointers_num*/,
+                          void * /*arg*/)
+{
+  clear_all();
+}
+
+void checkpoint_module_init()
+{
+  static bool done = false;
+  if (done) {
+    return;
+  }
+  done = true;
+  static bCallbackFuncStore load_pre = {nullptr, nullptr, clear_on_load, nullptr, 0};
+  BKE_callback_add(&load_pre, BKE_CB_EVT_LOAD_PRE);
+  BKE_blender_atexit_register([](void * /*user_data*/) { clear_all(); }, nullptr);
+}
+
+/** Write the whole file to a memfile, comparing it chunk by chunk with \a reference if given. */
+static MemFileUndoData *encode_main(Main *bmain, MemFileUndoData *reference)
+{
+  /* Edit-mode and sculpt changes live outside the data-blocks until flushed. */
+  ED_editors_flush_edits_ex(bmain, false);
+  /* Encoding marks Main as having a memfile undo step; that flag belongs to the undo system. */
+  const bool undo_written = bmain->is_memfile_undo_written;
+  MemFileUndoData *data = BKE_memfile_undo_encode(bmain, reference);
+  bmain->is_memfile_undo_written = undo_written;
+  return data;
+}
+
+/** Copy of `memfile_undosys_step_id_reused_cb` (editors/undo/memfile_undo.cc). */
+static int id_reused_cb(LibraryIDLinkCallbackData *cb_data)
+{
+  ID *self_id = cb_data->self_id;
+  ID **id_pointer = cb_data->id_pointer;
+  ID *id = *id_pointer;
+  if (id != nullptr && !ID_IS_LINKED(id) && (id->tag & ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED) == 0) {
+    bool do_stop_iter = true;
+    if (self_id->id_type() == ID_OB) {
+      Object *ob_self = id_cast<Object *>(self_id);
+      if (ob_self->type == OB_ARMATURE) {
+        if (ob_self->data == id) {
+          if (ob_self->pose != nullptr) {
+            /* A re-read armature used by an unchanged armature object: the pose's bone pointers
+             * must be rebuilt. */
+            ob_self->pose->flag |= POSE_RECALC;
+          }
+        }
+        else {
+          do_stop_iter = false;
+        }
+      }
+    }
+    return do_stop_iter ? IDWALK_RET_STOP_ITER : IDWALK_RET_NOP;
+  }
+  return IDWALK_RET_NOP;
+}
+
+/**
+ * Restore \a target the way `memfile_undosys_step_decode` performs a global undo step. The
+ * current state is encoded against the checkpoint first, which marks every data-block whose
+ * stored form did not change; those are kept from the current Main.
+ */
+static bool restore_main(bContext *C, MemFileUndoData *target)
+{
+  Main *bmain = CTX_data_main(C);
+  MemFileUndoData *current = encode_main(bmain, target);
+
+  GHash *depsgraphs = BKE_scene_undo_depsgraphs_extract(bmain);
+  ED_editors_exit(bmain, false);
+  wmWindowManager *wm = CTX_wm_manager(C);
+  if (wm != nullptr) {
+    ED_preview_kill_jobs_for_undo(wm, bmain);
+  }
+  const bool need_preview_render_restart = bmain->need_preview_render_restart;
+
+  const bool ok = BKE_memfile_undo_decode(target, STEP_UNDO, true, C);
+
+  /* The identity marks are only valid against the state just encoded. Chunks of `current` that
+   * were identical share the checkpoint's buffers and are not freed with it. */
+  BKE_memfile_undo_free(current);
+  BLO_memfile_clear_future(&target->memfile);
+
+  /* Main has been replaced. */
+  bmain = CTX_data_main(C);
+  if (bmain->wm.first() != nullptr) {
+    ED_editors_init_for_undo(bmain);
+  }
+  bmain->need_preview_render_restart |= need_preview_render_restart;
+  BKE_scene_undo_depsgraphs_restore(bmain, depsgraphs);
+
+  ID *id = nullptr;
+  FOREACH_MAIN_ID_BEGIN (bmain, id) {
+    if (id->tag & ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED) {
+      BKE_library_foreach_ID_link(bmain, id, id_reused_cb, nullptr, IDWALK_READONLY);
+    }
+    if (id->id_type() == ID_SCE) {
+      Scene *scene = id_cast<Scene *>(id);
+      if (bke::compositor::is_enabled(*scene, bke::compositor::ExecutionMode::Preview)) {
+        bke::CompositorRuntime &compositor_runtime = scene->runtime->compositor;
+        DEG_graph_free(compositor_runtime.preview_depsgraph);
+        compositor_runtime.preview_depsgraph = nullptr;
+      }
+      if (scene->runtime->sequencer.depsgraph) {
+        DEG_graph_free(scene->runtime->sequencer.depsgraph);
+        scene->runtime->sequencer.depsgraph = nullptr;
+      }
+    }
+
+    uint recalc_flags = id->recalc | ((id->tag & ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE) ?
+                                          ID_RECALC_SYNC_TO_EVAL :
+                                          IDRecalcFlag(0));
+    if (recalc_flags != 0) {
+      DEG_id_tag_update_ex(bmain, id, recalc_flags);
+    }
+    bNodeTree *nodetree = bke::node_tree_from_id(id);
+    if (nodetree != nullptr) {
+      recalc_flags = nodetree->id.recalc;
+      if (id->tag & ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE) {
+        recalc_flags |= ID_RECALC_SYNC_TO_EVAL;
+      }
+      if (recalc_flags != 0) {
+        DEG_id_tag_update_ex(bmain, &nodetree->id, recalc_flags);
+      }
+    }
+    if (id->id_type() == ID_SCE) {
+      Scene *scene = id_cast<Scene *>(id);
+      if (scene->master_collection != nullptr) {
+        recalc_flags = scene->master_collection->id.recalc;
+        if (id->tag & ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE) {
+          recalc_flags |= ID_RECALC_SYNC_TO_EVAL;
+        }
+        if (recalc_flags != 0) {
+          DEG_id_tag_update_ex(bmain, &scene->master_collection->id, recalc_flags);
+        }
+      }
+    }
+  }
+  FOREACH_MAIN_ID_END;
+
+  FOREACH_MAIN_ID_BEGIN (bmain, id) {
+    id->tag &= ~(ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED | ID_TAG_UNDO_OLD_ID_REUSED_NOUNDO |
+                 ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE);
+  }
+  FOREACH_MAIN_ID_END;
+
+  /* Editor data (edit meshes, sculpt sessions) was freed above and is not in the checkpoint:
+   * objects saved in such a mode come back in Object mode rather than in a mode without data. */
+  for (Object &ob : bmain->objects) {
+    if (ob.mode != OB_MODE_OBJECT && !BKE_object_has_mode_data(&ob, eObjectMode(ob.mode))) {
+      ob.mode = OB_MODE_OBJECT;
+      DEG_id_tag_update(&ob.id, ID_RECALC_SYNC_TO_EVAL);
+    }
+  }
+
+  if (wm != nullptr) {
+    WM_event_add_notifier(C, NC_SCENE | ND_LAYER_CONTENT, CTX_data_scene(C));
+  }
+  return ok;
 }
 
 PyDoc_STRVAR(
@@ -80,6 +296,8 @@ PyDoc_STRVAR(
     ".. function:: checkpoint_push(name, context)\n"
     "\n"
     "   Snapshot the whole file in memory under ``name`` (replacing an older one of that name).\n"
+    "   Edit-mode changes are flushed into the data first. Names starting with ``__`` are\n"
+    "   internal: they are never dropped to stay within the limits.\n"
     "\n"
     "   :arg name: Checkpoint name.\n"
     "   :arg context: ``bpy.context``.\n"
@@ -97,7 +315,7 @@ static PyObject *py_checkpoint_push(PyObject * /*self*/, PyObject *args)
     return nullptr;
   }
   Main *bmain = CTX_data_main(C);
-  MemFileUndoData *data = BKE_memfile_undo_encode(bmain, nullptr);
+  MemFileUndoData *data = encode_main(bmain, nullptr);
   if (data == nullptr) {
     PyErr_SetString(PyExc_RuntimeError, "writing the checkpoint failed");
     return nullptr;
@@ -117,8 +335,10 @@ PyDoc_STRVAR(
     py_checkpoint_restore_doc,
     ".. function:: checkpoint_restore(name, context)\n"
     "\n"
-    "   Replace the current file state with checkpoint ``name`` (it stays available).\n"
-    "   All Python references to data-blocks taken before the call are stale afterwards.\n"
+    "   Return the file to checkpoint ``name`` (it stays available), like a global undo step.\n"
+    "   Data-blocks unchanged since then are kept as they are, so references to them stay\n"
+    "   valid; references to changed or newly created data-blocks are stale afterwards.\n"
+    "   Objects in Edit or Sculpt mode come back in Object mode.\n"
     "\n"
     "   :raises KeyError: When no checkpoint has that name.\n");
 static PyObject *py_checkpoint_restore(PyObject * /*self*/, PyObject *args)
@@ -137,7 +357,7 @@ static PyObject *py_checkpoint_restore(PyObject * /*self*/, PyObject *args)
     PyErr_Format(PyExc_KeyError, "no checkpoint named '%s'", name);
     return nullptr;
   }
-  if (!BKE_memfile_undo_decode(checkpoints()[index].data, STEP_UNDO, false, C)) {
+  if (!restore_main(C, checkpoints()[index].data)) {
     PyErr_Format(PyExc_RuntimeError, "restoring checkpoint '%s' failed", name);
     return nullptr;
   }
@@ -190,12 +410,10 @@ PyDoc_STRVAR(
     py_checkpoint_clear_doc,
     ".. function:: checkpoint_clear()\n"
     "\n"
-    "   Free every checkpoint.\n");
+    "   Free every checkpoint, internal ones included. Loading a file does this too.\n");
 static PyObject *py_checkpoint_clear(PyObject * /*self*/, PyObject * /*args*/)
 {
-  while (!checkpoints().is_empty()) {
-    drop_index(0);
-  }
+  clear_all();
   Py_RETURN_NONE;
 }
 

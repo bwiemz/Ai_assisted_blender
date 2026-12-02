@@ -4,13 +4,21 @@
 
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
-"""In-memory checkpoints: restore, transactions, limits, stale references."""
+"""In-memory checkpoints: restore, transactions, limits, references, edit mode."""
 
 import unittest
 from typing import override
 
 import agent
+import bmesh
 import bpy
+
+
+def add_cube() -> bpy.types.Object:
+    bpy.ops.mesh.primitive_cube_add()
+    obj = bpy.context.active_object
+    assert obj is not None and isinstance(obj.data, bpy.types.Mesh)
+    return obj
 
 
 def add_object(name: str) -> None:
@@ -71,11 +79,92 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(names[-1], "n19")
         self.assertNotIn("n0", names)
 
-    def test_stale_reference_raises_instead_of_crashing(self) -> None:
+    def test_internal_checkpoints_are_not_evicted(self) -> None:
+        agent.checkpoint.push("__internal")
+        for i in range(20):
+            agent.checkpoint.push(f"n{i}")
+        names = [name for name, _size in agent.checkpoint.list()]
+        self.assertIn("__internal", names)
+        self.assertEqual(len([n for n in names if not n.startswith("__")]), 16)
+
+    def test_references_after_restore(self) -> None:
         add_object("A")
-        obj = bpy.data.objects["A"]
+        add_object("B")
+        unchanged = bpy.data.objects["A"]
+        changed = bpy.data.objects["B"]
         agent.checkpoint.push("c1")
+        changed.location.x = 5.0
+        add_object("C")
+        created = bpy.data.objects["C"]
         agent.checkpoint.restore("c1")
-        with self.assertRaises(ReferenceError):
-            _ = obj.name
-        self.assertEqual(bpy.data.objects["A"].name, "A")
+        # Unchanged since the checkpoint: kept as it is, so the reference stays valid.
+        self.assertEqual(unchanged.name, "A")
+        # Changed or created afterwards: stale, and the reference raises instead of crashing.
+        for stale in (changed, created):
+            with self.assertRaises(ReferenceError):
+                _ = stale.name
+        self.assertEqual(bpy.data.objects["B"].location.x, 0.0)
+        self.assertNotIn("C", bpy.data.objects)
+
+    def test_unchanged_image_keeps_unsaved_pixels(self) -> None:
+        image = bpy.data.images.new("Painted", 4, 4)
+        image.pixels.foreach_set([0.25] * 64)
+        agent.checkpoint.push("c1")
+        add_object("B")
+        agent.checkpoint.restore("c1")
+        values = [0.0] * 64
+        bpy.data.images["Painted"].pixels.foreach_get(values)
+        self.assertAlmostEqual(values[0], 0.25, places=2)  # 8-bit image
+        bpy.data.images.remove(bpy.data.images["Painted"])
+
+    def test_push_in_edit_mode_includes_the_edits(self) -> None:
+        cube = add_cube()
+        name = cube.name
+        bpy.ops.object.mode_set(mode='EDIT')
+        mesh = cube.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        bm = bmesh.from_edit_mesh(mesh)
+        for vert in bm.verts:
+            vert.co.z += 1.0
+        bmesh.update_edit_mesh(mesh)
+        agent.checkpoint.push("edit")
+        bpy.ops.object.mode_set(mode='OBJECT')
+        mesh.vertices[0].co.z = 100.0
+        agent.checkpoint.restore("edit")
+        cube = bpy.data.objects[name]
+        mesh = cube.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertEqual(cube.mode, 'OBJECT')
+        self.assertAlmostEqual(min(v.co.z for v in mesh.vertices), 0.0, places=5)
+        self.assertAlmostEqual(max(v.co.z for v in mesh.vertices), 2.0, places=5)
+        bpy.data.objects.remove(cube)
+
+    def test_restore_while_in_edit_mode(self) -> None:
+        cube = add_cube()
+        name = cube.name
+        agent.checkpoint.push("before")
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_all(action='SELECT')
+        bpy.ops.mesh.delete(type='VERT')
+        agent.checkpoint.restore("before")
+        cube = bpy.data.objects[name]
+        mesh = cube.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertEqual(cube.mode, 'OBJECT')
+        self.assertEqual(len(mesh.vertices), 8)
+        # Modes still switch normally afterwards.
+        bpy.context.view_layer.objects.active = cube
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.data.objects.remove(cube)
+
+    def test_transaction_survives_clear_inside_the_block(self) -> None:
+        with agent.checkpoint.transaction():
+            agent.checkpoint.clear()
+            add_object("B")
+        self.assertIn("B", bpy.data.objects)
+
+    def test_file_load_drops_checkpoints(self) -> None:
+        agent.checkpoint.push("c1")
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.assertEqual(agent.checkpoint.list(), [])

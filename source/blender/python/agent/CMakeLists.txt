@@ -6,6 +6,7 @@
 
 set(INC
   .
+  ../../editors/include
   ../../makesrna
 )
 
@@ -30,9 +31,13 @@ set(LIB
   PRIVATE bf::depsgraph
   PRIVATE bf::dna
   PRIVATE bf::intern::guardedalloc
+  PRIVATE bf::windowmanager
   PRIVATE bf::dependencies::optional::python
   PRIVATE bf::dependencies::optional::tbb
   bf_python_ext
+  # Checkpoint restore performs a global-undo step, which flushes and resets editor data.
+  bf_editor_render
+  bf_editor_util
 )
 
 if(WITH_QUADRIFLOW)
