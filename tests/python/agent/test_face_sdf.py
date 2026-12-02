@@ -112,14 +112,18 @@ class DistanceTransformTest(unittest.TestCase):
 
     def test_exact_against_brute_force(self) -> None:
         rng = np.random.default_rng(3)
-        mask = rng.random((24, 37)) < 0.08  # not square: rows and columns must not swap
-        d = signed_distance(mask)
-        inside = np.argwhere(mask)
-        outside = np.argwhere(~mask)
-        for (r, c), value in np.ndenumerate(d):
-            other = outside if mask[r, c] else inside
-            nearest = float(np.sqrt(((other - (r, c)) ** 2).sum(axis=1)).min()) - 0.5
-            self.assertAlmostEqual(float(value), -nearest if mask[r, c] else nearest, places=4, msg=(r, c))
+        # Not square (rows and columns must not swap), and single rows and columns.
+        for shape, density in (((24, 37), 0.08), ((1, 17), 0.2), ((13, 1), 0.2)):
+            mask = rng.random(shape) < density
+            mask.flat[0], mask.flat[-1] = True, False  # both kinds present
+            d = signed_distance(mask)
+            inside = np.argwhere(mask)
+            outside = np.argwhere(~mask)
+            for (r, c), value in np.ndenumerate(d):
+                other = outside if mask[r, c] else inside
+                nearest = float(np.sqrt(((other - (r, c)) ** 2).sum(axis=1)).min()) - 0.5
+                self.assertAlmostEqual(float(value), -nearest if mask[r, c] else nearest, places=4,
+                                       msg=(shape, r, c))
 
     def test_masks_without_an_edge(self) -> None:
         self.assertTrue(np.all(signed_distance(np.zeros((4, 5), dtype=bool)) == np.inf))
@@ -190,10 +194,34 @@ class UVRasterizeTest(unittest.TestCase):
         image, _coverage = raster(obj, face.astype(np.float32), 1, 16, padding=0, face_mask=mask)
         self.assertTrue(np.all(image == 1))
 
+    def test_uvs_that_are_not_finite_or_slivers_are_skipped(self) -> None:
+        obj = grid(subdivisions=5)  # 4 x 4 faces
+        mesh = mesh_of(obj)
+        uv = corner_uvs(mesh)
+        values = uv[:, 0]
+        bad = uv.copy()
+        bad[0] = (math.nan, 0.5)  # face 0
+        bad[4] = (math.inf, 0.0)  # face 1
+        bad[8:12] = bad[8]  # face 2 collapsed to a point
+        bad[13] = bad[12] + (bad[14] - bad[12]) * 0.5  # face 3: a corner on its own diagonal
+        set_corner_uvs(mesh, bad)
+        image, coverage = raster(obj, values, 1, 32, padding=0)
+        skip = np.ones(len(mesh.polygons), dtype=np.uint8)
+        skip[:3] = 0  # face 3 keeps one healthy triangle
+        expected_image, expected_coverage = raster(obj, values, 1, 32, padding=0, face_mask=skip)
+        self.assertFalse(np.isnan(image).any())
+        np.testing.assert_array_equal(coverage, expected_coverage)
+        np.testing.assert_array_equal(image, expected_image)
+        padded, _coverage = raster(obj, values, 1, 32, padding=64)
+        self.assertTrue(np.isfinite(padded).all())
+
     def test_bad_input(self) -> None:
         obj = grid()
         mesh = mesh_of(obj)
         values = np.zeros(len(mesh.loops), dtype=np.float32)
+        with self.assertRaises(ValueError):  # 8192^2 x 64 floats is 16 GiB
+            _ = _agent.uv_rasterize(mesh, "UVMap", np.zeros(len(mesh.loops) * 64, dtype=np.float32), 64, 8192,
+                                    8192)
         with self.assertRaises(ValueError):
             _ = _agent.uv_rasterize(mesh, "missing", values, 1, 8, 8)
         with self.assertRaises(ValueError):
@@ -220,6 +248,17 @@ class CombineMasksTest(unittest.TestCase):
         np.testing.assert_allclose(t[:, 8:56], np.tile((55.5 - x[8:56]) / 48.0, (4, 1)), atol=1e-6)
         self.assertTrue(np.all(t[:, :8] == 1.0))  # lit at every step
         self.assertTrue(np.all(t[:, 56:] == 0.0))  # never lit
+
+    def test_masks_without_an_edge(self) -> None:
+        # Lit everywhere, then half, then nowhere: with no edge to measure from, texels change at
+        # the step itself (all 0.5 here), and nothing is NaN.
+        full = np.ones((6, 8), dtype=bool)
+        half = full.copy()
+        half[:, 4:] = False
+        t = agent.face_sdf.combine_masks([full, half, np.zeros_like(full)])
+        np.testing.assert_allclose(t, 0.5)
+        self.assertTrue(np.all(agent.face_sdf.combine_masks([full, full]) == 1.0))
+        self.assertTrue(np.all(agent.face_sdf.combine_masks([~full, ~full]) == 0.0))
 
     def test_a_texel_that_went_dark_stays_dark(self) -> None:
         first = np.zeros((8, 8), dtype=bool)
@@ -269,6 +308,17 @@ class FaceSDFTest(unittest.TestCase):
         # island border is not mistaken for a shadow edge.
         phi = math.radians(75.0)
         self.assertAlmostEqual(float(row[column_of((math.sin(phi) + 1.0) / 2.0, SIZE)]), 165.0 / 180.0, delta=0.03)
+
+    def test_full_turn_and_two_steps(self) -> None:
+        obj = hemisphere()
+        row = agent.face_sdf.bake(obj, size=SIZE, sweep_degrees=360.0, image_name="Turn")
+        t = image_values(row)
+        self.assertTrue(np.isfinite(t).all())
+        # Over a full turn the front goes dark a quarter of the way round.
+        self.assertAlmostEqual(float(t[SIZE // 2, column_of(0.5, SIZE)]), 0.25, delta=0.02)
+        t = image_values(agent.face_sdf.bake(obj, size=SIZE, steps=2, image_name="Two"))
+        self.assertTrue(np.isfinite(t).all())
+        self.assertTrue(np.all((t >= 0.0) & (t <= 1.0)))
 
     def test_custom_normals_drive_the_map(self) -> None:
         obj = hemisphere()

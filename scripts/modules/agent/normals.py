@@ -188,14 +188,16 @@ def _centre_of_curvature(co: Array, normals: Array, weights: Array) -> Array:
 def _semi_axes(co: Array, centre: Array, weights: Array) -> Array:
     """Semi-axes of the axis-aligned ellipsoid about ``centre`` that best fits the vertices
     (weighted least squares on (x/a)^2 + (y/b)^2 + (z/c)^2 = 1). An axis the vertices cannot
-    fix (a saddle or a cylinder along it) takes their mean distance from the centre."""
+    fix (a saddle or a cylinder along it) takes their mean distance from the centre, and every
+    axis stays within 1/4 to 4 times that (a shallow patch barely constrains its depth)."""
     d = co - centre
     root = np.sqrt(weights)
     coefficients, *_ = np.linalg.lstsq(root[:, None] * d**2, root, rcond=None)
     mean = float((weights * np.linalg.norm(d, axis=1)).sum() / weights.sum())
     if mean <= 0.0:
         raise ValueError("the masked vertices all sit at the centre; pass radii")
-    return np.array([1.0 / math.sqrt(k) if k > 0.0 else mean for k in coefficients])
+    axes = np.array([1.0 / math.sqrt(k) if k > 0.0 else mean for k in coefficients])
+    return np.clip(axes, 0.25 * mean, 4.0 * mean)
 
 
 def _barycentric(p: Array, a: Array, b: Array, c: Array) -> Array:
@@ -276,17 +278,19 @@ def from_proxy(
         used = np.unique(verts[changed])
         target_at_vertex[used] = _proxy_object_normals(obj, proxy_object, co[used])
     else:
-        if center is not None:
-            centre = np.array([float(c) for c in center], dtype=np.float64)
-        else:
-            surface = _geometric_vertex_normals(mesh)
-            fit = selected & (np.linalg.norm(surface, axis=1) > 0.5)  # loose vertices have none
-            centre = _centre_of_curvature(co[fit], surface[fit], weights[fit])
+        # Both fits use the masked vertices on faces (loose ones have no surface normal).
+        surface = _geometric_vertex_normals(mesh)
+        fit = selected & (np.linalg.norm(surface, axis=1) > 0.5)
+        if (center is None or (proxy == "ELLIPSOID" and radii is None)) and not fit.any():
+            raise ValueError("no masked vertex lies on a face, so there is no surface to fit; "
+                             "pass center (and radii)")
+        centre = (np.array([float(c) for c in center], dtype=np.float64) if center is not None else
+                  _centre_of_curvature(co[fit], surface[fit], weights[fit]))
         if proxy == "SPHERE":
             target_at_vertex = _normalized(co - centre)
         else:
             axes = (np.array([float(r) for r in radii], dtype=np.float64) if radii is not None else
-                    _semi_axes(co[selected], centre, weights[selected]))
+                    _semi_axes(co[fit], centre, weights[fit]))
             target_at_vertex = _normalized((co - centre) / axes**2)
 
     current = _corner_normals(mesh)

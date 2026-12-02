@@ -164,6 +164,7 @@ def _target_image(name: str, size: int) -> bpy.types.Image:
         image.use_generated_float = True
         image.generated_width = size
         image.generated_height = size
+        image.filepath_raw = ""  # no longer the file an earlier bake saved
     settings = image.colorspace_settings
     assert settings is not None
     # A runtime enum (OpenColorIO's spaces): the stub lists only its static "NONE".
@@ -205,8 +206,10 @@ def bake(
     :param sweep_degrees: Angle of the whole sweep (0-360]; 180 runs from front to back.
     :param face_group: Only faces whose every vertex is in this vertex group are drawn.
     :param filepath: Also save the map here as a 16-bit PNG, T in R, G and B (the image then
-        refers to that file).
-    :param image_name: Image to write; an existing one is regenerated at ``size``.
+        refers to that file). Without it the image lives in memory only: save or pack it, or
+        it is lost with the session.
+    :param image_name: Image to write; an existing one of that name (whatever it held) is
+        regenerated at ``size``.
     :return: The image: T in its RGB channels, alpha 1, float, non-colour.
     :raises TypeError: If ``obj`` is not a mesh object.
     :raises ValueError: For a missing UV map or group, a mesh with no faces or no UV area,

@@ -143,6 +143,11 @@ class ProxyNormalsTest(unittest.TestCase):
         mesh = mesh_of(obj)
         top = obj.vertex_groups.new(name="top")
         top.add([v.index for v in mesh.vertices if v.co.z > 0.0], 1.0, 'REPLACE')
+        # A stray loose vertex in the group, far off: it has no surface, so it must not count.
+        mesh.vertices.add(1)
+        mesh.vertices[-1].co = (0.0, 0.0, 6.0)
+        mesh.update()
+        top.add([len(mesh.vertices) - 1], 1.0, 'REPLACE')
         _ = agent.normals.from_proxy(obj, mask_group="top")
         co = corner_positions(mesh)
         upper = co[:, 2] > 0.0

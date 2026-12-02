@@ -14,6 +14,7 @@
 #include <cmath>
 
 #include "BLI_array.hh"
+#include "BLI_math_vector.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_task.hh"
 #include "BLI_vector.hh"
@@ -34,8 +35,9 @@ namespace blender::agent {
 /** \name Rasterizer
  * \{ */
 
-/** Largest image accepted (pixels): 16384 x 16384. */
+/** Largest image accepted: 16384 x 16384 pixels, and 2^30 floats (4 GiB) in all channels. */
 static constexpr int64_t MAX_PIXELS = int64_t(1) << 28;
+static constexpr int64_t MAX_FLOATS = int64_t(1) << 30;
 static constexpr int MAX_CHANNELS = 64;
 static constexpr uint8_t COVERED = 255;
 
@@ -44,6 +46,30 @@ struct UVRaster {
   Array<float> image;      /* width * height * channels, row-major, bottom row first. */
   Array<uint8_t> coverage; /* COVERED where a triangle covers the texel centre, else 0. */
 };
+
+static bool finite(const float2 &v)
+{
+  return std::isfinite(v.x) && std::isfinite(v.y);
+}
+
+/**
+ * Twice the signed pixel area of a drawable triangle, or 0 for one to skip: a UV that is not
+ * finite, or a sliver whose area is lost in float rounding of its edges (its barycentrics
+ * would be noise).
+ */
+static float drawable_area(const float2 &a, const float2 &b, const float2 &c)
+{
+  if (!finite(a) || !finite(b) || !finite(c)) {
+    return 0.0f;
+  }
+  const float area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+  const float longest = std::max(
+      {math::length_squared(b - a), math::length_squared(c - b), math::length_squared(a - c)});
+  if (!std::isfinite(area) || std::abs(area) <= 1e-6f * longest || std::abs(area) < 1e-12f) {
+    return 0.0f;
+  }
+  return area;
+}
 
 static int floor_clamped(const float v)
 {
@@ -75,6 +101,11 @@ static void rasterize(const Span<float2> uvs,
     if (!face_mask.is_empty() && face_mask[tri_faces[t]] == 0) {
       continue;
     }
+    if (drawable_area(uvs[tris[t][0]] * scale, uvs[tris[t][1]] * scale, uvs[tris[t][2]] * scale) ==
+        0.0f)
+    {
+      continue;
+    }
     const float y0 = uvs[tris[t][0]].y * r.height, y1 = uvs[tris[t][1]].y * r.height,
                 y2 = uvs[tris[t][2]].y * r.height;
     /* Texel row y samples at y + 0.5. */
@@ -96,10 +127,7 @@ static void rasterize(const Span<float2> uvs,
       for (const int t : band_tris[band]) {
         const int3 &tri = tris[t];
         const float2 a = uvs[tri[0]] * scale, b = uvs[tri[1]] * scale, c = uvs[tri[2]] * scale;
-        const float area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
-        if (std::abs(area) < 1e-12f) {
-          continue;
-        }
+        const float area = drawable_area(a, b, c); /* Non-zero: binned triangles only. */
         const int x0 = std::max(0, ceil_clamped(std::min({a.x, b.x, c.x}) - 0.5f));
         const int x1 = std::min(r.width - 1, floor_clamped(std::max({a.x, b.x, c.x}) - 0.5f));
         const int y0 = std::max(band_begin, ceil_clamped(std::min({a.y, b.y, c.y}) - 0.5f));
@@ -114,8 +142,9 @@ static void rasterize(const Span<float2> uvs,
             const float w0 = ((b.x - px) * (c.y - py) - (c.x - px) * (b.y - py)) / area;
             const float w1 = ((c.x - px) * (a.y - py) - (a.x - px) * (c.y - py)) / area;
             const float w2 = 1.0f - w0 - w1;
-            /* Centres on a shared edge belong to both triangles: no gaps between them. */
-            if (w0 < -1e-6f || w1 < -1e-6f || w2 < -1e-6f) {
+            /* Centres on a shared edge belong to both triangles: no gaps between them. Written
+             * so that a NaN weight is rejected too. */
+            if (!(w0 >= -1e-6f && w1 >= -1e-6f && w2 >= -1e-6f)) {
               continue;
             }
             const int64_t texel = int64_t(y) * r.width + x;
@@ -225,6 +254,13 @@ static PyObject *py_uv_rasterize(PyObject * /*self*/, PyObject *args, PyObject *
         (long long)MAX_PIXELS,
         width,
         height);
+  }
+  if (int64_t(width) * height * channels > MAX_FLOATS) {
+    return value_error("%d x %d pixels x %d channels is more than %lld floats (4 GiB)",
+                       width,
+                       height,
+                       channels,
+                       (long long)MAX_FLOATS);
   }
   if (padding < 0) {
     return value_error("padding must not be negative, not %d", padding);
