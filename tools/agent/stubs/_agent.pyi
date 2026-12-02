@@ -127,7 +127,7 @@ def xpbd_solve(
     edge_compliance: Any = None,
     bends: Any = None,
     bend_rest: Any = None,
-    bend_compliance: float = 0.0,
+    bend_compliance: Any = 0.0,
     attach: Any = None,
     attach_rest: Any = None,
     attach_compliance: float = 0.0,

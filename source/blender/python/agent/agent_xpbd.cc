@@ -770,7 +770,7 @@ PyDoc_STRVAR(
     "   :arg bends: int32 pairs, usually the two wing vertices of each interior edge: bending\n"
     "      constraints.\n"
     "   :arg bend_rest: float32 per bend (default: the current lengths).\n"
-    "   :arg bend_compliance: One value for every bend.\n"
+    "   :arg bend_compliance: One value, or float32 with one per bend (default 0).\n"
     "   :arg attach: int32 pairs pulled to ``attach_rest`` (default 0): seams being sewn.\n"
     "   :arg attach_ramp: Steps over which an attachment's rest length shrinks from its "
     "starting\n"
@@ -802,11 +802,11 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
 {
   PyObject *py_positions = nullptr, *py_inv_mass = nullptr;
   PyObject *py_edges = nullptr, *py_edge_rest = nullptr, *py_edge_compliance = nullptr;
-  PyObject *py_bends = nullptr, *py_bend_rest = nullptr;
+  PyObject *py_bends = nullptr, *py_bend_rest = nullptr, *py_bend_compliance = nullptr;
   PyObject *py_attach = nullptr, *py_attach_rest = nullptr;
   PyObject *py_pins = nullptr, *py_pin_targets = nullptr, *py_colliders = nullptr;
   PyObject *py_gravity = nullptr, *py_velocities = nullptr;
-  double bend_compliance = 0.0, attach_compliance = 0.0;
+  double attach_compliance = 0.0;
   int attach_ramp = 0;
   double thickness = 0.005, friction = 0.3, self_radius = 0.0;
   double dt = 1.0 / 60.0, damping = 0.01;
@@ -838,7 +838,7 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
                                  nullptr};
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
-                                   "OO|$OOOOOdOOdiOOOdddOdiidO:xpbd_solve",
+                                   "OO|$OOOOOOOOdiOOOdddOdiidO:xpbd_solve",
                                    const_cast<char **>(kwlist),
                                    &py_positions,
                                    &py_inv_mass,
@@ -847,7 +847,7 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
                                    &py_edge_compliance,
                                    &py_bends,
                                    &py_bend_rest,
-                                   &bend_compliance,
+                                   &py_bend_compliance,
                                    &py_attach,
                                    &py_attach_rest,
                                    &attach_compliance,
@@ -907,8 +907,7 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
   if (!(dt > 0.0) || !std::isfinite(dt)) {
     return value_error("dt must be positive and finite, not %g", dt);
   }
-  for (const auto &[value, name] : {std::pair{bend_compliance, "bend_compliance"},
-                                   std::pair{attach_compliance, "attach_compliance"},
+  for (const auto &[value, name] : {std::pair{attach_compliance, "attach_compliance"},
                                    std::pair{thickness, "thickness"},
                                    std::pair{friction, "friction"},
                                    std::pair{self_radius, "self_radius"},
@@ -922,7 +921,7 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
     return value_error("attach_ramp must not be negative, not %d", attach_ramp);
   }
 
-  PyBuf edges_buf, edge_rest_buf, edge_comp_buf, bends_buf, bend_rest_buf;
+  PyBuf edges_buf, edge_rest_buf, edge_comp_buf, bends_buf, bend_rest_buf, bend_comp_buf;
   PyBuf attach_buf, attach_rest_buf, pins_buf, pin_targets_buf, velocities_buf;
   if (!optional_buf(py_edges, edges_buf, 'i', "edges") ||
       !optional_buf(py_edge_rest, edge_rest_buf, 'f', "edge_rest") ||
@@ -940,6 +939,24 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
   if (!check_non_negative(edge_comp_buf.span<float>(), "edge_compliance")) {
     return nullptr;
   }
+  /* bend_compliance: one number, or a buffer of one per bend. */
+  float bend_c = 0.0f;
+  if (py_bend_compliance != nullptr && py_bend_compliance != Py_None) {
+    if (PyFloat_Check(py_bend_compliance) || PyLong_Check(py_bend_compliance)) {
+      bend_c = float(PyFloat_AsDouble(py_bend_compliance));
+      if (PyErr_Occurred()) {
+        return nullptr;
+      }
+    }
+    else if (!bend_comp_buf.acquire(py_bend_compliance, 'f', -1, "bend_compliance")) {
+      return nullptr;
+    }
+  }
+  if (!check_non_negative(bend_comp_buf.size() ? bend_comp_buf.span<float>() : Span<float>(&bend_c, 1),
+                          "bend_compliance"))
+  {
+    return nullptr;
+  }
 
   float3 gravity(0.0f, 0.0f, -9.81f);
   if (py_gravity != nullptr && py_gravity != Py_None &&
@@ -952,11 +969,13 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
   const float zero = 0.0f;
   const Span<float> edge_compliance = edge_comp_buf.size() ? edge_comp_buf.span<float>() :
                                                              Span<float>(&zero, 1);
-  const float bend_c = float(bend_compliance), attach_c = float(attach_compliance);
+  const float attach_c = float(attach_compliance);
+  const Span<float> bend_compliance = bend_comp_buf.size() ? bend_comp_buf.span<float>() :
+                                                             Span<float>(&bend_c, 1);
   if (!add_pairs(edges_buf, edge_rest_buf, edge_compliance, Kind::Edge, "edges", x, constraints) ||
       !add_pairs(bends_buf,
                  bend_rest_buf,
-                 Span<float>(&bend_c, 1),
+                 bend_compliance,
                  Kind::Bend,
                  "bends",
                  x,
