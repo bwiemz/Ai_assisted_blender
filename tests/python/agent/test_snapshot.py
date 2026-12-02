@@ -86,6 +86,45 @@ class SnapshotTest(unittest.TestCase):
         self.assertGreater(left[2], left[0])    # -X side: bluish
         self.assertGreater(right[0], right[2])  # +X side: reddish
 
+    def test_view_matrices_frame_a_box_as_view_pixels_frames_objects(self) -> None:
+        self.cube.location = (2.0, 0.5, -1.0)
+        self.cube.scale = (1.0, 2.0, 0.5)
+        view_layer = bpy.context.view_layer
+        assert view_layer is not None
+        view_layer.update()
+        mesh = self.cube.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        lo, hi = (1.0, -1.5, -1.5), (3.0, 2.5, -0.5)  # the moved, scaled cube's world box
+        for view in ("front", "top", "three_quarter"):
+            expected = agent.snapshot.view_pixels([self.cube], view, "CLAY", size=48)
+            view_matrix, projection = agent.snapshot.view_matrices(lo, hi, view)
+            object_to_view = view_matrix @ self.cube.matrix_world
+            drawn = np.frombuffer(_agent.raster_view(mesh, projection @ object_to_view, 48, 48, "CLAY",
+                                                     view_matrix=object_to_view) or b"", dtype=np.uint8)
+            np.testing.assert_array_equal(drawn.reshape(48, 48, 4), expected, err_msg=view)
+        with self.assertRaises(ValueError):
+            _ = agent.snapshot.view_matrices(lo, hi, "sideways")
+
+    def test_wire_unbroken_on_a_slanted_surface(self) -> None:
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=2.0, rotation=(1.2, 0.0, 0.0))
+        plane = bpy.context.active_object
+        assert plane is not None and isinstance(plane.data, bpy.types.Mesh)
+        view_layer = bpy.context.view_layer
+        assert view_layer is not None
+        view_layer.update()
+        size = 96
+        view_matrix, projection = agent.snapshot.view_matrices((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0), "front")
+        object_to_view = view_matrix @ plane.matrix_world
+        drawn = np.frombuffer(_agent.raster_view(plane.data, projection @ object_to_view, size, size, "CLAY",
+                                                 view_matrix=object_to_view, wire=True, wire_color=(1, 0, 0, 1))
+                              or b"", dtype=np.uint8).reshape(size, size, 4)
+        rows = np.flatnonzero(np.any(drawn[..., :3] != BACKGROUND[:3], axis=(1, 2)))
+        self.assertGreater(len(rows), 20)
+        red = np.all(drawn[..., :3] == (255, 0, 0), axis=2)
+        # The grid line at x = 0 runs up the middle of the picture, receding steeply.
+        middle = red[rows[0]:rows[-1] + 1, size // 2 - 1:size // 2 + 2].any(axis=1)
+        self.assertGreaterEqual(float(middle.mean()), 0.95)
+
     def test_missing_attribute(self) -> None:
         with self.assertRaises(ValueError):
             agent.snapshot.view_pixels([self.cube], "front", "ATTRIBUTE", size=16, attribute="nope")

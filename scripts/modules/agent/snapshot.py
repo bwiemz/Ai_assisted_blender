@@ -29,6 +29,7 @@ __all__ = (
     "MODES",
     "VIEWS",
     "multiview",
+    "view_matrices",
     "view_pixels",
 )
 
@@ -120,6 +121,16 @@ def _resolve(objects: Iterable[bpy.types.Object | str]) -> list[bpy.types.Object
     if not result:
         raise ValueError("no objects with geometry to snapshot")
     return result
+
+
+def view_matrices(lo: Sequence[float], hi: Sequence[float], view: str = "front") -> tuple[Matrix, Matrix]:
+    """
+    The view matrix (world to camera) and orthographic projection that ``view_pixels`` would
+    frame objects whose world bounding box is ``lo``..``hi`` with, to draw any geometry
+    (``_agent.raster_view``) in the same framing without objects in the scene.
+    """
+    low, high = Vector(lo), Vector(hi)
+    return _view_projection(view, (low + high) * 0.5, max((high - low).length * 0.5, 1e-6))
 
 
 def view_pixels(

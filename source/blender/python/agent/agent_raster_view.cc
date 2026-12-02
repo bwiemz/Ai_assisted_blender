@@ -441,7 +441,23 @@ static void draw_wire(const Span<float4> clip,
       }
       const float z = s0.z + (s1.z - s0.z) * f;
       const int64_t i = int64_t(y) * vb.width + x;
-      if (z <= vb.depth[i] + depth_bias) {
+      /* The surface's depth at the pixel centre can be nearer than the line's own by up to the
+       * depth change across a pixel, far more than the bias where a surface is seen at a slant:
+       * a line is drawn when it is no farther than the surface here or at a neighbour. */
+      float surface = vb.depth[i];
+      if (x > 0) {
+        surface = std::max(surface, vb.depth[i - 1]);
+      }
+      if (x + 1 < vb.width) {
+        surface = std::max(surface, vb.depth[i + 1]);
+      }
+      if (y > 0) {
+        surface = std::max(surface, vb.depth[i - vb.width]);
+      }
+      if (y + 1 < vb.height) {
+        surface = std::max(surface, vb.depth[i + vb.width]);
+      }
+      if (z <= surface + depth_bias) {
         uchar *px = &pixels[i * 4];
         for (int c = 0; c < 3; c++) {
           px[c] = to_byte(math::interpolate(px[c] / 255.0f, rgb[c], opacity));
