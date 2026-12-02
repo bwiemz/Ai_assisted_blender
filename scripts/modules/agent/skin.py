@@ -63,12 +63,66 @@ def _edges(mesh: bpy.types.Mesh) -> npt.NDArray[np.int32]:
     return edges.reshape(-1, 2)
 
 
-def _bone_axes(bone: bpy.types.Bone) -> tuple[Array, Array]:
-    return np.array(bone.head_local.to_tuple()), np.array(bone.tail_local.to_tuple())
+Segment = tuple[Array, Array]
 
 
-# ---------------------------------------------------------------------------------------------
-# Binding
+def _limb_segments(data: bpy.types.Armature) -> dict[str, Segment]:
+    """
+    Each bone's limb as a segment in armature space. A bone keeps its tail where the tail
+    follows the skeleton: on a root (the rig's mover or hub, not a limb), where a child starts
+    at the tail or the tail points toward the children, and on a leaf whose parent keeps its
+    tail. Elsewhere (an FBX import without bone orientation points every tail one way) the limb
+    is read from the skeleton: from the head to the farthest child head along the children's
+    mean direction (toward the child with the most bones below it, where the children lie all
+    round), or for a leaf, its own length along its parent's limb.
+    """
+    bones = list(data.bones)
+    if not bones:
+        return {}
+    heads = {b.name: np.array(b.head_local.to_tuple()) for b in bones}
+    tails = {b.name: np.array(b.tail_local.to_tuple()) for b in bones}
+    spread = np.ptp(np.array(list(heads.values()) + list(tails.values())), axis=0)
+    tolerance = max(float(spread.max()), 1e-6) * 1e-3
+
+    def unit(v: Array) -> Array:
+        return v / max(float(np.linalg.norm(v)), 1e-12)
+
+    segments: dict[str, Segment] = {}
+    kept: dict[str, bool] = {}
+
+    def segment(bone: bpy.types.Bone) -> Segment:
+        if bone.name in segments:
+            return segments[bone.name]
+        head, tail = heads[bone.name], tails[bone.name]
+        kids = [(heads[c.name] - head, c) for c in bone.children if np.linalg.norm(heads[c.name] - head) > tolerance]
+        offsets = np.array([o for o, _c in kids]).reshape(-1, 3)
+        end = tail
+        if bone.parent is None:
+            keep = True
+        elif kids:
+            mean = offsets.mean(axis=0)
+            keep = (any(np.linalg.norm(head + o - tail) <= tolerance for o in offsets)
+                    or float(unit(mean) @ unit(tail - head)) > 0.9)
+            if not keep:
+                if np.linalg.norm(mean) < 0.25 * float(np.linalg.norm(offsets, axis=1).max()):
+                    main = max(range(len(kids)), key=lambda i: (len(kids[i][1].children_recursive),
+                                                               float(np.linalg.norm(offsets[i]))))
+                    mean = offsets[main]
+                direction = unit(mean)
+                end = head + direction * float((offsets @ direction).max())
+        else:
+            parent_head, parent_end = segment(bone.parent)
+            keep = kept[bone.parent.name]
+            if not keep:
+                end = head + unit(parent_end - parent_head) * float(np.linalg.norm(tail - head))
+        kept[bone.name] = keep
+        segments[bone.name] = (head, end)
+        return segments[bone.name]
+
+    for bone in bones:
+        _ = segment(bone)
+    return segments
+
 
 def _helper_bones(bones: Sequence[bpy.types.Bone]) -> list[str]:
     """
@@ -91,17 +145,17 @@ def _helper_bones(bones: Sequence[bpy.types.Bone]) -> list[str]:
     return found
 
 
-def _twist_bones(limb: bpy.types.Bone) -> list[tuple[float, str]]:
+def _twist_bones(limb: bpy.types.Bone, segments: Mapping[str, Segment]) -> list[tuple[float, str]]:
     """Twist bones of ``limb``: deform children starting inside it (not at either end, where the
     next bone of a chain starts) and lying along it, as (fraction along it, name)."""
-    head, tail = _bone_axes(limb)
+    head, tail = segments[limb.name]
     axis = tail - head
     length = float(np.linalg.norm(axis))
     found: list[tuple[float, str]] = []
     for child in limb.children:
         if not child.use_deform:
             continue
-        c_head, c_tail = _bone_axes(child)
+        c_head, c_tail = segments[child.name]
         f = float((c_head - head) @ axis) / (length * length)
         off_axis = float(np.linalg.norm((c_head - head) - f * axis))
         direction = (c_tail - c_head) / max(float(np.linalg.norm(c_tail - c_head)), 1e-12)
@@ -121,15 +175,15 @@ def _counters_parent(armature: bpy.types.Object, twist: str, limb: str) -> bool:
 
 
 def _share_twist(weights: Array, co: Array, names: list[str], armature: bpy.types.Object,
-                 layout: Mapping[str, list[tuple[float, str]]], max_influences: int) -> tuple[Array, list[str]]:
+                 layout: Mapping[str, list[tuple[float, str]]], segments: Mapping[str, Segment],
+                 max_influences: int) -> tuple[Array, list[str]]:
     """Hand each limb bone's weight on to its twist bones by where the vertex lies along it."""
-    data = _armature(armature)
     all_names = names + [name for twists in layout.values() for _f, name in twists]
     result = np.zeros((len(weights), len(all_names)))
     result[:, :len(names)] = weights
     column = {name: i for i, name in enumerate(all_names)}
     for limb_name, twists in layout.items():
-        head, tail = _bone_axes(data.bones[limb_name])
+        head, tail = segments[limb_name]
         axis = tail - head
         f = np.clip((co - head) @ axis / float(axis @ axis), 0.0, 1.0)
         # Stations along the limb, each a bone that turns with that much of the limb's twist.
@@ -223,10 +277,11 @@ def bind(
         raise ValueError(f"{armature_obj.name!r} has no bones {', '.join(unknown)}")
     if not names:
         raise ValueError("no bones to bind")
+    limbs = _limb_segments(data)
     layout: dict[str, list[tuple[float, str]]] = {}
     if twist_share:
         for name in names:
-            twists = [(f, t) for f, t in _twist_bones(data.bones[name]) if t in names]
+            twists = [(f, t) for f, t in _twist_bones(data.bones[name], limbs) if t in names]
             if twists:
                 layout[name] = twists
         twist_names = {t for twists in layout.values() for _f, t in twists}
@@ -234,7 +289,8 @@ def bind(
 
     # Bone segments in the mesh's space.
     to_mesh = mesh_obj.matrix_world.inverted() @ armature_obj.matrix_world
-    segments = np.array([(to_mesh @ data.bones[n].head_local).to_tuple() + (to_mesh @ data.bones[n].tail_local).to_tuple()
+    m = np.array(to_mesh)
+    segments = np.array([np.concatenate([m[:3, :3] @ limbs[n][0] + m[:3, 3], m[:3, :3] @ limbs[n][1] + m[:3, 3]])
                          for n in names], dtype=np.float32)
     raw, unreached, outside, sealed = _agent.voxel_bind(mesh, segments.reshape(-1), resolution=resolution,
                                                         falloff=falloff, max_influences=max_influences,
@@ -244,7 +300,7 @@ def bind(
     if layout:
         # In the armature's space, where the limbs are.
         co = _positions(mesh) @ np.array(to_mesh.inverted().to_3x3()).T + np.array(to_mesh.inverted().translation)
-        weights, all_names = _share_twist(weights, co, names, armature_obj, layout, max_influences)
+        weights, all_names = _share_twist(weights, co, names, armature_obj, layout, limbs, max_influences)
 
     for k, name in enumerate(all_names):
         column = weights[:, k]

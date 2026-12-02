@@ -152,6 +152,75 @@ class BindTest(unittest.TestCase):
         np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=1e-4)
         self.assertTrue(np.all((w > 0.0).sum(axis=1) == 1))
 
+    def test_tails_that_do_not_follow_the_bones(self) -> None:
+        # As an FBX import without bone orientation has them: every tail one way (+Y), at the
+        # bone's length. The limbs are read from the skeleton instead, so the weights (and the
+        # twist bones found) are those of the same rig with its tails along its bones.
+        # A root (the rig's mover, under the mesh) keeps its tail either way, and gets no weight.
+        root: tuple[str, str | None, Point, Point] = ("root", None, (0.0, 0.0, -0.5), (0.0, 1.0, -0.5))
+        rig: list[tuple[str, str | None, Point, Point]] = [
+            ("lower", "root", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+            ("lower_twist", "lower", (0.0, 0.0, 0.5), (0.0, 0.0, 0.75)),
+            ("upper", "lower", (0.0, 0.0, 1.0), (0.0, 0.0, 2.0)),
+            ("tip", "upper", (0.0, 0.0, 2.0), (0.0, 0.0, 2.5)),
+        ]
+        imported = [(n, p, h, (h[0], h[1] + math.dist(h, t), h[2])) for n, p, h, t in rig]
+        results = []
+        for name, bones in (("Along", rig), ("Imported", imported)):
+            body = mesh_object(name, [(0.2, 0.0, 2.5, 41, True)])
+            result = skin.bind(body, armature(name + "Rig", [root, *bones]))
+            results.append((result, weights(body, ["root"] + [n for n, *_ in rig])))
+        (along, w_along), (moved, w_moved) = results
+        self.assertEqual(along["twist_bones"], ["lower_twist"])
+        self.assertEqual(moved["twist_bones"], ["lower_twist"])
+        self.assertEqual(moved["outside_bones"], ["root"])
+        np.testing.assert_allclose(w_moved, w_along, atol=1e-5)
+
+    def test_tails_that_follow_the_bones_are_kept(self) -> None:
+        # A rig whose tails lead to its bones' children keeps every tail, a leaf's that points
+        # elsewhere (a bone sticking out forward) too. So does a rig mixing both, branch by branch
+        # (generated hair chains on an imported head).
+        rig: list[tuple[str, str | None, Point, Point]] = [
+            ("lower", None, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+            ("upper", "lower", (0.0, 0.0, 1.0), (0.0, 0.0, 2.0)),
+            ("front", "upper", (0.0, 0.0, 1.5), (0.0, -0.3, 1.5)),
+            ("crown", "upper", (0.0, 0.0, 2.0), (0.0, 0.0, 2.2)),  # at the tail: it is kept, though...
+            ("plume", "upper", (0.0, 1.5, 1.0), (0.0, 2.0, 1.0)),  # ...this one pulls the mean back
+        ]
+        imported: list[tuple[str, str | None, Point, Point]] = [
+            ("head", "lower", (0.0, 0.0, 1.0), (0.0, 0.3, 1.0)),
+            ("eye", "head", (0.0, -0.2, 1.3), (0.0, 0.0, 1.3)),
+            ("strand_1", "head", (0.2, 0.0, 1.2), (0.2, 0.0, 0.9)),
+            ("strand_2", "strand_1", (0.2, 0.0, 0.9), (0.2, 0.0, 0.6)),
+        ]
+        arm = armature("Rig", rig + imported)
+        segments = skin._limb_segments(arm.data)  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+        for name, _parent, head, tail in rig + imported[2:]:
+            np.testing.assert_allclose(np.concatenate(segments[name]), head + tail, atol=1e-6, err_msg=name)
+        # The imported head runs to its farthest child along their mean direction; its leaf (the
+        # eye) its own length along the head.
+        children = np.array([[0.0, -0.2, 0.3], [0.2, 0.0, 0.2]])
+        direction = children.mean(axis=0) / np.linalg.norm(children.mean(axis=0))
+        np.testing.assert_allclose(segments["head"][1], np.array([0.0, 0.0, 1.0]) + direction * (children @ direction).max(),
+                                   atol=1e-6)
+        np.testing.assert_allclose(segments["eye"][1], np.array([0.0, -0.2, 1.3]) + direction * 0.2, atol=1e-6)
+
+    def test_a_hub_runs_toward_its_largest_branch(self) -> None:
+        # Hips under a mover, children all round (spine up, thighs down and out): the children's
+        # mean says nothing, so the hips run up the spine, the branch with the most bones (though
+        # not the nearest child).
+        rig: list[tuple[str, str | None, Point, Point]] = [
+            ("root", None, (0.0, 0.0, 0.0), (0.0, 0.3, 0.0)),
+            ("hips", "root", (0.0, 0.0, 1.0), (0.0, 0.3, 1.0)),
+            ("spine", "hips", (0.0, 0.0, 1.3), (0.0, 0.3, 1.3)),
+            ("chest", "spine", (0.0, 0.0, 1.6), (0.0, 0.3, 1.6)),
+            ("thigh_l", "hips", (0.3, 0.0, 0.8), (0.3, 0.3, 0.8)),  # farther than the spine
+            ("thigh_r", "hips", (-0.3, 0.0, 0.8), (-0.3, 0.3, 0.8)),
+        ]
+        segments = skin._limb_segments(armature("Rig", rig).data)  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+        np.testing.assert_allclose(np.concatenate(segments["hips"]), [0.0, 0.0, 1.0, 0.0, 0.0, 1.3], atol=1e-6)
+        np.testing.assert_allclose(np.concatenate(segments["root"]), [0.0, 0.0, 0.0, 0.0, 0.3, 0.0], atol=1e-6)
+
     def test_bones_parked_on_another_branch_are_left_out(self) -> None:
         # A game rig's IK target sits on the hand it tracks, in a tree of its own that does not
         # follow the arm: the mesh is not bound to it unless it is asked for. Bones sharing a
