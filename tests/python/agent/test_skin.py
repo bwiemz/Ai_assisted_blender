@@ -152,6 +152,34 @@ class BindTest(unittest.TestCase):
         np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=1e-4)
         self.assertTrue(np.all((w > 0.0).sum(axis=1) == 1))
 
+    def test_bones_parked_on_another_branch_are_left_out(self) -> None:
+        # A game rig's IK target sits on the hand it tracks, in a tree of its own that does not
+        # follow the arm: the mesh is not bound to it unless it is asked for. Bones sharing a
+        # spot at the same depth (two strands from one point) are both bound.
+        body = mesh_object("Tube", [(0.2, 0.0, 3.0, 49, True)])
+        rig: list[tuple[str, str | None, Point, Point]] = [
+            ("lower", None, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+            ("upper", "lower", (0.0, 0.0, 1.0), (0.0, 0.0, 2.0)),
+            ("hand", "upper", (0.0, 0.0, 2.0), (0.0, 0.0, 3.0)),
+            ("socket", "hand", (0.0, 0.0, 2.0), (0.0, 0.1, 2.0)),  # on its parent's head: not a helper
+            ("strand_a", "upper", (0.0, 0.0, 1.5), (0.15, 0.0, 1.5)),
+            ("strand_b", "upper", (0.0, 0.0, 1.5), (-0.15, 0.0, 1.5)),
+            ("ik_root", None, (1.0, 0.0, 0.0), (1.0, 0.1, 0.0)),
+            ("ik_hand", "ik_root", (0.0, 0.0, 2.0001), (0.0, 0.1, 2.0)),  # on the hand, to rounding
+        ]
+        arm = armature("Rig", rig)
+        result = skin.bind(body, arm, bones=["lower", "upper", "hand", "ik_hand"])
+        self.assertEqual(result["helper_bones"], [])
+        self.assertIn("ik_hand", result["bones"])
+        self.assertGreater(float(weights(body, ["ik_hand"]).max()), 0.1)
+        result = skin.bind(body, arm)  # its weights from the bind before are cleared too
+        self.assertEqual(result["helper_bones"], ["ik_hand"])
+        self.assertEqual(result["outside_bones"], ["ik_root"])
+        self.assertNotIn("ik_hand", result["bones"])
+        self.assertLessEqual({"hand", "lower", "socket", "strand_a", "strand_b", "upper"}, set(result["bones"]))
+        self.assertEqual(float(weights(body, ["ik_hand"]).max()), 0.0)
+        np.testing.assert_allclose(weights(body, result["bones"]).sum(axis=1), 1.0, atol=1e-4)
+
     def test_scaled_turned_parented_objects(self) -> None:
         plain = mesh_object("Plain", [(0.2, 0.0, 2.0, 33, True)])
         skin.bind(plain, armature("PlainRig", TWO_BONES))

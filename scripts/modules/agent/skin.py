@@ -70,6 +70,27 @@ def _bone_axes(bone: bpy.types.Bone) -> tuple[Array, Array]:
 # ---------------------------------------------------------------------------------------------
 # Binding
 
+def _helper_bones(bones: Sequence[bpy.types.Bone]) -> list[str]:
+    """
+    Bones parked on a bone of another branch whose chain from its root is longer: an IK target
+    or a socket on the hand it tracks, in a tree of its own that does not follow the skeleton.
+    Bones on one spot at the same depth (strands from one point) are not helpers.
+    """
+    if not bones:
+        return []
+    heads = np.array([b.head_local for b in bones], dtype=np.float64)
+    tolerance = max(float(np.ptp(heads, axis=0).max()), 1e-6) * 1e-3
+    depth = [len(b.parent_recursive) for b in bones]
+    found: list[str] = []
+    for i, bone in enumerate(bones):
+        for j in np.flatnonzero(np.linalg.norm(heads - heads[i], axis=1) <= tolerance).tolist():
+            # Deeper, so not an ancestor; not a descendant either: another branch.
+            if depth[j] > depth[i] and bone not in bones[j].parent_recursive:
+                found.append(bone.name)
+                break
+    return found
+
+
 def _twist_bones(limb: bpy.types.Bone) -> list[tuple[float, str]]:
     """Twist bones of ``limb``: deform children starting inside it (not at either end, where the
     next bone of a chain starts) and lying along it, as (fraction along it, name)."""
@@ -160,22 +181,25 @@ def bind(
     Armature modifier first in the stack (unless one already uses the armature), and parents the
     mesh to the armature keeping its world transform.
 
+    The volume is what the surface encloses. A mesh need not be closed (a body without its head,
+    a separate jacket): where holes let the outside in, the surface's winding number decides
+    what is inside, so its faces should point outwards.
+
     :param bones: Bones to bind. By default every deform bone, except those lying wholly outside
-        the mesh's volume (such as a game rig's root bone on the ground between the feet), which
-        get no weight. Listed bones outside the volume are bound from their nearest voxels.
+        the mesh's volume (such as a game rig's root bone on the ground between the feet) and
+        helper bones (an IK target parked on the hand it tracks: a bone at another bone's head,
+        in another branch, with a shorter chain from its root), which get no weight. Listed
+        bones outside the volume are bound from their nearest voxels.
     :param resolution: Voxels along the mesh's longest side.
     :param falloff: Inverse-distance exponent (higher: stiffer, sharper joints).
     :param max_influences: Bones per vertex.
     :param twist_share: Bind limbs without their twist bones (deform children lying along them),
         then hand each limb's weight on to them by where the vertex lies along the limb, so
         twisting spreads along it.
-    The volume is what the surface encloses. A mesh need not be closed (a body without its head,
-    a separate jacket): where holes let the outside in, the surface's winding number decides
-    what is inside, so its faces should point outwards.
-
-    :return: ``{"bones", "twist_bones", "outside_bones", "vertices", "unreached_vertices",
-        "sealed_share", "max_influences"}``: ``bones`` were bound by distance and ``twist_bones``
-        by sharing; ``outside_bones`` lie outside the volume (left unweighted by default);
+    :return: ``{"bones", "twist_bones", "outside_bones", "helper_bones", "vertices",
+        "unreached_vertices", "sealed_share", "max_influences"}``: ``bones`` were bound by
+        distance and ``twist_bones`` by sharing; ``outside_bones`` lie outside the volume (left
+        unweighted by default); ``helper_bones`` were left out, their weights cleared;
         ``unreached_vertices`` counts vertices no bone reached through the volume (parts
         outside it, such as a separate sleeve), which use straight-line distances instead;
         ``sealed_share`` is the share of the volume that holes in the surface opened to the
@@ -187,7 +211,13 @@ def bind(
     data = _armature(armature_obj)
     if mesh_obj.mode == 'EDIT':
         raise ValueError(f"{mesh_obj.name!r} is in Edit mode")
-    names = [b.name for b in data.bones if b.use_deform] if bones is None else list(bones)
+    helpers: list[str] = []
+    if bones is None:
+        deform = [b for b in data.bones if b.use_deform]
+        helpers = _helper_bones(deform)
+        names = [b.name for b in deform if b.name not in helpers]
+    else:
+        names = list(bones)
     unknown = [n for n in names if n not in data.bones]
     if unknown:
         raise ValueError(f"{armature_obj.name!r} has no bones {', '.join(unknown)}")
@@ -227,12 +257,17 @@ def bind(
             group.remove(list(range(len(mesh.vertices))))
         for v in np.flatnonzero(column > 0.0).tolist():
             group.add([v], float(column[v]), 'REPLACE')
+    for name in helpers:
+        group = mesh_obj.vertex_groups.get(name)
+        if group is not None:
+            group.remove(list(range(len(mesh.vertices))))
 
     attach(mesh_obj, armature_obj)
     return {
         "bones": names,
         "twist_bones": [t for twists in layout.values() for _f, t in twists],
         "outside_bones": [names[i] for i in outside],
+        "helper_bones": helpers,
         "vertices": len(mesh.vertices),
         "unreached_vertices": int(unreached),
         "sealed_share": round(float(sealed), 4),
