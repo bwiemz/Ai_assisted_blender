@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     # Submodules load lazily through ``__getattr__`` below; this tells type checkers they exist.
     # Add each submodule here when it is created.
     from . import health as health
+    from . import snapshot as snapshot
 
 __all__ = (
     "core_version",

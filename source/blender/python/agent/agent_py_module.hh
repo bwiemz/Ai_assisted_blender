@@ -19,6 +19,7 @@ namespace blender::agent {
 /* Each feature file defines a nullptr-terminated method table. Declare a new feature's table
  * here and list it in `feature_tables()` in agent_py_module.cc. */
 extern PyMethodDef mesh_health_methods[];
+extern PyMethodDef raster_view_methods[];
 
 }  // namespace blender::agent
 

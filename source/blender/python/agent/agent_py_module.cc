@@ -25,6 +25,7 @@ static Span<const PyMethodDef *> feature_tables()
 {
   static const PyMethodDef *tables[] = {
       mesh_health_methods,
+      raster_view_methods,
   };
   return Span<const PyMethodDef *>(tables, ARRAY_SIZE(tables));
 }

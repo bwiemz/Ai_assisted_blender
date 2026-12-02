@@ -9,12 +9,15 @@ Keep in step with the ``PyMethodDef`` tables there: add each new native function
 lands, with the same argument names and the same positional/keyword rules as its parser.
 """
 
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, TypeAlias
 
 from bpy.types import Mesh
 
 __version__: str
 
+_Matrix: TypeAlias = Sequence[float] | Sequence[Sequence[float]]
+_RGBA: TypeAlias = Sequence[float]
 
 def mesh_health(
     mesh: Mesh,
@@ -23,3 +26,20 @@ def mesh_health(
     self_intersections: bool = True,
     max_pairs: int = 1000,
 ) -> dict[str, Any]: ...
+def raster_view(
+    mesh: Mesh,
+    matrix: _Matrix,
+    width: int,
+    height: int,
+    mode: str,
+    *,
+    view_matrix: _Matrix | None = None,
+    attribute: str | None = None,
+    uv_map: str | None = None,
+    wire: bool = False,
+    wire_color: _RGBA = (0.0, 0.0, 0.0, 1.0),
+    background: _RGBA = (0.18, 0.18, 0.18, 1.0),
+    color_buffer: Any = None,
+    depth_buffer: Any = None,
+    id_seed: int = 0,
+) -> bytes | None: ...
