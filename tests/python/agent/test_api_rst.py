@@ -84,7 +84,9 @@ class ApiRstTest(unittest.TestCase):
             for line in text.splitlines():
                 if line.startswith((".. function::", ".. class::")):
                     with self.subTest(page=stem, line=line[:60]):
-                        self.assertLess(len(line), 400)
+                        # A long parameter list (``xpbd_solve`` has 30) stays under this; a default
+                        # spelled out runs to thousands of characters.
+                        self.assertLess(len(line), 600)
 
     def test_docstrings_are_the_text(self) -> None:
         doc = inspect.getdoc(agent.skin.bind)

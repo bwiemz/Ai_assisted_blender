@@ -27,6 +27,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``foliage``     trees and plants from growth rules: bark, junctions, leaf cards, LODs, wind data
 - ``wrangle``     VEX-style attribute snippets compiled to Geometry Nodes modifiers
 - ``pdg``         batch task graphs: work items in parallel worker Blenders, cached by content
+- ``sim``         cloth, soft bodies, grains and strands cached per frame; Mantaflow and Bullet bakes
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
     from . import rig as rig
     from . import schema as schema
     from . import sculpt as sculpt
+    from . import sim as sim
     from . import skin as skin
     from . import snapshot as snapshot
     from . import terrain as terrain
@@ -92,6 +94,7 @@ SUBMODULES: tuple[str, ...] = (
     "foliage",
     "wrangle",
     "pdg",
+    "sim",
 )
 
 

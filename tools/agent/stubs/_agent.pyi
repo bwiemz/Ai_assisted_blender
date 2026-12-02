@@ -9,7 +9,7 @@ Keep in step with the ``PyMethodDef`` tables there: add each new native function
 lands, with the same argument names and the same positional/keyword rules as its parser.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, TypeAlias
 
 from bpy.types import Context, Mesh
@@ -141,7 +141,7 @@ def xpbd_solve(
     pins: Any = None,
     pin_targets: Any = None,
     colliders: Sequence[tuple[Any, Any] | tuple[Any, Any, Any]] = (),
-    thickness: float = 0.005,
+    thickness: Any = 0.005,
     friction: float = 0.3,
     self_radius: float = 0.0,
     gravity: Sequence[float] = (0.0, 0.0, -9.81),
@@ -150,6 +150,11 @@ def xpbd_solve(
     steps: int = 60,
     damping: float = 0.01,
     velocities: Any = None,
+    radius: Any = None,
+    contact_friction: float = 0.0,
+    volumes: Sequence[tuple[Any, float, float]] = (),
+    frames_out: Callable[[int, Any], object] | None = None,
+    contact_iterations: int = 1,
 ) -> dict[str, Any]: ...
 def tex_noise(
     width: int,

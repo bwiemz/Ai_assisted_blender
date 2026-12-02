@@ -6,6 +6,7 @@
 
 """The XPBD particle solver: ``_agent.xpbd_solve``."""
 
+import itertools
 import math
 import time
 import unittest
@@ -172,6 +173,71 @@ class XpbdTest(unittest.TestCase):
                               velocities=velocities, **rest)
         np.testing.assert_array_equal(positions, whole)
 
+    def test_frames_out_sees_every_step(self) -> None:
+        c = cloth(6, 6, 0.05)
+        seen: list[tuple[int, float]] = []
+
+        def frame(done: int, positions: F32) -> None:
+            seen.append((done, float(np.asarray(positions).reshape(-1, 3)[:, 2].mean())))
+
+        positions, report = solve(c, steps=5, frames_out=frame)
+        self.assertEqual([done for done, _ in seen], [1, 2, 3, 4, 5])
+        self.assertTrue(all(b < a for (_, a), (_, b) in itertools.pairwise(seen)))  # falling
+        self.assertAlmostEqual(seen[-1][1], float(positions[:, 2].mean()), places=6)
+        self.assertEqual(report["steps"], 5)
+
+        def stop(done: int, _positions: F32) -> None:
+            if done == 3:
+                raise KeyError("stop here")
+
+        three, _ = solve(c, steps=3)
+        stopped = c.positions.copy()
+        with self.assertRaisesRegex(KeyError, "stop here"):
+            _agent.xpbd_solve(stopped, np.ones(len(stopped), dtype=np.float32), edges=c.edges, bends=c.bends,
+                              steps=10, frames_out=stop)
+        np.testing.assert_array_equal(stopped, three)  # it stopped after the third step
+
+    def test_volume_holds_a_closed_mesh(self) -> None:
+        positions, tris = sphere(0.2, Matrix.Translation((0.0, 0.0, 0.3)), subdivisions=2)
+        edges = np.unique(np.sort(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1), axis=0)
+
+        def enclosed(co: F32) -> float:
+            a, b, c = (co[tris[:, k]].astype(np.float64) for k in range(3))
+            return float(np.sum(np.einsum("ij,ij->i", np.cross(a, b), c)) / 6.0)
+
+        rest = enclosed(positions)
+        floor = ground(2.0)
+        common: dict[str, Any] = {"edges": edges, "edge_compliance": np.array([1e-2], dtype=np.float32),
+                                  "colliders": [floor], "steps": 60, "substeps": 20}
+        soft = positions.copy()
+        report = _agent.xpbd_solve(soft, np.ones(len(soft), dtype=np.float32), **common)
+        self.assertLess(enclosed(soft) / rest, 0.5)  # without a volume, it flattens
+        held = positions.copy()
+        report = _agent.xpbd_solve(held, np.ones(len(held), dtype=np.float32), volumes=[(tris, rest, 0.0)], **common)
+        self.assertAlmostEqual(enclosed(held) / rest, 1.0, delta=0.02)
+        self.assertAlmostEqual(report["volumes"][0] / rest, 1.0, delta=0.02)
+        puffed = positions.copy()
+        report = _agent.xpbd_solve(puffed, np.ones(len(puffed), dtype=np.float32), volumes=[(tris, 1.5 * rest, 0.0)],
+                                   **common)
+        self.assertGreater(enclosed(puffed) / rest, 1.3)
+
+    def test_radius_per_particle(self) -> None:
+        rng = np.random.default_rng(1)
+        radius = rng.uniform(0.01, 0.03, 150).astype(np.float32)
+        positions = np.stack([rng.uniform(-0.1, 0.1, 150), rng.uniform(-0.1, 0.1, 150),
+                              rng.uniform(0.1, 0.6, 150)], axis=1).astype(np.float32)
+        _agent.xpbd_solve(positions, np.ones(150, dtype=np.float32), radius=radius, contact_friction=0.5,
+                          contact_iterations=2, thickness=radius, colliders=[ground(2.0)], steps=60)
+        gaps = np.linalg.norm(positions[:, None] - positions[None], axis=2) / (radius[:, None] + radius[None])
+        np.fill_diagonal(gaps, np.inf)
+        self.assertGreater(gaps.min(), 0.9)  # spheres of different sizes barely overlap
+        self.assertTrue(np.all(positions[:, 2] >= 0.95 * radius))  # each keeps its own radius off the ground
+        # Particles of radius 0 take no part.
+        pair = np.array([[0.0, 0.0, 0.0], [0.001, 0.0, 0.0]], dtype=np.float32)
+        _agent.xpbd_solve(pair, np.ones(2, dtype=np.float32), radius=np.array([0.0, 0.1], dtype=np.float32),
+                          gravity=(0.0, 0.0, 0.0), steps=5)
+        self.assertAlmostEqual(float(pair[1, 0] - pair[0, 0]), 0.001, places=6)
+
     def test_bad_arguments(self) -> None:
         c = cloth(3, 3, 0.1)
         inv_mass = np.ones(9, dtype=np.float32)
@@ -187,6 +253,17 @@ class XpbdTest(unittest.TestCase):
              "colliders"),
             ({"attach": np.array([[0, 1]], dtype=np.int32),
               "attach_rest": np.array([0.0, 0.0], dtype=np.float32)}, "attach_rest"),
+            ({"radius": np.ones(3, dtype=np.float32)}, "radius"),
+            ({"radius": np.ones(9, dtype=np.float32), "self_radius": 0.1}, "not both"),
+            ({"radius": np.full(9, -1.0, dtype=np.float32)}, "radius"),
+            ({"thickness": np.ones(4, dtype=np.float32)}, "thickness"),
+            ({"thickness": -1.0}, "thickness"),
+            ({"contact_friction": -0.5}, "contact_friction"),
+            ({"contact_iterations": 0}, "contact_iterations"),
+            ({"volumes": [(np.array([0, 1], dtype=np.int32), 1.0, 0.0)]}, "triples"),
+            ({"volumes": [(np.array([0, 1, 9], dtype=np.int32), 1.0, 0.0)]}, "volume tris"),
+            ({"volumes": [(np.array([0, 1, 2], dtype=np.int32), math.inf, 0.0)]}, "rest volume"),
+            ({"volumes": [(np.array([0, 1, 2], dtype=np.int32), 1.0, -1.0)]}, "compliance"),
         ]
         nan3 = np.array([math.nan, 0.0, 0.0], dtype=np.float32)
         bad_tri = (np.array([0, 0, 0, 1, 0, 0, 0, 1, math.inf], dtype=np.float32), np.array([0, 1, 2], dtype=np.int32))
@@ -208,6 +285,10 @@ class XpbdTest(unittest.TestCase):
                     np.testing.assert_array_equal(positions, c.positions, "a failed call leaves positions alone")
         with self.assertRaisesRegex(ValueError, "inv_mass"):
             _agent.xpbd_solve(c.positions.copy(), np.ones(8, dtype=np.float32))
+        with self.assertRaisesRegex(TypeError, "frames_out"):
+            _agent.xpbd_solve(c.positions.copy(), inv_mass, frames_out=3)  # pyright: ignore[reportArgumentType]
+        with self.assertRaises(TypeError):
+            _agent.xpbd_solve(c.positions.copy(), inv_mass, volumes=[np.zeros(3, dtype=np.int32)])  # pyright: ignore[reportArgumentType]
         with self.assertRaises(TypeError):
             # A collider that is not a tuple: wrong on purpose.
             _agent.xpbd_solve(c.positions.copy(), inv_mass,

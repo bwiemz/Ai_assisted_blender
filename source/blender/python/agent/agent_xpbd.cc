@@ -12,7 +12,10 @@
  * - attachment pairs, whose rest length shrinks over a number of steps, for sewing seams;
  * - pins;
  * - collisions with triangle meshes, static or moving, with friction;
- * - particle contacts, for self-collision.
+ * - particle contacts with a radius per particle and friction, for self-collision and grains;
+ * - volume constraints on closed triangle meshes, for soft bodies under pressure.
+ *
+ * A callback can read the positions after every step, for caching frames.
  *
  * Two-particle constraints are graph-coloured so that each colour runs in parallel with no two
  * constraints sharing a particle, which keeps runs deterministic. It backs `agent.garment` and
@@ -28,6 +31,7 @@
 #include <new>
 
 #include "BLI_array.hh"
+#include "BLI_function_ref.hh"
 #include "BLI_kdopbvh.hh"
 #include "BLI_math_geom.hh"
 #include "BLI_math_vector.hh"
@@ -45,7 +49,12 @@ namespace blender::agent {
 
 static constexpr int64_t MAX_PARTICLES = int64_t(1) << 26;
 static constexpr int MAX_SUBSTEPS = 1000;
+static constexpr int MAX_CONTACT_ITERATIONS = 16;
+/** Passes at most that push apart particles overlapping when a run starts. */
+static constexpr int PRESTABILIZE_ITERATIONS = 16;
 static constexpr int64_t MAX_WORK = int64_t(1) << 40;
+/** Over-relaxation of averaged particle contacts. */
+static constexpr float CONTACT_RELAXATION = 1.5f;
 /** Colours available to the parallel solve; constraints that find none run serially. */
 static constexpr int PARALLEL_COLORS = 64;
 
@@ -56,6 +65,15 @@ struct Distance {
   float rest;
   float compliance;
   Kind kind;
+};
+
+/** Keeps the volume enclosed by a closed triangle mesh at its rest value. */
+struct Volume {
+  Array<int3> tris;
+  /** The particles the triangles use, each once. */
+  Array<int> verts;
+  float rest;
+  float compliance;
 };
 
 struct Collider {
@@ -81,9 +99,12 @@ struct Settings {
   int substeps;
   int64_t steps;
   float damping;
-  float thickness;
   float friction;
-  float self_radius;
+  /** Largest particle radius (0: no contacts). */
+  float max_radius;
+  float contact_friction;
+  /** Times the particle contacts are solved each substep. */
+  int contact_iterations;
   int attach_ramp;
 };
 
@@ -94,6 +115,8 @@ struct Report {
   float min_collider_distance = std::numeric_limits<float>::infinity();
   int64_t penetrations = 0;
   int colors = 0;
+  int64_t steps = 0;
+  Vector<float> volumes;
 };
 
 /** Where on a triangle (at substep time `t`) a point is nearest, for the BVH search. */
@@ -268,19 +291,22 @@ static uint64_t cell_hash(const int3 &cell)
 }
 
 /**
- * Pushes apart particles closer than twice \a radius, except constraint neighbours (Jacobi:
- * each particle sums its own corrections, then all move at once, so the result does not depend
- * on thread timing).
+ * Pushes apart particles closer than the sum of their radii, except constraint neighbours, and
+ * applies friction to their relative sliding (Jacobi: each particle sums its own corrections,
+ * then all move at once, so the result does not depend on thread timing). Particles of radius 0
+ * take no part.
  */
 static void solve_contacts(MutableSpan<float3> x,
+                           const Span<float3> prev,
                            const Span<float> w,
-                           const float radius,
+                           const Span<float> radius,
+                           const Settings &s,
                            const Span<int64_t> ring_offsets,
                            const Span<int> ring,
                            Array<float3> &delta)
 {
   const int64_t n = x.size();
-  const float cell = 2.0f * radius;
+  const float cell = 2.0f * s.max_radius;
   const float inv_cell = 1.0f / cell;
   int64_t table = 1;
   while (table < 2 * n) {
@@ -306,12 +332,11 @@ static void solve_contacts(MutableSpan<float3> x,
   for (const int64_t i : IndexRange(n)) {
     sorted[fill[keys[i]]++] = int(i);
   }
-  const float min_dist_sq = cell * cell;
   threading::parallel_for(IndexRange(n), 512, [&](const IndexRange range) {
     int64_t buckets[27];
     for (const int64_t i : range) {
       delta[i] = float3(0.0f);
-      if (w[i] == 0.0f) {
+      if (w[i] == 0.0f || radius[i] == 0.0f) {
         continue;
       }
       int count = 0;
@@ -330,9 +355,9 @@ static void solve_contacts(MutableSpan<float3> x,
                                             ring_offsets[i + 1] - ring_offsets[i]);
       float3 sum(0.0f);
       for (int b = 0; b < num_buckets; b++) {
-        for (int s = start[buckets[b]]; s < start[buckets[b] + 1]; s++) {
-          const int j = sorted[s];
-          if (j == i) {
+        for (int slot = start[buckets[b]]; slot < start[buckets[b] + 1]; slot++) {
+          const int j = sorted[slot];
+          if (j == i || radius[j] == 0.0f) {
             continue;
           }
           const int3 diff = cells[j] - cells[i];
@@ -341,20 +366,35 @@ static void solve_contacts(MutableSpan<float3> x,
           }
           const float3 d = x[i] - x[j];
           const float dist_sq = math::length_squared(d);
-          if (dist_sq >= min_dist_sq || dist_sq < 1e-20f) {
+          const float reach = radius[i] + radius[j];
+          if (dist_sq >= reach * reach || dist_sq < 1e-20f) {
             continue;
           }
           if (std::binary_search(excluded.begin(), excluded.end(), j)) {
             continue;
           }
           const float dist = std::sqrt(dist_sq);
+          const float3 normal = d / dist;
+          const float depth = reach - dist;
           const float share = w[i] / (w[i] + w[j]);
-          sum += d * ((cell - dist) * share / dist);
+          sum += normal * (depth * share);
+          if (s.contact_friction > 0.0f) {
+            /* Undo relative sliding this substep, up to friction times the push. */
+            const float3 rel = (x[i] - prev[i]) - (x[j] - prev[j]);
+            const float3 tangential = rel - normal * math::dot(rel, normal);
+            const float slide = math::length(tangential);
+            const float stop = s.contact_friction * depth;
+            if (slide > 1e-12f) {
+              sum -= (slide <= stop ? tangential : tangential * (stop / slide)) * share;
+            }
+          }
           count++;
         }
       }
       if (count > 0) {
-        delta[i] = sum / float(count);
+        /* Averaged, so stacked contacts do not overshoot, but over-relaxed (successive
+         * over-relaxation, as in Macklin et al. 2014) so piles converge in few substeps. */
+        delta[i] = sum * std::min(1.0f, CONTACT_RELAXATION / float(count));
       }
     }
   });
@@ -387,19 +427,71 @@ static void solve_distance(const Distance &d,
   x[d.b] -= n * (lambda * w[d.b]);
 }
 
+/**
+ * One XPBD projection of a volume constraint: C = V - rest, where V sums the signed tetrahedra
+ * from an origin to each triangle (exact for a closed mesh, whatever the origin). \a grad is
+ * scratch, one per particle.
+ */
+static float solve_volume(const Volume &vol,
+                          MutableSpan<float3> x,
+                          const Span<float> w,
+                          const float inv_h2,
+                          MutableSpan<float3> grad)
+{
+  /* Measured about a vertex of the mesh, for precision far from the world origin. */
+  const float3 origin = x[vol.verts[0]];
+  double six_volume = 0.0;
+  for (const int v : vol.verts) {
+    grad[v] = float3(0.0f);
+  }
+  for (const int3 &tri : vol.tris) {
+    const float3 a = x[tri[0]] - origin, b = x[tri[1]] - origin, c = x[tri[2]] - origin;
+    six_volume += double(math::dot(math::cross(a, b), c));
+    grad[tri[0]] += math::cross(b, c);
+    grad[tri[1]] += math::cross(c, a);
+    grad[tri[2]] += math::cross(a, b);
+  }
+  const float volume = float(six_volume / 6.0);
+  double denominator = double(vol.compliance) * double(inv_h2);
+  for (const int v : vol.verts) {
+    grad[v] /= 6.0f;
+    denominator += double(w[v]) * double(math::length_squared(grad[v]));
+  }
+  if (denominator <= 1e-30) {
+    return volume;
+  }
+  const float lambda = float(-(double(volume) - double(vol.rest)) / denominator);
+  for (const int v : vol.verts) {
+    x[v] += grad[v] * (lambda * w[v]);
+  }
+  return volume;
+}
+
+static float measure_volume(const Volume &vol, const Span<float3> x)
+{
+  const float3 origin = x[vol.verts[0]];
+  double six_volume = 0.0;
+  for (const int3 &tri : vol.tris) {
+    six_volume += double(
+        math::dot(math::cross(x[tri[0]] - origin, x[tri[1]] - origin), x[tri[2]] - origin));
+  }
+  return float(six_volume / 6.0);
+}
+
 /** Pushes particle \a i out of the colliders and applies friction against their motion. */
 static void solve_collisions(const int64_t i,
                              MutableSpan<float3> x,
                              const Span<float3> prev,
                              const Span<Collider> colliders,
                              const Settings &s,
+                             const float skin,
                              const float t)
 {
   for (const Collider &c : colliders) {
     if (c.tris.is_empty()) {
       continue;
     }
-    const float reach = s.thickness + math::distance(x[i], prev[i]) + c.motion + 1e-6f;
+    const float reach = skin + math::distance(x[i], prev[i]) + c.motion + 1e-6f;
     NearestData data{&c, t};
     BVHTreeNearest nearest;
     nearest.index = -1;
@@ -416,17 +508,17 @@ static void solve_collisions(const int64_t i,
     float depth;
     float3 push_dir;
     if (along >= 0.0f) {
-      if (dist >= s.thickness) {
+      if (dist >= skin) {
         continue;
       }
       /* Outside but within the skin: push straight away from the nearest point, which is
        * smooth around edges and corners. */
       push_dir = dist > 1e-12f ? offset / dist : normal;
-      depth = s.thickness - dist;
+      depth = skin - dist;
     }
     else {
       push_dir = normal;
-      depth = s.thickness - along;
+      depth = skin - along;
     }
     x[i] += push_dir * depth;
     if (s.friction <= 0.0f) {
@@ -478,13 +570,21 @@ static float signed_collider_distance(const float3 &co, const Span<Collider> col
   return best;
 }
 
+/**
+ * Runs the steps. \a on_step, when set, is called after each step with the number of steps
+ * done; when it returns false the run stops there.
+ */
 static Report solve(MutableSpan<float3> x,
                     MutableSpan<float3> v,
                     Span<float> w,
+                    const Span<float> radius,
+                    const Span<float> skin,
                     MutableSpan<Distance> constraints,
                     const Span<float> attach_target,
+                    const Span<Volume> volumes,
                     MutableSpan<Collider> colliders,
-                    const Settings &s)
+                    const Settings &s,
+                    const FunctionRef<bool(int64_t)> on_step)
 {
   Report report;
   const int64_t n = x.size();
@@ -492,7 +592,8 @@ static Report solve(MutableSpan<float3> x,
   report.colors = color_constraints(constraints, n, order, offsets);
   Array<int64_t> ring_offsets;
   Array<int> ring;
-  if (s.self_radius > 0.0f) {
+  const bool contacts = s.max_radius > 0.0f;
+  if (contacts) {
     two_ring(constraints, n, ring_offsets, ring);
   }
 
@@ -508,13 +609,31 @@ static Report solve(MutableSpan<float3> x,
   const float inv_h2 = 1.0f / (h * h);
   const float keep = std::max(0.0f, 1.0f - s.damping * h);
   Array<float3> prev(n);
-  Array<float3> delta(s.self_radius > 0.0f ? n : 0);
+  Array<float3> delta(contacts ? n : 0);
+  Array<float3> grad(volumes.is_empty() ? 0 : n);
+
+  if (contacts) {
+    /* Pre-stabilisation (Macklin et al. 2014): particles that overlap when the run starts are
+     * pushed apart before the first step, which gives them no velocity. Solved within a substep,
+     * a deep overlap would become a velocity that throws the particles apart. */
+    Settings still = s;
+    still.contact_friction = 0.0f; /* Friction reads the previous positions: there are none. */
+    for (int k = 0; k < PRESTABILIZE_ITERATIONS; k++) {
+      solve_contacts(x, x, w, radius, still, ring_offsets, ring, delta);
+      float largest = 0.0f;
+      for (const float3 &d : delta) {
+        largest = std::max(largest, math::length_squared(d));
+      }
+      if (std::sqrt(largest) <= 1e-3f * s.max_radius) {
+        break;
+      }
+    }
+  }
 
   for (int64_t step = 0; step < s.steps; step++) {
     colliders_for_step(colliders, step, s.steps, s.substeps);
-    const float ramp = s.attach_ramp > 0 ?
-                           std::min(1.0f, float(step + 1) / float(s.attach_ramp)) :
-                           1.0f;
+    const float ramp = s.attach_ramp > 0 ? std::min(1.0f, float(step + 1) / float(s.attach_ramp)) :
+                                           1.0f;
     for (const int64_t c : constraints.index_range()) {
       if (constraints[c].kind == Kind::Attach) {
         constraints[c].rest = attach_start[c] + (attach_target[c] - attach_start[c]) * ramp;
@@ -542,14 +661,17 @@ static Report solve(MutableSpan<float3> x,
       for (int k = offsets[PARALLEL_COLORS]; k < offsets[PARALLEL_COLORS + 1]; k++) {
         solve_distance(constraints[order[k]], x, w, inv_h2);
       }
-      if (s.self_radius > 0.0f) {
-        solve_contacts(x, w, s.self_radius, ring_offsets, ring, delta);
+      for (const Volume &vol : volumes) {
+        solve_volume(vol, x, w, inv_h2, grad);
+      }
+      for (int k = 0; contacts && k < s.contact_iterations; k++) {
+        solve_contacts(x, prev, w, radius, s, ring_offsets, ring, delta);
       }
       if (!colliders.is_empty()) {
         threading::parallel_for(IndexRange(n), 256, [&](const IndexRange range) {
           for (const int64_t i : range) {
             if (w[i] > 0.0f) {
-              solve_collisions(i, x, prev, colliders, s, t);
+              solve_collisions(i, x, prev, colliders, s, skin[i], t);
             }
           }
         });
@@ -559,6 +681,10 @@ static Report solve(MutableSpan<float3> x,
           v[i] = w[i] > 0.0f ? (x[i] - prev[i]) * (keep / h) : float3(0.0f);
         }
       });
+    }
+    report.steps = step + 1;
+    if (on_step && !on_step(step + 1)) {
+      break;
     }
   }
 
@@ -581,6 +707,9 @@ static Report solve(MutableSpan<float3> x,
     }
   }
   report.mean_edge_strain = edges ? float(strain_sum / double(edges)) : 0.0f;
+  for (const Volume &vol : volumes) {
+    report.volumes.append(measure_volume(vol, x));
+  }
   if (!colliders.is_empty()) {
     Array<float> dist(n);
     threading::parallel_for(IndexRange(n), 256, [&](const IndexRange range) {
@@ -765,6 +894,52 @@ static bool collider_from_py(PyObject *item, const int64_t index, Collider &r_co
   return true;
 }
 
+/** A volume constraint: `(tris, rest_volume, compliance)`. */
+static bool volume_from_py(PyObject *item, const int64_t index, const int64_t n, Volume &r_volume)
+{
+  if (!PyTuple_Check(item) || PyTuple_GET_SIZE(item) != 3) {
+    PyErr_Format(PyExc_TypeError,
+                 "volumes[%lld]: expected a tuple (tris, rest_volume, compliance)",
+                 (long long)index);
+    return false;
+  }
+  PyBuf tris;
+  if (!tris.acquire(PyTuple_GET_ITEM(item, 0), 'i', -1, "volume tris")) {
+    return false;
+  }
+  const double rest = PyFloat_AsDouble(PyTuple_GET_ITEM(item, 1));
+  const double compliance = PyFloat_AsDouble(PyTuple_GET_ITEM(item, 2));
+  if (PyErr_Occurred()) {
+    return false;
+  }
+  if (!std::isfinite(rest) || !(compliance >= 0.0) || !std::isfinite(compliance)) {
+    value_error(
+        "volumes[%lld]: the rest volume must be finite and the compliance finite and "
+        "not negative (got %g, %g)",
+        (long long)index,
+        rest,
+        compliance);
+    return false;
+  }
+  const Span<int> tri_span = tris.span<int>();
+  if (tri_span.is_empty() || tri_span.size() % 3 != 0) {
+    value_error("volumes[%lld]: tris must hold one or more whole triples", (long long)index);
+    return false;
+  }
+  if (!check_indices(tri_span, n, "volume tris")) {
+    return false;
+  }
+  r_volume.tris = Array<int3>(
+      Span<int3>(reinterpret_cast<const int3 *>(tri_span.data()), tri_span.size() / 3));
+  Vector<int> verts(tri_span);
+  std::sort(verts.begin(), verts.end());
+  verts.resize(std::unique(verts.begin(), verts.end()) - verts.begin());
+  r_volume.verts = Array<int>(verts.as_span());
+  r_volume.rest = float(rest);
+  r_volume.compliance = float(compliance);
+  return true;
+}
+
 PyDoc_STRVAR(
     /* Wrap. */
     py_xpbd_solve_doc,
@@ -772,7 +947,8 @@ PyDoc_STRVAR(
     "edge_compliance=None, bends=None, bend_rest=None, bend_compliance=0.0, attach=None, "
     "attach_rest=None, attach_compliance=0.0, attach_ramp=0, pins=None, pin_targets=None, "
     "colliders=(), thickness=0.005, friction=0.3, self_radius=0.0, gravity=(0, 0, -9.81), "
-    "dt=1/60, substeps=10, steps=60, damping=0.01, velocities=None)\n"
+    "dt=1/60, substeps=10, steps=60, damping=0.01, velocities=None, radius=None, "
+    "contact_friction=0.0, volumes=(), frames_out=None, contact_iterations=1)\n"
     "\n"
     "   Steps a particle system with small-step XPBD: ``steps`` steps of ``dt`` seconds, each\n"
     "   ``substeps`` substeps of one constraint iteration. ``positions`` is updated in place.\n"
@@ -799,22 +975,39 @@ PyDoc_STRVAR(
     "end_positions)``:\n"
     "      float32 vertex positions in world space, int32 triangles wound outwards, and for a\n"
     "      moving collider its positions at the last step (linear in between).\n"
-    "   :arg thickness: How far particles are kept outside colliders.\n"
+    "   :arg thickness: How far particles are kept outside colliders: one value, or float32 "
+    "with one\n"
+    "      per particle.\n"
     "   :arg friction: Coulomb friction against colliders (0 slides freely).\n"
     "   :arg self_radius: Particles closer than twice this are pushed apart (0: off). "
     "Particles\n"
     "      within two constraint hops of each other are not tested.\n"
+    "   :arg radius: float32 per particle, instead of ``self_radius``: particles closer than "
+    "the\n"
+    "      sum of their radii are pushed apart (those of radius 0 take no part).\n"
+    "   :arg contact_friction: Coulomb friction between touching particles.\n"
+    "   :arg contact_iterations: Times contacts are solved each substep: more keeps deep piles "
+    "from\n"
+    "      sinking into each other.\n"
+    "   :arg volumes: Sequence of ``(tris, rest_volume, compliance)``: int32 triangles of a "
+    "closed\n"
+    "      mesh, wound outwards, whose enclosed volume is held at ``rest_volume``.\n"
+    "   :arg frames_out: Called as ``frames_out(steps_done, positions)`` after every step, "
+    "with\n"
+    "      ``positions`` already updated; an exception it raises stops the run and is "
+    "raised.\n"
     "   :arg damping: Velocity lost per second, as a share.\n"
     "   :arg velocities: Writable float32 buffer, 3 per particle: the starting velocities, "
     "and\n"
     "      the final ones on return (default: start at rest).\n"
-    "   :return: ``steps``, ``seconds``, ``colors`` (parallel constraint groups),\n"
+    "   :return: ``steps`` (run), ``seconds``, ``colors`` (parallel constraint groups),\n"
     "      ``max_edge_strain`` and ``mean_edge_strain`` (abs(length / rest - 1) over the "
     "edges),\n"
     "      ``max_attach_gap`` (largest attachment length over its target),\n"
     "      ``min_collider_distance`` (signed: negative inside a collider) and "
     "``penetrations``\n"
-    "      (particles inside a collider).\n"
+    "      (particles inside a collider) and ``volumes`` (each volume constraint's final "
+    "volume).\n"
     "   :rtype: dict\n");
 static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw)
 {
@@ -824,9 +1017,13 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
   PyObject *py_attach = nullptr, *py_attach_rest = nullptr;
   PyObject *py_pins = nullptr, *py_pin_targets = nullptr, *py_colliders = nullptr;
   PyObject *py_gravity = nullptr, *py_velocities = nullptr;
+  PyObject *py_radius = nullptr, *py_volumes = nullptr, *py_frames_out = nullptr;
+  double contact_friction = 0.0;
   double attach_compliance = 0.0;
   int attach_ramp = 0;
-  double thickness = 0.005, friction = 0.3, self_radius = 0.0;
+  PyObject *py_thickness = nullptr;
+  double friction = 0.3, self_radius = 0.0;
+  int contact_iterations = 1;
   double dt = 1.0 / 60.0, damping = 0.01;
   int substeps = 10, steps = 60;
   static const char *kwlist[] = {"positions",
@@ -853,10 +1050,15 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
                                  "steps",
                                  "damping",
                                  "velocities",
+                                 "radius",
+                                 "contact_friction",
+                                 "volumes",
+                                 "frames_out",
+                                 "contact_iterations",
                                  nullptr};
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
-                                   "OO|$OOOOOOOOdiOOOdddOdiidO:xpbd_solve",
+                                   "OO|$OOOOOOOOdiOOOOddOdiidOOdOOi:xpbd_solve",
                                    const_cast<char **>(kwlist),
                                    &py_positions,
                                    &py_inv_mass,
@@ -873,7 +1075,7 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
                                    &py_pins,
                                    &py_pin_targets,
                                    &py_colliders,
-                                   &thickness,
+                                   &py_thickness,
                                    &friction,
                                    &self_radius,
                                    &py_gravity,
@@ -881,7 +1083,12 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
                                    &substeps,
                                    &steps,
                                    &damping,
-                                   &py_velocities))
+                                   &py_velocities,
+                                   &py_radius,
+                                   &contact_friction,
+                                   &py_volumes,
+                                   &py_frames_out,
+                                   &contact_iterations))
   {
     return nullptr;
   }
@@ -908,8 +1115,7 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
   if (!check_non_negative(inv_mass_buf.span<float>(), "inv_mass")) {
     return nullptr;
   }
-  MutableSpan<float3> x(reinterpret_cast<float3 *>(positions_buf.mutable_span<float>().data()),
-                        n);
+  MutableSpan<float3> x(reinterpret_cast<float3 *>(positions_buf.mutable_span<float>().data()), n);
   for (const float3 &co : x) {
     if (!std::isfinite(co.x) || !std::isfinite(co.y) || !std::isfinite(co.z)) {
       return value_error("positions: every value must be finite");
@@ -926,10 +1132,10 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
     return value_error("dt must be positive and finite, not %g", dt);
   }
   for (const auto &[value, name] : {std::pair{attach_compliance, "attach_compliance"},
-                                   std::pair{thickness, "thickness"},
-                                   std::pair{friction, "friction"},
-                                   std::pair{self_radius, "self_radius"},
-                                   std::pair{damping, "damping"}})
+                                    std::pair{friction, "friction"},
+                                    std::pair{self_radius, "self_radius"},
+                                    std::pair{contact_friction, "contact_friction"},
+                                    std::pair{damping, "damping"}})
   {
     if (!(value >= 0.0) || !std::isfinite(value)) {
       return value_error("%s must be finite and not negative, not %g", name, value);
@@ -938,10 +1144,23 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
   if (attach_ramp < 0) {
     return value_error("attach_ramp must not be negative, not %d", attach_ramp);
   }
+  if (contact_iterations < 1 || contact_iterations > MAX_CONTACT_ITERATIONS) {
+    return value_error("contact_iterations must be between 1 and %d, not %d",
+                       MAX_CONTACT_ITERATIONS,
+                       contact_iterations);
+  }
+  if (py_frames_out == Py_None) {
+    py_frames_out = nullptr;
+  }
+  if (py_frames_out != nullptr && !PyCallable_Check(py_frames_out)) {
+    PyErr_SetString(PyExc_TypeError, "frames_out must be callable");
+    return nullptr;
+  }
 
   PyBuf edges_buf, edge_rest_buf, edge_comp_buf, bends_buf, bend_rest_buf, bend_comp_buf;
-  PyBuf attach_buf, attach_rest_buf, pins_buf, pin_targets_buf, velocities_buf;
-  if (!optional_buf(py_edges, edges_buf, 'i', "edges") ||
+  PyBuf attach_buf, attach_rest_buf, pins_buf, pin_targets_buf, velocities_buf, radius_buf;
+  if (!optional_buf(py_radius, radius_buf, 'f', "radius") ||
+      !optional_buf(py_edges, edges_buf, 'i', "edges") ||
       !optional_buf(py_edge_rest, edge_rest_buf, 'f', "edge_rest") ||
       !optional_buf(py_edge_compliance, edge_comp_buf, 'f', "edge_compliance") ||
       !optional_buf(py_bends, bends_buf, 'i', "bends") ||
@@ -970,7 +1189,8 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
       return nullptr;
     }
   }
-  if (!check_non_negative(bend_comp_buf.size() ? bend_comp_buf.span<float>() : Span<float>(&bend_c, 1),
+  if (!check_non_negative(bend_comp_buf.size() ? bend_comp_buf.span<float>() :
+                                                 Span<float>(&bend_c, 1),
                           "bend_compliance"))
   {
     return nullptr;
@@ -994,13 +1214,7 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
   const Span<float> bend_compliance = bend_comp_buf.size() ? bend_comp_buf.span<float>() :
                                                              Span<float>(&bend_c, 1);
   if (!add_pairs(edges_buf, edge_rest_buf, edge_compliance, Kind::Edge, "edges", x, constraints) ||
-      !add_pairs(bends_buf,
-                 bend_rest_buf,
-                 bend_compliance,
-                 Kind::Bend,
-                 "bends",
-                 x,
-                 constraints))
+      !add_pairs(bends_buf, bend_rest_buf, bend_compliance, Kind::Bend, "bends", x, constraints))
   {
     return nullptr;
   }
@@ -1032,6 +1246,76 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
   Array<float> attach_target(constraints.size(), 0.0f);
   for (const int64_t k : IndexRange(attach_count)) {
     attach_target[attach_first + k] = attach_rest.is_empty() ? 0.0f : attach_rest[k];
+  }
+
+  const bool radius_given = py_radius != nullptr && py_radius != Py_None;
+  if (radius_given) {
+    if (self_radius > 0.0) {
+      return value_error("give radius or self_radius, not both");
+    }
+    if (radius_buf.size() != n) {
+      return value_error("radius: expected %lld values (one per particle), got %lld",
+                         (long long)n,
+                         (long long)radius_buf.size());
+    }
+    if (!check_non_negative(radius_buf.span<float>(), "radius")) {
+      return nullptr;
+    }
+  }
+  const Array<float> radius = radius_given ? Array<float>(radius_buf.span<float>()) :
+                                             Array<float>(n, float(self_radius));
+
+  /* thickness: one number, or a buffer of one per particle. */
+  Array<float> skin(n, 0.005f);
+  if (py_thickness != nullptr && py_thickness != Py_None) {
+    if (PyFloat_Check(py_thickness) || PyLong_Check(py_thickness)) {
+      const double value = PyFloat_AsDouble(py_thickness);
+      if (PyErr_Occurred()) {
+        return nullptr;
+      }
+      if (!(value >= 0.0) || !std::isfinite(value)) {
+        return value_error("thickness must be finite and not negative, not %g", value);
+      }
+      skin.fill(float(value));
+    }
+    else {
+      PyBuf thickness_buf;
+      if (!thickness_buf.acquire(py_thickness, 'f', -1, "thickness")) {
+        return nullptr;
+      }
+      if (thickness_buf.size() != n) {
+        return value_error(
+            "thickness: expected one number or %lld values (one per particle), "
+            "got %lld",
+            (long long)n,
+            (long long)thickness_buf.size());
+      }
+      if (!check_non_negative(thickness_buf.span<float>(), "thickness")) {
+        return nullptr;
+      }
+      skin = Array<float>(thickness_buf.span<float>());
+    }
+  }
+  const float max_radius = radius.is_empty() ? 0.0f :
+                                               *std::max_element(radius.begin(), radius.end());
+
+  Vector<Volume> volumes;
+  int64_t volume_tris = 0;
+  if (py_volumes != nullptr && py_volumes != Py_None) {
+    PyObject *seq = PySequence_Fast(py_volumes, "volumes must be a sequence");
+    if (seq == nullptr) {
+      return nullptr;
+    }
+    const Py_ssize_t count = PySequence_Fast_GET_SIZE(seq);
+    volumes.resize(count);
+    for (Py_ssize_t k = 0; k < count; k++) {
+      if (!volume_from_py(PySequence_Fast_GET_ITEM(seq, k), k, n, volumes[k])) {
+        Py_DECREF(seq);
+        return nullptr;
+      }
+      volume_tris += volumes[k].tris.size();
+    }
+    Py_DECREF(seq);
   }
 
   Array<float> w(inv_mass_buf.span<float>());
@@ -1085,7 +1369,7 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
     Py_DECREF(seq);
   }
 
-  const int64_t work = int64_t(steps) * substeps * (n + constraints.size());
+  const int64_t work = int64_t(steps) * substeps * (n + constraints.size() + volume_tris);
   if (work > MAX_WORK) {
     return value_error("steps * substeps * (particles + constraints) is too large (%lld)",
                        (long long)work);
@@ -1105,32 +1389,68 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
   settings.substeps = substeps;
   settings.steps = steps;
   settings.damping = float(damping);
-  settings.thickness = float(thickness);
   settings.friction = float(friction);
-  settings.self_radius = float(self_radius);
+  settings.max_radius = max_radius;
+  settings.contact_friction = float(contact_friction);
+  settings.contact_iterations = contact_iterations;
   settings.attach_ramp = attach_ramp;
 
   Report report;
   bool out_of_memory = false;
+  bool callback_failed = false;
   const auto t0 = std::chrono::steady_clock::now();
-  Py_BEGIN_ALLOW_THREADS;
+  PyThreadState *thread_state = PyEval_SaveThread();
+  /* Takes the GIL back only for the callback. */
+  auto call_frames_out = [&](const int64_t done) -> bool {
+    PyEval_RestoreThread(thread_state);
+    PyObject *result = PyObject_CallFunction(py_frames_out, "LO", (long long)done, py_positions);
+    Py_XDECREF(result);
+    callback_failed = result == nullptr;
+    thread_state = PyEval_SaveThread();
+    return !callback_failed;
+  };
   /* An exception must not cross back into Python without the GIL. */
   try {
-    report = solve(x, v, w, constraints, attach_target, colliders, settings);
+    report = solve(x,
+                   v,
+                   w,
+                   radius,
+                   skin,
+                   constraints,
+                   attach_target,
+                   volumes,
+                   colliders,
+                   settings,
+                   py_frames_out ? FunctionRef<bool(int64_t)>(call_frames_out) : nullptr);
   }
   catch (const std::bad_alloc &) {
     out_of_memory = true;
   }
-  Py_END_ALLOW_THREADS;
+  PyEval_RestoreThread(thread_state);
+  if (callback_failed) {
+    return nullptr;
+  }
   if (out_of_memory) {
     return PyErr_NoMemory();
   }
   const double seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
-  return Py_BuildValue("{s:i,s:d,s:i,s:d,s:d,s:d,s:d,s:L}",
+  PyObject *volume_list = PyList_New(Py_ssize_t(report.volumes.size()));
+  if (volume_list == nullptr) {
+    return nullptr;
+  }
+  for (const int64_t k : report.volumes.index_range()) {
+    PyObject *value = PyFloat_FromDouble(double(report.volumes[k]));
+    if (value == nullptr) {
+      Py_DECREF(volume_list);
+      return nullptr;
+    }
+    PyList_SET_ITEM(volume_list, Py_ssize_t(k), value);
+  }
+  return Py_BuildValue("{s:L,s:d,s:i,s:d,s:d,s:d,s:d,s:L,s:N}",
                        "steps",
-                       steps,
+                       (long long)report.steps,
                        "seconds",
                        seconds,
                        "colors",
@@ -1144,7 +1464,9 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
                        "min_collider_distance",
                        double(report.min_collider_distance),
                        "penetrations",
-                       (long long)report.penetrations);
+                       (long long)report.penetrations,
+                       "volumes",
+                       volume_list);
 }
 
 #ifdef __GNUC__
