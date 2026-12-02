@@ -26,6 +26,17 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector
 
+from ._surface import (
+    Array,
+    area_normal,
+    face_areas,
+    frame,
+    number,
+    read_co,
+    vector3,
+    world_matrix,
+)
+
 __all__ = (
     "BRUSHES",
     "FALLOFFS",
@@ -206,59 +217,6 @@ _VDM_MIN_VERTS = 64
 _DENSIFY_MAX_VERTS = 4_000_000
 _DENSIFY_MAX_ROUNDS = 64
 
-Array = npt.NDArray[np.float64]
-
-
-def _vector3(what: str, value: object, *, nonzero: bool = False) -> Array:
-    try:
-        array = np.asarray(value, dtype=np.float64)
-    except (TypeError, ValueError):
-        array = np.zeros(0)
-    if array.shape != (3,) or not np.all(np.isfinite(array)) or (nonzero and float(np.linalg.norm(array)) < 1e-12):
-        raise ValueError(f"{what} must be three finite numbers{', not all zero' if nonzero else ''}, not {value!r}")
-    return array
-
-
-def _number(what: str, value: object, *, positive: bool = False) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
-            or (positive and value <= 0):
-        raise ValueError(f"{what} must be a {'positive ' if positive else ''}number, not {value!r}")
-    return float(value)
-
-
-def _world_matrix(obj: bpy.types.Object) -> Array:
-    """The object's world matrix, evaluated (a parent moved since the last update counts)."""
-    return np.array(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world, dtype=np.float64)
-
-
-def _co(collection: Any, count: int) -> Array:
-    co = np.zeros(count * 3)
-    collection.foreach_get("co", co)
-    return co.reshape(-1, 3)
-
-
-def _faces(mesh: bpy.types.Mesh, points: Array) -> tuple[Array, Array]:
-    """Each face's area vector (normal times area, Newell's method) and centre, over ``points``."""
-    sizes = np.zeros(len(mesh.polygons), dtype=np.int64)
-    starts = np.zeros(len(mesh.polygons), dtype=np.int64)
-    mesh.polygons.foreach_get("loop_total", sizes)
-    mesh.polygons.foreach_get("loop_start", starts)
-    corner_verts = np.zeros(len(mesh.loops), dtype=np.int64)
-    mesh.loops.foreach_get("vertex_index", corner_verts)
-    if not len(sizes):
-        return np.zeros((0, 3)), np.zeros((0, 3))
-    corner_faces = np.repeat(np.arange(len(sizes)), sizes)
-    position_in_face = np.arange(len(corner_verts)) - starts[corner_faces]
-    following = starts[corner_faces] + (position_in_face + 1) % sizes[corner_faces]
-    here, there = points[corner_verts], points[corner_verts[following]]
-    order = np.argsort(starts)  # reduceat needs the corner runs in order
-    area = np.empty((len(sizes), 3))
-    area[order] = 0.5 * np.add.reduceat(np.cross(here, there), starts[order], axis=0)
-    centre = np.empty((len(sizes), 3))
-    centre[order] = np.add.reduceat(here, starts[order], axis=0) / sizes[order, None]
-    return area, centre
-
-
 def densify(obj: bpy.types.Object, location: Sequence[float], radius: float, edge_length: float) -> int:
     """
     Split the edges longer than ``edge_length`` that have an end within ``radius`` of
@@ -274,14 +232,14 @@ def densify(obj: bpy.types.Object, location: Sequence[float], radius: float, edg
 def _densify(obj: bpy.types.Object, location: Sequence[float], radius: float, edge_length: float) -> int:
     # vdm_stamp's ``densify`` flag shadows the public name.
     mesh = _mesh_of(obj)
-    centre = _vector3("location", location)
-    radius = _number("radius", radius, positive=True)
-    edge_length = _number("edge_length", edge_length, positive=True)
-    matrix = _world_matrix(obj)
+    centre = vector3("location", location)
+    radius = number("radius", radius, positive=True)
+    edge_length = number("edge_length", edge_length, positive=True)
+    matrix = world_matrix(obj)
     linear, offset = matrix[:3, :3], matrix[:3, 3]
-    world = _co(mesh.vertices, len(mesh.vertices)) @ linear.T + offset
+    world = read_co(mesh.vertices, len(mesh.vertices)) @ linear.T + offset
     inside = np.linalg.norm(world - centre, axis=1) < radius
-    area, _ = _faces(mesh, world)
+    area, _ = face_areas(mesh, world)
     corner_verts = np.zeros(len(mesh.loops), dtype=np.int64)
     mesh.loops.foreach_get("vertex_index", corner_verts)
     sizes = np.zeros(len(mesh.polygons), dtype=np.int64)
@@ -465,12 +423,12 @@ def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], rad
     """
     mesh = _mesh_of(obj)
     pixels = _vdm_pixels(vdm)
-    centre = _vector3("location", location)
-    radius = _number("radius", radius, positive=True)
-    strength = _number("strength", strength)
-    given_normal = None if normal is None else _vector3("normal", normal, nonzero=True)
-    up_vector = np.array([0.0, 0.0, 1.0]) if up is None else _vector3("up", up, nonzero=True)
-    angle = _number("angle", angle)
+    centre = vector3("location", location)
+    radius = number("radius", radius, positive=True)
+    strength = number("strength", strength)
+    given_normal = None if normal is None else vector3("normal", normal, nonzero=True)
+    up_vector = None if up is None else vector3("up", up, nonzero=True)
+    angle = number("angle", angle)
     if not isinstance(cast(object, densify), bool) or not isinstance(cast(object, use_mask), bool):
         raise TypeError(f"densify and use_mask must be true or false, not {densify!r}, {use_mask!r}")
     if layer_key is not None and not isinstance(cast(object, layer_key), str):
@@ -484,32 +442,17 @@ def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], rad
         added = _densify(obj, centre.tolist(), radius * math.sqrt(2.0), 2.0 * radius / side)
     key = _check_target(mesh, target)  # densify rebuilt the mesh's keys
     source = mesh.vertices if key is None else key.data
-    rest = _co(source, len(mesh.vertices))
+    rest = read_co(source, len(mesh.vertices))
 
-    matrix = _world_matrix(obj)
+    matrix = world_matrix(obj)
     linear, offset = matrix[:3, :3], matrix[:3, 3]
     world = rest @ linear.T + offset
     if given_normal is None:
-        area, centres = _faces(mesh, world)
-        if not len(area):
-            raise ValueError(f"{obj.name!r} has no faces to take a normal from; give normal")
-        near = np.linalg.norm(centres - centre, axis=1) <= 0.5 * radius
-        n = area[near].sum(axis=0) if near.any() else area[int(np.argmin(np.linalg.norm(centres - centre, axis=1)))]
-        if float(np.linalg.norm(n)) < 1e-12:
-            raise ValueError(f"the surface of {obj.name!r} at {centre.tolist()} has no clear normal; give normal")
+        area, centres = face_areas(mesh, world)
+        n = area_normal(area, centres, centre, 0.5 * radius, repr(obj.name))
     else:
         n = given_normal
-    n = n / np.linalg.norm(n)
-    b = up_vector - (up_vector @ n) * n
-    if float(np.linalg.norm(b)) >= 1e-6:
-        b /= np.linalg.norm(b)
-        t = np.cross(b, n)
-    else:  # up along the normal: the tangent falls back to world +X (on a floor: +X right, +Y up)
-        t = np.array([1.0, 0.0, 0.0]) - n[0] * n
-        t /= np.linalg.norm(t)
-        b = np.cross(n, t)
-    turn = math.radians(angle)
-    t, b = math.cos(turn) * t + math.sin(turn) * b, -math.sin(turn) * t + math.cos(turn) * b
+    t, b, n = frame(n, up_vector, angle)
 
     d = world - centre
     x: Array = np.asarray(d @ t, dtype=np.float64) / radius
@@ -528,7 +471,7 @@ def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], rad
     delta[inside] = moves @ np.linalg.inv(linear).T
     moved = np.any(delta != 0.0, axis=1)
     for destination in [source, *(_followers(mesh, key) if key is not None else [])]:
-        destination.foreach_set("co", (_co(destination, len(mesh.vertices)) + delta).ravel())
+        destination.foreach_set("co", (read_co(destination, len(mesh.vertices)) + delta).ravel())
     mesh.update()
     obj.update_tag(refresh={'DATA'})
 
@@ -642,7 +585,7 @@ def bake_vdm(grid: bpy.types.Object, *, resolution: int | None = None, path: str
     assert isinstance(evaluated, bpy.types.Mesh)
     if len(evaluated.vertices) != len(mesh.vertices):
         raise _remake(grid, "its modifiers change its vertex count")
-    texels = (_co(evaluated.vertices, len(evaluated.vertices)) - rest).reshape(side, side, 3).astype(np.float32)
+    texels = (read_co(evaluated.vertices, len(evaluated.vertices)) - rest).reshape(side, side, 3).astype(np.float32)
     if resolution is not None and resolution != side:
         u = _texel_centres(resolution)  # texel (i, j) of the result is row j, column i
         texels = _bilinear(texels, np.tile(u, resolution), np.repeat(u, resolution))
@@ -727,7 +670,7 @@ def vdm_brush(image: bpy.types.Image, name: str, *, radius: float | None = None)
         raise TypeError(f"image must be an Image, not {image!r}")
     if not isinstance(cast(object, name), str) or not name:
         raise ValueError(f"name must be a name, not {name!r}")
-    size = None if radius is None else 2.0 * _number("radius", radius, positive=True)
+    size = None if radius is None else 2.0 * number("radius", radius, positive=True)
     brush = bpy.data.brushes.new(name, mode='SCULPT')
     texture = None
     try:
