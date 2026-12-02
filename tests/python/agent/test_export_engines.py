@@ -344,6 +344,14 @@ class ExportEnginesTest(unittest.TestCase):
         self.assertEqual(export.checks.file_roots(data, "GLTF", ["ik_target"]), ["Hips", "ik_target"])
         self.assertIn("MULTIPLE_ROOT_BONES", {i.code for i in export.check([rig, body, socket], target="GODOT")})
         self.assertNotIn("MULTIPLE_ROOT_BONES", {i.code for i in export.check([rig, body, socket], target="UE5")})
+        self.assertIn("MULTIPLE_ROOT_BONES", {i.code for i in export.check([rig, body], target="GODOT",
+                                                                           socket_bones=["ik_target"])})
+        # The export asks for such a socket: refused before anything is made.
+        before = set(bpy.data.objects)
+        with self.assertRaisesRegex(ValueError, "root bones"):
+            _ = export.export_asset([body], target="GODOT", out_dir=str(self.folder / "godot"), animations=False,
+                                    sockets=[{"name": "muzzle", "location": (0.0, 0.0, 0.1), "bone": "ik_target"}])
+        self.assertEqual(set(bpy.data.objects), before)
 
     def test_guards_keep_scene_and_folder_sound(self) -> None:
         obj = crate()

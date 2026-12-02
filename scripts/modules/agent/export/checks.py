@@ -157,7 +157,8 @@ def ue_root_node(data: bpy.types.Armature) -> bool:
     return len(file_roots(data, "FBX")) > 1 and all(b.name.lower() != UE_ROOT for b in data.bones)
 
 
-def _armature_issues(obj: bpy.types.Object, target: str, objects: Sequence[bpy.types.Object]) -> list[Issue]:
+def _armature_issues(obj: bpy.types.Object, target: str, objects: Sequence[bpy.types.Object],
+                     socket_bones: set[str]) -> list[Issue]:
     issues: list[Issue] = []
     data = obj.data
     assert isinstance(data, bpy.types.Armature)
@@ -170,7 +171,7 @@ def _armature_issues(obj: bpy.types.Object, target: str, objects: Sequence[bpy.t
                             "origin; move it there (apply location and rotation) with its meshes",
                             None, {"target": target}))
     # The roots of the skeleton the file holds: bones that deform nothing are not written.
-    carriers = {o.parent_bone for o in objects if o.parent is obj and o.parent_type == 'BONE'}
+    carriers = {o.parent_bone for o in objects if o.parent is obj and o.parent_type == 'BONE'} | socket_bones
     roots = file_roots(data, FILE_FORMAT[target], carriers)
     if len(roots) > 1 and not (target == "UE5" and ue_root_node(data)):
         issues.append(Issue("MULTIPLE_ROOT_BONES", obj.name,
@@ -275,7 +276,8 @@ def _mesh_issues(obj: bpy.types.Object, target: str) -> list[Issue]:
     return issues
 
 
-def check(objects: Sequence[bpy.types.Object] | bpy.types.Object, *, target: str = "UE5") -> list[Issue]:
+def check(objects: Sequence[bpy.types.Object] | bpy.types.Object, *, target: str = "UE5",
+          socket_bones: Iterable[str] = ()) -> list[Issue]:
     """
     What ``target``'s importer would have trouble with in ``objects`` (meshes and armatures; other
     objects are checked for scale only). Codes:
@@ -295,8 +297,13 @@ def check(objects: Sequence[bpy.types.Object] | bpy.types.Object, *, target: str
     - ``TEXTURE_NOT_POWER_OF_TWO``: needs a person.
 
     :param target: ``UE5``, ``UNITY`` or ``GODOT``.
+    :param socket_bones: Bones that objects not among ``objects`` will ride in the file (the
+        sockets an export writes or is asked to make): glTF keeps those bones too.
     """
     target = _target(target)
+    if isinstance(socket_bones, (str, bytes)) or not isinstance(cast(object, socket_bones), Iterable):
+        raise TypeError(f"socket_bones must be a list of bone names, not {type(socket_bones).__name__}")
+    riding = {str(b) for b in socket_bones}
     issues: list[Issue] = []
     checked = _objects(objects)
     for obj in checked:
@@ -304,7 +311,7 @@ def check(objects: Sequence[bpy.types.Object] | bpy.types.Object, *, target: str
         if scale is not None:
             issues.append(scale)
         if obj.type == 'ARMATURE':
-            issues += _armature_issues(obj, target, checked)
+            issues += _armature_issues(obj, target, checked, riding)
         elif obj.type == 'MESH':
             issues += _mesh_issues(obj, target)
     return issues

@@ -780,7 +780,11 @@ def export_asset(
     actions = _actions(asset, animations)
     requested = _requested(asset, lods, collision, sockets)
     parts = [*asset.meshes, *([asset.armature] if asset.armature is not None else [])]
-    issues: list[Issue] = check(parts, target=target)
+    # The sockets the file will hold, made or asked for: glTF also keeps the bones they ride.
+    socket_bones = [*(s.parent_bone for o in parts for s in owned(o.name, "agent_socket")
+                      if s.parent is asset.armature and s.parent_type == 'BONE'),
+                    *(bone for _, _, _, bone in requested.sockets if bone is not None)]
+    issues: list[Issue] = check(parts, target=target, socket_bones=socket_bones)
     blocking = [issue for issue in issues if issue.code in _BLOCKING]
     if check_first and blocking:
         raise ValueError("the engine would show these broken (agent.export.fix mends influences; "
