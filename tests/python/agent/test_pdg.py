@@ -151,6 +151,14 @@ class PdgTest(unittest.TestCase):
         again = pdg.run_graph([first, after, each, alone], cache_dir=self.cache)
         self.assertEqual([i["status"] for i in again["tasks"]["flaky"]["items"]], ["cached", "failed", "cached", "cached"])
 
+    def test_equal_items_share_a_cache_entry(self) -> None:
+        # Equal items have one cache key: they run at once and both write that entry.
+        square = pdg.Task("square", self.script("square", SQUARE), items=[{"n": 3, "sleep": 0.5}] * 4)
+        report = pdg.run_graph([square], cache_dir=self.cache, workers=4)
+        self.assertEqual([i["status"] for i in report["tasks"]["square"]["items"]], ["done"] * 4)
+        self.assertEqual(len({i["key"] for i in report["tasks"]["square"]["items"]}), 1)
+        self.assertEqual(list(Path(self.cache, "square").glob("*.partial")), [])
+
     def test_for_each(self) -> None:
         square = pdg.Task("square", self.script("square", SQUARE), items=[{"n": n} for n in (2, 3)])
         each = pdg.Task("each", self.script("echo", ECHO), upstream=[square], for_each="square")
@@ -180,11 +188,13 @@ class PdgTest(unittest.TestCase):
                 return [1, 2] if item["kind"] == "list" else {"value": float("nan") if item["kind"] == "nan" else set()}
             """)
         missing = self.script("missing", "x = 1\n")
-        report = pdg.run_graph([pdg.Task("bad", bad, items=[{"kind": "list"}, {"kind": "set"}]),
+        report = pdg.run_graph([pdg.Task("bad", bad, items=[{"kind": "list"}, {"kind": "set"}, {"kind": "nan"}]),
                                 pdg.Task("missing", missing)], cache_dir=self.cache)
         errors = [i["error"] for i in report["tasks"]["bad"]["items"]]
         self.assertIn("not a dict", errors[0])
         self.assertIn("not JSON serializable", errors[1])
+        self.assertIn("not JSON compliant", errors[2])  # NaN fails its item, not the whole graph
+        self.assertTrue(Path(report["manifest"]).is_file())
         self.assertIn("no run(item, inputs)", report["tasks"]["missing"]["items"][0]["error"])
 
     def test_cycle_raises(self) -> None:
@@ -200,6 +210,7 @@ class PdgTest(unittest.TestCase):
             [pdg.Task("a", script, upstream=["nope"])],
             [pdg.Task("a", script), pdg.Task("a", script)],
             [pdg.Task("../escape", script)],
+            [pdg.Task("manifest.json", script)],
             [pdg.Task("a", Path(self.tmp.name, "absent.py"))],
             [pdg.Task("a", script, timeout=0.0)],
             [pdg.Task("a", script, retries=11)],

@@ -31,6 +31,7 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -130,8 +131,9 @@ def _check(tasks: Sequence[Task]) -> dict[str, Task]:
     for task in tasks:
         if not isinstance(task, Task):  # pyright: ignore[reportUnnecessaryIsInstance]  # (callers over MCP are untyped)
             raise TypeError(f"tasks must be pdg.Task, not {type(task).__name__}")
-        if not _NAME.fullmatch(task.name) or task.name in (".", ".."):
-            raise ValueError(f"task name {task.name!r}: 1 to 64 letters, digits, '_', '.' or '-'")
+        if not _NAME.fullmatch(task.name) or task.name in (".", "..", "manifest.json"):
+            raise ValueError(f"task name {task.name!r}: 1 to 64 letters, digits, '_', '.' or '-', "
+                             "and not manifest.json")
         if task.name in graph:
             raise ValueError(f"two tasks are named {task.name!r}")
         script = Path(bpy.path.abspath(str(task.script)))
@@ -196,9 +198,16 @@ def _load(entry: Path) -> dict[str, Any] | None:
 
 
 def _write(path: Path, text: str) -> None:
-    partial = path.with_name(path.name + ".partial")
-    _ = partial.write_text(text, encoding="utf-8")
-    os.replace(partial, path)
+    """Write ``path`` atomically. Its own temporary name: equal items share a cache entry and may
+    finish together."""
+    handle, partial = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".partial", dir=path.parent)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            _ = stream.write(text)
+        os.replace(partial, path)
+    except BaseException:
+        Path(partial).unlink(missing_ok=True)
+        raise
 
 
 def _execute(run: _Run, task: Task, item: _Item, inputs: dict[str, list[dict[str, Any] | None]]) -> _Item:
@@ -248,8 +257,11 @@ def _attempts(run: _Run, task: Task, item: _Item, inputs: dict[str, list[dict[st
             error = "the result is not a JSON object"
             continue
         item.result, item.status, item.error = data, "done", ""
-        _write(Path(item.entry), json.dumps({"result": data, "item": item.item, "task": task.name,
-                                             "script": script, "runner": run.runner}))
+        try:
+            _write(Path(item.entry), json.dumps({"result": data, "item": item.item, "task": task.name,
+                                                 "script": script, "runner": run.runner}))
+        except OSError as ex:  # the item ran; only the cache lacks it (it runs again next time)
+            item.error = f"done, but not cached: {ex}"
         result.unlink(missing_ok=True)
         return item
     item.status, item.error = "failed", error.strip()
@@ -298,7 +310,7 @@ def run_graph(
             raise TypeError(f"env must map text to text, not {key!r}: {value!r}")
     folder = Path(bpy.path.abspath(str(cache_dir)))
     folder.mkdir(parents=True, exist_ok=True)
-    run = _Run(folder, binary, {**os.environ, **extra}, f"{RUNNER_VERSION}:{_digest(_RUNNER.read_bytes())}")
+    run = _Run(folder, binary, {**os.environ, **extra}, f"{RUNNER_VERSION}:{_digest(_RUNNER.read_bytes())}:{binary}")
     for name, task in graph.items():
         run.paths[name] = str(Path(bpy.path.abspath(str(task.script))))
         run.scripts[name] = _digest(Path(run.paths[name]).read_bytes())

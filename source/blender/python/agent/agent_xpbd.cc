@@ -367,14 +367,31 @@ static void solve_contacts(MutableSpan<float3> x,
           const float3 d = x[i] - x[j];
           const float dist_sq = math::length_squared(d);
           const float reach = radius[i] + radius[j];
-          if (dist_sq >= reach * reach || dist_sq < 1e-20f) {
+          if (dist_sq >= reach * reach) {
             continue;
           }
           if (std::binary_search(excluded.begin(), excluded.end(), j)) {
             continue;
           }
-          const float dist = std::sqrt(dist_sq);
-          const float3 normal = d / dist;
+          float dist;
+          float3 normal;
+          if (dist_sq < 1e-20f) {
+            /* Coincident: no direction to push along. Take one from the pair's indices (a
+             * golden-angle point on the sphere), opposite for the two, so they separate the
+             * same way every run. */
+            const int64_t lo = std::min<int64_t>(i, j), hi = std::max<int64_t>(i, j);
+            const float k = float((lo * 7919 + hi) % 1024) + 0.5f;
+            const float z = 1.0f - 2.0f * k / 1024.0f;
+            const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
+            const float phi = k * 2.39996323f;
+            const float3 dir(r * std::cos(phi), r * std::sin(phi), z);
+            dist = 0.0f;
+            normal = i < j ? dir : -dir;
+          }
+          else {
+            dist = std::sqrt(dist_sq);
+            normal = d / dist;
+          }
           const float depth = reach - dist;
           const float share = w[i] / (w[i] + w[j]);
           sum += normal * (depth * share);
@@ -1128,7 +1145,8 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
   if (steps < 0) {
     return value_error("steps must not be negative, not %d", steps);
   }
-  if (!(dt > 0.0) || !std::isfinite(dt)) {
+  /* Checked as the solver will hold them (float): 1e-50 is positive but its float is not. */
+  if (!(float(dt) > 0.0f) || !std::isfinite(float(dt))) {
     return value_error("dt must be positive and finite, not %g", dt);
   }
   for (const auto &[value, name] : {std::pair{attach_compliance, "attach_compliance"},
@@ -1137,7 +1155,7 @@ static PyObject *py_xpbd_solve(PyObject * /*self*/, PyObject *args, PyObject *kw
                                     std::pair{contact_friction, "contact_friction"},
                                     std::pair{damping, "damping"}})
   {
-    if (!(value >= 0.0) || !std::isfinite(value)) {
+    if (!(value >= 0.0) || !std::isfinite(float(value))) {
       return value_error("%s must be finite and not negative, not %g", name, value);
     }
   }

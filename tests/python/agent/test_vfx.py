@@ -146,6 +146,15 @@ class VfxTest(unittest.TestCase):
             _ = vfx.export_vat(flag, frame_start=1, frame_end=6, out_dir=self.out, mode="RIGID")
         with self.assertRaises(ValueError):
             _ = vfx.export_vat(flag, frame_start=6, frame_end=6, out_dir=self.out)
+        # A bake that fails after making its mesh (here: out_dir is a file) leaves nothing behind.
+        flag.modifiers.remove(build)
+        blocker = Path(self.tmp.name, "a_file")
+        _ = blocker.write_text("not a folder")
+        objects, meshes = len(bpy.data.objects), len(bpy.data.meshes)
+        with self.assertRaises(OSError):
+            _ = vfx.export_vat(flag, frame_start=1, frame_end=6, out_dir=blocker)
+        self.assertIsNone(bpy.data.objects.get("Flag_VAT"))
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes)), (objects, meshes))
 
     def test_flipbook_layout(self) -> None:
         _ = bpy.ops.mesh.primitive_cube_add(size=1.0)
@@ -190,6 +199,9 @@ class VfxTest(unittest.TestCase):
         scene.render.engine = 'BLENDER_WORKBENCH'
         scene.render.resolution_x, scene.render.resolution_y = 640, 360
         scene.render.filepath = "//keep_me"
+        scene.render.image_settings.file_format = 'OPEN_EXR'
+        scene.render.image_settings.color_depth = '32'
+        scene.render.image_settings.color_mode = 'RGB'
         scene.frame_set(4)
         report = vfx.render_flipbook(scene, frame_start=1, frame_end=9, columns=3, rows=1, cell=24, samples=1,
                                      out_path=self.out / "roll.png")
@@ -206,6 +218,8 @@ class VfxTest(unittest.TestCase):
         self.assertEqual(scene.render.engine, 'BLENDER_WORKBENCH')
         self.assertEqual((scene.render.resolution_x, scene.render.resolution_y), (640, 360))
         self.assertEqual(scene.render.filepath, "//keep_me")
+        settings = scene.render.image_settings
+        self.assertEqual((settings.file_format, settings.color_depth, settings.color_mode), ('OPEN_EXR', '32', 'RGB'))
         self.assertEqual(scene.frame_current, 4)
 
     def test_flipbook_bad_input(self) -> None:

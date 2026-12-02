@@ -159,6 +159,12 @@ class WrangleTest(unittest.TestCase):
         capture = next(n for n in folded.nodes if n.bl_idname == "GeometryNodeCaptureAttribute")
         self.assertAlmostEqual(capture.inputs["@n"].default_value, 5.5)  # pyright: ignore[reportAttributeAccessIssue]
         self.assertEqual(tuple(capture.inputs["@m"].default_value), (0.0, 0.0, 0.5))  # pyright: ignore[reportAttributeAccessIssue]
+        # What would fold to infinity is left to the node, as the same expression on an attribute is.
+        flat = grid(subdivisions=1)  # every z is 0
+        _ = wrangle.add_wrangle(flat, "f@c = pow(0, -1)\nf@d = pow(@P.z, -1)\nf@e = 1e308 * 10")
+        mesh = evaluated(flat)
+        for key in ("c", "d", "e"):
+            self.assertTrue(np.all(np.isposinf(attribute(mesh, key)[0])), key)
 
     def test_vector_components_and_noise(self) -> None:
         obj = grid(subdivisions=16, size=4.0)
@@ -244,6 +250,7 @@ class WrangleTest(unittest.TestCase):
             ("f@a = clamp(1, 2)", 1, 7, "clamp takes 3 arguments"),
             ("sin(@P.x)", 1, 1, "drops it"),
             ("if (@P.x > 0) { f@a = 1; }", 1, 17, "blocks are indented"),
+            ("i@a = 1e999", 1, 7, "not a finite number"),
         ]
         for source, line, column, fragment in cases:
             with self.assertRaises(wrangle.WrangleError, msg=source) as caught:

@@ -34,7 +34,10 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import os
+import shutil
 import struct
+import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -69,6 +72,7 @@ FLUID_KINDS: tuple[str, ...] = ("SMOKE", "FIRE", "LIQUID")
 
 _MODIFIER = "AgentSim"
 _MAX_FRAME = 1048574  # Blender's last frame
+_MAX_SPAN = 100_000  # frames in one run: a bigger range is a mistake, not a simulation
 _MAX_GRAIN_CELLS = 1 << 22  # grid cells tested when filling a mesh with grains
 _PC2_HEADER = struct.Struct("<12siiffi")
 
@@ -227,25 +231,35 @@ def _ply_path(prefix: Path, frame: int) -> Path:
 
 
 class _Caches:
-    """The files of one run, written frame by frame; ``discard`` removes them after a failure."""
+    """
+    The files of one run, written frame by frame into a staging folder inside ``folder``;
+    ``commit`` moves them into place, ``discard`` removes them. A failed run leaves the caches
+    of an earlier run, which objects may still be playing, as they were.
+    """
 
     def __init__(self, folder: Path, bodies: Sequence[_Body], offsets: Sequence[int],
                  matrices: dict[str, list[F64]], frame_start: int, frames: int) -> None:
+        self.folder: Path = folder
         self.bodies: Sequence[_Body] = bodies
         self.offsets: Sequence[int] = offsets
         self.matrices: dict[str, list[F64]] = matrices
         self.frame_start: int = frame_start
-        self.written: list[Path] = []
+        self.frames: int = frames
+        self.staging: Path = Path(tempfile.mkdtemp(prefix=".agent_sim_", dir=folder))
+        self.written: list[str] = []
         self.handles: dict[str, IO[bytes]] = {}
         for body in bodies:
+            body.cache = folder / (f"{body.stem}.pc2" if body.kind in ("CLOTH", "SOFTBODY") else f"{body.stem}_")
+
+    def open(self) -> None:
+        for body in self.bodies:
             if body.kind in ("CLOTH", "SOFTBODY"):
-                body.cache = folder / f"{body.stem}.pc2"
-                handle = body.cache.open("wb")
+                assert body.cache is not None
+                handle = (self.staging / body.cache.name).open("wb")
                 self.handles[body.name] = handle
-                self.written.append(body.cache)
-                _ = handle.write(_PC2_HEADER.pack(b"POINTCACHE2\0", 1, body.count, float(frame_start), 1.0, frames))
-            else:
-                body.cache = folder / f"{body.stem}_"
+                self.written.append(body.cache.name)
+                _ = handle.write(_PC2_HEADER.pack(b"POINTCACHE2\0", 1, body.count, float(self.frame_start), 1.0,
+                                                  self.frames))
 
     def write(self, index: int, positions: F32) -> None:
         world = positions.reshape(-1, 3)
@@ -262,19 +276,24 @@ class _Caches:
                 _ = self.handles[body.name].write(local.tobytes())
             else:
                 assert body.cache is not None
-                path = _ply_path(body.cache, frame)
-                _write_ply(path, local)
-                self.written.append(path)
+                name = _ply_path(body.cache, frame).name
+                _write_ply(self.staging / name, local)
+                self.written.append(name)
 
     def close(self) -> None:
         for handle in self.handles.values():
             handle.close()
         self.handles.clear()
 
+    def commit(self) -> None:
+        self.close()
+        for name in self.written:
+            os.replace(self.staging / name, self.folder / name)
+        shutil.rmtree(self.staging, ignore_errors=True)
+
     def discard(self) -> None:
         self.close()
-        for path in self.written:
-            path.unlink(missing_ok=True)
+        shutil.rmtree(self.staging, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------------------------
@@ -414,6 +433,8 @@ def _check_frames(frame_start: int, frame_end: int) -> None:
             raise TypeError(f"{name} must be an int, not {type(value).__name__}")
     if not 0 <= frame_start < frame_end <= _MAX_FRAME:
         raise ValueError(f"need 0 <= frame_start < frame_end <= {_MAX_FRAME}, got {frame_start} and {frame_end}")
+    if frame_end - frame_start >= _MAX_SPAN:
+        raise ValueError(f"at most {_MAX_SPAN} frames in one run, not {frame_end - frame_start + 1}")
 
 
 def _positive(name: str, value: float) -> float:
@@ -623,33 +644,53 @@ class Sim:
 
     @staticmethod
     def _fill(obj: bpy.types.Object, radius: float, jitter: float, seed: int) -> F64:
+        """Grain centres on a lattice inside ``obj``, in world space (grains are world sized)."""
         depsgraph = bpy.context.evaluated_depsgraph_get()
-        tree = BVHTree.FromObject(obj, depsgraph)
         evaluated = obj.evaluated_get(depsgraph)
-        corners = np.array([tuple(c) for c in evaluated.bound_box], dtype=np.float64)
-        low, high = corners.min(axis=0), corners.max(axis=0)
+        mesh = evaluated.to_mesh()
+        assert mesh is not None
+        try:
+            co = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
+            mesh.vertices.foreach_get("co", co)
+            mesh.calc_loop_triangles()
+            tris = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+            mesh.loop_triangles.foreach_get("vertices", tris)
+        finally:
+            evaluated.to_mesh_clear()
+        if len(tris) == 0:
+            raise ValueError(f"{obj.name!r} has no faces to fill")
+        matrix = _matrix(evaluated)
+        world = _transform(co.reshape(-1, 3), matrix)
+        tris = tris.reshape(-1, 3)
+        if np.linalg.det(matrix[:3, :3]) < 0.0:  # a mirroring transform turns the faces inside out
+            tris = tris[:, ::-1]
+        tree = BVHTree.FromPolygons(world.tolist(), tris.tolist())
+        low, high = world.min(axis=0), world.max(axis=0)
         step = 2.0 * radius
-        axes = [np.arange(lo + radius, hi - radius + 1e-9, step) for lo, hi in zip(low, high, strict=True)]
-        cells = math.prod(len(a) for a in axes)
+        # Count first: a tiny radius must not allocate the lattice before it is refused.
+        counts = [max(0, math.floor((hi - lo - step) / step + 1e-9) + 1) for lo, hi in zip(low, high, strict=True)]
+        cells = math.prod(counts)
         if cells == 0:
             raise ValueError(f"{obj.name!r} is too small for grains of radius {radius}")
         if cells > _MAX_GRAIN_CELLS:
             raise ValueError(f"filling {obj.name!r} with grains of radius {radius} would test {cells} grid cells "
                              f"(at most {_MAX_GRAIN_CELLS}); use larger grains")
+        axes = [lo + radius + step * np.arange(n) for lo, n in zip(low, counts, strict=True)]
         inside: list[tuple[float, float, float]] = []
         for x in axes[0]:
             for y in axes[1]:
                 for z in axes[2]:
-                    location, normal, _, distance = tree.find_nearest(Vector((x, y, z)))
+                    point = Vector((x, y, z))
+                    location, normal, _, distance = tree.find_nearest(point)
                     if location is None or normal is None or distance is None:
                         continue
-                    if distance >= radius and (Vector((x, y, z)) - location).dot(normal) < 0.0:
+                    # (a grain touching a wall is inside: allow the mesh's float32 rounding)
+                    if distance >= radius * (1.0 - 1e-5) and (point - location).dot(normal) < 0.0:
                         inside.append((float(x), float(y), float(z)))
         if not inside:
             raise ValueError(f"no grains of radius {radius} fit inside {obj.name!r} (is it closed?)")
-        local = np.array(inside, dtype=np.float64)
-        local += np.random.default_rng(seed).uniform(-jitter, jitter, local.shape) * radius
-        return _transform(local, _matrix(evaluated))
+        centres = np.array(inside, dtype=np.float64)
+        return centres + np.random.default_rng(seed).uniform(-jitter, jitter, centres.shape) * radius
 
     def add_strands(self, obj: bpy.types.Object, *, stiffness: float = 0.05, density: float = 0.01,
                     radius: float = 0.0, friction: float = 0.3) -> str:
@@ -833,6 +874,7 @@ class Sim:
         caches = _Caches(folder, self._bodies, offsets, matrices, frame_start, frames)
         report: dict[str, Any] = {}
         try:
+            caches.open()
             caches.write(0, positions)
             if not animated:
                 def frame_out(done: int, _positions: object) -> None:
@@ -848,7 +890,7 @@ class Sim:
                     report = _agent.xpbd_solve(positions, inv_mass, steps=1, colliders=colliders,
                                                pin_targets=pin_targets(index + 1), **common)
                     caches.write(index + 1, positions)
-            caches.close()
+            caches.commit()
         except BaseException:
             caches.discard()
             raise
@@ -963,12 +1005,15 @@ def fluid(domain_obj: bpy.types.Object, *, kind: str = "SMOKE", resolution: int 
         effector.effector_type = 'COLLISION'
 
     started = time.monotonic()
+    since = time.time() - 1.0  # (file times can be coarse)
     scene = bpy.context.scene
     with bpy.context.temp_override(scene=scene, object=domain_obj, active_object=domain_obj):
         result = bpy.ops.fluid.bake_all()
     if 'FINISHED' not in result:
         raise RuntimeError(f"the Mantaflow bake of {domain_obj.name!r} did not finish ({result}); see the log")
-    files = {sub.name: sum(1 for p in sub.rglob("*") if p.is_file()) for sub in folder.iterdir() if sub.is_dir()}
+    # Count only this bake's files: the folder may hold an earlier bake's.
+    files = {sub.name: sum(1 for p in sub.rglob("*") if p.is_file() and p.stat().st_mtime >= since)
+             for sub in folder.iterdir() if sub.is_dir()}
     if not files.get("data"):
         raise RuntimeError(f"the Mantaflow bake of {domain_obj.name!r} wrote no data into {folder}")
     return {"kind": kind, "resolution": resolution, "frames": [start, end], "cache_dir": str(folder),
@@ -1014,6 +1059,11 @@ def rigid_bodies(objs: Sequence[bpy.types.Object], *, ground: bpy.types.Object |
     mass = _positive("mass", mass)
     friction = _non_negative("friction", friction)
     bounciness = _non_negative("bounciness", bounciness)
+    shape_prop = bpy.types.RigidBodyObject.bl_rna.properties["collision_shape"]
+    assert isinstance(shape_prop, bpy.types.EnumProperty)
+    shapes = {item.identifier for item in shape_prop.enum_items}
+    if shape not in shapes:
+        raise ValueError(f"shape must be one of {', '.join(sorted(shapes))}, not {shape!r}")
     start, end = _frame_pair(frames)
     folder = _cache_folder(cache_dir)
     scene = bpy.context.scene
@@ -1027,11 +1077,6 @@ def rigid_bodies(objs: Sequence[bpy.types.Object], *, ground: bpy.types.Object |
     if cache.is_baked:
         with bpy.context.temp_override(scene=scene, point_cache=cache):
             _ = bpy.ops.ptcache.free_bake()
-    shape_prop = bpy.types.RigidBodyObject.bl_rna.properties["collision_shape"]
-    assert isinstance(shape_prop, bpy.types.EnumProperty)
-    shapes = {item.identifier for item in shape_prop.enum_items}
-    if shape not in shapes:
-        raise ValueError(f"shape must be one of {', '.join(sorted(shapes))}, not {shape!r}")
     for obj in objs:
         body = _rigid_body(obj, scene, 'ACTIVE')
         body.collision_shape = shape  # pyright: ignore[reportAttributeAccessIssue]

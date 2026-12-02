@@ -237,6 +237,17 @@ class XpbdTest(unittest.TestCase):
         _agent.xpbd_solve(pair, np.ones(2, dtype=np.float32), radius=np.array([0.0, 0.1], dtype=np.float32),
                           gravity=(0.0, 0.0, 0.0), steps=5)
         self.assertAlmostEqual(float(pair[1, 0] - pair[0, 0]), 0.001, places=6)
+        # Coincident grains have no direction between them, yet still separate, the same way each run.
+        runs = []
+        for _ in range(2):
+            stack = np.zeros((3, 3), dtype=np.float32)
+            _agent.xpbd_solve(stack, np.ones(3, dtype=np.float32), radius=np.full(3, 0.05, dtype=np.float32),
+                              gravity=(0.0, 0.0, 0.0), contact_iterations=4, steps=10)
+            runs.append(stack)
+        gaps = np.linalg.norm(runs[0][:, None] - runs[0][None], axis=2)
+        np.fill_diagonal(gaps, np.inf)
+        self.assertGreater(gaps.min(), 0.09)
+        np.testing.assert_array_equal(runs[0], runs[1])
 
     def test_bad_arguments(self) -> None:
         c = cloth(3, 3, 0.1)
@@ -248,6 +259,8 @@ class XpbdTest(unittest.TestCase):
             ({"edge_compliance": np.array([-1.0], dtype=np.float32), "edges": c.edges}, "edge_compliance"),
             ({"substeps": 0}, "substeps"),
             ({"dt": 0.0}, "dt"),
+            ({"dt": 1e-50}, "dt"),  # positive, but 0 as the solver's float
+            ({"friction": 1e300}, "friction"),  # finite, but infinite as a float
             ({"pins": np.array([12], dtype=np.int32)}, "pins"),
             ({"colliders": [(np.zeros(9, dtype=np.float32), np.array([0, 1, 5], dtype=np.int32))]},
              "colliders"),

@@ -38,7 +38,8 @@ def main() -> None:
         result = {}
     if not isinstance(result, dict):
         raise TypeError(f"run() returned a {type(result).__name__}, not a dict")
-    text = json.dumps(result)  # fails here, in the worker, if the result is not JSON
+    # Fails here, in the worker, if the result is not JSON (NaN and infinity are not JSON).
+    text = json.dumps(result, allow_nan=False)
     target = Path(job["result"])
     partial = target.with_name(target.name + ".partial")
     partial.write_text(text, encoding="utf-8")

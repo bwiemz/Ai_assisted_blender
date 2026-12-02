@@ -15,7 +15,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import override
+from unittest import mock
 
+import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
@@ -161,6 +163,18 @@ class SimTest(unittest.TestCase):
         self.assertEqual(len(centres), 125)  # 5 a side, two radii apart, a radius from the walls
         self.assertTrue(np.all(np.abs(centres - (0.3, 0.0, 0.5)) <= 0.08 + 1e-6))
         self.assertEqual(report["bodies"][name]["particles"], 125)
+        # Grains are world sized: a 2 m cube scaled to 0.2 m holds the same 125.
+        _ = bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.0, 1.0, 0.5))
+        scaled = bpy.context.object
+        assert scaled is not None
+        scaled.scale = (0.1, 0.1, -0.1)  # (the operator's scale= would go into the mesh) mirrored, too
+        s = sim.Sim()
+        name = s.add_grains(scaled, radius=0.02, jitter=0.0, name="Scaled")
+        _ = s.run(1, 2, self.cache)
+        centres = read_ply(self.cache / "Scaled_0001.ply")
+        self.assertEqual(len(centres), 125)
+        self.assertTrue(np.all(np.abs(centres - (0.0, 1.0, 0.5)) <= 0.08 + 1e-6))
+        self.assertGreaterEqual(min_pair_distance(centres), 0.04 - 1e-6)
 
     def test_cloth_cache_plays_back(self) -> None:
         cloth = self.cloth()
@@ -191,10 +205,23 @@ class SimTest(unittest.TestCase):
             bpy.context.scene.frame_set(frame)
             np.testing.assert_allclose(evaluated_positions(cloth), frames[frame - 1], atol=1e-5,
                                        err_msg=f"frame {frame}")
-        # Running again replaces the cache and keeps one modifier.
-        _ = s.run(1, 5, self.cache)
-        self.assertEqual(read_pc2(self.cache / "Cloth.pc2")[1], 5)
+        # Running again replaces the cache and keeps one modifier; a range not starting at 1
+        # plays back from its own first frame.
+        _ = s.run(5, 9, self.cache)
+        start, samples, frames = read_pc2(self.cache / "Cloth.pc2")
+        self.assertEqual((start, samples), (5.0, 5))
         self.assertEqual([m.name for m in cloth.modifiers], ["AgentSim"])
+        for frame in (5, 7, 9):
+            bpy.context.scene.frame_set(frame)
+            np.testing.assert_allclose(evaluated_positions(cloth), frames[frame - 5], atol=1e-5,
+                                       err_msg=f"frame {frame}")
+        # A run that fails leaves the last good cache, which the modifier still plays.
+        good = (self.cache / "Cloth.pc2").read_bytes()
+        with mock.patch.object(_agent, "xpbd_solve", side_effect=RuntimeError("solver broke")), \
+                self.assertRaises(RuntimeError):
+            _ = s.run(1, 13, self.cache)
+        self.assertEqual((self.cache / "Cloth.pc2").read_bytes(), good)
+        self.assertEqual([p.name for p in self.cache.iterdir() if p.name.startswith(".")], [])
 
     def test_animated_collider_lifts_cloth(self) -> None:
         cloth = self.cloth(cuts=10, z=0.3)

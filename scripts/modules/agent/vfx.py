@@ -52,7 +52,8 @@ VAT_MODES: tuple[str, ...] = ("SOFT",)
 _UV_MAP = "vat_index"
 _MAX_WIDTH = 8192  # texture width: vertices beyond it wrap onto more rows per frame
 _MAX_HEIGHT = 16384
-_MAX_ATLAS = 16384
+_MAX_TEXELS = 1 << 24  # a VAT's texels (frames x vertices, padded): bounds the memory a bake takes
+_MAX_ATLAS = 8192  # a flipbook's pixels a side
 _TEMP = "__agent_vfx"
 
 
@@ -154,23 +155,30 @@ def _mesh_data(obj: bpy.types.Object | None) -> bpy.types.Mesh | None:
     return data if isinstance(data, bpy.types.Mesh) else None
 
 
-def _vat_object(source: bpy.types.Object, name: str, depsgraph: bpy.types.Depsgraph) -> bpy.types.Object:
-    """``name``: the evaluated mesh at the first frame, made or (if this made it before) reused."""
+def _vat_object(source: bpy.types.Object, name: str, depsgraph: bpy.types.Depsgraph
+                ) -> tuple[bpy.types.Object, bool]:
+    """
+    ``name``: the evaluated mesh at the first frame, made or (if this made it before) reused;
+    and whether it was made now.
+    """
     mesh = bpy.data.meshes.new_from_object(source.evaluated_get(depsgraph), preserve_all_data_layers=True,
                                            depsgraph=depsgraph)
     mesh.name = name
     obj = bpy.data.objects.get(name)
     old = _mesh_data(obj)
-    if obj is not None and obj.get("agent_vat") is not None and old is not None:
+    made = not (obj is not None and obj.get("agent_vat") is not None and old is not None)
+    if not made:
+        assert obj is not None and old is not None
         obj.data = mesh
         if old.users == 0:
             bpy.data.meshes.remove(old)
     else:
         obj = bpy.data.objects.new(name, mesh)
+        obj["agent_vat"] = ""  # (the manifest's path once written) marks it as ours to reuse
         for collection in source.users_collection or [bpy.context.scene.collection]:
             collection.objects.link(obj)
     obj.matrix_world = source.matrix_world.copy()
-    return obj
+    return obj, made
 
 
 # --------------------------------------------------------------------------------------------
@@ -198,7 +206,7 @@ def export_vat(obj: bpy.types.Object, *, frame_start: int, frame_end: int, out_d
         ``rows_per_frame``, ``uv_map``, ``bounds_min`` and ``bounds_max`` (of the offsets),
         ``position`` and ``normal`` (file names by format), ``manifest`` (its path).
     :raises ValueError: For a mesh whose vertex or face count changes between the frames, or
-        textures larger than 8192 x 16384.
+        textures larger than 8192 x 16384 or 16,777,216 texels in all.
     """
     obj = _check_object(obj, "obj")
     frame_start, frame_end = _check_frames(frame_start, frame_end)
@@ -212,8 +220,8 @@ def export_vat(obj: bpy.types.Object, *, frame_start: int, frame_end: int, out_d
     scene = bpy.context.scene
     frames = frame_end - frame_start + 1
 
-    positions: list[F64] = []
-    normals: list[F64] = []
+    positions: list[F32] = []
+    normals: list[F32] = []
     face_count = 0
     current, subframe = scene.frame_current, scene.frame_subframe
     try:
@@ -225,19 +233,40 @@ def export_vat(obj: bpy.types.Object, *, frame_start: int, frame_end: int, out_d
                 face_count = faces
                 if len(co) == 0:
                     raise ValueError(f"{obj.name!r} has no vertices at frame {frame}")
-                rows = -(-len(co) // min(len(co), _MAX_WIDTH))
+                width = min(len(co), _MAX_WIDTH)
+                rows = -(-len(co) // width)
                 if frames * rows > _MAX_HEIGHT:
                     raise ValueError(f"{frames} frames of {len(co)} vertices need {frames * rows} texture rows, "
                                      f"over {_MAX_HEIGHT}; bake fewer frames")
+                if frames * rows * width > _MAX_TEXELS:
+                    raise ValueError(f"{frames} frames of {len(co)} vertices need {frames * rows * width} texels, "
+                                     f"over {_MAX_TEXELS}; bake fewer frames or a lighter mesh")
             elif len(co) != len(positions[0]) or faces != face_count:
                 raise ValueError(f"{obj.name!r} changes topology at frame {frame} ({len(co)} vertices, {faces} "
                                  f"faces, not {len(positions[0])} and {face_count}); a SOFT VAT needs fixed topology")
-            positions.append(co)
-            normals.append(normal)
+            positions.append(co.astype(np.float32))  # (meshes store float32: nothing is lost)
+            normals.append(normal.astype(np.float32))
         scene.frame_set(frame_start)
-        made = _vat_object(obj, name, bpy.context.evaluated_depsgraph_get())
+        made, created = _vat_object(obj, name, bpy.context.evaluated_depsgraph_get())
     finally:
         scene.frame_set(current, subframe=subframe)
+    try:
+        return _write_vat(obj, made, positions, normals, folder, stem, mode, frame_start, frame_end, png=png)
+    except BaseException:
+        if created:  # a failed bake leaves no half-made object behind
+            mesh = made.data
+            bpy.data.objects.remove(made)
+            if isinstance(mesh, bpy.types.Mesh) and mesh.users == 0:
+                bpy.data.meshes.remove(mesh)
+        raise
+
+
+def _write_vat(obj: bpy.types.Object, made: bpy.types.Object, positions: list[F32], normals: list[F32],
+               folder: Path, stem: str, mode: str, frame_start: int, frame_end: int, *, png: bool
+               ) -> dict[str, Any]:
+    """The textures, ``made``'s UV map and the manifest of ``export_vat``."""
+    scene = bpy.context.scene
+    frames = frame_end - frame_start + 1
 
     rest = positions[0]
     vertices = len(rest)
@@ -248,7 +277,7 @@ def export_vat(obj: bpy.types.Object, *, frame_start: int, frame_end: int, out_d
     low, high = offsets.reshape(-1, 3).min(axis=0), offsets.reshape(-1, 3).max(axis=0)
     height = frames * rows
 
-    def texture(values: F64) -> F32:
+    def texture(values: F32) -> F32:
         """(F, V, 3) to the H x W x 3 layout, top row first."""
         padded = np.zeros((frames, rows * width, 3), dtype=np.float32)
         padded[:, :vertices] = values
@@ -441,29 +470,31 @@ def render_flipbook(target: bpy.types.Scene | bpy.types.Object, *, frame_start: 
         obj = given
         if obj.mode == 'EDIT':
             raise ValueError(f"{obj.name!r} is in Edit Mode; leave it first")
-        scene = bpy.data.scenes.new(_TEMP)
-        owned = True
+        given_scene = None
     elif isinstance(given, bpy.types.Scene):
-        scene, obj, owned = given, None, False
-        if scene.camera is None:
-            raise ValueError(f"scene {scene.name!r} has no camera to render through")
+        given_scene, obj = given, None
+        if given_scene.camera is None:
+            raise ValueError(f"scene {given_scene.name!r} has no camera to render through")
     else:
         raise TypeError(f"target must be a scene or an object, not {type(given).__name__}")
 
-    render = scene.render
-    output = render.image_settings
-    cycles = scene.cycles  # pyright: ignore[reportAttributeAccessIssue]
-    eevee = scene.eevee
-    assert eevee is not None
     collections = (bpy.data.objects, bpy.data.cameras, bpy.data.lights, bpy.data.worlds, bpy.data.images)
     existing = {block.as_pointer() for blocks in collections for block in blocks}
     atlas = np.zeros((rows * cell, columns * cell, 4), dtype=np.float32)
     coverage: list[float] = []
+    scene = given_scene if given_scene is not None else bpy.data.scenes.new(_TEMP)
+    owned = given_scene is None
     current, subframe = scene.frame_current, scene.frame_subframe
     try:
+        render = scene.render
+        output = render.image_settings
+        cycles = scene.cycles  # pyright: ignore[reportAttributeAccessIssue]
+        eevee = scene.eevee
+        assert eevee is not None
         with _restored((render, "engine"), (render, "resolution_x"), (render, "resolution_y"),
                        (render, "resolution_percentage"), (render, "film_transparent"), (render, "filepath"),
-                       (output, "file_format"), (output, "color_mode"), (output, "color_depth"),
+                       # Restored last to first: the format first, then the depth and mode it allows.
+                       (output, "color_mode"), (output, "color_depth"), (output, "file_format"),
                        (cycles, "samples"), (cycles, "use_denoising"), (eevee, "taa_render_samples")):
             if obj is not None:
                 scene.collection.objects.link(obj)

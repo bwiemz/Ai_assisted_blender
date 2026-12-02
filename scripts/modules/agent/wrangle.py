@@ -215,7 +215,7 @@ def _power(a: float, b: float) -> float:
     if a < 0.0 and b != math.floor(b):
         return 0.0
     if a == 0.0 and b < 0.0:
-        return 0.0
+        raise OverflowError("0 to a negative power")  # infinite: the node computes it, not the fold
     return a ** b
 
 
@@ -341,6 +341,8 @@ class _Compiler:
         number = self.as_float(at, value)
         if number.const is not None:
             assert isinstance(number.const, float)
+            if not math.isfinite(number.const):
+                self.fail(at, f"{number.const} is not a finite number")
             return _Value("int", const=float(math.trunc(number.const)))
         return _Value("int", number.ref)
 
@@ -379,9 +381,12 @@ class _Compiler:
         numbers = [self.as_float(at, a) for a in args]
         if all(n.const is not None for n in numbers):
             try:
-                return _Value("float", const=float(_MATH[operation](*(float(n.const) for n in numbers))))  # pyright: ignore[reportArgumentType]
-            except (OverflowError, ValueError):
-                pass  # leave it to the node, which saturates
+                folded = float(_MATH[operation](*(float(n.const) for n in numbers)))  # pyright: ignore[reportArgumentType]
+            except (OverflowError, ValueError, ZeroDivisionError):
+                folded = math.nan
+            if math.isfinite(folded):
+                return _Value("float", const=folded)
+            # Otherwise the node computes it: a constant input must be finite.
         identifiers = ("Value", "Value_001", "Value_002")
         key = self.node(at, "ShaderNodeMath", {"operation": operation}, dict(zip(identifiers, numbers, strict=False)))
         return _Value("float", f"{key}.Value")
@@ -393,7 +398,7 @@ class _Compiler:
         if all(v.const is not None for v in vectors) and (number is None or number.const is not None):
             folded = _fold_vector(operation, [v.const for v in vectors],  # pyright: ignore[reportArgumentType]
                                   None if number is None else float(number.const))  # pyright: ignore[reportArgumentType]
-            if folded is not None:
+            if folded is not None and all(math.isfinite(x) for x in (folded if isinstance(folded, tuple) else (folded,))):
                 return _Value(result, const=folded)
         inputs: dict[str, _Value | Const | str] = dict(zip(("Vector", "Vector_001", "Vector_002"), vectors,
                                                            strict=False))
@@ -589,6 +594,8 @@ class _Compiler:
             value = node.value
             if isinstance(value, bool):
                 return _Value("bool", const=float(value))
+            if isinstance(value, int | float) and not math.isfinite(float(value)):
+                self.fail(node, f"{value} is not a finite number")
             if isinstance(value, int):
                 return _Value("int", const=float(value))
             if isinstance(value, float):
@@ -856,7 +863,7 @@ def _fold_vector(operation: str, vectors: list[tuple[float, float, float]], scal
             return tuple(x / length for x in a) if length else (0.0, 0.0, 0.0)  # pyright: ignore[reportReturnType]
         if operation == "CROSS_PRODUCT":
             return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-    except (OverflowError, ValueError):
+    except (OverflowError, ValueError, ZeroDivisionError):
         return None
     return None
 
