@@ -28,6 +28,7 @@ import bpy
 import numpy as np
 from bpy_extras import anim_utils
 
+from .. import anim_layers
 from ..texture.layers import CHANNELS
 from ..texture.pack import export_texture_set, pack
 from ._read import FileScene
@@ -247,9 +248,12 @@ def _actions(asset: _Asset, animations: object) -> list[tuple[bpy.types.Action, 
             return []
         out: list[tuple[bpy.types.Action, bpy.types.ActionSlot]] = []
         for action in sorted(bpy.data.actions, key=lambda a: a.name):
+            if anim_layers.layer_of(action) not in (None, anim_layers.BASE):
+                continue  # a layer is not a take; its stack's Base stands for them all
             slot = _bone_slot(action, asset.armature)
             if slot is not None:
                 out.append((action, slot))
+        _refuse_layers(out)
         return out
     if animations is False:
         return []
@@ -271,7 +275,16 @@ def _actions(asset: _Asset, animations: object) -> list[tuple[bpy.types.Action, 
             raise ValueError(f"action {action.name!r} animates no bone of {asset.armature.name!r}")
         if all(action is not a for a, _ in chosen):
             chosen.append((action, slot))
+    _refuse_layers(chosen)
     return chosen
+
+
+def _refuse_layers(actions: Sequence[tuple[bpy.types.Action, bpy.types.ActionSlot]]) -> None:
+    """An animation layer, or a Base under layers that play, is not the take that plays: merge first."""
+    for action, _ in actions:
+        reason = anim_layers.unmerged(action)
+        if reason is not None:
+            raise ValueError(reason)
 
 
 def _frames(action: bpy.types.Action) -> tuple[int, int]:

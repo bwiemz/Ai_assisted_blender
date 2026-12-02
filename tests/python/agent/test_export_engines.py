@@ -21,7 +21,7 @@ import bmesh
 import bpy
 import MaterialX as mx  # pyright: ignore[reportMissingImports]
 import numpy as np
-from agent import export, scene_scale
+from agent import anim_layers, export, scene_scale
 from agent.texgraph.package import validate_materialx
 
 
@@ -280,6 +280,34 @@ class ExportEnginesTest(unittest.TestCase):
         assert data is not None and data.action is not None
         start, end = data.action.frame_range
         self.assertEqual(round(end - start) + 1, 31)
+
+    def test_export_refuses_layers(self) -> None:
+        rig, body = rig_and_body()
+        walk = key_action(rig, "Walk", "spine", 31)
+        assert rig.animation_data is not None
+        rig.animation_data.action = walk
+        _ = anim_layers.add_layer(rig, "Sway")
+        _ = anim_layers.key(rig, "Sway", 10, {"spine": {"location": (0.0, 0.0, 0.2)}})
+        out = self.folder / "layered"
+        with self.assertRaisesRegex(ValueError, r"'Rig\|Sway' is an animation layer of 'Rig': merge it with "
+                                                r"agent\.anim_layers\.merge first"):
+            _ = export.export_asset([body], target="UE5", out_dir=str(out), animations=["Rig|Sway"])
+        for animations in (None, ["Walk"]):  # the base alone, under a layer that plays
+            with self.subTest(animations=animations), self.assertRaisesRegex(ValueError, "'Walk'.*Sway.*merge.*first"):
+                _ = export.export_asset([body], target="UE5", out_dir=str(out), animations=animations)
+        self.assertFalse(out.exists())
+        _ = anim_layers.set_layer(rig, "Sway", mute=True)  # a muted layer plays nothing: the base alone is right
+        manifest = export.export_asset([body], target="UE5", out_dir=str(self.folder / "muted"))
+        self.assertEqual([a["file"] for a in manifest["animations"]], ["A_Walk.fbx"])
+        _ = anim_layers.set_layer(rig, "Sway", mute=False)
+        played = anim_layers.evaluate(rig, 10)["spine"]
+        merged = anim_layers.merge(rig)
+        self.assertEqual(merged.name, "Walk")
+        assert_close = np.testing.assert_allclose
+        assert_close(anim_layers.evaluate(rig, 10)["spine"]["location"], played["location"], atol=1e-6)
+        manifest = export.export_asset([body], target="UE5", out_dir=str(out))
+        self.assertEqual([a["file"] for a in manifest["animations"]], ["A_Walk.fbx"])
+        self.assertEqual([a["frames"] for a in manifest["animations"]], [31])
 
     def test_ue5_several_root_bones_get_a_root(self) -> None:
         """Blender's FBX importer turns an Unreal mannequin's ``root`` bone into the armature

@@ -14,6 +14,7 @@ from typing import Any, override
 
 import bpy
 from agent import anim_layers
+from bpy_extras import anim_utils
 from mathutils import Quaternion, Vector
 
 BONES = (("root", None, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
@@ -56,13 +57,46 @@ def quat(value: Sequence[float]) -> Quaternion:
     return Quaternion(tuple(value))
 
 
+def fcurves(action: bpy.types.Action, obj: bpy.types.Object) -> list[Any]:
+    slot = next(s for s in action.slots if s.name_display == obj.name)
+    bag = anim_utils.action_get_channelbag_for_slot(action, slot)
+    return [] if bag is None else list(bag.fcurves)
+
+
+def layered(obj: bpy.types.Object) -> None:
+    """Base, an ADDITIVE "Sway" keyed on frames 4, 8 and 16 and an OVERRIDE "Fix" at half weight on frame 12."""
+    _ = anim_layers.add_layer(obj, "Sway")
+    _ = anim_layers.add_layer(obj, "Fix", mode="OVERRIDE", weight=0.5)
+    for frame, lift, turn in ((4, 0.3, 0.0), (8, 0.0, 0.4), (16, -0.2, -0.3)):
+        spine = anim_layers.evaluate(obj, frame, upto="Sway")["spine"]
+        location = Vector(spine["location"]) + Vector((lift, 0.0, 0.0))
+        rotation = quat(spine["rotation"]) @ Quaternion((0.0, 0.0, 1.0), turn)
+        _ = anim_layers.key(obj, "Sway", frame, {"spine": {"location": location.to_tuple(), "rotation": wxyz(rotation)}})
+    _ = anim_layers.key(obj, "Fix", 12, {"head": {"rotation": wxyz(Quaternion((1.0, 0.0, 0.0), 0.4)),
+                                                  "location": (0.0, 0.1, 0.0)}})
+
+
+def played(obj: bpy.types.Object, frame: int) -> dict[str, dict[str, tuple[float, ...]]]:
+    """Every bone's channels at ``frame``, the object's active action playing from the rest pose."""
+    pose = obj.pose
+    assert pose is not None
+    for bone in pose.bones:
+        bone.location, bone.rotation_quaternion, bone.scale = (0, 0, 0), (1, 0, 0, 0), (1, 1, 1)
+    bpy.context.scene.frame_set(frame)
+    return {bone.name: {"location": bone.location.to_tuple(), "rotation": wxyz(bone.rotation_quaternion),
+                        "scale": bone.scale.to_tuple()} for bone in pose.bones}
+
+
 def assert_bone(case: unittest.TestCase, got: dict[str, Any], want: dict[str, Any], *, atol: float = 1e-5) -> None:
     for key in ("location", "scale"):
         if key in want:
             for g, w in zip(got[key], want[key], strict=True):
                 case.assertAlmostEqual(g, w, delta=atol, msg=key)
-    if "rotation" in want:
-        case.assertLess(quat(got["rotation"]).rotation_difference(quat(want["rotation"])).angle, 1e-4)
+    if "rotation" in want:  # the same rotation: unit quaternions equal up to sign (acos near 1 is too coarse)
+        g, w = quat(got["rotation"]).normalized(), quat(want["rotation"]).normalized()
+        sign = 1.0 if g.dot(w) >= 0.0 else -1.0
+        for a, b in zip(wxyz(g), wxyz(w), strict=True):
+            case.assertAlmostEqual(a, sign * b, delta=atol, msg="rotation")
 
 
 class AnimLayersTest(unittest.TestCase):
@@ -207,6 +241,97 @@ class AnimLayersTest(unittest.TestCase):
             _ = anim_layers.key(tweaked, "Fix", 1, {"spine": {"location": (0, 0, 0)}})
         animation.use_tweak_mode = False
         self.assertTrue(math.isfinite(anim_layers.layers(tweaked)[1]["weight"]))
+
+    def test_merge_all_matches_stack(self) -> None:
+        obj = rig()
+        twin = rig("Twin")  # plays the same action: the merge must leave it alone
+        original = obj.animation_data.action  # pyright: ignore[reportOptionalMemberAccess]
+        assert original is not None and twin.animation_data is not None
+        twin.animation_data.action = original
+        curves = [len(curve.keyframe_points) for curve in fcurves(original, obj)]
+        layered(obj)
+        before = {f: anim_layers.evaluate(obj, f) for f in range(1, 25)}
+        merged = anim_layers.merge(obj)
+        animation = obj.animation_data
+        assert animation is not None
+        self.assertEqual(len(animation.nla_tracks), 0)
+        self.assertIs(animation.action, merged)
+        self.assertIsNot(merged, original)
+        self.assertEqual([len(curve.keyframe_points) for curve in fcurves(original, obj)], curves)
+        self.assertIsNone(original.get("agent_anim_layer"))
+        self.assertIsNone(merged.get("agent_anim_layer"))
+        self.assertEqual(anim_layers.layers(obj), [])
+        for frame, pose in before.items():
+            after = anim_layers.evaluate(obj, frame)
+            for bone in pose:
+                with self.subTest(frame=frame, bone=bone):
+                    assert_bone(self, after[bone], pose[bone])
+
+    def test_merge_some_layers(self) -> None:
+        obj = rig()
+        base = obj.animation_data.action  # pyright: ignore[reportOptionalMemberAccess]
+        assert base is not None
+        layered(obj)
+        with self.assertRaisesRegex(ValueError, "Sway"):  # Sway plays between them
+            _ = anim_layers.merge(obj, ["Base", "Fix"])
+        before = {f: anim_layers.evaluate(obj, f) for f in range(1, 25)}
+        merged = anim_layers.merge(obj, ["Sway", "Fix"], name="Sway+Fix")
+        self.assertEqual(merged.name, "Sway+Fix")
+        found = anim_layers.layers(obj)
+        self.assertEqual([(e["name"], e["mode"], e["action"]) for e in found],
+                         [("Base", "OVERRIDE", base.name), ("Sway", "ADDITIVE", "Sway+Fix")])
+        self.assertIsNone(bpy.data.actions.get("Rig|Fix"))
+        for frame, pose in before.items():  # an OVERRIDE at half weight over an ADDITIVE, as one ADDITIVE
+            after = anim_layers.evaluate(obj, frame)
+            for bone in pose:
+                with self.subTest(frame=frame, bone=bone):
+                    assert_bone(self, after[bone], pose[bone])
+
+    def test_merge_keep_keys(self) -> None:
+        obj = rig()
+        layered(obj)
+        frames = (1, 4, 8, 12, 16, 24)  # Base keys 1 and 24, Sway 4, 8 and 16, Fix 12
+        before = {f: anim_layers.evaluate(obj, f) for f in frames}
+        merged = anim_layers.merge(obj, keep_keys=True)
+        keyed = sorted({round(point.co.x, 3) for curve in fcurves(merged, obj) for point in curve.keyframe_points})
+        self.assertEqual(keyed, list(frames))
+        for frame, pose in before.items():
+            after = anim_layers.evaluate(obj, frame)
+            for bone in pose:
+                with self.subTest(frame=frame, bone=bone):
+                    assert_bone(self, after[bone], pose[bone])
+
+    def test_extract_round_trip(self) -> None:
+        obj = rig()
+        animation = obj.animation_data
+        assert animation is not None and animation.action is not None
+        base = animation.action
+        take = base.copy()
+        assert isinstance(take, bpy.types.Action)
+        take.name = "Take"
+        animation.action = take
+        pose = obj.pose
+        assert pose is not None
+        edits = ((5, "spine", "rotation_quaternion", Quaternion((0.0, 1.0, 0.0), 0.7)),
+                 (12, "root", "location", Vector((0.2, 0.1, -0.1))),
+                 (20, "head", "rotation_quaternion", Quaternion((0.0, 0.0, 1.0), 1.0)))
+        for frame, bone, prop, value in edits:
+            setattr(pose.bones[bone], prop, value)
+            _ = pose.bones[bone].keyframe_insert(prop, frame=frame)
+        wanted = {f: played(obj, f) for f in range(1, 25)}
+        animation.action = base
+        self.assertEqual(anim_layers.extract(obj, take, name="Edit"), "Edit")
+        self.assertEqual([(e["name"], e["mode"]) for e in anim_layers.layers(obj)],
+                         [("Base", "OVERRIDE"), ("Edit", "ADDITIVE")])
+        for frame, poses in wanted.items():
+            got = anim_layers.evaluate(obj, frame)
+            for bone in poses:
+                with self.subTest(frame=frame, bone=bone):
+                    # 1e-4: the NLA's Combine raises a quaternion to its weight through a float acos,
+                    # which turns a small delta (the take close to Base) by up to ~3e-5 rad.
+                    assert_bone(self, got[bone], poses[bone], atol=1e-4)
+        with self.assertRaisesRegex(ValueError, "already"):
+            _ = anim_layers.extract(obj, "Take", name="Edit")
 
 
 if __name__ == "__main__":
