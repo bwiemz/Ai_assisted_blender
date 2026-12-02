@@ -20,6 +20,9 @@ from mathutils import Matrix
 Positions = npt.NDArray[np.float64]
 
 RADII = np.array([1.0, 1.2, 1.1])
+#: Blender stores custom normals compressed: they read back up to about 0.4 degrees off what
+#: was set (measured; and not always the same corners from run to run).
+STORED = 0.5
 
 
 def mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
@@ -112,6 +115,39 @@ class ProxyNormalsTest(unittest.TestCase):
         error = angles(corner_normals(mesh), ellipsoid_normal(corner_positions(mesh)))
         self.assertLess(float(error.max()), 1.0)
 
+    def test_ellipsoid_fitted_to_a_face_shell(self) -> None:
+        # A face is a shell: an ellipsoid fitted to its bounding box sits in the shell and turns
+        # the face's sides backward (39% of its corners on this head). The fitted centre lies
+        # behind the face, so every face corner still faces forward (-Y).
+        head = agent.retopo.anime_head(name="Head", subdivisions=1)
+        mesh = mesh_of(head)
+        # Read before: once custom normals are set, vertex_normals reports them.
+        surface = np.zeros(len(mesh.vertices) * 3)
+        mesh.vertex_normals.foreach_get("vector", surface)
+        changed = agent.normals.from_proxy(head, mask_group="face")
+        verts = np.zeros(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", verts)
+        face = head.vertex_groups["face"].index
+        in_face = np.array([any(g.group == face and g.weight > 0.0 for g in v.groups) for v in mesh.vertices])
+        corners = in_face[verts]
+        self.assertEqual(changed, int(corners.sum()))
+        after = corner_normals(mesh)
+        self.assertEqual(int((after[corners, 1] >= 0.0).sum()), 0)
+        # And it follows the face's own shape, only smoother (24 degrees off with radii from
+        # the face's bounding box, which is far too shallow).
+        self.assertLess(float(angles(after[corners], surface.reshape(-1, 3)[verts][corners]).mean()), 15.0)
+
+    def test_ellipsoid_fitted_to_part_of_it(self) -> None:
+        # The top half alone fixes the whole ellipsoid (its bounding box is half as tall).
+        obj = noisy_ellipsoid()
+        mesh = mesh_of(obj)
+        top = obj.vertex_groups.new(name="top")
+        top.add([v.index for v in mesh.vertices if v.co.z > 0.0], 1.0, 'REPLACE')
+        _ = agent.normals.from_proxy(obj, mask_group="top")
+        co = corner_positions(mesh)
+        upper = co[:, 2] > 0.0
+        self.assertLess(float(angles(corner_normals(mesh)[upper], ellipsoid_normal(co)[upper]).max()), 1.0)
+
     def test_given_ellipsoid_and_strength(self) -> None:
         obj = noisy_ellipsoid()
         mesh = mesh_of(obj)
@@ -119,7 +155,7 @@ class ProxyNormalsTest(unittest.TestCase):
         _ = agent.normals.from_proxy(obj, center=(0.0, 0.0, 0.0), radii=tuple(RADII), strength=0.5)
         target = ellipsoid_normal(corner_positions(mesh))
         # Half way along the arc from the flat normals to the ellipsoid's.
-        np.testing.assert_allclose(angles(corner_normals(mesh), before), 0.5 * angles(target, before), atol=0.1)
+        np.testing.assert_allclose(angles(corner_normals(mesh), before), 0.5 * angles(target, before), atol=STORED)
 
     def test_weight_zero_region_is_unchanged(self) -> None:
         obj = noisy_ellipsoid()
@@ -144,7 +180,7 @@ class ProxyNormalsTest(unittest.TestCase):
         assert cube is not None
         _ = agent.normals.from_proxy(cube, "SPHERE")
         radial = corner_positions(mesh_of(cube))
-        self.assertLess(float(angles(corner_normals(mesh_of(cube)), radial).max()), 0.05)
+        self.assertLess(float(angles(corner_normals(mesh_of(cube)), radial).max()), STORED)
         # A proxy object: the nearest point's normal of a big sphere around the cube.
         bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=32, radius=3.0, location=(0.0, 0.0, 0.0))
         sphere = bpy.context.active_object
@@ -182,7 +218,7 @@ class ProxyNormalsTest(unittest.TestCase):
         world = np.linalg.inv(plane_m).T @ (np.array(tilt)[:3, :3] @ np.array([0.0, 0.0, 1.0]))
         expected = np.array(obj.matrix_world)[:3, :3].T @ world
         error = angles(corner_normals(mesh_of(obj)), np.tile(expected, (len(mesh_of(obj).loops), 1)))
-        self.assertLess(float(error.max()), 0.05)
+        self.assertLess(float(error.max()), STORED)
 
     def test_object_proxy_keeps_flat_shading(self) -> None:
         # Near the middle of the +X face of a flat cube, the proxy normal is the face's, not the
@@ -193,12 +229,11 @@ class ProxyNormalsTest(unittest.TestCase):
         bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=8, radius=0.2, location=(0.7, 0.0, 0.0))
         ball = bpy.context.active_object
         assert ball is not None
-        # The ball itself smooth: Blender stores custom normals on flat faces less exactly (0.4°).
         bpy.ops.object.shade_smooth()
         bpy.context.view_layer.update()
         _ = agent.normals.from_proxy(ball, "OBJECT", proxy_object=cube)
         normals = corner_normals(mesh_of(ball))
-        self.assertLess(float(angles(normals, np.tile([1.0, 0.0, 0.0], (len(normals), 1))).max()), 0.05)
+        self.assertLess(float(angles(normals, np.tile([1.0, 0.0, 0.0], (len(normals), 1))).max()), STORED)
 
     def test_starts_from_existing_custom_normals(self) -> None:
         obj = noisy_ellipsoid()
@@ -210,7 +245,10 @@ class ProxyNormalsTest(unittest.TestCase):
         target = ellipsoid_normal(corner_positions(mesh))
         arc = angles(target, up)
         clear = arc < 170.0  # nearly opposite normals have no well-defined arc
-        np.testing.assert_allclose(angles(corner_normals(mesh), up)[clear], 0.5 * arc[clear], atol=0.1)
+        np.testing.assert_allclose(angles(corner_normals(mesh), up)[clear], 0.5 * arc[clear], atol=STORED)
+        # The default proxy is fitted to the surface, not to the custom normals already there.
+        _ = agent.normals.from_proxy(obj)
+        self.assertLess(float(angles(corner_normals(mesh), target).max()), 1.0)
 
     def test_bad_input(self) -> None:
         obj = noisy_ellipsoid()
@@ -224,6 +262,11 @@ class ProxyNormalsTest(unittest.TestCase):
             _ = agent.normals.from_proxy(obj, radii=(1.0, 0.0, 1.0))
         with self.assertRaises(ValueError):
             _ = agent.normals.from_proxy(obj, strength=1.5)
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=2.0)
+        flat = bpy.context.active_object
+        assert flat is not None
+        with self.assertRaises(ValueError):  # parallel normals point to no centre
+            _ = agent.normals.from_proxy(flat)
         with self.assertRaises(TypeError):
             _ = agent.normals.from_proxy(bpy.data.objects.new("Empty", None))
         self.assertFalse(mesh_of(obj).has_custom_normals)

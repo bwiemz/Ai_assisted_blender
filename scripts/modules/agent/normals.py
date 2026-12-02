@@ -12,6 +12,7 @@ normals stored in a colour attribute or UV maps, and masks painted from vertex g
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 
 import bpy
@@ -161,6 +162,42 @@ def _proxy_object_normals(obj: bpy.types.Object, proxy: bpy.types.Object, points
     return _normalized(result @ m[:3, :3])
 
 
+def _geometric_vertex_normals(mesh: bpy.types.Mesh) -> Array:
+    """Angle-weighted normals of the rest shape's faces at each vertex; zero for loose ones.
+    Not ``mesh.vertex_normals``: once custom normals are set, it reports those."""
+    normals = np.zeros((len(mesh.vertices), 3), dtype=np.float64)
+    if len(mesh.loops) > 0:
+        normals[_corner_verts(mesh)] = _smooth_corner_normals(mesh)
+    return normals
+
+
+def _centre_of_curvature(co: Array, normals: Array, weights: Array) -> Array:
+    """The point nearest every vertex's normal line (weighted least squares): the centre of a
+    sphere, the middle of a head behind a face shell. A bounding box or centroid would sit in
+    the shell itself and turn its sides' normals backward."""
+    projectors = np.eye(3)[None, :, :] - normals[:, :, None] * normals[:, None, :]
+    system = (weights[:, None, None] * projectors).sum(axis=0)
+    rhs = (weights[:, None, None] * projectors @ co[:, :, None]).sum(axis=0)[:, 0]
+    eigenvalues = np.linalg.eigvalsh(system)
+    if eigenvalues[0] <= 1e-6 * max(float(eigenvalues[-1]), 1e-30):
+        raise ValueError("the masked vertices' normals are (nearly) parallel, so they do not point to "
+                         "a centre; pass center (and radii)")
+    return np.linalg.solve(system, rhs)
+
+
+def _semi_axes(co: Array, centre: Array, weights: Array) -> Array:
+    """Semi-axes of the axis-aligned ellipsoid about ``centre`` that best fits the vertices
+    (weighted least squares on (x/a)^2 + (y/b)^2 + (z/c)^2 = 1). An axis the vertices cannot
+    fix (a saddle or a cylinder along it) takes their mean distance from the centre."""
+    d = co - centre
+    root = np.sqrt(weights)
+    coefficients, *_ = np.linalg.lstsq(root[:, None] * d**2, root, rcond=None)
+    mean = float((weights * np.linalg.norm(d, axis=1)).sum() / weights.sum())
+    if mean <= 0.0:
+        raise ValueError("the masked vertices all sit at the centre; pass radii")
+    return np.array([1.0 / math.sqrt(k) if k > 0.0 else mean for k in coefficients])
+
+
 def _barycentric(p: Array, a: Array, b: Array, c: Array) -> Array:
     v0, v1, v2 = b - a, c - a, p - a
     d00, d01, d11 = v0 @ v0, v0 @ v1, v1 @ v1
@@ -194,16 +231,19 @@ def from_proxy(
     :param proxy: "ELLIPSOID" (normals of the ellipsoid ``center``/``radii``), "SPHERE" (pointing
         away from ``center``) or "OBJECT" (the normal of ``proxy_object``'s surface at the nearest
         point, with its own smooth or flat shading, interpolated).
-    :param center: Proxy centre in object space; default the centroid of the masked vertices.
-    :param radii: Ellipsoid semi-axes along the object's axes; default half the masked
-        vertices' bounding box.
+    :param center: Proxy centre in object space; default the point nearest the masked vertices'
+        normal lines (their centre of curvature: inside a head for a face mask).
+    :param radii: Ellipsoid semi-axes along the object's axes; default the least-squares fit
+        to the masked vertices about the centre (an axis they cannot fix takes their mean
+        distance from it).
     :param mask_group: Vertex group weighting the effect; None for all vertices.
     :param strength: 0-1, scales every weight.
     :return: How many corners turned (weight times strength above 0, and a proxy normal there:
         the centre of a sphere or ellipsoid has none).
     :raises TypeError: If ``obj`` is not a mesh object.
     :raises ValueError: For an unknown proxy, a missing ``proxy_object`` or group, radii that are
-        not positive, a strength outside 0-1, or an object or proxy in Edit mode.
+        not positive, a strength outside 0-1, an object or proxy in Edit mode, or (without
+        ``center``) masked vertices too flat to have a centre.
     """
     mesh = _mesh(obj)
     if proxy not in PROXIES:
@@ -229,23 +269,25 @@ def from_proxy(
     if not changed.any():
         return 0
 
-    selected = co[weights > 0.0]
-    centre = np.array(center if center is not None else selected.mean(axis=0), dtype=np.float64)
+    selected = weights > 0.0
     if proxy == "OBJECT":
         assert proxy_object is not None
         target_at_vertex = np.zeros_like(co)
         used = np.unique(verts[changed])
         target_at_vertex[used] = _proxy_object_normals(obj, proxy_object, co[used])
-    elif proxy == "SPHERE":
-        target_at_vertex = _normalized(co - centre)
     else:
-        if radii is not None:
-            axes = np.array([float(r) for r in radii], dtype=np.float64)
+        if center is not None:
+            centre = np.array([float(c) for c in center], dtype=np.float64)
         else:
-            axes = 0.5 * (selected.max(axis=0) - selected.min(axis=0))
-            if not bool(np.all(axes > 0.0)):
-                raise ValueError("the masked vertices are flat along an axis; pass radii")
-        target_at_vertex = _normalized((co - centre) / axes**2)
+            surface = _geometric_vertex_normals(mesh)
+            fit = selected & (np.linalg.norm(surface, axis=1) > 0.5)  # loose vertices have none
+            centre = _centre_of_curvature(co[fit], surface[fit], weights[fit])
+        if proxy == "SPHERE":
+            target_at_vertex = _normalized(co - centre)
+        else:
+            axes = (np.array([float(r) for r in radii], dtype=np.float64) if radii is not None else
+                    _semi_axes(co[selected], centre, weights[selected]))
+            target_at_vertex = _normalized((co - centre) / axes**2)
 
     current = _corner_normals(mesh)
     target = target_at_vertex[verts]
