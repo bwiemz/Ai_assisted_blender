@@ -276,6 +276,26 @@ def _set_property(node: bpy.types.Node, prop: str, value: Any) -> None:
         raise SchemaError(f"{node.bl_idname}.{prop} = {value!r}: {ex}") from ex
 
 
+def _add_items(node: bpy.types.Node, collection_name: str, entries: Any) -> None:
+    """Add dynamic socket items (``capture_items``, ``repeat_items``, ...) through their ``new``."""
+    props = node.bl_rna.properties
+    collection = getattr(node, collection_name, None) if collection_name in props else None
+    if collection is None or not isinstance(props[collection_name], bpy.types.CollectionProperty) \
+            or not callable(getattr(collection, "new", None)):
+        collections = [p.identifier for p in props if isinstance(p, bpy.types.CollectionProperty)
+                       and callable(getattr(getattr(node, p.identifier, None), "new", None))]
+        raise SchemaError(f"{node.bl_idname} has no item collection {collection_name!r}"
+                          f"{suggest(collection_name, collections)}; collections: {collections}")
+    if not isinstance(entries, list | tuple):
+        raise SchemaError(f"{node.bl_idname}.{collection_name} items must be a list of argument lists")
+    for entry in entries:
+        args = list(entry) if isinstance(entry, list | tuple) else [entry]
+        try:
+            _ = collection.new(*args)
+        except (TypeError, ValueError, RuntimeError) as ex:
+            raise SchemaError(f"{node.bl_idname}.{collection_name}.new{tuple(args)!r}: {ex}") from ex
+
+
 def build_node_tree(
     tree: bpy.types.NodeTree | bpy.types.Material, spec: dict[str, Any], *, clear: bool = True
 ) -> dict[str, bpy.types.Node]:
@@ -289,12 +309,16 @@ def build_node_tree(
             "bsdf": {"type": "ShaderNodeBsdfPrincipled", "location": [0, 0],
                      "props": {...}, "inputs": {"Base Color": [1, 0, 0, 1], "Roughness": 0.4}},
             "out": {"type": "ShaderNodeOutputMaterial", "location": [300, 0]},
+            "cap": {"type": "GeometryNodeCaptureAttribute",
+                    "items": {"capture_items": [["FLOAT", "height"], ["VECTOR", "rest"]]}},
           },
           "links": [["bsdf.BSDF", "out.Surface"]],
         }
 
-    Properties are set before input values (properties can enable other sockets). Sockets are
-    found by identifier or name. For a material, its node tree is used.
+    Properties are set first (properties can enable other sockets), then ``items`` (arguments to
+    each item collection's ``new``, for nodes whose sockets are items: capture, repeat, bake,
+    ...), then input values. Sockets are found by identifier or name. For a material, its node
+    tree is used.
 
     :param clear: Remove existing nodes first.
     :return: {key: node}; node names equal the keys.
@@ -326,6 +350,8 @@ def build_node_tree(
             node.location = nspec["location"]
         for prop, value in nspec.get("props", {}).items():
             _set_property(node, prop, value)
+        for collection_name, entries in nspec.get("items", {}).items():
+            _add_items(node, collection_name, entries)
         for name, value in nspec.get("inputs", {}).items():
             sock = socket(node, name)
             if not hasattr(sock, "default_value"):

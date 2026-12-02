@@ -61,6 +61,29 @@ class SchemaTest(unittest.TestCase):
         assert isinstance(roughness, float)
         self.assertAlmostEqual(roughness, 0.4, places=5)
 
+    def test_item_sockets(self) -> None:
+        tree = bpy.data.node_groups.new("schema_items", "GeometryNodeTree")
+        assert tree is not None
+        nodes = agent.schema.build_node_tree(tree, {
+            "nodes": {
+                "pos": {"type": "GeometryNodeInputPosition"},
+                "cap": {"type": "GeometryNodeCaptureAttribute", "props": {"domain": "FACE"},
+                        "items": {"capture_items": [["VECTOR", "rest"], ["FLOAT", "height"]]}},
+                "sep": {"type": "ShaderNodeSeparateXYZ"},
+            },
+            "links": [["pos.Position", "cap.rest"], ["sep.Z", "cap.height"], ["pos.Position", "sep.Vector"]],
+        })
+        capture = nodes["cap"]
+        self.assertEqual([s.name for s in capture.inputs if s.type in {"VECTOR", "VALUE"}], ["rest", "height"])
+        self.assertTrue(capture.inputs["rest"].is_linked)
+        for items, fragment in (({"capture_item": [["FLOAT", "x"]]}, "capture_items"),
+                                ({"capture_items": [["NOT_A_TYPE", "x"]]}, "NOT_A_TYPE"),
+                                ({"capture_items": "FLOAT"}, "list")):
+            with self.assertRaises(agent.schema.SchemaError) as caught:
+                agent.schema.build_node_tree(tree, {"nodes": {"cap": {"type": "GeometryNodeCaptureAttribute",
+                                                                      "items": items}}})
+            self.assertIn(fragment, str(caught.exception))
+
     def test_enum_items(self) -> None:
         engines = agent.schema.enum_items("scene.render.engine")
         self.assertIn("CYCLES", engines)

@@ -25,6 +25,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``texgraph``    tiling texture graphs (Substance-style) to PBR maps, materials and engine packages
 - ``terrain``     heightfields, hydraulic/thermal erosion, terrain masks, engine heightmaps, scattering
 - ``foliage``     trees and plants from growth rules: bark, junctions, leaf cards, LODs, wind data
+- ``wrangle``     VEX-style attribute snippets compiled to Geometry Nodes modifiers
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
     from . import texgraph as texgraph
     from . import texture as texture
     from . import uv as uv
+    from . import wrangle as wrangle
 
 __all__ = (
     "core_version",
@@ -86,6 +88,7 @@ SUBMODULES: tuple[str, ...] = (
     "texgraph",
     "terrain",
     "foliage",
+    "wrangle",
 )
 
 
