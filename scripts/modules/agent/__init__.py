@@ -30,6 +30,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``sim``         cloth, soft bodies, grains and strands cached per frame; Mantaflow and Bullet bakes
 - ``vfx``         vertex animation textures (VAT) and flipbook sprite sheets for game engines
 - ``mocap``       characterisation and retargeting between humanoid rigs, BVH included
+- ``export``      game-engine export: pre-flight checks and fixes, LODs, collision, sockets
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     # Submodules load lazily through ``__getattr__`` below; this tells type checkers they exist.
     # Add each submodule here when it is created.
     from . import checkpoint as checkpoint
+    from . import export as export
     from . import face_sdf as face_sdf
     from . import foliage as foliage
     from . import garment as garment
@@ -101,6 +103,7 @@ SUBMODULES: tuple[str, ...] = (
     "sim",
     "vfx",
     "mocap",
+    "export",
 )
 
 

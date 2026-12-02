@@ -96,6 +96,7 @@ def voxel_bind(
     smooth_iterations: int = 3,
     skip_outside: bool = False,
 ) -> tuple[bytes, int, list[int], float]: ...
+def voxelize(mesh: Mesh, matrix: _Matrix, resolution: int) -> dict[str, Any]: ...
 def bake_mesh_maps(
     low: Mesh,
     uv_map: str,

@@ -24,7 +24,9 @@ set(SRC
   agent_remesh.cc
   agent_sculpt.cc
   agent_uv_raster.cc
+  agent_voxel.cc
   agent_voxel_bind.cc
+  agent_voxel_hull.cc
   agent_tex2d.cc
   agent_terrain.cc
   agent_xpbd.cc
@@ -33,6 +35,7 @@ set(SRC
   agent_py_module.hh
   agent_py_util.hh
   agent_uv_raster.hh
+  agent_voxel.hh
 )
 
 set(LIB
