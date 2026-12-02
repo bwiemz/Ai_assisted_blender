@@ -181,9 +181,12 @@ def _params(op: str, given: Mapping[str, object], base: Mapping[str, Any] | None
     unknown = sorted(set(given) - set(known))
     if unknown:
         raise ValueError(f"{op} has no params {', '.join(unknown)} (params: {', '.join(known) or 'none'})")
-    out = dict(base) if base is not None else {key: param.default for key, param in known.items()}
-    for key, value in given.items():
-        out[key] = _check_value(op, key, value)
+    out = {key: param.default for key, param in known.items()}
+    # Values read back from the group's param nodes may have been edited by hand: check them too,
+    # before a rebuild clears a group every instance shares.
+    merged = {**(base or {}), **given}
+    for key, value in merged.items():
+        out[key] = None if value is None and key not in given else _check_value(op, key, value)
     missing = [key for key, value in out.items() if value is None]
     if missing:
         raise ValueError(f"{op} needs {', '.join(missing)}")
@@ -574,9 +577,11 @@ def _report(obj: bpy.types.Object, found: _Edit) -> dict[str, Any]:
     index = list(obj.modifiers).index(found.modifier)
     probe = found.group.copy()  # the edit with its op skipped: what it gets, and its selection
     assert isinstance(probe, bpy.types.GeometryNodeTree)
+    shown = found.modifier.show_viewport
     try:
         _ = probe.links.new(probe.nodes["select"].outputs["Geometry"], probe.nodes["out"].inputs[0])
         with _only_below(obj, index):
+            found.modifier.show_viewport = True  # a turned-off edit still reports what it would do
             found.modifier.node_group = probe
             before = _evaluated(obj)
             faces_before, selected = len(before.polygons), _count(before, f"agent_sel:{found.name}")
@@ -584,6 +589,7 @@ def _report(obj: bpy.types.Object, found: _Edit) -> dict[str, Any]:
             faces_after = len(_evaluated(obj).polygons)
     finally:
         found.modifier.node_group = found.group
+        found.modifier.show_viewport = shown
         bpy.data.node_groups.remove(probe)
     report: dict[str, Any] = {"name": found.name, "faces_before": faces_before, "faces_after": faces_after,
                               "selected": selected}
@@ -864,10 +870,13 @@ def instance(source: bpy.types.Object, name: str, targets: Sequence[bpy.types.Ob
     if isinstance(targets, (str, bytes)) or not isinstance(targets, Sequence):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise TypeError(f"targets must be a list of mesh objects, not {type(targets).__name__}")
     checked = [_mesh_object(target) for target in targets]
-    for target in checked:
+    for k, target in enumerate(checked):
+        if target in checked[:k]:
+            raise ValueError(f"targets name {target.name!r} more than once")
         if any(e.name == found.name for e in _edits(target)):
             raise ValueError(f"{target.name!r} already has an edit {found.name!r}")
-        if index is not None and (isinstance(index, bool) or not 0 <= index <= len(target.modifiers)):
+        if index is not None and (isinstance(index, bool) or not isinstance(index, int)  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+                                  or not 0 <= index <= len(target.modifiers)):
             raise ValueError(f"index must be 0 to {len(target.modifiers)} on {target.name!r}, not {index!r}")
     reports: list[dict[str, Any]] = []
     for target in checked:
@@ -918,7 +927,8 @@ def collapse(obj: bpy.types.Object, upto: str | None = None) -> int:
     if off:
         raise ValueError(f"{', '.join(off)} {'is' if len(off) == 1 else 'are'} turned off: enable or remove "
                          f"{'it' if len(off) == 1 else 'them'} before collapsing")
-    groups = [cast(bpy.types.NodesModifier, m).node_group for m in chosen if m.type == 'NODES']
+    groups = [group for m in chosen if m.type == 'NODES'
+              and _record(group := cast(bpy.types.NodesModifier, m).node_group) is not None]
     names = [m.name for m in chosen]
     for modifier_name in names:
         with bpy.context.temp_override(object=obj, active_object=obj):

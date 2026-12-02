@@ -309,6 +309,59 @@ class ModStackTest(unittest.TestCase):
             _ = modstack.collapse(obj)
         self.assertEqual(len(obj.modifiers), 1)
 
+    def test_collapse_keeps_other_groups(self) -> None:
+        obj = cube()
+        group = bpy.data.node_groups.new("Scatter", "GeometryNodeTree")  # a group of the user's own
+        assert isinstance(group, bpy.types.GeometryNodeTree)
+        group.is_modifier = True
+        interface = group.interface
+        assert interface is not None
+        _ = interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')  # pyright: ignore[reportArgumentType]
+        _ = interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')  # pyright: ignore[reportArgumentType]
+        inp, out = group.nodes.new("NodeGroupInput"), group.nodes.new("NodeGroupOutput")
+        _ = group.links.new(inp.outputs[0], out.inputs[0])
+        modifier = cast(bpy.types.NodesModifier, obj.modifiers.new("Scatter", 'NODES'))
+        modifier.node_group = group
+        edit_group = modstack.stack(obj)[0]["group"] if modstack.stack(obj)[0]["op"] else None
+        self.assertIsNone(edit_group)
+        name = modstack.edit(obj, "EXTRUDE", select=UP, distance=0.5)["name"]
+        edit_group = modstack.stack(obj)[1]["group"]
+        self.assertEqual(modstack.collapse(obj), 2)
+        self.assertIn("Scatter", bpy.data.node_groups)  # not an edit's: it is the user's to remove
+        self.assertNotIn(edit_group, bpy.data.node_groups)
+        self.assertEqual(len(cast(bpy.types.Mesh, obj.data).polygons), 10, name)
+
+    def test_update_checks_params_read_back(self) -> None:
+        obj = cube()
+        name = modstack.edit(obj, "DELETE", select=UP)["name"]
+        group = bpy.data.node_groups[modstack.stack(obj)[0]["group"]]
+        nodes = len(group.nodes)
+        node: Any = group.nodes["param:domain"]
+        node.string = "FOO"  # edited by hand
+        with self.assertRaisesRegex(ValueError, "DELETE domain .*'FOO'"):
+            _ = modstack.update(obj, name)
+        self.assertEqual(len(group.nodes), nodes)  # the group, shared or not, is as it was
+        self.assertEqual(len(evaluated(obj).polygons), 5)
+
+    def test_report_on_turned_off_edit(self) -> None:
+        obj = cube()
+        name = modstack.edit(obj, "EXTRUDE", select=UP, distance=0.5)["name"]
+        modstack.enable(obj, name, False)
+        report = modstack.update(obj, name, distance=0.25)
+        self.assertEqual((report["faces_before"], report["faces_after"], report["selected"]), (6, 10, 1))
+        self.assertNotIn("warning", report)
+        self.assertFalse(obj.modifiers[0].show_viewport)  # still off
+        self.assertEqual(len(evaluated(obj).polygons), 6)
+
+    def test_instance_checks_targets_first(self) -> None:
+        a, b, c = cube("A"), cube("B"), cube("C")
+        name = modstack.edit(a, "EXTRUDE", select=UP, distance=0.5)["name"]
+        with self.assertRaisesRegex(ValueError, "'B' more than once"):
+            _ = modstack.instance(a, name, [b, b])
+        with self.assertRaisesRegex(ValueError, "index"):
+            _ = modstack.instance(a, name, [b, c], index=cast(int, 0.5))
+        self.assertEqual((len(b.modifiers), len(c.modifiers)), (0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()
