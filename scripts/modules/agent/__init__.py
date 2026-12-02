@@ -26,6 +26,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``terrain``     heightfields, hydraulic/thermal erosion, terrain masks, engine heightmaps, scattering
 - ``foliage``     trees and plants from growth rules: bark, junctions, leaf cards, LODs, wind data
 - ``wrangle``     VEX-style attribute snippets compiled to Geometry Nodes modifiers
+- ``pdg``         batch task graphs: work items in parallel worker Blenders, cached by content
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
     from . import garment as garment
     from . import health as health
     from . import normals as normals
+    from . import pdg as pdg
     from . import retopo as retopo
     from . import rig as rig
     from . import schema as schema
@@ -89,6 +91,7 @@ SUBMODULES: tuple[str, ...] = (
     "terrain",
     "foliage",
     "wrangle",
+    "pdg",
 )
 
 
