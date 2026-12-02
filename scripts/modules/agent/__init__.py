@@ -28,6 +28,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``wrangle``     VEX-style attribute snippets compiled to Geometry Nodes modifiers
 - ``pdg``         batch task graphs: work items in parallel worker Blenders, cached by content
 - ``sim``         cloth, soft bodies, grains and strands cached per frame; Mantaflow and Bullet bakes
+- ``vfx``         vertex animation textures (VAT) and flipbook sprite sheets for game engines
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from . import texgraph as texgraph
     from . import texture as texture
     from . import uv as uv
+    from . import vfx as vfx
     from . import wrangle as wrangle
 
 __all__ = (
@@ -95,6 +97,7 @@ SUBMODULES: tuple[str, ...] = (
     "wrangle",
     "pdg",
     "sim",
+    "vfx",
 )
 
 
