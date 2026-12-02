@@ -167,11 +167,17 @@ def bind(
     :param twist_share: Bind limbs without their twist bones (deform children lying along them),
         then hand each limb's weight on to them by where the vertex lies along the limb, so
         twisting spreads along it.
+    The volume is what the surface encloses. A mesh need not be closed (a body without its head,
+    a separate jacket): where holes let the outside in, the surface's winding number decides
+    what is inside, so its faces should point outwards.
+
     :return: ``{"bones", "twist_bones", "outside_bones", "vertices", "unreached_vertices",
-        "max_influences"}``: ``bones`` were bound by distance and ``twist_bones`` by sharing;
-        ``outside_bones`` lie outside the volume (left unweighted by default);
+        "sealed_share", "max_influences"}``: ``bones`` were bound by distance and ``twist_bones``
+        by sharing; ``outside_bones`` lie outside the volume (left unweighted by default);
         ``unreached_vertices`` counts vertices no bone reached through the volume (parts
-        outside it, such as a separate sleeve), which use straight-line distances instead.
+        outside it, such as a separate sleeve), which use straight-line distances instead;
+        ``sealed_share`` is the share of the volume that holes in the surface opened to the
+        outside (0 for a closed mesh).
     :raises TypeError: If the objects are not a mesh and an armature.
     :raises ValueError: For unknown bones, no bones, a mesh in Edit mode, or bad parameters.
     """
@@ -198,9 +204,9 @@ def bind(
     to_mesh = mesh_obj.matrix_world.inverted() @ armature_obj.matrix_world
     segments = np.array([(to_mesh @ data.bones[n].head_local).to_tuple() + (to_mesh @ data.bones[n].tail_local).to_tuple()
                          for n in names], dtype=np.float32)
-    raw, unreached, outside = _agent.voxel_bind(mesh, segments.reshape(-1), resolution=resolution,
-                                                falloff=falloff, max_influences=max_influences,
-                                                skip_outside=bones is None)
+    raw, unreached, outside, sealed = _agent.voxel_bind(mesh, segments.reshape(-1), resolution=resolution,
+                                                        falloff=falloff, max_influences=max_influences,
+                                                        skip_outside=bones is None)
     weights = np.frombuffer(raw, dtype=np.float32).reshape(len(mesh.vertices), len(names)).astype(np.float64)
     all_names = names
     if layout:
@@ -227,6 +233,7 @@ def bind(
         "outside_bones": [names[i] for i in outside],
         "vertices": len(mesh.vertices),
         "unreached_vertices": int(unreached),
+        "sealed_share": round(float(sealed), 4),
         "max_influences": max_influences,
     }
 

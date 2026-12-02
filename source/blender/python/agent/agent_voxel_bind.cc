@@ -11,7 +11,10 @@
  * of the chest it hangs next to; a leg does not pull the other leg).
  *
  * The mesh's surface is voxelized, the outside flood-filled from the grid's border, and
- * everything else (surface and inside) is solid. Each bone's distance field over the solid
+ * everything else (surface and inside) is solid. Game meshes are seldom closed (a body without
+ * its head, open sleeves, a separate jacket), and the flood pours through any hole, so a voxel it
+ * reached is solid again where the surface's winding number puts it inside (#seal_holes). Each
+ * bone's distance field over the solid
  * voxels comes from Dijkstra on the 26-neighbourhood, started on the voxels the bone passes
  * through. A vertex's distance to a bone is the field at its voxel plus its offset from the
  * voxel's centre; weights fall off as an inverse power of it.
@@ -107,11 +110,115 @@ static bool tri_box_overlap(const float3 &v0, const float3 &v1, const float3 &v2
   return !separated(math::cross(edges[0], edges[1]));
 }
 
-/** Mark the voxels the triangles touch as #SURFACE, then flood the outside from the border. */
-static void voxelize(const Grid &grid,
-                     const Span<float3> positions,
-                     const Span<int3> tris,
-                     MutableSpan<uint8_t> state)
+/**
+ * Make solid again the voxels the outside flood reached through holes in the surface, but that
+ * the surface's winding number puts inside. Along each axis, lines through the voxel centres
+ * count signed crossings (+1 entering a triangle's front, -1 leaving it) from either end of the
+ * grid: six estimates of each voxel's winding number. A voxel with a winding of at least 1 in
+ * four of them is inside. A closed surface agrees with the flood everywhere; a hole misleads only
+ * the estimates whose lines pass through it. Signed counts keep nested shells (clothes over skin)
+ * inside, where a parity count would not.
+ *
+ * \return How many voxels it made solid.
+ */
+static int64_t seal_holes(const Grid &grid,
+                          const Span<float3> positions,
+                          const Span<int3> tris,
+                          MutableSpan<uint8_t> state)
+{
+  Array<uint8_t> votes(grid.size(), 0);
+  Array<int> crossings(grid.size());
+  /* Lines just off the voxel centres, so that none runs exactly through a vertex or an edge. */
+  const float nudge[2] = {0.00137f * grid.h, 0.00291f * grid.h};
+  for (const int a : IndexRange(3)) {
+    const int b = (a + 1) % 3, c = (a + 2) % 3;
+    const int3 &dims = grid.dims;
+    auto voxel = [&](const int i, const int j, const int k) {
+      int3 cell;
+      cell[a] = i;
+      cell[b] = j;
+      cell[c] = k;
+      return grid.index(cell);
+    };
+    auto first_line = [&](const float lo, const int axis, const float shift) {
+      return std::max(0, int(std::ceil((lo - grid.origin[axis] - shift) / grid.h - 0.5f)));
+    };
+    auto last_line = [&](const float hi, const int axis, const float shift) {
+      return std::min(dims[axis] - 1,
+                      int(std::floor((hi - grid.origin[axis] - shift) / grid.h - 0.5f)));
+    };
+    crossings.fill(0);
+    Array<int> totals(int64_t(dims[b]) * dims[c], 0);
+    for (const int3 &tri : tris) {
+      const float3 &p0 = positions[tri[0]], &p1 = positions[tri[1]], &p2 = positions[tri[2]];
+      /* The normal's component along a (twice the triangle's signed area seen along a). */
+      const float normal_a = (p1[b] - p0[b]) * (p2[c] - p0[c]) - (p1[c] - p0[c]) * (p2[b] - p0[b]);
+      if (normal_a == 0.0f) {
+        continue; /* Edge-on: no line along a crosses it. */
+      }
+      const int sign = normal_a < 0.0f ? 1 : -1; /* A line along +a enters through the front. */
+      const int j0 = first_line(std::min({p0[b], p1[b], p2[b]}), b, nudge[0]);
+      const int j1 = last_line(std::max({p0[b], p1[b], p2[b]}), b, nudge[0]);
+      const int k0 = first_line(std::min({p0[c], p1[c], p2[c]}), c, nudge[1]);
+      const int k1 = last_line(std::max({p0[c], p1[c], p2[c]}), c, nudge[1]);
+      for (int j = j0; j <= j1; j++) {
+        const float qb = grid.origin[b] + (float(j) + 0.5f) * grid.h + nudge[0];
+        for (int k = k0; k <= k1; k++) {
+          const float qc = grid.origin[c] + (float(k) + 0.5f) * grid.h + nudge[1];
+          /* Barycentric weights (times normal_a) of the line's point in the projection. */
+          const float w0 = (p1[b] - qb) * (p2[c] - qc) - (p1[c] - qc) * (p2[b] - qb);
+          const float w1 = (p2[b] - qb) * (p0[c] - qc) - (p2[c] - qc) * (p0[b] - qb);
+          const float w2 = (p0[b] - qb) * (p1[c] - qc) - (p0[c] - qc) * (p1[b] - qb);
+          const bool hit = normal_a > 0.0f ? (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) :
+                                             (w0 <= 0.0f && w1 <= 0.0f && w2 <= 0.0f);
+          if (!hit) {
+            continue;
+          }
+          const float t = (w0 * p0[a] + w1 * p1[a] + w2 * p2[a]) / normal_a;
+          /* The first voxel whose centre lies past the crossing. */
+          const int i = int(std::floor((t - grid.origin[a]) / grid.h - 0.5f)) + 1;
+          totals[int64_t(j) * dims[c] + k] += sign;
+          if (i < dims[a]) {
+            crossings[voxel(std::max(i, 0), j, k)] += sign;
+          }
+        }
+      }
+    }
+    threading::parallel_for(IndexRange(dims[b]), 8, [&](const IndexRange range) {
+      for (const int j : range) {
+        for (int k = 0; k < dims[c]; k++) {
+          const int total = totals[int64_t(j) * dims[c] + k];
+          int forward = 0;
+          for (int i = 0; i < dims[a]; i++) {
+            const int64_t index = voxel(i, j, k);
+            forward += crossings[index];
+            const int backward = forward - total; /* Crossings past the centre, seen from +a. */
+            votes[index] += uint8_t(int(forward >= 1) + int(backward >= 1));
+          }
+        }
+      }
+    });
+  }
+  int64_t sealed = 0;
+  for (const int64_t i : IndexRange(grid.size())) {
+    if (state[i] == OUTSIDE && votes[i] >= 4) {
+      state[i] = EMPTY;
+      sealed++;
+    }
+  }
+  return sealed;
+}
+
+/**
+ * Mark the voxels the triangles touch as #SURFACE, flood the outside from the border, and seal
+ * the holes the flood came through (#seal_holes).
+ *
+ * \return How many voxels sealing made solid.
+ */
+static int64_t voxelize(const Grid &grid,
+                        const Span<float3> positions,
+                        const Span<int3> tris,
+                        MutableSpan<uint8_t> state)
 {
   const float half = 0.5f * grid.h * (1.0f + 1e-4f);
   for (const int3 &tri : tris) {
@@ -161,6 +268,7 @@ static void voxelize(const Grid &grid,
       }
     }
   }
+  return seal_holes(grid, positions, tris, state);
 }
 
 /** \} */
@@ -338,10 +446,18 @@ PyDoc_STRVAR(
     "   :arg max_influences: Bones per vertex (at least 1).\n"
     "   :arg smooth_iterations: Smoothing passes (0 to 100).\n"
     "   :arg skip_outside: Give bones outside the volume no weight (unless all bones are).\n"
-    "   :return: (weights, unreached, outside): float32 bytes of ``V * B`` (row per vertex, each\n"
-    "      row sums to 1), how many vertices fell back to straight-line distances, and the\n"
-    "      indices of the bones outside the volume.\n"
-    "   :rtype: tuple[bytes, int, list[int]]\n");
+    "   The volume is the voxels inside the surface: those the outside, flooded in from the\n"
+    "   grid's border, does not reach, and those it reaches through holes in the surface but "
+    "that\n"
+    "   the surface's winding number (counted along grid lines from both ends of each axis) puts\n"
+    "   inside in four of six counts. So a mesh that is not closed (a body without its head, a\n"
+    "   separate jacket) still has its inside; its triangles should face outwards.\n"
+    "\n"
+    "   :return: (weights, unreached, outside, sealed): float32 bytes of ``V * B`` (row per\n"
+    "      vertex, each row sums to 1), how many vertices fell back to straight-line distances,\n"
+    "      the indices of the bones outside the volume, and the share of the volume found by the\n"
+    "      winding count alone (0 for a closed mesh).\n"
+    "   :rtype: tuple[bytes, int, list[int], float]\n");
 static PyObject *py_voxel_bind(PyObject * /*self*/, PyObject *args, PyObject *kw)
 {
   PyObject *py_mesh = nullptr, *py_bones = nullptr;
@@ -447,6 +563,7 @@ static PyObject *py_voxel_bind(PyObject * /*self*/, PyObject *args, PyObject *kw
   int unreached = 0;
   Array<bool> outside(bones_num, false);
   int outside_num = 0;
+  int64_t sealed = 0, solid_num = 0;
 
   Py_BEGIN_ALLOW_THREADS;
   /* Triangles by vertex. */
@@ -456,7 +573,7 @@ static PyObject *py_voxel_bind(PyObject * /*self*/, PyObject *args, PyObject *kw
         corner_verts[tris[t][0]], corner_verts[tris[t][1]], corner_verts[tris[t][2]]);
   }
   Array<uint8_t> state(grid.size(), EMPTY);
-  voxelize(grid, positions, vert_tris, state);
+  sealed = voxelize(grid, positions, vert_tris, state);
 
   /* Solid voxels, numbered compactly. */
   Array<int> compact(grid.size(), -1);
@@ -467,6 +584,7 @@ static PyObject *py_voxel_bind(PyObject * /*self*/, PyObject *args, PyObject *kw
       solid.append(i);
     }
   }
+  solid_num = solid.size();
   Array<int64_t> vertex_voxel(verts_num);
   for (const int v : IndexRange(verts_num)) {
     vertex_voxel[v] = grid.index(grid.cell(positions[v]));
@@ -614,7 +732,8 @@ static PyObject *py_voxel_bind(PyObject * /*self*/, PyObject *args, PyObject *kw
       PyList_SET_ITEM(outside_list, i++, PyLong_FromLong(b));
     }
   }
-  return Py_BuildValue("(NiN)", bytes, unreached, outside_list);
+  const double sealed_share = solid_num > 0 ? double(sealed) / double(solid_num) : 0.0;
+  return Py_BuildValue("(NiNd)", bytes, unreached, outside_list, sealed_share);
 }
 
 #ifdef __GNUC__

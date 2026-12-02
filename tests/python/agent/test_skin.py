@@ -272,7 +272,7 @@ class BindTest(unittest.TestCase):
                 bm.free()
                 bones = np.array([0.0, 0.0, 0.0, 0.0, 0.0, size, 0.0, 0.0, size, 0.0, 0.0, 2.0 * size],
                                  dtype=np.float32)
-                raw, _unreached, _outside = _agent.voxel_bind(mesh, bones, falloff=40.0)
+                raw, _unreached, _outside, _sealed = _agent.voxel_bind(mesh, bones, falloff=40.0)
                 w = np.frombuffer(raw, dtype=np.float32).reshape(-1, 2)
                 self.assertTrue(np.all(np.isfinite(w)))
                 np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=1e-4)
@@ -298,16 +298,91 @@ class BindTest(unittest.TestCase):
             _agent.voxel_bind(body.data, np.zeros(6, dtype=np.float64))
 
     def test_separate_shell_falls_back_to_straight_distances(self) -> None:
-        # An open sleeve around the tube, not touching it: no path through the volume.
-        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 33, True), (0.35, 1.4, 1.8, 9, False)])
+        # A cape: a sheet beside the tube, not touching it, with no inside: no path through the
+        # volume, so its vertices take straight-line distances.
+        bm = bmesh.new()
+        tube(bm, 0.2, 0.0, 2.0, 33)
+        rows = [[bm.verts.new((0.4, -0.2 + 0.1 * i, 1.4 + 0.1 * j)) for i in range(5)] for j in range(5)]
+        for j in range(4):
+            for i in range(4):
+                bm.faces.new((rows[j][i], rows[j][i + 1], rows[j + 1][i + 1], rows[j + 1][i]))
+        mesh = bpy.data.meshes.new("Caped")
+        bm.to_mesh(mesh)
+        bm.free()
+        body = bpy.data.objects.new("Caped", mesh)
+        bpy.context.collection.objects.link(body)
         arm = armature("Rig", TWO_BONES)
         result = skin.bind(body, arm)
-        self.assertEqual(result["unreached_vertices"], 9 * 24)
+        self.assertEqual(result["unreached_vertices"], 25)
         report = skin.check_weights(body, arm)
         self.assertEqual(report["zero_weight_verts"], 0)
         self.assertEqual(report["unnormalized_verts"], 0)
         w = weights(body, ["lower", "upper"])
+        self.assertGreater(float(w[-25:, 1].min()), 0.5)  # The cape hangs by the upper bone.
+
+    def test_a_sleeve_around_the_body_is_inside(self) -> None:
+        # An open sleeve around the tube, not touching it: the winding count puts the gap between
+        # them inside, so the sleeve is reached through the volume.
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 33, True), (0.35, 1.4, 1.8, 9, False)])
+        arm = armature("Rig", TWO_BONES)
+        result = skin.bind(body, arm)
+        self.assertEqual(result["unreached_vertices"], 0)
+        self.assertGreater(result["sealed_share"], 0.0)
+        w = weights(body, ["lower", "upper"])
         self.assertGreater(float(w[-9 * 24:, 1].min()), 0.5)  # The sleeve sits on the upper bone.
+
+    def test_open_meshes_keep_their_inside(self) -> None:
+        # The outside floods in through the open ends; the winding count closes them again, so the
+        # open tube binds as the capped one does (the caps add no vertices).
+        capped = mesh_object("Capped", [(0.2, 0.0, 2.0, 33, True)])
+        opened = mesh_object("Open", [(0.2, 0.0, 2.0, 33, False)])
+        closed = skin.bind(capped, armature("RigA", TWO_BONES))
+        result = skin.bind(opened, armature("RigB", TWO_BONES))
+        self.assertEqual(closed["sealed_share"], 0.0)
+        self.assertEqual(result["outside_bones"], [])
+        self.assertGreater(result["sealed_share"], 0.5)
+        self.assertEqual(result["unreached_vertices"], 0)
+        np.testing.assert_allclose(weights(opened, ["lower", "upper"]), weights(capped, ["lower", "upper"]), atol=0.05)
+
+    def test_sealing_does_not_join_separate_parts(self) -> None:
+        # Two open tubes side by side (legs): the gap between them stays outside, so neither bone
+        # reaches the other tube through the volume.
+        bm = bmesh.new()
+        for x in (-0.25, 0.25):
+            bmesh.ops.translate(bm, verts=tube(bm, 0.15, 0.0, 1.0, 17, caps=False), vec=(x, 0.0, 0.0))
+        mesh = bpy.data.meshes.new("Legs")
+        bm.to_mesh(mesh)
+        bm.free()
+        legs = bpy.data.objects.new("Legs", mesh)
+        bpy.context.collection.objects.link(legs)
+        arm = armature("Rig", [("leg_r", None, (-0.25, 0.0, 1.0), (-0.25, 0.0, 0.0)),
+                               ("leg_l", None, (0.25, 0.0, 1.0), (0.25, 0.0, 0.0))])
+        result = skin.bind(legs, arm)
+        self.assertEqual(result["outside_bones"], [])
+        w = weights(legs, ["leg_r", "leg_l"])
+        x = np.array([(legs.matrix_world @ v.co).x for v in mesh.vertices])
+        np.testing.assert_allclose(w[x < 0.0, 0], 1.0, atol=1e-4)
+        np.testing.assert_allclose(w[x > 0.0, 1], 1.0, atol=1e-4)
+
+    def test_an_open_channel_leaves_its_hollow_outside(self) -> None:
+        # A gutter (a hood, an open boot) beside the body: open at the top and the ends. Across it
+        # both ends see its walls, but from above nothing closes it, so its hollow is not volume:
+        # three of the six winding counts say inside, one short of sealing it.
+        bm = bmesh.new()
+        tube(bm, 0.2, 0.0, 2.0, 33)
+        profile = [(0.8, 0.4), (0.8, 0.2), (0.8, 0.0), (1.0, 0.0), (1.2, 0.0), (1.2, 0.2), (1.2, 0.4)]  # (x, z)
+        ys = [-0.5 + 0.125 * j for j in range(9)]
+        grid_verts = [[bm.verts.new((x, y, z)) for x, z in profile] for y in ys]
+        for j in range(len(ys) - 1):
+            for k in range(len(profile) - 1):  # faces outwards, away from the hollow
+                bm.faces.new((grid_verts[j][k], grid_verts[j + 1][k], grid_verts[j + 1][k + 1], grid_verts[j][k + 1]))
+        mesh = bpy.data.meshes.new("Gutter")
+        bm.to_mesh(mesh)
+        bm.free()
+        body = bpy.data.objects.new("Gutter", mesh)
+        bpy.context.collection.objects.link(body)
+        arm = armature("Rig", [*TWO_BONES, ("prop", None, (1.0, -0.4, 0.15), (1.0, 0.4, 0.15))])
+        self.assertEqual(skin.bind(body, arm)["outside_bones"], ["prop"])
 
     def test_humanoid_on_the_ue_rig(self) -> None:
         body = humanoid()

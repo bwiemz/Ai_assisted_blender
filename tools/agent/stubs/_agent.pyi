@@ -93,7 +93,7 @@ def voxel_bind(
     max_influences: int = 4,
     smooth_iterations: int = 3,
     skip_outside: bool = False,
-) -> tuple[bytes, int, list[int]]: ...
+) -> tuple[bytes, int, list[int], float]: ...
 def bake_mesh_maps(
     low: Mesh,
     uv_map: str,
