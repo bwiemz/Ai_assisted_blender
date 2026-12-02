@@ -19,6 +19,7 @@
 #include "BLI_array.hh"
 #include "BLI_disjoint_set.hh"
 #include "BLI_kdopbvh.hh"
+#include "BLI_map.hh"
 #include "BLI_math_geom_c.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_set.hh"
@@ -304,14 +305,54 @@ static bool uv_overlap_cb(void *userdata, const int index_a, const int index_b, 
   return isect_tri_tri_v2(a[0], a[1], a[2], b[0], b[1], b[2]);
 }
 
+/**
+ * UV island of every face, numbered 0, 1, ... in order of each island's first face: faces are
+ * joined across edges whose two UV pairs coincide (within 1e-5), whatever the winding.
+ */
+static Array<int> uv_island_ids(const Mesh &mesh, const Span<float2> uvs)
+{
+  const OffsetIndices<int> faces = mesh.faces();
+  const Span<int> corner_verts = mesh.corner_verts();
+  const Span<int> corner_edges = mesh.corner_edges();
+  const Span<int> corner_to_face = mesh.corner_to_face_map();
+  constexpr float uv_eps = 1e-5f;
+  Array<int> edge_offsets, edge_indices;
+  const GroupedSpan<int> edge_to_corner = bke::mesh::build_edge_to_corner_map(
+      corner_edges, mesh.edges_num, edge_offsets, edge_indices);
+  auto next = [&](const int corner) {
+    const IndexRange face = faces[corner_to_face[corner]];
+    return corner + 1 < face.one_after_last() ? corner + 1 : int(face.first());
+  };
+  DisjointSet<int> islands(faces.size());
+  for (const int edge : IndexRange(mesh.edges_num)) {
+    const Span<int> corners = edge_to_corner[edge];
+    for (int i = 1; i < corners.size(); i++) {
+      const int c1 = corners[0], c2 = corners[i];
+      const int n1 = next(c1), n2 = next(c2);
+      /* Match corners by vertex, whatever the winding. */
+      const bool same_dir = corner_verts[c1] == corner_verts[c2];
+      const float2 &a0 = uvs[c1], &a1 = uvs[n1];
+      const float2 &b0 = same_dir ? uvs[c2] : uvs[n2];
+      const float2 &b1 = same_dir ? uvs[n2] : uvs[c2];
+      if (math::distance(a0, b0) < uv_eps && math::distance(a1, b1) < uv_eps) {
+        islands.join(corner_to_face[c1], corner_to_face[c2]);
+      }
+    }
+  }
+  Array<int> ids(faces.size());
+  Map<int, int> numbers;
+  for (const int face : faces.index_range()) {
+    ids[face] = numbers.lookup_or_add(islands.find_root(face), numbers.size());
+  }
+  return ids;
+}
+
 static UVReport uv_report(const Mesh &mesh, const Span<float2> uvs, const int texture_size)
 {
   UVReport r;
   const Span<float3> positions = mesh.vert_positions();
   const OffsetIndices<int> faces = mesh.faces();
   const Span<int> corner_verts = mesh.corner_verts();
-  const Span<int> corner_edges = mesh.corner_edges();
-  const Span<int> corner_to_face = mesh.corner_to_face_map();
 
   /* Per-face areas. */
   Array<float> uv_area(faces.size()), area_3d(faces.size());
@@ -341,34 +382,9 @@ static UVReport uv_report(const Mesh &mesh, const Span<float2> uvs, const int te
     area_total += area_3d[face];
   }
 
-  /* Islands: faces joined across manifold edges whose two UV pairs coincide. */
-  constexpr float uv_eps = 1e-5f;
-  Array<int> edge_offsets, edge_indices;
-  const GroupedSpan<int> edge_to_corner = bke::mesh::build_edge_to_corner_map(
-      corner_edges, mesh.edges_num, edge_offsets, edge_indices);
-  auto next = [&](const int corner) {
-    const IndexRange face = faces[corner_to_face[corner]];
-    return corner + 1 < face.one_after_last() ? corner + 1 : int(face.first());
-  };
-  DisjointSet<int> islands(faces.size());
-  for (const int edge : IndexRange(mesh.edges_num)) {
-    const Span<int> corners = edge_to_corner[edge];
-    for (int i = 1; i < corners.size(); i++) {
-      const int c1 = corners[0], c2 = corners[i];
-      const int n1 = next(c1), n2 = next(c2);
-      /* Match corners by vertex, whatever the winding. */
-      const bool same_dir = corner_verts[c1] == corner_verts[c2];
-      const float2 &a0 = uvs[c1], &a1 = uvs[n1];
-      const float2 &b0 = same_dir ? uvs[c2] : uvs[n2];
-      const float2 &b1 = same_dir ? uvs[n2] : uvs[c2];
-      if (math::distance(a0, b0) < uv_eps && math::distance(a1, b1) < uv_eps) {
-        islands.join(corner_to_face[c1], corner_to_face[c2]);
-      }
-    }
-  }
-  for (const int face : faces.index_range()) {
-    r.islands += islands.find_root(face) == face;
-  }
+  const Array<int> island_ids = uv_island_ids(mesh, uvs);
+  r.islands = island_ids.is_empty() ? 0 :
+                                      *std::max_element(island_ids.begin(), island_ids.end()) + 1;
 
   /* Overlaps: UV triangles shrunk slightly towards their centroid, so shared edges never count. */
   const Span<int3> tris = mesh.corner_tris();
@@ -590,6 +606,47 @@ static PyObject *py_mesh_health(PyObject * /*self*/, PyObject *args, PyObject *k
   return result;
 }
 
+PyDoc_STRVAR(
+    /* Wrap. */
+    py_uv_islands_doc,
+    ".. function:: uv_islands(mesh, uv_map)\n"
+    "\n"
+    "   The UV island of every face, as in ``mesh_health``: faces joined across edges whose UVs\n"
+    "   coincide, numbered 0, 1, ... in order of each island's first face.\n"
+    "\n"
+    "   :arg mesh: The mesh.\n"
+    "   :type mesh: :class:`bpy.types.Mesh`\n"
+    "   :arg uv_map: The UV map's name.\n"
+    "   :type uv_map: str\n"
+    "   :return: One int32 per face.\n"
+    "   :rtype: bytes\n");
+static PyObject *py_uv_islands(PyObject * /*self*/, PyObject *args, PyObject *kw)
+{
+  PyObject *py_mesh = nullptr;
+  const char *uv_map = nullptr;
+  static const char *kwlist[] = {"mesh", "uv_map", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(
+          args, kw, "Os:uv_islands", const_cast<char **>(kwlist), &py_mesh, &uv_map))
+  {
+    return nullptr;
+  }
+  const Mesh *mesh = mesh_from_py(py_mesh, "mesh");
+  if (mesh == nullptr) {
+    return nullptr;
+  }
+  const VArray<float2> uv_varray = *mesh->attributes().lookup<float2>(uv_map,
+                                                                      bke::AttrDomain::Corner);
+  if (!uv_varray) {
+    return value_error("mesh '%s' has no UV map named '%s'", mesh->id.name + 2, uv_map);
+  }
+  const VArraySpan<float2> uvs(uv_varray);
+  Array<int> ids;
+  Py_BEGIN_ALLOW_THREADS;
+  ids = uv_island_ids(*mesh, uvs);
+  Py_END_ALLOW_THREADS;
+  return bytes_from(ids.as_span());
+}
+
 #ifdef __GNUC__
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wcast-function-type"
@@ -597,6 +654,7 @@ static PyObject *py_mesh_health(PyObject * /*self*/, PyObject *args, PyObject *k
 
 PyMethodDef mesh_health_methods[] = {
     {"mesh_health", (PyCFunction)py_mesh_health, METH_VARARGS | METH_KEYWORDS, py_mesh_health_doc},
+    {"uv_islands", (PyCFunction)py_uv_islands, METH_VARARGS | METH_KEYWORDS, py_uv_islands_doc},
     {nullptr, nullptr, 0, nullptr},
 };
 

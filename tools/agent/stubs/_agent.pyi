@@ -27,6 +27,7 @@ def mesh_health(
     self_intersections: bool = True,
     max_pairs: int = 1000,
 ) -> dict[str, Any]: ...
+def uv_islands(mesh: Mesh, uv_map: str) -> bytes: ...
 def raster_view(
     mesh: Mesh,
     matrix: _Matrix,

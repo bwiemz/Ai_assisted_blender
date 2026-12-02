@@ -1,0 +1,447 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""UV islands, texel density, straightening, packing and distortion (``agent.uv``)."""
+
+import math
+import unittest
+from collections.abc import Callable, Sequence
+from typing import override
+
+import _agent
+import bpy
+import numpy as np
+import numpy.typing as npt
+from agent import uv
+
+Floats = npt.NDArray[np.float64]
+Vec2 = tuple[float, float]
+Vec3 = tuple[float, float, float]
+
+
+def mesh_object(name: str, verts: Sequence[Vec3], faces: Sequence[Sequence[int]],
+                uvs: Sequence[Sequence[Vec2]]) -> bpy.types.Object:
+    """An object whose face ``f`` has the corner UVs ``uvs[f]`` (in its vertex order)."""
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(list(verts), [], [list(face) for face in faces])
+    layer = mesh.uv_layers.new(name="UVMap")
+    assert layer is not None
+    layer.uv.foreach_set("vector", np.array([c for face in uvs for c in face], dtype=np.float32).ravel())
+    obj = bpy.data.objects.new(name, mesh)
+    scene = bpy.context.scene
+    assert scene is not None
+    scene.collection.objects.link(obj)
+    return obj
+
+
+def grid(xs: Sequence[float], ys: Sequence[float], uv_at: Callable[[int, int], Vec2],
+         z_at: Callable[[int, int], float] = lambda _i, _j: 0.0) -> tuple[list[Vec3], list[list[int]], list[list[Vec2]]]:
+    """A quad grid through (xs[i], ys[j], z_at(i, j)), counter-clockwise from +Z, with UVs uv_at(i, j)."""
+    nx = len(xs)
+    verts = [(xs[i], ys[j], z_at(i, j)) for j in range(len(ys)) for i in range(nx)]
+    faces: list[list[int]] = []
+    uvs: list[list[Vec2]] = []
+    for j in range(len(ys) - 1):
+        for i in range(nx - 1):
+            cells = ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))
+            faces.append([b * nx + a for a, b in cells])
+            uvs.append([uv_at(a, b) for a, b in cells])
+    return verts, faces, uvs
+
+
+def merge(*parts: tuple[list[Vec3], list[list[int]], list[list[Vec2]]]) -> tuple[list[Vec3], list[list[int]], list[list[Vec2]]]:
+    verts: list[Vec3] = []
+    faces: list[list[int]] = []
+    uvs: list[list[Vec2]] = []
+    for part_verts, part_faces, part_uvs in parts:
+        faces += [[v + len(verts) for v in face] for face in part_faces]
+        verts += part_verts
+        uvs += part_uvs
+    return verts, faces, uvs
+
+
+def read_uvs(obj: bpy.types.Object) -> Floats:
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    values = np.zeros(len(mesh.loops) * 2, dtype=np.float32)
+    mesh.uv_layers["UVMap"].uv.foreach_get("vector", values)
+    return values.reshape(-1, 2).astype(np.float64)
+
+
+def write_uvs(obj: bpy.types.Object, values: Floats) -> None:
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    mesh.uv_layers["UVMap"].uv.foreach_set("vector", values.astype(np.float32).ravel())
+
+
+def signed_area(points: Floats) -> float:
+    x, y = points[:, 0], points[:, 1]
+    return float(0.5 * np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+
+
+class UVTestCase(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def update(self) -> None:
+        layer = bpy.context.view_layer
+        assert layer is not None
+        layer.update()
+
+
+class IslandsTest(UVTestCase):
+    def two_islands(self) -> bpy.types.Object:
+        """Island 0: 2 x 2 m at 0.25 UV/m; island 1: 1 x 1 m at 0.5 UV/m."""
+        big = grid((0.0, 1.0, 2.0), (0.0, 1.0, 2.0), lambda i, j: (0.25 * i, 0.25 * j))
+        small = grid((5.0, 6.0), (0.0, 1.0), lambda i, j: (0.6 + 0.5 * i, 0.5 * j))
+        return mesh_object("Two", *merge(big, small))
+
+    def test_islands_and_density(self) -> None:
+        obj = self.two_islands()
+        obj.scale = (2.0, 2.0, 2.0)  # world space: 4 x 4 m and 2 x 2 m
+        self.update()
+        found = uv.islands(obj)
+        self.assertEqual([island.index for island in found], [0, 1])
+        self.assertEqual(found[0].faces.tolist(), [0, 1, 2, 3])
+        self.assertEqual(found[1].faces.tolist(), [4])
+        self.assertAlmostEqual(found[0].uv_area, 0.25, places=6)
+        self.assertAlmostEqual(found[0].area_3d, 16.0, places=5)
+        np.testing.assert_allclose(found[1].bbox, (0.6, 0.0, 1.1, 0.5), atol=1e-6)
+        density = uv.texel_density(obj, 1024)
+        np.testing.assert_allclose([d for _i, d in density["islands"]], [128.0, 256.0], rtol=1e-5)
+        self.assertAlmostEqual(density["mean"], (128.0 * 16 + 256.0 * 4) / 20, places=3)
+        self.assertAlmostEqual(density["stdev"], math.sqrt((16 * 25.6**2 + 4 * 102.4**2) / 20), places=3)
+        self.assertEqual((density["min"], density["max"]), (density["islands"][0][1], density["islands"][1][1]))
+
+    def test_set_texel_density(self) -> None:
+        obj = self.two_islands()
+        result = uv.set_texel_density(obj, 512.0, 2048)
+        self.assertEqual(result, {"scaled": [0, 1], "skipped": []})
+        found = uv.islands(obj)
+        np.testing.assert_allclose([d for _i, d in uv.texel_density(obj, 2048)["islands"]], [512.0, 512.0], rtol=1e-5)
+        np.testing.assert_allclose(found[1].bbox, (0.85 - 0.125, 0.25 - 0.125, 0.85 + 0.125, 0.25 + 0.125),
+                                   atol=1e-6)  # about its centre
+        # Only the islands asked for.
+        _ = uv.set_texel_density(obj, 256.0, 2048, islands=[1])
+        np.testing.assert_allclose([d for _i, d in uv.texel_density(obj, 2048)["islands"]], [512.0, 256.0], rtol=1e-5)
+
+    def test_smart_projected_cube(self) -> None:
+        bpy.ops.mesh.primitive_cube_add()
+        obj = bpy.context.active_object
+        assert obj is not None
+        obj.scale = (1.0, 2.0, 0.5)
+        self.update()
+        _ = bpy.ops.object.mode_set(mode="EDIT")
+        with self.assertRaisesRegex(ValueError, "Edit Mode"):
+            _ = uv.islands(obj)
+        _ = bpy.ops.mesh.select_all(action="SELECT")
+        _ = bpy.ops.uv.smart_project()
+        _ = bpy.ops.object.mode_set(mode="OBJECT")
+        _ = uv.set_texel_density(obj, 512.0, 2048)
+        values = [d for _i, d in uv.texel_density(obj, 2048)["islands"]]
+        self.assertGreater(len(values), 1)
+        np.testing.assert_allclose(values, 512.0, rtol=0.01)
+
+    def test_native_islands(self) -> None:
+        # Faces 0 and 2 share an edge with matching UVs; face 1 is cut from both; face 3 is apart.
+        verts = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0), (3.0, 0.0, 0.0),
+                 (0.0, 1.0, 0.0), (1.0, 1.0, 0.0), (2.0, 1.0, 0.0), (3.0, 1.0, 0.0),
+                 (5.0, 0.0, 0.0), (6.0, 0.0, 0.0), (6.0, 1.0, 0.0)]
+        faces = [(0, 1, 5, 4), (2, 3, 7, 6), (1, 2, 6, 5), (8, 9, 10)]
+        uvs = [[(0.0, 0.0), (0.1, 0.0), (0.1, 0.1), (0.0, 0.1)],
+               [(0.5, 0.5), (0.6, 0.5), (0.6, 0.6), (0.5, 0.6)],
+               [(0.1, 0.0), (0.2, 0.0), (0.2, 0.1), (0.1, 0.1)],
+               [(0.8, 0.8), (0.9, 0.8), (0.9, 0.9)]]
+        obj = mesh_object("Four", verts, faces, uvs)
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        ids = np.frombuffer(_agent.uv_islands(mesh, "UVMap"), dtype=np.int32)
+        self.assertEqual(ids.tolist(), [0, 1, 0, 2])  # numbered by first face
+        self.assertEqual(uv.overlaps(obj)["islands"], 3)
+        with self.assertRaises(ValueError):
+            _ = _agent.uv_islands(mesh, "Missing")
+
+    def test_bad_input(self) -> None:
+        obj = self.two_islands()
+        empty = bpy.data.objects.new("Empty", None)
+        with self.assertRaises(TypeError):
+            _ = uv.islands(empty)
+        with self.assertRaises(ValueError):
+            _ = uv.islands(obj, "Missing")
+        bad: list[Callable[[], object]] = [
+            lambda: uv.texel_density(obj, 0),
+            lambda: uv.texel_density(obj, True),
+            lambda: uv.set_texel_density(obj, 0.0, 1024),
+            lambda: uv.set_texel_density(obj, math.nan, 1024),
+            lambda: uv.set_texel_density(obj, 512.0, 1024, islands=[2]),
+            lambda: uv.set_texel_density(obj, 512.0, 1024, islands=[True]),
+            lambda: uv.straighten(obj, islands=[-1]),
+            lambda: uv.distortion(obj, worst=-1),
+            lambda: uv.pack([obj], margin_px=-1),
+        ]
+        before = read_uvs(obj)
+        for call in bad:
+            with self.assertRaises(ValueError):
+                _ = call()
+        with self.assertRaises(TypeError):
+            _ = uv.set_texel_density(obj, 512.0, 1024, islands="0")  # pyright: ignore[reportArgumentType]
+        np.testing.assert_array_equal(read_uvs(obj), before)
+        no_uvs = bpy.data.meshes.new("NoUVs")
+        holder = bpy.data.objects.new("NoUVs", no_uvs)
+        with self.assertRaisesRegex(ValueError, "no UV map"):
+            _ = uv.islands(holder)
+
+
+# Column x positions and row y positions of the strip; it folds up after column 2.
+XS = (0.0, 0.5, 1.5, 2.0, 3.0)
+YS = (0.0, 1.0, 1.5)
+
+
+def fold(i: int, _j: int) -> float:
+    return 0.0 if i <= 2 else (XS[i] - XS[2]) * math.tan(math.radians(40.0))
+
+
+class StraightenTest(UVTestCase):
+    def strip(self, layout: Callable[[float, float], Vec2], extra: bool = False) -> bpy.types.Object:
+        """The folded strip with UVs ``layout(x, y)`` plus jitter, and optionally a triangle and a
+        three-quad pole as islands 1 and 2."""
+        rng = np.random.default_rng(5)
+        jitter = rng.normal(0.0, 0.004, (len(XS), len(YS), 2))
+
+        def uv_at(i: int, j: int) -> Vec2:
+            u, v = layout(XS[i] * 0.1, YS[j] * 0.1)
+            return u + float(jitter[i, j, 0]), v + float(jitter[i, j, 1])
+
+        parts = [grid(XS, YS, uv_at, fold)]
+        if extra:
+            triangle = ([(10.0, 0.0, 0.0), (11.0, 0.0, 0.0), (10.0, 1.0, 0.0)], [[0, 1, 2]],
+                        [[(0.8, 0.8), (0.9, 0.8), (0.8, 0.9)]])
+            ring = [(20.0 + math.cos(k * math.pi / 3), math.sin(k * math.pi / 3), 0.0) for k in range(6)]
+            pole_verts = [(20.0, 0.0, 0.0), *ring]
+            pole_faces = [[0, 1, 2, 3], [0, 3, 4, 5], [0, 5, 6, 1]]
+            pole_uvs = [[(0.7 + 0.02 * pole_verts[v][0] - 0.4, 0.7 + 0.02 * pole_verts[v][1]) for v in f] for f in pole_faces]
+            parts += [triangle, (pole_verts, pole_faces, pole_uvs)]
+        return mesh_object("Strip", *merge(*parts))
+
+    def columns_and_rows(self, obj: bpy.types.Object) -> tuple[Floats, Floats]:
+        """Each strip vertex's straightened UV, as [column][row] -> (u, v)."""
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        values = read_uvs(obj)
+        result = np.zeros((len(XS), len(YS), 2))
+        for corner, loop in enumerate(mesh.loops):
+            if loop.vertex_index < len(XS) * len(YS):
+                result[loop.vertex_index % len(XS), loop.vertex_index // len(XS)] = values[corner]
+        return result[..., 0], result[..., 1]
+
+    def expected_steps(self) -> tuple[Floats, Floats]:
+        widths = np.array([math.dist((XS[i], fold(i, 0)), (XS[i + 1], fold(i + 1, 0))) for i in range(len(XS) - 1)])
+        return widths, np.diff(YS)
+
+    def test_straightens_a_folded_strip(self) -> None:
+        obj = self.strip(lambda x, y: (0.2 + x, 0.3 + y), extra=True)
+        before = uv.islands(obj)[0]
+        result = uv.straighten(obj)
+        self.assertEqual(result["straightened"], [0])
+        self.assertEqual([index for index, _why in result["skipped"]], [1, 2])
+        self.assertIn("quads", result["skipped"][0][1])
+        self.assertIn("pole", result["skipped"][1][1])
+        u, v = self.columns_and_rows(obj)
+        np.testing.assert_allclose(u - u[:, :1], 0.0, atol=1e-6)  # columns share u
+        np.testing.assert_allclose(v - v[:1, :], 0.0, atol=1e-6)  # rows share v
+        widths, heights = self.expected_steps()
+        scale = np.diff(u[:, 0])[0] / widths[0]
+        np.testing.assert_allclose(np.diff(u[:, 0]), widths * scale, rtol=1e-5)  # world lengths
+        np.testing.assert_allclose(np.diff(v[0, :]), heights * scale, rtol=1e-5)
+        after = uv.islands(obj)[0]
+        self.assertAlmostEqual(after.uv_area, before.uv_area, places=6)  # density kept
+        np.testing.assert_allclose(np.add(after.bbox[:2], after.bbox[2:]), np.add(before.bbox[:2], before.bbox[2:]),
+                                   atol=1e-6)  # centred where it was
+
+    def test_keeps_the_layout_s_orientation(self) -> None:
+        layouts: dict[str, tuple[Callable[[float, float], Vec2], tuple[int, int]]] = {
+            # (the UV axis that changes from column to column, the one that changes from row to
+            # row): 1 is u, 2 is v, negative where it decreases.
+            "turned": (lambda x, y: (0.5 - y, 0.1 + x), (2, -1)),
+            "mirrored": (lambda x, y: (0.2 + x, 0.6 - y), (1, -2)),
+        }
+        for name, (layout, (column_axis, row_axis)) in layouts.items():
+            with self.subTest(name):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                obj = self.strip(layout)
+                sign_before = math.copysign(1.0, signed_area(read_uvs(obj)[:4]))
+                self.assertEqual(uv.straighten(obj)["straightened"], [0])
+                u, v = self.columns_and_rows(obj)
+                along_columns = (u, v)[abs(column_axis) - 1]  # changes from column to column
+                along_rows = (u, v)[abs(row_axis) - 1]
+                np.testing.assert_allclose(along_columns - along_columns[:, :1], 0.0, atol=1e-6)
+                np.testing.assert_allclose(along_rows - along_rows[:1, :], 0.0, atol=1e-6)
+                self.assertTrue(np.all(np.sign(np.diff(along_columns[:, 0])) == math.copysign(1, column_axis)))
+                self.assertTrue(np.all(np.sign(np.diff(along_rows[0, :])) == math.copysign(1, row_axis)))
+                self.assertEqual(math.copysign(1.0, signed_area(read_uvs(obj)[:4])), sign_before)
+
+    def test_islands_cut_by_a_seam_straighten_apart(self) -> None:
+        # One folded strip in 3D, cut in UV between columns 2 and 3: two islands, both straightened.
+        rng = np.random.default_rng(9)
+        jitter = rng.normal(0.0, 0.004, (len(XS), len(YS), 2))
+        verts, faces, uvs = grid(XS, YS, lambda i, j: (0.2 + 0.1 * XS[i] + float(jitter[i, j, 0]),
+                                                       0.3 + 0.1 * YS[j] + float(jitter[i, j, 1])), fold)
+        columns = len(XS) - 1
+        uvs = [[(u + 0.1, v) for u, v in face] if f % columns >= 2 else face for f, face in enumerate(uvs)]
+        obj = mesh_object("Seam", verts, faces, uvs)
+        self.assertEqual(len(uv.islands(obj)), 2)
+        self.assertEqual(uv.straighten(obj)["straightened"], [0, 1])
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        values = read_uvs(obj)
+        by_column: dict[tuple[int, int], list[float]] = {}  # (island side, column) -> u
+        for corner, loop in enumerate(mesh.loops):
+            i = loop.vertex_index % len(XS)
+            side = int(corner // 4 % columns >= 2)
+            by_column.setdefault((side, i), []).append(float(values[corner, 0]))
+        for column, us in by_column.items():
+            self.assertLess(max(us) - min(us), 1e-6, column)
+
+    def test_slit_islands_are_skipped(self) -> None:
+        # 3 x 3 quads; the edge between faces 0 and 1 is cut at its boundary end, so vertex (1, 0)
+        # has two UVs, while the faces stay joined through the row above.
+        verts, faces, uvs = grid((0.0, 1.0, 2.0, 3.0), (0.0, 1.0, 2.0, 3.0), lambda i, j: (0.1 * i, 0.1 * j))
+        uvs[0][1] = (uvs[0][1][0] - 0.03, uvs[0][1][1])
+        obj = mesh_object("Slit", verts, faces, uvs)
+        self.assertEqual(len(uv.islands(obj)), 1)
+        result = uv.straighten(obj)
+        self.assertEqual(result["straightened"], [])
+        self.assertIn("slit", result["skipped"][0][1])
+
+
+class PackTest(UVTestCase):
+    def scattered(self) -> tuple[list[bpy.types.Object], Floats]:
+        """20 rectangles (12 on one mesh, 8 on another) of random size, turned and overlapping in
+        UV, plus a linked duplicate of the first; and their world sizes."""
+        rng = np.random.default_rng(7)
+        sizes = rng.uniform(0.2, 1.5, (20, 2))
+        objects: list[bpy.types.Object] = []
+        for name, chosen in (("A", range(12)), ("B", range(12, 20))):
+            verts: list[Vec3] = []
+            faces: list[list[int]] = []
+            uvs: list[list[Vec2]] = []
+            for k in chosen:
+                w, h = sizes[k]
+                base = len(verts)
+                verts += [(3.0 * k, 0.0, 0.0), (3.0 * k + w, 0.0, 0.0), (3.0 * k + w, h, 0.0), (3.0 * k, h, 0.0)]
+                faces.append([base, base + 1, base + 2, base + 3])
+                angle = rng.uniform(0.0, math.tau)
+                c, s = math.cos(angle), math.sin(angle)
+                offset = rng.uniform(0.2, 0.6, 2)
+                corners = np.array([(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]) * 0.2
+                uvs.append([(float(x * c - y * s + offset[0]), float(x * s + y * c + offset[1])) for x, y in corners])
+            objects.append(mesh_object(name, verts, faces, uvs))
+        duplicate = bpy.data.objects.new("A.dup", objects[0].data)
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.collection.objects.link(duplicate)
+        return [*objects, duplicate], sizes
+
+    def boxes(self, objects: Sequence[bpy.types.Object]) -> Floats:
+        """Each face's UV bounding box (u0, v0, u1, v1): one face per island here."""
+        result: list[Floats] = []
+        for obj in objects:
+            values = read_uvs(obj).reshape(-1, 4, 2)
+            result.extend(np.concatenate((face.min(axis=0), face.max(axis=0))) for face in values)
+        return np.array(result)
+
+    def assert_separated(self, boxes: Floats, gap: float) -> None:
+        for a in range(len(boxes)):
+            for b in range(a + 1, len(boxes)):
+                apart = max(boxes[b, 0] - boxes[a, 2], boxes[a, 0] - boxes[b, 2],
+                            boxes[b, 1] - boxes[a, 3], boxes[a, 1] - boxes[b, 3])
+                self.assertGreaterEqual(apart, gap * (1.0 - 1e-4), f"islands {a} and {b}")
+
+    def test_packs_without_overlap(self) -> None:
+        objects, _sizes = self.scattered()
+        before = np.array([abs(signed_area(face)) for obj in objects[:2] for face in read_uvs(obj).reshape(-1, 4, 2)])
+        result = uv.pack(objects, texture_size=1024, margin_px=4)
+        self.assertEqual(result["islands"], 20)  # the duplicate's mesh is packed once
+        self.assertGreater(result["utilization"], 0.78)  # 0.81 tallest first; 0.76 in input order
+        boxes = self.boxes(objects[:2])
+        self.assertGreaterEqual(float(boxes[:, :2].min()), 2 / 1024 * (1.0 - 1e-4))  # half a margin to the edge
+        self.assertLessEqual(float(boxes[:, 2:].max()), 1.0 - 2 / 1024 * (1.0 - 1e-4))
+        self.assert_separated(boxes, 4 / 1024)
+        after = np.array([abs(signed_area(face)) for obj in objects[:2] for face in read_uvs(obj).reshape(-1, 4, 2)])
+        np.testing.assert_allclose(after / before, result["scale"] ** 2, rtol=1e-4)  # relative sizes kept
+        self.assertAlmostEqual(result["utilization"], float(after.sum()), places=5)
+        for obj in objects[:2]:
+            self.assertEqual(uv.overlaps(obj)["overlapping_faces"], 0)
+        # Each rectangle lies flat: its long side along u.
+        np.testing.assert_array_less(boxes[:, 3] - boxes[:, 1], boxes[:, 2] - boxes[:, 0] + 1e-6)
+
+    def test_options(self) -> None:
+        objects, sizes = self.scattered()
+        first = read_uvs(objects[0])
+        _ = uv.pack(objects, rotate=False)
+        moved = read_uvs(objects[0])
+        # Not turned: each island's edges only scaled.
+        edges_before = (first.reshape(-1, 4, 2)[:, 1] - first.reshape(-1, 4, 2)[:, 0])
+        edges_after = (moved.reshape(-1, 4, 2)[:, 1] - moved.reshape(-1, 4, 2)[:, 0])
+        ratio = np.linalg.norm(edges_after, axis=1) / np.linalg.norm(edges_before, axis=1)
+        np.testing.assert_allclose(edges_after, edges_before * ratio[:, None], atol=1e-6)
+        # One density for all, whatever each had.
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        objects, sizes = self.scattered()
+        a = read_uvs(objects[0]).reshape(-1, 4, 2)
+        a[0] = (a[0] - a[0].mean(axis=0)) * 3.0 + a[0].mean(axis=0)  # island 0 three times as dense
+        write_uvs(objects[0], a.reshape(-1, 2))
+        _ = uv.pack(objects, keep_density=False, margin_px=0)
+        densities = [abs(signed_area(face)) / (w * h) for obj in objects[:2]
+                     for face, (w, h) in zip(read_uvs(obj).reshape(-1, 4, 2), sizes[:12] if obj.name == "A" else sizes[12:],
+                                             strict=True)]
+        np.testing.assert_allclose(densities, densities[0], rtol=1e-4)
+
+    def test_cannot_fit(self) -> None:
+        objects, _sizes = self.scattered()
+        before = read_uvs(objects[0])
+        with self.assertRaisesRegex(ValueError, "do not fit"):
+            _ = uv.pack(objects, texture_size=64, margin_px=16)
+        np.testing.assert_array_equal(read_uvs(objects[0]), before)  # nothing written
+        with self.assertRaises(ValueError):
+            _ = uv.pack([])
+
+
+class DistortionTest(UVTestCase):
+    def test_a_true_grid_has_none(self) -> None:
+        obj = mesh_object("Grid", *grid((0.0, 0.5, 1.0, 2.0), (0.0, 1.0, 1.25), lambda i, j: (0.0, 0.0)))
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        positions = np.array([mesh.vertices[loop.vertex_index].co[:2] for loop in mesh.loops])
+        write_uvs(obj, positions * 0.3 + 0.1)
+        report = uv.distortion(obj)
+        for key in ("area", "angle"):
+            self.assertAlmostEqual(report[key]["mean"], 0.0, places=5)
+            self.assertAlmostEqual(report[key]["max"], 0.0, places=4)
+        self.assertEqual(report["worst_faces"], [])
+
+    def test_stretch_and_shear(self) -> None:
+        square = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        verts = [(x + 2.0 * k, y, 0.0) for k in range(3) for x, y in square]
+        faces = [[4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3] for k in range(3)]
+        s = 0.25
+        uvs = [[(s * x, s * y) for x, y in square],
+               [(0.3 + s * (x + y), s * y) for x, y in square],  # sheared 45 degrees: same area
+               [(0.6 + 2.0 * s * x, s * y) for x, y in square]]  # twice as wide
+        report = uv.distortion(mesh_object("Three", verts, faces, uvs), worst=2)
+        # Mean ratio 4/3 s^2: faces at s^2 are 3/4 of it, the wide one 3/2.
+        expected = [abs(math.log2(0.75)), abs(math.log2(0.75)), abs(math.log2(1.5))]
+        self.assertAlmostEqual(report["area"]["mean"], sum(expected) / 3, places=5)
+        self.assertAlmostEqual(report["area"]["max"], expected[2], places=5)
+        self.assertAlmostEqual(report["angle"]["max"], 45.0, places=3)
+        self.assertAlmostEqual(report["angle"]["mean"], 15.0, places=3)
+        self.assertEqual([entry["face"] for entry in report["worst_faces"]], [1, 2])
+        self.assertAlmostEqual(report["worst_faces"][0]["angle"], 45.0, places=3)
+
+
+if __name__ == "__main__":
+    unittest.main()

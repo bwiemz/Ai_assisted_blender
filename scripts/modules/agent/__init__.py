@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from . import skin as skin
     from . import snapshot as snapshot
     from . import texture as texture
+    from . import uv as uv
 
 __all__ = (
     "core_version",
