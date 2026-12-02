@@ -8,6 +8,7 @@
 """Animation layers: ``agent.anim_layers`` stacks NLA tracks and keys poses through their blend."""
 
 import math
+import time
 import unittest
 from collections.abc import Sequence
 from typing import Any, override
@@ -332,6 +333,102 @@ class AnimLayersTest(unittest.TestCase):
                     assert_bone(self, got[bone], poses[bone], atol=1e-4)
         with self.assertRaisesRegex(ValueError, "already"):
             _ = anim_layers.extract(obj, "Take", name="Edit")
+
+    def test_failed_calls_change_nothing(self) -> None:
+        obj = rig()
+        animation = obj.animation_data
+        assert animation is not None and obj.pose is not None
+        base = animation.action
+        for call in (lambda: anim_layers.add_layer(obj, "X", index=5), lambda: anim_layers.add_layer(obj, "X", index=0),
+                     lambda: anim_layers.add_layer(obj, "Base")):
+            with self.assertRaises(ValueError):
+                _ = call()
+            self.assertEqual(len(animation.nla_tracks), 0)
+            self.assertIs(animation.action, base)
+
+        _ = anim_layers.add_layer(obj, "Fix")
+        strip = animation.nla_tracks["Fix"].strips[0]
+        for call in (lambda: anim_layers.set_layer(obj, "Fix", mode="OVERRIDE", weight=5.0),
+                     lambda: anim_layers.set_layer(obj, "Fix", mode="OVERRIDE", bones=["nope"]),
+                     lambda: anim_layers.set_layer(obj, "Fix", weight=0.5, mute="x"),  # pyright: ignore[reportArgumentType]
+                     lambda: anim_layers.set_layer(obj, "Fix", lock="false")):  # pyright: ignore[reportArgumentType]
+            with self.assertRaises((ValueError, TypeError)):
+                _ = call()
+            entry = anim_layers.layers(obj)[1]
+            self.assertEqual((entry["mode"], entry["weight"], entry["mute"], entry["lock"]), ("ADDITIVE", 1.0, False, False))
+            self.assertEqual(strip.blend_type, 'COMBINE')
+
+        action = bpy.data.actions[anim_layers.layers(obj)[1]["action"]]
+        with self.assertRaisesRegex(ValueError, "head"):  # spine is sound, head is not: nothing is keyed
+            _ = anim_layers.key(obj, "Fix", 3, {"spine": {"location": (0.1, 0.0, 0.0)}, "head": {"rotation": (1.0, 0.0, 0.0)}})
+        self.assertEqual(fcurves(action, obj), [])
+
+        other = rig("Other")  # Base squashes head to nothing, so no ADDITIVE layer can scale it back
+        animation = other.animation_data
+        assert animation is not None and other.pose is not None
+        base = animation.action
+        head = other.pose.bones["head"]
+        head.scale = (0.0, 0.0, 0.0)
+        _ = head.keyframe_insert("scale", frame=5)
+        take = bpy.data.actions.new("Take")
+        animation.action = take
+        head.scale = (1.0, 1.0, 1.0)
+        _ = head.keyframe_insert("scale", frame=5)
+        animation.action = base
+        with self.assertRaisesRegex(ValueError, "head.scale"):
+            _ = anim_layers.extract(other, take, name="Up")
+        self.assertEqual(len(animation.nla_tracks), 0)
+        self.assertIs(animation.action, base)
+
+    def test_unreachable_keys_raise(self) -> None:
+        obj = rig()
+        _ = anim_layers.add_layer(obj, "Low", weight=0.25)  # turns at most 90 degrees
+        below = quat(anim_layers.evaluate(obj, 10, upto="Base")["spine"]["rotation"])
+        with self.assertRaisesRegex(ValueError, "spine.*weight"):
+            _ = anim_layers.key(obj, "Low", 10, {"spine": {"rotation": wxyz(below @ Quaternion((0.0, 0.0, 1.0), math.radians(150)))}})
+        report = anim_layers.key(obj, "Low", 10, {"spine": {"rotation": wxyz(below @ Quaternion((0.0, 0.0, 1.0), math.radians(80)))}})
+        self.assertLess(report["error"], 1e-4)
+        for bad in (math.nan, math.inf):
+            with self.assertRaisesRegex(ValueError, "finite"):
+                _ = anim_layers.key(obj, "Low", 10, {"spine": {"location": (bad, 0.0, 0.0)}})
+        _ = anim_layers.set_layer(obj, "Low", weight=1e-3)
+        with self.assertRaisesRegex(ValueError, "spine.scale"):
+            _ = anim_layers.key(obj, "Low", 10, {"spine": {"scale": (1e3, 1.0, 1.0)}})
+
+    def test_sampling_is_bounded(self) -> None:
+        obj = rig()
+        layered(obj)
+        start = time.monotonic()
+        with self.assertRaisesRegex(ValueError, "step"):
+            _ = anim_layers.merge(obj, step=1e-6)
+        far = bpy.data.actions.new("Far")
+        animation = obj.animation_data
+        assert animation is not None
+        bag = anim_utils.action_ensure_channelbag_for_slot(far, far.slots.new(id_type='OBJECT', name=obj.name))
+        curve = bag.fcurves.new('pose.bones["root"].location', index=0)
+        _ = curve.keyframe_points.insert(1.0, 0.0)
+        _ = curve.keyframe_points.insert(3e7, 1.0)
+        with self.assertRaisesRegex(ValueError, "frames"):
+            _ = anim_layers.extract(obj, far, name="Far")
+        self.assertLess(time.monotonic() - start, 0.5)  # refused before building millions of frames
+
+    def test_evaluate_keeps_pose(self) -> None:
+        obj = rig()
+        pose = obj.pose
+        assert pose is not None
+        head, root = pose.bones["head"], pose.bones["root"]
+        head.scale = (1.5, 1.5, 1.5)  # nothing animates head scale: a manual pose the calls must leave
+        root.rotation_mode = 'AXIS_ANGLE'
+        root.rotation_axis_angle.foreach_set((0.5, 0.0, 0.0, 1.0))
+        _ = anim_layers.add_layer(obj, "Fix")
+        played = anim_layers.evaluate(obj, 5)
+        self.assertEqual(played["root"]["rotation"], (0.0, 0.0, 1.0, 0.0))  # axis-angle, as the NLA starts it
+        _ = anim_layers.key(obj, "Fix", 5, {"spine": {"location": (0.1, 0.0, 0.0)}})
+        _ = anim_layers.merge(obj, ["Fix"])
+        self.assertEqual(head.scale.to_tuple(), (1.5, 1.5, 1.5))
+        kept = [0.0] * 4
+        root.rotation_axis_angle.foreach_get(kept)
+        self.assertEqual(kept, [0.5, 0.0, 0.0, 1.0])
 
 
 if __name__ == "__main__":

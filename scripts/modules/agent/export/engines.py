@@ -253,7 +253,7 @@ def _actions(asset: _Asset, animations: object) -> list[tuple[bpy.types.Action, 
             slot = _bone_slot(action, asset.armature)
             if slot is not None:
                 out.append((action, slot))
-        _refuse_layers(out)
+        _refuse_layers(out, asset.armature)
         return out
     if animations is False:
         return []
@@ -275,14 +275,17 @@ def _actions(asset: _Asset, animations: object) -> list[tuple[bpy.types.Action, 
             raise ValueError(f"action {action.name!r} animates no bone of {asset.armature.name!r}")
         if all(action is not a for a, _ in chosen):
             chosen.append((action, slot))
-    _refuse_layers(chosen)
+    _refuse_layers(chosen, asset.armature)
     return chosen
 
 
-def _refuse_layers(actions: Sequence[tuple[bpy.types.Action, bpy.types.ActionSlot]]) -> None:
-    """An animation layer, or a Base under layers that play, is not the take that plays: merge first."""
+def _refuse_layers(actions: Sequence[tuple[bpy.types.Action, bpy.types.ActionSlot]],
+                   armature: bpy.types.Object | None) -> None:
+    """An animation layer, or a Base under tracks that play, is not the take that plays: merge first."""
+    if armature is None:
+        return
     for action, _ in actions:
-        reason = anim_layers.unmerged(action)
+        reason = anim_layers.unmerged(action, armature)
         if reason is not None:
             raise ValueError(reason)
 

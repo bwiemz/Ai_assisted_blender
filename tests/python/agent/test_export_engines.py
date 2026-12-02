@@ -309,6 +309,42 @@ class ExportEnginesTest(unittest.TestCase):
         self.assertEqual([a["file"] for a in manifest["animations"]], ["A_Walk.fbx"])
         self.assertEqual([a["frames"] for a in manifest["animations"]], [31])
 
+    def test_export_layer_guard_edges(self) -> None:
+        rig, body = rig_and_body()
+        walk = key_action(rig, "Walk", "spine", 31)
+        assert rig.animation_data is not None
+        rig.animation_data.action = walk
+        _ = anim_layers.add_layer(rig, "Sway")
+        _ = anim_layers.key(rig, "Sway", 10, {"spine": {"location": (0.0, 0.0, 0.2)}})
+        _ = anim_layers.set_layer(rig, "Sway", mute=True)  # on Rig, Walk plays alone
+        copy = bpy.data.actions["Rig|Sway"].copy()
+        assert isinstance(copy, bpy.types.Action)
+        copy.name, copy.use_fake_user = "SwayCopy", True
+        out = self.folder / "guard"
+        with self.assertRaisesRegex(ValueError, "'SwayCopy' is a copy of animation layer 'Sway'.*merge"):
+            _ = export.export_asset([body], target="UE5", out_dir=str(out), animations=["SwayCopy"])
+        # Another rig, listed first, plays a layer over the same Walk: Rig's own layers are what count.
+        twin = link(bpy.data.objects.new("A_Twin", rig.data))
+        bpy.context.view_layer.update()  # gives the new object its pose
+        animation = twin.animation_data_create()
+        assert animation is not None
+        animation.action = walk
+        _ = anim_layers.add_layer(twin, "Lift")
+        _ = anim_layers.key(twin, "Lift", 10, {"spine": {"location": (0.0, 0.0, 0.3)}})
+        manifest = export.export_asset([body], target="UE5", out_dir=str(out))
+        self.assertEqual([a["file"] for a in manifest["animations"]], ["A_Walk.fbx"])  # no layer, no copy of one
+        _ = anim_layers.set_layer(twin, "Lift", mute=True)
+        _ = anim_layers.set_layer(rig, "Sway", mute=False)
+        with self.assertRaisesRegex(ValueError, "'Walk'.*'Rig'.*Sway.*merge"):
+            _ = export.export_asset([body], target="UE5", out_dir=str(out), animations=["Walk"])
+        _ = anim_layers.set_layer(rig, "Sway", mute=True)
+        extra = key_action(rig, "Extra", "arm", 11)  # a track of the rig's own, playing over Walk
+        track = rig.animation_data.nla_tracks.new()
+        track.name = "Extra"
+        _ = track.strips.new("Extra", 1, extra)
+        with self.assertRaisesRegex(ValueError, "'Walk'.*Extra.*merge"):
+            _ = export.export_asset([body], target="UE5", out_dir=str(out), animations=["Walk"])
+
     def test_ue5_several_root_bones_get_a_root(self) -> None:
         """Blender's FBX importer turns an Unreal mannequin's ``root`` bone into the armature
         object, leaving the bones under it as several roots; a UE5 export names the armature node

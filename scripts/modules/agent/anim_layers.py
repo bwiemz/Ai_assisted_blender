@@ -301,12 +301,14 @@ def add_layer(obj: bpy.types.Object, name: str, *, mode: str = "ADDITIVE", weigh
     if foreign:
         raise ValueError(f"{obj.name!r} has NLA tracks agent.anim_layers does not manage: {', '.join(foreign)}; "
                          "remove them or bake them into a layer")
-    stack = _stack(obj) if found else [_push_base(obj)]
-    if any(layer.name == name for layer in stack):
+    stack = _stack(obj) if found else []
+    names = [layer.name for layer in stack] or [BASE]  # checked before the first layer moves Base in
+    if name in names:
         raise ValueError(f"{obj.name!r} already has a layer {name!r}")
-    position = len(stack) if index is None else index
-    if isinstance(position, bool) or not isinstance(position, int) or not 1 <= position <= len(stack):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
-        raise ValueError(f"index must be 1 to {len(stack)} (above Base), not {index!r}")
+    position = len(names) if index is None else index
+    if isinstance(position, bool) or not isinstance(position, int) or not 1 <= position <= len(names):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise ValueError(f"index must be 1 to {len(names)} (above Base), not {index!r}")
+    stack = stack or [_push_base(obj)]
     animation = obj.animation_data
     assert animation is not None
     track = animation.nla_tracks.new(prev=stack[position - 1].track)
@@ -339,21 +341,28 @@ def set_layer(obj: bpy.types.Object, name: str, *, mode: str | None = None, weig
     """
     obj = _pose.armature(obj, "obj")
     stack, layer = _find(obj, name)
-    if mode is not None:
-        layer.record["mode"] = _check_mode(mode)
-        layer.strip.blend_type = _BLEND[layer.record["mode"]]
-    if weight is not None:
-        _set_flat(layer.strip, _check_weight(weight))
-        layer.record["weight_keyed"] = False
-    for key, value in (("mute", mute), ("solo", solo)):
+    # Every argument checked before anything changes: a refused call leaves the layer as it was.
+    new_mode = None if mode is None else _check_mode(mode)
+    new_weight = None if weight is None else _check_weight(weight)
+    flags: dict[str, bool] = {}
+    for key, value in (("mute", mute), ("solo", solo), ("lock", lock)):
         if value is not None:
             if not isinstance(value, bool):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
                 raise TypeError(f"{key} must be true or false, not {value!r}")
-            layer.record[key] = value
-    if lock is not None:
-        layer.track.lock = bool(lock)
+            flags[key] = value
+    mask = None if bones is None else _check_bones(obj, bones)
+    if new_mode is not None:
+        layer.record["mode"] = new_mode
+        layer.strip.blend_type = _BLEND[new_mode]
+    if new_weight is not None:
+        _set_flat(layer.strip, new_weight)
+        layer.record["weight_keyed"] = False
+    for key in ("mute", "solo"):
+        if key in flags:
+            layer.record[key] = flags[key]
+    if "lock" in flags:
+        layer.track.lock = flags["lock"]
     if bones is not None:
-        mask = _check_bones(obj, bones)
         if mask:
             layer.record["bones"] = mask
         else:
@@ -406,6 +415,10 @@ def _wxyz(q: Quaternion) -> tuple[float, float, float, float]:
 def _read(bone: bpy.types.PoseBone) -> dict[str, tuple[float, ...]]:
     if bone.rotation_mode == 'QUATERNION':
         rotation: tuple[float, ...] = _wxyz(bone.rotation_quaternion)
+    elif bone.rotation_mode == 'AXIS_ANGLE':  # read as it is; only keying refuses it
+        values = [0.0] * 4
+        bone.rotation_axis_angle.foreach_get(values)
+        rotation = tuple(values)
     else:
         euler = bone.rotation_euler
         rotation = (euler.x, euler.y, euler.z)
@@ -418,6 +431,7 @@ def _reset(bones: Sequence[bpy.types.PoseBone]) -> None:
         bone.location = (0.0, 0.0, 0.0)
         bone.rotation_quaternion = _IDENTITY
         bone.rotation_euler = (0.0, 0.0, 0.0)
+        bone.rotation_axis_angle.foreach_set((0.0, 0.0, 1.0, 0.0))
         bone.scale = (1.0, 1.0, 1.0)
 
 
@@ -460,13 +474,24 @@ def _check_frame(frame: object) -> float:
     return float(frame)
 
 
+_POSE_PROPS = ("location", "rotation_quaternion", "rotation_euler", "rotation_axis_angle", "scale")
+
+
 @contextmanager
-def _scene_frame() -> Generator[None]:
+def _scene_frame(obj: bpy.types.Object) -> Generator[None]:
+    """
+    The scene's frame, and every pose bone's own values, as they were afterwards: sampling resets
+    bones, and a channel nothing animates keeps what the user posed (the frame then sets the rest).
+    """
     scene = bpy.context.scene
     current, subframe = scene.frame_current, scene.frame_subframe
+    kept = [(bone, [tuple(getattr(bone, prop)) for prop in _POSE_PROPS]) for bone in _pose.pose(obj).bones]
     try:
         yield
     finally:
+        for bone, values in kept:
+            for prop, value in zip(_POSE_PROPS, values, strict=True):
+                setattr(bone, prop, value)
         scene.frame_set(current, subframe=subframe)
 
 
@@ -481,7 +506,7 @@ def evaluate(obj: bpy.types.Object, frame: float, *, upto: str | None = None) ->
     frame = _check_frame(frame)
     stack, limit = (_stack(obj), None) if upto is None else _find(obj, upto)
     names = [bone.name for bone in _pose.pose(obj).bones]
-    with _scene_frame(), _playing(stack, limit):
+    with _scene_frame(obj), _playing(stack, limit):
         return _pose_at(obj, frame, names)
 
 
@@ -513,7 +538,10 @@ def _target(obj: bpy.types.Object, pose: object, bones: Sequence[str] | None,
         for channel, value in channels.items():
             if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
                 raise TypeError(f"{name}.{channel} must be numbers, not {value!r}")
-            wanted[channel] = tuple(float(v) for v in cast(Sequence[float], value))
+            numbers = tuple(float(v) for v in cast(Sequence[float], value))
+            if not all(math.isfinite(v) for v in numbers):
+                raise ValueError(f"{name}.{channel} must be finite numbers, not {numbers!r}")
+            wanted[channel] = numbers
         out[name] = wanted
     return out
 
@@ -529,12 +557,20 @@ def _inverse(mode: str, channel: str, quaternion: bool, target: tuple[float, ...
         out: list[float] = []
         for t, b in zip(target, below, strict=True):
             ratio = t / b if b != 0.0 else math.nan
-            if not math.isfinite(ratio) or (ratio <= 0.0 and weight != 1.0):
-                raise ValueError(f"an ADDITIVE layer cannot scale {b:g} to {t:g} at weight {weight:g}")
-            out.append(ratio ** (1.0 / weight))
+            try:
+                if not math.isfinite(ratio) or (ratio <= 0.0 and weight != 1.0):
+                    raise OverflowError
+                out.append(ratio ** (1.0 / weight))
+            except OverflowError:
+                raise ValueError(f"an ADDITIVE layer cannot scale {b:g} to {t:g} at weight {weight:g}") from None
         return tuple(out)
     if channel == "rotation" and quaternion:
-        return _power(_product(_conjugate(_unit(below)), _unit(target)), 1.0 / weight)
+        delta = _product(_conjugate(_unit(below)), _unit(target))
+        half = math.atan2(math.sqrt(sum(c * c for c in delta[1:])), abs(delta[0]))
+        if half > math.pi * weight + 1e-9:  # the NLA raises the key to the weight: a half-turn of pi at most
+            raise ValueError(f"an ADDITIVE layer at weight {weight:g} turns at most {math.degrees(2 * math.pi * weight):.0f} "
+                             f"degrees, not {math.degrees(2 * half):.1f}: raise its weight")
+        return _power(delta, 1.0 / weight)
     return tuple((t - b) / weight for t, b in zip(target, below, strict=True))
 
 
@@ -616,9 +652,14 @@ def key(obj: bpy.types.Object, layer: str, frame: float, pose: Mapping[str, Mapp
             raise ValueError(f"layer {target_layer.name!r} keys only {', '.join(mask)}, not {', '.join(outside)}")
     pose_bones = _pose.pose(obj).bones
     props = {name: _rotation_prop(pose_bones[name]) for name in wanted}
+    for name, values in wanted.items():
+        for channel, value in values.items():
+            size = 4 if channel == "rotation" and props[name] == "rotation_quaternion" else 3
+            if len(value) != size:
+                raise ValueError(f"{name}.{channel} needs {size} numbers, not {len(value)}")
     position = stack.index(target_layer)
     below_layer = stack[position - 1] if position > 0 else None
-    with _scene_frame():
+    with _scene_frame(obj):
         if below_layer is None:  # Base: nothing below but the NLA's starting values
             below = {name: {"location": (0.0, 0.0, 0.0), "scale": (1.0, 1.0, 1.0),
                             "rotation": _IDENTITY if props[name] == "rotation_quaternion" else (0.0, 0.0, 0.0)}
@@ -626,19 +667,21 @@ def key(obj: bpy.types.Object, layer: str, frame: float, pose: Mapping[str, Mapp
         else:
             with _playing(stack, below_layer):
                 below = _pose_at(obj, frame, list(wanted))
-        bag = _pose.channelbag(target_layer.action, _slot(target_layer, obj), create=True)
-        channels = 0
+        solved: list[tuple[str, str, tuple[float, ...]]] = []  # every value solved before any is written
         for name, values in wanted.items():
             for channel, value in values.items():
-                quaternion = props[name] == "rotation_quaternion"
-                size = 4 if channel == "rotation" and quaternion else 3
-                if len(value) != size:
-                    raise ValueError(f"{name}.{channel} needs {size} numbers, not {len(value)}")
-                solved = _inverse(target_layer.mode, channel, quaternion, value, below[name][channel], weight)
-                prop = props[name] if channel == "rotation" else channel
-                for index, component in enumerate(solved):
-                    _pose.write_keys(_curve(bag, name, prop, index), [frame], [component])
-                    channels += 1
+                quaternion = channel == "rotation" and props[name] == "rotation_quaternion"
+                try:
+                    found = _inverse(target_layer.mode, channel, quaternion, value, below[name][channel], weight)
+                except ValueError as ex:
+                    raise ValueError(f"{name}.{channel}: {ex}") from None
+                solved.append((name, props[name] if channel == "rotation" else channel, found))
+        bag = _pose.channelbag(target_layer.action, _slot(target_layer, obj), create=True)
+        channels = 0
+        for name, prop, found in solved:
+            for index, component in enumerate(found):
+                _pose.write_keys(_curve(bag, name, prop, index), [frame], [component])
+                channels += 1
         _sync(target_layer)
         with _playing(stack, target_layer):
             played = _pose_at(obj, frame, list(wanted))
@@ -711,14 +754,14 @@ def _key_frames(layer: _Layer, obj: bpy.types.Object) -> set[float]:
 def _sampled(keys: set[float], step: float, keep_keys: bool) -> list[float]:
     """Every ``step`` frames from the first key to the last (the last always in), or the keys only."""
     if not keys or keep_keys:
-        frames = sorted(keys)
-    else:
-        low, high = min(keys), max(keys)
-        frames = [low + i * step for i in range(math.floor((high - low) / step + 1e-6) + 1)]
-        if frames[-1] < high - 1e-4:
-            frames.append(high)
-    if len(frames) > _pose.MAX_FRAMES:
-        raise ValueError(f"{len(frames)} frames to sample is too many (at most {_pose.MAX_FRAMES}): raise step")
+        return sorted(keys)
+    low, high = min(keys), max(keys)
+    count = math.floor((high - low) / step + 1e-6) + 1  # counted before a list of them is built
+    if count > _pose.MAX_FRAMES:
+        raise ValueError(f"{count} frames to sample is too many (at most {_pose.MAX_FRAMES}): raise step")
+    frames = [low + i * step for i in range(count)]
+    if frames[-1] < high - 1e-4:
+        frames.append(high)
     return frames
 
 
@@ -814,7 +857,7 @@ def merge(obj: bpy.types.Object, layers: Sequence[str] | None = None, *, name: s
     muted = [layer.track.mute if i < low else all(layer is not c for c in chosen) for i, layer in enumerate(stack)]
     targets: list[dict[str, dict[str, tuple[float, ...]]]] = []
     belows: list[dict[str, dict[str, tuple[float, ...]]]] = []
-    with _scene_frame():
+    with _scene_frame(obj):
         with _mutes(stack, muted):
             targets = [_pose_at(obj, frame, names) for frame in frames]
         if low > 0:
@@ -826,7 +869,10 @@ def merge(obj: bpy.types.Object, layers: Sequence[str] | None = None, *, name: s
             for channel in sorted(channels[bone]):
                 quaternion = channel == "rotation" and props[bone] == "rotation_quaternion"
                 below = belows[i][bone][channel] if belows else _default(channel, quaternion)
-                value = _inverse(lowest.mode, channel, quaternion, target[bone][channel], below, 1.0)
+                try:
+                    value = _inverse(lowest.mode, channel, quaternion, target[bone][channel], below, 1.0)
+                except ValueError as ex:
+                    raise ValueError(f"{bone}.{channel} at frame {frames[i]:g}: {ex}") from None
                 done = series.setdefault((bone, channel), [])
                 if quaternion and done and sum(a * b for a, b in zip(value, done[-1], strict=True)) < 0.0:
                     value = tuple(-v for v in value)  # the same rotation (weight 1), without a flip between keys
@@ -902,7 +948,10 @@ def extract(obj: bpy.types.Object, take: bpy.types.Action | str, *, name: str, m
         raise ValueError(f"action {take.name!r} moves no bone of {obj.name!r}")
     if frames is None:
         keys = [t for curve in bag.fcurves for t in _times(curve)]
-        sampled = [float(f) for f in range(math.floor(min(keys)), math.ceil(max(keys)) + 1)]
+        first, last = math.floor(min(keys)), math.ceil(max(keys))
+        if last - first >= _pose.MAX_FRAMES:  # counted before a list of them is built
+            raise ValueError(f"{last - first + 1} frames to key is too many (at most {_pose.MAX_FRAMES}): pass frames")
+        sampled = [float(f) for f in range(first, last + 1)]
     else:
         if isinstance(frames, (str, bytes)) or not isinstance(frames, Sequence):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
             raise TypeError(f"frames must be a list of frame numbers, not {type(frames).__name__}")
@@ -915,40 +964,58 @@ def extract(obj: bpy.types.Object, take: bpy.types.Action | str, *, name: str, m
     for bone in channels:
         _ = _rotation_prop(pose_bones[bone])
     names = sorted(channels)
-    with _pose.playing(obj, take):
+    with _scene_frame(obj), _pose.playing(obj, take):
         played = [_pose_at(obj, frame, names) for frame in sampled]
     poses = [{bone: {channel: pose[bone][channel] for channel in channels[bone]} for bone in names} for pose in played]
+    animation = obj.animation_data
+    previous = None if animation is None else animation.action  # the active action, when Base is not in yet
+    pushed = not _tracks(obj)[0]
     _ = add_layer(obj, name, mode=mode)
     try:
         for frame, pose in zip(sampled, poses, strict=True):
             _ = key(obj, name, frame, pose)
     except BaseException:
         remove_layer(obj, name)
+        if pushed:  # as it was: no layers, and the same active action
+            remove_layer(obj, BASE)
+            animation = obj.animation_data
+            assert animation is not None
+            made = animation.action
+            if previous is None and made is not None:
+                animation.action = None
+                if made.users == 0:
+                    bpy.data.actions.remove(made)
         raise
     return name
 
 
 def layer_of(action: bpy.types.Action) -> str | None:
-    """The layer ``action`` is (Base or another), when an armature's layers play it; else None."""
+    """The layer ``action`` holds (Base or another) as its record says, copies included; else None."""
     record = _record(action)
-    if record is None or _layer_owner(action) is None:
-        return None
-    return str(record["layer"])
+    return None if record is None else str(record["layer"])
 
 
-def unmerged(action: bpy.types.Action) -> str | None:
+def unmerged(action: bpy.types.Action, armature: bpy.types.Object) -> str | None:
     """
-    Why exporting ``action`` as a take would not ship what plays, or None: it is a layer over
-    another, or the Base under layers that play. Either way it wants ``merge`` first.
+    Why exporting ``action`` as a take of ``armature`` would not ship what plays, or None: it holds
+    a layer's keys (a layer over another, or a copy of one), or it is the armature's Base under NLA
+    tracks that play. Either way it wants ``merge`` first.
     """
     record = _record(action)
-    owner = None if record is None else _layer_owner(action)
-    if record is None or owner is None:
+    if record is None:
         return None
     if record["layer"] != BASE:
-        return f"{action.name!r} is an animation layer of {owner.name!r}: merge it with agent.anim_layers.merge first"
-    playing = [layer.name for layer in _tracks(owner)[0] if layer.name != BASE and not layer.track.mute]
+        owner = _layer_owner(action)
+        what = (f"an animation layer of {owner.name!r}" if owner is not None
+                else f"a copy of animation layer {record['layer']!r}")
+        return f"{action.name!r} is {what}: merge it with agent.anim_layers.merge first"
+    animation = armature.animation_data
+    tracks = [] if animation is None else list(animation.nla_tracks)
+    if not any(strip.action == action for track in tracks for strip in track.strips):
+        return None  # not this armature's Base: it plays here as it is
+    playing = [track.name for track in tracks
+               if not track.mute and all(strip.action != action for strip in track.strips)]
     if not playing:
         return None
-    return (f"{action.name!r} is the {BASE} layer of {owner.name!r}, under layers that play ({', '.join(playing)}): "
-            "merge them with agent.anim_layers.merge first")
+    return (f"{action.name!r} is the {BASE} layer of {armature.name!r}, under tracks that play "
+            f"({', '.join(playing)}): merge them with agent.anim_layers.merge first")
