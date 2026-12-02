@@ -7,8 +7,9 @@
  *
  * Mesh-map baking: per-texel maps of a low-poly mesh's UV layout, measured on a high-poly mesh
  * by rays cast from a cage around the low one (or on the low mesh itself): ambient occlusion,
- * thickness, curvature, position, world- and tangent-space normals and height. These are the
- * inputs of a PBR texture set (see `agent.texture`).
+ * thickness, curvature, position, world- and tangent-space normals, height, material IDs, vertex
+ * colours and the rays that missed. These are the inputs of a PBR texture set (see
+ * `agent.texture`).
  */
 
 #include <algorithm>
@@ -49,10 +50,21 @@ enum MapType {
   WORLD_NORMAL,
   TANGENT_NORMAL,
   HEIGHT,
+  MISSED,
+  ID,
+  COLOR,
   MAP_TYPES
 };
-static constexpr const char *MAP_NAMES[MAP_TYPES] = {
-    "AO", "THICKNESS", "CURVATURE", "POSITION", "WORLD_NORMAL", "TANGENT_NORMAL", "HEIGHT"};
+static constexpr const char *MAP_NAMES[MAP_TYPES] = {"AO",
+                                                     "THICKNESS",
+                                                     "CURVATURE",
+                                                     "POSITION",
+                                                     "WORLD_NORMAL",
+                                                     "TANGENT_NORMAL",
+                                                     "HEIGHT",
+                                                     "MISSED",
+                                                     "ID",
+                                                     "COLOR"};
 static constexpr int MAX_SAMPLES = 4096;
 /** At most 2^30 floats (4 GiB) in all the maps together. */
 static constexpr int64_t MAX_FLOATS = int64_t(1) << 30;
@@ -64,6 +76,7 @@ struct Surface {
   Array<float> curvature;       /* Per vertex: see #vertex_curvature. Empty if not needed. */
   Span<int> corner_verts;
   Span<int3> tris;
+  Span<int> tri_faces;
   bke::BVHTreeFromMesh bvh;
   float3 bounds_min, bounds_max;
   float diagonal = 0.0f;
@@ -158,6 +171,7 @@ static void build_surface(const Mesh &mesh,
   });
   s.corner_verts = mesh.corner_verts();
   s.tris = mesh.corner_tris();
+  s.tri_faces = mesh.corner_tri_faces();
   s.bvh = bke::bvhtree_from_mesh_corner_tris_ex(
       s.positions, mesh.faces(), s.corner_verts, s.tris, IndexMask(mesh.faces_num));
   s.bounds_min = float3(FLT_MAX);
@@ -296,6 +310,14 @@ struct LowMesh {
   Span<float3> object_normals; /* Object space, for the tangent frame. */
   Span<float> tangents;        /* Object space, 4 per corner: xyz and the bitangent sign. */
   float3x3 matrix;             /* Object to world. */
+  Span<float> cage;            /* World space, 3 per vertex; empty: push along the normals. */
+  Span<float> skew;            /* Per corner, 0..1; empty: 0 everywhere. */
+};
+
+/** What the measured mesh carries for the ID and COLOR maps (empty when not asked for). */
+struct MeasuredAttributes {
+  Span<int> face_ids;
+  Span<float> corner_colors; /* 4 per corner. */
 };
 
 /** A point on the measured surface (high, or the low one itself). */
@@ -360,8 +382,80 @@ static void write(MutableSpan<float> map, const int64_t texel, const float3 &rgb
   out[3] = 1.0f;
 }
 
-static void bake_texel(const LowMesh &low,
+/** A distinct colour per ID: hues a golden-ratio turn apart, saturation 0.7, value 0.95. */
+static float3 id_color(const int id)
+{
+  double hue = double(id) * 0.6180339887498949;
+  hue = (hue - std::floor(hue)) * 6.0;
+  const int sector = std::min(int(hue), 5);
+  const float f = float(hue - double(sector));
+  const float v = 0.95f, s = 0.7f;
+  const float p = v * (1.0f - s), q = v * (1.0f - s * f), t = v * (1.0f - s * (1.0f - f));
+  switch (sector) {
+    case 0:
+      return float3(v, t, p);
+    case 1:
+      return float3(q, v, p);
+    case 2:
+      return float3(p, v, t);
+    case 3:
+      return float3(p, q, v);
+    case 4:
+      return float3(t, p, v);
+    default:
+      return float3(v, p, q);
+  }
+}
+
+/**
+ * The ray that measures the high mesh at a point of the low one. It starts on the cage (the low
+ * point pushed out along its interpolated normal by the extrusion, or the matching point of an
+ * explicit cage mesh) and goes back through the low point. Skew bends the push direction toward
+ * the low triangle's own normal, which keeps details on flat faces next to bevels from sliding
+ * sideways (at the cost of gaps in the cage at hard edges).
+ */
+static void cage_ray(const LowMesh &low,
+                     const BakeSettings &settings,
+                     const int tri,
+                     const float3 &weights,
+                     const SurfacePoint &at_low,
+                     float3 &r_origin,
+                     float3 &r_direction)
+{
+  const int3 &corners = low.surface.tris[tri];
+  float3 push = at_low.normal;
+  float distance = settings.cage_extrusion;
+  if (!low.cage.is_empty()) {
+    float3 cage_point(0.0f);
+    for (int k = 0; k < 3; k++) {
+      const float *co = &low.cage[int64_t(low.surface.corner_verts[corners[k]]) * 3];
+      cage_point += float3(co[0], co[1], co[2]) * weights[k];
+    }
+    const float3 offset = cage_point - at_low.position;
+    distance = math::length(offset);
+    if (distance > 0.0f) {
+      push = offset / distance;
+    }
+  }
+  if (!low.skew.is_empty()) {
+    float amount = 0.0f;
+    for (int k = 0; k < 3; k++) {
+      amount += low.skew[corners[k]] * weights[k];
+    }
+    const float3 bent = math::interpolate(push, at_low.facing, std::clamp(amount, 0.0f, 1.0f));
+    const float length = math::length(bent);
+    if (length > 1e-6f) {
+      push = bent / length;
+    }
+  }
+  r_origin = at_low.position + push * distance;
+  r_direction = -push;
+}
+
+/** Bake one texel; false where the ray from the cage missed the high mesh. */
+static bool bake_texel(const LowMesh &low,
                        const Surface *high,
+                       const MeasuredAttributes &attributes,
                        const BakeSettings &settings,
                        const int64_t texel,
                        const int tri,
@@ -372,12 +466,16 @@ static void bake_texel(const LowMesh &low,
   const Surface &measured = high != nullptr ? *high : low.surface;
   SurfacePoint at;
   if (high != nullptr) {
-    const float3 origin = at_low.position + at_low.normal * settings.cage_extrusion;
+    float3 origin, direction;
+    cage_ray(low, settings, tri, weights, at_low, origin, direction);
     const float limit = settings.max_distance > 0.0f ? settings.max_distance :
                                                        BVH_RAYCAST_DIST_MAX;
     BVHTreeRayHit hit;
-    if (!cast(*high, origin, -at_low.normal, limit, hit)) {
-      return; /* Not covered: alpha stays 0. */
+    if (!cast(*high, origin, direction, limit, hit)) {
+      if (settings.maps[MISSED]) {
+        write(maps[MISSED], texel, float3(1.0f));
+      }
+      return false;
     }
     const int3 &corners = high->tris[hit.index];
     at = surface_point(*high,
@@ -391,6 +489,21 @@ static void bake_texel(const LowMesh &low,
     at = at_low;
   }
 
+  if (settings.maps[MISSED]) {
+    write(maps[MISSED], texel, float3(0.0f));
+  }
+  if (settings.maps[ID]) {
+    write(maps[ID], texel, id_color(attributes.face_ids[measured.tri_faces[at.tri]]));
+  }
+  if (settings.maps[COLOR]) {
+    const int3 &corners = measured.tris[at.tri];
+    float3 rgb(0.0f);
+    for (int k = 0; k < 3; k++) {
+      const float *color = &attributes.corner_colors[int64_t(corners[k]) * 4];
+      rgb += float3(color[0], color[1], color[2]) * at.weights[k];
+    }
+    write(maps[COLOR], texel, rgb);
+  }
   const float3 encoded_normal = at.normal * 0.5f + float3(0.5f);
   if (settings.maps[WORLD_NORMAL]) {
     write(maps[WORLD_NORMAL], texel, encoded_normal);
@@ -466,6 +579,7 @@ static void bake_texel(const LowMesh &low,
                                    true)));
     }
   }
+  return true;
 }
 
 /** \} */
@@ -473,6 +587,21 @@ static void bake_texel(const LowMesh &low,
 /* -------------------------------------------------------------------- */
 /** \name Python entry point
  * \{ */
+
+/** Acquire a buffer that must hold exactly \a count elements of \a kind. */
+static bool acquire_exact(
+    PyBuf &buf, PyObject *obj, const char kind, const int64_t count, const char *arg_name)
+{
+  if (!buf.acquire(obj, kind, count, arg_name)) {
+    return false;
+  }
+  if (buf.size() != count) {
+    value_error(
+        "%s: expected %lld values, got %lld", arg_name, (long long)count, (long long)buf.size());
+    return false;
+  }
+  return true;
+}
 
 static bool parse_maps(PyObject *value, BakeSettings &settings)
 {
@@ -502,7 +631,7 @@ static bool parse_maps(PyObject *value, BakeSettings &settings)
     if (found < 0) {
       value_error(
           "unknown map '%s' (AO, THICKNESS, CURVATURE, POSITION, WORLD_NORMAL, "
-          "TANGENT_NORMAL or HEIGHT)",
+          "TANGENT_NORMAL, HEIGHT, MISSED, ID or COLOR)",
           name);
       ok = false;
     }
@@ -522,17 +651,19 @@ PyDoc_STRVAR(
     /* Wrap. */
     py_bake_mesh_maps_doc,
     ".. function:: bake_mesh_maps(low, uv_map, width, height, maps, *, low_matrix, high=None, "
-    "high_matrix=None, cage_extrusion=0.0, max_distance=0.0, ao_distance=0.0, samples=64, "
-    "tangents=None, seed=0, padding=4)\n"
+    "high_matrix=None, cage_extrusion=0.0, cage_positions=None, skew=None, max_distance=0.0, "
+    "ao_distance=0.0, samples=64, tangents=None, ids=None, colors=None, seed=0, padding=4, "
+    "uncovered=0.0)\n"
     "\n"
     "   Bake mesh maps into the UV layout of ``low``: for each texel a UV triangle covers, a\n"
-    "   point of the measured surface. With ``high``, that is where a ray from the cage (the low\n"
-    "   surface pushed out along its interpolated normal by ``cage_extrusion``) going back along\n"
-    "   the normal first meets ``high``; without, the low surface itself. Images are row-major,\n"
-    "   bottom row first.\n"
+    "   point of the measured surface. With ``high``, that is where a ray from the cage going\n"
+    "   back through the low point first meets ``high``; without, the low surface itself. The\n"
+    "   cage is the low surface pushed out along its interpolated normal by ``cage_extrusion``,\n"
+    "   or ``cage_positions``. Images are row-major, bottom row first.\n"
     "\n"
     "   Maps (RGBA float32; one-value maps repeat it in RGB; A is 1 where the texel has a\n"
-    "   sample, else 0, also where padding filled RGB):\n"
+    "   sample, else 0, also where padding filled RGB; texels without a sample that padding\n"
+    "   does not reach hold ``uncovered`` in RGB):\n"
     "\n"
     "   - ``AO``: the fraction of cosine-weighted hemisphere rays (Hammersley samples, rotated\n"
     "     per texel) that meet nothing within ``ao_distance``.\n"
@@ -547,6 +678,11 @@ PyDoc_STRVAR(
     "     Blender bakes it.\n"
     "   - ``HEIGHT``: the measured point's distance from the low surface along its normal, in\n"
     "     world units (raw, positive outward).\n"
+    "   - ``MISSED``: 1 where the ray from the cage met nothing, else 0. Its samples are every\n"
+    "     texel a UV triangle covers (A is 1 there), where the other maps have none for a miss.\n"
+    "   - ``ID``: a colour per ``ids`` value of the face hit: hue ``fract(id * 0.6180339887)``,\n"
+    "     saturation 0.7, value 0.95 (HSV), so neighbouring IDs differ.\n"
+    "   - ``COLOR``: ``colors`` interpolated at the point hit (RGB; their alpha is not baked).\n"
     "\n"
     "   :arg low: The low mesh.\n"
     "   :type low: :class:`bpy.types.Mesh`\n"
@@ -556,42 +692,46 @@ PyDoc_STRVAR(
     "   :arg high: The high mesh, or None to measure the low one.\n"
     "   :arg high_matrix: Its world matrix (default: identity).\n"
     "   :arg cage_extrusion: How far out the rays start (world units).\n"
+    "   :arg cage_positions: Instead of ``cage_extrusion``: float32, 3 per vertex of ``low``, "
+    "the\n"
+    "      cage in world space (a copy of the low mesh, pushed out where it needs to be). Each\n"
+    "      ray starts at the cage point and goes through the matching low point. Needs ``high``.\n"
+    "   :arg skew: float32, one per corner of ``low``, 0..1: bends each ray from the push\n"
+    "      direction (the interpolated normal, or toward the cage) to the low triangle's own\n"
+    "      normal, so details on flat faces next to bevels land under their place in the UVs.\n"
+    "      Needs ``high``.\n"
     "   :arg max_distance: How far rays from the cage go (0: no limit).\n"
     "   :arg ao_distance: How far occlusion and thickness rays go (0: the measured surface's\n"
     "      bounding-box diagonal).\n"
     "   :arg samples: Rays per texel for AO and for thickness.\n"
     "   :arg tangents: For ``TANGENT_NORMAL``: float32, 4 per corner of ``low`` (tangent xyz in\n"
     "      object space and bitangent sign), as ``Mesh.calc_tangents`` gives them.\n"
+    "   :arg ids: For ``ID``: int32, one per face of the measured mesh (``high``, else ``low``).\n"
+    "   :arg colors: For ``COLOR``: float32, 4 per corner of the measured mesh (RGBA, as a\n"
+    "      corner colour attribute holds them).\n"
     "   :arg seed: Varies the per-texel sample rotation.\n"
     "   :arg padding: Texels without a sample, up to this many pixels from one, take its RGB.\n"
+    "   :arg uncovered: RGB of the texels without a sample past ``padding``. NaN marks them for\n"
+    "      compositing several bakes; :func:`uv_dilate` pads the result.\n"
     "   :return: Map name to float32 bytes of ``width * height * 4`` values.\n"
     "   :rtype: dict[str, bytes]\n");
 static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject *kw)
 {
   PyObject *py_low = nullptr, *py_maps = nullptr, *py_low_matrix = nullptr;
   PyObject *py_high = Py_None, *py_high_matrix = Py_None, *py_tangents = Py_None;
+  PyObject *py_cage = Py_None, *py_skew = Py_None, *py_ids = Py_None, *py_colors = Py_None;
   const char *uv_map = nullptr;
   int width = 0, height = 0, samples = 64, seed = 0, padding = 4;
-  float cage_extrusion = 0.0f, max_distance = 0.0f, ao_distance = 0.0f;
-  static const char *kwlist[] = {"low",
-                                 "uv_map",
-                                 "width",
-                                 "height",
-                                 "maps",
-                                 "low_matrix",
-                                 "high",
-                                 "high_matrix",
-                                 "cage_extrusion",
-                                 "max_distance",
-                                 "ao_distance",
-                                 "samples",
-                                 "tangents",
-                                 "seed",
-                                 "padding",
-                                 nullptr};
+  float cage_extrusion = 0.0f, max_distance = 0.0f, ao_distance = 0.0f, uncovered = 0.0f;
+  static const char *kwlist[] = {
+      "low",        "uv_map",       "width",       "height",         "maps",
+      "low_matrix", "high",         "high_matrix", "cage_extrusion", "cage_positions",
+      "skew",       "max_distance", "ao_distance", "samples",        "tangents",
+      "ids",        "colors",       "seed",        "padding",        "uncovered",
+      nullptr};
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
-                                   "OsiiO|$OOOfffiOii:bake_mesh_maps",
+                                   "OsiiO|$OOOfOOffiOOOiif:bake_mesh_maps",
                                    const_cast<char **>(kwlist),
                                    &py_low,
                                    &uv_map,
@@ -602,12 +742,17 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
                                    &py_high,
                                    &py_high_matrix,
                                    &cage_extrusion,
+                                   &py_cage,
+                                   &py_skew,
                                    &max_distance,
                                    &ao_distance,
                                    &samples,
                                    &py_tangents,
+                                   &py_ids,
+                                   &py_colors,
                                    &seed,
-                                   &padding))
+                                   &padding,
+                                   &uncovered))
   {
     return nullptr;
   }
@@ -704,6 +849,53 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
                          (long long)tangent_buf.size());
     }
   }
+  /* The cage and skew shape the rays to the high mesh: without one they would do nothing. */
+  if (high == nullptr && (py_cage != Py_None || py_skew != Py_None)) {
+    return value_error("cage_positions and skew need a high mesh");
+  }
+  PyBuf cage_buf, skew_buf, id_buf, color_buf;
+  if (py_cage != Py_None) {
+    if (cage_extrusion > 0.0f) {
+      return value_error("give cage_extrusion or cage_positions, not both");
+    }
+    if (!acquire_exact(cage_buf, py_cage, 'f', int64_t(low->verts_num) * 3, "cage_positions")) {
+      return nullptr;
+    }
+    const Span<float> cage = cage_buf.span<float>();
+    if (!std::all_of(cage.begin(), cage.end(), [](float v) { return std::isfinite(v); })) {
+      return value_error("cage_positions must be finite");
+    }
+  }
+  if (py_skew != Py_None) {
+    if (!acquire_exact(skew_buf, py_skew, 'f', low->corners_num, "skew")) {
+      return nullptr;
+    }
+    const Span<float> skew = skew_buf.span<float>();
+    if (!std::all_of(skew.begin(), skew.end(), [](float v) { return v >= 0.0f && v <= 1.0f; })) {
+      return value_error("skew must be between 0 and 1");
+    }
+  }
+  const Mesh &measured_mesh = high != nullptr ? *high : *low;
+  if (settings.maps[ID] && py_ids == Py_None) {
+    return value_error("ID needs ids (one per face of the measured mesh)");
+  }
+  if (py_ids != Py_None && !acquire_exact(id_buf, py_ids, 'i', measured_mesh.faces_num, "ids")) {
+    return nullptr;
+  }
+  if (settings.maps[COLOR] && py_colors == Py_None) {
+    return value_error("COLOR needs colors (4 floats per corner of the measured mesh)");
+  }
+  if (py_colors != Py_None) {
+    if (!acquire_exact(
+            color_buf, py_colors, 'f', int64_t(measured_mesh.corners_num) * 4, "colors"))
+    {
+      return nullptr;
+    }
+    const Span<float> colors = color_buf.span<float>();
+    if (!std::all_of(colors.begin(), colors.end(), [](float v) { return std::isfinite(v); })) {
+      return value_error("colors must be finite");
+    }
+  }
   settings.cage_extrusion = cage_extrusion;
   settings.max_distance = max_distance;
   settings.occlusion_distance = ao_distance;
@@ -718,8 +910,14 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
   low_mesh.object_normals = low->corner_normals();
   low_mesh.tangents = tangent_buf.span<float>();
   low_mesh.matrix = float3x3(low_matrix);
+  low_mesh.cage = cage_buf.span<float>();
+  low_mesh.skew = skew_buf.span<float>();
+  MeasuredAttributes attributes;
+  attributes.face_ids = id_buf.span<int>();
+  attributes.corner_colors = color_buf.span<float>();
   if (high != nullptr) {
     high->corner_tris();
+    high->corner_tri_faces();
     high->corner_normals();
   }
   const bool curvature = settings.maps[CURVATURE];
@@ -728,7 +926,7 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
   Array<MutableSpan<float>> maps(MAP_TYPES);
   for (const int m : IndexRange(MAP_TYPES)) {
     if (settings.maps[m]) {
-      pixels[m] = Array<float>(num * 4, 0.0f);
+      pixels[m] = Array<float>(num * 4, uncovered);
       maps[m] = pixels[m];
     }
   }
@@ -743,28 +941,25 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
   Array<int> texel_tri(num);
   Array<float3> texel_weights(num);
   rasterize_uv_tris(uvs, low_tris, low_tri_faces, {}, {}, width, height, texel_tri, texel_weights);
+  /* Coverage: the texels a UV triangle covers, and of those the ones whose ray hit. MISSED has
+   * a sample at every one of the first, the other maps only at the second. */
+  Array<bool> in_layout(num), hit(num);
   threading::parallel_for(IndexRange(num), 64, [&](const IndexRange range) {
     for (const int64_t texel : range) {
-      if (texel_tri[texel] >= 0) {
-        bake_texel(low_mesh,
-                   measured_high,
-                   settings,
-                   texel,
-                   texel_tri[texel],
-                   texel_weights[texel],
-                   maps);
-      }
+      in_layout[texel] = texel_tri[texel] >= 0;
+      hit[texel] = in_layout[texel] && bake_texel(low_mesh,
+                                                  measured_high,
+                                                  attributes,
+                                                  settings,
+                                                  texel,
+                                                  texel_tri[texel],
+                                                  texel_weights[texel],
+                                                  maps);
     }
   });
-  /* Coverage: the texels given a sample (the same in every map). */
-  Array<bool> covered(num);
-  const Span<float> first = maps[std::distance(
-      settings.maps, std::find(settings.maps, settings.maps + MAP_TYPES, true))];
-  for (const int64_t i : IndexRange(num)) {
-    covered[i] = first[i * 4 + 3] > 0.0f;
-  }
   for (const int m : IndexRange(MAP_TYPES)) {
     if (settings.maps[m]) {
+      const Span<bool> covered = m == MISSED ? in_layout.as_span() : hit.as_span();
       pad_texels(covered, width, height, padding, 4, maps[m]);
       for (const int64_t i : IndexRange(num)) {
         maps[m][i * 4 + 3] = covered[i] ? 1.0f : 0.0f;

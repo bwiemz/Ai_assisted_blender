@@ -7,6 +7,7 @@
 
 """Mesh-map ray baking: ``_agent.bake_mesh_maps`` and ``agent.texture.bake_mesh_maps``."""
 
+import colorsys
 import math
 import tempfile
 import time
@@ -369,6 +370,250 @@ class NormalMapTest(unittest.TestCase):
         normal = agent.texture.bake_mesh_maps(disc, size=SIZE, maps=("TANGENT_NORMAL",))["TANGENT_NORMAL"]
         np.testing.assert_allclose(at(normal, 0.5, 0.5), (0.5, 0.5, 1.0), atol=1e-3)
         self.assertEqual(len(bpy.data.meshes), meshes)  # the triangulated copy is gone
+
+
+def id_color(face_id: int) -> tuple[float, float, float]:
+    """The documented ID colour: golden-ratio hues, saturation 0.7, value 0.95."""
+    hue = face_id * 0.6180339887498949
+    return colorsys.hsv_to_rgb(hue - math.floor(hue), 0.7, 0.95)
+
+
+def grid(name: str, cuts: int = 8) -> bpy.types.Object:
+    """A flat 2 x 2 grid in XY whose UVs map x, y in -1..1 to u, v in 0..1."""
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=cuts, y_subdivisions=cuts, size=2.0)
+    obj = active()
+    obj.name = name
+    return obj
+
+
+def positions(obj: bpy.types.Object) -> npt.NDArray[np.float32]:
+    mesh = mesh_of(obj)
+    co = np.zeros(len(mesh.vertices) * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    return co.reshape(-1, 3)
+
+
+def boxes_mesh(name: str, boxes: Sequence[tuple[Sequence[float], Sequence[float]]],
+               ground: bool = True) -> bpy.types.Object:
+    """
+    A mesh of a 2 x 2 ground quad at z = 0 (if ``ground``) and closed axis-aligned boxes, each
+    given by its lower and upper corners; faces are in that order (ground, then 6 per box).
+    """
+    bm = bmesh.new()
+    if ground:
+        corners = [bm.verts.new((x, y, 0.0)) for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        _ = bm.faces.new(corners)
+    for lo, hi in boxes:
+        v = [bm.verts.new((hi[0] if i & 1 else lo[0], hi[1] if i & 2 else lo[1], hi[2] if i & 4 else lo[2]))
+             for i in range(8)]
+        for quad in ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)):
+            _ = bm.faces.new([v[i] for i in quad])
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    scene = bpy.context.scene
+    assert scene is not None
+    scene.collection.objects.link(obj)
+    return obj
+
+
+class BakerExtensionTest(unittest.TestCase):
+    """Explicit cages, skew, the MISSED, ID and COLOR maps, and compositing with NaN and dilation."""
+
+    size: int = 129
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def bake(self, low: bpy.types.Object, high: bpy.types.Object | None, maps: Sequence[str],
+             **kwargs: object) -> dict[str, Pixels]:
+        size = self.size
+        raw = _agent.bake_mesh_maps(mesh_of(low), "UVMap", size, size, maps, low_matrix=low.matrix_world,
+                                    high=None if high is None else mesh_of(high),
+                                    **kwargs)  # pyright: ignore[reportArgumentType]
+        return {k: np.frombuffer(v, dtype=np.float32).reshape(size, size, 4) for k, v in raw.items()}
+
+    def test_cage_mesh_reaches_where_push_misses(self) -> None:
+        low = grid("Low")
+        high = grid("High")
+        co = positions(high)
+        peak = int(np.argmin(np.hypot(co[:, 0], co[:, 1])))
+        co[peak, 2] = 1.5  # a tent rising far above the low grid at the centre
+        mesh_of(high).vertices.foreach_set("co", co.reshape(-1))
+        mesh_of(high).update()
+        pushed = self.bake(low, high, ["MISSED", "HEIGHT"], cage_extrusion=0.2)
+        missed = pushed["MISSED"]
+        # Under the tent there is nothing below the pushed cage: those rays miss.
+        centre = self.size // 2
+        self.assertEqual(missed[centre, centre, 0], 1.0)
+        self.assertGreater(float(missed[..., 0].mean()), 0.01)
+        # MISSED has a sample at every texel of the layout; the other maps lose the misses.
+        np.testing.assert_array_equal(missed[..., 3], 1.0)
+        np.testing.assert_array_equal(pushed["HEIGHT"][..., 3], 1.0 - missed[..., 0])
+        # A cage whose centre vertex is pulled up over the tent's peak reaches all of it.
+        cage = positions(low)
+        cage[:, 2] = 0.2
+        cage[peak, 2] = 2.0
+        caged = self.bake(low, high, ["MISSED", "HEIGHT"], cage_positions=cage.reshape(-1))
+        np.testing.assert_array_equal(caged["MISSED"][..., 0], 0.0)
+        np.testing.assert_array_equal(caged["HEIGHT"][..., 3], 1.0)
+        u, v = (co[peak, :2] + 1.0) / 2.0
+        self.assertAlmostEqual(float(at(caged["HEIGHT"], u, v)[0]), 1.5, delta=0.1)
+
+    def footprint(self, skew: float) -> tuple[float, float]:
+        """UV centroid of the texels whose rays meet the pillar (ID 1)."""
+        low = plane()
+        mesh = mesh_of(low)
+        # Bevel-like smooth normals: tilted out toward the corners, as on a smoothed cube's top.
+        tilted = [(float(x), float(y), 1.0) for x, y, _ in positions(low)]
+        mesh.normals_split_custom_set_from_vertices([tuple(np.divide(n, np.linalg.norm(n))) for n in tilted])
+        high = boxes_mesh("High", [((0.44, 0.44, 0.0), (0.56, 0.56, 1.0))])
+        ids = np.array([0] + [1] * 6, dtype=np.int32)
+        skews = np.full(len(mesh.loops), skew, dtype=np.float32)
+        maps = self.bake(low, high, ["ID"], cage_extrusion=2.0, ids=ids, skew=skews)
+        on_pillar = np.all(np.abs(maps["ID"][..., :3] - np.array(id_color(1))) < 1e-4, axis=-1)
+        self.assertGreater(int(on_pillar.sum()), 4)
+        rows, cols = np.nonzero(on_pillar)
+        return (float(cols.mean()) + 0.5) / self.size, (float(rows.mean()) + 0.5) / self.size
+
+    def test_skew_straightens_projection(self) -> None:
+        truth = (0.5 + 1.0) / 2.0  # x = y = 0.5 on the -1..1 plane
+        texel = 1.0 / self.size
+        straight = self.footprint(1.0)
+        np.testing.assert_allclose(straight, (truth, truth), atol=texel)
+        smooth = self.footprint(0.0)
+        # Tilted rays see the pillar from points nearer the middle.
+        self.assertLess(smooth[0], truth - 3.0 * texel)
+        self.assertLess(smooth[1], truth - 3.0 * texel)
+
+    def test_id_and_color_maps(self) -> None:
+        low = plane()
+        bm = bmesh.new()
+        v = [[bm.verts.new((x, y, 0.0)) for x in (-1.0, 0.0, 1.0)] for y in (-1.0, 1.0)]
+        _ = bm.faces.new((v[0][0], v[0][1], v[1][1], v[1][0]))
+        _ = bm.faces.new((v[0][1], v[0][2], v[1][2], v[1][1]))
+        high_mesh = bpy.data.meshes.new("High")
+        bm.to_mesh(high_mesh)
+        bm.free()
+        high = bpy.data.objects.new("High", high_mesh)
+        corner_verts = np.zeros(len(high_mesh.loops), dtype=np.int32)
+        high_mesh.loops.foreach_get("vertex_index", corner_verts)
+        x = positions(high)[corner_verts, 0]
+        # Red on the left face; on the right one green rising from 0 at x = 0 to 1 at x = 1.
+        colors = np.zeros((len(corner_verts), 4), dtype=np.float32)
+        colors[:4] = (1.0, 0.0, 0.0, 1.0)
+        colors[4:, 1] = x[4:]
+        colors[:, 3] = 1.0
+        ids = np.array([3, 4], dtype=np.int32)
+        maps = self.bake(low, high, ["ID", "COLOR"], cage_extrusion=0.1, ids=ids, colors=colors.reshape(-1))
+        np.testing.assert_allclose(at(maps["ID"], 0.25, 0.5), id_color(3), atol=1e-5)
+        np.testing.assert_allclose(at(maps["ID"], 0.75, 0.5), id_color(4), atol=1e-5)
+        self.assertGreater(float(np.abs(np.subtract(id_color(3), id_color(4))).max()), 0.3)
+        np.testing.assert_allclose(at(maps["COLOR"], 0.25, 0.5), (1.0, 0.0, 0.0), atol=1e-5)
+        np.testing.assert_allclose(at(maps["COLOR"], 0.75, 0.5), (0.0, 0.5, 0.0), atol=0.01)
+        np.testing.assert_array_equal(maps["COLOR"][..., 3], 1.0)
+        # Without a high mesh, the IDs and colours are the low mesh's own.
+        own = self.bake(low, None, ["ID"], ids=np.array([5], dtype=np.int32))
+        np.testing.assert_allclose(own["ID"][..., :3].reshape(-1, 3).max(axis=0), id_color(5), atol=1e-5)
+        np.testing.assert_allclose(own["ID"][..., :3].reshape(-1, 3).min(axis=0), id_color(5), atol=1e-5)
+
+    def test_uncovered_texels_hold_nan_for_compositing(self) -> None:
+        """Two lows, each on half the UV square, baked with NaN outside and joined before padding."""
+        halves: list[Pixels] = []
+        low = plane()
+        for side in (0.0, 0.55):
+            low = plane()
+            mesh = mesh_of(low)
+            uvs = np.zeros(len(mesh.loops) * 2)
+            mesh.uv_layers["UVMap"].uv.foreach_get("vector", uvs)
+            uvs = uvs.reshape(-1, 2)
+            uvs[:, 0] = side + uvs[:, 0] * 0.45  # u from side to side + 0.45: a gap between them
+            mesh.uv_layers["UVMap"].uv.foreach_set("vector", uvs.reshape(-1))
+            position = self.bake(low, None, ["POSITION"], padding=0, uncovered=math.nan)["POSITION"]
+            covered = position[..., 3] > 0.0
+            self.assertTrue(np.isfinite(position[covered, :3]).all())
+            self.assertTrue(np.isnan(position[~covered, :3]).all())
+            halves.append(position)
+        joined = np.where(np.isnan(halves[0]), halves[1], halves[0])
+        rgb = np.ascontiguousarray(joined[..., :3])
+        gap = self.size // 2  # between the two layouts, 0.05 UV from each
+        self.assertTrue(np.isnan(rgb[:, gap]).all())
+        padded = np.frombuffer(_agent.uv_dilate(rgb, self.size, self.size, 3, 8), dtype=np.float32)
+        padded = padded.reshape(self.size, self.size, 3)
+        self.assertFalse(np.isnan(padded).any())
+        # Covered texels are untouched.
+        covered = joined[..., 3] > 0.0
+        np.testing.assert_array_equal(padded[covered], rgb[covered])
+        # The default fills with 0, as before.
+        plain = self.bake(low, None, ["POSITION"], padding=0)["POSITION"]
+        self.assertFalse(np.isnan(plain).any())
+        np.testing.assert_array_equal(plain[plain[..., 3] == 0.0], 0.0)
+
+    def test_uv_dilate_fills_from_nearest(self) -> None:
+        image = np.full((16, 16, 2), np.nan, dtype=np.float32)
+        image[2, 2] = (1.0, 2.0)
+        image[12, 12] = (3.0, 4.0)
+        image[5, 5] = (np.nan, 9.0)  # one NaN channel: an empty texel
+        out = np.frombuffer(_agent.uv_dilate(image, 16, 16, 2, 3), dtype=np.float32).reshape(16, 16, 2)
+        np.testing.assert_array_equal(out[2, 2], (1.0, 2.0))
+        np.testing.assert_array_equal(out[2, 4], (1.0, 2.0))  # 2 px from the first
+        np.testing.assert_array_equal(out[4, 4], (1.0, 2.0))  # 2.8 px
+        np.testing.assert_array_equal(out[12, 9], (3.0, 4.0))
+        self.assertTrue(np.isnan(out[7, 7]).all())  # 7 px from both
+        self.assertTrue(np.isnan(out[2, 6]).all())  # 4 px: past the padding
+        np.testing.assert_array_equal(out[5, 5], (np.nan, 9.0))  # 4.2 px: left as it was
+        wide = np.frombuffer(_agent.uv_dilate(image, 16, 16, 2, 5), dtype=np.float32).reshape(16, 16, 2)
+        np.testing.assert_array_equal(wide[5, 5], (1.0, 2.0))  # one NaN channel makes a texel empty
+        # Padding 0 changes nothing; the input is not modified.
+        same = np.frombuffer(_agent.uv_dilate(image, 16, 16, 2, 0), dtype=np.float32).reshape(16, 16, 2)
+        np.testing.assert_array_equal(same, image)
+        self.assertTrue(np.isnan(image[2, 4]).all())
+        dilate = _agent.uv_dilate
+        for args in ((image, 16, 16, 3, 1), (image, 16, 16, 0, 1), (image, 16, 16, 2, -1), (image, 0, 16, 2, 1),
+                     (image, 1 << 15, 1 << 14, 1, 1)):
+            with self.assertRaises(ValueError, msg=str(args[1:])):
+                _ = dilate(*args)
+        with self.assertRaises(TypeError):
+            _ = dilate(image.astype(np.float64), 16, 16, 2, 1)
+
+    def test_bad_extension_input(self) -> None:
+        low = plane()
+        high = boxes_mesh("High", [])
+        low_mesh, high_mesh = mesh_of(low), mesh_of(high)
+        m = low.matrix_world
+        bake = _agent.bake_mesh_maps
+        cage = positions(low).reshape(-1)
+        skew = np.zeros(len(low_mesh.loops), dtype=np.float32)
+        bad_cage = cage.copy()
+        bad_cage[0] = math.nan
+        cases: list[dict[str, object]] = [
+            {"cage_positions": cage},  # needs a high mesh
+            {"skew": skew},
+            {"high": high_mesh, "cage_positions": cage, "cage_extrusion": 0.1},  # not both
+            {"high": high_mesh, "cage_positions": cage[:-1]},
+            {"high": high_mesh, "cage_positions": bad_cage},
+            {"high": high_mesh, "skew": skew[:-1]},
+            {"high": high_mesh, "skew": skew + 1.5},
+            {"high": high_mesh, "skew": skew - 0.1},
+            {"high": high_mesh, "maps": ["ID"]},  # ID needs ids
+            {"high": high_mesh, "maps": ["ID"], "ids": np.zeros(2, dtype=np.int32)},  # one per high face
+            {"high": high_mesh, "maps": ["COLOR"]},
+            {"high": high_mesh, "maps": ["COLOR"], "colors": np.zeros(3 * 4, dtype=np.float32)},
+            {"high": high_mesh, "maps": ["COLOR"], "colors": np.full(4 * 4, math.inf, dtype=np.float32)},
+        ]
+        for case in cases:
+            kwargs = {"maps": ["MISSED"], **case}
+            maps = kwargs.pop("maps")
+            with self.assertRaises(ValueError, msg=str(case.keys())):
+                _ = bake(low_mesh, "UVMap", 8, 8, maps, low_matrix=m, **kwargs)  # pyright: ignore[reportArgumentType]
+        with self.assertRaises(TypeError):
+            _ = bake(low_mesh, "UVMap", 8, 8, ["ID"], low_matrix=m, high=high_mesh,
+                     ids=np.zeros(1, dtype=np.float32))
+        self.assertEqual(set(bake(low_mesh, "UVMap", 8, 8, ["MISSED", "ID", "COLOR"], low_matrix=m, high=high_mesh,
+                                  ids=np.zeros(1, dtype=np.int32), colors=np.ones(16, dtype=np.float32))),
+                         {"MISSED", "ID", "COLOR"})
 
 
 class OcclusionTest(unittest.TestCase):

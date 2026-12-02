@@ -368,6 +368,87 @@ static PyObject *py_uv_rasterize(PyObject * /*self*/, PyObject *args, PyObject *
   return Py_BuildValue("(NN)", image, coverage);
 }
 
+PyDoc_STRVAR(
+    /* Wrap. */
+    py_uv_dilate_doc,
+    ".. function:: uv_dilate(pixels, width, height, channels, padding)\n"
+    "\n"
+    "   Pad an image whose empty texels hold NaN: each texel with a NaN channel, within\n"
+    "   ``padding`` pixels (exact Euclidean) of a texel without one, takes all the channels of\n"
+    "   the nearest such texel. For compositing several bakes made with ``uncovered=nan`` and\n"
+    "   padding them once. Texels farther out stay as they are. Images are row-major.\n"
+    "\n"
+    "   :arg pixels: float32 buffer of ``width * height * channels`` values.\n"
+    "   :arg channels: Values per texel (1-64).\n"
+    "   :arg padding: How far to fill, in pixels (0: nothing).\n"
+    "   :return: The padded image, float32 bytes of the same size.\n"
+    "   :rtype: bytes\n");
+static PyObject *py_uv_dilate(PyObject * /*self*/, PyObject *args, PyObject *kw)
+{
+  PyObject *py_pixels = nullptr;
+  int width = 0, height = 0, channels = 0, padding = 0;
+  static const char *kwlist[] = {"pixels", "width", "height", "channels", "padding", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args,
+                                   kw,
+                                   "Oiiii:uv_dilate",
+                                   const_cast<char **>(kwlist),
+                                   &py_pixels,
+                                   &width,
+                                   &height,
+                                   &channels,
+                                   &padding))
+  {
+    return nullptr;
+  }
+  if (channels < 1 || channels > MAX_CHANNELS) {
+    return value_error("channels must be between 1 and %d, not %d", MAX_CHANNELS, channels);
+  }
+  if (width < 1 || height < 1 || int64_t(width) * height > MAX_IMAGE_PIXELS) {
+    return value_error(
+        "width and height must be at least 1 and give at most %lld pixels, not %d x %d",
+        (long long)MAX_IMAGE_PIXELS,
+        width,
+        height);
+  }
+  if (int64_t(width) * height * channels > MAX_FLOATS) {
+    return value_error("%d x %d pixels x %d channels is more than %lld floats (4 GiB)",
+                       width,
+                       height,
+                       channels,
+                       (long long)MAX_FLOATS);
+  }
+  if (padding < 0) {
+    return value_error("padding must not be negative, not %d", padding);
+  }
+  const int64_t num = int64_t(width) * height;
+  PyBuf pixels_buf;
+  if (!pixels_buf.acquire(py_pixels, 'f', num * channels, "pixels")) {
+    return nullptr;
+  }
+  if (pixels_buf.size() != num * channels) {
+    return value_error("pixels: expected %lld floats (%d x %d x %d), got %lld",
+                       (long long)(num * channels),
+                       width,
+                       height,
+                       channels,
+                       (long long)pixels_buf.size());
+  }
+  const Span<float> source = pixels_buf.span<float>();
+  Array<float> pixels(source.size());
+  Py_BEGIN_ALLOW_THREADS;
+  pixels.as_mutable_span().copy_from(source);
+  Array<bool> covered(num);
+  threading::parallel_for(IndexRange(num), 4096, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      const float *texel = &pixels[i * channels];
+      covered[i] = std::none_of(texel, texel + channels, [](float v) { return std::isnan(v); });
+    }
+  });
+  pad_texels(covered, width, height, padding, channels, pixels);
+  Py_END_ALLOW_THREADS;
+  return bytes_from(pixels.as_span());
+}
+
 #ifdef __GNUC__
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wcast-function-type"
@@ -378,6 +459,7 @@ PyMethodDef uv_raster_methods[] = {
      (PyCFunction)py_uv_rasterize,
      METH_VARARGS | METH_KEYWORDS,
      py_uv_rasterize_doc},
+    {"uv_dilate", (PyCFunction)py_uv_dilate, METH_VARARGS | METH_KEYWORDS, py_uv_dilate_doc},
     {nullptr, nullptr, 0, nullptr},
 };
 

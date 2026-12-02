@@ -85,6 +85,7 @@ def uv_rasterize(
     face_mask: Any = None,
     face_priority: Any = None,
 ) -> tuple[bytes, bytes]: ...
+def uv_dilate(pixels: Any, width: int, height: int, channels: int, padding: int) -> bytes: ...
 def voxel_bind(
     mesh: Mesh,
     bones: Any,
@@ -106,12 +107,17 @@ def bake_mesh_maps(
     high: Mesh | None = None,
     high_matrix: _Matrix | None = None,
     cage_extrusion: float = 0.0,
+    cage_positions: Any = None,
+    skew: Any = None,
     max_distance: float = 0.0,
     ao_distance: float = 0.0,
     samples: int = 64,
     tangents: Any = None,
+    ids: Any = None,
+    colors: Any = None,
     seed: int = 0,
     padding: int = 4,
+    uncovered: float = 0.0,
 ) -> dict[str, bytes]: ...
 def checkpoint_push(name: str, context: Context, /) -> int: ...
 def checkpoint_restore(name: str, context: Context, /) -> None: ...
