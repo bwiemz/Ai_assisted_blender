@@ -22,6 +22,13 @@ from .builder import (
 )
 from .face_shapes import ARKIT_52, add_arkit_shapes
 from .markers import MARKERS, markers_from_mesh
+from .rbf import (
+    KERNELS,
+    add_pose_driver,
+    export_pose_drivers,
+    make_corrective,
+    volume_fix,
+)
 from .secondary import chains_from_curves, chains_from_strips
 from .springbone import (
     Capsule,
@@ -38,6 +45,7 @@ from .springbone import (
 __all__ = (
     "ARKIT_52",
     "HUMANOID_UE",
+    "KERNELS",
     "MARKERS",
     "BoneSpec",
     "Capsule",
@@ -47,15 +55,18 @@ __all__ = (
     "TwistSpec",
     "add_arkit_shapes",
     "add_chain",
+    "add_pose_driver",
     "build_rig",
     "builder",
     "chains_from_curves",
     "chains_from_strips",
     "clear_colliders",
     "clear_springs",
+    "export_pose_drivers",
     "export_springbones",
     "face_shapes",
     "fit_capsules",
+    "make_corrective",
     "markers",
     "markers_from_mesh",
     "rbf",
@@ -64,4 +75,5 @@ __all__ = (
     "set_spring",
     "simulate_springs",
     "springbone",
+    "volume_fix",
 )

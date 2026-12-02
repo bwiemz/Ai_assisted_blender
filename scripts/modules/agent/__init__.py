@@ -33,8 +33,10 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import sys
+from collections.abc import Callable
 from types import ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 from _agent import __version__ as core_version
 
@@ -81,38 +83,150 @@ def __getattr__(name: str) -> ModuleType:
     raise AttributeError(f"module 'agent' has no attribute {name!r}")
 
 
-def _public_members(module: ModuleType) -> list[tuple[str, object]]:
+#: Longest value shown in full in a signature or a module listing.
+_SHORT = 80
+#: Longest value shown for a constant asked for by name.
+_LONG = 4000
+
+
+class _Shown:
+    """Stands in for a value in a signature, printed as ``text``."""
+
+    def __init__(self, text: str) -> None:
+        self.text: str = text
+
+    @override
+    def __repr__(self) -> str:
+        return self.text
+
+
+def _defined_in(value: object, module: ModuleType) -> bool:
+    return str(getattr(value, "__module__", module.__name__)).startswith(module.__name__)
+
+
+def _public_names(module: ModuleType) -> list[str]:
     names = getattr(module, "__all__", None)
     if names is None:
         names = [n for n in vars(module) if not n.startswith("_")]
+    return [str(n) for n in names]
+
+
+def _public_members(module: ModuleType) -> list[tuple[str, object]]:
+    """Functions and classes defined in ``module`` (or its own submodules), in ``__all__`` order."""
     members: list[tuple[str, object]] = []
-    for name in names:
+    for name in _public_names(module):
         value = getattr(module, name, None)
-        defined_here = getattr(value, "__module__", module.__name__).startswith(module.__name__)
-        if (inspect.isfunction(value) or inspect.isclass(value)) and defined_here:
+        if (inspect.isfunction(value) or inspect.isclass(value)) and _defined_in(value, module):
             members.append((name, value))
     return members
 
 
-def _signature(value: object) -> str:
+def _constants(module: ModuleType) -> list[tuple[str, object]]:
+    """Public data in ``module``'s ``__all__`` (tables such as ``BRUSHES``)."""
+    names = getattr(module, "__all__", ())
+    found: list[tuple[str, object]] = []
+    for name in names:
+        value = getattr(module, name, None)
+        if value is not None and not callable(value) and not isinstance(value, ModuleType):
+            found.append((str(name), value))
+    return found
+
+
+def _submodules(module: ModuleType) -> list[tuple[str, ModuleType]]:
+    return [(name, value) for name in _public_names(module)
+            if isinstance(value := getattr(module, name, None), ModuleType) and _defined_in(value, module)]
+
+
+def _value_text(value: object, limit: int) -> str:
+    text = repr(value)
+    if len(text) <= limit:
+        return text
+    size = f", {len(value)} items" if isinstance(value, (dict, list, tuple, set, frozenset)) else ""
+    return f"{text[:limit]}... ({type(value).__name__}{size})"
+
+
+def _short_default(value: Callable[..., object], default: object) -> object:
+    """A long default by the name of the module constant it is, else elided."""
+    if default is inspect.Parameter.empty or len(repr(default)) <= _SHORT:
+        return default
+    module = sys.modules.get(str(getattr(value, "__module__", "")))
+    for name, constant in vars(module).items() if module is not None else ():
+        if constant is default and not name.startswith("_"):
+            return _Shown(name)
+    return _Shown("...")
+
+
+def _signature(value: object, *, drop_self: bool = False) -> str:
+    if not callable(value):
+        return ""
     try:
-        return str(inspect.signature(value))  # pyright: ignore[reportArgumentType]
+        sig = inspect.signature(value)
     except (TypeError, ValueError):
         return "(...)"
+    parameters = [p.replace(default=_short_default(value, p.default)) for p in sig.parameters.values()]
+    if drop_self and parameters and parameters[0].name in {"self", "cls"}:
+        parameters = parameters[1:]
+    return str(sig.replace(parameters=parameters))
+
+
+def _summary(value: object) -> str:
+    return (inspect.getdoc(value) or "").split("\n", 1)[0]
+
+
+def _methods(cls: type) -> list[tuple[str, object]]:
+    found: list[tuple[str, object]] = []
+    for name, member in vars(cls).items():
+        if name.startswith("_"):
+            continue
+        if isinstance(member, (staticmethod, classmethod)):
+            found.append((name, member.__func__))
+        elif inspect.isfunction(member) or isinstance(member, property):
+            found.append((name, member))
+    return found
+
+
+def _describe(path: str, value: object) -> str:
+    if isinstance(value, ModuleType):
+        lines = [f"{path}: {inspect.getdoc(value) or ''}", ""]
+        lines += [f"- {name}{_signature(member)}: {_summary(member)}" for name, member in _public_members(value)]
+        constants = _constants(value)
+        if constants:
+            lines += ["", "Constants (ask for one by name for its full value):"]
+            lines += [f"- {name} = {_value_text(constant, _SHORT)}" for name, constant in constants]
+        modules = _submodules(value)
+        if modules:
+            lines += ["", "Submodules:"] + [f"- {name}: {_summary(module)}" for name, module in modules]
+        return "\n".join(lines)
+    if inspect.isclass(value):
+        lines = [f"{path}{_signature(value)}", "", inspect.getdoc(value) or ""]
+        methods = _methods(value)
+        if methods:
+            lines += ["", "Methods (ask for one by name for its full docstring):"]
+            for name, member in methods:
+                kind = " (property)" if isinstance(member, property) else _signature(member, drop_self=True)
+                lines.append(f"- {name}{kind}: {_summary(member)}")
+        return "\n".join(lines)
+    if callable(value) or isinstance(value, property):
+        return f"{path}{_signature(value, drop_self=True)}\n\n{inspect.getdoc(value) or ''}"
+    return f"{path} = {_value_text(value, _LONG)}"
 
 
 def docs(topic: str | None = None) -> str:
     """
     Return reference text for the agent toolkit.
 
-    :param topic: None for the overview, a submodule name ("sculpt") for its public functions
-        with one-line summaries, or "module.function" for one function's full docstring.
+    :param topic: None for the overview; a submodule ("sculpt", or "rig.rbf") for its
+        functions, classes and constants with one-line summaries; a class
+        ("texture.LayerStack") for its docstring and methods; a function or method
+        ("sculpt.stroke", "texture.LayerStack.add_image") for its full docstring; or a constant
+        ("skin.MOTIONS") for its value.
+    :raises ValueError: For an unknown or private name.
     """
     if topic is None:
         lines = [f"agent (core {core_version})", "", inspect.cleandoc(__doc__ or "")]
         return "\n".join(lines)
 
-    module_name, _, member = topic.partition(".")
+    module_name, _, rest = topic.partition(".")
     if module_name not in SUBMODULES:
         raise ValueError(f"unknown topic {topic!r}; submodules: {', '.join(SUBMODULES)}")
     try:
@@ -120,14 +234,12 @@ def docs(topic: str | None = None) -> str:
     except ImportError as ex:
         return f"agent.{module_name} is not available in this build: {ex}"
 
-    if member:
-        value = getattr(module, member, None)
-        if value is None:
-            raise ValueError(f"agent.{module_name} has no {member!r}")
-        return f"agent.{topic}{_signature(value)}\n\n{inspect.getdoc(value) or ''}"
-
-    lines = [f"agent.{module_name}: {inspect.getdoc(module) or ''}", ""]
-    for name, value in _public_members(module):
-        summary = (inspect.getdoc(value) or "").split("\n", 1)[0]
-        lines.append(f"- {name}{_signature(value)}: {summary}")
-    return "\n".join(lines)
+    value: object = module
+    path = f"agent.{module_name}"
+    for part in rest.split(".") if rest else ():
+        public = part in _public_names(value) if isinstance(value, ModuleType) else hasattr(value, part)
+        if not part or part.startswith("_") or not public:
+            raise ValueError(f"{path} has no {part!r}")
+        value = getattr(value, part)
+        path = f"{path}.{part}"
+    return _describe(path, value)
