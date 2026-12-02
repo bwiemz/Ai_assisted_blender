@@ -10,6 +10,7 @@
 import ast
 import json
 import shutil
+import struct
 import tempfile
 import unittest
 from collections.abc import Sequence
@@ -137,6 +138,12 @@ def key_action(rig: bpy.types.Object, name: str, bone: str, last: int) -> bpy.ty
     data.action = None
     pose.rotation_euler = (0.0, 0.0, 0.0)
     return action
+
+
+def crate_marker_telling(manifest_path: Path) -> bool:
+    """Whether the main mesh of the export at ``manifest_path`` has a marker that shows a mirror."""
+    manifest = json.loads(manifest_path.read_text())
+    return bool(manifest["files"][0]["meshes"][0]["marker_telling"])
 
 
 def checks_of(report: dict[str, Any], file: str, name: str) -> dict[str, Any]:
@@ -273,6 +280,88 @@ class ExportEnginesTest(unittest.TestCase):
         assert data is not None and data.action is not None
         start, end = data.action.frame_range
         self.assertEqual(round(end - start) + 1, 31)
+
+    def test_guards_keep_scene_and_folder_sound(self) -> None:
+        obj = crate()
+        out = self.folder / "guards"
+        # A bad socket is caught before the LOD levels it came with are made.
+        with self.assertRaises(ValueError):
+            _ = export.export_asset([obj], target="GODOT", out_dir=str(out), lods=(1.0, 0.5),
+                                    sockets=[{"name": "not a name"}])
+        self.assertIsNone(bpy.data.objects.get("Crate_LOD1"))
+        with self.assertRaises(TypeError):
+            _ = export.export_asset([obj], target="GODOT", out_dir=str(out), check_first=cast(bool, cast(object, "false")))
+        units = bpy.context.scene.unit_settings
+        units.scale_length = 0.01
+        with self.assertRaisesRegex(ValueError, "Unit Scale"):
+            _ = export.export_asset([obj], target="GODOT", out_dir=str(out))
+        units.scale_length = 1.0
+        self.assertFalse(out.exists())
+
+        # An unselectable object is exported all the same and stays unselectable.
+        obj.hide_select = True
+        manifest = export.export_asset([obj], target="GODOT", out_dir=str(out), lods=(1.0, 0.5, 0.25))
+        self.assertTrue(obj.hide_select)
+        self.assertTrue(export.verify(manifest["manifest_path"])["ok"])
+        self.assertTrue((out / "Crate_LOD2.glb").is_file())
+        # Again with one level fewer: the dropped level's file goes.
+        manifest = export.export_asset([obj], target="GODOT", out_dir=str(out), lods=(1.0, 0.5))
+        self.assertFalse((out / "Crate_LOD2.glb").exists())
+        self.assertTrue(export.verify(manifest["manifest_path"])["ok"])
+        # Another asset's export does not go into the same folder.
+        with self.assertRaisesRegex(ValueError, "own folder"):
+            _ = export.export_asset([crate("Barrel")], target="GODOT", out_dir=str(out), lods=False)
+        self.assertEqual(json.loads((out / "manifest.json").read_text())["name"], "Crate")
+
+        # Malformed manifests are refused; a damaged file is a failed check.
+        bad = json.loads((out / "manifest.json").read_text())
+        bad["files"][0]["path"] = "../Crate.glb"
+        (out / "escape.json").write_text(json.dumps(bad))
+        with self.assertRaisesRegex(ValueError, "file name"):
+            _ = export.verify(str(out / "escape.json"))
+        bad["files"] = [f for f in bad["files"] if f["role"] != "mesh"]
+        (out / "meshless.json").write_text(json.dumps(bad))
+        with self.assertRaisesRegex(ValueError, "no mesh file"):
+            _ = export.verify(str(out / "meshless.json"))
+        # A sound GLB container whose mesh points at accessors the file lacks.
+        document = json.dumps({"asset": {"version": "2.0"}, "nodes": [{"name": "Crate_LOD1", "mesh": 0}],
+                               "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}]}).encode()
+        document += b" " * (-len(document) % 4)
+        (out / "Crate_LOD1.glb").write_bytes(struct.pack("<4sII", b"glTF", 2, 20 + len(document))
+                                             + struct.pack("<I4s", len(document), b"JSON") + document)
+        report = export.verify(manifest["manifest_path"])
+        self.assertIn(("Crate_LOD1.glb", "readable"), {(c["file"], c["check"]) for c in report["failed"]})
+
+        # A plain cube's marker cannot show a mirror, and the report says so.
+        mesh = bpy.data.meshes.new("Cube")
+        bm = bmesh.new()
+        _ = bmesh.ops.create_cube(bm, size=1.0)
+        bm.to_mesh(mesh)
+        bm.free()
+        cube = link(bpy.data.objects.new("Cube", mesh))
+        manifest = export.export_asset([cube], target="GODOT", out_dir=str(self.folder / "cube"), lods=False)
+        self.assertFalse(manifest["files"][0]["meshes"][0]["marker_telling"])
+        self.assertTrue(crate_marker_telling(self.folder / "guards" / "manifest.json"))
+        forward = checks_of(export.verify(manifest["manifest_path"]), "Cube.glb", "forward Cube")
+        self.assertIn("cannot see", forward["message"])
+
+    def test_tweak_mode_is_refused_and_scene_restored(self) -> None:
+        rig, body = rig_and_body()
+        walk = key_action(rig, "Walk", "spine", 11)
+        data = rig.animation_data
+        assert data is not None
+        track = data.nla_tracks.new()
+        strip = track.strips.new("Walk", 1, walk)
+        strip.select = track.select = True
+        data.use_tweak_mode = True
+        self.assertTrue(data.use_tweak_mode)
+        frames = (bpy.context.scene.frame_start, bpy.context.scene.frame_end)
+        with self.assertRaisesRegex(ValueError, "tweak mode"):
+            _ = export.export_asset([body], target="UE5", out_dir=str(self.folder / "tweak"), animations=["Walk"])
+        self.assertEqual(rig.name, "Rig")  # named "Armature" for the export, then back
+        self.assertTrue(data.use_tweak_mode)
+        self.assertEqual((bpy.context.scene.frame_start, bpy.context.scene.frame_end), frames)
+        self.assertFalse((self.folder / "tweak" / "manifest.json").exists())
 
     def test_godot_gltf_roundtrip(self) -> None:
         obj = crate()

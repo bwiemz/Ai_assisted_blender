@@ -19,7 +19,7 @@ import os
 import shutil
 import struct
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -35,7 +35,7 @@ from ._read import read as read_file
 from ._records import armature_of, owned, record
 from ._unreal import unreal_script
 from .checks import TARGETS, Issue, check
-from .collision import COLLISION_KINDS, add_socket, make_collision
+from .collision import COLLISION_KINDS, add_socket, make_collision, socket_args
 from .lod import make_lods
 
 __all__ = ("EXPORT_SETTINGS", "MANIFEST_FORMAT", "export_asset", "verify")
@@ -336,6 +336,12 @@ def _expect_mesh(obj: bpy.types.Object, node: str, target: str) -> dict[str, Any
     marker = int(np.lexsort((-rounded[:, 0], -rounded[:, 2], rounded[:, 1]))[0])
     out["bounds"] = [engine.min(axis=0).tolist(), engine.max(axis=0).tolist()]
     out["marker"] = engine[marker].tolist()
+    # A mirror in X or Y, or a half turn about Z, that maps the marker onto another vertex would
+    # put a vertex where the marker should be: on such a mesh the marker cannot show it.
+    point = world[marker]
+    images = point * np.array([[-1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, -1.0, 1.0]])
+    gaps = np.min(np.linalg.norm(world[None, :, :] - images[:, None, :], axis=2), axis=1)
+    out["marker_telling"] = bool(np.all(gaps > 1e-4 * span))
     return out
 
 
@@ -370,6 +376,12 @@ def _bones(armature: bpy.types.Object, file_format: str, exported: Sequence[bpy.
 # Scene state for the export
 
 
+def _layer_objects(view_layer: bpy.types.ViewLayer) -> list[bpy.types.Object]:
+    """The view layer's objects. Until the layer syncs (a depsgraph update), objects removed since
+    show up as None: those are skipped."""
+    return [obj for obj in cast(Iterable[bpy.types.Object | None], view_layer.objects) if obj is not None]
+
+
 class _Session:
     """Scene state an export changes for a while (selection, visibility, names, the frame range,
     the armature's action), put back by ``restore``."""
@@ -377,11 +389,11 @@ class _Session:
     def __init__(self) -> None:
         self.scene: bpy.types.Scene = bpy.context.scene
         self.view_layer: bpy.types.ViewLayer = bpy.context.view_layer
-        self.selected: list[bpy.types.Object] = [o for o in self.view_layer.objects if o.select_get()]
+        self.selected: list[bpy.types.Object] = [o for o in _layer_objects(self.view_layer) if o.select_get()]
         self.active: bpy.types.Object | None = self.view_layer.objects.active
         self.frames: tuple[int, int, int] = (self.scene.frame_start, self.scene.frame_end, self.scene.frame_current)
         self.names: list[tuple[bpy.types.Object, str]] = []
-        self.hidden: dict[bpy.types.Object, tuple[bool, bool]] = {}
+        self.hidden: dict[bpy.types.Object, tuple[bool, bool, bool]] = {}
         self.animation: tuple[bpy.types.Object, bool, Any, Any, bool] | None = None
 
     def rename(self, obj: bpy.types.Object, name: str) -> None:
@@ -402,29 +414,32 @@ class _Session:
             raise ValueError(f"could not name {obj.name!r} {name!r} for the export (linked data?)")
 
     def select(self, objects: Sequence[bpy.types.Object]) -> None:
-        for obj in self.view_layer.objects:
+        for obj in _layer_objects(self.view_layer):
             if obj.select_get():
                 obj.select_set(False)
         for obj in objects:
             if self.view_layer.objects.get(obj.name) is None:
                 raise ValueError(f"{obj.name!r} is not in the current view layer")
             if obj not in self.hidden:
-                self.hidden[obj] = (obj.hide_get(), obj.hide_viewport)
+                self.hidden[obj] = (obj.hide_get(), obj.hide_viewport, obj.hide_select)
             obj.hide_viewport = False
+            obj.hide_select = False  # an unselectable object would be left out of the file
             obj.hide_set(False)
             obj.select_set(True)
             if not obj.visible_get():
                 raise ValueError(f"{obj.name!r} is hidden by its collection: show the collection to export it")
+            if not obj.select_get():
+                raise ValueError(f"{obj.name!r} cannot be selected for the export (its collection is unselectable?)")
         self.view_layer.objects.active = objects[0] if objects else None
 
     def play(self, armature: bpy.types.Object, action: bpy.types.Action, slot: bpy.types.ActionSlot,
              frames: tuple[int, int]) -> None:
         data = armature.animation_data
+        if data is not None and data.use_tweak_mode:
+            raise ValueError(f"{armature.name!r} is in NLA tweak mode: leave it to export actions")
         if self.animation is None:
             self.animation = (armature, data is not None, data.action if data else None,
                               data.action_slot if data else None, data.use_nla if data else True)
-        if data is not None and data.use_tweak_mode:
-            raise ValueError(f"{armature.name!r} is in NLA tweak mode: leave it to export actions")
         data = armature.animation_data or armature.animation_data_create()
         assert data is not None
         data.use_nla = False
@@ -433,30 +448,60 @@ class _Session:
         self.scene.frame_start, self.scene.frame_end = frames
 
     def restore(self) -> None:
-        if self.animation is not None:
-            armature, had, action, slot, use_nla = self.animation
-            data = armature.animation_data
-            if data is not None:
-                if had:
-                    data.action = action
-                    if action is not None and slot is not None:
-                        data.action_slot = slot
-                    data.use_nla = use_nla
-                else:
-                    armature.animation_data_clear()
-        self.scene.frame_start, self.scene.frame_end = self.frames[0], self.frames[1]
-        self.scene.frame_set(self.frames[2])
+        """Put back what the export changed, each part on its own: when one fails the rest still
+        run, and the first failure is raised at the end."""
+        errors: list[Exception] = []
+
+        def attempt(step: Callable[[], object]) -> None:
+            try:
+                _ = step()
+            except Exception as ex:  # noqa: BLE001 - every step runs; the first failure is raised below
+                errors.append(ex)
+
+        attempt(self._restore_animation)
+        attempt(lambda: setattr(self.scene, "frame_start", self.frames[0]))
+        attempt(lambda: setattr(self.scene, "frame_end", self.frames[1]))
+        attempt(lambda: self.scene.frame_set(self.frames[2]))
         for obj, name in reversed(self.names):
-            obj.name = name
-        for obj, (hidden, disabled) in self.hidden.items():
-            obj.hide_viewport = disabled
-            obj.hide_set(hidden)
-        for obj in self.view_layer.objects:
+            attempt(lambda obj=obj, name=name: setattr(obj, "name", name))
+        for obj, (hidden, disabled, _) in self.hidden.items():
+            attempt(lambda obj=obj, disabled=disabled: setattr(obj, "hide_viewport", disabled))
+            attempt(lambda obj=obj, hidden=hidden: obj.hide_set(hidden))
+        for obj in _layer_objects(self.view_layer):
             if obj.select_get():
-                obj.select_set(False)
+                attempt(lambda obj=obj: obj.select_set(False))
         for obj in self.selected:
+            attempt(lambda obj=obj: self._reselect(obj))
+        for obj, (_, _, unselectable) in self.hidden.items():
+            attempt(lambda obj=obj, unselectable=unselectable: setattr(obj, "hide_select", unselectable))
+        attempt(lambda: setattr(self.view_layer.objects, "active", self.active))
+        if errors:
+            raise errors[0]
+
+    @staticmethod
+    def _reselect(obj: bpy.types.Object) -> None:
+        """Select ``obj`` again, unselectable or not (it was selected before the export)."""
+        unselectable = obj.hide_select
+        obj.hide_select = False
+        try:
             obj.select_set(True)
-        self.view_layer.objects.active = self.active
+        finally:
+            obj.hide_select = unselectable
+
+    def _restore_animation(self) -> None:
+        if self.animation is None:
+            return
+        armature, had, action, slot, use_nla = self.animation
+        data = armature.animation_data
+        if data is None:
+            return
+        if had:
+            data.action = action
+            if action is not None and slot is not None:
+                data.action_slot = slot
+            data.use_nla = use_nla
+        else:
+            armature.animation_data_clear()
 
 
 def _wrote(result: object, path: Path) -> None:
@@ -555,21 +600,38 @@ def _socket_entry(socket: bpy.types.Object, target: str) -> dict[str, Any]:
             "of": str(data.get("of", "")), "bone": str(data.get("bone", "")), "location": location}
 
 
-def _make_requested(asset: _Asset, lods: object, collision: object, sockets: object) -> None:
-    """Make the LOD levels, collision and sockets the call asks for."""
+@dataclass
+class _Requested:
+    """What the call asks to make before exporting, every argument already checked."""
+
+    ratios: Sequence[float] | None
+    collision: str | None
+    sockets: list[tuple[bpy.types.Object, str, Any, str | None]]  # owner, name, location, bone
+
+
+def _requested(asset: _Asset, lods: object, collision: object, sockets: object) -> _Requested:
+    """Check the LOD ratios, collision and sockets the call asks to make before any is made, so a
+    bad argument leaves the scene as it was."""
+    ratios: Sequence[float] | None = None
     if not isinstance(lods, bool):
         if isinstance(lods, (str, bytes)) or not isinstance(lods, Sequence):
             raise TypeError(f"lods must be True, False or LOD ratios, not {type(lods).__name__}")
-        for mesh in asset.meshes:
-            _ = make_lods(mesh, ratios=cast(Sequence[float], lods))
+        ratios = cast(Sequence[float], lods)
+    kind: str | None = None
     if isinstance(collision, str):
-        for mesh in asset.meshes:
-            _ = make_collision(mesh, kind=collision)
+        if collision.upper() not in COLLISION_KINDS:
+            raise ValueError(f"collision must be one of {', '.join(COLLISION_KINDS)}, not {collision!r}")
+        kind = collision.upper()
     elif collision is not None and not isinstance(collision, bool):
         raise TypeError(f"collision must be None, False or a kind ({', '.join(COLLISION_KINDS)}), "
                         f"not {type(collision).__name__}")
+    if asset.kind != "static" and collision is not False and (
+            kind is not None or any(owned(m.name, "agent_collision") for m in asset.meshes)):
+        raise ValueError("collision meshes are for static meshes; skeletal meshes collide through a physics asset "
+                         "(collision=False leaves them out)")
     if isinstance(sockets, (str, bytes)) or not isinstance(sockets, Iterable):
         raise TypeError(f"sockets must be a list of {{name, location, bone}}, not {type(sockets).__name__}")
+    specs: list[tuple[bpy.types.Object, str, Any, str | None]] = []
     for spec in sockets:
         if not isinstance(spec, Mapping):
             raise TypeError(f"a socket must be {{name, location, bone}}, not {type(spec).__name__}")
@@ -577,13 +639,75 @@ def _make_requested(asset: _Asset, lods: object, collision: object, sockets: obj
         unknown = set(fields) - {"name", "location", "bone"}
         if unknown:
             raise ValueError(f"unknown socket fields {sorted(unknown)}; fields: name, location, bone")
-        socket_name = fields.get("name")
+        socket_name, location, bone = fields.get("name"), fields.get("location"), fields.get("bone")
         if not isinstance(socket_name, str):
             raise TypeError(f"a socket needs a name, not {socket_name!r}")
-        owner = asset.armature if fields.get("bone") else asset.meshes[0]
+        owner = asset.armature if bone is not None else asset.meshes[0]
         if owner is None:
             raise ValueError(f"socket {socket_name!r} names a bone, but the asset has no armature")
-        _ = add_socket(owner, socket_name, location=fields.get("location"), bone=fields.get("bone"))
+        _ = socket_args(owner, socket_name, location, bone)
+        if any(socket_name == s[1] for s in specs):
+            raise ValueError(f"two sockets are named {socket_name!r}")
+        specs.append((owner, socket_name, location, cast(str | None, bone)))
+    return _Requested(ratios, kind, specs)
+
+
+def _make(asset: _Asset, requested: _Requested) -> None:
+    """Make the LOD levels, collision and sockets ``requested`` holds."""
+    if requested.ratios is not None:
+        for mesh in asset.meshes:
+            _ = make_lods(mesh, ratios=requested.ratios)
+    if requested.collision is not None:
+        for mesh in asset.meshes:
+            _ = make_collision(mesh, kind=requested.collision)
+    for owner, socket_name, location, bone in requested.sockets:
+        _ = add_socket(owner, socket_name, location=location, bone=bone)
+
+
+def _unit_settings(scene: bpy.types.Scene) -> None:
+    """Refuse unit settings the exporters would scale by: the expectations take 1 unit as 1 m."""
+    units = scene.unit_settings
+    if units.system == 'NONE' or abs(units.scale_length - 1.0) > 1e-9:
+        raise ValueError(f"the scene's units must be metric or imperial with Unit Scale 1, not {units.system} with "
+                         f"{units.scale_length:g}: the FBX exporter scales by them, and the engines take one "
+                         "Blender unit as a metre")
+
+
+def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
+    """
+    Move the staged files into ``folder``: the asset's files, then the import script, then
+    ``manifest.json``, so a manifest is never newer than its files. Files the asset's previous
+    manifest listed and this one does not (a dropped LOD level, a renamed action) are removed. A
+    folder holding another asset's export is refused: one asset per folder.
+    """
+    old_path = folder / "manifest.json"
+    stale: list[Path] = []
+    if old_path.is_file():
+        try:
+            old = cast(object, json.loads(old_path.read_text(encoding="utf-8")))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as ex:
+            raise ValueError(f"{str(old_path)!r} is not a readable manifest: move it or export elsewhere ({ex})") from ex
+        if not isinstance(old, dict) or cast(dict[str, Any], old).get("format") != MANIFEST_FORMAT:
+            raise ValueError(f"{str(old_path)!r} is not an export manifest: export into another folder")
+        previous = cast(dict[str, Any], old)
+        if previous.get("name") != manifest["name"] or previous.get("target") != manifest["target"]:
+            raise ValueError(f"{str(folder)!r} holds the {previous.get('target')} export of {previous.get('name')!r}: "
+                             "export each asset into its own folder")
+        keep = {item.name for item in staging.iterdir()}
+        listed = [*(str(f.get("path", "")) for f in previous.get("files", []) if isinstance(f, dict)),
+                  *(str(t) for t in cast(dict[str, Any], previous.get("textures") or {}).values()),
+                  str(previous.get("script") or "")]
+        for name in listed:
+            if name and name not in keep and Path(name).name == name:  # a bare file name in this folder
+                stale.append(folder / name)
+    staged = sorted(staging.iterdir(), key=lambda p: (p.name == "manifest.json", p.suffix == ".py", p.name))
+    for item in staged:
+        if (folder / item.name).is_dir():
+            raise ValueError(f"{str(folder / item.name)!r} is a folder: the export would write a file there")
+    for item in staged:
+        os.replace(item, folder / item.name)
+    for path in stale:
+        path.unlink(missing_ok=True)
 
 
 def export_asset(
@@ -624,8 +748,12 @@ def export_asset(
 
     Action files hold the skeleton (deform bones and their parents) and the action baked on every
     frame of its range, no mesh. Files are written to a staging folder first and moved into
-    ``out_dir`` only when all were written. The scene's selection, names, frame range and actions
-    are as before afterwards; LOD levels, collision and sockets the call asked for stay made.
+    ``out_dir`` only when all were written, ``manifest.json`` last; files an earlier export of the
+    same asset listed and this one does not are removed. One asset per folder: a folder holding
+    another asset's export is refused. The scene's selection, names, visibility, frame range and
+    actions are as before afterwards; LOD levels, collision and sockets the call asked for stay
+    made (every argument is checked before any is). The scene's units must be metric or imperial
+    with Unit Scale 1: the engines take one Blender unit as a metre.
 
     :param target: ``UE5``, ``UNITY`` or ``GODOT``.
     :param lods: True: the levels ``make_lods`` made; False: none; ratios: make them first.
@@ -646,16 +774,20 @@ def export_asset(
     target = target.upper()
     if not isinstance(out_dir, str) or not out_dir.strip():  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise ValueError(f"out_dir must name a folder, not {out_dir!r}")
+    if not isinstance(cast(object, check_first), bool):  # MCP callers send any JSON type
+        raise TypeError(f"check_first must be true or false, not {check_first!r}")
+    _unit_settings(bpy.context.scene)
     asset = _gather(objects)
     stem = _asset_name(name, asset)
     actions = _actions(asset, animations)
+    requested = _requested(asset, lods, collision, sockets)
     parts = [*asset.meshes, *([asset.armature] if asset.armature is not None else [])]
     issues: list[Issue] = check(parts, target=target)
     blocking = [issue for issue in issues if issue.code in _BLOCKING]
     if check_first and blocking:
         raise ValueError("the engine would show these broken (agent.export.fix mends influences; "
                          "check_first=False exports anyway): " + "; ".join(i.message for i in blocking))
-    _make_requested(asset, lods, collision, sockets)
+    _make(asset, requested)
     levels = _levels(asset.meshes) if lods is not False else []
     hulls = [] if collision is False else [h for m in asset.meshes for h in sorted(owned(m.name, "agent_collision"),
                                                                                    key=lambda o: o.name)]
@@ -671,8 +803,7 @@ def export_asset(
             manifest["script"] = f"import_{stem}.py"
             (staging / manifest["script"]).write_text(unreal_script(manifest, str(folder)), encoding="utf-8")
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        for item in sorted(staging.iterdir()):
-            os.replace(item, folder / item.name)
+        _publish(staging, folder, manifest)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return {**manifest, "manifest_path": str(folder / "manifest.json")}
@@ -778,8 +909,13 @@ def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[d
             manifest["files"].append(entry(anim_path, "animation", [armature], [], action=action.name, frames=count))
             manifest["animations"].append({"action": action.name, "file": anim_path, "frames": count,
                                            "start": frames[0], "end": frames[1]})
-    finally:
-        session.restore()
+    except BaseException as ex:
+        try:
+            session.restore()
+        except Exception as failure:  # noqa: BLE001 - the export's own error is the one to see
+            ex.add_note(f"putting the scene back afterwards failed too: {type(failure).__name__}: {failure}")
+        raise
+    session.restore()
     return manifest
 
 
@@ -801,6 +937,50 @@ def _engine_linear(scene: FileScene, target: str) -> np.ndarray:
     return np.diag(np.array(reading["mirror"], dtype=np.float64)) @ turn * (scene.unit_scale * float(reading["per_cm"]))
 
 
+_ROLES = ("mesh", "lod", "collision", "animation")
+
+
+def _bare(name: object, what: str) -> str:
+    """``name`` if it is a file name in the manifest's folder (no folders, not absolute)."""
+    if not isinstance(name, str) or not name or name in (".", "..") or Path(name).name != name or "\\" in name:
+        raise ValueError(f"{what} must be a file name in the manifest's folder, not {name!r}")
+    return name
+
+
+def _manifest(path: Path) -> dict[str, Any]:
+    """The export manifest at ``path``, its shape checked."""
+    try:
+        loaded = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as ex:
+        raise ValueError(f"cannot read the manifest {str(path)!r}: {ex}") from ex
+    if not isinstance(loaded, dict) or cast(dict[str, Any], loaded).get("format") != MANIFEST_FORMAT:
+        raise ValueError(f"{str(path)!r} is not an export manifest ({MANIFEST_FORMAT})")
+    manifest = cast(dict[str, Any], loaded)
+    if manifest.get("target") not in EXPORT_SETTINGS:
+        raise ValueError(f"the manifest's target must be one of {', '.join(EXPORT_SETTINGS)}, not "
+                         f"{manifest.get('target')!r}")
+    files = cast(object, manifest.get("files"))
+    if not isinstance(files, list) or not all(isinstance(f, dict) for f in cast(list[object], files)):
+        raise ValueError("the manifest's files must be a list of entries")
+    entries = cast(list[dict[str, Any]], files)
+    for item in entries:
+        _ = _bare(item.get("path"), "a manifest file's path")
+        if item.get("role") not in _ROLES:
+            raise ValueError(f"a manifest file's role must be one of {', '.join(_ROLES)}, not {item.get('role')!r}")
+        if not isinstance(item.get("nodes", []), list) or not isinstance(item.get("meshes", []), list):
+            raise TypeError(f"the manifest entry for {item['path']!r} is malformed (nodes and meshes are lists)")
+    if not any(item["role"] == "mesh" for item in entries):
+        raise ValueError("the manifest lists no mesh file: there is nothing to verify")
+    textures = cast(object, manifest.get("textures") or {})
+    if not isinstance(textures, dict):
+        raise TypeError("the manifest's textures must map maps to file names")
+    for key, name in cast(dict[str, object], textures).items():
+        _ = _bare(name, f"texture {key!r}")
+    if manifest.get("script"):
+        _ = _bare(manifest["script"], "the import script")
+    return manifest
+
+
 def verify(manifest_path: str) -> dict[str, Any]:
     """
     Read every file ``manifest_path`` lists back as the engine's importer reads it (axes, units,
@@ -817,12 +997,7 @@ def verify(manifest_path: str) -> dict[str, Any]:
     if not isinstance(cast(object, manifest_path), str):  # MCP callers send any JSON type
         raise TypeError(f"manifest_path must be a path, not {type(manifest_path).__name__}")
     path = Path(bpy.path.abspath(manifest_path))
-    try:
-        manifest = cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, json.JSONDecodeError) as ex:
-        raise ValueError(f"cannot read the manifest {str(path)!r}: {ex}") from ex
-    if manifest.get("format") != MANIFEST_FORMAT:
-        raise ValueError(f"{str(path)!r} is not an export manifest ({MANIFEST_FORMAT})")
+    manifest = _manifest(path)
     target = str(manifest["target"])
     folder = path.parent
     checks: list[dict[str, Any]] = []
@@ -833,77 +1008,83 @@ def verify(manifest_path: str) -> dict[str, Any]:
 
     lod_levels: set[int] = set()
     main_nodes: set[str] = set()
-    for item in manifest["files"]:
-        relative = str(item["path"])
-        file = folder / relative
-        if not file.is_file():
-            add(relative, "exists", False, message="the file is missing")
-            continue
-        try:
-            scene = read_file(file)
-        except ValueError as ex:
-            add(relative, "readable", False, message=str(ex))
-            continue
-        linear = _engine_linear(scene, target)
-        if scene.format == "FBX" and target == "UE5":
-            add(relative, "units", abs(scene.unit_scale - 1.0) < 1e-9, 1.0, scene.unit_scale,
-                "UnitScaleFactor must be 1 (centimetres) for Unreal to read the same size with or without "
-                "Convert Scene Unit")
-        present = {node.name for node in scene.nodes}
-        if item["role"] == "mesh":
-            main_nodes = present
-        missing = sorted(set(item["nodes"]) - present)
-        add(relative, "names", not missing, sorted(item["nodes"]), sorted(present),
-            f"missing {', '.join(missing)}" if missing else "")
-        for mesh in item.get("meshes", []):
-            node = str(mesh["node"])
-            found = [i for i in scene.named(node) if scene.nodes[i].vertices is not None]
-            if not found:
-                add(relative, f"mesh {node}", False, message="no mesh node of that name")
+    try:
+        for item in manifest["files"]:
+            relative = str(item["path"])
+            file = folder / relative
+            if not file.is_file():
+                add(relative, "exists", False, message="the file is missing")
                 continue
-            points = scene.world_vertices(found[0]) @ linear.T
-            add(relative, f"triangles {node}", scene.nodes[found[0]].triangles == mesh["triangles"], mesh["triangles"],
-                scene.nodes[found[0]].triangles)
-            if "bounds" not in mesh or len(points) == 0:
+            try:
+                scene = read_file(file)
+            except ValueError as ex:
+                add(relative, "readable", False, message=str(ex))
                 continue
-            low, high = np.array(mesh["bounds"][0]), np.array(mesh["bounds"][1])
-            tolerance = 1e-4 * max(float(np.max(high - low)), 1e-3) + 1e-6
-            size, found_size = high - low, points.max(axis=0) - points.min(axis=0)
-            add(relative, f"scale {node}", bool(np.all(np.abs(size - found_size) <= tolerance)), size.tolist(),
-                found_size.tolist(), "engine-space size of the mesh")
-            add(relative, f"place {node}", bool(np.all(np.abs(points.min(axis=0) - low) <= tolerance)), low.tolist(),
-                points.min(axis=0).tolist(), "engine-space lowest corner of the mesh")
-            gap = float(np.min(np.linalg.norm(points - np.array(mesh["marker"]), axis=1)))
-            add(relative, f"forward {node}", gap <= tolerance, mesh["marker"], gap,
-                "the marker vertex (frontmost, then top, then +X in Blender) where the engine should have it; "
-                "found: distance to the nearest vertex")
-        hulls = item.get("hulls") or []
-        if hulls or item["role"] == "mesh":
-            found_hulls = sorted(n.name for n in scene.nodes if n.kind == "mesh" and n.name in set(hulls))
-            add(relative, "hull count", len(found_hulls) == len(hulls), len(hulls), len(found_hulls))
-        bones = item.get("bones")
-        if bones:
-            roots = sorted(scene.root_bones())
-            add(relative, "bone count", len(scene.bones()) == bones["count"], bones["count"], len(scene.bones()))
-            add(relative, "root bone", roots == bones["roots"], bones["roots"], roots)
-            node_name = item.get("armature_node")
-            if node_name and scene.format == "FBX":
-                parents = {scene.nodes[scene.nodes[i].parent].name if scene.nodes[i].parent >= 0 else ""
-                           for i in scene.bones() if scene.nodes[i].name in roots}
-                add(relative, "armature node", parents == {node_name}, node_name, sorted(parents),
-                    "the root bones' parent node, which Unreal drops by this name")
-        if item["role"] == "lod":
-            lod_levels.add(int(item["level"]))
-        if item["role"] == "animation":
-            meshes = [n.name for n in scene.nodes if n.kind == "mesh"]
-            add(relative, "no mesh", not meshes, [], meshes)
-            if not scene.animations:
-                add(relative, "frames", False, item["frames"], 0, "no animation in the file")
-            else:
-                fps = scene.fps or float(manifest["fps"])
-                _, start, stop = scene.animations[0]
-                frames = round((stop - start) * fps) + 1
-                add(relative, "frames", frames == item["frames"], item["frames"], frames)
+            linear = _engine_linear(scene, target)
+            if scene.format == "FBX" and target == "UE5":
+                add(relative, "units", abs(scene.unit_scale - 1.0) < 1e-9, 1.0, scene.unit_scale,
+                    "UnitScaleFactor must be 1 (centimetres) for Unreal to read the same size with or without "
+                    "Convert Scene Unit")
+            present = {node.name for node in scene.nodes}
+            if item["role"] == "mesh":
+                main_nodes = present
+            missing = sorted(set(item["nodes"]) - present)
+            add(relative, "names", not missing, sorted(item["nodes"]), sorted(present),
+                f"missing {', '.join(missing)}" if missing else "")
+            for mesh in item.get("meshes", []):
+                node = str(mesh["node"])
+                found = [i for i in scene.named(node) if scene.nodes[i].vertices is not None]
+                if not found:
+                    add(relative, f"mesh {node}", False, message="no mesh node of that name")
+                    continue
+                points = scene.world_vertices(found[0]) @ linear.T
+                add(relative, f"triangles {node}", scene.nodes[found[0]].triangles == mesh["triangles"], mesh["triangles"],
+                    scene.nodes[found[0]].triangles)
+                if "bounds" not in mesh or len(points) == 0:
+                    continue
+                low, high = np.array(mesh["bounds"][0]), np.array(mesh["bounds"][1])
+                tolerance = 1e-4 * max(float(np.max(high - low)), 1e-3) + 1e-6
+                size, found_size = high - low, points.max(axis=0) - points.min(axis=0)
+                add(relative, f"scale {node}", bool(np.all(np.abs(size - found_size) <= tolerance)), size.tolist(),
+                    found_size.tolist(), "engine-space size of the mesh")
+                add(relative, f"place {node}", bool(np.all(np.abs(points.min(axis=0) - low) <= tolerance)), low.tolist(),
+                    points.min(axis=0).tolist(), "engine-space lowest corner of the mesh")
+                gap = float(np.min(np.linalg.norm(points - np.array(mesh["marker"]), axis=1)))
+                add(relative, f"forward {node}", gap <= tolerance, mesh["marker"], gap,
+                    "the marker vertex (frontmost, then top, then +X in Blender) where the engine should have it; "
+                    "found: distance to the nearest vertex"
+                    + ("" if mesh.get("marker_telling", True) else
+                       " (the mesh is symmetric enough that a mirror or half turn would put a vertex there too: "
+                       "this check cannot see one)"))
+            hulls = item.get("hulls") or []
+            if hulls or item["role"] == "mesh":
+                found_hulls = sorted(n.name for n in scene.nodes if n.kind == "mesh" and n.name in set(hulls))
+                add(relative, "hull count", len(found_hulls) == len(hulls), len(hulls), len(found_hulls))
+            bones = item.get("bones")
+            if bones:
+                roots = sorted(scene.root_bones())
+                add(relative, "bone count", len(scene.bones()) == bones["count"], bones["count"], len(scene.bones()))
+                add(relative, "root bone", roots == bones["roots"], bones["roots"], roots)
+                node_name = item.get("armature_node")
+                if node_name and scene.format == "FBX":
+                    parents = {scene.nodes[scene.nodes[i].parent].name if scene.nodes[i].parent >= 0 else ""
+                               for i in scene.bones() if scene.nodes[i].name in roots}
+                    add(relative, "armature node", parents == {node_name}, node_name, sorted(parents),
+                        "the root bones' parent node, which Unreal drops by this name")
+            if item["role"] == "lod":
+                lod_levels.add(int(item["level"]))
+            if item["role"] == "animation":
+                meshes = [n.name for n in scene.nodes if n.kind == "mesh"]
+                add(relative, "no mesh", not meshes, [], meshes)
+                if not scene.animations:
+                    add(relative, "frames", False, item["frames"], 0, "no animation in the file")
+                else:
+                    fps = scene.fps or float(manifest["fps"])
+                    _, start, stop = scene.animations[0]
+                    frames = round((stop - start) * fps) + 1
+                    add(relative, "frames", frames == item["frames"], item["frames"], frames)
+    except (KeyError, TypeError, IndexError) as ex:
+        raise ValueError(f"{str(path)!r} is a malformed manifest ({type(ex).__name__}: {ex})") from ex
     lods = manifest.get("lods", [])
     if lods:
         if EXPORT_SETTINGS[target]["lod_files"]:

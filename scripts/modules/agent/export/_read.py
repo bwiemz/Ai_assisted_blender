@@ -93,11 +93,15 @@ def read(path: str | Path) -> FileScene:
     """Read an ``.fbx``, ``.glb`` or ``.gltf`` file."""
     path = Path(path)
     suffix = path.suffix.lower()
-    if suffix == ".fbx":
-        return _read_fbx(path)
-    if suffix in (".glb", ".gltf"):
-        return _read_gltf(path)
-    raise ValueError(f"cannot read {path.name!r}: not .fbx, .glb or .gltf")
+    if suffix not in (".fbx", ".glb", ".gltf"):
+        raise ValueError(f"cannot read {path.name!r}: not .fbx, .glb or .gltf")
+    try:
+        return _read_fbx(path) if suffix == ".fbx" else _read_gltf(path)
+    except ValueError:
+        raise
+    except (KeyError, IndexError, TypeError, AttributeError, OverflowError, UnicodeDecodeError, struct.error,
+            OSError) as ex:  # a damaged or unusual file: say so rather than fail
+        raise ValueError(f"cannot read {path.name!r}: {type(ex).__name__}: {ex}") from ex
 
 
 # ---------------------------------------------------------------------------------------------

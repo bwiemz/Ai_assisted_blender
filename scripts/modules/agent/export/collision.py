@@ -17,7 +17,6 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import cast
 
 import _agent
 import bmesh
@@ -487,6 +486,43 @@ def make_collision(
     return out
 
 
+def socket_args(obj: object, name: object, location: object, bone: object) -> tuple[Vector, float]:
+    """Check ``add_socket``'s arguments without making anything: the socket's offset and the bone's
+    length (0 without a bone)."""
+    if not isinstance(obj, bpy.types.Object):
+        raise TypeError(f"obj must be an object, not {type(obj).__name__}")
+    if not isinstance(name, str) or not _SOCKET_NAME.match(name):
+        raise ValueError(f"name must be letters, digits and underscores (1 to 50), not {name!r}")
+    offset = Vector((0.0, 0.0, 0.0))
+    if location is not None:
+        if isinstance(location, (str, bytes)) or not isinstance(location, Sequence):
+            raise ValueError(f"location must be 3 numbers, not {location!r}")
+        values = list(location)
+        if len(values) != 3:
+            raise ValueError(f"location must be 3 numbers, not {location!r}")
+        numbers: list[float] = []
+        for value in values:
+            if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+                raise ValueError(f"location must be 3 finite numbers, not {location!r}")
+            numbers.append(float(value))
+        offset = Vector(numbers)
+    length = 0.0
+    if bone is not None:
+        data = obj.data
+        if not isinstance(data, bpy.types.Armature):
+            raise ValueError(f"bone sockets go on an armature; {obj.name!r} is a {obj.type.lower()}")
+        if not isinstance(bone, str) or bone not in data.bones:
+            raise ValueError(f"{obj.name!r} has no bone {bone!r}")
+        length = data.bones[bone].length
+    full = f"SOCKET_{name}"
+    socket = bpy.data.objects.get(full)
+    if socket is not None:
+        record = socket.get("agent_socket")
+        if record is None or not hasattr(record, "get") or record.get("of") != obj.name:
+            raise ValueError(f"an object named {full!r} exists and is not a socket of {obj.name!r}")
+    return offset, length
+
+
 def add_socket(
     obj: bpy.types.Object,
     name: str,
@@ -504,33 +540,10 @@ def add_socket(
     :raises ValueError: For a name that is not letters, digits and underscores (up to 50), a bone
         the armature lacks, or a name another object already has.
     """
-    if not isinstance(cast(object, obj), bpy.types.Object):
-        raise TypeError(f"obj must be an object, not {type(obj).__name__}")
-    if not isinstance(name, str) or not _SOCKET_NAME.match(name):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
-        raise ValueError(f"name must be letters, digits and underscores (1 to 50), not {name!r}")
-    offset = Vector((0.0, 0.0, 0.0))
-    if location is not None:
-        if isinstance(location, (str, bytes)) or not isinstance(location, Sequence) or len(location) != 3:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
-            raise ValueError(f"location must be 3 numbers, not {location!r}")
-        for value in location:
-            if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
-                raise ValueError(f"location must be 3 finite numbers, not {location!r}")
-        offset = Vector((float(location[0]), float(location[1]), float(location[2])))
-    length = 0.0
-    if bone is not None:
-        data = obj.data
-        if not isinstance(data, bpy.types.Armature):
-            raise ValueError(f"bone sockets go on an armature; {obj.name!r} is a {obj.type.lower()}")
-        if not isinstance(bone, str) or bone not in data.bones:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
-            raise ValueError(f"{obj.name!r} has no bone {bone!r}")
-        length = data.bones[bone].length
+    offset, length = socket_args(obj, name, location, bone)
     full = f"SOCKET_{name}"
-    socket = bpy.data.objects.get(full)
-    if socket is not None:
-        record = socket.get("agent_socket")
-        if record is None or not hasattr(record, "get") or record.get("of") != obj.name:
-            raise ValueError(f"an object named {full!r} exists and is not a socket of {obj.name!r}")
-    else:
+    socket = bpy.data.objects.get(full)  # if there is one, socket_args found it to be obj's
+    if socket is None:
         socket = bpy.data.objects.new(full, None)
         for collection in list(obj.users_collection) or [bpy.context.scene.collection]:
             collection.objects.link(socket)
