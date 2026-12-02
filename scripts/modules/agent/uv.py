@@ -364,10 +364,8 @@ def _orientation(grid_points: Floats, uvs: Floats) -> Floats:
 def _signed_area(data: _Data, corners: Ints, points: Floats) -> float:
     """The signed area (counter-clockwise positive) of the faces whose corners are ``corners``
     (every corner of each, ascending), placed at ``points``."""
-    full = np.zeros((len(data.uvs), 2))
-    full[corners] = points
-    following = data.nxt[corners]
-    return float(0.5 * np.sum(full[corners, 0] * full[following, 1] - full[following, 0] * full[corners, 1]))
+    following = np.searchsorted(corners, data.nxt[corners])  # each corner's next, as an index into corners
+    return float(0.5 * np.sum(points[:, 0] * points[following, 1] - points[following, 0] * points[:, 1]))
 
 
 def _grid_layout(data: _Data, island: Island, grid: dict[int, tuple[int, int]]) -> tuple[Ints, Floats, Floats]:
@@ -375,17 +373,25 @@ def _grid_layout(data: _Data, island: Island, grid: dict[int, tuple[int, int]]) 
     A quad-grid island laid out straight, in metres: each column as wide, and each row as tall, as
     its edges' mean world length. Returns its corners, their positions and their grid points.
     """
+    # Measured along the faces' own edges: grid neighbours across a notch are not joined by one.
     width: dict[int, list[float]] = {}
     height: dict[int, list[float]] = {}
-    index_of = {cell: vert for vert, cell in grid.items()}
-    for (i, j), vert in index_of.items():
-        right, up = index_of.get((i + 1, j)), index_of.get((i, j + 1))
-        if right is not None:
-            width.setdefault(i, []).append(float(np.linalg.norm(data.positions[right] - data.positions[vert])))
-        if up is not None:
-            height.setdefault(j, []).append(float(np.linalg.norm(data.positions[up] - data.positions[vert])))
-    columns = sorted({i for i, _j in index_of})
-    rows = sorted({j for _i, j in index_of})
+    measured: set[tuple[int, int]] = set()
+    for face in island.faces:
+        start = int(data.starts[face])
+        ring = [int(v) for v in data.corner_verts[start:start + 4]]
+        for a, b in zip(ring, ring[1:] + ring[:1], strict=True):
+            if (min(a, b), max(a, b)) in measured:
+                continue
+            measured.add((min(a, b), max(a, b)))
+            (ia, ja), (ib, jb) = grid[a], grid[b]
+            length = float(np.linalg.norm(data.positions[b] - data.positions[a]))
+            if ja == jb:
+                width.setdefault(min(ia, ib), []).append(length)
+            else:
+                height.setdefault(min(ja, jb), []).append(length)
+    columns = sorted({i for i, _j in grid.values()})
+    rows = sorted({j for _i, j in grid.values()})
     u_at = dict(zip(columns, np.concatenate(([0.0], np.cumsum([np.mean(width.get(i, [0.0])) for i in columns[:-1]]))),
                     strict=True))
     v_at = dict(zip(rows, np.concatenate(([0.0], np.cumsum([np.mean(height.get(j, [0.0])) for j in rows[:-1]]))),
@@ -545,12 +551,17 @@ def _assignments(assignments: object, found: list[Island], rows: Mapping[str, Tr
         raise TypeError("assignments must be 'AUTO' or island index -> row name")
     chosen: dict[int, str | None] = {}
     for key, name in assignments.items():
-        index = int(key) if isinstance(key, str) and key.isdigit() else key  # JSON object keys are strings
+        # JSON object keys are strings; isascii() keeps out digits int() cannot read, such as "²".
+        index = int(key) if isinstance(key, str) and key.isascii() and key.isdigit() else key
         if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(found):
             raise ValueError(f"no island {key!r}; there are {len(found)}")
+        if index in chosen:
+            raise ValueError(f"island {index} is assigned twice")
+        if not isinstance(name, str):
+            raise TypeError(f"island {index}: a row name is a string, not {name!r}")
         if name not in rows:
-            raise ValueError(f"island {index}: no row {name!r}{suggest(str(name), rows)}; rows: {', '.join(rows)}")
-        chosen[index] = str(name)  # a key of rows
+            raise ValueError(f"island {index}: no row {name!r}{suggest(name, rows)}; rows: {', '.join(rows)}")
+        chosen[index] = name
     return chosen
 
 
@@ -570,8 +581,8 @@ def trim_align(obj: bpy.types.Object, trim: TrimSheet | Mapping[str, Any], *,
         or its digits as JSON keys are) to row name; other islands are left as they are.
     :return: ``{"aligned": [{"island", "row", "straightened", "width_m", "length_m"}],
         "skipped": [(index, reason)]}``.
-    :raises TypeError: For assignments, sheet rows or ``tileable_u`` of the wrong type.
-    :raises ValueError: For a bad sheet, density, island index or row name.
+    :raises TypeError: For assignments, row names, sheet rows or ``tileable_u`` of the wrong type.
+    :raises ValueError: For a bad sheet, density, island index (or one given twice) or row name.
     """
     sheet = trim if isinstance(trim, TrimSheet) else TrimSheet(**trim)
     density = _number(px_per_m, "px_per_m")

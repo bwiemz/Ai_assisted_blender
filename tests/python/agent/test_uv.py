@@ -292,6 +292,18 @@ class StraightenTest(UVTestCase):
         np.testing.assert_allclose(np.add(after.bbox[:2], after.bbox[2:]), np.add(before.bbox[:2], before.bbox[2:]),
                                    atol=1e-6)  # centred where it was
 
+    def test_faces_starting_at_any_corner(self) -> None:
+        # Imported meshes start their faces' corner lists anywhere; the area that keeps the density
+        # must still sum each face's own corners (a chain through all of them happens to agree
+        # when every face starts at the same corner).
+        verts, faces, uvs = grid([0.0, 1.0, 2.5, 3.0], [0.0, 0.5, 2.0], lambda i, j: (0.1 + 0.1 * i, 0.2 + 0.15 * j))
+        turned = [(face[f % 4:] + face[:f % 4], corner_uvs[f % 4:] + corner_uvs[:f % 4])
+                  for f, (face, corner_uvs) in enumerate(zip(faces, uvs, strict=True))]
+        obj = mesh_object("Turned", verts, [face for face, _uvs in turned], [corner_uvs for _face, corner_uvs in turned])
+        before = uv.islands(obj)[0]
+        self.assertEqual(uv.straighten(obj)["straightened"], [0])
+        self.assertAlmostEqual(uv.islands(obj)[0].uv_area, before.uv_area, places=6)
+
     def test_keeps_the_layout_s_orientation(self) -> None:
         layouts: dict[str, tuple[Callable[[float, float], Vec2], tuple[int, int]]] = {
             # (the UV axis that changes from column to column, the one that changes from row to

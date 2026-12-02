@@ -412,9 +412,10 @@ def export_kit(objects: Sequence[bpy.types.Object], out_dir: str, *, preset: str
     :param device: As ``bake_channels``.
     :return: Object name to its set (map name to path).
     :raises TypeError: For a non-mesh object.
-    :raises ValueError: For no objects, an unknown preset, two objects whose cleaned names
-        collide, or anything ``bake_channels`` or ``export_texture_set`` rejects. No file is
-        written then.
+    :raises ValueError: For no objects, an unknown preset, an object name without letters or
+        digits, two objects whose cleaned names collide, or anything ``bake_channels`` or
+        ``export_texture_set`` rejects. No file is written then (though ``out_dir`` may have
+        been created).
     """
     if preset not in TEXTURE_SETS:
         raise ValueError(f"unknown texture set {preset!r}{suggest(preset, TEXTURE_SETS)}; "
@@ -427,6 +428,8 @@ def export_kit(objects: Sequence[bpy.types.Object], out_dir: str, *, preset: str
         if not isinstance(obj, bpy.types.Object) or not isinstance(obj.data, bpy.types.Mesh):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
             raise TypeError(f"expected mesh objects, not {obj!r}")
         stem = bpy.path.clean_name(obj.name)
+        if not stem.strip("_"):  # before any bake, which would be wasted
+            raise ValueError(f"{obj.name!r} has no letters or digits to name its textures by: rename it")
         if stem in stems:
             raise ValueError(f"{obj.name!r} and {stems[stem]!r} would both write T_{stem}_*.png: rename one")
         stems[stem] = obj.name

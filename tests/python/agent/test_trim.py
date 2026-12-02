@@ -137,6 +137,22 @@ class TrimTest(unittest.TestCase):
         for face in values.reshape(-1, 3, 2):
             self.assertGreater(signed_area(face), 0.0)
 
+    def test_widths_follow_the_faces_edges(self) -> None:
+        # A U of 3 x 3 cells without the middle column's top two, its arms splayed apart: the grid
+        # points across the gap are no edge of the mesh, so they must not widen the middle column.
+        splay = 2.0
+        verts, faces, uvs = grid([0.0, 1.0, 2.0, 3.0], [0.0, 1.0, 2.0, 3.0], lambda i, j: (0.1 + 0.05 * i, 0.1 + 0.05 * j))
+        keep = [f for f in range(len(faces)) if f not in (4, 7)]  # cells (1, 1) and (1, 2)
+        for j in (2, 3):
+            for i in range(4):
+                x, y, z = verts[j * 4 + i]
+                verts[j * 4 + i] = (x + (splay if i >= 2 else -splay) * (j - 1), y, z)
+        obj = mesh_object("U", verts, [faces[f] for f in keep], [uvs[f] for f in keep])
+        [entry] = uv.trim_align(obj, SHEET, assignments={0: "Panel"}, px_per_m=DENSITY)["aligned"]
+        self.assertTrue(entry["straightened"])
+        self.assertAlmostEqual(entry["width_m"], 3.0, places=5)  # the columns, 1 m each
+        self.assertAlmostEqual(entry["length_m"], 1.0 + 2.0 * math.hypot(1.0, splay), places=5)
+
     def test_other_islands_stay(self) -> None:
         obj = mesh_object("Two", *merge(strip(3.0, 0.25), strip(2.0, 1.0, at=5.0)))
         before = read_uvs(obj)
@@ -174,13 +190,15 @@ class TrimTest(unittest.TestCase):
         calls: list[dict[str, Any]] = [
             {"px_per_m": 0.0}, {"px_per_m": math.inf}, {"px_per_m": True}, {"assignments": "auto"},
             {"assignments": {1: "Bevel"}}, {"assignments": {0: "Bevl"}}, {"assignments": {"x": "Bevel"}},
+            {"assignments": {"\u00b2": "Bevel"}}, {"assignments": {0: "Bevel", "0": "Panel"}},
         ]
         for call in calls:
             kwargs: dict[str, Any] = {"px_per_m": DENSITY, **call}
             with self.assertRaises(ValueError, msg=str(call)):
                 _ = uv.trim_align(obj, SHEET, **kwargs)
-        with self.assertRaises(TypeError):
-            _ = uv.trim_align(obj, SHEET, assignments=["Bevel"], px_per_m=DENSITY)  # pyright: ignore[reportArgumentType]
+        for assignments in (["Bevel"], {0: ["Bevel"]}):
+            with self.assertRaises(TypeError, msg=str(assignments)):
+                _ = uv.trim_align(obj, SHEET, assignments=assignments, px_per_m=DENSITY)  # pyright: ignore[reportArgumentType]
         with self.assertRaisesRegex(ValueError, "Bevel"):  # suggested
             _ = uv.trim_align(obj, SHEET, assignments={0: "Bevl"}, px_per_m=DENSITY)
         np.testing.assert_array_equal(read_uvs(obj), before)
@@ -238,6 +256,9 @@ class KitTest(unittest.TestCase):
         other = self.piece("Wall_001", (0.0, 1.0, 0.0), 9.0)
         with self.assertRaisesRegex(ValueError, "rename"):
             _ = export_kit([twin, other], str(self.out), size=16)
+        dots = self.piece("...", (0.0, 1.0, 0.0), 12.0)
+        with self.assertRaisesRegex(ValueError, "to name its textures by"):  # before the bake, not after it
+            _ = export_kit([wall, dots], str(self.out), size=16)
         for objects, preset in (([], "UE_STANDARD"), ([wall], "UE_ANIMEE")):
             with self.assertRaises(ValueError):
                 _ = export_kit(objects, str(self.out), preset=preset, size=16)
