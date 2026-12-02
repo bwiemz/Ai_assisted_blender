@@ -1,0 +1,444 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+Mocap cleanup: find when feet are planted and pin them there (no foot sliding), smooth jitter
+away without losing motion, and thin dense keys to what the motion needs.
+
+These edit an action in place. ``foot_lock`` and ``smooth`` rewrite the channels they change
+with a key on every frame of the action's range, as mocap is.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import bpy
+import numpy as np
+import numpy.typing as npt
+from mathutils import Quaternion, Vector
+
+from ._pose import (
+    MAX_FRAMES,
+    Keys,
+    Solver,
+    action_slot,
+    armature,
+    bone_path,
+    channelbag,
+    check_action,
+    frames_of,
+    keyed_rotation,
+    sample,
+    two_bone_ik,
+)
+from ._pose import bones as armature_bones
+from .character import axes, canonical_frame, characterize
+
+__all__ = (
+    "detect_contacts",
+    "foot_lock",
+    "reduce_keys",
+    "smooth",
+)
+
+F64 = npt.NDArray[np.float64]
+_TRANSFORMS = ("location", "rotation_quaternion", "rotation_euler", "rotation_axis_angle", "scale")
+
+
+def _active(obj: bpy.types.Object, action: bpy.types.Action | None) -> bpy.types.Action:
+    if action is None:
+        action = obj.animation_data.action if obj.animation_data is not None else None
+        if action is None:
+            raise ValueError(f"{obj.name!r} has no action: pass one")
+    return check_action(action)
+
+
+def _fps() -> float:
+    render = bpy.context.scene.render
+    return render.fps / render.fps_base
+
+
+def _positive(name: str, value: object) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not (math.isfinite(value) and value > 0):
+        raise ValueError(f"{name} must be a positive number, not {value!r}")
+    return float(value)
+
+
+def _runs(flags: Sequence[bool], first: int, min_frames: int) -> list[tuple[int, int]]:
+    """Inclusive frame ranges where ``flags`` hold for at least ``min_frames`` frames."""
+    ranges: list[tuple[int, int]] = []
+    start: int | None = None
+    for k, flag in enumerate([*flags, False]):
+        if flag and start is None:
+            start = k
+        elif not flag and start is not None:
+            if k - start >= min_frames:
+                ranges.append((first + start, first + k - 1))
+            start = None
+    return ranges
+
+
+def detect_contacts(
+    armature_obj: bpy.types.Object,
+    action: bpy.types.Action | None = None,
+    bones: Sequence[str] | None = None,
+    *,
+    height: float = 0.05,
+    speed: float = 0.15,
+    frame_range: Sequence[int] | None = None,
+    min_frames: int = 2,
+) -> dict[str, list[tuple[int, int]]]:
+    """
+    When each bone is planted: its lower end (head or tail, in world space) within ``height`` of
+    the lowest it gets in the range and moving slower than ``speed``, for ``min_frames`` frames
+    or more.
+
+    :param action: Default the armature's active action.
+    :param bones: Default the feet and toes ``character.characterize`` finds.
+    :param height: Metres above the bone's lowest point.
+    :param speed: Metres a second (at the scene's frame rate).
+    :return: Bone to inclusive (first, last) frame ranges, in order.
+    """
+    obj = armature(armature_obj, "armature_obj")
+    action = _active(obj, action)
+    height = _positive("height", height)
+    speed = _positive("speed", speed)
+    if not isinstance(min_frames, int) or isinstance(min_frames, bool) or min_frames < 1:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise ValueError(f"min_frames must be a positive int, not {min_frames!r}")
+    start, end = frames_of(action, frame_range)
+    if bones is None:
+        ch = characterize(obj)
+        bones = [b for slot in ("foot_l", "foot_r", "toe_l", "toe_r") if (b := ch.bone(slot)) is not None]
+    names = list(bones)
+    known = armature_bones(obj)
+    for name in names:
+        if name not in known:
+            raise ValueError(f"{obj.name!r} has no bone {name!r}")
+    frames = sample(obj, action, range(start, end + 1), names)
+    fps = _fps()
+    contacts: dict[str, list[tuple[int, int]]] = {}
+    for name in names:
+        length = known[name].length
+        low = np.array([min((f.world @ f.matrices[name].to_translation(),
+                             f.world @ (f.matrices[name] @ Vector((0.0, length, 0.0)))), key=lambda p: p.z)[:]
+                        for f in frames], dtype=np.float64)
+        if len(low) < 2:
+            contacts[name] = []
+            continue
+        velocity = np.gradient(low, axis=0) * fps
+        moving = np.linalg.norm(velocity, axis=1)
+        lifted = low[:, 2] - low[:, 2].min()
+        contacts[name] = _runs([bool(h < height and v < speed) for h, v in zip(lifted, moving, strict=True)],
+                               start, min_frames)
+    return contacts
+
+
+def _smoothstep(x: float) -> float:
+    x = min(max(x, 0.0), 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _rotation_mode(bag: Any, obj: bpy.types.Object, name: str) -> str:
+    """The rotation mode to write ``name``'s keys in: the property the action keys, else the bone's."""
+    mode = obj.pose.bones[name].rotation_mode  # pyright: ignore[reportOptionalMemberAccess]
+    prop = keyed_rotation(bag, name)
+    if prop == "rotation_quaternion":
+        return 'QUATERNION'
+    if prop == "rotation_axis_angle":
+        return 'AXIS_ANGLE'
+    if prop == "rotation_euler":
+        return mode if mode not in ('QUATERNION', 'AXIS_ANGLE') else 'XYZ'
+    return mode
+
+
+def foot_lock(
+    armature_obj: bpy.types.Object,
+    action: bpy.types.Action | None,
+    contacts: Mapping[str, Sequence[tuple[int, int]]],
+    *,
+    blend: int = 3,
+) -> dict[str, dict[str, Any]]:
+    """
+    Pin each foot where it is planted (``contacts``, as ``detect_contacts`` gives them, for foot
+    bones): over each range its ankle stays at the range's mean position, by two-bone IK on the
+    leg, easing in and out over ``blend`` frames either side. The foot keeps its own rotation.
+    Rewrites the thigh, calf and foot rotation keys of the legs it locks.
+
+    :return: Per foot: ``ranges`` and ``slide_before`` / ``slide_after``, the furthest the ankle
+        strays from its pinned point during contact, in metres.
+    :raises ValueError: For a bone that is not a characterised foot, or a range outside the action.
+    """
+    obj = armature(armature_obj, "armature_obj")
+    action = _active(obj, action)
+    if not isinstance(blend, int) or isinstance(blend, bool) or blend < 0:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise ValueError(f"blend must be an int >= 0, not {blend!r}")
+    start, end = frames_of(action, None)
+    ch = characterize(obj)
+    legs: dict[str, tuple[str, str, str]] = {}
+    for name, ranges in contacts.items():
+        side = next((s for s in ("l", "r") if ch.bone(f"foot_{s}") == name), None)
+        if side is None:
+            raise ValueError(f"{name!r} is not a foot of {obj.name!r}; foot_lock pins feet (feet: "
+                             f"{ch.bone('foot_l')}, {ch.bone('foot_r')})")
+        for first, last in ranges:
+            if not start <= first <= last <= end:
+                raise ValueError(f"contact {first}-{last} of {name!r} is outside the action's frames {start}-{end}")
+        legs[name] = (ch.bone(f"thigh_{side}") or "", ch.bone(f"calf_{side}") or "", name)
+    if not legs:
+        return {}
+    frames = sample(obj, action, range(start, end + 1))
+    forward = axes(canonical_frame(obj, ch))[1]
+    # Each foot's goal and weight per frame: the nearest range's pinned point.
+    goals: dict[str, dict[int, tuple[Vector, float]]] = {}
+    report: dict[str, dict[str, Any]] = {}
+    for name, ranges in contacts.items():
+        goal: dict[int, tuple[Vector, float]] = {}
+        before = 0.0
+        for first, last in ranges:
+            points = [frames[f - start].world @ frames[f - start].matrices[name].to_translation()
+                      for f in range(first, last + 1)]
+            pinned = sum(points, Vector()) / len(points)
+            before = max(before, *((p - pinned).length for p in points))
+            for f in range(max(start, first - blend), min(end, last + blend) + 1):
+                if f < first:
+                    weight = _smoothstep((f - (first - blend - 1)) / (blend + 1))
+                elif f > last:
+                    weight = _smoothstep(((last + blend + 1) - f) / (blend + 1))
+                else:
+                    weight = 1.0
+                if weight > goal.get(f, (pinned, 0.0))[1]:
+                    goal[f] = (pinned, weight)
+        goals[name] = goal
+        report[name] = {"ranges": len(ranges), "slide_before": before, "slide_after": 0.0}
+
+    solver = Solver(obj)
+    bag = channelbag(action, action_slot(action, obj))
+    keys = Keys(obj, {bone: _rotation_mode(bag, obj, bone) for leg in legs.values() for bone in leg})
+    after: dict[str, list[tuple[int, Vector]]] = {name: [] for name in legs}
+    for index, frame in enumerate(frames):
+        f = start + index
+        rotations: dict[str, Quaternion] = {}
+        for name, (thigh, calf, foot) in legs.items():
+            entry = goals[name].get(f)
+            if entry is None:
+                continue
+            pinned, weight = entry
+            m = frame.matrices
+            ankle = m[foot].to_translation()
+            target = frame.world.inverted() @ (frame.world @ ankle).lerp(pinned, weight)
+            thigh_swing, calf_swing = two_bone_ik(m[thigh].to_translation(), m[calf].to_translation(), ankle,
+                                                  target, forward)
+            rotations[thigh] = thigh_swing @ m[thigh].to_quaternion()
+            rotations[calf] = calf_swing @ thigh_swing @ m[calf].to_quaternion()
+            rotations[foot] = m[foot].to_quaternion()
+        matrices, changed = solver.solve(frame.bases, rotations) if rotations else (frame.matrices, {})
+        for name, leg in legs.items():
+            for bone in leg:
+                keys.rotation(bone, (changed.get(bone) or frame.bases[bone]).to_quaternion())
+            after[name].append((f, frame.world @ matrices[name].to_translation()))
+    keys.write(action, action_slot(action, obj), start)
+    for name, ranges in contacts.items():
+        positions = dict(after[name])
+        for first, last in ranges:
+            pinned = goals[name][first][0]
+            for f in range(first, last + 1):
+                report[name]["slide_after"] = max(report[name]["slide_after"], (positions[f] - pinned).length)
+    return report
+
+
+def _curves(action: bpy.types.Action, bones: Sequence[str] | None) -> list[Any]:
+    """The transform F-curves of every slot of ``action`` (only ``bones``' if given)."""
+    wanted = None if bones is None else {bone_path(b, "") for b in bones}
+    out: list[Any] = []
+    for slot in action.slots:
+        bag = channelbag(action, slot)
+        if bag is None:
+            continue
+        for curve in bag.fcurves:
+            path: str = curve.data_path
+            prop = path.rsplit(".", 1)[-1]
+            if prop not in _TRANSFORMS:
+                continue
+            if wanted is not None and path[: len(path) - len(prop)] not in wanted:
+                continue
+            out.append(curve)
+    return out
+
+
+def _read(curve: Any) -> tuple[F64, F64]:
+    co = np.zeros(len(curve.keyframe_points) * 2, dtype=np.float64)
+    curve.keyframe_points.foreach_get("co", co)
+    return co[0::2].copy(), co[1::2].copy()
+
+
+def _write(curve: Any, frames: F64, values: F64) -> None:
+    points = curve.keyframe_points
+    if len(points) != len(frames):
+        points.clear()
+        points.add(len(frames))
+    co = np.empty(len(frames) * 2, dtype=np.float64)
+    co[0::2], co[1::2] = frames, values
+    points.foreach_set("co", co)
+    curve.update()
+
+
+def _lowpass(x: F64, cuts: F64, rate: float) -> F64:
+    """A 2nd-order Butterworth low-pass run one way over ``x`` (``rate`` samples a second), its cutoff (Hz) per sample."""
+    k = np.tan(np.pi * np.minimum(cuts, 0.45 * rate) / rate)
+    norm = 1.0 / (1.0 + math.sqrt(2.0) * k + k * k)
+    b0 = (k * k * norm).tolist()
+    a1 = (2.0 * (k * k - 1.0) * norm).tolist()
+    a2 = ((1.0 - math.sqrt(2.0) * k + k * k) * norm).tolist()
+    out = [0.0] * len(x)
+    x1 = x2 = y1 = y2 = float(x[0])  # settled on the first value
+    for i, xi in enumerate(x.tolist()):
+        yi = b0[i] * (xi + 2.0 * x1 + x2) - a1[i] * y1 - a2[i] * y2
+        x2, x1, y2, y1 = x1, xi, y1, yi
+        out[i] = yi
+    return np.array(out, dtype=np.float64)
+
+
+def _zero_phase(x: F64, cuts: F64, rate: float) -> F64:
+    """``_lowpass`` forward then back (no lag), each end extended by its point reflection so it does not droop."""
+    pad = min(len(x) - 1, 3 * math.ceil(rate / float(np.min(cuts))))
+    xs = np.concatenate([2.0 * x[0] - x[pad:0:-1], x, 2.0 * x[-1] - x[-2:-pad - 2:-1]])
+    cs = np.concatenate([np.full(pad, cuts[0]), cuts, np.full(pad, cuts[-1])])
+    forward = _lowpass(xs, cs, rate)
+    return _lowpass(forward[::-1], cs[::-1], rate)[::-1][pad:pad + len(x)]
+
+
+def _filter(channels: F64, step: float, cutoff: float, beta: float) -> F64:
+    """
+    ``channels`` (samples by channels, ``step`` seconds apart) low-passed without lag at ``cutoff`` Hz,
+    the cutoff raised by ``beta`` per unit a second of their joint speed, as a one-euro filter does.
+    """
+    rate = 1.0 / step
+    smoothed = np.stack([_zero_phase(c, np.full(len(c), cutoff), rate) for c in channels.T], axis=1)
+    if beta == 0.0:
+        return smoothed
+    speed = np.linalg.norm(np.gradient(smoothed, step, axis=0), axis=1)
+    cuts = cutoff + beta * speed
+    return np.stack([_zero_phase(c, cuts, rate) for c in channels.T], axis=1)
+
+
+def _resampled(curves: Sequence[Any], frames: F64, fps: float, cutoff: float, beta: float) -> F64:
+    """``curves`` (one rotation's, or one curve) evaluated on an even grid over ``frames``, filtered, read at ``frames``."""
+    first, last = float(frames[0]), float(frames[-1])
+    count = max(math.ceil(last - first - 1e-9) + 1, 3)  # at most a frame apart
+    if count > MAX_FRAMES:
+        raise ValueError(f"keys span {last - first:g} frames, over {MAX_FRAMES}")
+    grid = np.linspace(first, last, count)
+    values = np.array([[c.evaluate(float(f)) for c in curves] for f in grid], dtype=np.float64)
+    if len(curves) == 4:  # a quaternion: one hemisphere, the nearer of q and -q to the last
+        for k in range(1, len(values)):
+            if np.dot(values[k], values[k - 1]) < 0.0:
+                values[k] = -values[k]
+    smoothed = _filter(values, (grid[1] - grid[0]) / fps, cutoff, beta)
+    return np.stack([np.interp(frames, grid, smoothed[:, i]) for i in range(len(curves))], axis=1)
+
+
+def smooth(action: bpy.types.Action, *, cutoff: float = 6.0, beta: float = 1.0,
+           bones: Sequence[str] | None = None) -> int:
+    """
+    Smooth jitter out of ``action``'s transform curves (every slot; only ``bones``' if given). Each
+    is low-passed with a zero-lag Butterworth filter (2nd order, run forward and back, as in
+    biomechanics) whose cutoff, like a one-euro filter's, rises where the motion is fast, so quick
+    moves keep their snap. Keys stay where they are. Quaternion rotations are smoothed as one:
+    made continuous (``q`` and ``-q`` are one rotation) first, normalised after. Euler and
+    axis-angle curves are smoothed channel by channel.
+
+    :param cutoff: The filter's minimum cutoff, Hz: motion slower than this passes untouched;
+        lower smooths more.
+    :param beta: How much the cutoff rises (Hz per unit a second: metres, or quaternion units, about
+        half a radian) as the motion speeds up; 0 for a fixed cutoff.
+    :return: How many curves were smoothed (curves of fewer than 3 keys are left).
+    """
+    action = check_action(action)
+    cutoff = _positive("cutoff", cutoff)
+    if not isinstance(beta, (int, float)) or isinstance(beta, bool) or not (math.isfinite(beta) and beta >= 0):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise ValueError(f"beta must be a number >= 0, not {beta!r}")
+    fps = _fps()
+    quaternions: dict[str, dict[int, Any]] = {}
+    work: list[tuple[list[Any], F64]] = []
+    for curve in _curves(action, bones):
+        if curve.data_path.endswith("rotation_quaternion"):
+            quaternions.setdefault(curve.data_path, {})[curve.array_index] = curve
+        else:
+            work.append(([curve], _read(curve)[0]))
+    for group in quaternions.values():
+        if sorted(group) == [0, 1, 2, 3]:
+            work.append(([group[i] for i in range(4)], np.unique(np.concatenate([_read(c)[0] for c in group.values()]))))
+        else:
+            work.extend(([c], _read(c)[0]) for c in group.values())
+    # Everything read before anything is written: no curve is filtered after a neighbour changed.
+    results: list[tuple[list[Any], F64, F64]] = []
+    for curves, frames in work:
+        if len(frames) >= 3:
+            results.append((curves, frames, _resampled(curves, frames, fps, cutoff, float(beta))))
+    count = 0
+    for curves, frames, values in results:
+        if len(curves) == 4:
+            values = values / np.maximum(np.linalg.norm(values, axis=1, keepdims=True), 1e-12)
+        for i, curve in enumerate(curves):
+            _write(curve, frames, values[:, i])
+        count += len(curves)
+    return count
+
+
+def _keep(frames: F64, values: F64, tolerance: float) -> npt.NDArray[np.bool_]:
+    """Ramer-Douglas-Peucker: the keys to keep so straight lines between them stay within ``tolerance``."""
+    keep = np.zeros(len(frames), dtype=np.bool_)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(frames) - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b - a < 2:
+            continue
+        inner = np.arange(a + 1, b)
+        line = values[a] + (values[b] - values[a]) * (frames[inner] - frames[a]) / (frames[b] - frames[a])
+        error = np.abs(values[inner] - line)
+        worst = int(np.argmax(error))
+        if error[worst] > tolerance:
+            split = int(inner[worst])
+            keep[split] = True
+            stack += [(a, split), (split, b)]
+    return keep
+
+
+def reduce_keys(action: bpy.types.Action, *, tolerance: float = 0.001, bones: Sequence[str] | None = None) -> int:
+    """
+    Remove the keys of ``action``'s transform curves (every slot; only ``bones``' if given) that
+    straight lines between the remaining keys reproduce within ``tolerance``: metres for
+    locations, radians for rotations (quaternion components get half, a rotation error being
+    about twice theirs), units for scale. The keys kept are made linear, so the curve passes
+    within ``tolerance`` of every key removed.
+
+    :return: How many keys were removed.
+    """
+    action = check_action(action)
+    tolerance = _positive("tolerance", tolerance)
+    removed = 0
+    for curve in _curves(action, bones):
+        frames, values = _read(curve)
+        if len(frames) < 3:
+            continue
+        limit = tolerance / 2.0 if curve.data_path.endswith("rotation_quaternion") else tolerance
+        keep = _keep(frames, values, limit)
+        if keep.all():
+            continue
+        removed += int((~keep).sum())
+        points = curve.keyframe_points
+        points.clear()
+        points.add(int(keep.sum()))
+        co = np.empty(int(keep.sum()) * 2, dtype=np.float64)
+        co[0::2], co[1::2] = frames[keep], values[keep]
+        points.foreach_set("co", co)
+        points.foreach_set("interpolation", [1] * int(keep.sum()))  # LINEAR
+        curve.update()
+    return removed

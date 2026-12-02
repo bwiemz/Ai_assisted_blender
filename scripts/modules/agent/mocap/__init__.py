@@ -5,7 +5,8 @@
 """
 Motion capture, as in MotionBuilder: characterise any humanoid rig (which bone is the hips, each
 arm and leg joint, the fingers), and retarget motion between rigs of different names, rest poses
-and proportions, with scaled root motion and planted feet.
+and proportions, with scaled root motion and planted feet; clean takes up (contacts, foot
+locking, smoothing, key reduction) and splice them into one.
 """
 
 from __future__ import annotations
@@ -21,7 +22,9 @@ from .character import (
     characterize,
     t_pose_rotations,
 )
+from .cleanup import detect_contacts, foot_lock, reduce_keys, smooth
 from .retarget import ROOT_MOTION, retarget
+from .splice import Clip, splice
 
 __all__ = (
     "CHAIN_SLOTS",
@@ -30,9 +33,15 @@ __all__ = (
     "ROOT_MOTION",
     "SLOTS",
     "Characterization",
+    "Clip",
     "axes",
     "canonical_frame",
     "characterize",
+    "detect_contacts",
+    "foot_lock",
+    "reduce_keys",
     "retarget",
+    "smooth",
+    "splice",
     "t_pose_rotations",
 )
