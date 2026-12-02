@@ -192,17 +192,35 @@ static int id_reused_cb(LibraryIDLinkCallbackData *cb_data)
  * current state is encoded against the checkpoint first, which marks every data-block whose
  * stored form did not change; those are kept from the current Main.
  */
+static void run_undo_handlers(bContext *C, const eCbEvent event)
+{
+  Scene *scene = CTX_data_scene(C);
+  wmWindowManager *wm = CTX_wm_manager(C);
+  if (scene == nullptr || wm == nullptr) {
+    return;
+  }
+  /* As `ed_undo_step_pre/post` do, so handlers can tell they run inside an undo step. */
+  wm->op_undo_depth++;
+  BKE_callback_exec_id(CTX_data_main(C), &scene->id, event);
+  wm->op_undo_depth--;
+}
+
 static bool restore_main(bContext *C, MemFileUndoData *target)
 {
   Main *bmain = CTX_data_main(C);
+  wmWindowManager *wm = CTX_wm_manager(C);
+  if (wm != nullptr) {
+    /* Running jobs (renders, bakes, previews) hold pointers into the data about to be freed or
+     * re-read: stop them first, as an undo step does. */
+    ED_preview_kill_jobs_for_undo(wm, bmain);
+    WM_jobs_kill_all(wm);
+  }
+  run_undo_handlers(C, BKE_CB_EVT_UNDO_PRE);
+
   MemFileUndoData *current = encode_main(bmain, target);
 
   GHash *depsgraphs = BKE_scene_undo_depsgraphs_extract(bmain);
   ED_editors_exit(bmain, false);
-  wmWindowManager *wm = CTX_wm_manager(C);
-  if (wm != nullptr) {
-    ED_preview_kill_jobs_for_undo(wm, bmain);
-  }
   const bool need_preview_render_restart = bmain->need_preview_render_restart;
 
   const bool ok = BKE_memfile_undo_decode(target, STEP_UNDO, true, C);
@@ -272,6 +290,19 @@ static bool restore_main(bContext *C, MemFileUndoData *target)
   FOREACH_MAIN_ID_BEGIN (bmain, id) {
     id->tag &= ~(ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED | ID_TAG_UNDO_OLD_ID_REUSED_NOUNDO |
                  ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE);
+    /* The tags set above belong to the restored state, not to edits made after it (a second
+     * loop, as in `memfile_undosys_step_decode`, since tagging can reach other IDs). */
+    id->recalc_after_undo_push = 0;
+    bNodeTree *nodetree = bke::node_tree_from_id(id);
+    if (nodetree != nullptr) {
+      nodetree->id.recalc_after_undo_push = 0;
+    }
+    if (id->id_type() == ID_SCE) {
+      Scene *scene = id_cast<Scene *>(id);
+      if (scene->master_collection != nullptr) {
+        scene->master_collection->id.recalc_after_undo_push = 0;
+      }
+    }
   }
   FOREACH_MAIN_ID_END;
 
@@ -284,7 +315,8 @@ static bool restore_main(bContext *C, MemFileUndoData *target)
     }
   }
 
-  if (wm != nullptr) {
+  run_undo_handlers(C, BKE_CB_EVT_UNDO_POST);
+  if (CTX_wm_manager(C) != nullptr) {
     WM_event_add_notifier(C, NC_SCENE | ND_LAYER_CONTENT, CTX_data_scene(C));
   }
   return ok;

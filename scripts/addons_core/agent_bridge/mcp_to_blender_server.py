@@ -306,7 +306,7 @@ def _execute_code(
             response["stderr"] = captured.stderr
         return _ExecResult(response, check_fn)
 
-    result = namespace["result"]
+    result = namespace.get("result")
     if not isinstance(result, dict):
         response = {
             "status": "error",
@@ -332,8 +332,16 @@ def _execute_code(
         else:
             # Use `repr` as a fallback so non-serializable objects
             # (e.g. Blender ID types) appear as their string representation.
-            result = json.loads(json.dumps(result, default=repr))
-            response = {"status": "ok", "result": result}
+            # Keys `repr` cannot fix (tuples, vectors) and circular references still fail.
+            try:
+                result = json.loads(json.dumps(result, default=repr))
+            except (TypeError, ValueError, RecursionError) as ex:
+                response = {
+                    "status": "error",
+                    "message": "The `result` value is not JSON-serializable: {:s}".format(str(ex)),
+                }
+            else:
+                response = {"status": "ok", "result": result}
     if checkpoint_name is not None:
         if response.get("status") == "error":
             # The caller only sees an error, so the file must be as it was.

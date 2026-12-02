@@ -48,6 +48,25 @@ class CheckpointTest(unittest.TestCase):
         agent.checkpoint.restore("c1")
         self.assertNotIn("C", bpy.data.objects)
 
+    def test_restore_runs_undo_handlers(self) -> None:
+        events: list[str] = []
+
+        def pre(_scene: bpy.types.Scene) -> None:
+            events.append("pre")
+
+        def post(_scene: bpy.types.Scene) -> None:
+            events.append("post")
+
+        _ = agent.checkpoint.push("handlers")
+        bpy.app.handlers.undo_pre.append(pre)
+        bpy.app.handlers.undo_post.append(post)
+        try:
+            agent.checkpoint.restore("handlers")
+        finally:
+            bpy.app.handlers.undo_pre.remove(pre)
+            bpy.app.handlers.undo_post.remove(post)
+        self.assertEqual(events, ["pre", "post"])
+
     def test_transaction_rolls_back(self) -> None:
         add_object("A")
         before = sorted(o.name for o in bpy.data.objects)

@@ -27,6 +27,7 @@
 #include "BLI_kdtree_new.hh"
 #include "BLI_listbase.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_string.hh"
 #include "BLI_task.hh"
 #include "BLI_utildefines.hh"
 #include "BLI_vector.hh"
@@ -259,6 +260,21 @@ static Vector<int> symmetry_passes(const int symmetry)
   return passes;
 }
 
+/**
+ * Strength factor for a dab whose mirrored copies overlap it: one over the summed overlap of the
+ * passes, as Blender's "symmetry feathering" does. A dab on the mirror plane is applied once per
+ * pass at the same place; without this it would act twice as strongly there.
+ */
+static float symmetry_feather(const float3 &center, const Span<int> passes, const float radius)
+{
+  float overlap = 0.0f;
+  for (const int pass : passes) {
+    const float distance = math::distance(center, mirror(center, pass));
+    overlap += std::max(0.0f, (2.0f * radius - distance) / (2.0f * radius));
+  }
+  return overlap > 0.0f ? 1.0f / overlap : 1.0f;
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -318,12 +334,18 @@ static void gather(const StrokeData &d, const float3 &center, const float radius
   std::sort(tmp.verts.begin(), tmp.verts.end());
 }
 
-static void measure(const StrokeData &d, const float3 &center, Scratch &tmp)
+/** Distances of the gathered vertices to \a center, from where they are now or (for brushes
+ * that pick their vertices once, like GRAB) from where the stroke found them. */
+static void measure(const StrokeData &d,
+                    const float3 &center,
+                    Scratch &tmp,
+                    const bool from_start = false)
 {
+  const Span<float3> co = from_start ? d.start : d.positions.as_span();
   tmp.dist.resize(tmp.verts.size());
   threading::parallel_for(tmp.verts.index_range(), 2048, [&](const IndexRange range) {
     for (const int64_t k : range) {
-      tmp.dist[k] = math::distance(d.positions[tmp.verts[k]], center);
+      tmp.dist[k] = math::distance(co[tmp.verts[k]], center);
     }
   });
 }
@@ -553,7 +575,9 @@ static void grab(StrokeData &d,
   if (tmp.verts.is_empty()) {
     return;
   }
-  measure(d, first, tmp);
+  /* Each symmetry pass grabs what was under its brush when the stroke started, so passes that
+   * overlap add up as their feathered strengths intend. */
+  measure(d, first, tmp, true);
   const std::optional<Plane> plane = s.front_faces_only ? area_plane(d, tmp) : std::nullopt;
   const float amount = s.strength * pressure;
   tmp.translations.resize(tmp.verts.size());
@@ -692,10 +716,15 @@ static StrokeResult run_stroke(const Mesh &mesh, const StrokeInput &input, Strok
                s.invert ? -1.0f : 1.0f};
   Scratch tmp;
   const Vector<int> passes = symmetry_passes(s.symmetry);
+  /* LAYER raises toward a fixed height, so overlapping passes do not add up. */
+  auto feather = [&](const float3 &center) {
+    return s.brush == Brush::Layer ? 1.0f : symmetry_feather(center, passes, s.radius);
+  };
 
   if (s.brush == Brush::Grab) {
     const float3 delta = input.points.last() - input.points.first();
-    const float pressure = input.pressure.is_empty() ? 1.0f : input.pressure.first();
+    const float pressure = (input.pressure.is_empty() ? 1.0f : input.pressure.first()) *
+                           feather(input.points.first());
     for (const int pass : passes) {
       grab(d, mirror(input.points.first(), pass), mirror(delta, pass), pressure, tmp);
     }
@@ -705,11 +734,12 @@ static StrokeResult run_stroke(const Mesh &mesh, const StrokeInput &input, Strok
     tmp.seen.fill(0);
     Array<Vector<int>> hooked(8);
     for (int i = 1; i < dabs.size(); i++) {
+      const float pressure = dabs[i].pressure * feather(dabs[i].center);
       for (const int pass : passes) {
         snake_hook(d,
                    mirror(dabs[i - 1].center, pass),
                    mirror(dabs[i].center, pass),
-                   dabs[i].pressure,
+                   pressure,
                    hooked[pass],
                    tmp);
       }
@@ -717,13 +747,14 @@ static StrokeResult run_stroke(const Mesh &mesh, const StrokeInput &input, Strok
   }
   else {
     for (const Dab &dab : dabs) {
+      const float pressure = dab.pressure * feather(dab.center);
       for (const int pass : passes) {
         const float3 center = snap_to_surface(*bvh, mirror(dab.center, pass));
         if (s.brush == Brush::Mask) {
-          dab_mask(d, center, dab.pressure, tmp);
+          dab_mask(d, center, pressure, tmp);
         }
         else {
-          dab_in_place(d, center, dab.pressure, mirror(dab.direction, pass), tmp);
+          dab_in_place(d, center, pressure, mirror(dab.direction, pass), tmp);
         }
       }
     }
@@ -960,11 +991,20 @@ static PyObject *py_sculpt_stroke(PyObject * /*self*/, PyObject *args, PyObject 
       }
     }
   }
-  const int64_t estimated_dabs = int64_t(stroke_length(input.points) / (radius * spacing)) + 2;
-  if (estimated_dabs * symmetry_passes(s.symmetry).size() > MAX_DABS) {
-    return value_error("stroke needs %lld dabs (limit %lld): raise spacing or shorten it",
-                       (long long)estimated_dabs,
-                       (long long)MAX_DABS);
+  /* In double, and written so NaN and infinity fail: a float-to-int conversion out of range
+   * would wrap and let a stroke of unbounded dabs through. */
+  const double step = double(radius) * double(spacing);
+  if (!(step > 1e-30)) {
+    return value_error("radius * spacing is too small to space dabs");
+  }
+  const double estimated_dabs = (double(stroke_length(input.points)) / step + 2.0) *
+                                double(symmetry_passes(s.symmetry).size());
+  if (!(estimated_dabs <= double(MAX_DABS))) {
+    /* `PyErr_Format` has no floating-point conversions. */
+    char count[32];
+    SNPRINTF(count, "%.3g", estimated_dabs);
+    return value_error(
+        "stroke needs %s dabs (limit %lld): raise spacing or shorten it", count, (long long)MAX_DABS);
   }
 
   /* Where the stroke writes. */

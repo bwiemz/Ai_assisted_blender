@@ -108,7 +108,9 @@ def stroke(
         spacing`` per dab; GRAB at 1.0 moves the centre by the full distance.
     :param pressure: One value per point (0..1 typical), interpolated along the stroke.
     :param falloff: SMOOTH, SPHERE, ROOT, SHARP, LINEAR or CONSTANT.
-    :param symmetry: Mirror the stroke across the object's local axes, e.g. "X" or "XZ".
+    :param symmetry: Mirror the stroke across the object's local axes, e.g. "X" or "XZ". Where a
+        dab overlaps its mirror image the strength is shared, so a stroke along the mirror plane
+        acts once and vertices on the plane stay on it.
     :param normal_radius: Fraction of the radius averaged for the brush normal and plane.
     :param front_faces_only: Skip vertices facing away from the brush normal.
     :param use_mask: Masked vertices (``.sculpt_mask`` = 1) do not move.
@@ -196,7 +198,10 @@ def _walk(neighbors: list[list[int]], start: int) -> list[int]:
 
 
 def _chain(mesh: bpy.types.Mesh) -> list[int]:
-    """Vertex indices of the edge chain containing vertex 0, from its start."""
+    """
+    Vertex indices of the edge chain containing vertex 0, from its start. A closed chain ends
+    with vertex 0 again.
+    """
     neighbors: list[list[int]] = [[] for _ in mesh.vertices]
     pairs = np.zeros(len(mesh.edges) * 2, dtype=np.int32)
     mesh.edges.foreach_get("vertices", pairs)
@@ -207,7 +212,12 @@ def _chain(mesh: bpy.types.Mesh) -> list[int]:
         return _walk(neighbors, 0)  # Curves evaluate from the start of the spline.
     # Vertex 0 inside an open chain: walk to one end first; a closed chain starts at 0.
     end = _walk(neighbors, 0)[-1]
-    return _walk(neighbors, end) if len(neighbors[end]) == 1 else _walk(neighbors, 0)
+    if len(neighbors[end]) == 1:
+        return _walk(neighbors, end)
+    chain = _walk(neighbors, 0)
+    if len(chain) > 2 and chain[0] in neighbors[chain[-1]]:
+        chain.append(chain[0])
+    return chain
 
 
 def _resample(points: Sequence[Vector], count: int) -> list[Vector]:

@@ -30,6 +30,21 @@ class BridgeExecuteTest(unittest.TestCase):
         self.assertIs(response.get("rolled_back"), True)
         self.assertNotIn("Made", bpy.data.materials)
 
+    def test_unserializable_key_rolls_back_without_strict_json(self) -> None:
+        code = ("import bpy\n"
+                "bpy.data.materials.new('Made')\n"
+                "result = {(1, 2): 3}\n")
+        response = server._execute_code(code, strict_json=False, checkpoint=True).response
+        self.assertEqual(response["status"], "error")
+        self.assertIs(response.get("rolled_back"), True)
+        self.assertNotIn("Made", bpy.data.materials)
+        self.assertEqual(agent.checkpoint.list(), [])
+
+    def test_missing_result_is_an_error(self) -> None:
+        response = server._execute_code("del result", strict_json=False, checkpoint=True).response
+        self.assertEqual(response["status"], "error")
+        self.assertIs(response.get("rolled_back"), True)
+
     def test_success_survives_clear_inside_the_code(self) -> None:
         code = ("import agent.checkpoint, bpy\n"
                 "agent.checkpoint.clear()\n"

@@ -111,6 +111,19 @@ class SculptStrokeTest(unittest.TestCase):
         _ = agent.sculpt.stroke(self.obj, "GRAB", [(0.0, 0.0, 1.0), (0.0, 0.0, 1.5)], 0.3, strength=1.0)
         self.assertAlmostEqual(positions(self.mesh)[pole, 2] - before, 0.5, delta=0.05)
 
+    def test_grab_on_the_mirror_plane_moves_once(self) -> None:
+        pole = self.pole()
+        before = positions(self.mesh)[pole]
+        _ = agent.sculpt.stroke(self.obj, "GRAB", [(0.0, 0.0, 1.0), (0.0, 0.0, 1.5)], 0.3,
+                                strength=1.0, symmetry="X")
+        after = positions(self.mesh)[pole]
+        self.assertAlmostEqual(after[2] - before[2], 0.5, delta=0.05)
+        self.assertAlmostEqual(after[0], before[0], delta=1e-5)
+
+    def test_tiny_radius_on_a_long_stroke_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            _ = agent.sculpt.stroke(self.obj, "DRAW", [(0.0, 0.0, 1.0), (1e30, 0.0, 1.0)], 1e-20)
+
     def test_symmetry_x_mirrors_the_displacement(self) -> None:
         before = positions(self.mesh)
         point = (0.5, 0.0, math.sqrt(0.75))
@@ -246,6 +259,16 @@ class SculptHelperTest(unittest.TestCase):
         self.assertTrue(all(abs(p.z - 2.0) < 1e-5 for p in points))
         gaps = [(b - a).length for a, b in itertools.pairwise(points)]
         self.assertLess(max(gaps) / min(gaps), 1.1)
+
+    def test_curve_points_of_a_closed_curve_close(self) -> None:
+        bpy.ops.curve.primitive_bezier_circle_add(radius=1.0)
+        circle = bpy.context.active_object
+        assert circle is not None
+        points = agent.sculpt.curve_points(circle, resolution=33)
+        self.assertLess((points[0] - points[-1]).length, 1e-5)
+        gaps = [(b - a).length for a, b in itertools.pairwise(points)]
+        self.assertLess(max(gaps) / min(gaps), 1.1)
+        self.assertAlmostEqual(sum(gaps), 2 * math.pi, delta=0.02)
 
     def test_remesh(self) -> None:
         bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=1.0)
