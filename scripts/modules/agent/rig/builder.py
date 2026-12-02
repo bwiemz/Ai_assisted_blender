@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 from .markers import MARKERS
 
@@ -208,7 +208,7 @@ def _hand_frame(markers: Mapping[str, Vector], side: str, forward: Vector) -> tu
         raise ValueError(f"wrist_{side} and hand_tip_{side} coincide")
     a.normalize()
     n = UP - a * UP.dot(a)
-    if n.length < 0.3:  # a hand hanging down: palm facing the body's back
+    if n.length < 0.3:  # a hand hanging down: the back of the hand faces back, the palm forward
         n = -forward + a * forward.dot(a)
     n.normalize()
     thumb = forward - a * forward.dot(a) - n * forward.dot(n)
@@ -317,18 +317,29 @@ def _bend_limbs(points: dict[str, Vector], limbs: Sequence[LimbSpec], directions
 # Edit mode
 
 @contextmanager
-def _editing(obj: bpy.types.Object) -> Generator[bpy.types.Armature]:
-    """Edit mode on ``obj`` alone; restores the active object, its mode and the selection."""
+def _object_mode() -> Generator[None]:
+    """Object mode for the duration; then the active object and its mode as before."""
     view_layer = bpy.context.view_layer
     previous = view_layer.objects.active
-    previous_mode = previous.mode if previous is not None else 'OBJECT'
-    if previous is not None and previous_mode != 'OBJECT':
+    mode = previous.mode if previous is not None else 'OBJECT'
+    if previous is not None and mode != 'OBJECT':
         bpy.ops.object.mode_set(mode='OBJECT')
+    try:
+        yield
+    finally:
+        view_layer.objects.active = previous
+        if previous is not None and mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode=mode)
+
+
+@contextmanager
+def _editing(obj: bpy.types.Object) -> Generator[bpy.types.Armature]:
+    """Edit mode on ``obj`` alone, entered from Object mode, then the selection as before. (Use
+    it inside ``_object_mode``, which puts back the active object.)"""
+    view_layer = bpy.context.view_layer
     try:
         view_layer.objects.active = obj
     except RuntimeError as ex:  # not in the view layer (unlinked, or its collection excluded)
-        if previous is not None and previous_mode != 'OBJECT':
-            bpy.ops.object.mode_set(mode=previous_mode)
         raise ValueError(f"{obj.name!r} is not in the current view layer") from ex
     selected = [o for o in view_layer.objects if o.select_get()]
     for o in selected:
@@ -347,9 +358,6 @@ def _editing(obj: bpy.types.Object) -> Generator[bpy.types.Armature]:
         obj.hide_set(hidden)
         for o in selected:
             o.select_set(True)
-        view_layer.objects.active = previous
-        if previous is not None and previous_mode != 'OBJECT':
-            bpy.ops.object.mode_set(mode=previous_mode)
 
 
 def _collection(armature: bpy.types.Armature, name: str) -> bpy.types.BoneCollection:
@@ -370,23 +378,6 @@ def _pole_angle(base: bpy.types.EditBone, tip: bpy.types.EditBone, pole: Vector)
 
 # ---------------------------------------------------------------------------------------------
 # Building
-
-def _armature_object(name: str) -> tuple[bpy.types.Object, bpy.types.Armature | None]:
-    """The object to build into, with new armature data, and its old data (None for a new
-    object): ``name`` if it is an armature (keeping its transform, parent and users), else a
-    new object in the active collection."""
-    existing = bpy.data.objects.get(name)
-    if existing is not None:
-        if existing.type != 'ARMATURE':
-            raise ValueError(f"{name!r} exists and is a {existing.type}, not an armature")
-        old = existing.data
-        assert isinstance(old, bpy.types.Armature)
-        existing.data = bpy.data.armatures.new(name)
-        return existing, old
-    obj = bpy.data.objects.new(name, bpy.data.armatures.new(name))
-    bpy.context.collection.objects.link(obj)
-    return obj, None
-
 
 def _directions(points: Mapping[str, Vector]) -> dict[str, Vector]:
     forward = _forward(points)
@@ -429,14 +420,13 @@ def build_rig(
         ``derived_points`` key given here overrides the derived one.
     :param spec: The skeleton.
     :param name: The armature object. An existing armature object of that name is rebuilt in
-        place: its transform, parent and the modifiers that use it are kept, its bones and pose
-        replaced.
+        place: its transform, parent and the modifiers that use it are kept; its bones, pose
+        transforms and pose-bone constraints are replaced (and left alone if the build fails).
     :param orient_like: An armature whose same-named bones' roll convention (Z axis about the
         bone, in armature space: both armatures' spaces are taken as the character's) the new
         bones copy.
     :param controls: Add the IK controls.
-    :return: The armature object (in Object mode; the active object, mode and selection are as
-        before).
+    :return: The armature object. The active object, its mode and the selection are as before.
     :raises TypeError: If ``orient_like`` is not an armature object.
     :raises ValueError: For missing markers, an unknown or malformed expression, coincident
         head and tail, a parent defined later than its child, or an existing non-armature
@@ -467,30 +457,52 @@ def build_rig(
             raise ValueError(f"{bone.name}: unknown roll {bone.roll!r} (one of {sorted(directions)})")
     reference = _reference_axes(orient_like) if orient_like is not None else {}
 
-    obj, old_data = _armature_object(name)
-    new_data = obj.data
-    assert isinstance(new_data, bpy.types.Armature)
-    try:
-        _build(obj, spec, heads, tails, directions, reference, spec.limbs if controls else [])
-    except BaseException:
-        # Leave things as they were: the old bones back, or no new object.
-        if old_data is not None:
-            obj.data = old_data
+    existing = bpy.data.objects.get(name)
+    if existing is not None and existing.type != 'ARMATURE':
+        raise ValueError(f"{name!r} exists and is a {existing.type}, not an armature")
+    matrix = existing.matrix_world.copy() if existing is not None else Matrix.Identity(4)
+    limbs = spec.limbs if controls else []
+
+    # Build the bones on a scratch object, and only then hand them to the rig: a failure
+    # leaves an existing rig (its bones, pose and constraints) untouched.
+    data = bpy.data.armatures.new(name)
+    with _object_mode():
+        scratch = bpy.data.objects.new(f"{name} (building)", data)
+        bpy.context.scene.collection.objects.link(scratch)
+        try:
+            pole_angles = _build_bones(scratch, matrix, spec, heads, tails, directions, reference, limbs)
+        except BaseException:
+            bpy.data.objects.remove(scratch)
+            bpy.data.armatures.remove(data)
+            raise
+        if existing is not None:
+            bpy.data.objects.remove(scratch)
+            obj = existing
+            old = obj.data
+            obj.data = data  # (through RNA, which rebuilds the pose for the new bones)
+            assert isinstance(old, bpy.types.Armature)
+            if old.users == 0:
+                bpy.data.armatures.remove(old)
+                data.name = name
         else:
-            bpy.data.objects.remove(obj)
-        bpy.data.armatures.remove(new_data)
-        raise
-    if old_data is not None and old_data.users == 0:
-        bpy.data.armatures.remove(old_data)
-        new_data.name = name
+            # The scratch object becomes the rig.
+            obj = scratch
+            obj.name = name
+            target = bpy.context.collection
+            if target != bpy.context.scene.collection:
+                target.objects.link(obj)
+                bpy.context.scene.collection.objects.unlink(obj)
+        _set_up_pose(obj, spec, limbs, pole_angles)
     obj["agent_markers"] = {k: list(v.to_tuple()) for k, v in markers.items()}
     return obj
 
 
-def _build(obj: bpy.types.Object, spec: RigSpec, heads: Mapping[str, Vector], tails: Mapping[str, Vector],
-           directions: Mapping[str, Vector], reference: Mapping[str, tuple[Vector, Vector]],
-           limbs: Sequence[LimbSpec]) -> None:
-    to_local = obj.matrix_world.inverted()
+def _build_bones(obj: bpy.types.Object, matrix: Matrix, spec: RigSpec, heads: Mapping[str, Vector],
+                 tails: Mapping[str, Vector], directions: Mapping[str, Vector],
+                 reference: Mapping[str, tuple[Vector, Vector]], limbs: Sequence[LimbSpec]) -> dict[str, float]:
+    """Make the bones in ``obj``'s armature, for a rig whose world matrix is ``matrix``.
+    Returns each IK limb's pole angle by its lower bone."""
+    to_local = matrix.inverted()
     to_local_3 = to_local.to_3x3()
 
     with _editing(obj) as armature:
@@ -525,24 +537,32 @@ def _build(obj: bpy.types.Object, spec: RigSpec, heads: Mapping[str, Vector], ta
         pole_angles: dict[str, float] = {}
         for limb in limbs:
             end = built[limb.end]
-            world_head = obj.matrix_world @ end.head
-            world_tail = obj.matrix_world @ end.tail
-            add(limb.control, world_head, world_tail, obj.matrix_world.to_3x3() @ end.z_axis,
-                "Controls", False, root)
+            world_head = matrix @ end.head
+            world_tail = matrix @ end.tail
+            add(limb.control, world_head, world_tail, matrix.to_3x3() @ end.z_axis, "Controls", False, root)
             upper, lower = built[limb.upper], built[limb.lower]
-            joint = obj.matrix_world @ upper.tail
-            length = ((obj.matrix_world @ upper.head) - joint).length + (joint - world_head).length
-            line = (world_head - obj.matrix_world @ upper.head).normalized()
-            out = directions[limb.bend] - line * directions[limb.bend].dot(line)
-            pole = joint + out.normalized() * (0.5 * length)
-            add(limb.pole, pole, pole + out.normalized() * (0.1 * length), UP if abs(out.normalized().z) < 0.9
-                else directions["FORWARD"], "Controls", False, root)
+            joint = matrix @ upper.tail
+            length = ((matrix @ upper.head) - joint).length + (joint - world_head).length
+            line = (world_head - matrix @ upper.head).normalized()
+            out = (directions[limb.bend] - line * directions[limb.bend].dot(line)).normalized()
+            pole = joint + out * (0.5 * length)
+            add(limb.pole, pole, pole + out * (0.1 * length), UP if abs(out.z) < 0.9 else directions["FORWARD"],
+                "Controls", False, root)
             pole_angles[limb.lower] = _pole_angle(upper, lower, to_local @ pole)
+    return pole_angles
 
-    # The new armature data starts with no bones, so the object's old pose (transforms and
-    # constraints) is gone.
+
+def _set_up_pose(obj: bpy.types.Object, spec: RigSpec, limbs: Sequence[LimbSpec], pole_angles: Mapping[str, float]) -> None:
+    """Rest pose, twist constraints and IK on the rig's (new) bones."""
     pose = obj.pose
     assert pose is not None
+    # Bones named as in the rig's old armature keep their pose channel: clear it.
+    for pose_bone in pose.bones:
+        for constraint in list(pose_bone.constraints):
+            pose_bone.constraints.remove(constraint)
+        pose_bone.rotation_mode = 'QUATERNION'
+        pose_bone.matrix_basis = Matrix.Identity(4)
+
     for twist in spec.twists:
         c = pose.bones[twist.bone].constraints.new('COPY_ROTATION')
         assert isinstance(c, bpy.types.CopyRotationConstraint)
@@ -628,7 +648,7 @@ def add_chain(
     if taken:
         raise ValueError(f"bones already exist: {', '.join(taken)}")
     to_local = armature.matrix_world.inverted()
-    with _editing(armature) as data:
+    with _object_mode(), _editing(armature) as data:
         edit = data.edit_bones
         previous = edit[parent]
         z_axis = previous.z_axis.copy()

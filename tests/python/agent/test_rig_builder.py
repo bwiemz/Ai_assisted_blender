@@ -11,6 +11,7 @@ import itertools
 import math
 import unittest
 from typing import override
+from unittest import mock
 
 import bmesh
 import bpy
@@ -382,6 +383,16 @@ class BuildRigTest(unittest.TestCase):
         self.assertFalse(arm.select_get())
         bpy.ops.object.mode_set(mode='OBJECT')
 
+    def test_new_rig_goes_to_the_active_collection(self) -> None:
+        rigs = bpy.data.collections.new("Rigs")
+        bpy.context.scene.collection.children.link(rigs)
+        bpy.context.view_layer.active_layer_collection = bpy.context.view_layer.layer_collection.children["Rigs"]
+        arm = rig.build_rig(self.markers, name="Hero")
+        self.assertEqual(arm.name, "Hero")
+        self.assertEqual(list(arm.users_collection), [rigs])
+        self.assertEqual(self.data(arm).name, "Hero")
+        self.assertEqual(sorted(o.name for o in bpy.data.objects if o.type == 'ARMATURE'), ["Hero"])
+
     def test_derived_points_can_be_overridden(self) -> None:
         markers = dict(self.markers)
         markers["index_4_l"] = self.markers["hand_tip_l"] + Vector((0.0, -0.05, 0.0))
@@ -421,6 +432,22 @@ class BuildRigTest(unittest.TestCase):
     def test_failure_leaves_an_existing_rig_alone(self) -> None:
         arm = rig.build_rig(self.markers, name="Rig")
         old = arm.data
+        pose = self.pose_bones(arm)
+        pose["spine_02"].rotation_quaternion = (0.9, 0.1, 0.0, 0.0)
+        pose["spine_02"].constraints.new('COPY_LOCATION')
+        constraints = {pb.name: [c.type for c in pb.constraints] for pb in pose}
+        with (mock.patch.object(rig.builder, "_build_bones", side_effect=RuntimeError("interrupted")),
+              self.assertRaisesRegex(RuntimeError, "interrupted")):
+            rig.build_rig(self.markers, name="Rig")
+        self.assertIs(arm.data, old)
+        pose = self.pose_bones(arm)
+        self.assertEqual({pb.name: [c.type for c in pb.constraints] for pb in pose}, constraints)
+        self.assertAlmostEqual(pose["spine_02"].rotation_quaternion[1], 0.1, places=6)
+        self.assertEqual(len(bpy.data.armatures), 1)
+        self.assertEqual([o.name for o in bpy.data.objects if o.type == 'ARMATURE'], ["Rig"])
+
+    def test_rebuilds_a_rig_outside_the_view_layer(self) -> None:
+        arm = rig.build_rig(self.markers, name="Rig")
         hidden = bpy.data.collections.new("Hidden")
         bpy.context.scene.collection.children.link(hidden)
         hidden.objects.link(arm)
@@ -428,10 +455,13 @@ class BuildRigTest(unittest.TestCase):
             if collection != hidden:
                 collection.objects.unlink(arm)
         bpy.context.view_layer.layer_collection.children["Hidden"].exclude = True
+        rebuilt = rig.build_rig(self.markers, name="Rig")
+        self.assertIs(rebuilt, arm)
+        self.assertEqual(list(arm.users_collection), [hidden])
+        self.assertEqual(len(self.data(arm).bones), len(rig.HUMANOID_UE.bones) + 8)
+        # Chains need Edit mode, so the armature must be in the view layer.
         with self.assertRaisesRegex(ValueError, "view layer"):
-            rig.build_rig(self.markers, name="Rig")
-        self.assertIs(arm.data, old)
-        self.assertEqual(len(bpy.data.armatures), 1)
+            rig.add_chain(arm, "hair", [Vector((0.0, 0.0, 1.6)), Vector((0.0, 0.1, 1.5))], "head")
 
 
 class AddChainTest(unittest.TestCase):
