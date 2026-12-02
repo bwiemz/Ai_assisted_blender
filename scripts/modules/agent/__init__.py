@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from . import checkpoint as checkpoint
     from . import health as health
     from . import retopo as retopo
+    from . import rig as rig
     from . import schema as schema
     from . import sculpt as sculpt
     from . import snapshot as snapshot
