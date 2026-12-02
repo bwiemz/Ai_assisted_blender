@@ -29,6 +29,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``pdg``         batch task graphs: work items in parallel worker Blenders, cached by content
 - ``sim``         cloth, soft bodies, grains and strands cached per frame; Mantaflow and Bullet bakes
 - ``vfx``         vertex animation textures (VAT) and flipbook sprite sheets for game engines
+- ``mocap``       characterisation and retargeting between humanoid rigs, BVH included
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
     from . import foliage as foliage
     from . import garment as garment
     from . import health as health
+    from . import mocap as mocap
     from . import normals as normals
     from . import pdg as pdg
     from . import retopo as retopo
@@ -98,6 +100,7 @@ SUBMODULES: tuple[str, ...] = (
     "pdg",
     "sim",
     "vfx",
+    "mocap",
 )
 
 
