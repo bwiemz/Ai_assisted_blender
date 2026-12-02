@@ -12,7 +12,7 @@ an Unreal import script) verified by reading the files back; MaterialX materials
 
 from __future__ import annotations
 
-from .checks import MAX_INFLUENCES, TARGETS, Issue, check, fix
+from .checks import MAX_INFLUENCES, TARGETS, UE_ROOT, Issue, check, fix
 from .collision import COLLISION_KINDS, add_socket, make_collision
 from .engines import EXPORT_SETTINGS, MANIFEST_FORMAT, export_asset, verify
 from .lod import lod_record, make_lods, triangle_count
@@ -25,6 +25,7 @@ __all__ = (
     "MAX_INFLUENCES",
     "TARGETS",
     "TEXTURE_KEYS",
+    "UE_ROOT",
     "Issue",
     "add_socket",
     "check",

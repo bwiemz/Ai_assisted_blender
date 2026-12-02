@@ -27,6 +27,7 @@ from ._records import armature_of, follow_rename
 __all__ = (
     "MAX_INFLUENCES",
     "TARGETS",
+    "UE_ROOT",
     "Issue",
     "check",
     "fix",
@@ -38,6 +39,10 @@ TARGETS: tuple[str, ...] = ("UE5", "UNITY", "GODOT")
 #: 8 (MAX_TOTAL_INFLUENCES is 12, but 8 is its default budget); Unity's Quality setting "Skin
 #: Weights" defaults to 4 bones; Godot reads glTF's JOINTS_0 (4) unless told to take 8.
 MAX_INFLUENCES: dict[str, int] = {"UE5": 8, "UNITY": 4, "GODOT": 4}
+#: The root bone of Unreal's mannequin. Blender's FBX importer turns it into the armature object,
+#: leaving the bones under it (pelvis, the IK roots...) as several roots; a UE5 export of an
+#: armature with several root bones names its armature node this, which Unreal makes the root.
+UE_ROOT = "root"
 #: Unreal's naming conventions (the Unreal Engine style guide): static and skeletal meshes,
 #: materials (and instances), textures. Unity and Godot have none their importers rely on.
 _UE_PREFIXES = {"static": ("SM_",), "skeletal": ("SK_",), "material": ("M_", "MI_"), "image": ("T_",)}
@@ -110,6 +115,18 @@ def _scale_issue(obj: bpy.types.Object, target: str) -> Issue | None:
                  {"target": target, "scale": [x, y, z]})
 
 
+def ue_root_node(data: bpy.types.Armature) -> bool:
+    """Whether a UE5 export names the armature node ``UE_ROOT``, for Unreal to keep as the root
+    bone: the FBX holds several root bones (it keeps deform bones and their parents, so a root
+    with nothing deforming under it is not one) and no bone is named so (Unreal's names ignore
+    case)."""
+    def deforms(bone: bpy.types.Bone) -> bool:
+        return bone.use_deform or any(child.use_deform for child in bone.children_recursive)
+
+    roots = sum(1 for b in data.bones if b.parent is None and deforms(b))
+    return roots > 1 and all(b.name.lower() != UE_ROOT for b in data.bones)
+
+
 def _armature_issues(obj: bpy.types.Object, target: str) -> list[Issue]:
     issues: list[Issue] = []
     data = obj.data
@@ -123,7 +140,7 @@ def _armature_issues(obj: bpy.types.Object, target: str) -> list[Issue]:
                             "origin; move it there (apply location and rotation) with its meshes",
                             None, {"target": target}))
     roots = [b.name for b in data.bones if b.parent is None]
-    if len(roots) > 1:
+    if len(roots) > 1 and not (target == "UE5" and ue_root_node(data)):
         issues.append(Issue("MULTIPLE_ROOT_BONES", obj.name,
                             f"armature {obj.name!r} has {len(roots)} root bones ({', '.join(roots[:6])}); engines want "
                             "one: parent them under a single root bone", None, {"target": target, "roots": roots}))
@@ -231,7 +248,10 @@ def check(objects: Sequence[bpy.types.Object] | bpy.types.Object, *, target: str
     objects are checked for scale only). Codes:
 
     - ``SCALE_NEGATIVE``, ``SCALE_NON_UNIFORM``, ``SCALE_UNAPPLIED``: fixable (applied);
-    - ``ARMATURE_NOT_AT_ORIGIN``, ``MULTIPLE_ROOT_BONES``: need a person;
+    - ``ARMATURE_NOT_AT_ORIGIN``, ``MULTIPLE_ROOT_BONES``: need a person. For UE5, several root
+      bones are fine unless a bone is named ``root`` (in any case): the export makes the
+      armature node the root bone ``UE_ROOT`` above them, as Blender's FBX importer leaves an
+      Unreal mannequin (see ``ue_root_node``);
     - ``LEAF_BONES``: end bones with no children and no weights; fixable (removed);
     - ``TOO_MANY_INFLUENCES`` (over ``MAX_INFLUENCES[target]``): fixable (limited, normalised);
     - ``UNWEIGHTED_VERTICES`` on a skinned mesh, ``NO_UVS``: need a person;

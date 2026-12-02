@@ -34,7 +34,7 @@ from ._read import FileScene
 from ._read import read as read_file
 from ._records import armature_of, owned, record
 from ._unreal import unreal_script
-from .checks import TARGETS, Issue, check
+from .checks import TARGETS, UE_ROOT, Issue, check, ue_root_node
 from .collision import COLLISION_KINDS, add_socket, make_collision, socket_args
 from .lod import make_lods
 
@@ -76,7 +76,8 @@ EXPORT_SETTINGS: dict[str, dict[str, Any]] = {
         "blender_to_engine": ((1, 0, 0), (0, -1, 0), (0, 0, 1)),
         "fbx_import": {"up": (0, 0, 1), "front": (0, -1, 0), "mirror": (1, -1, 1), "per_cm": 1.0},
         # Unreal skips a top-level armature node of this name in a Blender FBX instead of making
-        # it an extra root bone above the real one.
+        # it an extra root bone above the real one (an armature with several root bones gets
+        # UE_ROOT instead, which Unreal keeps as their root).
         "armature_node": "Armature",
         "lod_files": True,
     },
@@ -130,6 +131,8 @@ _ENGINE_TEXTURES: dict[str, dict[str, tuple[dict[str, str], tuple[str, ...], int
 #: Issues ``export_asset`` will not export past: the engine would show them broken.
 _BLOCKING = frozenset(("SCALE_NEGATIVE", "MULTIPLE_ROOT_BONES", "TOO_MANY_INFLUENCES"))
 _GODOT_COLLISION = "-convcolonly"
+#: The mark ``agent.scene_scale.freeze_rigs`` leaves on frozen meshes and armatures.
+_FROZEN = "agent_frozen"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -187,6 +190,9 @@ def _gather(objects: object) -> _Asset:
         if obj.mode == 'EDIT':
             raise ValueError(f"{obj.name!r} is in Edit mode, whose changes live in a separate copy; "
                              "switch to Object mode")
+        if _FROZEN in obj:
+            raise ValueError(f"{obj.name!r} is frozen by agent.scene_scale.freeze_rigs; a frozen mesh holds a "
+                             "pose the skin would deform again: thaw_rigs first")
     return _Asset(meshes, armature, "skeletal" if armature is not None else "static")
 
 
@@ -392,6 +398,7 @@ class _Session:
         self.selected: list[bpy.types.Object] = [o for o in _layer_objects(self.view_layer) if o.select_get()]
         self.active: bpy.types.Object | None = self.view_layer.objects.active
         self.frames: tuple[int, int, int] = (self.scene.frame_start, self.scene.frame_end, self.scene.frame_current)
+        self.subframe: float = self.scene.frame_subframe
         self.names: list[tuple[bpy.types.Object, str]] = []
         self.hidden: dict[bpy.types.Object, tuple[bool, bool, bool]] = {}
         self.animation: tuple[bpy.types.Object, bool, Any, Any, bool] | None = None
@@ -461,7 +468,8 @@ class _Session:
         attempt(self._restore_animation)
         attempt(lambda: setattr(self.scene, "frame_start", self.frames[0]))
         attempt(lambda: setattr(self.scene, "frame_end", self.frames[1]))
-        attempt(lambda: self.scene.frame_set(self.frames[2]))
+        if (self.scene.frame_current, self.scene.frame_subframe) != (self.frames[2], self.subframe):
+            attempt(lambda: self.scene.frame_set(self.frames[2], subframe=self.subframe))
         for obj, name in reversed(self.names):
             attempt(lambda obj=obj, name=name: setattr(obj, "name", name))
         for obj, (hidden, disabled, _) in self.hidden.items():
@@ -835,6 +843,9 @@ def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[d
     try:
         names: dict[bpy.types.Object, str] = {}
         armature_node = settings["armature_node"] if armature is not None else None
+        if (target == "UE5" and armature is not None and isinstance(armature.data, bpy.types.Armature)
+                and ue_root_node(armature.data)):
+            armature_node = UE_ROOT  # Unreal keeps the node, as the one root bone above them (see UE_ROOT)
         if armature is not None and armature_node:
             names[armature] = str(armature_node)
         for hull in hulls:

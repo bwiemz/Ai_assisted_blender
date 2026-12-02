@@ -21,7 +21,7 @@ import bmesh
 import bpy
 import MaterialX as mx  # pyright: ignore[reportMissingImports]
 import numpy as np
-from agent import export
+from agent import export, scene_scale
 from agent.texgraph.package import validate_materialx
 
 
@@ -280,6 +280,57 @@ class ExportEnginesTest(unittest.TestCase):
         assert data is not None and data.action is not None
         start, end = data.action.frame_range
         self.assertEqual(round(end - start) + 1, 31)
+
+    def test_ue5_several_root_bones_get_a_root(self) -> None:
+        """Blender's FBX importer turns an Unreal mannequin's ``root`` bone into the armature
+        object, leaving the bones under it as several roots; a UE5 export names the armature node
+        ``root`` again, which Unreal keeps as the one root bone."""
+        rig, body = rig_and_body()
+        data = bones_of(rig)
+        bpy.context.view_layer.objects.active = rig
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        data.edit_bones["spine"].parent = None
+        _ = bpy.ops.object.mode_set(mode='OBJECT')
+        out = self.folder / "roots"
+
+        def codes(target: str) -> set[str]:
+            return {i.code for i in export.check([rig, body], target=target)}
+
+        # A bone already called root (Unreal's names ignore case) would clash with the node: refused.
+        self.assertIn("MULTIPLE_ROOT_BONES", codes("UE5"))
+        with self.assertRaisesRegex(ValueError, "root bones"):
+            _ = export.export_asset([body], target="UE5", out_dir=str(out), animations=False)
+        data.bones["root"].name = "Hips"
+        if "root" in body.vertex_groups:
+            body.vertex_groups["root"].name = "Hips"
+        self.assertNotIn("MULTIPLE_ROOT_BONES", codes("UE5"))
+        self.assertIn("MULTIPLE_ROOT_BONES", codes("UNITY"))
+        token = scene_scale.freeze_rigs([rig])
+        with self.assertRaisesRegex(ValueError, "thaw_rigs first"):
+            _ = export.export_asset([body], target="UE5", out_dir=str(out), animations=False)
+        self.assertEqual(scene_scale.thaw_rigs(token), 2)  # the mesh and its rig
+        scene = bpy.context.scene
+        scene.frame_set(1, subframe=0.5)
+        manifest = export.export_asset([body], target="UE5", out_dir=str(out), animations=False)
+        self.assertEqual((scene.frame_current, scene.frame_subframe), (1, 0.5))
+        main = manifest["files"][0]
+        self.assertEqual(main["armature_node"], "root")
+        self.assertEqual(main["bones"]["roots"], ["Hips", "spine"])
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+        self.assertTrue(checks_of(report, Path(main["path"]).name, "armature node")["ok"])
+        self.assertEqual(rig.name, "Rig")
+
+        # A root with nothing deforming under it is not in the FBX: one root in the file, so no
+        # root node above it (Unreal would add it as a bone), and the check refuses as before.
+        bpy.context.view_layer.objects.active = rig
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        data.edit_bones["spine"].parent = data.edit_bones["Hips"]
+        target = data.edit_bones.new("ik_target")
+        target.head, target.tail, target.use_deform = (0.0, 0.5, 0.0), (0.0, 0.5, 0.3), False
+        _ = bpy.ops.object.mode_set(mode='OBJECT')
+        self.assertFalse(export.checks.ue_root_node(data))
+        self.assertIn("MULTIPLE_ROOT_BONES", codes("UE5"))
 
     def test_guards_keep_scene_and_folder_sound(self) -> None:
         obj = crate()
