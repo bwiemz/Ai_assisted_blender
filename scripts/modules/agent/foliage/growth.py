@@ -350,9 +350,10 @@ class _Grower:
             return points
         outside = [i for i, p in enumerate(points)
                    if math.hypot(float(p[0]), float(p[1])) > self.envelope(float(p[2]))]
-        if not outside or outside[0] == 0:
+        if not outside:
             return points
-        inside_share = (outside[0] - 0.5) / (len(points) - 1)
+        # A branch that starts outside (a child forking off a parent's overshooting tip) is cut too.
+        inside_share = max(outside[0] - 0.5, 0.0) / (len(points) - 1)
         keep = 1.0 - self.species.prune * (1.0 - inside_share)
         return _truncate(points, max(keep, 0.15))
 

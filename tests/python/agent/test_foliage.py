@@ -17,6 +17,7 @@ import numpy as np
 import numpy.typing as npt
 from agent import foliage, health
 from agent.foliage import Level, Species
+from agent.foliage.growth import crown_ratio
 from mathutils.bvhtree import BVHTree
 
 F64 = npt.NDArray[np.float64]
@@ -141,6 +142,21 @@ class GrowthTest(unittest.TestCase):
             return float(max(np.hypot(b.points[:, 0], b.points[:, 1]).max() for b in grown.branches))
 
         self.assertLess(spread(tame), 0.8 * spread(wild))
+        # Deep branches too, including those forking off a parent's tip that overshoots it.
+        for name in ("broadleaf", "conifer"):
+            species = dataclasses.replace(foliage.SPECIES[name], prune=1.0)
+            grown = foliage.grow(species, seed=7)
+            crown_base = species.levels[0].children_start * species.levels[0].length * grown.height
+            worst = 0.0
+            for b in grown.branches:
+                if b.level < 2:
+                    continue
+                for p in b.points:
+                    position = (float(p[2]) - crown_base) / (grown.height - crown_base)
+                    envelope = species.crown_width * grown.height * max(
+                        crown_ratio(species.crown_shape, position), 0.05)
+                    worst = max(worst, math.hypot(float(p[0]), float(p[1])) / envelope)
+            self.assertLess(worst, 1.3, name)
 
     def test_bad_species(self) -> None:
         with self.assertRaises(ValueError):
@@ -200,11 +216,23 @@ class BuildTest(unittest.TestCase):
                 checked += 1
         self.assertGreater(checked, 500)
         self.assertLess(worst, 0.002)
-        # Without blending, the base ring sits round the parent's axis, inside it.
+        # Without blending, each base ring is the branch's own: a circle of its base radius round
+        # its origin on the parent's axis, inside the parent. Blended rings were moved off it.
         loose = foliage.build_tree(skeleton, junction_blend=False)
         loose_mesh = loose.data
         assert isinstance(loose_mesh, bpy.types.Mesh)
-        self.assertNotEqual(len(loose_mesh.vertices), 0)
+
+        def off_circle(mesh: bpy.types.Mesh) -> F64:
+            points = positions(mesh)
+            ids, ts, leaves = (point_attribute(mesh, n) for n in ("branch", "branch_t", "leaf"))
+            ring = np.flatnonzero((ids > 0) & (ts == 0.0) & (leaves < 0))
+            owners = [skeleton.branches[int(i)] for i in ids[ring]]
+            origins = np.array([b.points[0] for b in owners])
+            radii = np.array([float(b.radii[0]) for b in owners])
+            return np.abs(np.linalg.norm(points[ring] - origins, axis=1) - radii)
+
+        self.assertLess(float(off_circle(loose_mesh).max()), 1e-4)
+        self.assertGreater(float((off_circle(mesh) > 1e-3).mean()), 0.5)
 
     def test_leaf_uvs_in_cells(self) -> None:
         for name in ("broadleaf", "sakura"):

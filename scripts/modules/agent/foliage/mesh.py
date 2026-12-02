@@ -404,8 +404,11 @@ def build_tree(
         each grown to cover the same area: for lower detail.
     :param leaf_clusters: Instead of leaves, two crossed upright cards for each branch of this
         level that bears leaves, covering them (in a random atlas cell): for low detail.
-    :return: The object; ``agent_foliage`` records the species, height, seed, counts and the
-        build settings.
+    :return: The object; ``agent_foliage`` records the species, height, seed, counts
+        (``leaves``: distinct leaves shown, one per cluster with ``leaf_clusters``) and every
+        build setting (``with_leaves`` for ``leaves``; ``max_level`` the deepest level built;
+        ``leaf_clusters`` -1 for none),
+        which ``make_lods`` builds its levels from.
     :raises ValueError: For settings out of range, or more than 2^24 vertices.
     """
     if not 3 <= ring_segments <= 64:
@@ -457,54 +460,70 @@ def build_tree(
         leaf_vertices = _leaf_cards(parts, skeleton, (columns, rows), leaf_share)
 
     mesh = bpy.data.meshes.new(name)
-    co = np.concatenate(parts.positions)
-    mesh.vertices.add(len(co))
-    mesh.vertices.foreach_set("co", co.astype(np.float32).reshape(-1))
-    sizes = np.array([len(f) for f in parts.faces], dtype=np.int32)
-    loops = np.concatenate([np.array(f, dtype=np.int32) for f in parts.faces])
-    mesh.loops.add(len(loops))
-    mesh.loops.foreach_set("vertex_index", loops)
-    mesh.polygons.add(len(parts.faces))
-    mesh.polygons.foreach_set("loop_start", np.concatenate(([0], np.cumsum(sizes)[:-1])).astype(np.int32))
-    mesh.polygons.foreach_set("material_index", np.array(parts.materials, dtype=np.int32))
-    mesh.update(calc_edges=True)
-    uv_layer = mesh.uv_layers.new(name="UVMap")
-    assert uv_layer is not None
-    uv = np.array([c for face in parts.uvs for c in face], dtype=np.float32)
-    uv_layer.uv.foreach_set("vector", uv.reshape(-1))
-    for attribute_name, values in (("branch", parts.branch), ("level", parts.level), ("leaf", parts.leaf)):
-        int_attribute = mesh.attributes.new(attribute_name, 'INT', 'POINT')
-        assert isinstance(int_attribute, bpy.types.IntAttribute)
-        int_attribute.data.foreach_set("value", np.concatenate(values).astype(np.int32))
-    t_attribute = mesh.attributes.new("branch_t", 'FLOAT', 'POINT')
-    assert isinstance(t_attribute, bpy.types.FloatAttribute)
-    t_attribute.data.foreach_set("value", np.concatenate(parts.branch_t).astype(np.float32))
-    mesh.shade_smooth()
-    mesh.materials.append(_new_material(f"{name}_Bark", (0.32, 0.22, 0.15)))
-    mesh.materials.append(_new_material(f"{name}_Leaves", (0.25, 0.5, 0.2)))
-
-    obj = bpy.data.objects.new(name, mesh)
-    scene = bpy.context.scene
-    assert scene is not None
-    scene.collection.objects.link(obj)
-    if len(leaf_vertices):
-        group = obj.vertex_groups.new(name=LEAF_GROUP)
-        group.add(list(leaf_vertices), 1.0, 'REPLACE')
-        if crown_normals:
-            _ = from_proxy(obj, "ELLIPSOID", center=tuple(skeleton.crown_center),
-                                    radii=tuple(skeleton.crown_radii), mask_group=LEAF_GROUP)
-    leaf_ids = np.concatenate(parts.leaf)
-    obj["agent_foliage"] = {
-        "species": skeleton.species.name,
-        "height": skeleton.height,
-        "seed": skeleton.seed,
-        "branches": len(keep),
-        "leaves": len(np.unique(leaf_ids[leaf_ids >= 0])),
-        "triangles": int((sizes - 2).sum()),
-        "leaf_atlas": [columns, rows],
-        "ring_segments": ring_segments,
-        "bark_texel_density": bark_texel_density,
-        "junction_blend": junction_blend,
-        "crown_normals": crown_normals,
-    }
+    obj: bpy.types.Object | None = None
+    try:
+        co = np.concatenate(parts.positions)
+        mesh.vertices.add(len(co))
+        mesh.vertices.foreach_set("co", co.astype(np.float32).reshape(-1))
+        sizes = np.array([len(f) for f in parts.faces], dtype=np.int32)
+        loops = np.concatenate([np.array(f, dtype=np.int32) for f in parts.faces])
+        mesh.loops.add(len(loops))
+        mesh.loops.foreach_set("vertex_index", loops)
+        mesh.polygons.add(len(parts.faces))
+        mesh.polygons.foreach_set("loop_start", np.concatenate(([0], np.cumsum(sizes)[:-1])).astype(np.int32))
+        mesh.polygons.foreach_set("material_index", np.array(parts.materials, dtype=np.int32))
+        mesh.update(calc_edges=True)
+        uv_layer = mesh.uv_layers.new(name="UVMap")
+        assert uv_layer is not None
+        uv = np.array([c for face in parts.uvs for c in face], dtype=np.float32)
+        uv_layer.uv.foreach_set("vector", uv.reshape(-1))
+        for attribute_name, values in (("branch", parts.branch), ("level", parts.level), ("leaf", parts.leaf)):
+            int_attribute = mesh.attributes.new(attribute_name, 'INT', 'POINT')
+            assert isinstance(int_attribute, bpy.types.IntAttribute)
+            int_attribute.data.foreach_set("value", np.concatenate(values).astype(np.int32))
+        t_attribute = mesh.attributes.new("branch_t", 'FLOAT', 'POINT')
+        assert isinstance(t_attribute, bpy.types.FloatAttribute)
+        t_attribute.data.foreach_set("value", np.concatenate(parts.branch_t).astype(np.float32))
+        mesh.shade_smooth()
+        mesh.materials.append(_new_material(f"{name}_Bark", (0.32, 0.22, 0.15)))
+        mesh.materials.append(_new_material(f"{name}_Leaves", (0.25, 0.5, 0.2)))
+        obj = bpy.data.objects.new(name, mesh)
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.collection.objects.link(obj)
+        if len(leaf_vertices):
+            group = obj.vertex_groups.new(name=LEAF_GROUP)
+            group.add(list(leaf_vertices), 1.0, 'REPLACE')
+            if crown_normals:
+                _ = from_proxy(obj, "ELLIPSOID", center=tuple(skeleton.crown_center),
+                               radii=tuple(skeleton.crown_radii), mask_group=LEAF_GROUP)
+        leaf_ids = np.concatenate(parts.leaf)
+        obj["agent_foliage"] = {
+            "species": skeleton.species.name,
+            "height": skeleton.height,
+            "seed": skeleton.seed,
+            "branches": len(keep),
+            "leaves": len(np.unique(leaf_ids[leaf_ids >= 0])),
+            "triangles": int((sizes - 2).sum()),
+            "leaf_atlas": [columns, rows],
+            "ring_segments": ring_segments,
+            "bark_texel_density": bark_texel_density,
+            "junction_blend": junction_blend,
+            "crown_normals": crown_normals,
+            "min_radius": min_radius,
+            "max_level": depth if max_level is None else max_level,
+            "with_leaves": leaves,
+            "leaf_share": leaf_share,
+            "leaf_clusters": -1 if leaf_clusters is None else leaf_clusters,
+        }
+    except BaseException:
+        # Leave nothing half-built behind.
+        made = [m for m in mesh.materials if m is not None]
+        if obj is not None:
+            bpy.data.objects.remove(obj)
+        bpy.data.meshes.remove(mesh)
+        for material in made:
+            if material.users == 0:
+                bpy.data.materials.remove(material)
+        raise
     return obj

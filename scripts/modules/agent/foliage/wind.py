@@ -39,7 +39,8 @@ WIND_LAYOUT: dict[str, Any] = {
         "attribute": "Wind",
         "R": "trunk sway weight: 0 at the root, (height / tree height) ^ 1.5 above",
         "G": "branch weight: 0 on the trunk, rising along each branch and with its level",
-        "B": "leaf flutter: 0 on bark, rising from each leaf's stalk to its tip (a blade's base to tip)",
+        "B": "leaf flutter: 0 on bark, rising from each leaf's stalk to its tip (a blade's base to tip); "
+             "a cluster card (low LODs) flutters as a whole about one of its leaves' stalks",
         "A": "phase: a random 0..1 per branch (a leaf takes its twig's), to offset its motion",
     },
     "uv_maps": {

@@ -37,6 +37,7 @@ F32 = npt.NDArray[np.float32]
 
 _TEMP = "__agent_billboard"
 _PADDING = 4  # texels of colour spread past each view's alpha, for mipmaps
+_MAX_ATLAS_PIXELS = 1 << 24  # 4096 x 4096: two float RGBA atlases and their working copies stay near 1 GB
 
 
 def _triangles(mesh: bpy.types.Mesh) -> int:
@@ -50,6 +51,37 @@ def _mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
     if not isinstance(mesh, bpy.types.Mesh):
         raise TypeError(f"{obj.name!r} is not a mesh object")
     return mesh
+
+
+def _object_mode(obj: bpy.types.Object) -> bpy.types.Mesh:
+    mesh = _mesh_of(obj)
+    if obj.mode == 'EDIT':
+        raise ValueError(f"{obj.name!r} is in Edit mode, whose changes live in a separate copy; switch to Object mode")
+    return mesh
+
+
+def _remove_material(material: bpy.types.Material) -> None:
+    """Remove a material nobody uses, and the images only it used."""
+    if material.users:
+        return
+    tree = material.node_tree
+    images = [image for node in (tree.nodes if tree is not None else ())
+              if (image := getattr(node, "image", None)) is not None]
+    bpy.data.materials.remove(material)
+    for image in images:
+        if isinstance(image, bpy.types.Image) and image.users == 0:
+            bpy.data.images.remove(image)
+
+
+def _discard(obj: bpy.types.Object) -> None:
+    """Remove an object, and its mesh and materials if nothing else uses them."""
+    mesh = obj.data
+    bpy.data.objects.remove(obj)
+    if isinstance(mesh, bpy.types.Mesh) and mesh.users == 0:
+        materials = [m for m in mesh.materials if m is not None]
+        bpy.data.meshes.remove(mesh)
+        for material in materials:
+            _remove_material(material)
 
 
 # --------------------------------------------------------------------------------------------
@@ -67,6 +99,16 @@ def _emission_material(original: bpy.types.Material | None, mode: str) -> bpy.ty
     """
     material = original.copy() if original is not None else bpy.data.materials.new(_TEMP)
     assert isinstance(material, bpy.types.Material)
+    try:
+        _emit(material, original, mode)
+    except BaseException:
+        bpy.data.materials.remove(material)
+        raise
+    return material
+
+
+def _emit(material: bpy.types.Material, original: bpy.types.Material | None, mode: str) -> None:
+    """Send ``material``'s output through an emission of the ``mode`` value mixed by its alpha."""
     material.name = f"{_TEMP}_{mode.lower()}"
     tree = material.node_tree
     assert tree is not None
@@ -126,7 +168,6 @@ def _emission_material(original: bpy.types.Material | None, mode: str) -> bpy.ty
         links.remove(link)
     links.new(mix.outputs["Shader"], surface)
     output.is_active_output = True
-    return material
 
 
 def _assign_materials(mesh: bpy.types.Mesh, materials: Sequence[bpy.types.Material | None]) -> None:
@@ -139,6 +180,13 @@ def _assign_materials(mesh: bpy.types.Mesh, materials: Sequence[bpy.types.Materi
             mesh.materials[index] = material
         else:
             mesh.materials.append(material)
+
+
+def _collections(obj: bpy.types.Object) -> list[bpy.types.Collection]:
+    """Where a LOD of ``obj`` goes: beside it, or in the scene if it is in no collection."""
+    scene = bpy.context.scene
+    assert scene is not None
+    return list(obj.users_collection) or [scene.collection]
 
 
 def _grid(views: int) -> tuple[int, int]:
@@ -201,7 +249,7 @@ def bake_billboard(
     Render a tree from ``views`` directions around it (orthographic, level, the first from -Y)
     with Cycles into two atlases of ``size``-pixel cells, and build a billboard mesh using them.
 
-    - ``<name>_albedo.png``: base colour (sRGB) with alpha; colour spread 4 texels past the
+    - ``<name>_albedo.png`` (``name`` cleaned by ``bpy.path.clean_name``): base colour (sRGB) with alpha; colour spread 4 texels past the
       alpha's edge so mipmaps do not darken it.
     - ``<name>_normal.png``: normals in each view's camera space, OpenGL convention (R right,
       G up, B toward the viewer; flip G for Unreal), custom (crown) normals included, with the
@@ -222,7 +270,8 @@ def bake_billboard(
         rows), ``size``, ``azimuths`` (degrees), ``coverage`` (each view's share of opaque
         pixels), ``frame`` (``center`` in object space and ``size`` in metres: each cell's square).
     :raises TypeError: If ``tree_obj`` is not a mesh object.
-    :raises ValueError: For settings out of range or an empty mesh.
+    :raises ValueError: For settings out of range (an atlas over 4096 x 4096 pixels), an empty
+        mesh, or an object in Edit mode.
     """
     source = _mesh_of(tree_obj)
     if not 1 <= views <= 16:
@@ -233,8 +282,14 @@ def bake_billboard(
         raise ValueError(f"samples must be 1 to 4096, not {samples}")
     if len(source.vertices) == 0:
         raise ValueError(f"{tree_obj.name!r} has no vertices to render")
+    _ = _object_mode(tree_obj)
+    columns, rows = _grid(views)
+    if columns * rows * size * size > _MAX_ATLAS_PIXELS:
+        raise ValueError(f"a {columns * size} x {rows * size} atlas is over {_MAX_ATLAS_PIXELS} pixels: "
+                         f"use fewer views or a smaller size")
     name = name or f"{tree_obj.name}_Billboard"
-    folder = Path(out_dir) if out_dir is not None else Path(bpy.app.tempdir or tempfile.gettempdir())
+    folder = Path(bpy.path.abspath(str(out_dir))) if out_dir is not None else Path(bpy.app.tempdir or tempfile.gettempdir())
+    stem = bpy.path.clean_name(name)  # object names may hold "/" or ".."; files stay in folder
     folder.mkdir(parents=True, exist_ok=True)
     depsgraph = bpy.context.evaluated_depsgraph_get()
     mesh = bpy.data.meshes.new_from_object(tree_obj.evaluated_get(depsgraph), preserve_all_data_layers=True,
@@ -253,7 +308,7 @@ def bake_billboard(
     camera = bpy.data.objects.new(_TEMP, camera_data)
     holder = bpy.data.objects.new(_TEMP, mesh)
     temporary: list[bpy.types.Material] = []
-    columns, rows = _grid(views)
+    render_results = {image.name for image in bpy.data.images if image.type == 'RENDER_RESULT'}
     albedo = np.zeros((rows * size, columns * size, 4), dtype=np.float32)
     normal = np.zeros((rows * size, columns * size, 4), dtype=np.float32)
     azimuths = [360.0 * k / views for k in range(views)]
@@ -290,8 +345,10 @@ def bake_billboard(
             for mode, atlas in (("ALBEDO", albedo), ("NORMAL", normal)):
                 # Albedo through the display transform to sRGB; normals as they are.
                 view.view_transform = 'Standard' if mode == "ALBEDO" else 'Raw'  # pyright: ignore[reportAttributeAccessIssue]
-                materials = [_emission_material(m, mode) for m in (originals or [None])]
-                temporary.extend(materials)
+                materials: list[bpy.types.Material | None] = []
+                for original in originals or [None]:
+                    temporary.append(_emission_material(original, mode))
+                    materials.append(temporary[-1])
                 _assign_materials(mesh, materials)
                 for k, azimuth in enumerate(azimuths):
                     angle = math.radians(azimuth)
@@ -312,6 +369,8 @@ def bake_billboard(
         bpy.data.meshes.remove(mesh)
         for material in temporary:
             bpy.data.materials.remove(material)
+        for image in [i for i in bpy.data.images if i.type == 'RENDER_RESULT' and i.name not in render_results]:
+            bpy.data.images.remove(image)  # the render's own viewer image, holding the last view
 
     # Colour spread past the alpha's edge; normals flat outside.
     empty = albedo[..., 3] <= 0.0
@@ -321,8 +380,8 @@ def bake_billboard(
                            dtype=np.float32).reshape(height, width, 3)
     albedo[..., :3] = np.nan_to_num(spread, nan=0.0)
     normal[..., :3] = np.where(normal[..., 3:4] > 0.0, normal[..., :3], np.array((0.5, 0.5, 1.0), dtype=np.float32))
-    albedo_path = write_png(folder / f"{name}_albedo.png", albedo, bit_depth=8)
-    normal_path = write_png(folder / f"{name}_normal.png", normal, bit_depth=8)
+    albedo_path = write_png(folder / f"{stem}_albedo.png", albedo, bit_depth=8)
+    normal_path = write_png(folder / f"{stem}_normal.png", normal, bit_depth=8)
 
     quads = list(range(max(1, views // 2))) if crossed else [0]
     up = np.array((0.0, 0.0, 1.0))
@@ -339,17 +398,21 @@ def bake_billboard(
         u0, u1, v0, v1 = cx / columns, (cx + 1) / columns, cy / rows, (cy + 1) / rows
         uvs.extend(((u0, v0), (u1, v0), (u1, v1), (u0, v1)))
     board = bpy.data.meshes.new(name)
-    board.from_pydata([tuple(v) for v in vertices], [], [tuple(range(4 * i, 4 * i + 4)) for i in range(len(quads))])
-    layer = board.uv_layers.new(name="UVMap")
-    assert layer is not None
-    layer.uv.foreach_set("vector", np.array(uvs, dtype=np.float32).reshape(-1))
-    board.materials.append(_billboard_material(name, albedo_path, normal_path))
-    board.update()
     obj = bpy.data.objects.new(name, board)
-    for collection in tree_obj.users_collection or [bpy.context.scene.collection]:
-        collection.objects.link(obj)
-    obj.matrix_world = tree_obj.matrix_world.copy()
-    obj["agent_billboard"] = {"views": views, "grid": [columns, rows], "size": size, "of": tree_obj.name}
+    try:
+        board.from_pydata([tuple(v) for v in vertices], [], [tuple(range(4 * i, 4 * i + 4)) for i in range(len(quads))])
+        layer = board.uv_layers.new(name="UVMap")
+        assert layer is not None
+        layer.uv.foreach_set("vector", np.array(uvs, dtype=np.float32).reshape(-1))
+        board.materials.append(_billboard_material(name, albedo_path, normal_path))
+        board.update()
+        for collection in _collections(tree_obj):
+            collection.objects.link(obj)
+        obj.matrix_world = tree_obj.matrix_world.copy()
+        obj["agent_billboard"] = {"views": views, "grid": [columns, rows], "size": size, "of": tree_obj.name}
+    except BaseException:
+        _discard(obj)
+        raise
     return {
         "object": obj,
         "albedo": albedo_path,
@@ -377,22 +440,16 @@ def _share_materials(lod: bpy.types.Object, tree_obj: bpy.types.Object) -> None:
             bpy.data.materials.remove(material)
 
 
-def _discard(obj: bpy.types.Object) -> None:
-    mesh = obj.data
-    bpy.data.objects.remove(obj)
-    if isinstance(mesh, bpy.types.Mesh) and mesh.users == 0:
-        bpy.data.meshes.remove(mesh)
-
-
-def _rungs(tree_obj: bpy.types.Object, skeleton: Skeleton, aggressive: bool) -> list[dict[str, Any]]:
+def _rungs(info: Any, skeleton: Skeleton, aggressive: bool) -> list[dict[str, Any]]:
     """
     ``build_tree`` settings from mildest to harshest, each with no more triangles than the one
     before. Mild: fewer sides, the twigs' bark left out (most of a tree's bark triangles, and
     invisible at a distance; their leaves stay), then fewer, larger leaves, then the next level's
     bark. Aggressive: the trunk and limbs with cluster cards on ever fewer, lower branches. Ribbon
-    levels (grass blades) are the foliage, so their bark is never left out.
+    levels (grass blades) are the foliage, so their bark is never left out. Every rung is also
+    within LOD0's own build (``info``, its ``agent_foliage`` record): no deeper, no leafier.
     """
-    rings = int(tree_obj["agent_foliage"]["ring_segments"])
+    rings = int(info["ring_segments"])
     levels = skeleton.species.levels
     depth = len(levels) - 1
     floor = max((i for i, level in enumerate(levels) if level.ribbon_width > 0.0), default=0)
@@ -410,13 +467,21 @@ def _rungs(tree_obj: bpy.types.Object, skeleton: Skeleton, aggressive: bool) -> 
         plan = [(0.75, depth, "share", 0.85), (0.75, depth - 1, "share", 0.85), (0.5, depth - 1, "share", 0.7),
                 (0.5, depth - 1, "share", 0.55), (0.5, depth - 1, "share", 0.4), (0.5, depth - 1, "share", 0.3),
                 (0.5, depth - 1, "share", 0.2), (0.5, depth - 2, "share", 0.14), (0.5, depth - 2, "share", 0.1)]
+    base_level = int(info.get("max_level", depth))
+    base_clusters = int(info.get("leaf_clusters", -1))
     rungs: list[dict[str, Any]] = []
     for sides, level, kind, value in plan:
-        rung: dict[str, Any] = {"ring_segments": max(3, int(rings * sides)), "max_level": bark(level)}
-        if kind == "clusters":
+        rung: dict[str, Any] = {"ring_segments": max(3, int(rings * sides)),
+                                "max_level": min(bark(level), base_level),
+                                "min_radius": float(info.get("min_radius", 0.0))}
+        if not bool(info.get("with_leaves", True)):
+            rung["leaves"] = False
+        elif base_clusters >= 0:
+            rung["leaf_clusters"] = min(int(value), base_clusters) if kind == "clusters" else base_clusters
+        elif kind == "clusters":
             rung["leaf_clusters"] = int(value)
         else:
-            rung["leaf_share"] = float(value)
+            rung["leaf_share"] = float(value) * float(info.get("leaf_share", 1.0))
         if rung not in rungs:
             rungs.append(rung)
     return rungs
@@ -441,26 +506,32 @@ def _reduced(
         "junction_blend": bool(info["junction_blend"]),
         "crown_normals": bool(info["crown_normals"]),
     }
-    rungs = _rungs(tree_obj, skeleton, aggressive)
+    rungs = _rungs(info, skeleton, aggressive)
     built: dict[int, tuple[bpy.types.Object, int]] = {}
 
     def build(index: int) -> int:
         if index not in built:
             obj = build_tree(skeleton, name=name, **common, **rungs[index])
+            built[index] = (obj, 0)
             _share_materials(obj, tree_obj)
             built[index] = (obj, _triangles(_mesh_of(obj)))
         return built[index][1]
 
-    low, high = 0, len(rungs)  # the first rung that fits is in [low, high]; len(rungs) for none
-    while low < high:
-        middle = (low + high) // 2
-        if build(middle) <= target:
-            high = middle
-        else:
-            low = middle + 1
-    met = low < len(rungs)
-    chosen = low if met else len(rungs) - 1
-    _ = build(chosen)
+    try:
+        low, high = 0, len(rungs)  # the first rung that fits is in [low, high]; len(rungs) for none
+        while low < high:
+            middle = (low + high) // 2
+            if build(middle) <= target:
+                high = middle
+            else:
+                low = middle + 1
+        met = low < len(rungs)
+        chosen = low if met else len(rungs) - 1
+        _ = build(chosen)
+    except BaseException:
+        for other, _count in built.values():
+            _discard(other)
+        raise
     obj = built.pop(chosen)[0]
     for other, _count in built.values():
         _discard(other)
@@ -491,19 +562,22 @@ def make_lods(
     - ``"BILLBOARD"`` (last only): ``bake_billboard``'s crossed quads.
 
     Each level is the mildest such build that fits its budget (``met_budget`` False, and the
-    harshest build, if none does: a grass clump's blades are never left out, for one). Each shares LOD0's materials (the billboard has its own), stands at LOD0's transform,
-    is named ``<tree>_LOD<n>`` and records ``agent_lod`` (``level``, ``triangles``, ``budget``,
+    harshest build, if none does: a grass clump's blades are never left out, for one), and never
+    has more than LOD0's own build (its depth, leaves, clusters, ``min_radius``). Each shares
+    LOD0's materials (the billboard has its own), stands at LOD0's transform beside it, is named
+    ``<tree>_LOD<n>`` and records ``agent_lod`` (``level``, ``triangles``, ``budget``,
     ``met_budget``). With ``wind``, each gets ``wind_weights`` (the billboard trunk sway only).
+    All or nothing: on an error, the levels made so far are removed.
 
     :param budgets: One per level: None for LOD0, then shares of LOD0's triangles (0 to 1,
         falling), and optionally ``"BILLBOARD"`` last.
     :param out_dir: Folder for the billboard's atlases.
     :return: The levels, LOD0 first.
     :raises TypeError: If ``tree_obj`` is not a mesh object.
-    :raises ValueError: If ``tree_obj`` was not built by ``build_tree`` or the budgets do not
-        fit the rules above.
+    :raises ValueError: If ``tree_obj`` was not built by ``build_tree``, is in Edit mode, or the
+        budgets do not fit the rules above.
     """
-    source = _mesh_of(tree_obj)
+    source = _object_mode(tree_obj)
     if "agent_foliage" not in tree_obj:
         raise ValueError(f"{tree_obj.name!r} was not built by build_tree (no agent_foliage record)")
     if not 1 <= levels <= 8 or len(budgets) != levels:
@@ -521,26 +595,32 @@ def make_lods(
             last = float(budget)
     base = _triangles(source)
     chain = [tree_obj]
+    try:
+        for index, budget in enumerate(budgets[1:], 1):
+            name = f"{tree_obj.name}_LOD{index}"
+            if budget == "BILLBOARD":
+                obj = bake_billboard(tree_obj, views=billboard_views, size=billboard_size, out_dir=out_dir,
+                                     name=name)["object"]
+                met = True
+            else:
+                assert isinstance(budget, float | int)
+                obj, met = _reduced(tree_obj, skeleton, int(base * float(budget)), float(budget) < 0.35, name)
+                for collection in obj.users_collection:
+                    collection.objects.unlink(obj)
+                for collection in _collections(tree_obj):
+                    collection.objects.link(obj)
+                obj.matrix_world = tree_obj.matrix_world.copy()
+            assert isinstance(obj, bpy.types.Object)
+            chain.append(obj)
+            obj["agent_lod"] = {"level": index, "triangles": _triangles(_mesh_of(obj)),
+                                "budget": budget if isinstance(budget, str) else float(budget), "met_budget": met}
+        if wind:
+            for obj in chain:
+                wind_weights(obj, skeleton)
+    except BaseException:
+        # All or nothing: drop the levels made so far (the billboard's atlas files stay).
+        for obj in chain[1:]:
+            _discard(obj)
+        raise
     tree_obj["agent_lod"] = {"level": 0, "triangles": base, "budget": 1.0, "met_budget": True}
-    for index, budget in enumerate(budgets[1:], 1):
-        name = f"{tree_obj.name}_LOD{index}"
-        if budget == "BILLBOARD":
-            obj = bake_billboard(tree_obj, views=billboard_views, size=billboard_size, out_dir=out_dir,
-                                 name=name)["object"]
-            met = True
-        else:
-            assert isinstance(budget, float | int)
-            obj, met = _reduced(tree_obj, skeleton, int(base * float(budget)), float(budget) < 0.35, name)
-            for collection in obj.users_collection:
-                collection.objects.unlink(obj)
-            for collection in tree_obj.users_collection:
-                collection.objects.link(obj)
-            obj.matrix_world = tree_obj.matrix_world.copy()
-        assert isinstance(obj, bpy.types.Object)
-        obj["agent_lod"] = {"level": index, "triangles": _triangles(_mesh_of(obj)),
-                            "budget": budget if isinstance(budget, str) else float(budget), "met_budget": met}
-        chain.append(obj)
-    if wind:
-        for obj in chain:
-            wind_weights(obj, skeleton)
     return chain

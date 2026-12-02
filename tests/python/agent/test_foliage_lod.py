@@ -130,6 +130,52 @@ class FoliageLodTest(unittest.TestCase):
             for obj in chain:
                 bpy.data.objects.remove(obj)
 
+    def test_lods_stay_within_lod0_build(self) -> None:
+        skeleton = foliage.grow(foliage.SPECIES["broadleaf"], seed=3)
+        bare = foliage.build_tree(skeleton, name="Bare", leaves=False, max_level=2, min_radius=0.01)
+        chain = foliage.make_lods(bare, skeleton, levels=3, budgets=(None, 0.5, 0.2))
+        counts = [int(o["agent_lod"]["triangles"]) for o in chain]
+        self.assertTrue(all(a > b for a, b in itertools.pairwise(counts)), counts)
+        for obj in chain:
+            mesh = mesh_of(obj)
+            self.assertEqual(int(int_attribute(mesh, "leaf").max()), -1, obj.name)
+            self.assertLessEqual(int(int_attribute(mesh, "level").max()), 2, obj.name)
+        record = bare["agent_foliage"]
+        self.assertEqual((record["with_leaves"], record["max_level"], record["min_radius"], record["leaf_clusters"]),
+                         (False, 2, 0.01, -1))
+
+    def test_edit_mode_and_rollback(self) -> None:
+        tree, skeleton = self.tree("bush")
+        view_layer = bpy.context.view_layer
+        assert view_layer is not None
+        everything = (bpy.data.objects, bpy.data.meshes, bpy.data.materials, bpy.data.images, bpy.data.scenes)
+        before = [set(c) for c in everything]
+        view_layer.objects.active = tree
+        tree.select_set(True)
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        for call in (lambda: foliage.make_lods(tree, skeleton, out_dir=self.tmp.name),
+                     lambda: foliage.bake_billboard(tree, out_dir=self.tmp.name)):
+            with self.assertRaises(ValueError) as caught:
+                _ = call()
+            self.assertIn("Edit mode", str(caught.exception))
+        _ = bpy.ops.object.mode_set(mode='OBJECT')
+        # A failure at the last level (a billboard size out of range) takes the earlier ones with it.
+        with self.assertRaises(ValueError):
+            _ = foliage.make_lods(tree, skeleton, out_dir=self.tmp.name, billboard_size=8)
+        self.assertEqual([set(c) for c in everything], before)
+        self.assertIsNone(tree.get("agent_lod"))
+        with self.assertRaises(ValueError):
+            _ = foliage.bake_billboard(tree, views=16, size=2048, out_dir=self.tmp.name)  # 8192 x 8192
+
+    def test_lods_of_a_tree_in_no_collection(self) -> None:
+        tree, skeleton = self.tree("bush")
+        for collection in tree.users_collection:
+            collection.objects.unlink(tree)
+        chain = foliage.make_lods(tree, skeleton, levels=2, budgets=(None, 0.6))
+        scene = bpy.context.scene
+        assert scene is not None
+        self.assertIn(chain[1].name, scene.collection.objects)
+
     def test_make_lods_bad_input(self) -> None:
         tree, skeleton = self.tree("bush")
         for kwargs in ({"budgets": (0.5, 0.2, "BILLBOARD", None)}, {"levels": 3},
@@ -150,6 +196,7 @@ class FoliageLodTest(unittest.TestCase):
         tree, _skeleton = self.tree("bush")
         scenes, cameras = len(bpy.data.scenes), len(bpy.data.cameras)
         before = set(bpy.data.materials)
+        images = set(bpy.data.images)
         info = foliage.bake_billboard(tree, views=8, size=64, out_dir=self.tmp.name)
         self.assertEqual(info["grid"], [4, 2])
         self.assertEqual(len(info["coverage"]), 8)
@@ -180,6 +227,9 @@ class FoliageLodTest(unittest.TestCase):
         self.assertEqual((len(bpy.data.scenes), len(bpy.data.cameras)), (scenes, cameras))
         self.assertEqual(set(bpy.data.materials) - before, set(mesh_of(board).materials))
         self.assertFalse([d.name for d in (*bpy.data.meshes, *bpy.data.objects) if d.name.startswith("__agent")])
+        # Only the two atlases are new images (no Render Result left holding the last view).
+        self.assertEqual({Path(bpy.path.abspath(i.filepath)).name for i in set(bpy.data.images) - images},
+                         {Path(info["albedo"]).name, Path(info["normal"]).name})
 
     def test_billboard_normals_are_opengl_camera_space(self) -> None:
         bpy.ops.mesh.primitive_uv_sphere_add(radius=1.0, segments=48, ring_count=24, location=(0.0, 0.0, 1.0))
@@ -210,6 +260,12 @@ class FoliageLodTest(unittest.TestCase):
             _ = foliage.bake_billboard(empty, out_dir=self.tmp.name)
         with self.assertRaises(TypeError):
             _ = foliage.bake_billboard(bpy.data.objects.new("Nothing", None), out_dir=self.tmp.name)
+        # An object name cannot steer the files out of out_dir.
+        tree.name = "../../escape/tree"
+        info = foliage.bake_billboard(tree, views=1, size=16, out_dir=self.tmp.name)
+        for key in ("albedo", "normal"):
+            self.assertEqual(Path(info[key]).parent, Path(self.tmp.name))
+            self.assertTrue(Path(info[key]).is_file())
 
     def test_wind_weights_ranges_and_monotonic(self) -> None:
         tree, skeleton = self.tree("broadleaf")
