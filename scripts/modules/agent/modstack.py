@@ -40,7 +40,8 @@ import numpy as np
 
 from .schema import build_node_tree
 
-__all__ = ("OPS", "edit", "edits", "tag", "update")
+__all__ = ("OPS", "collapse", "edit", "edits", "enable", "instance", "make_unique", "move", "remove", "stack", "tag",
+           "update")
 
 #: The edits there are.
 OPS = ("EXTRUDE", "INSET", "BEVEL", "DELETE", "TRANSFORM", "MATERIAL", "SHADE", "FLIP", "TAG")
@@ -302,10 +303,13 @@ def _select(graph: _Graph, spec: object, context: _Context) -> tuple[str, str | 
         return _named(graph, f"agent_tag:{value}"), _tag_domain(context, value)
     if kind == "made_by":
         maker = next((e for e in context.below if e.name == value), None)
+        part = spec.get("part")
+        mesh = cast(bpy.types.Mesh, context.obj.data)
+        if maker is None and _attribute(mesh, f"agent_made:{value}:{part}") is not None:
+            return _named(graph, f"agent_made:{value}:{part}"), "FACE"  # an edit collapsed into the mesh
         if maker is None:
             raise ValueError(f"made_by {value!r}: no edit of that name below this one "
                              f"(below: {', '.join(e.name for e in context.below) or 'none'})")
-        part = spec.get("part")
         if part not in _PARTS.get(maker.op, ()):
             raise ValueError(f"made_by {value!r} ({maker.op}) makes {', '.join(_PARTS.get(maker.op, ())) or 'nothing'}, "
                              f"not part {part!r}")
@@ -584,7 +588,8 @@ def _report(obj: bpy.types.Object, found: _Edit) -> dict[str, Any]:
     report: dict[str, Any] = {"name": found.name, "faces_before": faces_before, "faces_after": faces_after,
                               "selected": selected}
     if selected == 0:
-        report["warning"] = f"{found.name}: the selection {json.dumps(found.select)} picks nothing on the mesh it gets"
+        report["warning"] = (f"{obj.name!r}: edit {found.name!r}'s selection {json.dumps(found.select)} picks nothing "
+                             "on the mesh it gets")
     return report
 
 
@@ -726,3 +731,207 @@ def _evaluate_select(obj: bpy.types.Object, select: object, domain: str) -> np.n
         if modifier is not None:
             obj.modifiers.remove(modifier)
         bpy.data.node_groups.remove(group)
+
+
+# --- the stack ------------------------------------------------------------------------------------
+
+
+def _made_by(spec: object) -> set[tuple[str, str]]:
+    """The (edit, part) pairs a selection reads of what edits made."""
+    if not isinstance(spec, Mapping):
+        return set()
+    spec = cast(Mapping[str, object], spec)
+    if "made_by" in spec:
+        return {(str(spec["made_by"]), str(spec.get("part")))}
+    out: set[tuple[str, str]] = set()
+    for key in ("and", "or"):
+        items = spec.get(key)
+        if isinstance(items, list):
+            for item in cast(list[object], items):
+                out |= _made_by(item)
+    return out | _made_by(spec.get("not"))
+
+
+def _entry(obj: bpy.types.Object, name: object) -> tuple[bpy.types.Modifier, _Edit | None]:
+    """The modifier named (an edit's name, or any modifier's own), and its edit if it is one."""
+    for found in _edits(obj):
+        if found.name == name:
+            return found.modifier, found
+    modifier = obj.modifiers.get(name) if isinstance(name, str) else None
+    if modifier is None:
+        known = ", ".join(entry["name"] for entry in stack(obj)) or "none"
+        raise ValueError(f"{obj.name!r} has no edit or modifier {name!r} (stack: {known})")
+    return modifier, next((e for e in _edits(obj) if e.modifier == modifier), None)
+
+
+def _instances(group: bpy.types.NodeTree, obj: bpy.types.Object) -> list[str]:
+    return sorted({other.name for other in bpy.data.objects if other is not obj
+                   and any(m.type == 'NODES' and cast(bpy.types.NodesModifier, m).node_group == group
+                           for m in other.modifiers)})
+
+
+def stack(obj: bpy.types.Object) -> list[dict[str, Any]]:
+    """
+    Every modifier, bottom first: name (the edit's, or the modifier's), modifier, type, enabled,
+    op (None for a modifier that is not an edit), group, and instances (other objects sharing it).
+    """
+    obj = _mesh_object(obj)
+    edits_by_modifier = {e.modifier.name: e for e in _edits(obj)}
+    out: list[dict[str, Any]] = []
+    for modifier in obj.modifiers:
+        found = edits_by_modifier.get(modifier.name)
+        out.append({"name": found.name if found else modifier.name, "modifier": modifier.name, "type": modifier.type,
+                    "enabled": bool(modifier.show_viewport), "op": found.op if found else None,
+                    "group": found.group.name if found else None,
+                    "instances": _instances(found.group, obj) if found else []})
+    return out
+
+
+def _check_order(obj: bpy.types.Object, order: Sequence[bpy.types.Modifier]) -> None:
+    """Every edit stays above the edits whose making it reads."""
+    edits_by_modifier = {e.modifier.name: e for e in _edits(obj)}
+    names = {e.name for e in edits_by_modifier.values()}
+    below: set[str] = set()
+    for modifier in order:
+        found = edits_by_modifier.get(modifier.name)
+        if found is None:
+            continue
+        for maker in sorted({maker for maker, _ in _made_by(found.select)}):
+            if maker in names and maker not in below:
+                raise ValueError(f"{found.name} reads what {maker} makes: {maker} must stay below it")
+        below.add(found.name)
+
+
+def _move_to(obj: bpy.types.Object, modifier: bpy.types.Modifier, index: int) -> None:
+    if list(obj.modifiers).index(modifier) != index:
+        with bpy.context.temp_override(object=obj, active_object=obj):
+            _ = bpy.ops.object.modifier_move_to_index(modifier=modifier.name, index=index)
+
+
+def _check_index(index: object, size: int) -> int:
+    if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < size:
+        raise ValueError(f"index must be 0 to {size - 1}, not {index!r}")
+    return index
+
+
+def move(obj: bpy.types.Object, name: str, index: int) -> None:
+    """Move an edit (or any modifier) to ``index`` in the stack; an edit stays above those it reads."""
+    obj = _mesh_object(obj)
+    modifier, _ = _entry(obj, name)
+    index = _check_index(index, len(obj.modifiers))
+    order = [m for m in obj.modifiers if m != modifier]
+    order.insert(index, modifier)
+    _check_order(obj, order)
+    _move_to(obj, modifier, index)
+
+
+def enable(obj: bpy.types.Object, name: str, on: bool = True) -> None:
+    """Turn an edit (or any modifier) on or off, in the viewport and in renders."""
+    obj = _mesh_object(obj)
+    if not isinstance(cast(object, on), bool):
+        raise TypeError(f"on must be true or false, not {on!r}")
+    modifier, _ = _entry(obj, name)
+    modifier.show_viewport = modifier.show_render = on
+
+
+def remove(obj: bpy.types.Object, name: str) -> None:
+    """Remove an edit (its group too, once nothing uses it) or any modifier."""
+    obj = _mesh_object(obj)
+    modifier, found = _entry(obj, name)
+    if found is not None:
+        readers = [e.name for e in _edits(obj) if e is not found and found.name in {m for m, _ in _made_by(e.select)}]
+        if readers:
+            raise ValueError(f"{', '.join(readers)} read what {found.name} makes: remove or change them first")
+    group = None if found is None else found.group
+    obj.modifiers.remove(modifier)
+    if group is not None and group.users == 0:
+        bpy.data.node_groups.remove(group)
+
+
+def instance(source: bpy.types.Object, name: str, targets: Sequence[bpy.types.Object] | bpy.types.Object, *,
+             index: int | None = None) -> list[dict[str, Any]]:
+    """
+    Put ``source``'s edit on each target, sharing its group: an ``update`` on any changes them all.
+    A selection that picks nothing on a target is reported with a warning naming it.
+
+    :param index: The place in each target's stack (default: the top).
+    :return: One edit report per target.
+    """
+    source = _mesh_object(source)
+    found = _find(source, name)
+    if isinstance(targets, bpy.types.Object):
+        targets = [targets]
+    if isinstance(targets, (str, bytes)) or not isinstance(targets, Sequence):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise TypeError(f"targets must be a list of mesh objects, not {type(targets).__name__}")
+    checked = [_mesh_object(target) for target in targets]
+    for target in checked:
+        if any(e.name == found.name for e in _edits(target)):
+            raise ValueError(f"{target.name!r} already has an edit {found.name!r}")
+        if index is not None and (isinstance(index, bool) or not 0 <= index <= len(target.modifiers)):
+            raise ValueError(f"index must be 0 to {len(target.modifiers)} on {target.name!r}, not {index!r}")
+    reports: list[dict[str, Any]] = []
+    for target in checked:
+        modifier = cast(bpy.types.NodesModifier, target.modifiers.new(found.group.name, 'NODES'))
+        modifier.node_group = found.group
+        if index is not None:
+            _move_to(target, modifier, index)
+        reports.append(_report(target, _find(target, found.name)))
+    return reports
+
+
+def make_unique(obj: bpy.types.Object, name: str) -> str:
+    """
+    Give the object its own copy of an instanced edit, so changes to it stay here. The edit keeps
+    its name, so edits above that read what it makes still do.
+
+    :return: The edit's name.
+    """
+    obj = _mesh_object(obj)
+    found = _find(obj, name)
+    if found.group.users > 1:
+        copy = found.group.copy()
+        assert isinstance(copy, bpy.types.GeometryNodeTree)
+        found.modifier.node_group = copy
+    return found.name
+
+
+def collapse(obj: bpy.types.Object, upto: str | None = None) -> int:
+    """
+    Apply the modifiers from the bottom through ``upto`` (all with None) into the mesh, as Max's
+    "Collapse To". Edits above keep working: what they read of the collapsed edits' making stays
+    in the mesh as attributes; the other ``agent_made:*`` and every ``agent_sel:*`` go.
+
+    :return: How many modifiers were applied.
+    """
+    obj = _mesh_object(obj)
+    mesh = cast(bpy.types.Mesh, obj.data)
+    keys = mesh.shape_keys
+    if keys is not None and len(keys.key_blocks):
+        raise ValueError(f"{obj.name!r} has shape keys ({', '.join(k.name for k in keys.key_blocks)}): applying "
+                         "modifiers would lose them; apply or remove the keys first")
+    modifiers = list(obj.modifiers)
+    if not modifiers:
+        return 0
+    last = len(modifiers) - 1 if upto is None else modifiers.index(_entry(obj, upto)[0])
+    chosen = modifiers[:last + 1]
+    off = [m.name for m in chosen if not m.show_viewport]
+    if off:
+        raise ValueError(f"{', '.join(off)} {'is' if len(off) == 1 else 'are'} turned off: enable or remove "
+                         f"{'it' if len(off) == 1 else 'them'} before collapsing")
+    groups = [cast(bpy.types.NodesModifier, m).node_group for m in chosen if m.type == 'NODES']
+    names = [m.name for m in chosen]
+    for modifier_name in names:
+        with bpy.context.temp_override(object=obj, active_object=obj):
+            _ = bpy.ops.object.modifier_apply(modifier=modifier_name)
+    for group in groups:
+        if group is not None and group.users == 0:
+            bpy.data.node_groups.remove(group)
+    read = {f"agent_made:{maker}:{part}" for e in _edits(obj) for maker, part in _made_by(e.select)}
+    mesh = cast(bpy.types.Mesh, obj.data)
+    stale = [a.name for a in mesh.attributes
+             if a.name.startswith("agent_sel:") or (a.name.startswith("agent_made:") and a.name not in read)]
+    for attribute_name in stale:
+        attribute = _attribute(mesh, attribute_name)
+        if attribute is not None:
+            mesh.attributes.remove(attribute)
+    return len(names)

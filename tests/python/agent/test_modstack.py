@@ -220,6 +220,95 @@ class ModStackTest(unittest.TestCase):
         self.assertEqual(len(obj.modifiers), 1)
         self.assertEqual(sorted(g.name for g in bpy.data.node_groups), groups)  # nothing left behind
 
+    def test_instanced_edit_updates_all(self) -> None:
+        cubes = [cube(name) for name in ("A", "B", "C")]
+        for obj in cubes:
+            _ = modstack.tag(obj, "top", select=UP)
+        a, b, c = cubes
+        name = modstack.edit(a, "EXTRUDE", select={"tag": "top"}, distance=0.5)["name"]
+        reports = modstack.instance(a, name, [b, c])
+        self.assertEqual([(r["name"], r["selected"]) for r in reports], [(name, 1), (name, 1)])
+        self.assertEqual(modstack.stack(a)[0]["instances"], ["B", "C"])
+        _ = modstack.update(b, name, distance=1.0)
+        for obj in cubes:
+            self.assertAlmostEqual(float(positions(evaluated(obj))[:, 2].max()), 2.0, places=5, msg=obj.name)
+        self.assertEqual(modstack.make_unique(c, name), name)
+        _ = modstack.update(c, name, distance=0.25)
+        tops = {obj.name: round(float(positions(evaluated(obj))[:, 2].max()), 5) for obj in cubes}
+        self.assertEqual(tops, {"A": 2.0, "B": 2.0, "C": 1.25})
+        self.assertEqual(modstack.stack(a)[0]["instances"], ["B"])
+        self.assertEqual(modstack.stack(c)[0]["instances"], [])
+
+    def test_instance_without_tag_warns(self) -> None:
+        a, d = cube("A"), cube("D")
+        _ = modstack.tag(a, "top", select=UP)
+        name = modstack.edit(a, "EXTRUDE", select={"tag": "top"}, distance=0.5)["name"]
+        (report,) = modstack.instance(a, name, [d])
+        self.assertEqual(report["selected"], 0)
+        self.assertIn("'D'", report["warning"])  # names the object it selects nothing on
+        self.assertEqual(len(evaluated(d).polygons), 6)
+        with self.assertRaisesRegex(ValueError, "already"):
+            _ = modstack.instance(a, name, [d])
+
+    def test_move_enable_remove(self) -> None:
+        obj = cube()
+        e1 = modstack.edit(obj, "EXTRUDE", select=UP, distance=0.5)["name"]
+        e2 = modstack.edit(obj, "FLIP", select={"all": True})["name"]
+        e3 = modstack.edit(obj, "BEVEL", select={"made_by": e1, "part": "side"}, width=0.05)["name"]
+        bevel = obj.modifiers.new("Bevel", 'BEVEL')  # a modifier of the user's own takes part too
+        assert bevel is not None
+        self.assertEqual([(m["name"], m["op"], m["type"]) for m in modstack.stack(obj)],
+                         [(e1, "EXTRUDE", 'NODES'), (e2, "FLIP", 'NODES'), (e3, "BEVEL", 'NODES'), ("Bevel", None, 'BEVEL')])
+        obj.modifiers.remove(bevel)
+        modstack.move(obj, e2, 0)
+        self.assertEqual([m["name"] for m in modstack.stack(obj)], [e2, e1, e3])
+        with self.assertRaisesRegex(ValueError, f"{e3}.*{e1}"):  # e3 reads what e1 makes: it stays above
+            modstack.move(obj, e3, 0)
+        faces = len(evaluated(obj).polygons)
+        modstack.enable(obj, e1, False)
+        self.assertFalse(modstack.stack(obj)[1]["enabled"])
+        self.assertEqual(len(evaluated(obj).polygons), 6)  # the flip alone (the bevel finds nothing)
+        modstack.enable(obj, e1)
+        self.assertTrue(modstack.stack(obj)[1]["enabled"])
+        self.assertEqual(len(evaluated(obj).polygons), faces)
+        with self.assertRaisesRegex(ValueError, e3):
+            modstack.remove(obj, e1)
+        group = modstack.stack(obj)[0]["group"]
+        modstack.remove(obj, e2)
+        self.assertEqual([m["name"] for m in modstack.stack(obj)], [e1, e3])
+        self.assertNotIn(group, bpy.data.node_groups)
+
+    def test_collapse_to(self) -> None:
+        obj = cube()
+        _ = modstack.tag(obj, "top", select=UP)
+        e1 = modstack.edit(obj, "EXTRUDE", select={"tag": "top"}, distance=0.5)["name"]
+        e2 = modstack.edit(obj, "BEVEL", select={"made_by": e1, "part": "side"}, width=0.05, segments=2)["name"]
+        before = positions(evaluated(obj))
+        self.assertEqual(modstack.collapse(obj, upto=e1), 1)
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertEqual(len(mesh.polygons), 10)  # E1's result, in the mesh now
+        self.assertEqual([m["name"] for m in modstack.stack(obj)], [e2])
+        names = {a.name for a in mesh.attributes}
+        self.assertIn(f"agent_made:{e1}:side", names)  # E2 reads it
+        self.assertNotIn(f"agent_made:{e1}:top", names)
+        self.assertNotIn(f"agent_sel:{e1}", names)
+        np.testing.assert_allclose(positions(evaluated(obj)), before, atol=1e-6)
+        self.assertEqual(modstack.update(obj, e2, width=0.05)["selected"], 4)  # still finds what E1 made
+        self.assertEqual(modstack.collapse(obj), 1)
+        self.assertEqual(len(obj.modifiers), 0)
+        self.assertFalse([a.name for a in mesh.attributes if a.name.startswith(("agent_made:", "agent_sel:"))])
+        np.testing.assert_allclose(positions(mesh), before, atol=1e-6)
+
+    def test_collapse_refuses_shape_keys(self) -> None:
+        obj = cube()
+        _ = obj.shape_key_add(name="Basis")
+        _ = obj.shape_key_add(name="Smile")
+        _ = modstack.edit(obj, "EXTRUDE", select=UP, distance=0.5)
+        with self.assertRaisesRegex(ValueError, "Basis, Smile"):
+            _ = modstack.collapse(obj)
+        self.assertEqual(len(obj.modifiers), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
