@@ -186,6 +186,7 @@ def tex_flood_fill(
     threshold: float = 0.5,
     diagonal: bool = False,
     seed: int = 0,
+    offset: Sequence[float] = (0.0, 0.0),
 ) -> dict[str, Any]: ...
 def tex_slope_blur(
     image: Any,

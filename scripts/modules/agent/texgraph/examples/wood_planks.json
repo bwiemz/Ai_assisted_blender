@@ -1,0 +1,36 @@
+{
+  "name": "wood_planks",
+  "doc": "Floor planks: staggered boards with a bevelled gap, long warped grain, a different tone per board.",
+  "size": 1024,
+  "seed": 0,
+  "params": {
+    "plank_rows": {"default": 6, "min": 2, "max": 16, "doc": "boards across the tile (keep it even so the stagger tiles)"},
+    "planks_per_row": {"default": 2, "min": 1, "max": 6, "doc": "boards along each row"},
+    "tone_variation": {"default": 0.6, "min": 0.0, "max": 1.0, "doc": "how much boards differ in colour"}
+  },
+  "nodes": {
+    "boards": {"op": "bricks", "x_count": "$planks_per_row", "y_count": "$plank_rows", "row_offset": 0.5, "gap": 0.004, "bevel": 0.004},
+    "per_board": {"op": "flood_fill_random", "input": "boards", "seed": 5},
+    "grain_noise": {"op": "noise", "scale": 4, "octaves": 5, "roughness": 0.5, "seed": 9},
+    "grain_stretched": {"op": "transform", "input": "grain_noise", "tiling": [1.0, 16.0]},
+    "warp_noise": {"op": "noise", "scale": 3, "octaves": 3, "seed": 13},
+    "grain": {"op": "warp", "input": "grain_stretched", "gradient": "warp_noise", "intensity": 0.002},
+    "rings": {"op": "curve", "input": "grain", "points": [[0.0, 0.1], [0.4, 0.45], [0.5, 0.8], [0.6, 0.45], [1.0, 0.6]]},
+    "tone": {"op": "blend", "a": "rings", "b": "per_board", "mode": "overlay", "opacity": "$tone_variation"},
+    "basecolor": {"op": "gradient_map", "input": "tone", "stops": [[0.0, 0.28, 0.16, 0.08], [0.5, 0.45, 0.28, 0.15], [1.0, 0.62, 0.42, 0.24]]},
+    "board_height": {"op": "blend", "a": "boards", "b": "per_board", "mode": "multiply", "opacity": 0.1},
+    "height": {"op": "blend", "a": "board_height", "b": "rings", "mode": "subtract", "opacity": 0.04},
+    "normal": {"op": "height_to_normal", "input": "height", "depth": 0.01},
+    "ao": {"op": "height_to_ao", "input": "height", "depth": 0.02, "radius": 0.01},
+    "roughness": {"op": "levels", "input": "rings", "out_low": 0.55, "out_high": 0.75},
+    "metallic": {"op": "uniform", "value": [0.0]}
+  },
+  "outputs": {
+    "basecolor": "basecolor",
+    "normal": "normal",
+    "height": "height",
+    "roughness": "roughness",
+    "metallic": "metallic",
+    "ao": "ao"
+  }
+}

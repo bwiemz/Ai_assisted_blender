@@ -591,7 +591,9 @@ static Islands flood_fill(const Span<float> mask,
                           const int height,
                           const float threshold,
                           const bool diagonal,
-                          const uint32_t seed)
+                          const uint32_t seed,
+                          const int offset_x,
+                          const int offset_y)
 {
   const int64_t n = int64_t(width) * height;
   Islands result;
@@ -653,7 +655,12 @@ static Islands flood_fill(const Span<float> mask,
         continue;
       }
       const Box &box = boxes[id];
-      result.random[p] = unit(hash3(uint32_t(id), 0x632be5abu, seed));
+      /* Keyed by where the island sits in the (shifted) domain rather than by its id, which
+       * follows reading order: the same island then gets the same value when the domain is
+       * offset and it is found in another order. */
+      result.random[p] = unit(hash3(uint32_t(wrap(box.x0 + offset_x, width)),
+                                    uint32_t(wrap(box.y0 + offset_y, height)),
+                                    seed ^ mix32(uint32_t(box.pixels))));
       result.bbox_uv[p * 2 + 0] = (float(ux[p] - box.x0) + 0.5f) / float(box.x1 - box.x0 + 1);
       result.bbox_uv[p * 2 + 1] = (float(uy[p] - box.y0) + 0.5f) / float(box.y1 - box.y0 + 1);
       result.size[p] = float(double(box.pixels) / double(n));
@@ -666,12 +673,15 @@ PyDoc_STRVAR(
     /* Wrap. */
     py_tex_flood_fill_doc,
     ".. function:: tex_flood_fill(mask, width, height, *, threshold=0.5, diagonal=False, "
-    "seed=0)\n"
+    "seed=0, offset=(0.0, 0.0))\n"
     "\n"
     "   Find the islands of a mask: connected pixels above ``threshold``, joined across the\n"
     "   image's edges (an island cut by an edge counts once).\n"
     "\n"
     "   :arg diagonal: Join pixels that touch only at a corner too.\n"
+    "   :arg offset: The domain's shift in tiles, as for :func:`tex_noise` (rounded to whole\n"
+    "      pixels). Random values follow each island's place in the shifted domain, so an\n"
+    "      island keeps its value when the mask is rolled and the offset rolls with it.\n"
     "   :return: ``count`` (islands), and per pixel: ``ids`` (int32, numbered in reading\n"
     "      order from the top-left; -1 outside every island), ``random`` (float32, one value in\n"
     "      [0, 1) per island, from ``seed``; 0 outside), ``bbox_uv`` (2 float32: where the pixel\n"
@@ -680,26 +690,30 @@ PyDoc_STRVAR(
     "   :rtype: dict\n");
 static PyObject *py_tex_flood_fill(PyObject * /*self*/, PyObject *args, PyObject *kw)
 {
-  PyObject *py_mask = nullptr;
+  PyObject *py_mask = nullptr, *py_offset = nullptr;
   int width = 0, height = 0, diagonal = 0, seed = 0;
   double threshold = 0.5;
   static const char *kwlist[] = {
-      "mask", "width", "height", "threshold", "diagonal", "seed", nullptr};
+      "mask", "width", "height", "threshold", "diagonal", "seed", "offset", nullptr};
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
-                                   "Oii|$dpi:tex_flood_fill",
+                                   "Oii|$dpiO:tex_flood_fill",
                                    const_cast<char **>(kwlist),
                                    &py_mask,
                                    &width,
                                    &height,
                                    &threshold,
                                    &diagonal,
-                                   &seed))
+                                   &seed,
+                                   &py_offset))
   {
     return nullptr;
   }
   PyBuf mask_buf;
-  if (!check_size(width, height) || !finite_in(threshold, -1e30, 1e30, "threshold") ||
+  double offset[2] = {0.0, 0.0};
+  if (!check_size(width, height) || !float2_arg(py_offset, "offset", offset) ||
+      !finite_in(offset[0], -1e6, 1e6, "offset") || !finite_in(offset[1], -1e6, 1e6, "offset") ||
+      !finite_in(threshold, -1e30, 1e30, "threshold") ||
       !acquire_image(mask_buf, py_mask, int64_t(width) * height, 1, "mask"))
   {
     return nullptr;
@@ -707,8 +721,16 @@ static PyObject *py_tex_flood_fill(PyObject * /*self*/, PyObject *args, PyObject
   Islands islands;
   const Span<float> mask = mask_buf.span<float>();
   Py_BEGIN_ALLOW_THREADS;
-  islands = flood_fill(
-      mask, width, height, float(threshold), diagonal != 0, uint32_t(seed));
+  const int offset_x = int(std::lround(std::fmod(offset[0], 1.0) * width));
+  const int offset_y = int(std::lround(std::fmod(offset[1], 1.0) * height));
+  islands = flood_fill(mask,
+                       width,
+                       height,
+                       float(threshold),
+                       diagonal != 0,
+                       uint32_t(seed),
+                       offset_x,
+                       offset_y);
   Py_END_ALLOW_THREADS;
   return Py_BuildValue("{s:i,s:N,s:N,s:N,s:N}",
                        "count",

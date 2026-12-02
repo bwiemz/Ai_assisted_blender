@@ -157,6 +157,10 @@ class FloodFillTest(unittest.TestCase):
         np.testing.assert_array_equal(again["random"], found["random"])
         other = islands(mask, seed=3)
         self.assertFalse(np.array_equal(other["random"], found["random"]))
+        # Rolling the mask with a matching domain offset keeps each island's value, though the
+        # islands are found in another order.
+        rolled = islands(np.roll(mask, (-8, -16), axis=(0, 1)), seed=2, offset=(16 / 64, 8 / 64))
+        np.testing.assert_array_equal(rolled["random"], np.roll(found["random"], (-8, -16), axis=(0, 1)))
         per_island = {int(i): float(found["random"][ids == i][0]) for i in range(3)}
         for i, value in per_island.items():
             self.assertTrue((found["random"][ids == i] == value).all(), "one random value per island")

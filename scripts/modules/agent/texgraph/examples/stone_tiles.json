@@ -1,0 +1,43 @@
+{
+  "name": "stone_tiles",
+  "doc": "Irregular flagstones: Voronoi cells for the stones, a bevelled height with a random tilt per stone, worn edges and grey-brown colour variation.",
+  "size": 1024,
+  "seed": 0,
+  "params": {
+    "stone_count": {"default": 6, "min": 2, "max": 24, "doc": "stones across the tile"},
+    "gap": {"default": 0.06, "min": 0.0, "max": 0.3, "doc": "mortar width, as a share of a cell"},
+    "wear": {"default": 0.5, "min": 0.0, "max": 1.0, "doc": "how rounded and chipped the stone edges are"}
+  },
+  "nodes": {
+    "cells": {"op": "cells", "kind": "F2F1", "scale": "$stone_count", "seed": 3},
+    "stones": {"op": "histogram_scan", "input": "cells", "position": 0.98, "contrast": 0.95},
+    "gap_levels": {"op": "levels", "input": "cells", "in_low": 0.0, "in_high": "$gap"},
+    "mask": {"op": "blend", "a": "stones", "b": "gap_levels", "mode": "min"},
+    "bevel": {"op": "bevel", "input": "mask", "width": 0.02},
+    "chips": {"op": "noise", "scale": 16, "octaves": 5, "roughness": 0.6, "seed": 7},
+    "worn": {"op": "blend", "a": "bevel", "b": "chips", "mode": "multiply", "opacity": "$wear"},
+    "tilt": {"op": "flood_fill_gradient", "input": "mask", "angle_random": 180.0, "seed": 1},
+    "per_stone": {"op": "flood_fill_random", "input": "mask", "seed": 2},
+    "tilted": {"op": "blend", "a": "worn", "b": "tilt", "mode": "multiply", "opacity": 0.25},
+    "raised": {"op": "blend", "a": "tilted", "b": "per_stone", "mode": "multiply", "opacity": 0.15},
+    "grain": {"op": "noise", "scale": 32, "octaves": 4, "seed": 11},
+    "height": {"op": "blend", "a": "raised", "b": "grain", "mode": "overlay", "opacity": 0.15},
+    "normal": {"op": "height_to_normal", "input": "height", "depth": 0.03},
+    "ao": {"op": "height_to_ao", "input": "height", "depth": 0.05, "radius": 0.03},
+    "tone": {"op": "blend", "a": "per_stone", "b": "grain", "mode": "overlay", "opacity": 0.5},
+    "stone_color": {"op": "gradient_map", "input": "tone", "stops": [[0.0, 0.33, 0.31, 0.29], [0.5, 0.48, 0.45, 0.41], [1.0, 0.62, 0.58, 0.52]]},
+    "mortar_color": {"op": "uniform", "value": [0.22, 0.2, 0.18]},
+    "colored": {"op": "blend", "a": "mortar_color", "b": "stone_color", "mask": "mask", "mode": "copy"},
+    "basecolor": {"op": "blend", "a": "colored", "b": "ao", "mode": "multiply", "opacity": 0.5},
+    "roughness": {"op": "levels", "input": "grain", "out_low": 0.62, "out_high": 0.9},
+    "metallic": {"op": "uniform", "value": [0.0]}
+  },
+  "outputs": {
+    "basecolor": "basecolor",
+    "normal": "normal",
+    "height": "height",
+    "roughness": "roughness",
+    "metallic": "metallic",
+    "ao": "ao"
+  }
+}
