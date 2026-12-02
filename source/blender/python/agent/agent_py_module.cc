@@ -37,6 +37,7 @@ static Span<const PyMethodDef *> feature_tables()
       tex2d_methods,
       terrain_methods,
       voxel_hull_methods,
+      dense_methods,
   };
   return Span<const PyMethodDef *>(tables, ARRAY_SIZE(tables));
 }

@@ -15,6 +15,7 @@ set(INC_SYS
 
 set(SRC
   agent_checkpoint.cc
+  agent_dense.cc
   agent_distance.cc
   agent_mesh_health.cc
   agent_mesh_maps.cc
@@ -44,6 +45,7 @@ set(LIB
   PRIVATE bf::blenloader
   PRIVATE bf::depsgraph
   PRIVATE bf::dna
+  PRIVATE bf::geometry
   PRIVATE bf::intern::guardedalloc
   PRIVATE bf::windowmanager
   PRIVATE bf::dependencies::optional::python
