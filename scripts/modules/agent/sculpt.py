@@ -6,27 +6,34 @@
 
 """
 Headless sculpting: brush strokes along world-space paths, sculpt layers (shape keys), stroke
-paths from curves, and voxel remeshing. No sculpt mode, window or PBVH is involved.
+paths from curves, vector-displacement stamps, local densifying, and voxel remeshing. No sculpt
+mode, window or PBVH is involved.
 """
 
 from __future__ import annotations
 
 import itertools
+import math
+import os
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import _agent
+import bmesh
 import bpy
 import numpy as np
+import numpy.typing as npt
 from mathutils import Matrix, Vector
 
 __all__ = (
     "BRUSHES",
     "FALLOFFS",
     "curve_points",
+    "densify",
     "layer",
     "remesh",
     "stroke",
+    "vdm_stamp",
 )
 
 Brush = Literal[
@@ -183,6 +190,352 @@ def layer(obj: bpy.types.Object, name: str) -> bpy.types.ShapeKey:
     key.value = 1.0
     obj.active_shape_key_index = keys.key_blocks.find(key.name)
     return key
+
+
+# --- vector-displacement stamps ---------------------------------------------------------------------
+
+#: A stamp densifies to edges of 2 * radius / this many (or the VDM's side, when smaller).
+_VDM_DENSIFY_SIDE = 128
+#: Fewer vertices than this in a stamp's square, without densify, get a warning.
+_VDM_MIN_VERTS = 64
+#: densify refuses to add more vertices than this.
+_DENSIFY_MAX_VERTS = 4_000_000
+_DENSIFY_MAX_ROUNDS = 64
+
+Array = npt.NDArray[np.float64]
+
+
+def _vector3(what: str, value: object, *, nonzero: bool = False) -> Array:
+    try:
+        array = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError):
+        array = np.zeros(0)
+    if array.shape != (3,) or not np.all(np.isfinite(array)) or (nonzero and float(np.linalg.norm(array)) < 1e-12):
+        raise ValueError(f"{what} must be three finite numbers{', not all zero' if nonzero else ''}, not {value!r}")
+    return array
+
+
+def _number(what: str, value: object, *, positive: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+            or (positive and value <= 0):
+        raise ValueError(f"{what} must be a {'positive ' if positive else ''}number, not {value!r}")
+    return float(value)
+
+
+def _world_matrix(obj: bpy.types.Object) -> Array:
+    """The object's world matrix, evaluated (a parent moved since the last update counts)."""
+    return np.array(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world, dtype=np.float64)
+
+
+def _co(collection: Any, count: int) -> Array:
+    co = np.zeros(count * 3)
+    collection.foreach_get("co", co)
+    return co.reshape(-1, 3)
+
+
+def _faces(mesh: bpy.types.Mesh, points: Array) -> tuple[Array, Array]:
+    """Each face's area vector (normal times area, Newell's method) and centre, over ``points``."""
+    sizes = np.zeros(len(mesh.polygons), dtype=np.int64)
+    starts = np.zeros(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("loop_total", sizes)
+    mesh.polygons.foreach_get("loop_start", starts)
+    corner_verts = np.zeros(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", corner_verts)
+    if not len(sizes):
+        return np.zeros((0, 3)), np.zeros((0, 3))
+    corner_faces = np.repeat(np.arange(len(sizes)), sizes)
+    position_in_face = np.arange(len(corner_verts)) - starts[corner_faces]
+    following = starts[corner_faces] + (position_in_face + 1) % sizes[corner_faces]
+    here, there = points[corner_verts], points[corner_verts[following]]
+    order = np.argsort(starts)  # reduceat needs the corner runs in order
+    area = np.empty((len(sizes), 3))
+    area[order] = 0.5 * np.add.reduceat(np.cross(here, there), starts[order], axis=0)
+    centre = np.empty((len(sizes), 3))
+    centre[order] = np.add.reduceat(here, starts[order], axis=0) / sizes[order, None]
+    return area, centre
+
+
+def densify(obj: bpy.types.Object, location: Sequence[float], radius: float, edge_length: float) -> int:
+    """
+    Split the edges longer than ``edge_length`` that have an end within ``radius`` of
+    ``location``, again and again, until none is longer. Everything is in world units. Edges
+    elsewhere stay whole. Attributes, UVs and shape keys are carried, as bmesh interpolates them.
+
+    :return: How many vertices were added (at the end of the vertex list; the others keep their
+        indices and places).
+    """
+    return _densify(obj, location, radius, edge_length)
+
+
+def _densify(obj: bpy.types.Object, location: Sequence[float], radius: float, edge_length: float) -> int:
+    # vdm_stamp's ``densify`` flag shadows the public name.
+    mesh = _mesh_of(obj)
+    centre = _vector3("location", location)
+    radius = _number("radius", radius, positive=True)
+    edge_length = _number("edge_length", edge_length, positive=True)
+    matrix = _world_matrix(obj)
+    linear, offset = matrix[:3, :3], matrix[:3, 3]
+    world = _co(mesh.vertices, len(mesh.vertices)) @ linear.T + offset
+    inside = np.linalg.norm(world - centre, axis=1) < radius
+    area, _ = _faces(mesh, world)
+    corner_verts = np.zeros(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", corner_verts)
+    sizes = np.zeros(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("loop_total", sizes)
+    touched = np.zeros(len(sizes), dtype=bool)
+    np.logical_or.at(touched, np.repeat(np.arange(len(sizes)), sizes), inside[corner_verts])
+    estimate = float(np.linalg.norm(area[touched], axis=1).sum()) / edge_length ** 2
+    if estimate > _DENSIFY_MAX_VERTS:
+        raise ValueError(f"densifying {obj.name!r} to {edge_length:g} m within {radius:g} m would add about "
+                         f"{estimate:.3g} vertices (limit {_DENSIFY_MAX_VERTS:,}): raise edge_length or shrink "
+                         "the radius")
+    ends = np.zeros(len(mesh.edges) * 2, dtype=np.int64)
+    mesh.edges.foreach_get("vertices", ends)
+    ends = ends.reshape(-1, 2)
+    long = np.linalg.norm(world[ends[:, 0]] - world[ends[:, 1]], axis=1) > edge_length
+    first = np.flatnonzero(long & (inside[ends[:, 0]] | inside[ends[:, 1]]))
+    if not len(first):
+        return 0
+
+    to_world = Matrix(matrix.tolist())
+    to_world_3 = to_world.to_3x3()
+    target = Vector(centre.tolist())
+
+    def splits(edge: bmesh.types.BMEdge) -> bool:
+        a, b = edge.verts
+        return ((to_world_3 @ (a.co - b.co)).length > edge_length
+                and min(((to_world @ a.co) - target).length, ((to_world @ b.co) - target).length) < radius)
+
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        start = len(bm.verts)
+        bm.edges.ensure_lookup_table()
+        candidates: list[bmesh.types.BMEdge] = [bm.edges[int(i)] for i in first]
+        for _ in range(_DENSIFY_MAX_ROUNDS):
+            if not candidates:
+                break
+            result = bmesh.ops.subdivide_edges(bm, edges=candidates, cuts=1, use_grid_fill=True,
+                                               use_single_edge=True)
+            if len(bm.verts) - start > _DENSIFY_MAX_VERTS:
+                raise ValueError(f"densifying {obj.name!r} passed {_DENSIFY_MAX_VERTS:,} new vertices: raise "
+                                 "edge_length or shrink the radius")
+            # "geom" leaves out the edges a split vertex gets inside its faces: take every edge
+            # touching what the split made.
+            made: set[bmesh.types.BMEdge] = set()
+            for element in result["geom"]:
+                if isinstance(element, bmesh.types.BMEdge):
+                    made.add(element)
+                elif isinstance(element, bmesh.types.BMVert):
+                    made.update(element.link_edges)
+                elif isinstance(element, bmesh.types.BMFace):
+                    made.update(element.edges)
+            candidates = [e for e in made if e.is_valid and splits(e)]
+        added = len(bm.verts) - start
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    mesh.update()
+    obj.update_tag(refresh={'DATA'})
+    return added
+
+
+def _vdm_pixels(vdm: object) -> npt.NDArray[np.float32]:
+    """The VDM as an (h, w, 3) float array, row 0 at the bottom, as Blender stores images."""
+    if isinstance(vdm, bpy.types.Image):
+        return _image_pixels(vdm)
+    if isinstance(vdm, (str, os.PathLike)):
+        path = bpy.path.abspath(os.fspath(cast(Any, vdm)))
+        before = {image.as_pointer() for image in bpy.data.images}
+        try:
+            image = bpy.data.images.load(path, check_existing=True)
+        except RuntimeError as ex:
+            raise ValueError(f"cannot load the VDM {path!r}: {ex}") from ex
+        try:
+            # Read as loaded: a float EXR's pixels are its stored values. Setting its colour space
+            # to Non-Color afterwards would reinterpret the buffer, not restore them.
+            return _image_pixels(image)
+        finally:
+            if image.as_pointer() not in before:  # loaded for this stamp: let it go
+                bpy.data.images.remove(image)
+    array: npt.NDArray[np.float32]
+    try:
+        array = np.asarray(vdm, dtype=np.float32)
+    except (TypeError, ValueError):
+        array = np.zeros((0, 0, 0), dtype=np.float32)
+    if array.ndim != 3 or array.shape[2] not in (3, 4) or min(array.shape[:2]) < 2 or not np.all(np.isfinite(array)):
+        raise ValueError("vdm must be an Image, an image path, or an (h, w, 3) array of finite numbers (h, w >= 2), "
+                         f"not {type(vdm).__name__} of shape {getattr(array, 'shape', None)}")
+    return array[..., :3]
+
+
+def _image_pixels(image: bpy.types.Image) -> npt.NDArray[np.float32]:
+    size = np.zeros(2, dtype=np.int32)
+    image.size.foreach_get(size)
+    width, height = int(size[0]), int(size[1])
+    if width < 2 or height < 2 or image.channels < 3:
+        raise ValueError(f"the VDM image {image.name!r} is {width} x {height} with {image.channels} channels: it needs "
+                         "RGB and at least 2 x 2 pixels")
+    pixels = np.zeros(width * height * image.channels, dtype=np.float32)
+    image.pixels.foreach_get(pixels)
+    pixels = pixels.reshape(height, width, image.channels)[..., :3]
+    if not np.all(np.isfinite(pixels)):
+        raise ValueError(f"the VDM image {image.name!r} holds values that are not finite")
+    return pixels
+
+
+def _bilinear(pixels: npt.NDArray[np.float32], x: Array, y: Array) -> Array:
+    """``pixels`` at brush-square coordinates (x, y) in [-1, 1]: pixel centres, edges clamped."""
+    height, width = pixels.shape[:2]
+    px = np.clip((x + 1.0) * 0.5 * width - 0.5, 0.0, width - 1.0)
+    py = np.clip((y + 1.0) * 0.5 * height - 0.5, 0.0, height - 1.0)
+    x0, y0 = np.floor(px).astype(np.int64), np.floor(py).astype(np.int64)
+    x1, y1 = np.minimum(x0 + 1, width - 1), np.minimum(y0 + 1, height - 1)
+    fx, fy = (px - x0)[:, None], (py - y0)[:, None]
+    p = pixels.astype(np.float64)
+    return ((p[y0, x0] * (1 - fx) + p[y0, x1] * fx) * (1 - fy) + (p[y1, x0] * (1 - fx) + p[y1, x1] * fx) * fy)
+
+
+def _check_target(mesh: bpy.types.Mesh, target: str) -> bpy.types.ShapeKey | None:
+    """The shape key ``target`` names (None for "positions"), as the native stroke checks it."""
+    if target == "positions":
+        return None
+    keys = mesh.shape_keys
+    if keys is None:
+        raise ValueError(f"mesh {mesh.name!r} has no shape keys; add a layer first (agent.sculpt.layer)")
+    key = keys.key_blocks.get(target)
+    if key is None:
+        raise ValueError(f"no shape key named {target!r}; keys: {', '.join(k.name for k in keys.key_blocks)}")
+    return key
+
+
+def _followers(mesh: bpy.types.Mesh, key: bpy.types.ShapeKey) -> list[Any]:
+    """What gets a key's edits too: keys relative to it, at any depth; the positions under the basis."""
+    keys = mesh.shape_keys
+    assert keys is not None
+    out: list[Any] = [mesh.vertices] if key == keys.reference_key else []
+    if not keys.use_relative:
+        return out
+    marked = {key.name}
+    grew = True
+    while grew:  # breadth first, as BKE_keyblock_get_dependent_keys: safe against reference cycles
+        grew = False
+        for other in keys.key_blocks:
+            if other.name not in marked and other.relative_key.name in marked:
+                marked.add(other.name)
+                grew = True
+    return out + [other.data for other in keys.key_blocks if other.name in marked and other != key]
+
+
+def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], radius: float, strength: float = 1.0,
+              *, normal: Sequence[float] | None = None, up: Sequence[float] | None = None, angle: float = 0.0,
+              densify: bool = True, layer_key: str | None = None, use_mask: bool = True) -> dict[str, Any]:
+    """
+    Stamp a vector-displacement map (VDM), as ZBrush's VDM brushes and Blender's VDM Draw brush do:
+    every vertex under the brush square moves by the vector the map holds there, so a stamp can
+    make overhangs a height map cannot.
+
+    The convention is Blender's (``sculpt.cc``, Area Plane mapping): the image spans the brush
+    square [-1, 1]^2 around ``location``; its RGB is the displacement in units of the radius, R
+    along the tangent ("right"), G along the bitangent ("up") and B along the normal. Each vertex's
+    position before the stamp is projected onto the brush plane; vertices outside the square, or
+    farther than ``radius`` from the plane, stay put. Everything is in world units.
+
+    :param vdm: An Image, an image path (an EXR with linear values, as VDM brushes are), or an
+        (h, w, 3) float array whose row 0 is the bottom of the square (y = -1).
+    :param location: The stamp's centre, in the world.
+    :param radius: Half the square's side, in world units.
+    :param strength: Scales the displacement (negative pushes the other way).
+    :param normal: The brush normal (default: the surface's, area-weighted within 0.5 * radius).
+    :param up: The direction "up" in the image points, projected onto the brush plane (default:
+        world +Z; world +X where +Z is along the normal).
+    :param angle: Degrees to turn the stamp about the normal.
+    :param densify: First split the edges in the square's reach to ``2 * radius / min(128, image
+        side)``, so the mesh can hold the map (see ``densify``).
+    :param layer_key: Shape key to write, as ``stroke`` picks and writes it (default: the active
+        key when the mesh has keys, else the positions). Keys relative to it follow it.
+    :param use_mask: Masked vertices (``.sculpt_mask`` = 1) do not move.
+    :return: {"verts_moved", "max_displacement" (world units), "verts_added", "target"}, plus
+        "warning" when too few vertices fall in the square to show the map, or the key is muted.
+    """
+    mesh = _mesh_of(obj)
+    pixels = _vdm_pixels(vdm)
+    centre = _vector3("location", location)
+    radius = _number("radius", radius, positive=True)
+    strength = _number("strength", strength)
+    given_normal = None if normal is None else _vector3("normal", normal, nonzero=True)
+    up_vector = np.array([0.0, 0.0, 1.0]) if up is None else _vector3("up", up, nonzero=True)
+    angle = _number("angle", angle)
+    if not isinstance(cast(object, densify), bool) or not isinstance(cast(object, use_mask), bool):
+        raise TypeError(f"densify and use_mask must be true or false, not {densify!r}, {use_mask!r}")
+    if layer_key is not None and not isinstance(cast(object, layer_key), str):
+        raise TypeError(f"layer_key must be a shape key's name, not {layer_key!r}")
+    target = _target_name(obj, mesh, "DRAW", layer_key)
+    _ = _check_target(mesh, target)
+
+    added = 0
+    if densify:
+        side = min(_VDM_DENSIFY_SIDE, max(pixels.shape[:2]))
+        added = _densify(obj, centre.tolist(), radius * math.sqrt(2.0), 2.0 * radius / side)
+    key = _check_target(mesh, target)  # densify rebuilt the mesh's keys
+    source = mesh.vertices if key is None else key.data
+    rest = _co(source, len(mesh.vertices))
+
+    matrix = _world_matrix(obj)
+    linear, offset = matrix[:3, :3], matrix[:3, 3]
+    world = rest @ linear.T + offset
+    if given_normal is None:
+        area, centres = _faces(mesh, world)
+        if not len(area):
+            raise ValueError(f"{obj.name!r} has no faces to take a normal from; give normal")
+        near = np.linalg.norm(centres - centre, axis=1) <= 0.5 * radius
+        n = area[near].sum(axis=0) if near.any() else area[int(np.argmin(np.linalg.norm(centres - centre, axis=1)))]
+        if float(np.linalg.norm(n)) < 1e-12:
+            raise ValueError(f"the surface of {obj.name!r} at {centre.tolist()} has no clear normal; give normal")
+    else:
+        n = given_normal
+    n = n / np.linalg.norm(n)
+    b = up_vector - (up_vector @ n) * n
+    if float(np.linalg.norm(b)) < 1e-6:
+        fallback = np.array([1.0, 0.0, 0.0])
+        b = fallback - (fallback @ n) * n
+    b /= np.linalg.norm(b)
+    t = np.cross(b, n)
+    turn = math.radians(angle)
+    t, b = math.cos(turn) * t + math.sin(turn) * b, -math.sin(turn) * t + math.cos(turn) * b
+
+    d = world - centre
+    x, y, h = d @ t / radius, d @ b / radius, d @ n
+    inside = (np.abs(x) <= 1.0) & (np.abs(y) <= 1.0) & (np.abs(h) <= radius)
+    rgb = _bilinear(pixels, x[inside], y[inside])
+    moves = strength * radius * (rgb[:, :1] * t + rgb[:, 1:2] * b + rgb[:, 2:] * n)
+    if use_mask:
+        mask = next((a for a in mesh.attributes if a.name == ".sculpt_mask"), None)
+        if isinstance(mask, bpy.types.FloatAttribute) and mask.domain == 'POINT':
+            values = np.zeros(len(mesh.vertices), dtype=np.float32)
+            mask.data.foreach_get("value", values)
+            moves *= (1.0 - np.clip(values[inside], 0.0, 1.0))[:, None]
+    delta = np.zeros_like(rest)
+    delta[inside] = moves @ np.linalg.inv(linear).T
+    moved = np.any(delta != 0.0, axis=1)
+    for destination in [source, *(_followers(mesh, key) if key is not None else [])]:
+        destination.foreach_set("co", (_co(destination, len(mesh.vertices)) + delta).ravel())
+    mesh.update()
+    obj.update_tag(refresh={'DATA'})
+
+    result: dict[str, Any] = {"verts_moved": int(moved.sum()),
+                              "max_displacement": float(np.linalg.norm(moves, axis=1).max()) if len(moves) else 0.0,
+                              "verts_added": added, "target": target}
+    count = int(inside.sum())
+    if count == 0:
+        result["warning"] = (f"{obj.name!r}: no vertex falls in the stamp's square at {centre.tolist()} (radius "
+                             f"{radius:g}): nothing moved")
+    elif not densify and count < _VDM_MIN_VERTS:
+        result["warning"] = (f"{obj.name!r}: only {count} vertices fall in the stamp's square, too few to show the "
+                             "map; let vdm_stamp densify (densify=True) or densify first")
+    elif key is not None and key != cast(bpy.types.Key, mesh.shape_keys).reference_key and (key.mute or key.value == 0.0):
+        result["warning"] = f"shape key {target!r} is muted or at value 0: the change is stored but not visible"
+    return result
 
 
 def _walk(neighbors: list[list[int]], start: int) -> list[int]:
