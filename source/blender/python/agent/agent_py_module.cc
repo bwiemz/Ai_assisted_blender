@@ -34,6 +34,7 @@ static Span<const PyMethodDef *> feature_tables()
       voxel_bind_methods,
       mesh_maps_methods,
       xpbd_methods,
+      tex2d_methods,
   };
   return Span<const PyMethodDef *>(tables, ARRAY_SIZE(tables));
 }

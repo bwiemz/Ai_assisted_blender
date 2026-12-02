@@ -28,6 +28,7 @@ extern PyMethodDef uv_raster_methods[];
 extern PyMethodDef voxel_bind_methods[];
 extern PyMethodDef mesh_maps_methods[];
 extern PyMethodDef xpbd_methods[];
+extern PyMethodDef tex2d_methods[];
 
 /** Register the checkpoint list's load and exit hooks (idempotent; called at module init). */
 void checkpoint_module_init();

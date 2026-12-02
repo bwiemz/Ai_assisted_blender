@@ -145,3 +145,63 @@ def xpbd_solve(
     damping: float = 0.01,
     velocities: Any = None,
 ) -> dict[str, Any]: ...
+def tex_noise(
+    width: int,
+    height: int,
+    *,
+    kind: str = "PERLIN",
+    scale: int = 4,
+    octaves: int = 1,
+    roughness: float = 0.5,
+    seed: int = 0,
+    offset: Sequence[float] = (0.0, 0.0),
+) -> bytes: ...
+def tex_tile_sample(
+    width: int,
+    height: int,
+    pattern: Any,
+    pattern_width: int,
+    pattern_height: int,
+    *,
+    x_count: int = 4,
+    y_count: int = 4,
+    scale: float = 1.0,
+    scale_random: float = 0.0,
+    rotation: float = 0.0,
+    rotation_random: float = 0.0,
+    row_offset: float = 0.0,
+    offset_random: float = 0.0,
+    position_random: float = 0.0,
+    mask_probability: float = 0.0,
+    luminance_random: float = 0.0,
+    seed: int = 0,
+    blend: str = "MAX",
+    offset: Sequence[float] = (0.0, 0.0),
+) -> bytes: ...
+def tex_flood_fill(
+    mask: Any,
+    width: int,
+    height: int,
+    *,
+    threshold: float = 0.5,
+    diagonal: bool = False,
+    seed: int = 0,
+) -> dict[str, Any]: ...
+def tex_slope_blur(
+    image: Any,
+    slope: Any,
+    width: int,
+    height: int,
+    *,
+    intensity: float = 0.05,
+    samples: int = 8,
+    mode: str = "BLUR",
+) -> bytes: ...
+def tex_distance(
+    mask: Any,
+    width: int,
+    height: int,
+    *,
+    threshold: float = 0.5,
+    max_distance: float = 0.0,
+) -> bytes: ...

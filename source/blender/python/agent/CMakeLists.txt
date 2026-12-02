@@ -25,6 +25,7 @@ set(SRC
   agent_sculpt.cc
   agent_uv_raster.cc
   agent_voxel_bind.cc
+  agent_tex2d.cc
   agent_xpbd.cc
 
   agent_distance.hh
