@@ -34,6 +34,8 @@ from .builder import _editing, _object_mode  # pyright: ignore[reportPrivateUsag
 __all__ = (
     "Capsule",
     "SpringSettings",
+    "clear_colliders",
+    "clear_springs",
     "export_springbones",
     "fit_capsules",
     "set_colliders",
@@ -113,11 +115,28 @@ def set_colliders(armature_obj: bpy.types.Object, capsules: Sequence[Capsule]) -
             raise ValueError(f"capsule of {c.bone!r}: radius must be above 0, not {c.radius}")
         if not all(math.isfinite(x) for x in (*c.head.to_tuple(), *c.tail.to_tuple())):
             raise ValueError(f"capsule of {c.bone!r}: points must be finite")
-    bones = {c.bone for c in capsules}
-    kept = [c for c in _capsules(armature_obj) if c.bone not in bones]
+    _store_colliders(armature_obj, capsules, {c.bone for c in capsules})
+
+
+def _store_colliders(armature_obj: bpy.types.Object, capsules: Sequence[Capsule], replaced: set[str]) -> None:
+    kept = [c for c in _capsules(armature_obj) if c.bone not in replaced]
     armature_obj[_COLLIDERS] = json.dumps([
         {"bone": c.bone, "radius": c.radius, "head": list(c.head.to_tuple()), "tail": list(c.tail.to_tuple())}
         for c in [*kept, *capsules]])
+
+
+def clear_colliders(armature_obj: bpy.types.Object, bones: Sequence[str] | None = None) -> int:
+    """
+    Remove the colliders of ``bones`` (by name, whether or not the bones still exist), or all.
+
+    :return: How many were removed.
+    :raises TypeError: For a non-armature.
+    """
+    _armature(armature_obj)
+    before = _capsules(armature_obj)
+    gone = {c.bone for c in before} if bones is None else set(bones)
+    _store_colliders(armature_obj, [], gone)
+    return len(before) - len(_capsules(armature_obj))
 
 
 def fit_capsules(
@@ -137,7 +156,7 @@ def fit_capsules(
     ``radius_percentile`` of their distances from the axis, and it spans them lengthwise.
 
     :param bones: Default: the deform bones that are not in springs, skipping bones with fewer
-        than 4 vertices.
+        than 4 vertices (whose old capsules are removed).
     :raises TypeError: If the objects are not a mesh and an armature.
     :raises ValueError: For unknown bones, a named bone with fewer than 4 vertices, or a bad
         threshold or percentile.
@@ -189,7 +208,8 @@ def fit_capsules(
         y0, y1 = float(points[:, 1].min()), float(points[:, 1].max())
         ends = (y0 + radius, y1 - radius) if y1 - y0 > 2.0 * radius else ((y0 + y1) / 2.0,) * 2
         capsules.append(Capsule(name, radius, Vector((cx, ends[0], cz)), Vector((cx, ends[1], cz))))
-    set_colliders(armature_obj, capsules)
+    # Bones fitted or skipped alike lose their old capsules: the colliders match the mesh now.
+    _store_colliders(armature_obj, capsules, set(names))
     return capsules
 
 
@@ -241,6 +261,9 @@ def set_spring(
         if actual is None or actual.name != parent:
             raise ValueError(f"{child!r} is not a child of {parent!r}: the bones must be a chain")
     values = _settings(settings)
+    for parent, child in itertools.pairwise(chain):
+        if (data.bones[child].head_local - data.bones[parent].head_local).length < 1e-6:
+            raise ValueError(f"{child!r} starts where {parent!r} does: a spring joint needs length")
     tip = f"{chain[-1]}_tip"
     if len(tip.encode()) > _MAX_NAME:
         raise ValueError(f"the tip bone name {tip!r} would be longer than {_MAX_NAME} bytes")
@@ -269,10 +292,36 @@ def set_spring(
     return joints
 
 
+def clear_springs(armature_obj: bpy.types.Object, names: Sequence[str] | None = None) -> int:
+    """
+    Remove the springs called ``names``, or all (their tip bones stay).
+
+    :return: How many were removed.
+    :raises TypeError: For a non-armature.
+    """
+    _armature(armature_obj)
+    springs = _load(armature_obj, _SPRINGS)
+    kept = [] if names is None else [s for s in springs if s["name"] not in set(names)]
+    armature_obj[_SPRINGS] = json.dumps(kept)
+    return len(springs) - len(kept)
+
+
 def _springs(armature_obj: bpy.types.Object) -> list[dict[str, Any]]:
     springs = _load(armature_obj, _SPRINGS)
-    _check_bones(armature_obj, [j for s in springs for j in s["joints"]])
+    data = _armature(armature_obj)
+    for s in springs:
+        gone = [j for j in s["joints"] if j not in data.bones]
+        if gone:
+            raise ValueError(f"spring {s['name']!r} uses bones that are gone: {', '.join(gone)} "
+                             "(see clear_springs)")
     return springs
+
+
+def _check_collider_bones(armature_obj: bpy.types.Object, capsules: Sequence[Capsule]) -> None:
+    data = _armature(armature_obj)
+    gone = sorted({c.bone for c in capsules if c.bone not in data.bones})
+    if gone:
+        raise ValueError(f"colliders of bones that are gone: {', '.join(gone)} (see clear_colliders)")
 
 
 def _point(matrix: Array, p: Vector) -> Array:
@@ -299,7 +348,7 @@ def export_springbones(armature_obj: bpy.types.Object, filepath: str | Path, *,
     data = _armature(armature_obj)
     springs = _springs(armature_obj)
     capsules = _capsules(armature_obj)
-    _check_bones(armature_obj, [c.bone for c in capsules])
+    _check_collider_bones(armature_obj, capsules)
     result: dict[str, Any]
     if format == "VRMC_springBone":
         nodes = [b.name for b in data.bones]
@@ -400,8 +449,12 @@ class _Chain:
         self.length = []
         for i in range(len(rest) - 1):
             tail = np.array((rest[i].inverted() @ rest[i + 1].translation).to_tuple())
-            self.length.append(float(np.linalg.norm(tail)))
-            self.axis.append(tail / self.length[-1])
+            length = float(np.linalg.norm(tail))
+            if length < 1e-6:
+                raise ValueError(f"spring {spring['name']!r}: {self.joints[i + 1]!r} starts where "
+                                 f"{self.joints[i]!r} does")
+            self.length.append(length)
+            self.axis.append(tail / length)
         self.current = []
         self.previous = []
 
@@ -485,7 +538,7 @@ def _out_of_sphere(head: Array, length: float, tail: Array, center: Array, reach
     return head + u * along + side / float(np.linalg.norm(side)) * radius
 
 
-def _key_rotation(pose_bone: bpy.types.PoseBone, rotation: Quaternion, frame: int) -> None:
+def _key_rotation(pose_bone: bpy.types.PoseBone, rotation: Quaternion, frame: float) -> None:
     mode = pose_bone.rotation_mode
     if mode == 'QUATERNION':
         pose_bone.rotation_quaternion = rotation
@@ -500,16 +553,65 @@ def _key_rotation(pose_bone: bpy.types.PoseBone, rotation: Quaternion, frame: in
     pose_bone.keyframe_insert(path, frame=frame, group=pose_bone.name)
 
 
+def _channelbag(animation: bpy.types.AnimData) -> Any:
+    """The active action's channels for this ID (Blender's layered actions), if any."""
+    from bpy_extras import anim_utils
+
+    if animation.action is None or animation.action_slot is None:
+        return None
+    return anim_utils.action_get_channelbag_for_slot(animation.action, animation.action_slot)
+
+
+def _bake(armature_obj: bpy.types.Object, keys: Sequence[tuple[float, str, Quaternion]], joints: set[str]) -> str:
+    """Key the spring joints' rotations into a new active action ``SpringBake``: a copy of the
+    current action without the joints' rotation curves, so the body animation stays. On failure
+    the armature's animation and pose are as before."""
+    pose = armature_obj.pose
+    assert pose is not None
+    created = armature_obj.animation_data is None
+    animation = armature_obj.animation_data or armature_obj.animation_data_create()
+    assert animation is not None
+    source = animation.action
+    saved: dict[str, tuple[Quaternion, Any, list[float]]] = {}
+    for j in joints:
+        axis_angle = [0.0] * 4
+        pose.bones[j].rotation_axis_angle.foreach_get(axis_angle)
+        saved[j] = (pose.bones[j].rotation_quaternion.copy(), pose.bones[j].rotation_euler.copy(), axis_angle)
+    action = source.copy() if source is not None else bpy.data.actions.new("SpringBake")
+    assert isinstance(action, bpy.types.Action)
+    try:
+        action.name = "SpringBake"
+        animation.action = action
+        bag = _channelbag(animation)
+        if bag is not None:  # An earlier bake's keys would mix in.
+            paths = {f'pose.bones["{bpy.utils.escape_identifier(j)}"].{channel}' for j in joints
+                     for channel in ("rotation_quaternion", "rotation_euler", "rotation_axis_angle")}
+            for curve in [c for c in bag.fcurves if c.data_path in paths]:
+                bag.fcurves.remove(curve)
+        for frame, joint, q in keys:
+            _key_rotation(pose.bones[joint], q, frame)
+    except Exception:
+        animation.action = source
+        bpy.data.actions.remove(action)
+        if created:
+            armature_obj.animation_data_clear()
+        for j, (quaternion, euler, axis_angle) in saved.items():
+            pose.bones[j].rotation_quaternion, pose.bones[j].rotation_euler = quaternion, euler
+            pose.bones[j].rotation_axis_angle.foreach_set(axis_angle)
+        raise
+    return action.name
+
+
 def simulate_springs(
     armature_obj: bpy.types.Object,
     *,
     frames: int = 120,
-    fps: int = 60,
+    fps: float | None = None,
     wind: Sequence[float] = (0.0, 0.0, 0.0),
     bake: bool = False,
 ) -> dict[str, Any]:
     """
-    Preview the springs over ``frames`` frames from the current one, with the VRM spring-bone
+    Preview the springs over ``frames`` steps from the current (whole) frame, with the VRM spring-bone
     algorithm: each joint's tail keeps its velocity times (1 - drag), is pulled toward its rest
     direction (in its parent's simulated orientation) by stiffness, falls by gravity and drifts
     with ``wind``, keeps its bone's length and is pushed out of the colliders. The rest of the
@@ -517,46 +619,55 @@ def simulate_springs(
 
     Simulated in armature space: for a scaled armature, distances are in armature units.
 
+    :param fps: Steps per second (default: the scene's frame rate, one step per frame). At
+        another rate the body is sampled between frames (subframes) and keys land between them.
     :param wind: A world-space force (distance per second), added like gravity.
-    :param bake: Key the spring bones' rotations into the action ``SpringBake`` (a copy of the
-        armature's action, if it has one, so the body animation stays), made the active one.
+    :param bake: Key the spring bones' rotations, in their rotation modes, into a new action
+        ``SpringBake`` (a copy of the armature's action without those bones' rotation curves,
+        so the body animation stays, and an earlier bake's keys do not mix in), made the active
+        one. If baking fails, the armature's animation is as before.
     :return: ``{"max_penetration", "max_angle_from_rest", "tips", "action"}``: the deepest a
         joint got into a collider (beyond the collider radius plus the joint's hit radius); the
         largest angle in degrees between a joint and its rest direction (relative to its
-        parent); each spring's tip in world space at the last frame; the baked action's name
+        parent); each spring's tip in world space at the last step; the baked action's name
         (``None`` without ``bake``).
     :raises TypeError: For a non-armature.
-    :raises ValueError: For no springs, springs or colliders whose bones are gone, or bad
-        frames, fps or wind.
+    :raises ValueError: For no springs, springs or colliders whose bones are gone (see
+        ``clear_springs`` and ``clear_colliders``), a spring joint of no length, or bad frames,
+        fps or wind.
     """
     _armature(armature_obj)
     springs = _springs(armature_obj)
     if not springs:
         raise ValueError(f"{armature_obj.name!r} has no springs (see set_spring)")
-    if frames < 1 or fps <= 0:
-        raise ValueError(f"frames and fps must be at least 1, not {frames} and {fps}")
+    scene = bpy.context.scene
+    scene_fps = scene.render.fps / scene.render.fps_base
+    rate = scene_fps if fps is None else float(fps)
+    if frames < 1 or not (math.isfinite(rate) and rate > 0.0):
+        raise ValueError(f"frames must be at least 1 and fps above 0, not {frames} and {fps}")
     wind_vector = np.array(wind, dtype=np.float64)
     if wind_vector.shape != (3,) or not np.isfinite(wind_vector).all():
         raise ValueError(f"wind must be a finite 3D vector, not {tuple(wind)}")
     capsules = _capsules(armature_obj)
-    _check_bones(armature_obj, [c.bone for c in capsules])
+    _check_collider_bones(armature_obj, capsules)
+    chains = [_Chain(armature_obj, s) for s in springs]
     if armature_obj.pose is None:
         bpy.context.view_layer.update()
     pose = armature_obj.pose
     if pose is None:
         raise ValueError(f"{armature_obj.name!r} has no pose (is it in the view layer?)")
 
-    scene = bpy.context.scene
-    start = scene.frame_current
-    dt = 1.0 / fps
+    start, subframe = scene.frame_current, scene.frame_subframe
+    dt = 1.0 / rate
     to_armature = _rotation(armature_obj.matrix_world.to_3x3()).inverted()
     external = np.array((to_armature @ Vector(wind_vector.tolist())).to_tuple()) * dt
-    chains = [_Chain(armature_obj, s) for s in springs]
     penetration = angle = 0.0
-    keys: list[tuple[int, str, Quaternion]] = []
+    keys: list[tuple[float, str, Quaternion]] = []
     try:
         for f in range(frames):
-            scene.frame_set(start + f)
+            frame = start + f * scene_fps / rate
+            whole = math.floor(frame + 1e-6)
+            scene.frame_set(whole, subframe=max(frame - whole, 0.0))
             colliders = []
             for c in capsules:
                 m = np.array(pose.bones[c.bone].matrix)
@@ -564,25 +675,16 @@ def simulate_springs(
             for chain in chains:
                 deepest, widest, local = chain.step(pose, dt, external, colliders)
                 penetration, angle = max(penetration, deepest), max(angle, widest)
-                keys += [(start + f, joint, q) for joint, q in zip(chain.joints, local, strict=False)]
+                keys += [(frame, joint, q) for joint, q in zip(chain.joints, local, strict=False)]
     finally:
-        scene.frame_set(start)
+        scene.frame_set(start, subframe=subframe)
 
     to_world = armature_obj.matrix_world
     tips = {s["name"]: list((to_world @ Vector(chain.current[-1].tolist())).to_tuple())
             for s, chain in zip(springs, chains, strict=True)}
     action_name = None
     if bake:
-        animation = armature_obj.animation_data or armature_obj.animation_data_create()
-        assert animation is not None
-        source = animation.action
-        action = source.copy() if source is not None else bpy.data.actions.new("SpringBake")
-        assert isinstance(action, bpy.types.Action)
-        action.name = "SpringBake"
-        animation.action = action
-        for frame, joint, q in keys:
-            _key_rotation(pose.bones[joint], q, frame)
-        action_name = action.name
-        scene.frame_set(start)
+        action_name = _bake(armature_obj, keys, {j for chain in chains for j in chain.joints[:-1]})
+        scene.frame_set(start, subframe=subframe)
     return {"max_penetration": max(penetration, 0.0), "max_angle_from_rest": math.degrees(angle), "tips": tips,
             "action": action_name}

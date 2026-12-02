@@ -26,6 +26,8 @@ from .secondary import chains_from_curves, chains_from_strips
 from .springbone import (
     Capsule,
     SpringSettings,
+    clear_colliders,
+    clear_springs,
     export_springbones,
     fit_capsules,
     set_colliders,
@@ -49,6 +51,8 @@ __all__ = (
     "builder",
     "chains_from_curves",
     "chains_from_strips",
+    "clear_colliders",
+    "clear_springs",
     "export_springbones",
     "face_shapes",
     "fit_capsules",

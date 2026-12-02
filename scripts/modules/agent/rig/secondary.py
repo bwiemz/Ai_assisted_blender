@@ -71,6 +71,9 @@ def _check_names(armature_obj: bpy.types.Object, prefix: str, chains: int, bones
     if bones_per_chain < 1:
         raise ValueError(f"bones_per_chain must be at least 1, not {bones_per_chain}")
     prefixes = [f"{prefix}_{k + 1:02d}" for k in range(chains)]
+    longest = f"{prefixes[-1]}_{bones_per_chain:02d}" if prefixes else ""
+    if len(longest.encode()) > 63:
+        raise ValueError(f"bone names such as {longest!r} would be longer than 63 bytes: use a shorter prefix")
     taken = [f"{p}_{i + 1:02d}" for p in prefixes for i in range(bones_per_chain)
              if f"{p}_{i + 1:02d}" in data.bones]
     if taken:

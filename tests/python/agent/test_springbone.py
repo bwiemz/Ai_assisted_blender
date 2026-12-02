@@ -14,10 +14,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, override
+from unittest import mock
 
 import bpy
 import numpy as np
 from agent import rig, skin
+from agent.rig import springbone
+from bpy_extras import anim_utils
 from mathutils import Matrix, Vector
 from test_skin import TWO_BONES, armature, mesh_object, pose_bones
 
@@ -220,6 +223,9 @@ class CurvesTest(unittest.TestCase):
         dot_obj = bpy.data.objects.new("Dot", dot)
         with self.assertRaisesRegex(ValueError, "two distinct points"):
             rig.chains_from_curves(self.arm, [curve, dot_obj], "head")
+        with self.assertRaisesRegex(ValueError, "longer than 63 bytes"):
+            rig.chains_from_curves(self.arm, [curve], "head", prefix="p" * 58)
+        rig.chains_from_curves(self.arm, [curve], "head", prefix="p" * 57)  # 63 bytes: fits.
         rig.chains_from_curves(self.arm, [curve], "head")
         with self.assertRaisesRegex(ValueError, "already exist"):
             rig.chains_from_curves(self.arm, [curve], "head")
@@ -253,9 +259,16 @@ class CapsuleTest(unittest.TestCase):
                 stored = json.loads(arm["agent_colliders"])
                 self.assertEqual([c["bone"] for c in stored], ["lower", "upper"])
                 self.assertAlmostEqual(stored[0]["radius"], capsules[0].radius)
+        # A refit drops the capsules of bones that have no part any more.
+        body.vertex_groups.remove(body.vertex_groups["upper"])
+        self.assertEqual([c.bone for c in rig.fit_capsules(body, arm)], ["lower"])
+        self.assertEqual([c["bone"] for c in json.loads(arm["agent_colliders"])], ["lower"])
+        rig.set_colliders(arm, [rig.Capsule("upper", 0.25, Vector(), Vector((0.0, 1.0, 0.0)))])
         # Fitting one bone again replaces only its capsule.
-        rig.fit_capsules(body, arm, ["upper"], weight_threshold=0.9)
-        self.assertEqual([c["bone"] for c in json.loads(arm["agent_colliders"])], ["lower", "upper"])
+        rig.fit_capsules(body, arm, ["lower"], weight_threshold=0.9)
+        stored = {c["bone"]: c["radius"] for c in json.loads(arm["agent_colliders"])}
+        self.assertEqual(set(stored), {"lower", "upper"})
+        self.assertEqual(stored["upper"], 0.25)
 
     def test_radius_percentile(self) -> None:
         """A part of two radii: the percentile picks between them."""
@@ -326,10 +339,40 @@ class SpringTest(unittest.TestCase):
                 rig.set_spring(self.arm, HAIR_CHAIN, bad)
         with self.assertRaises(TypeError):
             rig.set_spring(mesh_object("M", [(0.1, 0.0, 1.0, 3, True)]), HAIR_CHAIN, settings)
+        same_start = armature("Same", [("a", None, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+                                       ("b", "a", (0.0, 0.0, 0.0), (1.0, 0.0, 0.0))])
+        with self.assertRaisesRegex(ValueError, "starts where 'a' does"):
+            rig.set_spring(same_start, ["a", "b"], settings)
         data = self.arm.data
         assert isinstance(data, bpy.types.Armature)
         self.assertNotIn("hair_04_tip", data.bones)  # Nothing was made.
         self.assertIsNone(self.arm.get("agent_springs"))
+
+    def test_stale_bones(self) -> None:
+        """Renamed bones leave stale colliders and springs, which can be cleared."""
+        rig.set_colliders(self.arm, [BODY_CAPSULE, SHOULDER_CAPSULE])
+        rig.set_spring(self.arm, HAIR_CHAIN, rig.SpringSettings())
+        data = self.arm.data
+        assert isinstance(data, bpy.types.Armature)
+        data.bones["body"].name = "torso"
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, "body .*clear_colliders"):
+                rig.export_springbones(self.arm, Path(folder) / "x.json")
+            self.assertEqual(rig.clear_colliders(self.arm, ["body"]), 1)
+            result = rig.export_springbones(self.arm, Path(folder) / "x.json")
+        self.assertEqual([result["agent_nodes"][c["node"]] for c in result["colliders"]], ["shoulder"])
+        data.bones["hair_02"].name = "strand"
+        with self.assertRaisesRegex(ValueError, "hair_02 .*clear_springs"):
+            rig.simulate_springs(self.arm)
+        self.assertEqual(rig.clear_springs(self.arm, ["hair_01"]), 1)
+        with self.assertRaisesRegex(ValueError, "no springs"):
+            rig.simulate_springs(self.arm)
+        rig.set_spring(self.arm, ["hair_01", "strand"], rig.SpringSettings())
+        rig.set_spring(self.arm, ["hair_04"], rig.SpringSettings())
+        self.assertEqual(rig.clear_springs(self.arm), 2)
+        self.assertEqual(json.loads(self.arm["agent_springs"]), [])
+        self.assertEqual(rig.clear_colliders(self.arm), 1)
+        self.assertEqual(json.loads(self.arm["agent_colliders"]), [])
 
     def test_export_vrmc(self) -> None:
         sphere = rig.Capsule("root", 0.05, Vector((0.0, 0.5, 0.3)), Vector((0.0, 0.5, 0.3)))
@@ -490,12 +533,121 @@ class SimulateTest(unittest.TestCase):
         windy = rig.simulate_springs(self.arm, frames=120, wind=(0.0, 0.0, 3.0))
         self.assertGreater(windy["tips"]["hair_01"][2], 1.05)
 
+    def test_drag_damps_the_swing(self) -> None:
+        root = pose_bones(self.arm)["root"]
+        data = self.arm.data
+        assert isinstance(data, bpy.types.Armature)
+        root.keyframe_insert("location", frame=1)
+        root.location = data.bones["root"].matrix_local.to_3x3().inverted() @ Vector((0.0, 0.5, 0.0))
+        root.keyframe_insert("location", frame=6)
+        swing = {}
+        for drag in (0.05, 0.9):
+            self.spring(stiffness=1.0, drag=drag)
+            swing[drag] = rig.simulate_springs(self.arm, frames=48)["max_angle_from_rest"]
+        self.assertGreater(swing[0.05], swing[0.9] + 5.0)
+
+    def test_frame_rate(self) -> None:
+        """Steps follow the body's time: at twice the scene's rate, a step samples the body
+        half a frame on. A very stiff chain without inertia shows where the body was."""
+        root = pose_bones(self.arm)["root"]
+        data = self.arm.data
+        assert isinstance(data, bpy.types.Armature)
+        root.keyframe_insert("location", frame=1)
+        root.location = data.bones["root"].matrix_local.to_3x3().inverted() @ Vector((0.0, 0.5, 0.0))
+        root.keyframe_insert("location", frame=11)  # 0.05 a frame along world Y.
+        animation = self.arm.animation_data
+        assert animation is not None and animation.action is not None and animation.action_slot is not None
+        body = anim_utils.action_get_channelbag_for_slot(animation.action, animation.action_slot)
+        assert body is not None
+        for curve in body.fcurves:
+            for key in curve.keyframe_points:
+                key.interpolation = 'LINEAR'
+        self.spring(stiffness=1000.0, drag=1.0)
+        self.assertEqual(bpy.context.scene.render.fps, 24)
+        bpy.context.scene.frame_set(1, subframe=0.25)  # Steps start on the frame; this is put back.
+        default = rig.simulate_springs(self.arm, frames=4)
+        self.assertEqual(default, rig.simulate_springs(self.arm, frames=4, fps=24))
+        self.assertAlmostEqual(default["tips"]["hair_01"][1], 0.15, delta=0.006)  # Frame 4 (a little lag).
+        doubled = rig.simulate_springs(self.arm, frames=4, fps=48, bake=True)
+        self.assertAlmostEqual(doubled["tips"]["hair_01"][1], 0.075, delta=0.006)  # Frame 2.5, not 2.
+        animation = self.arm.animation_data
+        assert animation is not None and animation.action is not None and animation.action_slot is not None
+        bag = anim_utils.action_get_channelbag_for_slot(animation.action, animation.action_slot)
+        assert bag is not None
+        curve = bag.fcurves.find('pose.bones["hair_01"].rotation_quaternion', index=0)
+        assert curve is not None
+        self.assertEqual([k.co.x for k in curve.keyframe_points], [1.0, 1.5, 2.0, 2.5])
+        self.assertEqual(bpy.context.scene.frame_current, 1)
+        self.assertAlmostEqual(bpy.context.scene.frame_subframe, 0.25, places=6)
+
+    def test_rebake(self) -> None:
+        """A second bake replaces the first one's keys rather than mixing with them."""
+        self.spring(stiffness=0.2, gravity_power=1.0)
+        first = rig.simulate_springs(self.arm, frames=30, bake=True)
+        self.spring(stiffness=2.0, gravity_power=1.0)
+        second = rig.simulate_springs(self.arm, frames=10, bake=True)
+        self.assertNotEqual(first["action"], second["action"])
+        animation = self.arm.animation_data
+        assert animation is not None and animation.action is not None and animation.action_slot is not None
+        self.assertEqual(animation.action.name, second["action"])
+        bag = anim_utils.action_get_channelbag_for_slot(animation.action, animation.action_slot)
+        assert bag is not None
+        curve = bag.fcurves.find('pose.bones["hair_01"].rotation_quaternion', index=0)
+        assert curve is not None
+        self.assertEqual(len(curve.keyframe_points), 10)
+        bpy.context.scene.frame_set(10)
+        tail = self.arm.matrix_world @ pose_bones(self.arm)["hair_04"].tail
+        np.testing.assert_allclose(tail.to_tuple(), second["tips"]["hair_01"], atol=1e-3)
+
+    def test_failed_bake_changes_nothing(self) -> None:
+        self.spring(gravity_power=1.0)
+        pose_bones(self.arm)["hair_02"].rotation_mode = 'XYZ'
+        before = {pb.name: pb.matrix_basis.copy() for pb in pose_bones(self.arm)}
+        actions = len(bpy.data.actions)
+        calls = 0
+        original = springbone._key_rotation  # pyright: ignore[reportPrivateUsage]
+
+        def failing(*args: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 7:
+                raise RuntimeError("injected")
+            original(*args)
+
+        with mock.patch.object(springbone, "_key_rotation", failing), self.assertRaisesRegex(RuntimeError, "injected"):
+            rig.simulate_springs(self.arm, frames=5, bake=True)
+        self.assertIsNone(self.arm.animation_data)
+        self.assertEqual(len(bpy.data.actions), actions)
+        self.assertEqual({pb.name: pb.matrix_basis for pb in pose_bones(self.arm)}, before)
+        # With an action already: it stays the active one.
+        pose_bones(self.arm)["root"].keyframe_insert("location", frame=1)
+        animation = self.arm.animation_data
+        assert animation is not None and animation.action is not None
+        body_action = animation.action
+        actions = len(bpy.data.actions)
+        calls = 0
+        with mock.patch.object(springbone, "_key_rotation", failing), self.assertRaises(RuntimeError):
+            rig.simulate_springs(self.arm, frames=5, bake=True)
+        self.assertEqual(animation.action, body_action)
+        self.assertEqual(len(bpy.data.actions), actions)
+
     def test_bad_input(self) -> None:
         with self.assertRaisesRegex(ValueError, "no springs"):
             rig.simulate_springs(self.arm)
         self.spring()
         with self.assertRaisesRegex(ValueError, "frames"):
             rig.simulate_springs(self.arm, frames=0)
+        with self.assertRaisesRegex(ValueError, "fps"):
+            rig.simulate_springs(self.arm, fps=0.0)
+        # A joint moved onto the one before it since set_spring.
+        data = self.arm.data
+        assert isinstance(data, bpy.types.Armature)
+        bpy.context.view_layer.objects.active = self.arm
+        bpy.ops.object.mode_set(mode='EDIT')
+        data.edit_bones["hair_03"].head = data.edit_bones["hair_02"].head
+        bpy.ops.object.mode_set(mode='OBJECT')
+        with self.assertRaisesRegex(ValueError, "'hair_03' starts where 'hair_02' does"):
+            rig.simulate_springs(self.arm)
         with self.assertRaisesRegex(ValueError, "wind"):
             rig.simulate_springs(self.arm, wind=(1.0, 2.0))
         with self.assertRaises(TypeError):
