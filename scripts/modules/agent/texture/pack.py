@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Collection, Mapping
+import tempfile
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 
 import bpy
@@ -22,7 +23,8 @@ import numpy.typing as npt
 
 from ..schema import suggest
 from ._png import staged_writes, write_png
-from .layers import CHANNELS
+from .bake import bake_channels
+from .layers import CHANNELS, LayerStack
 
 __all__ = ("PRESETS", "TEXTURE_SETS", "convert_normal", "export_texture_set", "pack")
 
@@ -389,3 +391,53 @@ def _export_texture_set(baked: Mapping[str, str], out_dir: str, name: str, *, pr
             _ = write_png(stage(_tile_path(out, tile)), _load(_tile_path(source, tile))[0][..., 0], bit_depth=16)
         written["SDF"] = str(out)
     return written
+
+
+# ---------------------------------------------------------------------------------------------
+# Kits
+
+# What a piece without layer stacks bakes by default.
+_KIT_CHANNELS = ("base_color", "roughness", "metallic", "normal")
+
+
+def export_kit(objects: Sequence[bpy.types.Object], out_dir: str, *, preset: str = "UE_STANDARD", size: int = 2048,
+               channels: Sequence[str] | None = None, device: str = "GPU") -> dict[str, dict[str, str]]:
+    """
+    Bake each object and write its engine texture set into ``out_dir`` (``T_<object>_<map>.png``,
+    as ``export_texture_set``): the pieces of a kit in one call, all or nothing.
+
+    :param channels: The channels to bake for every object. Default: each object's layer-stack
+        channels, or base_color, roughness, metallic and normal for one without layer stacks.
+    :param size: The bake size in pixels.
+    :param device: As ``bake_channels``.
+    :return: Object name to its set (map name to path).
+    :raises TypeError: For a non-mesh object.
+    :raises ValueError: For no objects, an unknown preset, two objects whose cleaned names
+        collide, or anything ``bake_channels`` or ``export_texture_set`` rejects. No file is
+        written then.
+    """
+    if preset not in TEXTURE_SETS:
+        raise ValueError(f"unknown texture set {preset!r}{suggest(preset, TEXTURE_SETS)}; "
+                         f"sets: {', '.join(TEXTURE_SETS)}")
+    pieces = [objects] if isinstance(objects, bpy.types.Object) else list(objects)
+    if not pieces:
+        raise ValueError("no objects to export")
+    stems: dict[str, str] = {}
+    for obj in pieces:
+        if not isinstance(obj, bpy.types.Object) or not isinstance(obj.data, bpy.types.Mesh):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+            raise TypeError(f"expected mesh objects, not {obj!r}")
+        stem = bpy.path.clean_name(obj.name)
+        if stem in stems:
+            raise ValueError(f"{obj.name!r} and {stems[stem]!r} would both write T_{stem}_*.png: rename one")
+        stems[stem] = obj.name
+    results: dict[str, dict[str, str]] = {}
+    with tempfile.TemporaryDirectory(prefix="agent_kit_") as scratch, staged_writes() as stage:
+        for obj in pieces:
+            chosen = channels
+            if chosen is None and not any(
+                    slot.material is not None and LayerStack.has_stack(slot.material) for slot in obj.material_slots):
+                chosen = _KIT_CHANNELS
+            baked = bake_channels(obj, channels=chosen, size=size, out_dir=str(Path(scratch) / bpy.path.clean_name(obj.name)),
+                                  device=device)
+            results[obj.name] = _export_texture_set(baked, out_dir, obj.name, preset=preset, stage=stage)
+    return results

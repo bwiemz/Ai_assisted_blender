@@ -5,7 +5,7 @@
 """
 Texturing: mesh maps baked from high to low poly (AO, thickness, curvature, position, normals,
 height), layer stacks on materials, one-call multi-channel bakes to texture files, and channel
-packing into engine texture sets.
+packing into engine texture sets (one object's, or a kit's).
 """
 
 from __future__ import annotations
@@ -13,7 +13,14 @@ from __future__ import annotations
 from .bake import bake_channels
 from .layers import BLENDS, CHANNELS, PROCEDURALS, LayerStack, Mask
 from .mesh_maps import MESH_MAPS, bake_mesh_maps
-from .pack import PRESETS, TEXTURE_SETS, convert_normal, export_texture_set, pack
+from .pack import (
+    PRESETS,
+    TEXTURE_SETS,
+    convert_normal,
+    export_kit,
+    export_texture_set,
+    pack,
+)
 
 __all__ = (
     "BLENDS",
@@ -27,6 +34,7 @@ __all__ = (
     "bake_channels",
     "bake_mesh_maps",
     "convert_normal",
+    "export_kit",
     "export_texture_set",
     "pack",
 )

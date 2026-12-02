@@ -5,8 +5,9 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
 """
-UV tools: islands, texel density (measure and set), straightening quad-grid islands, packing
-islands of several objects into one atlas, and distortion and overlap checks.
+UV tools: islands, texel density (measure and set), straightening quad-grid islands, laying
+strips onto trim-sheet rows, packing islands of several objects into one atlas, and distortion
+and overlap checks.
 
 Islands are faces joined across edges whose UVs coincide (as in ``agent.health``), numbered in
 order of each island's first face. Areas and lengths are in world space (the object's matrix
@@ -18,16 +19,30 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
 
-__all__ = ("Island", "distortion", "islands", "overlaps", "pack", "set_texel_density", "straighten", "texel_density")
+from .schema import suggest
+
+__all__ = (
+    "Island",
+    "TrimRow",
+    "TrimSheet",
+    "distortion",
+    "islands",
+    "overlaps",
+    "pack",
+    "set_texel_density",
+    "straighten",
+    "texel_density",
+    "trim_align",
+)
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -346,6 +361,41 @@ def _orientation(grid_points: Floats, uvs: Floats) -> Floats:
     return best
 
 
+def _signed_area(data: _Data, corners: Ints, points: Floats) -> float:
+    """The signed area (counter-clockwise positive) of the faces whose corners are ``corners``
+    (every corner of each, ascending), placed at ``points``."""
+    full = np.zeros((len(data.uvs), 2))
+    full[corners] = points
+    following = data.nxt[corners]
+    return float(0.5 * np.sum(full[corners, 0] * full[following, 1] - full[following, 0] * full[corners, 1]))
+
+
+def _grid_layout(data: _Data, island: Island, grid: dict[int, tuple[int, int]]) -> tuple[Ints, Floats, Floats]:
+    """
+    A quad-grid island laid out straight, in metres: each column as wide, and each row as tall, as
+    its edges' mean world length. Returns its corners, their positions and their grid points.
+    """
+    width: dict[int, list[float]] = {}
+    height: dict[int, list[float]] = {}
+    index_of = {cell: vert for vert, cell in grid.items()}
+    for (i, j), vert in index_of.items():
+        right, up = index_of.get((i + 1, j)), index_of.get((i, j + 1))
+        if right is not None:
+            width.setdefault(i, []).append(float(np.linalg.norm(data.positions[right] - data.positions[vert])))
+        if up is not None:
+            height.setdefault(j, []).append(float(np.linalg.norm(data.positions[up] - data.positions[vert])))
+    columns = sorted({i for i, _j in index_of})
+    rows = sorted({j for _i, j in index_of})
+    u_at = dict(zip(columns, np.concatenate(([0.0], np.cumsum([np.mean(width.get(i, [0.0])) for i in columns[:-1]]))),
+                    strict=True))
+    v_at = dict(zip(rows, np.concatenate(([0.0], np.cumsum([np.mean(height.get(j, [0.0])) for j in rows[:-1]]))),
+                    strict=True))
+    corners = island.corners
+    cells = np.array([grid[int(v)] for v in data.corner_verts[corners]], dtype=np.float64)
+    laid = np.array([[u_at[int(i)], v_at[int(j)]] for i, j in cells])
+    return corners, laid, cells
+
+
 def straighten(obj: bpy.types.Object, uv_map: str | None = None, islands: Sequence[int] | None = None) -> dict[str, Any]:
     """
     Re-lay quad-grid islands as straight rows and columns: each column as wide, and each row as
@@ -368,28 +418,8 @@ def straighten(obj: bpy.types.Object, uv_map: str | None = None, islands: Sequen
         if island.uv_area <= 0.0:
             skipped.append((island.index, "no UV area"))
             continue
-        width: dict[int, list[float]] = {}
-        height: dict[int, list[float]] = {}
-        index_of = {cell: vert for vert, cell in grid.items()}
-        for (i, j), vert in index_of.items():
-            right, up = index_of.get((i + 1, j)), index_of.get((i, j + 1))
-            if right is not None:
-                width.setdefault(i, []).append(float(np.linalg.norm(data.positions[right] - data.positions[vert])))
-            if up is not None:
-                height.setdefault(j, []).append(float(np.linalg.norm(data.positions[up] - data.positions[vert])))
-        columns = sorted({i for i, _j in index_of})
-        rows = sorted({j for _i, j in index_of})
-        u_at = dict(zip(columns, np.concatenate(([0.0], np.cumsum([np.mean(width.get(i, [0.0])) for i in columns[:-1]]))),
-                        strict=True))
-        v_at = dict(zip(rows, np.concatenate(([0.0], np.cumsum([np.mean(height.get(j, [0.0])) for j in rows[:-1]]))),
-                        strict=True))
-        corners = island.corners
-        verts = data.corner_verts[corners]
-        cells = np.array([grid[int(v)] for v in verts], dtype=np.float64)
-        laid = np.array([[u_at[int(i)], v_at[int(j)]] for i, j in cells])
-        # Keep the UV area: the laid-out area is that of the island's cells.
-        area = sum((u_at[i + 1] - u_at[i]) * (v_at[j + 1] - v_at[j])
-                   for i, j in {(min(c), min(r)) for c, r in _cell_corners(grid, island, data)})
+        corners, laid, cells = _grid_layout(data, island, grid)
+        area = _signed_area(data, corners, laid)  # the grid's faces run counter-clockwise
         if area <= 0.0:
             skipped.append((island.index, "no 3D area"))
             continue
@@ -403,14 +433,179 @@ def straighten(obj: bpy.types.Object, uv_map: str | None = None, islands: Sequen
     return {"straightened": done, "skipped": skipped}
 
 
-def _cell_corners(grid: dict[int, tuple[int, int]], island: Island, data: _Data) -> list[tuple[list[int], list[int]]]:
-    """Each face's corner columns and rows."""
-    result: list[tuple[list[int], list[int]]] = []
-    for face in island.faces:
-        start = int(data.starts[face])
-        cells = [grid[int(v)] for v in data.corner_verts[start:start + 4]]
-        result.append(([c[0] for c in cells], [c[1] for c in cells]))
-    return result
+# ---------------------------------------------------------------------------------------------
+# Trim sheets
+
+_MAX_SHEET = 16384  # pixels
+
+
+def _number(value: object, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise ValueError(f"{what} must be a finite number, not {value!r}")
+    return float(value)
+
+
+@dataclass
+class TrimRow:
+    """
+    A horizontal band of a trim sheet, the full width of the texture.
+
+    :param name: Its name (one per sheet).
+    :param v0: Its bottom, from 0 to 1.
+    :param v1: Its top, above ``v0`` and at most 1.
+    :param tileable_u: Whether its art repeats along u: a strip on it keeps the density it is given
+        and may run past 0..1. Otherwise a strip spans 0..1 once, stretched to its length.
+    """
+
+    name: str
+    v0: float
+    v1: float
+    tileable_u: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+            raise ValueError(f"a trim row needs a name, not {self.name!r}")
+        self.v0, self.v1 = _number(self.v0, "v0"), _number(self.v1, "v1")
+        if not 0.0 <= self.v0 < self.v1 <= 1.0:
+            raise ValueError(f"row {self.name!r}: need 0 <= v0 < v1 <= 1, not {self.v0}, {self.v1}")
+        if not isinstance(self.tileable_u, bool):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+            raise TypeError(f"row {self.name!r}: tileable_u must be true or false, not {self.tileable_u!r}")
+
+
+@dataclass
+class TrimSheet:
+    """
+    A trim sheet: a texture of horizontal rows (bevels, panels, pipes, ...) that strips of many
+    meshes map onto.
+
+    :param name: Its name.
+    :param size_px: Its height in pixels (the size texel density is measured at).
+    :param rows: Its rows (``TrimRow`` or dicts of their fields), in any order.
+    """
+
+    name: str
+    size_px: int
+    rows: list[TrimRow]
+
+    def __post_init__(self) -> None:
+        if isinstance(self.size_px, bool) or not isinstance(self.size_px, int) or not 1 <= self.size_px <= _MAX_SHEET:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+            raise ValueError(f"size_px must be a whole number from 1 to {_MAX_SHEET}, not {self.size_px!r}")
+        given = cast("object", self.rows)  # MCP callers send any JSON type
+        if isinstance(given, str | bytes | Mapping) or not isinstance(given, Sequence):
+            raise TypeError("rows must be a list of trim rows")
+        rows: list[TrimRow] = []
+        for entry in given:
+            row = TrimRow(**cast("Mapping[str, Any]", entry)) if isinstance(entry, Mapping) else entry
+            if not isinstance(row, TrimRow):
+                raise TypeError(f"each row must be a TrimRow or a dict of one's fields, not {entry!r}")
+            rows.append(row)
+        if not rows:
+            raise ValueError("a trim sheet needs at least one row")
+        names = [row.name for row in rows]
+        if len(set(names)) != len(names):
+            raise ValueError(f"row names must be distinct: {names}")
+        self.rows = rows
+
+    def row_height_m(self, row: TrimRow, px_per_m: float) -> float:
+        """The world height ``row`` covers at ``px_per_m``."""
+        return (row.v1 - row.v0) * self.size_px / px_per_m
+
+
+def _strip_layout(data: _Data, island: Island, adjacency: dict[int, list[int]]) -> tuple[Ints, Floats, bool] | str:
+    """
+    An island laid flat in metres, longer along x: straightened if it is a quad grid, else as its
+    UVs lie (turned to their smallest rectangle and scaled by the island's density). Returns its
+    corners, their positions and whether it was straightened, or why it cannot be laid out.
+    """
+    grid = _grid(data, island, adjacency)
+    if not isinstance(grid, str):
+        corners, laid, _cells = _grid_layout(data, island, grid)
+        straightened = True
+    elif island.uv_area > 0.0 and island.area_3d > 0.0:
+        corners = island.corners
+        points = data.uvs[corners]
+        angle = _upright(points)
+        c, s = math.cos(angle), math.sin(angle)
+        laid = points @ np.array([[c, s], [-s, c]]) * math.sqrt(island.area_3d / island.uv_area)
+        straightened = False
+    else:
+        return f"{grid}, and no UV area to lay it out by"
+    extent = laid.max(axis=0) - laid.min(axis=0)
+    if extent[1] > extent[0]:
+        laid = np.ascontiguousarray(laid[:, ::-1])
+    return corners, laid, straightened
+
+
+def _assignments(assignments: object, found: list[Island], rows: Mapping[str, TrimRow]) -> dict[int, str | None]:
+    if isinstance(assignments, str):
+        if assignments != "AUTO":
+            raise ValueError(f"assignments must be 'AUTO' or island index -> row name, not {assignments!r}")
+        return {island.index: None for island in found}
+    if not isinstance(assignments, Mapping):
+        raise TypeError("assignments must be 'AUTO' or island index -> row name")
+    chosen: dict[int, str | None] = {}
+    for key, name in assignments.items():
+        index = int(key) if isinstance(key, str) and key.isdigit() else key  # JSON object keys are strings
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(found):
+            raise ValueError(f"no island {key!r}; there are {len(found)}")
+        if name not in rows:
+            raise ValueError(f"island {index}: no row {name!r}{suggest(str(name), rows)}; rows: {', '.join(rows)}")
+        chosen[index] = str(name)  # a key of rows
+    return chosen
+
+
+def trim_align(obj: bpy.types.Object, trim: TrimSheet | Mapping[str, Any], *,
+               assignments: Mapping[int | str, str] | str = "AUTO", px_per_m: float,
+               uv_map: str | None = None) -> dict[str, Any]:
+    """
+    Lay strips (islands) onto the rows of a trim sheet. Each island is straightened if it is a quad
+    grid (else taken as its UVs lie, turned to their smallest rectangle), its length along u and its
+    width across the row: v spans the row exactly; u runs from 0 at ``px_per_m`` texture pixels per
+    world metre on tileable rows (so it may pass 1), or spans 0..1 once on other rows. Faces keep
+    their winding, so no island is mirrored (which would break tangent-space normal maps).
+
+    :param trim: The sheet (or a dict of its fields, rows as dicts).
+    :param assignments: ``AUTO``: every island to the row whose world height at ``px_per_m`` is
+        closest to the island's world width (the first such row on a tie). Or island index (an int,
+        or its digits as JSON keys are) to row name; other islands are left as they are.
+    :return: ``{"aligned": [{"island", "row", "straightened", "width_m", "length_m"}],
+        "skipped": [(index, reason)]}``.
+    :raises TypeError: For assignments, sheet rows or ``tileable_u`` of the wrong type.
+    :raises ValueError: For a bad sheet, density, island index or row name.
+    """
+    sheet = trim if isinstance(trim, TrimSheet) else TrimSheet(**trim)
+    density = _number(px_per_m, "px_per_m")
+    if density <= 0.0:
+        raise ValueError(f"px_per_m must be positive, not {density}")
+    data = _load(obj, uv_map)
+    found = _islands(data)
+    rows = {row.name: row for row in sheet.rows}
+    chosen = _assignments(assignments, found, rows)
+    adjacency = _matched_edges(data)
+    aligned: list[dict[str, Any]] = []
+    skipped: list[tuple[int, str]] = []
+    for index, name in chosen.items():
+        layout = _strip_layout(data, found[index], adjacency)
+        if isinstance(layout, str):
+            skipped.append((index, layout))
+            continue
+        corners, laid, straightened = layout
+        x, y = laid[:, 0] - laid[:, 0].min(), laid[:, 1] - laid[:, 1].min()
+        length, width = float(x.max()), float(y.max())
+        if width <= 0.0:
+            skipped.append((index, "no width"))
+            continue
+        row = rows[name] if name is not None else min(
+            sheet.rows, key=lambda r: abs(sheet.row_height_m(r, density) - width))
+        u = x * (density / sheet.size_px) if row.tileable_u else x / length
+        uvs = np.stack((u, row.v0 + y / width * (row.v1 - row.v0)), axis=1)
+        if _signed_area(data, corners, uvs) < 0.0:  # mirrored: flip across the row
+            uvs[:, 1] = row.v0 + row.v1 - uvs[:, 1]
+        data.uvs[corners] = uvs
+        aligned.append({"island": index, "row": row.name, "straightened": straightened, "width_m": width,
+                        "length_m": length})
+    data.write()
+    return {"aligned": aligned, "skipped": skipped}
 
 
 # ---------------------------------------------------------------------------------------------
