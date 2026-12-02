@@ -20,8 +20,8 @@ import addon_utils
 import bmesh
 import bpy
 import numpy as np
-from agent import usd
-from pxr import Sdf, Usd, UsdGeom, UsdShade
+from agent import scene_scale, usd
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade, UsdSkel
 
 
 def link(obj: bpy.types.Object) -> bpy.types.Object:
@@ -232,6 +232,91 @@ class UsdTest(unittest.TestCase):
             _ = usd.export_asset("My Crate", str(out), departments={"model": [body]})
         with self.assertRaisesRegex(ValueError, "model department"):
             _ = usd.export_asset("Crate", str(out), departments={"look": [body]})
+
+    def test_geometry_is_written_at_rest(self) -> None:
+        """Exported mid-pose (frame 5, the bone bent), the model layer still holds the mesh as the
+        skin binds it: the anim layer's pose then deforms it once, not twice."""
+        body = box("Body")
+        rig = rig_for(body)
+        scene = bpy.context.scene
+        scene.frame_set(5)
+        mesh = body.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        rest = np.array([v.co.to_tuple() for v in mesh.vertices])
+        evaluated = body.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        posed_mesh = evaluated.to_mesh()
+        assert posed_mesh is not None
+        posed = np.array([v.co.to_tuple() for v in posed_mesh.vertices])
+        evaluated.to_mesh_clear()
+        self.assertGreater(float(np.abs(posed - rest).max()), 0.1)  # the skin really bends it here
+        out = self.folder / "posed"
+        _ = usd.export_asset("Crate", str(out), departments={"model": [body], "rig": [body, rig],
+                                                             "anim": [body, rig]})
+        model = Usd.Stage.Open(str(out / "Crate_model.usda"))
+        points = np.array(UsdGeom.Mesh(mesh_under(by_object(model, "Body"))).GetPointsAttr().Get())
+        np.testing.assert_allclose(points, rest, atol=1e-5)
+        rig_data = rig.data
+        assert isinstance(rig_data, bpy.types.Armature)
+        self.assertEqual(rig_data.pose_position, 'POSE')
+        self.assertEqual(scene.frame_current, 5)
+
+        # Frozen, the mesh holds the pose itself: refused rather than skinned twice.
+        token = scene_scale.freeze_rigs([rig])
+        self.assertTrue(rig.hide_viewport)
+        with self.assertRaisesRegex(ValueError, "thaw_rigs first"):
+            _ = usd.export_asset("Crate", str(self.folder / "frozen"), departments={"model": [body], "rig": [body, rig]})
+        self.assertEqual(scene_scale.thaw_rigs(token), 2)  # the mesh and its rig
+        # Disabled in the viewport, the rig is still selected and written, then disabled again.
+        rig.hide_viewport = True
+        _ = usd.export_asset("Crate", str(self.folder / "hidden"), departments={"model": [body], "rig": [body, rig]})
+        self.assertTrue(rig.hide_viewport)
+        self.assertTrue((self.folder / "hidden" / "Crate_rig.usda").exists())
+
+    def test_skinned_outfit_variant_follows_the_skeleton(self) -> None:
+        """An outfit in a variant, skinned to the rig: its layer carries the skinning, so USD's own
+        skinning deforms it with the anim layer's pose, as Blender does."""
+        body = box("Body")
+        rig = rig_for(body)
+        outfits: list[bpy.types.Object] = []
+        for name, size in (("Coat", 1.2), ("Cape", 1.3)):
+            outfit = box(name, size=(size, size, size))
+            mesh = outfit.data
+            assert isinstance(mesh, bpy.types.Mesh)
+            outfit.vertex_groups.new(name="spine").add(list(range(len(mesh.vertices))), 1.0, 'REPLACE')
+            modifier = outfit.modifiers.new("Armature", 'ARMATURE')
+            assert isinstance(modifier, bpy.types.ArmatureModifier)
+            modifier.object = rig
+            outfits.append(outfit)
+        departments: dict[str, list[bpy.types.Object]] = {"model": [body], "rig": [body, rig], "anim": [body, rig]}
+        variants = {"outfit": {"Coat": [outfits[0]], "Cape": [outfits[1]]}}
+        out = self.folder / "outfit"
+        with self.assertRaisesRegex(ValueError, "parent 'Coat' to 'Rig'"):
+            _ = usd.export_asset("Crate", str(out), departments=departments, variants=variants)
+        for outfit in outfits:
+            outfit.parent = rig  # the rig is at the origin: nothing moves
+        with self.assertRaisesRegex(ValueError, "rig department does not hold"):
+            _ = usd.export_asset("Crate", str(out), departments={"model": [body]}, variants=variants)
+        asset = usd.export_asset("Crate", str(out), departments=departments, variants=variants)
+
+        scene = bpy.context.scene
+        scene.frame_set(5)
+        evaluated = outfits[0].evaluated_get(bpy.context.evaluated_depsgraph_get())
+        posed_mesh = evaluated.to_mesh()
+        assert posed_mesh is not None
+        expected = np.array([(evaluated.matrix_world @ v.co).to_tuple() for v in posed_mesh.vertices])
+        evaluated.to_mesh_clear()
+        stage = Usd.Stage.Open(str(asset))
+        stage.SetEditTarget(stage.GetSessionLayer())  # the bake stays in memory
+        self.assertTrue(UsdSkel.BakeSkinning(stage.Traverse(), Gf.Interval(5, 5)))
+        coat = mesh_under(by_object(stage, "Coat"))
+        points = np.array(UsdGeom.Mesh(coat).GetPointsAttr().Get(Usd.TimeCode(5)))
+        to_world = np.array(UsdGeom.XformCache(Usd.TimeCode(5)).GetLocalToWorldTransform(coat))
+        skinned = (np.c_[points, np.ones(len(points))] @ to_world)[:, :3]
+        coat_mesh = outfits[0].data
+        assert isinstance(coat_mesh, bpy.types.Mesh)
+        rest = np.array([v.co.to_tuple() for v in coat_mesh.vertices])
+        self.assertGreater(float(np.abs(expected - rest).max()), 0.1)  # really bent at frame 5
+        np.testing.assert_allclose(skinned, expected, atol=1e-4)
 
     def test_variants_switch_geometry(self) -> None:
         asset = self.variant_asset()

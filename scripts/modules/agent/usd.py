@@ -50,11 +50,15 @@ _EXPORT: dict[str, dict[str, bool]] = {
     "look": {"export_materials": True, "export_armatures": False, "export_animation": False, "export_shapekeys": False},
     "rig": {"export_materials": False, "export_armatures": True, "export_animation": False, "export_shapekeys": True},
     "anim": {"export_materials": False, "export_armatures": True, "export_animation": True, "export_shapekeys": True},
+    # A skinned variant: its objects with their materials and skinning, beside their armatures.
+    "variant": {"export_materials": True, "export_armatures": True, "export_animation": False, "export_shapekeys": True},
 }
 _SCHEMAS = {"MaterialBindingAPI": "look", "SkelBindingAPI": "rig"}
 _PRIM_TYPES = {"Material": "look", "Shader": "look", "NodeGraph": "look", "Skeleton": "rig", "SkelRoot": "rig",
                "SkelAnimation": "anim"}
 _MAX_PRIMS = 5000
+#: The mark ``agent.scene_scale.freeze_rigs`` leaves on frozen meshes and armatures.
+_FROZEN = "agent_frozen"
 
 _log = logging.getLogger(__name__)
 
@@ -102,7 +106,7 @@ def _selected(objects: Sequence[bpy.types.Object]) -> Generator[None]:
     view_layer = bpy.context.view_layer
     before = [o for o in _layer_objects(view_layer) if o.select_get()]
     active = view_layer.objects.active
-    shown: dict[bpy.types.Object, tuple[bool, bool]] = {}
+    shown: dict[bpy.types.Object, tuple[bool, bool, bool]] = {}
     try:
         for obj in before:
             obj.select_set(False)
@@ -110,9 +114,10 @@ def _selected(objects: Sequence[bpy.types.Object]) -> Generator[None]:
             if view_layer.objects.get(obj.name) is None:
                 raise ValueError(f"{obj.name!r} is not in the current view layer")
             # Hidden or unselectable objects would silently stay unselected and out of the file.
-            shown[obj] = (obj.hide_get(), obj.hide_select)
+            shown[obj] = (obj.hide_get(), obj.hide_select, obj.hide_viewport)
             obj.hide_set(False)
             obj.hide_select = False
+            obj.hide_viewport = False
             obj.select_set(True)
             if not obj.select_get():
                 raise ValueError(f"{obj.name!r} cannot be selected for the export (its collection is hidden or "
@@ -124,17 +129,40 @@ def _selected(objects: Sequence[bpy.types.Object]) -> Generator[None]:
                 obj.select_set(False)
         for obj in before:
             obj.select_set(True)
-        for obj, (hidden, unselectable) in shown.items():
+        for obj, (hidden, unselectable, disabled) in shown.items():
+            obj.hide_viewport = disabled
             obj.hide_set(hidden)
             obj.hide_select = unselectable
         view_layer.objects.active = active
 
 
+@contextmanager
+def _at_rest(enabled: bool) -> Generator[None]:
+    """
+    Every armature in its rest position while ``enabled``, then posed again. Geometry is written
+    as the skeleton binds it: a mesh exported in a pose of the moment (a walk's first frame) would
+    be deformed a second time by the skin, and the anim layer's poses would mangle it.
+    """
+    posed = [a for a in bpy.data.armatures if a.library is None and a.pose_position == 'POSE'] if enabled else []
+    try:
+        for data in posed:
+            data.pose_position = 'REST'
+        if posed:
+            bpy.context.view_layer.update()
+        yield
+    finally:
+        for data in posed:
+            data.pose_position = 'POSE'
+        if posed:
+            bpy.context.view_layer.update()
+
+
 def _export(objects: Sequence[bpy.types.Object], path: Path, root: str, department: str, *,
             materials: bool | None = None) -> None:
-    """Blender's USD export of ``objects`` under prim ``root`` with ``department``'s settings."""
+    """Blender's USD export of ``objects`` under prim ``root`` with ``department``'s settings
+    (armatures at rest for every department but anim)."""
     options = _EXPORT[department]
-    with _selected(objects):
+    with _at_rest(department != "anim"), _selected(objects):
         result: object = bpy.ops.wm.usd_export(
             filepath=str(path), selected_objects_only=True, root_prim_path=root, export_custom_properties=True,
             author_blender_name=True, relative_paths=True,
@@ -159,6 +187,21 @@ def _open(path: str | Path) -> Usd.Stage:
         raise ValueError(f"USD cannot open {str(file)!r}")
     stage.Reload()
     return stage
+
+
+def _deforming_armatures(obj: bpy.types.Object) -> list[bpy.types.Object]:
+    """The armatures ``obj``'s Armature modifiers deform it with."""
+    return [m.object for m in obj.modifiers if isinstance(m, bpy.types.ArmatureModifier) and m.object is not None]
+
+
+def _under(obj: bpy.types.Object, ancestor: bpy.types.Object) -> bool:
+    """Whether ``ancestor`` is ``obj``'s parent, or its parent's, and so on."""
+    parent = obj.parent
+    while parent is not None:
+        if parent == ancestor:
+            return True
+        parent = parent.parent
+    return False
 
 
 def _composed(layers: Sequence[Path]) -> Usd.Stage:
@@ -366,11 +409,15 @@ def export_asset(
       strongest first (anim, rig, look, model), and a variant set per ``variants`` entry whose
       variants each reference their own layer;
     - ``<name>_model.usda``: Blender's USD export of the model department's objects (geometry,
-      transforms; no materials, skeletons or animation);
+      transforms; no materials, skeletons or animation), with armatures in their rest position,
+      as skinning binds the geometry (so are the look and rig layers and the variants);
     - ``<name>_look.usda``, ``_rig.usda``, ``_anim.usda``: each department's export reduced to its
       own opinions over the layers below it (look: materials and their bindings; rig: skeletons,
       skinning; anim: animated values and skeletal animation, over the scene's frame range);
-    - ``<name>_<set>_<variant>.usda``: each variant's objects with their materials.
+    - ``<name>_<set>_<variant>.usda``: each variant's objects with their materials, and with
+      their skinning when an armature of the rig department deforms them (an outfit): such an
+      object must be parented under its armature, as ``agent.skin.bind`` and
+      ``agent.garment.bind_to_avatar`` leave it, so USD finds the skeleton's SkelRoot above it.
 
     Every layer puts its prims under ``/<name>``. Objects hidden from renders are left out (as
     Blender's USD exporter does). Files are written to a staging folder and moved into
@@ -429,6 +476,27 @@ def export_asset(
     unknown = set(default_variants or {}) - set(sets)
     if unknown:
         raise ValueError(f"default_variants names unknown variant sets: {', '.join(sorted(unknown))}")
+    everything = [*(o for objs in chosen.values() for o in objs),
+                  *(o for picks in sets.values() for objs in picks.values() for o in objs)]
+    rigged = set(chosen.get("rig", ()))
+    skinned: dict[tuple[str, str], list[bpy.types.Object]] = {}
+    for set_name, picks in sets.items():
+        for variant, objs in picks.items():
+            for obj in objs:
+                for armature in _deforming_armatures(obj):
+                    if armature not in rigged:
+                        raise ValueError(f"variant {set_name}={variant}: {obj.name!r} is deformed by {armature.name!r}, "
+                                         "which the rig department does not hold")
+                    if not _under(obj, armature):
+                        raise ValueError(f"variant {set_name}={variant}: parent {obj.name!r} to {armature.name!r} "
+                                         "(as agent.skin.bind does), so USD finds the skeleton above it")
+                    rigs = skinned.setdefault((set_name, variant), [])
+                    if armature not in rigs:
+                        rigs.append(armature)
+    frozen = sorted({o.name for o in everything if _FROZEN in o})
+    if frozen:
+        raise ValueError(f"frozen by agent.scene_scale.freeze_rigs: {', '.join(frozen)}; a frozen mesh holds a "
+                         "pose the skin would deform again: thaw_rigs first")
 
     folder = Path(bpy.path.abspath(out_dir))
     staging = _staged(folder)
@@ -455,9 +523,24 @@ def export_asset(
                     raise RuntimeError(f"could not write {layer_path.name!r}")
                 raw.unlink()
             written.append(layer_path)
+        below = _composed(written[::-1]) if skinned else None
         for set_name, picks in sets.items():
             for variant, objs in picks.items():
-                _export(objs, staging / f"{name}_{set_name}_{variant}.usda", root, "look")
+                layer_path = staging / f"{name}_{set_name}_{variant}.usda"
+                rigs = skinned.get((set_name, variant))
+                if not rigs or below is None:
+                    _export(objs, layer_path, root, "look")
+                    continue
+                # Exported with the armatures (so the skinning is written), then reduced to what
+                # the variant adds: the skeleton itself is the rig layer's.
+                raw = staging / f".{name}_{set_name}_{variant}_full.usdc"
+                _export([*objs, *rigs], raw, root, "variant")
+                out = Sdf.Layer.CreateAnonymous(".usda")
+                out.defaultPrim = name
+                _ = _diff(below, Sdf.Layer.FindOrOpen(str(raw)), out, lambda d: d != "anim")
+                if not out.Export(str(layer_path)):
+                    raise RuntimeError(f"could not write {layer_path.name!r}")
+                raw.unlink()
         model = Sdf.Layer.FindOrOpen(str(written[0]))
         layer = Sdf.Layer.CreateNew(str(staging / f"{name}.usda"))
         layer.subLayerPaths = [f"./{p.name}" for p in written[::-1]]
