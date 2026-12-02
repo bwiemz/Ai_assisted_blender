@@ -19,6 +19,7 @@ set(SRC
   agent_py_module.cc
   agent_py_util.cc
   agent_raster_view.cc
+  agent_sculpt.cc
 
   agent_py_module.hh
   agent_py_util.hh

@@ -27,6 +27,7 @@ static Span<const PyMethodDef *> feature_tables()
       mesh_health_methods,
       checkpoint_methods,
       raster_view_methods,
+      sculpt_methods,
   };
   return Span<const PyMethodDef *>(tables, ARRAY_SIZE(tables));
 }

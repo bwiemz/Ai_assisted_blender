@@ -43,6 +43,23 @@ def raster_view(
     depth_buffer: Any = None,
     id_seed: int = 0,
 ) -> bytes | None: ...
+def sculpt_stroke(
+    mesh: Mesh,
+    brush: str,
+    points: Any,
+    radius: float,
+    strength: float,
+    *,
+    pressure: Any = None,
+    falloff: str = "SMOOTH",
+    spacing: float = 0.2,
+    symmetry: str = "",
+    normal_radius: float = 0.5,
+    front_faces_only: bool = False,
+    use_mask: bool = True,
+    layer_key: str | None = None,
+    invert: bool = False,
+) -> dict[str, Any]: ...
 def checkpoint_push(name: str, context: Context, /) -> int: ...
 def checkpoint_restore(name: str, context: Context, /) -> None: ...
 def checkpoint_drop(name: str, /) -> None: ...
