@@ -212,6 +212,36 @@ def tex_distance(
     threshold: float = 0.5,
     max_distance: float = 0.0,
 ) -> bytes: ...
+def terrain_hydraulic(
+    heights: Any,
+    width: int,
+    height: int,
+    *,
+    cell_size: float = 1.0,
+    droplets: int = 0,
+    max_steps: int = 64,
+    inertia: float = 0.3,
+    capacity: float = 4.0,
+    min_slope: float = 0.01,
+    erode: float = 0.3,
+    deposit: float = 0.3,
+    evaporate: float = 0.02,
+    gravity: float = 4.0,
+    friction: float = 0.1,
+    radius: int = 3,
+    seed: int = 0,
+) -> dict[str, Any]: ...
+def terrain_thermal(
+    heights: Any,
+    width: int,
+    height: int,
+    *,
+    cell_size: float = 1.0,
+    talus_angle: float = 35.0,
+    iterations: int = 50,
+    strength: float = 0.5,
+) -> dict[str, Any]: ...
+def terrain_flow(heights: Any, width: int, height: int, *, cell_size: float = 1.0) -> bytes: ...
 def surface_distances(
     points: Any,
     surface: Mesh | Sequence[Mesh],

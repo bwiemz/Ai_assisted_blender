@@ -35,6 +35,7 @@ static Span<const PyMethodDef *> feature_tables()
       mesh_maps_methods,
       xpbd_methods,
       tex2d_methods,
+      terrain_methods,
   };
   return Span<const PyMethodDef *>(tables, ARRAY_SIZE(tables));
 }

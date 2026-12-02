@@ -26,6 +26,7 @@ set(SRC
   agent_uv_raster.cc
   agent_voxel_bind.cc
   agent_tex2d.cc
+  agent_terrain.cc
   agent_xpbd.cc
 
   agent_distance.hh
