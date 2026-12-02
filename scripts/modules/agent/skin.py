@@ -13,22 +13,24 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Euler, Matrix
+from mathutils import Euler, Matrix, Vector
 
 from ._posing import evaluated_positions, posing
 
 __all__ = (
+    "MOTIONS",
     "ROM_HUMANOID",
     "attach",
     "bind",
     "check_deformation",
     "check_weights",
+    "resolve_pose",
 )
 
 Array = npt.NDArray[np.float64]
@@ -320,42 +322,182 @@ def check_weights(mesh_obj: bpy.types.Object, armature_obj: bpy.types.Object, *,
 # ---------------------------------------------------------------------------------------------
 # Range of motion
 
-def _sides(pose: Mapping[str, tuple[float, float, float]],
-           mirror: tuple[float, float, float] = (1.0, 1.0, -1.0)) -> dict[str, tuple[float, float, float]]:
-    """``_l`` rotations, plus their ``_r`` mirror (``mirror`` scales each Euler angle)."""
-    result = dict(pose)
-    for name, (x, y, z) in pose.items():
+#: Anatomical motions a pose can give a bone instead of local Euler angles. Each is a rotation
+#: about an axis found on the rig's rest skeleton (``resolve_pose``), so a pose means the same on
+#: any rig whatever its bones' local axes (an FBX import's bones seldom point along the limb):
+#:
+#: - ``flex``: the bone turns toward the character's front (an arm forward, a hip forward, the
+#:   spine bending forward; negative: back, as a knee bends). A bone pointing forward, such as a
+#:   foot, turns toward up (toes up).
+#: - ``abduct``: away from the midline (an arm or leg out to its side; negative: in).
+#: - ``twist``: about the bone itself (positive turns the front to the character's left, for a
+#:   bone pointing up).
+#: - ``tilt``: toward the character's left.
+#: - ``curl``: toward the palm (fingers, a wrist), on rigs with ``index_01`` and ``pinky_01``
+#:   bones; else as ``flex``.
+#:
+#: The character's front is from its ``foot`` toward its ``ball`` bones (else -Y), up is +Z, and
+#: a bone points from its head toward its children's heads (a bone without children points as
+#: its parent does). Side suffixes ``_l`` and ``_r`` give the side.
+MOTIONS: tuple[str, ...] = ("flex", "abduct", "twist", "tilt", "curl")
+
+#: A bone's rotation in a pose: local Euler XYZ angles in degrees, or ``(motion, degrees)``.
+BoneRotation = tuple[float, float, float] | tuple[str, float]
+
+
+def _both(pose: Mapping[str, tuple[str, float]]) -> dict[str, BoneRotation]:
+    """The ``_l`` bones' motions, and the same for their ``_r`` twins (the motions are named the
+    same way on either side)."""
+    result: dict[str, BoneRotation] = dict(pose)
+    for name, motion in pose.items():
         if name.endswith("_l"):
-            result[name[:-2] + "_r"] = (x * mirror[0], y * mirror[1], z * mirror[2])
+            result[name[:-2] + "_r"] = motion
     return result
 
 
-def _fingers(curl: float) -> dict[str, tuple[float, float, float]]:
-    pose = {f"{f}_{k:02d}_l": (-curl, 0.0, 0.0) for f in ("index", "middle", "ring", "pinky") for k in (1, 2, 3)}
-    pose.update({"thumb_02_l": (-0.5 * curl, 0.0, 0.0), "thumb_03_l": (-0.5 * curl, 0.0, 0.0)})
-    return _sides(pose)
+def _fingers(curl: float) -> dict[str, BoneRotation]:
+    pose = {f"{f}_{k:02d}_l": ("curl", curl) for f in ("index", "middle", "ring", "pinky") for k in (1, 2, 3)}
+    pose.update({"thumb_02_l": ("curl", 0.5 * curl), "thumb_03_l": ("curl", 0.5 * curl)})
+    return _both(pose)
 
 
-#: Range-of-motion test poses for ``build_rig``'s UE skeleton: pose -> bone -> local Euler XYZ
-#: rotation in degrees. ``build_rig``'s conventions: X is each bone's main hinge (positive X
-#: swings the arm back, the thigh and spine forward, the shin forward, the hand and fingers to
-#: the back of the hand); on the arms Z swings the left arm down (the right arm up).
-ROM_HUMANOID: dict[str, dict[str, tuple[float, float, float]]] = {
-    "arms_up": _sides({"upperarm_l": (0.0, 0.0, -90.0)}),
-    "arms_forward": _sides({"upperarm_l": (-90.0, 0.0, 0.0)}),
-    "arms_down": _sides({"upperarm_l": (0.0, 0.0, 40.0)}),
-    "elbow_bend_140": _sides({"lowerarm_l": (-140.0, 0.0, 0.0)}),
-    "wrist_bend_70": _sides({"hand_l": (-70.0, 0.0, 0.0)}),
-    "knee_bend_140": _sides({"calf_l": (-140.0, 0.0, 0.0)}),
-    "hip_flex_90": _sides({"thigh_l": (90.0, 0.0, 0.0)}),
-    "hip_abduct_45": _sides({"thigh_l": (0.0, 0.0, 45.0)}),
-    "spine_twist_45": {f"spine_{i:02d}": (0.0, 9.0, 0.0) for i in range(1, 6)},
-    "spine_bend_30": {f"spine_{i:02d}": (6.0, 0.0, 0.0) for i in range(1, 6)},
-    "neck_turn_70": {"neck_01": (0.0, 20.0, 0.0), "neck_02": (0.0, 20.0, 0.0), "head": (0.0, 30.0, 0.0)},
-    "neck_tilt_30": {"neck_01": (0.0, 0.0, 10.0), "neck_02": (0.0, 0.0, 10.0), "head": (0.0, 0.0, 10.0)},
+#: Range-of-motion test poses for a UE-named humanoid: pose -> bone -> rotation from the rest
+#: pose, as anatomical motions (``MOTIONS``).
+ROM_HUMANOID: dict[str, dict[str, BoneRotation]] = {
+    "arms_up": _both({"upperarm_l": ("abduct", 90.0)}),
+    "arms_forward": _both({"upperarm_l": ("flex", 90.0)}),
+    "arms_down": _both({"upperarm_l": ("abduct", -40.0)}),
+    "elbow_bend_140": _both({"lowerarm_l": ("flex", 140.0)}),
+    "wrist_bend_70": _both({"hand_l": ("curl", 70.0)}),
+    "knee_bend_140": _both({"calf_l": ("flex", -140.0)}),
+    "hip_flex_90": _both({"thigh_l": ("flex", 90.0)}),
+    "hip_abduct_45": _both({"thigh_l": ("abduct", 45.0)}),
+    "spine_twist_45": {f"spine_{i:02d}": ("twist", 9.0) for i in range(1, 6)},
+    "spine_bend_30": {f"spine_{i:02d}": ("flex", 6.0) for i in range(1, 6)},
+    "neck_turn_70": {"neck_01": ("twist", 20.0), "neck_02": ("twist", 20.0), "head": ("twist", 30.0)},
+    "neck_tilt_30": {"neck_01": ("tilt", 10.0), "neck_02": ("tilt", 10.0), "head": ("tilt", 10.0)},
     "finger_curl_90": _fingers(90.0),
-    "squat": _sides({"thigh_l": (100.0, 0.0, 0.0), "calf_l": (-120.0, 0.0, 0.0), "foot_l": (20.0, 0.0, 0.0)}),
+    "squat": _both({"thigh_l": ("flex", 100.0), "calf_l": ("flex", -120.0), "foot_l": ("flex", 20.0)}),
 }
+
+_DEGENERATE = 0.3  # an axis from a cross product of unit vectors shorter than this is ill-defined
+
+
+def _cross(a: Vector, b: Vector) -> Vector:
+    """3D cross product (typed: ``Vector.cross`` is typed for the 2D case too)."""
+    result = a.cross(b)
+    assert isinstance(result, Vector)
+    return result
+
+
+class _Skeleton:
+    """A rig's rest skeleton read for anatomical motions, in armature space."""
+
+    def __init__(self, data: bpy.types.Armature) -> None:
+        self.bones: bpy.types.ArmatureBones = data.bones
+        self.up: Vector = Vector((0.0, 0.0, 1.0))
+        forward = Vector()
+        for side in ("_l", "_r"):
+            foot, ball = data.bones.get("foot" + side), data.bones.get("ball" + side)
+            if foot is not None and ball is not None:
+                forward += ball.head_local - foot.head_local
+        forward.z = 0.0
+        self.forward: Vector = forward.normalized() if forward.length > 1e-9 else Vector((0.0, -1.0, 0.0))
+        self.left: Vector = _cross(self.up, self.forward)
+
+    def direction(self, bone: bpy.types.Bone) -> Vector:
+        heads = [c.head_local for c in bone.children if (c.head_local - bone.head_local).length > 1e-9]
+        if heads:
+            towards = sum(heads, Vector()) / len(heads) - bone.head_local
+            if towards.length > 1e-9:
+                return towards.normalized()
+        if bone.parent is not None:
+            return self.direction(bone.parent)
+        return (bone.tail_local - bone.head_local).normalized()
+
+    def flex_axis(self, bone: bpy.types.Bone) -> Vector:
+        d = self.direction(bone)
+        axis = _cross(d, self.forward)
+        if axis.length < _DEGENERATE:  # pointing forward, as a foot does: toward up (toes up)
+            axis = _cross(d, self.up)
+        return axis.normalized()
+
+    def palm(self, side: str) -> Vector | None:
+        """The palm's normal: (index - pinky) x the hand's direction points to the back of a left
+        hand and the palm of a right one."""
+        hand, index, pinky = (self.bones.get(n + side) for n in ("hand", "index_01", "pinky_01"))
+        if hand is None or index is None or pinky is None:
+            return None
+        normal = _cross(index.head_local - pinky.head_local, self.direction(hand))
+        if normal.length < 1e-9:
+            return None
+        return -normal.normalized() if side == "_l" else normal.normalized()
+
+    def axis(self, bone: bpy.types.Bone, motion: str) -> Vector:
+        """The armature-space axis about which a positive angle gives ``motion``."""
+        d = self.direction(bone)
+        side = bone.name[-2:] if bone.name.endswith(("_l", "_r")) else ""
+        if motion == "twist":
+            return d
+        if motion == "abduct":
+            outward = -self.left if side == "_r" else self.left
+            axis = _cross(d, outward)
+            return axis.normalized() if axis.length >= _DEGENERATE else _cross(d, self.up).normalized()
+        if motion == "tilt":
+            axis = _cross(d, self.left)
+            return axis.normalized() if axis.length >= _DEGENERATE else self.forward.copy()
+        if motion == "curl":
+            palm = self.palm(side) if side else None
+            axis = _cross(d, palm) if palm is not None else Vector()
+            if axis.length >= _DEGENERATE:
+                return axis.normalized()
+        return self.flex_axis(bone)
+
+
+def _bone_rotation(pose_name: str, bone: str, value: object) -> BoneRotation:
+    """``value`` checked: three Euler angles, or a motion and its angle."""
+    if isinstance(value, (list, tuple)):
+        items = cast("Sequence[object]", value)
+        if (len(items) == 2 and isinstance(items[0], str) and isinstance(items[1], (int, float))
+                and not isinstance(items[1], bool) and math.isfinite(items[1])):
+            if items[0] not in MOTIONS:
+                raise ValueError(f"pose {pose_name!r}, bone {bone!r}: unknown motion {items[0]!r}; "
+                                 f"motions: {', '.join(MOTIONS)}")
+            return (items[0], float(items[1]))
+        if len(items) == 3 and all(isinstance(a, (int, float)) and not isinstance(a, bool) and math.isfinite(a)
+                                   for a in items):
+            x, y, z = (float(cast("float", a)) for a in items)
+            return (x, y, z)
+    raise ValueError(f"pose {pose_name!r}, bone {bone!r}: expected Euler angles (x, y, z) in degrees or "
+                     f"(motion, degrees), not {value!r}")
+
+
+def resolve_pose(armature_obj: bpy.types.Object, pose: Mapping[str, BoneRotation]) -> dict[str, tuple[float, float, float]]:
+    """
+    A pose's bone rotations as local Euler XYZ angles in degrees (the rotation from the rest pose
+    in each bone's own axes, as ``check_deformation`` sets them): Euler angles are kept, and
+    anatomical motions (``MOTIONS``) are resolved on the rig's rest skeleton.
+
+    :raises TypeError: For a non-armature.
+    :raises ValueError: For unknown bones or bad rotations.
+    """
+    data = _armature(armature_obj)
+    skeleton = _Skeleton(data)
+    resolved: dict[str, tuple[float, float, float]] = {}
+    for name, value in pose.items():
+        bone = data.bones.get(name)
+        if bone is None:
+            raise ValueError(f"{armature_obj.name!r} has no bone {name!r}")
+        rotation = _bone_rotation("", name, value)
+        if len(rotation) == 3:
+            resolved[name] = rotation
+            continue
+        motion, degrees = rotation
+        turn = Matrix.Rotation(math.radians(degrees), 3, skeleton.axis(bone, motion).to_tuple())
+        frame = bone.matrix_local.to_3x3().normalized()
+        euler = (frame.transposed() @ turn @ frame).to_euler('XYZ')
+        resolved[name] = (math.degrees(euler.x), math.degrees(euler.y), math.degrees(euler.z))
+    return resolved
 
 
 def _rotations(pose: Mapping[str, tuple[float, float, float]]) -> dict[str, Matrix]:
@@ -376,7 +518,7 @@ def _self_intersections(mesh: bpy.types.Mesh, co: Array) -> int:
 def check_deformation(
     mesh_obj: bpy.types.Object,
     armature_obj: bpy.types.Object,
-    poses: Mapping[str, Mapping[str, tuple[float, float, float]]] = ROM_HUMANOID,
+    poses: Mapping[str, Mapping[str, BoneRotation]] = ROM_HUMANOID,
     *,
     stretch_limit: float = 1.6,
     compress_limit: float = 0.5,
@@ -384,7 +526,8 @@ def check_deformation(
     """
     Pose the armature through ``poses`` and measure how the skinned mesh deforms.
 
-    Each pose sets the listed bones' local Euler rotations (degrees) from the rest pose, as
+    Each pose sets the listed bones' rotations from the rest pose (local Euler XYZ angles in
+    degrees, or anatomical motions resolved on the rig: see ``MOTIONS`` and ``resolve_pose``), as
     forward kinematics: IK constraints, constraints that make a bone follow a non-deform bone (a
     control) and the posed bones' own constraints are muted; others (such as twist bones
     following their limb) stay. Only the Armature modifier for this armature is evaluated. The
@@ -403,17 +546,20 @@ def check_deformation(
         intersecting face pairs the pose has than the rest pose; ``worst_verts`` lists the ten
         vertices with the largest error.
     :raises TypeError: If the objects are not a mesh and an armature.
-    :raises ValueError: For limits out of range, unknown bones in a pose, or a mesh the
-        armature does not deform.
+    :raises ValueError: For limits out of range, unknown bones or bad rotations in a pose, or a
+        mesh the armature does not deform.
     """
     mesh = _mesh(mesh_obj)
     data = _armature(armature_obj)
     if not (stretch_limit > 1.0 and 0.0 < compress_limit < 1.0):
         raise ValueError(f"need stretch_limit > 1 and 0 < compress_limit < 1, not {stretch_limit}, {compress_limit}")
+    resolved: dict[str, dict[str, tuple[float, float, float]]] = {}
     for pose_name, rotations in poses.items():
         unknown = [b for b in rotations if b not in data.bones]
         if unknown:
             raise ValueError(f"pose {pose_name!r}: {armature_obj.name!r} has no bones {', '.join(unknown)}")
+        checked = {bone: _bone_rotation(pose_name, bone, value) for bone, value in rotations.items()}
+        resolved[pose_name] = resolve_pose(armature_obj, checked)
     if not any(isinstance(m, bpy.types.ArmatureModifier) and m.object == armature_obj for m in mesh_obj.modifiers):
         raise ValueError(f"{mesh_obj.name!r} has no Armature modifier using {armature_obj.name!r}")
 
@@ -442,7 +588,7 @@ def check_deformation(
         rest_areas = face_areas(rest)
         rest_pairs = _self_intersections(mesh, rest)
         usable = rest_lengths > 1e-9
-        for pose_name, rotations in poses.items():
+        for pose_name, rotations in resolved.items():
             apply(_rotations(rotations))
             co = evaluated_positions(mesh_obj)
             ratio = np.ones(len(edges))

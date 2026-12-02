@@ -17,7 +17,7 @@ import bmesh
 import bpy
 import numpy as np
 from agent import _posing, rig, sculpt, skin
-from mathutils import Matrix, Vector
+from mathutils import Euler, Matrix, Vector
 from test_rig_builder import humanoid, truth
 
 Point = tuple[float, float, float]
@@ -552,6 +552,119 @@ class CheckWeightsTest(unittest.TestCase):
             skin.check_weights(self.arm, self.arm)
         with self.assertRaises(TypeError):
             skin.check_weights(self.body, self.body)
+
+
+# A small UE-named rig facing -Y, arms in an A pose: (name, parent, head, tail along the limb).
+MINI_RIG: list[tuple[str, str | None, Point, Point]] = [
+    ("pelvis", None, (0.0, 0.0, 1.0), (0.0, 0.0, 1.1)),
+    ("spine_01", "pelvis", (0.0, 0.0, 1.1), (0.0, 0.0, 1.3)),
+    ("thigh_l", "pelvis", (0.1, 0.0, 1.0), (0.1, 0.0, 0.55)),
+    ("calf_l", "thigh_l", (0.1, 0.0, 0.55), (0.1, 0.0, 0.1)),
+    ("foot_l", "calf_l", (0.1, 0.0, 0.1), (0.1, -0.12, 0.02)),
+    ("ball_l", "foot_l", (0.1, -0.12, 0.02), (0.1, -0.18, 0.02)),
+    ("upperarm_l", "spine_01", (0.2, 0.0, 1.3), (0.4, 0.0, 1.0)),
+    ("lowerarm_l", "upperarm_l", (0.4, 0.0, 1.0), (0.55, 0.0, 0.78)),
+    ("hand_l", "lowerarm_l", (0.55, 0.0, 0.78), (0.6, 0.0, 0.7)),
+    ("index_01_l", "hand_l", (0.6, -0.03, 0.7), (0.63, -0.03, 0.64)),
+    ("index_02_l", "index_01_l", (0.63, -0.03, 0.64), (0.65, -0.03, 0.6)),
+    ("pinky_01_l", "hand_l", (0.6, 0.03, 0.7), (0.63, 0.03, 0.64)),
+    ("upperarm_r", "spine_01", (-0.2, 0.0, 1.3), (-0.4, 0.0, 1.0)),
+    ("lowerarm_r", "upperarm_r", (-0.4, 0.0, 1.0), (-0.55, 0.0, 0.78)),
+    ("neck_01", "spine_01", (0.0, 0.0, 1.35), (0.0, 0.0, 1.45)),
+    ("head", "neck_01", (0.0, 0.0, 1.45), (0.0, 0.0, 1.6)),
+]
+
+# Arms straight out and flat feet splayed outwards (the front is still -Y, between them).
+T_POSE: list[tuple[str, str | None, Point, Point]] = [
+    ("pelvis", None, (0.0, 0.0, 1.0), (0.0, 0.0, 1.1)),
+    ("upperarm_l", "pelvis", (0.2, 0.0, 1.4), (0.5, 0.0, 1.4)),
+    ("lowerarm_l", "upperarm_l", (0.5, 0.0, 1.4), (0.75, 0.0, 1.4)),
+    ("upperarm_r", "pelvis", (-0.2, 0.0, 1.4), (-0.5, 0.0, 1.4)),
+    ("lowerarm_r", "upperarm_r", (-0.5, 0.0, 1.4), (-0.75, 0.0, 1.4)),
+    ("foot_l", "pelvis", (0.1, 0.0, 0.08), (0.14, -0.15, 0.08)),
+    ("ball_l", "foot_l", (0.14, -0.15, 0.08), (0.16, -0.21, 0.08)),
+    ("foot_r", "pelvis", (-0.1, 0.0, 0.08), (-0.14, -0.15, 0.08)),
+    ("ball_r", "foot_r", (-0.14, -0.15, 0.08), (-0.16, -0.21, 0.08)),
+]
+
+
+class MotionTest(unittest.TestCase):
+    """Anatomical motions move a limb the same way whatever its bones' local axes."""
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.along: bpy.types.Object = armature("Along", MINI_RIG)
+        # As an FBX import often has them: every bone pointing +Y, whatever the limb does.
+        self.imported: bpy.types.Object = armature("Imported", [(n, p, h, (h[0], h[1] + 0.1, h[2])) for n, p, h, _t in MINI_RIG])
+
+    def posed(self, arm: bpy.types.Object, pose: dict[str, skin.BoneRotation], probe: str) -> tuple[Vector, list[Matrix]]:
+        """How far ``probe``'s head moves (armature space) under ``pose``, and each posed bone's
+        rotation from rest in armature space (the same on any rig, whatever its bones' axes)."""
+        bones = pose_bones(arm)
+        layer = bpy.context.view_layer
+        assert layer is not None
+        rest = bones[probe].matrix.translation.copy()
+        for name, xyz in skin.resolve_pose(arm, pose).items():
+            bones[name].matrix_basis = Euler([math.radians(a) for a in xyz], 'XYZ').to_matrix().to_4x4()
+        layer.update()
+        moved = bones[probe].matrix.translation - rest
+        turns = [(bones[n].matrix @ bones[n].bone.matrix_local.inverted()).to_3x3() for n in sorted(pose)]
+        for name in pose:
+            bones[name].matrix_basis = Matrix.Identity(4)
+        layer.update()
+        return moved, turns
+
+    def moved(self, arm: bpy.types.Object, pose: dict[str, skin.BoneRotation], probe: str) -> Vector:
+        return self.posed(arm, pose, probe)[0]
+
+    def test_rom_moves_limbs_where_their_names_say(self) -> None:
+        palm = Vector((-0.85, 0.0, -0.53)).normalized()  # the left palm faces in and down
+        expected: dict[str, tuple[str, Vector]] = {
+            "arms_up": ("hand_l", Vector((0.0, 0.0, 1.0))),
+            "arms_forward": ("hand_l", Vector((0.0, -1.0, 0.0))),
+            "arms_down": ("hand_l", Vector((-1.0, 0.0, 0.0))),
+            "elbow_bend_140": ("hand_l", Vector((0.0, -1.0, 1.0)).normalized()),  # 140 degrees: forward and up
+            "knee_bend_140": ("ball_l", Vector((0.0, 1.0, 1.0)).normalized()),  # back and up
+            "hip_flex_90": ("calf_l", Vector((0.0, -1.0, 0.0))),
+            "hip_abduct_45": ("foot_l", Vector((1.0, 0.0, 0.0))),
+            "spine_bend_30": ("upperarm_l", Vector((0.0, -1.0, 0.0))),
+            "spine_twist_45": ("upperarm_l", Vector((0.0, 1.0, 0.0))),  # the left shoulder turns back
+            "neck_tilt_30": ("head", Vector((1.0, 0.0, 0.0))),  # toward the character's left
+            "finger_curl_90": ("index_02_l", palm),
+        }
+        for pose_name, (probe, direction) in expected.items():
+            pose = {b: r for b, r in skin.ROM_HUMANOID[pose_name].items() if b in pose_bones(self.along)}
+            (along, along_turns), (imported, imported_turns) = (self.posed(self.along, pose, probe),
+                                                                 self.posed(self.imported, pose, probe))
+            with self.subTest(pose_name):
+                self.assertGreater(along.length, 0.01)
+                self.assertGreater(along.normalized().dot(direction), 0.5, f"{pose_name}: {probe} moved {along}")
+                np.testing.assert_allclose(np.array(imported), np.array(along), atol=1e-5)
+                for a, b in zip(along_turns, imported_turns, strict=True):  # leaves too (lowerarm_r)
+                    np.testing.assert_allclose(np.array(b), np.array(a), atol=1e-5)
+        # The right arm rises too, and a foot's flex turns about the leg's hinge: toes up.
+        self.assertGreater(self.moved(self.imported, {"upperarm_r": ("abduct", 90.0)}, "lowerarm_r").z, 0.1)
+        self.assertGreater(self.moved(self.imported, {"foot_l": ("flex", 20.0)}, "ball_l").z, 0.01)
+
+    def test_arms_straight_out_and_flat_feet(self) -> None:
+        # Where "away from the midline" and "toward the front" give no axis, arms still rise and
+        # toes still lift, in the foot's own upright plane (no roll).
+        rig = armature("TPose", [(n, p, h, (h[0], h[1] + 0.1, h[2])) for n, p, h, _t in T_POSE])
+        for side in ("_l", "_r"):
+            with self.subTest(side):
+                self.assertGreater(self.moved(rig, {"upperarm" + side: ("abduct", 90.0)}, "lowerarm" + side).z, 0.2)
+        moved = self.moved(rig, {"foot_l": ("flex", 20.0)}, "ball_l")
+        self.assertGreater(moved.z, 0.01)
+        self.assertAlmostEqual(moved.dot(Vector((0.15, 0.04, 0.0)).normalized()), 0.0, places=6)  # foot x up
+
+    def test_euler_entries_pass_through(self) -> None:
+        self.assertEqual(skin.resolve_pose(self.imported, {"thigh_l": (10.0, 0.0, -5.0)}), {"thigh_l": (10.0, 0.0, -5.0)})
+        for bad in ({"thigh_l": ("bend", 10.0)}, {"thigh_l": ("flex",)}, {"thigh_l": ("flex", "10")},
+                    {"thigh_l": (1.0, 2.0)}, {"thigh_l": ("flex", math.nan)}, {"thigh_l": ("flex", True)},
+                    {"shin_l": ("flex", 10.0)}):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                _ = skin.resolve_pose(self.imported, bad)  # pyright: ignore[reportArgumentType]
 
 
 class CheckDeformationTest(unittest.TestCase):
