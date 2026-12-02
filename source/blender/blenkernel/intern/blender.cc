@@ -129,12 +129,13 @@ static void blender_version_init()
   const char *version_suffix = BKE_blender_version_is_lts() ? " LTS" : "";
 
   SNPRINTF_UTF8(blender_version_string,
-                "%d.%01d.%d%s%s",
+                "%d.%01d.%d%s%s %s",
                 BLENDER_VERSION / 100,
                 BLENDER_VERSION % 100,
                 BLENDER_VERSION_PATCH,
                 version_suffix,
-                version_cycle);
+                version_cycle,
+                STRINGIFY(BLENDER_VERSION_VARIANT));
 
   SNPRINTF_UTF8(blender_version_string_compact,
                 "%d.%01d.%d%s",
