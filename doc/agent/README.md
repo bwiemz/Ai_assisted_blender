@@ -55,6 +55,13 @@ The MCP server adds these tools to the stock set:
 `execute_blender_code` also takes `checkpoint`. A failed run then rolls the file back to how it
 was before the run.
 
+The bridge runs any code it is sent, so it is locked down in two ways:
+
+- It listens on this machine only: localhost, 127.0.0.1 or ::1.
+- It runs only requests that carry a token. Each start writes a fresh token to
+  `$XDG_RUNTIME_DIR/blender-agent-bridge-<port>.token`, which only you can read. The MCP server
+  reads the token from there, and a process that cannot read your files is refused.
+
 ## Where it lives
 
 | What | Path |
@@ -126,6 +133,8 @@ Add-ons and extensions installed into the stock config do not come across with i
 - **Auto-bind** is a first pass, as measured on a shipped character (see [validation.md](validation.md)):
   - The 99th-percentile stretch is 1.5–1.8 on the big joints. Artist weights reach 1.0–1.24.
   - Skirts between the legs tear on hip flex and squat.
+- **Texel density under non-uniform scale differs between two modules.** `health` divides by
+  the object's average scale. `uv.texel_density` applies the full world matrix per face.
 - **Per-texel bakes over stacked or mirrored UVs** need an ownership rule. The face SDF has one;
   mesh maps do not yet.
 - **The spring preview simulation** steps in Python: 129 chains over 60 frames take about 16 s.
