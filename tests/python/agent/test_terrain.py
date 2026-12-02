@@ -334,6 +334,11 @@ class MeshTest(unittest.TestCase):
         scene = bpy.context.scene
         assert scene is not None
         self.assertIn(obj.name, scene.collection.objects)
+        # A mask of the wrong shape is refused, leaving no half-built mesh behind.
+        meshes = len(bpy.data.meshes)
+        with self.assertRaisesRegex(ValueError, "has shape"):
+            _ = terrain.to_mesh(field, name="Bad", mask_values={"slope": np.zeros((3, 3), dtype=np.float32)})
+        self.assertEqual(len(bpy.data.meshes), meshes)
 
     def test_lod_step_keeps_the_edges(self) -> None:
         field = terrain.generate((33, 17), cell_size=0.5, seed=1)

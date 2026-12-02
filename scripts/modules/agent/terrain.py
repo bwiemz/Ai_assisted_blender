@@ -611,43 +611,47 @@ def to_mesh(
     quads = np.stack((vertex[:-1, :-1], vertex[:-1, 1:], vertex[1:, 1:], vertex[1:, :-1]), axis=-1).reshape(-1)
     faces = (nx - 1) * (ny - 1)
     mesh = bpy.data.meshes.new(name)
-    mesh.vertices.add(nx * ny)
-    mesh.vertices.foreach_set("co", co.reshape(-1))
-    mesh.loops.add(faces * 4)
-    mesh.loops.foreach_set("vertex_index", quads)
-    mesh.polygons.add(faces)
-    mesh.polygons.foreach_set("loop_start", np.arange(0, faces * 4, 4, dtype=np.int32))
-    mesh.update(calc_edges=True)
-    uv_layer = mesh.uv_layers.new(name="UVMap")
-    assert uv_layer is not None
-    uvs = np.empty((nx * ny, 2), dtype=np.float32)
-    uvs[:, 0] = np.tile(columns / (hf.width - 1), ny)
-    uvs[:, 1] = np.repeat(rows / (hf.height - 1), nx)
-    uv_layer.uv.foreach_set("vector", uvs[quads].reshape(-1))
-    info: dict[str, object] = {"cell_size": hf.cell_size, "lod_step": lod_step}
-    if material_masks:
-        values = masks(hf) if mask_values is None else {k: np.asarray(v, dtype=np.float32)
-                                                       for k, v in mask_values.items()}
-        packing: dict[str, list[str]] = {}
-        for index in range(2):
-            names = list(MASKS[index * 4:index * 4 + 4])
-            rgba = np.zeros((ny, nx, 4), dtype=np.float32)
-            for channel, mask_name in enumerate(names):
-                if mask_name in values:
-                    grid = values[mask_name]
-                    if grid.shape != hf.data.shape:
-                        raise ValueError(f"mask {mask_name!r} has shape {grid.shape}, not the field's "
-                                         f"{hf.data.shape}")
-                    rgba[..., channel] = grid[np.ix_(rows, columns)]
-            attribute = mesh.color_attributes.new(f"terrain_masks_{index}", 'FLOAT_COLOR', 'POINT')
-            assert isinstance(attribute, bpy.types.FloatColorAttribute)
-            attribute.data.foreach_set("color", rgba.reshape(-1))
-            packing[attribute.name] = names
-        # Data for materials, not colours to show or export (the first one added became both).
-        mesh.color_attributes.active_color_name = ""
-        mesh.color_attributes.default_color_name = ""
-        info["masks"] = packing
-    mesh.shade_smooth()
+    try:
+        mesh.vertices.add(nx * ny)
+        mesh.vertices.foreach_set("co", co.reshape(-1))
+        mesh.loops.add(faces * 4)
+        mesh.loops.foreach_set("vertex_index", quads)
+        mesh.polygons.add(faces)
+        mesh.polygons.foreach_set("loop_start", np.arange(0, faces * 4, 4, dtype=np.int32))
+        mesh.update(calc_edges=True)
+        uv_layer = mesh.uv_layers.new(name="UVMap")
+        assert uv_layer is not None
+        uvs = np.empty((nx * ny, 2), dtype=np.float32)
+        uvs[:, 0] = np.tile(columns / (hf.width - 1), ny)
+        uvs[:, 1] = np.repeat(rows / (hf.height - 1), nx)
+        uv_layer.uv.foreach_set("vector", uvs[quads].reshape(-1))
+        info: dict[str, object] = {"cell_size": hf.cell_size, "lod_step": lod_step}
+        if material_masks:
+            values = masks(hf) if mask_values is None else {k: np.asarray(v, dtype=np.float32)
+                                                           for k, v in mask_values.items()}
+            packing: dict[str, list[str]] = {}
+            for index in range(2):
+                names = list(MASKS[index * 4:index * 4 + 4])
+                rgba = np.zeros((ny, nx, 4), dtype=np.float32)
+                for channel, mask_name in enumerate(names):
+                    if mask_name in values:
+                        grid = values[mask_name]
+                        if grid.shape != hf.data.shape:
+                            raise ValueError(f"mask {mask_name!r} has shape {grid.shape}, not the field's "
+                                             f"{hf.data.shape}")
+                        rgba[..., channel] = grid[np.ix_(rows, columns)]
+                attribute = mesh.color_attributes.new(f"terrain_masks_{index}", 'FLOAT_COLOR', 'POINT')
+                assert isinstance(attribute, bpy.types.FloatColorAttribute)
+                attribute.data.foreach_set("color", rgba.reshape(-1))
+                packing[attribute.name] = names
+            # Data for materials, not colours to show or export (the first one added became both).
+            mesh.color_attributes.active_color_name = ""
+            mesh.color_attributes.default_color_name = ""
+            info["masks"] = packing
+        mesh.shade_smooth()
+    except BaseException:
+        bpy.data.meshes.remove(mesh)  # a refused mask leaves no orphan mesh behind
+        raise
     obj = bpy.data.objects.new(name, mesh)
     scene = bpy.context.scene
     assert scene is not None
