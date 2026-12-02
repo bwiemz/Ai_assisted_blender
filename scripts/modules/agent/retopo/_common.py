@@ -42,7 +42,10 @@ def result_object(source: bpy.types.Object, mesh: bpy.types.Mesh, suffix: str) -
     """``<source><suffix>``, placed like the source; an existing one gets the new mesh."""
     name = f"{source.name}{suffix}"
     existing = bpy.data.objects.get(name)
-    if existing is not None and existing.type == 'MESH':
+    if existing is not None and existing.type != 'MESH':
+        raise ValueError(f"an object named {name!r} already exists and is not a mesh ({existing.type}); "
+                         "rename or remove it")
+    if existing is not None:
         old = existing.data
         assert isinstance(old, bpy.types.Mesh)
         existing.data = mesh

@@ -434,6 +434,7 @@ def _cage_mesh(name: str) -> tuple[bpy.types.Mesh, dict[str, int], dict[str, dic
     flat = [c for pair in _face_uvs(cage) for c in pair]
     uv.data.foreach_set("uv", flat)
     if mesh.validate(verbose=True):
+        bpy.data.meshes.remove(mesh)
         raise RuntimeError("the head cage tables build an invalid mesh")
     mesh.update()
     return mesh, cage.landmarks, cage.groups
@@ -477,26 +478,33 @@ def anime_head(*, name: str = "AnimeHead", subdivisions: int = 1) -> bpy.types.O
         raise ValueError(f"subdivisions must be between 0 and 4, not {subdivisions}")
     mesh, landmarks, groups = _cage_mesh(name)
     obj = bpy.data.objects.new(name, mesh)
-    bpy.context.scene.collection.objects.link(obj)
-    for group_name in VERTEX_GROUPS:
-        group = obj.vertex_groups.new(name=group_name)
-        by_weight: dict[float, list[int]] = {}
-        for v, w in groups.get(group_name, {}).items():
-            by_weight.setdefault(w, []).append(v)
-        for w, verts in by_weight.items():
-            group.add(verts, w, 'REPLACE')
+    try:
+        bpy.context.scene.collection.objects.link(obj)
+        for group_name in VERTEX_GROUPS:
+            group = obj.vertex_groups.new(name=group_name)
+            by_weight: dict[float, list[int]] = {}
+            for v, w in groups.get(group_name, {}).items():
+                by_weight.setdefault(w, []).append(v)
+            for w, verts in by_weight.items():
+                group.add(verts, w, 'REPLACE')
 
-    if subdivisions > 0:
-        cage_count = len(mesh.vertices)
-        cage_co = _co(mesh)
-        smooth = _subdivided(obj, subdivisions)
-        smooth.name = name
-        obj.data = smooth
-        bpy.data.meshes.remove(mesh)
-        # Subdivision keeps the cage vertices first, in order (moved onto the smoother surface).
-        moved = np.linalg.norm(_co(smooth)[:cage_count] - cage_co, axis=1)
-        if float(moved.max()) > 0.02:
-            raise RuntimeError("subdivision reordered the cage vertices; landmarks would be wrong")
+        if subdivisions > 0:
+            cage_count = len(mesh.vertices)
+            cage_co = _co(mesh)
+            obj.data = _subdivided(obj, subdivisions)
+            bpy.data.meshes.remove(mesh)
+            mesh = obj.data
+            assert isinstance(mesh, bpy.types.Mesh)
+            mesh.name = name  # The cage held the name until now.
+            # Subdivision keeps the cage vertices first, in order (moved onto the smoother surface).
+            moved = np.linalg.norm(_co(mesh)[:cage_count] - cage_co, axis=1)
+            if float(moved.max()) > 0.02:
+                raise RuntimeError("subdivision reordered the cage vertices; landmarks would be wrong")
+    except BaseException:
+        bpy.data.objects.remove(obj)
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+        raise
     obj["agent_template"] = TEMPLATE_ID
     obj["agent_landmarks"] = dict(landmarks)
     return obj

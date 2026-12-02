@@ -304,8 +304,11 @@ class TemplateTest(unittest.TestCase):
         self.assertEqual([n for n, c in counts.items() if c == 0], [])
 
     def test_subdivision_levels(self) -> None:
-        faces = [len(mesh_of(agent.retopo.anime_head(name=f"H{n}", subdivisions=n)).polygons) for n in (0, 1, 2)]
+        heads = [agent.retopo.anime_head(name=f"H{n}", subdivisions=n) for n in (0, 1, 2)]
+        faces = [len(mesh_of(h).polygons) for h in heads]
         self.assertEqual(faces, [faces[0], 4 * faces[0], 16 * faces[0]])
+        self.assertEqual([mesh_of(h).name for h in heads], ["H0", "H1", "H2"])
+        self.assertEqual(len(bpy.data.meshes), 3)
         with self.assertRaises(ValueError):
             _ = agent.retopo.anime_head(subdivisions=5)
 
@@ -460,6 +463,11 @@ class FitTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             _ = agent.retopo.fit_template(template, bpy.data.objects.new("Empty", None), landmarks)
         self.assertNotIn("Sculpt_fit", bpy.data.objects)
+        meshes = len(bpy.data.meshes)
+        _ = bpy.data.objects.new("Sculpt_fit", None)  # the result's name, taken by an empty
+        with self.assertRaises(ValueError):
+            _ = agent.retopo.fit_template(template, sculpt, landmarks, iterations=1)
+        self.assertEqual(len(bpy.data.meshes), meshes)
 
 
 class GuessLandmarksTest(unittest.TestCase):

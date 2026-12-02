@@ -240,10 +240,13 @@ def fit_template(
     are not snapped to).
 
     Neither input changes; re-running replaces the mesh of an existing ``<target>_fit``. The
-    result sits at the target's transform.
+    result sits at the target's transform. Shape key offsets are turned and scaled with the
+    template's overall placement, not bent with the local warp, so keys made on the fitted head
+    (``agent.rig.face_shapes``) fit it better than carried-over ones.
 
     :param template_obj: A template object (it has ``agent_template`` and ``agent_landmarks``
-        properties); its mesh data is used, without modifiers.
+        properties); its mesh data is used as it is in its own object space (no modifiers, and
+        the object's transform does not matter).
     :param target_obj: The sculpt, a mesh object; its evaluated shape (modifiers applied) is used.
     :param target_landmarks: World-space positions on the sculpt of template landmarks (names
         from ``agent.retopo.templates.LANDMARKS``): at least 4, not all in one plane. More is
@@ -253,7 +256,8 @@ def fit_template(
         right positions are averaged across the mid-plane). Turn off for asymmetric sculpts.
     :raises TypeError: If either object is not a mesh object.
     :raises ValueError: For a non-template, unknown or too few landmarks, landmarks in one plane,
-        an asymmetric template with ``keep_symmetry``, or a target without faces.
+        an asymmetric template with ``keep_symmetry``, a target without faces, or a non-mesh
+        object already called ``<target>_fit``.
     """
     template_mesh = mesh_object(template_obj, "the template")
     mesh_object(target_obj, "the target")
