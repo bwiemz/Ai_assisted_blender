@@ -125,6 +125,26 @@ class SnapshotTest(unittest.TestCase):
         middle = red[rows[0]:rows[-1] + 1, size // 2 - 1:size // 2 + 2].any(axis=1)
         self.assertGreaterEqual(float(middle.mean()), 0.95)
 
+    def test_hidden_wire_stays_hidden_at_a_silhouette(self) -> None:
+        def quad(name: str, half: float, z: float) -> bpy.types.Mesh:
+            mesh = bpy.data.meshes.new(name)
+            mesh.from_pydata([(-half, -half, z), (half, -half, z), (half, half, z), (-half, half, z)], [],
+                             [(0, 1, 2, 3)])
+            return mesh
+
+        size = 64
+        identity = mathutils.Matrix.Identity(4)  # object space is clip space here
+        color = np.zeros((size, size, 4), dtype=np.uint8)
+        depth = np.full(size * size, np.inf, dtype=np.float32)
+        # A near quad over pixels 16-47, and behind it one whose edges run half a pixel inside its
+        # silhouette: in its outermost pixels, next to the empty background.
+        _ = _agent.raster_view(quad("near", 0.5, -0.5), identity, size, size, "CLAY", color_buffer=color,
+                               depth_buffer=depth)
+        _ = _agent.raster_view(quad("far", 0.5 - 1.0 / size, 0.5), identity, size, size, "CLAY", wire=True,
+                               wire_color=(1.0, 0.0, 0.0, 1.0), color_buffer=color, depth_buffer=depth)
+        red = np.all(color[..., :3] == (255, 0, 0), axis=2)
+        self.assertEqual(int(red.sum()), 0)
+
     def test_missing_attribute(self) -> None:
         with self.assertRaises(ValueError):
             agent.snapshot.view_pixels([self.cube], "front", "ATTRIBUTE", size=16, attribute="nope")

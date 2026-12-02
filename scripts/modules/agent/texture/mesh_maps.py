@@ -23,7 +23,6 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix
-from mathutils.bvhtree import BVHTree
 
 from .._images import data_image
 from ._png import write_png
@@ -72,8 +71,20 @@ def distance_arg(value: float | str, arg: str) -> float | None:
 
 def evaluated_mesh(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph,
                cleanup: ExitStack) -> tuple[bpy.types.Mesh, Matrix]:
-    """The object's mesh with modifiers applied, and its world matrix, as the scene shows them."""
+    """
+    The object's mesh with modifiers applied, and its world matrix, as the scene shows them.
+
+    :raises ValueError: If the object is not in the depsgraph (disabled in viewports, or in an
+        excluded collection) and has modifiers or shape keys, which would then not apply.
+    """
     evaluated = obj.evaluated_get(depsgraph)
+    data = obj.data
+    if not evaluated.is_evaluated and (len(obj.modifiers) > 0 or (
+            isinstance(data, bpy.types.Mesh) and data.shape_keys is not None)):
+        raise ValueError(
+            f"{obj.name!r} is not in the evaluated scene (not linked to it, disabled in viewports, or in an "
+            "excluded collection), so its modifiers and shape keys would not apply: enable it (hide it "
+            "with hide_set(True), the eye icon, instead)")
     mesh = evaluated.to_mesh()
     if mesh is None:
         raise ValueError(f"{obj.name!r} has no mesh")
@@ -88,41 +99,26 @@ def world_positions(mesh: bpy.types.Mesh, matrix: Matrix) -> Array:
     return co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
 
 
-def _surface_tree(parts: Sequence[tuple[bpy.types.Mesh, Array]]) -> BVHTree:
-    """A tree of the triangles of meshes, each with its world positions, as one surface."""
-    all_co: list[Array] = []
-    all_tris: list[npt.NDArray[np.int32]] = []
-    start = 0
-    for mesh, positions in parts:
-        mesh.calc_loop_triangles()
-        tris = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
-        mesh.loop_triangles.foreach_get("vertices", tris)
-        all_co.append(positions)
-        all_tris.append(tris.reshape(-1, 3) + start)
-        start += len(positions)
-    return BVHTree.FromPolygons(np.vstack(all_co).tolist(), np.vstack(all_tris).tolist(), all_triangles=True)
+def _farthest(points: Array, surface: bpy.types.Mesh | Sequence[bpy.types.Mesh],
+              matrix: Matrix | Sequence[Matrix]) -> float:
+    """The largest distance from one of ``points`` (world) to the surface (native, in parallel)."""
+    distances = _agent.surface_distances(np.ascontiguousarray(points, dtype=np.float32).reshape(-1), surface,
+                                         matrix=matrix)
+    return float(np.frombuffer(distances, dtype=np.float32).max(initial=0.0))
 
 
-def _farthest(points: Array, tree: BVHTree) -> float:
-    """The largest distance from one of ``points`` to the surface in ``tree``."""
-    farthest = 0.0
-    for point in points.tolist():
-        distance = tree.find_nearest(point)[3]
-        if distance is not None and distance > farthest:
-            farthest = distance
-    return farthest
-
-
-def auto_cage(low: bpy.types.Mesh, low_co: Array, highs: Sequence[tuple[bpy.types.Mesh, Array]]) -> float:
+def auto_cage(low: bpy.types.Mesh, low_matrix: Matrix, highs: Sequence[tuple[bpy.types.Mesh, Matrix]]) -> float:
     """
     1.25 x the larger one-sided distance between the surfaces (low vertices to the high surface
     and high vertices to the low surface), so the cage clears both detail that rises above the
     low surface between its vertices and low vertices that stand off the high one; at least a
-    thousandth of the low mesh's size. ``highs``: the high meshes with their world positions,
-    taken as one surface.
+    thousandth of the low mesh's size. ``highs``: the high meshes with their object-to-world
+    matrices, taken as one surface.
     """
-    low_tree = _surface_tree([(low, low_co)])
-    gap = max(_farthest(low_co, _surface_tree(highs)), *(_farthest(co, low_tree) for _, co in highs))
+    low_co = world_positions(low, low_matrix)
+    gap = _farthest(low_co, [mesh for mesh, _ in highs], [matrix for _, matrix in highs])
+    for mesh, matrix in highs:
+        gap = max(gap, _farthest(world_positions(mesh, matrix), low, low_matrix))
     size = float(np.linalg.norm(low_co.max(axis=0) - low_co.min(axis=0)))
     return max(1.25 * gap, 1e-3 * size, 1e-6)
 
@@ -310,7 +306,7 @@ def bake_mesh_maps(
                 raise ValueError(f"{high_obj.name!r} has no faces")
             measured_co = world_positions(high, high_matrix)
             if cage is None:
-                cage = auto_cage(low, low_co, [(high, measured_co)])
+                cage = auto_cage(low, low_matrix, [(high, high_matrix)])
             if reach is None:
                 reach = 2.0 * cage
 

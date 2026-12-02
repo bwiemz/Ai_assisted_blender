@@ -681,15 +681,23 @@ static bool matrix_usable(const float4x4 &matrix)
  * The high meshes: None (none), one mesh with an optional matrix, or a list or tuple of meshes
  * with None (all identity) or a list or tuple of as many matrices.
  */
-static bool parse_highs(PyObject *py_high, PyObject *py_high_matrix, Vector<MeshPart> &r_parts)
+/**
+ * Read a mesh or a list or tuple of meshes (\a mesh_arg) with no matrix, one matrix, or a list
+ * of one per mesh (\a matrix_arg). None adds nothing.
+ */
+static bool parse_highs(PyObject *py_high,
+                        PyObject *py_high_matrix,
+                        const char *mesh_arg,
+                        const char *matrix_arg,
+                        Vector<MeshPart> &r_parts)
 {
   if (py_high == Py_None) {
     return true;
   }
   if (!PyList_Check(py_high) && !PyTuple_Check(py_high)) {
-    MeshPart part = {mesh_from_py(py_high, "high"), float4x4::identity()};
+    MeshPart part = {mesh_from_py(py_high, mesh_arg), float4x4::identity()};
     if (part.mesh == nullptr ||
-        (py_high_matrix != Py_None && !matrix_from_py(py_high_matrix, "high_matrix", part.matrix)))
+        (py_high_matrix != Py_None && !matrix_from_py(py_high_matrix, matrix_arg, part.matrix)))
     {
       return false;
     }
@@ -698,31 +706,30 @@ static bool parse_highs(PyObject *py_high, PyObject *py_high_matrix, Vector<Mesh
   }
   const Py_ssize_t count = PySequence_Size(py_high);
   if (count == 0) {
-    value_error("high is an empty list: give None to measure the low mesh itself");
+    value_error("%s is an empty list", mesh_arg);
     return false;
   }
   const bool matrices = py_high_matrix != Py_None;
   if (matrices && ((!PyList_Check(py_high_matrix) && !PyTuple_Check(py_high_matrix)) ||
                    PySequence_Size(py_high_matrix) != count))
   {
-    value_error(
-        "with a list of high meshes, high_matrix must be None or a list of as many "
-        "matrices (%zd)",
-        count);
+    value_error("with a list of meshes, %s must be None or a list of as many matrices (%zd)",
+                matrix_arg,
+                count);
     return false;
   }
   for (Py_ssize_t i = 0; i < count; i++) {
     /* Borrowed references: the list or tuple holds them. */
     PyObject *item = PyList_Check(py_high) ? PyList_GET_ITEM(py_high, i) :
                                              PyTuple_GET_ITEM(py_high, i);
-    MeshPart part = {mesh_from_py(item, "high"), float4x4::identity()};
+    MeshPart part = {mesh_from_py(item, mesh_arg), float4x4::identity()};
     if (part.mesh == nullptr) {
       return false;
     }
     if (matrices) {
       PyObject *matrix = PyList_Check(py_high_matrix) ? PyList_GET_ITEM(py_high_matrix, i) :
                                                         PyTuple_GET_ITEM(py_high_matrix, i);
-      if (!matrix_from_py(matrix, "high_matrix", part.matrix)) {
+      if (!matrix_from_py(matrix, matrix_arg, part.matrix)) {
         return false;
       }
     }
@@ -906,7 +913,7 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
     return nullptr;
   }
   Vector<MeshPart> highs;
-  if (!parse_highs(py_high, py_high_matrix, highs)) {
+  if (!parse_highs(py_high, py_high_matrix, "high", "high_matrix", highs)) {
     return nullptr;
   }
   const bool has_high = !highs.is_empty();
@@ -1140,6 +1147,94 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
   return result;
 }
 
+PyDoc_STRVAR(
+    /* Wrap. */
+    py_surface_distances_doc,
+    ".. function:: surface_distances(points, surface, *, matrix=None)\n"
+    "\n"
+    "   The distance from each point to the nearest point of a surface: one mesh, or several\n"
+    "   taken as one (as ``high`` and ``high_matrix`` of :func:`bake_mesh_maps`), in world\n"
+    "   space. Points run in parallel.\n"
+    "\n"
+    "   :arg points: float32, 3 per point, world space.\n"
+    "   :arg surface: A mesh, or a list or tuple of meshes.\n"
+    "   :arg matrix: Object-to-world matrix of the mesh, or a list of one per mesh (None: "
+    "identity).\n"
+    "   :return: float32 bytes, one distance per point.\n"
+    "   :rtype: bytes\n");
+static PyObject *py_surface_distances(PyObject * /*self*/, PyObject *args, PyObject *kw)
+{
+  PyObject *py_points = nullptr, *py_surface = nullptr, *py_matrix = Py_None;
+  static const char *kwlist[] = {"points", "surface", "matrix", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args,
+                                   kw,
+                                   "OO|$O:surface_distances",
+                                   const_cast<char **>(kwlist),
+                                   &py_points,
+                                   &py_surface,
+                                   &py_matrix))
+  {
+    return nullptr;
+  }
+  if (py_surface == Py_None) {
+    return value_error("surface must be a mesh or a list of meshes, not None");
+  }
+  Vector<MeshPart> parts;
+  if (!parse_highs(py_surface, py_matrix, "surface", "matrix", parts)) {
+    return nullptr;
+  }
+  int64_t verts = 0, corners = 0;
+  for (const MeshPart &part : parts) {
+    if (part.mesh->faces_num == 0) {
+      return value_error("mesh '%s' has no faces", part.mesh->id.name + 2);
+    }
+    if (!matrix_usable(part.matrix)) {
+      return value_error("the matrices must be finite and invertible");
+    }
+    verts += part.mesh->verts_num;
+    corners += part.mesh->corners_num;
+  }
+  if (corners > std::numeric_limits<int>::max() || verts > std::numeric_limits<int>::max()) {
+    return value_error("the meshes have more than 2^31 corners or vertices in all");
+  }
+  PyBuf points_buf;
+  if (!points_buf.acquire(py_points, 'f', -1, "points")) {
+    return nullptr;
+  }
+  if (points_buf.size() % 3 != 0) {
+    return value_error("points: expected 3 float32 values per point, got %lld",
+                       (long long)points_buf.size());
+  }
+  const Span<float> coords = points_buf.span<float>();
+  if (!std::all_of(coords.begin(), coords.end(), [](float v) { return std::isfinite(v); })) {
+    return value_error("points must be finite");
+  }
+  /* Mesh caches are filled here, with the GIL held. */
+  for (const MeshPart &part : parts) {
+    part.mesh->corner_tris();
+    part.mesh->corner_tri_faces();
+    part.mesh->corner_normals();
+  }
+  const int64_t num = coords.size() / 3;
+  Array<float> distances(num);
+  Py_BEGIN_ALLOW_THREADS;
+  Surface surface;
+  build_surface(parts, false, surface);
+  threading::parallel_for(IndexRange(num), 256, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      const float3 co(coords[i * 3], coords[i * 3 + 1], coords[i * 3 + 2]);
+      BVHTreeNearest nearest;
+      nearest.index = -1;
+      nearest.dist_sq = FLT_MAX;
+      BLI_bvhtree_find_nearest(
+          surface.bvh.tree, co, &nearest, surface.bvh.nearest_callback, &surface.bvh);
+      distances[i] = nearest.index >= 0 ? std::sqrt(nearest.dist_sq) : FLT_MAX;
+    }
+  });
+  Py_END_ALLOW_THREADS;
+  return bytes_from(distances.as_span());
+}
+
 #ifdef __GNUC__
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wcast-function-type"
@@ -1150,6 +1245,10 @@ PyMethodDef mesh_maps_methods[] = {
      (PyCFunction)py_bake_mesh_maps,
      METH_VARARGS | METH_KEYWORDS,
      py_bake_mesh_maps_doc},
+    {"surface_distances",
+     (PyCFunction)py_surface_distances,
+     METH_VARARGS | METH_KEYWORDS,
+     py_surface_distances_doc},
     {nullptr, nullptr, 0, nullptr},
 };
 

@@ -327,8 +327,8 @@ def _bake_low(low_obj: bpy.types.Object, group: BakeGroup, highs: _Highs, depsgr
         cage_positions = cage_co.astype(np.float32).reshape(-1)
         reach_used = reach if reach is not None else 2.0 * offset
     else:
-        extrusion = cage if cage is not None else auto_cage(low, low_co, list(zip(highs.meshes, highs.positions,
-                                                                                  strict=True)))
+        extrusion = cage if cage is not None else auto_cage(low, low_matrix, list(zip(highs.meshes, highs.matrices,
+                                                                                      strict=True)))
         reach_used = reach if reach is not None else 2.0 * extrusion
         normals = np.zeros(len(low.vertices) * 3)
         low.vertices.foreach_get("normal", normals)
@@ -344,6 +344,14 @@ def _bake_low(low_obj: bpy.types.Object, group: BakeGroup, highs: _Highs, depsgr
         padding=0, uncovered=math.nan)
     maps = {m: np.frombuffer(result[m], dtype=np.float32).reshape(size, size, 4).copy() for m in names}
     return _LowBake(maps, low, low_matrix, uv_name, cage_co, extrusion, reach_used)
+
+
+def _fresh_depsgraph(group: BakeGroup) -> bpy.types.Depsgraph:
+    """The evaluated scene, with the group's objects evaluated again."""
+    # Not every data API call tags its change (removing a UV map does not).
+    for obj in (*group.lows, *group.highs, *([group.cage] if group.cage is not None else [])):
+        obj.update_tag(refresh={'DATA'})
+    return bpy.context.evaluated_depsgraph_get()
 
 
 def _check_maps(maps: Sequence[str]) -> tuple[str, ...]:
@@ -460,10 +468,7 @@ def bake_groups(
     lows: dict[str, dict[str, object]] = {}
     for group in group_list:
         with ExitStack() as cleanup:  # a group's evaluated meshes go before the next group's
-            # Not every data API call tags its change (removing a UV map does not): re-evaluate.
-            for obj in (*group.lows, *group.highs, *([group.cage] if group.cage is not None else [])):
-                obj.update_tag(refresh={'DATA'})
-            depsgraph = bpy.context.evaluated_depsgraph_get()
+            depsgraph = _fresh_depsgraph(group)
             highs = _evaluate_highs(group, depsgraph, cleanup, material_ids=material_ids, colors="COLOR" in names)
             low_min, extent = highs.bounds[0], highs.bounds[1] - highs.bounds[0]
             world["min"] = np.minimum(world["min"], highs.bounds[0])
@@ -544,6 +549,7 @@ def cage_view(
     uv_map: str | None = None,
     cage_extrusion: float | str = "AUTO",
     max_distance: float | str = "AUTO",
+    skew: float | str = 0.0,
     bake_size: int = 256,
     filepath: str | Path | None = None,
 ) -> Path:
@@ -554,8 +560,14 @@ def cage_view(
     ``bake_size``): grey where none miss, through to red where all do, and blue for faces too
     small, or overlapped in UV, to get a texel of their own. The cage is drawn over them as
     yellow wire: the group's cage object, or each low pushed out along its vertex normals by the
-    extrusion a bake would use.
+    extrusion a bake would use (bakes push along the normals interpolated across each face, so
+    on hard edges the drawn cage is approximate; the colours come from the bake's own rays).
 
+    :param cage_extrusion: As for ``bake_groups``.
+    :param max_distance: As for ``bake_groups``.
+    :param skew: As for ``bake_groups``: give the bake's value, so the rays checked are the
+        bake's.
+    :param bake_size: Size of the ``MISSED`` bake the colours come from.
     :param filepath: Where to write the PNG (default: ``<temp dir>/agent_cage_<group>.png``).
     :return: The path written.
     :raises ValueError: As ``bake_groups``, or for an unknown view.
@@ -570,18 +582,19 @@ def cage_view(
     reach = distance_arg(max_distance, "max_distance")
     if cage is not None and group.cage is not None:
         raise ValueError("cage_extrusion must stay 'AUTO' when the group has a cage object")
+    _check_skew(skew)
     path = Path(filepath) if filepath is not None else (
         Path(bpy.app.tempdir or "/tmp") / f"agent_cage_{bpy.path.clean_name(group.name)}.png")
 
     with ExitStack() as cleanup:
-        depsgraph = bpy.context.evaluated_depsgraph_get()
+        depsgraph = _fresh_depsgraph(group)
         highs = _evaluate_highs(group, depsgraph, cleanup, material_ids=None, colors=False)
         # (mesh, object-to-world matrix, raster_view mode, wire colour) of each thing drawn.
         drawn: list[tuple[bpy.types.Mesh, Matrix, str, tuple[float, float, float, float]]] = []
         points: list[Array] = []
         for low_obj in group.lows:
             baked = _bake_low(low_obj, group, highs, depsgraph, cleanup, names=("MISSED",), size=bake_size,
-                              uv_map=uv_map, samples=1, cage=cage, reach=reach, ao_distance=0.0, skew=0.0)
+                              uv_map=uv_map, samples=1, cage=cage, reach=reach, ao_distance=0.0, skew=skew)
             share = _missed_share(baked, bake_size)
             colors = np.empty((len(share), 4), dtype=np.float32)
             colors[:] = (0.25, 0.45, 0.9, 1.0)  # no texel

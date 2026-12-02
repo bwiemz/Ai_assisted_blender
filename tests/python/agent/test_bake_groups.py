@@ -289,6 +289,9 @@ class BakeGroupsTest(unittest.TestCase):
             _ = bake("nope")
         with self.assertRaises(ValueError):
             _ = bake(1.5)
+        # Vertex groups and attributes come through the low's modifiers.
+        _ = low.modifiers.new("smooth", 'SUBSURF')
+        np.testing.assert_array_equal(bake("skew"), bake(1.0))
 
     def test_cage_object(self) -> None:
         low, middle = tent("Tent_low", 0.0)
@@ -327,6 +330,19 @@ class BakeGroupsTest(unittest.TestCase):
             _ = agent.texture.bake_groups(groups, size=16, maps=["HEIGHT"])
         self.assertIn("Tent_cage", str(caught.exception))
 
+    def test_objects_the_scene_does_not_evaluate(self) -> None:
+        groups = self.plate_and_strap()
+        plate = bpy.data.objects["Plate_high"]
+        _ = plate.modifiers.new("smooth", 'SUBSURF')
+        plate.hide_viewport = True  # out of the depsgraph: its modifier would not apply
+        with self.assertRaises(ValueError) as caught:
+            _ = agent.texture.bake_groups(groups, size=8, maps=["HEIGHT"])
+        self.assertIn("Plate_high", str(caught.exception))
+        plate.hide_viewport = False
+        plate.hide_set(True)  # hidden with the eye icon: still evaluated
+        images = agent.texture.bake_groups(groups, size=8, maps=["HEIGHT"])
+        self.assertEqual(list(images), ["HEIGHT"])
+
     def test_cage_view_written(self) -> None:
         low, _middle = tent("Tent_low", 0.0)
         _ = tent("Tent_high", 1.5)
@@ -355,7 +371,7 @@ class BakeGroupsTest(unittest.TestCase):
             red, yellow = red_and_yellow(clear)
             self.assertEqual(red, 0, "the automatic cage clears the peak")
             self.assertGreater(yellow, 50)
-        default = agent.texture.cage_view(group, size=32, views=["top"])
+        default = agent.texture.cage_view(group, size=32, views=["top"], skew=0.5)
         self.assertEqual(default.name, "agent_cage_Tent.png")
         default.unlink()
         self.assertEqual((len(bpy.data.meshes), len(bpy.data.objects)), (meshes, objects))

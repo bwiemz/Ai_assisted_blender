@@ -596,6 +596,31 @@ class BakerExtensionTest(unittest.TestCase):
         with self.assertRaises(ValueError):  # ids cover every face of every high mesh
             _ = bake(high=[mesh_of(ground), mesh_of(box)], ids=np.zeros(6, dtype=np.int32))
 
+    def test_surface_distances(self) -> None:
+        ground = mesh_of(boxes_mesh("Ground", []))  # 2 x 2 at z = 0
+        box = mesh_of(boxes_mesh("Box", [((-0.3, -0.3, -0.15), (0.3, 0.3, 0.15))], ground=False))
+        points = np.array([(0.0, 0.0, 1.0), (0.5, 0.5, -2.0), (3.0, 0.0, 0.0)], dtype=np.float32).reshape(-1)
+
+        def distances(surface: object, **kwargs: object) -> Pixels:
+            raw = _agent.surface_distances(points, surface, **kwargs)  # pyright: ignore[reportArgumentType]
+            return np.frombuffer(raw, dtype=np.float32)
+
+        np.testing.assert_allclose(distances(ground), (1.0, 2.0, 2.0), atol=1e-6)
+        up = Matrix.Translation((0.0, 0.0, 0.5))
+        np.testing.assert_allclose(distances(ground, matrix=up), (0.5, 2.5, math.hypot(2.0, 0.5)), atol=1e-6)
+        # Several meshes are one surface: the box (raised to 0 .. 0.3) is nearer the first point.
+        joined = distances([ground, box], matrix=[Matrix.Identity(4), Matrix.Translation((0.0, 0.0, 0.15))])
+        np.testing.assert_allclose(joined, (0.7, 2.0, 2.0), atol=1e-6)
+        none = np.zeros(0, dtype=np.float32)
+        self.assertEqual(len(np.frombuffer(_agent.surface_distances(none, ground), dtype=np.float32)), 0)
+        for bad in ({"surface": []}, {"surface": None}, {"surface": [ground, box], "matrix": up}):
+            with self.assertRaises(ValueError):
+                _ = distances(**bad)
+        with self.assertRaises(ValueError):
+            _ = _agent.surface_distances(points[:4], ground)
+        with self.assertRaises(ValueError):
+            _ = _agent.surface_distances(np.array([0.0, math.nan, 0.0], dtype=np.float32), ground)
+
     def test_uv_dilate_fills_from_nearest(self) -> None:
         image = np.full((16, 16, 2), np.nan, dtype=np.float32)
         image[2, 2] = (1.0, 2.0)

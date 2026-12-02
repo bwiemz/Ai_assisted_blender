@@ -212,3 +212,9 @@ def tex_distance(
     threshold: float = 0.5,
     max_distance: float = 0.0,
 ) -> bytes: ...
+def surface_distances(
+    points: Any,
+    surface: Mesh | Sequence[Mesh],
+    *,
+    matrix: _Matrix | Sequence[_Matrix] | None = None,
+) -> bytes: ...

@@ -443,19 +443,26 @@ static void draw_wire(const Span<float4> clip,
       const int64_t i = int64_t(y) * vb.width + x;
       /* The surface's depth at the pixel centre can be nearer than the line's own by up to the
        * depth change across a pixel, far more than the bias where a surface is seen at a slant:
-       * a line is drawn when it is no farther than the surface here or at a neighbour. */
+       * a line is drawn when it is no farther than the surface here or at a neighbour. Empty
+       * neighbours (infinitely far) do not count, or lines hidden just inside a silhouette
+       * would show along its edge. */
       float surface = vb.depth[i];
+      const auto widen = [&](const int64_t n) {
+        if (std::isfinite(vb.depth[n])) {
+          surface = std::max(surface, vb.depth[n]);
+        }
+      };
       if (x > 0) {
-        surface = std::max(surface, vb.depth[i - 1]);
+        widen(i - 1);
       }
       if (x + 1 < vb.width) {
-        surface = std::max(surface, vb.depth[i + 1]);
+        widen(i + 1);
       }
       if (y > 0) {
-        surface = std::max(surface, vb.depth[i - vb.width]);
+        widen(i - vb.width);
       }
       if (y + 1 < vb.height) {
-        surface = std::max(surface, vb.depth[i + vb.width]);
+        widen(i + vb.width);
       }
       if (z <= surface + depth_bias) {
         uchar *px = &pixels[i * 4];
