@@ -227,7 +227,8 @@ class LayerStack:
         bump_distance: float = 0.02,
     ) -> LayerStack:
         """
-        Start a stack on ``material`` (replacing its node tree and any stack it had).
+        Start a stack on ``material`` (replacing its node tree and any stack it had, even one
+        this version cannot read; if this fails, the material is left as it was).
 
         :param channels: From ``CHANNELS``.
         :param uv_map: The UV map image, paint and normal layers use ("": the active one).
@@ -245,7 +246,11 @@ class LayerStack:
             _check_channel(name)
         if len(set(names)) != len(names):
             raise ValueError(f"channels lists a channel twice: {names}")
-        previous = cls.load(material) if cls.has_stack(material) else None
+        raw = material.get(_STATE)
+        try:
+            previous = cls.load(material) if cls.has_stack(material) else None
+        except ValueError:  # damaged, or from another version: replaced like no stack at all
+            previous = None
         # The old stack's groups are reused (and its paint images swept) unless this material is a
         # copy, whose old stack is the original's.
         inherit = previous is not None and not _is_copy(material, previous._state)
@@ -254,7 +259,12 @@ class LayerStack:
                  "bump_distance": _float(bump_distance, "bump_distance"), "layers": [],
                  "groups": dict(previous._state["groups"]) if previous and inherit else {}}
         stack = cls(material, previous._state if previous else state)
-        stack._commit(state, fresh=previous is None)
+        try:
+            stack._commit(state, fresh=previous is None)
+        except BaseException:
+            if previous is None and isinstance(raw, str):
+                material[_STATE] = raw  # an unreadable stack stays as it was
+            raise
         return stack
 
     @classmethod
@@ -365,7 +375,9 @@ class LayerStack:
         written to (e.g. ``image.pixels.foreach_set`` from numpy); its alpha is the layer's own
         factor. Default channels: the stack's, except ``normal``. The images have a fake user, but
         Blender keeps a generated image's pixels only while the file is open: ``pack()`` them (or
-        save them to files) before saving the .blend.
+        save them to files) before saving the .blend. A copy of one (``image.copy()``) carries the
+        stack's tags and goes when its layer does, unless something uses it: delete its
+        ``agent_layers_owner`` property to keep it as your own.
         """
         chosen = [c for c in self.channels if c != "normal"] if channels is None else list(channels)
         if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= _MAX_SIZE:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
@@ -712,15 +724,30 @@ def _remove_all_owned(owner: str) -> None:
 
 
 def _sweep(state: Mapping[str, Any]) -> None:
-    """Remove the stack's node groups it no longer uses and its paint images of layers it no
-    longer has."""
+    """
+    Remove the stack's node groups it no longer uses, and its paint images of layers that neither
+    it nor a copy of its material (one not compiled since, so still under its id) has, unless
+    something else uses them. A later commit takes those once they are free.
+    """
     owner = state["id"]
     groups = set(state["groups"].values())
     for group in [g for g in bpy.data.node_groups if g.get(_OWNER) == owner and g.name not in groups and g.users == 0]:
         bpy.data.node_groups.remove(group)
-    slots = {_slot(layer["name"], ch) for layer in state["layers"] if layer["kind"] == "PAINT" for ch in layer["channels"]}
-    for image in [i for i in bpy.data.images if i.get(_OWNER) == owner and i.get(_SLOT) not in slots]:
+    slots = _paint_slots(state)
+    for material in bpy.data.materials:
+        raw = material.get(_STATE)
+        if isinstance(raw, str) and owner in raw:  # cheap test first; a copy's stack carries the id
+            with contextlib.suppress(ValueError, TypeError, KeyError, AttributeError):
+                other = json.loads(raw)
+                if other["id"] == owner:
+                    slots |= _paint_slots(other)
+    for image in [i for i in bpy.data.images
+                  if i.get(_OWNER) == owner and i.get(_SLOT) not in slots and i.users == int(i.use_fake_user)]:
         bpy.data.images.remove(image)
+
+
+def _paint_slots(state: Mapping[str, Any]) -> set[str]:
+    return {_slot(layer["name"], ch) for layer in state["layers"] if layer["kind"] == "PAINT" for ch in layer["channels"]}
 
 
 def _image_source(source: str) -> str:

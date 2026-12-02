@@ -469,6 +469,48 @@ class OwnershipTest(LayerTestCase):
         self.stack.compile()
         self.assertNotIn(dropped, bpy.data.node_groups)
 
+    def test_an_uncompiled_copy_keeps_a_painting_the_original_drops(self) -> None:
+        _ = self.stack.add_paint("Dirt", size=SIZE, channels=("roughness",))
+        image = self.stack.paint_image("Dirt", "roughness")
+        paint = np.full((SIZE * SIZE, 4), 0.6, dtype=np.float32)
+        image.pixels.foreach_set(paint.reshape(-1).tolist())
+        name = image.name
+        duplicate = material_of(self.obj).copy()
+        assert isinstance(duplicate, bpy.types.Material)
+        self.stack.remove("Dirt")
+        self.assertIn(name, bpy.data.images)  # the copy's nodes still use it
+        copied = LayerStack.load(duplicate).paint_image("Dirt", "roughness")
+        pixels = np.zeros(SIZE * SIZE * 4, dtype=np.float32)
+        copied.pixels.foreach_get(pixels)
+        np.testing.assert_allclose(pixels, paint.reshape(-1), atol=1e-6)
+        self.stack.compile()  # no one uses it now
+        self.assertNotIn(name, bpy.data.images)
+
+    def test_a_painting_used_elsewhere_stays(self) -> None:
+        _ = self.stack.add_paint("Decal", size=SIZE, channels=("roughness",))
+        image = self.stack.paint_image("Decal", "roughness")
+        other = bpy.data.materials.new("Elsewhere")
+        tree = other.node_tree
+        assert tree is not None
+        node = tree.nodes.new("ShaderNodeTexImage")
+        assert isinstance(node, bpy.types.ShaderNodeTexImage)
+        node.image = image  # wired in by hand
+        name = image.name
+        self.stack.remove("Decal")
+        self.assertIn(name, bpy.data.images)
+
+    def test_create_over_a_damaged_stack(self) -> None:
+        material = material_of(self.obj)
+        material["agent_layers"] = "{not json"
+        with self.assertRaisesRegex(ValueError, "damaged"):
+            _ = LayerStack.load(material)
+        with mock.patch.object(layers_module, "_compile", side_effect=RuntimeError("injected")), \
+                self.assertRaises(RuntimeError):
+            _ = LayerStack.create(material)
+        self.assertEqual(material["agent_layers"], "{not json")  # a failed create leaves it as it was
+        stack = LayerStack.create(material, ("base_color",))
+        self.assertEqual(LayerStack.load(material).channels, stack.channels)
+
     def test_a_copy_after_a_rename_copies_the_painting(self) -> None:
         _ = self.stack.add_paint("Paint", size=SIZE, channels=("roughness",))
         image = self.stack.paint_image("Paint", "roughness")

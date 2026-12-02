@@ -7,6 +7,7 @@
 """UV islands, texel density, straightening, packing and distortion (``agent.uv``)."""
 
 import math
+import time
 import unittest
 from collections.abc import Callable, Sequence
 from typing import override
@@ -125,8 +126,8 @@ class IslandsTest(UVTestCase):
         np.testing.assert_allclose([d for _i, d in uv.texel_density(obj, 2048)["islands"]], [512.0, 512.0], rtol=1e-5)
         np.testing.assert_allclose(found[1].bbox, (0.85 - 0.125, 0.25 - 0.125, 0.85 + 0.125, 0.25 + 0.125),
                                    atol=1e-6)  # about its centre
-        # Only the islands asked for.
-        _ = uv.set_texel_density(obj, 256.0, 2048, islands=[1])
+        # Only the islands asked for, each once.
+        self.assertEqual(uv.set_texel_density(obj, 256.0, 2048, islands=[1, 1])["scaled"], [1])
         np.testing.assert_allclose([d for _i, d in uv.texel_density(obj, 2048)["islands"]], [512.0, 256.0], rtol=1e-5)
 
     def test_smart_projected_cube(self) -> None:
@@ -203,6 +204,35 @@ YS = (0.0, 1.0, 1.5)
 
 def fold(i: int, _j: int) -> float:
     return 0.0 if i <= 2 else (XS[i] - XS[2]) * math.tan(math.radians(40.0))
+
+
+class ScaleTest(UVTestCase):
+    def test_many_islands(self) -> None:
+        # 12000 one-quad islands: work per island must not grow with the mesh (each call took 4 to
+        # 16 s here when every island scanned every corner).
+        rng = np.random.default_rng(1)
+        count, side = 12000, 110
+        sizes = rng.uniform(0.3, 1.0, (count, 2))
+        offsets = rng.uniform(0.0, 0.9, (count, 2))
+        verts: list[Vec3] = []
+        faces: list[list[int]] = []
+        uvs: list[list[Vec2]] = []
+        for k, ((w, h), (u, v)) in enumerate(zip(sizes.tolist(), offsets.tolist(), strict=True)):
+            x, y, base = (k % side) * 2.0, (k // side) * 2.0, len(verts)
+            verts += [(x, y, 0.0), (x + w, y, 0.0), (x + w, y + h, 0.0), (x, y + h, 0.0)]
+            faces.append([base, base + 1, base + 2, base + 3])
+            uvs.append([(u, v), (u + w * 0.1, v), (u + w * 0.1, v + h * 0.1), (u, v + h * 0.1)])
+        obj = mesh_object("Many", verts, faces, uvs)
+        limits: dict[str, tuple[Callable[[], object], float]] = {
+            "set_texel_density": (lambda: uv.set_texel_density(obj, 512.0, 2048), 1.0),
+            "straighten": (lambda: uv.straighten(obj), 5.0),
+            "pack": (lambda: uv.pack([obj], margin_px=2), 8.0),
+        }
+        for name, (call, limit) in limits.items():
+            start = time.perf_counter()
+            _ = call()
+            self.assertLess(time.perf_counter() - start, limit, name)
+        self.assertEqual(uv.overlaps(obj)["overlapping_faces"], 0)
 
 
 class StraightenTest(UVTestCase):

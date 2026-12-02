@@ -46,6 +46,7 @@ class Island:
     :param uv_area: Its UV area (unsigned).
     :param area_3d: Its world-space area in square metres.
     :param bbox: (u_min, v_min, u_max, v_max).
+    :param corners: Its face corners (loop indices), ascending.
     """
 
     index: int
@@ -53,6 +54,7 @@ class Island:
     uv_area: float
     area_3d: float
     bbox: tuple[float, float, float, float]
+    corners: Ints
 
 
 # ---------------------------------------------------------------------------------------------
@@ -148,12 +150,8 @@ def _islands(data: _Data) -> list[Island]:
         uvs = data.uvs[corner_split[index]]
         low, high = uvs.min(axis=0), uvs.max(axis=0)
         result.append(Island(index, face_split[index], float(uv_area[index]), float(area_3d[index]),
-                             (float(low[0]), float(low[1]), float(high[0]), float(high[1]))))
+                             (float(low[0]), float(low[1]), float(high[0]), float(high[1])), corner_split[index]))
     return result
-
-
-def _corners_of(data: _Data, island: int) -> Ints:
-    return np.flatnonzero(data.island[data.face_of] == island)
 
 
 def _selection(found: list[Island], chosen: Sequence[int] | None) -> list[Island]:
@@ -161,12 +159,12 @@ def _selection(found: list[Island], chosen: Sequence[int] | None) -> list[Island
         return found
     if isinstance(chosen, str | bytes):
         raise TypeError("islands must be a sequence of island indices")
-    picked: list[Island] = []
+    picked: dict[int, Island] = {}  # each once, in the order asked
     for index in chosen:
         if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(found):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
             raise ValueError(f"no island {index!r}; there are {len(found)}")
-        picked.append(found[index])
-    return picked
+        _ = picked.setdefault(index, found[index])
+    return list(picked.values())
 
 
 def _texture_size(texture_size: int) -> int:
@@ -238,7 +236,7 @@ def set_texel_density(obj: bpy.types.Object, px_per_m: float, texture_size: int,
         if current is None:
             skipped.append((island.index, "no UV or 3D area"))
             continue
-        corners = _corners_of(data, island.index)
+        corners = island.corners
         u0, v0, u1, v1 = island.bbox
         centre = np.array([(u0 + u1) * 0.5, (v0 + v1) * 0.5])
         data.uvs[corners] = centre + (data.uvs[corners] - centre) * (px_per_m / current)
@@ -277,12 +275,13 @@ def _grid(data: _Data, island: Island, adjacency: dict[int, list[int]]) -> dict[
     faces = [int(f) for f in island.faces]
     if any(data.counts[f] != 4 for f in faces):
         return "not all quads"
-    corners = _corners_of(data, island.index)
-    verts = data.corner_verts[corners]
-    for vert in np.unique(verts):
-        uvs = data.uvs[corners[verts == vert]]
-        if np.abs(uvs - uvs[0]).max() >= _UV_EPS:
-            return "a vertex has two UVs in the island (a slit)"
+    # Each vertex one UV: the spread of its corners' UVs, per vertex.
+    order = np.argsort(data.corner_verts[island.corners], kind="stable")
+    verts = data.corner_verts[island.corners[order]]
+    starts = np.flatnonzero(np.r_[True, verts[1:] != verts[:-1]])
+    uvs = data.uvs[island.corners[order]]
+    if (np.maximum.reduceat(uvs, starts, axis=0) - np.minimum.reduceat(uvs, starts, axis=0)).max() >= _UV_EPS:
+        return "a vertex has two UVs in the island (a slit)"
 
     def quad(face: int) -> list[int]:
         start = int(data.starts[face])
@@ -384,7 +383,7 @@ def straighten(obj: bpy.types.Object, uv_map: str | None = None, islands: Sequen
                         strict=True))
         v_at = dict(zip(rows, np.concatenate(([0.0], np.cumsum([np.mean(height.get(j, [0.0])) for j in rows[:-1]]))),
                         strict=True))
-        corners = _corners_of(data, island.index)
+        corners = island.corners
         verts = data.corner_verts[corners]
         cells = np.array([grid[int(v)] for v in verts], dtype=np.float64)
         laid = np.array([[u_at[int(i)], v_at[int(j)]] for i, j in cells])
@@ -463,47 +462,54 @@ def _upright(points: Floats) -> float:
 def _skyline(sizes: Floats, order: list[int]) -> Floats | None:
     """Bottom-left skyline placement of rectangles (w, h) in the unit square, or None if they do
     not fit. Returns each rectangle's lower-left corner."""
-    skyline: list[list[float]] = [[0.0, 0.0, 1.0]]  # x, y, width
+    # The skyline as segments from left to right, x their starts, no two neighbours at one height.
+    xs, ys, ws = [0.0], [0.0], [1.0]
     placed = np.zeros((len(sizes), 2))
     eps = 1e-12
+    widths, heights = sizes[:, 0].tolist(), sizes[:, 1].tolist()
     for index in order:
-        w, h = float(sizes[index, 0]), float(sizes[index, 1])
-        best: tuple[float, float, int] | None = None
-        for start in range(len(skyline)):
-            x = skyline[start][0]
+        w, h = widths[index], heights[index]
+        # The lowest place, leftmost among equals: what rests on the segments from each start.
+        best_y, best_x, best_start = math.inf, 0.0, -1
+        for start in range(len(xs)):
+            x = xs[start]
             if x + w > 1.0 + eps:
                 break
-            y, reach, k = 0.0, x + w, start
-            while k < len(skyline) and skyline[k][0] < reach - eps:
-                y = max(y, skyline[k][1])
-                k += 1
-            if y + h <= 1.0 + eps and (best is None or (y, x) < (best[0], best[1])):
-                best = (y, x, start)
-        if best is None:
-            return None
-        y, x, _start = best
-        placed[index] = (x, y)
-        # Raise the skyline under the new rectangle.
-        top, right = y + h, x + w
-        updated: list[list[float]] = []
-        for sx, sy, sw in skyline:
-            end = sx + sw
-            if end <= x + eps or sx >= right - eps:
-                updated.append([sx, sy, sw])
+            y = ys[start]
+            if y >= best_y:  # resting at least this high, further right: no better
                 continue
-            if sx < x - eps:
-                updated.append([sx, sy, x - sx])
-            if end > right + eps:
-                updated.append([right, sy, end - right])
-        updated.append([x, top, w])
-        updated.sort(key=lambda segment: segment[0])
-        merged: list[list[float]] = []
-        for segment in updated:
-            if merged and abs(merged[-1][1] - segment[1]) <= eps:
-                merged[-1][2] += segment[2]
+            reach, k = x + w - eps, start + 1
+            while k < len(xs) and xs[k] < reach:
+                if ys[k] > y:
+                    y = ys[k]
+                    if y >= best_y:
+                        break
+                k += 1
+            if y < best_y and y + h <= 1.0 + eps:
+                best_y, best_x, best_start = y, x, start
+        if best_start < 0:
+            return None
+        placed[index] = (best_x, best_y)
+        # Raise the segments under the new rectangle: they end at the first starting at its right
+        # side or after; the last of them may stick out past it.
+        right, end = best_x + w, best_start
+        while end < len(xs) and xs[end] < right - eps:
+            end += 1
+        segments = [(best_x, best_y + h, w)]
+        tail = xs[end - 1] + ws[end - 1]
+        if tail > right + eps:
+            segments.append((right, ys[end - 1], tail - right))
+        xs[best_start:end] = [segment[0] for segment in segments]
+        ys[best_start:end] = [segment[1] for segment in segments]
+        ws[best_start:end] = [segment[2] for segment in segments]
+        # Merge neighbours at one height around the change.
+        k = max(best_start - 1, 0)
+        while k + 1 < len(xs) and k <= best_start + len(segments):
+            if abs(ys[k] - ys[k + 1]) <= eps:
+                ws[k] += ws[k + 1]
+                del xs[k + 1], ys[k + 1], ws[k + 1]
             else:
-                merged.append(segment)
-        skyline = merged
+                k += 1
     return placed
 
 
@@ -512,7 +518,8 @@ def pack(objects: Sequence[bpy.types.Object], uv_map: str | None = None, *, text
     """
     Pack the UV islands of ``objects`` together into the 0..1 square: deterministic bottom-left
     skyline placement of the islands' bounding rectangles, with one scale for all, as large as
-    fits. Objects sharing a mesh are packed once.
+    fits (to within 0.1 %). Objects sharing a mesh are packed once, their world areas measured
+    with the first one's transform.
 
     :param uv_map: The UV map of every mesh (default each one's active map).
     :param margin_px: Pixels between islands at ``texture_size`` (half that to the square's edges).
@@ -543,7 +550,7 @@ def pack(objects: Sequence[bpy.types.Object], uv_map: str | None = None, *, text
     ratio = total_uv / total_3d if total_3d > 0.0 else 0.0
     for data in datas:
         for island in _islands(data):
-            corners = _corners_of(data, island.index)
+            corners = island.corners
             points = data.uvs[corners].copy()
             if not keep_density and ratio > 0.0 and island.uv_area > 0.0 and island.area_3d > 0.0:
                 points *= math.sqrt(ratio / (island.uv_area / island.area_3d))
@@ -571,7 +578,7 @@ def pack(objects: Sequence[bpy.types.Object], uv_map: str | None = None, *, text
             best, low = (scale, placed), scale
         else:
             high = scale
-        if high - low <= high * 1e-6:
+        if high - low <= high * 1e-3:  # within 0.1 % of the largest scale
             break
         scale = (low + high) * 0.5
     if best is None:
