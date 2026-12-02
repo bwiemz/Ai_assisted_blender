@@ -15,6 +15,7 @@ import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
+from mathutils import Matrix
 
 Positions = npt.NDArray[np.float64]
 
@@ -157,6 +158,60 @@ class ProxyNormalsTest(unittest.TestCase):
         _ = agent.normals.from_proxy(moved, "OBJECT", proxy_object=sphere)
         self.assertLess(float(angles(corner_normals(mesh_of(moved)), corner_positions(mesh_of(moved))).max()), 2.0)
 
+    def test_object_proxy_in_transformed_spaces(self) -> None:
+        # A rotated, unevenly scaled sphere under a rotated, unevenly scaled flat plane: every
+        # corner takes the plane's world normal, carried into the sphere's object space.
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=8, radius=0.5, location=(0.3, -0.2, 0.1),
+                                             rotation=(0.5, 0.0, 0.8))
+        obj = bpy.context.active_object
+        assert obj is not None
+        obj.scale = (1.0, 2.0, 0.5)  # the operator's scale= would go into the mesh, not the object
+        bpy.ops.object.shade_smooth()
+        bpy.ops.mesh.primitive_plane_add(size=10.0, location=(0.0, 0.0, 3.0), rotation=(0.35, -0.6, 0.2))
+        plane = bpy.context.active_object
+        assert plane is not None
+        plane.scale = (3.0, 0.5, 1.0)
+        # Tilt the plane inside its mesh, so its normal is off the scale axes (where M and its
+        # inverse transpose would agree).
+        tilt = Matrix.Rotation(0.8, 4, 'X')
+        mesh_of(plane).transform(tilt)
+        bpy.context.view_layer.update()
+        changed = agent.normals.from_proxy(obj, "OBJECT", proxy_object=plane)
+        self.assertEqual(changed, len(mesh_of(obj).loops))
+        plane_m = np.array(plane.matrix_world)[:3, :3]
+        world = np.linalg.inv(plane_m).T @ (np.array(tilt)[:3, :3] @ np.array([0.0, 0.0, 1.0]))
+        expected = np.array(obj.matrix_world)[:3, :3].T @ world
+        error = angles(corner_normals(mesh_of(obj)), np.tile(expected, (len(mesh_of(obj).loops), 1)))
+        self.assertLess(float(error.max()), 0.05)
+
+    def test_object_proxy_keeps_flat_shading(self) -> None:
+        # Near the middle of the +X face of a flat cube, the proxy normal is the face's, not the
+        # smooth corner normals interpolated (up to 11 degrees off here).
+        bpy.ops.mesh.primitive_cube_add(size=2.0)
+        cube = bpy.context.active_object
+        assert cube is not None
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=8, radius=0.2, location=(0.7, 0.0, 0.0))
+        ball = bpy.context.active_object
+        assert ball is not None
+        # The ball itself smooth: Blender stores custom normals on flat faces less exactly (0.4°).
+        bpy.ops.object.shade_smooth()
+        bpy.context.view_layer.update()
+        _ = agent.normals.from_proxy(ball, "OBJECT", proxy_object=cube)
+        normals = corner_normals(mesh_of(ball))
+        self.assertLess(float(angles(normals, np.tile([1.0, 0.0, 0.0], (len(normals), 1))).max()), 0.05)
+
+    def test_starts_from_existing_custom_normals(self) -> None:
+        obj = noisy_ellipsoid()
+        mesh = mesh_of(obj)
+        up = np.tile([0.0, 0.0, 1.0], (len(mesh.loops), 1))
+        mesh.normals_split_custom_set(up.tolist())
+        mesh.update()
+        _ = agent.normals.from_proxy(obj, center=(0.0, 0.0, 0.0), radii=tuple(RADII), strength=0.5)
+        target = ellipsoid_normal(corner_positions(mesh))
+        arc = angles(target, up)
+        clear = arc < 170.0  # nearly opposite normals have no well-defined arc
+        np.testing.assert_allclose(angles(corner_normals(mesh), up)[clear], 0.5 * arc[clear], atol=0.1)
+
     def test_bad_input(self) -> None:
         obj = noisy_ellipsoid()
         with self.assertRaises(ValueError):
@@ -202,6 +257,34 @@ class TransferTest(unittest.TestCase):
         self.assertEqual(len(target.modifiers), 0)
         self.assertEqual(len(bpy.data.objects), 2)
 
+    def test_transfer_into_a_transformed_posed_target(self) -> None:
+        # The target is rotated and unevenly scaled, and a shape key bends it out of shape; the
+        # source is the same ellipsoid placed in the target's space. Normals come from the rest
+        # shape, in the target's object space.
+        target = noisy_ellipsoid()
+        target.location = (2.0, -1.0, 0.5)
+        target.rotation_euler = (0.3, 0.2, 0.9)
+        target.scale = (1.0, 0.6, 1.4)
+        mesh = mesh_of(target)
+        _ = target.shape_key_add(name="Basis", from_mix=False)
+        posed = target.shape_key_add(name="squash", from_mix=False)
+        co = np.zeros(len(mesh.vertices) * 3)
+        mesh.vertices.foreach_get("co", co)
+        squashed = co.reshape(-1, 3) * np.array([1.6, 1.0, 0.4])
+        posed.data.foreach_set("co", squashed.reshape(-1))
+        posed.value = 1.0
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=96, ring_count=48, radius=1.0)
+        source = bpy.context.active_object
+        assert source is not None
+        bpy.ops.object.shade_smooth()
+        bpy.context.view_layer.update()
+        source.matrix_world = target.matrix_world @ Matrix.Diagonal((*RADII.tolist(), 1.0))
+        bpy.context.view_layer.update()
+        agent.normals.transfer(source, target)
+        error = angles(corner_normals(mesh), ellipsoid_normal(corner_positions(mesh)))
+        self.assertLess(float(error.max()), 3.0)
+        self.assertEqual(posed.value, 1.0)
+
 
 class OutlineNormalsTest(unittest.TestCase):
     @override
@@ -219,6 +302,9 @@ class OutlineNormalsTest(unittest.TestCase):
         expected = np.sign(corner_positions(mesh)) / math.sqrt(3.0)
         np.testing.assert_allclose(decoded, expected, atol=1e-5)
         np.testing.assert_allclose(colors[:, 3], 1.0)
+        # Shader data, not a vertex colour: the mesh's active and render colour stay unset.
+        self.assertEqual(mesh.color_attributes.active_color_name, "")
+        self.assertEqual(mesh.color_attributes.default_color_name, "")
 
     def test_normals_are_angle_weighted(self) -> None:
         # Poking the top face puts it into every top corner twice (two triangles of 45 degrees):
@@ -260,15 +346,22 @@ class OutlineNormalsTest(unittest.TestCase):
 
     def test_uv_target_and_unreal_flip(self) -> None:
         cube = split_cube()
+        mesh = mesh_of(cube)
+        second = mesh.uv_layers.new(name="Second")
+        assert second is not None
+        mesh.uv_layers.active = second  # active "Second", render "UVMap"
         name = agent.normals.smooth_normals_to_attribute(cube, encoding="OBJECT", target="UV", for_unreal=False)
         self.assertEqual(name, "OutlineNormal_XY")
-        mesh = mesh_of(cube)
         expected = np.sign(corner_positions(mesh)) / math.sqrt(3.0)
         np.testing.assert_allclose(uv_values(mesh, "OutlineNormal_XY"), expected[:, :2], atol=1e-5)
         np.testing.assert_allclose(uv_values(mesh, "OutlineNormal_Z")[:, 0], expected[:, 2], atol=1e-5)
         _ = agent.normals.smooth_normals_to_attribute(cube, encoding="OBJECT", target="UV")  # for Unreal
         np.testing.assert_allclose(uv_values(mesh, "OutlineNormal_XY")[:, 1], 1.0 - expected[:, 1], atol=1e-5)
-        self.assertEqual(len(mesh.uv_layers), 3)  # UVMap and the two, rewritten in place
+        self.assertEqual(len(mesh.uv_layers), 4)  # UVMap, Second and the two, rewritten in place
+        active = mesh.uv_layers.active
+        assert active is not None
+        self.assertEqual(active.name, "Second")
+        self.assertEqual([uv.name for uv in mesh.uv_layers if uv.active_render], ["UVMap"])
 
     def test_rerun_keeps_the_alpha_channel(self) -> None:
         cube = split_cube()
@@ -285,6 +378,12 @@ class OutlineNormalsTest(unittest.TestCase):
             _ = agent.normals.smooth_normals_to_attribute(cube, target="TEXTURE")
         with self.assertRaises(ValueError):
             _ = agent.normals.smooth_normals_to_attribute(cube, uv_map="missing")
+        mesh = mesh_of(cube)
+        for i in range(6):
+            _ = mesh.uv_layers.new(name=f"Extra{i}")
+        with self.assertRaises(ValueError):  # 7 maps: no room for two more
+            _ = agent.normals.smooth_normals_to_attribute(cube, encoding="OBJECT", target="UV")
+        self.assertEqual(len(mesh.uv_layers), 7)
 
 
 class PaintAttributeTest(unittest.TestCase):

@@ -57,6 +57,16 @@ def _positions(mesh: bpy.types.Mesh) -> Array:
     return co.reshape(-1, 3)
 
 
+def _rest_positions(mesh: bpy.types.Mesh) -> Array:
+    """Vertex positions of the rest shape: the basis key's when the mesh has shape keys."""
+    keys = mesh.shape_keys
+    if keys is None:
+        return _positions(mesh)
+    co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
+    keys.reference_key.data.foreach_get("co", co)
+    return co.reshape(-1, 3)
+
+
 def _corner_verts(mesh: bpy.types.Mesh) -> npt.NDArray[np.int32]:
     verts = np.zeros(len(mesh.loops), dtype=np.int32)
     mesh.loops.foreach_get("vertex_index", verts)
@@ -189,10 +199,11 @@ def from_proxy(
         vertices' bounding box.
     :param mask_group: Vertex group weighting the effect; None for all vertices.
     :param strength: 0-1, scales every weight.
-    :return: How many corners changed (weight times strength above 0).
+    :return: How many corners turned (weight times strength above 0, and a proxy normal there:
+        the centre of a sphere or ellipsoid has none).
     :raises TypeError: If ``obj`` is not a mesh object.
     :raises ValueError: For an unknown proxy, a missing ``proxy_object`` or group, radii that are
-        not positive, a strength outside 0-1, or an object in Edit mode.
+        not positive, a strength outside 0-1, or an object or proxy in Edit mode.
     """
     mesh = _mesh(obj)
     if proxy not in PROXIES:
@@ -201,6 +212,9 @@ def from_proxy(
         raise ValueError('pass proxy_object with proxy="OBJECT" (and only then)')
     if proxy_object is not None and proxy_object == obj:
         raise ValueError("an object cannot be its own proxy")
+    if proxy_object is not None and proxy_object.mode == 'EDIT':
+        raise ValueError(f"the proxy {proxy_object.name!r} is in Edit mode, whose changes live in a "
+                         "separate copy; switch to Object mode first")
     if not 0.0 <= strength <= 1.0:
         raise ValueError(f"strength must be between 0 and 1, not {strength}")
     if radii is not None and not all(float(r) > 0.0 for r in radii):
@@ -208,7 +222,7 @@ def from_proxy(
 
     weights = (_group_weights(obj, mesh, mask_group) if mask_group is not None
                else np.ones(len(mesh.vertices))) * strength
-    co = _positions(mesh)
+    co = _rest_positions(mesh)
     verts = _corner_verts(mesh)
     t = weights[verts]
     changed = t > 0.0
@@ -239,7 +253,7 @@ def from_proxy(
     result = current.copy()
     result[usable] = _slerp(current[usable], target[usable], t[usable])
     _set_custom_normals(mesh, result)
-    return int(changed.sum())
+    return int(usable.sum())
 
 
 def transfer(
@@ -254,7 +268,8 @@ def transfer(
     custom normals, nearest face interpolated, in world space), without leaving a modifier.
 
     Use a smooth, simple source (a sculpted face proxy, a smoothed copy) to clean up shading on
-    a detailed mesh.
+    a detailed mesh. The target is measured in its rest shape (its basis key), whatever its
+    shape key values; the source as it is evaluated now.
 
     :param mask_group: Vertex group of the target weighting the transfer; None for all.
     :param mix: 0-1, how far toward the source's normals.
@@ -278,6 +293,9 @@ def transfer(
     try:
         bpy.context.scene.collection.objects.link(temp)
         temp.matrix_world = target_obj.matrix_world.copy()
+        # The rest shape only: normals from a posed shape would be wrong at rest.
+        temp.show_only_shape_key = True
+        temp.active_shape_key_index = 0
         modifier = temp.modifiers.new("transfer", 'DATA_TRANSFER')
         assert isinstance(modifier, bpy.types.DataTransferModifier)
         modifier.object = source_obj
@@ -312,23 +330,27 @@ def transfer(
 def _smooth_corner_normals(mesh: bpy.types.Mesh) -> Array:
     """Per corner: the angle-weighted average of the face normals around its position (corners
     of split vertices at the same place share it)."""
-    co = _positions(mesh)
+    co = _rest_positions(mesh)
     verts = _corner_verts(mesh)
     starts = np.zeros(len(mesh.polygons), dtype=np.int32)
     sizes = np.zeros(len(mesh.polygons), dtype=np.int32)
     mesh.polygons.foreach_get("loop_start", starts)
     mesh.polygons.foreach_get("loop_total", sizes)
-    face_normals = np.zeros(len(mesh.polygons) * 3, dtype=np.float64)
-    mesh.polygons.foreach_get("normal", face_normals)
-    face_normals = face_normals.reshape(-1, 3)
 
     face = np.repeat(np.arange(len(starts)), sizes)
     offset = np.arange(len(verts)) - starts[face]
     following = starts[face] + (offset + 1) % sizes[face]
     preceding = starts[face] + (offset - 1) % sizes[face]
-    e1 = _normalized(co[verts[following]] - co[verts])
-    e2 = _normalized(co[verts[preceding]] - co[verts])
-    angle = np.arccos(np.clip((e1 * e2).sum(axis=1), -1.0, 1.0))
+    # Face normals of the rest shape (Newell's method: right for n-gons that are not flat).
+    face_normals = np.zeros((len(starts), 3))
+    np.add.at(face_normals, face, np.cross(co[verts], co[verts[following]]))
+    face_normals = _normalized(face_normals)
+    d1 = co[verts[following]] - co[verts]
+    d2 = co[verts[preceding]] - co[verts]
+    cos = (_normalized(d1) * _normalized(d2)).sum(axis=1)
+    # A corner on a zero-length edge has no angle: it adds nothing.
+    real = (np.linalg.norm(d1, axis=1) > 1e-12) & (np.linalg.norm(d2, axis=1) > 1e-12)
+    angle = np.where(real, np.arccos(np.clip(cos, -1.0, 1.0)), 0.0)
 
     size = float(np.linalg.norm(co.max(axis=0) - co.min(axis=0))) or 1.0
     _keys, place = np.unique(np.round(co / (1e-6 * size)), axis=0, return_inverse=True)
@@ -363,10 +385,15 @@ def _attribute(mesh: bpy.types.Mesh, name: str) -> bpy.types.Attribute | None:
 
 def _color_attribute(mesh: bpy.types.Mesh, name: str) -> bpy.types.FloatColorAttribute | bpy.types.ByteColorAttribute:
     """The colour attribute ``name`` (corner or point domain), made as a float corner one
-    (black, alpha 1) when missing."""
+    (black, alpha 1) when missing. A new one does not become the mesh's active or render colour
+    (shader data is not a vertex colour to show or export as COLOR_0)."""
     attribute = _attribute(mesh, name)
     if attribute is None:
-        made = mesh.color_attributes.new(name, 'FLOAT_COLOR', 'CORNER')
+        colors = mesh.color_attributes
+        active, default = colors.active_color_name, colors.default_color_name
+        made = colors.new(name, 'FLOAT_COLOR', 'CORNER')
+        colors.active_color_name = active
+        colors.default_color_name = default
         assert isinstance(made, bpy.types.FloatColorAttribute)
         black = np.zeros((len(made.data), 4))
         black[:, 3] = 1.0
@@ -380,16 +407,12 @@ def _color_attribute(mesh: bpy.types.Mesh, name: str) -> bpy.types.FloatColorAtt
 
 
 def _uv_layer(mesh: bpy.types.Mesh, name: str) -> bpy.types.MeshUVLoopLayer:
+    # A new map becomes the active and render one only on a mesh without any (Blender's rule).
     layer = mesh.uv_layers.get(name)
     if layer is None:
-        active, render = mesh.uv_layers.active_index, next(
-            (i for i, uv in enumerate(mesh.uv_layers) if uv.active_render), -1)
         layer = mesh.uv_layers.new(name=name, do_init=False)
         if layer is None:
             raise ValueError(f"{mesh.name!r} cannot take another UV map (at most 8)")
-        mesh.uv_layers.active_index = max(active or 0, 0)
-        if render >= 0:
-            mesh.uv_layers[render].active_render = True
     return layer
 
 
@@ -416,8 +439,8 @@ def smooth_normals_to_attribute(
     :param for_unreal: With target "UV", store v as 1 - v, which Unreal's import flips back.
     :return: The attribute or (with "UV") the xy UV map's name.
     :raises TypeError: If ``obj`` is not a mesh object.
-    :raises ValueError: For unknown options, a missing UV map, n-gons with "TANGENT" or an
-        attribute of that name with another type.
+    :raises ValueError: For unknown options, a missing UV map, n-gons with "TANGENT", an
+        attribute of that name with another type, or no room for two more UV maps (at most 8).
     """
     mesh = _mesh(obj)
     if encoding not in _ENCODINGS:
@@ -460,6 +483,11 @@ def smooth_normals_to_attribute(
     if for_unreal:
         xy[:, 1] = 1.0 - xy[:, 1]
         z[:, 1] = 1.0 - z[:, 1]
+    names = (f"{name}_XY", f"{name}_Z")
+    missing = sum(1 for n in names if mesh.uv_layers.get(n) is None)
+    if len(mesh.uv_layers) + missing > 8:
+        raise ValueError(f"{mesh.name!r} has {len(mesh.uv_layers)} UV maps and cannot take {missing} more "
+                         "(at most 8)")
     # Both layers first: adding the second may reallocate the first's data.
     _ = _uv_layer(mesh, f"{name}_XY")
     _ = _uv_layer(mesh, f"{name}_Z")
