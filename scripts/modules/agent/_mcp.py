@@ -1,0 +1,213 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+Entry points for BlenderAgent's MCP server (``tools/agent/mcp_server``), called over the
+Agent MCP Bridge. Every function takes and returns JSON-compatible values and refers to data
+by name, so a tool call is one line of generated code; errors are raised as exceptions whose
+last traceback line is the message the client sees.
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import tempfile
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+import bpy
+
+from . import checkpoint as _checkpoint
+from . import docs as _docs
+from . import health as _health
+from . import schema as _schema
+from . import snapshot as _snapshot
+
+__all__ = (
+    "api_reference",
+    "build_node_tree",
+    "checkpoint",
+    "mesh_health",
+    "node_schema",
+    "resolve_object",
+    "rna_schema",
+    "snapshot",
+)
+
+#: Largest contact sheet returned to a client, in pixels (keeps MCP messages small).
+_MAX_SHEET_PIXELS = 4_000_000
+
+
+def resolve_object(name: str) -> bpy.types.Object:
+    """The object called ``name``; ValueError listing close names when there is none."""
+    obj = bpy.data.objects.get(name)
+    if obj is None:
+        names = list(bpy.data.objects.keys())
+        raise ValueError(f"no object named {name!r}{_schema.suggest(name, names)}")
+    return obj
+
+
+def mesh_health(
+    object_name: str,
+    *,
+    evaluated: bool = True,
+    uv_map: str | None = None,
+    check_uv: bool = True,
+    texture_size: int = 0,
+    self_intersections: bool = True,
+    max_pairs: int = 100,
+) -> dict[str, Any]:
+    """``agent.health.report`` for the object called ``object_name``."""
+    return _health.report(
+        resolve_object(object_name),
+        evaluated=evaluated,
+        uv_map=uv_map,
+        check_uv=check_uv,
+        texture_size=texture_size,
+        self_intersections=self_intersections,
+        max_pairs=max_pairs,
+    )
+
+
+def snapshot(
+    objects: Sequence[str],
+    *,
+    views: Sequence[str] = _snapshot.DEFAULT_VIEWS,
+    modes: Sequence[str] = ("CLAY",),
+    size: int = 384,
+    wire: bool = True,
+    attribute: str | None = None,
+    uv_map: str | None = None,
+) -> dict[str, Any]:
+    """
+    A contact sheet (one row per mode, one column per view) as base64 PNG.
+
+    :return: {"png_base64", "width", "height", "cells": [[view, mode], ...]}.
+    """
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    if size < 32:
+        raise ValueError(f"size {size} is too small (minimum 32)")
+    cells = max(1, len(views)) * max(1, len(modes))
+    if cells * size * size > _MAX_SHEET_PIXELS:
+        raise ValueError(f"{len(modes)} modes x {len(views)} views at {size} px exceeds "
+                         f"{_MAX_SHEET_PIXELS} pixels; lower size or ask for fewer views")
+    resolved = [resolve_object(name) for name in objects]
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_snapshot_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        info = _snapshot.multiview(resolved, views=views, modes=modes, size=size, wire=wire,
+                                   attribute=attribute, uv_map=uv_map, filepath=str(path))
+        png = path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+    return {
+        "png_base64": base64.b64encode(png).decode("ascii"),
+        "width": info["width"],
+        "height": info["height"],
+        "cells": info["cells"],
+    }
+
+
+def node_schema(
+    tree_type: str = "ShaderNodeTree", node_type: str | None = None, search: str | None = None
+) -> dict[str, Any]:
+    """
+    Node types of a tree type, or the full schema of one node type.
+
+    :param node_type: When given, return its inputs, outputs and properties.
+    :param search: Without ``node_type``, keep only types whose idname or label contains this
+        text (case ignored).
+    """
+    types = _schema.node_types(tree_type)
+    if node_type is not None:
+        if node_type not in types:
+            raise _schema.SchemaError(f"unknown node type {node_type!r} for {tree_type}"
+                                      f"{_schema.suggest(node_type, types)}")
+        return types[node_type]
+    needle = (search or "").lower()
+    listing = [
+        {"bl_idname": idname, "name": info["name"]}
+        for idname, info in types.items()
+        if needle in idname.lower() or needle in str(info["name"]).lower()
+    ]
+    return {"tree_type": tree_type, "count": len(listing), "node_types": listing}
+
+
+def rna_schema(struct: str | None = None, enum_path: str | None = None) -> dict[str, Any]:
+    """Properties and functions of ``bpy.types.<struct>``, or the valid items of an enum."""
+    if (struct is None) == (enum_path is None):
+        raise ValueError("give exactly one of struct (e.g. 'Object') or enum_path (e.g. 'scene.render.engine')")
+    if enum_path is not None:
+        return {"enum_path": enum_path, "items": _schema.enum_items(enum_path)}
+    assert struct is not None
+    return _schema.rna_struct(struct)
+
+
+def build_node_tree(
+    spec: dict[str, Any],
+    *,
+    material: str | None = None,
+    node_group: str | None = None,
+    tree_type: str = "ShaderNodeTree",
+    clear: bool = True,
+) -> dict[str, Any]:
+    """
+    ``agent.schema.build_node_tree`` on a material or node group, created when missing.
+
+    The file is left unchanged when the spec is invalid (the build runs in a transaction).
+    """
+    if (material is None) == (node_group is None):
+        raise ValueError("give exactly one of material or node_group")
+    try:
+        with _checkpoint.transaction():
+            target: bpy.types.Material | bpy.types.NodeTree
+            if material is not None:
+                target = bpy.data.materials.get(material) or bpy.data.materials.new(material)
+            else:
+                assert node_group is not None
+                existing = bpy.data.node_groups.get(node_group)
+                if existing is None:
+                    if tree_type not in _schema.TREE_TYPES:
+                        raise _schema.SchemaError(f"unknown tree type {tree_type!r}"
+                                                  f"{_schema.suggest(tree_type, _schema.TREE_TYPES)}")
+                    created = bpy.data.node_groups.new(node_group, tree_type)
+                    if created is None:
+                        raise RuntimeError(f"could not create node group {node_group!r}")
+                    existing = created
+                target = existing
+            nodes = _schema.build_node_tree(target, spec, clear=clear)
+            result = {"target": target.name, "nodes": sorted(nodes)}
+    except _checkpoint.RolledBack as ex:
+        # Report the real problem; the rollback itself is the expected outcome.
+        raise ex.original from None
+    return result
+
+
+def checkpoint(
+    action: Literal["push", "restore", "drop", "list", "clear"], name: str | None = None
+) -> dict[str, Any]:
+    """Push, restore, drop, list or clear in-memory checkpoints; always returns the list."""
+    if action == "push":
+        name = _checkpoint.push(name)
+    elif action in {"restore", "drop"}:
+        if not name:
+            raise ValueError(f"{action} needs a checkpoint name")
+        (_checkpoint.restore if action == "restore" else _checkpoint.drop)(name)
+    elif action == "clear":
+        _checkpoint.clear()
+    elif action != "list":
+        raise ValueError(f"unknown action {action!r}; actions: push, restore, drop, list, clear")
+    listing = [{"name": n, "bytes": size} for n, size in _checkpoint.list()]
+    return {"action": action, "name": name, "checkpoints": listing}
+
+
+def api_reference(topic: str | None = None) -> dict[str, str]:
+    """``agent.docs(topic)``: the toolkit overview, a module listing, or one function."""
+    return {"topic": topic or "", "text": _docs(topic)}

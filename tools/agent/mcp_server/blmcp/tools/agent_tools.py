@@ -1,0 +1,169 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""
+BlenderAgent tools: mesh health, snapshots, live schema, validated node trees, checkpoints and
+the agent toolkit reference. Each one calls ``agent._mcp`` in the connected build.
+"""
+
+__all__ = (
+    "register",
+)
+
+import base64
+from typing import Any, Literal, cast
+
+from mcp.server.fastmcp import FastMCP, Image  # pylint: disable=import-error,no-name-in-module
+from mcp.types import ToolAnnotations  # pylint: disable=import-error,no-name-in-module
+
+from blmcp.tools_helpers.agent_call import call_agent
+
+View = Literal["front", "back", "right", "left", "top", "bottom", "three_quarter"]
+Mode = Literal["CLAY", "NORMAL", "ATTRIBUTE", "UV_CHECKER", "ISLANDS", "DEPTH"]
+TreeType = Literal["ShaderNodeTree", "GeometryNodeTree", "CompositorNodeTree", "TextureNodeTree"]
+
+
+def _as_dict(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise TypeError(f"expected a dict from Blender, got {type(value).__name__}")
+    return cast("dict[str, Any]", value)
+
+
+def register(mcp: FastMCP) -> None:
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Mesh Health", readOnlyHint=True))
+    def agent_mesh_health(
+        object_name: str,
+        evaluated: bool = True,
+        uv_map: str | None = None,
+        check_uv: bool = True,
+        texture_size: int = 0,
+        self_intersections: bool = True,
+        max_pairs: int = 100,
+    ) -> dict[str, Any]:
+        """
+        Report everything that makes a mesh unfit for production, in one call.
+
+        Counts: verts, edges, faces, tris, quads, ngons; poles {"3", "5", "6+"} (interior
+        vertices whose valence is not 4); boundary, non-manifold and wire edges; loose verts;
+        degenerate faces; inconsistently wound edges; islands; self-intersecting face pairs
+        (``self_intersections.pairs`` and a sample). ``uv`` (unless ``check_uv`` is false):
+        islands, flipped, overlapping, out-of-bounds and zero-area faces, texel density
+        (pixels per metre at ``texture_size``, world scale applied) and area distortion.
+
+        ``evaluated`` inspects the result of modifiers; ``uv_map`` defaults to the active map.
+        """
+        return _as_dict(call_agent("mesh_health", {
+            "object_name": object_name, "evaluated": evaluated, "uv_map": uv_map,
+            "check_uv": check_uv, "texture_size": texture_size,
+            "self_intersections": self_intersections, "max_pairs": max_pairs,
+        }))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Multi-View Snapshot", readOnlyHint=True))
+    def agent_snapshot(
+        objects: list[str],
+        views: list[View] | None = None,
+        modes: list[Mode] | None = None,
+        size: int = 320,
+        wire: bool = True,
+        attribute: str | None = None,
+        uv_map: str | None = None,
+    ) -> Image:
+        """
+        Render a contact sheet of the objects' evaluated geometry (CPU, no window needed).
+
+        Layout: one row per mode (top to bottom, in the order given), one column per view
+        (left to right). Default views: front, right, back, left, top, three_quarter; default
+        mode: CLAY. Views use Blender axes (front looks along +Y).
+
+        Modes: CLAY (back faces tinted red: flipped normals show up), NORMAL (object normal
+        as colour), ATTRIBUTE (``attribute``: float on a blue-to-red ramp, or a colour
+        attribute), UV_CHECKER (``uv_map``), ISLANDS (one colour per mesh island), DEPTH.
+        ``wire`` draws edges at partial opacity. At most 4 Mpixel in total.
+        """
+        args: dict[str, object] = {"objects": objects, "size": size, "wire": wire,
+                                   "attribute": attribute, "uv_map": uv_map}
+        if views:
+            args["views"] = list(views)
+        if modes:
+            args["modes"] = list(modes)
+        result = _as_dict(call_agent("snapshot", args))
+        return Image(data=base64.b64decode(str(result["png_base64"])), format="png")
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Node Schema", readOnlyHint=True))
+    def agent_node_schema(
+        tree_type: TreeType = "ShaderNodeTree",
+        node_type: str | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Node types and their exact sockets, read from the running build (never guess names).
+
+        Without ``node_type``: the node types of ``tree_type`` (idname and label), filtered by
+        ``search``. With ``node_type``: its inputs and outputs (identifier, name, type,
+        default, enabled) and properties (type, default, enum items). Some sockets only
+        enable after a property changes (e.g. a Math node's operation).
+        """
+        return _as_dict(call_agent("node_schema", {
+            "tree_type": tree_type, "node_type": node_type, "search": search}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: RNA Schema", readOnlyHint=True))
+    def agent_rna_schema(struct: str | None = None, enum_path: str | None = None) -> dict[str, Any]:
+        """
+        Give ``struct`` (e.g. "Object", "SubsurfModifier") for its properties and functions,
+        or ``enum_path`` relative to ``bpy.context`` (e.g. "scene.render.engine") for the
+        enum values valid right now, including dynamic enums.
+        """
+        return _as_dict(call_agent("rna_schema", {"struct": struct, "enum_path": enum_path}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Build Node Tree", destructiveHint=True))
+    def agent_build_node_tree(
+        spec: dict[str, Any],
+        material: str | None = None,
+        node_group: str | None = None,
+        tree_type: TreeType = "ShaderNodeTree",
+        clear: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Build a material's or node group's nodes from a spec, validating every name.
+
+        Give exactly one of ``material`` or ``node_group`` (created when missing;
+        ``tree_type`` is used for a new node group). Spec::
+
+            {"nodes": {"bsdf": {"type": "ShaderNodeBsdfPrincipled", "location": [0, 0],
+                                "props": {...}, "inputs": {"Base Color": [1, 0, 0, 1]}},
+                       "out": {"type": "ShaderNodeOutputMaterial", "location": [300, 0]}},
+             "links": [["bsdf.BSDF", "out.Surface"]]}
+
+        Properties are set before inputs; sockets match by identifier or name. Any unknown
+        type, property, socket or enum value fails with the closest valid names, and the
+        file is left exactly as it was. ``clear`` removes existing nodes first.
+        """
+        return _as_dict(call_agent("build_node_tree", {
+            "spec": spec, "material": material, "node_group": node_group,
+            "tree_type": tree_type, "clear": clear}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Checkpoint", destructiveHint=True))
+    def agent_checkpoint(
+        action: Literal["push", "restore", "drop", "list", "clear"],
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        In-memory snapshots of the whole file (like undo steps, but named and kept).
+
+        push (name optional; replaces a same-named one), restore (name; the checkpoint stays),
+        drop (name), list, clear. Returns the remaining checkpoints with their sizes. At most
+        16 are kept (oldest dropped first). Restoring makes earlier object references stale.
+        """
+        return _as_dict(call_agent("checkpoint", {"action": action, "name": name}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Toolkit Reference", readOnlyHint=True))
+    def agent_api_reference(topic: str | None = None) -> str:
+        """
+        Reference for the ``agent`` Python package available in ``execute_blender_code``.
+
+        No topic: overview of the submodules. A submodule ("health", "snapshot", "schema",
+        "checkpoint", ...): its functions with one-line summaries. "module.function": the full
+        docstring. Prefer these functions to hand-written ``bpy`` code where one fits.
+        """
+        return str(_as_dict(call_agent("api_reference", {"topic": topic}))["text"])

@@ -28,6 +28,7 @@ __all__ = (
     "node_types",
     "rna_struct",
     "socket",
+    "suggest",
 )
 
 TreeType = Literal["ShaderNodeTree", "GeometryNodeTree", "CompositorNodeTree", "TextureNodeTree"]
@@ -44,7 +45,8 @@ class SchemaError(ValueError):
     """A node type, property, socket or enum value that does not exist in this Blender."""
 
 
-def _suggest(name: str, candidates: Iterable[str]) -> str:
+def suggest(name: str, candidates: Iterable[str]) -> str:
+    """Text like `` (closest: 'a', 'b')`` naming the candidates closest to ``name``; empty if none."""
     close = difflib.get_close_matches(name, list(candidates), n=3, cutoff=0.4)
     return f" (closest: {', '.join(repr(c) for c in close)})" if close else ""
 
@@ -133,7 +135,7 @@ def node_types(tree_type: str = "ShaderNodeTree") -> dict[str, dict[str, Any]]:
         node; changing a property (e.g. a Math node's operation) can enable other sockets.
     """
     if tree_type not in TREE_TYPES:
-        raise SchemaError(f"unknown tree type {tree_type!r}{_suggest(tree_type, TREE_TYPES)}")
+        raise SchemaError(f"unknown tree type {tree_type!r}{suggest(tree_type, TREE_TYPES)}")
     key = (tree_type, bpy.app.version, bpy.app.build_hash.decode())
     cached = _cache.get(key)
     if cached is not None:
@@ -179,7 +181,7 @@ def rna_struct(name: str) -> dict[str, Any]:
     """
     cls = getattr(bpy.types, name, None)
     if cls is None or not hasattr(cls, "bl_rna"):
-        raise SchemaError(f"no RNA struct {name!r}{_suggest(name, dir(bpy.types))}")
+        raise SchemaError(f"no RNA struct {name!r}{suggest(name, dir(bpy.types))}")
     rna = cls.bl_rna
     functions = []
     for func in rna.functions:
@@ -217,7 +219,7 @@ def enum_items(data_path: str) -> list[str]:
     props = owner.bl_rna.properties
     if prop_name not in props:
         raise SchemaError(f"{type(owner).__name__} has no property {prop_name!r}"
-                          f"{_suggest(prop_name, props.keys())}")
+                          f"{suggest(prop_name, props.keys())}")
     prop = props[prop_name]
     if prop.type != 'ENUM':
         raise SchemaError(f"{data_path} is a {prop.type} property, not an enum")
@@ -256,13 +258,13 @@ def socket(
     kind = "output" if output else "input"
     raise SchemaError(
         f"{node.bl_idname} ({node.name}) has no {kind} {name_or_identifier!r}"
-        f"{_suggest(name_or_identifier, names)}; {kind}s: {sorted(set(names))}")
+        f"{suggest(name_or_identifier, names)}; {kind}s: {sorted(set(names))}")
 
 
 def _set_property(node: bpy.types.Node, prop: str, value: Any) -> None:
     props = node.bl_rna.properties
     if prop not in props:
-        raise SchemaError(f"{node.bl_idname} has no property {prop!r}{_suggest(prop, props.keys())}")
+        raise SchemaError(f"{node.bl_idname} has no property {prop!r}{suggest(prop, props.keys())}")
     try:
         setattr(node, prop, value)
     except (TypeError, ValueError) as ex:
@@ -270,7 +272,7 @@ def _set_property(node: bpy.types.Node, prop: str, value: Any) -> None:
         if isinstance(rna_prop, bpy.types.EnumProperty):
             items = [i.identifier for i in rna_prop.enum_items]
             raise SchemaError(f"{node.bl_idname}.{prop} = {value!r} is invalid"
-                              f"{_suggest(str(value), items)}; valid: {items}") from ex
+                              f"{suggest(str(value), items)}; valid: {items}") from ex
         raise SchemaError(f"{node.bl_idname}.{prop} = {value!r}: {ex}") from ex
 
 
@@ -313,7 +315,7 @@ def build_node_tree(
             raise SchemaError(f"node {key!r} has no 'type'")
         if known is not None and node_type not in known:
             raise SchemaError(f"node {key!r}: unknown type {node_type!r} for {tree.bl_idname}"
-                              f"{_suggest(node_type, known)}")
+                              f"{suggest(node_type, known)}")
         try:
             node = tree.nodes.new(node_type)
         except RuntimeError as ex:
@@ -341,7 +343,7 @@ def build_node_tree(
         (from_key, _, from_sock), (to_key, _, to_sock) = (s.partition(".") for s in link)
         for k in (from_key, to_key):
             if k not in nodes:
-                raise SchemaError(f"link {link!r}: no node {k!r}{_suggest(k, nodes)}")
+                raise SchemaError(f"link {link!r}: no node {k!r}{suggest(k, nodes)}")
         tree.links.new(socket(nodes[from_key], from_sock, output=True),
                        socket(nodes[to_key], to_sock))
     return nodes

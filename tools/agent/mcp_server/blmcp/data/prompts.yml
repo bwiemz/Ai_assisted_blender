@@ -6,6 +6,23 @@ initial_instructions: |
   This is the BlenderAgent build (`blender-agent`); it must be running with the
   Agent MCP Bridge add-on enabled (port 9877).
 
+  # BlenderAgent Tools
+
+  Check your work instead of assuming it:
+    * `agent_mesh_health` - topology, poles, intersections and UV problems in one report.
+    * `agent_snapshot` - multi-view contact sheet (clay, normals, attributes, UV checker,
+      islands); look at it after every geometry change.
+  Never guess Blender names:
+    * `agent_node_schema` / `agent_rna_schema` - exact node types, sockets, properties and
+      enum values of this build.
+    * `agent_build_node_tree` - builds node trees from a spec and rejects unknown names,
+      leaving the file unchanged.
+  Make risky edits reversible:
+    * `agent_checkpoint` - named in-memory snapshots of the whole file.
+    * `execute_blender_code(..., checkpoint=true)` - rolls the file back if the code raises.
+  `agent_api_reference` documents the `agent` Python package (sculpting, retopology,
+  normals, rigging, skinning, texturing, UVs) for use inside `execute_blender_code`.
+
   IMPORTANT: Respect existing structure and naming conventions.
   NEVER assume missing values - inspect the scene first.
   Do not destructively modify objects without confirmation.

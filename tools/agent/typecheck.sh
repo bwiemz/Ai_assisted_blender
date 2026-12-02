@@ -20,5 +20,12 @@ if [[ ! -x "${venv}/bin/python" ]]; then
 fi
 
 cd "${repo}"
-exec basedpyright --pythonpath "${venv}/bin/python" "$@"
+basedpyright --pythonpath "${venv}/bin/python" "$@"
 
+# BlenderAgent's own MCP server files, against the installed server's venv (it has `mcp`).
+mcp_venv_python="${root}/install/mcp_server/.venv/bin/python"
+if [[ -x "${mcp_venv_python}" ]]; then
+    basedpyright -p tools/agent/mcp_server --pythonpath "${mcp_venv_python}" "$@"
+else
+    echo "skipped MCP server files: run tools/agent/install.sh first (needs ${mcp_venv_python})" >&2
+fi

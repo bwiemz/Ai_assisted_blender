@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run BlenderAgent's Python tests inside the installed custom Blender.
 #
-#   tools/agent/run_tests.sh                 all tests/python/agent/test_*.py
+#   tools/agent/run_tests.sh                 all tests/python/agent/test_*.py, then the
+#                                            end-to-end MCP test (tools/agent/mcp_smoke.py)
 #   tools/agent/run_tests.sh test_sculpt     one file
 #   tools/agent/run_tests.sh 'test_mesh_*'   a glob (quote it)
 #
@@ -45,6 +46,21 @@ for file in "${files[@]}"; do
     failed+=("${name}")
   fi
 done
+
+# End-to-end MCP test of the installed stack, on full runs only.
+mcp_python="${root}/install/mcp_server/.venv/bin/python"
+if [[ -z "${1:-}" && -x "${mcp_python}" ]]; then
+  log="${log_dir}/mcp_smoke.log"
+  start=${SECONDS}
+  if "${mcp_python}" "${src_dir}/tools/agent/mcp_smoke.py" >"${log}" 2>&1; then
+    echo "PASS mcp_smoke ($((SECONDS - start)) s)"
+  else
+    echo "FAIL mcp_smoke ($((SECONDS - start)) s) — ${log}"
+    grep -E "^FAIL|Error" "${log}" | head -20 || true
+    failed+=("mcp_smoke")
+  fi
+  files+=("mcp_smoke")
+fi
 
 if [[ ${#failed[@]} -gt 0 ]]; then
   echo "${#failed[@]} failed: ${failed[*]}"

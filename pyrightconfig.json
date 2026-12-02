@@ -6,7 +6,8 @@
 //   also exposing scripts/modules/bpy (untyped), which would shadow the bpy stubs.
 // - tools/agent/stubs holds the stub for the native _agent module.
 // - The forked Agent MCP Bridge add-on (scripts/addons_core/agent_bridge) and MCP server keep
-//   their upstream code as is and are not checked here.
+//   their upstream code as is and are not checked here; tools/agent/mcp_server/pyrightconfig.json
+//   checks BlenderAgent's own server files against the server's venv.
 {
   "include": [
     "scripts/modules/agent",
@@ -15,7 +16,8 @@
   ],
   "exclude": [
     "tools/agent/typing",
-    "tools/agent/mcp_server"
+    "tools/agent/mcp_server",
+    "tools/agent/mcp_smoke.py"
   ],
   "extraPaths": ["tools/agent/typing"],
   "stubPath": "tools/agent/stubs",

@@ -30,7 +30,7 @@ def get_connection_params() -> tuple[str, int]:
     return host, port
 
 
-def send_code(code: str, strict_json: bool) -> dict[str, object]:
+def send_code(code: str, strict_json: bool, checkpoint: bool = False) -> dict[str, object]:
     """
     Send Python code to the Blender add-on socket server for execution.
 
@@ -38,6 +38,9 @@ def send_code(code: str, strict_json: bool) -> dict[str, object]:
     ``status`` (``"ok"`` or ``"error"``), ``result`` (on success),
     ``message`` (on error), and optionally ``stdout``/``stderr``
     captured during execution.
+
+    With *checkpoint*, the add-on snapshots the file first and restores it if the code
+    raises; the error response then carries ``rolled_back``.
 
     Raises ``ConnectionError`` when Blender is unreachable or
     returns an invalid response.
@@ -47,6 +50,7 @@ def send_code(code: str, strict_json: bool) -> dict[str, object]:
         "type": "execute",
         "code": code,
         "strict_json": strict_json,
+        "checkpoint": checkpoint,
     }) + "\0"
 
     try:

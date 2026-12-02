@@ -1,0 +1,13 @@
+// BlenderAgent's own server files only (the rest is upstream blmcp, kept as is).
+// Run via tools/agent/typecheck.sh, which passes the installed server's venv.
+{
+  "include": [
+    "blmcp/tools/agent_tools.py",
+    "blmcp/tools_helpers/agent_call.py",
+    "../mcp_smoke.py"
+  ],
+  "pythonVersion": "3.13",
+  // Tool results are JSON-shaped dicts.
+  "reportAny": "none",
+  "reportExplicitAny": "none"
+}

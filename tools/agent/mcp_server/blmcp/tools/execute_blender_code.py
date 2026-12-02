@@ -21,18 +21,23 @@ def register(mcp: FastMCP) -> None:
             destructiveHint=True,
         )
     )
-    def execute_blender_code(code: str) -> dict[str, object]:
+    def execute_blender_code(code: str, checkpoint: bool = False) -> dict[str, object]:
         """
         Execute Python code in the connected Blender instance.
 
-        The code runs in Blender's Python environment with full access to ``bpy``.
+        The code runs in Blender's Python environment with full access to ``bpy`` and the
+        ``agent`` toolkit (see ``agent_api_reference``).
         To return data, assign a JSON-serialisable dict to a variable named ``result``.
         Deferred completion via ``check_is_finished`` is only supported by the
         interactive addon server, and is rejected in background mode.
+
+        With ``checkpoint`` true the whole file is snapshotted first and, if the code raises,
+        restored: the response then has ``rolled_back`` true and the file is exactly as it
+        was. Use it for multi-step edits that must not be left half done.
         """
         # Not strict: LLM-generated code may return non-JSON-serializable values
         # (e.g. Blender objects). Use `repr` as a fallback instead of erroring.
-        return send_code(code, strict_json=False)
+        return send_code(code, strict_json=False, checkpoint=checkpoint)
 
     @mcp.tool(
         annotations=ToolAnnotations(

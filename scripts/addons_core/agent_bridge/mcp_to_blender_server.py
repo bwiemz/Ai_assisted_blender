@@ -133,6 +133,8 @@ _RECV_BUFFER_SIZE = 4096
 _CLIENT_TIMEOUT = 10.0
 # How often `poll_blocking` checks for shutdown.
 _POLL_BLOCKING_TIMEOUT = 1.0
+# Name of the checkpoint taken for a request that asks for rollback.
+_REQUEST_CHECKPOINT = "__agent_bridge_request__"
 _DEFERRED_UNSUPPORTED_MESSAGE = (
     "Deferred responses via `check_is_finished` are only supported "
     "by the interactive addon server, and are not available in "
@@ -207,12 +209,36 @@ def _encode_response(response: dict[str, object]) -> bytes:
     return (json.dumps(response) + "\0").encode("utf-8")
 
 
+def _rollback(checkpoint: str) -> bool:
+    """
+    Restore and free the request checkpoint. Return False (and keep going) if that fails, so
+    the caller still reports the original error.
+    """
+    import agent.checkpoint
+
+    try:
+        agent.checkpoint.restore(checkpoint)
+    except Exception:  # pylint: disable=broad-exception-caught
+        traceback.print_exc()
+        return False
+    finally:
+        try:
+            agent.checkpoint.drop(checkpoint)
+        except KeyError:
+            pass
+    return True
+
+
 def _execute_code(
         code: str,
         strict_json: bool,
+        checkpoint: bool = False,
 ) -> _ExecResult:
     """
     Execute *code* and return an ``_ExecResult``.
+
+    :param checkpoint: Snapshot the file first and restore it if *code* raises; the response
+        then carries ``rolled_back`` (True when the file is back as it was).
 
     :param strict_json: When true, the response *must* be serializable.
         Should always be true, when executing Python code we have full-control over,
@@ -225,17 +251,29 @@ def _execute_code(
     from .capture_output import CaptureOutput
     from .weak_sandbox import WeakSandboxForLLM
 
+    checkpoint_name: str | None = None
+    if checkpoint:
+        import agent.checkpoint
+        checkpoint_name = agent.checkpoint.push(_REQUEST_CHECKPOINT)
+
     namespace: dict[str, object] = {"result": {}}
     with CaptureOutput() as captured, WeakSandboxForLLM():
         try:
             exec(code, namespace)
         except Exception:  # pylint: disable=broad-exception-caught
             response: dict[str, object] = {"status": "error", "message": traceback.format_exc()}
+            if checkpoint_name is not None:
+                response["rolled_back"] = _rollback(checkpoint_name)
             if captured.stdout:
                 response["stdout"] = captured.stdout
             if captured.stderr:
                 response["stderr"] = captured.stderr
             return _ExecResult(response)
+
+    if checkpoint_name is not None:
+        # The code finished without raising: keep its changes.
+        import agent.checkpoint
+        agent.checkpoint.drop(checkpoint_name)
 
     # Check for a deferred response (background job in progress).
     check_fn_raw = namespace.get("check_is_finished")
@@ -324,9 +362,16 @@ def _execute_code_from_request(
             False,
         )
 
+    checkpoint = request.get("checkpoint", False)
+    if not isinstance(checkpoint, bool):
+        return (
+            _ExecResult({"status": "error", "message": "Internal error: 'checkpoint' must be a boolean"}),
+            False,
+        )
+
     if use_log:
         print("request:\n{:s}".format(code), file=sys.stderr)
-    exec_result = _execute_code(code, strict_json=strict_json)
+    exec_result = _execute_code(code, strict_json=strict_json, checkpoint=checkpoint)
     if use_log:
         if exec_result.check_fn is not None:
             print("response: deferred", file=sys.stderr)
