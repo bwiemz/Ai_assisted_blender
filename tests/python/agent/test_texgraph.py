@@ -424,6 +424,44 @@ class OutputTest(unittest.TestCase):
                 for relative in files.values():
                     self.assertTrue((target / relative).is_file(), relative)
 
+    def test_reexport_deletes_only_its_own_files(self) -> None:
+        """A tampered package.json cannot steer the clean-up at files the exporter did not write."""
+        graph = texgraph.load_example("anime_grass")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "pkg"
+            _ = texgraph.export_package(graph, target, size=32, engines=())
+            outside = root / "outside.txt"
+            _ = outside.write_text("theirs")
+            notes = target / "notes.txt"
+            _ = notes.write_text("mine")
+            victim = root / "victim.png"
+            _ = victim.write_bytes(b"not ours")
+            link = target / "maps" / "old" / "height.png"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(victim)  # a map replaced by a link: neither it nor its target may go
+            linked_folder = target / "maps" / "elsewhere"
+            linked_folder.symlink_to(root, target_is_directory=True)
+            manifest = json.loads((target / "package.json").read_text())
+            manifest["maps"]["old"] = {"height": "maps/old/height.png", "a": "../outside.txt", "b": "notes.txt",
+                                       "c": "maps/x/../../notes.txt", "d": "/etc/hostname",
+                                       "e": "maps/elsewhere/victim.png"}
+            _ = (target / "package.json").write_text(json.dumps(manifest))
+            _ = texgraph.export_package(graph, target, size=32, engines=())
+            for path in (outside, notes, victim, link):
+                self.assertTrue(path.exists() or path.is_symlink(), path)
+            self.assertTrue(link.is_symlink())
+            # A package.json this exporter did not write cleans up nothing.
+            stale = target / "maps" / "gone" / "height.png"
+            stale.parent.mkdir()
+            _ = stale.write_bytes(b"png")
+            manifest = json.loads((target / "package.json").read_text())
+            del manifest["generator"]
+            manifest["maps"]["gone"] = {"height": "maps/gone/height.png"}
+            _ = (target / "package.json").write_text(json.dumps(manifest))
+            _ = texgraph.export_package(graph, target, size=32, engines=())
+            self.assertTrue(stale.exists())
+
     def test_package_refuses_bad_input_without_writing(self) -> None:
         graph = texgraph.load_example("anime_grass")
         with tempfile.TemporaryDirectory() as tmp:

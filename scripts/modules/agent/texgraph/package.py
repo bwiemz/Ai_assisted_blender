@@ -421,8 +421,9 @@ def export_package(graph: Mapping[str, Any], out_dir: str | Path, *, presets: Ma
       graph evaluated again (``rebake_params``).
 
     Exporting again into the same folder replaces the package: files the previous
-    ``package.json`` listed that the new one does not (a preset since dropped) are deleted;
-    other files are left alone.
+    ``package.json`` (one this function wrote) listed that the new one does not, such as a preset
+    since dropped, are deleted. Only regular files laid out as this function writes them are
+    deleted, never through a symbolic link; other files are left alone.
 
     :param size: Pixels per side; default the graph's.
     :return: The path of package.json.
@@ -467,13 +468,32 @@ def _require_distinct_stems(names: Sequence[str], what: str) -> None:
         seen[stem] = name
 
 
-def _listed_files(folder: Path) -> set[Path]:
-    """The files (resolved, inside ``folder``) that a package.json already there lists."""
+#: Marks a package.json as this exporter's, so a re-export only cleans up after itself.
+_GENERATOR = "agent.texgraph.export_package"
+
+
+def _own_layout(relative: str) -> bool:
+    """Whether ``relative`` is a path ``export_package`` writes (and so may delete)."""
+    parts = relative.split("/")
+    if any(not part or part in (".", "..") or "\\" in part for part in parts):
+        return False
+    if len(parts) == 1:
+        return parts[0] in ("graph.json", "material.mtlx", "package.json")
+    if len(parts) != 3 or not parts[2].endswith(".png"):
+        return False
+    stem = parts[2][:-4]
+    if parts[0] == "maps":
+        return bpy.path.clean_name(parts[1]) == parts[1] and bpy.path.clean_name(stem) == stem
+    return parts[0] == "engines" and parts[1] in ENGINES and bpy.path.clean_name(stem) == stem
+
+
+def _listed_files(folder: Path) -> set[str]:
+    """The files a package.json this exporter wrote in ``folder`` lists, relative to it."""
     try:
         manifest: object = json.loads((folder / "package.json").read_text())
     except (OSError, ValueError):
         return set()
-    if not isinstance(manifest, dict):
+    if not isinstance(manifest, dict) or manifest.get("generator") != _GENERATOR:
         return set()
     listed: list[object] = [manifest.get("graph"), manifest.get("material"), "package.json"]
     for group in ("maps", "engines"):
@@ -481,34 +501,29 @@ def _listed_files(folder: Path) -> set[Path]:
         for files in entries.values() if isinstance(entries, dict) else ():
             if isinstance(files, dict):
                 listed.extend(files.values())
-    root = folder.resolve()
-    found: set[Path] = set()
-    for item in listed:
-        if isinstance(item, str):
-            path = (folder / item).resolve()
-            if path != root and path.is_relative_to(root):  # a hand-edited manifest stays inside
-                found.add(path)
-    return found
+    return {item for item in listed if isinstance(item, str) and _own_layout(item)}
 
 
-def _remove_stale(folder: Path, stale: set[Path]) -> None:
+def _remove_stale(folder: Path, stale: set[str]) -> None:
     """Delete files an earlier export wrote and this one did not, and the folders they leave empty."""
-    root = folder.resolve()
-    for path in stale:
-        path.unlink(missing_ok=True)
-        parent = path.parent
-        while parent != root and parent.is_relative_to(root):
+    for relative in sorted(stale):
+        path = folder / relative
+        # Never follow a link: not the file itself, nor a folder on the way to it.
+        steps = [folder / "/".join(relative.split("/")[:i]) for i in range(1, relative.count("/") + 2)]
+        if any(step.is_symlink() for step in steps) or not path.is_file():
+            continue
+        path.unlink()
+        for parent in reversed(steps[:-1]):
             try:
                 parent.rmdir()
             except OSError:
                 break  # not empty: other files still live there
-            parent = parent.parent
 
 
 def _write_package(folder: Path, graph: Mapping[str, Any], stem: str, side: int,
                    presets: Mapping[str, Mapping[str, Any]], evaluated: Mapping[str, Mapping[str, Image]],
-                   engines: Sequence[str]) -> set[Path]:
-    """Write the package's files into ``folder`` (all or none); return their resolved paths."""
+                   engines: Sequence[str]) -> set[str]:
+    """Write the package's files into ``folder`` (all or none); return their paths relative to it."""
     with _staging(folder) as stage:
         _ = stage("graph.json").write_text(json.dumps(graph, indent=2))
         maps: dict[str, dict[str, str]] = {}
@@ -525,6 +540,7 @@ def _write_package(folder: Path, graph: Mapping[str, Any], stem: str, side: int,
         engine_files = {engine: _engine_maps(engine, stem, evaluated["default"], stage) for engine in engines}
         declared = graph.get("params", {})
         manifest = {
+            "generator": _GENERATOR,
             "name": stem,
             "size": side,
             "graph": "graph.json",
@@ -536,8 +552,7 @@ def _write_package(folder: Path, graph: Mapping[str, Any], stem: str, side: int,
             "rebake_params": {k: dict(v) for k, v in declared.items()},
         }
         _ = stage("package.json").write_text(json.dumps(manifest, indent=2))
-        written = {(folder / "graph.json").resolve(), (folder / "material.mtlx").resolve(),
-                   (folder / "package.json").resolve()}
-        written |= {(folder / relative).resolve() for files in maps.values() for relative in files.values()}
-        written |= {(folder / relative).resolve() for files in engine_files.values() for relative in files.values()}
+        written = {"graph.json", "material.mtlx", "package.json"}
+        written |= {relative for files in maps.values() for relative in files.values()}
+        written |= {relative for files in engine_files.values() for relative in files.values()}
     return written
