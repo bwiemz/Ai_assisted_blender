@@ -701,3 +701,71 @@ Known limits:
 - A dab exactly equidistant from two surface points, such as one on a mirror plane, may snap to
   the other one than the per-call path picks.
 - Up to three indexes are kept. One whose mesh was removed or rebuilt is let go at the next stroke.
+
+## Checkpoints, health and snapshots (Task 61)
+
+**Checkpoints.** A memfile already shares a mesh's arrays with the file instead of copying them,
+so a checkpoint of a dense mesh costs almost nothing until an edit replaces an array. Only the
+sizes were wrong. A checkpoint's size counted each shared array at the size it had when pushed,
+divided among its users then, and the size never changed afterwards. So a 25M-face checkpoint read
+as tens of MB while holding nothing extra, and one pushed before a remesh read as half of what it
+kept.
+
+A size is now the memory the checkpoint holds:
+- its own records (about 0.4 MB for an empty file, whatever the mesh's size);
+- the arrays that only checkpoints still keep, each split between the checkpoints holding it.
+
+`checkpoint.list()` reports these sizes, and the 4 GiB limit sums them when a checkpoint is
+pushed. A stroke makes each checkpoint taken before it hold one positions array: 1.12 GB at 100M
+faces, reported and measured alike (1.00×). Memfiles did not keep the sizes of the arrays they
+share, so `writefile.cc` now records them (two lines, marked `BlenderAgent`).
+
+**Health.** Self-intersections used to build and cache one binary BVH over the whole mesh (7 GB
+at 25M). Its overlap ran on two threads, one per child of the root. `health.report` now tests
+triangles leaf by leaf over a paint BVH:
+- It uses the sculpt index's tree when the mesh has one, and otherwise builds a tree for the call.
+- Each leaf's triangles get a small BVH. That BVH is tested against itself, and against the
+  triangles of each later leaf that reach into the leaf's bounds.
+- The pairs are exactly those one whole-mesh BVH finds (`test_self_intersections_across_leaves`
+  checks crossing grids against their known pairs, including pairs across leaves).
+- The leaves run on every thread: 9× the single-threaded speed on this 16-thread machine.
+- Nothing stays cached afterwards.
+
+At 25M, the report without self-intersections takes 1.15 s. Self-intersections add 1.3 s with the
+index already built, and about 0.15 s more without it.
+
+**Snapshots.** At 25M, three quarters of `snapshot.multiview`'s time went to drawing the wire.
+That wire covered every pixel of the mesh, so the bench's sheets were black discs. Now an object
+with more edges than a cell has pixels is drawn shaded, without its wire, and the result names it
+in `wire_skipped` (also in the MCP snapshot). Binning triangles into bands and clipping them at the
+near plane now run in ordered chunks on every thread. Each band keeps the serial order, so where
+two triangles are at exactly the same depth the earlier one still wins
+(`test_raster_ties_keep_mesh_order`).
+
+The bench, rerun after Task 61 (`bench-out/task61_agent.{md,json}`):
+
+| Step | Target | 25M faces | 50M faces | 100M faces |
+|---|---|---|---|---|
+| `health.report` | ≤ 10 s | 3.03 s | 6.75 s | 16.09 s ✗ |
+| `health.report`, no self-intersections | ≤ 10 s | 1.18 s | 2.47 s | 5.50 s |
+| `snapshot.multiview`, 4 views | ≤ 10 s | 1.69 s | 3.49 s | 6.56 s |
+| checkpoint push + restore | ≤ 2 s | 0.00 s | 0.01 s | 0.04 s |
+| checkpoint memory held through a stroke | ≤ one positions array + 64 MB | 0.28 GB (1.01×) | 0.56 GB (1.01×) | 1.12 GB (1.00×) |
+| checkpoint size reported through a stroke | ≤ one positions array + 64 MB | 0.28 GB (1.00×) | 0.56 GB (1.00×) | 1.12 GB (1.00×) |
+| peak resident memory (largest step) | ≤ 40 GB | 5.81 GB | 10.90 GB | 20.78 GB |
+
+Before Task 61:
+- `health.report` took 14.57 s at 25M and 32.16 s at 50M. It was not run at 100M, where its peak
+  was projected at 40 GB; it now peaks at 11.7 GB there.
+- `snapshot.multiview` took 14.18 s, 26.94 s and 56.84 s.
+
+The stroke, stamp, save and reload rows are unchanged within noise.
+
+Known limits:
+- `health.report` at 100M takes 16 s, over the 10 s target:
+  - 5.5 s for the report without self-intersections, which no profile has looked at yet;
+  - building a tree when no stroke has built the index;
+  - about 7 s of leaf work.
+- A dense mesh's wire is never drawn in a snapshot. `_agent.raster_view(wire=True)` still draws it.
+- The 4 GiB limit is checked when a checkpoint is pushed. A checkpoint whose arrays the file
+  stops using after that is not dropped until the next push.
