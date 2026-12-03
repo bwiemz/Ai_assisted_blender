@@ -770,3 +770,106 @@ Known limits:
 - A dense mesh's wire is never drawn in a snapshot. `_agent.raster_view(wire=True)` still draws it.
 - The 4 GiB limit is checked when a checkpoint is pushed. A checkpoint whose arrays the file
   stops using after that is not dropped until the next push.
+
+## Sculpt mode at 50–100M (Task 62)
+
+**The window bench drew nothing on the GPU.** On Vulkan, `wm.redraw_timer(type='DRAW_WIN')`
+records a frame but never submits it; only a draw that swaps does. So Task 59's window rows timed
+the CPU's half of each frame. Worse, a GPU buffer freed by a draw is destroyed only after a
+submission, so GPU memory only grew: each rebuild of the object's batches added 4.1 GB at 25M.
+The bench now draws with `DRAW_WIN_SWAP`, launched with `--gpu-vsync off` so a presented frame is
+not rounded up to the display's refresh. The "before" figures below are Task 59's build, rerun on
+the fixed bench (`bench-out/task62_before3_gui.{md,json}`).
+
+**Why 100M crashed.** Its first sculpt-mode frame held all of these at once:
+- the object-mode batches, which stay resident in sculpt mode;
+- every node's vertex and index buffers;
+- a staging copy of each of those buffers, in device memory (with resizable BAR, VMA puts
+  staging there), alive until the frame completes;
+- the face-corner positions buffer, rebuilt because the wireframe overlay asks every mesh for
+  its loose-edges batch, even a mesh with no loose edges.
+
+Two changes, each its own commit and marked `BlenderAgent` in the source:
+- **Write in place** (`vk_buffer.cc`, `vk_vertex_buffer.cc`, `vk_index_buffer.cc`). When the
+  device's host-visible device-local memory spans its largest device-local heap (resizable BAR),
+  vertex buffers with data and index buffers are allocated mappable. Their first upload is then a
+  direct write, with no staging copy. Later uploads, and buffers a frame may still be reading,
+  go through staging as before. Without resizable BAR nothing changes.
+- **No loose-edges batch without loose edges** (`draw_cache_impl_mesh.cc`). A plain mesh whose
+  `loose_edges()` is empty gets no batch. Sculpt mode no longer extracts the corner positions.
+  A mesh with loose edges still draws them.
+
+GPU memory in the first sculpt-mode frame:
+
+| First sculpt-mode frame | 25M faces | 50M faces |
+|---|---|---|
+| above the start, before | 9.24 GB | 18.36 GB |
+| above the start, with write in place | 6.33 GB (−31%) | 12.80 GB (−30%) |
+| above the start, with both | 4.61 GB | 9.29 GB |
+| added over object mode, before → with both | 5.07 → 1.69 GB | 10.06 → 3.57 GB |
+
+The loose-edges change cuts the total above the start by 27%, below the brief's 30% line,
+because that total includes the object-mode batches it does not touch. It halves what sculpt mode
+adds (−51%, −50%), which is the memory it targets. It was kept on that figure, as a ruling in the
+ledger.
+
+The window steps after Task 62 (`bench-out/task62_loose_gui.{md,json}`):
+
+| Step | Target | 25M faces | 50M faces | 100M faces |
+|---|---|---|---|---|
+| make the sphere (and evaluate it) | — | 3.28 s | 6.73 s | 13.21 s |
+| enter sculpt mode (to the first frame) | ≤ 20 s | 0.93 s | 2.15 s | 5.78 s |
+| dab latency, Draw covering 500k verts, median | ≤ 33 ms | 26.02 ms | 45.98 ms ✗ | 91.04 ms ✗ |
+| dab latency, 95th percentile | ≤ 50 ms | 39.02 ms | 67.18 ms ✗ | 120.63 ms ✗ |
+| frame while orbiting, median | ≤ 50 ms | 20.79 ms | 41.08 ms | 79.29 ms ✗ |
+| frame while orbiting, 95th percentile | ≤ 50 ms | 24.72 ms | 47.37 ms | 87.77 ms ✗ |
+| undo one stroke | ≤ 1 s | 0.03 s | 0.07 s | 0.12 s |
+| undo memory kept per dab | ≤ 3× the brush's positions (17 MB) | 14.15 MB | 24.52 MB ✗ | 43.65 MB ✗ |
+| exit sculpt mode | ≤ 10 s | 0.37 s | 0.72 s | 1.46 s |
+| peak resident memory (largest step) | ≤ 40 GB | 8.27 GB | 14.15 GB | 26.56 GB |
+| GPU memory, Blender's, object mode after make | — | 2.92 GB | 5.72 GB | 11.26 GB |
+| GPU memory, Blender's, most at any step | — | 5.01 GB | 10.06 GB | 19.86 GB |
+
+Before, at 25M and 50M: entering took 1.11 s and 2.50 s, and Blender's GPU memory peaked at
+9.24 GB and 18.36 GB. At 100M, entering sculpt mode crashed the driver. It now enters in 5.8 s,
+and Blender's GPU memory peaks at 19.9 GB of the card's 32.6 GB.
+
+**Frame times move with the machine.** The same build measured a 25M orbit median of 16–23 ms
+across one afternoon. The user's own GPU applications share the card. The dab and orbit rows
+above are slower than the "before" run (17.4 ms orbit at 25M) for that reason, not because of the
+changes. An A/B in one sitting, the build without the loose-edges change, gave 23.3 ms orbit and
+27.6 ms dab at 25M, against 21.8 ms and 23.1 ms with it.
+
+**What's left: the frame.** At 50–100M the dab and orbit rows are one frame's draw. A dab's
+stroke and undo push take about 5 ms. The frame's profile at 50M (`bench-out/profile_orbit_50M_task62.txt`)
+is per-leaf work, with no single hotspot:
+- 39% in workbench's opaque pass: one indirect draw per leaf, binding its vertex attributes, and
+  checking its buffers for uploads;
+- 29% waiting for the render graph's submission.
+
+The leaf size is `MESH_LEAF_LIMIT`: 2,500 faces, so at least 20,000 leaves at 50M. It is a
+compile-time constant that also sizes every brush's stack buffers, the spatial organizer's
+groups, the undo nodes and the agent's sculpt index. Fewer leaves, or several leaves per draw
+call, is more than a contained change, so Task 62 stops here. The undo memory kept per dab grows
+with the mesh (14, 25 and 44 MB at 25, 50 and 100M; noisy) and is left too.
+
+**Spatial order after merges.** Sculpt mode builds its tree fastest from a mesh's spatial groups
+(`from_spatially_organized_mesh`). `make_dense` and `sculpt.remesh` (Blender's voxel remesher)
+already leave them. A `merge_region` that replaces faces builds a new mesh, which lost them. At
+`sculpt.DENSE_FACES` faces or more it now reorders the result (`_agent.dense_merge(...,
+spatial_order=True)`); a merge that writes values in place keeps the groups it had.
+`sculpt.index_info()["spatially_organized"]` reports whether a mesh has them
+(`test_remesh_output_is_spatially_organized`). At 10M faces, organizing takes 0.67 s and saves
+0.25 s for each tree built afterwards: sculpt mode's on each entry, and the sculpt index's.
+
+**The profiler.** `bench_sculpt.py profile` stopped reading Blender's output once the loop
+started. A window draw prints a report on every call, so in a looping window step the pipe
+filled and Blender's main thread waited in `write()`: three quarters of the samples. It now keeps
+reading. The `gui` bench was never affected.
+
+Known limits:
+- At 50M a dab takes 46 ms (median) against the 33 ms target. At 100M a dab takes 91 ms and an
+  orbit frame 79 ms (about 12 frames a second). Both are the per-leaf cost of drawing a frame.
+- Undo memory kept per dab: 25 MB at 50M and 44 MB at 100M, against 17 MB.
+- Write in place needs resizable BAR. Without it the staging copies remain, and 100M may not fit a
+  32 GB card.
