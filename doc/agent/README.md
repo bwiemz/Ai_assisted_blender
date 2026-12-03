@@ -233,7 +233,9 @@ Add-ons and extensions installed into the stock config do not come across with i
   20° crease alone.
 - **VDM brushes** use 5.3's own VDM support: an image texture in `AREA_PLANE` mapping on a Draw
   brush. A stamp that needs `densify` adds its vertices before it moves any, so a stamp that then
-  fails leaves the added density behind.
+  fails leaves the added density behind. On a mesh of 2M faces (`DENSE_FACES`) or more a stamp
+  densifies only when asked (`densify=True`): densify reads every edge and splits through bmesh
+  over the whole mesh.
 - **Sculpting at 50–100M faces** works by hand and through the agent. Some targets are still
   missed (see [validation.md](validation.md)):
   - **Frame time in sculpt mode.** A dab takes about 50 ms at 50M and 90 ms at 100M (target

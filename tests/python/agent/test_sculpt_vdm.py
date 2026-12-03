@@ -280,6 +280,24 @@ class SculptVDMTest(unittest.TestCase):
         for side in (co[co[:, 0] < -0.05], co[co[:, 0] > 0.05]):
             self.assertGreater(float(side[:, 2].max()), 0.3 * RADIUS)
 
+    def test_dense_mesh_densifies_only_when_asked(self) -> None:
+        """At DENSE_FACES faces a stamp does not densify unless asked: densify reads every edge and
+        splits through bmesh over the whole mesh, far too much at 100M faces. A square left too
+        sparse says so; asked for, densify still runs."""
+        old = sculpt.DENSE_FACES
+        sculpt.DENSE_FACES = 1  # these small grids count as dense
+        try:
+            obj = grid("Dense", n=3, half=0.4)  # 9 vertices, all in the square
+            result = sculpt.vdm_stamp(obj, vdm_array(), (0.0, 0.0, 0.0), RADIUS)
+            self.assertEqual((result["verts_added"], len(positions(obj))), (0, 9))
+            self.assertIn("densify=True", result.get("warning", ""))
+            asked = sculpt.vdm_stamp(grid("Asked", n=3, half=0.4), vdm_array(), (0.0, 0.0, 0.0), RADIUS,
+                                     densify=True)
+            self.assertGreater(asked["verts_added"], 1000)
+            self.assertNotIn("warning", asked)
+        finally:
+            sculpt.DENSE_FACES = old
+
     def test_stamp_into_layer(self) -> None:
         obj = grid("Layered", n=81)
         _ = obj.shape_key_add(name="Basis")

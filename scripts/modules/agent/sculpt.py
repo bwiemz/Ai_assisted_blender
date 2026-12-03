@@ -510,7 +510,7 @@ def _dense_area_normal(mesh: bpy.types.Mesh, matrix: Array, at: Array, radius: f
 
 def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], radius: float, strength: float = 1.0,
               *, normal: Sequence[float] | None = None, up: Sequence[float] | None = None, angle: float = 0.0,
-              densify: bool = True, layer_key: str | None = None, use_mask: bool = True) -> dict[str, Any]:
+              densify: bool | None = None, layer_key: str | None = None, use_mask: bool = True) -> dict[str, Any]:
     """
     Stamp a vector-displacement map (VDM), as ZBrush's VDM brushes and Blender's VDM Draw brush do:
     every vertex under the brush square moves by the vector the map holds there, so a stamp can
@@ -533,7 +533,9 @@ def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], rad
         on a floor the image's right is +X and its up +Y.
     :param angle: Degrees to turn the stamp about the normal.
     :param densify: First split the edges in the square's reach to ``2 * radius / min(128, image
-        side)``, so the mesh can hold the map (see ``densify``).
+        side)``, so the mesh can hold the map (see ``densify``). Default: on a mesh of fewer than
+        ``DENSE_FACES`` faces. A denser mesh is not densified unless asked (``True``), as densify
+        reads every edge and splits through bmesh over the whole mesh.
     :param layer_key: Shape key to write, as ``stroke`` picks and writes it (default: the active
         key when the mesh has keys, else the positions). Keys relative to it follow it.
     :param use_mask: Masked vertices (``.sculpt_mask`` = 1) do not move.
@@ -548,14 +550,18 @@ def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], rad
     given_normal = None if normal is None else vector3("normal", normal, nonzero=True)
     up_vector = None if up is None else vector3("up", up, nonzero=True)
     angle = number("angle", angle)
-    if not isinstance(cast(object, densify), bool) or not isinstance(cast(object, use_mask), bool):
-        raise TypeError(f"densify and use_mask must be true or false, not {densify!r}, {use_mask!r}")
+    if densify is not None and not isinstance(cast(object, densify), bool):
+        raise TypeError(f"densify must be true, false or None, not {densify!r}")
+    if not isinstance(cast(object, use_mask), bool):
+        raise TypeError(f"use_mask must be true or false, not {use_mask!r}")
     if layer_key is not None and not isinstance(cast(object, layer_key), str):
         raise TypeError(f"layer_key must be a shape key's name, not {layer_key!r}")
     target = _target_name(obj, mesh, "DRAW", layer_key)
     _ = _check_target(mesh, target)
 
     added = 0
+    if densify is None:
+        densify = len(mesh.polygons) < DENSE_FACES
     if densify:
         side = min(_VDM_DENSIFY_SIDE, max(pixels.shape[:2]))
         added = _densify(obj, centre.tolist(), radius * math.sqrt(2.0), 2.0 * radius / side)

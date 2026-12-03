@@ -336,6 +336,16 @@ class SculptDenseTest(unittest.TestCase):
         _ = sculpt.stroke(third, "DRAW", arc(0.2, 0.6, 0.0), 0.2, 0.5)
         self.assertEqual(sculpt.index_info(third)["held"], 0)
 
+    def test_file_load_drops_indexes(self) -> None:
+        """Loading a file lets go of every index at once: the old file's meshes are gone, and their
+        arrays (GBs at 100M faces) must not stay held until something sculpts again."""
+        obj = bumpy_sphere("Held", 600)
+        with dense_faces(0):
+            _ = sculpt.stroke(obj, "DRAW", arc(0.2, 0.6, 0.0), 0.2, 0.5)
+        self.assertEqual(sculpt.index_info(obj)["held"], 1)
+        _ = bpy.ops.wm.read_homefile(use_empty=True)
+        self.assertEqual(sculpt.index_info(bumpy_sphere("After", 600))["held"], 0)
+
     def test_index_refreshes_after_outside_edit(self) -> None:
         obj = bumpy_sphere("Moved")
         with dense_faces(0):

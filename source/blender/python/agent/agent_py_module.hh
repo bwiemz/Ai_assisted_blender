@@ -36,6 +36,8 @@ extern PyMethodDef dense_methods[];
 
 /** Register the checkpoint list's load and exit hooks (idempotent; called at module init). */
 void checkpoint_module_init();
+/** Register the sculpt index cache's load and exit hooks (idempotent; called at module init). */
+void sculpt_index_module_init();
 
 }  // namespace blender::agent
 

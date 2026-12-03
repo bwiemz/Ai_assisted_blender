@@ -116,6 +116,20 @@ class ModStackTest(unittest.TestCase):
         co = positions(evaluated(obj))
         self.assertAlmostEqual(float(co[:, 2].max()), 1.2, places=5)  # the top stays where the extrude put it
         self.assertGreater(rounded["faces_after"], raised["faces_after"])  # the rim is still bevelled
+        self.assertNotIn("warning", rounded)
+
+    def test_bevel_of_only_flat_edges_says_so(self) -> None:
+        """A BEVEL whose edges all lie flat (a panel triangulated as an X) changes nothing, and says
+        why instead of reporting a selection and an unchanged face count."""
+        mesh = bpy.data.meshes.new("Panel")
+        mesh.from_pydata([(-1.0, -1.0, 0.0), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0), (-1.0, 1.0, 0.0), (0.0, 0.0, 0.0)],
+                         [], [(0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4)])
+        mesh.update()
+        obj = bpy.data.objects.new("Panel", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        flat = modstack.edit(obj, "BEVEL", select=UP, width=0.05)
+        self.assertEqual((flat["selected"], flat["faces_before"], flat["faces_after"]), (4, 4, 4))
+        self.assertIn("flat", flat.get("warning", ""))
 
     def test_each_op(self) -> None:
         bpy.data.materials.new("Red")

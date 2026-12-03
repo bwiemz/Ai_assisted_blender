@@ -606,6 +606,10 @@ def _report(obj: bpy.types.Object, found: _Edit) -> dict[str, Any]:
     if selected == 0:
         report["warning"] = (f"{obj.name!r}: edit {found.name!r}'s selection {json.dumps(found.select)} picks nothing "
                              "on the mesh it gets")
+    elif found.op == "BEVEL" and faces_after == faces_before:
+        report["warning"] = (f"{obj.name!r}: edit {found.name!r} bevels nothing: a BEVEL of edges leaves out flat "
+                             f"ones (faces meeting at under {_FLAT_DEGREES:g}°), and those are all its selection "
+                             "holds; INSET to add topology across a flat face")
     return report
 
 

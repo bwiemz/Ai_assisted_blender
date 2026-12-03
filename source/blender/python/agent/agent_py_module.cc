@@ -85,6 +85,7 @@ namespace blender {
 PyMODINIT_FUNC BPyInit__agent()
 {
   agent::checkpoint_module_init();
+  agent::sculpt_index_module_init();
   agent::M_agent_module_def.m_methods = agent::all_methods().data();
   PyObject *module = PyModule_Create(&agent::M_agent_module_def);
   if (module == nullptr) {

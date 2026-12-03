@@ -30,6 +30,8 @@
 
 #include "BKE_attribute.hh"
 #include "BKE_attribute_storage.hh"
+#include "BKE_blender.hh"
+#include "BKE_callbacks.hh"
 #include "BKE_global.hh"
 #include "BKE_key.hh"
 #include "BKE_main.hh"
@@ -499,6 +501,11 @@ struct IndexCache {
     indexes.remove(uid);
     order.remove_if([&](const uint32_t other) { return other == uid; });
   }
+  void clear()
+  {
+    indexes.clear();
+    order.clear();
+  }
 };
 
 static IndexCache &cache()
@@ -538,6 +545,31 @@ void sculpt_index_prune()
   for (const uint32_t uid : stale) {
     indexes.drop(uid);
   }
+}
+
+/**
+ * The indexes belong to the file they were built in: once another is loaded their meshes are gone,
+ * and their arrays (GBs at 100M faces) must not stay held until the next stroke prunes them.
+ */
+static void clear_on_load(Main * /*bmain*/,
+                          PointerRNA ** /*pointers*/,
+                          const int /*pointers_num*/,
+                          void * /*arg*/)
+{
+  cache().clear();
+}
+
+void sculpt_index_module_init()
+{
+  static bool done = false;
+  if (done) {
+    return;
+  }
+  done = true;
+  static bCallbackFuncStore load_pre = {nullptr, nullptr, clear_on_load, nullptr, 0};
+  BKE_callback_add(&load_pre, BKE_CB_EVT_LOAD_PRE);
+  /* Before static destruction, while the guarded allocator still counts what the trees free. */
+  BKE_blender_atexit_register([](void * /*user_data*/) { cache().clear(); }, nullptr);
 }
 
 std::shared_ptr<SculptIndex> sculpt_index_ensure(const Mesh &mesh)
