@@ -439,3 +439,219 @@ written as text (`.usda`).
 | walk | 0.26 | the retarget is 0.05 |
 | export_ue5 | 0.66 | |
 | usd | 2.27 | export 1.16, Storm render 0.91 |
+
+# Sculpting at 50–100M
+
+Gap list 3, Task 59 measures sculpting on one dense mesh at 25M, 50M and 100M faces, through
+the agent tools and by hand in a window, before anything changes for it. The plan's G15 section
+holds the targets. `tools/agent/bench_sculpt.py` (headless) and `tools/agent/bench_sculpt_gui.py`
+(a Blender window) reproduce every number here.
+
+## Setup
+
+- Blender 5.3.0 Agent, build 02f0899d78e3, Release, with `_agent.make_dense`.
+- Hardware:
+  - Ryzen 7 9800X3D, 16 threads.
+  - 60 GB of RAM. Other applications held about half of it during these runs: 30–35 GB was
+    available.
+  - RTX PRO 4500 Blackwell, 32 GB. Other applications held 5.2 GB of it.
+- Vulkan, Blender's default GPU backend here. `--gpu-backend opengl` was not measured.
+- The mesh is `_agent.make_dense(mesh, faces)`:
+  - a quad cube-sphere of radius 1, closed;
+  - spatially organized with `bke::mesh_apply_spatial_organization`, the order Blender's
+    remeshers leave.
+- Each headless step runs in a fresh process after making the mesh, so the memory it reports is
+  its own plus the mesh's.
+- The bench skips a step whose projected peak is above what is available, less 3 GB of
+  headroom. The projection is the mesh plus the step's own overhead, scaled from the largest
+  size it ran at.
+
+```sh
+python3 tools/agent/bench_sculpt.py bench --json agent.json   # headless, 25M 50M 100M
+python3 tools/agent/bench_sculpt.py gui --json gui.json       # one window per size
+python3 tools/agent/bench_sculpt.py profile stroke --faces 25000000
+python3 tools/agent/bench_sculpt.py profile enter_sculpt --faces 25000000   # in a window
+```
+
+## Agent tools (headless)
+
+The brush sizes:
+- A stroke has 20 dabs, with a radius that covers 200k vertices: 2√(200k / V) on the unit
+  sphere's area. "A stroke after that" is the median of three.
+- A stamp's square covers 500k vertices.
+
+| Step | Target | 25M faces | 50M faces | 100M faces |
+|---|---|---|---|---|
+| make the sphere (and evaluate it) | — | 2.91 s | 5.82 s | 13.06 s |
+| first `sculpt.stroke` | ≤ 15 s | 8.41 s | 17.41 s ✗ | not run (memory) |
+| a stroke after that (20 dabs, 200k verts) | ≤ 1 s | 8.62 s ✗ | 16.69 s ✗ | not run (memory) |
+| `vdm_stamp`, 500k verts, no densify | ≤ 1 s | 46.94 s ✗ | not run (memory) | not run (memory) |
+| `health.report` | ≤ 10 s | 15.41 s ✗ | 32.21 s ✗ | not run (memory) |
+| `health.report`, no self-intersections | ≤ 10 s | 1.27 s | 2.31 s | 5.84 s |
+| `snapshot.multiview`, 4 views | ≤ 10 s | 16.68 s ✗ | 29.39 s ✗ | 60.27 s ✗ |
+| checkpoint push + restore around a stroke | ≤ 2 s | 0.03 s | 0.06 s | not run (memory) |
+| checkpoint memory held through a stroke | ≤ one positions array | 0.28 GB (1.01×) | 0.56 GB (1.01×) | not run (memory) |
+| one positions array | — | 0.28 GB | 0.56 GB | 1.12 GB |
+| save the .blend | ≤ 90 s | 0.19 s | 0.55 s | 1.55 s |
+| reload the .blend (and evaluate it) | ≤ 90 s | 0.27 s | 0.62 s | 1.58 s |
+| peak resident memory (largest step run) | ≤ 40 GB | 17.30 GB | 23.84 GB | 21.35 GB |
+
+The mesh itself is resident at 2.1, 3.7 and 6.6 GB. Each step's own memory above it, in GB:
+
+| Faces | first stroke | stroke | `vdm_stamp` | health | health, no self-isect | snapshot | checkpoint | reload |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 25M | 9.3 | 10.0 | 15.2 | 8.2 | 0.9 | 3.9 | 10.2 | 3.0 |
+| 50M | 18.8 | 19.9 | — | 16.2 | 1.7 | 7.6 | 20.5 | 5.9 |
+| 100M | — | — | — | — | 3.5 | 14.7 | — | 11.9 |
+
+The checkpoint's held memory is what dropping it frees after a stroke, without restoring. That
+is the array the stroke stopped sharing with it, one positions array, plus the memfile's few MB
+of its own. It is stable to 2 MB across runs.
+
+`checkpoint.list()` reports 0.54 GB at 25M, more than the checkpoint holds: it counts the
+arrays it shares with the live file as its own. RSS differences around the stroke itself are
+noise, because a stroke allocates and frees gigabytes the allocator keeps.
+
+## By hand (in a window)
+
+Each size runs in one Blender window: a 2100 × 1233 3D view in solid shading, with the sphere
+filling the view from the front. The steps run in order: make the sphere, enter sculpt mode,
+30 dabs, 60 orbit frames, undo one dab, exit.
+
+How each step is measured:
+- **Dab:** `sculpt.brush_stroke` with one sample of the Draw brush, sized to cover 500k
+  vertices, then `ed.undo_push` (a stroke made by hand pushes its undo step when it ends),
+  then one window draw (`wm.redraw_timer`, `DRAW_WIN`). The median and 95th percentile leave
+  out the first dab.
+- **Orbit:** each frame turns the view 3° and draws.
+- **Exit:** `mode_set`, then an evaluation and a draw.
+- **GPU memory:** `nvidia-smi` after each step. Other applications' share at the start is
+  subtracted.
+
+| Step | Target | 25M faces | 50M faces | 100M faces |
+|---|---|---|---|---|
+| make the sphere (and evaluate it) | — | 3.07 s | 6.31 s | 12.66 s |
+| enter sculpt mode (to the first frame) | ≤ 20 s | 1.24 s | 2.52 s | crashes |
+| dab latency, Draw covering 500k verts, median | ≤ 33 ms | 11.38 ms | 26.74 ms | — |
+| dab latency, 95th percentile | ≤ 50 ms | 23.21 ms | 47.24 ms | — |
+| frame while orbiting, median | ≤ 50 ms | 9.01 ms | 19.42 ms | — |
+| frame while orbiting, 95th percentile | ≤ 50 ms | 15.81 ms | 22.06 ms | — |
+| undo one stroke | ≤ 1 s | 0.02 s | 0.06 s | — |
+| undo memory kept per dab | ≤ 3× the brush's positions (17 MB) | 15.25 MB | 40.67 MB ✗ | — |
+| exit sculpt mode | ≤ 10 s | 0.35 s | 1.45 s | — |
+| peak resident memory | ≤ 40 GB | 9.07 GB | 21.52 GB | 17.99 GB (make only) |
+| GPU memory, Blender's, object mode after make | — | 4.19 GB | 8.28 GB | 16.47 GB |
+| GPU memory, Blender's, most at any step | — | 15.65 GB | 26.11 GB | — |
+
+Notes on these numbers:
+- **Undo memory kept per dab** is the resident growth over the 30 dabs, divided by 30. The
+  plan's bound is 3× the touched nodes' data. The positions under the brush (500k × 12 B) are a
+  lower bound for that data. The figure is noisy: 15–22 MB at 25M across three runs.
+- **Run to run,** the 25M dab 95th percentile varied from 23 to 32 ms.
+
+**At 100M faces, entering sculpt mode crashes Blender** (SIGSEGV), every time, in its first
+frame. The crash is in the NVIDIA driver, under `VmaAllocator_T::AllocateVulkanMemory`, reached
+from `extract_positions` → `gather_to_corner_gpu`. The cause is GPU memory:
+- Object-mode batches take 0.165 GB per million faces.
+- Sculpt mode adds 6.9 GB at 25M and 13.5 GB at 50M (0.27 GB per million), on top of the
+  object-mode batches, which stay resident.
+- At 100M, 16.5 GB plus about 27 GB, plus the 5.2 GB other applications hold, is past the
+  card's 32 GB.
+- The 50M run already filled the card (32.08 of 32.62 GB, sampled once a second).
+
+The driver crashes instead of returning out-of-memory.
+
+Without spatial order, entering sculpt mode at 25M took 1.69 s instead of 1.24 s, and
+`mode_set` alone 1.06 s instead of 0.44 s. The difference is `pbvh::Tree::from_mesh` building
+the tree. The other rows did not change.
+
+## Where the time goes
+
+`eu-stack` sampling, as Task 47 did it. Each step loops at 25M faces and is sampled 150 times,
+every 50 ms. The shares are of the main thread's samples. "Busy" counts every thread's samples
+outside waits.
+
+**A later agent stroke (8.6 s):** the corner-triangle BVH that `agent::run_stroke` builds for
+every stroke.
+
+| Function | Inclusive | Self |
+|---|---:|---:|
+| `bke::bvhtree_from_mesh_corner_tris_ex` → `create_tree_from_tris` | 87% | 5% |
+| `BLI_bvhtree_balance` → `non_recursive_bvh_div_nodes_task_cb` | 41% | 41% (79% of busy samples, all threads) |
+| `BLI_bvhtree_new`: `calloc` and `memset` of the tree | 23% | 23% |
+| `BLI_bvhtree_insert` → `create_kdop_hull` | 17% | 17% |
+| `bke::mesh::normals_calc_verts` | | 3% of busy samples |
+| `agent::gather` (copying positions) | 5% | 1% |
+| the KD-tree (`KDTreeNew`, `TreeBuilder`) | 1–2% | |
+
+The BVH is also the stroke's memory: 10 GB above the mesh at 25M and 20 GB at 50M.
+
+**`vdm_stamp` (47 s):** Python and NumPy over whole-mesh arrays.
+
+| Function | Inclusive |
+|---|---:|
+| the interpreter and NumPy (frames without symbols) | 90% (55% self) |
+| `memmove`: copying arrays | 35% self |
+| `foreach_getset` | 16% |
+| per-element RNA iteration (`Mesh_loops_next`, `rna_raw_access`) | 12% |
+
+The stamp moves 531k vertices. To do that it reads every position and corner, and computes an
+area vector for all 25M faces. It holds 15 GB above the mesh while doing so.
+
+**`health.report` (15.4 s):** the self-intersection test.
+- `BLI_bvhtree_overlap_self` → `tree_overlap_traverse_cb`: 73% inclusive, 45% of busy samples.
+- `agent::self_isect_cb`: 19%.
+- The corner-triangle BVH build: 4%.
+- The rest of the report takes 1.27 s.
+
+**`snapshot.multiview` (16.7 s):** the wireframe pass of the agent rasterizer.
+- `agent::draw_wire`: 77% inclusive, 73% self. It runs mostly on one thread and walks every
+  edge in every view.
+- `agent::rasterize`: 17%.
+- `agent::clip_triangles`: 5%.
+
+**Entering sculpt mode, in a window (1.2 s at 25M):** GPU buffer creation for the paint-BVH draw
+cache.
+
+| Function | Inclusive |
+|---|---:|
+| `workbench::Instance::sculpt_sync` → `pbvh::DrawCacheImpl::ensure_tris_batches` → `flush_vbo_data` | 67% |
+| `VKVertexBuffer::allocate` | 55% |
+| `VKStagingBuffer::VKStagingBuffer` | 24% |
+| `VKIndexBuffer::allocate`, at the first draw | 21% |
+| `ioctl`, inside VMA's `AllocateDedicatedMemory` | 97% self |
+
+Every node's buffers get their own device allocation, all at once on entering.
+
+## The plan's candidates
+
+| Candidate | Verdict | Evidence |
+|---|---|---|
+| The global-undo memfile push when entering sculpt mode | Ruled out | Encoding a memfile of the 25M file takes 1–4 ms. A checkpoint push uses the same encoder, and shares the mesh's arrays instead of copying them. No memfile frame appears in the profile of entering. |
+| `pbvh::Tree::from_mesh` versus `from_spatially_organized_mesh` | Minor | About 0.6 s of entering at 25M without spatial order. It is not in the profile with spatial order. A .blend saved and reopened loses its spatial groups (they are runtime data), so it takes the slower path. |
+| Draw-cache creation for every node at once | **Confirmed** | All of entering's time at 25M. Its GPU memory, beside the object-mode batches, is what crashes 100M. |
+| Whole-mesh normal recalculation | Minor | 3% of a stroke's busy samples. Not seen by hand. |
+| Copying positions shared with an undo step or the evaluated mesh | Ruled out as a cost | A checkpoint holds exactly one positions array (1.01×) through a stroke. `agent::gather` is 5% of a stroke. |
+| Per-stroke KD-tree, corner-tri BVH and vertex-to-edge map in `agent_sculpt.cc` | **Confirmed** for the BVH | 87% of a stroke, and 10–20 GB of its memory. The KD-tree takes 1–2%. The Draw brush builds no vertex-to-edge map (Smooth does; not profiled). |
+
+Four costs are outside the candidates: `vdm_stamp`'s whole-mesh Python, health's
+self-intersection traversal, snapshot's single-threaded wireframe, and the GPU memory.
+
+## What stops 100M
+
+- **Agent tools: memory.**
+  - Strokes, stamps, health and checkpoints each add their own large structures above the mesh,
+    in proportion to it.
+  - At 100M their projected peaks are 45–69 GB. This machine has about 30 GB available, and
+    the plan's target is 40 GB. So the bench did not run them.
+  - The steps that did run at 100M were reload, save, snapshot and health without
+    self-intersections. All fit, with peaks of 6.6–21.4 GB.
+- **By hand: GPU memory.** Sculpt mode keeps the object-mode batches and adds every node's
+  buffers. At 100M that needs more than the 32 GB card, and the Vulkan driver crashes instead
+  of failing.
+
+Where each finding is picked up:
+- **Task 60's persistent index:** the stroke's BVH. `vdm_stamp` gets `_agent.sculpt_query`.
+- **Task 61:** the checkpoint's size accounting, since memfiles already share the mesh's arrays,
+  and the health and snapshot costs above.
+- **Task 62:** the GPU memory and per-node allocation when entering sculpt mode.

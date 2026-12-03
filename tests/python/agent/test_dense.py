@@ -450,5 +450,79 @@ class DenseTest(unittest.TestCase):
         self.assertAlmostEqual(float(positions(obj)[:, 2].max()), 0.03, places=5)
 
 
+def signed_volume(mesh: bpy.types.Mesh) -> float:
+    """Volume enclosed by a quad mesh's faces: positive when they face out."""
+    co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
+    mesh.vertices.foreach_get("co", co)
+    corner_verts = np.zeros(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corner_verts)
+    quads = co.reshape(-1, 3)[corner_verts.reshape(-1, 4)]
+    a, b, c, d = quads[:, 0], quads[:, 1], quads[:, 2], quads[:, 3]
+    return float((np.einsum("ij,ij->i", a, np.cross(b, c)) + np.einsum("ij,ij->i", a, np.cross(c, d))).sum() / 6.0)
+
+
+class MakeDenseTest(unittest.TestCase):
+    """``_agent.make_dense``: the quad cube-sphere the 50-100M sculpting benchmarks run on."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_homefile(use_empty=True)
+
+    def make(self, faces: int, **options: Any) -> tuple[bpy.types.Object, dict[str, Any]]:
+        import _agent
+
+        mesh = bpy.data.meshes.new("Dense")
+        found = _agent.make_dense(mesh, faces, **options)
+        return link(bpy.data.objects.new("Dense", mesh)), found
+
+    def test_sphere_is_a_closed_unit_quad_sphere(self) -> None:
+        obj, found = self.make(9600)  # 6 x 40 x 40
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertEqual(found, {"verts": 9602, "faces": 9600, "spatial_order": True})
+        self.assertEqual((len(mesh.vertices), len(mesh.polygons), len(mesh.loops)), (9602, 9600, 38400))
+        sizes = np.zeros(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("loop_total", sizes)
+        self.assertTrue((sizes == 4).all())
+        np.testing.assert_allclose(np.linalg.norm(positions(obj), axis=1), 1.0, atol=1e-6)
+        report = seams(obj)
+        self.assertEqual((report["boundary_edges"], report["non_manifold_edges"]), (0, 0))
+        # Faces out (positive), and close to the unit ball's volume.
+        self.assertAlmostEqual(signed_volume(mesh) / (4.0 / 3.0 * math.pi), 1.0, delta=0.01)
+
+    def test_cube_order_and_replacing(self) -> None:
+        cube, found = self.make(10_000, shape="CUBE")  # n = round(sqrt(10000 / 6)) = 41
+        self.assertEqual(found["faces"], 6 * 41 * 41)
+        np.testing.assert_allclose(np.abs(positions(cube)).max(axis=1), 1.0, atol=1e-6)
+        mesh = cube.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertGreater(signed_volume(mesh), 7.99)  # the 2 x 2 x 2 cube, facing out
+        # Spatial order only reorders: the same points, in another order.
+        ordered, _found = self.make(9600, spatial_order=True)
+        plain, found = self.make(9600, spatial_order=False)
+        self.assertFalse(found["spatial_order"])
+        a, b = positions(ordered), positions(plain)
+        self.assertFalse(np.array_equal(a, b))
+        np.testing.assert_array_equal(a[np.lexsort(a.T)], b[np.lexsort(b.T)])
+        # It replaces what the mesh held.
+        import _agent
+
+        _ = _agent.make_dense(mesh, 600)
+        self.assertEqual((len(mesh.vertices), len(mesh.polygons)), (602, 600))
+
+    def test_refusals(self) -> None:
+        import _agent
+
+        mesh = bpy.data.meshes.new("Dense")
+        for faces in (5, 500_000_001):
+            with self.assertRaisesRegex(ValueError, "faces must be from 6 to 500000000"):
+                _ = _agent.make_dense(mesh, faces)
+        with self.assertRaisesRegex(ValueError, "shape must be SPHERE or CUBE"):
+            _ = _agent.make_dense(mesh, 600, shape="TORUS")
+        with self.assertRaises(TypeError):
+            _ = _agent.make_dense(bpy.data.curves.new("Curve", 'CURVE'), 600)
+        self.assertEqual(len(mesh.vertices), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

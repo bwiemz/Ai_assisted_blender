@@ -17,6 +17,8 @@
  *   whole attribute as one buffer.
  *
  * None of them update shape keys, so meshes with shape keys are refused where positions change.
+ *
+ * `make_dense` writes a closed quad sphere of a given face count, for tests and benchmarks.
  */
 
 #include <algorithm>
@@ -58,6 +60,8 @@
 #include "DNA_object_types.h"
 
 #include "GEO_mesh_copy_selection.hh"
+
+#include "../generic/py_capi_utils.hh"
 
 #include "agent_py_module.hh"
 #include "agent_py_util.hh"
@@ -1776,6 +1780,199 @@ static PyObject *py_dense_vertex_normals(PyObject * /*self*/, PyObject *args, Py
 
 /** \} */
 
+/* -------------------------------------------------------------------- */
+/** \name Dense test meshes
+ * \{ */
+
+/** The cube's surface lattice, n segments a side: point (i, j, k) with one of them 0 or n. */
+struct SurfaceLattice {
+  int64_t n;
+
+  int64_t verts_num() const
+  {
+    return 6 * n * n + 2;
+  }
+
+  /** Bottom grid, then one ring of 4n points per layer between, then the top grid. */
+  int64_t index(const int64_t i, const int64_t j, const int64_t k) const
+  {
+    const int64_t grid = (n + 1) * (n + 1);
+    if (k == 0) {
+      return i * (n + 1) + j;
+    }
+    if (k == n) {
+      return grid + (n - 1) * 4 * n + i * (n + 1) + j;
+    }
+    int64_t ring;
+    if (j == 0 && i < n) {
+      ring = i;
+    }
+    else if (i == n && j < n) {
+      ring = n + j;
+    }
+    else if (j == n && i > 0) {
+      ring = 2 * n + (n - i);
+    }
+    else {
+      ring = 3 * n + (n - j);
+    }
+    return grid + (k - 1) * 4 * n + ring;
+  }
+
+  /** The inverse of #index. */
+  int3 point(const int64_t v) const
+  {
+    const int64_t grid = (n + 1) * (n + 1);
+    if (v < grid) {
+      return int3(int(v / (n + 1)), int(v % (n + 1)), 0);
+    }
+    const int64_t rings = (n - 1) * 4 * n;
+    if (v >= grid + rings) {
+      const int64_t t = v - grid - rings;
+      return int3(int(t / (n + 1)), int(t % (n + 1)), int(n));
+    }
+    const int64_t t = v - grid;
+    const int k = int(t / (4 * n) + 1);
+    const int64_t ring = t % (4 * n);
+    if (ring < n) {
+      return int3(int(ring), 0, k);
+    }
+    if (ring < 2 * n) {
+      return int3(int(n), int(ring - n), k);
+    }
+    if (ring < 3 * n) {
+      return int3(int(n - (ring - 2 * n)), int(n), k);
+    }
+    return int3(0, int(n - (ring - 3 * n)), k);
+  }
+};
+
+PyDoc_STRVAR(
+    /* Wrap. */
+    py_make_dense_doc,
+    ".. function:: make_dense(mesh, faces, *, shape=\"SPHERE\", spatial_order=True)\n"
+    "\n"
+    "   Replace the mesh's geometry with a closed quad mesh of about ``faces`` faces: a cube of\n"
+    "   ``n`` x ``n`` quads a side, with ``6 n^2`` faces, kept as a cube (\"CUBE\") or moved\n"
+    "   onto the unit sphere (\"SPHERE\", the cube-to-sphere map that keeps quads even).\n"
+    "   With ``spatial_order``, vertices and faces are reordered into the groups sculpt mode's\n"
+    "   index uses (``mesh_apply_spatial_organization``), as Blender's remeshers leave them.\n"
+    "\n"
+    "   :arg faces: About how many faces, 6 to 500,000,000.\n"
+    "   :return: ``{\"verts\", \"faces\", \"spatial_order\"}``.\n"
+    "   :rtype: dict\n");
+static PyObject *py_make_dense(PyObject * /*self*/, PyObject *args, PyObject *kw)
+{
+  static const char *kwlist[] = {"mesh", "faces", "shape", "spatial_order", nullptr};
+  PyObject *py_mesh = nullptr;
+  long long faces_wanted = 0;
+  const char *shape = "SPHERE";
+  bool spatial_order = true;
+  if (!PyArg_ParseTupleAndKeywords(args,
+                                   kw,
+                                   "OL|$sO&:make_dense",
+                                   const_cast<char **>(kwlist),
+                                   &py_mesh,
+                                   &faces_wanted,
+                                   &shape,
+                                   PyC_ParseBool,
+                                   &spatial_order))
+  {
+    return nullptr;
+  }
+  Mesh *mesh = mesh_from_py(py_mesh, "mesh");
+  if (mesh == nullptr || !check_not_editing(*mesh)) {
+    return nullptr;
+  }
+  const bool sphere = STREQ(shape, "SPHERE");
+  if (!sphere && !STREQ(shape, "CUBE")) {
+    PyErr_Format(PyExc_ValueError, "shape must be SPHERE or CUBE, not '%s'", shape);
+    return nullptr;
+  }
+  if (faces_wanted < 6 || faces_wanted > 500000000) {
+    PyErr_Format(PyExc_ValueError, "faces must be from 6 to 500000000, not %lld", faces_wanted);
+    return nullptr;
+  }
+
+  const SurfaceLattice lattice{std::max<int64_t>(1, std::llround(std::sqrt(faces_wanted / 6.0)))};
+  const int64_t n = lattice.n;
+  const int64_t faces_num = 6 * n * n;
+  Mesh *result = nullptr;
+
+  Py_BEGIN_ALLOW_THREADS;
+  result = BKE_mesh_new_nomain(int(lattice.verts_num()), 0, int(faces_num), int(faces_num * 4));
+  BKE_mesh_copy_parameters(result, mesh);
+  offset_indices::fill_constant_group_size(4, 0, result->face_offsets_for_write());
+
+  MutableSpan<float3> positions = result->vert_positions_for_write();
+  threading::parallel_for(positions.index_range(), 65536, [&](const IndexRange range) {
+    for (const int64_t v : range) {
+      const int3 p = lattice.point(v);
+      const float3 c = float3(p) * (2.0f / float(n)) - 1.0f;
+      if (!sphere) {
+        positions[v] = c;
+        continue;
+      }
+      const float3 c2 = c * c;
+      positions[v] = float3(c.x * std::sqrt(1.0f - c2.y / 2 - c2.z / 2 + c2.y * c2.z / 3),
+                            c.y * std::sqrt(1.0f - c2.z / 2 - c2.x / 2 + c2.z * c2.x / 3),
+                            c.z * std::sqrt(1.0f - c2.x / 2 - c2.y / 2 + c2.x * c2.y / 3));
+    }
+  });
+
+  /* Each side's quads over (u, v), with u x v its outward normal; side s holds faces
+   * [s n^2, (s + 1) n^2). */
+  MutableSpan<int> corner_verts = result->corner_verts_for_write();
+  threading::parallel_for(IndexRange(6 * n), 64, [&](const IndexRange range) {
+    for (const int64_t row : range) {
+      const int side = int(row / n);
+      const int64_t u = row % n;
+      for (int64_t v = 0; v < n; v++) {
+        auto at = [&](const int64_t a, const int64_t b) -> int {
+          switch (side) {
+            case 0: /* +X: u = y, v = z. */
+              return int(lattice.index(n, a, b));
+            case 1: /* -X: u = z, v = y. */
+              return int(lattice.index(0, b, a));
+            case 2: /* +Y: u = z, v = x. */
+              return int(lattice.index(b, n, a));
+            case 3: /* -Y: u = x, v = z. */
+              return int(lattice.index(a, 0, b));
+            case 4: /* +Z: u = x, v = y. */
+              return int(lattice.index(a, b, n));
+            default: /* -Z: u = y, v = x. */
+              return int(lattice.index(b, a, 0));
+          }
+        };
+        const int64_t corner = 4 * (row * n + v);
+        corner_verts[corner + 0] = at(u, v);
+        corner_verts[corner + 1] = at(u + 1, v);
+        corner_verts[corner + 2] = at(u + 1, v + 1);
+        corner_verts[corner + 3] = at(u, v + 1);
+      }
+    }
+  });
+  bke::mesh_calc_edges(*result, false, false);
+  Py_END_ALLOW_THREADS;
+
+  /* Frees `result`. */
+  BKE_mesh_nomain_to_mesh(result, mesh, nullptr, false);
+  if (spatial_order) {
+    Py_BEGIN_ALLOW_THREADS;
+    bke::mesh_apply_spatial_organization(*mesh);
+    Py_END_ALLOW_THREADS;
+  }
+  DEG_id_tag_update(&mesh->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
+
+  PyObject *ret = PyDict_New();
+  dict_set_int(ret, "verts", mesh->verts_num);
+  dict_set_int(ret, "faces", mesh->faces_num);
+  PyDict_SetItemString(ret, "spatial_order", spatial_order ? Py_True : Py_False);
+  return ret;
+}
+
+/** \} */
+
 #ifdef __GNUC__
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wcast-function-type"
@@ -1805,6 +2002,7 @@ PyMethodDef dense_methods[] = {
      (PyCFunction)py_dense_vertex_normals,
      METH_VARARGS | METH_KEYWORDS,
      py_dense_vertex_normals_doc},
+    {"make_dense", (PyCFunction)py_make_dense, METH_VARARGS | METH_KEYWORDS, py_make_dense_doc},
     {nullptr, nullptr, 0, nullptr},
 };
 
