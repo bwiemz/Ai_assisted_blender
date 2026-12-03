@@ -11,6 +11,8 @@
 #include "vk_context.hh"
 #include <vulkan/vulkan_core.h>
 
+#include <algorithm>
+
 #include "CLG_log.h"
 
 namespace blender {
@@ -135,10 +137,51 @@ bool VKBuffer::create(size_t size_in_bytes,
                                 (VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
                                  VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT));
   if (is_mappable) {
+    /* BlenderAgent: with ALLOW_TRANSFER_INSTEAD, VMA may pick memory the CPU can't map, or that
+     * needs explicit flushes. Leave such a buffer unmapped: its owner then uploads through a
+     * staging buffer, as without the flag. */
+    if (allocation_flags & VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT) {
+      VkMemoryPropertyFlags memory_flags = 0;
+      vmaGetAllocationMemoryProperties(allocator, allocation_, &memory_flags);
+      const VkMemoryPropertyFlags writable = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      if ((memory_flags & writable) != writable) {
+        return true;
+      }
+    }
     return map();
   }
 
   return true;
+}
+
+VmaAllocationCreateFlags VKBuffer::upload_in_place_flags()
+{
+  /* BlenderAgent: one physical device per process, so this is decided once. */
+  static const VmaAllocationCreateFlags flags = []() -> VmaAllocationCreateFlags {
+    const VkPhysicalDeviceMemoryProperties *properties = nullptr;
+    vmaGetMemoryProperties(VKBackend::get().device.mem_allocator_get(), &properties);
+    VkDeviceSize largest_device_heap = 0;
+    for (const int64_t heap : IndexRange(properties->memoryHeapCount)) {
+      if (properties->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+        largest_device_heap = std::max(largest_device_heap, properties->memoryHeaps[heap].size);
+      }
+    }
+    const VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (const int64_t type : IndexRange(properties->memoryTypeCount)) {
+      const VkMemoryType &memory_type = properties->memoryTypes[type];
+      if ((memory_type.propertyFlags & wanted) == wanted &&
+          properties->memoryHeaps[memory_type.heapIndex].size == largest_device_heap)
+      {
+        return VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+               VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT;
+      }
+    }
+    return 0;
+  }();
+  return flags;
 }
 
 void VKBuffer::update_immediately(const void *data) const

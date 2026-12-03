@@ -161,10 +161,12 @@ void VKIndexBuffer::allocate()
                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
   }
 
+  /* BlenderAgent: written in place when the device allows it, as vertex buffers are. */
   buffer_.create(size_get(),
                  vk_buffer_usage,
                  VMA_MEMORY_USAGE_AUTO,
-                 VmaAllocationCreateFlags(0),
+                 data_ == nullptr ? VmaAllocationCreateFlags(0) :
+                                    VKBuffer::upload_in_place_flags(),
                  0.8f,
                  false,
                  "IndexBuffer");

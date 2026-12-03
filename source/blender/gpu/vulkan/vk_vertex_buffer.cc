@@ -250,10 +250,17 @@ void VKVertexBuffer::allocate()
                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
   }
 
+  /* BlenderAgent: a buffer with data to upload is written in place when the device allows it
+   * (see #VKBuffer::upload_in_place_flags), so its first upload needs no staging buffer.
+   * Entering sculpt mode uploads every node's buffers in one frame, and their staging copies,
+   * which live until that frame completes, pushed a 100M-face mesh past a 32 GB card. */
+  const VmaAllocationCreateFlags flags = usage_ == GPU_USAGE_DEVICE_ONLY ?
+                                             VmaAllocationCreateFlags(0) :
+                                             VKBuffer::upload_in_place_flags();
   buffer_.create(size_alloc_get(),
                  vk_buffer_usage,
                  VMA_MEMORY_USAGE_AUTO,
-                 VmaAllocationCreateFlags(0),
+                 flags,
                  0.8f,
                  false,
                  "VertexBuffer");

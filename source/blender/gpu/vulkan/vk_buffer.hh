@@ -54,6 +54,15 @@ class VKBuffer : public NonCopyable {
               bool export_memory = false,
               const char *debug_name = "VKBuffer",
               size_t alignment = 0);
+
+  /**
+   * BlenderAgent: allocation flags for a buffer the CPU fills before the GPU first reads it, so
+   * that first upload is written in place instead of through a staging buffer. Non-zero only when
+   * the device's host-visible device-local memory spans its largest device-local heap (resizable
+   * BAR): there the GPU reads it at full speed. Without that the flags are zero, and the small BAR
+   * heap is left to the buffers that need it.
+   */
+  static VmaAllocationCreateFlags upload_in_place_flags();
   void clear(VKContext &context, uint32_t clear_value);
   void update_immediately(const void *data) const;
   void update_sub_immediately(size_t start_offset, size_t data_size, const void *data) const;
