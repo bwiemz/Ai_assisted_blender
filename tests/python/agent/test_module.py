@@ -4,6 +4,7 @@
 
 """The native `_agent` module is built in and the `agent` package wraps it."""
 
+import inspect
 import unittest
 
 
@@ -39,6 +40,30 @@ class ModuleTest(unittest.TestCase):
         for topic in ("skin.nope", "skin._Skeleton", "texture.LayerStack.nope", "skin.bind.nope"):
             with self.subTest(topic=topic), self.assertRaises(ValueError):
                 agent.docs(topic)
+
+    def test_gap3_modules_are_listed(self) -> None:
+        """The third gap list's modules load through ``agent`` and its docs, as earlier ones do."""
+        import agent
+
+        expected = {
+            "anim_layers": ("add_layer", "merge", "evaluate"),
+            "modstack": ("edit", "instance", "collapse"),
+            "hardsurface": ("chamfer", "mid_poly", "weighted_normals"),
+            "insert": ("place", "along"),
+            "sculpt": ("vdm_stamp", "bake_vdm", "vdm_brush", "index_info", "drop_index"),
+        }
+        for name, functions in expected.items():
+            with self.subTest(module=name):
+                self.assertIn(name, agent.SUBMODULES)
+                self.assertEqual(getattr(agent, name).__name__, f"agent.{name}")
+                listing = agent.docs(name)
+                for function in functions:
+                    self.assertIn(function, listing)
+                shown = agent.docs(f"{name}.{functions[0]}")  # the signature and the docstring
+                self.assertIn(f"agent.{name}.{functions[0]}(", shown)
+                doc = inspect.getdoc(getattr(getattr(agent, name), functions[0]))
+                assert doc is not None
+                self.assertIn(doc.splitlines()[0], shown)
 
     def test_unknown_attribute(self) -> None:
         import agent

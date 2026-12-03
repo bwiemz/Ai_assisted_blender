@@ -56,14 +56,18 @@ from _agent import __version__ as core_version
 if TYPE_CHECKING:
     # Submodules load lazily through ``__getattr__`` below; this tells type checkers they exist.
     # Add each submodule here when it is created.
+    from . import anim_layers as anim_layers
     from . import checkpoint as checkpoint
     from . import dense as dense
     from . import export as export
     from . import face_sdf as face_sdf
     from . import foliage as foliage
     from . import garment as garment
+    from . import hardsurface as hardsurface
     from . import health as health
+    from . import insert as insert
     from . import mocap as mocap
+    from . import modstack as modstack
     from . import normals as normals
     from . import pdg as pdg
     from . import retopo as retopo
@@ -113,6 +117,10 @@ SUBMODULES: tuple[str, ...] = (
     "usd",
     "dense",
     "scene_scale",
+    "anim_layers",
+    "modstack",
+    "hardsurface",
+    "insert",
 )
 
 
