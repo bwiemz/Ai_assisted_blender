@@ -90,11 +90,13 @@ class Window:
         ``DRAW_WIN_SWAP``, not ``DRAW_WIN``: on Vulkan a frame's work reaches the GPU only when the
         window swaps. Without the swap no frame is submitted, so the time leaves out the GPU's
         work, and no GPU buffer freed since the last swap is ever destroyed: GPU memory only grows.
+        The swap leaves the context's area and region unset; leaving the nested override restores them.
         """
         import bpy
 
         start = time.perf_counter()
-        _ = bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
+        with self.override():
+            _ = bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
         return time.perf_counter() - start
 
 
