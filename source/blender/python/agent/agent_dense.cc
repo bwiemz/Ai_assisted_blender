@@ -75,6 +75,8 @@ using bke::AttrType;
 static constexpr const char *SRC_VERT = "agent_src_vert";
 static constexpr const char *SRC_CHECK = "agent_src_check";
 static constexpr const char *SRC_FACE = "agent_src_face";
+/** Each vertex's index before #apply_spatial_organization, while it runs. */
+static constexpr const char *VERT_ORDER = "agent_vert_order";
 
 /** Check codes stay below this so they survive edit mode's float interpolation exactly. */
 static constexpr uint32_t CHECK_RANGE = 1u << 24;
@@ -1162,6 +1164,41 @@ static Mesh *merge_replace(const Mesh &mesh,
   return result;
 }
 
+/**
+ * #bke::mesh_apply_spatial_organization, keeping vertex group memberships. It reorders each group
+ * through its weights, and writing a weight of 0 only zeroes an entry that is there: members
+ * would stay at their old indices (at weight 0), and members at weight 0 would be lost. So each
+ * vertex's deform data is moved with it afterwards instead.
+ */
+static void apply_spatial_organization(Mesh &mesh)
+{
+  Array<MDeformVert> deform;
+  if (const Span<MDeformVert> old_deform = mesh.deform_verts(); !old_deform.is_empty()) {
+    deform.reinitialize(old_deform.size());
+    BKE_defvert_array_copy(deform.data(), old_deform.data(), int(old_deform.size()));
+    bke::SpanAttributeWriter<int> order =
+        mesh.attributes_for_write().lookup_or_add_for_write_only_span<int>(VERT_ORDER,
+                                                                           AttrDomain::Point);
+    array_utils::fill_index_range(order.span);
+    order.finish();
+  }
+  bke::mesh_apply_spatial_organization(mesh);
+  if (deform.is_empty()) {
+    return;
+  }
+  bke::MutableAttributeAccessor attributes = mesh.attributes_for_write();
+  {
+    const VArraySpan<int> order = *attributes.lookup<int>(VERT_ORDER, AttrDomain::Point);
+    MutableSpan<MDeformVert> dverts = mesh.deform_verts_for_write();
+    BKE_defvert_array_free_elems(dverts.data(), int(dverts.size()));
+    for (const int vert : dverts.index_range()) {
+      /* Takes over the copy's weights: #order is a permutation, so each is taken once. */
+      dverts[vert] = deform[order[vert]];
+    }
+  }
+  attributes.remove(VERT_ORDER);
+}
+
 PyDoc_STRVAR(
     /* Wrap. */
     py_dense_merge_doc,
@@ -1290,7 +1327,7 @@ static PyObject *py_dense_merge(PyObject * /*self*/, PyObject *args, PyObject *k
     BKE_mesh_nomain_to_mesh(result, mesh, nullptr, false);
     if (spatial_order && mesh->faces_num > 0) {
       Py_BEGIN_ALLOW_THREADS;
-      bke::mesh_apply_spatial_organization(*mesh);
+      apply_spatial_organization(*mesh);
       Py_END_ALLOW_THREADS;
     }
     PyObject *mode = PyUnicode_FromString("replace");

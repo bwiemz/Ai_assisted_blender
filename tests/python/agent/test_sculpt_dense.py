@@ -533,8 +533,11 @@ class SculptDenseTest(unittest.TestCase):
         for threshold in (10**12, 0):
             obj = made(f"Merged{threshold}")
             group = obj.vertex_groups.new(name="Weight")  # linear in x, so subdividing keeps it so
+            half = obj.vertex_groups.new(name="Half")  # members on one side only, some at weight 0
             for i, co in enumerate(positions(obj)):
                 group.add([i], 0.5 + 0.25 * float(co[0]), 'REPLACE')
+                if co[0] < 0.0:
+                    half.add([i], 0.0 if co[0] > -0.2 else 0.25, 'REPLACE')
             patch = dense.extract_region(obj, box=((0.3, -2.0, -2.0), (2.0, 2.0, 2.0)))
             patch_mesh = patch.data
             assert isinstance(patch_mesh, bpy.types.Mesh)
@@ -558,6 +561,14 @@ class SculptDenseTest(unittest.TestCase):
         group = merged[0].vertex_groups["Weight"]
         for i, co in enumerate(ordered):  # the weights moved with their vertices
             self.assertAlmostEqual(group.weight(i), 0.5 + 0.25 * float(co[0]), places=5)
+
+        def memberships(obj: bpy.types.Object) -> dict[tuple[float, ...], tuple[tuple[int, float], ...]]:
+            data = obj.data
+            assert isinstance(data, bpy.types.Mesh)
+            return {(v.co.x, v.co.y, v.co.z): tuple(sorted((g.group, round(g.weight, 6)) for g in v.groups)) for v in data.vertices}
+
+        # And so did the memberships, weight-0 members included: the same as the unordered merge's.
+        self.assertEqual(memberships(merged[0]), memberships(merged[10**12]))
 
         # A merge that keeps the topology writes values in place and keeps the groups.
         obj = made("Values")
