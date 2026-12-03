@@ -35,7 +35,7 @@ def main(params: None) -> Result:
     error: str | None = None
     window = context.window
     if bpy.app.background:
-        error = "Window layout is not available in background mode"
+        error = "This bridge runs headless and has no window layout; use get_objects_summary or agent_snapshot."
     elif window is None:
         error = "No active window"
 

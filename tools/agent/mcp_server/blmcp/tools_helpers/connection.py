@@ -9,71 +9,33 @@ Used by MCP "tools" that send-code to the Blender add-on.
 """
 
 __all__ = (
-    "get_connection_params",
+    "get_connection_params",  # Re-exported from `environment`, where it lives.
     "send_code",
+    "token_path",  # Re-exported from `environment`, where it lives.
 )
 
 import json
-import os
 import socket
-import tempfile
-from pathlib import Path
 
-_DEFAULT_HOST = "localhost"
-# The Agent MCP Bridge add-on listens here (the stock Blender MCP add-on uses 9876).
-_DEFAULT_PORT = 9877
+from .environment import get_connection_params, private_dir, token_path
+
 _TIMEOUT = 300.0
 _RECV_BUFFER_SIZE = 65536
 
 
-def get_connection_params() -> tuple[str, int]:
-    host = os.environ.get("BLENDER_MCP_HOST", _DEFAULT_HOST)
-    port = int(os.environ.get("BLENDER_MCP_PORT", str(_DEFAULT_PORT)))
-    return host, port
-
-
-def _private_dir(path: Path) -> bool:
-    try:
-        info = path.stat()
-    except OSError:
-        return False
-    getuid = getattr(os, "getuid", None)
-    owned = getuid is None or info.st_uid == getuid()
-    return path.is_dir() and owned and (info.st_mode & 0o077) == 0
-
-
-def token_path(port: int) -> Path:
-    """
-    Where the bridge on ``port`` keeps its session token. Keep in step with ``token_path`` in
-    the Agent MCP Bridge add-on (``agent_bridge/mcp_to_blender_server.py``).
-    """
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime and _private_dir(Path(runtime)):
-        base = Path(runtime)
-    else:
-        getuid = getattr(os, "getuid", None)
-        user = str(getuid()) if getuid is not None else os.environ.get("USERNAME", "user")
-        base = Path(tempfile.gettempdir()) / "blender-agent-{:s}".format(user)
-    return base / "blender-agent-bridge-{:d}.token".format(port)
-
-
 def _read_token(port: int) -> str:
     """The session token of the bridge on ``port``; it refuses requests without it."""
+    from .bridge_process import no_bridge_message
+
     path = token_path(port)
-    if not _private_dir(path.parent):
-        raise ConnectionError(
-            "No Agent MCP Bridge token for port {:d}: {:s} is missing or not private. "
-            "Ensure blender-agent is running with the Agent MCP Bridge add-on enabled and started.".format(
-                port, str(path.parent))
-        )
+    if not private_dir(path.parent):
+        raise ConnectionError("{:s} (The token folder {:s} is missing or not private.)".format(
+            no_bridge_message(port), str(path.parent)))
     try:
         return path.read_text(encoding="ascii").strip()
     except OSError as ex:
-        raise ConnectionError(
-            "No Agent MCP Bridge token for port {:d} at {:s}. "
-            "Ensure blender-agent is running with the Agent MCP Bridge add-on enabled and started.".format(
-                port, str(path))
-        ) from ex
+        raise ConnectionError("{:s} (There is no token at {:s}.)".format(
+            no_bridge_message(port), str(path))) from ex
 
 
 def send_code(code: str, strict_json: bool, checkpoint: bool = False) -> dict[str, object]:
@@ -88,10 +50,17 @@ def send_code(code: str, strict_json: bool, checkpoint: bool = False) -> dict[st
     With *checkpoint*, the add-on snapshots the file first and restores it if the code
     raises; the error response then carries ``rolled_back``.
 
+    When no bridge answers, a headless one is started first (``bridge_process``; off with
+    ``BLENDER_AGENT_AUTOSTART=0``), and the first response after that carries ``notice``.
+
     Raises ``ConnectionError`` when Blender is unreachable or
     returns an invalid response.
     """
+    from . import bridge_process
+
     host, port = get_connection_params()
+    if bridge_process.autostart_enabled():
+        _ = bridge_process.ensure_bridge(host, port)
     request = json.dumps({
         "token": _read_token(port),
         "type": "execute",
@@ -116,10 +85,8 @@ def send_code(code: str, strict_json: bool, checkpoint: bool = False) -> dict[st
                 if b"\0" in buf:
                     break
     except ConnectionRefusedError as ex:
-        raise ConnectionError(
-            "Cannot connect to Blender at {:s}:{:d}. "
-            "Ensure blender-agent is running with the Agent MCP Bridge add-on enabled and started.".format(host, port)
-        ) from ex
+        raise ConnectionError("Cannot connect to Blender at {:s}:{:d}. {:s}".format(
+            host, port, bridge_process.no_bridge_message(port))) from ex
     except socket.timeout as ex:
         raise ConnectionError(
             "Blender connection timed out at {:s}:{:d}".format(host, port)
@@ -143,4 +110,7 @@ def send_code(code: str, strict_json: bool, checkpoint: bool = False) -> dict[st
         raise ConnectionError(
             "Invalid response from Blender at {:s}:{:d}: {:s}".format(host, port, str(ex))
         ) from ex
+    notice = bridge_process.take_notice()
+    if notice is not None:
+        response["notice"] = notice
     return response

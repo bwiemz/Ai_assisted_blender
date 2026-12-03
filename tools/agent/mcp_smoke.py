@@ -87,9 +87,7 @@ def json_of(result: CallToolResult) -> dict[str, Any]:
 
 
 async def run(port: int, checks: Checks) -> None:
-    env = {**os.environ, "BLENDER_MCP_PORT": str(port)}
-    params = StdioServerParameters(command=str(SERVER), args=[], env=env)
-    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+    async with stdio_client(server_params(port)) as (read, write), ClientSession(read, write) as session:
         _ = await session.initialize()
         tools = {t.name: t for t in (await session.list_tools()).tools}
         for name in ("agent_mesh_health", "agent_snapshot", "agent_node_schema", "agent_rna_schema",
@@ -136,6 +134,97 @@ async def run(port: int, checks: Checks) -> None:
 
         reference = await session.call_tool("agent_api_reference", {"topic": "health"})
         checks.check("report" in text_of(reference), "toolkit reference for agent.health")
+
+        # Review Focus 1: a bridge that already answers is used; nothing else is started.
+        checks.check("agent_bridge" in tools, "tool agent_bridge registered")
+        status = json_of(await session.call_tool("agent_bridge", {"action": "status"}))
+        checks.check(status.get("connected") is True and status.get("started_by_server") is False,
+                     f"autostart_reuses_running_bridge: status of a bridge started by hand (got {status})")
+        checks.check(len(bridge_pids(port)) == 1,
+                     f"autostart_reuses_running_bridge: one bridge process on the port (got {bridge_pids(port)})")
+        refused = await session.call_tool("agent_bridge", {"action": "start"})
+        checks.check(refused.isError and "already" in text_of(refused),
+                     "agent_bridge start refuses while a bridge answers")
+
+
+def bridge_pids(port: int) -> list[int]:
+    """The processes running an Agent MCP Bridge on ``port`` (by command line)."""
+    found = subprocess.run(["pgrep", "-f", f"agent_bridge.* --port {port:d}$"],
+                           capture_output=True, text=True, check=False)
+    return [int(pid) for pid in found.stdout.split()]
+
+
+def gone(pid: int, timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for ``pid`` to end (a zombie counts as ended)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            state = Path(f"/proc/{pid:d}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            return True
+        if state == "Z":
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def server_params(port: int, **env: str) -> StdioServerParameters:
+    return StdioServerParameters(command=str(SERVER), args=[], env={
+        **os.environ, "BLENDER_MCP_PORT": str(port), "BLENDER_PATH": str(BLENDER), **env})
+
+
+async def run_autostart(port: int, checks: Checks) -> None:
+    """No bridge on the port: the first call starts a headless one, which ends with the server."""
+    child = None
+    async with stdio_client(server_params(port)) as (read, write), ClientSession(read, write) as session:
+        _ = await session.initialize()
+        first = json_of(await session.call_tool(
+            "execute_blender_code", {"code": "import bpy\nresult = {'background': bpy.app.background}"}))
+        checks.check(first.get("result") == {"background": True},
+                     f"autostart: the call runs in a headless bridge (got {first})")
+        checks.check("headless" in str(first.get("notice", "")), "autostart: the first response carries the notice")
+        second = json_of(await session.call_tool("execute_blender_code", {"code": "result = {'n': 1}"}))
+        checks.check(second.get("result") == {"n": 1} and "notice" not in second,
+                     f"autostart: later responses carry no notice (got {second})")
+        status = json_of(await session.call_tool("agent_bridge", {"action": "status"}))
+        child = status.get("pid")
+        checks.check(status.get("started_by_server") is True and isinstance(child, int),
+                     f"autostart: status names the server's own bridge (got {status})")
+        checks.check(bridge_pids(port) == [child], f"autostart: exactly one bridge (got {bridge_pids(port)})")
+        shot = await session.call_tool("get_screenshot_of_window_as_image", {})
+        checks.check(shot.isError and "agent_snapshot" in text_of(shot),
+                     "headless_screenshot_error: the screenshot tool points to agent_snapshot")
+    checks.check(isinstance(child, int) and gone(child, 15.0),
+                 "child_exits_with_server: the bridge ends when the MCP session closes")
+    checks.check(not token_path(port).exists(), "child_exits_with_server: its token file is removed")
+
+
+async def run_autostart_kill9(port: int, checks: Checks) -> None:
+    """The server killed outright: its bridge still ends (parent-death signal)."""
+    child = None
+    try:
+        async with stdio_client(server_params(port)) as (read, write), ClientSession(read, write) as session:
+            _ = await session.initialize()
+            _ = await session.call_tool("execute_blender_code", {"code": "result = 1"})
+            status = json_of(await session.call_tool("agent_bridge", {"action": "status"}))
+            child = status.get("pid")
+            os.kill(int(status["server_pid"]), signal.SIGKILL)
+            await asyncio.sleep(0.5)
+    except Exception as ex:  # The session breaks when its server dies; that is the point.
+        print(f"     (session ended: {type(ex).__name__})")
+    checks.check(isinstance(child, int) and gone(child, 15.0),
+                 "child_exits_with_server: the bridge ends after kill -9 of the server")
+
+
+async def run_autostart_off(port: int, checks: Checks) -> None:
+    async with stdio_client(server_params(port, BLENDER_AGENT_AUTOSTART="0")) as (read, write), \
+            ClientSession(read, write) as session:
+        _ = await session.initialize()
+        failed = await session.call_tool("execute_blender_code", {"code": "result = 1"})
+        message = text_of(failed)
+        checks.check(failed.isError and "--command agent_bridge" in message and "_for_cli" in message,
+                     f"autostart_off: the error names the ways to start a bridge (got {message[:300]!r})")
+    checks.check(bridge_pids(port) == [], "autostart_off: no bridge was started")
 
 
 def raw_request(port: int, request: dict[str, Any]) -> dict[str, Any]:
@@ -189,6 +278,14 @@ def main() -> int:
     finally:
         stop_bridge(bridge)
     checks.check(not token_path(port).exists(), "the token file is removed when the bridge stops")
+    for scenario in (run_autostart, run_autostart_kill9, run_autostart_off):
+        port = free_port()
+        print(f"{scenario.__name__} on port {port}")
+        try:
+            asyncio.run(scenario(port, checks))
+        finally:
+            for pid in bridge_pids(port):  # Never leave a bridge behind, whatever failed.
+                os.kill(pid, signal.SIGKILL)
     if checks.failures:
         print(f"{len(checks.failures)} failed")
         return 1

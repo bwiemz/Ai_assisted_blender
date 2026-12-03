@@ -76,7 +76,9 @@ def main(params: Params) -> Result:
     from bpy import context  # pylint: disable=import-error,no-name-in-module
 
     if bpy.app.background:
-        return Result(status="error", message="Screenshots are not available in background mode")
+        return Result(status="error", message=(
+            "This bridge runs headless and has no window to capture; "
+            "use agent_snapshot or render_viewport_to_path."))
 
     window = context.window
     if window is None:

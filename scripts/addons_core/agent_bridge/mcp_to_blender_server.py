@@ -678,7 +678,8 @@ def token_path(port: int) -> Path:
     """
     The file holding the session token of the server on ``port``: in ``$XDG_RUNTIME_DIR`` when
     that is a private folder, else in a private ``blender-agent-<uid>`` folder in the temporary
-    directory. The MCP server's ``connection.py`` computes the same path; keep them in step.
+    directory. The MCP server's ``tools_helpers/environment.py`` computes the same path; keep
+    them in step.
     """
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if runtime and _private_dir(Path(runtime)):

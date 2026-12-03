@@ -90,4 +90,9 @@ def call_agent(function: str, kwargs: dict[str, object]) -> object:
     result = response.get("result")
     if not isinstance(result, dict) or "value" not in result:
         raise AgentToolError(f"malformed response from Blender: {result!r}"[:500])
-    return cast("dict[str, object]", result)["value"]
+    value = cast("dict[str, object]", result)["value"]
+    notice = response.get("notice")
+    if notice is not None and isinstance(value, dict):
+        # A bridge was just started for this call: say so where the caller looks.
+        value = {**cast("dict[str, object]", value), "notice": notice}
+    return value

@@ -19,6 +19,7 @@ import subprocess
 from collections.abc import Generator
 
 from blmcp.tools_helpers.connection import send_code
+from blmcp.tools_helpers.environment import blender_path
 
 _log = logging.getLogger(__name__)
 
@@ -29,9 +30,7 @@ _MAX_NUMBERED_PATHS = 10000
 
 
 def _get_blender_path() -> str:
-    # Default to the BlenderAgent launcher, never the stock `blender`, so command-line tools run
-    # the build that has the `agent` toolkit.
-    return os.environ.get("BLENDER_PATH", "blender-agent")
+    return blender_path()
 
 
 def run_blender_cli(

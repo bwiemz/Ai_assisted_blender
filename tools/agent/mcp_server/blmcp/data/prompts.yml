@@ -3,8 +3,11 @@
 
 initial_instructions: |
   You have access to Blender tools to interact with a Blender scene directly.
-  This is the BlenderAgent build (`blender-agent`); it must be running with the
-  Agent MCP Bridge add-on enabled (port 9877).
+  This is the BlenderAgent build (`blender-agent`). Live tools talk to its Agent MCP
+  Bridge (port 9877). When no BlenderAgent window is open, the first live call starts a
+  headless bridge (it says so in `notice`); that one has no window, so use
+  `agent_snapshot` instead of the screenshot tools. `agent_bridge` shows or controls the
+  connection (status, start on a .blend file, stop). The `*_for_cli` tools need no bridge.
 
   # BlenderAgent Tools
 

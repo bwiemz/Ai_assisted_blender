@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """
-BlenderAgent tools: mesh health, snapshots, live schema, validated node trees, checkpoints and
-the agent toolkit reference. Each one calls ``agent._mcp`` in the connected build.
+BlenderAgent tools: mesh health, snapshots, live schema, validated node trees, checkpoints, the
+agent toolkit reference, and the bridge connection. Each one but ``agent_bridge`` calls
+``agent._mcp`` in the connected build.
 """
 
 __all__ = (
@@ -17,7 +18,9 @@ from typing import Any, Literal, cast
 from mcp.server.fastmcp import FastMCP, Image  # pylint: disable=import-error,no-name-in-module
 from mcp.types import ToolAnnotations  # pylint: disable=import-error,no-name-in-module
 
+from blmcp.tools_helpers import bridge_process
 from blmcp.tools_helpers.agent_call import call_agent
+from blmcp.tools_helpers.environment import get_connection_params
 
 View = Literal["front", "back", "right", "left", "top", "bottom", "three_quarter"]
 Mode = Literal["CLAY", "NORMAL", "ATTRIBUTE", "UV_CHECKER", "ISLANDS", "DEPTH"]
@@ -170,3 +173,34 @@ def register(mcp: FastMCP) -> None:
         docstring. Prefer these functions to hand-written ``bpy`` code where one fits.
         """
         return str(_as_dict(call_agent("api_reference", {"topic": topic}))["text"])
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Bridge", destructiveHint=False))
+    def agent_bridge(
+        action: Literal["status", "start", "stop"],
+        blend_file: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        The connection to BlenderAgent.
+
+        status: whether a bridge answers, and whether this server started it (a headless one).
+        start: start a headless bridge, on ``blend_file`` if given; refused while one answers.
+        stop: stop the headless bridge this server started (never one opened by someone else).
+        Live tools start a headless bridge by themselves when none answers, unless
+        BLENDER_AGENT_AUTOSTART=0. A headless bridge has no window: use agent_snapshot, not the
+        screenshot tools.
+        """
+        host, port = get_connection_params()
+        if action == "status":
+            return bridge_process.status()
+        if action == "start":
+            if bridge_process.running(host, port):
+                current = bridge_process.status()
+                owner = ("this server's headless bridge (pid {:d})".format(current["pid"])
+                         if current["started_by_server"] else
+                         "a bridge this server did not start (a BlenderAgent window, or one started by hand)")
+                raise ValueError("A bridge already answers on port {:d}: {:s}. Stop it first.".format(port, owner))
+            started = bridge_process.ensure_bridge(host, port, blend_file=blend_file)
+            _ = bridge_process.take_notice()  # This answer says it all already.
+            return {**bridge_process.status(), "started": started["started"]}
+        stopped = bridge_process.stop_own_bridge()  # action == "stop"
+        return {**bridge_process.status(), "stopped": stopped}

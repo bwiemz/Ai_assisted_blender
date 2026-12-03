@@ -70,6 +70,8 @@ The MCP server adds these tools to the stock set:
 - `agent_node_schema`, `agent_rna_schema` and `agent_build_node_tree`
 - `agent_checkpoint`
 - `agent_api_reference`
+- `agent_bridge`: whether a bridge answers and who started it; start a headless one (on a
+  .blend file if given) or stop the one the server started
 
 `execute_blender_code` also takes `checkpoint`. A failed run then rolls the file back to how it
 was before the run.
@@ -102,6 +104,13 @@ The two builds run side by side:
 | MCP entry | `blender` | `blender-agent` |
 
 The Agent MCP Bridge add-on is enabled in the portable config and starts when the GUI starts.
+When no bridge answers, the MCP server's first live call starts a headless one itself:
+`blender-agent --background --online-mode --command agent_bridge --port <port>`. The first
+response after that carries a `notice` saying so. That bridge has no window, so the screenshot
+tools refuse and point to `agent_snapshot`. It belongs to the server, which stops it on exit,
+and it also ends if the server is killed. A bridge somebody else started (a window, or one
+started by hand) is used as it is and never stopped by the server. `BLENDER_AGENT_AUTOSTART=0`
+turns this off; the error then lists the ways to start a bridge.
 
 ## The second gap list
 
