@@ -642,7 +642,7 @@ def edit(obj: bpy.types.Object, op: str, *, select: object, name: str | None = N
     :param select: A selection spec (see the module's notes).
     :param name: The edit's name (default: the op and a number), unique on the object.
     :param index: Its place in the modifier stack (default: the top).
-    :return: {"name", "faces_before", "faces_after", "selected", "warning" when nothing is selected}.
+    :return: {"name", "faces_before", "faces_after", "selected", "warning" when nothing is selected, or a BEVEL changes no face}.
     """
     obj = _mesh_object(obj)
     if not isinstance(op, str) or op.upper() not in OPS:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
