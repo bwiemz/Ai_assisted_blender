@@ -494,10 +494,11 @@ class SculptDenseTest(unittest.TestCase):
 
     def test_snapshot_skips_wire_too_dense_to_see(self) -> None:
         """A mesh with more edges than a cell has pixels is drawn without its wire (it would
-        cover the whole surface) and the result names it; a lighter mesh keeps its wire."""
+        cover the whole surface) and the result names it; a light mesh, its edges well over
+        ``WIRE_MIN_EDGE_PX`` on screen, keeps its wire."""
         meshes = [bpy.data.meshes.new(name) for name in ("Dense", "Light")]
         _ = _agent.make_dense(meshes[0], 6_000)  # about 12k edges, over 64 x 64 pixels
-        _ = _agent.make_dense(meshes[1], 600)
+        _ = _agent.make_dense(meshes[1], 60)  # 600 faces: edges under 4 px in a 64 px cell, now skipped too
         dense, light = (link(mesh) for mesh in meshes)
         size, out = 64, bpy.app.tempdir or "/tmp"
         for obj, skipped in ((dense, ["Dense"]), (light, [])):
