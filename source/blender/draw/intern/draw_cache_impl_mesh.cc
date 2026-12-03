@@ -724,6 +724,14 @@ gpu::Batch *DRW_mesh_batch_cache_get_loose_edges(Mesh &mesh)
   if (cache.no_loose_wire) {
     return nullptr;
   }
+  /* BlenderAgent: a plain mesh with no loose edges has nothing to draw, so don't build the batch.
+   * Its request extracts the face-corner positions; in sculpt mode, where the surface is drawn
+   * from the sculpt tree, that is the only reason they are built, and on a 100M-face mesh it
+   * costs several GB of GPU memory in the frame that enters the mode. #no_loose_wire answers
+   * this only after an extraction, so it can't. */
+  if (mesh.runtime->wrapper_type == ME_WRAPPER_TYPE_MDATA && mesh.loose_edges().is_empty()) {
+    return nullptr;
+  }
   cache.batch_requested |= MBC_LOOSE_EDGES;
   return DRW_batch_request(&cache.batch.loose_edges);
 }
