@@ -564,13 +564,15 @@ def shell_main(argv: list[str]) -> None:
     _ = prof.add_argument("--gpu-backend", choices=("vulkan", "opengl"), help="Blender's default if not given")
     args = parser.parse_args(argv)
     backend = ["--gpu-backend", str(args.gpu_backend)] if args.gpu_backend else []
+    # A window's frames are timed as presented; VSync would round each one up to the display's refresh.
+    window = [*backend, "--gpu-vsync", "off"]
     here = Path(__file__).resolve().parent
     spatial = not args.no_spatial
     if args.command == "profile":
         step = str(args.step)
         Path(args.out).mkdir(parents=True, exist_ok=True)
         if step in GUI_STEPS:
-            command = [str(args.blender), *backend, "--factory-startup", "--python", str(here / "bench_sculpt_gui.py"), "--",
+            command = [str(args.blender), *window, "--factory-startup", "--python", str(here / "bench_sculpt_gui.py"), "--",
                        "loop", step, "--faces", str(args.faces)]
         else:
             command = [str(args.blender), "-b", "--factory-startup", "--python", str(here / "bench_sculpt.py"), "--",
@@ -582,7 +584,7 @@ def shell_main(argv: list[str]) -> None:
     if args.command == "gui":
         from bench_sculpt_gui import STEPS as GUI_RUN_STEPS  # pyright: ignore[reportImplicitRelativeImport]  # a sibling script
 
-        results = bench([int(f) for f in args.faces], spatial, Path(args.blender), here / "bench_sculpt_gui.py", backend,
+        results = bench([int(f) for f in args.faces], spatial, Path(args.blender), here / "bench_sculpt_gui.py", window,
                         Path(args.out), [GUI_RUN_STEPS[1:]], whole=True)
     else:
         results = bench([int(f) for f in args.faces], spatial, Path(args.blender), here / "bench_sculpt.py", ["-b"],

@@ -521,8 +521,9 @@ filling the view from the front. The steps run in order: make the sphere, enter 
 How each step is measured:
 - **Dab:** `sculpt.brush_stroke` with one sample of the Draw brush, sized to cover 500k
   vertices, then `ed.undo_push` (a stroke made by hand pushes its undo step when it ends),
-  then one window draw (`wm.redraw_timer`, `DRAW_WIN`). The median and 95th percentile leave
-  out the first dab.
+  then one window draw (`wm.redraw_timer`; `DRAW_WIN` until Task 62, which found that on Vulkan
+  it never submits the frame, and switched to `DRAW_WIN_SWAP` with VSync off). The median and
+  95th percentile leave out the first dab.
 - **Orbit:** each frame turns the view 3° and draws.
 - **Exit:** `mode_set`, then an evaluation and a draw.
 - **GPU memory:** `nvidia-smi` after each step. Other applications' share at the start is

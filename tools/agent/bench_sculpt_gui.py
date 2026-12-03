@@ -13,7 +13,7 @@ window. Run it through ``bench_sculpt.py gui``, which starts one Blender window 
 Inside the window, on a closed quad sphere made by ``_agent.make_dense`` and seen from the
 front in solid shading, it times: entering sculpt mode up to the first frame drawn, single Draw
 dabs covering 500k vertices each with the frame drawn after them (median and 95th percentile),
-frames drawn while the view orbits, undoing one stroke, and leaving sculpt mode; with the
+frames drawn and presented while the view orbits, undoing one stroke, and leaving sculpt mode; with the
 memory each step peaks at, the memory the undo steps keep, and the GPU memory in use after
 each step (from ``nvidia-smi``). It saves the results after every step, so a crash keeps the
 steps before it, and quits. ``bench_sculpt.py profile dab`` (or ``enter_sculpt``, ``orbit``, ``undo``) loops one step
@@ -85,11 +85,16 @@ class Window:
                                          region=self.region)
 
     def draw(self) -> float:
-        """Draw the window once; the seconds it took."""
+        """Draw the window once and present it; the seconds it took.
+
+        ``DRAW_WIN_SWAP``, not ``DRAW_WIN``: on Vulkan a frame's work reaches the GPU only when the
+        window swaps. Without the swap no frame is submitted, so the time leaves out the GPU's
+        work, and no GPU buffer freed since the last swap is ever destroyed: GPU memory only grows.
+        """
         import bpy
 
         start = time.perf_counter()
-        _ = bpy.ops.wm.redraw_timer(type='DRAW_WIN', iterations=1)
+        _ = bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
         return time.perf_counter() - start
 
 
