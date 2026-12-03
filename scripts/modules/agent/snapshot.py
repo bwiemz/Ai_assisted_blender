@@ -199,11 +199,14 @@ def _render(
     attribute: str | None,
     uv_map: str | None,
     framing: Sequence[bpy.types.Object] | None = None,
+    depth_out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, float | None]]:
     """
     ``view_pixels``, and the objects whose wire was too dense to draw: name -> the median edge
     length on screen in pixels (None when not measured: more edges than the view has pixels).
-    ``framing``: frame these objects' bounds instead of the drawn objects'.
+    ``framing``: frame these objects' bounds instead of the drawn objects'. ``depth_out``: a
+    ``size * size`` float32 array of inf to use as the depth buffer (bottom row first); it holds
+    the depth where the objects cover a pixel and stays inf elsewhere.
     """
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}; modes: {', '.join(MODES)}")
@@ -214,7 +217,9 @@ def _render(
 
     color = np.empty((size, size, 4), dtype=np.uint8)
     color[:, :] = [round(c * 255) for c in _BACKGROUND]
-    depth = np.full(size * size, np.inf, dtype=np.float32)
+    depth = np.full(size * size, np.inf, dtype=np.float32) if depth_out is None else depth_out
+    if depth.shape != (size * size,) or depth.dtype != np.float32:
+        raise ValueError(f"depth_out must be a float32 array of {size * size}, not {depth.dtype} {depth.shape}")
     wire_skipped: dict[str, float | None] = {}
     for index, obj in enumerate(objs):
         obj_eval = obj.evaluated_get(depsgraph)

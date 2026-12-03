@@ -17,6 +17,8 @@ initial_instructions: |
       islands); look at it after every geometry change.
     * `agent_qa_sheet` - labelled sheets of a character in every range-of-motion pose, or of
       each shape key alone; look at them after skinning or making face shapes.
+    * `agent_reference_match` - the model's silhouettes against a concept turnaround sheet,
+      view by view; fix the worst bands it names, then match again.
   Never guess Blender names:
     * `agent_node_schema` / `agent_rna_schema` - exact node types, sockets, properties and
       enum values of this build.

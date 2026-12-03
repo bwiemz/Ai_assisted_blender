@@ -97,7 +97,8 @@ async def run(port: int, checks: Checks) -> None:
         _ = await session.initialize()
         tools = {t.name: t for t in (await session.list_tools()).tools}
         for name in ("agent_mesh_health", "agent_snapshot", "agent_node_schema", "agent_rna_schema",
-                     "agent_build_node_tree", "agent_checkpoint", "agent_api_reference", "agent_qa_sheet"):
+                     "agent_build_node_tree", "agent_checkpoint", "agent_api_reference", "agent_qa_sheet",
+                     "agent_reference_match"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -127,6 +128,30 @@ async def run(port: int, checks: Checks) -> None:
                      f"agent_qa_sheet gives the expression sheet and its panels (got {text_of(qa)[:200]})")
         _ = json_of(await session.call_tool("execute_blender_code", {
             "code": "import bpy\nbpy.data.objects.remove(bpy.data.objects['QaFace'])\nresult = {}"}))
+
+        made = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import agent, numpy, os, tempfile\n"
+            "mask = agent.reference.silhouette(['Cube'], 'front', origin='TOP', size=128)\n"
+            "sheet = numpy.ones((148, 148, 4), dtype=numpy.float32)\n"
+            "sheet[10:138, 10:138][mask] = (0.1, 0.1, 0.1, 1.0)\n"
+            "path = os.path.join(tempfile.mkdtemp(prefix='agent_smoke_'), 'turnaround.png')\n"
+            "result = {'path': str(agent.image.write(path, sheet, origin='TOP'))}")}))
+        sheet_path = str((made.get("result") or {}).get("path"))
+        checks.check(sheet_path.endswith("turnaround.png"), f"a turnaround sheet of the cube is written (got {made})")
+        matched = await session.call_tool("agent_reference_match", {
+            "objects": ["Cube"], "reference_path": sheet_path, "views": ["front"]})
+        match_images = [c for c in matched.content if isinstance(c, ImageContent)]
+        match_texts = [json.loads(c.text) for c in matched.content
+                       if isinstance(c, TextContent) and c.text.startswith("{")]
+        checks.check(not matched.isError and len(match_images) == 1 and bool(match_texts)
+                     and match_texts[0].get("mean_iou", 0) >= 0.97 and "front" in match_texts[0].get("views", {}),
+                     f"agent_reference_match matches the cube to its own silhouette (got {text_of(matched)[:200]})")
+        misnamed = await session.call_tool("agent_reference_match", {
+            "objects": ["Cube"], "reference_path": sheet_path, "views": ["frnt"]})
+        checks.check(misnamed.isError and "front" in text_of(misnamed),
+                     f"an unknown view is an error naming 'front' (got {text_of(misnamed)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            f"import shutil, os\nshutil.rmtree(os.path.dirname({sheet_path!r}))\nresult = {{}}")}))
 
         schema = json_of(await session.call_tool("agent_node_schema", {"search": "principled"}))
         idnames = {n["bl_idname"] for n in schema.get("node_types", [])}

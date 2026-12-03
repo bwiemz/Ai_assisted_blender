@@ -29,6 +29,7 @@ _FUNCTIONS = frozenset((
     "mesh_health",
     "node_schema",
     "qa_sheet",
+    "reference_match",
     "rna_schema",
     "snapshot",
 ))

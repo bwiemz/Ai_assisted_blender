@@ -34,6 +34,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``usd``         layered USD assets: variants, override layers, Storm look-dev renders
 - ``dense``       region edits on dense meshes without Edit mode; masked bulk operations
 - ``scene_scale`` massive scenes: audit, shared meshes, instancing, display budget, frozen rigs
+- ``reference``   concept turnarounds: split a sheet into views, match the model's silhouettes
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -74,6 +75,7 @@ if TYPE_CHECKING:
     from . import modstack as modstack
     from . import normals as normals
     from . import pdg as pdg
+    from . import reference as reference
     from . import retopo as retopo
     from . import rig as rig
     from . import scene_scale as scene_scale
@@ -129,6 +131,7 @@ SUBMODULES: tuple[str, ...] = (
     "job",
     "script",
     "image",
+    "reference",
 )
 
 

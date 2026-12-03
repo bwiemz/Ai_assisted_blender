@@ -59,6 +59,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `job` | Progress, outputs and loading for long jobs (`agent_job_*` tools) |
 | `script` | Scripts run with `blender --background --python`: typed `--options`, a clean start, selection, and one result line the MCP server reads |
 | `image` | Images as numpy arrays with the row order always stated (`origin`): PNG read and write, image data-blocks, text drawn headless, labelled contact sheets |
+| `reference` | Concept turnarounds: split a sheet into its views, render the model's silhouettes, and score the match per view (IoU, proportions, width per height band) with a red/cyan overlay |
 
 The conventions:
 
@@ -71,6 +72,7 @@ The MCP server adds these tools to the stock set:
 - `agent_mesh_health`
 - `agent_snapshot` (returns a PNG)
 - `agent_qa_sheet` (a labelled PNG of every range-of-motion pose, or of each shape key, and its panel list)
+- `agent_reference_match` (the model's silhouettes against a concept turnaround sheet: an overlay PNG and per-view scores)
 - `agent_node_schema`, `agent_rna_schema` and `agent_build_node_tree`
 - `agent_checkpoint`
 - `agent_api_reference`

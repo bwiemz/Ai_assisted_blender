@@ -25,6 +25,7 @@ import bpy
 from . import checkpoint as _checkpoint
 from . import docs as _docs
 from . import health as _health
+from . import reference as _reference
 from . import schema as _schema
 from . import skin as _skin
 from . import snapshot as _snapshot
@@ -36,6 +37,7 @@ __all__ = (
     "mesh_health",
     "node_schema",
     "qa_sheet",
+    "reference_match",
     "resolve_object",
     "rna_schema",
     "snapshot",
@@ -169,6 +171,35 @@ def qa_sheet(
             info = _snapshot.poses(resolved, rig, size=size, filepath=str(path))
         else:
             info = _snapshot.expressions(resolved[0], size=size, filepath=str(path))
+        png = path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+    numbers = {key: value for key, value in info.items() if key != "filepath"}
+    return {"png_base64": base64.b64encode(png).decode("ascii"), **numbers}
+
+
+def reference_match(objects: Sequence[str], reference_path: str, views: Sequence[str] | None = None
+                    ) -> dict[str, Any]:
+    """
+    ``agent.reference.match`` of ``objects`` against the turnaround sheet at ``reference_path``,
+    its overlay as base64 PNG.
+
+    :return: {"png_base64", "views", "mean_iou", "height_m"}.
+    """
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    if not isinstance(reference_path, str) or not reference_path:  # pyright: ignore[reportUnnecessaryIsInstance] (clients send any JSON)
+        raise ValueError(f"reference_path must be the path of an image file, not {reference_path!r}")
+    sheet = Path(reference_path).expanduser()
+    if not sheet.is_file():
+        raise ValueError(f"reference_path {reference_path!r} is not a file")
+    resolved = [resolve_object(name) for name in objects]
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_reference_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        info = _reference.match(resolved, str(sheet), views=tuple(views) if views else ("front", "right", "back"),
+                                filepath=str(path))
         png = path.read_bytes()
     finally:
         path.unlink(missing_ok=True)

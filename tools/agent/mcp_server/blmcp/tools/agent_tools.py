@@ -117,6 +117,33 @@ def register(mcp: FastMCP) -> None:
         png = base64.b64decode(str(result.pop("png_base64")))
         return [Image(data=png, format="png"), json.dumps(result)]
 
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Reference Match", readOnlyHint=True),
+              structured_output=False)
+    def agent_reference_match(
+        objects: list[str],
+        reference_path: str,
+        views: list[str] | None = None,
+    ) -> list[Image | str]:
+        """
+        How well the model's silhouettes match a concept turnaround sheet (CPU render, no window
+        needed): an overlay PNG (reference only red, model only cyan, both white), then the
+        numbers as JSON.
+
+        ``reference_path``: an image file holding the views side by side, left to right, as
+        figures on a plain background with gaps between them; ``views`` names them in that
+        order (default front, right, back; "side" means "right"). ``objects`` are drawn
+        together. Shape only: each pair is scaled to the same height, so ``height_m`` (the
+        model's world height) is the only size reported. Per view: ``iou`` (1 is a perfect
+        match), ``height_to_width`` [model, reference], ``band_width_error`` (mean relative
+        width error over 16 horizontal bands; 0.3 means 30 % off) and ``worst_bands`` (up to three
+        that differ, worst first; 0 is the top band). Fix the worst bands first, then check again. For arrays, masks or other
+        options use ``agent.reference`` in ``execute_blender_code``.
+        """
+        result = _as_dict(call_agent("reference_match", {"objects": objects, "reference_path": reference_path,
+                                                         "views": views}))
+        png = base64.b64decode(str(result.pop("png_base64")))
+        return [Image(data=png, format="png"), json.dumps(result)]
+
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Node Schema", readOnlyHint=True))
     def agent_node_schema(
         tree_type: TreeType = "ShaderNodeTree",
