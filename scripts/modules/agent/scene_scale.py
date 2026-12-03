@@ -29,6 +29,8 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
+from ._result import returns
+
 __all__ = (
     "audit",
     "dedupe_meshes",
@@ -121,6 +123,11 @@ def _editable(obj: bpy.types.Object) -> bool:
 # Audit
 
 
+@returns("objects", "meshes", "triangles", "instances", "linked_libraries", "rigs", "heaviest", "evaluation",
+          nested={"objects": ("total", "*"), "meshes": ("unique", "shared", "max_users"),
+                  "linked_libraries": ("name", "filepath", "ids"),
+                  "rigs": ("armatures", "deformed_objects", "live_deformers", "animated"),
+                  "heaviest": ("name", "triangles", "instances"), "evaluation": ("full_ms", "frame_ms")})
 def audit(scene: bpy.types.Scene | None = None, *, top: int = 10, measure: bool = True) -> dict[str, Any]:
     """
     What makes a scene slow to evaluate and draw.
@@ -458,6 +465,8 @@ def _bounds(obj: bpy.types.Object) -> tuple[Vector, float]:
     return center, max((corner - center).length for corner in corners)
 
 
+@returns("token", "far", "small", "budget", "armatures_off", "simplify", "triangles_before",
+          "triangles_after")
 def display_budget(scene: bpy.types.Scene | None = None, *, camera: bpy.types.Object | None = None,
                    max_triangles: int = 5_000_000, far: float = 100.0, small: float = 0.002) -> dict[str, Any]:
     """
@@ -573,6 +582,7 @@ def display_budget(scene: bpy.types.Scene | None = None, *, camera: bpy.types.Ob
     return {"token": token, **counts, "simplify": simplify, "triangles_before": before, "triangles_after": total}
 
 
+@returns("objects", "modifiers")
 def restore(token: str) -> dict[str, int]:
     """
     Undo a ``display_budget``: display types, armature modifiers and Simplify come back as they

@@ -38,6 +38,7 @@ from typing import Any, Literal, cast
 import bpy
 import numpy as np
 
+from ._result import returns
 from .schema import build_node_tree
 
 __all__ = ("OPS", "collapse", "edit", "edits", "enable", "instance", "make_unique", "move", "remove", "stack", "tag",
@@ -628,6 +629,7 @@ def _new_name(obj: bpy.types.Object, op: str) -> str:
     return f"{op.capitalize()}{k}"
 
 
+@returns("name", "faces_before", "faces_after", "selected", optional=("warning",))
 def edit(obj: bpy.types.Object, op: str, *, select: object, name: str | None = None, index: int | None = None,
          **params: object) -> dict[str, Any]:
     """
@@ -677,6 +679,7 @@ def edit(obj: bpy.types.Object, op: str, *, select: object, name: str | None = N
     return _report(obj, _find(obj, label))
 
 
+@returns("name", "faces_before", "faces_after", "selected", optional=("warning",))
 def update(obj: bpy.types.Object, name: str, **params: object) -> dict[str, Any]:
     """
     Change an edit's params (any not given keep their values) and rebuild it; every object the

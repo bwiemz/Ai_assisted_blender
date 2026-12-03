@@ -30,6 +30,8 @@ import numpy as np
 from mathutils import Vector
 from pxr import Kind, Pcp, Sdf, Tf, Usd, UsdGeom, Vt
 
+from ._result import returns
+
 __all__ = (
     "DEPARTMENTS",
     "export_asset",
@@ -655,12 +657,17 @@ def override_layer(base_path: str, edited_objects: Sequence[bpy.types.Object], o
 # Composition
 
 
+@returns("path", "default_prim", "up_axis", "meters_per_unit", "layer_stack", "layers", "prims",
+          "prim_count", "truncated", "variant_sets", "references", "payloads", "errors",
+          nested={"prims": ("path", "type", "specifier", "kind", "active"), "variant_sets": ("*",),
+                  "references": ("prim", "layer", "target", "via_variant"),
+                  "payloads": ("prim", "layer", "target", "via_variant")})
 def inspect(path: str) -> dict[str, Any]:
     """
     What the USD file at ``path`` composes: ``default_prim``, ``up_axis``, ``meters_per_unit``,
     ``layer_stack`` (root and sublayers, strongest first), ``layers`` (every layer used,
     referenced ones too), ``prims`` (path, type, specifier, kind, active; at most 5000, then
-    ``truncated``), ``variant_sets`` (prim to set to its variants and selection),
+    ``truncated``), ``prim_count`` (how many ``prims`` lists), ``variant_sets`` (prim to set to its variants and selection),
     ``references`` and ``payloads`` (prim, layer, target prim, whether a variant brings it), and
     ``errors``: composition errors (missing layers, bad targets...).
     """
@@ -702,6 +709,7 @@ def inspect(path: str) -> dict[str, Any]:
         "layers": sorted(layer.identifier for layer in stage.GetUsedLayers(includeClipLayers=False)
                          if not layer.anonymous),
         "prims": prims,
+        "prim_count": len(prims),
         "truncated": truncated,
         "variant_sets": variant_sets,
         "references": arcs["references"],

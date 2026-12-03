@@ -20,6 +20,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from .._result import returns
 from ..checkpoint import transaction
 from ._png import staged_writes, write_png
 from .layers import CHANNELS, PBR_INPUTS, LayerStack
@@ -214,6 +215,7 @@ def _write(channel: str, pixels: Pixels, path: Path) -> None:
         _ = write_png(path, pixels[..., 0], bit_depth=16)
 
 
+@returns(dynamic=True)
 def bake_channels(
     obj: bpy.types.Object,
     *,

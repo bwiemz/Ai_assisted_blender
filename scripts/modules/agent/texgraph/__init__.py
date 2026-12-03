@@ -25,6 +25,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .._result import returns
 from . import ops as _ops  # registers the op library
 from .graph import OPS, Context, Input, Op, describe_ops, evaluate, op
 from .package import (
@@ -62,6 +63,8 @@ _EXAMPLES = Path(__file__).parent / "examples"
 EXAMPLES: tuple[str, ...] = tuple(sorted(p.stem for p in _EXAMPLES.glob("*.json")))
 
 
+@returns("nodes", "outputs", optional=("size", "seed", "params", "name", "doc"),
+          nested={"nodes": ("*",), "outputs": ("*",), "params": ("*",)})
 def load_example(name: str) -> dict[str, Any]:
     """One of the ``EXAMPLES`` graphs, as a dict to evaluate or edit."""
     if name not in EXAMPLES:

@@ -26,6 +26,7 @@ from typing import Any, TypeGuard
 import bpy
 import numpy as np
 
+from .._result import returns
 from ..schema import SchemaError, build_node_tree, suggest
 
 __all__ = (
@@ -131,6 +132,7 @@ class Mask:
             raise ValueError(f"mask levels must be two different finite values, not {self.levels}")
         self.levels = (low, high)
 
+    @returns("kind", "source", "channel", "invert", "levels", "params")
     def to_dict(self) -> dict[str, Any]:
         return {"kind": self.kind, "source": self.source, "channel": self.channel, "invert": self.invert,
                 "levels": list(self.levels), "params": dict(self.params)}

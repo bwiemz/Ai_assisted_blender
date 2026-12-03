@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 import bpy
 from mathutils import Matrix, Vector
 
+from .._result import returns
 from .markers import MARKERS
 
 __all__ = (
@@ -217,6 +218,7 @@ def _hand_frame(markers: Mapping[str, Vector], side: str, forward: Vector) -> tu
     return a, n, thumb.normalized()
 
 
+@returns(dynamic=True)
 def derived_points(markers: Mapping[str, Vector]) -> dict[str, Vector]:
     """
     Points the humanoid skeleton places from the markers: ``spine_0`` .. ``spine_5`` (pelvis to

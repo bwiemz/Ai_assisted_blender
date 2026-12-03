@@ -42,8 +42,8 @@ from typing import Any
 import _agent
 import bpy
 
-from . import _file_summary
-from ._file_summary import ASPECTS
+from ._file_summary import ASPECTS, Summary, compare, summarize
+from ._result import returns
 
 __all__ = (
     "ASPECTS",
@@ -59,7 +59,7 @@ __all__ = (
 
 _counter = itertools.count(1)
 # The summary of the file at each checkpoint that has one, for `diff`.
-_summaries: dict[str, _file_summary.Summary] = {}
+_summaries: dict[str, Summary] = {}
 # Why a checkpoint taken with a summary has none: the error summarizing the file.
 _summary_errors: dict[str, str] = {}
 
@@ -101,7 +101,7 @@ def push(name: str | None = None, *, summary: bool = True) -> str:
     _sync_summaries()
     if summary:
         try:
-            _summaries[name] = _file_summary.summarize()
+            _summaries[name] = summarize()
         except Exception as ex:  # noqa: BLE001 (the summary only serves diff: keep the checkpoint)
             _summary_errors[name] = f"{type(ex).__name__}: {ex}"
     return name
@@ -132,6 +132,8 @@ def drop(name: str) -> None:
     _agent.checkpoint_drop(name)
 
 
+@returns("added", "removed", "changed", "truncated",
+          nested={"added": ("*",), "removed": ("*",), "changed": ("*",)})
 def diff(name: str, *, limit: int = 200) -> dict[str, Any]:
     """
     What changed in the file since checkpoint ``name``.
@@ -164,7 +166,7 @@ def diff(name: str, *, limit: int = 200) -> dict[str, Any]:
             raise KeyError(f"checkpoint {name!r} has no summary to compare with "
                            "(taken by a transaction, or with summary=False)")
         raise KeyError(f"no checkpoint {name!r}")
-    return _file_summary.compare(before, _file_summary.summarize(), limit)
+    return compare(before, summarize(), limit)
 
 
 def list() -> builtins.list[tuple[str, int]]:  # shadows the builtin on purpose: agent.checkpoint.list()

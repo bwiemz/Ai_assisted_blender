@@ -31,6 +31,7 @@ import numpy.typing as npt
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+from .._result import returns
 from ..schema import suggest
 from .fabric import FABRICS, Fabric
 from .pattern import pattern_of, require_unchanged, seam_pairs
@@ -233,6 +234,7 @@ def _need(armature: bpy.types.Object, names: Sequence[str]) -> Vector:
     return head
 
 
+@returns(dynamic=True)
 def arrange_humanoid(garment: bpy.types.Object, armature: bpy.types.Object, avatar: bpy.types.Object,
                      slots: Mapping[str, str], *, clearance: float = 0.03) -> dict[str, float]:
     """
@@ -334,6 +336,8 @@ def _directional(vectors: F64, grains: F64) -> tuple[F64, F64]:
     return cos2, 1.0 - cos2
 
 
+@returns("steps", "seconds", "colors", "max_edge_strain", "mean_edge_strain", "max_attach_gap",
+          "min_collider_distance", "penetrations", "volumes", "seam_gap_max")
 def drape(garment: bpy.types.Object, avatar: bpy.types.Object, *, colliders: Sequence[bpy.types.Object] = (),
           layer: int = 0, sew_steps: int = 120, settle_steps: int = 180, gravity: float = 9.81,
           substeps: int = 20, fabric: Fabric | str | None = None, self_collision: bool = True) -> dict[str, float]:
@@ -357,9 +361,10 @@ def drape(garment: bpy.types.Object, avatar: bpy.types.Object, *, colliders: Seq
     :param fabric: One fabric for every panel (a ``Fabric`` or a name from ``FABRICS``); default:
         each panel's own ``Panel.fabric``.
     :param self_collision: Keep the garment from passing through itself.
-    :return: The solver's report for the settled garment (``max_edge_strain``,
-        ``mean_edge_strain``, ``min_collider_distance``, ``penetrations``, ``seconds`` of both
-        phases) plus ``seam_gap_max`` (metres between the farthest seam pair).
+    :return: The solver's report for the settled garment (``steps``, ``seconds`` of both
+        phases, ``colors``, ``max_edge_strain``, ``mean_edge_strain``, ``max_attach_gap``,
+        ``min_collider_distance``, ``penetrations``, ``volumes``) plus ``seam_gap_max`` (metres
+        between the farthest seam pair).
     :raises ValueError: For a garment that is not a pattern, has shape keys, was welded or had
         vertices added or removed since ``build_pattern``, an unknown fabric, a negative layer
         or step count, ``substeps`` below 1, gravity that is not finite, a collider with
@@ -509,6 +514,7 @@ def weld_seams(garment: bpy.types.Object) -> int:
     return len(targetmap)
 
 
+@returns("bones", "vertices")
 def bind_to_avatar(garment: bpy.types.Object, avatar: bpy.types.Object, armature: bpy.types.Object, *,
                    smooth: int = 2, max_influences: int = 4) -> dict[str, int]:
     """

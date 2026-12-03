@@ -25,6 +25,7 @@ import numpy.typing as npt
 from mathutils import Matrix
 
 from .._images import data_image
+from .._result import returns
 from ._png import write_png
 
 __all__ = ("MESH_MAPS", "bake_mesh_maps")
@@ -186,6 +187,7 @@ def store_map(map_name: str, pixels: npt.NDArray[np.float32], image_name: str, i
     return image
 
 
+@returns(dynamic=True)
 def bake_mesh_maps(
     low_obj: bpy.types.Object,
     *,

@@ -22,6 +22,7 @@ import bmesh
 import bpy
 import numpy as np
 
+from .._result import returns
 from ._records import armature_of, follow_rename
 
 __all__ = (
@@ -73,6 +74,7 @@ class Issue:
     #: Details: counts, the material or image, the target.
     data: dict[str, Any] = field(default_factory=dict)
 
+    @returns("code", "object", "message", "fix", "data")
     def as_dict(self) -> dict[str, Any]:
         """Plain data, for JSON."""
         return {"code": self.code, "object": self.object, "message": self.message, "fix": self.fix,

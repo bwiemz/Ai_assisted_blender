@@ -25,6 +25,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
+from .._result import returns
 from ._pose import (
     Frame,
     Keys,
@@ -333,6 +334,8 @@ def _gravity(value: object) -> float:
     return float(value)
 
 
+@returns("flights", "skipped", nested={"flights": (
+    "takeoff", "landing", "gravity", "error_before", "error_after", "acceleration_before", "acceleration_after")})
 def ballistic_fix(armature_obj: bpy.types.Object, action: bpy.types.Action | None = None, *,
                   contacts: Mapping[str, Sequence[tuple[int, int]]] | None = None,
                   ranges: Sequence[tuple[int, int]] | None = None, gravity: float = 9.81) -> dict[str, Any]:
@@ -345,7 +348,8 @@ def ballistic_fix(armature_obj: bpy.types.Object, action: bpy.types.Action | Non
     :param contacts: For finding the flights (default ``detect_contacts``).
     :param ranges: The flights, airborne frames as inclusive (first, last) (default
         ``airborne_ranges``).
-    :return: ``flights``: per flight its ``takeoff`` and ``landing`` frames, ``error_before`` /
+    :return: ``flights``: per flight its ``takeoff`` and ``landing`` frames, the ``gravity`` used,
+        ``error_before`` /
         ``error_after`` (the furthest the centre of mass was from the arc, metres) and
         ``acceleration_before`` / ``acceleration_after`` (the vertical acceleration of a parabola
         fitted to it, m/s²); ``skipped``: flights at the action's ends, with no takeoff or landing
@@ -369,6 +373,7 @@ def ballistic_fix(armature_obj: bpy.types.Object, action: bpy.types.Action | Non
     return {"flights": report, "skipped": skipped}
 
 
+@returns("gravity", "apex", "apex_frame", "error_before", "error_after")
 def jump_arc(armature_obj: bpy.types.Object, action: bpy.types.Action | None, takeoff_frame: int,
              landing_frame: int, *, apex_height: float | None = None, gravity: float = 9.81) -> dict[str, Any]:
     """
@@ -473,6 +478,7 @@ def _footprint(frame: Frame, length: Mapping[str, float], foot: str, toe: str | 
     return [(p.x, p.y) for p in (heel + side, heel - side, toe_point + side, toe_point - side)]
 
 
+@returns("margins", "unbalanced", "worst_frame", "worst_margin", "balanced_fraction")
 def balance_report(armature_obj: bpy.types.Object, action: bpy.types.Action | None = None,
                    contacts: Mapping[str, Sequence[tuple[int, int]]] | None = None, *,
                    frame_range: Sequence[int] | None = None) -> dict[str, Any]:

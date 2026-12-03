@@ -34,6 +34,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector
 
+from ._result import returns
 from .texture._png import write_png
 
 __all__ = (
@@ -185,6 +186,9 @@ def _vat_object(source: bpy.types.Object, name: str, depsgraph: bpy.types.Depsgr
 # Vertex animation textures
 
 
+@returns("version", "mode", "object", "source", "vertex_count", "frame_count", "frame_start",
+          "frame_end", "fps", "width", "height", "rows_per_frame", "uv_map", "space", "bounds_min", "bounds_max",
+          "position", "normal", "manifest", nested={"position": ("*",), "normal": ("*",)})
 def export_vat(obj: bpy.types.Object, *, frame_start: int, frame_end: int, out_dir: str | Path,
                mode: str = "SOFT", name: str | None = None, png: bool = False) -> dict[str, Any]:
     """
@@ -201,9 +205,10 @@ def export_vat(obj: bpy.types.Object, *, frame_start: int, frame_end: int, out_d
     - ``<stem>_vat.json``: the manifest (what ``decode_vat`` reads).
 
     :param mode: One of ``VAT_MODES``.
-    :return: The manifest: ``mode``, ``object`` (the mesh made), ``source``, ``vertex_count``,
-        ``frame_count``, ``frame_start``, ``frame_end``, ``fps``, ``width``, ``height``,
-        ``rows_per_frame``, ``uv_map``, ``bounds_min`` and ``bounds_max`` (of the offsets),
+    :return: The manifest: ``version``, ``mode``, ``object`` (the mesh made), ``source``,
+        ``vertex_count``, ``frame_count``, ``frame_start``, ``frame_end``, ``fps``, ``width``,
+        ``height``, ``rows_per_frame``, ``uv_map``, ``space`` (``"object"``), ``bounds_min`` and
+        ``bounds_max`` (of the offsets),
         ``position`` and ``normal`` (file names by format), ``manifest`` (its path).
     :raises ValueError: For a mesh whose vertex or face count changes between the frames, or
         textures larger than 8192 x 16384 or 16,777,216 texels in all.
@@ -436,6 +441,7 @@ def _framing_camera(scene: bpy.types.Scene, obj: bpy.types.Object, frames: Seque
     scene.world = world
 
 
+@returns("path", "size", "columns", "rows", "cell", "frames", "coverage")
 def render_flipbook(target: bpy.types.Scene | bpy.types.Object, *, frame_start: int, frame_end: int, columns: int,
                     rows: int, cell: int = 256, out_path: str | Path, engine: str = "CYCLES", samples: int = 16,
                     transparent: bool = True) -> dict[str, Any]:

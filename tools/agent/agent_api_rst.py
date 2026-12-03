@@ -54,7 +54,10 @@ def _indent(text: str, depth: int = 1) -> str:
 
 
 def _doc(value: object) -> str:
-    return inspect.getdoc(value) or ""
+    """The docstring, and for a function declared with ``agent._result.returns``, its keys."""
+    doc = inspect.getdoc(value) or ""
+    returns = agent._result.describe(value)  # pyright: ignore[reportPrivateUsage] (the toolkit's own generator)
+    return f"{doc}\n\n{returns}" if returns else doc
 
 
 def _default(value: Callable[..., object], default: object) -> object:

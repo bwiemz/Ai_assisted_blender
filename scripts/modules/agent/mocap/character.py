@@ -28,6 +28,8 @@ from typing import Any
 import bpy
 from mathutils import Matrix, Quaternion, Vector
 
+from .._result import returns
+
 __all__ = (
     "CHAIN_SLOTS",
     "FINGERS",
@@ -98,10 +100,12 @@ class Characterization:
         """The slot's bones, root to tip (one for a single-bone slot, none if unfilled)."""
         return tuple(self.slots.get(slot, ()))
 
+    @returns(dynamic=True)
     def bones(self) -> dict[str, str]:
         """Each mapped bone's slot."""
         return {bone: slot for slot, chain in self.slots.items() for bone in chain}
 
+    @returns("armature", "method", "slots", nested={"slots": ("*",)})
     def as_dict(self) -> dict[str, Any]:
         """Plain data, for JSON."""
         return {"armature": self.armature, "method": self.method,
@@ -423,6 +427,7 @@ def _canonical_direction(slot: str, frame: Matrix) -> Vector | None:
     return None
 
 
+@returns(dynamic=True)
 def t_pose_rotations(armature: bpy.types.Object, ch: Characterization) -> dict[str, Quaternion]:
     """
     Each mapped bone's rotation in armature space when the character stands in a T-pose (spine

@@ -26,6 +26,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector, geometry
 
+from ._result import returns
 from ._surface import (
     Array,
     area_normal,
@@ -74,6 +75,8 @@ FALLOFFS: tuple[str, ...] = ("SMOOTH", "SPHERE", "ROOT", "SHARP", "LINEAR", "CON
 DENSE_FACES = 2_000_000
 
 
+@returns("built", "held", "spatially_organized",
+          optional=("nodes", "bytes", "build_seconds", "verts", "faces"))
 def index_info(obj: bpy.types.Object) -> dict[str, Any]:
     """
     The object's sculpt index, if one is built for its present topology: {"built", "held" (indexes
@@ -121,6 +124,7 @@ def _target_name(obj: bpy.types.Object, mesh: bpy.types.Mesh, brush: str, layer_
     return active.name if active is not None else keys.key_blocks[0].name
 
 
+@returns("dabs", "verts_moved", "max_displacement", "target", optional=("warning",))
 def stroke(
     obj: bpy.types.Object,
     brush: Brush | str,
@@ -508,6 +512,7 @@ def _dense_area_normal(mesh: bpy.types.Mesh, matrix: Array, at: Array, radius: f
     return n / length
 
 
+@returns("verts_moved", "max_displacement", "verts_added", "target", optional=("warning",))
 def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], radius: float, strength: float = 1.0,
               *, normal: Sequence[float] | None = None, up: Sequence[float] | None = None, angle: float = 0.0,
               densify: bool | None = None, layer_key: str | None = None, use_mask: bool = True) -> dict[str, Any]:

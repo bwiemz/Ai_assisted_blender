@@ -29,6 +29,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Quaternion, Vector
 
+from .._result import returns
 from .builder import _editing, _object_mode  # pyright: ignore[reportPrivateUsage]
 
 __all__ = (
@@ -328,6 +329,8 @@ def _point(matrix: Array, p: Vector) -> Array:
     return matrix[:3, :3] @ np.array(p.to_tuple()) + matrix[:3, 3]
 
 
+@returns("colliders", "springs",  # VRMC_springBone, or AGENT_UE:
+          optional=("specVersion", "colliderGroups", "agent_nodes", "format", "version", "conventions"))
 def export_springbones(armature_obj: bpy.types.Object, filepath: str | Path, *,
                        format: str = "VRMC_springBone") -> dict[str, Any]:
     """
@@ -602,6 +605,7 @@ def _bake(armature_obj: bpy.types.Object, keys: Sequence[tuple[float, str, Quate
     return action.name
 
 
+@returns("max_penetration", "max_angle_from_rest", "tips", "action")
 def simulate_springs(
     armature_obj: bpy.types.Object,
     *,

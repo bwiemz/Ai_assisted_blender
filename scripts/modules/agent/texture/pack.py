@@ -21,6 +21,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from .._result import returns
 from ..schema import suggest
 from ._png import staged_writes, write_png
 from .bake import bake_channels
@@ -319,6 +320,7 @@ def _convert_normal(src: str, dst: str, *, to: str, stage: Stage) -> str:
 # Texture sets
 
 
+@returns(dynamic=True)
 def export_texture_set(baked: Mapping[str, str], out_dir: str, name: str, *, preset: str = "UE_STANDARD") -> dict[str, str]:
     """
     Write an engine texture set from baked maps (channel name to file, as ``bake_channels``
@@ -400,6 +402,7 @@ def _export_texture_set(baked: Mapping[str, str], out_dir: str, name: str, *, pr
 _KIT_CHANNELS = ("base_color", "roughness", "metallic", "normal")
 
 
+@returns(dynamic=True, nested={"*": ("*",)})
 def export_kit(objects: Sequence[bpy.types.Object], out_dir: str, *, preset: str = "UE_STANDARD", size: int = 2048,
                channels: Sequence[str] | None = None, device: str = "GPU") -> dict[str, dict[str, str]]:
     """

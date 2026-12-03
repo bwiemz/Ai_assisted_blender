@@ -28,6 +28,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix
 
+from .._result import returns
 from ..snapshot import VIEWS, view_matrices
 from ._png import write_png
 from .mesh_maps import (
@@ -99,6 +100,7 @@ def _role(name: str, suffix_sets: Sequence[tuple[str, Sequence[str]]]) -> tuple[
     return None
 
 
+@returns(dynamic=True)
 def match_groups(
     objects: Iterable[bpy.types.Object | str],
     *,
@@ -376,6 +378,7 @@ def _check_skew(skew: float | str) -> None:
         raise ValueError(f"skew must be from 0 to 1, not {skew}")
 
 
+@returns(dynamic=True)
 def bake_groups(
     groups: Mapping[str, BakeGroup] | Iterable[BakeGroup],
     *,

@@ -40,6 +40,8 @@ from typing import Any
 
 import bpy
 
+from ._result import returns
+
 __all__ = (
     "RUNNER_VERSION",
     "STATUSES",
@@ -268,6 +270,8 @@ def _attempts(run: _Run, task: Task, item: _Item, inputs: dict[str, list[dict[st
     return item
 
 
+@returns("tasks", "counts", "manifest", "seconds",
+          nested={"tasks.*": ("status", "items", "results"), "counts": ("*",)})
 def run_graph(
     tasks: Sequence[Task],
     *,

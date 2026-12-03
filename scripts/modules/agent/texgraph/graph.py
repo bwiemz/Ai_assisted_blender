@@ -39,6 +39,7 @@ from typing import Any, cast
 import numpy as np
 import numpy.typing as npt
 
+from .._result import returns
 from ..schema import suggest
 
 __all__ = ("OPS", "Context", "Input", "Op", "describe_ops", "evaluate", "op")
@@ -297,6 +298,7 @@ def _coerce(image: Image, kind: str, size: int, where: str) -> Image:
     return image
 
 
+@returns(dynamic=True)
 def evaluate(graph: Mapping[str, Any], *, size: int | None = None, params: Mapping[str, Any] | None = None,
              inputs: Mapping[str, npt.ArrayLike] | None = None,
              offset: Sequence[float] = (0.0, 0.0)) -> dict[str, Image]:

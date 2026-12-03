@@ -28,6 +28,8 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from ._result import returns
+from ._stats import weighted_percentiles
 from .schema import suggest
 
 __all__ = (
@@ -208,27 +210,32 @@ def _density(island: Island, texture_size: int) -> float | None:
     return math.sqrt(island.uv_area / island.area_3d) * texture_size
 
 
+@returns("islands", "min", "max", "mean", "median", "p5", "p95", "stdev")
 def texel_density(obj: bpy.types.Object, texture_size: int, uv_map: str | None = None) -> dict[str, Any]:
     """
     Texel density, in texture pixels per world metre at ``texture_size``.
 
-    :return: ``{"islands": [(index, px_per_m)], "min", "max", "mean", "stdev"}``; ``mean`` and
-        ``stdev`` weighted by world area. Islands without area (UV or 3D) are left out; with none
-        left, the statistics are None.
+    :return: ``{"islands": [(index, px_per_m)], "min", "max", "mean", "median", "p5", "p95",
+        "stdev"}``; all but ``min`` and ``max`` weighted by world area (``median``: half the
+        surface is below it). Islands without area (UV or 3D) are left out; with none left, the
+        statistics are None.
     """
     size = _texture_size(texture_size)
     found = [(island, _density(island, size)) for island in islands(obj, uv_map)]
     measured = [(island, d) for island, d in found if d is not None]
     result: dict[str, Any] = {"islands": [(island.index, d) for island, d in measured]}
     if not measured:
-        return {**result, "min": None, "max": None, "mean": None, "stdev": None}
+        return {**result, **dict.fromkeys(("min", "max", "mean", "median", "p5", "p95", "stdev"))}
     values = np.array([d for _island, d in measured])
     weights = np.array([island.area_3d for island, _d in measured])
     mean = float(np.average(values, weights=weights))
     stdev = float(math.sqrt(max(float(np.average((values - mean) ** 2, weights=weights)), 0.0)))
-    return {**result, "min": float(values.min()), "max": float(values.max()), "mean": mean, "stdev": stdev}
+    p5, median, p95 = weighted_percentiles(values, weights, (5.0, 50.0, 95.0))
+    return {**result, "min": float(values.min()), "max": float(values.max()), "mean": mean, "median": median,
+            "p5": p5, "p95": p95, "stdev": stdev}
 
 
+@returns("scaled", "skipped")
 def set_texel_density(obj: bpy.types.Object, px_per_m: float, texture_size: int, uv_map: str | None = None,
                       islands: Sequence[int] | None = None) -> dict[str, Any]:
     """
@@ -402,6 +409,7 @@ def _grid_layout(data: _Data, island: Island, grid: dict[int, tuple[int, int]]) 
     return corners, laid, cells
 
 
+@returns("straightened", "skipped")
 def straighten(obj: bpy.types.Object, uv_map: str | None = None, islands: Sequence[int] | None = None) -> dict[str, Any]:
     """
     Re-lay quad-grid islands as straight rows and columns: each column as wide, and each row as
@@ -565,6 +573,7 @@ def _assignments(assignments: object, found: list[Island], rows: Mapping[str, Tr
     return chosen
 
 
+@returns("aligned", "skipped", nested={"aligned": ("island", "row", "straightened", "width_m", "length_m")})
 def trim_align(obj: bpy.types.Object, trim: TrimSheet | Mapping[str, Any], *,
                assignments: Mapping[int | str, str] | str = "AUTO", px_per_m: float,
                uv_map: str | None = None) -> dict[str, Any]:
@@ -719,6 +728,7 @@ def _skyline(sizes: Floats, order: list[int]) -> Floats | None:
     return placed
 
 
+@returns("utilization", "scale", "islands", "texel_density")
 def pack(objects: Sequence[bpy.types.Object], uv_map: str | None = None, *, texture_size: int = 2048,
          margin_px: int = 8, rotate: bool = True, keep_density: bool = True) -> dict[str, Any]:
     """
@@ -803,15 +813,17 @@ def pack(objects: Sequence[bpy.types.Object], uv_map: str | None = None, *, text
 # Checks
 
 
+@returns("area", "angle", "worst_faces", nested={"area": ("mean", "median", "p95", "max"), "angle": ("mean", "median", "p95", "max"), "worst_faces": ("face", "area", "angle")})
 def distortion(obj: bpy.types.Object, uv_map: str | None = None, worst: int = 10) -> dict[str, Any]:
     """
     How far the UVs stretch the surface. Area distortion per face is ``|log2(r / R)|`` (r its UV
     to world area ratio, R the whole mesh's: 1 is twice or half as dense); angle distortion is
-    the mean difference of its corner angles, in degrees. Means are weighted by world area.
+    the mean difference of its corner angles, in degrees. Means and percentiles are weighted by
+    world area.
 
     :param worst: How many of the worst faces to list.
-    :return: ``{"area": {"mean", "max"}, "angle": {"mean", "max"}, "worst_faces": [{"face",
-        "area", "angle"}]}``, worst by ``area + radians(angle)`` (faces scoring under 1e-4 are not
+    :return: ``{"area": {"mean", "median", "p95", "max"}, "angle": {"mean", "median", "p95",
+        "max"}, "worst_faces": [{"face", "area", "angle"}]}``, worst by ``area + radians(angle)`` (faces scoring under 1e-4 are not
         listed). Faces without area are left out.
     """
     if isinstance(worst, bool) or not isinstance(worst, int) or worst < 0:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
@@ -819,7 +831,8 @@ def distortion(obj: bpy.types.Object, uv_map: str | None = None, worst: int = 10
     data = _load(obj, uv_map)
     uv_abs = np.abs(data.uv_area)
     valid = (uv_abs > 1e-12) & (data.area_3d > 1e-12)
-    empty: dict[str, Any] = {"area": {"mean": 0.0, "max": 0.0}, "angle": {"mean": 0.0, "max": 0.0}, "worst_faces": []}
+    still = {"mean": 0.0, "median": 0.0, "p95": 0.0, "max": 0.0}
+    empty: dict[str, Any] = {"area": dict(still), "angle": dict(still), "worst_faces": []}
     if not valid.any():
         return empty
     ratio = uv_abs[valid].sum() / data.area_3d[valid].sum()
@@ -839,13 +852,20 @@ def distortion(obj: bpy.types.Object, uv_map: str | None = None, worst: int = 10
     weights = data.area_3d[valid]
     score = area + np.radians(angle)
     ranked = [int(f) for f in np.argsort(-score, kind="stable")[:worst] if valid[f] and score[f] > _NEGLIGIBLE]
+
+    def statistics(values: Floats) -> dict[str, float]:
+        median, p95 = weighted_percentiles(values, weights, (50.0, 95.0))
+        return {"mean": float(np.average(values, weights=weights)), "median": median, "p95": p95,
+                "max": float(values.max())}
+
     return {
-        "area": {"mean": float(np.average(area[valid], weights=weights)), "max": float(area[valid].max())},
-        "angle": {"mean": float(np.average(angle[valid], weights=weights)), "max": float(angle[valid].max())},
+        "area": statistics(area[valid]),
+        "angle": statistics(angle[valid]),
         "worst_faces": [{"face": f, "area": float(area[f]), "angle": float(angle[f])} for f in ranked],
     }
 
 
+@returns("map", "islands", "flipped_faces", "overlapping_faces", "out_of_bounds_faces", "zero_area_faces")
 def overlaps(obj: bpy.types.Object, uv_map: str | None = None) -> dict[str, Any]:
     """
     UV problems, from ``agent.health``: ``{"map", "islands", "flipped_faces",

@@ -28,6 +28,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from ._result import returns
 from .texture._png import write_png
 
 __all__ = (
@@ -354,6 +355,7 @@ def _robust_unit(values: F32) -> F32:
     return np.clip(values / np.float32(top if top > 0.0 else 1.0), 0.0, 1.0).astype(np.float32)
 
 
+@returns(*MASKS)
 def masks(
     hf: Heightfield,
     eroded_maps: Mapping[str, npt.ArrayLike] | None = None,
@@ -455,6 +457,8 @@ def _target_size(hf: Heightfield, engine: str, resample_to: int | tuple[int, int
     return wanted
 
 
+@returns("generator", "engine", "file", "format", "width", "height", "rows", "height_min_m",
+          "height_max_m", "cell_size_m", "extent_m", optional=("ue", "unity"))
 def export_heightmap(
     hf: Heightfield,
     path: str | Path,
@@ -483,7 +487,9 @@ def export_heightmap(
 
     :param path: The file to write (the manifest goes to the same path with ``.json``).
     :param resample_to: Cells a side, or (west-east, south-north); snapped for UE5 and Unity.
-    :return: The manifest.
+    :return: The manifest: ``generator``, ``engine``, ``file``, ``format``, ``width``,
+        ``height``, ``rows``, ``height_min_m``, ``height_max_m``, ``cell_size_m``, ``extent_m``,
+        and ``ue`` (UE5) or ``unity`` (UNITY): the import settings.
     :raises ValueError: For an unknown engine or a size out of range.
     """
     if engine not in ENGINES:
@@ -539,6 +545,7 @@ def export_heightmap(
     return manifest
 
 
+@returns(dynamic=True)
 def export_masks(masks: Mapping[str, npt.ArrayLike], out_dir: str | Path, *, bit_depth: int = 16) -> dict[str, Path]:
     """
     Write each mask (H x W, 0..1, rows south first) to ``<out_dir>/<name>.png``, greyscale.

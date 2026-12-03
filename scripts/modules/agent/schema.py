@@ -21,6 +21,8 @@ from typing import Any, Literal
 
 import bpy
 
+from ._result import returns
+
 __all__ = (
     "SchemaError",
     "build_node_tree",
@@ -123,6 +125,7 @@ def _candidate_node_idnames() -> list[str]:
 _cache: dict[tuple[str, tuple[int, int, int], str], dict[str, dict[str, Any]]] = {}
 
 
+@returns(dynamic=True, nested={"*": ("name", "bl_idname", "inputs", "outputs", "properties")})
 def node_types(tree_type: str = "ShaderNodeTree") -> dict[str, dict[str, Any]]:
     """
     Every node type that can be added to a tree of ``tree_type``, read from this Blender.
@@ -172,6 +175,7 @@ def node_types(tree_type: str = "ShaderNodeTree") -> dict[str, dict[str, Any]]:
     return result
 
 
+@returns("identifier", "description", "base", "properties", "functions")
 def rna_struct(name: str) -> dict[str, Any]:
     """
     Properties and functions of an RNA struct (``bpy.types.<name>``), read from this Blender.
@@ -296,6 +300,7 @@ def _add_items(node: bpy.types.Node, collection_name: str, entries: Any) -> None
             raise SchemaError(f"{node.bl_idname}.{collection_name}.new{tuple(args)!r}: {ex}") from ex
 
 
+@returns(dynamic=True)
 def build_node_tree(
     tree: bpy.types.NodeTree | bpy.types.Material, spec: dict[str, Any], *, clear: bool = True
 ) -> dict[str, bpy.types.Node]:

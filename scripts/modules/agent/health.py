@@ -13,6 +13,8 @@ from typing import Any
 import _agent
 import bpy
 
+from ._result import returns
+
 __all__ = ("report",)
 
 
@@ -22,6 +24,13 @@ def _world_scale(obj: bpy.types.Object) -> float:
     return det ** (1.0 / 3.0) if det > 0.0 else 1.0
 
 
+@returns("object", "verts", "edges", "faces", "tris", "quads", "ngons", "poles", "boundary_edges",
+          "non_manifold_edges", "wire_edges", "loose_verts", "degenerate_faces", "inconsistent_winding_edges",
+          "islands", "self_intersections", "uv",
+          nested={"poles": ("3", "5", "6+"), "self_intersections": ("pairs", "sample"),
+                  "uv": ("map", "islands", "flipped_faces", "overlapping_faces", "out_of_bounds_faces",
+                         "zero_area_faces", "texel_density", "area_distortion"),
+                  "uv.texel_density": ("min", "max", "mean", "stdev"), "uv.area_distortion": ("mean", "max")})
 def report(
     obj: bpy.types.Object,
     *,

@@ -15,6 +15,9 @@ readonly root="${BLENDER_AGENT_ROOT:-${HOME}/BlenderAgent}"
 readonly blender="${BLENDER_AGENT_BIN:-${root}/install/blender-5.3-agent/blender}"
 readonly log_dir="${root}/test-logs"
 
+# Every toolkit result is checked against the keys its function declares (agent/_result.py).
+export AGENT_CHECK_RESULTS="${AGENT_CHECK_RESULTS:-1}"
+
 pattern="${1:-test_*}"
 pattern="${pattern%.py}"
 

@@ -53,6 +53,8 @@ from typing import TYPE_CHECKING, override
 
 from _agent import __version__ as core_version
 
+from . import _result
+
 if TYPE_CHECKING:
     # Submodules load lazily through ``__getattr__`` below; this tells type checkers they exist.
     # Add each submodule here when it is created.
@@ -66,6 +68,7 @@ if TYPE_CHECKING:
     from . import hardsurface as hardsurface
     from . import health as health
     from . import insert as insert
+    from . import job as job
     from . import mocap as mocap
     from . import modstack as modstack
     from . import normals as normals
@@ -255,7 +258,9 @@ def _describe(path: str, value: object) -> str:
                 lines.append(f"- {name}{kind}: {_summary(member)}")
         return "\n".join(lines)
     if callable(value) or isinstance(value, property):
-        return f"{path}{_signature(value, drop_self=True)}\n\n{inspect.getdoc(value) or ''}"
+        text = f"{path}{_signature(value, drop_self=True)}\n\n{inspect.getdoc(value) or ''}"
+        returns = _result.describe(value)
+        return f"{text}\n\n{returns}" if returns else text
     return f"{path} = {_value_text(value, _LONG)}"
 
 

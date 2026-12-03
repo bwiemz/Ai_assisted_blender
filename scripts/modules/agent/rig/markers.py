@@ -26,6 +26,8 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 
+from .._result import returns
+
 __all__ = (
     "MARKERS",
     "markers_from_mesh",
@@ -385,6 +387,7 @@ def _leg(body: _Body, side: float, crotch: int) -> dict[str, Vector]:
             f"toe_{s}": body.world(float(front[:, 0].mean()), toe_y, floor)}
 
 
+@returns(*MARKERS)
 def markers_from_mesh(
     obj: bpy.types.Object,
     *,

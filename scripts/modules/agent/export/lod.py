@@ -19,6 +19,7 @@ from typing import Any
 import bpy
 import numpy as np
 
+from .._result import returns
 from ._records import owned
 
 __all__ = (
@@ -210,6 +211,7 @@ def make_lods(
     return chain
 
 
+@returns("of", "level", "triangles", "ratio", "screen_size", "seams")
 def lod_record(obj: bpy.types.Object) -> dict[str, Any] | None:
     """``obj``'s ``agent_lod`` record as plain data, if ``make_lods`` made or chained it."""
     record = obj.get("agent_lod")

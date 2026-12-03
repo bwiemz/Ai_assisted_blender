@@ -19,6 +19,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector, bvhtree, kdtree
 
+from .._result import returns
 from ._common import edge_pairs, mesh_object, positions, result_object, xyz
 from .templates import CROWN_Z, reference_head
 
@@ -418,6 +419,7 @@ def _border_landmarks(head: Array, borders: list[Indices], guess: Mapping[str, A
     return found
 
 
+@returns(dynamic=True)
 def guess_landmarks(
     target_obj: bpy.types.Object,
     *,

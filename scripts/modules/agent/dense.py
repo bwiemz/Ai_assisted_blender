@@ -33,6 +33,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector
 
+from ._result import returns
 from .health import report as _health_report
 
 __all__ = (
@@ -532,6 +533,9 @@ def _leave_edit_mode(obj: bpy.types.Object) -> None:
             view_layer.objects.active = active
 
 
+@returns("mode", "faces_removed", "faces_added", "verts_welded", "edges_spliced", "verts_spliced",
+          "edges_unmatched", optional=("health",),
+          nested={"health": ("boundary_edges", "non_manifold_edges", "loose_verts", "degenerate_faces")})
 def merge_region(patch: bpy.types.Object, *, delete_patch: bool = True) -> dict[str, Any]:
     """
     Put a patch from ``extract_region`` back into its source.
@@ -644,6 +648,7 @@ def smooth(obj: bpy.types.Object, mask: Any, iterations: int = 1, factor: float 
     return _agent.dense_smooth(mesh, _mask(mesh, mask), iterations=int(iterations), factor=float(factor))
 
 
+@returns("verts", "edges", "faces")
 def delete(obj: bpy.types.Object, mask: Any) -> dict[str, int]:
     """
     Delete the masked vertices, with the edges and faces that use them.

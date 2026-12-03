@@ -29,6 +29,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from .._result import returns
 from ..schema import suggest
 from ..texture import pack
 from ..texture._png import staged_writes, write_png
@@ -102,6 +103,7 @@ def _stem(name: str) -> str:
 # Maps
 
 
+@returns(dynamic=True)
 def write_outputs(results: Mapping[str, npt.ArrayLike], out_dir: str | Path, *, bit_depth: int = 16) -> dict[str, Path]:
     """
     Write each result as ``<out_dir>/<name>.png`` (all of them or none).

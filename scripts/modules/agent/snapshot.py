@@ -25,6 +25,8 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
+from ._result import returns
+
 __all__ = (
     "MODES",
     "VIEWS",
@@ -225,6 +227,7 @@ def _save_png(pixels: np.ndarray, filepath: str) -> None:
 _snapshot_counter = 0
 
 
+@returns("filepath", "width", "height", "cells", "wire_skipped")
 def multiview(
     objects: Iterable[bpy.types.Object | str],
     *,

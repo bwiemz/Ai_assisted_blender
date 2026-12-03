@@ -33,6 +33,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from ._result import returns
 from .modstack import edit as _stack_edit
 from .modstack import remove as _stack_remove
 
@@ -185,6 +186,7 @@ def _new_name(obj: bpy.types.Object) -> str:
     return f"Chamfer{k}"
 
 
+@returns("name", "edges", "faces_added", "quads", "tris", "ngons", optional=("warning",))
 def chamfer(obj: bpy.types.Object, *, edges: str | Mapping[str, Any] = "ANGLE", angle: float = 30.0,
             width: float = 0.02, segments: int = 2, profile: float = 0.5, corners: str = "PATCH",
             clamp: bool = True, name: str | None = None) -> dict[str, Any]:
@@ -353,6 +355,9 @@ def _stats(values: npt.NDArray[np.float64]) -> dict[str, Any]:
             "p95_deg": round(float(np.percentile(values, 95)), 4), "max_deg": round(float(values.max()), 4)}
 
 
+@returns("flat", "chamfer", "faces_over_2deg", "triangles",
+          nested={"flat": ("count", "p50_deg", "p95_deg", "max_deg"),
+                  "chamfer": ("count", "p50_deg", "p95_deg", "max_deg")})
 def shading_report(obj: bpy.types.Object, *, triangulate: bool = False) -> dict[str, Any]:
     """
     How flat the flats shade, on the evaluated mesh: per face, the largest angle between its
@@ -392,6 +397,11 @@ def shading_report(obj: bpy.types.Object, *, triangulate: bool = False) -> dict[
             "faces_over_2deg": int((deviation[flat] > 2.0).sum()), "triangles": triangles}
 
 
+@returns("chamfer", "weighted_normals", "shading",
+          nested={"chamfer": ("name", "edges", "faces_added", "quads", "tris", "ngons", "warning?"),
+                  "shading": ("flat", "chamfer", "faces_over_2deg", "triangles"),
+                  "shading.flat": ("count", "p50_deg", "p95_deg", "max_deg"),
+                  "shading.chamfer": ("count", "p50_deg", "p95_deg", "max_deg")})
 def mid_poly(obj: bpy.types.Object, **chamfer_args: Any) -> dict[str, Any]:
     """
     Chamfer (``chamfer``'s arguments), weight the normals (defaults), and measure the shading.

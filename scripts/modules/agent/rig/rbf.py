@@ -30,6 +30,7 @@ import numpy.typing as npt
 from mathutils import Quaternion
 
 from .._posing import evaluated_normals, evaluated_positions, posing
+from .._result import returns
 
 __all__ = (
     "KERNELS",
@@ -240,6 +241,7 @@ def _check_targets(armature_obj: bpy.types.Object, mesh_obj: bpy.types.Object, n
                 raise ValueError(f"shape key {shape!r} is already driven by another driver")
 
 
+@returns("radius", "weights", "shape_keys")
 def add_pose_driver(
     armature_obj: bpy.types.Object,
     mesh_obj: bpy.types.Object,
@@ -676,10 +678,15 @@ def _ue_component_delta(armature_obj: bpy.types.Object, bone: str, local: Sequen
     return [-q.x, q.y, -q.z, q.w]
 
 
+@returns("format", "version", "armature", "conventions", "drivers",
+          nested={"drivers": ("name", "mesh", "driver_bones", "kernel", "radius", "poses", "weights"),
+                  "drivers.poses": ("name", "curve", "rotations", "ue_rotations")})
 def export_pose_drivers(armature_obj: bpy.types.Object, filepath: str | Path) -> dict[str, Any]:
     """
     Write the armature's pose drivers as JSON for game engines (UE's Pose Driver node, or any
-    RBF solver), and return the same data.
+    RBF solver), and return the same data: ``{"format", "version", "armature", "conventions",
+    "drivers": [{"name", "mesh", "driver_bones", "kernel", "radius", "poses": [{"name",
+    "curve", "rotations", "ue_rotations"}], "weights"}]}``.
 
     Conventions, also written into the file's ``"conventions"``: ``rotations`` are each driver
     bone's Blender local rotation (w, x, y, z), from the rest pose; ``ue_rotations`` are the same

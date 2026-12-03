@@ -36,6 +36,7 @@ import bpy
 import numpy as np
 from mathutils import Quaternion
 
+from ._result import returns
 from .mocap import _pose
 
 __all__ = (
@@ -330,6 +331,7 @@ def add_layer(obj: bpy.types.Object, name: str, *, mode: str = "ADDITIVE", weigh
     return name
 
 
+@returns("name", "mode", "weight", "weight_keyed", "mute", "solo", "lock", "bones", "action")
 def set_layer(obj: bpy.types.Object, name: str, *, mode: str | None = None, weight: float | None = None,
               mute: bool | None = None, solo: bool | None = None, lock: bool | None = None,
               bones: Sequence[str] | None = None) -> dict[str, Any]:
@@ -495,6 +497,7 @@ def _scene_frame(obj: bpy.types.Object) -> Generator[None]:
         scene.frame_set(current, subframe=subframe)
 
 
+@returns(dynamic=True, nested={"*": ("location", "rotation", "scale")})
 def evaluate(obj: bpy.types.Object, frame: float, *, upto: str | None = None) -> dict[str, dict[str, tuple[float, ...]]]:
     """
     The pose the layers play at ``frame``: {bone: {"location", "rotation" (quaternion wxyz, or
@@ -621,6 +624,7 @@ def _curve(bag: Any, name: str, prop: str, index: int) -> Any:
     return curve
 
 
+@returns("layer", "frame", "bones", "channels", "error")
 def key(obj: bpy.types.Object, layer: str, frame: float, pose: Mapping[str, Mapping[str, Sequence[float]]] | None = None,
         *, bones: Sequence[str] | None = None) -> dict[str, Any]:
     """

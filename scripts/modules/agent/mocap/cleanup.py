@@ -23,6 +23,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Quaternion, Vector
 
+from .._result import returns
 from ._pose import (
     MAX_FRAMES,
     Keys,
@@ -86,6 +87,7 @@ def _runs(flags: Sequence[bool], first: int, min_frames: int) -> list[tuple[int,
     return ranges
 
 
+@returns(dynamic=True)
 def detect_contacts(
     armature_obj: bpy.types.Object,
     action: bpy.types.Action | None = None,
@@ -159,6 +161,7 @@ def _rotation_mode(bag: Any, obj: bpy.types.Object, name: str) -> str:
     return mode
 
 
+@returns(dynamic=True, nested={"*": ("ranges", "slide_before", "slide_after")})
 def foot_lock(
     armature_obj: bpy.types.Object,
     action: bpy.types.Action | None,

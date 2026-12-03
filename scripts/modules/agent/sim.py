@@ -51,6 +51,7 @@ import numpy.typing as npt
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
+from ._result import returns
 from .garment.fabric import FABRICS, Fabric
 
 __all__ = (
@@ -801,6 +802,9 @@ class Sim:
         base = np.full(body.count, body.thickness if body.thickness is not None else self.thickness, dtype=np.float32)
         return np.maximum(body.radius, base) if body.kind in ("GRAINS", "STRANDS") else base
 
+    @returns("frames", "fps", "seconds", "animated", "bodies", "max_edge_strain", "mean_edge_strain",
+          "min_collider_distance", "penetrations", "volume_ratio",
+          nested={"bodies.*": ("kind", "particles", "object", "cache"), "volume_ratio": ("*",)})
     def run(self, frame_start: int, frame_end: int, cache_dir: str | Path) -> dict[str, Any]:
         """
         Simulate from ``frame_start`` (the bodies as they are there) to ``frame_end``, write the
@@ -951,6 +955,7 @@ def _fluid_modifier(obj: bpy.types.Object, kind: str) -> bpy.types.FluidModifier
     return modifier
 
 
+@returns("kind", "resolution", "frames", "cache_dir", "files", "seconds", nested={"files": ("*",)})
 def fluid(domain_obj: bpy.types.Object, *, kind: str = "SMOKE", resolution: int = 64, cache_dir: str | Path,
           frames: Sequence[int] = (1, 50), flows: Sequence[bpy.types.Object] = (),
           effectors: Sequence[bpy.types.Object] = (), mesh: bool = False) -> dict[str, Any]:
@@ -1032,6 +1037,7 @@ def _rigid_body(obj: bpy.types.Object, scene: bpy.types.Scene, kind: Literal['AC
     return body
 
 
+@returns("json", "frames", "seconds", "objects", nested={"objects.*": ("start", "end")})
 def rigid_bodies(objs: Sequence[bpy.types.Object], *, ground: bpy.types.Object | None = None,
                  frames: Sequence[int] = (1, 60), cache_dir: str | Path, shape: str = "CONVEX_HULL",
                  mass: float = 1.0, friction: float = 0.5, bounciness: float = 0.0) -> dict[str, Any]:
@@ -1045,8 +1051,8 @@ def rigid_bodies(objs: Sequence[bpy.types.Object], *, ground: bpy.types.Object |
 
     :param shape: Collision shape of the active bodies (``CONVEX_HULL``, ``BOX``, ``SPHERE``,
         ``MESH``, …); the ground is always ``MESH``.
-    :return: ``json`` (the file), ``frames``, ``seconds`` and per object its ``start`` and
-        ``end`` location.
+    :return: ``json`` (the file), ``frames``, ``seconds`` and ``objects``: per object its
+        ``start`` and ``end`` location.
     """
     if not objs:
         raise ValueError("give at least one object to simulate")

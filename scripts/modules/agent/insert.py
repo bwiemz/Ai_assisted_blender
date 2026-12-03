@@ -35,6 +35,7 @@ from mathutils import Matrix
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
+from ._result import returns
 from ._surface import Array, face_areas, frame, number, read_co, vector3, world_matrix
 
 __all__ = ("MODES", "along", "place")
@@ -346,6 +347,7 @@ def _commit(target: bpy.types.Object, part: _Part, make: Callable[[Array], bpy.t
             "face_set": face_set, "manifold": _closed(target_mesh)}
 
 
+@returns("id", "object", "faces_added", "face_set", "manifold")
 def place(target: bpy.types.Object, part: bpy.types.Object, location: object, *, normal: object = None,
           up: object = None, angle: float = 0.0, scale: float = 1.0, offset: float = 0.0, mode: str = "JOIN",
           name: str | None = None) -> dict[str, Any]:
@@ -520,6 +522,7 @@ def _chain(part: _Part, track: _Track, step: float, offset: float, ids: list[int
     return make, base, basis
 
 
+@returns("ids", "copies", "faces_added", "max_surface_gap")
 def along(target: bpy.types.Object, part: bpy.types.Object, points: object, *, spacing: float | None = None,
           mode: str = "JOIN", deform: bool = False, offset: float = 0.0, name: str | None = None) -> dict[str, Any]:
     """

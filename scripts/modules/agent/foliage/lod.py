@@ -23,6 +23,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector
 
+from .._result import returns
 from ..texture._png import write_png
 from .growth import Skeleton
 from .mesh import build_tree
@@ -235,6 +236,8 @@ def _billboard_material(name: str, albedo: Path, normal: Path) -> bpy.types.Mate
     return material
 
 
+@returns("object", "albedo", "normal", "views", "grid", "size", "azimuths", "coverage", "frame",
+          nested={"frame": ("center", "size")})
 def bake_billboard(
     tree_obj: bpy.types.Object,
     *,

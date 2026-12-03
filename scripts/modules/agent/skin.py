@@ -22,6 +22,7 @@ import numpy.typing as npt
 from mathutils import Euler, Matrix, Vector
 
 from ._posing import evaluated_positions, posing
+from ._result import returns
 
 __all__ = (
     "MOTIONS",
@@ -218,6 +219,8 @@ def _share_twist(weights: Array, co: Array, names: list[str], armature: bpy.type
     return np.divide(result, total, out=np.zeros_like(result), where=total > 0.0), all_names
 
 
+@returns("bones", "twist_bones", "outside_bones", "helper_bones", "vertices", "unreached_vertices",
+          "sealed_share", "max_influences")
 def bind(
     mesh_obj: bpy.types.Object,
     armature_obj: bpy.types.Object,
@@ -377,6 +380,8 @@ def _weight_matrix(mesh_obj: bpy.types.Object, names: Sequence[str]) -> Array:
     return weights
 
 
+@returns("unnormalized_verts", "over_influence_verts", "zero_weight_verts", "non_deform_groups",
+          "missing_groups", "max_neighbor_jump", "edges_jump_over_0_5")
 def check_weights(mesh_obj: bpy.types.Object, armature_obj: bpy.types.Object, *,
                   max_influences: int = 4) -> dict[str, Any]:
     """
@@ -565,6 +570,7 @@ def _bone_rotation(pose_name: str, bone: str, value: object) -> BoneRotation:
                      f"(motion, degrees), not {value!r}")
 
 
+@returns(dynamic=True)
 def resolve_pose(armature_obj: bpy.types.Object, pose: Mapping[str, BoneRotation]) -> dict[str, tuple[float, float, float]]:
     """
     A pose's bone rotations as local Euler XYZ angles in degrees (the rotation from the rest pose
@@ -608,6 +614,9 @@ def _self_intersections(mesh: bpy.types.Mesh, co: Array) -> int:
         bpy.data.meshes.remove(probe)
 
 
+@returns("poses", "worst_pose", "max_error", nested={"poses.*": (
+    "max_stretch", "p95_stretch", "p99_stretch", "min_stretch", "overstretched_edges", "crushed_edges",
+    "collapsed_faces", "self_intersection_pairs", "new_intersections", "worst_verts", "max_error")})
 def check_deformation(
     mesh_obj: bpy.types.Object,
     armature_obj: bpy.types.Object,
@@ -631,10 +640,10 @@ def check_deformation(
     is written to the float point attribute ``agent_deform_error`` (for ``snapshot``'s
     ATTRIBUTE mode).
 
-    :return: ``{"poses": {name: {"max_stretch", "p99_stretch", "min_stretch",
+    :return: ``{"poses": {name: {"max_stretch", "p95_stretch", "p99_stretch", "min_stretch",
         "overstretched_edges", "crushed_edges", "collapsed_faces", "self_intersection_pairs",
-        "new_intersections", "worst_verts"}}, "worst_pose", "max_error"}``. Stretch is posed
-        over rest edge length; ``collapsed_faces`` counts faces whose area fell below
+        "new_intersections", "worst_verts", "max_error"}}, "worst_pose", "max_error"}``.
+        Stretch is posed over rest edge length; ``collapsed_faces`` counts faces whose area fell below
         ``compress_limit`` squared of their rest area; ``new_intersections`` is how many more
         intersecting face pairs the pose has than the rest pose; ``worst_verts`` lists the ten
         vertices with the largest error.
@@ -696,6 +705,7 @@ def check_deformation(
             pairs = _self_intersections(mesh, co)
             results[pose_name] = {
                 "max_stretch": float(ratio.max()) if len(ratio) else 1.0,
+                "p95_stretch": float(np.percentile(ratio, 95.0)) if len(ratio) else 1.0,
                 "p99_stretch": float(np.percentile(ratio, 99.0)) if len(ratio) else 1.0,
                 "min_stretch": float(ratio.min()) if len(ratio) else 1.0,
                 "overstretched_edges": int((ratio > stretch_limit).sum()),

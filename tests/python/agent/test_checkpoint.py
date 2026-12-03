@@ -353,7 +353,7 @@ class CheckpointDiffTest(unittest.TestCase):
 
     def test_push_keeps_the_checkpoint_when_summarizing_fails(self) -> None:
         add_object("A")
-        with mock.patch.object(_file_summary, "summarize", side_effect=MemoryError("no room")):
+        with mock.patch.object(agent.checkpoint, "summarize", side_effect=MemoryError("no room")):
             self.assertEqual(agent.checkpoint.push("before"), "before")
         self.assertIn("before", [name for name, _size in agent.checkpoint.list()])
         with self.assertRaises(KeyError) as caught:

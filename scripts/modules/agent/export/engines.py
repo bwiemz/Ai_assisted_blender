@@ -28,6 +28,7 @@ import bpy
 import numpy as np
 from bpy_extras import anim_utils
 
+from .._result import returns
 from ..anim_layers import BASE, layer_of, unmerged
 from ..texture.layers import CHANNELS
 from ..texture.pack import export_texture_set, pack
@@ -724,6 +725,11 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
         path.unlink(missing_ok=True)
 
 
+@returns("format", "target", "name", "kind", "blender", "fps", "units", "axes", "files", "lods",
+          "collision", "sockets", "animations", "textures", "issues", "manifest_path", optional=("script",),
+          nested={"units": ("per_meter",), "axes": ("front", "up"), "lods": ("level", "ratio", "screen_size", "file"),
+                  "collision": ("name", "kind", "of"), "animations": ("action", "file", "frames", "start", "end"),
+                  "textures": ("*",), "issues": ("code", "object", "message", "fix", "data")})
 def export_asset(
     objects: Sequence[bpy.types.Object] | bpy.types.Object,
     *,
@@ -781,7 +787,9 @@ def export_asset(
     :param check_first: Run ``check`` and refuse issues the engine would show broken (negative
         scale, several root bones, too many influences; ``fix`` mends the last); the rest go in
         the manifest's ``issues``.
-    :return: The manifest, with ``manifest_path``.
+    :return: The manifest, with ``manifest_path``: ``format``, ``target``, ``name``, ``kind``,
+        ``blender``, ``fps``, ``units``, ``axes``, ``files``, ``lods``, ``collision``,
+        ``sockets``, ``animations``, ``textures``, ``issues``, and ``script`` for UE5.
     """
     if not isinstance(target, str) or target.upper() not in TARGETS:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise ValueError(f"target must be one of {', '.join(TARGETS)}, not {target!r}")
@@ -1002,6 +1010,9 @@ def _manifest(path: Path) -> dict[str, Any]:
     return manifest
 
 
+@returns("ok", "target", "checks", "failed",
+          nested={"checks": ("file", "check", "ok", "expected", "found", "message"),
+                  "failed": ("file", "check", "ok", "expected", "found", "message")})
 def verify(manifest_path: str) -> dict[str, Any]:
     """
     Read every file ``manifest_path`` lists back as the engine's importer reads it (axes, units,
