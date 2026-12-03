@@ -21,6 +21,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -237,6 +238,139 @@ async def run_autostart_off(port: int, checks: Checks) -> None:
     checks.check(bridge_pids(port) == [], "autostart_off: no bridge was started")
 
 
+JOB_TOOLS = {"agent_job_start", "agent_job_status", "agent_job_result", "agent_job_cancel"}
+FINISHED = {"DONE", "FAILED", "CANCELLED", "TIMED_OUT"}
+
+
+async def job_status(session: ClientSession, job_id: str) -> dict[str, Any]:
+    return json_of(await session.call_tool("agent_job_status", {"job_id": job_id}))
+
+
+async def wait_for_job(session: ClientSession, job_id: str, states: set[str], timeout: float) -> dict[str, Any]:
+    """Poll ``job_id`` until its state is one of ``states``; the last status either way."""
+    deadline = time.monotonic() + timeout
+    status = await job_status(session, job_id)
+    while status.get("state") not in states and time.monotonic() < deadline:
+        await asyncio.sleep(0.2)
+        status = await job_status(session, job_id)
+    return status
+
+
+async def run_jobs(port: int, checks: Checks) -> None:
+    """Long jobs in background Blender processes, next to a live (autostarted) bridge."""
+    with tempfile.TemporaryDirectory() as jobs_dir:
+        async with stdio_client(server_params(port, BLENDER_AGENT_JOBS_DIR=jobs_dir)) as (read, write), \
+                ClientSession(read, write) as session:
+            _ = await session.initialize()
+            tools = {tool.name for tool in (await session.list_tools()).tools}
+            checks.check(JOB_TOOLS <= tools, f"job tools registered (missing {JOB_TOOLS - tools})")
+            _ = await session.call_tool("execute_blender_code", {
+                "code": "import bpy\nbpy.ops.mesh.primitive_cube_add()\n"
+                        "bpy.context.active_object.name = 'LiveMade'\nresult = {}"})
+
+            steps = json_of(await session.call_tool("agent_job_start", {"label": "steps", "code": (
+                "import time, bpy, agent\nprint('hello from the job')\n"
+                "for i in range(5):\n    agent.job.progress(i / 5, f'step {i}')\n    time.sleep(0.3)\n"
+                "result = {'answer': 42, 'live': 'LiveMade' in bpy.data.objects}")}))
+            job = str(steps.get("job_id"))
+            progress: list[float] = []
+            status = await job_status(session, job)
+            while status.get("state") in {"QUEUED", "RUNNING"}:
+                if status.get("state") == "RUNNING" and isinstance(status.get("progress"), (int, float)):
+                    progress.append(float(status["progress"]))
+                await asyncio.sleep(0.1)
+                status = await job_status(session, job)
+            checks.check(bool(progress) and all(0.0 <= p <= 1.0 for p in progress),
+                         f"job_runs_and_reports_progress: progress while RUNNING (got {progress})")
+            checks.check("hello from the job" in "\n".join(status.get("log_tail", [])),
+                         f"job status carries the log tail (got {status.get('log_tail')})")
+            result = json_of(await session.call_tool("agent_job_result", {"job_id": job}))
+            checks.check(result.get("state") == "DONE" and (result.get("result") or {}).get("answer") == 42,
+                         f"job_runs_and_reports_progress: DONE with the result (got {result})")
+            checks.check((result.get("result") or {}).get("live") is True,
+                         "job_from_live_sees_live_state: the job sees an object made live")
+
+            made = json_of(await session.call_tool("agent_job_start", {"code": (
+                "import bpy, agent\nmesh = bpy.data.meshes.new('JobMade')\n"
+                "mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])\n"
+                "obj = bpy.data.objects.new('JobMade', mesh)\nbpy.context.scene.collection.objects.link(obj)\n"
+                "result = {'path': agent.job.save([obj])}")}))
+            _ = await wait_for_job(session, str(made.get("job_id")), FINISHED, 60.0)
+            output = json_of(await session.call_tool("agent_job_result", {"job_id": made.get("job_id")}))
+            outputs = output.get("outputs", [])
+            checks.check(len(outputs) == 1 and (output.get("result") or {}).get("path") == outputs[0],
+                         f"job_output_round_trip: the job lists its saved output (got {output})")
+            if outputs:
+                loaded = json_of(await session.call_tool("execute_blender_code", {
+                    "code": f"import agent\nresult = {{'names': agent.job.load({outputs[0]!r})}}"}))
+                checks.check((loaded.get("result") or {}).get("names") == ["JobMade"],
+                             f"job_output_round_trip: agent.job.load brings it into the live file (got {loaded})")
+
+            long = json_of(await session.call_tool("agent_job_start", {"code": "import time\ntime.sleep(30)\nresult = {}"}))
+            long_id = str(long.get("job_id"))
+            _ = await wait_for_job(session, long_id, {"RUNNING"} | FINISHED, 30.0)
+            _ = await session.call_tool("agent_job_cancel", {"job_id": long_id})
+            cancelled = await wait_for_job(session, long_id, FINISHED, 15.0)
+            checks.check(cancelled.get("state") == "CANCELLED", f"job_cancel: the job ends CANCELLED (got {cancelled})")
+
+            slow = json_of(await session.call_tool("agent_job_start", {
+                "code": "import time\ntime.sleep(10)\nresult = {}", "timeout": 2}))
+            timed = await wait_for_job(session, str(slow.get("job_id")), FINISHED, 20.0)
+            checks.check(timed.get("state") == "TIMED_OUT", f"job_timeout: a 10 s job with timeout=2 (got {timed})")
+
+            listing = json_of(await session.call_tool("agent_job_status", {}))
+            checks.check(len(listing.get("jobs", [])) == 4, f"job status without an id lists every job (got {listing})")
+            checks.check(not any(Path(jobs_dir).glob("*/input.blend")),
+                         "a finished job's snapshot of the live file is deleted")
+
+
+async def run_jobs_queue(port: int, checks: Checks) -> None:
+    """Review Focus 6: beyond BLENDER_AGENT_MAX_JOBS, jobs wait in order; no bridge, empty start."""
+    with tempfile.TemporaryDirectory() as jobs_dir:
+        params = server_params(port, BLENDER_AGENT_JOBS_DIR=jobs_dir, BLENDER_AGENT_MAX_JOBS="1",
+                               BLENDER_AGENT_AUTOSTART="0")
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            _ = await session.initialize()
+            first = json_of(await session.call_tool("agent_job_start", {"code": "import time\ntime.sleep(3)\nresult = {}"}))
+            second = json_of(await session.call_tool("agent_job_start", {
+                "code": "import bpy\nresult = {'objects': len(bpy.data.objects)}"}))
+            first_id, second_id = str(first.get("job_id")), str(second.get("job_id"))
+            overlap = False
+            a = await job_status(session, first_id)
+            while a.get("state") in {"QUEUED", "RUNNING"}:
+                b = await job_status(session, second_id)
+                if a.get("state") == "RUNNING" and b.get("state") != "QUEUED":
+                    overlap = True
+                await asyncio.sleep(0.2)
+                a = await job_status(session, first_id)
+            done = await wait_for_job(session, second_id, FINISHED, 60.0)
+            checks.check(not overlap and a.get("state") == "DONE" and done.get("state") == "DONE",
+                         f"jobs_queue_beyond_limit: the second job waits for the first (got {a}, {done})")
+            result = json_of(await session.call_tool("agent_job_result", {"job_id": second_id}))
+            checks.check(result.get("result") == {"objects": 0},
+                         f"a job with no bridge to copy from starts from an empty file (got {result})")
+    checks.check(bridge_pids(port) == [], "jobs start no bridge")
+
+
+def save_empty_blend(path: str) -> None:
+    _ = subprocess.run([str(BLENDER), "--background", "--factory-startup", "--python-expr",
+                        f"import bpy\nbpy.ops.wm.save_as_mainfile(filepath={path!r})"],
+                       capture_output=True, check=True)
+
+
+async def run_for_cli_without_bridge(port: int, checks: Checks) -> None:
+    """The *_for_cli tools need no bridge, so they must not start one."""
+    with tempfile.TemporaryDirectory() as folder:
+        blend = str(Path(folder) / "cli.blend")
+        await asyncio.to_thread(save_empty_blend, blend)
+        async with stdio_client(server_params(port)) as (read, write), ClientSession(read, write) as session:
+            _ = await session.initialize()
+            ran = json_of(await session.call_tool("execute_blender_code_for_cli", {
+                "blend_file": blend, "code": "result = {'ok': True}"}))
+            checks.check(ran == {"ok": True}, f"for_cli: runs without a bridge (got {ran})")
+            checks.check(bridge_pids(port) == [], "for_cli: starts no bridge")
+
+
 def raw_request(port: int, request: dict[str, Any]) -> dict[str, Any]:
     """One request straight to the bridge's socket, as any local process could send it."""
     with socket.create_connection(("localhost", port), timeout=30.0) as sock:
@@ -288,7 +422,8 @@ def main() -> int:
     finally:
         stop_bridge(bridge)
     checks.check(not token_path(port).exists(), "the token file is removed when the bridge stops")
-    for scenario in (run_autostart, run_autostart_kill9, run_autostart_off):
+    for scenario in (run_autostart, run_autostart_kill9, run_autostart_off, run_for_cli_without_bridge,
+                     run_jobs, run_jobs_queue):
         port = free_port()
         print(f"{scenario.__name__} on port {port}")
         try:

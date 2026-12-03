@@ -23,6 +23,11 @@ initial_instructions: |
   Make risky edits reversible:
     * `agent_checkpoint` - named in-memory snapshots of the whole file.
     * `execute_blender_code(..., checkpoint=true)` - rolls the file back if the code raises.
+  Run work that takes minutes (bakes, renders, caches, batch exports) as a job:
+    * `agent_job_start` - runs code in a background Blender on a copy of the live file;
+      `agent_job_status` / `agent_job_result` / `agent_job_cancel` follow it. In the job,
+      `agent.job.progress()` reports progress and `agent.job.save(objects)` writes outputs;
+      `agent.job.load(path)` brings them into the live file.
   `agent_api_reference` documents the `agent` Python package (sculpting, retopology,
   normals, rigging, skinning, texturing, UVs) for use inside `execute_blender_code`.
 

@@ -121,6 +121,7 @@ SUBMODULES: tuple[str, ...] = (
     "modstack",
     "hardsurface",
     "insert",
+    "job",
 )
 
 

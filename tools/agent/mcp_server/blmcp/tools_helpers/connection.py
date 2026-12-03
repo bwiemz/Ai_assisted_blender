@@ -38,7 +38,7 @@ def _read_token(port: int) -> str:
             no_bridge_message(port), str(path))) from ex
 
 
-def send_code(code: str, strict_json: bool, checkpoint: bool = False) -> dict[str, object]:
+def send_code(code: str, strict_json: bool, checkpoint: bool = False, *, autostart: bool = True) -> dict[str, object]:
     """
     Send Python code to the Blender add-on socket server for execution.
 
@@ -51,7 +51,8 @@ def send_code(code: str, strict_json: bool, checkpoint: bool = False) -> dict[st
     raises; the error response then carries ``rolled_back``.
 
     When no bridge answers, a headless one is started first (``bridge_process``; off with
-    ``BLENDER_AGENT_AUTOSTART=0``), and the first response after that carries ``notice``.
+    ``BLENDER_AGENT_AUTOSTART=0``, or with *autostart* false for a question only a running
+    bridge can answer), and the first response after that carries ``notice``.
 
     Raises ``ConnectionError`` when Blender is unreachable or
     returns an invalid response.
@@ -59,7 +60,7 @@ def send_code(code: str, strict_json: bool, checkpoint: bool = False) -> dict[st
     from . import bridge_process
 
     host, port = get_connection_params()
-    if bridge_process.autostart_enabled():
+    if autostart and bridge_process.autostart_enabled():
         _ = bridge_process.ensure_bridge(host, port)
     request = json.dumps({
         "token": _read_token(port),

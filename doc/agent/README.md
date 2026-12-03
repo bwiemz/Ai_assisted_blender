@@ -72,6 +72,8 @@ The MCP server adds these tools to the stock set:
 - `agent_api_reference`
 - `agent_bridge`: whether a bridge answers and who started it; start a headless one (on a
   .blend file if given) or stop the one the server started
+- `agent_job_start`, `agent_job_status`, `agent_job_result` and `agent_job_cancel`: long jobs
+  (see below)
 
 `execute_blender_code` also takes `checkpoint`. A failed run then rolls the file back to how it
 was before the run.
@@ -111,6 +113,16 @@ tools refuse and point to `agent_snapshot`. It belongs to the server, which stop
 and it also ends if the server is killed. A bridge somebody else started (a window, or one
 started by hand) is used as it is and never stopped by the server. `BLENDER_AGENT_AUTOSTART=0`
 turns this off; the error then lists the ways to start a bridge.
+
+Work that takes minutes runs as a job, in its own `blender-agent --background`, so the live
+session stays free. `agent_job_start` takes the same code as `execute_blender_code` (it sets
+`result`) and starts it on a `blend_file`, on a copy of the live file, or on an empty file.
+In the job, `agent.job.progress(fraction, message)` reports progress and
+`agent.job.save(objects)` writes objects to `out_<n>.blend`; `agent.job.load(path)` appends them
+to the live file. Each job has a folder under `$XDG_CACHE_HOME/blender-agent/jobs/` (or
+`BLENDER_AGENT_JOBS_DIR`) holding `code.py`, `log.txt` and `result.json`; the copy of the live
+file is deleted when the job ends, and the last 20 finished jobs are kept. At most
+`BLENDER_AGENT_MAX_JOBS` (2) run at once and the rest wait in order; jobs end with the server.
 
 ## The second gap list
 

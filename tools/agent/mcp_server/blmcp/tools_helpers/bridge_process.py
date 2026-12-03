@@ -24,11 +24,7 @@ __all__ = (
 
 import atexit
 import collections
-import ctypes
-import functools
 import os
-import queue
-import signal
 import socket
 import subprocess
 import threading
@@ -37,12 +33,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .child_process import spawn
 from .environment import blender_path, get_connection_params, token_path
 
 _POLL_SECONDS = 0.2
 _STOP_WAIT_SECONDS = 10.0
 _OUTPUT_LINES = 20
-_PR_SET_PDEATHSIG = 1
 
 
 @dataclass
@@ -83,58 +79,6 @@ def running(host: str, port: int) -> bool:
             return True
     except OSError:
         return False
-
-
-# Parent-death signals go to the child when the *thread* that started it ends, so children are
-# started from one thread that lives as long as the server.
-_launch_requests: queue.Queue[tuple[list[str], queue.Queue[subprocess.Popen[bytes] | BaseException]]]
-_launch_requests = queue.Queue()
-_launcher: threading.Thread | None = None
-
-
-def _prctl() -> Any:
-    try:
-        return ctypes.CDLL(None, use_errno=True).prctl
-    except (OSError, AttributeError):
-        return None
-
-
-_PRCTL = _prctl()
-
-
-def _die_with_parent(parent: int) -> None:
-    # Runs in the child between fork and exec: no imports, no locks.
-    if _PRCTL is not None:
-        _PRCTL(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
-    if os.getppid() != parent:  # The server already died.
-        os._exit(1)
-
-
-def _launch_loop() -> None:
-    while True:
-        command, reply = _launch_requests.get()
-        parent = os.getpid()
-        try:
-            proc = subprocess.Popen(
-                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                preexec_fn=functools.partial(_die_with_parent, parent))  # noqa: PLW1509 (see _die_with_parent)
-        except BaseException as ex:  # Handed back to the caller's thread.
-            reply.put(ex)
-        else:
-            reply.put(proc)
-
-
-def _launch(command: list[str]) -> subprocess.Popen[bytes]:
-    global _launcher
-    if _launcher is None:
-        _launcher = threading.Thread(target=_launch_loop, name="bridge-launcher", daemon=True)
-        _launcher.start()
-    reply: queue.Queue[subprocess.Popen[bytes] | BaseException] = queue.Queue()
-    _launch_requests.put((command, reply))
-    result = reply.get()
-    if isinstance(result, BaseException):
-        raise result
-    return result
 
 
 def _collect_output(child: _Child) -> None:
@@ -195,7 +139,7 @@ def ensure_bridge(host: str, port: int, *, blend_file: str | None = None,
         command = [blender_path(), "--background", *([blend_file] if blend_file else []),
                    "--online-mode", "--command", "agent_bridge", "--host", host, "--port", str(port)]
         try:
-            proc = _launch(command)
+            proc = spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         except OSError as ex:
             raise ConnectionError("Could not start {:s}: {:s}. {:s}".format(
                 command[0], str(ex), no_bridge_message(port))) from ex

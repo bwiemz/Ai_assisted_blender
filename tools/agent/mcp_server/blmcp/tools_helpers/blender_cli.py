@@ -7,7 +7,10 @@ Run tool-code via ``blender --background``.
 """
 
 __all__ = (
+    "ERROR_PREFIX",
+    "RESULT_PREFIX",
     "run_blender_cli",
+    "runner_script",
     "synced_blend_for_cli",
 )
 
@@ -23,14 +26,45 @@ from blmcp.tools_helpers.environment import blender_path
 
 _log = logging.getLogger(__name__)
 
-_RESULT_PREFIX = "__BLMCP_RESULT__"
-_ERROR_PREFIX = "__BLMCP_ERROR__"
+RESULT_PREFIX = "__BLMCP_RESULT__"
+ERROR_PREFIX = "__BLMCP_ERROR__"
 _CLI_TIMEOUT = 120.0
 _MAX_NUMBERED_PATHS = 10000
 
 
 def _get_blender_path() -> str:
     return blender_path()
+
+
+def runner_script(source: str, *, filename: str = "<agent>", empty_file: bool = False) -> str:
+    """
+    The ``--python-expr`` script that runs code and prints its ``result`` after
+    ``RESULT_PREFIX`` (or the error after ``ERROR_PREFIX``), as one JSON line.
+
+    :param source: A Python expression giving the code to run (``repr(code)``, or an expression
+        that reads a file).
+    :param filename: The name tracebacks show for the code.
+    :param empty_file: Start from an empty file instead of the one Blender opened.
+    """
+    return (
+        "import json, sys, traceback\n"
+        + ("import bpy\nbpy.ops.wm.read_homefile(use_empty=True)\n" if empty_file else "")
+        + "try:\n"
+        "    _ns = {{'result': {{}}}}\n"
+        "    exec(compile({:s}, {!r}, 'exec'), _ns)\n"
+        "    _result = _ns['result']\n"
+        "    if not isinstance(_result, dict):\n"
+        "        raise TypeError(\n"
+        "            'The `result` variable must be a dict, not ' +\n"
+        "            type(_result).__name__ +\n"
+        "            '. Wrap your return value: `result = {{\"key\": value}}`')\n"
+        # This only executes arbitrary (LLM-generated) code, not regular tools,
+        # so use `default=repr` (equivalent to `strict_json=False`).
+        '    print("{:s}" + json.dumps(_result, default=repr), flush=True)\n'
+        "except Exception as ex:\n"
+        "    traceback.print_exc()\n"
+        '    print("{:s}" + json.dumps(str(ex)), flush=True)\n'
+    ).format(source, filename, RESULT_PREFIX, ERROR_PREFIX)
 
 
 def run_blender_cli(
@@ -47,24 +81,7 @@ def run_blender_cli(
     Returns the JSON-de-serialized ``result`` value.
     """
     blender = _get_blender_path()
-
-    wrapper = (
-        "import json\n"
-        "try:\n"
-        "    _ns = {{'result': {{}}}}\n"
-        "    exec({!r}, _ns)\n"
-        "    _result = _ns['result']\n"
-        "    if not isinstance(_result, dict):\n"
-        "        raise TypeError(\n"
-        "            'The `result` variable must be a dict, not ' +\n"
-        "            type(_result).__name__ +\n"
-        "            '. Wrap your return value: `result = {{\"key\": value}}`')\n"
-        # This only executes arbitrary (LLM-generated) code, not regular tools,
-        # so use `default=repr` (equivalent to `strict_json=False`).
-        '    print("{:s}" + json.dumps(_result, default=repr))\n'
-        "except Exception as ex:\n"
-        '    print("{:s}" + json.dumps(str(ex)))\n'
-    ).format(code, _RESULT_PREFIX, _ERROR_PREFIX)
+    wrapper = runner_script(repr(code))
 
     try:
         proc = subprocess.run(
@@ -83,13 +100,13 @@ def run_blender_cli(
         ) from ex
 
     for line in proc.stdout.splitlines():
-        if line.startswith(_RESULT_PREFIX):
-            result = json.loads(line[len(_RESULT_PREFIX):])
+        if line.startswith(RESULT_PREFIX):
+            result = json.loads(line[len(RESULT_PREFIX):])
             if not isinstance(result, dict):
                 raise TypeError("Expected dict from Blender CLI, got {!r}".format(type(result)))
             return result
-        if line.startswith(_ERROR_PREFIX):
-            raise RuntimeError("Blender error: {:s}".format(json.loads(line[len(_ERROR_PREFIX):])))
+        if line.startswith(ERROR_PREFIX):
+            raise RuntimeError("Blender error: {:s}".format(json.loads(line[len(ERROR_PREFIX):])))
 
     raise RuntimeError(
         "No result marker in Blender output.\nstdout: {:s}\nstderr: {:s}".format(proc.stdout, proc.stderr)
@@ -121,10 +138,12 @@ def synced_blend_for_cli(blend_file: str) -> Generator[str, None, None]:
     temp_path: str | None = None
     try:
         try:
+            # Only an open BlenderAgent can hold unsaved changes: never start one to ask.
             response = send_code(
                 "import bpy, os\n"
                 "result = {\"is_dirty\": bpy.data.is_dirty, \"filepath\": bpy.data.filepath}\n",
                 strict_json=True,
+                autostart=False,
             )
         except ConnectionError:
             # No running Blender instance, use the on-disk file as-is.
@@ -156,6 +175,7 @@ def synced_blend_for_cli(blend_file: str) -> Generator[str, None, None]:
             "import bpy\n"
             "bpy.ops.wm.save_as_mainfile(filepath={!r}, copy=True)\n".format(temp_path),
             strict_json=True,
+            autostart=False,
         )
         if save_response.get("status") != "ok":
             raise RuntimeError(str(save_response.get("message", "Unknown error")))
