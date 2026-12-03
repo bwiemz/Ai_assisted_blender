@@ -131,6 +131,16 @@ async def run(port: int, checks: Checks) -> None:
 
         listing = json_of(await session.call_tool("agent_checkpoint", {"action": "push", "name": "smoke"}))
         checks.check([c["name"] for c in listing.get("checkpoints", [])] == ["smoke"], "checkpoint push and list")
+        added = json_of(await session.call_tool("execute_blender_code", {
+            "checkpoint": True,
+            "code": "import bpy\nbpy.ops.object.select_all(action='DESELECT')\n"
+                    "bpy.ops.mesh.primitive_plane_add()\nresult = {}"}))
+        checks.check(added.get("changes", {}).get("added", {}).get("OBJECT") == ["Plane"],
+                     f"execute with checkpoint reports the objects it added (got {added.get('changes')})")
+        checks.check(added.get("operators_total") == 2, f"execute counts operator calls (got {added})")
+        diff = json_of(await session.call_tool("agent_checkpoint", {"action": "diff", "name": "smoke"}))
+        checks.check(diff.get("changes", {}).get("added", {}).get("OBJECT") == ["Plane"],
+                     f"checkpoint diff lists what changed since a push (got {diff.get('changes')})")
 
         reference = await session.call_tool("agent_api_reference", {"topic": "health"})
         checks.check("report" in text_of(reference), "toolkit reference for agent.health")

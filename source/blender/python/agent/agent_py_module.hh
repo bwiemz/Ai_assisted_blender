@@ -33,6 +33,7 @@ extern PyMethodDef tex2d_methods[];
 extern PyMethodDef terrain_methods[];
 extern PyMethodDef voxel_hull_methods[];
 extern PyMethodDef dense_methods[];
+extern PyMethodDef attribute_hash_methods[];
 
 /** Register the checkpoint list's load and exit hooks (idempotent; called at module init). */
 void checkpoint_module_init();

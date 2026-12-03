@@ -33,7 +33,16 @@ def register(mcp: FastMCP) -> None:
 
         With ``checkpoint`` true the whole file is snapshotted first and, if the code raises,
         restored: the response then has ``rolled_back`` true and the file is exactly as it
-        was. Use it for multi-step edits that must not be left half done.
+        was. Use it for multi-step edits that must not be left half done. When the code
+        succeeds, the response has ``changes`` instead: the data-blocks it added, removed and
+        changed (see ``agent_checkpoint`` diff; at most 50 entries).
+
+        Every ``bpy.ops`` call is recorded. When any ran, the response has
+        ``operators_total`` (all calls) and ``operators``: the calls that did not just finish
+        or that made reports, as ``{"op", "result": ["CANCELLED"] or "ERROR", "reports":
+        [{"type": "WARNING", "message"}], "seconds"}`` (at most 50). ``warnings`` names each
+        operator that returned CANCELLED without a reason: usually the wrong mode, active
+        object or selection.
         """
         # Not strict: LLM-generated code may return non-JSON-serializable values
         # (e.g. Blender objects). Use `repr` as a fallback instead of erroring.

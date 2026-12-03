@@ -148,18 +148,24 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Checkpoint", destructiveHint=True))
     def agent_checkpoint(
-        action: Literal["push", "restore", "drop", "list", "clear"],
+        action: Literal["push", "restore", "drop", "list", "clear", "diff"],
         name: str | None = None,
     ) -> dict[str, Any]:
         """
         In-memory snapshots of the whole file (like undo steps, but named and kept).
 
         push (name optional; replaces a same-named one), restore (name; the checkpoint stays),
-        drop (name), list, clear. Returns the remaining checkpoints with their sizes. At most
-        16 are kept (oldest dropped first). Restoring works like an undo step: data-blocks
-        unchanged since the checkpoint keep their state (unsaved image pixels included);
-        references to changed ones are stale, so look them up by name again. Loading a file
-        drops all checkpoints.
+        drop (name), list, clear, diff (name). Returns the remaining checkpoints with their
+        sizes. At most 16 are kept (oldest dropped first). Restoring works like an undo step:
+        data-blocks unchanged since the checkpoint keep their state (unsaved image pixels
+        included); references to changed ones are stale, so look them up by name again.
+        Loading a file drops all checkpoints.
+
+        diff adds ``changes``: ``{"added": {"OBJECT": [names], ...}, "removed": {...},
+        "changed": {"OBJECT:Cube": ["transform", "modifiers"], "MESH:Cube": ["mesh.positions"]},
+        "truncated": bool}`` (at most 200 entries). Aspects: transform, parent, data,
+        modifiers, materials, visibility, mesh.topology, mesh.positions, mesh.attributes,
+        shape_keys, action, pose, node_tree, image.pixels, image.size, custom_properties.
         """
         return _as_dict(call_agent("checkpoint", {"action": action, "name": name}))
 

@@ -187,3 +187,152 @@ class CheckpointTest(unittest.TestCase):
         agent.checkpoint.push("c1")
         bpy.ops.wm.read_factory_settings(use_empty=True)
         self.assertEqual(agent.checkpoint.list(), [])
+
+
+class CheckpointDiffTest(unittest.TestCase):
+    """``agent.checkpoint.diff``: what changed since a checkpoint, by data-block and aspect."""
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        agent.checkpoint.clear()
+
+    def test_diff_reports_changes(self) -> None:
+        edited = add_cube()
+        assert edited.data is not None
+        edited.name = edited.data.name = "Edited"
+        add_object("Moved")
+        add_object("Stacked")
+        gone = bpy.data.materials.new("Gone")
+        gone.use_fake_user = True
+        agent.checkpoint.push("before")
+
+        add_object("Added")
+        bpy.data.objects["Moved"].location.x += 1.0
+        mesh = edited.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        mesh.vertices[0].co.z += 0.5
+        _ = bpy.data.objects["Stacked"].modifiers.new("Bevel", 'BEVEL')
+        bpy.data.materials.remove(gone)
+
+        self.assertEqual(agent.checkpoint.diff("before"), {
+            "added": {"MESH": ["Added"], "OBJECT": ["Added"]},
+            "removed": {"MATERIAL": ["Gone"]},
+            "changed": {
+                "MESH:Edited": ["mesh.positions"],
+                "OBJECT:Moved": ["transform"],
+                "OBJECT:Stacked": ["modifiers"],
+            },
+            "truncated": False,
+        })
+
+    def test_diff_empty_when_unchanged(self) -> None:
+        cube = add_cube()
+        add_object("A")
+        agent.checkpoint.push("before")
+        # Selection, the active object and evaluation change nothing in the file's data.
+        cube.select_set(False)
+        bpy.context.view_layer.objects.active = bpy.data.objects["A"]
+        _ = cube.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        self.assertEqual(agent.checkpoint.diff("before"),
+                         {"added": {}, "removed": {}, "changed": {}, "truncated": False})
+
+    def test_diff_aspects(self) -> None:
+        cube = add_cube()
+        add_object("Parent")
+        material = bpy.data.materials.new("M")
+        agent.checkpoint.push("before")
+        cube.parent = bpy.data.objects["Parent"]
+        cube.hide_render = True
+        cube["note"] = "custom"
+        mesh = cube.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        mesh.materials.append(material)
+        _ = mesh.attributes.new("weight", 'FLOAT', 'POINT')
+        changed = agent.checkpoint.diff("before")["changed"]
+        self.assertEqual(changed[f"OBJECT:{cube.name}"],
+                         ["custom_properties", "parent", "visibility"])
+        self.assertEqual(changed[f"MESH:{mesh.name}"], ["materials", "mesh.attributes"])
+
+    def test_diff_sees_edit_mode_edits(self) -> None:
+        cube = add_cube()
+        agent.checkpoint.push("before")
+        bpy.ops.object.mode_set(mode='EDIT')
+        mesh = cube.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        bm = bmesh.from_edit_mesh(mesh)
+        bm.verts.ensure_lookup_table()
+        bm.verts[0].co.z += 1.0
+        bmesh.update_edit_mesh(mesh)
+        changed = agent.checkpoint.diff("before")["changed"]
+        _ = bm.verts.layers.float.new("weight")
+        bmesh.update_edit_mesh(mesh)
+        with_layer = agent.checkpoint.diff("before")["changed"]
+        meshes = len(bpy.data.meshes)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        self.assertEqual(changed.get(f"MESH:{mesh.name}"), ["mesh.positions"])
+        self.assertEqual(with_layer.get(f"MESH:{mesh.name}"), ["mesh.attributes", "mesh.positions"])
+        self.assertEqual(meshes, 1)  # The diff leaves no data-blocks behind.
+
+    def test_diff_limit_truncates(self) -> None:
+        agent.checkpoint.push("before")
+        for i in range(5):
+            add_object(f"N{i}")
+        diff = agent.checkpoint.diff("before", limit=3)
+        self.assertIs(diff["truncated"], True)
+        listed = sum(len(names) for names in diff["added"].values()) + len(diff["changed"])
+        self.assertEqual(listed, 3)
+
+    def test_diff_follows_the_checkpoints(self) -> None:
+        add_object("A")
+        agent.checkpoint.push("c1")
+        add_object("B")
+        agent.checkpoint.restore("c1")
+        self.assertEqual(agent.checkpoint.diff("c1")["added"], {})
+        agent.checkpoint.push("c1")  # Replaced: the diff is against the new one.
+        add_object("C")
+        self.assertEqual(agent.checkpoint.diff("c1")["added"], {"MESH": ["C"], "OBJECT": ["C"]})
+        agent.checkpoint.drop("c1")
+        with self.assertRaises(KeyError):
+            _ = agent.checkpoint.diff("c1")
+        agent.checkpoint.push("c2")
+        agent.checkpoint.clear()
+        with self.assertRaises(KeyError):
+            _ = agent.checkpoint.diff("c2")
+
+    def test_summary_keeps_arrays_shared(self) -> None:
+        """Summarizing must not give the mesh its own copy of arrays the checkpoint shares."""
+        import _agent
+
+        mesh = bpy.data.meshes.new("Shared")
+        _ = _agent.make_dense(mesh, 60_000)
+        obj = bpy.data.objects.new("Shared", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        _ = mesh.uv_layers.new(name="UVMap")
+        _ = agent.checkpoint.push("plain", summary=False)
+        plain = dict(agent.checkpoint.list())["plain"]
+        agent.checkpoint.drop("plain")
+        _ = agent.checkpoint.push("summarized")
+        _ = agent.checkpoint.diff("summarized")
+        summarized = dict(agent.checkpoint.list())["summarized"]
+        self.assertLess(summarized - plain, 16 * 1024)
+
+    def test_diff_dense_mesh(self) -> None:
+        import time
+
+        import _agent
+
+        mesh = bpy.data.meshes.new("Dense")
+        _ = _agent.make_dense(mesh, 6 * 578 * 578)  # The cube-sphere has 6 n^2 faces.
+        obj = bpy.data.objects.new("Dense", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        self.assertGreaterEqual(len(mesh.polygons), agent.sculpt.DENSE_FACES)
+        start = time.perf_counter()
+        agent.checkpoint.push("before")
+        unchanged = agent.checkpoint.diff("before")
+        seconds = time.perf_counter() - start
+        self.assertEqual(unchanged["changed"], {})
+        self.assertLess(seconds, 2.0, f"push and diff took {seconds:.2f} s")
+        _ = agent.sculpt.stroke(obj, "DRAW", [(-0.05, 0.0, 1.0), (0.05, 0.0, 1.0)], 0.05)
+        self.assertEqual(agent.checkpoint.diff("before")["changed"], {"MESH:Dense": ["mesh.positions"]})
+

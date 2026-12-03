@@ -12,7 +12,7 @@ lands, with the same argument names and the same positional/keyword rules as its
 from collections.abc import Callable, Sequence
 from typing import Any, TypeAlias
 
-from bpy.types import Context, Mesh
+from bpy.types import Context, Curves, Mesh, PointCloud
 from mathutils import Matrix
 
 __version__: str
@@ -286,3 +286,4 @@ def dense_fill(mesh: Mesh, name: str, mask: Any, value: float | Sequence[float])
 def dense_read(mesh: Mesh, name: str) -> tuple[bytes, str, int]: ...
 def dense_vertex_normals(mesh: Mesh) -> bytes: ...
 def make_dense(mesh: Mesh, faces: int, *, shape: str = ..., spatial_order: bool = ...) -> dict[str, Any]: ...
+def attribute_hashes(data: Mesh | Curves | PointCloud) -> dict[str, bytes]: ...

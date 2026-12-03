@@ -99,6 +99,15 @@ class McpApiTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             mcp_api.checkpoint("restore")
 
+    def test_checkpoint_diff(self) -> None:
+        _ = mcp_api.checkpoint("push", "before")
+        bpy.data.objects["Cube"].location.z += 1.0
+        answer = mcp_api.checkpoint("diff", "before")
+        self.assertEqual(answer["changes"]["changed"], {"OBJECT:Cube": ["transform"]})
+        self.assertEqual([c["name"] for c in answer["checkpoints"]], ["before"])
+        with self.assertRaises(ValueError):
+            _ = mcp_api.checkpoint("diff")
+
     def test_api_reference(self) -> None:
         self.assertIn("health", mcp_api.api_reference()["text"])
         self.assertIn("report", mcp_api.api_reference("health")["text"])

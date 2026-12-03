@@ -12,12 +12,12 @@ class ModuleTest(unittest.TestCase):
     def test_native_module(self) -> None:
         import _agent
 
-        self.assertEqual(_agent.__version__, "1.2")
+        self.assertEqual(_agent.__version__, "1.3")
 
     def test_package(self) -> None:
         import agent
 
-        self.assertEqual(agent.core_version, "1.2")
+        self.assertEqual(agent.core_version, "1.3")
         self.assertIn("agent", agent.docs())
         with self.assertRaises(ValueError):
             agent.docs("no_such_module")

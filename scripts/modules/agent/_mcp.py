@@ -194,21 +194,31 @@ def build_node_tree(
 
 
 def checkpoint(
-    action: Literal["push", "restore", "drop", "list", "clear"], name: str | None = None
+    action: Literal["push", "restore", "drop", "list", "clear", "diff"], name: str | None = None
 ) -> dict[str, Any]:
-    """Push, restore, drop, list or clear in-memory checkpoints; always returns the list."""
+    """
+    Push, restore, drop, list or clear in-memory checkpoints, or diff the file against one;
+    always returns the list. ``diff`` adds ``changes``: ``agent.checkpoint.diff(name)``.
+    """
+    changes: dict[str, Any] | None = None
     if action == "push":
         name = _checkpoint.push(name)
-    elif action in {"restore", "drop"}:
+    elif action in {"restore", "drop", "diff"}:
         if not name:
             raise ValueError(f"{action} needs a checkpoint name")
-        (_checkpoint.restore if action == "restore" else _checkpoint.drop)(name)
+        if action == "diff":
+            changes = _checkpoint.diff(name)
+        else:
+            (_checkpoint.restore if action == "restore" else _checkpoint.drop)(name)
     elif action == "clear":
         _checkpoint.clear()
     elif action != "list":
-        raise ValueError(f"unknown action {action!r}; actions: push, restore, drop, list, clear")
+        raise ValueError(f"unknown action {action!r}; actions: push, restore, drop, list, clear, diff")
     listing = [{"name": n, "bytes": size} for n, size in _checkpoint.list()]
-    return {"action": action, "name": name, "checkpoints": listing}
+    answer: dict[str, Any] = {"action": action, "name": name, "checkpoints": listing}
+    if changes is not None:
+        answer["changes"] = changes
+    return answer
 
 
 def api_reference(topic: str | None = None) -> dict[str, str]:

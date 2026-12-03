@@ -45,7 +45,10 @@ import socket
 import sys
 import traceback
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
+
+if TYPE_CHECKING:
+    from .op_recorder import OpCall
 
 DEFAULT_HOST = "localhost"
 # Hosts the server may listen on: it runs the code it is sent, so never beyond this machine.
@@ -149,6 +152,8 @@ _CLIENT_TIMEOUT = 10.0
 _POLL_BLOCKING_TIMEOUT = 1.0
 # Name of the checkpoint taken for a request that asks for rollback.
 _REQUEST_CHECKPOINT = "__agent_bridge_request__"
+# Most data-blocks a response's `changes` lists.
+_CHANGES_LISTED = 50
 _DEFERRED_UNSUPPORTED_MESSAGE = (
     "Deferred responses via `check_is_finished` are only supported "
     "by the interactive addon server, and are not available in "
@@ -247,6 +252,35 @@ def _drop_checkpoint(checkpoint: str) -> None:
         pass  # The code itself may have called agent.checkpoint.clear().
 
 
+def _changes(checkpoint: str, response: dict[str, object]) -> None:
+    """Put what the request changed since ``checkpoint`` in ``response["changes"]``."""
+    import agent.checkpoint
+
+    try:
+        response["changes"] = agent.checkpoint.diff(checkpoint, limit=_CHANGES_LISTED)
+    except KeyError:
+        pass  # The code itself may have called agent.checkpoint.clear().
+    except Exception as ex:  # pylint: disable=broad-exception-caught
+        # The request succeeded; say why its changes are missing instead of failing it.
+        traceback.print_exc()
+        _add_warnings(response, ["could not list the changes: {:s}: {:s}".format(type(ex).__name__, str(ex))])
+
+
+def _add_warnings(response: dict[str, object], warnings: list[str]) -> None:
+    if warnings:
+        existing = response.get("warnings")
+        response["warnings"] = (existing if isinstance(existing, list) else []) + warnings
+
+
+def _add_operators(response: dict[str, object], calls: "list[OpCall]") -> None:
+    """The operators the request called: those that did not just finish, and the count."""
+    from .op_recorder import summarize
+
+    fields, warnings = summarize(calls)
+    response.update(fields)
+    _add_warnings(response, warnings)
+
+
 def _rollback(checkpoint: str) -> bool:
     """
     Restore and free the request checkpoint. Return False (and keep going) if that fails, so
@@ -274,7 +308,12 @@ def _execute_code(
 
     :param checkpoint: Snapshot the file first and restore it when the response is an error
         (the code raised, or its ``result`` cannot be returned); the response then carries
-        ``rolled_back`` (True when the file is back as it was).
+        ``rolled_back`` (True when the file is back as it was). A response that is not an
+        error carries ``changes`` instead: ``agent.checkpoint.diff`` against that snapshot.
+
+    Every ``bpy.ops`` call the code makes is recorded. When any ran, the response carries
+    ``operators_total`` and ``operators`` (the calls that did not just finish, or that made
+    reports; see ``op_recorder``), and ``warnings`` names each CANCELLED without a reason.
 
     :param strict_json: When true, the response *must* be serializable.
         Should always be true, when executing Python code we have full-control over,
@@ -285,6 +324,7 @@ def _execute_code(
         just ``__repr__`` the value so it can fumble its way forward.
     """
     from .capture_output import CaptureOutput
+    from .op_recorder import recording
     from .weak_sandbox import WeakSandboxForLLM
 
     checkpoint_name: str | None = None
@@ -293,11 +333,12 @@ def _execute_code(
         checkpoint_name = agent.checkpoint.push(_REQUEST_CHECKPOINT)
 
     namespace: dict[str, object] = {"result": {}}
-    with CaptureOutput() as captured, WeakSandboxForLLM():
+    with CaptureOutput() as captured, WeakSandboxForLLM(), recording() as calls:
         try:
             exec(code, namespace)
         except Exception:  # pylint: disable=broad-exception-caught
             response: dict[str, object] = {"status": "error", "message": traceback.format_exc()}
+            _add_operators(response, calls)
             if checkpoint_name is not None:
                 response["rolled_back"] = _rollback(checkpoint_name)
             if captured.stdout:
@@ -317,8 +358,9 @@ def _execute_code(
         if checkpoint_name is not None:
             # The job keeps running after this request: its changes cannot be rolled back.
             _drop_checkpoint(checkpoint_name)
-        check_fn: Callable[[], dict[str, object] | None] = check_fn_raw
+        check_fn = cast("Callable[[], dict[str, object] | None]", check_fn_raw)
         response = {}
+        _add_operators(response, calls)
         if captured.stdout:
             response["stdout"] = captured.stdout
         if captured.stderr:
@@ -361,11 +403,13 @@ def _execute_code(
                 }
             else:
                 response = {"status": "ok", "result": result}
+    _add_operators(response, calls)
     if checkpoint_name is not None:
         if response.get("status") == "error":
             # The caller only sees an error, so the file must be as it was.
             response["rolled_back"] = _rollback(checkpoint_name)
         else:
+            _changes(checkpoint_name, response)
             _drop_checkpoint(checkpoint_name)
     if captured.stdout:
         response["stdout"] = captured.stdout

@@ -14,6 +14,7 @@ set(INC_SYS
 )
 
 set(SRC
+  agent_attribute_hash.cc
   agent_checkpoint.cc
   agent_dense.cc
   agent_distance.cc
@@ -52,6 +53,7 @@ set(LIB
   PRIVATE bf::windowmanager
   PRIVATE bf::dependencies::optional::python
   PRIVATE bf::dependencies::optional::tbb
+  PRIVATE bf::extern::xxhash
   bf_python_ext
   # Checkpoint restore performs a global-undo step, which flushes and resets editor data.
   bf_editor_render
