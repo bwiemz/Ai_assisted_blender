@@ -53,6 +53,7 @@ static Mesh *remesh_quadriflow(const Mesh *input_mesh,
                                bool preserve_sharp,
                                bool preserve_boundary,
                                bool adaptive_scale,
+                               const Span<int2> guide_edges,
                                void (*update_cb)(void *, float progress, int *cancel),
                                void *update_cb_data)
 {
@@ -80,6 +81,9 @@ static Mesh *remesh_quadriflow(const Mesh *input_mesh,
   qrd.minimum_cost_flow = false;
   qrd.aggresive_sat = false;
   qrd.rng_seed = seed;
+
+  qrd.guide_edges = guide_edges.cast<int>().data();
+  qrd.totguide_edges = guide_edges.size();
 
   qrd.out_faces = nullptr;
 
@@ -132,6 +136,7 @@ Mesh *BKE_mesh_remesh_quadriflow(const Mesh *mesh,
                                  bool preserve_sharp,
                                  bool preserve_boundary,
                                  bool adaptive_scale,
+                                 const Span<int2> guide_edges,
                                  void (*update_cb)(void *, float progress, int *cancel),
                                  void *update_cb_data)
 {
@@ -145,6 +150,7 @@ Mesh *BKE_mesh_remesh_quadriflow(const Mesh *mesh,
                            preserve_sharp,
                            preserve_boundary,
                            adaptive_scale,
+                           guide_edges,
                            update_cb,
                            update_cb_data);
 #else
@@ -154,6 +160,7 @@ Mesh *BKE_mesh_remesh_quadriflow(const Mesh *mesh,
               preserve_sharp,
               preserve_boundary,
               adaptive_scale,
+              guide_edges,
               update_cb,
               update_cb_data);
   return nullptr;

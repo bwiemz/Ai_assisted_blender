@@ -19,6 +19,8 @@
 #include "BLI_math_matrix_c.hh"
 #include "BLI_string_utf8.hh"
 #include "BLI_utildefines.hh"
+#include "BLI_vector.hh"
+#include "BLI_virtual_array.hh"
 
 #include "DNA_object_types.h"
 #include "DNA_userdef_types.h"
@@ -669,6 +671,7 @@ struct QuadriFlowJob {
   bool use_preserve_sharp;
   bool use_preserve_boundary;
   bool use_mesh_curvature;
+  bool use_seam_guides;
 
   bool preserve_attributes;
   bool smooth_normals;
@@ -841,6 +844,23 @@ static Mesh *remesh_symmetry_mirror(Object *ob, Mesh *mesh, eSymmetryAxes symmet
   return mesh_mirror;
 }
 
+/** The edges marked as seams, as pairs of vertex indices. */
+static Vector<int2> seam_edges_get(const Mesh &mesh)
+{
+  const VArraySpan<bool> seams = *mesh.attributes().lookup<bool>("uv_seam", bke::AttrDomain::Edge);
+  if (seams.is_empty()) {
+    return {};
+  }
+  const Span<int2> edges = mesh.edges();
+  Vector<int2> seam_edges;
+  for (const int edge : edges.index_range()) {
+    if (seams[edge]) {
+      seam_edges.append(edges[edge]);
+    }
+  }
+  return seam_edges;
+}
+
 static void quadriflow_start_job(void *customdata, wmJobWorkerStatus *worker_status)
 {
   QuadriFlowJob *qj = static_cast<QuadriFlowJob *>(customdata);
@@ -871,6 +891,10 @@ static void quadriflow_start_job(void *customdata, wmJobWorkerStatus *worker_sta
   /* Bisect the input mesh using the paint symmetry settings */
   bisect_mesh = remesh_symmetry_bisect(bisect_mesh, qj->symmetry_axes);
 
+  /* Gathered after the bisect, which splits the seams that cross the mirror plane. */
+  const Vector<int2> guide_edges = qj->use_seam_guides ? seam_edges_get(*bisect_mesh) :
+                                                         Vector<int2>();
+
   new_mesh = BKE_mesh_remesh_quadriflow(bisect_mesh,
                                         qj->target_faces,
                                         qj->seed,
@@ -881,6 +905,7 @@ static void quadriflow_start_job(void *customdata, wmJobWorkerStatus *worker_sta
 #else
                                         false,
 #endif
+                                        guide_edges,
                                         quadriflow_update_job,
                                         static_cast<void *>(qj));
 
@@ -969,6 +994,7 @@ static wmOperatorStatus quadriflow_remesh_exec(bContext *C, wmOperator *op)
 
   job->use_preserve_sharp = RNA_boolean_get(op->ptr, "use_preserve_sharp");
   job->use_preserve_boundary = RNA_boolean_get(op->ptr, "use_preserve_boundary");
+  job->use_seam_guides = RNA_boolean_get(op->ptr, "use_seam_guides");
 
 #ifdef USE_MESH_CURVATURE
   job->use_mesh_curvature = RNA_boolean_get(op->ptr, "use_mesh_curvature");
@@ -1161,6 +1187,12 @@ void OBJECT_OT_quadriflow_remesh(wmOperatorType *ot)
                   false,
                   "Preserve Mesh Boundary",
                   "Try to preserve mesh boundary on the mesh");
+
+  RNA_def_boolean(ot->srna,
+                  "use_seam_guides",
+                  false,
+                  "Follow Seams",
+                  "Make edge loops of the new mesh follow the edges marked as seams");
 #ifdef USE_MESH_CURVATURE
   RNA_def_boolean(ot->srna,
                   "use_mesh_curvature",

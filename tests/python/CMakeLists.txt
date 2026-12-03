@@ -1680,6 +1680,13 @@ if(TEST_SRC_DIR_EXISTS)
     --python ${CMAKE_CURRENT_LIST_DIR}/sculpt_paint/voxel_remesh_test.py
   )
 
+  if(WITH_QUADRIFLOW)
+    add_blender_test(
+      bl_quadriflow_remesh
+      --python ${CMAKE_CURRENT_LIST_DIR}/sculpt_paint/quadriflow_remesh_test.py
+    )
+  endif()
+
   add_blender_test(
     bl_voxel_remesh_compare
     ${TEST_SRC_DIR}/sculpting/voxel_remesh_compare.blend

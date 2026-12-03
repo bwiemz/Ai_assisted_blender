@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "MEM_guardedalloc.h"
 
@@ -41,6 +43,131 @@ struct ObjVertexHash {
 };
 
 using VertexMap = std::unordered_map<ObjVertex, uint32_t, ObjVertexHash>;
+
+/**
+ * The rotation of \a direction by a multiple of 90 degrees around \a normal that is closest to
+ * \a reference. QuadriFlow's orientation field does not tell these four apart.
+ * \a direction must be perpendicular to \a normal.
+ */
+static Vector3d closest_quarter_rotation(const Vector3d &reference,
+                                         const Vector3d &direction,
+                                         const Vector3d &normal)
+{
+  const Vector3d rotated = normal.cross(direction);
+  const Vector3d candidates[4] = {direction, rotated, -direction, -rotated};
+  int best = 0;
+  for (int i = 1; i < 4; i++) {
+    if (candidates[i].dot(reference) > candidates[best].dot(reference)) {
+      best = i;
+    }
+  }
+  return candidates[best];
+}
+
+/**
+ * Constrain the orientation and position fields along the guide edges the way QuadriFlow
+ * constrains them along a boundary: oriented along the guide, positioned on it. The guide edges
+ * are also marked sharp, so the extracted quads keep an edge loop on them.
+ */
+static void constrain_to_guides(Parametrizer &field,
+                                const QuadriflowRemeshData &qrd,
+                                const VertexMap &vertexMap)
+{
+  Hierarchy &mRes = field.hierarchy;
+  const MatrixXi &F = mRes.mF;
+  const MatrixXd &V = mRes.mV[0];
+  const MatrixXd &N = mRes.mN[0];
+  const int verts_num = int(V.cols());
+
+  /* The neighbors of each vertex, each with a directed edge between the two (either way). */
+  std::vector<std::vector<std::pair<int, int>>> neighbors(verts_num);
+  for (int de = 0; de < int(F.cols()) * 3; de++) {
+    const int v1 = F(de % 3, de / 3);
+    const int v2 = F((de + 1) % 3, de / 3);
+    neighbors[v1].emplace_back(v2, de);
+    neighbors[v2].emplace_back(v1, de);
+  }
+
+  std::vector<Vector3d> directions(verts_num, Vector3d::Zero());
+  std::vector<std::pair<int, int>> pieces;
+  for (int i = 0; i < qrd.totguide_edges; i++) {
+    const auto start_it = vertexMap.find(ObjVertex(uint32_t(qrd.guide_edges[i * 2])));
+    const auto end_it = vertexMap.find(ObjVertex(uint32_t(qrd.guide_edges[i * 2 + 1])));
+    if (start_it == vertexMap.end() || end_it == vertexMap.end()) {
+      /* A vertex no face uses. */
+      continue;
+    }
+    const int start = int(start_it->second);
+    const int end = int(end_it->second);
+    const Vector3d origin = V.col(start);
+    const Vector3d edge = V.col(end) - origin;
+    const double length_squared = edge.squaredNorm();
+    if (start == end || length_squared == 0.0) {
+      continue;
+    }
+
+    /* #Parametrizer::Initialize splits long edges at their midpoints, so walk the edge's pieces:
+     * step to the neighbor that lies on the edge, furthest along it. */
+    pieces.clear();
+    int current = start;
+    double factor = 0.0;
+    while (current != end) {
+      int next = -1;
+      double next_factor = factor;
+      for (const auto &[neighbor, de] : neighbors[current]) {
+        const Vector3d offset = V.col(neighbor) - origin;
+        const double t = offset.dot(edge) / length_squared;
+        if (t <= next_factor || t > 1.0 + 1e-9) {
+          continue;
+        }
+        if ((offset - t * edge).squaredNorm() > 1e-16 * length_squared) {
+          continue;
+        }
+        next = neighbor;
+        next_factor = t;
+      }
+      if (next == -1) {
+        break;
+      }
+      pieces.emplace_back(current, next);
+      current = next;
+      factor = next_factor;
+    }
+    if (current != end) {
+      /* Not an edge of the input mesh. */
+      continue;
+    }
+
+    for (const auto &[v1, v2] : pieces) {
+      for (const auto &[neighbor, de] : neighbors[v1]) {
+        if (neighbor == v2) {
+          field.sharp_edges[de] = 1;
+        }
+      }
+      /* Where guides cross or turn, add up their directions modulo 90 degrees, so that a
+       * crossing keeps the direction of both guides instead of averaging to a diagonal. The
+       * orientation field lies in the tangent plane, so the directions are compared there. */
+      for (const int v : {v1, v2}) {
+        const Vector3d normal = N.col(v);
+        const Vector3d tangent = edge - normal * normal.dot(edge);
+        if (tangent.squaredNorm() <= 1e-12 * length_squared) {
+          continue;
+        }
+        directions[v] += closest_quarter_rotation(directions[v], tangent.normalized(), normal);
+      }
+    }
+  }
+
+  for (int v = 0; v < verts_num; v++) {
+    if (directions[v].squaredNorm() == 0.0 || mRes.mCQw[0][v] != 0.0) {
+      /* Not on a guide, or on the boundary, which keeps its own direction. */
+      continue;
+    }
+    mRes.mCO[0].col(v) = V.col(v);
+    mRes.mCQ[0].col(v) = directions[v].normalized();
+    mRes.mCQw[0][v] = mRes.mCOw[0][v] = 1.0;
+  }
+}
 
 static int check_if_canceled(float progress,
                              void (*update_cb)(void *, float progress, int *cancel),
@@ -138,24 +265,30 @@ void QFLOW_quadriflow_remesh(QuadriflowRemeshData *qrd,
     return;
   }
 
-  /* Setup mesh boundary constraints if needed */
-  if (field.flag_preserve_boundary) {
+  /* Setup mesh boundary and guide constraints if needed */
+  const bool use_guides = qrd->guide_edges != nullptr && qrd->totguide_edges > 0;
+  if (field.flag_preserve_boundary || use_guides) {
     Hierarchy &mRes = field.hierarchy;
     mRes.clearConstraints();
-    for (uint32_t i = 0; i < 3 * mRes.mF.cols(); ++i) {
-      if (mRes.mE2E[i] == -1) {
-        uint32_t i0 = mRes.mF(i % 3, i / 3);
-        uint32_t i1 = mRes.mF((i + 1) % 3, i / 3);
-        Vector3d p0 = mRes.mV[0].col(i0), p1 = mRes.mV[0].col(i1);
-        Vector3d edge = p1 - p0;
-        if (edge.squaredNorm() > 0) {
-          edge.normalize();
-          mRes.mCO[0].col(i0) = p0;
-          mRes.mCO[0].col(i1) = p1;
-          mRes.mCQ[0].col(i0) = mRes.mCQ[0].col(i1) = edge;
-          mRes.mCQw[0][i0] = mRes.mCQw[0][i1] = mRes.mCOw[0][i0] = mRes.mCOw[0][i1] = 1.0;
+    if (field.flag_preserve_boundary) {
+      for (uint32_t i = 0; i < 3 * mRes.mF.cols(); ++i) {
+        if (mRes.mE2E[i] == -1) {
+          uint32_t i0 = mRes.mF(i % 3, i / 3);
+          uint32_t i1 = mRes.mF((i + 1) % 3, i / 3);
+          Vector3d p0 = mRes.mV[0].col(i0), p1 = mRes.mV[0].col(i1);
+          Vector3d edge = p1 - p0;
+          if (edge.squaredNorm() > 0) {
+            edge.normalize();
+            mRes.mCO[0].col(i0) = p0;
+            mRes.mCO[0].col(i1) = p1;
+            mRes.mCQ[0].col(i0) = mRes.mCQ[0].col(i1) = edge;
+            mRes.mCQw[0][i0] = mRes.mCQw[0][i1] = mRes.mCOw[0][i0] = mRes.mCOw[0][i1] = 1.0;
+          }
         }
       }
+    }
+    if (use_guides) {
+      constrain_to_guides(field, *qrd, vertexMap);
     }
     mRes.propagateConstraints();
   }
