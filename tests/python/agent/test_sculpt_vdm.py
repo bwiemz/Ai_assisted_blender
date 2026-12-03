@@ -209,17 +209,23 @@ class SculptVDMTest(unittest.TestCase):
             co = positions(o)
             return co[ends.reshape(-1, 2)], ends.reshape(-1, 2)
 
+        def reach(edges: np.ndarray) -> np.ndarray:
+            """How near each edge comes to the centre."""
+            ab = edges[:, 1] - edges[:, 0]
+            t = np.clip(np.einsum("ij,ij->i", centre - edges[:, 0], ab) / np.einsum("ij,ij->i", ab, ab), 0.0, 1.0)
+            return np.linalg.norm(edges[:, 0] + t[:, None] * ab - centre, axis=1)
+
         before, _ = edges_of(obj)
-        far = np.all(np.linalg.norm(before - centre, axis=2) > radius, axis=1)
+        far = reach(before) > radius
         added = sculpt.densify(obj, centre.tolist(), radius, length)
         self.assertEqual(added, len(mesh.vertices) - len(rest))
         self.assertGreater(added, 50)
         after, _ = edges_of(obj)
         np.testing.assert_allclose(positions(obj)[:len(rest)], rest)  # old vertices stay put
         pairs = {tuple(np.round(np.sort(e, axis=0), 6).ravel()) for e in after}
-        for edge in before[far]:  # edges with no end in the sphere stay whole
+        for edge in before[far]:  # edges clear of the sphere stay whole
             self.assertIn(tuple(np.round(np.sort(edge, axis=0), 6).ravel()), pairs)
-        near = np.any(np.linalg.norm(after - centre, axis=2) < radius, axis=1)
+        near = reach(after) < radius
         lengths = np.linalg.norm(after[:, 0] - after[:, 1], axis=1)
         self.assertLessEqual(float(lengths[near].max()), length + 1e-6)
         uv = np.zeros(len(mesh.loops) * 2)
@@ -245,6 +251,34 @@ class SculptVDMTest(unittest.TestCase):
         self.assertIn("'Sparse'", sparse["warning"])
         with self.assertRaisesRegex(ValueError, "vertices"):
             _ = sculpt.densify(grid("Huge", n=3), (0.0, 0.0, 0.0), 10.0, 1e-4)  # far too many
+
+    def test_stamp_inside_one_large_face(self) -> None:
+        """A stamp in the middle of one big face, every edge and corner far out of its reach, as on
+        a low-poly prop: densify must still give the square vertices to move."""
+        obj = grid("Wall", n=2, half=2.0)  # one 4 m quad: its edges 2 m from the centre, reach 0.71 m
+        rest = positions(obj)
+        result = sculpt.vdm_stamp(obj, vdm_array(), (0.0, 0.0, 0.0), RADIUS)
+        self.assertNotIn("warning", result)
+        self.assertGreater(result["verts_moved"], 1000)
+        co = positions(obj)
+        np.testing.assert_allclose(co[:len(rest)], rest)  # the corners stay put
+        self.assertAlmostEqual(float(co[:, 2].max()), 0.4 * RADIUS, delta=0.02 * RADIUS)  # the dome's top
+        far = np.linalg.norm(co[:, :2], axis=1) > RADIUS * math.sqrt(2.0) + 0.5
+        self.assertLess(int(far.sum()), 64)  # only the reach is densified
+
+    def test_stamp_across_an_edge(self) -> None:
+        """A stamp centred on the edge between two big faces, its ends far away: both sides move."""
+        verts = [(-2.0, -2.0, 0.0), (0.0, -2.0, 0.0), (2.0, -2.0, 0.0), (-2.0, 2.0, 0.0), (0.0, 2.0, 0.0), (2.0, 2.0, 0.0)]
+        mesh = bpy.data.meshes.new("Seam")
+        mesh.from_pydata(verts, [], [(0, 1, 4, 3), (1, 2, 5, 4)])
+        mesh.update()
+        obj = bpy.data.objects.new("Seam", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        result = sculpt.vdm_stamp(obj, vdm_array(), (0.0, 0.0, 0.0), RADIUS)
+        self.assertNotIn("warning", result)
+        co = positions(obj)
+        for side in (co[co[:, 0] < -0.05], co[co[:, 0] > 0.05]):
+            self.assertGreater(float(side[:, 2].max()), 0.3 * RADIUS)
 
     def test_stamp_into_layer(self) -> None:
         obj = grid("Layered", n=81)

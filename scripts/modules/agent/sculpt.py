@@ -24,7 +24,7 @@ import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Vector, geometry
 
 from ._surface import (
     Array,
@@ -245,14 +245,36 @@ _DENSIFY_MAX_ROUNDS = 64
 
 def densify(obj: bpy.types.Object, location: Sequence[float], radius: float, edge_length: float) -> int:
     """
-    Split the edges longer than ``edge_length`` that have an end within ``radius`` of
-    ``location``, again and again, until none is longer. Everything is in world units. Edges
-    elsewhere stay whole. Attributes, UVs and shape keys are carried, as bmesh interpolates them.
+    Split the edges longer than ``edge_length`` that pass within ``radius`` of ``location``,
+    again and again, until none is longer. A face that ``location`` lies over, within ``radius``
+    of its plane but farther than that from all its edges (the middle of a big face), is split
+    down to it first. Everything is in world units. Edges elsewhere stay whole. Attributes, UVs
+    and shape keys are carried, as bmesh interpolates them.
 
     :return: How many vertices were added (at the end of the vertex list; the others keep their
         indices and places).
     """
     return _densify(obj, location, radius, edge_length)
+
+
+def _segment_distances(a: Array, b: Array, point: Array) -> Array:
+    """The distance from ``point`` to each segment ``a[i]``..``b[i]``."""
+    ab = b - a
+    t = np.einsum("ij,ij->i", point - a, ab) / np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-300)
+    return np.asarray(np.linalg.norm(a + np.clip(t, 0.0, 1.0)[:, None] * ab - point, axis=1), dtype=np.float64)
+
+
+def _over(corners: Sequence[Vector], point: Vector, radius: float) -> bool:
+    """Whether ``point`` lies over the polygon ``corners`` (a fan of triangles from the first),
+    within ``radius`` of its plane."""
+    if len(corners) < 3:
+        return False
+    points = np.array([c.to_tuple() for c in corners], dtype=np.float64)
+    normal = Vector(np.cross(points, np.roll(points, -1, axis=0)).sum(axis=0).tolist())  # Newell's method
+    if normal.length_squared == 0.0 or abs((point - corners[0]).dot(normal.normalized())) >= radius:
+        return False
+    return any(geometry.intersect_point_tri(point, corners[0], corners[i], corners[i + 1]) is not None
+               for i in range(1, len(corners) - 1))
 
 
 def _densify(obj: bpy.types.Object, location: Sequence[float], radius: float, edge_length: float) -> int:
@@ -264,61 +286,116 @@ def _densify(obj: bpy.types.Object, location: Sequence[float], radius: float, ed
     matrix = world_matrix(obj)
     linear, offset = matrix[:3, :3], matrix[:3, 3]
     world = read_co(mesh.vertices, len(mesh.vertices)) @ linear.T + offset
-    inside = np.linalg.norm(world - centre, axis=1) < radius
-    area, _ = face_areas(mesh, world)
-    corner_verts = np.zeros(len(mesh.loops), dtype=np.int64)
-    mesh.loops.foreach_get("vertex_index", corner_verts)
-    sizes = np.zeros(len(mesh.polygons), dtype=np.int64)
-    mesh.polygons.foreach_get("loop_total", sizes)
-    touched = np.zeros(len(sizes), dtype=bool)
-    np.logical_or.at(touched, np.repeat(np.arange(len(sizes)), sizes), inside[corner_verts])
-    estimate = float(np.linalg.norm(area[touched], axis=1).sum()) / edge_length ** 2
-    if estimate > _DENSIFY_MAX_VERTS:
-        raise ValueError(f"densifying {obj.name!r} to {edge_length:g} m within {radius:g} m would add about "
-                         f"{estimate:.3g} vertices (limit {_DENSIFY_MAX_VERTS:,}): raise edge_length or shrink "
-                         "the radius")
     ends = np.zeros(len(mesh.edges) * 2, dtype=np.int64)
     mesh.edges.foreach_get("vertices", ends)
     ends = ends.reshape(-1, 2)
     long = np.linalg.norm(world[ends[:, 0]] - world[ends[:, 1]], axis=1) > edge_length
-    first = np.flatnonzero(long & (inside[ends[:, 0]] | inside[ends[:, 1]]))
-    if not len(first):
+    if not long.any():
         return 0
+    # Only long edges can split: the reach is measured for those alone (few on a dense mesh).
+    near = np.zeros(len(ends), dtype=bool)
+    candidates = np.flatnonzero(long)
+    near[candidates] = _segment_distances(world[ends[candidates, 0]], world[ends[candidates, 1]], centre) < radius
+    sizes = np.zeros(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("loop_total", sizes)
+    corner_verts = np.zeros(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", corner_verts)
+    corner_edges = np.zeros(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("edge_index", corner_edges)
+    corner_faces = np.repeat(np.arange(len(sizes)), sizes)
+    has_near = np.bincount(corner_faces, weights=near[corner_edges], minlength=len(sizes)) > 0
+    has_long = np.bincount(corner_faces, weights=long[corner_edges], minlength=len(sizes)) > 0
+    area, face_centre = face_areas(mesh, world)
+    # The faces the centre may lie over with every edge out of reach: their plane within reach
+    # of it, and its foot on the plane within their corners' bounding sphere. ``_over`` decides.
+    pocket = np.flatnonzero(has_long & ~has_near)
+    lengths = np.linalg.norm(area[pocket], axis=1)
+    pocket, lengths = pocket[lengths > 0.0], lengths[lengths > 0.0]
+    normals = area[pocket] / lengths[:, None]
+    heights = np.einsum("ij,ij->i", centre - face_centre[pocket], normals)
+    pocket, normals, heights = pocket[np.abs(heights) < radius], normals[np.abs(heights) < radius], heights[np.abs(heights) < radius]
+    if len(pocket):
+        chosen = np.zeros(len(sizes), dtype=bool)
+        chosen[pocket] = True
+        corners = np.flatnonzero(chosen[corner_faces])
+        spread = np.linalg.norm(world[corner_verts[corners]] - face_centre[corner_faces[corners]], axis=1)
+        bound = np.maximum.reduceat(spread, np.concatenate(([0], np.cumsum(sizes[pocket])[:-1])))
+        foot = centre - heights[:, None] * normals
+        pocket = pocket[np.linalg.norm(foot - face_centre[pocket], axis=1) <= bound]
+    if not near.any() and not len(pocket):
+        return 0
+    touched = has_near.copy()
+    touched[pocket] = True
+    # What the split adds, at most: each touched face, or the disc of the reach on it.
+    estimate = float(np.minimum(np.linalg.norm(area[touched], axis=1), math.pi * radius ** 2).sum()) / edge_length ** 2
+    if estimate > _DENSIFY_MAX_VERTS:
+        raise ValueError(f"densifying {obj.name!r} to {edge_length:g} m within {radius:g} m would add about "
+                         f"{estimate:.3g} vertices (limit {_DENSIFY_MAX_VERTS:,}): raise edge_length or shrink "
+                         "the radius")
 
     to_world = Matrix(matrix.tolist())
     to_world_3 = to_world.to_3x3()
     target = Vector(centre.tolist())
 
-    def splits(edge: bmesh.types.BMEdge) -> bool:
+    def is_long(edge: bmesh.types.BMEdge) -> bool:
         a, b = edge.verts
-        return ((to_world_3 @ (a.co - b.co)).length > edge_length
-                and min(((to_world @ a.co) - target).length, ((to_world @ b.co) - target).length) < radius)
+        return (to_world_3 @ (a.co - b.co)).length > edge_length
+
+    def splits(edge: bmesh.types.BMEdge) -> bool:
+        if not is_long(edge):
+            return False
+        a, b = (to_world @ v.co for v in edge.verts)
+        ab = b - a
+        t = min(1.0, max(0.0, (target - a).dot(ab) / ab.length_squared))
+        return (a + t * ab - target).length < radius
+
+    def under(face: bmesh.types.BMFace) -> list[bmesh.types.BMEdge]:
+        """The long edges of ``face`` when the centre lies over it: split them to reach it."""
+        if not _over([to_world @ v.co for v in face.verts], target, radius):
+            return []
+        return [e for e in face.edges if is_long(e)]
 
     bm = bmesh.new()
     try:
         bm.from_mesh(mesh)
         start = len(bm.verts)
         bm.edges.ensure_lookup_table()
-        candidates: list[bmesh.types.BMEdge] = [bm.edges[int(i)] for i in first]
+        bm.faces.ensure_lookup_table()
+        chosen_edges: set[bmesh.types.BMEdge] = {bm.edges[int(i)] for i in np.flatnonzero(near)}
+        descend = False
+        for index in pocket:
+            found = under(bm.faces[int(index)])
+            chosen_edges.update(found)
+            descend = descend or bool(found)
+        edges_now: list[bmesh.types.BMEdge] = list(chosen_edges)
         for _ in range(_DENSIFY_MAX_ROUNDS):
-            if not candidates:
+            if not edges_now:
                 break
-            result = bmesh.ops.subdivide_edges(bm, edges=candidates, cuts=1, use_grid_fill=True,
+            result = bmesh.ops.subdivide_edges(bm, edges=edges_now, cuts=1, use_grid_fill=True,
                                                use_single_edge=True)
             if len(bm.verts) - start > _DENSIFY_MAX_VERTS:
                 raise ValueError(f"densifying {obj.name!r} passed {_DENSIFY_MAX_VERTS:,} new vertices: raise "
                                  "edge_length or shrink the radius")
             # "geom" leaves out the edges a split vertex gets inside its faces: take every edge
-            # touching what the split made.
+            # touching what the split made, and (to go on down to the centre) every face.
             made: set[bmesh.types.BMEdge] = set()
+            faces: set[bmesh.types.BMFace] = set()
             for element in result["geom"]:
                 if isinstance(element, bmesh.types.BMEdge):
                     made.add(element)
+                    faces.update(element.link_faces)
                 elif isinstance(element, bmesh.types.BMVert):
                     made.update(element.link_edges)
+                    faces.update(element.link_faces)
                 elif isinstance(element, bmesh.types.BMFace):
                     made.update(element.edges)
-            candidates = [e for e in made if e.is_valid and splits(e)]
+                    faces.add(element)
+            chosen_edges = {e for e in made if e.is_valid and splits(e)}
+            if descend:
+                for face in faces:
+                    if face.is_valid:
+                        chosen_edges.update(under(face))
+            edges_now = list(chosen_edges)
         added = len(bm.verts) - start
         bm.to_mesh(mesh)
     finally:
