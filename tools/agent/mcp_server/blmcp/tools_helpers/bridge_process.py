@@ -16,6 +16,7 @@ __all__ = (
     "autostart_enabled",
     "ensure_bridge",
     "no_bridge_message",
+    "probe",
     "running",
     "status",
     "stop_own_bridge",
@@ -31,12 +32,13 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .child_process import spawn
 from .environment import blender_path, get_connection_params, token_path
 
 _POLL_SECONDS = 0.2
+_PROBE_SECONDS = 0.5
 _STOP_WAIT_SECONDS = 10.0
 _OUTPUT_LINES = 20
 
@@ -70,15 +72,26 @@ def no_bridge_message(port: int) -> str:
     ).format(port=port)
 
 
+def probe(host: str, port: int) -> Literal["none", "answering", "busy"]:
+    """
+    Whether a bridge is on ``port``: ``answering`` (its token file exists and the port accepts a
+    connection), ``busy`` (the connection timed out: a bridge whose main thread runs long code
+    stops accepting, and its queue fills up), or ``none``.
+    """
+    if not token_path(port).exists():
+        return "none"
+    try:
+        with socket.create_connection((host, port), timeout=_PROBE_SECONDS):
+            return "answering"
+    except TimeoutError:
+        return "busy"
+    except OSError:  # Refused: the token file outlived its bridge.
+        return "none"
+
+
 def running(host: str, port: int) -> bool:
     """A bridge answers on ``port``: its token file exists and the port accepts a connection."""
-    if not token_path(port).exists():
-        return False
-    try:
-        with socket.create_connection((host, port), timeout=0.5):
-            return True
-    except OSError:
-        return False
+    return probe(host, port) == "answering"
 
 
 def _collect_output(child: _Child) -> None:
@@ -120,18 +133,22 @@ def ensure_bridge(host: str, port: int, *, blend_file: str | None = None,
     """
     Make sure a bridge answers on ``port``, starting a headless one when none does.
 
-    :return: ``{"started", "pid", "headless", "blend_file"}``. ``pid`` and ``headless`` are
-        None for a bridge this server did not start.
+    :return: ``{"started", "pid", "headless", "blend_file"}``, and ``"busy": True`` for a
+        bridge that is there but not accepting connections now (it is never replaced: that
+        would lose its unsaved work). ``pid`` and ``headless`` are None for a bridge this server
+        did not start.
     :raises ConnectionError: When the new bridge exits or does not answer within ``timeout``.
     """
     global _child, _notice, _atexit_registered
     with _lock:
         own = _own_child()
-        if running(host, port):
+        state = probe(host, port)
+        if state != "none":
             mine = own is not None and own.port == port
-            return {"started": False, "pid": own.proc.pid if mine and own else None,
-                    "headless": True if mine else None, "blend_file": own.blend_file if mine and own else None}
-        if own is not None:  # Ours, but on another port or not answering: replace it.
+            found = {"started": False, "pid": own.proc.pid if mine and own else None,
+                     "headless": True if mine else None, "blend_file": own.blend_file if mine and own else None}
+            return {**found, "busy": True} if state == "busy" else found
+        if own is not None:  # Ours, but on another port or refusing connections: replace it.
             _stop(own)
             _child = None
         if blend_file is not None and not Path(blend_file).is_file():

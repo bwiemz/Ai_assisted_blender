@@ -10,6 +10,7 @@ MCP client. Run with the server's venv after tools/agent/install.sh::
     ~/BlenderAgent/install/mcp_server/.venv/bin/python tools/agent/mcp_smoke.py
 
 Never touches port 9876 (stock Blender MCP) or 9877 (an interactive blender-agent).
+``--units`` runs only the in-process checks of the server's helpers (no Blender needed).
 """
 
 import asyncio
@@ -25,7 +26,10 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, cast
+from unittest import mock
 
+from blmcp.tools_helpers import bridge_process, jobs
+from blmcp.tools_helpers.blender_cli import RESULT_PREFIX
 from blmcp.tools_helpers.connection import token_path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -221,7 +225,7 @@ async def run_autostart_kill9(port: int, checks: Checks) -> None:
             child = status.get("pid")
             os.kill(int(status["server_pid"]), signal.SIGKILL)
             await asyncio.sleep(0.5)
-    except Exception as ex:  # The session breaks when its server dies; that is the point.
+    except Exception as ex:  # noqa: BLE001 (the session breaks when its server dies; that is the point)
         print(f"     (session ended: {type(ex).__name__})")
     checks.check(isinstance(child, int) and gone(child, 15.0),
                  "child_exits_with_server: the bridge ends after kill -9 of the server")
@@ -352,6 +356,123 @@ async def run_jobs_queue(port: int, checks: Checks) -> None:
     checks.check(bridge_pids(port) == [], "jobs start no bridge")
 
 
+def fake_blender(folder: Path, script: str) -> str:
+    """An executable standing in for Blender: it runs ``script`` (sh) whatever it is passed."""
+    path = folder / "fake-blender"
+    _ = path.write_text("#!/bin/sh\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def settle(job_id: str, timeout: float = 20.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = jobs.status(job_id)
+        if state["state"] not in {"QUEUED", "RUNNING"}:
+            return state
+        time.sleep(0.02)
+    return jobs.status(job_id)
+
+
+def unit_busy_bridge_is_kept(checks: Checks) -> None:
+    """A bridge that is busy (its accept queue full) is neither replaced nor taken for no bridge."""
+    port = free_port()
+    with tempfile.TemporaryDirectory() as runtime, \
+            mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime, "BLENDER_MCP_PORT": str(port),
+                                         "BLENDER_PATH": "/nonexistent/blender-agent",
+                                         "BLENDER_AGENT_JOBS_DIR": runtime}), \
+            socket.socket() as listener:
+        listener.bind(("localhost", port))
+        listener.listen(0)  # Never accepted, as while the bridge's main thread runs long code.
+        queued: list[socket.socket] = []
+        for _ in range(64):
+            client = socket.socket()
+            client.settimeout(0.3)
+            try:
+                client.connect(("localhost", port))
+            except TimeoutError:
+                client.close()
+                break
+            queued.append(client)
+        _ = token_path(port).write_text("x", encoding="ascii")
+        sleeper = subprocess.Popen(["sleep", "60"])
+        bridge_process._child = bridge_process._Child(proc=sleeper, port=port, blend_file=None)  # pyright: ignore[reportPrivateUsage]
+        try:
+            try:
+                outcome: object = bridge_process.ensure_bridge("localhost", port, timeout=2.0)
+            except Exception as ex:  # noqa: BLE001 (the check reports whatever happened)
+                outcome = ex
+            checks.check(sleeper.poll() is None, f"a busy headless bridge is not stopped and replaced (got {outcome!r})")
+            checks.check(isinstance(outcome, dict) and outcome.get("busy") is True,
+                         f"ensure_bridge says the bridge is busy (got {outcome!r})")
+            try:
+                started: object = jobs.start("result = {}", from_live=True)
+            except Exception as ex:  # noqa: BLE001
+                started = ex
+            checks.check("busy" in str(started),
+                         f"a job cannot copy the live file of a busy bridge, and says so (got {started!r})")
+        finally:
+            bridge_process._child = None  # pyright: ignore[reportPrivateUsage]
+            sleeper.kill()
+            _ = sleeper.wait()
+            for client in queued:
+                client.close()
+
+
+def unit_job_result_survives_exit_code(checks: Checks) -> None:
+    """A job that printed its result is DONE even when Blender then exits non-zero."""
+    with tempfile.TemporaryDirectory() as folder:
+        blender = fake_blender(Path(folder), f"echo '{RESULT_PREFIX}{{\"ok\": true}}'\nexit 3\n")
+        with mock.patch.dict(os.environ, {"BLENDER_PATH": blender, "BLENDER_AGENT_JOBS_DIR": folder}):
+            job = jobs.start("result = {'ok': True}", from_live=False)
+            state = settle(job["job_id"])
+            result = jobs.result(job["job_id"])
+        checks.check(state["state"] == "DONE" and result["result"] == {"ok": True},
+                     f"a job with a result is DONE despite exit code 3 (got {result})")
+
+
+def unit_prune_keeps_other_servers_jobs(checks: Checks) -> None:
+    """Pruning keeps 20 of this server's jobs and never touches a live server's folders."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        other = subprocess.Popen(["sleep", "60"])
+        dead = subprocess.Popen(["true"])
+        _ = dead.wait()
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        day_ago = time.time() - 2 * 86400
+        for name, owner, when in (("job_0000000a", other.pid, time.time() - 3600),
+                                  ("job_0000000b", dead.pid, day_ago),
+                                  ("job_0000000c", dead.pid, time.time() - 60)):
+            path = root / name
+            path.mkdir()
+            for entry in ("owner", "result.json"):
+                _ = (path / entry).write_text(f"{owner} {boot}" if entry == "owner" else "{}", encoding="utf-8")
+                os.utime(path / entry, (when, when))
+            os.utime(path, (when, when))
+        blender = fake_blender(root, f"echo '{RESULT_PREFIX}{{}}'\n")
+        try:
+            with mock.patch.dict(os.environ, {"BLENDER_PATH": blender, "BLENDER_AGENT_JOBS_DIR": folder}):
+                started = [jobs.start("result = {}", from_live=False)["job_id"] for _ in range(21)]
+                for job_id in started:
+                    _ = settle(job_id)
+            remaining = {p.name for p in root.iterdir() if p.name.startswith("job_")}
+        finally:
+            other.kill()
+            _ = other.wait()
+        ours = remaining & set(started)
+        checks.check(len(ours) == 20 and started[0] not in ours,
+                     f"this server keeps its last 20 finished jobs ({len(ours)} kept)")
+        checks.check("job_0000000a" in remaining, "a live server's finished job folder is kept")
+        checks.check("job_0000000c" in remaining, "an ended server's folder is kept for a day")
+        checks.check("job_0000000b" not in remaining, "an ended server's folder is removed after a day")
+
+
+def run_units(checks: Checks) -> None:
+    for unit in (unit_busy_bridge_is_kept, unit_job_result_survives_exit_code, unit_prune_keeps_other_servers_jobs):
+        print(unit.__name__)
+        unit(checks)
+
+
 def save_empty_blend(path: str) -> None:
     _ = subprocess.run([str(BLENDER), "--background", "--factory-startup", "--python-expr",
                         f"import bpy\nbpy.ops.wm.save_as_mainfile(filepath={path!r})"],
@@ -408,6 +529,11 @@ def stop_bridge(bridge: subprocess.Popen[bytes]) -> None:
 
 
 def main() -> int:
+    checks = Checks()
+    run_units(checks)
+    if sys.argv[1:] == ["--units"]:
+        print(f"{len(checks.failures)} failed" if checks.failures else "all passed")
+        return 1 if checks.failures else 0
     for path in (BLENDER, SERVER):
         if not path.exists():
             print(f"missing {path}; run tools/agent/install.sh", file=sys.stderr)
@@ -415,7 +541,6 @@ def main() -> int:
     port = free_port()
     print(f"bridge on port {port}")
     bridge = start_bridge(port)
-    checks = Checks()
     try:
         asyncio.run(run(port, checks))
         check_token(port, checks)

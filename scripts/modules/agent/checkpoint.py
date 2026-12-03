@@ -37,7 +37,6 @@ import builtins
 import itertools
 from collections.abc import Generator
 from contextlib import contextmanager
-
 from typing import Any
 
 import _agent
@@ -61,13 +60,16 @@ __all__ = (
 _counter = itertools.count(1)
 # The summary of the file at each checkpoint that has one, for `diff`.
 _summaries: dict[str, _file_summary.Summary] = {}
+# Why a checkpoint taken with a summary has none: the error summarizing the file.
+_summary_errors: dict[str, str] = {}
 
 
 def _sync_summaries() -> None:
     """Forget the summaries of checkpoints that are gone (dropped, evicted, or a file loaded)."""
     names = {name for name, _size in _agent.checkpoint_list()}
-    for name in [n for n in _summaries if n not in names]:
-        del _summaries[name]
+    for table in (_summaries, _summary_errors):
+        for name in [n for n in table if n not in names]:
+            del table[name]
 
 
 class RolledBack(RuntimeError):
@@ -95,9 +97,13 @@ def push(name: str | None = None, *, summary: bool = True) -> str:
     name = name or f"checkpoint_{next(_counter)}"
     _agent.checkpoint_push(name, bpy.context)
     _ = _summaries.pop(name, None)
+    _ = _summary_errors.pop(name, None)
     _sync_summaries()
     if summary:
-        _summaries[name] = _file_summary.summarize()
+        try:
+            _summaries[name] = _file_summary.summarize()
+        except Exception as ex:  # noqa: BLE001 (the summary only serves diff: keep the checkpoint)
+            _summary_errors[name] = f"{type(ex).__name__}: {ex}"
     return name
 
 
@@ -122,6 +128,7 @@ def restore(name: str) -> None:
 def drop(name: str) -> None:
     """Free checkpoint ``name``. :raises KeyError: When there is no such checkpoint."""
     _ = _summaries.pop(name, None)
+    _ = _summary_errors.pop(name, None)
     _agent.checkpoint_drop(name)
 
 
@@ -150,6 +157,9 @@ def diff(name: str, *, limit: int = 200) -> dict[str, Any]:
     _sync_summaries()
     before = _summaries.get(name)
     if before is None:
+        if name in _summary_errors:
+            raise KeyError(f"checkpoint {name!r} has no summary to compare with: summarizing the file "
+                           f"failed ({_summary_errors[name]})")
         if name in {n for n, _size in _agent.checkpoint_list()}:
             raise KeyError(f"checkpoint {name!r} has no summary to compare with "
                            "(taken by a transaction, or with summary=False)")
@@ -170,6 +180,7 @@ def list() -> builtins.list[tuple[str, int]]:  # shadows the builtin on purpose:
 def clear() -> None:
     """Free every checkpoint, internal ones included."""
     _summaries.clear()
+    _summary_errors.clear()
     _agent.checkpoint_clear()
 
 

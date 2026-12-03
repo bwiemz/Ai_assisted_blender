@@ -100,6 +100,14 @@ def _max_jobs() -> int:
         return 2
 
 
+def _boot_id() -> str:
+    """This boot of the machine (Linux), so a process id from before a restart counts as ended."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except OSError:
+        return ""
+
+
 def _new_folder() -> tuple[str, Path]:
     root = _root()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -110,14 +118,20 @@ def _new_folder() -> tuple[str, Path]:
             folder.mkdir(mode=0o700)
         except FileExistsError:
             continue
+        # Which server owns the folder: other servers sharing the root leave it alone while it runs.
+        _ = (folder / "owner").write_text(f"{os.getpid()} {_boot_id()}", encoding="ascii")
         return job_id, folder
 
 
 def _snapshot_live(folder: Path) -> str | None:
-    """Save the live file into ``folder`` when a bridge answers; None when none does."""
+    """Save the live file into ``folder`` when a bridge answers; None when there is none."""
     host, port = get_connection_params()
-    if not bridge_process.running(host, port):
+    state = bridge_process.probe(host, port)
+    if state == "none":
         return None
+    if state == "busy":
+        raise RuntimeError(f"the live bridge on port {port} is busy (running other code), so its file cannot "
+                           + "be copied for the job now: wait for it, or pass from_live=False or a blend_file")
     path = folder / "input.blend"
     save = f"import bpy\nbpy.ops.wm.save_as_mainfile(filepath={str(path)!r}, copy=True, relative_remap=True)\n"
     response = send_code(
@@ -254,8 +268,10 @@ def _finish(job: _Job) -> None:
     returncode = job.proc.returncode if job.proc is not None else None
     if job.ended_by is not None:
         job.state = job.ended_by
-    elif job.error is None and returncode == 0 and isinstance(job.result, dict):
-        job.state = "DONE"
+    elif job.error is None and isinstance(job.result, dict):
+        job.state = "DONE"  # Its result is in, whatever happened as Blender quit.
+        if returncode != 0:
+            job.tail.append(f"(Blender exited with {returncode} after giving the result)")
     else:
         job.state = "FAILED"
         if job.error is None:
@@ -291,32 +307,51 @@ def _kill_if_running(proc: subprocess.Popen[bytes]) -> None:
         proc.kill()
 
 
-def _finished_at(folder: Path) -> float | None:
-    """When the job of ``folder`` finished; None while it may still run (another server's)."""
+def _owner_running(folder: Path) -> bool:
+    """The server that made ``folder`` still runs."""
     try:
-        return (folder / "result.json").stat().st_mtime
-    except OSError:
-        pass
+        pid_text, _, boot = (folder / "owner").read_text(encoding="ascii").partition(" ")
+        pid = int(pid_text)
+    except (OSError, ValueError):
+        # No owner: its server died making it (one being made now is far younger than a day).
+        return False
+    if boot.strip() != _boot_id():
+        return False
     try:
-        changed = folder.stat().st_mtime
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _last_change(folder: Path) -> float:
+    try:
+        return max([folder.stat().st_mtime, *(entry.stat().st_mtime for entry in folder.iterdir())])
     except OSError:
-        return None
-    # No result after a day: its server died before the job ended.
-    return changed if time.time() - changed > _ABANDONED_SECONDS else None
+        return time.time()
 
 
 def _prune() -> None:
-    """Keep the folders of the last 20 finished jobs. Call with the lock held."""
-    active = {job_id for job_id, job in _jobs.items() if job.state in _ACTIVE}
+    """
+    Keep the folders of this server's last 20 finished jobs, and remove those of servers that
+    ended (left a day after their last change). Another running server's folders are its own
+    to prune. Call with the lock held.
+    """
+    finished = sorted((job for job in _jobs.values() if job.state not in _ACTIVE),
+                      key=lambda job: job.finished or 0.0, reverse=True)
+    for job in finished[_KEPT_FINISHED:]:
+        shutil.rmtree(job.folder, ignore_errors=True)
+        del _jobs[job.job_id]
     try:
-        candidates = [p for p in _root().iterdir() if _JOB_NAME.match(p.name) and p.name not in active]
+        others = [p for p in _root().iterdir() if _JOB_NAME.match(p.name) and p.name not in _jobs]
     except OSError:
         return
-    finished = [(when, p) for p in candidates if (when := _finished_at(p)) is not None]
-    finished.sort(reverse=True)
-    for _when, folder in finished[_KEPT_FINISHED:]:
-        shutil.rmtree(folder, ignore_errors=True)
-        _ = _jobs.pop(folder.name, None)
+    now = time.time()
+    for folder in others:
+        if not _owner_running(folder) and now - _last_change(folder) > _ABANDONED_SECONDS:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def _stop_all() -> None:

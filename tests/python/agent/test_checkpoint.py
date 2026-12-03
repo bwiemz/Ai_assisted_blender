@@ -7,11 +7,13 @@
 """In-memory checkpoints: restore, transactions, limits, references, edit mode."""
 
 import unittest
-from typing import override
+from typing import Any, override
+from unittest import mock
 
 import agent
 import bmesh
 import bpy
+from agent import _file_summary
 
 
 def add_cube() -> bpy.types.Object:
@@ -299,6 +301,64 @@ class CheckpointDiffTest(unittest.TestCase):
         agent.checkpoint.clear()
         with self.assertRaises(KeyError):
             _ = agent.checkpoint.diff("c2")
+
+    def test_diff_sees_geometry_nodes_inputs(self) -> None:
+        # Blender 5.3 keeps a Geometry Nodes modifier's inputs in a struct generated per group.
+        # The type stubs give new_socket's socket_type and the modifier's generated inputs no types.
+        group: Any = bpy.data.node_groups.new("Offset", 'GeometryNodeTree')
+        _ = group.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+        _ = group.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+        amount = group.interface.new_socket("Amount", in_out='INPUT', socket_type='NodeSocketFloat')
+        cube = add_cube()
+        modifier = cube.modifiers.new("GN", 'NODES')
+        assert isinstance(modifier, bpy.types.NodesModifier)
+        modifier.node_group = group
+        properties: Any = modifier.properties
+        inputs: Any = properties.inputs  # Generated: one member per input socket.
+        getattr(inputs, amount.identifier).value = 1.0
+        agent.checkpoint.push("before")
+        getattr(inputs, amount.identifier).value = 2.0
+        self.assertEqual(agent.checkpoint.diff("before")["changed"], {"OBJECT:Cube": ["modifiers"]})
+
+    def test_diff_sees_pose_bone_custom_properties(self) -> None:
+        armature = bpy.data.armatures.new("Rig")
+        rig = bpy.data.objects.new("Rig", armature)
+        bpy.context.scene.collection.objects.link(rig)
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode='EDIT')
+        bone = armature.edit_bones.new("Hand")
+        bone.tail = (0.0, 0.0, 1.0)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        assert rig.pose is not None
+        rig.pose.bones["Hand"]["ik_fk"] = 0.0
+        agent.checkpoint.push("before")
+        rig.pose.bones["Hand"]["ik_fk"] = 1.0
+        self.assertEqual(agent.checkpoint.diff("before")["changed"], {"OBJECT:Rig": ["pose"]})
+
+    def test_unreadable_data_block_is_skipped_not_fatal(self) -> None:
+        add_object("A")
+        add_object("B")
+        original = _file_summary._HANDLERS['OBJECT']  # pyright: ignore[reportPrivateUsage]
+
+        def fails_on_a(id_: bpy.types.ID, aspects: dict[str, bytes]) -> None:
+            if id_.name == "A":
+                raise ValueError("unreadable")
+            original(id_, aspects)
+
+        with mock.patch.dict(_file_summary._HANDLERS, {'OBJECT': fails_on_a}):  # pyright: ignore[reportPrivateUsage]
+            agent.checkpoint.push("before")
+            bpy.data.objects["A"].location.x += 1.0
+            bpy.data.objects["B"].location.x += 1.0
+            self.assertEqual(agent.checkpoint.diff("before")["changed"], {"OBJECT:B": ["transform"]})
+
+    def test_push_keeps_the_checkpoint_when_summarizing_fails(self) -> None:
+        add_object("A")
+        with mock.patch.object(_file_summary, "summarize", side_effect=MemoryError("no room")):
+            self.assertEqual(agent.checkpoint.push("before"), "before")
+        self.assertIn("before", [name for name, _size in agent.checkpoint.list()])
+        with self.assertRaises(KeyError) as caught:
+            _ = agent.checkpoint.diff("before")
+        self.assertIn("no room", str(caught.exception))
 
     def test_summary_keeps_arrays_shared(self) -> None:
         """Summarizing must not give the mesh its own copy of arrays the checkpoint shares."""

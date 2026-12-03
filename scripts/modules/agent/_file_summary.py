@@ -176,8 +176,29 @@ def _name(struct: Any) -> str | None:
     return None if struct is None else str(struct.name)
 
 
+def _id_properties(struct: Any) -> tuple[tuple[str, Any], ...]:
+    """The custom properties of a data-block or a pose bone, sorted by name."""
+    return tuple(sorted((str(key), _plain(value)) for key, value in struct.items()))
+
+
 def _custom_properties(id_: bpy.types.ID) -> bytes:
-    return _digest(sorted((key, _plain(value)) for key, value in id_.items()))
+    return _digest(_id_properties(id_))
+
+
+def _modifier(modifier: bpy.types.Modifier) -> tuple[Any, ...]:
+    """A modifier's settings, and for Geometry Nodes its inputs and outputs."""
+    values: tuple[Any, ...] = (modifier.name, modifier.type, _rna_values(modifier))
+    # Blender 5.x keeps each socket's value in a struct generated per node group, under
+    # `properties.inputs.<socket identifier>` (and output attribute names under `outputs`).
+    properties: Any = getattr(modifier, "properties", None)
+    for side in ("inputs", "outputs"):
+        sockets: Any = getattr(properties, side, None) if properties is not None else None
+        if sockets is None:
+            continue
+        values += tuple((side, prop.identifier, _rna_values(getattr(sockets, prop.identifier)))
+                        for prop in sockets.bl_rna.properties
+                        if prop.type == 'POINTER' and prop.identifier != "rna_type")
+    return values
 
 
 def _node_tree(tree: bpy.types.NodeTree | None) -> bytes:
@@ -216,7 +237,7 @@ def _object(obj: bpy.types.Object, aspects: dict[str, bytes]) -> None:
     aspects["parent"] = _digest(obj.parent.name_full if obj.parent else None, obj.parent_type,
                                 obj.parent_bone, _plain(obj.matrix_parent_inverse))
     aspects["data"] = _digest(obj.data.name_full if obj.data else None)
-    aspects["modifiers"] = _digest(tuple((m.name, m.type, _rna_values(m)) for m in obj.modifiers))
+    aspects["modifiers"] = _digest(tuple(_modifier(m) for m in obj.modifiers))
     # Slots linked to the data are reported with the data.
     aspects["materials"] = _digest(tuple(
         (i, slot.material.name_full if slot.material else None)
@@ -235,7 +256,8 @@ def _object(obj: bpy.types.Object, aspects: dict[str, bytes]) -> None:
             _array(bones, "location", 3), _array(bones, "rotation_quaternion", 4),
             _array(bones, "rotation_euler", 3), _array(bones, "rotation_axis_angle", 4),
             _array(bones, "scale", 3),
-            tuple((b.name, c.name, c.type, _rna_values(c)) for b in bones for c in b.constraints))
+            tuple((b.name, c.name, c.type, _rna_values(c)) for b in bones for c in b.constraints),
+            tuple((b.name, _id_properties(b)) for b in bones))  # Rig controls: IK/FK switches...
 
 
 def _animation(id_: Any) -> bytes:
@@ -440,16 +462,25 @@ def _flush_edit_mode() -> None:
             _ = obj.update_from_editmode()
 
 
+#: The aspects of a data-block the summary could not read: ``compare`` reports it added or
+#: removed, never changed.
+_UNREADABLE = "__unreadable__"
+
+
 def summarize() -> Summary:
     """The summary of the file as it is now (edit-mode edits included)."""
     _flush_edit_mode()
     summary: Summary = {}
     for collection in _collections():
         for id_ in getattr(bpy.data, collection):
-            aspects: dict[str, bytes] = {"custom_properties": _custom_properties(id_)}
-            handler = _HANDLERS.get(id_.id_type)
-            if handler is not None:
-                handler(id_, aspects)
+            aspects: dict[str, bytes] = {}
+            try:
+                aspects["custom_properties"] = _custom_properties(id_)
+                handler = _HANDLERS.get(id_.id_type)
+                if handler is not None:
+                    handler(id_, aspects)
+            except Exception:  # noqa: BLE001 (one odd data-block must not cost the whole summary)
+                aspects = {_UNREADABLE: _UNKNOWN}
             summary.setdefault(id_.id_type, {})[id_.name_full] = aspects
     return summary
 
@@ -474,6 +505,8 @@ def compare(before: Summary, after: Summary, limit: int) -> dict[str, Any]:
                 entries += [(kind, id_type, name, []) for name in sorted(set(old) - set(new))]
             else:
                 for name in sorted(set(old) & set(new)):
+                    if _UNREADABLE in old[name] or _UNREADABLE in new[name]:
+                        continue
                     aspects = sorted(aspect for aspect in set(old[name]) | set(new[name])
                                      if _differs(old[name].get(aspect), new[name].get(aspect)))
                     if aspects:
