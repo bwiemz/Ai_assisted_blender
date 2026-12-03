@@ -96,6 +96,27 @@ class ModStackTest(unittest.TestCase):
         self.assertTrue(np.isfinite(uv).all())
         self.assertEqual(bottom_uvs(result), base_uvs)
 
+    def test_bevel_leaves_flat_edges_flat(self) -> None:
+        """A raised panel triangulated as an X (as FBX props often are): bevelling the edges of its
+        faces rounds the rim, and the flat diagonals stay flat. 5.3's Mesh Bevel node lifts the
+        vertex where flat bevelled edges meet (2 cm on a 6 mm bevel of a game prop's lid)."""
+        obj = cube()
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        _ = bmesh.ops.poke(bm, faces=[f for f in bm.faces if f.normal.z > 0.99])
+        bm.to_mesh(mesh)
+        bm.free()
+        self.assertEqual(modstack.tag(obj, "top", select=UP), 4)
+        raised = modstack.edit(obj, "EXTRUDE", select={"tag": "top"}, distance=0.2)
+        rounded = modstack.edit(obj, "BEVEL", select={"made_by": raised["name"], "part": "top"}, width=0.05,
+                                segments=2)
+        self.assertEqual(rounded["selected"], 4)
+        co = positions(evaluated(obj))
+        self.assertAlmostEqual(float(co[:, 2].max()), 1.2, places=5)  # the top stays where the extrude put it
+        self.assertGreater(rounded["faces_after"], raised["faces_after"])  # the rim is still bevelled
+
     def test_each_op(self) -> None:
         bpy.data.materials.new("Red")
         cases: list[tuple[str, dict[str, Any], tuple[int, int]]] = [

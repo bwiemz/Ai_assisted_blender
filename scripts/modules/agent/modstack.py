@@ -53,6 +53,8 @@ _SPEC_KEYS = {"tag": {"tag"}, "made_by": {"made_by", "part"}, "normal": {"normal
               "edge_angle": {"edge_angle"}, "material": {"material"}, "box": {"box"}, "all": {"all"},
               "and": {"and"}, "or": {"or"}, "not": {"not"}}
 _MAX_NAME = 40  # agent_made:<name>:<part> stays a short attribute name
+#: A BEVEL of edges leaves out the edges whose faces meet at less than this, in degrees.
+_FLAT_DEGREES = 0.5
 
 
 @dataclass(frozen=True)
@@ -443,6 +445,14 @@ def _graph(op: str, name: str, select: object, params: Mapping[str, Any], contex
         affect = "Edges" if params["affect"] == "EDGES" else "Vertices"
         bevel = graph.add("GeometryNodeMeshBevel", key="op", inputs={"Affect Kind": affect})
         graph.link(stored, f"{bevel}.Mesh")
+        if params["affect"] == "EDGES":
+            # Flat edges stay out: bevelling one adds faces and no shape, and 5.3's Mesh Bevel node
+            # lifts the vertex where several meet (2 cm on a 6 mm bevel of a triangulated lid).
+            angle = graph.add("GeometryNodeInputMeshEdgeAngle")
+            sharp = graph.add("FunctionNodeCompare", props={"data_type": 'FLOAT', "operation": 'GREATER_THAN'},
+                              inputs={"B": math.radians(_FLAT_DEGREES)})
+            graph.link(f"{angle}.Unsigned Angle", f"{sharp}.A")
+            selection = _boolean(graph, "AND", [selection, f"{sharp}.Result"])
         graph.link(selection, f"{bevel}.Selection")
         graph.link(values["width"], f"{bevel}.Offset")
         graph.link(values["segments"], f"{bevel}.Segments")
@@ -617,7 +627,7 @@ def edit(obj: bpy.types.Object, op: str, *, select: object, name: str | None = N
 
     :param op: One of ``OPS``. Params: EXTRUDE ``distance``, ``individual``; INSET ``amount`` (0..1
         toward each face's centre), ``depth``; BEVEL ``width``, ``segments``, ``shape``, ``affect``
-        (EDGES or VERTICES); DELETE ``domain``, ``mode`` (ALL, ONLY_FACE, EDGE_FACE); TRANSFORM
+        (EDGES or VERTICES; EDGES leaves flat edges alone, where faces meet at under 0.5°); DELETE ``domain``, ``mode`` (ALL, ONLY_FACE, EDGE_FACE); TRANSFORM
         ``translate``, ``rotate`` (Euler degrees), ``scale``, ``pivot`` (CENTER or ORIGIN);
         MATERIAL ``material``; SHADE ``smooth``; FLIP none; TAG ``tag``, ``domain``, ``type``
         (BOOLEAN or FLOAT).
