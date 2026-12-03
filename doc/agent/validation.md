@@ -1006,13 +1006,15 @@ The steps:
 
 ## What the run found and what changed
 
-The first runs found two defects. Both were fixed before the run recorded here, each with a
-test that failed first.
+The first runs found two defects, and the final review a third in the same BEVEL. All were
+fixed before the runs recorded here, each with a test that failed first. The chest's figures are
+from a rerun after the third fix (`--dense-faces 0`); the rest are from the full run.
 
 | Finding | Fix | Before | After |
 |---|---|---|---|
 | A VDM stamp in the middle of one big face did nothing. The shrine's basin wall is one 1.07 × 0.42 m quad. `densify` split only edges with an end inside the stamp's reach, and no edge had one, so the stamp warned and moved nothing. | 820e0801: `densify` splits every long edge that passes within the reach. A face the centre lies over, with every edge out of reach, is split down to the centre. | 0 vertices moved | 6,765 moved; 35,475 added |
-| A BEVEL of a face selection's edges tented the chest's lid. The lid's top is four coplanar triangles, so their flat diagonals were bevelled too. 5.3's Mesh Bevel node lifts the vertex where flat bevelled edges meet (the Bevel modifier lifts it 1.2 mm). | 1cb5c2f9: a BEVEL of edges leaves out edges whose faces meet at under 0.5°. | the lid's top 2.07 cm above the extrude | flat, at the extrude's height |
+| A BEVEL of a face selection's edges tented the chest's lid. The lid's top is four coplanar triangles, so their flat diagonals were bevelled too, and where flat bevelled edges meet the vertex rises by about 0.2 × the width (as the Bevel modifier's does: 1.24 mm at 6 mm). | 1cb5c2f9: a BEVEL of edges leaves out edges whose faces meet at under 0.5°. | the lid's top 2.07 cm above the extrude | flat, at the extrude's height |
+| Every BEVEL of edges was 10 cm wide, whatever `width` asked: `width` went to the Mesh Bevel node's `Offset`, which it reads for vertex bevels only. Edge bevels read four per-side offsets, 0.1 by default. The 6 mm "Round" was 10 cm, which is why the tent above rose 2 cm. | c9a0d951: `width` goes to the four edge offsets. | the top face 10 cm in from each edge (clamped) | 6 mm |
 
 ![The chest after the stack and mid_poly: clay (top) and normals (bottom), from the front, right and front right](img/validation_gap3_chest.png)
 
@@ -1040,16 +1042,16 @@ test that failed first.
 304 faces, and Round to 312. After the update the top stands at 0.512 m instead of 0.492 m.
 The bevel's faces stay 8 and the mesh stays 312 faces. The update takes 0.004 s.
 
-**The chest's mid-poly.** The chamfer takes 342 edges and adds 1,380 faces (1,692 in all).
+**The chest's mid-poly.** The chamfer takes 338 edges and adds 1,332 faces (1,644 in all).
 
 | Flats (faces the chamfer keeps) | Before | After | After, triangulated as an engine sees it |
 |---|---:|---:|---:|
-| 95th percentile of the shading's turn | 18.4° | 5.7° | 8.9° |
-| Largest turn | 38.3° | 10.7° | 10.9° |
-| Flats turning more than 2° | 68 of 312 | 20 of 304 | 35 of 448 triangles |
-| Triangles rendered | 448 | 3,208 | 3,208 |
+| 95th percentile of the shading's turn | 18.4° | 4.8° | 9.1° |
+| Largest turn | 38.3° | 16.9° | 15.0° |
+| Flats turning more than 2° | 68 of 312 | 16 of 304 | 27 of 448 triangles |
+| Triangles rendered | 448 | 3,112 | 3,112 |
 
-Each of the 20 flats still over 2° borders a crease of 9–24°, which the 30° angle chamfer leaves
+Each of the 16 flats still over 2° borders a crease of 15–23°, which the 30° angle chamfer leaves
 alone (a known limit in the README). The chest exports for UE5 as `SM_Chest_Base.fbx`, and
 `verify` passes 8 checks. `check` reports 2 naming notes.
 
