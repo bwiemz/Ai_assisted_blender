@@ -225,6 +225,9 @@ Add-ons and extensions installed into the stock config do not come across with i
   a rig with unmerged layers ("merge first"). Keying, merging and extracting refuse bones in
   axis-angle rotation, NLA tracks the module does not manage, and NLA tweak mode; `evaluate`
   reads an axis-angle bone as (angle, x, y, z).
+- **A `modstack` BEVEL leaves flat edges alone** (faces meeting at under 0.5°). 5.3's Mesh Bevel
+  node lifts the vertex where flat bevelled edges meet: 2 cm on a 6 mm bevel of a triangulated
+  panel. To add topology across a flat face, INSET it.
 - **Chamfers pick edges** by angle, sharp, seam or a `modstack` selection, because the Bevel modifier
   reads only an angle, a vertex group or a float edge attribute. An angle chamfer at 30° leaves a
   20° crease alone.

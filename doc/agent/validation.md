@@ -938,3 +938,173 @@ group memberships: writing a weight of 0 only zeroes an entry that exists. So af
 vertices sat in groups they were not in, at weight 0, and members at weight 0 dropped out.
 `dense_merge` now moves each vertex's deform data with it
 (`test_remesh_output_is_spatially_organized` compares memberships with an unordered merge's).
+
+# The third gap list on real assets
+
+Task 64 ran gap list 3's tools on the Wanderlight assets (copied to scratch first) and on a
+dense sphere:
+
+- animation layers over Lyra's retargeted walk, merged and exported for UE5;
+- an Edit Poly stack and a mid-poly chamfer on `SM_Chest_Base`, exported for UE5;
+- a baked VDM ornament and a row of studs on `SM_Shrine`;
+- a stroke, a VDM stamp and a checkpoint rollback on a sphere of 100M faces.
+
+`tools/agent/validate_gap3.py` reproduces every number here. They come from a run on
+2026-12-02, on the code at commit 1cb5c2f9 (the script itself came in the next commit), on the
+machine of Task 59's setup, with 22.5 GB of RAM available when the sphere was made.
+
+## Running it
+
+```sh
+~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup \
+    --python tools/agent/validate_gap3.py -- <assets_dir> <out_dir> \
+    [--dense-faces 100000000] [--cell 320] [--blend]
+```
+
+`assets_dir` holds `SK_Lyra.fbx`, `SM_Chest_Base.fbx` and `SM_Shrine.fbx`. The script follows
+`validate_gap2.py`'s rules, with two additions:
+
+- A step that cannot run on the machine is recorded as skipped, with the reason. The dense
+  steps skip when less than 0.145 GB per million faces, plus 3 GB, is available (17.5 GB at
+  100M). The exit code is 0 when no step failed.
+- The dense steps run last, after the asset scene is emptied. `--dense-faces 0` leaves them out.
+
+The steps:
+
+1. **Lyra.**
+   - Retarget gap 2's BVH walk (73 frames).
+   - Add an ADDITIVE layer, `ArmSwing`, masked to the upper arms. Its keys swing them ±20°
+     about the side axis on top of what Base plays, changing sides every 12 frames (a step).
+   - Add an OVERRIDE layer, `HeadTurn`, at weight 0.75, masked to the head. It looks 35° left,
+     then right. Its keys are solved through the weight, so the stack plays the asked pose.
+   - Export the walk for UE5 before merging, which must be refused. Then merge every layer into
+     one action, export that, and read it back with `verify`.
+   - Compare what the stack played with what the merged action plays, at every frame: the
+     channels, by `evaluate`, and every bone's head and tail in the world.
+2. **Chest.**
+   - Tag the lid's top (the faces facing up within 4 mm of the highest point). EXTRUDE it 2 cm
+     ("Raise"), then BEVEL the edges of what the extrude made on top ("Round": 6 mm, two
+     segments).
+   - Raise the extrude to 4 cm with `modstack.update`, and check that the bevel downstream
+     follows: the same faces, the top 2 cm higher.
+   - `mid_poly` (4 mm, two segments, edges over 30°), with `shading_report` before and after.
+   - Export for UE5 and `verify`.
+3. **Shrine.**
+   - Sculpt an ornament on a `vdm_grid`: a DRAW ring, a DRAW knob inside it, and a GRAB that
+     hooks the knob over. `bake_vdm` it to EXR.
+   - Stamp it (`vdm_stamp`, densify on, 14 cm) on the basin's front wall, a little below the
+     middle.
+   - Lay rivets (1.8 cm across, 2 cm tall) with `insert.along` every 12 cm along the rim's
+     front edge loop, 5 cm down the wall. The path is read before the stamp splits that wall.
+   - Check the mesh's health before and after each step, and snapshot it with the face sets on
+     the ramp.
+4. **The sphere, 100M faces.**
+   - `make_dense`, then two DRAW strokes of 20 dabs. The first builds the sculpt index.
+   - Two `vdm_stamp`s of the shrine's ornament over 500k vertices, without densify.
+   - Push a checkpoint, stroke, and restore. A BLAKE2 digest of every position, taken before
+     the stroke, after it and after the restore, shows what came back.
+
+## What the run found and what changed
+
+The first runs found two defects. Both were fixed before the run recorded here, each with a
+test that failed first.
+
+| Finding | Fix | Before | After |
+|---|---|---|---|
+| A VDM stamp in the middle of one big face did nothing. The shrine's basin wall is one 1.07 × 0.42 m quad. `densify` split only edges with an end inside the stamp's reach, and no edge had one, so the stamp warned and moved nothing. | 820e0801: `densify` splits every long edge that passes within the reach. A face the centre lies over, with every edge out of reach, is split down to the centre. | 0 vertices moved | 6,765 moved; 35,475 added |
+| A BEVEL of a face selection's edges tented the chest's lid. The lid's top is four coplanar triangles, so their flat diagonals were bevelled too. 5.3's Mesh Bevel node lifts the vertex where flat bevelled edges meet (the Bevel modifier lifts it 1.2 mm). | 1cb5c2f9: a BEVEL of edges leaves out edges whose faces meet at under 0.5°. | the lid's top 2.07 cm above the extrude | flat, at the extrude's height |
+
+![The chest after the stack and mid_poly: clay (top) and normals (bottom), from the front, right and front right](img/validation_gap3_chest.png)
+
+![The basin's front, cropped: the ornament under the rim and the studs along it. Clay (top); face sets on the ramp (bottom), the studs' in red](img/validation_gap3_shrine.png)
+
+![The ornament, cropped: clay (top) and normals (bottom). From the right, the hook overhangs the wall](img/validation_gap3_ornament.png)
+
+## The numbers
+
+**Lyra's layers.**
+
+| Measure | Value |
+|---|---|
+| Keys | 7 on `ArmSwing`, 4 on `HeadTurn`. The largest gap between a pose asked for and the pose the stack then plays is 1.1e-6. |
+| What the layers add | the hands move up to 12.9 cm (left) and 11.8 cm (right); the head's tip 3.5 cm |
+| Bones outside the masks | 0.0 mm from the walk alone |
+| Export before merging | refused: "'Lyra_Walk' is the Base layer of 'root', under tracks that play (ArmSwing, HeadTurn): merge them with agent.anim_layers.merge first" |
+| Merge | 0.09 s. One action, active; no tracks left. |
+| Merged against the stack, 73 frames | every channel equal (0.0 m, 0.0°, scale 0.0) and every bone's head and tail 0.0 mm apart |
+| UE5 export | `SK_Lyra.fbx` and `A_Lyra_Walk_Layered.fbx`; `verify` passes 18 checks |
+
+`check` reports 6 naming notes and the FBX import's unapplied 0.01 scale, as in gap 2.
+
+**The chest's stack.** The tag takes the lid's four triangles. Raise takes the mesh from 300 to
+304 faces, and Round to 312. After the update the top stands at 0.512 m instead of 0.492 m.
+The bevel's faces stay 8 and the mesh stays 312 faces. The update takes 0.004 s.
+
+**The chest's mid-poly.** The chamfer takes 342 edges and adds 1,380 faces (1,692 in all).
+
+| Flats (faces the chamfer keeps) | Before | After | After, triangulated as an engine sees it |
+|---|---:|---:|---:|
+| 95th percentile of the shading's turn | 18.4° | 5.7° | 8.9° |
+| Largest turn | 38.3° | 10.7° | 10.9° |
+| Flats turning more than 2° | 68 of 312 | 20 of 304 | 35 of 448 triangles |
+| Triangles rendered | 448 | 3,208 | 3,208 |
+
+Each of the 20 flats still over 2° borders a crease of 9–24°, which the 30° angle chamfer leaves
+alone (a known limit in the README). The chest exports for UE5 as `SM_Chest_Base.fbx`, and
+`verify` passes 8 checks. `check` reports 2 naming notes.
+
+**The shrine.**
+
+- The ornament's map is 65 × 65. Along the tangent it reaches 0.30 of the radius, the hook's
+  overhang, and along the normal 0 to 0.31.
+- The stamp moves 6,765 vertices by up to 6.0 cm and densifies the reach with 35,475 more. The
+  shrine goes from 373 to 35,848 vertices and from 408 to 68,888 faces.
+- The studs' path is the rim's front half: 4 vertices, 3.21 m. `along` lays 27 studs (378
+  faces, 27 insert ids, face set 2). Their bases sit within 1.27 cm of the surface. The
+  largest gap is at the octagon's corners, where a stud's flat base spans the 45° turn
+  (1.8 cm × sin 45°).
+- Health:
+  - No step makes a non-manifold edge or a degenerate face.
+  - The asset's own 24 boundary edges stay as they were. So do its own 172 intersecting face
+    pairs, where its parts overlap.
+  - After the studs there are 649 intersecting pairs: those 172, plus 477 between studs and the
+    wall. JOIN keeps each stud a closed shell standing on the wall; UNION would merge them. No
+    stud touches another.
+
+**The sphere, 100M faces.** The G15 tables, against the baseline, are in
+[Final, against the baseline (Task 63)](#final-against-the-baseline-task-63). This run agrees
+with them.
+
+| Step | Seconds | Notes |
+|---|---:|---|
+| make the sphere (and evaluate it) | 13.40 | 99,976,344 faces, spatially organized; 6.9 GB resident |
+| first stroke (builds the index) | 4.05 | 20 dabs; 625,579 vertices moved |
+| a stroke after that | 0.19 | |
+| first `vdm_stamp` of the ornament | 1.35 | 226,857 vertices moved (the map is zero over most of the square) |
+| a `vdm_stamp` after that | 0.83 | |
+| checkpoint push | 0.006 | |
+| checkpoint restore | 0.046 | the stroke changed the digest of the positions; the restore brought back the digest from before the stroke |
+| a digest of every position | 4.16 | three in the rollback step |
+| memory the checkpoint held through the stroke | — | 1.12 GB: one positions array |
+| peak resident memory | — | 14.3 GB |
+
+## Timings
+
+| Step | Seconds | Notes |
+|---|---:|---|
+| lyra_import | 0.10 | |
+| lyra_walk | 0.08 | the retarget is 0.04 |
+| lyra_layers | 0.36 | keys 0.06; `evaluate` 2.3 ms a frame |
+| lyra_merge | 0.38 | the merge is 0.09; the rest is the refused export and the comparisons |
+| lyra_export_ue5 | 0.56 | the export is 0.41 |
+| chest_modstack | 0.06 | with the import |
+| chest_mid_poly | 0.09 | `mid_poly` is 0.012 |
+| chest_export_ue5 | 0.02 | |
+| ornament_vdm | 0.01 | |
+| shrine_stamp | 0.36 | the stamp is 0.34 |
+| shrine_studs | 0.13 | `along` is 0.11 |
+| shrine_snapshot | 0.68 | three sheets |
+| dense_make | 13.40 | |
+| dense_stroke | 4.24 | |
+| dense_stamp | 2.19 | |
+| dense_rollback | 12.89 | the three digests are 12.5 |
