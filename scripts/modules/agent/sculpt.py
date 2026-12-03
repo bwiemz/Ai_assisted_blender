@@ -77,9 +77,11 @@ DENSE_FACES = 2_000_000
 def index_info(obj: bpy.types.Object) -> dict[str, Any]:
     """
     The object's sculpt index, if one is built for its present topology: {"built", "held" (indexes
-    kept, of any mesh)}, plus "nodes" (leaves), "bytes" (approximate memory), "build_seconds",
-    "verts" and "faces" when built. Up to three indexes are kept; one whose mesh was removed or
-    rebuilt is let go at the next stroke.
+    kept, of any mesh), "spatially_organized" (the mesh is in the spatial groups that sculpt mode's
+    tree, and this index, are built from fastest; ``make_dense``, ``remesh`` and dense merges leave
+    them, any other topology change loses them)}, plus "nodes" (leaves), "bytes" (approximate
+    memory), "build_seconds", "verts" and "faces" when built. Up to three indexes are kept; one
+    whose mesh was removed or rebuilt is let go at the next stroke.
     """
     return dict(_agent.sculpt_index_info(_mesh_of(obj)))
 

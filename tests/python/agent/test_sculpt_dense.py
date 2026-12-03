@@ -22,7 +22,7 @@ import _agent
 import bmesh
 import bpy
 import numpy as np
-from agent import checkpoint, sculpt, snapshot
+from agent import checkpoint, dense, sculpt, snapshot
 from mathutils import Vector
 
 #: Brush settings per brush for the comparison: symmetry, front faces only, invert, pressure.
@@ -513,6 +513,60 @@ class SculptDenseTest(unittest.TestCase):
                  for mesh in (first, both)]
         self.assertEqual(len(both.loop_triangles), 2 * (300 * 300 + 401 * 401))
         self.assertEqual(drawn[0], drawn[1])
+
+    def test_remesh_output_is_spatially_organized(self) -> None:
+        """The tools that make dense meshes leave them in Blender's spatial groups, which sculpt
+        mode's tree (and the sculpt index) is built from fastest: ``make_dense``, ``sculpt.remesh``,
+        and a merge that rebuilds the mesh, at or above ``sculpt.DENSE_FACES``."""
+        def made(name: str, **options: Any) -> bpy.types.Object:
+            mesh = bpy.data.meshes.new(name)
+            _ = _agent.make_dense(mesh, 4_000, **options)
+            return link(mesh)
+
+        self.assertTrue(sculpt.index_info(made("Default"))["spatially_organized"])
+        unordered = made("Unordered", spatial_order=False)
+        self.assertFalse(sculpt.index_info(unordered)["spatially_organized"])
+        sculpt.remesh(unordered, 0.05)
+        self.assertTrue(sculpt.index_info(unordered)["spatially_organized"])
+
+        merged: dict[int, bpy.types.Object] = {}
+        for threshold in (10**12, 0):
+            obj = made(f"Merged{threshold}")
+            group = obj.vertex_groups.new(name="Weight")  # linear in x, so subdividing keeps it so
+            for i, co in enumerate(positions(obj)):
+                group.add([i], 0.5 + 0.25 * float(co[0]), 'REPLACE')
+            patch = dense.extract_region(obj, box=((0.3, -2.0, -2.0), (2.0, 2.0, 2.0)))
+            patch_mesh = patch.data
+            assert isinstance(patch_mesh, bpy.types.Mesh)
+            bm = bmesh.new()
+            bm.from_mesh(patch_mesh)
+            _ = bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=1, use_grid_fill=True)
+            bm.to_mesh(patch_mesh)
+            bm.free()
+            with dense_faces(threshold):
+                self.assertEqual(dense.merge_region(patch)["mode"], "replace")
+            merged[threshold] = obj
+        self.assertFalse(sculpt.index_info(merged[10**12])["spatially_organized"])  # below the threshold
+        self.assertTrue(sculpt.index_info(merged[0])["spatially_organized"])
+        # Reordered, not changed: the same vertices, and a valid mesh.
+        kept, ordered = (positions(merged[t]) for t in (10**12, 0))
+        self.assertEqual(kept.shape, ordered.shape)
+        np.testing.assert_array_equal(kept[np.lexsort(kept.T)], ordered[np.lexsort(ordered.T)])
+        mesh = merged[0].data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertFalse(mesh.validate())
+        group = merged[0].vertex_groups["Weight"]
+        for i, co in enumerate(ordered):  # the weights moved with their vertices
+            self.assertAlmostEqual(group.weight(i), 0.5 + 0.25 * float(co[0]), places=5)
+
+        # A merge that keeps the topology writes values in place and keeps the groups.
+        obj = made("Values")
+        patch = dense.extract_region(obj, box=((0.3, -2.0, -2.0), (2.0, 2.0, 2.0)))
+        set_positions(patch, positions(patch) * 1.01)
+        with dense_faces(0):
+            self.assertEqual(dense.merge_region(patch)["mode"], "values")
+        self.assertTrue(sculpt.index_info(obj)["spatially_organized"])
+
 
 if __name__ == "__main__":
     unittest.main()

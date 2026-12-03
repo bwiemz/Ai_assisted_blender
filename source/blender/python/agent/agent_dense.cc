@@ -1165,7 +1165,8 @@ static Mesh *merge_replace(const Mesh &mesh,
 PyDoc_STRVAR(
     /* Wrap. */
     py_dense_merge_doc,
-    ".. function:: dense_merge(mesh, patch, faces, region_hash, *, material_map=None)\n"
+    ".. function:: dense_merge(mesh, patch, faces, region_hash, *, material_map=None, "
+    "spatial_order=False)\n"
     "\n"
     "   Put a patch made by :func:`dense_extract` back into ``mesh``.\n"
     "\n"
@@ -1181,6 +1182,9 @@ PyDoc_STRVAR(
     "   :arg region_hash: The ``region_hash`` from :func:`dense_extract`; a mismatch means the\n"
     "      source changed since, and is refused.\n"
     "   :arg material_map: int32 per patch material slot: the source slot it becomes.\n"
+    "   :arg spatial_order: After a replace, reorder the result into the groups sculpt mode's\n"
+    "      tree is built from (``mesh_apply_spatial_organization``), as :func:`make_dense` does.\n"
+    "      A replace builds a new mesh, which loses them; a values merge keeps them.\n"
     "   :return: ``{'mode': 'values' | 'replace', 'faces_removed', 'faces_added',\n"
     "      'verts_welded', 'edges_spliced', 'verts_spliced', 'edges_unmatched'}``; unmatched\n"
     "      border edges are left open.\n"
@@ -1188,18 +1192,22 @@ PyDoc_STRVAR(
     "      mesh in edit mode or with shape keys.\n");
 static PyObject *py_dense_merge(PyObject * /*self*/, PyObject *args, PyObject *kw)
 {
-  static const char *kwlist[] = {"mesh", "patch", "faces", "region_hash", "material_map", nullptr};
+  static const char *kwlist[] = {
+      "mesh", "patch", "faces", "region_hash", "material_map", "spatial_order", nullptr};
   PyObject *py_mesh = nullptr, *py_patch = nullptr, *py_faces = nullptr, *py_map = Py_None;
   unsigned long long expected_hash = 0;
+  bool spatial_order = false;
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
-                                   "OOOK|$O:dense_merge",
+                                   "OOOK|$OO&:dense_merge",
                                    const_cast<char **>(kwlist),
                                    &py_mesh,
                                    &py_patch,
                                    &py_faces,
                                    &expected_hash,
-                                   &py_map))
+                                   &py_map,
+                                   PyC_ParseBool,
+                                   &spatial_order))
   {
     return nullptr;
   }
@@ -1280,6 +1288,11 @@ static PyObject *py_dense_merge(PyObject * /*self*/, PyObject *args, PyObject *k
     Mesh *result = merge_replace(*mesh, region, patch, stats);
     /* Frees `result`. */
     BKE_mesh_nomain_to_mesh(result, mesh, nullptr, false);
+    if (spatial_order && mesh->faces_num > 0) {
+      Py_BEGIN_ALLOW_THREADS;
+      bke::mesh_apply_spatial_organization(*mesh);
+      Py_END_ALLOW_THREADS;
+    }
     PyObject *mode = PyUnicode_FromString("replace");
     PyDict_SetItemString(ret, "mode", mode);
     Py_DECREF(mode);

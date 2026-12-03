@@ -603,8 +603,12 @@ static PyObject *py_sculpt_index_info(PyObject * /*self*/, PyObject *value)
   }
   const std::shared_ptr<SculptIndex> index = sculpt_index_find(*mesh);
   const int held = int(cache().indexes.size());
+  /* Whether the mesh carries the spatial groups a tree is built from fastest (by
+   * sculpt mode, and by this index); they are runtime data, lost on any topology change. */
+  PyObject *spatial = mesh->runtime->spatial_groups ? Py_True : Py_False;
   if (index == nullptr) {
-    return Py_BuildValue("{s:O,s:i}", "built", Py_False, "held", held);
+    return Py_BuildValue(
+        "{s:O,s:i,s:O}", "built", Py_False, "held", held, "spatially_organized", spatial);
   }
   int64_t leaves = 0;
   int64_t bytes = 0;
@@ -616,11 +620,13 @@ static PyObject *py_sculpt_index_info(PyObject * /*self*/, PyObject *value)
     }
     bytes = index->bytes();
   }
-  return Py_BuildValue("{s:O,s:i,s:L,s:L,s:d,s:i,s:i}",
+  return Py_BuildValue("{s:O,s:i,s:O,s:L,s:L,s:d,s:i,s:i}",
                        "built",
                        Py_True,
                        "held",
                        held,
+                       "spatially_organized",
+                       spatial,
                        "nodes",
                        (long long)leaves,
                        "bytes",

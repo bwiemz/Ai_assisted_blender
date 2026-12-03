@@ -540,7 +540,9 @@ def merge_region(patch: bpy.types.Object, *, delete_patch: bool = True) -> dict[
     over the region. Otherwise the region's faces are replaced by the patch's, patch vertices
     traced to the region's border are welded to it, and border vertices added between them (a
     subdivided border edge) are spliced into the neighboring faces, so the seam stays closed;
-    then the result is checked with ``agent.health``.
+    then the result is checked with ``agent.health``. A result of ``sculpt.DENSE_FACES`` faces or
+    more is left in the spatial order sculpt mode builds its tree from fastest, as ``make_dense``
+    and ``sculpt.remesh`` leave theirs; this renumbers its vertices and faces.
 
     The patch may be in edit mode (its edits are read). Vertex groups and materials the patch
     added are added to the source. If the merge is refused (the source changed since the
@@ -556,6 +558,9 @@ def merge_region(patch: bpy.types.Object, *, delete_patch: bool = True) -> dict[
         raise TypeError(f"{getattr(patch, 'name', patch)!r} is not a mesh object")
     if not isinstance(cast(object, delete_patch), bool):
         raise TypeError("delete_patch must be a bool")
+    # Read when called, since callers (and tests) may change ``sculpt.DENSE_FACES``.
+    from .sculpt import DENSE_FACES
+
     source, faces, region_hash = _region_of(patch)
     mesh = _mesh_of(source)
     if patch.mode == 'EDIT':
@@ -577,7 +582,8 @@ def merge_region(patch: bpy.types.Object, *, delete_patch: bool = True) -> dict[
     try:
         result: dict[str, Any] = _agent.dense_merge(
             mesh, patch_mesh, faces, region_hash,
-            material_map=np.asarray(material_map, dtype=np.int32) if material_map else None)
+            material_map=np.asarray(material_map, dtype=np.int32) if material_map else None,
+            spatial_order=len(mesh.polygons) - len(faces) + len(patch_mesh.polygons) >= DENSE_FACES)
     except BaseException:
         for _ in range(added_slots):
             _ = mesh.materials.pop()
