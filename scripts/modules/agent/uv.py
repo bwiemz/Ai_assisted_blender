@@ -6,8 +6,8 @@
 
 """
 UV tools: islands, texel density (measure and set), straightening quad-grid islands, laying
-strips onto trim-sheet rows, packing islands of several objects into one atlas, and distortion
-and overlap checks.
+strips onto trim-sheet rows, packing islands of several objects into one atlas, distortion and
+overlap checks, and cutting seams to a distortion target (``auto_seams``, ``unwrap``).
 
 Islands are faces joined across edges whose UVs coincide (as in ``agent.health``), numbered in
 order of each island's first face. Areas and lengths are in world space (the object's matrix
@@ -29,13 +29,27 @@ import numpy as np
 import numpy.typing as npt
 
 from ._result import returns
-from ._stats import weighted_percentiles
+from ._seams import (
+    Graph,
+    Unwrapper,
+    charts,
+    cut_to_discs,
+    edge_visibility,
+    folded,
+    prune_slits,
+    split_candidates,
+    worst_stretch,
+)
+from ._seams import distortion as _face_distortion
+from ._seams import graph as _seam_graph
+from ._stats import SUMMARY_KEYS, summary, weighted_percentiles
 from .schema import suggest
 
 __all__ = (
     "Island",
     "TrimRow",
     "TrimSheet",
+    "auto_seams",
     "distortion",
     "islands",
     "overlaps",
@@ -44,6 +58,8 @@ __all__ = (
     "straighten",
     "texel_density",
     "trim_align",
+    "unwrap",
+    "visibility",
 )
 
 Floats = npt.NDArray[np.float64]
@@ -875,3 +891,292 @@ def overlaps(obj: bpy.types.Object, uv_map: str | None = None) -> dict[str, Any]
     report = _agent.mesh_health(data.mesh, uv_map=data.uv_map, self_intersections=False)["uv"]
     keys = ("map", "islands", "flipped_faces", "overlapping_faces", "out_of_bounds_faces", "zero_area_faces")
     return {key: report[key] for key in keys}
+
+
+# ---------------------------------------------------------------------------------------------
+# Seams
+
+#: Blender's unwrap methods.
+UNWRAP_METHODS = ("MINIMUM_STRETCH", "ANGLE_BASED", "CONFORMAL")
+_VISIBILITY_WEIGHTS = ("GROUND", "UNIFORM")
+
+
+def _choice(name: str, value: object, choices: Sequence[str]) -> str:
+    if not isinstance(value, str) or value not in choices:
+        raise ValueError(f"{name} must be one of {', '.join(choices)}, not {value!r}{suggest(str(value), choices)}")
+    return value
+
+
+def _whole(name: str, value: object, low: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < low:
+        raise ValueError(f"{name} must be a whole number of at least {low}, not {value!r}")
+    return value
+
+
+def visibility(obj: bpy.types.Object, *, directions: int = 26, size: int = 256, weights: str = "GROUND") -> Floats:
+    """
+    How visible each edge of ``obj``'s mesh is, from 0 to 1: the weighted share of ``directions``
+    view directions (spread evenly around it) from which the edge's midpoint is the front-most
+    surface, in ``size`` pixel depth renders (``_agent.raster_view``).
+
+    :param weights: ``"GROUND"``: directions more than 30 degrees below the horizon count a
+        quarter (game cameras rarely look up at a model); ``"UNIFORM"``: all count the same.
+    :return: One value per edge, in edge order.
+    """
+    obj, _mesh = _mesh_object(obj)
+    count = _whole("directions", directions, 1)
+    pixels = _whole("size", size, 32)
+    ground = _choice("weights", weights, _VISIBILITY_WEIGHTS) == "GROUND"
+    return edge_visibility(obj, _seam_graph(obj), directions=count, size=pixels, ground=ground)
+
+
+def _seam_uv_map(mesh: bpy.types.Mesh, uv_map: str | None) -> str:
+    """The UV map to unwrap into, created when missing (``"UVMap"`` without any)."""
+    if uv_map is None:
+        if mesh.uv_layers.active is not None:
+            return mesh.uv_layers.active.name
+        uv_map = "UVMap"
+    elif not isinstance(uv_map, str) or not uv_map:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise ValueError(f"uv_map must be a name, not {uv_map!r}")
+    if mesh.uv_layers.get(uv_map) is None:
+        _ = mesh.uv_layers.new(name=uv_map)
+    return uv_map
+
+
+def _object_mode(obj: bpy.types.Object) -> None:
+    if bpy.context.mode != 'OBJECT':
+        raise ValueError(f"cutting seams on {obj.name!r} needs Object Mode, not {bpy.context.mode}: switch first")
+
+
+def _write_uvs(mesh: bpy.types.Mesh, uv_map: str, uvs: Floats) -> None:
+    mesh.uv_layers[uv_map].uv.foreach_set("vector", uvs.astype(np.float32).ravel())
+
+
+#: With ``hide``, an edge seen from every direction costs this much more (plus 1) per metre.
+_HIDE = 4.0
+
+
+def _island_p95(mesh_graph: Graph, area: Floats, valid: npt.NDArray[np.bool_], islands: Ints) -> Floats:
+    """Each island's 95th percentile of area distortion, weighted by world area (0 without valid faces)."""
+    p95 = np.zeros(int(islands.max()) + 1 if len(islands) else 0)
+    for island in range(len(p95)):
+        chosen = valid & (islands == island)
+        if chosen.any():
+            p95[island] = weighted_percentiles(area[chosen], mesh_graph.areas[chosen], (95.0,))[0]
+    return p95
+
+
+@returns("islands", "seam_edges", "stretch", "angle", "seam_visibility_mean", "edge_visibility_mean", "iterations",
+         "met", optional=("warning",), nested={"stretch": SUMMARY_KEYS, "angle": SUMMARY_KEYS})
+def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: float = 60.0, max_islands: int = 64,
+               hide: bool = True, keep_existing: bool = False, uv_map: str | None = None,
+               method: str = "MINIMUM_STRETCH", iterations: int = 40) -> dict[str, Any]:
+    """
+    Cut seams on ``obj``'s mesh until its unwrap stretches each island's area by at most
+    ``max_stretch`` (the 95th percentile of its faces' area distortion, weighted by world area:
+    95 % of the surface is within it, as ``distortion`` measures), and leave it unwrapped
+    into ``uv_map`` (created when missing; default the active map). Its ``use_seam`` flags are
+    replaced by the seams cut.
+
+    1. Edges sharper than ``hard_angle``, between materials, and the existing seams with
+       ``keep_existing``, are cut first.
+    2. Every chart is cut to a disc: a closed one slit between its two most distant vertices,
+       then the shortest loops through the cuts that remain (2 per handle, and one joining each
+       further boundary).
+    3. Unwrap (Blender's ``method``), then, while an island is over the target or overlaps
+       itself, cut it (those overlapping first, then the most stretched; the next when it
+       cannot be). Cuts along it (down the middle between its two furthest boundary points:
+       strips flatten best) and across it, leaving a quarter, half or three quarters of its
+       area on one side, and for one overlapping itself its seams that end inside it (a crease
+       fading out) taken back, are each unwrapped on that island alone; the one leaving the
+       least of it overlapping, then the least stretch, is kept if better than the island as
+       it is.
+
+    Routes cost their edges' world length, times 1 + 4 x visibility with ``hide``: where a cut
+    has a choice of route (a slit opening a closed chart, a loop, a split's path near its
+    place), it takes the least seen (see ``visibility``). Edges cut by angle or material, and
+    where a split goes, do not move for it.
+
+    It stops when every island meets the target (``met``), or, with ``met`` false and a
+    ``warning``, at ``max_islands`` islands, after ``iterations`` cuts, or when no cut betters an
+    island over the target; the warning also counts islands left overlapping themselves. Area
+    distortion is ``|log2(r / R)|`` per face (r its UV to world area ratio, R its island's): 0.08
+    is about 6 %. World space: the object's scale counts.
+
+    :return: {"islands", "seam_edges", "stretch": area distortion summary, "angle": angle
+        distortion summary (degrees), both weighted by world area, "seam_visibility_mean" (None without seams),
+        "edge_visibility_mean", "iterations": cuts made in step 3, "met"} (and "warning").
+    :raises TypeError: For a non-mesh object.
+    :raises ValueError: For bad options, or outside Object Mode.
+    """
+    obj, mesh = _mesh_object(obj)
+    target = _number(max_stretch, "max_stretch")
+    if target <= 0.0:
+        raise ValueError(f"max_stretch must be above 0, not {max_stretch!r}")
+    sharp = _number(hard_angle, "hard_angle")
+    if not 0.0 < sharp <= 180.0:
+        raise ValueError(f"hard_angle must be from 0 to 180 degrees, not {hard_angle!r}")
+    most = _whole("max_islands", max_islands, 1)
+    rounds = _whole("iterations", iterations, 0)
+    unwrap_method = _choice("method", method, UNWRAP_METHODS)
+    _object_mode(obj)
+    name = _seam_uv_map(mesh, uv_map)
+
+    mesh_graph = _seam_graph(obj)
+    seen = edge_visibility(obj, mesh_graph, directions=26, size=256, ground=True)
+    weights = mesh_graph.lengths * (1.0 + _HIDE * seen) if hide else mesh_graph.lengths.copy()
+    seams = mesh_graph.dihedral() > sharp
+    two = mesh_graph.face_count == 2
+    f0, f1 = mesh_graph.edge_faces[:, 0], mesh_graph.edge_faces[:, 1]
+    seams[two] |= mesh_graph.materials[f0[two]] != mesh_graph.materials[f1[two]]
+    existing = np.zeros(len(mesh.edges), dtype=np.bool_)
+    if keep_existing:
+        mesh.edges.foreach_get("use_seam", existing)
+    seams = cut_to_discs(mesh_graph, seams | existing, weights)
+    member = np.zeros(len(mesh_graph.starts), dtype=np.bool_)
+
+    warning: str | None = None
+    cut = 0
+    with Unwrapper(obj, name, unwrap_method) as unwrapper:
+        # Charts are the faces joined across uncut edges; each split unwraps only its island again.
+        labels = charts(mesh_graph, seams)
+        uvs, _islands = unwrapper.unwrap(seams)
+        while True:
+            area, _angle, valid = _face_distortion(mesh_graph, uvs, labels)
+            p95 = _island_p95(mesh_graph, area, valid, labels)
+            overlapping = folded(mesh_graph, uvs, labels, seams)
+            # Islands overlapping themselves first, then the most stretched.
+            over = sorted((int(i) for i in np.flatnonzero(overlapping | (p95 > target))),
+                          key=lambda i: (not overlapping[i], -p95[i], i))
+            if not over:
+                break
+            if len(p95) >= most:
+                warning = f"stopped at max_islands ({most}) with {len(over)} islands over max_stretch"
+                break
+            if cut >= rounds:
+                warning = f"stopped after {rounds} iterations with {len(over)} islands over max_stretch"
+                break
+            best: tuple[tuple[float, float], npt.NDArray[np.bool_], Ints, Floats, Ints] | None = None
+            for island in over:
+                faces = np.flatnonzero(labels == island)
+                trials: list[tuple[npt.NDArray[np.bool_], int]] = []
+                if overlapping[island]:
+                    # Seams ending inside it (a crease fading out) slit it, and their sides can
+                    # spread over each other: try it without them.
+                    member[:] = False
+                    member[faces] = True
+                    inside = (mesh_graph.face_count == 2) & member[mesh_graph.edge_faces[:, 0]] & \
+                        member[np.maximum(mesh_graph.edge_faces[:, 1], 0)]
+                    mended = prune_slits(mesh_graph, seams, existing | ~inside)
+                    if (mended != seams).any():
+                        trials.append((mended, 1))
+                for path in split_candidates(mesh_graph, seams, faces, weights):
+                    trial = seams.copy()
+                    trial[path] = True
+                    trials.append((cut_to_discs(mesh_graph, trial, weights), 2))
+                for trial, parts in trials:
+                    trial_labels = charts(mesh_graph, trial)
+                    if len(np.unique(trial_labels[faces])) != parts:
+                        continue
+                    trial_uvs, _trial_islands = unwrapper.unwrap(trial, faces)
+                    bent = folded(mesh_graph, trial_uvs, trial_labels, trial, np.unique(trial_labels[faces]).tolist())
+                    # Less of it overlapping itself comes first (overlapping UVs are unusable),
+                    # then less stretch.
+                    score = (float(mesh_graph.areas[faces][bent[trial_labels[faces]]].sum()),
+                             worst_stretch(mesh_graph, trial_uvs, trial_labels, faces))
+                    now = (float(mesh_graph.areas[faces].sum()) if overlapping[island] else 0.0, float(p95[island]))
+                    if score < now and (best is None or score < best[0]):
+                        best = (score, trial, trial_labels, trial_uvs, faces)
+                if best is not None:
+                    break
+            if best is None:
+                warning = (f"{len(over)} islands are over max_stretch or overlap themselves, but no split of one "
+                           "lowers its stretch")
+                break
+            _score, seams, labels, trial_uvs, faces = best
+            inside = np.isin(mesh_graph.face_of, faces)
+            uvs[inside] = trial_uvs[inside]
+            cut += 1
+        uvs, islands = unwrapper.unwrap(seams)
+    area, angle, valid = _face_distortion(mesh_graph, uvs, islands)
+    count = int(islands.max()) + 1 if len(islands) else 0
+    if warning is None and (left := int((_island_p95(mesh_graph, area, valid, islands) > target).sum())):
+        warning = f"{left} islands are over max_stretch in the final unwrap"
+    if (overlaps := int(folded(mesh_graph, uvs, islands, seams).sum())):
+        warning = "; ".join(filter(None, (warning, f"{overlaps} islands overlap themselves")))
+    _write_uvs(mesh, name, uvs)
+    mesh.edges.foreach_set("use_seam", seams)
+    report: dict[str, Any] = {
+        "islands": count,
+        "seam_edges": int(seams.sum()),
+        "stretch": summary(area[valid], weights=mesh_graph.areas[valid]),
+        "angle": summary(angle[valid], weights=mesh_graph.areas[valid]),
+        "seam_visibility_mean": float(seen[seams].mean()) if seams.any() else None,
+        "edge_visibility_mean": float(seen.mean()) if len(seen) else 0.0,
+        "iterations": cut,
+        "met": warning is None,
+    }
+    if warning is not None:
+        report["warning"] = warning
+    return report
+
+
+@returns("islands", "utilization", "texel_density", "seams", optional=("warning",),
+         nested={"seams": ("islands", "seam_edges", "stretch", "angle", "seam_visibility_mean",
+                           "edge_visibility_mean", "iterations", "met", "warning?")})
+def unwrap(obj: bpy.types.Object, *, seams: str = "AUTO", texture_size: int = 2048, px_per_m: float | None = None,
+           margin_px: int = 8, uv_map: str | None = None, **seam_options: Any) -> dict[str, Any]:
+    """
+    Unwrap ``obj`` ready for texturing: cut seams (``"AUTO"``: ``auto_seams`` with
+    ``seam_options``) or keep its own (``"KEEP"``), give every island the same texel density,
+    pack them (``pack``) and, with ``px_per_m``, scale the layout to that many texture pixels
+    per world metre at ``texture_size``.
+
+    :return: {"islands", "utilization", "texel_density": mean px per metre, "seams": the
+        ``auto_seams`` report (None with "KEEP")}, and "warning" when the seams missed their
+        target or the density does not fit in the 0..1 square.
+    :raises TypeError: For a non-mesh object, or ``seam_options`` with ``"KEEP"``.
+    :raises ValueError: For bad options, or outside Object Mode.
+    """
+    obj, mesh = _mesh_object(obj)
+    mode = _choice("seams", seams, ("AUTO", "KEEP"))
+    size = _texture_size(texture_size)
+    if px_per_m is not None and _number(px_per_m, "px_per_m") <= 0.0:
+        raise ValueError(f"px_per_m must be above 0, not {px_per_m!r}")
+    if isinstance(margin_px, bool) or not isinstance(margin_px, int) or margin_px < 0:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise ValueError(f"margin_px must be a whole number of pixels, not {margin_px!r}")
+    warnings: list[str] = []
+    report: dict[str, Any] | None = None
+    if mode == "AUTO":
+        report = auto_seams(obj, uv_map=uv_map, **seam_options)
+        name = _seam_uv_map(mesh, uv_map)
+        if "warning" in report:
+            warnings.append(f"seams: {report['warning']}")
+    else:
+        if seam_options:
+            raise TypeError(f"{', '.join(sorted(seam_options))} apply to seams='AUTO', not 'KEEP'")
+        _object_mode(obj)
+        name = _seam_uv_map(mesh, uv_map)
+        kept = np.zeros(len(mesh.edges), dtype=np.bool_)
+        mesh.edges.foreach_get("use_seam", kept)
+        with Unwrapper(obj, name, "MINIMUM_STRETCH") as unwrapper:
+            uvs, _islands = unwrapper.unwrap(kept)
+        _write_uvs(mesh, name, uvs)
+    packed = pack([obj], name, texture_size=size, margin_px=margin_px, keep_density=False)
+    density = float(texel_density(obj, size, name)["mean"] or 0.0)
+    if px_per_m is not None and density > 0.0:
+        data = _load(obj, name)
+        data.uvs *= float(px_per_m) / density
+        data.write()
+        density = float(texel_density(obj, size, name)["mean"] or 0.0)
+        reach = float(data.uvs.max()) if len(data.uvs) else 0.0
+        if reach > 1.0:
+            warnings.append(f"at {px_per_m} px/m the islands reach {reach:.2f} of the square: they do not fit in one "
+                            f"{size} px texture; lower px_per_m or raise texture_size")
+    result: dict[str, Any] = {"islands": packed["islands"], "utilization": float(packed["utilization"]),
+                              "texel_density": density, "seams": report}
+    if px_per_m is not None:
+        result["utilization"] = float(np.abs(_load(obj, name).uv_area).sum())
+    if warnings:
+        result["warning"] = "; ".join(warnings)
+    return result

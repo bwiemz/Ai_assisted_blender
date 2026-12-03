@@ -121,8 +121,16 @@ def _view_projection(view: str, centre: Vector, radius: float) -> tuple[Matrix, 
     if view not in VIEWS:
         raise ValueError(f"unknown view {view!r}; views: {', '.join(VIEWS)}")
     direction, up_hint = VIEWS[view]
-    to_camera = Vector(direction).normalized()
-    up = Vector(up_hint).normalized()
+    return _look(Vector(direction), Vector(up_hint), centre, radius)
+
+
+def _look(direction: Vector, up_hint: Vector, centre: Vector, radius: float) -> tuple[Matrix, Matrix]:
+    """
+    ``_view_projection`` for any direction: the camera on ``direction`` from ``centre`` (not
+    parallel to ``up_hint``), framing a sphere of ``radius``.
+    """
+    to_camera = direction.normalized()
+    up = up_hint.normalized()
     forward = -to_camera
     right = _cross(forward, up).normalized()
     true_up = _cross(right, forward)

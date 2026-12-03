@@ -134,6 +134,15 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual(empty["count"], 0)
         self.assertTrue(all(empty[key] is None for key in _stats.SUMMARY_KEYS[1:]))
 
+    def test_stats_summary_weighted(self) -> None:
+        # Three times the weight on 0: the mean is 2.5, half the weight is at 0, the top 5 % at 10.
+        stats = _stats.summary([0.0, 10.0], weights=[3.0, 1.0])
+        self.assertEqual((stats["count"], stats["mean"], stats["median"], stats["p95"]), (2, 2.5, 0.0, 10.0))
+        self.assertAlmostEqual(stats["stdev"] or 0.0, 75.0 ** 0.5 / 2.0)
+        for weights in ([1.0], [1.0, -1.0], [0.0, 0.0]):
+            with self.subTest(weights=weights), self.assertRaises(ValueError):
+                _ = _stats.summary([0.0, 10.0], weights=weights)
+
     def test_docs_list_returns(self) -> None:
         text = agent.docs("skin.check_weights")
         self.assertIn("Returns", text)
