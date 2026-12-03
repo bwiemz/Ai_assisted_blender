@@ -124,6 +124,7 @@ def _panel_runs(foreground: Mask) -> list[tuple[int, int]]:
     return [(start, end) for start, end in runs]
 
 
+@returns(dynamic=True)
 def split_sheet(image: str | Path | npt.ArrayLike, *, views: Sequence[str] = ("front", "right", "back"),
                 origin: str, background: str | Sequence[float] = "AUTO", tolerance: float = 0.08
                 ) -> dict[str, Mask]:
