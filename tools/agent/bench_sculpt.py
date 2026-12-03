@@ -45,6 +45,7 @@ import os
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -498,6 +499,10 @@ def profile(step: str, command: list[str], samples: int, interval: float, warmup
                 break
         if not pid:
             raise RuntimeError("Blender exited before the loop started")
+        # Keep reading what the loop prints: a window draw reports its time on every call, and once
+        # the pipe is full Blender's main thread would wait in write(), and the samples with it.
+        stdout = process.stdout
+        threading.Thread(target=lambda: sum(0 for _ in stdout), daemon=True).start()
         time.sleep(warmup)
         inclusive: Counter[str] = Counter()
         self_time: Counter[str] = Counter()
