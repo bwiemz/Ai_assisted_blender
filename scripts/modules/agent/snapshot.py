@@ -146,8 +146,24 @@ def view_pixels(
     """
     Render one view of the evaluated objects.
 
+    :param wire: Draw mesh edges on top (depth tested), except on meshes with more edges than
+        the view has pixels: their wire would cover them completely.
     :return: uint8 array of shape (size, size, 4), rows bottom first (Blender pixel order).
     """
+    return _render(objects, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map)[0]
+
+
+def _render(
+    objects: Iterable[bpy.types.Object | str],
+    view: str,
+    mode: str,
+    *,
+    size: int,
+    wire: bool,
+    attribute: str | None,
+    uv_map: str | None,
+) -> tuple[np.ndarray, list[str]]:
+    """``view_pixels``, and the names of the objects whose wire was too dense to draw."""
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}; modes: {', '.join(MODES)}")
     objs = _resolve(objects)
@@ -158,12 +174,18 @@ def view_pixels(
     color = np.empty((size, size, 4), dtype=np.uint8)
     color[:, :] = [round(c * 255) for c in _BACKGROUND]
     depth = np.full(size * size, np.inf, dtype=np.float32)
+    wire_skipped: list[str] = []
     for index, obj in enumerate(objs):
         obj_eval = obj.evaluated_get(depsgraph)
         mesh = obj_eval.to_mesh()
         if mesh is None:
             continue
         try:
+            # More edges than pixels: lines a pixel or less long that cover the whole surface
+            # (a 25M-face mesh came out black), and most of the snapshot's time.
+            draw_wire = wire and len(mesh.edges) <= size * size
+            if wire and not draw_wire:
+                wire_skipped.append(obj.name)
             object_to_view = view_matrix @ obj_eval.matrix_world
             _agent.raster_view(
                 mesh,
@@ -174,7 +196,7 @@ def view_pixels(
                 view_matrix=_flatten(object_to_view),
                 attribute=attribute,
                 uv_map=uv_map,
-                wire=wire,
+                wire=draw_wire,
                 wire_color=_WIRE_COLOR,
                 background=_BACKGROUND,
                 color_buffer=color,
@@ -183,7 +205,7 @@ def view_pixels(
             )
         finally:
             obj_eval.to_mesh_clear()
-    return color
+    return color, wire_skipped
 
 
 def _save_png(pixels: np.ndarray, filepath: str) -> None:
@@ -220,10 +242,12 @@ def multiview(
     :param objects: Objects (or names); their evaluated geometry is drawn together.
     :param views: Names from ``VIEWS``.
     :param modes: Names from ``MODES``. ATTRIBUTE needs ``attribute``.
-    :param wire: Draw mesh edges on top (depth tested).
+    :param wire: Draw mesh edges on top (depth tested), except on meshes with more edges than a
+        cell has pixels: their wire would cover them completely, so they are drawn shaded only.
     :param filepath: PNG path; default ``<bpy.app.tempdir>/agent_snapshot_<n>.png``.
-    :return: {"filepath", "width", "height", "cells": [[view, mode], ...]} with cells in reading
-        order (first row left to right, then the next row).
+    :return: {"filepath", "width", "height", "cells": [[view, mode], ...], "wire_skipped": [names]}
+        with cells in reading order (first row left to right, then the next row), and the objects
+        drawn without their wire.
     """
     global _snapshot_counter
     objs = _resolve(objects)
@@ -232,10 +256,12 @@ def multiview(
         raise ValueError("need at least one view and one mode")
     sheet = np.zeros((rows * size, cols * size, 4), dtype=np.uint8)
     cells: list[list[str]] = []
+    wire_skipped: list[str] = []
     for r, mode in enumerate(modes):
         for c, view in enumerate(views):
-            cell = view_pixels(
+            cell, skipped = _render(
                 objs, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map)
+            wire_skipped.extend(name for name in skipped if name not in wire_skipped)
             # Row 0 is the top of the picture; pixel rows are stored bottom first.
             top = (rows - 1 - r) * size
             sheet[top:top + size, c * size:(c + 1) * size] = cell
@@ -245,4 +271,5 @@ def multiview(
         _snapshot_counter += 1
         filepath = os.path.join(bpy.app.tempdir or "/tmp", f"agent_snapshot_{_snapshot_counter}.png")
     _save_png(sheet, filepath)
-    return {"filepath": filepath, "width": cols * size, "height": rows * size, "cells": cells}
+    return {"filepath": filepath, "width": cols * size, "height": rows * size, "cells": cells,
+            "wire_skipped": wire_skipped}

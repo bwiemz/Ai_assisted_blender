@@ -14,7 +14,9 @@
 #include <string>
 
 #include "BLI_ghash.hh"
+#include "BLI_implicit_sharing.hh"
 #include "BLI_listbase.hh"
+#include "BLI_map.hh"
 #include "BLI_vector.hh"
 
 #include "BKE_blender.hh"
@@ -100,14 +102,66 @@ static void clear_all()
   }
 }
 
+/**
+ * The memory each checkpoint holds, in the order of #checkpoints(): its own written data, and the
+ * shared arrays (mesh attributes and the like, which a memfile keeps by taking a user of them
+ * instead of copying) that nothing but checkpoints uses any more, each split evenly between the
+ * checkpoints holding it. An array the file (or anything else) still uses costs them nothing, so
+ * a checkpoint of a dense mesh is small until an edit replaces one of its arrays: a stroke makes
+ * it hold one positions array. These sizes are what the limits sum.
+ */
+static Vector<size_t> held_bytes()
+{
+  const Vector<Checkpoint> &list = checkpoints();
+  struct Held {
+    size_t size = 0;
+    int users = 0;
+  };
+  Map<const ImplicitSharingInfo *, Held> arrays;
+  for (const Checkpoint &checkpoint : list) {
+    const MemFileSharedStorage *storage = checkpoint.data->memfile.shared_storage;
+    if (storage == nullptr) {
+      continue;
+    }
+    for (const auto item : storage->sharing_info_by_address_id.items()) {
+      Held &held = arrays.lookup_or_add_default(item.value.sharing_info);
+      held.size = storage->size_by_address_id.lookup_default(item.key, 0);
+      held.users++;
+    }
+  }
+  Vector<size_t> result(list.size(), 0);
+  for (const int64_t i : list.index_range()) {
+    const MemFile &memfile = list[i].data->memfile;
+    size_t bytes = 0;
+    for (const MemFileChunk &chunk : memfile.chunks) {
+      if (!chunk.is_identical) {
+        bytes += chunk.size;
+      }
+    }
+    if (memfile.shared_storage != nullptr) {
+      for (const ImplicitSharingInfoAndData &shared :
+           memfile.shared_storage->sharing_info_by_address_id.values())
+      {
+        const Held &held = arrays.lookup(shared.sharing_info);
+        if (shared.sharing_info->strong_users() == held.users) {
+          bytes += held.size / size_t(held.users);
+        }
+      }
+    }
+    result[i] = bytes;
+  }
+  return result;
+}
+
 static void enforce_limits()
 {
   Vector<Checkpoint> &list = checkpoints();
   while (true) {
     int64_t user_count = 0, oldest_user = -1;
     size_t bytes = 0;
+    const Vector<size_t> held = held_bytes();
     for (const int64_t i : list.index_range()) {
-      bytes += list[i].data->undo_size;
+      bytes += held[i];
       if (!list[i].is_internal()) {
         user_count++;
         if (oldest_user == -1) {
@@ -333,7 +387,7 @@ PyDoc_STRVAR(
     "\n"
     "   :arg name: Checkpoint name.\n"
     "   :arg context: ``bpy.context``.\n"
-    "   :return: Size of the snapshot in bytes.\n"
+    "   :return: The memory the snapshot holds, in bytes (see ``checkpoint_list``).\n"
     "   :rtype: int\n");
 static PyObject *py_checkpoint_push(PyObject * /*self*/, PyObject *args)
 {
@@ -357,9 +411,9 @@ static PyObject *py_checkpoint_push(PyObject * /*self*/, PyObject *args)
     drop_index(existing);
   }
   checkpoints().append({name, data});
-  const size_t size = data->undo_size;
   enforce_limits();
-  return PyLong_FromSize_t(size);
+  /* The limits never drop the newest checkpoint, so it is still the last. */
+  return PyLong_FromSize_t(held_bytes().last());
 }
 
 PyDoc_STRVAR(
@@ -424,17 +478,18 @@ PyDoc_STRVAR(
     py_checkpoint_list_doc,
     ".. function:: checkpoint_list()\n"
     "\n"
-    "   :return: ``[(name, size_in_bytes), ...]``, oldest first.\n"
+    "   :return: ``[(name, size_in_bytes), ...]``, oldest first. A size is the memory the\n"
+    "      checkpoint holds: its own data, and the arrays only checkpoints still use (split\n"
+    "      between those holding them). Arrays the file still uses are not copied and count\n"
+    "      nothing. The sizes sum to what the 4 GiB limit counts.\n"
     "   :rtype: list[tuple[str, int]]\n");
 static PyObject *py_checkpoint_list(PyObject * /*self*/, PyObject * /*args*/)
 {
   const Vector<Checkpoint> &list = checkpoints();
+  const Vector<size_t> held = held_bytes();
   PyObject *result = PyList_New(list.size());
   for (const int64_t i : list.index_range()) {
-    PyList_SET_ITEM(
-        result,
-        i,
-        Py_BuildValue("(sn)", list[i].name.c_str(), Py_ssize_t(list[i].data->undo_size)));
+    PyList_SET_ITEM(result, i, Py_BuildValue("(sn)", list[i].name.c_str(), Py_ssize_t(held[i])));
   }
   return result;
 }

@@ -196,10 +196,27 @@ void SculptIndex::foreach_leaf_in_sphere(const float3 &center,
   }
 }
 
+Vector<int> pbvh_leaves(const Span<bke::pbvh::MeshNode> nodes)
+{
+  Vector<int> leaves;
+  for (const int i : nodes.index_range()) {
+    if (is_leaf(nodes[i]) && !nodes[i].faces().is_empty()) {
+      leaves.append(i);
+    }
+  }
+  return leaves;
+}
+
 void SculptIndex::foreach_leaf_in_box(const Bounds<float3> &box,
                                       const FunctionRef<void(int leaf)> fn) const
 {
-  const Span<bke::pbvh::MeshNode> nodes = this->nodes();
+  agent::foreach_leaf_in_box(this->nodes(), box, fn);
+}
+
+void foreach_leaf_in_box(const Span<bke::pbvh::MeshNode> nodes,
+                         const Bounds<float3> &box,
+                         const FunctionRef<void(int leaf)> fn)
+{
   if (nodes.is_empty() || is_empty(box)) {
     return;
   }
@@ -295,8 +312,9 @@ static double world_box_distance(const Bounds<float3> &box,
   return std::max(0.0, std::sqrt(distance_sq) * (1.0 - 1e-9) - 1e-12);
 }
 
-void SculptIndex::foreach_leaf_nearest_world(
-    const double3 &point, const double4x4 &matrix, const FunctionRef<double(int, double)> fn) const
+void SculptIndex::foreach_leaf_nearest_world(const double3 &point,
+                                             const double4x4 &matrix,
+                                             const FunctionRef<double(int, double)> fn) const
 {
   const Span<bke::pbvh::MeshNode> nodes = this->nodes();
   if (nodes.is_empty()) {
@@ -447,8 +465,7 @@ void SculptIndex::update_after_edit(const Span<float3> source,
 int64_t SculptIndex::bytes() const
 {
   int64_t bytes = sizeof(*this) + slot.as_span().size_in_bytes() +
-                  loose_verts.as_span().size_in_bytes() +
-                  chunk_hashes_.as_span().size_in_bytes() +
+                  loose_verts.as_span().size_in_bytes() + chunk_hashes_.as_span().size_in_bytes() +
                   vert_to_edge_offsets_.as_span().size_in_bytes() +
                   vert_to_edge_indices_.as_span().size_in_bytes() +
                   /* The tree's face order. */
@@ -725,8 +742,7 @@ static PyObject *py_sculpt_gather(PyObject * /*self*/, PyObject *args, PyObject 
   }
   Vector<int> verts;
   SculptTarget target;
-  if (!read_indices(py_indices, *mesh, verts) || !sculpt_target(*mesh, layer_key, false, target))
-  {
+  if (!read_indices(py_indices, *mesh, verts) || !sculpt_target(*mesh, layer_key, false, target)) {
     return nullptr;
   }
   Array<float3> positions(verts.size());
@@ -929,7 +945,8 @@ static PyObject *py_sculpt_area_normal(PyObject * /*self*/, PyObject *args, PyOb
     for (int i = 0; i < 3; i++) {
       stretch += math::length_squared(inverse[i]);
     }
-    const double3 local_center = inverse * (center - double3(matrix[3][0], matrix[3][1], matrix[3][2]));
+    const double3 local_center = inverse *
+                                 (center - double3(matrix[3][0], matrix[3][1], matrix[3][2]));
     const double reach = radius * std::sqrt(stretch) * (1.0 + 1e-6) +
                          1e-6 * (1.0 + math::length(local_center));
     bool any = false;

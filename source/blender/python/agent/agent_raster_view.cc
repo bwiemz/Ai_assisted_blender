@@ -120,16 +120,24 @@ struct ClippedTri {
   int tri;
 };
 
-/** Clip the mesh triangles that cross the near plane (those fully inside are not listed). */
-static Vector<ClippedTri> clip_triangles(const Span<float4> clip,
-                                         const Span<ScreenVert> sv,
-                                         const Span<int3> tris,
-                                         const Span<int> corner_verts,
-                                         const int width,
-                                         const int height)
+/**
+ * Triangles per chunk of the passes over every triangle. Chunks are merged in order, so their
+ * results come out in triangle order however the threads run (the depth test keeps the first of
+ * two triangles at exactly the same depth).
+ */
+static constexpr int64_t TRI_CHUNK = 65536;
+
+/** Append the clipped parts of the triangles in \a range to \a result, in order. */
+static void clip_triangle_range(const Span<float4> clip,
+                                const Span<ScreenVert> sv,
+                                const Span<int3> tris,
+                                const Span<int> corner_verts,
+                                const IndexRange range,
+                                const int width,
+                                const int height,
+                                Vector<ClippedTri> &result)
 {
-  Vector<ClippedTri> result;
-  for (const int t : tris.index_range()) {
+  for (const int t : range) {
     int v[3];
     int inside = 0;
     for (int k = 0; k < 3; k++) {
@@ -183,6 +191,36 @@ static Vector<ClippedTri> clip_triangles(const Span<float4> clip,
                      t});
     }
   }
+}
+
+/** Clip the mesh triangles that cross the near plane (those fully inside are not listed). */
+static Vector<ClippedTri> clip_triangles(const Span<float4> clip,
+                                         const Span<ScreenVert> sv,
+                                         const Span<int3> tris,
+                                         const Span<int> corner_verts,
+                                         const int width,
+                                         const int height)
+{
+  const int64_t chunks = (tris.size() + TRI_CHUNK - 1) / TRI_CHUNK;
+  Array<Vector<ClippedTri>> parts(chunks);
+  threading::parallel_for(IndexRange(chunks), 1, [&](const IndexRange range) {
+    for (const int64_t chunk : range) {
+      clip_triangle_range(
+          clip,
+          sv,
+          tris,
+          corner_verts,
+          tris.index_range().slice(chunk * TRI_CHUNK,
+                                   std::min(TRI_CHUNK, tris.size() - chunk * TRI_CHUNK)),
+          width,
+          height,
+          parts[chunk]);
+    }
+  });
+  Vector<ClippedTri> result;
+  for (const Vector<ClippedTri> &part : parts) {
+    result.extend(part);
+  }
   return result;
 }
 
@@ -223,37 +261,83 @@ static void rasterize(const Span<ScreenVert> sv,
     return {{&c.v[0], &c.v[1], &c.v[2]}, c.weights, c.tri};
   };
 
-  /* Bin triangles by the bands their screen bounding box touches. */
-  Array<Vector<int>> band_tris(bands);
-  auto bin = [&](const int id) {
+  /* Bin triangles by the bands their screen bounding box touches, keeping their order in each
+   * band: the mesh triangles in order, then the clipped parts. Item `u` is mesh triangle `u`, or
+   * clipped part `u - tris.size()`. Each chunk of items counts its entries per band, the counts
+   * give each chunk its place in every band, and each chunk then writes its entries there. */
+  const int64_t items = tris.size() + clipped.size();
+  const auto id_of = [&](const int64_t u) {
+    return u < tris.size() ? int(u) : -1 - int(u - tris.size());
+  };
+  /** The bands item \a id touches; false when it is not drawn. */
+  const auto band_span = [&](const int id, int &r_b0, int &r_b1) {
     const Entry e = entry(id);
     const ScreenVert &a = *e.v[0], &b = *e.v[1], &c = *e.v[2];
     if (!a.valid || !b.valid || !c.valid) {
-      return;
+      return false;
     }
     const float ymin = std::min({a.y, b.y, c.y}), ymax = std::max({a.y, b.y, c.y});
     const float xmin = std::min({a.x, b.x, c.x}), xmax = std::max({a.x, b.x, c.x});
     if (ymax < 0.0f || ymin >= vb.height || xmax < 0.0f || xmin >= vb.width) {
-      return;
+      return false;
     }
-    const int b0 = std::max(0, to_pixel_floor(ymin) / band_height);
-    const int b1 = std::min(bands - 1, to_pixel_floor(ymax) / band_height);
-    for (int band = b0; band <= b1; band++) {
-      band_tris[band].append(id);
-    }
+    r_b0 = std::max(0, to_pixel_floor(ymin) / band_height);
+    r_b1 = std::min(bands - 1, to_pixel_floor(ymax) / band_height);
+    return true;
   };
-  for (const int t : tris.index_range()) {
-    bin(t);
+  const int64_t chunks = (items + TRI_CHUNK - 1) / TRI_CHUNK;
+  const auto chunk_range = [&](const int64_t chunk) {
+    return IndexRange(chunk * TRI_CHUNK, std::min(TRI_CHUNK, items - chunk * TRI_CHUNK));
+  };
+  /* Per chunk and band: the count, then where the chunk's entries in the band start. */
+  Array<int64_t> starts(chunks * bands, 0);
+  threading::parallel_for(IndexRange(chunks), 1, [&](const IndexRange range) {
+    for (const int64_t chunk : range) {
+      MutableSpan<int64_t> counts = starts.as_mutable_span().slice(chunk * bands, bands);
+      for (const int64_t u : chunk_range(chunk)) {
+        int b0, b1;
+        if (band_span(id_of(u), b0, b1)) {
+          for (int band = b0; band <= b1; band++) {
+            counts[band]++;
+          }
+        }
+      }
+    }
+  });
+  Array<int64_t> band_begin(bands + 1);
+  int64_t total = 0;
+  for (const int band : IndexRange(bands)) {
+    band_begin[band] = total;
+    for (const int64_t chunk : IndexRange(chunks)) {
+      const int64_t count = starts[chunk * bands + band];
+      starts[chunk * bands + band] = total;
+      total += count;
+    }
   }
-  for (const int i : clipped.index_range()) {
-    bin(-1 - i);
-  }
+  band_begin[bands] = total;
+  Array<int> band_tris(total);
+  threading::parallel_for(IndexRange(chunks), 1, [&](const IndexRange range) {
+    for (const int64_t chunk : range) {
+      MutableSpan<int64_t> next = starts.as_mutable_span().slice(chunk * bands, bands);
+      for (const int64_t u : chunk_range(chunk)) {
+        const int id = id_of(u);
+        int b0, b1;
+        if (band_span(id, b0, b1)) {
+          for (int band = b0; band <= b1; band++) {
+            band_tris[next[band]++] = id;
+          }
+        }
+      }
+    }
+  });
 
   threading::parallel_for(IndexRange(bands), 1, [&](const IndexRange range) {
     for (const int band : range) {
       const int y_begin = band * band_height;
       const int y_end = std::min(vb.height, y_begin + band_height);
-      for (const int id : band_tris[band]) {
+      for (const int id :
+           band_tris.as_span().slice(band_begin[band], band_begin[band + 1] - band_begin[band]))
+      {
         const Entry e = entry(id);
         const ScreenVert &a = *e.v[0], &b = *e.v[1], &c = *e.v[2];
         const float area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);

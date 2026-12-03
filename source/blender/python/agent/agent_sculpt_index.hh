@@ -139,6 +139,13 @@ class SculptIndex {
   Array<uint64_t> chunk_hashes_;
 };
 
+/** The leaves of a paint BVH's \a nodes that hold faces, by node index. */
+Vector<int> pbvh_leaves(Span<bke::pbvh::MeshNode> nodes);
+/** Every leaf of \a nodes whose bounds overlap \a box (touching counts), in no set order. */
+void foreach_leaf_in_box(Span<bke::pbvh::MeshNode> nodes,
+                         const Bounds<float3> &box,
+                         FunctionRef<void(int leaf)> fn);
+
 /** Whether \a index was built for \a mesh's present topology. */
 bool sculpt_index_matches(const SculptIndex &index, const Mesh &mesh);
 /**

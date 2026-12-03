@@ -87,7 +87,9 @@ def snapshot(
     """
     A contact sheet (one row per mode, one column per view) as base64 PNG.
 
-    :return: {"png_base64", "width", "height", "cells": [[view, mode], ...]}.
+    :return: {"png_base64", "width", "height", "cells": [[view, mode], ...], "wire_skipped"}:
+        ``wire_skipped`` names the objects with more edges than a cell has pixels, drawn without
+        their wire (it would cover them completely).
     """
     if not objects:
         raise ValueError("objects is empty; give at least one object name")
@@ -112,6 +114,7 @@ def snapshot(
         "width": info["width"],
         "height": info["height"],
         "cells": info["cells"],
+        "wire_skipped": info["wire_skipped"],
     }
 
 

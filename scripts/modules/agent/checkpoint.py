@@ -17,6 +17,13 @@ mode.
 At most 16 user checkpoints are kept (4 GiB in total); the oldest go first. Names starting with
 ``__`` are internal (transactions, the MCP bridge) and never count against that. Loading a file
 drops every checkpoint.
+
+A checkpoint does not copy mesh attributes and other large arrays the file uses: it shares them,
+so it costs only its own records (about 0.4 MB for an empty file) until an edit replaces an
+array. Then it keeps the old one: a stroke on a dense mesh makes each checkpoint taken before it
+hold one positions array (1.2 GB at 100M vertices). An array several checkpoints keep counts
+once, split between them. ``list`` reports these sizes, and the 4 GiB limit sums them when a
+checkpoint is pushed.
 """
 
 from __future__ import annotations
@@ -92,7 +99,12 @@ def drop(name: str) -> None:
 
 
 def list() -> builtins.list[tuple[str, int]]:  # shadows the builtin on purpose: agent.checkpoint.list()
-    """Return ``[(name, size_in_bytes), ...]``, oldest first."""
+    """
+    Return ``[(name, size_in_bytes), ...]``, oldest first.
+
+    A size is the memory the checkpoint holds: its own records, plus the arrays only checkpoints
+    still keep (split between them). Arrays the file still uses count nothing.
+    """
     return _agent.checkpoint_list()
 
 

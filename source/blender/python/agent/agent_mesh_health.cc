@@ -12,12 +12,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
+#include <mutex>
 #include <optional>
 
 #include "MEM_guardedalloc.h"
 
 #include "BLI_array.hh"
+#include "BLI_bounds_types.hh"
 #include "BLI_disjoint_set.hh"
+#include "BLI_enumerable_thread_specific.hh"
 #include "BLI_kdopbvh.hh"
 #include "BLI_map.hh"
 #include "BLI_math_geom_c.hh"
@@ -28,14 +32,15 @@
 #include "BLI_virtual_array.hh"
 
 #include "BKE_attribute.hh"
-#include "BKE_bvhutils.hh"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_mapping.hh"
+#include "BKE_paint_bvh.hh"
 
 #include "DNA_mesh_types.h"
 
 #include "agent_py_module.hh"
 #include "agent_py_util.hh"
+#include "agent_sculpt_index.hh"
 
 namespace blender::agent {
 
@@ -224,40 +229,136 @@ static bool self_isect_cb(void *userdata, const int index_a, const int index_b, 
                           i2);
 }
 
-/** Unique intersecting face pairs (sorted), up to the full count. */
-static Vector<int2> self_intersections(const Mesh &mesh)
+/** A BVH over \a tris (indices into the corner triangles), built as `Mesh::bvh_corner_tris` is. */
+static BVHTree *tri_tree(const SelfIsectData &data, const Span<int> tris)
+{
+  BVHTree *tree = BLI_bvhtree_new(int(tris.size()), 0.0f, 2, 6);
+  for (const int tri : tris) {
+    float co[3][3];
+    for (int k = 0; k < 3; k++) {
+      copy_v3_v3(co[k], data.positions[data.corner_verts[data.tris[tri][k]]]);
+    }
+    BLI_bvhtree_insert(tree, tri, co[0], 3);
+  }
+  BLI_bvhtree_balance(tree);
+  return tree;
+}
+
+/** Whether the box of corner triangle \a tri overlaps \a box (touching counts). */
+static bool tri_overlaps(const SelfIsectData &data, const int tri, const Bounds<float3> &box)
+{
+  Bounds<float3> b(data.positions[data.corner_verts[data.tris[tri][0]]]);
+  for (int k = 1; k < 3; k++) {
+    math::min_max(data.positions[data.corner_verts[data.tris[tri][k]]], b.min, b.max);
+  }
+  return !(b.min.x > box.max.x || b.min.y > box.max.y || b.min.z > box.max.z ||
+           b.max.x < box.min.x || b.max.y < box.min.y || b.max.z < box.min.z);
+}
+
+/**
+ * Unique intersecting face pairs (sorted), up to the full count.
+ *
+ * Found leaf by leaf over a paint BVH, the sculpt index's when \a index is given (its mutex is
+ * taken) and otherwise one built for the call: each leaf's triangles get a BVH of their own,
+ * overlapped with itself and with the triangles of every later leaf whose bounds overlap it that
+ * reach into it. A triangle's box lies inside its leaf's bounds, so every pair of triangles whose
+ * boxes overlap is tested once, as with one BVH over the whole mesh; but the leaves spread over
+ * every thread, and only a leaf's trees are held at a time instead of a tree of the whole mesh
+ * (7 GB at 25M faces).
+ */
+static Vector<int2> self_intersections(const Mesh &mesh, const std::shared_ptr<SculptIndex> &index)
 {
   if (mesh.faces_num == 0) {
     return {};
   }
-  const bke::BVHTreeFromMesh bvh = mesh.bvh_corner_tris();
-  if (bvh.tree == nullptr) {
-    return {};
+  const Span<float3> positions = mesh.vert_positions();
+  std::unique_lock<std::mutex> lock;
+  std::optional<bke::pbvh::Tree> own_tree;
+  Span<bke::pbvh::MeshNode> nodes;
+  if (index) {
+    lock = std::unique_lock<std::mutex>(index->mutex);
+    index->ensure_source(positions, "");
+    nodes = index->nodes();
   }
-  SelfIsectData data{
-      mesh.vert_positions(), mesh.corner_verts(), mesh.corner_tris(), mesh.corner_tri_faces()};
-  uint overlap_num = 0;
-  BVHTreeOverlap *overlap = BLI_bvhtree_overlap_self(bvh.tree, &overlap_num, self_isect_cb, &data);
+  else {
+    own_tree.emplace(bke::pbvh::Tree::from_mesh(mesh));
+    nodes = own_tree->nodes<bke::pbvh::MeshNode>();
+  }
+  const OffsetIndices<int> faces = mesh.faces();
+  const SelfIsectData data{
+      positions, mesh.corner_verts(), mesh.corner_tris(), mesh.corner_tri_faces()};
+  const Vector<int> leaves = pbvh_leaves(nodes);
 
-  Set<int2> pairs;
-  for (const uint i : IndexRange(overlap_num)) {
-    int a = data.tri_faces[overlap[i].indexA];
-    int b = data.tri_faces[overlap[i].indexB];
-    if (a > b) {
-      std::swap(a, b);
+  threading::EnumerableThreadSpecific<Vector<int2>> found;
+  threading::parallel_for(leaves.index_range(), 1, [&](const IndexRange range) {
+    Vector<int2> &pairs = found.local();
+    Vector<int> tris, others;
+    const auto collect = [&](BVHTreeOverlap *overlap, const uint overlap_num) {
+      for (const uint i : IndexRange(overlap_num)) {
+        const int a = data.tri_faces[overlap[i].indexA];
+        const int b = data.tri_faces[overlap[i].indexB];
+        pairs.append(a < b ? int2(a, b) : int2(b, a));
+      }
+      MEM_SAFE_DELETE(overlap);
+    };
+    for (const int leaf : leaves.as_span().slice(range)) {
+      const Bounds<float3> &bounds = nodes[leaf].bounds_;
+      tris.clear();
+      for (const int face : nodes[leaf].faces()) {
+        for (const int tri : bke::mesh::face_triangles_range(faces, face)) {
+          tris.append(tri);
+        }
+      }
+      BVHTree *tree = tri_tree(data, tris);
+      uint overlap_num = 0;
+      BVHTreeOverlap *overlap = BLI_bvhtree_overlap_ex(tree,
+                                                       tree,
+                                                       &overlap_num,
+                                                       self_isect_cb,
+                                                       const_cast<SelfIsectData *>(&data),
+                                                       0,
+                                                       BVH_OVERLAP_RETURN_PAIRS |
+                                                           BVH_OVERLAP_SELF);
+      collect(overlap, overlap_num);
+      foreach_leaf_in_box(nodes, bounds, [&](const int other) {
+        if (other <= leaf) {
+          return; /* Each pair of leaves once, and the leaf itself above. */
+        }
+        others.clear();
+        for (const int face : nodes[other].faces()) {
+          for (const int tri : bke::mesh::face_triangles_range(faces, face)) {
+            if (tri_overlaps(data, tri, bounds)) {
+              others.append(tri);
+            }
+          }
+        }
+        if (others.is_empty()) {
+          return;
+        }
+        BVHTree *other_tree = tri_tree(data, others);
+        uint other_num = 0;
+        BVHTreeOverlap *other_overlap = BLI_bvhtree_overlap_ex(tree,
+                                                               other_tree,
+                                                               &other_num,
+                                                               self_isect_cb,
+                                                               const_cast<SelfIsectData *>(&data),
+                                                               0,
+                                                               BVH_OVERLAP_RETURN_PAIRS);
+        collect(other_overlap, other_num);
+        BLI_bvhtree_free(other_tree);
+      });
+      BLI_bvhtree_free(tree);
     }
-    pairs.add(int2(a, b));
-  }
-  MEM_SAFE_DELETE(overlap);
+  });
 
   Vector<int2> result;
-  result.reserve(pairs.size());
-  for (const int2 &pair : pairs) {
-    result.append(pair);
+  for (const Vector<int2> &pairs : found) {
+    result.extend(pairs);
   }
   std::sort(result.begin(), result.end(), [](const int2 &x, const int2 &y) {
     return x[0] != y[0] ? x[0] < y[0] : x[1] < y[1];
   });
+  result.resize(std::unique(result.begin(), result.end()) - result.begin());
   return result;
 }
 
@@ -522,10 +623,12 @@ static PyObject *py_mesh_health(PyObject * /*self*/, PyObject *args, PyObject *k
   TopologyReport topo;
   Vector<int2> pairs;
   UVReport uv;
+  /* A dense mesh an agent sculpts has an index already: its tree saves building one. */
+  const std::shared_ptr<SculptIndex> index = check_self ? sculpt_index_find(*mesh) : nullptr;
   Py_BEGIN_ALLOW_THREADS;
   topo = topology_report(*mesh);
   if (check_self) {
-    pairs = self_intersections(*mesh);
+    pairs = self_intersections(*mesh, index);
   }
   if (uvs) {
     uv = uv_report(*mesh, *uvs, texture_size);

@@ -193,6 +193,8 @@ def run(faces: int, spatial: bool, out: Path, only: Sequence[str] = ()) -> dict[
         # stroke itself are noise here: a stroke allocates and frees gigabytes the allocator keeps.
         name = checkpoint.push("bench")
         _ = stroke()
+        bpy.context.view_layer.update()  # the evaluated mesh lets go of the old positions
+        result["checkpoint_reported_gb"] = dict(checkpoint.list())[name] / 1024**3
         holding = memory_gb()
         checkpoint.drop(name)
         result["checkpoint_held_gb"] = holding - memory_gb()
@@ -334,6 +336,7 @@ ROWS: tuple[tuple[str, tuple[str, ...], float, str], ...] = (
     ("`snapshot.multiview`, 4 views", ("snapshot_s",), 10.0, "s"),
     ("checkpoint push + restore", ("checkpoint_push_restore_s",), 2.0, "s"),
     ("checkpoint memory held through a stroke", ("checkpoint_held_gb",), math.nan, "GB"),
+    ("checkpoint size reported through a stroke", ("checkpoint_reported_gb",), math.nan, "GB"),
     ("one positions array", ("positions_gb",), math.inf, "GB"),
     ("save the .blend", ("save_s",), 90.0, "s"),
     ("reload the .blend (and evaluate it)", ("load_s",), 90.0, "s"),

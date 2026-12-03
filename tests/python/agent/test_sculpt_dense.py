@@ -22,7 +22,7 @@ import _agent
 import bmesh
 import bpy
 import numpy as np
-from agent import sculpt
+from agent import checkpoint, sculpt, snapshot
 from mathutils import Vector
 
 #: Brush settings per brush for the comparison: symmetry, front faces only, invert, pressure.
@@ -129,6 +129,53 @@ def small_vdm(side: int = 32) -> np.ndarray:
     centres = (np.arange(side) + 0.5) / side * 2.0 - 1.0
     x, y = np.meshgrid(centres, centres)
     return np.stack([0.1 * x, 0.05 * y, 0.3 * np.exp(-(x * x + y * y) / 0.2)], axis=-1).astype(np.float32)
+
+
+#: A's z and B's x in ``crossing_grids``: off every grid line, so no contact is degenerate.
+GRID_A_Z, GRID_B_X = 0.0071, 0.0133
+
+
+def crossing_grids(n: int, b_shift: float = 0.0) -> tuple[bpy.types.Object, list[tuple[int, int]]]:
+    """Two n x n quad grids over [-1, 1]: A in the plane z = GRID_A_Z, B in the plane
+    x = GRID_B_X + b_shift with its faces half a face along +y from A's. Returns the object and,
+    for b_shift 0, its intersecting face pairs: face j of A's column holding x = GRID_B_X crosses
+    faces j - 1 and j of B's row holding z = GRID_A_Z."""
+    t = np.linspace(-1.0, 1.0, n + 1)
+    i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
+    a_co = np.stack([t[i], t[j], np.full(i.shape, GRID_A_Z)], axis=-1).reshape(-1, 3)
+    b_co = np.stack([np.full(i.shape, GRID_B_X + b_shift), t[i] + 1.0 / n, t[j]], axis=-1).reshape(-1, 3)
+    fi, fj = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
+    corner = (fi * (n + 1) + fj).ravel()
+    quads = np.stack([corner, corner + n + 1, corner + n + 2, corner + 1], axis=-1)
+    mesh = bpy.data.meshes.new("Grids")
+    mesh.from_pydata(np.concatenate([a_co, b_co]).tolist(), [],
+                     np.concatenate([quads, quads + (n + 1) ** 2]).tolist())
+    mesh.update()
+    column = int((GRID_B_X + 1.0) * n / 2.0)
+    row = int((GRID_A_Z + 1.0) * n / 2.0)
+    pairs = [(column * n + j, n * n + jb * n + row)
+             for j in range(n) for jb in (j - 1, j) if 0 <= jb < n]
+    return link(mesh), sorted(pairs)
+
+
+def flat_grids(name: str, *sizes: int) -> bpy.types.Mesh:
+    """One mesh of n x n quad grids over [-0.9, 0.9] in the plane z = 0, one per size, in that
+    order (not linked to the scene)."""
+    co_parts: list[np.ndarray] = []
+    quad_parts: list[np.ndarray] = []
+    offset = 0
+    for n in sizes:
+        t = np.linspace(-0.9, 0.9, n + 1)
+        i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
+        co_parts.append(np.stack([t[i], t[j], np.zeros(i.shape)], axis=-1).reshape(-1, 3))
+        fi, fj = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
+        corner = (fi * (n + 1) + fj).ravel() + offset
+        quad_parts.append(np.stack([corner, corner + n + 1, corner + n + 2, corner + 1], axis=-1))
+        offset += (n + 1) ** 2
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(np.concatenate(co_parts).tolist(), [], np.concatenate(quad_parts).tolist())
+    mesh.update()
+    return mesh
 
 
 @contextmanager
@@ -351,6 +398,121 @@ class SculptDenseTest(unittest.TestCase):
         for a, b in zip(small, dense, strict=True):
             np.testing.assert_allclose(a, b, rtol=0.0, atol=1e-6)
 
+
+    def test_checkpoint_dense_round_trip(self) -> None:
+        """A stroke on a dense mesh inside a transaction that raises is undone exactly, and the
+        checkpoint holds one positions array: the one the stroke replaced."""
+        mesh = bpy.data.meshes.new("Dense")
+        _ = _agent.make_dense(mesh, int(sculpt.DENSE_FACES * 1.01))
+        obj = link(mesh)
+        _ = bpy.context.evaluated_depsgraph_get()
+        before = positions(obj)
+        pushed = held = -1
+        with self.assertRaises(checkpoint.RolledBack), checkpoint.transaction() as name:
+            pushed = dict(checkpoint.list())[name]
+            found = sculpt.stroke(obj, "DRAW", arc(0.3, 1.2, 0.2), 0.2, 0.8)
+            self.assertGreater(found["verts_moved"], 1000)
+            self.assertTrue(sculpt.index_info(obj)["built"])
+            bpy.context.view_layer.update()  # the evaluated mesh lets go of the old positions
+            held = dict(checkpoint.list())[name]
+            raise ValueError("undo the stroke")
+        # While the file used every array the checkpoint held nothing but its own written data;
+        # once the stroke wrote the positions it held the old ones too, and nothing else.
+        self.assertLess(pushed, before.nbytes // 10)
+        self.assertEqual(held - pushed, before.nbytes)
+        np.testing.assert_array_equal(positions(bpy.data.objects["Dense"]), before)
+
+    def test_checkpoint_limit_counts_shared_once(self) -> None:
+        """Checkpoints sharing an array count it once between them, and only once the file no
+        longer uses it: their sizes (what the 4 GiB limit sums) split it."""
+        # The file's own records (window manager, screens and so on) without the mesh.
+        _ = checkpoint.push("empty")
+        empty = dict(checkpoint.list())["empty"]
+        checkpoint.drop("empty")
+        mesh = bpy.data.meshes.new("Shared")
+        _ = _agent.make_dense(mesh, 200_000)
+        obj = link(mesh)
+        _ = bpy.context.evaluated_depsgraph_get()
+        array_bytes = positions(obj).nbytes
+        names = [checkpoint.push(f"shared_{k}") for k in range(3)]
+        try:
+            pushed = dict(checkpoint.list())
+            for n in names:  # the mesh's and object's own records, none of their arrays
+                self.assertGreater(pushed[n], empty)
+                self.assertLess(pushed[n] - empty, 16 * 1024)
+            found = sculpt.stroke(obj, "DRAW", arc(0.3, 1.2, 0.2), 0.2, 0.8)
+            self.assertGreater(found["verts_moved"], 100)
+            bpy.context.view_layer.update()
+            held = dict(checkpoint.list())
+            grown = [held[n] - pushed[n] for n in names]
+            self.assertAlmostEqual(sum(grown), array_bytes, delta=len(names))  # shares round down
+            for share in grown:
+                self.assertAlmostEqual(share, array_bytes / 3, delta=1)
+            # Dropping two leaves the third holding the whole array.
+            for n in names[:2]:
+                checkpoint.drop(n)
+            self.assertEqual(dict(checkpoint.list())[names[2]] - pushed[names[2]], array_bytes)
+        finally:
+            checkpoint.clear()
+
+    def test_self_intersections_across_leaves(self) -> None:
+        """Self-intersections are found leaf by leaf over a paint BVH: with a tree made for the
+        call, with the sculpt index, and after an edit the index has not seen."""
+        n = 400
+        obj, expected = crossing_grids(n, b_shift=3.0)
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+
+        def found() -> list[tuple[int, int]]:
+            result = _agent.mesh_health(mesh, max_pairs=10**6)["self_intersections"]
+            self.assertEqual(result["pairs"], len(result["sample"]))
+            return [(a, b) for a, b in result["sample"]]
+
+        self.assertEqual(found(), [])
+        with dense_faces(0):  # a mask stroke builds the index and moves nothing
+            _ = sculpt.stroke(obj, "MASK", [[1.0, 1.0, 0.0]], 0.05, 0.5)
+        info = sculpt.index_info(obj)
+        self.assertTrue(info["built"])
+        self.assertGreater(info["nodes"], 100)
+        co = positions(obj)
+        co[(n + 1) ** 2:, 0] -= 3.0  # B onto A, outside agent strokes
+        set_positions(obj, co)
+        self.assertEqual(len(expected), 2 * n - 1)
+        self.assertEqual(found(), expected)
+        sculpt.drop_index(obj)
+        self.assertEqual(found(), expected)
+
+    def test_snapshot_skips_wire_too_dense_to_see(self) -> None:
+        """A mesh with more edges than a cell has pixels is drawn without its wire (it would
+        cover the whole surface) and the result names it; a lighter mesh keeps its wire."""
+        meshes = [bpy.data.meshes.new(name) for name in ("Dense", "Light")]
+        _ = _agent.make_dense(meshes[0], 6_000)  # about 12k edges, over 64 x 64 pixels
+        _ = _agent.make_dense(meshes[1], 600)
+        dense, light = (link(mesh) for mesh in meshes)
+        size, out = 64, bpy.app.tempdir or "/tmp"
+        for obj, skipped in ((dense, ["Dense"]), (light, [])):
+            sheets = []
+            for wire in (True, False):
+                found = snapshot.multiview([obj], views=("front",), size=size, wire=wire,
+                                           filepath=f"{out}/wire_{obj.name}_{wire}.png")
+                self.assertEqual(found["wire_skipped"], skipped if wire else [])
+                image = bpy.data.images.load(found["filepath"])
+                pixels = np.empty(found["width"] * found["height"] * 4, dtype=np.float32)
+                image.pixels.foreach_get(pixels)
+                bpy.data.images.remove(image)
+                sheets.append(pixels)
+            self.assertEqual(np.array_equal(sheets[0], sheets[1]), bool(skipped), obj.name)
+
+    def test_raster_ties_keep_mesh_order(self) -> None:
+        """Where triangles tie exactly in depth the earlier one stays drawn, however the work is
+        split: two coplanar grids flattened to depth 0 show only the first grid's island."""
+        first = flat_grids("First", 300)
+        both = flat_grids("Both", 300, 401)  # then other triangles over the same square
+        flatten = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        drawn = [_agent.raster_view(mesh, flatten, 256, 256, "ISLANDS")
+                 for mesh in (first, both)]
+        self.assertEqual(len(both.loop_triangles), 2 * (300 * 300 + 401 * 401))
+        self.assertEqual(drawn[0], drawn[1])
 
 if __name__ == "__main__":
     unittest.main()

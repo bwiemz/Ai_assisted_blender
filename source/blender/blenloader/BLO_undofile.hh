@@ -27,6 +27,9 @@ struct MemFileSharedStorage {
    * Maps the address id to the shared data and corresponding sharing info..
    */
   Map<uint64_t, ImplicitSharingInfoAndData> sharing_info_by_address_id;
+  /* BlenderAgent: the approximate size of each shared array, by address id, so the agent's
+   * checkpoints can count an array they share with each other once. */
+  Map<uint64_t, size_t> size_by_address_id;
 
   ~MemFileSharedStorage();
 };

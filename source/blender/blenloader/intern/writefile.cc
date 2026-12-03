@@ -2403,6 +2403,8 @@ void BlendWriter::write_shared(const void *data,
       {
         /* The undo-step takes (shared) ownership of the data, which also makes it immutable. */
         sharing_info->add_user();
+        /* BlenderAgent: */
+        memfile.shared_storage->size_by_address_id.add(address_id, approximate_size_in_bytes);
         /* This size is an estimate, but good enough to count data with many users less. */
         memfile.size += approximate_size_in_bytes / sharing_info->strong_users();
         return;
