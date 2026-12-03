@@ -26,6 +26,7 @@ from . import checkpoint as _checkpoint
 from . import docs as _docs
 from . import health as _health
 from . import schema as _schema
+from . import skin as _skin
 from . import snapshot as _snapshot
 
 __all__ = (
@@ -34,6 +35,7 @@ __all__ = (
     "checkpoint",
     "mesh_health",
     "node_schema",
+    "qa_sheet",
     "resolve_object",
     "rna_schema",
     "snapshot",
@@ -41,6 +43,17 @@ __all__ = (
 
 #: Largest contact sheet returned to a client, in pixels (keeps MCP messages small).
 _MAX_SHEET_PIXELS = 4_000_000
+
+
+def _check_choice(name: str, value: object, choices: Sequence[str]) -> None:
+    """ValueError naming ``name`` unless ``value`` is one of ``choices`` (MCP callers send any JSON)."""
+    if value not in choices:
+        raise ValueError(f"{name} must be one of {', '.join(repr(c) for c in choices)}, not {value!r}")
+
+
+def _check_int_range(name: str, value: object, low: int, high: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ValueError(f"{name} must be an int from {low} to {high}, not {value!r}")
 
 
 def resolve_object(name: str) -> bpy.types.Object:
@@ -116,6 +129,51 @@ def snapshot(
         "cells": info["cells"],
         "wire_skipped": info["wire_skipped"],
     }
+
+
+def qa_sheet(
+    kind: Literal["poses", "expressions"],
+    objects: Sequence[str],
+    *,
+    armature: str | None = None,
+    size: int = 320,
+) -> dict[str, Any]:
+    """
+    A labelled QA sheet as base64 PNG: ``agent.snapshot.poses`` (every ``skin.ROM_HUMANOID`` pose
+    of the skinned ``objects`` on ``armature``) or ``agent.snapshot.expressions`` (each shape key
+    of ``objects[0]`` alone).
+
+    :return: {"png_base64", "width", "height", "panels"} (and "omitted" for expressions).
+    """
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    _check_choice("kind", kind, ("poses", "expressions"))
+    _check_int_range("size", size, 32, 1024)
+    resolved = [resolve_object(name) for name in objects]
+    if kind == "poses":
+        if armature is None:
+            raise ValueError("kind 'poses' needs armature: the name of the armature object")
+        rig = resolve_object(armature)
+        cells = len(_skin.ROM_HUMANOID)
+    else:
+        rig = None
+        key = getattr(resolved[0].data, "shape_keys", None)
+        cells = min(24, max(0, len(key.key_blocks) - 1)) if isinstance(key, bpy.types.Key) else 0
+    if cells * size * size > _MAX_SHEET_PIXELS:
+        raise ValueError(f"{cells} cells at {size} px exceed {_MAX_SHEET_PIXELS} pixels; lower size")
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_qa_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        if rig is not None:
+            info = _snapshot.poses(resolved, rig, size=size, filepath=str(path))
+        else:
+            info = _snapshot.expressions(resolved[0], size=size, filepath=str(path))
+        png = path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+    numbers = {key: value for key, value in info.items() if key != "filepath"}
+    return {"png_base64": base64.b64encode(png).decode("ascii"), **numbers}
 
 
 def node_schema(

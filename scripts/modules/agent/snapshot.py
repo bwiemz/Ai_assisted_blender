@@ -17,20 +17,33 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Iterable, Sequence
-from typing import Any
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
+from typing import Any, cast
 
 import _agent
 import bpy
 import numpy as np
-from mathutils import Matrix, Vector
+import numpy.typing as npt
+from mathutils import Euler, Matrix, Vector
 
+from ._posing import posing
 from ._result import returns
+from .image import grid as _image_grid
+from .image import text as _image_text
+from .image import write as _image_write
+from .schema import suggest
+from .skin import ROM_HUMANOID, BoneRotation, resolve_pose
 
 __all__ = (
     "MODES",
     "VIEWS",
+    "WIRE_MIN_EDGE_PX",
+    "compare",
+    "expressions",
     "multiview",
+    "poses",
+    "sheet",
     "view_matrices",
     "view_pixels",
 )
@@ -59,6 +72,10 @@ _BACKGROUND = (0.18, 0.18, 0.18, 1.0)
 #: Wire lines are drawn at this opacity so dense meshes keep their shading readable.
 _WIRE_COLOR = (0.0, 0.0, 0.0, 0.55)
 
+#: In each view, an object's wire is drawn only when the median length of its edges on screen is
+#: at least this many pixels: shorter edges cover the surface with lines and turn it black.
+WIRE_MIN_EDGE_PX = 4.0
+
 
 def _flatten(matrix: Matrix) -> list[float]:
     return [v for row in matrix for v in row]
@@ -81,6 +98,22 @@ def _world_bounds(objects: Sequence[bpy.types.Object], depsgraph: bpy.types.Deps
 def _cross(a: Vector, b: Vector) -> Vector:
     """3D cross product (``Vector.cross`` is typed to also return a float for 2D vectors)."""
     return Vector((a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x))
+
+
+def _median_edge_px(mesh: bpy.types.Mesh, object_to_clip: Matrix, size: int) -> float | None:
+    """The median length of ``mesh``'s edges in a ``size`` px view; None for no edges."""
+    if len(mesh.edges) == 0:
+        return None
+    co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    edges = np.empty(len(mesh.edges) * 2, dtype=np.int32)
+    mesh.edges.foreach_get("vertices", edges)
+    matrix = np.array(object_to_clip, dtype=np.float64)
+    # Orthographic: clip x and y are affine in the position, and w is 1.
+    xy = co.reshape(-1, 3).astype(np.float64) @ matrix[:2, :3].T
+    ends = xy[edges.reshape(-1, 2)]
+    lengths = np.linalg.norm(ends[:, 0] - ends[:, 1], axis=1) * (size * 0.5)
+    return float(np.median(lengths))
 
 
 def _view_projection(view: str, centre: Vector, radius: float) -> tuple[Matrix, Matrix]:
@@ -148,8 +181,9 @@ def view_pixels(
     """
     Render one view of the evaluated objects.
 
-    :param wire: Draw mesh edges on top (depth tested), except on meshes with more edges than
-        the view has pixels: their wire would cover them completely.
+    :param wire: Draw mesh edges on top (depth tested), except on meshes whose edges are shorter
+        than ``WIRE_MIN_EDGE_PX`` on screen (the median), or more than the view has pixels:
+        their wire would cover them, so they are drawn shaded only.
     :return: uint8 array of shape (size, size, 4), rows bottom first (Blender pixel order).
     """
     return _render(objects, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map)[0]
@@ -164,31 +198,42 @@ def _render(
     wire: bool,
     attribute: str | None,
     uv_map: str | None,
-) -> tuple[np.ndarray, list[str]]:
-    """``view_pixels``, and the names of the objects whose wire was too dense to draw."""
+    framing: Sequence[bpy.types.Object] | None = None,
+) -> tuple[np.ndarray, dict[str, float | None]]:
+    """
+    ``view_pixels``, and the objects whose wire was too dense to draw: name -> the median edge
+    length on screen in pixels (None when not measured: more edges than the view has pixels).
+    ``framing``: frame these objects' bounds instead of the drawn objects'.
+    """
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}; modes: {', '.join(MODES)}")
     objs = _resolve(objects)
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    centre, radius = _world_bounds(objs, depsgraph)
+    centre, radius = _world_bounds(list(framing) if framing else objs, depsgraph)
     view_matrix, projection = _view_projection(view, centre, radius)
 
     color = np.empty((size, size, 4), dtype=np.uint8)
     color[:, :] = [round(c * 255) for c in _BACKGROUND]
     depth = np.full(size * size, np.inf, dtype=np.float32)
-    wire_skipped: list[str] = []
+    wire_skipped: dict[str, float | None] = {}
     for index, obj in enumerate(objs):
         obj_eval = obj.evaluated_get(depsgraph)
         mesh = obj_eval.to_mesh()
         if mesh is None:
             continue
         try:
-            # More edges than pixels: lines a pixel or less long that cover the whole surface
-            # (a 25M-face mesh came out black), and most of the snapshot's time.
-            draw_wire = wire and len(mesh.edges) <= size * size
-            if wire and not draw_wire:
-                wire_skipped.append(obj.name)
             object_to_view = view_matrix @ obj_eval.matrix_world
+            draw_wire = wire
+            if wire:
+                # More edges than pixels: lines a pixel or less long that cover the whole
+                # surface (a 25M-face mesh came out black), and most of the snapshot's time;
+                # not measured. Otherwise the median edge on screen decides: a small dense head
+                # on a body is black too.
+                median = None if len(mesh.edges) > size * size else _median_edge_px(
+                    mesh, projection @ object_to_view, size)
+                if len(mesh.edges) > size * size or (median is not None and median < WIRE_MIN_EDGE_PX):
+                    draw_wire = False
+                    wire_skipped[obj.name] = None if median is None else round(median, 2)
             _agent.raster_view(
                 mesh,
                 _flatten(projection @ object_to_view),
@@ -227,7 +272,8 @@ def _save_png(pixels: np.ndarray, filepath: str) -> None:
 _snapshot_counter = 0
 
 
-@returns("filepath", "width", "height", "cells", "wire_skipped")
+@returns("filepath", "width", "height", "cells", "wire_skipped", "wire_notes",
+         nested={"wire_notes": ("*",), "wire_notes.*": ("median_edge_px", "views_skipped")})
 def multiview(
     objects: Iterable[bpy.types.Object | str],
     *,
@@ -245,12 +291,15 @@ def multiview(
     :param objects: Objects (or names); their evaluated geometry is drawn together.
     :param views: Names from ``VIEWS``.
     :param modes: Names from ``MODES``. ATTRIBUTE needs ``attribute``.
-    :param wire: Draw mesh edges on top (depth tested), except on meshes with more edges than a
-        cell has pixels: their wire would cover them completely, so they are drawn shaded only.
+    :param wire: Draw mesh edges on top (depth tested), except, in each view, on meshes whose
+        edges are shorter than ``WIRE_MIN_EDGE_PX`` on screen (the median), or more than a cell
+        has pixels: their wire would cover them, so they are drawn shaded only.
     :param filepath: PNG path; default ``<bpy.app.tempdir>/agent_snapshot_<n>.png``.
-    :return: {"filepath", "width", "height", "cells": [[view, mode], ...], "wire_skipped": [names]}
-        with cells in reading order (first row left to right, then the next row), and the objects
-        drawn without their wire.
+    :return: {"filepath", "width", "height", "cells": [[view, mode], ...], "wire_skipped": [names],
+        "wire_notes": {name: {"median_edge_px", "views_skipped": [views]}}} with cells in reading
+        order (first row left to right, then the next row), and the objects drawn without their
+        wire in some view: ``median_edge_px`` is the shortest median over those views (None when
+        not measured: more edges than a cell has pixels).
     """
     global _snapshot_counter
     objs = _resolve(objects)
@@ -260,11 +309,19 @@ def multiview(
     sheet = np.zeros((rows * size, cols * size, 4), dtype=np.uint8)
     cells: list[list[str]] = []
     wire_skipped: list[str] = []
+    wire_notes: dict[str, dict[str, Any]] = {}
     for r, mode in enumerate(modes):
         for c, view in enumerate(views):
             cell, skipped = _render(
                 objs, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map)
-            wire_skipped.extend(name for name in skipped if name not in wire_skipped)
+            for name, median in skipped.items():
+                if name not in wire_skipped:
+                    wire_skipped.append(name)
+                note = wire_notes.setdefault(name, {"median_edge_px": None, "views_skipped": []})
+                if view not in note["views_skipped"]:
+                    note["views_skipped"].append(view)
+                if median is not None and (note["median_edge_px"] is None or median < note["median_edge_px"]):
+                    note["median_edge_px"] = median
             # Row 0 is the top of the picture; pixel rows are stored bottom first.
             top = (rows - 1 - r) * size
             sheet[top:top + size, c * size:(c + 1) * size] = cell
@@ -275,4 +332,303 @@ def multiview(
         filepath = os.path.join(bpy.app.tempdir or "/tmp", f"agent_snapshot_{_snapshot_counter}.png")
     _save_png(sheet, filepath)
     return {"filepath": filepath, "width": cols * size, "height": rows * size, "cells": cells,
-            "wire_skipped": wire_skipped}
+            "wire_skipped": wire_skipped, "wire_notes": wire_notes}
+
+
+# --- Labelled QA sheets ------------------------------------------------------------------------
+
+#: The keys a ``sheet`` panel may have.
+PANEL_KEYS = ("objects", "view", "mode", "label", "armature", "pose", "shape_keys", "frame", "wire", "attribute",
+              "uv_map")
+#: Expression sheets show at most this many shape keys.
+_MAX_EXPRESSIONS = 24
+_LABEL_COLOR = (0.95, 0.95, 0.95, 1.0)
+
+
+def _objects_of(value: object, what: str) -> list[bpy.types.Object]:
+    """An object, a name, or a list of them, as objects; ValueError naming unknown names."""
+    items: list[object] = list(cast("Sequence[object]", value)) if isinstance(value, (list, tuple)) else [value]
+    found: list[bpy.types.Object] = []
+    for item in items:
+        if isinstance(item, bpy.types.Object):
+            found.append(item)
+        elif isinstance(item, str):
+            obj = bpy.data.objects.get(item)
+            if obj is None:
+                raise ValueError(f"{what}: no object {item!r}{suggest(item, bpy.data.objects.keys())}")
+            found.append(obj)
+        else:
+            raise TypeError(f"{what} must be objects or object names, not {type(item).__name__}")
+    if not found:
+        raise ValueError(f"{what} is empty")
+    return found
+
+
+def _pose_rotations(armature_obj: bpy.types.Object, pose: object, what: str) -> dict[str, Matrix]:
+    """A panel's ``pose`` (rotations, or a ``ROM_HUMANOID`` name) as local rotation matrices."""
+    if isinstance(pose, str):
+        if pose not in ROM_HUMANOID:
+            raise ValueError(f"{what}: no pose {pose!r} in ROM_HUMANOID{suggest(pose, ROM_HUMANOID)}")
+        pose = ROM_HUMANOID[pose]
+    if not isinstance(pose, Mapping):
+        raise TypeError(f"{what}: pose must be a ROM_HUMANOID name or {{bone: rotation}}, not {type(pose).__name__}")
+    resolved = resolve_pose(armature_obj, cast("Mapping[str, BoneRotation]", pose))
+    return {bone: Euler(tuple(math.radians(a) for a in xyz), 'XYZ').to_matrix() for bone, xyz in resolved.items()}
+
+
+@contextmanager
+def _panel_state(panel: Mapping[str, Any], objects: Sequence[bpy.types.Object], what: str) -> Generator[None]:
+    """Apply a panel's frame, shape keys and pose; put everything back afterwards."""
+    scene = bpy.context.scene
+    with ExitStack() as stack:
+        if panel.get("frame") is not None:
+            frame = panel["frame"]
+            if isinstance(frame, bool) or not isinstance(frame, (int, float)):
+                raise TypeError(f"{what}: frame must be a number, not {type(frame).__name__}")
+            old_frame, old_subframe = scene.frame_current, scene.frame_subframe
+            stack.callback(scene.frame_set, old_frame, subframe=old_subframe)
+            scene.frame_set(int(frame), subframe=float(frame) - int(frame))
+        shape_keys = panel.get("shape_keys")
+        if shape_keys:
+            if not isinstance(shape_keys, Mapping):
+                raise TypeError(f"{what}: shape_keys must be {{name: value}}, not {type(shape_keys).__name__}")
+            blocks: list[bpy.types.ShapeKey] = []
+            names: set[str] = set()
+            for obj in objects:
+                key = getattr(obj.data, "shape_keys", None)
+                if isinstance(key, bpy.types.Key):
+                    blocks.extend(key.key_blocks)
+                    names.update(key.key_blocks.keys())
+            values = cast("Mapping[str, object]", shape_keys)
+            for name in values:
+                if name not in names:
+                    raise ValueError(f"{what}: no shape key {name!r} on {', '.join(o.name for o in objects)}"
+                                     f"{suggest(str(name), names)}")
+            saved = [(block, block.value) for block in blocks if block.name in values]
+
+            def restore() -> None:
+                for block, value in saved:
+                    block.value = value
+
+            stack.callback(restore)
+            for block, _value in saved:
+                value = values[block.name]
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise TypeError(f"{what}: shape key {block.name!r} value must be a number, not {value!r}")
+                block.value = float(value)
+        armature = panel.get("armature")
+        if panel.get("pose") is not None:
+            if armature is None:
+                raise ValueError(f"{what}: pose needs an armature")
+            rig = _objects_of(armature, f"{what}: armature")[0]
+            rotations = _pose_rotations(rig, panel["pose"], what)
+            apply = stack.enter_context(posing(rig, None))
+            apply(rotations)
+        bpy.context.view_layer.update()
+        yield
+
+
+def _label_cell(pixels: np.ndarray, label: str, size: int) -> npt.NDArray[np.float32]:
+    """A rendered cell (uint8, bottom row first) as float RGBA, top row first, with its label on a
+    darkened strip at the top."""
+    cell = pixels[::-1].astype(np.float32) / 255.0
+    if label:
+        strip = max(12, size // 12)
+        cell[:strip, :, :3] *= 0.45
+        text_px = max(8, round(strip * 0.72))
+        cell = _image_text(cell, label, (4, (strip - math.ceil(text_px * 1.3)) // 2), origin="TOP", size_px=text_px,
+                          color=_LABEL_COLOR)
+    return cell
+
+
+def _assemble(cells: Sequence[npt.NDArray[np.float32]], columns: int, size: int, title: str | None,
+              filepath: str | None, labels: list[str]) -> dict[str, Any]:
+    """Lay ``cells`` out in rows of ``columns`` under a title row, and write the PNG."""
+    global _snapshot_counter
+    grid = _image_grid(cells, columns=columns, origin="TOP", pad=0, background=_BACKGROUND)
+    if title:
+        row = max(20, size // 8)
+        heading = np.empty((row, grid.shape[1], 4), dtype=np.float32)
+        heading[...] = (0.08, 0.08, 0.08, 1.0)
+        text_px = max(10, round(row * 0.6))
+        heading = _image_text(heading, title, (6, (row - math.ceil(text_px * 1.3)) // 2), origin="TOP",
+                             size_px=text_px, color=_LABEL_COLOR)
+        grid = np.concatenate((heading, grid))
+    if filepath is None:
+        _snapshot_counter += 1
+        filepath = os.path.join(bpy.app.tempdir or "/tmp", f"agent_sheet_{_snapshot_counter}.png")
+    written = _image_write(filepath, grid, origin="TOP")
+    return {"filepath": str(written), "width": int(grid.shape[1]), "height": int(grid.shape[0]), "panels": labels}
+
+
+def _positive_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive int, not {value!r}")
+    return value
+
+
+def _check_size(size: object) -> int:
+    if isinstance(size, bool) or not isinstance(size, int):
+        raise TypeError(f"size must be an int, not {type(size).__name__}")
+    if size < 32:
+        raise ValueError(f"size must be at least 32, not {size}")
+    return size
+
+
+@returns("filepath", "width", "height", "panels")
+def sheet(panels: Sequence[Mapping[str, Any]], *, columns: int | None = None, size: int = 384,
+          title: str | None = None, filepath: str | None = None) -> dict[str, Any]:
+    """
+    A labelled QA sheet: one cell per panel, each its own view of its own objects, in any pose.
+
+    Each panel is a dict:
+
+    - ``objects`` (required): objects or names, drawn together and framed on their bounds;
+    - ``view`` (default ``"front"``, from ``VIEWS``) and ``mode`` (default ``"CLAY"``, from ``MODES``);
+    - ``label``: the text on the cell's darkened top strip (default ``"<view> <mode>"``);
+    - ``armature`` with ``pose``: bone rotations as ``skin.resolve_pose`` takes them (local Euler
+      degrees or anatomical motions), or a name from ``skin.ROM_HUMANOID``; other bones go to rest;
+    - ``shape_keys``: ``{name: value}`` on the panel's objects;
+    - ``frame``: the scene frame;
+    - ``wire`` (default False), ``attribute`` and ``uv_map``, as for ``multiview``.
+
+    Pose, shape keys and frame are applied for their panel only and put back exactly afterwards.
+
+    :param columns: Cells per row; default about square.
+    :param size: Pixels per cell side.
+    :param title: A row of text above the cells.
+    :param filepath: PNG path; default ``<bpy.app.tempdir>/agent_sheet_<n>.png``.
+    :return: {"filepath", "width", "height", "panels": [labels]}, panels in reading order.
+    :raises ValueError: No panels, a panel without objects, or an unknown key, view, mode, object,
+        bone, pose or shape key (each names the panel).
+    """
+    if isinstance(panels, Mapping) or not isinstance(panels, Sequence):  # pyright: ignore[reportUnnecessaryIsInstance] (callers send any JSON)
+        raise TypeError("panels must be a list of panel dicts")
+    if not panels:
+        raise ValueError("sheet needs at least one panel")
+    cell_size = _check_size(size)
+    per_row = _positive_int("columns", columns) if columns is not None else math.ceil(math.sqrt(len(panels)))
+    cells, labels = _render_panels(panels, cell_size, None)
+    return _assemble(cells, min(per_row, len(cells)), cell_size, title, filepath, labels)
+
+
+def _render_panels(panels: Sequence[Mapping[str, Any]], cell_size: int, framing: Sequence[bpy.types.Object] | None
+                   ) -> tuple[list[npt.NDArray[np.float32]], list[str]]:
+    """Each panel rendered and labelled, top row first; ``framing``: frame all on these objects."""
+    cells: list[npt.NDArray[np.float32]] = []
+    labels: list[str] = []
+    for index, panel in enumerate(panels):
+        what = f"panel {index}"
+        if not isinstance(panel, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance] (callers send any JSON)
+            raise TypeError(f"{what} must be a dict, not {type(panel).__name__}")
+        unknown = [key for key in panel if key not in PANEL_KEYS]
+        if unknown:
+            raise ValueError(f"{what}: unknown key {unknown[0]!r}{suggest(str(unknown[0]), PANEL_KEYS)}; "
+                             f"keys: {', '.join(PANEL_KEYS)}")
+        if "objects" not in panel:
+            raise ValueError(f"{what} has no objects")
+        objs = _objects_of(panel["objects"], f"{what}: objects")
+        view = str(panel.get("view", "front"))
+        mode = str(panel.get("mode", "CLAY"))
+        label = str(panel.get("label", f"{view} {mode}"))
+        with _panel_state(panel, objs, what):
+            pixels, _skipped = _render(objs, view, mode, size=cell_size, wire=bool(panel.get("wire", False)),
+                                       attribute=panel.get("attribute"), uv_map=panel.get("uv_map"),
+                                       framing=framing)
+        cells.append(_label_cell(pixels, label, cell_size))
+        labels.append(label)
+    return cells, labels
+
+
+@returns("filepath", "width", "height", "panels")
+def poses(mesh_obj: bpy.types.Object | str | Sequence[bpy.types.Object | str], armature_obj: bpy.types.Object | str,
+          poses: Mapping[str, Mapping[str, Any]] | None = None, *, views: Sequence[str] = ("front",),
+          mode: str = "CLAY", size: int = 320, filepath: str | None = None) -> dict[str, Any]:
+    """
+    A sheet of the skinned mesh in each pose: one row per pose, one column per view (with one
+    view, up to five poses a row). Labels read ``"<pose> <view>"``.
+
+    :param mesh_obj: The skinned mesh, or several objects (body, clothes) drawn together.
+    :param poses: ``{name: {bone: rotation}}`` as ``skin.check_deformation`` takes them; None for
+        ``ROM_HUMANOID``.
+    :return: As ``sheet``.
+    :raises ValueError: For bones the armature lacks (``ROM_HUMANOID`` needs the UE5 humanoid bones).
+    """
+    objects = _objects_of(mesh_obj, "mesh_obj")
+    rig = _objects_of(armature_obj, "armature_obj")[0]
+    chosen = ROM_HUMANOID if poses is None else poses
+    if not chosen:
+        raise ValueError("poses is empty")
+    panels = [{"objects": objects, "armature": rig, "pose": rotations, "view": view, "mode": mode,
+               "label": f"{name} {view}"} for name, rotations in chosen.items() for view in views]
+    if not panels:
+        raise ValueError("views is empty")
+    columns = len(views) if len(views) > 1 else min(5, len(panels))
+    return sheet(panels, columns=columns, size=size, title=f"Poses: {rig.name}", filepath=filepath)
+
+
+@returns("filepath", "width", "height", "panels", "omitted")
+def expressions(obj: bpy.types.Object | str, shapes: Sequence[str] | Mapping[str, float] | None = None, *,
+                view: str = "front", size: int = 256, filepath: str | None = None) -> dict[str, Any]:
+    """
+    A sheet of facial expressions: one cell per shape key, set alone (every other key at 0).
+
+    :param shapes: Names (each at 1.0), ``{name: value}``, or None for every key but the basis
+        (at most 24; the rest are listed in ``omitted``).
+    :return: As ``sheet``, plus ``omitted``: the keys left out. Labels are the key's name, with
+        its value when that is not 1.
+    :raises ValueError: The object has no shape keys, or an unknown key name.
+    """
+    target = _objects_of(obj, "obj")[0]
+    key = getattr(target.data, "shape_keys", None)
+    if not isinstance(key, bpy.types.Key) or len(key.key_blocks) < 2:
+        raise ValueError(f"{target.name!r} has no shape keys besides the basis")
+    basis = key.reference_key.name
+    names = [block.name for block in key.key_blocks if block.name != basis]
+    omitted: list[str] = []
+    if shapes is None:
+        chosen = {name: 1.0 for name in names[:_MAX_EXPRESSIONS]}
+        omitted = names[_MAX_EXPRESSIONS:]
+    elif isinstance(shapes, Mapping):
+        chosen = {str(name): float(value) for name, value in shapes.items()}
+    elif isinstance(shapes, str):
+        raise TypeError("shapes must be a list of names or {name: value}, not one string")
+    else:
+        chosen = dict.fromkeys((str(name) for name in shapes), 1.0)
+    for name in chosen:
+        if name not in names:
+            raise ValueError(f"{target.name!r} has no shape key {name!r}{suggest(name, names)}")
+    if not chosen:
+        raise ValueError("shapes is empty")
+    panels = [{"objects": [target], "view": view, "label": name if value == 1.0 else f"{name} {value:g}",
+               "shape_keys": {**dict.fromkeys(names, 0.0), name: value}} for name, value in chosen.items()]
+    info = dict(sheet(panels, columns=min(6, len(panels)), size=size, title=f"Expressions: {target.name}",
+                      filepath=filepath))
+    info["omitted"] = omitted
+    return info
+
+
+@returns("filepath", "width", "height", "panels")
+def compare(before: bpy.types.Object | str | Sequence[bpy.types.Object | str],
+            after: bpy.types.Object | str | Sequence[bpy.types.Object | str], *,
+            views: Sequence[str] = ("front", "right"), mode: str = "CLAY", labels: tuple[str, str] = ("before", "after"),
+            size: int = 384, filepath: str | None = None) -> dict[str, Any]:
+    """
+    Before and after, framed together so that sizes compare: the first row is ``before`` in each
+    view, the second ``after``. Labels read ``"<label> <view>"``.
+
+    :param before: Objects (or names) drawn in the first row.
+    :param after: Objects drawn in the second row.
+    :return: As ``sheet``.
+    """
+    first = _objects_of(before, "before")
+    second = _objects_of(after, "after")
+    if len(cast("Sequence[object]", labels)) != 2:
+        raise ValueError(f"labels must be two strings, not {labels!r}")
+    if not views:
+        raise ValueError("views is empty")
+    cell_size = _check_size(size)
+    panels = [{"objects": objects, "view": view, "mode": mode, "label": f"{label} {view}"}
+              for objects, label in ((first, labels[0]), (second, labels[1])) for view in views]
+    cells, names = _render_panels(panels, cell_size, [*first, *second])
+    return _assemble(cells, len(views), cell_size, None, filepath, names)

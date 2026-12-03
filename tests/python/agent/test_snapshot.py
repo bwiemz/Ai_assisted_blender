@@ -20,6 +20,7 @@ import agent
 import bpy
 import mathutils
 import numpy as np
+from test_skin import TWO_BONES, armature, mesh_object, pose_bones
 
 BACKGROUND = np.array([46, 46, 46, 255], dtype=np.uint8)
 
@@ -238,3 +239,171 @@ class RasterEdgeCaseTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             _ = _agent.raster_view(mesh, [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0],
                                    16, 16, "CLAY", depth_buffer=depth)
+
+
+def ico(subdivisions: int, radius: float, z: float = 0.0) -> bpy.types.Object:
+    """An icosphere (Blender's subdivisions: 2 gives 80 faces, each step four times as many)."""
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=subdivisions, radius=radius, location=(0.0, 0.0, z))
+    obj = bpy.context.active_object
+    assert obj is not None
+    return obj
+
+
+def darkened(wired: np.ndarray, plain: np.ndarray) -> np.ndarray:
+    """Pixels the wire darkened."""
+    return wired[:, :, :3].astype(int).sum(axis=2) < plain[:, :, :3].astype(int).sum(axis=2) - 30
+
+
+class WireDensityTest(unittest.TestCase):
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_dense_head_wire_not_black(self) -> None:
+        # A 0.12 m head of 20,480 faces on a 1.8 m body: 30,720 edges, fewer than the 102,400
+        # pixels of a 320 px cell, but each well under a pixel long in the frame.
+        body, _mesh = add_cube(location=(0.0, 0.0, 0.9))
+        body.scale = (0.2, 0.12, 0.9)
+        head = ico(6, 0.06, z=1.9)
+        assert isinstance(head.data, bpy.types.Mesh)
+        self.assertEqual(len(head.data.polygons), 20_480)
+        bpy.context.view_layer.update()
+
+        # The head's disc in the view (rows bottom first), from the same framing.
+        corners = [obj.matrix_world @ mathutils.Vector(c) for obj in (body, head) for c in obj.bound_box]
+        lo = [min(c[i] for c in corners) for i in range(3)]
+        hi = [max(c[i] for c in corners) for i in range(3)]
+        view, projection = agent.snapshot.view_matrices(lo, hi, "front")
+        clip = projection @ view @ mathutils.Vector((0.0, 0.0, 1.9, 1.0))
+        cx, cy, r = (clip.x + 1.0) * 160.0, (clip.y + 1.0) * 160.0, 0.06 * projection[0][0] * 160.0
+        rows, columns = np.mgrid[0:320, 0:320]
+        on_head = (columns + 0.5 - cx) ** 2 + (rows + 0.5 - cy) ** 2 < (0.85 * r) ** 2
+        self.assertGreater(int(on_head.sum()), 50)
+
+        # view_pixels: the head is shaded, its wire not drawn; the body's long edges still are.
+        plain = agent.snapshot.view_pixels([body, head], "front", "CLAY", size=320)
+        wired = agent.snapshot.view_pixels([body, head], "front", "CLAY", size=320, wire=True)
+        self.assertLess(float(darkened(wired, plain)[on_head].mean()), 0.02)
+        self.assertGreater(int(darkened(wired, plain).sum()), 100)
+
+        with tempfile.TemporaryDirectory() as folder:
+            info = agent.snapshot.multiview([body, head], views=("front",), size=320,
+                                            filepath=os.path.join(folder, "s.png"))
+        notes = info["wire_notes"]
+        self.assertEqual(list(notes), [head.name])
+        self.assertEqual(notes[head.name]["views_skipped"], ["front"])
+        self.assertLess(notes[head.name]["median_edge_px"], agent.snapshot.WIRE_MIN_EDGE_PX)
+        self.assertEqual(info["wire_skipped"], [head.name])
+
+    def test_coarse_sphere_keeps_its_wire(self) -> None:
+        sphere = ico(4, 1.0)
+        assert isinstance(sphere.data, bpy.types.Mesh)
+        self.assertEqual(len(sphere.data.polygons), 1_280)
+        with tempfile.TemporaryDirectory() as folder:
+            info = agent.snapshot.multiview([sphere], views=("front",), size=320,
+                                            filepath=os.path.join(folder, "s.png"))
+        self.assertEqual((info["wire_notes"], info["wire_skipped"]), ({}, []))
+        plain = agent.snapshot.view_pixels([sphere], "front", "CLAY", size=320)
+        wired = agent.snapshot.view_pixels([sphere], "front", "CLAY", size=320, wire=True)
+        self.assertGreater(int(darkened(wired, plain).sum()), 1000)
+
+
+class QaSheetTest(unittest.TestCase):
+    folder: str
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = self.enterContext(tempfile.TemporaryDirectory())
+
+    def read(self, path: str) -> np.ndarray:
+        return agent.image.read(path, origin="TOP")
+
+    def test_sheet_labels_and_restores_pose(self) -> None:
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 33, True)])
+        rig = armature("Rig", TWO_BONES)
+        agent.skin.bind(body, rig)
+        body.shape_key_add(name="Basis")
+        bulge = body.shape_key_add(name="Bulge")
+        bulge.value = 0.3
+        bulge_value = bulge.value  # 0.3 as a float32
+        bones = pose_bones(rig)
+        bones["upper"].rotation_mode = 'XYZ'
+        bones["upper"].rotation_euler = (0.1, 0.2, 0.3)
+        bones["lower"].location = (0.0, 0.05, 0.0)
+        before = {pb.name: (pb.location.copy(), pb.rotation_euler.copy(), pb.rotation_quaternion.copy())
+                  for pb in bones}
+        frame = bpy.context.scene.frame_current
+        info = agent.snapshot.sheet([
+            {"objects": [body.name], "armature": rig.name, "pose": {"upper": (90.0, 0.0, 0.0)}, "label": "bent",
+             "shape_keys": {"Bulge": 1.0}, "frame": frame + 5},
+            {"objects": [body], "armature": rig, "pose": {"upper": (-90.0, 0.0, 0.0)}, "view": "right"},
+        ], size=128, title="Two poses", filepath=os.path.join(self.folder, "sheet.png"))
+        self.assertEqual(info["width"], 2 * 128)
+        self.assertGreater(info["height"], 128)
+        self.assertLess(info["height"], 2 * 128)
+        self.assertEqual(info["panels"], ["bent", "right CLAY"])
+        pixels = self.read(info["filepath"])
+        self.assertEqual(pixels.shape[:2], (info["height"], info["width"]))
+        after = {pb.name: (pb.location.copy(), pb.rotation_euler.copy(), pb.rotation_quaternion.copy())
+                 for pb in bones}
+        self.assertEqual(after, before)
+        self.assertEqual(bulge.value, bulge_value)
+        self.assertEqual(bpy.context.scene.frame_current, frame)
+        # The two poses differ, so the cells differ.
+        title = info["height"] - 128
+        left, right = pixels[title:, :128], pixels[title:, 128:]
+        self.assertFalse(np.allclose(left, right))
+
+    def test_sheet_rejects_bad_panels(self) -> None:
+        cube, _mesh = add_cube()
+        for panels, words in (([], "panel"), ([{"view": "front"}], "objects"),
+                              ([{"objects": [cube.name], "pose": "arms_up"}], "armature"),
+                              ([{"objects": [cube.name], "shape_keys": {"Smile": 1.0}}], "Smile"),
+                              ([{"objects": [cube.name], "viwe": "front"}], "view")):
+            with self.subTest(panels=panels), self.assertRaises((TypeError, ValueError)) as caught:
+                _ = agent.snapshot.sheet(panels, filepath=os.path.join(self.folder, "x.png"))
+            self.assertIn(words, str(caught.exception))
+
+    def test_expressions_lists_keys(self) -> None:
+        head = agent.retopo.anime_head()
+        names = ["jawOpen", "eyeBlinkLeft", "mouthSmileLeft", "browInnerUp"]
+        added = agent.rig.add_arkit_shapes(head, only=names)
+        self.assertEqual(sorted(added), sorted(names))
+        mesh = head.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        key = mesh.shape_keys
+        assert key is not None
+        values = [block.value for block in key.key_blocks]
+        info = agent.snapshot.expressions(head, size=96, filepath=os.path.join(self.folder, "faces.png"))
+        self.assertEqual(sorted(info["panels"]), sorted(names))
+        self.assertEqual(info["omitted"], [])
+        self.assertEqual([block.value for block in key.key_blocks], values)
+        some = agent.snapshot.expressions(head, {"jawOpen": 0.5}, size=96,
+                                          filepath=os.path.join(self.folder, "jaw.png"))
+        self.assertEqual(some["panels"], ["jawOpen 0.5"])
+
+    def test_poses_default_rom(self) -> None:
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 17, True)])
+        rig = armature("Rig", TWO_BONES)
+        agent.skin.bind(body, rig)
+        info = agent.snapshot.poses(body, rig, {"bend": {"upper": (60.0, 0.0, 0.0)}, "rest": {}},
+                                    views=("front", "right"), size=64, filepath=os.path.join(self.folder, "p.png"))
+        self.assertEqual(info["panels"], ["bend front", "bend right", "rest front", "rest right"])
+        self.assertEqual((info["width"], info["height"] > 2 * 64), (2 * 64, True))
+        with self.assertRaises(ValueError) as caught:
+            _ = agent.snapshot.poses(body, rig, size=64, filepath=os.path.join(self.folder, "rom.png"))
+        self.assertIn("upperarm_l", str(caught.exception))  # ROM_HUMANOID needs a humanoid rig
+
+    def test_compare_layout(self) -> None:
+        before, _mesh = add_cube()
+        after, _mesh = add_cube(location=(0.0, 0.0, 0.0))
+        after.scale = (1.5, 1.0, 1.0)
+        info = agent.snapshot.compare(before, after, size=64, filepath=os.path.join(self.folder, "c.png"))
+        self.assertEqual(info["panels"], ["before front", "before right", "after front", "after right"])
+        self.assertEqual((info["width"], info["height"]), (2 * 64, 2 * 64))
+        pixels = self.read(info["filepath"])
+        # Framed together: the wider "after" cube covers more of its front cell than "before" does.
+        covered = np.any(np.abs(pixels[..., :3] - BACKGROUND[:3] / 255.0) > 0.02, axis=2)
+        self.assertGreater(int(covered[64:, :64].sum()), int(covered[:64, :64].sum()) + 100)

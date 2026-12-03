@@ -41,7 +41,6 @@ import numpy as np
 import numpy.typing as npt
 
 from .schema import suggest
-from .texture._png import write_png
 
 ORIGINS = ("TOP", "BOTTOM")
 
@@ -174,6 +173,9 @@ def write(path: str | Path, pixels: npt.ArrayLike, *, origin: str, bit_depth: in
     :return: The path written.
     :raises ValueError: A bad origin, shape or bit depth, or values that are not finite.
     """
+    # Here, not at the top: importing agent.texture imports agent.snapshot, which imports this module.
+    from .texture._png import write_png
+
     _check_origin(origin)
     target = _check_path("path", path)
     array = np.asarray(pixels, dtype=np.float32)

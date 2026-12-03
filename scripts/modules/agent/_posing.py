@@ -40,7 +40,7 @@ def _follows_control(constraint: bpy.types.Constraint, armature_obj: bpy.types.O
 
 
 @contextmanager
-def posing(armature_obj: bpy.types.Object, mesh_obj: bpy.types.Object) -> Generator[Callable[[Rotations], None]]:
+def posing(armature_obj: bpy.types.Object, mesh_obj: bpy.types.Object | None) -> Generator[Callable[[Rotations], None]]:
     """
     Pose ``armature_obj`` freely and evaluate only its deformation of ``mesh_obj``.
 
@@ -48,8 +48,9 @@ def posing(armature_obj: bpy.types.Object, mesh_obj: bpy.types.Object) -> Genera
     and every other bone to rest, as forward kinematics: IK constraints, constraints making a
     bone follow a non-deform bone (a control) and the posed bones' own constraints are muted;
     others (such as twist bones following their limb) keep their state. While posing, the
-    armature is in Pose Position and the mesh's other modifiers are hidden. Afterwards the pose
-    channels, constraint mutes, modifier visibility and pose position are restored exactly.
+    armature is in Pose Position and the mesh's other modifiers are hidden (with ``mesh_obj``
+    None, as for pictures, no modifier is touched). Afterwards the pose channels, constraint
+    mutes, modifier visibility and pose position are restored exactly.
 
     :raises TypeError: If ``armature_obj`` is not an armature.
     :raises ValueError: If the armature has no pose (it is not in the view layer).
@@ -66,7 +67,7 @@ def posing(armature_obj: bpy.types.Object, mesh_obj: bpy.types.Object) -> Genera
     axis_angles = np.zeros(len(pose.bones) * 4, dtype=np.float32)
     pose.bones.foreach_get("rotation_axis_angle", axis_angles)
     mutes = {(pb.name, c.name): c.mute for pb in pose.bones for c in pb.constraints}
-    shown = {m.name: m.show_viewport for m in mesh_obj.modifiers}
+    shown = {m.name: m.show_viewport for m in mesh_obj.modifiers} if mesh_obj is not None else {}
     position = data.pose_position
     deform = {b.name for b in data.bones if b.use_deform}
 
@@ -82,7 +83,7 @@ def posing(armature_obj: bpy.types.Object, mesh_obj: bpy.types.Object) -> Genera
 
     try:
         # Only the armature deforms: other modifiers could change the vertex count.
-        for m in mesh_obj.modifiers:
+        for m in mesh_obj.modifiers if mesh_obj is not None else ():
             if not (isinstance(m, bpy.types.ArmatureModifier) and m.object == armature_obj):
                 m.show_viewport = False
         data.pose_position = 'POSE'
@@ -93,7 +94,7 @@ def posing(armature_obj: bpy.types.Object, mesh_obj: bpy.types.Object) -> Genera
             for c in pb.constraints:
                 c.mute = mutes[(pb.name, c.name)]
         pose.bones.foreach_set("rotation_axis_angle", axis_angles)
-        for m in mesh_obj.modifiers:
+        for m in mesh_obj.modifiers if mesh_obj is not None else ():
             m.show_viewport = shown[m.name]
         data.pose_position = position
         bpy.context.view_layer.update()

@@ -97,7 +97,7 @@ async def run(port: int, checks: Checks) -> None:
         _ = await session.initialize()
         tools = {t.name: t for t in (await session.list_tools()).tools}
         for name in ("agent_mesh_health", "agent_snapshot", "agent_node_schema", "agent_rna_schema",
-                     "agent_build_node_tree", "agent_checkpoint", "agent_api_reference"):
+                     "agent_build_node_tree", "agent_checkpoint", "agent_api_reference", "agent_qa_sheet"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -113,6 +113,20 @@ async def run(port: int, checks: Checks) -> None:
         images = [c for c in snap.content if isinstance(c, ImageContent)]
         size = struct.unpack(">II", base64.b64decode(images[0].data)[16:24]) if images else None
         checks.check(not snap.isError and size == (128, 64), f"snapshot is a 128x64 PNG (got {size})")
+
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nbpy.ops.mesh.primitive_plane_add()\nface = bpy.context.active_object\n"
+            "face.name = 'QaFace'\nface.shape_key_add(name='Basis')\n"
+            "for name in ('Smile', 'Blink'):\n    face.shape_key_add(name=name).data[0].co.z = 0.5\n"
+            "result = {}")}))
+        qa = await session.call_tool("agent_qa_sheet", {"kind": "expressions", "objects": ["QaFace"], "size": 64})
+        qa_images = [c for c in qa.content if isinstance(c, ImageContent)]
+        qa_texts = [json.loads(c.text) for c in qa.content if isinstance(c, TextContent) and c.text.startswith("{")]
+        checks.check(not qa.isError and len(qa_images) == 1 and bool(qa_texts)
+                     and qa_texts[0].get("panels") == ["Smile", "Blink"],
+                     f"agent_qa_sheet gives the expression sheet and its panels (got {text_of(qa)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {
+            "code": "import bpy\nbpy.data.objects.remove(bpy.data.objects['QaFace'])\nresult = {}"}))
 
         schema = json_of(await session.call_tool("agent_node_schema", {"search": "principled"}))
         idnames = {n["bl_idname"] for n in schema.get("node_types", [])}
@@ -343,8 +357,11 @@ async def run_jobs_queue(port: int, checks: Checks) -> None:
             overlap = False
             a = await job_status(session, first_id)
             while a.get("state") in {"QUEUED", "RUNNING"}:
-                b = await job_status(session, second_id)
-                if a.get("state") == "RUNNING" and b.get("state") != "QUEUED":
+                # Both states from one listing: read one by one, the first can finish (and the
+                # second start) between the two reads, which looked like overlap.
+                listed = json_of(await session.call_tool("agent_job_status", {})).get("jobs", [])
+                states = {str(job.get("job_id")): job.get("state") for job in listed}
+                if states.get(first_id) == "RUNNING" and states.get(second_id) != "QUEUED":
                     overlap = True
                 await asyncio.sleep(0.2)
                 a = await job_status(session, first_id)

@@ -28,7 +28,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | Module | Covers |
 |---|---|
 | `health` | Topology, poles, self-intersections, UV overlaps and flips, texel density |
-| `snapshot` | Multi-view sheets: clay, normals, attributes, UV checker, islands, depth, wireframe |
+| `snapshot` | Multi-view sheets: clay, normals, attributes, UV checker, islands, depth, wireframe (skipped where edges are under 4 px on screen); labelled QA sheets of poses, expressions and before/after |
 | `schema` | Live node and RNA schema reflection, and a validated node-tree builder |
 | `checkpoint` | In-memory checkpoints and rollback transactions |
 | `sculpt` | Headless sculpt strokes along world-space paths, sculpt layers as shape keys, VDM brushes (bake, stamp, use by hand), and a kept index that makes strokes on 2M+-face meshes cheap |
@@ -70,6 +70,7 @@ The MCP server adds these tools to the stock set:
 
 - `agent_mesh_health`
 - `agent_snapshot` (returns a PNG)
+- `agent_qa_sheet` (a labelled PNG of every range-of-motion pose, or of each shape key, and its panel list)
 - `agent_node_schema`, `agent_rna_schema` and `agent_build_node_tree`
 - `agent_checkpoint`
 - `agent_api_reference`

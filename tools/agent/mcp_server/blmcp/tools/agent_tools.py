@@ -13,6 +13,7 @@ __all__ = (
 )
 
 import base64
+import json
 from typing import Any, Literal, cast
 
 from mcp.server.fastmcp import FastMCP, Image  # pylint: disable=import-error,no-name-in-module
@@ -92,6 +93,29 @@ def register(mcp: FastMCP) -> None:
             args["modes"] = list(modes)
         result = _as_dict(call_agent("snapshot", args))
         return Image(data=base64.b64decode(str(result["png_base64"])), format="png")
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: QA Sheet", readOnlyHint=True), structured_output=False)
+    def agent_qa_sheet(
+        kind: Literal["poses", "expressions"],
+        objects: list[str],
+        armature: str | None = None,
+        size: int = 320,
+    ) -> list[Image | str]:
+        """
+        A labelled sheet for checking a character (CPU render, no window needed), then its
+        numbers as JSON (width, height, panels: the cell labels in reading order).
+
+        kind "poses": the skinned ``objects`` (body, clothes) in each range-of-motion pose of
+        ``agent.skin.ROM_HUMANOID`` (arms up and forward, elbows, wrists, knees, hips, spine,
+        neck, fingers, squat) on ``armature``, which needs the UE5 humanoid bone names.
+        kind "expressions": each shape key of ``objects[0]`` alone (at most 24; ``omitted``
+        lists the rest). The pose and shape keys are put back afterwards. For other poses,
+        views or layouts use ``agent.snapshot.sheet`` in ``execute_blender_code``.
+        """
+        result = _as_dict(call_agent("qa_sheet", {"kind": kind, "objects": objects, "armature": armature,
+                                                  "size": size}))
+        png = base64.b64decode(str(result.pop("png_base64")))
+        return [Image(data=png, format="png"), json.dumps(result)]
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Node Schema", readOnlyHint=True))
     def agent_node_schema(
