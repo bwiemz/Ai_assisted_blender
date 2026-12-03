@@ -13,6 +13,11 @@
  * Per stroke: positions and vertex normals are captured, a KD-tree over the starting positions
  * finds candidate vertices for each dab (queried a little beyond the radius, distances then
  * measured on the current positions) and a BVH snaps dab centres to the starting surface.
+ *
+ * With `use_index` the stroke runs on the mesh's persistent index (agent_sculpt_index.hh)
+ * instead, for dense meshes: only the leaves a dab reaches are read, and each leaf's vertices get
+ * their starting position, normal and per-stroke state the first time a dab gathers them. The
+ * results are the same: the starting surface, normals and gathering rules are reproduced.
  */
 
 #include <algorithm>
@@ -24,9 +29,13 @@
 #include "BLI_array.hh"
 #include "BLI_index_mask.hh"
 #include "BLI_kdopbvh.hh"
+#include "BLI_bit_vector.hh"
 #include "BLI_kdtree_new.hh"
 #include "BLI_listbase.hh"
+#include "BLI_math_base.hh"
+#include "BLI_math_geom_c.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_math_vector_c.hh"
 #include "BLI_string.hh"
 #include "BLI_task.hh"
 #include "BLI_utildefines.hh"
@@ -46,6 +55,7 @@
 
 #include "agent_py_module.hh"
 #include "agent_py_util.hh"
+#include "agent_sculpt_index.hh"
 
 namespace blender::agent {
 
@@ -281,26 +291,92 @@ static float symmetry_feather(const float3 &center, const Span<int> passes, cons
 /** \name Brushes
  * \{ */
 
+/**
+ * A stroke on the persistent index. Each vertex a dab gathers gets a slot (`SculptIndex::slot`)
+ * in this snapshot, a leaf's vertices at a time, before any dab can move it: what the whole-mesh
+ * path keeps for every vertex, kept here for the vertices the stroke reaches.
+ */
+struct IndexedSurface {
+  SculptIndex &index;
+  OffsetIndices<int> faces;
+  Span<int> corner_verts;
+  /** For vertex normals (empty when the brush needs none). */
+  GroupedSpan<int> vert_to_face;
+  /** The mesh's triangles, from before the stroke, for n-gons (empty without n-gons). */
+  Span<int3> corner_tris;
+  /**
+   * Where quads choose their diagonal, as `Mesh::corner_tris` did before the stroke: the mesh
+   * positions when a shape key is sculpted; empty when the mesh positions are (the snapshot).
+   */
+  Span<float3> split_positions;
+  bool need_normals = false;
+  /** MASK: the mask being painted, whose starting values are kept. */
+  Span<float> mask_source;
+
+  /* By slot. */
+  Vector<int> verts;
+  Vector<float3> start;
+  Vector<float3> normal;
+  Vector<float> layer_height;
+  Vector<float> mask_start;
+  Vector<int> seen;
+
+  /** The leaves snapshotted, and their slots. */
+  BitVector<> leaf_done;
+  Vector<int> leaves;
+  Vector<IndexRange> leaf_slots;
+  /** Reused by each dab. */
+  Vector<int> dab_leaves;
+};
+
 struct StrokeData {
   const StrokeSettings &settings;
   /** The positions being sculpted (mesh positions or a key block's data). */
   MutableSpan<float3> positions;
+  /** Whole-mesh path: the positions when the stroke started. */
   Span<float3> start;
-  /** Vertex normals of the starting positions. */
+  /** Whole-mesh path: vertex normals of the starting positions. */
   Span<float3> normals;
   /** `.sculpt_mask`, empty when absent or not used. */
   Span<float> mask;
   /** The mask being painted by the MASK brush. */
   MutableSpan<float> mask_write;
-  const KDTreeNew<float3> &kdtree;
-  /** For snapping dab centres; null for brushes that follow the stroke. */
+  /** Whole-mesh path: over the starting positions. */
+  const KDTreeNew<float3> *kdtree;
+  /** Whole-mesh path: for snapping dab centres; null for brushes that follow the stroke. */
   const bke::BVHTreeFromMesh *bvh;
   GroupedSpan<int> vert_to_edge;
   Span<int2> edges;
-  /** LAYER: displacement reached so far by each vertex. */
+  /** Whole-mesh path, LAYER: displacement reached so far by each vertex. */
   MutableSpan<float> layer_height;
   float sign;
+  /** The indexed path's snapshot; null on the whole-mesh path. */
+  IndexedSurface *indexed;
 };
+
+/** Where \a v was when the stroke started. */
+static float3 start_of(const StrokeData &d, const int v)
+{
+  if (d.indexed != nullptr) {
+    const int slot = d.indexed->index.slot[v];
+    /* Without a slot no dab has gathered the vertex, so none has moved it. */
+    return slot >= 0 ? d.indexed->start[slot] : d.positions[v];
+  }
+  return d.start[v];
+}
+
+/** The starting normal of a gathered vertex. */
+static const float3 &normal_of(const StrokeData &d, const int v)
+{
+  return d.indexed != nullptr ? d.indexed->normal[d.indexed->index.slot[v]] : d.normals[v];
+}
+
+/** LAYER: the displacement a gathered vertex has reached. */
+static float &layer_height_of(const StrokeData &d, const int v)
+{
+  return d.indexed != nullptr ? d.indexed->layer_height[d.indexed->index.slot[v]] :
+                                d.layer_height[v];
+}
 
 /** Buffers reused from dab to dab. */
 struct Scratch {
@@ -321,14 +397,205 @@ static float3 snap_to_surface(const bke::BVHTreeFromMesh &bvh, const float3 &co)
   return nearest.index == -1 ? co : float3(nearest.co);
 }
 
+/* -------------------------------------------------------------------- */
+/** \name The indexed path's snapshot and surface
+ * \{ */
+
+/** Give \a v a slot, unless it has one: where it is now is where the stroke found it. */
+static void snapshot_vert(const StrokeData &d, const int v)
+{
+  IndexedSurface &s = *d.indexed;
+  int &slot = s.index.slot[v];
+  if (slot >= 0) {
+    return;
+  }
+  slot = int(s.verts.size());
+  s.verts.append(v);
+  s.start.append(d.positions[v]);
+  s.layer_height.append(0.0f);
+  s.seen.append(0);
+  if (!s.mask_source.is_empty()) {
+    s.mask_start.append(s.mask_source[v]);
+  }
+}
+
+/** A face's normal over the starting positions, as `bke::mesh::normals_calc_faces` gives it. */
+static float3 start_face_normal(const StrokeData &d, const Span<int> face_verts)
+{
+  /* Newell's method, as `normal_calc_ngon`. */
+  float3 normal(0.0f);
+  float3 prev = start_of(d, face_verts.last());
+  for (const int vert : face_verts) {
+    const float3 curr = start_of(d, vert);
+    add_newell_cross_v3_v3v3(normal, prev, curr);
+    prev = curr;
+  }
+  if (normalize_v3(normal) == 0.0f) {
+    normal[2] = 1.0f;
+  }
+  return normal;
+}
+
+/** A vertex normal over the starting positions, as `bke::mesh::normals_calc_verts` gives it. */
+static float3 start_vert_normal(const StrokeData &d, const int v)
+{
+  const IndexedSurface &s = *d.indexed;
+  const float3 position = start_of(d, v);
+  const Span<int> vert_faces = s.vert_to_face[v];
+  if (vert_faces.is_empty()) {
+    return math::normalize(position);
+  }
+  float3 normal(0.0f);
+  for (const int face : vert_faces) {
+    const int2 adjacent = bke::mesh::face_find_adjacent_verts(s.faces[face], s.corner_verts, v);
+    const float3 dir_prev = math::normalize(start_of(d, adjacent[0]) - position);
+    const float3 dir_next = math::normalize(start_of(d, adjacent[1]) - position);
+    const float factor = math::safe_acos_approx(math::dot(dir_prev, dir_next));
+    normal += start_face_normal(d, s.corner_verts.slice(s.faces[face])) * factor;
+  }
+  return math::normalize(normal);
+}
+
+/** Normals for the slots in \a slots, once all of them exist. */
+static void snapshot_normals(const StrokeData &d, const IndexRange slots)
+{
+  IndexedSurface &s = *d.indexed;
+  if (!s.need_normals || slots.is_empty()) {
+    return;
+  }
+  s.normal.resize(s.verts.size());
+  threading::parallel_for(slots, 256, [&](const IndexRange range) {
+    for (const int64_t slot : range) {
+      s.normal[slot] = start_vert_normal(d, s.verts[slot]);
+    }
+  });
+}
+
+/** The indexed path's #gather: leaves near the sphere, then their vertices in it. */
+static void gather_indexed(const StrokeData &d,
+                           const float3 &center,
+                           const float radius,
+                           Scratch &tmp)
+{
+  IndexedSurface &s = *d.indexed;
+  const Span<bke::pbvh::MeshNode> nodes = s.index.nodes();
+  s.dab_leaves.clear();
+  s.index.foreach_leaf_in_sphere(
+      center, radius, [&](const int leaf) { s.dab_leaves.append(leaf); });
+  const int64_t first_new = s.verts.size();
+  for (const int leaf : s.dab_leaves) {
+    if (s.leaf_done[leaf]) {
+      continue;
+    }
+    s.leaf_done[leaf].set();
+    const int64_t first = s.verts.size();
+    for (const int v : nodes[leaf].verts()) {
+      snapshot_vert(d, v);
+    }
+    s.leaves.append(leaf);
+    s.leaf_slots.append(IndexRange::from_begin_end(first, s.verts.size()));
+  }
+  /* As `KDTreeNew::foreach_in_radius` tests its points. */
+  const float radius_sq = radius * radius;
+  tmp.verts.clear();
+  for (const int leaf : s.dab_leaves) {
+    for (const int v : nodes[leaf].verts()) {
+      if (math::distance_squared(center, start_of(d, v)) <= radius_sq) {
+        tmp.verts.append(v);
+      }
+    }
+  }
+  for (const int v : s.index.loose_verts) {
+    if (math::distance_squared(center, start_of(d, v)) <= radius_sq) {
+      snapshot_vert(d, v);
+      tmp.verts.append(v);
+    }
+  }
+  snapshot_normals(d, IndexRange::from_begin_end(first_new, s.verts.size()));
+}
+
+/** The indexed path's #snap_to_surface: the nearest point of the starting surface. */
+static float3 snap_indexed(const StrokeData &d, const float3 &co)
+{
+  const IndexedSurface &s = *d.indexed;
+  const Span<bke::pbvh::MeshNode> nodes = s.index.nodes();
+  float best_sq = std::numeric_limits<float>::max();
+  float3 best = co;
+  /* As the corner triangle BVH's nearest-point callback. */
+  auto try_tri = [&](const int c0, const int c1, const int c2) {
+    const float3 a = start_of(d, s.corner_verts[c0]);
+    const float3 b = start_of(d, s.corner_verts[c1]);
+    const float3 c = start_of(d, s.corner_verts[c2]);
+    float3 nearest;
+    closest_on_tri_to_point_v3(nearest, co, a, b, c);
+    const float dist_sq = len_squared_v3v3(co, nearest);
+    if (dist_sq < best_sq) {
+      best_sq = dist_sq;
+      best = nearest;
+    }
+  };
+  auto split_position = [&](const int corner) {
+    const int vert = s.corner_verts[corner];
+    return s.split_positions.is_empty() ? start_of(d, vert) : s.split_positions[vert];
+  };
+  s.index.foreach_leaf_nearest(co, [&](const int leaf, const float /*best*/) {
+    for (const int face : nodes[leaf].faces()) {
+      const IndexRange corners = s.faces[face];
+      const int f = int(corners.start());
+      switch (corners.size()) {
+        case 3:
+          try_tri(f, f + 1, f + 2);
+          break;
+        case 4:
+          /* As `mesh_calc_tessellation_for_face_impl` splits a quad. */
+          if (is_quad_flip_v3_first_third_fast(split_position(f),
+                                               split_position(f + 1),
+                                               split_position(f + 2),
+                                               split_position(f + 3)))
+          {
+            try_tri(f, f + 1, f + 3);
+            try_tri(f + 1, f + 2, f + 3);
+          }
+          else {
+            try_tri(f, f + 1, f + 2);
+            try_tri(f, f + 2, f + 3);
+          }
+          break;
+        default:
+          for (const int3 &tri :
+               s.corner_tris.slice(bke::mesh::face_triangles_range(s.faces, face)))
+          {
+            try_tri(tri[0], tri[1], tri[2]);
+          }
+          break;
+      }
+    }
+    return best_sq;
+  });
+  return best;
+}
+
+/** \} */
+
 /** Vertices whose starting position lies within \a radius of \a center, in index order. */
 static void gather(const StrokeData &d, const float3 &center, const float radius, Scratch &tmp)
 {
-  tmp.verts.clear();
-  d.kdtree.foreach_in_radius(
-      center, radius, [&](const int index, const float /*dist_sq*/) { tmp.verts.append(index); });
+  if (d.indexed != nullptr) {
+    gather_indexed(d, center, radius, tmp);
+  }
+  else {
+    tmp.verts.clear();
+    d.kdtree->foreach_in_radius(center, radius, [&](const int index, const float /*dist_sq*/) {
+      tmp.verts.append(index);
+    });
+  }
   /* Sorted so sums do not depend on the tree's layout. */
   std::sort(tmp.verts.begin(), tmp.verts.end());
+}
+
+static float3 snap(const StrokeData &d, const float3 &co)
+{
+  return d.indexed != nullptr ? snap_indexed(d, co) : snap_to_surface(*d.bvh, co);
 }
 
 /** Distances of the gathered vertices to \a center, from where they are now or (for brushes
@@ -338,11 +605,11 @@ static void measure(const StrokeData &d,
                     Scratch &tmp,
                     const bool from_start = false)
 {
-  const Span<float3> co = from_start ? d.start : d.positions.as_span();
   tmp.dist.resize(tmp.verts.size());
   threading::parallel_for(tmp.verts.index_range(), 2048, [&](const IndexRange range) {
     for (const int64_t k : range) {
-      tmp.dist[k] = math::distance(co[tmp.verts[k]], center);
+      const int v = tmp.verts[k];
+      tmp.dist[k] = math::distance(from_start ? start_of(d, v) : d.positions[v], center);
     }
   });
 }
@@ -369,7 +636,7 @@ static std::optional<Plane> area_plane(const StrokeData &d, const Scratch &tmp)
         continue;
       }
       const int v = tmp.verts[k];
-      normal += d.normals[v] * w;
+      normal += normal_of(d, v) * w;
       center += d.positions[v] * w;
       weight_sum += w;
     }
@@ -390,7 +657,8 @@ static float vertex_factor(const StrokeData &d,
   if (f <= 0.0f) {
     return 0.0f;
   }
-  if (d.settings.front_faces_only && plane && math::dot(d.normals[v], plane->normal) <= 0.0f) {
+  if (d.settings.front_faces_only && plane && math::dot(normal_of(d, v), plane->normal) <= 0.0f)
+  {
     return 0.0f;
   }
   if (!d.mask.is_empty()) {
@@ -482,7 +750,7 @@ static void dab_in_place(StrokeData &d,
             offset = n * (sign * step * f);
             break;
           case Brush::Inflate:
-            offset = d.normals[v] * (sign * step * f);
+            offset = normal_of(d, v) * (sign * step * f);
             break;
           case Brush::Clay:
           case Brush::ClayStrips: {
@@ -514,11 +782,11 @@ static void dab_in_place(StrokeData &d,
             break;
           }
           case Brush::Layer: {
-            const float reached = d.layer_height[v];
+            float &reached = layer_height_of(d, v);
             const float target = std::min(layer_cap * f, reached + step * f);
             if (target > reached) {
-              d.layer_height[v] = target;
-              offset = d.normals[v] * (sign * (target - reached));
+              offset = normal_of(d, v) * (sign * (target - reached));
+              reached = target;
             }
             break;
           }
@@ -549,7 +817,7 @@ static void dab_mask(StrokeData &d, const float3 &center, const float pressure, 
       const int v = tmp.verts[k];
       float f = falloff_value(s.falloff, tmp.dist[k] / s.radius);
       if (f > 0.0f && s.front_faces_only && plane &&
-          math::dot(d.normals[v], plane->normal) <= 0.0f)
+          math::dot(normal_of(d, v), plane->normal) <= 0.0f)
       {
         f = 0.0f;
       }
@@ -597,13 +865,17 @@ static void snake_hook(StrokeData &d,
 {
   const StrokeSettings &s = d.settings;
   gather(d, from, s.radius * 1.25f, tmp);
+  /* Every vertex here was gathered, so on the indexed path has a slot. */
+  auto seen = [&](const int v) -> int & {
+    return d.indexed != nullptr ? d.indexed->seen[d.indexed->index.slot[v]] : tmp.seen[v];
+  };
   tmp.seen_id++;
   for (const int v : tmp.verts) {
-    tmp.seen[v] = tmp.seen_id;
+    seen(v) = tmp.seen_id;
   }
   for (const int v : hooked) {
-    if (tmp.seen[v] != tmp.seen_id) {
-      tmp.seen[v] = tmp.seen_id;
+    if (seen(v) != tmp.seen_id) {
+      seen(v) = tmp.seen_id;
       tmp.verts.append(v);
     }
   }
@@ -646,6 +918,8 @@ struct StrokeInput {
 struct StrokeTargets {
   /** Sculpted in place. */
   MutableSpan<float3> positions;
+  /** Whether those are the mesh positions (not a shape key's data). */
+  bool mesh_positions = true;
   /** Receive the same translations: the mesh positions under the basis key, dependent keys. */
   Vector<MutableSpan<float3>> followers;
   Span<float> mask;
@@ -658,6 +932,63 @@ struct StrokeResult {
   float max_displacement = 0.0f;
 };
 
+/** Run the dabs of \a dabs on \a d. */
+static void run_dabs(StrokeData &d,
+                     const StrokeInput &input,
+                     const Span<Dab> dabs,
+                     const int verts_num,
+                     Scratch &tmp)
+{
+  const StrokeSettings &s = input.settings;
+  const Vector<int> passes = symmetry_passes(s.symmetry);
+  /* LAYER raises toward a fixed height, so overlapping passes do not add up. */
+  auto feather = [&](const float3 &center) {
+    return s.brush == Brush::Layer ? 1.0f : symmetry_feather(center, passes, s.radius);
+  };
+
+  if (s.brush == Brush::Grab) {
+    const float3 delta = input.points.last() - input.points.first();
+    const float pressure = (input.pressure.is_empty() ? 1.0f : input.pressure.first()) *
+                           feather(input.points.first());
+    for (const int pass : passes) {
+      grab(d, mirror(input.points.first(), pass), mirror(delta, pass), pressure, tmp);
+    }
+  }
+  else if (s.brush == Brush::SnakeHook) {
+    if (d.indexed == nullptr) {
+      tmp.seen.reinitialize(verts_num);
+      tmp.seen.fill(0);
+    }
+    Array<Vector<int>> hooked(8);
+    for (int i = 1; i < dabs.size(); i++) {
+      const float pressure = dabs[i].pressure * feather(dabs[i].center);
+      for (const int pass : passes) {
+        snake_hook(d,
+                   mirror(dabs[i - 1].center, pass),
+                   mirror(dabs[i].center, pass),
+                   pressure,
+                   hooked[pass],
+                   tmp);
+      }
+    }
+  }
+  else {
+    for (const Dab &dab : dabs) {
+      const float pressure = dab.pressure * feather(dab.center);
+      for (const int pass : passes) {
+        const float3 center = snap(d, mirror(dab.center, pass));
+        if (s.brush == Brush::Mask) {
+          dab_mask(d, center, pressure, tmp);
+        }
+        else {
+          dab_in_place(d, center, pressure, mirror(dab.direction, pass), tmp);
+        }
+      }
+    }
+  }
+}
+
+/** The whole-mesh path: every vertex is captured, and searched with a KD-tree and a BVH. */
 static StrokeResult run_stroke(const Mesh &mesh, const StrokeInput &input, StrokeTargets &targets)
 {
   const StrokeSettings &s = input.settings;
@@ -703,57 +1034,15 @@ static StrokeResult run_stroke(const Mesh &mesh, const StrokeInput &input, Strok
                normals,
                targets.mask,
                targets.mask_write,
-               kdtree,
+               &kdtree,
                bvh ? &*bvh : nullptr,
                vert_to_edge,
                mesh.edges(),
                layer_height,
-               s.invert ? -1.0f : 1.0f};
+               s.invert ? -1.0f : 1.0f,
+               nullptr};
   Scratch tmp;
-  const Vector<int> passes = symmetry_passes(s.symmetry);
-  /* LAYER raises toward a fixed height, so overlapping passes do not add up. */
-  auto feather = [&](const float3 &center) {
-    return s.brush == Brush::Layer ? 1.0f : symmetry_feather(center, passes, s.radius);
-  };
-
-  if (s.brush == Brush::Grab) {
-    const float3 delta = input.points.last() - input.points.first();
-    const float pressure = (input.pressure.is_empty() ? 1.0f : input.pressure.first()) *
-                           feather(input.points.first());
-    for (const int pass : passes) {
-      grab(d, mirror(input.points.first(), pass), mirror(delta, pass), pressure, tmp);
-    }
-  }
-  else if (s.brush == Brush::SnakeHook) {
-    tmp.seen.reinitialize(mesh.verts_num);
-    tmp.seen.fill(0);
-    Array<Vector<int>> hooked(8);
-    for (int i = 1; i < dabs.size(); i++) {
-      const float pressure = dabs[i].pressure * feather(dabs[i].center);
-      for (const int pass : passes) {
-        snake_hook(d,
-                   mirror(dabs[i - 1].center, pass),
-                   mirror(dabs[i].center, pass),
-                   pressure,
-                   hooked[pass],
-                   tmp);
-      }
-    }
-  }
-  else {
-    for (const Dab &dab : dabs) {
-      const float pressure = dab.pressure * feather(dab.center);
-      for (const int pass : passes) {
-        const float3 center = snap_to_surface(*bvh, mirror(dab.center, pass));
-        if (s.brush == Brush::Mask) {
-          dab_mask(d, center, pressure, tmp);
-        }
-        else {
-          dab_in_place(d, center, pressure, mirror(dab.direction, pass), tmp);
-        }
-      }
-    }
-  }
+  run_dabs(d, input, dabs, mesh.verts_num, tmp);
 
   StrokeResult result;
   result.dabs = dabs.size();
@@ -777,6 +1066,101 @@ static StrokeResult run_stroke(const Mesh &mesh, const StrokeInput &input, Strok
     for (MutableSpan<float3> follower : targets.followers) {
       follower[v] += delta;
     }
+  }
+  return result;
+}
+
+/**
+ * The indexed path: the same stroke, reading only the leaves of \a index the dabs reach. The
+ * caller holds the index's mutex and has made its bounds describe `targets.positions`.
+ */
+static StrokeResult run_stroke_indexed(const Mesh &mesh,
+                                       const StrokeInput &input,
+                                       StrokeTargets &targets,
+                                       SculptIndex &index)
+{
+  const StrokeSettings &s = input.settings;
+  const bool follows_stroke = ELEM(s.brush, Brush::Grab, Brush::SnakeHook);
+  const Vector<Dab> dabs = resample(
+      input.points, input.pressure, s.radius * s.spacing, follows_stroke);
+
+  IndexedSurface surface{index};
+  surface.faces = mesh.faces();
+  surface.corner_verts = mesh.corner_verts();
+  surface.need_normals = !follows_stroke || s.front_faces_only;
+  if (surface.need_normals) {
+    surface.vert_to_face = mesh.vert_to_face_map();
+  }
+  if (index.has_ngons && !follows_stroke) {
+    /* Before any dab: tessellated from the positions the stroke starts from. */
+    surface.corner_tris = mesh.corner_tris();
+  }
+  if (!targets.mesh_positions) {
+    surface.split_positions = mesh.vert_positions();
+  }
+  if (s.brush == Brush::Mask) {
+    surface.mask_source = targets.mask_write;
+  }
+  surface.leaf_done.resize(index.nodes().size(), false);
+
+  StrokeData d{s,
+               targets.positions,
+               {},
+               {},
+               targets.mask,
+               targets.mask_write,
+               nullptr,
+               nullptr,
+               s.brush == Brush::Smooth ? index.vert_to_edge(mesh) : GroupedSpan<int>(),
+               mesh.edges(),
+               {},
+               s.invert ? -1.0f : 1.0f,
+               &surface};
+  Scratch tmp;
+  run_dabs(d, input, dabs, mesh.verts_num, tmp);
+
+  StrokeResult result;
+  result.dabs = dabs.size();
+  Vector<int> moved_leaves;
+  Vector<int> moved_verts;
+  if (s.brush == Brush::Mask) {
+    for (const int64_t slot : surface.verts.index_range()) {
+      const float change = std::abs(targets.mask_write[surface.verts[slot]] -
+                                    surface.mask_start[slot]);
+      if (change > 0.0f) {
+        result.verts_moved++;
+        result.max_displacement = std::max(result.max_displacement, change);
+      }
+    }
+  }
+  else {
+    for (const int64_t slot : surface.verts.index_range()) {
+      const int v = surface.verts[slot];
+      const float3 delta = targets.positions[v] - surface.start[slot];
+      if (delta == float3(0.0f)) {
+        continue;
+      }
+      result.verts_moved++;
+      result.max_displacement = std::max(result.max_displacement, math::length(delta));
+      moved_verts.append(v);
+      for (MutableSpan<float3> follower : targets.followers) {
+        follower[v] += delta;
+      }
+    }
+    for (const int64_t i : surface.leaves.index_range()) {
+      for (const int64_t slot : surface.leaf_slots[i]) {
+        if (targets.positions[surface.verts[slot]] != surface.start[slot]) {
+          moved_leaves.append(surface.leaves[i]);
+          break;
+        }
+      }
+    }
+  }
+  for (const int v : surface.verts) {
+    index.slot[v] = -1;
+  }
+  if (!moved_verts.is_empty()) {
+    index.update_after_edit(targets.positions, moved_leaves, moved_verts);
   }
   return result;
 }
@@ -821,22 +1205,12 @@ static std::optional<int> parse_symmetry(const char *text)
   return symmetry;
 }
 
-static std::string key_names(const Key &key)
-{
-  std::string names;
-  for (const KeyBlock &kb : key.block) {
-    names += names.empty() ? "" : ", ";
-    names += kb.name;
-  }
-  return names;
-}
-
 PyDoc_STRVAR(
     /* Wrap. */
     py_sculpt_stroke_doc,
     ".. function:: sculpt_stroke(mesh, brush, points, radius, strength, *, pressure=None, "
     "falloff='SMOOTH', spacing=0.2, symmetry='', normal_radius=0.5, front_faces_only=False, "
-    "use_mask=True, layer_key=None, invert=False)\n"
+    "use_mask=True, layer_key=None, invert=False, use_index=False)\n"
     "\n"
     "   Apply a sculpt brush along a stroke, in object space.\n"
     "\n"
@@ -859,6 +1233,8 @@ PyDoc_STRVAR(
     "   :arg layer_key: Shape key to sculpt; None sculpts the basis key when the mesh has keys, "
     "else the positions.\n"
     "   :arg invert: Reverse the brush direction.\n"
+    "   :arg use_index: Run on the mesh's persistent index (built on first use, kept between "
+    "calls): for dense meshes, where a stroke then reads only what it reaches. Same results.\n"
     "   :return: {'dabs', 'verts_moved', 'max_displacement'} (MASK: vertices whose mask changed "
     "and the largest change).\n"
     "   :rtype: dict\n");
@@ -867,7 +1243,7 @@ static PyObject *py_sculpt_stroke(PyObject * /*self*/, PyObject *args, PyObject 
   PyObject *py_mesh, *py_points, *py_pressure = Py_None;
   const char *brush_name, *falloff_name = "SMOOTH", *symmetry_text = "", *layer_key = nullptr;
   float radius, strength, spacing = 0.2f, normal_radius = 0.5f;
-  int front_faces_only = 0, use_mask = 1, invert = 0;
+  int front_faces_only = 0, use_mask = 1, invert = 0, use_index = 0;
   static const char *kwlist[] = {"mesh",
                                  "brush",
                                  "points",
@@ -882,10 +1258,11 @@ static PyObject *py_sculpt_stroke(PyObject * /*self*/, PyObject *args, PyObject 
                                  "use_mask",
                                  "layer_key",
                                  "invert",
+                                 "use_index",
                                  nullptr};
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
-                                   "OsOff|$Osfsfppzp:sculpt_stroke",
+                                   "OsOff|$Osfsfppzpp:sculpt_stroke",
                                    const_cast<char **>(kwlist),
                                    &py_mesh,
                                    &brush_name,
@@ -900,7 +1277,8 @@ static PyObject *py_sculpt_stroke(PyObject * /*self*/, PyObject *args, PyObject 
                                    &front_faces_only,
                                    &use_mask,
                                    &layer_key,
-                                   &invert))
+                                   &invert,
+                                   &use_index))
   {
     return nullptr;
   }
@@ -1003,52 +1381,19 @@ static PyObject *py_sculpt_stroke(PyObject * /*self*/, PyObject *args, PyObject 
                        (long long)MAX_DABS);
   }
 
-  /* Where the stroke writes. */
+  /* Where the stroke writes. The MASK brush reads the mesh positions and writes the mask. */
   StrokeTargets targets;
-  Key *key = mesh->key;
-  KeyBlock *target_key = nullptr;
-  if (s.brush != Brush::Mask) {
-    if (layer_key != nullptr) {
-      if (key == nullptr) {
-        return value_error("mesh '%s' has no shape keys; add a layer first (agent.sculpt.layer)",
-                           mesh->id.name + 2);
-      }
-      target_key = BKE_keyblock_find_name(key, layer_key);
-      if (target_key == nullptr) {
-        return value_error(
-            "no shape key named '%s'; keys: %s", layer_key, key_names(*key).c_str());
-      }
-    }
-    else if (key != nullptr && key->refkey != nullptr) {
-      target_key = key->refkey;
-    }
-  }
-  if (target_key != nullptr) {
-    if (target_key->totelem != mesh->verts_num || target_key->data == nullptr) {
-      return value_error("shape key '%s' has %d points but the mesh has %d vertices",
-                         target_key->name,
-                         target_key->totelem,
-                         mesh->verts_num);
-    }
-    targets.positions = {static_cast<float3 *>(target_key->data), target_key->totelem};
-    if (target_key == key->refkey) {
-      /* The basis key and the mesh positions are kept in sync. */
-      targets.followers.append(mesh->vert_positions_for_write());
-    }
-    const int index = BLI_findindex(&key->block, target_key);
-    if (const std::optional<Array<bool>> dependent = BKE_keyblock_get_dependent_keys(key, index)) {
-      for (const auto [i, other] : key->block.enumerate()) {
-        if (&other != target_key && (*dependent)[i] && other.totelem == mesh->verts_num) {
-          targets.followers.append({static_cast<float3 *>(other.data), other.totelem});
-        }
-      }
-    }
-  }
-  else if (s.brush == Brush::Mask) {
+  SculptTarget target;
+  if (s.brush == Brush::Mask) {
     targets.positions = {const_cast<float3 *>(mesh->vert_positions().data()), mesh->verts_num};
   }
   else {
-    targets.positions = mesh->vert_positions_for_write();
+    if (!sculpt_target(*mesh, layer_key, true, target)) {
+      return nullptr;
+    }
+    targets.positions = target.positions;
+    targets.mesh_positions = target.key == nullptr;
+    targets.followers = target.followers;
   }
 
   bke::MutableAttributeAccessor attributes = mesh->attributes_for_write();
@@ -1070,23 +1415,30 @@ static PyObject *py_sculpt_stroke(PyObject * /*self*/, PyObject *args, PyObject 
     }
   }
 
+  /* Found or built with the GIL held (the cache is not locked); kept alive while in use. Any
+   * stroke lets go of indexes whose mesh is gone or was rebuilt. */
+  sculpt_index_prune();
+  const std::shared_ptr<SculptIndex> index = use_index ? sculpt_index_ensure(*mesh) : nullptr;
   StrokeResult result;
   Py_BEGIN_ALLOW_THREADS;
-  result = run_stroke(*mesh, input, targets);
+  if (index != nullptr) {
+    /* Released before the GIL is taken back: nothing holding it waits for the GIL. */
+    std::lock_guard lock(index->mutex);
+    index->ensure_source(targets.positions, target.name);
+    result = run_stroke_indexed(*mesh, input, targets, *index);
+  }
+  else {
+    result = run_stroke(*mesh, input, targets);
+  }
   Py_END_ALLOW_THREADS;
 
   if (s.brush == Brush::Mask) {
     mask_writer.finish();
+    DEG_id_tag_update(&mesh->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
   }
   else {
-    if (target_key == nullptr || target_key == key->refkey) {
-      mesh->tag_positions_changed();
-    }
-    if (key != nullptr) {
-      DEG_id_tag_update(&key->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
-    }
+    sculpt_target_tag(*mesh, target);
   }
-  DEG_id_tag_update(&mesh->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
 
   return Py_BuildValue("{s:L,s:L,s:d}",
                        "dabs",

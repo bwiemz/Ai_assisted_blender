@@ -58,7 +58,7 @@ class PyBuf {
   ~PyBuf();
 
   /**
-   * \param kind: 'f' float32, 'i' int32, 'B' uint8.
+   * \param kind: 'f' float32, 'd' float64, 'i' int32, 'B' uint8.
    * \param min_len: required minimum number of elements (-1 for any).
    * \param writable: request a writable buffer.
    */

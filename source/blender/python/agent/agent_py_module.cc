@@ -28,6 +28,7 @@ static Span<const PyMethodDef *> feature_tables()
       checkpoint_methods,
       raster_view_methods,
       sculpt_methods,
+      sculpt_index_methods,
       remesh_methods,
       distance_methods,
       uv_raster_methods,

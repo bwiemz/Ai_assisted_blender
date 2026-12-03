@@ -655,3 +655,49 @@ Where each finding is picked up:
 - **Task 61:** the checkpoint's size accounting, since memfiles already share the mesh's arrays,
   and the health and snapshot costs above.
 - **Task 62:** the GPU memory and per-node allocation when entering sculpt mode.
+
+## With the sculpt index (Task 60)
+
+At or above `sculpt.DENSE_FACES` (2M faces), `sculpt.stroke` and `vdm_stamp` work on a sculpt
+index kept with the mesh between calls. The index is the paint BVH that sculpt mode builds
+(`pbvh::Tree::from_mesh`). A call reads only the leaves it reaches:
+- The first call on a mesh builds the index.
+- Each call after that hashes the positions to notice edits made by anything else.
+
+The results equal the per-call path's: `test_sculpt_dense` compares every brush, a sculpt layer,
+n-gons, a concave quad and both stamp paths at 1e-6.
+
+The same bench, rerun after Task 60:
+
+| Step | Target | 25M faces | 50M faces | 100M faces |
+|---|---|---|---|---|
+| first `sculpt.stroke` (builds the index) | ≤ 15 s | 0.63 s | 1.40 s | 3.99 s |
+| a stroke after that (20 dabs, 200k verts) | ≤ 1 s | 0.18 s | 0.19 s | 0.19 s |
+| first `vdm_stamp` (builds the index) | ≤ 15 s | 1.00 s | 2.02 s | 3.65 s |
+| `vdm_stamp` after that, 500k verts, no densify | ≤ 1 s | 0.18 s | 0.24 s | 0.32 s |
+| memory a stroke adds above the mesh | — | 1.4 GB | 2.8 GB | 5.6 GB |
+| memory a stamp adds above the mesh | — | 1.2 GB | 2.0 GB | 3.4 GB |
+| peak resident memory (largest step) | ≤ 40 GB | 10.32 GB | 20.00 GB | 21.63 GB |
+
+Before the index, the corresponding numbers were:
+- A stroke after the first: 8.62 s and 16.69 s, and not run at 100M (projected 45 GB).
+- A stamp: 46.94 s at 25M, and not run at 50M or 100M.
+
+A stroke after the first no longer depends on the mesh's size. Hashing every position costs
+hundredths of a second: such a stroke takes 0.18 s at 25M and 0.19 s at 100M. The index's build
+does grow with the mesh (0.9 s at 50M).
+
+At 50M the index holds 0.8 GB, plus the mesh's vertex-to-face map that normals use. Smoothing
+adds a vertex-to-edge map, about 2 GB at 100M.
+
+The bench's stamp row is now timed as the stroke rows are: the first stamp on its own row, then
+the median of three after it. The first stamp builds the index (1.63 s at 50M, of which the build
+is 0.91 s; the stamps after it took 0.23–0.27 s). The rest of the table (health, snapshot,
+checkpoint, save, reload) is unchanged. `bench-out/task60_agent.{md,json}` has it in full.
+
+Known limits:
+- `vdm_stamp(densify=True)` on a dense mesh still splits edges through bmesh, over the whole
+  mesh, and the new topology rebuilds the index.
+- A dab exactly equidistant from two surface points, such as one on a mirror plane, may snap to
+  the other one than the per-call path picks.
+- Up to three indexes are kept. One whose mesh was removed or rebuilt is let go at the next stroke.

@@ -24,6 +24,7 @@ set(SRC
   agent_raster_view.cc
   agent_remesh.cc
   agent_sculpt.cc
+  agent_sculpt_index.cc
   agent_uv_raster.cc
   agent_voxel.cc
   agent_voxel_bind.cc
@@ -35,6 +36,7 @@ set(SRC
   agent_distance.hh
   agent_py_module.hh
   agent_py_util.hh
+  agent_sculpt_index.hh
   agent_uv_raster.hh
   agent_voxel.hh
 )

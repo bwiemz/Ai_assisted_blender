@@ -22,6 +22,7 @@ extern PyMethodDef mesh_health_methods[];
 extern PyMethodDef raster_view_methods[];
 extern PyMethodDef checkpoint_methods[];
 extern PyMethodDef sculpt_methods[];
+extern PyMethodDef sculpt_index_methods[];
 extern PyMethodDef remesh_methods[];
 extern PyMethodDef distance_methods[];
 extern PyMethodDef uv_raster_methods[];

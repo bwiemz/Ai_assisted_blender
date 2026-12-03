@@ -16,7 +16,7 @@ Benchmark, from a shell (one Blender process per size, so each size's peak memor
 On a closed quad sphere of ``--faces`` faces made by ``_agent.make_dense`` it times: making it
 (and its first evaluation), the first ``agent.sculpt.stroke`` (20 DRAW dabs, the brush covering
 200k vertices) and the strokes after it, a ``vdm_stamp`` covering 500k vertices without
-densify, ``health.report`` (with and without self-intersections), ``snapshot.multiview`` with
+densify (the first, and the median of three after it), ``health.report`` (with and without self-intersections), ``snapshot.multiview`` with
 four views, a checkpoint push and restore around a stroke (and the memory it holds), and saving
 and reopening the .blend (uncompressed, under ``--out``). It reports the peak resident memory
 (``VmHWM``) of each size. A size whose memory, projected from the size before it, would not fit
@@ -174,9 +174,17 @@ def run(faces: int, spatial: bool, out: Path, only: Sequence[str] = ()) -> dict[
         result["stroke_median_s"] = statistics.median(times)
 
     def stamp() -> None:
-        found = sculpt.vdm_stamp(bpy.data.objects["Dense"], dome(), [0.0, 0.0, 1.0], stamp_radius(verts, STAMP_VERTS),
-                                 densify=False)
-        result["vdm_stamp_verts_moved"] = found["verts_moved"]
+        # As the strokes: the first stamp on a dense mesh builds its sculpt index, so it is timed
+        # on its own row, and the row "vdm_stamp" is the median of the stamps after it.
+        times = []
+        for location in ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]):
+            start = time.perf_counter()
+            found = sculpt.vdm_stamp(bpy.data.objects["Dense"], dome(), location, stamp_radius(verts, STAMP_VERTS),
+                                     densify=False)
+            times.append(time.perf_counter() - start)
+            result["vdm_stamp_verts_moved"] = found["verts_moved"]
+        result["vdm_stamp_first_s"] = times[0]
+        result["vdm_stamp_median_s"] = statistics.median(times[1:])
 
     def held() -> None:
         _ = stroke()  # caches as a stroke leaves them
@@ -234,6 +242,8 @@ def run(faces: int, spatial: bool, out: Path, only: Sequence[str] = ()) -> dict[
               file=sys.stderr, flush=True)
     if "stroke_median_s" in result:
         result["stroke_s"] = result["stroke_median_s"]
+    if "vdm_stamp_median_s" in result:
+        result["vdm_stamp_s"] = result["vdm_stamp_median_s"]
     path.unlink(missing_ok=True)
     return result
 
@@ -317,7 +327,8 @@ ROWS: tuple[tuple[str, tuple[str, ...], float, str], ...] = (
     ("make the sphere (and evaluate it)", ("make_s",), math.inf, "s"),
     ("first `sculpt.stroke`", ("first_stroke_s",), 15.0, "s"),
     ("a stroke after that (20 dabs, 200k verts)", ("stroke_s",), 1.0, "s"),
-    ("`vdm_stamp`, 500k verts, no densify", ("vdm_stamp_s",), 1.0, "s"),
+    ("first `vdm_stamp` (builds the index on a dense mesh)", ("vdm_stamp_first_s",), 15.0, "s"),
+    ("`vdm_stamp` after that, 500k verts, no densify", ("vdm_stamp_s",), 1.0, "s"),
     ("`health.report`", ("health_s",), 10.0, "s"),
     ("`health.report`, no self-intersections", ("health_no_self_intersections_s",), 10.0, "s"),
     ("`snapshot.multiview`, 4 views", ("snapshot_s",), 10.0, "s"),

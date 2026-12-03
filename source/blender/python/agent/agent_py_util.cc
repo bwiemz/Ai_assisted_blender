@@ -153,6 +153,9 @@ bool PyBuf::acquire(
     case 'f':
       ok = got == 'f' && view_.itemsize == 4;
       break;
+    case 'd':
+      ok = got == 'd' && view_.itemsize == 8;
+      break;
     case 'i':
       ok = (got == 'i' || got == 'l') && view_.itemsize == 4;
       break;
@@ -164,7 +167,10 @@ bool PyBuf::acquire(
     PyErr_Format(PyExc_TypeError,
                  "%s: expected element type %s, got format '%s' (itemsize %zd)",
                  arg_name,
-                 kind == 'f' ? "float32" : (kind == 'i' ? "int32" : "uint8"),
+                 kind == 'f' ? "float32" :
+                 kind == 'd' ? "float64" :
+                 kind == 'i' ? "int32" :
+                               "uint8",
                  view_.format ? view_.format : "B",
                  view_.itemsize);
     return false;

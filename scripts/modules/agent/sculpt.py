@@ -39,10 +39,13 @@ from ._surface import (
 
 __all__ = (
     "BRUSHES",
+    "DENSE_FACES",
     "FALLOFFS",
     "bake_vdm",
     "curve_points",
     "densify",
+    "drop_index",
+    "index_info",
     "layer",
     "remesh",
     "stroke",
@@ -64,6 +67,26 @@ BRUSHES: tuple[str, ...] = (
 )
 #: Falloff curves accepted by ``stroke`` (t = distance / radius).
 FALLOFFS: tuple[str, ...] = ("SMOOTH", "SPHERE", "ROOT", "SHARP", "LINEAR", "CONSTANT")
+
+#: At or above this many faces, ``stroke`` and ``vdm_stamp`` work on a spatial index kept with the
+#: mesh between calls (the paint BVH sculpt mode builds), so a call reads only the part of the mesh
+#: it reaches. The results are the same either way; the first call on a mesh builds the index.
+DENSE_FACES = 2_000_000
+
+
+def index_info(obj: bpy.types.Object) -> dict[str, Any]:
+    """
+    The object's sculpt index, if one is built for its present topology: {"built", "held" (indexes
+    kept, of any mesh)}, plus "nodes" (leaves), "bytes" (approximate memory), "build_seconds",
+    "verts" and "faces" when built. Up to three indexes are kept; one whose mesh was removed or
+    rebuilt is let go at the next stroke.
+    """
+    return dict(_agent.sculpt_index_info(_mesh_of(obj)))
+
+
+def drop_index(obj: bpy.types.Object) -> None:
+    """Free the object's sculpt index (the next dense stroke or stamp builds it again)."""
+    _agent.sculpt_index_drop(_mesh_of(obj))
 
 
 def _mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
@@ -168,6 +191,7 @@ def stroke(
         use_mask=use_mask,
         layer_key=native_key,
         invert=invert,
+        use_index=len(mesh.polygons) >= DENSE_FACES,
     )
     if brush != "MASK":
         result["max_displacement"] = float(result["max_displacement"]) * scale
@@ -389,6 +413,22 @@ def _followers(mesh: bpy.types.Mesh, key: bpy.types.ShapeKey) -> list[Any]:
     return out + [other.data for other in keys.key_blocks if other.name in marked and other != key]
 
 
+def _dense_area_normal(mesh: bpy.types.Mesh, matrix: Array, at: Array, radius: float, key: str | None,
+                       what: str) -> Array:
+    """``area_normal`` over ``face_areas``, from the sculpt index: only the faces near ``at`` are read."""
+    area = _agent.sculpt_area_normal(mesh, np.ascontiguousarray(matrix, dtype=np.float64).ravel(),
+                                     np.asarray(at, dtype=np.float64), radius, layer_key=key)
+    if area is None:
+        raise ValueError(f"{what} has no faces to take a normal from; give normal")
+    n = np.asarray(area, dtype=np.float64)
+    if float(np.linalg.det(matrix[:3, :3])) < 0.0:  # as face_areas turns mirrored faces back
+        n = -n
+    length = float(np.linalg.norm(n))
+    if length < 1e-12:
+        raise ValueError(f"the surface of {what} at {np.asarray(at).tolist()} has no clear normal; give normal")
+    return n / length
+
+
 def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], radius: float, strength: float = 1.0,
               *, normal: Sequence[float] | None = None, up: Sequence[float] | None = None, angle: float = 0.0,
               densify: bool = True, layer_key: str | None = None, use_mask: bool = True) -> dict[str, Any]:
@@ -442,16 +482,35 @@ def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], rad
         added = _densify(obj, centre.tolist(), radius * math.sqrt(2.0), 2.0 * radius / side)
     key = _check_target(mesh, target)  # densify rebuilt the mesh's keys
     source = mesh.vertices if key is None else key.data
-    rest = read_co(source, len(mesh.vertices))
-
+    native_key = None if key is None else key.name
     matrix = world_matrix(obj)
     linear, offset = matrix[:3, :3], matrix[:3, 3]
+    # A dense mesh is read and written only where the stamp reaches, through its sculpt index.
+    dense = len(mesh.polygons) >= DENSE_FACES
+    reached: npt.NDArray[np.int32] | None = None
+    dense_mask: npt.NDArray[np.float32] | None = None
+    if dense:
+        inverse = np.linalg.inv(linear)
+        # Every vertex in the square and within radius of its plane is within radius * sqrt(3)
+        # of the centre; in object space, within that times the inverse's largest stretch.
+        reach = float(np.linalg.norm(inverse, 2)) * radius * math.sqrt(3.0) * (1.0 + 1e-5) + 1e-6
+        local_centre = inverse @ (centre - offset)
+        reached = np.frombuffer(_agent.sculpt_query(mesh, local_centre.tolist(), reach, layer_key=native_key),
+                                dtype=np.int32)
+        found_co, found_mask = _agent.sculpt_gather(mesh, reached, layer_key=native_key)
+        rest = np.frombuffer(found_co, dtype=np.float32).reshape(-1, 3).astype(np.float64)
+        dense_mask = np.frombuffer(found_mask, dtype=np.float32)
+    else:
+        rest = read_co(source, len(mesh.vertices))
+
     world = rest @ linear.T + offset
-    if given_normal is None:
+    if given_normal is not None:
+        n = given_normal
+    elif dense:
+        n = _dense_area_normal(mesh, matrix, centre, 0.5 * radius, native_key, repr(obj.name))
+    else:
         area, centres = face_areas(mesh, world, linear)
         n = area_normal(area, centres, centre, 0.5 * radius, repr(obj.name))
-    else:
-        n = given_normal
     t, b, n = frame(n, up_vector, angle)
 
     d = world - centre
@@ -462,17 +521,25 @@ def vdm_stamp(obj: bpy.types.Object, vdm: object, location: Sequence[float], rad
     rgb = _bilinear(pixels, x[inside], y[inside])
     moves = strength * radius * (rgb[:, :1] * t + rgb[:, 1:2] * b + rgb[:, 2:] * n)
     if use_mask:
-        mask = next((a for a in mesh.attributes if a.name == ".sculpt_mask"), None)
-        if isinstance(mask, bpy.types.FloatAttribute) and mask.domain == 'POINT':
-            values = np.zeros(len(mesh.vertices), dtype=np.float32)
-            mask.data.foreach_get("value", values)
-            moves *= (1.0 - np.clip(values[inside], 0.0, 1.0))[:, None]
+        if dense_mask is not None:  # gathered as below: a float point attribute, else zeros
+            moves *= (1.0 - np.clip(dense_mask[inside], 0.0, 1.0))[:, None]
+        else:
+            mask = next((a for a in mesh.attributes if a.name == ".sculpt_mask"), None)
+            if isinstance(mask, bpy.types.FloatAttribute) and mask.domain == 'POINT':
+                values = np.zeros(len(mesh.vertices), dtype=np.float32)
+                mask.data.foreach_get("value", values)
+                moves *= (1.0 - np.clip(values[inside], 0.0, 1.0))[:, None]
     delta = np.zeros_like(rest)
     delta[inside] = moves @ np.linalg.inv(linear).T
     moved = np.any(delta != 0.0, axis=1)
-    for destination in [source, *(_followers(mesh, key) if key is not None else [])]:
-        destination.foreach_set("co", (read_co(destination, len(mesh.vertices)) + delta).ravel())
-    mesh.update()
+    if reached is not None:
+        # The key and what follows it, as below, for the vertices that move.
+        _agent.sculpt_offset(mesh, np.ascontiguousarray(reached[moved]), np.ascontiguousarray(delta[moved]).ravel(),
+                             layer_key=native_key)
+    else:
+        for destination in [source, *(_followers(mesh, key) if key is not None else [])]:
+            destination.foreach_set("co", (read_co(destination, len(mesh.vertices)) + delta).ravel())
+        mesh.update()
     obj.update_tag(refresh={'DATA'})
 
     result: dict[str, Any] = {"verts_moved": int(moved.sum()),

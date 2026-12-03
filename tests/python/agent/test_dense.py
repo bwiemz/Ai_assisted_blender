@@ -12,7 +12,7 @@ import math
 import time
 import unittest
 from collections.abc import Callable
-from typing import Any, override
+from typing import Any, cast, override
 
 import bmesh
 import bpy
@@ -520,7 +520,7 @@ class MakeDenseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "shape must be SPHERE or CUBE"):
             _ = _agent.make_dense(mesh, 600, shape="TORUS")
         with self.assertRaises(TypeError):
-            _ = _agent.make_dense(bpy.data.curves.new("Curve", 'CURVE'), 600)
+            _ = _agent.make_dense(cast(Any, bpy.data.curves.new("Curve", 'CURVE')), 600)  # the wrong type on purpose
         self.assertEqual(len(mesh.vertices), 0)
 
 
