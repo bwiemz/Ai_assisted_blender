@@ -27,6 +27,13 @@ struct QuadriflowRemeshData {
   bool minimum_cost_flow;
   bool aggresive_sat;
   int rng_seed;
+
+  /**
+   * Optional guides: pairs of input vertex indices, each pair an edge of the input mesh. Edge
+   * loops of the result follow these edges. Null with #totguide_edges zero for none.
+   */
+  const int *guide_edges;
+  int totguide_edges;
 };
 
 void QFLOW_quadriflow_remesh(QuadriflowRemeshData *qrd,

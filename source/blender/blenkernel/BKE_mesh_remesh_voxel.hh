@@ -8,6 +8,9 @@
 
 #pragma once
 
+#include "BLI_math_vector_types.hh"
+#include "BLI_span.hh"
+
 namespace blender {
 
 struct Mesh;
@@ -24,12 +27,17 @@ Mesh *BKE_mesh_remesh_voxel(const Mesh *mesh,
                             ModifierData *modifier_data);
 Mesh *BKE_mesh_remesh_voxel(
     const Mesh *mesh, float voxel_size, float adaptivity, float isovalue, ReportList *reports);
+/**
+ * \param guide_edges: Pairs of vertex indices, each pair an edge of \a mesh. Edge loops of the
+ * result follow these edges.
+ */
 Mesh *BKE_mesh_remesh_quadriflow(const Mesh *mesh,
                                  int target_faces,
                                  int seed,
                                  bool preserve_sharp,
                                  bool preserve_boundary,
                                  bool adaptive_scale,
+                                 Span<int2> guide_edges,
                                  void (*update_cb)(void *, float progress, int *cancel),
                                  void *update_cb_data);
 
