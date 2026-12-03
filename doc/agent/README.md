@@ -199,6 +199,18 @@ Add-ons and extensions installed into the stock config do not come across with i
   toe's lowest end. On such a rig these estimates are off.
 - **Dense-mesh edits** refuse meshes with shape keys where positions change, and `dense.select`
   reads only point-domain attributes.
+- **Sculpting at 50–100M faces** works by hand and through the agent. Some targets are still
+  missed (see [validation.md](validation.md)):
+  - **Frame time in sculpt mode.** A dab takes about 50 ms at 50M and 90 ms at 100M (target
+    33 ms). Orbiting at 100M draws about 12 frames a second (target 20). Drawing costs per leaf
+    of sculpt mode's tree, and the leaf size is a compile-time constant (2,500 faces).
+  - **Undo memory per dab** grows with the mesh: about 44 MB at 100M (target 17 MB).
+  - **`health.report` at 100M** takes about 17 s (target 10 s).
+  - **100M needs** about 27 GB of free RAM and a 32 GB GPU with resizable BAR. Without resizable
+    BAR, every buffer is uploaded through a staging copy and 100M may not fit.
+  - **Spatial order** is runtime data. A .blend saved and reopened loses it, and so does any
+    topology edit other than `make_dense`, `sculpt.remesh` and `dense.merge_region`. Sculpt mode
+    then builds its tree more slowly: about 0.6 s more at 25M.
 - **The display budget** changes only the viewport. **Frozen rigs** hold a baked mesh until
   `thaw_rigs`: a render in between shows the frozen pose, and the engine and USD exports refuse
   frozen objects, whose skin would deform the baked pose again.

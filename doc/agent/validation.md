@@ -873,3 +873,68 @@ Known limits:
 - Undo memory kept per dab: 25 MB at 50M and 44 MB at 100M, against 17 MB.
 - Write in place needs resizable BAR. Without it the staging copies remain, and 100M may not fit a
   32 GB card.
+
+## Final, against the baseline (Task 63)
+
+Both benchmarks rerun on the final build. Each cell is baseline → final.
+
+**Agent tools (headless).** The baseline is Task 59's run, before any G15 change
+(`bench-out/task63_final_agent.{md,json}` for the final):
+
+| Step | Target | 25M faces | 50M faces | 100M faces |
+|---|---|---|---|---|
+| make the sphere (and evaluate it) | — | 2.91 → 3.33 s | 5.82 → 7.02 s | 13.06 → 14.07 s |
+| first `sculpt.stroke` | ≤ 15 s | 8.41 → 0.64 s | 17.41 ✗ → 1.48 s | not run (memory) → 4.01 s |
+| a stroke after that (20 dabs, 200k verts) | ≤ 1 s | 8.62 ✗ → 0.19 s | 16.69 ✗ → 0.19 s | not run → 0.20 s |
+| first `vdm_stamp` (builds the index) | ≤ 15 s | — → 1.86 s | — → 1.90 s | — → 5.05 s |
+| `vdm_stamp` after that, 500k verts | ≤ 1 s | 46.94 ✗ → 0.20 s | not run → 0.39 s | not run → 0.96 s |
+| `health.report` | ≤ 10 s | 15.41 ✗ → 3.57 s | 32.21 ✗ → 7.45 s | not run → 17.30 s ✗ |
+| `health.report`, no self-intersections | ≤ 10 s | 1.27 → 1.50 s | 2.31 → 2.77 s | 5.84 → 6.28 s |
+| `snapshot.multiview`, 4 views | ≤ 10 s | 16.68 ✗ → 1.93 s | 29.39 ✗ → 3.68 s | 60.27 ✗ → 7.42 s |
+| checkpoint push + restore | ≤ 2 s | 0.03 → 0.01 s | 0.06 → 0.02 s | not run → 0.06 s |
+| checkpoint memory held through a stroke | ≤ one positions array + 64 MB | 0.28 → 0.28 GB | 0.56 → 0.56 GB | not run → 1.12 GB |
+| save the .blend | ≤ 90 s | 0.19 → 0.22 s | 0.55 → 0.67 s | 1.55 → 1.94 s |
+| reload the .blend (and evaluate it) | ≤ 90 s | 0.27 → 0.47 s | 0.62 → 0.86 s | 1.58 → 1.72 s |
+| peak resident memory (largest step run) | ≤ 40 GB | 17.30 → 5.74 GB | 23.84 → 11.06 GB | 21.35 → 21.33 GB |
+
+At 100M the baseline's peak covers only the steps that fit. The final's covers every step.
+
+**By hand (in a window).** The baseline is Task 59's build: the three GPU commits of Task 62
+reverted, run on the fixed bench in the same sitting as the final, at 25M and 50M
+(`bench-out/task63_baseline_gui.*`, `bench-out/task63_final_gui.*`). The bench's memory check
+skipped 100M on the day (it projected 26.0 GB against 25.2 GB free). So the final 100M column is
+Task 62's run of the same draw and GPU code (`bench-out/task62_loose_gui.*`). The baseline at
+100M is Task 59's: entering sculpt mode crashed.
+
+| Step | Target | 25M faces | 50M faces | 100M faces |
+|---|---|---|---|---|
+| make the sphere (and evaluate it) | — | 3.32 → 3.34 s | 7.25 → 7.17 s | 12.66 → 13.21 s |
+| enter sculpt mode (to the first frame) | ≤ 20 s | 1.15 → 0.96 s | 2.73 → 2.27 s | crashes → 5.78 s |
+| dab latency, median | ≤ 33 ms | 21.08 → 21.72 ms | 45.19 ✗ → 49.88 ms ✗ | — → 91.04 ms ✗ |
+| dab latency, 95th percentile | ≤ 50 ms | 38.03 → 37.61 ms | 63.91 ✗ → 72.07 ms ✗ | — → 120.63 ms ✗ |
+| frame while orbiting, median | ≤ 50 ms | 19.22 → 20.43 ms | 43.36 → 42.17 ms | — → 79.29 ms ✗ |
+| frame while orbiting, 95th percentile | ≤ 50 ms | 20.85 → 22.01 ms | 47.74 → 47.22 ms | — → 87.77 ms ✗ |
+| undo one stroke | ≤ 1 s | 0.04 → 0.03 s | 0.08 → 0.07 s | — → 0.12 s |
+| undo memory kept per dab | ≤ 17 MB | 13.95 → 14.93 MB | 27.26 ✗ → 5.54 MB | — → 43.65 MB ✗ |
+| exit sculpt mode | ≤ 10 s | 0.37 → 0.37 s | 0.73 → 0.79 s | — → 1.46 s |
+| peak resident memory (largest step) | ≤ 40 GB | 8.29 → 8.29 GB | 14.41 → 13.71 GB | — → 26.56 GB |
+| GPU memory, Blender's, object mode after make | — | 4.20 → 2.90 GB | 8.30 → 5.69 GB | 16.47 → 11.26 GB |
+| GPU memory, Blender's, most at any step | — | 9.28 → 4.98 GB | 18.38 → 10.03 GB | crashes → 19.86 GB |
+
+Dab and orbit times are the same within noise: Task 62 changed GPU memory, not the per-leaf cost
+of a frame. The undo memory per dab is noise-dominated at 50M: 5.5 to 29 MB across five runs of
+the same steps.
+
+Targets still missed, all recorded in the README's known limits:
+- **By hand, frame time at 50–100M.** A dab takes 50 ms at 50M and 91 ms at 100M; an orbit
+  frame takes 79 ms at 100M. The cause is the per-leaf cost of drawing a frame (see Task 62).
+- **Undo memory per dab at 100M**: 44 MB against 17 MB.
+- **`health.report` at 100M**: 17.3 s against 10 s. Of that, 6.3 s is the report without
+  self-intersections, which no profile has examined (see Task 61).
+
+G15's review of this half (the GPU and draw changes, the merge's spatial order, the benches)
+found one Important issue, now fixed. Blender's spatial organizer moves vertex weights but not
+group memberships: writing a weight of 0 only zeroes an entry that exists. So after a merge,
+vertices sat in groups they were not in, at weight 0, and members at weight 0 dropped out.
+`dense_merge` now moves each vertex's deform data with it
+(`test_remesh_output_is_spatially_organized` compares memberships with an unordered merge's).
