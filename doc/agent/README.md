@@ -31,7 +31,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `snapshot` | Multi-view sheets: clay, normals, attributes, UV checker, islands, depth, wireframe |
 | `schema` | Live node and RNA schema reflection, and a validated node-tree builder |
 | `checkpoint` | In-memory checkpoints and rollback transactions |
-| `sculpt` | Headless sculpt strokes along world-space paths, and sculpt layers as shape keys |
+| `sculpt` | Headless sculpt strokes along world-space paths, sculpt layers as shape keys, VDM brushes (bake, stamp, use by hand), and a kept index that makes strokes on 2M+-face meshes cheap |
 | `retopo` | Guided quad remesh (loop guides, density), an anime head template, and template fitting |
 | `normals` | Stylized custom normals from proxies, and outline normals baked into colours or UVs |
 | `face_sdf` | Face shadow SDF threshold maps |
@@ -52,6 +52,10 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `usd` | Layered USD component assets, variants, override layers, composition checks, and Hydra Storm look-dev renders |
 | `dense` | Region edits on dense meshes without Edit mode, and masked bulk operations driven by expressions |
 | `scene_scale` | Scene audits, shared meshes and collection instances, a reversible display budget, and frozen rigs |
+| `anim_layers` | Maya-style animation layers on NLA tracks: additive and override layers, weights, bone masks, keying, evaluating, merging and extracting |
+| `modstack` | A 3ds Max-style edit stack: tagged edits as Geometry Nodes modifiers, instanced across objects, reordered, toggled and collapsed |
+| `hardsurface` | Max-style chamfers by angle, sharp, seam or selection, mid-poly setups with weighted normals, and shading reports |
+| `insert` | Insert-mesh parts placed on a surface or along a curve: joined with a face set of their own, kept as a separate object, or unioned |
 
 The conventions:
 
@@ -118,6 +122,24 @@ All ten gaps are closed. The plan is [2026-12-02-gap-list-2-plan.md](2026-12-02-
 
 [validation.md](validation.md) has the measurements: the dense-mesh and big-scene ceilings
 before and after G10, and the second-gap steps run on a shipped character.
+
+## The third gap list
+
+All five gaps are built. G15 still misses some targets at 50–100M faces; they are listed under
+known limits. The plan is [2026-12-02-gap-list-3-plan.md](2026-12-02-gap-list-3-plan.md).
+
+| Gap | Module |
+|---|---|
+| G11 Animation layers (Maya) | `anim_layers` |
+| G12 Non-destructive edit stack with instanced modifiers (3ds Max) | `modstack` |
+| G13 Chamfer and weighted normals (3ds Max) | `hardsurface` |
+| G14 VDM and insert-mesh brushes (ZBrush) | `sculpt` (VDM), `insert` |
+| G15 Sculpting at 50–100M faces (ZBrush) | `sculpt`, `dense`, `health`, `snapshot`, `checkpoint`, and Blender's Vulkan and draw code |
+
+[validation.md](validation.md) has G15's measurements: the agent's steps and sculpt mode by hand
+at 25, 50 and 100M faces, baseline beside final, and the third-gap steps run on shipped assets.
+The `.blend` files these modules make open in stock 5.3. They use only 5.3's own nodes,
+modifiers and NLA. Only the `agent` helpers are custom.
 
 ## Building, testing, installing
 
@@ -199,6 +221,16 @@ Add-ons and extensions installed into the stock config do not come across with i
   toe's lowest end. On such a rig these estimates are off.
 - **Dense-mesh edits** refuse meshes with shape keys where positions change, and `dense.select`
   reads only point-domain attributes.
+- **Animation layers are NLA tracks**, because a 5.3 Action has one layer. Engine exports refuse
+  a rig with unmerged layers ("merge first"). Keying, merging and extracting refuse bones in
+  axis-angle rotation, NLA tracks the module does not manage, and NLA tweak mode; `evaluate`
+  reads an axis-angle bone as (angle, x, y, z).
+- **Chamfers pick edges** by angle, sharp, seam or a `modstack` selection, because the Bevel modifier
+  reads only an angle, a vertex group or a float edge attribute. An angle chamfer at 30° leaves a
+  20° crease alone.
+- **VDM brushes** use 5.3's own VDM support: an image texture in `AREA_PLANE` mapping on a Draw
+  brush. A stamp that needs `densify` adds its vertices before it moves any, so a stamp that then
+  fails leaves the added density behind.
 - **Sculpting at 50–100M faces** works by hand and through the agent. Some targets are still
   missed (see [validation.md](validation.md)):
   - **Frame time in sculpt mode.** A dab takes about 50 ms at 50M and 90 ms at 100M (target
