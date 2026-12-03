@@ -48,9 +48,16 @@ class SchemaError(ValueError):
 
 
 def suggest(name: str, candidates: Iterable[str]) -> str:
-    """Text like `` (closest: 'a', 'b')`` naming the candidates closest to ``name``; empty if none."""
-    close = difflib.get_close_matches(name, list(candidates), n=3, cutoff=0.4)
-    return f" (closest: {', '.join(repr(c) for c in close)})" if close else ""
+    """
+    Text like `` (closest: 'a', 'b')`` naming the candidates closest to ``name``, ignoring case
+    (``'srgb'`` finds ``'sRGB'``); empty if none.
+    """
+    by_lower: dict[str, list[str]] = {}
+    for candidate in candidates:
+        by_lower.setdefault(candidate.lower(), []).append(candidate)
+    close = difflib.get_close_matches(name.lower(), list(by_lower), n=3, cutoff=0.4)
+    found = [candidate for lowered in close for candidate in by_lower[lowered]][:3]
+    return f" (closest: {', '.join(repr(c) for c in found)})" if found else ""
 
 
 def _json_value(value: Any) -> Any:

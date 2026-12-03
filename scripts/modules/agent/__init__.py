@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from . import garment as garment
     from . import hardsurface as hardsurface
     from . import health as health
+    from . import image as image
     from . import insert as insert
     from . import job as job
     from . import mocap as mocap
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
     from . import rig as rig
     from . import scene_scale as scene_scale
     from . import schema as schema
+    from . import script as script
     from . import sculpt as sculpt
     from . import sim as sim
     from . import skin as skin
@@ -125,6 +127,8 @@ SUBMODULES: tuple[str, ...] = (
     "hardsurface",
     "insert",
     "job",
+    "script",
+    "image",
 )
 
 

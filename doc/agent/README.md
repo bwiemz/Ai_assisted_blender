@@ -56,6 +56,9 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `modstack` | A 3ds Max-style edit stack: tagged edits as Geometry Nodes modifiers, instanced across objects, reordered, toggled and collapsed |
 | `hardsurface` | Max-style chamfers by angle, sharp, seam or selection, mid-poly setups with weighted normals, and shading reports |
 | `insert` | Insert-mesh parts placed on a surface or along a curve: joined with a face set of their own, kept as a separate object, or unioned |
+| `job` | Progress, outputs and loading for long jobs (`agent_job_*` tools) |
+| `script` | Scripts run with `blender --background --python`: typed `--options`, a clean start, selection, and one result line the MCP server reads |
+| `image` | Images as numpy arrays with the row order always stated (`origin`): PNG read and write, image data-blocks, text drawn headless, labelled contact sheets |
 
 The conventions:
 
