@@ -446,15 +446,19 @@ def _graph(op: str, name: str, select: object, params: Mapping[str, Any], contex
         bevel = graph.add("GeometryNodeMeshBevel", key="op", inputs={"Affect Kind": affect})
         graph.link(stored, f"{bevel}.Mesh")
         if params["affect"] == "EDGES":
-            # Flat edges stay out: bevelling one adds faces and no shape, and 5.3's Mesh Bevel node
-            # lifts the vertex where several meet (2 cm on a 6 mm bevel of a triangulated lid).
+            # Flat edges stay out: bevelling them adds faces and no shape, except that the vertex
+            # where several meet rises by about 0.2 x the width (a tent on a triangulated lid).
             angle = graph.add("GeometryNodeInputMeshEdgeAngle")
             sharp = graph.add("FunctionNodeCompare", props={"data_type": 'FLOAT', "operation": 'GREATER_THAN'},
                               inputs={"B": math.radians(_FLAT_DEGREES)})
             graph.link(f"{angle}.Unsigned Angle", f"{sharp}.A")
             selection = _boolean(graph, "AND", [selection, f"{sharp}.Result"])
         graph.link(selection, f"{bevel}.Selection")
-        graph.link(values["width"], f"{bevel}.Offset")
+        # The node reads "Offset" for vertices only; edges take four per-side offsets.
+        sockets = ([f"{side} Offset" for side in ("Start Left", "Start Right", "End Left", "End Right")]
+                   if params["affect"] == "EDGES" else ["Offset"])
+        for socket in sockets:
+            graph.link(values["width"], f"{bevel}.{socket}")
         graph.link(values["segments"], f"{bevel}.Segments")
         graph.link(values["shape"], f"{bevel}.Shape")
         out = f"{bevel}.Mesh"

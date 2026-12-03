@@ -98,8 +98,8 @@ class ModStackTest(unittest.TestCase):
 
     def test_bevel_leaves_flat_edges_flat(self) -> None:
         """A raised panel triangulated as an X (as FBX props often are): bevelling the edges of its
-        faces rounds the rim, and the flat diagonals stay flat. 5.3's Mesh Bevel node lifts the
-        vertex where flat bevelled edges meet (2 cm on a 6 mm bevel of a game prop's lid)."""
+        faces rounds the rim, and the flat diagonals stay flat. Bevelled, the vertex where they meet
+        would rise by about 0.2 x the width (10 mm here)."""
         obj = cube()
         mesh = obj.data
         assert isinstance(mesh, bpy.types.Mesh)
@@ -117,6 +117,21 @@ class ModStackTest(unittest.TestCase):
         self.assertAlmostEqual(float(co[:, 2].max()), 1.2, places=5)  # the top stays where the extrude put it
         self.assertGreater(rounded["faces_after"], raised["faces_after"])  # the rim is still bevelled
         self.assertNotIn("warning", rounded)
+
+    def test_bevel_width_is_the_asked_width(self) -> None:
+        """An edge BEVEL cuts ``width`` in from each edge. 5.3's Mesh Bevel node reads four per-side
+        offsets for edges (each 0.1 by default) and its ``Offset`` only for vertices."""
+        obj = cube()
+        _ = modstack.edit(obj, "BEVEL", select=UP, width=0.05)
+        co = positions(evaluated(obj))
+        top = co[np.isclose(co[:, 2], 1.0)]
+        self.assertAlmostEqual(float(np.abs(top[:, :2]).max()), 0.95, places=5)
+        corners = cube("Corners")
+        _ = modstack.edit(corners, "BEVEL", select=UP, affect="VERTICES", width=0.05)  # the top's 4 corners
+        co = positions(evaluated(corners))
+        top = co[np.isclose(co[:, 2], 1.0)]
+        self.assertAlmostEqual(float(np.abs(top[:, :2]).max()), 1.0, places=5)  # cut along the edges, not across
+        self.assertAlmostEqual(float(np.abs(top[:, :2]).min()), 0.95, places=5)
 
     def test_bevel_of_only_flat_edges_says_so(self) -> None:
         """A BEVEL whose edges all lie flat (a panel triangulated as an X) changes nothing, and says
