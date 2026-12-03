@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from . import bridge_process
-from .blender_cli import ERROR_PREFIX, RESULT_PREFIX, runner_script
+from .blender_cli import ERROR_PREFIX, RESULT_PREFIX, error_text, runner_script
 from .child_process import spawn
 from .connection import send_code
 from .environment import blender_path, get_connection_params
@@ -225,7 +225,7 @@ def _read_line(job: _Job, line: str) -> None:
             job.result = json.loads(line[len(RESULT_PREFIX):])
             return
         if line.startswith(ERROR_PREFIX):
-            job.error = str(json.loads(line[len(ERROR_PREFIX):]))
+            job.error = error_text(json.loads(line[len(ERROR_PREFIX):]))
             return
     except (ValueError, KeyError, TypeError):
         pass  # Not one of ours after all (code printing the prefix): an ordinary line.

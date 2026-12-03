@@ -29,9 +29,10 @@ __all__ = (
 )
 
 import math
+import numbers
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import blf
 import bpy
@@ -54,6 +55,35 @@ _BOX = 1.3
 def _check_origin(origin: str) -> None:
     if origin not in ORIGINS:
         raise ValueError(f"origin must be 'TOP' or 'BOTTOM', not {origin!r}")
+
+
+def _check_int(name: str, value: object) -> int:
+    """``value`` if it is an int (not a bool); TypeError naming ``name`` otherwise."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise TypeError(f"{name} must be an int, not {type(value).__name__} {value!r}")
+    return int(value)
+
+
+def _check_str(name: str, value: object) -> str:
+    """``value`` if it is a str; TypeError naming ``name`` otherwise (MCP callers send any JSON)."""
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a str, not {type(value).__name__} {value!r}")
+    return value
+
+
+def _check_pair(name: str, value: object) -> tuple[int, int]:
+    if not isinstance(value, (tuple, list)):
+        raise TypeError(f"{name} must be a (column, row) pair of ints, not {value!r}")
+    items = cast("Sequence[object]", value)
+    if len(items) != 2:
+        raise TypeError(f"{name} must be a (column, row) pair of ints, not {value!r}")
+    return _check_int(name, items[0]), _check_int(name, items[1])
+
+
+def _check_path(name: str, value: object) -> Path:
+    if not isinstance(value, (str, Path)):
+        raise TypeError(f"{name} must be a path (str or Path), not {type(value).__name__}")
+    return Path(value)
 
 
 def _rgba(pixels: npt.ArrayLike) -> npt.NDArray[np.float32]:
@@ -117,7 +147,7 @@ def read(source: str | Path | bpy.types.Image, *, origin: str) -> npt.NDArray[np
     if isinstance(source, bpy.types.Image):
         bottom = _image_pixels(source)
     else:
-        path = Path(source).expanduser()
+        path = _check_path("source", source).expanduser()
         if not path.is_file():
             raise ValueError(f"{str(source)!r} is not a file")
         image = bpy.data.images.load(str(path.absolute()), check_existing=False)
@@ -145,8 +175,9 @@ def write(path: str | Path, pixels: npt.ArrayLike, *, origin: str, bit_depth: in
     :raises ValueError: A bad origin, shape or bit depth, or values that are not finite.
     """
     _check_origin(origin)
+    target = _check_path("path", path)
     array = np.asarray(pixels, dtype=np.float32)
-    return write_png(path, array[::-1] if origin == "TOP" else array, bit_depth=bit_depth)
+    return write_png(target, array[::-1] if origin == "TOP" else array, bit_depth=bit_depth)
 
 
 def to_blender(pixels: npt.ArrayLike, name: str, *, origin: str, colorspace: str = "sRGB") -> bpy.types.Image:
@@ -165,6 +196,8 @@ def to_blender(pixels: npt.ArrayLike, name: str, *, origin: str, colorspace: str
     :raises ValueError: A bad origin, shape or colour space.
     """
     _check_origin(origin)
+    if not _check_str("name", name):
+        raise ValueError("name must not be empty")
     array = _rgba(pixels)
     spaces: Any = bpy.types.ColorManagedInputColorspaceSettings.bl_rna.properties["name"]
     names: list[str] = [str(item.identifier) for item in spaces.enum_items]
@@ -245,21 +278,22 @@ def text(pixels: npt.ArrayLike, text: str, xy: tuple[int, int], *, origin: str, 
     :raises ValueError: A bad origin, shape, size or colour.
     """
     _check_origin(origin)
-    if size_px < 1:
+    _ = _check_str("text", text)
+    if _check_int("size_px", size_px) < 1:
         raise ValueError(f"size_px must be at least 1, not {size_px}")
+    x, y = _check_pair("xy", xy)
     rgba = np.asarray(color, dtype=np.float32)
     if rgba.shape != (4,):
         raise ValueError(f"color must be 4 values (RGBA), not {list(color)}")
     out = _rgba(pixels)
     top = _top_first(out, origin)
-    x, y = int(xy[0]), int(xy[1])
     if origin == "BOTTOM":
         y = top.shape[0] - y - math.ceil(size_px * _BOX)
-    _paste_text(top, text, x, y, size_px, rgba)
+    _paste_text(top, text, x, y, int(size_px), rgba)
     return out
 
 
-def grid(cells: Sequence[npt.ArrayLike], *, columns: int, origin: str, labels: Sequence[str] | None = None,
+def grid(cells: Sequence[npt.ArrayLike] | npt.NDArray[Any], *, columns: int, origin: str, labels: Sequence[str] | None = None,
          pad: int = 4, background: Sequence[float] = (0.1, 0.1, 0.1, 1.0), label_px: int = 16
          ) -> npt.NDArray[np.float32]:
     """
@@ -269,7 +303,8 @@ def grid(cells: Sequence[npt.ArrayLike], *, columns: int, origin: str, labels: S
     Every slot is the size of the largest cell; a smaller cell sits at its slot's top-left.
     ``pad`` pixels of ``background`` surround and separate the slots.
 
-    :param cells: Images, H x W or H x W x 1..4, all with the same ``origin``.
+    :param cells: Images, H x W or H x W x 1..4, all with the same ``origin`` (or one
+        N x H x W x C array of N images).
     :param columns: Slots per row.
     :param origin: Which row of each cell (and of the sheet) is the top: ``"TOP"`` or ``"BOTTOM"``.
     :param labels: One per cell, or None for no label strips.
@@ -278,7 +313,16 @@ def grid(cells: Sequence[npt.ArrayLike], *, columns: int, origin: str, labels: S
     :raises ValueError: No cells, a label count that differs from the cells', or a bad argument.
     """
     _check_origin(origin)
-    if not cells:
+    if isinstance(cells, np.ndarray):
+        if cells.ndim != 4:
+            raise TypeError(f"cells must be a list of images (or an N x H x W x C array), not one array of shape "
+                            f"{cells.shape}")
+        cells = list(cells)
+    if isinstance(labels, str):
+        raise TypeError("labels must be a list of strings, one per cell, not one string")
+    for name, value in (("columns", columns), ("pad", pad), ("label_px", label_px)):
+        _ = _check_int(name, value)
+    if len(cells) == 0:
         raise ValueError("grid needs at least one cell")
     if columns < 1 or pad < 0 or label_px < 1:
         raise ValueError(f"columns and label_px must be at least 1 and pad at least 0, not {columns}, {label_px}, {pad}")

@@ -17,6 +17,7 @@ import asyncio
 import base64
 import json
 import os
+import shlex
 import signal
 import socket
 import struct
@@ -29,7 +30,7 @@ from typing import Any, cast
 from unittest import mock
 
 from blmcp.tools_helpers import bridge_process, jobs
-from blmcp.tools_helpers.blender_cli import RESULT_PREFIX
+from blmcp.tools_helpers.blender_cli import ERROR_PREFIX, RESULT_PREFIX, run_blender_cli
 from blmcp.tools_helpers.connection import token_path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -431,6 +432,27 @@ def unit_job_result_survives_exit_code(checks: Checks) -> None:
                      f"a job with a result is DONE despite exit code 3 (got {result})")
 
 
+def unit_script_error_lines_are_read(checks: Checks) -> None:
+    """``agent.script.main``'s error line (JSON: message, traceback) reads as text, not a dict."""
+    line = ERROR_PREFIX + json.dumps({"message": "RuntimeError: no mesh named Body",
+                                      "traceback": "Traceback (most recent call last):"})
+    with tempfile.TemporaryDirectory() as folder:
+        blender = fake_blender(Path(folder), f"echo {shlex.quote(line)}\nexit 1\n")
+        with mock.patch.dict(os.environ, {"BLENDER_PATH": blender, "BLENDER_AGENT_JOBS_DIR": folder}):
+            try:
+                _ = run_blender_cli(str(Path(folder) / "none.blend"), "result = {}")
+                cli = "no error"
+            except Exception as ex:  # noqa: BLE001 (the check reports whatever was raised)
+                cli = f"{type(ex).__name__}: {ex}"
+            job = jobs.start("result = {}", from_live=False)
+            _ = settle(job["job_id"])
+            error = str(jobs.result(job["job_id"]).get("error"))
+    checks.check(cli.startswith("RuntimeError: Blender error: RuntimeError: no mesh named Body"),
+                 f"run_blender_cli reads a script's error line (got {cli[:200]})")
+    checks.check(error.startswith("RuntimeError: no mesh named Body") and "Traceback" in error,
+                 f"a job reads a script's error line as text (got {error[:200]})")
+
+
 def unit_prune_keeps_other_servers_jobs(checks: Checks) -> None:
     """Pruning keeps 20 of this server's jobs and never touches a live server's folders."""
     with tempfile.TemporaryDirectory() as folder:
@@ -468,7 +490,8 @@ def unit_prune_keeps_other_servers_jobs(checks: Checks) -> None:
 
 
 def run_units(checks: Checks) -> None:
-    for unit in (unit_busy_bridge_is_kept, unit_job_result_survives_exit_code, unit_prune_keeps_other_servers_jobs):
+    for unit in (unit_busy_bridge_is_kept, unit_job_result_survives_exit_code, unit_prune_keeps_other_servers_jobs,
+                 unit_script_error_lines_are_read):
         print(unit.__name__)
         unit(checks)
 

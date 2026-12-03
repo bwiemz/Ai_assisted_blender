@@ -17,8 +17,11 @@ The whole of a script::
         return {"objects": len(bpy.data.objects)}
 
 ``main`` runs ``run`` only when the file is the script Blender was started with; imported, it
-does nothing. The result is printed as one line, ``RESULT_PREFIX`` and JSON; an exception as
-``ERROR_PREFIX`` and JSON (``message``, ``traceback``), after which Blender exits with 1.
+does nothing. It starts from an empty file only in ``--background`` with no .blend given:
+``blender -b scene.blend --python script.py`` works on scene.blend, and a script run from the
+Text Editor never throws away the open file. The result is printed as one line,
+``RESULT_PREFIX`` and JSON; an exception as ``ERROR_PREFIX`` and JSON (``message``,
+``traceback``), after which Blender exits with 1.
 """
 
 from __future__ import annotations
@@ -190,6 +193,15 @@ def emit(value: object) -> None:
 _reset_file = reset
 
 
+def _may_reset() -> str | None:
+    """Why the open file must be kept (a window, or a .blend Blender opened); None to reset."""
+    if not bpy.app.background:
+        return "Blender has a window"
+    if bpy.data.filepath:
+        return f"Blender opened {bpy.data.filepath}"
+    return None
+
+
 def main(*, reset: bool = True, **defaults: object) -> Callable[[Callable[[dict[str, object]], object]],
                                                                  Callable[[dict[str, object]], object]]:
     """
@@ -198,7 +210,9 @@ def main(*, reset: bool = True, **defaults: object) -> Callable[[Callable[[dict[
     result. An exception prints ``ERROR_PREFIX`` and JSON (``message``, ``traceback``) and exits
     Blender with 1; a usage error exits with 2. Imported, the function is returned unchanged.
 
-    :param reset: Start from an empty file first (``agent.script.reset()``).
+    :param reset: Start from an empty file first (``agent.script.reset()``), but only in
+        ``--background`` with no .blend opened: otherwise the open file is kept (and stderr says
+        so), so a script run from the Text Editor or on a given file never discards it.
     :param defaults: The options and their defaults, as for ``args``.
     """
 
@@ -208,7 +222,11 @@ def main(*, reset: bool = True, **defaults: object) -> Callable[[Callable[[dict[
         options = args(**defaults)
         try:
             if reset:
-                _reset_file()
+                kept = _may_reset()
+                if kept is None:
+                    _reset_file()
+                else:
+                    print(f"agent.script: kept the open file ({kept}); no reset", file=sys.stderr, flush=True)
             value = run(options)
         except Exception as ex:  # noqa: BLE001 (every failure becomes the error line and exit 1)
             text = traceback.format_exc()

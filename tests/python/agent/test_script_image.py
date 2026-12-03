@@ -122,6 +122,26 @@ class ScriptTest(unittest.TestCase):
         self.assertIn("no mesh named Body", errors[0]["message"])
         self.assertIn("RuntimeError", errors[0]["traceback"])
 
+    def test_main_keeps_a_file_blender_opened(self) -> None:
+        _ = bpy.ops.mesh.primitive_cube_add()
+        scene = self.folder / "scene.blend"
+        _ = bpy.ops.wm.save_as_mainfile(filepath=str(scene), copy=True)
+        path = self.folder / "count.py"
+        _ = path.write_text(f"import sys\nsys.path.insert(0, {str(MODULES)!r})\n" + textwrap.dedent("""
+            import agent
+            import bpy
+
+            @agent.script.main()
+            def run(args):
+                return {"objects": len(bpy.data.objects)}
+            """), encoding="utf-8")
+        done = subprocess.run([bpy.app.binary_path, "--background", "--factory-startup", str(scene), "--python",
+                               str(path)], capture_output=True, text=True, timeout=120, check=False)
+        lines = [line for line in done.stdout.splitlines() if line.startswith(agent.script.RESULT_PREFIX)]
+        self.assertEqual([json.loads(line.removeprefix(agent.script.RESULT_PREFIX)) for line in lines],
+                         [{"objects": 1}], done.stdout + done.stderr)
+        self.assertIn("kept", done.stderr)
+
     def test_main_is_inert_when_imported(self) -> None:
         calls: list[object] = []
 
@@ -204,6 +224,28 @@ class ImageTest(unittest.TestCase):
                 ink = np.any(tee != black, axis=2)
                 ink_rows = [row for row in (ink if origin == "TOP" else ink[::-1]) if row.any()]
                 self.assertGreater(np.count_nonzero(ink_rows[0]), 2 * np.count_nonzero(ink_rows[-1]))
+
+    def test_bad_arguments_name_themselves(self) -> None:
+        black = np.zeros((8, 8, 4), dtype=np.float32)
+        cells = [black, black]
+        cases: list[tuple[str, object, type[Exception]]] = [
+            ("source", lambda: agent.image.read(123, origin="TOP"), TypeError),  # pyright: ignore[reportArgumentType]
+            ("path", lambda: agent.image.write(123, black, origin="TOP"), TypeError),  # pyright: ignore[reportArgumentType]
+            ("name", lambda: agent.image.to_blender(black, 5, origin="TOP"), TypeError),  # pyright: ignore[reportArgumentType]
+            ("text", lambda: agent.image.text(black, 5, (0, 0), origin="TOP"), TypeError),  # pyright: ignore[reportArgumentType]
+            ("xy", lambda: agent.image.text(black, "A", (0,), origin="TOP"), TypeError),  # pyright: ignore[reportArgumentType]
+            ("xy", lambda: agent.image.text(black, "A", (0.5, 2), origin="TOP"), TypeError),  # pyright: ignore[reportArgumentType]
+            ("size_px", lambda: agent.image.text(black, "A", (0, 0), origin="TOP", size_px=12.5), TypeError),  # pyright: ignore[reportArgumentType]
+            ("labels", lambda: agent.image.grid(cells, columns=2, origin="TOP", labels="ab"), TypeError),
+            ("cells", lambda: agent.image.grid(black, columns=2, origin="TOP"), TypeError),
+            ("columns", lambda: agent.image.grid(cells, columns=1.5, origin="TOP"), TypeError),  # pyright: ignore[reportArgumentType]
+        ]
+        for word, call, kind in cases:
+            with self.subTest(word=word), self.assertRaises(kind) as caught:
+                _ = call()  # pyright: ignore[reportCallIssue]
+            self.assertIn(word, str(caught.exception))
+        stack = np.stack(cells)  # an N x H x W x 4 array is N cells
+        self.assertEqual(agent.image.grid(stack, columns=2, origin="TOP", pad=0).shape, (8, 16, 4))
 
     def test_grid_with_labels(self) -> None:
         cells = [np.full((10, 20, 4), value, dtype=np.float32) for value in (0.25, 0.5, 0.75)]

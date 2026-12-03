@@ -9,6 +9,7 @@ Run tool-code via ``blender --background``.
 __all__ = (
     "ERROR_PREFIX",
     "RESULT_PREFIX",
+    "error_text",
     "run_blender_cli",
     "runner_script",
     "synced_blend_for_cli",
@@ -20,6 +21,7 @@ import logging
 import os
 import subprocess
 from collections.abc import Generator
+from typing import cast
 
 from blmcp.tools_helpers.connection import send_code
 from blmcp.tools_helpers.environment import blender_path
@@ -30,6 +32,19 @@ RESULT_PREFIX = "__BLMCP_RESULT__"
 ERROR_PREFIX = "__BLMCP_ERROR__"
 _CLI_TIMEOUT = 120.0
 _MAX_NUMBERED_PATHS = 10000
+
+
+def error_text(payload: object) -> str:
+    """
+    The text of an ``ERROR_PREFIX`` line's JSON: a string (this module's runner), or an object
+    with ``message`` and ``traceback`` (``agent.script.main`` in a script Blender ran).
+    """
+    if isinstance(payload, dict):
+        fields = cast("dict[str, object]", payload)
+        message = str(fields.get("message", ""))
+        trace = str(fields.get("traceback", "")).strip()
+        return f"{message}\n{trace}" if trace else message
+    return str(payload)
 
 
 def _get_blender_path() -> str:
@@ -106,7 +121,7 @@ def run_blender_cli(
                 raise TypeError("Expected dict from Blender CLI, got {!r}".format(type(result)))
             return result
         if line.startswith(ERROR_PREFIX):
-            raise RuntimeError("Blender error: {:s}".format(json.loads(line[len(ERROR_PREFIX):])))
+            raise RuntimeError("Blender error: {:s}".format(error_text(json.loads(line[len(ERROR_PREFIX):]))))
 
     raise RuntimeError(
         "No result marker in Blender output.\nstdout: {:s}\nstderr: {:s}".format(proc.stdout, proc.stderr)
