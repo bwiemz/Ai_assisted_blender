@@ -38,9 +38,10 @@ from .image import grid as _image_grid
 from .image import read as _image_read
 from .image import write as _image_write
 from .schema import suggest
-from .snapshot import VIEWS, _check_size, _render  # pyright: ignore[reportPrivateUsage]
+from .snapshot import VIEWS, _check_size, _render, _resolve  # pyright: ignore[reportPrivateUsage]
 
 Mask = npt.NDArray[np.bool_]
+Ints = npt.NDArray[np.int64]
 
 #: View names this module also accepts.
 ALIASES = {"side": "right"}
@@ -94,20 +95,30 @@ def _pixels(image: str | Path | npt.ArrayLike, origin: str) -> npt.NDArray[np.fl
     return array if origin == "TOP" else array[::-1]
 
 
+def _border(channel: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+    return np.concatenate((channel[0], channel[-1], channel[:, 0], channel[:, -1]))
+
+
 def _foreground(pixels: npt.NDArray[np.float32], background: str | Sequence[float], tolerance: float) -> Mask:
-    """Pixels that differ from the background colour by more than ``tolerance`` in a channel."""
+    """
+    Pixels that differ from the background colour by more than ``tolerance`` in a channel; on a
+    transparent background (``"AUTO"``, the border mostly clear), the opaque pixels.
+    """
     rgb, alpha = pixels[..., :3], pixels[..., 3]
+    if not 0.0 <= tolerance < 1.0:
+        raise ValueError(f"tolerance must be from 0 to 1, not {tolerance}")
     if isinstance(background, str):
         if background != "AUTO":
             raise ValueError(f"background must be 'AUTO' or an RGB colour, not {background!r}")
-        border = np.concatenate((rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]))
+        if float(np.median(_border(alpha))) < 0.5:
+            # A clear background stores any colour (often black or white): only alpha is the figure.
+            return alpha >= 0.5
+        border = _border(rgb)
         colour = np.median(border, axis=0)
     else:
         colour = np.asarray(background, dtype=np.float32)[:3]
         if colour.shape != (3,):
             raise ValueError(f"background must be 'AUTO' or an RGB colour, not {background!r}")
-    if not 0.0 <= tolerance < 1.0:
-        raise ValueError(f"tolerance must be from 0 to 1, not {tolerance}")
     return (np.abs(rgb - colour).max(axis=2) > tolerance) & (alpha >= 0.5)
 
 
@@ -133,7 +144,8 @@ def split_sheet(image: str | Path | npt.ArrayLike, *, views: Sequence[str] = ("f
 
     The background colour is the median of the border pixels (``"AUTO"``) or ``background``; a
     pixel is the figure where a channel differs from it by more than ``tolerance``, and alpha
-    below 0.5 is background. Panels are the runs of figure columns, separated by background gaps
+    below 0.5 is background. With ``"AUTO"`` on a transparent sheet (the border mostly clear),
+    alpha alone decides, whatever colour the clear pixels store. Panels are the runs of figure columns, separated by background gaps
     at least 2 % of the sheet's width.
 
     :param image: A file (its rows are top first) or an array (H x W, x 3 or x 4) in ``origin`` order.
@@ -193,20 +205,95 @@ def _crop(mask: Mask, what: str) -> Mask:
     return mask[rows.min():rows.max() + 1, columns.min():columns.max() + 1]
 
 
+def _fill_holes(mask: Mask) -> Mask:
+    """
+    ``mask`` with the background it encloses filled: the background the border's cannot reach
+    (4-connected), found by joining each row's runs of background to the overlapping runs above.
+    """
+    background = np.pad(~mask, 1, constant_values=True)  # the frame joins all the outside
+    change = np.diff(background.astype(np.int8), axis=1, prepend=0, append=0)
+    run_rows, starts = np.nonzero(change == 1)
+    ends = np.nonzero(change == -1)[1]
+    parent = list(range(len(starts)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    rows = mask.shape[0] + 2  # with the frame
+    first = cast("list[int]", np.searchsorted(run_rows, np.arange(rows + 1, dtype=np.int64)).tolist())
+    begin, finish = starts.tolist(), ends.tolist()
+    for row in range(1, rows):
+        i, i_end, j, j_end = first[row - 1], first[row], first[row], first[row + 1]
+        while i < i_end and j < j_end:
+            if begin[i] < finish[j] and begin[j] < finish[i]:
+                parent[root(i)] = root(j)
+            if finish[i] < finish[j]:
+                i += 1
+            else:
+                j += 1
+    outside = root(0)  # the frame's top row is one run
+    hole = np.array([root(i) != outside for i in range(len(starts))], dtype=np.bool_)
+    if not hole.any():
+        return mask
+    fill = np.zeros((rows, mask.shape[1] + 3), dtype=np.int32)
+    np.add.at(fill, (run_rows[hole], starts[hole]), 1)
+    np.add.at(fill, (run_rows[hole], ends[hole]), -1)
+    return mask | (np.cumsum(fill, axis=1)[1:-1, 1:-2] > 0)
+
+
 def _to_rows(mask: Mask, rows: int) -> Mask:
-    """``mask`` scaled to ``rows`` rows, its aspect kept (nearest neighbour)."""
+    """
+    ``mask`` scaled to ``rows`` rows, its aspect kept: a pixel is set where at least half its
+    block is (nearest neighbour when enlarging).
+    """
     height, width = mask.shape
     columns = max(1, round(width * rows / height))
-    pick_rows = np.minimum(((np.arange(rows) + 0.5) * height / rows).astype(np.int64), height - 1)
-    pick_columns = np.minimum(((np.arange(columns) + 0.5) * width / columns).astype(np.int64), width - 1)
-    return mask[np.ix_(pick_rows, pick_columns)]
+
+    def blocks(source: int, target: int) -> tuple[Ints, Ints]:
+        first = np.minimum((np.arange(target) * source // target).astype(np.int64), source - 1)
+        sizes = np.diff(np.append(first, source))
+        return first, np.maximum(sizes, 1)  # repeated starts (enlarging) take one row or column
+
+    row_first, row_sizes = blocks(height, rows)
+    column_first, column_sizes = blocks(width, columns)
+    covered = np.add.reduceat(np.add.reduceat(mask.astype(np.float32), row_first, axis=0), column_first, axis=1)
+    return covered >= 0.5 * row_sizes[:, None] * column_sizes[None, :]
 
 
-def _compare(model: Mask, reference: Mask, bands: int) -> tuple[dict[str, Any], npt.NDArray[np.float32]]:
-    """Shape numbers for two top-first masks, and their overlay (top row first)."""
-    model_crop, reference_crop = _crop(model, "the model's silhouette"), _crop(reference, "the reference")
-    a, b = _to_rows(model_crop, _ROWS), _to_rows(reference_crop, _ROWS)
-    # Centre on the centroids across; the heights already line up.
+def _scaled(mask: Mask, what: str) -> tuple[Mask, tuple[int, int]]:
+    """``mask`` filled, cropped and scaled to ``_ROWS`` rows, and its cropped size."""
+    cropped = _crop(_fill_holes(mask), what)
+    scaled = _to_rows(cropped, _ROWS)
+    if not scaled.any():
+        raise ValueError(f"{what} thins away when scaled to {_ROWS} rows: its strokes are too thin; give "
+                         f"filled figures or closed outlines")
+    return scaled, (cropped.shape[0], cropped.shape[1])
+
+
+def _compare(model: Mask, reference: Mask, bands: int, view: str
+             ) -> tuple[dict[str, Any], npt.NDArray[np.float32]]:
+    """
+    Shape numbers for two top-first masks, and their overlay (top row first); the reference
+    mirrored too, when that matches better (sheets draw side views facing either way).
+    """
+    a, model_size = _scaled(model, f"the model's {view} silhouette")
+    b, reference_size = _scaled(reference, f"the {view} reference")
+    numbers, overlay = _align(a, b, bands)
+    mirrored, mirrored_overlay = _align(a, np.ascontiguousarray(b[:, ::-1]), bands)
+    flip = mirrored["iou"] > numbers["iou"]
+    if flip:
+        numbers, overlay = mirrored, mirrored_overlay
+    return {"iou": numbers["iou"],
+            "height_to_width": [round(model_size[0] / model_size[1], 4), round(reference_size[0] / reference_size[1], 4)],
+            "band_width_error": numbers["band_width_error"], "worst_bands": numbers["worst_bands"],
+            "mirrored": flip}, overlay
+
+
+def _align(a: Mask, b: Mask, bands: int) -> tuple[dict[str, Any], npt.NDArray[np.float32]]:
+    """IoU and band widths of two masks of ``_ROWS`` rows, centred on their centroids across."""
     shift = round(float(np.nonzero(b)[1].mean()) - float(np.nonzero(a)[1].mean()))
     left = min(0, shift)
     width = max(b.shape[1], shift + a.shape[1]) - left
@@ -227,8 +314,6 @@ def _compare(model: Mask, reference: Mask, bands: int) -> tuple[dict[str, Any], 
     worst = sorted((i for i, error in enumerate(errors) if error > 0.0), key=lambda i: -errors[i])[:3]
     numbers = {
         "iou": round(int(both.sum()) / union, 4) if union else 0.0,
-        "height_to_width": [round(model_crop.shape[0] / model_crop.shape[1], 4),
-                            round(reference_crop.shape[0] / reference_crop.shape[1], 4)],
         "band_width_error": round(float(np.mean(errors)), 4),
         "worst_bands": worst,
     }
@@ -274,29 +359,36 @@ def _reference_masks(reference: object, names: list[str], origin: str | None) ->
 
 
 def _height_m(objects: Sequence[bpy.types.Object]) -> float:
+    """The world height of the objects drawn (those with geometry: not a rig, empty or light)."""
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    heights = [(obj.evaluated_get(depsgraph).matrix_world @ Vector(corner)).z
-               for obj in objects for corner in obj.evaluated_get(depsgraph).bound_box]
+    drawn = [obj.evaluated_get(depsgraph) for obj in _resolve(objects)]
+    heights = [(obj.matrix_world @ Vector(corner)).z for obj in drawn for corner in obj.bound_box]
     return round(max(heights) - min(heights), 4)
 
 
 @returns("views", "mean_iou", "height_m", "filepath",
-         nested={"views": ("*",), "views.*": ("iou", "height_to_width", "band_width_error", "worst_bands")})
+         nested={"views": ("*",), "views.*": ("iou", "height_to_width", "band_width_error", "worst_bands",
+                                                     "mirrored")})
 def match(objects: Iterable[bpy.types.Object | str], reference: str | Path | npt.ArrayLike | Mapping[str, Any], *,
           views: Sequence[str] = ("front", "right", "back"), size: int = 512, bands: int = 16,
           origin: str | None = None, filepath: str | None = None) -> dict[str, Any]:
     """
     How well the objects' silhouettes match a concept turnaround, view by view.
 
-    In each view both silhouettes are cropped to their bounds, scaled to the same height (aspect
-    kept) and centred on their centroids across; then:
+    In each view both silhouettes have their enclosed background filled (a closed line-art
+    outline counts as its figure), are cropped to their bounds, scaled to the same height (aspect
+    kept) and centred on their centroids across. The reference is also tried mirrored, and the
+    better match kept (sheets draw side views facing either way); then:
 
     - ``iou``: shared area over combined area (1 is a perfect match);
     - ``height_to_width``: [model, reference] proportions of the silhouettes' bounds;
     - ``band_width_error``: over ``bands`` horizontal bands, the mean of |model width - reference
       width| / reference width (0.3: 30 % too wide or narrow on average);
     - ``worst_bands``: up to three bands that differ most, worst first (0 is the top band); bands
-      that match exactly are not listed.
+      that match exactly are not listed;
+    - ``mirrored``: the reference matched better mirrored left to right: as expected for a side
+      view drawn facing the other way; for a front or back view, a model whose left and right
+      are swapped.
 
     :param objects: Objects (or names) drawn together.
     :param reference: A turnaround sheet (a file, or an array in ``origin`` order) holding
@@ -319,10 +411,11 @@ def match(objects: Iterable[bpy.types.Object | str], reference: str | Path | npt
     cells: list[npt.NDArray[np.float32]] = []
     labels: list[str] = []
     for name in names:
-        numbers, overlay = _compare(silhouette(objs, name, origin="TOP", size=size), references[name], bands)
+        numbers, overlay = _compare(silhouette(objs, name, origin="TOP", size=size), references[name], bands,
+                                    name)
         results[name] = numbers
         cells.append(overlay)
-        labels.append(f"{name}  IoU {numbers['iou']:.2f}")
+        labels.append(f"{name}  IoU {numbers['iou']:.2f}" + ("  mirrored" if numbers["mirrored"] else ""))
     if filepath is None:
         _sheet_counter += 1
         filepath = os.path.join(bpy.app.tempdir or "/tmp", f"agent_reference_{_sheet_counter}.png")

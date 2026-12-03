@@ -56,10 +56,12 @@ def turnaround(masks: Sequence[np.ndarray], gap: int = 40) -> np.ndarray:
     return np.concatenate(columns, axis=1)
 
 
-def own_sheet(obj: bpy.types.Object, views: Sequence[str], size: int = 256) -> np.ndarray:
+def own_sheet(obj: bpy.types.Object | Sequence[bpy.types.Object], views: Sequence[str], size: int = 256
+              ) -> np.ndarray:
+    parts = [obj] if isinstance(obj, bpy.types.Object) else list(obj)
     masks = []
     for view in views:
-        mask = agent.reference.silhouette([obj], view, origin="TOP", size=size)
+        mask = agent.reference.silhouette(parts, view, origin="TOP", size=size)
         rows, cols = np.nonzero(mask)
         masks.append(mask[rows.min():rows.max() + 1, cols.min():cols.max() + 1])
     return turnaround(masks)
@@ -202,6 +204,64 @@ class ReferenceTest(unittest.TestCase):
                 with self.assertRaises(kind) as caught:
                     eval(code, namespace)  # The literal calls above; strings, so bad types get past the type checker.
                 self.assertIn(word, str(caught.exception))
+
+    def test_transparent_sheet(self) -> None:
+        # Transparent PNGs store the clear background as black (or white) RGB: figures of that colour still count.
+        height, width = 120, 400
+        sheet = np.zeros((height, width, 4), dtype=np.float32)
+        dark = np.zeros((height, width), dtype=np.bool_)
+        dark[20:100, 40:140] = True
+        light = np.zeros((height, width), dtype=np.bool_)
+        light[10:110, 250:330] = True
+        sheet[dark] = (0.0, 0.0, 0.0, 1.0)
+        sheet[light] = (1.0, 1.0, 1.0, 1.0)
+        masks = agent.reference.split_sheet(sheet, views=("front", "right"), origin="TOP")
+        self.assertEqual(int(masks["front"].sum()), int(dark.sum()))
+        self.assertEqual(int(masks["right"].sum()), int(light.sum()))
+
+    def test_outline_reference(self) -> None:
+        # Line art: a closed outline at high resolution matches the filled silhouette.
+        obj = figure()
+        mask = agent.reference.silhouette([obj], "front", origin="TOP", size=256)
+        rows, cols = np.nonzero(mask)
+        big = np.kron(mask[rows.min():rows.max() + 1, cols.min():cols.max() + 1], np.ones((8, 8), dtype=np.bool_))
+        inner = big.copy()
+        for _ in range(3):
+            padded = np.pad(inner, 1)
+            inner = inner & padded[:-2, 1:-1] & padded[2:, 1:-1] & padded[1:-1, :-2] & padded[1:-1, 2:]
+        outline = big & ~inner
+        report = agent.reference.match([obj], turnaround([outline]), origin="TOP", views=("front",), size=256,
+                                       filepath=os.path.join(self.folder, "outline.png"))
+        self.assertGreaterEqual(report["views"]["front"]["iou"], 0.95)
+        # A stroke that encloses nothing thins away when scaled down: an error naming the view.
+        stroke = np.eye(2000, dtype=np.bool_)
+        with self.assertRaises(ValueError) as caught:
+            _ = agent.reference.match([obj], {"front": stroke}, origin="TOP", views=("front",), size=128,
+                                      filepath=os.path.join(self.folder, "stroke.png"))
+        self.assertIn("front", str(caught.exception))
+
+    def test_height_ignores_non_geometry(self) -> None:
+        obj = figure()
+        empty = bpy.data.objects.new("Rig", None)
+        bpy.context.scene.collection.objects.link(empty)
+        empty.location = (0.0, 0.0, -3.0)
+        sheet = own_sheet(obj, ("front",))
+        report = agent.reference.match([obj, empty], sheet, origin="TOP", views=("front",), size=256,
+                                       filepath=os.path.join(self.folder, "h.png"))
+        self.assertAlmostEqual(report["height_m"], 1.65, places=2)
+
+    def test_mirrored_side_view(self) -> None:
+        # Sheets draw the side view facing either way: the mirrored match is found and reported.
+        # A nose makes the profile face one way (the figure alone is the same front and back).
+        parts = [figure(), box("Nose", (0.1, 0.2, 0.08), (0.0, -0.2, 1.5))]
+        sheet = own_sheet(parts, ("right",))
+        as_drawn = agent.reference.match(parts, sheet, origin="TOP", views=("right",), size=256,
+                                         filepath=os.path.join(self.folder, "m1.png"))
+        self.assertFalse(as_drawn["views"]["right"]["mirrored"])
+        flipped = agent.reference.match(parts, sheet[:, ::-1], origin="TOP", views=("side",), size=256,
+                                        filepath=os.path.join(self.folder, "m2.png"))
+        self.assertTrue(flipped["views"]["right"]["mirrored"])
+        self.assertGreaterEqual(flipped["views"]["right"]["iou"], 0.97)
 
 if __name__ == "__main__":
     unittest.main()

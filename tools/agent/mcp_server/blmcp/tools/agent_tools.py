@@ -130,13 +130,16 @@ def register(mcp: FastMCP) -> None:
         numbers as JSON.
 
         ``reference_path``: an image file holding the views side by side, left to right, as
-        figures on a plain background with gaps between them; ``views`` names them in that
+        figures on a plain or transparent background with gaps between them (a closed line-art
+        outline counts as its filled figure); ``views`` names them in that
         order (default front, right, back; "side" means "right"). ``objects`` are drawn
         together. Shape only: each pair is scaled to the same height, so ``height_m`` (the
         model's world height) is the only size reported. Per view: ``iou`` (1 is a perfect
         match), ``height_to_width`` [model, reference], ``band_width_error`` (mean relative
-        width error over 16 horizontal bands; 0.3 means 30 % off) and ``worst_bands`` (up to three
-        that differ, worst first; 0 is the top band). Fix the worst bands first, then check again. For arrays, masks or other
+        width error over 16 horizontal bands; 0.3 means 30 % off), ``worst_bands`` (up to three
+        that differ, worst first; 0 is the top band) and ``mirrored`` (the drawing matched better
+        flipped: expected for a side view drawn facing the other way; in the front or back view
+        it means the model's left and right are swapped). Fix the worst bands first, then check again. For arrays, masks or other
         options use ``agent.reference`` in ``execute_blender_code``.
         """
         result = _as_dict(call_agent("reference_match", {"objects": objects, "reference_path": reference_path,
