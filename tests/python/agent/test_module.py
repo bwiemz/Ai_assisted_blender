@@ -65,6 +65,36 @@ class ModuleTest(unittest.TestCase):
                 assert doc is not None
                 self.assertIn(doc.splitlines()[0], shown)
 
+    def test_gap4_modules_are_listed(self) -> None:
+        """The fourth gap list's modules, and its new uv functions, load through ``agent`` and its docs."""
+        import agent
+
+        expected = {
+            "job": ("progress", "save", "load"),
+            "script": ("args", "emit", "main", "select_only"),
+            "image": ("read", "write", "grid", "text", "to_blender"),
+            "reference": ("match", "silhouette", "split_sheet"),
+            "ingest": ("ingest", "import_mesh", "clean", "normalize", "segment", "separate", "symmetrize",
+                       "transfer", "delight"),
+            "hair": ("strands", "guides", "check", "chains"),
+            "motion": ("block", "pose", "apply_pose", "save_pose", "locomotion", "template", "follow_through"),
+            "lipsync": ("key", "phonemes", "track_from_alignment", "track_from_audio", "mouth_interior"),
+            "shapes": ("loft", "sweep", "lathe", "tube", "arch", "roof", "stairs", "railing", "rebuild"),
+            "uv": ("auto_seams", "unwrap"),
+        }
+        for name, functions in expected.items():
+            with self.subTest(module=name):
+                self.assertIn(name, agent.SUBMODULES)
+                self.assertEqual(getattr(agent, name).__name__, f"agent.{name}")
+                listing = agent.docs(name)
+                for function in functions:
+                    self.assertIn(function, listing)
+                    doc = inspect.getdoc(getattr(getattr(agent, name), function))
+                    assert doc is not None, f"{name}.{function} has no docstring"
+                    shown = agent.docs(f"{name}.{function}")  # the signature and the docstring
+                    self.assertIn(f"agent.{name}.{function}(", shown)
+                    self.assertIn(doc.splitlines()[0], shown)
+
     def test_unknown_attribute(self) -> None:
         import agent
 

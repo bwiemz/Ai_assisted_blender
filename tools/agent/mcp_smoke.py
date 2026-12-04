@@ -79,6 +79,12 @@ class Checks:
             self.failures.append(what)
 
 
+def result_of(answer: dict[str, Any]) -> dict[str, Any]:
+    """The ``result`` dict in a tool's answer, or an empty dict when there is none."""
+    inner = answer.get("result")
+    return cast("dict[str, Any]", inner) if isinstance(inner, dict) else {}
+
+
 def text_of(result: CallToolResult) -> str:
     return "\n".join(c.text for c in result.content if isinstance(c, TextContent))
 
@@ -136,7 +142,7 @@ async def run(port: int, checks: Checks) -> None:
             "sheet[10:138, 10:138][mask] = (0.1, 0.1, 0.1, 1.0)\n"
             "path = os.path.join(tempfile.mkdtemp(prefix='agent_smoke_'), 'turnaround.png')\n"
             "result = {'path': str(agent.image.write(path, sheet, origin='TOP'))}")}))
-        sheet_path = str((made.get("result") or {}).get("path"))
+        sheet_path = str(result_of(made).get("path"))
         checks.check(sheet_path.endswith("turnaround.png"), f"a turnaround sheet of the cube is written (got {made})")
         matched = await session.call_tool("agent_reference_match", {
             "objects": ["Cube"], "reference_path": sheet_path, "views": ["front"]})
@@ -178,8 +184,8 @@ async def run(port: int, checks: Checks) -> None:
         checks.check([c["name"] for c in listing.get("checkpoints", [])] == ["smoke"], "checkpoint push and list")
         added = json_of(await session.call_tool("execute_blender_code", {
             "checkpoint": True,
-            "code": "import bpy\nbpy.ops.object.select_all(action='DESELECT')\n"
-                    "bpy.ops.mesh.primitive_plane_add()\nresult = {}"}))
+            "code": ("import bpy\nbpy.ops.object.select_all(action='DESELECT')\n"
+                     "bpy.ops.mesh.primitive_plane_add()\nresult = {}")}))
         checks.check(added.get("changes", {}).get("added", {}).get("OBJECT") == ["Plane"],
                      f"execute with checkpoint reports the objects it added (got {added.get('changes')})")
         checks.check(added.get("operators_total") == 2, f"execute counts operator calls (got {added})")
@@ -309,8 +315,8 @@ async def run_jobs(port: int, checks: Checks) -> None:
             tools = {tool.name for tool in (await session.list_tools()).tools}
             checks.check(JOB_TOOLS <= tools, f"job tools registered (missing {JOB_TOOLS - tools})")
             _ = await session.call_tool("execute_blender_code", {
-                "code": "import bpy\nbpy.ops.mesh.primitive_cube_add()\n"
-                        "bpy.context.active_object.name = 'LiveMade'\nresult = {}"})
+                "code": ("import bpy\nbpy.ops.mesh.primitive_cube_add()\n"
+                         "bpy.context.active_object.name = 'LiveMade'\nresult = {}")})
 
             steps = json_of(await session.call_tool("agent_job_start", {"label": "steps", "code": (
                 "import time, bpy, agent\nprint('hello from the job')\n"
@@ -329,9 +335,9 @@ async def run_jobs(port: int, checks: Checks) -> None:
             checks.check("hello from the job" in "\n".join(status.get("log_tail", [])),
                          f"job status carries the log tail (got {status.get('log_tail')})")
             result = json_of(await session.call_tool("agent_job_result", {"job_id": job}))
-            checks.check(result.get("state") == "DONE" and (result.get("result") or {}).get("answer") == 42,
+            checks.check(result.get("state") == "DONE" and result_of(result).get("answer") == 42,
                          f"job_runs_and_reports_progress: DONE with the result (got {result})")
-            checks.check((result.get("result") or {}).get("live") is True,
+            checks.check(result_of(result).get("live") is True,
                          "job_from_live_sees_live_state: the job sees an object made live")
 
             made = json_of(await session.call_tool("agent_job_start", {"code": (
@@ -342,12 +348,12 @@ async def run_jobs(port: int, checks: Checks) -> None:
             _ = await wait_for_job(session, str(made.get("job_id")), FINISHED, 60.0)
             output = json_of(await session.call_tool("agent_job_result", {"job_id": made.get("job_id")}))
             outputs = output.get("outputs", [])
-            checks.check(len(outputs) == 1 and (output.get("result") or {}).get("path") == outputs[0],
+            checks.check(len(outputs) == 1 and result_of(output).get("path") == outputs[0],
                          f"job_output_round_trip: the job lists its saved output (got {output})")
             if outputs:
                 loaded = json_of(await session.call_tool("execute_blender_code", {
                     "code": f"import agent\nresult = {{'names': agent.job.load({outputs[0]!r})}}"}))
-                checks.check((loaded.get("result") or {}).get("names") == ["JobMade"],
+                checks.check(result_of(loaded).get("names") == ["JobMade"],
                              f"job_output_round_trip: agent.job.load brings it into the live file (got {loaded})")
 
             long = json_of(await session.call_tool("agent_job_start", {"code": "import time\ntime.sleep(30)\nresult = {}"}))

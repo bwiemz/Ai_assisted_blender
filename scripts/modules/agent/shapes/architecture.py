@@ -749,7 +749,8 @@ def stairs(width: float, height: float, run: float, *, steps: int | None = None,
     wide across x = 0; SPIRAL climbs counter-clockwise round the Z axis from +X, its steps from
     ``inner_radius`` out to ``inner_radius + width``.
 
-    The steps are solid (each a block under its tread, a straight flight one block). Stringers
+    A straight flight is one solid block down to z = 0. A spiral's steps are wedges one riser
+    thick, side by side round the axis and held only by the stringers (no newel post). Stringers
     are boards along both sides (both edges of a spiral), 1.5 risers deep, their lower edge on
     the line through the steps' back corners; the steps fit between them.
 

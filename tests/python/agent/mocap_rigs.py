@@ -107,6 +107,8 @@ class Body:
     fingers: bool = False
     hip_joints: bool = False
     root: bool = False
+    toe: float = 0.06  # the toe bone's length
+    ball: float = 0.0  # the ball's height: above 0 the toe slopes down to its tip on the floor
     slots: dict[str, list[str]] = field(default_factory=dict)  # filled by build: slot to bones
 
 
@@ -174,9 +176,10 @@ def build(name: str, naming: Naming, body: Body) -> bpy.types.Object:
         thigh = bone(f"thigh_{side}", hip, knee, leg_parent)
         calf = bone(f"calf_{side}", knee, Vector((sign * body.hip_width, 0, ankle)), thigh)
         heel = Vector((sign * body.hip_width, 0, ankle))
-        ball = Vector((sign * body.hip_width, -0.12, 0.0))  # the sole on the floor
+        ball = Vector((sign * body.hip_width, -0.12, body.ball))  # the sole on the floor
         foot = bone(f"foot_{side}", heel, ball, calf)
-        _ = bone(f"toe_{side}", ball, ball + Vector((0, -0.06, 0)), foot)
+        tip = Vector((sign * body.hip_width, -0.12 - math.sqrt(max(body.toe**2 - body.ball**2, 0.0)), 0.0))
+        _ = bone(f"toe_{side}", ball, tip, foot)
     _ = bpy.ops.object.mode_set(mode='OBJECT')
     for pose_bone in obj.pose.bones:  # pyright: ignore[reportOptionalMemberAccess]
         pose_bone.rotation_mode = 'QUATERNION'

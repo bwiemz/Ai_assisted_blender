@@ -123,6 +123,22 @@ class CycleTest(unittest.TestCase):
         self.assertAlmostEqual(max(heights) - min(heights), 0.02 * length, delta=0.3 * 0.02 * length)
         self.check_plants(obj, body, slow)
 
+    def test_toes_stay_above_the_floor(self) -> None:
+        # The toe bends as the foot rolls off it; through the swing that follows its tip must not
+        # dip under the floor, however long the toe or however it slopes from a raised ball.
+        for gait in ("WALK", "RUN"):
+            for toe, ball in ((0.06, 0.0), (0.12, 0.0), (0.1, 0.035)):
+                with self.subTest(gait=gait, toe=toe, ball=ball):
+                    bpy.ops.wm.read_factory_settings(use_empty=True)
+                    bpy.context.scene.render.fps = 24
+                    body = Body(arm_angle=45.0, toe=toe, ball=ball)
+                    obj = build("Rig", ue, body)
+                    action = motion.locomotion(obj, gait=gait, in_place=False)
+                    first, last = frame_range(action)
+                    tips = [world(obj, body.slots[f"toe_{side}"][0], f, tail=True).z
+                            for f in range(first, last + 1) for side in ("l", "r")]
+                    self.assertGreater(min(tips), -0.002, "a toe goes through the floor")
+
     def test_in_place_stays_put(self) -> None:
         body = Body(arm_angle=0.0)
         obj = build("Rig", ue, body)

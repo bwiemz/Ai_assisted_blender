@@ -4,8 +4,10 @@
   "include": [
     "blmcp/tools/agent_tools.py",
     "blmcp/tools_helpers/agent_call.py",
-    "../mcp_smoke.py"
+    "../mcp_smoke.py",
+    "../validate_gap4_mcp.py"
   ],
+  "extraPaths": [".."],
   "pythonVersion": "3.13",
   // Tool results are JSON-shaped dicts.
   "reportAny": "none",

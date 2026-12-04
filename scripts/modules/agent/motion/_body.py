@@ -32,6 +32,7 @@ class Leg:
     ball: Vector  # where the foot bends: the toe's head, or the foot's tail
     length: float  # hip to knee to ankle
     straight: float  # hip to ankle
+    tip: Vector | None  # the toe's tip, or None without a toe bone
 
 
 @dataclass
@@ -93,7 +94,8 @@ class Rig:
             ball = bones[toe].head_local.copy() if toe is not None else bones[foot].tail_local.copy()
             heel = ankle - self.up * (ankle.dot(self.up) - floor)
             self.legs[side] = Leg(thigh, calf, foot, toe, hip, ankle, heel, ball,
-                                  (knee - hip).length + (ankle - knee).length, (ankle - hip).length)
+                                  (knee - hip).length + (ankle - knee).length, (ankle - hip).length,
+                                  bones[toe].tail_local.copy() if toe is not None else None)
         self.length: float = sum(leg.length for leg in self.legs.values()) / 2.0
         self.arms: dict[str, Arm] = {}
         for side in ("l", "r"):
@@ -160,6 +162,24 @@ class Rig:
         leg = self.legs[side]
         centre = leg.heel if pitch > 0.0 else leg.ball
         return (centre + self.lean(-pitch) @ (leg.ankle - centre)) - leg.ankle
+
+    def toe_floor(self, side: str, pitch: float, lift: float) -> float:
+        """The least ``side``'s toe may point up, degrees from its rest (``foot``'s ``pitch + toe_bend``),
+        for its tip to stay on or above the floor while the foot is pitched ``pitch`` about ``pivot``'s
+        centre and lifted ``lift`` metres; minus infinity without a toe bone."""
+        leg = self.legs[side]
+        if leg.tip is None:
+            return -math.inf
+        centre = leg.heel if pitch > 0.0 else leg.ball
+        ball = centre + self.lean(-pitch) @ (leg.ball - centre)
+        height = (ball - leg.heel).dot(self.up) + lift
+        toe = leg.tip - leg.ball
+        rise, ahead = toe.dot(self.up), toe.dot(self.forward)
+        length = math.hypot(rise, ahead)
+        if length < 1e-9:
+            return -math.inf
+        # Pointed up by an angle a, the tip rises length * sin(a + atan2(rise, ahead)) over the ball.
+        return math.degrees(math.asin(max(-1.0, min(1.0, -height / length))) - math.atan2(rise, ahead))
 
     def solve(self, bases: Mapping[str, Matrix], rotations: Mapping[str, Quaternion],
               heads: Mapping[str, Vector] | None = None) -> tuple[dict[str, Matrix], dict[str, Matrix]]:

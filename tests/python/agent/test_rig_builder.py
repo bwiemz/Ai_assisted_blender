@@ -216,7 +216,8 @@ class MarkersTest(unittest.TestCase):
             rig.markers_from_mesh(humanoid("Together", legs_apart=False))
         with self.assertRaisesRegex(ValueError, "join below"):
             rig.markers_from_mesh(humanoid("Knees", knees_together=True))
-        with self.assertRaisesRegex(ValueError, "armpits"):
+        # Both causes are named: arms down, or a cape or coat hiding them (a dressed character).
+        with self.assertRaisesRegex(ValueError, "armpits.*A- or T-pose.*cape.*body mesh alone"):
             rig.markers_from_mesh(humanoid("Down", 0.0))
         body = humanoid()
         with self.assertRaisesRegex(ValueError, "forward"):

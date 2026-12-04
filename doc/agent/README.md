@@ -4,7 +4,10 @@ BlenderAgent is a source build of Blender 5.3.0, installed apart from the stock 
 building anime game characters headlessly over MCP, and for checking them by measurement:
 modelling, retopology, rigging, skinning, spring bones, texturing and UVs. The second gap list
 added the rest of a game's assets: garments, procedural textures, terrain and foliage, VFX,
-motion capture, engine export, USD, and meshes and scenes too big for Edit mode.
+motion capture, engine export, USD, and meshes and scenes too big for Edit mode. The third
+brought tools from Maya, 3ds Max and ZBrush. The fourth made the build easier for an agent to
+drive, and added meshes from image-to-3D services, anime hair, animation from intent, lip sync
+and shape builders.
 
 It adds the three parts below, and the stock install is untouched. Outside those parts, Blender
 itself changes in only two places:
@@ -30,7 +33,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `health` | Topology, poles, self-intersections, UV overlaps and flips, texel density |
 | `snapshot` | Multi-view sheets: clay, normals, attributes, UV checker, islands, depth, wireframe (skipped where edges are under 4 px on screen); labelled QA sheets of poses, expressions and before/after |
 | `schema` | Live node and RNA schema reflection, and a validated node-tree builder |
-| `checkpoint` | In-memory checkpoints and rollback transactions |
+| `checkpoint` | In-memory checkpoints, rollback transactions, and what changed since a checkpoint |
 | `sculpt` | Headless sculpt strokes along world-space paths, sculpt layers as shape keys, VDM brushes (bake, stamp, use by hand), and a kept index that makes strokes on 2M+-face meshes cheap |
 | `retopo` | Guided quad remesh (loop guides, density), an anime head template, and template fitting |
 | `normals` | Stylized custom normals from proxies, and outline normals baked into colours or UVs |
@@ -38,7 +41,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `rig` | UE5-mannequin rig builder, ARKit-52 face shapes, RBF correctives, secondary chains, spring bones with capsules, VRMC_springBone and UE export, and a preview simulation |
 | `skin` | Geodesic voxel binding, weight checks, and range-of-motion deformation checks |
 | `texture` | Mesh maps (AO, curvature, thickness, position, normals), layer stacks, one-call multi-channel bakes, channel packing, engine texture sets, trim-sheet kits, and bake groups with quick previews and a cage view |
-| `uv` | Islands, texel density, straightening, packing, distortion, and trim-sheet alignment |
+| `uv` | Islands, texel density, straightening, packing, distortion, trim-sheet alignment, seams cut automatically to a stretch target, and a one-call unwrap at a texel density |
 | `garment` | 2D pattern garments: panels and seams, templates, arranging round a body, draping with fabric presets, welding, and binding to the body's skeleton |
 | `texgraph` | Tiling texture graphs (Substance-style) evaluated to PBR maps, materials, and packages with MaterialX and engine texture sets |
 | `terrain` | Heightfields, hydraulic and thermal erosion, masks, engine heightmaps, terrain meshes and Poisson-disc scattering |
@@ -60,12 +63,21 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `script` | Scripts run with `blender --background --python`: typed `--options`, a clean start, selection, and one result line the MCP server reads |
 | `image` | Images as numpy arrays with the row order always stated (`origin`): PNG read and write, image data-blocks, text drawn headless, labelled contact sheets |
 | `reference` | Concept turnarounds: split a sheet into its views, render the model's silhouettes, and score the match per view (IoU, proportions, width per height band) with a red/cyan overlay |
+| `ingest` | Meshes from image-to-3D services (Meshy, Tripo): imported as one object, cleaned, stood upright at a known height, mirrored to symmetry, split into parts by colour, retopologized with their colour baked across, painted-in lighting taken out, and on to rigging and skinning in one call |
+| `hair` | Anime hair from guide curves: ribbons or clumps with the attributes a toon shader and a hair rig read, a check against the head, and a bone chain per strand |
+| `motion` | Keyframe animation from intent: pose assets (blended, mirrored), blocking with eases, anticipation, overshoot and holds, walk and run cycles and ready-made actions for any humanoid rig, and follow-through on spring bones |
+| `lipsync` | Words to phonemes (no network), viseme tracks from a text-to-speech timing alignment or straight from a WAV file, keyed onto ARKit or viseme shape keys with the sound, and the inside of the mouth |
+| `shapes` | Lofts, sweeps, lathes and tubes, and arches, roofs, stairs and railings, as clean quads with UVs, seams and sharp edges laid as they are built; `rebuild` makes one again with new arguments |
 
 The conventions:
 
 - Distances are world-space metres unless a docstring says "object space".
 - Images are row-major, with the bottom row first.
 - UVs are Blender UVs (v = 0 at the bottom).
+- A function that returns a dict declares its keys, and `agent.docs` lists them. Reading a key
+  that is not there raises a `KeyError` that lists the keys there are and the nearest one.
+  With `AGENT_CHECK_RESULTS=1` (the test runner sets it), every call is checked against its
+  declaration.
 
 The MCP server adds these tools to the stock set:
 
@@ -82,7 +94,9 @@ The MCP server adds these tools to the stock set:
   (see below)
 
 `execute_blender_code` also takes `checkpoint`. A failed run then rolls the file back to how it
-was before the run.
+was before the run. Its response lists the operators that did not finish, or that made reports
+(`operators`, and `operators_total` for all that ran). It also warns about each one that was
+cancelled without a reason, which usually means the wrong mode, active object or selection.
 
 The bridge runs any code it is sent, so it is locked down in two ways:
 
@@ -118,7 +132,15 @@ response after that carries a `notice` saying so. That bridge has no window, so 
 tools refuse and point to `agent_snapshot`. It belongs to the server, which stops it on exit,
 and it also ends if the server is killed. A bridge somebody else started (a window, or one
 started by hand) is used as it is and never stopped by the server. `BLENDER_AGENT_AUTOSTART=0`
-turns this off; the error then lists the ways to start a bridge.
+turns this off; the error then lists the ways to start a bridge. The server reads these too:
+
+| Variable | Default | What |
+|---|---|---|
+| `BLENDER_MCP_HOST`, `BLENDER_MCP_PORT` | `localhost`, `9877` | The bridge it talks to and starts |
+| `BLENDER_PATH` | `blender-agent` | The Blender it starts for a bridge, a job or a `*_for_cli` tool |
+| `BLENDER_AGENT_AUTOSTART` | on | `0` never starts a bridge |
+| `BLENDER_AGENT_JOBS_DIR` | `$XDG_CACHE_HOME/blender-agent/jobs` | Where jobs keep their folders |
+| `BLENDER_AGENT_MAX_JOBS` | `2` | Jobs run at once |
 
 Work that takes minutes runs as a job, in its own `blender-agent --background`, so the live
 session stays free. `agent_job_start` takes the same code as `execute_blender_code` (it sets
@@ -167,6 +189,27 @@ known limits. The plan is [2026-12-02-gap-list-3-plan.md](2026-12-02-gap-list-3-
 at 25, 50 and 100M faces, baseline beside final, and the third-gap steps run on shipped assets.
 The `.blend` files these modules make open in stock 5.3. They use only 5.3's own nodes,
 modifiers and NLA. Only the `agent` helpers are custom.
+
+## The fourth gap list
+
+All nine gaps are built. They came from how this build is used on a game project: the notes of
+the agent working there, and the Blender scripts it had written by hand for what the toolkit
+lacked. The plan is [2026-12-03-gap-list-4-plan.md](2026-12-03-gap-list-4-plan.md).
+
+| Gap | Where |
+|---|---|
+| G16 The MCP server and bridge: a headless bridge on demand, operator results, what changed since a checkpoint, long jobs | MCP server (`agent_bridge`, `agent_job_*`), `checkpoint.diff`, `job` |
+| G17 Results an agent cannot misread: declared result keys, a script harness, images with their row order stated | every dict-returning function, `script`, `image` |
+| G18 Seeing the work: snapshot wire by density, labelled QA sheets, matching the concept turnaround | `snapshot`, `reference`, `agent_qa_sheet`, `agent_reference_match` |
+| G19 Automatic UV seams | `uv.auto_seams`, `uv.unwrap` |
+| G20 Image-to-3D meshes (Meshy, Tripo) | `ingest` |
+| G21 Anime hair | `hair` |
+| G22 Keyframe animation from intent | `motion` |
+| G23 Lip sync | `lipsync` |
+| G24 Shape builders | `shapes` |
+
+[validation.md](validation.md) has the fourth-gap steps run on that project's generated
+characters and props, and its hand-written builders beside `shapes`.
 
 ## Building, testing, installing
 
@@ -279,3 +322,39 @@ Add-ons and extensions installed into the stock config do not come across with i
 - **The display budget** changes only the viewport. **Frozen rigs** hold a baked mesh until
   `thaw_rigs`: a render in between shows the frozen pose, and the engine and USD exports refuse
   frozen objects, whose skin would deform the baked pose again.
+- **Generated meshes (`ingest`)** are cleaned, oriented and textured by rule, not by a model:
+  - `normalize` finds directions by heuristics: up is the longest axis (or one near it, as a
+    T-pose's arm span), the bottom is the end whose lowest slice splits into two feet, and
+    forward is where the toes reach. A character without two feet at the bottom (a robe to the
+    ground, a seated pose) or a prop whose up is not +Z gets a low `confidence` and a warning
+    naming the axis to pass.
+  - `delight` fits one smooth lighting (second-order spherical harmonics and an ambient-occlusion
+    term) and a constant per segment. Hard painted shadows and coloured light stay in the albedo.
+    On the validated assets the fit explained 0.30–0.47 of the brightness variation.
+  - The rig is refused when long hair, a cape or a coat hangs beside the arms. Both validated
+    characters were refused: Lyra's hair beside her left arm was taken for it, and Kaelen's
+    one-shoulder cape widened his chest past where his arms join. The error says to give
+    `markers_from_mesh` the body mesh alone: delete the hair or cape from a copy to place the
+    markers.
+- **Automatic seams** judge each candidate cut by unwrapping it, so they take minutes on dense
+  meshes: 2–3 minutes on a retopology of 10–12k quads, most of an ingest. Run them as a job.
+  On generated assets the layout uses 0.17–0.32 of the texture, and a dressed character's thin
+  cloth and hair can still overlap (16–21 % of Kaelen's and Lyra's faces after 40 cuts; the
+  result warns).
+- **Matching a concept** compares silhouettes. A concept drawn on a gradient background with a
+  floor shadow counts the shadow as figure: on both validated concepts the bottom bands came out
+  worst. Front and back views are compared as drawn, never mirrored, so a model whose left and
+  right are swapped shows only as a lower `iou`.
+- **Lip sync from audio** has no transcript, so it tells apart only rest, five vowels, hisses
+  and lip closures. A track from timed text (`track_from_alignment`) is much closer. Words become
+  phonemes by rules and about 330 exceptions, with no dictionary: about 9 words in 10 of
+  ordinary dialogue and 8 in 10 uncommon words come out right.
+- **Walk and run cycles** ride the hips as high as the legs reach, so the walk bobs about
+  0.09 × the leg length: bouncier than a motion-captured walk.
+- **Roofs** go on rectangles (GABLE, HIP) and regular polygons (HIP, PAGODA) only; an L-shaped or
+  irregular footprint is refused. SPIRAL stairs are wedges one riser thick, held up only by
+  their stringers.
+- **Lofts, sweeps and lathes** lay their UVs in straight strips. A texture's grain runs
+  straight, but where sections differ in size its density does not hold: on a vase whose neck
+  is 0.4 of its belly's width, the checker comes out about 1.5 times finer on the neck. An open
+  sheet faces the way its input order turns it (see `loft` and `sweep`).

@@ -137,9 +137,9 @@ def register(mcp: FastMCP) -> None:
         model's world height) is the only size reported. Per view: ``iou`` (1 is a perfect
         match), ``height_to_width`` [model, reference], ``band_width_error`` (mean relative
         width error over 16 horizontal bands; 0.3 means 30 % off), ``worst_bands`` (up to three
-        that differ, worst first; 0 is the top band) and ``mirrored`` (the drawing matched better
-        flipped: expected for a side view drawn facing the other way; in the front or back view
-        it means the model's left and right are swapped). Fix the worst bands first, then check again. For arrays, masks or other
+        that differ, worst first; 0 is the top band) and ``mirrored`` (a side or three-quarter
+        view matched better flipped: drawn facing the other way; front and back views are
+        compared as drawn, so it is false there). Fix the worst bands first, then check again. For arrays, masks or other
         options use ``agent.reference`` in ``execute_blender_code``.
         """
         result = _as_dict(call_agent("reference_match", {"objects": objects, "reference_path": reference_path,

@@ -26,9 +26,15 @@ import numpy as np
 from mathutils import Color, Euler, Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
 
-from .. import checkpoint, health, rig, skin, snapshot, uv
+# Names, not modules: ``from .. import uv`` would import the agent package, which imports this one.
 from .._result import returns
+from ..checkpoint import RolledBack, transaction
+from ..health import report as health_report
 from ..retopo import quad_remesh
+from ..rig import build_rig, markers_from_mesh
+from ..skin import bind, check_deformation, check_weights
+from ..snapshot import multiview
+from ..uv import unwrap
 from ._args import attribute, choice, flag, mesh_object, number, whole
 from ._colors import base_color_texture
 from .parts import segment, separate
@@ -228,7 +234,7 @@ def _retopo(run: _Run) -> Any:
 
 
 def _uv(run: _Run) -> Any:
-    return {name: uv.unwrap(_object(name), texture_size=run.texture_size) for name in run.finals}
+    return {name: unwrap(_object(name), texture_size=run.texture_size) for name in run.finals}
 
 
 def _transfer(run: _Run) -> Any:
@@ -254,8 +260,8 @@ def _delight(run: _Run) -> Any:
 
 
 def _rig(run: _Run) -> Any:
-    markers = rig.markers_from_mesh(_high(run))
-    armature = rig.build_rig(markers, name=f"{run.name}_rig")
+    markers = markers_from_mesh(_high(run))
+    armature = build_rig(markers, name=f"{run.name}_rig")
     run.rig = armature.name
     data = armature.data
     assert isinstance(data, bpy.types.Armature)
@@ -267,9 +273,9 @@ def _skin(run: _Run) -> Any:
     report: dict[str, Any] = {}
     for name in run.finals:
         obj = _object(name)
-        bound = skin.bind(obj, armature)
-        weights = skin.check_weights(obj, armature)
-        deformation = skin.check_deformation(obj, armature)
+        bound = bind(obj, armature)
+        weights = check_weights(obj, armature)
+        deformation = check_deformation(obj, armature)
         report[name] = {"bind": bound, "weights": weights,
                         "deformation": {"worst_pose": deformation["worst_pose"],
                                         "max_error": deformation["max_error"]}}
@@ -278,10 +284,10 @@ def _skin(run: _Run) -> Any:
 
 def _check(run: _Run) -> Any:
     objects = [_object(name) for name in run.finals]
-    reports = {obj.name: health.report(obj, texture_size=run.texture_size) for obj in objects}
+    reports = {obj.name: health_report(obj, texture_size=run.texture_size) for obj in objects}
     unwrapped = all(isinstance(obj.data, bpy.types.Mesh) and obj.data.uv_layers.active is not None
                     for obj in objects)
-    sheet = snapshot.multiview(objects, modes=("CLAY", "UV_CHECKER") if unwrapped else ("CLAY",),
+    sheet = multiview(objects, modes=("CLAY", "UV_CHECKER") if unwrapped else ("CLAY",),
                                filepath=str(run.out_dir / f"{bpy.path.clean_name(run.name)}_check.png"))
     run.health = _plain(reports[objects[0].name])
     run.snapshot = _plain(sheet)
@@ -446,9 +452,9 @@ def ingest(
         saved = copy.deepcopy(run)
         start = time.perf_counter()
         try:
-            with checkpoint.transaction():
+            with transaction():
                 result = _RUN[step](run)
-        except checkpoint.RolledBack as rolled:
+        except RolledBack as rolled:
             cause = rolled.__cause__ if rolled.__cause__ is not None else rolled
             run = saved
             failed = step

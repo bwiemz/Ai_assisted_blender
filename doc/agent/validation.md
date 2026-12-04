@@ -1122,7 +1122,8 @@ on two raw generator outputs from ResonantHorizon (copied to scratch first):
 `tools/agent/validate_gap4.py` reproduces every number here. They come from a run on
 2026-12-03, on the code at fc954783 plus Task 75's pipeline (committed with this section), with
 the defaults the script passes (`--target-faces 12000 --texture-size 2048`). Task 83 adds the
-rest of gap 4's tools to the script.
+rest of gap 4's tools to the script, and a driver that runs the characters as MCP jobs: see
+[The rest of the fourth gap list](#the-rest-of-the-fourth-gap-list-task-83).
 
 ## Running it
 
@@ -1225,3 +1226,183 @@ Seconds per pipeline step, on Task 59's machine:
 The unwrap is about 80 % of each run, and the trial unwraps are about 80 % of that: 320 calls to
 Blender's Minimum Stretch on the cliff (150 s of 187 s in a profile). Each candidate cut is
 unwrapped to be judged. Run an ingest of this size as a job (`agent_job_start`).
+
+# The rest of the fourth gap list (Task 83)
+
+Task 83 ran every gap-4 tool on ResonantHorizon's assets, and re-ran the failures its agent had
+met before gap list 4, on scratch copies of:
+
+- `Lyra_raw.glb` and `Kaelen_raw.glb`, Meshy characters of 1,006,440 and 825,020 triangles,
+  with `concept_lyra_front.png` and `concept_kaelen_front.png`, the front concepts they were
+  made from;
+- `KarstCliff_Left_raw.glb`, the Tripo cliff of Task 75;
+- `env_builder.py`, the project's hand-written Blender builders;
+- `SK_Kaelen.fbx`, the project's shipped rig: 138 bones with UE5 mannequin names.
+
+The runs were on 2026-12-04, on Task 82's code (af4b20fa) plus this task's changes.
+
+## Running it
+
+Two scripts share the work. The characters run as MCP jobs, as an agent would run them, through
+the installed server and the official MCP client; Blender's Python has no MCP client, so the
+rest runs in Blender:
+
+```sh
+# The no-window start and the characters as jobs (run tools/agent/install.sh first).
+~/BlenderAgent/install/mcp_server/.venv/bin/python tools/agent/validate_gap4_mcp.py \
+    <assets_dir> <out_dir> [--characters lyra,kaelen]
+
+# The rest, step by step (default: all of them).
+~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup --python-exit-code 1 \
+    --python tools/agent/validate_gap4.py -- <assets_dir> <out_dir> \
+    [--only karst,hair,shapes,motion,keys,head] [--env-builder PATH] \
+    [--target-faces 12000] [--texture-size 2048] [--blend]
+```
+
+Both read `assets_dir` and never write it. Both record each step's status, seconds and numbers
+(or its error) in `out_dir`, in `results_mcp.json` and `results.json`, and exit 0 when no step
+failed. The MCP driver gives its server a free port (never 9876 or 9877) and one job slot
+(`BLENDER_AGENT_MAX_JOBS=1`), so the second character queues behind the first, as an ingest's
+memory asks.
+
+## What the runs found and what changed
+
+| Finding | Fix | Before | After |
+|---|---|---|---|
+| On `SK_Kaelen.fbx` the WALK cycle put the toes' tips 3.5 cm under the floor. Just after toe-off the toe unbends on a fixed schedule, faster than the swinging foot lifts the ball, so a long toe trails below the floor. | The toe's bend never leaves its tip under the floor at the ball's height in that frame (`Rig.toe_floor`). `test_toes_stay_above_the_floor` failed first: a 12 cm toe dipped 1.7 cm, and a toe sloping down from a raised ball 0.7 cm. | lowest toe tip −0.0347 m (rest 0.0005 m) | lowest toe tip 0.0005 m, its rest height |
+| Kaelen's rig was refused with "found no armpits: the arms must stand away from the body (A- or T-pose)", though he stands in a T-pose. His one-shoulder cape widens his chest to 0.29 m from the middle at 0.68 of his height, so the torso never widens where his arms join. The message sent an agent to re-pose arms that were already out. | The message also names a cape, a coat or long hair beside the arms, and the remedy that Lyra's message gives: give `markers_from_mesh` the body mesh alone. | refused, naming the pose | refused, naming the cape and the remedy |
+| `reference.match` reported both characters' front views as `mirrored`, which its documentation said means a model whose left and right are swapped. Neither is: Kaelen's cape is on his left shoulder in the concept and the model alike. The mirrored concept matched better by chance: 0.70 against 0.65 for Kaelen, 0.70 against 0.68 for Lyra. A figure's left and right differ less than a generated model differs from its concept, and the concepts' floor shadows tip the balance. An agent believing the flag would flip a correct model. | Front, back, top and bottom views are compared as drawn. Only side and three-quarter views, which sheets draw facing either way, are tried mirrored. `test_front_view_compared_as_drawn` failed first. | `mirrored` on both | as drawn |
+| Importing `env_builder.py` wrote `__pycache__` into the assets folder, which the script promises never to write. Pointed at the project's own folder, it would have written there. | The import writes no bytecode. | `assets/__pycache__` | nothing written |
+
+Two findings are known limits, not defects (see the README):
+
+- Neither character rigs by itself: Lyra's hair beside her arm, and Kaelen's cape, hide the
+  body's outline. Both refusals now say what to do.
+- The concepts are drawn on a gradient background with a floor shadow, which counts as figure.
+  The three bottom bands (14, 13 and 15 of 16) differ most on both characters.
+
+## Gemini's failures, run again
+
+Before gap list 4, ResonantHorizon's agent met four failures that its notes record. Each was run
+again as it happened:
+
+| What failed | Now |
+|---|---|
+| A live tool called with no BlenderAgent window open: no bridge, an error. | The server starts a headless bridge and says so: "Started a headless BlenderAgent bridge (pid …, the startup file). It has no window: screenshot tools are unavailable; use agent_snapshot." The first call takes 0.42 s, the next 0.003 s with no notice. A screenshot tool refuses and names `agent_snapshot` and `render_viewport_to_path`. The bridge ends with the server. |
+| Result keys guessed from habit, read as missing or wrong. | `uv.texel_density(...)["median"]` exists (2048.0). `uv.distortion(...)["mean"]` raises "'mean' is not in uv.distortion's result. Keys: area, angle, worst_faces." `skin.check_weights(...)["over_limit"]` raises, listing `unnormalized_verts`, `over_influence_verts` and the rest. `usd.inspect(...)["prim_count"]` exists (7). |
+| A snapshot of a head of 45k–75k triangles drawn almost black: the wireframe covered it. | A mesh's wire is left out in a view where its median edge is under 4 pixels on screen (`WIRE_MIN_EDGE_PX`). On heads of 45,000 and 74,999 triangles (67,794 and 112,834 edges; median edge 2.0 and 1.6 pixels) it is left out with `wire=True`, and the clay is shaded: no dark pixels, mean luminance 0.25. 0.02–0.06 s a sheet. |
+| An ingest of minutes blocked the session. | Each character runs as a job (below). Live calls answer in 0.002–0.003 s while the jobs run. |
+
+![The 75k-triangle head with wire=True: the wire is left out where it would hide the clay](img/validation_gap4_head75k.png)
+
+## The characters as jobs
+
+`validate_gap4_mcp.py` started both jobs at once. Lyra ran from 0 to 207 s, while Kaelen was
+QUEUED, and Kaelen ran from 207 to 353 s. Each job reported its progress ("lyra: ingest",
+"lyra: done") and returned its numbers as JSON:
+
+| | Lyra | Kaelen |
+|---|---:|---:|
+| Source triangles | 1,006,440 | 825,020 |
+| Final faces (quads) | 10,513 (100 %) | 10,110 (100 %) |
+| UV islands | 28 | 35 |
+| Texture used | 0.324 | 0.307 |
+| Stretch, 95th percentile (target 0.08) | 0.219 | 0.170 |
+| Overlapping UV faces | 2,198 (21 %) | 1,590 (16 %) |
+| Non-manifold edges | 1 | 0 |
+| De-light's lighting fit (R²) | 0.30 | 0.47 |
+| Rig | refused (hair beside the arm) | refused (the cape) |
+| Concept match, front: IoU | 0.696 | 0.698 |
+| Height to width, model and concept | 2.11, 1.41 | 1.82, 1.50 |
+| Band width error | 0.215 | 0.119 |
+| Peak memory | 2.34 GB | 2.45 GB |
+| Ingest | 204.6 s (uv 168.6 s) | 144.2 s (uv 111.6 s) |
+
+The concepts' height-to-width ratios are lower than the models' because the floor shadow widens
+the concept's bounds.
+
+![Kaelen after de-light, checked when the rig was refused: clay (top) and UV checker (bottom)](img/validation_gap4_kaelen.png)
+
+![Kaelen's front against his concept, before the front view stopped being tried mirrored: concept only red, model only cyan; the floor shadow is the red at the bottom](img/validation_gap4_kaelen_match.png)
+
+## Motion on a shipped rig
+
+Neither generated character rigs by itself, so the motion steps ran on `SK_Kaelen.fbx`:
+
+- **Import.** 138 bones; every UE5 mannequin bone the toolkit looks for is there.
+- **WALK.** 26 frames a cycle (frames 1–27) at 24 fps, made in 0.018 s. The pelvis bobs 0.084 m
+  (its rest height is 1.01 m), and the toes' tips never go below their rest height of 0.0005 m.
+- **Range of motion.** `snapshot.poses` drew 14 poses in 0.36 s. The coat tears at
+  hip_flex_90, hip_abduct_45 and squat (red: back faces). Those are the FBX's own weights, and
+  this sheet is where to see them.
+
+![SK_Kaelen's WALK: four frames from the right and the front](img/validation_gap4_walk.png)
+
+![SK_Kaelen's range of motion](img/validation_gap4_poses.png)
+
+## Hair and lip sync
+
+On `agent.retopo.anime_head` (one subdivision level):
+
+- **Guides.** 32 guides, 318 points, ray-cast over the scalp: down to the brow at the front
+  (bangs), below the ears at the sides, and on down past the skull at the back.
+- **Hair.** RIBBON cards: 364 faces (91 % quads) in 0.04 s. CLUMP tubes: 1,776 faces (89 %
+  quads) in 0.04 s. `hair.check` found no vertex inside the head for either.
+- **Face.** 52 ARKit shapes; `lipsync.mouth_interior` added a mouth bag of 73 vertices behind
+  the 24-vertex lip loop, with teeth and a tongue.
+- **Lip sync.** "mama made a map of the moon" from timed words (`track_from_alignment`) gave 18
+  visemes (MBP AA MBP AA MBP E KS AA MBP AA MBP AA FV TH AA MBP U KS), keyed on frames 2–48:
+  238 keys over 15 shapes.
+
+![Hair and lip sync: ribbons, ribbons from behind, clumps, ribbon UVs; then the first MBP, AA, E and U of the sentence](img/validation_gap4_hair_lipsync.png)
+
+Red is back faces: the ribbon cards' undersides at the sides, and the parting, where the clumps
+start.
+
+## Shapes beside ResonantHorizon's builders
+
+`env_builder.py`'s builders were called as the project's own scenes call them (lines 1911 and
+1722), and `agent.shapes` built the nearest equivalent:
+
+- a PAGODA roof on an 8 m octagon, with a 2.4 m overhang (eaves at 10.4 m), the eave's mean slope
+  atan(2.3 / 5.4) and the same 1.2 m corner lift;
+- a POINTED arch with a 7.6 m opening, a 3.2 m band, 8.2 m to the apex and 5.2 m deep.
+
+ResonantHorizon's eave is a collar round a spire, with ornaments; the agent's is a whole roof.
+So the face counts cover different things, but the ratios compare:
+
+| | RH eave | Agent pagoda | RH arch | Agent arch |
+|---|---:|---:|---:|---:|
+| Faces | 1,080 | 1,344 | 1,134 | 58 |
+| Quads | 79 % (192 triangles, 32 n-gons) | 90 % (128 triangles) | 100 % | 100 % |
+| UV islands | 244 | 24 | 126 | 6 |
+| Texel density, islands' spread | 0.149 | 0.001 | 0.038 | 0 |
+| Overlapping / flipped UV faces | 1,079 / 507 | 0 / 0 | 1,134 / 567 | 0 / 0 |
+| Seams / sharp edges | 0 / 0 | 296 / 152 | 0 / 0 | 64 / 66 |
+| Open edges | 48 | 0 | 0 | 0 |
+| Build | 0.024 s | 0.020 s | 0.010 s | 0.001 s |
+
+ResonantHorizon's UVs are planar projections for tiling textures, so they overlap by design.
+The agent's builders lay out seams and sharp edges and unwrap without overlaps, at one density.
+The RH eave also draws red from above: its faces point down.
+
+![ResonantHorizon's builders beside agent.shapes: clay and UV checker](img/validation_gap4_shapes.png)
+
+## Timings
+
+Seconds per step, on Task 59's machine:
+
+| Step | Seconds |
+|---|---:|
+| Lyra's ingest (as a job) | 204.6 |
+| Kaelen's ingest (as a job) | 144.2 |
+| The cliff's ingest | 178.6 |
+| WALK on SK_Kaelen | 0.018 |
+| `snapshot.poses`, 14 poses | 0.36 |
+| Hair: guides, ribbons, clumps (each) | under 0.05 |
+| ARKit shapes, mouth interior | 0.04 each |
+| Lip-sync track and keys | 0.003 |
+| A shape | 0.001–0.024 |
+| A snapshot of a 45k–75k-triangle head | 0.02–0.06 |
+
+The unwrap is still most of an ingest: 112–169 s of each.

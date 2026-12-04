@@ -140,7 +140,8 @@ class _Cycle:
         leg = rig.legs[side]
         forward, lift, pitch, bend = self.foot(phase + (0.0 if side == "l" else 0.5))
         goal = leg.ankle + rig.forward * forward + rig.up * lift + rig.pivot(side, pitch)
-        return goal, pitch, bend
+        # The toe unbends on a schedule that can outrun the lift: never so far that its tip dips under the floor.
+        return goal, pitch, max(bend, rig.toe_floor(side, pitch, lift) - pitch)
 
     def turn(self, phase: float) -> float:
         """The pelvis's yaw, degrees: the hip of the leg that is ahead goes ahead."""

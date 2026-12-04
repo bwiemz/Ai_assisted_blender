@@ -49,6 +49,9 @@ ALIASES = {"side": "right"}
 _GAP = 0.02
 #: Both silhouettes are scaled to this many rows before they are compared.
 _ROWS = 256
+# Views drawn facing either way on a sheet: only these are tried mirrored. Front and back views are compared as
+# drawn, since a figure's left and right differ less than a generated model differs from its concept (Task 83).
+_FACING = ("right", "left", "three_quarter")
 _COLORS = {
     "background": (0.08, 0.08, 0.08, 1.0),
     "reference": (0.9, 0.15, 0.15, 1.0),
@@ -276,16 +279,19 @@ def _scaled(mask: Mask, what: str) -> tuple[Mask, tuple[int, int]]:
 def _compare(model: Mask, reference: Mask, bands: int, view: str
              ) -> tuple[dict[str, Any], npt.NDArray[np.float32]]:
     """
-    Shape numbers for two top-first masks, and their overlay (top row first); the reference
-    mirrored too, when that matches better (sheets draw side views facing either way).
+    Shape numbers for two top-first masks, and their overlay (top row first); in a view in
+    ``_FACING``, the reference mirrored when that matches better (sheets draw such views facing
+    either way).
     """
     a, model_size = _scaled(model, f"the model's {view} silhouette")
     b, reference_size = _scaled(reference, f"the {view} reference")
     numbers, overlay = _align(a, b, bands)
-    mirrored, mirrored_overlay = _align(a, np.ascontiguousarray(b[:, ::-1]), bands)
-    flip = mirrored["iou"] > numbers["iou"]
-    if flip:
-        numbers, overlay = mirrored, mirrored_overlay
+    flip = False
+    if view in _FACING:
+        mirrored, mirrored_overlay = _align(a, np.ascontiguousarray(b[:, ::-1]), bands)
+        flip = mirrored["iou"] > numbers["iou"]
+        if flip:
+            numbers, overlay = mirrored, mirrored_overlay
     return {"iou": numbers["iou"],
             "height_to_width": [round(model_size[0] / model_size[1], 4), round(reference_size[0] / reference_size[1], 4)],
             "band_width_error": numbers["band_width_error"], "worst_bands": numbers["worst_bands"],
@@ -377,8 +383,10 @@ def match(objects: Iterable[bpy.types.Object | str], reference: str | Path | npt
 
     In each view both silhouettes have their enclosed background filled (a closed line-art
     outline counts as its figure), are cropped to their bounds, scaled to the same height (aspect
-    kept) and centred on their centroids across. The reference is also tried mirrored, and the
-    better match kept (sheets draw side views facing either way); then:
+    kept) and centred on their centroids across. In side and three-quarter views the reference is
+    also tried mirrored, and the better match kept (sheets draw those facing either way). Front,
+    back, top and bottom views are compared as drawn: a figure's left and right differ less than a
+    generated model differs from its concept, so a mirrored match there would be noise. Then:
 
     - ``iou``: shared area over combined area (1 is a perfect match);
     - ``height_to_width``: [model, reference] proportions of the silhouettes' bounds;
@@ -386,9 +394,9 @@ def match(objects: Iterable[bpy.types.Object | str], reference: str | Path | npt
       width| / reference width (0.3: 30 % too wide or narrow on average);
     - ``worst_bands``: up to three bands that differ most, worst first (0 is the top band); bands
       that match exactly are not listed;
-    - ``mirrored``: the reference matched better mirrored left to right: as expected for a side
-      view drawn facing the other way; for a front or back view, a model whose left and right
-      are swapped.
+    - ``mirrored``: the reference matched better mirrored left to right: a side or three-quarter
+      view drawn facing the other way. Always false in other views; a model whose left and right
+      are swapped shows there as a lower ``iou``, and in colour on a turnaround of it.
 
     :param objects: Objects (or names) drawn together.
     :param reference: A turnaround sheet (a file, or an array in ``origin`` order) holding

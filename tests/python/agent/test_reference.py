@@ -263,5 +263,16 @@ class ReferenceTest(unittest.TestCase):
         self.assertTrue(flipped["views"]["right"]["mirrored"])
         self.assertGreaterEqual(flipped["views"]["right"]["iou"], 0.97)
 
+    def test_front_view_compared_as_drawn(self) -> None:
+        # A front view is not tried mirrored: a figure's left and right differ less than a generated
+        # model differs from its concept, so a mirrored match there is noise (Task 83's characters
+        # both matched better mirrored, neither swapped). The arm on the wrong side is a mismatch.
+        obj = figure()
+        sheet = own_sheet(obj, ("front",))
+        flipped = agent.reference.match([obj], sheet[:, ::-1], origin="TOP", views=("front",), size=256,
+                                        filepath=os.path.join(self.folder, "f.png"))
+        self.assertFalse(flipped["views"]["front"]["mirrored"])
+        self.assertLess(flipped["views"]["front"]["iou"], 0.9)
+
 if __name__ == "__main__":
     unittest.main()

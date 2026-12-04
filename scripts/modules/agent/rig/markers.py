@@ -270,7 +270,8 @@ def _armpit(body: _Body, crotch: int) -> int:
             if len(joined) == 2 and abs(joined[1.0] - joined[-1.0]) <= lag:
                 return min(joined.values())
         widths.append(w)
-    raise ValueError("found no armpits: the arms must stand away from the body (A- or T-pose)")
+    raise ValueError("found no armpits: the arms must stand away from the body (A- or T-pose); a cape, a coat or "
+                     "long hair beside them hides them too: give markers_from_mesh the body mesh alone")
 
 
 def _neck(body: _Body, armpit: int) -> int:

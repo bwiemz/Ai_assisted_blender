@@ -530,6 +530,9 @@ def loft(sections: Sequence[Sequence[Sequence[float]]], *, closed: bool = True, 
          name: str = "Loft", uv_scale: float = 1.0, smooth_angle: float = 30.0) -> bpy.types.Object:
     """
     A surface through ``sections`` in order: quads between each section's points and the next's.
+    Closed sections make faces that point out. An open sheet (``closed=False``) faces the cross
+    product of the direction along a section and the direction to the next one: reverse every
+    section's points to turn it over.
 
     :param sections: Two or more sections, each a list of 3D points (world space), all the same
         number of points, in matching order. A closed section may repeat its first point last.
@@ -586,7 +589,9 @@ def sweep(profile: Sequence[Sequence[float]], path: Sequence[Sequence[float]] | 
     At each path point the profile (its X and Y) stands square to the path, turned by
     rotation-minimising frames (double reflection), so it does not twist on its own however the
     path winds; on a closed path the small leftover turn is spread over its length. At a bend
-    the profile stretches across it (a mitre), keeping the sweep's thickness.
+    the profile stretches across it (a mitre), keeping the sweep's thickness. A closed profile
+    makes faces that point out; an open one faces the cross product of the profile's direction
+    (first point to last) and the path's: reverse the profile to turn it over.
 
     :param profile: 2D points; its origin follows the path. A closed one may repeat its first point last.
     :param path: 3D points (world space), or a curve object (its first spline, Bezier or Poly,
