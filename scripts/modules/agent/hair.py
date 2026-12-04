@@ -205,7 +205,9 @@ class _Scalp:
         self.co: Array = co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
         smooth = normals.reshape(-1, 3) @ np.linalg.inv(m[:3, :3])  # by the inverse transpose
         self.normals: Array = smooth / np.maximum(np.linalg.norm(smooth, axis=1), 1e-12)[:, None]
-        self.tris: npt.NDArray[np.int32] = tris.reshape(-1, 3)
+        tris = tris.reshape(-1, 3)
+        # A mirroring matrix turns the faces inside out in world space: wind them back.
+        self.tris: npt.NDArray[np.int32] = tris[:, ::-1].copy() if np.linalg.det(m[:3, :3]) < 0.0 else tris
         self.tree: BVHTree = BVHTree.FromPolygons(self.co.tolist(), self.tris.tolist(), all_triangles=True)
 
     def nearest(self, point: Array) -> tuple[Array, Array, float]:
@@ -264,6 +266,8 @@ def _frames(tangents: Array, outward: Array, twist: float, t: Array) -> tuple[Ar
                 axis = np.eye(3)[int(np.argmin(np.abs(tangent)))]
                 across = np.cross(tangent, np.cross(axis, tangent))
         across /= float(np.linalg.norm(across))
+        if previous is not None and float(across @ previous) < 0.0:
+            across = -across  # Same side as the sample before: where the tangent crosses ``out``, no flip.
         normals[i] = across
         previous = across
     angle = twist * t

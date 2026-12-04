@@ -306,6 +306,38 @@ class StrandsTest(unittest.TestCase):
                 hair = agent.hair.strands(guide_points(30), scalp=head, **kwargs)  # pyright: ignore[reportArgumentType]
                 self.assertEqual(agent.hair.check(hair, head, min_offset=0.0015)["penetrating_vertices"], 0)
 
+    def test_mirrored_scalp(self) -> None:
+        # A head mirrored by a negative scale: its faces wind the other way in world space.
+        head = scalp()
+        head.scale = (-1.0, 1.0, 1.0)
+        bpy.context.view_layer.update()
+        hair = agent.hair.strands(guide_points(30), scalp=head)
+        self.assertEqual(agent.hair.check(hair, head, min_offset=0.0015)["penetrating_vertices"], 0)
+        # The strands keep their shape: the tips stay where the guides end, 0.22 from the middle.
+        co = world_co(hair)
+        tips = co[point_float(hair, "hair_root_distance") > 1.0 - 1e-6]
+        self.assertGreater(float(np.linalg.norm(tips - CENTER, axis=1).min()), 0.21)
+        through = agent.hair.strands([np.array([(0.0, 0.0, 1.75), (0.0, 0.0, 1.45)])], width=0.01)
+        self.assertEqual(agent.hair.check(through, head)["strands_affected"], 1)
+
+    def test_strand_crossing_the_scalp_normal_keeps_its_side(self) -> None:
+        # Leaving a flat scalp leaning 10 degrees one way and ending leaning 10 degrees the other:
+        # across the normal, the ribbon must not flip over (a bow-tie quad, a pinch).
+        bpy.ops.mesh.primitive_plane_add(size=2.0)
+        ground = bpy.context.active_object
+        assert ground is not None
+        z = np.linspace(0.0, 0.3, 12)
+        lean = math.tan(math.radians(10.0))
+        guide = np.stack((-lean * z + lean / 0.3 * z * z, np.zeros_like(z), z), axis=1)
+        for kwargs in ({}, {"scalp": ground}):
+            with self.subTest(scalp="scalp" in kwargs):
+                hair = agent.hair.strands([guide], width=0.02, segment_length=0.01, **kwargs)  # pyright: ignore[reportArgumentType]
+                mesh = mesh_of(hair)
+                normals = np.zeros(len(mesh.polygons) * 3)
+                mesh.polygons.foreach_get("normal", normals)
+                normals = normals.reshape(-1, 3)
+                self.assertGreater(float((normals[1:] * normals[:-1]).sum(axis=1).min()), 0.5)
+
     def test_width_profile_and_twist(self) -> None:
         # Two straight guides 0.2 apart, hanging 0.4: without a scalp each faces away from their
         # middle, so its width runs along y at the root.
