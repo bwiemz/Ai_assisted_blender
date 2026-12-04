@@ -29,10 +29,11 @@ __all__ = (
 import inspect
 import json
 import math
+import numbers
 import warnings
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 import bmesh
 import bpy
@@ -60,10 +61,15 @@ def builder(function: Callable[..., bpy.types.Object]) -> Callable[..., bpy.type
 # -- Arguments ---------------------------------------------------------------------------------
 
 
+def real(value: object) -> TypeGuard[numbers.Real]:
+    """A real number, Python's or numpy's (an array's items are numpy's), but not True or False."""
+    return isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_))
+
+
 def number(value: object, arg: str, *, low: float | None = None, high: float | None = None,
            above: bool = False) -> float:
     """A finite number in [low, high] (over ``low`` with ``above``), else an error naming ``arg``."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if not real(value):
         raise TypeError(f"{arg} must be a number, not {value!r}")
     result = float(value)
     if not math.isfinite(result):
@@ -76,11 +82,13 @@ def number(value: object, arg: str, *, low: float | None = None, high: float | N
 
 
 def whole(value: object, arg: str, *, low: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    """A whole number (Python's or numpy's) of at least ``low``, as an int, else an error naming ``arg``."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
         raise TypeError(f"{arg} must be a whole number, not {value!r}")
-    if value < low:
-        raise ValueError(f"{arg} must be at least {low}, not {value}")
-    return value
+    result = int(value)
+    if result < low:
+        raise ValueError(f"{arg} must be at least {low}, not {result}")
+    return result
 
 
 def flag(value: object, arg: str) -> bool:
@@ -373,8 +381,13 @@ def finish(bm: bmesh.types.BMesh, *, name: str, builder_name: str, args: Mapping
     except BaseException:
         bpy.data.meshes.remove(mesh)
         raise
-    bpy.context.collection.objects.link(obj)
-    obj["agent_shape"] = record
+    try:
+        bpy.context.collection.objects.link(obj)  # refused when the active collection is linked from a library
+        obj["agent_shape"] = record
+    except BaseException:
+        bpy.data.objects.remove(obj)
+        bpy.data.meshes.remove(mesh)
+        raise
     return obj
 
 
@@ -567,14 +580,25 @@ def loft(sections: Sequence[Sequence[Sequence[float]]], *, closed: bool = True, 
                        "smooth_angle": angle})
 
 
-def _scale(value: object, count: int, arg: str) -> Array:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+def _scale(value: object, count: int, arg: str, *, repeated: bool = False) -> Array:
+    """
+    ``value`` as one size per path point: one number for them all or a list. ``repeated``: the path
+    came closed with its first point repeated last (since dropped), so the list may give that point
+    a value too, the first one's.
+    """
+    if real(value):
         return np.full(count, number(value, arg, low=0.0, above=True))
     if isinstance(value, (str, bytes)) or not isinstance(value, (Sequence, np.ndarray)):
         raise TypeError(f"{arg} must be a number or one per path point, not {value!r}")
     values = [number(v, f"{arg}[{k}]", low=0.0, above=True) for k, v in enumerate(cast(Sequence[object], value))]
+    if repeated and len(values) == count + 1:
+        if not math.isclose(values[-1], values[0], rel_tol=1e-9):
+            raise ValueError(f"{arg}[{count}] is for the closing point, the first one repeated: give it "
+                             f"{arg}[0]'s {values[0]:g}, not {values[-1]:g}")
+        values = values[:-1]
     if len(values) != count:
-        raise ValueError(f"{arg} has {len(values)} values for a path of {count} points")
+        closing = f" ({count + 1} with its repeated closing point)" if repeated else ""
+        raise ValueError(f"{arg} has {len(values)} values for a path of {count} points{closing}")
     return np.array(values)
 
 
@@ -599,7 +623,8 @@ def sweep(profile: Sequence[Sequence[float]], path: Sequence[Sequence[float]] | 
     :param closed_profile: The profile is a closed outline.
     :param closed_path: The path's last point joins its first (a ring).
     :param twist: Degrees the profile turns about the path over its whole length.
-    :param scale: The profile's scale, one number or one per path point.
+    :param scale: The profile's scale, one number or one per path point (a closed path given with
+        its first point repeated last may give that point one too, the first one's).
     :param up: Turn each frame so the profile's Y stays as near this direction as it can.
     :param cap: Close the ends (closed profile, open path): "NGON", "FAN", "QUAD" or None.
     :param uv_scale: UVs are metres times this: u round the profile, v along the path.
@@ -611,14 +636,15 @@ def sweep(profile: Sequence[Sequence[float]], path: Sequence[Sequence[float]] | 
     """
     line, cyclic = path_points(path)
     is_closed_path = flag(closed_path, "closed_path") or cyclic
-    if is_closed_path and len(line) > 2 and float(np.linalg.norm(line[0] - line[-1])) < 1e-9:
+    repeated = is_closed_path and len(line) > 2 and float(np.linalg.norm(line[0] - line[-1])) < 1e-9
+    if repeated:
         line = line[:-1]
     is_closed = flag(closed_profile, "closed_profile")
     shape = points(profile, "profile", 2, least=3 if is_closed else 2)
     if is_closed:
         shape = unrepeated(shape, 3)
     turn = number(twist, "twist")
-    sizes = _scale(scale, len(line), "scale")
+    sizes = _scale(scale, len(line), "scale", repeated=repeated)
     direction: Array | None = None
     if up is not None:
         given = points([up], "up", 3, least=1)[0]
@@ -636,7 +662,7 @@ def sweep(profile: Sequence[Sequence[float]], path: Sequence[Sequence[float]] | 
     return build([grid], name=label, builder_name="sweep", uv_scale=uvs, smooth_angle=angle,
                  args={"profile": shape, "path": path if isinstance(path, bpy.types.Object) else line,
                        "closed_profile": is_closed, "closed_path": flag(closed_path, "closed_path"), "twist": turn,
-                       "scale": scale if isinstance(scale, (int, float)) else sizes, "up": direction, "cap": kind,
+                       "scale": float(sizes[0]) if real(scale) else sizes, "up": direction, "cap": kind,
                        "name": label, "uv_scale": uvs, "smooth_angle": angle})
 
 
@@ -695,7 +721,7 @@ def tube(path: Sequence[Sequence[float]] | bpy.types.Object, radius: float | Seq
     point.
 
     :param path: 3D points (world space) or a curve object, as for ``sweep``.
-    :param radius: Over 0: one for the whole tube or one per path point.
+    :param radius: Over 0: one for the whole tube or one per path point (as ``scale`` is for ``sweep``).
     :param sides: Points round the tube.
     :param closed_path: The path's last point joins its first (a ring).
     :param cap: Close the ends (open path): "NGON", "FAN", "QUAD" or None.
@@ -706,9 +732,10 @@ def tube(path: Sequence[Sequence[float]] | bpy.types.Object, radius: float | Seq
     """
     line, cyclic = path_points(path)
     is_closed_path = flag(closed_path, "closed_path") or cyclic
-    if is_closed_path and len(line) > 2 and float(np.linalg.norm(line[0] - line[-1])) < 1e-9:
+    repeated = is_closed_path and len(line) > 2 and float(np.linalg.norm(line[0] - line[-1])) < 1e-9
+    if repeated:
         line = line[:-1]
-    sizes = _scale(radius, len(line), "radius")
+    sizes = _scale(radius, len(line), "radius", repeated=repeated)
     count = whole(sides, "sides", low=3)
     kind = choice(cap, "cap", CAPS, none=True)
     uvs = number(uv_scale, "uv_scale", low=0.0, above=True)
@@ -720,7 +747,7 @@ def tube(path: Sequence[Sequence[float]] | bpy.types.Object, radius: float | Seq
                 round_profile=True)
     return build([grid], name=label, builder_name="tube", uv_scale=uvs, smooth_angle=30.0,
                  args={"path": path if isinstance(path, bpy.types.Object) else line,
-                       "radius": radius if isinstance(radius, (int, float)) else sizes, "sides": count,
+                       "radius": float(sizes[0]) if real(radius) else sizes, "sides": count,
                        "closed_path": flag(closed_path, "closed_path"), "cap": kind, "name": label, "uv_scale": uvs})
 
 

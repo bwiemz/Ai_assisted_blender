@@ -8,8 +8,10 @@
 
 import json
 import math
+import tempfile
 import unittest
 import warnings
+from pathlib import Path
 from typing import Any, override
 
 import bpy
@@ -186,6 +188,63 @@ class ShapesCoreTest(unittest.TestCase):
         sections = [ring(0.5, 0.0), ring(0.6, 1.0)]
         self.assertEqual(sides(shapes.loft([[*s, s[0]] for s in sections])), sides(shapes.loft(sections)))
         self.assertEqual(sides(shapes.loft(np.array(sections))), sides(shapes.loft(sections)))  # an array of sections
+
+    def test_values_for_a_repeated_closing_point(self) -> None:
+        """A closed path that repeats its first point last may give that point a value too: the first one's."""
+        loop = ring(1.0, 0.0, 6)
+        sizes = [0.1, 0.2, 0.1, 0.2, 0.1, 0.2]
+        given = shapes.tube([*loop, loop[0]], [*sizes, sizes[0]], sides=8, closed_path=True)
+        plain = shapes.tube(loop, sizes, sides=8, closed_path=True)
+        np.testing.assert_allclose(coordinates(given), coordinates(plain), atol=1e-6)
+        swept = shapes.sweep(DIAMOND, [*loop, loop[0]], closed_path=True, scale=[*sizes, sizes[0]])
+        self.assertEqual(len(coordinates(swept)), 6 * 4)
+        objects = len(bpy.data.objects)
+        with self.assertRaisesRegex(ValueError, r"radius\[6\].*radius\[0\]"):  # a different value is a mistake
+            shapes.tube([*loop, loop[0]], [*sizes, 0.3], closed_path=True)
+        with self.assertRaisesRegex(ValueError, "radius has 8 values"):
+            shapes.tube([*loop, loop[0]], [*sizes, 0.1, 0.1], closed_path=True)
+        with self.assertRaisesRegex(ValueError, "radius has 7 values"):  # an open path has no closing point
+            shapes.tube(loop, [*sizes, sizes[0]])
+        self.assertEqual(len(bpy.data.objects), objects)
+
+    def test_numpy_scalars_count_as_numbers(self) -> None:
+        """numpy integers and float32s (an array's items, sums of them) pass where Python numbers do."""
+        obj = shapes.lathe(VASE, segments=np.int64(8), angle=np.float32(360.0))
+        self.assertEqual(json.loads(obj["agent_shape"])["args"]["segments"], 8)
+        path = [(0.0, 0.0, 0.0), (0.0, 0.0, 1.0)]
+        tube = shapes.tube(path, np.float32(0.25), sides=np.int32(6), cap=None)
+        np.testing.assert_allclose(np.linalg.norm(coordinates(tube)[:, :2], axis=1), 0.25, atol=1e-6)
+        args = json.loads(tube["agent_shape"])["args"]
+        self.assertEqual((args["radius"], args["sides"]), (0.25, 6))
+        tapered = shapes.tube(path, np.array([0.1, 0.2], dtype=np.float32), sides=6, cap=None)
+        np.testing.assert_allclose(np.linalg.norm(coordinates(tapered)[:, :2], axis=1), [0.1] * 6 + [0.2] * 6,
+                                   atol=1e-6)
+        objects = len(bpy.data.objects)
+        for value in (np.float64(8.0), np.bool_(True)):  # not whole numbers
+            with self.subTest(value=value), self.assertRaisesRegex(TypeError, "segments"):
+                shapes.lathe(VASE, segments=value)
+        with self.assertRaisesRegex(TypeError, "angle"):
+            shapes.lathe(VASE, angle=np.bool_(True))
+        self.assertEqual(len(bpy.data.objects), objects)
+
+    def test_a_failed_link_leaves_nothing_behind(self) -> None:
+        """A builder whose object cannot go in the active collection (a linked one) leaves no object or mesh."""
+        with tempfile.TemporaryDirectory() as folder:
+            library = str(Path(folder) / "library.blend")
+            made = bpy.data.collections.new("Linked")
+            bpy.data.libraries.write(library, {made})
+            bpy.data.collections.remove(made)
+            libraries: Any = bpy.data.libraries  # The type stubs give `load` no context-manager type.
+            with libraries.load(library, link=True) as (_, into):
+                into.collections = ["Linked"]
+            linked: Any = into.collections[0]
+            bpy.context.scene.collection.children.link(linked)
+            view_layer = bpy.context.view_layer
+            view_layer.active_layer_collection = view_layer.layer_collection.children[linked.name]
+            counts = (len(bpy.data.objects), len(bpy.data.meshes))
+            with self.assertRaisesRegex(RuntimeError, "linked"):
+                shapes.loft([ring(0.5, 0.0), ring(0.5, 1.0)])
+            self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes)), counts)
 
     def test_lathe_watertight(self) -> None:
         vase = shapes.lathe(VASE)

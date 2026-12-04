@@ -284,6 +284,19 @@ class ShapesArchitectureTest(unittest.TestCase):
             shapes.stairs(1.0, 0.15, 0.0, kind="SPIRAL")
         self.assertEqual(len(bpy.data.objects), objects)
 
+    def test_stairs_step_count_is_bounded(self) -> None:
+        """Over 300 steps is refused before anything is built: a straight flight's sides grow as the square."""
+        counts = (len(bpy.data.objects), len(bpy.data.meshes))
+        for call, words in (
+            (lambda: shapes.stairs(1.0, 100.0, 100.0), r"height 100 m needs 556 steps.*300"),
+            (lambda: shapes.stairs(1.0, 30.0, 40.0, steps=301), r"steps: 301 is over the 300"),
+            (lambda: shapes.stairs(1.0, 60.0, 0.0, kind="SPIRAL", turn=3600.0), r"height 60 m needs 334 steps"),
+        ):
+            with self.subTest(words=words), self.assertRaisesRegex(ValueError, words):
+                call()
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes)), counts)
+        self.assertEqual(len(levels(shapes.stairs(1.0, 54.0, 60.0, steps=300, stringers=False))), 300)
+
     def test_railing_posts_on_path(self) -> None:
         path = [(0.0, 0.0, 0.0), (4.0, 0.0, 0.0), (4.0, 3.0, 0.0)]
         rail = shapes.railing(path, post_spacing=1.2)

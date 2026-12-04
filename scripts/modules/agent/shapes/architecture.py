@@ -69,6 +69,7 @@ _OGEE = (math.radians(70.0), math.radians(40.0))  # an ogee's lower arc turns in
 _TIER = 0.7  # a pagoda tier's size against the one below
 _SLOPE_ROWS = 8  # rows of quads from a roof's wall line to its top
 _STRING = 1.5  # a stringer's depth in risers
+_MOST_STEPS = 300  # a flight's most steps: a straight one's sides grow as their square (300: ~90,000 quads)
 _FIT = 1e-3  # how far a footprint may stray from regular or square (relative length, radians) before it is refused
 _X = np.array([1.0, 0.0, 0.0])
 _Z = np.array([0.0, 0.0, 1.0])
@@ -757,7 +758,7 @@ def stairs(width: float, height: float, run: float, *, steps: int | None = None,
     :param width: The steps' width (with the stringers).
     :param height: The total rise.
     :param run: STRAIGHT: the total going (horizontal length); SPIRAL ignores it.
-    :param steps: How many steps; None picks the fewest whose risers are at most 0.18 m.
+    :param steps: How many steps, 1 to 300; None picks the fewest whose risers are at most 0.18 m.
     :param kind: "STRAIGHT" or "SPIRAL".
     :param inner_radius: SPIRAL: the steps' inner radius, over 0.
     :param turn: SPIRAL: degrees turned from the bottom step to the top one.
@@ -767,13 +768,21 @@ def stairs(width: float, height: float, run: float, *, steps: int | None = None,
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a STRAIGHT run that is not over 0, a SPIRAL inner_radius that is not
-        over 0, or other bad values.
+        over 0, over 300 steps (given, or needed for the height), or other bad values.
     """
     wide = number(width, "width", low=0.0, above=True)
     tall = number(height, "height", low=0.0, above=True)
     form = cast(str, choice(kind, "kind", STAIRS))
     length = number(run, "run", low=0.0, above=form == "STRAIGHT")
-    count = max(1, math.ceil(tall / _RISER - 1e-9)) if steps is None else whole(steps, "steps", low=1)
+    if steps is None:
+        count = max(1, math.ceil(tall / _RISER - 1e-9))
+        if count > _MOST_STEPS:
+            raise ValueError(f"height {tall:g} m needs {count} steps of risers at most {_RISER:g} m, over the "
+                             f"{_MOST_STEPS} a flight may have: is it in metres? Give steps, or build several flights")
+    else:
+        count = whole(steps, "steps", low=1)
+        if count > _MOST_STEPS:
+            raise ValueError(f"steps: {count} is over the {_MOST_STEPS} a flight may have; build several flights")
     inner = number(inner_radius, "inner_radius", low=0.0, above=form == "SPIRAL")
     angle = number(turn, "turn", low=0.0, high=3600.0, above=True)
     boxed = flag(stringers, "stringers")
