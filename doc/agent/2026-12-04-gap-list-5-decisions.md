@@ -1,0 +1,49 @@
+# Gap list 5: decisions made while building it
+
+The plan is [2026-12-04-gap-list-5-plan.md](2026-12-04-gap-list-5-plan.md). Where it left a choice open, or turned out
+wrong, the builder decided and recorded the decision with what it costs if wrong. Those are the rulings below, in
+the order they were made, labelled by task or by a gap's review (G25–G46). The discovery steps (Tasks 88, 107, 111,
+112) first record what Unreal Engine 5.9's Python can reach, below.
+
+## Discovery: Unreal Engine 5.9 (`~/UE5.9-src`, 5.9.0-preview-1)
+
+### Task 88: the Substrate Toon BSDF and the toon masters
+
+- **The Substrate Toon BSDF's pins** (`MaterialEditingLibrary.get_material_expression_input_names` on a new
+  `MaterialExpressionSubstrateToonBSDF`, matching its header): BaseColor, Metallic, Specular, Roughness, Normal,
+  EmissiveColor, PatternUVs, Anisotropy, Tangent, ToonProfile. The node is marked Experimental.
+- **The ToonProfile** reaches that pin through a `MaterialExpressionSubstrateToonProfileParameter` (`toon_profile`,
+  `parameter_name`), as Wanderlight found; with no profile the BSDF uses the default one. `unreal.ToonProfileFactory`
+  makes `ToonProfile` assets; their ramp curves (`DiffuseRamp`, `SpecularRamp`: `FRuntimeCurveLinearColor`) are not
+  writable from Python, so ramp tints stay material parameters (`RampTint0`–`RampTint3`).
+- **No Slab fallback was needed:** the node and its pins are the plan's.
+- **Compiling:** `MaterialEditingLibrary.recompile_material` returns the compile errors in 5.9 (empty when it
+  compiled), waits for the shader map, and raises without a renderer (`-nullrhi`): the masters are built with
+  `-RenderOffscreen`.
+- **Pins by name:** `connect_material_expressions` matches an input's script name, then its display name ("True" and
+  "False" on a static switch); an empty name is the first input or output.
+- **The main directional light in a shader:** `ResolvedView.DirectionalLightDirection` (toward the light) and
+  `ResolvedView.DirectionalLightColor` (= transmittance × colour × intensity / π) come from the scene's first movable
+  or stationary directional light (`Scene->SimpleDirectionalLight`), black without one. Unreal's axes mirror Blender's
+  (y negated), so the character's left is `cross(forward, up)` there.
+- **Overlay materials:** a static mesh has one per material slot (`static_materials[i].overlay_material_interface`), a
+  skeletal mesh one for the mesh (`set_overlay_material`).
+- **UV channels and lightmaps:** the FBX import keeps the exported UV maps in order (UVMap 0, FaceMask 1) and puts the
+  generated lightmap UV in a new channel after them (2), so `FaceMaskUV` survives. Half-float textures
+  (`TC_HALF_FLOAT`) always build as R16F, one channel (`Texture.cpp`), so a shader reads their red channel: read as
+  `.rgb` they give (v, 0, 0).
+- **Screenshots:** `unreal.AutomationLibrary.take_high_res_screenshot(w, h, file, camera)` works in an offscreen editor
+  (`-RenderOffscreen`) when called from a Slate post-tick callback. No Python hook waits for shader compiles, so the
+  check takes two shots 30 s apart and compares them.
+- **Headless runs:** the full editor (`UnrealEditor`, not `-Cmd`) with `-ExecutePythonScript=<absolute path>
+  -RenderOffscreen -unattended -nosplash -nopause -stdout -FullStdOutLogOutput -log -NoZenAutoLaunch=127.0.0.1:8559`;
+  the script quits the editor itself (`unreal.SystemLibrary.quit_editor()`). 5.9's `-ExecutePythonScript` runner (`EditorPythonExecuter.cpp`, UE59_COMPAT) quits the editor on the
+  tick after the script returns, with exit code 1 when it raised; a script that works on later ticks keeps it open
+  with `unreal.EditorPythonScripting.set_keep_python_script_alive(True)`. A new project's first run built the masters
+  in 358 s (global shaders; the own Zen cache was warm from Wanderlight), later runs in 16 s; the import with its
+  screenshots takes 136 s (a 90 s wait and a 30 s gap).
+
+## Rulings
+
+The ledger (`.superpowers/sdd/2026-12-04-gap-list-5-plan/progress.md`) holds the rulings as they are made; they are
+copied here when the plan closes (Task 122).

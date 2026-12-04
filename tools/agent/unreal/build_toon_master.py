@@ -1,0 +1,364 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""
+Build BlenderAgent's toon master materials in Unreal Editor 5.9: ``/Game/BlenderAgent/M_AgentToon``
+and ``/Game/BlenderAgent/M_AgentOutline``, which the Unreal script of a toon export
+(``agent.export.export_asset(..., toon=True)``) parents ``MI_<name>`` and ``MI_<name>_Outline``
+to. Run it inside the editor with a renderer (materials only compile with one)::
+
+    python3 -c "import sys; sys.path.insert(0, 'tools/agent/unreal'); import ue; \\
+        print(ue.run_script(ue.make_project(Path('~/BlenderAgent/ue/AgentCheck')), \\
+        Path('tools/agent/unreal/build_toon_master.py'), render=True))"
+
+or from the editor's Output Log (``py "<this file>"``). Run again, it rebuilds both graphs in place,
+so the instances made from them keep their parent.
+
+**M_AgentToon** shades as ``agent.toon.shade`` does, in Custom HLSL: the ILM threshold (green)
+softened by ``ShadowSoftness`` against the half-Lambert term, the face SDF (its red channel:
+Unreal's half-float textures have one) with the light's angle around the head (``FaceForward``, ``FaceUp``), mirrored at ``SDFMirrorU`` for a light on the
+right, on the face only (the face group's weight in UV channel ``FaceMaskUV``'s u), the ramp tint
+the ILM alpha picks, the shadow tint, the rim and the ILM-masked specular. The colour is the
+emissive of a Substrate Toon BSDF whose own base colour is black, times the colour of the
+scene's main directional light (the first movable or stationary one); with no such light it is
+lit from ``agent.toon``'s default direction, white. The BSDF's ToonProfile pin is a ``ToonProfile``
+parameter (``TP_AgentToon``, a default profile: its ramp curves need C++).
+
+**M_AgentOutline** is the inverted hull as an overlay: world-position offset along the smooth
+outline normal in the vertex colour (``rgb = 0.5 n + 0.5`` in the corner's tangent frame, as
+``agent.normals.smooth_normals_to_attribute`` writes it; ``OutlineFromVertexColor`` off: the
+vertex normal) times ``OutlineWidth`` (centimetres) times the vertex colour's alpha; unlit
+``OutlineColor``; masked to back faces (``TwoSidedSign < 0``).
+
+Every parameter of the toon contract (``agent.toon.contract``) is a parameter of M_AgentToon by
+the same name; Highlight, HairShadow and DrawOverHair are declared for the contract and do not
+change the look yet. The script reports through ``AGENT_UE {json}`` log lines (``ue.results``):
+the Toon BSDF's pins, each material's compile errors and parameter names. The editor quits when
+it returns (with exit code 1 when it raised).
+"""
+
+# pyright: basic
+
+import json
+import struct
+import zlib
+from pathlib import Path
+
+import unreal
+
+FOLDER = "/Game/BlenderAgent"
+TOON = "M_AgentToon"
+OUTLINE = "M_AgentOutline"
+PROFILE = "TP_AgentToon"
+LIBRARY = unreal.MaterialEditingLibrary
+
+#: Texture parameter -> (default texture's RGBA 0-255, sRGB, compression, sampler type): what the
+#: export's Unreal script imports for that key (BaseColor sRGB colour, SDF 16-bit linear, the rest
+#: masks). The ILM default is ``agent.toon``'s look without one: no specular, threshold 0.5, ramp 0
+#: (alpha 1/255, not 0: Unreal refills the colour of fully transparent PNG pixels).
+TEXTURES = {
+    "BaseColor": ((255, 255, 255, 255), True, "TC_DEFAULT", "SAMPLERTYPE_COLOR"),
+    "ILM": ((0, 128, 0, 1), False, "TC_MASKS", "SAMPLERTYPE_MASKS"),
+    "SDF": ((255, 255, 255, 255), False, "TC_HALF_FLOAT", "SAMPLERTYPE_LINEAR_COLOR"),
+    "Highlight": ((0, 0, 0, 255), False, "TC_MASKS", "SAMPLERTYPE_MASKS"),
+    "HairShadow": ((0, 0, 0, 255), False, "TC_MASKS", "SAMPLERTYPE_MASKS"),
+}
+#: Scalar parameters and their defaults (``ToonSettings``'s; FaceMaskUV -1: no face mask).
+SCALARS = {"ShadowSoftness": 0.02, "SpecularSize": 0.05, "Rim": 0.0, "OutlineWidth": 0.2, "RampCount": 0.0,
+           "SDFMirrorU": 0.5, "FaceMaskUV": -1.0}
+#: Vector parameters and their defaults (directions in Unreal's axes: the face looks along +Y).
+VECTORS = {"ShadowTint": (0.6, 0.6, 0.7, 1.0), "OutlineColor": (0.05, 0.05, 0.05, 1.0),
+           "RampTint0": (1.0, 1.0, 1.0, 1.0), "RampTint1": (1.0, 1.0, 1.0, 1.0),
+           "RampTint2": (1.0, 1.0, 1.0, 1.0), "RampTint3": (1.0, 1.0, 1.0, 1.0),
+           "FaceForward": (0.0, 1.0, 0.0, 0.0), "FaceUp": (0.0, 0.0, 1.0, 0.0)}
+#: Static switches and their defaults.
+FLAGS = {"FaceSDF": False, "DrawOverHair": False, "OutlineFromVertexColor": True}
+#: UV channels the face mask may be in (Custom HLSL cannot index a channel by a parameter).
+MASK_CHANNELS = 4
+
+#: ``agent.toon``'s default light direction (toward the light) in Unreal's axes: Blender's
+#: (0.4, -0.6, 0.7) with y negated.
+_SHADE = """
+float3 N = normalize(Parameters.WorldNormal);
+float3 V = normalize(Parameters.CameraVector);
+float3 L = ResolvedView.DirectionalLightDirection;
+float3 light = ResolvedView.DirectionalLightColor.rgb;
+if (dot(L, L) < 1e-8) { L = float3(0.4, 0.6, 0.7); light = float3(1.0, 1.0, 1.0); }
+L = normalize(L);
+float4 ilm = Texture2DSample(IlmTex, IlmTexSampler, UV);
+float s = max(Softness, 1e-4);
+float lit = smoothstep(ilm.g - s, ilm.g + s, 0.5 * dot(N, L) + 0.5);
+if (FaceMask > 0.5)
+{
+    float3 fwd = normalize(Forward);
+    float3 left = normalize(cross(fwd, normalize(Up)));  /* Unreal's axes are mirrored: Blender's cross(up, fwd) */
+    float along = dot(L, fwd);
+    float across = dot(L, left);
+    float theta = atan2(abs(across), along) / PI;
+    float2 suv = across > 0.0 ? UV : float2(2.0 * MirrorU - UV.x, UV.y);
+    /* Half-float textures are R16F in Unreal: one channel, toon.shade's luma of a grey map */
+    float sdf = Texture2DSample(SdfTex, SdfTexSampler, suv).r;
+    lit = smoothstep(theta - s, theta + s, sdf);
+}
+int k = (int)clamp(floor(ilm.a * max(RampCount - 1.0, 0.0) + 0.5), 0.0, 3.0);
+float3 tint = k == 0 ? Tint0 : (k == 1 ? Tint1 : (k == 2 ? Tint2 : Tint3));
+float3 colour = Texture2DSample(BaseTex, BaseTexSampler, UV).rgb * tint;
+float3 shaded = colour * (ShadowTint + (1.0 - ShadowTint) * lit);
+shaded += smoothstep(0.55, 0.75, 1.0 - dot(N, V)) * lit * Rim * colour;
+shaded += ilm.r * (dot(N, normalize(L + V)) > 1.0 - SpecularSize ? 1.0 : 0.0);
+return saturate(shaded) * light + Reserved;
+"""
+#: The face group's weight: u of UV channel ``Channel`` (none below 0 or past the last one read).
+_FACE_MASK = """
+if (Channel < -0.5) return 0.0;
+if (Channel < 0.5) return UV0.x;
+if (Channel < 1.5) return UV1.x;
+if (Channel < 2.5) return UV2.x;
+if (Channel < 3.5) return UV3.x;
+return 0.0;
+"""
+#: Contract parameters M_AgentToon declares without using them yet (they keep the instance's
+#: parameters complete): summed in as 0.
+_RESERVED = """
+float highlight = Texture2DSampleLevel(HighlightTex, HighlightTexSampler, float2(0.5, 0.5), 0.0).r;
+float hairShadow = Texture2DSampleLevel(HairShadowTex, HairShadowTexSampler, float2(0.5, 0.5), 0.0).r;
+return 0.0 * (Width + Colour.r + DrawOver + FromColour + highlight + hairShadow);
+"""
+_OUTLINE_OFFSET = "return (2.0 * Normal - 1.0) * Scale * Width;"
+_VERTEX_NORMAL_OFFSET = "return Normal * Width;"
+_BACK_FACES = "return Sign < 0.0 ? 1.0 : 0.0;"
+
+
+def report(**values):
+    """One ``AGENT_UE {json}`` line for ``ue.results``."""
+    unreal.log("AGENT_UE " + json.dumps(values, sort_keys=True))
+
+
+def _png(path, rgba, size=4):
+    """A ``size``² PNG of one RGBA colour, written with zlib alone."""
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    rows = b"".join(b"\x00" + bytes(rgba) * size for _ in range(size))
+    header = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows))
+                     + chunk(b"IEND", b""))
+
+
+def default_textures():
+    """``T_AgentToonDefault_<name>`` for each texture parameter, imported as an export's would be."""
+    folder = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())) / "AgentToon"
+    folder.mkdir(parents=True, exist_ok=True)
+    tools = unreal.AssetToolsHelpers.get_asset_tools()
+    textures = {}
+    for name, (rgba, srgb, compression, _) in TEXTURES.items():
+        asset = "T_AgentToonDefault_" + name
+        source = folder / (asset + ".png")
+        _png(source, rgba)
+        task = unreal.AssetImportTask()
+        task.set_editor_property("filename", str(source))
+        task.set_editor_property("destination_path", FOLDER)
+        task.set_editor_property("destination_name", asset)
+        task.set_editor_property("automated", True)
+        task.set_editor_property("replace_existing", True)
+        task.set_editor_property("save", False)
+        tools.import_asset_tasks([task])
+        if not unreal.EditorAssetLibrary.does_asset_exist(f"{FOLDER}/{asset}"):
+            raise RuntimeError(f"could not import the default texture {source}")
+        texture = unreal.load_asset(f"{FOLDER}/{asset}")
+        texture.set_editor_property("compression_settings", getattr(unreal.TextureCompressionSettings, compression))
+        texture.set_editor_property("srgb", srgb)
+        unreal.EditorAssetLibrary.save_loaded_asset(texture)
+        textures[name] = texture
+    return textures
+
+
+def toon_profile():
+    """``TP_AgentToon``: a default toon profile (made once; its ramps are edited in the editor)."""
+    path = FOLDER + "/" + PROFILE
+    if unreal.EditorAssetLibrary.does_asset_exist(path):
+        return unreal.load_asset(path)
+    profile = unreal.AssetToolsHelpers.get_asset_tools().create_asset(PROFILE, FOLDER, unreal.ToonProfile,
+                                                                     unreal.ToonProfileFactory())
+    unreal.EditorAssetLibrary.save_loaded_asset(profile)
+    return profile
+
+
+def empty_material(name):
+    """Material ``name`` in FOLDER with no nodes: an existing one is emptied, not replaced."""
+    path = FOLDER + "/" + name
+    if unreal.EditorAssetLibrary.does_asset_exist(path):
+        material = unreal.load_asset(path)
+        LIBRARY.delete_all_material_expressions(material)
+        return material
+    return unreal.AssetToolsHelpers.get_asset_tools().create_asset(name, FOLDER, unreal.Material,
+                                                                   unreal.MaterialFactoryNew())
+
+
+class Graph:
+    """Nodes of one material, laid out in columns, and connections that fail loudly."""
+
+    def __init__(self, material):
+        self.material = material
+        self.rows = {}
+
+    def node(self, cls, column, **properties):
+        row = self.rows.get(column, 0)
+        self.rows[column] = row + 1
+        expression = LIBRARY.create_material_expression(self.material, cls, -400 * column, 160 * row)
+        for key, value in properties.items():
+            expression.set_editor_property(key, value)
+        return expression
+
+    def custom(self, column, description, code, inputs, output="CMOT_FLOAT3"):
+        """A Custom HLSL node; ``inputs`` maps its input names to (node, output name)."""
+        pins = []
+        for name in inputs:
+            pin = unreal.CustomInput()
+            pin.set_editor_property("input_name", name)
+            pins.append(pin)
+        node = self.node(unreal.MaterialExpressionCustom, column, description=description, code=code.strip(),
+                         output_type=getattr(unreal.CustomMaterialOutputType, output), inputs=pins)
+        for name, (source, out) in inputs.items():
+            self.connect(source, out, node, name)
+        return node
+
+    def connect(self, source, out, target, pin):
+        if not LIBRARY.connect_material_expressions(source, out, target, pin):
+            raise RuntimeError(f"cannot connect {source.get_name()}.{out!r} to {target.get_name()}.{pin!r} "
+                               f"(its inputs: {LIBRARY.get_material_expression_input_names(target)})")
+
+    def output(self, source, out, prop):
+        if not LIBRARY.connect_material_property(source, out, getattr(unreal.MaterialProperty, prop)):
+            raise RuntimeError(f"cannot connect {source.get_name()}.{out!r} to the material's {prop}")
+
+    def switch(self, column, name, on, off):
+        """Static switch parameter ``name``: (node, output) ``on`` when set, else ``off``."""
+        node = self.node(unreal.MaterialExpressionStaticSwitchParameter, column, parameter_name=name,
+                         default_value=FLAGS[name])
+        self.connect(on[0], on[1], node, "True")
+        self.connect(off[0], off[1], node, "False")
+        return node
+
+    def constant(self, column, value):
+        return self.node(unreal.MaterialExpressionConstant, column, r=value)
+
+    def scalar(self, column, name):
+        return self.node(unreal.MaterialExpressionScalarParameter, column, parameter_name=name,
+                         default_value=SCALARS[name])
+
+    def vector(self, column, name):
+        return self.node(unreal.MaterialExpressionVectorParameter, column, parameter_name=name,
+                         default_value=unreal.LinearColor(*VECTORS[name]))
+
+
+def usages(material):
+    for usage in ("MATUSAGE_SKELETAL_MESH", "MATUSAGE_MORPH_TARGETS", "MATUSAGE_STATIC_LIGHTING"):
+        LIBRARY.set_material_usage(material, getattr(unreal.MaterialUsage, usage))
+
+
+def build_toon(textures, profile):
+    material = empty_material(TOON)
+    material.set_editor_property("two_sided", True)  # back faces shade from the side seen, as toon.shade's
+    usages(material)
+    g = Graph(material)
+    tex = {}
+    for name, (_, _, _, sampler) in TEXTURES.items():
+        tex[name] = g.node(unreal.MaterialExpressionTextureObjectParameter, 4, parameter_name=name,
+                           texture=textures[name], sampler_type=getattr(unreal.MaterialSamplerType, sampler))
+    scalar = {name: g.scalar(4, name) for name in SCALARS}
+    vector = {name: g.vector(4, name) for name in VECTORS}
+    local = {}
+    for name in ("FaceForward", "FaceUp"):  # the mesh's own axes, turned with the actor
+        local[name] = g.node(unreal.MaterialExpressionTransform, 3,
+                             transform_source_type=unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_LOCAL,
+                             transform_type=unreal.MaterialVectorCoordTransform.TRANSFORM_WORLD)
+        g.connect(vector[name], "", local[name], "")
+    uvs = {f"UV{i}": (g.node(unreal.MaterialExpressionTextureCoordinate, 4, coordinate_index=i), "")
+           for i in range(MASK_CHANNELS)}
+    mask = g.custom(3, "AgentToon face mask", _FACE_MASK, dict(uvs, Channel=(scalar["FaceMaskUV"], "")),
+                    output="CMOT_FLOAT1")
+    face = g.switch(2, "FaceSDF", (mask, ""), (g.constant(3, 0.0), ""))
+    one, zero = g.constant(3, 1.0), g.constant(3, 0.0)
+    reserved = g.custom(2, "AgentToon reserved", _RESERVED, {
+        "Width": (scalar["OutlineWidth"], ""), "Colour": (vector["OutlineColor"], ""),
+        "DrawOver": (g.switch(3, "DrawOverHair", (one, ""), (zero, "")), ""),
+        "FromColour": (g.switch(3, "OutlineFromVertexColor", (one, ""), (zero, "")), ""),
+        "HighlightTex": (tex["Highlight"], ""), "HairShadowTex": (tex["HairShadow"], "")}, output="CMOT_FLOAT1")
+    shade = g.custom(1, "AgentToon shade (agent.toon.shade)", _SHADE, {
+        "BaseTex": (tex["BaseColor"], ""), "IlmTex": (tex["ILM"], ""), "SdfTex": (tex["SDF"], ""),
+        "UV": (uvs["UV0"][0], ""), "FaceMask": (face, ""), "Softness": (scalar["ShadowSoftness"], ""),
+        "SpecularSize": (scalar["SpecularSize"], ""), "Rim": (scalar["Rim"], ""),
+        "RampCount": (scalar["RampCount"], ""), "MirrorU": (scalar["SDFMirrorU"], ""),
+        "ShadowTint": (vector["ShadowTint"], ""), "Tint0": (vector["RampTint0"], ""),
+        "Tint1": (vector["RampTint1"], ""), "Tint2": (vector["RampTint2"], ""), "Tint3": (vector["RampTint3"], ""),
+        "Forward": (local["FaceForward"], ""), "Up": (local["FaceUp"], ""), "Reserved": (reserved, "")})
+    bsdf = g.node(unreal.MaterialExpressionSubstrateToonBSDF, 0)
+    report(step="pins", node="SubstrateToonBSDF", inputs=list(LIBRARY.get_material_expression_input_names(bsdf)),
+           types=[int(t) for t in LIBRARY.get_material_expression_input_types(bsdf)])
+    black = g.constant(1, 0.0)
+    for pin in ("BaseColor", "Metallic", "Specular"):
+        g.connect(black, "", bsdf, pin)
+    g.connect(shade, "", bsdf, "EmissiveColor")
+    profile_node = g.node(unreal.MaterialExpressionSubstrateToonProfileParameter, 1, parameter_name="ToonProfile",
+                          toon_profile=profile)
+    g.connect(profile_node, "", bsdf, "ToonProfile")
+    g.output(bsdf, "", "MP_FRONT_MATERIAL")
+    return material
+
+
+def build_outline():
+    material = empty_material(OUTLINE)
+    material.set_editor_property("blend_mode", unreal.BlendMode.BLEND_MASKED)
+    material.set_editor_property("two_sided", True)
+    material.set_editor_property("opacity_mask_clip_value", 0.5)
+    usages(material)
+    g = Graph(material)
+    width, colour = g.scalar(3, "OutlineWidth"), g.vector(1, "OutlineColor")
+    vertex = g.node(unreal.MaterialExpressionVertexColor, 3)
+    tangent = g.custom(2, "AgentOutline offset (tangent space)", _OUTLINE_OFFSET,
+                       {"Normal": (vertex, ""), "Scale": (vertex, "A"), "Width": (width, "")})
+    world = g.node(unreal.MaterialExpressionTransform, 1,
+                   transform_source_type=unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_TANGENT,
+                   transform_type=unreal.MaterialVectorCoordTransform.TRANSFORM_WORLD)
+    g.connect(tangent, "", world, "")
+    fallback = g.custom(1, "AgentOutline offset (vertex normal)", _VERTEX_NORMAL_OFFSET,
+                        {"Normal": (g.node(unreal.MaterialExpressionVertexNormalWS, 2), ""), "Width": (width, "")})
+    offset = g.switch(0, "OutlineFromVertexColor", (world, ""), (fallback, ""))
+    g.output(offset, "", "MP_WORLD_POSITION_OFFSET")
+    back = g.custom(1, "AgentOutline back faces", _BACK_FACES,
+                    {"Sign": (g.node(unreal.MaterialExpressionTwoSidedSign, 2), "")}, output="CMOT_FLOAT1")
+    g.output(back, "", "MP_OPACITY_MASK")
+    unlit = g.node(unreal.MaterialExpressionSubstrateUnlitBSDF, 0)
+    g.connect(colour, "", unlit, "EmissiveColor")
+    g.output(unlit, "", "MP_FRONT_MATERIAL")
+    return material
+
+
+def compile_and_save(material):
+    errors = [str(e) for e in LIBRARY.recompile_material(material)]
+    for error in errors:
+        unreal.log_error(f"{material.get_name()}: {error}")
+    names = {kind: sorted(str(n) for n in getattr(LIBRARY, f"get_{kind}_parameter_names")(material))
+             for kind in ("scalar", "vector", "texture", "static_switch")}
+    stats = LIBRARY.get_statistics(material)
+    report(step="material", name=material.get_name(), path=material.get_path_name(), errors=errors,
+           parameters=names, pixel_instructions=int(stats.get_editor_property("num_pixel_shader_instructions")))
+    unreal.EditorAssetLibrary.save_loaded_asset(material)
+    return not errors
+
+
+def main():
+    textures = default_textures()
+    profile = toon_profile()
+    ok = compile_and_save(build_toon(textures, profile))
+    ok = compile_and_save(build_outline()) and ok
+    report(step="done", ok=ok)
+
+
+try:
+    main()
+except Exception as ex:  # reported; raised again, the runner quits with exit code 1
+    unreal.log_error(f"build_toon_master failed: {type(ex).__name__}: {ex}")
+    report(step="done", ok=False, error=f"{type(ex).__name__}: {ex}")
+    raise
