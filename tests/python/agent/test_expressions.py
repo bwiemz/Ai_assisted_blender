@@ -1,0 +1,327 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""Expression textures and overlays (``agent.expressions``), ``agent.image.atlas``, and
+``agent.toon.shade`` drawing objects and slots over hair."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, override
+
+import bpy
+import numpy as np
+import numpy.typing as npt
+from agent import expressions, eyes, image, snapshot, toon
+from agent.retopo import anime_head
+from mathutils.bvhtree import BVHTree
+
+LUMA = np.array([0.2126, 0.7152, 0.0722])
+
+
+def srgb8(linear: npt.ArrayLike) -> npt.NDArray[np.float64]:
+    c = np.clip(np.asarray(linear, dtype=np.float64), 0.0, 1.0)
+    return np.round(np.where(c <= 0.0031308, 12.92 * c, 1.055 * np.power(c, 1.0 / 2.4) - 0.055) * 255.0)
+
+
+def key_positions(key: bpy.types.ShapeKey) -> npt.NDArray[np.float64]:
+    co = np.empty(len(key.data) * 3, dtype=np.float64)
+    key.data.foreach_get("co", co)
+    return co.reshape(-1, 3)
+
+
+def triangles(mesh: bpy.types.Mesh) -> list[list[int]]:
+    mesh.calc_loop_triangles()
+    tris = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int64)
+    mesh.loop_triangles.foreach_get("vertices", tris)
+    return tris.reshape(-1, 3).tolist()
+
+
+def plane(name: str, centre: tuple[float, float, float], width: float, height: float) -> bpy.types.Object:
+    """A quad facing -Y (the front view's camera)."""
+    x, y, z = centre
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata([(x - width / 2, y, z - height / 2), (x + width / 2, y, z - height / 2),
+                      (x + width / 2, y, z + height / 2), (x - width / 2, y, z + height / 2)], [], [(0, 1, 2, 3)])
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+class AtlasTest(unittest.TestCase):
+    def test_atlas_layout(self) -> None:
+        rng = np.random.default_rng(7)
+        cells = {f"c{k}": rng.random((256, 256, 4), dtype=np.float32) for k in range(8)}
+        sheet, layout = image.atlas(cells, columns=4, cell_size=256, origin="BOTTOM")
+        self.assertEqual(sheet.shape, (512, 1024, 4))
+        self.assertEqual(sheet.dtype, np.float32)
+        self.assertEqual(list(layout), list(cells))
+        for k, (name, cell) in enumerate(cells.items()):
+            column, row = layout[name]
+            self.assertEqual((column, row), (k % 4, k // 4))
+            bottom = (1 - row) * 256  # rows count from the top; this sheet is bottom row first
+            np.testing.assert_array_equal(sheet[bottom:bottom + 256, column * 256:(column + 1) * 256], cell)
+        top, _ = image.atlas(cells, columns=4, cell_size=256, origin="TOP")
+        np.testing.assert_array_equal(top[:256, :256], cells["c0"])
+
+        with tempfile.TemporaryDirectory() as folder:
+            flat = np.zeros((128, 128, 4), dtype=np.float32)
+            flat[...] = (0.2, 0.4, 0.6, 1.0)
+            path = image.write(Path(folder) / "cell.png", flat, origin="BOTTOM")
+            written = Path(folder) / "atlas.png"
+            mixed, mixed_layout = image.atlas({"file": str(path), "small": np.ones((64, 64, 4))}, columns=3,
+                                              cell_size=128, origin="BOTTOM", filepath=str(written))
+            self.assertEqual(mixed.shape, (128, 384, 4))
+            self.assertEqual(mixed_layout, {"file": (0, 0), "small": (1, 0)})
+            np.testing.assert_allclose(mixed[:, :128], flat, atol=1.0 / 255.0)
+            np.testing.assert_allclose(mixed[:, 128:256], 1.0)  # resampled to the cell size
+            np.testing.assert_array_equal(mixed[:, 256:], 0.0)  # no cell: transparent
+            self.assertTrue(written.is_file())
+
+        with self.assertRaisesRegex(ValueError, "cells"):
+            _ = image.atlas({}, origin="BOTTOM")
+        with self.assertRaisesRegex(ValueError, "columns"):
+            _ = image.atlas(cells, columns=0, origin="BOTTOM")
+        with self.assertRaisesRegex(ValueError, "origin"):
+            _ = image.atlas(cells, origin="UP")
+        with self.assertRaisesRegex(ValueError, "missing"):
+            _ = image.atlas({"missing": "/no/such/file.png"}, origin="BOTTOM")
+
+    def test_eye_cells(self) -> None:
+        cells = expressions.eye_cells(64)
+        self.assertEqual(tuple(cells), expressions.EYE_CELLS)
+        normal = cells["NORMAL"]
+        for name, px in cells.items():
+            with self.subTest(cell=name):
+                self.assertEqual((px.shape, px.dtype), ((64, 64, 4), np.float32))
+                if name != "NORMAL":
+                    self.assertGreater(float(np.abs(px - normal).max()), 0.1)
+        np.testing.assert_array_equal(cells["STAR"], eyes.texture(64, pupil_shape="STAR"))
+        np.testing.assert_array_equal(cells["NORMAL"], eyes.texture(64))
+
+        def dark_row(px: npt.NDArray[np.float32], u: float) -> float:
+            """The mean row (bottom first) of the lash line's pixels in the column at ``u``."""
+            column = px[:, int(u * 64), :3] @ LUMA
+            return float(np.nonzero(column < 0.1)[0].mean())
+
+        # CLOSED sags in the middle (a relaxed lid); CLOSED_HAPPY arches (^).
+        self.assertLess(dark_row(cells["CLOSED"], 0.5), dark_row(cells["CLOSED"], 0.2))
+        self.assertGreater(dark_row(cells["CLOSED_HAPPY"], 0.5), dark_row(cells["CLOSED_HAPPY"], 0.2))
+        with self.assertRaisesRegex(ValueError, "pupil_shape"):
+            _ = expressions.eye_cells(32, pupil_shape="CUBE")
+
+
+class TextureSwapTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_texture_swap(self) -> None:
+        cells = expressions.eye_cells(128)
+        sheet, layout = image.atlas(cells, columns=4, cell_size=128, origin="BOTTOM")
+        head = anime_head(subdivisions=1)
+        left, _ = eyes.build(head, texture=sheet)
+        expressions.texture_swap(left, layout, columns=4, rows=2)
+        self.assertEqual(left["expr_eye"], 0)
+        material = left.material_slots[0].material
+        assert material is not None and material.node_tree is not None
+        mapping: Any = material.node_tree.nodes[expressions.MAPPING_NODE]
+        np.testing.assert_allclose(tuple(mapping.inputs["Scale"].default_value)[:2], (0.25, 0.5))
+
+        def view() -> npt.NDArray[np.uint8]:
+            return snapshot.view_pixels([left], "front", "TOON", size=128)
+
+        def located(cell: str) -> None:
+            column, row = layout[cell]
+            np.testing.assert_allclose(tuple(mapping.inputs["Location"].default_value)[:2],
+                                       (column / 4.0, (1 - row) / 2.0), atol=1e-6)
+
+        bpy.context.view_layer.update()
+        located("NORMAL")
+        normal = view()
+        left["expr_eye"] = list(layout).index("STAR")
+        left.update_tag()
+        bpy.context.view_layer.update()
+        located("STAR")
+        self.assertGreater(int(np.any(view() != normal, axis=-1).sum()), 50)
+
+        # The TOON view samples the cell, not the whole atlas: index 0 looks like the NORMAL texture.
+        plain_head = anime_head(subdivisions=1)
+        plain, _ = eyes.build(plain_head, texture=cells["NORMAL"])
+        expressions.show(left, "NORMAL")
+        self.assertEqual(left["expr_eye"], 0)
+        bpy.context.view_layer.update()
+        located("NORMAL")
+        reference = snapshot.view_pixels([plain], "front", "TOON", size=128).astype(np.int64)
+        self.assertLess(float(np.abs(view().astype(np.int64) - reference).mean()), 2.0)
+
+        # Setting the toon look up again keeps the swap.
+        settings = toon.settings_of(left)
+        _ = toon.setup(left, settings)
+        expressions.show(left, "HEART")
+        rebuilt = left.material_slots[0].material
+        assert rebuilt is not None and rebuilt.node_tree is not None
+        mapping = rebuilt.node_tree.nodes[expressions.MAPPING_NODE]
+        bpy.context.view_layer.update()
+        located("HEART")
+
+        found = toon.contract(left)
+        self.assertIn("ExpressionAtlas", found["textures"])
+        self.assertTrue(found["textures"]["ExpressionAtlas"]["srgb"])
+        self.assertEqual(found["expressions"], {"property": "expr_eye", "columns": 4, "rows": 2,
+                                                "layout": {name: list(cell) for name, cell in layout.items()}})
+        self.assertNotIn("expressions", toon.contract(plain))
+
+        with self.assertRaisesRegex(ValueError, "layout"):
+            expressions.texture_swap(left, {}, columns=4, rows=2)
+        with self.assertRaisesRegex(ValueError, "layout"):
+            expressions.texture_swap(left, {"A": (4, 0)}, columns=4, rows=2)
+        with self.assertRaisesRegex(ValueError, "cell"):
+            expressions.show(left, "GRIN")
+
+
+class OverlayTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_overlay_key(self) -> None:
+        head = anime_head(subdivisions=1)
+        mesh = head.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        _ = toon.setup(head)
+        _ = head.shape_key_add(name="Basis", from_mix=False)
+        smile = head.shape_key_add(name="Smile", from_mix=False)
+        count = len(mesh.vertices)
+        smiling = key_positions(smile)
+        smiling[::7, 2] += 0.002
+        smile.data.foreach_set("co", smiling.ravel())
+        keys = mesh.shape_keys
+        assert keys is not None
+        before = {key.name: key_positions(key) for key in keys.key_blocks}
+        co = key_positions(keys.key_blocks["Basis"])
+        surface = BVHTree.FromPolygons(co.tolist(), triangles(mesh), all_triangles=True)
+        before_view = snapshot.view_pixels([head], "front", "TOON", size=256).astype(np.int64)
+
+        name = expressions.overlay(head, "BLUSH")
+        self.assertEqual(name, "ovl_BLUSH")
+        blocks = keys.key_blocks
+        for key_name, positions in before.items():
+            np.testing.assert_array_equal(key_positions(blocks[key_name])[:count], positions)
+        slot = next(i for i, s in enumerate(head.material_slots)
+                    if s.material is not None and s.material.name.startswith("AgentOverlay"))
+        material = head.material_slots[slot].material
+        assert material is not None
+        self.assertTrue(material.get("agent_draw_over"))
+        added = np.arange(count, len(mesh.vertices))
+        self.assertGreater(len(added), 8)
+
+        def overlay_area(values: dict[str, float]) -> float:
+            for block in blocks:
+                block.value = values.get(block.name, 0.0)
+            head.update_tag()
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            evaluated = head.evaluated_get(depsgraph).to_mesh()
+            assert evaluated is not None
+            try:
+                return sum(p.area for p in evaluated.polygons if p.material_index == slot)
+            finally:
+                head.evaluated_get(depsgraph).to_mesh_clear()
+
+        self.assertAlmostEqual(overlay_area({name: 0.0}), 0.0, places=10)
+        self.assertAlmostEqual(overlay_area({"Smile": 1.0}), 0.0, places=10)  # other keys leave it collapsed
+        self.assertGreater(overlay_area({name: 1.0}), 1e-4)
+
+        grown = key_positions(blocks[name])[added]
+        for point in grown:
+            found = surface.find_nearest(point.tolist())
+            assert found[0] is not None and found[3] is not None
+            self.assertAlmostEqual(found[3], 0.0005, delta=0.0002)
+        # On both cheeks: below the eyes, on either side.
+        landmarks = head["agent_landmarks"]
+        eye_bottom = min(co[landmarks["eye_bottom_L"]][2], co[landmarks["eye_bottom_R"]][2])
+        mouth = co[landmarks["mouth_corner_L"]][2]
+        self.assertTrue(np.all((grown[:, 2] < eye_bottom) & (grown[:, 2] > mouth - 0.01)))
+        self.assertTrue(np.any(grown[:, 0] > 0.01) and np.any(grown[:, 0] < -0.01))
+
+        # The TOON view shows the blush at 1 (pink: redder than the skin it covers), nothing at 0.
+        blocks[name].value = 1.0
+        head.update_tag()
+        shown = snapshot.view_pixels([head], "front", "TOON", size=256).astype(np.int64)
+        changed = np.any(shown != before_view, axis=-1)
+        self.assertGreater(int(changed.sum()), 40)
+        redder = (shown[changed, 0] - shown[changed, 1]) - (before_view[changed, 0] - before_view[changed, 1])
+        self.assertGreater(float(redder.mean()), 10.0)
+
+        # Setting the toon look up again keeps the overlay's slot.
+        _ = toon.setup(head)
+        kept = head.material_slots[slot].material
+        self.assertIs(kept, material)
+
+        with self.assertRaisesRegex(ValueError, "kind"):
+            _ = expressions.overlay(head, "GRIN")
+        with self.assertRaisesRegex(ValueError, "ovl_BLUSH"):
+            _ = expressions.overlay(head, "BLUSH")
+        for kind in ("SHADOW_LINES", "SWEAT", "ANGER_MARK", "TEARS"):
+            with self.subTest(kind=kind):
+                self.assertEqual(expressions.overlay(head, kind, scale=1.2), f"ovl_{kind}")
+
+    def test_overlay_needs_landmarks(self) -> None:
+        _ = bpy.ops.mesh.primitive_uv_sphere_add()
+        sphere = bpy.context.active_object
+        assert sphere is not None
+        mesh = sphere.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        count, materials = len(mesh.vertices), set(bpy.data.materials)
+        with self.assertRaisesRegex(ValueError, "agent_landmarks"):
+            _ = expressions.overlay(sphere, "BLUSH")
+        self.assertEqual((len(mesh.vertices), set(bpy.data.materials), mesh.shape_keys), (count, materials, None))
+
+
+class DrawOverHairTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_draw_over_hair(self) -> None:
+        brow = plane("Brow", (0.0, 0.0, 0.0), 0.04, 0.01)
+        fringe = plane("Fringe", (-0.01, -0.01, 0.0), 0.02, 0.04)  # in front of the brow's left half
+        fringe_mesh = fringe.data
+        assert isinstance(fringe_mesh, bpy.types.Mesh)
+        _ = fringe_mesh.attributes.new("hair_strand", 'INT', 'FACE')
+        brow_color, hair_color = (0.02, 0.02, 0.02), (0.9, 0.5, 0.1)
+        flat: dict[str, Any] = {"shadow_tint": (1.0, 1.0, 1.0, 1.0), "outline_width": 0.0}
+        _ = toon.setup(fringe, base_color=(*hair_color, 1.0), **flat)
+        _ = toon.setup(brow, base_color=(*brow_color, 1.0), draw_over=True, **flat)
+
+        buffer = snapshot.gbuffer([brow, fringe], "front", size=128)
+        hidden = buffer.without([fringe.name])
+        self.assertEqual(hidden.names, [brow.name])
+        covered = (buffer.object == buffer.names.index(fringe.name)) & (hidden.object == 0)
+        brow_only = buffer.object == buffer.names.index(brow.name)
+        self.assertGreater(int(covered.sum()), 30)
+
+        def shaded() -> npt.NDArray[np.float64]:
+            return toon.shade(snapshot.gbuffer([brow, fringe], "front", size=128))[..., :3].astype(np.float64)
+
+        blend = srgb8(0.5 * np.array(hair_color) + 0.5 * np.array(brow_color))
+        over = shaded()
+        np.testing.assert_allclose(over[covered], np.tile(blend, (int(covered.sum()), 1)), atol=1.0)
+        np.testing.assert_allclose(over[brow_only], np.tile(srgb8(brow_color), (int(brow_only.sum()), 1)), atol=1.0)
+
+        _ = toon.setup(brow, toon.settings_of(brow), draw_over=False)
+        under = shaded()
+        np.testing.assert_allclose(under[covered], np.tile(srgb8(hair_color), (int(covered.sum()), 1)), atol=1.0)
+
+        # A material slot can draw over hair too.
+        toon_material = brow.material_slots[0].material
+        assert toon_material is not None
+        toon_material["agent_draw_over"] = True
+        np.testing.assert_allclose(shaded()[covered], np.tile(blend, (int(covered.sum()), 1)), atol=1.0)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

@@ -28,6 +28,18 @@ The shading, in world space (N the shading normal, L toward the light, V toward 
 - **Colour:** base × tint × mix(``shadow_tint``, 1, lit), plus white × ILM red where
   N·H > 1 - ``specular_size`` (H halfway between L and V), plus ``rim`` × lit colour ×
   smoothstep(0.55, 0.75, 1 - N·V).
+
+Records other modules leave for the toon look to honour:
+
+- ``EXPRESSIONS_KEY`` on an object (``agent.expressions.texture_swap``): its base colour image
+  is an atlas of cells, and the toon material samples the cell its index property picks
+  (through the ``MAPPING_NODE`` node, moved by drivers).
+- ``OVERLAY_KEY`` on a material (``agent.expressions.overlay``): an overlay slot, which
+  ``setup`` leaves alone and ``shade`` draws flat, in its image's colour where its alpha is at
+  least 0.5 (the overlay's UV map) and as the object elsewhere.
+- ``DRAW_OVER_KEY`` on a material, or ``draw_over`` in the settings: ``shade`` draws the slot (the
+  object) at 50 % over hair, any object with the ``HAIR_ATTRIBUTE`` face attribute, where the
+  hair hides it.
 """
 
 from __future__ import annotations
@@ -50,13 +62,26 @@ from ._numbers import number, shown, whole
 from ._result import returns
 from .export import EXPORT_SETTINGS, TARGETS, to_engine
 from .schema import build_node_tree, suggest
-from .snapshot import BACKGROUND, SKIP_ATTRIBUTE, GBuffer, bounds, sheet, view_matrices
+from .snapshot import (
+    BACKGROUND,
+    SKIP_ATTRIBUTE,
+    GBuffer,
+    MeshTables,
+    bounds,
+    sheet,
+    view_matrices,
+)
 
 __all__ = (
     "CONTRACT_SCHEMA",
+    "DRAW_OVER_KEY",
+    "EXPRESSIONS_KEY",
     "FACE_ATTRIBUTE",
     "FACE_MASK_UV",
+    "HAIR_ATTRIBUTE",
+    "MAPPING_NODE",
     "MOST_RAMP_TINTS",
+    "OVERLAY_KEY",
     "ToonSettings",
     "contract",
     "light",
@@ -89,6 +114,17 @@ FACE_ATTRIBUTE = "agent_toon_face"
 _GROUP_VERSION = 1
 _DEFAULT_LIGHT: Vec3 = (0.4, -0.6, 0.7)
 _IMAGE_FIELDS = ("base_color", "ilm", "sdf", "highlight", "hair_shadow")
+#: Face attribute marking hair (``agent.hair`` writes it): ``shade`` draws ``draw_over`` over it.
+HAIR_ATTRIBUTE = "hair_strand"
+#: Material custom property: its slot draws over hair in ``shade``, as ``draw_over`` does an object.
+DRAW_OVER_KEY = "agent_draw_over"
+#: Material custom property (JSON ``{"image", "uv_map"}``): an overlay slot (``agent.expressions``).
+OVERLAY_KEY = "agent_overlay"
+#: Object custom property (JSON ``{"property", "columns", "rows", "layout", "image"}``): the base
+#: colour image is an atlas whose cell ``obj[property]`` picks (``agent.expressions.texture_swap``).
+EXPRESSIONS_KEY = "agent_expressions"
+#: The Mapping node a material samples an expression atlas through.
+MAPPING_NODE = "AgentExpression"
 
 
 def _rgba(value: object, field: str) -> RGBA:
@@ -249,6 +285,80 @@ def _materials(obj: bpy.types.Object) -> list[bpy.types.Material | None]:
     return [slot.material for slot in obj.material_slots]
 
 
+def _object_named(name: str) -> bpy.types.Object | None:
+    """Object ``name``, or None (the bpy stub types ``objects.get`` as returning only None)."""
+    index = bpy.data.objects.find(name)
+    return bpy.data.objects[index] if index >= 0 else None
+
+
+def _is_overlay(material: bpy.types.Material | None) -> bool:
+    return material is not None and OVERLAY_KEY in material
+
+
+def _json_record(owner: bpy.types.ID | None, key: str) -> dict[str, Any] | None:
+    """The JSON object stored as ``owner[key]``, or None."""
+    stored = owner.get(key) if owner is not None else None
+    if not isinstance(stored, str):
+        return None
+    try:
+        record = json.loads(stored)
+    except ValueError:
+        return None
+    return cast(dict[str, Any], record) if isinstance(record, dict) else None
+
+
+def _cell_offsets(record: Mapping[str, Any]) -> list[tuple[float, float]]:
+    """Each cell's UV offset in an expression atlas, in layout order (row 0 is the top row)."""
+    columns, rows = int(record["columns"]), int(record["rows"])
+    return [(float(cell[0]) / columns, float(rows - 1 - int(cell[1])) / rows)
+            for cell in cast(dict[str, Sequence[int]], record["layout"]).values()]
+
+
+def _cell_index(obj: bpy.types.Object, record: Mapping[str, Any]) -> int:
+    """The cell ``obj``'s index property picks, rounded and clamped as the drivers do."""
+    value = obj.get(str(record["property"]), 0)
+    count = len(cast(dict[str, Any], record["layout"]))
+    picked = math.floor(float(value) + 0.5) if isinstance(value, (int, float)) else 0
+    return min(max(picked, 0), count - 1)
+
+
+def _cell_expression(values: Sequence[float], variable: str) -> str:
+    """A driver expression picking ``values[round(variable)]`` (clamped), simple enough for Blender
+    to evaluate without Python (``Driver.is_simple_expression``)."""
+    expression = repr(float(values[-1]))
+    for k in range(len(values) - 2, -1, -1):
+        expression = f"({float(values[k])!r} if {variable} < {k + 0.5} else {expression})"
+    return expression
+
+
+def _clear_expression_drivers(tree: bpy.types.NodeTree) -> None:
+    animation = tree.animation_data
+    if animation is None:
+        return
+    for curve in [c for c in animation.drivers if f'nodes["{MAPPING_NODE}"]' in c.data_path]:
+        animation.drivers.remove(curve)
+
+
+def _drive_expression(tree: bpy.types.NodeTree, obj: bpy.types.Object, record: Mapping[str, Any]) -> None:
+    """Drivers moving ``tree``'s ``MAPPING_NODE`` to the cell ``obj[record["property"]]`` picks."""
+    _clear_expression_drivers(tree)
+    location = tree.nodes[MAPPING_NODE].inputs["Location"]
+    offsets = _cell_offsets(record)
+    for axis in (0, 1):
+        curve = cast(bpy.types.FCurve, location.driver_add("default_value", axis))
+        driver = curve.driver
+        assert driver is not None
+        driver.type = 'SCRIPTED'
+        variable = driver.variables.new()
+        variable.name = "cell"
+        variable.type = 'SINGLE_PROP'
+        target = variable.targets[0]
+        target.id_type = 'OBJECT'
+        target.id = obj
+        target.data_path = f'["{record["property"]}"]'
+        driver.expression = _cell_expression([offset[axis] for offset in offsets], "cell")
+
+
 def _original_materials(obj: bpy.types.Object) -> list[bpy.types.Material | None]:
     """The materials before ``setup`` (they are recorded by name on the object while set up)."""
     recorded = obj.get(_ORIGINAL_KEY)
@@ -284,7 +394,7 @@ def _resolve(obj: bpy.types.Object, settings: ToonSettings | Mapping[str, Any] |
     if settings is None:
         fields: dict[str, Any] = {}
         originals = _original_materials(obj)
-        base = _base_color_of(next((m for m in originals if m is not None), None))
+        base = _base_color_of(next((m for m in originals if m is not None and not _is_overlay(m)), None))
         if base is not None and "base_color" not in overrides:
             fields["base_color"] = base
         result = ToonSettings.from_dict({**fields, **overrides})
@@ -676,8 +786,15 @@ def _toon_material(obj: bpy.types.Object, settings: ToonSettings, group: bpy.typ
         _ = g.add(key, "ShaderNodeTexImage", {"image": _image(image_name, key)}, {"Vector": vector})
         return key
 
+    record = _json_record(obj, EXPRESSIONS_KEY)
+    swapped = record is not None and record.get("image") == settings.base_color
     if isinstance(settings.base_color, str):
-        inputs["Base Color"] = f"{texture('base_color', settings.base_color)}.Color"
+        vector = "uv.UV"
+        if record is not None and swapped:
+            _ = g.add(MAPPING_NODE, "ShaderNodeMapping", {"vector_type": 'POINT'},
+                      {"Vector": "uv.UV", "Scale": (1.0 / int(record["columns"]), 1.0 / int(record["rows"]), 1.0)})
+            vector = f"{MAPPING_NODE}.Vector"
+        inputs["Base Color"] = f"{texture('base_color', settings.base_color, vector)}.Color"
     else:
         inputs["Base Color"] = settings.base_color
     if settings.ilm is not None:
@@ -694,7 +811,13 @@ def _toon_material(obj: bpy.types.Object, settings: ToonSettings, group: bpy.typ
         inputs["Face"] = "face.Fac"
     _ = g.add("toon", "ShaderNodeGroup", {"node_tree": group}, inputs)
     _ = g.add("output", "ShaderNodeOutputMaterial", inputs={"Surface": "toon.Shader"})
+    tree = material.node_tree
+    if tree is not None:
+        _clear_expression_drivers(tree)
     _ = build_node_tree(material, g.spec())
+    tree = material.node_tree
+    if record is not None and swapped and tree is not None:
+        _drive_expression(tree, obj, record)
     return material
 
 
@@ -727,7 +850,8 @@ def setup(obj: bpy.types.Object, settings: ToonSettings | Mapping[str, Any] | No
           **overrides: Any) -> ToonSettings:
     """
     Give ``obj`` the toon look: material ``AgentToon_<obj>`` (around the shared ``AgentToon``
-    group) in every material slot (one is added to a mesh without any), and the ``AgentOutline``
+    group) in every material slot but overlay slots (``OVERLAY_KEY``; one slot is added to a mesh
+    without any), sampling the cell of an expression atlas (``EXPRESSIONS_KEY``), and the ``AgentOutline``
     modifier, an inverted hull in material ``AgentOutline_<obj>`` (emission, back faces
     culled). Calling it again updates the look; the original materials are kept for ``remove``.
 
@@ -777,7 +901,8 @@ def setup(obj: bpy.types.Object, settings: ToonSettings | Mapping[str, Any] | No
         if not obj.material_slots:
             mesh.materials.append(toon_material)
         for slot in obj.material_slots:
-            slot.material = toon_material
+            if not _is_overlay(slot.material):
+                slot.material = toon_material
         obj[_SETTINGS_KEY] = json.dumps(resolved.to_dict())
     except BaseException:
         if modifier is not None:
@@ -892,8 +1017,9 @@ def _engine_direction(obj: bpy.types.Object, direction: Vec3, target: str) -> li
     return [float(unit[0]), float(unit[1]), float(unit[2]), 0.0]
 
 
-@returns("schema", "textures", "scalars", "vectors", "flags",
-         nested={"textures": ("*",), "scalars": ("*",), "vectors": ("*",), "flags": ("*",)})
+@returns("schema", "textures", "scalars", "vectors", "flags", "expressions?",
+         nested={"textures": ("*",), "scalars": ("*",), "vectors": ("*",), "flags": ("*",),
+                 "expressions": ("property", "columns", "rows", "layout"), "expressions.layout": ("*",)})
 def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     """
     What an engine's toon material needs to shade ``obj`` as ``setup`` does, by parameter name:
@@ -904,9 +1030,10 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     never rename one.
 
     - ``textures``: ``BaseColor`` (when the base colour is an image), ``ILM``, ``SDF`` (with a
-      face group), ``Highlight`` and ``HairShadow`` when set; each ``{"file", "srgb"}``: the
-      image's file (absolute; "" when it has none) and whether it holds sRGB colour (BaseColor
-      only; the rest are data).
+      face group), ``Highlight`` and ``HairShadow`` when set, and ``ExpressionAtlas`` (the base
+      colour image, when it is an expression atlas); each ``{"file", "srgb"}``: the image's file
+      (absolute; "" when it has none) and whether it holds sRGB colour (BaseColor and
+      ExpressionAtlas; the rest are data).
     - ``scalars``: ``ShadowSoftness``, ``SpecularSize``, ``Rim``; ``OutlineWidth`` in engine
       units; ``RampCount`` (ILM alpha k / (RampCount - 1) picks ``RampTint<k>``);
       ``SDFMirrorU`` (the face island's mirror line); ``FaceMaskUV``, the UV channel the export
@@ -917,6 +1044,9 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     - ``flags``: ``FaceSDF`` (an SDF map and a face group), ``DrawOverHair``,
       ``OutlineFromVertexColor`` (the vertex colour holds the outline normal, rgb = 0.5 n + 0.5
       in the corner's tangent frame, and the width scale in alpha; an export always bakes it).
+    - ``expressions``, only for an expression atlas (``agent.expressions.texture_swap``):
+      ``property`` (the object's int custom property picking the cell), ``columns``, ``rows``
+      and ``layout`` (cell name -> [column, row], row 0 the top row, in index order).
 
     :param target: ``UE5``, ``UNITY`` or ``GODOT``: the axes and units (``EXPORT_SETTINGS``).
     :raises TypeError: If ``obj`` is not a mesh object.
@@ -931,11 +1061,14 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
         raise ValueError(f"obj: {obj.name!r} has no toon settings: agent.toon.setup it first")
     face_sdf = settings.sdf is not None and settings.face_group is not None
     textures: dict[str, dict[str, Any]] = {}
+    record = _json_record(obj, EXPRESSIONS_KEY)
+    atlas = record.get("image") if record is not None else None
     for key, value in (("BaseColor", settings.base_color), ("ILM", settings.ilm),
                        ("SDF", settings.sdf if face_sdf else None), ("Highlight", settings.highlight),
-                       ("HairShadow", settings.hair_shadow)):
+                       ("HairShadow", settings.hair_shadow),
+                       ("ExpressionAtlas", atlas if atlas == settings.base_color else None)):
         if isinstance(value, str):
-            textures[key] = {"file": _image_file(value), "srgb": key == "BaseColor"}
+            textures[key] = {"file": _image_file(value), "srgb": key in ("BaseColor", "ExpressionAtlas")}
     tints = list(settings.ramp_tints) or [(1.0, 1.0, 1.0, 1.0)]
     tints += [tints[-1]] * (MOST_RAMP_TINTS - len(tints))
     mesh = cast(bpy.types.Mesh, obj.data)
@@ -956,7 +1089,14 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     vectors["FaceUp"] = _engine_direction(obj, settings.up, target)
     flags = {"FaceSDF": face_sdf, "DrawOverHair": settings.draw_over,
              "OutlineFromVertexColor": settings.outline_attribute is not None}
-    return {"schema": CONTRACT_SCHEMA, "textures": textures, "scalars": scalars, "vectors": vectors, "flags": flags}
+    result: dict[str, Any] = {"schema": CONTRACT_SCHEMA, "textures": textures, "scalars": scalars,
+                              "vectors": vectors, "flags": flags}
+    if record is not None and "ExpressionAtlas" in textures:
+        result["expressions"] = {"property": str(record["property"]), "columns": int(record["columns"]),
+                                 "rows": int(record["rows"]),
+                                 "layout": {str(name): [int(cell[0]), int(cell[1])] for name, cell
+                                            in cast(dict[str, Sequence[int]], record["layout"]).items()}}
+    return result
 
 
 # --- Shading on the CPU ------------------------------------------------------------------------
@@ -1033,7 +1173,7 @@ def _settings_for(name: str) -> ToonSettings:
     stored = settings_of(obj)
     if stored is not None:
         return stored
-    first = next((m for m in _materials(obj) if m is not None), None)
+    first = next((m for m in _materials(obj) if m is not None and not _is_overlay(m)), None)
     base = _base_color_of(first)
     try:
         return ToonSettings() if base is None else ToonSettings(base_color=base)
@@ -1051,11 +1191,17 @@ def _shift(a: npt.NDArray[Any], dr: int, dc: int, fill: Any) -> npt.NDArray[Any]
 
 
 def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _Images, light_dir: npt.NDArray[np.float64],
-                  view_dir: npt.NDArray[np.float64]) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-    """Linear colours and world normals (toward the viewer) of object ``index``'s pixels."""
+                  view_dir: npt.NDArray[np.float64]
+                  ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.bool_]]:
+    """
+    Linear colours and world normals (toward the viewer) of object ``index``'s pixels, and which
+    of them draw over hair (the object's ``draw_over``, or a ``DRAW_OVER_KEY`` slot's, where an
+    overlay is drawn).
+    """
     tables = buffer.meshes[index]
     mask = buffer.mask(index)
     count = int(mask.sum())
+    obj = _object_named(tables.name)
     rotation = tables.matrix_world[:3, :3]
     if len(tables.corner_normals):
         normal_matrix = np.linalg.pinv(rotation).T
@@ -1068,7 +1214,12 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
           else np.zeros((count, 2)))
 
     base_color = settings.base_color
-    sampled = images.sample(base_color, uv) if isinstance(base_color, str) else None
+    record = _json_record(obj, EXPRESSIONS_KEY)
+    base_uv = uv
+    if obj is not None and record is not None and record.get("image") == base_color:
+        offset = _cell_offsets(record)[_cell_index(obj, record)]
+        base_uv = uv / np.array([float(record["columns"]), float(record["rows"])]) + np.array(offset)
+    sampled = images.sample(base_color, base_uv) if isinstance(base_color, str) else None
     base = sampled[:, :3] if sampled is not None else np.tile(
         np.array(base_color[:3] if not isinstance(base_color, str) else ToonSettings().base_color[:3]), (count, 1))
     ilm = images.sample(settings.ilm, uv)
@@ -1104,7 +1255,68 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
     shaded += rim[:, None] * colour
     half = _unit(light_dir + view_dir)
     shaded += (specular_mask * ((normals @ half) > 1.0 - settings.specular_size))[:, None]
-    return np.clip(shaded, 0.0, 1.0), normals
+
+    over = np.full(count, settings.draw_over)
+    slots = obj.material_slots if obj is not None else []
+    if len(slots) and len(tables.material_indices) and count:
+        pixel_slots = tables.material_indices[tables.tri_faces[buffer.tri[mask]]]
+        for k, slot in enumerate(slots):
+            material = slot.material
+            here = np.nonzero(pixel_slots == k)[0]
+            if material is None or not len(here):
+                continue
+            flagged = bool(material.get(DRAW_OVER_KEY, False))
+            overlay = _json_record(material, OVERLAY_KEY)
+            uvs = tables.uv_maps.get(str(overlay.get("uv_map"))) if overlay is not None else None
+            if overlay is None or uvs is None:
+                over[here] |= flagged
+                continue
+            drawn = images.sample(str(overlay.get("image")), buffer.corner_values(index, uvs)[mask][here])
+            if drawn is None:
+                continue
+            opaque = drawn[:, 3] >= 0.5
+            shaded[here[opaque]] = drawn[opaque, :3]  # overlays are drawn flat, unlit
+            over[here[opaque]] |= flagged
+    return np.clip(shaded, 0.0, 1.0), normals, over
+
+
+def _is_hair(tables: MeshTables) -> bool:
+    if HAIR_ATTRIBUTE in tables.attributes:
+        return True
+    obj = _object_named(tables.name)
+    data = obj.data if obj is not None else None
+    return isinstance(data, bpy.types.Mesh) and data.attributes.get(HAIR_ATTRIBUTE) is not None
+
+
+def _may_draw_over(name: str, settings: ToonSettings) -> bool:
+    obj = _object_named(name)
+    return settings.draw_over or (obj is not None and any(
+        slot.material is not None and bool(slot.material.get(DRAW_OVER_KEY, False)) for slot in obj.material_slots))
+
+
+def _draw_over_hair(gbuffer: GBuffer, settings: Sequence[ToonSettings], linear: npt.NDArray[np.float64],
+                    images: _Images, light_dir: npt.NDArray[np.float64], view_dir: npt.NDArray[np.float64]) -> None:
+    """Where hair hides what draws over it, ``linear`` becomes half the hair and half that."""
+    hair = [index for index, tables in enumerate(gbuffer.meshes) if _is_hair(tables)]
+    if not hair or not any(_may_draw_over(tables.name, own) for index, (tables, own)
+                           in enumerate(zip(gbuffer.meshes, settings, strict=True)) if index not in hair):
+        return
+    covered = np.isin(gbuffer.object, hair)
+    if not covered.any():
+        return
+    under = gbuffer.without([gbuffer.names[index] for index in hair])
+    for index, tables in enumerate(under.meshes):
+        own = _settings_for(tables.name)
+        mask = under.mask(index) & covered
+        if not mask.any() or not _may_draw_over(tables.name, own):
+            continue
+        colours, _, over = _shade_object(under, index, own, images, light_dir, view_dir)
+        picked = np.zeros(gbuffer.tri.shape, dtype=np.bool_)
+        picked[under.mask(index)] = over
+        picked &= covered
+        hidden = np.zeros((*gbuffer.tri.shape, 3))
+        hidden[under.mask(index)] = colours
+        linear[picked] = 0.5 * linear[picked] + 0.5 * hidden[picked]
 
 
 def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: bool = True) -> npt.NDArray[np.uint8]:
@@ -1118,6 +1330,12 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: b
     of over 2 %) or the normal (over 60°) changes from a neighbour, ``outline_width`` wide (at
     least a pixel) in ``outline_color``. Face shading needs the buffer made with
     ``attributes=(FACE_ATTRIBUTE,)``; without it faces shade by N·L. Missing images are left out.
+
+    An expression atlas is sampled at the cell its object's index property picks; overlay slots
+    are drawn flat in their image's colour where its alpha is at least 0.5; and where hair (an
+    object with the ``HAIR_ATTRIBUTE`` face attribute) hides an object with ``draw_over``, or a
+    slot whose material has ``DRAW_OVER_KEY`` (only where an overlay is drawn, for an overlay),
+    the pixel is half the hair and half that (the view is drawn again without the hair to see it).
 
     :param light: Toward the light, in world space. Default: toward the sun the toon materials
         follow (``light``), else ``(0.4, -0.6, 0.7)``.
@@ -1137,7 +1355,8 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: b
         settings.append(_settings_for(tables.name))
         mask = gbuffer.mask(index)
         if mask.any():
-            linear[mask], normals[mask] = _shade_object(gbuffer, index, settings[-1], images, light_dir, view_dir)
+            linear[mask], normals[mask], _ = _shade_object(gbuffer, index, settings[-1], images, light_dir, view_dir)
+    _draw_over_hair(gbuffer, settings, linear, images, light_dir, view_dir)
 
     # Outlines: where the object, the distance or the normal changes between neighbours.
     covered = gbuffer.object >= 0

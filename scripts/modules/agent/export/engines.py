@@ -901,7 +901,7 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
     images, added to ``textures``; a copy of its ILM image replaces the texture set's ILM), and
     under ``materials`` each toon mesh's own, by the name of each of its materials: ``instance``
     (the material instance its slots get: ``MI_<stem>`` for the primary's, ``MI_<stem>_<mesh>``)
-    and its parameters, its own images copied once each (base colour, and the face mask's
+    and its parameters (and ``expressions``, for an expression atlas), its own images copied once each (base colour, and the face mask's
     channel, are the asset's; without an ILM image, the texture set's ILM, kept as ``ILMSet``
     when the primary's image replaced it).
     """
@@ -947,7 +947,8 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
     for mesh in [toon.primary, *others]:
         if mesh is toon.primary:
             entry: dict[str, Any] = {"instance": f"MI_{stem}",
-                                     **{k: data[k] for k in ("textures", "scalars", "vectors", "flags")}}
+                                     **{k: data[k] for k in ("textures", "scalars", "vectors", "flags", "expressions")
+                                        if k in data}}
         else:
             own = toon.contracts[mesh]
             suffix = bpy.path.clean_name(mesh.name)
@@ -964,6 +965,8 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
             entry = {"instance": instance, "textures": own_files,
                      "scalars": {**own["scalars"], "FaceMaskUV": mask}, "vectors": own["vectors"],
                      "flags": {**own["flags"], "OutlineFromVertexColor": True}}
+            if "expressions" in own:
+                entry["expressions"] = own["expressions"]
         for slot in mesh.material_slots:
             if slot.material is not None:
                 _ = entries.setdefault(slot.material.name, entry)

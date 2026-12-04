@@ -532,6 +532,25 @@ class GBuffer:
             out[mask] = self.point_values(index, world)[mask]
         return out
 
+    def without(self, names: Sequence[str]) -> GBuffer:
+        """
+        This view drawn again, at the same size and from the same camera, without the objects
+        ``names``: what they hide. The rest are drawn as the scene evaluates them now, keeping
+        the attributes this buffer has.
+
+        :raises TypeError: If ``names`` is not a list of names.
+        :raises ValueError: For a name this buffer did not draw.
+        """
+        given = cast(object, names)
+        if isinstance(given, str) or not isinstance(given, Sequence):
+            raise TypeError(f"names must be a list of object names, not {given!r}")
+        left_out = {_check_name("object", name, self.names, "names") for name in names}
+        objs = [obj for name in self.names if name not in left_out
+                and (obj := bpy.data.objects.get(name)) is not None]
+        attributes = sorted({name for tables in self.meshes for name in tables.attributes})
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        return _draw_gbuffer(objs, depsgraph, self.view_matrix, self.projection, self.tri.shape[0], attributes)
+
     def _index(self, index: object) -> int:
         return whole(index, "index", low=0, high=len(self.names) - 1)
 

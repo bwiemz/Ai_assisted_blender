@@ -217,6 +217,31 @@ class ToonExportTest(unittest.TestCase):
                           for target in node.targets if isinstance(target, ast.Name)}
         self.assertIsNone(ast.literal_eval(plain_assigned["TOON"]))
 
+    def test_expression_atlas_in_the_export(self) -> None:
+        # An eye-like mesh swapping cells of an atlas: its entry carries the atlas and the layout.
+        head, maps = self.head()
+        bpy.ops.mesh.primitive_cube_add(size=0.05, location=(0.1, 0.0, 1.8))
+        eye = bpy.context.active_object
+        assert eye is not None
+        eye.name = "Eye"
+        atlas = saved_image(self.folder / "maps" / "atlas.png", (0.2, 0.4, 0.9, 1.0), data=False)
+        _ = agent.toon.setup(eye, base_color=atlas.name)
+        layout = {"NORMAL": (0, 0), "STAR": (1, 0)}
+        agent.expressions.texture_swap(eye, layout, columns=2, rows=1)
+        out = self.folder / "eyes"
+        manifest = export.export_asset([head, eye], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                       toon=True, lods=False)
+        data = json.loads((out / "Head.toon.json").read_text())
+        entry = data["materials"]["AgentToon_Eye"]
+        self.assertEqual(entry["expressions"], agent.toon.contract(eye)["expressions"])
+        self.assertEqual(entry["expressions"]["layout"], {"NORMAL": [0, 0], "STAR": [1, 0]})
+        copied = entry["textures"]["ExpressionAtlas"]
+        self.assertTrue(copied["srgb"])
+        self.assertEqual((out / copied["file"]).read_bytes(), (self.folder / "maps" / "atlas.png").read_bytes())
+        self.assertNotIn("expressions", data["materials"][f"AgentToon_{head.name}"])
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+
     def test_each_toon_mesh_keeps_its_own_settings(self) -> None:
         # A character of several toon meshes: each mesh's materials get its own settings and images
         # in the contract, and the Unreal script gives every slot a toon instance.

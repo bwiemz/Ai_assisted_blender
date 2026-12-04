@@ -14,13 +14,14 @@ Arrays are H x W x 4 float32 RGBA. Values are not colour-converted: ``read`` giv
 or ``Image.pixels`` holds, ``write`` and ``to_blender`` store what they are given.
 
 ``text`` and ``grid`` make labelled contact sheets without a window (``blf`` drawing into an
-image buffer).
+image buffer); ``atlas`` packs same-size cells into one texture and says where each went.
 """
 
 from __future__ import annotations
 
 __all__ = (
     "ORIGINS",
+    "atlas",
     "grid",
     "read",
     "text",
@@ -31,7 +32,7 @@ __all__ = (
 import math
 import numbers
 import shutil
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -390,3 +391,87 @@ def grid(cells: Sequence[npt.ArrayLike] | npt.NDArray[Any], *, columns: int, ori
             sheet[y:y + strip, x:x + cell_w] = label
         sheet[y + strip:y + strip + cell.shape[0], x:x + cell.shape[1]] = cell
     return np.ascontiguousarray(_top_first(sheet, origin))
+
+
+#: The widest and tallest sheet ``atlas`` makes, in pixels.
+_MOST_ATLAS = 16384
+
+
+def _resampled(cell: npt.NDArray[np.float32], size: int) -> npt.NDArray[np.float32]:
+    """``cell`` (H x W x 4) resampled to ``size`` x ``size``: bilinear, pixel centres lined up."""
+    height, width = cell.shape[:2]
+    if (height, width) == (size, size):
+        return cell
+    rows = np.clip((np.arange(size) + 0.5) * height / size - 0.5, 0.0, height - 1.0)
+    cols = np.clip((np.arange(size) + 0.5) * width / size - 0.5, 0.0, width - 1.0)
+    r0, c0 = np.floor(rows).astype(np.int64), np.floor(cols).astype(np.int64)
+    r1, c1 = np.minimum(r0 + 1, height - 1), np.minimum(c0 + 1, width - 1)
+    fr, fc = (rows - r0)[:, None, None], (cols - c0)[None, :, None]
+    top = cell[r0][:, c0] * (1.0 - fc) + cell[r0][:, c1] * fc
+    bottom = cell[r1][:, c0] * (1.0 - fc) + cell[r1][:, c1] * fc
+    return (top * (1.0 - fr) + bottom * fr).astype(np.float32)
+
+
+def atlas(cells: Mapping[str, npt.ArrayLike | str], *, columns: int = 4, cell_size: int = 256, origin: str,
+          filepath: str | Path | None = None) -> tuple[npt.NDArray[np.float32], dict[str, tuple[int, int]]]:
+    """
+    Cells packed into one sheet (a texture atlas), in the order of ``cells``: left to right,
+    top row first.
+
+    :param cells: Name -> pixels (H x W or H x W x 1..4, row 0 as ``origin`` says) or an image:
+        a file, or the name of an image in ``bpy.data.images``. A cell of another size is
+        resampled (bilinear) to ``cell_size``.
+    :param columns: Cells per row; the sheet has as many rows as the cells need.
+    :param cell_size: Each cell's width and height in pixels; the sheet is at most 16384 wide
+        and tall.
+    :param origin: Which row of the arrays (given and returned) is the top of the picture:
+        ``"TOP"`` or ``"BOTTOM"`` (as ``Image.pixels`` and ``agent.eyes.texture``). Required.
+    :param filepath: Also write the sheet here (an 8-bit PNG, values as they are).
+    :return: (the sheet, rows·``cell_size`` tall and ``columns``·``cell_size`` wide, H x W x 4
+        float32 with ``origin``, transparent black where no cell is; the layout, name ->
+        (column, row), row 0 the top row). In UV space a cell spans u from column / columns
+        and v from (rows - 1 - row) / rows, each 1 / columns by 1 / rows.
+    :raises TypeError: ``cells`` that is not a mapping, or a cell or argument of the wrong type, naming it.
+    :raises ValueError: No cells, a bad origin, columns or cell size, a sheet over 16384 pixels,
+        or a cell that is no file, image or picture, naming it.
+    """
+    _check_origin(origin)
+    given = cast(object, cells)
+    if not isinstance(given, Mapping):
+        raise TypeError(f"cells must map names to pixels or images, not {type(given).__name__}")
+    if not cells:
+        raise ValueError("cells must name at least one cell")
+    columns, cell_size = _check_int("columns", columns), _check_int("cell_size", cell_size)
+    if columns < 1:
+        raise ValueError(f"columns must be at least 1, not {columns}")
+    if cell_size < 1:
+        raise ValueError(f"cell_size must be at least 1, not {cell_size}")
+    rows = math.ceil(len(cells) / columns)
+    if max(columns, rows) * cell_size > _MOST_ATLAS:
+        raise ValueError(f"cell_size: {rows} rows of {columns} cells of {cell_size} px is over {_MOST_ATLAS} px")
+    target = None if filepath is None else _check_path("filepath", filepath)
+    tops: list[npt.NDArray[np.float32]] = []
+    for name, cell in cells.items():
+        if not isinstance(cast(object, name), str):
+            raise TypeError(f"cells: names must be strings, not {shown(name)}")
+        if isinstance(cell, str):
+            found = bpy.data.images.get(cell)
+            if found is None and not Path(cell).expanduser().is_file():
+                raise ValueError(f"cells[{name!r}]: {cell!r} is no file and no image")
+            pixels = read(found if found is not None else cell, origin="TOP")
+        else:
+            try:
+                pixels = _top_first(_rgba(cell), origin)
+            except ValueError as ex:
+                raise ValueError(f"cells[{name!r}]: {ex}") from None
+        tops.append(_resampled(pixels, cell_size))
+    sheet = np.zeros((rows * cell_size, columns * cell_size, 4), dtype=np.float32)
+    layout: dict[str, tuple[int, int]] = {}
+    for index, (name, cell) in enumerate(zip(cells, tops, strict=True)):
+        row, column = divmod(index, columns)
+        sheet[row * cell_size:(row + 1) * cell_size, column * cell_size:(column + 1) * cell_size] = cell
+        layout[name] = (column, row)
+    out = np.ascontiguousarray(_top_first(sheet, origin))
+    if target is not None:
+        _ = write(target, out, origin=origin)
+    return out, layout
