@@ -393,9 +393,45 @@ static float signed_uv_area(const Span<float2> uvs)
 struct UVOverlapData {
   Span<int3> tris;
   Span<int> tri_faces;
-  Span<float2> shrunk; /* Three per triangle. */
+  /* Three per triangle, in double precision: the shrink moves a corner of a small triangle by
+   * less than a float step near 1 (2e-8 for one 3e-4 across), which would leave its neighbors
+   * touching. */
+  Span<double2> shrunk;
   Span<bool> skip_tri;
 };
+
+/** Twice the signed area of `p`, `q`, `r`: positive when they turn counter-clockwise. */
+static double orient(const double2 &p, const double2 &q, const double2 &r)
+{
+  return (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+}
+
+/**
+ * Whether the triangles `a` and `b` share a point (touching counts). By the separating axis
+ * theorem they do not when one's edge has all of the other's corners strictly outside it. A
+ * triangle with no area covers nothing.
+ */
+static bool triangles_meet(const double2 *a, const double2 *b)
+{
+  const double area_a = orient(a[0], a[1], a[2]);
+  const double area_b = orient(b[0], b[1], b[2]);
+  if (area_a == 0.0 || area_b == 0.0) {
+    return false;
+  }
+  auto separates = [](const double2 *tri, const double area, const double2 *other) {
+    for (int i = 0; i < 3; i++) {
+      const double2 &p = tri[i];
+      const double2 &q = tri[(i + 1) % 3];
+      if (orient(p, q, other[0]) * area < 0.0 && orient(p, q, other[1]) * area < 0.0 &&
+          orient(p, q, other[2]) * area < 0.0)
+      {
+        return true;
+      }
+    }
+    return false;
+  };
+  return !separates(a, area_a, b) && !separates(b, area_b, a);
+}
 
 static bool uv_overlap_cb(void *userdata, const int index_a, const int index_b, int /*thread*/)
 {
@@ -405,9 +441,7 @@ static bool uv_overlap_cb(void *userdata, const int index_a, const int index_b, 
   {
     return false;
   }
-  const float2 *a = &data.shrunk[index_a * 3];
-  const float2 *b = &data.shrunk[index_b * 3];
-  return isect_tri_tri_v2(a[0], a[1], a[2], b[0], b[1], b[2]);
+  return triangles_meet(&data.shrunk[index_a * 3], &data.shrunk[index_b * 3]);
 }
 
 /**
@@ -495,17 +529,19 @@ static UVReport uv_report(const Mesh &mesh, const Span<float2> uvs, const int te
   const Span<int3> tris = mesh.corner_tris();
   const Span<int> tri_faces = mesh.corner_tri_faces();
   if (!tris.is_empty()) {
-    Array<float2> shrunk(tris.size() * 3);
+    Array<double2> shrunk(tris.size() * 3);
     Array<bool> skip_tri(tris.size());
     BVHTree *tree = BLI_bvhtree_new(int(tris.size()), 0.0f, 2, 6);
     for (const int tri : tris.index_range()) {
-      const float2 c = (uvs[tris[tri][0]] + uvs[tris[tri][1]] + uvs[tris[tri][2]]) / 3.0f;
+      const double2 c = (double2(uvs[tris[tri][0]]) + double2(uvs[tris[tri][1]]) +
+                         double2(uvs[tris[tri][2]])) /
+                        3.0;
       float co[3][3];
       for (int i = 0; i < 3; i++) {
-        const float2 p = c + (uvs[tris[tri][i]] - c) * (1.0f - 1e-4f);
+        const double2 p = c + (double2(uvs[tris[tri][i]]) - c) * (1.0 - 1e-4);
         shrunk[tri * 3 + i] = p;
-        co[i][0] = p.x;
-        co[i][1] = p.y;
+        co[i][0] = float(p.x);
+        co[i][1] = float(p.y);
         co[i][2] = 0.0f;
       }
       skip_tri[tri] = std::abs(uv_area[tri_faces[tri]]) < 1e-12f;

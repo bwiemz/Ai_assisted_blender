@@ -8,6 +8,7 @@
 
 """Mesh health report: topology classes, intersections, UV checks, edge cases, speed."""
 
+import math
 import time
 import unittest
 from collections.abc import Callable
@@ -133,6 +134,38 @@ class MeshHealthUVTest(unittest.TestCase):
                 uvs[loop].uv = square[i]
         r = _agent.mesh_health(self.mesh, uv_map="UVMap")
         self.assertEqual(r["uv"]["overlapping_faces"], 6)
+
+    def test_small_uv_triangles_near_one_only_touch(self) -> None:
+        # A fan 3e-4 across at (0.98, 0.94): shrinking by 1e-4 moves a corner about 2e-8, under
+        # half a float32 step there (3e-8), so a float test sees neighbours touch (Karst cliff).
+        def fan(name: str, centre: tuple[float, float], radius: float, sides: int) -> bpy.types.Mesh:
+            ring = [(centre[0] + radius * math.cos(2 * math.pi * i / sides),
+                     centre[1] + radius * math.sin(2 * math.pi * i / sides)) for i in range(sides)]
+            points = [centre, *ring]
+            mesh = bpy.data.meshes.new(name)
+            mesh.from_pydata([(u, v, 0.0) for u, v in points], [],
+                             [(0, 1 + i, 1 + (i + 1) % sides) for i in range(sides)])
+            layer = mesh.uv_layers.new(name="UVMap")
+            assert layer is not None
+            for loop in mesh.loops:
+                layer.uv[loop.index].vector = points[loop.vertex_index]
+            return mesh
+
+        touching = fan("Fan", (0.98, 0.94), 3e-4, 8)
+        self.assertEqual(_agent.mesh_health(touching, uv_map="UVMap")["uv"]["overlapping_faces"], 0)
+        # Two such triangles that do overlap, by a third of their width, are still found.
+        overlapping = bpy.data.meshes.new("Overlap")
+        a, b = (0.98, 0.94), (0.98 + 1e-4, 0.94)
+        size = 3e-4
+        overlapping.from_pydata([(a[0], a[1], 0.0), (a[0] + size, a[1], 0.0), (a[0], a[1] + size, 0.0),
+                                 (b[0], b[1], 1.0), (b[0] + size, b[1], 1.0), (b[0], b[1] + size, 1.0)],
+                                [], [(0, 1, 2), (3, 4, 5)])
+        layer = overlapping.uv_layers.new(name="UVMap")
+        assert layer is not None
+        for loop in overlapping.loops:
+            co = overlapping.vertices[loop.vertex_index].co
+            layer.uv[loop.index].vector = (co.x, co.y)
+        self.assertEqual(_agent.mesh_health(overlapping, uv_map="UVMap")["uv"]["overlapping_faces"], 2)
 
     def test_missing_uv_map(self) -> None:
         with self.assertRaises(ValueError) as ctx:
