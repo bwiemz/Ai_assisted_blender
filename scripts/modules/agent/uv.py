@@ -30,12 +30,15 @@ import numpy.typing as npt
 
 from ._result import returns
 from ._seams import (
+    FULL_ITERATIONS,
+    QUICK_ITERATIONS,
     Graph,
     Unwrapper,
     charts,
     cut_to_discs,
     edge_visibility,
     folded,
+    lengthen,
     mend,
     split_candidates,
     worst_stretch,
@@ -961,6 +964,18 @@ def _write_uvs(mesh: bpy.types.Mesh, uv_map: str, uvs: Floats) -> None:
 
 #: With ``hide``, an edge seen from every direction costs this much more (plus 1) per metre.
 _HIDE = 4.0
+#: Islands of more faces than this are first cut on quick unwraps (where nearly all the time goes).
+_QUICK_FACES = 500
+
+
+def _trial_score(mesh_graph: Graph, uvs: Floats, labels: Ints, seams: npt.NDArray[np.bool_], faces: Ints
+                 ) -> tuple[float, float]:
+    """
+    A cut island's (``faces``) score, lower better: its area overlapping itself (overlapping UVs
+    are unusable), then its pieces' worst p95.
+    """
+    bent = folded(mesh_graph, uvs, labels, seams, np.unique(labels[faces]).tolist())
+    return float(mesh_graph.areas[faces][bent[labels[faces]]].sum()), worst_stretch(mesh_graph, uvs, labels, faces)
 
 
 def _island_p95(mesh_graph: Graph, area: Floats, valid: npt.NDArray[np.bool_], islands: Ints) -> Floats:
@@ -994,10 +1009,14 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
        itself, cut it (those overlapping first, then the most stretched; the next when it
        cannot be). Cuts along it (down the middle between its two furthest boundary points:
        strips flatten best) and across it, leaving a quarter, half or three quarters of its
-       area on one side, and for one overlapping itself its seams that end inside it (a crease
-       fading out) taken back, are each unwrapped on that island alone; the one leaving the
-       least of it overlapping, then the least stretch, is kept if better than the island as
-       it is.
+       area on one side, a slit from its boundary to the point furthest from it (a long part
+       opened only at one end: an arm cut at the shoulder), and for one overlapping itself its
+       seams that end inside it (a crease fading out) taken back, are each unwrapped on that
+       island alone; the one leaving the least of it overlapping, then the least stretch, is
+       kept if better than the island as it is. Islands of over 500 faces are first cut on
+       quick unwraps (50 Minimum Stretch iterations, a quarter of the time) until no cut betters
+       one, then every island on full ones (200) from there: some fold at one and lie flat at
+       the other.
 
     Routes cost their edges' world length, times 1 + 4 x visibility with ``hide``: where a cut
     has a choice of route (a slit opening a closed chart, a loop, a split's path near its
@@ -1048,66 +1067,81 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
 
     warning: str | None = None
     cut = 0
+    spent = False
     with Unwrapper(obj, name, unwrap_method) as unwrapper:
-        # Charts are the faces joined across uncut edges; each split unwraps only its island again.
-        labels = charts(mesh_graph, seams)
-        uvs, _islands = unwrapper.unwrap(seams)
-        while True:
-            area, _angle, valid = _face_distortion(mesh_graph, uvs, labels)
-            p95 = _island_p95(mesh_graph, area, valid, labels)
-            overlapping = folded(mesh_graph, uvs, labels, seams)
-            # Islands overlapping themselves first, then the most stretched.
-            over = sorted((int(i) for i in np.flatnonzero(overlapping | (p95 > target))),
-                          key=lambda i: (not overlapping[i], -p95[i], i))
-            if not over:
-                break
-            if len(p95) >= most:
-                warning = f"stopped at max_islands ({most}) with {len(over)} islands over max_stretch"
-                break
-            if cut >= rounds:
-                warning = f"stopped after {rounds} iterations with {len(over)} islands over max_stretch"
-                break
-            best: tuple[tuple[float, float], npt.NDArray[np.bool_], Ints, Floats, Ints] | None = None
-            for island in over:
-                faces = np.flatnonzero(labels == island)
-                member[:] = False
-                member[faces] = True
-                key = (faces.tobytes(), seams[(with_faces & member[mesh_graph.edge_faces]).any(axis=1)].tobytes())
-                if key in hopeless:
-                    continue
-                trials: list[tuple[npt.NDArray[np.bool_], int]] = []
-                # Seams ending inside an island overlapping itself (a crease fading out) slit it, and
-                # their sides can spread over each other: try it without them.
-                if overlapping[island] and (mended := mend(mesh_graph, seams, faces, existing, weights)) is not None:
-                    trials.append((mended, 1))
-                for path in split_candidates(mesh_graph, seams, faces, weights):
-                    trial = seams.copy()
-                    trial[path] = True
-                    trials.append((cut_to_discs(mesh_graph, trial, weights), 2))
-                for trial, parts in trials:
-                    trial_labels = charts(mesh_graph, trial)
-                    if len(np.unique(trial_labels[faces])) != parts:
-                        continue
-                    trial_uvs, _trial_islands = unwrapper.unwrap(trial, faces)
-                    bent = folded(mesh_graph, trial_uvs, trial_labels, trial, np.unique(trial_labels[faces]).tolist())
-                    # Less of it overlapping itself comes first (overlapping UVs are unusable),
-                    # then less stretch.
-                    score = (float(mesh_graph.areas[faces][bent[trial_labels[faces]]].sum()),
-                             worst_stretch(mesh_graph, trial_uvs, trial_labels, faces))
-                    now = (float(mesh_graph.areas[faces].sum()) if overlapping[island] else 0.0, float(p95[island]))
-                    if score < now and (best is None or score < best[0]):
-                        best = (score, trial, trial_labels, trial_uvs, faces)
-                if best is not None:
+        # Coarse, then fine: large islands are cut on quick unwraps until none betters one, then
+        # every island on full ones from there (some fold at one and lie flat at the other).
+        for steps in (QUICK_ITERATIONS, FULL_ITERATIONS):
+            hopeless.clear()
+            # Charts are the faces joined across uncut edges; each split unwraps only its island again.
+            labels = charts(mesh_graph, seams)
+            uvs, _islands = unwrapper.unwrap(seams, iterations=steps)
+            warning = None
+            while True:
+                area, _angle, valid = _face_distortion(mesh_graph, uvs, labels)
+                p95 = _island_p95(mesh_graph, area, valid, labels)
+                overlapping = folded(mesh_graph, uvs, labels, seams)
+                # Islands overlapping themselves first, then the most stretched.
+                over = sorted((int(i) for i in np.flatnonzero(overlapping | (p95 > target))),
+                              key=lambda i: (not overlapping[i], -p95[i], i))
+                if steps == QUICK_ITERATIONS:
+                    sizes = np.bincount(labels)
+                    over = [i for i in over if sizes[i] > _QUICK_FACES]
+                if not over:
                     break
-                hopeless.add(key)
-            if best is None:
-                warning = (f"{len(over)} islands are over max_stretch or overlap themselves, but no split of one "
-                           "lowers its stretch")
+                if len(p95) >= most:
+                    warning = f"stopped at max_islands ({most}) with {len(over)} islands over max_stretch"
+                    spent = True
+                    break
+                if cut >= rounds:
+                    warning = f"stopped after {rounds} iterations with {len(over)} islands over max_stretch"
+                    spent = True
+                    break
+                best: tuple[tuple[float, float], npt.NDArray[np.bool_], Ints, Floats, Ints] | None = None
+                for island in over:
+                    faces = np.flatnonzero(labels == island)
+                    member[:] = False
+                    member[faces] = True
+                    key = (faces.tobytes(),
+                           seams[(with_faces & member[mesh_graph.edge_faces]).any(axis=1)].tobytes())
+                    if key in hopeless:
+                        continue
+                    trials: list[tuple[npt.NDArray[np.bool_], int]] = []
+                    # Seams ending inside an island overlapping itself (a crease fading out) slit it,
+                    # and their sides can spread over each other: try it without them.
+                    if overlapping[island] and \
+                            (mended := mend(mesh_graph, seams, faces, existing, weights)) is not None:
+                        trials.append((mended, 1))
+                    if (slit := lengthen(mesh_graph, seams, faces, weights)) is not None:
+                        lengthened = seams.copy()
+                        lengthened[slit] = True
+                        trials.append((lengthened, 1))
+                    for path in split_candidates(mesh_graph, seams, faces, weights):
+                        trial = seams.copy()
+                        trial[path] = True
+                        trials.append((cut_to_discs(mesh_graph, trial, weights), 2))
+                    now = (float(mesh_graph.areas[faces].sum()) if overlapping[island] else 0.0, float(p95[island]))
+                    for trial, parts in trials:
+                        trial_labels = charts(mesh_graph, trial)
+                        if len(np.unique(trial_labels[faces])) != parts:
+                            continue
+                        trial_uvs, _trial_islands = unwrapper.unwrap(trial, faces, steps)
+                        score = _trial_score(mesh_graph, trial_uvs, trial_labels, trial, faces)
+                        if score < now and (best is None or score < best[0]):
+                            best = (score, trial, trial_labels, trial_uvs, faces)
+                    if best is not None:
+                        break
+                    hopeless.add(key)
+                if best is None:
+                    warning = (f"{len(over)} islands are over max_stretch or overlap themselves, but no split of "
+                               "one lowers its stretch")
+                    break
+                _score, seams, labels, trial_uvs, faces = best
+                inside = np.isin(mesh_graph.face_of, faces)
+                uvs[inside] = trial_uvs[inside]
+                cut += 1
+            if spent:
                 break
-            _score, seams, labels, trial_uvs, faces = best
-            inside = np.isin(mesh_graph.face_of, faces)
-            uvs[inside] = trial_uvs[inside]
-            cut += 1
         uvs, islands = unwrapper.unwrap(seams)
     area, angle, valid = _face_distortion(mesh_graph, uvs, islands)
     count = int(islands.max()) + 1 if len(islands) else 0

@@ -66,6 +66,39 @@ def plain_unwrap(obj: bpy.types.Object) -> np.ndarray:
     return uvs
 
 
+def scaled_and_applied() -> tuple[bpy.types.Object, bpy.types.Object]:
+    """Suzanne scaled 3 x 1 x 1 on her object, and a copy with that scale applied to the mesh."""
+    _ = bpy.ops.mesh.primitive_monkey_add()
+    scaled = active()
+    scaled.scale = (3.0, 1.0, 1.0)
+    applied = scaled.copy()
+    mesh = mesh_of(scaled).copy()
+    assert applied is not None and mesh is not None
+    applied.data = mesh
+    bpy.context.scene.collection.objects.link(applied)
+    mesh.transform(Matrix.Diagonal((3.0, 1.0, 1.0, 1.0)))
+    applied.scale = (1.0, 1.0, 1.0)
+    applied.location.x = 10.0
+    bpy.context.view_layer.update()
+    return scaled, applied
+
+
+def slit_ellipsoid(slit_edges: int) -> bpy.types.Object:
+    """A long closed ellipsoid (z from -8 to 8) cut only by a short seam down from its top pole."""
+    _ = bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=32)
+    obj = active()
+    mesh = mesh_of(obj)
+    mesh.transform(Matrix.Diagonal((1.0, 1.0, 8.0, 1.0)))
+    co, ends = positions(mesh), edge_verts(mesh)
+    a, b = co[ends[:, 0]], co[ends[:, 1]]
+    meridian = (np.abs(a[:, 1]) < 1e-4) & (np.abs(b[:, 1]) < 1e-4) & (a[:, 0] > -1e-4) & (b[:, 0] > -1e-4)
+    heights = np.unique(np.round(co[:, 2], 5))[::-1]
+    seams = meridian & (np.minimum(a[:, 2], b[:, 2]) > heights[slit_edges] - 1e-4)
+    assert int(seams.sum()) == slit_edges
+    mesh.edges.foreach_set("use_seam", seams)
+    return obj
+
+
 Key = tuple[int, int, int]
 
 
@@ -156,18 +189,7 @@ class UvSeamsTest(unittest.TestCase):
         self.assertGreater(float(slit[:, 1].mean()), 0.3, "the slit is behind the wall")
 
     def test_scaled_object(self) -> None:
-        _ = bpy.ops.mesh.primitive_monkey_add()
-        scaled = active()
-        scaled.scale = (3.0, 1.0, 1.0)
-        applied = scaled.copy()
-        mesh = mesh_of(scaled).copy()
-        assert applied is not None and mesh is not None
-        applied.data = mesh
-        bpy.context.scene.collection.objects.link(applied)
-        mesh.transform(Matrix.Diagonal((3.0, 1.0, 1.0, 1.0)))
-        applied.scale = (1.0, 1.0, 1.0)
-        applied.location.x = 10.0
-        bpy.context.view_layer.update()
+        scaled, applied = scaled_and_applied()
         first = agent.uv.auto_seams(scaled)
         second = agent.uv.auto_seams(applied)
         np.testing.assert_array_equal(seam_flags(scaled), seam_flags(applied))
@@ -222,6 +244,12 @@ class UvSeamsTest(unittest.TestCase):
         self.assertTrue(hidden.any())
         self.assertEqual(float(seen[hidden].max()), 0.0)
 
+    def test_visibility_of_a_scaled_object(self) -> None:
+        # Blender splits a quad along the diagonal its shape picks: with the scale left on the
+        # object, the unscaled shape would pick it, and the silhouettes drawn would differ.
+        scaled, applied = scaled_and_applied()
+        np.testing.assert_array_equal(agent.uv.visibility(scaled), agent.uv.visibility(applied))
+
     def test_leaves_the_scene_as_it_was(self) -> None:
         _ = bpy.ops.mesh.primitive_cube_add(location=(3.0, 0.0, 0.0))
         other = active()
@@ -272,20 +300,93 @@ class UvSeamsTest(unittest.TestCase):
         self.assertFalse(mended[branch])
         self.assertTrue(mended.any(), "the sphere is still cut open")
 
+    def test_folded_counts_a_flipped_triangle(self) -> None:
+        # A quad made concave in UV, a corner pushed in past a diagonal: across Blender's
+        # diagonal, one of the triangles it is drawn with (agent.health, bakers, exporters) flips
+        # over the other, though the quad's area is positive and its boundary crosses nowhere;
+        # across the other one, the triangles still lie flat.
+        _ = bpy.ops.mesh.primitive_plane_add()
+        obj = active()
+        mesh = mesh_of(obj)
+        graph = agent._seams.graph(obj)
+        corner_verts = np.zeros(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", corner_verts)
+        flat = (positions(mesh)[corner_verts, :2] + 1.0) / 2.0
+        labels, seams = np.zeros(1, dtype=np.int64), np.zeros(len(graph.edges), dtype=np.bool_)
+        self.assertFalse(agent._seams.folded(graph, flat, labels, seams)[0])
+        mesh.calc_loop_triangles()
+        tri_corners = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get("loops", tri_corners)
+        on_diagonal = set(tri_corners[:3].tolist()) & set(tri_corners[3:].tolist())
+        for corner in range(4):
+            with self.subTest(corner=corner):
+                bent = flat.copy()
+                bent[corner] = 0.6 * flat[(corner + 2) % 4] + 0.2 * flat[(corner + 1) % 4] + 0.2 * flat[(corner + 3) % 4]
+                x, y = bent[:, 0], bent[:, 1]
+                self.assertGreater(float(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y)), 0.0, "not flipped")
+                self.assertEqual(bool(agent._seams.folded(graph, bent, labels, seams)[0]), corner not in on_diagonal)
+                self.assertFalse(agent._seams.folded(graph, bent, labels, seams, [])[0], "only the charts asked about")
+
+    def test_lengthen_opens_a_long_part_slit_at_one_end(self) -> None:
+        # An arm cut only at the shoulder: every cut across it is a ring that meets no boundary.
+        # The slit is lengthened from its boundary to the point furthest from it, the far end.
+        obj = slit_ellipsoid(2)
+        graph = agent._seams.graph(obj)
+        seams = seam_flags(obj)
+        path = agent._seams.lengthen(graph, seams, np.arange(len(graph.starts)), graph.lengths.copy())
+        assert path is not None
+        self.assertFalse(seams[path].any(), "only new edges")
+        cut = seams.copy()
+        cut[path] = True
+        verts = np.unique(graph.edges[cut])
+        degree = np.bincount(graph.edges[cut].ravel(), minlength=len(graph.positions))
+        self.assertEqual(int((degree[verts] == 1).sum()), 2, "one unbranched slit, top pole to its tip")
+        self.assertLess(float(graph.positions[verts][:, 2].min()), -7.5, "down to the far end")
+        self.assertEqual(int(agent._seams.charts(graph, cut).max()), 0, "still one island")
+        self.assertIsNone(agent._seams.lengthen(graph, seams, np.array([0]), graph.lengths.copy()))
+
+    def test_a_lone_seam_edge_does_not_open_a_closed_part(self) -> None:
+        # One seam edge touching no other cut makes a slit of two sides, which Blender's unwrap
+        # cannot lay out: the sphere must still be slit open, not left unwrapped and called met.
+        _ = bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=8)
+        obj = active()
+        mesh = mesh_of(obj)
+        co, ends = positions(mesh), edge_verts(mesh)
+        lone = int(np.argmin(np.abs(co[ends].mean(axis=1)[:, 2]) + 10.0 * (np.abs(co[ends[:, 0], 2] - co[ends[:, 1], 2]) < 1e-4)))
+        seams = np.zeros(len(mesh.edges), dtype=np.bool_)
+        seams[lone] = True
+        mesh.edges.foreach_set("use_seam", seams)
+        report = agent.uv.auto_seams(obj, keep_existing=True)
+        self.assertTrue(report["met"], report)
+        self.assertIsNotNone(report["stretch"]["p95"])
+        self.assertTrue(seam_flags(obj)[lone], "the seam is kept")
+        self.assertEqual(island_topology(obj), [(1, 1)] * report["islands"])
+
     def test_islands_no_cut_betters_are_tried_once(self) -> None:
+        # Once per pass: the full unwraps judge afresh what the quick ones gave up on.
         _ = bpy.ops.mesh.primitive_monkey_add()
         obj = active()
-        tried: list[tuple[tuple[int, ...], bytes]] = []
+        tried: list[tuple[int, tuple[int, ...], bytes]] = []
+        passes: list[int] = []
         original = agent._seams.split_candidates
+        unwrap = agent._seams.Unwrapper.unwrap
+
+        def counting(unwrapper: agent._seams.Unwrapper, seams: np.ndarray, faces: np.ndarray | None = None,
+                     iterations: int = agent._seams.FULL_ITERATIONS) -> tuple[np.ndarray, np.ndarray]:
+            if faces is None:
+                passes.append(iterations)
+            return unwrap(unwrapper, seams, faces, iterations)
 
         def recording(mesh_graph: agent._seams.Graph, seams: np.ndarray, faces: np.ndarray,
                       weights: np.ndarray) -> list[list[int]]:
             near = np.isin(mesh_graph.edge_faces, faces).any(axis=1)
-            tried.append((tuple(faces.tolist()), seams[near].tobytes()))
+            tried.append((len(passes), tuple(faces.tolist()), seams[near].tobytes()))
             return original(mesh_graph, seams, faces, weights)
 
-        with mock.patch.object(agent.uv, "split_candidates", recording):
+        with mock.patch.object(agent.uv, "split_candidates", recording), \
+                mock.patch.object(agent._seams.Unwrapper, "unwrap", counting):
             _ = agent.uv.auto_seams(obj)
+        self.assertEqual(passes[:2], [agent._seams.QUICK_ITERATIONS, agent._seams.FULL_ITERATIONS])
         self.assertEqual(len(tried), len(set(tried)), "an island no cut betters is tried again unchanged")
 
     def test_empty_mesh_and_errors_leave_uv_maps_alone(self) -> None:

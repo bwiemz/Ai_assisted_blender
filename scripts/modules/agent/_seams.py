@@ -15,6 +15,8 @@ Lengths and angles are world-space, so an object's scale changes nothing but the
 from __future__ import annotations
 
 __all__ = (
+    "FULL_ITERATIONS",
+    "QUICK_ITERATIONS",
     "Graph",
     "Unwrapper",
     "charts",
@@ -23,6 +25,7 @@ __all__ = (
     "edge_visibility",
     "folded",
     "graph",
+    "lengthen",
     "mend",
     "prune_slits",
     "split_candidates",
@@ -42,7 +45,7 @@ import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 from ._stats import summary, weighted_percentiles
 from .snapshot import _flatten, _look  # pyright: ignore[reportPrivateUsage]
@@ -55,10 +58,16 @@ UnwrapMethod = Literal["ANGLE_BASED", "CONFORMAL", "MINIMUM_STRETCH"]
 #: World lengths are rounded to this fraction of the mesh's size, so that the same surface gives
 #: the same seams whether its scale is on the object or applied to the mesh (float32 rounding).
 _QUANTUM = 1e-7
+#: A UV triangle is flipped when its signed area is below minus this share of its chart's mean
+#: face area: well above rounding (a sliver's sign is noise), well below a real fold.
+_FLIP = 1e-3
 #: Weight of view directions more than 30 degrees below the horizon ("GROUND").
 _UNDERSIDE = 0.25
 #: Minimum Stretch's iterations: its default of 10 leaves curved islands far from converged.
-_SLIM_ITERATIONS = 200
+FULL_ITERATIONS = 200
+#: Its iterations for a quick unwrap: a quarter of the time, and near enough to choose most cuts
+#: by (though some islands fold at one and not the other).
+QUICK_ITERATIONS = 50
 
 
 @dataclass
@@ -78,6 +87,7 @@ class Graph:
     normals: Floats  # faces x 3, unit
     areas: Floats  # faces, world
     materials: Ints  # faces
+    tris: Ints  # triangles x 3: corners, the faces split as Blender splits them (in world space)
 
     def interior(self, seams: Bools) -> Bools:
         """Edges between two faces that are not cut."""
@@ -116,6 +126,18 @@ def graph(obj: bpy.types.Object) -> Graph:
     mesh.polygons.foreach_get("loop_start", starts)
     mesh.polygons.foreach_get("loop_total", counts)
     mesh.polygons.foreach_get("material_index", materials)
+    # The faces split into triangles as Blender splits them (agent.health, bakers and exporters
+    # draw these), on a copy with the object's rotation and scale applied: a quad's diagonal
+    # follows its shape, so it is the same whether a scale is on the object or applied.
+    world = mesh.copy()
+    assert world is not None
+    try:
+        world.transform(obj.matrix_world.to_3x3().to_4x4())
+        world.calc_loop_triangles()
+        tri_corners = np.zeros(len(world.loop_triangles) * 3, dtype=np.int32)
+        world.loop_triangles.foreach_get("loops", tri_corners)
+    finally:
+        bpy.data.meshes.remove(world)
 
     matrix = np.array(obj.matrix_world, dtype=np.float64)
     positions = co.reshape(-1, 3).astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
@@ -145,7 +167,7 @@ def graph(obj: bpy.types.Object) -> Graph:
     two = face_count >= 2
     edge_faces[two, 1] = face_of[order[first[two] + 1]]
     return Graph(positions, edges, lengths, cv, ce, starts64, counts64, face_of, edge_faces, face_count, normals,
-                 length * 0.5, materials.astype(np.int64))
+                 length * 0.5, materials.astype(np.int64), tri_corners.reshape(-1, 3).astype(np.int64))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -167,11 +189,27 @@ def edge_visibility(obj: bpy.types.Object, mesh_graph: Graph, *, directions: int
     surface: an orthographic depth raster of the mesh from each direction, the midpoint visible
     when it is within two pixels of the depth there. ``ground``: directions more than 30 degrees
     below the horizon weigh a quarter.
+
+    The raster is of a copy with the object's rotation and scale applied (removed after), as the
+    unwrap's: Blender splits a quad along the diagonal its own shape picks, so with a scale left
+    on the object the unscaled shape would pick it, and the silhouettes drawn would differ.
     """
     mesh = obj.data
     assert isinstance(mesh, bpy.types.Mesh)
     if len(mesh_graph.edges) == 0:
         return np.zeros(0)
+    world = mesh.copy()
+    assert world is not None
+    try:
+        world.transform(obj.matrix_world.to_3x3().to_4x4())
+        to_world = Matrix.Translation(obj.matrix_world.translation.to_tuple())
+        return _visibility(world, to_world, mesh_graph, directions, size, ground)
+    finally:
+        bpy.data.meshes.remove(world)
+
+
+def _visibility(mesh: bpy.types.Mesh, to_world: Matrix, mesh_graph: Graph, directions: int, size: int,
+                ground: bool) -> Floats:
     low, high = mesh_graph.positions.min(axis=0), mesh_graph.positions.max(axis=0)
     centre = Vector(((low + high) * 0.5).tolist())
     radius = max(float(np.linalg.norm(high - low)) * 0.5, 1e-6)
@@ -186,8 +224,7 @@ def edge_visibility(obj: bpy.types.Object, mesh_graph: Graph, *, directions: int
         view, projection = _look(Vector(direction.tolist()), up, centre, radius)
         world_to_clip = np.array(projection @ view, dtype=np.float64)
         depth = np.full(size * size, np.inf, dtype=np.float32)
-        _ = _agent.raster_view(mesh, _flatten(projection @ view @ obj.matrix_world), size, size, "DEPTH",
-                               depth_buffer=depth)
+        _ = _agent.raster_view(mesh, _flatten(projection @ view @ to_world), size, size, "DEPTH", depth_buffer=depth)
         clip = middles @ world_to_clip[:3, :3].T + world_to_clip[:3, 3]  # orthographic: w is 1
         column = np.clip(np.floor((clip[:, 0] + 1.0) * 0.5 * size).astype(np.int64), 0, size - 1)
         row = np.clip(np.floor((clip[:, 1] + 1.0) * 0.5 * size).astype(np.int64), 0, size - 1)  # bottom first
@@ -305,7 +342,9 @@ def cut_to_discs(mesh_graph: Graph, seams: Bools, weights: Floats) -> Bools:
     """
     ``seams`` plus the cuts that make every chart (faces joined across uncut edges) a disc.
 
-    A closed chart is first slit along the cheapest path between its two most distant vertices
+    A closed chart (one cut by no seam, or only by lone seam edges that touch no other cut: a slit
+    of two sides, which Blender's unwrap cannot lay out) is first slit along the cheapest path
+    between its two most distant vertices
     (a double Dijkstra sweep over edge lengths). Then, with every vertex on a cut or the boundary as one root, a
     shortest-path tree over the uncut edges and a maximum spanning cotree on the dual (each edge
     weighed by the loop it closes through the tree) leave 2g + b - 1 edges per chart of genus g
@@ -316,7 +355,12 @@ def cut_to_discs(mesh_graph: Graph, seams: Bools, weights: Floats) -> Bools:
     weight_list = weights.tolist()
     length_list = mesh_graph.lengths.tolist()
     interior = mesh_graph.interior(seams)
-    on_cut = _cut_vertices(mesh_graph, seams)
+    # A lone seam edge, touching no other cut, opens a slit of two sides that Blender's unwrap
+    # cannot lay out: a chart cut only by such edges is closed.
+    cut_degree = np.bincount(mesh_graph.edges[seams | (mesh_graph.face_count != 2)].ravel(),
+                             minlength=len(mesh_graph.positions))
+    lone = seams & (mesh_graph.face_count == 2) & (cut_degree[mesh_graph.edges].max(axis=1) == 1)
+    on_cut = _cut_vertices(mesh_graph, seams & ~lone)
 
     faces = len(mesh_graph.starts)
     charts = _Sets(faces)
@@ -339,7 +383,7 @@ def cut_to_discs(mesh_graph: Graph, seams: Bools, weights: Floats) -> Bools:
             _dist, parent = _shortest(adjacency, weight_list, [far])
             _trace(mesh_graph, parent, other, seams)
         interior = mesh_graph.interior(seams)
-        on_cut = _cut_vertices(mesh_graph, seams)
+    on_cut = _cut_vertices(mesh_graph, seams)
 
     adjacency = _adjacency(mesh_graph, interior)
     dist, parent = _shortest(adjacency, weight_list, np.flatnonzero(on_cut).tolist())
@@ -608,6 +652,34 @@ def split_candidates(mesh_graph: Graph, seams: Bools, faces: Ints, weights: Floa
     return found
 
 
+def lengthen(mesh_graph: Graph, seams: Bools, faces: Ints, weights: Floats) -> list[int] | None:
+    """
+    A slit lengthening one island's (``faces``, a disc) boundary into it, as mesh edges: the
+    cheapest path (by ``weights``) from the boundary to the point furthest from it (over edge
+    lengths). A long part opened only at one end (an arm cut at the shoulder) flattens once slit
+    down its length, while every cut across it is a ring meeting no boundary. The island stays
+    one piece. None when no point lies inside it.
+    """
+    if len(faces) < 2:
+        return None
+    surface = _surface(mesh_graph, seams, faces)
+    starts = np.flatnonzero(surface.ends).tolist()
+    if not starts:
+        return None
+    reach = _shortest(surface.inner, surface.lengths, starts)[0]
+    tip = _furthest(reach, range(len(reach)))
+    if not math.isfinite(reach[tip]) or reach[tip] <= 0.0:
+        return None
+    parent = _shortest(surface.inner, weights[surface.side_edge].tolist(), starts)[1]
+    path: set[int] = set()
+    point = tip
+    while (side := parent[point]) >= 0:
+        path.add(int(surface.side_edge[side]))
+        a, b = int(surface.sides[side, 0]), int(surface.sides[side, 1])
+        point = a if b == point else b
+    return sorted(path)
+
+
 def charts(mesh_graph: Graph, seams: Bools) -> Ints:
     """Each face's chart: faces joined across uncut edges, numbered from 0."""
     sets = _Sets(len(mesh_graph.starts))
@@ -619,24 +691,35 @@ def charts(mesh_graph: Graph, seams: Bools) -> Ints:
 
 def folded(mesh_graph: Graph, uvs: Floats, labels: Ints, seams: Bools, which: Sequence[int] | None = None) -> Bools:
     """
-    Per chart (``labels``; only ``which`` are tested), whether its UVs overlap themselves: two of
-    its boundary edges (seams, or edges without two faces) cross in UV space. With no face
-    flipped, that is the only way an island overlaps itself.
+    Per chart (``labels``; only ``which`` are tested), whether its UVs overlap themselves: one of
+    its triangles (its faces split as Blender splits them, which ``agent.health``, bakers and
+    exporters draw) is flipped, or two of its boundary edges (seams, or edges without two faces)
+    cross in UV space. With no triangle flipped, the second is the only way an island overlaps
+    itself. A quad made concave flips a triangle when its reflex corner is off the diagonal.
     """
     count = int(labels.max()) + 1 if len(labels) else 0
-    result = np.zeros(count, dtype=np.bool_)
+    tested = np.ones(count, dtype=np.bool_) if which is None else np.isin(np.arange(count), list(which))
     following = np.arange(len(mesh_graph.corner_verts)) + 1
     ends = mesh_graph.starts + mesh_graph.counts
     following[ends - 1] = mesh_graph.starts
+    tri_uvs = uvs[mesh_graph.tris]
+    signed = _orient(tri_uvs[:, 0], tri_uvs[:, 1], tri_uvs[:, 2])
+    tri_chart = labels[mesh_graph.face_of[mesh_graph.tris[:, 0]]]
+    # Flipped beyond rounding: a sliver's or degenerate face's sign is a hair either side of 0.
+    mean = np.bincount(tri_chart, weights=np.abs(signed), minlength=count) / \
+        np.maximum(np.bincount(tri_chart, minlength=count), 1)
+    result = np.zeros(count, dtype=np.bool_)
+    result[tri_chart[signed < -_FLIP * mean[tri_chart]]] = True
+    result &= tested
     border = seams | (mesh_graph.face_count != 2)
     on_border = border[mesh_graph.corner_edges]
     chart_of = labels[mesh_graph.face_of]
-    for chart in range(count) if which is None else which:
-        corners = np.flatnonzero(on_border & (chart_of == chart))
-        if len(corners) < 4:
+    for chart in np.flatnonzero(tested & ~result).tolist():
+        border_corners = np.flatnonzero(on_border & (chart_of == chart))
+        if len(border_corners) < 4:
             continue
-        a, b = uvs[corners], uvs[following[corners]]
-        for low in range(0, len(corners), 512):
+        a, b = uvs[border_corners], uvs[following[border_corners]]
+        for low in range(0, len(border_corners), 512):
             p, q = a[low:low + 512, None], b[low:low + 512, None]
             d1 = _orient(p, q, a[None]) * _orient(p, q, b[None])
             d2 = _orient(a[None], b[None], p) * _orient(a[None], b[None], q)
@@ -785,10 +868,12 @@ class Unwrapper:
         bpy.data.meshes.remove(self._mesh)
         bpy.data.scenes.remove(self._scene)
 
-    def unwrap(self, seams: Bools, faces: Ints | None = None) -> tuple[Floats, Ints]:
+    def unwrap(self, seams: Bools, faces: Ints | None = None, iterations: int = FULL_ITERATIONS
+               ) -> tuple[Floats, Ints]:
         """
         Unwrap with these seams: the UVs (corners x 2) and each face's island. ``faces``: only
         these (the rest keep their UVs, and the islands are then the copy's as they lie).
+        ``iterations``: Minimum Stretch's.
         """
         self._mesh.edges.foreach_set("use_seam", seams)
         chosen = np.ones(len(self._mesh.polygons), dtype=np.bool_)
@@ -817,7 +902,7 @@ class Unwrapper:
                     _ = bpy.ops.uv.unwrap(method=self._method, fill_holes=True, correct_aspect=False,
                                           use_subsurf_data=False, use_original_bounds=False,
                                           margin_method='SCALED', margin=0.0, no_flip=False,
-                                          iterations=_SLIM_ITERATIONS, use_weights=False)
+                                          iterations=iterations, use_weights=False)
             finally:
                 _ = bpy.ops.object.mode_set(mode='OBJECT')
         uvs = np.zeros(len(self._mesh.loops) * 2, dtype=np.float32)
