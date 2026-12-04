@@ -221,6 +221,33 @@ def play(obj: bpy.types.Object, action: bpy.types.Action, slot: bpy.types.Action
     _pose.assign(obj, action, slot)
 
 
+class Playing:
+    """What an armature plays now (its action, slot and that action's fake-user flag), to put back."""
+
+    def __init__(self, obj: bpy.types.Object) -> None:
+        self.obj: bpy.types.Object = obj
+        animation = obj.animation_data
+        self.had: bool = animation is not None
+        self.action: bpy.types.Action | None = animation.action if animation is not None else None
+        self.slot: bpy.types.ActionSlot | None = animation.action_slot if animation is not None else None
+        self.kept: bool = self.action.use_fake_user if self.action is not None else False
+
+    def restore(self) -> None:
+        """Play it again, as it was."""
+        animation = self.obj.animation_data
+        if self.action is not None:
+            self.action.use_fake_user = self.kept
+            animation = animation or self.obj.animation_data_create()
+            assert animation is not None
+            animation.action = self.action
+            if self.slot is not None:
+                animation.action_slot = self.slot
+        elif not self.had:
+            self.obj.animation_data_clear()
+        elif animation is not None:
+            animation.action = None
+
+
 def check_name(name: object, default: str) -> str:
     if name is None:
         return default

@@ -27,7 +27,7 @@ import bpy
 from mathutils import Matrix, Quaternion, Vector
 
 from ..mocap import _pose
-from ._body import Rig, check_name, check_number, play, scene_fps, smoothstep
+from ._body import Playing, Rig, check_name, check_number, play, scene_fps, smoothstep
 from .block import block
 from .poses import Transform, channels_of
 
@@ -270,18 +270,12 @@ def template(armature: bpy.types.Object, kind: str, *, intensity: float = 1.0, f
     length = frames if frames is not None else max(_LEAST_FRAMES, round(plan.length * scene_fps() / _RATE))
     span = plan.length if plan.loop else plan.length - 1
     reach = length if plan.loop else length - 1
-    animation = obj.animation_data
-    previous, slot = (animation.action, animation.action_slot) if animation is not None else (None, None)
-    kept = previous.use_fake_user if previous is not None else False
+    playing = Playing(obj)
 
     def undo(action: bpy.types.Action) -> None:
         """Remove ``action`` and play again what the armature played before."""
         bpy.data.actions.remove(action)
-        if previous is not None and slot is not None:
-            previous.use_fake_user = kept
-            _pose.assign(obj, previous, slot)
-        elif animation is None:
-            obj.animation_data_clear()
+        playing.restore()
 
     def build(anchors: list[tuple[float, float]]) -> tuple[bpy.types.Action, _Feet]:
         """The action, with the plan's frames ``anchors`` (plan frame, scene frame) put where
@@ -381,8 +375,7 @@ def follow_through(armature: bpy.types.Object, action: bpy.types.Action, *, name
         raise ValueError(f"{obj.name!r} has no springs to follow through: add springs with rig.set_spring first")
     start, end = _pose.frames_of(source, None)
     slot = _pose.action_slot(source, obj)
-    animation = obj.animation_data
-    before = (animation.action, animation.action_slot) if animation is not None else None
+    playing = Playing(obj)
     scene = bpy.context.scene
     current, subframe = scene.frame_current, scene.frame_subframe
     try:
@@ -390,14 +383,7 @@ def follow_through(armature: bpy.types.Object, action: bpy.types.Action, *, name
         scene.frame_set(start)
         result = springbone.simulate_springs(obj, frames=end - start + 1, bake=True)
     except BaseException:
-        if before is None:
-            obj.animation_data_clear()
-        else:
-            restored = obj.animation_data
-            assert restored is not None
-            restored.action = before[0]
-            if before[1] is not None:
-                restored.action_slot = before[1]
+        playing.restore()
         raise
     finally:
         scene.frame_set(current, subframe=subframe)

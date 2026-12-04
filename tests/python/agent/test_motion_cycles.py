@@ -10,6 +10,7 @@
 import math
 import unittest
 from typing import override
+from unittest import mock
 
 import bpy
 from agent import motion
@@ -271,10 +272,9 @@ class FollowThroughTest(unittest.TestCase):
         bpy.ops.wm.read_factory_settings(use_empty=True)
         bpy.context.scene.render.fps = 30
 
-    def test_follow_through_moves_chain(self) -> None:
-        body = Body(arm_angle=45.0)
-        obj = build("Rig", ue, body)
-        hips = body.slots["hips"][0]
+    @staticmethod
+    def add_tail(obj: bpy.types.Object, hips: str) -> list[str]:
+        """Four bones hanging back from the hips."""
         data = obj.data
         assert isinstance(data, bpy.types.Armature)
         bpy.context.view_layer.objects.active = obj
@@ -289,6 +289,13 @@ class FollowThroughTest(unittest.TestCase):
             start, parent = bone.tail.copy(), bone
             tail.append(bone.name)
         bpy.ops.object.mode_set(mode='OBJECT')
+        return tail
+
+    def test_follow_through_moves_chain(self) -> None:
+        body = Body(arm_angle=45.0)
+        obj = build("Rig", ue, body)
+        hips = body.slots["hips"][0]
+        tail = self.add_tail(obj, hips)
         attack = motion.template(obj, "ATTACK")
         with self.assertRaisesRegex(ValueError, "rig.set_spring"):
             motion.follow_through(obj, attack)
@@ -314,6 +321,23 @@ class FollowThroughTest(unittest.TestCase):
         bpy.context.scene.frame_set(14)
         played = pose_bone(obj, body.slots["upperarm_r"][0]).matrix_basis.to_quaternion()
         self.assertLess(arm.rotation_difference(played).angle, 1e-5)
+
+    def test_failed_follow_through_changes_nothing(self) -> None:
+        body = Body(arm_angle=45.0)
+        obj = build("Rig", ue, body)
+        set_spring(obj, self.add_tail(obj, body.slots["hips"][0]), SpringSettings(stiffness=0.6, drag=0.15))
+        attack = motion.template(obj, "ATTACK")
+        idle = motion.template(obj, "IDLE")  # played, the armature its only user
+        self.assertFalse(idle.use_fake_user)
+        bpy.context.scene.frame_set(7)
+        actions = len(bpy.data.actions)
+        with (mock.patch("agent.rig.springbone.simulate_springs", side_effect=RuntimeError("no room")),
+              self.assertRaisesRegex(RuntimeError, "no room")):
+            motion.follow_through(obj, attack)
+        self.assertEqual(obj.animation_data.action, idle)  # pyright: ignore[reportOptionalMemberAccess]
+        self.assertFalse(idle.use_fake_user, "its fake-user flag as it was")
+        self.assertEqual(bpy.context.scene.frame_current, 7)
+        self.assertEqual(len(bpy.data.actions), actions)
 
 
 if __name__ == "__main__":

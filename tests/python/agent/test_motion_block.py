@@ -10,12 +10,13 @@ anticipation, overshoot and holds."""
 
 import math
 import unittest
+from itertools import pairwise
 from typing import Any, override
 
 import bpy
 from agent import motion
 from mathutils import Matrix, Quaternion, Vector
-from mocap_rigs import Body, armature_bones, build, pose_bone, ue
+from mocap_rigs import Body, armature_bones, build, mixamo, pose_bone, ue
 
 MIRROR = Matrix.Diagonal((-1.0, 1.0, 1.0, 1.0))
 
@@ -168,6 +169,11 @@ class PoseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "name"):
             motion.save_pose(obj, "")
         self.assertEqual(len(bpy.data.actions), actions)
+        # Another rig's pose keys none of these bones: said, not silently nothing.
+        other = build("Other", mixamo, Body())
+        theirs = motion.save_pose(other, "Theirs")
+        with self.assertRaisesRegex(ValueError, "'Theirs'"):
+            motion.apply_pose(obj, theirs)
 
 
 class BlockTest(unittest.TestCase):
@@ -223,6 +229,27 @@ class BlockTest(unittest.TestCase):
         self.assertEqual(self.obj.animation_data.action, stepped)  # pyright: ignore[reportOptionalMemberAccess]
         self.assertLess(angle_between(self.arm_at(12), self.wanted("down")), 1e-6)
 
+    def test_axis_angle_turns_through(self) -> None:
+        pose_bone(self.obj, self.arm).rotation_mode = 'AXIS_ANGLE'
+        # +20 then -20 degrees about the bone's Z: written as axis-angle the axis flips, which,
+        # interpolated channel by channel, would hold 20 degrees and snap to -20.
+        motion.block(self.obj, [{"frame": 1, "pose": {self.arm: {"rotation": (math.radians(20.0), 0.0, 0.0, 1.0)}}},
+                                {"frame": 11, "pose": {self.arm: {"rotation": (math.radians(-20.0), 0.0, 0.0, 1.0)}}}],
+                     name="Twist")
+        turns: list[float] = []
+        for frame in range(1, 12):
+            bpy.context.scene.frame_set(frame)
+            stored = [0.0] * 4
+            pose_bone(self.obj, self.arm).rotation_axis_angle.foreach_get(stored)
+            angle, axis = stored[0], Vector(stored[1:])
+            q = Quaternion(axis.normalized(), angle) if axis.length > 1e-9 else Quaternion()
+            turns.append(math.degrees(q.to_euler().z))
+        self.assertAlmostEqual(turns[0], 20.0, places=3)
+        self.assertAlmostEqual(turns[-1], -20.0, places=3)
+        for frame in range(3, 10):
+            self.assertLess(abs(turns[frame - 1]), 19.0, (frame, turns))
+        self.assertTrue(all(b <= a + 1e-6 for a, b in pairwise(turns)), turns)
+
     def test_fps_rescales_frames(self) -> None:
         motion.block(self.obj, [{"frame": 1, "pose": "down"}, {"frame": 31, "pose": "up"}], name="At30", fps=30.0)
         self.assertLess(angle_between(self.arm_at(25), self.wanted("up")), 1e-4)  # 30 frames at 30 fps: 24 at 24
@@ -262,6 +289,7 @@ class BlockTest(unittest.TestCase):
             ([{"frame": 1, "pose": "down", "hold": -1}], "hold"),
             ([{"frame": 1, "pose": "down", "bounce": 1}], "bounce"),
             ([{"frame": 1}], "pose"),
+            ([{"frame": 1, "pose": {}}, {"frame": 5, "pose": {}}], "pose"),
         ]
         actions = len(bpy.data.actions)
         for keys, pattern in cases:

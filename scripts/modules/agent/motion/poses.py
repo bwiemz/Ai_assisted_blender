@@ -107,11 +107,20 @@ def to_quaternion(bone: bpy.types.PoseBone, rotation: Sequence[float]) -> Quater
 
 def from_quaternion(bone: bpy.types.PoseBone, rotation: Quaternion, near: Sequence[float] | None = None
                     ) -> tuple[float, ...]:
-    """``rotation`` in ``bone``'s rotation mode (Euler angles the nearest to ``near``, if given)."""
+    """``rotation`` in ``bone``'s rotation mode (Euler angles the nearest to ``near``, and an
+    axis-angle on ``near``'s side of its axis and angle, if given: values that interpolate
+    channel by channel the short way)."""
     if bone.rotation_mode == 'QUATERNION':
         return (rotation.w, rotation.x, rotation.y, rotation.z)
     if bone.rotation_mode == 'AXIS_ANGLE':
         axis, angle = rotation.to_axis_angle()
+        if near is not None and len(near) == 4 and Vector(near[1:]).length > 1e-9:
+            before = Vector(near[1:]).normalized()
+            if abs(angle) < 1e-9:
+                axis = before  # no turn: any axis, so the one before
+            elif axis.dot(before) < 0.0:
+                axis, angle = -axis, -angle
+            angle += math.tau * round((near[0] - angle) / math.tau)
         return (angle, axis.x, axis.y, axis.z)
     order = euler_order(bone)
     if near is not None and len(near) == 3:
@@ -237,7 +246,11 @@ def resolve(obj: bpy.types.Object, source: object, arg: str = "pose") -> Pose:
     """A pose given as a dict, an action or an action's name, as a checked dict."""
     if isinstance(source, Mapping):
         return check_pose(obj, source, arg)
-    return _read_action(obj, find_action(source, arg))
+    action = find_action(source, arg)
+    read = _read_action(obj, action)
+    if not read:
+        raise ValueError(f"{arg}: action {action.name!r} keys none of {obj.name!r}'s bones")
+    return read
 
 
 def _read_action(obj: bpy.types.Object, action: bpy.types.Action) -> Pose:

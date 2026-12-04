@@ -333,6 +333,8 @@ def block(armature: bpy.types.Object, keys: Sequence[Mapping[str, Any]], *, name
         raise ValueError(f"fps must be over 0, not {fps!r}")
     checked = _keys(obj, keys)
     wanted, states = _states(obj, checked)
+    if not wanted:
+        raise ValueError(f"keys: no key's pose sets any of {obj.name!r}'s bones")
     marks = _marks(checked, states, anticipation=wind, overshoot=past, settle_frames=settle)
     first = checked[0].frame
     scale = rate / float(fps) if fps is not None else 1.0
