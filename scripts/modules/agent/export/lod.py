@@ -6,7 +6,8 @@
 
 """
 LOD chains for any mesh: each level a collapse-decimated copy of the mesh with a share of its
-triangles, its UV seams and material borders kept where they are so textures do not swim.
+triangles, its UV seams and material borders kept where they are so textures do not swim, and
+its shape keys (with their drivers) carried over so faces still animate at a distance.
 """
 
 from __future__ import annotations
@@ -14,10 +15,11 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from itertools import pairwise
-from typing import Any
+from typing import Any, cast
 
 import bpy
 import numpy as np
+from mathutils.bvhtree import BVHTree
 
 from .._numbers import finite, shown
 from .._result import returns
@@ -33,6 +35,8 @@ _LOCK_GROUP = "_agent_lod_lock"
 _TEMP_NAME = "_agent_lod_temp"
 #: A level more than this over its triangle budget is decimated again with its seams held less firmly.
 _OVER = 0.1
+#: Barycentric weights below this sum (a degenerate source triangle) fall back to its nearest corner.
+_DEGENERATE = 1e-12
 
 
 def triangle_count(mesh: bpy.types.Mesh) -> int:
@@ -69,11 +73,19 @@ def _seam_vertices(mesh: bpy.types.Mesh) -> np.ndarray:
     return seam
 
 
-def _decimated(mesh: bpy.types.Mesh, ratio: float, seams: np.ndarray, hold: float) -> bpy.types.Mesh:
+def _co(points: bpy.types.bpy_prop_collection[Any], count: int) -> np.ndarray:
+    """The ``co`` of ``count`` vertices or shape-key points as a count x 3 array."""
+    out = np.empty(count * 3, dtype=np.float64)
+    points.foreach_get("co", out)
+    return out.reshape(-1, 3)
+
+
+def _decimated(mesh: bpy.types.Mesh, ratio: float, seams: np.ndarray, hold: float, basis: bool) -> bpy.types.Mesh:
     """
     A collapse-decimated copy of ``mesh`` with about ``ratio`` of its triangles. ``hold`` 1 locks
     the ``seams`` vertices (no edge of theirs collapses), less only discourages collapsing them,
-    0 ignores them.
+    0 ignores them. With ``basis`` the copy is of the shape keys' basis, with no keys; without,
+    of the mix the keys' values make.
     """
     copy = mesh.copy()
     assert copy is not None
@@ -81,6 +93,10 @@ def _decimated(mesh: bpy.types.Mesh, ratio: float, seams: np.ndarray, hold: floa
     scene = bpy.context.scene
     scene.collection.objects.link(temp)
     try:
+        if basis and copy.shape_keys is not None:
+            reference = _co(copy.shape_keys.reference_key.data, len(copy.vertices))
+            temp.shape_key_clear()
+            copy.vertices.foreach_set("co", reference.ravel())
         modifier = temp.modifiers.new("decimate", 'DECIMATE')
         assert isinstance(modifier, bpy.types.DecimateModifier)
         modifier.decimate_type = 'COLLAPSE'
@@ -101,6 +117,110 @@ def _decimated(mesh: bpy.types.Mesh, ratio: float, seams: np.ndarray, hold: floa
         bpy.data.objects.remove(temp)
         bpy.data.meshes.remove(copy)
     return result
+
+
+class _Surface:
+    """The source's basis surface, for carrying its shape keys over to a decimated level: each
+    level vertex takes the shapes' movement at the nearest point of the basis, interpolated
+    across the triangle that point lies in."""
+
+    key: bpy.types.Key
+    basis: np.ndarray
+    triangles: np.ndarray
+    tree: BVHTree
+
+    def __init__(self, mesh: bpy.types.Mesh) -> None:
+        key = mesh.shape_keys
+        assert key is not None
+        self.key = key
+        self.basis = _co(key.reference_key.data, len(mesh.vertices))
+        mesh.calc_loop_triangles()
+        triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get("vertices", triangles)
+        self.triangles = triangles.reshape(-1, 3)
+        self.tree = BVHTree.FromPolygons(self.basis.tolist(), self.triangles.tolist(), all_triangles=True)
+
+    def weights(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """For each of ``points`` (n x 3), the corners of the nearest basis triangle (n x 3) and
+        their barycentric weights at the nearest point (n x 3, summing to 1)."""
+        nearest = np.empty_like(points)
+        found = np.empty(len(points), dtype=np.int64)
+        for i, point in enumerate(points.tolist()):
+            location, _normal, index, _distance = self.tree.find_nearest(point)
+            assert location is not None and index is not None  # the tree has triangles and no distance limit
+            nearest[i] = location
+            found[i] = index
+        corners = self.triangles[found]
+        a, b, c = (self.basis[corners[:, k]] for k in range(3))
+        v0, v1, v2 = b - a, c - a, nearest - a
+        d00, d01, d11 = (v0 * v0).sum(axis=1), (v0 * v1).sum(axis=1), (v1 * v1).sum(axis=1)
+        d20, d21 = (v2 * v0).sum(axis=1), (v2 * v1).sum(axis=1)
+        denominator = d00 * d11 - d01 * d01
+        safe = np.where(np.abs(denominator) > _DEGENERATE, denominator, 1.0)
+        v = (d11 * d20 - d01 * d21) / safe
+        w = (d00 * d21 - d01 * d20) / safe
+        weights = np.clip(np.stack((1.0 - v - w, v, w), axis=1), 0.0, 1.0)
+        total = weights.sum(axis=1, keepdims=True)
+        weights = np.divide(weights, total, out=np.zeros_like(weights), where=total > _DEGENERATE)
+        degenerate = (np.abs(denominator) <= _DEGENERATE) | (total[:, 0] <= _DEGENERATE)
+        if degenerate.any():  # a sliver triangle: its corner nearest the point carries the movement
+            gaps = np.linalg.norm(self.basis[corners[degenerate]] - nearest[degenerate][:, None, :], axis=2)
+            weights[degenerate] = np.eye(3)[gaps.argmin(axis=1)]
+        return corners, weights
+
+    def carry(self, lod: bpy.types.Object) -> None:
+        """Give ``lod`` (whose mesh is a decimated copy of the basis, without keys) every shape key
+        of the source, with its settings and the drivers of its Key."""
+        mesh = lod.data
+        assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is None
+        points = _co(mesh.vertices, len(mesh.vertices))
+        corners, weights = self.weights(points)
+        source = self.key
+        reference = source.reference_key
+        for block in source.key_blocks:
+            made = lod.shape_key_add(name=block.name, from_mix=False)
+            assert made is not None and made.name == block.name
+            if block != reference:
+                moves = _co(block.data, len(self.basis)) - self.basis
+                move = (moves[corners] * weights[:, :, None]).sum(axis=1)
+                made.data.foreach_set("co", (points + move).ravel())
+        key = mesh.shape_keys
+        assert key is not None
+        key.use_relative = source.use_relative
+        key.eval_time = source.eval_time
+        for block, made in zip(source.key_blocks, key.key_blocks, strict=True):
+            made.relative_key = key.key_blocks[block.relative_key.name]
+            made.slider_min = -10.0  # the floor, so the new maximum is never below the minimum
+            made.slider_max = block.slider_max
+            made.slider_min = block.slider_min
+            made.value = block.value
+            made.vertex_group = block.vertex_group
+            made.mute = block.mute
+            made.interpolation = block.interpolation
+        _copy_drivers(source, key)
+
+
+def _copy_drivers(source: bpy.types.Key, key: bpy.types.Key) -> None:
+    """The drivers of ``source``'s key blocks and evaluation time, onto ``key`` (the same names):
+    their variables still read what they read (pose driver properties on ``source``, bones, lip
+    sync controls)."""
+    animation = source.animation_data
+    if animation is None:
+        return
+    curves = [c for c in animation.drivers if c.data_path.startswith("key_blocks[") or c.data_path == "eval_time"]
+    if not curves:
+        return
+    target = key.animation_data_create()
+    assert target is not None
+    for curve in curves:
+        _ = target.drivers.from_existing(src_driver=curve)
+
+
+def _lost_attributes(source: bpy.types.Mesh, reduced: bpy.types.Mesh) -> list[str]:
+    """The attributes of ``source`` (UV maps, colours, generic ones; not Blender's internal ``.``
+    ones) that ``reduced`` does not have."""
+    kept = {attribute.name for attribute in reduced.attributes}
+    return sorted(a.name for a in source.attributes if not a.name.startswith(".") and a.name not in kept)
 
 
 def _numbers(name: str, values: object, count: int | None = None) -> list[float]:
@@ -134,28 +254,44 @@ def make_lods(
     *,
     ratios: Sequence[float] = (1.0, 0.5, 0.25, 0.125),
     screen_sizes: Sequence[float] | None = None,
+    shape_keys: bool = True,
 ) -> list[bpy.types.Object]:
     """
     A LOD chain for mesh object ``obj``: LOD0 is ``obj`` itself; each later level is a copy (named
     ``<name>_LOD<n>``, at ``obj``'s transform, in its collections, with its modifiers, materials
     and vertex groups) whose mesh is collapse-decimated to ``ratios[n]`` of LOD0's triangles. The
-    mesh as stored is decimated (before modifiers; shape keys are dropped). Vertices on UV seams
-    and between materials stay where they are; if that keeps a level more than 10% over its
-    budget, they are only discouraged from moving, then let go (``agent_lod["seams"]`` says
-    which: ``kept``, ``eased`` or ``moved``). Running it again replaces the levels it made.
+    mesh as stored is decimated (before modifiers). Vertices on UV seams and between materials
+    stay where they are; if that keeps a level more than 10% over its budget, they are only
+    discouraged from moving, then let go (``agent_lod["seams"]`` says which: ``kept``, ``eased``
+    or ``moved``). Decimation interpolates corner, point, edge and face data, so UV maps, colour
+    attributes (outline normals, paint masks) and generic attributes come along. Running it
+    again replaces the levels it made.
+
+    With ``shape_keys`` (and a mesh that has them) the shape keys' basis is decimated, and each
+    level gets every key: the same name, relative key, slider range, value, vertex group, mute
+    and interpolation, its points moved as the source's basis surface moves at the nearest point
+    to each level vertex (barycentric in the source triangle there). The drivers of the source's
+    key blocks (pose drivers, lip sync) are copied to each level's, reading what they read (a
+    pose driver's properties stay on the source's Key, so a level follows LOD0's pose driver;
+    run ``make_lods`` again after changing it). Without, the mix the keys' current values make
+    is decimated and the levels have no keys.
 
     Each level records ``agent_lod``: ``of`` (LOD0's name), ``level``, ``triangles``, ``ratio``
-    (asked), ``screen_size`` and ``seams``.
+    (asked), ``screen_size``, ``seams`` and ``lost_attributes`` (the mesh's attributes the level
+    lacks; LOD0's is empty).
 
     :param ratios: Shares of LOD0's triangles, the first 1.0, falling.
     :param screen_sizes: The screen size (share of the screen's height, as Unreal measures it) below
         which each level shows; default ``sqrt(ratio)``, which keeps triangles per screen area level.
+    :param shape_keys: Carry the shape keys and their drivers over to every level.
     :return: The levels, LOD0 first.
     """
     if not isinstance(obj, bpy.types.Object) or not isinstance(obj.data, bpy.types.Mesh):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise TypeError(f"obj must be a mesh object, not {getattr(obj, 'name', type(obj).__name__)!r}")
     if obj.mode == 'EDIT':
         raise ValueError(f"{obj.name!r} is in Edit mode, whose changes live in a separate copy; switch to Object mode")
+    if not isinstance(cast(object, shape_keys), bool):  # MCP callers send any JSON type
+        raise TypeError(f"shape_keys must be true or false, not {shape_keys!r}")
     shares = _numbers("ratios", ratios)
     if not 1 <= len(shares) <= 8 or shares[0] != 1.0:
         raise ValueError(f"ratios must be 1 to 8 shares, the first 1.0 (LOD0 itself), not {shares}")
@@ -167,6 +303,8 @@ def make_lods(
         raise ValueError(f"{obj.name!r} has no faces to decimate")
     _remove_old(obj)
     seams = _seam_vertices(mesh)
+    carry = shape_keys and mesh.shape_keys is not None
+    surface = _Surface(mesh) if carry else None
     chain = [obj]
     made: list[bpy.types.Object] = []
     try:
@@ -179,7 +317,7 @@ def make_lods(
             for hold, label in ((1.0, "kept"), (0.5, "eased"), (0.0, "moved")):
                 if reduced is not None:
                     bpy.data.meshes.remove(reduced)
-                reduced = _decimated(mesh, ratio, seams, hold)
+                reduced = _decimated(mesh, ratio, seams, hold, carry)
                 how = label
                 if triangle_count(reduced) <= budget * (1.0 + _OVER):
                     break
@@ -197,8 +335,10 @@ def make_lods(
                 lod.vertex_groups.remove(lock)
             for key in [k for k in lod.keys() if k.startswith("agent_") and k != "agent_lod"]:  # noqa: SIM118 (an ID's custom properties)
                 del lod[key]  # LOD0's own records (collision, sockets) are not the level's
+            if surface is not None:
+                surface.carry(lod)
             lod["agent_lod"] = {"of": obj.name, "level": level, "triangles": triangle_count(reduced), "ratio": ratio,
-                                "screen_size": size, "seams": how}
+                                "screen_size": size, "seams": how, "lost_attributes": _lost_attributes(mesh, reduced)}
             chain.append(lod)
     except BaseException:
         for lod in made:
@@ -208,11 +348,11 @@ def make_lods(
                 bpy.data.meshes.remove(data)
         raise
     obj["agent_lod"] = {"of": obj.name, "level": 0, "triangles": base, "ratio": 1.0, "screen_size": sizes[0],
-                        "seams": "kept"}
+                        "seams": "kept", "lost_attributes": []}
     return chain
 
 
-@returns("of", "level", "triangles", "ratio", "screen_size", "seams")
+@returns("of", "level", "triangles", "ratio", "screen_size", "seams", optional=("lost_attributes",))
 def lod_record(obj: bpy.types.Object) -> dict[str, Any] | None:
     """``obj``'s ``agent_lod`` record as plain data, if ``make_lods`` made or chained it."""
     record = obj.get("agent_lod")

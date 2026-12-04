@@ -6,8 +6,8 @@
 
 """
 Exported FBX and glTF files read back as an engine's importer reads them: the node tree with each
-node's transform, mesh vertices and triangle counts, bones, and animation spans. Nothing is
-imported into Blender.
+node's transform, mesh vertices, triangle counts and morph target names, bones, and animation
+spans. Nothing is imported into Blender.
 """
 
 from __future__ import annotations
@@ -41,6 +41,8 @@ class Node:
     vertices: np.ndarray | None = None
     triangles: int = 0
     skinned: bool = False
+    #: The mesh's morph targets (FBX blend shape channels, glTF targets), in the file's order.
+    morph_targets: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -204,6 +206,7 @@ def _read_fbx(path: Path) -> FileScene:
     models: dict[int, Any] = {}
     geometries: dict[int, Any] = {}
     stacks: list[Any] = []
+    channels: dict[int, str] = {}  # blend shape channel -> its name
     if objects is not None:
         for elem in objects.elems:
             if elem.id == b"Model":
@@ -212,10 +215,13 @@ def _read_fbx(path: Path) -> FileScene:
                 geometries[int(elem.props[0])] = elem
             elif elem.id == b"AnimationStack":
                 stacks.append(elem)
+            elif elem.id == b"Deformer" and bytes(elem.props[2]) == b"BlendShapeChannel":
+                channels[int(elem.props[0])] = _fbx_name(elem.props[1])
     parents: dict[int, int] = {}
     geometry_of: dict[int, int] = {}
     skinned: set[int] = set()
     deformers: dict[int, int] = {}  # deformer -> geometry
+    channel_of: dict[int, int] = {}  # blend shape channel -> its blend shape deformer
     connections = _child(root, b"Connections")
     if connections is not None:
         for link in connections.elems:
@@ -228,6 +234,13 @@ def _read_fbx(path: Path) -> FileScene:
                 geometry_of[parent] = child
             elif parent in geometries:
                 deformers[child] = parent
+            elif child in channels:
+                channel_of[child] = parent
+    morphs: dict[int, list[str]] = {}  # geometry -> its channels' names
+    for channel, name in channels.items():
+        geometry = deformers.get(channel_of.get(channel, -1))
+        if geometry is not None:
+            morphs.setdefault(geometry, []).append(name)
     if objects is not None:
         for elem in objects.elems:
             if elem.id == b"Deformer" and bytes(elem.props[2]) == b"Skin" and int(elem.props[0]) in deformers:
@@ -252,6 +265,7 @@ def _read_fbx(path: Path) -> FileScene:
             if indices is not None:
                 node.triangles = _triangles(np.asarray(indices.props[0], dtype=np.int64))
             node.skinned = geometry_uid in skinned
+            node.morph_targets = list(morphs.get(geometry_uid, []))
         nodes.append(node)
     animations: list[tuple[str, float, float]] = []
     for stack in stacks:
@@ -354,7 +368,12 @@ def _read_gltf(path: Path) -> FileScene:
         if "mesh" in raw:
             positions: list[np.ndarray] = []
             triangles = 0
-            for primitive in document["meshes"][int(raw["mesh"])].get("primitives", []):
+            mesh = document["meshes"][int(raw["mesh"])]
+            targets = max((len(p.get("targets", [])) for p in mesh.get("primitives", [])), default=0)
+            names = mesh.get("extras", {}).get("targetNames", []) if isinstance(mesh.get("extras"), dict) else []
+            node.morph_targets = ([str(n) for n in names] if len(names) == targets
+                                  else [f"target_{i}" for i in range(targets)])
+            for primitive in mesh.get("primitives", []):
                 if int(primitive.get("mode", 4)) != 4:
                     continue
                 points = _accessor(document, buffers, int(primitive["attributes"]["POSITION"]))

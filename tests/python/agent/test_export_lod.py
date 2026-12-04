@@ -1,0 +1,202 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# pyright: reportUninitializedInstanceVariable=false
+
+"""LOD levels that keep their source's shape keys, shape-key drivers and attributes
+(``agent.export.make_lods``), and the morph targets export manifests list per level."""
+
+import math
+import shutil
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import cast, override
+
+import agent
+import bpy
+import numpy as np
+import numpy.typing as npt
+from agent import export, skin
+from agent.retopo import anime_head
+from agent.rig import face_shapes, rbf
+from mathutils.bvhtree import BVHTree
+from test_rbf import ELBOW_POSES, shape_value
+from test_skin import TWO_BONES, armature, mesh_object, pose_bones
+
+
+def key_of(obj: bpy.types.Object) -> bpy.types.Key:
+    assert isinstance(obj.data, bpy.types.Mesh) and obj.data.shape_keys is not None, obj.name
+    return obj.data.shape_keys
+
+
+def surface(obj: bpy.types.Object) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.int32]]:
+    """The evaluated mesh's vertices (object space) and triangles."""
+    bpy.context.view_layer.update()
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    assert mesh is not None
+    try:
+        points = np.empty(len(mesh.vertices) * 3)
+        mesh.vertices.foreach_get("co", points)
+        mesh.calc_loop_triangles()
+        triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get("vertices", triangles)
+    finally:
+        evaluated.to_mesh_clear()
+    return points.reshape(-1, 3), triangles.reshape(-1, 3)
+
+
+def keyed_head(subdivisions: int = 1) -> bpy.types.Object:
+    """The anime head template with ARKit's 52 shapes."""
+    head = anime_head(subdivisions=subdivisions)
+    _ = face_shapes.add_arkit_shapes(head)
+    return head
+
+
+class LodShapeKeyTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_lod_keeps_arkit_keys(self) -> None:
+        head = keyed_head()
+        key = key_of(head)
+        # Settings each level must carry over.
+        key.key_blocks["jawOpen"].slider_max = 1.5
+        key.key_blocks["jawOpen"].slider_min = -0.25
+        key.key_blocks["cheekPuff"].mute = True
+        key.key_blocks["mouthClose"].relative_key = key.key_blocks["jawOpen"]
+        key.key_blocks["eyeBlinkLeft"].vertex_group = head.vertex_groups[0].name
+        key.key_blocks["mouthSmileLeft"].value = 0.3
+        mesh = head.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        _ = mesh.color_attributes.new("PaintMask", 'BYTE_COLOR', 'CORNER')
+        chain = export.make_lods(head, ratios=(1.0, 0.5, 0.25))
+        names = [block.name for block in key.key_blocks]
+        self.assertEqual(len(names), 53)  # the basis and the 52 shapes
+        for lod in chain[1:]:
+            with self.subTest(lod=lod.name):
+                lod_key = key_of(lod)
+                self.assertEqual([block.name for block in lod_key.key_blocks], names)
+                for source, copy in zip(key.key_blocks, lod_key.key_blocks, strict=True):
+                    for field in ("slider_min", "slider_max", "vertex_group", "mute", "value", "interpolation"):
+                        self.assertEqual(getattr(copy, field), getattr(source, field), (source.name, field))
+                    self.assertEqual(copy.relative_key.name, source.relative_key.name, source.name)
+                lod_mesh = lod.data
+                assert isinstance(lod_mesh, bpy.types.Mesh)
+                self.assertIn("PaintMask", lod_mesh.color_attributes)
+                self.assertIn("UVMap", lod_mesh.uv_layers)
+                record = export.lod_record(lod)
+                assert record is not None
+                self.assertEqual(record["lost_attributes"], [])
+        # jawOpen alone at 1 (new keys start at 1): every LOD vertex lies on the source's open-jaw surface.
+        for obj in chain:
+            for block in key_of(obj).key_blocks[1:]:
+                block.value = 0.0
+        closed, _ = surface(chain[2])
+        for obj in chain:
+            key_of(obj).key_blocks["jawOpen"].value = 1.0
+        points, triangles = surface(head)
+        tree = BVHTree.FromPolygons(points.tolist(), triangles.tolist(), all_triangles=True)
+        for lod in chain[1:]:
+            with self.subTest(open_jaw=lod.name):
+                opened, _ = surface(lod)
+                gaps = [cast(float, tree.find_nearest(p)[3]) for p in opened.tolist()]
+                self.assertLessEqual(max(gaps), 0.002)
+        opened, _ = surface(chain[2])
+        self.assertGreater(float(np.linalg.norm(opened - closed, axis=1).max()), 0.005)  # the jaw opened
+
+    def test_lod_copies_key_drivers(self) -> None:
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 33, True)])
+        rig = armature("Rig", TWO_BONES)
+        skin.bind(body, rig)
+        _ = rbf.add_pose_driver(rig, body, "elbow", ["upper"], ELBOW_POSES)
+        chain = export.make_lods(body, ratios=(1.0, 0.5))
+        lod = chain[1]
+        source_drivers = key_of(body).animation_data
+        lod_drivers = key_of(lod).animation_data
+        assert source_drivers is not None and lod_drivers is not None
+        self.assertEqual(sorted(c.data_path for c in lod_drivers.drivers),
+                         sorted(c.data_path for c in source_drivers.drivers if c.data_path.startswith("key_blocks[")))
+        bone = pose_bones(rig)["upper"]
+        bone.rotation_mode = 'QUATERNION'
+        bone.rotation_quaternion = (math.cos(math.pi / 4), math.sin(math.pi / 4), 0.0, 0.0)  # 90 degrees about X
+        self.assertAlmostEqual(shape_value(lod, "elbow_fix"), 1.0, delta=0.02)
+        bone.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        self.assertAlmostEqual(shape_value(lod, "elbow_fix"), 0.0, delta=0.02)
+
+    def test_lod_keys_scale(self) -> None:
+        """A dense head (about 490,000 triangles) with 52 keys: every level made in under a minute."""
+        head = keyed_head(subdivisions=4)
+        self.assertGreater(export.triangle_count(head.data), 300_000)  # pyright: ignore[reportArgumentType]
+        start = time.perf_counter()
+        chain = export.make_lods(head)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 60.0)
+        for lod in chain[1:]:
+            self.assertEqual(len(key_of(lod).key_blocks), 53, lod.name)
+
+    def test_without_shape_keys(self) -> None:
+        head = keyed_head(subdivisions=0)
+        chain = export.make_lods(head, ratios=(1.0, 0.5), shape_keys=False)
+        lod_mesh = chain[1].data
+        assert isinstance(lod_mesh, bpy.types.Mesh)
+        self.assertIsNone(lod_mesh.shape_keys)
+        with self.assertRaisesRegex(TypeError, "shape_keys"):
+            _ = export.make_lods(head, ratios=(1.0, 0.5), shape_keys="yes")  # pyright: ignore[reportArgumentType]
+
+
+class ManifestMorphTest(unittest.TestCase):
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = Path(tempfile.mkdtemp(prefix="agent_lod_test_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def test_manifest_morph_targets(self) -> None:
+        head = keyed_head(subdivisions=0)
+        names = [block.name for block in key_of(head).key_blocks[1:]]
+        _ = export.make_lods(head, ratios=(1.0, 0.5, 0.25))
+        for target in ("UE5", "UNITY", "GODOT"):
+            with self.subTest(target=target):
+                manifest = export.export_asset([head], target=target, out_dir=str(self.folder / target))
+                self.assertEqual(len(manifest["lods"]), 3)
+                for level in manifest["lods"]:
+                    self.assertEqual(level["morph_targets"], names, level["level"])
+                report = export.verify(manifest["manifest_path"])
+                self.assertTrue(report["ok"], report["failed"])
+                morph_checks = [c for c in report["checks"] if c["check"] == "morph targets"]
+                self.assertEqual(len(morph_checks), 3)
+
+    def test_toon_export_keeps_morph_targets(self) -> None:
+        """The toon outline left out of the files does not cost the meshes their shape keys."""
+        head = keyed_head(subdivisions=0)
+        _ = agent.toon.setup(head, base_color=(0.85, 0.45, 0.35, 1.0))
+        _ = export.make_lods(head, ratios=(1.0, 0.5))
+        manifest = export.export_asset([head], target="UE5", out_dir=str(self.folder / "toon"))
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+        found = [c["found"] for c in report["checks"] if c["check"] == "morph targets"]
+        self.assertEqual([len(names) for names in found], [52, 52])
+        modifier = agent.toon.outline_modifier(head)
+        assert modifier is not None
+        self.assertTrue(modifier.show_viewport and modifier.show_render)  # put back
+
+    def test_verify_flags_a_level_without_the_keys(self) -> None:
+        head = keyed_head(subdivisions=0)
+        _ = export.make_lods(head, ratios=(1.0, 0.5), shape_keys=False)
+        manifest = export.export_asset([head], target="UE5", out_dir=str(self.folder / "missing"))
+        self.assertEqual(manifest["lods"][1]["morph_targets"], [])
+        failed = [c for c in export.verify(manifest["manifest_path"])["failed"] if c["check"] == "morph targets"]
+        self.assertEqual(len(failed), 1, failed)
+        self.assertIn("MORPH_MISMATCH", failed[0]["message"])
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

@@ -299,6 +299,23 @@ def _frames(action: bpy.types.Action) -> tuple[int, int]:
     return first, max(first, math.ceil(end - 1e-6))
 
 
+def _morph_targets(objects: Sequence[bpy.types.Object], file_format: str) -> list[str]:
+    """The shape keys of ``objects`` the exporter writes as morph targets, in order, each name
+    once: every key after the basis for FBX; for glTF those not muted and not relative to
+    themselves."""
+    names: list[str] = []
+    for obj in objects:
+        mesh = obj.data
+        if not isinstance(mesh, bpy.types.Mesh) or mesh.shape_keys is None:
+            continue
+        for block in mesh.shape_keys.key_blocks[1:]:
+            if file_format == "GLTF" and (block.mute or block.relative_key == block):
+                continue
+            if block.name not in names:
+                names.append(block.name)
+    return names
+
+
 def _levels(meshes: Sequence[bpy.types.Object]) -> list[dict[str, Any]]:
     """The LOD levels ``make_lods`` made of every mesh, level 1 up; the same levels for each."""
     chains: list[dict[int, tuple[bpy.types.Object, dict[str, Any]]]] = []
@@ -326,11 +343,16 @@ def _levels(meshes: Sequence[bpy.types.Object]) -> list[dict[str, Any]]:
 
 
 def _rest_mesh(obj: bpy.types.Object) -> tuple[np.ndarray, int]:
-    """World-space vertex positions of ``obj`` with its modifiers but not its skinning (as the
-    exporters write it), and its triangle count."""
+    """World-space vertex positions of ``obj`` with its modifiers but not its skinning or its
+    shape keys' mix (as the exporters write it: the basis, the keys as morph targets), and its
+    triangle count."""
     paused = [m for m in obj.modifiers if isinstance(m, bpy.types.ArmatureModifier) and m.show_viewport]
     for modifier in paused:
         modifier.show_viewport = False
+    keyed = isinstance(obj.data, bpy.types.Mesh) and obj.data.shape_keys is not None
+    shown = (obj.show_only_shape_key, obj.active_shape_key_index)
+    if keyed:  # the basis alone
+        obj.show_only_shape_key, obj.active_shape_key_index = True, 0
     try:
         depsgraph = bpy.context.evaluated_depsgraph_get()
         evaluated = obj.evaluated_get(depsgraph)
@@ -347,6 +369,8 @@ def _rest_mesh(obj: bpy.types.Object) -> tuple[np.ndarray, int]:
     finally:
         for modifier in paused:
             modifier.show_viewport = True
+        if keyed:
+            obj.show_only_shape_key, obj.active_shape_key_index = shown
     matrix = np.array(obj.matrix_world, dtype=np.float64)
     return positions.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3], triangles
 
@@ -703,13 +727,18 @@ def _toon_check(meshes: Sequence[bpy.types.Object], textures: object, target: st
 
 
 def _pause_outlines(session: _Session, objects: Sequence[bpy.types.Object]) -> None:
-    """Leave toon outline shells (``agent.toon``'s modifier) out of the files."""
+    """Leave toon outline shells (``agent.toon``'s modifier) out of the files. Off for render too:
+    the FBX exporter applies any modifier shown in either, and a mesh whose modifiers it applies
+    loses its shape keys."""
     toon = _toon_module()
     for obj in objects:
         modifier = cast(bpy.types.Modifier | None, toon.outline_modifier(obj))
-        if modifier is not None and modifier.show_viewport:
-            session.later(lambda modifier=modifier: setattr(modifier, "show_viewport", True))
-            modifier.show_viewport = False
+        if modifier is None:
+            continue
+        for flag in ("show_viewport", "show_render"):
+            if getattr(modifier, flag):
+                session.later(lambda modifier=modifier, flag=flag: setattr(modifier, flag, True))
+                setattr(modifier, flag, False)
 
 
 def _bake_outline_normals(session: _Session, obj: bpy.types.Object, settings: Any) -> None:
@@ -971,7 +1000,8 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
 
 @returns("format", "target", "name", "kind", "blender", "fps", "units", "axes", "files", "lods",
           "collision", "sockets", "animations", "textures", "issues", "manifest_path", optional=("script", "toon"),
-          nested={"units": ("per_meter",), "axes": ("front", "up"), "lods": ("level", "ratio", "screen_size", "file"),
+          nested={"units": ("per_meter",), "axes": ("front", "up"),
+                  "lods": ("level", "ratio", "screen_size", "file", "morph_targets"),
                   "collision": ("name", "kind", "of"), "animations": ("action", "file", "frames", "start", "end"),
                   "textures": ("*",), "issues": ("code", "object", "message", "fix", "data")})
 def export_asset(
@@ -1046,7 +1076,9 @@ def export_asset(
         channel on every mesh (empty maps pad up to it), which must be below 4: a face SDF needs
         meshes with at most 3 UV maps. Outline shells are never written, toon or not.
     :return: The manifest, with ``manifest_path``: ``format``, ``target``, ``name``, ``kind``,
-        ``blender``, ``fps``, ``units``, ``axes``, ``files``, ``lods``, ``collision``,
+        ``blender``, ``fps``, ``units``, ``axes``, ``files``, ``lods`` (each level's ``level``,
+        ``ratio``, ``screen_size``, ``file`` and ``morph_targets``: the shape keys its meshes
+        write, every level the same when ``make_lods`` kept them), ``collision``,
         ``sockets``, ``animations``, ``textures``, ``issues``, ``script`` for UE5, and ``toon``
         (the contract's file) with ``toon``.
     """
@@ -1184,7 +1216,7 @@ def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[d
         lod0 = record(asset.meshes[0], "agent_lod") or {}
         if levels:
             manifest["lods"].append({"level": 0, "ratio": 1.0, "screen_size": float(lod0.get("screen_size", 1.0)),
-                                     "file": path})
+                                     "file": path, "morph_targets": _morph_targets(asset.meshes, file_format)})
         for level in levels:
             lod_path = path if inline_lods else f"{base}_LOD{level['level']}{extension}"
             if not inline_lods:
@@ -1192,7 +1224,8 @@ def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[d
                 _write(session, target, staging / lod_path, objects, static=static)
                 manifest["files"].append(entry(lod_path, "lod", objects, level["objects"], level=level["level"]))
             manifest["lods"].append({"level": level["level"], "ratio": level["ratio"],
-                                     "screen_size": level["screen_size"], "file": lod_path})
+                                     "screen_size": level["screen_size"], "file": lod_path,
+                                     "morph_targets": _morph_targets(level["objects"], file_format)})
         if target == "UNITY" and hulls:
             collision_path = f"{stem}_Collision.fbx"
             _write(session, target, staging / collision_path, hulls, static=True)
@@ -1296,7 +1329,8 @@ def verify(manifest_path: str) -> dict[str, Any]:
     node transforms) and check it against what the manifest says the engine should find: the
     files and names are there; each mesh's size and place in engine units (a 1 m cube is 100
     units in Unreal, 1 in Unity and Godot); its marker vertex, which a wrong forward axis or a
-    mirror moves; triangle counts; LOD levels and collision hulls; the bone count and root bone;
+    mirror moves; triangle counts; LOD levels and collision hulls; each LOD level's morph targets
+    (the same names as LOD0's, else ``MORPH_MISMATCH``); the bone count and root bone;
     action files hold no mesh and their frame count. For UE5, FBX files must be in centimetres
     (UnitScaleFactor 1), which Unreal reads the same with or without "Convert Scene Unit".
 
@@ -1321,6 +1355,8 @@ def verify(manifest_path: str) -> dict[str, Any]:
 
     lod_levels: set[int] = set()
     main_nodes: set[str] = set()
+    level_morphs: dict[int, set[str]] = {}  # LOD level -> the morph targets its meshes hold
+    inline = not EXPORT_SETTINGS[target]["lod_files"]
     try:
         for item in manifest["files"]:
             relative = str(item["path"])
@@ -1350,6 +1386,8 @@ def verify(manifest_path: str) -> dict[str, Any]:
                 if not found:
                     add(relative, f"mesh {node}", False, message="no mesh node of that name")
                     continue
+                level = int(item["level"]) if item["role"] == "lod" else _inline_level(node) if inline else 0
+                level_morphs.setdefault(level, set()).update(scene.nodes[found[0]].morph_targets)
                 points = scene.world_vertices(found[0]) @ linear.T
                 add(relative, f"triangles {node}", scene.nodes[found[0]].triangles == mesh["triangles"], mesh["triangles"],
                     scene.nodes[found[0]].triangles)
@@ -1406,6 +1444,9 @@ def verify(manifest_path: str) -> dict[str, Any]:
             found_levels = len({n.rsplit("_LOD", 1)[1] for n in main_nodes
                                 if "_LOD" in n and n.rsplit("_LOD", 1)[1].isdigit()})
         add("", "lod count", found_levels == len(lods), len(lods), found_levels)
+        listed = lods[0].get("morph_targets")
+        if listed is not None:  # manifests written before levels listed their morph targets have none
+            _verify_morphs(lods, sorted(set(listed)), level_morphs, add)
     for key, relative in manifest.get("textures", {}).items():
         add(str(relative), f"texture {key}", (folder / str(relative)).is_file())
     toon = _verify_toon(folder, manifest.get("toon"), add)
@@ -1419,6 +1460,30 @@ def verify(manifest_path: str) -> dict[str, Any]:
             add(str(script), "script compiles", False, message=str(ex))
     failed = [c for c in checks if not c["ok"]]
     return {"ok": not failed, "target": target, "checks": checks, "failed": failed, "toon": toon}
+
+
+def _inline_level(node: str) -> int:
+    """The LOD level of a ``<mesh>_LOD<n>`` node (Unity's naming), 0 for any other name."""
+    stem, _, number = node.rpartition("_LOD")
+    return int(number) if stem and number.isdigit() else 0
+
+
+def _verify_morphs(lods: Sequence[Mapping[str, Any]], expected: list[str], found: Mapping[int, set[str]],
+                   add: Callable[..., None]) -> None:
+    """Check that each LOD level's meshes hold LOD0's morph targets (``expected``), no more."""
+    for entry in lods:
+        level = int(entry["level"])
+        names = sorted(found.get(level, set()))
+        missing = [n for n in expected if n not in names]
+        extra = [n for n in names if n not in expected]
+        parts = [*([f"lacks {', '.join(missing)}"] if missing else []),
+                 *([f"has {', '.join(extra)}, which LOD0 does not"] if extra else [])]
+        message = ""
+        if parts:
+            message = f"MORPH_MISMATCH: LOD{level} {'; '.join(parts)}" + (
+                " (the exporter drops the shape keys of a mesh whose modifiers it applies)" if level == 0 else
+                " (make_lods with shape_keys=True gives every level LOD0's keys)")
+        add(str(entry["file"]), "morph targets", not parts, expected, names, message)
 
 
 def _verify_toon(folder: Path, name: object, add: Callable[..., None]) -> dict[str, Any]:
