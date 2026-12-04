@@ -23,7 +23,6 @@ __all__ = (
 )
 
 import math
-from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,7 +36,7 @@ from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
 from .._result import returns
-from ..schema import suggest
+from ._args import choice, flag, mesh_object, number, with_faces
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -69,38 +68,6 @@ _SYMMETRIC = 0.8
 _COPLANAR = math.cos(math.radians(5.0))
 _AXIS_DEGREES = 2.0
 _CONFIDENT = 0.6
-
-
-def _mesh_object(obj: object) -> tuple[bpy.types.Object, bpy.types.Mesh]:
-    if not isinstance(obj, bpy.types.Object) or not isinstance(obj.data, bpy.types.Mesh):
-        raise TypeError(f"obj must be a mesh object, not {obj!r}")
-    if obj.data.is_editmode:
-        raise ValueError(f"{obj.name!r} is in Edit Mode: switch to Object Mode first")
-    return obj, obj.data
-
-
-def _with_faces(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> None:
-    if not len(mesh.polygons):
-        raise ValueError(f"{obj.name!r} has no faces")
-
-
-def _choice(name: str, value: object, choices: Sequence[str]) -> str:
-    if not isinstance(value, str) or value not in choices:
-        raise ValueError(f"{name} must be one of {', '.join(choices)}, not {value!r}{suggest(str(value), choices)}")
-    return value
-
-
-def _number(name: str, value: object, *, positive: bool = False) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) \
-            or value < 0.0 or (positive and value == 0.0):
-        raise ValueError(f"{name} must be a {'positive' if positive else 'non-negative'} number, not {value!r}")
-    return float(value)
-
-
-def _flag(name: str, value: object) -> bool:
-    if not isinstance(value, bool):
-        raise TypeError(f"{name} must be True or False, not {value!r}")
-    return value
 
 
 def _axis(name: str) -> Floats:
@@ -285,11 +252,11 @@ def clean(obj: bpy.types.Object, *, merge_distance: float = 1e-5, fill_holes: in
         "removed_duplicate_faces", "z_fighting_faces", "holes_filled", "flipped_fixed",
         "components": the connected parts after}.
     """
-    obj, mesh = _mesh_object(obj)
-    distance = _number("merge_distance", merge_distance) / _world_scale(obj)
+    obj, mesh = mesh_object(obj)
+    distance = number("merge_distance", merge_distance) / _world_scale(obj)
     if isinstance(fill_holes, bool) or not isinstance(fill_holes, int) or fill_holes < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ValueError(f"fill_holes must be a whole number of edges, at least 0, not {fill_holes!r}")
-    fighting = _flag("z_fighting", z_fighting)
+    fighting = flag("z_fighting", z_fighting)
 
     corner_verts = np.zeros(len(mesh.loops), dtype=np.int32)
     mesh.loops.foreach_get("vertex_index", corner_verts)
@@ -546,9 +513,9 @@ def symmetry(obj: bpy.types.Object, *, tolerance: float = 0.005) -> dict[str, An
         surface samples whose mirror image lies within ``tolerance`` of the surface, "axis":
         "X", "Y" or "Z" when the normal is within 2 degrees of that world axis, else None}.
     """
-    obj, mesh = _mesh_object(obj)
-    reach = _number("tolerance", tolerance, positive=True)
-    _with_faces(obj, mesh)
+    obj, mesh = mesh_object(obj)
+    reach = number("tolerance", tolerance, positive=True)
+    with_faces(obj, mesh)
     plane = _symmetry(obj, mesh, _world(obj, mesh), reach)
     index = int(np.abs(plane.normal).argmax())
     aligned = abs(float(plane.normal[index])) >= math.cos(math.radians(_AXIS_DEGREES))
@@ -679,15 +646,15 @@ def normalize(obj: bpy.types.Object, *, kind: str = "CHARACTER", up: str = "AUTO
         to 1, "height_m": the height after}, and "warning" naming the axis to pass explicitly
         when the confidence is under 0.6.
     """
-    obj, mesh = _mesh_object(obj)
-    what = _choice("kind", kind, KINDS)
-    up_name = _choice("up", up, ("AUTO", *AXES))
-    forward_name = _choice("forward", forward, ("AUTO", *AXES))
+    obj, mesh = mesh_object(obj)
+    what = choice("kind", kind, KINDS)
+    up_name = choice("up", up, ("AUTO", *AXES))
+    forward_name = choice("forward", forward, ("AUTO", *AXES))
     if up_name != "AUTO" and forward_name != "AUTO" and up_name[1] == forward_name[1]:
         raise ValueError(f"forward must be across up ({up_name}), not {forward_name!r}")
-    size = None if height is None else _number("height", height, positive=True)
-    on_ground, centred = _flag("ground", ground), _flag("center", center)
-    _with_faces(obj, mesh)
+    size = None if height is None else number("height", height, positive=True)
+    on_ground, centred = flag("ground", ground), flag("center", center)
+    with_faces(obj, mesh)
 
     world = _world(obj, mesh)
     given_up = None if up_name == "AUTO" else _axis(up_name)
@@ -772,10 +739,10 @@ def symmetrize(obj: bpy.types.Object, *, side: str = "AUTO", tolerance: float = 
         before (as ``symmetry``), "vertices", "faces": the counts after}.
     :raises ValueError: For bad options, or a mesh with shape keys (they would not be mirrored).
     """
-    obj, mesh = _mesh_object(obj)
-    which = _choice("side", side, _SIDES)
-    reach = _number("tolerance", tolerance, positive=True)
-    _with_faces(obj, mesh)
+    obj, mesh = mesh_object(obj)
+    which = choice("side", side, _SIDES)
+    reach = number("tolerance", tolerance, positive=True)
+    with_faces(obj, mesh)
     if mesh.shape_keys is not None:
         raise ValueError(f"{obj.name!r} has shape keys, which symmetrize cannot mirror: remove them first")
     world = _world(obj, mesh)
