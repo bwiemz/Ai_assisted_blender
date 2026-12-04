@@ -287,3 +287,9 @@ Six minors the final review of the minors pass deferred, fixed on fix/gap-4-revi
 - Final: Ruling: the result memo matches a dict's declaration by equality, so places declared alike (checks and failed) still share one object, and places declared differently get one copy each — cost if wrong: a caller comparing the two places by identity sees two objects.
 - Final: Ruling: hair_strand is an object's curve index (a skipped curve leaves a gap); strands given point lists number them by list position as before, and tiles are still picked per kept strand — cost if wrong: a script expecting hair_strand to run 0..N-1 without gaps sees one.
 - Final: Ruling: when undoing a failed lipsync.key itself fails, the failure becomes a note on the call's error (BaseException.add_note) and the rest of the undo still runs — cost if wrong: a caller who only reads the message, not its notes, misses that something was left behind.
+
+### Deferred minors from their review
+
+- Final: minor (deferred): error messages print a huge int in full; past 4300 digits Python's int-to-str limit raises a ValueError that names no argument (unreachable over MCP: json.loads refuses such ints); poses shows the value as inf.
+- Final: minor (deferred): whole-number arguments with no upper bound (lipsync.key start_frame=10**400) pass their type check and overflow later in float math (OverflowError; nothing is left behind).
+- Final: minor (deferred): no test ties ingest's _writes to the files a real successful run leaves in out_dir (the steps build their paths from the same helpers, so drift needs a code change).
