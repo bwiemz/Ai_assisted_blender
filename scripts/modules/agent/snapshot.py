@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from typing import Any, cast
 
 import _agent
@@ -27,7 +28,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Euler, Matrix, Vector
 
-from ._numbers import finite, shown
+from ._numbers import finite, shown, whole
 from ._posing import posing
 from ._result import returns
 from .image import grid as _image_grid
@@ -40,8 +41,11 @@ __all__ = (
     "MODES",
     "VIEWS",
     "WIRE_MIN_EDGE_PX",
+    "GBuffer",
+    "MeshTables",
     "compare",
     "expressions",
+    "gbuffer",
     "multiview",
     "poses",
     "sheet",
@@ -238,10 +242,7 @@ def _render(
     the depth where the objects cover a pixel and stays inf elsewhere.
     """
     _ = _check_name("mode", mode, MODES, "mode")
-    objs = _resolve(objects)
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    centre, radius = _world_bounds(list(framing) if framing else objs, depsgraph)
-    view_matrix, projection = _view_projection(view, centre, radius)
+    objs, depsgraph, view_matrix, projection = _frame(objects, view, framing)
 
     color = np.empty((size, size, 4), dtype=np.uint8)
     color[:, :] = [round(c * 255) for c in _BACKGROUND]
@@ -286,6 +287,202 @@ def _render(
         finally:
             obj_eval.to_mesh_clear()
     return color, wire_skipped
+
+
+def _frame(objects: Iterable[bpy.types.Object | str], view: str, framing: Sequence[bpy.types.Object] | None
+           ) -> tuple[list[bpy.types.Object], bpy.types.Depsgraph, Matrix, Matrix]:
+    """The objects with geometry, the evaluated depsgraph, and the view and projection framing them."""
+    objs = _resolve(objects)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    centre, radius = _world_bounds(list(framing) if framing else objs, depsgraph)
+    view_matrix, projection = _view_projection(view, centre, radius)
+    return objs, depsgraph, view_matrix, projection
+
+
+@dataclass(frozen=True, eq=False)
+class MeshTables:
+    """
+    One object's evaluated mesh as ``gbuffer`` drew it: copies, so values can be looked up after
+    the evaluated mesh is gone. Corners, triangles and faces are those of the evaluated mesh
+    (modifiers applied), which can differ from the object's own mesh.
+    """
+
+    name: str
+    #: Object to world, (4, 4).
+    matrix_world: npt.NDArray[np.float64]
+    #: Vertex positions in object space, (V, 3).
+    positions: npt.NDArray[np.float32]
+    #: The vertex of each face corner, (C,).
+    corner_verts: npt.NDArray[np.int32]
+    #: The corners of each triangle (``loop_triangles``' ``loops``), (T, 3).
+    corner_tris: npt.NDArray[np.int32]
+    #: The face of each triangle, (T,).
+    tri_faces: npt.NDArray[np.int32]
+    #: Corner normals in object space, custom normals included, (C, 3).
+    corner_normals: npt.NDArray[np.float32]
+    #: Each face's material slot, (F,).
+    material_indices: npt.NDArray[np.int32]
+    #: UV map name -> per-corner UVs, (C, 2).
+    uv_maps: Mapping[str, npt.NDArray[np.float32]]
+
+
+def _mesh_tables(name: str, matrix_world: Matrix, mesh: bpy.types.Mesh | None) -> MeshTables:
+    """Copy what ``GBuffer`` needs out of an evaluated mesh (None: an object that gave no mesh)."""
+    def ints(count: int, collection: Any, prop: str, width: int = 1) -> npt.NDArray[np.int32]:
+        out = np.empty(count * width, dtype=np.int32)
+        if count:
+            collection.foreach_get(prop, out)
+        return out.reshape(-1, width) if width > 1 else out
+
+    def floats(count: int, collection: Any, prop: str, width: int) -> npt.NDArray[np.float32]:
+        out = np.empty(count * width, dtype=np.float32)
+        if count:
+            collection.foreach_get(prop, out)
+        return out.reshape(-1, width)
+
+    world = np.array(matrix_world, dtype=np.float64)
+    if mesh is None:
+        return MeshTables(name, world, np.empty((0, 3), np.float32), np.empty(0, np.int32),
+                          np.empty((0, 3), np.int32), np.empty(0, np.int32), np.empty((0, 3), np.float32),
+                          np.empty(0, np.int32), {})
+    mesh.calc_loop_triangles()
+    tris, corners = len(mesh.loop_triangles), len(mesh.loops)
+    return MeshTables(
+        name=name,
+        matrix_world=world,
+        positions=floats(len(mesh.vertices), mesh.vertices, "co", 3),
+        corner_verts=ints(corners, mesh.loops, "vertex_index"),
+        corner_tris=ints(tris, mesh.loop_triangles, "loops", 3),
+        tri_faces=ints(tris, mesh.loop_triangles, "polygon_index"),
+        corner_normals=floats(len(mesh.corner_normals), mesh.corner_normals, "vector", 3),
+        material_indices=ints(len(mesh.polygons), mesh.polygons, "material_index"),
+        uv_maps={layer.name: floats(corners, layer.uv, "vector", 2) for layer in mesh.uv_layers},
+    )
+
+
+@dataclass(frozen=True, eq=False)
+class GBuffer:
+    """
+    A visibility buffer: per pixel, which object and triangle is drawn there and where on the
+    triangle, rows bottom first. Values on the meshes (UVs, normals, colours, positions) are
+    interpolated to pixels with ``corner_values``, ``point_values`` and ``face_values``; pixels
+    another object (or nothing) covers are NaN.
+    """
+
+    #: The ``loop_triangles`` index drawn at each pixel, -1 where nothing is, (H, W).
+    tri: npt.NDArray[np.int32]
+    #: Perspective-correct weights of the triangle's 2nd and 3rd corners (the 1st is 1 - both), (H, W, 2).
+    bary: npt.NDArray[np.float32]
+    #: The index into ``names`` of the object drawn at each pixel, -1 where nothing is, (H, W).
+    object: npt.NDArray[np.int32]
+    #: Normalised device depth, inf where nothing is drawn, (H, W).
+    depth: npt.NDArray[np.float32]
+    #: The drawn objects' names.
+    names: list[str]
+    #: World to camera (the camera looks down -Z).
+    view_matrix: Matrix
+    #: Camera to clip space (orthographic).
+    projection: Matrix
+    #: Each object's evaluated mesh tables, in ``names`` order.
+    meshes: tuple[MeshTables, ...]
+
+    def mask(self, index: int) -> npt.NDArray[np.bool_]:
+        """The pixels object ``index`` is drawn on, (H, W)."""
+        return self.object == self._index(index)
+
+    def corner_values(self, index: int, values: npt.ArrayLike) -> npt.NDArray[np.float64]:
+        """
+        Per-corner ``values`` of object ``index`` (one row per corner of its evaluated mesh, such
+        as UVs, custom normals or colours) interpolated to its pixels: (H, W) for (C,) values,
+        (H, W, k) for (C, k); NaN off the object.
+        """
+        tables = self.meshes[self._index(index)]
+        data = self._values(values, len(tables.corner_verts), "corner", tables.name)
+        return self._interpolate(index, data, lambda tri: tables.corner_tris[tri])
+
+    def point_values(self, index: int, values: npt.ArrayLike) -> npt.NDArray[np.float64]:
+        """``corner_values`` for per-vertex ``values`` (one row per vertex of the evaluated mesh)."""
+        tables = self.meshes[self._index(index)]
+        data = self._values(values, len(tables.positions), "vertex", tables.name)
+        return self._interpolate(index, data, lambda tri: tables.corner_verts[tables.corner_tris[tri]])
+
+    def face_values(self, index: int, values: npt.ArrayLike) -> npt.NDArray[np.float64]:
+        """Per-face ``values`` of object ``index`` at its pixels (constant over each face); NaN off it."""
+        tables = self.meshes[self._index(index)]
+        data = self._values(values, len(tables.material_indices), "face", tables.name)
+        mask = self.mask(index)
+        out = np.full(self.tri.shape + data.shape[1:], np.nan)
+        out[mask] = data[tables.tri_faces[self.tri[mask]]]
+        return out
+
+    def world_positions(self) -> npt.NDArray[np.float64]:
+        """The world-space position drawn at each pixel, (H, W, 3); NaN where nothing is drawn."""
+        out = np.full((*self.tri.shape, 3), np.nan)
+        for index, tables in enumerate(self.meshes):
+            world = tables.positions.astype(np.float64) @ tables.matrix_world[:3, :3].T + tables.matrix_world[:3, 3]
+            mask = self.mask(index)
+            out[mask] = self.point_values(index, world)[mask]
+        return out
+
+    def _index(self, index: object) -> int:
+        return whole(index, "index", low=0, high=len(self.names) - 1)
+
+    @staticmethod
+    def _values(values: npt.ArrayLike, count: int, what: str, name: str) -> npt.NDArray[np.float64]:
+        data = np.asarray(values)
+        if data.dtype.kind not in "biuf":
+            raise TypeError(f"values must be numbers, not an array of {data.dtype}")
+        if data.ndim == 0 or len(data) != count:
+            raise ValueError(f"values must have one row per {what} of {name!r}'s evaluated mesh ({count}), "
+                             f"not shape {data.shape}")
+        return data.astype(np.float64)
+
+    def _interpolate(self, index: int, data: npt.NDArray[np.float64],
+                     rows: Callable[[npt.NDArray[np.int32]], npt.NDArray[np.int32]]) -> npt.NDArray[np.float64]:
+        """``data`` rows ``rows(tri)`` (corners or vertices, (n, 3)) blended by each pixel's weights."""
+        mask = self.mask(index)
+        tri = self.tri[mask]
+        bary = self.bary[mask].astype(np.float64)
+        weights = np.column_stack((1.0 - bary[:, 0] - bary[:, 1], bary[:, 0], bary[:, 1]))
+        out = np.full(self.tri.shape + data.shape[1:], np.nan)
+        out[mask] = np.einsum("nk,nk...->n...", weights, data[rows(tri)])
+        return out
+
+
+def gbuffer(objects: Iterable[bpy.types.Object | str], view: str = "front", *, size: int = 384) -> GBuffer:
+    """
+    The visibility buffer of one view of the evaluated objects, framed as ``view_pixels`` frames
+    them, for shading on the CPU (``toon.shade``) or reading mesh values per pixel. The scene is
+    not changed.
+
+    :param objects: Objects or names; those without geometry are left out, as ``view_pixels`` does.
+    :param size: Width and height in pixels, 32 to 4096.
+    """
+    size = _check_size(size)
+    objs, depsgraph, view_matrix, projection = _frame(objects, view, None)
+    pixels = size * size
+    tri = np.full(pixels, -1, dtype=np.int32)
+    bary = np.zeros(pixels * 2, dtype=np.float32)
+    ids = np.full(pixels, -1, dtype=np.int32)
+    depth = np.full(pixels, np.inf, dtype=np.float32)
+    meshes: list[MeshTables] = []
+    for index, obj in enumerate(objs):
+        obj_eval = obj.evaluated_get(depsgraph)
+        mesh = obj_eval.to_mesh()
+        if mesh is None:
+            meshes.append(_mesh_tables(obj.name, obj_eval.matrix_world, None))
+            continue
+        try:
+            object_to_view = view_matrix @ obj_eval.matrix_world
+            _ = _agent.raster_view(mesh, _flatten(projection @ object_to_view), size, size, "DEPTH",
+                                   view_matrix=_flatten(object_to_view), depth_buffer=depth, tri_buffer=tri,
+                                   bary_buffer=bary, object_buffer=ids, id_seed=index)
+            meshes.append(_mesh_tables(obj.name, obj_eval.matrix_world, mesh))
+        finally:
+            obj_eval.to_mesh_clear()
+    return GBuffer(tri=tri.reshape(size, size), bary=bary.reshape(size, size, 2), object=ids.reshape(size, size),
+                   depth=depth.reshape(size, size), names=[obj.name for obj in objs], view_matrix=view_matrix,
+                   projection=projection, meshes=tuple(meshes))
 
 
 def _save_png(pixels: np.ndarray, filepath: str) -> None:

@@ -241,6 +241,114 @@ class RasterEdgeCaseTest(unittest.TestCase):
                                    16, 16, "CLAY", depth_buffer=depth)
 
 
+def flat(matrix: mathutils.Matrix) -> list[float]:
+    """A 4x4 matrix as 16 floats, row-major."""
+    return [v for row in matrix for v in row]
+
+
+class GBufferTest(unittest.TestCase):
+    """The visibility buffer: which triangle, where on it, and which object, per pixel."""
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_gbuffer_plane(self) -> None:
+        # Rotated as an object (not applied), so the world matrix is in play.
+        bpy.ops.mesh.primitive_plane_add(size=1.0, rotation=(math.radians(90.0), 0.0, 0.0))
+        plane = bpy.context.active_object
+        assert plane is not None and isinstance(plane.data, bpy.types.Mesh)
+        gb = agent.snapshot.gbuffer([plane], "front", size=64)
+        for name in ("tri", "object", "depth"):
+            self.assertEqual(getattr(gb, name).shape, (64, 64), name)
+        self.assertEqual(gb.bary.shape, (64, 64, 2))
+        self.assertEqual(gb.names, [plane.name])
+
+        clay = agent.snapshot.view_pixels([plane], "front", "CLAY", size=64)
+        drawn = np.any(clay != BACKGROUND, axis=2)
+        self.assertGreater(int(drawn.sum()), 1000)
+        np.testing.assert_array_equal(gb.tri >= 0, drawn)
+        np.testing.assert_array_equal(gb.mask(0), drawn)
+        np.testing.assert_array_equal(gb.object[drawn], 0)
+        self.assertTrue(np.all(gb.object[~drawn] == -1))
+
+        uvs = np.empty(len(plane.data.loops) * 2, dtype=np.float32)
+        plane.data.uv_layers["UVMap"].uv.foreach_get("vector", uvs)
+        uv = gb.corner_values(0, uvs.reshape(-1, 2))
+        self.assertEqual(uv.shape, (64, 64, 2))
+        self.assertTrue(np.all(np.isnan(uv[~drawn])))
+        # Pixel centres back to world x (the view looks along +Y, so screen right is +X).
+        to_world = np.array((gb.projection @ gb.view_matrix).inverted())
+        rows, cols = np.nonzero(drawn)
+        ndc = np.stack([(cols + 0.5) / 32.0 - 1.0, (rows + 0.5) / 32.0 - 1.0,
+                        np.zeros(len(cols)), np.ones(len(cols))])
+        world_x = (to_world @ ndc)[0]
+        np.testing.assert_allclose(uv[rows, cols, 0], world_x + 0.5, atol=1.0 / 64.0)
+
+        world = gb.world_positions()
+        self.assertEqual(world.shape, (64, 64, 3))
+        self.assertTrue(np.all(np.isnan(world[~drawn])))
+        np.testing.assert_allclose(world[drawn][:, 1], 0.0, atol=1e-5)
+        self.assertLessEqual(float(np.abs(world[drawn][:, [0, 2]]).max()), 0.5 + 1e-5)
+
+        # One face: its value is the same on every covered pixel.
+        faces = gb.face_values(0, np.array([7.0]))
+        np.testing.assert_array_equal(faces[drawn], 7.0)
+        points = gb.point_values(0, np.arange(4, dtype=np.float64))
+        self.assertTrue(np.all((points[drawn] >= 0.0) & (points[drawn] <= 3.0)))
+
+    def test_gbuffer_two_objects(self) -> None:
+        far, _mesh = add_cube(size=2.0)
+        near, _mesh = add_cube(size=1.0, location=(0.5, -2.0, 0.0))  # nearer the front camera at -Y
+        gb = agent.snapshot.gbuffer([far, near], "front", size=64)
+        self.assertEqual(gb.names, [far.name, near.name])
+        both = gb.object >= 0
+        self.assertTrue(np.any(gb.object == 0) and np.any(gb.object == 1))
+        # Where the small near cube is drawn, nothing of the far cube shows through.
+        near_only = agent.snapshot.gbuffer([near], "front", size=64)
+        self.assertGreater(int(near_only.mask(0).sum()), 50)
+        self.assertGreater(int(gb.mask(1).sum()), 50)
+        self.assertTrue(np.all(gb.object[gb.mask(1)] == 1))
+        self.assertTrue(np.all(both[gb.mask(1)]))
+
+        depth = np.full(64 * 64, np.inf, dtype=np.float32)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        for index, obj in enumerate((far, near)):
+            obj_eval = obj.evaluated_get(depsgraph)
+            mesh = obj_eval.to_mesh()
+            assert mesh is not None
+            try:
+                to_view = gb.view_matrix @ obj_eval.matrix_world
+                _ = _agent.raster_view(mesh, flat(gb.projection @ to_view), 64, 64, "DEPTH",
+                                       view_matrix=flat(to_view), depth_buffer=depth, id_seed=index)
+            finally:
+                obj_eval.to_mesh_clear()
+        np.testing.assert_array_equal(gb.depth.ravel(), depth)
+
+    def test_colour_unchanged_with_buffers(self) -> None:
+        cube, mesh = add_cube()
+        cube.rotation_euler = (0.3, 0.2, 0.5)
+        view, projection = agent.snapshot.view_matrices((-2.0, -2.0, -2.0), (2.0, 2.0, 2.0), "three_quarter")
+        to_view = view @ cube.matrix_world
+        args = (mesh, flat(projection @ to_view), 48, 48, "CLAY")
+        plain = _agent.raster_view(*args, view_matrix=flat(to_view), wire=True)
+        tri = np.full(48 * 48, -1, dtype=np.int32)
+        bary = np.zeros(48 * 48 * 2, dtype=np.float32)
+        ids = np.full(48 * 48, -1, dtype=np.int32)
+        buffered = _agent.raster_view(*args, view_matrix=flat(to_view), wire=True,
+                                      tri_buffer=tri, bary_buffer=bary, object_buffer=ids, id_seed=3)
+        self.assertEqual(plain, buffered)
+        self.assertTrue(np.all(ids[tri >= 0] == 3) and np.all(ids[tri < 0] == -1))
+        self.assertGreater(int((tri >= 0).sum()), 100)
+        self.assertLess(int(tri.max()), len(mesh.loop_triangles))
+        weights = bary.reshape(-1, 2)[tri >= 0]
+        self.assertTrue(np.all(weights >= -1e-5) and np.all(weights.sum(axis=1) <= 1.0 + 1e-5))
+        with self.assertRaises((TypeError, ValueError)):
+            _ = _agent.raster_view(*args, tri_buffer=np.full(10, -1, dtype=np.int32))
+        with self.assertRaises((TypeError, ValueError)):
+            _ = _agent.raster_view(*args, bary_buffer=np.zeros(48 * 48, dtype=np.float32))
+
+
 def ico(subdivisions: int, radius: float, z: float = 0.0) -> bpy.types.Object:
     """An icosphere (Blender's subdivisions: 2 gives 80 faces, each step four times as many)."""
     bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=subdivisions, radius=radius, location=(0.0, 0.0, z))

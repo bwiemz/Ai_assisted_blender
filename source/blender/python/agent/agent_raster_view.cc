@@ -564,7 +564,8 @@ PyDoc_STRVAR(
     py_raster_view_doc,
     ".. function:: raster_view(mesh, matrix, width, height, mode, *, view_matrix=None, "
     "attribute=None, uv_map=None, wire=False, wire_color=(0, 0, 0, 1), "
-    "background=(0.18, 0.18, 0.18, 1), color_buffer=None, depth_buffer=None, id_seed=0)\n"
+    "background=(0.18, 0.18, 0.18, 1), color_buffer=None, depth_buffer=None, id_seed=0, "
+    "tri_buffer=None, bary_buffer=None, object_buffer=None)\n"
     "\n"
     "   Rasterize a diagnostic view of a mesh on the CPU.\n"
     "\n"
@@ -581,6 +582,13 @@ PyDoc_STRVAR(
     "of a new image; pixels this mesh does not cover are left as they are.\n"
     "   :arg depth_buffer: Optional writable float32 buffer (width*height) shared between calls "
     "so several meshes composite with correct occlusion; initialise it to +inf.\n"
+    "   :arg tri_buffer: Optional writable int32 buffer (width*height): the ``loop_triangles`` "
+    "index drawn at each pixel. Like the other buffers it is written only where this mesh is "
+    "drawn (passes the depth test), so initialise it to -1.\n"
+    "   :arg bary_buffer: Optional writable float32 buffer (width*height*2): the perspective-correct "
+    "weights of the drawn triangle's 2nd and 3rd corners (the 1st is 1 - both).\n"
+    "   :arg object_buffer: Optional writable int32 buffer (width*height): ``id_seed`` where this "
+    "mesh is drawn; initialise it to -1.\n"
     "   :return: RGBA8 pixels, rows bottom first, or None when ``color_buffer`` is given.\n"
     "   :rtype: bytes | None\n");
 static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *kw)
@@ -594,6 +602,7 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
   int id_seed = 0;
   PyObject *py_wire_color = nullptr, *py_background = nullptr;
   PyObject *py_color_buffer = Py_None, *py_depth_buffer = Py_None;
+  PyObject *py_tri_buffer = Py_None, *py_bary_buffer = Py_None, *py_object_buffer = Py_None;
   static const char *kwlist[] = {"mesh",
                                  "matrix",
                                  "width",
@@ -608,10 +617,13 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
                                  "color_buffer",
                                  "depth_buffer",
                                  "id_seed",
+                                 "tri_buffer",
+                                 "bary_buffer",
+                                 "object_buffer",
                                  nullptr};
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
-                                   "OOiis|$OzzpOOOOi:raster_view",
+                                   "OOiis|$OzzpOOOOiOOO:raster_view",
                                    const_cast<char **>(kwlist),
                                    &py_mesh,
                                    &py_matrix,
@@ -626,7 +638,10 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
                                    &py_background,
                                    &py_color_buffer,
                                    &py_depth_buffer,
-                                   &id_seed))
+                                   &id_seed,
+                                   &py_tri_buffer,
+                                   &py_bary_buffer,
+                                   &py_object_buffer))
   {
     return nullptr;
   }
@@ -724,6 +739,22 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
   {
     return nullptr;
   }
+  PyBuf tri_buf, bary_buf, object_buf;
+  if (py_tri_buffer != Py_None &&
+      !tri_buf.acquire(py_tri_buffer, 'i', num_pixels, "tri_buffer", true))
+  {
+    return nullptr;
+  }
+  if (py_bary_buffer != Py_None &&
+      !bary_buf.acquire(py_bary_buffer, 'f', num_pixels * 2, "bary_buffer", true))
+  {
+    return nullptr;
+  }
+  if (py_object_buffer != Py_None &&
+      !object_buf.acquire(py_object_buffer, 'i', num_pixels, "object_buffer", true))
+  {
+    return nullptr;
+  }
   Array<uchar> own_pixels(use_color_buffer ? 0 : num_pixels * 4);
   MutableSpan<uchar> pixels = use_color_buffer ? color_buf.mutable_span<uchar>() :
                                                  own_pixels.as_mutable_span();
@@ -757,6 +788,33 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
     rasterize(sv, tris, corner_verts, clipped, vb);
     if (depth_buf.size() > 0) {
       depth_buf.mutable_span<float>().take_front(num_pixels).copy_from(vb.depth);
+    }
+    /* The visibility buffer: written where this mesh is drawn, as the colour is. */
+    if (tri_buf.size() > 0 || bary_buf.size() > 0 || object_buf.size() > 0) {
+      MutableSpan<int> tri_out = tri_buf.size() > 0 ? tri_buf.mutable_span<int>() :
+                                                      MutableSpan<int>();
+      MutableSpan<float> bary_out = bary_buf.size() > 0 ? bary_buf.mutable_span<float>() :
+                                                          MutableSpan<float>();
+      MutableSpan<int> object_out = object_buf.size() > 0 ? object_buf.mutable_span<int>() :
+                                                            MutableSpan<int>();
+      threading::parallel_for(IndexRange(num_pixels), 8192, [&](const IndexRange range) {
+        for (const int64_t i : range) {
+          const int t = vb.tri[i];
+          if (t < 0) {
+            continue;
+          }
+          if (!tri_out.is_empty()) {
+            tri_out[i] = t;
+          }
+          if (!bary_out.is_empty()) {
+            bary_out[i * 2] = vb.bary[i].x;
+            bary_out[i * 2 + 1] = vb.bary[i].y;
+          }
+          if (!object_out.is_empty()) {
+            object_out[i] = id_seed;
+          }
+        }
+      });
     }
 
     /* Island ids per vertex for ISLANDS. */
