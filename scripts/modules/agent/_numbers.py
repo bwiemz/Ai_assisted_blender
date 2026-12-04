@@ -10,7 +10,7 @@ argument, where ``math.isfinite`` and ``float`` would raise ``OverflowError``.
 
 from __future__ import annotations
 
-__all__ = ("MOST_INT", "finite", "number", "real", "shown", "whole")
+__all__ = ("MOST_INT", "as_float", "finite", "number", "real", "shown", "whole")
 
 import math
 import numbers
@@ -32,6 +32,17 @@ def finite(value: SupportsFloat | SupportsIndex) -> bool:
         return math.isfinite(value)
     except OverflowError:
         return False
+
+
+def as_float(value: SupportsFloat | SupportsIndex) -> float:
+    """
+    ``float(value)``, except that an int too large to be a float becomes inf of its sign, where
+    ``float`` raises ``OverflowError``: a finiteness check after the conversion then refuses it.
+    """
+    try:
+        return float(value)
+    except OverflowError:
+        return -math.inf if isinstance(value, numbers.Real) and value < 0 else math.inf
 
 
 def real(value: object) -> TypeGuard[numbers.Real]:

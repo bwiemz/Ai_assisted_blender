@@ -28,7 +28,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
-from ._numbers import finite, shown
+from ._numbers import as_float, finite, shown
 from ._result import returns
 from .texture._png import write_png
 
@@ -259,7 +259,7 @@ def generate(
         raise ValueError(f"cell_size must be a positive number of metres, not {shown(cell_size)}")
     if height_range is None:
         height_range = (0.0, _RELIEF[kind] * (max(width, height) - 1) * cell_size)
-    low, high = (float(v) for v in height_range)
+    low, high = (as_float(v) for v in height_range)
     if not (finite(low) and finite(high) and high >= low):
         raise ValueError(f"height_range must be finite, lowest first, not {height_range}")
     if not 1 <= octaves <= 12:

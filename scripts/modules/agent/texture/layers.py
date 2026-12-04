@@ -26,7 +26,7 @@ from typing import Any, TypeGuard
 import bpy
 import numpy as np
 
-from .._numbers import finite, shown
+from .._numbers import as_float, finite, shown
 from .._result import returns
 from ..schema import SchemaError, build_node_tree, suggest
 
@@ -128,7 +128,7 @@ class Mask:
             raise ValueError(f"mask channel must be one of R, G, B, A, not {self.channel!r}")
         if self.kind == "PROCEDURAL" and self.source not in PROCEDURALS:
             raise ValueError(f"unknown procedural {self.source!r}{suggest(self.source, PROCEDURALS)}")
-        low, high = (float(v) for v in self.levels)
+        low, high = (as_float(v) for v in self.levels)
         if not (finite(low) and finite(high) and low != high):
             raise ValueError(f"mask levels must be two different finite values, not {self.levels}")
         self.levels = (low, high)
@@ -155,7 +155,7 @@ def _numbers(value: object, counts: tuple[int, ...]) -> list[float] | None:
     items: Sequence[Any] = value
     if len(items) not in counts or not all(isinstance(v, int | float) and not isinstance(v, bool) for v in items):
         return None
-    return [float(v) for v in items]
+    return [as_float(v) for v in items]
 
 
 def _color(value: object, what: str) -> list[float]:

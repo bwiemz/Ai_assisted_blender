@@ -20,7 +20,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import bvhtree
 
-from ._numbers import number
+from ._numbers import as_float, finite, number
 
 __all__ = (
     "PROXIES",
@@ -261,8 +261,10 @@ def from_proxy(
                          "separate copy; switch to Object mode first")
     if not 0.0 <= strength <= 1.0:
         raise ValueError(f"strength must be between 0 and 1, not {strength}")
-    if radii is not None and not all(float(r) > 0.0 for r in radii):
-        raise ValueError(f"radii must be positive, not {tuple(radii)}")
+    if center is not None and not all(finite(as_float(c)) for c in center):
+        raise ValueError(f"center must be finite numbers, not {tuple(center)}")
+    if radii is not None and not all(finite(r) and r > 0.0 for r in (as_float(r) for r in radii)):
+        raise ValueError(f"radii must be positive, finite numbers, not {tuple(radii)}")
 
     weights = (_group_weights(obj, mesh, mask_group) if mask_group is not None
                else np.ones(len(mesh.vertices))) * strength

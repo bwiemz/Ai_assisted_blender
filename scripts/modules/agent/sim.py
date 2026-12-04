@@ -51,7 +51,7 @@ import numpy.typing as npt
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
-from ._numbers import finite, shown
+from ._numbers import as_float, finite, shown
 from ._result import returns
 from .garment.fabric import FABRICS, Fabric
 
@@ -477,7 +477,7 @@ class Sim:
             _ = _positive("fps", fps)
         if not isinstance(substeps, int) or isinstance(substeps, bool) or not 1 <= substeps <= 1000:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
             raise ValueError(f"substeps must be an int from 1 to 1000, not {substeps!r}")
-        values = tuple(float(g) for g in gravity)
+        values = tuple(as_float(g) for g in gravity)
         if len(values) != 3 or not all(finite(g) for g in values):
             raise ValueError(f"gravity must be three finite numbers, not {gravity!r}")
         self.fps: float | None = fps

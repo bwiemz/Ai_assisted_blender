@@ -36,7 +36,7 @@ import bpy
 import numpy as np
 from mathutils import Quaternion
 
-from ._numbers import finite, shown
+from ._numbers import as_float, finite, shown
 from ._result import returns
 from .mocap import _pose
 
@@ -542,9 +542,10 @@ def _target(obj: bpy.types.Object, pose: object, bones: Sequence[str] | None,
         for channel, value in channels.items():
             if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
                 raise TypeError(f"{name}.{channel} must be numbers, not {value!r}")
-            numbers = tuple(float(v) for v in cast(Sequence[float], value))
+            items = cast(Sequence[float], value)
+            numbers = tuple(as_float(v) for v in items)
             if not all(finite(v) for v in numbers):
-                raise ValueError(f"{name}.{channel} must be finite numbers, not {numbers!r}")
+                raise ValueError(f"{name}.{channel} must be finite numbers, not ({', '.join(shown(v) for v in items)})")
             wanted[channel] = numbers
         out[name] = wanted
     return out

@@ -509,7 +509,7 @@ def _check_size(size: object) -> int:
     if isinstance(size, bool) or not isinstance(size, int):
         raise TypeError(f"size must be an int, not {type(size).__name__}")
     if size < 32:
-        raise ValueError(f"size must be at least 32, not {size}")
+        raise ValueError(f"size must be at least 32, not {shown(size)}")
     if size > _MOST_SIZE:
         raise ValueError(f"size must be at most {_MOST_SIZE}, not {shown(size)}")
     return size

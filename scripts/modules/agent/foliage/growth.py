@@ -20,7 +20,7 @@ from typing import Final
 import numpy as np
 import numpy.typing as npt
 
-from .._numbers import finite, number, shown
+from .._numbers import as_float, finite, number, shown
 
 __all__ = (
     "CROWN_SHAPES",
@@ -86,9 +86,9 @@ class Level:
         if not 0.0 <= self.children_start < 1.0:
             raise ValueError(f"Level.children_start must be at least 0 and below 1, not {self.children_start}")
         for name in ("angle", "angle_random", "wobble"):
-            value = float(getattr(self, name))
+            value = as_float(getattr(self, name))
             if not (finite(value) and 0.0 <= value <= 180.0):
-                raise ValueError(f"Level.{name} must be 0 to 180 degrees, not {shown(value)}")
+                raise ValueError(f"Level.{name} must be 0 to 180 degrees, not {shown(getattr(self, name))}")
         if not (finite(self.ribbon_width) and self.ribbon_width >= 0.0):
             raise ValueError(f"Level.ribbon_width must be 0 or more metres, not {shown(self.ribbon_width)}")
 
@@ -154,13 +154,13 @@ class Species:
             "crown_width": (0.01, 10.0), "leaf_aspect": (0.01, 10.0),
         }
         for name, (low, high) in ranges.items():
-            value = float(getattr(self, name))
+            value = as_float(getattr(self, name))
             if not (finite(value) and low <= value <= high):
-                raise ValueError(f"Species.{name} must be {low} to {high}, not {shown(value)}")
+                raise ValueError(f"Species.{name} must be {low} to {high}, not {shown(getattr(self, name))}")
         for name in ("tip_radius", "leaf_size", "default_height"):
-            value = float(getattr(self, name))
+            value = as_float(getattr(self, name))
             if not (finite(value) and value > 0.0):
-                raise ValueError(f"Species.{name} must be above 0 metres, not {shown(value)}")
+                raise ValueError(f"Species.{name} must be above 0 metres, not {shown(getattr(self, name))}")
         if not 0 <= self.leaves_per_twig <= 1000:
             raise ValueError(f"Species.leaves_per_twig must be 0 to 1000, not {self.leaves_per_twig}")
 

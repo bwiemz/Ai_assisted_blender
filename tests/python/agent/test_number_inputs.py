@@ -9,6 +9,7 @@ allowed size" or a division by zero.
 """
 
 import ast
+import dataclasses
 import importlib
 import math
 import unittest
@@ -21,21 +22,26 @@ import bpy
 import numpy as np
 from agent import (
     _numbers,
+    anim_layers,
     dense,
+    face_sdf,
     hardsurface,
     image,
     job,
     normals,
     reference,
     scene_scale,
+    sim,
     snapshot,
     terrain,
+    texgraph,
     uv,
 )
 from agent.foliage import growth
 from agent.foliage import mesh as foliage_mesh
 from agent.garment import pattern as garment_pattern
 from agent.mocap import cleanup
+from agent.texture import LayerStack, Mask
 
 drape = importlib.import_module("agent.garment.drape")
 
@@ -54,7 +60,7 @@ def cube() -> bpy.types.Object:
     return obj
 
 
-def action() -> bpy.types.Action:
+def armature() -> bpy.types.Object:
     data = bpy.data.armatures.new("Arm")
     obj = bpy.data.objects.new("Arm", data)
     bpy.context.collection.objects.link(obj)
@@ -63,6 +69,11 @@ def action() -> bpy.types.Action:
     bone = data.edit_bones.new("root")
     bone.head, bone.tail = (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)
     _ = bpy.ops.object.mode_set(mode='OBJECT')
+    return obj
+
+
+def action() -> bpy.types.Action:
+    obj = armature()
     pose = obj.pose
     assert pose is not None
     for frame in (1, 10):
@@ -75,12 +86,32 @@ def species() -> growth.Species:
     return next(iter(growth.SPECIES.values()))
 
 
+def layer_key(pose: dict[str, dict[str, list[float]]]) -> object:
+    obj = armature()
+    _ = anim_layers.add_layer(obj, "Sway")
+    return anim_layers.key(obj, "Sway", 1, pose)
+
+
+def fill(values: dict[str, object]) -> object:
+    obj = cube()
+    material = bpy.data.materials.new("Mat")
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    mesh.materials.append(material)
+    return LayerStack.create(material).add_fill("Fill", values)
+
+
 class HelpersTest(unittest.TestCase):
     def test_finite(self) -> None:
         for value, expected in ((1.0, True), (3, True), (np.float32(2.0), True), (np.int64(4), True),
                                 (HUGE, False), (-HUGE, False), (math.inf, False), (math.nan, False)):
             with self.subTest(value=_numbers.shown(value)):
                 self.assertIs(_numbers.finite(value), expected)
+
+    def test_as_float(self) -> None:
+        for value, expected in ((2, 2.0), (np.float32(0.5), 0.5), (HUGE, math.inf), (-ABSURD, -math.inf)):
+            with self.subTest(value=_numbers.shown(value)):
+                self.assertEqual(_numbers.as_float(value), expected)
 
     def test_number(self) -> None:
         self.assertEqual(_numbers.number(np.float32(0.5), "x", low=0.0, high=1.0), 0.5)
@@ -178,8 +209,28 @@ class PublicCallsTest(unittest.TestCase):
             ("iterations", lambda: dense.smooth(cube(), None, iterations=HUGE)),
         ])
 
+    def test_numbers_inside_sequences(self) -> None:
+        """An item of a colour, range or vector past the float range is refused as a lone number is."""
+        uniform = {"nodes": {"out": {"op": "uniform", "value": [HUGE]}}, "outputs": {"out": "out"}}
+        self.check([
+            ("location", lambda: layer_key({"root": {"location": [HUGE, 0.0, 0.0]}})),
+            ("gravity", lambda: sim.Sim(gravity=(0.0, 0.0, HUGE))),
+            ("height_range", lambda: terrain.generate(16, height_range=(0.0, HUGE))),
+            ("angle", lambda: growth.Level(angle=HUGE)),
+            ("phyllotaxis", lambda: dataclasses.replace(species(), phyllotaxis=HUGE)),
+            ("tip_radius", lambda: dataclasses.replace(species(), tip_radius=HUGE)),
+            ("levels", lambda: Mask("PROCEDURAL", "GRADIENT", levels=(0.0, HUGE))),
+            ("base_color", lambda: fill({"base_color": (HUGE, 0.0, 0.0)})),
+            ("normal", lambda: fill({"normal": (0.0, HUGE, 1.0)})),
+            ("forward", lambda: face_sdf.bake(cube(), size=32, forward=(HUGE, 0.0, 0.0))),
+            ("center", lambda: normals.from_proxy(cube(), "SPHERE", center=(HUGE, 0.0, 0.0))),
+            ("radii", lambda: normals.from_proxy(cube(), center=(0.0, 0.0, 0.0), radii=(HUGE, 1.0, 1.0))),
+            ("value", lambda: texgraph.evaluate(uniform, size=16)),
+        ])
+
     def test_ints_too_long_to_print_still_name_their_argument(self) -> None:
         self.check([
+            ("size", lambda: snapshot.sheet([{"objects": [cube()], "label": "a"}], size=-ABSURD)),
             ("cell_size", lambda: terrain.generate(16, cell_size=ABSURD)),
             ("angle", lambda: agent.shapes.lathe([(0.1, 0.0), (0.2, 1.0)], angle=ABSURD)),
             ("segments", lambda: agent.shapes.lathe([(0.1, 0.0), (0.2, 1.0)], segments=ABSURD)),

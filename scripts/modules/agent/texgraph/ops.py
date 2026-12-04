@@ -20,7 +20,7 @@ import _agent
 import numpy as np
 import numpy.typing as npt
 
-from .._numbers import finite, shown
+from .._numbers import as_float, finite, shown
 from .graph import Context, Image, Input, op
 
 __all__ = ()
@@ -160,9 +160,11 @@ def _input(ctx: Context, _ins: Mapping[str, Image], f: Mapping[str, Any]) -> Ima
 @op("uniform", category="generator", fields={"value": [0.5]})
 def _uniform(ctx: Context, _ins: Mapping[str, Image], f: Mapping[str, Any]) -> Image:
     """One value everywhere: ``[v]`` for grey, ``[r, g, b]`` or ``[r, g, b, a]`` for colour."""
-    value = [float(v) for v in f["value"]]
+    value = [as_float(v) for v in f["value"]]
     if len(value) not in (1, 3, 4):
         raise ValueError(f"uniform value must hold 1, 3 or 4 numbers, not {len(value)}")
+    if not all(finite(v) for v in value):
+        raise ValueError(f"uniform value must be finite numbers, not [{', '.join(shown(v) for v in f['value'])}]")
     if len(value) == 1:
         return np.full((ctx.size, ctx.size), value[0], dtype=np.float32)
     return np.broadcast_to(np.array(value, dtype=np.float32), (ctx.size, ctx.size, len(value))).copy()

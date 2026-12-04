@@ -28,6 +28,7 @@ import numpy as np
 import numpy.typing as npt
 
 from ._images import data_image
+from ._numbers import as_float
 
 __all__ = (
     "bake",
@@ -117,7 +118,7 @@ def combine_masks(masks: Sequence[npt.ArrayLike]) -> npt.NDArray[np.float32]:
 
 
 def _unit(v: Point, what: str) -> Array:
-    a = np.array([float(x) for x in v], dtype=np.float64)
+    a = np.array([as_float(x) for x in v], dtype=np.float64)
     if a.shape != (3,) or not np.all(np.isfinite(a)) or float(np.linalg.norm(a)) < 1e-9:
         raise ValueError(f"{what} must be a non-zero 3D direction, not {tuple(v)}")
     return a / np.linalg.norm(a)
