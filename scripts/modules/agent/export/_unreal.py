@@ -5,12 +5,14 @@
 """
 The Unreal Editor Python script ``export_asset`` writes beside a UE5 export: it imports the files
 the manifest lists with the options they need, sets the LOD screen sizes, adds bone sockets and
-makes a material instance from the texture set.
+makes a material instance from the texture set, or for a toon export instances of the toon and
+outline master materials with every contract parameter.
 """
 
 from __future__ import annotations
 
 import pprint
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -33,8 +35,15 @@ DESTINATION = "/Game/@NAME@"
 #: A material with texture parameters BaseColor, Normal and ORM to make the material instance
 #: from (for example "/Game/Materials/M_Master"); empty: no material instance.
 PARENT_MATERIAL = ""
+#: The toon master materials (BlenderAgent's tools/agent/unreal/build_toon_master.py makes them).
+TOON_MATERIAL = "/Game/BlenderAgent/M_AgentToon"
+OUTLINE_MATERIAL = "/Game/BlenderAgent/M_AgentOutline"
 #: The folder holding the exported files: this script's own, else where Blender wrote them.
 FOLDER = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else @FOLDER@
+
+#: The toon contract (``<name>.toon.json``): the toon material's parameters by name; None when the
+#: export is not a toon one.
+TOON = @TOON@
 
 MANIFEST = @MANIFEST@
 
@@ -110,6 +119,9 @@ def import_textures():
         if key == "N":
             texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_NORMALMAP)
             texture.set_editor_property("srgb", False)
+        elif key == "SDF":  # a 16-bit threshold map: 8 bits would band the face shadow
+            texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_HALF_FLOAT)
+            texture.set_editor_property("srgb", False)
         elif key != "BC":
             texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_MASKS)
             texture.set_editor_property("srgb", False)
@@ -168,25 +180,17 @@ def import_animations(skeleton):
         _import(_path(animation["file"]), _fbx_options("animation", skeleton), DESTINATION + "/Animations")
 
 
-def make_material_instance(textures, mesh, kind):
-    if not PARENT_MATERIAL or not textures:
-        return None
-    parent = unreal.load_asset(PARENT_MATERIAL)
-    if parent is None:
-        unreal.log_warning("no material at %s: no material instance made" % PARENT_MATERIAL)
-        return None
-    name = "MI_" + MANIFEST["name"]
+def _material_instance(name, parent):
     if unreal.EditorAssetLibrary.does_asset_exist(DESTINATION + "/" + name):
         instance = unreal.load_asset(DESTINATION + "/" + name)
     else:
         instance = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
             name, DESTINATION, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())
     unreal.MaterialEditingLibrary.set_material_instance_parent(instance, parent)
-    for key, parameter in (("BC", "BaseColor"), ("N", "Normal"), ("ORM", "ORM")):
-        if key in textures:
-            unreal.MaterialEditingLibrary.set_material_instance_texture_parameter_value(
-                instance, parameter, textures[key])
-    unreal.EditorAssetLibrary.save_loaded_asset(instance)
+    return instance
+
+
+def _assign(mesh, kind, instance):
     if kind == "static":
         mesh.set_material(0, instance)
     else:
@@ -194,6 +198,71 @@ def make_material_instance(textures, mesh, kind):
         if materials:
             materials[0].set_editor_property("material_interface", instance)
             mesh.set_editor_property("materials", materials)
+
+
+def make_material_instance(textures, mesh, kind):
+    if not PARENT_MATERIAL or not textures:
+        return None
+    parent = unreal.load_asset(PARENT_MATERIAL)
+    if parent is None:
+        unreal.log_warning("no material at %s: no material instance made" % PARENT_MATERIAL)
+        return None
+    instance = _material_instance("MI_" + MANIFEST["name"], parent)
+    for key, parameter in (("BC", "BaseColor"), ("N", "Normal"), ("ORM", "ORM")):
+        if key in textures:
+            unreal.MaterialEditingLibrary.set_material_instance_texture_parameter_value(
+                instance, parameter, textures[key])
+    unreal.EditorAssetLibrary.save_loaded_asset(instance)
+    _assign(mesh, kind, instance)
+    return instance
+
+
+def make_toon_instances(textures, mesh, kind):
+    """MI_<name> from TOON_MATERIAL with every contract parameter, on the mesh, and
+    MI_<name>_Outline from OUTLINE_MATERIAL as its overlay material. None without the master."""
+    library = unreal.MaterialEditingLibrary
+    parent = unreal.load_asset(TOON_MATERIAL)
+    if parent is None:
+        unreal.log_warning("no toon master at %s: keeping the PBR material instance" % TOON_MATERIAL)
+        return None
+    by_file = {MANIFEST["textures"][key]: texture for key, texture in textures.items()}
+    instance = _material_instance("MI_" + MANIFEST["name"], parent)
+    for name, entry in TOON["textures"].items():
+        texture = by_file.get(entry["file"])
+        if texture is None:
+            unreal.log_warning("toon texture %s (%s) was not imported" % (name, entry["file"]))
+            continue
+        library.set_material_instance_texture_parameter_value(instance, name, texture)
+    for name, value in TOON["scalars"].items():
+        library.set_material_instance_scalar_parameter_value(instance, name, float(value))
+    for name, value in TOON["vectors"].items():
+        library.set_material_instance_vector_parameter_value(instance, name, unreal.LinearColor(*value))
+    for name, value in TOON["flags"].items():
+        library.set_material_instance_static_switch_parameter_value(instance, name, bool(value))
+    library.update_material_instance(instance)
+    unreal.EditorAssetLibrary.save_loaded_asset(instance)
+    _assign(mesh, kind, instance)
+    outline_parent = unreal.load_asset(OUTLINE_MATERIAL)
+    if outline_parent is None:
+        unreal.log_warning("no outline master at %s: no outline overlay" % OUTLINE_MATERIAL)
+        return instance
+    outline = _material_instance("MI_" + MANIFEST["name"] + "_Outline", outline_parent)
+    library.set_material_instance_scalar_parameter_value(outline, "OutlineWidth",
+                                                         float(TOON["scalars"]["OutlineWidth"]))
+    library.set_material_instance_vector_parameter_value(outline, "OutlineColor",
+                                                         unreal.LinearColor(*TOON["vectors"]["OutlineColor"]))
+    library.update_material_instance(outline)
+    unreal.EditorAssetLibrary.save_loaded_asset(outline)
+    try:
+        if kind == "static":  # 5.9: an overlay per material slot
+            materials = list(mesh.get_editor_property("static_materials"))
+            for material in materials:
+                material.set_editor_property("overlay_material_interface", outline)
+            mesh.set_editor_property("static_materials", materials)
+        else:
+            mesh.set_overlay_material(outline)
+    except Exception as ex:  # not exposed the same way in every 5.x release
+        unreal.log_warning("set the overlay material of %s to %s by hand (%s)" % (mesh.get_name(), outline.get_name(), ex))
     return instance
 
 
@@ -207,7 +276,8 @@ def main():
     if kind == "skeletal":
         add_bone_sockets(mesh)
         import_animations(mesh.get_editor_property("skeleton"))
-    make_material_instance(textures, mesh, kind)
+    if TOON is None or make_toon_instances(textures, mesh, kind) is None:
+        make_material_instance(textures, mesh, kind)
     unreal.EditorAssetLibrary.save_loaded_asset(mesh)
     unreal.log("imported %s into %s" % (MANIFEST["name"], DESTINATION))
 
@@ -216,9 +286,14 @@ main()
 '''
 
 
-def unreal_script(manifest: Mapping[str, Any], folder: str) -> str:
-    """The import script for ``manifest`` (written to ``folder``), as text."""
-    name = str(manifest["name"])
-    data = pprint.pformat(dict(manifest), width=100, sort_dicts=False)
-    # The manifest goes in last, so nothing in it is taken for a placeholder.
-    return _TEMPLATE.replace("@NAME@", name).replace("@FOLDER@", repr(folder)).replace("@MANIFEST@", data)
+def unreal_script(manifest: Mapping[str, Any], folder: str, toon: Mapping[str, Any] | None = None) -> str:
+    """The import script for ``manifest`` (written to ``folder``), as text; with ``toon`` (the
+    toon contract), it makes the toon material instances."""
+    values = {
+        "NAME": str(manifest["name"]),
+        "FOLDER": repr(folder),
+        "TOON": "None" if toon is None else pprint.pformat(dict(toon), width=100, sort_dicts=False),
+        "MANIFEST": pprint.pformat(dict(manifest), width=100, sort_dicts=False),
+    }
+    # One pass, so nothing a value holds is taken for a placeholder.
+    return re.sub(r"@(NAME|FOLDER|TOON|MANIFEST)@", lambda match: values[match.group(1)], _TEMPLATE)

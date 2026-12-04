@@ -13,6 +13,7 @@ files back and check.
 
 from __future__ import annotations
 
+import importlib
 import json
 import math
 import os
@@ -30,6 +31,7 @@ from bpy_extras import anim_utils
 
 from .._result import returns
 from ..anim_layers import BASE, layer_of, unmerged
+from ..normals import smooth_normals_to_attribute
 from ..texture.layers import CHANNELS
 from ..texture.pack import export_texture_set, pack
 from ._read import FileScene
@@ -49,7 +51,7 @@ from .checks import (
 from .collision import COLLISION_KINDS, add_socket, make_collision, socket_args
 from .lod import make_lods
 
-__all__ = ("EXPORT_SETTINGS", "MANIFEST_FORMAT", "export_asset", "verify")
+__all__ = ("EXPORT_SETTINGS", "MANIFEST_FORMAT", "export_asset", "to_engine", "verify")
 
 MANIFEST_FORMAT = "agent.export/1"
 
@@ -349,7 +351,15 @@ def _rest_mesh(obj: bpy.types.Object) -> tuple[np.ndarray, int]:
     return positions.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3], triangles
 
 
-def _to_engine(target: str) -> np.ndarray:
+def to_engine(target: str) -> np.ndarray:
+    """
+    The 3×3 matrix taking Blender world coordinates (metres, Z up) to ``target``'s (its axes and
+    units: ``EXPORT_SETTINGS``' ``blender_to_engine`` rows times ``per_meter``). Every file
+    written for an engine converts through it.
+
+    :param target: ``UE5``, ``UNITY`` or ``GODOT``.
+    :raises KeyError: For another target.
+    """
     settings = EXPORT_SETTINGS[target]
     return np.array(settings["blender_to_engine"], dtype=np.float64) * float(settings["per_meter"])
 
@@ -362,7 +372,7 @@ def _expect_mesh(obj: bpy.types.Object, node: str, target: str) -> dict[str, Any
     out: dict[str, Any] = {"node": node, "object": obj.name, "triangles": triangles}
     if len(world) == 0:
         return out
-    engine = world @ _to_engine(target).T
+    engine = world @ to_engine(target).T
     span = float(np.max(np.ptp(world, axis=0))) or 1.0
     rounded = np.round(world / (span * 1e-6))
     marker = int(np.lexsort((-rounded[:, 0], -rounded[:, 2], rounded[:, 1]))[0])
@@ -409,6 +419,14 @@ class _Session:
         self.names: list[tuple[bpy.types.Object, str]] = []
         self.hidden: dict[bpy.types.Object, tuple[bool, bool, bool]] = {}
         self.animation: tuple[bpy.types.Object, bool, Any, Any, bool] | None = None
+        #: Steps putting back what the export changed on its own (``later``), run last first.
+        self.undo: list[Callable[[], object]] = []
+        #: A toon export: FBX colours as stored, the active one first (the outline normals).
+        self.toon: bool = False
+
+    def later(self, step: Callable[[], object]) -> None:
+        """Run ``step`` in ``restore``: register it before making the change it undoes."""
+        self.undo.append(step)
 
     def rename(self, obj: bpy.types.Object, name: str) -> None:
         if obj.name == name:
@@ -472,6 +490,8 @@ class _Session:
             except Exception as ex:  # noqa: BLE001 - every step runs; the first failure is raised below
                 errors.append(ex)
 
+        for step in reversed(self.undo):
+            attempt(step)
         attempt(self._restore_animation)
         attempt(lambda: setattr(self.scene, "frame_start", self.frames[0]))
         attempt(lambda: setattr(self.scene, "frame_end", self.frames[1]))
@@ -534,6 +554,10 @@ def _write(session: _Session, target: str, path: Path, objects: Sequence[bpy.typ
                                          **settings["gltf"]), path)
         return
     options = dict(settings["fbx"])
+    if session.toon:
+        # The outline normals (0.5 n + 0.5) as stored, and first: Unreal reads one colour set.
+        options["colors_type"] = 'LINEAR'
+        options["prioritize_active_color"] = True
     if not static:
         options["bake_space_transform"] = False  # Blender's exporter does not support it with armatures
     types = cast(Any, {obj.type for obj in objects})  # the operator's enum set: object types
@@ -557,7 +581,7 @@ def _png_header(path: Path) -> tuple[int, int, int]:
     return int(width), int(height), int(head[24])
 
 
-def _textures(textures: object, target: str, stem: str, folder: Path) -> dict[str, str]:
+def _textures(textures: object, target: str, stem: str, folder: Path, preset: str = "UE_STANDARD") -> dict[str, str]:
     """Write the engine's texture set into ``folder``: map name to file name."""
     if textures is None:
         return {}
@@ -571,7 +595,7 @@ def _textures(textures: object, target: str, stem: str, folder: Path) -> dict[st
     if "base_color" not in paths:
         raise ValueError("a texture set needs the base_color map")
     if target == "UE5":
-        written = export_texture_set(paths, str(folder), stem, preset="UE_STANDARD")
+        written = export_texture_set(paths, str(folder), stem, preset=preset)
         return {key: Path(path).name for key, path in written.items()}
     for key, value in paths.items():
         if key not in CHANNELS:
@@ -598,6 +622,206 @@ def _textures(textures: object, target: str, stem: str, folder: Path) -> dict[st
         _ = pack(sources, layout, str(folder / file_name), size=(width, height), bit_depth=depth, invert=invert)
         out[suffix] = file_name
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Toon
+
+
+#: UV maps an engine mesh may have (Unreal's MAX_MESH_TEXTURE_COORDS_MD, Blender's limit too).
+_MOST_UV_MAPS = 8
+
+
+@dataclass
+class _Toon:
+    """A toon export: each mesh's ``ToonSettings``, the mesh whose settings make the asset's
+    contract (the first with a face SDF, else the first), that contract, and the UV channel of
+    the face mask (-1 without one), set while exporting."""
+
+    settings: dict[bpy.types.Object, Any]
+    primary: bpy.types.Object
+    contract: dict[str, Any]
+    mask_index: int = -1
+
+
+def _toon_module() -> Any:
+    """``agent.toon``, imported when used: it imports this package for the engine axes."""
+    return importlib.import_module("..toon", __package__)
+
+
+def _toon_check(meshes: Sequence[bpy.types.Object], textures: object, target: str) -> tuple[_Toon, dict[str, str]]:
+    """
+    Check a toon export before anything is made: every mesh set up, the images the contract
+    needs on disk. Returns the plan, and the baked maps with ``face_sdf`` taken from the SDF
+    image's file when not given.
+    """
+    if target != "UE5":
+        raise ValueError(f"toon=True exports for UE5 only (the M_AgentToon master material), not {target}")
+    if textures is None:
+        raise ValueError("toon=True needs textures: the baked maps (base_color; face_sdf for a face SDF)")
+    if not isinstance(textures, Mapping):
+        raise TypeError(f"textures must map baked channels to files, not {type(textures).__name__}")
+    maps = {str(k): v for k, v in cast(Mapping[object, Any], textures).items()}
+    toon = _toon_module()
+    settings: dict[bpy.types.Object, Any] = {}
+    for mesh in meshes:
+        found: Any = toon.settings_of(mesh)
+        if found is None:
+            raise ValueError(f"toon=True: {mesh.name!r} has no toon settings: agent.toon.setup it first")
+        settings[mesh] = found
+    primary = next((m for m in meshes if settings[m].sdf is not None and settings[m].face_group is not None), meshes[0])
+    contract = cast(dict[str, Any], toon.contract(primary, target=target))
+    for key, entry in cast(dict[str, dict[str, Any]], contract["textures"]).items():
+        if key in ("BaseColor", "ILM") or (key == "SDF" and "face_sdf" in maps):
+            continue  # from the texture set
+        file = str(entry["file"])
+        if not file or not Path(file).is_file():
+            hint = " or pass its baked file as textures['face_sdf']" if key == "SDF" else ""
+            raise ValueError(f"toon=True: the {key} image of {primary.name!r} is not on disk "
+                             f"({file or 'never saved'}): save it{hint}")
+        if key == "SDF":
+            maps["face_sdf"] = file
+    if contract["flags"]["FaceSDF"]:
+        full = [m.name for m in meshes if len(cast(bpy.types.Mesh, m.data).uv_layers) >= _MOST_UV_MAPS]
+        if full:
+            raise ValueError(f"toon=True: {', '.join(map(repr, full))} has {_MOST_UV_MAPS} UV maps already: the "
+                             "face mask needs one more")
+    return _Toon(settings, primary, contract), maps
+
+
+def _pause_outlines(session: _Session, objects: Sequence[bpy.types.Object]) -> None:
+    """Leave toon outline shells (``agent.toon``'s modifier) out of the files."""
+    toon = _toon_module()
+    for obj in objects:
+        modifier = cast(bpy.types.Modifier | None, toon.outline_modifier(obj))
+        if modifier is not None and modifier.show_viewport:
+            session.later(lambda modifier=modifier: setattr(modifier, "show_viewport", True))
+            modifier.show_viewport = False
+
+
+def _bake_outline_normals(session: _Session, obj: bpy.types.Object, settings: Any) -> None:
+    """Smooth outline normals in the colour attribute the settings name (``OutlineNormal``
+    without one), made the active colour so the file carries it first; put back afterwards."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    name = str(settings.outline_attribute or "OutlineNormal")
+    colors = mesh.color_attributes
+    active, default = colors.active_color_name, colors.default_color_name
+    def named() -> bpy.types.Attribute | None:
+        return next((attribute for attribute in mesh.attributes if attribute.name == name), None)
+
+    old = named()
+    existed = old is not None
+    saved: np.ndarray | None = None
+    if isinstance(old, bpy.types.FloatColorAttribute) and old.domain == 'CORNER':
+        saved = np.empty(len(old.data) * 4, dtype=np.float32)
+        old.data.foreach_get("color", saved)
+
+    def put_back() -> None:
+        attribute = named()
+        if not existed and attribute is not None:
+            mesh.attributes.remove(attribute)
+        elif saved is not None and isinstance(attribute, bpy.types.FloatColorAttribute):
+            attribute.data.foreach_set("color", saved)
+        if active:
+            colors.active_color_name = active
+        if default:
+            colors.default_color_name = default
+
+    session.later(put_back)
+    try:
+        _ = smooth_normals_to_attribute(obj, name=name, uv_map=settings.uv_map, for_unreal=True)
+    except ValueError as ex:
+        raise ValueError(f"toon=True: the outline normals of {obj.name!r}: {ex}") from ex
+    colors.active_color_name = name
+
+
+def _group_weights(obj: bpy.types.Object, group_name: str | None) -> np.ndarray:
+    """Each vertex's weight in vertex group ``group_name`` (0 outside it, or without it)."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    weights = np.zeros(len(mesh.vertices), dtype=np.float64)
+    group = obj.vertex_groups.get(group_name) if group_name else None
+    if group is None:
+        return weights
+    index = group.index
+    for vertex in mesh.vertices:
+        for element in vertex.groups:
+            if element.group == index:
+                weights[vertex.index] = element.weight
+                break
+    return weights
+
+
+def _bake_face_mask(session: _Session, obj: bpy.types.Object, settings: Any, index: int) -> None:
+    """The face group's weight as the u of UV map ``FaceMask`` at channel ``index`` (empty maps
+    pad up to it); removed afterwards."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    layers = mesh.uv_layers
+    active = layers.active.name if layers.active is not None else None
+    render = next((layer.name for layer in layers if layer.active_render), None)
+    added: list[str] = []
+
+    def put_back() -> None:
+        for name in reversed(added):
+            layer = layers.get(name)
+            if layer is not None:
+                layers.remove(layer)
+        if active is not None and layers.get(active) is not None:
+            layers.active = layers[active]
+        if render is not None and layers.get(render) is not None:
+            layers[render].active_render = True
+
+    session.later(put_back)
+    toon = _toon_module()
+    while len(layers) <= index:
+        made = layers.new(name=f"{toon.FACE_MASK_UV}Pad" if len(layers) < index else str(toon.FACE_MASK_UV),
+                          do_init=False)
+        if made is None:
+            raise ValueError(f"toon=True: {obj.name!r} has no room for the face mask UV map (at most {_MOST_UV_MAPS})")
+        added.append(made.name)
+    corner_verts = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corner_verts)
+    uv = np.zeros((len(mesh.loops), 2), dtype=np.float64)
+    uv[:, 0] = _group_weights(obj, settings.face_group)[corner_verts]
+    layers[added[-1]].uv.foreach_set("vector", uv.reshape(-1))
+
+
+def _prepare_toon(session: _Session, toon: _Toon, pairs: Sequence[tuple[bpy.types.Object, bpy.types.Object]]) -> None:
+    """Bake what the toon material reads into each exported mesh (``pairs``: the object and the
+    asset mesh whose settings it takes, a LOD level its source's): the outline normals, and for
+    a face SDF the face mask, at one UV channel for all."""
+    session.toon = True
+    if toon.contract["flags"]["FaceSDF"]:
+        toon.mask_index = max(len(cast(bpy.types.Mesh, obj.data).uv_layers) for obj, _ in pairs)
+        if toon.mask_index >= _MOST_UV_MAPS:
+            raise ValueError(f"toon=True: a mesh has {_MOST_UV_MAPS} UV maps already: the face mask needs one more")
+    for obj, source in pairs:
+        settings = toon.settings[source]
+        _bake_outline_normals(session, obj, settings)
+        if toon.mask_index >= 0:
+            _bake_face_mask(session, obj, settings, toon.mask_index)
+
+
+def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path) -> dict[str, Any]:
+    """The asset's toon contract with its own files (the texture set's, and copies of the other
+    images, added to ``textures``), written as ``<stem>.toon.json`` in ``staging``."""
+    source = cast(dict[str, dict[str, Any]], toon.contract["textures"])
+    files: dict[str, dict[str, Any]] = {"BaseColor": {"file": textures["BC"], "srgb": True},
+                                        "ILM": {"file": textures["ILM"], "srgb": False}}
+    if "SDF" in source:
+        files["SDF"] = {"file": textures["SDF"], "srgb": False}
+    for key, entry in source.items():
+        if key in files:
+            continue
+        original = Path(str(entry["file"]))
+        name = f"T_{stem}_{key}{original.suffix.lower() or '.png'}"
+        _ = shutil.copyfile(original, staging / name)
+        textures[key] = name
+        files[key] = {"file": name, "srgb": bool(entry["srgb"])}
+    data = {**toon.contract, "textures": files,
+            "scalars": {**toon.contract["scalars"], "FaceMaskUV": float(toon.mask_index)},
+            "flags": {**toon.contract["flags"], "OutlineFromVertexColor": True}}
+    (staging / f"{stem}.toon.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return data
 
 
 # ---------------------------------------------------------------------------------------------
@@ -711,7 +935,7 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
         keep = {item.name for item in staging.iterdir()}
         listed = [*(str(f.get("path", "")) for f in previous.get("files", []) if isinstance(f, dict)),
                   *(str(t) for t in cast(dict[str, Any], previous.get("textures") or {}).values()),
-                  str(previous.get("script") or "")]
+                  str(previous.get("script") or ""), str(previous.get("toon") or "")]
         for name in listed:
             if name and name not in keep and Path(name).name == name:  # a bare file name in this folder
                 stale.append(folder / name)
@@ -726,7 +950,7 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
 
 
 @returns("format", "target", "name", "kind", "blender", "fps", "units", "axes", "files", "lods",
-          "collision", "sockets", "animations", "textures", "issues", "manifest_path", optional=("script",),
+          "collision", "sockets", "animations", "textures", "issues", "manifest_path", optional=("script", "toon"),
           nested={"units": ("per_meter",), "axes": ("front", "up"), "lods": ("level", "ratio", "screen_size", "file"),
                   "collision": ("name", "kind", "of"), "animations": ("action", "file", "frames", "start", "end"),
                   "textures": ("*",), "issues": ("code", "object", "message", "fix", "data")})
@@ -742,6 +966,7 @@ def export_asset(
     animations: Sequence[str] | bool | None = None,
     textures: Mapping[str, str] | None = None,
     check_first: bool = True,
+    toon: bool = False,
 ) -> dict[str, Any]:
     """
     Write an asset the way ``target``'s importer takes it (``EXPORT_SETTINGS`` says how), with
@@ -758,7 +983,10 @@ def export_asset(
       sockets; ``..._LOD<n>.fbx`` per LOD level; ``A_<action>.fbx`` per action; ``T_<name>_BC``,
       ``_N`` (DirectX) and ``_ORM.png``; ``import_<name>.py``, an Unreal Editor script that imports
       it all with the right options, sets LOD screen sizes, adds bone sockets and makes a material
-      instance.
+      instance. With ``toon``: the ``UE_ANIME`` texture set (adding ``_ILM``, and ``_SDF`` for a
+      face SDF), ``<name>.toon.json`` (``agent.toon.contract`` with these files), and a script
+      that makes ``MI_<name>`` from ``M_AgentToon`` with every contract parameter and
+      ``MI_<name>_Outline`` from ``M_AgentOutline`` as the mesh's overlay material.
     - UNITY: ``<name>.fbx`` with the LOD levels as ``<mesh>_LOD<n>`` (Unity's LOD Group naming)
       and sockets; ``<name>_Collision.fbx`` (convex mesh collider shapes); ``<name>@<action>.fbx``
       per action; ``<name>_Albedo``, ``_Normal`` (OpenGL) and ``_MaskMap.png`` (metallic,
@@ -787,9 +1015,18 @@ def export_asset(
     :param check_first: Run ``check`` and refuse issues the engine would show broken (negative
         scale, several root bones, too many influences; ``fix`` mends the last); the rest go in
         the manifest's ``issues``.
+    :param toon: UE5 only. Export for the toon master material: every mesh needs
+        ``agent.toon.setup``, and ``textures`` the baked maps (the face SDF's ``face_sdf``, else
+        its image's file). The asset's contract is that of its first mesh with a face SDF, else
+        its first. In the files (not in the scene) each mesh, LOD levels too, carries its
+        smooth outline normals as its first colour set (``normals.smooth_normals_to_attribute``,
+        written as stored) and, for a face SDF, the face group's weight as the u of UV map
+        ``FaceMask``, at the contract's ``FaceMaskUV`` channel on every mesh (empty maps pad
+        up to it). Outline shells are never written, toon or not.
     :return: The manifest, with ``manifest_path``: ``format``, ``target``, ``name``, ``kind``,
         ``blender``, ``fps``, ``units``, ``axes``, ``files``, ``lods``, ``collision``,
-        ``sockets``, ``animations``, ``textures``, ``issues``, and ``script`` for UE5.
+        ``sockets``, ``animations``, ``textures``, ``issues``, ``script`` for UE5, and ``toon``
+        (the contract's file) with ``toon``.
     """
     if not isinstance(target, str) or target.upper() not in TARGETS:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise ValueError(f"target must be one of {', '.join(TARGETS)}, not {target!r}")
@@ -798,8 +1035,13 @@ def export_asset(
         raise ValueError(f"out_dir must name a folder, not {out_dir!r}")
     if not isinstance(cast(object, check_first), bool):  # MCP callers send any JSON type
         raise TypeError(f"check_first must be true or false, not {check_first!r}")
+    if not isinstance(cast(object, toon), bool):  # MCP callers send any JSON type
+        raise TypeError(f"toon must be true or false, not {toon!r}")
     _unit_settings(bpy.context.scene)
     asset = _gather(objects)
+    plan: _Toon | None = None
+    if toon:
+        plan, textures = _toon_check(asset.meshes, textures, target)
     stem = _asset_name(name, asset)
     actions = _actions(asset, animations)
     requested = _requested(asset, lods, collision, sockets)
@@ -822,12 +1064,16 @@ def export_asset(
     folder.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".agent_export_", dir=folder))
     try:
-        manifest = _export(asset, target, stem, staging, levels, hulls, socket_objects, actions)
-        manifest["textures"] = _textures(textures, target, stem, staging)
+        manifest = _export(asset, target, stem, staging, levels, hulls, socket_objects, actions, plan)
+        manifest["textures"] = _textures(textures, target, stem, staging, "UE_STANDARD" if plan is None else "UE_ANIME")
+        contract = None if plan is None else _write_toon(plan, manifest["textures"], stem, staging)
+        if contract is not None:
+            manifest["toon"] = f"{stem}.toon.json"
         manifest["issues"] = [issue.as_dict() for issue in issues]
         if target == "UE5":
             manifest["script"] = f"import_{stem}.py"
-            (staging / manifest["script"]).write_text(unreal_script(manifest, str(folder)), encoding="utf-8")
+            (staging / manifest["script"]).write_text(unreal_script(manifest, str(folder), toon=contract),
+                                                      encoding="utf-8")
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         _publish(staging, folder, manifest)
     finally:
@@ -837,7 +1083,7 @@ def export_asset(
 
 def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[dict[str, Any]],
             hulls: list[bpy.types.Object], socket_objects: list[bpy.types.Object],
-            actions: list[tuple[bpy.types.Action, bpy.types.ActionSlot]]) -> dict[str, Any]:
+            actions: list[tuple[bpy.types.Action, bpy.types.ActionSlot]], toon: _Toon | None = None) -> dict[str, Any]:
     settings = EXPORT_SETTINGS[target]
     file_format = str(settings["format"])
     extension = ".glb" if file_format == "GLTF" else ".fbx"
@@ -859,6 +1105,12 @@ def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[d
     }
     session = _Session()
     try:
+        # Each mesh written, LOD levels too, with the asset mesh whose settings it takes.
+        pairs = [*((m, m) for m in asset.meshes),
+                 *((obj, m) for level in levels for m, obj in zip(asset.meshes, level["objects"], strict=True))]
+        _pause_outlines(session, [obj for obj, _ in pairs])
+        if toon is not None:
+            _prepare_toon(session, toon, pairs)
         names: dict[bpy.types.Object, str] = {}
         armature_node = settings["armature_node"] if armature is not None else None
         if (target == "UE5" and armature is not None and isinstance(armature.data, bpy.types.Armature)
@@ -1007,12 +1259,15 @@ def _manifest(path: Path) -> dict[str, Any]:
         _ = _bare(name, f"texture {key!r}")
     if manifest.get("script"):
         _ = _bare(manifest["script"], "the import script")
+    if manifest.get("toon"):
+        _ = _bare(manifest["toon"], "the toon contract")
     return manifest
 
 
-@returns("ok", "target", "checks", "failed",
+@returns("ok", "target", "checks", "failed", "toon",
           nested={"checks": ("file", "check", "ok", "expected", "found", "message"),
-                  "failed": ("file", "check", "ok", "expected", "found", "message")})
+                  "failed": ("file", "check", "ok", "expected", "found", "message"),
+                  "toon": ("present", "missing_textures")})
 def verify(manifest_path: str) -> dict[str, Any]:
     """
     Read every file ``manifest_path`` lists back as the engine's importer reads it (axes, units,
@@ -1023,8 +1278,12 @@ def verify(manifest_path: str) -> dict[str, Any]:
     action files hold no mesh and their frame count. For UE5, FBX files must be in centimetres
     (UnitScaleFactor 1), which Unreal reads the same with or without "Convert Scene Unit".
 
+    A toon export's contract (``toon``) must be readable, and every texture it names present.
+
     :return: ``ok``, and ``checks`` (each ``file``, ``check``, ``ok``, ``expected``, ``found``,
-        ``message``) with ``failed`` the ones that did not pass.
+        ``message``) with ``failed`` the ones that did not pass; ``toon``: ``present`` (the
+        manifest lists a toon contract and it reads) and ``missing_textures`` (its texture files
+        not in the folder).
     """
     if not isinstance(cast(object, manifest_path), str):  # MCP callers send any JSON type
         raise TypeError(f"manifest_path must be a path, not {type(manifest_path).__name__}")
@@ -1127,6 +1386,7 @@ def verify(manifest_path: str) -> dict[str, Any]:
         add("", "lod count", found_levels == len(lods), len(lods), found_levels)
     for key, relative in manifest.get("textures", {}).items():
         add(str(relative), f"texture {key}", (folder / str(relative)).is_file())
+    toon = _verify_toon(folder, manifest.get("toon"), add)
     script = manifest.get("script")
     if script:
         script_path = folder / str(script)
@@ -1136,4 +1396,22 @@ def verify(manifest_path: str) -> dict[str, Any]:
         except (OSError, SyntaxError) as ex:
             add(str(script), "script compiles", False, message=str(ex))
     failed = [c for c in checks if not c["ok"]]
-    return {"ok": not failed, "target": target, "checks": checks, "failed": failed}
+    return {"ok": not failed, "target": target, "checks": checks, "failed": failed, "toon": toon}
+
+
+def _verify_toon(folder: Path, name: object, add: Callable[..., None]) -> dict[str, Any]:
+    """Check the toon contract ``name`` (None: the export has none) and its textures."""
+    if not name:
+        return {"present": False, "missing_textures": []}
+    path = folder / str(name)
+    try:
+        loaded = cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))
+        # A malformed contract raises KeyError, TypeError or AttributeError here.
+        textures = cast(dict[str, dict[str, Any]], loaded["textures"])
+        files = [_bare(entry["file"], f"toon texture {key!r}") for key, entry in textures.items()]
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError, AttributeError) as ex:
+        add(str(name), "toon contract", False, message=f"cannot read the toon contract: {ex}")
+        return {"present": False, "missing_textures": []}
+    missing = sorted(file for file in files if not (folder / file).is_file())
+    add(str(name), "toon textures", not missing, [], missing, "texture files the toon contract names")
+    return {"present": True, "missing_textures": missing}

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from .checks import MAX_INFLUENCES, TARGETS, UE_ROOT, Issue, check, fix
 from .collision import COLLISION_KINDS, add_socket, make_collision
-from .engines import EXPORT_SETTINGS, MANIFEST_FORMAT, export_asset, verify
+from .engines import EXPORT_SETTINGS, MANIFEST_FORMAT, export_asset, to_engine, verify
 from .lod import lod_record, make_lods, triangle_count
 from .materialx import TEXTURE_KEYS, export_materialx
 
@@ -35,6 +35,7 @@ __all__ = (
     "lod_record",
     "make_collision",
     "make_lods",
+    "to_engine",
     "triangle_count",
     "verify",
 )

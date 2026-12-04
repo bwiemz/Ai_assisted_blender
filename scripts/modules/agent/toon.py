@@ -11,7 +11,9 @@ the engine material shades it.
 ``setup`` gives an object a toon material built around one shared shader group, ``AgentToon``,
 and an inverted-hull outline (the ``AgentOutline`` Geometry Nodes modifier). Its settings
 (``ToonSettings``) are stored on the object as JSON, so any later step reads them back with
-``settings_of``. ``light`` makes the one sun every toon material follows.
+``settings_of``. ``light`` makes the one sun every toon material follows. ``contract`` is what
+an engine's toon material needs to shade the object the same way, by parameter name
+(``agent.export.export_asset(toon=True)`` writes it beside the asset).
 
 The shading, in world space (N the shading normal, L toward the light, V toward the viewer;
 ``smoothstep(a, b, x)`` as GLSL's, ILM channels from the ``ANIME_LIGHTMAP`` packing):
@@ -46,15 +48,20 @@ from mathutils import Vector
 
 from ._numbers import number, shown, whole
 from ._result import returns
+from .export import EXPORT_SETTINGS, TARGETS, to_engine
 from .schema import build_node_tree, suggest
 from .snapshot import BACKGROUND, SKIP_ATTRIBUTE, GBuffer, bounds, sheet, view_matrices
 
 __all__ = (
+    "CONTRACT_SCHEMA",
     "FACE_ATTRIBUTE",
+    "FACE_MASK_UV",
     "MOST_RAMP_TINTS",
     "ToonSettings",
+    "contract",
     "light",
     "light_sweep",
+    "outline_modifier",
     "remove",
     "render_eevee",
     "settings_of",
@@ -324,7 +331,8 @@ def _mirror_u(obj: bpy.types.Object, settings: ToonSettings) -> float:
     return float(np.median(picked)) if len(picked) else 0.5
 
 
-def _outline_modifier(obj: bpy.types.Object) -> bpy.types.Modifier | None:
+def outline_modifier(obj: bpy.types.Object) -> bpy.types.Modifier | None:
+    """The outline modifier ``setup`` gave ``obj`` (``AgentOutline``), or None."""
     return next((m for m in obj.modifiers if m.name == _MODIFIER), None)
 
 
@@ -343,7 +351,7 @@ def _check(obj: bpy.types.Object, settings: ToonSettings) -> ToonSettings:
                          f"{suggest(settings.face_group, obj.vertex_groups.keys())}")
     if settings.sdf is not None and settings.face_group is not None and settings.sdf_mirror_u is None:
         settings = dataclasses.replace(settings, sdf_mirror_u=_mirror_u(obj, settings))
-    existing = _outline_modifier(obj)
+    existing = outline_modifier(obj)
     if existing is not None and not isinstance(existing, bpy.types.NodesModifier):
         raise ValueError(f"{obj.name!r} has a {existing.type} modifier named {_MODIFIER!r}; rename it first")
     attribute = mesh.attributes.get(settings.outline_attribute) if settings.outline_attribute else None
@@ -753,7 +761,7 @@ def setup(obj: bpy.types.Object, settings: ToonSettings | Mapping[str, Any] | No
         outline = _outline_group(created)
         toon_material = _toon_material(obj, resolved, group, created)
         outline_material = _outline_material(obj, resolved, created)
-        existing = _outline_modifier(obj)
+        existing = outline_modifier(obj)
         if isinstance(existing, bpy.types.NodesModifier):
             found = existing
         else:
@@ -815,7 +823,7 @@ def remove(obj: bpy.types.Object) -> None:
         mesh.materials.clear()
     for slot, material in zip(obj.material_slots, originals, strict=False):
         slot.material = material
-    outline = _outline_modifier(obj)
+    outline = outline_modifier(obj)
     if isinstance(outline, bpy.types.NodesModifier):
         ids = _socket_ids(outline.node_group) if outline.node_group is not None else {}
         material = _modifier_input(outline, ids["Material"]).value if "Material" in ids else None
@@ -857,6 +865,97 @@ def light(direction: Sequence[float] = _DEFAULT_LIGHT, *, name: str = "AgentToon
     sun.rotation_euler = aim.to_track_quat('Z', 'Y').to_euler()
     _drive(_toon_group([]), sun)
     return sun
+
+
+# --- The engine contract -----------------------------------------------------------------------
+
+#: The schema ``contract`` writes: later versions add keys and never rename one.
+CONTRACT_SCHEMA = "agent_toon/1"
+#: The UV map ``export_asset(toon=True)`` puts the face group's weight in (as u).
+FACE_MASK_UV = "FaceMask"
+
+
+def _image_file(name: str) -> str:
+    """The file of image ``name``, absolute, or "" when it has none."""
+    image = bpy.data.images.get(name)
+    if image is None or not image.filepath:
+        return ""
+    return bpy.path.abspath(image.filepath, library=image.library)
+
+
+def _engine_direction(obj: bpy.types.Object, direction: Vec3, target: str) -> list[float]:
+    """An object-space direction in the engine's axes, as a unit vector with w = 0."""
+    world = obj.matrix_world.to_3x3() @ Vector(direction)
+    engine = to_engine(target) @ np.array(world, dtype=np.float64)
+    length = float(np.linalg.norm(engine))
+    unit = engine / length if length > 0.0 else engine
+    return [float(unit[0]), float(unit[1]), float(unit[2]), 0.0]
+
+
+@returns("schema", "textures", "scalars", "vectors", "flags",
+         nested={"textures": ("*",), "scalars": ("*",), "vectors": ("*",), "flags": ("*",)})
+def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
+    """
+    What an engine's toon material needs to shade ``obj`` as ``setup`` does, by parameter name:
+    the shared shape of ``agent_toon/1`` (``CONTRACT_SCHEMA``). ``agent.export.export_asset``
+    with ``toon=True`` writes it as ``<name>.toon.json`` with its own texture files, and its
+    Unreal script sets every parameter on ``MI_<name>``. Later versions add keys and never
+    rename one.
+
+    - ``textures``: ``BaseColor`` (when the base colour is an image), ``ILM``, ``SDF`` (with a
+      face group), ``Highlight`` and ``HairShadow`` when set; each ``{"file", "srgb"}``: the
+      image's file (absolute; "" when it has none) and whether it holds sRGB colour (BaseColor
+      only; the rest are data).
+    - ``scalars``: ``ShadowSoftness``, ``SpecularSize``, ``Rim``; ``OutlineWidth`` in engine
+      units; ``RampCount`` (ILM alpha k / (RampCount - 1) picks ``RampTint<k>``);
+      ``SDFMirrorU`` (the face island's mirror line); ``FaceMaskUV``, the UV channel the export
+      puts the face group's weight in (u), -1 without a face SDF.
+    - ``vectors``, four numbers each: ``ShadowTint``, ``OutlineColor`` and ``RampTint0`` to
+      ``RampTint3`` (linear RGBA; white without tints, the last repeated); ``FaceForward`` and
+      ``FaceUp``, unit directions in the engine's axes with the object's rotation applied, w 0.
+    - ``flags``: ``FaceSDF`` (an SDF map and a face group), ``DrawOverHair``,
+      ``OutlineFromVertexColor`` (the vertex colour holds the outline normal, rgb = 0.5 n + 0.5
+      in the corner's tangent frame, and the width scale in alpha; an export always bakes it).
+
+    :param target: ``UE5``, ``UNITY`` or ``GODOT``: the axes and units (``EXPORT_SETTINGS``).
+    :raises TypeError: If ``obj`` is not a mesh object.
+    :raises ValueError: For an unknown target, or an object ``setup`` has not set up.
+    """
+    obj = _mesh_object(obj)
+    if not isinstance(cast(object, target), str) or target.upper() not in TARGETS:
+        raise ValueError(f"target must be one of {', '.join(TARGETS)}, not {target!r}")
+    target = target.upper()
+    settings = settings_of(obj)
+    if settings is None:
+        raise ValueError(f"obj: {obj.name!r} has no toon settings: agent.toon.setup it first")
+    face_sdf = settings.sdf is not None and settings.face_group is not None
+    textures: dict[str, dict[str, Any]] = {}
+    for key, value in (("BaseColor", settings.base_color), ("ILM", settings.ilm),
+                       ("SDF", settings.sdf if face_sdf else None), ("Highlight", settings.highlight),
+                       ("HairShadow", settings.hair_shadow)):
+        if isinstance(value, str):
+            textures[key] = {"file": _image_file(value), "srgb": key == "BaseColor"}
+    tints = list(settings.ramp_tints) or [(1.0, 1.0, 1.0, 1.0)]
+    tints += [tints[-1]] * (MOST_RAMP_TINTS - len(tints))
+    mesh = cast(bpy.types.Mesh, obj.data)
+    scalars = {
+        "ShadowSoftness": settings.shadow_softness,
+        "SpecularSize": settings.specular_size,
+        "Rim": settings.rim,
+        "OutlineWidth": settings.outline_width * float(EXPORT_SETTINGS[target]["per_meter"]),
+        "RampCount": float(len(settings.ramp_tints)),
+        "SDFMirrorU": settings.sdf_mirror_u if settings.sdf_mirror_u is not None else 0.5,
+        "FaceMaskUV": float(len(mesh.uv_layers)) if face_sdf else -1.0,
+    }
+    vectors: dict[str, list[float]] = {"ShadowTint": list(settings.shadow_tint),
+                                       "OutlineColor": list(settings.outline_color)}
+    for k, tint in enumerate(tints):
+        vectors[f"RampTint{k}"] = list(tint)
+    vectors["FaceForward"] = _engine_direction(obj, settings.forward, target)
+    vectors["FaceUp"] = _engine_direction(obj, settings.up, target)
+    flags = {"FaceSDF": face_sdf, "DrawOverHair": settings.draw_over,
+             "OutlineFromVertexColor": settings.outline_attribute is not None}
+    return {"schema": CONTRACT_SCHEMA, "textures": textures, "scalars": scalars, "vectors": vectors, "flags": flags}
 
 
 # --- Shading on the CPU ------------------------------------------------------------------------

@@ -1,0 +1,232 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# pyright: reportUninitializedInstanceVariable=false
+
+"""The toon contract and its engine export: ``agent.toon.contract`` and ``export_asset(toon=True)``."""
+
+import ast
+import json
+import math
+import shutil
+import tempfile
+import unittest
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, cast, override
+
+import agent
+import bpy
+import numpy as np
+from agent import export
+
+SCALARS = {"ShadowSoftness", "SpecularSize", "Rim", "OutlineWidth", "RampCount", "SDFMirrorU", "FaceMaskUV"}
+VECTORS = {"ShadowTint", "OutlineColor", "RampTint0", "RampTint1", "RampTint2", "RampTint3", "FaceForward", "FaceUp"}
+FLAGS = {"FaceSDF", "DrawOverHair", "OutlineFromVertexColor"}
+
+
+def saved_image(path: Path, colour: tuple[float, float, float, float], *, data: bool) -> bpy.types.Image:
+    """An 8×8 image of one colour, saved as a PNG at ``path`` (non-colour when ``data``)."""
+    image = bpy.data.images.new(path.stem, 8, 8, alpha=True)
+    if data:
+        settings = image.colorspace_settings
+        assert settings is not None
+        settings.name = 'Non-Color'  # pyright: ignore[reportAttributeAccessIssue] (the stub's enum lists only the default)
+    values = np.tile(np.array(colour, dtype=np.float32), 64)
+    image.pixels.foreach_set(cast(Sequence[float], cast(object, values)))
+    image.filepath_raw = str(path)
+    image.file_format = 'PNG'
+    image.save()
+    return image
+
+
+def shell_free_triangles(obj: bpy.types.Object) -> int:
+    """The evaluated mesh's triangle count with the outline shell switched off."""
+    outline = obj.modifiers.get("AgentOutline")
+    if outline is not None:
+        outline.show_viewport = False
+    try:
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        mesh = evaluated.to_mesh()
+        assert mesh is not None
+        try:
+            return sum(polygon.loop_total - 2 for polygon in mesh.polygons)
+        finally:
+            evaluated.to_mesh_clear()
+    finally:
+        if outline is not None:
+            outline.show_viewport = True
+
+
+class ToonExportTest(unittest.TestCase):
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = Path(tempfile.mkdtemp(prefix="agent_toon_export_test_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def head(self) -> tuple[bpy.types.Object, dict[str, str]]:
+        """A toon anime head with base colour, ILM and face SDF images, and its baked maps."""
+        head = agent.retopo.anime_head(subdivisions=1)
+        maps = self.folder / "maps"
+        maps.mkdir(exist_ok=True)
+        skin = saved_image(maps / "skin.png", (0.9, 0.75, 0.7, 1.0), data=False)
+        ilm = saved_image(maps / "ilm.png", (0.0, 0.5, 0.0, 0.0), data=True)
+        sdf = agent.face_sdf.bake(head, size=64, face_group="face", filepath=str(maps / "sdf.png"))
+        _ = agent.toon.setup(head, base_color=skin.name, ilm=ilm.name, sdf=sdf.name, face_group="face",
+                             ramp_tints=((1.0, 0.9, 0.9, 1.0), (0.8, 0.8, 1.0, 1.0)))
+        return head, {"base_color": str(maps / "skin.png"), "face_sdf": str(maps / "sdf.png")}
+
+    def test_contract_keys(self) -> None:
+        head, _ = self.head()
+        settings = agent.toon.settings_of(head)
+        assert settings is not None and settings.sdf_mirror_u is not None
+        contract = agent.toon.contract(head)
+        self.assertEqual(json.loads(json.dumps(contract)), contract)
+        self.assertEqual(set(contract), {"schema", "textures", "scalars", "vectors", "flags"})
+        self.assertEqual(contract["schema"], "agent_toon/1")
+        self.assertEqual(set(contract["textures"]), {"BaseColor", "ILM", "SDF"})
+        self.assertEqual({k for k, t in contract["textures"].items() if t["srgb"]}, {"BaseColor"})
+        self.assertEqual(Path(contract["textures"]["SDF"]["file"]).name, "sdf.png")
+        self.assertEqual(set(contract["scalars"]), SCALARS)
+        self.assertEqual(set(contract["vectors"]), VECTORS)
+        self.assertEqual(contract["flags"], {"FaceSDF": True, "DrawOverHair": False,
+                                             "OutlineFromVertexColor": settings.outline_attribute is not None})
+        # Blender's front (-Y) is Unreal's +Y; widths are in centimetres.
+        np.testing.assert_allclose(contract["vectors"]["FaceForward"], (0.0, 1.0, 0.0, 0.0), atol=1e-6)
+        np.testing.assert_allclose(contract["vectors"]["FaceUp"], (0.0, 0.0, 1.0, 0.0), atol=1e-6)
+        self.assertAlmostEqual(contract["scalars"]["OutlineWidth"], settings.outline_width * 100.0)
+        self.assertEqual(contract["scalars"]["RampCount"], 2.0)
+        np.testing.assert_allclose(contract["vectors"]["RampTint3"], (0.8, 0.8, 1.0, 1.0))  # the last repeats
+        self.assertAlmostEqual(contract["scalars"]["SDFMirrorU"], settings.sdf_mirror_u)
+        head_uvs = cast(bpy.types.Mesh, head.data).uv_layers
+        self.assertEqual(contract["scalars"]["FaceMaskUV"], float(len(head_uvs)))
+
+        # Turned a quarter about Z, the face looks along Blender's +X: Unreal's +X.
+        head.rotation_euler = (0.0, 0.0, math.radians(90.0))
+        bpy.context.view_layer.update()
+        turned = agent.toon.contract(head)
+        np.testing.assert_allclose(turned["vectors"]["FaceForward"], (1.0, 0.0, 0.0, 0.0), atol=1e-6)
+        unity = agent.toon.contract(head, target="unity")
+        np.testing.assert_allclose(unity["vectors"]["FaceForward"], (-1.0, 0.0, 0.0, 0.0), atol=1e-6)
+        self.assertAlmostEqual(unity["scalars"]["OutlineWidth"], settings.outline_width)
+
+        with self.assertRaisesRegex(ValueError, "target"):
+            _ = agent.toon.contract(head, target="XBOX")
+        plain = agent.retopo.anime_head(subdivisions=1)
+        with self.assertRaisesRegex(ValueError, plain.name):
+            _ = agent.toon.contract(plain)
+
+    def test_export_writes_toon_json(self) -> None:
+        head, maps = self.head()
+        mesh = cast(bpy.types.Mesh, head.data)
+        uv_names = [layer.name for layer in mesh.uv_layers]
+        colours = [attribute.name for attribute in mesh.color_attributes]
+        triangles = shell_free_triangles(head)
+        out = self.folder / "ue"
+        manifest = export.export_asset([head], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                       toon=True, lods=False)
+        self.assertEqual(manifest["toon"], "Head.toon.json")
+        toon = json.loads((out / "Head.toon.json").read_text())
+        self.assertEqual(toon["textures"]["BaseColor"], {"file": manifest["textures"]["BC"], "srgb": True})
+        self.assertEqual(toon["textures"]["ILM"], {"file": manifest["textures"]["ILM"], "srgb": False})
+        self.assertEqual(toon["textures"]["SDF"], {"file": manifest["textures"]["SDF"], "srgb": False})
+        self.assertTrue(toon["flags"]["OutlineFromVertexColor"])
+        self.assertEqual(toon["scalars"]["FaceMaskUV"], float(len(uv_names)))
+        # No outline shell in the file.
+        self.assertEqual(manifest["files"][0]["meshes"][0]["triangles"], triangles)
+
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+        self.assertEqual(report["toon"], {"present": True, "missing_textures": []})
+
+        # The scene is as it was.
+        self.assertEqual([layer.name for layer in mesh.uv_layers], uv_names)
+        self.assertEqual([attribute.name for attribute in mesh.color_attributes], colours)
+        self.assertTrue(head.modifiers["AgentOutline"].show_viewport)
+
+        # Read back: the first colour layer holds unit outline normals (0.5 n + 0.5, as is), and
+        # the face mask UV map is 1 on the face and 0 behind it.
+        _ = bpy.ops.import_scene.fbx(filepath=str(out / manifest["files"][0]["path"]), colors_type='LINEAR')
+        imported = next(o for o in bpy.context.selected_objects if o.type == 'MESH')
+        data = cast(bpy.types.Mesh, imported.data)
+        colour = data.color_attributes[0]
+        assert isinstance(colour, (bpy.types.FloatColorAttribute, bpy.types.ByteColorAttribute))
+        rgba = np.empty(len(colour.data) * 4, dtype=np.float64)
+        colour.data.foreach_get("color", rgba)
+        normals = rgba.reshape(-1, 4)[:, :3] * 2.0 - 1.0
+        np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1.0, atol=0.03)
+        mask = data.uv_layers[len(uv_names)]
+        self.assertEqual(mask.name, "FaceMask")
+        uvs = np.empty(len(mask.uv) * 2, dtype=np.float64)
+        mask.uv.foreach_get("vector", uvs)
+        self.assertGreater(float(uvs[0::2].max()), 0.99)
+        self.assertLess(float(uvs[0::2].min()), 0.01)
+
+        # A toon texture gone is reported.
+        (out / manifest["textures"]["SDF"]).unlink()
+        report = export.verify(manifest["manifest_path"])
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["toon"], {"present": True, "missing_textures": [manifest["textures"]["SDF"]]})
+
+    def test_plain_export_leaves_out_the_outline_shell(self) -> None:
+        bpy.ops.mesh.primitive_cube_add()
+        cube = bpy.context.active_object
+        assert cube is not None
+        _ = agent.toon.setup(cube)
+        triangles = shell_free_triangles(cube)
+        manifest = export.export_asset([cube], target="UE5", out_dir=str(self.folder / "plain"), lods=False)
+        self.assertNotIn("toon", manifest)
+        self.assertEqual(manifest["files"][0]["meshes"][0]["triangles"], triangles)
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+        self.assertEqual(report["toon"], {"present": False, "missing_textures": []})
+
+    def test_unreal_script_toon_branch(self) -> None:
+        head, maps = self.head()
+        out = self.folder / "script"
+        manifest = export.export_asset([head], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                       toon=True, lods=False)
+        text = (out / manifest["script"]).read_text()
+        self.assertIsNotNone(compile(text, manifest["script"], "exec"))
+        tree = ast.parse(text)
+        assigned = {target.id: node.value for node in tree.body if isinstance(node, ast.Assign)
+                    for target in node.targets if isinstance(target, ast.Name)}
+        self.assertEqual(ast.literal_eval(assigned["TOON_MATERIAL"]), "/Game/BlenderAgent/M_AgentToon")
+        self.assertEqual(ast.literal_eval(assigned["OUTLINE_MATERIAL"]), "/Game/BlenderAgent/M_AgentOutline")
+        contract: dict[str, Any] = ast.literal_eval(assigned["TOON"])
+        self.assertEqual(contract, json.loads((out / "Head.toon.json").read_text()))
+        self.assertEqual({group: set(contract[group]) for group in ("scalars", "vectors", "flags")},
+                         {"scalars": SCALARS, "vectors": VECTORS, "flags": FLAGS})
+        for needed in ("set_material_instance_texture_parameter_value", "set_material_instance_scalar_parameter_value",
+                       "set_material_instance_vector_parameter_value",
+                       "set_material_instance_static_switch_parameter_value", "overlay_material", '"_Outline"',
+                       "TC_HALF_FLOAT"):
+            self.assertIn(needed, text)
+
+        # Without toon, the script has no toon contract and still compiles.
+        plain = export.export_asset([head], target="UE5", out_dir=str(self.folder / "pbr"), name="Head",
+                                    textures=maps, lods=False)
+        plain_text = (self.folder / "pbr" / plain["script"]).read_text()
+        plain_tree = ast.parse(plain_text)
+        plain_assigned = {target.id: node.value for node in plain_tree.body if isinstance(node, ast.Assign)
+                          for target in node.targets if isinstance(target, ast.Name)}
+        self.assertIsNone(ast.literal_eval(plain_assigned["TOON"]))
+
+    def test_toon_requires_settings(self) -> None:
+        head, maps = self.head()
+        plain = agent.retopo.anime_head(subdivisions=1)
+        out = self.folder / "refused"
+        with self.assertRaisesRegex(ValueError, plain.name):
+            _ = export.export_asset([plain], target="UE5", out_dir=str(out), textures=maps, toon=True, lods=False)
+        with self.assertRaisesRegex(ValueError, "textures"):
+            _ = export.export_asset([head], target="UE5", out_dir=str(out), toon=True, lods=False)
+        with self.assertRaisesRegex(ValueError, "UE5"):
+            _ = export.export_asset([head], target="GODOT", out_dir=str(out), textures=maps, toon=True, lods=False)
+        with self.assertRaisesRegex(TypeError, "toon"):
+            _ = export.export_asset([head], target="UE5", out_dir=str(out), textures=maps, toon=cast(Any, "yes"))
+        self.assertFalse(out.exists() and any(out.iterdir()))
