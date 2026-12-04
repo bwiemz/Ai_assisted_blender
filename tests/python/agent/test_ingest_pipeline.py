@@ -69,10 +69,21 @@ class IngestPipelineTest(unittest.TestCase):
 
     def test_pipeline_on_synthetic_generated_mesh(self) -> None:
         source = self.generated_glb()
+        predicted: set[str] = set()
+        writes = pipeline._writes  # pyright: ignore[reportPrivateUsage]
+
+        def spy(step: str, run: Any) -> set[str]:
+            names = writes(step, run)
+            predicted.update(names)
+            return names
+
         start = time.perf_counter()
-        result = agent.ingest.ingest(source, out_dir=str(self.folder / "out"), height=1.7, target_faces=4000,
-                                     name="Hero")
+        with mock.patch.object(pipeline, "_writes", spy):
+            result = agent.ingest.ingest(source, out_dir=str(self.folder / "out"), height=1.7, target_faces=4000,
+                                         name="Hero")
         seconds = time.perf_counter() - start
+        # A failed step deletes only the files _writes names: every file the steps wrote must be one.
+        self.assertEqual({path.name for path in (self.folder / "out").iterdir()}, predicted)
         self.assertIsNone(result["failed_step"], result["steps"].get(result["failed_step"] or "", {}))
         self.assertEqual(list(result["steps"]), list(agent.ingest.STEPS))
         for step in agent.ingest.STEPS:
