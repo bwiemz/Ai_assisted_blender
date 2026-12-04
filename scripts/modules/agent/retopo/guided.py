@@ -79,7 +79,13 @@ def _clean(bm: bmesh.types.BMesh, symmetry_x: bool) -> None:
         for element in cut["geom_cut"]:
             if isinstance(element, bmesh.types.BMVert):
                 element.co.x = 0.0
-    bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=diagonal * _MERGE_FRACTION)
+    # A pass welds each cluster into its most central vertex, which can leave a vertex just
+    # outside the cluster within the distance of it: repeat until a pass merges nothing.
+    while True:
+        count = len(bm.verts)
+        bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=diagonal * _MERGE_FRACTION)
+        if len(bm.verts) == count:
+            break
     loose_edges: list[bmesh.types.BMVert | bmesh.types.BMEdge | bmesh.types.BMFace] = [
         e for e in bm.edges if not e.link_faces]
     if loose_edges:

@@ -179,6 +179,25 @@ class QuadRemeshTest(unittest.TestCase):
             _ = agent.retopo.quad_remesh(obj, 500)
         self.assertIn("non-manifold", str(caught.exception))
 
+    def test_vertices_one_merge_pass_leaves_close(self) -> None:
+        # A row of vertices this many native limits (5e-5 of the diagonal) from the first: one
+        # merge pass welds each cluster into its most central vertex and leaves an edge of 0.97
+        # limits beside one (found by search; a Meshy character's symmetry cut did the same).
+        size = 21
+        co = [(x * 0.05, y * 0.05, 0.0) for y in range(size) for x in range(size)]
+        limit = 5e-5 * math.sqrt(2.0)
+        first = 10 * size + 5
+        for k, offset in enumerate((0.3, 0.75, 1.4, 1.72, 2.52), start=1):
+            co[first + k] = (co[first][0] + offset * limit, co[first][1], 0.0)
+        faces = [(y * size + x, y * size + x + 1, (y + 1) * size + x + 1, (y + 1) * size + x)
+                 for y in range(size - 1) for x in range(size - 1)]
+        mesh = bpy.data.meshes.new("Squeezed")
+        mesh.from_pydata(co, [], faces)
+        obj = bpy.data.objects.new("Squeezed", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        result = agent.retopo.quad_remesh(obj, 200)
+        self.assertGreaterEqual(float(np.mean(face_sizes(mesh_of(result)) == 4)), 0.9)
+
     def test_guide_off_the_existing_edges(self) -> None:
         # Tilted 25 degrees, the circle crosses the icosphere's edges instead of following them.
         source = add_icosphere()
