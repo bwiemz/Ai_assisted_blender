@@ -165,6 +165,19 @@ class PhonemeTest(unittest.TestCase):
             self.assertTrue(phones)
             self.assertTrue(all(p in lipsync.ARPABET for p in phones), phones)
 
+    def test_curly_apostrophes(self) -> None:
+        # LLM and TTS text writes contractions with U+2019; they read as with a straight apostrophe.
+        for word in ("don\u2019t", "it\u2019s", "we\u2019ll", "I\u2019m"):
+            self.assertEqual(lipsync.phonemes(word), lipsync.phonemes(word.replace("\u2019", "'")), word)
+        self.assertEqual(lipsync.phonemes("don\u2019t go"), [["D", "OW", "N", "T"], ["G", "OW"]])
+
+        def alignment(text: str) -> dict[str, Any]:
+            return {"characters": list(text), "character_start_times_seconds": [0.1 * k for k in range(len(text))],
+                    "character_end_times_seconds": [0.1 * (k + 1) for k in range(len(text))]}
+
+        self.assertEqual(lipsync.track_from_alignment(alignment("don\u2019t go")),
+                         lipsync.track_from_alignment(alignment("don't go")))
+
     def test_track_from_alignment(self) -> None:
         track = lipsync.track_from_alignment(MAMA_PAPA)
         self.assertEqual([t["start"] for t in track], sorted(t["start"] for t in track))
@@ -282,6 +295,21 @@ class KeyTest(unittest.TestCase):
         self.assertTrue(all(0.0 <= v <= 1.0 for v in values))
         self.assertLess(result["keys"], len(result["shapes"]) * (result["frames"][1] - result["frames"][0] + 1),
                         "flat stretches are not keyed every frame")
+
+    def test_mouth_closes_after_the_track(self) -> None:
+        # However strong the shapes, the last key of every curve is 0: the mouth rests after the line.
+        head = anime_head()
+        add_arkit_shapes(head)
+        track = [{"start": 0.0, "end": 1.0, "viseme": "WQ"}]
+        cases: list[dict[str, Any]] = [{"intensity": 2.0}, {"intensity": 1.5, "fps": 60.0},
+                                       {"mapping": {"WQ": {"jawOpen": 1.0, "mouthPucker": 1.0}}}]
+        for options in cases:
+            with self.subTest(options=repr(options)):
+                result = lipsync.key(head, track, **options)
+                for curve in self.channelbag(head).fcurves:
+                    last = curve.keyframe_points[-1]
+                    self.assertEqual(last.co.x, result["frames"][1], curve.data_path)
+                    self.assertAlmostEqual(last.co.y, 0.0, places=6, msg=curve.data_path)
 
     def test_missing_shapes_raise(self) -> None:
         head = anime_head()

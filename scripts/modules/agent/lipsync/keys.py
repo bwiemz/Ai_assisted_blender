@@ -154,7 +154,8 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
     shapes (``mouthClose`` and the presses) reach their full mapped value at the centre, the other
     shapes giving way. Weights are scaled by ``intensity``, kept to 0..1, and change by at most
     1/``smoothing`` a second. The keys (LINEAR) start ``smoothing`` before the track (the mouth
-    forms before the sound), every frame first, then thinned: a key within 0.01 of the line
+    forms before the sound) and end at rest a little over twice ``smoothing`` after it, every
+    frame first, then thinned: a key within 0.01 of the line
     through the keys kept either side goes.
 
     The default mapping, ``ARKIT_VISEMES``, uses ARKit shapes (``rig.add_arkit_shapes`` makes
@@ -226,7 +227,8 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
             start, end = centre - hold / 2.0, centre + hold / 2.0
         spans.append((start, end, viseme))
     first = start_frame + math.floor((min(s for s, _, _ in spans) - ramp) * rate)
-    last = start_frame + math.ceil((max(e for _, e, _ in spans) + ramp) * rate)
+    # Past the last ease out, frames for the change limit to bring every weight back to 0.
+    last = start_frame + math.ceil((max(e for _, e, _ in spans) + 2.0 * ramp) * rate) + 1
     frames = np.arange(first, last + 1, dtype=np.float64)
     t = (frames - start_frame) / rate
 

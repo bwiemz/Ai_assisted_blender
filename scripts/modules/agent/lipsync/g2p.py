@@ -263,7 +263,7 @@ _ENDINGS = {"ll": ("L",), "re": ("R",), "ve": ("V",), "d": ("D",), "m": ("M",)}
 
 def _say(word: str) -> _Spoken:
     """One word (letters and apostrophes): from the list of common words, else by the rules."""
-    lower = word.lower()
+    lower = word.lower().replace("\u2019", "'")  # typographic apostrophes, as LLM and TTS text writes them
     known = _KNOWN.get(lower) or _KNOWN.get(lower.replace("'", "")) or _inflected(lower)
     if known is not None:
         return [(p, None) for p in known]
@@ -321,7 +321,7 @@ def _spell(token: str) -> list[str]:
     return words
 
 
-_TOKEN = re.compile(r"\d[\d,]*(?:\.\d+)?(?:st|nd|rd|th)?|[A-Za-z]+(?:'[A-Za-z]+)*", re.IGNORECASE)
+_TOKEN = re.compile(r"\d[\d,]*(?:\.\d+)?(?:st|nd|rd|th)?|[A-Za-z]+(?:['\u2019][A-Za-z]+)*", re.IGNORECASE)
 
 
 @dataclass
