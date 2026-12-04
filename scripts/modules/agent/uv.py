@@ -968,6 +968,24 @@ _HIDE = 4.0
 _QUICK_FACES = 500
 
 
+def _small_creases(mesh_graph: Graph, creases: npt.NDArray[np.bool_], most: int) -> npt.NDArray[np.bool_]:
+    """When the ``creases`` alone cut more than half of ``most`` pieces, those around a piece with
+    under a quarter of an island's share of the surface at ``most`` islands (a ruffle, a spike, a
+    hair tip): not worth an island of the budget. Otherwise none (a few small pieces, such as
+    eyes' pupils, keep their natural seams)."""
+    labels = charts(mesh_graph, creases)
+    area = np.bincount(labels, weights=mesh_graph.areas)
+    if len(area) <= most // 2:
+        return np.zeros(len(creases), dtype=np.bool_)
+    small = area < area.sum() / (4 * most)
+    border = np.zeros(len(creases), dtype=np.bool_)
+    for column in (0, 1):
+        faces = mesh_graph.edge_faces[:, column]
+        has = faces >= 0
+        border[has] |= small[labels[faces[has]]]
+    return creases & border
+
+
 def _trial_score(mesh_graph: Graph, uvs: Floats, labels: Ints, seams: npt.NDArray[np.bool_], faces: Ints
                  ) -> tuple[float, float]:
     """
@@ -1001,7 +1019,9 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
     replaced by the seams cut. Pinned UVs do not hold: every face is unwrapped afresh.
 
     1. Edges sharper than ``hard_angle``, between materials, and the existing seams with
-       ``keep_existing``, are cut first.
+       ``keep_existing``, are cut first; but when the sharp edges alone would cut more than
+       half of ``max_islands`` pieces, not those around a piece with under 1 / (4
+       ``max_islands``) of the surface (a ruffle, a spike, a hair tip), which stays joined.
     2. Every chart is cut to a disc: a closed one slit between its two most distant vertices,
        then the shortest loops through the cuts that remain (2 per handle, and one joining each
        further boundary).
@@ -1053,6 +1073,7 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
     seen = edge_visibility(obj, mesh_graph, directions=26, size=256, ground=True)
     weights = mesh_graph.lengths * (1.0 + _HIDE * seen) if hide else mesh_graph.lengths.copy()
     seams = mesh_graph.dihedral() > sharp
+    seams &= ~_small_creases(mesh_graph, seams, most)
     two = mesh_graph.face_count == 2
     f0, f1 = mesh_graph.edge_faces[:, 0], mesh_graph.edge_faces[:, 1]
     seams[two] |= mesh_graph.materials[f0[two]] != mesh_graph.materials[f1[two]]

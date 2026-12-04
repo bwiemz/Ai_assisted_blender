@@ -14,6 +14,7 @@ from unittest import mock
 
 import agent
 import agent._seams
+import bmesh
 import bpy
 import numpy as np
 from mathutils import Matrix
@@ -165,6 +166,28 @@ class UvSeamsTest(unittest.TestCase):
         self.assertGreaterEqual(int(side.sum()), 1)
         columns = {(round(x, 4), round(y, 4)) for x, y, _z in co[np.unique(ends[side])].tolist()}
         self.assertEqual(len(columns), 1, "the side seam is one straight line of edges")
+
+    def test_creases_do_not_cut_off_tiny_islands(self) -> None:
+        # 60 thin spikes on a sphere: every wall and tip meets its neighbours at over 60 degrees,
+        # 220 pieces each under 1/256 of the surface (a generated character's ruffles and hair
+        # tips). Cut off, they spent max_islands before any cut was tried.
+        bm = bmesh.new()
+        _ = bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=12, radius=1.0)
+        bm.faces.ensure_lookup_table()
+        chosen = [face for face in bm.faces if len(face.verts) == 4][::3][:60]
+        for top in bmesh.ops.extrude_discrete_faces(bm, faces=chosen)["faces"]:
+            assert isinstance(top, bmesh.types.BMFace)
+            centre, normal = top.calc_center_median(), top.normal.copy()
+            for vert in top.verts:
+                vert.co = centre + (vert.co - centre) * 0.3 + normal * 0.25
+        mesh = bpy.data.meshes.new("Spiky")
+        bm.to_mesh(mesh)
+        bm.free()
+        obj = bpy.data.objects.new("Spiky", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        report = agent.uv.auto_seams(obj)
+        self.assertLessEqual(report["islands"], 64, report)
+        self.assertNotIn("max_islands", report.get("warning", ""))
 
     def test_torus_cut_to_disc(self) -> None:
         _ = bpy.ops.mesh.primitive_torus_add()
