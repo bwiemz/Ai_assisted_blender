@@ -15,7 +15,7 @@ from typing import Any, override
 
 import bpy
 from agent import motion
-from mathutils import Matrix, Quaternion, Vector
+from mathutils import Euler, Matrix, Quaternion, Vector
 from mocap_rigs import Body, armature_bones, build, mixamo, pose_bone, ue
 
 MIRROR = Matrix.Diagonal((-1.0, 1.0, 1.0, 1.0))
@@ -157,6 +157,11 @@ class PoseTest(unittest.TestCase):
         obj, _body = rig()
         with self.assertRaisesRegex(ValueError, "'Nope'"):
             motion.apply_pose(obj, "Nope")
+        with self.assertRaisesRegex(TypeError, "weight"):
+            motion.apply_pose(obj, {}, weight="1")  # pyright: ignore[reportArgumentType]
+        with self.assertRaisesRegex(TypeError, "asset"):
+            motion.save_pose(obj, "Flag", asset="no")  # pyright: ignore[reportArgumentType]
+        self.assertNotIn("Flag", bpy.data.actions)
         with self.assertRaisesRegex(ValueError, "weight"):
             motion.apply_pose(obj, {}, weight=math.nan)
         with self.assertRaisesRegex(ValueError, "'nope'"):
@@ -249,6 +254,23 @@ class BlockTest(unittest.TestCase):
         for frame in range(3, 10):
             self.assertLess(abs(turns[frame - 1]), 19.0, (frame, turns))
         self.assertTrue(all(b <= a + 1e-6 for a, b in pairwise(turns)), turns)
+
+    def test_euler_bone_on_a_rolled_rig_turns_the_short_way(self) -> None:
+        # Keyed 170 then -170 degrees about Z, an Euler bone goes 20 degrees through 180, not 340
+        # back through 0; the rig's rolled bones change nothing.
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        obj, body = rig(roll=0.3)
+        arm = body.slots["upperarm_l"][0]
+        bone = pose_bone(obj, arm)
+        bone.rotation_mode = 'XYZ'
+        keys = [(1, 170.0), (11, -170.0)]
+        motion.block(obj, [{"frame": f, "pose": {arm: {"rotation": (0.0, 0.0, math.radians(z))}}} for f, z in keys],
+                     name="Spin")
+        for frame, z in [*keys, (6, 180.0)]:
+            bpy.context.scene.frame_set(frame)
+            got = bone.rotation_euler.to_quaternion()
+            self.assertLess(angle_between(got, Euler((0.0, 0.0, math.radians(z))).to_quaternion()),
+                            math.radians(0.5 if frame != 6 else 2.0), frame)
 
     def test_fps_rescales_frames(self) -> None:
         motion.block(self.obj, [{"frame": 1, "pose": "down"}, {"frame": 31, "pose": "up"}], name="At30", fps=30.0)

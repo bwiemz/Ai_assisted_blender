@@ -80,16 +80,18 @@ def _timing(gait: _Gait, speed: float | None, stride: float | None, cadence: flo
         raise ValueError(f"give at most two of speed, stride and cadence (or frames), not {', '.join(given)}: "
                          "the third follows (speed = stride × cadence / 120)")
     if frames is not None:
-        count = frames
+        length, cause = float(frames), f"frames {frames}"
     elif cadence is not None:
-        count = round(fps * 120.0 / cadence)
+        length, cause = fps * 120.0 / cadence, f"cadence {cadence:g}"
     elif speed is not None and stride is not None:
-        count = round(fps * stride / speed)
+        length, cause = fps * stride / speed, f"stride {stride:g} at speed {speed:g}"
     else:
-        count = round(fps * 120.0 / gait.cadence)
+        length, cause = fps * 120.0 / gait.cadence, f"the gait's cadence {gait.cadence:g}"
+    # A tiny cadence or speed can make the length overflow to inf, which round() refuses.
+    count = round(length) if math.isfinite(length) else _MAX_FRAMES + 1
     if not 4 <= count <= _MAX_FRAMES:
-        raise ValueError(f"a cycle of {count} frames at {fps:g} fps is out of range (4 to {_MAX_FRAMES}): "
-                         "change the cadence, frames or speed")
+        raise ValueError(f"{cause} makes a cycle of {length:.4g} frames at {fps:g} fps, out of range (4 to "
+                         f"{_MAX_FRAMES}): change the cadence, frames or speed")
     if stride is None:
         stride = (speed if speed is not None else gait.speed) * count / fps
     return count, stride

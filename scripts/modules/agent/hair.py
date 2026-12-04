@@ -506,7 +506,7 @@ def strands(
         _mesh_object(scalp, "scalp")
     lines = _read_guides(guides)
     lengths = [float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum()) for line in lines]
-    # Counted in floats first: a step small enough (or subnormal) makes the quotient overflow an int.
+    # Counted in floats first: a step small enough makes the quotient too large to count in an int.
     counts = [max(1.0, float(np.ceil(length / step - 1e-9))) for length in lengths]
     if sum(counts) > _MOST_SEGMENTS:
         given = "segment_length" if segment_length is not None else "segment_length (default: width)"

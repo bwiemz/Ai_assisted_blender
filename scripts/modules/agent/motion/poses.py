@@ -322,10 +322,13 @@ def save_pose(armature: bpy.types.Object, name: str, *, bones: Sequence[str] | N
     :param bones: The bones to keep (default all).
     :param asset: Mark the action as an asset, so the asset browser's pose library lists it.
     :return: The new action.
-    :raises TypeError: For a non-armature, or ``bones`` that is not a list.
+    :raises TypeError: For a non-armature, ``bones`` that is not a list, or an ``asset`` that is
+        not True or False.
     :raises ValueError: For an empty name or an unknown bone.
     """
     obj = _pose.armature(armature, "armature")
+    if not isinstance(cast(object, asset), bool):  # MCP callers send any JSON type
+        raise TypeError(f"asset must be True or False, not {asset!r}")
     label = check_name(name)
     names = check_bones(obj, bones)
     pose_bones = _pose.pose(obj).bones
@@ -429,12 +432,15 @@ def apply_pose(armature: bpy.types.Object, pose: str | bpy.types.Action | Mappin
     :param mirror: Mirror the pose left to right first: each bone's turn goes to its partner on
         the other side (the same humanoid slot, else a name pair such as ``.L``/``.R``,
         ``_l``/``_r`` or ``Left``/``Right``); bones in the middle turn the mirrored way.
-    :raises TypeError: For a non-armature or a pose of the wrong type.
-    :raises ValueError: For a weight that is not a finite number, unknown bones or channels, or
-        an unknown action.
+    :raises TypeError: For a non-armature, a pose of the wrong type, or a weight that is not a
+        number.
+    :raises ValueError: For a weight that is not finite, unknown bones or channels, or an unknown
+        action.
     """
     obj = _pose.armature(armature, "armature")
-    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise TypeError(f"weight must be a number, not {weight!r}")
+    if not math.isfinite(weight):
         raise ValueError(f"weight must be a finite number, not {weight!r}")
     target = resolve(obj, pose)
     names = check_bones(obj, bones)

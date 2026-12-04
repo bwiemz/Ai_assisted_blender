@@ -229,6 +229,22 @@ class CycleTest(unittest.TestCase):
         self.assertEqual(len(bpy.data.actions), actions, "nothing made")
 
 
+class CycleLengthTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.context.scene.render.fps = 24
+        self.obj: bpy.types.Object = build("Rig", ue, Body(arm_angle=45.0))
+
+    def test_a_cycle_too_long_to_count_names_its_cause(self) -> None:
+        # Small enough that the cycle's length overflows a float (Blender flushes subnormals to 0).
+        for kwargs, pattern in (({"cadence": 1e-306}, "cadence 1e-306"),
+                                ({"speed": 1e-307, "stride": 1.0}, "stride 1 at speed 1e-307")):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}), \
+                    self.assertRaisesRegex(ValueError, f"{pattern} .*out of range"):
+                motion.locomotion(self.obj, **kwargs)  # pyright: ignore[reportArgumentType]
+
+
 class TemplateTest(unittest.TestCase):
     @override
     def setUp(self) -> None:
@@ -287,6 +303,61 @@ class TemplateTest(unittest.TestCase):
                 first, last = frame_range(action)
                 balls = [world(self.obj, foot, f, tail=True) for f in range(first, last + 1)]
                 self.assertLess(max((b - balls[0]).length for b in balls), 0.005)
+
+    def test_templates_at_24_fps_and_a_given_jump_length(self) -> None:
+        bpy.context.scene.render.fps = 24
+        lengths = {"IDLE": 96, "ATTACK": 24, "HIT": 16, "JUMP": 32, "TURN_L": 19, "TURN_R": 19}
+        for kind, length in lengths.items():
+            with self.subTest(kind=kind):
+                action = motion.template(self.obj, kind)
+                self.assertEqual(frame_range(action), (1, length + 1 if kind == "IDLE" else length))
+        jump = motion.template(self.obj, "JUMP", frames=60)
+        self.assertEqual(frame_range(jump), (1, 60))
+        self.assertEqual(len(physics.airborne_ranges(self.obj, jump)), 1)
+        report = physics.ballistic_fix(self.obj, jump)
+        self.assertLess(report["flights"][0]["error_before"], 0.01, "the flight is ballistic")
+
+    def test_turns_keep_the_standing_foot_planted(self) -> None:
+        # One foot steps on frames 3-11, the other on 11-19; each stands still the rest of the turn.
+        feet = [self.body.slots["foot_l"][0], self.body.slots["foot_r"][0]]
+
+        def slide(foot: str, first: int, last: int) -> float:
+            balls = [world(self.obj, foot, f, tail=True) for f in range(first, last + 1)]
+            return max((b - balls[0]).length for b in balls)
+
+        for kind in ("TURN_L", "TURN_R"):
+            motion.template(self.obj, kind)
+            for foot in feet:
+                with self.subTest(kind=kind, foot=foot):
+                    self.assertLess(slide(foot, 1, 3), 0.005)
+                    self.assertLess(slide(foot, 19, 24), 0.005)
+                    still = sorted((slide(foot, 3, 11), slide(foot, 11, 19)))
+                    self.assertLess(still[0], 0.005, "planted while the other foot steps")
+                    self.assertGreater(still[1], 0.05, "it steps once")
+
+    def test_keys_rounded_onto_one_frame_are_refused(self) -> None:
+        # At 6 fps the jump's 40 frames at 30 fps round down to the 8-frame floor: its keys and
+        # flight crowd onto the same whole frames, which is refused, nothing left behind.
+        bpy.context.scene.render.fps = 6
+        held = motion.template(self.obj, "HIT")
+        actions = len(bpy.data.actions)
+        with self.assertRaisesRegex(ValueError, "frames: 8 is too few for JUMP"):
+            motion.template(self.obj, "JUMP")
+        self.assertEqual(len(bpy.data.actions), actions)
+        self.assertEqual(self.obj.animation_data.action, held)  # pyright: ignore[reportOptionalMemberAccess]
+
+    def test_foot_lock_keeps_the_jump(self) -> None:
+        # detect_contacts counts the frame before take-off as planted: pinning it must not hold a
+        # foot back as the jump leaves the ground.
+        jump = motion.template(self.obj, "JUMP")
+        feet = [self.body.slots["foot_l"][0], self.body.slots["foot_r"][0]]
+        contacts = cleanup.detect_contacts(self.obj, jump, feet)
+        flights = physics.airborne_ranges(self.obj, jump)
+        report = cleanup.foot_lock(self.obj, jump, contacts)
+        for foot in feet:
+            self.assertEqual(len(contacts[foot]), 2, contacts[foot])  # before and after the flight
+            self.assertLess(report[foot]["slide_after"], 0.005)
+        self.assertEqual(physics.airborne_ranges(self.obj, jump), flights)
 
     def test_bad_template_arguments(self) -> None:
         actions = len(bpy.data.actions)

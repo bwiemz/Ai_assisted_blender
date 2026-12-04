@@ -422,7 +422,7 @@ class StrandsTest(unittest.TestCase):
         before = len(bpy.data.objects)
         for kwargs, pattern in (({"segment_length": 1e-6}, r"segment_length 1e-06 m .* 2 m of guides .*segments"),
                                 ({"width": 1e-6}, r"segment_length \(default: width\) 1e-06 m"),
-                                ({"segment_length": 1e-320}, "segment_length")):
+                                ({"segment_length": 3e-308}, "segment_length")):
             with self.subTest(**{k: str(v) for k, v in kwargs.items()}), self.assertRaisesRegex(ValueError, pattern):
                 agent.hair.strands(guide, **kwargs)  # pyright: ignore[reportArgumentType]
         self.assertEqual(len(bpy.data.objects), before, "nothing is made")
