@@ -43,6 +43,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
                   the inside of the mouth
 - ``shapes``      lofts, sweeps, lathes, tubes, arches, roofs, stairs and railings with clean quads and
                   UVs; rebuilt with new arguments
+- ``toon``        anime cel-shading look-dev: toon materials, inverted-hull outlines, one shared light
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -101,6 +102,7 @@ if TYPE_CHECKING:
     from . import terrain as terrain
     from . import texgraph as texgraph
     from . import texture as texture
+    from . import toon as toon
     from . import usd as usd
     from . import uv as uv
     from . import vfx as vfx
@@ -150,6 +152,7 @@ SUBMODULES: tuple[str, ...] = (
     "motion",
     "lipsync",
     "shapes",
+    "toon",
 )
 
 
