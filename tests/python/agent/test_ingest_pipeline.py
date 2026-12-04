@@ -1,0 +1,179 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""``agent.ingest.ingest``: a generated mesh to a rigged, textured game character in one call."""
+
+import json
+import math
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any, override
+
+import agent
+import bpy
+import ingest_fixtures as fx
+import numpy as np
+import numpy.typing as npt
+from mathutils import Matrix
+
+#: Bones of the UE5 mannequin every rig must have.
+MANNEQUIN = {"root", "pelvis", "spine_01", "spine_05", "neck_01", "head", "clavicle_l", "upperarm_r", "lowerarm_l",
+             "hand_r", "thigh_l", "calf_r", "foot_l", "ball_r"}
+
+
+def mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    return mesh
+
+
+def positions(obj: bpy.types.Object) -> npt.NDArray[np.float64]:
+    mesh = mesh_of(obj)
+    co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
+    mesh.vertices.foreach_get("co", co)
+    return co.reshape(-1, 3)
+
+
+def face_values(obj: bpy.types.Object, name: str) -> npt.NDArray[np.int32]:
+    attribute = next(a for a in mesh_of(obj).attributes if a.name == name)
+    assert isinstance(attribute, bpy.types.IntAttribute)
+    values = np.zeros(len(mesh_of(obj).polygons), dtype=np.int32)
+    attribute.data.foreach_get("value", values)
+    return values
+
+
+class IngestPipelineTest(unittest.TestCase):
+    folder: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def generated_glb(self) -> Path:
+        """The fixture humanoid as a generator might send it: lying down, turned, in centimetres."""
+        body = fx.humanoid(resolution=0.008)
+        body.matrix_world = (Matrix.Rotation(math.radians(90.0), 4, "X") @ Matrix.Rotation(math.radians(30.0), 4, "Z")
+                             @ Matrix.Scale(100.0, 4))
+        path = self.folder / "generated.glb"
+        fx.export_glb([body], path)
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        return path
+
+    def test_pipeline_on_synthetic_generated_mesh(self) -> None:
+        source = self.generated_glb()
+        start = time.perf_counter()
+        result = agent.ingest.ingest(source, out_dir=str(self.folder / "out"), height=1.7, target_faces=4000,
+                                     name="Hero")
+        seconds = time.perf_counter() - start
+        self.assertIsNone(result["failed_step"], result["steps"].get(result["failed_step"] or "", {}))
+        self.assertEqual(list(result["steps"]), list(agent.ingest.STEPS))
+        for step in agent.ingest.STEPS:
+            self.assertIn("seconds", result["steps"][step], step)
+        _ = json.dumps(result["steps"])  # plain data, for MCP callers
+
+        obj = result["object"]
+        self.assertEqual(obj.name, "Hero_retopo")
+        self.assertEqual(result["parts"], [obj])
+        sizes = np.zeros(len(mesh_of(obj).polygons), dtype=np.int32)
+        mesh_of(obj).polygons.foreach_get("loop_total", sizes)
+        self.assertGreaterEqual(float((sizes == 4).mean()), 0.95)
+        self.assertLessEqual(abs(len(sizes) - 4000), 1000)
+        self.assertAlmostEqual(obj.dimensions.z, 1.7, delta=0.03)
+
+        health = result["health"]
+        self.assertEqual(health["non_manifold_edges"], 0)
+        self.assertEqual(health["uv"]["overlapping_faces"], 0)
+        self.assertLess(result["steps"]["transfer"]["result"]["Hero_retopo"]["missed_texels"], 0.02)
+        self.assertTrue(Path(result["snapshot"]["filepath"]).is_file())
+
+        rig = bpy.data.objects["Hero_rig"]
+        assert isinstance(rig.data, bpy.types.Armature)
+        self.assertLessEqual(MANNEQUIN, {bone.name for bone in rig.data.bones})
+        self.assertEqual(agent.skin.check_weights(obj, rig)["unnormalized_verts"], 0)
+
+        # The material shows the de-lit colour; the generated mesh is kept, hidden.
+        material = mesh_of(obj).materials[0]
+        assert material is not None and material.node_tree is not None
+        images = [getattr(node, "image", None) for node in material.node_tree.nodes if node.type == 'TEX_IMAGE']
+        self.assertEqual([image.name for image in images if image is not None], ["Hero_retopo_base_color_delit"])
+        self.assertTrue(bpy.data.objects["Hero"].hide_get())
+        self.assertLess(seconds, 120.0)
+
+    def test_failed_step_rolls_back(self) -> None:
+        out = str(self.folder / "out")
+        after_segment = agent.ingest.ingest(fx.humanoid(name="A"), out_dir=out,
+                                            steps=("clean", "normalize", "symmetry", "segment"))
+        self.assertIsNone(after_segment["failed_step"])
+        objects = {obj.name for obj in bpy.data.objects}
+        failed = agent.ingest.ingest(fx.humanoid(name="B"), out_dir=out, target_faces=1)
+        self.assertEqual(failed["failed_step"], "retopo")
+        self.assertRegex(failed["steps"]["retopo"]["error"], "QuadriFlow")
+        for step in agent.ingest.STEPS[agent.ingest.STEPS.index("retopo") + 1:]:
+            self.assertIn("skipped", failed["steps"][step], step)
+        self.assertTrue(any("retopo" in warning for warning in failed["warnings"]))
+
+        b = failed["object"]
+        self.assertEqual(b.name, "B")
+        self.assertEqual(failed["parts"], [b])
+        self.assertEqual({obj.name for obj in bpy.data.objects}, objects | {"B"})
+        np.testing.assert_allclose(positions(b), positions(bpy.data.objects["A"]), atol=1e-6)
+        np.testing.assert_array_equal(face_values(b, "segment"), face_values(bpy.data.objects["A"], "segment"))
+        self.assertFalse(b.hide_get())
+
+    def test_steps_subset(self) -> None:
+        obj = fx.humanoid()
+        result = agent.ingest.ingest(obj, out_dir=str(self.folder), steps=("clean", "normalize"))
+        self.assertIsNone(result["failed_step"])
+        self.assertEqual(result["object"], obj)
+        self.assertEqual(result["parts"], [obj])
+        self.assertIsNone(result["health"])
+        self.assertIsNone(result["snapshot"])
+        for step in agent.ingest.STEPS:
+            if step in ("clean", "normalize"):
+                self.assertIn("result", result["steps"][step])
+            else:
+                self.assertIn("skipped", result["steps"][step], step)
+        self.assertAlmostEqual(min(v[2] for v in (obj.matrix_world @ c.co for c in mesh_of(obj).vertices)), 0.0,
+                               places=4)
+
+    def test_separate_remeshes_each_part(self) -> None:
+        obj = fx.humanoid(name="Split")
+        result = agent.ingest.ingest(obj, out_dir=str(self.folder), separate=True, target_faces=3000,
+                                     steps=("clean", "normalize", "segment", "retopo"))
+        self.assertIsNone(result["failed_step"])
+        segments = result["steps"]["segment"]["result"]["segments"]
+        parts = result["parts"]
+        self.assertEqual(len(parts), len(segments))
+        self.assertEqual(result["object"], parts[0])
+        faces = [len(mesh_of(part).polygons) for part in parts]
+        self.assertTrue(all(name.endswith("_retopo") for name in (part.name for part in parts)))
+        self.assertGreater(faces[0], faces[-1])  # shared out by area, largest segment first
+        self.assertLessEqual(abs(sum(faces) - 3000), 750)
+        self.assertTrue(obj.hide_get())
+
+    def test_bad_arguments_name_themselves(self) -> None:
+        obj = fx.humanoid()
+        calls: list[tuple[Any, str]] = [
+            (lambda: agent.ingest.ingest(obj, out_dir=str(self.folder), steps=("clean", "nope")), "nope"),
+            (lambda: agent.ingest.ingest(obj, out_dir=str(self.folder), kind="ROBOT"), "kind"),
+            (lambda: agent.ingest.ingest(obj, out_dir=str(self.folder), target_faces=0), "target_faces"),
+            (lambda: agent.ingest.ingest(obj, out_dir=str(self.folder), texture_size=0), "texture_size"),
+            (lambda: agent.ingest.ingest(obj, out_dir=str(self.folder), height=-1.0), "height"),
+            (lambda: agent.ingest.ingest(self.folder / "none.glb", out_dir=str(self.folder)), "none.glb"),
+            (lambda: agent.ingest.ingest(self.folder / "none.glb", out_dir=str(self.folder), steps=("clean",)),
+             "import"),
+        ]
+        for call, name in calls:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                call()
+        self.assertEqual(len(bpy.data.objects), 1)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

@@ -1110,3 +1110,118 @@ with them.
 | dense_stroke | 4.24 | |
 | dense_stamp | 2.19 | |
 | dense_rollback | 12.89 | the three digests are 12.5 |
+
+# The fourth gap list on real assets
+
+Task 75 ran `agent.ingest.ingest`, gap list 4's pipeline from a generated mesh to a game mesh,
+on two raw generator outputs from ResonantHorizon (copied to scratch first):
+
+- `Lyra_raw.glb`, a Meshy character of 1,006,440 triangles, as a CHARACTER;
+- `KarstCliff_Left_raw.glb`, a Tripo cliff of 13,998 triangles, as a PROP (no rig).
+
+`tools/agent/validate_gap4.py` reproduces every number here. They come from a run on
+2026-12-03, on the code at fc954783 plus Task 75's pipeline (committed with this section), with
+the defaults the script passes (`--target-faces 12000 --texture-size 2048`). Task 83 adds the
+rest of gap 4's tools to the script.
+
+## Running it
+
+```sh
+~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup \
+    --python tools/agent/validate_gap4.py -- <assets_dir> <out_dir> \
+    [--target-faces 12000] [--texture-size 2048] [--height H] [--blend]
+```
+
+`assets_dir` holds `Lyra_raw.glb` and `KarstCliff_Left_raw.glb`, which are read, never written.
+The script follows `validate_gap3.py`'s rules: each asset is one step, recorded in
+`out_dir/results.json` with its status, seconds and numbers (or its error), and the exit code is
+0 when no step failed. Each asset starts from an empty file. When a pipeline step fails, the
+pipeline rolls it back and skips the rest; the script then runs the pipeline's `check` step alone
+on what was made before, so the asset's health is still recorded.
+
+Per asset it records:
+
+- the source's triangles, each pipeline step's seconds, and the peak resident memory;
+- the pipeline's warnings, and the step that failed, if one did;
+- per final mesh:
+  - faces and quad share, and height;
+  - the unwrap: islands, texture used, the 95th percentile of stretch, the seam search's cuts
+    and whether it met its target;
+  - the bake's missed texels and de-light's lighting fit (R²);
+  - `health`'s non-manifold edges, and its overlapping and flipped UV faces;
+- for a character, the rig's bones against the UE5 mannequin's, and every final mesh's
+  unnormalized vertices.
+
+## What the run found and what changed
+
+The pipeline's own test had already found one defect on the synthetic humanoid before these
+runs: `auto_seams` left 498 overlapping faces (fixed in fa232911). The runs on the real assets
+found five more. Four were fixed, each with a test that failed first; the fifth is a known limit.
+
+| Finding | Fix | Before | After |
+|---|---|---|---|
+| Retopo refused Lyra: "edge 135597 has (almost) no length". `quad_remesh` merges vertices closer than 6e-5 of the size, but one pass of Blender's merge welds each cluster into its most central vertex, and can leave a vertex just outside the cluster within the distance of it. One such vertex lay on the symmetry cut, 0.97 of QuadriFlow's limit from its neighbour. | 63209216: the merge repeats until a pass merges nothing. | retopo failed | 10,513 faces, all quads, in 13 s |
+| `health` counted 3 of the cliff's UV faces as overlapping, but none overlap: two pairs in one island share an edge or a corner. The test shrank UV triangles by 1e-4 in float32. Near u = 1, on triangles 5e-4 across, that is under half a float step, so neighbours touched. | e55810b7: the shrink and the overlap test are in double precision. | 3 | 0 |
+| The rig found "no armpits" on Lyra, who stands in an A-pose. Her dress's hem is 0.31 m from the middle: wider than her shoulders with the arms joined (0.25 m). So the torso never widened where the arms join. The crotch was also taken at the hem. | bbd69a69: the armpit is also where the torso swallows a piece beside it on each side. The crotch is where a piece across the midline holds no other piece (a hem holds the legs). | refused: "no armpits" | the dress is seen through |
+| Past the dress, Lyra's twin tails were taken for her arms: shoulders at 0.94 of her height, above the neck, returned without an error. | bbd69a69: a shoulder above the neck raises, naming hair. | a wrong rig | refused: "long hair … beside the arm was taken for it; give markers_from_mesh the body mesh alone" |
+| Lyra's unwrap stopped before any cut. Her 2,173 edges over 60° cut her into 99 pieces, 94 under 10 faces (ruffles, hair clumps), which spent the 64 islands. | fc954783: when the creases alone cut more than half of `max_islands` pieces, those around pieces under 1/(4 `max_islands`) of the surface stay uncut. | 95 islands, p95 0.69, 3,513 overlapping faces | 28 islands, p95 0.22, 2,198 overlapping faces |
+
+The fifth: Lyra's unwrap still overlaps on 21 % of her faces. Ten islands fold, and 40 cuts do
+not fix them: the thin cloth and hair clumps of a 10k-quad retopology are far from developable.
+The pipeline says so in its warnings ("10 islands overlap themselves"), and `health` counts them.
+A dressed character's UVs need checking, and its seams fixing by hand or with more iterations.
+
+![Lyra after de-light, checked when the rig was refused: clay (top) and UV checker (bottom), from the front, right, back, left, below and three-quarters](img/validation_gap4_lyra.png)
+
+![The cliff: clay (top) and UV checker (bottom)](img/validation_gap4_karst.png)
+
+## The numbers
+
+| | Lyra (CHARACTER) | Cliff (PROP) |
+|---|---:|---:|
+| Source triangles | 1,006,440 | 13,998 |
+| Final faces (quads) | 10,513 (100 %) | 11,452 (100 %) |
+| Height | 1.852 m (source 1.900 m) | 0.999 m |
+| UV islands | 28 | 35 |
+| Texture used | 0.324 | 0.165 |
+| Stretch, 95th percentile (target 0.08) | 0.219 | 0.157 |
+| Seam cuts (40 at most) | 40, target not met | 40, target not met |
+| Overlapping UV faces | 2,198 | 0 |
+| Flipped UV faces | 1 | 0 |
+| Non-manifold edges | 1 | 0 |
+| Missed texels in the bake | 0.12 % | 0 |
+| De-light's lighting fit (R²) | 0.30 | 0.34 |
+| Rig | refused (hair beside the arms) | none (a prop) |
+| Peak memory | 1.9 GB | 1.9 GB |
+
+- **Height.** Lyra's retopology is 4.8 cm shorter than her source. At 10,513 faces it does not
+  follow the thin hair ornaments above her twin tails.
+- **De-light.** R² is the share of the colour's brightness variation (in log) that the lighting
+  model explains. On both assets it is about a third: most of the variation is in the paint, not
+  in light the fit can model.
+- **Rig.** To rig Lyra, give `rig.markers_from_mesh` a copy of her body with the twin tails
+  deleted, then `rig.build_rig` and `skin.bind` on the final mesh.
+
+## Timings
+
+Seconds per pipeline step, on Task 59's machine:
+
+| Step | Lyra | Cliff |
+|---|---:|---:|
+| import | 1.16 | 0.02 |
+| clean | 7.44 | 0.06 |
+| normalize | 2.61 | 0.00 |
+| symmetry | 2.35 | 0.48 |
+| segment | 5.60 | 0.61 |
+| retopo | 12.77 | 4.33 |
+| uv | 176.03 | 168.50 |
+| transfer | 1.28 | 0.41 |
+| delight | 3.20 | 1.61 |
+| rig | 0.58 (refused) | — |
+| skin | skipped | — |
+| check | skipped (run after: about 1 s) | 0.12 |
+| **ingest** | **213.04** | **176.13** |
+
+The unwrap is about 80 % of each run, and the trial unwraps are about 80 % of that: 320 calls to
+Blender's Minimum Stretch on the cliff (150 s of 187 s in a profile). Each candidate cut is
+unwrapped to be judged. Run an ingest of this size as a job (`agent_job_start`).

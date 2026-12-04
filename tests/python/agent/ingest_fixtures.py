@@ -285,7 +285,9 @@ def signed_volume(obj: bpy.types.Object) -> float:
 
 def export_glb(objects: list[bpy.types.Object], path: Path) -> None:
     """Export ``objects`` (and nothing else) as a binary glTF."""
-    for other in bpy.context.view_layer.objects:
+    # The scene's objects, not the view layer's: its list keeps a removed object (the metaball
+    # holder) as None until it next syncs.
+    for other in bpy.context.scene.objects:
         other.select_set(other in objects)
     _ = bpy.ops.export_scene.gltf(filepath=str(path), export_format='GLB', use_selection=True,
                                   export_cameras=True, export_lights=True)

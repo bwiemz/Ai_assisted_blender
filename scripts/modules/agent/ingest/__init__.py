@@ -6,12 +6,14 @@
 Meshes from image-to-3D services (Meshy, Tripo and the like) made ready to use: imported as one
 object, cleaned (merged seams, loose and degenerate geometry, duplicated and z-fighting faces,
 holes, flipped faces), stood upright at a known height facing -Y, mirrored to symmetry, split
-into parts by colour, their colour baked onto a retopology, and painted-in lighting taken out.
+into parts by colour, their colour baked onto a retopology, and painted-in lighting taken out;
+``ingest`` runs it all, through rigging and skinning, in one call.
 """
 
 from __future__ import annotations
 
 from .parts import FEATURES, segment, separate
+from .pipeline import STEPS, ingest
 from .prep import (
     AXES,
     FORMATS,
@@ -29,9 +31,11 @@ __all__ = (
     "FEATURES",
     "FORMATS",
     "KINDS",
+    "STEPS",
     "clean",
     "delight",
     "import_mesh",
+    "ingest",
     "normalize",
     "segment",
     "separate",

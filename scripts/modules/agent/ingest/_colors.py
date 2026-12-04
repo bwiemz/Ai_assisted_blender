@@ -17,6 +17,7 @@ from __future__ import annotations
 __all__ = (
     "BaseColor",
     "base_color",
+    "base_color_texture",
     "color_image",
     "display_pixels",
     "lab",
@@ -126,6 +127,15 @@ def _uv_map_of(texture: bpy.types.ShaderNodeTexImage) -> str | None:
     if isinstance(node, bpy.types.ShaderNodeUVMap) and node.uv_map:
         return node.uv_map
     return None
+
+
+def base_color_texture(material: bpy.types.Material | None) -> bpy.types.ShaderNodeTexImage | None:
+    """The image texture node feeding ``material``'s base colour, if one does."""
+    principled = _principled(material) if material is not None else None
+    if principled is None:
+        return None
+    socket = next((s for s in principled.inputs or () if s.identifier == "Base Color"), None)
+    return _texture_upstream(socket) if socket is not None else None
 
 
 def base_color(material: bpy.types.Material | None) -> BaseColor:
