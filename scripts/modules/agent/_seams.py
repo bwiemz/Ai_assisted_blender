@@ -23,6 +23,7 @@ __all__ = (
     "edge_visibility",
     "folded",
     "graph",
+    "mend",
     "prune_slits",
     "split_candidates",
     "stretch",
@@ -83,12 +84,16 @@ class Graph:
         return (self.face_count == 2) & ~seams
 
     def dihedral(self) -> Floats:
-        """The angle between the normals of each two-face edge, in degrees (0 elsewhere)."""
+        """
+        The angle between the normals of each two-face edge, in degrees (0 elsewhere, and where
+        either face has no area: no normal, so no crease).
+        """
         two = self.face_count == 2
         angle = np.zeros(len(self.edges))
         f0, f1 = self.edge_faces[two, 0], self.edge_faces[two, 1]
         dot = np.einsum("ij,ij->i", self.normals[f0], self.normals[f1])
-        angle[two] = np.degrees(np.arccos(np.clip(dot, -1.0, 1.0)))
+        flat = ~self.normals[f0].any(axis=1) | ~self.normals[f1].any(axis=1)
+        angle[two] = np.where(flat, 0.0, np.degrees(np.arccos(np.clip(dot, -1.0, 1.0))))
         return angle
 
 
@@ -133,7 +138,7 @@ def graph(obj: bpy.types.Object) -> Graph:
 
     face_count = np.bincount(ce, minlength=edge_count).astype(np.int64)
     order = np.argsort(ce, kind="stable")
-    first = np.concatenate(([0], np.cumsum(face_count)[:-1])).astype(np.int64)
+    first = (np.cumsum(face_count) - face_count).astype(np.int64)
     edge_faces = np.full((edge_count, 2), -1, dtype=np.int64)
     has = face_count >= 1
     edge_faces[has, 0] = face_of[order[first[has]]]
@@ -283,6 +288,19 @@ def prune_slits(mesh_graph: Graph, seams: Bools, keep: Bools) -> Bools:
         seams[dangling] = False
 
 
+def mend(mesh_graph: Graph, seams: Bools, faces: Ints, keep: Bools, weights: Floats) -> Bools | None:
+    """
+    ``seams`` with the dead ends inside one island (``faces``) taken back (``prune_slits``, but
+    ``keep``), and the island cut to a disc again: on a closed part they can be all its cuts,
+    and Blender does not unwrap a closed chart. None when that changes nothing.
+    """
+    member = np.zeros(len(mesh_graph.starts), dtype=np.bool_)
+    member[faces] = True
+    inside = (mesh_graph.face_count == 2) & member[mesh_graph.edge_faces].all(axis=1)
+    mended = cut_to_discs(mesh_graph, prune_slits(mesh_graph, seams, keep | ~inside), weights)
+    return mended if (mended != seams).any() else None
+
+
 def cut_to_discs(mesh_graph: Graph, seams: Bools, weights: Floats) -> Bools:
     """
     ``seams`` plus the cuts that make every chart (faces joined across uncut edges) a disc.
@@ -311,15 +329,13 @@ def cut_to_discs(mesh_graph: Graph, seams: Bools, weights: Floats) -> Bools:
     if closed:
         adjacency = _adjacency(mesh_graph, interior)
         for chart in closed:
-            chart_faces = np.flatnonzero(chart_of == chart)
-            start = int(min(int(mesh_graph.corner_verts[mesh_graph.starts[f]:mesh_graph.starts[f]
-                                                         + mesh_graph.counts[f]].min()) for f in chart_faces))
+            verts = np.unique(mesh_graph.corner_verts[chart_of[mesh_graph.face_of] == chart]).tolist()
             # The two most distant vertices by length (by weight, the most visible would be), then
             # the cheapest path between them.
-            dist, _parent = _shortest(adjacency, length_list, [start])
-            far = max(range(len(dist)), key=lambda v: (dist[v] if math.isfinite(dist[v]) else -1.0, -v))
+            dist, _parent = _shortest(adjacency, length_list, [verts[0]])
+            far = _furthest(dist, verts)
             dist, _parent = _shortest(adjacency, length_list, [far])
-            other = max(range(len(dist)), key=lambda v: (dist[v] if math.isfinite(dist[v]) else -1.0, -v))
+            other = _furthest(dist, verts)
             _dist, parent = _shortest(adjacency, weight_list, [far])
             _trace(mesh_graph, parent, other, seams)
         interior = mesh_graph.interior(seams)
@@ -712,9 +728,10 @@ def stretch(obj: bpy.types.Object, uv_map: str | None = None) -> dict[str, float
 class Unwrapper:
     """
     Unwraps a copy of ``obj``'s mesh in world space (Blender's unwrap ignores the object's scale),
-    on a temporary object in a temporary scene: the original's geometry, shape keys and modes, the
-    scene's selection and active object, and its unwrap settings (which Blender's unwrap
-    overwrites with the options it is given) are never touched. Both are removed on exit.
+    on a temporary object in a temporary scene: the original's geometry, shape keys, UV maps and
+    modes, the scene's selection and active object, and its unwrap settings (which Blender's
+    unwrap overwrites with the options it is given) are never touched. Both are removed on exit.
+    ``uv_map`` is made on the copy when missing; pinned UVs are let go (they would steer it).
     """
 
     def __init__(self, obj: bpy.types.Object, uv_map: str, method: str) -> None:
@@ -734,12 +751,16 @@ class Unwrapper:
             self._temp.select_set(True, view_layer=self._layer)
             if self._mesh.shape_keys is not None:
                 self._temp.shape_key_clear()
-            linear = obj.matrix_world.to_3x3()
-            self._mirror = linear.determinant() < 0.0
-            self._mesh.transform(linear.to_4x4())
+            # Mirrored too: the corners keep their order, so the faces flatten the same way round.
+            self._mesh.transform(obj.matrix_world.to_3x3().to_4x4())
             for items in (self._mesh.vertices, self._mesh.edges, self._mesh.polygons):
                 items.foreach_set("hide", np.zeros(len(items), dtype=np.bool_))
-            self._mesh.uv_layers.active = self._mesh.uv_layers[uv_map]
+            if self._mesh.uv_layers.get(uv_map) is None and self._mesh.uv_layers.new(name=uv_map) is None:
+                raise ValueError(f"{obj.name!r} has no UV map {uv_map!r}, and no room for another")
+            layer = self._mesh.uv_layers[uv_map]
+            self._mesh.uv_layers.active = layer
+            if len(layer.pin):
+                layer.pin.foreach_set("value", np.zeros(len(layer.pin), dtype=np.bool_))
         except BaseException:
             self._remove()
             raise
@@ -802,7 +823,5 @@ class Unwrapper:
         uvs = np.zeros(len(self._mesh.loops) * 2, dtype=np.float32)
         self._mesh.uv_layers[self._uv_map].uv.foreach_get("vector", uvs)
         points = uvs.reshape(-1, 2).astype(np.float64)
-        if self._mirror:  # the copy's faces wind the other way: mirror back so the original's are not flipped
-            points[:, 0] = 1.0 - points[:, 0]
         islands = np.frombuffer(_agent.uv_islands(self._mesh, self._uv_map), dtype=np.int32).astype(np.int64)
         return points, islands

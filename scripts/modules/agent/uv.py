@@ -36,7 +36,7 @@ from ._seams import (
     cut_to_discs,
     edge_visibility,
     folded,
-    prune_slits,
+    mend,
     split_candidates,
     worst_stretch,
 )
@@ -931,15 +931,14 @@ def visibility(obj: bpy.types.Object, *, directions: int = 26, size: int = 256, 
 
 
 def _seam_uv_map(mesh: bpy.types.Mesh, uv_map: str | None) -> str:
-    """The UV map to unwrap into, created when missing (``"UVMap"`` without any)."""
+    """
+    The UV map to unwrap into (``"UVMap"`` without any): made only when the UVs are written
+    (``_write_uvs``), so a call that fails leaves none behind.
+    """
     if uv_map is None:
-        if mesh.uv_layers.active is not None:
-            return mesh.uv_layers.active.name
-        uv_map = "UVMap"
-    elif not isinstance(uv_map, str) or not uv_map:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        return mesh.uv_layers.active.name if mesh.uv_layers.active is not None else "UVMap"
+    if not isinstance(uv_map, str) or not uv_map:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise ValueError(f"uv_map must be a name, not {uv_map!r}")
-    if mesh.uv_layers.get(uv_map) is None:
-        _ = mesh.uv_layers.new(name=uv_map)
     return uv_map
 
 
@@ -948,7 +947,15 @@ def _object_mode(obj: bpy.types.Object) -> None:
         raise ValueError(f"cutting seams on {obj.name!r} needs Object Mode, not {bpy.context.mode}: switch first")
 
 
+def _with_faces(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> None:
+    if not len(mesh.polygons):
+        raise ValueError(f"{obj.name!r} has no faces to unwrap")
+
+
 def _write_uvs(mesh: bpy.types.Mesh, uv_map: str, uvs: Floats) -> None:
+    """Write ``uvs`` into ``uv_map``, made here when missing (``Unwrapper`` made it on its copy)."""
+    if mesh.uv_layers.get(uv_map) is None:
+        _ = mesh.uv_layers.new(name=uv_map)
     mesh.uv_layers[uv_map].uv.foreach_set("vector", uvs.astype(np.float32).ravel())
 
 
@@ -976,7 +983,7 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
     ``max_stretch`` (the 95th percentile of its faces' area distortion, weighted by world area:
     95 % of the surface is within it, as ``distortion`` measures), and leave it unwrapped
     into ``uv_map`` (created when missing; default the active map). Its ``use_seam`` flags are
-    replaced by the seams cut.
+    replaced by the seams cut. Pinned UVs do not hold: every face is unwrapped afresh.
 
     1. Edges sharper than ``hard_angle``, between materials, and the existing seams with
        ``keep_existing``, are cut first.
@@ -1007,9 +1014,10 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
         distortion summary (degrees), both weighted by world area, "seam_visibility_mean" (None without seams),
         "edge_visibility_mean", "iterations": cuts made in step 3, "met"} (and "warning").
     :raises TypeError: For a non-mesh object.
-    :raises ValueError: For bad options, or outside Object Mode.
+    :raises ValueError: For bad options, a mesh without faces, or outside Object Mode.
     """
     obj, mesh = _mesh_object(obj)
+    _with_faces(obj, mesh)
     target = _number(max_stretch, "max_stretch")
     if target <= 0.0:
         raise ValueError(f"max_stretch must be above 0, not {max_stretch!r}")
@@ -1034,6 +1042,9 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
         mesh.edges.foreach_get("use_seam", existing)
     seams = cut_to_discs(mesh_graph, seams | existing, weights)
     member = np.zeros(len(mesh_graph.starts), dtype=np.bool_)
+    # Islands (their faces and the seams at them) that no cut bettered: the same cuts would not now.
+    hopeless: set[tuple[bytes, bytes]] = set()
+    with_faces = mesh_graph.edge_faces >= 0
 
     warning: str | None = None
     cut = 0
@@ -1059,17 +1070,16 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
             best: tuple[tuple[float, float], npt.NDArray[np.bool_], Ints, Floats, Ints] | None = None
             for island in over:
                 faces = np.flatnonzero(labels == island)
+                member[:] = False
+                member[faces] = True
+                key = (faces.tobytes(), seams[(with_faces & member[mesh_graph.edge_faces]).any(axis=1)].tobytes())
+                if key in hopeless:
+                    continue
                 trials: list[tuple[npt.NDArray[np.bool_], int]] = []
-                if overlapping[island]:
-                    # Seams ending inside it (a crease fading out) slit it, and their sides can
-                    # spread over each other: try it without them.
-                    member[:] = False
-                    member[faces] = True
-                    inside = (mesh_graph.face_count == 2) & member[mesh_graph.edge_faces[:, 0]] & \
-                        member[np.maximum(mesh_graph.edge_faces[:, 1], 0)]
-                    mended = prune_slits(mesh_graph, seams, existing | ~inside)
-                    if (mended != seams).any():
-                        trials.append((mended, 1))
+                # Seams ending inside an island overlapping itself (a crease fading out) slit it, and
+                # their sides can spread over each other: try it without them.
+                if overlapping[island] and (mended := mend(mesh_graph, seams, faces, existing, weights)) is not None:
+                    trials.append((mended, 1))
                 for path in split_candidates(mesh_graph, seams, faces, weights):
                     trial = seams.copy()
                     trial[path] = True
@@ -1089,6 +1099,7 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
                         best = (score, trial, trial_labels, trial_uvs, faces)
                 if best is not None:
                     break
+                hopeless.add(key)
             if best is None:
                 warning = (f"{len(over)} islands are over max_stretch or overlap themselves, but no split of one "
                            "lowers its stretch")
@@ -1136,9 +1147,10 @@ def unwrap(obj: bpy.types.Object, *, seams: str = "AUTO", texture_size: int = 20
         ``auto_seams`` report (None with "KEEP")}, and "warning" when the seams missed their
         target or the density does not fit in the 0..1 square.
     :raises TypeError: For a non-mesh object, or ``seam_options`` with ``"KEEP"``.
-    :raises ValueError: For bad options, or outside Object Mode.
+    :raises ValueError: For bad options, a mesh without faces, or outside Object Mode.
     """
     obj, mesh = _mesh_object(obj)
+    _with_faces(obj, mesh)
     mode = _choice("seams", seams, ("AUTO", "KEEP"))
     size = _texture_size(texture_size)
     if px_per_m is not None and _number(px_per_m, "px_per_m") <= 0.0:

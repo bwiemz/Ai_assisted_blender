@@ -10,6 +10,7 @@
 import math
 import unittest
 from typing import override
+from unittest import mock
 
 import agent
 import agent._seams
@@ -243,6 +244,105 @@ class UvSeamsTest(unittest.TestCase):
         obj.select_set(False)  # as for the first: the scene's unwrap edits the active and selected
         bpy.context.view_layer.objects.active = other
         np.testing.assert_array_equal(plain_unwrap(other), before)
+
+    def test_negative_scale_keeps_faces_unflipped(self) -> None:
+        # A mirrored copy (scale -1 on X) must not get mirrored UVs (they break tangent-space normal maps).
+        _ = bpy.ops.mesh.primitive_monkey_add()
+        obj = active()
+        obj.scale = (-1.0, 1.0, 1.0)
+        bpy.context.view_layer.update()  # matrix_world follows scale only then
+        _ = agent.uv.auto_seams(obj)
+        self.assertEqual(agent.uv.overlaps(obj)["flipped_faces"], 0)
+
+    def test_mend_keeps_closed_parts_cut(self) -> None:
+        # A closed sphere's seams are a tree, every edge of which ends somewhere: taking back the
+        # dead ends of a folded island must not close it up (Blender skips a closed chart).
+        _ = bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=8)
+        graph = agent._seams.graph(active())
+        weights = graph.lengths.copy()
+        none = np.zeros(len(graph.edges), dtype=np.bool_)
+        slit = agent._seams.cut_to_discs(graph, none, weights)
+        middle = int(np.bincount(graph.edges[slit].ravel()).argmax())
+        branch = int(next(e for e in np.flatnonzero(~slit) if middle in graph.edges[e]))
+        seams = slit.copy()
+        seams[branch] = True
+        self.assertFalse(agent._seams.prune_slits(graph, seams, none).any(), "pruning alone closes it")
+        mended = agent._seams.mend(graph, seams, np.arange(len(graph.starts)), none, weights)
+        assert mended is not None
+        self.assertFalse(mended[branch])
+        self.assertTrue(mended.any(), "the sphere is still cut open")
+
+    def test_islands_no_cut_betters_are_tried_once(self) -> None:
+        _ = bpy.ops.mesh.primitive_monkey_add()
+        obj = active()
+        tried: list[tuple[tuple[int, ...], bytes]] = []
+        original = agent._seams.split_candidates
+
+        def recording(mesh_graph: agent._seams.Graph, seams: np.ndarray, faces: np.ndarray,
+                      weights: np.ndarray) -> list[list[int]]:
+            near = np.isin(mesh_graph.edge_faces, faces).any(axis=1)
+            tried.append((tuple(faces.tolist()), seams[near].tobytes()))
+            return original(mesh_graph, seams, faces, weights)
+
+        with mock.patch.object(agent.uv, "split_candidates", recording):
+            _ = agent.uv.auto_seams(obj)
+        self.assertEqual(len(tried), len(set(tried)), "an island no cut betters is tried again unchanged")
+
+    def test_empty_mesh_and_errors_leave_uv_maps_alone(self) -> None:
+        mesh = bpy.data.meshes.new("Empty")
+        empty = bpy.data.objects.new("Empty", mesh)
+        bpy.context.scene.collection.objects.link(empty)
+        self.assertEqual(agent.uv.visibility(empty).shape, (0,))
+        with self.assertRaises(ValueError) as caught:
+            _ = agent.uv.auto_seams(empty)
+        self.assertIn("faces", str(caught.exception))
+        self.assertEqual(len(mesh.uv_layers), 0)
+        _ = bpy.ops.mesh.primitive_monkey_add()
+        obj = active()
+        with mock.patch.object(agent._seams.Unwrapper, "unwrap", side_effect=RuntimeError("stopped")):
+            for call in (lambda: agent.uv.auto_seams(obj, uv_map="New"),
+                         lambda: agent.uv.unwrap(obj, seams="KEEP", uv_map="Kept")):
+                with self.assertRaises(RuntimeError):
+                    _ = call()
+        self.assertEqual([layer.name for layer in mesh_of(obj).uv_layers], ["UVMap"])
+
+    def test_pinned_uvs_do_not_steer(self) -> None:
+        _ = bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16)
+        plain = active()
+        _ = bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16)  # visibility sees each mesh alone
+        pinned = active()
+        mesh = mesh_of(pinned)
+        layer = mesh.uv_layers.active
+        assert layer is not None
+        name = layer.name
+        _ = mesh.attributes.new(f".pn.{name}", "BOOLEAN", "CORNER")  # Blender keeps the pins there; `pin` is empty until then
+        chosen = np.zeros(len(mesh.loops), dtype=np.bool_)
+        chosen[::97] = True
+        uv = np.zeros((len(mesh.loops), 2), dtype=np.float32)
+        mesh.uv_layers[name].uv.foreach_get("vector", uv.ravel())
+        uv[chosen] = np.column_stack((5.0 + 0.5 * np.arange(chosen.sum()), np.full(chosen.sum(), -3.0)))
+        mesh.uv_layers[name].uv.foreach_set("vector", uv.ravel())
+        mesh.uv_layers[name].pin.foreach_set("value", chosen)
+        first, second = agent.uv.auto_seams(plain), agent.uv.auto_seams(pinned)
+        # Held, the pins collapsed the whole unwrap to a point (1 island, no stretch measurable).
+        # Not the seams themselves: the sphere's near-ties go either way on any change to its data.
+        self.assertEqual(second["islands"], first["islands"])
+        self.assertIsNotNone(second["stretch"]["p95"])
+        self.assertAlmostEqual(second["stretch"]["p95"], first["stretch"]["p95"], places=4)
+
+    def test_degenerate_faces_do_not_make_islands(self) -> None:
+        # A flat strip whose middle row of 80 quads has no area (its two rows of vertices coincide).
+        columns = 80
+        verts = [(i * 0.1, y, 0.0) for y in (0.0, 1.0, 1.0, 2.0) for i in range(columns + 1)]
+        faces = [(r * (columns + 1) + i, r * (columns + 1) + i + 1, (r + 1) * (columns + 1) + i + 1,
+                  (r + 1) * (columns + 1) + i) for r in range(3) for i in range(columns)]
+        mesh = bpy.data.meshes.new("Strip")
+        mesh.from_pydata(verts, [], faces)
+        obj = bpy.data.objects.new("Strip", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        report = agent.uv.auto_seams(obj)
+        self.assertLessEqual(report["islands"], 3, report.get("warning"))
+        self.assertNotIn("max_islands", report.get("warning", ""))
 
     def test_bad_arguments_name_themselves(self) -> None:
         _ = bpy.ops.mesh.primitive_monkey_add()
