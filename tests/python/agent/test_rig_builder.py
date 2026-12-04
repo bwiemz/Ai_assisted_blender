@@ -166,6 +166,37 @@ class MarkersTest(unittest.TestCase):
         sculpt.remesh(obj, 0.01)
         self.assert_near(rig.markers_from_mesh(obj), truth(), 0.04)
 
+    def test_flared_skirt_wider_than_the_shoulders(self) -> None:
+        # A skirt flaring to 0.33 m from the middle at its hem: wider than the chest with the arms
+        # joined, so the torso never widens past it where they join (a Meshy character's dress).
+        obj = humanoid("Skirted")
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bmesh.ops.create_cone(bm, cap_ends=False, segments=32, radius1=0.33, radius2=0.17, depth=0.3,
+                              matrix=Matrix.Translation((0.0, 0.0, 0.85)))
+        bm.to_mesh(mesh)
+        bm.free()
+        arms = {name: point for name, point in truth().items()
+                if name.rsplit("_", 1)[0] in ("shoulder", "elbow", "wrist", "hand_tip")}
+        self.assert_near(rig.markers_from_mesh(obj), arms, 0.04)
+
+    def test_hair_beside_the_arms_is_refused(self) -> None:
+        # Twin tails from the sides of the head to the waist, between the arms and the chest: the
+        # arm search follows them up past the neck. That must be an error, not a rig.
+        obj = humanoid("Tails")
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        for s in (1.0, -1.0):
+            _cylinder(bm, Vector((s * 0.12, 0.02, 1.62)), Vector((s * 0.22, 0.02, 1.05)), 0.05)
+        bm.to_mesh(mesh)
+        bm.free()
+        with self.assertRaisesRegex(ValueError, "hair"):
+            _ = rig.markers_from_mesh(obj)
+
     def test_turned_scaled_object(self) -> None:
         obj = humanoid()
         m = Matrix.Translation((3.0, 1.0, 0.5)) @ Matrix.Rotation(math.pi / 2.0, 4, 'Z') @ Matrix.Scale(2.0, 4)

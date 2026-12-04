@@ -65,6 +65,8 @@ class _Piece:
     centre: Array                  # mean (x, y)
     x_min: float
     x_max: float
+    y_min: float
+    y_max: float
 
     @property
     def half_width(self) -> float:
@@ -130,7 +132,8 @@ def _pieces(xy: Array, indices: npt.NDArray[np.int64], cell: float) -> list[_Pie
     for k in range(count):
         members = indices[point_label == k]
         p = xy[members]
-        pieces.append(_Piece(members, p.mean(axis=0), float(p[:, 0].min()), float(p[:, 0].max())))
+        pieces.append(_Piece(members, p.mean(axis=0), float(p[:, 0].min()), float(p[:, 0].max()),
+                             float(p[:, 1].min()), float(p[:, 1].max())))
     return pieces
 
 
@@ -168,15 +171,15 @@ class _Body:
         bounds = np.searchsorted(self.slice_of[order], np.arange(_SLICES + 1))
         cell = self.height / _CELLS
         self.slices = [_pieces(local[:, :2], order[bounds[i]:bounds[i + 1]], cell) for i in range(_SLICES)]
-        # Per point: whether it lies on its slice's torso piece, and its piece's centre (x).
+        # Per point: whether it lies on a piece across the midline (the torso, or a skirt around
+        # it: never an arm), and its piece's centre (x).
         self.in_torso = np.zeros(len(local), dtype=bool)
         self.piece_x = np.zeros(len(local))
-        for i, pieces in enumerate(self.slices):
+        for pieces in self.slices:
             for piece in pieces:
                 self.piece_x[piece.points] = piece.centre[0]
-            torso = self.torso(i)
-            if torso is not None:
-                self.in_torso[torso.points] = True
+                if piece.x_min < 0.0 < piece.x_max:
+                    self.in_torso[piece.points] = True
 
     def z(self, index: int) -> float:
         return self.z0 + (index + 0.5) * self.dz
@@ -194,11 +197,26 @@ class _Body:
         return Vector((float(p[0]), float(p[1]), float(p[2])))
 
 
+def _encloses(piece: _Piece, other: _Piece) -> bool:
+    """Whether ``other`` lies within ``piece``'s extent (x and y): the legs inside a skirt."""
+    return (piece.x_min <= other.x_min and other.x_max <= piece.x_max
+            and piece.y_min <= other.y_min and other.y_max <= piece.y_max)
+
+
+def _legs_joined(body: _Body, index: int) -> bool:
+    """Whether a piece of slice ``index`` crosses the midline with no other piece inside it (the
+    hem of a skirt or dress is a ring around the legs, which join higher up, inside it)."""
+    pieces = body.slices[index]
+    return any(p.x_min < 0.0 < p.x_max and not any(q is not p and _encloses(p, q) for q in pieces)
+               for p in pieces)
+
+
 def _crotch(body: _Body) -> int:
-    """The lowest slice above the shins with a piece across the midline (legs apart below)."""
+    """The lowest slice above the shins where the legs have joined (``_legs_joined``) and stay
+    joined for two more slices (a hem's samples can break into arcs; legs apart below)."""
     start = body.index(body.z0 + 0.15 * body.height)
     for i in range(start, body.index(body.z0 + 0.8 * body.height)):
-        if body.torso(i) is not None:
+        if all(_legs_joined(body, k) for k in range(i, min(i + 3, _SLICES))):
             if i == start:
                 break
             return i
@@ -206,13 +224,32 @@ def _crotch(body: _Body) -> int:
                      "(no long skirt or robe on the mesh)")
 
 
+def _joining(body: _Body, index: int) -> list[float]:
+    """The sides (1: left, -1: right) where the torso swallows, at slice ``index``, a piece that
+    lay outside it one slice lower, growing by ``_ARMPIT_JUMP`` on that side: an arm joins it."""
+    torso, below = body.torso(index), body.torso(index - 1)
+    if torso is None or below is None:
+        return []
+    sides: list[float] = []
+    for side in (1.0, -1.0):
+        reach, reach_below = (torso.x_max, below.x_max) if side > 0 else (-torso.x_min, -below.x_min)
+        outside = [p for p in body.slices[index - 1]
+                   if (p.x_min > below.x_max if side > 0 else p.x_max < below.x_min)]
+        if reach > _ARMPIT_JUMP * reach_below and any(side * p.centre[0] <= reach for p in outside):
+            sides.append(side)
+    return sides
+
+
 def _armpit(body: _Body, crotch: int) -> int:
     """The first slice above the crotch where the torso is wider than anything a little way
     below it: the arms join it. (The head widening above the neck does not count: it is
     narrower than the hips. The arms may join over several slices, so the slices just below
-    are left out of the comparison.)"""
+    are left out of the comparison.) A skirt or dress can be wider than the shoulders, arms
+    and all: so the slice where the torso swallows a piece beside it on each side (``_joining``,
+    within a few slices of each other) counts too, whichever comes first."""
     widths: list[float] = []
     lag = max(3, int(0.06 * _SLICES))
+    joined: dict[float, int] = {}
     for i in range(crotch + 1, body.index(body.z0 + 0.95 * body.height)):
         torso = body.torso(i)
         if torso is None:
@@ -227,6 +264,11 @@ def _armpit(body: _Body, crotch: int) -> int:
                 if widths[k] > _ARMPIT_JUMP * below:
                     return crotch + 1 + k
             return i
+        if i > crotch + 1:
+            for side in _joining(body, i):
+                joined[side] = i
+            if len(joined) == 2 and abs(joined[1.0] - joined[-1.0]) <= lag:
+                return min(joined.values())
         widths.append(w)
     raise ValueError("found no armpits: the arms must stand away from the body (A- or T-pose)")
 
@@ -263,9 +305,9 @@ def _arm(body: _Body, side: float, crotch: int, armpit: int, chest: float,
          shoulder_top: float) -> dict[str, Vector]:
     p = body.p
     margin = 0.01 * body.height
-    torso = body.torso(crotch)
-    assert torso is not None
-    reach = 1.2 * torso.half_width  # leg pieces lie within this of the midline
+    # Leg pieces, and a skirt's hem around them, lie within this of the midline.
+    lowest = body.index(body.z0 + 0.15 * body.height)
+    reach = 1.2 * max(piece.half_width for i in range(lowest, crotch + 1) if (piece := body.torso(i)) is not None)
     above = p[:, 2] > body.z(crotch)
     outside = side * p[:, 0] > chest + margin
     shoulder_zone = p[:, 2] >= body.z(armpit) - 0.02 * body.height
@@ -343,7 +385,9 @@ def _leg(body: _Body, side: float, crotch: int) -> dict[str, Vector]:
     ankle_z = body.z0 + _ANKLE_HEIGHT * body.height
     centres, zs, radii = [], [], []
     for i in range(body.index(body.z0 + 0.1 * body.height), crotch - 1):
-        legs = [q for q in body.slices[i] if side * q.centre[0] > 0.0 and abs(q.centre[0]) < reach]
+        # Not across the midline: a skirt's ring around the legs.
+        legs = [q for q in body.slices[i] if side * q.centre[0] > 0.0 and abs(q.centre[0]) < reach
+                and not q.x_min < 0.0 < q.x_max]
         if not legs:
             continue
         leg = max(legs, key=lambda q: len(q.points))
@@ -400,8 +444,10 @@ def markers_from_mesh(
 
     The character stands upright (world +Z up) on its lowest point, faces ``forward``, holds
     its arms away from the body (A-pose or T-pose) and stands with its legs apart below the
-    crotch. Long skirts, capes, hair below the shoulders or props joined to the body confuse
-    it: give it the body mesh alone. Modifiers are applied; the object's transform is used.
+    crotch. A skirt or dress is seen through when the legs show below its hem, even one wider
+    than the shoulders. Robes to the ground, capes, hair hanging beside the arms or props joined
+    to the body confuse it (hair taken for an arm, putting a shoulder above the neck, raises):
+    give it the body mesh alone. Modifiers are applied; the object's transform is used.
 
     :param forward: The way the character faces (world; made horizontal).
     :param samples: Surface points sampled (more for finer meshes; deterministic per seed).
@@ -409,7 +455,8 @@ def markers_from_mesh(
     :return: World positions for ``MARKERS`` (``_l`` is the character's left).
     :raises TypeError: If ``obj`` is not a mesh object.
     :raises ValueError: If the mesh has no faces, ``forward`` is vertical, or the body's parts
-        (legs, crotch, armpits, arms, neck) cannot be found; the message says which.
+        (legs, crotch, armpits, arms, neck) cannot be found or a shoulder comes out above the
+        neck; the message says which.
     """
     if not isinstance(obj.data, bpy.types.Mesh):
         raise TypeError(f"{obj.name!r} is not a mesh object (type {obj.type})")
@@ -440,6 +487,10 @@ def markers_from_mesh(
     neck_piece = body.torso(neck)
     assert neck_piece is not None
     markers["neck"] = body.world(float(neck_piece.centre[0]), float(neck_piece.centre[1]), body.z(neck))
+    for s, name in (("l", "left"), ("r", "right")):
+        if markers[f"shoulder_{s}"].z > markers["neck"].z:
+            raise ValueError(f"the {name} shoulder came out above the neck: long hair (or a cape, or clothing) "
+                             "beside the arm was taken for it; give markers_from_mesh the body mesh alone")
     chin_z = body.z(neck) + _CHIN * (body.z1 - body.z(neck))
     head = body.torso(body.index(chin_z))
     chin_y = float(body.p[head.points, 1].max()) if head is not None else float(neck_piece.centre[1])
