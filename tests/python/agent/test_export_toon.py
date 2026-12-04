@@ -217,6 +217,71 @@ class ToonExportTest(unittest.TestCase):
                           for target in node.targets if isinstance(target, ast.Name)}
         self.assertIsNone(ast.literal_eval(plain_assigned["TOON"]))
 
+    def test_each_toon_mesh_keeps_its_own_settings(self) -> None:
+        # A character of several toon meshes: each mesh's materials get its own settings and images
+        # in the contract, and the Unreal script gives every slot a toon instance.
+        head, maps = self.head()
+        bpy.ops.mesh.primitive_cube_add(size=0.1, location=(0.0, 0.0, 1.8))
+        band = bpy.context.active_object
+        assert band is not None
+        band.name = "Band"
+        band_ilm = saved_image(self.folder / "maps" / "band_ilm.png", (1.0, 0.2, 0.0, 0.5), data=True)
+        _ = agent.toon.setup(band, ilm=band_ilm.name, outline_color=(1.0, 0.0, 0.0, 1.0),
+                             ramp_tints=((0.5, 0.5, 1.0, 1.0),))
+        bpy.ops.mesh.primitive_cube_add(size=0.05, location=(0.1, 0.0, 1.8))
+        pin = bpy.context.active_object
+        assert pin is not None
+        pin.name = "Pin"
+        _ = agent.toon.setup(pin, shadow_tint=(0.2, 0.3, 0.6, 1.0))  # no ILM image
+        out = self.folder / "three"
+        manifest = export.export_asset([head, band, pin], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                       toon=True, lods=False)
+        data = json.loads((out / "Head.toon.json").read_text())
+        self.assertEqual(data["textures"]["ILM"], {"file": "T_Head_ILM.png", "srgb": False})  # the head's image
+        materials = data["materials"]
+        self.assertEqual(set(materials), {f"AgentToon_{head.name}", "AgentToon_Band", "AgentToon_Pin"})
+        own = materials[f"AgentToon_{head.name}"]
+        self.assertEqual(own["instance"], "MI_Head")
+        self.assertEqual({k: own[k] for k in ("textures", "scalars", "vectors", "flags")},
+                         {k: data[k] for k in ("textures", "scalars", "vectors", "flags")})
+        for obj, instance in ((band, "MI_Head_Band"), (pin, "MI_Head_Pin")):
+            with self.subTest(mesh=obj.name):
+                entry = materials[f"AgentToon_{obj.name}"]
+                contract = agent.toon.contract(obj)
+                self.assertEqual(entry["instance"], instance)
+                self.assertEqual(entry["vectors"], contract["vectors"])
+                self.assertEqual(entry["scalars"], {**contract["scalars"], "FaceMaskUV": data["scalars"]["FaceMaskUV"]})
+                self.assertEqual(entry["flags"], {**contract["flags"], "OutlineFromVertexColor": True})
+                self.assertEqual(entry["textures"]["BaseColor"], data["textures"]["BaseColor"])
+                self.assertIn(entry["textures"]["ILM"]["file"], manifest["textures"].values())
+        band_ilm_file = materials["AgentToon_Band"]["textures"]["ILM"]["file"]
+        self.assertEqual((out / band_ilm_file).read_bytes(), (self.folder / "maps" / "band_ilm.png").read_bytes())
+        # Without an image of its own, the pin shades with the texture set's ILM, kept beside the head's.
+        pin_ilm_file = materials["AgentToon_Pin"]["textures"]["ILM"]["file"]
+        self.assertNotIn(pin_ilm_file, (data["textures"]["ILM"]["file"], band_ilm_file))
+        self.assertTrue((out / pin_ilm_file).is_file())
+
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+        (out / band_ilm_file).unlink()
+        self.assertEqual(export.verify(manifest["manifest_path"])["toon"]["missing_textures"], [band_ilm_file])
+
+        text = (out / manifest["script"]).read_text()
+        tree = ast.parse(text)
+        assigned = {target.id: node.value for node in tree.body if isinstance(node, ast.Assign)
+                    for target in node.targets if isinstance(target, ast.Name)}
+        self.assertEqual(ast.literal_eval(assigned["TOON"]), data)
+        self.assertIn("material_slot_name", text)
+
+        # Another mesh's image that is not on disk is refused, naming the mesh.
+        unsaved = bpy.data.images.new("band_unsaved", 4, 4, alpha=True)
+        _ = agent.toon.setup(band, ilm=unsaved.name)
+        refused = self.folder / "refused"
+        with self.assertRaisesRegex(ValueError, "Band"):
+            _ = export.export_asset([head, band, pin], target="UE5", out_dir=str(refused), name="Head",
+                                    textures=maps, toon=True, lods=False)
+        self.assertFalse(refused.exists() and any(refused.iterdir()))
+
     def test_toon_requires_settings(self) -> None:
         head, maps = self.head()
         plain = agent.retopo.anime_head(subdivisions=1)
@@ -268,6 +333,76 @@ class ToonExportTest(unittest.TestCase):
             _ = export.export_asset([head], target="UE5", out_dir=str(refused), name="Head", textures=maps,
                                     toon=True, lods=False)
         self.assertFalse(refused.exists() and any(refused.iterdir()))
+
+    def test_toon_export_with_lods_and_morph_targets(self) -> None:
+        # A toon head with ARKit's shapes and LOD levels: each level's file has the keys, the
+        # outline normals and the face mask, verify passes, and the scene is as it was.
+        head, maps = self.head()
+        _ = agent.rig.face_shapes.add_arkit_shapes(head)
+        keys = cast(bpy.types.Mesh, head.data).shape_keys
+        assert keys is not None
+        names = [block.name for block in keys.key_blocks[1:]]
+        chain = export.make_lods(head, ratios=(1.0, 0.5))
+        meshes = [cast(bpy.types.Mesh, obj.data) for obj in chain]
+        uv_names = [[layer.name for layer in mesh.uv_layers] for mesh in meshes]
+        colours = [[attribute.name for attribute in mesh.color_attributes] for mesh in meshes]
+        out = self.folder / "lods"
+        manifest = export.export_asset([head], target="UE5", out_dir=str(out), name="Head", textures=maps, toon=True)
+        self.assertEqual([level["morph_targets"] for level in manifest["lods"]], [names, names])
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+        self.assertEqual(len([c for c in report["checks"] if c["check"] == "morph targets"]), 2)
+        channel = int(json.loads((out / manifest["toon"]).read_text())["scalars"]["FaceMaskUV"])
+
+        _ = bpy.ops.import_scene.fbx(filepath=str(out / manifest["lods"][1]["file"]), colors_type='LINEAR')
+        imported = next(o for o in bpy.context.selected_objects if o.type == 'MESH')
+        data = cast(bpy.types.Mesh, imported.data)
+        mask = data.uv_layers[channel]
+        self.assertEqual(mask.name, "FaceMask")
+        uvs = np.empty(len(mask.uv) * 2, dtype=np.float64)
+        mask.uv.foreach_get("vector", uvs)
+        self.assertGreater(float(uvs[0::2].max()), 0.99)
+        self.assertLess(float(uvs[0::2].min()), 0.01)
+        colour = data.color_attributes[0]
+        assert isinstance(colour, (bpy.types.FloatColorAttribute, bpy.types.ByteColorAttribute))
+        rgba = np.empty(len(colour.data) * 4, dtype=np.float64)
+        colour.data.foreach_get("color", rgba)
+        np.testing.assert_allclose(np.linalg.norm(rgba.reshape(-1, 4)[:, :3] * 2.0 - 1.0, axis=1), 1.0, atol=0.03)
+        assert data.shape_keys is not None
+        self.assertEqual([block.name for block in data.shape_keys.key_blocks[1:]], names)
+
+        self.assertEqual([[layer.name for layer in mesh.uv_layers] for mesh in meshes], uv_names)
+        self.assertEqual([[attribute.name for attribute in mesh.color_attributes] for mesh in meshes], colours)
+        for obj in chain:
+            outline = obj.modifiers["AgentOutline"]
+            self.assertTrue(outline.show_viewport and outline.show_render, obj.name)
+
+    def test_toon_uv_map_must_be_the_first(self) -> None:
+        # M_AgentToon samples the toon's images, and decodes the outline normals, in UV channel 0.
+        head, maps = self.head()
+        mesh = cast(bpy.types.Mesh, head.data)
+        first = mesh.uv_layers[0].name
+        _ = mesh.uv_layers.new(name="Atlas")
+        names = [layer.name for layer in mesh.uv_layers]
+        out = self.folder / "atlas"
+        _ = agent.toon.setup(head, uv_map="Atlas")
+        with self.assertRaisesRegex(ValueError, "uv_map.*Atlas"):
+            _ = export.export_asset([head], target="UE5", out_dir=str(out), name="Head", textures=maps, toon=True,
+                                    lods=False)
+        # Naming none, the toon shades with the active map (and EEVEE with the one active for render).
+        _ = agent.toon.setup(head, uv_map=None)
+        for flag in ("active", "active_render"):
+            with self.subTest(flag=flag):
+                setattr(mesh.uv_layers["Atlas"], flag, True)
+                with self.assertRaisesRegex(ValueError, "uv_map.*Atlas"):
+                    _ = export.export_asset([head], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                            toon=True, lods=False)
+                setattr(mesh.uv_layers[first], flag, True)
+        self.assertEqual([layer.name for layer in mesh.uv_layers], names)
+        self.assertFalse(out.exists() and any(out.iterdir()))
+        manifest = export.export_asset([head], target="UE5", out_dir=str(out), name="Head", textures=maps, toon=True,
+                                       lods=False)
+        self.assertTrue(export.verify(manifest["manifest_path"])["ok"])
 
     def test_face_mask_stays_in_the_master_uv_channels(self) -> None:
         # M_AgentToon reads the face mask from UV channels 0-3 (build_toon_master.MASK_CHANNELS).

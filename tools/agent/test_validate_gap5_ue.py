@@ -10,11 +10,14 @@ Blender or Unreal. Run with any Python 3.11+ that has numpy::
 """
 
 import unittest
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 from validate_gap5_ue import (  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it; tools/agent on extraPaths would shadow the stdlib's typing with tools/agent/typing)
     Step,
+    check_import,
     check_master,
     judge_render,
     note_errors,
@@ -50,7 +53,62 @@ GOOD = {"left_a": head(0.69, 0.60), "left_b": head(0.69, 0.60), "right": head(0.
         "blender_left": head(0.70, 0.60), "blender_right": head(0.60, 0.70)}
 
 
+def toon_entry(instance: str, rim: float) -> dict[str, Any]:
+    return {"instance": instance, "scalars": {"Rim": rim, "OutlineWidth": 0.2, "FaceMaskUV": -1.0},
+            "vectors": {"ShadowTint": [1.0, 1.0, 1.0, 1.0]}, "textures": {"ILM": {"file": f"T_{instance}_ILM.png"}},
+            "flags": {"FaceSDF": False}}
+
+
+#: A two-mesh toon export's contract: the head's (the asset's own) and the band's.
+HEAD_ENTRY, BAND_ENTRY = toon_entry("MI_AgentHead", 0.3), toon_entry("MI_AgentHead_Band_001", 0.7)
+TWO: dict[str, Any] = {**{k: v for k, v in HEAD_ENTRY.items() if k != "instance"},
+                       "materials": {"AgentToon_AnimeHead": HEAD_ENTRY, "AgentToon_Band.001": BAND_ENTRY}}
+TOON_PARENT = "/Game/BlenderAgent/M_AgentToon.M_AgentToon"
+
+
+def held(entry: dict[str, Any]) -> dict[str, Any]:
+    """The values an instance made from ``entry`` holds, as check_toon_import reports them."""
+    textures = {key: "/Game/AgentHead/{0}.{0}".format(Path(value["file"]).stem) for key, value in entry["textures"].items()}
+    return {"scalars": entry["scalars"], "vectors": entry["vectors"], "flags": entry["flags"], "textures": textures}
+
+
+def import_report(slots: list[tuple[str, str, str]], band_rim: float = 0.7) -> list[dict[str, Any]]:
+    band = {**BAND_ENTRY, "scalars": {**BAND_ENTRY["scalars"], "Rim": band_rim}}
+    names = {"scalar": ["Rim", "OutlineWidth", "FaceMaskUV"], "vector": ["ShadowTint"], "texture": ["ILM"],
+             "static_switch": ["FaceSDF"]}
+    path = "/Game/AgentHead/{0}.{0}"
+    return [{"step": "import", "instance": path.format("MI_AgentHead"), "parent": TOON_PARENT,
+             "values": held(HEAD_ENTRY), "names": names,
+             "instances": {"MI_AgentHead": {"parent": TOON_PARENT, "values": held(HEAD_ENTRY)},
+                           "MI_AgentHead_Band_001": {"parent": TOON_PARENT, "values": held(band)}},
+             "mesh": {"materials": [path.format(m) for _, m, _ in slots],
+                      "overlays": [path.format(o) for _, _, o in slots],
+                      "slots": [{"name": n, "material": path.format(m), "overlay": path.format(o)} for n, m, o in slots],
+                      "uv": {"channels": 2, "lightmap": 1}}}]
+
+
+GOOD_SLOTS = [("AgentToon_AnimeHead", "MI_AgentHead", "MI_AgentHead_Outline"),
+              ("AgentToon_Band_001", "MI_AgentHead_Band_001", "MI_AgentHead_Band_001_Outline")]
+
+
 class VerdictTest(unittest.TestCase):
+    def test_import_gives_every_slot_its_instance(self) -> None:
+        """Each slot holds its material's own toon instance and outline, each with its values."""
+        manifest = {"kind": "static"}
+        step = Step("import")
+        check_import(step, import_report(GOOD_SLOTS), TWO, manifest)
+        self.assertEqual(step.problems, [])
+        for what, report, expected in (
+            ("engine default", import_report([GOOD_SLOTS[0], ("AgentToon_Band_001", "WorldGridMaterial",
+                                                              "MI_AgentHead_Outline")]), "AgentToon_Band_001"),
+            ("other values", import_report(GOOD_SLOTS, band_rim=0.1), "MI_AgentHead_Band_001"),
+        ):
+            with self.subTest(what=what):
+                step = Step("import")
+                check_import(step, report, TWO, manifest)
+                self.assertTrue(any(expected in p for p in step.problems), step.problems)
+
+
     def test_errors_in_the_log(self) -> None:
         """Python and shader compiler errors fail a step; other errors are only recorded."""
         for line, fails in (

@@ -898,9 +898,10 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     """
     What an engine's toon material needs to shade ``obj`` as ``setup`` does, by parameter name:
     the shared shape of ``agent_toon/1`` (``CONTRACT_SCHEMA``). ``agent.export.export_asset``
-    with ``toon=True`` writes it as ``<name>.toon.json`` with its own texture files, and its
-    Unreal script sets every parameter on ``MI_<name>``. Later versions add keys and never
-    rename one.
+    with ``toon=True`` writes it as ``<name>.toon.json`` with its own texture files (each other
+    toon mesh's under ``materials``), and its Unreal script sets every parameter on
+    ``MI_<name>`` (each other mesh's slots on its own instance). Later versions add keys and
+    never rename one.
 
     - ``textures``: ``BaseColor`` (when the base colour is an image), ``ILM``, ``SDF`` (with a
       face group), ``Highlight`` and ``HairShadow`` when set; each ``{"file", "srgb"}``: the

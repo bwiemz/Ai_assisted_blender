@@ -20,7 +20,7 @@ import agent
 import bpy
 import numpy as np
 import numpy.typing as npt
-from agent import export, skin
+from agent import export, skin, snapshot, toon
 from agent.export import lod as lod_module
 from agent.retopo import anime_head
 from agent.rig import face_shapes, rbf
@@ -156,6 +156,29 @@ class LodShapeKeyTest(unittest.TestCase):
         self.assertAlmostEqual(shape_value(chain[1], "jawOpen"), 1.0)
         bpy.context.scene.frame_set(1)
         self.assertAlmostEqual(shape_value(chain[1], "jawOpen"), 0.0)
+
+    def test_lod_keeps_the_toon_look(self) -> None:
+        """Each level shades as its source in the TOON view: it keeps the source's toon settings."""
+        head = keyed_head(subdivisions=1)
+        _ = toon.setup(head, base_color=(0.9, 0.3, 0.2, 1.0), ramp_tints=((1.0, 0.9, 0.9, 1.0), (0.7, 0.7, 1.0, 1.0)))
+        chain = export.make_lods(head, ratios=(1.0, 0.5))
+        lod = chain[1]
+        self.assertEqual(toon.settings_of(lod), toon.settings_of(head))
+
+        def mean_colour(obj: bpy.types.Object) -> npt.NDArray[np.float64]:
+            px = snapshot.view_pixels([obj], "front", "TOON", size=64, light=(-1.0, 0.0, 0.0))[..., :3]
+            covered = np.any(px != px[0, 0], axis=-1)
+            return px[covered].astype(np.float64).mean(axis=0)
+
+        np.testing.assert_allclose(mean_colour(lod), mean_colour(head), atol=12.0)
+        # Undoing the level's toon look leaves its source's.
+        toon.remove(lod)
+        self.assertIsNone(toon.settings_of(lod))
+        head_mesh = head.data
+        assert isinstance(head_mesh, bpy.types.Mesh)
+        material = head_mesh.materials[0]
+        assert material is not None
+        self.assertEqual(material.name, f"AgentToon_{head.name}")
 
     def test_without_shape_keys(self) -> None:
         head = keyed_head(subdivisions=0)

@@ -119,7 +119,7 @@ def import_textures():
         if key == "N":
             texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_NORMALMAP)
             texture.set_editor_property("srgb", False)
-        elif key == "SDF":  # a 16-bit threshold map: 8 bits would band the face shadow
+        elif key == "SDF" or key.startswith("SDF_"):  # a 16-bit threshold map: 8 bits would band the face shadow
             texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_HALF_FLOAT)
             texture.set_editor_property("srgb", False)
         elif key != "BC":
@@ -217,52 +217,83 @@ def make_material_instance(textures, mesh, kind):
     return instance
 
 
-def make_toon_instances(textures, mesh, kind):
-    """MI_<name> from TOON_MATERIAL with every contract parameter, on the mesh, and
-    MI_<name>_Outline from OUTLINE_MATERIAL as its overlay material. None without the master."""
+def _slot_key(name):
+    """A material or slot name as compared: Unreal may rewrite characters an FBX name carries."""
+    return "".join(c if c.isalnum() else "_" for c in str(name)).lower()
+
+
+def _toon_instance(name, contract, parent, by_file):
+    """Material instance ``name`` of ``parent`` with every parameter of ``contract``."""
     library = unreal.MaterialEditingLibrary
+    instance = _material_instance(name, parent)
+    for key, entry in contract["textures"].items():
+        texture = by_file.get(entry["file"])
+        if texture is None:
+            unreal.log_warning("toon texture %s (%s) was not imported" % (key, entry["file"]))
+            continue
+        library.set_material_instance_texture_parameter_value(instance, key, texture)
+    for key, value in contract["scalars"].items():
+        library.set_material_instance_scalar_parameter_value(instance, key, float(value))
+    for key, value in contract["vectors"].items():
+        library.set_material_instance_vector_parameter_value(instance, key, unreal.LinearColor(*value))
+    for key, value in contract["flags"].items():
+        library.set_material_instance_static_switch_parameter_value(instance, key, bool(value))
+    library.update_material_instance(instance)
+    unreal.EditorAssetLibrary.save_loaded_asset(instance)
+    return instance
+
+
+def _outline_instance(name, contract, parent):
+    """Material instance ``name`` of ``parent`` with ``contract``'s outline width and colour."""
+    library = unreal.MaterialEditingLibrary
+    outline = _material_instance(name, parent)
+    library.set_material_instance_scalar_parameter_value(outline, "OutlineWidth",
+                                                         float(contract["scalars"]["OutlineWidth"]))
+    library.set_material_instance_vector_parameter_value(outline, "OutlineColor",
+                                                         unreal.LinearColor(*contract["vectors"]["OutlineColor"]))
+    library.update_material_instance(outline)
+    unreal.EditorAssetLibrary.save_loaded_asset(outline)
+    return outline
+
+
+def make_toon_instances(textures, mesh, kind):
+    """Every material slot of the mesh gets a toon material instance of TOON_MATERIAL: the one its
+    material's entry in TOON["materials"] names, with that entry's parameters (MI_<name>, the
+    asset's own, for the primary mesh's materials and any slot the contract does not name), and
+    <instance>_Outline of OUTLINE_MATERIAL as the slot's overlay. Returns MI_<name>; None
+    without the master."""
     parent = unreal.load_asset(TOON_MATERIAL)
     if parent is None:
         unreal.log_warning("no toon master at %s: keeping the PBR material instance" % TOON_MATERIAL)
         return None
-    by_file = {MANIFEST["textures"][key]: texture for key, texture in textures.items()}
-    instance = _material_instance("MI_" + MANIFEST["name"], parent)
-    for name, entry in TOON["textures"].items():
-        texture = by_file.get(entry["file"])
-        if texture is None:
-            unreal.log_warning("toon texture %s (%s) was not imported" % (name, entry["file"]))
-            continue
-        library.set_material_instance_texture_parameter_value(instance, name, texture)
-    for name, value in TOON["scalars"].items():
-        library.set_material_instance_scalar_parameter_value(instance, name, float(value))
-    for name, value in TOON["vectors"].items():
-        library.set_material_instance_vector_parameter_value(instance, name, unreal.LinearColor(*value))
-    for name, value in TOON["flags"].items():
-        library.set_material_instance_static_switch_parameter_value(instance, name, bool(value))
-    library.update_material_instance(instance)
-    unreal.EditorAssetLibrary.save_loaded_asset(instance)
-    _assign(mesh, kind, instance)
     outline_parent = unreal.load_asset(OUTLINE_MATERIAL)
     if outline_parent is None:
         unreal.log_warning("no outline master at %s: no outline overlay" % OUTLINE_MATERIAL)
-        return instance
-    outline = _material_instance("MI_" + MANIFEST["name"] + "_Outline", outline_parent)
-    library.set_material_instance_scalar_parameter_value(outline, "OutlineWidth",
-                                                         float(TOON["scalars"]["OutlineWidth"]))
-    library.set_material_instance_vector_parameter_value(outline, "OutlineColor",
-                                                         unreal.LinearColor(*TOON["vectors"]["OutlineColor"]))
-    library.update_material_instance(outline)
-    unreal.EditorAssetLibrary.save_loaded_asset(outline)
-    try:
-        if kind == "static":  # 5.9: an overlay per material slot
-            materials = list(mesh.get_editor_property("static_materials"))
-            for material in materials:
-                material.set_editor_property("overlay_material_interface", outline)
-            mesh.set_editor_property("static_materials", materials)
-        else:
-            mesh.set_overlay_material(outline)
-    except Exception as ex:  # not exposed the same way in every 5.x release
-        unreal.log_warning("set the overlay material of %s to %s by hand (%s)" % (mesh.get_name(), outline.get_name(), ex))
+    by_file = {MANIFEST["textures"][key]: texture for key, texture in textures.items()}
+    primary = dict(TOON, instance="MI_" + MANIFEST["name"])
+    entries = {_slot_key(material): entry for material, entry in TOON.get("materials", {}).items()}
+    made = {}
+
+    def pair(entry):
+        name = entry["instance"]
+        if name not in made:
+            outline = None if outline_parent is None else _outline_instance(name + "_Outline", entry, outline_parent)
+            made[name] = (_toon_instance(name, entry, parent, by_file), outline)
+        return made[name]
+
+    instance = pair(primary)[0]
+    slots_property = "static_materials" if kind == "static" else "materials"
+    slots = list(mesh.get_editor_property(slots_property))
+    for slot in slots:
+        own, outline = pair(entries.get(_slot_key(slot.get_editor_property("material_slot_name")), primary))
+        slot.set_editor_property("material_interface", own)
+        if outline is not None:
+            try:  # 5.9: an overlay per material slot
+                slot.set_editor_property("overlay_material_interface", outline)
+            except Exception as ex:  # not exposed the same way in every 5.x release
+                unreal.log_warning("set the overlay material of %s to %s by hand (%s)"
+                                   % (mesh.get_name(), outline.get_name(), ex))
+    mesh.set_editor_property(slots_property, slots)
     return instance
 
 

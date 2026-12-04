@@ -42,6 +42,10 @@ _SLIVER = 1e-10
 #: nearest one facing its way within this many times that distance, plus ``_TOUCHING`` of the
 #: mesh's size for surfaces that touch.
 _FACING_REACH, _TOUCHING = 4.0, 1e-4
+#: Records a level keeps from its source: its own ``agent_lod``, and ``agent.toon``'s settings and
+#: original materials (the level shares its source's look). Other ``agent_*`` records (collision,
+#: sockets) are LOD0's own.
+_KEPT_RECORDS = ("agent_lod", "agent_toon", "agent_toon_original")
 
 
 def triangle_count(mesh: bpy.types.Mesh) -> int:
@@ -310,7 +314,8 @@ def make_lods(
 
     Each level records ``agent_lod``: ``of`` (LOD0's name), ``level``, ``triangles``, ``ratio``
     (asked), ``screen_size``, ``seams`` and ``lost_attributes`` (the mesh's attributes the level
-    lacks; LOD0's is empty).
+    lacks; LOD0's is empty). A level keeps its source's ``agent.toon`` settings (it shades the
+    same in the TOON view); LOD0's other records (collision, sockets) stay LOD0's.
 
     :param ratios: Shares of LOD0's triangles, the first 1.0, falling.
     :param screen_sizes: The screen size (share of the screen's height, as Unreal measures it) below
@@ -365,7 +370,7 @@ def make_lods(
             lock = lod.vertex_groups.get(_LOCK_GROUP)
             if lock is not None:
                 lod.vertex_groups.remove(lock)
-            for key in [k for k in lod.keys() if k.startswith("agent_") and k != "agent_lod"]:  # noqa: SIM118 (an ID's custom properties)
+            for key in [k for k in lod.keys() if k.startswith("agent_") and k not in _KEPT_RECORDS]:  # noqa: SIM118 (an ID's custom properties)
                 del lod[key]  # LOD0's own records (collision, sockets) are not the level's
             if surface is not None:
                 surface.carry(lod)

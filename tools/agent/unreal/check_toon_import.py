@@ -20,7 +20,9 @@ Reports through ``AGENT_UE {json}`` log lines (``ue.results``):
 
 - ``import``: ``MI_<name>``'s parent and the value of each toon contract parameter as the
   instance holds it (``get_material_instance_*_parameter_value``), the parameter names it has,
-  the mesh's materials and overlay materials, and its UV channel count and lightmap channel.
+  the same for each instance the contract's ``materials`` names (``instances``), the mesh's
+  materials and overlay materials (``slots``: each slot's name, material and overlay), and its
+  UV channel count and lightmap channel.
 - ``render``: the screenshot files, or why there are none.
 
 The editor quits when it is done (``-ExecutePythonScript``'s runner quits once the script returns,
@@ -101,8 +103,25 @@ def read_mesh(mesh, kind):
         slots = list(mesh.get_editor_property("materials"))
         uv = {}
         overlays = [_name(mesh.get_overlay_material())]
+    each = [{"name": str(slot.get_editor_property("material_slot_name")),
+             "material": _name(slot.get_editor_property("material_interface")),
+             "overlay": _name(slot.get_editor_property("overlay_material_interface"))} for slot in slots]
     return {"path": mesh.get_path_name(), "materials": [_name(slot.get_editor_property("material_interface"))
-                                                        for slot in slots], "overlays": overlays, "uv": uv}
+                                                        for slot in slots], "overlays": overlays, "slots": each,
+            "uv": uv}
+
+
+def read_instances(destination, toon):
+    """Each material instance the contract's ``materials`` names: its parent and its values."""
+    found = {}
+    for entry in toon.get("materials", {}).values():
+        name = entry["instance"]
+        instance = unreal.load_asset(f"{destination}/{name}")
+        if name in found or instance is None:
+            continue
+        values, _ = read_instance(instance, entry)
+        found[name] = {"parent": _name(instance.get_editor_property("parent")), "values": values}
+    return found
 
 
 class Shots:
@@ -231,7 +250,7 @@ def main():
     values, names = read_instance(instance, toon)
     mesh = find_mesh(destination, kind)
     report(step="import", instance=instance.get_path_name(), parent=_name(instance.get_editor_property("parent")),
-           values=values, names=names, mesh=read_mesh(mesh, kind))
+           values=values, names=names, mesh=read_mesh(mesh, kind), instances=read_instances(destination, toon))
     shots = argument("shots")
     if not shots:
         return None

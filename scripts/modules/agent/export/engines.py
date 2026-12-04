@@ -21,7 +21,7 @@ import shutil
 import struct
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
@@ -683,13 +683,15 @@ _TOON_ILM_CHANNELS = ("specular_mask", "shadow_threshold", "ramp_id")
 @dataclass
 class _Toon:
     """A toon export: each mesh's ``ToonSettings``, the mesh whose settings make the asset's
-    contract (the first with a face SDF, else the first), that contract, and the UV channel of
-    the face mask (-1 without one), set while exporting."""
+    contract (the first with a face SDF, else the first), that contract, each mesh's own
+    (``agent.toon.contract``; the primary's is ``contract``), and the UV channel of the face mask
+    (-1 without one), set while exporting."""
 
     settings: dict[bpy.types.Object, Any]
     primary: bpy.types.Object
     contract: dict[str, Any]
     mask_index: int = -1
+    contracts: dict[bpy.types.Object, dict[str, Any]] = field(default_factory=dict)
 
 
 def _toon_module() -> Any:
@@ -719,6 +721,7 @@ def _toon_check(meshes: Sequence[bpy.types.Object], textures: object, target: st
         if found is None:
             raise ValueError(f"toon=True: {mesh.name!r} has no toon settings: agent.toon.setup it first")
         settings[mesh] = found
+        _toon_uv_check(mesh, found)
     primary = next((m for m in meshes if settings[m].sdf is not None and settings[m].face_group is not None), meshes[0])
     contract = cast(dict[str, Any], toon.contract(primary, target=target))
     for key, entry in cast(dict[str, dict[str, Any]], contract["textures"]).items():
@@ -736,13 +739,41 @@ def _toon_check(meshes: Sequence[bpy.types.Object], textures: object, target: st
                              f"({file or 'never saved'}): save it{hint}")
         if key == "SDF":
             maps["face_sdf"] = file
+    contracts = {mesh: contract if mesh is primary else cast(dict[str, Any], toon.contract(mesh, target=target))
+                 for mesh in meshes}
+    for mesh, own in contracts.items():
+        for key, entry in cast(dict[str, dict[str, Any]], own["textures"]).items():
+            if mesh is primary or key == "BaseColor":
+                continue
+            file = str(entry["file"])
+            if not file or not Path(file).is_file():
+                raise ValueError(f"toon=True: the {key} image of {mesh.name!r} is not on disk "
+                                 f"({file or 'never saved'}): save it")
     if contract["flags"]["FaceSDF"]:
         full = [m.name for m in meshes if len(cast(bpy.types.Mesh, m.data).uv_layers) >= _FACE_MASK_CHANNELS]
         if full:
             raise ValueError(f"toon=True: {', '.join(map(repr, full))} has {_FACE_MASK_CHANNELS} UV maps or more: "
                              f"the face mask needs a UV channel below {_FACE_MASK_CHANNELS} (M_AgentToon reads no "
                              "further); remove a UV map")
-    return _Toon(settings, primary, contract), maps
+    return _Toon(settings, primary, contract, contracts=contracts), maps
+
+
+def _toon_uv_check(obj: bpy.types.Object, settings: Any) -> None:
+    """Refuse a toon whose UV map is not the mesh's first: M_AgentToon samples the images, and
+    decodes the outline normals' tangent frame, in UV channel 0. Naming none, the toon shades
+    with the active map (EEVEE with the one active for render): both must be the first."""
+    layers = cast(bpy.types.Mesh, obj.data).uv_layers
+    if len(layers) == 0:
+        return
+    first = layers[0].name
+    named = cast(str | None, settings.uv_map)
+    used = [named] if named is not None else [layer.name for layer in layers if layer.active or layer.active_render]
+    wrong = [name for name in used if name != first]
+    if wrong:
+        which = "" if named is not None else " (none named: the active one)"
+        raise ValueError(f"toon=True: {obj.name!r} shades with uv_map {wrong[0]!r}{which}, but M_AgentToon "
+                         f"samples the toon's images and outline normals in UV channel 0, {first!r}: the toon's UV "
+                         "map must be the mesh's first")
 
 
 def _pause_outlines(session: _Session, objects: Sequence[bpy.types.Object]) -> None:
@@ -864,30 +895,79 @@ def _prepare_toon(session: _Session, toon: _Toon, pairs: Sequence[tuple[bpy.type
 
 
 def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path) -> dict[str, Any]:
-    """The asset's toon contract with its own files (the texture set's, and copies of the other
-    images, added to ``textures``), written as ``<stem>.toon.json`` in ``staging``. A copy of the
-    toon's ILM image replaces the texture set's ILM."""
+    """
+    The asset's toon contract with its own files, written as ``<stem>.toon.json`` in ``staging``:
+    the primary mesh's (the texture set's base colour, ILM and SDF, and copies of its other
+    images, added to ``textures``; a copy of its ILM image replaces the texture set's ILM), and
+    under ``materials`` each toon mesh's own, by the name of each of its materials: ``instance``
+    (the material instance its slots get: ``MI_<stem>`` for the primary's, ``MI_<stem>_<mesh>``)
+    and its parameters, its own images copied once each (base colour, and the face mask's
+    channel, are the asset's; without an ILM image, the texture set's ILM, kept as ``ILMSet``
+    when the primary's image replaced it).
+    """
     source = cast(dict[str, dict[str, Any]], toon.contract["textures"])
+    others = [mesh for mesh in toon.contracts if mesh is not toon.primary]
+    copies: dict[str, str] = {}  # an image's file: its copy's file name
+
+    def copy(key: str, file: str) -> str:
+        if file not in copies:
+            original = Path(file)
+            name = f"T_{stem}_{key}{original.suffix.lower() or '.png'}"
+            _ = shutil.copyfile(original, staging / name)
+            textures[key] = name
+            copies[file] = name
+        return copies[file]
+
     files: dict[str, dict[str, Any]] = {"BaseColor": {"file": textures["BC"], "srgb": True}}
+    set_ilm = textures["ILM"]  # the UE_ANIME texture set always has one
     if "ILM" not in source:  # no ILM image: the texture set's, of baked channels or defaults
-        files["ILM"] = {"file": textures["ILM"], "srgb": False}
+        files["ILM"] = {"file": set_ilm, "srgb": False}
+    elif any("ILM" not in toon.contracts[mesh]["textures"] for mesh in others):
+        kept = set_ilm.replace(f"T_{stem}_ILM", f"T_{stem}_ILMSet", 1)
+        for old in staging.glob(set_ilm.replace("<UDIM>", "[0-9][0-9][0-9][0-9]")):
+            _ = old.rename(staging / old.name.replace(f"T_{stem}_ILM", f"T_{stem}_ILMSet", 1))
+        textures["ILMSet"] = set_ilm = kept
     if "SDF" in source:
         files["SDF"] = {"file": textures["SDF"], "srgb": False}
     for key, entry in source.items():
         if key in files:
             continue
-        original = Path(str(entry["file"]))
-        name = f"T_{stem}_{key}{original.suffix.lower() or '.png'}"
-        if key == "ILM":  # the texture set's ILM (each UDIM tile of it) gives way
-            for old in staging.glob(textures["ILM"].replace("<UDIM>", "[0-9][0-9][0-9][0-9]")):
-                if old.name != name:
+        if key == "ILM" and set_ilm == textures["ILM"]:  # the texture set's ILM (each UDIM tile of it) gives way
+            original = Path(str(entry["file"]))
+            for old in staging.glob(set_ilm.replace("<UDIM>", "[0-9][0-9][0-9][0-9]")):
+                if old.name != f"T_{stem}_ILM{original.suffix.lower() or '.png'}":
                     old.unlink()
-        _ = shutil.copyfile(original, staging / name)
-        textures[key] = name
-        files[key] = {"file": name, "srgb": bool(entry["srgb"])}
-    data = {**toon.contract, "textures": files,
-            "scalars": {**toon.contract["scalars"], "FaceMaskUV": float(toon.mask_index)},
-            "flags": {**toon.contract["flags"], "OutlineFromVertexColor": True}}
+        files[key] = {"file": copy(key, str(entry["file"])), "srgb": bool(entry["srgb"])}
+    mask = float(toon.mask_index)
+    data: dict[str, Any] = {**toon.contract, "textures": files,
+                            "scalars": {**toon.contract["scalars"], "FaceMaskUV": mask},
+                            "flags": {**toon.contract["flags"], "OutlineFromVertexColor": True}}
+    entries: dict[str, dict[str, Any]] = {}
+    used = {f"MI_{stem}"}
+    for mesh in [toon.primary, *others]:
+        if mesh is toon.primary:
+            entry: dict[str, Any] = {"instance": f"MI_{stem}",
+                                     **{k: data[k] for k in ("textures", "scalars", "vectors", "flags")}}
+        else:
+            own = toon.contracts[mesh]
+            suffix = bpy.path.clean_name(mesh.name)
+            instance = f"MI_{stem}_{suffix}"
+            while instance in used:
+                instance += "_"
+            used.add(instance)
+            own_files: dict[str, dict[str, Any]] = {"BaseColor": files["BaseColor"]}
+            for key, image in cast(dict[str, dict[str, Any]], own["textures"]).items():
+                if key != "BaseColor":
+                    own_files[key] = {"file": copy(f"{key}_{suffix}", str(image["file"])), "srgb": bool(image["srgb"])}
+            if "ILM" not in own_files:
+                own_files["ILM"] = {"file": set_ilm, "srgb": False}
+            entry = {"instance": instance, "textures": own_files,
+                     "scalars": {**own["scalars"], "FaceMaskUV": mask}, "vectors": own["vectors"],
+                     "flags": {**own["flags"], "OutlineFromVertexColor": True}}
+        for slot in mesh.material_slots:
+            if slot.material is not None:
+                _ = entries.setdefault(slot.material.name, entry)
+    data["materials"] = entries
     (staging / f"{stem}.toon.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
     return data
 
@@ -1053,9 +1133,11 @@ def export_asset(
       ``_N`` (DirectX) and ``_ORM.png``; ``import_<name>.py``, an Unreal Editor script that imports
       it all with the right options, sets LOD screen sizes, adds bone sockets and makes a material
       instance. With ``toon``: the ``UE_ANIME`` texture set (adding ``_ILM``, and ``_SDF`` for a
-      face SDF), ``<name>.toon.json`` (``agent.toon.contract`` with these files), and a script
-      that makes ``MI_<name>`` from ``M_AgentToon`` with every contract parameter and
-      ``MI_<name>_Outline`` from ``M_AgentOutline`` as the mesh's overlay material.
+      face SDF), ``<name>.toon.json`` (``agent.toon.contract`` with these files, and each toon
+      mesh's own under ``materials``), and a script that gives every material slot an instance
+      of ``M_AgentToon`` with its mesh's contract parameters (``MI_<name>``, and
+      ``MI_<name>_<mesh>`` for each other toon mesh) and that instance's ``_Outline`` of
+      ``M_AgentOutline`` as the slot's overlay material.
     - UNITY: ``<name>.fbx`` with the LOD levels as ``<mesh>_LOD<n>`` (Unity's LOD Group naming)
       and sockets; ``<name>_Collision.fbx`` (convex mesh collider shapes); ``<name>@<action>.fbx``
       per action; ``<name>_Albedo``, ``_Normal`` (OpenGL) and ``_MaskMap.png`` (metallic,
@@ -1088,7 +1170,13 @@ def export_asset(
         ``agent.toon.setup``, and ``textures`` the baked maps (the face SDF's ``face_sdf``, else
         its image's file). The asset's contract is that of its first mesh with a face SDF, else
         its first. Its ILM image, when it has one, is copied as ``_ILM`` (baked ILM channels
-        are then refused); every image it names must be saved. In the files (not in the scene)
+        are then refused); every image it names must be saved. The contract's ``materials``
+        holds, by material name, each toon mesh's own: ``instance`` (its material instance) and
+        its parameters, its own images copied as ``_<map>_<mesh>`` (the base colour and the face
+        mask's channel are the asset's; without an ILM image, the texture set's ILM, kept as
+        ``_ILMSet`` when the primary's image replaced it); every image must be saved. Each mesh's toon UV map
+        (``uv_map``, else the active one) must be its first: M_AgentToon samples UV channel 0.
+        In the files (not in the scene)
         each mesh, LOD levels too, carries its smooth outline normals as its first colour set
         (``normals.smooth_normals_to_attribute``, written as stored) and, for a face SDF, the
         face group's weight as the u of UV map ``FaceMask``, at the contract's ``FaceMaskUV``
@@ -1515,6 +1603,10 @@ def _verify_toon(folder: Path, name: object, add: Callable[..., None]) -> dict[s
         # A malformed contract raises KeyError, TypeError or AttributeError here.
         textures = cast(dict[str, dict[str, Any]], loaded["textures"])
         files = [_bare(entry["file"], f"toon texture {key!r}") for key, entry in textures.items()]
+        for material, own in cast(dict[str, dict[str, Any]], loaded.get("materials", {})).items():
+            files += [_bare(entry["file"], f"toon texture {key!r} of {material!r}")
+                      for key, entry in cast(dict[str, dict[str, Any]], own["textures"]).items()]
+        files = sorted(set(files))
     except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError, AttributeError) as ex:
         add(str(name), "toon contract", False, message=f"cannot read the toon contract: {ex}")
         return {"present": False, "missing_textures": []}

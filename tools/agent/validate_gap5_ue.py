@@ -16,14 +16,17 @@ engine never starts one itself, so as not to replace the machine's shared one).
 
 1. ``export``: the installed BlenderAgent build, with this checkout's ``agent`` package, makes a
    toon ``anime_head`` (base colour, a painted ILM: specular, threshold and ramp tint differ by
-   quarter; and a baked face SDF) and exports it for UE5 with ``toon=True``; ``verify`` must pass.
+   quarter; and a baked face SDF), with a second toon mesh of its own settings hidden inside it,
+   and exports them for UE5 with ``toon=True``; ``verify`` must pass.
 2. ``master``: ``make_project`` (``--project``, default ``~/BlenderAgent/ue/AgentCheck``) and
    ``build_toon_master.py``: the run exits 0 with no Python or shader compiler errors in its log,
    both masters compile with no errors to a pixel shader of some instructions, and M_AgentToon
    declares every contract parameter by name. The Substrate Toon BSDF's pins are recorded.
 3. ``import``: ``check_toon_import.py`` runs the export's own ``import_<name>.py``: ``MI_<name>``
-   is parented to M_AgentToon and holds every contract parameter at its value, the mesh uses it
-   with ``MI_<name>_Outline`` as its overlay, and the face mask's UV channel survived the import.
+   is parented to M_AgentToon and holds every contract parameter at its value; every material
+   slot holds the instance its material's entry in the contract names (the hidden mesh's,
+   ``MI_<name>_Pin``, with its own values) and that instance's ``_Outline`` as its overlay; and
+   the face mask's UV channel survived the import.
 4. ``render`` (unless ``--no-render``): the head screenshotted from the front, lit from its left
    (``LIGHT``; twice, 30 seconds apart, and the two must agree: shaders compiled), then from
    its right (``LIGHT_RIGHT``), against ``agent.toon.shade``'s TOON views of it under the same
@@ -88,6 +91,7 @@ import bpy
 import numpy as np
 import agent
 from agent import export
+from mathutils import Vector
 
 out = Path(sys.argv[sys.argv.index("--") + 1])
 maps = out / "maps"
@@ -127,7 +131,15 @@ ilm = painted_ilm(maps / "ilm.png")
 sdf = agent.face_sdf.bake(head, size=256, face_group="face", filepath=str(maps / "sdf.png"))
 agent.toon.setup(head, base_color=skin.name, ilm=ilm.name, sdf=sdf.name, face_group="face",
                  ramp_tints=((1.0, 0.9, 0.9, 1.0), (0.8, 0.8, 1.0, 1.0)))
-manifest = export.export_asset([head], target="UE5", out_dir=str(out / "ue"), name=@NAME@,
+# A second toon mesh with settings of its own, inside the head where no camera sees it: its
+# material slot gets its own instance, MI_<name>_Pin.
+centre = sum((head.matrix_world @ Vector(corner) for corner in head.bound_box), Vector()) / 8.0
+bpy.ops.mesh.primitive_cube_add(size=0.02, location=centre)
+pin = bpy.context.active_object
+pin.name = "Pin"
+agent.toon.setup(pin, shadow_tint=(0.2, 0.3, 0.6, 1.0), outline_color=(1.0, 0.0, 0.0, 1.0),
+                 ramp_tints=((0.5, 0.5, 1.0, 1.0),))
+manifest = export.export_asset([head, pin], target="UE5", out_dir=str(out / "ue"), name=@NAME@,
                                textures={"base_color": str(maps / "skin.png"), "face_sdf": str(maps / "sdf.png")},
                                toon=True, lods=False)
 folder = Path(manifest["manifest_path"]).parent
@@ -262,8 +274,31 @@ def _close(a: Sequence[float], b: Sequence[float]) -> bool:
     return len(a) == len(b) and all(abs(float(x) - float(y)) <= TOLERANCE for x, y in zip(a, b, strict=True))
 
 
+def slot_key(name: object) -> str:
+    """A material or slot name as compared (the import script's ``_slot_key``): Unreal may
+    rewrite characters an FBX name carries."""
+    return "".join(c if c.isalnum() else "_" for c in str(name)).lower()
+
+
+def _held_otherwise(values: Mapping[str, Any], contract: Mapping[str, Any]) -> list[str]:
+    """The contract parameters an instance's ``values`` (as check_toon_import reads them) differ in."""
+    wrong = [k for k, v in contract["scalars"].items() if not _close([values["scalars"][k]], [v])]
+    wrong += [k for k, v in contract["vectors"].items() if not _close(values["vectors"][k], v)]
+    wrong += [k for k, v in contract["flags"].items() if bool(values["flags"][k]) != bool(v)]
+    for key, entry in contract["textures"].items():
+        stem = Path(str(entry["file"])).stem
+        held = values["textures"].get(key)
+        if held is None or not str(held).endswith(f"/{stem}.{stem}"):
+            wrong.append(key)
+    return sorted(wrong)
+
+
 def check_import(step: Step, reports: list[dict[str, Any]], contract: Mapping[str, Any],
                  manifest: Mapping[str, Any]) -> None:
+    """MI_<NAME> is M_AgentToon's with every contract parameter at its value, and every slot of
+    the mesh holds the instance (and ``_Outline`` overlay) its material's entry in the
+    contract's ``materials`` names (MI_<NAME> for a slot it does not name), each instance with
+    its entry's values; the face mask's UV channel survived."""
     found = [r for r in reports if r.get("step") == "import"]
     if not step.need(bool(found) and "error" not in found[-1],
                      f"the import failed: {found[-1].get('error') if found else 'no report'}"):
@@ -273,21 +308,28 @@ def check_import(step: Step, reports: list[dict[str, Any]], contract: Mapping[st
     _ = step.need(str(result["parent"]).endswith(".M_AgentToon"), f"MI_{NAME}'s parent is {result['parent']}")
     missing = _missing(result["names"], contract)
     _ = step.need(not missing, f"MI_{NAME} lacks contract parameters {missing}")
-    values = result["values"]
-    wrong = [k for k, v in contract["scalars"].items() if not _close([values["scalars"][k]], [v])]
-    wrong += [k for k, v in contract["vectors"].items() if not _close(values["vectors"][k], v)]
-    wrong += [k for k, v in contract["flags"].items() if bool(values["flags"][k]) != bool(v)]
-    for key, entry in contract["textures"].items():
-        stem = Path(str(entry["file"])).stem
-        held = values["textures"][key]
-        if held is None or not str(held).endswith(f"/{stem}.{stem}"):
-            wrong.append(key)
-    _ = step.need(not wrong, f"MI_{NAME} holds other values for {sorted(wrong)}: {values}")
+    wrong = _held_otherwise(result["values"], contract)
+    _ = step.need(not wrong, f"MI_{NAME} holds other values for {wrong}: {result['values']}")
+    primary = {**contract, "instance": f"MI_{NAME}"}
+    entries = {slot_key(material): entry for material, entry in contract.get("materials", {}).items()}
+    instances = result.get("instances", {})
+    for entry in {str(e["instance"]): e for e in entries.values()}.values():
+        name = str(entry["instance"])
+        made = instances.get(name)
+        if not step.need(made is not None, f"the import made no {name}"):
+            continue
+        _ = step.need(str(made["parent"]).endswith(".M_AgentToon"), f"{name}'s parent is {made['parent']}")
+        wrong = _held_otherwise(made["values"], entry)
+        _ = step.need(not wrong, f"{name} holds other values for {wrong}: {made['values']}")
     mesh = result["mesh"]
-    _ = step.need(bool(mesh["materials"]) and str(mesh["materials"][0]).endswith(f".MI_{NAME}"),
-                  f"the mesh's materials are {mesh['materials']}")
-    _ = step.need(bool(mesh["overlays"]) and all(str(o).endswith(f".MI_{NAME}_Outline") for o in mesh["overlays"]),
-                  f"the mesh's overlay materials are {mesh['overlays']}")
+    slots = mesh.get("slots", [])
+    _ = step.need(bool(slots), f"the mesh has no material slots: {mesh}")
+    for slot in slots:
+        name = str(entries.get(slot_key(slot["name"]), primary)["instance"])
+        _ = step.need(str(slot["material"]).endswith(f".{name}"),
+                      f"slot {slot['name']} holds {slot['material']}, not {name}")
+        _ = step.need(str(slot["overlay"]).endswith(f".{name}_Outline"),
+                      f"slot {slot['name']}'s overlay is {slot['overlay']}, not {name}_Outline")
     channel = int(contract["scalars"]["FaceMaskUV"])
     if manifest.get("kind") == "static" and channel >= 0:
         uv = mesh["uv"]
