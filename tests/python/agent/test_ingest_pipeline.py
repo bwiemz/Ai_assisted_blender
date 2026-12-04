@@ -13,6 +13,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any, override
+from unittest import mock
 
 import agent
 import bpy
@@ -141,6 +142,33 @@ class IngestPipelineTest(unittest.TestCase):
                 self.assertIn("skipped", result["steps"][step], step)
         self.assertAlmostEqual(min(v[2] for v in (obj.matrix_world @ c.co for c in mesh_of(obj).vertices)), 0.0,
                                places=4)
+
+    def test_symmetrize_only_a_symmetric_centred_mesh(self) -> None:
+        def symmetry_step(obj: bpy.types.Object) -> dict[str, Any]:
+            result = agent.ingest.ingest(obj, out_dir=str(self.folder), steps=("symmetry",), symmetrize=True)
+            self.assertIsNone(result["failed_step"])
+            return result["steps"]["symmetry"]["result"]
+
+        # A symmetric body standing at x = 0.3: mirroring it about x = 0 would throw half away.
+        off = fx.humanoid(name="Off")
+        off.location.x = 0.3
+        bpy.context.view_layer.update()
+        before = positions(off)
+        report = symmetry_step(off)
+        self.assertNotIn("symmetrize", report)
+        self.assertRegex(report["warning"], r"not mirrored: .*x = 0\.3")
+        np.testing.assert_array_equal(positions(off), before)
+        # An X plane through x = 0 that scores under 0.9 (a shield in one hand) is not mirrored.
+        lopsided = fx.humanoid(name="Lopsided")
+        before = positions(lopsided)
+        low = {"axis": "X", "score": 0.5, "plane_point": [0.0, 0.0, 0.9], "plane_normal": [1.0, 0.0, 0.0]}
+        with mock.patch.object(agent.ingest.pipeline, "symmetry", return_value=low):
+            report = symmetry_step(lopsided)
+        self.assertNotIn("symmetrize", report)
+        self.assertRegex(report["warning"], r"not mirrored: .*0\.50")
+        np.testing.assert_array_equal(positions(lopsided), before)
+        # A symmetric body at x = 0 is.
+        self.assertIn("symmetrize", symmetry_step(fx.humanoid(name="Centred")))
 
     def test_separate_remeshes_each_part(self) -> None:
         obj = fx.humanoid(name="Split")

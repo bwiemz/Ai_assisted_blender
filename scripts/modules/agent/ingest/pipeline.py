@@ -97,12 +97,23 @@ def _high(run: _Run) -> bpy.types.Object:
     return _object(run.high)
 
 
+def _not_mirrored(report: Mapping[str, Any], obj: bpy.types.Object) -> str | None:
+    """Why a symmetry report's plane is not one to mirror across (X, scoring ``_SYMMETRIC``, through
+    x = 0), or None when it is."""
+    if report["axis"] != "X":
+        return f"the symmetry plane is {report['axis'] or 'not an axis'}, not X (run normalize first)"
+    if report["score"] < _SYMMETRIC:
+        return f"the mesh scores {report['score']:.2f} for symmetry across X, under {_SYMMETRIC}"
+    size = max(obj.dimensions.x, obj.dimensions.y, obj.dimensions.z) or 1.0
+    x = float(report["plane_point"][0])
+    if abs(x) > _CENTRED * size:
+        return f"the symmetry plane is at x = {x:.3f}, not 0: move the mesh onto it"
+    return None
+
+
 def _mirrors_on_x(report: Mapping[str, Any], obj: bpy.types.Object) -> bool:
     """A symmetry report's plane is X, scores ``_SYMMETRIC``, and passes through x = 0."""
-    if report["axis"] != "X" or report["score"] < _SYMMETRIC:
-        return False
-    size = max(obj.dimensions.x, obj.dimensions.y, obj.dimensions.z) or 1.0
-    return abs(float(report["plane_point"][0])) <= _CENTRED * size
+    return _not_mirrored(report, obj) is None
 
 
 def _area(obj: bpy.types.Object) -> float:
@@ -167,14 +178,13 @@ def _normalize(run: _Run) -> Any:
 def _symmetry(run: _Run) -> Any:
     high = _high(run)
     report = dict(symmetry(high))
-    run.symmetric_x = _mirrors_on_x(report, high)
+    why = _not_mirrored(report, high)
+    run.symmetric_x = why is None
     if run.symmetrize:
-        if report["axis"] == "X":
+        if why is None:
             report["symmetrize"] = symmetrize(high)
-            run.symmetric_x = True
         else:
-            report["warning"] = (f"not mirrored: the symmetry plane is {report['axis'] or 'not an axis'}, not X "
-                                 "(run normalize first)")
+            report["warning"] = f"not mirrored: {why}"
     return report
 
 
@@ -354,7 +364,8 @@ def ingest(
 
     - ``import``: ``import_mesh`` (skipped for an object source, which is changed in place).
     - ``clean``, ``normalize`` (``kind``, ``height``), ``symmetry`` (with ``symmetrize``, the
-      side with more vertices is mirrored onto the other when the plane is X), ``segment``.
+      side with more vertices is mirrored onto the other when the plane is X, scores 0.9 or more
+      and passes through x = 0; otherwise a warning says why not), ``segment``.
     - ``retopo``: ``retopo.quad_remesh`` to ``target_faces``, mirrored when the symmetry plane is
       X with a score of 0.9 or more; the generated mesh is then hidden (kept: the later steps
       read it) and its segments are carried to the new faces (nearest face). With ``separate``,
