@@ -140,6 +140,31 @@ def _reduce(values: np.ndarray) -> list[int]:
 
 
 @returns("frames", "shapes", "visemes", "keys")
+def _play(owner: bpy.types.Key, action: bpy.types.Action, slot: bpy.types.ActionSlot) -> None:
+    """Make the shape keys play ``action`` through ``slot``."""
+    animation = owner.animation_data or owner.animation_data_create()
+    assert animation is not None
+    animation.action = action
+    animation.action_slot = slot
+
+
+def _replay(owner: bpy.types.Key, had: bool, action: bpy.types.Action | None,
+            slot: bpy.types.ActionSlot | None) -> None:
+    """Put back what the shape keys played before (``action`` through ``slot``), or no animation
+    data at all if they ``had`` none."""
+    animation = owner.animation_data
+    if not had:
+        if animation is not None:
+            owner.animation_data_clear()
+        return
+    if animation is None:
+        return
+    if animation.action != action:
+        animation.action = action
+    if action is not None and slot is not None and animation.action_slot != slot:
+        animation.action_slot = slot
+
+
 def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_frame: int = 1, fps: float | None = None,
         intensity: float = 1.0, smoothing: float = 0.05, min_hold: float = 0.05,
         mapping: Mapping[str, Mapping[str, float]] | None = None, sound: str | None = None) -> dict[str, Any]:
@@ -178,13 +203,21 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
     :param obj: A mesh object with the mapping's shape keys.
     :param track: ``[{"start", "end", "viseme"}]``, seconds; a viseme the mapping leaves out
         keys nothing (the mouth rests there).
+    :param start_frame: The frame the track's 0 s falls on.
     :param fps: Frames a second (default the scene's).
+    :param intensity: Scales every weight (over 0; the weights are then kept to 0..1).
+    :param smoothing: Seconds each interval eases in before it starts and out after it ends
+        (over 0); it also limits how fast a weight changes.
+    :param min_hold: Shortest interval, seconds (0 or more): a shorter one is widened about its
+        centre.
     :param mapping: Viseme to ``{shape: weight}`` (default ``ARKIT_VISEMES``). Every shape it
         names is keyed.
     :param sound: A sound file to add to the scene's sequencer at ``start_frame``.
     :return: ``frames`` ([first, last] keyed), ``shapes`` (the keyed shape names), ``visemes``
         (the track's intervals other than REST), ``keys`` (keyframes written).
-    :raises TypeError: For a non-mesh object or arguments of the wrong type.
+    :raises TypeError: For a non-mesh object, a start_frame that is not a whole number, an fps,
+        intensity, smoothing or min_hold that is not a number, a sound that is not a path, or a
+        track or mapping of the wrong shape.
     :raises ValueError: For shape keys the mapping names that the mesh lacks (listing them), an
         empty or unknown track entry, a smoothing, intensity or fps that is not over 0, a
         negative min_hold, or a sound file that is missing or cannot be read.
@@ -257,6 +290,10 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
     editor_made = scene.sequence_editor is None
     strip: Any = None
     written = 0
+    before = owner.animation_data
+    had_animation = before is not None
+    replaced = before.action if before is not None else None
+    replaced_slot = before.action_slot if before is not None else None
     try:
         slot = action.slots.new(id_type='KEY', name=owner.name)
         bag = _pose.channelbag(action, slot, create=True)
@@ -276,12 +313,9 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
                 strip = editor.strips.new_sound(audio.stem or "voice", str(audio), channel, start_frame)
             except RuntimeError as error:
                 raise ValueError(f"sound: {sound!r} could not be read ({error})") from error
-        animation = owner.animation_data or owner.animation_data_create()
-        assert animation is not None
-        replaced = animation.action
-        animation.action = action
-        animation.action_slot = slot
+        _play(owner, action, slot)
     except BaseException:
+        _replay(owner, had_animation, replaced, replaced_slot)
         if strip is not None and scene.sequence_editor is not None:
             scene.sequence_editor.strips.remove(strip)
         if editor_made and scene.sequence_editor is not None:

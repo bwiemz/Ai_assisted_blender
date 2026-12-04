@@ -23,6 +23,7 @@ import numpy as np
 _WINDOW = 0.025  # seconds a frame covers
 _HOP = 0.010  # seconds between frames
 _SILENT = -40.0  # dB under the loudest frame
+_FLOOR = -70.0  # dB under full scale: a frame this quiet is silent however quiet the loudest is
 _DIP = 15.0  # dB under the voiced frames' median: a dip
 _CLOSURE = (0.020, 0.080)  # seconds: a dip this long between voiced runs is a lip closure
 _SHORTEST = 0.040  # seconds: shorter runs join a neighbour (closures excepted)
@@ -166,7 +167,8 @@ def track_from_audio(filepath: str | Path) -> list[dict[str, Any]]:
     ``[{"start", "end", "viseme", "phoneme"}]``, seconds, end to end, for ``key``. No transcript is
     needed, so only some visemes are told apart:
 
-    * REST where it is 40 dB or more under its loudest;
+    * REST where it is 40 dB or more under its loudest, or 70 dB under full scale (digital
+      silence and dither are REST throughout);
     * AA, E, I, O or U where it is voiced: the nearest vowel by its first two formants (an
       order-12 linear predictor on 25 ms frames every 10 ms, at about 10 kHz), after scaling for
       the speaker (the single scale, 0.8 to 1.35, that brings the voiced frames nearest the
@@ -176,7 +178,8 @@ def track_from_audio(filepath: str | Path) -> list[dict[str, Any]]:
       stretches: the lips closing for m, b or p.
 
     Runs shorter than 40 ms (lip closures excepted) join a neighbour. ``phoneme`` names the
-    vowel or consonant heard (``""`` for REST).
+    vowel or consonant heard (``""`` for REST). A file shorter than one 25 ms frame gives ``[]``,
+    as does one where no frame is silent, voiced or hissing.
 
     :raises TypeError: For a filepath that is not a string or path.
     :raises ValueError: For a missing file, or one that is not a WAV of those formats.
@@ -200,8 +203,9 @@ def track_from_audio(filepath: str | Path) -> list[dict[str, Any]]:
         loud[i] = 10.0 * math.log10(float(np.mean(frame * frame)) + 1e-20)
         crossings = np.count_nonzero(np.signbit(frame[1:]) != np.signbit(frame[:-1]))
         hiss[i] = crossings / _WINDOW > _HISS
+    silent = loud < _FLOOR
     loud -= loud.max()
-    silent = loud < _SILENT
+    silent |= loud < _SILENT
     for i in np.flatnonzero(~silent).tolist():
         start = round(i * hop / factor)
         frame = low[start:start + low_size]

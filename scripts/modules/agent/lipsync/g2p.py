@@ -236,13 +236,24 @@ def _by_rules(word: str) -> _Spoken:
 _VOWEL_PHONES = frozenset(("AA", "AE", "AH", "AO", "AW", "AY", "EH", "ER", "EY", "IH", "IY", "OW", "OY", "UH", "UW"))
 
 
+def _short_closed(stem: str) -> bool:
+    """Whether ``stem`` ends in one consonant after one vowel (hop, us): such a stem doubles it
+    before -ed and -ing (hopped), so an undoubled form comes from the -e word (hoped: hope)."""
+    vowels = "aeiou"
+    return (len(stem) >= 2 and stem[-1] not in vowels + "wxy" and stem[-2] in vowels
+            and (len(stem) == 2 or stem[-3] not in vowels))
+
+
 def _inflected(word: str) -> tuple[str, ...] | None:
     """A common word's -s, -es, -ed or -ing form (friends, wanted, looking), else None."""
     for ending, stems in (("s", (1,)), ("es", (2,)), ("ed", (2, 1)), ("ing", (3,))):
         if not word.endswith(ending):
             continue
         for cut in stems:
-            stem = _KNOWN.get(word[:-cut]) or (_KNOWN.get(word[:-cut] + "e") if ending in ("ed", "ing") else None)
+            base = word[:-cut]
+            plain = _KNOWN.get(base)
+            with_e = _KNOWN.get(base + "e") if ending in ("ed", "ing") else None
+            stem = with_e if with_e is not None and (plain is None or _short_closed(base)) else plain
             if stem is None or (ending == "es" and stem[-1] not in _SIBILANT):
                 continue
             last = stem[-1]

@@ -391,7 +391,7 @@ this DH IH S|those DH OW Z|though DH OW|thought TH AO T|through TH R UW|time T A
 today T AH D EY|together T AH G EH DH ER|told T OW L D|tomorrow T AH M AA R OW
 tonight T AH N AY T|too T UW|took T UH K|toward T AH W AO R D|true T R UW|try T R AY
 turn T ER N|two T UW|under AH N D ER|understand AH N D ER S T AE N D|until AH N T IH L|up AH P
-upon AH P AA N|us AH S|use Y UW S|very V EH R IY|wait W EY T|walk W AO K|want W AA N T
+upon AH P AA N|us AH S|use Y UW S|used Y UW Z D|using Y UW Z IH NG|very V EH R IY|wait W EY T|walk W AO K|want W AA N T
 war W AO R|was W AA Z|watch W AA CH|water W AO T ER|way W EY|we W IY|well W EH L|went W EH N T
 were W ER|what W AH T|when W EH N|where W EH R|which W IH CH|while W AY L|who HH UW
 whole HH OW L|why W AY|will W IH L|with W IH DH|without W IH DH AW T|woman W UH M AH N

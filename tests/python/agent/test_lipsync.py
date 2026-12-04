@@ -9,12 +9,14 @@ on a head's ARKit shapes."""
 
 import math
 import struct
+import sys
 import tempfile
 import unittest
 import wave
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, override
+from unittest import mock
 
 import bpy
 import numpy as np
@@ -165,6 +167,17 @@ class PhonemeTest(unittest.TestCase):
             self.assertTrue(phones)
             self.assertTrue(all(p in lipsync.ARPABET for p in phones), phones)
 
+    def test_an_ed_or_ing_form_of_an_e_word(self) -> None:
+        # "us" is a word too, but a stem like it (one vowel, one consonant) doubles that consonant
+        # before -ed and -ing (hop, hopped): an undoubled form is the -e word's (hope, hoped).
+        self.assertEqual(lipsync.phonemes("used using"), [["Y", "UW", "Z", "D"], ["Y", "UW", "Z", "IH", "NG"]])
+        g2p = sys.modules["agent.lipsync.g2p"]
+        known = {"hop": ("HH", "AA", "P"), "hope": ("HH", "OW", "P"), "wait": ("W", "EY", "T")}
+        with mock.patch.dict(g2p._KNOWN, known):
+            self.assertEqual(g2p._inflected("hoped"), ("HH", "OW", "P", "T"))
+            self.assertEqual(g2p._inflected("hoping"), ("HH", "OW", "P", "IH", "NG"))
+            self.assertEqual(g2p._inflected("waited"), ("W", "EY", "T", "IH", "D"))
+
     def test_curly_apostrophes(self) -> None:
         # LLM and TTS text writes contractions with U+2019; they read as with a straight apostrophe.
         for word in ("don\u2019t", "it\u2019s", "we\u2019ll", "I\u2019m"):
@@ -235,6 +248,18 @@ class AudioTest(unittest.TestCase):
                     self.assertLess(closed["end"], 1.70 + 0.04)
             with self.assertRaisesRegex(ValueError, "filepath"):
                 lipsync.track_from_audio(Path(folder) / "missing.wav")
+
+    def test_silence_and_dither_rest_and_a_blip_is_too_short(self) -> None:
+        rng = np.random.default_rng(0)
+        cases = {"digital": silence(0.5), "dither": rng.integers(-1, 2, round(0.5 * RATE)) / 32767.0}
+        with tempfile.TemporaryDirectory() as folder:
+            for label, samples in cases.items():
+                with self.subTest(label):
+                    track = lipsync.track_from_audio(write_wav(Path(folder) / f"{label}.wav", samples))
+                    self.assertEqual(visemes(track), ["REST"], track)
+                    self.assertAlmostEqual(track[-1]["end"], 0.5)
+            # Under one 25 ms analysis frame: nothing to tell.
+            self.assertEqual(lipsync.track_from_audio(write_wav(Path(folder) / "blip.wav", 0.5 * vowel(*A, 0.02))), [])
             (Path(folder) / "not.wav").write_bytes(b"not a wav file")
             with self.assertRaisesRegex(ValueError, "filepath"):
                 lipsync.track_from_audio(Path(folder) / "not.wav")
@@ -310,6 +335,42 @@ class KeyTest(unittest.TestCase):
                     last = curve.keyframe_points[-1]
                     self.assertEqual(last.co.x, result["frames"][1], curve.data_path)
                     self.assertAlmostEqual(last.co.y, 0.0, places=6, msg=curve.data_path)
+
+    def test_a_failed_assignment_plays_the_old_action_again(self) -> None:
+        head = anime_head()
+        add_arkit_shapes(head)
+        track = [{"start": 0.0, "end": 0.5, "viseme": "AA"}]
+        mesh: Any = head.data
+        owner = mesh.shape_keys
+        keys = sys.modules["agent.lipsync.keys"]
+
+        def refused(target: Any, action: bpy.types.Action, _slot: Any) -> None:
+            animation = target.animation_data or target.animation_data_create()
+            animation.action = action
+            raise RuntimeError("slot refused")
+
+        actions = len(bpy.data.actions)
+        with mock.patch.object(keys, "_play", refused), self.assertRaisesRegex(RuntimeError, "slot refused"):
+            lipsync.key(head, track)
+        self.assertIsNone(owner.animation_data, "no animation data is left behind")
+        self.assertEqual(len(bpy.data.actions), actions)
+        lipsync.key(head, track)
+        playing, slot = owner.animation_data.action, owner.animation_data.action_slot
+        with mock.patch.object(keys, "_play", refused), self.assertRaises(RuntimeError):
+            lipsync.key(head, track)
+        self.assertEqual((owner.animation_data.action, owner.animation_data.action_slot), (playing, slot))
+        self.assertEqual(len(bpy.data.actions), actions + 1)
+
+    def test_key_documents_its_arguments(self) -> None:
+        doc = lipsync.key.__doc__ or ""
+        for name in ("obj", "track", "start_frame", "fps", "intensity", "smoothing", "min_hold", "mapping", "sound"):
+            self.assertIn(f":param {name}:", doc)
+        head = anime_head()
+        add_arkit_shapes(head)
+        track = [{"start": 0.0, "end": 0.5, "viseme": "AA"}]
+        for name in ("intensity", "smoothing", "min_hold", "fps"):
+            with self.subTest(name), self.assertRaisesRegex(TypeError, name):
+                lipsync.key(head, track, **{name: "1"})  # pyright: ignore[reportArgumentType]
 
     def test_missing_shapes_raise(self) -> None:
         head = anime_head()
