@@ -148,24 +148,32 @@ def chains_from_strips(
     mesh_obj: bpy.types.Object,
     parent: str,
     *,
-    root_hint: Vector | Sequence[float],
+    root_hint: Vector | Sequence[float] | None = None,
     bones_per_chain: int = 5,
     prefix: str = "hair",
     island_min_verts: int = 8,
+    root_attribute: str | None = None,
 ) -> list[list[str]]:
     """
     A bone chain along each island of a hair-card (or ribbon) mesh, skinned to it.
 
     Each island's root is its vertex nearest ``root_hint`` (world space); vertices are
     parametrized by their distance from it along the mesh's edges, and the chain runs through
-    the centroids of equal steps of that parameter. Island vertices are weighted to the chain
-    alone, linearly between neighbouring bones' midpoints by their parameter.
+    the centroids of equal steps of that parameter. With ``root_attribute`` (a point float
+    attribute rising from root to tip, as ``hair.strands`` makes ``hair_root_distance``), the
+    parameter is that attribute instead, from its minimum on the island to its maximum, and the
+    chain starts at the middle of the vertices holding the minimum (the root ring) and ends at
+    the middle of those holding the maximum. Island vertices are weighted to the chain alone,
+    linearly between neighbouring bones' midpoints by their parameter.
 
+    :param root_hint: A world-space point near the roots; needed without ``root_attribute``.
     :param island_min_verts: Smaller islands are left alone.
+    :param root_attribute: A point float attribute giving each vertex's place from root to tip.
     :return: The chains' bone names, root first, in island order.
     :raises TypeError: For a non-armature or non-mesh.
-    :raises ValueError: For an unknown parent, ``bones_per_chain`` < 1, no island large enough,
-        or names already in use. Nothing is added then.
+    :raises ValueError: For neither ``root_hint`` nor ``root_attribute``, a ``root_attribute``
+        the mesh has no point float attribute of, an unknown parent, ``bones_per_chain`` < 1, no
+        island large enough, or names already in use. Nothing is added then.
     """
     data = _armature(armature_obj)
     if not isinstance(mesh_obj.data, bpy.types.Mesh):
@@ -173,7 +181,19 @@ def chains_from_strips(
     mesh = mesh_obj.data
     if parent not in data.bones:
         raise ValueError(f"{armature_obj.name!r} has no bone {parent!r}")
-    hint = np.array(root_hint.to_tuple() if isinstance(root_hint, Vector) else tuple(root_hint), dtype=np.float64)
+    values: Array | None = None
+    hint: Array | None = None
+    if root_attribute is not None:
+        found = next((a for a in mesh.attributes if a.name == root_attribute), None)
+        if not isinstance(found, bpy.types.FloatAttribute) or found.domain != 'POINT':
+            raise ValueError(f"{mesh_obj.name!r} has no point float attribute {root_attribute!r} (root_attribute)")
+        values = np.zeros(len(found.data), dtype=np.float64)
+        found.data.foreach_get("value", values)
+    elif root_hint is None:
+        raise ValueError("give root_hint (a world-space point near the roots) or root_attribute")
+    else:
+        hint = np.array(root_hint.to_tuple() if isinstance(root_hint, Vector) else tuple(root_hint),
+                        dtype=np.float64)
     count = len(mesh.vertices)
     local = np.zeros(count * 3)
     mesh.vertices.foreach_get("co", local)
@@ -194,15 +214,22 @@ def chains_from_strips(
     plans: list[tuple[npt.NDArray[np.int64], Array, list[Vector]]] = []
     steps = max(2 * bones_per_chain, 4)
     for island in islands:
-        root = int(island[np.argmin(np.linalg.norm(co[island] - hint, axis=1))])
-        dist = _geodesic(root, co, neighbours)
-        d = np.array([dist[int(v)] for v in island])
+        if values is not None:
+            d = values[island] - values[island].min()
+        else:
+            assert hint is not None
+            root = int(island[np.argmin(np.linalg.norm(co[island] - hint, axis=1))])
+            dist = _geodesic(root, co, neighbours)
+            d = np.array([dist[int(v)] for v in island])
         if d.max() <= 1e-9:
             raise ValueError(f"an island of {mesh_obj.name!r} has no length")
         t = d / d.max()
         points: list[Vector] = []
         for j in range(steps + 1):
-            window = np.abs(t - j / steps) <= 0.5 / steps
+            if values is not None and j in (0, steps):  # The root and tip rings themselves.
+                window = t <= 1e-6 if j == 0 else t >= 1.0 - 1e-6
+            else:
+                window = np.abs(t - j / steps) <= 0.5 / steps
             if window.any():
                 points.append(Vector(co[island[window]].mean(axis=0).tolist()))
         points = [p for i, p in enumerate(points) if i == 0 or (p - points[i - 1]).length > 1e-6]

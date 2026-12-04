@@ -1,0 +1,397 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""``agent.hair``: anime hair ribbons and clumps from guides, their check and their bone chains."""
+
+import math
+import unittest
+from typing import override
+
+import agent
+import bpy
+import numpy as np
+from agent import rig
+from mathutils import Vector
+from test_skin import armature
+
+CENTER = np.array([0.0, 0.0, 1.6])
+RADIUS = 0.1
+
+
+def guide_points(count: int = 30, points: int = 12) -> list[np.ndarray]:
+    """``count`` world-space guides rooted on a sphere of ``RADIUS`` around ``CENTER``: each leaves
+    the scalp and sweeps 90 degrees down its side, 0.12 farther out at the tip."""
+    out: list[np.ndarray] = []
+    for i in range(count):
+        theta0 = math.radians(15.0 + 60.0 * (i + 0.5) / count)
+        phi = math.radians(137.5 * i)
+        s = np.linspace(0.0, 1.0, points)
+        theta = theta0 + math.radians(90.0) * s
+        rho = RADIUS + 0.12 * s
+        out.append(CENTER + rho[:, None] * np.stack(
+            [np.sin(theta) * math.cos(phi), np.sin(theta) * math.sin(phi), np.cos(theta)], axis=1))
+    return out
+
+
+def hair_curves(world: list[np.ndarray], scale: float = 2.0) -> bpy.types.Object:
+    """A hair ``Curves`` object holding ``world`` guides, with its object scaled ``scale`` times."""
+    curves = bpy.data.hair_curves.new("Guides")
+    curves.add_curves([len(g) for g in world])
+    co = np.concatenate(world) / scale
+    curves.position_data.foreach_set("vector", co.astype(np.float32).ravel())
+    obj = bpy.data.objects.new("Guides", curves)
+    bpy.context.collection.objects.link(obj)
+    obj.scale = (scale, scale, scale)
+    bpy.context.view_layer.update()
+    return obj
+
+
+def scalp() -> bpy.types.Object:
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=RADIUS, location=tuple(CENTER))
+    obj = bpy.context.active_object
+    assert obj is not None
+    obj.name = "Head"
+    return obj
+
+
+def mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    return mesh
+
+
+def world_co(obj: bpy.types.Object) -> np.ndarray:
+    mesh = mesh_of(obj)
+    co = np.zeros(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", co)
+    m = np.array(obj.matrix_world)
+    return co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+
+
+def point_float(obj: bpy.types.Object, name: str) -> np.ndarray:
+    attribute = mesh_of(obj).attributes[name]
+    assert isinstance(attribute, bpy.types.FloatAttribute)
+    assert attribute.domain == 'POINT'
+    out = np.zeros(len(attribute.data))
+    attribute.data.foreach_get("value", out)
+    return out
+
+
+def point_vector(obj: bpy.types.Object, name: str) -> np.ndarray:
+    attribute = mesh_of(obj).attributes[name]
+    assert isinstance(attribute, bpy.types.FloatVectorAttribute)
+    assert attribute.domain == 'POINT'
+    out = np.zeros(len(attribute.data) * 3)
+    attribute.data.foreach_get("vector", out)
+    return out.reshape(-1, 3)
+
+
+def face_strand(obj: bpy.types.Object) -> np.ndarray:
+    attribute = mesh_of(obj).attributes["hair_strand"]
+    assert isinstance(attribute, bpy.types.IntAttribute)
+    assert attribute.domain == 'FACE'
+    out = np.zeros(len(attribute.data), dtype=np.int32)
+    attribute.data.foreach_get("value", out)
+    return out
+
+
+def edges_of(obj: bpy.types.Object) -> np.ndarray:
+    mesh = mesh_of(obj)
+    edges = np.zeros(len(mesh.edges) * 2, dtype=np.int32)
+    mesh.edges.foreach_get("vertices", edges)
+    return edges.reshape(-1, 2)
+
+
+def corner_uvs(obj: bpy.types.Object) -> tuple[np.ndarray, np.ndarray]:
+    """Each corner's UV, and its vertex."""
+    mesh = mesh_of(obj)
+    layer = mesh.uv_layers["UVMap"]
+    uv = np.zeros(len(mesh.loops) * 2)
+    layer.uv.foreach_get("vector", uv)
+    verts = np.zeros(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", verts)
+    return uv.reshape(-1, 2), verts
+
+
+def face_sizes(obj: bpy.types.Object) -> np.ndarray:
+    mesh = mesh_of(obj)
+    sizes = np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", sizes)
+    return sizes
+
+
+def vertex_strand(obj: bpy.types.Object) -> np.ndarray:
+    """Each vertex's strand, from the faces around it."""
+    mesh = mesh_of(obj)
+    corners = np.zeros(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corners)
+    out = np.full(len(mesh.vertices), -1)
+    out[corners] = np.repeat(face_strand(obj), face_sizes(obj))
+    return out
+
+
+def strand_roots(obj: bpy.types.Object) -> list[np.ndarray]:
+    """Each strand's root: the middle of its vertices at root distance 0, in strand order."""
+    co = world_co(obj)
+    distance = point_float(obj, "hair_root_distance")
+    strand = vertex_strand(obj)
+    return [co[(strand == s) & (distance < 1e-6)].mean(axis=0) for s in range(strand.max() + 1)]
+
+
+def polyline_length(points: np.ndarray) -> float:
+    return float(np.linalg.norm(np.diff(points, axis=0), axis=1).sum())
+
+
+class GuidesTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_guides_world_space_root_first(self) -> None:
+        world = guide_points(3)
+        got = agent.hair.guides(hair_curves(world, scale=2.0))
+        self.assertEqual(len(got), 3)
+        for g, w in zip(got, world, strict=True):
+            np.testing.assert_allclose(g, w, atol=1e-5)
+        # A legacy curve object: each spline, evaluated (a Bezier at its resolution), in world space.
+        curve = bpy.data.curves.new("Bez", 'CURVE')
+        curve.dimensions = '3D'
+        for x in (0.0, 0.2):
+            spline = curve.splines.new('BEZIER')
+            spline.bezier_points.add(1)
+            top, bottom = spline.bezier_points
+            top.co, top.handle_left, top.handle_right = (x, 0.0, 2.0), (x, 0.0, 7 / 3), (x, 0.0, 5 / 3)
+            bottom.co, bottom.handle_left, bottom.handle_right = (x, 0.0, 1.0), (x, 0.0, 4 / 3), (x, 0.0, 2 / 3)
+            spline.resolution_u = 6
+        legacy = bpy.data.objects.new("Bez", curve)
+        bpy.context.collection.objects.link(legacy)
+        legacy.location = (0.5, 0.0, 0.0)
+        bpy.context.view_layer.update()
+        got = agent.hair.guides(legacy)
+        self.assertEqual(len(got), 2)
+        for g, x in zip(got, (0.5, 0.7), strict=True):
+            self.assertEqual(g.shape, (7, 3))
+            np.testing.assert_allclose(g[0], (x, 0.0, 2.0), atol=1e-5)
+            np.testing.assert_allclose(g[-1], (x, 0.0, 1.0), atol=1e-5)
+        # Point lists, as given.
+        got = agent.hair.guides([[(0, 0, 1), (0, 0, 0.5)], [(1, 0, 1), (1, 0, 0.8), (1, 0, 0.6)]])
+        self.assertEqual([g.shape for g in got], [(2, 3), (3, 3)])
+
+    def test_bad_guides_name_themselves(self) -> None:
+        with self.assertRaisesRegex(ValueError, "guide 1 .*at least 2"):
+            agent.hair.guides([[(0, 0, 1), (0, 0, 0)], [(1, 0, 0)]])
+        with self.assertRaisesRegex(ValueError, "guide 0 .*no length"):
+            agent.hair.guides([[(0, 0, 1), (0, 0, 1)]])
+        with self.assertRaisesRegex(ValueError, "no guides"):
+            agent.hair.guides([])
+        bpy.ops.mesh.primitive_cube_add()
+        cube = bpy.context.active_object
+        assert cube is not None
+        with self.assertRaisesRegex(TypeError, "source"):
+            agent.hair.guides(cube)
+
+
+class StrandsTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_ribbons_from_curves(self) -> None:
+        world = guide_points(30)
+        head = scalp()
+        guides_obj = hair_curves(world, scale=2.0)
+        bpy.context.view_layer.objects.active = guides_obj
+        selected = sorted(o.name for o in bpy.context.selected_objects)
+        hair = agent.hair.strands(agent.hair.guides(guides_obj), scalp=head)
+        # The scene's selection and active object are left as they were.
+        self.assertEqual(sorted(o.name for o in bpy.context.selected_objects), selected)
+        self.assertEqual(bpy.context.view_layer.objects.active, guides_obj)
+
+        strand = face_strand(hair)
+        self.assertEqual(sorted(set(strand.tolist())), list(range(30)))
+        segments = [math.ceil(polyline_length(w) / 0.02) for w in world]
+        self.assertEqual(len(mesh_of(hair).polygons), sum(segments))
+        self.assertEqual(np.bincount(strand).tolist(), segments)
+        sizes = face_sizes(hair)
+        self.assertEqual(int((sizes == 3).sum()), 30, "a zero tip width ends each strand in one triangle")
+
+        co = world_co(hair)
+        tangent = point_vector(hair, "hair_tangent")
+        distance = point_float(hair, "hair_root_distance")
+        np.testing.assert_allclose(np.linalg.norm(tangent, axis=1), 1.0, atol=1e-5)
+        self.assertAlmostEqual(float(distance.min()), 0.0)
+        self.assertAlmostEqual(float(distance.max()), 1.0)
+        edges = edges_of(hair)
+        along = distance[edges[:, 1]] - distance[edges[:, 0]]
+        rising = np.where(along[:, None] > 0, edges, edges[:, ::-1])[np.abs(along) > 1e-6]
+        step = co[rising[:, 1]] - co[rising[:, 0]]
+        step /= np.linalg.norm(step, axis=1)[:, None]
+        self.assertGreater(float(np.einsum("ij,ij->i", tangent[rising[:, 0]], step).min()), 0.99)
+        uv, verts = corner_uvs(hair)
+        np.testing.assert_allclose(uv[:, 1], distance[verts], atol=1e-5)  # v runs root (0) to tip (1)
+        self.assertGreaterEqual(float(uv[:, 0].min()), -1e-6)
+        self.assertLessEqual(float(uv[:, 0].max()), 1.0 + 1e-6)
+
+        report = agent.hair.check(hair, head)
+        self.assertEqual(report["penetrating_vertices"], 0)
+        self.assertEqual(report["strands_affected"], 0)
+        self.assertEqual(agent.hair.check(hair, head, min_offset=0.0015)["penetrating_vertices"], 0)
+        # The roots sit on the scalp, offset along its normal (the head is unscaled: object-space
+        # distances are world ones).
+        to_head = head.matrix_world.inverted()
+        for root in strand_roots(hair):
+            local = to_head @ Vector(root.tolist())
+            found, nearest, _normal, _index = head.closest_point_on_mesh(local)
+            self.assertTrue(found)
+            self.assertAlmostEqual((local - nearest).length, 0.002, delta=2e-4)
+
+    def test_ribbon_faces_away_from_scalp(self) -> None:
+        head = scalp()
+        hair = agent.hair.strands(guide_points(30), scalp=head)
+        mesh = mesh_of(hair)
+        normals = np.zeros(len(mesh.polygons) * 3)
+        mesh.polygons.foreach_get("normal", normals)
+        centers = np.zeros(len(mesh.polygons) * 3)
+        mesh.polygons.foreach_get("center", centers)
+        out = centers.reshape(-1, 3) - CENTER
+        out /= np.linalg.norm(out, axis=1)[:, None]
+        facing = np.einsum("ij,ij->i", normals.reshape(-1, 3), out)
+        self.assertGreater(float(np.median(facing)), 0.8, "ribbons lie along the head, front side out")
+
+    def test_clump_closed_and_tiles(self) -> None:
+        guides = guide_points(30)
+
+        def tiles_of(hair: bpy.types.Object) -> list[tuple[int, int]]:
+            uv, verts = corner_uvs(hair)
+            strand = vertex_strand(hair)[verts]
+            out: list[tuple[int, int]] = []
+            for s in range(30):
+                mine = uv[strand == s]
+                col, row = np.floor(mine.min(axis=0) * (4, 2) + 1e-6).astype(int).tolist()
+                self.assertTrue(np.all(mine >= (col / 4 - 1e-6, row / 2 - 1e-6)), f"strand {s}")
+                self.assertTrue(np.all(mine <= ((col + 1) / 4 + 1e-6, (row + 1) / 2 + 1e-6)), f"strand {s}")
+                out.append((col, row))
+            return out
+
+        first = agent.hair.strands(guides, kind="CLUMP", sides=6, tiles=(4, 2), seed=3)
+        mesh = mesh_of(first)
+        edges = edges_of(first)
+        key_index = {tuple(sorted(e)): i for i, e in enumerate(edges.tolist())}
+        faces_per_edge = np.zeros(len(edges), dtype=np.int32)
+        for poly in mesh.polygons:
+            for key in poly.edge_keys:
+                faces_per_edge[key_index[tuple(sorted(key))]] += 1
+        self.assertEqual(int(faces_per_edge.max()), 2, "no edge has more than two faces")
+        boundary = edges[faces_per_edge == 1]
+        strand = vertex_strand(first)
+        distance = point_float(first, "hair_root_distance")
+        self.assertEqual(np.bincount(strand[boundary[:, 0]], minlength=30).tolist(), [6] * 30)
+        self.assertTrue(np.all(distance[boundary] < 1e-6), "only the root ring is open")
+        tiles = tiles_of(first)
+        self.assertGreater(len(set(tiles)), 1, "strands are spread over the tiles")
+        again = agent.hair.strands(guides, kind="CLUMP", sides=6, tiles=(4, 2), seed=3)
+        self.assertEqual(tiles_of(again), tiles)
+        self.assertNotEqual(tiles_of(agent.hair.strands(guides, kind="CLUMP", tiles=(4, 2), seed=4)), tiles)
+
+    def test_thick_and_twisted_strands_stay_out_of_the_scalp(self) -> None:
+        # The offset holds for the strand's surface, not only its middle: a clump's lens reaches
+        # half its thickness towards the scalp, a ribbon twisted on edge half its width.
+        head = scalp()
+        for kwargs in ({"kind": "CLUMP", "width": 0.03}, {"kind": "CLUMP", "width": 0.03, "twist": 90.0},
+                       {"width": 0.03, "twist": 90.0}):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
+                hair = agent.hair.strands(guide_points(30), scalp=head, **kwargs)  # pyright: ignore[reportArgumentType]
+                self.assertEqual(agent.hair.check(hair, head, min_offset=0.0015)["penetrating_vertices"], 0)
+
+    def test_width_profile_and_twist(self) -> None:
+        # Two straight guides 0.2 apart, hanging 0.4: without a scalp each faces away from their
+        # middle, so its width runs along y at the root.
+        guides = [np.array([(x, 0.0, 1.0), (x, 0.0, 0.6)]) for x in (-0.1, 0.1)]
+        hair = agent.hair.strands(guides, width=0.04, width_profile=(1.0, 0.5, 0.25), segment_length=0.02,
+                                  twist=90.0)
+        co = world_co(hair)
+        distance = point_float(hair, "hair_root_distance")
+        strand = vertex_strand(hair)
+        sizes = set(face_sizes(hair).tolist())
+        self.assertEqual(sizes, {4}, "a tip of non-zero width ends in an edge")
+        for s in range(2):
+            for at, width, axis in ((0.0, 0.04, 1), (0.5, 0.02, None), (1.0, 0.01, 0)):
+                ring = co[(strand == s) & (np.abs(distance - at) < 1e-6)]
+                self.assertEqual(len(ring), 2)
+                across = ring[1] - ring[0]
+                self.assertAlmostEqual(float(np.linalg.norm(across)), width, delta=1e-5)
+                if axis is not None:  # twisted a quarter turn from root to tip
+                    self.assertGreater(abs(across[axis]) / np.linalg.norm(across), 0.999)
+        # A zero tip ends in one triangle; segment_length defaults to the width.
+        tip = agent.hair.strands(guides[:1], width=0.05)
+        sizes = face_sizes(tip).tolist()
+        self.assertEqual(len(sizes), 8)
+        self.assertEqual(sizes.count(3), 1)
+
+    def test_check_counts_hair_inside_head(self) -> None:
+        head = scalp()
+        through = np.array([(0.0, 0.0, 1.75), (0.0, 0.0, 1.45)])  # straight through the head
+        beside = np.array([(0.13, 0.0, 1.7), (0.13, 0.0, 1.5)])  # 3 cm off its side
+        hair = agent.hair.strands([through, beside], width=0.01)
+        report = agent.hair.check(hair, head)
+        co = world_co(hair)
+        depth = RADIUS - np.linalg.norm(co - CENTER, axis=1)
+        self.assertGreaterEqual(report["penetrating_vertices"], int((depth > 0.01).sum()))
+        self.assertLessEqual(report["penetrating_vertices"], int((depth > -1e-3).sum()))
+        self.assertEqual(report["strands_affected"], 1)
+        self.assertAlmostEqual(report["worst_depth"], RADIUS, delta=0.01)
+        self.assertEqual(agent.hair.check(hair, head, min_offset=0.05)["strands_affected"], 2)
+
+    def test_bad_arguments_name_themselves(self) -> None:
+        guides = guide_points(2)
+        for kwargs, pattern in (({"kind": "BRAID"}, "kind"), ({"width": 0.0}, "width"),
+                                ({"width_profile": ()}, "width_profile"), ({"thickness": 0.0}, "thickness"),
+                                ({"kind": "CLUMP", "sides": 2}, "sides"), ({"segment_length": -1.0}, "segment_length"),
+                                ({"offset": -0.1}, "offset"), ({"tiles": (0, 2)}, "tiles")):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}), self.assertRaisesRegex(ValueError, pattern):
+                agent.hair.strands(guides, **kwargs)  # pyright: ignore[reportArgumentType]
+        bpy.ops.mesh.primitive_cube_add()
+        cube = bpy.context.active_object
+        assert cube is not None
+        with self.assertRaisesRegex(TypeError, "scalp"):
+            agent.hair.strands(guides, scalp=bpy.data.objects.new("Empty", None))
+        before = len(bpy.data.objects)
+        with self.assertRaises(ValueError):
+            agent.hair.strands(guides, width=-1.0)
+        self.assertEqual(len(bpy.data.objects), before, "nothing is left behind")
+
+
+class ChainsTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_chains_from_hair(self) -> None:
+        head = scalp()
+        hair = agent.hair.strands(guide_points(30), scalp=head)
+        arm = armature("Rig", [("head", None, (0.0, 0.0, 1.55), (0.0, 0.0, 1.75))])
+        chains = agent.hair.chains(hair, arm, "head")
+        self.assertEqual(len(chains), 30)
+        self.assertTrue(all(len(c) == 4 for c in chains))
+        data = arm.data
+        assert isinstance(data, bpy.types.Armature)
+        for chain, root in zip(chains, strand_roots(hair), strict=True):
+            head_world = arm.matrix_world @ data.bones[chain[0]].head_local
+            self.assertLess((head_world - Vector(root.tolist())).length, 1e-4)
+
+    def test_strips_root_attribute(self) -> None:
+        hair = agent.hair.strands(guide_points(2))
+        arm = armature("Rig", [("head", None, (0.0, 0.0, 1.55), (0.0, 0.0, 1.75))])
+        with self.assertRaisesRegex(ValueError, "root_hint"):
+            rig.chains_from_strips(arm, hair, "head")
+        with self.assertRaisesRegex(ValueError, "'nope'"):
+            rig.chains_from_strips(arm, hair, "head", root_attribute="nope")
+        chains = rig.chains_from_strips(arm, hair, "head", root_attribute="hair_root_distance", bones_per_chain=3)
+        self.assertEqual(len(chains), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -36,6 +36,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``scene_scale`` massive scenes: audit, shared meshes, instancing, display budget, frozen rigs
 - ``reference``   concept turnarounds: split a sheet into views, match the model's silhouettes
 - ``ingest``      image-to-3D meshes: import, clean, stand upright, symmetry
+- ``hair``        anime hair: ribbons and clumps from guides, a check against the head, bone chains
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -67,6 +68,7 @@ if TYPE_CHECKING:
     from . import face_sdf as face_sdf
     from . import foliage as foliage
     from . import garment as garment
+    from . import hair as hair
     from . import hardsurface as hardsurface
     from . import health as health
     from . import image as image
@@ -135,6 +137,7 @@ SUBMODULES: tuple[str, ...] = (
     "image",
     "reference",
     "ingest",
+    "hair",
 )
 
 
