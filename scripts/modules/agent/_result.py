@@ -156,27 +156,29 @@ class Result(dict[str, Any]):
         return (dict, (dict(self),))
 
 
-def _wrap(value: Any, declaration: Returns, source: str | _Where, made: dict[int, Any] | None = None) -> Any:
+def _wrap(value: Any, declaration: Returns, source: str | _Where,
+          made: dict[int, list[tuple[Returns, Any]]] | None = None) -> Any:
     """
     ``value`` with its dicts (and the dicts in its lists) as ``Result``s of ``source``. A
     ``Result`` another declared function returned becomes this one's. A dict or list found in two
-    places of ``value`` (a check listed under ``checks`` and ``failed``) is one object in both.
+    places of ``value`` declared alike (a check listed under ``checks`` and ``failed``) is one
+    object in both; in two places declared differently it is wrapped for each, as each declares it.
     """
     if not isinstance(value, (list, dict)):
         return value
-    made = {} if made is None else made  # id of each dict or list of value -> its wrapped copy
-    key = id(cast(object, value))
-    found = made.get(key)
-    if found is not None:
-        return found
+    made = {} if made is None else made  # id of each dict or list of value -> (declaration, wrapped copy)
+    copies = made.setdefault(id(cast(object, value)), [])
+    for declared, copy in copies:
+        if declared == declaration:
+            return copy
     if isinstance(value, list):
         items: list[Any] = []
-        made[key] = items
+        copies.append((declaration, items))
         for i, item in enumerate(cast("list[Any]", value)):
             items.append(_wrap(item, declaration, _Where(source, i), made))
         return items
     result = Result(value, source=source, declaration=declaration)  # pyright: ignore[reportUnknownArgumentType]
-    made[key] = result
+    copies.append((declaration, result))
     for name, child in declaration.children.items():
         if name == "*":
             for key, item in result.items():

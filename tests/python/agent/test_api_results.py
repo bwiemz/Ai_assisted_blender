@@ -207,6 +207,22 @@ class ResultsTest(unittest.TestCase):
             _ = found["checks"][1]["okay"]
         self.assertIn("verify['checks'][1]'s result", str(caught.exception))
 
+    def test_a_part_shared_under_two_declarations_is_each_ones(self) -> None:
+        """A dict under two keys declared differently is wrapped once for each: each place names
+        itself and knows its own optional keys."""
+        @_result.returns("best", "spare", nested={"best": ("name", "score?"), "spare": ("name",)})
+        def pick() -> dict[str, Any]:
+            entry = {"name": "a"}
+            return {"best": entry, "spare": entry}
+
+        found = pick()
+        for key, sometimes in (("best", True), ("spare", False)):
+            with self.subTest(key=key), self.assertRaises(KeyError) as caught:
+                _ = found[key]["score"]
+            message = str(caught.exception)
+            self.assertIn(f"pick[{key!r}]", message)
+            self.assertEqual("only sometimes" in message, sometimes, message)
+
 
 if __name__ == "__main__":
     unittest.main()
