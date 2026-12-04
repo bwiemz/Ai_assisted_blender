@@ -135,22 +135,30 @@ class IngestPipelineTest(unittest.TestCase):
         self.assertFalse(b.hide_get())
 
     def test_failed_step_removes_the_files_it_wrote(self) -> None:
+        """A failed step's new files are deleted, by the names it writes them under; one it wrote
+        over stays so, and one something else put in out_dir meanwhile is left alone."""
         out = self.folder / "out"
         out.mkdir()
-        _ = (out / "kept.png").write_bytes(b"before")
 
         def failing(run: Any) -> Any:
-            _ = (run.out_dir / "made.png").write_bytes(b"x")
-            _ = (run.out_dir / "kept.png").write_bytes(b"rewritten")
+            _ = (run.out_dir / "C_check.png").write_bytes(b"x")  # the check sheet's name
+            _ = (run.out_dir / "dropped.png").write_bytes(b"another process's")
             raise RuntimeError("failed after writing")
 
-        with mock.patch.dict(pipeline._RUN, {"clean": failing}):  # pyright: ignore[reportPrivateUsage]
-            failed = agent.ingest.ingest(fx.humanoid(name="C"), out_dir=str(out), steps=("clean",))
-        self.assertEqual(failed["failed_step"], "clean")
-        self.assertEqual(sorted(path.name for path in out.iterdir()), ["kept.png"])
-        warning = next(w for w in failed["warnings"] if w.startswith("clean failed"))
-        self.assertIn("made.png", warning)
-        self.assertIn("kept.png", warning)
+        with mock.patch.dict(pipeline._RUN, {"check": failing}):  # pyright: ignore[reportPrivateUsage]
+            failed = agent.ingest.ingest(fx.humanoid(name="C"), out_dir=str(out), steps=("check",))
+        self.assertEqual(failed["failed_step"], "check")
+        self.assertEqual(sorted(path.name for path in out.iterdir()), ["dropped.png"])
+        warning = next(w for w in failed["warnings"] if w.startswith("check failed"))
+        self.assertIn("removed the files it wrote (C_check.png)", warning)
+        self.assertNotIn("dropped.png", warning)
+
+        _ = (out / "C_check.png").write_bytes(b"before")
+        with mock.patch.dict(pipeline._RUN, {"check": failing}):  # pyright: ignore[reportPrivateUsage]
+            failed = agent.ingest.ingest(bpy.data.objects["C"], out_dir=str(out), steps=("check",))
+        self.assertEqual((out / "C_check.png").read_bytes(), b"x")
+        warning = next(w for w in failed["warnings"] if w.startswith("check failed"))
+        self.assertIn("the files it rewrote stay rewritten (C_check.png)", warning)
 
     def test_check_without_objects_is_skipped(self) -> None:
         run = pipeline._Run(out_dir=self.folder, kind="CHARACTER", height=None, target_faces=100,  # pyright: ignore[reportPrivateUsage]

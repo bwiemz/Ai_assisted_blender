@@ -68,6 +68,11 @@ def _uv_name(obj: bpy.types.Object, mesh: bpy.types.Mesh, uv_map: object) -> str
     return uv_map
 
 
+def base_color_file(target: str) -> str:
+    """The name of the file ``transfer`` writes the base colour of the mesh ``target`` to."""
+    return f"{bpy.path.clean_name(f'{target}_base_color')}.png"
+
+
 def _folder(out_dir: object) -> Path:
     if not isinstance(out_dir, str | Path) or not str(out_dir):
         raise ValueError(f"out_dir must be a folder path, not {out_dir!r}")
@@ -247,7 +252,7 @@ def transfer(
                                             2 * pixels_size), dtype=np.float32).reshape(shape)
 
     name = f"{target.name}_base_color"
-    path = write_png(folder / f"{bpy.path.clean_name(name)}.png", np.nan_to_num(filled), bit_depth=8)
+    path = write_png(folder / base_color_file(target.name), np.nan_to_num(filled), bit_depth=8)
     image = _file_image(name, path)
     material = _transfer_material(target, target_mesh, image, uv_name)
     return {"base_color": str(path), "image": image, "material": material, "missed_texels": share}

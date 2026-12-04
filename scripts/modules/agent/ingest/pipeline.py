@@ -39,7 +39,7 @@ from ._args import attribute, choice, flag, mesh_object, number, whole
 from ._colors import base_color_texture
 from .parts import segment, separate
 from .prep import FORMATS, KINDS, clean, import_mesh, normalize, symmetrize, symmetry
-from .texture import delight, transfer
+from .texture import base_color_file, delight, transfer
 
 #: The steps, in the order they run.
 STEPS = ("import", "clean", "normalize", "symmetry", "segment", "retopo", "uv", "transfer", "delight", "rig",
@@ -50,8 +50,6 @@ _CENTRED = 0.01
 #: With ``separate``, the fewest faces a part is remeshed to.
 _MIN_PART_FACES = 200
 _MAX_TEXTURE = 16384
-#: What the steps write into ``out_dir``: a failed step's new files of these kinds are deleted.
-_IMAGE_SUFFIXES = (".png", ".exr", ".jpg", ".jpeg", ".tga", ".tif", ".tiff")
 
 
 @dataclass
@@ -251,13 +249,25 @@ def _first_texture(obj: bpy.types.Object) -> bpy.types.ShaderNodeTexImage | None
     return base_color_texture(material)
 
 
+def _delit_file(obj: bpy.types.Object) -> str:
+    """The name of the file ``delight`` writes ``obj``'s de-lit base colour to."""
+    node = _first_texture(obj)
+    assert node is not None and node.image is not None
+    return f"{bpy.path.clean_name(node.image.name)}_delit.png"
+
+
+def _check_file(run: _Run) -> str:
+    """The name of the file ``check`` writes its sheet to."""
+    return f"{bpy.path.clean_name(run.name)}_check.png"
+
+
 def _delight(run: _Run) -> Any:
     report: dict[str, Any] = {}
     for name in run.finals:
         obj = _object(name)
         node = _first_texture(obj)
         assert node is not None and node.image is not None
-        result = delight(obj, out=str(run.out_dir / f"{bpy.path.clean_name(node.image.name)}_delit.png"))
+        result = delight(obj, out=str(run.out_dir / _delit_file(obj)))
         node.image = result["image"]
         report[name] = result
     return report
@@ -292,7 +302,7 @@ def _check(run: _Run) -> Any:
     unwrapped = all(isinstance(obj.data, bpy.types.Mesh) and obj.data.uv_layers.active is not None
                     for obj in objects)
     sheet = multiview(objects, modes=("CLAY", "UV_CHECKER") if unwrapped else ("CLAY",),
-                               filepath=str(run.out_dir / f"{bpy.path.clean_name(run.name)}_check.png"))
+                               filepath=str(run.out_dir / _check_file(run)))
     run.health = _plain(reports[objects[0].name])
     run.snapshot = _plain(sheet)
     return {"health": reports, "snapshot": sheet}
@@ -305,27 +315,34 @@ _RUN: dict[str, Callable[[_Run], Any]] = {
 }
 
 
-def _files(folder: Path) -> dict[str, tuple[int, int]]:
-    """The images directly in ``folder``, by name: (size, modification time in ns)."""
+def _writes(step: str, run: _Run) -> set[str]:
+    """The names of the files ``step`` writes into ``out_dir`` (before it runs)."""
+    if step == "transfer":
+        return {base_color_file(name) for name in run.finals}
+    if step == "delight":
+        return {_delit_file(_object(name)) for name in run.finals}
+    if step == "check":
+        return {_check_file(run)}
+    return set()
+
+
+def _files(folder: Path, names: set[str]) -> dict[str, tuple[int, int]]:
+    """Of the files ``names``, those in ``folder``, by name: (size, modification time in ns)."""
     found: dict[str, tuple[int, int]] = {}
-    try:
-        entries = list(folder.iterdir())
-    except OSError:
-        return found
-    for entry in entries:
+    for name in names:
         try:
-            if entry.suffix.lower() in _IMAGE_SUFFIXES and entry.is_file():
-                stat = entry.stat()
-                found[entry.name] = (stat.st_size, stat.st_mtime_ns)
+            stat = (folder / name).stat()
         except OSError:
             continue
+        found[name] = (stat.st_size, stat.st_mtime_ns)
     return found
 
 
-def _undo_files(folder: Path, before: dict[str, tuple[int, int]]) -> str:
-    """Delete the images a failed step wrote into ``folder`` (those not in ``before``); what was
-    done, for its warning ('' for nothing)."""
-    after = _files(folder)
+def _undo_files(folder: Path, names: set[str], before: dict[str, tuple[int, int]]) -> str:
+    """Delete the files ``names`` a failed step wrote into ``folder`` new (those not in
+    ``before``): only these, so a file something else put there meanwhile stays. What was done,
+    for its warning ('' for nothing)."""
+    after = _files(folder, names)
     removed: list[str] = []
     stuck: list[str] = []
     for file in sorted(set(after) - set(before)):
@@ -433,7 +450,8 @@ def ingest(
     - ``check``: ``health.report`` and a ``snapshot.multiview`` sheet (clay and UV checker).
 
     A step that fails is undone (the file is as it was before that step; the images it wrote
-    into ``out_dir`` are deleted, and one it wrote over stays so, as its warning says), recorded
+    into ``out_dir`` that were not there before are deleted, by the names it writes them under,
+    so a file anything else put there stays; one it wrote over stays so, as its warning says), recorded
     with its error, and the steps after it are skipped, except ``check``: it still reports on what was
     made before the failure (a refused rig still returns the health and sheet of its mesh).
     Objects and images keep their names: a failed step's references are looked up again by name.
@@ -500,7 +518,8 @@ def ingest(
             report[step] = {"skipped": reason}
             continue
         saved = copy.deepcopy(run)
-        files = _files(run.out_dir)
+        writes = _writes(step, run)
+        files = _files(run.out_dir, writes)
         start = time.perf_counter()
         try:
             with transaction():
@@ -511,7 +530,7 @@ def ingest(
             failed = failed or step  # the first failure is the one that stopped the pipeline
             error = f"{type(cause).__name__}: {cause}"
             report[step] = {"seconds": round(time.perf_counter() - start, 3), "error": error}
-            undone = _undo_files(run.out_dir, files)
+            undone = _undo_files(run.out_dir, writes, files)
             run.warnings.append(f"{step} failed and was undone: {error}" + (f"; {undone}" if undone else ""))
             continue
         seconds = time.perf_counter() - start
