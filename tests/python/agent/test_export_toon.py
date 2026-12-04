@@ -230,3 +230,63 @@ class ToonExportTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "toon"):
             _ = export.export_asset([head], target="UE5", out_dir=str(out), textures=maps, toon=cast(Any, "yes"))
         self.assertFalse(out.exists() and any(out.iterdir()))
+
+    def test_painted_ilm_is_the_exported_ilm(self) -> None:
+        # The ILM image agent.toon shades with goes to the engine as it is, not a map of defaults.
+        head, maps = self.head()
+        painted = self.folder / "maps" / "ilm_painted.png"
+        image = bpy.data.images.new("ilm_painted", 8, 8, alpha=True)
+        settings = image.colorspace_settings
+        assert settings is not None
+        settings.name = 'Non-Color'  # pyright: ignore[reportAttributeAccessIssue] (the stub's enum lists only the default)
+        rows, columns = np.mgrid[0:8, 0:8]
+        values = np.stack([columns / 7.0, rows / 7.0, np.zeros((8, 8)), (columns >= 4).astype(np.float64)], axis=-1)
+        image.pixels.foreach_set(cast(Sequence[float], cast(object, values.astype(np.float32).ravel())))
+        image.filepath_raw = str(painted)
+        image.file_format = 'PNG'
+        image.save()
+        _ = agent.toon.setup(head, ilm=image.name)
+        out = self.folder / "painted"
+        manifest = export.export_asset([head], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                       toon=True, lods=False)
+        self.assertEqual(manifest["textures"]["ILM"], "T_Head_ILM.png")
+        self.assertEqual((out / "T_Head_ILM.png").read_bytes(), painted.read_bytes())
+        toon = json.loads((out / "Head.toon.json").read_text())
+        self.assertEqual(toon["textures"]["ILM"], {"file": "T_Head_ILM.png", "srgb": False})
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+
+        # ILM channels given as well would disagree with the image: refused, nothing written.
+        refused = self.folder / "two_ilms"
+        with self.assertRaisesRegex(ValueError, "ramp_id"):
+            _ = export.export_asset([head], target="UE5", out_dir=str(refused), name="Head",
+                                    textures={**maps, "ramp_id": str(painted)}, toon=True, lods=False)
+        # An ILM image never saved cannot reach the engine.
+        unsaved = bpy.data.images.new("ilm_unsaved", 4, 4, alpha=True)
+        _ = agent.toon.setup(head, ilm=unsaved.name)
+        with self.assertRaisesRegex(ValueError, "ILM"):
+            _ = export.export_asset([head], target="UE5", out_dir=str(refused), name="Head", textures=maps,
+                                    toon=True, lods=False)
+        self.assertFalse(refused.exists() and any(refused.iterdir()))
+
+    def test_face_mask_stays_in_the_master_uv_channels(self) -> None:
+        # M_AgentToon reads the face mask from UV channels 0-3 (build_toon_master.MASK_CHANNELS).
+        master = Path(__file__).resolve().parents[3] / "tools" / "agent" / "unreal" / "build_toon_master.py"
+        self.assertRegex(master.read_text(encoding="utf-8"), r"(?m)^MASK_CHANNELS = 4$")
+        head, maps = self.head()
+        mesh = cast(bpy.types.Mesh, head.data)
+        while len(mesh.uv_layers) < 3:
+            _ = mesh.uv_layers.new(name=f"Extra{len(mesh.uv_layers)}")
+        manifest = export.export_asset([head], target="UE5", out_dir=str(self.folder / "three"), name="Head",
+                                       textures=maps, toon=True, lods=False)
+        toon = json.loads((self.folder / "three" / manifest["toon"]).read_text())
+        self.assertEqual(toon["scalars"]["FaceMaskUV"], 3.0)
+
+        _ = mesh.uv_layers.new(name="Extra3")
+        names = [layer.name for layer in mesh.uv_layers]
+        out = self.folder / "four"
+        with self.assertRaisesRegex(ValueError, "UV channel"):
+            _ = export.export_asset([head], target="UE5", out_dir=str(out), name="Head", textures=maps, toon=True,
+                                    lods=False)
+        self.assertEqual([layer.name for layer in mesh.uv_layers], names)
+        self.assertFalse(out.exists() and any(out.iterdir()))

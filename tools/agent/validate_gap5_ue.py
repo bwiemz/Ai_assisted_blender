@@ -15,19 +15,21 @@ engine never starts one itself, so as not to replace the machine's shared one).
 ``toon`` (Task 88):
 
 1. ``export``: the installed BlenderAgent build, with this checkout's ``agent`` package, makes a
-   toon ``anime_head`` (base colour, ILM and baked face SDF) and exports it for UE5 with
-   ``toon=True``; ``verify`` must pass.
+   toon ``anime_head`` (base colour, a painted ILM: specular, threshold and ramp tint differ by
+   quarter; and a baked face SDF) and exports it for UE5 with ``toon=True``; ``verify`` must pass.
 2. ``master``: ``make_project`` (``--project``, default ``~/BlenderAgent/ue/AgentCheck``) and
-   ``build_toon_master.py``: the run exits 0, both masters compile with no errors, and
-   M_AgentToon declares every contract parameter by name. The Substrate Toon BSDF's pins are
-   recorded.
+   ``build_toon_master.py``: the run exits 0 with no Python or shader compiler errors in its log,
+   both masters compile with no errors to a pixel shader of some instructions, and M_AgentToon
+   declares every contract parameter by name. The Substrate Toon BSDF's pins are recorded.
 3. ``import``: ``check_toon_import.py`` runs the export's own ``import_<name>.py``: ``MI_<name>``
    is parented to M_AgentToon and holds every contract parameter at its value, the mesh uses it
    with ``MI_<name>_Outline`` as its overlay, and the face mask's UV channel survived the import.
-4. ``render`` (unless ``--no-render``): the head lit from its left (``LIGHT``), screenshotted
-   from the front, against ``agent.toon.shade``'s TOON view of it under the same light (step 1
-   renders it): in both, the half of the head on the character's left (the image's right) is
-   brighter, by ratios within ``RATIO_TOLERANCE`` of each other. An editor that cannot take a
+4. ``render`` (unless ``--no-render``): the head screenshotted from the front, lit from its left
+   (``LIGHT``; twice, 30 seconds apart, and the two must agree: shaders compiled), then from
+   its right (``LIGHT_RIGHT``), against ``agent.toon.shade``'s TOON views of it under the same
+   lights (step 1 renders them): for each light, the brightness ratio of the head's half on the
+   character's left (the image's right) to its other half is above 1 lit from the left and
+   below 1 from the right, within ``RATIO_TOLERANCE`` of Blender's. An editor that cannot take a
    screenshot offscreen is recorded as "no offscreen device", not a failure.
 
 Results go to ``<out>/results_ue.json`` (default out: ``~/BlenderAgent/bench-out/gap5_ue``).
@@ -62,9 +64,15 @@ NAME = "AgentHead"
 #: The render's light, toward it in Unreal's axes: from the head's left, a little in front and above
 #: (Blender's is the same with y negated).
 LIGHT = (1.0, 0.3, 0.4)
+#: The second light, from the head's right (``LIGHT`` mirrored).
+LIGHT_RIGHT = (-1.0, 0.3, 0.4)
 #: How far Unreal's brightness ratio of the head's lit half to its other half may be from
 #: ``agent.toon.shade``'s (perspective against orthographic views: 1.13 against 1.17 when built).
 RATIO_TOLERANCE = 0.1
+#: Most mean luminance change between the two shots lit from the left for them to have settled.
+SETTLED = 2.0 / 255.0
+#: Log categories whose errors mean a material's shaders did not compile.
+SHADER_LOGS = ("LogShaderCompilers", "LogMaterial")
 #: Tolerance of parameter values read back from Unreal (stored as floats; colours as given).
 TOLERANCE = 1e-4
 
@@ -97,10 +105,25 @@ def image(path, colour, data):
     return picture
 
 
+def painted_ilm(path):
+    """Quarters: specular on the lower half and ramp tint 1 on the upper, threshold 0.35 on the
+    left half and 0.6 on the right (alpha 0 with colour: Unreal's PNG import keeps it)."""
+    picture = bpy.data.images.new(path.stem, 8, 8, alpha=True)
+    picture.colorspace_settings.name = "Non-Color"
+    rows, columns = np.mgrid[0:8, 0:8]
+    values = np.stack([(rows < 4) * 1.0, np.where(columns < 4, 0.35, 0.6), np.zeros((8, 8)), (rows >= 4) * 1.0],
+                      axis=-1)
+    picture.pixels.foreach_set(values.astype(np.float32).ravel())
+    picture.filepath_raw = str(path)
+    picture.file_format = "PNG"
+    picture.save()
+    return picture
+
+
 bpy.ops.wm.read_factory_settings(use_empty=True)
 head = agent.retopo.anime_head(subdivisions=1)
 skin = image(maps / "skin.png", (0.9, 0.75, 0.7, 1.0), False)
-ilm = image(maps / "ilm.png", (0.0, 0.5, 0.0, 0.0), True)
+ilm = painted_ilm(maps / "ilm.png")
 sdf = agent.face_sdf.bake(head, size=256, face_group="face", filepath=str(maps / "sdf.png"))
 agent.toon.setup(head, base_color=skin.name, ilm=ilm.name, sdf=sdf.name, face_group="face",
                  ramp_tints=((1.0, 0.9, 0.9, 1.0), (0.8, 0.8, 1.0, 1.0)))
@@ -109,16 +132,19 @@ manifest = export.export_asset([head], target="UE5", out_dir=str(out / "ue"), na
                                toon=True, lods=False)
 folder = Path(manifest["manifest_path"]).parent
 check = export.verify(manifest["manifest_path"])
-pixels = agent.snapshot.view_pixels([head], "front", "TOON", size=512, light=@LIGHT@)
-shot = bpy.data.images.new("blender_lit_left", 512, 512, alpha=True)
-shot.pixels.foreach_set((pixels.astype(np.float32) / 255.0).ravel())
-shot.filepath_raw = str(out / "blender_lit_left.png")
-shot.file_format = "PNG"
-shot.save()
+shots = {}
+for side, light in @LIGHTS@.items():
+    pixels = agent.snapshot.view_pixels([head], "front", "TOON", size=512, light=light)
+    shot = bpy.data.images.new(f"blender_lit_{side}", 512, 512, alpha=True)
+    shot.pixels.foreach_set((pixels.astype(np.float32) / 255.0).ravel())
+    shot.filepath_raw = str(out / f"blender_lit_{side}.png")
+    shot.file_format = "PNG"
+    shot.save()
+    shots[side] = shot.filepath_raw
 print("AGENT_EXPORT " + json.dumps({"manifest": manifest["manifest_path"], "script": str(folder / manifest["script"]),
                                     "toon": str(folder / manifest["toon"]), "verify_ok": check["ok"],
                                     "verify_failed": check["failed"], "verify_toon": check["toon"],
-                                    "blender_shot": shot.filepath_raw}))
+                                    "blender_shots": shots}))
 '''
 
 
@@ -157,9 +183,9 @@ class Step:
 def export_head(out: Path, step: Step) -> dict[str, Any] | None:
     """The Blender export (step 1): what it printed, or None when it failed."""
     script = out / "export_head.py"
-    light = (LIGHT[0], -LIGHT[1], LIGHT[2])  # Blender's axes
+    lights = {side: (x, -y, z) for side, (x, y, z) in (("left", LIGHT), ("right", LIGHT_RIGHT))}  # Blender's axes
     _ = script.write_text(_EXPORT.replace("@MODULES@", repr(str(MODULES))).replace("@NAME@", repr(NAME))
-                          .replace("@LIGHT@", repr(light)), encoding="utf-8")
+                          .replace("@LIGHTS@", repr(lights)), encoding="utf-8")
     line = [str(BLENDER), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script),
             "--", str(out)]
     done = subprocess.run(line, capture_output=True, text=True, timeout=900, check=False)
@@ -177,14 +203,24 @@ def export_head(out: Path, step: Step) -> dict[str, Any] | None:
     return found
 
 
+def note_errors(step: Step, errors: Sequence[str], log: Path | None = None) -> None:
+    """Record a run's error lines (the first 20 of each kind): Python's and the shader
+    compilers' (``SHADER_LOGS``) fail the step; the rest are only recorded."""
+    python = [e for e in errors if "LogPython" in e]
+    other = [e for e in errors if "LogPython" not in e]
+    shaders = [e for e in other if any(name in e for name in SHADER_LOGS)]
+    step.found.update({"python_errors": python[:20], "other_errors": other[:20]})
+    where = f" in {log}" if log is not None else ""
+    _ = step.need(not python, f"Python errors{where}")
+    _ = step.need(not shaders, f"shader compiler errors{where}: {shaders[:3]}")
+
+
 def run_in_ue(step: Step, project: Path, script: str, args: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
     """Run ``tools/agent/unreal/<script>`` in Unreal with a renderer: its reports."""
     run = ue.run_script(project, TOOLS / "unreal" / script, args=args, render=True)
-    step.found.update({"log": str(run.log), "returncode": run.returncode, "ue_seconds": round(run.seconds, 1),
-                       "python_errors": [e for e in run.errors if "LogPython" in e][:20],
-                       "other_errors": [e for e in run.errors if "LogPython" not in e][:20]})
+    step.found.update({"log": str(run.log), "returncode": run.returncode, "ue_seconds": round(run.seconds, 1)})
     _ = step.need(run.returncode == 0, f"Unreal exited with {run.returncode} (log {run.log})")
-    _ = step.need(not step.found["python_errors"], f"Python errors in {run.log}")
+    note_errors(step, run.errors, run.log)
     return cast(list[dict[str, Any]], ue.results(run.log.read_text(encoding="utf-8", errors="replace").splitlines()))
 
 
@@ -209,6 +245,8 @@ def check_master(step: Step, reports: list[dict[str, Any]], contract: Mapping[st
             continue
         assert material is not None
         _ = step.need(not material["errors"], f"{name} does not compile: {material['errors']}")
+        _ = step.need(int(material.get("pixel_instructions") or 0) > 0,
+                      f"{name} has no compiled pixel shader (0 instructions)")
         step.found[name] = {"errors": material["errors"], "parameters": material["parameters"],
                             "pixel_instructions": material["pixel_instructions"]}
     if "M_AgentToon" in materials:
@@ -298,34 +336,50 @@ def lit_ratio(image: npt.NDArray[np.float64]) -> tuple[float, float]:
     return float(image[:, middle:][head[:, middle:]].mean()), float(image[:, :middle][head[:, :middle]].mean())
 
 
-def check_render(step: Step, reports: list[dict[str, Any]], blender_shot: Path) -> None:
+def judge_render(step: Step, shots: Mapping[str, npt.NDArray[np.float64]]) -> None:
+    """
+    Judge Unreal's screenshots (luminance: ``left_a``, ``left_b`` 30 seconds later, and
+    ``right``) against ``agent.toon.shade``'s (``blender_left``, ``blender_right``): the two
+    shots lit from the left alike (``SETTLED``), and for each light the ratio of the head's
+    halves (its left over its right) above 1 lit from the left, below 1 from the right, and
+    within ``RATIO_TOLERANCE`` of Blender's.
+    """
+    change = float(np.abs(shots["left_a"] - shots["left_b"]).mean())
+    step.found.update({"settled": change < SETTLED, "change": round(change, 4)})
+    _ = step.need(change < SETTLED, f"the shots did not settle: the two lit from the left differ by {change:.4f}")
+    for side, unreal, blender in (("left", "left_b", "blender_left"), ("right", "right", "blender_right")):
+        try:
+            left, right = lit_ratio(shots[unreal])
+            blender_left, blender_right = lit_ratio(shots[blender])
+        except ValueError as ex:
+            _ = step.need(False, f"lit from the {side}: {ex}")
+            continue
+        ratio, expected = left / right, blender_left / blender_right
+        step.found.update({f"ratio_{side}": round(ratio, 3), f"blender_ratio_{side}": round(expected, 3)})
+        brighter = ratio > 1.0 if side == "left" else ratio < 1.0
+        _ = step.need(brighter and abs(ratio - expected) <= RATIO_TOLERANCE,
+                      f"lit from the {side}, the head's halves are {left:.3f} (its left) and {right:.3f}: ratio "
+                      f"{ratio:.3f}, toon.shade's {expected:.3f}")
+
+
+def check_render(step: Step, reports: list[dict[str, Any]], blender_shots: Mapping[str, str]) -> None:
     found = [r for r in reports if r.get("step") == "render"]
     if not found:
         step.skipped = "no render report"
         return
     result = found[-1]
-    files = [Path(str(f)) for f in result.get("files", [])]
     if not result.get("ok"):
         if "no offscreen device" in str(result.get("error", "")):
             step.skipped = str(result["error"])
             return
         _ = step.need(False, f"the render failed: {result.get('error')}")
         return
-    a, b, reference = luminance([*files, blender_shot])
-    step.found.update({"files": [str(f) for f in files], "blender_shot": str(blender_shot),
-                       "settled": bool(float(np.abs(a - b).mean()) < 2.0 / 255.0)})
-    try:
-        left, right = lit_ratio(b)
-        blender_left, blender_right = lit_ratio(reference)
-    except ValueError as ex:
-        _ = step.need(False, str(ex))
+    files = {Path(str(f)).stem.removeprefix("lit_"): Path(str(f)) for f in result.get("files", [])}
+    if not step.need(sorted(files) == ["left_a", "left_b", "right"], f"the render wrote {sorted(files)}"):
         return
-    ratio, expected = left / right, blender_left / blender_right
-    step.found.update({"character_left": round(left, 4), "character_right": round(right, 4), "ratio": round(ratio, 3),
-                       "blender_ratio": round(expected, 3)})
-    _ = step.need(ratio > 1.0 and abs(ratio - expected) <= RATIO_TOLERANCE,
-                  f"lit from the left, the head's halves are {left:.3f} (its left) and {right:.3f}: ratio {ratio:.3f}, "
-                  f"toon.shade's {expected:.3f}")
+    paths = {**files, **{f"blender_{side}": Path(path) for side, path in blender_shots.items()}}
+    step.found.update({"files": {k: str(v) for k, v in paths.items()}})
+    judge_render(step, dict(zip(paths, luminance(list(paths.values())), strict=True)))
 
 
 def toon(out: Path, project: Path, render: bool) -> list[Step]:
@@ -358,13 +412,14 @@ def _toon(folder: Path, project: Path, render: bool, begin: Callable[[str], Step
     if step.problems:
         return steps
     step = begin("import")
-    args = {"script": str(exported["script"]), "light": ",".join(str(v) for v in LIGHT)}
+    args = {"script": str(exported["script"]), "light": ",".join(str(v) for v in LIGHT),
+            "light_right": ",".join(str(v) for v in LIGHT_RIGHT)}
     if render:
         args["shots"] = str(folder / "shots")
     reports = run_in_ue(step, project_file, "check_toon_import.py", args)
     check_import(step, reports, contract, manifest)
     if render:
-        check_render(begin("render"), reports, Path(exported["blender_shot"]))
+        check_render(begin("render"), reports, cast(dict[str, str], exported["blender_shots"]))
     return steps
 
 

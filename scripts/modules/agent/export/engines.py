@@ -630,6 +630,11 @@ def _textures(textures: object, target: str, stem: str, folder: Path, preset: st
 
 #: UV maps an engine mesh may have (Unreal's MAX_MESH_TEXTURE_COORDS_MD, Blender's limit too).
 _MOST_UV_MAPS = 8
+#: UV channels M_AgentToon can read the face mask from (``tools/agent/unreal/build_toon_master.py``'s
+#: ``MASK_CHANNELS``): channels 0-3.
+_FACE_MASK_CHANNELS = 4
+#: ILM channels ``agent.toon`` reads (``ANIME_LIGHTMAP``'s R, G and A; B, metallic, it does not).
+_TOON_ILM_CHANNELS = ("specular_mask", "shadow_threshold", "ramp_id")
 
 
 @dataclass
@@ -652,8 +657,10 @@ def _toon_module() -> Any:
 def _toon_check(meshes: Sequence[bpy.types.Object], textures: object, target: str) -> tuple[_Toon, dict[str, str]]:
     """
     Check a toon export before anything is made: every mesh set up, the images the contract
-    needs on disk. Returns the plan, and the baked maps with ``face_sdf`` taken from the SDF
-    image's file when not given.
+    needs on disk (its ILM image too: the engine gets that file, as ``agent.toon`` shades with it,
+    so baked ILM channels may not be given as well), and the face mask within M_AgentToon's UV
+    channels. Returns the plan, and the baked maps with ``face_sdf`` taken from the SDF image's
+    file when not given.
     """
     if target != "UE5":
         raise ValueError(f"toon=True exports for UE5 only (the M_AgentToon master material), not {target}")
@@ -672,8 +679,13 @@ def _toon_check(meshes: Sequence[bpy.types.Object], textures: object, target: st
     primary = next((m for m in meshes if settings[m].sdf is not None and settings[m].face_group is not None), meshes[0])
     contract = cast(dict[str, Any], toon.contract(primary, target=target))
     for key, entry in cast(dict[str, dict[str, Any]], contract["textures"]).items():
-        if key in ("BaseColor", "ILM") or (key == "SDF" and "face_sdf" in maps):
+        if key == "BaseColor" or (key == "SDF" and "face_sdf" in maps):
             continue  # from the texture set
+        if key == "ILM":
+            given = [channel for channel in _TOON_ILM_CHANNELS if channel in maps]
+            if given:
+                raise ValueError(f"toon=True: textures {given} would replace the ILM image of {primary.name!r} that "
+                                 "agent.toon shades with: give the ILM as that image or as baked maps, not both")
         file = str(entry["file"])
         if not file or not Path(file).is_file():
             hint = " or pass its baked file as textures['face_sdf']" if key == "SDF" else ""
@@ -682,10 +694,11 @@ def _toon_check(meshes: Sequence[bpy.types.Object], textures: object, target: st
         if key == "SDF":
             maps["face_sdf"] = file
     if contract["flags"]["FaceSDF"]:
-        full = [m.name for m in meshes if len(cast(bpy.types.Mesh, m.data).uv_layers) >= _MOST_UV_MAPS]
+        full = [m.name for m in meshes if len(cast(bpy.types.Mesh, m.data).uv_layers) >= _FACE_MASK_CHANNELS]
         if full:
-            raise ValueError(f"toon=True: {', '.join(map(repr, full))} has {_MOST_UV_MAPS} UV maps already: the "
-                             "face mask needs one more")
+            raise ValueError(f"toon=True: {', '.join(map(repr, full))} has {_FACE_MASK_CHANNELS} UV maps or more: "
+                             f"the face mask needs a UV channel below {_FACE_MASK_CHANNELS} (M_AgentToon reads no "
+                             "further); remove a UV map")
     return _Toon(settings, primary, contract), maps
 
 
@@ -792,8 +805,9 @@ def _prepare_toon(session: _Session, toon: _Toon, pairs: Sequence[tuple[bpy.type
     session.toon = True
     if toon.contract["flags"]["FaceSDF"]:
         toon.mask_index = max(len(cast(bpy.types.Mesh, obj.data).uv_layers) for obj, _ in pairs)
-        if toon.mask_index >= _MOST_UV_MAPS:
-            raise ValueError(f"toon=True: a mesh has {_MOST_UV_MAPS} UV maps already: the face mask needs one more")
+        if toon.mask_index >= _FACE_MASK_CHANNELS:
+            raise ValueError(f"toon=True: a mesh has {toon.mask_index} UV maps: the face mask needs a UV channel "
+                             f"below {_FACE_MASK_CHANNELS} (M_AgentToon reads no further); remove a UV map")
     for obj, source in pairs:
         settings = toon.settings[source]
         _bake_outline_normals(session, obj, settings)
@@ -803,10 +817,12 @@ def _prepare_toon(session: _Session, toon: _Toon, pairs: Sequence[tuple[bpy.type
 
 def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path) -> dict[str, Any]:
     """The asset's toon contract with its own files (the texture set's, and copies of the other
-    images, added to ``textures``), written as ``<stem>.toon.json`` in ``staging``."""
+    images, added to ``textures``), written as ``<stem>.toon.json`` in ``staging``. A copy of the
+    toon's ILM image replaces the texture set's ILM."""
     source = cast(dict[str, dict[str, Any]], toon.contract["textures"])
-    files: dict[str, dict[str, Any]] = {"BaseColor": {"file": textures["BC"], "srgb": True},
-                                        "ILM": {"file": textures["ILM"], "srgb": False}}
+    files: dict[str, dict[str, Any]] = {"BaseColor": {"file": textures["BC"], "srgb": True}}
+    if "ILM" not in source:  # no ILM image: the texture set's, of baked channels or defaults
+        files["ILM"] = {"file": textures["ILM"], "srgb": False}
     if "SDF" in source:
         files["SDF"] = {"file": textures["SDF"], "srgb": False}
     for key, entry in source.items():
@@ -814,6 +830,10 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
             continue
         original = Path(str(entry["file"]))
         name = f"T_{stem}_{key}{original.suffix.lower() or '.png'}"
+        if key == "ILM":  # the texture set's ILM (each UDIM tile of it) gives way
+            for old in staging.glob(textures["ILM"].replace("<UDIM>", "[0-9][0-9][0-9][0-9]")):
+                if old.name != name:
+                    old.unlink()
         _ = shutil.copyfile(original, staging / name)
         textures[key] = name
         files[key] = {"file": name, "srgb": bool(entry["srgb"])}
@@ -1018,11 +1038,13 @@ def export_asset(
     :param toon: UE5 only. Export for the toon master material: every mesh needs
         ``agent.toon.setup``, and ``textures`` the baked maps (the face SDF's ``face_sdf``, else
         its image's file). The asset's contract is that of its first mesh with a face SDF, else
-        its first. In the files (not in the scene) each mesh, LOD levels too, carries its
-        smooth outline normals as its first colour set (``normals.smooth_normals_to_attribute``,
-        written as stored) and, for a face SDF, the face group's weight as the u of UV map
-        ``FaceMask``, at the contract's ``FaceMaskUV`` channel on every mesh (empty maps pad
-        up to it). Outline shells are never written, toon or not.
+        its first. Its ILM image, when it has one, is copied as ``_ILM`` (baked ILM channels
+        are then refused); every image it names must be saved. In the files (not in the scene)
+        each mesh, LOD levels too, carries its smooth outline normals as its first colour set
+        (``normals.smooth_normals_to_attribute``, written as stored) and, for a face SDF, the
+        face group's weight as the u of UV map ``FaceMask``, at the contract's ``FaceMaskUV``
+        channel on every mesh (empty maps pad up to it), which must be below 4: a face SDF needs
+        meshes with at most 3 UV maps. Outline shells are never written, toon or not.
     :return: The manifest, with ``manifest_path``: ``format``, ``target``, ``name``, ``kind``,
         ``blender``, ``fps``, ``units``, ``axes``, ``files``, ``lods``, ``collision``,
         ``sockets``, ``animations``, ``textures``, ``issues``, ``script`` for UE5, and ``toon``

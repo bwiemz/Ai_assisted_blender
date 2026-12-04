@@ -9,11 +9,12 @@ Import a toon export into Unreal Editor 5.9 with its own script and report what 
 
 - ``script``: the export's ``import_<name>.py`` (absolute). It runs here as it would from the
   editor's Python console.
-- ``shots``: optional; a folder for two screenshots of the head lit from its left
-  (``lit_left_a.png``, then ``lit_left_b.png`` ``GAP`` seconds later, so a reader can tell
-  whether shaders were still compiling), taken from a camera in front after ``wait`` seconds
-  (default 90), with the sun toward ``light`` ("x,y,z", default "1,0.3,0.4": from the head's
-  left). Without it, or when the editor cannot take one, the run ends after the import.
+- ``shots``: optional; a folder for three screenshots from a camera in front: the head lit
+  from its left, with the sun toward ``light`` ("x,y,z", default "1,0.3,0.4"), after ``wait``
+  seconds (default 90) as ``lit_left_a.png`` and ``GAP`` seconds later as ``lit_left_b.png`` (so
+  a reader can tell whether shaders were still compiling); then, ``TURN_WAIT`` seconds after the
+  sun turns toward ``light_right`` (default "-1,0.3,0.4"), ``lit_right.png``. Without it, or
+  when the editor cannot take one, the run ends after the import.
 
 Reports through ``AGENT_UE {json}`` log lines (``ue.results``):
 
@@ -37,8 +38,10 @@ from pathlib import Path
 import unreal
 
 LIBRARY = unreal.MaterialEditingLibrary
-#: Seconds between the two screenshots, and the most a screenshot may take.
+#: Seconds between the two screenshots lit from the left, and the most a screenshot may take.
 GAP, SHOT_TIMEOUT = 30.0, 120.0
+#: Seconds between turning the sun and the screenshot lit from the right.
+TURN_WAIT = 5.0
 
 
 def report(**values):
@@ -103,11 +106,12 @@ def read_mesh(mesh, kind):
 
 
 class Shots:
-    """Two screenshots of ``mesh`` lit from its left, taken on editor ticks, then quit."""
+    """Screenshots of ``mesh`` lit from its left (two) and its right, taken on editor ticks."""
 
-    def __init__(self, mesh, folder, wait, light):
-        self.folder, self.wait, self.light = folder, wait, light
-        self.files, self.task, self.taken_at = [], None, 0.0
+    def __init__(self, mesh, folder, wait, light, light_right):
+        self.folder, self.wait, self.light, self.light_right = folder, wait, light, light_right
+        self.files, self.task, self.taken_at, self.turned_at = [], None, 0.0, None
+        self.sun = None
         self.camera = self.stage(mesh)
         self.start = time.monotonic()
         # The -ExecutePythonScript runner quits the editor on the tick after the script returns,
@@ -124,9 +128,9 @@ class Shots:
         _ = actors.spawn_actor_from_object(mesh, unreal.Vector(0.0, 0.0, 0.0))
         bounds = mesh.get_bounds()
         target, radius = bounds.origin, bounds.sphere_radius
-        travel = unreal.Vector(-self.light[0], -self.light[1], -self.light[2])  # the way the light goes
         sun = actors.spawn_actor_from_class(unreal.DirectionalLight, target + unreal.Vector(0.0, 0.0, 4.0 * radius),
-                                            unreal.MathLibrary.make_rot_from_x(travel))
+                                            self.facing(self.light))
+        self.sun = sun
         light = sun.get_component_by_class(unreal.DirectionalLightComponent)
         light.set_mobility(unreal.ComponentMobility.MOVABLE)
         light.set_intensity(math.pi)  # the view's light colour is intensity / pi: 1, so the toon colour shows as is
@@ -141,6 +145,11 @@ class Shots:
         component.set_editor_property("constrain_aspect_ratio", False)
         report(step="stage", target=[target.x, target.y, target.z], radius=radius, exposure=exposure)
         return camera
+
+    @staticmethod
+    def facing(toward):
+        """The sun's rotation for a light toward ``toward`` (it travels the other way)."""
+        return unreal.MathLibrary.make_rot_from_x(unreal.Vector(-toward[0], -toward[1], -toward[2]))
 
     @staticmethod
     def fixed_exposure(actors):
@@ -161,7 +170,7 @@ class Shots:
             return False
 
     def shoot(self, label):
-        path = self.folder / f"lit_left_{label}.png"
+        path = self.folder / f"lit_{label}.png"
         if path.exists():
             path.unlink()
         self.files.append(path)
@@ -177,25 +186,30 @@ class Shots:
 
     def step(self):
         now = time.monotonic()
-        if not self.files:
-            if now - self.start >= self.wait:
-                self.shoot("a")
-            return
-        last = self.files[-1]
-        if not last.exists():
+        if self.files and not self.files[-1].exists():
             if now - self.taken_at > SHOT_TIMEOUT:
                 done = self.task is not None and self.task.is_task_done()
                 report(step="render", ok=False, files=[str(f) for f in self.files[:-1]],
-                       error=f"no offscreen device: {last.name} was not written in {SHOT_TIMEOUT:.0f} s "
+                       error=f"no offscreen device: {self.files[-1].name} was not written in {SHOT_TIMEOUT:.0f} s "
                              f"(task done: {done})")
                 self.finish()
             return
-        if len(self.files) == 1:
+        taken = len(self.files)
+        if taken == 0:
+            if now - self.start >= self.wait:
+                self.shoot("left_a")
+        elif taken == 1:
             if now - self.taken_at >= GAP:
-                self.shoot("b")
-            return
-        report(step="render", ok=True, files=[str(f) for f in self.files])
-        self.finish()
+                self.shoot("left_b")
+        elif taken == 2:
+            if self.turned_at is None:
+                self.sun.set_actor_rotation(self.facing(self.light_right), False)
+                self.turned_at = now
+            elif now - self.turned_at >= TURN_WAIT:
+                self.shoot("right")
+        else:
+            report(step="render", ok=True, files=[str(f) for f in self.files])
+            self.finish()
 
     def finish(self):
         unreal.unregister_slate_post_tick_callback(self.handle)
@@ -224,7 +238,8 @@ def main():
     folder = Path(shots)
     folder.mkdir(parents=True, exist_ok=True)
     light = [float(v) for v in argument("light", "1,0.3,0.4").split(",")]
-    return Shots(mesh, folder, float(argument("wait", "90")), light)
+    light_right = [float(v) for v in argument("light_right", "-1,0.3,0.4").split(",")]
+    return Shots(mesh, folder, float(argument("wait", "90")), light, light_right)
 
 
 try:

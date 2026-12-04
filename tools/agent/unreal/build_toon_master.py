@@ -83,6 +83,8 @@ _SHADE = """
 float3 N = normalize(Parameters.WorldNormal);
 float3 V = normalize(Parameters.CameraVector);
 float3 L = ResolvedView.DirectionalLightDirection;
+// The light's colour with its intensity (lux / pi), as a white lit surface facing it reflects: the
+// toon colour then sits at the scene's brightness under any exposure, physical sun or not.
 float3 light = ResolvedView.DirectionalLightColor.rgb;
 if (dot(L, L) < 1e-8) { L = float3(0.4, 0.6, 0.7); light = float3(1.0, 1.0, 1.0); }
 L = normalize(L);
