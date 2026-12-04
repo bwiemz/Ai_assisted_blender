@@ -139,7 +139,6 @@ def _reduce(values: np.ndarray) -> list[int]:
     return sorted(keep)
 
 
-@returns("frames", "shapes", "visemes", "keys")
 def _play(owner: bpy.types.Key, action: bpy.types.Action, slot: bpy.types.ActionSlot) -> None:
     """Make the shape keys play ``action`` through ``slot``."""
     animation = owner.animation_data or owner.animation_data_create()
@@ -165,6 +164,7 @@ def _replay(owner: bpy.types.Key, had: bool, action: bpy.types.Action | None,
         animation.action_slot = slot
 
 
+@returns("frames", "shapes", "visemes", "keys")
 def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_frame: int = 1, fps: float | None = None,
         intensity: float = 1.0, smoothing: float = 0.05, min_hold: float = 0.05,
         mapping: Mapping[str, Mapping[str, float]] | None = None, sound: str | None = None) -> dict[str, Any]:
