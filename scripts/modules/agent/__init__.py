@@ -46,6 +46,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``toon``        anime cel-shading look-dev: toon materials, inverted-hull outlines, one shared light
 - ``style``       style guides as data (palette, per-class budgets and proportions) and checks of assets
                   against them
+- ``eyes``        anime eyes: eye textures, eye surfaces closing a head's eye holes, gaze, highlight cards
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -74,6 +75,7 @@ if TYPE_CHECKING:
     from . import checkpoint as checkpoint
     from . import dense as dense
     from . import export as export
+    from . import eyes as eyes
     from . import face_sdf as face_sdf
     from . import foliage as foliage
     from . import garment as garment
@@ -157,6 +159,7 @@ SUBMODULES: tuple[str, ...] = (
     "shapes",
     "toon",
     "style",
+    "eyes",
 )
 
 
