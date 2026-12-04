@@ -8,18 +8,20 @@
 Multi-view diagnostic snapshots, rendered on the CPU (no GPU, window or scene changes).
 
 Modes: CLAY (back faces tinted red), NORMAL (object normal as colour), ATTRIBUTE (a float
-attribute on a blue-to-red ramp, or a colour attribute as stored), UV_CHECKER, ISLANDS, DEPTH.
+attribute on a blue-to-red ramp, or a colour attribute as stored), UV_CHECKER, ISLANDS, DEPTH,
+TOON (``agent.toon.shade``: each object's toon settings, lit from ``light``).
 Views use Blender axes: "front" looks along +Y (from -Y), "right" looks along -X (from +X),
 "top" looks down -Z, "three_quarter" is front-right at 45 degrees azimuth, 20 degrees up.
 """
 
 from __future__ import annotations
 
+import importlib
 import math
 import os
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 import _agent
@@ -38,11 +40,14 @@ from .schema import suggest
 from .skin import ROM_HUMANOID, BoneRotation, resolve_pose
 
 __all__ = (
+    "BACKGROUND",
     "MODES",
+    "SKIP_ATTRIBUTE",
     "VIEWS",
     "WIRE_MIN_EDGE_PX",
     "GBuffer",
     "MeshTables",
+    "bounds",
     "compare",
     "expressions",
     "gbuffer",
@@ -53,7 +58,11 @@ __all__ = (
     "view_pixels",
 )
 
-MODES: tuple[str, ...] = ("CLAY", "NORMAL", "ATTRIBUTE", "UV_CHECKER", "ISLANDS", "DEPTH")
+MODES: tuple[str, ...] = ("CLAY", "NORMAL", "ATTRIBUTE", "UV_CHECKER", "ISLANDS", "DEPTH", "TOON")
+
+#: A boolean point attribute: points where it is true are left out of every snapshot, with the
+#: triangles and edges that touch them (an outline shell, say).
+SKIP_ATTRIBUTE = "agent_snapshot_skip"
 
 #: View name -> (direction from the target to the camera, up vector).
 VIEWS: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]] = {
@@ -73,7 +82,9 @@ VIEWS: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]] 
 
 DEFAULT_VIEWS: tuple[str, ...] = ("front", "right", "back", "left", "top", "three_quarter")
 
-_BACKGROUND = (0.18, 0.18, 0.18, 1.0)
+#: The colour behind every view, linear RGBA (its bytes are 46, 46, 46, 255).
+BACKGROUND: tuple[float, float, float, float] = (0.18, 0.18, 0.18, 1.0)
+_BACKGROUND = BACKGROUND
 #: Wire lines are drawn at this opacity so dense meshes keep their shading readable.
 _WIRE_COLOR = (0.0, 0.0, 0.0, 0.55)
 
@@ -95,12 +106,45 @@ def _world_bounds(objects: Sequence[bpy.types.Object], depsgraph: bpy.types.Deps
     originals' matrices are stale until the depsgraph evaluates, e.g. right after a move).
     """
     evaluated = [obj.evaluated_get(depsgraph) for obj in objects]
-    corners = [obj.matrix_world @ Vector(c) for obj in evaluated for c in obj.bound_box]
+    corners = [obj.matrix_world @ c for obj in evaluated for c in _local_corners(obj)]
     lo = Vector((min(c.x for c in corners), min(c.y for c in corners), min(c.z for c in corners)))
     hi = Vector((max(c.x for c in corners), max(c.y for c in corners), max(c.z for c in corners)))
     centre = (lo + hi) * 0.5
     radius = max((hi - lo).length * 0.5, 1e-6)
     return centre, radius
+
+
+def _local_corners(obj_eval: bpy.types.Object) -> list[Vector]:
+    """
+    The evaluated object's bounding box corners in object space, leaving out points flagged
+    ``SKIP_ATTRIBUTE`` (read from the evaluated mesh only when it has that attribute).
+    """
+    data = obj_eval.data
+    if isinstance(data, bpy.types.Mesh) and len(data.vertices) and data.attributes.get(SKIP_ATTRIBUTE) is not None:
+        flags = data.attributes[SKIP_ATTRIBUTE]
+        skip = np.zeros(len(data.vertices), dtype=np.bool_)
+        if isinstance(flags, bpy.types.BoolAttribute) and flags.domain == 'POINT':
+            flags.data.foreach_get("value", skip)
+        if not skip.all():
+            co = np.empty(len(data.vertices) * 3, dtype=np.float64)
+            data.vertices.foreach_get("co", co)
+            kept = co.reshape(-1, 3)[~skip]
+            lo, hi = kept.min(axis=0), kept.max(axis=0)
+            return [Vector((x, y, z)) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+    return [Vector(c) for c in obj_eval.bound_box]
+
+
+def bounds(objects: Iterable[bpy.types.Object | str]) -> tuple[list[float], list[float]]:
+    """
+    The world bounding box views frame the evaluated objects on (outline shells and other
+    ``SKIP_ATTRIBUTE`` points left out): (lo, hi). With ``view_matrices`` it gives a view's
+    matrices.
+    """
+    objs = _resolve(objects)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    evaluated = [obj.evaluated_get(depsgraph) for obj in objs]
+    corners = [obj.matrix_world @ c for obj in evaluated for c in _local_corners(obj)]
+    return ([min(c[k] for c in corners) for k in range(3)], [max(c[k] for c in corners) for k in range(3)])
 
 
 def _cross(a: Vector, b: Vector) -> Vector:
@@ -210,6 +254,7 @@ def view_pixels(
     wire: bool = False,
     attribute: str | None = None,
     uv_map: str | None = None,
+    light: Sequence[float] | None = None,
 ) -> np.ndarray:
     """
     Render one view of the evaluated objects.
@@ -217,9 +262,11 @@ def view_pixels(
     :param wire: Draw mesh edges on top (depth tested), except on meshes whose edges are shorter
         than ``WIRE_MIN_EDGE_PX`` on screen (the median), or more than the view has pixels:
         their wire would cover them, so they are drawn shaded only.
+    :param light: For TOON: the direction toward the light, in world space (default
+        ``agent.toon``'s). TOON draws no wire: its outlines are its own.
     :return: uint8 array of shape (size, size, 4), rows bottom first (Blender pixel order).
     """
-    return _render(objects, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map)[0]
+    return _render(objects, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map, light=light)[0]
 
 
 def _render(
@@ -233,6 +280,7 @@ def _render(
     uv_map: str | None,
     framing: Sequence[bpy.types.Object] | None = None,
     depth_out: np.ndarray | None = None,
+    light: Sequence[float] | None = None,
 ) -> tuple[np.ndarray, dict[str, float | None]]:
     """
     ``view_pixels``, and the objects whose wire was too dense to draw: name -> the median edge
@@ -244,11 +292,19 @@ def _render(
     _ = _check_name("mode", mode, MODES, "mode")
     objs, depsgraph, view_matrix, projection = _frame(objects, view, framing)
 
-    color = np.empty((size, size, 4), dtype=np.uint8)
-    color[:, :] = [round(c * 255) for c in _BACKGROUND]
     depth = np.full(size * size, np.inf, dtype=np.float32) if depth_out is None else depth_out
     if depth.shape != (size * size,) or depth.dtype != np.float32:
         raise ValueError(f"depth_out must be a float32 array of {size * size}, not {depth.dtype} {depth.shape}")
+    if mode == "TOON":
+        # agent.toon builds on this module, so it is loaded when first needed, not imported.
+        toon = importlib.import_module(".toon", __package__)
+        buffer = _draw_gbuffer(objs, depsgraph, view_matrix, projection, size, (toon.FACE_ATTRIBUTE,))
+        np.minimum(depth, buffer.depth.ravel(), out=depth)
+        shaded: np.ndarray = toon.shade(buffer) if light is None else toon.shade(buffer, light=light)
+        return shaded, {}
+
+    color = np.empty((size, size, 4), dtype=np.uint8)
+    color[:, :] = [round(c * 255) for c in _BACKGROUND]
     wire_skipped: dict[str, float | None] = {}
     for index, obj in enumerate(objs):
         obj_eval = obj.evaluated_get(depsgraph)
@@ -283,6 +339,7 @@ def _render(
                 color_buffer=color,
                 depth_buffer=depth,
                 id_seed=index,
+                skip_attribute=SKIP_ATTRIBUTE,
             )
         finally:
             obj_eval.to_mesh_clear()
@@ -324,9 +381,41 @@ class MeshTables:
     material_indices: npt.NDArray[np.int32]
     #: UV map name -> per-corner UVs, (C, 2).
     uv_maps: Mapping[str, npt.NDArray[np.float32]]
+    #: The active UV map, None without UV maps.
+    active_uv: str | None = None
+    #: Attributes ``gbuffer`` was asked for: name -> (domain, values), one row per element of
+    #: the domain ('POINT', 'CORNER' or 'FACE').
+    attributes: Mapping[str, tuple[str, npt.NDArray[np.float64]]] = field(default_factory=dict[str, Any])
 
 
-def _mesh_tables(name: str, matrix_world: Matrix, mesh: bpy.types.Mesh | None) -> MeshTables:
+#: Attribute data types ``gbuffer`` reads: type -> (``foreach_get`` property, components).
+_ATTRIBUTE_READS: dict[str, tuple[str, int]] = {
+    'FLOAT': ("value", 1), 'INT': ("value", 1), 'INT8': ("value", 1), 'BOOLEAN': ("value", 1),
+    'FLOAT2': ("vector", 2), 'FLOAT_VECTOR': ("vector", 3), 'FLOAT_COLOR': ("color", 4), 'BYTE_COLOR': ("color", 4),
+}
+_ATTRIBUTE_DOMAINS = ('POINT', 'CORNER', 'FACE')
+
+
+def _read_attribute(mesh: bpy.types.Mesh, name: str) -> tuple[str, npt.NDArray[np.float64]] | None:
+    """(domain, values) of attribute ``name``, None when the mesh has none of that name."""
+    attribute = mesh.attributes.get(name)
+    if attribute is None:
+        return None
+    read = _ATTRIBUTE_READS.get(attribute.data_type)
+    if read is None or attribute.domain not in _ATTRIBUTE_DOMAINS:
+        raise ValueError(f"attributes: {name!r} on {mesh.name!r} is a {attribute.data_type} on {attribute.domain}; "
+                         f"readable are {', '.join(_ATTRIBUTE_READS)} on {', '.join(_ATTRIBUTE_DOMAINS)}")
+    prop, width = read
+    count = len(attribute.data)
+    out = np.empty(count * width, dtype=np.bool_ if attribute.data_type == 'BOOLEAN' else np.float64)
+    if count:
+        attribute.data.foreach_get(prop, out)
+    values = out.astype(np.float64)
+    return attribute.domain, values.reshape(-1, width) if width > 1 else values
+
+
+def _mesh_tables(name: str, matrix_world: Matrix, mesh: bpy.types.Mesh | None,
+                 attributes: Sequence[str] = ()) -> MeshTables:
     """Copy what ``GBuffer`` needs out of an evaluated mesh (None: an object that gave no mesh)."""
     def ints(count: int, collection: Any, prop: str, width: int = 1) -> npt.NDArray[np.int32]:
         out = np.empty(count * width, dtype=np.int32)
@@ -357,6 +446,8 @@ def _mesh_tables(name: str, matrix_world: Matrix, mesh: bpy.types.Mesh | None) -
         corner_normals=floats(len(mesh.corner_normals), mesh.corner_normals, "vector", 3),
         material_indices=ints(len(mesh.polygons), mesh.polygons, "material_index"),
         uv_maps={layer.name: floats(corners, layer.uv, "vector", 2) for layer in mesh.uv_layers},
+        active_uv=mesh.uv_layers.active.name if mesh.uv_layers.active is not None else None,
+        attributes={n: read for n in attributes if (read := _read_attribute(mesh, n)) is not None},
     )
 
 
@@ -415,6 +506,22 @@ class GBuffer:
         out[mask] = data[tables.tri_faces[self.tri[mask]]]
         return out
 
+    def attribute(self, index: int, name: str) -> npt.NDArray[np.float64] | None:
+        """
+        Attribute ``name`` of object ``index`` at its pixels, interpolated as its domain needs
+        (NaN off the object); None when ``gbuffer`` was not asked for it or the evaluated mesh has
+        none of that name.
+        """
+        found = self.meshes[self._index(index)].attributes.get(name)
+        if found is None:
+            return None
+        domain, values = found
+        if domain == 'POINT':
+            return self.point_values(index, values)
+        if domain == 'CORNER':
+            return self.corner_values(index, values)
+        return self.face_values(index, values)
+
     def world_positions(self) -> npt.NDArray[np.float64]:
         """The world-space position drawn at each pixel, (H, W, 3); NaN where nothing is drawn."""
         out = np.full((*self.tri.shape, 3), np.nan)
@@ -449,7 +556,8 @@ class GBuffer:
         return out
 
 
-def gbuffer(objects: Iterable[bpy.types.Object | str], view: str = "front", *, size: int = 384) -> GBuffer:
+def gbuffer(objects: Iterable[bpy.types.Object | str], view: str = "front", *, size: int = 384,
+            attributes: Sequence[str] = ()) -> GBuffer:
     """
     The visibility buffer of one view of the evaluated objects, framed as ``view_pixels`` frames
     them, for shading on the CPU (``toon.shade``) or reading mesh values per pixel. The scene is
@@ -457,9 +565,23 @@ def gbuffer(objects: Iterable[bpy.types.Object | str], view: str = "front", *, s
 
     :param objects: Objects or names; those without geometry are left out, as ``view_pixels`` does.
     :param size: Width and height in pixels, 32 to 4096.
+    :param attributes: Attribute names to keep for ``GBuffer.attribute`` (point, corner or face
+        domain; numbers, vectors or colours). A mesh without one simply has none.
+    :raises ValueError: For an attribute ``GBuffer.attribute`` cannot read (an edge domain, a
+        matrix, ...).
     """
     size = _check_size(size)
+    names = cast(object, attributes)  # callers send any JSON
+    if isinstance(names, str) or not isinstance(names, Sequence) or \
+            not all(isinstance(n, str) for n in names):
+        raise TypeError(f"attributes must be a list of attribute names, not {attributes!r}")
     objs, depsgraph, view_matrix, projection = _frame(objects, view, None)
+    return _draw_gbuffer(objs, depsgraph, view_matrix, projection, size, attributes)
+
+
+def _draw_gbuffer(objs: Sequence[bpy.types.Object], depsgraph: bpy.types.Depsgraph, view_matrix: Matrix,
+                  projection: Matrix, size: int, attributes: Sequence[str] = ()) -> GBuffer:
+    """``gbuffer`` for objects already resolved and framed."""
     pixels = size * size
     tri = np.full(pixels, -1, dtype=np.int32)
     bary = np.zeros(pixels * 2, dtype=np.float32)
@@ -476,8 +598,9 @@ def gbuffer(objects: Iterable[bpy.types.Object | str], view: str = "front", *, s
             object_to_view = view_matrix @ obj_eval.matrix_world
             _ = _agent.raster_view(mesh, _flatten(projection @ object_to_view), size, size, "DEPTH",
                                    view_matrix=_flatten(object_to_view), depth_buffer=depth, tri_buffer=tri,
-                                   bary_buffer=bary, object_buffer=ids, id_seed=index)
-            meshes.append(_mesh_tables(obj.name, obj_eval.matrix_world, mesh))
+                                   bary_buffer=bary, object_buffer=ids, id_seed=index,
+                                   skip_attribute=SKIP_ATTRIBUTE)
+            meshes.append(_mesh_tables(obj.name, obj_eval.matrix_world, mesh, attributes))
         finally:
             obj_eval.to_mesh_clear()
     return GBuffer(tri=tri.reshape(size, size), bary=bary.reshape(size, size, 2), object=ids.reshape(size, size),
@@ -514,6 +637,7 @@ def multiview(
     attribute: str | None = None,
     uv_map: str | None = None,
     filepath: str | None = None,
+    light: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """
     Render a contact sheet: one row per mode, one column per view, each cell ``size`` pixels.
@@ -524,6 +648,7 @@ def multiview(
     :param wire: Draw mesh edges on top (depth tested), except, in each view, on meshes whose
         edges are shorter than ``WIRE_MIN_EDGE_PX`` on screen (the median), or more than a cell
         has pixels: their wire would cover them, so they are drawn shaded only.
+    :param light: For TOON: the direction toward the light, as ``view_pixels`` takes it.
     :param filepath: PNG path; default ``<bpy.app.tempdir>/agent_snapshot_<n>.png``.
     :return: {"filepath", "width", "height", "cells": [[view, mode], ...], "wire_skipped": [names],
         "wire_notes": {name: {"median_edge_px", "views_skipped": [views]}}} with cells in reading
@@ -544,7 +669,7 @@ def multiview(
     for r, mode in enumerate(modes):
         for c, view in enumerate(views):
             cell, skipped = _render(
-                objs, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map)
+                objs, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map, light=light)
             for name, median in skipped.items():
                 if name not in wire_skipped:
                     wire_skipped.append(name)
@@ -570,7 +695,7 @@ def multiview(
 
 #: The keys a ``sheet`` panel may have.
 PANEL_KEYS = ("objects", "view", "mode", "label", "armature", "pose", "shape_keys", "frame", "wire", "attribute",
-              "uv_map")
+              "uv_map", "light")
 #: Expression sheets show at most this many shape keys.
 _MAX_EXPRESSIONS = 24
 _LABEL_COLOR = (0.95, 0.95, 0.95, 1.0)
@@ -727,7 +852,7 @@ def sheet(panels: Sequence[Mapping[str, Any]], *, columns: int | None = None, si
       degrees or anatomical motions), or a name from ``skin.ROM_HUMANOID``; other bones go to rest;
     - ``shape_keys``: ``{name: value}`` on the panel's objects;
     - ``frame``: the scene frame;
-    - ``wire`` (default False), ``attribute`` and ``uv_map``, as for ``multiview``.
+    - ``wire`` (default False), ``attribute``, ``uv_map`` and ``light``, as for ``multiview``.
 
     Pose, shape keys and frame are applied for their panel only and put back exactly afterwards.
 
@@ -771,7 +896,7 @@ def _render_panels(panels: Sequence[Mapping[str, Any]], cell_size: int, framing:
         with _panel_state(panel, objs, what):
             pixels, _skipped = _render(objs, view, mode, size=cell_size, wire=bool(panel.get("wire", False)),
                                        attribute=panel.get("attribute"), uv_map=panel.get("uv_map"),
-                                       framing=framing)
+                                       framing=framing, light=panel.get("light"))
         cells.append(_label_cell(pixels, label, cell_size))
         labels.append(label)
     return cells, labels
@@ -780,7 +905,8 @@ def _render_panels(panels: Sequence[Mapping[str, Any]], cell_size: int, framing:
 @returns("filepath", "width", "height", "panels")
 def poses(mesh_obj: bpy.types.Object | str | Sequence[bpy.types.Object | str], armature_obj: bpy.types.Object | str,
           poses: Mapping[str, Mapping[str, Any]] | None = None, *, views: Sequence[str] = ("front",),
-          mode: str = "CLAY", size: int = 320, filepath: str | None = None) -> dict[str, Any]:
+          mode: str = "CLAY", size: int = 320, filepath: str | None = None,
+          light: Sequence[float] | None = None) -> dict[str, Any]:
     """
     A sheet of the skinned mesh in each pose: one row per pose, one column per view (with one
     view, up to five poses a row). Labels read ``"<pose> <view>"``.
@@ -788,6 +914,7 @@ def poses(mesh_obj: bpy.types.Object | str | Sequence[bpy.types.Object | str], a
     :param mesh_obj: The skinned mesh, or several objects (body, clothes) drawn together.
     :param poses: ``{name: {bone: rotation}}`` as ``skin.check_deformation`` takes them; None for
         ``ROM_HUMANOID``.
+    :param light: For ``mode="TOON"``: the direction toward the light, as ``view_pixels`` takes it.
     :return: As ``sheet``.
     :raises ValueError: For bones the armature lacks (``ROM_HUMANOID`` needs the UE5 humanoid bones).
     """
@@ -798,7 +925,7 @@ def poses(mesh_obj: bpy.types.Object | str | Sequence[bpy.types.Object | str], a
     if not chosen:
         raise ValueError("poses is empty")
     panels = [{"objects": objects, "armature": rig, "pose": rotations, "view": view, "mode": mode,
-               "label": f"{name} {view}"} for name, rotations in chosen.items() for view in views]
+               "label": f"{name} {view}", "light": light} for name, rotations in chosen.items() for view in views]
     if not panels:
         raise ValueError("views is empty")
     columns = len(views) if len(views) > 1 else min(5, len(panels))
@@ -807,12 +934,15 @@ def poses(mesh_obj: bpy.types.Object | str | Sequence[bpy.types.Object | str], a
 
 @returns("filepath", "width", "height", "panels", "omitted")
 def expressions(obj: bpy.types.Object | str, shapes: Sequence[str] | Mapping[str, float] | None = None, *,
-                view: str = "front", size: int = 256, filepath: str | None = None) -> dict[str, Any]:
+                view: str = "front", size: int = 256, filepath: str | None = None, mode: str = "CLAY",
+                light: Sequence[float] | None = None) -> dict[str, Any]:
     """
     A sheet of facial expressions: one cell per shape key, set alone (every other key at 0).
 
     :param shapes: Names (each at 1.0), ``{name: value}``, or None for every key but the basis
         (at most 24; the rest are listed in ``omitted``).
+    :param mode: From ``MODES``; TOON shows the expressions in the toon look.
+    :param light: For TOON: the direction toward the light, as ``view_pixels`` takes it.
     :return: As ``sheet``, plus ``omitted``: the keys left out. Labels are the key's name, with
         its value when that is not 1.
     :raises ValueError: The object has no shape keys, or an unknown key name.
@@ -838,7 +968,8 @@ def expressions(obj: bpy.types.Object | str, shapes: Sequence[str] | Mapping[str
             raise ValueError(f"{target.name!r} has no shape key {name!r}{suggest(name, names)}")
     if not chosen:
         raise ValueError("shapes is empty")
-    panels = [{"objects": [target], "view": view, "label": name if value == 1.0 else f"{name} {value:g}",
+    panels = [{"objects": [target], "view": view, "mode": mode, "light": light,
+               "label": name if value == 1.0 else f"{name} {value:g}",
                "shape_keys": {**dict.fromkeys(names, 0.0), name: value}} for name, value in chosen.items()]
     info = dict(sheet(panels, columns=min(6, len(panels)), size=size, title=f"Expressions: {target.name}",
                       filepath=filepath))

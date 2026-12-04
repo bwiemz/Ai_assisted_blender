@@ -132,6 +132,7 @@ static void clip_triangle_range(const Span<float4> clip,
                                 const Span<ScreenVert> sv,
                                 const Span<int3> tris,
                                 const Span<int> corner_verts,
+                                const Span<bool> skip,
                                 const IndexRange range,
                                 const int width,
                                 const int height,
@@ -145,6 +146,10 @@ static void clip_triangle_range(const Span<float4> clip,
       inside += sv[v[k]].valid;
     }
     if (inside == 0 || inside == 3) {
+      continue;
+    }
+    /* Skipped points are marked invalid too; a triangle touching one is not drawn at all. */
+    if (!skip.is_empty() && (skip[v[0]] || skip[v[1]] || skip[v[2]])) {
       continue;
     }
     /* Sutherland-Hodgman against the near plane: at most 4 vertices. */
@@ -198,6 +203,7 @@ static Vector<ClippedTri> clip_triangles(const Span<float4> clip,
                                          const Span<ScreenVert> sv,
                                          const Span<int3> tris,
                                          const Span<int> corner_verts,
+                                         const Span<bool> skip,
                                          const int width,
                                          const int height)
 {
@@ -210,6 +216,7 @@ static Vector<ClippedTri> clip_triangles(const Span<float4> clip,
           sv,
           tris,
           corner_verts,
+          skip,
           tris.index_range().slice(chunk * TRI_CHUNK,
                                    std::min(TRI_CHUNK, tris.size() - chunk * TRI_CHUNK)),
           width,
@@ -465,6 +472,7 @@ static bool clip_segment_2d(
 static void draw_wire(const Span<float4> clip,
                       const Span<ScreenVert> sv,
                       const Span<int2> edges,
+                      const Span<bool> skip,
                       const VisBuffer &vb,
                       const float4 &color,
                       MutableSpan<uchar> pixels)
@@ -474,6 +482,9 @@ static void draw_wire(const Span<float4> clip,
   const float opacity = std::clamp(color.w, 0.0f, 1.0f);
   const float3 rgb(color.x, color.y, color.z);
   for (const int2 edge : edges) {
+    if (!skip.is_empty() && (skip[edge[0]] || skip[edge[1]])) {
+      continue;
+    }
     ScreenVert a = sv[edge[0]];
     ScreenVert b = sv[edge[1]];
     if (!a.valid && !b.valid) {
@@ -565,7 +576,7 @@ PyDoc_STRVAR(
     ".. function:: raster_view(mesh, matrix, width, height, mode, *, view_matrix=None, "
     "attribute=None, uv_map=None, wire=False, wire_color=(0, 0, 0, 1), "
     "background=(0.18, 0.18, 0.18, 1), color_buffer=None, depth_buffer=None, id_seed=0, "
-    "tri_buffer=None, bary_buffer=None, object_buffer=None)\n"
+    "tri_buffer=None, bary_buffer=None, object_buffer=None, skip_attribute=None)\n"
     "\n"
     "   Rasterize a diagnostic view of a mesh on the CPU.\n"
     "\n"
@@ -585,10 +596,14 @@ PyDoc_STRVAR(
     "   :arg tri_buffer: Optional writable int32 buffer (width*height): the ``loop_triangles`` "
     "index drawn at each pixel. Like the other buffers it is written only where this mesh is "
     "drawn (passes the depth test), so initialise it to -1.\n"
-    "   :arg bary_buffer: Optional writable float32 buffer (width*height*2): the perspective-correct "
-    "weights of the drawn triangle's 2nd and 3rd corners (the 1st is 1 - both).\n"
+    "   :arg bary_buffer: Optional writable float32 buffer (width*height*2): the "
+    "perspective-correct weights of the drawn triangle's 2nd and 3rd corners (the 1st is 1 - "
+    "both).\n"
     "   :arg object_buffer: Optional writable int32 buffer (width*height): ``id_seed`` where this "
     "mesh is drawn; initialise it to -1.\n"
+    "   :arg skip_attribute: A boolean point attribute: triangles and edges touching a point "
+    "where it is true are not drawn (an outline shell, say). A mesh without it draws "
+    "everything.\n"
     "   :return: RGBA8 pixels, rows bottom first, or None when ``color_buffer`` is given.\n"
     "   :rtype: bytes | None\n");
 static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *kw)
@@ -603,6 +618,7 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
   PyObject *py_wire_color = nullptr, *py_background = nullptr;
   PyObject *py_color_buffer = Py_None, *py_depth_buffer = Py_None;
   PyObject *py_tri_buffer = Py_None, *py_bary_buffer = Py_None, *py_object_buffer = Py_None;
+  const char *skip_attribute = nullptr;
   static const char *kwlist[] = {"mesh",
                                  "matrix",
                                  "width",
@@ -620,10 +636,11 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
                                  "tri_buffer",
                                  "bary_buffer",
                                  "object_buffer",
+                                 "skip_attribute",
                                  nullptr};
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kw,
-                                   "OOiis|$OzzpOOOOiOOO:raster_view",
+                                   "OOiis|$OzzpOOOOiOOOz:raster_view",
                                    const_cast<char **>(kwlist),
                                    &py_mesh,
                                    &py_matrix,
@@ -641,7 +658,8 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
                                    &id_seed,
                                    &py_tri_buffer,
                                    &py_bary_buffer,
-                                   &py_object_buffer))
+                                   &py_object_buffer,
+                                   &skip_attribute))
   {
     return nullptr;
   }
@@ -726,6 +744,18 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
     uvs.emplace(uv_varray);
   }
 
+  /* Points not to draw (an outline shell, say): a mesh without the attribute skips nothing. */
+  std::optional<VArraySpan<bool>> skip_span;
+  if (skip_attribute != nullptr && attributes.contains(skip_attribute)) {
+    const VArray<bool> skip_varray = *attributes.lookup<bool>(skip_attribute,
+                                                              bke::AttrDomain::Point);
+    if (!skip_varray) {
+      return value_error("attribute '%s' cannot be read as a boolean per point", skip_attribute);
+    }
+    skip_span.emplace(skip_varray);
+  }
+  const Span<bool> skip_points = skip_span ? Span<bool>(*skip_span) : Span<bool>();
+
   const int64_t num_pixels = int64_t(width) * height;
   PyBuf color_buf, depth_buf;
   const bool use_color_buffer = py_color_buffer != Py_None;
@@ -772,9 +802,13 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
       for (const int v : range) {
         clip[v] = matrix * float4(positions[v], 1.0f);
         sv[v] = project(clip[v], width, height);
+        if (!skip_points.is_empty() && skip_points[v]) {
+          sv[v].valid = false;
+        }
       }
     });
-    const Vector<ClippedTri> clipped = clip_triangles(clip, sv, tris, corner_verts, width, height);
+    const Vector<ClippedTri> clipped = clip_triangles(
+        clip, sv, tris, corner_verts, skip_points, width, height);
 
     VisBuffer vb{width,
                  height,
@@ -930,7 +964,7 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
     });
 
     if (wire) {
-      draw_wire(clip, sv, mesh->edges(), vb, wire_color, pixels);
+      draw_wire(clip, sv, mesh->edges(), skip_points, vb, wire_color, pixels);
     }
   }
   Py_END_ALLOW_THREADS;

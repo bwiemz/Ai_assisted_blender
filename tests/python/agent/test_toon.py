@@ -9,7 +9,10 @@
 import dataclasses
 import json
 import math
+import os
+import tempfile
 import unittest
+from collections.abc import Sequence
 from typing import override
 
 import agent
@@ -245,3 +248,165 @@ def sun_object() -> bpy.types.Object:
     bpy.context.scene.collection.objects.link(obj)
     return obj
 
+
+BACKGROUND = np.array([46, 46, 46, 255], dtype=np.uint8)
+
+
+def srgb8(linear: Sequence[float]) -> np.ndarray:
+    """A linear colour's RGB as 8-bit sRGB (Blender's Standard view)."""
+    out: list[int] = []
+    for value in linear[:3]:
+        c = min(max(float(value), 0.0), 1.0)
+        out.append(round(255.0 * (12.92 * c if c <= 0.0031308 else 1.055 * c ** (1.0 / 2.4) - 0.055)))
+    return np.array(out, dtype=np.uint8)
+
+
+def erode(mask: np.ndarray, steps: int) -> np.ndarray:
+    """``mask`` shrunk by ``steps`` pixels (4-neighbourhood; outside the image counts as empty)."""
+    out = mask.copy()
+    for _ in range(steps):
+        padded = np.pad(out, 1)
+        out = out & padded[:-2, 1:-1] & padded[2:, 1:-1] & padded[1:-1, :-2] & padded[1:-1, 2:]
+    return out
+
+
+def components(mask: np.ndarray) -> int:
+    """Connected regions of ``mask`` (4-neighbourhood)."""
+    seen = np.zeros_like(mask)
+    count = 0
+    height, width = mask.shape
+    for start in zip(*np.nonzero(mask), strict=True):
+        if seen[start]:
+            continue
+        count += 1
+        stack = [start]
+        seen[start] = True
+        while stack:
+            r, c = stack.pop()
+            for nr, nc in ((r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1)):
+                if 0 <= nr < height and 0 <= nc < width and mask[nr, nc] and not seen[nr, nc]:
+                    seen[nr, nc] = True
+                    stack.append((nr, nc))
+    return count
+
+
+def multiply(a: Sequence[float], b: Sequence[float]) -> tuple[float, ...]:
+    return tuple(x * y for x, y in zip(a, b, strict=True))
+
+
+class ToonViewTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_toon_sphere_two_tones(self) -> None:
+        obj = sphere(32, 16)
+        bpy.ops.object.shade_smooth()
+        settings = agent.toon.setup(obj, shadow_softness=0.0)
+        assert not isinstance(settings.base_color, str)
+        px = agent.snapshot.view_pixels([obj], "front", "TOON", size=128, light=(-1.0, 0.0, 0.0))
+        self.assertEqual(px.shape, (128, 128, 4))
+        covered = agent.snapshot.gbuffer([obj], "front", size=128).mask(0)
+        np.testing.assert_array_equal(np.any(px != BACKGROUND, axis=2), covered)
+
+        lit = np.all(px[..., :3] == srgb8(settings.base_color), axis=2)
+        shadow = np.all(px[..., :3] == srgb8(multiply(settings.base_color, settings.shadow_tint)), axis=2)
+        self.assertGreater(int(lit.sum()), 1000)
+        self.assertGreater(int(shadow.sum()), 1000)
+        # Lit from -X, which is the left of the front view.
+        self.assertGreater(lit[:, :64].sum() / lit.sum(), 0.9)
+        interior = erode(covered, 2)
+        self.assertLessEqual(len(np.unique(px[interior][:, :3], axis=0)), 3)
+        border = covered & ~erode(covered, 1)
+        np.testing.assert_array_equal(px[border][:, :3], np.broadcast_to(srgb8(settings.outline_color),
+                                                                          (int(border.sum()), 3)))
+
+    def test_toon_face_sdf(self) -> None:
+        head = agent.retopo.anime_head(subdivisions=1)
+        image = agent.face_sdf.bake(head, size=256, face_group="face")
+        settings = agent.toon.setup(head, sdf=image.name, face_group="face", shadow_softness=0.0)
+        # The template's face is projected onto the right of its UV map, not centred on u = 0.5.
+        assert settings.sdf_mirror_u is not None
+        self.assertGreater(settings.sdf_mirror_u, 0.6)
+        self.assertLess(settings.sdf_mirror_u, 0.8)
+        assert not isinstance(settings.base_color, str)
+        lit_colour = srgb8(settings.base_color)
+        size = 192
+        gb = agent.snapshot.gbuffer([head], "front", size=size, attributes=(agent.toon.FACE_ATTRIBUTE,))
+        weights = gb.attribute(0, agent.toon.FACE_ATTRIBUTE)
+        assert weights is not None
+        face = erode(np.nan_to_num(weights) > 0.5, 2)
+        right = np.zeros_like(face)
+        right[:, size // 2 + 2:] = True  # +X, the character's left, is the right of the front view
+        for azimuth, side in ((45.0, right), (-45.0, np.fliplr(right))):
+            a = math.radians(azimuth)
+            px = agent.snapshot.view_pixels([head], "front", "TOON", size=size,
+                                            light=(math.sin(a), -math.cos(a), 0.0))
+            lit = np.all(px[..., :3] == lit_colour, axis=2)
+            on_side = face & side
+            self.assertGreater(int(on_side.sum()), 200)
+            self.assertGreaterEqual(lit[on_side].sum() / on_side.sum(), 0.6, f"azimuth {azimuth}")
+            self.assertLessEqual(components(face & ~lit), 2, f"azimuth {azimuth}: speckled shadow")
+
+    def test_toon_view_defaults(self) -> None:
+        no_uvs = cube()
+        mesh = no_uvs.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        mesh.uv_layers.remove(mesh.uv_layers[0])
+        ilm = bpy.data.images.new("ilm", 4, 4)
+        _ = agent.toon.setup(no_uvs, ilm=ilm.name)
+        two_uvs = sphere()
+        sphere_mesh = two_uvs.data
+        assert isinstance(sphere_mesh, bpy.types.Mesh)
+        _ = sphere_mesh.uv_layers.new(name="Second")
+        _ = agent.toon.setup(two_uvs, uv_map="Second", base_color=ilm.name)
+        bpy.ops.mesh.primitive_plane_add(location=(3.0, 0.0, 0.0))
+        plain = bpy.context.active_object
+        assert plain is not None
+        empty_mesh = bpy.data.objects.new("EmptyMesh", bpy.data.meshes.new("EmptyMesh"))
+        empty = bpy.data.objects.new("Empty", None)
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.collection.objects.link(empty_mesh)
+        scene.collection.objects.link(empty)
+        everything = [no_uvs, two_uvs, plain, empty_mesh, empty]
+        for objects in [[obj] for obj in everything] + [everything]:
+            outcomes: list[object] = []
+            for mode in ("CLAY", "TOON"):
+                try:
+                    outcomes.append(agent.snapshot.view_pixels(objects, "three_quarter", mode, size=64).shape)
+                except ValueError as ex:
+                    outcomes.append(type(ex))
+            self.assertEqual(outcomes[0], outcomes[1], [o.name for o in objects])
+        info = agent.snapshot.multiview(everything, views=("front", "top"), modes=("TOON",), size=64,
+                                        filepath=os.path.join(tempfile.mkdtemp(), "m.png"), light=(0.0, -1.0, 0.0))
+        self.assertEqual(info["cells"], [["front", "TOON"], ["top", "TOON"]])
+
+    def test_snapshots_skip_the_outline_shell(self) -> None:
+        obj = sphere()
+        before = agent.snapshot.view_pixels([obj], "front", "CLAY", size=64)
+        _ = agent.toon.setup(obj, outline_width=0.1)
+        np.testing.assert_array_equal(agent.snapshot.view_pixels([obj], "front", "CLAY", size=64), before)
+
+    def test_light_sweep_sheet(self) -> None:
+        obj = sphere()
+        _ = agent.toon.setup(obj)
+        info = agent.toon.light_sweep([obj], size=64, filepath=os.path.join(tempfile.mkdtemp(), "sweep.png"))
+        self.assertEqual(info["panels"], ["light -90°", "light -45°", "light 0°", "light 45°", "light 90°"])
+        self.assertTrue(os.path.exists(info["filepath"]))
+        with self.assertRaises(ValueError):
+            _ = agent.toon.light_sweep([obj], azimuths=())
+
+    def test_render_eevee(self) -> None:
+        obj = sphere()
+        _ = agent.toon.setup(obj)
+        scenes, objects = len(bpy.data.scenes), set(bpy.data.objects.keys())
+        cameras, images = len(bpy.data.cameras), set(bpy.data.images.keys())
+        px = agent.toon.render_eevee([obj], size=64)
+        if px is None:
+            self.skipTest("no GPU context for EEVEE here")
+        self.assertEqual(px.shape, (64, 64, 4))
+        self.assertEqual(int(px[32, 32, 3]), 255)
+        self.assertEqual(int(px[0, 0, 3]), 0, "film is transparent")
+        self.assertEqual((len(bpy.data.scenes), set(bpy.data.objects.keys())), (scenes, objects))
+        self.assertEqual((len(bpy.data.cameras), set(bpy.data.images.keys())), (cameras, images))

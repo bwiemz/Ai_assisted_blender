@@ -47,6 +47,7 @@ def raster_view(
     tri_buffer: Any = None,
     bary_buffer: Any = None,
     object_buffer: Any = None,
+    skip_attribute: str | None = None,
 ) -> bytes | None: ...
 def sculpt_stroke(
     mesh: Mesh,

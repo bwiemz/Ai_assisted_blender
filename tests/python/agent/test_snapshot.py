@@ -348,6 +348,57 @@ class GBufferTest(unittest.TestCase):
         with self.assertRaises((TypeError, ValueError)):
             _ = _agent.raster_view(*args, bary_buffer=np.zeros(48 * 48, dtype=np.float32))
 
+    def test_skip_attribute(self) -> None:
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8, size=2.0)
+        grid = bpy.context.active_object
+        assert grid is not None and isinstance(grid.data, bpy.types.Mesh)
+        mesh = grid.data
+        co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", co)
+        hidden = mesh.attributes.new("hide_me", 'BOOLEAN', 'POINT')
+        assert isinstance(hidden, bpy.types.BoolAttribute)
+        hidden.data.foreach_set("value", co.reshape(-1, 3)[:, 0] > 0.01)
+        view, projection = agent.snapshot.view_matrices((-1.0, -1.0, 0.0), (1.0, 1.0, 0.0), "top")
+        args = (mesh, flat(projection @ view), 64, 64, "CLAY")
+
+        def covered(**kwargs: object) -> np.ndarray:
+            data = _agent.raster_view(*args, view_matrix=flat(view), wire=True, **kwargs)  # pyright: ignore[reportArgumentType]
+            assert data is not None
+            return np.any(np.frombuffer(data, dtype=np.uint8).reshape(64, 64, 4) != BACKGROUND, axis=2)
+
+        everything, skipped = covered(), covered(skip_attribute="hide_me")
+        self.assertTrue(everything[:, 40:].any())
+        self.assertFalse(skipped[:, 36:].any(), "no triangle or edge touching a skipped point")
+        # The grid spans pixels 10.5 to 53.5; the skipped column of faces starts near x = -0.14.
+        self.assertTrue(skipped[12:52, 12:26].all(), "the rest is drawn")
+        np.testing.assert_array_equal(covered(skip_attribute="no_such_attribute"), everything)
+
+    def test_gbuffer_attributes(self) -> None:
+        bpy.ops.mesh.primitive_plane_add(size=2.0)
+        plane = bpy.context.active_object
+        assert plane is not None and isinstance(plane.data, bpy.types.Mesh)
+        mesh = plane.data
+        co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", co)
+        height = mesh.attributes.new("height", 'FLOAT', 'POINT')
+        assert isinstance(height, bpy.types.FloatAttribute)
+        height.data.foreach_set("value", co.reshape(-1, 3)[:, 0])
+        tag = mesh.attributes.new("tag", 'INT', 'FACE')
+        assert isinstance(tag, bpy.types.IntAttribute)
+        tag.data.foreach_set("value", [5])
+        gb = agent.snapshot.gbuffer([plane], "top", size=32, attributes=("height", "tag", "missing"))
+        drawn = gb.mask(0)
+        world = gb.world_positions()
+        values = gb.attribute(0, "height")
+        assert values is not None
+        np.testing.assert_allclose(values[drawn], world[drawn][:, 0], atol=1e-5)
+        faces = gb.attribute(0, "tag")
+        assert faces is not None
+        np.testing.assert_array_equal(faces[drawn], 5.0)
+        self.assertIsNone(gb.attribute(0, "missing"))
+        # Attributes not asked for are not kept.
+        self.assertIsNone(agent.snapshot.gbuffer([plane], "top", size=32).attribute(0, "height"))
+
 
 def ico(subdivisions: int, radius: float, z: float = 0.0) -> bpy.types.Object:
     """An icosphere (Blender's subdivisions: 2 gives 80 faces, each step four times as many)."""

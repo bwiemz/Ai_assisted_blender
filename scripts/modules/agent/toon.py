@@ -20,8 +20,8 @@ The shading, in world space (N the shading normal, L toward the light, V toward 
   map) and s ``shadow_softness``.
 - **Face:** on the ``face_group`` with an ``sdf`` map, lit is ``smoothstep(θ - s, θ + s, T)``
   instead: θ is the light's angle from ``forward`` toward the character's left (``up`` ×
-  ``forward``) in the plane of the two, over 180°, and T the map at the UV, or at (1 - u, v)
-  when the light is on the right (``agent.face_sdf``'s convention).
+  ``forward``) in the plane of the two, over 180°, and T the map at the UV, or at
+  (2 · ``sdf_mirror_u`` - u, v) when the light is on the right (``agent.face_sdf``'s convention).
 - **Ramp tint:** ILM alpha k / (n - 1) picks ``ramp_tints[k]`` of n (white without tints).
 - **Colour:** base × tint × mix(``shadow_tint``, 1, lit), plus white × ILM red where
   N·H > 1 - ``specular_size`` (H halfway between L and V), plus ``rim`` × lit colour ×
@@ -33,24 +33,33 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
-from collections.abc import Mapping, Sequence
+import os
+import tempfile
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 import bpy
+import numpy as np
+import numpy.typing as npt
 from mathutils import Vector
 
-from ._numbers import number, shown
+from ._numbers import number, shown, whole
+from ._result import returns
 from .schema import build_node_tree, suggest
+from .snapshot import BACKGROUND, SKIP_ATTRIBUTE, GBuffer, bounds, sheet, view_matrices
 
 __all__ = (
     "FACE_ATTRIBUTE",
     "MOST_RAMP_TINTS",
     "ToonSettings",
     "light",
+    "light_sweep",
     "remove",
+    "render_eevee",
     "settings_of",
     "setup",
+    "shade",
 )
 
 RGBA = tuple[float, float, float, float]
@@ -116,6 +125,10 @@ class ToonSettings:
     uv_map: str | None = None
     #: Vertex group of the face, shaded from ``sdf``.
     face_group: str | None = None
+    #: The u of the face island's mirror line: for a light on the character's right the map is
+    #: read at (2 · this - u, v). None: ``setup`` measures it (the face group's corners on the
+    #: mirror plane); 0.5 is ``agent.face_sdf``'s (1 - u, v).
+    sdf_mirror_u: float | None = None
     #: The face's forward and up, in object space.
     forward: Vec3 = (0.0, -1.0, 0.0)
     up: Vec3 = (0.0, 0.0, 1.0)
@@ -165,6 +178,8 @@ class ToonSettings:
         fix["shadow_softness"] = number(given["shadow_softness"], "shadow_softness", low=0.0, high=0.5)
         fix["specular_size"] = number(given["specular_size"], "specular_size", low=0.0, high=1.0)
         fix["rim"] = number(given["rim"], "rim", low=0.0, high=1.0)
+        mirror = given["sdf_mirror_u"]
+        fix["sdf_mirror_u"] = None if mirror is None else number(mirror, "sdf_mirror_u", low=0.0, high=1.0)
         fix["outline_width"] = number(given["outline_width"], "outline_width", low=0.0, high=1.0)
         tints = given["ramp_tints"]
         if isinstance(tints, str) or not isinstance(tints, Sequence):
@@ -275,6 +290,35 @@ def _image(name: str, field: str) -> bpy.types.Image:
     return image
 
 
+def _mirror_u(obj: bpy.types.Object, settings: ToonSettings) -> float:
+    """
+    The u of the face's mirror line: the median u of the face group's corners whose points lie
+    on the mirror plane (through the origin, across the left axis ``up`` × ``forward``); 0.5
+    when there are none.
+    """
+    mesh = cast(bpy.types.Mesh, obj.data)
+    layer = mesh.uv_layers.get(settings.uv_map) if settings.uv_map else mesh.uv_layers.active
+    group = obj.vertex_groups.get(settings.face_group) if settings.face_group else None
+    if layer is None or group is None or not mesh.vertices:
+        return 0.5
+    co = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
+    mesh.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    left = np.cross(np.array(settings.up), np.array(settings.forward))
+    left /= np.linalg.norm(left)
+    offset = np.abs(co @ left)
+    size = float(np.ptp(co, axis=0).max()) or 1.0
+    index = group.index
+    in_face = np.array([any(g.group == index and g.weight > 0.5 for g in v.groups) for v in mesh.vertices])
+    on_plane = in_face & (offset < 1e-4 * size)
+    corner_verts = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corner_verts)
+    uvs = np.empty(len(mesh.loops) * 2, dtype=np.float64)
+    layer.uv.foreach_get("vector", uvs)
+    picked = uvs.reshape(-1, 2)[on_plane[corner_verts], 0]
+    return float(np.median(picked)) if len(picked) else 0.5
+
+
 def _outline_modifier(obj: bpy.types.Object) -> bpy.types.Modifier | None:
     return next((m for m in obj.modifiers if m.name == _MODIFIER), None)
 
@@ -292,6 +336,8 @@ def _check(obj: bpy.types.Object, settings: ToonSettings) -> ToonSettings:
     if settings.face_group is not None and obj.vertex_groups.get(settings.face_group) is None:
         raise ValueError(f"face_group: {obj.name!r} has no vertex group {settings.face_group!r}"
                          f"{suggest(settings.face_group, obj.vertex_groups.keys())}")
+    if settings.sdf is not None and settings.face_group is not None and settings.sdf_mirror_u is None:
+        settings = dataclasses.replace(settings, sdf_mirror_u=_mirror_u(obj, settings))
     existing = _outline_modifier(obj)
     if existing is not None and not isinstance(existing, bpy.types.NodesModifier):
         raise ValueError(f"{obj.name!r} has a {existing.type} modifier named {_MODIFIER!r}; rename it first")
@@ -517,7 +563,8 @@ def _outline_spec() -> dict[str, Any]:
     """
     The inverted hull: the mesh, plus a copy pushed out along normals smoothed across split
     vertices (those of the mesh welded by position) by Width (world metres, so divided by the
-    object's mean scale) × the attribute's alpha, flipped, in the outline material.
+    object's mean scale) × the attribute's alpha, flipped, in the outline material, its points
+    flagged ``snapshot.SKIP_ATTRIBUTE`` so CPU snapshots leave it out.
     """
     g = _Graph()
     _ = g.add("in", "NodeGroupInput")
@@ -544,7 +591,9 @@ def _outline_spec() -> dict[str, Any]:
     offset = g.vector("offset", 'SCALE', direction, amount)
     _ = g.add("push", "GeometryNodeSetPosition", inputs={"Geometry": "in.Geometry", "Offset": offset})
     _ = g.add("flip", "GeometryNodeFlipFaces", inputs={"Mesh": "push.Geometry"})
-    _ = g.add("material", "GeometryNodeSetMaterial", inputs={"Geometry": "flip.Mesh", "Material": "in.Material"})
+    _ = g.add("flag", "GeometryNodeStoreNamedAttribute", {"data_type": 'BOOLEAN', "domain": 'POINT'},
+              {"Geometry": "flip.Mesh", "Name": SKIP_ATTRIBUTE, "Value": True})
+    _ = g.add("material", "GeometryNodeSetMaterial", inputs={"Geometry": "flag.Geometry", "Material": "in.Material"})
     _ = g.add("join", "GeometryNodeJoinGeometry")
     # A new link goes to the top of a multi-input: the mesh's link last puts it first.
     g.links += [["material.Geometry", "join.Geometry"], ["store.Geometry", "join.Geometry"]]
@@ -599,8 +648,9 @@ def _toon_material(obj: bpy.types.Object, settings: ToonSettings, group: bpy.typ
         inputs["Ramp ID"] = "ilm.Alpha"
     if settings.sdf is not None and settings.face_group is not None:
         _ = g.add("uv_split", "ShaderNodeSeparateXYZ", inputs={"Vector": "uv.UV"})
+        axis = 0.5 if settings.sdf_mirror_u is None else settings.sdf_mirror_u
         _ = g.add("uv_mirror", "ShaderNodeCombineXYZ",
-                  inputs={"X": g.math("flip_u", 'SUBTRACT', 1.0, "uv_split.X"), "Y": "uv_split.Y"})
+                  inputs={"X": g.math("flip_u", 'SUBTRACT', 2.0 * axis, "uv_split.X"), "Y": "uv_split.Y"})
         inputs["SDF"] = f"{texture('sdf', settings.sdf)}.Color"
         inputs["SDF Mirrored"] = f"{texture('sdf_mirrored', settings.sdf, 'uv_mirror.Vector')}.Color"
         _ = g.add("face", "ShaderNodeAttribute", {"attribute_type": 'GEOMETRY', "attribute_name": FACE_ATTRIBUTE})
@@ -772,3 +822,357 @@ def light(direction: Sequence[float] = _DEFAULT_LIGHT, *, name: str = "AgentToon
     sun.rotation_euler = aim.to_track_quat('Z', 'Y').to_euler()
     _drive(_toon_group([]), sun)
     return sun
+
+
+# --- Shading on the CPU ------------------------------------------------------------------------
+
+#: Luma weights of Blender's colour-to-float conversion in shader nodes (scene linear Rec. 709).
+_LUMA = np.array([0.2126, 0.7152, 0.0722])
+
+
+def _smoothstep(low: npt.ArrayLike, high: npt.ArrayLike, x: npt.ArrayLike) -> npt.NDArray[np.float64]:
+    """GLSL's smoothstep, as the Map Range node's SMOOTHSTEP computes it."""
+    lo, hi, value = np.asarray(low, np.float64), np.asarray(high, np.float64), np.asarray(x, np.float64)
+    span = np.where(hi - lo == 0.0, 1.0, hi - lo)
+    t = np.clip((value - lo) / span, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _to_srgb8(linear: npt.NDArray[np.float64]) -> npt.NDArray[np.uint8]:
+    """Linear colours to 8-bit sRGB, as Blender's Standard view shows them."""
+    c = np.clip(linear, 0.0, 1.0)
+    encoded = np.where(c <= 0.0031308, 12.92 * c, 1.055 * np.power(c, 1.0 / 2.4) - 0.055)
+    return np.round(encoded * 255.0).astype(np.uint8)
+
+
+def _unit(vectors: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    length = np.linalg.norm(vectors, axis=-1, keepdims=True)
+    return vectors / np.where(length > 1e-12, length, 1.0)
+
+
+class _Images:
+    """Images as linear float arrays, read once per ``shade``; bilinear, repeating samples."""
+
+    def __init__(self) -> None:
+        self._cache: dict[str, npt.NDArray[np.float64] | None] = {}
+
+    def pixels(self, name: str | None) -> npt.NDArray[np.float64] | None:
+        if name is None:
+            return None
+        if name not in self._cache:
+            image = bpy.data.images.get(name)
+            width, height = (int(image.size[0]), int(image.size[1])) if image is not None else (0, 0)
+            if image is None or width * height == 0:
+                self._cache[name] = None
+            else:
+                buffer = np.empty(width * height * 4, dtype=np.float32)
+                image.pixels.foreach_get(buffer)
+                px = buffer.reshape(height, width, 4).astype(np.float64)
+                if not image.is_float and image.colorspace_settings.name == 'sRGB':
+                    rgb = px[..., :3]
+                    px[..., :3] = np.where(rgb <= 0.04045, rgb / 12.92, np.power((rgb + 0.055) / 1.055, 2.4))
+                self._cache[name] = px
+        return self._cache[name]
+
+    def sample(self, name: str | None, uv: npt.NDArray[np.float64]) -> npt.NDArray[np.float64] | None:
+        """RGBA at each UV, (n, 4); None for no image (or one without pixels)."""
+        px = self.pixels(name)
+        if px is None:
+            return None
+        height, width = px.shape[:2]
+        x = uv[:, 0] * width - 0.5
+        y = uv[:, 1] * height - 0.5
+        x0, y0 = np.floor(x), np.floor(y)
+        fx, fy = (x - x0)[:, None], (y - y0)[:, None]
+        x0i, y0i = x0.astype(np.int64) % width, y0.astype(np.int64) % height
+        x1i, y1i = (x0i + 1) % width, (y0i + 1) % height
+        return ((px[y0i, x0i] * (1.0 - fx) + px[y0i, x1i] * fx) * (1.0 - fy)
+                + (px[y1i, x0i] * (1.0 - fx) + px[y1i, x1i] * fx) * fy)
+
+
+def _settings_for(name: str) -> ToonSettings:
+    """An object's stored settings, else the defaults with its first material's base colour."""
+    obj = bpy.data.objects.get(name)
+    if obj is None:
+        return ToonSettings()
+    stored = settings_of(obj)
+    if stored is not None:
+        return stored
+    first = next((m for m in _materials(obj) if m is not None), None)
+    base = _base_color_of(first)
+    try:
+        return ToonSettings() if base is None else ToonSettings(base_color=base)
+    except (TypeError, ValueError):
+        return ToonSettings()
+
+
+def _shift(a: npt.NDArray[Any], dr: int, dc: int, fill: Any) -> npt.NDArray[Any]:
+    """``a`` moved ``dr`` rows and ``dc`` columns; uncovered cells take ``fill``."""
+    out = np.full_like(a, fill)
+    height, width = a.shape[:2]
+    out[max(dr, 0):height + min(dr, 0), max(dc, 0):width + min(dc, 0)] = \
+        a[max(-dr, 0):height + min(-dr, 0), max(-dc, 0):width + min(-dc, 0)]
+    return out
+
+
+def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _Images, light_dir: npt.NDArray[np.float64],
+                  view_dir: npt.NDArray[np.float64]) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Linear colours and world normals (toward the viewer) of object ``index``'s pixels."""
+    tables = buffer.meshes[index]
+    mask = buffer.mask(index)
+    count = int(mask.sum())
+    rotation = tables.matrix_world[:3, :3]
+    if len(tables.corner_normals):
+        normal_matrix = np.linalg.pinv(rotation).T
+        normals = _unit(buffer.corner_values(index, tables.corner_normals)[mask] @ normal_matrix.T)
+    else:
+        normals = np.tile(view_dir, (count, 1))
+    normals[(normals @ view_dir) < 0.0] *= -1.0  # back faces shade from the side seen, as EEVEE's do
+    uv_name = settings.uv_map if settings.uv_map in tables.uv_maps else tables.active_uv
+    uv = (buffer.corner_values(index, tables.uv_maps[uv_name])[mask] if uv_name is not None
+          else np.zeros((count, 2)))
+
+    base_color = settings.base_color
+    sampled = images.sample(base_color, uv) if isinstance(base_color, str) else None
+    base = sampled[:, :3] if sampled is not None else np.tile(
+        np.array(base_color[:3] if not isinstance(base_color, str) else ToonSettings().base_color[:3]), (count, 1))
+    ilm = images.sample(settings.ilm, uv)
+    specular_mask = ilm[:, 0] if ilm is not None else np.zeros(count)
+    threshold = ilm[:, 1] if ilm is not None else np.full(count, 0.5)
+    ramp_id = ilm[:, 3] if ilm is not None else np.zeros(count)
+
+    softness = max(settings.shadow_softness, 1e-4)
+    lit = _smoothstep(threshold - softness, threshold + softness, 0.5 * (normals @ light_dir) + 0.5)
+    if settings.sdf is not None and settings.face_group is not None:
+        weights = buffer.attribute(index, FACE_ATTRIBUTE)
+        sdf = images.pixels(settings.sdf)
+        if weights is not None and sdf is not None:
+            face = weights[mask] > 0.5
+            forward = _unit(rotation @ np.array(settings.forward))
+            left = _unit(np.cross(_unit(rotation @ np.array(settings.up)), forward))
+            along, across = float(light_dir @ forward), float(light_dir @ left)
+            theta = math.atan2(abs(across), along) / math.pi
+            axis = 0.5 if settings.sdf_mirror_u is None else settings.sdf_mirror_u
+            lookup = uv if across > 0.0 else np.column_stack((2.0 * axis - uv[:, 0], uv[:, 1]))
+            values = images.sample(settings.sdf, lookup)
+            assert values is not None
+            lit_face = _smoothstep(theta - softness, theta + softness, values[:, :3] @ _LUMA)
+            lit = np.where(face, lit_face, lit)
+
+    tints = [t[:3] for t in settings.ramp_tints] or [(1.0, 1.0, 1.0)]
+    tints += [tints[-1]] * (MOST_RAMP_TINTS - len(tints))
+    pick = np.floor(ramp_id * max(len(settings.ramp_tints) - 1, 0) + 0.5).astype(np.int64)
+    colour = base * np.array(tints)[np.clip(pick, 0, MOST_RAMP_TINTS - 1)]
+    shadow_tint = np.array(settings.shadow_tint[:3])
+    shaded = colour * (shadow_tint + (1.0 - shadow_tint) * lit[:, None])
+    rim = _smoothstep(0.55, 0.75, 1.0 - normals @ view_dir) * lit * settings.rim
+    shaded += rim[:, None] * colour
+    half = _unit(light_dir + view_dir)
+    shaded += (specular_mask * ((normals @ half) > 1.0 - settings.specular_size))[:, None]
+    return np.clip(shaded, 0.0, 1.0), normals
+
+
+def shade(gbuffer: GBuffer, *, light: Sequence[float] = _DEFAULT_LIGHT) -> npt.NDArray[np.uint8]:
+    """
+    Shade a visibility buffer (``snapshot.gbuffer``) as the toon material does in EEVEE (the
+    formulas in this module's docstring), each object from ``settings_of`` or, when it is not
+    set up, the defaults with its first material's base colour; then outline it.
+
+    Outlines are drawn on the object's side of every pixel where the object, the depth (a jump
+    of over 2 %) or the normal (over 60°) changes from a neighbour, ``outline_width`` wide (at
+    least a pixel) in ``outline_color``. Face shading needs the buffer made with
+    ``attributes=(FACE_ATTRIBUTE,)``; without it faces shade by N·L. Missing images are left out.
+
+    :param light: Toward the light, in world space.
+    :return: (H, W, 4) 8-bit sRGB, rows bottom first, ``snapshot.BACKGROUND`` where nothing is drawn.
+    """
+    light_dir = _unit(np.array(_vec3(light, "light"), dtype=np.float64))
+    height, width = gbuffer.tri.shape
+    # The camera's +Z, toward the viewer, in world space.
+    view_dir = _unit(np.array(gbuffer.view_matrix.inverted(), dtype=np.float64)[:3, 2])
+    linear = np.zeros((height, width, 3))
+    normals = np.zeros((height, width, 3))
+    images = _Images()
+    settings: list[ToonSettings] = []
+    for index, tables in enumerate(gbuffer.meshes):
+        settings.append(_settings_for(tables.name))
+        mask = gbuffer.mask(index)
+        if mask.any():
+            linear[mask], normals[mask] = _shade_object(gbuffer, index, settings[-1], images, light_dir, view_dir)
+
+    # Outlines: where the object, the distance or the normal changes between neighbours.
+    covered = gbuffer.object >= 0
+    projection = np.array(gbuffer.projection, dtype=np.float64)
+    distance = np.where(covered, -(gbuffer.depth.astype(np.float64) - projection[2, 3]) / projection[2, 2], np.inf)
+    edge = np.zeros((height, width), dtype=np.bool_)
+    for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        other = _shift(gbuffer.object, dr, dc, -1)
+        other_distance = _shift(distance, dr, dc, np.inf)
+        same = other == gbuffer.object
+        with np.errstate(invalid="ignore"):
+            jump = np.abs(distance - other_distance) > 0.02 * np.minimum(distance, other_distance)
+        bend = (normals * _shift(normals, dr, dc, 0.0)).sum(axis=2) < 0.5
+        edge |= ~same | (same & (jump | bend))
+    edge &= covered
+    pixel_size = 2.0 / (projection[0, 0] * width)
+    for index, own in enumerate(settings):
+        if own.outline_width <= 0.0:
+            continue
+        mask = gbuffer.mask(index)
+        lines = edge & mask
+        for _ in range(max(1, round(own.outline_width / pixel_size)) - 1):
+            grown = lines.copy()
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    grown |= _shift(lines, dr, dc, False)
+            lines = grown & mask
+        linear[lines] = own.outline_color[:3]
+
+    out = np.empty((height, width, 4), dtype=np.uint8)
+    out[..., :3] = _to_srgb8(linear)
+    out[..., 3] = 255
+    out[~covered] = [round(c * 255) for c in BACKGROUND]
+    return out
+
+
+def _direction(azimuth: float, elevation: float) -> Vec3:
+    """Toward a light ``azimuth`` degrees from the front (-Y) toward the character's left (+X)."""
+    a, e = math.radians(azimuth), math.radians(elevation)
+    return (math.sin(a) * math.cos(e), -math.cos(a) * math.cos(e), math.sin(e))
+
+
+@returns("filepath", "width", "height", "panels")
+def light_sweep(objects: Iterable[bpy.types.Object | str], *, azimuths: Sequence[float] = (-90.0, -45.0, 0.0, 45.0, 90.0),
+                elevation: float = 30.0, view: str = "front", size: int = 256,
+                filepath: str | None = None) -> dict[str, Any]:
+    """
+    A labelled sheet of TOON views, one per light direction: how an AI checks a face's shadow
+    shapes (a face SDF) and the terminator on a body as the light moves.
+
+    :param azimuths: Light angles in degrees from the front (the -Y side the character faces),
+        positive toward the character's left (+X); at most 24.
+    :param elevation: Light angle above the horizon, in degrees (-90 to 90).
+    :return: As ``snapshot.sheet``; labels read ``"light <azimuth>°"``.
+    :raises ValueError: For no azimuths or more than 24, or a value out of range.
+    """
+    if isinstance(azimuths, str) or not isinstance(azimuths, Sequence):  # pyright: ignore[reportUnnecessaryIsInstance] (callers send any JSON)
+        raise TypeError(f"azimuths must be a list of angles, not {shown(azimuths)}")
+    angles = [number(a, f"azimuths[{i}]") for i, a in enumerate(cast(Sequence[object], azimuths))]
+    if not 1 <= len(angles) <= 24:
+        raise ValueError(f"azimuths must have 1 to 24 angles, not {len(angles)}")
+    up = number(elevation, "elevation", low=-90.0, high=90.0)
+    objs = list(objects)
+    panels = [{"objects": objs, "view": view, "mode": "TOON", "light": _direction(a, up), "label": f"light {a:g}°"}
+              for a in angles]
+    return sheet(panels, columns=min(len(panels), 5), size=size, title="Light sweep", filepath=filepath)
+
+
+def _geometry_objects(objects: Iterable[bpy.types.Object | str]) -> list[bpy.types.Object]:
+    result: list[bpy.types.Object] = []
+    for item in objects:
+        obj = bpy.data.objects.get(item) if isinstance(item, str) else item
+        if obj is None:
+            raise ValueError(f"objects: there is no object {item!r}")
+        if obj.type in {'MESH', 'CURVE', 'SURFACE', 'META', 'FONT', 'CURVES', 'POINTCLOUD'}:
+            result.append(obj)
+    if not result:
+        raise ValueError("objects: none has geometry to render")
+    return result
+
+
+def render_eevee(objects: Iterable[bpy.types.Object | str], *, view: str = "front", size: int = 512,
+                 light: Sequence[float] | None = None, filepath: str | None = None) -> npt.NDArray[np.uint8] | None:
+    """
+    Render the objects' toon materials with EEVEE (outline shells included), framed as
+    ``snapshot.view_pixels`` frames them, through a temporary scene and orthographic camera that
+    are removed afterwards. The Standard view transform and a transparent film are used.
+
+    Returns None when EEVEE cannot render here (no GPU context, as in some headless setups).
+
+    :param light: Toward the light, in world space: the toon sun is turned there for the render
+        and back afterwards. Default: as it is.
+    :param filepath: Also keep the PNG here.
+    :return: (size, size, 4) 8-bit sRGB with alpha, rows bottom first, or None.
+    """
+    objs = _geometry_objects(objects)
+    pixels = whole(size, "size", low=16, high=4096)
+    aim = None if light is None else Vector(_vec3(light, "light")).normalized()
+    lo, hi = bounds(objs)
+    view_matrix, projection = view_matrices(lo, hi, view)
+
+    sun = _light_object("AgentToonLight")
+    group = _ours(_GROUP, "ShaderNodeTree")
+    restore: list[tuple[Any, str, Any]] = []
+    if aim is not None and sun is not None:
+        restore += [(sun, "rotation_mode", sun.rotation_mode), (sun, "rotation_euler", sun.rotation_euler.copy())]
+        sun.rotation_mode = 'XYZ'
+        sun.rotation_euler = aim.to_track_quat('Z', 'Y').to_euler()
+    elif aim is not None and group is not None:
+        node = group.nodes[_LIGHT_NODE]
+        for k, axis in enumerate("XYZ"):
+            socket = node.inputs[axis]
+            restore.append((socket, "default_value", getattr(socket, "default_value")))  # noqa: B009 (per subclass)
+            setattr(socket, "default_value", aim[k])  # noqa: B010
+
+    images_before = set(bpy.data.images.keys())
+    scene = bpy.data.scenes.new("AgentToonRender")
+    camera_data = bpy.data.cameras.new("AgentToonRender")
+    camera = bpy.data.objects.new("AgentToonRender", camera_data)
+    own_file = filepath is None
+    if filepath is None:
+        handle, path = tempfile.mkstemp(suffix=".png", prefix="agent_toon_")
+        os.close(handle)
+    else:
+        path = filepath
+    try:
+        scene.collection.objects.link(camera)
+        for obj in objs:
+            scene.collection.objects.link(obj)
+        if sun is not None:
+            scene.collection.objects.link(sun)
+        scene.camera = camera
+        scene.world = None
+        camera_data.type = 'ORTHO'
+        p = np.array(projection, dtype=np.float64)
+        camera_data.ortho_scale = 2.0 / p[0, 0]
+        near_far = -2.0 / p[2, 2]  # far - near
+        camera_data.clip_start = (-p[2, 3] * near_far - near_far) / 2.0
+        camera_data.clip_end = (-p[2, 3] * near_far + near_far) / 2.0
+        camera.matrix_world = view_matrix.inverted()
+        render = scene.render
+        render.engine = 'BLENDER_EEVEE'
+        render.resolution_x = render.resolution_y = pixels
+        render.resolution_percentage = 100
+        render.film_transparent = True
+        render.image_settings.file_format = 'PNG'
+        render.image_settings.color_mode = 'RGBA'
+        render.image_settings.color_depth = '8'
+        render.filepath = path
+        view_settings = scene.view_settings
+        assert view_settings is not None
+        # The stub lists only some view transforms and looks.
+        setattr(view_settings, "view_transform", 'Standard')  # noqa: B010
+        setattr(view_settings, "look", 'None')  # noqa: B010
+        try:
+            _ = bpy.ops.render.render(write_still=True, scene=scene.name)
+        except RuntimeError:
+            return None
+        loaded = bpy.data.images.load(path, check_existing=False)
+        try:
+            buffer = np.empty(pixels * pixels * 4, dtype=np.float32)
+            loaded.pixels.foreach_get(buffer)
+        finally:
+            bpy.data.images.remove(loaded)
+        return np.round(buffer.reshape(pixels, pixels, 4) * 255.0).astype(np.uint8)
+    finally:
+        bpy.data.scenes.remove(scene)
+        bpy.data.objects.remove(camera)
+        bpy.data.cameras.remove(camera_data)
+        for target, attr, value in restore:
+            setattr(target, attr, value)
+        for name in set(bpy.data.images.keys()) - images_before:
+            image = bpy.data.images.get(name)
+            if image is not None and image.type == 'RENDER_RESULT':
+                bpy.data.images.remove(image)
+        if own_file and os.path.exists(path):
+            os.remove(path)
