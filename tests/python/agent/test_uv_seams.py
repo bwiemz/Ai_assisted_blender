@@ -139,6 +139,74 @@ def island_topology(obj: bpy.types.Object) -> list[tuple[int, int]]:
     return result
 
 
+def reference_charts(mesh_graph: agent._seams.Graph, seams: np.ndarray) -> np.ndarray:
+    """The union-find charts() replaced by a vectorized one: the oracle for its partition."""
+    parent = list(range(len(mesh_graph.starts)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for f0, f1 in mesh_graph.edge_faces[mesh_graph.interior(seams)].tolist():
+        parent[root(f0)] = root(f1)
+    return np.unique([root(f) for f in range(len(parent))], return_inverse=True)[1].ravel()
+
+
+def reference_crossing(a: np.ndarray, b: np.ndarray) -> bool:
+    """Every pair of segments tested: the oracle for the grid-pruned _crossing."""
+    orient = agent._seams._orient
+    d1 = orient(a[:, None], b[:, None], a[None]) * orient(a[:, None], b[:, None], b[None])
+    d2 = orient(a[None], b[None], a[:, None]) * orient(a[None], b[None], b[:, None])
+    return bool(np.any((d1 < 0.0) & (d2 < 0.0)))
+
+
+class ChartsAndCrossingsTest(unittest.TestCase):
+    def test_charts_match_the_union_find(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        _ = bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12)
+        mesh_graph = agent._seams.graph(active())
+        rng = np.random.default_rng(7)
+        for _trial in range(30):
+            seams = rng.random(len(mesh_graph.edge_faces)) < rng.uniform(0.02, 0.7)
+            found, oracle = agent._seams.charts(mesh_graph, seams), reference_charts(mesh_graph, seams)
+            pairs = set(zip(found.tolist(), oracle.tolist(), strict=True))
+            self.assertEqual(len(pairs), len(set(found.tolist())))  # the same partition
+            self.assertEqual(len(pairs), len(set(oracle.tolist())))
+            lowest = [int(np.flatnonzero(found == label)[0]) for label in range(int(found.max()) + 1)]
+            self.assertEqual(lowest, sorted(lowest))  # numbered by each chart's lowest face
+
+    def test_crossings_match_every_pair_tested(self) -> None:
+        crossing = agent._seams._crossing
+        rng = np.random.default_rng(11)
+        outcomes: list[bool] = []
+        for _trial in range(300):
+            count = int(rng.integers(3, 400))
+            angles = np.sort(rng.uniform(0.0, 2.0 * math.pi, count))
+            radii = rng.uniform(0.5, 1.0, count) if rng.random() < 0.5 else np.ones(count)
+            points = np.stack([np.cos(angles) * radii, np.sin(angles) * radii], axis=1) * rng.uniform(1e-3, 1e3)
+            if rng.random() < 0.5:  # two corners swapped: the outline crosses itself (most of the time)
+                k = int(rng.integers(0, count - 1))
+                points[[k, k + 1]] = points[[k + 1, k]]
+            a, b = points, np.roll(points, -1, axis=0)
+            expected = reference_crossing(a, b)
+            outcomes.append(expected)
+            self.assertEqual(crossing(a, b), expected, count)
+        self.assertGreater(sum(outcomes), 50)
+        self.assertGreater(len(outcomes) - sum(outcomes), 50)
+        # A collapsed island (every point in one cell), and a star of long segments over many cells.
+        same = np.zeros((900, 2))
+        self.assertFalse(crossing(same, same))
+        star = np.array([[math.cos(t), math.sin(t)] for t in np.linspace(0.0, 4.0 * math.pi, 701)[:-1] * 2.2])
+        self.assertEqual(crossing(star, np.roll(star, -1, axis=0)), reference_crossing(star, np.roll(star, -1, axis=0)))
+        crowded = np.vstack([rng.random((600, 2)) * 1e-6, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]])
+        self.assertTrue(crossing(crowded, np.roll(crowded, -1, axis=0)))  # 600 in one cell: tested pair by pair
+        squeezed = rng.random((1500, 2)) * 1e-9
+        self.assertEqual(crossing(squeezed, np.roll(squeezed, -1, axis=0)),
+                         reference_crossing(squeezed, np.roll(squeezed, -1, axis=0)))
+
+
 class UvSeamsTest(unittest.TestCase):
     @override
     def setUp(self) -> None:
@@ -153,6 +221,20 @@ class UvSeamsTest(unittest.TestCase):
         self.assertLessEqual(report["stretch"]["p95"], 0.08)
         self.assertEqual(len(agent.uv.islands(obj)), report["islands"])
         self.assertEqual(int(seam_flags(obj).sum()), report["seam_edges"])
+
+    def test_scale_set_in_the_same_script_counts(self) -> None:
+        _ = bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8, size=1.0)
+        obj = active()
+        obj.scale = (4.0, 1.0, 1.0)  # No view_layer.update(): matrix_world is still the old one.
+        _ = agent.uv.auto_seams(obj)
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        layer = mesh.uv_layers.active
+        assert layer is not None
+        uvs = np.zeros(len(mesh.loops) * 2)
+        layer.uv.foreach_get("vector", uvs)
+        width, height = np.ptp(uvs.reshape(-1, 2), axis=0)
+        self.assertAlmostEqual(max(width, height) / min(width, height), 4.0, delta=0.1)
 
     def test_cylinder(self) -> None:
         _ = bpy.ops.mesh.primitive_cylinder_add(vertices=32)

@@ -48,6 +48,7 @@ import numpy.typing as npt
 from mathutils import Matrix, Vector
 
 from ._stats import summary, weighted_percentiles
+from ._surface import world_matrix
 from .snapshot import _flatten, _look  # pyright: ignore[reportPrivateUsage]
 
 Floats = npt.NDArray[np.float64]
@@ -132,14 +133,14 @@ def graph(obj: bpy.types.Object) -> Graph:
     world = mesh.copy()
     assert world is not None
     try:
-        world.transform(obj.matrix_world.to_3x3().to_4x4())
+        world.transform(Matrix(world_matrix(obj).tolist()).to_3x3().to_4x4())
         world.calc_loop_triangles()
         tri_corners = np.zeros(len(world.loop_triangles) * 3, dtype=np.int32)
         world.loop_triangles.foreach_get("loops", tri_corners)
     finally:
         bpy.data.meshes.remove(world)
 
-    matrix = np.array(obj.matrix_world, dtype=np.float64)
+    matrix = world_matrix(obj)  # Evaluated: a scale set since the last update counts.
     positions = co.reshape(-1, 3).astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
     edges = edge_verts.reshape(-1, 2).astype(np.int64)
     size = float(np.ptp(positions, axis=0).max()) if verts else 1.0
@@ -201,8 +202,9 @@ def edge_visibility(obj: bpy.types.Object, mesh_graph: Graph, *, directions: int
     world = mesh.copy()
     assert world is not None
     try:
-        world.transform(obj.matrix_world.to_3x3().to_4x4())
-        to_world = Matrix.Translation(obj.matrix_world.translation.to_tuple())
+        matrix = Matrix(world_matrix(obj).tolist())
+        world.transform(matrix.to_3x3().to_4x4())
+        to_world = Matrix.Translation(matrix.translation.to_tuple())
         return _visibility(world, to_world, mesh_graph, directions, size, ground)
     finally:
         bpy.data.meshes.remove(world)
@@ -681,12 +683,93 @@ def lengthen(mesh_graph: Graph, seams: Bools, faces: Ints, weights: Floats) -> l
 
 
 def charts(mesh_graph: Graph, seams: Bools) -> Ints:
-    """Each face's chart: faces joined across uncut edges, numbered from 0."""
-    sets = _Sets(len(mesh_graph.starts))
-    for f0, f1 in mesh_graph.edge_faces[mesh_graph.interior(seams)].tolist():
-        _ = sets.join(f0, f1)
-    _roots, labels = np.unique([sets.root(f) for f in range(len(mesh_graph.starts))], return_inverse=True)
+    """
+    Each face's chart: faces joined across uncut edges, numbered from 0 in the order of each
+    chart's lowest face.
+    """
+    pairs = mesh_graph.edge_faces[mesh_graph.interior(seams)]
+    a, b = pairs[:, 0], pairs[:, 1]
+    label = np.arange(len(mesh_graph.starts), dtype=np.int64)
+    # Each chart's lowest face, by hooking each tree's root under the lower root across an
+    # uncut edge, then jumping pointers to the roots: a few rounds, all in numpy.
+    while True:
+        la, lb = label[a], label[b]
+        apart = la != lb
+        if not apart.any():
+            break
+        low = np.minimum(la[apart], lb[apart])
+        np.minimum.at(label, la[apart], low)
+        np.minimum.at(label, lb[apart], low)
+        while True:
+            jumped = label[label]
+            if np.array_equal(jumped, label):
+                break
+            label = jumped
+    _roots, labels = np.unique(label, return_inverse=True)
     return labels.ravel().astype(np.int64)
+
+
+def _crossing_all(a: Floats, b: Floats) -> bool:
+    """``_crossing`` by testing every pair, in blocks of 512 segments."""
+    for low in range(0, len(a), 512):
+        p, q = a[low:low + 512, None], b[low:low + 512, None]
+        d1 = _orient(p, q, a[None]) * _orient(p, q, b[None])
+        d2 = _orient(a[None], b[None], p) * _orient(a[None], b[None], q)
+        if np.any((d1 < 0.0) & (d2 < 0.0)):
+            return True
+    return False
+
+
+#: ``_crossing`` tests every pair of a cell holding more segments than this (a collapsed island).
+_CROWDED = 512
+
+
+def _crossing(a: Floats, b: Floats) -> bool:
+    """
+    Whether two of the segments ``a[i]``-``b[i]`` cross (strictly: segments meeting at an end do
+    not). Only segments sharing a cell of a grid about as fine as they are long are tested, not
+    every pair: a long boundary costs about its length, not its length squared. Two segments that
+    cross share the cell where they do.
+    """
+    count = len(a)
+    if count < 2:
+        return False
+    low, high = np.minimum(a, b), np.maximum(a, b)
+    extent = float(np.ptp(np.vstack((low, high)), axis=0).max())
+    # Cells of the median segment's length, but no more than about the segment count of them.
+    cell = max(float(np.median(np.linalg.norm(b - a, axis=1))), extent / math.sqrt(count), 1e-12)
+    origin = low.min(axis=0)
+    first = np.floor((low - origin) / cell).astype(np.int64)
+    spans = np.floor((high - origin) / cell).astype(np.int64) - first + 1
+    per = spans[:, 0] * spans[:, 1]
+    if int(per.sum()) > 16 * count + 1024:  # Long segments over many cells: every pair is cheaper.
+        return _crossing_all(a, b)
+    segment = np.repeat(np.arange(count), per)
+    offset = np.arange(len(segment)) - np.repeat(np.cumsum(per) - per, per)
+    across = spans[segment, 0]
+    key = (first[segment, 0] + offset % across) * (int((first[:, 1] + spans[:, 1]).max()) + 1) + \
+        first[segment, 1] + offset // across
+    order = np.argsort(key, kind="stable")
+    key, segment = key[order], segment[order]
+    starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
+    sizes = np.diff(np.r_[starts, len(key)])
+    for start in starts[sizes > _CROWDED].tolist():
+        members = segment[start:start + int(sizes[starts == start][0])]
+        if _crossing_all(a[members], b[members]):
+            return True
+    # Every pair within each other cell, cells of one size at a time.
+    for size in np.unique(sizes[(sizes > 1) & (sizes <= _CROWDED)]).tolist():
+        i, j = np.triu_indices(size, k=1)
+        cells = starts[sizes == size]
+        for chunk in range(0, len(cells), max(1, (1 << 16) // len(i))):
+            block = cells[chunk:chunk + max(1, (1 << 16) // len(i)), None]
+            pi, qi = segment[block + i[None]].ravel(), segment[block + j[None]].ravel()
+            p, q, r, t = a[pi], b[pi], a[qi], b[qi]
+            d1 = _orient(p, q, r) * _orient(p, q, t)
+            d2 = _orient(r, t, p) * _orient(r, t, q)
+            if np.any((d1 < 0.0) & (d2 < 0.0)):
+                return True
+    return False
 
 
 def folded(mesh_graph: Graph, uvs: Floats, labels: Ints, seams: Bools, which: Sequence[int] | None = None) -> Bools:
@@ -718,14 +801,7 @@ def folded(mesh_graph: Graph, uvs: Floats, labels: Ints, seams: Bools, which: Se
         border_corners = np.flatnonzero(on_border & (chart_of == chart))
         if len(border_corners) < 4:
             continue
-        a, b = uvs[border_corners], uvs[following[border_corners]]
-        for low in range(0, len(border_corners), 512):
-            p, q = a[low:low + 512, None], b[low:low + 512, None]
-            d1 = _orient(p, q, a[None]) * _orient(p, q, b[None])
-            d2 = _orient(a[None], b[None], p) * _orient(a[None], b[None], q)
-            if np.any((d1 < 0.0) & (d2 < 0.0)):
-                result[chart] = True
-                break
+        result[chart] = _crossing(uvs[border_corners], uvs[following[border_corners]])
     return result
 
 
@@ -835,7 +911,7 @@ class Unwrapper:
             if self._mesh.shape_keys is not None:
                 self._temp.shape_key_clear()
             # Mirrored too: the corners keep their order, so the faces flatten the same way round.
-            self._mesh.transform(obj.matrix_world.to_3x3().to_4x4())
+            self._mesh.transform(Matrix(world_matrix(obj).tolist()).to_3x3().to_4x4())
             for items in (self._mesh.vertices, self._mesh.edges, self._mesh.polygons):
                 items.foreach_set("hide", np.zeros(len(items), dtype=np.bool_))
             if self._mesh.uv_layers.get(uv_map) is None and self._mesh.uv_layers.new(name=uv_map) is None:

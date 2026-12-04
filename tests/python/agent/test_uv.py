@@ -206,6 +206,15 @@ def fold(i: int, _j: int) -> float:
     return 0.0 if i <= 2 else (XS[i] - XS[2]) * math.tan(math.radians(40.0))
 
 
+class StaleMatrixTest(UVTestCase):
+    def test_scale_set_in_the_same_script_counts(self) -> None:
+        obj = mesh_object("Quad", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [[0, 1, 2, 3]],
+                          [[(0, 0), (0.5, 0), (0.5, 0.5), (0, 0.5)]])
+        before = uv.texel_density(obj, 1024)["median"]
+        obj.scale = (2.0, 2.0, 2.0)  # No view_layer.update(): matrix_world is still the old one.
+        self.assertAlmostEqual(uv.texel_density(obj, 1024)["median"], before / 2.0, places=6)
+
+
 class ScaleTest(UVTestCase):
     def test_many_islands(self) -> None:
         # 12000 one-quad islands: work per island must not grow with the mesh (each call took 4 to

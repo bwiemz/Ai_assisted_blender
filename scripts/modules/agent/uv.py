@@ -46,6 +46,7 @@ from ._seams import (
 from ._seams import distortion as _face_distortion
 from ._seams import graph as _seam_graph
 from ._stats import SUMMARY_KEYS, summary, weighted_percentiles
+from ._surface import world_matrix
 from .schema import suggest
 
 __all__ = (
@@ -150,7 +151,7 @@ def _load(obj: object, uv_map: str | None) -> _Data:
     mesh.polygons.foreach_get("loop_total", counts)
     co = np.zeros(verts * 3, dtype=np.float32)
     mesh.vertices.foreach_get("co", co)
-    matrix = np.array(obj.matrix_world, dtype=np.float64)
+    matrix = world_matrix(obj)  # Evaluated: a scale set since the last update counts.
     positions = co.reshape(-1, 3).astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
 
     starts64, counts64 = starts.astype(np.int64), counts.astype(np.int64)
@@ -966,6 +967,8 @@ def _write_uvs(mesh: bpy.types.Mesh, uv_map: str, uvs: Floats) -> None:
 _HIDE = 4.0
 #: Islands of more faces than this are first cut on quick unwraps (where nearly all the time goes).
 _QUICK_FACES = 500
+#: On full unwraps, a large island's trials beyond this many are first ranked on quick ones.
+_SHORTLIST = 2
 
 
 def _small_creases(mesh_graph: Graph, creases: npt.NDArray[np.bool_], most: int) -> npt.NDArray[np.bool_]:
@@ -1142,10 +1145,16 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
                         trial[path] = True
                         trials.append((cut_to_discs(mesh_graph, trial, weights), 2))
                     now = (float(mesh_graph.areas[faces].sum()) if overlapping[island] else 0.0, float(p95[island]))
-                    for trial, parts in trials:
-                        trial_labels = charts(mesh_graph, trial)
-                        if len(np.unique(trial_labels[faces])) != parts:
-                            continue
+                    ready = [(trial, labels_of) for trial, parts in trials
+                             if len(np.unique((labels_of := charts(mesh_graph, trial))[faces])) == parts]
+                    # On full unwraps of a large island, more than _SHORTLIST trials are first scored on
+                    # quick ones, and only the best _SHORTLIST unwrapped in full: those decide. (A small
+                    # island's full unwraps are cheap, and its quick ones rank its trials less surely.)
+                    if steps != QUICK_ITERATIONS and len(ready) > _SHORTLIST and len(faces) > _QUICK_FACES:
+                        quick = [_trial_score(mesh_graph, unwrapper.unwrap(trial, faces, QUICK_ITERATIONS)[0],
+                                              labels_of, trial, faces) for trial, labels_of in ready]
+                        ready = [ready[k] for k in sorted(range(len(ready)), key=quick.__getitem__)[:_SHORTLIST]]
+                    for trial, trial_labels in ready:
                         trial_uvs, _trial_islands = unwrapper.unwrap(trial, faces, steps)
                         score = _trial_score(mesh_graph, trial_uvs, trial_labels, trial, faces)
                         if score < now and (best is None or score < best[0]):
