@@ -238,9 +238,49 @@ class ToonExportTest(unittest.TestCase):
         copied = entry["textures"]["ExpressionAtlas"]
         self.assertTrue(copied["srgb"])
         self.assertEqual((out / copied["file"]).read_bytes(), (self.folder / "maps" / "atlas.png").read_bytes())
+        self.assertEqual(entry["textures"]["BaseColor"], copied)  # the atlas is its base colour, copied once
         self.assertNotIn("expressions", data["materials"][f"AgentToon_{head.name}"])
         report = export.verify(manifest["manifest_path"])
         self.assertTrue(report["ok"], report["failed"])
+
+    def test_own_base_colour_kept(self) -> None:
+        # A mesh whose base colour is an image of its own (an eye) keeps it in Unreal; one sharing
+        # the primary's image shades with the texture set's base colour.
+        head, maps = self.head()
+        bpy.ops.mesh.primitive_cube_add(size=0.05, location=(0.1, 0.0, 1.8))
+        eye = bpy.context.active_object
+        assert eye is not None
+        eye.name = "Eye"
+        iris = saved_image(self.folder / "maps" / "iris.png", (0.2, 0.4, 0.9, 1.0), data=False)
+        _ = agent.toon.setup(eye, base_color=iris.name)
+        bpy.ops.mesh.primitive_cube_add(size=0.05, location=(-0.1, 0.0, 1.8))
+        ear = bpy.context.active_object
+        assert ear is not None
+        ear.name = "Ear"
+        _ = agent.toon.setup(ear, base_color=agent.toon.settings_of(head).base_color)  # pyright: ignore[reportOptionalMemberAccess]
+        out = self.folder / "own"
+        manifest = export.export_asset([eye, head, ear], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                       toon=True, lods=False)
+        data = json.loads((out / "Head.toon.json").read_text())
+        own = data["materials"]["AgentToon_Eye"]["textures"]["BaseColor"]
+        self.assertTrue(own["srgb"])
+        self.assertNotEqual(own["file"], data["textures"]["BaseColor"]["file"])
+        self.assertIn(own["file"], manifest["textures"].values())
+        self.assertEqual((out / own["file"]).read_bytes(), (self.folder / "maps" / "iris.png").read_bytes())
+        self.assertEqual(data["materials"]["AgentToon_Ear"]["textures"]["BaseColor"], data["textures"]["BaseColor"])
+        self.assertEqual(data["materials"][f"AgentToon_{head.name}"]["textures"]["BaseColor"],
+                         data["textures"]["BaseColor"])
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+
+        # An image of its own that was never saved is refused, naming the mesh and the image.
+        unsaved = bpy.data.images.new("iris_unsaved", 4, 4, alpha=True)
+        _ = agent.toon.setup(eye, base_color=unsaved.name)
+        refused = self.folder / "refused"
+        with self.assertRaisesRegex(ValueError, "BaseColor image of 'Eye'"):
+            _ = export.export_asset([eye, head, ear], target="UE5", out_dir=str(refused), name="Head",
+                                    textures=maps, toon=True, lods=False)
+        self.assertFalse(refused.exists() and any(refused.iterdir()))
 
     def test_each_toon_mesh_keeps_its_own_settings(self) -> None:
         # A character of several toon meshes: each mesh's materials get its own settings and images

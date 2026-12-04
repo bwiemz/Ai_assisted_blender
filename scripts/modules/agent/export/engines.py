@@ -694,6 +694,14 @@ class _Toon:
     contracts: dict[bpy.types.Object, dict[str, Any]] = field(default_factory=dict)
 
 
+def _own_base_colour(settings: Mapping[bpy.types.Object, Any], mesh: bpy.types.Object,
+                     primary: bpy.types.Object) -> bool:
+    """Whether ``mesh``'s toon base colour is an image other than the primary's (an eye's own),
+    which its material instance keeps; else it shades with the texture set's base colour."""
+    own: object = settings[mesh].base_color
+    return mesh is not primary and isinstance(own, str) and own != settings[primary].base_color
+
+
 def _toon_module() -> Any:
     """``agent.toon``, imported when used: it imports this package for the engine axes."""
     return importlib.import_module("..toon", __package__)
@@ -743,7 +751,7 @@ def _toon_check(meshes: Sequence[bpy.types.Object], textures: object, target: st
                  for mesh in meshes}
     for mesh, own in contracts.items():
         for key, entry in cast(dict[str, dict[str, Any]], own["textures"]).items():
-            if mesh is primary or key == "BaseColor":
+            if mesh is primary or (key == "BaseColor" and not _own_base_colour(settings, mesh, primary)):
                 continue
             file = str(entry["file"])
             if not file or not Path(file).is_file():
@@ -901,9 +909,10 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
     images, added to ``textures``; a copy of its ILM image replaces the texture set's ILM), and
     under ``materials`` each toon mesh's own, by the name of each of its materials: ``instance``
     (the material instance its slots get: ``MI_<stem>`` for the primary's, ``MI_<stem>_<mesh>``)
-    and its parameters (and ``expressions``, for an expression atlas), its own images copied once each (base colour, and the face mask's
-    channel, are the asset's; without an ILM image, the texture set's ILM, kept as ``ILMSet``
-    when the primary's image replaced it).
+    and its parameters (and ``expressions``, for an expression atlas), its own images copied once
+    each (the base colour is the asset's unless the mesh's is an image other than the primary's,
+    and the face mask's channel is the asset's; without an ILM image, the texture set's ILM, kept
+    as ``ILMSet`` when the primary's image replaced it).
     """
     source = cast(dict[str, dict[str, Any]], toon.contract["textures"])
     others = [mesh for mesh in toon.contracts if mesh is not toon.primary]
@@ -958,7 +967,7 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
             used.add(instance)
             own_files: dict[str, dict[str, Any]] = {"BaseColor": files["BaseColor"]}
             for key, image in cast(dict[str, dict[str, Any]], own["textures"]).items():
-                if key != "BaseColor":
+                if key != "BaseColor" or _own_base_colour(toon.settings, mesh, toon.primary):
                     own_files[key] = {"file": copy(f"{key}_{suffix}", str(image["file"])), "srgb": bool(image["srgb"])}
             if "ILM" not in own_files:
                 own_files["ILM"] = {"file": set_ilm, "srgb": False}
@@ -1175,8 +1184,9 @@ def export_asset(
         its first. Its ILM image, when it has one, is copied as ``_ILM`` (baked ILM channels
         are then refused); every image it names must be saved. The contract's ``materials``
         holds, by material name, each toon mesh's own: ``instance`` (its material instance) and
-        its parameters, its own images copied as ``_<map>_<mesh>`` (the base colour and the face
-        mask's channel are the asset's; without an ILM image, the texture set's ILM, kept as
+        its parameters, its own images copied as ``_<map>_<mesh>`` (the base colour is the
+        asset's unless the mesh's is an image other than the contract mesh's, such as an eye's; the
+        face mask's channel is the asset's; without an ILM image, the texture set's ILM, kept as
         ``_ILMSet`` when the primary's image replaced it); every image must be saved. Each mesh's toon UV map
         (``uv_map``, else the active one) must be its first: M_AgentToon samples UV channel 0.
         In the files (not in the scene)

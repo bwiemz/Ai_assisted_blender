@@ -931,7 +931,7 @@ def settings_of(obj: bpy.types.Object) -> ToonSettings | None:
 def remove(obj: bpy.types.Object) -> None:
     """
     Undo ``setup``: the original materials back in their slots (a slot ``setup`` added is
-    removed), the outline modifier and the stored settings removed, and the object's toon and
+    removed, or left empty when ``agent.expressions.overlay`` slots follow it), the outline modifier and the stored settings removed, and the object's toon and
     outline materials deleted once nothing uses them. The shared groups stay. Does nothing on an
     object that is not set up.
 
@@ -945,7 +945,10 @@ def remove(obj: bpy.types.Object) -> None:
     toon_materials = {m for m in _materials(obj) if m is not None and m.name.startswith(_GROUP)}
     if not originals:
         # setup added the one slot. (clear, not pop: pop leaves the object's slot count stale.)
-        mesh.materials.clear()
+        if any(_is_overlay(slot.material) for slot in obj.material_slots):
+            obj.material_slots[0].material = None  # overlay slots after it keep their faces
+        else:
+            mesh.materials.clear()
     for slot, material in zip(obj.material_slots, originals, strict=False):
         slot.material = material
     outline = outline_modifier(obj)

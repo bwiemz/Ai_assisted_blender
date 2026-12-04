@@ -280,6 +280,86 @@ class OverlayTest(unittest.TestCase):
             _ = expressions.overlay(sphere, "BLUSH")
         self.assertEqual((len(mesh.vertices), set(bpy.data.materials), mesh.shape_keys), (count, materials, None))
 
+    @staticmethod
+    def slot_materials(head: bpy.types.Object) -> list[str | None]:
+        return [s.material.name if s.material is not None else None for s in head.material_slots]
+
+    @staticmethod
+    def overlay_faces(mesh: bpy.types.Mesh, slot: int) -> int:
+        indices = np.zeros(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("material_index", indices)
+        return int((indices == slot).sum())
+
+    def test_overlay_on_a_head_without_materials(self) -> None:
+        # A bare template head has no material slot: its faces keep an empty slot 0, the overlay
+        # gets slot 1, and the toon look set up afterwards (and removed again) keeps the overlay.
+        head = anime_head(subdivisions=1)
+        mesh = head.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        faces = len(mesh.polygons)
+        _ = expressions.overlay(head, "BLUSH")
+        self.assertEqual(self.slot_materials(head), [None, f"AgentOverlay_{head.name}_BLUSH"])
+        self.assertEqual(self.overlay_faces(mesh, 0), faces)
+        self.assertEqual(self.overlay_faces(mesh, 1), len(mesh.polygons) - faces)
+        _ = expressions.overlay(head, "TEARS")  # the head's own faces are still there to place on
+        _ = toon.setup(head)
+        self.assertEqual(self.slot_materials(head), [f"AgentToon_{head.name}", f"AgentOverlay_{head.name}_BLUSH",
+                                                     f"AgentOverlay_{head.name}_TEARS"])
+        toon.remove(head)
+        self.assertEqual(self.slot_materials(head), [None, f"AgentOverlay_{head.name}_BLUSH",
+                                                     f"AgentOverlay_{head.name}_TEARS"])
+
+    def test_toon_remove_keeps_overlays(self) -> None:
+        # setup made slot 0; removing the toon look must not take the overlay's slot with it.
+        head = anime_head(subdivisions=1)
+        mesh = head.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        _ = toon.setup(head)
+        _ = expressions.overlay(head, "BLUSH")
+        added = self.overlay_faces(mesh, 1)
+        self.assertGreater(added, 0)
+        toon.remove(head)
+        self.assertEqual(self.slot_materials(head), [None, f"AgentOverlay_{head.name}_BLUSH"])
+        self.assertEqual(self.overlay_faces(mesh, 1), added)
+
+    def test_failed_overlay_leaves_the_head_as_it_was(self) -> None:
+        # A failure after the slot, vertices and UV map are made takes all of them back.
+        real = expressions._add_pieces  # pyright: ignore[reportPrivateUsage]
+
+        def failing(*args: Any) -> None:
+            real(*args)
+            raise RuntimeError("made to fail")
+
+        for setup_first in (True, False):
+            with self.subTest(setup_first=setup_first):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                head = anime_head(subdivisions=1)
+                mesh = head.data
+                assert isinstance(mesh, bpy.types.Mesh)
+                if setup_first:
+                    _ = toon.setup(head)
+                    _ = head.shape_key_add(name="Basis", from_mix=False)
+                slots = self.slot_materials(head)
+                uv_maps = [layer.name for layer in mesh.uv_layers]
+                count, faces = len(mesh.vertices), len(mesh.polygons)
+                keys = None if mesh.shape_keys is None else [k.name for k in mesh.shape_keys.key_blocks]
+                materials, images = set(bpy.data.materials), set(bpy.data.images)
+                expressions._add_pieces = failing  # pyright: ignore[reportPrivateUsage]
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "made to fail"):
+                        _ = expressions.overlay(head, "BLUSH")
+                finally:
+                    expressions._add_pieces = real  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(self.slot_materials(head), slots)
+                self.assertEqual(len(mesh.materials), len(slots))
+                self.assertEqual([layer.name for layer in mesh.uv_layers], uv_maps)
+                self.assertEqual((len(mesh.vertices), len(mesh.polygons)), (count, faces))
+                self.assertEqual(None if mesh.shape_keys is None else [k.name for k in mesh.shape_keys.key_blocks],
+                                 keys)
+                self.assertEqual((set(bpy.data.materials), set(bpy.data.images)), (materials, images))
+                # And the head still takes an overlay.
+                self.assertEqual(expressions.overlay(head, "BLUSH"), "ovl_BLUSH")
+
 
 class DrawOverHairTest(unittest.TestCase):
     @override

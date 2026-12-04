@@ -564,7 +564,8 @@ def overlay(head_obj: bpy.types.Object, kind: str, *, image: str | np.ndarray | 
     Its pieces are grids of quads added to the head's mesh, placed from ``agent_landmarks``,
     lying 0.5 mm off the surface, in a new material slot ``AgentOverlay_<head>_<kind>``: the
     image in UV map ``OVERLAY_UV``, flat and see-through where its alpha is under 0.5, drawn
-    over hair (``agent.toon.DRAW_OVER_KEY``); ``agent.toon.setup`` leaves the slot alone. Their
+    over hair (``agent.toon.DRAW_OVER_KEY``); ``agent.toon.setup`` leaves the slot alone. A head
+    with no material slot first gets an empty one for its own faces. Their
     corners in the head's other UV maps take the surface's UVs beneath them, and their vertices
     the nearest vertex's weights, so they follow the head's bones. In the basis, and in every
     other shape key, each piece is collapsed to its centre (no area); the key ``ovl_<kind>``
@@ -618,15 +619,18 @@ def overlay(head_obj: bpy.types.Object, kind: str, *, image: str | np.ndarray | 
         placed.append((middle, np.array(points), triangles))
 
     images_before, materials_before = set(bpy.data.images), set(bpy.data.materials)
+    slots_before = list(mesh.materials)
+    uv_maps_before = {layer.name for layer in mesh.uv_layers}
     had_keys = keys is not None
     count = len(mesh.vertices)
-    slot = len(mesh.materials)
-    added_slot = False
     try:
         picture = _overlay_image(image, f"AgentOverlay_{head.name}_{kind}", kind)
         material = _overlay_material(f"AgentOverlay_{head.name}_{kind}", picture, kind)
+        if not mesh.materials:
+            # The head's faces (material index 0) keep an empty slot of their own, as before.
+            mesh.materials.append(None)
+        slot = len(mesh.materials)
         mesh.materials.append(material)
-        added_slot = True
         _add_pieces(head, mesh, surface, placed, slot)
         if not had_keys:
             _ = head.shape_key_add(name="Basis", from_mix=False)
@@ -638,7 +642,7 @@ def overlay(head_obj: bpy.types.Object, kind: str, *, image: str | np.ndarray | 
         key.data.foreach_set("co", grown.ravel())
         key.value = 0.0
     except BaseException:
-        _undo_overlay(head, mesh, count, slot if added_slot else None, had_keys, key_name)
+        _undo_overlay(head, mesh, count, slots_before, uv_maps_before, had_keys, key_name)
         for made in set(bpy.data.materials) - materials_before:
             bpy.data.materials.remove(made)
         for made in set(bpy.data.images) - images_before:
@@ -696,9 +700,11 @@ def _add_pieces(head: bpy.types.Object, mesh: bpy.types.Mesh, surface: _Surface,
         bm.free()
 
 
-def _undo_overlay(head: bpy.types.Object, mesh: bpy.types.Mesh, count: int, slot: int | None,
-                  had_keys: bool, key_name: str) -> None:
-    """Take back what ``overlay`` added: its key (and a Basis it made), vertices and slot."""
+def _undo_overlay(head: bpy.types.Object, mesh: bpy.types.Mesh, count: int,
+                  slots: Sequence[bpy.types.Material | None], uv_maps: set[str], had_keys: bool,
+                  key_name: str) -> None:
+    """Take back what ``overlay`` added: its key (and a Basis it made), vertices, UV map and
+    slots (``slots`` and ``uv_maps`` are the head's before the call)."""
     keys = mesh.shape_keys
     if keys is not None:
         if not had_keys:
@@ -714,5 +720,10 @@ def _undo_overlay(head: bpy.types.Object, mesh: bpy.types.Mesh, count: int, slot
             bm.to_mesh(mesh)
         finally:
             bm.free()
-    if slot is not None and len(mesh.materials) > slot:
-        _ = mesh.materials.pop(index=slot)
+    for layer in [layer for layer in mesh.uv_layers if layer.name not in uv_maps]:
+        mesh.uv_layers.remove(layer)
+    if len(mesh.materials) != len(slots):
+        # clear and refill, not pop: pop leaves the object's slot count stale.
+        mesh.materials.clear()
+        for material in slots:
+            mesh.materials.append(material)
