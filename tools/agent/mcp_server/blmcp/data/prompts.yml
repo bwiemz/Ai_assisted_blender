@@ -19,6 +19,10 @@ initial_instructions: |
       each shape key alone; look at them after skinning or making face shapes.
     * `agent_reference_match` - the model's silhouettes against a concept turnaround sheet,
       view by view; fix the worst bands it names, then match again.
+    * `agent_toon_snapshot` - the toon look (cel shading, face shadows, outlines) as the engine
+      material will show it; look at it after every toon change.
+    * `agent_style_check` - an asset against a style guide file: triangle budget, texel
+      density, palette, value shares, outline width, heads tall, eye size.
   Never guess Blender names:
     * `agent_node_schema` / `agent_rna_schema` - exact node types, sockets, properties and
       enum values of this build.

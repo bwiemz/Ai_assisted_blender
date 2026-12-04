@@ -7,6 +7,7 @@
 
 """Style guides as data and the checks against them: ``agent.style``."""
 
+import base64
 import json
 import shutil
 import tempfile
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any, cast, override
 
 import agent
+import agent._mcp
 import bmesh
 import bpy
 import mocap_rigs
@@ -230,6 +232,88 @@ class CheckTest(unittest.TestCase):
             _ = style.check([bare], {"name": "t"}, "prop")  # pyright: ignore[reportArgumentType]
         with self.assertRaisesRegex(ValueError, "views"):
             _ = style.check([bare], the_guide, "prop", views=("sideways",))
+
+
+def toon_head() -> bpy.types.Object:
+    """A toon anime head in a warm skin colour (hue matters to the palette score)."""
+    head = agent.retopo.anime_head(subdivisions=1)
+    _ = agent.toon.setup(head, base_color=(0.85, 0.45, 0.35, 1.0))
+    return head
+
+
+class CompareTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_compare_self(self) -> None:
+        head = toon_head()
+        concept = agent.snapshot.view_pixels([head], "front", "TOON", size=512)
+        result = style.compare([head], concept, origin="BOTTOM")
+        for key in ("palette", "values", "proportions", "line_weight", "overall"):
+            self.assertTrue(0.0 <= result[key] <= 1.0, (key, result[key]))
+        self.assertGreaterEqual(result["overall"], 0.95, result)
+        self.assertGreater(result["detail"]["model_line_share"], 0.0)  # the outline is seen as line work
+
+    def test_compare_recoloured(self) -> None:
+        head = toon_head()
+        concept = agent.snapshot.view_pixels([head], "front", "TOON", size=512)
+        recoloured = np.ascontiguousarray(concept[..., [2, 0, 1, 3]])  # hue turned 120°
+        result = style.compare([head], recoloured, origin="BOTTOM")
+        self.assertLess(result["palette"], 0.6, result)
+        self.assertGreaterEqual(result["proportions"], 0.9, result)
+        # The same figure on a clear background is cut by its alpha.
+        clear = concept.copy()
+        clear[np.all(concept == concept[0, 0], axis=2)] = 0
+        self.assertGreaterEqual(style.compare([head], clear, origin="BOTTOM")["proportions"], 0.9)
+
+    def test_compare_bad_input(self) -> None:
+        head = toon_head()
+        concept = agent.snapshot.view_pixels([head], "front", "TOON", size=128)
+        with self.assertRaisesRegex(ValueError, "origin"):
+            _ = style.compare([head], concept)
+        with self.assertRaisesRegex(ValueError, "figure"):
+            _ = style.compare([head], np.full((64, 64, 4), 255, dtype=np.uint8), origin="TOP")
+        with self.assertRaisesRegex(ValueError, "view"):
+            _ = style.compare([head], concept, origin="BOTTOM", view="sideways")
+        with self.assertRaisesRegex(TypeError, "concept"):
+            _ = style.compare([head], 5, origin="TOP")  # pyright: ignore[reportArgumentType]
+        empty = bpy.data.objects.new("Nothing", None)
+        bpy.context.scene.collection.objects.link(empty)
+        with self.assertRaisesRegex(ValueError, "objects"):
+            _ = style.compare([empty], concept, origin="BOTTOM")
+
+
+class McpTest(unittest.TestCase):
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = Path(tempfile.mkdtemp(prefix="agent_style_mcp_test_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def test_toon_snapshot(self) -> None:
+        cube = toon_cube(off_face=False)
+        result = agent._mcp.toon_snapshot([cube.name], views=["front", "right"], size=64, light=[1.0, 0.0, 0.0])
+        png = base64.b64decode(result["png_base64"])
+        self.assertTrue(png.startswith(b"\x89PNG"))
+        self.assertEqual((result["width"], result["height"]), (128, 64))
+        self.assertEqual(result["cells"], [["front", "TOON"], ["right", "TOON"]])
+        with self.assertRaisesRegex(TypeError, "light"):  # toon's contract for a light that is not 3 numbers
+            _ = agent._mcp.toon_snapshot([cube.name], light=[1.0, 0.0])
+
+    def test_style_check(self) -> None:
+        cube = toon_cube(off_face=False)
+        path = self.folder / "guide.json"
+        style.save(guide(triangles=(1, 100)), str(path))
+        result = agent._mcp.style_check([cube.name], str(path), "prop")
+        self.assertIs(result["passed"], True, result)
+        self.assertEqual([c["name"] for c in result["checks"]], list(style.CHECKS))
+        with self.assertRaisesRegex(ValueError, "guide_path"):
+            _ = agent._mcp.style_check([cube.name], str(self.folder / "missing.json"), "prop")
+        with self.assertRaisesRegex(ValueError, "asset_class"):
+            _ = agent._mcp.style_check([cube.name], str(path), "hero")
 
 
 if __name__ == "__main__":

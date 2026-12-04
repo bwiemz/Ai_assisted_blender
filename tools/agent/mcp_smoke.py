@@ -105,7 +105,7 @@ async def run(port: int, checks: Checks) -> None:
         tools = {t.name: t for t in (await session.list_tools()).tools}
         for name in ("agent_mesh_health", "agent_snapshot", "agent_node_schema", "agent_rna_schema",
                      "agent_build_node_tree", "agent_checkpoint", "agent_api_reference", "agent_qa_sheet",
-                     "agent_reference_match"):
+                     "agent_reference_match", "agent_toon_snapshot", "agent_style_check"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -171,6 +171,32 @@ async def run(port: int, checks: Checks) -> None:
                      f"an unknown view is an error naming 'front' (got {text_of(misnamed)[:200]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             f"import shutil, os\nshutil.rmtree(os.path.dirname({sheet_path!r}))\nresult = {{}}")}))
+
+        toon = await session.call_tool("agent_toon_snapshot", {"objects": ["Cube"], "views": ["front"], "size": 64,
+                                                               "light": [1.0, -1.0, 1.0]})
+        toon_images = [c for c in toon.content if isinstance(c, ImageContent)]
+        checks.check(not toon.isError and len(toon_images) == 1 and len(base64.b64decode(toon_images[0].data)) > 100,
+                     f"agent_toon_snapshot draws the cube (got {text_of(toon)[:200]})")
+        made_guide = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import agent, os, tempfile\n"
+            "path = os.path.join(tempfile.mkdtemp(prefix='agent_smoke_'), 'guide.json')\n"
+            "rules = agent.style.ClassRules(triangles=(1, 100))\n"
+            "agent.style.save(agent.style.Guide(name='smoke', palette=((0.8, 0.8, 0.8),), classes={'prop': rules}), path)\n"
+            "result = {'path': path}")}))
+        guide_path = str(result_of(made_guide).get("path"))
+        styled = json_of(await session.call_tool("agent_style_check", {
+            "objects": ["Cube"], "guide_path": guide_path, "asset_class": "prop"}))
+        style_checks = cast("list[dict[str, Any]]", styled.get("checks", []))
+        nothing: dict[str, Any] = {}
+        triangles = next((c for c in style_checks if c.get("name") == "triangles"), nothing)
+        checks.check(triangles.get("value") == 12 and triangles.get("passed") is True and "passed" in styled,
+                     f"agent_style_check counts the cube's 12 triangles (got {json.dumps(styled)[:300]})")
+        wrong_class = await session.call_tool("agent_style_check", {
+            "objects": ["Cube"], "guide_path": guide_path, "asset_class": "hero"})
+        checks.check(wrong_class.isError and "prop" in text_of(wrong_class),
+                     f"an unknown asset class is an error naming the guide's classes (got {text_of(wrong_class)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            f"import shutil, os\nshutil.rmtree(os.path.dirname({guide_path!r}))\nresult = {{}}")}))
 
         schema = json_of(await session.call_tool("agent_node_schema", {"search": "principled"}))
         idnames = {n["bl_idname"] for n in schema.get("node_types", [])}

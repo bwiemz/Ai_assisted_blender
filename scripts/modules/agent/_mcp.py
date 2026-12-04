@@ -29,6 +29,7 @@ from . import reference as _reference
 from . import schema as _schema
 from . import skin as _skin
 from . import snapshot as _snapshot
+from . import style as _style
 
 __all__ = (
     "api_reference",
@@ -233,6 +234,56 @@ def reference_match(objects: Sequence[str], reference_path: str, views: Sequence
         path.unlink(missing_ok=True)
     numbers = {key: value for key, value in info.items() if key != "filepath"}
     return {"png_base64": base64.b64encode(png).decode("ascii"), **numbers}
+
+
+def toon_snapshot(objects: Sequence[str], *, views: Sequence[str] = _snapshot.DEFAULT_VIEWS, size: int = 384,
+                  light: Sequence[float] | None = None) -> dict[str, Any]:
+    """
+    ``agent.toon.shade``'s TOON view of ``objects`` (one column per view, outlines drawn, lit
+    toward ``light`` or the toon sun) as base64 PNG.
+
+    :return: {"png_base64", "width", "height", "cells": [[view, "TOON"], ...]}.
+    """
+    objects, views = _names("objects", objects), _names("views", views)
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    if size < 32:
+        raise ValueError(f"size {size} is too small (minimum 32)")
+    if max(1, len(views)) * size * size > _MAX_SHEET_PIXELS:
+        raise ValueError(f"{len(views)} views at {size} px exceeds {_MAX_SHEET_PIXELS} pixels; lower size or ask "
+                         "for fewer views")
+    resolved = [resolve_object(name) for name in objects]
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_toon_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        info = _snapshot.multiview(resolved, views=views, modes=("TOON",), size=size, wire=False,
+                                   filepath=str(path), light=light)
+        png = path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+    return {"png_base64": base64.b64encode(png).decode("ascii"), "width": info["width"], "height": info["height"],
+            "cells": info["cells"]}
+
+
+def style_check(objects: Sequence[str], guide_path: str, asset_class: str) -> dict[str, Any]:
+    """
+    ``agent.style.check`` of ``objects`` against the style guide at ``guide_path`` (the JSON
+    ``agent.style.save`` writes) for ``asset_class``.
+
+    :return: {"passed", "checks"} as ``agent.style.check`` gives them.
+    """
+    objects = _names("objects", objects)
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    if not isinstance(guide_path, str) or not guide_path:  # pyright: ignore[reportUnnecessaryIsInstance] (clients send any JSON)
+        raise ValueError(f"guide_path must be the path of a style guide file, not {guide_path!r}")
+    file = Path(guide_path).expanduser()
+    if not file.is_file():
+        raise ValueError(f"guide_path {guide_path!r} is not a file")
+    guide = _style.load(str(file))
+    resolved = [resolve_object(name) for name in objects]
+    return _style.check(resolved, guide, asset_class)
 
 
 def node_schema(

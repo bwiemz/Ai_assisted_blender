@@ -32,6 +32,8 @@ _FUNCTIONS = frozenset((
     "reference_match",
     "rna_schema",
     "snapshot",
+    "style_check",
+    "toon_snapshot",
 ))
 
 _JSON_SCALARS = (str, int, float, bool, type(None))

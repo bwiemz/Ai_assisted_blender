@@ -37,6 +37,7 @@ from ._result import returns
 from .image import ORIGINS
 from .image import read as _image_read
 from .mocap import characterize
+from .reference import match as _reference_match
 from .schema import suggest
 from .snapshot import SKIP_ATTRIBUTE, VIEWS, bounds, gbuffer
 from .toon import FACE_ATTRIBUTE, settings_of, shade
@@ -47,6 +48,7 @@ __all__ = (
     "ClassRules",
     "Guide",
     "check",
+    "compare",
     "load",
     "palette_from_images",
     "save",
@@ -60,8 +62,16 @@ CHECKS: tuple[str, ...] = ("triangles", "texel_density", "palette", "value_share
                            "eye_height_ratio")
 #: Value bands of ``value_shares``: L*/100 below the first is dark, from the second up light.
 _BANDS = (0.33, 0.66)
-#: Most pixels ``palette_from_images`` clusters (a seeded sample of more).
+#: Most pixels ``palette_from_images`` and ``compare`` cluster (a seeded sample of more).
 _MOST_SAMPLES = 20000
+#: How far (largest channel difference, 0-1) a concept pixel may be from the corner colour and
+#: still be background.
+_KEY_TOLERANCE = 0.08
+#: Line work, for ``compare``: pixels ``_LINE_BELOW`` L* or more under the figure's median that
+#: touch the background or a pixel at least ``_LINE_STEP`` L* lighter.
+_LINE_BELOW, _LINE_STEP = 25.0, 20.0
+#: Palette ΔE at which ``compare``'s palette score reaches 0.
+_PALETTE_SPAN = 50.0
 #: Object types with geometry to count and draw.
 _GEOMETRY = frozenset({'MESH', 'CURVE', 'SURFACE', 'META', 'FONT'})
 #: Landmarks ``eye_height_ratio`` reads (``agent.retopo`` templates' ``agent_landmarks``).
@@ -290,14 +300,14 @@ def save(guide: Guide, path: str) -> None:
 # --- Palettes from images ----------------------------------------------------------------------
 
 
-def _image_rgba(image: object, index: int, origin: str | None) -> npt.NDArray[np.float64]:
-    """An image (a file, or an array in 0-1, or 0-255 for uint8) as RGBA rows."""
+def _picture(image: object, what: str, origin: str | None) -> npt.NDArray[np.float64]:
+    """An image (a file, or an array in 0-1, or 0-255 for uint8) as H x W x 4 RGBA, top row first."""
     if isinstance(image, (str, os.PathLike)):
-        return _image_read(str(image), origin="TOP").reshape(-1, 4).astype(np.float64)
+        return _image_read(str(image), origin="TOP").astype(np.float64)
     if not isinstance(image, np.ndarray):
-        raise TypeError(f"images[{index}] must be an image file or a numpy array, not {type(image).__name__}")
+        raise TypeError(f"{what} must be an image file or a numpy array, not {type(image).__name__}")
     if origin not in ORIGINS:
-        raise ValueError(f"origin must be 'TOP' or 'BOTTOM' for an array image (images[{index}]), not {origin!r}")
+        raise ValueError(f"origin must be 'TOP' or 'BOTTOM' for an array image ({what}), not {origin!r}")
     array = cast(npt.NDArray[Any], image)
     if array.dtype == np.uint8:
         values = array.astype(np.float64) / 255.0
@@ -306,14 +316,14 @@ def _image_rgba(image: object, index: int, origin: str | None) -> npt.NDArray[np
     elif array.dtype.kind == "f":
         values = array.astype(np.float64)
     else:
-        raise TypeError(f"images[{index}] must hold floats (0-1) or uint8/uint16, not {array.dtype}")
+        raise TypeError(f"{what} must hold floats (0-1) or uint8/uint16, not {array.dtype}")
     if values.ndim == 2:
         values = np.repeat(values[:, :, None], 3, axis=2)
-    if values.ndim != 3 or values.shape[2] not in (3, 4):
-        raise ValueError(f"images[{index}] must be H x W, H x W x 3 or H x W x 4, not shape {values.shape}")
+    if values.ndim != 3 or values.shape[2] not in (3, 4) or values.shape[0] < 1 or values.shape[1] < 1:
+        raise ValueError(f"{what} must be H x W, H x W x 3 or H x W x 4, not shape {values.shape}")
     if values.shape[2] == 3:
         values = np.concatenate((values, np.ones((*values.shape[:2], 1))), axis=2)
-    return values.reshape(-1, 4)
+    return values if origin == "TOP" else values[::-1]
 
 
 def _kmeans(points: npt.NDArray[np.float64], k: int, rng: np.random.Generator
@@ -362,19 +372,26 @@ def palette_from_images(images: Sequence[str | npt.NDArray[Any]], k: int = 8, *,
         raise ValueError("images is empty")
     count = whole(k, "k", low=1)
     rng = np.random.default_rng(whole(seed, "seed", low=0))
-    rows = np.concatenate([_image_rgba(image, i, origin) for i, image in enumerate(images)])
+    rows = np.concatenate([_picture(image, f"images[{i}]", origin).reshape(-1, 4) for i, image in enumerate(images)])
     opaque = rows[rows[:, 3] >= 0.5, :3]
     if not len(opaque):
         raise ValueError("images have no opaque pixel (alpha 0.5 or more)")
-    if len(opaque) > _MOST_SAMPLES:
-        opaque = opaque[np.sort(rng.choice(len(opaque), _MOST_SAMPLES, replace=False))]
-    points = _lab(opaque)
-    count = min(count, len(np.unique(np.round(points, 3), axis=0)))
+    centres, _shares = _palette(opaque, count, rng)
+    return [(float(c[0]), float(c[1]), float(c[2])) for c in _srgb(centres)]
+
+
+def _palette(srgb: npt.NDArray[np.float64], k: int, rng: np.random.Generator
+             ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Up to ``k`` Lab colours summing up the sRGB pixels (k-means++), largest share first, and
+    their shares."""
+    if len(srgb) > _MOST_SAMPLES:
+        srgb = srgb[np.sort(rng.choice(len(srgb), _MOST_SAMPLES, replace=False))]
+    points = _lab(srgb)
+    count = min(k, len(np.unique(np.round(points, 3), axis=0)))
     centres, labels = _kmeans(points, count, rng)
-    shares = np.bincount(labels, minlength=len(centres))
+    shares = np.bincount(labels, minlength=len(centres)) / len(points)
     order = np.argsort(-shares, kind="stable")
-    colours = _srgb(centres[order])
-    return [(float(c[0]), float(c[1]), float(c[2])) for c in colours]
+    return centres[order], shares[order]
 
 
 # --- Checks ------------------------------------------------------------------------------------
@@ -514,13 +531,18 @@ def _check_palette(pixels: npt.NDArray[np.float64], guide: Guide, views: Sequenc
                    f"ΔE {guide.palette_tolerance:g} of the {len(guide.palette)}-colour palette")
 
 
+def _value_shares(srgb: npt.NDArray[np.float64]) -> list[float]:
+    """The light, mid and dark shares of sRGB pixels (L*/100 from 0.66, from 0.33, below)."""
+    lightness = _lab(srgb)[:, 0] / 100.0
+    return [float((lightness >= _BANDS[1]).mean()), float(((lightness >= _BANDS[0]) & (lightness < _BANDS[1])).mean()),
+            float((lightness < _BANDS[0]).mean())]
+
+
 def _check_values(pixels: npt.NDArray[np.float64], rules: ClassRules) -> dict[str, Any]:
     expected = None if rules.value_shares is None else list(rules.value_shares)
     if not len(pixels):
         return _result("value_shares", None, None, expected, "nothing is drawn")
-    lightness = _lab(pixels)[:, 0] / 100.0
-    shares = [float((lightness >= _BANDS[1]).mean()), float(((lightness >= _BANDS[0]) & (lightness < _BANDS[1])).mean()),
-              float((lightness < _BANDS[0]).mean())]
+    shares = _value_shares(pixels)
     passed = None if rules.value_shares is None else all(
         abs(got - want) <= rules.value_tolerance for got, want in zip(shares, rules.value_shares, strict=True))
     return _result("value_shares", passed, [round(s, 4) for s in shares], expected,
@@ -695,3 +717,152 @@ def check(objects: Iterable[bpy.types.Object | str], guide: Guide, asset_class: 
     assert tuple(r["name"] for r in results) == CHECKS
     return {"passed": not any(r["passed"] is False for r in results), "checks": results}
 
+
+# --- Comparing with concept art ----------------------------------------------------------------
+
+
+def _view(view: object) -> str:
+    if not isinstance(view, str) or view not in VIEWS:
+        raise ValueError(f"view must be one of {', '.join(VIEWS)}, not {view!r}{suggest(str(view), VIEWS)}")
+    return view
+
+
+def _cut(picture: npt.NDArray[np.float64]) -> npt.NDArray[np.bool_]:
+    """The figure: the opaque pixels on a mostly clear border, else the pixels that are not the
+    corners' colour."""
+    alpha = picture[..., 3]
+    border = np.concatenate((alpha[0], alpha[-1], alpha[:, 0], alpha[:, -1]))
+    if float(np.median(border)) < 0.5:
+        figure = alpha >= 0.5
+    else:
+        corners = picture[[0, 0, -1, -1], [0, -1, 0, -1], :3]
+        key = np.median(corners, axis=0)
+        figure = (np.abs(picture[..., :3] - key).max(axis=2) > _KEY_TOLERANCE) & (alpha >= 0.5)
+    if not figure.any():
+        raise ValueError("concept has no figure: every pixel is clear or the corners' colour")
+    return figure
+
+
+def _fit(picture: npt.NDArray[np.float64], figure: npt.NDArray[np.bool_], rows: int
+         ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.bool_]]:
+    """The figure's bounding box of ``picture`` and ``figure``, scaled (nearest pixel, aspect kept)
+    to ``rows`` rows: line work keeps its share of the figure as it is resampled."""
+    found_rows, found_columns = np.nonzero(figure)
+    top, bottom = int(found_rows.min()), int(found_rows.max()) + 1
+    left, right = int(found_columns.min()), int(found_columns.max()) + 1
+    height, width = bottom - top, right - left
+    columns = max(1, round(width * rows / height))
+    pick_rows = top + np.minimum((np.arange(rows) + 0.5) * height / rows, height - 1).astype(np.int64)
+    pick_columns = left + np.minimum((np.arange(columns) + 0.5) * width / columns, width - 1).astype(np.int64)
+    return picture[np.ix_(pick_rows, pick_columns)], figure[np.ix_(pick_rows, pick_columns)]
+
+
+def _line_share(picture: npt.NDArray[np.float64], figure: npt.NDArray[np.bool_]) -> float:
+    """The share of figure pixels that are line work: ``_LINE_BELOW`` L* under the figure's median
+    or darker, and touching the background or a figure pixel ``_LINE_STEP`` L* lighter (8
+    neighbours)."""
+    lightness = _lab(picture[..., :3])[..., 0]
+    height, width = figure.shape
+    padded_light = np.pad(lightness, 1, mode="edge")
+    padded_figure = np.pad(figure, 1, constant_values=False)
+    edge = np.zeros_like(figure)
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            if dr == dc == 0:
+                continue
+            other = padded_figure[1 + dr:height + 1 + dr, 1 + dc:width + 1 + dc]
+            other_light = padded_light[1 + dr:height + 1 + dr, 1 + dc:width + 1 + dc]
+            edge |= ~other | (other_light >= lightness + _LINE_STEP)
+    dark = lightness <= float(np.median(lightness[figure])) - _LINE_BELOW
+    lines = figure & dark & edge
+    return float(lines.sum()) / float(figure.sum())
+
+
+def _palette_distance(a: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
+                      b: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]) -> float:
+    """The share-weighted mean ΔE from each palette's colours to the other's nearest, both ways."""
+    (colours_a, shares_a), (colours_b, shares_b) = a, b
+    distance = np.sqrt(((colours_a[:, None, :] - colours_b[None, :, :]) ** 2).sum(axis=2))
+    return 0.5 * (float(shares_a @ distance.min(axis=1)) + float(shares_b @ distance.min(axis=0)))
+
+
+def _rounded(colours: npt.NDArray[np.float64]) -> list[list[float]]:
+    return [[round(float(v), 4) for v in colour] for colour in _srgb(colours)]
+
+
+@returns("palette", "values", "proportions", "line_weight", "overall", "detail",
+         nested={"detail": ("model_palette", "concept_palette", "palette_delta_e", "model_values", "concept_values",
+                            "band_width_error", "iou", "mirrored", "model_line_share", "concept_line_share")})
+def compare(objects: Iterable[bpy.types.Object | str], concept: str | npt.NDArray[Any], *, view: str = "front",
+            origin: str | None = None, size: int = 512, light: Sequence[float] | None = None) -> dict[str, Any]:
+    """
+    How close the objects' TOON view (``toon.shade``, outlines drawn) comes to a concept
+    drawing of the same view, by four scores from 0 (unlike) to 1 (alike), and ``overall``,
+    their mean. Nothing in the scene changes.
+
+    The concept's figure is cut by its alpha when its border is mostly clear, else by keying
+    out its corners' colour; both figures are cropped to their bounds, and the concept's scaled
+    to the model's height (nearest pixel), so line widths compare.
+
+    - ``palette``: 1 - (the share-weighted mean ΔE from each figure's 8-colour palette, as
+      ``palette_from_images`` finds it, to the other's nearest colour, both ways) / 50.
+    - ``values``: 1 - half the summed difference of the light, mid and dark shares (``check``'s
+      bands).
+    - ``proportions``: 1 - ``reference.match``'s band width error over 16 bands (the silhouettes
+      scaled to one height and centred).
+    - ``line_weight``: 1 - |model's line share - concept's| / the larger, where the line share is
+      the share of figure pixels at least 25 L* darker than the figure's median that touch the
+      background or a pixel 20 L* lighter (1 when neither has lines).
+
+    :param concept: An image file (read as stored), or an array (H x W, x 3 or x 4; floats in
+        0-1, uint8 or uint16) in ``origin`` row order.
+    :param view: The ``snapshot.VIEWS`` name the concept shows.
+    :param size: Pixels of the model's view, 32 to 4096.
+    :param light: Toward the light, as ``toon.shade`` takes it (default: the toon sun).
+    :return: ``{"palette", "values", "proportions", "line_weight", "overall", "detail"}``; the
+        detail holds both palettes (sRGB), ``palette_delta_e``, both value shares, the
+        ``band_width_error``, ``iou`` and ``mirrored`` of ``reference.match``, and both line
+        shares.
+    :raises TypeError: If ``concept`` is not a file or an array.
+    :raises ValueError: For an unknown view, a missing ``origin`` for an array, a concept with
+        no figure, or objects that draw nothing.
+    """
+    name = _view(view)
+    pixels = whole(size, "size", low=32, high=4096)
+    picture = _picture(concept, "concept", origin)
+    figure = _cut(picture)
+    objs = _objects(objects)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    drawn = [obj for obj in objs if _triangles(obj, depsgraph)]
+    if not drawn:
+        raise ValueError(f"objects draw nothing: {', '.join(obj.name for obj in objs)} have no triangles")
+    buffer = gbuffer(drawn, name, size=pixels, attributes=(FACE_ATTRIBUTE,))
+    model = (shade(buffer, light=light)[::-1].astype(np.float64) / 255.0)
+    covered = np.ascontiguousarray((buffer.object >= 0)[::-1])
+    model_rows = np.nonzero(covered)[0]
+    model, covered = _fit(model, covered, int(model_rows.max() - model_rows.min()) + 1)
+    picture, figure = _fit(picture, figure, covered.shape[0])
+
+    model_palette = _palette(model[covered][:, :3], 8, np.random.default_rng(0))
+    concept_palette = _palette(picture[figure][:, :3], 8, np.random.default_rng(0))
+    delta = _palette_distance(model_palette, concept_palette)
+    model_values, concept_values = _value_shares(model[covered][:, :3]), _value_shares(picture[figure][:, :3])
+    with tempfile.TemporaryDirectory(prefix="agent_style_") as folder:
+        matched = _reference_match(drawn, {name: np.ascontiguousarray(figure)}, views=(name,), size=pixels, bands=16,
+                                   origin="TOP", filepath=os.path.join(folder, "overlay.png"))
+    shape = cast(dict[str, Any], matched["views"][name])
+    model_lines, concept_lines = _line_share(model, covered), _line_share(picture, figure)
+    most = max(model_lines, concept_lines)
+    scores = {
+        "palette": max(0.0, 1.0 - delta / _PALETTE_SPAN),
+        "values": 1.0 - 0.5 * sum(abs(a - b) for a, b in zip(model_values, concept_values, strict=True)),
+        "proportions": min(1.0, max(0.0, 1.0 - float(shape["band_width_error"]))),
+        "line_weight": 1.0 if most == 0.0 else 1.0 - abs(model_lines - concept_lines) / most,
+    }
+    rounded = {key: round(value, 4) for key, value in scores.items()}
+    return {**rounded, "overall": round(sum(scores.values()) / len(scores), 4), "detail": {
+        "model_palette": _rounded(model_palette[0]), "concept_palette": _rounded(concept_palette[0]),
+        "palette_delta_e": round(delta, 3), "model_values": [round(v, 4) for v in model_values],
+        "concept_values": [round(v, 4) for v in concept_values], "band_width_error": shape["band_width_error"],
+        "iou": shape["iou"], "mirrored": shape["mirrored"], "model_line_share": round(model_lines, 5),
+        "concept_line_share": round(concept_lines, 5)}}

@@ -154,6 +154,49 @@ def register(mcp: FastMCP) -> None:
         png = base64.b64decode(str(result.pop("png_base64")))
         return [Image(data=png, format="png"), json.dumps(result)]
 
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Toon Snapshot", readOnlyHint=True),
+              structured_output=False)
+    def agent_toon_snapshot(
+        objects: list[str],
+        views: list[View] | None = None,
+        size: int = 320,
+        light: list[float] | None = None,
+    ) -> list[Image | str]:
+        """
+        The objects as the toon material shades them (``agent.toon.shade`` on the CPU: cel
+        shading, face SDF, ramp tints, rim, ILM specular and outlines; no window needed), one
+        column per view. Default views: front, right, back, left, top, three_quarter.
+
+        ``light``: toward the light in world space (x, y, z); default the toon sun
+        (``agent.toon.light``) or (0.4, -0.6, 0.7). Objects without toon settings are shaded with
+        the defaults and their first material's base colour. Look at it after ``agent.toon.setup``
+        or a change of toon settings; ``agent_style_check`` measures it against a style guide.
+        """
+        args: dict[str, object] = {"objects": objects, "size": size, "light": light}
+        if views:
+            args["views"] = list(views)
+        result = _as_dict(call_agent("toon_snapshot", args))
+        return [Image(data=base64.b64decode(str(result["png_base64"])), format="png")]
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Style Check", readOnlyHint=True))
+    def agent_style_check(objects: list[str], guide_path: str, asset_class: str) -> dict[str, Any]:
+        """
+        Measure an asset against a style guide (``agent.style``): the guide at ``guide_path``
+        (JSON written by ``agent.style.save``: a palette, and budgets and proportions per asset
+        class) and its rules for ``asset_class``.
+
+        Returns ``passed`` (false when any check failed) and ``checks``, each with ``name``,
+        ``passed`` (null when its rule is not set or there is nothing to measure), ``value``,
+        ``expected`` and ``detail``: ``triangles`` (outline shells left out), ``texel_density``
+        (median px/m per mesh), ``palette`` (share of the TOON front and right views within the
+        guide's ΔE of a palette colour), ``value_shares`` (light, mid, dark), ``outline_width``,
+        ``heads_tall`` (head from the armature's head bone, else the ``face`` vertex group) and
+        ``eye_height_ratio`` (from template landmarks). For other views, sizes or a concept-art
+        comparison use ``agent.style.check`` / ``agent.style.compare`` in ``execute_blender_code``.
+        """
+        return _as_dict(call_agent("style_check", {"objects": objects, "guide_path": guide_path,
+                                                   "asset_class": asset_class}))
+
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Node Schema", readOnlyHint=True))
     def agent_node_schema(
         tree_type: TreeType = "ShaderNodeTree",
