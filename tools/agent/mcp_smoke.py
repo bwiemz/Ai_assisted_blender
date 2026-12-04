@@ -24,6 +24,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -537,9 +538,106 @@ def unit_prune_keeps_other_servers_jobs(checks: Checks) -> None:
         checks.check("job_0000000b" not in remaining, "an ended server's folder is removed after a day")
 
 
+def unit_exit_stops_queued_jobs(checks: Checks) -> None:
+    """At exit, a job still waiting in the queue never starts once the running ones end."""
+    with tempfile.TemporaryDirectory() as folder:
+        started = Path(folder) / "started"
+        blender = fake_blender(Path(folder), f"echo x >> {shlex.quote(str(started))}\nexec sleep 30\n")
+        with mock.patch.dict(os.environ, {"BLENDER_PATH": blender, "BLENDER_AGENT_JOBS_DIR": folder,
+                                          "BLENDER_AGENT_MAX_JOBS": "1"}):
+            first = jobs.start("result = {}", from_live=False)["job_id"]
+            waiting = jobs.start("result = {}", from_live=False)["job_id"]
+            deadline = time.monotonic() + 5.0
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            jobs._stop_all()  # pyright: ignore[reportPrivateUsage]
+            ended = settle(first)
+            time.sleep(0.3)
+            queued = jobs.status(waiting)
+        runs = len(started.read_text(encoding="utf-8").split()) if started.exists() else 0
+        checks.check(ended["state"] == "CANCELLED" and queued["state"] == "CANCELLED" and runs == 1,
+                     f"at exit the queued job is cancelled, never started (first {ended['state']}, "
+                     + f"queued {queued['state']}, {runs} started)")
+        jobs._stopping = False  # pyright: ignore[reportPrivateUsage]
+
+
+def unit_relative_jobs_dir(checks: Checks) -> None:
+    """A relative BLENDER_AGENT_JOBS_DIR is taken from the server's folder, not each job's."""
+    with tempfile.TemporaryDirectory() as folder:
+        blender = fake_blender(Path(folder), f"[ -f \"$AGENT_JOB_DIR/code.py\" ] && echo '{RESULT_PREFIX}{{}}'\n")
+        here = Path.cwd()
+        os.chdir(folder)
+        try:
+            with mock.patch.dict(os.environ, {"BLENDER_PATH": blender, "BLENDER_AGENT_JOBS_DIR": "jobs"}):
+                job = jobs.start("result = {}", from_live=False)
+                state = settle(job["job_id"])
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": "cache"}):
+                _ = os.environ.pop("BLENDER_AGENT_JOBS_DIR", None)
+                root = jobs._root()  # pyright: ignore[reportPrivateUsage]
+        finally:
+            os.chdir(here)
+        checks.check(state["state"] == "DONE", f"a job under a relative BLENDER_AGENT_JOBS_DIR runs (got {state})")
+        checks.check(root.is_absolute() and "cache" not in root.parts,
+                     f"a relative XDG_CACHE_HOME is ignored, as the XDG spec says (got {root})")
+
+
+def unit_status_answers_while_bridge_starts(checks: Checks) -> None:
+    """agent_bridge(status) answers at once while another call waits for a new bridge."""
+    port = free_port()
+    with tempfile.TemporaryDirectory() as runtime, \
+            mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime, "BLENDER_MCP_PORT": str(port)}):
+        os.chmod(runtime, 0o700)
+        blender = fake_blender(Path(runtime), "exec sleep 30\n")
+        with mock.patch.dict(os.environ, {"BLENDER_PATH": blender}):
+            outcome: list[object] = []
+
+            def start() -> None:
+                try:
+                    outcome.append(bridge_process.ensure_bridge("localhost", port, timeout=2.0))
+                except Exception as ex:  # noqa: BLE001 (the check reports whatever happened)
+                    outcome.append(ex)
+
+            thread = threading.Thread(target=start)
+            thread.start()
+            time.sleep(0.3)
+            began = time.monotonic()
+            answer = bridge_process.status()
+            waited = time.monotonic() - began
+            thread.join()
+        checks.check(waited < 0.5 and answer["connected"] is False,
+                     f"status answers in {waited:.2f} s while a bridge starts (got {answer})")
+        checks.check(len(outcome) == 1 and isinstance(outcome[0], ConnectionError),
+                     f"the start still times out as before (got {outcome})")
+
+
+def unit_failed_spawn_keeps_job_limit(checks: Checks) -> None:
+    """A job that cannot start does not let more than BLENDER_AGENT_MAX_JOBS run."""
+    with tempfile.TemporaryDirectory() as folder:
+        log = Path(folder) / "running"
+        blocker = fake_blender(Path(folder), "sleep 0.5\n")
+        sleeper = str(Path(folder) / "sleeper")
+        _ = Path(sleeper).write_text(f"#!/bin/sh\necho start >> {shlex.quote(str(log))}\nsleep 1\n"
+                                     + f"echo end >> {shlex.quote(str(log))}\necho '{RESULT_PREFIX}{{}}'\n",
+                                     encoding="utf-8")
+        Path(sleeper).chmod(0o755)
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_JOBS_DIR": folder, "BLENDER_AGENT_MAX_JOBS": "1"}):
+            ids: list[str] = []
+            for path in (blocker, "/nonexistent/blender-agent", sleeper, sleeper):
+                os.environ["BLENDER_PATH"] = path
+                ids.append(jobs.start("result = {}", from_live=False)["job_id"])
+            for job_id in ids:
+                _ = settle(job_id)
+        depth = most = 0
+        for line in log.read_text(encoding="utf-8").split():
+            depth += 1 if line == "start" else -1
+            most = max(most, depth)
+        checks.check(most == 1, f"at most one job runs with BLENDER_AGENT_MAX_JOBS=1 (got {most} at once)")
+
+
 def run_units(checks: Checks) -> None:
     for unit in (unit_busy_bridge_is_kept, unit_job_result_survives_exit_code, unit_prune_keeps_other_servers_jobs,
-                 unit_script_error_lines_are_read):
+                 unit_script_error_lines_are_read, unit_exit_stops_queued_jobs, unit_relative_jobs_dir,
+                 unit_status_answers_while_bridge_starts, unit_failed_spawn_keeps_job_limit):
         print(unit.__name__)
         unit(checks)
 

@@ -8,10 +8,11 @@ progress, a log, saved outputs and a result.
 
 A job runs ``blender-agent --background [input] --python-expr <runner>``, the runner the
 ``*_for_cli`` tools use, so its code sets ``result`` the same way. Each job has a private folder
-(``BLENDER_AGENT_JOBS_DIR``, by default ``$XDG_CACHE_HOME/blender-agent/jobs/<job_id>``) holding
+(``BLENDER_AGENT_JOBS_DIR``, relative to the server's folder when relative, by default
+``$XDG_CACHE_HOME/blender-agent/jobs/<job_id>``) holding
 ``code.py``, ``log.txt``, ``result.json`` and the files ``agent.job.save`` writes; the last 20
 finished jobs are kept. At most ``BLENDER_AGENT_MAX_JOBS`` (2) run at once; the rest wait in
-order. Jobs end with the server, even when it is killed outright.
+order. Jobs end with the server, even when it is killed outright; queued ones then never start.
 """
 
 __all__ = (
@@ -82,15 +83,18 @@ _lock = threading.RLock()
 _jobs: dict[str, _Job] = {}
 _queue: collections.deque[str] = collections.deque()
 _atexit_registered = False
+_stopping = False  # The server is exiting: start nothing more.
 
 
 def _root() -> Path:
     configured = os.environ.get("BLENDER_AGENT_JOBS_DIR")
     if configured:
-        return Path(configured)
+        # Absolute: each job runs in its own folder, where a relative path would mean another place.
+        return Path(configured).expanduser().absolute()
     # Not $XDG_RUNTIME_DIR: that is memory (tmpfs), and a job's copy of the live file can be large.
-    cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    return Path(cache) / "blender-agent" / "jobs"
+    # A relative XDG_CACHE_HOME is invalid, and the XDG Base Directory spec says to ignore it.
+    cache = Path(os.environ.get("XDG_CACHE_HOME", ""))
+    return (cache if cache.is_absolute() else Path.home() / ".cache") / "blender-agent" / "jobs"
 
 
 def _max_jobs() -> int:
@@ -185,11 +189,9 @@ def start(code: str, blend_file: str | None = None, from_live: bool = True, time
 
 def _pump() -> None:
     """Start queued jobs while fewer than the limit run. Call with the lock held."""
-    running = sum(1 for job in _jobs.values() if job.state == "RUNNING")
-    while _queue and running < _max_jobs():
-        job = _jobs[_queue.popleft()]
-        _run(job)
-        running += job.state == "RUNNING"
+    # Counted afresh each time: a job that cannot start settles at once, and its _finish pumps too.
+    while _queue and not _stopping and sum(job.state == "RUNNING" for job in _jobs.values()) < _max_jobs():
+        _run(_jobs[_queue.popleft()])
 
 
 def _run(job: _Job) -> None:
@@ -355,7 +357,14 @@ def _prune() -> None:
 
 
 def _stop_all() -> None:
+    """At exit: cancel the queued jobs, so none starts as the running ones end, then stop those."""
+    global _stopping
     with _lock:
+        _stopping = True
+        while _queue:
+            job = _jobs[_queue.popleft()]
+            job.ended_by = "CANCELLED"
+            _finish(job)
         procs = [job.proc for job in _jobs.values() if job.state == "RUNNING" and job.proc is not None]
         for job in _jobs.values():
             if job.state == "RUNNING":

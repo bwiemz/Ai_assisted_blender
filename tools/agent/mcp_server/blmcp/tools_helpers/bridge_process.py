@@ -51,8 +51,10 @@ class _Child:
     output: collections.deque[str] = field(default_factory=lambda: collections.deque(maxlen=_OUTPUT_LINES))
 
 
-_lock = threading.Lock()
+_lock = threading.Lock()  # Guards _child, _starting and _notice; held only briefly.
+_start_lock = threading.Lock()  # One start or stop at a time; held while a new bridge comes up.
 _child: _Child | None = None
+_starting: _Child | None = None  # A bridge being started, not answering yet.
 _notice: str | None = None
 _atexit_registered = False
 
@@ -122,10 +124,10 @@ def _stop(child: _Child) -> None:
 
 
 def _stop_at_exit() -> None:
-    with _lock:
-        child = _own_child()
-        if child is not None:
-            _stop(child)
+    with _lock:  # Not _start_lock: exit does not wait out a start.
+        children = [child for child in (_own_child(), _starting) if child is not None]
+    for child in children:
+        _stop(child)
 
 
 def ensure_bridge(host: str, port: int, *, blend_file: str | None = None,
@@ -139,9 +141,10 @@ def ensure_bridge(host: str, port: int, *, blend_file: str | None = None,
         did not start.
     :raises ConnectionError: When the new bridge exits or does not answer within ``timeout``.
     """
-    global _child, _notice, _atexit_registered
-    with _lock:
-        own = _own_child()
+    global _child, _notice, _atexit_registered, _starting
+    with _start_lock:
+        with _lock:
+            own = _own_child()
         state = probe(host, port)
         if state != "none":
             mine = own is not None and own.port == port
@@ -150,7 +153,8 @@ def ensure_bridge(host: str, port: int, *, blend_file: str | None = None,
             return {**found, "busy": True} if state == "busy" else found
         if own is not None:  # Ours, but on another port or refusing connections: replace it.
             _stop(own)
-            _child = None
+            with _lock:
+                _child = None
         if blend_file is not None and not Path(blend_file).is_file():
             raise ValueError(f"blend_file {blend_file!r} is not a file")
         command = [blender_path(), "--background", *([blend_file] if blend_file else []),
@@ -162,22 +166,29 @@ def ensure_bridge(host: str, port: int, *, blend_file: str | None = None,
                 command[0], str(ex), no_bridge_message(port))) from ex
         child = _Child(proc=proc, port=port, blend_file=blend_file)
         threading.Thread(target=_collect_output, args=(child,), name="bridge-output", daemon=True).start()
-        if not _atexit_registered:
-            _ = atexit.register(_stop_at_exit)
-            _atexit_registered = True
-
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                break
-            if running(host, port):
-                _child = child
-                _notice = (
-                    "Started a headless BlenderAgent bridge (pid {:d}, {:s}). It has no window: "
-                    "screenshot tools are unavailable; use agent_snapshot."
-                ).format(proc.pid, blend_file or "the startup file")
-                return {"started": True, "pid": proc.pid, "headless": True, "blend_file": blend_file}
-            time.sleep(_POLL_SECONDS)
+        with _lock:
+            _starting = child
+            if not _atexit_registered:
+                _ = atexit.register(_stop_at_exit)
+                _atexit_registered = True
+        # Polled without _lock, so status() and take_notice() answer while the bridge comes up.
+        try:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                if running(host, port):
+                    with _lock:
+                        _child = child
+                        _notice = (
+                            "Started a headless BlenderAgent bridge (pid {:d}, {:s}). It has no window: "
+                            "screenshot tools are unavailable; use agent_snapshot."
+                        ).format(proc.pid, blend_file or "the startup file")
+                    return {"started": True, "pid": proc.pid, "headless": True, "blend_file": blend_file}
+                time.sleep(_POLL_SECONDS)
+        finally:
+            with _lock:
+                _starting = None
         _stop(child)
         what = "exited with {:d}".format(proc.returncode) if proc.returncode is not None else (
             "did not answer within {:g} s".format(timeout))
@@ -188,12 +199,13 @@ def ensure_bridge(host: str, port: int, *, blend_file: str | None = None,
 def stop_own_bridge() -> bool:
     """Stop the bridge this server started. Return False when there is none."""
     global _child
-    with _lock:
-        child = _own_child()
+    with _start_lock:  # After a start in progress, never during it.
+        with _lock:
+            child = _own_child()
+            _child = None
         if child is None:
             return False
         _stop(child)
-        _child = None
         return True
 
 
