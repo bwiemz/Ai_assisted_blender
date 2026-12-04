@@ -136,6 +136,11 @@ def guides(source: Source) -> list[Array]:
     :raises ValueError: For no guides, or a guide in point lists (named by its index) with under
         two distinct points.
     """
+    return _guides(source)[0]
+
+
+def _guides(source: Source) -> tuple[list[Array], list[int]]:
+    """``guides``'s guides, and the index of each in the source (its curve, or its point list)."""
     if isinstance(source, bpy.types.Object):
         data = source.data
         if isinstance(data, bpy.types.Curves):
@@ -156,6 +161,7 @@ def guides(source: Source) -> list[Array]:
         raise ValueError("no guides: the source holds no curves")
     owner = source.name if isinstance(source, bpy.types.Object) else None
     out: list[Array] = []
+    indices: list[int] = []
     for index, line in enumerate(lines):
         if line.ndim != 2 or line.shape[1] != 3 or not np.isfinite(line).all():
             raise ValueError(f"guide {index} must be a list of finite (x, y, z) points")
@@ -163,6 +169,7 @@ def guides(source: Source) -> list[Array]:
         kept = line[np.concatenate(([True], steps > 1e-9))]
         if len(kept) >= 2:
             out.append(kept)
+            indices.append(index)
         elif owner is None:
             if len(line) < 2:
                 raise ValueError(f"guide {index} has {len(line)} point(s): it needs at least 2")
@@ -172,10 +179,7 @@ def guides(source: Source) -> list[Array]:
             raise ValueError(f"no guides: every curve of {owner!r} has under two distinct points")
         print(f"agent.hair.guides: skipped {len(lines) - len(out)} of the {len(lines)} curves of {owner!r}: "
               "under two distinct points")
-    return out
-
-
-_read_guides = guides  # ``strands`` takes a parameter of that name.
+    return out, indices
 
 
 def _catmull_rom(points: Array) -> Array:
@@ -458,7 +462,8 @@ def strands(
 
     Attributes: ``hair_root_distance`` (point float: 0 at the root, 1 at the tip, by length along
     the finished strand), ``hair_tangent`` (point vector: unit, root to tip), ``hair_strand`` (face
-    int: the guide's index). UVs (``UVMap``): v as ``hair_root_distance``, u from 0 to 1 across
+    int: the guide's index; of an object's guides, its curve's, so a curve ``guides`` skips leaves
+    a gap). UVs (``UVMap``): v as ``hair_root_distance``, u from 0 to 1 across
     (around a clump); with ``tiles=(columns, rows)`` each strand is put in one tile, picked by ``seed``
     (the same every run). For clean cel shading: ``normals.from_proxy(hair, "ELLIPSOID")``.
 
@@ -505,7 +510,7 @@ def strands(
         raise ValueError(f"name must be a non-empty string, not {name!r}")
     if scalp is not None:
         _mesh_object(scalp, "scalp")
-    lines = _read_guides(guides)
+    lines, curves = _guides(guides)
     lengths = [float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum()) for line in lines]
     # Counted in floats first: a step small enough makes the quotient too large to count in an int.
     counts = [max(1.0, float(np.ceil(length / step - 1e-9))) for length in lengths]
@@ -550,6 +555,7 @@ def strands(
     uv = np.array(build.uv, dtype=np.float64)
     uv[:, 0] = (tile[corner_strand] % columns + uv[:, 0]) / columns
     uv[:, 1] = (tile[corner_strand] // columns + uv[:, 1]) / rows
+    build.strand = np.asarray(curves, dtype=np.int32)[strand].tolist()  # each strand's index in the source
     return _mesh(name, build, uv)
 
 

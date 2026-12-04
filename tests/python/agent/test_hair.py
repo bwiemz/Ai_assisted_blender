@@ -238,6 +238,14 @@ class StrandsTest(unittest.TestCase):
     def setUp(self) -> None:
         bpy.ops.wm.read_factory_settings(use_empty=True)
 
+    def test_an_objects_strands_keep_their_curves_indices(self) -> None:
+        """``hair_strand`` is each strand's curve in the object: a curve ``guides`` skips leaves a gap."""
+        hairs = hair_curves([np.array([(1.0, 0.0, 1.0)]),  # one point: skipped
+                             np.array([(0.0, 0.0, 1.0), (0.0, 0.0, 0.9), (0.0, 0.0, 0.8)])], scale=1.0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            hair = agent.hair.strands(hairs)
+        self.assertEqual(sorted(set(face_strand(hair).tolist())), [1])
+
     def test_ribbons_from_curves(self) -> None:
         world = guide_points(30)
         head = scalp()
