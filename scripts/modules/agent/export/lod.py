@@ -35,8 +35,13 @@ _LOCK_GROUP = "_agent_lod_lock"
 _TEMP_NAME = "_agent_lod_temp"
 #: A level more than this over its triangle budget is decimated again with its seams held less firmly.
 _OVER = 0.1
-#: Barycentric weights below this sum (a degenerate source triangle) fall back to its nearest corner.
-_DEGENERATE = 1e-12
+#: A source triangle is a sliver when the squared sine of its corner angle is below this (a measure
+#: free of scale: a 0.5 mm triangle is not one); a sliver's corner nearest the point carries the movement.
+_SLIVER = 1e-10
+#: A level vertex whose nearest source triangle faces away from it (closed lips, eyelids) takes the
+#: nearest one facing its way within this many times that distance, plus ``_TOUCHING`` of the
+#: mesh's size for surfaces that touch.
+_FACING_REACH, _TOUCHING = 4.0, 1e-4
 
 
 def triangle_count(mesh: bpy.types.Mesh) -> int:
@@ -128,6 +133,7 @@ class _Surface:
     basis: np.ndarray
     triangles: np.ndarray
     tree: BVHTree
+    touching: float
 
     def __init__(self, mesh: bpy.types.Mesh) -> None:
         key = mesh.shape_keys
@@ -139,15 +145,29 @@ class _Surface:
         mesh.loop_triangles.foreach_get("vertices", triangles)
         self.triangles = triangles.reshape(-1, 3)
         self.tree = BVHTree.FromPolygons(self.basis.tolist(), self.triangles.tolist(), all_triangles=True)
+        size = float(np.max(self.basis.max(axis=0) - self.basis.min(axis=0))) if len(self.basis) else 0.0
+        self.touching = _TOUCHING * size
 
-    def weights(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def weights(self, points: np.ndarray, normals: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
         """For each of ``points`` (n x 3), the corners of the nearest basis triangle (n x 3) and
-        their barycentric weights at the nearest point (n x 3, summing to 1)."""
+        their barycentric weights at the nearest point (n x 3, summing to 1). With ``normals``
+        (n x 3), a triangle facing away from its point's normal is passed over for the nearest
+        facing its way close by, so a vertex of a closed upper lip never takes the lower lip's
+        movement."""
         nearest = np.empty_like(points)
         found = np.empty(len(points), dtype=np.int64)
+        facing_ways = normals.tolist() if normals is not None else None
         for i, point in enumerate(points.tolist()):
-            location, _normal, index, _distance = self.tree.find_nearest(point)
-            assert location is not None and index is not None  # the tree has triangles and no distance limit
+            location, facing, index, distance = self.tree.find_nearest(point)
+            assert location is not None and facing is not None and index is not None and distance is not None  # the tree has triangles and no distance limit
+            if facing_ways is not None:
+                way = facing_ways[i]
+                if facing.dot(way) < 0.0:
+                    reach = _FACING_REACH * distance + self.touching
+                    better = [(d, loc, idx) for loc, n, idx, d in self.tree.find_nearest_range(point, reach)
+                              if n.dot(way) >= 0.0]
+                    if better:
+                        _, location, index = min(better, key=lambda item: item[0])
             nearest[i] = location
             found[i] = index
         corners = self.triangles[found]
@@ -155,14 +175,15 @@ class _Surface:
         v0, v1, v2 = b - a, c - a, nearest - a
         d00, d01, d11 = (v0 * v0).sum(axis=1), (v0 * v1).sum(axis=1), (v1 * v1).sum(axis=1)
         d20, d21 = (v2 * v0).sum(axis=1), (v2 * v1).sum(axis=1)
-        denominator = d00 * d11 - d01 * d01
-        safe = np.where(np.abs(denominator) > _DEGENERATE, denominator, 1.0)
+        denominator = d00 * d11 - d01 * d01  # |v0|^2 |v1|^2 sin^2 of the corner angle
+        sliver = denominator <= _SLIVER * d00 * d11
+        safe = np.where(sliver, 1.0, denominator)
         v = (d11 * d20 - d01 * d21) / safe
         w = (d00 * d21 - d01 * d20) / safe
         weights = np.clip(np.stack((1.0 - v - w, v, w), axis=1), 0.0, 1.0)
         total = weights.sum(axis=1, keepdims=True)
-        weights = np.divide(weights, total, out=np.zeros_like(weights), where=total > _DEGENERATE)
-        degenerate = (np.abs(denominator) <= _DEGENERATE) | (total[:, 0] <= _DEGENERATE)
+        weights = np.divide(weights, total, out=np.zeros_like(weights), where=total > 0.0)
+        degenerate = sliver | (total[:, 0] <= 0.0)
         if degenerate.any():  # a sliver triangle: its corner nearest the point carries the movement
             gaps = np.linalg.norm(self.basis[corners[degenerate]] - nearest[degenerate][:, None, :], axis=2)
             weights[degenerate] = np.eye(3)[gaps.argmin(axis=1)]
@@ -174,7 +195,9 @@ class _Surface:
         mesh = lod.data
         assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is None
         points = _co(mesh.vertices, len(mesh.vertices))
-        corners, weights = self.weights(points)
+        normals = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
+        mesh.vertex_normals.foreach_get("vector", normals)
+        corners, weights = self.weights(points, normals.reshape(-1, 3))
         source = self.key
         reference = source.reference_key
         for block in source.key_blocks:
@@ -197,21 +220,28 @@ class _Surface:
             made.vertex_group = block.vertex_group
             made.mute = block.mute
             made.interpolation = block.interpolation
-        _copy_drivers(source, key)
+        _copy_animation(source, key)
 
 
-def _copy_drivers(source: bpy.types.Key, key: bpy.types.Key) -> None:
-    """The drivers of ``source``'s key blocks and evaluation time, onto ``key`` (the same names):
-    their variables still read what they read (pose driver properties on ``source``, bones, lip
-    sync controls)."""
+def _copy_animation(source: bpy.types.Key, key: bpy.types.Key) -> None:
+    """``source``'s action (shared, in the same slot) and the drivers of its key blocks and
+    evaluation time, onto ``key`` (the same names): the drivers' variables still read what they
+    read (pose driver properties on ``source``, bones, lip sync controls)."""
     animation = source.animation_data
     if animation is None:
         return
     curves = [c for c in animation.drivers if c.data_path.startswith("key_blocks[") or c.data_path == "eval_time"]
-    if not curves:
+    if not curves and animation.action is None:
         return
     target = key.animation_data_create()
     assert target is not None
+    if animation.action is not None:
+        target.action = animation.action
+        if animation.action_slot is not None:
+            target.action_slot = animation.action_slot
+        target.action_blend_type = animation.action_blend_type
+        target.action_extrapolation = animation.action_extrapolation
+        target.action_influence = animation.action_influence
     for curve in curves:
         _ = target.drivers.from_existing(src_driver=curve)
 
@@ -270,11 +300,13 @@ def make_lods(
     With ``shape_keys`` (and a mesh that has them) the shape keys' basis is decimated, and each
     level gets every key: the same name, relative key, slider range, value, vertex group, mute
     and interpolation, its points moved as the source's basis surface moves at the nearest point
-    to each level vertex (barycentric in the source triangle there). The drivers of the source's
-    key blocks (pose drivers, lip sync) are copied to each level's, reading what they read (a
-    pose driver's properties stay on the source's Key, so a level follows LOD0's pose driver;
-    run ``make_lods`` again after changing it). Without, the mix the keys' current values make
-    is decimated and the levels have no keys.
+    to each level vertex (barycentric in the source triangle there; of the triangles near it,
+    the nearest facing the vertex's way, so closed lips and eyelids keep their sides). The Key's
+    action is shared with each level's (in the same slot), and the drivers of its key blocks
+    (pose drivers, lip sync) are copied, reading what they read (a pose driver's properties stay
+    on the source's Key, so a level follows LOD0's pose driver; run ``make_lods`` again after
+    changing it); NLA tracks on the Key are not carried over. Without, the mix the keys' current
+    values make is decimated and the levels have no keys.
 
     Each level records ``agent_lod``: ``of`` (LOD0's name), ``level``, ``triangles``, ``ratio``
     (asked), ``screen_size``, ``seams`` and ``lost_attributes`` (the mesh's attributes the level

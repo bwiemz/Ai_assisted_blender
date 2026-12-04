@@ -342,35 +342,54 @@ def _levels(meshes: Sequence[bpy.types.Object]) -> list[dict[str, Any]]:
 # What the engine should find
 
 
-def _rest_mesh(obj: bpy.types.Object) -> tuple[np.ndarray, int]:
-    """World-space vertex positions of ``obj`` with its modifiers but not its skinning or its
-    shape keys' mix (as the exporters write it: the basis, the keys as morph targets), and its
-    triangle count."""
+def _fbx_applies_modifiers(obj: bpy.types.Object) -> bool:
+    """Whether the FBX exporter writes ``obj``'s evaluated mesh (its shape keys' mix, without the
+    keys): it has a modifier besides Armature shown in the viewport or in renders."""
+    return any(not isinstance(m, bpy.types.ArmatureModifier) and (m.show_viewport or m.show_render)
+               for m in obj.modifiers)
+
+
+def _stored(points: bpy.types.bpy_prop_collection[Any], count: int) -> np.ndarray:
+    """The ``co`` of ``count`` vertices or shape-key points, as stored."""
+    out = np.zeros(count * 3, dtype=np.float64)
+    points.foreach_get("co", out)
+    return out
+
+
+def _rest_mesh(obj: bpy.types.Object, file_format: str) -> tuple[np.ndarray, int]:
+    """
+    World-space vertex positions of ``obj`` as the exporter writes them, and its triangle count:
+    with its modifiers but not its skinning. A mesh with shape keys is written as its stored
+    positions while the exporter keeps the keys, else as their mix with the modifiers. FBX keeps
+    them unless a modifier besides Armature is shown in the viewport or renders. glTF keeps them
+    without modifiers, or when its evaluated mesh still has them (deforming modifiers only),
+    and then writes the keys' basis as stored, those modifiers' movement left out.
+    """
     paused = [m for m in obj.modifiers if isinstance(m, bpy.types.ArmatureModifier) and m.show_viewport]
     for modifier in paused:
         modifier.show_viewport = False
-    keyed = isinstance(obj.data, bpy.types.Mesh) and obj.data.shape_keys is not None
-    shown = (obj.show_only_shape_key, obj.active_shape_key_index)
-    if keyed:  # the basis alone
-        obj.show_only_shape_key, obj.active_shape_key_index = True, 0
     try:
         depsgraph = bpy.context.evaluated_depsgraph_get()
         evaluated = obj.evaluated_get(depsgraph)
-        mesh = evaluated.to_mesh()
+        mesh = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)  # as glTF evaluates it
         assert mesh is not None
         try:
-            positions = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
-            mesh.vertices.foreach_get("co", positions)
+            positions = _stored(mesh.vertices, len(mesh.vertices))
             sides = np.zeros(len(mesh.polygons), dtype=np.int64)
             mesh.polygons.foreach_get("loop_total", sides)
             triangles = int(np.sum(sides - 2))
+            evaluated_keeps_keys = mesh.shape_keys is not None
         finally:
             evaluated.to_mesh_clear()
     finally:
         for modifier in paused:
             modifier.show_viewport = True
-        if keyed:
-            obj.show_only_shape_key, obj.active_shape_key_index = shown
+    data = obj.data
+    if isinstance(data, bpy.types.Mesh) and data.shape_keys is not None:
+        if file_format == "FBX" and not _fbx_applies_modifiers(obj):
+            positions = _stored(data.vertices, len(data.vertices))
+        elif file_format == "GLTF" and (not obj.modifiers or evaluated_keeps_keys):
+            positions = _stored(data.shape_keys.reference_key.data, len(data.vertices))
     matrix = np.array(obj.matrix_world, dtype=np.float64)
     return positions.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3], triangles
 
@@ -392,7 +411,7 @@ def _expect_mesh(obj: bpy.types.Object, node: str, target: str) -> dict[str, Any
     """A mesh node's engine-space bounds, triangle count and marker vertex: the one furthest to
     Blender's front (-Y), then highest, then furthest to +X, which a mirrored or turned import
     moves wherever the mesh is not symmetric that way."""
-    world, triangles = _rest_mesh(obj)
+    world, triangles = _rest_mesh(obj, str(EXPORT_SETTINGS[target]["format"]))
     out: dict[str, Any] = {"node": node, "object": obj.name, "triangles": triangles}
     if len(world) == 0:
         return out

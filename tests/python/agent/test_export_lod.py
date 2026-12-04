@@ -21,6 +21,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from agent import export, skin
+from agent.export import lod as lod_module
 from agent.retopo import anime_head
 from agent.rig import face_shapes, rbf
 from mathutils.bvhtree import BVHTree
@@ -140,6 +141,22 @@ class LodShapeKeyTest(unittest.TestCase):
         for lod in chain[1:]:
             self.assertEqual(len(key_of(lod).key_blocks), 53, lod.name)
 
+    def test_lod_shares_the_key_action(self) -> None:
+        """Keyframed shapes (lip sync baked on the Key) play on every level too."""
+        head = keyed_head(subdivisions=0)
+        jaw = key_of(head).key_blocks["jawOpen"]
+        for frame, value in ((1, 0.0), (10, 1.0)):
+            jaw.value = value
+            _ = jaw.keyframe_insert("value", frame=frame)
+        chain = export.make_lods(head, ratios=(1.0, 0.5))
+        animation = key_of(chain[1]).animation_data
+        assert animation is not None
+        self.assertEqual(animation.action, key_of(head).animation_data.action)  # pyright: ignore[reportOptionalMemberAccess]
+        bpy.context.scene.frame_set(10)
+        self.assertAlmostEqual(shape_value(chain[1], "jawOpen"), 1.0)
+        bpy.context.scene.frame_set(1)
+        self.assertAlmostEqual(shape_value(chain[1], "jawOpen"), 0.0)
+
     def test_without_shape_keys(self) -> None:
         head = keyed_head(subdivisions=0)
         chain = export.make_lods(head, ratios=(1.0, 0.5), shape_keys=False)
@@ -148,6 +165,58 @@ class LodShapeKeyTest(unittest.TestCase):
         self.assertIsNone(lod_mesh.shape_keys)
         with self.assertRaisesRegex(TypeError, "shape_keys"):
             _ = export.make_lods(head, ratios=(1.0, 0.5), shape_keys="yes")  # pyright: ignore[reportArgumentType]
+
+
+def plates() -> bpy.types.Object:
+    """Two closed "lips" 0.2 mm apart: a lower plate facing up and an upper one facing down, its
+    key ``Open`` lifting the upper plate 1 cm."""
+    gap = 0.0002
+    points = [(0.0, 0.0, 0.0), (0.01, 0.0, 0.0), (0.01, 0.01, 0.0), (0.0, 0.01, 0.0),
+              (0.0, 0.0, gap), (0.01, 0.0, gap), (0.01, 0.01, gap), (0.0, 0.01, gap)]
+    mesh = bpy.data.meshes.new("Lips")
+    mesh.from_pydata(points, [], [(0, 1, 2, 3), (7, 6, 5, 4)])
+    obj = bpy.data.objects.new("Lips", mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    _ = obj.shape_key_add(name="Basis", from_mix=False)
+    opened = obj.shape_key_add(name="Open", from_mix=False)
+    assert opened is not None
+    moved = np.array(points)
+    moved[4:, 2] += 0.01
+    opened.data.foreach_set("co", moved.ravel())
+    return obj
+
+
+class SurfaceTest(unittest.TestCase):
+    """How a level's vertices find the source surface whose movement they take."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_weights_at_millimetre_scale(self) -> None:
+        """A sub-millimetre triangle is not degenerate: its middle takes a third of each corner."""
+        mesh = bpy.data.meshes.new("Tiny")
+        mesh.from_pydata([(0.0, 0.0, 0.0), (0.0005, 0.0, 0.0), (0.0, 0.0005, 0.0)], [], [(0, 1, 2)])
+        obj = bpy.data.objects.new("Tiny", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        _ = obj.shape_key_add(name="Basis", from_mix=False)
+        surface = lod_module._Surface(mesh)  # pyright: ignore[reportPrivateUsage]
+        corners, weights = surface.weights(np.array([[0.0005 / 3, 0.0005 / 3, 0.0]]))
+        self.assertEqual(sorted(corners[0].tolist()), [0, 1, 2])
+        np.testing.assert_allclose(weights[0], [1 / 3, 1 / 3, 1 / 3], atol=1e-6)
+
+    def test_each_lip_keeps_its_own_side(self) -> None:
+        """A vertex of the upper lip nearer the lower one still moves with the upper: the surface it
+        takes must face its way."""
+        lips = plates()
+        mesh = lips.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        surface = lod_module._Surface(mesh)  # pyright: ignore[reportPrivateUsage]
+        point = np.array([[0.005, 0.005, 0.00008]])  # 0.08 mm above the lower plate, 0.12 below the upper
+        corners, _ = surface.weights(point, np.array([[0.0, 0.0, -1.0]]))  # it faces down: the upper lip
+        self.assertTrue(set(corners[0].tolist()) <= {4, 5, 6, 7}, corners)
+        corners, _ = surface.weights(point, np.array([[0.0, 0.0, 1.0]]))
+        self.assertTrue(set(corners[0].tolist()) <= {0, 1, 2, 3}, corners)
 
 
 class ManifestMorphTest(unittest.TestCase):
@@ -187,6 +256,17 @@ class ManifestMorphTest(unittest.TestCase):
         modifier = agent.toon.outline_modifier(head)
         assert modifier is not None
         self.assertTrue(modifier.show_viewport and modifier.show_render)  # put back
+
+    def test_expected_mesh_is_what_the_file_holds(self) -> None:
+        """A keyed mesh with a modifier the exporter applies is written as its keys' mix (its keys
+        dropped): its size and place are expected as written."""
+        head = keyed_head(subdivisions=0)  # every key at 1, as new keys start
+        _ = head.modifiers.new("Nudge", 'DISPLACE')  # strength 1 along normals: applied by both exporters
+        for target in ("UE5", "GODOT"):
+            with self.subTest(target=target):
+                manifest = export.export_asset([head], target=target, out_dir=str(self.folder / target), lods=False)
+                failed = [c["check"] for c in export.verify(manifest["manifest_path"])["failed"]]
+                self.assertEqual(failed, [])
 
     def test_verify_flags_a_level_without_the_keys(self) -> None:
         head = keyed_head(subdivisions=0)
