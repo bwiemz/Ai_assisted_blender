@@ -18,7 +18,7 @@ import os
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import bpy
 
@@ -58,8 +58,26 @@ def _check_int_range(name: str, value: object, low: int, high: int) -> None:
         raise ValueError(f"{name} must be an int from {low} to {high}, not {value!r}")
 
 
+def _names(what: str, value: object) -> list[str]:
+    """
+    A list of names from a client: one string stands for itself (not its letters); anything but
+    strings is a TypeError naming ``what``.
+    """
+    if isinstance(value, str):
+        return [value]
+    if not isinstance(value, (list, tuple)):
+        raise TypeError(f"{what} must be a list of names, not {type(value).__name__}")
+    items = list(cast("Sequence[object]", value))
+    for item in items:
+        if not isinstance(item, str):
+            raise TypeError(f"{what} must hold names (strings), not {type(item).__name__} {item!r}")
+    return cast("list[str]", items)
+
+
 def resolve_object(name: str) -> bpy.types.Object:
     """The object called ``name``; ValueError listing close names when there is none."""
+    if not isinstance(cast(object, name), str):
+        raise TypeError(f"an object name must be a string, not {type(name).__name__} {name!r}")
     obj = bpy.data.objects.get(name)
     if obj is None:
         names = list(bpy.data.objects.keys())
@@ -102,10 +120,14 @@ def snapshot(
     """
     A contact sheet (one row per mode, one column per view) as base64 PNG.
 
-    :return: {"png_base64", "width", "height", "cells": [[view, mode], ...], "wire_skipped"}:
-        ``wire_skipped`` names the objects with more edges than a cell has pixels, drawn without
-        their wire (it would cover them completely).
+    :return: {"png_base64", "width", "height", "cells": [[view, mode], ...], "wire_skipped",
+        "wire_notes"}: ``wire_skipped`` names the objects drawn without their wire in some view,
+        where it would cover them: their median edge is shorter than
+        ``agent.snapshot.WIRE_MIN_EDGE_PX`` on screen, or they have more edges than a cell has
+        pixels. ``wire_notes`` gives each one's ``median_edge_px`` (the shortest over those
+        views; None when not measured) and ``views_skipped``.
     """
+    objects, views, modes = _names("objects", objects), _names("views", views), _names("modes", modes)
     if not objects:
         raise ValueError("objects is empty; give at least one object name")
     if size < 32:
@@ -130,6 +152,7 @@ def snapshot(
         "height": info["height"],
         "cells": info["cells"],
         "wire_skipped": info["wire_skipped"],
+        "wire_notes": info["wire_notes"],
     }
 
 
@@ -147,6 +170,9 @@ def qa_sheet(
 
     :return: {"png_base64", "width", "height", "panels"} (and "omitted" for expressions).
     """
+    objects = _names("objects", objects)
+    if armature is not None and not isinstance(cast(object, armature), str):
+        raise TypeError(f"armature must be the name of the armature object, not {type(armature).__name__}")
     if not objects:
         raise ValueError("objects is empty; give at least one object name")
     _check_choice("kind", kind, ("poses", "expressions"))
@@ -186,6 +212,8 @@ def reference_match(objects: Sequence[str], reference_path: str, views: Sequence
 
     :return: {"png_base64", "views", "mean_iou", "height_m"}.
     """
+    objects = _names("objects", objects)
+    views = _names("views", views) if views is not None else None
     if not objects:
         raise ValueError("objects is empty; give at least one object name")
     if not isinstance(reference_path, str) or not reference_path:  # pyright: ignore[reportUnnecessaryIsInstance] (clients send any JSON)

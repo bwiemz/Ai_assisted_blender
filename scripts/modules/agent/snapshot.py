@@ -116,10 +116,27 @@ def _median_edge_px(mesh: bpy.types.Mesh, object_to_clip: Matrix, size: int) -> 
     return float(np.median(lengths))
 
 
+def _check_name(kind: str, value: object, names: Iterable[str], what: str) -> str:
+    """``value`` if it is one of ``names``; else an error naming ``what`` and the closest names."""
+    known = list(names)
+    if not isinstance(value, str):
+        raise TypeError(f"{what}: {kind} must be a {kind} name, not {type(value).__name__}")
+    if value not in known:
+        raise ValueError(f"{what}: unknown {kind} {value!r}{suggest(value, known)}; {kind}s: {', '.join(known)}")
+    return value
+
+
+def _names_list(kind: str, value: object, names: Iterable[str]) -> list[str]:
+    """``views`` or ``modes`` checked: a list of names (one string would be read letter by letter)."""
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        raise TypeError(f"{kind}s must be a list of {kind} names (such as [{next(iter(names))!r}]), not {value!r}")
+    known = list(names)
+    return [_check_name(kind, item, known, f"{kind}s") for item in value]
+
+
 def _view_projection(view: str, centre: Vector, radius: float) -> tuple[Matrix, Matrix]:
     """View matrix (world to camera, camera looks down -Z) and orthographic projection."""
-    if view not in VIEWS:
-        raise ValueError(f"unknown view {view!r}; views: {', '.join(VIEWS)}")
+    _ = _check_name("view", view, VIEWS, "view")
     direction, up_hint = VIEWS[view]
     return _look(Vector(direction), Vector(up_hint), centre, radius)
 
@@ -216,8 +233,7 @@ def _render(
     ``size * size`` float32 array of inf to use as the depth buffer (bottom row first); it holds
     the depth where the objects cover a pixel and stays inf elsewhere.
     """
-    if mode not in MODES:
-        raise ValueError(f"unknown mode {mode!r}; modes: {', '.join(MODES)}")
+    _ = _check_name("mode", mode, MODES, "mode")
     objs = _resolve(objects)
     depsgraph = bpy.context.evaluated_depsgraph_get()
     centre, radius = _world_bounds(list(framing) if framing else objs, depsgraph)
@@ -316,6 +332,7 @@ def multiview(
     """
     global _snapshot_counter
     objs = _resolve(objects)
+    views, modes = _names_list("view", views, VIEWS), _names_list("mode", modes, MODES)
     rows, cols = len(modes), len(views)
     if rows == 0 or cols == 0:
         raise ValueError("need at least one view and one mode")
@@ -398,9 +415,13 @@ def _panel_state(panel: Mapping[str, Any], objects: Sequence[bpy.types.Object], 
             frame = panel["frame"]
             if isinstance(frame, bool) or not isinstance(frame, (int, float)):
                 raise TypeError(f"{what}: frame must be a number, not {type(frame).__name__}")
+            if not math.isfinite(frame):
+                raise ValueError(f"{what}: frame must be a finite number, not {frame!r}")
             old_frame, old_subframe = scene.frame_current, scene.frame_subframe
             stack.callback(scene.frame_set, old_frame, subframe=old_subframe)
-            scene.frame_set(int(frame), subframe=float(frame) - int(frame))
+            # Floor, not int(): frame_set takes a subframe from 0 to 1 (-1.5 is -2 and a half).
+            whole = math.floor(frame)
+            scene.frame_set(whole, subframe=float(frame) - whole)
         shape_keys = panel.get("shape_keys")
         if shape_keys:
             if not isinstance(shape_keys, Mapping):
@@ -541,8 +562,8 @@ def _render_panels(panels: Sequence[Mapping[str, Any]], cell_size: int, framing:
         if "objects" not in panel:
             raise ValueError(f"{what} has no objects")
         objs = _objects_of(panel["objects"], f"{what}: objects")
-        view = str(panel.get("view", "front"))
-        mode = str(panel.get("mode", "CLAY"))
+        view = _check_name("view", panel.get("view", "front"), VIEWS, what)
+        mode = _check_name("mode", panel.get("mode", "CLAY"), MODES, what)
         label = str(panel.get("label", f"{view} {mode}"))
         with _panel_state(panel, objs, what):
             pixels, _skipped = _render(objs, view, mode, size=cell_size, wire=bool(panel.get("wire", False)),
@@ -569,6 +590,7 @@ def poses(mesh_obj: bpy.types.Object | str | Sequence[bpy.types.Object | str], a
     """
     objects = _objects_of(mesh_obj, "mesh_obj")
     rig = _objects_of(armature_obj, "armature_obj")[0]
+    views = _names_list("view", views, VIEWS)
     chosen = ROM_HUMANOID if poses is None else poses
     if not chosen:
         raise ValueError("poses is empty")
@@ -638,6 +660,7 @@ def compare(before: bpy.types.Object | str | Sequence[bpy.types.Object | str],
     second = _objects_of(after, "after")
     if len(cast("Sequence[object]", labels)) != 2:
         raise ValueError(f"labels must be two strings, not {labels!r}")
+    views = _names_list("view", views, VIEWS)
     if not views:
         raise ValueError("views is empty")
     cell_size = _check_size(size)

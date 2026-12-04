@@ -63,7 +63,8 @@ def register(mcp: FastMCP) -> None:
             "self_intersections": self_intersections, "max_pairs": max_pairs,
         }))
 
-    @mcp.tool(annotations=ToolAnnotations(title="Agent: Multi-View Snapshot", readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Multi-View Snapshot", readOnlyHint=True),
+              structured_output=False)
     def agent_snapshot(
         objects: list[str],
         views: list[View] | None = None,
@@ -72,7 +73,7 @@ def register(mcp: FastMCP) -> None:
         wire: bool = True,
         attribute: str | None = None,
         uv_map: str | None = None,
-    ) -> Image:
+    ) -> list[Image | str]:
         """
         Render a contact sheet of the objects' evaluated geometry (CPU, no window needed).
 
@@ -83,7 +84,10 @@ def register(mcp: FastMCP) -> None:
         Modes: CLAY (back faces tinted red: flipped normals show up), NORMAL (object normal
         as colour), ATTRIBUTE (``attribute``: float on a blue-to-red ramp, or a colour
         attribute), UV_CHECKER (``uv_map``), ISLANDS (one colour per mesh island), DEPTH.
-        ``wire`` draws edges at partial opacity. At most 4 Mpixel in total.
+        ``wire`` draws edges at partial opacity, except on a mesh whose median edge is under
+        4 px on screen in a view (or that has more edges than a cell has pixels): the wire would
+        cover it, so it is drawn shaded only, and a JSON note follows the image (``wire_skipped``,
+        and per object ``median_edge_px`` and ``views_skipped``). At most 4 Mpixel in total.
         """
         args: dict[str, object] = {"objects": objects, "size": size, "wire": wire,
                                    "attribute": attribute, "uv_map": uv_map}
@@ -92,7 +96,10 @@ def register(mcp: FastMCP) -> None:
         if modes:
             args["modes"] = list(modes)
         result = _as_dict(call_agent("snapshot", args))
-        return Image(data=base64.b64decode(str(result["png_base64"])), format="png")
+        image = Image(data=base64.b64decode(str(result["png_base64"])), format="png")
+        if not result.get("wire_skipped"):
+            return [image]
+        return [image, json.dumps({"wire_skipped": result["wire_skipped"], "wire_notes": result.get("wire_notes")})]
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: QA Sheet", readOnlyHint=True), structured_output=False)
     def agent_qa_sheet(

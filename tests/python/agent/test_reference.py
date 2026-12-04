@@ -16,6 +16,7 @@ from collections.abc import Sequence
 from typing import override
 
 import agent
+import agent._mcp
 import bpy
 import numpy as np
 
@@ -117,8 +118,8 @@ class ReferenceTest(unittest.TestCase):
         sheet[10:40, 200:260] = (0, 0, 0, 1)
         with self.assertRaises(ValueError) as caught:
             _ = agent.reference.split_sheet(sheet, views=("front", "right", "back"), origin="TOP")
-        self.assertIn("2", str(caught.exception))
-        self.assertIn("3", str(caught.exception))
+        for words in ("2 panels", "3 views", "20-79", "200-259", "background", "tolerance"):
+            self.assertIn(words, str(caught.exception))
         with self.assertRaises(TypeError):
             _ = agent.reference.split_sheet(sheet, views=("front",))  # pyright: ignore[reportCallIssue]
 
@@ -204,6 +205,21 @@ class ReferenceTest(unittest.TestCase):
                 with self.assertRaises(kind) as caught:
                     eval(code, namespace)  # The literal calls above; strings, so bad types get past the type checker.
                 self.assertIn(word, str(caught.exception))
+
+    def test_a_view_given_twice_by_alias_is_refused(self) -> None:
+        obj = figure()
+        mask = agent.reference.silhouette([obj], "right", origin="TOP", size=64)
+        with self.assertRaises(ValueError) as caught:
+            _ = agent.reference.match([obj], {"side": mask, "right": mask}, origin="TOP", views=("right",))
+        self.assertIn("'side'", str(caught.exception))
+        self.assertIn("'right'", str(caught.exception))
+
+    def test_mcp_match_takes_one_view_as_a_string(self) -> None:
+        obj = figure()
+        with tempfile.TemporaryDirectory() as folder:
+            path = agent.image.write(os.path.join(folder, "front.png"), own_sheet(obj, ("front",)), origin="TOP")
+            result = agent._mcp.reference_match([obj.name], str(path), views="front")
+        self.assertEqual(list(result["views"]), ["front"])
 
     def test_transparent_sheet(self) -> None:
         # Transparent PNGs store the clear background as black (or white) RGB: figures of that colour still count.

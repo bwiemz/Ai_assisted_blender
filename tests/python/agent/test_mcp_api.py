@@ -48,6 +48,27 @@ class McpApiTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             mcp_api.snapshot(["Cube"], modes=["CLAY", "NORMAL", "ISLANDS"], size=1024)
 
+    def test_snapshot_reports_wire_notes(self) -> None:
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=6)
+        dense = bpy.context.active_object
+        assert dense is not None
+        dense.name = "Dense"
+        result = mcp_api.snapshot(["Dense"], views=["front"], size=48)
+        self.assertEqual(result["wire_skipped"], ["Dense"])
+        self.assertEqual(result["wire_notes"]["Dense"]["views_skipped"], ["front"])
+
+    def test_names_are_strings_and_one_may_stand_alone(self) -> None:
+        cases = ((lambda: mcp_api.qa_sheet("poses", [1], armature="Cube"), "objects"),  # pyright: ignore[reportArgumentType]
+                 (lambda: mcp_api.qa_sheet("poses", ["Cube"], armature=5), "armature"),  # pyright: ignore[reportArgumentType]
+                 (lambda: mcp_api.snapshot([None]), "objects"),  # pyright: ignore[reportArgumentType]
+                 (lambda: mcp_api.snapshot(["Cube"], views=[1]), "views"))  # pyright: ignore[reportArgumentType]
+        for call, word in cases:
+            with self.subTest(word=word), self.assertRaises(TypeError) as caught:
+                _ = call()
+            self.assertIn(word, str(caught.exception))
+        result = mcp_api.snapshot("Cube", views="front", modes="CLAY", size=48)
+        self.assertEqual(result["cells"], [["front", "CLAY"]])
+
     def test_node_schema_listing_and_detail(self) -> None:
         listing = mcp_api.node_schema("ShaderNodeTree", search="principled")
         idnames = {n["bl_idname"] for n in listing["node_types"]}

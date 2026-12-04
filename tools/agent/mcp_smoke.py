@@ -121,6 +121,18 @@ async def run(port: int, checks: Checks) -> None:
         images = [c for c in snap.content if isinstance(c, ImageContent)]
         size = struct.unpack(">II", base64.b64decode(images[0].data)[16:24]) if images else None
         checks.check(not snap.isError and size == (128, 64), f"snapshot is a 128x64 PNG (got {size})")
+        checks.check(not [c for c in snap.content if isinstance(c, TextContent)],
+                     f"a cube's snapshot has no wire note (got {text_of(snap)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nbpy.ops.mesh.primitive_ico_sphere_add(subdivisions=6, location=(5, 0, 0))\n"
+            "bpy.context.active_object.name = 'DenseBall'\nresult = {}")}))
+        dense = await session.call_tool("agent_snapshot", {"objects": ["DenseBall"], "views": ["front"], "size": 64})
+        notes = [json.loads(c.text) for c in dense.content if isinstance(c, TextContent) and c.text.startswith("{")]
+        checks.check(not dense.isError and bool(notes) and notes[0].get("wire_skipped") == ["DenseBall"]
+                     and notes[0]["wire_notes"]["DenseBall"]["views_skipped"] == ["front"],
+                     f"a dense mesh's snapshot says its wire was left out (got {text_of(dense)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nbpy.data.objects.remove(bpy.data.objects['DenseBall'])\nresult = {}")}))
 
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nbpy.ops.mesh.primitive_plane_add()\nface = bpy.context.active_object\n"

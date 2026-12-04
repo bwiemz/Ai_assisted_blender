@@ -366,6 +366,47 @@ class QaSheetTest(unittest.TestCase):
                 _ = agent.snapshot.sheet(panels, filepath=os.path.join(self.folder, "x.png"))
             self.assertIn(words, str(caught.exception))
 
+    def test_bad_view_or_mode_names_its_panel(self) -> None:
+        cube, _mesh = add_cube()
+        path = os.path.join(self.folder, "x.png")
+        for panels, words in (([{"objects": [cube.name]}, {"objects": [cube.name], "view": "frnt"}],
+                               ("panel 1", "'front'")),
+                              ([{"objects": [cube.name], "mode": "clay"}], ("panel 0", "'CLAY'")),
+                              ([{"objects": [cube.name], "view": 3}], ("panel 0", "view"))):
+            with self.subTest(panels=panels), self.assertRaises((TypeError, ValueError)) as caught:
+                _ = agent.snapshot.sheet(panels, size=32, filepath=path)
+            for word in words:
+                self.assertIn(word, str(caught.exception))
+        body = mesh_object("Tube", [(0.2, 0.0, 2.0, 9, True)])
+        rig = armature("Rig", TWO_BONES)
+        for call in (lambda: agent.snapshot.compare(cube, cube, views="front", size=32, filepath=path),
+                     lambda: agent.snapshot.poses(body, rig, {"rest": {}}, views="front", size=32, filepath=path)):
+            with self.assertRaises(TypeError) as caught:
+                _ = call()
+            self.assertIn("views", str(caught.exception))
+            self.assertNotIn("'f'", str(caught.exception))
+
+    def test_negative_fractional_frame(self) -> None:
+        cube, _mesh = add_cube()
+        frame = bpy.context.scene.frame_current
+        path = os.path.join(self.folder, "f.png")
+        seen: list[float] = []
+
+        def record(scene: bpy.types.Scene, *_args: object) -> None:
+            seen.append(round(scene.frame_current + scene.frame_subframe, 3))
+
+        bpy.app.handlers.frame_change_post.append(record)
+        try:
+            info = agent.snapshot.sheet([{"objects": [cube.name], "frame": -1.5}], size=32, filepath=path)
+        finally:
+            bpy.app.handlers.frame_change_post.remove(record)
+        self.assertEqual(info["panels"], ["front CLAY"])
+        self.assertEqual(seen[0], -1.5)  # The time drawn (Blender keeps it as frame -1, subframe -0.5)
+        self.assertEqual(bpy.context.scene.frame_current, frame)
+        with self.assertRaises(ValueError) as caught:
+            _ = agent.snapshot.sheet([{"objects": [cube.name], "frame": math.nan}], size=32, filepath=path)
+        self.assertIn("panel 0: frame", str(caught.exception))
+
     def test_expressions_lists_keys(self) -> None:
         head = agent.retopo.anime_head()
         names = ["jawOpen", "eyeBlinkLeft", "mouthSmileLeft", "browInnerUp"]

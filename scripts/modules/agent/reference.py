@@ -156,7 +156,7 @@ def split_sheet(image: str | Path | npt.ArrayLike, *, views: Sequence[str] = ("f
     :param origin: The row order of an array ``image`` and of the returned masks.
     :return: ``{view: mask}``: boolean, the sheet's height by the panel's width.
     :raises ValueError: The sheet holds a different number of panels than ``views`` (both counts
-        are named), a bad view, background or tolerance.
+        and the panels' columns are named), a bad view, background or tolerance.
     """
     order = _check_origin(origin)
     names = _views(views)
@@ -164,8 +164,11 @@ def split_sheet(image: str | Path | npt.ArrayLike, *, views: Sequence[str] = ("f
     figure = _foreground(top, background, float(tolerance))
     runs = _panel_runs(figure)
     if len(runs) != len(names):
-        raise ValueError(f"the sheet has {len(runs)} panels (figures separated by background) but {len(names)} "
-                         f"views were given ({', '.join(names)})")
+        found = ", ".join(f"{start}-{end - 1}" for start, end in runs) or "none"
+        raise ValueError(f"the sheet has {len(runs)} panels (figures separated by background), at columns {found}, "
+                         f"but {len(names)} views were given ({', '.join(names)}); a figure broken by a gap, or "
+                         f"background taken for figure, changes the count: check background ({background!r}) "
+                         f"and tolerance ({float(tolerance):g})")
     masks = {name: figure[:, start:end] for name, (start, end) in zip(names, runs, strict=True)}
     return {name: np.ascontiguousarray(mask if order == "TOP" else mask[::-1]) for name, mask in masks.items()}
 
@@ -334,7 +337,14 @@ def _align(a: Mask, b: Mask, bands: int) -> tuple[dict[str, Any], npt.NDArray[np
 def _reference_masks(reference: object, names: list[str], origin: str | None) -> dict[str, Mask]:
     """The reference as top-first masks for ``names``."""
     if isinstance(reference, Mapping):
-        given = {_view_name(key): value for key, value in cast("Mapping[str, object]", reference).items()}
+        given: dict[str, object] = {}
+        keys: dict[str, object] = {}
+        for key, value in cast("Mapping[str, object]", reference).items():
+            name = _view_name(key)
+            if name in given:
+                raise ValueError(f"the reference gives the {name} view twice, as {keys[name]!r} and {key!r} "
+                                 f"('side' means 'right')")
+            given[name], keys[name] = value, key
         missing = [name for name in names if name not in given]
         if missing:
             raise ValueError(f"the reference has no {', '.join(missing)} view (it has {', '.join(given)})")
