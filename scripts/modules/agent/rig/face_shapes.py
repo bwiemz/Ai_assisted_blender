@@ -5,7 +5,8 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
 """
-ARKit's 52 face blendshapes as shape keys on template heads (``agent.retopo.anime_head``, or a
+ARKit's 52 face blendshapes, and 16 anime ones (``ANIME_SHAPES``: drawn mouths, closed and wide
+eyes, sad and angry brows), as shape keys on template heads (``agent.retopo.anime_head``, or a
 head fitted from it with ``agent.retopo.fit_template``).
 
 Every shape is a recipe sized by the head's own landmarks, so it suits a fitted head too:
@@ -37,7 +38,9 @@ from ..retopo._common import edge_pairs, mesh_object, positions
 from ..retopo.templates import LANDMARKS, TEMPLATE_ID
 
 __all__ = (
+    "ANIME_SHAPES",
     "ARKIT_52",
+    "add_anime_shapes",
     "add_arkit_shapes",
 )
 
@@ -63,10 +66,29 @@ ARKIT_52: tuple[str, ...] = (
     "tongueOut",
 )
 
+#: The anime shapes ``add_anime_shapes`` makes, in its order.
+ANIME_SHAPES: tuple[str, ...] = (
+    "mouthTriangle", "mouthCat", "mouthWavy", "mouthSmallO", "mouthGrinWide", "mouthPout",
+    "eyeHappyL", "eyeHappyR", "eyeClosedFlatL", "eyeClosedFlatR", "eyeWideL", "eyeWideR",
+    "browSadL", "browSadR", "browAngryL", "browAngryR",
+)
+
 #: Jaw rotation of ``jawOpen``, radians.
 _JAW_OPEN = math.radians(20.0)
 #: Where a blink closes the eye: the fraction of the opening above the lower lid.
 _BLINK_MEET = 0.2
+#: mouthTriangle: how far the lower lip's point drops below the corners (mouth widths), and the
+#: jaw's opening under it (radians).
+_TRIANGLE_DEPTH = 0.3
+_TRIANGLE_JAW = math.radians(6.0)
+#: mouthCat: the ω's rise and dip (mouth widths).
+_CAT_RISE = 0.06
+#: mouthWavy: the wave's height (mouth widths).
+_WAVE = 0.05
+#: eyeHappy: where the lids meet, as a fraction of the opening above the lower lid: at the
+#: corners, and how much higher in the middle (the ^).
+_HAPPY_MEET = 0.45
+_HAPPY_ARCH = 0.25
 #: Neighbour-average passes over vertex-group weights.
 _GROUP_SMOOTHING = 2
 #: Vertex groups the recipes read.
@@ -109,6 +131,11 @@ class _Opening:
     def top(self, s: Array) -> Array:
         return np.interp(s, *self.upper_arc)
 
+    def chord(self, s: Array) -> Array:
+        """The straight line from corner to corner, at ``s``."""
+        lo, hi = int(np.argmin(self.s)), int(np.argmax(self.s))
+        return self.y[lo] + (self.y[hi] - self.y[lo]) * (s - self.s[lo]) / (self.s[hi] - self.s[lo])
+
     def bottom(self, s: Array) -> Array:
         return np.interp(s, *self.lower_arc)
 
@@ -150,7 +177,9 @@ class _Face:
         mesh = mesh_object(obj, "the head")
         if obj.get("agent_template") != TEMPLATE_ID:
             raise ValueError(f"{obj.name!r} is not an {TEMPLATE_ID} head (agent_template is "
-                             f"{obj.get('agent_template')!r}); make one with agent.retopo.anime_head()")
+                             f"{obj.get('agent_template')!r}): face shapes need the template's "
+                             "agent_landmarks and vertex groups; make one with agent.retopo.anime_head() "
+                             "or agent.retopo.fit_template()")
         if obj.mode == 'EDIT':
             raise ValueError(f"{obj.name!r} is in Edit mode; switch to Object mode first")
         raw = obj.get("agent_landmarks")
@@ -528,6 +557,161 @@ def _recipes() -> dict[str, Callable[[_Face], Array]]:
 _RECIPES = _recipes()
 
 
+# -----------------------------------------------------------------------------
+# Anime shapes
+
+
+def _mouth_u(f: _Face) -> Array:
+    """Per mouth border vertex: 0 in the middle of the mouth, 1 at either corner."""
+    m = f.mouth
+    middle = 0.5 * (m.s_min + m.s_max)
+    return np.clip(np.abs(m.s - middle) / (0.5 * m.width), 0.0, 1.0)
+
+
+def _mouth_to(f: _Face, target: Array) -> Array:
+    """Mouth border vertices moved along up to ``target`` (per border vertex), spread."""
+    return f.lips((target - f.mouth.y)[:, None] * f.up)
+
+
+def _mouth_triangle(f: _Face) -> Array:
+    # The upper lip straight between the corners; the lower lip pulled down to a point.
+    # The jaw drops a little so the chin follows; the lips end where they are put regardless.
+    m = f.mouth
+    jaw = f.jaw_turn(_TRIANGLE_JAW)
+    target = m.chord(m.s) - np.where(m.upper, 0.0, _TRIANGLE_DEPTH * m.width * (1.0 - _mouth_u(f)))
+    return jaw + _mouth_to(f, target - jaw[m.border] @ f.up)
+
+
+def _mouth_cat(f: _Face) -> Array:
+    # ω: the upper lip up at its centre and from half way out to the corners, down in between;
+    # the lower lip follows it, so the mouth stays shut.
+    m = f.mouth
+    u = _mouth_u(f)
+    rise = np.where(u <= 0.5, np.cos(4.0 * math.pi * u), 1.0)
+    move = m.chord(m.s) + _CAT_RISE * m.width * rise - m.top(m.s)
+    return f.lips(move[:, None] * f.up)
+
+
+def _mouth_wavy(f: _Face) -> Array:
+    # A flustered squiggle: both lips wave together, the corners staying put.
+    m = f.mouth
+    t = (m.s - m.s_min) / m.width
+    return f.lips((_WAVE * m.width * np.sin(5.0 * math.pi * t))[:, None] * f.up)
+
+
+def _mouth_grin_wide(f: _Face) -> Array:
+    # Both corners up and out, the lower lip dropped into a D under a lifted upper lip.
+    m = f.mouth
+    middle = 0.5 * (m.s_min + m.s_max)
+    out = np.clip((m.s - middle) / (0.5 * m.width), -1.0, 1.0)
+    corners = _smoothstep(np.abs(out))
+    moves = (0.14 * m.width * corners)[:, None] * f.up + (0.12 * m.width * out * corners)[:, None] * m.across
+    lips = np.where(m.upper, 0.05, -0.22) * m.width * m.bump
+    return f.lips(moves + lips[:, None] * f.up) + f.jaw_turn(math.radians(5.0))
+
+
+def _mouth_pout(f: _Face) -> Array:
+    # Lips pushed out, the lower one most, the corners drawn in and down a little.
+    m = f.mouth
+    middle = 0.5 * (m.s_min + m.s_max)
+    inward = (-0.15 * (m.s - middle))[:, None] * m.across
+    forward = (np.where(m.upper, 0.06, 0.10) * m.width * m.bump)[:, None] * f.forward
+    lower_up = (np.where(m.upper, 0.0, 0.04) * m.width * m.bump)[:, None] * f.up
+    corners = (-0.05 * m.width * _smoothstep(_mouth_u(f)))[:, None] * f.up
+    return f.lips(inward + forward + lower_up + corners)
+
+
+def _anime_eye_recipes(side: str) -> dict[str, Callable[[_Face], Array]]:
+    def closed(meet: Callable[[_Opening], Array]) -> Callable[[_Face], Array]:
+        def recipe(f: _Face) -> Array:
+            eye = f.eyes[side]
+            top, bottom = eye.top(eye.s), eye.bottom(eye.s)
+            moves = (meet(eye) - eye.y)[:, None] * f.up + (0.10 * (top - bottom))[:, None] * f.forward
+            return f.lids(side, moves, moves)
+        return recipe
+
+    def happy_line(eye: _Opening) -> Array:
+        # ^: the lids meet high in the middle of the eye, down at the corners.
+        bottom = eye.bottom(eye.s)
+        return bottom + (_HAPPY_MEET + _HAPPY_ARCH * eye.bump) * (eye.top(eye.s) - bottom)
+
+    def happy(f: _Face) -> Array:
+        return closed(happy_line)(f) + f.region(_cheek_dome(f, side), 0.015 * f.height * f.up)
+
+    return {
+        f"eyeHappy{side}": happy,
+        f"eyeClosedFlat{side}": closed(lambda eye: eye.chord(eye.s)),
+        f"eyeWide{side}": lambda f: f.lid_lift(side, 0.35, -0.12),
+    }
+
+
+def _anime_brow_recipes(side: str) -> dict[str, Callable[[_Face], Array]]:
+    sign = 1.0 if side == "L" else -1.0
+
+    def brow(inner: float, outer: float, inward: float) -> Callable[[_Face], Array]:
+        """The brow's inner end raised ``inner`` and outer end ``outer`` (head heights), tilting
+        in between, the inner end drawn ``inward`` toward the middle."""
+        def recipe(f: _Face) -> Array:
+            _between, span = _brows(f)
+            weights = f.dome(f.surface(f.landmarks[f"brow_mid_{side}"]), 1.4 * span, vertical=0.55)
+            weights = weights * f.side_mask(sign, 0.3 * span)
+            # -1 at the inner end of the brow, +1 at its outer end.
+            along = np.clip((sign * f.lateral - span) / (0.65 * span), -1.0, 1.0)
+            rise = inner + (outer - inner) * 0.5 * (along + 1.0)
+            pull = inward * np.clip(-along, 0.0, 1.0)
+            move = f.height * (rise[:, None] * f.up - (sign * pull)[:, None] * f.left)
+            return weights[:, None] * move
+        return recipe
+
+    return {
+        f"browSad{side}": brow(0.025, -0.012, 0.004),
+        f"browAngry{side}": brow(-0.025, 0.010, 0.006),
+    }
+
+
+def _anime_recipes() -> dict[str, Callable[[_Face], Array]]:
+    recipes: dict[str, Callable[[_Face], Array]] = {
+        "mouthTriangle": _mouth_triangle,
+        "mouthCat": _mouth_cat,
+        "mouthWavy": _mouth_wavy,
+        "mouthSmallO": _round_lips(0.4, 0.04, 0.10),
+        "mouthGrinWide": _mouth_grin_wide,
+        "mouthPout": _mouth_pout,
+    }
+    for side in ("L", "R"):
+        recipes |= _anime_eye_recipes(side)
+    for side in ("L", "R"):
+        recipes |= _anime_brow_recipes(side)
+    ordered = {name: recipes[name] for name in ANIME_SHAPES}
+    assert sorted(ordered) == sorted(recipes)
+    return ordered
+
+
+_ANIME_RECIPES = _anime_recipes()
+
+
+def _add_shapes(head_obj: bpy.types.Object, recipes: dict[str, Callable[[_Face], Array]], names: list[str],
+                intensity: float) -> list[str]:
+    """Make ``names`` (keys of ``recipes``, checked) as shape keys of a template head."""
+    if not intensity > 0.0:
+        raise ValueError(f"intensity must be positive, not {intensity}")
+    face = _Face(head_obj)
+    moves = {name: intensity * recipes[name](face) for name in names}
+
+    if mesh_object(head_obj, "the head").shape_keys is None:
+        _ = head_obj.shape_key_add(name="Basis", from_mix=False)
+    mesh = mesh_object(head_obj, "the head")
+    keys = mesh.shape_keys
+    assert keys is not None
+    for name in names:
+        block = keys.key_blocks.get(name)
+        if block is None:
+            block = head_obj.shape_key_add(name=name, from_mix=False)
+        block.data.foreach_set("co", (face.co + moves[name]).reshape(-1))
+    mesh.update()
+    return names
+
+
 def add_arkit_shapes(
     head_obj: bpy.types.Object,
     *,
@@ -559,20 +743,52 @@ def add_arkit_shapes(
     unknown = [n for n in names if n not in _RECIPES]
     if unknown:
         raise ValueError(f"unknown ARKit shapes {unknown}; the names are agent.rig.face_shapes.ARKIT_52")
-    if not intensity > 0.0:
-        raise ValueError(f"intensity must be positive, not {intensity}")
-    face = _Face(head_obj)
-    moves = {name: intensity * _RECIPES[name](face) for name in names}
+    return _add_shapes(head_obj, _RECIPES, names, intensity)
 
-    if mesh_object(head_obj, "the head").shape_keys is None:
-        _ = head_obj.shape_key_add(name="Basis", from_mix=False)
-    mesh = mesh_object(head_obj, "the head")
-    keys = mesh.shape_keys
-    assert keys is not None
-    for name in names:
-        block = keys.key_blocks.get(name)
-        if block is None:
-            block = head_obj.shape_key_add(name=name, from_mix=False)
-        block.data.foreach_set("co", (face.co + moves[name]).reshape(-1))
-    mesh.update()
-    return names
+
+def add_anime_shapes(
+    head_obj: bpy.types.Object,
+    *,
+    intensity: float = 1.0,
+    only: Sequence[str] | None = None,
+) -> list[str]:
+    """
+    Add 16 anime face shapes (``ANIME_SHAPES``) to a template head as shape keys, the drawn
+    expressions ARKit has no shape for:
+
+    - ``mouthTriangle``: the upper lip straight from corner to corner and the lower lip pulled
+      down to a point (the jaw opens a little under it);
+    - ``mouthCat``: ω, the upper lip raised at its centre and from half way out to the corners,
+      lowered in between, the lower lip following it so the mouth stays shut;
+    - ``mouthWavy``: both lips in a flustered wave, the corners still;
+    - ``mouthSmallO``: a small round open mouth;
+    - ``mouthGrinWide``: the corners up and out, the lower lip dropped into a D;
+    - ``mouthPout``: the lips pushed out, the lower one most, the corners drawn in;
+    - ``eyeHappyL``/``R``: ^, the lids meeting on an arc higher in the middle, the cheek up;
+    - ``eyeClosedFlatL``/``R``: the lids meeting on the straight line between the corners;
+    - ``eyeWideL``/``R``: the upper lid up a third of the opening, the lower lid down;
+    - ``browSadL``/``R``: the brow's inner end up and outer end down, drawn in a little;
+    - ``browAngryL``/``R``: the inner end down and in, the outer end up.
+
+    "L" is the character's own left. The lip shapes are measured in the head's own frame (up is
+    chin to crown). Keys are made as ``add_arkit_shapes`` makes them: relative to the head's
+    basis (a "Basis" key is added when the mesh has none); a key of the same name is
+    overwritten, every other key and its drivers are left alone. At intensity 1 no shape makes
+    the surface cross itself.
+
+    :param head_obj: An ``anime_head_v1`` head: ``agent.retopo.anime_head()`` or a
+        ``fit_template`` result (it needs the template's ``agent_landmarks``, groups and open
+        eye and mouth borders).
+    :param intensity: Scales every shape's movement (1 = the default sizes).
+    :param only: Make only these shapes (names from ``ANIME_SHAPES``), in this order.
+    :return: The names of the keys made, in order.
+    :raises TypeError: If ``head_obj`` is not a mesh object.
+    :raises ValueError: For a non-template head (naming ``agent_landmarks``; or one missing the
+        template's landmarks, groups or open eye and mouth borders), a head in Edit mode,
+        unknown names or an intensity that is not positive.
+    """
+    names = list(ANIME_SHAPES) if only is None else list(dict.fromkeys(only))
+    unknown = [n for n in names if n not in _ANIME_RECIPES]
+    if unknown:
+        raise ValueError(f"unknown anime shapes {unknown}; the names are agent.rig.face_shapes.ANIME_SHAPES")
+    return _add_shapes(head_obj, _ANIME_RECIPES, names, intensity)

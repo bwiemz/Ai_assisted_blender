@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 __all__ = (
+    "ANIME_VISEMES",
     "ARKIT_VISEMES",
     "key",
 )
@@ -45,6 +46,30 @@ ARKIT_VISEMES: dict[str, dict[str, float]] = {
     "KS": {"jawOpen": 0.2, "mouthStretchLeft": 0.15, "mouthStretchRight": 0.15},
 }
 
+#: Each viseme as anime mouths (``rig.add_anime_shapes``): drawn mouths open on the vowels, and
+#: shut (no shape) for lip closures.
+ANIME_VISEMES: dict[str, dict[str, float]] = {
+    "REST": {},
+    "AA": {"mouthTriangle": 1.0},
+    "E": {"mouthGrinWide": 0.8},
+    "I": {"mouthGrinWide": 0.6},
+    "O": {"mouthSmallO": 1.0},
+    "U": {"mouthSmallO": 0.7},
+    "MBP": {},
+    "FV": {"mouthGrinWide": 0.2},
+    "L": {"mouthTriangle": 0.5},
+    "WQ": {"mouthSmallO": 0.8},
+    "TH": {"mouthTriangle": 0.3},
+    "CH": {"mouthSmallO": 0.5},
+    "KS": {"mouthGrinWide": 0.3},
+}
+
+#: ``key``'s ``shapes``: its default mapping, and what makes the shape keys.
+_SHAPE_SETS: dict[str, tuple[dict[str, dict[str, float]], str]] = {
+    "ARKIT": (ARKIT_VISEMES, "rig.add_arkit_shapes"),
+    "ANIME": (ANIME_VISEMES, "rig.add_anime_shapes"),
+}
+
 _TOLERANCE = 0.01  # a key within this of the line through its neighbours is dropped
 _LINEAR = 1  # Keyframe.interpolation, as foreach_set takes it
 _LAST_FRAME = 1048574  # Blender's last frame (and minus it, its first)
@@ -65,9 +90,9 @@ def _positive(value: object, arg: str, *, zero: bool = False) -> float:
     return number
 
 
-def _mapping(mapping: object) -> dict[str, dict[str, float]]:
+def _mapping(mapping: object, default: Mapping[str, Mapping[str, float]]) -> dict[str, dict[str, float]]:
     if mapping is None:
-        return {v: dict(w) for v, w in ARKIT_VISEMES.items()}
+        return {v: dict(w) for v, w in default.items()}
     if not isinstance(mapping, Mapping):
         raise TypeError(f"mapping must map visemes to {{shape: weight}}, not {type(mapping).__name__}")
     table: dict[str, dict[str, float]] = {}
@@ -178,7 +203,8 @@ def _undoing(error: BaseException, what: str, step: Callable[[], object]) -> Non
 @returns("frames", "shapes", "visemes", "keys")
 def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_frame: int = 1, fps: float | None = None,
         intensity: float = 1.0, smoothing: float = 0.05, min_hold: float = 0.05,
-        mapping: Mapping[str, Mapping[str, float]] | None = None, sound: str | None = None) -> dict[str, Any]:
+        mapping: Mapping[str, Mapping[str, float]] | None = None, sound: str | None = None,
+        shapes: str = "ARKIT") -> dict[str, Any]:
     """
     Key a viseme track (``track_from_alignment``, ``track_from_audio``; seconds from
     ``start_frame``) onto the mesh's shape keys, in a new action on its shape keys.
@@ -195,7 +221,10 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
     through the keys kept either side goes.
 
     The default mapping, ``ARKIT_VISEMES``, uses ARKit shapes (``rig.add_arkit_shapes`` makes
-    them); weights:
+    them); ``shapes="ANIME"`` picks ``ANIME_VISEMES`` instead, the drawn mouths of
+    ``rig.add_anime_shapes``: AA mouthTriangle 1; E mouthGrinWide 0.8, I 0.6; O mouthSmallO 1,
+    U 0.7; MBP and REST none (shut); FV mouthGrinWide 0.2; L mouthTriangle 0.5; WQ mouthSmallO
+    0.8; TH mouthTriangle 0.3; CH mouthSmallO 0.5; KS mouthGrinWide 0.3. ARKit weights:
 
     * REST: none
     * AA: jawOpen 0.7, mouthFunnel 0.1
@@ -224,18 +253,31 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
     :param mapping: Viseme to ``{shape: weight}`` (default ``ARKIT_VISEMES``). Every shape it
         names is keyed.
     :param sound: A sound file to add to the scene's sequencer at ``start_frame``.
+    :param shapes: The default mapping's shape set: ``"ARKIT"`` (``ARKIT_VISEMES``) or
+        ``"ANIME"`` (``ANIME_VISEMES``). A ``mapping`` replaces it, so it is only given with
+        ``"ARKIT"``.
     :return: ``frames`` ([first, last] keyed), ``shapes`` (the keyed shape names), ``visemes``
         (the track's intervals other than REST), ``keys`` (keyframes written).
     :raises TypeError: For a non-mesh object, a start_frame that is not a whole number, an fps,
-        intensity, smoothing or min_hold that is not a number, a sound that is not a path, or a
-        track or mapping of the wrong shape.
+        intensity, smoothing or min_hold that is not a number, a sound that is not a path, a
+        shapes that is not a string, or a track or mapping of the wrong shape.
     :raises ValueError: For shape keys the mapping names that the mesh lacks (listing them), an
         empty or unknown track entry, a smoothing, intensity or fps that is not over 0, a
-        negative min_hold, or a sound file that is missing or cannot be read.
+        negative min_hold, a sound file that is missing or cannot be read, an unknown shapes,
+        or shapes="ANIME" with a mapping.
     """
     if not isinstance(obj, bpy.types.Object) or obj.type != 'MESH':  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise TypeError(f"obj must be a mesh object, not {obj!r}")
-    table = _mapping(mapping)
+    given_shapes = cast(object, shapes)  # MCP callers send any JSON type
+    if not isinstance(given_shapes, str):
+        raise TypeError(f"shapes must be one of {', '.join(_SHAPE_SETS)}, not {shapes!r}")
+    if shapes not in _SHAPE_SETS:
+        raise ValueError(f"shapes must be one of {', '.join(_SHAPE_SETS)}, not {shapes!r}")
+    if mapping is not None and shapes != "ARKIT":
+        raise ValueError(f"shapes={shapes!r} picks the mapping ({shapes}_VISEMES): give shapes or a mapping, "
+                         "not both")
+    default, maker = _SHAPE_SETS[shapes]
+    table = _mapping(mapping, default)
     intervals = _track(track, table)
     if isinstance(start_frame, bool) or not isinstance(start_frame, int):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise TypeError(f"start_frame must be a whole number, not {start_frame!r}")
@@ -255,17 +297,17 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
         audio = Path(bpy.path.abspath(sound))
         if not audio.is_file():
             raise ValueError(f"sound: no file {sound!r}")
-    shapes = list(dict.fromkeys(shape for weights in table.values() for shape in weights))
-    if not shapes:
+    keyed = list(dict.fromkeys(shape for weights in table.values() for shape in weights))
+    if not keyed:
         raise ValueError("mapping names no shapes to key")
     mesh = obj.data
     assert isinstance(mesh, bpy.types.Mesh)
     owner = mesh.shape_keys
     have = {block.name for block in owner.key_blocks} if owner is not None else set[str]()
-    missing = [shape for shape in shapes if shape not in have]
+    missing = [shape for shape in keyed if shape not in have]
     if owner is None or missing:
         raise ValueError(f"{obj.name!r} lacks the shape keys {', '.join(missing)}: add them with "
-                         "rig.add_arkit_shapes, or pass a mapping to the ones it has")
+                         f"{maker}, or pass a mapping to the ones it has")
 
     spans: list[tuple[float, float, str]] = []
     for start, end, viseme in intervals:
@@ -280,7 +322,7 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
     t = (frames - start_frame) / rate
 
     together = np.zeros_like(t)
-    open_mouth = {shape: np.zeros_like(t) for shape in shapes}
+    open_mouth = {shape: np.zeros_like(t) for shape in keyed}
     closed = np.zeros_like(t)
     for start, end, viseme in spans:
         envelope = _envelope(t, start, end, ramp)
@@ -293,7 +335,7 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
     closure = table.get("MBP", {})
     step = 1.0 / (ramp * rate)  # the most a weight may change in a frame
     curves: dict[str, np.ndarray] = {}
-    for shape in shapes:
+    for shape in keyed:
         blended = open_mouth[shape] / np.maximum(together, 1.0)
         value = np.clip((closed * closure.get(shape, 0.0) + (1.0 - closed) * blended) * strength, 0.0, 1.0)
         for k in range(1, len(value)):
@@ -341,5 +383,5 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
         raise
     if replaced is not None and replaced.users == 0 and not replaced.use_fake_user:
         replaced.use_fake_user = True  # only these shape keys used it: keep it through a save
-    return {"frames": [first, last], "shapes": shapes, "visemes": sum(v != "REST" for _, _, v in intervals),
+    return {"frames": [first, last], "shapes": keyed, "visemes": sum(v != "REST" for _, _, v in intervals),
             "keys": written}

@@ -4,7 +4,7 @@
 
 """
 Rigging: body markers and a UE5-mannequin rig builder, secondary bone chains (from curves or
-hair cards) with spring bones and collision capsules, ARKit-52 face shapes for template heads,
+hair cards) with spring bones and collision capsules, ARKit-52 and anime face shapes for template heads,
 and RBF pose-space correctives.
 """
 
@@ -20,7 +20,7 @@ from .builder import (
     add_chain,
     build_rig,
 )
-from .face_shapes import ARKIT_52, add_arkit_shapes
+from .face_shapes import ANIME_SHAPES, ARKIT_52, add_anime_shapes, add_arkit_shapes
 from .markers import MARKERS, markers_from_mesh
 from .rbf import (
     KERNELS,
@@ -43,6 +43,7 @@ from .springbone import (
 )
 
 __all__ = (
+    "ANIME_SHAPES",
     "ARKIT_52",
     "HUMANOID_UE",
     "KERNELS",
@@ -53,6 +54,7 @@ __all__ = (
     "RigSpec",
     "SpringSettings",
     "TwistSpec",
+    "add_anime_shapes",
     "add_arkit_shapes",
     "add_chain",
     "add_pose_driver",

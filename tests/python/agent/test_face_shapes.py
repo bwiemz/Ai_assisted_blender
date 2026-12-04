@@ -4,7 +4,7 @@
 
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
-"""ARKit-52 face shapes on template heads."""
+"""ARKit-52 and anime face shapes on template heads."""
 
 import math
 import unittest
@@ -15,7 +15,10 @@ import agent
 import bpy
 import numpy as np
 import numpy.typing as npt
+from bpy_extras import anim_utils
 from mathutils import Matrix, kdtree
+from test_rbf import ELBOW_POSES
+from test_skin import TWO_BONES, armature
 
 Positions = npt.NDArray[np.float64]
 
@@ -352,6 +355,208 @@ class FaceShapesOptionsTest(unittest.TestCase):
         with self.assertRaises(ValueError):  # a head missing template data
             _ = agent.rig.add_arkit_shapes(head)
         self.assertIsNone(mesh_of(head).shape_keys)
+
+
+
+#: The anime shapes, as Task 94 names them.
+ANIME_16 = (
+    "mouthTriangle", "mouthCat", "mouthWavy", "mouthSmallO", "mouthGrinWide", "mouthPout",
+    "eyeHappyL", "eyeHappyR", "eyeClosedFlatL", "eyeClosedFlatR", "eyeWideL", "eyeWideR",
+    "browSadL", "browSadR", "browAngryL", "browAngryR",
+)
+
+
+def head_up(obj: bpy.types.Object, co: Positions) -> Positions:
+    """The head's up: chin to crown (on the template it leans back from +Z a little)."""
+    landmarks = obj["agent_landmarks"]
+    up = co[int(landmarks["crown"])] - co[int(landmarks["chin"])]
+    return up / np.linalg.norm(up)
+
+
+def mouth_border(obj: bpy.types.Object, co: Positions) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.bool_]]:
+    """The mouth hole's border vertices, and which are the upper lip's (above the line through
+    the corners; the corners are not)."""
+    mesh = mesh_of(obj)
+    corner_edges = np.zeros(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("edge_index", corner_edges)
+    edges = np.zeros(len(mesh.edges) * 2, dtype=np.int32)
+    mesh.edges.foreach_get("vertices", edges)
+    open_edges = edges.reshape(-1, 2)[np.bincount(corner_edges, minlength=len(mesh.edges)) == 1]
+    group = obj.vertex_groups["mouth_ring"].index
+    ring = {v.index for v in mesh.vertices if any(g.group == group and g.weight >= 0.99 for g in v.groups)}
+    border = np.array(sorted(set(open_edges.ravel().tolist()) & ring), dtype=np.int64)
+    landmarks = obj["agent_landmarks"]
+    left, right = co[int(landmarks["mouth_corner_L"])], co[int(landmarks["mouth_corner_R"])]
+    points = co[border]
+    t = (points[:, 0] - right[0]) / (left[0] - right[0])
+    chord = right[2] + t * (left[2] - right[2])
+    upper = points[:, 2] > chord + 1e-6
+    return border, upper
+
+
+class AnimeShapesTest(unittest.TestCase):
+    head: ClassVar[bpy.types.Object]
+    added: ClassVar[list[str]]
+    mirror: ClassVar[list[int]]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        cls.head = agent.retopo.anime_head(name="Head", subdivisions=1)
+        cls.added = agent.rig.face_shapes.add_anime_shapes(cls.head)
+        cls.mirror = mirror_map(positions(mesh_of(cls.head)))
+
+    def test_anime_shapes_exist_and_mirror(self) -> None:
+        self.assertEqual(agent.rig.ANIME_SHAPES, ANIME_16)
+        self.assertEqual(self.added, list(ANIME_16))
+        keys = mesh_of(self.head).shape_keys
+        assert keys is not None
+        self.assertEqual([k.name for k in keys.key_blocks], ["Basis", *ANIME_16])
+        flip = np.array([-1.0, 1.0, 1.0])
+        for name in ANIME_16:
+            with self.subTest(name):
+                d = delta(self.head, name)
+                self.assertGreater(float(np.linalg.norm(d, axis=1).max()), 0.005 * HEAD)
+                if name.endswith("L"):
+                    mirrored = delta(self.head, name[:-1] + "R")[self.mirror] * flip
+                    self.assertLess(float(np.abs(d - mirrored).max()), 1e-4)
+                    # A left shape leaves the right side alone.
+                    right_side = positions(mesh_of(self.head))[:, 0] < -0.02
+                    self.assertLess(float(np.linalg.norm(d[right_side], axis=1).max()), 1e-6)
+                elif not name.endswith("R"):
+                    self.assertLess(float(np.abs(d - d[self.mirror] * flip).max()), 1e-4, f"{name} is lopsided")
+
+    def test_mouth_triangle(self) -> None:
+        rest = key_positions(self.head, "Basis")
+        border, upper = mouth_border(self.head, rest)
+        shaped = key_positions(self.head, "mouthTriangle")
+        height = shaped @ head_up(self.head, rest)
+        self.assertLess(float(np.ptp(height[border[upper]])), 0.001)
+        lower = border[~upper]
+        s = rest[lower, 0]
+        middle = lower[int(np.argmin(np.abs(s)))]
+        corners = lower[[int(np.argmin(s)), int(np.argmax(s))]]
+        self.assertGreaterEqual(float(height[corners].min() - height[middle]), 0.006)
+
+    def test_mouth_cat(self) -> None:
+        rest = key_positions(self.head, "Basis")
+        border, upper = mouth_border(self.head, rest)
+        shaped = key_positions(self.head, "mouthCat")
+        lm = self.head["agent_landmarks"]
+        half = 0.5 * float(rest[int(lm["mouth_corner_L"]), 0] - rest[int(lm["mouth_corner_R"]), 0])
+        lip = border[upper]
+        order = np.argsort(rest[lip, 0])
+        s, z = rest[lip, 0][order], (shaped[lip] @ head_up(self.head, rest))[order]
+
+        def at(x: float) -> float:
+            return float(np.interp(x, s, z))
+
+        for sign in (1.0, -1.0):
+            dip = at(sign * 0.25 * half)
+            self.assertGreater(at(0.0), dip)
+            self.assertGreater(at(sign * 0.5 * half), dip)
+
+    def test_anime_shapes_do_not_fold(self) -> None:
+        rest = key_positions(self.head, "Basis")
+        baseline = intersections(self.head, rest)
+        for name in ANIME_16:
+            self.assertLessEqual(intersections(self.head, key_positions(self.head, name)), baseline, name)
+
+    def test_eye_happy_arcs_up(self) -> None:
+        # ^: the lids meet on a line higher in the middle of the eye than at its corners.
+        lm = self.head["agent_landmarks"]
+        shaped = key_positions(self.head, "eyeHappyL")
+        top, bottom = shaped[int(lm["eye_top_L"])], shaped[int(lm["eye_bottom_L"])]
+        rest = key_positions(self.head, "Basis")
+        rest_gap = float(rest[int(lm["eye_top_L"]), 2] - rest[int(lm["eye_bottom_L"]), 2])
+        self.assertLess(abs(float(top[2] - bottom[2])), 0.15 * rest_gap)  # closed
+        corners = min(float(shaped[int(lm["eye_inner_L"]), 2]), float(shaped[int(lm["eye_outer_L"]), 2]))
+        self.assertGreater(float(bottom[2]) - corners, 0.1 * rest_gap)
+
+
+class AnimeShapesOptionsTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_existing_keys_kept(self) -> None:
+        # ARKit keys and an RBF pose driver's key and driver made first are left as they were.
+        head = agent.retopo.anime_head(name="Head", subdivisions=0)
+        _ = agent.rig.add_arkit_shapes(head, only=["jawOpen", "eyeBlinkLeft"])
+        rig = armature("Rig", TWO_BONES)
+        _ = agent.rig.rbf.add_pose_driver(rig, head, "elbow", ["upper"], ELBOW_POSES)
+        keys = mesh_of(head).shape_keys
+        assert keys is not None
+        fix = key_positions(head, "elbow_fix") + np.array([0.0, 0.001, 0.0])
+        keys.key_blocks["elbow_fix"].data.foreach_set("co", fix.reshape(-1))
+        before = {k.name: key_positions(head, k.name) for k in keys.key_blocks}
+        animation = keys.animation_data
+        assert animation is not None
+        drivers = [(c.data_path, c.driver.expression if c.driver is not None else "") for c in animation.drivers]
+        self.assertGreater(len(drivers), 0)
+
+        _ = agent.rig.add_anime_shapes(head, only=["mouthCat", "eyeHappyL"])
+        for name, co in before.items():
+            np.testing.assert_array_equal(key_positions(head, name), co, err_msg=name)
+        self.assertEqual([k.name for k in keys.key_blocks], [*before, "mouthCat", "eyeHappyL"])
+        self.assertEqual([(c.data_path, c.driver.expression if c.driver is not None else "")
+                          for c in animation.drivers], drivers)
+
+    def test_anime_only_intensity_and_errors(self) -> None:
+        head = agent.retopo.anime_head(name="Head", subdivisions=0)
+        self.assertEqual(agent.rig.add_anime_shapes(head, only=["mouthCat"]), ["mouthCat"])
+        full = delta(head, "mouthCat")
+        _ = agent.rig.add_anime_shapes(head, only=["mouthCat"], intensity=0.5)
+        np.testing.assert_allclose(delta(head, "mouthCat"), 0.5 * full, atol=1e-7)
+        with self.assertRaisesRegex(ValueError, "eyeBlinkLeft"):
+            _ = agent.rig.add_anime_shapes(head, only=["eyeBlinkLeft"])
+        with self.assertRaises(ValueError):
+            _ = agent.rig.add_anime_shapes(head, intensity=0.0)
+        bpy.ops.mesh.primitive_uv_sphere_add()
+        sculpt = bpy.context.active_object
+        assert sculpt is not None
+        with self.assertRaisesRegex(ValueError, "agent_landmarks"):
+            _ = agent.rig.add_anime_shapes(sculpt)
+        self.assertIsNone(mesh_of(sculpt).shape_keys)
+        with self.assertRaises(TypeError):
+            _ = agent.rig.add_anime_shapes(bpy.data.objects.new("Empty", None))
+
+    def test_lipsync_anime(self) -> None:
+        # shapes="ANIME" keys the anime mouths, and nothing else.
+        head = agent.retopo.anime_head(name="Head", subdivisions=0)
+        _ = agent.rig.add_arkit_shapes(head)
+        _ = agent.rig.add_anime_shapes(head)
+        words = [{"word": "papa", "start": 0.0, "end": 0.5}, {"word": "we", "start": 0.5, "end": 0.8},
+                 {"word": "love", "start": 0.8, "end": 1.2}, {"word": "you", "start": 1.2, "end": 1.6}]
+        track = agent.lipsync.track_from_alignment(words)
+        result = agent.lipsync.key(head, track, shapes="ANIME")
+        mouths = {"mouthTriangle", "mouthSmallO", "mouthGrinWide"}
+        self.assertEqual(set(result["shapes"]), mouths)
+        keys = mesh_of(head).shape_keys
+        assert keys is not None and keys.animation_data is not None
+        action = keys.animation_data.action
+        assert action is not None
+        bag = anim_utils.action_get_channelbag_for_slot(action, keys.animation_data.action_slot)
+        assert bag is not None
+        animated = {c.data_path for c in bag.fcurves}
+        self.assertEqual(animated, {f'key_blocks["{name}"].value' for name in mouths})
+        self.assertEqual(agent.lipsync.ANIME_VISEMES["AA"], {"mouthTriangle": 1.0})
+        self.assertEqual(agent.lipsync.ANIME_VISEMES["MBP"], {})
+
+    def test_lipsync_anime_errors(self) -> None:
+        head = agent.retopo.anime_head(name="Head", subdivisions=0)
+        _ = agent.rig.add_arkit_shapes(head)
+        track = [{"start": 0.0, "end": 0.2, "viseme": "AA"}]
+        with self.assertRaisesRegex(ValueError, "add_anime_shapes"):
+            _ = agent.lipsync.key(head, track, shapes="ANIME")
+        with self.assertRaisesRegex(ValueError, "shapes"):
+            _ = agent.lipsync.key(head, track, shapes="VRM")
+        with self.assertRaisesRegex(ValueError, "mapping"):
+            _ = agent.lipsync.key(head, track, shapes="ANIME", mapping={"AA": {"jawOpen": 1.0}})
+        with self.assertRaises(TypeError):
+            _ = agent.lipsync.key(head, track, shapes=1)  # pyright: ignore[reportArgumentType]
+        self.assertIsNone(mesh_of(head).shape_keys.animation_data)  # pyright: ignore[reportOptionalMemberAccess]
 
 
 if __name__ == "__main__":
