@@ -6,6 +6,8 @@
 
 """``agent.hair``: anime hair ribbons and clumps from guides, their check and their bone chains."""
 
+import contextlib
+import io
 import math
 import unittest
 from typing import override
@@ -193,6 +195,43 @@ class GuidesTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "source"):
             agent.hair.guides(cube)
 
+    def test_cyclic_spline_keeps_its_closing_segment(self) -> None:
+        curve = bpy.data.curves.new("Loop", 'CURVE')
+        curve.dimensions = '3D'
+        spline = curve.splines.new('POLY')
+        spline.points.add(3)
+        square = [(0.0, 0.0, 1.0), (0.1, 0.0, 1.0), (0.1, 0.0, 0.9), (0.0, 0.0, 0.9)]
+        for point, co in zip(spline.points, square, strict=True):
+            point.co = (*co, 1.0)
+        spline.use_cyclic_u = True
+        obj = bpy.data.objects.new("Loop", curve)
+        bpy.context.collection.objects.link(obj)
+        (got,) = agent.hair.guides(obj)
+        np.testing.assert_allclose(got, [*square, square[0]], atol=1e-6)
+
+    def test_an_objects_curves_of_one_point_are_skipped_with_a_note(self) -> None:
+        curve = bpy.data.curves.new("Some", 'CURVE')
+        curve.dimensions = '3D'
+        lone = curve.splines.new('POLY')
+        lone.points[0].co = (1.0, 0.0, 1.0, 1.0)
+        pair = curve.splines.new('POLY')
+        pair.points.add(1)
+        pair.points[0].co, pair.points[1].co = (0.0, 0.0, 1.0, 1.0), (0.0, 0.0, 0.5, 1.0)
+        legacy = bpy.data.objects.new("Some", curve)
+        bpy.context.collection.objects.link(legacy)
+        hairs = hair_curves([np.array([(0.0, 0.0, 1.0), (0.0, 0.0, 0.9), (0.0, 0.0, 0.8)]),
+                             np.array([(1.0, 0.0, 1.0)])], scale=1.0)
+        for obj, tip in ((legacy, (0.0, 0.0, 0.5)), (hairs, (0.0, 0.0, 0.8))):
+            with self.subTest(obj=obj.name):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    got = agent.hair.guides(obj)
+                self.assertEqual(len(got), 1)
+                np.testing.assert_allclose(got[0][-1], tip, atol=1e-6)
+                self.assertIn(f"skipped 1 of the 2 curves of {obj.name!r}", out.getvalue())
+        curve.splines.remove(pair)
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "no guides.*'Some'"):
+            agent.hair.guides(legacy)
+
 
 class StrandsTest(unittest.TestCase):
     @override
@@ -363,6 +402,76 @@ class StrandsTest(unittest.TestCase):
         self.assertEqual(len(sizes), 8)
         self.assertEqual(sizes.count(3), 1)
 
+    def test_root_distance_is_the_length_share(self) -> None:
+        # The root, 0.1 above a flat scalp, is put on it, so the first segment is ten times the
+        # others: hair_root_distance (and v) follow the length along the strand, not the index.
+        bpy.ops.mesh.primitive_plane_add(size=2.0)
+        ground = bpy.context.active_object
+        assert ground is not None
+        guide = np.array([(0.0, 0.0, 0.1), (0.0, 0.0, 0.4)])
+        hair = agent.hair.strands([guide], width=0.01, width_profile=(1.0, 1.0), segment_length=0.01, scalp=ground)
+        z = world_co(hair)[:, 2]
+        distance = point_float(hair, "hair_root_distance")
+        self.assertAlmostEqual(float(z.min()), 0.002, delta=1e-6)
+        np.testing.assert_allclose(distance, (z - z.min()) / (z.max() - z.min()), atol=1e-4)
+        uv, verts = corner_uvs(hair)
+        np.testing.assert_allclose(uv[:, 1], distance[verts], atol=1e-5)
+
+    def test_a_units_slip_in_segment_length_is_refused(self) -> None:
+        guide = [np.array([(0.0, 0.0, 2.0), (0.0, 0.0, 0.0)])]
+        before = len(bpy.data.objects)
+        for kwargs, pattern in (({"segment_length": 1e-6}, r"segment_length 1e-06 m .* 2 m of guides .*segments"),
+                                ({"width": 1e-6}, r"segment_length \(default: width\) 1e-06 m"),
+                                ({"segment_length": 1e-320}, "segment_length")):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}), self.assertRaisesRegex(ValueError, pattern):
+                agent.hair.strands(guide, **kwargs)  # pyright: ignore[reportArgumentType]
+        self.assertEqual(len(bpy.data.objects), before, "nothing is made")
+
+    def test_nearest_queries_agree_with_blender(self) -> None:
+        # Mirrored, turned and uniformly scaled: the nearest point in world space is the object's
+        # own nearest point, moved.
+        head = scalp()
+        head.scale = (-1.3, 1.3, 1.3)
+        head.rotation_euler = (0.3, 0.2, 0.1)
+        bpy.context.view_layer.update()
+        surface = agent.hair._Scalp(head, "scalp")  # pyright: ignore[reportPrivateUsage]
+        points = CENTER + np.random.default_rng(1).normal(size=(300, 3)) * 0.13
+        ratio = np.linalg.norm(points - CENTER, axis=1) / (1.3 * RADIUS)
+        points = points[(ratio < 0.85) | (ratio > 1.15)]
+        q, normal, signed = surface.nearest(points)
+        self.assertEqual((q.shape, normal.shape, signed.shape), (points.shape, points.shape, (len(points),)))
+        np.testing.assert_allclose(surface.signed_distance(points), signed, atol=1e-9)
+        matrix = head.matrix_world
+        inverse = matrix.inverted()
+        for p, at, n, d in zip(points, q, normal, signed, strict=True):
+            found, local, _normal, _index = head.closest_point_on_mesh(inverse @ Vector(p.tolist()))
+            self.assertTrue(found)
+            expected = np.array(matrix @ local)
+            np.testing.assert_allclose(at, expected, atol=1e-5)
+            self.assertAlmostEqual(abs(d), float(np.linalg.norm(p - expected)), delta=1e-5)
+            self.assertEqual(d < 0.0, bool(np.linalg.norm(p - CENTER) < 1.3 * RADIUS))
+            self.assertAlmostEqual(float(np.linalg.norm(n)), 1.0, delta=1e-6)
+            self.assertGreater(float(n @ (at - CENTER)) / float(np.linalg.norm(at - CENTER)), 0.95)
+
+    def test_flat_or_unevaluated_scalp_is_named(self) -> None:
+        head = scalp()
+        hair = agent.hair.strands(guide_points(2), width=0.01)
+        head.scale = (1.0, 0.0, 1.0)
+        bpy.context.view_layer.update()
+        with self.assertRaisesRegex(ValueError, "scalp 'Head' has a zero scale"):
+            agent.hair.strands(guide_points(2), scalp=head)
+        with self.assertRaisesRegex(ValueError, "head_obj 'Head' has a zero scale"):
+            agent.hair.check(hair, head)
+        # Out of the view layer an object is not evaluated: it is read without its modifiers, and
+        # a note says so.
+        head.scale = (1.0, 1.0, 1.0)
+        _ = head.modifiers.new("Smooth", 'SUBSURF')
+        bpy.context.view_layer.update()
+        bpy.context.collection.objects.unlink(head)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            _ = agent.hair.check(hair, head)
+        self.assertIn("head_obj 'Head' is not in the view layer", out.getvalue())
+
     def test_check_counts_hair_inside_head(self) -> None:
         head = scalp()
         through = np.array([(0.0, 0.0, 1.75), (0.0, 0.0, 1.45)])  # straight through the head
@@ -421,6 +530,8 @@ class ChainsTest(unittest.TestCase):
             rig.chains_from_strips(arm, hair, "head")
         with self.assertRaisesRegex(ValueError, "'nope'"):
             rig.chains_from_strips(arm, hair, "head", root_attribute="nope")
+        with self.assertRaisesRegex(ValueError, "root_hint or root_attribute, not both"):
+            rig.chains_from_strips(arm, hair, "head", root_hint=(0.0, 0.0, 1.7), root_attribute="hair_root_distance")
         chains = rig.chains_from_strips(arm, hair, "head", root_attribute="hair_root_distance", bones_per_chain=3)
         self.assertEqual(len(chains), 2)
 

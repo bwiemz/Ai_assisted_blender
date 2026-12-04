@@ -27,6 +27,7 @@ __all__ = (
 
 import math
 from collections.abc import Iterable, Sequence
+from itertools import chain
 from typing import Any, cast
 
 import bpy
@@ -44,6 +45,8 @@ Source = bpy.types.Object | Sequence[npt.ArrayLike]
 KINDS = ("RIBBON", "CLUMP")
 
 _DENSE = 16  # Catmull-Rom samples per guide segment, before the even resampling.
+#: The most segments one ``strands`` call cuts its guides into (a units slip, not a hair set).
+_MOST_SEGMENTS = 1_000_000
 
 
 def _number(name: str, value: object, *, low: float | None = None, above: float | None = None) -> float:
@@ -104,13 +107,18 @@ def _curve_lines(curve: bpy.types.Curve) -> list[Array]:
         bpy.data.objects.remove(holder)
         bpy.data.curves.remove(plain)
     co = co.reshape(-1, 3)
-    # A spline's points are consecutive, each joined to the next by an edge.
+    # A spline's points are consecutive, each joined to the next by an edge; a cyclic one's last
+    # point is joined back to its first as well.
     pairs = np.sort(edges.reshape(-1, 2), axis=1)
     joined = np.zeros(max(len(co) - 1, 0), dtype=np.bool_)
     step = pairs[pairs[:, 1] - pairs[:, 0] == 1, 0]
     joined[step] = True
     breaks = np.flatnonzero(~joined) + 1
-    return [part for part in np.split(co, breaks) if len(part)]
+    closing = {(int(a), int(b)) for a, b in pairs[pairs[:, 1] - pairs[:, 0] > 1].tolist()}
+    starts = [0, *breaks.tolist()]
+    ends = [*breaks.tolist(), len(co)]
+    return [np.concatenate((co[a:b], co[a:a + 1])) if (a, b - 1) in closing else co[a:b]
+            for a, b in zip(starts, ends, strict=True) if b > a]
 
 
 def guides(source: Source) -> list[Array]:
@@ -119,11 +127,13 @@ def guides(source: Source) -> list[Array]:
 
     :param source: A hair ``Curves`` object (its curves as authored, not the children a
         modifier makes), a legacy curve object (each spline as Blender evaluates it, without
-        bevel), or a list of point lists (world space).
+        bevel; a cyclic one back to its first point), or a list of point lists (world space). An
+        object's curves of under two distinct points are skipped, and a printed note says how
+        many.
     :return: One (N, 3) float array per guide, N >= 2, repeated points removed.
     :raises TypeError: For a source that is none of those.
-    :raises ValueError: For no guides, or a guide (named by its index) with under two distinct
-        points.
+    :raises ValueError: For no guides, or a guide in point lists (named by its index) with under
+        two distinct points.
     """
     if isinstance(source, bpy.types.Object):
         data = source.data
@@ -143,17 +153,24 @@ def guides(source: Source) -> list[Array]:
             raise TypeError(f"source must be a hair Curves object, a curve object or point lists: {error}") from error
     if not lines:
         raise ValueError("no guides: the source holds no curves")
+    owner = source.name if isinstance(source, bpy.types.Object) else None
     out: list[Array] = []
     for index, line in enumerate(lines):
         if line.ndim != 2 or line.shape[1] != 3 or not np.isfinite(line).all():
             raise ValueError(f"guide {index} must be a list of finite (x, y, z) points")
-        if len(line) < 2:
-            raise ValueError(f"guide {index} has {len(line)} point(s): it needs at least 2")
         steps = np.linalg.norm(np.diff(line, axis=0), axis=1)
         kept = line[np.concatenate(([True], steps > 1e-9))]
-        if len(kept) < 2:
+        if len(kept) >= 2:
+            out.append(kept)
+        elif owner is None:
+            if len(line) < 2:
+                raise ValueError(f"guide {index} has {len(line)} point(s): it needs at least 2")
             raise ValueError(f"guide {index} has no length: its points are all in one place")
-        out.append(kept)
+    if owner is not None and len(out) < len(lines):
+        if not out:
+            raise ValueError(f"no guides: every curve of {owner!r} has under two distinct points")
+        print(f"agent.hair.guides: skipped {len(lines) - len(out)} of the {len(lines)} curves of {owner!r}: "
+              "under two distinct points")
     return out
 
 
@@ -182,11 +199,25 @@ def _resample(line: Array, count: int) -> Array:
     return np.stack([np.interp(targets, lengths, line[:, k]) for k in range(3)], axis=1)
 
 
+def _evaluated(obj: bpy.types.Object, what: str) -> bpy.types.Object:
+    """``obj`` as evaluated; outside the view layer it is not, and a printed note says so when it
+    has modifiers (they are left out then)."""
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    if not evaluated.is_evaluated and len(obj.modifiers):
+        print(f"agent.hair: {what} {obj.name!r} is not in the view layer, so it is read without its modifiers")
+    return evaluated
+
+
 class _Scalp:
     """The scalp's surface in world space: nearest points, their face and smooth normals."""
 
-    def __init__(self, obj: bpy.types.Object) -> None:
-        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    def __init__(self, obj: bpy.types.Object, what: str) -> None:
+        evaluated = _evaluated(obj, what)
+        m = np.array(evaluated.matrix_world, dtype=np.float64)
+        try:
+            inverse = np.linalg.inv(m[:3, :3])
+        except np.linalg.LinAlgError:
+            raise ValueError(f"{what} {obj.name!r} has a zero scale: it has no surface to measure from") from None
         mesh = evaluated.to_mesh()
         assert mesh is not None
         try:
@@ -200,49 +231,61 @@ class _Scalp:
         finally:
             evaluated.to_mesh_clear()
         if not len(tris):
-            raise ValueError(f"the scalp {obj.name!r} has no faces")
-        m = np.array(obj.matrix_world, dtype=np.float64)
+            raise ValueError(f"the {what} {obj.name!r} has no faces")
         self.co: Array = co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
-        smooth = normals.reshape(-1, 3) @ np.linalg.inv(m[:3, :3])  # by the inverse transpose
+        smooth = normals.reshape(-1, 3) @ inverse  # by the inverse transpose
         self.normals: Array = smooth / np.maximum(np.linalg.norm(smooth, axis=1), 1e-12)[:, None]
         tris = tris.reshape(-1, 3)
         # A mirroring matrix turns the faces inside out in world space: wind them back.
         self.tris: npt.NDArray[np.int32] = tris[:, ::-1].copy() if np.linalg.det(m[:3, :3]) < 0.0 else tris
         self.tree: BVHTree = BVHTree.FromPolygons(self.co.tolist(), self.tris.tolist(), all_triangles=True)
 
-    def nearest(self, point: Array) -> tuple[Array, Array, float]:
-        """The nearest surface point, its smooth normal there, and the signed distance to it
-        (negative inside, by the face normal)."""
-        location, face_normal, index, distance = self.tree.find_nearest(point.tolist())
-        assert location is not None and face_normal is not None and index is not None and distance is not None
-        q = np.array(location)
-        a, b, c = self.co[self.tris[index]]
-        weights = _barycentric(q, a, b, c)
-        normal = weights @ self.normals[self.tris[index]]
-        length = float(np.linalg.norm(normal))
-        normal = normal / length if length > 1e-12 else np.array(face_normal)
-        sign = 1.0 if float(np.dot(point - q, np.array(face_normal))) >= 0.0 else -1.0
-        return q, normal, sign * float(distance)
+    def _found(self, points: Array) -> tuple[Array, Array, npt.NDArray[np.int64], Array]:
+        """For each of ``points`` (N, 3): the nearest surface point, its face's normal and index,
+        and the distance to it. Only the tree's queries run in Python, one per point."""
+        find = self.tree.find_nearest
+        # The tree is not empty and no distance limit is set, so every query finds a face.
+        found = cast(list[tuple[Sequence[float], Sequence[float], int, float]], [find(p) for p in points.tolist()])
+        count = len(found)
+        return (np.fromiter(chain.from_iterable(f[0] for f in found), np.float64, 3 * count).reshape(-1, 3),
+                np.fromiter(chain.from_iterable(f[1] for f in found), np.float64, 3 * count).reshape(-1, 3),
+                np.fromiter((f[2] for f in found), np.int64, count),
+                np.fromiter((f[3] for f in found), np.float64, count))
 
-    def signed_distance(self, point: Array) -> float:
-        """Distance to the surface, negative inside (by the nearest face's normal)."""
-        location, face_normal, _index, distance = self.tree.find_nearest(point.tolist())
-        assert location is not None and face_normal is not None and distance is not None
-        inside = (point[0] - location[0]) * face_normal[0] + (point[1] - location[1]) * face_normal[1] \
-            + (point[2] - location[2]) * face_normal[2] < 0.0
-        return -float(distance) if inside else float(distance)
+    def nearest(self, points: Array) -> tuple[Array, Array, Array]:
+        """For each of ``points`` (N, 3): the nearest surface point, its smooth normal there, and
+        the signed distance to it (negative inside, by the face normal)."""
+        q, face_normal, index, distance = self._found(points)
+        corners = self.tris[index]
+        weights = _barycentric(q, self.co[corners[:, 0]], self.co[corners[:, 1]], self.co[corners[:, 2]])
+        normal = np.einsum("nk,nkc->nc", weights, self.normals[corners])
+        length = np.linalg.norm(normal, axis=1)
+        normal = np.where((length > 1e-12)[:, None], normal / np.maximum(length, 1e-12)[:, None], face_normal)
+        inside = np.einsum("nc,nc->n", points - q, face_normal) < 0.0
+        return q, normal, np.where(inside, -distance, distance)
+
+    def signed_distance(self, points: Array) -> Array:
+        """For each of ``points`` (N, 3): the distance to the surface, negative inside (by the
+        nearest face's normal)."""
+        q, face_normal, _index, distance = self._found(points)
+        inside = np.einsum("nc,nc->n", points - q, face_normal) < 0.0
+        return np.where(inside, -distance, distance)
 
 
 def _barycentric(p: Array, a: Array, b: Array, c: Array) -> Array:
+    """Each row of ``p``'s barycentric weights in the triangle of the same row of ``a``, ``b``,
+    ``c``, clipped to [0, 1]; (1, 0, 0) in a degenerate one."""
     v0, v1, v2 = b - a, c - a, p - a
-    d00, d01, d11 = float(v0 @ v0), float(v0 @ v1), float(v1 @ v1)
-    d20, d21 = float(v2 @ v0), float(v2 @ v1)
+    d00, d01, d11 = (v0 * v0).sum(axis=1), (v0 * v1).sum(axis=1), (v1 * v1).sum(axis=1)
+    d20, d21 = (v2 * v0).sum(axis=1), (v2 * v1).sum(axis=1)
     denom = d00 * d11 - d01 * d01
-    if abs(denom) < 1e-30:
-        return np.array([1.0, 0.0, 0.0])
+    flat = np.abs(denom) < 1e-30
+    denom = np.where(flat, 1.0, denom)
     v = (d11 * d20 - d01 * d21) / denom
     w = (d00 * d21 - d01 * d20) / denom
-    return np.clip(np.array([1.0 - v - w, v, w]), 0.0, 1.0)
+    weights = np.clip(np.stack((1.0 - v - w, v, w), axis=1), 0.0, 1.0)
+    weights[flat] = (1.0, 0.0, 0.0)
+    return weights
 
 
 def _tangents(samples: Array) -> Array:
@@ -286,17 +329,17 @@ def _lens(sides: int) -> tuple[Array, Array]:
 def _clear(surface: _Scalp, samples: Array, clearance: Array) -> None:
     """Put the root ``clearance`` out of the surface along its normal, and push every later sample
     nearer than its ``clearance`` (or inside) out to it, in place."""
-    for i in range(len(samples)):
-        q, normal, distance = surface.nearest(samples[i])
-        if i == 0 or distance < clearance[i]:
-            samples[i] = q + float(clearance[i]) * normal
+    q, normal, distance = surface.nearest(samples)
+    moved = distance < clearance
+    moved[0] = True
+    samples[moved] = q[moved] + clearance[moved, None] * normal[moved]
 
 
 def _oriented(surface: _Scalp, samples: Array, twist: float, t: Array) -> tuple[Array, Array, Array, Array]:
     """Tangents, face normals and width directions facing away from ``surface``, and its normal
     nearest each sample."""
     tangents = _tangents(samples)
-    outward = np.array([surface.nearest(p)[1] for p in samples])
+    outward = surface.nearest(samples)[1]
     normals, across = _frames(tangents, outward, twist, t)
     return tangents, normals, across, outward
 
@@ -412,10 +455,10 @@ def strands(
     clump's half thickness; nothing for a flat ribbon), and every later point nearer than that
     (or inside) is pushed out to it.
 
-    Attributes: ``hair_root_distance`` (point float: 0 at the root, 1 at the tip, by length),
-    ``hair_tangent`` (point vector: unit, root to tip), ``hair_strand`` (face int: the guide's
-    index). UVs (``UVMap``): v from 0 at the root to 1 at the tip, u from 0 to 1 across (around
-    a clump); with ``tiles=(columns, rows)`` each strand is put in one tile, picked by ``seed``
+    Attributes: ``hair_root_distance`` (point float: 0 at the root, 1 at the tip, by length along
+    the finished strand), ``hair_tangent`` (point vector: unit, root to tip), ``hair_strand`` (face
+    int: the guide's index). UVs (``UVMap``): v as ``hair_root_distance``, u from 0 to 1 across
+    (around a clump); with ``tiles=(columns, rows)`` each strand is put in one tile, picked by ``seed``
     (the same every run). For clean cel shading: ``normals.from_proxy(hair, "ELLIPSOID")``.
 
     :param guides: Guides as ``guides`` takes them (an object or point lists).
@@ -424,7 +467,8 @@ def strands(
         positive but the last, which may be 0.
     :param thickness: A clump's thickness through, as a share of its width.
     :param sides: A clump's corners around (3 or more).
-    :param segment_length: Longest segment, metres (default ``width``).
+    :param segment_length: Longest segment, metres (default ``width``); all the guides together
+        may be cut into at most 1,000,000 segments.
     :param twist: Degrees the strand turns about itself from root to tip.
     :param offset: How far out of the scalp the strands stay, metres.
     :param tiles: Tiles (columns, rows) of a hair texture to spread the strands over.
@@ -432,7 +476,8 @@ def strands(
     :return: The new mesh object.
     :raises TypeError: For guides ``guides`` refuses, a scalp that is not a mesh object, or a seed
         that is not an int.
-    :raises ValueError: For bad options (named) or guides; nothing is made then.
+    :raises ValueError: For bad options (named) or guides, or a scalp with no faces or a zero
+        scale; nothing is made then.
     """
     what = kind if isinstance(kind, str) else ""  # pyright: ignore[reportUnnecessaryIsInstance]
     if what not in KINDS:
@@ -460,12 +505,19 @@ def strands(
     if scalp is not None:
         _mesh_object(scalp, "scalp")
     lines = _read_guides(guides)
-    surface = _Scalp(scalp) if scalp is not None else None
+    lengths = [float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum()) for line in lines]
+    # Counted in floats first: a step small enough (or subnormal) makes the quotient overflow an int.
+    counts = [max(1.0, float(np.ceil(length / step - 1e-9))) for length in lengths]
+    if sum(counts) > _MOST_SEGMENTS:
+        given = "segment_length" if segment_length is not None else "segment_length (default: width)"
+        raise ValueError(f"{given} {step:g} m would cut {sum(lengths):g} m of guides into {sum(counts):.3g} segments, "
+                         f"over {_MOST_SEGMENTS:,}: is it in metres?")
+    surface = _Scalp(scalp, "scalp") if scalp is not None else None
     middle = np.concatenate(lines).mean(axis=0)
 
     build = _Builder()
-    for index, line in enumerate(lines):
-        segments = max(1, math.ceil(float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum()) / step - 1e-9))
+    for index, (line, count) in enumerate(zip(lines, counts, strict=True)):
+        segments = int(count)
         samples = _resample(_catmull_rom(line), segments)
         t = np.linspace(0.0, 1.0, segments + 1)
         widths = root_width * np.interp(t, np.linspace(0.0, 1.0, len(profile)), profile)
@@ -481,10 +533,14 @@ def strands(
             reach = np.maximum((-np.einsum("skc,sc->sk", corners, outward)).max(axis=1), 0.0)
             _clear(surface, samples, gap + reach)
             tangents, normals, across, _outward = _oriented(surface, samples, turn, t)
+        # Root distance (and v) by length along the finished strand: putting the root on the scalp
+        # may have made the first segment longer or shorter than the rest.
+        along = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(samples, axis=0), axis=1))))
+        share = along / along[-1] if along[-1] > 0.0 else t
         if what == "RIBBON":
-            _ribbon(build, index, samples, tangents, across, widths, t)
+            _ribbon(build, index, samples, tangents, across, widths, share)
         else:
-            _clump(build, index, samples, tangents, normals, across, widths, t, sides, depth)
+            _clump(build, index, samples, tangents, normals, across, widths, share, sides, depth)
 
     tile = np.random.default_rng(seed).integers(0, columns * rows, size=len(lines))
     strand = np.array(build.strand, dtype=np.int32)
@@ -531,7 +587,7 @@ def _mesh(name: str, build: _Builder, uv: Array) -> bpy.types.Object:
 def _evaluated_world(obj: bpy.types.Object) -> tuple[Array, npt.NDArray[np.int32] | None, npt.NDArray[np.int32]]:
     """The evaluated mesh's world-space vertices, each vertex's ``hair_strand`` (from its faces;
     None without the attribute), and its edges."""
-    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    evaluated = _evaluated(obj, "hair_obj")
     mesh = evaluated.to_mesh()
     assert mesh is not None
     try:
@@ -552,7 +608,7 @@ def _evaluated_world(obj: bpy.types.Object) -> tuple[Array, npt.NDArray[np.int32
             strand[corners] = np.repeat(values, sizes)
     finally:
         evaluated.to_mesh_clear()
-    return _world(co.reshape(-1, 3), obj), strand, edges.reshape(-1, 2)
+    return _world(co.reshape(-1, 3), evaluated), strand, edges.reshape(-1, 2)
 
 
 @returns("penetrating_vertices", "worst_depth", "strands_affected")
@@ -566,14 +622,14 @@ def check(hair_obj: bpy.types.Object, head_obj: bpy.types.Object, *, min_offset:
         the worst (0.0 when none), "strands_affected": strands (``hair_strand``, else connected
         pieces) with any}.
     :raises TypeError: For objects that are not meshes (named).
-    :raises ValueError: For a bad ``min_offset``, or a head with no faces.
+    :raises ValueError: For a bad ``min_offset``, or a head with no faces or a zero scale.
     """
     _mesh_object(hair_obj, "hair_obj")
     _mesh_object(head_obj, "head_obj")
     limit = _number("min_offset", min_offset)
-    head = _Scalp(head_obj)
+    head = _Scalp(head_obj, "head_obj")
     co, strand, edges = _evaluated_world(hair_obj)
-    depth = np.array([limit - head.signed_distance(p) for p in co]) if len(co) else np.zeros(0)
+    depth = limit - head.signed_distance(co)
     bad = depth > 0.0
     if strand is None:
         strand = _pieces(len(co), edges)

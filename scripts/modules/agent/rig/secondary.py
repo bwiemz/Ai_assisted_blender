@@ -166,13 +166,14 @@ def chains_from_strips(
     the middle of those holding the maximum. Island vertices are weighted to the chain alone,
     linearly between neighbouring bones' midpoints by their parameter.
 
-    :param root_hint: A world-space point near the roots; needed without ``root_attribute``.
+    :param root_hint: A world-space point near the roots; needed without ``root_attribute``, and
+        refused with it (the attribute places the roots).
     :param island_min_verts: Smaller islands are left alone.
     :param root_attribute: A point float attribute giving each vertex's place from root to tip.
     :return: The chains' bone names, root first, in island order.
     :raises TypeError: For a non-armature or non-mesh.
-    :raises ValueError: For neither ``root_hint`` nor ``root_attribute``, a ``root_attribute``
-        the mesh has no point float attribute of, an unknown parent, ``bones_per_chain`` < 1, no
+    :raises ValueError: For neither ``root_hint`` nor ``root_attribute`` or both, a
+        ``root_attribute`` the mesh has no point float attribute of, an unknown parent, ``bones_per_chain`` < 1, no
         island large enough, or names already in use. Nothing is added then.
     """
     data = _armature(armature_obj)
@@ -183,6 +184,9 @@ def chains_from_strips(
         raise ValueError(f"{armature_obj.name!r} has no bone {parent!r}")
     values: Array | None = None
     hint: Array | None = None
+    if root_attribute is not None and root_hint is not None:
+        raise ValueError("give root_hint or root_attribute, not both: root_attribute places the roots, so root_hint "
+                         "would be ignored")
     if root_attribute is not None:
         found = next((a for a in mesh.attributes if a.name == root_attribute), None)
         if not isinstance(found, bpy.types.FloatAttribute) or found.domain != 'POINT':
