@@ -194,7 +194,9 @@ modifiers and NLA. Only the `agent` helpers are custom.
 
 All nine gaps are built. They came from how this build is used on a game project: the notes of
 the agent working there, and the Blender scripts it had written by hand for what the toolkit
-lacked. The plan is [2026-12-03-gap-list-4-plan.md](2026-12-03-gap-list-4-plan.md).
+lacked. The plan is [2026-12-03-gap-list-4-plan.md](2026-12-03-gap-list-4-plan.md), and the
+decisions made while building it, with what each costs if wrong, are in
+[2026-12-03-gap-list-4-decisions.md](2026-12-03-gap-list-4-decisions.md).
 
 | Gap | Where |
 |---|---|
