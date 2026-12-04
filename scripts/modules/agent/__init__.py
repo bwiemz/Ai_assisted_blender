@@ -44,6 +44,8 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``shapes``      lofts, sweeps, lathes, tubes, arches, roofs, stairs and railings with clean quads and
                   UVs; rebuilt with new arguments
 - ``toon``        anime cel-shading look-dev: toon materials, inverted-hull outlines, one shared light
+- ``style``       style guides as data (palette, per-class budgets and proportions) and checks of assets
+                  against them
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -99,6 +101,7 @@ if TYPE_CHECKING:
     from . import sim as sim
     from . import skin as skin
     from . import snapshot as snapshot
+    from . import style as style
     from . import terrain as terrain
     from . import texgraph as texgraph
     from . import texture as texture
@@ -153,6 +156,7 @@ SUBMODULES: tuple[str, ...] = (
     "lipsync",
     "shapes",
     "toon",
+    "style",
 )
 
 

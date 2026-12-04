@@ -321,6 +321,22 @@ class ToonViewTest(unittest.TestCase):
         np.testing.assert_array_equal(px[border][:, :3], np.broadcast_to(srgb8(settings.outline_color),
                                                                           (int(border.sum()), 3)))
 
+    def test_shade_without_outlines(self) -> None:
+        # The surface alone: what the outlines cover is shaded, the rest is unchanged.
+        obj = sphere(32, 16)
+        bpy.ops.object.shade_smooth()
+        settings = agent.toon.setup(obj, shadow_softness=0.0)
+        buffer = agent.snapshot.gbuffer([obj], "front", size=128)
+        drawn = agent.toon.shade(buffer, light=(-1.0, 0.0, 0.0))
+        surface = agent.toon.shade(buffer, light=(-1.0, 0.0, 0.0), outlines=False)
+        covered = buffer.mask(0)
+        outline = np.all(drawn[..., :3] == srgb8(settings.outline_color), axis=2) & covered
+        self.assertGreater(int(outline.sum()), 100)
+        self.assertFalse(np.any(np.all(surface[covered][:, :3] == srgb8(settings.outline_color), axis=1)))
+        np.testing.assert_array_equal(surface[~outline], drawn[~outline])
+        with self.assertRaisesRegex(TypeError, "outlines"):
+            _ = agent.toon.shade(buffer, outlines=cast(Any, "no"))
+
     def test_toon_face_sdf(self) -> None:
         head = agent.retopo.anime_head(subdivisions=1)
         image = agent.face_sdf.bake(head, size=256, face_group="face")

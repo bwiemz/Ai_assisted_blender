@@ -1106,11 +1106,12 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
     return np.clip(shaded, 0.0, 1.0), normals
 
 
-def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None) -> npt.NDArray[np.uint8]:
+def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: bool = True) -> npt.NDArray[np.uint8]:
     """
     Shade a visibility buffer (``snapshot.gbuffer``) as the toon material does in EEVEE (the
     formulas in this module's docstring), each object from ``settings_of`` or, when it is not
-    set up, the defaults with its first material's base colour; then outline it.
+    set up, the defaults with its first material's base colour; then outline it, unless
+    ``outlines`` is False (the surface alone, as for measuring its colours).
 
     Outlines are drawn on the object's side of every pixel where the object, the depth (a jump
     of over 2 %) or the normal (over 60°) changes from a neighbour, ``outline_width`` wide (at
@@ -1121,6 +1122,8 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None) -> npt.NDAr
         follow (``light``), else ``(0.4, -0.6, 0.7)``.
     :return: (H, W, 4) 8-bit sRGB, rows bottom first, ``snapshot.BACKGROUND`` where nothing is drawn.
     """
+    if not isinstance(cast(object, outlines), bool):  # MCP callers send any JSON type
+        raise TypeError(f"outlines must be true or false, not {shown(outlines)}")
     light_dir = _unit(np.array(_vec3(_toon_light_direction() if light is None else light, "light"), dtype=np.float64))
     height, width = gbuffer.tri.shape
     # The camera's +Z, toward the viewer, in world space.
@@ -1151,7 +1154,7 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None) -> npt.NDAr
     edge &= covered
     pixel_size = 2.0 / (projection[0, 0] * width)
     for index, own in enumerate(settings):
-        if own.outline_width <= 0.0:
+        if not outlines or own.outline_width <= 0.0:
             continue
         mask = gbuffer.mask(index)
         lines = edge & mask
