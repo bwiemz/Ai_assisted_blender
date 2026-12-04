@@ -20,6 +20,7 @@ import bpy
 import ingest_fixtures as fx
 import numpy as np
 import numpy.typing as npt
+from agent.ingest import pipeline
 from mathutils import Matrix
 
 #: Bones of the UE5 mannequin every rig must have.
@@ -132,6 +133,29 @@ class IngestPipelineTest(unittest.TestCase):
         np.testing.assert_allclose(positions(b), positions(bpy.data.objects["A"]), atol=1e-6)
         np.testing.assert_array_equal(face_values(b, "segment"), face_values(bpy.data.objects["A"], "segment"))
         self.assertFalse(b.hide_get())
+
+    def test_failed_step_removes_the_files_it_wrote(self) -> None:
+        out = self.folder / "out"
+        out.mkdir()
+        _ = (out / "kept.png").write_bytes(b"before")
+
+        def failing(run: Any) -> Any:
+            _ = (run.out_dir / "made.png").write_bytes(b"x")
+            _ = (run.out_dir / "kept.png").write_bytes(b"rewritten")
+            raise RuntimeError("failed after writing")
+
+        with mock.patch.dict(pipeline._RUN, {"clean": failing}):  # pyright: ignore[reportPrivateUsage]
+            failed = agent.ingest.ingest(fx.humanoid(name="C"), out_dir=str(out), steps=("clean",))
+        self.assertEqual(failed["failed_step"], "clean")
+        self.assertEqual(sorted(path.name for path in out.iterdir()), ["kept.png"])
+        warning = next(w for w in failed["warnings"] if w.startswith("clean failed"))
+        self.assertIn("made.png", warning)
+        self.assertIn("kept.png", warning)
+
+    def test_check_without_objects_is_skipped(self) -> None:
+        run = pipeline._Run(out_dir=self.folder, kind="CHARACTER", height=None, target_faces=100,  # pyright: ignore[reportPrivateUsage]
+                            texture_size=64, symmetrize=False, separate=False, name="x", path=None)
+        self.assertEqual(pipeline._skipped("check", run, {"check"}), "no object to check")  # pyright: ignore[reportPrivateUsage]
 
     def test_steps_subset(self) -> None:
         obj = fx.humanoid()

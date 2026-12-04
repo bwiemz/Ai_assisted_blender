@@ -327,6 +327,30 @@ class UvSeamsTest(unittest.TestCase):
         self.assertLess(abs(mean - 512.0) / 512.0, 0.02)
         self.assertAlmostEqual(result["texel_density"], mean, delta=0.01 * mean)
 
+    def test_unwrap_puts_seams_and_uvs_back_when_it_fails(self) -> None:
+        _ = bpy.ops.mesh.primitive_cube_add()
+        obj = active()
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+
+        def uvs() -> np.ndarray:
+            out = np.zeros(len(mesh.loops) * 2)
+            mesh.uv_layers["UVMap"].uv.foreach_get("vector", out)
+            return out
+
+        seams, before = seam_flags(obj), uvs()
+        with mock.patch.object(agent.uv, "pack", side_effect=RuntimeError("pack failed")), \
+                self.assertRaisesRegex(RuntimeError, "pack failed"):
+            _ = agent.uv.unwrap(obj)
+        np.testing.assert_array_equal(seam_flags(obj), seams)
+        np.testing.assert_array_equal(uvs(), before)
+        # Without a UV map, none is left behind.
+        mesh.uv_layers.remove(mesh.uv_layers["UVMap"])
+        with mock.patch.object(agent.uv, "pack", side_effect=RuntimeError("pack failed")), \
+                self.assertRaises(RuntimeError):
+            _ = agent.uv.unwrap(obj, seams="KEEP")
+        self.assertEqual(len(mesh.uv_layers), 0)
+
     def test_visibility(self) -> None:
         # A cube's edges are all on the outside: each is seen from most directions; inside a box, none.
         _ = bpy.ops.mesh.primitive_cube_add()

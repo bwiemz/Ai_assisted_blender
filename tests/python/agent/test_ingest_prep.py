@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import override
+from unittest import mock
 
 import agent
 import bmesh
@@ -19,6 +20,7 @@ import bpy
 import ingest_fixtures as fx
 import numpy as np
 import numpy.typing as npt
+from agent.ingest import prep
 from mathutils import Matrix, Vector
 
 Points = npt.NDArray[np.float64]
@@ -214,6 +216,45 @@ class IngestPrepTest(unittest.TestCase):
         images[0].size.foreach_get(size)
         self.assertEqual(size.tolist(), [128, 128])
         self.assertTrue(images[0].packed_file is not None or Path(bpy.path.abspath(images[0].filepath)).is_file())
+
+    def test_import_leaves_no_data_behind(self) -> None:
+        _ = bpy.ops.mesh.primitive_cube_add(size=0.5)
+        cube = bpy.context.active_object
+        assert cube is not None
+        rig_data = bpy.data.armatures.new("Rig")
+        rig = bpy.data.objects.new("Rig", rig_data)
+        bpy.context.scene.collection.objects.link(rig)
+        bpy.context.view_layer.objects.active = rig
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        bone = rig_data.edit_bones.new("bone")
+        bone.tail = (0.0, 0.0, 1.0)
+        _ = bpy.ops.object.mode_set(mode='OBJECT')
+        pose = rig.pose
+        assert pose is not None
+        _ = pose.bones["bone"].keyframe_insert("location", frame=1)
+        pose.bones["bone"].location = (0.0, 0.0, 1.0)
+        _ = pose.bones["bone"].keyframe_insert("location", frame=10)
+        light = bpy.data.objects.new("Lamp", bpy.data.lights.new("Lamp", 'POINT'))
+        bpy.context.scene.collection.objects.link(light)
+        path = self.folder / "rigged.glb"
+        fx.export_glb([cube, rig, light], path)
+
+        def counts() -> dict[str, int]:
+            return {kind: len(getattr(bpy.data, kind)) for kind in
+                    ("actions", "armatures", "lights", "meshes", "materials", "images", "objects", "cameras")}
+
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        empty = counts()
+        with mock.patch.object(prep, "_gather", side_effect=RuntimeError("failed after importing")), \
+                self.assertRaises(RuntimeError):
+            _ = agent.ingest.import_mesh(path)
+        self.assertEqual(counts(), empty)
+        imported = agent.ingest.import_mesh(path, name="Prop")
+        self.assertEqual([obj.name for obj in bpy.data.objects], ["Prop"])
+        left = counts()
+        self.assertEqual((left["actions"], left["armatures"], left["lights"]), (0, 0, 0))
+        self.assertEqual(left["meshes"], 1)
+        self.assertIs(imported.data, bpy.data.meshes[0])
 
     def test_symmetrize_mirrors_kept_side(self) -> None:
         obj = fx.humanoid(texture=False)

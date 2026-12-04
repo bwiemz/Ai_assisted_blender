@@ -50,6 +50,8 @@ _CENTRED = 0.01
 #: With ``separate``, the fewest faces a part is remeshed to.
 _MIN_PART_FACES = 200
 _MAX_TEXTURE = 16384
+#: What the steps write into ``out_dir``: a failed step's new files of these kinds are deleted.
+_IMAGE_SUFFIXES = (".png", ".exr", ".jpg", ".jpeg", ".tga", ".tif", ".tiff")
 
 
 @dataclass
@@ -303,10 +305,52 @@ _RUN: dict[str, Callable[[_Run], Any]] = {
 }
 
 
+def _files(folder: Path) -> dict[str, tuple[int, int]]:
+    """The images directly in ``folder``, by name: (size, modification time in ns)."""
+    found: dict[str, tuple[int, int]] = {}
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        try:
+            if entry.suffix.lower() in _IMAGE_SUFFIXES and entry.is_file():
+                stat = entry.stat()
+                found[entry.name] = (stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            continue
+    return found
+
+
+def _undo_files(folder: Path, before: dict[str, tuple[int, int]]) -> str:
+    """Delete the images a failed step wrote into ``folder`` (those not in ``before``); what was
+    done, for its warning ('' for nothing)."""
+    after = _files(folder)
+    removed: list[str] = []
+    stuck: list[str] = []
+    for file in sorted(set(after) - set(before)):
+        try:
+            (folder / file).unlink()
+            removed.append(file)
+        except OSError:
+            stuck.append(file)
+    rewritten = sorted(file for file in set(after) & set(before) if after[file] != before[file])
+    notes: list[str] = []
+    if removed:
+        notes.append(f"removed the files it wrote ({', '.join(removed)})")
+    if stuck:
+        notes.append(f"could not remove {', '.join(stuck)}")
+    if rewritten:
+        notes.append(f"the files it rewrote stay rewritten ({', '.join(rewritten)})")
+    return "; ".join(notes)
+
+
 def _skipped(step: str, run: _Run, wanted: set[str]) -> str | None:
     """Why ``step`` does not run, or None."""
     if step not in wanted:
         return "not in steps"
+    if step == "check" and not run.finals:
+        return "no object to check"
     if step == "import" and run.path is None:
         return "the source is an object"
     if step == "transfer" and run.finals == [run.high]:
@@ -388,8 +432,9 @@ def ingest(
       ``skin.check_weights`` and ``skin.check_deformation``.
     - ``check``: ``health.report`` and a ``snapshot.multiview`` sheet (clay and UV checker).
 
-    A step that fails is undone (the file is as it was before that step), recorded with its
-    error, and the steps after it are skipped, except ``check``: it still reports on what was
+    A step that fails is undone (the file is as it was before that step; the images it wrote
+    into ``out_dir`` are deleted, and one it wrote over stays so, as its warning says), recorded
+    with its error, and the steps after it are skipped, except ``check``: it still reports on what was
     made before the failure (a refused rig still returns the health and sheet of its mesh).
     Objects and images keep their names: a failed step's references are looked up again by name.
 
@@ -455,6 +500,7 @@ def ingest(
             report[step] = {"skipped": reason}
             continue
         saved = copy.deepcopy(run)
+        files = _files(run.out_dir)
         start = time.perf_counter()
         try:
             with transaction():
@@ -465,7 +511,8 @@ def ingest(
             failed = failed or step  # the first failure is the one that stopped the pipeline
             error = f"{type(cause).__name__}: {cause}"
             report[step] = {"seconds": round(time.perf_counter() - start, 3), "error": error}
-            run.warnings.append(f"{step} failed and was undone: {error}")
+            undone = _undo_files(run.out_dir, files)
+            run.warnings.append(f"{step} failed and was undone: {error}" + (f"; {undone}" if undone else ""))
             continue
         seconds = time.perf_counter() - start
         report[step] = {"seconds": round(seconds, 3), "result": _plain(result)}

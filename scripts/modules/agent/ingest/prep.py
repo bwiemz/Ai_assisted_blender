@@ -116,13 +116,35 @@ def _world_scale(obj: bpy.types.Object) -> float:
 # Import
 
 
+#: The data-block kinds an import can add: a failed import removes what it added of them, and a
+#: finished one what it added that nothing uses (the dropped armatures' actions, say).
+_IMPORTED = ("actions", "armatures", "cameras", "collections", "curves", "images", "lights", "materials", "meshes",
+             "node_groups", "objects", "textures", "worlds")
+
+
+def _added(before: dict[str, set[bpy.types.ID]]) -> list[bpy.types.ID]:
+    """The data-blocks of ``_IMPORTED`` kinds not in ``before``."""
+    return [block for kind in _IMPORTED for block in getattr(bpy.data, kind) if block not in before[kind]]
+
+
+def _drop_unused(before: dict[str, set[bpy.types.ID]]) -> None:
+    """Remove the added data-blocks nothing uses (a fake user aside), until none is left: removing
+    a material can leave its images unused."""
+    for _ in range(len(_IMPORTED)):
+        unused = [block for block in _added(before) if block.users - int(block.use_fake_user) <= 0]
+        if not unused:
+            return
+        bpy.data.batch_remove(unused)
+
+
 def import_mesh(filepath: str | Path, *, name: str | None = None) -> bpy.types.Object:
     """
     Import a glTF/GLB, FBX or OBJ file as one mesh object: its mesh objects joined, their
     transforms (parents' too) applied to the mesh, so the object sits at the origin unrotated and
     unscaled. Materials and images (packed ones too) are kept; everything that is not a mesh
-    (empties, armatures, cameras, lights) is deleted, and a printed note lists it. The scene's
-    selection and active object are left as they were.
+    (empties, armatures, cameras, lights) is deleted, and a printed note lists it, as is the data
+    the import added that nothing uses then (their actions, say). The scene's selection and
+    active object are left as they were; a failed import leaves nothing it added.
 
     :param name: The object's and mesh's name (default: the file's name without its suffix).
     :return: The object.
@@ -144,7 +166,7 @@ def import_mesh(filepath: str | Path, *, name: str | None = None) -> bpy.types.O
     layer = bpy.context.view_layer
     selected = [obj for obj in layer.objects if obj.select_get()]
     active = layer.objects.active
-    before = set(bpy.data.objects)
+    before = {kind: set(getattr(bpy.data, kind)) for kind in _IMPORTED}
     try:
         if suffix in (".glb", ".gltf"):
             done = bpy.ops.import_scene.gltf(filepath=str(path))
@@ -154,13 +176,15 @@ def import_mesh(filepath: str | Path, *, name: str | None = None) -> bpy.types.O
             done = bpy.ops.wm.obj_import(filepath=str(path))
         if 'FINISHED' not in done:
             raise ValueError(f"could not import {str(path)!r}")
-        return _gather([obj for obj in bpy.data.objects if obj not in before], name or path.stem, path)
+        gathered = _gather([obj for obj in bpy.data.objects if obj not in before["objects"]], name or path.stem, path)
+        _drop_unused(before)
+        return gathered
     except BaseException:
-        for obj in [obj for obj in bpy.data.objects if obj not in before]:
-            bpy.data.objects.remove(obj)
+        bpy.data.batch_remove(_added(before))
         raise
     finally:
-        for obj in layer.objects:
+        # Objects just removed can leave empty bases in the view layer until it syncs: skip them.
+        for obj in [obj for obj in layer.objects if obj is not None]:
             obj.select_set(obj in selected)
         if active is None or active.name in layer.objects:
             layer.objects.active = active

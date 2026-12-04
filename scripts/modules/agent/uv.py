@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -1210,6 +1210,8 @@ def unwrap(obj: bpy.types.Object, *, seams: str = "AUTO", texture_size: int = 20
     :return: {"islands", "utilization", "texel_density": mean px per metre, "seams": the
         ``auto_seams`` report (None with "KEEP")}, and "warning" when the seams missed their
         target or the density does not fit in the 0..1 square.
+    A call that raises leaves the seams and the UV maps as they were.
+
     :raises TypeError: For a non-mesh object, or ``seam_options`` with ``"KEEP"``.
     :raises ValueError: For bad options, a mesh without faces, or outside Object Mode.
     """
@@ -1221,6 +1223,46 @@ def unwrap(obj: bpy.types.Object, *, seams: str = "AUTO", texture_size: int = 20
         raise ValueError(f"px_per_m must be above 0, not {px_per_m!r}")
     if isinstance(margin_px, bool) or not isinstance(margin_px, int) or margin_px < 0:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise ValueError(f"margin_px must be a whole number of pixels, not {margin_px!r}")
+    if mode == "KEEP" and seam_options:
+        raise TypeError(f"{', '.join(sorted(seam_options))} apply to seams='AUTO', not 'KEEP'")
+    target = _seam_uv_map(mesh, uv_map)
+    restore = _uv_state(mesh, target)
+    try:
+        return _unwrap(obj, mesh, mode, size, px_per_m, margin_px, uv_map, seam_options)
+    except BaseException:
+        restore()
+        raise
+
+
+def _uv_state(mesh: bpy.types.Mesh, name: str) -> Callable[[], None]:
+    """What puts ``mesh``'s seams, its UV map ``name`` (or its absence) and the active UV map
+    back as they are now."""
+    seams = np.zeros(len(mesh.edges), dtype=np.bool_)
+    mesh.edges.foreach_get("use_seam", seams)
+    layer = mesh.uv_layers.get(name)
+    uvs: npt.NDArray[np.float32] | None = None
+    if layer is not None:
+        uvs = np.zeros(len(mesh.loops) * 2, dtype=np.float32)
+        layer.uv.foreach_get("vector", uvs)
+    active = mesh.uv_layers.active_index or 0
+
+    def restore() -> None:
+        mesh.edges.foreach_set("use_seam", seams)
+        now = mesh.uv_layers.get(name)
+        if uvs is None:
+            if now is not None:
+                mesh.uv_layers.remove(now)
+        elif now is not None:
+            now.uv.foreach_set("vector", uvs)
+        if 0 <= active < len(mesh.uv_layers):
+            mesh.uv_layers.active_index = active
+
+    return restore
+
+
+def _unwrap(obj: bpy.types.Object, mesh: bpy.types.Mesh, mode: str, size: int, px_per_m: float | None,
+            margin_px: int, uv_map: str | None, seam_options: dict[str, Any]) -> dict[str, Any]:
+    """``unwrap`` after its arguments are checked."""
     warnings: list[str] = []
     report: dict[str, Any] | None = None
     if mode == "AUTO":
@@ -1229,8 +1271,6 @@ def unwrap(obj: bpy.types.Object, *, seams: str = "AUTO", texture_size: int = 20
         if "warning" in report:
             warnings.append(f"seams: {report['warning']}")
     else:
-        if seam_options:
-            raise TypeError(f"{', '.join(sorted(seam_options))} apply to seams='AUTO', not 'KEEP'")
         _object_mode(obj)
         name = _seam_uv_map(mesh, uv_map)
         kept = np.zeros(len(mesh.edges), dtype=np.bool_)
