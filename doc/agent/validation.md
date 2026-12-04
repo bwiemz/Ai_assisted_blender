@@ -1137,8 +1137,9 @@ rest of gap 4's tools to the script, and a driver that runs the characters as MC
 The script follows `validate_gap3.py`'s rules: each asset is one step, recorded in
 `out_dir/results.json` with its status, seconds and numbers (or its error), and the exit code is
 0 when no step failed. Each asset starts from an empty file. When a pipeline step fails, the
-pipeline rolls it back and skips the rest; the script then runs the pipeline's `check` step alone
-on what was made before, so the asset's health is still recorded.
+pipeline rolls it back and skips the rest but its `check`, which still records the health of what
+was made before. (Until the final review the pipeline skipped its check too, and the script ran it
+alone; it still does for a pipeline that skipped it.)
 
 Per asset it records:
 

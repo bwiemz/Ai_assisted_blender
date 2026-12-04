@@ -115,9 +115,15 @@ class IngestPipelineTest(unittest.TestCase):
         failed = agent.ingest.ingest(fx.humanoid(name="B"), out_dir=out, target_faces=1)
         self.assertEqual(failed["failed_step"], "retopo")
         self.assertRegex(failed["steps"]["retopo"]["error"], "QuadriFlow")
-        for step in agent.ingest.STEPS[agent.ingest.STEPS.index("retopo") + 1:]:
+        for step in agent.ingest.STEPS[agent.ingest.STEPS.index("retopo") + 1:-1]:
             self.assertIn("skipped", failed["steps"][step], step)
         self.assertTrue(any("retopo" in warning for warning in failed["warnings"]))
+        # The check still reports on what was made before the failure: a refused rig, say, after
+        # minutes of seams, comes back with its health and sheet.
+        self.assertEqual(agent.ingest.STEPS[-1], "check")
+        self.assertIn("result", failed["steps"]["check"])
+        self.assertIsNotNone(failed["health"])
+        self.assertTrue(Path(failed["snapshot"]["filepath"]).is_file())
 
         b = failed["object"]
         self.assertEqual(b.name, "B")
@@ -169,6 +175,28 @@ class IngestPipelineTest(unittest.TestCase):
         np.testing.assert_array_equal(positions(lopsided), before)
         # A symmetric body at x = 0 is.
         self.assertIn("symmetrize", symmetry_step(fx.humanoid(name="Centred")))
+
+    def test_one_sided_accessory_survives_retopo(self) -> None:
+        # A pouch on one thigh barely moves the symmetry score (still over 0.9). Without
+        # symmetrize the mesh is not mirrored, so neither is its retopology: the pouch is neither
+        # cut away (on -X) nor doubled (on +X).
+        body = fx.humanoid(name="Pouch")
+        _ = bpy.ops.mesh.primitive_cube_add(size=0.08, location=(-0.2, 0.0, 0.55))
+        pouch = bpy.context.active_object
+        assert pouch is not None
+        with bpy.context.temp_override(active_object=body, selected_editable_objects=[body, pouch]):
+            _ = bpy.ops.object.join()
+        result = agent.ingest.ingest(body, out_dir=str(self.folder), target_faces=3000,
+                                     steps=("clean", "normalize", "symmetry", "retopo"))
+        self.assertIsNone(result["failed_step"])
+        self.assertGreaterEqual(result["steps"]["symmetry"]["result"]["score"], 0.9)
+        low = result["object"]
+        self.assertFalse(result["steps"]["retopo"]["result"][low.name]["symmetry_x"])
+        points = positions(low)
+        scale = low.dimensions.z / 1.63
+        band = points[(points[:, 2] > 0.47 * scale) & (points[:, 2] < 0.63 * scale)]
+        reach_left, reach_right = -float(band[:, 0].min()), float(band[:, 0].max())
+        self.assertGreater(abs(reach_left - reach_right), 0.03 * scale, f"{reach_left:.3f} vs {reach_right:.3f}")
 
     def test_separate_remeshes_each_part(self) -> None:
         obj = fx.humanoid(name="Split")

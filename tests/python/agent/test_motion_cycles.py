@@ -15,6 +15,7 @@ from unittest import mock
 import bpy
 from agent import motion
 from agent.mocap import cleanup, physics
+from agent.motion._body import Rig
 from agent.rig import SpringSettings, set_spring
 from mathutils import Vector
 from mocap_rigs import (
@@ -138,6 +139,29 @@ class CycleTest(unittest.TestCase):
                     tips = [world(obj, body.slots[f"toe_{side}"][0], f, tail=True).z
                             for f in range(first, last + 1) for side in ("l", "r")]
                     self.assertGreater(min(tips), -0.002, "a toe goes through the floor")
+
+    def test_toe_floor_bounds_only_a_toe_that_can_reach_the_floor(self) -> None:
+        # A toe bone whose tail points back and down (an FBX read without automatic bone
+        # orientation) says nothing about where the toes are, and a toe lifted higher than its
+        # length cannot reach the floor: neither gets a bound, the schedule alone bends them.
+        body = Body(arm_angle=45.0, ball=0.02)
+        obj = build("Rig", ue, body)
+        self.assertEqual(Rig(obj).toe_floor("l", -15.0, 1.0), -math.inf, "lifted a metre")
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.mode_set(mode='EDIT')
+        for side in ("l", "r"):
+            toe = obj.data.edit_bones[body.slots[f"toe_{side}"][0]]  # pyright: ignore[reportOptionalMemberAccess, reportAttributeAccessIssue]
+            toe.tail = toe.head + Vector((0.0, 0.05, -0.02))  # behind the ball (it faces -Y) and below it
+        bpy.ops.object.mode_set(mode='OBJECT')
+        self.assertEqual(Rig(obj).toe_floor("l", 0.0, 0.0), -math.inf, "a toe pointing back")
+        action = motion.locomotion(obj, in_place=False)
+        first, last = frame_range(action)
+        bends = []
+        for f in range(first, last + 1):
+            bpy.context.scene.frame_set(f)
+            for side in ("l", "r"):
+                bends.append(math.degrees(pose_bone(obj, body.slots[f"toe_{side}"][0]).matrix_basis.to_quaternion().angle))
+        self.assertLess(max(bends), 50.0, "the toe bends no further than the schedule's 45 degrees")
 
     def test_in_place_stays_put(self) -> None:
         body = Body(arm_angle=0.0)

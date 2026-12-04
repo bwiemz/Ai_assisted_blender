@@ -185,7 +185,9 @@ def _symmetry(run: _Run) -> Any:
     high = _high(run)
     report = dict(symmetry(high))
     why = _not_mirrored(report, high)
-    run.symmetric_x = why is None
+    # The retopology is mirrored only onto a mesh made exactly symmetric: on one that merely scores
+    # high, mirroring would cut away a one-sided accessory on -X, or double one on +X.
+    run.symmetric_x = why is None and run.symmetrize
     if run.symmetrize:
         if why is None:
             report["symmetrize"] = symmetrize(high)
@@ -372,8 +374,9 @@ def ingest(
     - ``clean``, ``normalize`` (``kind``, ``height``), ``symmetry`` (with ``symmetrize``, the
       side with more vertices is mirrored onto the other when the plane is X, scores 0.9 or more
       and passes through x = 0; otherwise a warning says why not), ``segment``.
-    - ``retopo``: ``retopo.quad_remesh`` to ``target_faces``, mirrored when the symmetry plane is
-      X with a score of 0.9 or more; the generated mesh is then hidden (kept: the later steps
+    - ``retopo``: ``retopo.quad_remesh`` to ``target_faces``, mirrored when ``symmetrize``
+      mirrored the mesh (otherwise both sides are remeshed, so one-sided parts keep their side);
+      the generated mesh is then hidden (kept: the later steps
       read it) and its segments are carried to the new faces (nearest face). With ``separate``,
       the mesh is split by segment (``separate``) and each part remeshed on its own, the faces
       shared out by area (200 at least each).
@@ -386,8 +389,9 @@ def ingest(
     - ``check``: ``health.report`` and a ``snapshot.multiview`` sheet (clay and UV checker).
 
     A step that fails is undone (the file is as it was before that step), recorded with its
-    error, and the steps after it are skipped. Objects and images keep their names: a failed
-    step's references are looked up again by name.
+    error, and the steps after it are skipped, except ``check``: it still reports on what was
+    made before the failure (a refused rig still returns the health and sheet of its mesh).
+    Objects and images keep their names: a failed step's references are looked up again by name.
 
     A 300k-triangle source takes minutes (the UV seams most of them): run it as a job
     (``agent_job_start`` over MCP) rather than in one call that must return quickly.
@@ -442,7 +446,8 @@ def ingest(
     report: dict[str, Any] = {}
     failed: str | None = None
     for step in STEPS:
-        if failed is not None:
+        # After a failure only the check runs on: it changes nothing, and reports on what was made.
+        if failed is not None and step != "check":
             report[step] = {"skipped": f"{failed!r} failed"}
             continue
         reason = _skipped(step, run, wanted)
@@ -457,7 +462,7 @@ def ingest(
         except RolledBack as rolled:
             cause = rolled.__cause__ if rolled.__cause__ is not None else rolled
             run = saved
-            failed = step
+            failed = failed or step  # the first failure is the one that stopped the pipeline
             error = f"{type(cause).__name__}: {cause}"
             report[step] = {"seconds": round(time.perf_counter() - start, 3), "error": error}
             run.warnings.append(f"{step} failed and was undone: {error}")

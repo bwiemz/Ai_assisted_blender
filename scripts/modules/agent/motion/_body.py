@@ -166,7 +166,9 @@ class Rig:
     def toe_floor(self, side: str, pitch: float, lift: float) -> float:
         """The least ``side``'s toe may point up, degrees from its rest (``foot``'s ``pitch + toe_bend``),
         for its tip to stay on or above the floor while the foot is pitched ``pitch`` about ``pivot``'s
-        centre and lifted ``lift`` metres; minus infinity without a toe bone."""
+        centre and lifted ``lift`` metres. Minus infinity (no bound) without a toe bone, for a toe
+        bone that does not point forward (its tail then says nothing about where the toes reach), and
+        while the tip cannot reach the floor."""
         leg = self.legs[side]
         if leg.tip is None:
             return -math.inf
@@ -176,10 +178,11 @@ class Rig:
         toe = leg.tip - leg.ball
         rise, ahead = toe.dot(self.up), toe.dot(self.forward)
         length = math.hypot(rise, ahead)
-        if length < 1e-9:
+        if ahead <= 1e-3 * leg.length or height >= length:
             return -math.inf
-        # Pointed up by an angle a, the tip rises length * sin(a + atan2(rise, ahead)) over the ball.
-        return math.degrees(math.asin(max(-1.0, min(1.0, -height / length))) - math.atan2(rise, ahead))
+        # Pointed up by an angle a, the tip rises length * sin(a + atan2(rise, ahead)) over the ball; with
+        # the toe pointing forward, atan2 is within 90 degrees of level, the branch the rest pose is on.
+        return math.degrees(math.asin(min(1.0, -height / length)) - math.atan2(rise, ahead))
 
     def solve(self, bases: Mapping[str, Matrix], rotations: Mapping[str, Quaternion],
               heads: Mapping[str, Vector] | None = None) -> tuple[dict[str, Matrix], dict[str, Matrix]]:
