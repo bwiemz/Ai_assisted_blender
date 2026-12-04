@@ -243,6 +243,20 @@ class ToonExportTest(unittest.TestCase):
         report = export.verify(manifest["manifest_path"])
         self.assertTrue(report["ok"], report["failed"])
 
+    def test_view_correctives_in_the_export(self) -> None:
+        # The head's view correctives reach toon.json, at the top and in its material's entry.
+        head, maps = self.head()
+        _ = agent.rig.add_view_correctives(head)
+        table = agent.rig.view_corrective_table(head)
+        out = self.folder / "views"
+        manifest = export.export_asset(head, target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                       toon=True, lods=False)
+        data = json.loads((out / "Head.toon.json").read_text())
+        self.assertEqual(data["view_correctives"], table)
+        self.assertEqual(data["materials"][f"AgentToon_{head.name}"]["view_correctives"], table)
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+
     def test_own_base_colour_kept(self) -> None:
         # A mesh whose base colour is an image of its own (an eye) keeps it in Unreal; one sharing
         # the primary's image shades with the texture set's base colour.

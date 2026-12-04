@@ -16,7 +16,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from bpy_extras import anim_utils
-from mathutils import Matrix, kdtree
+from mathutils import Matrix, Vector, kdtree
 from test_rbf import ELBOW_POSES
 from test_skin import TWO_BONES, armature
 
@@ -557,6 +557,146 @@ class AnimeShapesOptionsTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             _ = agent.lipsync.key(head, track, shapes=1)  # pyright: ignore[reportArgumentType]
         self.assertIsNone(mesh_of(head).shape_keys.animation_data)  # pyright: ignore[reportOptionalMemberAccess]
+
+
+VIEW_5 = ("viewNose3QL", "viewNose3QR", "viewJaw3QL", "viewJaw3QR", "viewNoseProfile")
+
+
+def trapezoid(yaw: float, ramp: list[float]) -> float:
+    a0, a1, a2, a3 = ramp
+    return max(0.0, min(1.0, (yaw - a0) / (a1 - a0), (a3 - yaw) / (a3 - a2)))
+
+
+def look_from(camera: bpy.types.Object, head: bpy.types.Object, yaw: float, *, pitch: float = 10.0) -> None:
+    """Put ``camera`` 1.5 m from the head at ``yaw`` degrees (positive: the head's left, +X when
+    it is not turned) round from its front, ``pitch`` degrees above, looking at it."""
+    centre = head.matrix_world.translation + Vector((0.0, 0.0, 0.1))
+    turn = math.radians(yaw) + head.matrix_world.to_euler().z
+    p = math.radians(pitch)
+    camera.location = centre + 1.5 * Vector((math.sin(turn) * math.cos(p), -math.cos(turn) * math.cos(p), math.sin(p)))
+    camera.rotation_euler = (centre - camera.location).to_track_quat('-Z', 'Y').to_euler()
+
+
+def driven(head: bpy.types.Object, name: str) -> float:
+    bpy.context.view_layer.update()
+    evaluated = head.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    assert isinstance(evaluated.data, bpy.types.Mesh) and evaluated.data.shape_keys is not None
+    return float(evaluated.data.shape_keys.key_blocks[name].value)
+
+
+class ViewCorrectivesTest(unittest.TestCase):
+    @staticmethod
+    def head_and_camera() -> tuple[bpy.types.Object, bpy.types.Object]:
+        """A template head, and a camera that is the scene's."""
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        head = agent.retopo.anime_head(name="Head", subdivisions=1)
+        camera = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.collection.objects.link(camera)
+        scene.camera = camera
+        return head, camera
+
+    def test_view_drivers(self) -> None:
+        head, camera = self.head_and_camera()
+        self.assertEqual(agent.rig.add_view_correctives(head), list(VIEW_5))
+        self.assertIsNone(agent.rig.drive_view_correctives(head))
+        look_from(camera, head, 45.0)
+        self.assertAlmostEqual(driven(head, "viewNose3QL"), 1.0, delta=0.01)
+        self.assertEqual(driven(head, "viewNose3QR"), 0.0)
+        look_from(camera, head, 0.0)
+        for name in VIEW_5:
+            self.assertEqual(driven(head, name), 0.0, name)
+        look_from(camera, head, 90.0)
+        self.assertAlmostEqual(driven(head, "viewNoseProfile"), 1.0, delta=0.01)
+        # The head turned 30 degrees: the yaw is the head's own.
+        head.rotation_euler = (0.0, 0.0, math.radians(30.0))
+        bpy.context.view_layer.update()
+        look_from(camera, head, -45.0)
+        self.assertAlmostEqual(driven(head, "viewJaw3QR"), 1.0, delta=0.01)
+        self.assertEqual(driven(head, "viewJaw3QL"), 0.0)
+        # The drivers are simple expressions (no Python, no Auto Run needed), and a second
+        # call replaces them.
+        agent.rig.drive_view_correctives(head, camera=camera)
+        keys = mesh_of(head).shape_keys
+        assert keys is not None and keys.animation_data is not None
+        paths = [c.data_path for c in keys.animation_data.drivers]
+        self.assertEqual(sorted(paths), sorted(f'key_blocks["{name}"].value' for name in VIEW_5))
+        for curve in keys.animation_data.drivers:
+            assert curve.driver is not None
+            self.assertTrue(curve.driver.is_simple_expression, curve.data_path)
+
+    def test_view_table_round_trip(self) -> None:
+        head, camera = self.head_and_camera()
+        _ = agent.rig.add_view_correctives(head)
+        agent.rig.drive_view_correctives(head)
+        table = agent.rig.view_corrective_table(head)
+        self.assertEqual(list(table), list(VIEW_5))
+        self.assertEqual(table["viewNose3QL"], {"yaw": [15.0, 35.0, 55.0, 75.0], "side": "L"})
+        self.assertEqual(table["viewJaw3QR"]["side"], "R")
+        self.assertEqual(table["viewNoseProfile"]["side"], "BOTH")
+        for yaw in range(-120, 125, 5):
+            look_from(camera, head, float(yaw))
+            for name, entry in table.items():
+                side = {"L": yaw, "R": -yaw, "BOTH": abs(yaw)}[entry["side"]]
+                self.assertAlmostEqual(driven(head, name), trapezoid(float(side), entry["yaw"]), delta=1e-3,
+                                       msg=f"{name} at {yaw}")
+        # The toon contract carries it for an engine to drive from the camera's yaw.
+        _ = agent.toon.setup(head)
+        self.assertEqual(agent.toon.contract(head)["view_correctives"], table)
+        plain = agent.retopo.anime_head(name="Plain", subdivisions=0)
+        _ = agent.toon.setup(plain)
+        self.assertNotIn("view_correctives", agent.toon.contract(plain))
+        self.assertEqual(agent.rig.view_corrective_table(plain), {})
+
+    def test_view_deltas_local(self) -> None:
+        head, _camera = self.head_and_camera()
+        _ = agent.rig.add_view_correctives(head)
+        mesh = mesh_of(head)
+        allowed = np.zeros(len(mesh.vertices), dtype=bool)
+        groups = {head.vertex_groups[name].index for name in ("nose", "cheek_L", "cheek_R", "jaw")}
+        for v in mesh.vertices:
+            allowed[v.index] = any(g.group in groups and g.weight > 0.0 for g in v.groups)
+        for name in VIEW_5:
+            moved = np.linalg.norm(delta(head, name), axis=1) > 1e-9
+            self.assertTrue(moved.any(), name)
+            self.assertFalse((moved & ~allowed).any(), f"{name} moves {int((moved & ~allowed).sum())} vertices outside")
+        lm = {name: int(i) for name, i in head["agent_landmarks"].items()}
+        # Seen from the left the tip slides right (toward the far cheek), and the far (right) jaw
+        # angle comes in 4 mm; in profile the tip lifts 2 mm.
+        self.assertLess(float(delta(head, "viewNose3QL")[lm["nose_tip"], 0]), -0.002)
+        np.testing.assert_allclose(delta(head, "viewJaw3QL")[lm["jaw_angle_R"]], [0.004, 0.0, 0.0], atol=2e-4)
+        self.assertLess(float(np.linalg.norm(delta(head, "viewJaw3QL")[lm["jaw_angle_L"]])), 1e-9)
+        rest = key_positions(head, "Basis")
+        lift = float(delta(head, "viewNoseProfile")[lm["nose_tip"]] @ head_up(head, rest))
+        self.assertAlmostEqual(lift, 0.002, delta=2e-4)
+        self.assertLessEqual(intersections(head, rest + delta(head, "viewNose3QL")), intersections(head, rest))
+
+    def test_view_correctives_errors(self) -> None:
+        head, _camera = self.head_and_camera()
+        with self.assertRaisesRegex(ValueError, "add_view_correctives"):
+            agent.rig.drive_view_correctives(head)
+        _ = agent.rig.add_view_correctives(head, strength=0.5)
+        with self.assertRaisesRegex(ValueError, "forward"):
+            agent.rig.drive_view_correctives(head, forward=(0.0, 0.0, 1.0))
+        with self.assertRaises(TypeError):
+            agent.rig.drive_view_correctives(head, camera="Cam")  # pyright: ignore[reportArgumentType]
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.camera = None
+        with self.assertRaisesRegex(ValueError, "camera"):
+            agent.rig.drive_view_correctives(head)
+        keys = mesh_of(head).shape_keys
+        assert keys is not None
+        self.assertIsNone(keys.animation_data)
+        with self.assertRaisesRegex(ValueError, "strength"):
+            _ = agent.rig.add_view_correctives(head, strength=0.0)
+        bpy.ops.mesh.primitive_uv_sphere_add()
+        sculpt = bpy.context.active_object
+        assert sculpt is not None
+        with self.assertRaisesRegex(ValueError, "agent_landmarks"):
+            _ = agent.rig.add_view_correctives(sculpt)
+        self.assertIsNone(mesh_of(sculpt).shape_keys)
 
 
 if __name__ == "__main__":

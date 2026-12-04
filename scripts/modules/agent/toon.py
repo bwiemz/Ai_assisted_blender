@@ -40,6 +40,8 @@ Records other modules leave for the toon look to honour:
 - ``DRAW_OVER_KEY`` on a material, or ``draw_over`` in the settings: ``shade`` draws the slot (the
   object) at 50 % over hair, any object with the ``HAIR_ATTRIBUTE`` face attribute, where the
   hair hides it.
+- ``VIEW_CORRECTIVES_KEY`` on an object (``agent.rig.add_view_correctives``): shape keys an
+  engine drives from its camera's yaw, which ``contract`` passes on.
 """
 
 from __future__ import annotations
@@ -82,6 +84,7 @@ __all__ = (
     "MAPPING_NODE",
     "MOST_RAMP_TINTS",
     "OVERLAY_KEY",
+    "VIEW_CORRECTIVES_KEY",
     "ToonSettings",
     "contract",
     "light",
@@ -125,6 +128,9 @@ OVERLAY_KEY = "agent_overlay"
 EXPRESSIONS_KEY = "agent_expressions"
 #: The Mapping node a material samples an expression atlas through.
 MAPPING_NODE = "AgentExpression"
+#: Object custom property (JSON ``{shape: {"yaw", "side"}}``): the head's view correctives and
+#: their yaw ramps (``agent.rig.add_view_correctives``; ``agent.rig.face_shapes.VIEW_RECORD``).
+VIEW_CORRECTIVES_KEY = "agent_view_correctives"
 
 
 def _rgba(value: object, field: str) -> RGBA:
@@ -1020,9 +1026,10 @@ def _engine_direction(obj: bpy.types.Object, direction: Vec3, target: str) -> li
     return [float(unit[0]), float(unit[1]), float(unit[2]), 0.0]
 
 
-@returns("schema", "textures", "scalars", "vectors", "flags", "expressions?",
+@returns("schema", "textures", "scalars", "vectors", "flags", "expressions?", "view_correctives?",
          nested={"textures": ("*",), "scalars": ("*",), "vectors": ("*",), "flags": ("*",),
-                 "expressions": ("property", "columns", "rows", "layout"), "expressions.layout": ("*",)})
+                 "expressions": ("property", "columns", "rows", "layout"), "expressions.layout": ("*",),
+                 "view_correctives": ("*",), "view_correctives.*": ("yaw", "side")})
 def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     """
     What an engine's toon material needs to shade ``obj`` as ``setup`` does, by parameter name:
@@ -1050,6 +1057,11 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     - ``expressions``, only for an expression atlas (``agent.expressions.texture_swap``):
       ``property`` (the object's int custom property picking the cell), ``columns``, ``rows``
       and ``layout`` (cell name -> [column, row], row 0 the top row, in index order).
+    - ``view_correctives``, only for a head with them (``agent.rig.add_view_correctives``): each
+      shape key (a morph target) to drive from the camera's yaw round the head, ``{"yaw": [a0,
+      a1, a2, a3], "side"}``: 0 up to a0 degrees, 1 from a1 to a2, 0 from a3, of the yaw (side
+      ``L``: positive when the camera sees the head's left), minus it (``R``) or its size
+      (``BOTH``), as ``agent.rig.view_corrective_table`` gives.
 
     :param target: ``UE5``, ``UNITY`` or ``GODOT``: the axes and units (``EXPORT_SETTINGS``).
     :raises TypeError: If ``obj`` is not a mesh object.
@@ -1099,7 +1111,26 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
                                  "rows": int(record["rows"]),
                                  "layout": {str(name): [int(cell[0]), int(cell[1])] for name, cell
                                             in cast(dict[str, Sequence[int]], record["layout"]).items()}}
+    views = _view_correctives(obj)
+    if views:
+        result["view_correctives"] = views
     return result
+
+
+def _view_correctives(obj: bpy.types.Object) -> dict[str, dict[str, Any]]:
+    """The ``VIEW_CORRECTIVES_KEY`` record's entries for shape keys the object still has."""
+    record = _json_record(obj, VIEW_CORRECTIVES_KEY)
+    keys = cast(bpy.types.Mesh, obj.data).shape_keys
+    if record is None or keys is None:
+        return {}
+    views: dict[str, dict[str, Any]] = {}
+    for name, entry in record.items():
+        if name in keys.key_blocks and isinstance(entry, dict):
+            fields = cast(dict[str, Any], entry)
+            ramp, side = fields.get("yaw"), fields.get("side")
+            if isinstance(ramp, list) and len(cast(list[object], ramp)) == 4 and side in ("L", "R", "BOTH"):
+                views[str(name)] = {"yaw": [float(a) for a in cast(list[float], ramp)], "side": str(side)}
+    return views
 
 
 # --- Shading on the CPU ------------------------------------------------------------------------

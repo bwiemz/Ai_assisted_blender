@@ -5,9 +5,10 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
 """
-ARKit's 52 face blendshapes, and 16 anime ones (``ANIME_SHAPES``: drawn mouths, closed and wide
-eyes, sad and angry brows), as shape keys on template heads (``agent.retopo.anime_head``, or a
-head fitted from it with ``agent.retopo.fit_template``).
+ARKit's 52 face blendshapes, 16 anime ones (``ANIME_SHAPES``: drawn mouths, closed and wide
+eyes, sad and angry brows) and correctives for the view angle (``VIEW_CORRECTIVES``, driven by
+the camera's yaw), as shape keys on template heads (``agent.retopo.anime_head``, or a head
+fitted from it with ``agent.retopo.fit_template``).
 
 Every shape is a recipe sized by the head's own landmarks, so it suits a fitted head too:
 
@@ -24,24 +25,32 @@ Every shape is a recipe sized by the head's own landmarks, so it suits a fitted 
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import final
+from typing import Any, Literal, cast, final
 
 import bpy
 import numpy as np
 import numpy.typing as npt
 from mathutils import kdtree
 
+from .._numbers import number
+from .._result import returns
 from ..retopo._common import edge_pairs, mesh_object, positions
 from ..retopo.templates import LANDMARKS, TEMPLATE_ID
 
 __all__ = (
     "ANIME_SHAPES",
     "ARKIT_52",
+    "VIEW_CORRECTIVES",
+    "VIEW_RECORD",
     "add_anime_shapes",
     "add_arkit_shapes",
+    "add_view_correctives",
+    "drive_view_correctives",
+    "view_corrective_table",
 )
 
 Array = npt.NDArray[np.float64]
@@ -72,6 +81,38 @@ ANIME_SHAPES: tuple[str, ...] = (
     "eyeHappyL", "eyeHappyR", "eyeClosedFlatL", "eyeClosedFlatR", "eyeWideL", "eyeWideR",
     "browSadL", "browSadR", "browAngryL", "browAngryR",
 )
+
+#: The view correctives ``add_view_correctives`` makes, in its order.
+VIEW_CORRECTIVES: tuple[str, ...] = ("viewNose3QL", "viewNose3QR", "viewJaw3QL", "viewJaw3QR", "viewNoseProfile")
+#: The object property ``add_view_correctives`` records ``view_corrective_table`` in (JSON), which
+#: ``agent.toon.contract`` passes on to engines.
+VIEW_RECORD = "agent_view_correctives"
+#: Each view corrective's trapezoid over the camera's yaw (degrees: 0 from a0, 1 from a1 to a2,
+#: 0 from a3) and the side it is seen from: L for positive yaw (the head's left), R negative,
+#: BOTH either.
+_VIEW_RAMPS: dict[str, tuple[tuple[float, float, float, float], str]] = {
+    "viewNose3QL": ((15.0, 35.0, 55.0, 75.0), "L"),
+    "viewNose3QR": ((15.0, 35.0, 55.0, 75.0), "R"),
+    "viewJaw3QL": ((15.0, 35.0, 55.0, 75.0), "L"),
+    "viewJaw3QR": ((15.0, 35.0, 55.0, 75.0), "R"),
+    "viewNoseProfile": ((60.0, 90.0, 90.0, 120.0), "BOTH"),
+}
+#: The camera's yaw round the head, degrees in (-180, 180], from the driver variables: the
+#: camera's world rotation (quaternion w, x, y, z), the head's turn about world Z (h) and the
+#: head's forward angle (folded into k = 540 - forward's angle).
+_YAW = "(fmod(degrees(atan2(2*(y*z-w*x),2*(x*z+w*y))-h)+{k},360)-180)"
+#: Chin to crown of ``agent.retopo.anime_head``, metres: millimetre sizes scale with the head.
+_TEMPLATE_HEIGHT = 0.2597
+#: viewNose3Q: the tip's slide toward the far cheek and the bridge's flattening (fractions of
+#: the nose's depth), and how far from the tip the slide reaches (fraction of the bridge).
+_NOSE_SLIDE = 0.3
+_BRIDGE_FLATTEN = 0.15
+_NOSE_REACH = 0.45
+#: viewJaw3Q: the far jaw angle's pull and the near cheek's rounding, mm on the template.
+_JAW_PULL_MM = 4.0
+_CHEEK_ROUND_MM = 2.0
+#: viewNoseProfile: the tip's lift, mm on the template.
+_NOSE_LIFT_MM = 2.0
 
 #: Jaw rotation of ``jawOpen``, radians.
 _JAW_OPEN = math.radians(20.0)
@@ -224,6 +265,7 @@ class _Face:
                     weights[name][v.index] = g.weight
         for name, w in weights.items():
             self.groups[name] = self._smooth(w)
+        self.raw_groups: dict[str, Array] = weights  # as painted: shapes kept inside a group use these
 
         corner_edges = np.zeros(len(mesh.loops), dtype=np.int32)
         mesh.loops.foreach_get("edge_index", corner_edges)
@@ -690,11 +732,74 @@ def _anime_recipes() -> dict[str, Callable[[_Face], Array]]:
 _ANIME_RECIPES = _anime_recipes()
 
 
+# -----------------------------------------------------------------------------
+# View correctives
+
+
+def _nose(f: _Face) -> tuple[Array, Array, Array, float]:
+    """The nose group's weights; for the tip, weights falling smoothly from it to 0 before the
+    group's edge; for the bridge, weights 0 at the tip and at the bridge's top, 1 half way;
+    and the nose's depth (tip to its rim on the face, along forward)."""
+    w = f.raw_groups["nose"]
+    tip = f.landmarks["nose_tip"]
+    above = (f.co - tip) @ f.up
+    top = float(above[w > 0.0].max())  # the bridge's top, above the tip
+    rim = float((f.co @ f.forward)[(w > 0.0) & (w <= 0.25)].mean())
+    depth = float(tip @ f.forward) - rim
+    near_tip = f.dome(tip, _NOSE_REACH * top) * w
+    bridge = np.sin(math.pi * np.clip(above / top, 0.0, 1.0)) ** 2 * w
+    return w, near_tip, bridge, depth
+
+
+def _view_nose_3q(side: str) -> Callable[[_Face], Array]:
+    # Seen from this side, the tip slides toward the far cheek and the bridge flattens.
+    sign = 1.0 if side == "L" else -1.0
+
+    def recipe(f: _Face) -> Array:
+        _w, near_tip, bridge, depth = _nose(f)
+        return ((-sign * _NOSE_SLIDE * depth * near_tip)[:, None] * f.left
+                - (_BRIDGE_FLATTEN * depth * bridge)[:, None] * f.forward)
+    return recipe
+
+
+def _view_jaw_3q(side: str) -> Callable[[_Face], Array]:
+    # Seen from this side, the far jaw angle comes in and the near cheek rounds out.
+    sign = 1.0 if side == "L" else -1.0
+    far = "R" if side == "L" else "L"
+
+    def recipe(f: _Face) -> Array:
+        mm = f.height / _TEMPLATE_HEIGHT * 0.001
+        angle = f.landmarks[f"jaw_angle_{far}"]
+        reach = 0.6 * float(np.linalg.norm(angle - f.landmarks["chin"]))
+        pull = f.dome(angle, reach) * f.raw_groups["jaw"] * f.side_mask(-sign, 0.01 * f.height)
+        cheek = _cheek_dome(f, side) * f.raw_groups[f"cheek_{side}"]
+        return ((sign * _JAW_PULL_MM * mm * pull)[:, None] * f.left
+                + (_CHEEK_ROUND_MM * mm * cheek)[:, None] * f.normals)
+    return recipe
+
+
+def _view_nose_profile(f: _Face) -> Array:
+    # In profile the tip lifts.
+    _w, near_tip, _bridge, _depth = _nose(f)
+    mm = f.height / _TEMPLATE_HEIGHT * 0.001
+    return (_NOSE_LIFT_MM * mm * near_tip)[:, None] * f.up
+
+
+_VIEW_RECIPES: dict[str, Callable[[_Face], Array]] = {
+    "viewNose3QL": _view_nose_3q("L"),
+    "viewNose3QR": _view_nose_3q("R"),
+    "viewJaw3QL": _view_jaw_3q("L"),
+    "viewJaw3QR": _view_jaw_3q("R"),
+    "viewNoseProfile": _view_nose_profile,
+}
+
+
 def _add_shapes(head_obj: bpy.types.Object, recipes: dict[str, Callable[[_Face], Array]], names: list[str],
-                intensity: float) -> list[str]:
-    """Make ``names`` (keys of ``recipes``, checked) as shape keys of a template head."""
+                intensity: float, what: str = "intensity") -> list[str]:
+    """Make ``names`` (keys of ``recipes``, checked) as shape keys of a template head;
+    ``intensity`` (named ``what`` in errors) scales them."""
     if not intensity > 0.0:
-        raise ValueError(f"intensity must be positive, not {intensity}")
+        raise ValueError(f"{what} must be positive, not {intensity}")
     face = _Face(head_obj)
     moves = {name: intensity * recipes[name](face) for name in names}
 
@@ -792,3 +897,140 @@ def add_anime_shapes(
     if unknown:
         raise ValueError(f"unknown anime shapes {unknown}; the names are agent.rig.face_shapes.ANIME_SHAPES")
     return _add_shapes(head_obj, _ANIME_RECIPES, names, intensity)
+
+
+def add_view_correctives(head_obj: bpy.types.Object, *, strength: float = 1.0) -> list[str]:
+    """
+    Add shape keys that correct a template head for the angle it is seen from
+    (``VIEW_CORRECTIVES``), the way anime faces are drawn: off the front the nose turns toward
+    the camera's far side and the far jaw tucks in. ``drive_view_correctives`` drives them from
+    a camera; ``view_corrective_table`` gives their ramps for an engine to do the same.
+
+    - ``viewNose3QL``/``R`` (seen from the head's left/right): the nose tip slides 30 % of the
+      nose's depth toward the far cheek, and the bridge flattens;
+    - ``viewJaw3QL``/``R``: the far jaw angle comes in 4 mm and the near cheek rounds out 2 mm;
+    - ``viewNoseProfile``: the nose tip lifts 2 mm.
+
+    Millimetres are the template's (its head is 26 cm chin to crown) and scale with the head.
+    Each moves only vertices of the template's ``nose``, ``cheek_L``/``cheek_R`` and ``jaw``
+    groups. Keys are made as ``add_arkit_shapes`` makes them (every other key and its drivers
+    are left alone), and the table is recorded on the object as ``VIEW_RECORD``.
+
+    :param head_obj: An ``anime_head_v1`` head (``agent.retopo.anime_head()`` or a
+        ``fit_template`` result: it needs the template's ``agent_landmarks`` and groups).
+    :param strength: Scales every corrective (1 = the sizes above).
+    :return: The names of the keys made, in order.
+    :raises TypeError: If ``head_obj`` is not a mesh object.
+    :raises ValueError: For a non-template head (naming ``agent_landmarks``), a head in Edit mode
+        or a strength that is not positive.
+    """
+    names = _add_shapes(head_obj, _VIEW_RECIPES, list(VIEW_CORRECTIVES), strength, "strength")
+    head_obj[VIEW_RECORD] = json.dumps(dict(view_corrective_table(head_obj)))
+    return names
+
+
+def _ramp_expression(ramp: tuple[float, float, float, float], side: str, k: float) -> str:
+    """A simple driver expression: the trapezoid ``ramp`` of the yaw seen from ``side``."""
+    yaw = _YAW.format(k=f"{k:.6g}")
+    seen = {"L": yaw, "R": f"-{yaw}", "BOTH": f"abs{yaw}"}[side]
+    a0, a1, a2, a3 = ramp
+    expression = f"clamp(({seen}-{a0:g})/{a1 - a0:g})*clamp(({a3:g}-{seen})/{a3 - a2:g})"
+    assert len(expression) < 256, expression  # a driver expression's limit
+    return expression
+
+
+def drive_view_correctives(head_obj: bpy.types.Object, *, camera: bpy.types.Object | None = None,
+                           forward: Sequence[float] = (0.0, -1.0, 0.0)) -> None:
+    """
+    Drive the head's view correctives (``add_view_correctives``) from the camera's yaw round
+    the head: the angle, about world Z, between the camera's view direction (its -Z axis, from
+    its world rotation) and the head's ``forward``, turned with the head (its world turn about
+    Z: the head is taken upright, its tilt is ignored). Positive yaw sees the head's left
+    side. The 3/4 keys ramp from 0 at 15° to 1 at 35° to 55° and back to 0 at 75° (L for
+    positive yaw, R for negative); ``viewNoseProfile`` from 0 at 60° to 1 at 90° and back to 0
+    at 120°, either side (``view_corrective_table``).
+
+    The drivers are simple expressions of the camera's and head's world transforms, so they run
+    without Auto Run Python Scripts; a second call replaces them. A camera looking straight
+    down at the head has no yaw: the keys then follow its roll.
+
+    :param camera: The camera (any object whose -Z axis is the view direction); None for the
+        scene's camera at the time of the call.
+    :param forward: The way the face looks, in the head object's axes (default -Y, as the
+        template); its Z part is ignored.
+    :raises TypeError: If ``head_obj`` is not a mesh object or ``camera`` not an object, or for a
+        forward that is not three numbers.
+    :raises ValueError: For a head without view correctives, no camera, or a forward along the
+        head's Z axis. Nothing is changed then.
+    """
+    mesh = mesh_object(head_obj, "the head")
+    keys = mesh.shape_keys
+    present = [name for name in VIEW_CORRECTIVES if keys is not None and name in keys.key_blocks]
+    if keys is None or not present:
+        raise ValueError(f"{head_obj.name!r} has no view correctives: add them with add_view_correctives first")
+    if camera is None:
+        scene = bpy.context.scene
+        camera = scene.camera if scene is not None else None
+        if camera is None:
+            raise ValueError("camera: the scene has no camera; pass one")
+    elif not isinstance(cast(object, camera), bpy.types.Object):  # MCP callers send any JSON type
+        raise TypeError(f"camera must be an object, not {camera!r}")
+    given = _sequence(forward)
+    if given is None or len(given) != 3:
+        raise TypeError(f"forward must be three numbers, not {forward!r}")
+    fx, fy = (number(given[i], f"forward[{i}]") for i in (0, 1))
+    _ = number(given[2], "forward[2]")
+    if math.hypot(fx, fy) < 1e-6:
+        raise ValueError(f"forward {tuple(given)!r} is along the head's Z axis (its up): give the way the face looks")
+    k = 540.0 - math.degrees(math.atan2(fy, fx))
+    channels: tuple[tuple[str, bpy.types.Object, Literal['ROT_W', 'ROT_X', 'ROT_Y', 'ROT_Z'],
+                          Literal['QUATERNION', 'SWING_TWIST_Z']], ...] = (
+        ("w", camera, 'ROT_W', 'QUATERNION'), ("x", camera, 'ROT_X', 'QUATERNION'),
+        ("y", camera, 'ROT_Y', 'QUATERNION'), ("z", camera, 'ROT_Z', 'QUATERNION'),
+        ("h", head_obj, 'ROT_Z', 'SWING_TWIST_Z'))
+    for name in present:
+        block = keys.key_blocks[name]
+        _ = block.driver_remove("value")
+        curve = block.driver_add("value")
+        assert isinstance(curve, bpy.types.FCurve)
+        driver = curve.driver
+        assert driver is not None
+        driver.type = 'SCRIPTED'
+        for variable_name, target, channel, mode in channels:
+            variable = driver.variables.new()
+            variable.name = variable_name
+            variable.type = 'TRANSFORMS'
+            transform = variable.targets[0]
+            transform.id = target
+            transform.transform_type = channel
+            transform.transform_space = 'WORLD_SPACE'
+            transform.rotation_mode = mode
+        ramp, side = _VIEW_RAMPS[name]
+        driver.expression = _ramp_expression(ramp, side, k)
+    head_obj.update_tag()
+
+
+@returns(dynamic=True)
+def view_corrective_table(head_obj: bpy.types.Object) -> dict[str, dict[str, Any]]:
+    """
+    The view correctives the head has (``add_view_correctives``), each with the ramp
+    ``drive_view_correctives`` drives it by, for an engine to drive the morph targets from its
+    camera's yaw: ``{shape: {"yaw": [a0, a1, a2, a3], "side": "L" | "R" | "BOTH"}}``, a trapezoid
+    in degrees (0 up to a0, 1 from a1 to a2, 0 from a3) of the yaw (L), minus the yaw (R) or its
+    size (BOTH); the yaw is positive when the camera sees the head's left side. Empty for a head
+    without them.
+
+    :raises TypeError: If ``head_obj`` is not a mesh object.
+    """
+    keys = mesh_object(head_obj, "the head").shape_keys
+    names = {block.name for block in keys.key_blocks} if keys is not None else set[str]()
+    return {name: {"yaw": list(ramp), "side": side} for name, (ramp, side) in _VIEW_RAMPS.items() if name in names}
+
+
+def _sequence(value: object) -> list[object] | None:
+    """``value`` as a list when it is a sequence of items (not a string), else None."""
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        items: Sequence[object] = value
+        return list(items)
+    return None
+
