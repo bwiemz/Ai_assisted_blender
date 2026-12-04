@@ -185,12 +185,14 @@ def register(mcp: FastMCP) -> None:
         (JSON written by ``agent.style.save``: a palette, and budgets and proportions per asset
         class) and its rules for ``asset_class``.
 
-        Returns ``passed`` (false when any check failed) and ``checks``, each with ``name``,
-        ``passed`` (null when its rule is not set or there is nothing to measure), ``value``,
+        Returns ``passed`` (true only when every check whose rule is set was measured and
+        passed), ``unmeasured`` (checks whose rule is set but which had nothing to measure: these
+        fail the asset) and ``checks``, each with ``name``, ``passed`` (null when its rule is not
+        set or there is nothing to measure), ``value``,
         ``expected`` and ``detail``: ``triangles`` (outline shells left out), ``texel_density``
         (median px/m per mesh), ``palette`` (share of the TOON front and right views within the
         guide's ΔE of a palette colour), ``value_shares`` (light, mid, dark), ``outline_width``,
-        ``heads_tall`` (head from the armature's head bone, else the ``face`` vertex group) and
+        ``heads_tall`` (head from the ``face`` vertex group's chin, else the head bone's root) and
         ``eye_height_ratio`` (from template landmarks). For other views, sizes or a concept-art
         comparison use ``agent.style.check`` / ``agent.style.compare`` in ``execute_blender_code``.
         """

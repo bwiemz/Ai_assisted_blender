@@ -37,6 +37,7 @@ from ._result import returns
 from .image import ORIGINS
 from .image import read as _image_read
 from .mocap import characterize
+from .reference import _fill_holes  # pyright: ignore[reportPrivateUsage] (the same hole filling as match's)
 from .reference import match as _reference_match
 from .schema import suggest
 from .snapshot import SKIP_ATTRIBUTE, VIEWS, bounds, gbuffer
@@ -77,6 +78,14 @@ _GEOMETRY = frozenset({'MESH', 'CURVE', 'SURFACE', 'META', 'FONT'})
 #: Landmarks ``eye_height_ratio`` reads (``agent.retopo`` templates' ``agent_landmarks``).
 _EYES = (("eye_top_L", "eye_bottom_L"), ("eye_top_R", "eye_bottom_R"))
 _LANDMARKS_KEY = "agent_landmarks"
+#: Pixels measured at a time, so memory stays flat at any view size.
+_CHUNK = 1 << 16
+#: A concept figure must be at least this many pixels tall, and scaled to the model's height no
+#: more than this many times the model view's size wide.
+_FEWEST_ROWS, _WIDEST = 8, 4
+#: A keyed concept figure may cover at most this share of the picture (more: the background is
+#: not one flat colour).
+_MOST_KEYED = 0.9
 
 # --- Colour ------------------------------------------------------------------------------------
 
@@ -105,6 +114,12 @@ def _srgb(lab: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
     t = np.where(f > _DELTA, f ** 3, 3.0 * _DELTA ** 2 * (f - 4.0 / 29.0))
     linear = np.clip((t * _WHITE) @ np.linalg.inv(_TO_XYZ).T, 0.0, 1.0)
     return np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * linear ** (1.0 / 2.4) - 0.055)
+
+
+def _chunks(pixels: npt.NDArray[np.float64]) -> Iterable[npt.NDArray[np.float64]]:
+    """``pixels`` (N x 3) ``_CHUNK`` rows at a time."""
+    for start in range(0, len(pixels), _CHUNK):
+        yield pixels[start:start + _CHUNK]
 
 
 # --- Guides ------------------------------------------------------------------------------------
@@ -417,6 +432,9 @@ def _objects(objects: object) -> list[bpy.types.Object]:
             obj = named
         else:
             raise TypeError(f"objects must hold objects or their names, not {type(item).__name__}")
+        if obj.mode == 'EDIT':
+            raise ValueError(f"objects: {obj.name!r} is in Edit mode, whose changes live in a separate copy; "
+                             "switch to Object mode")
         if obj not in found:
             found.append(obj)
     return found
@@ -468,10 +486,11 @@ def _triangles(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph) -> int | N
 
 
 def _side(image: bpy.types.Image) -> int:
-    """An image's longer side in pixels (0 without pixels)."""
+    """The side of the square with an image's area, in pixels (0 without pixels): a ``w x h``
+    image puts ``sqrt(w h)`` pixels along a metre of a surface it covers at its UVs' scale."""
     size = np.zeros(2, dtype=np.int32)
     image.size.foreach_get(size)
-    return int(size.max())
+    return round(float(np.sqrt(float(size[0]) * float(size[1]))))
 
 
 def _texture_size(obj: bpy.types.Object) -> int | None:
@@ -495,7 +514,8 @@ def _check_texel(meshes: Sequence[bpy.types.Object], rule: Range | None) -> dict
         size = _texture_size(obj)
         if size is None or not cast(bpy.types.Mesh, obj.data).uv_layers:
             continue
-        median = texel_density(obj, size)["median"]
+        settings = settings_of(obj)
+        median = texel_density(obj, size, settings.uv_map if settings is not None else None)["median"]
         if median is not None:
             medians[obj.name] = round(float(median), 2)
     if not medians:
@@ -522,10 +542,13 @@ def _surface(drawn: Sequence[bpy.types.Object], views: Sequence[str], size: int)
 def _check_palette(pixels: npt.NDArray[np.float64], guide: Guide, views: Sequence[str]) -> dict[str, Any]:
     if not len(pixels):
         return _result("palette", None, None, guide.palette_share, "nothing is drawn")
-    lab = _lab(pixels)
     palette = _lab(np.array(guide.palette))
-    nearest = np.sqrt(((lab[:, None, :] - palette[None, :, :]) ** 2).sum(axis=2).min(axis=1))
-    share = float((nearest <= guide.palette_tolerance).mean())
+    limit = guide.palette_tolerance ** 2
+    within = 0
+    for chunk in _chunks(pixels):
+        lab = _lab(chunk)
+        within += int((((lab[:, None, :] - palette[None, :, :]) ** 2).sum(axis=2).min(axis=1) <= limit).sum())
+    share = within / len(pixels)
     return _result("palette", share >= guide.palette_share, round(share, 4), guide.palette_share,
                    f"share of {len(pixels)} drawn pixels ({', '.join(views)}; TOON, outlines left out) within "
                    f"ΔE {guide.palette_tolerance:g} of the {len(guide.palette)}-colour palette")
@@ -533,9 +556,13 @@ def _check_palette(pixels: npt.NDArray[np.float64], guide: Guide, views: Sequenc
 
 def _value_shares(srgb: npt.NDArray[np.float64]) -> list[float]:
     """The light, mid and dark shares of sRGB pixels (L*/100 from 0.66, from 0.33, below)."""
-    lightness = _lab(srgb)[:, 0] / 100.0
-    return [float((lightness >= _BANDS[1]).mean()), float(((lightness >= _BANDS[0]) & (lightness < _BANDS[1])).mean()),
-            float((lightness < _BANDS[0]).mean())]
+    light = mid = 0
+    for chunk in _chunks(srgb):
+        lightness = _lab(chunk)[:, 0] / 100.0
+        light += int((lightness >= _BANDS[1]).sum())
+        mid += int(((lightness >= _BANDS[0]) & (lightness < _BANDS[1])).sum())
+    count = len(srgb)
+    return [light / count, mid / count, (count - light - mid) / count]
 
 
 def _check_values(pixels: npt.NDArray[np.float64], rules: ClassRules) -> dict[str, Any]:
@@ -586,17 +613,8 @@ def _world(obj: bpy.types.Object, indices: npt.NDArray[np.int64] | None = None) 
 
 
 def _head_bottom(objs: Sequence[bpy.types.Object], meshes: Sequence[bpy.types.Object]) -> tuple[float | None, str]:
-    """Where the head starts (world z): the head bone's head, else the face group's lowest point."""
-    armature = _armature(objs)
-    note = ""
-    if armature is not None:
-        try:
-            bone = characterize(armature).bone("head")
-        except ValueError as ex:
-            bone, note = None, f" ({armature.name!r} has no head bone: {ex})"
-        if bone is not None and armature.pose is not None:
-            head = np.array(armature.matrix_world @ armature.pose.bones[bone].head, dtype=np.float64)
-            return float(head[2]), f"head from bone {bone!r} of {armature.name!r}"
+    """Where the head starts (world z): the ``face`` vertex group's lowest point (the chin), else
+    the head bone's head (where most rigs put the neck joint, not the chin)."""
     lows: list[float] = []
     for obj in meshes:
         group = obj.vertex_groups.get("face")
@@ -608,8 +626,20 @@ def _head_bottom(objs: Sequence[bpy.types.Object], meshes: Sequence[bpy.types.Ob
         if members:
             lows.append(float(_world(obj, np.array(members, dtype=np.int64))[:, 2].min()))
     if lows:
-        return min(lows), f"head from the 'face' vertex group's lowest point{note}"
-    return None, f"no head bone and no 'face' vertex group{note}"
+        return min(lows), "head from the 'face' vertex group's lowest point (the chin)"
+    armature = _armature(objs)
+    note = ""
+    if armature is not None:
+        try:
+            bone = characterize(armature).bone("head")
+        except ValueError as ex:
+            bone, note = None, f" ({armature.name!r} has no head bone: {ex})"
+        if bone is not None and armature.pose is not None:
+            head = np.array(armature.matrix_world @ armature.pose.bones[bone].head, dtype=np.float64)
+            return float(head[2]), (f"head from the root of bone {bone!r} of {armature.name!r}, where most rigs put "
+                                    "the neck joint rather than the chin (a 'face' vertex group measures from the "
+                                    "chin)")
+    return None, f"no 'face' vertex group and no head bone{note}"
 
 
 def _check_heads(objs: Sequence[bpy.types.Object], meshes: Sequence[bpy.types.Object],
@@ -655,7 +685,7 @@ def _check_eyes(meshes: Sequence[bpy.types.Object], rule: Range | None) -> dict[
                    f"({_LANDMARKS_KEY})")
 
 
-@returns("passed", "checks", nested={"checks": ("name", "passed", "value", "expected", "detail")})
+@returns("passed", "checks", "unmeasured", nested={"checks": ("name", "passed", "value", "expected", "detail")})
 def check(objects: Iterable[bpy.types.Object | str], guide: Guide, asset_class: str, *,
           views: Sequence[str] = ("front", "right"), size: int = 256) -> dict[str, Any]:
     """
@@ -665,17 +695,19 @@ def check(objects: Iterable[bpy.types.Object | str], guide: Guide, asset_class: 
     ``value``, ``expected`` (the rule) and ``detail``:
 
     - ``triangles``: the evaluated triangles, outline shells left out, against the range.
-    - ``texel_density``: each mesh's median px/m (``uv.texel_density``) at its toon base colour
-      image's size, else its largest material image's; meshes without a UV map or image are
-      left out.
+    - ``texel_density``: each mesh's median px/m (``uv.texel_density``, on the toon UV map when
+      it names one) at the side of the square with its toon base colour image's area (a
+      2048 x 1024 image counts as 1448), else its largest material image's; meshes without a UV
+      map or image are left out.
     - ``palette``: the share of drawn pixels in ``views`` (the TOON view, ``toon.shade`` without
       outlines, ``size`` pixels square) within ``palette_tolerance`` of a palette colour; it
       passes at ``palette_share`` or more. Checked whatever the class.
     - ``value_shares``: the light, mid and dark shares of the same pixels.
     - ``outline_width``: each toon mesh's outline width.
-    - ``heads_tall``: the meshes' height over the head's (top of the meshes down to the head
-      bone's head, from ``characterize``, when there is an armature among the objects or
-      parenting or deforming them; else down to the ``face`` vertex group's lowest point).
+    - ``heads_tall``: the meshes' height over the head's: from the top of the meshes down to
+      the ``face`` vertex group's lowest point (the chin), else to the head bone's head (from
+      ``characterize``, when there is an armature among the objects or parenting or deforming
+      them), which most rigs put at the neck joint rather than the chin.
     - ``eye_height_ratio``: from the first mesh with ``agent_landmarks`` (eye tops and bottoms,
       crown and chin).
 
@@ -683,10 +715,14 @@ def check(objects: Iterable[bpy.types.Object | str], guide: Guide, asset_class: 
         head bone; objects without geometry draw nothing).
     :param views: ``snapshot.VIEWS`` names.
     :param size: Pixels of each view, 32 to 4096.
-    :return: ``{"passed", "checks"}``; ``passed`` is False when any check failed.
+    :return: ``{"passed", "checks", "unmeasured"}``: ``passed`` is True only when every check
+        whose rule is set (the palette's always is) was measured and passed; ``unmeasured`` names
+        the checks whose rule is set but which had nothing to measure (no head bone or ``face``
+        group, no landmarks, no UV map and texture, no toon mesh, nothing drawn), which fail the
+        asset too: a guide's rule is not met by an asset it could not look at.
     :raises TypeError: If ``guide`` is not a ``Guide``.
-    :raises ValueError: For a class the guide does not have, no objects or an unknown name, or
-        an unknown view.
+    :raises ValueError: For a class the guide does not have, no objects or an unknown name, an
+        object in Edit mode, or an unknown view.
     """
     if not isinstance(cast(object, guide), Guide):
         raise TypeError(f"guide must be a style.Guide (style.load reads one), not {type(guide).__name__}")
@@ -715,7 +751,9 @@ def check(objects: Iterable[bpy.types.Object | str], guide: Guide, asset_class: 
         _check_eyes(meshes, rules.eye_height_ratio),
     ]
     assert tuple(r["name"] for r in results) == CHECKS
-    return {"passed": not any(r["passed"] is False for r in results), "checks": results}
+    unmeasured = [r["name"] for r in results if r["expected"] is not None and r["passed"] is None]
+    return {"passed": not unmeasured and not any(r["passed"] is False for r in results), "checks": results,
+            "unmeasured": unmeasured}
 
 
 # --- Comparing with concept art ----------------------------------------------------------------
@@ -729,7 +767,7 @@ def _view(view: object) -> str:
 
 def _cut(picture: npt.NDArray[np.float64]) -> npt.NDArray[np.bool_]:
     """The figure: the opaque pixels on a mostly clear border, else the pixels that are not the
-    corners' colour."""
+    corners' colour, with the background they enclose (white clothing on a white page)."""
     alpha = picture[..., 3]
     border = np.concatenate((alpha[0], alpha[-1], alpha[:, 0], alpha[:, -1]))
     if float(np.median(border)) < 0.5:
@@ -738,20 +776,32 @@ def _cut(picture: npt.NDArray[np.float64]) -> npt.NDArray[np.bool_]:
         corners = picture[[0, 0, -1, -1], [0, -1, 0, -1], :3]
         key = np.median(corners, axis=0)
         figure = (np.abs(picture[..., :3] - key).max(axis=2) > _KEY_TOLERANCE) & (alpha >= 0.5)
+        if figure.any():
+            figure = _fill_holes(figure)
+            if figure.mean() > _MOST_KEYED:
+                raise ValueError(f"concept: keying out the corners' colour leaves {figure.mean():.0%} of the picture as "
+                                 "figure, so its background is not one flat colour; give the concept an alpha channel "
+                                 "or a flat background")
     if not figure.any():
         raise ValueError("concept has no figure: every pixel is clear or the corners' colour")
     return figure
 
 
-def _fit(picture: npt.NDArray[np.float64], figure: npt.NDArray[np.bool_], rows: int
+def _fit(picture: npt.NDArray[np.float64], figure: npt.NDArray[np.bool_], rows: int, widest: int, what: str
          ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.bool_]]:
     """The figure's bounding box of ``picture`` and ``figure``, scaled (nearest pixel, aspect kept)
-    to ``rows`` rows: line work keeps its share of the figure as it is resampled."""
+    to ``rows`` rows: line work keeps its share of the figure as it is resampled. A figure under
+    ``_FEWEST_ROWS`` pixels tall, or one that would come out more than ``widest`` pixels wide,
+    is refused (ValueError naming ``what``)."""
     found_rows, found_columns = np.nonzero(figure)
     top, bottom = int(found_rows.min()), int(found_rows.max()) + 1
     left, right = int(found_columns.min()), int(found_columns.max()) + 1
     height, width = bottom - top, right - left
     columns = max(1, round(width * rows / height))
+    if height < _FEWEST_ROWS or columns > widest:
+        raise ValueError(f"{what}: the figure is {width} x {height} pixels, which is under {_FEWEST_ROWS} rows tall "
+                         f"or, scaled to {rows} rows, {columns} wide (at most {widest}); compare needs a figure seen "
+                         "the way the view sees it")
     pick_rows = top + np.minimum((np.arange(rows) + 0.5) * height / rows, height - 1).astype(np.int64)
     pick_columns = left + np.minimum((np.arange(columns) + 0.5) * width / columns, width - 1).astype(np.int64)
     return picture[np.ix_(pick_rows, pick_columns)], figure[np.ix_(pick_rows, pick_columns)]
@@ -801,8 +851,9 @@ def compare(objects: Iterable[bpy.types.Object | str], concept: str | npt.NDArra
     their mean. Nothing in the scene changes.
 
     The concept's figure is cut by its alpha when its border is mostly clear, else by keying
-    out its corners' colour; both figures are cropped to their bounds, and the concept's scaled
-    to the model's height (nearest pixel), so line widths compare.
+    out its corners' colour (with the background the figure encloses counted as figure, so white
+    clothing on a white page stays in); both figures are cropped to their bounds, and the
+    concept's scaled to the model's height (nearest pixel), so line widths compare.
 
     - ``palette``: 1 - (the share-weighted mean ΔE from each figure's 8-colour palette, as
       ``palette_from_images`` finds it, to the other's nearest colour, both ways) / 50.
@@ -825,7 +876,9 @@ def compare(objects: Iterable[bpy.types.Object | str], concept: str | npt.NDArra
         shares.
     :raises TypeError: If ``concept`` is not a file or an array.
     :raises ValueError: For an unknown view, a missing ``origin`` for an array, a concept with
-        no figure, or objects that draw nothing.
+        no figure, one whose keyed figure is most of the picture (a background that is not flat),
+        under 8 pixels tall or over 4 times ``size`` wide at the model's height, an object in Edit
+        mode, or objects that draw nothing in ``view`` or a figure under 8 pixels tall there.
     """
     name = _view(view)
     pixels = whole(size, "size", low=32, high=4096)
@@ -840,8 +893,12 @@ def compare(objects: Iterable[bpy.types.Object | str], concept: str | npt.NDArra
     model = (shade(buffer, light=light)[::-1].astype(np.float64) / 255.0)
     covered = np.ascontiguousarray((buffer.object >= 0)[::-1])
     model_rows = np.nonzero(covered)[0]
-    model, covered = _fit(model, covered, int(model_rows.max() - model_rows.min()) + 1)
-    picture, figure = _fit(picture, figure, covered.shape[0])
+    if not len(model_rows):
+        raise ValueError(f"objects draw nothing in the {name!r} view: {', '.join(obj.name for obj in drawn)} "
+                         "cover no pixel (seen edge-on?)")
+    rows = int(model_rows.max() - model_rows.min()) + 1
+    model, covered = _fit(model, covered, rows, rows * pixels, "objects")
+    picture, figure = _fit(picture, figure, covered.shape[0], _WIDEST * pixels, "concept")
 
     model_palette = _palette(model[covered][:, :3], 8, np.random.default_rng(0))
     concept_palette = _palette(picture[figure][:, :3], 8, np.random.default_rng(0))

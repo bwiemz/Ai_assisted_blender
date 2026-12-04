@@ -271,7 +271,7 @@ def style_check(objects: Sequence[str], guide_path: str, asset_class: str) -> di
     ``agent.style.check`` of ``objects`` against the style guide at ``guide_path`` (the JSON
     ``agent.style.save`` writes) for ``asset_class``.
 
-    :return: {"passed", "checks"} as ``agent.style.check`` gives them.
+    :return: {"passed", "checks", "unmeasured"} as ``agent.style.check`` gives them.
     """
     objects = _names("objects", objects)
     if not objects:

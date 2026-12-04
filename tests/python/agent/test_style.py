@@ -11,6 +11,7 @@ import base64
 import json
 import shutil
 import tempfile
+import tracemalloc
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
@@ -192,6 +193,89 @@ class CheckTest(unittest.TestCase):
         self.assertIs(found["heads_tall"]["passed"], True)
         self.assertIsNone(found["eye_height_ratio"]["passed"])  # no landmarks: skipped
 
+    def test_heads_from_the_chin(self) -> None:
+        """With a ``face`` group the head runs from its lowest point (the chin), not from the head
+        bone's root, which sits at the neck joint on most rigs."""
+        body = mocap_rigs.Body(head=0.254)  # the head bone starts at 1.65 m
+        rig = mocap_rigs.build("Rig", mocap_rigs.ue, body)
+        rings = (0.0, 1.60, 1.904)  # feet, chin, crown
+        corners = ((-0.2, -0.15), (0.2, -0.15), (0.2, 0.15), (-0.2, 0.15))
+        points = [(x, y, z) for z in rings for x, y in corners]
+        sides = [(r * 4 + i, r * 4 + (i + 1) % 4, r * 4 + 4 + (i + 1) % 4, r * 4 + 4 + i)
+                 for r in range(2) for i in range(4)]
+        mesh = bpy.data.meshes.new("Body")
+        mesh.from_pydata(points, [], [*sides, (3, 2, 1, 0), (8, 9, 10, 11)])
+        obj = bpy.data.objects.new("Body", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        obj.vertex_groups.new(name="face").add(list(range(4, 12)), 1.0, 'REPLACE')
+        rules = style.ClassRules(heads_tall=(5.0, 9.0))
+        found = checks(style.check([obj, rig], style.Guide(name="t", palette=(SKIN,), classes={"hero": rules}),
+                                   "hero"))
+        self.assertAlmostEqual(found["heads_tall"]["value"], 1.904 / (1.904 - 1.60), places=2)
+        self.assertIn("'face'", found["heads_tall"]["detail"])
+
+    def test_unmeasured_rule_fails_the_asset(self) -> None:
+        """A rule the asset cannot be measured against does not pass it: its check says None and
+        the asset is not passed."""
+        cube = toon_cube(off_face=False)
+        result = style.check([cube], guide(heads_tall=(5.0, 9.0)), "prop")
+        self.assertIsNone(checks(result)["heads_tall"]["passed"])  # no head bone, no face group
+        self.assertIs(result["passed"], False)
+        self.assertEqual(result["unmeasured"], ["heads_tall"])
+        result = style.check([cube], guide(), "prop")  # only the palette, always set, which passes
+        self.assertIs(result["passed"], True, result)
+        self.assertEqual(result["unmeasured"], [])
+
+    def test_check_refuses_edit_mode(self) -> None:
+        _ = bpy.ops.mesh.primitive_cube_add()
+        cube = bpy.context.active_object
+        assert cube is not None
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        self.addCleanup(bpy.ops.object.mode_set, mode='OBJECT')
+        with self.assertRaisesRegex(ValueError, "Edit mode"):
+            _ = style.check([cube], guide(), "prop")
+        concept = np.zeros((64, 64, 4))
+        concept[16:48, 16:48] = 1.0
+        with self.assertRaisesRegex(ValueError, "Edit mode"):
+            _ = style.compare([cube], concept, origin="TOP", size=64)
+
+    def test_texel_density_at_the_texture_area(self) -> None:
+        """A non-square texture counts at the side of the square of its area, on the toon's own
+        UV map."""
+        _ = bpy.ops.mesh.primitive_cube_add(calc_uvs=True)
+        cube = bpy.context.active_object
+        assert cube is not None
+        mesh = cast(bpy.types.Mesh, cube.data)
+        image = colour_image("strip", [SKIN] * 64)  # 64 x 1: the area of an 8 x 8 square
+        _ = agent.toon.setup(cube, base_color=image.name)
+        at_8 = agent.uv.texel_density(cube, 8)["median"]
+        found = checks(style.check([cube], guide(texel_density=(1.0, 1e6)), "prop"))
+        self.assertAlmostEqual(found["texel_density"]["value"][cube.name], at_8, delta=0.01)
+        big = mesh.uv_layers.new(name="Big")
+        assert big is not None
+        uv = np.empty(len(mesh.loops) * 2)
+        big.uv.foreach_get("vector", uv)
+        big.uv.foreach_set("vector", uv * 2.0)
+        _ = agent.toon.setup(cube, base_color=image.name, uv_map="Big")
+        found = checks(style.check([cube], guide(texel_density=(1.0, 1e6)), "prop"))
+        self.assertAlmostEqual(found["texel_density"]["value"][cube.name], 2.0 * at_8, delta=0.02)
+
+    def test_pixels_are_measured_in_chunks(self) -> None:
+        """Memory for the palette and value checks does not grow with pixels times palette colours."""
+        pixels = np.random.default_rng(0).random((2_000_000, 3))
+        palette = tuple((i / 8.0, 0.5, 0.5) for i in range(8))
+        the_guide = style.Guide(name="t", palette=palette, classes={"prop": style.ClassRules()})
+        tracemalloc.start()
+        try:
+            found = style._check_palette(pixels, the_guide, ("front",))  # pyright: ignore[reportPrivateUsage]
+            shares = style._value_shares(pixels)  # pyright: ignore[reportPrivateUsage]
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 100 * 2**20, f"{peak / 2**20:.0f} MiB")
+        self.assertTrue(0.0 <= found["value"] <= 1.0)
+        self.assertAlmostEqual(sum(shares), 1.0)
+
     def test_eye_height_ratio(self) -> None:
         head = agent.retopo.anime_head(subdivisions=0)
         rules = style.ClassRules(eye_height_ratio=(0.01, 0.5), heads_tall=(0.5, 2.0))
@@ -266,6 +350,39 @@ class CompareTest(unittest.TestCase):
         clear = concept.copy()
         clear[np.all(concept == concept[0, 0], axis=2)] = 0
         self.assertGreaterEqual(style.compare([head], clear, origin="BOTTOM")["proportions"], 0.9)
+
+    def test_compare_keeps_white_inside_a_keyed_figure(self) -> None:
+        """On a white page, white inside the figure (a shirt, eye whites) is figure: the keyed cut
+        measures what the alpha cut does."""
+        head = toon_head()
+        concept = agent.snapshot.view_pixels([head], "front", "TOON", size=512)
+        background = np.all(concept == concept[0, 0], axis=2)
+        rows, columns = np.nonzero(~background)
+        middle_row, middle_column = int(rows.mean()), int(columns.mean())
+        patched = concept.copy()
+        patched[..., :3] = (patched[..., :3] * 0.4).astype(np.uint8)  # a dark figure: only the patch is light
+        patched[middle_row - 40:middle_row + 40, middle_column - 50:middle_column + 50, :3] = 255
+        on_white, clear = patched.copy(), patched.copy()
+        on_white[background] = 255
+        clear[background] = 0
+        keyed = style.compare([head], on_white, origin="BOTTOM")["detail"]
+        cut = style.compare([head], clear, origin="BOTTOM")["detail"]
+        self.assertGreater(cut["concept_values"][0], 0.05)
+        self.assertAlmostEqual(keyed["concept_values"][0], cut["concept_values"][0], delta=0.01)
+
+    def test_compare_degenerate_input(self) -> None:
+        head = toon_head()
+        sliver = np.zeros((64, 400, 4))
+        sliver[30, 50:350] = 1.0  # 1 pixel tall, 300 wide
+        with self.assertRaisesRegex(ValueError, "concept"):
+            _ = style.compare([head], sliver, origin="TOP", size=64)
+        _ = bpy.ops.mesh.primitive_plane_add(size=1.0)  # seen edge-on from the front: no pixel
+        plane = bpy.context.active_object
+        assert plane is not None
+        concept = np.zeros((64, 64, 4))
+        concept[16:48, 16:48] = 1.0
+        with self.assertRaisesRegex(ValueError, "objects"):
+            _ = style.compare([plane], concept, origin="TOP", size=64)
 
     def test_compare_bad_input(self) -> None:
         head = toon_head()
