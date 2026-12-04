@@ -209,46 +209,62 @@ the first is from the check before Task 65. Deferred minors are review findings 
 
 ## Deferred minors
 
-- G16: minor (deferred): _stop_all at exit does not stop queued jobs from starting (PDEATHSIG still ends them on Linux).
-- G16: minor (deferred): a relative BLENDER_AGENT_JOBS_DIR or XDG_CACHE_HOME breaks jobs (code path and AGENT_JOB_DIR stay relative to the job's cwd).
-- G16: minor (deferred): ensure_bridge holds its lock through the up-to-60 s startup poll, so a concurrent agent_bridge(status) waits.
-- G16: minor (deferred): _pump's running count goes stale when a spawn fails and the nested _finish starts more jobs (can exceed MAX_JOBS on intermittent spawn failure).
-- G17: minor (deferred): a decorated function returning another decorated function's Result keeps the inner source name and skips the outer nested wrapping (_wrap returns an existing Result as is).
-- G17: minor (deferred): _wrap copies nested dicts, so identity between parts of one result (verify()["failed"][0] is a checks entry) is lost; node_types now copies its cached dict per call (also protects the cache).
-- G17: minor (deferred): _wrap/_check build a source string per list element; cheap for the small declared lists, lazily built names would remove it.
-- G17: minor (deferred): mocap/retarget.py:230 calls ch_t.bones() once per bone (pre-existing O(n^2), now with a Result copy per call); hoist it.
-- G17: minor (deferred): script.args — a usage error prints no ERROR line (only stderr usage, exit 2); an option named "reset" collides with main(reset=); tuple defaults parse as str; --scale nan accepted.
-- G17: minor (deferred): image.to_blender reusing a name that belongs to a Render Result / Viewer image would fail on source=GENERATED; a reused image keeps its old alpha_mode and packed file.
-- G17: minor (deferred): image text drawing leaves font 0's size/colour/position changed (the UI sets them before each draw).
-- G18: minor (deferred): sheet panels' bad view/mode errors don't name the panel or suggest; compare/poses take a bare string for views and iterate its characters ("unknown view 'f'").
-- G18: minor (deferred): _panel_state with a negative fractional frame (-1.5) errors in frame_set (int() rather than floor).
-- G18: minor (deferred): _mcp.snapshot's docstring and agent_snapshot's text describe wire_skipped as edge-count only; agent_snapshot drops wire_notes.
-- G18: minor (deferred): split_sheet's panel-count error lists no column ranges and does not mention background/tolerance.
-- G18: minor (deferred): a reference mapping with both "side" and "right" keys keeps the later silently; _mcp.reference_match splits a bare-string views into characters.
-- G18: minor (deferred): _mcp.qa_sheet does not type-check objects/armature entries (a non-string reaches bpy.data.objects.get as a TypeError not naming the argument).
-- G19: minor (deferred): auto_seams reads matrix_world as last evaluated: scale set in the same script without view_layer.update() is not seen (as across the package).
-- G19: minor (deferred): (b) per-trial full-mesh charts() and (c) folded()'s O(B^2) boundary test — ~2 s of a 165 s run on 8k faces; SLIM unwraps dominate.
-- G19: minor (deferred): (d) each trial unwraps its island alone at 200 SLIM iterations (~2.9 s per call on the 8k Suzanne); fewer iterations for scoring, full for the kept one, would cut that.
-- G20: minor (deferred): import_mesh leaves the importer's 0-user data-blocks (lights, armatures, actions) when it raises, and the actions of armatures it removes; they go on save.
-- G20: minor (deferred): a rolled-back step can leave the PNGs it wrote in out_dir (transfer for an earlier final, delight, the check sheet).
-- G20: minor (deferred): uv.unwrap keeps the UVs auto_seams wrote when pack raises after it (the pipeline rolls it back).
-- G20: minor (deferred): the check step takes finals[0]; empty finals (not reachable now) would fail it with IndexError.
-- G21: minor (deferred): a cyclic spline's closing segment is dropped from its guide, and one single-point spline makes guides() refuse the whole curve object.
-- G21: minor (deferred): the segment count is unbounded (segment_length or width of 1e-6 on a 1 m guide makes a million segments) — a cap naming segment_length would stop a units slip from hanging the call.
-- G21: minor (deferred): with a scalp each sample runs four nearest-point queries in Python (tens of microseconds each): a 100k-sample hair set takes tens of seconds.
-- G21: minor (deferred): a scalp or head with a zero scale raises LinAlgError, and an object outside the view layer Blender's depsgraph error, neither naming the argument.
-- G21: minor (deferred): chains_from_strips ignores root_hint when root_attribute is also given, without saying so.
-- G21: minor (deferred): hair_root_distance is the sample's index share, so a root moved far onto the scalp makes it differ a little from the length share the docstring states.
-- G22: minor (deferred): locomotion with a cadence (or speed with a stride) small enough to overflow round() raises OverflowError, not a ValueError naming it.
-- G22: minor (deferred): save_pose's asset flag is not type-checked ("no" counts as True); weight given a string raises ValueError where TypeError is usual.
-- G22: minor (deferred): test gaps — templates at 24 fps and a user-given JUMP length, TURN's feet planted, block on Euler bones, a rolled rig and fps rounding collisions, foot_lock after the detect_contacts change.
-- G23: minor (deferred): a digital-silence WAV returns [] (loudness is relative to the file's own peak) and dither-only audio reads as speech; a file shorter than one 25 ms window returning [] is undocumented.
-- G23: minor (deferred): "used"/"using" take the stem "us" before "use" in _inflected (AH S T for Y UW Z D).
-- G23: minor (deferred): key()'s docstring lacks :param lines for start_frame, intensity, smoothing and min_hold, and does not list non-numeric arguments under TypeError.
-- G23: minor (deferred): if assigning the action slot raised after the action was assigned, the replaced action would stay unassigned and new animation_data would remain (hardening; no known trigger).
-- G24: minor (deferred): stairs step count is unbounded and STRAIGHT side faces grow as n^2 (stairs(1, 100, 100) is 556 steps, ~310k quads).
-- G24: minor (deferred): a per-point scale/radius list measured after a repeated closing point is trimmed (N+1 values for an N+1-point closed path is refused, naming the argument).
-- G24: minor (deferred): numpy integer/float32 scalars are refused for whole/number arguments (segments, steps, sides...); MCP callers send JSON numbers.
-- G24: minor (deferred): a failure inside collection.objects.link in finish() would leak the object and mesh.
-- G24: minor (deferred): docs — open loft/sweep sheets face by input order (say so), and SPIRAL steps are one-riser slabs, not blocks to the ground (the stairs docstring overstates it); both for T83's docs pass.
-- Final: minor (deferred): validate_gap4_mcp.py marks a character passed whenever its job returned a dict, so a regression in an ingest step (not the expected rig refusal) would still exit 0.
+All 43 were fixed on feat/gap-list-4 on 2026-12-04, before the merge to main: each line names its commit,
+with tests that failed first. The rulings made while fixing them follow the list.
+
+- G16: minor (fixed in da62c941): _stop_all at exit does not stop queued jobs from starting (PDEATHSIG still ends them on Linux).
+- G16: minor (fixed in da62c941): a relative BLENDER_AGENT_JOBS_DIR or XDG_CACHE_HOME breaks jobs (code path and AGENT_JOB_DIR stay relative to the job's cwd).
+- G16: minor (fixed in da62c941): ensure_bridge holds its lock through the up-to-60 s startup poll, so a concurrent agent_bridge(status) waits.
+- G16: minor (fixed in da62c941): _pump's running count goes stale when a spawn fails and the nested _finish starts more jobs (can exceed MAX_JOBS on intermittent spawn failure).
+- G17: minor (fixed in d0c43fd8): a decorated function returning another decorated function's Result keeps the inner source name and skips the outer nested wrapping (_wrap returns an existing Result as is).
+- G17: minor (fixed in d0c43fd8): _wrap copies nested dicts, so identity between parts of one result (verify()["failed"][0] is a checks entry) is lost; node_types now copies its cached dict per call (also protects the cache).
+- G17: minor (fixed in d0c43fd8): _wrap/_check build a source string per list element; cheap for the small declared lists, lazily built names would remove it.
+- G17: minor (fixed in d0c43fd8): mocap/retarget.py:230 calls ch_t.bones() once per bone (pre-existing O(n^2), now with a Result copy per call); hoist it.
+- G17: minor (fixed in d0c43fd8): script.args — a usage error prints no ERROR line (only stderr usage, exit 2); an option named "reset" collides with main(reset=); tuple defaults parse as str; --scale nan accepted.
+- G17: minor (fixed in d0c43fd8): image.to_blender reusing a name that belongs to a Render Result / Viewer image would fail on source=GENERATED; a reused image keeps its old alpha_mode and packed file.
+- G17: minor (fixed in d0c43fd8): image text drawing leaves font 0's size/colour/position changed (the UI sets them before each draw).
+- G18: minor (fixed in d2e6fef5): sheet panels' bad view/mode errors don't name the panel or suggest; compare/poses take a bare string for views and iterate its characters ("unknown view 'f'").
+- G18: minor (fixed in d2e6fef5): _panel_state with a negative fractional frame (-1.5) errors in frame_set (int() rather than floor).
+- G18: minor (fixed in d2e6fef5): _mcp.snapshot's docstring and agent_snapshot's text describe wire_skipped as edge-count only; agent_snapshot drops wire_notes.
+- G18: minor (fixed in d2e6fef5): split_sheet's panel-count error lists no column ranges and does not mention background/tolerance.
+- G18: minor (fixed in d2e6fef5): a reference mapping with both "side" and "right" keys keeps the later silently; _mcp.reference_match splits a bare-string views into characters.
+- G18: minor (fixed in d2e6fef5): _mcp.qa_sheet does not type-check objects/armature entries (a non-string reaches bpy.data.objects.get as a TypeError not naming the argument).
+- G19: minor (fixed in acdfb4ac): auto_seams reads matrix_world as last evaluated: scale set in the same script without view_layer.update() is not seen (as across the package).
+- G19: minor (fixed in acdfb4ac): (b) per-trial full-mesh charts() and (c) folded()'s O(B^2) boundary test — ~2 s of a 165 s run on 8k faces; SLIM unwraps dominate.
+- G19: minor (fixed in acdfb4ac): (d) each trial unwraps its island alone at 200 SLIM iterations (~2.9 s per call on the 8k Suzanne); fewer iterations for scoring, full for the kept one, would cut that.
+- G20: minor (fixed in ea5df17c): import_mesh leaves the importer's 0-user data-blocks (lights, armatures, actions) when it raises, and the actions of armatures it removes; they go on save.
+- G20: minor (fixed in ea5df17c): a rolled-back step can leave the PNGs it wrote in out_dir (transfer for an earlier final, delight, the check sheet).
+- G20: minor (fixed in ea5df17c): uv.unwrap keeps the UVs auto_seams wrote when pack raises after it (the pipeline rolls it back).
+- G20: minor (fixed in ea5df17c): the check step takes finals[0]; empty finals (not reachable now) would fail it with IndexError.
+- G21: minor (fixed in 2c8be44c): a cyclic spline's closing segment is dropped from its guide, and one single-point spline makes guides() refuse the whole curve object.
+- G21: minor (fixed in 2c8be44c): the segment count is unbounded (segment_length or width of 1e-6 on a 1 m guide makes a million segments) — a cap naming segment_length would stop a units slip from hanging the call.
+- G21: minor (fixed in 2c8be44c): with a scalp each sample runs four nearest-point queries in Python (tens of microseconds each): a 100k-sample hair set takes tens of seconds.
+- G21: minor (fixed in 2c8be44c): a scalp or head with a zero scale raises LinAlgError, and an object outside the view layer Blender's depsgraph error, neither naming the argument.
+- G21: minor (fixed in 2c8be44c): chains_from_strips ignores root_hint when root_attribute is also given, without saying so.
+- G21: minor (fixed in 2c8be44c): hair_root_distance is the sample's index share, so a root moved far onto the scalp makes it differ a little from the length share the docstring states.
+- G22: minor (fixed in 13fbdbad): locomotion with a cadence (or speed with a stride) small enough to overflow round() raises OverflowError, not a ValueError naming it.
+- G22: minor (fixed in 13fbdbad): save_pose's asset flag is not type-checked ("no" counts as True); weight given a string raises ValueError where TypeError is usual.
+- G22: minor (fixed in 13fbdbad): test gaps — templates at 24 fps and a user-given JUMP length, TURN's feet planted, block on Euler bones, a rolled rig and fps rounding collisions, foot_lock after the detect_contacts change.
+- G23: minor (fixed in 627fdbf4): a digital-silence WAV returns [] (loudness is relative to the file's own peak) and dither-only audio reads as speech; a file shorter than one 25 ms window returning [] is undocumented.
+- G23: minor (fixed in 627fdbf4): "used"/"using" take the stem "us" before "use" in _inflected (AH S T for Y UW Z D).
+- G23: minor (fixed in 627fdbf4): key()'s docstring lacks :param lines for start_frame, intensity, smoothing and min_hold, and does not list non-numeric arguments under TypeError.
+- G23: minor (fixed in 627fdbf4): if assigning the action slot raised after the action was assigned, the replaced action would stay unassigned and new animation_data would remain (hardening; no known trigger).
+- G24: minor (fixed in c4166920): stairs step count is unbounded and STRAIGHT side faces grow as n^2 (stairs(1, 100, 100) is 556 steps, ~310k quads).
+- G24: minor (fixed in c4166920): a per-point scale/radius list measured after a repeated closing point is trimmed (N+1 values for an N+1-point closed path is refused, naming the argument).
+- G24: minor (fixed in c4166920): numpy integer/float32 scalars are refused for whole/number arguments (segments, steps, sides...); MCP callers send JSON numbers.
+- G24: minor (fixed in c4166920): a failure inside collection.objects.link in finish() would leak the object and mesh.
+- G24: minor (fixed in 3afefafe): docs — open loft/sweep sheets face by input order (say so), and SPIRAL steps are one-riser slabs, not blocks to the ground (the stairs docstring overstates it); both for T83's docs pass.
+- Final: minor (fixed in 9b0cd17b): validate_gap4_mcp.py marks a character passed whenever its job returned a dict, so a regression in an ingest step (not the expected rig refusal) would still exit 0.
+
+### Rulings while fixing them
+
+- G19: Ruling: the shortlist (rank the trials on quick unwraps, finish the best 2) runs only for islands over 500 faces — ungated it broke test_unwrap_packs_and_density (78 overlaps) and test_pipeline_on_synthetic_generated_mesh (10): quick ranking is unsure on small islands — cost if wrong: a smaller speedup (8k Suzanne 83.0 → 75.4 s, same report).
+- G20: Ruling: a failed ingest step deletes only the image files it added (.png .exr .jpg .jpeg .tga .tif .tiff) in out_dir, never files that were there before (those it rewrote are named in the warning) — cost if wrong: a non-image file a failed step wrote stays.
+- G21: Ruling: a scalp or head object outside the view layer is read without its modifiers, with a printed note, not an error (5.3's evaluated_get returns the original there) — cost if wrong: a caller wanting a hard stop sees only a note.
+- G21: Ruling: root_hint with root_attribute raises ValueError (contradictory input) — cost if wrong: a script passing both breaks with a clear message.
+- G21: Ruling: UV v follows hair_root_distance's length share too (the existing test pins v == distance) — cost if wrong: v differs from the index share by the root's move.
+- G22: Ruling: "fps rounding collisions" read as a template's keys rounded onto one frame: only JUMP collides (below 8 fps, its 8-frame floor), now a refused call that leaves nothing — cost if wrong: block's subframe rescale was meant, which cannot collide.
+- G23: Ruling: an absolute silence floor at -70 dBFS RMS (16-bit dither is about -92) — cost if wrong: speech recorded under -70 dBFS reads as REST.
+- G24: Ruling: one cap of 300 steps for both stair kinds (300 straight steps: ~91k faces, 1.4 s; a spiral grows linearly but shares the rule) — cost if wrong: a spiral over 300 steps (a 54 m tower) is built as two flights.
+- G24: Ruling: a value for a repeated closing point is taken only when it equals the first point's; a different one is refused naming both — cost if wrong: a caller who meant a seam of two sizes gets an error, not a silently dropped value.
+- Final: Ruling: the known rig refusal is recognised by the step's "RuntimeError: 'rig' failed: ValueError: " start and markers_from_mesh's advice "give markers_from_mesh the body mesh alone"; a match skipped for want of a concept image passes — cost if wrong: rewording that advice turns the validation red until KNOWN_REFUSAL follows it.
