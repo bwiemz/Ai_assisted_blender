@@ -74,6 +74,8 @@ _MODIFIER = "AgentOutline"
 _LIGHT_NODE = "Light"
 _SETTINGS_KEY = "agent_toon"
 _ORIGINAL_KEY = "agent_toon_original"
+#: On suns ``light`` made: the toon light a new ``AgentToon`` group follows.
+_LIGHT_KEY = "agent_toon_light"
 #: Point attribute the outline modifier writes from ``face_group``, read by the toon material.
 FACE_ATTRIBUTE = "agent_toon_face"
 #: Bumped when a shared group's nodes change, so an older group in a file is rebuilt.
@@ -193,8 +195,11 @@ class ToonSettings:
         for field, value in fix.items():
             object.__setattr__(self, field, value)
 
+    @returns("base_color", "ilm", "sdf", "uv_map", "face_group", "sdf_mirror_u", "forward", "up", "shadow_tint",
+             "shadow_softness", "specular_size", "rim", "ramp_tints", "outline_width", "outline_color",
+             "outline_attribute", "highlight", "highlight_uv", "alpha_attribute", "hair_shadow", "draw_over")
     def to_dict(self) -> dict[str, Any]:
-        """The settings as plain JSON types (tuples become lists)."""
+        """The settings as plain JSON types (tuples become lists): every field, by name."""
         def plain(value: object) -> object:
             if isinstance(value, tuple):
                 return [plain(v) for v in cast(tuple[object, ...], value)]
@@ -531,19 +536,43 @@ def _is_sun(obj: bpy.types.Object) -> bool:
     return isinstance(data, bpy.types.Light) and data.type == 'SUN'
 
 
-def _light_object(name: str) -> bpy.types.Object | None:
-    obj = bpy.data.objects.get(name)
-    return obj if obj is not None and _is_sun(obj) else None
+def _made_sun() -> bpy.types.Object | None:
+    """A sun ``light`` made (``AgentToonLight`` first, then by name), or None."""
+    suns = [o for o in bpy.data.objects if _is_sun(o) and (o.get(_LIGHT_KEY) or o.name == "AgentToonLight")]
+    return min(suns, key=lambda o: (o.name != "AgentToonLight", o.name), default=None)
+
+
+def _toon_sun() -> bpy.types.Object | None:
+    """The sun the toon materials follow: the one the ``AgentToon`` group's drivers read, else
+    one ``light`` made, or None."""
+    group = _ours(_GROUP, "ShaderNodeTree")
+    data = group.animation_data if group is not None else None
+    for curve in data.drivers if data is not None else ():
+        driver = curve.driver
+        target = driver.variables[0].targets[0].id if driver is not None and len(driver.variables) else None
+        if isinstance(target, bpy.types.Object) and _is_sun(target):
+            return target
+    return _made_sun()
+
+
+def _toon_light_direction() -> Vec3:
+    """Toward the toon sun (its +Z axis, as the drivers read it), or the default direction."""
+    sun = _toon_sun()
+    if sun is None:
+        return _DEFAULT_LIGHT
+    evaluated = sun.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    axis = (evaluated.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
+    return (axis.x, axis.y, axis.z) if axis.length > 0.5 else _DEFAULT_LIGHT
 
 
 def _toon_group(created: list[bpy.types.ID]) -> bpy.types.NodeTree:
     group = _ours(_GROUP, "ShaderNodeTree")
     if group is not None:
         return group
+    sun = _made_sun()
     group = _new_group(_GROUP, "ShaderNodeTree", _TOON_SOCKETS)
     created.append(group)
     _ = build_node_tree(group, _toon_spec())
-    sun = _light_object("AgentToonLight")
     if sun is not None:
         _drive(group, sun)
     return group
@@ -705,10 +734,15 @@ def setup(obj: bpy.types.Object, settings: ToonSettings | Mapping[str, Any] | No
     :return: The settings used: ``outline_attribute`` is None when the mesh has no colour
         attribute of that name.
     :raises TypeError: If ``obj`` is not a mesh object, or for a field of the wrong type.
-    :raises ValueError: For a value out of range, or an image, UV map or vertex group that does not
-        exist, naming the field. Nothing is changed then.
+    :raises ValueError: For a value out of range, an image, UV map or vertex group that does not
+        exist, naming the field, or a mesh other objects share (its materials are theirs too).
+        Nothing is changed then.
     """
     obj = _mesh_object(obj)
+    sharing = sorted(o.name for o in bpy.data.objects if o.data is obj.data and o is not obj)
+    if sharing:
+        raise ValueError(f"obj: {obj.name!r} shares its mesh with {', '.join(map(repr, sharing))}, whose materials "
+                         "setup would change too: make it single user first")
     resolved = _check(obj, _resolve(obj, settings, overrides))
     mesh = cast(bpy.types.Mesh, obj.data)
     created: list[bpy.types.ID] = []
@@ -818,6 +852,7 @@ def light(direction: Sequence[float] = _DEFAULT_LIGHT, *, name: str = "AgentToon
         scene = bpy.context.scene
         assert scene is not None
         scene.collection.objects.link(sun)
+    sun[_LIGHT_KEY] = True
     sun.rotation_mode = 'XYZ'
     sun.rotation_euler = aim.to_track_quat('Z', 'Y').to_euler()
     _drive(_toon_group([]), sun)
@@ -972,7 +1007,7 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
     return np.clip(shaded, 0.0, 1.0), normals
 
 
-def shade(gbuffer: GBuffer, *, light: Sequence[float] = _DEFAULT_LIGHT) -> npt.NDArray[np.uint8]:
+def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None) -> npt.NDArray[np.uint8]:
     """
     Shade a visibility buffer (``snapshot.gbuffer``) as the toon material does in EEVEE (the
     formulas in this module's docstring), each object from ``settings_of`` or, when it is not
@@ -983,10 +1018,11 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] = _DEFAULT_LIGHT) -> npt.N
     least a pixel) in ``outline_color``. Face shading needs the buffer made with
     ``attributes=(FACE_ATTRIBUTE,)``; without it faces shade by N·L. Missing images are left out.
 
-    :param light: Toward the light, in world space.
+    :param light: Toward the light, in world space. Default: toward the sun the toon materials
+        follow (``light``), else ``(0.4, -0.6, 0.7)``.
     :return: (H, W, 4) 8-bit sRGB, rows bottom first, ``snapshot.BACKGROUND`` where nothing is drawn.
     """
-    light_dir = _unit(np.array(_vec3(light, "light"), dtype=np.float64))
+    light_dir = _unit(np.array(_vec3(_toon_light_direction() if light is None else light, "light"), dtype=np.float64))
     height, width = gbuffer.tri.shape
     # The camera's +Z, toward the viewer, in world space.
     view_dir = _unit(np.array(gbuffer.view_matrix.inverted(), dtype=np.float64)[:3, 2])
@@ -1068,8 +1104,12 @@ def light_sweep(objects: Iterable[bpy.types.Object | str], *, azimuths: Sequence
 
 
 def _geometry_objects(objects: Iterable[bpy.types.Object | str]) -> list[bpy.types.Object]:
+    if isinstance(objects, (str, bytes)) or not isinstance(objects, Iterable):  # pyright: ignore[reportUnnecessaryIsInstance] (callers send any JSON)
+        raise TypeError(f"objects must be a list of objects or names, not {shown(objects)}")
     result: list[bpy.types.Object] = []
-    for item in objects:
+    for item in cast(Iterable[object], objects):
+        if not isinstance(item, (str, bpy.types.Object)):
+            raise TypeError(f"objects must hold objects or names, not {shown(item)}")
         obj = bpy.data.objects.get(item) if isinstance(item, str) else item
         if obj is None:
             raise ValueError(f"objects: there is no object {item!r}")
@@ -1091,16 +1131,18 @@ def render_eevee(objects: Iterable[bpy.types.Object | str], *, view: str = "fron
 
     :param light: Toward the light, in world space: the toon sun is turned there for the render
         and back afterwards. Default: as it is.
-    :param filepath: Also keep the PNG here.
+    :param filepath: Also keep the PNG here (this path, with no extension added).
     :return: (size, size, 4) 8-bit sRGB with alpha, rows bottom first, or None.
     """
     objs = _geometry_objects(objects)
+    if filepath is not None and not isinstance(cast(object, filepath), str):
+        raise TypeError(f"filepath must be a path or None, not {shown(filepath)}")
     pixels = whole(size, "size", low=16, high=4096)
     aim = None if light is None else Vector(_vec3(light, "light")).normalized()
     lo, hi = bounds(objs)
     view_matrix, projection = view_matrices(lo, hi, view)
 
-    sun = _light_object("AgentToonLight")
+    sun = _toon_sun()
     group = _ours(_GROUP, "ShaderNodeTree")
     restore: list[tuple[Any, str, Any]] = []
     if aim is not None and sun is not None:
@@ -1148,6 +1190,7 @@ def render_eevee(objects: Iterable[bpy.types.Object | str], *, view: str = "fron
         render.image_settings.color_mode = 'RGBA'
         render.image_settings.color_depth = '8'
         render.filepath = path
+        render.use_file_extension = False  # the file is the path given, .png or not
         view_settings = scene.view_settings
         assert view_settings is not None
         # The stub lists only some view transforms and looks.

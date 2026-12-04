@@ -262,8 +262,9 @@ def view_pixels(
     :param wire: Draw mesh edges on top (depth tested), except on meshes whose edges are shorter
         than ``WIRE_MIN_EDGE_PX`` on screen (the median), or more than the view has pixels:
         their wire would cover them, so they are drawn shaded only.
-    :param light: For TOON: the direction toward the light, in world space (default
-        ``agent.toon``'s). TOON draws no wire: its outlines are its own.
+    :param light: For TOON: the direction toward the light, in world space (default: toward
+        the sun the toon materials follow, as ``agent.toon.shade``). TOON draws no wire: its
+        outlines are its own.
     :return: uint8 array of shape (size, size, 4), rows bottom first (Blender pixel order).
     """
     return _render(objects, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map, light=light)[0]

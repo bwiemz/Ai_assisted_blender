@@ -13,7 +13,7 @@ import os
 import tempfile
 import unittest
 from collections.abc import Sequence
-from typing import override
+from typing import Any, cast, override
 
 import agent
 import bpy
@@ -410,3 +410,66 @@ class ToonViewTest(unittest.TestCase):
         self.assertEqual(int(px[0, 0, 3]), 0, "film is transparent")
         self.assertEqual((len(bpy.data.scenes), set(bpy.data.objects.keys())), (scenes, objects))
         self.assertEqual((len(bpy.data.cameras), set(bpy.data.images.keys())), (cameras, images))
+
+    def test_render_eevee_filepath_as_given(self) -> None:
+        obj = sphere()
+        _ = agent.toon.setup(obj)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "toon_render")  # no .png
+            px = agent.toon.render_eevee([obj], size=32, filepath=path)
+            if px is None:
+                self.skipTest("no GPU context for EEVEE here")
+            self.assertEqual(sorted(os.listdir(folder)), ["toon_render"])
+
+    def test_render_eevee_bad_input(self) -> None:
+        obj = sphere()
+        with self.assertRaisesRegex(TypeError, "objects"):
+            _ = agent.toon.render_eevee(cast(Any, [3]))
+        with self.assertRaisesRegex(TypeError, "objects"):
+            _ = agent.toon.render_eevee(cast(Any, obj.name))
+        with self.assertRaisesRegex(TypeError, "filepath"):
+            _ = agent.toon.render_eevee([obj], filepath=cast(Any, 5))
+
+    def test_shade_follows_the_toon_light(self) -> None:
+        obj = sphere(32, 16)
+        bpy.ops.object.shade_smooth()
+        _ = agent.toon.setup(obj, shadow_softness=0.0)
+        _ = agent.toon.light((1.0, 0.0, 0.0), name="Key")
+        buffer = agent.snapshot.gbuffer([obj], "front", size=64)
+        followed = agent.toon.shade(buffer)
+        np.testing.assert_array_equal(followed, agent.toon.shade(buffer, light=(1.0, 0.0, 0.0)))
+        self.assertFalse(np.array_equal(followed, agent.toon.shade(buffer, light=(-1.0, 0.0, 0.0))))
+        # The TOON view shades the same way.
+        np.testing.assert_array_equal(agent.snapshot.view_pixels([obj], "front", "TOON", size=64), followed)
+
+
+class ToonSharingTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_shared_mesh_refused(self) -> None:
+        first = sphere()
+        material = bpy.data.materials.new("Paint")
+        mesh = first.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        mesh.materials.append(material)
+        second = bpy.data.objects.new("Twin", mesh)
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.collection.objects.link(second)
+        with self.assertRaisesRegex(ValueError, "Twin"):
+            _ = agent.toon.setup(first)
+        self.assertIs(second.material_slots[0].material, material)
+        self.assertIsNone(agent.toon.settings_of(first))
+        self.assertIsNone(first.modifiers.get("AgentOutline"))
+
+    def test_new_group_follows_a_named_light(self) -> None:
+        key = agent.toon.light((1.0, 0.0, 0.0), name="Key")
+        bpy.data.node_groups.remove(bpy.data.node_groups["AgentToon"])
+        obj = sphere()
+        _ = agent.toon.setup(obj)
+        group = bpy.data.node_groups["AgentToon"]
+        assert group.animation_data is not None
+        targets = {d.driver.variables[0].targets[0].id for d in group.animation_data.drivers if d.driver}
+        self.assertEqual(targets, {key})
