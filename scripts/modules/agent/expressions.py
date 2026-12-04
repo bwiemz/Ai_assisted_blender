@@ -30,6 +30,7 @@ import numpy.typing as npt
 from mathutils.bvhtree import BVHTree
 
 from ._numbers import number, shown, whole
+from ._result import returns
 from .eyes import IRIS_RADIUS
 from .eyes import texture as eye_texture
 from .schema import suggest
@@ -134,6 +135,7 @@ def _colour(value: object, field: str) -> npt.NDArray[np.float64]:
     return np.array([number(c, f"{field}[{i}]", low=0.0, high=1.0) for i, c in enumerate(items[:3])])
 
 
+@returns(*EYE_CELLS)
 def eye_cells(size: int = 256, *, lid_color: Sequence[float] = _LID, **texture_args: Any
               ) -> dict[str, npt.NDArray[np.float32]]:
     """
