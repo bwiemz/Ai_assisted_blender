@@ -20,7 +20,10 @@ The steps:
   range of motion, and a match against ``concept_<name>_front.png`` when it is in the assets
   folder. One job runs at a time (``BLENDER_AGENT_MAX_JOBS=1``: the others queue), as the
   ingest's memory asks. Recorded: the states and progress as polled, the live session's answer
-  time while the jobs run, and the job's own steps.
+  time while the jobs run, and the job's own steps. A character passes when its job is DONE and
+  each of its steps is ok, but for a known limit (Task 83): an ingest stopped at its rig step by
+  hair or a cape beside the arms (``KNOWN_REFUSAL``), its walk and poses skipped for want of a rig,
+  and a match skipped for want of a concept image. Any other failure is listed in ``problems``.
 
 ``assets_dir`` is read, never written: give scratch copies. Results go to
 ``out_dir/results_mcp.json``; the jobs' sheets and snapshots to ``out_dir/<name>/``, their
@@ -36,7 +39,7 @@ import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -48,6 +51,11 @@ CHARACTERS = {"lyra": "Lyra_raw.glb", "kaelen": "Kaelen_raw.glb"}
 FINISHED = {"DONE", "FAILED", "CANCELLED", "TIMED_OUT"}
 #: Seconds between status polls, and between live calls timed while jobs run.
 POLL, LIVE_EVERY = 2.0, 30.0
+#: The start and the advice of the rig refusal an ingest may stop at (Task 83's known limit): a
+#: character with hair or a cape beside the arms needs the body mesh alone to rig.
+KNOWN_REFUSAL = ("RuntimeError: 'rig' failed: ValueError: ", "give markers_from_mesh the body mesh alone")
+#: The steps ``validate_gap4.character`` records for a character, as ``<name>_<step>``.
+STEPS = ("ingest", "walk", "poses", "match")
 
 
 def job_code(name: str, source: Path, out: Path, concept: Path | None) -> str:
@@ -55,6 +63,39 @@ def job_code(name: str, source: Path, out: Path, concept: Path | None) -> str:
     return (f"import sys\nsys.path.insert(0, {str(TOOLS)!r})\nimport validate_gap4\n"
             f"result = validate_gap4.character({name!r}, {str(source)!r}, {str(out)!r}, "
             f"concept={str(concept) if concept else None!r})\n")
+
+
+def job_problems(name: str, steps: object) -> list[str]:
+    """
+    What keeps a character's job result ``steps`` from passing, empty when nothing does: every
+    step must be ok, but an ingest stopped by ``KNOWN_REFUSAL`` (its walk and poses then skipped)
+    and a match skipped for want of a concept image.
+    """
+    if not isinstance(steps, dict):
+        return [f"the job returned {type(steps).__name__}, not its steps"]
+    found = cast(dict[str, object], steps)
+    problems: list[str] = []
+    refused = False
+    for step in STEPS:
+        key = f"{name}_{step}"
+        entry = found.get(key)
+        if not isinstance(entry, dict):
+            problems.append(f"{key}: missing")
+            continue
+        record = cast(dict[str, object], entry)
+        status = record.get("status")
+        why = str(record.get("error") or record.get("reason") or "")
+        if status == "ok":
+            continue
+        start, advice = KNOWN_REFUSAL
+        if step == "ingest" and status == "failed" and why.startswith(start) and advice in why:
+            refused = True
+            continue
+        if status == "skipped" and ((step in ("walk", "poses") and refused)
+                                    or (step == "match" and why == "no concept image")):
+            continue
+        problems.append(f"{key}: {status}: {why}")
+    return problems
 
 
 async def no_window(session: ClientSession, port: int) -> dict[str, Any]:
@@ -127,7 +168,8 @@ async def run_jobs(session: ClientSession, assets: Path, out: Path, names: Seque
         entry["state"] = result.get("state")
         entry["error"] = result.get("error")
         entry["steps"] = result.get("result")
-        entry["passed"] = entry["state"] == "DONE" and isinstance(entry["steps"], dict)
+        entry["problems"] = job_problems(name, entry["steps"])
+        entry["passed"] = entry["state"] == "DONE" and not entry["problems"]
     return entries
 
 

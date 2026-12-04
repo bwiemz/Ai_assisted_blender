@@ -18,7 +18,8 @@
     "tools/agent/typing",
     "tools/agent/mcp_server",
     "tools/agent/mcp_smoke.py",
-    "tools/agent/validate_gap4_mcp.py"
+    "tools/agent/validate_gap4_mcp.py",
+    "tools/agent/test_validate_gap4_mcp.py"
   ],
   "extraPaths": ["tools/agent/typing", "scripts/addons_core", "tests/python/agent"],
   "stubPath": "tools/agent/stubs",

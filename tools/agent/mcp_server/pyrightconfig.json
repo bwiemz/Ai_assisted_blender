@@ -5,7 +5,8 @@
     "blmcp/tools/agent_tools.py",
     "blmcp/tools_helpers/agent_call.py",
     "../mcp_smoke.py",
-    "../validate_gap4_mcp.py"
+    "../validate_gap4_mcp.py",
+    "../test_validate_gap4_mcp.py"
   ],
   "extraPaths": [".."],
   "pythonVersion": "3.13",
