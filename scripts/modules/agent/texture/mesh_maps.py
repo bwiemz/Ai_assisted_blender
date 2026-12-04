@@ -12,7 +12,6 @@ the native core, without Cycles.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
@@ -25,6 +24,7 @@ import numpy.typing as npt
 from mathutils import Matrix
 
 from .._images import data_image
+from .._numbers import finite, shown
 from .._result import returns
 from ._png import write_png
 
@@ -65,8 +65,8 @@ def distance_arg(value: float | str, arg: str) -> float | None:
         if value != "AUTO":
             raise ValueError(f"{arg} must be a distance or 'AUTO', not {value!r}")
         return None
-    if not (math.isfinite(value) and value >= 0.0):
-        raise ValueError(f"{arg} must be finite and not negative, not {value}")
+    if not (finite(value) and value >= 0.0):
+        raise ValueError(f"{arg} must be finite and not negative, not {shown(value)}")
     return float(value)
 
 
@@ -268,8 +268,8 @@ def bake_mesh_maps(
         raise ValueError(f"padding must not be negative, not {padding}")
     cage = distance_arg(cage_extrusion, "cage_extrusion")
     reach = distance_arg(max_distance, "max_distance")
-    if not (math.isfinite(ao_distance) and ao_distance >= 0.0):
-        raise ValueError(f"ao_distance must be finite and not negative, not {ao_distance}")
+    if not (finite(ao_distance) and ao_distance >= 0.0):
+        raise ValueError(f"ao_distance must be finite and not negative, not {shown(ao_distance)}")
     prefix = low_obj.name if name is None else name
 
     with ExitStack() as cleanup:

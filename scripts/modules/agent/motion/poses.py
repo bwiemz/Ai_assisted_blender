@@ -32,7 +32,7 @@ from typing import Any, cast
 import bpy
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-from .._numbers import finite
+from .._numbers import finite, shown
 from .._result import returns
 from ..mocap import _pose
 from ..schema import suggest
@@ -221,9 +221,9 @@ def check_pose(obj: bpy.types.Object, value: object, arg: str = "pose") -> Pose:
             # An int too large to be a float (10**400) is refused below as inf would be.
             floats = tuple(float(cast(float, v)) if finite(cast(float, v)) else math.inf for v in items)
             sizes = (3, 4) if channel == "rotation" else (3,)
-            if len(floats) not in sizes or not all(math.isfinite(v) for v in floats):
+            if len(floats) not in sizes or not all(finite(v) for v in floats):
                 raise ValueError(f"{arg}: {name}.{channel} must be {' or '.join(map(str, sizes))} finite numbers, "
-                                 f"not {floats!r}")
+                                 f"not ({', '.join(shown(v) for v in items)})")
             if (channel == "rotation" and len(floats) == 4 and pose_bones[name].rotation_mode != 'AXIS_ANGLE'
                     and sum(v * v for v in floats) < 1e-12):
                 raise ValueError(f"{arg}: {name}.rotation is a zero quaternion, which is no rotation")
@@ -443,7 +443,7 @@ def apply_pose(armature: bpy.types.Object, pose: str | bpy.types.Action | Mappin
     if isinstance(weight, bool) or not isinstance(weight, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise TypeError(f"weight must be a number, not {weight!r}")
     if not finite(weight):
-        raise ValueError(f"weight must be a finite number, not {weight!r}")
+        raise ValueError(f"weight must be a finite number, not {shown(weight)}")
     target = resolve(obj, pose)
     names = check_bones(obj, bones)
     if mirror:

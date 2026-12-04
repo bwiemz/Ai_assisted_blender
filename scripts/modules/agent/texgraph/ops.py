@@ -20,6 +20,7 @@ import _agent
 import numpy as np
 import numpy.typing as npt
 
+from .._numbers import finite, shown
 from .graph import Context, Image, Input, op
 
 __all__ = ()
@@ -43,9 +44,11 @@ def _image(data: bytes, size: int, channels: int = 1) -> Image:
 
 def _pair(value: Any, where: str) -> tuple[float, float]:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if not finite(value):
+            raise ValueError(f"{where} must be a finite number or 2 of them, not {shown(value)}")
         return float(value), float(value)
     items: list[Any] = list(value) if isinstance(value, Sequence) and not isinstance(value, str) else []
-    if len(items) != 2 or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in items):
+    if len(items) != 2 or not all(isinstance(v, (int, float)) and finite(v) for v in items):
         raise ValueError(f"{where} must be a number or 2 numbers, not {value!r}")
     return float(items[0]), float(items[1])
 
@@ -298,7 +301,7 @@ def _tiles(ctx: Context, _ins: Mapping[str, Image], f: Mapping[str, Any]) -> Ima
     # As many pattern pixels as the stamp covers in the image (within limits), so hard shapes
     # keep hard edges at any size.
     cell = ctx.size / min(int(f["x_count"]), int(f["y_count"])) * float(f["scale"])
-    resolution = int(np.clip(math.ceil(cell), 16, 1024)) if math.isfinite(cell) else 64
+    resolution = int(np.clip(math.ceil(cell), 16, 1024)) if finite(cell) else 64
     return _sample_tiles(ctx, _pattern(str(f["shape"]), float(f["aspect"]), resolution), f)
 
 

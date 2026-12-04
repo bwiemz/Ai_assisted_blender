@@ -29,6 +29,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Quaternion, Vector
 
+from .._numbers import finite, number, shown, whole
 from .._result import returns
 from .builder import _editing, _object_mode  # pyright: ignore[reportPrivateUsage]
 
@@ -54,6 +55,9 @@ _MAX_NAME = 63  # Bone names hold 63 bytes.
 _GLTF = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
 # Blender (x, y, z) -> UE (x, -y, z), metres to centimetres.
 _UE = np.diag([100.0, -100.0, 100.0])
+
+
+_LAST_FRAME = 1048574  # Blender's last frame: the most frames to simulate
 
 
 @dataclass
@@ -112,9 +116,9 @@ def set_colliders(armature_obj: bpy.types.Object, capsules: Sequence[Capsule]) -
     """
     _check_bones(armature_obj, [c.bone for c in capsules])
     for c in capsules:
-        if not (math.isfinite(c.radius) and c.radius > 0.0):
-            raise ValueError(f"capsule of {c.bone!r}: radius must be above 0, not {c.radius}")
-        if not all(math.isfinite(x) for x in (*c.head.to_tuple(), *c.tail.to_tuple())):
+        if not (finite(c.radius) and c.radius > 0.0):
+            raise ValueError(f"capsule of {c.bone!r}: radius must be above 0, not {shown(c.radius)}")
+        if not all(finite(x) for x in (*c.head.to_tuple(), *c.tail.to_tuple())):
             raise ValueError(f"capsule of {c.bone!r}: points must be finite")
     _store_colliders(armature_obj, capsules, {c.bone for c in capsules})
 
@@ -217,7 +221,7 @@ def fit_capsules(
 def _settings(settings: SpringSettings) -> dict[str, Any]:
     gravity = np.array(settings.gravity_dir, dtype=np.float64)
     values = (settings.stiffness, settings.drag, settings.gravity_power, settings.hit_radius)
-    if gravity.shape != (3,) or not (np.isfinite(gravity).all() and all(math.isfinite(v) for v in values)):
+    if gravity.shape != (3,) or not (np.isfinite(gravity).all() and all(finite(v) for v in values)):
         raise ValueError(f"spring settings must be finite, with a 3D gravity_dir: {settings}")
     if min(settings.stiffness, settings.gravity_power, settings.hit_radius) < 0.0:
         raise ValueError(f"stiffness, gravity_power and hit_radius must not be negative: {settings}")
@@ -646,9 +650,8 @@ def simulate_springs(
         raise ValueError(f"{armature_obj.name!r} has no springs (see set_spring)")
     scene = bpy.context.scene
     scene_fps = scene.render.fps / scene.render.fps_base
-    rate = scene_fps if fps is None else float(fps)
-    if frames < 1 or not (math.isfinite(rate) and rate > 0.0):
-        raise ValueError(f"frames must be at least 1 and fps above 0, not {frames} and {fps}")
+    frames = whole(frames, "frames", low=1, high=_LAST_FRAME)
+    rate = scene_fps if fps is None else number(fps, "fps", low=0.0, above=True)
     wind_vector = np.array(wind, dtype=np.float64)
     if wind_vector.shape != (3,) or not np.isfinite(wind_vector).all():
         raise ValueError(f"wind must be a finite 3D vector, not {tuple(wind)}")
@@ -670,8 +673,8 @@ def simulate_springs(
     try:
         for f in range(frames):
             frame = start + f * scene_fps / rate
-            whole = math.floor(frame + 1e-6)
-            scene.frame_set(whole, subframe=max(frame - whole, 0.0))
+            at = math.floor(frame + 1e-6)
+            scene.frame_set(at, subframe=max(frame - at, 0.0))
             colliders = []
             for c in capsules:
                 m = np.array(pose.bones[c.bone].matrix)

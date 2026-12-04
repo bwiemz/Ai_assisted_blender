@@ -15,7 +15,7 @@ from dataclasses import dataclass
 import bpy
 from mathutils import Matrix, Quaternion, Vector
 
-from .._numbers import finite
+from .._numbers import finite, shown
 from ..mocap import _pose, character
 
 
@@ -286,9 +286,9 @@ def check_number(value: object, arg: str, *, low: float = 0.0, high: float = mat
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{arg} must be a number, not {value!r}")
     number = float(value) if finite(value) else math.nan
-    if not math.isfinite(number) or number > high or (number < low if inclusive else number <= low):
+    if not finite(number) or number > high or (number < low if inclusive else number <= low):
         bound = f"{'at least' if inclusive else 'over'} {low:g}" + (f" and at most {high:g}" if high < math.inf else "")
-        raise ValueError(f"{arg} must be {bound}, not {value!r}")
+        raise ValueError(f"{arg} must be {bound}, not {shown(value)}")
     return number
 
 

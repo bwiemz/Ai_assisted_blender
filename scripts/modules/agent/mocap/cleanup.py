@@ -23,6 +23,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Quaternion, Vector
 
+from .._numbers import finite, shown
 from .._result import returns
 from ._pose import (
     MAX_FRAMES,
@@ -68,8 +69,8 @@ def _fps() -> float:
 
 
 def _positive(name: str, value: object) -> float:
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or not (math.isfinite(value) and value > 0):
-        raise ValueError(f"{name} must be a positive number, not {value!r}")
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not (finite(value) and value > 0):
+        raise ValueError(f"{name} must be a positive number, not {shown(value)}")
     return float(value)
 
 
@@ -372,8 +373,8 @@ def smooth(action: bpy.types.Action, *, cutoff: float = 6.0, beta: float = 1.0,
     """
     action = check_action(action)
     cutoff = _positive("cutoff", cutoff)
-    if not isinstance(beta, (int, float)) or isinstance(beta, bool) or not (math.isfinite(beta) and beta >= 0):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
-        raise ValueError(f"beta must be a number >= 0, not {beta!r}")
+    if not isinstance(beta, (int, float)) or isinstance(beta, bool) or not (finite(beta) and beta >= 0):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise ValueError(f"beta must be a number >= 0, not {shown(beta)}")
     fps = _fps()
     quaternions: dict[str, dict[int, Any]] = {}
     work: list[tuple[list[Any], F64]] = []

@@ -31,7 +31,6 @@ angles are in degrees.
 from __future__ import annotations
 
 import inspect
-import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -39,6 +38,7 @@ from typing import Any, cast
 import numpy as np
 import numpy.typing as npt
 
+from .._numbers import finite
 from .._result import returns
 from ..schema import suggest
 
@@ -171,7 +171,7 @@ def describe_ops() -> str:
 
 
 def _number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and finite(value)
 
 
 def _params(graph: Mapping[str, Any], overrides: Mapping[str, Any] | None) -> dict[str, Any]:

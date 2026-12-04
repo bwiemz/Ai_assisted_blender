@@ -41,9 +41,11 @@ import imbuf
 import numpy as np
 import numpy.typing as npt
 
+from ._numbers import shown
 from .schema import suggest
 
 ORIGINS = ("TOP", "BOTTOM")
+_MOST_TEXT_PX = 1024  # the tallest text ``text`` draws
 
 #: The font ``text`` draws with: Blender's interface font, loaded as a font of this module's own.
 _UI_FONT = "Inter.woff2"
@@ -315,8 +317,8 @@ def text(pixels: npt.ArrayLike, text: str, xy: tuple[int, int], *, origin: str, 
     """
     _check_origin(origin)
     _ = _check_str("text", text)
-    if _check_int("size_px", size_px) < 1:
-        raise ValueError(f"size_px must be at least 1, not {size_px}")
+    if not 1 <= _check_int("size_px", size_px) <= _MOST_TEXT_PX:
+        raise ValueError(f"size_px must be 1 to {_MOST_TEXT_PX}, not {shown(size_px)}")
     x, y = _check_pair("xy", xy)
     rgba = np.asarray(color, dtype=np.float32)
     if rgba.shape != (4,):

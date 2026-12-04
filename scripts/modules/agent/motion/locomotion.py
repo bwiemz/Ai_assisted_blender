@@ -91,7 +91,7 @@ def _timing(gait: _Gait, speed: float | None, stride: float | None, cadence: flo
     else:
         length, cause = fps * 120.0 / gait.cadence, f"the gait's cadence {gait.cadence:g}"
     # A tiny cadence or speed can make the length overflow to inf, which round() refuses.
-    count = round(length) if math.isfinite(length) else _MAX_FRAMES + 1
+    count = round(length) if finite(length) else _MAX_FRAMES + 1
     if not 4 <= count <= _MAX_FRAMES:
         raise ValueError(f"{cause} makes a cycle of {length:.4g} frames at {fps:g} fps, out of range (4 to "
                          f"{_MAX_FRAMES}): change the cadence, frames or speed")

@@ -21,7 +21,7 @@ from typing import Any, cast
 import bpy
 import numpy as np
 
-from .._numbers import finite
+from .._numbers import finite, shown
 from .._result import returns
 from ..mocap import _pose
 from .g2p import VISEMES
@@ -47,13 +47,14 @@ ARKIT_VISEMES: dict[str, dict[str, float]] = {
 
 _TOLERANCE = 0.01  # a key within this of the line through its neighbours is dropped
 _LINEAR = 1  # Keyframe.interpolation, as foreach_set takes it
+_LAST_FRAME = 1048574  # Blender's last frame (and minus it, its first)
 
 
 def _number(value: object, arg: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{arg} must be a number, not {value!r}")
     if not finite(value):
-        raise ValueError(f"{arg} must be finite, not {value!r}")
+        raise ValueError(f"{arg} must be finite, not {shown(value)}")
     return float(value)
 
 
@@ -238,6 +239,9 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
     intervals = _track(track, table)
     if isinstance(start_frame, bool) or not isinstance(start_frame, int):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise TypeError(f"start_frame must be a whole number, not {start_frame!r}")
+    if not -_LAST_FRAME <= start_frame <= _LAST_FRAME:
+        raise ValueError(f"start_frame must be one of Blender's frames, {-_LAST_FRAME} to {_LAST_FRAME}, "
+                         f"not {shown(start_frame)}")
     scene = bpy.context.scene
     rate = scene.render.fps / scene.render.fps_base if fps is None else _positive(fps, "fps")
     strength = _positive(intensity, "intensity")

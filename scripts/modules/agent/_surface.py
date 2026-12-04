@@ -18,6 +18,8 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from ._numbers import finite, shown
+
 Array = npt.NDArray[np.float64]
 
 
@@ -32,9 +34,9 @@ def vector3(what: str, value: object, *, nonzero: bool = False) -> Array:
 
 
 def number(what: str, value: object, *, positive: bool = False) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not finite(value) \
             or (positive and value <= 0):
-        raise ValueError(f"{what} must be a {'positive ' if positive else ''}number, not {value!r}")
+        raise ValueError(f"{what} must be a {'positive ' if positive else ''}number, not {shown(value)}")
     return float(value)
 
 

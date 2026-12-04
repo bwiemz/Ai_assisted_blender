@@ -35,7 +35,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils.bvhtree import BVHTree
 
-from ._numbers import finite
+from ._numbers import finite, shown
 from ._result import returns
 
 Array = npt.NDArray[np.float64]
@@ -48,11 +48,12 @@ KINDS = ("RIBBON", "CLUMP")
 _DENSE = 16  # Catmull-Rom samples per guide segment, before the even resampling.
 #: The most segments one ``strands`` call cuts its guides into (a units slip, not a hair set).
 _MOST_SEGMENTS = 1_000_000
+_MOST_SIDES = 64  # a clump's most corners around
 
 
 def _number(name: str, value: object, *, low: float | None = None, above: float | None = None) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not finite(value):
-        raise ValueError(f"{name} must be a finite number, not {value!r}")
+        raise ValueError(f"{name} must be a finite number, not {shown(value)}")
     number = float(value)
     if low is not None and number < low:
         raise ValueError(f"{name} must be at least {low}, not {value!r}")
@@ -495,8 +496,8 @@ def strands(
     if (profile[:-1] <= 0.0).any() or (len(profile) == 1 and profile[0] <= 0.0):
         raise ValueError(f"width_profile must be positive except at the tip, not {tuple(width_profile)!r}")
     depth = _number("thickness", thickness, above=0.0)
-    if isinstance(sides, bool) or not isinstance(sides, int) or sides < 3:  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise ValueError(f"sides must be an int of 3 or more, not {sides!r}")
+    if isinstance(sides, bool) or not isinstance(sides, int) or not 3 <= sides <= _MOST_SIDES:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueError(f"sides must be an int of 3 to {_MOST_SIDES}, not {shown(sides)}")
     step = root_width if segment_length is None else _number("segment_length", segment_length, above=0.0)
     turn = math.radians(_number("twist", twist))
     gap = _number("offset", offset, low=0.0)

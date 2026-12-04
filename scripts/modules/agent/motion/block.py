@@ -26,7 +26,7 @@ import bpy
 import numpy as np
 from mathutils import Quaternion
 
-from .._numbers import finite
+from .._numbers import finite, shown
 from ..mocap import _pose
 from .poses import (
     Pose,
@@ -79,7 +79,7 @@ def _number(value: object, arg: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{arg} must be a number, not {value!r}")
     if not finite(value):
-        raise ValueError(f"{arg} must be a finite number, not {value!r}")
+        raise ValueError(f"{arg} must be a finite number, not {shown(value)}")
     return float(value)
 
 

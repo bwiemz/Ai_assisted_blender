@@ -26,6 +26,7 @@ from typing import Any, TypeGuard
 import bpy
 import numpy as np
 
+from .._numbers import finite, shown
 from .._result import returns
 from ..schema import SchemaError, build_node_tree, suggest
 
@@ -128,7 +129,7 @@ class Mask:
         if self.kind == "PROCEDURAL" and self.source not in PROCEDURALS:
             raise ValueError(f"unknown procedural {self.source!r}{suggest(self.source, PROCEDURALS)}")
         low, high = (float(v) for v in self.levels)
-        if not (math.isfinite(low) and math.isfinite(high) and low != high):
+        if not (finite(low) and finite(high) and low != high):
             raise ValueError(f"mask levels must be two different finite values, not {self.levels}")
         self.levels = (low, high)
 
@@ -162,14 +163,14 @@ def _color(value: object, what: str) -> list[float]:
     if numbers is None:
         raise ValueError(f"{what} must be 3 or 4 numbers (linear RGB[A]), not {value!r}")
     rgba = numbers + ([1.0] if len(numbers) == 3 else [])
-    if not all(math.isfinite(v) for v in rgba):
+    if not all(finite(v) for v in rgba):
         raise ValueError(f"{what} must be finite, not {value!r}")
     return rgba
 
 
 def _float(value: object, what: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
-        raise ValueError(f"{what} must be a finite number, not {value!r}")
+    if isinstance(value, bool) or not isinstance(value, int | float) or not finite(value):
+        raise ValueError(f"{what} must be a finite number, not {shown(value)}")
     return float(value)
 
 
@@ -178,7 +179,7 @@ def _normal(value: object, what: str) -> list[float]:
     if xyz is None:
         raise ValueError(f"{what} must be a tangent-space normal (x, y, z), not {value!r}")
     length = math.sqrt(sum(v * v for v in xyz))
-    if not (math.isfinite(length) and length > 0.0 and xyz[2] > 0.0):
+    if not (finite(length) and length > 0.0 and xyz[2] > 0.0):
         raise ValueError(f"{what} must be finite, non-zero and point out of the surface (z > 0), not {value!r}")
     return [v / length for v in xyz]
 

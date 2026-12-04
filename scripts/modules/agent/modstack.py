@@ -38,6 +38,7 @@ from typing import Any, Literal, cast
 import bpy
 import numpy as np
 
+from ._numbers import finite, shown
 from ._result import returns
 from .schema import build_node_tree
 
@@ -146,10 +147,10 @@ def _check_value(op: str, key: str, value: object) -> Any:
     spec = _PARAMS[op][key]
     where = f"{op} {key}"
     if spec.kind in ("float", "int"):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            raise ValueError(f"{where} must be a number, not {value!r}")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not finite(value):
+            raise ValueError(f"{where} must be a number, not {shown(value)}")
         if spec.kind == "int" and value != int(value):
-            raise ValueError(f"{where} must be a whole number, not {value!r}")
+            raise ValueError(f"{where} must be a whole number, not {shown(value)}")
         if not spec.low <= value <= spec.high:
             raise ValueError(f"{where} must be from {spec.low:g} to {spec.high:g}, not {value!r}")
         return int(value) if spec.kind == "int" else float(value)
@@ -161,7 +162,7 @@ def _check_value(op: str, key: str, value: object) -> Any:
         if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
             raise ValueError(f"{where} must be three numbers, not {value!r}")
         numbers = list(value)
-        if len(numbers) != 3 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+        if len(numbers) != 3 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not finite(v)
                                     for v in numbers):
             raise ValueError(f"{where} must be three numbers, not {value!r}")
         return tuple(float(cast(float, v)) for v in numbers)
@@ -261,8 +262,8 @@ def _boolean(graph: _Graph, operation: str, sockets: Sequence[str]) -> str:
 
 
 def _number(value: object, what: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"{what} must be a number, not {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not finite(value):
+        raise ValueError(f"{what} must be a number, not {shown(value)}")
     return float(value)
 
 

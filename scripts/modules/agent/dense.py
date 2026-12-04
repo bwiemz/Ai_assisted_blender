@@ -33,6 +33,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector
 
+from ._numbers import number, whole
 from ._result import returns
 from .health import report as _health_report
 
@@ -72,6 +73,10 @@ SELECT_FUNCTIONS: dict[str, str] = {
 
 # --------------------------------------------------------------------------------------------
 # Arguments
+
+
+#: The most passes ``smooth`` makes.
+_MOST_ITERATIONS = 10_000
 
 
 def _mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
@@ -639,13 +644,15 @@ def transform(obj: bpy.types.Object, mask: Any, matrix: Matrix | Sequence[Sequen
 def smooth(obj: bpy.types.Object, mask: Any, iterations: int = 1, factor: float = 0.5) -> int:
     """
     Laplacian smoothing of the masked vertices (None: all), in parallel: each moves ``factor``
-    (0 to 1) of the way to the mean of its neighbors, ``iterations`` times. Unmasked vertices
-    stay put.
+    (0 to 1) of the way to the mean of its neighbors, ``iterations`` times (0 to 10,000).
+    Unmasked vertices stay put.
 
     :return: The number of vertices smoothed.
     """
     mesh = _mesh_of(obj)
-    return _agent.dense_smooth(mesh, _mask(mesh, mask), iterations=int(iterations), factor=float(factor))
+    count = whole(iterations, "iterations", low=0, high=_MOST_ITERATIONS)
+    share = number(factor, "factor", low=0.0, high=1.0)
+    return _agent.dense_smooth(mesh, _mask(mesh, mask), iterations=count, factor=share)
 
 
 @returns("verts", "edges", "faces")

@@ -51,6 +51,7 @@ import numpy.typing as npt
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
+from ._numbers import finite, shown
 from ._result import returns
 from .garment.fabric import FABRICS, Fabric
 
@@ -441,16 +442,16 @@ def _check_frames(frame_start: int, frame_end: int) -> None:
 def _positive(name: str, value: float) -> float:
     if not isinstance(value, (int, float)) or isinstance(value, bool):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise TypeError(f"{name} must be a number, not {type(value).__name__}")
-    if not (math.isfinite(value) and value > 0.0):
-        raise ValueError(f"{name} must be positive and finite, not {value}")
+    if not (finite(value) and value > 0.0):
+        raise ValueError(f"{name} must be positive and finite, not {shown(value)}")
     return float(value)
 
 
 def _non_negative(name: str, value: float) -> float:
     if not isinstance(value, (int, float)) or isinstance(value, bool):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise TypeError(f"{name} must be a number, not {type(value).__name__}")
-    if not (math.isfinite(value) and value >= 0.0):
-        raise ValueError(f"{name} must be finite and not negative, not {value}")
+    if not (finite(value) and value >= 0.0):
+        raise ValueError(f"{name} must be finite and not negative, not {shown(value)}")
     return float(value)
 
 
@@ -477,7 +478,7 @@ class Sim:
         if not isinstance(substeps, int) or isinstance(substeps, bool) or not 1 <= substeps <= 1000:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
             raise ValueError(f"substeps must be an int from 1 to 1000, not {substeps!r}")
         values = tuple(float(g) for g in gravity)
-        if len(values) != 3 or not all(math.isfinite(g) for g in values):
+        if len(values) != 3 or not all(finite(g) for g in values):
             raise ValueError(f"gravity must be three finite numbers, not {gravity!r}")
         self.fps: float | None = fps
         self.substeps: int = substeps

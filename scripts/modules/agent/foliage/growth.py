@@ -20,6 +20,8 @@ from typing import Final
 import numpy as np
 import numpy.typing as npt
 
+from .._numbers import finite, number, shown
+
 __all__ = (
     "CROWN_SHAPES",
     "LEAF_KINDS",
@@ -75,8 +77,8 @@ class Level:
     ribbon_width: float = 0.0
 
     def __post_init__(self) -> None:
-        if not (math.isfinite(self.length) and self.length > 0.0):
-            raise ValueError(f"Level.length must be above 0, not {self.length}")
+        if not (finite(self.length) and self.length > 0.0):
+            raise ValueError(f"Level.length must be above 0, not {shown(self.length)}")
         if not 0 <= self.children <= 1000:
             raise ValueError(f"Level.children must be 0 to 1000, not {self.children}")
         if not 1 <= self.segments <= 64:
@@ -85,10 +87,10 @@ class Level:
             raise ValueError(f"Level.children_start must be at least 0 and below 1, not {self.children_start}")
         for name in ("angle", "angle_random", "wobble"):
             value = float(getattr(self, name))
-            if not (math.isfinite(value) and 0.0 <= value <= 180.0):
-                raise ValueError(f"Level.{name} must be 0 to 180 degrees, not {value}")
-        if not (math.isfinite(self.ribbon_width) and self.ribbon_width >= 0.0):
-            raise ValueError(f"Level.ribbon_width must be 0 or more metres, not {self.ribbon_width}")
+            if not (finite(value) and 0.0 <= value <= 180.0):
+                raise ValueError(f"Level.{name} must be 0 to 180 degrees, not {shown(value)}")
+        if not (finite(self.ribbon_width) and self.ribbon_width >= 0.0):
+            raise ValueError(f"Level.ribbon_width must be 0 or more metres, not {shown(self.ribbon_width)}")
 
 
 @dataclass(frozen=True)
@@ -153,12 +155,12 @@ class Species:
         }
         for name, (low, high) in ranges.items():
             value = float(getattr(self, name))
-            if not (math.isfinite(value) and low <= value <= high):
-                raise ValueError(f"Species.{name} must be {low} to {high}, not {value}")
+            if not (finite(value) and low <= value <= high):
+                raise ValueError(f"Species.{name} must be {low} to {high}, not {shown(value)}")
         for name in ("tip_radius", "leaf_size", "default_height"):
             value = float(getattr(self, name))
-            if not (math.isfinite(value) and value > 0.0):
-                raise ValueError(f"Species.{name} must be above 0 metres, not {value}")
+            if not (finite(value) and value > 0.0):
+                raise ValueError(f"Species.{name} must be above 0 metres, not {shown(value)}")
         if not 0 <= self.leaves_per_twig <= 1000:
             raise ValueError(f"Species.leaves_per_twig must be 0 to 1000, not {self.leaves_per_twig}")
 
@@ -488,9 +490,9 @@ def grow(species: Species, *, height: float | None = None, seed: int = 0) -> Ske
     :raises ValueError: For a height that is not positive, or a species that could grow more
         than 50,000 branches or 200,000 leaves (counting every child its levels ask for).
     """
-    height = species.default_height if height is None else float(height)
-    if not (math.isfinite(height) and height > 0.0):
-        raise ValueError(f"height must be above 0 metres, not {height}")
+    height = species.default_height if height is None else number(height, "height", low=0.0, above=True)
+    if not (finite(height) and height > 0.0):
+        raise ValueError(f"height must be above 0 metres, not {shown(height)}")
     branches, per_level = 1, 1
     for level in species.levels[:-1]:
         per_level *= level.children

@@ -37,7 +37,9 @@ import bpy
 import numpy as np
 from mathutils import Vector, kdtree
 
+from .._numbers import number, whole
 from .core import (
+    MOST_AROUND,
     Array,
     Grid,
     Layout,
@@ -47,12 +49,10 @@ from .core import (
     finish,
     flag,
     name_arg,
-    number,
     path_points,
     points,
     sweep_rows,
     unrepeated,
-    whole,
 )
 
 #: Arch shapes: a semicircle; two arcs meeting in a point (equilateral); an arc flatter than a
@@ -69,6 +69,8 @@ _OGEE = (math.radians(70.0), math.radians(40.0))  # an ogee's lower arc turns in
 _TIER = 0.7  # a pagoda tier's size against the one below
 _SLOPE_ROWS = 8  # rows of quads from a roof's wall line to its top
 _STRING = 1.5  # a stringer's depth in risers
+_MOST_TIERS = 32  # a pagoda's most tiers (each 0.7 x the one below: the 32nd is 1e-5 of the first)
+_MOST_BALUSTERS = 100  # bars between two posts
 _MOST_STEPS = 300  # a flight's most steps: a straight one's sides grow as their square (300: ~90,000 quads)
 _FIT = 1e-3  # how far a footprint may stray from regular or square (relative length, radians) before it is refused
 _X = np.array([1.0, 0.0, 0.0])
@@ -390,7 +392,7 @@ def arch(width: float, height: float, depth: float, *, kind: str = "ROUND", rise
     :param thickness: The band's width round the opening (no ``wall``); None is 0.15 x width. An
         OGEE's must be under 0.42 x width, the radius of its upper arcs.
     :param wall: (wall_width, wall_height): make a wall, wider and taller than the opening.
-    :param segments: Steps along the curve, rounded up to an even number (so one point is the apex).
+    :param segments: Steps along the curve, 4 to 1024, rounded up to an even number (so one point is the apex).
     :param name: The new object's name.
     :param uv_scale: UVs are metres times this.
     :return: The new object, in the active collection.
@@ -409,7 +411,7 @@ def arch(width: float, height: float, depth: float, *, kind: str = "ROUND", rise
     if form == "SEGMENTAL":
         arc_rise = 0.25 * wide if rise is None else number(rise, "rise", low=0.0, high=0.5 * wide, above=True)
     band = 0.15 * wide if thickness is None else number(thickness, "thickness", low=0.0, above=True)
-    steps = whole(segments, "segments", low=4)
+    steps = whole(segments, "segments", low=4, high=MOST_AROUND)
     steps += steps % 2
     label = name_arg(name)
     scale = number(uv_scale, "uv_scale", low=0.0, above=True)
@@ -653,7 +655,7 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
     :param thickness: The slab's thickness, square to the slope.
     :param eave_curve: 0 to 1: lift the eaves' corners by eave_curve x overhang x 1.5, rising
         quadratically from the middle of each eave.
-    :param tiers: PAGODA only: hip roofs stacked, each 0.7 x the one below, all but the top one
+    :param tiers: PAGODA only, 1 to 32: hip roofs stacked, each 0.7 x the one below, all but the top one
         a skirt ending where the next tier's walls stand.
     :param tier_height: PAGODA only: the height from one tier's eaves line to the next; None
         leaves 0.3 x the footprint's apothem between a skirt's top and the next tier.
@@ -671,7 +673,7 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
     out = number(overhang, "overhang", low=0.0)
     thick = number(thickness, "thickness", low=0.0, above=True)
     curve = number(eave_curve, "eave_curve", low=0.0, high=1.0)
-    count = whole(tiers, "tiers", low=1)
+    count = whole(tiers, "tiers", low=1, high=_MOST_TIERS)
     spacing = None if tier_height is None else number(tier_height, "tier_height", low=0.0, above=True)
     label = name_arg(name)
     scale = number(uv_scale, "uv_scale", low=0.0, above=True)
@@ -945,7 +947,7 @@ def railing(path: Sequence[Sequence[float]] | bpy.types.Object, *, height: float
     :param post_size: The posts' width (balusters are half as wide).
     :param rail_profile: The rail's section, 2D points round a closed outline (X across, Y up; it
         may repeat its first point last); None is a rounded rectangle 0.06 wide and 0.04 tall.
-    :param balusters: Bars between each pair of neighbouring posts.
+    :param balusters: Bars between each pair of neighbouring posts, 0 to 100.
     :param name: The new object's name.
     :param uv_scale: UVs are metres times this.
     :return: The new object, in the active collection.
@@ -964,7 +966,7 @@ def railing(path: Sequence[Sequence[float]] | bpy.types.Object, *, height: float
     spacing = number(post_spacing, "post_spacing", low=0.0, above=True)
     size = number(post_size, "post_size", low=0.0, above=True)
     profile = _RAIL if rail_profile is None else unrepeated(points(rail_profile, "rail_profile", 2, least=3), 3)
-    between = whole(balusters, "balusters", low=0)
+    between = whole(balusters, "balusters", low=0, high=_MOST_BALUSTERS)
     label = name_arg(name)
     scale = number(uv_scale, "uv_scale", low=0.0, above=True)
 

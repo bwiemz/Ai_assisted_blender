@@ -28,6 +28,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix
 
+from .._numbers import finite, shown
 from .._result import returns
 from ..snapshot import VIEWS, view_matrices
 from ._png import write_png
@@ -374,8 +375,8 @@ def _check_skew(skew: float | str) -> None:
     if isinstance(skew, str):
         if not skew:
             raise ValueError("skew must be a number from 0 to 1 or a vertex group or attribute name, not ''")
-    elif not (math.isfinite(skew) and 0.0 <= skew <= 1.0):
-        raise ValueError(f"skew must be from 0 to 1, not {skew}")
+    elif not (finite(skew) and 0.0 <= skew <= 1.0):
+        raise ValueError(f"skew must be from 0 to 1, not {shown(skew)}")
 
 
 @returns(dynamic=True)
@@ -450,8 +451,8 @@ def bake_groups(
         raise ValueError(f"samples must be between 1 and {_MAX_SAMPLES}, not {samples}")
     if padding < 0:
         raise ValueError(f"padding must not be negative, not {padding}")
-    if not (math.isfinite(ao_distance) and ao_distance >= 0.0):
-        raise ValueError(f"ao_distance must be finite and not negative, not {ao_distance}")
+    if not (finite(ao_distance) and ao_distance >= 0.0):
+        raise ValueError(f"ao_distance must be finite and not negative, not {shown(ao_distance)}")
     if not name:
         raise ValueError("name must not be empty")
     _check_skew(skew)

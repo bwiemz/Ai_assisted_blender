@@ -414,7 +414,8 @@ class KeyTest(unittest.TestCase):
         self.assertEqual(result["shapes"], ["jawOpen"])
         with self.assertRaisesRegex(TypeError, "obj"):
             lipsync.key(bpy.data.objects.new("Empty", None), track)
-        for name, value in (("smoothing", -1.0), ("intensity", 0.0), ("intensity", 10**400), ("fps", 0.0)):
+        for name, value in (("smoothing", -1.0), ("intensity", 0.0), ("intensity", 10**400), ("fps", 0.0),
+                            ("start_frame", 10**400)):
             options: dict[str, Any] = {name: value}
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                 lipsync.key(head, track, **options)

@@ -32,6 +32,7 @@ from typing import Any, cast
 
 import bpy
 
+from ._numbers import number
 from .schema import suggest
 
 #: Lines the MCP server reads from a job's output; keep in step with its ``tools_helpers/jobs.py``.
@@ -53,9 +54,7 @@ def progress(fraction: float, message: str = "") -> None:
     :param message: What it is doing now, such as ``"baking 3 of 8"``.
     :raises ValueError: ``fraction`` is outside 0 to 1 (or NaN), in a job or not.
     """
-    fraction = float(fraction)
-    if not 0.0 <= fraction <= 1.0:
-        raise ValueError(f"fraction must be from 0 to 1, not {fraction}")
+    fraction = number(fraction, "fraction", low=0.0, high=1.0)
     if _job_folder() is not None:
         print(PROGRESS_PREFIX + json.dumps({"fraction": fraction, "message": str(message)}), flush=True)
 

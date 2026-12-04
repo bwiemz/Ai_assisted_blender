@@ -29,6 +29,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Quaternion
 
+from .._numbers import finite, shown
 from .._posing import evaluated_normals, evaluated_positions, posing
 from .._result import returns
 
@@ -74,7 +75,7 @@ def _check_name(what: str, value: str) -> None:
 
 
 def _quaternion(value: Sequence[float], what: str) -> Quaternion:
-    if len(value) != 4 or not all(math.isfinite(c) for c in value):
+    if len(value) != 4 or not all(finite(c) for c in value):
         raise ValueError(f"{what}: expected a quaternion (w, x, y, z), not {tuple(value)}")
     q = Quaternion(tuple(float(c) for c in value))
     if q.magnitude < 1e-9:
@@ -331,8 +332,8 @@ def add_pose_driver(
                 raise ValueError(f"poses {names[j]!r} and {names[i]!r} are the same")
     if radius is None:
         radius = float(distance[np.triu_indices(count, 1)].mean())
-    elif not (math.isfinite(radius) and radius > 0.0):
-        raise ValueError(f"radius must be above 0, not {radius}")
+    elif not (finite(radius) and radius > 0.0):
+        raise ValueError(f"radius must be above 0, not {shown(radius)}")
     function, template = KERNELS[kernel]
     phi = function(distance / radius)
     weights = np.linalg.solve(phi + 1e-9 * np.eye(count), np.eye(count))
@@ -578,8 +579,8 @@ def volume_fix(
     if group is None:
         raise ValueError(f"{mesh_obj.name!r} has no vertex group {region_group!r}")
     rotations = _rotations(armature_obj, pose)
-    if not math.isfinite(amount):
-        raise ValueError(f"amount must be finite, not {amount}")
+    if not finite(amount):
+        raise ValueError(f"amount must be finite, not {shown(amount)}")
     name = f"{region_group}_volume" if shape_name is None else shape_name
     existing = _corrective_block(mesh_obj, name)
     count = len(mesh.vertices)

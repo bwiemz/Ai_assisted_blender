@@ -33,6 +33,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from ._numbers import finite, shown
 from ._result import returns
 from .modstack import edit as _stack_edit
 from .modstack import remove as _stack_remove
@@ -63,8 +64,8 @@ def _mesh_object(obj: object) -> bpy.types.Object:
 
 
 def _number(what: str, value: object, ok: Callable[[float], bool], rule: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not ok(value):
-        raise ValueError(f"{what} must be {rule}, not {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not finite(value) or not ok(value):
+        raise ValueError(f"{what} must be {rule}, not {shown(value)}")
     return float(value)
 
 

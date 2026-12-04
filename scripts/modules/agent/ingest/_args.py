@@ -12,7 +12,7 @@ from collections.abc import Sequence
 
 import bpy
 
-from .._numbers import finite
+from .._numbers import finite, shown
 from ..schema import suggest
 
 
@@ -52,7 +52,7 @@ def choice(name: str, value: object, choices: Sequence[str]) -> str:
 def number(name: str, value: object, *, positive: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float) or not finite(value) \
             or value < 0.0 or (positive and value == 0.0):
-        raise ValueError(f"{name} must be a {'positive' if positive else 'non-negative'} number, not {value!r}")
+        raise ValueError(f"{name} must be a {'positive' if positive else 'non-negative'} number, not {shown(value)}")
     return float(value)
 
 

@@ -29,11 +29,10 @@ __all__ = (
 import inspect
 import json
 import math
-import numbers
 import warnings
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, TypeGuard, cast
+from typing import Any, cast
 
 import bmesh
 import bpy
@@ -41,12 +40,14 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector, geometry
 
-from .._numbers import finite
+from .._numbers import number, real, whole
 
 Array = npt.NDArray[np.float64]
 
 #: Ways to close a ring's end: one n-gon, a triangle fan, or quads round a centre vertex.
 CAPS: tuple[str, ...] = ("NGON", "FAN", "QUAD")
+#: The most steps round a lathe, a tube or an arch.
+MOST_AROUND = 1024
 #: UV units left between islands.
 _GAP = 0.1
 
@@ -61,36 +62,6 @@ def builder(function: Callable[..., bpy.types.Object]) -> Callable[..., bpy.type
 
 
 # -- Arguments ---------------------------------------------------------------------------------
-
-
-def real(value: object) -> TypeGuard[numbers.Real]:
-    """A real number, Python's or numpy's (an array's items are numpy's), but not True or False."""
-    return isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_))
-
-
-def number(value: object, arg: str, *, low: float | None = None, high: float | None = None,
-           above: bool = False) -> float:
-    """A finite number in [low, high] (over ``low`` with ``above``), else an error naming ``arg``."""
-    if not real(value):
-        raise TypeError(f"{arg} must be a number, not {value!r}")
-    if not finite(value):
-        raise ValueError(f"{arg} must be finite, not {value!r}")
-    result = float(value)
-    if low is not None and (result < low or (above and result == low)):
-        raise ValueError(f"{arg} must be {'over' if above else 'at least'} {low:g}, not {value!r}")
-    if high is not None and result > high:
-        raise ValueError(f"{arg} must be at most {high:g}, not {value!r}")
-    return result
-
-
-def whole(value: object, arg: str, *, low: int) -> int:
-    """A whole number (Python's or numpy's) of at least ``low``, as an int, else an error naming ``arg``."""
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
-        raise TypeError(f"{arg} must be a whole number, not {value!r}")
-    result = int(value)
-    if result < low:
-        raise ValueError(f"{arg} must be at least {low}, not {result}")
-    return result
 
 
 def flag(value: object, arg: str) -> bool:
@@ -679,7 +650,7 @@ def lathe(profile: Sequence[Sequence[float]], *, segments: int = 32, angle: floa
     first and last points meet is a closed outline (a ring, like a torus).
 
     :param profile: (radius, height) points, radius 0 or more.
-    :param segments: Steps round the axis (over ``angle``).
+    :param segments: Steps round the axis (over ``angle``), 3 to 1024.
     :param angle: Degrees turned: 360 closes it round; less leaves it open at the two ends.
     :param axis: "X", "Y" or "Z".
     :param cap: Close the profile's open ends (full turns only): "NGON", "FAN", "QUAD" or None.
@@ -692,7 +663,7 @@ def lathe(profile: Sequence[Sequence[float]], *, segments: int = 32, angle: floa
     shape = points(profile, "profile", 2, least=2)
     if (shape[:, 0] < 0.0).any():
         raise ValueError(f"profile: radius must be 0 or more, not {float(shape[:, 0].min()):g}")
-    steps = whole(segments, "segments", low=3)
+    steps = whole(segments, "segments", low=3, high=MOST_AROUND)
     turn = number(angle, "angle", low=0.0, high=360.0, above=True)
     about = choice(axis, "axis", ("X", "Y", "Z"))
     kind = choice(cap, "cap", CAPS, none=True)
@@ -724,7 +695,7 @@ def tube(path: Sequence[Sequence[float]] | bpy.types.Object, radius: float | Seq
 
     :param path: 3D points (world space) or a curve object, as for ``sweep``.
     :param radius: Over 0: one for the whole tube or one per path point (as ``scale`` is for ``sweep``).
-    :param sides: Points round the tube.
+    :param sides: Points round the tube, 3 to 1024.
     :param closed_path: The path's last point joins its first (a ring).
     :param cap: Close the ends (open path): "NGON", "FAN", "QUAD" or None.
     :param uv_scale: UVs are metres times this: u round the tube, v along it.
@@ -738,7 +709,7 @@ def tube(path: Sequence[Sequence[float]] | bpy.types.Object, radius: float | Seq
     if repeated:
         line = line[:-1]
     sizes = _scale(radius, len(line), "radius", repeated=repeated)
-    count = whole(sides, "sides", low=3)
+    count = whole(sides, "sides", low=3, high=MOST_AROUND)
     kind = choice(cap, "cap", CAPS, none=True)
     uvs = number(uv_scale, "uv_scale", low=0.0, above=True)
     label = name_arg(name)

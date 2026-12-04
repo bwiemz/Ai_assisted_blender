@@ -166,7 +166,7 @@ class PoseTest(unittest.TestCase):
             motion.apply_pose(obj, {}, weight=math.nan)
         with self.assertRaisesRegex(ValueError, "weight"):
             motion.apply_pose(obj, {}, weight=10**400)  # an int past the float range
-        with self.assertRaisesRegex(ValueError, "location"):
+        with self.assertRaisesRegex(ValueError, "location.*an int of 401 digits"):
             motion.apply_pose(obj, {"pelvis": {"location": (10**400, 0, 0)}})
         with self.assertRaisesRegex(ValueError, "'nope'"):
             motion.apply_pose(obj, {"nope": {"rotation": (1, 0, 0, 0)}})

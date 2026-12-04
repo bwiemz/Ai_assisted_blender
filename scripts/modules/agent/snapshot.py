@@ -27,6 +27,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Euler, Matrix, Vector
 
+from ._numbers import finite, shown
 from ._posing import posing
 from ._result import returns
 from .image import grid as _image_grid
@@ -75,6 +76,9 @@ _WIRE_COLOR = (0.0, 0.0, 0.0, 0.55)
 #: In each view, an object's wire is drawn only when the median length of its edges on screen is
 #: at least this many pixels: shorter edges cover the surface with lines and turn it black.
 WIRE_MIN_EDGE_PX = 4.0
+
+
+_MOST_SIZE = 4096  # a panel's widest render, in pixels
 
 
 def _flatten(matrix: Matrix) -> list[float]:
@@ -415,8 +419,8 @@ def _panel_state(panel: Mapping[str, Any], objects: Sequence[bpy.types.Object], 
             frame = panel["frame"]
             if isinstance(frame, bool) or not isinstance(frame, (int, float)):
                 raise TypeError(f"{what}: frame must be a number, not {type(frame).__name__}")
-            if not math.isfinite(frame):
-                raise ValueError(f"{what}: frame must be a finite number, not {frame!r}")
+            if not finite(frame):
+                raise ValueError(f"{what}: frame must be a finite number, not {shown(frame)}")
             old_frame, old_subframe = scene.frame_current, scene.frame_subframe
             stack.callback(scene.frame_set, old_frame, subframe=old_subframe)
             # Floor, not int(): frame_set takes a subframe from 0 to 1 (-1.5 is -2 and a half).
@@ -506,6 +510,8 @@ def _check_size(size: object) -> int:
         raise TypeError(f"size must be an int, not {type(size).__name__}")
     if size < 32:
         raise ValueError(f"size must be at least 32, not {size}")
+    if size > _MOST_SIZE:
+        raise ValueError(f"size must be at most {_MOST_SIZE}, not {shown(size)}")
     return size
 
 

@@ -22,7 +22,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
-from .._numbers import finite
+from .._numbers import finite, shown
 from ._words import RULES, WORDS
 
 #: The mouth shapes a track names. KS covers C, D, G, K, N, S, T, X, Y and Z.
@@ -430,7 +430,7 @@ def _word_timing(spoken: _Spoken, start: float, end: float, chars: Sequence[tupl
 
 def _number_field(value: object, arg: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not finite(value):
-        raise ValueError(f"{arg} must be a finite number of seconds, not {value!r}")
+        raise ValueError(f"{arg} must be a finite number of seconds, not {shown(value)}")
     return float(value)
 
 

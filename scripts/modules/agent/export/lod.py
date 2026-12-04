@@ -19,6 +19,7 @@ from typing import Any
 import bpy
 import numpy as np
 
+from .._numbers import finite, shown
 from .._result import returns
 from ._records import owned
 
@@ -107,8 +108,8 @@ def _numbers(name: str, values: object, count: int | None = None) -> list[float]
         raise TypeError(f"{name} must be a list of numbers, not {type(values).__name__}")
     out: list[float] = []
     for value in values:
-        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
-            raise ValueError(f"{name} must hold finite numbers, not {value!r}")
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not finite(value):
+            raise ValueError(f"{name} must hold finite numbers, not {shown(value)}")
         out.append(float(value))
     if count is not None and len(out) != count:
         raise ValueError(f"{name} must have one value per level ({count}), not {len(out)}")

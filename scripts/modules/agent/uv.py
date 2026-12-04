@@ -28,6 +28,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from ._numbers import MOST_INT, finite, shown
 from ._result import returns
 from ._seams import (
     FULL_ITERATIONS,
@@ -71,6 +72,11 @@ Ints = npt.NDArray[np.int64]
 
 _UV_EPS = 1e-5  # UVs this close are the same (as in mesh_health)
 _NEGLIGIBLE = 1e-4  # distortion scores below this (float32 UV noise) are not listed as worst
+
+
+_MOST_TEXTURE = 65536  # the widest texture a size is given for, in pixels
+_MOST_DIRECTIONS = 1024  # visibility's most view directions
+_MOST_VISIBILITY_SIZE = 4096  # visibility's widest render
 
 
 @dataclass
@@ -205,8 +211,8 @@ def _selection(found: list[Island], chosen: Sequence[int] | None) -> list[Island
 
 
 def _texture_size(texture_size: int) -> int:
-    if isinstance(texture_size, bool) or not isinstance(texture_size, int) or texture_size < 1:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
-        raise ValueError(f"texture_size must be a positive whole number, not {texture_size!r}")
+    if isinstance(texture_size, bool) or not isinstance(texture_size, int) or not 1 <= texture_size <= _MOST_TEXTURE:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise ValueError(f"texture_size must be a positive whole number up to {_MOST_TEXTURE}, not {shown(texture_size)}")
     return texture_size
 
 
@@ -267,8 +273,8 @@ def set_texel_density(obj: bpy.types.Object, px_per_m: float, texture_size: int,
     :raises ValueError: For a bad density, size or island index.
     """
     if isinstance(px_per_m, bool) or not isinstance(px_per_m, int | float) or not (  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
-            math.isfinite(px_per_m) and px_per_m > 0.0):
-        raise ValueError(f"px_per_m must be a positive number, not {px_per_m!r}")
+            finite(px_per_m) and px_per_m > 0.0):
+        raise ValueError(f"px_per_m must be a positive number, not {shown(px_per_m)}")
     size = _texture_size(texture_size)
     data = _load(obj, uv_map)
     scaled: list[int] = []
@@ -474,8 +480,8 @@ _MAX_SHEET = 16384  # pixels
 
 
 def _number(value: object, what: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
-        raise ValueError(f"{what} must be a finite number, not {value!r}")
+    if isinstance(value, bool) or not isinstance(value, int | float) or not finite(value):
+        raise ValueError(f"{what} must be a finite number, not {shown(value)}")
     return float(value)
 
 
@@ -805,7 +811,7 @@ def pack(objects: Sequence[bpy.types.Object], uv_map: str | None = None, *, text
     area = float((extents[:, 0] * extents[:, 1]).sum())
     largest = float(extents.max())
     high = min(1.0 / largest if largest > 0.0 else math.inf, 1.0 / math.sqrt(area) if area > 0.0 else math.inf)
-    high = high if math.isfinite(high) else 1.0
+    high = high if finite(high) else 1.0
     best: tuple[float, Floats] | None = None
     low, scale = 0.0, high  # first try the bound itself
     for _step in range(60):
@@ -911,9 +917,10 @@ def _choice(name: str, value: object, choices: Sequence[str]) -> str:
     return value
 
 
-def _whole(name: str, value: object, low: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < low:
-        raise ValueError(f"{name} must be a whole number of at least {low}, not {value!r}")
+def _whole(name: str, value: object, low: int, high: int = MOST_INT) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        bound = f"of at least {low}" if high == MOST_INT else f"from {low} to {high}"
+        raise ValueError(f"{name} must be a whole number {bound}, not {shown(value)}")
     return value
 
 
@@ -928,8 +935,8 @@ def visibility(obj: bpy.types.Object, *, directions: int = 26, size: int = 256, 
     :return: One value per edge, in edge order.
     """
     obj, _mesh = _mesh_object(obj)
-    count = _whole("directions", directions, 1)
-    pixels = _whole("size", size, 32)
+    count = _whole("directions", directions, 1, _MOST_DIRECTIONS)
+    pixels = _whole("size", size, 32, _MOST_VISIBILITY_SIZE)
     ground = _choice("weights", weights, _VISIBILITY_WEIGHTS) == "GROUND"
     return edge_visibility(obj, _seam_graph(obj), directions=count, size=pixels, ground=ground)
 

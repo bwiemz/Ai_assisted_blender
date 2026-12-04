@@ -28,6 +28,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from ._numbers import finite, shown
 from ._result import returns
 from .texture._png import write_png
 
@@ -94,8 +95,8 @@ class Heightfield:
         data = np.array(self.data, dtype=np.float32, order="C")
         if not np.isfinite(data).all():
             raise ValueError("heights must be finite")
-        if not (math.isfinite(self.cell_size) and self.cell_size > 0.0):
-            raise ValueError(f"cell_size must be a positive number of metres, not {self.cell_size}")
+        if not (finite(self.cell_size) and self.cell_size > 0.0):
+            raise ValueError(f"cell_size must be a positive number of metres, not {shown(self.cell_size)}")
         data.flags.writeable = False
         object.__setattr__(self, "data", data)
         object.__setattr__(self, "cell_size", float(self.cell_size))
@@ -254,17 +255,17 @@ def generate(
                          "is made on a square tile of the longer side); for a bigger field, resample one")
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r} (kinds: {', '.join(KINDS)})")
-    if not (math.isfinite(cell_size) and cell_size > 0.0):
-        raise ValueError(f"cell_size must be a positive number of metres, not {cell_size}")
+    if not (finite(cell_size) and cell_size > 0.0):
+        raise ValueError(f"cell_size must be a positive number of metres, not {shown(cell_size)}")
     if height_range is None:
         height_range = (0.0, _RELIEF[kind] * (max(width, height) - 1) * cell_size)
     low, high = (float(v) for v in height_range)
-    if not (math.isfinite(low) and math.isfinite(high) and high >= low):
+    if not (finite(low) and finite(high) and high >= low):
         raise ValueError(f"height_range must be finite, lowest first, not {height_range}")
     if not 1 <= octaves <= 12:
         raise ValueError(f"octaves must be 1 to 12, not {octaves}")
-    if not (math.isfinite(warp) and 0.0 <= warp <= 0.5):
-        raise ValueError(f"warp must be 0 to 0.5, not {warp}")
+    if not (finite(warp) and 0.0 <= warp <= 0.5):
+        raise ValueError(f"warp must be 0 to 0.5, not {shown(warp)}")
     side = max(width, height)
     shape = _shape(kind, side, octaves, seed)
     if warp > 0.0:
@@ -754,10 +755,10 @@ def scatter(
         raise ValueError(f"mask has shape {weights.shape}, not the field's {hf.data.shape}")
     if not (np.isfinite(weights).all() and float(weights.min()) >= 0.0 and float(weights.max()) <= 1.0):
         raise ValueError("mask must hold values from 0 to 1")
-    if not (math.isfinite(density) and density >= 0.0):
-        raise ValueError(f"density must be a number of points per square metre, not {density}")
-    if not (math.isfinite(min_distance) and min_distance >= 0.0):
-        raise ValueError(f"min_distance must be a distance in metres, not {min_distance}")
+    if not (finite(density) and density >= 0.0):
+        raise ValueError(f"density must be a number of points per square metre, not {shown(density)}")
+    if not (finite(min_distance) and min_distance >= 0.0):
+        raise ValueError(f"min_distance must be a distance in metres, not {shown(min_distance)}")
     extent_x, extent_y = hf.extent
     expected = density * extent_x * extent_y
     if expected > _MAX_CANDIDATES:

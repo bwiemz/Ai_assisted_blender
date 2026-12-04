@@ -24,6 +24,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
+from .._numbers import finite
 from ._records import owned
 
 __all__ = (
@@ -502,7 +503,7 @@ def socket_args(obj: object, name: object, location: object, bone: object) -> tu
             raise ValueError(f"location must be 3 numbers, not {location!r}")
         numbers: list[float] = []
         for value in values:
-            if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+            if not isinstance(value, (int, float)) or isinstance(value, bool) or not finite(value):
                 raise ValueError(f"location must be 3 finite numbers, not {location!r}")
             numbers.append(float(value))
         offset = Vector(numbers)

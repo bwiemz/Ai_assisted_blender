@@ -21,6 +21,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Euler, Matrix, Vector
 
+from ._numbers import finite
 from ._posing import evaluated_positions, posing
 from ._result import returns
 
@@ -557,12 +558,12 @@ def _bone_rotation(pose_name: str, bone: str, value: object) -> BoneRotation:
     if isinstance(value, (list, tuple)):
         items = cast("Sequence[object]", value)
         if (len(items) == 2 and isinstance(items[0], str) and isinstance(items[1], (int, float))
-                and not isinstance(items[1], bool) and math.isfinite(items[1])):
+                and not isinstance(items[1], bool) and finite(items[1])):
             if items[0] not in MOTIONS:
                 raise ValueError(f"pose {pose_name!r}, bone {bone!r}: unknown motion {items[0]!r}; "
                                  f"motions: {', '.join(MOTIONS)}")
             return (items[0], float(items[1]))
-        if len(items) == 3 and all(isinstance(a, (int, float)) and not isinstance(a, bool) and math.isfinite(a)
+        if len(items) == 3 and all(isinstance(a, (int, float)) and not isinstance(a, bool) and finite(a)
                                    for a in items):
             x, y, z = (float(cast("float", a)) for a in items)
             return (x, y, z)

@@ -21,6 +21,7 @@ import numpy.typing as npt
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+from .._numbers import finite, shown
 from ..normals import from_proxy
 from .growth import Branch, Skeleton
 
@@ -413,15 +414,15 @@ def build_tree(
     """
     if not 3 <= ring_segments <= 64:
         raise ValueError(f"ring_segments must be 3 to 64, not {ring_segments}")
-    if not (math.isfinite(bark_texel_density) and bark_texel_density > 0.0):
-        raise ValueError(f"bark_texel_density must be above 0 UV units per metre, not {bark_texel_density}")
+    if not (finite(bark_texel_density) and bark_texel_density > 0.0):
+        raise ValueError(f"bark_texel_density must be above 0 UV units per metre, not {shown(bark_texel_density)}")
     columns, rows = leaf_atlas
     if not (1 <= columns <= 16 and 1 <= rows <= 16):
         raise ValueError(f"leaf_atlas must be 1 to 16 columns and rows, not {leaf_atlas}")
-    if not (math.isfinite(min_radius) and min_radius >= 0.0):
-        raise ValueError(f"min_radius must be 0 or more metres, not {min_radius}")
-    if not (math.isfinite(leaf_share) and 0.0 < leaf_share <= 1.0):
-        raise ValueError(f"leaf_share must be above 0 and at most 1, not {leaf_share}")
+    if not (finite(min_radius) and min_radius >= 0.0):
+        raise ValueError(f"min_radius must be 0 or more metres, not {shown(min_radius)}")
+    if not (finite(leaf_share) and 0.0 < leaf_share <= 1.0):
+        raise ValueError(f"leaf_share must be above 0 and at most 1, not {shown(leaf_share)}")
     depth = len(skeleton.species.levels) - 1
     for arg, value in (("max_level", max_level), ("leaf_clusters", leaf_clusters)):
         if value is not None and not 0 <= value <= depth:

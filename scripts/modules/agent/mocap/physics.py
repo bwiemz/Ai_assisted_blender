@@ -25,6 +25,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
+from .._numbers import finite, shown
 from .._result import returns
 from ._pose import (
     Frame,
@@ -329,8 +330,8 @@ def _carrier(obj: bpy.types.Object, ch: Characterization, body: _Body) -> str:
 
 
 def _gravity(value: object) -> float:
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or not (math.isfinite(value) and value > 0):
-        raise ValueError(f"gravity must be a positive number (m/s²), not {value!r}")
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not (finite(value) and value > 0):
+        raise ValueError(f"gravity must be a positive number (m/s²), not {shown(value)}")
     return float(value)
 
 
@@ -405,8 +406,8 @@ def jump_arc(armature_obj: bpy.types.Object, action: bpy.types.Action | None, ta
     if apex_height is None:
         g = _gravity(gravity)
     else:
-        if not isinstance(apex_height, (int, float)) or isinstance(apex_height, bool) or not math.isfinite(apex_height):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
-            raise ValueError(f"apex_height must be a number, not {apex_height!r}")
+        if not isinstance(apex_height, (int, float)) or isinstance(apex_height, bool) or not finite(apex_height):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+            raise ValueError(f"apex_height must be a number, not {shown(apex_height)}")
         h = float(apex_height)
         if h <= max(0.0, drop):
             raise ValueError(f"apex_height {h:g} m must be above both the takeoff and the landing point "

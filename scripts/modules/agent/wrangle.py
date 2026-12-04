@@ -43,6 +43,8 @@ from typing import Any, NoReturn
 
 import bpy
 
+from ._numbers import finite, shown
+from ._numbers import number as number_arg
 from .schema import build_node_tree
 
 __all__ = (
@@ -341,7 +343,7 @@ class _Compiler:
         number = self.as_float(at, value)
         if number.const is not None:
             assert isinstance(number.const, float)
-            if not math.isfinite(number.const):
+            if not finite(number.const):
                 self.fail(at, f"{number.const} is not a finite number")
             return _Value("int", const=float(math.trunc(number.const)))
         return _Value("int", number.ref)
@@ -384,7 +386,7 @@ class _Compiler:
                 folded = float(_MATH[operation](*(float(n.const) for n in numbers)))  # pyright: ignore[reportArgumentType]
             except (OverflowError, ValueError, ZeroDivisionError):
                 folded = math.nan
-            if math.isfinite(folded):
+            if finite(folded):
                 return _Value("float", const=folded)
             # Otherwise the node computes it: a constant input must be finite.
         identifiers = ("Value", "Value_001", "Value_002")
@@ -398,7 +400,7 @@ class _Compiler:
         if all(v.const is not None for v in vectors) and (number is None or number.const is not None):
             folded = _fold_vector(operation, [v.const for v in vectors],  # pyright: ignore[reportArgumentType]
                                   None if number is None else float(number.const))  # pyright: ignore[reportArgumentType]
-            if folded is not None and all(math.isfinite(x) for x in (folded if isinstance(folded, tuple) else (folded,))):
+            if folded is not None and all(finite(x) for x in (folded if isinstance(folded, tuple) else (folded,))):
                 return _Value(result, const=folded)
         inputs: dict[str, _Value | Const | str] = dict(zip(("Vector", "Vector_001", "Vector_002"), vectors,
                                                            strict=False))
@@ -594,8 +596,8 @@ class _Compiler:
             value = node.value
             if isinstance(value, bool):
                 return _Value("bool", const=float(value))
-            if isinstance(value, int | float) and not math.isfinite(float(value)):
-                self.fail(node, f"{value} is not a finite number")
+            if isinstance(value, int | float) and not finite(value):
+                self.fail(node, f"{shown(value)} is not a finite number")
             if isinstance(value, int):
                 return _Value("int", const=float(value))
             if isinstance(value, float):
@@ -1010,4 +1012,4 @@ def set_parameter(modifier: bpy.types.NodesModifier, name: str, value: float) ->
     properties = modifier.properties
     assert properties is not None
     inputs = getattr(properties, "inputs")  # noqa: B009 (missing from the stub)
-    getattr(inputs, parameters[name]).value = float(value)
+    getattr(inputs, parameters[name]).value = number_arg(value, "value")

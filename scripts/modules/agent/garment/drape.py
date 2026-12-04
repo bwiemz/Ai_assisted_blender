@@ -31,6 +31,7 @@ import numpy.typing as npt
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+from .._numbers import finite, shown
 from .._result import returns
 from ..schema import suggest
 from .fabric import FABRICS, Fabric
@@ -374,8 +375,8 @@ def drape(garment: bpy.types.Object, avatar: bpy.types.Object, *, colliders: Seq
     _mesh(avatar, "avatar")
     if layer < 0 or sew_steps < 0 or settle_steps < 0 or substeps < 1:
         raise ValueError("layer and step counts must not be negative, and substeps must be at least 1")
-    if not math.isfinite(gravity):
-        raise ValueError(f"gravity must be finite, got {gravity}")
+    if not finite(gravity):
+        raise ValueError(f"gravity must be finite, got {shown(gravity)}")
     if mesh.shape_keys is not None:
         raise ValueError(f"{garment.name!r} has shape keys; drape it before adding any")
     panels, _ = pattern_of(garment)

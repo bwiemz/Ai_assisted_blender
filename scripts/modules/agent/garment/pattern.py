@@ -32,6 +32,7 @@ import numpy.typing as npt
 from mathutils import Vector
 from mathutils.geometry import delaunay_2d_cdt
 
+from .._numbers import finite, shown
 from ..schema import suggest
 
 __all__ = (
@@ -359,8 +360,8 @@ def build_pattern(panels: Sequence[Panel], seams: Sequence[Seam] = (), *, edge_l
         area, a clockwise or self-crossing outline, two panels of one name, a seam naming an
         unknown panel, an edge out of range or empty, or a segment used by two seams.
     """
-    if not (math.isfinite(edge_length) and edge_length > 0.0):
-        raise ValueError(f"edge_length must be positive, not {edge_length}")
+    if not (finite(edge_length) and edge_length > 0.0):
+        raise ValueError(f"edge_length must be positive, not {shown(edge_length)}")
     if not panels:
         raise ValueError("no panels")
     by_name = _check(panels, seams)

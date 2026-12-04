@@ -29,6 +29,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
+from ._numbers import number
 from ._result import returns
 
 __all__ = (
@@ -285,8 +286,7 @@ def dedupe_meshes(objects: Iterable[bpy.types.Object], *, tolerance: float = 0.0
 
     :return: The number of objects now using another mesh.
     """
-    if not isinstance(cast(object, tolerance), float | int) or tolerance < 0.0:
-        raise ValueError("tolerance must be a number >= 0")
+    tolerance = number(tolerance, "tolerance", low=0.0)
     candidates = [obj for obj in _objects(objects)
                   if isinstance(obj.data, bpy.types.Mesh) and _editable(obj) and obj.mode == 'OBJECT']
     fingerprints: dict[bpy.types.Mesh, bytes | None] = {}
@@ -380,6 +380,7 @@ def to_collection_instances(objects: Iterable[bpy.types.Object], *, by: str = "M
         raise ValueError(f"by must be 'MESH' or 'GEOMETRY', got {by!r}")
     if not isinstance(cast(object, min_count), int) or min_count < 2:
         raise ValueError("min_count must be an int >= 2")
+    tolerance = number(tolerance, "tolerance", low=0.0)
     candidates = [obj for obj in _objects(objects) if obj.parent is None or obj.parent_type in _PARENT_TYPES]
     referenced = _referenced(candidates)
     groups: dict[object, list[bpy.types.Object]] = defaultdict(list)

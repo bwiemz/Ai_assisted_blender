@@ -21,6 +21,7 @@ from typing import cast
 import bpy
 from mathutils import Matrix, Quaternion, Vector
 
+from .._numbers import finite, shown
 from ._pose import (
     Frame,
     Keys,
@@ -72,8 +73,8 @@ def _check(clip: object, index: int) -> Clip:
     if clip.end <= clip.start:
         raise ValueError(f"clips[{index}] must end after it starts, not {clip.start} to {clip.end}")
     speed = cast(object, clip.speed)
-    if not isinstance(speed, (int, float)) or isinstance(speed, bool) or not (math.isfinite(speed) and 0.01 <= speed <= 100):
-        raise ValueError(f"clips[{index}].speed must be from 0.01 to 100, not {speed!r}")
+    if not isinstance(speed, (int, float)) or isinstance(speed, bool) or not (finite(speed) and 0.01 <= speed <= 100):
+        raise ValueError(f"clips[{index}].speed must be from 0.01 to 100, not {shown(speed)}")
     return clip
 
 

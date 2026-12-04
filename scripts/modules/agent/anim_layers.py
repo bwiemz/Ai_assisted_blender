@@ -36,6 +36,7 @@ import bpy
 import numpy as np
 from mathutils import Quaternion
 
+from ._numbers import finite, shown
 from ._result import returns
 from .mocap import _pose
 
@@ -471,8 +472,8 @@ def _pose_at(obj: bpy.types.Object, frame: float, names: Sequence[str]) -> dict[
 
 
 def _check_frame(frame: object) -> float:
-    if isinstance(frame, bool) or not isinstance(frame, (int, float)) or not math.isfinite(frame):
-        raise TypeError(f"frame must be a number, not {frame!r}")
+    if isinstance(frame, bool) or not isinstance(frame, (int, float)) or not finite(frame):
+        raise TypeError(f"frame must be a number, not {shown(frame)}")
     return float(frame)
 
 
@@ -542,7 +543,7 @@ def _target(obj: bpy.types.Object, pose: object, bones: Sequence[str] | None,
             if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
                 raise TypeError(f"{name}.{channel} must be numbers, not {value!r}")
             numbers = tuple(float(v) for v in cast(Sequence[float], value))
-            if not all(math.isfinite(v) for v in numbers):
+            if not all(finite(v) for v in numbers):
                 raise ValueError(f"{name}.{channel} must be finite numbers, not {numbers!r}")
             wanted[channel] = numbers
         out[name] = wanted
@@ -561,7 +562,7 @@ def _inverse(mode: str, channel: str, quaternion: bool, target: tuple[float, ...
         for t, b in zip(target, below, strict=True):
             ratio = t / b if b != 0.0 else math.nan
             try:
-                if not math.isfinite(ratio) or (ratio <= 0.0 and weight != 1.0):
+                if not finite(ratio) or (ratio <= 0.0 and weight != 1.0):
                     raise OverflowError
                 out.append(ratio ** (1.0 / weight))
             except OverflowError:
@@ -839,8 +840,8 @@ def merge(obj: bpy.types.Object, layers: Sequence[str] | None = None, *, name: s
     chosen = _choose(obj, stack, layers)
     if name is not None:
         name = _check_name(name)
-    if isinstance(step, bool) or not isinstance(step, (int, float)) or not (math.isfinite(step) and step > 0):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
-        raise ValueError(f"step must be a positive number of frames, not {step!r}")
+    if isinstance(step, bool) or not isinstance(step, (int, float)) or not (finite(step) and step > 0):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise ValueError(f"step must be a positive number of frames, not {shown(step)}")
     if not isinstance(cast(object, keep_keys), bool):
         raise TypeError(f"keep_keys must be true or false, not {keep_keys!r}")
     lowest, low = chosen[0], _index(stack, chosen[0])

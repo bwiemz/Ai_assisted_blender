@@ -20,6 +20,8 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import bvhtree
 
+from ._numbers import number
+
 __all__ = (
     "PROXIES",
     "from_proxy",
@@ -568,8 +570,9 @@ def paint_attribute(
     mesh = _mesh(obj)
     if channel not in _CHANNELS or len(channel) != 1:
         raise ValueError(f"channel must be one of R, G, B, A, not {channel!r}")
+    base = number(default, "default")
     best = np.zeros(len(mesh.vertices), dtype=np.float64)
-    result = np.full(len(mesh.vertices), float(default), dtype=np.float64)
+    result = np.full(len(mesh.vertices), base, dtype=np.float64)
     for group, value in values.items():
         weights = _group_weights(obj, mesh, group)
         wins = weights > best

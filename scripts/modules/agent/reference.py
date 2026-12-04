@@ -32,6 +32,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 
+from ._numbers import number
 from ._result import returns
 from .image import ORIGINS
 from .image import grid as _image_grid
@@ -161,14 +162,15 @@ def split_sheet(image: str | Path | npt.ArrayLike, *, views: Sequence[str] = ("f
     order = _check_origin(origin)
     names = _views(views)
     top = _pixels(image, order)
-    figure = _foreground(top, background, float(tolerance))
+    limit = number(tolerance, "tolerance")
+    figure = _foreground(top, background, limit)
     runs = _panel_runs(figure)
     if len(runs) != len(names):
         found = ", ".join(f"{start}-{end - 1}" for start, end in runs) or "none"
         raise ValueError(f"the sheet has {len(runs)} panels (figures separated by background), at columns {found}, "
                          f"but {len(names)} views were given ({', '.join(names)}); a figure broken by a gap, or "
                          f"background taken for figure, changes the count: check background ({background!r}) "
-                         f"and tolerance ({float(tolerance):g})")
+                         f"and tolerance ({limit:g})")
     masks = {name: figure[:, start:end] for name, (start, end) in zip(names, runs, strict=True)}
     return {name: np.ascontiguousarray(mask if order == "TOP" else mask[::-1]) for name, mask in masks.items()}
 

@@ -27,7 +27,6 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
-import math
 import os
 import re
 import subprocess
@@ -40,6 +39,7 @@ from typing import Any
 
 import bpy
 
+from ._numbers import finite, shown
 from ._result import returns
 
 __all__ = (
@@ -141,8 +141,8 @@ def _check(tasks: Sequence[Task]) -> dict[str, Task]:
         script = Path(bpy.path.abspath(str(task.script)))
         if script.suffix != ".py" or not script.is_file():
             raise ValueError(f"task {task.name!r}: script {str(script)!r} is not a .py file")
-        if not (math.isfinite(task.timeout) and task.timeout > 0.0):
-            raise ValueError(f"task {task.name!r}: timeout must be above 0 seconds, not {task.timeout}")
+        if not (finite(task.timeout) and task.timeout > 0.0):
+            raise ValueError(f"task {task.name!r}: timeout must be above 0 seconds, not {shown(task.timeout)}")
         if not 0 <= task.retries <= 10:
             raise ValueError(f"task {task.name!r}: retries must be 0 to 10, not {task.retries}")
         if task.for_each is not None:

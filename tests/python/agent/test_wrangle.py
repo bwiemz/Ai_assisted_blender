@@ -251,6 +251,7 @@ class WrangleTest(unittest.TestCase):
             ("sin(@P.x)", 1, 1, "drops it"),
             ("if (@P.x > 0) { f@a = 1; }", 1, 17, "blocks are indented"),
             ("i@a = 1e999", 1, 7, "not a finite number"),
+            ("i@a = 1" + "0" * 400, 1, 7, "not a finite number"),  # an int past the float range
         ]
         for source, line, column, fragment in cases:
             with self.assertRaises(wrangle.WrangleError, msg=source) as caught:

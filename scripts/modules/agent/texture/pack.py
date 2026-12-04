@@ -11,7 +11,6 @@ written from baked maps (``bake_channels`` output) to PNG files.
 
 from __future__ import annotations
 
-import math
 import re
 import tempfile
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -21,6 +20,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from .._numbers import finite, shown
 from .._result import returns
 from ..schema import suggest
 from ._png import staged_writes, write_png
@@ -257,8 +257,8 @@ def _pack(sources: Mapping[str, str | npt.ArrayLike | float], layout: str | Mapp
         if isinstance(value, str | Path):
             paths[name] = Path(bpy.path.abspath(str(value)))
         elif isinstance(value, int | float) and not isinstance(value, bool):
-            if not math.isfinite(value):
-                raise ValueError(f"source {name!r} must be finite, not {value}")
+            if not finite(value):
+                raise ValueError(f"source {name!r} must be finite, not {shown(value)}")
             constants[name] = float(value)
         else:
             arrays[name] = _array(value, f"source {name!r}")
