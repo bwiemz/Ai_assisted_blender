@@ -21,6 +21,7 @@ from typing import Any, cast
 import bpy
 import numpy as np
 
+from .._numbers import finite
 from .._result import returns
 from ..mocap import _pose
 from .g2p import VISEMES
@@ -51,7 +52,7 @@ _LINEAR = 1  # Keyframe.interpolation, as foreach_set takes it
 def _number(value: object, arg: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{arg} must be a number, not {value!r}")
-    if not math.isfinite(value):
+    if not finite(value):
         raise ValueError(f"{arg} must be finite, not {value!r}")
     return float(value)
 

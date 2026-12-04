@@ -8,11 +8,11 @@ from __future__ import annotations
 
 __all__ = ("attribute", "choice", "flag", "mesh_object", "number", "whole", "with_faces")
 
-import math
 from collections.abc import Sequence
 
 import bpy
 
+from .._numbers import finite
 from ..schema import suggest
 
 
@@ -50,7 +50,7 @@ def choice(name: str, value: object, choices: Sequence[str]) -> str:
 
 
 def number(name: str, value: object, *, positive: bool = False) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) \
+    if isinstance(value, bool) or not isinstance(value, int | float) or not finite(value) \
             or value < 0.0 or (positive and value == 0.0):
         raise ValueError(f"{name} must be a {'positive' if positive else 'non-negative'} number, not {value!r}")
     return float(value)

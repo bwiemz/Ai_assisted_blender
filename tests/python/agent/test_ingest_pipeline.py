@@ -245,6 +245,7 @@ class IngestPipelineTest(unittest.TestCase):
             (lambda: agent.ingest.ingest(obj, out_dir=str(self.folder), target_faces=0), "target_faces"),
             (lambda: agent.ingest.ingest(obj, out_dir=str(self.folder), texture_size=0), "texture_size"),
             (lambda: agent.ingest.ingest(obj, out_dir=str(self.folder), height=-1.0), "height"),
+            (lambda: agent.ingest.ingest(obj, out_dir=str(self.folder), height=10**400), "height"),
             (lambda: agent.ingest.ingest(self.folder / "none.glb", out_dir=str(self.folder)), "none.glb"),
             (lambda: agent.ingest.ingest(self.folder / "none.glb", out_dir=str(self.folder), steps=("clean",)),
              "import"),

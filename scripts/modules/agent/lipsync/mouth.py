@@ -19,6 +19,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from .._numbers import finite
 from .._result import returns
 
 Array = npt.NDArray[np.float64]
@@ -266,7 +267,7 @@ def mouth_interior(head: bpy.types.Object, *, lip_loop: Sequence[int] | str = "A
         given = cast(object, depth)
         if isinstance(given, bool) or not isinstance(given, (int, float)):
             raise TypeError(f"depth must be a number, not {depth!r}")
-        if not math.isfinite(given) or given <= 0.0:
+        if not finite(given) or given <= 0.0:
             raise ValueError(f"depth must be over 0, not {depth!r}")
         deep = float(given)
     make_teeth, make_tongue = _check_bool(teeth, "teeth"), _check_bool(tongue, "tongue")

@@ -223,7 +223,8 @@ class CycleTest(unittest.TestCase):
                                 ({"speed": 1.0, "stride": 1.0, "cadence": 100.0}, "at most two"),
                                 ({"cadence": 100.0, "frames": 20}, "cadence or frames"),
                                 ({"speed": 9.0, "cadence": 60.0}, "too long"), ({"arm_swing": math.inf}, "arm_swing"),
-                                ({"frames": 2}, "frames")):
+                                ({"frames": 2}, "frames"), ({"frames": 10**400}, "frames"),
+                                ({"speed": 10**400}, "speed")):
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, pattern):
                 motion.locomotion(obj, **kwargs)  # pyright: ignore[reportArgumentType]
         self.assertEqual(len(bpy.data.actions), actions, "nothing made")

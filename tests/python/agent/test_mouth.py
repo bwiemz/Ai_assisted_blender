@@ -213,6 +213,7 @@ class MouthTest(unittest.TestCase):
             (TypeError, "lip_loop", {"lip_loop": 7}),
             (ValueError, "depth", {"depth": 0.0}),
             (ValueError, "depth", {"depth": math.inf}),
+            (ValueError, "depth", {"depth": 10**400}),  # an int past the float range
             (TypeError, "armature", {"armature": head}),
             (ValueError, "jaw_bone", {"armature": rig, "jaw_bone": "Nope"}),
             (ValueError, "head_bone", {"armature": rig, "head_bone": "Nope"}),

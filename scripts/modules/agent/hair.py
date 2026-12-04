@@ -35,6 +35,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils.bvhtree import BVHTree
 
+from ._numbers import finite
 from ._result import returns
 
 Array = npt.NDArray[np.float64]
@@ -50,7 +51,7 @@ _MOST_SEGMENTS = 1_000_000
 
 
 def _number(name: str, value: object, *, low: float | None = None, above: float | None = None) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not finite(value):
         raise ValueError(f"{name} must be a finite number, not {value!r}")
     number = float(value)
     if low is not None and number < low:

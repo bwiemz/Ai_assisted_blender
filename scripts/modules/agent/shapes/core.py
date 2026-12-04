@@ -41,6 +41,8 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector, geometry
 
+from .._numbers import finite
+
 Array = npt.NDArray[np.float64]
 
 #: Ways to close a ring's end: one n-gon, a triangle fan, or quads round a centre vertex.
@@ -71,9 +73,9 @@ def number(value: object, arg: str, *, low: float | None = None, high: float | N
     """A finite number in [low, high] (over ``low`` with ``above``), else an error naming ``arg``."""
     if not real(value):
         raise TypeError(f"{arg} must be a number, not {value!r}")
-    result = float(value)
-    if not math.isfinite(result):
+    if not finite(value):
         raise ValueError(f"{arg} must be finite, not {value!r}")
+    result = float(value)
     if low is not None and (result < low or (above and result == low)):
         raise ValueError(f"{arg} must be {'over' if above else 'at least'} {low:g}, not {value!r}")
     if high is not None and result > high:

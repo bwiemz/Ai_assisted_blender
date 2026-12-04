@@ -350,6 +350,7 @@ class ShapesCoreTest(unittest.TestCase):
             (ValueError, "radius", lambda: shapes.tube([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], [0.1, 0.2, 0.3])),
             (ValueError, "profile", lambda: shapes.lathe([(-0.1, 0.0), (0.2, 1.0)])),
             (ValueError, "angle", lambda: shapes.lathe(VASE, angle=0.0)),
+            (ValueError, "angle", lambda: shapes.lathe(VASE, angle=10**400)),  # past the float range
             (ValueError, "axis", lambda: shapes.lathe(VASE, axis="W")),
             (TypeError, "segments", lambda: shapes.lathe(VASE, segments=8.5)),
             (TypeError, "path", lambda: shapes.sweep(DIAMOND, "path")),

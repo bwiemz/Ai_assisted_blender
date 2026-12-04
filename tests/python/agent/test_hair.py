@@ -502,6 +502,8 @@ class StrandsTest(unittest.TestCase):
         before = len(bpy.data.objects)
         with self.assertRaises(ValueError):
             agent.hair.strands(guides, width=-1.0)
+        with self.assertRaisesRegex(ValueError, "width"):
+            agent.hair.strands(guides, width=10**400)  # an int past the float range
         self.assertEqual(len(bpy.data.objects), before, "nothing is left behind")
 
 

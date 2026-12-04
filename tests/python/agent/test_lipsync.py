@@ -216,6 +216,7 @@ class PhonemeTest(unittest.TestCase):
             {"characters": ["a"], "character_start_times_seconds": [0.0], "character_end_times_seconds": []},
             {"characters": ["a"], "character_start_times_seconds": [0.2], "character_end_times_seconds": [0.1]},
             [{"word": "a", "start": "soon", "end": 1.0}],
+            [{"word": "a", "start": 10**400, "end": 1.0}],  # an int past the float range
             [{"text": "a", "start": 0.0, "end": 1.0}],
         ]
         for value in bad:
@@ -387,7 +388,7 @@ class KeyTest(unittest.TestCase):
         self.assertEqual(result["shapes"], ["jawOpen"])
         with self.assertRaisesRegex(TypeError, "obj"):
             lipsync.key(bpy.data.objects.new("Empty", None), track)
-        for name, value in (("smoothing", -1.0), ("intensity", 0.0), ("fps", 0.0)):
+        for name, value in (("smoothing", -1.0), ("intensity", 0.0), ("intensity", 10**400), ("fps", 0.0)):
             options: dict[str, Any] = {name: value}
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                 lipsync.key(head, track, **options)

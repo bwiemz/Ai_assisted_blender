@@ -164,6 +164,10 @@ class PoseTest(unittest.TestCase):
         self.assertNotIn("Flag", bpy.data.actions)
         with self.assertRaisesRegex(ValueError, "weight"):
             motion.apply_pose(obj, {}, weight=math.nan)
+        with self.assertRaisesRegex(ValueError, "weight"):
+            motion.apply_pose(obj, {}, weight=10**400)  # an int past the float range
+        with self.assertRaisesRegex(ValueError, "location"):
+            motion.apply_pose(obj, {"pelvis": {"location": (10**400, 0, 0)}})
         with self.assertRaisesRegex(ValueError, "'nope'"):
             motion.apply_pose(obj, {"nope": {"rotation": (1, 0, 0, 0)}})
         with self.assertRaisesRegex(ValueError, "'nope'"):
@@ -311,6 +315,7 @@ class BlockTest(unittest.TestCase):
             ([{"frame": 1, "pose": "down", "hold": -1}], "hold"),
             ([{"frame": 1, "pose": "down", "bounce": 1}], "bounce"),
             ([{"frame": 1}], "pose"),
+            ([{"frame": 10**400, "pose": "down"}], "frame"),  # an int past the float range
             ([{"frame": 1, "pose": {}}, {"frame": 5, "pose": {}}], "pose"),
         ]
         actions = len(bpy.data.actions)

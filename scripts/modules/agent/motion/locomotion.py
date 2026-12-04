@@ -25,6 +25,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
+from .._numbers import finite
 from ..mocap import _pose
 from ._body import (
     Rig,
@@ -80,7 +81,9 @@ def _timing(gait: _Gait, speed: float | None, stride: float | None, cadence: flo
         raise ValueError(f"give at most two of speed, stride and cadence (or frames), not {', '.join(given)}: "
                          "the third follows (speed = stride × cadence / 120)")
     if frames is not None:
-        length, cause = float(frames), f"frames {frames}"
+        # An int too large to be a float (10**400) is as far out of range as inf.
+        length = float(frames) if finite(frames) else math.inf if frames > 0 else -math.inf
+        cause = f"frames {frames}"
     elif cadence is not None:
         length, cause = fps * 120.0 / cadence, f"cadence {cadence:g}"
     elif speed is not None and stride is not None:

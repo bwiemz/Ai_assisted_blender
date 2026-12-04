@@ -32,6 +32,7 @@ from typing import Any, cast
 import bpy
 from mathutils import Euler, Matrix, Quaternion, Vector
 
+from .._numbers import finite
 from .._result import returns
 from ..mocap import _pose
 from ..schema import suggest
@@ -217,7 +218,8 @@ def check_pose(obj: bpy.types.Object, value: object, arg: str = "pose") -> Pose:
             items = numbers
             if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in items):
                 raise TypeError(f"{arg}: {name}.{channel} must be numbers, not {numbers!r}")
-            floats = tuple(float(cast(float, v)) for v in items)
+            # An int too large to be a float (10**400) is refused below as inf would be.
+            floats = tuple(float(cast(float, v)) if finite(cast(float, v)) else math.inf for v in items)
             sizes = (3, 4) if channel == "rotation" else (3,)
             if len(floats) not in sizes or not all(math.isfinite(v) for v in floats):
                 raise ValueError(f"{arg}: {name}.{channel} must be {' or '.join(map(str, sizes))} finite numbers, "
@@ -440,7 +442,7 @@ def apply_pose(armature: bpy.types.Object, pose: str | bpy.types.Action | Mappin
     obj = _pose.armature(armature, "armature")
     if isinstance(weight, bool) or not isinstance(weight, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise TypeError(f"weight must be a number, not {weight!r}")
-    if not math.isfinite(weight):
+    if not finite(weight):
         raise ValueError(f"weight must be a finite number, not {weight!r}")
     target = resolve(obj, pose)
     names = check_bones(obj, bones)
