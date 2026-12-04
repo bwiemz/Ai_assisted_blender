@@ -39,6 +39,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``hair``        anime hair: ribbons and clumps from guides, a check against the head, bone chains
 - ``motion``      keyframes from intent: pose assets, mirroring, blocking with anticipation and overshoot,
                   walk and run cycles, ready-made actions, follow-through on spring bones
+- ``lipsync``     words to phonemes and visemes, tracks from TTS timings or a WAV, keyed shape keys
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
     from . import ingest as ingest
     from . import insert as insert
     from . import job as job
+    from . import lipsync as lipsync
     from . import mocap as mocap
     from . import modstack as modstack
     from . import motion as motion
@@ -142,6 +144,7 @@ SUBMODULES: tuple[str, ...] = (
     "ingest",
     "hair",
     "motion",
+    "lipsync",
 )
 
 
