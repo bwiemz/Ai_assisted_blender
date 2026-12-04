@@ -35,6 +35,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``dense``       region edits on dense meshes without Edit mode; masked bulk operations
 - ``scene_scale`` massive scenes: audit, shared meshes, instancing, display budget, frozen rigs
 - ``reference``   concept turnarounds: split a sheet into views, match the model's silhouettes
+- ``ingest``      image-to-3D meshes: import, clean, stand upright, symmetry
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -69,6 +70,7 @@ if TYPE_CHECKING:
     from . import hardsurface as hardsurface
     from . import health as health
     from . import image as image
+    from . import ingest as ingest
     from . import insert as insert
     from . import job as job
     from . import mocap as mocap
@@ -132,6 +134,7 @@ SUBMODULES: tuple[str, ...] = (
     "script",
     "image",
     "reference",
+    "ingest",
 )
 
 
