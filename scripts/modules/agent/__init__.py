@@ -41,7 +41,8 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
                   walk and run cycles, ready-made actions, follow-through on spring bones
 - ``lipsync``     words to phonemes and visemes, tracks from TTS timings or a WAV, keyed shape keys,
                   the inside of the mouth
-- ``shapes``      lofts, sweeps, lathes and tubes with clean quads and UVs; rebuilt with new arguments
+- ``shapes``      lofts, sweeps, lathes, tubes, arches, roofs, stairs and railings with clean quads and
+                  UVs; rebuilt with new arguments
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
