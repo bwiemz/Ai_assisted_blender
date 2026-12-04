@@ -259,7 +259,7 @@ with tests that failed first. The rulings made while fixing them follow the list
 ### Rulings while fixing them
 
 - G19: Ruling: the shortlist (rank the trials on quick unwraps, finish the best 2) runs only for islands over 500 faces — ungated it broke test_unwrap_packs_and_density (78 overlaps) and test_pipeline_on_synthetic_generated_mesh (10): quick ranking is unsure on small islands — cost if wrong: a smaller speedup (8k Suzanne 83.0 → 75.4 s, same report).
-- G20: Ruling: a failed ingest step deletes only the image files it added (.png .exr .jpg .jpeg .tga .tif .tiff) in out_dir, never files that were there before (those it rewrote are named in the warning) — cost if wrong: a non-image file a failed step wrote stays.
+- G20: Ruling: a failed ingest step deletes only the image files it added (.png .exr .jpg .jpeg .tga .tif .tiff) in out_dir, never files that were there before (those it rewrote are named in the warning) — cost if wrong: a non-image file a failed step wrote stays. (Superseded: since 5f02ed8b, only new files under the names the step writes; see the last section.)
 - G21: Ruling: a scalp or head object outside the view layer is read without its modifiers, with a printed note, not an error (5.3's evaluated_get returns the original there) — cost if wrong: a caller wanting a hard stop sees only a note.
 - G21: Ruling: root_hint with root_attribute raises ValueError (contradictory input) — cost if wrong: a script passing both breaks with a clear message.
 - G21: Ruling: UV v follows hair_root_distance's length share too (the existing test pins v == distance) — cost if wrong: v differs from the index share by the root's move.
@@ -268,3 +268,22 @@ with tests that failed first. The rulings made while fixing them follow the list
 - G24: Ruling: one cap of 300 steps for both stair kinds (300 straight steps: ~91k faces, 1.4 s; a spiral grows linearly but shares the rule) — cost if wrong: a spiral over 300 steps (a 54 m tower) is built as two flights.
 - G24: Ruling: a value for a repeated closing point is taken only when it equals the first point's; a different one is refused naming both — cost if wrong: a caller who meant a seam of two sizes gets an error, not a silently dropped value.
 - Final: Ruling: the known rig refusal is recognised by the step's "RuntimeError: 'rig' failed: ValueError: " start and markers_from_mesh's advice "give markers_from_mesh the body mesh alone"; a match skipped for want of a concept image passes — cost if wrong: rewording that advice turns the validation red until KNOWN_REFUSAL follows it.
+
+## Minors from the final review
+
+Six minors the final review of the minors pass deferred, fixed on fix/gap-4-review-minors on 2026-12-04:
+
+- Final: minor (fixed in 23544e27): lipsync.key's failure path ran _replay before removing the strip, the sequence editor and the action; a raising _replay would mask the call's error and leak them.
+- Final: minor (fixed in 5f02ed8b): ingest's _undo_files deleted any image new in out_dir since the step began, including one another process dropped there meanwhile.
+- Final: minor (fixed in 9814ed86): locomotion's float(frames) and shapes.core.number() raised OverflowError for ints past the float range (10**400) instead of a ValueError naming the argument.
+- Final: minor (fixed in df6f8a76): _result's memo, keyed by id(), kept the first declaration for a dict shared under two differently declared keys.
+- Final: minor (fixed in e34e3122): hair.guides() skips short curves, so strands' hair_strand counted the kept guides, not the source curves.
+- Final: minor (fixed in 9814ed86): motion.apply_pose with weight 10**400 raised OverflowError from math.isfinite.
+
+### Rulings while fixing them
+
+- Final: Ruling: the OverflowError minor is fixed at every scalar number check gap list 4 added (11, through one helper, agent._numbers.finite), not only the three named; the checks of gap lists 1-3 with the same defect (about 15) are left as they are — cost if wrong: 8 more one-line changes than asked; the older checks still raise OverflowError for such an int.
+- Final: Ruling: a failed ingest step deletes only new files under the names it writes (transfer's base colour, delight's de-lit image, check's sheet, from the helpers the steps write with), not every new image in out_dir; this replaces G20's suffix rule — cost if wrong: a file a step writes under a name the helpers do not give stays after a failure.
+- Final: Ruling: the result memo matches a dict's declaration by equality, so places declared alike (checks and failed) still share one object, and places declared differently get one copy each — cost if wrong: a caller comparing the two places by identity sees two objects.
+- Final: Ruling: hair_strand is an object's curve index (a skipped curve leaves a gap); strands given point lists number them by list position as before, and tiles are still picked per kept strand — cost if wrong: a script expecting hair_strand to run 0..N-1 without gaps sees one.
+- Final: Ruling: when undoing a failed lipsync.key itself fails, the failure becomes a note on the call's error (BaseException.add_note) and the rest of the undo still runs — cost if wrong: a caller who only reads the message, not its notes, misses that something was left behind.
