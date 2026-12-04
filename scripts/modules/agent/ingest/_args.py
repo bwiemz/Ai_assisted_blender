@@ -25,6 +25,13 @@ def mesh_object(obj: object, name: str = "obj") -> tuple[bpy.types.Object, bpy.t
     return obj, obj.data
 
 
+def single_user(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> None:
+    """ValueError when ``mesh`` has other users: editing it would change them too."""
+    if mesh.users > 1:
+        raise ValueError(f"{obj.name!r} shares its mesh with {mesh.users - 1} other user(s), which editing it "
+                         "would change too: give it its own copy first (obj.data = obj.data.copy())")
+
+
 def attribute(mesh: bpy.types.Mesh, name: str) -> bpy.types.Attribute | None:
     """The mesh's attribute ``name``, or None."""
     # Not attributes.get(): fake-bpy-module types it as returning only the default.

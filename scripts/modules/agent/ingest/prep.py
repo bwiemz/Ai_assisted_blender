@@ -36,7 +36,7 @@ from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
 from .._result import returns
-from ._args import choice, flag, mesh_object, number, with_faces
+from ._args import choice, flag, mesh_object, number, single_user, with_faces
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -251,8 +251,10 @@ def clean(obj: bpy.types.Object, *, merge_distance: float = 1e-5, fill_holes: in
     :return: {"merged_vertices", "removed_loose", "removed_degenerate",
         "removed_duplicate_faces", "z_fighting_faces", "holes_filled", "flipped_fixed",
         "components": the connected parts after}.
+    :raises ValueError: For bad options, or a mesh other objects share (they would change too).
     """
     obj, mesh = mesh_object(obj)
+    single_user(obj, mesh)
     distance = number("merge_distance", merge_distance) / _world_scale(obj)
     if isinstance(fill_holes, bool) or not isinstance(fill_holes, int) or fill_holes < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ValueError(f"fill_holes must be a whole number of edges, at least 0, not {fill_holes!r}")
@@ -645,8 +647,10 @@ def normalize(obj: bpy.types.Object, *, kind: str = "CHARACTER", up: str = "AUTO
         applied, "up_from" and "forward_from": the world axes found or given, "confidence": 0
         to 1, "height_m": the height after}, and "warning" naming the axis to pass explicitly
         when the confidence is under 0.6.
+    :raises ValueError: For bad options, or a mesh other objects share (they would change too).
     """
     obj, mesh = mesh_object(obj)
+    single_user(obj, mesh)
     what = choice("kind", kind, KINDS)
     up_name = choice("up", up, ("AUTO", *AXES))
     forward_name = choice("forward", forward, ("AUTO", *AXES))
@@ -737,9 +741,11 @@ def symmetrize(obj: bpy.types.Object, *, side: str = "AUTO", tolerance: float = 
     :param side: ``"+X"``, ``"-X"``, or ``"AUTO"``: the side with more vertices.
     :return: {"kept": "+X" or "-X", "score_before": the symmetry score of the X = 0 plane
         before (as ``symmetry``), "vertices", "faces": the counts after}.
-    :raises ValueError: For bad options, or a mesh with shape keys (they would not be mirrored).
+    :raises ValueError: For bad options, a mesh with shape keys (they would not be mirrored), or a
+        mesh other objects share.
     """
     obj, mesh = mesh_object(obj)
+    single_user(obj, mesh)
     which = choice("side", side, _SIDES)
     reach = number("tolerance", tolerance, positive=True)
     with_faces(obj, mesh)

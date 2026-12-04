@@ -235,6 +235,23 @@ class IngestPrepTest(unittest.TestCase):
         pushed = agent.ingest.symmetrize(fx.humanoid(name="Right", texture=False), side="+X")
         self.assertEqual(pushed["kept"], "+X")
 
+    def test_shared_mesh_is_refused(self) -> None:
+        # A linked duplicate shares the mesh: editing it would move and reshape the other copy.
+        obj = fx.messy_sphere("Shared").obj
+        twin = obj.copy()
+        assert twin is not None
+        bpy.context.scene.collection.objects.link(twin)
+        obj.rotation_euler.x = math.radians(90.0)
+        bpy.context.view_layer.update()
+        before = positions(twin, world=True)
+        for call in (lambda: agent.ingest.clean(obj), lambda: agent.ingest.normalize(obj, kind="PROP"),
+                     lambda: agent.ingest.symmetrize(obj)):
+            with self.assertRaisesRegex(ValueError, r"'Shared' shares its mesh with 1 other"):
+                call()
+        np.testing.assert_array_equal(positions(twin, world=True), before)
+        self.assertIs(twin.data, obj.data)
+        self.assertGreater(agent.ingest.symmetry(obj)["score"], 0.0)  # reading it is fine
+
     def test_bad_arguments_name_themselves(self) -> None:
         obj = fx.humanoid(texture=False)
         for call, name in (
