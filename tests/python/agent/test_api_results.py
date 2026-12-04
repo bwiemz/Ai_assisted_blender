@@ -178,6 +178,35 @@ class ResultsTest(unittest.TestCase):
             _ = result["Roughnes"]
         self.assertIn("BaseColor", str(caught.exception))
 
+    def test_outer_function_wraps_an_inner_result_as_its_own(self) -> None:
+        @_result.returns("a")
+        def inner() -> dict[str, Any]:
+            return {"a": {"x": 1}}
+
+        @_result.returns("a", nested={"a": ("x",)})
+        def outer() -> dict[str, Any]:
+            return inner()
+
+        found = outer()
+        for part, where in ((found, "outer's result"), (found["a"], "outer['a']'s result")):
+            with self.subTest(where=where), self.assertRaises(KeyError) as caught:
+                _ = part["missing"]
+            self.assertIn(where, str(caught.exception))
+            self.assertNotIn("<locals>.inner", str(caught.exception))
+
+    def test_parts_shared_in_one_result_stay_shared(self) -> None:
+        @_result.returns("checks", "failed", nested={"checks": ("ok",), "failed": ("ok",)})
+        def verify() -> dict[str, Any]:
+            checks = [{"ok": True}, {"ok": False}]
+            return {"checks": checks, "failed": [check for check in checks if not check["ok"]]}
+
+        found = verify()
+        self.assertIs(found["failed"][0], found["checks"][1])
+        self.assertIsInstance(found["failed"][0], _result.Result)
+        with self.assertRaises(KeyError) as caught:
+            _ = found["checks"][1]["okay"]
+        self.assertIn("verify['checks'][1]'s result", str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

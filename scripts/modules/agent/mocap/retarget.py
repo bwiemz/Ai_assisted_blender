@@ -227,7 +227,8 @@ def retarget(
     frames = sample(source, action, range(start, end + 1), list(ch_s.bones()))
     solver = Solver(target)
     bases = {name: bone.matrix_basis.copy() for name, bone in pose(target).bones.items()}
-    mapped = [name for name in solver.order if name in ch_t.bones()]
+    targets = ch_t.bones()
+    mapped = [name for name in solver.order if name in targets]
     keys = Keys(target)
     for frame in frames:
         moved = frame.matrices[hips_s].to_translation() - bones_s[hips_s].head_local + lift_s

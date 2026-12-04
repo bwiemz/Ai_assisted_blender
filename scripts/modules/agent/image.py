@@ -30,6 +30,7 @@ __all__ = (
 
 import math
 import numbers
+import shutil
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -44,8 +45,8 @@ from .schema import suggest
 
 ORIGINS = ("TOP", "BOTTOM")
 
-#: The font ``text`` draws with (Blender's interface font).
-_FONT = 0
+#: The font ``text`` draws with: Blender's interface font, loaded as a font of this module's own.
+_UI_FONT = "Inter.woff2"
 #: Where the baseline sits in a text box, and the box's height, as fractions of the size.
 _BASELINE = 0.8
 _BOX = 1.3
@@ -190,8 +191,10 @@ def to_blender(pixels: npt.ArrayLike, name: str, *, origin: str, colorspace: str
     ``save()`` it to keep it with the blend file.
 
     :param pixels: H x W or H x W x 1..4 values (see ``write``).
-    :param name: The image's name. An image of that name linked from a library is left alone
-        and a new one made (Blender numbers its name; use the returned image).
+    :param name: The image's name. An image of that name linked from a library, or a Render Result
+        or Viewer image, is left alone and a new one made (Blender numbers its name; use the
+        returned image). An image reused loses its packed file and alpha mode, as a new one has
+        neither.
     :param origin: Which row of ``pixels`` is the top: ``"TOP"`` or ``"BOTTOM"``.
     :param colorspace: How Blender interprets the values: ``"sRGB"`` for colours as seen on screen,
         ``"Non-Color"`` for data (normals, masks), or another colour space of this build.
@@ -207,9 +210,12 @@ def to_blender(pixels: npt.ArrayLike, name: str, *, origin: str, colorspace: str
         raise ValueError(f"no colour space {colorspace!r}{suggest(colorspace, names)}")
     height, width = array.shape[:2]
     image = bpy.data.images.get(name)
-    if image is None or image.library is not None:
+    if image is None or image.library is not None or image.type in {"RENDER_RESULT", "COMPOSITING"}:
         image = bpy.data.images.new(name, width, height, alpha=True, float_buffer=True)
     else:
+        if image.packed_file is not None:  # Packed, the old pixels would come back with the file.
+            image.unpack(method="REMOVE")
+        image.alpha_mode = "STRAIGHT"  # As a new image's.
         image.source = "GENERATED"
         image.generated_type = "BLANK"
         image.use_generated_float = True
@@ -224,22 +230,50 @@ def to_blender(pixels: npt.ArrayLike, name: str, *, origin: str, colorspace: str
     return image
 
 
+def _font() -> int:
+    """
+    The interface font under an id of this module's own, so drawing never changes the size,
+    colour or position of font 0, which the interface and add-ons draw with.
+    """
+    # blf.load gives back the font already loaded from the same path (font 0 for this one), so the
+    # font is loaded through a link in Blender's session temp folder, removed when it quits. Loaded
+    # on each call, not kept: loading factory settings frees fonts, and a kept id would go stale.
+    # (system_resource, which the stubs lack, finds folders only, not files.)
+    utils: Any = bpy.utils
+    ui_font = Path(str(utils.system_resource("DATAFILES", path="fonts"))) / _UI_FONT
+    private = Path(bpy.app.tempdir) / f"agent_image_{_UI_FONT}"
+    loaded = -1
+    try:
+        if not private.is_file():
+            private.unlink(missing_ok=True)  # A link left broken.
+            try:
+                private.symlink_to(ui_font)
+            except OSError:  # No symlinks here (Windows without the right): a copy will do.
+                _ = shutil.copyfile(ui_font, private)
+        if private.is_file():
+            loaded = blf.load(str(private))
+    except OSError:
+        pass  # A missing font file or temp folder: draw with font 0, as before.
+    return max(loaded, 0)
+
+
 def _coverage(text: str, size_px: int) -> npt.NDArray[np.float32]:
     """How much ``text`` covers each pixel of its box (top row first, 0..1)."""
-    blf.size(_FONT, size_px)
-    width = max(1, math.ceil(blf.dimensions(_FONT, text)[0]) + 2)
+    font = _font()
+    blf.size(font, size_px)
+    width = max(1, math.ceil(blf.dimensions(font, text)[0]) + 2)
     height = max(1, math.ceil(size_px * _BOX))
     # The stubs give these context managers no __enter__ or __exit__.
     buffer: Any = imbuf.new((width, height), buffer_type="FLOAT")
     try:
         with buffer.with_buffer(write=True) as view:
             np.asarray(view)[...] = 0.0
-        blf.color(_FONT, 1.0, 1.0, 1.0, 1.0)
+        blf.color(font, 1.0, 1.0, 1.0, 1.0)
         # The box's top-left is (0, 0); blf places the baseline, counting rows from the bottom.
-        blf.position(_FONT, 1, height - 1 - round(size_px * _BASELINE), 0)
-        binding: Any = blf.bind_imbuf(_FONT, buffer)
+        blf.position(font, 1, height - 1 - round(size_px * _BASELINE), 0)
+        binding: Any = blf.bind_imbuf(font, buffer)
         with binding:
-            blf.draw_buffer(_FONT, text)
+            blf.draw_buffer(font, text)
         with buffer.with_buffer() as view:
             drawn: npt.NDArray[np.float32] = np.array(view, dtype=np.float32)
     finally:

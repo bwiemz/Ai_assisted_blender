@@ -18,12 +18,15 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
-from typing import override
+from typing import Any, override
 from unittest import mock
 
 import agent
+import blf
 import bpy
+import imbuf
 import numpy as np
+import numpy.typing as npt
 
 MODULES = Path(agent.__file__).resolve().parents[1]
 BLENDER_CLI = Path(agent.__file__).resolve().parents[3] / "tools/agent/mcp_server/blmcp/tools_helpers/blender_cli.py"
@@ -58,6 +61,32 @@ class ScriptTest(unittest.TestCase):
             self.assertIn("usage:", err.getvalue())
             self.assertIn("--size", err.getvalue())
             self.assertIn("--name", err.getvalue())
+
+    def test_args_tuples_nan_and_usage_line(self) -> None:
+        self.assertEqual(run_args(["--", "--views", "front,back"], views=("front",)), {"views": ("front", "back")})
+        self.assertEqual(run_args(["--", "--sizes", "1,2"], sizes=(0,)), {"sizes": (1, 2)})
+        for argv in (["--", "--scale", "nan"], ["--", "--size", "x"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as caught:
+                _ = run_args(argv, scale=1.0, size=2)
+            self.assertEqual(caught.exception.code, 2)
+            errors = [json.loads(line.removeprefix(agent.script.ERROR_PREFIX))
+                      for line in out.getvalue().splitlines() if line.startswith(agent.script.ERROR_PREFIX)]
+            self.assertEqual(len(errors), 1, out.getvalue())
+            self.assertIn(argv[1], errors[0]["message"])
+            self.assertIn("usage:", errors[0]["message"])
+
+    def test_main_takes_an_option_named_like_its_own_parameters(self) -> None:
+        done = self.run_script("""
+            import agent
+
+            @agent.script.main(options={"reset": False, "options": "x"}, n=1)
+            def run(args):
+                return args
+            """, "--reset", "--options", "y", "--n", "2")
+        lines = [line for line in done.stdout.splitlines() if line.startswith(agent.script.RESULT_PREFIX)]
+        self.assertEqual([json.loads(line.removeprefix(agent.script.RESULT_PREFIX)) for line in lines],
+                         [{"reset": True, "options": "y", "n": 2}], done.stdout + done.stderr)
 
     def test_reset_and_select_only(self) -> None:
         _ = bpy.ops.mesh.primitive_cube_add()
@@ -195,6 +224,28 @@ class ImageTest(unittest.TestCase):
         self.assertIn("sRGB", str(caught.exception))
         self.assertNotIn("Other", bpy.data.images)
 
+    def test_to_blender_leaves_render_results_and_drops_old_state(self) -> None:
+        scene = bpy.context.scene
+        scene.render.engine = "BLENDER_WORKBENCH"
+        scene.render.resolution_x = scene.render.resolution_y = 8
+        scene.camera = bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera"))
+        scene.collection.objects.link(scene.camera)
+        _ = bpy.ops.render.render()
+        render = bpy.data.images["Render Result"]
+        made = agent.image.to_blender(np.zeros((2, 2, 4)), "Render Result", origin="TOP")
+        self.assertIsNot(made, render)
+        self.assertEqual(render.type, "RENDER_RESULT")
+        self.assertEqual(tuple(made.size), (2, 2))  # pyright: ignore[reportArgumentType] (a sequence at run time)
+
+        packed = agent.image.to_blender(np.full((2, 2, 4), 0.25), "Packed", origin="TOP")
+        packed.pack()
+        packed.alpha_mode = "PREMUL"
+        again = agent.image.to_blender(np.full((3, 3, 4), 0.75), "Packed", origin="TOP")
+        self.assertIs(again, packed)
+        self.assertIsNone(again.packed_file)
+        self.assertEqual(again.alpha_mode, bpy.data.images.new("Fresh", 1, 1).alpha_mode)
+        np.testing.assert_allclose(agent.image.read(again, origin="TOP"), np.full((3, 3, 4), 0.75))
+
     def test_origin_required(self) -> None:
         path = agent.image.write(self.folder / "b.png", np.zeros((2, 2, 4)), origin="TOP")
         with self.assertRaises(TypeError):
@@ -224,6 +275,29 @@ class ImageTest(unittest.TestCase):
                 ink = np.any(tee != black, axis=2)
                 ink_rows = [row for row in (ink if origin == "TOP" else ink[::-1]) if row.any()]
                 self.assertGreater(np.count_nonzero(ink_rows[0]), 2 * np.count_nonzero(ink_rows[-1]))
+
+    def test_text_leaves_the_ui_font_alone(self) -> None:
+        def draw_with_font_0() -> npt.NDArray[np.float32]:
+            buffer: Any = imbuf.new((48, 32), buffer_type="FLOAT")
+            try:
+                with buffer.with_buffer(write=True) as view:
+                    np.asarray(view)[...] = 0.0
+                binding: Any = blf.bind_imbuf(0, buffer)
+                with binding:
+                    blf.draw_buffer(0, "Hi")
+                with buffer.with_buffer() as view:
+                    return np.array(view, dtype=np.float32)
+            finally:
+                buffer.free()
+
+        blf.size(0, 21)
+        blf.color(0, 0.0, 1.0, 0.0, 1.0)
+        blf.position(0, 3, 7, 0)
+        before = draw_with_font_0()
+        _ = agent.image.text(np.zeros((32, 64, 4)), "AB", (4, 6), origin="TOP", size_px=11, color=(1, 0, 0, 1))
+        after = draw_with_font_0()
+        self.assertGreater(np.count_nonzero(before), 20)
+        np.testing.assert_array_equal(after, before)
 
     def test_bad_arguments_name_themselves(self) -> None:
         black = np.zeros((8, 8, 4), dtype=np.float32)

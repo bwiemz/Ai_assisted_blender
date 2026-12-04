@@ -37,10 +37,11 @@ __all__ = (
 )
 
 import json
+import math
 import sys
 import traceback
-from collections.abc import Callable, Iterable
-from typing import Any
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any, cast
 
 import bpy
 
@@ -62,7 +63,7 @@ def _usage(defaults: dict[str, object]) -> str:
         option = "--" + name.replace("_", "-")
         if isinstance(default, bool):
             parts.append(f"[{option} | --no-{option[2:]}]")
-        elif isinstance(default, list):
+        elif isinstance(default, (list, tuple)):
             parts.append(f"[{option} a,b,...]")
         else:
             kind = type(default).__name__ if default is not None else "str"
@@ -71,7 +72,10 @@ def _usage(defaults: dict[str, object]) -> str:
 
 
 def _fail(defaults: dict[str, object], message: str) -> SystemExit:
-    print(f"{message}\n{_usage(defaults)}", file=sys.stderr, flush=True)
+    text = f"{message}\n{_usage(defaults)}"
+    print(text, file=sys.stderr, flush=True)
+    # The error line too, so the MCP server and a job report what was wrong, not only exit code 2.
+    print(ERROR_PREFIX + json.dumps({"message": text, "traceback": ""}), flush=True)
     return SystemExit(2)
 
 
@@ -82,15 +86,20 @@ def _convert(name: str, default: object, text: str) -> object:
         if lowered in _TRUE or lowered in _FALSE:
             return lowered in _TRUE
         raise ValueError(f"--{name} takes no value (or one of {', '.join(_TRUE + _FALSE)}), not {text!r}")
-    if isinstance(default, list):
+    if isinstance(default, (list, tuple)):
         items: list[Any] = list(default)  # pyright: ignore[reportUnknownArgumentType]
         sample: object = items[0] if items else ""
-        return [_convert(name, sample, part.strip()) for part in text.split(",") if part.strip()]
+        parts = [_convert(name, sample, part.strip()) for part in text.split(",") if part.strip()]
+        return tuple(parts) if isinstance(default, tuple) else parts
     kind = type(default) if isinstance(default, (int, float)) else str
+    needs = f"--{name} needs {'an' if kind is int else 'a'} {kind.__name__}, not {text!r}"
     try:
-        return kind(text)
+        value = kind(text)
     except ValueError:
-        raise ValueError(f"--{name} needs {'an' if kind is int else 'a'} {kind.__name__}, not {text!r}") from None
+        raise ValueError(needs) from None
+    if isinstance(value, float) and math.isnan(value):
+        raise ValueError(needs)
+    return value
 
 
 @returns(dynamic=True)
@@ -101,12 +110,14 @@ def args(**defaults: object) -> dict[str, object]:
     Each keyword names an option and gives its default, whose type is the option's type:
     ``size=512`` takes ``--size 1024``; ``fast=False`` takes ``--fast`` and ``--no-fast``;
     ``views=["front"]`` takes ``--views front,back`` (the items have the type of the default's
-    first item, else ``str``); a ``None`` default takes text. Underscores in names are dashes
+    first item, else ``str``; a tuple default gives a tuple); a ``None`` default takes text; a
+    float option refuses ``nan``. Underscores in names are dashes
     on the command line (``texture_size`` is ``--texture-size``), and ``--name=value`` works too.
 
     :return: Every option, given or not.
-    :raises SystemExit: With code 2, after printing a usage line to stderr, for an unknown option,
-        a value of the wrong type, or a missing value.
+    :raises SystemExit: With code 2, after printing a usage line to stderr and the error line
+        (``ERROR_PREFIX`` and JSON) to stdout, for an unknown option, a value of the wrong type,
+        or a missing value.
     """
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     parsed: dict[str, object] = dict(defaults)
@@ -202,8 +213,8 @@ def _may_reset() -> str | None:
     return None
 
 
-def main(*, reset: bool = True, **defaults: object) -> Callable[[Callable[[dict[str, object]], object]],
-                                                                 Callable[[dict[str, object]], object]]:
+def main(*, reset: bool = True, options: Mapping[str, object] | None = None,
+         **defaults: object) -> Callable[[Callable[[dict[str, object]], object]], Callable[[dict[str, object]], object]]:
     """
     Make ``run(args)`` a script: when its file is the one Blender runs (``__main__``), parse the
     options (``args(**defaults)``), start from an empty file (``reset``), run, and ``emit`` the
@@ -213,13 +224,22 @@ def main(*, reset: bool = True, **defaults: object) -> Callable[[Callable[[dict[
     :param reset: Start from an empty file first (``agent.script.reset()``), but only in
         ``--background`` with no .blend opened: otherwise the open file is kept (and stderr says
         so), so a script run from the Text Editor or on a given file never discards it.
+    :param options: More options and their defaults, for an option named like a parameter of
+        ``main`` itself: ``main(options={"reset": False})`` takes ``--reset``.
     :param defaults: The options and their defaults, as for ``args``.
+    :raises TypeError: ``options`` is not a mapping, or names an option ``defaults`` names too.
     """
+    if options is not None and not isinstance(cast(object, options), Mapping):
+        raise TypeError(f"options must be a dict of options and defaults, not {type(options).__name__}")
+    twice = sorted(set(options or {}) & set(defaults))
+    if twice:
+        raise TypeError(f"options and the keywords both name {', '.join(twice)}")
+    every: dict[str, object] = {**(options or {}), **defaults}
 
     def decorate(run: Callable[[dict[str, object]], object]) -> Callable[[dict[str, object]], object]:
         if getattr(run, "__module__", None) != "__main__":
             return run
-        options = args(**defaults)
+        parsed = args(**every)
         try:
             if reset:
                 kept = _may_reset()
@@ -227,7 +247,7 @@ def main(*, reset: bool = True, **defaults: object) -> Callable[[Callable[[dict[
                     _reset_file()
                 else:
                     print(f"agent.script: kept the open file ({kept}); no reset", file=sys.stderr, flush=True)
-            value = run(options)
+            value = run(parsed)
         except Exception as ex:  # noqa: BLE001 (every failure becomes the error line and exit 1)
             text = traceback.format_exc()
             print(text, file=sys.stderr, flush=True)

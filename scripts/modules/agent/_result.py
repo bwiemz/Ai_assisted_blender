@@ -88,6 +88,23 @@ def _shape(keys: Sequence[str], optional: Sequence[str], nested: Mapping[str, Se
     return root
 
 
+class _Where:
+    """
+    Where a part of a result is (``uv.distortion['area']``, ``export.verify['checks'][3]``): kept as
+    its parent and key, and spelled out only when a message names it.
+    """
+
+    __slots__: tuple[str, ...] = ("_key", "_parent")
+
+    def __init__(self, parent: str | _Where, key: object) -> None:
+        self._parent: str | _Where = parent
+        self._key: object = key
+
+    @override
+    def __str__(self) -> str:
+        return f"{self._parent}[{self._key!r}]"
+
+
 class ResultKeyError(KeyError):
     """A ``KeyError`` whose message reads as written (``KeyError`` shows its argument's repr)."""
 
@@ -104,9 +121,9 @@ class Result(dict[str, Any]):
 
     __slots__: tuple[str, ...] = ("_declaration", "_source")
 
-    def __init__(self, data: Mapping[str, Any], *, source: str, declaration: Returns | None = None) -> None:
+    def __init__(self, data: Mapping[str, Any], *, source: str | _Where, declaration: Returns | None = None) -> None:
         super().__init__(data)
-        self._source: str = source
+        self._source: str | _Where = source
         self._declaration: Returns = declaration if declaration is not None else Returns(dynamic=True)
 
     def __missing__(self, key: object) -> Any:
@@ -127,8 +144,8 @@ class Result(dict[str, Any]):
     def get(self, key: str, default: Any = None, /) -> Any:
         declaration = self._declaration
         if (key not in self and not declaration.dynamic and key not in declaration.declared
-                and (self._source, str(key)) not in _hinted):
-            _hinted.add((self._source, str(key)))
+                and (str(self._source), str(key)) not in _hinted):
+            _hinted.add((str(self._source), str(key)))
             print(f"agent: {key!r} is not a key of {self._source}'s result "
                   f"(keys: {', '.join(str(k) for k in self) or 'none'})")
         return super().get(key, default)
@@ -139,30 +156,43 @@ class Result(dict[str, Any]):
         return (dict, (dict(self),))
 
 
-def _wrap(value: Any, declaration: Returns, source: str) -> Any:
-    """``value`` with its dicts (and the dicts in its lists) as ``Result``s."""
-    if isinstance(value, list):
-        items = cast("list[Any]", value)
-        return [_wrap(item, declaration, f"{source}[{i}]") for i, item in enumerate(items)]
-    if not isinstance(value, dict) or isinstance(value, Result):
+def _wrap(value: Any, declaration: Returns, source: str | _Where, made: dict[int, Any] | None = None) -> Any:
+    """
+    ``value`` with its dicts (and the dicts in its lists) as ``Result``s of ``source``. A
+    ``Result`` another declared function returned becomes this one's. A dict or list found in two
+    places of ``value`` (a check listed under ``checks`` and ``failed``) is one object in both.
+    """
+    if not isinstance(value, (list, dict)):
         return value
+    made = {} if made is None else made  # id of each dict or list of value -> its wrapped copy
+    key = id(cast(object, value))
+    found = made.get(key)
+    if found is not None:
+        return found
+    if isinstance(value, list):
+        items: list[Any] = []
+        made[key] = items
+        for i, item in enumerate(cast("list[Any]", value)):
+            items.append(_wrap(item, declaration, _Where(source, i), made))
+        return items
     result = Result(value, source=source, declaration=declaration)  # pyright: ignore[reportUnknownArgumentType]
+    made[key] = result
     for name, child in declaration.children.items():
         if name == "*":
             for key, item in result.items():
-                result[key] = _wrap(item, child, f"{source}[{key!r}]")
+                result[key] = _wrap(item, child, _Where(source, key), made)
         elif name in result:
-            result[name] = _wrap(result[name], child, f"{source}[{name!r}]")
+            result[name] = _wrap(result[name], child, _Where(source, name), made)
     return result
 
 
-def _check(value: Any, declaration: Returns, where: str) -> None:
+def _check(value: Any, declaration: Returns, where: str | _Where) -> None:
     """Raise ``AssertionError`` where ``value`` does not match its declaration."""
     if value is None:
         return
     if isinstance(value, (list, tuple)):
         for i, item in enumerate(value):  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
-            _check(item, declaration, f"{where}[{i}]")
+            _check(item, declaration, _Where(where, i))
         return
     if not isinstance(value, dict):
         raise AssertionError(f"{where} is a {type(value).__name__}, not a dict")  # noqa: TRY004 (every check failure is an AssertionError)
@@ -175,9 +205,9 @@ def _check(value: Any, declaration: Returns, where: str) -> None:
     for name, child in declaration.children.items():
         if name == "*":
             for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
-                _check(item, child, f"{where}[{key!r}]")
+                _check(item, child, _Where(where, cast(object, key)))
         elif name in value:
-            _check(value[name], child, f"{where}[{name!r}]")
+            _check(value[name], child, _Where(where, name))
 
 
 def returns(*keys: str, optional: tuple[str, ...] = (), nested: Mapping[str, Sequence[str]] | None = None,
