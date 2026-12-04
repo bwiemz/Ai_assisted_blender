@@ -14,6 +14,7 @@ from typing import Any, override
 import bpy
 import numpy as np
 from agent import health, shapes
+from mathutils import Vector
 
 RECT = [(-4.0, -2.5), (4.0, -2.5), (4.0, 2.5), (-4.0, 2.5)]
 
@@ -92,6 +93,26 @@ def misplaced_seams(obj: bpy.types.Object) -> int:
         parted = len(found) == 2 and max(abs(p - q) for p, q in zip(found[0], found[1], strict=True)) > 1e-6
         wrong += parted != edge.use_seam
     return wrong
+
+
+def shell_volumes(obj: bpy.types.Object) -> list[float]:
+    """The signed volume each connected part encloses (positive when its faces point out)."""
+    mesh: Any = obj.data
+    parent = list(range(len(mesh.vertices)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for edge in mesh.edges:
+        parent[root(edge.vertices[0])] = root(edge.vertices[1])
+    volumes: dict[int, float] = {}
+    for poly in mesh.polygons:
+        key = root(poly.vertices[0])
+        volumes[key] = volumes.get(key, 0.0) + float(np.dot(np.array(poly.center), np.array(poly.normal))) * poly.area / 3.0
+    return list(volumes.values())
 
 
 def report(obj: bpy.types.Object) -> dict[str, Any]:
@@ -180,7 +201,21 @@ class ShapesArchitectureTest(unittest.TestCase):
         raised = coordinates(shapes.roof([(x, y, 3.0) for x, y in RECT], kind="HIP"))
         self.assertAlmostEqual(float(raised[:, 2].max()) - top, 3.0, places=6)
 
+        rounded = [(round(x, 3), round(y, 3)) for x, y in hexagon(3.0)]  # typed to three decimals
+        peak = coordinates(shapes.roof(rounded, kind="HIP", overhang=0.0))
+        self.assertEqual(int((peak[:, 2] > peak[:, 2].max() - 1e-6).sum()), 1)
+        self.assertEqual(len(shells(shapes.roof(rounded, kind="PAGODA", tiers=2))), 2)
+        vectors = shapes.roof([Vector(p) for p in RECT], kind="HIP")  # mathutils vectors and numpy integers
+        shapes.rebuild(vectors, pitch=40.0)
+        whole_metres = shapes.roof([(np.int64(x), np.int64(y)) for x, y in ((0, 0), (4, 0), (4, 2), (0, 2))])
+        shapes.rebuild(whole_metres, overhang=0.5)
+        self.assertAlmostEqual(float(coordinates(whole_metres)[:, 0].max()), 4.5, places=6)
+
         objects = len(bpy.data.objects)
+        lopsided = hexagon(3.0)
+        lopsided[0] = (3.3, 0.0)
+        with self.assertRaisesRegex(ValueError, "rectangles or regular polygons.*sides"):
+            shapes.roof(lopsided, kind="HIP")
         ell = [(0.0, 0.0), (4.0, 0.0), (4.0, 2.0), (2.0, 2.0), (2.0, 4.0), (0.0, 4.0)]
         with self.assertRaisesRegex(ValueError, "rectangles or regular polygons"):
             shapes.roof(ell)
@@ -242,6 +277,12 @@ class ShapesArchitectureTest(unittest.TestCase):
         self.assertGreaterEqual(float((np.degrees(np.arctan2(top[:, 1], top[:, 0])) % 360.0).min()),
                                 270.0 - 270.0 / 17.0 - 1e-6)
         self.assertEqual(len(shells(shapes.stairs(0.9, 3.0, 0.0, kind="SPIRAL", inner_radius=0.2))), 19)
+        single = shapes.stairs(1.0, 0.15, 0.0, kind="SPIRAL", turn=300.0, stringers=False)
+        self.assertEqual(len(levels(single)), 1)
+        objects = len(bpy.data.objects)
+        with self.assertRaisesRegex(ValueError, "turn"):  # one step a whole turn round
+            shapes.stairs(1.0, 0.15, 0.0, kind="SPIRAL")
+        self.assertEqual(len(bpy.data.objects), objects)
 
     def test_railing_posts_on_path(self) -> None:
         path = [(0.0, 0.0, 0.0), (4.0, 0.0, 0.0), (4.0, 3.0, 0.0)]
@@ -261,6 +302,20 @@ class ShapesArchitectureTest(unittest.TestCase):
         self.assertAlmostEqual(float(co[:, 2].max()), 1.0, places=6)
         self.assertLess(max(float(p[:, 2].max()) for p in posts), 1.0)
         self.assertEqual(len(shells(shapes.railing(path, post_spacing=1.2, balusters=2))), 9 + 7 * 2)
+        corner = min(posts, key=lambda p: float(np.linalg.norm(p[:, :2].mean(axis=0) - (4.0, 0.0))))
+        self.assertAlmostEqual(float(np.ptp(corner[:, 0])), 0.06, places=6)  # square to both rails, not a diamond
+        self.assertAlmostEqual(float(np.ptp(corner[:, 1])), 0.06, places=6)
+        closing = [(0.0, 0.0, 0.0), (5.0, 0.0, 0.0), (5.0, 5.0, 0.0), (0.0, 5.0, 0.0), (0.0, 0.0, 0.0)]
+        looped = [p for p in shells(shapes.railing(closing)) if len(p) == 8]
+        self.assertEqual(len(looped), 20)  # a point list that comes back to its start is a closed loop
+        centres = np.array([p[:, :2].mean(axis=0) for p in looped])
+        self.assertGreater(float(np.linalg.norm(centres[:, None] - centres[None], axis=2)[np.triu_indices(20, 1)].min()),
+                           0.5)  # none stacked on another (they stand 1 m apart)
+        bar = [(0.03, -0.02), (0.03, 0.02), (-0.03, 0.02), (-0.03, -0.02)]
+        profiled = shapes.railing(path, rail_profile=[*bar, bar[0]])
+        self.assertEqual(report(profiled)["degenerate_faces"], 0)
+        single_precision = [(np.float32(x), np.float32(y)) for x, y in bar]
+        self.assertEqual(len(shells(shapes.railing(path, rail_profile=single_precision))), 9)
         rising = coordinates(shapes.railing([(0.0, 0.0, 0.0), (0.0, 3.0, 2.0)], height=0.9))
         square = [(1.5, -0.2, 0.0), (3.0, 0.0, 0.0), (3.0, 3.0, 0.0), (0.0, 3.0, 0.0), (0.0, 0.0, 0.0)]
         curve_data = bpy.data.curves.new("Loop", 'CURVE')
@@ -315,8 +370,7 @@ class ShapesArchitectureTest(unittest.TestCase):
                 self.assertEqual(found["uv"]["overlapping_faces"], 0)
                 self.assertEqual(found["uv"]["zero_area_faces"], 0)
                 self.assertEqual(misplaced_seams(obj), 0)
-                volume = sum(float(np.dot(centre, normal)) * area for centre, normal, area in faces(obj)) / 3.0
-                self.assertGreater(volume, 0.0)  # faces point out
+                self.assertGreater(min(shell_volumes(obj)), 0.0)  # every part's faces point out
                 self.assertIn(obj.name, bpy.context.collection.objects)
         self.assertTrue(set(shapes.BUILDERS).issuperset({"arch", "roof", "stairs", "railing"}))
 

@@ -51,6 +51,7 @@ from .core import (
     path_points,
     points,
     sweep_rows,
+    unrepeated,
     whole,
 )
 
@@ -68,6 +69,7 @@ _OGEE = (math.radians(70.0), math.radians(40.0))  # an ogee's lower arc turns in
 _TIER = 0.7  # a pagoda tier's size against the one below
 _SLOPE_ROWS = 8  # rows of quads from a roof's wall line to its top
 _STRING = 1.5  # a stringer's depth in risers
+_FIT = 1e-3  # how far a footprint may stray from regular or square (relative length, radians) before it is refused
 _X = np.array([1.0, 0.0, 0.0])
 _Z = np.array([0.0, 0.0, 1.0])
 
@@ -480,6 +482,9 @@ class _Footprint:
     across: Array  # its shorter side's, to the left of ``along``
     half: tuple[float, float]  # a rectangle's half length and half width
     apothem: float  # a regular polygon's distance from its centre to each side
+    given: Array  # the points as given (2D or 3D), for ``rebuild``
+    spread: float  # how much its sides' lengths differ, relative to the longest
+    bend: float  # how much its corners' angles differ (radians)
 
     def inset(self, d: float) -> Array:
         """The outline moved ``d`` inward (outward for d < 0); sides that shrink away meet in a point."""
@@ -527,15 +532,25 @@ def _footprint(value: object) -> _Footprint:
     before = np.roll(unit, 1, axis=0)
     turns = np.arctan2(before[:, 0] * unit[:, 1] - before[:, 1] * unit[:, 0], np.sum(before * unit, axis=1))
     convex = bool((turns > 1e-9).all())
-    regular = convex and float(np.ptp(lengths)) < 1e-6 * size and float(np.ptp(turns)) < 1e-6
-    rectangle = convex and len(corners) == 4 and bool(np.allclose(turns, math.pi / 2.0, atol=1e-6))
+    spread = float(np.ptp(lengths)) / float(lengths.max())
+    bend = float(np.ptp(turns))
+    regular = convex and spread < _FIT and bend < _FIT
+    rectangle = convex and len(corners) == 4 and float(np.abs(turns - math.pi / 2.0).max()) < _FIT
     centre = corners.mean(axis=0)
-    longer = 0 if lengths[0] >= lengths[1] else 1
-    along = unit[longer]
-    across = np.array([-along[1], along[0]])
-    half = (0.5 * float(lengths[longer]), 0.5 * float(lengths[1 - longer]))
+    if regular:  # typed coordinates are rounded: make it exactly regular, keeping its centre, size and first corner
+        radius = float(np.linalg.norm(corners - centre, axis=1).mean())
+        start = math.atan2(float(corners[0, 1] - centre[1]), float(corners[0, 0] - centre[0]))
+        angles = start + 2.0 * math.pi * np.arange(len(corners)) / len(corners)
+        corners = centre + radius * np.column_stack([np.cos(angles), np.sin(angles)])
+    along, across, half = np.array([1.0, 0.0]), np.array([0.0, 1.0]), (0.0, 0.0)
+    if rectangle:  # its frame, from both pairs of sides
+        longer = 0 if lengths[0] + lengths[2] >= lengths[1] + lengths[3] else 1
+        direction = unit[longer] - unit[longer + 2]
+        along = direction / float(np.linalg.norm(direction))
+        across = np.array([-along[1], along[0]])
+        half = (0.25 * float(lengths[longer] + lengths[longer + 2]), 0.25 * float(lengths[1 - longer] + lengths[3 - longer]))
     apothem = float(np.linalg.norm(0.5 * (corners[0] + corners[1]) - centre))
-    return _Footprint(corners, level, rectangle, regular, centre, along, across, half, apothem)
+    return _Footprint(corners, level, rectangle, regular, centre, along, across, half, apothem, array, spread, bend)
 
 
 def _ring(corners: Array, counts: Sequence[int]) -> Array:
@@ -629,7 +644,8 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
     above the eaves line; on a square or regular polygon the hips meet at a point.
 
     :param footprint: The outline the roof sits on: a rectangle (GABLE, HIP) or a regular polygon
-        (HIP, PAGODA), as (x, y) points, or level (x, y, z) points to set its height.
+        (HIP, PAGODA), as (x, y) points, or level (x, y, z) points to set its height. Rounded
+        coordinates are fine: within 0.1 % of regular (or square) it is made exact.
     :param kind: "GABLE" (ridge along the rectangle's length, open ends), "HIP" or "PAGODA".
     :param pitch: The slope in degrees, over 0 and at most 75.
     :param overhang: How far the eaves reach past the footprint (and a gable's ends past its own).
@@ -659,7 +675,10 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
     label = name_arg(name)
     scale = number(uv_scale, "uv_scale", low=0.0, above=True)
     if not (shape.rectangle or shape.regular):
-        raise ValueError("footprint: roof footprints are rectangles or regular polygons; this one is neither")
+        raise ValueError(f"footprint: roof footprints are rectangles or regular polygons; this one is neither: its "
+                         f"sides differ by {100.0 * shape.spread:.2g} % and its corners by "
+                         f"{math.degrees(shape.bend):.2g} degrees (each must be under {100.0 * _FIT:g} % and "
+                         f"{math.degrees(_FIT):.2g} degrees, a rectangle's corners that near square)")
     if form == "GABLE" and not shape.rectangle:
         raise ValueError("footprint: a GABLE roof needs a rectangle (roof footprints are rectangles or regular polygons)")
     if form == "PAGODA" and not shape.regular:
@@ -690,7 +709,8 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
         for tier in range(count):
             size = _TIER**tier
             tier_shape = _Footprint(shape.centre + (shape.corners - shape.centre) * size, shape.level, False, True,
-                                    shape.centre, shape.along, shape.across, shape.half, shape.apothem * size)
+                                    shape.centre, shape.along, shape.across, shape.half, shape.apothem * size,
+                                    shape.given, shape.spread, shape.bend)
             last = tier == count - 1
             top = tier_shape.apothem if last else (1.0 - _TIER) * tier_shape.apothem
             part = _Part()
@@ -699,7 +719,7 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
                       tan=tan, rise=rise, lift=curve * out * size * 1.5, base=shape.level + tier * step)
             parts.append(part)
     return _build(parts, [], name=label, builder_name="roof", uv_scale=scale,
-                  args={"footprint": footprint, "kind": form, "pitch": slope, "overhang": out, "thickness": thick,
+                  args={"footprint": shape.given, "kind": form, "pitch": slope, "overhang": out, "thickness": thick,
                         "eave_curve": curve, "tiers": count, "tier_height": tier_height, "name": label,
                         "uv_scale": scale})
 
@@ -791,6 +811,9 @@ def stairs(width: float, height: float, run: float, *, steps: int | None = None,
             for a, b in ((-0.5 * wide, x0), (x1, 0.5 * wide)):
                 grids.append(_string(a, b, ends, np.array([0.0, tall]), _STRING * riser, spiral=False))
     else:
+        if angle / count >= 360.0 - 1e-9:
+            raise ValueError(f"turn: {count} step(s) turning {angle:g} degrees would each turn a whole circle; give "
+                             "more steps or less turn")
         outer = inner + wide
         a_in, a_out = (inner + board, outer - board) if boxed else (inner, outer)
         each = math.radians(angle) / count
@@ -871,7 +894,7 @@ def _post_places(line: Array, closed: bool, spacing: float) -> list[float]:
 
 
 def _point_at(line: Array, closed: bool, place: float) -> tuple[Array, Array]:
-    """The point at an arc length along a path (wrapping round a closed one) and the path's level direction there."""
+    """The point at an arc length along a path (wrapping round a closed one) and the path's level direction there (at a corner, the next side's)."""
     loop = np.vstack([line, line[:1]]) if closed else line
     seg = np.diff(loop, axis=0)
     lengths = np.linalg.norm(seg, axis=1)
@@ -882,12 +905,7 @@ def _point_at(line: Array, closed: bool, place: float) -> tuple[Array, Array]:
     k = max(k, 0)
     t = (place - float(arc[k])) / float(lengths[k])
     point = loop[k] + seg[k] * t
-    direction = seg[k] / lengths[k]
-    at_start = abs(place - float(arc[k])) < 1e-9 and (closed or k > 0)
-    if at_start:  # at a corner: the bisector of the two sides
-        before = seg[k - 1] / lengths[k - 1]
-        direction = before + direction
-    level = direction * np.array([1.0, 1.0, 0.0])
+    level = seg[k] * np.array([1.0, 1.0, 0.0])  # at a corner, the side leaving it (square to both at a right angle)
     norm = float(np.linalg.norm(level))
     return point, level / norm if norm > 1e-9 else _X
 
@@ -910,13 +928,13 @@ def railing(path: Sequence[Sequence[float]] | bpy.types.Object, *, height: float
     evenly between, at most ``post_spacing`` apart; a rail swept along the path with its top
     ``height`` above it (kept upright); ``balusters`` thinner bars between each pair of posts.
 
-    :param path: 3D points (world space) or a curve object (its first spline, Bezier or Poly; a
-        cyclic one makes a closed loop of railing).
+    :param path: 3D points (world space) or a curve object (its first spline, Bezier or Poly). A
+        cyclic spline, or points whose last repeats the first, makes a closed loop of railing.
     :param height: The rail's top above the path.
     :param post_spacing: The most distance between posts along the path.
     :param post_size: The posts' width (balusters are half as wide).
-    :param rail_profile: The rail's section, 2D points round a closed outline (X across, Y up);
-        None is a rounded rectangle 0.06 wide and 0.04 tall.
+    :param rail_profile: The rail's section, 2D points round a closed outline (X across, Y up; it
+        may repeat its first point last); None is a rounded rectangle 0.06 wide and 0.04 tall.
     :param balusters: Bars between each pair of neighbouring posts.
     :param name: The new object's name.
     :param uv_scale: UVs are metres times this.
@@ -927,12 +945,15 @@ def railing(path: Sequence[Sequence[float]] | bpy.types.Object, *, height: float
         fewer than 3 points, or other bad values.
     """
     line, cyclic = path_points(path)
+    given = line
+    if len(line) > 3 and float(np.linalg.norm(line[0] - line[-1])) < 1e-9:  # back to its start: a loop
+        cyclic = True
     if cyclic and len(line) > 2 and float(np.linalg.norm(line[0] - line[-1])) < 1e-9:
         line = line[:-1]
     tall = number(height, "height", low=0.0, above=True)
     spacing = number(post_spacing, "post_spacing", low=0.0, above=True)
     size = number(post_size, "post_size", low=0.0, above=True)
-    profile = _RAIL if rail_profile is None else points(rail_profile, "rail_profile", 2, least=3)
+    profile = _RAIL if rail_profile is None else unrepeated(points(rail_profile, "rail_profile", 2, least=3), 3)
     between = whole(balusters, "balusters", low=0)
     label = name_arg(name)
     scale = number(uv_scale, "uv_scale", low=0.0, above=True)
@@ -958,6 +979,7 @@ def railing(path: Sequence[Sequence[float]] | bpy.types.Object, *, height: float
                 _box(part, point, along, 0.5 * size, reach)
                 parts.append(part)
     return _build(parts, [rail], name=label, builder_name="railing", uv_scale=scale,
-                  args={"path": path if isinstance(path, bpy.types.Object) else line, "height": tall,
-                        "post_spacing": spacing, "post_size": size, "rail_profile": rail_profile,
+                  args={"path": path if isinstance(path, bpy.types.Object) else given, "height": tall,
+                        "post_spacing": spacing, "post_size": size,
+                        "rail_profile": None if rail_profile is None else profile,
                         "balusters": between, "name": label, "uv_scale": scale})

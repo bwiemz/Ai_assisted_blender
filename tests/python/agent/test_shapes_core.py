@@ -157,6 +157,36 @@ class ShapesCoreTest(unittest.TestCase):
         shapes.rebuild(obj, twist=90.0)
         self.assertAlmostEqual(float(coordinates(obj)[:, 2].mean()), 3.0, places=6)
 
+    def test_curve_moved_without_update(self) -> None:
+        """A curve (or its parent) moved in the same script is read where it is now."""
+        data = bpy.data.curves.new("Path", 'CURVE')
+        spline = data.splines.new('POLY')
+        spline.points.add(2)
+        for point, co in zip(spline.points, [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 1.0, 0.0)], strict=True):
+            point.co = (*co, 1.0)
+        rig = bpy.data.objects.new("Rig", None)
+        path = bpy.data.objects.new("Path", data)
+        for obj in (rig, path):
+            bpy.context.scene.collection.objects.link(obj)
+        path.parent = rig
+        bpy.context.view_layer.update()
+        rig.location = (0.0, 0.0, 2.0)
+        path.location = (0.0, 0.0, 1.0)  # no view_layer.update() here
+        swept = shapes.sweep(DIAMOND, path, cap=None)
+        self.assertAlmostEqual(float(coordinates(swept)[:, 2].mean()), 3.0, places=6)
+
+    def test_repeated_closing_point(self) -> None:
+        """A closed outline that repeats its first point is the same outline."""
+        square = [(0.1, 0.1), (-0.1, 0.1), (-0.1, -0.1), (0.1, -0.1)]
+        line = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.5, 0.0)]
+        plain = shapes.sweep(square, line)
+        repeated = shapes.sweep([*square, square[0]], line)
+        self.assertEqual(len(coordinates(repeated)), len(coordinates(plain)))
+        self.assertEqual(report(repeated)["degenerate_faces"], 0)
+        sections = [ring(0.5, 0.0), ring(0.6, 1.0)]
+        self.assertEqual(sides(shapes.loft([[*s, s[0]] for s in sections])), sides(shapes.loft(sections)))
+        self.assertEqual(sides(shapes.loft(np.array(sections))), sides(shapes.loft(sections)))  # an array of sections
+
     def test_lathe_watertight(self) -> None:
         vase = shapes.lathe(VASE)
         found = report(vase)

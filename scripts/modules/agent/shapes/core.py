@@ -115,6 +115,13 @@ def points(value: object, arg: str, dims: int, *, least: int) -> Array:
     return array
 
 
+def unrepeated(array: Array, least: int) -> Array:
+    """``array`` without a last point that repeats its first (an outline given closed), if more than ``least`` remain."""
+    if len(array) > least and float(np.linalg.norm(array[0] - array[-1])) < 1e-9:
+        return array[:-1]
+    return array
+
+
 def name_arg(value: object) -> str:
     if not isinstance(value, str) or not value:
         raise TypeError(f"name must be a non-empty string, not {value!r}")
@@ -389,6 +396,7 @@ def build(grids: Sequence[Grid], *, name: str, builder_name: str, args: Mapping[
 def path_points(path: object, arg: str = "path") -> tuple[Array, bool]:
     """A path's points (world space) and whether it closes: a list of 3D points or a curve object."""
     if isinstance(path, bpy.types.Object):
+        bpy.context.view_layer.update()  # its world matrix, and its parents', may lag a move made this script
         curve = path.data
         if not isinstance(curve, bpy.types.Curve) or path.type != 'CURVE' or not curve.splines:
             raise TypeError(f"{arg} must be a list of 3D points or a curve object with a spline, not {path.name!r}")
@@ -524,7 +532,7 @@ def loft(sections: Sequence[Sequence[Sequence[float]]], *, closed: bool = True, 
     A surface through ``sections`` in order: quads between each section's points and the next's.
 
     :param sections: Two or more sections, each a list of 3D points (world space), all the same
-        number of points, in matching order.
+        number of points, in matching order. A closed section may repeat its first point last.
     :param closed: Each section is a closed ring (the last point joins the first).
     :param cap: Close the first and last sections (closed ones only): "NGON" (one face), "FAN"
         (triangles round a centre vertex), "QUAD" (quads round a centre vertex, a triangle left
@@ -540,11 +548,13 @@ def loft(sections: Sequence[Sequence[Sequence[float]]], *, closed: bool = True, 
     scale = number(uv_scale, "uv_scale", low=0.0, above=True)
     angle = number(smooth_angle, "smooth_angle", low=0.0, high=180.0)
     label = name_arg(name)
-    if isinstance(sections, (str, bytes)) or not isinstance(sections, Sequence):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+    if isinstance(sections, (str, bytes)) or not isinstance(sections, (Sequence, np.ndarray)):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise TypeError(f"sections must be a list of sections (lists of 3D points), not {type(sections).__name__}")
     if len(sections) < 2:
         raise ValueError(f"sections: a loft needs at least 2, not {len(sections)}")
     rings = [points(section, f"sections[{k}]", 3, least=3 if is_closed else 2) for k, section in enumerate(sections)]
+    if is_closed:
+        rings = [unrepeated(ring, 3) for ring in rings]
     counts = [len(ring) for ring in rings]
     if len(set(counts)) > 1:
         raise ValueError(f"sections have {', '.join(map(str, counts))} points: give each the same number")
@@ -578,7 +588,7 @@ def sweep(profile: Sequence[Sequence[float]], path: Sequence[Sequence[float]] | 
     path winds; on a closed path the small leftover turn is spread over its length. At a bend
     the profile stretches across it (a mitre), keeping the sweep's thickness.
 
-    :param profile: 2D points; its origin follows the path.
+    :param profile: 2D points; its origin follows the path. A closed one may repeat its first point last.
     :param path: 3D points (world space), or a curve object (its first spline, Bezier or Poly,
         in world space; a cyclic spline closes the path).
     :param closed_profile: The profile is a closed outline.
@@ -600,6 +610,8 @@ def sweep(profile: Sequence[Sequence[float]], path: Sequence[Sequence[float]] | 
         line = line[:-1]
     is_closed = flag(closed_profile, "closed_profile")
     shape = points(profile, "profile", 2, least=3 if is_closed else 2)
+    if is_closed:
+        shape = unrepeated(shape, 3)
     turn = number(twist, "twist")
     sizes = _scale(scale, len(line), "scale")
     direction: Array | None = None
