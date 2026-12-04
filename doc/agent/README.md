@@ -330,7 +330,7 @@ Add-ons and extensions installed into the stock config do not come across with i
     naming the axis to pass.
   - `delight` fits one smooth lighting (second-order spherical harmonics and an ambient-occlusion
     term) and a constant per segment. Hard painted shadows and coloured light stay in the albedo.
-    On the validated assets the fit explained 0.30–0.47 of the brightness variation.
+    On the validated assets the fit explained 0.31–0.47 of the brightness variation.
   - The rig is refused when long hair, a cape or a coat hangs beside the arms. Both validated
     characters were refused: Lyra's hair beside her left arm was taken for it, and Kaelen's
     one-shoulder cape widened his chest past where his arms join. The error says to give
@@ -338,9 +338,9 @@ Add-ons and extensions installed into the stock config do not come across with i
     markers.
 - **Automatic seams** judge each candidate cut by unwrapping it, so they take minutes on dense
   meshes: 2–3 minutes on a retopology of 10–12k quads, most of an ingest. Run them as a job.
-  On generated assets the layout uses 0.17–0.32 of the texture, and a dressed character's thin
-  cloth and hair can still overlap (16–21 % of Kaelen's and Lyra's faces after 40 cuts; the
-  result warns).
+  On generated assets the layout uses 0.17–0.31 of the texture, and a dressed character's thin
+  cloth and hair can still overlap (16–21 % of Kaelen's and Lyra's faces when the seam search
+  ends; the result warns).
 - **Matching a concept** compares silhouettes. A concept drawn on a gradient background with a
   floor shadow counts the shadow as figure: on both validated concepts the bottom bands came out
   worst. Front and back views are compared as drawn, never mirrored, so a model whose left and

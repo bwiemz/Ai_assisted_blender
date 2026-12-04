@@ -1240,7 +1240,9 @@ met before gap list 4, on scratch copies of:
 - `env_builder.py`, the project's hand-written Blender builders;
 - `SK_Kaelen.fbx`, the project's shipped rig: 138 bones with UE5 mannequin names.
 
-The runs were on 2026-12-04, on Task 82's code (af4b20fa) plus this task's changes.
+The runs were on 2026-12-04, on Task 82's code (af4b20fa) plus this task's changes. The
+characters ran again after the final review's fixes (9cc36c10), and their numbers here come from
+that run.
 
 ## Running it
 
@@ -1272,7 +1274,7 @@ memory asks.
 |---|---|---|---|
 | On `SK_Kaelen.fbx` the WALK cycle put the toes' tips 3.5 cm under the floor. Just after toe-off the toe unbends on a fixed schedule, faster than the swinging foot lifts the ball, so a long toe trails below the floor. | The toe's bend never leaves its tip under the floor at the ball's height in that frame (`Rig.toe_floor`). `test_toes_stay_above_the_floor` failed first: a 12 cm toe dipped 1.7 cm, and a toe sloping down from a raised ball 0.7 cm. | lowest toe tip −0.0347 m (rest 0.0005 m) | lowest toe tip 0.0005 m, its rest height |
 | Kaelen's rig was refused with "found no armpits: the arms must stand away from the body (A- or T-pose)", though he stands in a T-pose. His one-shoulder cape widens his chest to 0.29 m from the middle at 0.68 of his height, so the torso never widens where his arms join. The message sent an agent to re-pose arms that were already out. | The message also names a cape, a coat or long hair beside the arms, and the remedy that Lyra's message gives: give `markers_from_mesh` the body mesh alone. | refused, naming the pose | refused, naming the cape and the remedy |
-| `reference.match` reported both characters' front views as `mirrored`, which its documentation said means a model whose left and right are swapped. Neither is: Kaelen's cape is on his left shoulder in the concept and the model alike. The mirrored concept matched better by chance: 0.70 against 0.65 for Kaelen, 0.70 against 0.68 for Lyra. A figure's left and right differ less than a generated model differs from its concept, and the concepts' floor shadows tip the balance. An agent believing the flag would flip a correct model. | Front, back, top and bottom views are compared as drawn. Only side and three-quarter views, which sheets draw facing either way, are tried mirrored. `test_front_view_compared_as_drawn` failed first. | `mirrored` on both | as drawn |
+| `reference.match` reported both characters' front views as `mirrored`, which its documentation said means a model whose left and right are swapped. Neither is: Kaelen's cape is on his left shoulder in the concept and the model alike. The mirrored concept matched his model 0.698 against 0.691 as drawn, a margin of 0.007. A figure's left and right differ less than a generated model differs from its concept, and the concepts' floor shadows tip the balance. An agent believing the flag would flip a correct model. | Front, back, top and bottom views are compared as drawn. Only side and three-quarter views, which sheets draw facing either way, are tried mirrored. `test_front_view_compared_as_drawn` failed first. | `mirrored` on both | as drawn |
 | Importing `env_builder.py` wrote `__pycache__` into the assets folder, which the script promises never to write. Pointed at the project's own folder, it would have written there. | The import writes no bytecode. | `assets/__pycache__` | nothing written |
 
 Two findings are known limits, not defects (see the README):
@@ -1298,29 +1300,33 @@ again as it happened:
 
 ## The characters as jobs
 
-`validate_gap4_mcp.py` started both jobs at once. Lyra ran from 0 to 207 s, while Kaelen was
-QUEUED, and Kaelen ran from 207 to 353 s. Each job reported its progress ("lyra: ingest",
+`validate_gap4_mcp.py` started both jobs at once. Lyra ran from 0 to 148 s, while Kaelen was
+QUEUED, and Kaelen ran from 148 to 295 s. Each job reported its progress ("lyra: ingest",
 "lyra: done") and returned its numbers as JSON:
 
 | | Lyra | Kaelen |
 |---|---:|---:|
 | Source triangles | 1,006,440 | 825,020 |
-| Final faces (quads) | 10,513 (100 %) | 10,110 (100 %) |
-| UV islands | 28 | 35 |
-| Texture used | 0.324 | 0.307 |
-| Stretch, 95th percentile (target 0.08) | 0.219 | 0.170 |
-| Overlapping UV faces | 2,198 (21 %) | 1,590 (16 %) |
-| Non-manifold edges | 1 | 0 |
-| De-light's lighting fit (R²) | 0.30 | 0.47 |
+| Final faces (quads) | 11,049 (100 %) | 10,110 (100 %) |
+| UV islands | 30 | 35 |
+| Texture used | 0.265 | 0.307 |
+| Stretch, 95th percentile (target 0.08) | 0.270 | 0.170 |
+| Seam cuts (40 at most) | 37, target not met | 40, target not met |
+| Overlapping UV faces | 2,345 (21 %) | 1,590 (16 %) |
+| Non-manifold edges | 0 | 0 |
+| De-light's lighting fit (R²) | 0.31 | 0.47 |
 | Rig | refused (hair beside the arm) | refused (the cape) |
-| Concept match, front: IoU | 0.696 | 0.698 |
-| Height to width, model and concept | 2.11, 1.41 | 1.82, 1.50 |
-| Band width error | 0.215 | 0.119 |
-| Peak memory | 2.34 GB | 2.45 GB |
-| Ingest | 204.6 s (uv 168.6 s) | 144.2 s (uv 111.6 s) |
+| Concept match, front: IoU | 0.691 | 0.691 |
+| Height to width, model and concept | 2.01, 1.41 | 1.82, 1.50 |
+| Band width error | 0.205 | 0.119 |
+| Peak memory | 2.14 GB | 2.11 GB |
+| Ingest | 145.9 s (uv 106.7 s) | 144.8 s (uv 110.2 s) |
 
 The concepts' height-to-width ratios are lower than the models' because the floor shadow widens
-the concept's bounds.
+the concept's bounds. Lyra's seam search stopped after 37 cuts: no split of the 15 islands still
+over the stretch target lowered it. Since the final review her retopology is no longer mirrored
+(her symmetry score is over 0.9, but `symmetrize` was not asked for), and the pipeline's own check
+ran after the refused rig, in 0.14 s each.
 
 ![Kaelen after de-light, checked when the rig was refused: clay (top) and UV checker (bottom)](img/validation_gap4_kaelen.png)
 
@@ -1395,8 +1401,8 @@ Seconds per step, on Task 59's machine:
 
 | Step | Seconds |
 |---|---:|
-| Lyra's ingest (as a job) | 204.6 |
-| Kaelen's ingest (as a job) | 144.2 |
+| Lyra's ingest (as a job) | 145.9 |
+| Kaelen's ingest (as a job) | 144.8 |
 | The cliff's ingest | 178.6 |
 | WALK on SK_Kaelen | 0.018 |
 | `snapshot.poses`, 14 poses | 0.36 |
@@ -1406,4 +1412,4 @@ Seconds per step, on Task 59's machine:
 | A shape | 0.001–0.024 |
 | A snapshot of a 45k–75k-triangle head | 0.02–0.06 |
 
-The unwrap is still most of an ingest: 112–169 s of each.
+The unwrap is still most of an ingest: 107–169 s of each.
