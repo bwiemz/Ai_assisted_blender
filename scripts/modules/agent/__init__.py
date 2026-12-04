@@ -37,6 +37,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``reference``   concept turnarounds: split a sheet into views, match the model's silhouettes
 - ``ingest``      image-to-3D meshes: import, clean, stand upright, symmetry
 - ``hair``        anime hair: ribbons and clumps from guides, a check against the head, bone chains
+- ``motion``      keyframes from intent: pose assets, mirroring, blocking with anticipation and overshoot
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
     from . import job as job
     from . import mocap as mocap
     from . import modstack as modstack
+    from . import motion as motion
     from . import normals as normals
     from . import pdg as pdg
     from . import reference as reference
@@ -138,6 +140,7 @@ SUBMODULES: tuple[str, ...] = (
     "reference",
     "ingest",
     "hair",
+    "motion",
 )
 
 
