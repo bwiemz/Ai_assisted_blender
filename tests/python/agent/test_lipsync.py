@@ -362,6 +362,32 @@ class KeyTest(unittest.TestCase):
         self.assertEqual((owner.animation_data.action, owner.animation_data.action_slot), (playing, slot))
         self.assertEqual(len(bpy.data.actions), actions + 1)
 
+    def test_a_failed_undo_keeps_the_calls_error(self) -> None:
+        """When putting back the animation fails too, the call's own error is raised, with a note
+        saying so, and the sound strip, sequence editor and action still go."""
+        head = anime_head()
+        add_arkit_shapes(head)
+        track = [{"start": 0.0, "end": 0.5, "viseme": "AA"}]
+        keys = sys.modules["agent.lipsync.keys"]
+
+        def refused(*_args: Any) -> None:
+            raise RuntimeError("slot refused")
+
+        def stuck(*_args: Any) -> None:
+            raise RuntimeError("replay stuck")
+
+        scene = bpy.context.scene
+        scene.sequence_editor_clear()  # so the call makes one, to undo with the rest
+        actions = len(bpy.data.actions)
+        with tempfile.TemporaryDirectory() as folder:
+            sound = write_wav(Path(folder) / "voice.wav", speech())
+            with mock.patch.object(keys, "_play", refused), mock.patch.object(keys, "_replay", stuck), \
+                    self.assertRaisesRegex(RuntimeError, "slot refused") as caught:
+                lipsync.key(head, track, sound=str(sound))
+        self.assertIn("replay stuck", "\n".join(getattr(caught.exception, "__notes__", [])))
+        self.assertIsNone(scene.sequence_editor, "the sound strip and the editor made for it are removed")
+        self.assertEqual(len(bpy.data.actions), actions, "the action is removed")
+
     def test_key_documents_its_arguments(self) -> None:
         doc = lipsync.key.__doc__ or ""
         for name in ("obj", "track", "start_frame", "fps", "intensity", "smoothing", "min_hold", "mapping", "sound"):

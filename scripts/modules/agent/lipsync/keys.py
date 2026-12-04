@@ -14,7 +14,7 @@ __all__ = (
 )
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -163,6 +163,15 @@ def _replay(owner: bpy.types.Key, had: bool, action: bpy.types.Action | None,
         animation.action = action
     if action is not None and slot is not None and animation.action_slot != slot:
         animation.action_slot = slot
+
+
+def _undoing(error: BaseException, what: str, step: Callable[[], object]) -> None:
+    """Run ``step``, a part of undoing a failed ``key``. If it fails too, a note on ``error`` (the
+    call's own, still the one raised) says so, and the rest of the undoing goes on."""
+    try:
+        _ = step()
+    except Exception as failure:  # noqa: BLE001 (the call's own error is the one to raise)
+        error.add_note(f"lipsync.key could not {what} after that: {type(failure).__name__}: {failure}")
 
 
 @returns("frames", "shapes", "visemes", "keys")
@@ -315,13 +324,16 @@ def key(obj: bpy.types.Object, track: Sequence[Mapping[str, Any]], *, start_fram
             except RuntimeError as error:
                 raise ValueError(f"sound: {sound!r} could not be read ({error})") from error
         _play(owner, action, slot)
-    except BaseException:
-        _replay(owner, had_animation, replaced, replaced_slot)
-        if strip is not None and scene.sequence_editor is not None:
-            scene.sequence_editor.strips.remove(strip)
-        if editor_made and scene.sequence_editor is not None:
-            scene.sequence_editor_clear()
-        bpy.data.actions.remove(action)
+    except BaseException as error:
+        # Each part is undone even if one before it fails: the call's own error is the one raised.
+        sequences = scene.sequence_editor
+        _undoing(error, "put back the shape keys' animation",
+                 lambda: _replay(owner, had_animation, replaced, replaced_slot))
+        if strip is not None and sequences is not None:
+            _undoing(error, "remove the sound strip", lambda: sequences.strips.remove(strip))
+        if editor_made and sequences is not None:
+            _undoing(error, "remove the sequence editor", scene.sequence_editor_clear)
+        _undoing(error, "remove the action", lambda: bpy.data.actions.remove(action))
         raise
     if replaced is not None and replaced.users == 0 and not replaced.use_fake_user:
         replaced.use_fake_user = True  # only these shape keys used it: keep it through a save
