@@ -142,6 +142,15 @@ class PhysicsTest(unittest.TestCase):
         self.assertEqual(mocap.airborne_ranges(self.rig, action, {FOOT_L: [(1, 3)]}, frame_range=(10, 20)),
                          [(10, 20)])
 
+    def test_flight_starts_when_the_feet_leave(self) -> None:
+        # Still to frame 10, thrown straight up, down again on frame 21: 10 is the last frame on the
+        # ground (it has not moved since 9) and 21 the first again (it stays), whatever the speed
+        # on their other side.
+        lift = {f: 0.3 * math.sin(math.pi * (f - 10) / 11) for f in range(10, 22)}
+        action = stand(self.rig, 30, lift)
+        self.assertEqual(mocap.airborne_ranges(self.rig, action), [(11, 20)])
+        self.assertEqual(mocap.detect_contacts(self.rig, action, [FOOT_L])[FOOT_L], [(1, 10), (21, 30)])
+
     def test_jump_arc_hits_apex(self) -> None:
         action = stand(self.rig, 40)
         start = mocap.com_track(self.rig, action)[0]

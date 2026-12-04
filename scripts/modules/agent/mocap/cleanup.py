@@ -100,8 +100,9 @@ def detect_contacts(
 ) -> dict[str, list[tuple[int, int]]]:
     """
     When each bone is planted: its lower end (head or tail, in world space) within ``height`` of
-    the lowest it gets in the range and moving slower than ``speed``, for ``min_frames`` frames
-    or more.
+    the lowest it gets in the range and moving slower than ``speed`` across the frames either
+    side, or under half that to or from one of them (so the frame before a foot leaps off, and
+    the one it lands on, count), for ``min_frames`` frames or more.
 
     :param action: Default the armature's active action.
     :param bones: Default the feet and toes ``character.characterize`` finds.
@@ -135,8 +136,11 @@ def detect_contacts(
         if len(low) < 2:
             contacts[name] = []
             continue
-        velocity = np.gradient(low, axis=0) * fps
-        moving = np.linalg.norm(velocity, axis=1)
+        # Across both neighbours, or (half as slow) from one: the central difference alone calls the
+        # last frame on the ground moving whenever the next is already in the air.
+        across = np.linalg.norm(np.gradient(low, axis=0), axis=1) * fps
+        step = np.linalg.norm(np.diff(low, axis=0), axis=1) * fps
+        moving = np.minimum(across, 2.0 * np.minimum(np.r_[step[0], step], np.r_[step, step[-1]]))
         lifted = low[:, 2] - low[:, 2].min()
         contacts[name] = _runs([bool(h < height and v < speed) for h, v in zip(lifted, moving, strict=True)],
                                start, min_frames)

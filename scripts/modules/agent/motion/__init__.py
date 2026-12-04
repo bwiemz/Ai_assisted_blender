@@ -4,19 +4,28 @@
 
 """
 Keyframe animation from intent: poses saved as pose assets, read back, blended and mirrored left
-to right; blocking, poses keyed on frames with eases, anticipation, overshoot and holds.
+to right; blocking, poses keyed on frames with eases, anticipation, overshoot and holds; walk and
+run cycles and ready-made actions (idle, attack, hit, jump, turns) for any humanoid rig; and
+follow-through on spring bones.
 """
 
 from __future__ import annotations
 
 from .block import EASES, INTERPOLATIONS, block
+from .locomotion import GAITS, locomotion
 from .poses import apply_pose, pose, save_pose
+from .templates import TEMPLATES, follow_through, template
 
 __all__ = (
     "EASES",
+    "GAITS",
     "INTERPOLATIONS",
+    "TEMPLATES",
     "apply_pose",
     "block",
+    "follow_through",
+    "locomotion",
     "pose",
     "save_pose",
+    "template",
 )
