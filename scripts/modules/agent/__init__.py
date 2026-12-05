@@ -68,6 +68,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
                   and VAT clips
 - ``rocks``       faceted rocks: a hull chiselled by planar cuts, soft normals, box-mapped UVs
 - ``water``       rivers on a heightfield: a course traced down its flow, a water surface, flow and shore maps
+- ``gameplay``    gameplay metadata: ledges, climbable walls, grapple points, vaults, tags, engine export
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -105,6 +106,7 @@ if TYPE_CHECKING:
     from . import eyes as eyes
     from . import face_sdf as face_sdf
     from . import foliage as foliage
+    from . import gameplay as gameplay
     from . import garment as garment
     from . import hair as hair
     from . import hardsurface as hardsurface
@@ -201,6 +203,7 @@ SUBMODULES: tuple[str, ...] = (
     "variants",
     "rocks",
     "water",
+    "gameplay",
 )
 
 
