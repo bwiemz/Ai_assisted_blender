@@ -198,8 +198,9 @@ def set_lightmap_channel(mesh):
     if free < LIGHTMASS_UV_CHANNELS:
         mesh.set_editor_property("light_map_coordinate_index", free)
     else:
-        unreal.log_warning("%s uses %d UV channels and Lightmass reads only the first %d: no lightmap UVs "
-                           "generated (light it as a movable mesh)" % (mesh.get_name(), free, LIGHTMASS_UV_CHANNELS))
+        unreal.log_warning("%s uses %d UV channels and Lightmass reads only channels 0 to %d: no lightmap UVs "
+                           "generated (light it as a movable mesh)"
+                           % (mesh.get_name(), free, LIGHTMASS_UV_CHANNELS - 1))
 
 def add_bone_sockets(mesh):
     for socket in MANIFEST.get("sockets", []):
