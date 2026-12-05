@@ -1,0 +1,368 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""
+Import a UE5 export into Unreal Editor 5.9 with its own script and read back what the engine
+holds, for ``roundtrip.py``'s ``run``. Run inside the editor with the BlenderAgentRuntime plugin
+built and enabled (its ``AgentReadbackLibrary`` reads what 5.9's Python cannot: a skeletal mesh's
+levels, every level's screen size, which levels each morph target has data on, physics bodies,
+collision by shape, a static mesh's sockets), with
+these arguments (``ue.run_script(..., args=...)``):
+
+- ``script``: the export's ``import_<name>.py``; ``manifest``: its ``manifest.json``;
+- ``out``: the JSON file to write (``roundtrip.json``);
+- ``shot`` (optional): a PNG for a screenshot of the mesh from its front (the manifest's
+  ``axes.front``), taken ``wait`` seconds (default 90) after the import so the shaders compile,
+  lit by a sun toward ``light`` ("x,y,z" in Unreal's axes). It needs a renderer.
+
+A toon export needs the toon masters: when ``/Game/BlenderAgent/M_AgentToon`` is missing, this
+builds them first with ``build_toon_master.py`` beside it (a renderer is needed for that too).
+
+``out`` gets (format ``AGENT_ROUNDTRIP``): ``name``, ``kind``, ``mesh``; ``lods`` (each
+``level``, ``triangles``, ``bounds`` in centimetres, ``morph_targets``, ``screen_size``);
+``bones`` (``count``, ``roots``, ``names``); ``sockets`` (each ``name``, ``bone``, ``location``);
+``materials`` (``slots``: each ``slot``, ``material``, ``overlay``; ``instances`` by name, every
+material instance in the destination: ``parent``, ``scalars``, ``vectors``, ``textures``,
+``flags``, ``masked``); ``collision`` (static: by shape); ``physics`` (skeletal: ``asset`` and
+its ``bodies``); ``animations`` by action (``path``, ``keys``, ``length``, ``root_motion``,
+``notifies``); ``lightmap`` (static: ``uv_index``, ``resolution``, ``generated``: the levels that
+generate lightmap UVs); ``springs`` (``asset``, ``springs``, ``colliders``; None without
+springs); ``render`` (``file``, ``error``). A failure writes ``error`` instead, and raises: the
+runner quits with exit code 1.
+"""
+
+# pyright: basic
+
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+import unreal
+
+HERE = Path(__file__).resolve().parent
+TOON_MATERIAL = "/Game/BlenderAgent/M_AgentToon"
+LIBRARY = unreal.MaterialEditingLibrary
+#: Montage Notify and Montage Notify Window, the classes the import gives events and windows.
+NOTIFY_CLASSES = ("AnimNotify_PlayMontageNotify", "AnimNotify_PlayMontageNotifyWindow")
+#: The most seconds the screenshot may take to be written.
+SHOT_TIMEOUT = 120.0
+
+
+def report(**values):
+    """One ``AGENT_UE {json}`` line for ``ue.results``."""
+    unreal.log("AGENT_UE " + json.dumps(values, sort_keys=True))
+
+
+def argument(name, default=None):
+    return os.environ.get("AGENT_UE_ARG_" + name.upper(), default)
+
+
+def run_file(path):
+    """Run a Python file as the editor's console would; its globals."""
+    namespace = {"__file__": str(path), "__name__": "__agent_import__"}
+    exec(compile(Path(path).read_text(encoding="utf-8"), str(path), "exec"), namespace)  # noqa: S102 (the export's own script, or build_toon_master.py)
+    return namespace
+
+
+def _path(obj):
+    return None if obj is None else obj.get_path_name()
+
+
+def _vector(value):
+    return [value.x, value.y, value.z]
+
+
+def _readback():
+    library = getattr(unreal, "AgentReadbackLibrary", None)
+    if library is None:
+        raise RuntimeError("unreal.AgentReadbackLibrary is missing: build and enable BlenderAgent's "
+                           "BlenderAgentRuntime plugin (tools/agent/unreal/Plugins) in this project")
+    return library
+
+
+def find_mesh(destination, kind):
+    cls = unreal.StaticMesh if kind == "static" else unreal.SkeletalMesh
+    for path in unreal.EditorAssetLibrary.list_assets(destination, recursive=False):
+        asset = unreal.load_asset(path)
+        if isinstance(asset, cls):
+            return asset
+    raise RuntimeError(f"no {cls.__name__} in {destination}")
+
+
+def read_levels(mesh):
+    """Each LOD level (``AgentReadbackLibrary.get_levels``: 5.9's Python reads no skeletal levels or screen sizes)."""
+    levels = []
+    for index, level in enumerate(_readback().get_levels(mesh)):
+        has = level.get_editor_property("has_bounds")
+        levels.append({"level": index, "triangles": level.get_editor_property("triangles"),
+                       "vertices": level.get_editor_property("vertices"),
+                       "bounds": [_vector(level.get_editor_property("min")), _vector(level.get_editor_property("max"))]
+                       if has else None,
+                       "morph_targets": sorted(str(n) for n in level.get_editor_property("morph_targets")),
+                       "screen_size": level.get_editor_property("screen_size"),
+                       "render_screen_size": level.get_editor_property("render_screen_size")})
+    return levels
+
+
+def read_bones(mesh):
+    bones = [(str(b.get_editor_property("name")), str(b.get_editor_property("parent")))
+             for b in _readback().get_bones(mesh)]
+    return {"count": len(bones), "roots": sorted(name for name, parent in bones if parent == "None"),
+            "names": [name for name, _ in bones]}
+
+
+def read_sockets(mesh):
+    """Each socket, its bone "" on a static mesh (a static mesh's sockets are protected from 5.9's Python)."""
+    found = []
+    for socket in _readback().get_sockets(mesh):
+        bone = str(socket.get_editor_property("bone"))
+        found.append({"name": str(socket.get_editor_property("name")), "bone": "" if bone == "None" else bone,
+                      "location": _vector(socket.get_editor_property("location"))})
+    return found
+
+
+def read_instance(instance):
+    """A material instance's parent, every parameter it has with its value, and whether it is Masked."""
+    values = {"scalars": {}, "vectors": {}, "textures": {}, "flags": {}}
+    for name in LIBRARY.get_scalar_parameter_names(instance):
+        values["scalars"][str(name)] = LIBRARY.get_material_instance_scalar_parameter_value(instance, name)
+    for name in LIBRARY.get_vector_parameter_names(instance):
+        colour = LIBRARY.get_material_instance_vector_parameter_value(instance, name)
+        values["vectors"][str(name)] = [colour.r, colour.g, colour.b, colour.a]
+    for name in LIBRARY.get_texture_parameter_names(instance):
+        values["textures"][str(name)] = _path(LIBRARY.get_material_instance_texture_parameter_value(instance, name))
+    for name in LIBRARY.get_static_switch_parameter_names(instance):
+        values["flags"][str(name)] = bool(LIBRARY.get_material_instance_static_switch_parameter_value(instance, name))
+    overrides = instance.get_editor_property("base_property_overrides")
+    masked = (bool(overrides.get_editor_property("override_blend_mode"))
+              and overrides.get_editor_property("blend_mode") == unreal.BlendMode.BLEND_MASKED)
+    return {"parent": _path(instance.get_editor_property("parent")), "path": instance.get_path_name(), **values,
+            "masked": masked}
+
+
+def read_materials(mesh, kind, destination):
+    slots = list(mesh.get_editor_property("static_materials" if kind == "static" else "materials"))
+    each = [{"slot": str(slot.get_editor_property("material_slot_name")),
+             "material": _path(slot.get_editor_property("material_interface")),
+             "overlay": _path(slot.get_editor_property("overlay_material_interface"))} for slot in slots]
+    instances = {}
+    for path in unreal.EditorAssetLibrary.list_assets(destination, recursive=False):
+        asset = unreal.load_asset(path)
+        if isinstance(asset, unreal.MaterialInstanceConstant):
+            instances[asset.get_name()] = read_instance(asset)
+    return {"slots": each, "instances": instances}
+
+
+def _shapes(counts):
+    return {"BOX": counts.get_editor_property("boxes"), "SPHERE": counts.get_editor_property("spheres"),
+            "CAPSULE": counts.get_editor_property("capsules"), "CONVEX": counts.get_editor_property("convexes")}
+
+
+def read_physics(mesh):
+    asset = mesh.get_editor_property("physics_asset")
+    if asset is None:
+        return {"asset": None, "bodies": []}
+    return {"asset": asset.get_path_name(),
+            "bodies": [{"bone": str(body.get_editor_property("bone")), "shapes": _shapes(body.get_editor_property("shapes"))}
+                       for body in _readback().get_bodies(asset)]}
+
+
+def read_notifies(sequence):
+    """Each notify of ``sequence``: its class, name, trigger time, duration and track, in time order."""
+    library = unreal.AnimationLibrary
+    found = []
+    for track in library.get_animation_notify_track_names(sequence):
+        for event in library.get_animation_notify_events_for_track(sequence, track):
+            found.append(_notify(library, event, str(track)))
+    return sorted(found, key=lambda n: (n["time"], str(n["name"])))
+
+
+def _notify(library, event, track):
+    notify = event.get_editor_property("notify") or event.get_editor_property("notify_state_class")
+    name = notify.get_editor_property("notify_name") if notify is not None and hasattr(notify, "notify_name") else None
+    return {"class": notify.get_class().get_name() if notify is not None else None,
+            "name": str(name) if name is not None else None,
+            "time": library.get_anim_notify_event_trigger_time(event),
+            "duration": library.get_anim_notify_event_duration(event), "track": track}
+
+
+def read_animations(destination, manifest):
+    """Each of the manifest's animations as imported: the sequence in ``<destination>/Animations``
+    named after its file (Unreal may add the take's name)."""
+    folder = f"{destination}/Animations"
+    paths = ([p.split(".")[0] for p in unreal.EditorAssetLibrary.list_assets(folder, recursive=False)]
+             if unreal.EditorAssetLibrary.does_directory_exist(folder) else [])
+    found = {}
+    for animation in manifest.get("animations", []):
+        stem = Path(animation["file"]).stem
+        named = [p for p in paths if p.rsplit("/", 1)[-1] == stem or p.rsplit("/", 1)[-1].startswith(stem + "_")]
+        sequence = unreal.load_asset(named[0]) if named else None
+        if not isinstance(sequence, unreal.AnimSequence):
+            found[animation["action"]] = {"path": f"{folder}/{stem}", "missing": True}
+            continue
+        found[animation["action"]] = {"path": named[0], "keys": unreal.AnimationLibrary.get_num_keys(sequence),
+                                      "length": sequence.get_play_length(),
+                                      "root_motion": bool(sequence.get_editor_property("enable_root_motion")),
+                                      "notifies": read_notifies(sequence)}
+    return found
+
+
+def read_lightmap(mesh):
+    subsystem = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+    generated = [level for level in range(subsystem.get_lod_count(mesh))
+                 if subsystem.get_lod_build_settings(mesh, level).get_editor_property("generate_lightmap_u_vs")]
+    return {"uv_index": mesh.get_editor_property("light_map_coordinate_index"),
+            "resolution": mesh.get_editor_property("light_map_resolution"), "generated": generated}
+
+
+def read_springs(destination, name):
+    path = f"{destination}/DA_{name}_Springs"
+    asset = unreal.load_asset(path) if unreal.EditorAssetLibrary.does_asset_exist(path) else None
+    if asset is None:
+        return {"asset": None, "springs": [], "colliders": []}
+    springs = [{"name": str(c.get_editor_property("name")), "bones": [str(b) for b in c.get_editor_property("bones")],
+                "stiffness": c.get_editor_property("stiffness"), "drag": c.get_editor_property("drag"),
+                "gravity_power": c.get_editor_property("gravity_power"),
+                "gravity_dir": _vector(c.get_editor_property("gravity_dir")),
+                "hit_radius": c.get_editor_property("hit_radius")} for c in asset.get_editor_property("springs")]
+    colliders = [{"bone": str(c.get_editor_property("bone")), "radius": c.get_editor_property("radius"),
+                  "head": _vector(c.get_editor_property("head")), "tail": _vector(c.get_editor_property("tail"))}
+                 for c in asset.get_editor_property("colliders")]
+    return {"asset": asset.get_path_name(), "springs": springs, "colliders": colliders}
+
+
+def read_back(manifest, destination):
+    kind, name = manifest["kind"], manifest["name"]
+    mesh = find_mesh(destination, kind)
+    static = kind == "static"
+    return {"format": "AGENT_ROUNDTRIP", "version": 1, "name": name, "kind": kind, "mesh": mesh.get_path_name(),
+            "lods": read_levels(mesh), "bones": None if static else read_bones(mesh),
+            "sockets": read_sockets(mesh), "materials": read_materials(mesh, kind, destination),
+            "collision": _shapes(_readback().get_collision(mesh)) if static else None,
+            "physics": None if static else read_physics(mesh),
+            "animations": read_animations(destination, manifest),
+            "lightmap": read_lightmap(mesh) if static else None,
+            "springs": read_springs(destination, name) if manifest.get("springs") else None,
+            "render": None}
+
+
+def write(out, record):
+    Path(out).write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+
+
+class Shot:
+    """A screenshot of ``mesh`` from its front, taken ``wait`` seconds on (editor ticks), then the
+    readback written with it."""
+
+    def __init__(self, mesh, record, out, file, wait, light, front):
+        self.record, self.out, self.file, self.wait = record, out, Path(file), wait
+        self.task, self.taken_at = None, None
+        self.camera = self.stage(mesh, light, front)
+        self.start = time.monotonic()
+        if self.file.exists():
+            self.file.unlink()
+        # The -ExecutePythonScript runner quits the editor on the tick after the script returns,
+        # unless it is kept alive; finish() lets it quit.
+        unreal.EditorPythonScripting.set_keep_python_script_alive(True)
+        self.handle = unreal.register_slate_post_tick_callback(self.tick)
+
+    @staticmethod
+    def stage(mesh, light, front):
+        """The mesh at the origin, a movable sun toward ``light``, fixed exposure, a camera on ``front``."""
+        actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        for actor in actors.get_all_level_actors():
+            if isinstance(actor, unreal.DirectionalLight):
+                actors.destroy_actor(actor)
+        _ = actors.spawn_actor_from_object(mesh, unreal.Vector(0.0, 0.0, 0.0))
+        bounds = mesh.get_bounds()
+        target, radius = bounds.origin, bounds.sphere_radius
+        sun = actors.spawn_actor_from_class(unreal.DirectionalLight, target + unreal.Vector(0.0, 0.0, 4.0 * radius),
+                                            unreal.MathLibrary.make_rot_from_x(unreal.Vector(-light[0], -light[1], -light[2])))
+        component = sun.get_component_by_class(unreal.DirectionalLightComponent)
+        component.set_mobility(unreal.ComponentMobility.MOVABLE)
+        component.set_intensity(math.pi)  # the view's light colour is intensity / pi: 1
+        try:
+            volume = actors.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector(0.0, 0.0, 0.0))
+            volume.set_editor_property("unbound", True)
+            settings = volume.get_editor_property("settings")
+            for key, value in (("auto_exposure_method", unreal.AutoExposureMethod.AEM_MANUAL), ("auto_exposure_bias", 0.0),
+                               ("auto_exposure_apply_physical_camera_exposure", False)):
+                settings.set_editor_property("override_" + key, True)
+                settings.set_editor_property(key, value)
+            volume.set_editor_property("settings", settings)
+        except Exception as ex:  # noqa: BLE001 (any 5.9 API difference here only loses the fixed exposure)
+            unreal.log_warning(f"exposure left automatic: {ex}")
+        fov = 30.0
+        distance = 1.15 * radius / math.tan(math.radians(fov / 2.0))
+        place = target + unreal.Vector(front[0] * distance, front[1] * distance, front[2] * distance)
+        camera = actors.spawn_actor_from_class(unreal.CameraActor, place,
+                                               unreal.MathLibrary.find_look_at_rotation(place, target))
+        view = camera.get_component_by_class(unreal.CameraComponent)
+        view.set_editor_property("field_of_view", fov)
+        view.set_editor_property("constrain_aspect_ratio", False)
+        return camera
+
+    def tick(self, _delta):
+        try:
+            self.step()
+        except Exception as ex:  # noqa: BLE001 (a tick that raises must still write the readback and quit)
+            self.done(None, f"{type(ex).__name__}: {ex}")
+
+    def step(self):
+        now = time.monotonic()
+        if self.taken_at is None:
+            if now - self.start >= self.wait:
+                self.task = unreal.AutomationLibrary.take_high_res_screenshot(1024, 1024, str(self.file), self.camera)
+                self.taken_at = now
+            return
+        if self.file.exists():
+            self.done(str(self.file), "")
+        elif now - self.taken_at > SHOT_TIMEOUT:
+            finished = self.task is not None and self.task.is_task_done()
+            self.done(None, f"no offscreen device: {self.file.name} was not written in {SHOT_TIMEOUT:.0f} s "
+                            f"(task done: {finished})")
+
+    def done(self, file, error):
+        unreal.unregister_slate_post_tick_callback(self.handle)
+        self.record["render"] = {"file": file, "error": error}
+        write(self.out, self.record)
+        report(step="roundtrip", ok=True, render=self.record["render"])
+        unreal.EditorPythonScripting.set_keep_python_script_alive(False)
+
+
+def main(out):
+    script, manifest_file = argument("script"), argument("manifest")
+    if not script or not manifest_file:
+        raise RuntimeError("pass the export's import_<name>.py and manifest.json as AGENT_UE_ARG_SCRIPT and "
+                           "AGENT_UE_ARG_MANIFEST")
+    _ = _readback()
+    manifest = json.loads(Path(manifest_file).read_text(encoding="utf-8"))
+    if manifest.get("toon") and not unreal.EditorAssetLibrary.does_asset_exist(TOON_MATERIAL):
+        _ = run_file(HERE / "build_toon_master.py")
+    namespace = run_file(script)
+    record = read_back(namespace["MANIFEST"], namespace["DESTINATION"])
+    shot = argument("shot")
+    if not shot:
+        write(out, record)
+        report(step="roundtrip", ok=True)
+        return None
+    light = [float(v) for v in argument("light", "1,0.3,0.4").split(",")]
+    front = [float(v) for v in manifest.get("axes", {}).get("front", [0.0, 1.0, 0.0])]
+    mesh = find_mesh(namespace["DESTINATION"], manifest["kind"])
+    return Shot(mesh, record, out, shot, float(argument("wait", "90")), light, front)
+
+
+_out = argument("out")
+try:
+    if not _out:
+        raise RuntimeError("no out: pass the readback's JSON file as AGENT_UE_ARG_OUT")
+    _shot = main(_out)
+except Exception as ex:  # written and reported; raised again, the runner quits with exit code 1
+    unreal.log_error(f"roundtrip_ue failed: {type(ex).__name__}: {ex}")
+    if _out:
+        write(_out, {"format": "AGENT_ROUNDTRIP", "version": 1, "error": f"{type(ex).__name__}: {ex}"})
+    report(step="roundtrip", ok=False, error=f"{type(ex).__name__}: {ex}")
+    raise

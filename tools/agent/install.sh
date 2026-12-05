@@ -9,6 +9,8 @@
 # - applies the build's preferences (online access, auto-exec, Agent MCP Bridge enabled);
 #   other preferences are loaded and kept
 # - installs the MCP server copy with API docs generated from this build
+# - copies tools/agent/unreal (the Unreal round-trip and its plugin) to ${root}/install/unreal,
+#   where agent.export.verify(..., unreal=True) finds it once the worktree is gone
 # - links ~/.local/bin/blender-agent
 set -euo pipefail
 
@@ -19,6 +21,7 @@ readonly build_dir="${BLENDER_AGENT_BUILD_DIR:-${root}/build}"
 readonly install_dir="${BLENDER_AGENT_INSTALL_DIR:-${root}/install/blender-5.3-agent}"
 readonly stock_dir="${BLENDER_AGENT_STOCK_DIR:-${HOME}/Downloads/blender-5.3.0-linux-x64/blender-5.3.0-linux-x64}"
 readonly mcp_dst="${root}/install/mcp_server"
+readonly unreal_dst="${root}/install/unreal"
 # Stock Blender MCP extension: only read, to copy its bundled user manual.
 readonly stock_mcp_dir="${BLENDER_AGENT_STOCK_MCP_DIR:-${HOME}/.config/Claude/Claude Extensions/ant.dir.gh.blender.blender-mcp}"
 
@@ -41,6 +44,7 @@ refuse_protected() {
 }
 refuse_protected "${install_dir}" "the install directory"
 refuse_protected "${mcp_dst}" "the MCP server directory"
+refuse_protected "${unreal_dst}" "the Unreal tools directory"
 
 # Blender's own variables would move the user config out of portable/; the agent build ignores them.
 agent_blender=(env -u BLENDER_USER_RESOURCES -u BLENDER_USER_CONFIG -u BLENDER_USER_SCRIPTS
@@ -105,6 +109,12 @@ if [[ -d "${src_dir}/tools/agent/mcp_server" ]]; then
 
   (cd "${mcp_dst}" && uv sync --quiet)
 fi
+
+# Unreal tools: the round-trip (roundtrip.py and the scripts it runs in the editor) and the
+# BlenderAgentRuntime plugin's sources; tests and caches stay behind.
+mkdir -p "${unreal_dst}"
+rsync -a --delete --exclude "__pycache__" --exclude "test_*.py" \
+  "${src_dir}/tools/agent/unreal/" "${unreal_dst}/"
 
 mkdir -p "${HOME}/.local/bin"
 ln -sfn "${install_dir}/blender" "${HOME}/.local/bin/blender-agent"

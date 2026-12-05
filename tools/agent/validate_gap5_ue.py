@@ -7,7 +7,7 @@ The fifth gap list's checks in Unreal Engine 5.9, headless, through ``tools/agen
 Run with any Python 3.11+ that has numpy, alone (no Blender test suite, validation or
 other Unreal at the same time: Unreal takes 10-20 GB)::
 
-    python3 tools/agent/validate_gap5_ue.py [--only toon|springs|combat|cinematic] [--out DIR] [--project DIR] [--no-render]
+    python3 tools/agent/validate_gap5_ue.py [--only toon|springs|combat|cinematic|roundtrip] [--out DIR] [--project DIR] [--no-render]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -78,6 +78,24 @@ engine never starts one itself, so as not to replace the machine's shared one).
    rotation makes within ``AXIS_TOLERANCE``) and one for the actor (a SkeletalMeshActor of the
    character's mesh, placed and turned as in Blender, playing ``Walk`` over its frames), and a
    camera cut per shot over its frames showing its camera; the second run left no more bindings.
+
+``roundtrip`` (Task 121):
+
+1. ``build`` and ``tests``: as ``combat`` (which runs these too), the plugin's automation tests
+   with ``BlenderAgent.Readback.Library`` (``AgentReadbackLibrary``: physics bodies by shape,
+   collision by shape, sockets, an unbuilt mesh's levels, and None read as nothing with a warning
+   each) and ``BlenderAgent.Lod.ScreenSizes`` (``AgentLodLibrary.SetScreenSizes``, which the
+   import script uses for a skeletal mesh's LOD screen sizes: 5.9's Python cannot set them).
+2. ``prop``: the installed build makes a crate with lightmap UVs, two LOD levels, convex collision
+   and a socket, exports it for UE5 and runs ``export.verify(manifest, unreal=True)``
+   (``BLENDER_AGENT_UE_PROJECT`` is ``--project``): every check passes and ``roundtrip.run`` finds
+   no mismatch with what Unreal holds after the export's own script (``roundtrip_ue.py``).
+3. ``character``: the primitive humanoid on the UE mannequin rig, skinned, with a ``Smile`` shape
+   key on both LOD levels, a hair chain of springs against a head collider, a ragdoll and a
+   slash marked with a sound event, toon-shaded, exported with ``toon``, ``physics`` and
+   ``springs``; ``verify`` passes and ``roundtrip.run(render=True)`` finds no mismatch. Its
+   front screenshot beside Blender's TOON view is ``<out>/roundtrip/character/ue/roundtrip_sheet.png``
+   (only recorded when the editor has no offscreen device).
 
 Results go to ``<out>/results_ue.json`` (default out: ``~/BlenderAgent/bench-out/gap5_ue``).
 Exit code 0 when every step passed.
@@ -653,8 +671,10 @@ def springs(out: Path, project: Path, render: bool) -> list[Step]:
     return steps
 
 
-#: Every automation test of the plugin (``BlenderAgent.*``), springs' and the montage library's.
-PLUGIN_TEST_NAMES = (*(f"Springs.{name}" for name in SPRING_TEST_NAMES), "Montage.Sections")
+#: Every automation test of the plugin (``BlenderAgent.*``): springs', the montage library's, and
+#: the readback and LOD libraries' (Task 121).
+PLUGIN_TEST_NAMES = (*(f"Springs.{name}" for name in SPRING_TEST_NAMES), "Montage.Sections", "Readback.Library",
+                     "Lod.ScreenSizes")
 #: Seconds a notify's time in Unreal may differ from the events file's.
 EVENT_TOLERANCE = 2e-3
 #: Montage Notify and Montage Notify Window, the classes the import gives markers and windows.
@@ -919,9 +939,169 @@ def cinematic(out: Path, project: Path, render: bool) -> list[Step]:
     step.end()
     return steps
 
+#: Blender side of the ``roundtrip`` checks (run with ``--python``; its folder is the argument
+#: after --, then ``prop`` or ``character``). The prop goes through ``export.verify(unreal=True)``
+#: (the project from ``BLENDER_AGENT_UE_PROJECT``), the character through ``roundtrip.run`` with a
+#: render, placed beside Blender's TOON view of it on a sheet.
+_ROUNDTRIP_EXPORT = """
+import sys
+sys.path[:0] = [@MODULES@, @TESTS@, @UNREAL@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+import dataclasses
+import json
+from pathlib import Path
+import bmesh
+import bpy
+import numpy as np
+import agent
+from agent import export, rig, uv
+from agent.mocap import character
+from agent.motion import combat
+from agent.rig import physics
+from mathutils import Vector
+
+out = Path(sys.argv[sys.argv.index("--") + 1])
+case = sys.argv[sys.argv.index("--") + 2]
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.context.scene.render.fps = 30
+
+
+def prop():
+    # A crate cut three ways with one corner pulled out, so its LOD has fewer triangles; lightmap
+    # UVs before the LODs (they carry them), convex collision and a socket on top.
+    mesh = bpy.data.meshes.new("Crate")
+    bm = bmesh.new()
+    bm.loops.layers.uv.new("UVMap")
+    bmesh.ops.create_cube(bm, size=1.0, calc_uvs=True)
+    bmesh.ops.translate(bm, verts=list(bm.verts), vec=(0.0, 0.0, 0.5))
+    bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=2, use_grid_fill=True)
+    min(bm.verts, key=lambda v: (v.co.y, -v.co.z, -v.co.x)).co = (0.5, -0.8, 1.2)
+    bm.to_mesh(mesh)
+    bm.free()
+    crate = bpy.data.objects.new("Crate", mesh)
+    bpy.context.scene.collection.objects.link(crate)
+    uv.lightmap(crate, resolution=64)
+    manifest = export.export_asset([crate], target="UE5", out_dir=str(out / "ue"), lods=[1.0, 0.5],
+                                   collision="CONVEX", sockets=[{"name": "Top", "location": (0.0, 0.0, 1.0)}])
+    report = export.verify(manifest["manifest_path"], unreal=True)
+    return {"manifest": manifest["manifest_path"], "verify_ok": report["ok"], "verify_failed": report["failed"],
+            "roundtrip": report["unreal"]}
+
+
+def hero():
+    # The primitive humanoid on the UE mannequin rig, skinned, with a smile, a hair chain of springs
+    # against a head collider, a ragdoll, and a slash marked with a sound event; toon-shaded.
+    from test_rig_physics import mannequin
+    arm, body = mannequin()
+    body.name = "Hero"
+    mesh = body.data
+    if not mesh.uv_layers:
+        mesh.uv_layers.new(name="UVMap")
+    _ = body.shape_key_add(name="Basis", from_mix=False)
+    smile = body.shape_key_add(name="Smile", from_mix=False)
+    top = max(v.co.z for v in mesh.vertices)
+    for v in mesh.vertices:
+        if v.co.z > top - 0.12:
+            smile.data[v.index].co = v.co + Vector((0.0, -0.01, 0.005))
+    head = str(character.characterize(arm).bone("head"))
+    bpy.context.view_layer.objects.active = arm
+    bpy.ops.object.mode_set(mode='EDIT')
+    bones = arm.data.edit_bones
+    start = bones[head].head + Vector((0.0, 0.1, 0.12))
+    chain = []
+    for i in range(3):
+        bone = bones.new(f"hair_{i + 1:02d}")
+        bone.head, bone.tail = start + Vector((0.0, 0.0, -0.06 * i)), start + Vector((0.0, 0.0, -0.06 * (i + 1)))
+        bone.parent = bones[chain[-1]] if chain else bones[head]
+        bone.use_connect = bool(chain)
+        chain.append(bone.name)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    _ = rig.set_spring(arm, chain, rig.SpringSettings(stiffness=0.5))
+    rig.set_colliders(arm, [rig.Capsule(head, 0.09, Vector(), Vector((0.0, 0.1, 0.0)))])
+    _ = physics.ragdoll(arm, body)
+    slash = combat.attack(arm, "SLASH_H", name="Slash")
+    combat.mark(slash, dataclasses.replace(combat.move_of(slash), events=((10, "sfx", {"sound": "swing"}),)))
+    slash.use_fake_user = True
+    arm.animation_data.action = None
+    maps = out / "maps"
+    maps.mkdir(parents=True, exist_ok=True)
+    skin = bpy.data.images.new("skin", 8, 8, alpha=True)
+    skin.pixels.foreach_set(np.tile(np.array((0.9, 0.75, 0.7, 1.0), dtype=np.float32), 64))
+    skin.filepath_raw, skin.file_format = str(maps / "skin.png"), "PNG"
+    skin.save()
+    agent.toon.setup(body, base_color=skin.name)
+    manifest = export.export_asset([body], target="UE5", out_dir=str(out / "ue"), lods=[1.0, 0.5],
+                                   animations=["Slash"], textures={"base_color": str(maps / "skin.png")},
+                                   toon=True, physics=True, springs=True)
+    report = export.verify(manifest["manifest_path"])
+    import roundtrip
+    result = roundtrip.run(manifest["manifest_path"], project=Path(@PROJECT@), render=True)
+    return {"manifest": manifest["manifest_path"], "verify_ok": report["ok"], "verify_failed": report["failed"],
+            "roundtrip": result}
+
+
+print("AGENT_EXPORT " + json.dumps(prop() if case == "prop" else hero()))
+"""
+
+#: Seconds a round-trip case may take: an export, the plugin build and an editor run (with a
+#: render and the shaders it compiles for the character).
+ROUNDTRIP_TIMEOUT = 3600
+
+
+def roundtrip_case(out: Path, project: Path, case: str, step: Step) -> None:
+    """One ``roundtrip`` case in the installed build: its export, then the round-trip; the step
+    fails on anything ``verify`` failed or any mismatch."""
+    script = out / "export_roundtrip.py"
+    _ = script.write_text(_ROUNDTRIP_EXPORT.replace("@MODULES@", repr(str(MODULES)))
+                          .replace("@TESTS@", repr(str(ROOT / "tests" / "python" / "agent")))
+                          .replace("@UNREAL@", repr(str(TOOLS / "unreal"))).replace("@PROJECT@", repr(str(project))),
+                          encoding="utf-8")
+    folder = out / case
+    folder.mkdir(parents=True, exist_ok=True)
+    line = [str(BLENDER), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script),
+            "--", str(folder), case]
+    env = {**os.environ, "BLENDER_AGENT_UE_PROJECT": str(project)}
+    done = subprocess.run(line, capture_output=True, text=True, timeout=ROUNDTRIP_TIMEOUT, check=False, env=env)
+    log = folder / "export.log"
+    _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+    printed = [json.loads(text[len("AGENT_EXPORT "):]) for text in done.stdout.splitlines()
+               if text.startswith("AGENT_EXPORT ")]
+    if not step.need(done.returncode == 0 and len(printed) == 1, f"the {case} case failed (see {log})"):
+        return
+    found = cast(dict[str, Any], printed[0])
+    step.found.update(found)
+    judge_roundtrip(step, found)
+
+
+def judge_roundtrip(step: Step, found: Mapping[str, Any]) -> None:
+    """A case's verdict: ``verify`` passed apart from the round-trip's own checks, and the
+    round-trip found no mismatch (a render that could not be taken is only recorded)."""
+    failed = [f for f in cast(list[dict[str, Any]], found["verify_failed"]) if not str(f.get("check", "")).startswith("unreal ")]
+    _ = step.need(not failed, f"verify failed: {failed}")
+    result = cast(dict[str, Any], found["roundtrip"])
+    _ = step.need(bool(result["passed"]) and not result["mismatches"], f"mismatches: {result['mismatches']}")
+
+
+def roundtrip(out: Path, project: Path, render: bool) -> list[Step]:
+    """Build the plugin and run its tests (the readback library's too); then the prop through
+    ``verify(unreal=True)`` and the toon character through ``roundtrip.run`` with a render."""
+    del render  # The character's sheet is the case's own output; the verdict reads no pixels.
+    folder = out / "roundtrip"
+    folder.mkdir(parents=True, exist_ok=True)
+    steps, project_file = build_and_test(project, "BlenderAgent", PLUGIN_TEST_NAMES)
+    if project_file is None:
+        return steps
+    for case in ("prop", "character"):
+        step = Step(case)
+        steps.append(step)
+        roundtrip_case(folder, project, case, step)
+        step.end()
+    return steps
+
 
 CHECKS: dict[str, Callable[[Path, Path, bool], list[Step]]] = {"toon": toon, "springs": springs, "combat": combat,
-                                                               "cinematic": cinematic}
+                                                               "cinematic": cinematic, "roundtrip": roundtrip}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

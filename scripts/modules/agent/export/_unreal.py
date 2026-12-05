@@ -4,11 +4,13 @@
 
 """
 The Unreal Editor Python script ``export_asset`` writes beside a UE5 export: it imports the files
-the manifest lists with the options they need, sets the LOD screen sizes and the lightmap (the
+the manifest lists with the options they need, sets the LOD screen sizes (a skeletal mesh's through
+the BlenderAgentRuntime plugin's AgentLodLibrary: 5.9's Python cannot reach them) and the lightmap (the
 file's own lightmap UVs when the manifest has them, else generated ones on a free UV channel,
 none past Lightmass's 4), adds bone sockets and makes a material instance from the texture set, or for a toon export instances of the toon and
 outline master materials with every contract parameter. With a ragdoll it logs that the physics JSON
-was not applied: the physics asset is the one Unreal makes on import. With springs it imports
+was not applied: the physics asset is the one Unreal makes from the bones (made through the editor
+when the import made none, as 5.9's Interchange import does not). With springs it imports
 ``<name>.springs.json`` as ``DA_<name>_Springs`` through the BlenderAgentRuntime plugin's factory
 (``tools/agent/unreal/Plugins``), or says the plugin is needed. Each animation with a move gets
 its markers and events as Montage Notifies named after them and its cancel windows as Montage
@@ -64,7 +66,8 @@ MANIFEST = @MANIFEST@
 
 #: Each animation's notifies and notify windows (times in seconds), by its events file.
 EVENTS = @EVENTS@
-#: The notify track the events go on (a re-import replaces what is on it).
+#: The notify track the events go on; events that start together go on NOTIFY_TRACK 2, 3 ...
+#: (a re-import replaces these tracks).
 NOTIFY_TRACK = "BlenderAgent"
 
 
@@ -110,8 +113,10 @@ def _fbx_options(kind, skeleton=None):
         ui.set_editor_property("mesh_type_to_import", unreal.FBXImportType.FBXIT_STATIC_MESH)
         data = ui.get_editor_property("static_mesh_import_data")
         data.set_editor_property("combine_meshes", True)
-        # The file's UCX_ / UBX_ / USP_ / UCP_ meshes are the collision.
-        data.set_editor_property("auto_generate_collision", False)
+        # The file's UCX_ / UBX_ / USP_ / UCP_ meshes are the collision. Unreal 5.9 imports FBX
+        # through Interchange, which drops them unless collision is on; its own shape is only for
+        # a file without them (the legacy importer reads them either way).
+        data.set_editor_property("auto_generate_collision", bool(MANIFEST.get("collision")))
         data.set_editor_property("import_mesh_lo_ds", False)
         data.set_editor_property("normal_import_method",
                                  unreal.FBXNormalImportMethod.FBXNIM_IMPORT_NORMALS_AND_TANGENTS)
@@ -119,7 +124,7 @@ def _fbx_options(kind, skeleton=None):
         ui.set_editor_property("import_mesh", True)
         ui.set_editor_property("import_as_skeletal", True)
         ui.set_editor_property("import_animations", False)
-        ui.set_editor_property("create_physics_asset", True)
+        ui.set_editor_property("create_physics_asset", True)  # Interchange ignores it: make_physics_asset
         ui.set_editor_property("mesh_type_to_import", unreal.FBXImportType.FBXIT_SKELETAL_MESH)
         data = ui.get_editor_property("skeletal_mesh_import_data")
         data.set_editor_property("import_morph_targets", True)
@@ -188,13 +193,18 @@ def set_lods(mesh, kind):
         importer = getattr(subsystem, "import_lod", None) or getattr(unreal.EditorSkeletalMeshLibrary, "import_lod")
         if importer(mesh, lod["level"], _path(lod["file"])) < 0:
             unreal.log_warning("LOD%d of %s did not import" % (lod["level"], mesh.get_name()))
+    # 5.9's Python reaches no skeletal LOD info: BlenderAgent's BlenderAgentRuntime plugin sets it.
+    library = getattr(unreal, "AgentLodLibrary", None)
+    if library is not None and library.set_screen_sizes(mesh, [lod["screen_size"] for lod in lods]):
+        return
     try:
         infos = mesh.get_editor_property("lod_info")
         for lod, info in zip(lods, infos):
             info.set_editor_property("screen_size", unreal.PerPlatformFloat(default=lod["screen_size"]))
         mesh.set_editor_property("lod_info", infos)
     except Exception as ex:  # not exposed in every 5.x release
-        unreal.log_warning("set the LOD screen sizes of %s by hand (%s)" % (mesh.get_name(), ex))
+        unreal.log_warning("set the LOD screen sizes of %s by hand, or enable BlenderAgent's BlenderAgentRuntime "
+                           "plugin (tools/agent/unreal/Plugins) (%s)" % (mesh.get_name(), ex))
 
 
 #: The UV channels Lightmass reads (Lightmass::MAX_TEXCOORDS): Unreal clamps a static mesh's
@@ -254,21 +264,47 @@ def add_bone_sockets(mesh):
             unreal.log_warning("add socket %s to bone %s by hand (%s)" % (socket["name"], socket["bone"], ex))
 
 
+def owned_track(name):
+    """Whether a notify track is one this script fills: NOTIFY_TRACK, or NOTIFY_TRACK and a number."""
+    name = str(name)
+    head = NOTIFY_TRACK + " "
+    return name == NOTIFY_TRACK or (name.startswith(head) and name[len(head):].isdigit())
+
+
+def notify_tracks(events):
+    """The events file's notifies (name, time, None) and windows (name, time, duration), each with
+    the track it goes on: NOTIFY_TRACK, or NOTIFY_TRACK 2, 3 ... for one that starts when an earlier
+    one does. Unreal moves a notify off a track that holds one at its time, onto a track named by
+    number, which a re-import could not tell from the user's own."""
+    starts = {}
+    placed = []
+    entries = [(name, time, None) for name, time in events["notifies"]]
+    entries += [(name, time, duration) for name, time, duration in events["windows"]]
+    for name, time, duration in entries:
+        key = round(float(time), 5)
+        starts[key] = starts.get(key, 0) + 1
+        track = NOTIFY_TRACK if starts[key] == 1 else "%s %d" % (NOTIFY_TRACK, starts[key])
+        placed.append((name, time, duration, track))
+    return placed
+
+
 def add_notifies(sequence, events):
     """The move's markers and events as Montage Notifies named after them, its cancel windows as
-    Montage Notify Windows (a montage's Play Montage node reports both by name), on NOTIFY_TRACK."""
+    Montage Notify Windows (a montage's Play Montage node reports both by name), on the tracks
+    notify_tracks gives. A re-import first removes the tracks this script made, and no others."""
     library = unreal.AnimationLibrary
-    if library.is_valid_anim_notify_track_name(sequence, NOTIFY_TRACK):
-        library.remove_animation_notify_events_by_track(sequence, NOTIFY_TRACK)
-    else:
-        library.add_animation_notify_track(sequence, NOTIFY_TRACK)
-    for name, time in events["notifies"]:
-        notify = library.add_animation_notify_event(sequence, NOTIFY_TRACK, time, unreal.AnimNotify_PlayMontageNotify)
-        notify.set_editor_property("notify_name", name)
-    for name, time, duration in events["windows"]:
-        window = library.add_animation_notify_state_event(sequence, NOTIFY_TRACK, time, duration,
-                                                          unreal.AnimNotify_PlayMontageNotifyWindow)
-        window.set_editor_property("notify_name", name)
+    for track in list(library.get_animation_notify_track_names(sequence)):
+        if owned_track(track):
+            library.remove_animation_notify_track(sequence, track)
+    for name, time, duration, track in notify_tracks(events):
+        if not library.is_valid_anim_notify_track_name(sequence, track):
+            library.add_animation_notify_track(sequence, track)
+        if duration is None:
+            made = library.add_animation_notify_event(sequence, track, time, unreal.AnimNotify_PlayMontageNotify)
+        else:
+            made = library.add_animation_notify_state_event(sequence, track, time, duration,
+                                                            unreal.AnimNotify_PlayMontageNotifyWindow)
+        made.set_editor_property("notify_name", name)
 
 
 def import_animations(skeleton):
@@ -515,6 +551,19 @@ def make_toon_instances(textures, mesh, kind):
     return instance
 
 
+def make_physics_asset(mesh):
+    """The physics asset the FBX importer made from the mesh's bones (``<mesh>_PhysicsAsset``):
+    Unreal 5.9 imports FBX through Interchange, whose reading of these options never makes one.
+    A mesh that has one (a re-import) keeps it."""
+    if mesh.get_editor_property("physics_asset") is not None:
+        return
+    asset = unreal.SkeletalMeshEditorSubsystem.create_physics_asset(mesh, True)
+    if asset is None:
+        unreal.log_warning("%s: Unreal made no physics asset (see LogSkeletalMeshEditorSubsystem)" % mesh.get_name())
+        return
+    unreal.EditorAssetLibrary.save_loaded_asset(asset)
+
+
 def report_physics(mesh):
     """Unreal 5.9's Python cannot add, remove or shape physics bodies (the body setups and their
     shapes are not exposed to it), so the mesh keeps the physics asset Unreal made on import, and
@@ -560,6 +609,7 @@ def main():
         add_bone_sockets(mesh)
         sequences = import_animations(mesh.get_editor_property("skeleton"))
         make_montages(sequences)
+        make_physics_asset(mesh)
         report_physics(mesh)
         import_springs()
     if TOON is None or make_toon_instances(textures, mesh, kind) is None:

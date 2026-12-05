@@ -9,6 +9,7 @@
 
 import ast
 import json
+import os
 import shutil
 import struct
 import tempfile
@@ -217,6 +218,133 @@ def run_lightmap_channel(text: str, channels: Sequence[int], generate: bool = Tr
     exec(compile(ast.Module(body=kept, type_ignores=[]), "import_Crate.py", "exec"), scope)  # noqa: S102
     scope["set_lightmap_channel"](mesh)
     return mesh, subsystem.settings, warnings
+
+
+def run_set_lods(text: str, plugin: bool) -> tuple[list[tuple[str, object]], list[str]]:
+    """The import script ``text``'s own ``set_lods`` on a skeletal mesh of two levels, against a
+    stand-in for Unreal 5.9's API (no ``lod_info`` for Python), with or without the plugin's
+    ``AgentLodLibrary``: the calls it made and its warnings."""
+    kept: list[ast.stmt] = [node for node in ast.parse(text).body
+                            if isinstance(node, ast.FunctionDef) and node.name in ("set_lods", "_path")]
+    assert len(kept) == 2, "the script has no set_lods"
+    calls: list[tuple[str, object]] = []
+    warnings: list[str] = []
+
+    class Subsystem:
+        def import_lod(self, _mesh: object, level: int, _file: str) -> int:
+            calls.append(("import_lod", level))
+            return level
+
+    class Library:
+        @staticmethod
+        def set_screen_sizes(_mesh: object, sizes: Sequence[float]) -> bool:
+            calls.append(("set_screen_sizes", list(sizes)))
+            return True
+
+    class SkeletalMesh:
+        def get_name(self) -> str:
+            return "SK_Hero"
+
+        def get_editor_property(self, name: str) -> object:
+            raise RuntimeError(f"SkeletalMesh: Failed to find property '{name}'")
+
+    def editor_subsystem(_kind: object) -> Subsystem:
+        return Subsystem()
+
+    unreal = SimpleNamespace(SkeletalMeshEditorSubsystem=object, get_editor_subsystem=editor_subsystem,
+                             log_warning=warnings.append)
+    if plugin:
+        unreal.AgentLodLibrary = Library
+    manifest = {"lods": [{"level": 0, "screen_size": 1.0, "file": "SK_Hero.fbx"},
+                         {"level": 1, "screen_size": 0.5, "file": "SK_Hero_LOD1.fbx"}]}
+    scope: dict[str, Any] = {"unreal": unreal, "MANIFEST": manifest, "FOLDER": "/export", "os": os}
+    exec(compile(ast.Module(body=kept, type_ignores=[]), "import_Hero.py", "exec"), scope)  # noqa: S102
+    scope["set_lods"](SkeletalMesh(), "skeletal")
+    return calls, warnings
+
+
+def script_functions(text: str, *names: str) -> dict[str, Any]:
+    """The import script ``text``'s own functions ``names``, compiled into a fresh scope (the
+    caller fills in ``unreal``, ``MANIFEST`` and the rest)."""
+    kept: list[ast.stmt] = [node for node in ast.parse(text).body
+                            if isinstance(node, ast.FunctionDef) and node.name in names]
+    assert len(kept) == len(names), f"the script lacks one of {names}"
+    scope: dict[str, Any] = {}
+    exec(compile(ast.Module(body=kept, type_ignores=[]), "import_asset.py", "exec"), scope)  # noqa: S102
+    return scope
+
+
+class Properties:
+    """A stand-in for an Unreal object's editor properties; a property it was never given is a
+    fresh ``Properties`` (FbxImportUI's import data objects)."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, Any] = {}
+
+    def set_editor_property(self, name: str, value: object) -> None:
+        self.values[name] = value
+
+    def get_editor_property(self, name: str) -> object:
+        return self.values.setdefault(name, Properties())
+
+
+class NotifyLibrary:
+    """A stand-in for 5.9's AnimationLibrary on one sequence. Like UAnimSequenceBase::RefreshCacheData,
+    it moves a notify off a track that already holds one at its time, to the next track that can
+    take it or to a new numbered track."""
+
+    def __init__(self) -> None:
+        self.tracks: list[str] = []
+        self.notifies: list[dict[str, Any]] = []  # track (index), time, kind, notify
+
+    def _refresh(self) -> None:
+        held: list[list[float]] = [[] for _ in self.tracks]
+        for notify in sorted(self.notifies, key=lambda n: float(n["time"])):
+            index = -1
+            for offset in range(len(self.tracks)):
+                index = (int(notify["track"]) + offset) % len(self.tracks)
+                if all(abs(time - notify["time"]) > 1e-8 for time in held[index]):
+                    break
+            else:
+                self.tracks.append(str(len(self.tracks) + 1))
+                held.append([])
+                index = len(self.tracks) - 1
+            notify["track"] = index
+            held[index].append(float(notify["time"]))
+
+    def get_animation_notify_track_names(self, _sequence: object) -> list[str]:
+        return list(self.tracks)
+
+    def is_valid_anim_notify_track_name(self, _sequence: object, name: str) -> bool:
+        return name in self.tracks
+
+    def add_animation_notify_track(self, _sequence: object, name: str) -> None:
+        if name not in self.tracks:
+            self.tracks.append(name)
+
+    def remove_animation_notify_events_by_track(self, _sequence: object, name: str) -> None:
+        index = self.tracks.index(name)
+        self.notifies = [n for n in self.notifies if n["track"] != index]
+        self._refresh()
+
+    def remove_animation_notify_track(self, _sequence: object, name: str) -> None:
+        index = self.tracks.index(name)
+        self.notifies = [n for n in self.notifies if n["track"] != index]
+        for notify in self.notifies:
+            if notify["track"] > index:
+                notify["track"] -= 1
+        del self.tracks[index]
+        self._refresh()
+
+    def add_animation_notify_event(self, _sequence: object, track: str, time: float, kind: str) -> Properties:
+        notify = Properties()
+        self.notifies.append({"track": self.tracks.index(track), "time": time, "kind": kind, "notify": notify})
+        self._refresh()
+        return notify
+
+    def add_animation_notify_state_event(self, sequence: object, track: str, time: float, _duration: float,
+                                         kind: str) -> Properties:
+        return self.add_animation_notify_event(sequence, track, time, kind)
 
 
 class ExportEnginesTest(unittest.TestCase):
@@ -680,6 +808,101 @@ class ExportEnginesTest(unittest.TestCase):
                 self.assertEqual(len(warnings), 1)
                 self.assertIn("SM_Crate", warnings[0])
                 self.assertIn("Lightmass", warnings[0])
+
+    def test_ue_script_sets_skeletal_screen_sizes(self) -> None:
+        """Unreal 5.9's Python cannot reach a skeletal mesh's LOD info: the script sets the screen
+        sizes through the plugin's AgentLodLibrary, and without it says to set them by hand."""
+        manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
+        text = (self.folder / "ue" / manifest["script"]).read_text()
+        calls, warnings = run_set_lods(text, plugin=True)
+        self.assertEqual(calls, [("import_lod", 1), ("set_screen_sizes", [1.0, 0.5])])
+        self.assertEqual(warnings, [])
+        calls, warnings = run_set_lods(text, plugin=False)
+        self.assertEqual(calls, [("import_lod", 1)])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("SK_Hero", warnings[0])
+        self.assertIn("BlenderAgentRuntime", warnings[0])
+
+    def test_ue_script_keeps_ucx_collision(self) -> None:
+        """Unreal 5.9 imports FBX through Interchange, which drops a file's UCX_ meshes unless
+        collision is on (auto_generate_collision); Interchange's own shape is only for a file
+        without them. Without collision in the manifest, none is made."""
+        manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False,
+                                       collision="CONVEX")
+        text = (self.folder / "ue" / manifest["script"]).read_text()
+        for collision, wanted in ((manifest["collision"], True), ([], False)):
+            with self.subTest(collision=bool(collision)):
+                scope = script_functions(text, "_fbx_options")
+                scope["unreal"] = SimpleNamespace(FbxImportUI=Properties, FBXImportType=SimpleNamespace(FBXIT_STATIC_MESH=1),
+                                                  FBXNormalImportMethod=SimpleNamespace(FBXNIM_IMPORT_NORMALS_AND_TANGENTS=2))
+                scope["MANIFEST"] = {"collision": collision}
+                ui = scope["_fbx_options"]("static")
+                data = ui.values["static_mesh_import_data"]
+                self.assertIs(data.values["auto_generate_collision"], wanted)
+
+    def test_ue_script_makes_the_physics_asset(self) -> None:
+        """Interchange's reading of the FBX options never makes a physics asset: the script makes
+        the one the FBX importer did (<mesh>_PhysicsAsset), unless the mesh has one already."""
+        manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
+        text = (self.folder / "ue" / manifest["script"]).read_text()
+        made: list[tuple[object, bool]] = []
+        saved: list[object] = []
+        warnings: list[str] = []
+
+        def create(mesh: object, set_to_mesh: bool) -> object:
+            made.append((mesh, set_to_mesh))
+            return None if getattr(mesh, "fails", False) else "SK_Hero_PhysicsAsset"
+
+        def run(physics_asset: object, fails: bool = False) -> None:
+            scope = script_functions(text, "make_physics_asset")
+            scope["unreal"] = SimpleNamespace(SkeletalMeshEditorSubsystem=SimpleNamespace(create_physics_asset=create),
+                                              EditorAssetLibrary=SimpleNamespace(save_loaded_asset=saved.append),
+                                              log_warning=warnings.append)
+            mesh = Properties()
+            mesh.values["physics_asset"] = physics_asset
+            mesh.fails = fails  # pyright: ignore[reportAttributeAccessIssue] (the stand-in's own flag)
+            mesh.get_name = lambda: "SK_Hero"  # pyright: ignore[reportAttributeAccessIssue] (as Unreal's objects have)
+            scope["make_physics_asset"](mesh)
+
+        run(None)
+        self.assertEqual([flag for _, flag in made], [True])
+        self.assertEqual(saved, ["SK_Hero_PhysicsAsset"])
+        run("Kept")  # a re-import keeps the mesh's own
+        self.assertEqual(len(made), 1)
+        run(None, fails=True)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("SK_Hero", warnings[0])
+        # main makes it before it reports what the physics JSON could not change.
+        body = next(n for n in ast.parse(text).body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        calls = [c.func.id for c in ast.walk(body) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)]
+        self.assertLess(calls.index("make_physics_asset"), calls.index("report_physics"))
+
+    def test_ue_script_keeps_simultaneous_notifies(self) -> None:
+        """Unreal moves a notify off a track that holds one at its time. The script gives events
+        that start together tracks of their own, so a re-import replaces every one it made and
+        leaves the sequence's other tracks alone."""
+        manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
+        text = (self.folder / "ue" / manifest["script"]).read_text()
+        names = [node.name for node in ast.parse(text).body if isinstance(node, ast.FunctionDef)]
+        scope = script_functions(text, *[name for name in names if "notif" in name or "track" in name])
+        library = NotifyLibrary()
+        library.tracks.append("1")  # the user's own notify, at the time the hit lands
+        library.notifies.append({"track": 0, "time": 0.2667, "kind": "User", "notify": Properties()})
+        scope.update(NOTIFY_TRACK="BlenderAgent", unreal=SimpleNamespace(
+            AnimationLibrary=library, AnimNotify_PlayMontageNotify="Notify",
+            AnimNotify_PlayMontageNotifyWindow="Window"))
+        events = {"notifies": [["startup", 0.0], ["hit", 0.2667], ["ev:sfx", 0.2667]],
+                  "windows": [["active", 0.2667, 0.1], ["recovery", 0.5, 0.3]]}
+        for _ in range(2):  # an import, then a re-import
+            scope["add_notifies"](None, events)
+        ours = sorted((n["notify"].values["notify_name"], library.tracks[n["track"]])
+                      for n in library.notifies if n["kind"] != "User")
+        self.assertEqual(ours, [("active", "BlenderAgent 3"), ("ev:sfx", "BlenderAgent 2"),
+                                ("hit", "BlenderAgent"), ("recovery", "BlenderAgent"),
+                                ("startup", "BlenderAgent")])
+        self.assertEqual(library.tracks, ["1", "BlenderAgent", "BlenderAgent 2", "BlenderAgent 3"])
+        user = [n for n in library.notifies if n["kind"] == "User"]
+        self.assertEqual([library.tracks[n["track"]] for n in user], ["1"])
 
     def test_ue_script_uses_authored_lightmap(self) -> None:
         """A mesh given lightmap UVs (``uv.lightmap``) exports their channel and resolution, and the

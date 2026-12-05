@@ -24,9 +24,9 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
-from .. import uv
 from .._numbers import number, shown, whole
 from ..checkpoint import RolledBack, transaction
+from ..uv import unwrap
 from .lod import triangle_count
 
 __all__ = (
@@ -287,7 +287,7 @@ def _build(sources: list[bpy.types.Object], share: float, size: int, name: str, 
         proxy = bpy.data.objects.new(name, mesh)
         for collection in _collections(sources[0]):
             collection.objects.link(proxy)
-        _ = uv.unwrap(proxy, texture_size=size, margin_px=max(2, size // 256))
+        _ = unwrap(proxy, texture_size=size, margin_px=max(2, size // 256))
         temp = bpy.data.objects.new(_TEMP, source)
         scene = bpy.context.scene
         assert scene is not None

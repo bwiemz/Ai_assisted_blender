@@ -525,6 +525,36 @@ class QaSheetTest(unittest.TestCase):
                 _ = agent.snapshot.sheet(panels, filepath=os.path.join(self.folder, "x.png"))
             self.assertIn(words, str(caught.exception))
 
+    def test_sheet_image_panel(self) -> None:
+        # A picture from elsewhere (an engine's screenshot) beside a rendered panel, fitted whole.
+        cube, _mesh = add_cube()
+        picture = np.zeros((20, 40, 4), dtype=np.float32)  # 2:1, top row first
+        picture[:, :20] = (1.0, 0.0, 0.0, 1.0)
+        picture[:, 20:] = (0.0, 0.0, 1.0, 1.0)
+        shot = os.path.join(self.folder, "shot.png")
+        _ = agent.image.write(shot, picture, origin="TOP")
+        images = len(bpy.data.images)
+        info = agent.snapshot.sheet([{"objects": [cube.name], "label": "blender"}, {"image": shot, "label": "unreal"}],
+                                    columns=2, size=64, filepath=os.path.join(self.folder, "sheet.png"))
+        self.assertEqual(info["panels"], ["blender", "unreal"])
+        self.assertEqual(len(bpy.data.images), images)
+        pixels = self.read(info["filepath"])
+        self.assertEqual(pixels.shape[:2], (64, 128))
+        cell = pixels[:, 64:]
+        # 40 x 20 fitted in 64: 64 x 32, rows 16 to 47; the background above and below.
+        np.testing.assert_allclose(cell[32, 8, :3], (1.0, 0.0, 0.0), atol=0.02)
+        np.testing.assert_allclose(cell[32, 56, :3], (0.0, 0.0, 1.0), atol=0.02)
+        np.testing.assert_allclose(cell[58, 32, :3], BACKGROUND[:3] / 255.0, atol=0.02)
+        self.assertEqual(agent.snapshot.sheet([{"image": shot}], size=32,
+                                              filepath=os.path.join(self.folder, "named.png"))["panels"], ["shot.png"])
+        for panels, words in (([{"image": shot, "view": "front"}], "view"),
+                              ([{"image": shot, "objects": [cube.name]}], "image"),
+                              ([{"image": 3}], "image"),
+                              ([{"image": os.path.join(self.folder, "missing.png")}], "missing.png")):
+            with self.subTest(panels=panels), self.assertRaises((TypeError, ValueError)) as caught:
+                _ = agent.snapshot.sheet(panels, size=32, filepath=os.path.join(self.folder, "x.png"))
+            self.assertIn(words, str(caught.exception))
+
     def test_bad_view_or_mode_names_its_panel(self) -> None:
         cube, _mesh = add_cube()
         path = os.path.join(self.folder, "x.png")

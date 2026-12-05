@@ -34,6 +34,7 @@ from ._numbers import finite, number, shown, whole
 from ._posing import posing
 from ._result import returns
 from .image import grid as _image_grid
+from .image import read as _image_read
 from .image import text as _image_text
 from .image import write as _image_write
 from .schema import suggest
@@ -744,7 +745,7 @@ def multiview(
 
 #: The keys a ``sheet`` panel may have.
 PANEL_KEYS = ("objects", "view", "mode", "label", "armature", "pose", "shape_keys", "frame", "wire", "attribute",
-              "uv_map", "light")
+              "uv_map", "light", "image")
 #: Expression sheets show at most this many shape keys.
 _MAX_EXPRESSIONS = 24
 _LABEL_COLOR = (0.95, 0.95, 0.95, 1.0)
@@ -890,11 +891,16 @@ def _check_size(size: object) -> int:
 def sheet(panels: Sequence[Mapping[str, Any]], *, columns: int | None = None, size: int = 384,
           title: str | None = None, filepath: str | None = None) -> dict[str, Any]:
     """
-    A labelled QA sheet: one cell per panel, each its own view of its own objects, in any pose.
+    A labelled QA sheet: one cell per panel, each its own view of its own objects, in any pose,
+    or a picture made elsewhere (an engine's screenshot) beside them.
 
     Each panel is a dict:
 
-    - ``objects`` (required): objects or names, drawn together and framed on their bounds;
+    - ``objects`` (required, unless ``image``): objects or names, drawn together and framed on
+      their bounds;
+    - ``image``, instead of ``objects``: a picture file (PNG, JPEG, ...) shown whole, fitted in the
+      cell on the background, its values as stored; only ``label`` goes with it (default: the
+      file's name);
     - ``view`` (default ``"front"``, from ``VIEWS``) and ``mode`` (default ``"CLAY"``, from ``MODES``);
     - ``label``: the text on the cell's darkened top strip (default ``"<view> <mode>"``);
     - ``armature`` with ``pose``: bone rotations as ``skin.resolve_pose`` takes them (local Euler
@@ -910,8 +916,9 @@ def sheet(panels: Sequence[Mapping[str, Any]], *, columns: int | None = None, si
     :param title: A row of text above the cells.
     :param filepath: PNG path; default ``<bpy.app.tempdir>/agent_sheet_<n>.png``.
     :return: {"filepath", "width", "height", "panels": [labels]}, panels in reading order.
-    :raises ValueError: No panels, a panel without objects, or an unknown key, view, mode, object,
-        bone, pose or shape key (each names the panel).
+    :raises ValueError: No panels, a panel without objects or image, or an unknown key, view, mode,
+        object, bone, pose or shape key, or an image that is not a readable file (each names the
+        panel).
     """
     if isinstance(panels, Mapping) or not isinstance(panels, Sequence):  # pyright: ignore[reportUnnecessaryIsInstance] (callers send any JSON)
         raise TypeError("panels must be a list of panel dicts")
@@ -936,6 +943,11 @@ def _render_panels(panels: Sequence[Mapping[str, Any]], cell_size: int, framing:
         if unknown:
             raise ValueError(f"{what}: unknown key {unknown[0]!r}{suggest(str(unknown[0]), PANEL_KEYS)}; "
                              f"keys: {', '.join(PANEL_KEYS)}")
+        if "image" in panel:
+            label = _picture_label(panel, what)
+            cells.append(_label_cell(_picture_cell(panel["image"], cell_size, what), label, cell_size))
+            labels.append(label)
+            continue
         if "objects" not in panel:
             raise ValueError(f"{what} has no objects")
         objs = _objects_of(panel["objects"], f"{what}: objects")
@@ -949,6 +961,43 @@ def _render_panels(panels: Sequence[Mapping[str, Any]], cell_size: int, framing:
         cells.append(_label_cell(pixels, label, cell_size))
         labels.append(label)
     return cells, labels
+
+
+def _picture_label(panel: Mapping[str, Any], what: str) -> str:
+    """An image panel's label (default its file's name); ValueError for a key that is not for it."""
+    others = [key for key in panel if key not in ("image", "label")]
+    if others:
+        raise ValueError(f"{what}: {others[0]!r} does not go with an image (it shows the picture as it is); "
+                         "an image panel takes only 'image' and 'label'")
+    source = cast(object, panel["image"])
+    if not isinstance(source, str) or not source:
+        raise TypeError(f"{what}: image must be a picture's path, not {shown(source)}")
+    return str(panel.get("label", os.path.basename(source)))
+
+
+def _picture_cell(source: str, size: int, what: str) -> npt.NDArray[np.uint8]:
+    """The picture at ``source`` fitted whole in a ``size`` cell (bilinear, centred) on the sheet's
+    background, as a rendered cell is (uint8 RGBA, bottom row first)."""
+    try:
+        picture = _image_read(source, origin="TOP")
+    except ValueError as ex:
+        raise ValueError(f"{what}: image {source!r} cannot be read: {ex}") from ex
+    height, width = picture.shape[:2]
+    scale = size / max(height, width)
+    rows_out, cols_out = max(1, round(height * scale)), max(1, round(width * scale))
+    rows = np.clip((np.arange(rows_out) + 0.5) * height / rows_out - 0.5, 0.0, height - 1.0)
+    cols = np.clip((np.arange(cols_out) + 0.5) * width / cols_out - 0.5, 0.0, width - 1.0)
+    r0, c0 = np.floor(rows).astype(np.int64), np.floor(cols).astype(np.int64)
+    r1, c1 = np.minimum(r0 + 1, height - 1), np.minimum(c0 + 1, width - 1)
+    fr, fc = (rows - r0)[:, None, None], (cols - c0)[None, :, None]
+    top = picture[r0][:, c0] * (1.0 - fc) + picture[r0][:, c1] * fc
+    bottom = picture[r1][:, c0] * (1.0 - fc) + picture[r1][:, c1] * fc
+    fitted = np.clip(top * (1.0 - fr) + bottom * fr, 0.0, 1.0)
+    cell = np.empty((size, size, 4), dtype=np.uint8)
+    cell[...] = np.round(np.asarray(_BACKGROUND) * 255.0).astype(np.uint8)
+    row, col = (size - rows_out) // 2, (size - cols_out) // 2
+    cell[row:row + rows_out, col:col + cols_out, :3] = np.round(fitted[..., :3] * 255.0).astype(np.uint8)
+    return cell[::-1].copy()
 
 
 @returns("filepath", "width", "height", "panels")

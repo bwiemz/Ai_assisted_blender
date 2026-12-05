@@ -20,6 +20,7 @@ from validate_gap5_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     check_import,
     check_master,
     judge_render,
+    judge_roundtrip,
     note_errors,
 )
 
@@ -232,6 +233,28 @@ class VerdictTest(unittest.TestCase):
         step = Step("render")
         judge_render(step, {**GOOD, "right": np.full((200, 200), 0.2)})
         self.assertTrue(any("not in the picture" in p for p in step.problems), step.problems)
+
+    def test_roundtrip_verdict(self) -> None:
+        clean: dict[str, Any] = {"passed": True, "mismatches": [], "notes": [], "render": None}
+        step = Step("prop")
+        judge_roundtrip(step, {"verify_failed": [], "roundtrip": clean})
+        self.assertEqual(step.problems, [])
+        # Unreal's own physics bodies are a note: still a pass.
+        step = Step("character")
+        noted = {**clean, "notes": [{"field": "physics.bodies", "expected": [], "got": [{"bone": "neck_01"}]}]}
+        judge_roundtrip(step, {"verify_failed": [], "roundtrip": noted})
+        self.assertEqual(step.problems, [])
+        # verify(unreal=True) repeats each mismatch as an "unreal <field>" check: named once.
+        mismatch = {"field": "lods[0].triangles", "expected": 12, "got": 10}
+        step = Step("prop")
+        judge_roundtrip(step, {"verify_failed": [{"file": "", "check": "unreal lods[0].triangles", "ok": False}],
+                               "roundtrip": {**clean, "passed": False, "mismatches": [mismatch]}})
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("lods[0].triangles", step.problems[0])
+        # Any other failed check fails the step, the round-trip clean or not.
+        step = Step("character")
+        judge_roundtrip(step, {"verify_failed": [{"file": "SK_Hero.fbx", "check": "bones", "ok": False}], "roundtrip": clean})
+        self.assertTrue(any("verify failed" in p and "bones" in p for p in step.problems), step.problems)
 
 
 if __name__ == "__main__":

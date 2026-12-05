@@ -14,6 +14,9 @@ public class BlenderAgentRuntimeEditor : ModuleRules
 		{
 			"Core", "CoreUObject", "Engine", "AnimGraph", "AnimGraphRuntime", "BlenderAgentRuntime",
 		});
-		PrivateDependencyModuleNames.AddRange(new string[] { "BlueprintGraph", "UnrealEd" });
+		PrivateDependencyModuleNames.AddRange(new string[]
+		{
+			"BlueprintGraph", "UnrealEd", "MeshDescription", "StaticMeshDescription",
+		});
 	}
 }

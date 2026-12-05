@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import importlib.util
 import json
 import math
 import os
@@ -1338,7 +1339,8 @@ def export_asset(
     - UE5: ``SM_<name>.fbx`` / ``SK_<name>.fbx`` with collision (UCX_ and the rest) and static
       sockets; ``..._LOD<n>.fbx`` per LOD level; ``A_<action>.fbx`` per action; ``T_<name>_BC``,
       ``_N`` (DirectX) and ``_ORM.png``; ``import_<name>.py``, an Unreal Editor script that imports
-      it all with the right options, sets LOD screen sizes, adds bone sockets and makes a material
+      it all with the right options, sets LOD screen sizes (a skeletal mesh's need the
+      BlenderAgentRuntime plugin in the project), adds bone sockets and makes a material
       instance. With ``toon``: the ``UE_ANIME`` texture set (adding ``_ILM``, and ``_SDF`` for a
       face SDF), ``<name>.toon.json`` (``agent.toon.contract`` with these files, and each toon
       mesh's own under ``materials``), and a script that gives every material slot an instance
@@ -1401,8 +1403,9 @@ def export_asset(
     :param physics: Write the skeleton's ragdoll (``agent.rig.physics.ragdoll``, and its joints:
         those ``joint_limits`` stored, else its defaults) as ``<name>.physics.json``
         (``export_physics``, in the target's axes and units). Unreal 5.9's Python cannot shape
-        physics bodies, so the UE5 script keeps the physics asset Unreal makes on import and logs
-        that the JSON was not applied: the JSON is the contract.
+        physics bodies, so the UE5 script keeps the physics asset Unreal makes from the bones (it
+        has the editor make one when the import made none, as 5.9's Interchange import does not)
+        and logs that the JSON was not applied: the JSON is the contract.
     :param springs: Write the skeleton's springs and colliders (``agent.rig.set_spring``,
         ``set_colliders``): UE5 as ``<name>.springs.json`` (``export_springbones``' ``AGENT_UE``),
         Unity as ``<name>.springs.json`` in the ``VRMC_springBone`` format (Unity's FBX path has
@@ -1709,11 +1712,40 @@ def _events_file(path: Path) -> bool:
     return isinstance(data, dict) and cast(dict[str, Any], data).get("format") == "AGENT_EVENTS"
 
 
-@returns("ok", "target", "checks", "failed", "toon",
+def _unreal_tools() -> Path:
+    """The folder holding BlenderAgent's ``tools/agent/unreal`` (``roundtrip.py``):
+    ``BLENDER_AGENT_UE_TOOLS``, else this source checkout's, else the install's
+    (``<BLENDER_AGENT_ROOT, default ~/BlenderAgent>/install/unreal``, which ``install.sh`` fills)."""
+    named = os.environ.get("BLENDER_AGENT_UE_TOOLS")
+    if named:
+        candidates = [Path(named).expanduser()]
+    else:
+        candidates = [Path(__file__).resolve().parents[4] / "tools" / "agent" / "unreal",
+                      Path(os.environ.get("BLENDER_AGENT_ROOT", "~/BlenderAgent")).expanduser() / "install" / "unreal"]
+    for folder in candidates:
+        if (folder / "roundtrip.py").is_file():
+            return folder
+    raise FileNotFoundError("unreal=True needs BlenderAgent's tools/agent/unreal (its roundtrip.py): set "
+                            "BLENDER_AGENT_UE_TOOLS to that folder; looked in " + ", ".join(str(c) for c in candidates))
+
+
+def _roundtrip_module() -> Any:
+    """``tools/agent/unreal/roundtrip.py`` (Blender-free, not part of this package), loaded afresh."""
+    source = _unreal_tools() / "roundtrip.py"
+    spec = importlib.util.spec_from_file_location("agent_unreal_roundtrip", source)
+    if spec is None or spec.loader is None:
+        raise FileNotFoundError(f"cannot load {source}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@returns("ok", "target", "checks", "failed", "toon", optional=("unreal",),
           nested={"checks": ("file", "check", "ok", "expected", "found", "message"),
                   "failed": ("file", "check", "ok", "expected", "found", "message"),
-                  "toon": ("present", "missing_textures")})
-def verify(manifest_path: str) -> dict[str, Any]:
+                  "toon": ("present", "missing_textures"),
+                  "unreal": ("passed", "mismatches", "notes", "render", "path?", "log?")})
+def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
     """
     Read every file ``manifest_path`` lists back as the engine's importer reads it (axes, units,
     node transforms) and check it against what the manifest says the engine should find: the
@@ -1726,16 +1758,34 @@ def verify(manifest_path: str) -> dict[str, Any]:
 
     A toon export's contract (``toon``) must be readable, and every texture it names present.
 
+    With ``unreal``, a UE5 export is then imported into Unreal Editor with its own script and
+    what the engine holds read back (``tools/agent/unreal/roundtrip.py``'s ``run``, one headless
+    run: the engine's own Zen server must be running, and nothing else heavy: Unreal takes 10-20
+    GB): each field Unreal holds otherwise is a failed check ``unreal <field>`` (``lods[1].triangles``,
+    ``materials.<slot>.overlay``...), and the round-trip's result is under ``unreal``. Found through
+    ``BLENDER_AGENT_UE_TOOLS``, else this source checkout's ``tools/agent/unreal``, else the install's.
+
+    :param unreal: Also round-trip the export through Unreal (UE5 exports only).
     :return: ``ok``, and ``checks`` (each ``file``, ``check``, ``ok``, ``expected``, ``found``,
         ``message``) with ``failed`` the ones that did not pass; ``toon``: ``present`` (the
         manifest lists a toon contract and it reads) and ``missing_textures`` (its texture files
-        not in the folder).
+        not in the folder); with ``unreal``, ``unreal``: ``passed``, ``mismatches``, ``notes``
+        (differences the export does not promise away: Unreal's own physics bodies), ``render``,
+        ``path`` (the readback, ``roundtrip.json`` beside the manifest) and ``log``.
+    :raises FileNotFoundError: With ``unreal``, when ``tools/agent/unreal`` is not found.
+    :raises RuntimeError: With ``unreal``, when the round-trip cannot run (no Zen server, the
+        plugin does not build, Unreal reads nothing back).
     """
     if not isinstance(cast(object, manifest_path), str):  # MCP callers send any JSON type
         raise TypeError(f"manifest_path must be a path, not {type(manifest_path).__name__}")
+    if not isinstance(cast(object, unreal), bool):  # MCP callers send any JSON type
+        raise TypeError(f"unreal must be true or false, not {unreal!r}")
     path = Path(bpy.path.abspath(manifest_path))
     manifest = _manifest(path)
     target = str(manifest["target"])
+    if unreal and target != "UE5":
+        raise ValueError(f"unreal=True imports the export into Unreal: {str(path)!r} is an export for {target}, "
+                         "not UE5")
     folder = path.parent
     checks: list[dict[str, Any]] = []
 
@@ -1852,8 +1902,17 @@ def verify(manifest_path: str) -> dict[str, Any]:
             add(str(script), "script compiles", True)
         except (OSError, SyntaxError) as ex:
             add(str(script), "script compiles", False, message=str(ex))
+    roundtrip: dict[str, Any] | None = None
+    if unreal:
+        roundtrip = cast(dict[str, Any], _roundtrip_module().run(str(path)))
+        for mismatch in cast(list[dict[str, Any]], roundtrip["mismatches"]):
+            add("", f"unreal {mismatch['field']}", False, mismatch["expected"], mismatch["got"],
+                "what Unreal holds after the export's import script, read back by tools/agent/unreal/roundtrip.py")
     failed = [c for c in checks if not c["ok"]]
-    return {"ok": not failed, "target": target, "checks": checks, "failed": failed, "toon": toon}
+    report = {"ok": not failed, "target": target, "checks": checks, "failed": failed, "toon": toon}
+    if roundtrip is not None:
+        report["unreal"] = roundtrip
+    return report
 
 
 def _inline_level(node: str) -> int:

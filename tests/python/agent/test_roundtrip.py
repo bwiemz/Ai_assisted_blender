@@ -1,0 +1,387 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""
+The engine round-trip without Unreal: what an export's manifest (and the files beside it) says
+Unreal should hold, against a readback as ``tools/agent/unreal/roundtrip_ue.py`` writes it
+(fixture JSONs); and ``export.verify(..., unreal=True)`` merging a round-trip's mismatches.
+"""
+
+import copy
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, ClassVar, cast, override
+from unittest import mock
+
+import bmesh
+import bpy
+from agent import export
+
+UNREAL_TOOLS = Path(__file__).resolve().parents[3] / "tools" / "agent" / "unreal"
+if str(UNREAL_TOOLS) not in sys.path:
+    sys.path.insert(0, str(UNREAL_TOOLS))
+
+import roundtrip  # beside ue.py, which it imports
+
+#: A static crate: two LOD levels, a convex hull, its own lightmap UVs and a socket.
+STATIC: dict[str, Any] = {
+    "format": "agent.export/1", "target": "UE5", "name": "Crate", "kind": "static", "blender": "5.3.0", "fps": 30.0,
+    "units": {"per_meter": 100.0}, "axes": {"front": [0.0, 1.0, 0.0], "up": [0.0, 0.0, 1.0]},
+    "files": [
+        {"path": "SM_Crate.fbx", "role": "mesh", "nodes": ["Crate", "UCX_Crate_00", "SOCKET_Top"],
+         "hulls": ["UCX_Crate_00"], "bones": None, "armature_node": None,
+         "meshes": [{"node": "Crate", "object": "Crate", "triangles": 12,
+                     "bounds": [[-50.0, -50.0, 0.0], [50.0, 50.0, 100.0]], "marker": [0.0, 50.0, 100.0]}]},
+        {"path": "SM_Crate_LOD1.fbx", "role": "lod", "level": 1, "nodes": ["Crate_LOD1"], "bones": None,
+         "armature_node": None,
+         "meshes": [{"node": "Crate_LOD1", "object": "Crate_LOD1", "triangles": 6,
+                     "bounds": [[-50.0, -50.0, 0.0], [50.0, 50.0, 100.0]], "marker": [0.0, 50.0, 100.0]}]},
+    ],
+    "lods": [{"level": 0, "ratio": 1.0, "screen_size": 1.0, "file": "SM_Crate.fbx", "morph_targets": []},
+             {"level": 1, "ratio": 0.5, "screen_size": 0.4, "file": "SM_Crate_LOD1.fbx", "morph_targets": []}],
+    "collision": [{"name": "UCX_Crate_00", "kind": "CONVEX", "of": "Crate"}],
+    "sockets": [{"name": "Top", "node": "SOCKET_Top", "of": "Crate", "bone": "", "location": [0.0, 0.0, 100.0]}],
+    "animations": [], "textures": {}, "issues": [], "script": "import_Crate.py",
+    "lightmap": {"uv_index": 1, "resolution": 64},
+}
+
+#: What Unreal holds of it, as roundtrip_ue.py reads it back (positions a little off: floats).
+STATIC_GOT: dict[str, Any] = {
+    "format": "AGENT_ROUNDTRIP", "version": 1, "name": "Crate", "kind": "static",
+    "mesh": "/Game/Crate/SM_Crate.SM_Crate",
+    "lods": [{"level": 0, "triangles": 12, "bounds": [[-50.0, -50.0, 0.0], [50.0, 50.0, 100.0]], "morph_targets": [],
+              "screen_size": 1.0},
+             {"level": 1, "triangles": 6, "bounds": [[-50.0, -49.996, 0.004], [50.0, 50.0, 100.0]],
+              "morph_targets": [], "screen_size": 0.4}],
+    "bones": None,
+    "sockets": [{"name": "Top", "bone": "", "location": [0.0, 0.003, 100.0]}],
+    "materials": {"slots": [{"slot": "CrateWood", "material": "/Engine/EngineMaterials/WorldGridMaterial", "overlay": None}],
+                  "instances": {}},
+    "collision": {"BOX": 0, "SPHERE": 0, "CAPSULE": 0, "CONVEX": 1},
+    "physics": None, "animations": {}, "lightmap": {"uv_index": 1, "resolution": 64, "generated": []},
+    "springs": None, "render": None,
+}
+
+_INSTANCE = {"Rim": 0.3, "OutlineWidth": 0.2}
+#: A skinned toon character: morph targets on both levels, a hair material of its own (cut by its
+#: alpha), a bone socket, a slash with events, a ragdoll and springs.
+SKELETAL: dict[str, Any] = {
+    "format": "agent.export/1", "target": "UE5", "name": "Hero", "kind": "skeletal", "blender": "5.3.0", "fps": 30.0,
+    "units": {"per_meter": 100.0}, "axes": {"front": [0.0, 1.0, 0.0], "up": [0.0, 0.0, 1.0]},
+    "files": [
+        {"path": "SK_Hero.fbx", "role": "mesh", "nodes": ["Armature", "Hero", "Hair"], "hulls": [],
+         "bones": {"count": 3, "roots": ["pelvis"]}, "armature_node": "Armature",
+         "meshes": [{"node": "Hero", "object": "Hero", "triangles": 96, "bounds": [[-20.0, -10.0, 0.0], [20.0, 10.0, 160.0]]},
+                    {"node": "Hair", "object": "Hair", "triangles": 24, "bounds": [[-8.0, -8.0, 150.0], [8.0, 12.0, 180.0]]}]},
+        {"path": "SK_Hero_LOD1.fbx", "role": "lod", "level": 1, "nodes": ["Armature", "Hero_LOD1", "Hair_LOD1"],
+         "bones": {"count": 3, "roots": ["pelvis"]}, "armature_node": "Armature",
+         "meshes": [{"node": "Hero_LOD1", "object": "Hero_LOD1", "triangles": 48,
+                     "bounds": [[-20.0, -10.0, 0.0], [20.0, 10.0, 160.0]]},
+                    {"node": "Hair_LOD1", "object": "Hair_LOD1", "triangles": 12,
+                     "bounds": [[-8.0, -8.0, 150.0], [8.0, 12.0, 180.0]]}]},
+        {"path": "A_Slash.fbx", "role": "animation", "action": "Slash", "frames": 25, "nodes": ["Armature"],
+         "meshes": [], "bones": {"count": 3, "roots": ["pelvis"]}, "armature_node": "Armature"},
+    ],
+    "lods": [{"level": 0, "ratio": 1.0, "screen_size": 1.0, "file": "SK_Hero.fbx", "morph_targets": ["Smile"]},
+             {"level": 1, "ratio": 0.5, "screen_size": 0.3, "file": "SK_Hero_LOD1.fbx", "morph_targets": ["Smile"]}],
+    "collision": [],
+    "sockets": [{"name": "Grip", "node": "SOCKET_Grip", "of": "", "bone": "pelvis", "location": [0.0, 5.0, 10.0]}],
+    "animations": [{"action": "Slash", "file": "A_Slash.fbx", "frames": 25, "start": 1, "end": 25,
+                    "events": "Hero@Slash.events.json"}],
+    "textures": {"BC": "T_Hero_BC.png"}, "issues": [], "script": "import_Hero.py", "toon": "Hero.toon.json",
+    "physics": "Hero.physics.json", "springs": "Hero.springs.json",
+}
+TOON: dict[str, Any] = {
+    "scalars": dict(_INSTANCE), "vectors": {"ShadowTint": [0.5, 0.5, 0.6, 1.0], "OutlineColor": [0.0, 0.0, 0.0, 1.0]},
+    "flags": {"AlphaFromAttribute": False, "AlphaFromBaseColor": False},
+    "textures": {"BaseColor": {"file": "T_Hero_BC.png", "srgb": True}},
+    "materials": {"Hair.001": {"instance": "MI_Hero_Hair", "scalars": {**_INSTANCE, "AlphaUV": 1.0},
+                               "vectors": {"ShadowTint": [0.2, 0.3, 0.6, 1.0], "OutlineColor": [1.0, 0.0, 0.0, 1.0]},
+                               "flags": {"AlphaFromAttribute": True, "AlphaFromBaseColor": False},
+                               "textures": {"BaseColor": {"file": "T_Hero_BC.png", "srgb": True}}}},
+}
+EVENTS: dict[str, Any] = {"format": "AGENT_EVENTS", "notifies": [{"name": "ev:sfx", "time": 0.3, "frame": 10}],
+                          "windows": [{"name": "cancel:Slash", "time": 0.4, "duration": 0.27}]}
+PHYSICS: dict[str, Any] = {"format": "agent.physics", "version": 1, "target": "UE5",
+                           "bodies": [{"bone": "pelvis", "shape": "CAPSULE", "radius": 12.0, "length": 20.0, "mass": 10.0}],
+                           "joints": []}
+SPRINGS: dict[str, Any] = {"format": "AGENT_UE", "version": 1,
+                           "springs": [{"name": "Hair", "bones": ["spine", "hair"], "stiffness": 1.5, "drag": 0.4,
+                                        "gravity_power": 0.0, "gravity_dir": [0.0, 0.0, -1.0], "hit_radius": 2.0}],
+                           "colliders": [{"bone": "pelvis", "radius": 10.0, "head": [0.0, 0.0, 90.0],
+                                          "tail": [0.0, 0.0, 110.0]}]}
+
+_GAME = "/Game/Hero/"
+
+
+def _held(name: str, scalars: dict[str, float], vectors: dict[str, list[float]], flags: dict[str, bool],
+          masked: bool) -> dict[str, Any]:
+    """A material instance as roundtrip_ue.py reads it back."""
+    return {"parent": "/Game/BlenderAgent/M_AgentToon.M_AgentToon", "path": f"{_GAME}{name}.{name}",
+            "scalars": scalars, "vectors": vectors, "flags": flags,
+            "textures": {"BaseColor": f"{_GAME}T_Hero_BC.T_Hero_BC"}, "masked": masked}
+
+
+SKELETAL_GOT: dict[str, Any] = {
+    "format": "AGENT_ROUNDTRIP", "version": 1, "name": "Hero", "kind": "skeletal",
+    "mesh": f"{_GAME}SK_Hero.SK_Hero",
+    "lods": [{"level": 0, "triangles": 120, "bounds": [[-20.0, -10.0, 0.0], [20.0, 12.0, 180.0]],
+              "morph_targets": ["Smile"], "screen_size": 1.0},
+             {"level": 1, "triangles": 60, "bounds": [[-20.0, -10.0, 0.0], [20.0, 12.0, 180.0]],
+              "morph_targets": ["Smile"], "screen_size": 0.3}],
+    "bones": {"count": 3, "roots": ["pelvis"], "names": ["pelvis", "spine", "hair"]},
+    "sockets": [{"name": "Grip", "bone": "pelvis", "location": [0.0, 5.0, 10.0]}],
+    "materials": {
+        "slots": [{"slot": "Skin", "material": f"{_GAME}MI_Hero.MI_Hero", "overlay": f"{_GAME}MI_Hero_Outline.MI_Hero_Outline"},
+                  {"slot": "Hair_001", "material": f"{_GAME}MI_Hero_Hair.MI_Hero_Hair",
+                   "overlay": f"{_GAME}MI_Hero_Hair_Outline.MI_Hero_Hair_Outline"}],
+        "instances": {
+            "MI_Hero": _held("MI_Hero", dict(_INSTANCE), {"ShadowTint": [0.5, 0.5, 0.6, 1.0], "OutlineColor": [0.0, 0.0, 0.0, 1.0]},
+                             {"AlphaFromAttribute": False, "AlphaFromBaseColor": False}, False),
+            "MI_Hero_Hair": _held("MI_Hero_Hair", {**_INSTANCE, "AlphaUV": 1.0},
+                                  {"ShadowTint": [0.2, 0.3, 0.6, 1.0], "OutlineColor": [1.0, 0.0, 0.0, 1.0]},
+                                  {"AlphaFromAttribute": True, "AlphaFromBaseColor": False}, True)}},
+    "collision": None,
+    "physics": {"asset": f"{_GAME}SK_Hero_PhysicsAsset.SK_Hero_PhysicsAsset",
+                "bodies": [{"bone": "pelvis", "shapes": {"BOX": 0, "SPHERE": 0, "CAPSULE": 1, "CONVEX": 0}}]},
+    "animations": {"Slash": {"path": f"{_GAME}Animations/A_Slash", "keys": 25, "root_motion": False,
+                             "notifies": [{"class": "AnimNotify_PlayMontageNotify", "name": "ev:sfx", "time": 0.3,
+                                           "duration": 0.0},
+                                          {"class": "AnimNotify_PlayMontageNotifyWindow", "name": "cancel:Slash",
+                                           "time": 0.4001, "duration": 0.27}]}},
+    "lightmap": None,
+    "springs": {"asset": f"{_GAME}DA_Hero_Springs.DA_Hero_Springs",
+                "springs": [{"name": "Hair", "bones": ["spine", "hair"], "stiffness": 1.5, "drag": 0.4,
+                             "gravity_power": 0.0, "gravity_dir": [0.0, 0.0, -1.0], "hit_radius": 2.0}],
+                "colliders": [{"bone": "pelvis", "radius": 10.0, "head": [0.0, 0.0, 90.0], "tail": [0.0, 0.0, 110.0]}]},
+    "render": None,
+}
+
+
+def fields(result: dict[str, Any]) -> list[str]:
+    return [str(m["field"]) for m in result["mismatches"]]
+
+
+class RoundtripCompareTest(unittest.TestCase):
+    folder: ClassVar[Path]
+
+    @override
+    def setUp(self) -> None:
+        type(self).folder = Path(tempfile.mkdtemp(prefix="agent_roundtrip_"))
+
+    @override
+    def tearDown(self) -> None:
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def write(self, name: str, data: dict[str, Any]) -> Path:
+        path = self.folder / name
+        _ = path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def skeletal(self) -> Path:
+        for name, data in (("Hero.toon.json", TOON), ("Hero@Slash.events.json", EVENTS),
+                           ("Hero.physics.json", PHYSICS), ("Hero.springs.json", SPRINGS)):
+            _ = self.write(name, data)
+        return self.write("manifest.json", SKELETAL)
+
+    def test_roundtrip_compare(self) -> None:
+        manifest = self.write("manifest.json", STATIC)
+        expected = roundtrip.expected(str(manifest))
+        result = roundtrip.compare(expected, copy.deepcopy(STATIC_GOT))
+        self.assertEqual(result["mismatches"], [])
+        self.assertTrue(result["passed"])
+        changed = copy.deepcopy(STATIC_GOT)
+        changed["lods"][1]["triangles"] = 5
+        result = roundtrip.compare(expected, changed)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["mismatches"], [{"field": "lods[1].triangles", "expected": 6, "got": 5}])
+
+    def test_static_differences(self) -> None:
+        # Each field the static readback holds is compared: moved, lost and generated things are named.
+        expected = roundtrip.expected(str(self.write("manifest.json", STATIC)))
+        cases: list[tuple[str, list[str]]] = [
+            ("lods.1.bounds.1.2:101.0", ["lods[1].bounds"]),
+            ("lods.1.screen_size:0.5", ["lods[1].screen_size"]),
+            ("sockets.0.location.2:99.0", ["sockets.Top.location"]),
+            ("collision.CONVEX:0", ["collision.CONVEX"]),
+            ("collision.BOX:2", ["collision.BOX"]),
+            ("lightmap.uv_index:2", ["lightmap.uv_index"]),
+            ("lightmap.generated:[1]", ["lightmap.generated"]),
+            ("kind:\"skeletal\"", ["kind"]),
+        ]
+        for change, want in cases:
+            with self.subTest(change=change):
+                got = copy.deepcopy(STATIC_GOT)
+                where, value = change.split(":", 1)
+                *path, last = where.split(".")
+                target = cast(Any, got)
+                for key in path:
+                    target = cast(Any, target[int(key)] if isinstance(target, list) else target[key])
+                if isinstance(target, list):
+                    target[int(last)] = json.loads(value)
+                else:
+                    target[last] = json.loads(value)
+                self.assertEqual(fields(roundtrip.compare(expected, got)), want)
+        lost = copy.deepcopy(STATIC_GOT)
+        del lost["lods"][1]
+        self.assertEqual(fields(roundtrip.compare(expected, lost)), ["lods"])
+        unnamed = copy.deepcopy(STATIC_GOT)
+        unnamed["sockets"] = []
+        self.assertEqual(fields(roundtrip.compare(expected, unnamed)), ["sockets.Top"])
+        twice = copy.deepcopy(STATIC_GOT)  # a re-import that added the socket again
+        twice["sockets"].append(copy.deepcopy(twice["sockets"][0]))
+        self.assertEqual(fields(roundtrip.compare(expected, twice)), ["sockets.Top"])
+        other = copy.deepcopy(STATIC_GOT)
+        other["sockets"].append({"name": "Stray", "bone": "", "location": [0.0, 0.0, 0.0]})
+        self.assertEqual(fields(roundtrip.compare(expected, other)), ["sockets.Stray"])
+
+    def test_skeletal_compare(self) -> None:
+        # A toon character: equal passes; Unreal's own physics bodies are a note, not a mismatch.
+        expected = roundtrip.expected(str(self.skeletal()))
+        result = roundtrip.compare(expected, copy.deepcopy(SKELETAL_GOT))
+        self.assertEqual((result["mismatches"], result["notes"]), ([], []))
+        own = copy.deepcopy(SKELETAL_GOT)
+        own["physics"]["bodies"].append({"bone": "spine", "shapes": {"BOX": 0, "SPHERE": 0, "CAPSULE": 1, "CONVEX": 0}})
+        result = roundtrip.compare(expected, own)
+        self.assertTrue(result["passed"])
+        self.assertEqual([n["field"] for n in result["notes"]], ["physics.bodies"])
+        changes: dict[str, Callable[[dict[str, Any]], object]] = {
+            "springs.Hair.stiffness": lambda g: g["springs"]["springs"][0].update(stiffness=2.0),
+            "springs.colliders": lambda g: g["springs"]["colliders"][0].update(radius=12.0),
+            "springs": lambda g: g.update(springs=None),
+            "materials.Hair_001.overlay": lambda g: g["materials"]["slots"][1].update(overlay=f"{_GAME}MI_Hero_Outline.MI_Hero_Outline"),
+            "materials.Skin": lambda g: g["materials"]["slots"][0].update(material=f"{_GAME}MI_Hero_Hair.MI_Hero_Hair"),
+            "materials.MI_Hero_Hair.masked": lambda g: g["materials"]["instances"]["MI_Hero_Hair"].update(masked=False),
+            "materials.MI_Hero.Rim": lambda g: g["materials"]["instances"]["MI_Hero"]["scalars"].update(Rim=0.5),
+            "materials.MI_Hero.BaseColor": lambda g: g["materials"]["instances"]["MI_Hero"]["textures"].update(BaseColor=None),
+            "animations.Slash.notifies": lambda g: g["animations"]["Slash"]["notifies"].pop(),
+            "animations.Slash.keys": lambda g: g["animations"]["Slash"].update(keys=24),
+            "lods[1].morph_targets": lambda g: g["lods"][1].update(morph_targets=[]),
+            "bones.count": lambda g: g["bones"].update(count=4),
+            "sockets.Grip.bone": lambda g: g["sockets"][0].update(bone="spine"),
+            "physics.asset": lambda g: g["physics"].update(asset=None),
+            "physics.bones": lambda g: g["bones"].update(names=["spine", "hair"]),
+        }
+        for field, change in changes.items():
+            with self.subTest(field=field):
+                got = copy.deepcopy(SKELETAL_GOT)
+                change(got)
+                self.assertIn(field, fields(roundtrip.compare(expected, got)))
+
+    def test_root_node_kept(self) -> None:
+        # An armature node named root is the one root bone Unreal keeps above the file's roots.
+        manifest = copy.deepcopy(SKELETAL)
+        for item in manifest["files"]:
+            item["armature_node"], item["bones"] = "root", {"count": 3, "roots": ["hip_l", "hip_r"]}
+        for name, data in (("Hero.toon.json", TOON), ("Hero@Slash.events.json", EVENTS),
+                           ("Hero.physics.json", PHYSICS), ("Hero.springs.json", SPRINGS)):
+            _ = self.write(name, data)
+        expected = roundtrip.expected(str(self.write("manifest.json", manifest)))
+        self.assertEqual(expected["bones"], {"count": 4, "roots": ["root"]})
+
+    def test_expected_refuses(self) -> None:
+        # Only a UE5 export with its script round-trips; files it names stay in its folder.
+        for change, words in (({"target": "UNITY"}, "UE5"), ({"script": None}, "script"),
+                              ({"springs": "../Hero.springs.json"}, "springs"), ({"format": "other"}, "manifest")):
+            with self.subTest(change=change):
+                _ = self.skeletal()
+                path = self.write("manifest.json", {**SKELETAL, **change})
+                with self.assertRaisesRegex(ValueError, words):
+                    _ = roundtrip.expected(str(path))
+        _ = self.skeletal()
+        (self.folder / "Hero.physics.json").write_text("{", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Hero.physics.json"):
+            _ = roundtrip.expected(str(self.folder / "manifest.json"))
+        with self.assertRaises(TypeError):
+            _ = roundtrip.expected(3)  # pyright: ignore[reportArgumentType] (MCP callers send any JSON type)
+
+
+#: A stand-in for tools/agent/unreal/roundtrip.py: what ``run`` was given, and a fixed result.
+_FAKE = '''
+import json
+from pathlib import Path
+
+CALLS = []
+
+
+def run(manifest_path, *, project=None, render=False):
+    CALLS.append(manifest_path)
+    Path(manifest_path).with_name("calls.json").write_text(json.dumps([manifest_path, render]))
+    return json.loads(Path(__file__).with_name("result.json").read_text())
+'''
+
+
+class VerifyUnrealTest(unittest.TestCase):
+    folder: ClassVar[Path]
+    crate: ClassVar[bpy.types.Object]
+    tools: ClassVar[Path]
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        type(self).folder = Path(tempfile.mkdtemp(prefix="agent_verify_unreal_"))
+        mesh = bpy.data.meshes.new("Crate")
+        bm = bmesh.new()
+        _ = bmesh.ops.create_cube(bm, size=1.0)
+        bm.to_mesh(mesh)
+        bm.free()
+        crate = bpy.data.objects.new("Crate", mesh)
+        bpy.context.scene.collection.objects.link(crate)
+        type(self).crate = crate
+        tools = self.folder / "tools"
+        tools.mkdir()
+        _ = (tools / "roundtrip.py").write_text(_FAKE, encoding="utf-8")
+        type(self).tools = tools
+
+    @override
+    def tearDown(self) -> None:
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def result(self, data: dict[str, Any]) -> None:
+        _ = (self.tools / "result.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def test_verify_unreal(self) -> None:
+        manifest = export.export_asset([self.crate], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
+        path = manifest["manifest_path"]
+        self.result({"passed": False, "mismatches": [{"field": "lods[0].triangles", "expected": 12, "got": 10}],
+                     "notes": [], "render": None})
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_TOOLS": str(self.tools)}):
+            report = export.verify(path, unreal=True)
+        self.assertFalse(report["ok"])
+        unreal = [c for c in report["failed"] if c["check"].startswith("unreal ")]
+        self.assertEqual([(c["check"], c["expected"], c["found"]) for c in unreal],
+                         [("unreal lods[0].triangles", 12, 10)])
+        self.assertFalse(report["unreal"]["passed"])
+        self.assertEqual(json.loads((Path(path).parent / "calls.json").read_text(encoding="utf-8")), [path, False])
+        # A passing round-trip leaves the report as the files make it.
+        self.result({"passed": True, "mismatches": [], "notes": [], "render": None})
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_TOOLS": str(self.tools)}):
+            report = export.verify(path, unreal=True)
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["unreal"]["passed"])
+        self.assertNotIn("unreal", export.verify(path))
+
+    def test_verify_unreal_refuses(self) -> None:
+        unity = export.export_asset([self.crate], target="UNITY", out_dir=str(self.folder / "unity"), lods=False)
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_TOOLS": str(self.tools)}):
+            with self.assertRaisesRegex(ValueError, "UE5"):
+                _ = export.verify(unity["manifest_path"], unreal=True)
+            with self.assertRaises(TypeError):
+                _ = export.verify(unity["manifest_path"], unreal="yes")  # pyright: ignore[reportArgumentType] (MCP callers send any JSON type)
+        ue5 = export.export_asset([self.crate], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
+        empty = self.folder / "empty"
+        empty.mkdir()
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_TOOLS": str(empty)}), \
+                self.assertRaisesRegex(FileNotFoundError, "BLENDER_AGENT_UE_TOOLS"):
+            _ = export.verify(ue5["manifest_path"], unreal=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

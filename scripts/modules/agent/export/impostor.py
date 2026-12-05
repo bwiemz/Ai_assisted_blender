@@ -25,10 +25,10 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
-from .. import snapshot
 from .._numbers import shown, whole
 from .._result import returns
 from ..checkpoint import RolledBack, transaction
+from ..snapshot import GBuffer, bounds, gbuffer
 from ..texture._png import write_png
 
 __all__ = (
@@ -97,7 +97,7 @@ class _Colours:
         self.slots: dict[str, list[Any]] = {}
         self.pixels: dict[str, npt.NDArray[np.float32]] = {}
 
-    def of(self, buffer: snapshot.GBuffer, index: int) -> Floats:
+    def of(self, buffer: GBuffer, index: int) -> Floats:
         """Object ``index``'s base colour (RGB) at its pixels of ``buffer``, (N, 3)."""
         tables = buffer.meshes[index]
         mask = buffer.mask(index)
@@ -136,7 +136,7 @@ def _dilated(values: npt.NDArray[np.float32], cell: int) -> npt.NDArray[np.float
     return np.frombuffer(filled, dtype=np.float32).reshape(values.shape)
 
 
-def _frame(buffer: snapshot.GBuffer, towards: Floats, centre: Floats, radius: float, colours: _Colours
+def _frame(buffer: GBuffer, towards: Floats, centre: Floats, radius: float, colours: _Colours
            ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32], npt.NDArray[np.float32]]:
     """One view's base colour (RGBA, alpha the coverage), normal (RGB) and depth (grey)."""
     shape = buffer.tri.shape
@@ -236,7 +236,7 @@ def octahedral(objects: Sequence[bpy.types.Object], *, frames: int = 8, size: in
     sources = _objects(objects)
     count, pixels, stem = _check(frames, size, hemisphere, name, out_dir)
     folder = Path(bpy.path.abspath(str(out_dir)))
-    lo, hi = snapshot.bounds(sources)
+    lo, hi = bounds(sources)
     low, high = np.array(lo, dtype=np.float64), np.array(hi, dtype=np.float64)
     centre = (low + high) * 0.5
     radius = max(float(np.linalg.norm(high - low)) * 0.5, 1e-6)
@@ -247,7 +247,7 @@ def octahedral(objects: Sequence[bpy.types.Object], *, frames: int = 8, size: in
                "Depth": np.zeros((pixels, pixels), dtype=np.float32)}
     colours = _Colours()
     for column, row, towards in views:
-        buffer = snapshot.gbuffer(sources, size=cell, direction=towards.tolist())
+        buffer = gbuffer(sources, size=cell, direction=towards.tolist())
         colour, normal, depth = _frame(buffer, towards, centre, radius, colours)
         rows, columns = slice(row * cell, (row + 1) * cell), slice(column * cell, (column + 1) * cell)
         atlases["BaseColor"][rows, columns] = colour
