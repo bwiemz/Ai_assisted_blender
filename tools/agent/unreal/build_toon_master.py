@@ -22,8 +22,9 @@ right, on the face only (the face group's weight in UV channel ``FaceMaskUV``'s 
 shadow (``HairShadow``'s red multiplying lit), the ramp tint the ILM alpha picks, the shadow tint,
 the rim, the ILM-masked specular and the hair's angel ring (``Highlight``'s red at UV channel
 ``HighlightUV``, times lit, added as white). With ``AlphaFromAttribute`` its opacity mask is u of
-UV channel ``AlphaUV`` (the strand-tip alpha the export bakes there); the export's Unreal script
-sets such an instance's blend mode to Masked, clip 0.5, so it is cut where ``toon.shade`` cuts. The colour is the
+UV channel ``AlphaUV`` (the strand-tip alpha the export bakes there), and with
+``AlphaFromBaseColor`` that times ``BaseColor``'s alpha (lace); the export's Unreal script sets
+such an instance's blend mode to Masked, clip 0.5, so it is cut where ``toon.shade`` cuts. The colour is the
 emissive of a Substrate Toon BSDF whose own base colour is black, times the colour of the
 scene's main directional light (the first movable or stationary one); with no such light it is
 lit from ``agent.toon``'s default direction, white. The BSDF's ToonProfile pin is a ``ToonProfile``
@@ -34,7 +35,8 @@ outline normal in the vertex colour (``rgb = 0.5 n + 0.5`` in the corner's tange
 ``agent.normals.smooth_normals_to_attribute`` writes it; ``OutlineFromVertexColor`` off: the
 vertex normal) times ``OutlineWidth`` (centimetres) times the vertex colour's alpha; unlit
 ``OutlineColor``; masked to back faces (``TwoSidedSign < 0``) and, with ``AlphaFromAttribute``,
-to where u of UV channel ``AlphaUV`` is at least 0.5, as the surface is.
+to where u of UV channel ``AlphaUV`` is at least 0.5, as the surface is, and with
+``AlphaFromBaseColor`` times its ``BaseColor``'s alpha at UV channel 0.
 
 Every parameter of the toon contract (``agent.toon.contract``) is a parameter of M_AgentToon by
 the same name; DrawOverHair (the CPU view's drawing over hair) and ExpressionAtlas (an eye's
@@ -80,7 +82,8 @@ VECTORS = {"ShadowTint": (0.6, 0.6, 0.7, 1.0), "OutlineColor": (0.05, 0.05, 0.05
            "RampTint2": (1.0, 1.0, 1.0, 1.0), "RampTint3": (1.0, 1.0, 1.0, 1.0),
            "FaceForward": (0.0, 1.0, 0.0, 0.0), "FaceUp": (0.0, 0.0, 1.0, 0.0)}
 #: Static switches and their defaults.
-FLAGS = {"FaceSDF": False, "DrawOverHair": False, "OutlineFromVertexColor": True, "AlphaFromAttribute": False}
+FLAGS = {"FaceSDF": False, "DrawOverHair": False, "OutlineFromVertexColor": True, "AlphaFromAttribute": False,
+         "AlphaFromBaseColor": False}
 #: UV channels the face mask, the highlight UVs and the alpha may be in (Custom HLSL cannot index a
 #: channel by a parameter).
 MASK_CHANNELS = 4
@@ -132,6 +135,8 @@ return float2(0.0, 0.0);
 """
 #: A value baked into a UV channel's u (the face group's weight, the alpha): ``Channel.x``.
 _U = "return Channel.x;"
+#: ``Alpha`` (the alpha so far) times the base colour's alpha at ``UV``.
+_BASE_ALPHA = "return Alpha * Texture2DSample(BaseTex, BaseTexSampler, UV).a;"
 #: Contract parameters M_AgentToon declares without using them (they keep the instance's
 #: parameters complete): summed in as 0.
 _RESERVED = """
@@ -306,7 +311,11 @@ def build_toon(textures, profile):
     one, zero = g.constant(3, 1.0), g.constant(3, 0.0)
     alpha = g.custom(3, "AgentToon alpha", _U, {"Channel": (channel(scalar["AlphaUV"], "alpha"), "")},
                      output="CMOT_FLOAT1")
-    g.output(g.switch(2, "AlphaFromAttribute", (alpha, ""), (one, "")), "", "MP_OPACITY_MASK")
+    from_attribute = g.switch(2, "AlphaFromAttribute", (alpha, ""), (one, ""))
+    based = g.custom(2, "AgentToon base colour alpha", _BASE_ALPHA, {
+        "Alpha": (from_attribute, ""), "BaseTex": (tex["BaseColor"], ""),
+        "UV": (g.node(unreal.MaterialExpressionTextureCoordinate, 3, coordinate_index=0), "")}, output="CMOT_FLOAT1")
+    g.output(g.switch(1, "AlphaFromBaseColor", (based, ""), (from_attribute, "")), "", "MP_OPACITY_MASK")
     reserved = g.custom(2, "AgentToon reserved", _RESERVED, {
         "Width": (scalar["OutlineWidth"], ""), "Colour": (vector["OutlineColor"], ""),
         "DrawOver": (g.switch(3, "DrawOverHair", (one, ""), (zero, "")), ""),
@@ -337,7 +346,7 @@ def build_toon(textures, profile):
     return material
 
 
-def build_outline():
+def build_outline(textures):
     material = empty_material(OUTLINE)
     material.set_editor_property("blend_mode", unreal.BlendMode.BLEND_MASKED)
     material.set_editor_property("two_sided", True)
@@ -360,8 +369,15 @@ def build_outline():
     alpha = g.custom(2, "AgentOutline alpha", _U, {"Channel": (channel(g.scalar(4, "AlphaUV"), "alpha"), "")},
                      output="CMOT_FLOAT1")
     keep = g.switch(2, "AlphaFromAttribute", (alpha, ""), (g.constant(3, 1.0), ""))
+    base = g.node(unreal.MaterialExpressionTextureObjectParameter, 4, parameter_name="BaseColor",
+                  texture=textures["BaseColor"],
+                  sampler_type=getattr(unreal.MaterialSamplerType, TEXTURES["BaseColor"][3]))
+    based = g.custom(2, "AgentOutline base colour alpha", _BASE_ALPHA, {
+        "Alpha": (keep, ""), "BaseTex": (base, ""),
+        "UV": (g.node(unreal.MaterialExpressionTextureCoordinate, 3, coordinate_index=0), "")}, output="CMOT_FLOAT1")
+    cut = g.switch(2, "AlphaFromBaseColor", (based, ""), (keep, ""))
     back = g.custom(1, "AgentOutline back faces", _BACK_FACES,
-                    {"Sign": (g.node(unreal.MaterialExpressionTwoSidedSign, 2), ""), "Alpha": (keep, "")},
+                    {"Sign": (g.node(unreal.MaterialExpressionTwoSidedSign, 2), ""), "Alpha": (cut, "")},
                     output="CMOT_FLOAT1")
     g.output(back, "", "MP_OPACITY_MASK")
     unlit = g.node(unreal.MaterialExpressionSubstrateUnlitBSDF, 0)
@@ -387,7 +403,7 @@ def main():
     textures = default_textures()
     profile = toon_profile()
     ok = compile_and_save(build_toon(textures, profile))
-    ok = compile_and_save(build_outline()) and ok
+    ok = compile_and_save(build_outline(textures)) and ok
     report(step="done", ok=ok)
 
 

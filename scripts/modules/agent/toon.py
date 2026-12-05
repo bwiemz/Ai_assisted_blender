@@ -32,7 +32,9 @@ The shading, in world space (N the shading normal, L toward the light, V toward 
   smoothstep(0.55, 0.75, 1 - N·V), plus white × lit × the ``highlight`` image's red at UV map
   ``highlight_uv`` (hair's angel ring: ``agent.hair.highlight_uvs``).
 - **Alpha:** with an ``alpha_attribute``, the surface is not drawn where it is under 0.5 (an
-  alpha test: hair tips, ``agent.hair.tip_alpha``), the outline neither.
+  alpha test: hair tips, ``agent.hair.tip_alpha``), the outline neither; with
+  ``alpha_from_base_color``, likewise where the base colour image's alpha is (lace,
+  ``agent.garment.details.lace``), times the attribute's with both.
 
 Records other modules leave for the toon look to honour:
 
@@ -218,6 +220,9 @@ class ToonSettings:
     hair_shadow: str | None = None
     #: Drawn over hair, for eyebrows and eyes (Task 93).
     draw_over: bool = False
+    #: Cut the surface where the ``base_color`` image's alpha is under 0.5 (lace, a cut-out card),
+    #: times the ``alpha_attribute``'s with both; needs ``base_color`` to be an image.
+    alpha_from_base_color: bool = False
 
     def __post_init__(self) -> None:
         # The fields as given: anything, until checked here.
@@ -250,14 +255,19 @@ class ToonSettings:
         if len(items) > MOST_RAMP_TINTS:
             raise ValueError(f"ramp_tints takes at most {MOST_RAMP_TINTS} colours, not {len(items)}")
         fix["ramp_tints"] = tuple(_rgba(t, f"ramp_tints[{i}]") for i, t in enumerate(items))
-        if not isinstance(given["draw_over"], bool):
-            raise TypeError(f"draw_over must be True or False, not {shown(given['draw_over'])}")
+        for flag in ("draw_over", "alpha_from_base_color"):
+            if not isinstance(given[flag], bool):
+                raise TypeError(f"{flag} must be True or False, not {shown(given[flag])}")
+        if given["alpha_from_base_color"] and not isinstance(fix["base_color"], str):
+            raise ValueError("alpha_from_base_color needs base_color to be an image, whose alpha cuts the "
+                             f"surface, not the colour {shown(fix['base_color'])}")
         for field, value in fix.items():
             object.__setattr__(self, field, value)
 
     @returns("base_color", "ilm", "sdf", "uv_map", "face_group", "sdf_mirror_u", "forward", "up", "shadow_tint",
              "shadow_softness", "specular_size", "rim", "ramp_tints", "outline_width", "outline_color",
-             "outline_attribute", "highlight", "highlight_uv", "alpha_attribute", "hair_shadow", "draw_over")
+             "outline_attribute", "highlight", "highlight_uv", "alpha_attribute", "hair_shadow", "draw_over",
+             "alpha_from_base_color")
     def to_dict(self) -> dict[str, Any]:
         """The settings as plain JSON types (tuples become lists): every field, by name."""
         def plain(value: object) -> object:
@@ -801,14 +811,22 @@ def _material(name: str, created: list[bpy.types.ID]) -> bpy.types.Material:
     return material
 
 
-def _alpha_cut(g: _Graph, settings: ToonSettings, shader: str) -> str:
-    """``shader``, see-through where the ``alpha_attribute`` is under 0.5 (EEVEE's dithered
-    surfaces make a 0-or-1 mix a clean cut); ``shader`` itself without one."""
-    if settings.alpha_attribute is None:
+def _alpha_cut(g: _Graph, settings: ToonSettings, shader: str, base_alpha: str | None = None) -> str:
+    """``shader``, see-through where the alpha is under 0.5: the ``alpha_attribute``'s, times the
+    base colour image's (``base_alpha``, its socket) with ``alpha_from_base_color`` (EEVEE's
+    dithered surfaces make a 0-or-1 mix a clean cut); ``shader`` itself without either."""
+    terms: list[str] = []
+    if settings.alpha_attribute is not None:
+        _ = g.add("alpha", "ShaderNodeAttribute",
+                  {"attribute_type": 'GEOMETRY', "attribute_name": settings.alpha_attribute})
+        terms.append("alpha.Fac")
+    if settings.alpha_from_base_color and base_alpha is not None:
+        terms.append(base_alpha)
+    if not terms:
         return shader
-    _ = g.add("alpha", "ShaderNodeAttribute", {"attribute_type": 'GEOMETRY', "attribute_name": settings.alpha_attribute})
+    alpha = terms[0] if len(terms) == 1 else g.math("alpha_both", 'MULTIPLY', terms[0], terms[1])
     _ = g.add("clear", "ShaderNodeBsdfTransparent")
-    _ = g.add("cut", "ShaderNodeMixShader", inputs={"Fac": g.math("alpha_under", 'LESS_THAN', "alpha.Fac", 0.5),
+    _ = g.add("cut", "ShaderNodeMixShader", inputs={"Fac": g.math("alpha_under", 'LESS_THAN', alpha, 0.5),
                                                     "Shader": shader, "Shader_001": "clear.BSDF"})
     return "cut.Shader"
 
@@ -864,7 +882,9 @@ def _toon_material(obj: bpy.types.Object, settings: ToonSettings, group: bpy.typ
                   inputs={"Color": f"{texture('hair_shadow', settings.hair_shadow)}.Color"})
         inputs["Hair Shadow"] = "hair_shadow_rgb.Red"
     _ = g.add("toon", "ShaderNodeGroup", {"node_tree": group}, inputs)
-    _ = g.add("output", "ShaderNodeOutputMaterial", inputs={"Surface": _alpha_cut(g, settings, "toon.Shader")})
+    base_alpha = "base_color.Alpha" if isinstance(settings.base_color, str) else None
+    _ = g.add("output", "ShaderNodeOutputMaterial",
+              inputs={"Surface": _alpha_cut(g, settings, "toon.Shader", base_alpha)})
     tree = material.node_tree
     if tree is not None:
         _clear_expression_drivers(tree)
@@ -881,7 +901,14 @@ def _outline_material(obj: bpy.types.Object, settings: ToonSettings,
     material.use_backface_culling = True
     g = _Graph()
     _ = g.add("emit", "ShaderNodeEmission", inputs={"Color": settings.outline_color, "Strength": 1.0})
-    _ = g.add("output", "ShaderNodeOutputMaterial", inputs={"Surface": _alpha_cut(g, settings, "emit.Emission")})
+    base_alpha = None
+    if settings.alpha_from_base_color and isinstance(settings.base_color, str):  # cut where the surface is
+        _ = g.add("uv", "ShaderNodeUVMap", {"uv_map": settings.uv_map or ""})
+        _ = g.add("base_color", "ShaderNodeTexImage", {"image": _image(settings.base_color, "base_color")},
+                  {"Vector": "uv.UV"})
+        base_alpha = "base_color.Alpha"
+    _ = g.add("output", "ShaderNodeOutputMaterial",
+              inputs={"Surface": _alpha_cut(g, settings, "emit.Emission", base_alpha)})
     _ = build_node_tree(material, g.spec())
     return material
 
@@ -1106,7 +1133,9 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     - ``flags``: ``FaceSDF`` (an SDF map and a face group), ``DrawOverHair``,
       ``OutlineFromVertexColor`` (the vertex colour holds the outline normal, rgb = 0.5 n + 0.5
       in the corner's tangent frame, and the width scale in alpha; an export always bakes it),
-      ``AlphaFromAttribute`` (cut where ``AlphaUV``'s u is under 0.5: an alpha test).
+      ``AlphaFromAttribute`` (cut where ``AlphaUV``'s u is under 0.5: an alpha test),
+      ``AlphaFromBaseColor`` (cut where the base colour's alpha is under 0.5, times the
+      attribute's with both).
     - ``expressions``, only for an expression atlas (``agent.expressions.texture_swap``):
       ``property`` (the object's int custom property picking the cell), ``columns``, ``rows``
       and ``layout`` (cell name -> [column, row], row 0 the top row, in index order).
@@ -1159,7 +1188,8 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     vectors["FaceUp"] = _engine_direction(obj, settings.up, target)
     flags = {"FaceSDF": face_sdf, "DrawOverHair": settings.draw_over,
              "OutlineFromVertexColor": settings.outline_attribute is not None,
-             "AlphaFromAttribute": settings.alpha_attribute is not None}
+             "AlphaFromAttribute": settings.alpha_attribute is not None,
+             "AlphaFromBaseColor": settings.alpha_from_base_color}
     result: dict[str, Any] = {"schema": CONTRACT_SCHEMA, "textures": textures, "scalars": scalars,
                               "vectors": vectors, "flags": flags}
     if record is not None and "ExpressionAtlas" in textures:
@@ -1304,12 +1334,7 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
           else np.zeros((count, 2)))
 
     base_color = settings.base_color
-    record = _json_record(obj, EXPRESSIONS_KEY)
-    base_uv = uv
-    if obj is not None and record is not None and record.get("image") == base_color:
-        offset = _cell_offsets(record)[_cell_index(obj, record)]
-        base_uv = uv / np.array([float(record["columns"]), float(record["rows"])]) + np.array(offset)
-    sampled = images.sample(base_color, base_uv) if isinstance(base_color, str) else None
+    sampled = images.sample(base_color, _base_uv(obj, base_color, uv)) if isinstance(base_color, str) else None
     base = sampled[:, :3] if sampled is not None else np.tile(
         np.array(base_color[:3] if not isinstance(base_color, str) else ToonSettings().base_color[:3]), (count, 1))
     ilm = images.sample(settings.ilm, uv)
@@ -1397,14 +1422,47 @@ def gbuffer_attributes(objects: Iterable[bpy.types.Object | str]) -> list[str]:
     return names
 
 
-def _alpha_tested(gbuffer: GBuffer, settings: Sequence[ToonSettings]) -> GBuffer:
+def _base_uv(obj: bpy.types.Object | None, base_color: object, uv: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """Where ``base_color`` is sampled at ``uv``: within the cell shown, when it is the object's
+    expression atlas (``texture_swap``); ``uv`` itself otherwise."""
+    record = _json_record(obj, EXPRESSIONS_KEY)
+    if obj is not None and record is not None and record.get("image") == base_color:
+        offset = _cell_offsets(record)[_cell_index(obj, record)]
+        return uv / np.array([float(record["columns"]), float(record["rows"])]) + np.array(offset)
+    return uv
+
+
+def _object_alpha(buffer: GBuffer, index: int, own: ToonSettings, images: _Images) -> npt.NDArray[np.float64] | None:
+    """Object ``index``'s alpha at each pixel (H, W; NaN off it): its ``alpha_attribute``'s, times
+    its base colour image's with ``alpha_from_base_color``; None with neither."""
+    alpha: npt.NDArray[np.float64] | None = None
+    if own.alpha_attribute is not None:
+        values = buffer.attribute(index, own.alpha_attribute)
+        if values is not None and values.ndim == 2:
+            alpha = values
+    if own.alpha_from_base_color and isinstance(own.base_color, str):
+        tables, mask = buffer.meshes[index], buffer.mask(index)
+        uv_name = own.uv_map if own.uv_map in tables.uv_maps else tables.active_uv
+        if uv_name is not None and mask.any():
+            uv = buffer.corner_values(index, tables.uv_maps[uv_name])[mask]
+            sampled = images.sample(own.base_color, _base_uv(_object_named(tables.name), own.base_color, uv))
+            if sampled is not None:
+                base = np.full(mask.shape, np.nan)
+                base[mask] = sampled[:, 3]
+                alpha = base if alpha is None else alpha * base
+    return alpha
+
+
+def _alpha_tested(gbuffer: GBuffer, settings: Sequence[ToonSettings], images: _Images) -> GBuffer:
     """
-    ``gbuffer`` with each pixel an ``alpha_attribute`` under 0.5 cuts showing what is behind it,
-    as an alpha test does: there the view is drawn again without the object that cut (its own
-    surfaces behind are not seen), and what shows is tested again, until a pixel shows a surface
-    that is not cut or nothing (each view without a set of objects drawn once).
+    ``gbuffer`` with each pixel an alpha under 0.5 cuts (an ``alpha_attribute``'s, the base colour
+    image's with ``alpha_from_base_color``) showing what is behind it, as an alpha test does:
+    there the view is drawn again without the object that cut (its own surfaces behind are not
+    seen), and what shows is tested again, until a pixel shows a surface that is not cut or
+    nothing (each view without a set of objects drawn once).
     """
-    alphas = {index: own.alpha_attribute for index, own in enumerate(settings) if own.alpha_attribute is not None}
+    alphas = {index: own for index, own in enumerate(settings)
+              if own.alpha_attribute is not None or own.alpha_from_base_color}
     if not alphas:
         return gbuffer
     shown = gbuffer
@@ -1414,9 +1472,9 @@ def _alpha_tested(gbuffer: GBuffer, settings: Sequence[ToonSettings]) -> GBuffer
     views: dict[int, GBuffer] = {}
     for _ in range(len(alphas)):  # each pass leaves out one more object at a pixel
         dropped = np.full(gbuffer.tri.shape, -1, dtype=np.int64)
-        for index, name in alphas.items():
-            alpha = shown.attribute(index, name)
-            if alpha is None or alpha.ndim != 2:
+        for index, own in alphas.items():
+            alpha = _object_alpha(shown, index, own, images)
+            if alpha is None:
                 continue
             with np.errstate(invalid="ignore"):
                 dropped[shown.mask(index) & (alpha < 0.5)] = index
@@ -1514,7 +1572,7 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: b
     normals = np.zeros((height, width, 3))
     images = _Images()
     settings = [_settings_for(tables.name) for tables in gbuffer.meshes]
-    gbuffer = _alpha_tested(gbuffer, settings)
+    gbuffer = _alpha_tested(gbuffer, settings, images)
     for index, own in enumerate(settings):
         mask = gbuffer.mask(index)
         if mask.any():

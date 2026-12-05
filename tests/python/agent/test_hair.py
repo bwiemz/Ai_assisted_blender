@@ -809,6 +809,35 @@ class HairShadingTest(unittest.TestCase):
         self.assertFalse(agent.toon.contract(wall)["flags"]["AlphaFromAttribute"])
         self.assertEqual(agent.toon.contract(wall)["scalars"]["AlphaUV"], -1.0)
 
+    def test_base_colour_alpha_cuts(self) -> None:
+        """Lace or a cut-out card: where the base colour image's alpha is under 0.5 the surface is
+        cut, in the toon view and in EEVEE's material and the outline's, and the contract tells the
+        engine to (Phase B review Id: toon.setup made lace an opaque strip)."""
+        card, wall = card_and_wall()
+        pixels = np.zeros((8, 8, 4))
+        pixels[..., 2] = 0.8
+        pixels[4:, :, 3] = 1.0  # rows bottom first: the top half is kept, the bottom half cut
+        cutout = float_image("Cutout", pixels)
+        _ = agent.toon.setup(wall, base_color=(0.8, 0.05, 0.05, 1.0), outline_width=0.0)
+        _ = agent.toon.setup(card, base_color=cutout.name, alpha_from_base_color=True, outline_width=0.0)
+        px = agent.snapshot.view_pixels([card, wall], "front", "TOON", size=64, light=(0.0, -1.0, 0.3)).astype(int)
+        top, bottom = px[40, 32], px[24, 32]  # rows bottom first: the card spans rows 16 to 48
+        self.assertGreater(top[2], top[0] + 50, "the card's top half is drawn")
+        self.assertGreater(bottom[0], bottom[2] + 50, "its bottom half is cut, showing the wall")
+
+        _ = agent.toon.setup(card, base_color=cutout.name, alpha_from_base_color=True)
+        for material in (bpy.data.materials["AgentToon_Card"], bpy.data.materials["AgentOutline_Card"]):
+            tree = material.node_tree
+            assert tree is not None
+            self.assertIn("ShaderNodeBsdfTransparent", {node.bl_idname for node in tree.nodes}, material.name)
+            images = [getattr(node, "image", None) for node in tree.nodes if node.bl_idname == "ShaderNodeTexImage"]
+            self.assertIn(cutout, images, material.name)
+        flags = agent.toon.contract(card)["flags"]
+        self.assertEqual((flags["AlphaFromBaseColor"], flags["AlphaFromAttribute"]), (True, False))
+        self.assertFalse(agent.toon.contract(wall)["flags"]["AlphaFromBaseColor"])
+        with self.assertRaisesRegex(ValueError, "alpha_from_base_color"):
+            _ = agent.toon.setup(card, base_color=(0.1, 0.1, 0.1, 1.0), alpha_from_base_color=True)
+
     def test_alpha_cuts_through_several_cut_objects(self) -> None:
         # Where the front card is cut, what shows is whatever is behind it there, itself tested:
         # the card behind (green) when its alpha is 1 there, even though it is cut elsewhere; the

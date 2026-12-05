@@ -25,7 +25,7 @@ from agent import export
 SCALARS = {"ShadowSoftness", "SpecularSize", "Rim", "OutlineWidth", "RampCount", "SDFMirrorU", "FaceMaskUV",
            "HighlightUV", "AlphaUV"}
 VECTORS = {"ShadowTint", "OutlineColor", "RampTint0", "RampTint1", "RampTint2", "RampTint3", "FaceForward", "FaceUp"}
-FLAGS = {"FaceSDF", "DrawOverHair", "OutlineFromVertexColor", "AlphaFromAttribute"}
+FLAGS = {"FaceSDF", "DrawOverHair", "OutlineFromVertexColor", "AlphaFromAttribute", "AlphaFromBaseColor"}
 
 
 def saved_image(path: Path, colour: tuple[float, float, float, float], *, data: bool) -> bpy.types.Image:
@@ -97,7 +97,7 @@ class ToonExportTest(unittest.TestCase):
         self.assertEqual(set(contract["vectors"]), VECTORS)
         self.assertEqual(contract["flags"], {"FaceSDF": True, "DrawOverHair": False,
                                              "OutlineFromVertexColor": settings.outline_attribute is not None,
-                                             "AlphaFromAttribute": False})
+                                             "AlphaFromAttribute": False, "AlphaFromBaseColor": False})
         self.assertEqual((contract["scalars"]["HighlightUV"], contract["scalars"]["AlphaUV"]), (-1.0, -1.0))
         # Blender's front (-Y) is Unreal's +Y; widths are in centimetres.
         np.testing.assert_allclose(contract["vectors"]["FaceForward"], (0.0, 1.0, 0.0, 0.0), atol=1e-6)
@@ -399,6 +399,35 @@ class ToonExportTest(unittest.TestCase):
                          data["textures"]["BaseColor"])
         report = export.verify(manifest["manifest_path"])
         self.assertTrue(report["ok"], report["failed"])
+
+    def test_base_colour_alpha_in_the_export(self) -> None:
+        """Lace cut by its base colour's alpha keeps its own image, alpha and all, and its entry and
+        outline say to cut; the primary mesh, whose engine base colour is the texture set's, may not
+        (Phase B review Id)."""
+        head, maps = self.head()
+        lace = agent.garment.details.lace([(0.0, -0.1, 1.5), (0.1, -0.1, 1.5)], width=0.02, texture_size=32,
+                                          filepath=str(self.folder / "maps" / "lace.png"), name="Lace")
+        material = lace.active_material
+        assert material is not None and material.node_tree is not None
+        image = next(n.image for n in material.node_tree.nodes if isinstance(n, bpy.types.ShaderNodeTexImage))
+        assert image is not None
+        _ = agent.toon.setup(lace, base_color=image.name, alpha_from_base_color=True)
+        out = self.folder / "lace"
+        manifest = export.export_asset([head, lace], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                       toon=True, lods=False)
+        data = json.loads((out / "Head.toon.json").read_text())
+        entry = data["materials"]["AgentToon_Lace"]
+        self.assertTrue(entry["flags"]["AlphaFromBaseColor"])
+        self.assertFalse(data["flags"]["AlphaFromBaseColor"])
+        own = entry["textures"]["BaseColor"]
+        self.assertNotEqual(own["file"], data["textures"]["BaseColor"]["file"])
+        self.assertEqual((out / own["file"]).read_bytes(), (self.folder / "maps" / "lace.png").read_bytes())
+        self.assertIn("AlphaFromBaseColor", (out / "import_Head.py").read_text())
+        self.assertTrue(export.verify(manifest["manifest_path"])["ok"])
+
+        with self.assertRaisesRegex(ValueError, "alpha_from_base_color"):
+            _ = export.export_asset([lace], target="UE5", out_dir=str(self.folder / "alone"), name="Lace",
+                                    textures=maps, toon=True, lods=False)
 
     def test_each_toon_mesh_keeps_its_own_settings(self) -> None:
         # A character of several toon meshes: each mesh's materials get its own settings and images

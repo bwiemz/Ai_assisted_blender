@@ -728,8 +728,8 @@ def _alpha_channel(meshes: Sequence[bpy.types.Object], settings: Mapping[bpy.typ
 
 def _toon_check(meshes: Sequence[bpy.types.Object], textures: object, target: str) -> tuple[_Toon, dict[str, str]]:
     """
-    Check a toon export before anything is made: every mesh set up, the images the contract
-    needs on disk (its ILM image too: the engine gets that file, as ``agent.toon`` shades with it,
+    Check a toon export before anything is made: every mesh set up, none cut by the base colour's
+    alpha that shades with the texture set's base colour, the images the contract needs on disk (its ILM image too: the engine gets that file, as ``agent.toon`` shades with it,
     so baked ILM channels may not be given as well), the alpha attributes there, and the face
     mask, the alpha and the highlight maps within M_AgentToon's UV channels. Returns the plan,
     and the baked maps with ``face_sdf`` taken from the SDF image's file when not given.
@@ -750,6 +750,11 @@ def _toon_check(meshes: Sequence[bpy.types.Object], textures: object, target: st
         settings[mesh] = found
         _toon_uv_check(mesh, found)
     primary = next((m for m in meshes if settings[m].sdf is not None and settings[m].face_group is not None), meshes[0])
+    for mesh in meshes:
+        if settings[mesh].alpha_from_base_color and not _own_base_colour(settings, mesh, primary):
+            raise ValueError(f"toon=True: {mesh.name!r} cuts by its base colour's alpha (alpha_from_base_color), but "
+                             f"its engine base colour is the texture set's (the primary mesh {primary.name!r}'s): "
+                             "export it beside a mesh of its own image, or cut it by an alpha_attribute")
     contract = cast(dict[str, Any], toon.contract(primary, target=target))
     for key, entry in cast(dict[str, dict[str, Any]], contract["textures"]).items():
         if key == "BaseColor" or (key == "SDF" and "face_sdf" in maps):

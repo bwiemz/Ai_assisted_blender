@@ -502,7 +502,7 @@ def run(rec: Recorder, assets: Path, out: Path, only: set[str]) -> dict[str, Any
             studs = details.buttons(torso, line[1:], radius=0.006, mode="SEPARATE", name="LyraButtons")
             studs.parent = None
             parts = [belt, skirt, ruffle, trim, bow, studs]
-            state["outfit"] = parts
+            state["outfit"], state["lace"] = parts, trim
             entry.update(waist_girth_m=round(waist, 3), hip_girth_m=round(hip, 3), front_points=len(line),
                          parts={o.name: _health(o) for o in parts},
                          orphans=sum(1 for m in bpy.data.meshes if m.users == 0))
@@ -523,6 +523,13 @@ def run(rec: Recorder, assets: Path, out: Path, only: set[str]) -> dict[str, Any
                     settings = {"base_color": (0.96, 0.84, 0.78, 1.0)}
                     if "hair_shadow" in state:
                         settings["hair_shadow"] = state["hair_shadow"]
+                elif obj is state.get("lace"):
+                    # Shaded by its own texture, whose alpha cuts it as its own material did.
+                    material = obj.active_material
+                    nodes = [] if material is None or material.node_tree is None else list(material.node_tree.nodes)
+                    image = next((n.image for n in nodes if isinstance(n, bpy.types.ShaderNodeTexImage)), None)
+                    if image is not None:
+                        settings = {"base_color": image.name, "alpha_from_base_color": True}
                 _ = toon.setup(obj, settings or None)
             result: dict[str, Any] = {}
             if head_parts:

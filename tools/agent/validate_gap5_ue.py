@@ -308,9 +308,9 @@ def check_import(step: Step, reports: list[dict[str, Any]], contract: Mapping[st
     """MI_<NAME> is M_AgentToon's with every contract parameter at its value, and every slot of
     the mesh holds the instance (and ``_Outline`` overlay) its material's entry in the
     contract's ``materials`` names (MI_<NAME> for a slot it does not name), each instance with
-    its entry's values and, where its alpha cuts (``AlphaFromAttribute``), blend mode Masked at
-    clip 0.5 (otherwise not Masked); every UV channel an instance reads (``_UV_SCALARS``) is on
-    the mesh and is not the one Unreal put its lightmap on."""
+    its entry's values and, where its alpha cuts (``AlphaFromAttribute``, ``AlphaFromBaseColor``),
+    blend mode Masked at clip 0.5 (otherwise not Masked); every UV channel an instance reads
+    (``_UV_SCALARS``) is on the mesh and is not the one Unreal put its lightmap on."""
     found = [r for r in reports if r.get("step") == "import"]
     if not step.need(bool(found) and "error" not in found[-1],
                      f"the import failed: {found[-1].get('error') if found else 'no report'}"):
@@ -336,7 +336,7 @@ def check_import(step: Step, reports: list[dict[str, Any]], contract: Mapping[st
         held_cut = made.get("cut")
         if not step.need(held_cut is not None, f"{name}: the import reported no blend mode"):
             continue
-        if entry["flags"].get("AlphaFromAttribute", False):
+        if entry["flags"].get("AlphaFromAttribute", False) or entry["flags"].get("AlphaFromBaseColor", False):
             clip = held_cut["clip"]
             _ = step.need(bool(held_cut["masked"]) and clip is not None and _close([clip], [0.5]),
                           f"{name} is cut by its alpha but is not Masked at clip 0.5: {held_cut}")

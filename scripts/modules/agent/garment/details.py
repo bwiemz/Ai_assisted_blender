@@ -897,7 +897,8 @@ def lace(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 0
     :return: A new mesh object in the active collection with the vertex group ``sewn`` and UVs in
         ``UVMap``: u counts pattern repeats along the path, v runs from 1 at the sewn edge to 0 at
         the free edge. Its material shows the texture (white thread, alpha where the lace is), cut
-        where the alpha is under 0.5 (EEVEE ``DITHERED``).
+        where the alpha is under 0.5 (EEVEE ``DITHERED``). To toon it and keep the cut, shade it
+        by its texture: ``toon.setup(obj, base_color=<the image's name>, alpha_from_base_color=True)``.
     :raises TypeError: If an argument has the wrong type, or ``path`` is an object that is not a
         mesh or curve.
     :raises ValueError: If ``width`` is not a finite number over 0, ``pattern`` is not in

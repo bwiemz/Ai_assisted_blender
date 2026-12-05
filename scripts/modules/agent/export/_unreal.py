@@ -271,9 +271,15 @@ def _cut_by_alpha(instance, cut):
     instance.set_editor_property("base_property_overrides", overrides)
 
 
+def _cut(contract):
+    """Whether ``contract``'s alpha cuts the surface: an attribute's or the base colour's."""
+    flags = contract["flags"]
+    return bool(flags.get("AlphaFromAttribute", False)) or bool(flags.get("AlphaFromBaseColor", False))
+
+
 def _toon_instance(name, contract, parent, by_file):
     """Material instance ``name`` of ``parent`` with every parameter of ``contract``, cut by its
-    alpha when ``AlphaFromAttribute`` is set."""
+    alpha when ``AlphaFromAttribute`` or ``AlphaFromBaseColor`` is set."""
     library = unreal.MaterialEditingLibrary
     instance = _material_instance(name, parent)
     for key, entry in contract["textures"].items():
@@ -288,20 +294,26 @@ def _toon_instance(name, contract, parent, by_file):
         library.set_material_instance_vector_parameter_value(instance, key, unreal.LinearColor(*value))
     for key, value in contract["flags"].items():
         library.set_material_instance_static_switch_parameter_value(instance, key, bool(value))
-    _cut_by_alpha(instance, bool(contract["flags"].get("AlphaFromAttribute", False)))
+    _cut_by_alpha(instance, _cut(contract))
     library.update_material_instance(instance)
     unreal.EditorAssetLibrary.save_loaded_asset(instance)
     return instance
 
 
-def _outline_instance(name, contract, parent):
+def _outline_instance(name, contract, parent, by_file):
     """Material instance ``name`` of ``parent`` with ``contract``'s outline width and colour, cut
-    where its surface is (``AlphaFromAttribute``, ``AlphaUV``)."""
+    where its surface is (``AlphaFromAttribute``, ``AlphaUV``; ``AlphaFromBaseColor`` and its
+    ``BaseColor`` texture)."""
     library = unreal.MaterialEditingLibrary
     outline = _material_instance(name, parent)
     library.set_material_instance_scalar_parameter_value(outline, "AlphaUV", float(contract["scalars"].get("AlphaUV", -1.0)))
     library.set_material_instance_static_switch_parameter_value(
         outline, "AlphaFromAttribute", bool(contract["flags"].get("AlphaFromAttribute", False)))
+    from_base = bool(contract["flags"].get("AlphaFromBaseColor", False))
+    library.set_material_instance_static_switch_parameter_value(outline, "AlphaFromBaseColor", from_base)
+    base = by_file.get(contract["textures"].get("BaseColor", {}).get("file"))
+    if from_base and base is not None:
+        library.set_material_instance_texture_parameter_value(outline, "BaseColor", base)
     library.set_material_instance_scalar_parameter_value(outline, "OutlineWidth",
                                                          float(contract["scalars"]["OutlineWidth"]))
     library.set_material_instance_vector_parameter_value(outline, "OutlineColor",
@@ -332,7 +344,8 @@ def make_toon_instances(textures, mesh, kind):
     def pair(entry):
         name = entry["instance"]
         if name not in made:
-            outline = None if outline_parent is None else _outline_instance(name + "_Outline", entry, outline_parent)
+            outline = (None if outline_parent is None
+                       else _outline_instance(name + "_Outline", entry, outline_parent, by_file))
             made[name] = (_toon_instance(name, entry, parent, by_file), outline)
         return made[name]
 

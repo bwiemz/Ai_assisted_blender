@@ -141,6 +141,21 @@ class VerdictTest(unittest.TestCase):
                 else:
                     self.assertTrue(any(p.startswith(expected) and "Masked" in p for p in step.problems), step.problems)
 
+    def test_base_colour_cut_instances_are_masked(self) -> None:
+        """An instance cut by its base colour's alpha (lace) is Masked at clip 0.5 too."""
+        lace = {**BAND_ENTRY, "flags": {**BAND_ENTRY["flags"], "AlphaFromBaseColor": True}}
+        contract = {**TWO, "materials": {"AgentToon_AnimeHead": HEAD_ENTRY, "AgentToon_Band.001": lace}}
+        for what, band_cut, expected in (("masked", {"masked": True, "clip": 0.5}, []), ("opaque", OPAQUE, None)):
+            with self.subTest(what=what):
+                step = Step("import")
+                check_import(step, import_report(GOOD_SLOTS, band_entry=lace, cuts={"MI_AgentHead_Band_001": band_cut}),
+                             contract, {"kind": "static"})
+                if expected is not None:
+                    self.assertEqual(step.problems, expected)
+                else:
+                    self.assertTrue(any(p.startswith("MI_AgentHead_Band_001") and "Masked" in p for p in step.problems),
+                                    step.problems)
+
     def test_toon_uv_channels_survive(self) -> None:
         """Every UV channel an instance reads (face mask, highlight, alpha) is on the mesh and is not
         the lightmap's: a re-import kept an older, lower lightmap channel over the face mask."""
