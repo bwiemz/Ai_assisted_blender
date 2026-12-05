@@ -1,0 +1,390 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# pyright: reportUninitializedInstanceVariable=false
+
+"""``agent.cinematic``: shots, a timeline of them, dialogue, and their export."""
+
+import ast
+import json
+import math
+import tempfile
+import unittest
+from itertools import pairwise
+from pathlib import Path
+from typing import Any, cast, override
+
+import bpy
+import numpy as np
+import opentimelineio as otio  # pyright: ignore[reportMissingImports]
+from agent import cinematic, export, eyes
+from agent.retopo import anime_head
+from agent.rig import add_arkit_shapes
+from bpy_extras.object_utils import world_to_camera_view
+from mathutils import Euler, Matrix, Vector
+from mocap_rigs import Body, build, pose_bone, ue
+
+
+def column(height: float = 1.75, name: str = "Column") -> bpy.types.Object:
+    """A box ``height`` tall standing on z = 0: its head is its top seventh."""
+    mesh = bpy.data.meshes.new(name)
+    half = 0.15
+    corners = [(x, y, z) for z in (0.0, height) for y in (-half, half) for x in (-half, half)]
+    mesh.from_pydata(corners, [], [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)])
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def share(camera: bpy.types.Object, low: Vector, high: Vector) -> float:
+    """How much of the frame's height the segment from ``low`` to ``high`` takes."""
+    scene = bpy.context.scene
+    return abs(world_to_camera_view(scene, camera, high).y - world_to_camera_view(scene, camera, low).y)
+
+
+def place(camera: bpy.types.Object, frame: int) -> Matrix:
+    bpy.context.scene.frame_set(frame)
+    return camera.matrix_world.copy()
+
+
+def forward(matrix: Matrix) -> Vector:
+    return (matrix.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+
+
+def shape_curves(head: bpy.types.Object) -> dict[str, Any]:
+    """The shape-key fcurves of the head's playing action, by shape."""
+    mesh = head.data
+    assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is not None
+    data = mesh.shape_keys.animation_data
+    assert data is not None and data.action is not None
+    found: dict[str, Any] = {}
+    for layer in data.action.layers:
+        for strip in layer.strips:
+            bag = cast(Any, strip).channelbag(data.action_slot)
+            for curve in [] if bag is None else bag.fcurves:
+                found[curve.data_path.split('"')[1]] = curve
+    return found
+
+
+class ShotTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.context.scene.render.fps = 24
+
+    def test_framing_mcu(self) -> None:
+        # A mesh: its head is the top seventh of its bounds.
+        body = column()
+        camera = cinematic.shot(body, framing="MCU")
+        self.assertEqual(camera.type, 'CAMERA')
+        self.assertEqual(camera.name, "Column_MCU")
+        got = share(camera, Vector((0.0, 0.0, 1.5)), Vector((0.0, 0.0, 1.75)))
+        self.assertAlmostEqual(got, 0.38, delta=0.04)
+        middle = world_to_camera_view(bpy.context.scene, camera, Vector((0.0, 0.0, 1.625)))
+        self.assertAlmostEqual(middle.x, 0.5, delta=1e-3)
+        self.assertAlmostEqual(middle.y, 0.5, delta=1e-3)
+        # From the front, 20 degrees to one side and 5 above: the column faces -Y.
+        away = (camera.matrix_world.translation - Vector((0.0, 0.0, 1.625))).normalized()
+        self.assertAlmostEqual(math.degrees(math.asin(away.z)), 5.0, places=3)
+        self.assertAlmostEqual(math.degrees(math.atan2(away.x, -away.y)), 20.0, places=3)
+        record = json.loads(camera["agent_shot"])
+        self.assertEqual((record["subject"], record["framing"], record["start"], record["end"]), ("Column", "MCU", 1, 48))
+        # A bone of a turned rig: the shot is from the rig's front, the bone filling the share.
+        rig = build("Rig", ue, Body())
+        rig.rotation_euler = Euler((0.0, 0.0, math.radians(90.0)))
+        rig.location = (2.0, 1.0, 0.0)
+        bpy.context.view_layer.update()
+        for framing, wanted in cinematic.FRAMINGS.items():
+            with self.subTest(framing=framing):
+                shot = cinematic.shot(rig, bone="head", framing=framing, angle=(0.0, 0.0))
+                bone = pose_bone(rig, "head")
+                head, tail = rig.matrix_world @ bone.head, rig.matrix_world @ bone.tail
+                self.assertAlmostEqual(share(shot, head, tail), wanted, delta=0.04)
+                front = rig.matrix_world.to_3x3() @ Vector((0.0, -1.0, 0.0))
+                self.assertGreater(forward(shot.matrix_world).dot(-front), 0.999)
+        # Shot again: named the Blender way.
+        self.assertEqual(cinematic.shot(body, framing="MCU").name, "Column_MCU.001")
+
+    def test_moves(self) -> None:
+        body = column()
+        centre = Vector((0.0, 0.0, 1.625))
+        kwargs: dict[str, Any] = {"framing": "MS", "start": 10, "end": 34}
+        still = cinematic.shot(body, **kwargs)
+        self.assertIsNone(still.animation_data)
+        dolly = cinematic.shot(body, move="DOLLY", **kwargs)
+        near, far = (place(dolly, f).translation - centre for f in (34, 10))
+        self.assertAlmostEqual(near.length / far.length, 0.9, places=4)
+        orbit = cinematic.shot(body, move="ORBIT", **kwargs)
+        a, b = (place(orbit, f).translation - centre for f in (10, 34))
+        self.assertAlmostEqual(math.degrees(Vector((a.x, a.y)).angle(Vector((b.x, b.y)))), 20.0, places=2)
+        crane = cinematic.shot(body, move="CRANE", **kwargs)
+        low, high = place(crane, 10), place(crane, 34)
+        self.assertAlmostEqual(high.translation.z - low.translation.z, 0.5, places=4)
+        self.assertGreater(forward(high).dot((centre - high.translation).normalized()), 0.9999)
+        shaken = cinematic.shot(body, move="HANDHELD", seed=3, **kwargs)
+        again = cinematic.shot(body, move="HANDHELD", seed=3, **kwargs)
+        other = cinematic.shot(body, move="HANDHELD", seed=4, **kwargs)
+        base = still.matrix_world.copy()
+        moved: list[float] = []
+        for frame in range(10, 35):
+            got = place(shaken, frame)
+            offset = got.translation - base.translation
+            self.assertLessEqual(max(abs(v) for v in offset), 0.005 + 1e-6, f"frame {frame}")
+            turn = math.degrees(got.to_quaternion().rotation_difference(base.to_quaternion()).angle)
+            self.assertLessEqual(turn, 0.5 * math.sqrt(3.0) + 1e-4, f"frame {frame}")
+            moved.append(offset.length)
+            self.assertLess((place(again, frame).translation - got.translation).length, 1e-9)
+        self.assertGreater(max(moved), 1e-3)
+        self.assertGreater(max((place(other, f).translation - place(shaken, f).translation).length
+                               for f in range(10, 35)), 1e-4)
+
+    def test_shot_bad_input(self) -> None:
+        body = column()
+        rig = build("Rig", ue, Body())
+        objects = len(bpy.data.objects)
+        cases: list[tuple[Any, dict[str, Any], type[Exception], str]] = [
+            ("Column", {}, TypeError, "subject"),
+            (body, {"framing": "XCU"}, ValueError, "framing"),
+            (body, {"move": "SPIN"}, ValueError, "move"),
+            (body, {"angle": (20.0,)}, ValueError, "angle"),
+            (body, {"angle": ("a", 5.0)}, TypeError, "angle"),
+            (body, {"start": 10, "end": 5}, ValueError, "end"),
+            (body, {"start": 1.5}, TypeError, "start"),
+            (body, {"lens": 0.0}, ValueError, "lens"),
+            (body, {"bone": "head"}, ValueError, "bone"),
+            (rig, {"bone": "nope"}, ValueError, "bone"),
+            (body, {"name": ""}, ValueError, "name"),
+        ]
+        for subject, change, error, word in cases:
+            with self.subTest(change=change), self.assertRaisesRegex(error, word):
+                _ = cinematic.shot(subject, **change)
+            self.assertEqual(len(bpy.data.objects), objects)
+        self.assertEqual(len(bpy.data.cameras), 0)
+
+
+class SequenceTest(unittest.TestCase):
+    cameras: list[bpy.types.Object]
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.context.scene.render.fps = 24
+        body = column()
+        self.cameras = [cinematic.shot(body, framing="WS", start=1, end=24),
+                        cinematic.shot(body, framing="MCU", angle=(-30.0, 0.0), move="DOLLY", start=25, end=60),
+                        cinematic.shot(body, framing="CU", start=72, end=90)]
+
+    def test_sequence_switches(self) -> None:
+        scene = bpy.context.scene
+        made = cinematic.sequence(list(reversed(self.cameras)), name="Talk")
+        self.assertEqual((made["name"], made["fps"], made["frames"]), ("Talk", 24.0, [1, 90]))
+        self.assertEqual([(s["camera"], s["start"], s["end"]) for s in made["shots"]],
+                         [(c.name, json.loads(c["agent_shot"])["start"], json.loads(c["agent_shot"])["end"])
+                          for c in self.cameras])
+        self.assertEqual((scene.frame_start, scene.frame_end), (1, 90))
+        for camera in self.cameras:
+            record = json.loads(camera["agent_shot"])
+            for frame in (record["start"], record["end"]):
+                scene.frame_set(frame)
+                self.assertEqual(scene.camera, camera, f"frame {frame}")
+        # Overlapping shots are refused by name, the timeline as it was.
+        markers = [(m.name, m.frame) for m in scene.timeline_markers]
+        late = cinematic.shot(column(name="Other"), start=50, end=70)
+        with self.assertRaisesRegex(ValueError, f"{late.name}.*{self.cameras[1].name}|{self.cameras[1].name}.*{late.name}"):
+            _ = cinematic.sequence([*self.cameras, late])
+        with self.assertRaisesRegex(ValueError, r"shots\[0\]"):
+            _ = cinematic.sequence([column(name="Plain")])
+        with self.assertRaisesRegex(ValueError, "shots"):
+            _ = cinematic.sequence([])
+        self.assertEqual([(m.name, m.frame) for m in scene.timeline_markers], markers)
+
+    def test_otio_round_trip(self) -> None:
+        made = cinematic.sequence(self.cameras, name="Talk")
+        with tempfile.TemporaryDirectory() as folder:
+            path = cinematic.export_otio(made, str(Path(folder) / "Talk.otio"))
+            self.assertEqual(path, str(Path(folder) / "Talk.otio"))
+            timeline = cast(Any, otio).adapters.read_from_file(path)
+        self.assertEqual(timeline.name, "Talk")
+        (track,) = timeline.tracks
+        items = list(track)
+        clips = [item for item in items if isinstance(item, otio.schema.Clip)]
+        self.assertEqual([c.name for c in clips], [c.name for c in self.cameras])
+        self.assertEqual([round(c.source_range.duration.to_frames()) for c in clips], [24, 36, 19])
+        self.assertTrue(all(c.source_range.duration.rate == 24.0 for c in clips))
+        gaps = [item for item in items if isinstance(item, otio.schema.Gap)]
+        self.assertEqual([round(g.source_range.duration.to_frames()) for g in gaps], [11])  # frames 61 to 71
+        self.assertEqual(round(timeline.global_start_time.to_frames()), 1)
+        with self.assertRaisesRegex(ValueError, "filepath"):
+            _ = cinematic.export_otio(made, "/nonexistent-folder/Talk.otio")
+
+
+class DialogueTest(unittest.TestCase):
+    heads: list[bpy.types.Object]
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.context.scene.render.fps = 24
+        self.heads = []
+        for name, where, turn in (("Aki", (0.0, 0.0, 0.0), 0.0), ("Ren", (0.6, -1.0, 0.0), 180.0)):
+            head = anime_head(name=name, subdivisions=1)
+            add_arkit_shapes(head)
+            head.location = where
+            head.rotation_euler = Euler((0.0, 0.0, math.radians(turn)))
+            bpy.context.view_layer.update()
+            _ = eyes.build(head)
+            self.heads.append(head)
+
+    def test_dialogue_keys(self) -> None:
+        aki, ren = self.heads
+        words = [{"word": "well", "start": 0.0, "end": 0.3}, {"word": "maybe", "start": 0.35, "end": 0.8}]
+        lines: list[dict[str, Any]] = [
+            {"head": aki, "text": "We should go before the rain comes back", "start": 12},
+            {"head": ren, "alignment": words, "start": 120},
+            {"head": aki, "text": "Then let us run", "start": 150},
+        ]
+        made = cinematic.dialogue(lines, blink_every=3.5, seed=2)
+        fps = 24.0
+        by_head = {h["head"]: h for h in made["heads"]}
+        self.assertEqual(set(by_head), {"Aki", "Ren"})
+        self.assertEqual(by_head["Aki"]["lines"], 2)
+        # Mouth keys only where a line is spoken (eased in 0.05 s before, out a little after).
+        spans = {"Aki": [(12, by_head["Aki"]["spans"][0][1]), (150, by_head["Aki"]["spans"][1][1])],
+                 "Ren": [(120, 120 + round(0.8 * fps))]}
+        for head in self.heads:
+            curves = shape_curves(head)
+            self.assertIn("jawOpen", curves)
+            for shape, curve in curves.items():
+                if shape.startswith("eyeBlink"):
+                    continue
+                for point in curve.keyframe_points:
+                    frame, value = point.co
+                    if value == 0.0:
+                        continue
+                    self.assertTrue(any(low - 0.05 * fps - 1 <= frame <= high + 0.15 * fps + 1
+                                        for low, high in spans[head.name]),
+                                    f"{head.name} {shape} keyed {value} on {frame}")
+        # Blinks every 3.5 s, give or take a second, both eyes, all through the dialogue.
+        for head in self.heads:
+            curves = shape_curves(head)
+            peaks = [p.co[0] for p in curves["eyeBlinkLeft"].keyframe_points if p.co[1] == 1.0]
+            self.assertEqual(peaks, [p.co[0] for p in curves["eyeBlinkRight"].keyframe_points if p.co[1] == 1.0])
+            self.assertGreaterEqual(len(peaks), 2, head.name)
+            for a, b in pairwise(peaks):
+                self.assertAlmostEqual((b - a) / fps, 3.5, delta=1.0)
+        # Each looks at the other: Ren stands in front of Aki and to Aki's left, Aki to Ren's left.
+        for head in self.heads:
+            for eye in [o for o in bpy.data.objects if o.parent == head and "agent_eye" in o]:
+                bpy.context.scene.frame_set(12)
+                self.assertGreater(float(eye["look_x"]), 0.2, eye.name)
+                self.assertLessEqual(abs(float(eye["look_y"])), 1.0)
+        self.assertEqual(made, cinematic.dialogue(lines, blink_every=3.5, seed=2))
+
+    def test_dialogue_bad_input(self) -> None:
+        aki, ren = self.heads
+        plain = column()
+        cases: list[tuple[list[dict[str, Any]], type[Exception], str]] = [
+            ([{"head": aki, "start": 1}], ValueError, r"lines\[0\]"),
+            ([{"head": aki, "text": "hi", "alignment": [], "start": 1}], ValueError, r"lines\[0\]"),
+            ([{"head": "Aki", "text": "hi", "start": 1}], TypeError, r"lines\[0\]"),
+            ([{"head": aki, "text": "hi", "start": 1.5}], TypeError, r"lines\[0\]"),
+            ([{"head": aki, "text": "one two three four", "start": 1}, {"head": aki, "text": "hi", "start": 5}],
+             ValueError, r"lines\[1\]"),
+            ([{"head": plain, "text": "hi", "start": 1}], ValueError, "eyeBlink"),
+            ([{"head": ren, "text": "hi", "start": 1, "listener": 3}], TypeError, "listener"),
+        ]
+        for lines, error, word in cases:
+            with self.subTest(lines=word), self.assertRaisesRegex(error, word):
+                _ = cinematic.dialogue(lines)
+            for head in self.heads:
+                mesh = head.data
+                assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is not None
+                self.assertIsNone(mesh.shape_keys.animation_data)
+        with self.assertRaisesRegex(ValueError, "blink_every"):
+            _ = cinematic.dialogue([{"head": aki, "text": "hi", "start": 1}], blink_every=0.5)
+
+
+class ExportSequenceTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.context.scene.render.fps = 24
+
+    def test_export_sequence(self) -> None:
+        rig = build("Rig", ue, Body())
+        body = column()
+        group = body.vertex_groups.new(name="pelvis")
+        group.add(list(range(8)), 1.0, 'REPLACE')
+        modifier = body.modifiers.new("Armature", 'ARMATURE')
+        assert isinstance(modifier, bpy.types.ArmatureModifier)
+        modifier.object = rig
+        pose = pose_bone(rig, "pelvis")
+        pose.location = (0.0, 0.0, 0.0)
+        _ = pose.keyframe_insert("location", frame=1)
+        pose.location = (0.0, 0.1, 0.0)
+        _ = pose.keyframe_insert("location", frame=40)
+        assert rig.animation_data is not None and rig.animation_data.action is not None
+        rig.animation_data.action.name = "Sway"
+        cameras = [cinematic.shot(rig, bone="head", framing="MCU", start=1, end=20),
+                   cinematic.shot(rig, bone="head", framing="CU", move="ORBIT", start=21, end=40)]
+        made = cinematic.sequence(cameras, name="Intro")
+        with tempfile.TemporaryDirectory() as folder:
+            character = export.export_asset([body], target="UE5", out_dir=str(Path(folder) / "Rig"), lods=False,
+                                            animations=["Sway"])
+            written = cinematic.export_sequence(made, folder, actors={"Rig": character["manifest_path"]})
+            self.assertEqual(Path(written["path"]).name, "Intro.sequence.json")
+            data = json.loads(Path(written["path"]).read_text(encoding="utf-8"))
+            for file in written["files"]:
+                self.assertTrue((Path(folder) / file).is_file(), file)
+            self.assertEqual(len(written["files"]), 2)
+            script = Path(written["script"]).read_text(encoding="utf-8")
+        self.assertEqual((data["format"], data["version"], data["name"], data["fps"]), ("AGENT_SEQUENCE", 1, "Intro", 24.0))
+        self.assertEqual(data["rate"], [24, 1])
+        self.assertEqual(data["frames"], [1, 40])
+        self.assertEqual([s["camera"] for s in data["shots"]], [c.name for c in cameras])
+        still, orbit = data["shots"]
+        self.assertEqual(len(still["keys"]), 1)
+        self.assertEqual(len(orbit["keys"]), 20)
+        convert = export.to_engine("UE5")
+        for shot, camera in zip(data["shots"], cameras, strict=True):
+            for key in shot["keys"][:: max(1, len(shot["keys"]) - 1)]:
+                matrix = place(camera, key[0])
+                self.assertLess(np.abs(np.array(key[1:4]) - convert @ np.array(matrix.translation)).max(), 1e-3)
+                ahead = convert @ np.array(forward(matrix))
+                up = convert @ np.array(matrix.to_3x3() @ Vector((0.0, 1.0, 0.0)))
+                self.assertLess(np.abs(np.array(key[4:7]) - ahead / np.linalg.norm(ahead)).max(), 1e-5)
+                self.assertLess(np.abs(np.array(key[7:10]) - up / np.linalg.norm(up)).max(), 1e-5)
+            camera_data = camera.data
+            assert isinstance(camera_data, bpy.types.Camera)
+            self.assertAlmostEqual(shot["focal_length"], camera_data.lens)
+            self.assertAlmostEqual(shot["sensor"][0] / shot["sensor"][1], 1920 / 1080, places=5)
+        (actor,) = data["actors"]
+        self.assertEqual((actor["name"], actor["destination"], actor["mesh"]), ("Rig", "/Game/Column", "SK_Column"))
+        self.assertEqual([(a["action"], a["file"], a["start"], a["end"]) for a in actor["animations"]],
+                         [("Sway", "A_Sway", 1, 40)])
+        tree = ast.parse(script)  # Unreal's Python: compiled here, run by tools/agent/validate_gap5_ue.py
+        self.assertIsNotNone(tree)
+        for word in ("LevelSequence", "add_spawnable_from_class", "MovieSceneCameraCutTrack", "CineCameraActor",
+                     "MovieScene3DTransformTrack", "MovieSceneSkeletalAnimationTrack", "make_rot_from_xz"):
+            self.assertIn(word, script)
+
+    def test_export_bad_input(self) -> None:
+        made = cinematic.sequence([cinematic.shot(column())], name="Solo")
+        with tempfile.TemporaryDirectory() as folder:
+            cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+                ({"sequence": {**made, "shots": [{"camera": "Nope", "start": 1, "end": 2}]}}, ValueError, "Nope"),
+                ({"target": "CRYENGINE"}, ValueError, "target"),
+                ({"actors": {"Column": str(Path(folder) / "missing.json")}}, ValueError, "actors"),
+                ({"actors": {"Nobody": str(Path(folder) / "missing.json")}}, ValueError, "Nobody"),
+            ]
+            for change, error, word in cases:
+                arguments: dict[str, Any] = {"sequence": made, "out_dir": folder, **change}
+                with self.subTest(change=sorted(change)), self.assertRaisesRegex(error, word):
+                    _ = cinematic.export_sequence(**arguments)
+            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

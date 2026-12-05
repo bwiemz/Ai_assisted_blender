@@ -16,6 +16,9 @@ name empty and the notifies list is hidden), and root motion is enabled where Bl
 travel on the root. Each combo file beside it (``AGENT_COMBO``, ``agent.motion.combat.export_combo``)
 becomes a montage ``AM_<name>`` with a section per step, through the plugin's ``AgentMontageLibrary``
 (5.9's Python can make a montage but not give it sections), or the script says the plugin is needed.
+
+``sequence_script`` is the one ``agent.cinematic.export_sequence`` writes: it builds a Level Sequence
+from the sequence file beside it.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-__all__ = ("unreal_script",)
+__all__ = ("sequence_script", "unreal_script")
 
 # Unreal's Python API (5.x) as documented; the script is generated and compiled here, not run.
 _TEMPLATE = '''"""
@@ -572,3 +575,166 @@ def unreal_script(manifest: Mapping[str, Any], folder: str, toon: Mapping[str, A
     }
     # One pass, so nothing a value holds is taken for a placeholder.
     return re.sub(r"@(NAME|FOLDER|TOON|MANIFEST|EVENTS)@", lambda match: values[match.group(1)], _TEMPLATE)
+
+
+# Unreal's Python API (5.9) as read from its source; the script is generated and compiled here, run
+# by tools/agent/validate_gap5_ue.py.
+_SEQUENCE_TEMPLATE = '''"""
+Build the Level Sequence LS_@NAME@ in Unreal Editor 5 from @FILE@ beside this script: a spawnable
+CineCameraActor per shot (its focal length, filmback and keys), a camera cut per shot, and per
+character a spawnable SkeletalMeshActor, placed, playing its animations. Written by Blender's
+agent.cinematic.export_sequence. Run the characters' own import scripts first, then this one in the
+Unreal Editor (Python Editor Script Plugin enabled): py "<this file>". Run again, it lays the
+sequence out afresh.
+"""
+
+import json
+import os
+
+import unreal
+
+#: Content folder the Level Sequence goes to.
+DESTINATION = "/Game/Cinematics"
+#: The folder holding the sequence file (this script's own when run as a file).
+FOLDER = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else @FOLDER@
+SEQUENCE_FILE = @FILE_REPR@
+TRANSFORM = ("Location.X", "Location.Y", "Location.Z", "Rotation.X", "Rotation.Y", "Rotation.Z")
+
+
+def load():
+    """The sequence file (AGENT_SEQUENCE)."""
+    with open(os.path.join(FOLDER, SEQUENCE_FILE), encoding="utf-8") as file:
+        data = json.load(file)
+    if not isinstance(data, dict) or data.get("format") != "AGENT_SEQUENCE":
+        raise RuntimeError("%s is not a sequence file (AGENT_SEQUENCE)" % SEQUENCE_FILE)
+    return data
+
+
+def level_sequence(name):
+    """The Level Sequence LS_<name>: made, or emptied when it is there."""
+    asset = "LS_" + name
+    path = DESTINATION + "/" + asset
+    if unreal.EditorAssetLibrary.does_asset_exist(path):
+        sequence = unreal.load_asset(path)
+        if not isinstance(sequence, unreal.LevelSequence):
+            raise RuntimeError("%s is another kind of asset" % path)
+        for binding in sequence.get_bindings():
+            binding.remove()
+        for track in sequence.get_tracks():
+            sequence.remove_track(track)
+        return sequence
+    return unreal.AssetToolsHelpers.get_asset_tools().create_asset(asset, DESTINATION, unreal.LevelSequence,
+                                                                   unreal.LevelSequenceFactoryNew())
+
+
+def spawnable(sequence, kind, name):
+    """A binding that spawns an actor of ``kind``, named ``name``. 5.9's LevelSequenceEditorSubsystem
+    call needs the sequence open in Sequencer; the sequence's own (deprecated in 5.5) does not."""
+    binding = unreal.MovieSceneSequenceExtensions.add_spawnable_from_class(sequence, kind)
+    binding.set_display_name(name)
+    return binding
+
+
+def key_transform(binding, keys, first, last):
+    """A transform track over ``first`` to ``last``: each key ``[frame, x, y, z, forward (3), up (3)]``
+    its place and the rotation its forward (the actor's X) and up (its Z) make."""
+    track = binding.add_track(unreal.MovieScene3DTransformTrack)
+    section = track.add_section()
+    section.set_range(first, last + 1)
+    channels = {str(channel.channel_name): channel for channel in section.get_all_channels()}
+    previous = None
+    for key in keys:
+        rotation = unreal.MathLibrary.make_rot_from_xz(unreal.Vector(*key[4:7]), unreal.Vector(*key[7:10]))
+        angles = [rotation.roll, rotation.pitch, rotation.yaw]
+        if previous is not None:  # never the long way round between two frames
+            angles = [a + 360.0 * round((p - a) / 360.0) for a, p in zip(angles, previous)]
+        previous = angles
+        time = unreal.FrameNumber(int(key[0]))
+        for name, value in zip(TRANSFORM, list(key[1:4]) + angles):
+            channels[name].add_key(time, value)
+    return section
+
+
+def add_camera(sequence, shot):
+    """A shot's camera: a spawnable CineCameraActor with its lens and sensor, keyed."""
+    binding = spawnable(sequence, unreal.CineCameraActor, shot["camera"])
+    # The template is a property copy of a new actor: its camera_component is the copy's, while
+    # get_cine_camera_component() still names the original's, discarded (None here).
+    camera = binding.get_object_template().get_editor_property("camera_component")
+    filmback = camera.get_editor_property("filmback")
+    filmback.set_editor_property("sensor_width", shot["sensor"][0])
+    filmback.set_editor_property("sensor_height", shot["sensor"][1])
+    camera.set_editor_property("filmback", filmback)
+    camera.set_editor_property("current_focal_length", shot["focal_length"])
+    key_transform(binding, shot["keys"], shot["start"], shot["end"])
+    return binding
+
+
+def find_asset(folder, stem, kind):
+    """The asset of ``kind`` in ``folder`` named after a file's stem (Unreal may add the take's name)."""
+    for path in unreal.EditorAssetLibrary.list_assets(folder, recursive=False):
+        path = path.split(".")[0]
+        leaf = path.rsplit("/", 1)[-1]
+        if leaf == stem or leaf.startswith(stem + "_"):
+            asset = unreal.load_asset(path)
+            if isinstance(asset, kind):
+                return asset
+    return None
+
+
+def add_actor(sequence, actor, first, last):
+    """A character: a spawnable SkeletalMeshActor with its mesh, placed, and a skeletal animation
+    section per animation over its own frames; None (and a warning) when its mesh is not imported."""
+    mesh = find_asset(actor["destination"], actor["mesh"], unreal.SkeletalMesh)
+    if mesh is None:
+        unreal.log_warning("%s: no skeletal mesh %s in %s: run its character's import script first"
+                           % (actor["name"], actor["mesh"], actor["destination"]))
+        return None
+    binding = spawnable(sequence, unreal.SkeletalMeshActor, actor["name"])
+    component = binding.get_object_template().get_editor_property("skeletal_mesh_component")
+    component.set_editor_property("skeletal_mesh_asset", mesh)
+    key_transform(binding, [[first] + actor["location"] + actor["forward"] + actor["up"]], first, last)
+    track = binding.add_track(unreal.MovieSceneSkeletalAnimationTrack)
+    for animation in actor["animations"]:
+        clip = find_asset(actor["destination"] + "/Animations", animation["file"], unreal.AnimSequence)
+        if clip is None:
+            unreal.log_warning("%s: no animation %s in %s/Animations: run its character's import script first"
+                               % (actor["name"], animation["file"], actor["destination"]))
+            continue
+        section = track.add_section()
+        section.set_range(animation["start"], animation["end"] + 1)
+        params = section.get_editor_property("params")
+        params.set_editor_property("animation", clip)
+        section.set_editor_property("params", params)
+    return binding
+
+
+def main():
+    data = load()
+    sequence = level_sequence(data["name"])
+    sequence.set_display_rate(unreal.FrameRate(*data["rate"]))
+    first, last = data["frames"]
+    sequence.set_playback_start(first)
+    sequence.set_playback_end(last + 1)
+    cuts = sequence.add_track(unreal.MovieSceneCameraCutTrack)
+    for shot in data["shots"]:
+        binding = add_camera(sequence, shot)
+        cut = cuts.add_section()
+        cut.set_range(shot["start"], shot["end"] + 1)
+        cut.set_camera_binding_id(sequence.get_binding_id(binding))
+    actors = [actor for actor in data["actors"] if add_actor(sequence, actor, first, last) is not None]
+    unreal.EditorAssetLibrary.save_loaded_asset(sequence)
+    unreal.log("%s: Level Sequence %s/LS_%s, %d shots and %d actors" % (data["name"], DESTINATION, data["name"],
+                                                                       len(data["shots"]), len(actors)))
+
+
+main()
+'''
+
+
+def sequence_script(name: str, file: str, folder: str) -> str:
+    """The Unreal script building the Level Sequence ``LS_<name>`` from the sequence file ``file``
+    (``agent.cinematic.export_sequence``'s, in ``folder``), as text."""
+    values = {"NAME": name, "FOLDER": repr(folder), "FILE": file, "FILE_REPR": repr(file)}
+    # One pass, so nothing a value holds is taken for a placeholder.
+    return re.sub(r"@(NAME|FOLDER|FILE_REPR|FILE)@", lambda match: values[match.group(1)], _SEQUENCE_TEMPLATE)

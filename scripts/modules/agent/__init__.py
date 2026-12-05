@@ -168,6 +168,7 @@ SUBMODULES: tuple[str, ...] = (
     "city",
     "dressing",
     "decals",
+    "cinematic",
 )
 
 

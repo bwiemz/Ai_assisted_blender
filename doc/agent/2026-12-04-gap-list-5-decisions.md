@@ -88,6 +88,49 @@ metadata), and `get_editor_property`/`set_editor_property` reach `Edit` ones; it
 - **The C++ solver matches Blender's** to 0.00001 cm after 120 steps, without and with a collider
   (`BlenderAgent.Springs.Settle`, `.Collide`).
 
+### Task 111: montages and their sections
+
+Read from the 5.9 source.
+
+- **Python can make a montage but not lay it out.** `AnimMontageFactory` makes one from a sequence, and
+  `AnimMontage.get_num_sections`, `get_section_name` and `get_play_length` read it. But `UAnimMontage::CompositeSections`
+  is `UPROPERTY()` with no Blueprint flag, `SlotAnimTracks` is `BlueprintReadOnly`, and no `UFUNCTION` adds, times or
+  links a section, so Python cannot give a montage a section per move. Section times and links cannot be read back
+  from Python either.
+- **What the import script does:** `AgentMontageLibrary.SetSections`, a `UFUNCTION` in the BlenderAgentRuntime
+  plugin's editor module, lays the montage out: a slot segment and a section per move, each section leading on to
+  none. The plugin's automation test `BlenderAgent.Montage.Sections` checks the times and links. Without the plugin
+  the script makes no montage and says the plugin is needed, as it does for springs.
+- **Checked in 5.9:** `AM_Fighter` has sections `Slash_H` and `Slash_V`, segments at 0 and 0.8667 s, and is as long as
+  both slashes.
+
+### Task 112: Level Sequences
+
+Read from the 5.9 source, then checked by `validate_gap5_ue.py --only cinematic`.
+
+- **Headless means the sequence's own calls.** `LevelSequenceEditorSubsystem.add_spawnable_from_class` and
+  `create_camera` work on the sequence open in Sequencer, and a headless editor has none.
+  `MovieSceneSequenceExtensions.add_spawnable_from_class` (deprecated in 5.5) calls the sequence's `CreateSpawnable`
+  directly, which makes a spawnable actor binding and its spawn track; the script uses it.
+- **A spawnable's template is a property copy.** 5.9 makes the template of a spawnable actor binding by creating an
+  actor of the class and copying its properties into a second one (`MakeSpawnableTemplateFromInstance`). Pointers
+  that are not properties are left naming the first actor's components: `CineCameraActor.get_cine_camera_component()`
+  returns None on the template. The script reads the camera through the `camera_component` property.
+- **Plugins.** The scripting calls live in the SequencerScripting plugin, which LevelSequenceEditor (enabled by
+  default) depends on. A stock project needs nothing more.
+- **What the script keys.** Cameras and characters are keyed from the sequence file, not imported from the camera
+  FBX (`SequencerTools.import_level_sequence_fbx` would apply its own axis conversion; every number in the file has
+  gone through `export.to_engine`). Transform channels are named `Location.X/Y/Z`, `Rotation.X` (roll), `.Y` (pitch)
+  and `.Z` (yaw). `add_key(FrameNumber, value)` keys at display-rate frames, and the rotation is
+  `MathLibrary.make_rot_from_xz(forward, up)`, unwrapped from key to key. A camera cut shows its camera through
+  `MovieSceneCameraCutSection.set_camera_binding_id(sequence.get_binding_id(binding))`. A character's clip is
+  `MovieSceneSkeletalAnimationSection.params.animation`.
+- **Checked in 5.9** (`--only cinematic`): `LS_Walkby` at 30 fps, playback 1 to 50, three CineCameraActors at their
+  focal lengths and filmback, keyed at the file's frames to 0.001 cm and 0.0001 in forward and up; the walker a
+  SkeletalMeshActor of `SK_Walker`, placed and turned as in Blender, playing `A_Walk` over frames 1 to 49; a camera
+  cut per shot; a second run left three cameras and one actor. The check takes 8 s in the editor, and the engine
+  folder is not written.
+
 ## Rulings
 
 The ledger (`.superpowers/sdd/2026-12-04-gap-list-5-plan/progress.md`) holds the rulings as they are made; they are

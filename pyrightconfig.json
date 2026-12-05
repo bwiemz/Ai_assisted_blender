@@ -9,7 +9,7 @@
 //   their upstream code as is and are not checked here; tools/agent/mcp_server/pyrightconfig.json
 //   checks BlenderAgent's own server files against the server's venv.
 // - Scripts that run inside Unreal Editor (build_toon_master.py, check_toon_import.py,
-//   check_combat_import.py in tools/agent/unreal) import its `unreal` module, which has no stubs here: they are not checked.
+//   check_combat_import.py, check_sequence_import.py in tools/agent/unreal) import its `unreal` module, which has no stubs here: they are not checked.
 {
   "include": [
     "scripts/modules/agent",
@@ -24,7 +24,8 @@
     "tools/agent/test_validate_gap4_mcp.py",
     "tools/agent/unreal/build_toon_master.py",
     "tools/agent/unreal/check_toon_import.py",
-    "tools/agent/unreal/check_combat_import.py"
+    "tools/agent/unreal/check_combat_import.py",
+    "tools/agent/unreal/check_sequence_import.py"
   ],
   "extraPaths": ["tools/agent/typing", "scripts/addons_core", "tests/python/agent", "tools/agent/unreal"],
   "stubPath": "tools/agent/stubs",

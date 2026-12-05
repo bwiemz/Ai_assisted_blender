@@ -7,7 +7,7 @@ The fifth gap list's checks in Unreal Engine 5.9, headless, through ``tools/agen
 Run with any Python 3.11+ that has numpy, alone (no Blender test suite, validation or
 other Unreal at the same time: Unreal takes 10-20 GB)::
 
-    python3 tools/agent/validate_gap5_ue.py [--only toon|springs|combat] [--out DIR] [--project DIR] [--no-render]
+    python3 tools/agent/validate_gap5_ue.py [--only toon|springs|combat|cinematic] [--out DIR] [--project DIR] [--no-render]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -64,6 +64,20 @@ engine never starts one itself, so as not to replace the machine's shared one).
    ``EVENT_TOLERANCE`` seconds); root motion is on for the walk alone; and ``AM_Fighter`` has a
    section per slash, in order, each segment its slash's sequence, starting where the one before
    ends, the montage as long as both.
+
+``cinematic`` (Task 112):
+
+1. ``export``: the installed build makes a humanoid with a skinned box walking (``Walk``), exports it
+   for UE5 at the origin, places it (moved and turned), and films it in three shots (``MCU`` still,
+   ``CU`` orbiting and ``WS`` handheld) laid out as the sequence ``Walkby``, exported for UE5 with
+   the rig as its actor; ``verify`` must pass for the character.
+2. ``import``: ``check_sequence_import.py`` runs the character's script, then the sequence's twice
+   (no plugin needed): ``LS_Walkby`` has the sequence file's display rate and playback range, a
+   binding per shot (a CineCameraActor of its focal length and filmback, with a transform key per
+   file key, at its frame, its place within ``PLACE_TOLERANCE`` cm and the forward and up its
+   rotation makes within ``AXIS_TOLERANCE``) and one for the actor (a SkeletalMeshActor of the
+   character's mesh, placed and turned as in Blender, playing ``Walk`` over its frames), and a
+   camera cut per shot over its frames showing its camera; the second run left no more bindings.
 
 Results go to ``<out>/results_ue.json`` (default out: ``~/BlenderAgent/bench-out/gap5_ue``).
 Exit code 0 when every step passed.
@@ -741,7 +755,173 @@ def combat(out: Path, project: Path, render: bool) -> list[Step]:
     return steps
 
 
-CHECKS: dict[str, Callable[[Path, Path, bool], list[Step]]] = {"toon": toon, "springs": springs, "combat": combat}
+#: Blender side of the ``cinematic`` export (run with ``--python``; its folder is the argument after --).
+_CINEMATIC_EXPORT = '''
+import sys
+sys.path[:0] = [@MODULES@, @TESTS@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+import json
+from pathlib import Path
+import bmesh
+import bpy
+from agent import cinematic, export
+from mocap_rigs import Body, build, key_walk, ue
+
+out = Path(sys.argv[sys.argv.index("--") + 1])
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.context.scene.render.fps = 30
+body = Body(root=True)
+rig = build("Rig", ue, body)
+mesh = bpy.data.meshes.new("Walker")
+bm = bmesh.new()
+bm.loops.layers.uv.new("UVMap")
+bmesh.ops.create_cube(bm, size=0.3, calc_uvs=True)
+bmesh.ops.translate(bm, verts=list(bm.verts), vec=(0.0, 0.0, 1.0))
+bm.to_mesh(mesh)
+bm.free()
+box = bpy.data.objects.new("Walker", mesh)
+bpy.context.scene.collection.objects.link(box)
+box.vertex_groups.new(name="pelvis").add(list(range(len(mesh.vertices))), 1.0, 'REPLACE')
+box.modifiers.new("Armature", 'ARMATURE').object = rig
+key_walk(rig, body)
+rig.animation_data.action.name = "Walk"
+manifest = export.export_asset([box], target="UE5", out_dir=str(out / "Walker"), lods=False, animations=["Walk"])
+check = export.verify(manifest["manifest_path"])
+rig.location = (1.5, -2.0, 0.0)  # placed and turned in the scene, not in its asset
+rig.rotation_euler.z = 0.6
+cameras = [cinematic.shot(rig, bone="head", framing="MCU", start=1, end=20),
+           cinematic.shot(rig, bone="head", framing="CU", move="ORBIT", start=21, end=40),
+           cinematic.shot(rig, bone="head", framing="WS", move="HANDHELD", start=41, end=49, seed=3)]
+made = cinematic.sequence(cameras, name="Walkby")
+written = cinematic.export_sequence(made, out, actors={"Rig": manifest["manifest_path"]})
+folder = Path(manifest["manifest_path"]).parent
+print("AGENT_EXPORT " + json.dumps({"manifest": manifest["manifest_path"], "character": str(folder / manifest["script"]),
+                                    "sequence": written["path"], "script": written["script"],
+                                    "verify_ok": check["ok"], "verify_failed": check["failed"]}))
+'''
+#: Centimetres a key's place in Unreal may be from the sequence file's.
+PLACE_TOLERANCE = 1e-3
+#: How far the forward and up a key's rotation makes may be from the file's (unit vectors).
+AXIS_TOLERANCE = 1e-4
+
+
+def export_cinematic(out: Path, step: Step) -> dict[str, Any] | None:
+    """The Blender export (``cinematic`` step 1): what it printed, or None when it failed."""
+    script = out / "export_cinematic.py"
+    _ = script.write_text(_CINEMATIC_EXPORT.replace("@MODULES@", repr(str(MODULES)))
+                          .replace("@TESTS@", repr(str(ROOT / "tests" / "python" / "agent"))), encoding="utf-8")
+    line = [str(BLENDER), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script),
+            "--", str(out)]
+    done = subprocess.run(line, capture_output=True, text=True, timeout=900, check=False)
+    log = out / "export_cinematic.log"
+    _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+    printed = [json.loads(text[len("AGENT_EXPORT "):]) for text in done.stdout.splitlines()
+               if text.startswith("AGENT_EXPORT ")]
+    if not step.need(done.returncode == 0 and len(printed) == 1, f"the Blender export failed (see {log})"):
+        return None
+    found = cast(dict[str, Any], printed[0])
+    _ = step.need(bool(found["verify_ok"]), f"verify failed: {found['verify_failed']}")
+    step.found.update(found)
+    return found
+
+
+def _keys_match(got: Sequence[Sequence[Any]], expected: Sequence[Sequence[float]]) -> bool:
+    """Transform keys read back (frame, place, forward, up) against the sequence file's."""
+    if len(got) != len(expected) or any(len(k) != 10 for k in got):
+        return False
+    read = np.array(got, dtype=float)
+    want = np.array(expected, dtype=float)
+    return bool(np.array_equal(read[:, 0], want[:, 0])
+                and np.abs(read[:, 1:4] - want[:, 1:4]).max() <= PLACE_TOLERANCE
+                and np.abs(read[:, 4:] - want[:, 4:]).max() <= AXIS_TOLERANCE)
+
+
+def check_sequence(step: Step, reports: list[dict[str, Any]], data: Mapping[str, Any]) -> None:
+    """``cinematic`` step 2: the Level Sequence against the sequence file."""
+    by_step = {str(r.get("step")): r for r in reports}
+    if not step.need("character" in by_step and "sequence" in by_step, f"the check reported {sorted(by_step)}"):
+        return
+    found = by_step["sequence"]
+    step.found["sequence"] = found
+    if not step.need(bool(found.get("found")), f"no Level Sequence {found.get('path')}"):
+        return
+    first, last = cast(list[int], data["frames"])
+    _ = step.need(found["rate"] == data["rate"], f"display rate {found['rate']}, not {data['rate']}")
+    _ = step.need(found["playback"] == [first, last + 1], f"playback {found['playback']}, not {[first, last + 1]}")
+    shots = cast(list[dict[str, Any]], data["shots"])
+    actors = cast(list[dict[str, Any]], data["actors"])
+    bindings = cast(list[dict[str, Any]], found["bindings"])
+    names = [str(b["name"]) for b in bindings]
+    expected = [str(s["camera"]) for s in shots] + [str(a["name"]) for a in actors]
+    if not step.need(sorted(names) == sorted(expected), f"bindings {names}, not {expected} (after a second run)"):
+        return
+    by_name = {str(b["name"]): b for b in bindings}
+    for shot in shots:
+        binding = by_name[str(shot["camera"])]
+        where = f"camera {shot['camera']}"
+        _ = step.need(binding["class"] == "CineCameraActor", f"{where} is a {binding['class']}")
+        _ = step.need(abs(float(binding.get("focal_length", -1.0)) - float(shot["focal_length"])) <= TOLERANCE,
+                      f"{where}'s focal length {binding.get('focal_length')}, not {shot['focal_length']}")
+        _ = step.need(np.allclose(binding.get("sensor", [0.0, 0.0]), shot["sensor"], atol=TOLERANCE),
+                      f"{where}'s filmback {binding.get('sensor')}, not {shot['sensor']}")
+        transforms = cast(list[dict[str, Any]], binding["transforms"])
+        if not step.need(len(transforms) == 1, f"{where} has {len(transforms)} transform sections"):
+            continue
+        (transform,) = transforms
+        _ = step.need((transform["start"], transform["end"]) == (shot["start"], shot["end"] + 1),
+                      f"{where}'s transform over {transform['start']}-{transform['end']}")
+        _ = step.need(_keys_match(transform["keys"], shot["keys"]),
+                      f"{where}'s keys {transform['keys'][:2]}... are not the file's {shot['keys'][:2]}...")
+    for actor in actors:
+        binding = by_name[str(actor["name"])]
+        where = f"actor {actor['name']}"
+        _ = step.need(binding["class"] == "SkeletalMeshActor", f"{where} is a {binding['class']}")
+        mesh = str(binding.get("mesh"))
+        _ = step.need(mesh.rsplit("/", 1)[0] == actor["destination"] and mesh.rsplit("/", 1)[-1].startswith(actor["mesh"]),
+                      f"{where}'s mesh {mesh}, not {actor['destination']}/{actor['mesh']}")
+        transforms = cast(list[dict[str, Any]], binding["transforms"])
+        place = [[first, *actor["location"], *actor["forward"], *actor["up"]]]
+        _ = step.need(len(transforms) == 1 and _keys_match(transforms[0]["keys"], place),
+                      f"{where} is placed {[t['keys'] for t in transforms]}, not {place}")
+        got = [(str(a["animation"]).rsplit("/", 1)[-1], a["start"], a["end"]) for a in binding["animations"]]
+        want = [(str(a["file"]), a["start"], a["end"] + 1) for a in actor["animations"]]
+        _ = step.need(len(got) == len(want) and all(g[0].startswith(w[0]) and g[1:] == w[1:]
+                                                    for g, w in zip(got, want, strict=True)),
+                      f"{where} plays {got}, not {want}")
+    cuts = [(c["start"], c["end"], c["camera"]) for c in found["cuts"]]
+    want_cuts = [(s["start"], s["end"] + 1, s["camera"]) for s in shots]
+    _ = step.need(cuts == want_cuts, f"camera cuts {cuts}, not {want_cuts}")
+
+
+def cinematic(out: Path, project: Path, render: bool) -> list[Step]:
+    """Export the walking character and its sequence; import both in Unreal and read it back."""
+    del render  # The check reads the sequence; it renders nothing.
+    folder = out / "cinematic"
+    folder.mkdir(parents=True, exist_ok=True)
+    step = Step("export")
+    exported = export_cinematic(folder, step)
+    step.end()
+    if exported is None:
+        return [step]
+    steps = [step]
+    step = Step("import")
+    steps.append(step)
+    project_file = ue.make_project(project)
+    run = ue.run_script(project_file, TOOLS / "unreal" / "check_sequence_import.py",
+                        args={"character": str(exported["character"]), "sequence": str(exported["script"])})
+    step.found.update({"log": str(run.log), "returncode": run.returncode, "ue_seconds": round(run.seconds, 1)})
+    _ = step.need(run.returncode == 0, f"Unreal exited with {run.returncode} (log {run.log})")
+    note_errors(step, run.errors, run.log)
+    reports = cast(list[dict[str, Any]], ue.results(run.log.read_text(encoding="utf-8", errors="replace").splitlines()))
+    data = cast(dict[str, Any], json.loads(Path(exported["sequence"]).read_text(encoding="utf-8")))
+    check_sequence(step, reports, data)
+    step.end()
+    return steps
+
+
+CHECKS: dict[str, Callable[[Path, Path, bool], list[Step]]] = {"toon": toon, "springs": springs, "combat": combat,
+                                                               "cinematic": cinematic}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
