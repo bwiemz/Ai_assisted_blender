@@ -54,9 +54,11 @@ _PTY = re.compile(r"\b(unbuffer|socat|forkpty|openpty)\b|\bpty\.\w+"
                   r"|(^|[\s;&|(])script\b[^\n;&|]*\s(-[A-Za-z]*c|--c[a-z]*\b)")
 _LEDGER_IMPORT = re.compile(r"\b(import|from)\s+ledger\b|\b(import_module|__import__)\s*\(\s*['\"]ledger\b")
 # The Tripo CLI's paid subcommands, after any options, as a shell word or a list item: neither
-# word inside a longer word. Matched case-folded, on the text as it is and with the quotes,
-# backslashes and backticks the shell would remove taken out (a quote may be the only boundary).
-_TRIPO_CLI = re.compile(r"(?<![\w-])tripo(-cli)?\b[^\n;&|]*?(?<![\w-])"
+# word inside a longer word (``tripo`` may follow an option letter: ``env -Stripo``), the
+# subcommand not an option's (``--model``). Matched case-folded with line continuations joined, on
+# the text as it is and with the quotes, backslashes and backticks the shell would remove taken out
+# (a quote may be the only boundary).
+_TRIPO_CLI = re.compile(r"(?:(?<!\w)|(?<!\S)-[a-z]+?)tripo(-cli)?\b[^\n;&|]*?(?<![\w-])"
                         r"(make|ai|redo|generate|model|anim|mesh|batch|files|topup)\b")
 _QUOTING = re.compile(r"[\\'\"`]")
 # Matched case-folded: host names and the settings key are case-insensitive to their readers.
@@ -95,7 +97,7 @@ def _strings(value: object) -> list[str]:
 
 
 def _risky(text: str) -> bool:
-    folded = text.casefold()
+    folded = text.casefold().replace("\\\n", " ")
     return (any(pattern.search(text) for pattern in (_COMMAND, _PTY, _LEDGER_IMPORT))
             or any(_TRIPO_CLI.search(each) is not None for each in (folded, _QUOTING.sub("", folded)))
             or any(marker in folded for marker in _TEXT_MARKERS))
