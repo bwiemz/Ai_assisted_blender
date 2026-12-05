@@ -7,10 +7,13 @@
 """Facades: ``agent.building``'s split grammar, its styles and the facade meshes built from them."""
 
 import hashlib
+import importlib
 import json
 import math
+import time
 import unittest
 from typing import Any, override
+from unittest import mock
 
 import bpy
 import numpy as np
@@ -321,6 +324,19 @@ class MassTest(unittest.TestCase):
             building.mass(L_SHAPE, floors=2, roof="HIP")
         with self.assertRaisesRegex(ValueError, "footprint"):
             building.mass([(0.0, 0.0), (4.0, 4.0), (4.0, 0.0), (0.0, 4.0)], floors=1)  # crosses itself
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials),
+                          len(bpy.data.collections)), counts)
+
+    def test_mass_wall_limit(self) -> None:
+        counts = (len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials), len(bpy.data.collections))
+        module = importlib.import_module("agent.building.mass")
+        with mock.patch.object(module, "_MOST_WALL", 100.0, create=True), self.assertRaisesRegex(ValueError, "footprint.*floors"):
+            building.mass(RECT, floors=3)  # its facades, a few hundred square metres, over a 100 m^2 limit
+        ring = [(3000.0 * math.cos(a), 3000.0 * math.sin(a)) for a in np.linspace(0.0, 2.0 * math.pi, 256, endpoint=False)]
+        started = time.perf_counter()
+        with self.assertRaisesRegex(ValueError, "footprint.*floors"):  # 19 km of sides 720 m tall
+            building.mass(ring, floors=200)
+        self.assertLess(time.perf_counter() - started, 2.0)
         self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials),
                           len(bpy.data.collections)), counts)
 

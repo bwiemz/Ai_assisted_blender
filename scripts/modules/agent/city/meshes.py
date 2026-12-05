@@ -69,6 +69,7 @@ _MOST_STATIONS = 500_000  # places along roads or a track sampled for the ground
 _MOST_CELLS = 200_000_000  # heightfield cells conform_terrain visits, counting each road's reach
 _STRIP = 1 << 22  # heightfield cells levelled at a time
 _MOST_BUILDINGS = 50_000  # lots one populate call builds on
+_MOST_WALL = 4_000_000.0  # square metres of facade one populate call builds, as building.mass allows one building
 _POSTS = 1.2  # metres between a bridge railing's posts, at most
 _PROP_CLEAR = 0.5  # metres a prop stands past a crossing's surface (beyond its offset)
 _MOST_MARCH = 1024  # samples along a ballast slope looking for the ground
@@ -995,7 +996,8 @@ def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str |
         ``CITY_RECORD``: ``{"lots": count, "built": [lot index, ...], "skipped": [{"lot", "reason"}]}``.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a lot that crosses itself or encloses nothing (naming it), over 50,000
-        lots, floors out of order or range, or an unknown style.
+        lots, buildings whose facades would make over 4,000,000 m^2 in all (each lot's perimeter
+        times its floors' height), floors out of order or range, or an unknown style.
     """
     if isinstance(lots, str | bytes) or not isinstance(cast(object, lots), Sequence | np.ndarray):
         raise TypeError(f"lots must be a list of outlines, not {shown(lots)}")
@@ -1011,8 +1013,14 @@ def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str |
     fewest, most = (whole(value, f"floors[{k}]", low=1, high=200) for k, value in enumerate(floors))
     if fewest > most:
         raise ValueError(f"floors: the fewest ({fewest}) must not be over the most ({most})")
-    _ = resolve(style)
+    storey = resolve(style).floor_height or 0.0  # a style without one: mass skips every lot
     chance = random.Random(whole(seed, "seed", low=-(2**63), high=2**63 - 1))
+    draws = [(chance.randint(fewest, most), chance.randrange(2**31)) for _ in outlines]  # floors, facade seed
+    wall = sum(float(np.linalg.norm(np.roll(outline, -1, axis=0) - outline, axis=1).sum()) * count * storey
+               for outline, (count, _facades) in zip(outlines, draws, strict=True))
+    if wall > _MOST_WALL:
+        raise ValueError(f"lots: buildings on these {len(outlines)} lots would have about {wall:.3g} m^2 of facade, over "
+                         f"the {_MOST_WALL:.0f} one call builds; populate them in parts or give fewer floors")
     label = name_arg(name)
     known = set(bpy.data.materials)
     parent = bpy.data.collections.new(label)
@@ -1020,8 +1028,7 @@ def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str |
     skipped: list[dict[str, Any]] = []
     try:
         bpy.context.collection.children.link(parent)
-        for k, outline in enumerate(outlines):
-            count, facades = chance.randint(fewest, most), chance.randrange(2**31)
+        for k, (outline, (count, facades)) in enumerate(zip(outlines, draws, strict=True)):
             try:
                 made = mass([(x, y, levels[k]) for x, y in _simplified(outline).tolist()], floors=count, style=style,
                             seed=facades, name=f"{label}_{k}")

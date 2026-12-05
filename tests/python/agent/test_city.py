@@ -6,6 +6,7 @@
 
 """Cities: ``agent.city``'s road networks, the blocks between their roads and the lots in a block."""
 
+import importlib
 import json
 import math
 import time
@@ -13,6 +14,7 @@ import tracemalloc
 import unittest
 from collections.abc import Callable
 from typing import Any, override
+from unittest import mock
 
 import bpy
 import numpy as np
@@ -619,6 +621,13 @@ class MeshTest(unittest.TestCase):
     def test_populate_lot_limit(self) -> None:
         square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
         self.refused("lots", lambda: city.populate([square] * 50_001))
+
+    def test_populate_wall_limit(self) -> None:
+        square = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]
+        module = importlib.import_module("agent.city.meshes")
+        with mock.patch.object(module, "_MOST_WALL", 1000.0, create=True):  # three buildings' facades, over 1,000 m^2
+            self.refused("lots", lambda: city.populate([square] * 3, floors=(2, 2)))
+        self.refused("lots", lambda: city.populate([square] * 50_000))  # about 50 million m^2 of facade
 
     def test_conform_reach_refused(self) -> None:
         graph = city.road_network((-500.0, -500.0, 500.0, 500.0), block=(40.0, 40.0))  # 1,300 roads

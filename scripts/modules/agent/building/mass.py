@@ -47,6 +47,7 @@ ROOF_KINDS: tuple[str, ...] = ("FLAT", "GABLE", "HIP", "MANSARD")
 BUILDING_RECORD = "agent_building"
 
 _MOST_FLOORS = 200
+_MOST_WALL = 4_000_000.0  # square metres of facade one call builds (about 50 million triangles)
 _OVERHANG = {"GABLE": 0.3, "HIP": 0.3, "MANSARD": 0.1}  # metres: a MANSARD's eaves run on down its steep slope
 _PITCH = 35.0  # GABLE and HIP roofs' pitch (``shapes.roof``'s default)
 _PARAPET = (0.25, 0.9)  # a FLAT roof's parapet: thickness, height
@@ -226,8 +227,9 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
         "roof", "seed"}``.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a footprint that crosses itself or encloses nothing, a roof its
-        footprint cannot take, a style without a floor height when none is given, or a side too
-        short for its facade's rules (naming the rule). Nothing is left behind.
+        footprint cannot take, a style without a floor height when none is given, a side too
+        short for its facade's rules (naming the rule), or facades over 4,000,000 m^2 in all (its
+        perimeter times their height). Nothing is left behind.
     """
     corners, level = outline_of(footprint)
     count = whole(floors, "floors", low=1, high=_MOST_FLOORS)
@@ -246,6 +248,11 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
         rules = _restoreyed(rules, chosen.floor_height, storey)
     cap = _cap(chosen, rules)
     top = count * storey
+    perimeter = float(np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1).sum())
+    if perimeter * (top + cap) > _MOST_WALL:
+        raise ValueError(f"footprint: its {perimeter:.4g} m of sides, {count} floors ({top + cap:.4g} m) tall, make "
+                         f"{perimeter * (top + cap):.3g} m^2 of facade, over the {_MOST_WALL:.0f} one call builds; give "
+                         "fewer floors or a smaller footprint")
     sides = {"name": chosen.name, "start": chosen.start, "rules": rules, "floor_height": storey,
              "floor_rules": list(chosen.floor_rules), "corner": chosen.corner}
     known = set(bpy.data.materials.keys())
