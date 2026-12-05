@@ -182,6 +182,22 @@ class MeshHealthUVTest(unittest.TestCase):
         self.assertAlmostEqual(scaled["uv"]["texel_density"]["mean"], base / 2.0, places=3)
         self.assertEqual(scaled["object"], self.obj.name)
 
+    def test_report_leaves_out_toon_outline(self) -> None:
+        """toon.setup's outline shell is a render effect, not the mesh: it doubled the faces and
+        made false self-intersections (Phase B review Ib)."""
+        import agent
+
+        plain = agent.health.report(self.obj)
+        _ = agent.toon.setup(self.obj, base_color=(0.5, 0.5, 0.5, 1.0), outline_width=0.01)
+        toon = agent.health.report(self.obj)
+        for key in ("verts", "faces", "islands", "non_manifold_edges", "inconsistent_winding_edges"):
+            self.assertEqual(toon[key], plain[key], key)
+        self.assertEqual(toon["self_intersections"]["pairs"], 0)
+        self.assertEqual(toon["uv"]["overlapping_faces"], plain["uv"]["overlapping_faces"])
+        modifier = agent.toon.outline_modifier(self.obj)
+        assert modifier is not None
+        self.assertTrue(modifier.show_viewport, "the outline is shown again")
+
 
 class MeshHealthSpeedTest(unittest.TestCase):
     def test_two_million_triangles(self) -> None:

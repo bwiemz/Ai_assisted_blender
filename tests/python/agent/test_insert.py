@@ -186,6 +186,23 @@ class InsertTest(unittest.TestCase):
         np.testing.assert_allclose(world_positions(sphere)[verts_before:], world_positions(made), atol=1e-6)
         self.assertTrue(joined["manifold"])
 
+    def test_place_on_toon_target(self) -> None:
+        """toon.setup's outline shell lies outside the surface, facing in: place reads the surface
+        (Phase B review Ib)."""
+        import agent
+
+        sphere, part = uv_sphere("Ball"), box_part("Stud")
+        co = positions(sphere)
+        p = co[int(np.argmax(co[:, 0]))]
+        plain = insert.place(sphere, part, (1.3 * p).tolist(), mode="SEPARATE")
+        expected = world_matrix(bpy.data.objects[plain["object"]])
+        _ = agent.toon.setup(sphere, base_color=(0.5, 0.5, 0.5, 1.0), outline_width=0.01)
+        toon = insert.place(sphere, part, (1.3 * p).tolist(), mode="SEPARATE")
+        np.testing.assert_allclose(world_matrix(bpy.data.objects[toon["object"]]), expected, atol=1e-6)
+        modifier = agent.toon.outline_modifier(sphere)
+        assert modifier is not None
+        self.assertTrue(modifier.show_viewport, "the outline is shown again")
+
     def test_place_on_transformed_target(self) -> None:
         parent = bpy.data.objects.new("Rig", None)
         bpy.context.scene.collection.objects.link(parent)

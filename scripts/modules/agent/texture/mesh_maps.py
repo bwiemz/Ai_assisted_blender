@@ -26,6 +26,7 @@ from mathutils import Matrix
 
 from .._images import data_image
 from .._numbers import finite, shown, whole
+from .._outline import outline_off
 from .._result import returns
 from ._png import write_png
 
@@ -74,11 +75,15 @@ def distance_arg(value: float | str, arg: str) -> float | None:
 def evaluated_mesh(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph,
                cleanup: ExitStack) -> tuple[bpy.types.Mesh, Matrix]:
     """
-    The object's mesh with modifiers applied, and its world matrix, as the scene shows them.
+    The object's mesh with modifiers applied, and its world matrix, as the scene shows them;
+    without an ``agent.toon`` outline shell (a flipped copy on the same UVs), hidden until
+    ``cleanup`` closes.
 
     :raises ValueError: If the object is not in the depsgraph (disabled in viewports, or in an
         excluded collection) and has modifiers or shape keys, which would then not apply.
     """
+    if outline_off(obj, cleanup):
+        depsgraph = bpy.context.evaluated_depsgraph_get()
     evaluated = obj.evaluated_get(depsgraph)
     data = obj.data
     if not evaluated.is_evaluated and (len(obj.modifiers) > 0 or (

@@ -66,6 +66,7 @@ import numpy.typing as npt
 from mathutils import Vector
 
 from ._numbers import number, shown, whole
+from ._outline import OUTLINE_MODIFIER
 from ._result import returns
 from .export import EXPORT_SETTINGS, TARGETS, to_engine
 from .schema import build_node_tree, suggest
@@ -112,7 +113,7 @@ MOST_RAMP_TINTS = 4
 
 _GROUP = "AgentToon"
 _OUTLINE_GROUP = "AgentOutline"
-_MODIFIER = "AgentOutline"
+_MODIFIER = OUTLINE_MODIFIER
 _LIGHT_NODE = "Light"
 _SETTINGS_KEY = "agent_toon"
 _ORIGINAL_KEY = "agent_toon_original"

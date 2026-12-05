@@ -315,6 +315,17 @@ class OutfitDetailTest(unittest.TestCase):
     def setUp(self) -> None:
         bpy.ops.wm.read_factory_settings(use_empty=True)
 
+    def test_belt_on_toon_body(self) -> None:
+        """toon.setup's outline shell lies outside the body: the belt fits the body (Phase B review Ib)."""
+        bpy.ops.mesh.primitive_cylinder_add(vertices=64, radius=0.15, depth=1.0, location=(0.0, 0.0, 1.0))
+        body = bpy.context.active_object
+        assert body is not None
+        plain = world_co(details.belt(body, height=1.0, width=0.04, thickness=0.004, offset=0.003))
+        _ = agent.toon.setup(body, base_color=(0.5, 0.5, 0.5, 1.0), outline_width=0.01)
+        toon = world_co(details.belt(body, height=1.0, width=0.04, thickness=0.004, offset=0.003))
+        self.assertEqual(toon.shape, plain.shape)
+        np.testing.assert_allclose(toon, plain, atol=1e-6)
+
     def test_belt_around_body(self) -> None:
         bpy.ops.mesh.primitive_cylinder_add(vertices=64, radius=0.15, depth=1.0, location=(0.0, 0.0, 1.0))
         body = bpy.context.active_object

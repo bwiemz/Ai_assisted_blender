@@ -8,11 +8,13 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from typing import Any
 
 import _agent
 import bpy
 
+from ._outline import outline_off
 from ._result import returns
 
 __all__ = ("report",)
@@ -45,7 +47,8 @@ def report(
     Report everything that makes a mesh unfit for production.
 
     :param obj: A mesh object (or any object that converts to a mesh, e.g. a curve).
-    :param evaluated: Inspect the result of modifiers (True) or the original mesh data.
+    :param evaluated: Inspect the result of modifiers (True) or the original mesh data. An
+        ``agent.toon`` outline shell is left out: it is how the outline renders, not the mesh.
     :param uv_map: UV map to check; None uses the active UV map when the mesh has one.
     :param check_uv: Set False to skip all UV checks.
     :param texture_size: Texture size in pixels; > 0 adds texel density (px per metre, using the
@@ -59,11 +62,26 @@ def report(
         {map, islands, flipped_faces, overlapping_faces, out_of_bounds_faces, zero_area_faces,
         texel_density {min, max, mean, stdev} | None, area_distortion {mean, max}} | None.
     """
-    if evaluated:
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-        source = obj.evaluated_get(depsgraph)
-    else:
-        source = obj
+    with ExitStack() as cleanup:
+        if evaluated:
+            _ = outline_off(obj, cleanup)  # a render effect, not the mesh
+            source = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        else:
+            source = obj
+        result = _report(obj, source, evaluated=evaluated, uv_map=uv_map, check_uv=check_uv,
+                         texture_size=texture_size, self_intersections=self_intersections, max_pairs=max_pairs)
+
+    uv = result.get("uv")
+    if uv and uv.get("texel_density"):
+        scale = _world_scale(obj)
+        uv["texel_density"] = {k: v / scale for k, v in uv["texel_density"].items()}
+    result["object"] = obj.name
+    return result
+
+
+def _report(obj: bpy.types.Object, source: bpy.types.Object, *, evaluated: bool, uv_map: str | None,
+            check_uv: bool, texture_size: int, self_intersections: bool, max_pairs: int) -> dict[str, Any]:
+    """``_agent.mesh_health`` on ``source``'s mesh (``obj``'s own data when not ``evaluated``)."""
     mesh: bpy.types.Mesh | None
     if isinstance(obj.data, bpy.types.Mesh) and not evaluated:
         mesh = obj.data
@@ -91,10 +109,4 @@ def report(
     finally:
         if owned:
             source.to_mesh_clear()
-
-    uv = result.get("uv")
-    if uv and uv.get("texel_density"):
-        scale = _world_scale(obj)
-        uv["texel_density"] = {k: v / scale for k, v in uv["texel_density"].items()}
-    result["object"] = obj.name
     return result

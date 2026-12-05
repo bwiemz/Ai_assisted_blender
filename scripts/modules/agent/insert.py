@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from contextlib import ExitStack
 from typing import Any, final
 
 import _agent
@@ -35,6 +36,7 @@ from mathutils import Matrix
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
+from ._outline import outline_off
 from ._result import returns
 from ._surface import Array, face_areas, frame, number, read_co, vector3, world_matrix
 
@@ -137,21 +139,24 @@ def _polygons(mesh: bpy.types.Mesh) -> list[list[int]]:
 
 @final
 class _Surface:
-    """The evaluated target in world space: closest points and area-weighted normals."""
+    """The evaluated target in world space (without an ``agent.toon`` outline shell): closest
+    points and area-weighted normals."""
 
     def __init__(self, target: bpy.types.Object) -> None:
         self.name = target.name
-        evaluated = target.evaluated_get(bpy.context.evaluated_depsgraph_get())
-        mesh = evaluated.to_mesh()
-        if mesh is None:
-            raise ValueError(f"{target.name!r} has no mesh to insert onto")
-        try:
-            world = world_matrix(target)
-            points = read_co(mesh.vertices, len(mesh.vertices)) @ world[:3, :3].T + world[:3, 3]
-            self.area, centres = face_areas(mesh, points, world[:3, :3])
-            faces = _polygons(mesh)
-        finally:
-            evaluated.to_mesh_clear()
+        with ExitStack() as cleanup:
+            _ = outline_off(target, cleanup)
+            evaluated = target.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            mesh = evaluated.to_mesh()
+            if mesh is None:
+                raise ValueError(f"{target.name!r} has no mesh to insert onto")
+            try:
+                world = world_matrix(target)
+                points = read_co(mesh.vertices, len(mesh.vertices)) @ world[:3, :3].T + world[:3, 3]
+                self.area, centres = face_areas(mesh, points, world[:3, :3])
+                faces = _polygons(mesh)
+            finally:
+                evaluated.to_mesh_clear()
         if not faces:
             raise ValueError(f"{target.name!r} has no faces to insert onto")
         self.tree = BVHTree.FromPolygons(points.tolist(), faces)
@@ -185,11 +190,14 @@ class _Surface:
 
 @final
 class _Part:
-    """The part's evaluated mesh, a temporary copy, and its size in its own axes times its scale."""
+    """The part's evaluated mesh (without an ``agent.toon`` outline shell), a temporary copy, and its
+    size in its own axes times its scale."""
 
     def __init__(self, part: bpy.types.Object) -> None:
         self.name = part.name
-        self.mesh = bpy.data.meshes.new_from_object(part.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+        with ExitStack() as cleanup:
+            _ = outline_off(part, cleanup)
+            self.mesh = bpy.data.meshes.new_from_object(part.evaluated_get(bpy.context.evaluated_depsgraph_get()))
         self.scale = np.diag([*np.array(part.scale, dtype=np.float64), 1.0])
         co = read_co(self.mesh.vertices, len(self.mesh.vertices)) * self.scale.diagonal()[:3]
         if not len(self.mesh.polygons):

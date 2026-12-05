@@ -62,6 +62,14 @@ def scalp() -> bpy.types.Object:
     return obj
 
 
+
+def image_values(image: bpy.types.Image) -> np.ndarray:
+    size = np.zeros(2, dtype=np.int32)
+    image.size.foreach_get(size)
+    values = np.zeros(int(size[0]) * int(size[1]) * image.channels, dtype=np.float32)
+    image.pixels.foreach_get(values)
+    return values
+
 def mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
     mesh = obj.data
     assert isinstance(mesh, bpy.types.Mesh)
@@ -935,6 +943,26 @@ class HairShadingTest(unittest.TestCase):
             _ = agent.toon.setup(head, {**look, "hair_shadow": saved.name})
             entry = agent.toon.contract(head)["textures"]["HairShadow"]
             self.assertEqual((Path(entry["file"]).resolve(), entry["srgb"]), (path.resolve(), False))
+
+    def test_shadow_after_toon_setup(self) -> None:
+        """toon.setup's outline shell is a flipped copy of the mesh on the same UVs: a bake that read
+        it saw the head facing away from the light and its layout twice (Phase B review C1)."""
+        head, hair = scalp(), fringe()
+        light = (0.0, -1.0, 1.0)
+        plain = agent.hair.shadow_mask(head, hair, size=128, light=light, image_name="Plain")
+        for obj in (head, hair):
+            _ = agent.toon.setup(obj, base_color=(0.8, 0.7, 0.6, 1.0), outline_width=0.01)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            toon = agent.hair.shadow_mask(head, hair, size=128, light=light, image_name="Toon")
+        np.testing.assert_allclose(image_values(toon), image_values(plain), atol=1e-6)
+        self.assertAlmostEqual(float(toon["agent_hair_shadow"]["overlap"]),
+                               float(plain["agent_hair_shadow"]["overlap"]), places=6)
+        self.assertNotIn("overlap", out.getvalue())
+        for obj in (head, hair):
+            modifier = agent.toon.outline_modifier(obj)
+            assert modifier is not None
+            self.assertTrue(modifier.show_viewport, "the outline is shown again")
 
 
 class ChainsTest(unittest.TestCase):

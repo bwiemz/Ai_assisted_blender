@@ -45,6 +45,7 @@ from mathutils.bvhtree import BVHTree
 
 from ._images import data_image
 from ._numbers import finite, number, shown, whole
+from ._outline import outline_off
 from ._result import returns
 from .texture._png import write_png
 from .texture.mesh_maps import evaluated_mesh, texel_samples, world_positions
@@ -216,9 +217,11 @@ def _resample(line: Array, count: int) -> Array:
     return np.stack([np.interp(targets, lengths, line[:, k]) for k in range(3)], axis=1)
 
 
-def _evaluated(obj: bpy.types.Object, what: str) -> bpy.types.Object:
-    """``obj`` as evaluated; outside the view layer it is not, and a printed note says so when it
-    has modifiers (they are left out then)."""
+def _evaluated(obj: bpy.types.Object, what: str, cleanup: ExitStack) -> bpy.types.Object:
+    """``obj`` as evaluated, without an ``agent.toon`` outline shell until ``cleanup`` closes;
+    outside the view layer it is not, and a printed note says so when it has modifiers (they are
+    left out then)."""
+    _ = outline_off(obj, cleanup)
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
     if not evaluated.is_evaluated and len(obj.modifiers):
         print(f"agent.hair: {what} {obj.name!r} is not in the view layer, so it is read without its modifiers")
@@ -229,24 +232,25 @@ class _Scalp:
     """The scalp's surface in world space: nearest points, their face and smooth normals."""
 
     def __init__(self, obj: bpy.types.Object, what: str) -> None:
-        evaluated = _evaluated(obj, what)
-        m = np.array(evaluated.matrix_world, dtype=np.float64)
-        try:
-            inverse = np.linalg.inv(m[:3, :3])
-        except np.linalg.LinAlgError:
-            raise ValueError(f"{what} {obj.name!r} has a zero scale: it has no surface to measure from") from None
-        mesh = evaluated.to_mesh()
-        assert mesh is not None
-        try:
-            mesh.calc_loop_triangles()
-            co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
-            mesh.vertices.foreach_get("co", co)
-            normals = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
-            mesh.vertex_normals.foreach_get("vector", normals)
-            tris = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
-            mesh.loop_triangles.foreach_get("vertices", tris)
-        finally:
-            evaluated.to_mesh_clear()
+        with ExitStack() as cleanup:
+            evaluated = _evaluated(obj, what, cleanup)
+            m = np.array(evaluated.matrix_world, dtype=np.float64)
+            try:
+                inverse = np.linalg.inv(m[:3, :3])
+            except np.linalg.LinAlgError:
+                raise ValueError(f"{what} {obj.name!r} has a zero scale: it has no surface to measure from") from None
+            mesh = evaluated.to_mesh()
+            assert mesh is not None
+            try:
+                mesh.calc_loop_triangles()
+                co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
+                mesh.vertices.foreach_get("co", co)
+                normals = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
+                mesh.vertex_normals.foreach_get("vector", normals)
+                tris = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
+                mesh.loop_triangles.foreach_get("vertices", tris)
+            finally:
+                evaluated.to_mesh_clear()
         if not len(tris):
             raise ValueError(f"the {what} {obj.name!r} has no faces")
         self.co: Array = co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
@@ -606,28 +610,29 @@ def _mesh(name: str, build: _Builder, uv: Array) -> bpy.types.Object:
 def _evaluated_world(obj: bpy.types.Object) -> tuple[Array, npt.NDArray[np.int32] | None, npt.NDArray[np.int32]]:
     """The evaluated mesh's world-space vertices, each vertex's ``hair_strand`` (from its faces;
     None without the attribute), and its edges."""
-    evaluated = _evaluated(obj, "hair_obj")
-    mesh = evaluated.to_mesh()
-    assert mesh is not None
-    try:
-        co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
-        mesh.vertices.foreach_get("co", co)
-        edges = np.zeros(len(mesh.edges) * 2, dtype=np.int32)
-        mesh.edges.foreach_get("vertices", edges)
-        strand: npt.NDArray[np.int32] | None = None
-        found = next((a for a in mesh.attributes if a.name == "hair_strand"), None)
-        if isinstance(found, bpy.types.IntAttribute) and found.domain == 'FACE':
-            values = np.zeros(len(found.data), dtype=np.int32)
-            found.data.foreach_get("value", values)
-            corners = np.zeros(len(mesh.loops), dtype=np.int32)
-            mesh.loops.foreach_get("vertex_index", corners)
-            sizes = np.zeros(len(mesh.polygons), dtype=np.int32)
-            mesh.polygons.foreach_get("loop_total", sizes)
-            strand = np.full(len(mesh.vertices), -1, dtype=np.int32)
-            strand[corners] = np.repeat(values, sizes)
-    finally:
-        evaluated.to_mesh_clear()
-    return _world(co.reshape(-1, 3), evaluated), strand, edges.reshape(-1, 2)
+    with ExitStack() as cleanup:
+        evaluated = _evaluated(obj, "hair_obj", cleanup)
+        mesh = evaluated.to_mesh()
+        assert mesh is not None
+        try:
+            co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
+            mesh.vertices.foreach_get("co", co)
+            edges = np.zeros(len(mesh.edges) * 2, dtype=np.int32)
+            mesh.edges.foreach_get("vertices", edges)
+            strand: npt.NDArray[np.int32] | None = None
+            found = next((a for a in mesh.attributes if a.name == "hair_strand"), None)
+            if isinstance(found, bpy.types.IntAttribute) and found.domain == 'FACE':
+                values = np.zeros(len(found.data), dtype=np.int32)
+                found.data.foreach_get("value", values)
+                corners = np.zeros(len(mesh.loops), dtype=np.int32)
+                mesh.loops.foreach_get("vertex_index", corners)
+                sizes = np.zeros(len(mesh.polygons), dtype=np.int32)
+                mesh.polygons.foreach_get("loop_total", sizes)
+                strand = np.full(len(mesh.vertices), -1, dtype=np.int32)
+                strand[corners] = np.repeat(values, sizes)
+        finally:
+            evaluated.to_mesh_clear()
+        return _world(co.reshape(-1, 3), evaluated), strand, edges.reshape(-1, 2)
 
 
 @returns("penetrating_vertices", "worst_depth", "strands_affected")
