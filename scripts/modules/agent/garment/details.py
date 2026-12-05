@@ -6,16 +6,20 @@
 
 """
 Garment details built as meshes of their own: pleated skirts (``pleated_skirt``), frills along a
-path (``frill``) and ruffles sewn to a garment's open edge (``ruffle_on_edge``).
+path (``frill``), ruffles sewn to a garment's open edge (``ruffle_on_edge``), ribbon bows
+(``bow``), belts with buckles (``belt``), buttons inserted on a surface (``buttons``) and lace
+trim with an alpha-cut texture (``lace``).
 
-Each returns a new mesh object of quads in the active collection, named as Blender names new data
-(``Frill``, then ``Frill.001``), with straight UV strips in ``UVMap``. Every argument is checked
-before anything is built, so a refused call leaves the file as it was.
+Each returns a mesh object in the active collection, named as Blender names new data (``Frill``,
+then ``Frill.001``), with UVs in ``UVMap``. Every argument is checked before anything is built,
+and a refused call leaves the file as it was.
 
 Typical use::
 
     skirt = agent.garment.details.pleated_skirt(waist=0.66, hip=0.9, pleats=20, kind="BOX")
     ruffle = agent.garment.details.ruffle_on_edge(skirt, boundary="HEM", width=0.05)
+    agent.garment.details.belt(body, height=1.02, buckle="ROUND")
+    agent.garment.details.bow((0.0, -0.12, 1.35), width=0.1)
 """
 
 from __future__ import annotations
@@ -26,15 +30,22 @@ from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 
+import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix
 
+from .. import hardsurface, insert
 from .._numbers import number, shown, whole
+from ..checkpoint import RolledBack, transaction
+from ..shapes import lathe
+from ..shapes.core import Grid, Layout, add_grid, sweep_rows
+from ..texture._png import write_png
 from ..texture.mesh_maps import evaluated_mesh, world_positions
 
-__all__ = ("BOUNDARIES", "PLEAT_KINDS", "frill", "pleated_skirt", "ruffle_on_edge")
+__all__ = ("BOUNDARIES", "BUCKLES", "LACE_PATTERNS", "PLEAT_KINDS", "belt", "bow", "buttons", "frill", "lace",
+           "pleated_skirt", "ruffle_on_edge")
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -43,6 +54,11 @@ Ints = npt.NDArray[np.int64]
 PLEAT_KINDS = ("KNIFE", "BOX")
 #: The open edges ``ruffle_on_edge`` sews to: the lowest loop (``HEM``) or the highest (``TOP``).
 BOUNDARIES = ("HEM", "TOP")
+#: The buckles ``belt`` puts on: a rectangular frame or a round (elliptical) one.
+BUCKLES = ("RECT", "ROUND")
+#: The lace ``lace`` draws: a net with flowers above a scalloped edge, or cotton cut with eyelets
+#: (broderie anglaise).
+LACE_PATTERNS = ("SCALLOP", "EYELET")
 
 _HIP_DEPTH = 0.18  # metres from the waist down to the hip line
 _KNIFE_SLOPE = 0.85  # the share of a knife pleat's width its long, sloping face takes
@@ -54,6 +70,14 @@ _MOST_SEGMENTS = 64
 _MOST_ROWS = 1024
 _MOST_WAVES = 100_000
 _FRILL_ARGS = ("waves", "amplitude", "gather", "rows", "name")
+_SMOOTH = 30.0  # degrees: a ribbon's profile corners turn more, so they are sharp
+_KNOT = 0.1  # a bow's knot half-width, as a share of its width
+_TEARDROP = 4.0 / (3.0 * math.sqrt(3.0))  # the largest value of sin(t) sin(t / 2)
+_TAIL_ANGLES = (18.0,), (10.0, 26.0)  # degrees from straight down: one tail a side, two
+_BUTTON_LIFT = 0.001  # metres a button's base sits off the surface
+_MOST_TAILS = 4
+_MOST_HOLES = 8
+_MOST_POINTS = 10_000
 
 
 @dataclass(frozen=True)
@@ -244,6 +268,14 @@ def _name(value: object) -> str:
     return value
 
 
+def _filepath(value: object) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"filepath must be a string, not {shown(value)}")
+    if not value.strip():
+        raise ValueError("filepath must not be empty")
+    return value
+
+
 def _choice(value: object, arg: str, choices: tuple[str, ...]) -> str:
     if not isinstance(value, str):
         raise TypeError(f"{arg} must be a string, not {shown(value)}")
@@ -324,15 +356,7 @@ def _path(path: object) -> tuple[Floats, bool]:
         return co[order], closed
     if isinstance(path, (str, bytes)) or not isinstance(path, Iterable):
         raise TypeError(f"path must be points or a mesh or curve object, not {shown(path)}")
-    points: list[list[float]] = []
-    for index, point in enumerate(path):
-        if isinstance(point, (str, bytes)) or not isinstance(point, Iterable):
-            raise TypeError(f"path[{index}] must be three numbers, not {shown(point)}")
-        values = list(point)
-        if len(values) != 3:
-            raise ValueError(f"path[{index}] must be three numbers, not {len(values)}")
-        points.append([number(value, f"path[{index}]") for value in values])
-    co = np.array(points, dtype=np.float64).reshape(-1, 3)
+    co = _points(path, "path")
     if len(co):
         co = co[np.concatenate([[True], np.linalg.norm(np.diff(co, axis=0), axis=1) > 1e-9])]
     closed = len(co) > 3 and float(np.linalg.norm(co[-1] - co[0])) <= 1e-9
@@ -341,6 +365,36 @@ def _path(path: object) -> tuple[Floats, bool]:
     if len(co) < 2:
         raise ValueError(f"path must have at least 2 distinct points, not {len(co)}")
     return co, closed
+
+
+def _points(value: object, arg: str) -> Floats:
+    """``value`` as rows of three finite numbers, each wrong point named as ``arg[i]``."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+        raise TypeError(f"{arg} must be points of three numbers, not {shown(value)}")
+    rows: list[list[float]] = []
+    for index, point in enumerate(value):
+        if index >= _MOST_POINTS:
+            raise ValueError(f"{arg} must hold at most {_MOST_POINTS} points")
+        if isinstance(point, (str, bytes)) or not isinstance(point, Iterable):
+            raise TypeError(f"{arg}[{index}] must be three numbers, not {shown(point)}")
+        values = list(point)
+        if len(values) != 3:
+            raise ValueError(f"{arg}[{index}] must be three numbers, not {len(values)}")
+        rows.append([number(item, f"{arg}[{index}]") for item in values])
+    return np.array(rows, dtype=np.float64).reshape(-1, 3)
+
+
+def _vector(value: object, arg: str, *, nonzero: bool = True) -> Floats:
+    """Three finite numbers (not all zero, with nonzero)."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+        raise TypeError(f"{arg} must be three numbers, not {shown(value)}")
+    values = list(value)
+    if len(values) != 3:
+        raise ValueError(f"{arg} must be three numbers, not {len(values)}")
+    vector = np.array([number(item, arg) for item in values], dtype=np.float64)
+    if nonzero and not vector.any():
+        raise ValueError(f"{arg} must not be the zero vector")
+    return vector
 
 
 def _runs(edges: Ints) -> tuple[list[tuple[list[int], bool]], int]:
@@ -437,10 +491,13 @@ def _tangents(points: Floats, closed: bool) -> Floats:
     return _unit(tangent)
 
 
-def _strip(settings: _Frill, points: Floats, closed: bool, drop: Floats, lift: Floats | None) -> bpy.types.Object:
+def _strip(settings: _Frill, points: Floats, closed: bool, drop: Floats, lift: Floats | None, *,
+           repeat: float | None = None) -> bpy.types.Object:
     """
     The frill along ``points``: sampled 8 times a wave and at every point, hanging along ``drop``
     (each point's, made square to the path), lifted 1 mm along ``lift`` (unit normals) when given.
+    UVs are true to length and fit the unit square, or with ``repeat``, u counts repeats of that
+    length along the path and v runs from 1 at the sewn edge to 0 at the free edge.
     """
     count = len(points)
     length = np.linalg.norm(np.roll(points, -1, axis=0) - points, axis=1)
@@ -488,10 +545,14 @@ def _strip(settings: _Frill, points: Floats, closed: bool, drop: Floats, lift: F
                       (band + 1) * samples + end, band * samples + end], axis=-1).reshape(-1, 4)
     u0 = np.broadcast_to(s[start], (settings.rows, len(start)))
     u1 = np.broadcast_to(np.where(end == 0, total, s[end]), u0.shape)
-    v = np.broadcast_to(((1.0 - across) * settings.width)[:, None], (settings.rows + 1, len(start)))
+    span = settings.width if repeat is None else 1.0
+    v = np.broadcast_to(((1.0 - across) * span)[:, None], (settings.rows + 1, len(start)))
     uv = np.stack([np.stack([u0, v[:-1]], -1), np.stack([u0, v[1:]], -1),
-                   np.stack([u1, v[1:]], -1), np.stack([u1, v[:-1]], -1)], axis=2)
-    uv = uv.reshape(-1, 2) / max(total, settings.width)
+                   np.stack([u1, v[1:]], -1), np.stack([u1, v[:-1]], -1)], axis=2).reshape(-1, 2)
+    if repeat is None:
+        uv = uv / max(total, settings.width)
+    else:
+        uv[:, 0] /= repeat
 
     def dress(obj: bpy.types.Object, _mesh: bpy.types.Mesh) -> None:
         obj.vertex_groups.new(name="sewn").add(range(samples), 1.0, 'REPLACE')
@@ -506,9 +567,7 @@ def _quads_object(name: str, co: Floats, quads: Ints, uv: Floats,
     ``UVMap`` (a UV a face corner), given the rest of its data by ``dress``, linked to the active
     collection; nothing is left behind when a step fails.
     """
-    mesh = bpy.data.meshes.new(name)
-    obj: bpy.types.Object | None = None
-    try:
+    def fill(mesh: bpy.types.Mesh) -> None:
         mesh.vertices.add(len(co))
         mesh.vertices.foreach_set("co", co.astype(np.float32).ravel())
         mesh.loops.add(quads.size)
@@ -520,8 +579,23 @@ def _quads_object(name: str, co: Floats, quads: Ints, uv: Floats,
         layer = mesh.uv_layers.new(name="UVMap")
         assert layer is not None
         layer.uv.foreach_set("vector", uv.astype(np.float32).ravel())
+
+    return _new_object(name, fill, dress)
+
+
+def _new_object(name: str, fill: Callable[[bpy.types.Mesh], None],
+                dress: Callable[[bpy.types.Object, bpy.types.Mesh], None] | None = None) -> bpy.types.Object:
+    """
+    A new mesh object ``name`` whose mesh ``fill`` builds and ``dress`` finishes, linked to the
+    active collection; nothing is left behind when a step fails.
+    """
+    mesh = bpy.data.meshes.new(name)
+    obj: bpy.types.Object | None = None
+    try:
+        fill(mesh)
         obj = bpy.data.objects.new(name, mesh)
-        dress(obj, mesh)
+        if dress is not None:
+            dress(obj, mesh)
         bpy.context.collection.objects.link(obj)
     except BaseException:
         if obj is not None:
@@ -529,3 +603,562 @@ def _quads_object(name: str, co: Floats, quads: Ints, uv: Floats,
         bpy.data.meshes.remove(mesh)
         raise
     return obj
+
+
+def _gone(obj: bpy.types.Object | None) -> None:
+    """Remove ``obj`` and its mesh (unless something else uses the mesh)."""
+    if obj is None:
+        return
+    data = obj.data
+    bpy.data.objects.remove(obj)
+    if isinstance(data, bpy.types.Mesh) and data.users == 0:
+        bpy.data.meshes.remove(data)
+
+
+def bow(location: Sequence[float], *, width: float = 0.08, loop_height: float = 0.04, tails: int = 2,
+        tail_length: float = 0.06, thickness: float = 0.006, normal: Sequence[float] = (0.0, -1.0, 0.0),
+        up: Sequence[float] = (0.0, 0.0, 1.0), name: str = "Bow") -> bpy.types.Object:
+    """
+    A ribbon bow centred on ``location``: two loops, a knot wrapped round their middle and tails
+    hanging from it, mirror-symmetric across the plane of ``up`` and ``normal``.
+
+    Each loop is a flat ribbon ``thickness`` thick swept (as ``agent.shapes.sweep`` sweeps) round
+    a teardrop lying across the bow: pinched inside the knot, round at the tip, ``loop_height``
+    tall there and half that at the knot. The tails are ribbons half ``loop_height`` broad.
+
+    :param location: The knot's centre, in world space.
+    :param width: From one loop's tip to the other's.
+    :param loop_height: How tall the loops are at their tips.
+    :param tails: 0 to 4: pairs hang to either side, and an odd one straight down the middle;
+        where tails overlap, the outer ones and the middle one sit a ribbon's thickness behind.
+    :param tail_length: How far the tails reach from the knot.
+    :param thickness: The ribbon's thickness, under half of ``loop_height``.
+    :param normal: The way the bow faces (its front).
+    :param up: The bow's up, made square to ``normal``; it must not lie along it.
+    :param name: The object's and mesh's name; Blender adds ``.001`` and so on when it is taken.
+    :return: A new mesh object in the active collection, smooth shaded with the ribbon's edges
+        sharp, its UVs in ``UVMap`` as ``agent.shapes.sweep`` lays them: each ribbon a strip in
+        metres, side by side.
+    :raises TypeError: If an argument has the wrong type.
+    :raises ValueError: If a size is not a finite number over 0, ``thickness`` is half the loop
+        height or more, ``width`` is too narrow for the knot and the ribbon, ``tails`` is outside
+        0 to 4, ``normal`` is zero, ``up`` lies along ``normal``, or ``name`` is empty.
+    """
+    at = _vector(location, "location", nonzero=False)
+    span = number(width, "width", low=0.0, above=True)
+    tall = number(loop_height, "loop_height", low=0.0, above=True)
+    count = whole(tails, "tails", low=0, high=_MOST_TAILS)
+    hang = number(tail_length, "tail_length", low=0.0, above=True)
+    thick = number(thickness, "thickness", low=0.0, above=True)
+    if thick >= 0.5 * tall:
+        raise ValueError(f"thickness must be under half the loop_height ({0.5 * tall:g} m), not {shown(thickness)}")
+    knot = _KNOT * span
+    near, far = 0.5 * knot, 0.5 * (span - thick)
+    if far <= 2.0 * near:
+        raise ValueError(f"width must be over {thick / (1.0 - 4.0 * _KNOT):g} m for a ribbon {thick:g} m thick, "
+                         f"not {shown(width)}")
+    front = _vector(normal, "normal")
+    front /= np.linalg.norm(front)
+    given = _vector(up, "up")
+    rise = given - (given @ front) * front
+    if np.linalg.norm(rise) <= 1e-6 * np.linalg.norm(given):
+        raise ValueError(f"up must not lie along normal ({shown(normal)}), not {shown(up)}")
+    rise /= np.linalg.norm(rise)
+    label = _name(name)
+
+    # Built across x (right), up y and out z (front), then turned into place.
+    x_axis, y_axis, z_axis = np.eye(3)
+    depth = 0.3 * tall
+    turn = np.linspace(0.0, 2.0 * math.pi, 33)[:-1]
+    teardrop = np.column_stack([near + (far - near) * 0.5 * (1.0 - np.cos(turn)), np.zeros_like(turn),
+                                depth * np.sin(turn) * np.sin(0.5 * turn) / _TEARDROP])
+    loop = sweep_rows(_rectangle(thick, tall), teardrop, True, scale=0.75 - 0.25 * np.cos(turn), up=y_axis)
+    mirror = np.array([-1.0, 1.0, 1.0])
+    grids = [Grid(loop, closed_profile=True, closed_path=True),
+             Grid(loop * mirror, closed_profile=True, closed_path=True)]
+    along = np.linspace(0.0, 1.0, 9)
+    ribbon = _rectangle(0.5 * tall, thick)
+    start = np.array([0.3 * knot, -0.15 * tall, -0.5 * thick])
+    for k, angle in enumerate(_TAIL_ANGLES[count // 2 - 1] if count >= 2 else ()):
+        slant = math.radians(angle)
+        path = (start - k * thick * z_axis + hang * along[:, None] * np.array([math.sin(slant), -math.cos(slant), 0.0])
+                + (0.25 * depth * np.sin(math.pi * along))[:, None] * z_axis)
+        tail = sweep_rows(ribbon, path, False, scale=0.75 + 0.25 * along, up=z_axis)
+        grids += [Grid(tail, closed_profile=True, closed_path=False, cap="NGON"),
+                  Grid(tail * mirror, closed_profile=True, closed_path=False, cap="NGON")]
+    if count % 2:  # behind the tails to either side, which it overlaps
+        path = (start * np.array([0.0, 1.0, 1.0]) - (count // 2) * thick * z_axis - hang * along[:, None] * y_axis
+                + (0.25 * depth * np.sin(math.pi * along))[:, None] * z_axis)
+        grids.append(Grid(sweep_rows(ribbon, path, False, scale=0.75 + 0.25 * along, up=z_axis),
+                          closed_profile=True, closed_path=False, cap="NGON"))
+    # The knot: a band round the loops where they pinch, a rounded square (|y|^4 + |z|^4 = 1) wide
+    # enough for the corners of what it holds.
+    held = np.abs(loop[np.abs(loop[..., 0]) <= knot])
+    wrap = np.linspace(0.0, 2.0 * math.pi, 25)[:-1]
+    reach_y = 1.2 * float(held[:, 1].max()) + 0.5 * thick
+    reach_z = 1.2 * float(held[:, 2].max()) + 0.5 * thick
+    band = np.column_stack([np.zeros_like(wrap),
+                            reach_y * np.sign(np.cos(wrap)) * np.sqrt(np.abs(np.cos(wrap))),
+                            reach_z * np.sign(np.sin(wrap)) * np.sqrt(np.abs(np.sin(wrap)))])
+    grids.append(Grid(sweep_rows(_rectangle(thick, 2.0 * knot), band, True, up=x_axis),
+                      closed_profile=True, closed_path=True))
+
+    right = np.cross(rise, front)
+    frame = Matrix([[*right, 0.0], [*rise, 0.0], [*front, 0.0], [*at, 1.0]]).transposed()
+    bm = bmesh.new()
+    try:
+        layout = Layout()
+        for grid in grids:
+            add_grid(bm, grid, layout, 1.0, _SMOOTH)
+        bmesh.ops.transform(bm, matrix=frame, verts=list(bm.verts))
+        return _new_object(label, bm.to_mesh)
+    finally:
+        bm.free()
+
+
+def belt(body_obj: bpy.types.Object, *, height: float, width: float = 0.04, thickness: float = 0.004,
+         offset: float = 0.003, buckle: str | None = "RECT", forward: Sequence[float] = (0.0, -1.0, 0.0),
+         name: str = "Belt") -> bpy.types.Object:
+    """
+    A belt round a body at world height ``height``: a strap ``width`` tall and ``thickness`` thick
+    whose inside follows the body's outer outline there, ``offset`` off it, with a buckle in front.
+
+    The outline is the convex hull of the body's cross-section at that height (modifiers applied,
+    in world space), so the belt spans hollows and goes round both legs where it crosses them.
+
+    :param body_obj: A mesh object.
+    :param height: The world z of the belt's middle.
+    :param width: The strap's height.
+    :param thickness: The strap's thickness.
+    :param offset: How far the strap's inside stands off the outline, at least 0.
+    :param buckle: ``RECT`` (a rectangular frame), ``ROUND`` (an elliptical one) or None. It is
+        chamfered with ``agent.hardsurface.chamfer``, the chamfer applied, and sits on the strap
+        where the outline reaches furthest along ``forward``.
+    :param forward: The belt's front, laid level; it must not point straight up or down.
+    :param name: The object's and mesh's name; Blender adds ``.001`` and so on when it is taken.
+    :return: A new mesh object in the active collection with the vertex groups ``strap`` and
+        ``buckle`` (empty without a buckle), the strap's UVs in ``UVMap`` (metres, as
+        ``agent.shapes.sweep`` lays them) and the buckle's projected from its front beside them.
+    :raises TypeError: If ``body_obj`` is not a mesh object or an argument has the wrong type.
+    :raises ValueError: If ``height`` is not finite or misses the body, a size is not a finite
+        number over 0 (``offset`` at least 0), ``buckle`` is not None or in ``BUCKLES``,
+        ``forward`` is zero or vertical, or ``name`` is empty.
+    """
+    body = _mesh_object(body_obj, "body_obj")
+    level = number(height, "height")
+    strap = number(width, "width", low=0.0, above=True)
+    thick = number(thickness, "thickness", low=0.0, above=True)
+    gap = number(offset, "offset", low=0.0)
+    kind = None if buckle is None else _choice(buckle, "buckle", BUCKLES)
+    given = _vector(forward, "forward")
+    ahead = np.array([given[0], given[1], 0.0])
+    if np.linalg.norm(ahead) <= 1e-6 * np.linalg.norm(given):
+        raise ValueError(f"forward must point to the side, not straight up or down: {shown(forward)}")
+    ahead /= np.linalg.norm(ahead)
+    label = _name(name)
+    with ExitStack() as cleanup:
+        mesh, matrix = evaluated_mesh(body, bpy.context.evaluated_depsgraph_get(), cleanup)
+        co = world_positions(mesh, matrix)
+        edges = np.zeros(len(mesh.edges) * 2, dtype=np.int64)
+        mesh.edges.foreach_get("vertices", edges)
+    hull = _hull(_section(co, edges.reshape(-1, 2), level))
+    if len(hull) < 3:
+        low, high = (float(co[:, 2].min()), float(co[:, 2].max())) if len(co) else (0.0, 0.0)
+        raise ValueError(f"height: {body.name!r} has no cross-section to go round at z = {level:g} "
+                         f"(it runs from z = {low:g} to {high:g})")
+    outline = _divided(_grown(hull, gap), 0.5 * strap)
+    path = np.column_stack([outline, np.full(len(outline), level)])
+    # The profile's x points into a counter-clockwise loop: the strap stands outward from the path.
+    profile = np.array([[0.0, -0.5 * strap], [0.0, 0.5 * strap], [-thick, 0.5 * strap], [-thick, -0.5 * strap]])
+    rows = sweep_rows(profile, path, True, up=np.array([0.0, 0.0, 1.0]))
+    reach = outline @ ahead[:2]
+    front = outline[reach >= reach.max() - 1e-9 * max(1.0, float(np.abs(reach).max()))].mean(axis=0)
+    centre = np.array([front[0], front[1], level]) + thick * ahead
+
+    bm = bmesh.new()
+    part: bpy.types.Object | None = None
+    try:
+        add_grid(bm, Grid(rows, closed_profile=True, closed_path=True), Layout(), 1.0, _SMOOTH)
+        strap_verts, strap_faces = len(bm.verts), len(bm.faces)
+        if kind is not None:
+            part = _buckle(kind, centre, ahead, strap, thick)
+            baked = bpy.data.meshes.new_from_object(part.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+            try:
+                bm.from_mesh(baked)
+            finally:
+                bpy.data.meshes.remove(baked)
+            _project_uvs(bm, strap_faces, centre, np.cross([0.0, 0.0, 1.0], ahead))
+        total = len(bm.verts)
+
+        def dress(obj: bpy.types.Object, _mesh: bpy.types.Mesh) -> None:
+            obj.vertex_groups.new(name="strap").add(range(strap_verts), 1.0, 'REPLACE')
+            held = obj.vertex_groups.new(name="buckle")
+            if total > strap_verts:
+                held.add(range(strap_verts, total), 1.0, 'REPLACE')
+
+        return _new_object(label, bm.to_mesh, dress)
+    finally:
+        bm.free()
+        _gone(part)
+
+
+def buttons(target: bpy.types.Object, points: Sequence[Sequence[float]], *, radius: float = 0.006,
+            holes: int = 4, mode: str = "JOIN", name: str = "Buttons") -> bpy.types.Object:
+    """
+    Buttons on ``target``: a turned (lathe) button with ``holes`` sewing holes, put with
+    ``agent.insert.place`` at the surface point nearest each of ``points``, standing on the
+    surface normal 1 mm off it.
+
+    :param target: A mesh object, in object mode.
+    :param points: World-space points on or near the surface, one a button (each goes to the
+        surface point nearest it, so a point far off the surface drifts).
+    :param radius: The button's radius; it is 0.4 times that thick.
+    :param holes: 0, or 2 to 8 round a circle 0.3 times the radius out.
+    :param mode: As ``agent.insert`` takes it: ``JOIN`` and ``UNION`` add the buttons to the
+        target (each its own insert id in the face attribute ``agent_insert``); ``SEPARATE`` makes
+        one new object of them all, named ``name`` and parented to the target.
+    :param name: The ``SEPARATE`` object's name (other modes do not use it).
+    :return: The object now holding the buttons: the target, or the new ``SEPARATE`` object.
+    :raises TypeError: If ``target`` is not a mesh object or an argument has the wrong type.
+    :raises ValueError: If ``points`` is empty or a point is not three finite numbers,
+        ``radius`` is not a finite number over 0, ``holes`` is 1 or outside 0 to 8, ``mode`` is not
+        in ``agent.insert.MODES``, ``name`` is empty, or the insert refuses (a target in edit mode).
+    """
+    surface = _mesh_object(target, "target")
+    spots = _points(points, "points")
+    if not len(spots):
+        raise ValueError("points must hold at least one point")
+    size = number(radius, "radius", low=0.0, above=True)
+    count = whole(holes, "holes", low=0, high=_MOST_HOLES)
+    if count == 1:
+        raise ValueError("holes must be 0 or 2 to 8, not 1: a single hole would run down the button's axis")
+    how = _choice(mode, "mode", insert.MODES)
+    label = _name(name)
+    if surface.mode != 'OBJECT':
+        raise ValueError(f"target: {surface.name!r} is in {surface.mode.lower()} mode: leave it first")
+    try:
+        with transaction():
+            part = _button(size, count)
+            try:
+                held = [insert.place(surface, part, point, offset=_BUTTON_LIFT, mode=how,
+                                     name=label if how == "SEPARATE" else None)["object"] for point in spots.tolist()]
+            finally:
+                _gone(part)
+            if how != "SEPARATE":
+                return surface
+            made = [bpy.data.objects[holder] for holder in held]
+            _join(made)
+            return made[0]
+    except RolledBack as rolled:
+        raise rolled.original from None
+
+
+def lace(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 0.03, pattern: str = "SCALLOP",
+         texture_size: int = 512, filepath: str | None = None, name: str = "Lace") -> bpy.types.Object:
+    """
+    Lace trim along ``path``: a strip ``width`` broad hanging from it as ``frill`` hangs (without
+    waves), cut by an alpha-clipped lace texture drawn here.
+
+    :param path: As ``frill`` takes it: points in world space or a mesh or curve object.
+    :param width: The trim's breadth; one repeat of the pattern is as long.
+    :param pattern: ``SCALLOP`` (a net with flowers above a scalloped edge) or ``EYELET`` (cotton
+        cut with eyelets, broderie anglaise).
+    :param texture_size: The square texture's side in pixels, 16 to 4096.
+    :param filepath: Also save the texture here as an 8-bit PNG (the image then loads from it).
+    :param name: The object's, mesh's, material's and image's name; Blender adds ``.001`` and so
+        on when it is taken.
+    :return: A new mesh object in the active collection with the vertex group ``sewn`` and UVs in
+        ``UVMap``: u counts pattern repeats along the path, v runs from 1 at the sewn edge to 0 at
+        the free edge. Its material shows the texture (white thread, alpha where the lace is), cut
+        where the alpha is under 0.5 (EEVEE ``DITHERED``).
+    :raises TypeError: If an argument has the wrong type, or ``path`` is an object that is not a
+        mesh or curve.
+    :raises ValueError: If ``width`` is not a finite number over 0, ``pattern`` is not in
+        ``LACE_PATTERNS``, ``texture_size`` is outside 16 to 4096, ``filepath`` or ``name`` is
+        empty, or ``path`` is not a chain of at least 2 distinct points.
+    """
+    across = number(width, "width", low=0.0, above=True)
+    kind = _choice(pattern, "pattern", LACE_PATTERNS)
+    size = whole(texture_size, "texture_size", low=16, high=4096)
+    target = None if filepath is None else _filepath(filepath)
+    label = _name(name)
+    points, closed = _path(path)
+    pixels = _lace_pixels(kind, size)
+    settings = _Frill(width=across, waves=None, amplitude=0.0, gather=1.0, rows=1, name=label)
+    drop = np.broadcast_to(np.array([0.0, 0.0, -1.0]), points.shape)
+    image: bpy.types.Image | None = None
+    material: bpy.types.Material | None = None
+    obj: bpy.types.Object | None = None
+    try:
+        image = bpy.data.images.new(label, size, size, alpha=True)
+        image.pixels.foreach_set(pixels.ravel())  # pyright: ignore[reportArgumentType]
+        image.update()
+        material = _lace_material(label, image)
+        obj = _strip(settings, points, closed, drop, None, repeat=across)
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        mesh.materials.append(material)
+        if target is not None:
+            saved = write_png(bpy.path.abspath(target), pixels, bit_depth=8)
+            image.source = 'FILE'
+            image.filepath = str(saved)  # frees the buffer: it loads from the file
+    except BaseException:
+        _gone(obj)
+        if material is not None:
+            bpy.data.materials.remove(material)
+        if image is not None:
+            bpy.data.images.remove(image)
+        raise
+    return obj
+
+
+def _rectangle(across: float, tall: float) -> Floats:
+    """A closed profile ``across`` wide (x) and ``tall`` (y), centred on its origin."""
+    return np.array([[-0.5 * across, -0.5 * tall], [0.5 * across, -0.5 * tall], [0.5 * across, 0.5 * tall],
+                     [-0.5 * across, 0.5 * tall]])
+
+
+def _section(co: Floats, edges: Ints, level: float) -> Floats:
+    """Where the mesh's ``edges`` cross the plane z = ``level`` (and its vertices on it), as x, y."""
+    below = co[edges[:, 0], 2] - level
+    above = co[edges[:, 1], 2] - level
+    crossing = below * above < 0.0
+    start, end = co[edges[crossing, 0]], co[edges[crossing, 1]]
+    share = (below[crossing] / (below[crossing] - above[crossing]))[:, None]
+    points = start + share * (end - start)
+    touching = co[np.abs(co[:, 2] - level) <= 1e-9]
+    return np.concatenate([points[:, :2], touching[:, :2]])
+
+
+def _hull(points: Floats) -> Floats:
+    """The convex hull of 2D ``points``, counter-clockwise, without points along its edges."""
+    unique = np.unique(np.round(points, 9), axis=0) if len(points) else points
+    if len(unique) < 3:
+        return unique
+
+    def half(sequence: Floats) -> list[Floats]:
+        chain: list[Floats] = []
+        for point in sequence:
+            while len(chain) >= 2 and float(np.cross(chain[-1] - chain[-2], point - chain[-2])) <= 0.0:
+                _ = chain.pop()
+            chain.append(point)
+        return chain[:-1]
+
+    return np.array(half(unique) + half(unique[::-1])).reshape(-1, 2)
+
+
+def _grown(polygon: Floats, gap: float) -> Floats:
+    """A convex counter-clockwise polygon with every edge moved ``gap`` outward."""
+    ahead = np.roll(polygon, -1, axis=0) - polygon
+    out = np.column_stack([ahead[:, 1], -ahead[:, 0]]) / np.linalg.norm(ahead, axis=1, keepdims=True)
+    before = np.roll(out, 1, axis=0)
+    return polygon + gap * (out + before) / (1.0 + np.einsum("ij,ij->i", out, before))[:, None]
+
+
+def _divided(polygon: Floats, step: float) -> Floats:
+    """A closed polygon with every edge cut into pieces no longer than ``step``."""
+    ahead = np.roll(polygon, -1, axis=0)
+    pieces = np.maximum(1, np.ceil(np.linalg.norm(ahead - polygon, axis=1) / step)).astype(np.int64)
+    return np.concatenate([a + (b - a) * (np.arange(k) / k)[:, None]
+                           for a, b, k in zip(polygon, ahead, pieces.tolist(), strict=True)])
+
+
+def _buckle(kind: str, centre: Floats, facing: Floats, strap: float, thick: float) -> bpy.types.Object:
+    """
+    A buckle frame round a strap ``strap`` tall, standing out from ``centre`` along ``facing``
+    (level), chamfered: a new object in the active collection, its Bevel modifier not applied.
+    """
+    bar = 0.18 * strap
+    inner = np.array([0.4 * strap, 0.5 * strap + 0.1 * bar])
+    outer = inner + bar
+    depth = max(thick, 0.002)
+    if kind == "RECT":
+        shape = np.array([[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]])
+    else:
+        turn = np.linspace(0.0, 2.0 * math.pi, 33)[:-1]
+        shape = np.column_stack([np.cos(turn), np.sin(turn)])
+    along, rise = np.cross([0.0, 0.0, 1.0], facing), np.array([0.0, 0.0, 1.0])
+
+    def fill(mesh: bpy.types.Mesh) -> None:
+        bm = bmesh.new()
+        try:
+            rings = [[bm.verts.new(centre + x * along + y * rise + out * facing) for x, y in shape * radii]
+                     for radii, out in ((outer, 0.0), (outer, depth), (inner, depth), (inner, 0.0))]
+            sides = len(shape)
+            for here, there in zip(rings, rings[1:] + rings[:1], strict=True):
+                for k in range(sides):
+                    _ = bm.faces.new((here[k], here[(k + 1) % sides], there[(k + 1) % sides], there[k]))
+            bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+            bm.to_mesh(mesh)
+        finally:
+            bm.free()
+
+    made = _new_object("_agent_buckle", fill)
+    try:
+        _ = hardsurface.chamfer(made, edges="ANGLE", angle=30.0, width=min(0.3 * bar, 0.3 * depth), segments=2)
+    except BaseException:
+        _gone(made)
+        raise
+    return made
+
+
+def _project_uvs(bm: bmesh.types.BMesh, first: int, centre: Floats, along: Floats) -> None:
+    """UVs for the faces from ``first`` on, projected on the plane of ``along`` and world up at
+    ``centre``, placed right of the UVs before them."""
+    layer = bm.loops.layers.uv.get("UVMap") or bm.loops.layers.uv.new("UVMap")
+    bm.faces.ensure_lookup_table()
+    faces = [bm.faces[k] for k in range(first, len(bm.faces))]
+    before = [corner[layer].uv.x for k in range(first) for corner in bm.faces[k].loops]
+    flat = [[(float((np.array(corner.vert.co) - centre) @ along), corner.vert.co.z - float(centre[2]))
+             for corner in face.loops] for face in faces]
+    if not flat:
+        return
+    low_u = min(u for face in flat for u, _ in face)
+    low_v = min(v for face in flat for _, v in face)
+    shift = (max(before, default=0.0) + 0.1 - low_u, -low_v)
+    for face, uvs in zip(faces, flat, strict=True):
+        for corner, (u, v) in zip(face.loops, uvs, strict=True):
+            corner[layer].uv = (u + shift[0], v + shift[1])
+
+
+def _button(radius: float, holes: int) -> bpy.types.Object:
+    """A button part, base at z = 0 and face up +Z, with its sewing holes cut (a Boolean applied)."""
+    tall = 0.4 * radius
+    profile = [(0.0, 0.0), (0.9 * radius, 0.0), (radius, 0.25 * tall), (radius, 0.7 * tall), (0.88 * radius, tall),
+               (0.72 * radius, 0.85 * tall), (0.0, 0.75 * tall)]
+    part = lathe(profile, segments=24, cap=None, name="_agent_button")
+    if holes == 0:
+        return part
+    cutter: bpy.types.Object | None = None
+    try:
+        ring = 0.3 * radius
+        hole = min(0.12 * radius, 0.4 * ring * math.sin(math.pi / holes))
+
+        def fill(mesh: bpy.types.Mesh) -> None:
+            bm = bmesh.new()
+            try:
+                for k in range(holes):
+                    angle = 2.0 * math.pi * (k + 0.5) / holes
+                    _ = bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=12, radius1=hole,
+                                              radius2=hole, depth=3.0 * tall,
+                                              matrix=Matrix.Translation((ring * math.cos(angle),
+                                                                         ring * math.sin(angle), 0.5 * tall)))
+                bm.to_mesh(mesh)
+            finally:
+                bm.free()
+
+        cutter = _new_object("_agent_button_holes", fill)
+        modifier = part.modifiers.new("Holes", 'BOOLEAN')
+        assert isinstance(modifier, bpy.types.BooleanModifier)
+        modifier.operation = 'DIFFERENCE'
+        modifier.solver = 'EXACT'
+        modifier.object = cutter
+        baked = bpy.data.meshes.new_from_object(part.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+        plain = part.data
+        part.data = baked
+        part.modifiers.remove(modifier)
+        if isinstance(plain, bpy.types.Mesh):
+            bpy.data.meshes.remove(plain)
+    except BaseException:
+        _gone(part)
+        raise
+    finally:
+        _gone(cutter)
+    return part
+
+
+def _join(objects: list[bpy.types.Object]) -> None:
+    """Join ``objects`` into the first."""
+    if len(objects) < 2:
+        return
+    first = objects[0]
+    with bpy.context.temp_override(active_object=first, object=first, selected_objects=objects,
+                                   selected_editable_objects=objects):
+        result = bpy.ops.object.join()
+    if 'FINISHED' not in result:
+        raise RuntimeError(f"joining the buttons into {first.name!r} failed")
+
+
+def _lace_material(name: str, image: bpy.types.Image) -> bpy.types.Material:
+    """The texture's colour, cut where its alpha is under 0.5 (EEVEE dithered), both sides drawn."""
+    material = bpy.data.materials.new(name)
+    try:
+        material.use_nodes = True
+        tree = material.node_tree
+        assert tree is not None
+        nodes, links = tree.nodes, tree.links
+        nodes.clear()
+        picture = nodes.new("ShaderNodeTexImage")
+        picture.image = image  # pyright: ignore[reportAttributeAccessIssue]
+        clip = nodes.new("ShaderNodeMath")
+        clip.operation = 'GREATER_THAN'  # pyright: ignore[reportAttributeAccessIssue]
+        clip.inputs[1].default_value = 0.4999  # pyright: ignore[reportAttributeAccessIssue]
+        shader = nodes.new("ShaderNodeBsdfPrincipled")
+        output = nodes.new("ShaderNodeOutputMaterial")
+        _ = links.new(picture.outputs["Color"], shader.inputs["Base Color"])
+        _ = links.new(picture.outputs["Alpha"], clip.inputs[0])
+        _ = links.new(clip.outputs["Value"], shader.inputs["Alpha"])
+        _ = links.new(shader.outputs["BSDF"], output.inputs["Surface"])
+        material.surface_render_method = 'DITHERED'
+        material.use_backface_culling = False
+    except BaseException:
+        bpy.data.materials.remove(material)
+        raise
+    return material
+
+
+def _lace_pixels(pattern: str, size: int) -> npt.NDArray[np.float32]:
+    """
+    One tile of lace, RGBA, bottom row first: white thread, alpha 0 in the holes (edges softened
+    over a pixel). The free edge is at the bottom, the sewn edge at the top; it repeats left to right.
+    """
+    centres = (np.arange(size) + 0.5) / size
+    x, y = np.meshgrid(centres, centres)
+    thread = _scallop_lace(x, y) if pattern == "SCALLOP" else _eyelet_lace(x, y)
+    pixels = np.ones((size, size, 4), dtype=np.float32)
+    pixels[..., 3] = np.clip(0.5 + thread * size, 0.0, 1.0)
+    return pixels
+
+
+def _disc(x: Floats, y: Floats, cx: float, cy: float, radius: float) -> Floats:
+    """How far inside a circle each point is (negative outside), the tile repeating along x."""
+    return radius - np.hypot((x - cx + 0.5) % 1.0 - 0.5, y - cy)
+
+
+def _oval(x: Floats, y: Floats, cx: float, cy: float, rx: float, ry: float) -> Floats:
+    """About how far inside an ellipse each point is (negative outside), repeating along x."""
+    return (1.0 - np.hypot(((x - cx + 0.5) % 1.0 - 0.5) / rx, (y - cy) / ry)) * min(rx, ry)
+
+
+def _scallop_lace(x: Floats, y: Floats) -> Floats:
+    """How far into the thread each point is (tile widths, negative in holes): a diamond net with
+    two six-petalled rosettes, a solid band along the top, and two scallops along the bottom edged
+    with a solid border."""
+    edge = np.maximum.reduce([y - 0.3, _disc(x, y, 0.25, 0.3, 0.25), _disc(x, y, 0.75, 0.3, 0.25)])
+    cells = 8.0 * math.sqrt(2.0)
+
+    def lines(t: Floats) -> Floats:
+        part = t % 1.0
+        return np.minimum(part, 1.0 - part) / cells
+
+    net = 0.012 - np.minimum(lines(8.0 * (x + y)), lines(8.0 * (x - y)))
+    border = [np.minimum(np.minimum(_disc(x, y, cx, 0.3, 0.25), -_disc(x, y, cx, 0.3, 0.2)), 0.3 - y)
+              for cx in (0.25, 0.75)]
+    rosettes: list[Floats] = []
+    for cx in (0.0, 0.5):
+        petals = [_disc(x, y, cx + 0.055 * math.cos(k * math.pi / 3.0), 0.6 + 0.055 * math.sin(k * math.pi / 3.0),
+                        0.017) for k in range(6)]
+        rosettes.append(np.minimum(_disc(x, y, cx, 0.6, 0.09), -np.maximum.reduce([_disc(x, y, cx, 0.6, 0.025), *petals])))
+    return np.minimum(np.maximum.reduce([net, y - 0.84, 0.018 - np.abs(y - 0.3), *border, *rosettes]), edge)
+
+
+def _eyelet_lace(x: Floats, y: Floats) -> Floats:
+    """How far into the cotton each point is (tile widths, negative in holes): big oval eyelets,
+    small round ones and a row of pinholes, above four small scallops."""
+    edge = np.maximum.reduce([y - 0.25, *(_disc(x, y, (k + 0.5) / 4.0, 0.25, 0.125) for k in range(4))])
+    holes = [_oval(x, y, cx, 0.55, 0.13, 0.19) for cx in (0.25, 0.75)]
+    holes += [_disc(x, y, cx, cy, 0.045) for cx in (0.0, 0.5) for cy in (0.4, 0.7)]
+    holes += [_disc(x, y, cx, 0.55, 0.06) for cx in (0.0, 0.5)]
+    holes += [_disc(x, y, (k + 0.5) / 8.0, 0.86, 0.018) for k in range(8)]
+    holes += [_disc(x, y, (k + 0.5) / 4.0, 0.25, 0.04) for k in range(4)]
+    return np.minimum(edge, -np.maximum.reduce(holes))

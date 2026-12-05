@@ -4,11 +4,12 @@
 
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
-"""Garment details: ``agent.garment.details`` pleated skirts, frills and ruffles on garment edges."""
+"""Garment details: ``agent.garment.details`` pleated skirts, frills, ruffles, bows, belts, buttons and lace."""
 
 import math
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any, override
 
 import agent
@@ -17,6 +18,8 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from agent.garment import details
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 Floats = npt.NDArray[np.float64]
 
@@ -239,6 +242,193 @@ class FrillTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "rows"):
                 _ = call()
         self.assertEqual(counts(), before)
+
+
+def members(obj: bpy.types.Object, group_name: str) -> npt.NDArray[np.int64]:
+    """The vertices in ``group_name`` at full weight."""
+    group = obj.vertex_groups[group_name]
+    return np.array(sorted(v.index for v in mesh_of(obj).vertices for g in v.groups
+                           if g.group == group.index and g.weight == 1.0), dtype=np.int64)
+
+
+def nearest(points: Floats, others: Floats) -> Floats:
+    """Each point's distance to the nearest of ``others``."""
+    return np.array([float(np.linalg.norm(others - p, axis=1).min()) for p in points])
+
+
+def bow_frame(normal: Sequence[float], up: Sequence[float]) -> tuple[Floats, Floats, Floats]:
+    """The bow's right, up and normal, as ``details.bow`` takes its normal and up."""
+    n = np.array(normal, dtype=np.float64)
+    n /= np.linalg.norm(n)
+    u = np.array(up, dtype=np.float64)
+    u -= (u @ n) * n
+    u /= np.linalg.norm(u)
+    return np.cross(u, n), u, n
+
+
+class OutfitDetailTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_belt_around_body(self) -> None:
+        bpy.ops.mesh.primitive_cylinder_add(vertices=64, radius=0.15, depth=1.0, location=(0.0, 0.0, 1.0))
+        body = bpy.context.active_object
+        assert body is not None
+        before = counts()
+        belt = details.belt(body, height=1.0, width=0.04, thickness=0.004, offset=0.003)
+        self.assertEqual(belt.name, "Belt")
+        self.assertEqual(counts(), (before[0] + 1, before[1] + 1), "one new object and mesh, nothing left over")
+        co = world_co(belt)
+        strap, buckle = members(belt, "strap"), members(belt, "buckle")
+        self.assertEqual(len(set(strap.tolist()) & set(buckle.tolist())), 0)
+        self.assertEqual(len(strap) + len(buckle), len(co))
+        radius = np.hypot(co[strap, 0], co[strap, 1])
+        inner = radius < 0.155
+        self.assertEqual(2 * int(inner.sum()), len(strap), "the strap's inner face holds half its vertices")
+        np.testing.assert_allclose(radius[inner], 0.15 + 0.003, atol=0.001)
+        np.testing.assert_allclose(radius[~inner], 0.15 + 0.003 + 0.004, atol=0.001)
+        np.testing.assert_allclose(co[strap, 2], 1.0, atol=0.02 + 1e-6)
+        centre = co[buckle].mean(axis=0)
+        self.assertLess(float(centre[1]), float(co[strap, 1].min()), "the buckle sits in front, furthest along -Y")
+        self.assertAlmostEqual(float(centre[0]), 0.0, delta=0.001)
+        self.assertAlmostEqual(float(centre[2]), 1.0, delta=0.001)
+        self.assertEqual(len(belt.modifiers), 0, "the buckle's chamfer is applied")
+
+        # A round buckle facing +X; no buckle at all.
+        round_belt = details.belt(body, height=0.8, buckle="ROUND", forward=(1.0, 0.0, 0.0))
+        rco = world_co(round_belt)
+        rcentre = rco[members(round_belt, "buckle")].mean(axis=0)
+        self.assertGreater(float(rcentre[0]), float(rco[members(round_belt, "strap"), 0].max()))
+        plain = details.belt(body, height=1.2, buckle=None)
+        self.assertEqual(len(members(plain, "buckle")), 0)
+
+        empty = bpy.data.objects.new("Empty", None)
+        before = counts()
+        for kwargs, word in (({"height": 3.0}, "height"), ({"height": 1.0, "buckle": "STAR"}, "buckle"),
+                             ({"height": 1.0, "width": 0.0}, "width"), ({"height": 1.0, "offset": -0.01}, "offset"),
+                             ({"height": 1.0, "forward": (0.0, 0.0, 1.0)}, "forward")):
+            with self.assertRaisesRegex(ValueError, word, msg=str(kwargs)):
+                _ = details.belt(body, **kwargs)  # pyright: ignore[reportArgumentType]
+        with self.assertRaises(TypeError):
+            _ = details.belt(empty, height=1.0)
+        self.assertEqual(counts(), before)
+
+    def test_bow_symmetric(self) -> None:
+        for location, normal, up in (((0.1, -0.2, 1.3), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0)),
+                                     ((0.0, 0.0, 0.0), (1.0, -1.0, 0.2), (0.0, 0.3, 1.0))):
+            bow = details.bow(location, normal=normal, up=up)
+            right, upward, front = bow_frame(normal, up)
+            co = world_co(bow) - np.array(location)
+            mirrored = co - 2.0 * (co @ right)[:, None] * right
+            self.assertLess(float(nearest(mirrored, co).max()), 1e-4, f"mirrored across its up axis ({normal})")
+            across = co @ right
+            self.assertAlmostEqual(float(np.ptp(across)), 0.08, delta=0.006, msg="width")
+            self.assertLess(float(np.ptp(co @ front)), 0.05, "a bow lies near its plane")
+            self.assertLess(float((co @ upward).min()), -0.04, "the tails hang below the knot")
+        self.assertEqual(bow.name, "Bow.001")
+        self.assertTrue((face_sizes(bow) >= 3).all())
+
+        single = details.bow((0.0, 0.0, 0.0), tails=1)
+        sco = world_co(single)
+        self.assertLess(float(nearest(sco * np.array([-1.0, 1.0, 1.0]), sco).max()), 1e-4)
+        none = details.bow((0.0, 0.0, 0.0), tails=0)
+        self.assertGreater(float(world_co(none)[:, 2].min()), -0.03, "no tails: nothing hangs")
+
+        before = counts()
+        for kwargs, word in (({"width": 0.0}, "width"), ({"tails": 5}, "tails"), ({"normal": (0, 0, 0)}, "normal"),
+                             ({"up": (0.0, -2.0, 0.0)}, "up"), ({"thickness": 0.05}, "thickness"),
+                             ({"loop_height": -1.0}, "loop_height"), ({"name": ""}, "name")):
+            with self.assertRaisesRegex(ValueError, word, msg=str(kwargs)):
+                _ = details.bow((0.0, 0.0, 0.0), **kwargs)  # pyright: ignore[reportArgumentType]
+        self.assertEqual(counts(), before)
+
+    def test_buttons(self) -> None:
+        bpy.ops.mesh.primitive_uv_sphere_add(radius=0.2, segments=48, ring_count=24)
+        body = bpy.context.active_object
+        assert body is not None
+        surface = BVHTree.FromObject(body, bpy.context.evaluated_depsgraph_get())
+        own = len(mesh_of(body).polygons)
+        points = [(0.0, -0.3, z) for z in (-0.1, -0.05, 0.0, 0.05, 0.1)]
+        held = details.buttons(body, points, radius=0.006, holes=4)
+        self.assertEqual(held, body)
+        ids = face_ints(body, "agent_insert")
+        self.assertTrue((ids[:own] == 0).all())
+        made = sorted(set(ids[own:].tolist()))
+        self.assertEqual(len(made), 5, "a button a point")
+        mesh = mesh_of(body)
+        co = world_co(body)
+        corners = np.zeros(len(mesh.loops), dtype=np.int64)
+        mesh.loops.foreach_get("vertex_index", corners)
+        sizes = face_sizes(body)
+        starts = np.concatenate([[0], np.cumsum(sizes)[:-1]])
+        corner_face = np.repeat(np.arange(len(sizes)), sizes)
+        following = np.arange(len(corners)) + 1
+        following[starts + sizes - 1] = starts
+        sides = np.sort(np.stack([corners, corners[following]], axis=1), axis=1)
+        for button in made:
+            mine = ids[corner_face] == button
+            verts = np.unique(corners[mine])
+            gaps = [float(surface.find_nearest(Vector(co[v].tolist()))[3] or 0.0) for v in verts.tolist()]
+            self.assertAlmostEqual(min(gaps), 0.001, delta=0.0002, msg=f"button {button} 1 mm off the surface")
+            euler = len(verts) - len(np.unique(sides[mine], axis=0)) + int((ids == button).sum())
+            self.assertEqual(euler, 2 - 2 * 4, "a closed button with 4 holes")
+
+        # SEPARATE: one new object holding them all, parented to the target.
+        separate = details.buttons(body, points[:3], holes=2, mode="SEPARATE", name="Studs")
+        self.assertEqual(separate.name, "Studs")
+        self.assertEqual(separate.parent, body)
+        self.assertEqual(len(set(face_ints(separate, "agent_insert").tolist())), 3)
+
+        before, faces_before = counts(), len(mesh_of(body).polygons)
+        for args, kwargs, word in ((([(0.0, 0.0)],), {}, "points"), (([],), {}, "points"),
+                                   ((points,), {"holes": 1}, "holes"), ((points,), {"radius": 0.0}, "radius"),
+                                   ((points,), {"mode": "GLUE"}, "mode")):
+            with self.assertRaisesRegex(ValueError, word, msg=str(kwargs)):
+                _ = details.buttons(body, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+        self.assertEqual((counts(), len(mesh_of(body).polygons)), (before, faces_before))
+
+    def test_lace_alpha(self) -> None:
+        for pattern in details.LACE_PATTERNS:
+            lace = details.lace([(0.0, 0.0, 0.0), (0.3, 0.0, 0.0)], width=0.03, pattern=pattern, texture_size=256)
+            material = lace.active_material
+            assert material is not None and material.node_tree is not None
+            self.assertEqual(material.surface_render_method, 'DITHERED')
+            image = next(n.image for n in material.node_tree.nodes if isinstance(n, bpy.types.ShaderNodeTexImage))
+            assert image is not None
+            size = np.zeros(2, dtype=np.int32)
+            image.size.foreach_get(size)
+            self.assertEqual(size.tolist(), [256, 256])
+            pixels = np.zeros(256 * 256 * 4, dtype=np.float32)
+            image.pixels.foreach_get(pixels)
+            alpha = pixels.reshape(256, 256, 4)[..., 3]
+            share = float((alpha == 0.0).mean())
+            self.assertTrue(0.3 <= share <= 0.7, f"{pattern}: {share:.2f} of the lace is holes")
+            np.testing.assert_allclose(alpha[:, 0], alpha[:, -1], atol=0.51, err_msg="tiles left to right")
+            mesh = mesh_of(lace)
+            uv = np.zeros(len(mesh.loops) * 2)
+            mesh.uv_layers["UVMap"].uv.foreach_get("vector", uv)
+            uv = uv.reshape(-1, 2)
+            self.assertAlmostEqual(float(uv[:, 1].min()), 0.0, places=6)
+            self.assertAlmostEqual(float(uv[:, 1].max()), 1.0, places=6)
+            self.assertAlmostEqual(float(uv[:, 0].max()), 0.3 / 0.03, places=4, msg="a repeat a width along")
+
+        path = Path(bpy.app.tempdir) / "agent_lace_test.png"
+        saved = details.lace([(0.0, 0.0, 0.0), (0.1, 0.0, 0.0)], filepath=str(path))
+        material = saved.active_material
+        assert material is not None and material.node_tree is not None
+        image = next(n.image for n in material.node_tree.nodes if isinstance(n, bpy.types.ShaderNodeTexImage))
+        assert image is not None
+        self.assertEqual(image.source, 'FILE')
+        self.assertTrue(path.is_file())
+        path.unlink()
+
+        before = (counts(), len(bpy.data.images), len(bpy.data.materials))
+        for kwargs, word in (({"pattern": "LEAF"}, "pattern"), ({"texture_size": 8}, "texture_size"),
+                             ({"width": 0.0}, "width"), ({"name": ""}, "name")):
+            with self.assertRaisesRegex(ValueError, word, msg=str(kwargs)):
+                _ = details.lace([(0.0, 0.0, 0.0), (0.1, 0.0, 0.0)], **kwargs)  # pyright: ignore[reportArgumentType]
+        self.assertEqual((counts(), len(bpy.data.images), len(bpy.data.materials)), before)
 
 
 if __name__ == "__main__":
