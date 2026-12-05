@@ -23,6 +23,7 @@ from mathutils.bvhtree import BVHTree
 
 from .._numbers import finite, shown
 from .._result import returns
+from ..parts import has_parts, transfer
 from ._records import owned
 
 __all__ = (
@@ -315,7 +316,8 @@ def make_lods(
     Each level records ``agent_lod``: ``of`` (LOD0's name), ``level``, ``triangles``, ``ratio``
     (asked), ``screen_size``, ``seams`` and ``lost_attributes`` (the mesh's attributes the level
     lacks; LOD0's is empty). A level keeps its source's ``agent.toon`` settings (it shades the
-    same in the TOON view); LOD0's other records (collision, sockets) stay LOD0's.
+    same in the TOON view); LOD0's other records (collision, sockets) stay LOD0's. A level keeps
+    LOD0's parts (``agent.parts``): each of its faces takes the part of LOD0's nearest face.
 
     :param ratios: Shares of LOD0's triangles, the first 1.0, falling.
     :param screen_sizes: The screen size (share of the screen's height, as Unreal measures it) below
@@ -341,6 +343,7 @@ def make_lods(
     _remove_old(obj)
     seams = _seam_vertices(mesh)
     carry = shape_keys and mesh.shape_keys is not None
+    with_parts = has_parts(obj)
     surface = _Surface(mesh) if carry else None
     chain = [obj]
     made: list[bpy.types.Object] = []
@@ -374,6 +377,8 @@ def make_lods(
                 del lod[key]  # LOD0's own records (collision, sockets) are not the level's
             if surface is not None:
                 surface.carry(lod)
+            if with_parts:  # decimation blends the ids at part borders: take each face's from LOD0
+                _ = transfer(obj, lod)
             lod["agent_lod"] = {"of": obj.name, "level": level, "triangles": triangle_count(reduced), "ratio": ratio,
                                 "screen_size": size, "seams": how, "lost_attributes": _lost_attributes(mesh, reduced)}
             chain.append(lod)

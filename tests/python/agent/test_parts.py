@@ -1,0 +1,151 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""Part ids (``agent.parts``): stamping and reading parts, and parts surviving joins, LODs and HLODs."""
+
+import unittest
+from typing import Any, override
+
+import bmesh
+import bpy
+import numpy as np
+from agent import parts
+from agent.export import hlod, lod
+
+
+def cube(name: str, *, location: tuple[float, float, float] = (0.0, 0.0, 0.0),
+         scale: tuple[float, float, float] = (1.0, 1.0, 1.0), cuts: int = 0) -> bpy.types.Object:
+    """A cube of side 2 at ``location``, its edges cut ``cuts`` times, in the scene."""
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    try:
+        _ = bmesh.ops.create_cube(bm, size=2.0)
+        if cuts:
+            _ = bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=cuts, use_grid_fill=True)
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = location
+    obj.scale = scale
+    scene = bpy.context.scene
+    assert scene is not None
+    scene.collection.objects.link(obj)
+    bpy.context.view_layer.update()
+    return obj
+
+
+def mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
+    assert isinstance(obj.data, bpy.types.Mesh)
+    return obj.data
+
+
+def facing_up(obj: bpy.types.Object) -> list[int]:
+    return [p.index for p in mesh_of(obj).polygons if p.normal.z > 0.9]
+
+
+def group_vertices(obj: bpy.types.Object, name: str) -> set[int]:
+    group = obj.vertex_groups[name]
+    return {v.index for v in mesh_of(obj).vertices for g in v.groups if g.group == group.index and g.weight == 1.0}
+
+
+def by_name(obj: bpy.types.Object) -> dict[str, dict[str, Any]]:
+    return {part["name"]: part for part in parts.summary(obj)["parts"]}
+
+
+class PartsTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_stamp_and_query(self) -> None:
+        obj = cube("Box", scale=(2.0, 1.0, 1.0))
+        top = facing_up(obj)
+        self.assertEqual(parts.stamp(obj, "sides"), 1)
+        self.assertEqual(parts.stamp(obj, "top", top, kind="cap"), 2)
+        found = parts.summary(obj)
+        self.assertEqual(found["unassigned"], 0)
+        named = by_name(obj)
+        self.assertEqual(sorted(named), ["sides", "top"])
+        self.assertEqual((named["top"]["id"], named["top"]["kind"], named["top"]["faces"]), (2, "cap", 1))
+        self.assertIsNone(named["sides"]["kind"])
+        self.assertAlmostEqual(named["top"]["area"], 8.0, places=5)  # world space: x scaled by 2
+        self.assertAlmostEqual(named["sides"]["area"], 32.0, places=5)
+        np.testing.assert_allclose(named["top"]["bbox"], [[-2.0, -1.0, 1.0], [2.0, 1.0, 1.0]], atol=1e-6)
+        # The vertex groups: a vertex on the border is in both parts' groups.
+        self.assertEqual(len(group_vertices(obj, "part:top")), 4)
+        self.assertEqual(len(group_vertices(obj, "part:sides")), 8)
+        self.assertEqual(parts.faces_of(obj, "top").tolist(), top)
+        self.assertEqual(int(parts.mask(obj, "top").sum()), 1)
+        self.assertEqual(int(parts.mask(obj, "top", grow=1).sum()), 5)  # the top and the four sides round it
+        self.assertEqual(int(parts.mask(obj, "top", domain="POINT").sum()), 4)
+        self.assertEqual(int(parts.mask(obj, "top", domain="POINT", grow=1).sum()), 8)
+        with self.assertRaisesRegex(ValueError, "part"):
+            _ = parts.stamp(obj, "Bad Name")
+        with self.assertRaisesRegex(ValueError, "part"):
+            _ = parts.faces_of(obj, "lid")
+        with self.assertRaisesRegex(ValueError, "domain"):
+            _ = parts.mask(obj, "top", domain="EDGE")
+        # Re-stamping moves faces; a part left with none is dropped, its group with it.
+        _ = parts.stamp(obj, "top", parts.faces_of(obj, "sides"))
+        self.assertEqual(sorted(by_name(obj)), ["top"])
+        self.assertNotIn("part:sides", obj.vertex_groups)
+        _ = parts.stamp(obj, "sides", [p.index for p in mesh_of(obj).polygons if p.normal.z < 0.9])
+        parts.rename(obj, "top", "lid")
+        self.assertEqual(sorted(by_name(obj)), ["lid", "sides"])
+        self.assertIn("part:lid", obj.vertex_groups)
+        self.assertNotIn("part:top", obj.vertex_groups)
+        with self.assertRaisesRegex(ValueError, "sides"):
+            parts.rename(obj, "lid", "sides")  # taken
+        shell = parts.merge(obj, ["lid", "sides"], "shell")
+        self.assertEqual([(p["id"], p["name"], p["faces"]) for p in parts.summary(obj)["parts"]], [(shell, "shell", 6)])
+
+    def test_table_mismatch_named(self) -> None:
+        obj = cube("Box")
+        _ = parts.stamp(obj, "sides")
+        _ = parts.stamp(obj, "top", facing_up(obj))
+        del mesh_of(obj)[parts.TABLE_PROPERTY]["2"]
+        with self.assertRaisesRegex(ValueError, "agent_part"):
+            _ = parts.summary(obj)
+
+    def test_parts_survive_join_and_lods(self) -> None:
+        a = cube("A")
+        _ = parts.stamp(a, "sides")
+        _ = parts.stamp(a, "top", facing_up(a))
+        b = cube("B", location=(5.0, 0.0, 0.0))
+        _ = parts.stamp(b, "base")
+        _ = parts.stamp(b, "lid", facing_up(b))
+        joined = parts.join([a, b], name="Pair")
+        self.assertIs(joined, a)
+        self.assertEqual(joined.name, "Pair")
+        self.assertNotIn("B", bpy.data.objects)
+        named = by_name(joined)
+        self.assertEqual(sorted(named), ["base", "lid", "sides", "top"])
+        self.assertEqual(named["lid"]["faces"], 1)
+        self.assertAlmostEqual(float(named["lid"]["bbox"][0][0]), 4.0, places=5)  # B's faces, where B was
+        # LODs keep the parts: the same names, each covering nearly all of its area.
+        dense = cube("Dense", cuts=6)
+        _ = parts.stamp(dense, "sides")
+        _ = parts.stamp(dense, "top", facing_up(dense))
+        chain = lod.make_lods(dense, ratios=(1.0, 0.5, 0.25))
+        source, reduced = by_name(dense), by_name(chain[2])
+        self.assertEqual(sorted(reduced), sorted(source))
+        for name, part in source.items():
+            self.assertGreater(reduced[name]["area"], 0.95 * part["area"], name)
+        self.assertEqual(len(group_vertices(chain[2], "part:top")) > 0, True)
+
+    def test_parts_survive_hlod(self) -> None:
+        a = cube("A")
+        _ = parts.stamp(a, "sides")
+        _ = parts.stamp(a, "top", facing_up(a))
+        b = cube("B", location=(4.0, 0.0, 0.0))
+        _ = parts.stamp(b, "crate")
+        proxy = hlod.merge_proxy([a, b], ratio=0.5, bake_size=64)
+        self.assertEqual(sorted(by_name(proxy)), ["crate", "sides", "top"])
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

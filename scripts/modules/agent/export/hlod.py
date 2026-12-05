@@ -26,6 +26,7 @@ import numpy.typing as npt
 
 from .._numbers import number, shown, whole
 from ..checkpoint import RolledBack, transaction
+from ..parts import assign, has_parts, labels, transfer
 from ..uv import unwrap
 from .lod import triangle_count
 
@@ -95,12 +96,14 @@ def _array(collection: Any, attribute: str, count: int, dtype: npt.DTypeLike) ->
 
 
 def _joined(objects: Sequence[bpy.types.Object], depsgraph: bpy.types.Depsgraph, made: list[bpy.types.ID]
-            ) -> bpy.types.Mesh:
+            ) -> tuple[bpy.types.Mesh, list[str | None]]:
     """
     One world-space mesh of the objects, for baking from: their material slots one after another,
     each object's active UV map in the active map (so a material without a UV Map node reads the
-    UVs it reads on its own object), and their other UV maps by name.
+    UVs it reads on its own object), and their other UV maps by name. With it, each of its faces'
+    part name (``agent.parts``; None for none).
     """
+    names: list[str | None] = []
     co: list[np.ndarray] = []
     corner_verts: list[np.ndarray] = []
     sizes: list[np.ndarray] = []
@@ -113,6 +116,7 @@ def _joined(objects: Sequence[bpy.types.Object], depsgraph: bpy.types.Depsgraph,
         mesh = _world_mesh(obj, depsgraph)
         made.append(mesh)
         verts, loops, faces = len(mesh.vertices), len(mesh.loops), len(mesh.polygons)
+        names += labels(obj, mesh=mesh) if has_parts(obj) else [None] * faces
         co.append(_array(mesh.vertices, "co", verts * 3, np.float32))
         corner_verts.append(_array(mesh.loops, "vertex_index", loops, np.int32) + vertices)
         sizes.append(_array(mesh.polygons, "loop_total", faces, np.int32))
@@ -149,7 +153,7 @@ def _joined(objects: Sequence[bpy.types.Object], depsgraph: bpy.types.Depsgraph,
         layer.uv.foreach_set("vector", full)
     joined.uv_layers.active_index = 0
     joined.update(calc_edges=True)
-    return joined
+    return joined, names
 
 
 def _area(mesh: bpy.types.Mesh) -> float:
@@ -242,7 +246,8 @@ def merge_proxy(objects: Sequence[bpy.types.Object], *, ratio: float = 0.1, bake
     "source_triangles"}). Its object and mesh are named ``name`` the Blender way (``HLOD.001``
     when taken). The voxels are at most a quarter of the thinnest object's smallest extent, so thin
     pieces keep their shape (an extent under a thousandth of the cluster's largest counts as flat).
-    The objects should be closed: an open sheet or a flat piece drops out.
+    The objects should be closed: an open sheet or a flat piece drops out. When the objects have
+    parts (``agent.parts``), each proxy face takes the part of the nearest source face.
 
     :param objects: The mesh objects it stands in for.
     :param ratio: Its triangles as a share of theirs, over 0 to 1.
@@ -284,7 +289,7 @@ def _build(sources: list[bpy.types.Object], share: float, size: int, name: str, 
     temp: bpy.types.Object | None = None
     try:
         depsgraph = bpy.context.evaluated_depsgraph_get()
-        source = _joined(sources, depsgraph, made)
+        source, names = _joined(sources, depsgraph, made)
         have = triangle_count(source)
         budget = max(4, round(share * have))
         extents = [d for obj in sources for d in obj.evaluated_get(depsgraph).dimensions]
@@ -305,6 +310,9 @@ def _build(sources: list[bpy.types.Object], share: float, size: int, name: str, 
         scene = bpy.context.scene
         assert scene is not None
         scene.collection.objects.link(temp)
+        if any(names):  # the proxy's faces take the parts of the sources' nearest faces
+            _ = assign(temp, names)
+            _ = transfer(temp, proxy)
         baked = _texture_module().transfer(temp, proxy, size=size, out_dir=str(staging))
         proxy[HLOD_RECORD] = {"sources": [obj.name for obj in sources], "ratio": share,
                               "triangles": triangle_count(mesh), "source_triangles": have}
