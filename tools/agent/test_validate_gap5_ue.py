@@ -78,7 +78,7 @@ OPAQUE: dict[str, Any] = {"masked": False, "clip": None}
 
 def import_report(slots: list[tuple[str, str, str]], band_rim: float = 0.7, band_entry: dict[str, Any] | None = None,
                   cuts: dict[str, dict[str, Any]] | None = None, head_entry: dict[str, Any] | None = None,
-                  uv: dict[str, int] | None = None) -> list[dict[str, Any]]:
+                  uv: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     entry = BAND_ENTRY if band_entry is None else band_entry
     head = HEAD_ENTRY if head_entry is None else head_entry
     band = {**entry, "scalars": {**entry["scalars"], "Rim": band_rim}}
@@ -95,7 +95,7 @@ def import_report(slots: list[tuple[str, str, str]], band_rim: float = 0.7, band
              "mesh": {"materials": [path.format(m) for _, m, _ in slots],
                       "overlays": [path.format(o) for _, _, o in slots],
                       "slots": [{"name": n, "material": path.format(m), "overlay": path.format(o)} for n, m, o in slots],
-                      "uv": {"channels": 2, "lightmap": 1} if uv is None else uv}}]
+                      "uv": {"channels": 2, "lightmap": 1, "written": [1]} if uv is None else uv}}]
 
 
 GOOD_SLOTS = [("AgentToon_AnimeHead", "MI_AgentHead", "MI_AgentHead_Outline"),
@@ -157,8 +157,10 @@ class VerdictTest(unittest.TestCase):
                                     step.problems)
 
     def test_toon_uv_channels_survive(self) -> None:
-        """Every UV channel an instance reads (face mask, highlight, alpha) is on the mesh and is not
-        the lightmap's: a re-import kept an older, lower lightmap channel over the face mask."""
+        """Every UV channel an instance reads (face mask, highlight, alpha) is on the mesh and no
+        lightmap UVs are generated into it: a re-import kept an older, lower lightmap channel over
+        the face mask. The mesh's lightmap index alone is not checked: past Lightmass's 4 channels
+        Unreal clamps it to 3 whatever the script sets (the Phase B fix's Unreal run)."""
         def channels(entry: dict[str, Any], **uv: float) -> dict[str, Any]:
             return {**entry, "scalars": {**entry["scalars"], **uv}}
 
@@ -166,12 +168,15 @@ class VerdictTest(unittest.TestCase):
         band = channels(BAND_ENTRY, HighlightUV=1.0, AlphaUV=3.0)
         contract = {**TWO, "scalars": head["scalars"],
                     "materials": {"AgentToon_AnimeHead": head, "AgentToon_Band.001": band}}
-        for uv, expected in (
-            ({"channels": 4, "lightmap": 4}, None),
-            ({"channels": 4, "lightmap": 2}, "MI_AgentHead's FaceMaskUV"),
-            ({"channels": 4, "lightmap": 1}, "MI_AgentHead_Band_001's HighlightUV"),
-            ({"channels": 3, "lightmap": 3}, "MI_AgentHead_Band_001's AlphaUV"),
-        ):
+        cases: list[tuple[dict[str, Any], str | None]] = [
+            ({"channels": 4, "lightmap": 3, "written": []}, None),
+            ({"channels": 5, "lightmap": 3, "written": [5]}, None),
+            ({"channels": 4, "lightmap": 2, "written": [2]}, "MI_AgentHead's FaceMaskUV"),
+            ({"channels": 4, "lightmap": 3, "written": [1, 4]}, "MI_AgentHead_Band_001's HighlightUV"),
+            ({"channels": 3, "lightmap": 3, "written": [3]}, "MI_AgentHead_Band_001's AlphaUV"),
+            ({"channels": 4, "lightmap": 3}, "MI_AgentHead's FaceMaskUV"),  # no report of what is written
+        ]
+        for uv, expected in cases:
             with self.subTest(uv=uv):
                 step = Step("import")
                 check_import(step, import_report(GOOD_SLOTS, band_entry=band, head_entry=head, uv=uv), contract,

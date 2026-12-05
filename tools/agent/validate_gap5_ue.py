@@ -319,7 +319,8 @@ def check_import(step: Step, reports: list[dict[str, Any]], contract: Mapping[st
     contract's ``materials`` names (MI_<NAME> for a slot it does not name), each instance with
     its entry's values and, where its alpha cuts (``AlphaFromAttribute``, ``AlphaFromBaseColor``),
     blend mode Masked at clip 0.5 (otherwise not Masked); every UV channel an instance reads
-    (``_UV_SCALARS``) is on the mesh and is not the one Unreal put its lightmap on."""
+    (``_UV_SCALARS``) is on the mesh and none of its LODs generates lightmap UVs into it (the
+    mesh's lightmap index alone is not checked: past Lightmass's 4 channels Unreal clamps it to 3)."""
     found = [r for r in reports if r.get("step") == "import"]
     if not step.need(bool(found) and "error" not in found[-1],
                      f"the import failed: {found[-1].get('error') if found else 'no report'}"):
@@ -362,11 +363,13 @@ def check_import(step: Step, reports: list[dict[str, Any]], contract: Mapping[st
                       f"slot {slot['name']}'s overlay is {slot['overlay']}, not {name}_Outline")
     if manifest.get("kind") == "static":
         uv = mesh["uv"]
+        written = uv.get("written")  # None from a check script that does not report it: fails
         for entry in {str(e["instance"]): e for e in (primary, *entries.values())}.values():
             for key in _UV_SCALARS:
                 channel = int(entry["scalars"].get(key, -1))
-                _ = step.need(channel < 0 or (uv["channels"] > channel and uv["lightmap"] != channel),
-                              f"{entry['instance']}'s {key} {channel} is not on the mesh or is the lightmap's: {uv}")
+                _ = step.need(channel < 0 or (uv["channels"] > channel and written is not None
+                                              and channel not in written),
+                              f"{entry['instance']}'s {key} {channel} is not on the mesh or gets lightmap UVs: {uv}")
 
 
 #: Blender side of reading screenshots: each PNG's luminance (Rec. 709 weights of its stored

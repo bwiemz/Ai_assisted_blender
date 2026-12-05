@@ -22,7 +22,8 @@ Reports through ``AGENT_UE {json}`` log lines (``ue.results``):
   instance holds it (``get_material_instance_*_parameter_value``), the parameter names it has,
   the same for each instance the contract's ``materials`` names (``instances``), the mesh's
   materials and overlay materials (``slots``: each slot's name, material and overlay), and its
-  UV channel count and lightmap channel.
+  UV channel count, lightmap channel and the channels its LODs generate lightmap UVs into
+  (``written``).
 - ``render``: the screenshot files, or why there are none.
 
 The editor quits when it is done (``-ExecutePythonScript``'s runner quits once the script returns,
@@ -96,8 +97,11 @@ def read_mesh(mesh, kind):
     if kind == "static":
         slots = list(mesh.get_editor_property("static_materials"))
         editor = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+        levels = [editor.get_lod_build_settings(mesh, level) for level in range(editor.get_lod_count(mesh))]
         uv = {"channels": editor.get_num_uv_channels(mesh, 0),
-              "lightmap": mesh.get_editor_property("light_map_coordinate_index")}
+              "lightmap": mesh.get_editor_property("light_map_coordinate_index"),
+              "written": sorted({settings.get_editor_property("dst_lightmap_index") for settings in levels
+                                 if settings.get_editor_property("generate_lightmap_u_vs")})}
         overlays = [_name(slot.get_editor_property("overlay_material_interface")) for slot in slots]
     else:
         slots = list(mesh.get_editor_property("materials"))

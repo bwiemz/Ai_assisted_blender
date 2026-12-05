@@ -577,13 +577,15 @@ class ExportEnginesTest(unittest.TestCase):
     def test_ue_script_sets_lightmap_channel(self) -> None:
         """Unreal picks the lightmap channel on a first import only; a re-export that replaces the
         mesh with more UV channels kept the old one and its lightmap UVs overwrote the toon face
-        mask (gap list 5's Phase B validation). The script puts it on the first free channel."""
+        mask (gap list 5's Phase B validation). The script puts it on the first free channel, or,
+        past Lightmass's 4 channels (Unreal clamps the mesh's lightmap index to 3: the Phase B fix's
+        Unreal run), generates none."""
         obj = crate()
         out = self.folder / "lightmap"
         _ = export.export_asset([obj], target="UE5", out_dir=str(out), textures=self._textures())
         text = (out / "import_Crate.py").read_text()
         tree = ast.parse(text)
-        wanted = {"set_lightmap_channel", "MOST_UV_CHANNELS"}
+        wanted = {"set_lightmap_channel", "LIGHTMASS_UV_CHANNELS"}
         kept: list[ast.stmt] = [node for node in tree.body
                 if (isinstance(node, ast.FunctionDef) and node.name in wanted)
                 or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in wanted
@@ -645,22 +647,26 @@ class ExportEnginesTest(unittest.TestCase):
             scope["set_lightmap_channel"](mesh)
             return mesh, settings, warnings
 
-        # The face mask on channel 2 of 4; Phase A's import left the lightmap on 2.
-        mesh, settings, warnings = run([4, 4])
-        self.assertEqual(mesh.values["light_map_coordinate_index"], 4)
-        self.assertEqual([s.values["dst_lightmap_index"] for s in settings], [4, 4])
+        # The face mask on channel 2 of 3; Phase A's import left the lightmap on 2.
+        mesh, settings, warnings = run([3, 3])
+        self.assertEqual(mesh.values["light_map_coordinate_index"], 3)
+        self.assertEqual([s.values["dst_lightmap_index"] for s in settings], [3, 3])
         self.assertTrue(all(s.values["generate_lightmap_u_vs"] for s in settings))
         self.assertEqual(warnings, [])
         # A level with fewer channels still gets the channel the mesh's lightmap index names.
         mesh, settings, _ = run([3, 2])
         self.assertEqual((mesh.values["light_map_coordinate_index"], [s.values["dst_lightmap_index"] for s in settings]),
                          (3, [3, 3]))
-        # Every channel used: no lightmap UVs rather than overwriting one.
-        mesh, settings, warnings = run([8])
-        self.assertFalse(settings[0].values["generate_lightmap_u_vs"])
-        self.assertEqual(mesh.values["light_map_coordinate_index"], 2)
-        self.assertEqual(len(warnings), 1)
-        self.assertIn("SM_Crate", warnings[0])
+        # Lightmass's 4 channels all used (a toon hair's alpha on 3), or more: no lightmap UVs
+        # rather than ones on a channel Lightmass cannot read.
+        for channels in ([4], [5, 4], [8]):
+            with self.subTest(channels=channels):
+                mesh, settings, warnings = run(channels)
+                self.assertFalse(any(s.values["generate_lightmap_u_vs"] for s in settings))
+                self.assertEqual(mesh.values["light_map_coordinate_index"], 2)
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("SM_Crate", warnings[0])
+                self.assertIn("Lightmass", warnings[0])
 
     def test_materialx_validates(self) -> None:
         maps = self.folder / "textures"

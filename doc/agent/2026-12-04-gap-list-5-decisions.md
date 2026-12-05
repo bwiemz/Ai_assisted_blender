@@ -34,7 +34,9 @@ the order they were made, labelled by task or by a gap's review (G25–G46). The
   `DstLightmapIndex` and `LightMapCoordinateIndex` only when `!bIsAReimport`): a re-export with more UV channels had
   its face mask overwritten by lightmap UVs (Phase B's validation). The generated import script therefore sets both,
   on every LOD, to `get_num_uv_channels` (the source mesh description's count, which never holds the generated
-  channel), and turns lightmap generation off when all 8 channels are used. Half-float textures
+  channel). Lightmass reads only UV channels 0–3, and Unreal clamps a mesh's lightmap channel to 3
+  (`UStaticMesh::EnforceLightmapRestrictions`). A mesh that already uses 4 channels (a toon hair's alpha is on 3)
+  therefore gets no lightmap UVs and a warning: light it as movable. Half-float textures
   (`TC_HALF_FLOAT`) always build as R16F, one channel (`Texture.cpp`), so a shader reads their red channel: read as
   `.rgb` they give (v, 0, 0).
 - **Screenshots:** `unreal.AutomationLibrary.take_high_res_screenshot(w, h, file, camera)` works in an offscreen editor
