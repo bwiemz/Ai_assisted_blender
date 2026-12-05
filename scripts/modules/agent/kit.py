@@ -53,6 +53,7 @@ __all__ = (
 
 import json
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from typing import Any, cast
@@ -61,12 +62,13 @@ import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Matrix, Vector
+from mathutils import Matrix
 
 from . import uv
 from ._numbers import MOST_INT, number, shown, whole
 from ._result import returns
 from ._surface import world_matrix
+from ._uvproject import UV_MAP, world_aligned
 from .health import report
 from .schema import suggest
 from .shapes import stairs
@@ -104,7 +106,6 @@ TRIM_ATTRIBUTE = "agent_kit_trim"
 
 _WALLS = ("WALL", "WALL_DOOR", "WALL_WINDOW", "WALL_HALF")
 _PROTOTYPE = "agent_kit_prototype"  # marks a collection holding one piece for ``assemble`` to instance
-_UV_MAP = "UVMap"
 _TOLERANCE = 1e-4  # metres (0.1 mm): how near a bound, pivot or end vertex must be to where it belongs
 _UV_TOLERANCE = 1e-4  # UV units a trim may stray past its row
 _DENSITY = 0.1  # the share a piece's texel density may stray from the spec's
@@ -115,6 +116,7 @@ _LEAST_WALL = 0.05  # metres of wall an opening leaves on every side
 _MOST_TEXTURE = 65536  # pixels
 _MOST_PLACEMENTS = 100_000
 _EDGE_RISE = (0.1, 0.15)  # metres: the default coping's height at its outer face and at its inner one
+_WHOLE = re.compile(r"[+-]?[0-9]+")  # ASCII digits only: no '1_0', no other scripts' digits
 _QUARTERS = ((1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0))  # cos and sin of 0, 90, 180 and 270 degrees
 
 
@@ -258,6 +260,12 @@ def _half(spec: KitSpec) -> float:
 # -- Style -------------------------------------------------------------------------------------
 
 
+def _fitted(profile: Sequence[tuple[float, float]], most_x: float, most_y: float) -> tuple[tuple[float, float], ...]:
+    """A default profile shrunk, alike both ways, to at most ``most_x`` by ``most_y``."""
+    factor = min(1.0, most_x / max(x for x, _y in profile), most_y / max(y for _x, y in profile))
+    return tuple((x * factor, y * factor) for x, y in profile)
+
+
 def _profiles(style: object, spec: KitSpec) -> dict[str, Floats]:
     given = {} if style is None else style
     if not isinstance(given, Mapping):
@@ -266,9 +274,13 @@ def _profiles(style: object, spec: KitSpec) -> dict[str, Floats]:
     if unknown:
         raise ValueError(f"style: unknown key {unknown[0]!r}{suggest(unknown[0], STYLE_KEYS)}; keys: "
                          f"{', '.join(STYLE_KEYS)}")
-    t = spec.thickness
-    defaults: dict[str, object] = {"frame_profile": STEP_PROFILE, "trim_profile": STEP_PROFILE,
-                                   "edge_profile": ((0.0, 0.0), (t, 0.0), (t, _EDGE_RISE[1]), (0.0, _EDGE_RISE[0]))}
+    t, o = spec.thickness, spec.opening
+    # The defaults shrink to fit a small spec (a thin wall, a fine snap, a small opening), so it builds.
+    reach = min(o.door_width / 2.0, o.door_height, o.window_width / 2.0, o.window_height / 2.0) / 2.0
+    rise = min(1.0, spec.snap / max(_EDGE_RISE))
+    defaults: dict[str, object] = {
+        "frame_profile": _fitted(STEP_PROFILE, reach, t), "trim_profile": _fitted(STEP_PROFILE, spec.snap, spec.snap),
+        "edge_profile": ((0.0, 0.0), (t, 0.0), (t, _EDGE_RISE[1] * rise), (0.0, _EDGE_RISE[0] * rise))}
     found: dict[str, Floats] = {}
     for key, default in defaults.items():
         arg = f"style[{key!r}]"
@@ -280,14 +292,17 @@ def _profiles(style: object, spec: KitSpec) -> dict[str, Floats]:
     return found
 
 
-def _check_frame(profile: Floats, spec: KitSpec, width: float, height: float) -> None:
-    """A frame's profile (reach into the opening, depth into the wall) must keep inside the wall and the opening."""
+def _check_frame(profile: Floats, spec: KitSpec, width: float, height: float, *, door: bool) -> None:
+    """
+    A frame's profile (reach into the opening, depth into the wall) must keep inside the wall and
+    the opening: its side bars and a window's sill bar and head bar must not meet.
+    """
     reach, depth = profile[:, 0], profile[:, 1]
     if float(reach.min()) < -_WELD or float(depth.min()) < -_WELD or float(depth.max()) > spec.thickness + _WELD:
         raise ValueError(f"style['frame_profile'] must reach from 0 into the opening and lie from 0 to "
                          f"{spec.thickness:g} m (the thickness) deep, not reach {float(reach.min()):g} to "
                          f"{float(reach.max()):g} and depth {float(depth.min()):g} to {float(depth.max()):g}")
-    if float(reach.max()) >= min(width / 2.0, height):
+    if float(reach.max()) >= min(width / 2.0, height if door else height / 2.0):
         raise ValueError(f"style['frame_profile'] reaches {float(reach.max()):g} m into a {width:g} x {height:g} m "
                          "opening, closing it")
 
@@ -429,7 +444,7 @@ def _shape(form: str, spec: KitSpec, profiles: dict[str, Floats], body: bmesh.ty
         width = o.door_width if door else o.window_width
         bottom, top = (0.0, o.door_height) if door else (o.sill, o.sill + o.window_height)
         frame = profiles["frame_profile"]
-        _check_frame(frame, spec, width, top - bottom)
+        _check_frame(frame, spec, width, top - bottom, door=door)
         a = (length - width) / 2.0
         b = a + width
         _box(shell, (0.0, a, b, length), rows, thick, (1, 2, rows.index(round(bottom, 9)), rows.index(round(top, 9))))
@@ -452,28 +467,6 @@ def _shape(form: str, spec: KitSpec, profiles: dict[str, Floats], body: bmesh.ty
         add_grid(trims, _strip(_strip_profile(profiles[key], key, spec), length), layout, uv_scale, 0.0)
 
 
-def _world_aligned(body: bmesh.types.BMesh, scale: float) -> None:
-    """Each face's UVs projected square onto its plane (u level, v up it; v along +Y on a level face), times ``scale``."""
-    layer = body.loops.layers.uv.get(_UV_MAP) or body.loops.layers.uv.new(_UV_MAP)
-    for face in body.faces:
-        normal = face.normal
-        up = Vector((0.0, 1.0, 0.0)) if abs(normal.z) > math.sqrt(0.5) else Vector((0.0, 0.0, 1.0))
-        up = (up - normal * up.dot(normal)).normalized()
-        right = up.cross(normal)
-        for loop in face.loops:
-            loop[layer].uv = (loop.vert.co.dot(right) * scale, loop.vert.co.dot(up) * scale)
-    for edge in body.edges:
-        linked = list(edge.link_faces)
-        if len(linked) != 2:
-            continue
-        for vert in edge.verts:
-            first = next(loop for loop in linked[0].loops if loop.vert == vert)[layer].uv
-            second = next(loop for loop in linked[1].loops if loop.vert == vert)[layer].uv
-            if (first - second).length > 1e-9:
-                edge.seam = True
-                break
-
-
 def _sheet(spec: KitSpec) -> uv.TrimSheet:
     return uv.TrimSheet("kit", spec.texture_size, list(spec.trim_rows))
 
@@ -490,7 +483,7 @@ def _join_trims(body: bmesh.types.BMesh, trims: bmesh.types.BMesh, spec: KitSpec
         if spec.trim_rows:
             holder = bpy.data.objects.new(mesh.name, mesh)  # trim_align reads an object; this one is in no scene
             try:
-                _ = uv.trim_align(holder, _sheet(spec), px_per_m=spec.texel_density, uv_map=_UV_MAP)
+                _ = uv.trim_align(holder, _sheet(spec), px_per_m=spec.texel_density, uv_map=UV_MAP)
             finally:
                 bpy.data.objects.remove(holder)
         for face in body.faces:
@@ -559,7 +552,7 @@ def piece(kind: str, spec: KitSpec | Mapping[str, Any] = DEFAULT_SPEC, *, style:
     try:
         _shape(form, kit_spec, profiles, body, trims, label)
         _ = bmesh.ops.recalc_face_normals(body, faces=list(body.faces))
-        _world_aligned(body, kit_spec.texel_density / kit_spec.texture_size)
+        world_aligned(body, kit_spec.texel_density / kit_spec.texture_size)
         _join_trims(body, trims, kit_spec, label)
         for face in body.faces:
             face.smooth = False
@@ -759,18 +752,24 @@ def check(pieces: Iterable[bpy.types.Object] | Mapping[str, bpy.types.Object],
 
 
 def _cell(key: object) -> tuple[int, int, int]:
+    """A layout's cell: (ix, iy, iz), or a string such as ``"1,0,0"`` (a JSON object's key)."""
     if isinstance(key, str):
-        try:
-            values = [int(part) for part in key.strip().strip("()[]").split(",")]
-        except ValueError:
-            raise ValueError(f"layout: a cell is three whole numbers, not {key!r}") from None
+        parts = [part.strip() for part in key.strip().strip("()[]").split(",")]
+        if len(parts) != 3 or not all(_WHOLE.fullmatch(part) for part in parts):
+            raise ValueError(f"layout: a cell is three whole numbers, such as '1,0,0', not {key!r}")
+        for axis, part in zip("xyz", parts, strict=True):
+            if len(part.lstrip("+-")) > 10:  # past MOST_INT; Python's int() refuses over 4300 digits
+                raise ValueError(f"layout cell i{axis} must be within {MOST_INT} of 0, not a number of "
+                                 f"{len(part.lstrip('+-'))} digits")
+        values: list[object] = [int(part) for part in parts]
     elif isinstance(key, Sequence) and not isinstance(key, bytes):
-        values = [whole(v, f"layout cell {key!r}", low=-MOST_INT) for v in key]
+        values = list(key)
+        if len(values) != 3:
+            raise ValueError(f"layout: a cell is (ix, iy, iz), not {len(values)} values")
     else:
         raise TypeError(f"layout: a cell is (ix, iy, iz), not {shown(key)}")
-    if len(values) != 3:
-        raise ValueError(f"layout: a cell is (ix, iy, iz), not {key!r}")
-    return values[0], values[1], values[2]
+    ix, iy, iz = (whole(value, f"layout cell i{axis}", low=-MOST_INT) for axis, value in zip("xyz", values, strict=True))
+    return ix, iy, iz
 
 
 def _placements(layout: object, pieces: Mapping[str, object]) -> list[tuple[tuple[int, int, int], str, int]]:
@@ -825,8 +824,8 @@ def assemble(layout: Mapping[tuple[int, int, int], tuple[str, int]], pieces: Map
     piece, its pivot at the cell's corner (ix * length, iy * length, iz * height) and the piece
     turned about the cell's centre by its quarter turns (counter-clockwise from above), so it stays
     in the cell: a WALL at turn 0 stands on the cell's -Y edge, at 1 on its +X edge, at 2 on +Y and
-    at 3 on -X, its outer face out. A piece is placed as it is in its own space, whatever its
-    object's transform. Each piece's collection (``<piece>_kit``, in no scene) is made once and
+    at 3 on -X, its outer face out. A piece is placed as it is in its own space times its object's
+    scale (lengths in world units, as ``check`` reads them), whatever its location and rotation. Each piece's collection (``<piece>_kit``, in no scene) is made once and
     shared by later assemblies.
 
     :param layout: Cell (ix, iy, iz) -> (kind, quarter turns). A cell may also be a string such as
@@ -851,8 +850,9 @@ def assemble(layout: Mapping[tuple[int, int, int], tuple[str, int]], pieces: Map
         obj = cast(object, pieces[kind])
         if not isinstance(obj, bpy.types.Object):
             raise TypeError(f"pieces[{kind!r}] must be an object, not {shown(obj)}")
-        try:
-            undo[kind] = obj.matrix_world.inverted()
+        matrix = obj.matrix_world
+        try:  # undo the piece's transform but its scale
+            undo[kind] = Matrix.Diagonal((*matrix.to_scale(), 1.0)) @ matrix.inverted()
         except ValueError:
             raise ValueError(f"pieces[{kind!r}]: {obj.name!r} has a zero scale; its transform cannot be undone") from None
     created: list[bpy.types.ID] = []

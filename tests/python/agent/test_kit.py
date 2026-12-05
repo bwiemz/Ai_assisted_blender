@@ -289,6 +289,52 @@ class KitTest(unittest.TestCase):
         (placed,) = room.objects
         self.assertEqual(list(placed[kit.CELL]), [1, 0, 0, 1])
 
+    def test_scaled_piece_assembles_at_its_size(self) -> None:
+        # ``check`` takes a piece's lengths in world units (its own space times its scale): so does ``assemble``.
+        small = kit.KitSpec(length=2.0)
+        wall = kit.piece("WALL", small)
+        wall.scale = (2.0, 1.0, 1.0)
+        wall.rotation_euler.z = math.pi / 2
+        wall.location = (30.0, 0.0, 0.0)
+        spec = kit.KitSpec()
+        _ = kit.assemble({(0, 0, 0): ("WALL", 0), (1, 0, 0): ("WALL", 0)}, {"WALL": wall}, spec=spec)
+        # Read back as Blender draws them: the depsgraph's instances.
+        boxes = [bounds(wall, instance.matrix_world) for instance in bpy.context.evaluated_depsgraph_get().object_instances
+                 if instance.is_instance and instance.object is not None and instance.object.original == wall]
+        boxes.sort(key=lambda box: float(box[0][0]))
+        self.assertEqual(len(boxes), 2)
+        for k, (low, high) in enumerate(boxes):
+            np.testing.assert_allclose(low, (k * spec.length, 0.0, 0.0), atol=1e-5)
+            np.testing.assert_allclose(high, ((k + 1) * spec.length, small.thickness, small.height), atol=1e-5)
+
+    def test_layout_cells_bounded(self) -> None:
+        wall = kit.piece("WALL")
+        collections = len(bpy.data.collections)
+        # Too big for Blender's 32-bit ints, too big for a float, digit-group and non-ASCII digits.
+        for key in ("3000000000,0,0", "1" + "0" * 400 + ",0,0", "1_0,0,0", "٣,0,0"):
+            with self.subTest(key=key[:16]), self.assertRaisesRegex(ValueError, "layout"):
+                kit.assemble({key: ("WALL", 0)}, {"WALL": wall})  # pyright: ignore[reportArgumentType] (JSON's keys)
+        self.assertEqual(len(bpy.data.collections), collections)
+        room = kit.assemble({" -1, 2 ,0": ("WALL", 0)}, {"WALL": wall})  # pyright: ignore[reportArgumentType] (JSON's keys)
+        (placed,) = room.objects
+        self.assertEqual(list(placed[kit.CELL]), [-1, 2, 0, 0])
+
+    def test_window_frame_cannot_close_opening(self) -> None:
+        deep = {"frame_profile": [(0.0, 0.0), (0.3, 0.0), (0.3, 0.1), (0.0, 0.1)]}
+        low = kit.KitSpec(opening=kit.Opening(window_width=3.0, window_height=0.4, sill=1.0))
+        with self.assertRaisesRegex(ValueError, "frame_profile"):  # its top and bottom bars would cross
+            kit.piece("WALL_WINDOW", low, style=deep)
+        door = kit.KitSpec(opening=kit.Opening(door_width=3.0, door_height=0.4))
+        _ = kit.piece("WALL_DOOR", door, style=deep)  # a door's frame has no bottom bar: 0.3 of 0.4 leaves it open
+
+    def test_default_profiles_fit_small_specs(self) -> None:
+        # Specs KitSpec accepts build every kind with the default style: its profiles shrink to fit.
+        for index, spec in enumerate((kit.KitSpec(thickness=0.03), kit.KitSpec(snap=0.1, thickness=0.1),
+                                      kit.KitSpec(snap=0.05, thickness=0.05))):
+            with self.subTest(spec=index):
+                pieces = [kit.piece(kind, spec) for kind in kit.KINDS]
+                self.assertEqual(kit.check(pieces, spec)["issues"], [])
+
 
 if __name__ == "__main__":
     _ = unittest.main()
