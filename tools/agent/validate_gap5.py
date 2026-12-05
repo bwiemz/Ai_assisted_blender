@@ -811,6 +811,7 @@ def run_city(rec: Recorder, out: Path, only: set[str]) -> dict[str, Any]:
                 skip_reasons=sorted({s["reason"][:80] for s in record["skipped"]})[:6], lamps=len(lamps),
                 decals={"buildings": len(building_decals), "roads": len(made_decals) - len(building_decals)},
                 decal_buildings=len(in_middle),
+                decal_atlas_images=sum(1 for item in bpy.data.images if item.name.startswith("AgentDecalAtlas")),
                 lot_kerb_room_min_m=round(float(room.min()), 3),
                 lots_on_sidewalk=int((room < _SIDEWALK - 1e-3).sum()),
                 building_floating_max_m=round(max(floating), 3), buildings_floating=int(sum(f > 0.01 for f in floating)),
