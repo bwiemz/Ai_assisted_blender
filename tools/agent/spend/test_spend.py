@@ -432,6 +432,13 @@ class SpendTest(unittest.TestCase):
             {"tool_name": "Bash", "tool_input": {"command": "cd /tmp && tripo topup"}},
             {"tool_name": "Bash", "tool_input": {"command": "curl -X POST https://api.meshy.ai/openapi/v1/image-to-3d"}},
             {"tool_name": "Bash", "tool_input": {"command": "curl https://api.tripo3d.ai/v2/openapi/task"}},
+            {"tool_name": "Bash", "tool_input": {"command": "curl https://API.Meshy.AI./openapi/v1/image-to-3d"}},
+            {"tool_name": "Bash", "tool_input": {"command": "t'r'ipo make x"}},
+            {"tool_name": "Bash", "tool_input": {"command": "\\tripo make x"}},
+            {"tool_name": "Bash", "tool_input": {"command": "\"tripo\" m\"ake\" x"}},
+            {"tool_name": "Bash", "tool_input": {"command": "$(which tripo) make x"}},
+            {"tool_name": "Bash", "tool_input": {"command": "`which tripo` make x"}},
+            {"tool_name": "Bash", "tool_input": {"command": "TRIPO make x"}},
             # Nesting too deep for Python's parser must not let the guard fail open on a settings file.
             {"tool_name": "Write", "tool_input": {"file_path": str(settings),
                                                   "content": "{\"x\": " + "[" * 100000 + "]" * 100000 + "}"}},

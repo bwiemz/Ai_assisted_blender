@@ -53,10 +53,13 @@ _COMMAND = re.compile(r"spend\.py\b[^\n;&|]*\b(unlock|install)\b")
 _PTY = re.compile(r"\b(unbuffer|socat|forkpty|openpty)\b|\bpty\.\w+"
                   r"|(^|[\s;&|(])script\b[^\n;&|]*\s(-[A-Za-z]*c|--c[a-z]*\b)")
 _LEDGER_IMPORT = re.compile(r"\b(import|from)\s+ledger\b|\b(import_module|__import__)\s*\(\s*['\"]ledger\b")
-# The Tripo CLI's paid subcommands, after any options, as a shell word or a quoted list item.
-_TRIPO_CLI = re.compile(r"(^|[\s;&|(/'\"\[,])tripo(-cli)?\b[^\n;&|]*?[\s'\",]"
+# The Tripo CLI's paid subcommands, after any options, as a shell word or a list item. Matched
+# case-folded, with the quotes, backslashes and backticks the shell would remove taken out.
+_TRIPO_CLI = re.compile(r"(^|[\s;&|(/\[,$])tripo(-cli)?\b[^\n;&|]*?[\s,]"
                         r"(make|ai|redo|generate|model|anim|mesh|batch|files|topup)\b")
-_TEXT_MARKERS = ("spend.sqlite", "install/spend", "disableAllHooks", "api.meshy.ai", "api.tripo3d.ai")
+_QUOTING = re.compile(r"[\\'\"`]")
+# Matched case-folded: host names and the settings key are case-insensitive to their readers.
+_TEXT_MARKERS = ("spend.sqlite", "install/spend", "disableallhooks", "api.meshy.ai", "api.tripo3d.ai")
 _WRITERS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 _SETTINGS_NAMES = ("settings.json", "settings.local.json")
 
@@ -91,8 +94,10 @@ def _strings(value: object) -> list[str]:
 
 
 def _risky(text: str) -> bool:
-    return (any(pattern.search(text) for pattern in (_COMMAND, _PTY, _LEDGER_IMPORT, _TRIPO_CLI))
-            or any(marker in text for marker in _TEXT_MARKERS))
+    folded = text.casefold()
+    return (any(pattern.search(text) for pattern in (_COMMAND, _PTY, _LEDGER_IMPORT))
+            or _TRIPO_CLI.search(_QUOTING.sub("", folded)) is not None
+            or any(marker in folded for marker in _TEXT_MARKERS))
 
 
 def _items(value: object) -> list[object]:
