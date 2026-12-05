@@ -41,6 +41,12 @@ HLOD_RECORD = "agent_hlod"
 _HEADROOM = 8.0
 #: The most triangles the voxel remesh may make (it bounds the voxel size from below).
 _MOST_REMESH = 2_000_000
+#: The least voxels the remesh puts across the thinnest object's smallest extent, so a thin piece
+#: (a 25 cm kit wall) keeps its shape however few triangles the budget allows.
+_ACROSS = 4.0
+#: Extents under this share of the cluster's largest are a flat piece's float noise, not a
+#: thickness the voxels must resolve (the flat piece drops out of the remesh as an open sheet does).
+_FLAT = 1e-3
 #: Decimations tried to come within ``_CLOSE`` of the triangle budget.
 _TRIES = 6
 _CLOSE = 0.02
@@ -167,11 +173,13 @@ def _modified(mesh: bpy.types.Mesh, kind: Literal['REMESH', 'DECIMATE'], setting
         bpy.data.objects.remove(temp)
 
 
-def _remeshed(source: bpy.types.Mesh, budget: int) -> bpy.types.Mesh:
+def _remeshed(source: bpy.types.Mesh, budget: int, thinnest: float) -> bpy.types.Mesh:
     """``source`` voxel-remeshed (closed, its parts joined into one surface) fine enough to leave
-    the decimation ``_HEADROOM`` times ``budget`` triangles to choose from."""
+    the decimation ``_HEADROOM`` times ``budget`` triangles to choose from, and ``_ACROSS`` voxels
+    across ``thinnest`` (the smallest extent of any object in it)."""
     area = _area(source)
     size = math.sqrt(2.0 * area / (_HEADROOM * budget)) if area > 0.0 else 0.0
+    size = min(size, thinnest / _ACROSS)
     size = max(size, math.sqrt(2.0 * area / _MOST_REMESH), 1e-4)
     return _modified(source, 'REMESH', {"mode": 'VOXEL', "voxel_size": size, "adaptivity": 0.0,
                                         "use_smooth_shade": False})
@@ -232,7 +240,9 @@ def merge_proxy(objects: Sequence[bpy.types.Object], *, ratio: float = 0.1, bake
     (``agent.ingest.texture.transfer``). The objects are left as they are; the proxy goes into the first
     one's collections and records ``agent_hlod`` ({"sources": names, "ratio", "triangles",
     "source_triangles"}). Its object and mesh are named ``name`` the Blender way (``HLOD.001``
-    when taken). The objects should be closed: an open sheet thinner than the voxels drops out.
+    when taken). The voxels are at most a quarter of the thinnest object's smallest extent, so thin
+    pieces keep their shape (an extent under a thousandth of the cluster's largest counts as flat).
+    The objects should be closed: an open sheet or a flat piece drops out.
 
     :param objects: The mesh objects it stands in for.
     :param ratio: Its triangles as a share of theirs, over 0 to 1.
@@ -277,7 +287,10 @@ def _build(sources: list[bpy.types.Object], share: float, size: int, name: str, 
         source = _joined(sources, depsgraph, made)
         have = triangle_count(source)
         budget = max(4, round(share * have))
-        remeshed = _remeshed(source, budget)
+        extents = [d for obj in sources for d in obj.evaluated_get(depsgraph).dimensions]
+        largest = max(extents, default=0.0)
+        thick = [d for d in extents if d > _FLAT * largest]
+        remeshed = _remeshed(source, budget, min(thick, default=math.inf))
         made.append(remeshed)
         if not len(remeshed.polygons):
             raise ValueError(f"the voxel remesh of {', '.join(repr(o.name) for o in sources)} left nothing: "

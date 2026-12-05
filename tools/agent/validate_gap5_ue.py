@@ -1172,7 +1172,7 @@ tips = [(to_engine("UE5") @ np.array(o.matrix_world @ Vector(TIP))).tolist() for
 # Kit pieces with an image texture (stripes, tiling over the pieces' world-aligned UVs) and a
 # flat colour, stood in for by one HLOD proxy.
 stripes = bpy.data.images.new("KitStripes", 64, 64)
-pixels = np.zeros((64, 64, 4))
+pixels = np.zeros((64, 64, 4), dtype=np.float32)
 pixels[:, :32] = (0.75, 0.35, 0.2, 1.0)
 pixels[:, 32:] = (0.15, 0.55, 0.6, 1.0)
 stripes.pixels.foreach_set(pixels.ravel())
@@ -1254,7 +1254,7 @@ colour_error = float(np.average(difference, weights=areas))
 
 proxy.data.calc_loop_triangles()
 hlod_made = export.export_asset([proxy], target="UE5", out_dir=str(out / "HLOD_Kit"), lods=False,
-                                textures={"BC": str(out / "bake" / "HLOD_Kit_base_color.png")})
+                                textures={"base_color": str(out / "bake" / "HLOD_Kit_base_color.png")})
 checks.append(export.verify(hlod_made["manifest_path"]))
 # The proxy stands in for the kit pieces: the layout skips it (it is drawn far off in their place).
 placed = export_layout(blocks + [proxy], str(out / "level" / "Level.json"), cell_size=4.0, names={mesh.name: "Block"})

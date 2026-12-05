@@ -19,7 +19,7 @@ import _agent
 import bmesh
 import bpy
 import numpy as np
-from agent import snapshot, style
+from agent import kit, snapshot, style
 from agent.export import hlod, triangle_count
 from agent.image import read as read_pixels
 from mathutils import Matrix, Vector
@@ -194,6 +194,36 @@ class HLODTest(unittest.TestCase):
         again = hlod.merge_proxy(sources, ratio=0.05, bake_size=64, out_dir=str(self.folder))
         self.assertEqual(again.name, "HLOD.001")
         self.assertTrue((self.folder / "HLOD_001_base_color.png").is_file())
+
+    def test_hlod_proxy_of_thin_kit_pieces(self) -> None:
+        """Modular kit pieces, few triangles and thin (a 25 cm wall), keep their shape: the voxels
+        are finer than the thinnest piece, not only as coarse as the triangle budget allows."""
+        wall = kit.piece("WALL_WINDOW", name="Wall")
+        pillar = kit.piece("PILLAR", name="Pillar")
+        pillar.location = Vector((-0.6, 0.0, 0.0))
+        lo, hi = snapshot.bounds([wall, pillar])
+        proxy = hlod.merge_proxy([wall, pillar], ratio=0.25, bake_size=64)
+        got_lo, got_hi = snapshot.bounds([proxy])
+        np.testing.assert_allclose(got_lo, lo, atol=0.1)
+        np.testing.assert_allclose(got_hi, hi, atol=0.1)
+
+    def test_hlod_ignores_flat_noise(self) -> None:
+        """A flat card whose thin axis is float noise (2 um, not 0) does not set the voxel size: the
+        thinnest extent kept is the wall's 25 cm (the noise would force the most triangles)."""
+        wall = kit.piece("WALL_WINDOW", name="Wall")
+        bm = bmesh.new()
+        _ = bmesh.ops.create_cube(bm, size=2.0)
+        bmesh.ops.scale(bm, vec=(1.0, 1.0, 1e-6), verts=list(bm.verts))
+        mesh = bpy.data.meshes.new("Card")
+        bm.to_mesh(mesh)
+        bm.free()
+        card = link(bpy.data.objects.new("Card", mesh))
+        card.location = Vector((2.0, -2.0, 0.0))
+        # The private helper is wrapped, not replaced: the test reads the thickness it was given.
+        remesh = hlod._remeshed  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(hlod, "_remeshed", wraps=remesh) as remeshed:
+            _ = hlod.merge_proxy([wall, card], ratio=0.25, bake_size=64)
+        self.assertAlmostEqual(remeshed.call_args.args[2], 0.25, places=5)
 
     def test_hlod_failure_leaves_the_file(self) -> None:
         """A call failing at its very last step (keeping the texture) leaves no proxy, mesh, image or
