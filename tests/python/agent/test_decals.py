@@ -8,8 +8,12 @@
 
 import hashlib
 import math
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from typing import override
+from unittest import mock
 
 import bmesh
 import bpy
@@ -182,6 +186,27 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials),
                           len(bpy.data.images)), counts)
 
+    def test_failed_decal_keeps_an_image_it_found(self) -> None:
+        target = block("Wall", (-1.0, -1.0, 0.0), (1.0, 1.0, 2.0))
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "grime.png")
+            source = bpy.data.images.new("source", 8, 8)
+            source.filepath_raw = path
+            source.file_format = 'PNG'
+            source.save()
+            bpy.data.images.remove(source)
+            existing = bpy.data.images.load(path)
+            name = existing.name
+            # A failure after the picture is found (mocked: nothing in the scene makes the mesh fail).
+            with mock.patch.object(decals, "_build", side_effect=RuntimeError("no mesh")):
+                with self.assertRaisesRegex(RuntimeError, "no mesh"):
+                    _ = decals.project(target, (0.0, -1.0, 1.0), (0.0, -1.0, 0.0), image=path)
+                self.assertIn(name, bpy.data.images)  # the image was there before: it stays
+                bpy.data.images.remove(existing)
+                with self.assertRaisesRegex(RuntimeError, "no mesh"):
+                    _ = decals.project(target, (0.0, -1.0, 1.0), (0.0, -1.0, 0.0), image=path)
+                self.assertEqual(len(bpy.data.images), 0)  # one it loaded goes
+
 
 class ScatterTest(unittest.TestCase):
     @override
@@ -222,3 +247,30 @@ class ScatterTest(unittest.TestCase):
             _ = decals.scatter(building, self.atlas(), rules=[{"kind": "grime", "count": 2, "where": "BASE"},
                                                               {"kind": "grime", "count": 2, "where": "ROOF"}])
         self.assertEqual((len(bpy.data.objects), len(bpy.data.materials), len(bpy.data.images)), before)
+
+    def test_scatter_count_limit(self) -> None:
+        building = block("Building", (-5.0, -3.0, 0.0), (5.0, 3.0, 8.0))
+        before = (len(bpy.data.objects), len(bpy.data.materials), len(bpy.data.images))
+        with self.assertRaisesRegex(ValueError, "rules: 12000 decals"):
+            _ = decals.scatter(building, self.atlas(), rules=[{"kind": "grime", "count": 6000, "where": "WALLS"}] * 2)
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.materials), len(bpy.data.images)), before)
+
+    def test_scatter_scale(self) -> None:
+        bm = bmesh.new()
+        _ = bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((0.0, 0.0, 4.0)) @ Matrix.Diagonal((10.0, 6.0, 8.0, 1.0)))
+        _ = bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=130, use_grid_fill=True)
+        mesh = bpy.data.meshes.new("Dense")
+        bm.to_mesh(mesh)
+        bm.free()
+        dense = bpy.data.objects.new("Dense", mesh)
+        bpy.context.collection.objects.link(dense)  # about 200,000 triangles
+        start = time.perf_counter()
+        _ = decals.project(dense, (0.0, -3.0, 4.0), (0.0, -1.0, 0.0), size=(0.2, 0.2))
+        one = time.perf_counter() - start
+        start = time.perf_counter()
+        made = decals.scatter(dense, self.atlas(), seed=1,
+                              rules=[{"kind": "grime", "count": 60, "where": "WALLS", "size": [0.15, 0.25]}])
+        many = time.perf_counter() - start
+        print(f"one decal in {one:.3f} s, 60 scattered in {many:.3f} s")
+        self.assertEqual(len(made), 60)
+        self.assertLess(many / one, 15.0)  # the target is read once for the call, not once a decal

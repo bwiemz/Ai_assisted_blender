@@ -197,6 +197,24 @@ class CandidateTest(unittest.TestCase):
         for c in found[::7]:
             self.assertEqual(len(tree.find_range(c.position, 0.3 - 1e-6)), 1)
 
+    def test_corners_of_dense_walls(self) -> None:
+        bm = bmesh.new()
+        x, y, z = ROOM
+        box(bm, (-x / 2, -y / 2, 0.0), (x / 2, y / 2, z))
+        _ = bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=30, use_grid_fill=True)
+        bmesh.ops.reverse_faces(bm, faces=list(bm.faces))
+        dense = mesh_object("Dense", bm)  # about 7,700 wall triangles
+        start = time.perf_counter()
+        found = dressing.candidates([dense], "CORNER", wall_distance=3.0)
+        elapsed = time.perf_counter() - start
+        print(f"{len(found)} corners of dense walls in {elapsed:.2f} s")
+        self.assertGreaterEqual(len(found), 4)
+        self.assertLess(elapsed, 15.0)  # each point's nearby walls are sorted out at once, not one by one
+
+    def test_wall_distance_limit(self) -> None:
+        with self.assertRaisesRegex(ValueError, "wall_distance"):
+            _ = dressing.candidates([room()], "FLOOR_WALL", wall_distance=1e5)
+
     def test_candidate_errors(self) -> None:
         walls = room()
         with self.assertRaisesRegex(ValueError, "kind"):
@@ -282,6 +300,102 @@ class PlaceTest(unittest.TestCase):
         far = np.array([obj.matrix_world.translation for obj in spread])
         self.assertGreater(float(np.ptp(far[:, 0])), float(np.ptp(at[:, 0])))  # without clusters they spread out
 
+    def test_place_world_transform(self) -> None:
+        _ = room()
+        prop = crate(0.25)  # 0.25 m in its own space, 0.5 m in the world
+        holder = bpy.data.objects.new("Holder", None)
+        bpy.context.collection.objects.link(holder)
+        holder.scale = (2.0, 2.0, 2.0)
+        holder.rotation_euler = (0.0, 0.0, math.radians(90.0))
+        prop.parent = holder
+        bpy.context.view_layer.update()
+        floor = dressing.candidates([bpy.data.objects["Room"]], "TOP", floor_z=-1.0)
+        placed = dressing.place({"crate": prop}, floor, [{"prop": "crate", "count": 6}], seed=2)
+        self.assertEqual(len(placed), 6)
+        for obj in placed:  # the prop's world size, its bottom on the floor
+            np.testing.assert_allclose(np.array(obj.matrix_world.to_scale()), (2.0, 2.0, 2.0), atol=1e-6)
+            corners = np.array([obj.matrix_world @ v.co for v in mesh_of(obj).vertices])
+            self.assertAlmostEqual(float(corners[:, 2].min()), 0.0, places=5)
+            self.assertAlmostEqual(float(np.ptp(corners[:, 2])), 0.5, places=5)
+
+    def kit(self, name: str, low: tuple[float, float, float], high: tuple[float, float, float]) -> bpy.types.Object:
+        """An empty showing a collection (not in the scene) that holds one box."""
+        bm = bmesh.new()
+        box(bm, low, high)
+        mesh = bpy.data.meshes.new(name)
+        bm.to_mesh(mesh)
+        bm.free()
+        group = bpy.data.collections.new(name)
+        group.objects.link(bpy.data.objects.new(f"{name}Part", mesh))
+        holder = bpy.data.objects.new(name, None)
+        holder.instance_type = 'COLLECTION'
+        holder.instance_collection = group
+        bpy.context.collection.objects.link(holder)
+        return holder
+
+    def test_place_instanced_props(self) -> None:
+        _ = room()
+        prop = self.kit("Barrel", (-0.3, -0.3, -0.45), (0.3, 0.3, 0.45))  # centred on its origin
+        prop.hide_set(True)
+        floor = dressing.candidates([bpy.data.objects["Room"]], "TOP", floor_z=-1.0)
+        placed = dressing.place({"barrel": prop}, floor, [{"prop": "barrel", "count": 8, "align": "RANDOM_YAW"}],
+                                seed=4)
+        self.assertEqual(len(placed), 8)
+        square = np.array([(-0.3, -0.3), (0.3, -0.3), (0.3, 0.3), (-0.3, 0.3)])
+        feet: list[Floats] = []
+        for obj in placed:
+            matrix = np.array(obj.matrix_world)
+            self.assertAlmostEqual(float(matrix[2, 3]), 0.45, places=5)  # what it shows stands on the floor
+            feet.append(square @ matrix[:2, :2].T + matrix[:2, 3])
+        for i, a in enumerate(feet):  # sized by what they show: none overlap
+            for b in feet[i + 1:]:
+                self.assertFalse(overlap_2d(a, b))
+
+    def test_place_around_instances(self) -> None:
+        _ = room()
+        _ = self.kit("Pillar", (-1.0, -1.0, 0.0), (1.0, 1.0, 3.0))  # in the scene, as an instance
+        prop = crate(0.3)
+        floor = dressing.candidates([bpy.data.objects["Room"]], "TOP", floor_z=-1.0, spacing=0.2)
+        placed = dressing.place({"crate": prop}, floor, [{"prop": "crate", "count": 60}], seed=6)
+        self.assertGreater(len(placed), 30)
+        pillar = np.array([(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)])
+        self.assertEqual(sum(overlap_2d(footprint(obj), pillar) for obj in placed), 0)
+
+    def test_place_limits(self) -> None:
+        walls = room()
+        prop = crate(0.2)
+        floor = dressing.candidates([walls], "TOP", floor_z=-1.0)
+        objects = len(bpy.data.objects)
+        with self.assertRaisesRegex(ValueError, r"rules\[0\]\.density"):  # 10,000 a square metre of 24 m^2
+            _ = dressing.place({"crate": prop}, floor, [{"prop": "crate", "density": 1e4}])
+        self.assertEqual(len(bpy.data.objects), objects)
+
+    def test_place_scale(self) -> None:
+        bm = bmesh.new()
+        box(bm, (-40.0, -40.0, -0.1), (40.0, 40.0, 0.0))
+        floor = mesh_object("Floor", bm)
+        prop = crate(0.2)
+        found = dressing.candidates([floor], "TOP", floor_z=-1.0, spacing=0.4)
+
+        def timed(count: int, cluster: float) -> float:
+            best = math.inf
+            for _ in range(3):  # the best of three: small times, steadied
+                start = time.perf_counter()
+                made = dressing.place({"crate": prop}, found, [{"prop": "crate", "count": count, "cluster": cluster}],
+                                      seed=1)
+                best = min(best, time.perf_counter() - start)
+                self.assertEqual(len(made), count)
+                for obj in made:
+                    bpy.data.objects.remove(obj)
+            return best
+
+        few, many = timed(200, 0.0), timed(800, 0.0)
+        wide = timed(200, 1e6)
+        print(f"{len(found)} candidates: 200 props in {few:.2f} s, 800 in {many:.2f} s, 200 in one wide cluster "
+              f"in {wide:.2f} s")
+        self.assertLess(many / few, 8.0)  # 4x the props, about 4x the time: not 16x
+        self.assertLess(wide / few, 3.0)  # a cluster over everything costs about what none does
+
     def test_failed_place_leaves_nothing(self) -> None:
         walls = room()
         prop = crate()
@@ -338,5 +452,20 @@ class BlendMaskTest(unittest.TestCase):
         self.assertLess(float(reads["WET"][world_top].max()), 0.05)
         with self.assertRaisesRegex(ValueError, "kind"):
             _ = dressing.blend_mask(cube, "RUST")
+
+    def test_blend_mask_refuses_edit_mode(self) -> None:
+        bm = bmesh.new()
+        _ = bmesh.ops.create_cube(bm, size=2.0)
+        cube = mesh_object("Cube", bm)
+        self.assertEqual(dressing.blend_mask(cube, "MOSS"), "blend_moss")
+        bpy.context.view_layer.objects.active = cube
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            for kind in ("MOSS", "DIRT"):  # one to replace, one to make
+                with self.assertRaisesRegex(ValueError, "obj.*Edit Mode"):
+                    _ = dressing.blend_mask(cube, kind)
+        finally:
+            _ = bpy.ops.object.mode_set(mode='OBJECT')
+        self.assertEqual([a.name for a in mesh_of(cube).color_attributes], ["blend_moss"])  # left as it was
         with self.assertRaisesRegex(TypeError, "obj"):
             _ = dressing.blend_mask(bpy.data.objects.new("Empty", None), "MOSS")

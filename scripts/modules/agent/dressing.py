@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain, product
 from typing import Any, cast
 
 import bpy
@@ -62,6 +63,11 @@ _MOST_DARTS = 2_000_000
 _MOST_PROPS = 100_000
 _MOST_SIZE = 1e6  # metres
 _GAP = 0.002  # metres: boxes nearer than this touch without overlapping
+_MOST_REACH = 10.0  # metres: the farthest from a wall FLOOR_WALL and CORNER candidates go
+_DEPTH = 8  # collections showing collections: how deep a prop's bounds look
+_AROUND = tuple(product((-1, 0, 1), repeat=3))  # a grid cell and its neighbours
+_OUT = ((0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, -1.0, 0.0))  # up and across
+_LEVEL_WITH = 1e-4  # metres: faces this near a ray's hit lie level with the one it met
 _RAYS = 12  # occlusion rays per vertex
 _LIFT = 1e-4  # metres: rays start this far off the surface
 
@@ -320,7 +326,8 @@ def candidates(objects: bpy.types.Object | bpy.types.Collection | Sequence[bpy.t
     :param floor_z: The floor's height in metres; None finds it.
     :param min_area: The least surface area in square metres to look on.
     :param spacing: The least distance in metres between candidates.
-    :param wall_distance: How near a wall, in metres, FLOOR_WALL and CORNER candidates are.
+    :param wall_distance: How near a wall, in metres (at most 10), FLOOR_WALL and CORNER
+        candidates are.
     :param seed: Random seed: the same seed and objects give the same candidates.
     :return: The candidates, in no particular order.
     :raises TypeError: For objects that are not mesh objects, or arguments of the wrong type.
@@ -332,7 +339,7 @@ def candidates(objects: bpy.types.Object | bpy.types.Collection | Sequence[bpy.t
     floor_at = None if floor_z is None else number(floor_z, "floor_z", low=-_MOST_SIZE, high=_MOST_SIZE)
     least = number(min_area, "min_area", low=0.0, high=_MOST_SIZE)
     step = number(spacing, "spacing", low=0.0, high=_MOST_SIZE, above=True)
-    reach = number(wall_distance, "wall_distance", low=0.0, high=_MOST_SIZE, above=True)
+    reach = number(wall_distance, "wall_distance", low=0.0, high=_MOST_REACH, above=True)
     rng = np.random.default_rng(whole(seed, "seed", low=0))
     found = _surfaces(objs, least)
     centres_z = found.corners[:, :, 2].mean(axis=1)
@@ -432,21 +439,29 @@ def _wall_direction(walls: BVHTree, normals: Floats, point: Floats, reach: float
         if near is None:  # nothing within reach
             return None
         return _away(point, np.array(near), normals[index], 0.999)
-    faced: list[Floats] = []
-    for near, _normal, index, _distance in walls.find_nearest_range(point.tolist(), reach):
-        direction = _away(point, np.array(near), normals[index], 0.99)
-        if abs(float(np.dot(direction, _horizontal(normals[index][None])[0]))) > 1.0 - 1e-9:
-            faced.append(direction)  # the foot is square to the wall: a corner's side, not its edge
-    best: tuple[float, Floats] | None = None
-    for i, first in enumerate(faced):
-        for second in faced[i + 1:]:
-            apart = float(np.dot(first, second))
-            if apart <= _CORNER and (best is None or apart < best[0]):
-                bisector = first + second
-                size = float(np.linalg.norm(bisector))
-                if size > 1e-9:
-                    best = (apart, bisector / size)
-    return None if best is None else best[1]
+    hits = walls.find_nearest_range(point.tolist(), reach)
+    if len(hits) < 2:
+        return None
+    near = np.array([(co.x, co.y, co.z) for co, *_rest in hits], dtype=np.float64)
+    wall = _horizontal(normals[[hit[2] for hit in hits]])
+    offset = point - near
+    offset[:, 2] = 0.0
+    length = np.linalg.norm(offset, axis=1)
+    direction = np.where((length < 1e-9)[:, None], wall, offset / np.maximum(length, 1e-9)[:, None])
+    agree = np.sum(direction * wall, axis=1)  # as _away, for all the hits at once
+    direction = np.where((np.abs(agree) >= 0.99)[:, None], np.copysign(1.0, agree)[:, None] * wall, direction)
+    faced = np.abs(np.sum(direction * wall, axis=1)) > 1.0 - 1e-9  # the foot is square to the wall: a side
+    sides = np.unique(np.round(direction[faced], 6), axis=0)  # one per wall direction, not per triangle
+    if len(sides) < 2:
+        return None
+    apart = sides @ sides.T
+    bisectors = sides[:, None] + sides[None]
+    sizes = np.linalg.norm(bisectors, axis=2)
+    ok = np.triu(np.ones(apart.shape, dtype=np.bool_), 1) & (apart <= _CORNER) & (sizes > 1e-9)
+    if not ok.any():
+        return None
+    first, second = np.unravel_index(int(np.argmin(np.where(ok, apart, np.inf))), apart.shape)
+    return bisectors[first, second] / sizes[first, second]
 
 
 def _away(point: Floats, near: Floats, normal: Floats, square: float) -> Floats:
@@ -544,10 +559,9 @@ class _Box:
 
 
 def _overlap(a: _Box, b: _Box) -> bool:
-    """Whether two oriented boxes overlap (separating axis test)."""
+    """Whether two oriented boxes overlap (separating axis test: face axes first, cross axes as needed)."""
     between = b.centre - a.centre
-    axes = [*a.axes, *b.axes, *(np.cross(x, y) for x in a.axes for y in b.axes)]
-    for axis in axes:
+    for axis in chain(a.axes, b.axes, (np.cross(x, y) for x in a.axes for y in b.axes)):
         size = float(np.linalg.norm(axis))
         if size < 1e-9:
             continue
@@ -558,8 +572,55 @@ def _overlap(a: _Box, b: _Box) -> bool:
     return True
 
 
+def _bounds(obj: bpy.types.Object, depth: int = 0) -> Floats:
+    """
+    The 8 corners of what an object shows, in its own space: its ``bound_box``, or for an empty
+    showing a collection, the box around the collection's objects (and what they show in turn).
+    """
+    group = obj.instance_collection if obj.instance_type == 'COLLECTION' else None
+    if group is not None and depth < _DEPTH:
+        offset = np.array(group.instance_offset, dtype=np.float64)
+        found: list[Floats] = []
+        for part in group.all_objects:
+            matrix = np.array(part.matrix_world, dtype=np.float64)
+            found.append(_bounds(part, depth + 1) @ matrix[:3, :3].T + matrix[:3, 3] - offset)
+        if found:
+            low, high = np.concatenate(found).min(axis=0), np.concatenate(found).max(axis=0)
+            return np.array([(x, y, z) for x in (low[0], high[0]) for y in (low[1], high[1])
+                             for z in (low[2], high[2])])
+    return np.array([tuple(corner) for corner in obj.bound_box], dtype=np.float64)
+
+
+class _Boxes:
+    """The boxes placed so far, binned in a grid of cells as wide as the two widest, to test a box against its neighbours."""
+
+    def __init__(self, widest: float) -> None:
+        self.cell: float = max(2.0 * widest, 1e-3)
+        self.bins: dict[tuple[int, int, int], list[_Box]] = {}
+
+    def _key(self, centre: Floats) -> tuple[int, int, int]:
+        x, y, z = (int(value) for value in np.floor(centre / self.cell))
+        return x, y, z
+
+    def add(self, box: _Box) -> None:
+        self.bins.setdefault(self._key(box.centre), []).append(box)
+
+    def hits(self, box: _Box) -> bool:
+        x, y, z = self._key(box.centre)
+        radius = float(np.linalg.norm(box.half))
+        for dx, dy, dz in _AROUND:
+            for other in self.bins.get((x + dx, y + dy, z + dz), ()):
+                apart = float(np.linalg.norm(other.centre - box.centre))
+                if apart <= radius + float(np.linalg.norm(other.half)) and _overlap(box, other):
+                    return True
+        return False
+
+
 class _Scene:
-    """The scene's visible meshes but the props', in world space: triangles and points to test boxes against."""
+    """
+    The scene's visible meshes, instances included, but the props' (and what they show), in world
+    space: triangles and points to test boxes against.
+    """
 
     def __init__(self, leave_out: Iterable[bpy.types.Object]) -> None:
         skip = set(leave_out)
@@ -567,24 +628,35 @@ class _Scene:
         points: list[Floats] = []
         tris: list[Ints] = []
         total = 0
-        for obj in bpy.context.scene.objects:
-            if obj.type != 'MESH' or obj in skip or not obj.visible_get():
+        shapes: dict[int, tuple[Floats, Ints]] = {}  # one read per mesh, however many show it
+        for instance in depsgraph.object_instances:
+            evaluated = instance.object
+            if evaluated is None or evaluated.type != 'MESH':
                 continue
-            evaluated = obj.evaluated_get(depsgraph)
-            mesh = evaluated.to_mesh()
-            assert mesh is not None  # a mesh object always gives one
-            try:
-                co = np.zeros(len(mesh.vertices) * 3)
-                mesh.vertices.foreach_get("co", co)
-                mesh.calc_loop_triangles()
-                corner = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int64)
-                mesh.loop_triangles.foreach_get("vertices", corner)
-            finally:
-                evaluated.to_mesh_clear()
-            matrix = np.array(evaluated.matrix_world, dtype=np.float64)
-            points.append(co.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3])
-            tris.append(corner.reshape(-1, 3) + total)
-            total += len(co) // 3
+            parent = instance.parent if instance.is_instance else None
+            owner = (parent if parent is not None else evaluated).original
+            if owner is None or owner in skip or evaluated.original in skip or not owner.visible_get():
+                continue
+            data = evaluated.data
+            key = data.as_pointer() if data is not None else evaluated.as_pointer()
+            shape = shapes.get(key)
+            if shape is None:
+                mesh = evaluated.to_mesh()
+                assert mesh is not None  # a mesh object always gives one
+                try:
+                    co = np.zeros(len(mesh.vertices) * 3)
+                    mesh.vertices.foreach_get("co", co)
+                    mesh.calc_loop_triangles()
+                    corner = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int64)
+                    mesh.loop_triangles.foreach_get("vertices", corner)
+                finally:
+                    evaluated.to_mesh_clear()
+                shape = shapes[key] = (co.reshape(-1, 3), corner.reshape(-1, 3))
+            matrix = np.array(instance.matrix_world, dtype=np.float64)
+            co_local, corner_local = shape
+            points.append(co_local @ matrix[:3, :3].T + matrix[:3, 3])
+            tris.append(corner_local + total)
+            total += len(co_local)
         self.points: Floats = np.concatenate(points) if points else np.zeros((0, 3))
         triangles = np.concatenate(tris) if tris else np.zeros((0, 3), dtype=np.int64)
         self.tree: BVHTree | None = BVHTree.FromPolygons(self.points.tolist(), triangles.tolist(), all_triangles=True) \
@@ -607,7 +679,25 @@ class _Scene:
                 local = box.axes @ (np.array(co) - box.centre)
                 if (np.abs(local) < box.half).all():
                     return True
-        return False
+        return self.inside(box.centre)
+
+    def inside(self, point: Floats) -> bool:
+        """
+        Whether a point is inside a closed mesh (a pillar, a wall): every ray from it, up and four
+        ways across, leaves through the back of a face (or meets faces level with one, such as a
+        pillar's top under the ceiling). Not down: a floor often lies level with the mesh's base.
+        A room whose faces face in, or a lone plane overhead, is not around it.
+        """
+        if self.tree is None:
+            return False
+        start = Vector(point.tolist())
+        for direction in _OUT:
+            ahead = Vector(direction)
+            hit, _normal, _index, _distance = self.tree.ray_cast(start, ahead)
+            if hit is None or not any(float(normal.dot(ahead)) > 0.0 for _co, normal, _face, _apart
+                                      in self.tree.find_nearest_range(hit, _LEVEL_WITH)):
+                return False
+        return True
 
 
 def _frame(spot: Candidate, align: str, yaw: float) -> Floats:
@@ -650,10 +740,14 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
     - ``scale``: [lowest, highest] uniform scale, picked at random (default [1, 1]).
 
     With ``avoid_overlap`` a prop whose oriented bounding box (2 mm in from each face) overlaps
-    one already placed, or the scene's visible meshes (the props' own objects left out), is not
-    put there; it tries the rule's next candidate, so a rule can place fewer than it asks.
+    one already placed, or the scene's visible meshes and instances (the props' own objects left
+    out), or stands inside a closed one (every ray from it, up and across, leaves through the back
+    of a face), is not put there; it tries the rule's next candidate, so a rule can place fewer
+    than it asks. A rule's ``density`` may ask for at most 100,000 props.
 
-    :param props: Names to objects (any type, bounds from ``bound_box``).
+    :param props: Names to objects (any type; bounds from ``bound_box``, or for an empty showing a
+        collection, from the collection's objects). A copy keeps the prop's world rotation and
+        scale (a parent's included).
     :param candidates: Candidates from ``candidates``.
     :param rules: The rules, as above.
     :param seed: Random seed: the same seed, scene and arguments give the same layout.
@@ -662,7 +756,8 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
     :return: The new objects, in the order placed.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a rule naming an unknown prop, kind or align, with both or neither of
-        count and density, or values out of range. A failure leaves the scene as it was.
+        count and density, a density asking for over 100,000 props, or values out of range. A
+        failure leaves the scene as it was.
     """
     protos = _props(props)
     spots = _spots(candidates)
@@ -676,6 +771,21 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
     if given_collection is not None and not isinstance(given_collection, bpy.types.Collection):
         raise TypeError(f"collection must be a collection or None, not {shown(given_collection)}")
     target = given_collection if given_collection is not None else bpy.context.collection
+    eligible = [np.array([spot.kind in plan.kinds for spot in spots], dtype=np.bool_) for plan in plans]
+    wanted: list[int] = []
+    for k, (plan, ok) in enumerate(zip(plans, eligible, strict=True)):
+        if plan.density is None:
+            wanted.append(cast(int, plan.count))
+            continue
+        area = sum(spot.area for spot, keep in zip(spots, ok, strict=True) if keep)
+        asked = plan.density * area
+        if not asked <= _MOST_PROPS:
+            raise ValueError(f"rules[{k}].density: {plan.density:g} a square metre over the candidates' "
+                             f"{area:.6g} m^2 asks for {asked:.6g} props, over {_MOST_PROPS}")
+        wanted.append(round(asked))
+    shapes = [(world_matrix(protos[plan.prop])[:3, :3], _bounds(protos[plan.prop])) for plan in plans]
+    widest = max((float(np.linalg.norm((local.max(axis=0) - local.min(axis=0)) / 2.0 * np.linalg.norm(own, axis=0)))
+                  * plan.scale[1] for plan, (own, local) in zip(plans, shapes, strict=True)), default=0.0)
     scene = _Scene(protos.values()) if avoid else None
     at = np.array([spot.position for spot in spots], dtype=np.float64).reshape(-1, 3)
     near = kdtree.KDTree(len(spots))
@@ -683,30 +793,25 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
         near.insert(point, k)
     near.balance()
     used = np.zeros(len(spots), dtype=np.bool_)
-    boxes: list[_Box] = []
+    boxes = _Boxes(widest)
     placed: list[bpy.types.Object] = []
     try:
-        for plan in plans:
+        for plan, ok, count, (own, local) in zip(plans, eligible, wanted, shapes, strict=True):
             proto = protos[plan.prop]
-            own = np.array(proto.matrix_basis.to_3x3(), dtype=np.float64)
-            local = np.array([tuple(corner) for corner in proto.bound_box], dtype=np.float64)
-            eligible = np.array([spot.kind in plan.kinds for spot in spots], dtype=np.bool_)
-            wanted = plan.count if plan.count is not None else \
-                round(cast(float, plan.density) * sum(spot.area for spot, ok in zip(spots, eligible, strict=True) if ok))
-            order = rng.permutation(np.flatnonzero(eligible)).tolist()
+            order = rng.permutation(np.flatnonzero(ok)).tolist()
             tried = np.zeros(len(spots), dtype=np.bool_)
-            centre: Floats | None = None
+            pool: list[int] = []  # the cluster's candidates not yet tried
             made = 0
             cursor = 0
-            while made < wanted:
+            while made < count:
                 index: int | None = None
-                if plan.cluster > 0.0 and centre is not None:
-                    pool = [i for _co, i, _d in near.find_range(centre.tolist(), plan.cluster)
-                            if eligible[i] and not used[i] and not tried[i]]
-                    if pool:
-                        index = int(pool[int(rng.integers(len(pool)))])
-                    else:
-                        centre = None
+                while pool and index is None:  # the next in the cluster, at random
+                    k = int(rng.integers(len(pool)))
+                    pool[k], pool[-1] = pool[-1], pool[k]
+                    pick = pool.pop()
+                    if not used[pick] and not tried[pick]:
+                        index = pick
+                starts = index is None  # a candidate from the rule's order: it starts a cluster
                 if index is None:
                     while cursor < len(order) and (used[order[cursor]] or tried[order[cursor]]):
                         cursor += 1
@@ -726,7 +831,7 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
                 box = _Box(centre=origin + linear @ ((low + high) / 2.0),
                            axes=(linear / np.maximum(lengths, 1e-12)).T,
                            half=np.maximum((high - low) / 2.0 * lengths - _GAP, 0.0))
-                if scene is not None and (any(_overlap(box, other) for other in boxes) or scene.hits(box)):
+                if scene is not None and (boxes.hits(box) or scene.hits(box)):
                     continue
                 obj = cast(bpy.types.Object, proto.copy())
                 obj.parent = None
@@ -735,11 +840,12 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
                 obj.matrix_world = Matrix(full.tolist())
                 target.objects.link(obj)
                 placed.append(obj)
-                boxes.append(box)
+                boxes.add(box)
                 used[index] = True
                 made += 1
-                if plan.cluster > 0.0 and centre is None:
-                    centre = np.array(spot.position)
+                if plan.cluster > 0.0 and starts:
+                    pool = [i for _co, i, _d in near.find_range(spot.position, plan.cluster)
+                            if ok[i] and not used[i] and not tried[i]]
     except BaseException:
         for obj in placed:
             bpy.data.objects.remove(obj)
@@ -831,12 +937,16 @@ def blend_mask(obj: bpy.types.Object, kind: str, *, attribute: str | None = None
     :param seed: The noise's random seed.
     :return: The attribute's name.
     :raises TypeError: For an object that is not a mesh object, or arguments of the wrong type.
-    :raises ValueError: For an unknown kind, a mesh without vertices, or values out of range.
+    :raises ValueError: For an object in Edit Mode, an unknown kind, a mesh without vertices, or
+        values out of range.
     """
     given = cast(object, obj)  # typed loosely: MCP callers send anything
     if not isinstance(given, bpy.types.Object) or given.type != 'MESH':
         raise TypeError(f"obj must be a mesh object, not {shown(given)}")
     mesh = cast(bpy.types.Mesh, given.data)
+    if given.mode == 'EDIT' or mesh.is_editmode:  # its mesh holds stale data until Edit Mode ends
+        raise ValueError(f"obj: {given.name!r} is in Edit Mode; leave it (bpy.ops.object.mode_set(mode='OBJECT')) "
+                         f"first")
     look = cast(str, choice(kind, "kind", MASK_KINDS))
     given_name = cast(object, attribute)
     if given_name is not None and (not isinstance(given_name, str) or not given_name):

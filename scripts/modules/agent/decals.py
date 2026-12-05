@@ -27,6 +27,7 @@ from typing import Any, cast
 import bpy
 import numpy as np
 import numpy.typing as npt
+from mathutils.bvhtree import BVHTree
 
 from ._images import keep
 from ._numbers import number, shown, whole
@@ -55,6 +56,7 @@ _UP = 0.9  # and at least this, ground
 _EDGE = math.radians(30.0)  # convex edges turning at least this much get EDGES decals
 _BASE = 0.5  # metres over the target's foot that BASE decals keep under
 _TRIES = 8  # tries per decal before a rule gives up on it
+_OFFSET, _ANGLE = 0.002, 80.0  # project's offset and max_angle, for scatter's decals
 
 
 # -- Pictures --------------------------------------------------------------------------------------
@@ -354,11 +356,13 @@ def _image(value: object, name: str, created: list[bpy.types.ID]) -> bpy.types.I
         found = bpy.data.images.get(value)
         if found is not None:
             return found
+        known = {item.as_pointer() for item in bpy.data.images}
         try:
             loaded = bpy.data.images.load(value, check_existing=True)
         except RuntimeError as error:
             raise ValueError(f"image: {value!r} is no image and no file Blender can read") from error
-        created.append(loaded)
+        if loaded.as_pointer() not in known:  # one already loaded from the file is the caller's
+            created.append(loaded)
         return loaded
     if isinstance(value, np.ndarray):
         pixels = np.asarray(value, dtype=np.float32)
@@ -458,18 +462,40 @@ def project(target: bpy.types.Object, location: Sequence[float], normal: Sequenc
     if name is not None and (not isinstance(cast(object, name), str) or not name):
         raise TypeError(f"name must be a non-empty string or None, not {shown(name)}")
     label = name if name is not None else f"{obj.name}_decal"
+    return _project(obj, _world_mesh(obj), centre, facing, (width, height), turn, image, atlas_cell, lift, widest,
+                    label)
+
+
+def _near(tree: BVHTree | None, mesh: tuple[Floats, Ints, Floats], centre: Floats, radius: float
+          ) -> tuple[Floats, Ints, Floats]:
+    """The mesh's triangles with a point within ``radius`` of ``centre``, in their order, corners renumbered."""
+    points, tris, normals = mesh
+    found = [] if tree is None else sorted(index for _co, _normal, index, _distance
+                                           in tree.find_nearest_range(centre.tolist(), radius))
+    if not found:
+        return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64), np.zeros((0, 3))
+    chosen = np.array(found, dtype=np.int64)
+    used, renumbered = np.unique(tris[chosen], return_inverse=True)
+    return points[used], renumbered.reshape(-1, 3), normals[chosen]
+
+
+def _project(obj: bpy.types.Object, mesh: tuple[Floats, Ints, Floats], centre: Floats, facing: Floats,
+             size: tuple[float, float], turn: float, image: bpy.types.Image | str | np.ndarray | None,
+             cell: tuple[int, int, int, int] | None, lift: float, widest: float, label: str) -> bpy.types.Object:
+    """``project`` with its arguments checked, given the target's world mesh (or its part near the decal)."""
+    width, height = size
     axes = _frame(facing, turn)
     half = np.array([width / 2.0, height / 2.0, max(width, height) / 2.0])
-    points, tris, normals = _world_mesh(obj)
+    points, tris, normals = mesh
     pieces = _pieces(points, tris, normals, centre, axes, half, lift, widest)
     if not pieces:
         raise ValueError(f"the decal box at {centre.round(4).tolist()} holds no faces of {obj.name!r} facing within "
                          f"{widest:g} degrees of {facing.round(4).tolist()}")
     created: list[bpy.types.ID] = []
     try:
-        picture = _image(image, f"{label}_image", created)
+        picture = image if isinstance(image, bpy.types.Image) else _image(image, f"{label}_image", created)
         material = _material(picture, created)
-        decal = _build(label, pieces, centre, axes, half, atlas_cell, created)
+        decal = _build(label, pieces, centre, axes, half, cell, created)
         decal.data.materials.append(material)  # pyright: ignore[reportAttributeAccessIssue,reportOptionalMemberAccess]
         collection = obj.users_collection[0] if obj.users_collection else bpy.context.collection
         collection.objects.link(decal)
@@ -657,7 +683,7 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
     material for the call). A rule is a dict:
 
     - ``kind``: the atlas cell to show (a name of its layout);
-    - ``count``: how many (default 1);
+    - ``count``: how many (default 1; at most 10,000 over all the rules);
     - ``where``: one of ``PLACES`` (default ``WALLS``): EDGES on convex edges turning at least 30
       degrees, facing between their faces (like the CURVATURE mesh map's convex edges); BASE on
       walls (faces within about 12 degrees of vertical) within 0.5 m over the target's lowest
@@ -676,13 +702,18 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
     :return: The decal objects.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a rule naming no cell of the atlas or an unknown place, values out of
-        range, or a target with no faces of a rule's place. A failure leaves the scene as it was.
+        range, over 10,000 decals in all, or a target with no faces of a rule's place. A failure
+        leaves the scene as it was.
     """
     obj = _target(target)
     sheet, layout, columns, rows = _atlas(atlas)
     plans = _rules(rules, layout)
+    total = sum(count for _kind, count, _place, _low, _high in plans)
+    if total > _MOST_DECALS:
+        raise ValueError(f"rules: {total} decals in all, over {_MOST_DECALS}")
     rng = np.random.default_rng(whole(seed, "seed", low=0))
-    points, tris, normals = _world_mesh(obj)
+    points, tris, normals = _world_mesh(obj)  # read once: each decal looks at the part near it
+    tree = BVHTree.FromPolygons(points.tolist(), tris.tolist(), all_triangles=True) if len(tris) else None
     corners = points[tris]
     areas = 0.5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
     walls = np.abs(normals[:, 2]) <= _SIDE
@@ -719,10 +750,12 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
         _ = _material(picture, created)  # made here, so the decals share it and a failure takes it away
         for kind, count, place, low, high in plans:
             shapes, weights, faces_normal = surfaces[place]
+            cdf = (weights / weights.sum()).cumsum()  # as rng.choice(p=...) draws, once per rule
+            cdf /= cdf[-1]
             column, row = layout[kind]
             for _ in range(count):
                 for _attempt in range(_TRIES):
-                    pick = int(rng.choice(len(weights), p=weights / weights.sum()))
+                    pick = int(np.searchsorted(cdf, rng.random(), side="right"))
                     if place == "EDGES":
                         t = float(rng.random())
                         at = shapes[pick][0] + (shapes[pick][1] - shapes[pick][0]) * t
@@ -732,9 +765,14 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
                         at = (1.0 - r1) * tri[0] + r1 * (1.0 - r2) * tri[1] + r1 * r2 * tri[2]
                     side = float(rng.uniform(low, high))
                     turn = float(rng.uniform(-15.0, 15.0)) if place in ("WALLS", "BASE") else float(rng.uniform(0, 360))
+                    length = float(np.linalg.norm(faces_normal[pick]))
+                    if not length > 0.0:  # a face with no area faces nowhere
+                        continue
+                    reach = side * math.sqrt(3.0) / 2.0 + _MOST_MITRE * _OFFSET + 0.01  # the box, lifted, and a hair
                     try:
-                        decal = project(obj, at.tolist(), faces_normal[pick].tolist(), size=(side, side), angle=turn,
-                                        image=picture.name, cell=(columns, rows, column, row))
+                        decal = _project(obj, _near(tree, (points, tris, normals), at, reach), at,
+                                         faces_normal[pick] / length, (side, side), turn, picture,
+                                         (columns, rows, column, row), _OFFSET, _ANGLE, f"{obj.name}_decal")
                     except ValueError:
                         continue
                     made.append(decal)
