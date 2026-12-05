@@ -895,15 +895,16 @@ def tip_alpha(hair_obj: bpy.types.Object, *, start: float = 0.75, name: str = "h
     way from root to tip (``hair_root_distance``) and falling linearly to 0 at the tip.
     ``agent.toon.setup(hair, alpha_attribute=name)`` then cuts the hair where it is under 0.5 (the
     outer half of the fall), in the toon view, EEVEE and the engine material, so tips taper
-    however wide the strand. An attribute of that name is rewritten.
+    however wide the strand. A point float attribute of that name is rewritten.
 
     :param start: Where the fall begins, as a share of the strand's length (0 to under 1).
     :param name: The attribute's name.
     :return: ``name``.
     :raises TypeError: If ``hair_obj`` is not a mesh object, or for an argument of the wrong type.
     :raises ValueError: For hair without the point float ``hair_root_distance`` (make it with
-        ``strands``), a ``start`` out of range, or an empty name or one the mesh needs for itself
-        (``position``, ``hair_root_distance``, ...). Nothing is changed then.
+        ``strands``), a ``start`` out of range, or an empty name, one the mesh needs for itself
+        (``position``, ``hair_root_distance``, ...) or one of an attribute of another type or
+        domain (``hair_strand``, a UV map). Nothing is changed then.
     """
     hair = _mesh_object(hair_obj, "hair_obj")
     begin = number(start, "start", low=0.0)
@@ -918,12 +919,12 @@ def tip_alpha(hair_obj: bpy.types.Object, *, start: float = 0.75, name: str = "h
     existing = next((a for a in mesh.attributes if a.name == attribute), None)
     if attribute == "hair_root_distance" or (existing is not None and (existing.is_required or existing.is_internal)):
         raise ValueError(f"name: {attribute!r} is an attribute {hair.name!r} needs for itself")
+    if existing is not None and not (existing.data_type == 'FLOAT' and existing.domain == 'POINT'):
+        raise ValueError(f"name: {hair.name!r} already has a {existing.data_type} {existing.domain} attribute "
+                         f"{attribute!r} (another kind of data): pick another name")
     distance = np.zeros(len(found.data), dtype=np.float64)
     found.data.foreach_get("value", distance)
     alpha = np.clip((1.0 - distance) / (1.0 - begin), 0.0, 1.0)
-    if existing is not None and not (existing.data_type == 'FLOAT' and existing.domain == 'POINT'):
-        mesh.attributes.remove(existing)
-        existing = None
     made = existing if existing is not None else mesh.attributes.new(attribute, 'FLOAT', 'POINT')
     assert isinstance(made, bpy.types.FloatAttribute)
     made.data.foreach_set("value", alpha.astype(np.float32))
@@ -949,13 +950,14 @@ def _gaussian(values: Array, sigma: float) -> Array:
     return np.fft.irfft2(np.fft.rfft2(values, s=shape) * kernel, s=shape)[:height, :width]
 
 
-def _texel_size(head: bpy.types.Object, uv_map: str | None, size: int) -> float:
-    """World units per texel of ``head``'s UV layout at ``size``: the square root of its surface's
-    world area over its layout's area, over ``size`` (0 for a layout or surface without area)."""
+def _areas(head: bpy.types.Object, uv_map: str | None) -> tuple[str, float, float]:
+    """``head``'s UV map's name, its surface's world area and its layout's area within the 0-1
+    square (UDIM tile 1001, the one a bake fills), as the scene shows it."""
     with ExitStack() as cleanup:
         mesh, matrix = evaluated_mesh(head, bpy.context.evaluated_depsgraph_get(), cleanup)
         layer = mesh.uv_layers.active if uv_map is None else mesh.uv_layers.get(uv_map)
         assert layer is not None  # texel_samples found it
+        name = layer.name
         mesh.calc_loop_triangles()
         corners = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
         mesh.loop_triangles.foreach_get("loops", corners)
@@ -969,8 +971,9 @@ def _texel_size(head: bpy.types.Object, uv_map: str | None, size: int) -> float:
     world = 0.5 * float(np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1).sum())
     t = uv.reshape(-1, 2)[tris]
     e1, e2 = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
-    layout = 0.5 * float(np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]).sum())
-    return math.sqrt(world / layout) / size if world > 0.0 and layout > 0.0 else 0.0
+    inside = ((t.mean(axis=1) >= 0.0) & (t.mean(axis=1) < 1.0)).all(axis=1)
+    layout = 0.5 * float(np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0])[inside].sum())
+    return name, world, layout
 
 
 def shadow_mask(
@@ -1001,15 +1004,21 @@ def shadow_mask(
 
     :param head_obj: The head: a mesh with a UV layout.
     :param hair_obj: The hair mesh, whose faces cast the shadow.
-    :param size: The image's width and height in pixels, 8 to 8192.
+    :param size: The image's width and height in pixels, 8 to 4096. Time and memory grow with its
+        square: at 4096, some 4 million rays in Python (seconds to tens of seconds) and a few GB.
     :param light: The direction toward the light in world space (any length but 0): the default
         is in front of a character facing -Y, a little above.
     :param softness: The shadow edge's blur, a Gaussian's standard deviation in world units (0
-        for a hard edge).
+        for a hard edge); past a quarter of the layout's width it blurs no further.
     :param uv_map: The head's UV map (default: its active one).
     :param filepath: Also save the mask here, as an 8-bit grey PNG that the image then loads from.
     :param image_name: The image's name; an image of that name is replaced.
-    :return: The image: float, Non-Color, the mask in RGB, alpha 1.
+    :return: The image: float, Non-Color, the mask in RGB, alpha 1. Its ``agent_hair_shadow``
+        property records ``uv_map``, ``light`` (unit), ``softness`` and ``overlap``: the share of
+        the layout whose texels more than one island covers (a mirrored layout). Those texels
+        hold the shadow of one of the islands' surfaces for all of them, which an asymmetric
+        fringe gets wrong; a printed note says so past 5 %. Bake into a layout without overlaps
+        (the toon material's ``uv_map``) for such hair.
     :raises TypeError: If ``head_obj`` or ``hair_obj`` is not a mesh object, or for an argument of
         the wrong type.
     :raises ValueError: For a missing UV map or one that covers no texel (naming ``uv_map``), a
@@ -1020,7 +1029,7 @@ def shadow_mask(
     hair = _mesh_object(hair_obj, "hair_obj")
     if head == hair:
         raise ValueError("hair_obj is head_obj: the hair must be an object of its own")
-    pixels = whole(size, "size", low=8, high=8192)
+    pixels = whole(size, "size", low=8, high=4096)
     toward = _vector("light", light)
     length = float(np.linalg.norm(toward))
     if length < 1e-12:
@@ -1036,7 +1045,12 @@ def shadow_mask(
     if not covered.any():
         raise ValueError(f"uv_map: {head.name!r}'s UV layout covers no texel at size {pixels}")
     tree = _Scalp(hair, "hair_obj").tree
-    scale = _texel_size(head, uv_map, pixels)
+    layer, world, layout = _areas(head, uv_map)
+    scale = math.sqrt(world / layout) / pixels if world > 0.0 and layout > 0.0 else 0.0
+    overlap = max(0.0, 1.0 - float(covered.mean()) / layout) if layout > 0.0 else 0.0
+    if overlap > 0.05:
+        print(f"agent.hair.shadow_mask: {overlap:.0%} of {head.name!r}'s UV layout {layer!r} overlaps itself "
+              "(mirrored islands?): those texels hold one island's shadow for all of them")
 
     points: Array = samples["position"][covered]
     normals: Array = samples["normal"][covered]
@@ -1052,7 +1066,7 @@ def shadow_mask(
     lit[covered] = values
     if blur > 0.0 and scale > 0.0:
         weight = covered.astype(np.float64)
-        sigma = blur / scale
+        sigma = min(blur / scale, 0.25 * pixels)  # wider, the blur is already all but flat
         spread = _gaussian(lit * weight, sigma) / np.maximum(_gaussian(weight, sigma), 1e-12)
         lit = np.where(covered, np.clip(spread, 0.0, 1.0), 1.0)
     holes = np.ascontiguousarray(np.where(covered, lit, np.nan), dtype=np.float32)
@@ -1068,4 +1082,5 @@ def shadow_mask(
         path = write_png(bpy.path.abspath(filepath), mask, bit_depth=8)
         image.source = 'FILE'
         image.filepath = str(path)  # frees the buffer: it loads from the file
+    image["agent_hair_shadow"] = {"uv_map": layer, "light": toward.tolist(), "softness": blur, "overlap": overlap}
     return image

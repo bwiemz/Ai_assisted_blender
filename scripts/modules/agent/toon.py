@@ -1397,26 +1397,46 @@ def gbuffer_attributes(objects: Iterable[bpy.types.Object | str]) -> list[str]:
 
 
 def _alpha_tested(gbuffer: GBuffer, settings: Sequence[ToonSettings]) -> GBuffer:
-    """``gbuffer`` with each pixel an ``alpha_attribute`` under 0.5 cuts showing what is behind:
-    the view drawn again without the objects that cut (their own surfaces behind are not seen)."""
-    cut = np.zeros(gbuffer.tri.shape, dtype=np.bool_)
-    cutters: list[str] = []
-    for index, own in enumerate(settings):
-        alpha = gbuffer.attribute(index, own.alpha_attribute) if own.alpha_attribute is not None else None
-        if alpha is None or alpha.ndim != 2:
-            continue
-        with np.errstate(invalid="ignore"):
-            here = gbuffer.mask(index) & (alpha < 0.5)
-        if here.any():
-            cut |= here
-            cutters.append(gbuffer.names[index])
-    if not cutters:
+    """
+    ``gbuffer`` with each pixel an ``alpha_attribute`` under 0.5 cuts showing what is behind it,
+    as an alpha test does: there the view is drawn again without the object that cut (its own
+    surfaces behind are not seen), and what shows is tested again, until a pixel shows a surface
+    that is not cut or nothing (each view without a set of objects drawn once).
+    """
+    alphas = {index: own.alpha_attribute for index, own in enumerate(settings) if own.alpha_attribute is not None}
+    if not alphas:
         return gbuffer
-    under = gbuffer.without(cutters)
-    to_ours = np.array([gbuffer.names.index(name) for name in under.names] + [-1], dtype=np.int32)
+    shown = gbuffer
     tri, bary, ids, depth = gbuffer.tri.copy(), gbuffer.bary.copy(), gbuffer.object.copy(), gbuffer.depth.copy()
-    tri[cut], bary[cut], ids[cut], depth[cut] = under.tri[cut], under.bary[cut], to_ours[under.object[cut]], under.depth[cut]
-    return dataclasses.replace(gbuffer, tri=tri, bary=bary, object=ids, depth=depth)
+    removed = np.zeros(gbuffer.tri.shape, dtype=np.int64)  # each pixel's set of objects left out, by number
+    sets: list[frozenset[int]] = [frozenset()]
+    views: dict[int, GBuffer] = {}
+    for _ in range(len(alphas)):  # each pass leaves out one more object at a pixel
+        dropped = np.full(gbuffer.tri.shape, -1, dtype=np.int64)
+        for index, name in alphas.items():
+            alpha = shown.attribute(index, name)
+            if alpha is None or alpha.ndim != 2:
+                continue
+            with np.errstate(invalid="ignore"):
+                dropped[shown.mask(index) & (alpha < 0.5)] = index
+        cut = dropped >= 0
+        if not cut.any():
+            break
+        for before, index in {(int(r), int(d)) for r, d in zip(removed[cut], dropped[cut], strict=True)}:
+            left_out = sets[before] | {index}
+            if left_out not in sets:
+                sets.append(left_out)
+            number = sets.index(left_out)
+            if number not in views:
+                views[number] = gbuffer.without(sorted(gbuffer.names[k] for k in left_out))
+            under = views[number]
+            to_ours = np.array([gbuffer.names.index(n) for n in under.names] + [-1], dtype=np.int32)
+            here = cut & (removed == before) & (dropped == index)
+            tri[here], bary[here], depth[here] = under.tri[here], under.bary[here], under.depth[here]
+            ids[here] = to_ours[under.object[here]]
+            removed[here] = number
+        shown = dataclasses.replace(gbuffer, tri=tri.copy(), bary=bary.copy(), object=ids.copy(), depth=depth.copy())
+    return shown
 
 
 def _is_hair(tables: MeshTables) -> bool:

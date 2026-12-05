@@ -579,6 +579,25 @@ def card_and_wall() -> tuple[bpy.types.Object, bpy.types.Object]:
     return card, wall
 
 
+def card_behind() -> bpy.types.Object:
+    """A 1.6 m x 1 m card at y = 0.02, between ``card_and_wall``'s card and wall, a grid of 0.1 m
+    cells, with float point attributes ``edge`` (0 right of x = 0.6, out beside the front card)
+    and ``hidden`` (0 in its lower left quarter, behind the front card's cut half)."""
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=16, y_subdivisions=10, size=1.0, location=(0.0, 0.02, 0.0),
+                                    rotation=(math.radians(90.0), 0.0, 0.0))
+    card = bpy.context.active_object
+    assert card is not None
+    card.name = "Behind"
+    card.scale = (1.6, 1.0, 1.0)
+    bpy.context.view_layer.update()
+    co = world_co(card)
+    for name, keep in (("edge", co[:, 0] < 0.6), ("hidden", ~((co[:, 0] < -0.05) & (co[:, 2] < -0.05)))):
+        attribute = mesh_of(card).attributes.new(name, 'FLOAT', 'POINT')
+        assert isinstance(attribute, bpy.types.FloatAttribute)
+        attribute.data.foreach_set("value", keep.astype(np.float32))
+    return card
+
+
 def fringe() -> bpy.types.Object:
     """A fringe card in front of ``scalp()``'s forehead: 13 cm in front of its centre, 14 cm wide,
     from 3 cm to 15 cm above the centre, facing -Y."""
@@ -730,6 +749,12 @@ class HairShadingTest(unittest.TestCase):
             _ = agent.hair.tip_alpha(hair, start=1.0)
         with self.assertRaisesRegex(ValueError, "name"):
             _ = agent.hair.tip_alpha(hair, name="")
+        # An attribute of that name of another type or domain is refused, not replaced.
+        for taken in ("hair_strand", "UVMap"):
+            with self.assertRaisesRegex(ValueError, "name"):
+                _ = agent.hair.tip_alpha(hair, name=taken)
+        self.assertEqual(len(face_strand(hair)), len(mesh_of(hair).polygons))
+        self.assertEqual(mesh_of(hair).uv_layers.keys(), ["UVMap"])
         bpy.ops.mesh.primitive_cube_add()
         cube = bpy.context.active_object
         assert cube is not None
@@ -765,6 +790,34 @@ class HairShadingTest(unittest.TestCase):
         self.assertEqual(contract["scalars"]["AlphaUV"], 1.0)  # after its one UV map
         self.assertFalse(agent.toon.contract(wall)["flags"]["AlphaFromAttribute"])
         self.assertEqual(agent.toon.contract(wall)["scalars"]["AlphaUV"], -1.0)
+
+    def test_alpha_cuts_through_several_cut_objects(self) -> None:
+        # Where the front card is cut, what shows is whatever is behind it there, itself tested:
+        # the card behind (green) when its alpha is 1 there, even though it is cut elsewhere; the
+        # wall (red) where the card behind is cut too.
+        card, wall = card_and_wall()
+        behind = card_behind()
+        _ = agent.toon.setup(wall, base_color=(0.8, 0.05, 0.05, 1.0), outline_width=0.0)
+        _ = agent.toon.setup(card, base_color=(0.05, 0.05, 0.8, 1.0), alpha_attribute="card_alpha", outline_width=0.0)
+        objects = [card, behind, wall]
+
+        def view(alpha: str) -> np.ndarray:
+            _ = agent.toon.setup(behind, base_color=(0.05, 0.8, 0.05, 1.0), alpha_attribute=alpha, outline_width=0.0)
+            return agent.snapshot.view_pixels(objects, "front", "TOON", size=64, light=(0.0, -1.0, 0.3)).astype(int)
+
+        def green(pixel: np.ndarray) -> bool:
+            return bool(pixel[1] > pixel[0] + 50 and pixel[1] > pixel[2] + 50)
+
+        def red(pixel: np.ndarray) -> bool:
+            return bool(pixel[0] > pixel[1] + 50 and pixel[0] > pixel[2] + 50)
+
+        # The view frames the 2 m wall in columns 10 to 53: pixel 31.5 + 22 x (or z), rows bottom first.
+        edge = view("edge")
+        self.assertTrue(red(edge[32, 47]), "the card behind is cut right of x = 0.6, showing the wall")
+        self.assertTrue(green(edge[24, 32]), "under the front card's cut, the card behind")
+        hidden = view("hidden")
+        self.assertTrue(red(hidden[24, 26]), "under both cuts, the wall")
+        self.assertTrue(green(hidden[24, 37]), "under the front card's cut only, the card behind")
 
     def test_hair_settings_are_checked(self) -> None:
         card, _wall = card_and_wall()
@@ -819,6 +872,8 @@ class HairShadingTest(unittest.TestCase):
             mesh_of(bare).uv_layers.remove(layer)
         with self.assertRaisesRegex(ValueError, "uv_map"):
             _ = agent.hair.shadow_mask(bare, hair, size=64)
+        with self.assertRaisesRegex(ValueError, "size"):
+            _ = agent.hair.shadow_mask(bare, hair, size=4097)  # at most 4096: the cost grows with its square
         head = scalp()
         with self.assertRaisesRegex(ValueError, "uv_map"):
             _ = agent.hair.shadow_mask(head, hair, size=64, uv_map="Nope")
@@ -830,6 +885,27 @@ class HairShadingTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             _ = agent.hair.shadow_mask(head, bpy.data.objects.new("Empty", None))
         self.assertEqual(len(bpy.data.images), 0, "a refused call makes no image")
+
+    def test_shadow_notes_overlapping_islands(self) -> None:
+        # Islands that share texels (a mirrored layout) hold one side's shadow for both: the image
+        # records how much of the layout overlaps, and a note says so.
+        head, hair = scalp(), fringe()
+        plain = agent.hair.shadow_mask(head, hair, size=128)
+        self.assertLess(float(plain["agent_hair_shadow"]["overlap"]), 0.05)
+        layer = mesh_of(head).uv_layers["UVMap"]
+        uv = np.zeros(len(layer.uv) * 2, dtype=np.float32)
+        layer.uv.foreach_get("vector", uv)
+        uv = uv.reshape(-1, 2)
+        uv[:, 0] = np.minimum(uv[:, 0], 1.0 - uv[:, 0])  # both halves round the head on one
+        layer.uv.foreach_set("vector", uv.ravel())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            folded = agent.hair.shadow_mask(head, hair, size=128, image_name="Folded")
+        record = folded["agent_hair_shadow"]
+        self.assertGreater(float(record["overlap"]), 0.4)
+        self.assertIn("overlap", out.getvalue())
+        self.assertEqual((record["uv_map"], record["softness"]), ("UVMap", 0.004))
+        np.testing.assert_allclose(record["light"], np.array([0.0, -1.0, 0.35]) / np.hypot(1.0, 0.35))
 
     def test_hair_shadow_darkens_the_toon(self) -> None:
         head, hair = scalp(), fringe()
