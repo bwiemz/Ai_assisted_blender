@@ -42,9 +42,10 @@ Floats = npt.NDArray[np.float64]
 
 @dataclass(frozen=True)
 class _Shape:
-    """One painted shape, in cell coordinates (x across from the middle, y up from the bottom,
-    both in cell heights): ``kind`` ``twig`` (a capsule), ``leaf`` (pointed oval), ``maple``
-    (five lobes), ``needle`` (a thin capsule), ``petal`` or ``dot`` (discs)."""
+    """One painted shape, in cell coordinates (x across from the middle, y up from the bottom, as
+    shares of the cell's width and height: the cards stretch a cell over the leaf's quad whatever
+    its shape): ``kind`` ``twig`` (a capsule), ``leaf`` (pointed oval), ``maple`` (five lobes),
+    ``needle`` (a thin capsule), ``petal`` or ``dot`` (discs)."""
 
     kind: str
     anchor: tuple[float, float]
@@ -63,11 +64,10 @@ def _along(start: tuple[float, float], direction: tuple[float, float], distance:
     return start[0] + direction[0] * distance, start[1] + direction[1] * distance
 
 
-def _cluster(kind: str, rng: np.random.Generator, aspect: float) -> list[_Shape]:
-    """A cluster's shapes, back to front, its stalk from the bottom middle of a cell ``aspect``
-    cell heights wide."""
+def _cluster(kind: str, rng: np.random.Generator) -> list[_Shape]:
+    """A cluster's shapes, back to front, its stalk from the bottom middle of the cell."""
     bottom = _ATLAS_PADDING
-    sway = float(rng.uniform(-0.05, 0.05)) * aspect
+    sway = float(rng.uniform(-0.05, 0.05))
     reach = 0.6 if kind in ("ROUND", "MAPLE") else 0.82
     top = (sway, bottom + reach)
     twig_length = math.hypot(sway, reach)
@@ -176,7 +176,7 @@ def _extents(shapes: Sequence[_Shape]) -> Floats:
     return extents
 
 
-def _placed(shapes: Sequence[_Shape], extents: Floats, scale: float, aspect: float) -> list[_Shape]:
+def _placed(shapes: Sequence[_Shape], extents: Floats, scale: float) -> list[_Shape]:
     """The cluster with its leaves, needles and flowers grown by ``scale``, then all of it shrunk
     about the stalk's root and lifted on a longer stalk just enough to stay ``_MARGIN`` inside the
     cell's clear edge (so it is fitted, never cut straight by the edge); twigs keep their
@@ -188,7 +188,7 @@ def _placed(shapes: Sequence[_Shape], extents: Floats, scale: float, aspect: flo
     low_x, high_x = float((anchors[known, 0] + reach[:, 0]).min()), float((anchors[known, 0] + reach[:, 1]).max())
     low_y, high_y = float((anchors[known, 1] + reach[:, 2]).min()), float((anchors[known, 1] + reach[:, 3]).max())
     root = _ATLAS_PADDING
-    half = 0.5 * aspect - _ATLAS_PADDING - _MARGIN
+    half = 0.5 - _ATLAS_PADDING - _MARGIN
     room = 1.0 - _ATLAS_PADDING - _MARGIN - root
     lowest, highest = low_y - root, high_y - root
     k = min(1.0, half / max(-low_x, high_x, 1e-9), (room - _MARGIN) / max(highest - min(lowest, _MARGIN), 1e-9))
@@ -201,29 +201,46 @@ def _placed(shapes: Sequence[_Shape], extents: Floats, scale: float, aspect: flo
     return placed
 
 
+def _footprint(signed: Floats, dx: float, dy: float) -> Floats:
+    """How much ``signed`` changes across one pixel (``dx`` x ``dy`` of the cell): the width of its
+    edge on screen, as a shader's fwidth, so a stretched cell's edges stay sharp both ways."""
+    return np.maximum(np.hypot(_step(signed, 1), _step(signed, 0)), min(dx, dy))
+
+
+def _step(values: Floats, axis: int) -> Floats:
+    """The larger change to a neighbour along ``axis`` at each pixel: a central difference would
+    halve it on a thin shape's middle line, where the distance turns between two pixels."""
+    if values.shape[axis] < 2:
+        return np.zeros_like(values)
+    change = np.abs(np.diff(values, axis=axis))
+    before = np.concatenate((np.take(change, [0], axis=axis), change), axis=axis)
+    after = np.concatenate((change, np.take(change, [-1], axis=axis)), axis=axis)
+    return np.maximum(before, after)
+
+
 def _render(shapes: Sequence[_Shape], width: int, height: int, base: Floats, tip: Floats,
             colour: bool) -> npt.NDArray[np.float32]:
     """The cluster drawn into a cell of ``width`` x ``height`` pixels, bottom row first: RGBA, or
     (``colour`` false) only its alpha in channel 3."""
-    aspect = width / height
-    pixel = 1.0 / height  # cell heights per pixel
+    dx, dy = 1.0 / width, 1.0 / height  # a pixel, in shares of the cell
     out = np.zeros((height, width, 4), dtype=np.float64)
-    columns = (np.arange(width) + 0.5) * pixel - 0.5 * aspect
-    rows = (np.arange(height) + 0.5) * pixel
-    low_x, high_x = -0.5 * aspect + _ATLAS_PADDING, 0.5 * aspect - _ATLAS_PADDING
+    columns = (np.arange(width) + 0.5) * dx - 0.5
+    rows = (np.arange(height) + 0.5) * dy
+    low_x, high_x = -0.5 + _ATLAS_PADDING, 0.5 - _ATLAS_PADDING
     low_y, high_y = _ATLAS_PADDING, 1.0 - _ATLAS_PADDING
     for shape in shapes:
-        reach = shape.length + shape.width + 2.0 * pixel
+        reach = shape.length + shape.width
         x0, y0 = shape.anchor
-        span_x = np.flatnonzero(np.abs(columns - x0) <= reach)
-        span_y = np.flatnonzero(np.abs(rows - y0) <= reach)
+        span_x = np.flatnonzero(np.abs(columns - x0) <= reach + 2.0 * dx)
+        span_y = np.flatnonzero(np.abs(rows - y0) <= reach + 2.0 * dy)
         if not len(span_x) or not len(span_y):
             continue
         x, y = (np.asarray(grid, dtype=np.float64) for grid in np.meshgrid(columns[span_x], rows[span_y]))
         signed, side = _distance(shape, x, y)
-        # The clear edge stays clear (a guard: _placed keeps the leaves inside it).
-        inside = np.minimum(np.minimum(x - low_x, high_x - x), np.minimum(y - low_y, high_y - y))
-        alpha = np.clip(0.5 - signed / pixel, 0.0, 1.0) * np.clip(0.5 + inside / pixel, 0.0, 1.0)
+        edge = _footprint(signed, dx, dy)
+        # The clear edge stays clear (a guard: _placed keeps the leaves inside it), in pixels.
+        inside = np.minimum(np.minimum(x - low_x, high_x - x) / dx, np.minimum(y - low_y, high_y - y) / dy)
+        alpha = np.clip(0.5 - signed / edge, 0.0, 1.0) * np.clip(0.5 + inside, 0.0, 1.0)
         window = out[span_y[0]:span_y[-1] + 1, span_x[0]:span_x[-1] + 1]
         if colour:
             t = np.clip(y, 0.0, 1.0)[..., None]
@@ -233,9 +250,11 @@ def _render(shapes: Sequence[_Shape], width: int, height: int, base: Floats, tip
             if shape.kind in ("leaf", "maple", "needle"):
                 paint = paint * np.where(side > 0.0, 0.84, 1.0)[..., None]  # the half away from the light
             if shape.kind in ("leaf", "maple"):
-                rib = np.abs((x - x0) * shape.direction[1] - (y - y0) * shape.direction[0]) < 0.8 * pixel + 0.004
+                ax, ay = shape.direction
+                across = math.hypot(ay * dx, ax * dy)  # a pixel's width across the leaf's axis
+                rib = np.abs((x - x0) * ay - (y - y0) * ax) < 0.8 * across + 0.004
                 paint = paint * np.where(rib, 0.82, 1.0)[..., None]
-            rim = (signed > -1.5 * pixel)[..., None]
+            rim = (signed > -1.5 * edge)[..., None]
             paint = np.where(rim, paint * 0.8, paint)
             window[..., :3] = paint * alpha[..., None] + window[..., :3] * (1.0 - alpha[..., None])
         window[..., 3] = alpha + window[..., 3] * (1.0 - alpha)
@@ -247,21 +266,21 @@ def _render(shapes: Sequence[_Shape], width: int, height: int, base: Floats, tip
     return np.clip(out, 0.0, 1.0).astype(np.float32)
 
 
-def _sized(shapes: Sequence[_Shape], aspect: float) -> list[_Shape]:
+def _sized(shapes: Sequence[_Shape]) -> list[_Shape]:
     """The cluster placed (``_placed``) at the leaf scale that covers ``_COVERAGE`` of the cell,
-    bisected on small renders (or the largest tried, 3, if none does)."""
-    width = max(8, round(_TRIAL * aspect))
+    bisected on small square renders (shares of a cell's area survive its stretch), or the
+    largest tried, 3, if none does."""
     extents = _extents(shapes)
     low, high = 0.2, 3.0
     zero = np.zeros(3)
     for _ in range(14):
         middle = 0.5 * (low + high)
-        alpha = _render(_placed(shapes, extents, middle, aspect), width, _TRIAL, zero, zero, False)[..., 3]
+        alpha = _render(_placed(shapes, extents, middle), _TRIAL, _TRIAL, zero, zero, False)[..., 3]
         if float((alpha > 0.5).mean()) < _COVERAGE:
             low = middle
         else:
             high = middle
-    return _placed(shapes, extents, 0.5 * (low + high), aspect)
+    return _placed(shapes, extents, 0.5 * (low + high))
 
 
 def _colour(value: object, arg: str) -> Floats:
@@ -279,7 +298,9 @@ def leaf_atlas(kind: str = "ROUND", cells: Sequence[int] = (2, 2), size: int = 1
     its cards (cell i at column i % columns, row i // columns from the bottom; 2 % of a cell
     left clear at each edge). The leaves are sized to cover about half of each cell, and each
     cluster is shrunk about its stalk's root as far as it needs to keep 3 % of a cell inside that
-    clear edge (fitted, never cut straight by it).
+    clear edge (fitted, never cut straight by it). A cluster spans its cell's own width and
+    height, whatever the cell's shape: the cards stretch a cell over a quad of the leaf's shape,
+    so every layout shows the same cluster on them.
 
     Colour runs from ``base`` at the stalk to ``tip`` at the cell's top; each leaf has a darker
     half away from the light (the left), a darker rim and, for ``ROUND`` and ``MAPLE``, a midrib.
@@ -323,8 +344,8 @@ def leaf_atlas(kind: str = "ROUND", cells: Sequence[int] = (2, 2), size: int = 1
         cx, cy = cell % columns, cell // columns
         width, height = edges_x[cx + 1] - edges_x[cx], edges_y[cy + 1] - edges_y[cy]
         rng = np.random.default_rng((start, cell))
-        shapes = _cluster(shape_kind, rng, width / height)
-        placed = _sized(shapes, width / height)
+        shapes = _cluster(shape_kind, rng)
+        placed = _sized(shapes)
         atlas[edges_y[cy]:edges_y[cy + 1], edges_x[cx]:edges_x[cx + 1]] = _render(placed, width, height, low, high,
                                                                                    True)
     if filepath is not None:

@@ -65,9 +65,9 @@ def _receivers(heights: npt.NDArray[np.float32], cell: float) -> npt.NDArray[np.
     receiver[[0, -1], :] = -1
     receiver[:, [0, -1]] = -1
     flat = receiver.ravel()
-    for pit in np.flatnonzero(flat[index[1:-1, 1:-1].ravel()] < 0).tolist():
-        row, column = divmod(int(index[1:-1, 1:-1].ravel()[pit]), columns)
-        here = row * columns + column
+    interior = index[1:-1, 1:-1].ravel()  # once: a plateau makes every one of its cells a pit
+    for here in interior[flat[interior] < 0].tolist():
+        row, column = divmod(here, columns)
         spill = min(((float(data[row + dy, column + dx]), (row + dy) * columns + column + dx)
                      for dy, dx in _NEIGHBOURS if flat[(row + dy) * columns + column + dx] != here), default=None)
         if spill is not None:

@@ -11,6 +11,7 @@
 import math
 import shutil
 import tempfile
+import time
 import unittest
 from itertools import pairwise
 from pathlib import Path
@@ -236,6 +237,45 @@ class NatureTest(unittest.TestCase):
             _ = terrain.flow_map("field")  # pyright: ignore[reportArgumentType]
         with self.assertRaisesRegex(TypeError, "eroded_maps"):
             _ = terrain.flow_map(field, [1, 2])  # pyright: ignore[reportArgumentType]
+        # A flow that is not numbers (as an MCP caller might send) is refused by name.
+        for flow in ("abc", [[1.0], [1.0, 2.0]], {"a": 1}):
+            with self.subTest(flow=flow), self.assertRaisesRegex((TypeError, ValueError), r"eroded_maps\['flow'\]"):
+                _ = terrain.flow_map(field, {"flow": flow})  # pyright: ignore[reportArgumentType]
+
+    def test_river_on_plateaus(self) -> None:
+        # Every cell of a flat tread is a pit: tracing stays linear in the cells (513 x 513 with
+        # exact plateaus took ~7 s when each pit rescanned the field).
+        rows, columns = np.mgrid[0:513, 0:513].astype(np.float64)
+        x, y = columns - 256.0, rows - 256.0
+        floor = 51.3 * np.sin(2.0 * math.pi * (y + 256.0) / 512.0)
+        heights = np.floor((0.08 * (y + 256.0) + 0.4 * np.abs(x - floor)) / 2.0) * 2.0
+        field = terrain.Heightfield(heights.astype(np.float32), 1.0)
+        start = time.perf_counter()
+        try:
+            _ = water.river(field, out_dir=str(self.folder))
+        except ValueError as error:
+            self.assertIn("no river", str(error))
+        self.assertLess(time.perf_counter() - start, 2.0)
+
+    def test_leaf_atlas_any_cell_shape(self) -> None:
+        # The cards stretch a cell over a quad of the leaf's own shape, whatever the cell's: every
+        # cell holds the cluster across its own width and height, about half covered.
+        for cells in ((16, 1), (1, 8), (4, 1)):
+            atlas = textures.leaf_atlas("ROUND", cells=cells, size=256, seed=2)
+            width, height = 256 // cells[0], 256 // cells[1]
+            for cell in range(cells[0] * cells[1]):
+                column, row = cell % cells[0], cell // cells[0]
+                alpha = atlas[row * height:(row + 1) * height, column * width:(column + 1) * width, 3]
+                with self.subTest(cells=cells, cell=cell):
+                    self.assertTrue(0.3 <= float((alpha > 0.5).mean()) <= 0.8, float((alpha > 0.5).mean()))
+                    # The stalk meets the cell's bottom near its middle (under a pixel wide in a
+                    # 16-pixel cell, so it shows as partial cover).
+                    bottom = np.flatnonzero(alpha[: max(2, height // 32)].max(axis=0) > 0.1)
+                    self.assertGreater(len(bottom), 0)
+                    self.assertLess(abs(float(bottom.mean()) - (width - 1) / 2.0), 0.16 * width)
+        square = textures.leaf_atlas("ROUND", cells=(2, 2), size=256, seed=2)[:128, :128]
+        wide = textures.leaf_atlas("ROUND", cells=(1, 2), size=256, seed=2)[:128]  # the same cluster, 2x as wide
+        np.testing.assert_allclose(0.5 * (wide[:, ::2, 3] + wide[:, 1::2, 3]), square[..., 3], atol=0.3)
 
     def test_shore_mask(self) -> None:
         field = valley()

@@ -506,11 +506,15 @@ def flow_map(hf: Heightfield, eroded_maps: Mapping[str, npt.ArrayLike] | None = 
     if eroded_maps is not None and not isinstance(cast(object, eroded_maps), Mapping):
         raise TypeError(f"eroded_maps must be erode's maps (a mapping), not {shown(eroded_maps)}")
     if eroded_maps is not None and "flow" in eroded_maps:
-        water = np.asarray(eroded_maps["flow"], dtype=np.float64)
+        try:
+            water = np.asarray(eroded_maps["flow"], dtype=np.float64)
+        except (TypeError, ValueError):
+            raise ValueError(f"eroded_maps['flow'] must be a grid of numbers (erode's flow map), not "
+                             f"{shown(eroded_maps['flow'])}") from None
         if water.shape != shape:
-            raise ValueError(f"eroded map 'flow' has shape {water.shape}, not the field's {shape}")
+            raise ValueError(f"eroded_maps['flow'] has shape {water.shape}, not the field's {shape}")
         if not np.isfinite(water).all():
-            raise ValueError("eroded map 'flow' must be finite")
+            raise ValueError("eroded_maps['flow'] must be finite")
         water = np.maximum(water, 0.0)
     else:
         water = np.frombuffer(_agent.terrain_flow(field.data, field.width, field.height),
