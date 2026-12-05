@@ -189,6 +189,17 @@ def _notify(library, event, track):
             "duration": library.get_anim_notify_event_duration(event), "track": track}
 
 
+def named_after(paths, stem, others):
+    """The ``paths`` named after a file's stem: the one of that very name first, then those Unreal
+    named with a take's name added (``<stem>_<take>``) that no longer stem among ``others`` names
+    (A_Walk_Fast is not a take of A_Walk)."""
+    longer = [other for other in others if other != stem and other.startswith(stem + "_")]
+    exact = [p for p in paths if p.rsplit("/", 1)[-1] == stem]
+    takes = sorted(p for p in paths if (leaf := p.rsplit("/", 1)[-1]).startswith(stem + "_")
+                   and not any(leaf == o or leaf.startswith(o + "_") for o in longer))
+    return exact + takes
+
+
 def read_animations(destination, manifest):
     """Each of the manifest's animations as imported: the sequence in ``<destination>/Animations``
     named after its file (Unreal may add the take's name)."""
@@ -196,9 +207,10 @@ def read_animations(destination, manifest):
     paths = ([p.split(".")[0] for p in unreal.EditorAssetLibrary.list_assets(folder, recursive=False)]
              if unreal.EditorAssetLibrary.does_directory_exist(folder) else [])
     found = {}
+    stems = [Path(animation["file"]).stem for animation in manifest.get("animations", [])]
     for animation in manifest.get("animations", []):
         stem = Path(animation["file"]).stem
-        named = [p for p in paths if p.rsplit("/", 1)[-1] == stem or p.rsplit("/", 1)[-1].startswith(stem + "_")]
+        named = named_after(paths, stem, stems)
         sequence = unreal.load_asset(named[0]) if named else None
         if not isinstance(sequence, unreal.AnimSequence):
             found[animation["action"]] = {"path": f"{folder}/{stem}", "missing": True}

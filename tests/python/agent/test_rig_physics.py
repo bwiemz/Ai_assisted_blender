@@ -237,6 +237,21 @@ class RagdollTest(unittest.TestCase):
             _ = compile(script, manifest["script"], "exec")
 
 
+    def test_export_asset_bad_ragdoll_makes_nothing(self) -> None:
+        """A stored ragdoll naming a bone the rig no longer has is refused before the export makes
+        the LOD levels it asked for: the scene is as it was."""
+        arm, body = mannequin()
+        bodies = physics.ragdoll(arm, body)
+        _ = physics.joint_limits(arm, bodies)
+        data = arm.data
+        assert isinstance(data, bpy.types.Armature)
+        data.bones["calf_l"].name = "shin_l"
+        before = sorted(o.name for o in bpy.data.objects)
+        with tempfile.TemporaryDirectory() as folder, self.assertRaises(ValueError):
+            _ = export.export_asset([body], target="UE5", out_dir=folder, lods=[1.0, 0.5], physics=True)
+        self.assertEqual(sorted(o.name for o in bpy.data.objects), before)
+
+
 class ClothMaskTest(unittest.TestCase):
 
     @override

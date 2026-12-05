@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from itertools import pairwise
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast, override
 from unittest import mock
 
@@ -22,6 +23,7 @@ import bpy
 import numpy as np
 import opentimelineio as otio  # pyright: ignore[reportMissingImports]
 from agent import cinematic, export, eyes
+from agent.export._unreal import sequence_script
 from agent.retopo import anime_head
 from agent.rig import add_arkit_shapes
 from bpy_extras.object_utils import world_to_camera_view
@@ -433,6 +435,34 @@ class ExportSequenceTest(unittest.TestCase):
         for word in ("LevelSequence", "add_spawnable_from_class", "MovieSceneCameraCutTrack", "CineCameraActor",
                      "MovieScene3DTransformTrack", "MovieSceneSkeletalAnimationTrack", "make_rot_from_xz"):
             self.assertIn(word, script)
+
+    def test_sequence_script_finds_the_exact_clip(self) -> None:
+        """Unreal may add a take's name to an imported clip, so a file's asset is also found by
+        prefix; a clip whose name extends another's (``A_Walk_Fast`` beside ``A_Walk``) never stands
+        in for it, whatever order Unreal lists them in."""
+        text = sequence_script("Intro", "Intro.sequence.json", "/tmp")
+        kept: list[ast.stmt] = [n for n in ast.parse(text).body if isinstance(n, ast.FunctionDef) and n.name == "find_asset"]
+        scope: dict[str, Any] = {}
+        exec(compile(ast.Module(body=kept, type_ignores=[]), "sequence.py", "exec"), scope)  # noqa: S102
+        listed = ["/Game/Hero/Animations/A_Walk_Fast.A_Walk_Fast", "/Game/Hero/Animations/A_Walk.A_Walk",
+                  "/Game/Hero/Animations/A_Run_Take1.A_Run_Take1", "/Game/Hero/Animations/A_Jump_Long.A_Jump_Long"]
+
+        def list_assets(folder: str, recursive: bool = True) -> list[str]:
+            del folder, recursive  # one folder's assets, as Unreal lists them
+            return listed
+
+        scope["unreal"] = SimpleNamespace(EditorAssetLibrary=SimpleNamespace(list_assets=list_assets), load_asset=Path)
+        clips = ["A_Walk", "A_Walk_Fast", "A_Run", "A_Jump"]
+
+        def find(stem: str) -> object:
+            return scope["find_asset"]("/Game/Hero/Animations", stem, Path, clips)
+
+        self.assertEqual(find("A_Walk"), Path("/Game/Hero/Animations/A_Walk"))
+        self.assertEqual(find("A_Walk_Fast"), Path("/Game/Hero/Animations/A_Walk_Fast"))
+        self.assertEqual(find("A_Run"), Path("/Game/Hero/Animations/A_Run_Take1"))  # the take's name added
+        self.assertEqual(find("A_Jump"), Path("/Game/Hero/Animations/A_Jump_Long"))  # no clip of its own claims it
+        listed.remove("/Game/Hero/Animations/A_Walk.A_Walk")
+        self.assertIsNone(find("A_Walk"))  # A_Walk_Fast is its own clip's, not a take of A_Walk
 
     def test_export_bad_input(self) -> None:
         made = cinematic.sequence([cinematic.shot(column())], name="Solo")

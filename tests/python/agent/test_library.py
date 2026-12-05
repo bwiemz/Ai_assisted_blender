@@ -197,6 +197,19 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual(entry["collection"], "Kiosk")
         self.assertEqual(len(shelf.search("kiosk")), 1)
 
+    def test_collection_keeps_its_fake_user(self) -> None:
+        """A collection kept by a fake user in no scene keeps it: marking an asset sets a fake user
+        and clearing the mark takes it away, which would leave it to be purged on save."""
+        shelf = library.Library(str(self.root))
+        group = bpy.data.collections.new("Stall")
+        group.use_fake_user = True
+        obj = cube("StallBox", (1.0, 1.0, 1.0))
+        bpy.context.collection.objects.unlink(obj)
+        group.objects.link(obj)
+        _ = shelf.add(group, name="Stall", kind="building")
+        self.assertIsNone(group.asset_data)
+        self.assertTrue(group.use_fake_user)
+
     def test_duplicate_rejected(self) -> None:
         shelf = library.Library(str(self.root))
         lamp = [cylinder("LampPost", 0.08, 4.0, (0.0, 0.0, 2.0)), ball("LampHead", 0.3, (0.0, 0.0, 4.1))]

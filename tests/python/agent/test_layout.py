@@ -14,12 +14,12 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, override
+from typing import Any, cast, override
 
 import bmesh
 import bpy
 import numpy as np
-from agent.export import layout, to_engine
+from agent.export import hlod, impostor, layout, to_engine
 from mathutils import Euler, Matrix, Quaternion
 
 
@@ -116,6 +116,23 @@ class LayoutTest(unittest.TestCase):
         # A collection: everything in it (and its children).
         scene_layout = layout.export_layout(bpy.data.collections["Tree"], str(self.folder / "tree.json"))
         self.assertEqual(scene_layout["assets"], {"Trunk": 1})
+
+    def test_layout_skips_skinned_meshes_and_stand_ins(self) -> None:
+        """A mesh an armature deforms is a skeletal asset (``export_asset`` makes it SK_), which
+        Unreal's instanced components cannot hold; an HLOD proxy or impostor card stands in for
+        meshes the level already places. The layout lists all three as skipped."""
+        objects = level()
+        rig = link(bpy.data.objects.new("Rig", bpy.data.armatures.new("Rig")))
+        body = link(bpy.data.objects.new("Body", bpy.data.meshes.new("Body")))
+        cast(bpy.types.ArmatureModifier, body.modifiers.new("Armature", 'ARMATURE')).object = rig
+        proxy = link(bpy.data.objects.new("HLOD", rock_mesh()))
+        proxy[hlod.HLOD_RECORD] = {"sources": ["Rock.A", "Rock.B"], "ratio": 0.1}
+        card = link(bpy.data.objects.new("Card", bpy.data.meshes.new("Card")))
+        card[impostor.IMPOSTOR_RECORD] = {"frames": 8}
+        made = layout.export_layout([*objects, rig, body, proxy, card], str(self.folder / "level.json"))
+        self.assertEqual(sorted(made["assets"]), ["Rock", "Tree"])
+        for name in ("Body", "HLOD", "Card"):
+            self.assertIn(name, made["skipped"])
 
     def test_layout_script_compiles(self) -> None:
         objects = level()

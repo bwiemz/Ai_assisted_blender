@@ -32,6 +32,7 @@ from mathutils import Matrix, Quaternion, Vector
 
 from .._numbers import finite, number, shown, whole
 from .._result import returns
+from ..export.engines import EXPORT_SETTINGS, to_engine
 from .builder import _editing, _object_mode  # pyright: ignore[reportPrivateUsage]
 
 __all__ = (
@@ -54,8 +55,6 @@ _MAX_NAME = 63  # Bone names hold 63 bytes.
 # Blender (x, y, z) -> glTF (x, z, -y): the glTF exporter's +Y-up conversion. It conjugates every
 # node's transform by it, so vectors in a bone's local space convert the same way.
 _GLTF = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
-# Blender (x, y, z) -> UE (x, -y, z), metres to centimetres.
-_UE = np.diag([100.0, -100.0, 100.0])
 
 
 _LAST_FRAME = 1048574  # Blender's last frame: the most frames to simulate
@@ -502,11 +501,14 @@ def export_springbones(armature_obj: bpy.types.Object, filepath: str | Path | No
         bones = [b.name for b in data.bones]
         result = {**_vrmc(springs, capsules, {name: i for i, name in enumerate(bones)}), "agent_nodes": bones}
     else:
+        engine = to_engine("UE5")  # every file for an engine converts through it
+        per_meter = float(EXPORT_SETTINGS["UE5"]["per_meter"])
+
         def rest_matrix(bone: str) -> Array:
             return np.array(data.bones[bone].matrix_local)
 
         def direction(world: Sequence[float]) -> list[float]:
-            v = np.diag([1.0, -1.0, 1.0]) @ np.array(world)
+            v = (engine / per_meter) @ np.array(world)
             return (v / np.linalg.norm(v)).tolist()
 
         result = {
@@ -518,12 +520,12 @@ def export_springbones(armature_obj: bpy.types.Object, filepath: str | Path | No
                 "gravity_dir": "unit vector in UE world axes",
                 "rates": "stiffness and gravity_power as in Blender, armature units per second: x 100 for centimetres",
             },
-            "colliders": [{"bone": c.bone, "radius": c.radius * 100.0,
-                           "head": (_UE @ _point(rest_matrix(c.bone), c.head)).tolist(),
-                           "tail": (_UE @ _point(rest_matrix(c.bone), c.tail)).tolist()} for c in capsules],
+            "colliders": [{"bone": c.bone, "radius": c.radius * per_meter,
+                           "head": (engine @ _point(rest_matrix(c.bone), c.head)).tolist(),
+                           "tail": (engine @ _point(rest_matrix(c.bone), c.tail)).tolist()} for c in capsules],
             "springs": [{"name": s["name"], "bones": s["joints"], "stiffness": s["stiffness"], "drag": s["drag"],
                          "gravity_power": s["gravity_power"], "gravity_dir": direction(s["gravity_dir"]),
-                         "hit_radius": s["hit_radius"] * 100.0} for s in springs],
+                         "hit_radius": s["hit_radius"] * per_meter} for s in springs],
         }
     if filepath is not None:
         Path(filepath).write_text(json.dumps(result, indent=2))

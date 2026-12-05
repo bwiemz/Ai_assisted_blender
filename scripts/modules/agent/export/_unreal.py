@@ -734,15 +734,22 @@ def add_camera(sequence, shot):
     return binding
 
 
-def find_asset(folder, stem, kind):
-    """The asset of ``kind`` in ``folder`` named after a file's stem (Unreal may add the take's name)."""
-    for path in unreal.EditorAssetLibrary.list_assets(folder, recursive=False):
-        path = path.split(".")[0]
+def find_asset(folder, stem, kind, others=()):
+    """The asset of ``kind`` in ``folder`` named after a file's stem: the one of that very name, else
+    one Unreal named with the take's name added (``<stem>_<take>``) that no longer stem among
+    ``others`` (the actor's other files) names: A_Walk_Fast is not a take of A_Walk."""
+    longer = [other for other in others if other != stem and other.startswith(stem + "_")]
+    exact, takes = [], []
+    for path in sorted(p.split(".")[0] for p in unreal.EditorAssetLibrary.list_assets(folder, recursive=False)):
         leaf = path.rsplit("/", 1)[-1]
-        if leaf == stem or leaf.startswith(stem + "_"):
-            asset = unreal.load_asset(path)
-            if isinstance(asset, kind):
-                return asset
+        if leaf == stem:
+            exact.append(path)
+        elif leaf.startswith(stem + "_") and not any(leaf == o or leaf.startswith(o + "_") for o in longer):
+            takes.append(path)
+    for path in exact + takes:
+        asset = unreal.load_asset(path)
+        if isinstance(asset, kind):
+            return asset
     return None
 
 
@@ -760,7 +767,8 @@ def add_actor(sequence, actor, first, last):
     key_transform(binding, [[first] + actor["location"] + actor["forward"] + actor["up"]], first, last)
     track = binding.add_track(unreal.MovieSceneSkeletalAnimationTrack)
     for animation in actor["animations"]:
-        clip = find_asset(actor["destination"] + "/Animations", animation["file"], unreal.AnimSequence)
+        clip = find_asset(actor["destination"] + "/Animations", animation["file"], unreal.AnimSequence,
+                          [other["file"] for other in actor["animations"]])
         if clip is None:
             unreal.log_warning("%s: no animation %s in %s/Animations: run its character's import script first"
                                % (actor["name"], animation["file"], actor["destination"]))

@@ -8,6 +8,7 @@ Unreal should hold, against a readback as ``tools/agent/unreal/roundtrip_ue.py``
 (fixture JSONs); and ``export.verify(..., unreal=True)`` merging a round-trip's mismatches.
 """
 
+import ast
 import copy
 import json
 import os
@@ -331,6 +332,21 @@ class RoundtripCompareTest(unittest.TestCase):
         record = json.loads((self.folder / roundtrip.ROUNDTRIP_FILE).read_text(encoding="utf-8"))
         self.assertTrue(record["passed"])
         self.assertEqual(record["shot"]["file"], str(shot))  # not the scratch folder the editor wrote in
+
+    def test_readback_finds_the_exact_clip(self) -> None:
+        """roundtrip_ue.py reads each animation from the clip of its own name, else one Unreal named
+        with a take's name added; a longer animation's clip never stands in for a shorter one's."""
+        text = (UNREAL_TOOLS / "roundtrip_ue.py").read_text(encoding="utf-8")
+        kept: list[ast.stmt] = [n for n in ast.parse(text).body if isinstance(n, ast.FunctionDef) and n.name == "named_after"]
+        self.assertEqual(len(kept), 1, "roundtrip_ue.py has no named_after")
+        scope: dict[str, Any] = {}
+        exec(compile(ast.Module(body=kept, type_ignores=[]), "roundtrip_ue.py", "exec"), scope)  # noqa: S102
+        paths = ["/Game/Hero/Animations/A_Walk_Fast", "/Game/Hero/Animations/A_Walk", "/Game/Hero/Animations/A_Run_Take1"]
+        stems = ["A_Walk", "A_Walk_Fast", "A_Run"]
+        self.assertEqual(scope["named_after"](paths, "A_Walk", stems)[0], "/Game/Hero/Animations/A_Walk")
+        self.assertEqual(scope["named_after"](paths, "A_Walk_Fast", stems), ["/Game/Hero/Animations/A_Walk_Fast"])
+        self.assertEqual(scope["named_after"](paths, "A_Run", stems), ["/Game/Hero/Animations/A_Run_Take1"])
+        self.assertEqual(scope["named_after"](paths[:1], "A_Walk", stems), [])
 
     def test_expected_refuses(self) -> None:
         # Only a UE5 export with its script round-trips; files it names stay in its folder.

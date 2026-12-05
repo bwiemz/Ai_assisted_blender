@@ -11,7 +11,8 @@ written for an engine in its axes and units (``export_gameplay``).
 
 Every function reads the level as it stands in the world: parented, transformed and
 modifier-carrying objects, and collection instances (a kit level) by the geometry they place.
-Collision hulls, LOD levels and sockets (``export``'s helpers) are left out.
+Collision hulls, LOD levels and sockets (``export``'s helpers) are left out, and so are HLOD
+proxies and impostor cards, which stand where the meshes they replace do.
 """
 
 from __future__ import annotations

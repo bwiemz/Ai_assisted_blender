@@ -103,9 +103,10 @@ engine never starts one itself, so as not to replace the machine's shared one).
    it for UE5 with a socket there, and places it six times (turned about every axis, one scaled
    unevenly) over four cells of 4 m; a WALL_WINDOW and a PILLAR kit piece, the wall textured with a
    tiling stripes image and the pillar a flat colour, become one HLOD proxy (``hlod.merge_proxy``)
-   exported with its baked texture; ``export_layout`` writes the level. ``verify`` passes for
-   both, and the proxy's baked colour is within ``COLOUR_LIMIT`` (mean CIE76) of the kit pieces'
-   at each face's centre (the image at the nearest wall point's UV, or the pillar's colour).
+   exported with its baked texture; ``export_layout`` writes the level, skipping the proxy (a
+   stand-in). ``verify`` passes for both, and the proxy's baked colour is within ``COLOUR_LIMIT``
+   (mean CIE76) of the kit pieces' at each face's centre (the image at the nearest wall point's
+   UV, or the pillar's colour).
 2. ``import``: ``check_layout_import.py`` runs both assets' scripts, then the layout's (no plugin
    needed): both meshes and the proxy's texture import; there is an actor per cell, at its corner;
    every placement is an instance; and Unreal's own reading of each block instance's transform
@@ -1255,13 +1256,14 @@ proxy.data.calc_loop_triangles()
 hlod_made = export.export_asset([proxy], target="UE5", out_dir=str(out / "HLOD_Kit"), lods=False,
                                 textures={"BC": str(out / "bake" / "HLOD_Kit_base_color.png")})
 checks.append(export.verify(hlod_made["manifest_path"]))
-placed = export_layout(blocks + [proxy], str(out / "level" / "Level.json"), cell_size=4.0,
-                       names={mesh.name: "Block", proxy.data.name: "HLOD_Kit"})
+# The proxy stands in for the kit pieces: the layout skips it (it is drawn far off in their place).
+placed = export_layout(blocks + [proxy], str(out / "level" / "Level.json"), cell_size=4.0, names={mesh.name: "Block"})
 scripts = [str(Path(m["manifest_path"]).parent / m["script"]) for m in (made, hlod_made)]
 print("AGENT_EXPORT " + json.dumps({
     "name": "Level", "assets": scripts, "layout_file": placed["filepath"], "layout_script": placed["script"],
     "probe": made["sockets"][0]["location"], "probe_asset": mesh.name, "tips": tips,
     "colour_error": colour_error, "proxy_triangles": len(proxy.data.loop_triangles),
+    "proxy_skipped": proxy.name in placed["skipped"],
     "verify_ok": all(c["ok"] for c in checks), "verify_failed": [f for c in checks for f in c["failed"]]}))
 '''
 #: Centimetres a block's corner may be from where Blender puts it (Unreal keeps float32 transforms).
@@ -1285,6 +1287,7 @@ def export_layout_case(out: Path, step: Step) -> dict[str, Any] | None:
         return None
     found = cast(dict[str, Any], printed[0])
     _ = step.need(bool(found["verify_ok"]), f"verify failed: {found['verify_failed']}")
+    _ = step.need(bool(found["proxy_skipped"]), "the layout placed the HLOD proxy beside the pieces it stands in for")
     _ = step.need(float(found["colour_error"]) < COLOUR_LIMIT,
                   f"the HLOD's baked colour is {found['colour_error']:.2f} ΔE from its kit pieces' (most {COLOUR_LIMIT})")
     step.found.update(found)
@@ -1327,7 +1330,8 @@ def check_layout(step: Step, reports: list[dict[str, Any]], exported: Mapping[st
         return
     nearest = np.linalg.norm(tips[:, None, :] - got[None, :, :], axis=2).min(axis=1)
     step.found["corner_error_cm"] = float(nearest.max())
-    far = [tips[k].round(3).tolist() for k in np.flatnonzero(nearest > LAYOUT_TOLERANCE)]
+    # Not "> tolerance": a corner Unreal could not compute (NaN) compares false with anything.
+    far = [tips[k].round(3).tolist() for k in np.flatnonzero(~(nearest <= LAYOUT_TOLERANCE))]
     _ = step.need(not far, f"{len(far)} block corners are not where Blender has them (within {LAYOUT_TOLERANCE} cm), "
                            f"e.g. {far[:2]}, the nearest {float(nearest.max()):.3f} cm off")
 

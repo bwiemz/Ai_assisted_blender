@@ -431,6 +431,19 @@ class SpringTest(unittest.TestCase):
         np.testing.assert_allclose(spring["gravity_dir"], [0.0, -math.sqrt(0.5), -math.sqrt(0.5)])
         self.assertAlmostEqual(spring["hit_radius"], 2.0)
 
+    def test_export_ue_follows_to_engine(self) -> None:
+        """The AGENT_UE file converts through ``export.to_engine``, as every file for an engine does:
+        with UE5's units changed, its places and lengths follow."""
+        rig.set_colliders(self.arm, [BODY_CAPSULE])
+        rig.set_spring(self.arm, HAIR_CHAIN, rig.SpringSettings(gravity_dir=(0.0, 1.0, -1.0)))
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(export.EXPORT_SETTINGS["UE5"], {"per_meter": 50.0}):
+            result = rig.export_springbones(self.arm, Path(folder) / "ue.json", format="AGENT_UE")
+        (body,) = result["colliders"]
+        np.testing.assert_allclose(body["head"], [-5.0, 0.0, 42.5], atol=1e-4)
+        self.assertAlmostEqual(body["radius"], 5.0)
+        self.assertAlmostEqual(result["springs"][0]["hit_radius"], 1.0)
+        np.testing.assert_allclose(result["springs"][0]["gravity_dir"], [0.0, -math.sqrt(0.5), -math.sqrt(0.5)])
+
 
 def one_root_rig() -> bpy.types.Object:
     """``hair_rig`` with the body and shoulder bones under the root: one root, as engines want."""

@@ -809,6 +809,30 @@ def _ragdoll(asset: _Asset) -> tuple[Any, Any]:
     return stored
 
 
+def _checked_physics(asset: _Asset, ragdoll: tuple[Any, Any] | None, target: str) -> str | None:
+    """The physics file's text for ``ragdoll`` (``export_physics``, which checks its bones, bodies
+    and joints against the rig), written before the export makes anything: None without one."""
+    if ragdoll is None:
+        return None
+    assert asset.armature is not None  # _ragdoll refused a static asset
+    with tempfile.TemporaryDirectory(prefix=".agent_physics_") as scratch:
+        written = Path(scratch) / "physics.json"
+        _ = _physics_module().export_physics(asset.armature, *ragdoll, str(written), target=target)
+        return written.read_text(encoding="utf-8")
+
+
+def _check_events(actions: Sequence[tuple[bpy.types.Action, Any]]) -> None:
+    """Refuse, before the export makes anything, an action whose move's markers lie outside the
+    frames it exports (``combat._engine_events`` raises then: the action changed since ``mark``)."""
+    if not actions:
+        return
+    scene = bpy.context.scene
+    fps = scene.render.fps / scene.render.fps_base
+    combat = _combat_module()
+    for action, _ in actions:
+        _ = combat._engine_events(action, *_frames(action), fps)  # the module's own writer
+
+
 def _float_attribute(obj: bpy.types.Object, name: str) -> bpy.types.FloatAttribute | None:
     """``obj``'s float attribute ``name`` on points or corners, else None."""
     found = next((a for a in cast(bpy.types.Mesh, obj.data).attributes if a.name == name), None)
@@ -1457,6 +1481,8 @@ def export_asset(
     if check_first and blocking:
         raise ValueError("the engine would show these broken (agent.export.fix mends influences; "
                          "check_first=False exports anyway): " + "; ".join(i.message for i in blocking))
+    physics_text = _checked_physics(asset, ragdoll, target)
+    _check_events(actions)
     _make(asset, requested)
     levels = _levels(asset.meshes) if lods is not False else []
     hulls = [] if collision is False else [h for m in asset.meshes for h in sorted(owned(m.name, "agent_collision"),
@@ -1476,10 +1502,9 @@ def export_asset(
         contract = None if plan is None else _write_toon(plan, manifest["textures"], stem, staging)
         if contract is not None:
             manifest["toon"] = f"{stem}.toon.json"
-        if ragdoll is not None:
+        if physics_text is not None:
             manifest["physics"] = f"{stem}.physics.json"
-            _ = _physics_module().export_physics(asset.armature, *ragdoll, str(staging / manifest["physics"]),
-                                                 target=target)
+            (staging / manifest["physics"]).write_text(physics_text, encoding="utf-8")
         manifest["issues"] = [issue.as_dict() for issue in issues]
         if target == "UE5":
             manifest["script"] = f"import_{stem}.py"

@@ -22,7 +22,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from agent import gameplay
-from agent.export import EXPORT_SETTINGS, TARGETS, to_engine
+from agent.export import EXPORT_SETTINGS, TARGETS, hlod, to_engine
 from mathutils import Vector
 from mathutils.kdtree import KDTree
 
@@ -296,6 +296,17 @@ class GameplayTest(unittest.TestCase):
         bpy.context.collection.objects.link(placed)
         bpy.context.view_layer.update()
         self.assert_roof(gameplay.ledges([placed, floor]), world(placed, local), "Placed")
+
+    def test_ledges_skip_stand_ins(self) -> None:
+        """An HLOD proxy stands where the building it stands in for does: the rims are the
+        building's, read once."""
+        floor = ground(200.0)
+        building = box("Building", (4.0, 4.0, 5.0))
+        proxy = box("HLOD", (4.0, 4.0, 5.0))
+        proxy[hlod.HLOD_RECORD] = {"sources": ["Building"], "ratio": 0.1}
+        bpy.context.view_layer.update()
+        local = [(2.0, 2.0, 5.0), (-2.0, 2.0, 5.0), (-2.0, -2.0, 5.0), (2.0, -2.0, 5.0)]
+        self.assert_roof(gameplay.ledges([building, proxy, floor]), world(building, local), "Building")
 
     def test_climbable(self) -> None:
         floor = ground()

@@ -25,7 +25,7 @@ import numpy.typing as npt
 
 from .._numbers import number, shown
 from .._result import returns
-from ._records import record
+from ._records import armature_of, record
 from ._unreal import layout_script
 from .checks import TARGETS
 from .engines import EXPORT_SETTINGS, to_engine
@@ -39,6 +39,9 @@ __all__ = (
 LAYOUT_FORMAT = "AGENT_LAYOUT"
 #: Records marking an object as part of an asset (a collision hull, a socket), not a placement.
 _HELPERS = ("agent_collision", "agent_socket")
+#: Records marking an object as a stand-in for others (``hlod.HLOD_RECORD``,
+#: ``impostor.IMPOSTOR_RECORD``): drawn far off in their place, not placed beside them.
+_STAND_INS = ("agent_hlod", "agent_impostor")
 
 Floats = npt.NDArray[np.float64]
 
@@ -60,8 +63,9 @@ def _gather(objects: object) -> list[bpy.types.Object]:
 
 def _own_mesh(obj: bpy.types.Object) -> bool:
     """Whether ``obj`` is a mesh of its own, not a LOD level, collision hull or socket (which
-    ``export_asset`` exports with the mesh they belong to)."""
-    if obj.type != 'MESH' or obj.data is None or any(record(obj, key) is not None for key in _HELPERS):
+    ``export_asset`` exports with the mesh they belong to), nor an HLOD proxy or impostor card
+    (which stands in for meshes placed already)."""
+    if obj.type != 'MESH' or obj.data is None or any(record(obj, key) is not None for key in (*_HELPERS, *_STAND_INS)):
         return False
     lod = record(obj, "agent_lod")
     return lod is None or int(lod.get("level", 0)) == 0
@@ -69,10 +73,12 @@ def _own_mesh(obj: bpy.types.Object) -> bool:
 
 def _asset(obj: bpy.types.Object) -> str | None:
     """What ``obj`` places: the collection it instances, else its mesh; None for anything else
-    (cameras, lights, empties, LOD levels, collision hulls, sockets)."""
+    (cameras, lights, empties, LOD levels, collision hulls, sockets, stand-ins) and for a mesh an
+    armature deforms (``export_asset`` makes it a skeletal asset, which an instanced component
+    cannot hold)."""
     if obj.instance_type == 'COLLECTION' and obj.instance_collection is not None:
         return obj.instance_collection.name
-    if not _own_mesh(obj):
+    if not _own_mesh(obj) or armature_of(obj) is not None:
         return None
     assert obj.data is not None
     return obj.data.name
@@ -209,7 +215,9 @@ def export_layout(objects_or_collection: Sequence[bpy.types.Object] | bpy.types.
 
     An object places an asset when it instances a collection (the asset is the collection's
     name) or is a mesh (the asset is its mesh's name, so linked duplicates are one asset); other
-    objects, LOD levels, collision hulls and sockets are skipped. A collection gives every object
+    objects, LOD levels, collision hulls and sockets are skipped, and so are meshes an armature
+    deforms (skeletal assets: spawn them as actors) and HLOD proxies and impostor cards (which
+    stand in for meshes the level places). A collection gives every object
     in it and its children. A collection instance places its collection's objects where Blender
     shows them: at the instance's transform after the collection's instance offset.
 

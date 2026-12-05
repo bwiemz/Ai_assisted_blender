@@ -283,6 +283,10 @@ class VerdictTest(unittest.TestCase):
         step = Step("import")
         check_layout(step, reports([[50.0, -30.0, 80.0], [450.0, 330.0, 80.0]]), exported, layout)
         self.assertTrue(any("block corners" in p for p in step.problems), step.problems)
+        # A readback Unreal could not compute (NaN) is not a match.
+        step = Step("import")
+        check_layout(step, reports([[float("nan"), 30.0, 80.0], [450.0, 330.0, 80.0]]), exported, layout)
+        self.assertTrue(any("block corners" in p for p in step.problems), step.problems)
         # A cell's actor missing, a mesh that did not import.
         step = Step("import")
         check_layout(step, reports([[50.0, 30.0, 80.0], [450.0, 330.0, 80.0]], labels=("Level_0_0", "Level_1_1")),

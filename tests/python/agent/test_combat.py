@@ -385,6 +385,20 @@ class ExportEventsTest(unittest.TestCase):
         bpy.ops.wm.read_factory_settings(use_empty=True)
         bpy.context.scene.render.fps = 30
 
+    def test_events_outside_frames_make_nothing(self) -> None:
+        """A move whose markers lie past its action's frames (keys trimmed after ``mark``) is
+        refused before the export makes the LOD levels it asked for."""
+        obj, _ = humanoid()
+        box = skin_box(obj)
+        slash = combat.attack(obj, "SLASH_H")
+        slash.use_fake_user = True
+        slash.use_frame_range = True
+        slash.frame_start, slash.frame_end = 1.0, 4.0
+        before = sorted(o.name for o in bpy.data.objects)
+        with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(ValueError, "mark it again"):
+            _ = export.export_asset([box], target="UE5", out_dir=folder, lods=[1.0, 0.5], animations=["Slash_H"])
+        self.assertEqual(sorted(o.name for o in bpy.data.objects), before)
+
     def test_events_export(self) -> None:
         obj, body = humanoid()
         box = skin_box(obj)

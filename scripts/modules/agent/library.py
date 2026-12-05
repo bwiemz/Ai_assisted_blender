@@ -616,6 +616,7 @@ class Library:
         before = None if collection.asset_data is None else (
             collection.asset_data.catalog_id, collection.asset_data.description,
             [t.name for t in collection.asset_data.tags])
+        fake_user = collection.use_fake_user  # asset_mark sets one and asset_clear takes it away
         try:
             if made:
                 for obj in objects:
@@ -644,6 +645,7 @@ class Library:
                 bpy.data.collections.remove(collection)
             elif before is None:
                 collection.asset_clear()
+                collection.use_fake_user = fake_user
             else:
                 data = cast(bpy.types.AssetMetaData, collection.asset_data)
                 data.catalog_id, data.description = before[0], before[1]
