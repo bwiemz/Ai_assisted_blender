@@ -17,8 +17,9 @@ engine never starts one itself, so as not to replace the machine's shared one).
 1. ``export``: the installed BlenderAgent build, with this checkout's ``agent`` package, makes a
    toon ``anime_head`` (base colour, a painted ILM: specular, threshold and ramp tint differ by
    quarter; a baked face SDF; and a hair shadow mask), with hair strands of their own toon
-   settings hidden inside it (an angel-ring highlight and tip alpha), and exports them for UE5
-   with ``toon=True``; ``verify`` must pass.
+   settings hidden inside it (an angel-ring highlight and tip alpha) and lace shaded and cut by
+   its own texture (``alpha_from_base_color``), also inside it, and exports them for UE5 with
+   ``toon=True``; ``verify`` must pass.
 2. ``master``: ``make_project`` (``--project``, default ``~/BlenderAgent/ue/AgentCheck``) and
    ``build_toon_master.py``: the run exits 0 with no Python or shader compiler errors in its log,
    both masters compile with no errors to a pixel shader of some instructions, and M_AgentToon
@@ -26,8 +27,9 @@ engine never starts one itself, so as not to replace the machine's shared one).
 3. ``import``: ``check_toon_import.py`` runs the export's own ``import_<name>.py``: ``MI_<name>``
    is parented to M_AgentToon and holds every contract parameter at its value; every material
    slot holds the instance its material's entry in the contract names (the strands',
-   ``MI_<name>_Strands``, with their own values, blend mode Masked at clip 0.5) and that
-   instance's ``_Outline`` as its overlay; and the face mask's UV channel survived the import.
+   ``MI_<name>_Strands``, and the lace's, ``MI_<name>_Lace``, with their own values, blend mode
+   Masked at clip 0.5) and that instance's ``_Outline`` as its overlay; and every UV channel an
+   instance reads survived the import, apart from the lightmap's.
 4. ``render`` (unless ``--no-render``): the head screenshotted from the front, lit from its left
    (``LIGHT``; twice, 30 seconds apart, and the two must agree: shaders compiled), then from
    its right (``LIGHT_RIGHT``), against ``agent.toon.shade``'s TOON views of it under the same
@@ -146,7 +148,14 @@ agent.toon.setup(head, base_color=skin.name, ilm=ilm.name, sdf=sdf.name, face_gr
                  ramp_tints=((1.0, 0.9, 0.9, 1.0), (0.8, 0.8, 1.0, 1.0)))
 agent.toon.setup(strands, highlight=ring.name, highlight_uv=ring_uv, alpha_attribute=alpha,
                  shadow_tint=(0.2, 0.3, 0.6, 1.0), outline_color=(1.0, 0.0, 0.0, 1.0), ramp_tints=((0.5, 0.5, 1.0, 1.0),))
-manifest = export.export_asset([head, strands], target="UE5", out_dir=str(out / "ue"), name=@NAME@,
+# Lace, also inside the head, shaded by its own texture and cut by that texture's alpha
+# (AlphaFromBaseColor): its slot gets MI_<name>_Lace, Masked, with the lace as its BaseColor.
+from agent.garment import details
+lace = details.lace([tuple(centre + Vector((-0.01, 0.0, -0.02))), tuple(centre + Vector((0.01, 0.0, -0.02)))],
+                    width=0.01, texture_size=64, filepath=str(maps / "lace.png"), name="Lace")
+lace_image = next(n.image for n in lace.active_material.node_tree.nodes if n.type == 'TEX_IMAGE')
+agent.toon.setup(lace, base_color=lace_image.name, alpha_from_base_color=True)
+manifest = export.export_asset([head, strands, lace], target="UE5", out_dir=str(out / "ue"), name=@NAME@,
                                textures={"base_color": str(maps / "skin.png"), "face_sdf": str(maps / "sdf.png")},
                                toon=True, lods=False)
 folder = Path(manifest["manifest_path"]).parent
