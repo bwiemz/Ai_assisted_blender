@@ -43,7 +43,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -538,7 +540,8 @@ def run(manifest_path: str, *, project: Path | None = None, render: bool = False
     """
     Import the UE5 export at ``manifest_path`` into Unreal with its own script and read back what
     the engine holds (``roundtrip_ue.py``), in one headless run; write it to ``roundtrip.json``
-    beside the manifest, with the verdict; compare it with ``expected``.
+    beside the manifest, with the verdict; compare it with ``expected``. A run that raises leaves
+    the readback and pictures beside the manifest as they were.
 
     A toon export runs with a renderer (offscreen), as its masters compile only with one; when
     the project lacks them, the run builds them first (``build_toon_master.py``).
@@ -566,22 +569,38 @@ def run(manifest_path: str, *, project: Path | None = None, render: bool = False
     project_file = ue.make_project(Path(project or DEFAULT_PROJECT).expanduser(), plugins=(PLUGIN,))
     _build(project_file)
     out = folder / ROUNDTRIP_FILE
-    out.unlink(missing_ok=True)
-    args = {"script": str(folder / str(manifest["script"])), "manifest": str(path), "out": str(out)}
-    if render:
-        (folder / SHOT_FILE).unlink(missing_ok=True)
-        args.update(shot=str(folder / SHOT_FILE), light=",".join(str(v) for v in LIGHT))
-    editor = ue.run_script(project_file, HERE / "roundtrip_ue.py", args=args,
-                           render=render or bool(manifest.get("toon")))
-    if not out.is_file():
-        raise RuntimeError(f"Unreal read nothing back (exit code {editor.returncode}, log {editor.log}): "
-                           f"{'; '.join(editor.errors[:3])}")
-    got = _read(folder, out.name, "the readback")
-    if got.get("error"):
-        raise RuntimeError(f"the round-trip failed in Unreal: {got['error']} (log {editor.log})")
-    verdict = compare(want, got)
-    picture = _picture(manifest, folder, cast(dict[str, Any], got.get("render") or {}).get("file")) if render else None
-    # "shot" keeps what the editor said about its screenshot ("no offscreen device"), "render" the picture.
-    record = {**got, **verdict, "expected": want, "shot": got.get("render"), "render": picture}
-    _ = out.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+    # The editor writes into a scratch folder, so a run that fails leaves the last readback and
+    # pictures beside the manifest as they were; only a finished run replaces them.
+    scratch = Path(tempfile.mkdtemp(prefix="agent_roundtrip_"))
+    try:
+        read = scratch / ROUNDTRIP_FILE
+        args = {"script": str(folder / str(manifest["script"])), "manifest": str(path), "out": str(read)}
+        if render:
+            args.update(shot=str(scratch / SHOT_FILE), light=",".join(str(v) for v in LIGHT))
+        editor = ue.run_script(project_file, HERE / "roundtrip_ue.py", args=args,
+                               render=render or bool(manifest.get("toon")))
+        if not read.is_file():
+            raise RuntimeError(f"Unreal read nothing back (exit code {editor.returncode}, log {editor.log}): "
+                               f"{'; '.join(editor.errors[:3])}")
+        got = _read(scratch, read.name, "the readback")
+        if got.get("error"):
+            raise RuntimeError(f"the round-trip failed in Unreal: {got['error']} (log {editor.log})")
+        verdict = compare(want, got)
+        shot = cast(dict[str, Any] | None, got.get("render"))
+        picture = _picture(manifest, scratch, (shot or {}).get("file")) if render else None
+        if render:
+            for name in (SHOT_FILE, SHEET_FILE):  # this run's pictures, or none
+                made = scratch / name
+                if made.is_file():
+                    _ = shutil.move(made, folder / name)
+                else:
+                    (folder / name).unlink(missing_ok=True)
+            picture = str(folder / Path(picture).name) if picture else None
+            if shot and shot.get("file") and (folder / SHOT_FILE).is_file():
+                shot = {**shot, "file": str(folder / SHOT_FILE)}  # not the scratch folder's
+        # "shot" keeps what the editor said about its screenshot ("no offscreen device"), "render" the picture.
+        record = {**got, **verdict, "expected": want, "shot": shot, "render": picture}
+        _ = out.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
     return {**verdict, "render": picture, "path": str(out), "log": str(editor.log)}

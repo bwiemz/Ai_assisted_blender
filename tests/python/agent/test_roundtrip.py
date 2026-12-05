@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar, cast, override
 from unittest import mock
 
@@ -29,6 +30,7 @@ if str(UNREAL_TOOLS) not in sys.path:
     sys.path.insert(0, str(UNREAL_TOOLS))
 
 import roundtrip  # beside ue.py, which it imports
+import ue  # beside this file's roundtrip.py: run() calls Unreal through it
 
 #: A static crate: two LOD levels, a convex hull, its own lightmap UVs and a socket.
 STATIC: dict[str, Any] = {
@@ -285,6 +287,50 @@ class RoundtripCompareTest(unittest.TestCase):
             _ = self.write(name, data)
         expected = roundtrip.expected(str(self.write("manifest.json", manifest)))
         self.assertEqual(expected["bones"], {"count": 4, "roots": ["root"]})
+
+    def test_run_changes_the_folder_only_when_it_succeeds(self) -> None:
+        """A run that fails (no Zen server, an error inside Unreal) leaves the last readback and
+        screenshot beside the manifest as they were; one that succeeds replaces them."""
+        bpy.ops.wm.read_factory_settings(use_empty=True)  # no Crate in the file: the shot is the render
+        manifest = self.write("manifest.json", STATIC)
+        _ = self.write(roundtrip.ROUNDTRIP_FILE, {"old": True})
+        shot = self.folder / roundtrip.SHOT_FILE
+        _ = shot.write_bytes(b"old")
+        before = sorted(p.name for p in self.folder.iterdir())
+
+        def editor(outcome: str) -> Callable[..., object]:
+            def run_script(_project: Path, _script: Path, *, args: dict[str, str], render: bool) -> object:
+                if outcome == "no zen":
+                    raise RuntimeError("the engine's own Zen server is not running")
+                got: dict[str, Any] = {"format": "AGENT_ROUNDTRIP", "version": 1, "error": "boom"}
+                if outcome == "ok":
+                    _ = Path(args["shot"]).write_bytes(b"new")
+                    got = {**copy.deepcopy(STATIC_GOT), "render": {"file": args["shot"], "error": ""}}
+                _ = Path(args["out"]).write_text(json.dumps(got), encoding="utf-8")
+                return SimpleNamespace(returncode=0, log=Path("editor.log"), errors=[], render=render)
+            return run_script
+
+        def run(outcome: str) -> dict[str, Any]:
+            with mock.patch.object(ue, "make_project", return_value=Path("Project.uproject")), \
+                    mock.patch.object(ue, "build_plugins", return_value=SimpleNamespace(returncode=0, log="")), \
+                    mock.patch.object(ue, "run_script", editor(outcome)):
+                return roundtrip.run(str(manifest), render=True)
+
+        for outcome, error in (("no zen", "Zen"), ("error", "boom")):
+            with self.assertRaisesRegex(RuntimeError, error):
+                _ = run(outcome)
+            self.assertEqual(sorted(p.name for p in self.folder.iterdir()), before)
+            self.assertEqual(json.loads((self.folder / roundtrip.ROUNDTRIP_FILE).read_text(encoding="utf-8")),
+                             {"old": True})
+            self.assertEqual(shot.read_bytes(), b"old")
+        result = run("ok")
+        self.assertTrue(result["passed"])
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), before)
+        self.assertEqual(shot.read_bytes(), b"new")
+        self.assertEqual(result["render"], str(shot))
+        record = json.loads((self.folder / roundtrip.ROUNDTRIP_FILE).read_text(encoding="utf-8"))
+        self.assertTrue(record["passed"])
+        self.assertEqual(record["shot"]["file"], str(shot))  # not the scratch folder the editor wrote in
 
     def test_expected_refuses(self) -> None:
         # Only a UE5 export with its script round-trips; files it names stay in its folder.
