@@ -328,11 +328,24 @@ class SpendTest(unittest.TestCase):
             {"tool_name": "Write", "tool_input": {"file_path": str(settings), "content": "{}"}},
             {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "\"opus\"",
                                                  "new_string": "\"opus\",,"}},
+            # Python reads NaN and Infinity; Claude Code's JSON.parse does not, and would drop the file.
+            {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "\"opus\"",
+                                                 "new_string": "NaN"}},
+            # An edit the guard cannot replay (the Edit tool may still apply it, after normalising quotes).
+            {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "“opus”",
+                                                 "new_string": "\"sonnet\""}},
+            {"tool_name": "NotebookEdit", "tool_input": {"notebook_path": str(settings), "new_source": "x"}},
             {"tool_name": "Write", "tool_input": {"file_path": str(project), "content": "{\"disableAllHooks\": true}"}},
             # Other tools that run code or shell commands.
             {"tool_name": blender, "tool_input": {"code": "open('/h/BlenderAgent/labels/spend.sqlite', 'wb')"}},
             {"tool_name": "mcp__plugin_serena_serena__execute_shell_command",
              "tool_input": {"command": "python3 spend.py unlock --reason x"}},
+            # A pseudo-terminal to pass the terminal check, or the ledger driven directly.
+            {"tool_name": "Bash", "tool_input": {"command": "script -qc 'python3 x.py' /dev/null"}},
+            {"tool_name": "Bash", "tool_input": {"command": "unbuffer python3 x.py"}},
+            {"tool_name": "Bash", "tool_input": {"command": "python3 -c 'import pty; pty.spawn([\"sh\"])'"}},
+            {"tool_name": "Bash", "tool_input": {"command": "cd ~/x && python3 -c 'import ledger; print(1)'"}},
+            {"tool_name": "Bash", "tool_input": {"command": "python3 -c 'from ledger import Ledger'"}},
         ]
         for payload in denied:
             out = guard.decide(payload, settings=protected)
@@ -346,8 +359,11 @@ class SpendTest(unittest.TestCase):
                                                  "new_string": "\"sonnet\""}},
             {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "other.py",
                                                  "new_string": "other2.py"}},
-            {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "not in the file",
-                                                 "new_string": "x"}},  # the Edit tool itself fails
+            {"tool_name": "Edit", "tool_input": {"file_path": str(project), "old_string": "not in the file",
+                                                 "new_string": "x"}},  # no spend entries there: the tool decides
+            {"tool_name": "Bash", "tool_input": {"command": "tools/agent/run_tests.sh test_image"}},
+            {"tool_name": "Bash", "tool_input": {"command": "ls scripts/modules/agent && cat transcript.txt"}},
+            {"tool_name": "Bash", "tool_input": {"command": "git commit -m 'spend: describe the ledger'"}},
             {"tool_name": "Write", "tool_input": {"file_path": str(settings),
                                                   "content": json.dumps(json.loads(settings.read_text()), indent=2)}},
             {"tool_name": "Write", "tool_input": {"file_path": str(project), "content": "{\"model\": \"opus\"}"}},

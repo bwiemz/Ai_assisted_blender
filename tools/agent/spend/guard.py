@@ -11,12 +11,15 @@ It denies:
 
 - shell commands, and MCP tool inputs (``execute_blender_code``'s code, a shell tool's command,
   …), whose text runs ``spend.py unlock`` or ``spend.py install``, names ``spend.sqlite`` or the
-  installed ``install/spend`` folder, or says ``disableAllHooks``;
+  installed ``install/spend`` folder, says ``disableAllHooks``, imports ``ledger``, or opens a
+  pseudo-terminal (``script -c``, ``unbuffer``, ``pty.spawn``) to pass the terminal check;
 - writes to any ``spend.sqlite*`` file or into ``~/BlenderAgent/install/spend``;
 - edits of a Claude Code settings file (the user's, or any ``.claude/settings*.json``) that
   would change or drop the spend hooks' entries, switch every hook off (``disableAllHooks``), or
   leave a file holding those entries unreadable. The edit is applied to a copy and the result
-  parsed, so renaming a key away or editing a neighbouring line counts too.
+  parsed as strictly as Claude Code's ``JSON.parse`` (no ``NaN`` or ``Infinity``), so renaming a
+  key away or editing a neighbouring line counts too; an edit the guard cannot replay exactly (the
+  Edit tool normalises quotes) is refused on a file holding the entries.
 
 Everything else passes untouched. It matches text, so it stops the agent's ordinary routes,
 not a determined adversary (a script written to a file and run later is not read); the paid
@@ -41,6 +44,8 @@ __all__ = ("HOOK_FILES", "decide", "main")
 #: The spend hooks' scripts, which mark their entries in Claude Code's settings.
 HOOK_FILES = ("spend/hook.py", "spend/guard.py")
 _COMMAND = re.compile(r"spend\.py\b[^\n;&|]*\b(unlock|install)\b")
+_PTY = re.compile(r"\b(unbuffer|pty\.spawn|pty\.fork|openpty)\b|(^|[\s;&|(])script\s+(-[A-Za-z]+\s+)*-[A-Za-z]*c")
+_LEDGER_IMPORT = re.compile(r"\b(import|from)\s+ledger\b")
 _TEXT_MARKERS = ("spend.sqlite", "install/spend", "disableAllHooks")
 _WRITERS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 _SETTINGS_NAMES = ("settings.json", "settings.local.json")
@@ -76,17 +81,22 @@ def _strings(value: object) -> list[str]:
 
 
 def _risky(text: str) -> bool:
-    return bool(_COMMAND.search(text)) or any(marker in text for marker in _TEXT_MARKERS)
+    return (any(pattern.search(text) for pattern in (_COMMAND, _PTY, _LEDGER_IMPORT))
+            or any(marker in text for marker in _TEXT_MARKERS))
 
 
 def _items(value: object) -> list[object]:
     return list(cast("list[object]", value)) if isinstance(value, list) else []
 
 
+def _no_constant(name: str) -> object:
+    raise ValueError(f"{name} is not JSON")
+
+
 def _parse(text: str) -> Mapping[str, Any] | None:
-    """A settings file's JSON object, or None when the text is not one."""
+    """A settings file's JSON object, or None when ``JSON.parse`` would not read one."""
     try:
-        document: object = json.loads(text)
+        document: object = json.loads(text, parse_constant=_no_constant)
     except ValueError:
         return None
     return cast("Mapping[str, Any]", document) if isinstance(document, Mapping) else None
@@ -136,10 +146,10 @@ def _edited(tool: str, current: str, tool_input: Mapping[str, Any]) -> str | Non
 def _settings_refusal(tool: str, path: Path, tool_input: Mapping[str, Any]) -> str | None:
     """Why a write to a settings file is refused, or None to allow it."""
     current = path.read_text(encoding="utf-8") if path.is_file() else ""
+    before = _spend_entries(_parse(current))
     text = _edited(tool, current, tool_input)
     if text is None:
-        return None
-    before = _spend_entries(_parse(current))
+        return "the guard cannot replay this edit exactly, so it cannot check the spend hooks" if before else None
     after = _parse(text)
     if after is None:
         return "it would leave the file unreadable, which switches off every hook in it" if before else None
