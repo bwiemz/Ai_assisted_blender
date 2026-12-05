@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
+import tempfile
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -28,7 +31,7 @@ import numpy as np
 from mathutils import Euler, Matrix, Vector
 
 from . import lipsync
-from ._numbers import number, shown, whole
+from ._numbers import finite, number, shown, whole
 from ._result import returns
 from .checkpoint import RolledBack, transaction
 from .export import engines
@@ -378,6 +381,9 @@ def _checked_sequence(value: object) -> tuple[str, float, list[_Shot]]:
     items = data.get("shots")
     if isinstance(items, (str, bytes)) or not isinstance(items, Sequence) or not items:
         raise ValueError("sequence: its shots must be a list of one or more")
+    most = _pose.MAX_FRAMES
+    if len(items) > most:
+        raise ValueError(f"sequence: at most {most} shots, not {len(items)}")
     shots: list[_Shot] = []
     for k, item in enumerate(items):
         if not isinstance(item, Mapping):
@@ -390,7 +396,12 @@ def _checked_sequence(value: object) -> tuple[str, float, list[_Shot]]:
                                                                                         f"sequence's shots[{k}].end")
         if last < first:
             raise ValueError(f"sequence's shots[{k}]: it ends ({last}) before it starts ({first})")
+        if last - first + 1 > most:
+            raise ValueError(f"sequence's shots[{k}]: {last - first + 1} frames ({first} to {last}), at most {most}")
         shots.append(_Shot(k, camera, first, last, entry))
+    total = sum(s.end - s.start + 1 for s in shots)
+    if total > most:
+        raise ValueError(f"sequence's shots: {total} frames in all, at most {most}")
     return label, fps, _laid_out(shots)
 
 
@@ -492,9 +503,13 @@ def _line(item: object, k: int, fps: float) -> _Line:
         track = lipsync.track_from_alignment(alignment)
     except (TypeError, ValueError) as ex:
         raise type(ex)(f"{where}: {ex}") from ex
-    if not track or float(track[-1]["end"]) <= 0.0:
+    seconds = float(track[-1]["end"]) if track else 0.0
+    if seconds <= 0.0:
         raise ValueError(f"{where} says nothing")
-    return _Line(k, head, start, start + round(float(track[-1]["end"]) * fps), track, listener)
+    if not finite(seconds) or seconds * fps >= _pose.MAX_FRAMES or start + seconds * fps > _LAST_FRAME:
+        raise ValueError(f"{where} lasts {seconds:g} s from frame {start}: at most {_pose.MAX_FRAMES} frames, "
+                         f"ending by frame {_LAST_FRAME}")
+    return _Line(k, head, start, start + round(seconds * fps), track, listener)
 
 
 def _shape_names(head: bpy.types.Object) -> set[str]:
@@ -549,11 +564,15 @@ def _key_look(eye: bpy.types.Object, frame: int, values: tuple[float, float]) ->
     for prop in ("look_x", "look_y"):
         curve = bag.fcurves.find(f'["{prop}"]')
         for point in curve.keyframe_points:
-            point.interpolation = 'CONSTANT'  # the eyes jump from one to the other
+            if abs(point.co[0] - frame) < 0.5:  # this key only: the eye's other keys stay as they are
+                point.interpolation = 'CONSTANT'  # the eyes jump from one to the other
 
 
-def _key_blinks(head: bpy.types.Object, times: Sequence[float]) -> int:
-    """Blink keys on ``head``'s eyeBlink shapes at ``times`` (frames), in its shape keys' action."""
+def _key_blinks(head: bpy.types.Object, times: Sequence[float], first: int, last: int) -> int:
+    """Blink keys on ``head``'s eyeBlink shapes at ``times`` (frames), in its shape keys' action,
+    in place of its keys from ``first`` to the end of a blink on ``last`` (its others stay)."""
+    if not times:
+        return 0
     mesh = head.data
     assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is not None
     keys = mesh.shape_keys
@@ -568,12 +587,13 @@ def _key_blinks(head: bpy.types.Object, times: Sequence[float]) -> int:
     assert slot is not None
     bag = _pose.channelbag(action, slot, create=True)
     fps = scene_fps()
+    high = last + _BLINK_OPEN * fps
     for shape in _BLINK:
         path = f'key_blocks["{shape}"].value'
-        old = bag.fcurves.find(path)
-        if old is not None:
-            bag.fcurves.remove(old)
-        curve = bag.fcurves.new(path)
+        curve = bag.fcurves.find(path) or bag.fcurves.new(path)
+        points = curve.keyframe_points
+        for index in reversed([i for i, p in enumerate(points) if first <= p.co[0] <= high]):
+            points.remove(points[index], fast=True)  # from the last, so the indices before stay
         for peak in times:
             for frame, value in ((peak - _BLINK_CLOSE * fps, 0.0), (peak, 1.0), (peak + _BLINK_OPEN * fps, 0.0)):
                 _ = curve.keyframe_points.insert(frame, value, options={'FAST'})
@@ -634,10 +654,13 @@ def dialogue(lines: Sequence[Mapping[str, Any]], *, blink_every: float = 3.5, se
         if missing:
             raise ValueError(f"lines[{own[0].index}].head: {head.name!r} has no shape keys {', '.join(missing)} to "
                              "blink with (agent.rig.add_arkit_shapes makes them)")
+    first, last = min(line.start for line in parsed), max(line.end for line in parsed)
+    if last - first + 1 > _pose.MAX_FRAMES:
+        raise ValueError(f"lines: the dialogue spans frames {first} to {last}, {last - first + 1} frames: at most "
+                         f"{_pose.MAX_FRAMES}")
     speakers = list(by_head)
     listeners = [line.listener for line in parsed if line.listener is not None and line.listener not in by_head]
     blinking = speakers + [h for h in dict.fromkeys(listeners) if all(s in _shape_names(h) for s in _BLINK)]
-    first, last = min(line.start for line in parsed), max(line.end for line in parsed)
     heads: list[dict[str, Any]] = []
     keyed: dict[bpy.types.Object, dict[str, Any]] = {}
     blinks: dict[bpy.types.Object, int] = {}
@@ -660,7 +683,7 @@ def dialogue(lines: Sequence[Mapping[str, Any]], *, blink_every: float = 3.5, se
                 while first + moment * fps <= last:
                     times.append(first + moment * fps)
                     moment += every + float(rng.uniform(-_BLINK_JITTER, _BLINK_JITTER))
-                blinks[head] = _key_blinks(head, times)
+                blinks[head] = _key_blinks(head, times, first, last)
             for line in parsed:
                 listener = line.listener or (next(h for h in speakers if h != line.head) if len(speakers) == 2 else None)
                 if listener is None:
@@ -762,7 +785,8 @@ def export_sequence(sequence: Mapping[str, Any], out_dir: str | Path, *, target:
       frame for a moving camera, once for a still one; and per actor (``actors``) where its
       character's assets are and what it plays;
     * for UE5, ``import_<name>_sequence.py``: run in Unreal Editor after the characters' own
-      import scripts, it builds the Level Sequence ``/Game/Cinematics/LS_<name>``: a spawnable
+      import scripts, it builds the Level Sequence ``/Game/Cinematics/LS_<name>`` (any character
+      of the name but a letter, digit or ``_`` becomes ``_``, as in the file names): a spawnable
       CineCameraActor per shot (its focal length and filmback, keyed from ``keys``), a camera cut
       per shot, and per actor a spawnable SkeletalMeshActor with its skeletal mesh, placed, and a
       skeletal animation section per action.
@@ -776,8 +800,12 @@ def export_sequence(sequence: Mapping[str, Any], out_dir: str | Path, *, target:
         cameras', names in ``out_dir``), and the counts of ``shots`` and ``actors``.
     :raises TypeError: For a sequence, out_dir or actors of the wrong type.
     :raises ValueError: For a sequence that is not ``sequence``'s or names a camera this file
-        lacks, an unknown target, or an actor that is not an armature, has no readable skinned
-        character's manifest, or plays an action the manifest lacks. Nothing is written then.
+        lacks, two cameras whose files would have one name, a shot longer than
+        ``agent.mocap._pose.MAX_FRAMES`` frames or shots longer than that in all, an unknown
+        target, or an actor that is not an armature, has no readable skinned character's
+        manifest, or plays an action the manifest lacks. Nothing is written then, and a call
+        that fails while writing leaves ``out_dir`` as it was (the files are written aside and
+        moved in at the end).
     """
     label, fps, shots = _checked_sequence(sequence)
     if not isinstance(cast(object, target), str) or target not in engines.EXPORT_SETTINGS:
@@ -792,15 +820,22 @@ def export_sequence(sequence: Mapping[str, Any], out_dir: str | Path, *, target:
         cameras.append(camera)
     if actors is not None and not isinstance(cast(object, actors), Mapping):
         raise TypeError(f"actors must map armature names to manifest paths, not {shown(actors)}")
+    extension = ".glb" if engines.EXPORT_SETTINGS[target]["format"] == "GLTF" else ".fbx"
+    files: dict[str, _Shot] = {}
+    for item in shots:
+        file = f"{bpy.path.clean_name(item.camera)}{extension}"
+        other = files.setdefault(file, item)
+        if other is not item:
+            raise ValueError(f"sequence's shots[{other.index}] {other.camera!r} and shots[{item.index}] {item.camera!r} "
+                             f"would both be written to {file}: rename one camera")
     convert = engines.to_engine(target)
     first, last = shots[0].start, max(s.end for s in shots)
     cast_list = [_actor(name, manifest, first, convert) for name, manifest in (actors or {}).items()]
     folder = Path(out_dir)
     stem = bpy.path.clean_name(label)
-    extension = ".glb" if engines.EXPORT_SETTINGS[target]["format"] == "GLTF" else ".fbx"
     entries: list[dict[str, Any]] = []
-    written: list[Path] = []
     folder.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{stem}_", dir=folder))  # moved in once all is written
     session = engines._Session()  # pyright: ignore[reportPrivateUsage] (the package's own exporter)
     try:
         for item, camera in zip(shots, cameras, strict=True):
@@ -812,27 +847,24 @@ def export_sequence(sequence: Mapping[str, Any], out_dir: str | Path, *, target:
                 keys.append([frame, *_axes(convert, camera.matrix_world, Vector((0.0, 0.0, -1.0)), Vector((0.0, 1.0, 0.0)))])
             camera_data = camera.data
             assert isinstance(camera_data, bpy.types.Camera)
-            path = folder / f"{bpy.path.clean_name(camera.name)}{extension}"
+            path = staging / f"{bpy.path.clean_name(camera.name)}{extension}"
             session.scene.frame_start, session.scene.frame_end = item.start, item.end
-            written.append(path)
             engines._write(session, target, path, [camera], animate=moving)  # pyright: ignore[reportPrivateUsage]
             entries.append({"camera": camera.name, "start": item.start, "end": item.end, "file": path.name,
                             "focal_length": camera_data.lens, "sensor": list(_sensor(camera_data)), "keys": keys})
         data = {"format": _FORMAT, "version": 1, "name": label, "target": target, "fps": fps, "rate": _rate(fps),
                 "frames": [first, last], "shots": entries, "actors": cast_list}
         sequence_file = folder / f"{stem}.sequence.json"
-        written.append(sequence_file)
-        _ = sequence_file.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        _ = (staging / sequence_file.name).write_text(json.dumps(data, indent=1), encoding="utf-8")
         script: Path | None = None
         if target == "UE5":
             script = folder / f"import_{stem}_sequence.py"
-            written.append(script)
-            _ = script.write_text(sequence_script(label, sequence_file.name, str(folder)), encoding="utf-8")
-    except BaseException:
-        for path in written:
-            path.unlink(missing_ok=True)
-        raise
+            _ = (staging / script.name).write_text(sequence_script(label, sequence_file.name, str(folder)),
+                                                   encoding="utf-8")
+        for made in staging.iterdir():
+            os.replace(made, folder / made.name)
     finally:
         session.restore()
+        shutil.rmtree(staging, ignore_errors=True)
     return {"path": str(sequence_file), "script": None if script is None else str(script),
             "files": [e["file"] for e in entries], "shots": len(entries), "actors": len(cast_list)}

@@ -8,6 +8,7 @@
 """``agent.cinematic``: shots, a timeline of them, dialogue, and their export."""
 
 import ast
+import importlib
 import json
 import math
 import tempfile
@@ -15,6 +16,7 @@ import unittest
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast, override
+from unittest import mock
 
 import bpy
 import numpy as np
@@ -219,6 +221,21 @@ class SequenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "filepath"):
             _ = cinematic.export_otio(made, "/nonexistent-folder/Talk.otio")
 
+    def test_sequence_frames_bounded(self) -> None:
+        made = cinematic.sequence(self.cameras, name="Talk")
+        pose = importlib.import_module("agent.mocap._pose")
+        long = {**made, "shots": [{**made["shots"][0], "start": 1, "end": 60}]}  # one shot past the bound
+        many = {**made, "shots": [{"camera": self.cameras[0].name, "start": 10 * k, "end": 10 * k + 8}
+                                  for k in range(30)]}  # 270 frames in all
+        with tempfile.TemporaryDirectory() as folder:
+            for data, most in ((long, 50), (many, 200)):
+                with self.subTest(most=most), mock.patch.object(pose, "MAX_FRAMES", most):
+                    with self.assertRaisesRegex(ValueError, r"shots"):
+                        _ = cinematic.export_sequence(data, folder)
+                    with self.assertRaisesRegex(ValueError, r"shots"):
+                        _ = cinematic.export_otio(data, str(Path(folder) / "Talk.otio"))
+            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), [])
+
 
 class DialogueTest(unittest.TestCase):
     heads: list[bpy.types.Object]
@@ -305,6 +322,53 @@ class DialogueTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "blink_every"):
             _ = cinematic.dialogue([{"head": aki, "text": "hi", "start": 1}], blink_every=0.5)
 
+    def test_dialogue_frames_bounded(self) -> None:
+        aki, ren = self.heads
+        pose = importlib.import_module("agent.mocap._pose")
+        cases: list[tuple[list[dict[str, Any]], str]] = [
+            ([{"head": aki, "text": "hi", "start": 1}, {"head": aki, "text": "there", "start": 6000}], "lines"),
+            ([{"head": aki, "alignment": [{"word": "hi", "start": 0.0, "end": 300.0}], "start": 1}], r"lines\[0\]"),
+            ([{"head": ren, "text": " ".join(["word"] * 800), "start": 1}], r"lines\[0\]"),
+        ]
+        with mock.patch.object(pose, "MAX_FRAMES", 5000):
+            for lines, word in cases:
+                with self.subTest(lines=word), self.assertRaisesRegex(ValueError, word):
+                    _ = cinematic.dialogue(lines)
+        for head in self.heads:
+            mesh = head.data
+            assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is not None
+            self.assertIsNone(mesh.shape_keys.animation_data)
+
+    def test_dialogue_keeps_other_keys(self) -> None:
+        aki, ren = self.heads
+        # Ren already blinks on frame 900 and looks aside on 900, smoothly: the dialogue (frames 1 to
+        # about 80) changes neither.
+        mesh = ren.data
+        assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is not None
+        blink = mesh.shape_keys.key_blocks["eyeBlinkLeft"]
+        blink.value = 1.0
+        _ = blink.keyframe_insert("value", frame=900)
+        eye = next(o for o in bpy.data.objects if o.parent == ren and "agent_eye" in o)
+        eye["look_x"] = -0.5
+        _ = eye.keyframe_insert('["look_x"]', frame=900)
+        keys_data = mesh.shape_keys.animation_data
+        assert keys_data is not None
+        own = keys_data.action
+        _ = cinematic.dialogue([{"head": aki, "text": "We should go before the rain comes back", "start": 1,
+                                 "listener": ren}], seed=1)
+        self.assertIs(keys_data.action, own)
+        curves = shape_curves(ren)
+        self.assertIn((900.0, 1.0), [tuple(p.co) for p in curves["eyeBlinkLeft"].keyframe_points])
+        self.assertTrue(any(p.co[1] == 1.0 and p.co[0] < 100 for p in curves["eyeBlinkLeft"].keyframe_points))
+        data = eye.animation_data
+        assert data is not None and data.action is not None and data.action_slot is not None
+        pose = importlib.import_module("agent.mocap._pose")
+        curve = pose.channelbag(data.action, data.action_slot).fcurves.find('["look_x"]')
+        by_frame = {round(p.co[0]): p for p in curve.keyframe_points}
+        self.assertEqual(by_frame[900].interpolation, 'BEZIER')
+        self.assertAlmostEqual(by_frame[900].co[1], -0.5)
+        self.assertEqual(by_frame[1].interpolation, 'CONSTANT')
+
 
 class ExportSequenceTest(unittest.TestCase):
     @override
@@ -384,6 +448,47 @@ class ExportSequenceTest(unittest.TestCase):
                 with self.subTest(change=sorted(change)), self.assertRaisesRegex(error, word):
                     _ = cinematic.export_sequence(**arguments)
             self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), [])
+
+    def test_export_name_is_safe(self) -> None:
+        made = cinematic.sequence([cinematic.shot(column())], name='Act "1" \\N """ x')
+        with tempfile.TemporaryDirectory() as folder:
+            written = cinematic.export_sequence(made, folder)
+            script = Path(written["script"]).read_text(encoding="utf-8")
+        tree = ast.parse(script)  # a name never breaks the script
+        assets = [ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "ASSET" for t in node.targets)]
+        self.assertEqual(assets, ["LS_Act__1___N_____x"])  # a valid Unreal asset name
+        docstring = ast.get_docstring(tree)
+        assert docstring is not None
+        self.assertIn("LS_Act__1___N_____x", docstring)
+        self.assertNotIn("\\N", docstring)
+
+    def test_export_keeps_earlier_files(self) -> None:
+        cameras = [cinematic.shot(column(), start=1, end=10), cinematic.shot(column(name="Two"), start=11, end=20)]
+        made = cinematic.sequence(cameras, name="Pair")
+        engines = importlib.import_module("agent.export.engines")
+        real = engines._write
+        calls: list[int] = []
+
+        def failing(*args: Any, **kwargs: Any) -> None:
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError("disk full")
+            real(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as folder:
+            _ = cinematic.export_sequence(made, folder)
+            before = {p.name: p.read_bytes() for p in Path(folder).iterdir()}
+            with mock.patch.object(engines, "_write", failing), self.assertRaisesRegex(RuntimeError, "disk full"):
+                _ = cinematic.export_sequence(made, folder)
+            self.assertEqual({p.name: p.read_bytes() for p in Path(folder).iterdir()}, before)
+        # Two cameras whose files would have one name are refused, naming both.
+        clash = [cinematic.shot(column(name="BodyA"), name="Cam A", start=1, end=5),
+                 cinematic.shot(column(name="BodyB"), name="Cam_A", start=6, end=9)]
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, "Cam A.*Cam_A|Cam_A.*Cam A"):
+                _ = cinematic.export_sequence(cinematic.sequence(clash, name="Clash"), folder)
+            self.assertEqual(list(Path(folder).iterdir()), [])
 
 
 if __name__ == "__main__":

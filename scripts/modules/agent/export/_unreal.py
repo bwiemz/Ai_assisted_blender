@@ -580,7 +580,7 @@ def unreal_script(manifest: Mapping[str, Any], folder: str, toon: Mapping[str, A
 # Unreal's Python API (5.9) as read from its source; the script is generated and compiled here, run
 # by tools/agent/validate_gap5_ue.py.
 _SEQUENCE_TEMPLATE = '''"""
-Build the Level Sequence LS_@NAME@ in Unreal Editor 5 from @FILE@ beside this script: a spawnable
+Build the Level Sequence @ASSET@ in Unreal Editor 5 from @FILE@ beside this script: a spawnable
 CineCameraActor per shot (its focal length, filmback and keys), a camera cut per shot, and per
 character a spawnable SkeletalMeshActor, placed, playing its animations. Written by Blender's
 agent.cinematic.export_sequence. Run the characters' own import scripts first, then this one in the
@@ -593,8 +593,9 @@ import os
 
 import unreal
 
-#: Content folder the Level Sequence goes to.
+#: Content folder the Level Sequence goes to, and its name.
 DESTINATION = "/Game/Cinematics"
+ASSET = @ASSET_REPR@
 #: The folder holding the sequence file (this script's own when run as a file).
 FOLDER = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else @FOLDER@
 SEQUENCE_FILE = @FILE_REPR@
@@ -610,10 +611,9 @@ def load():
     return data
 
 
-def level_sequence(name):
-    """The Level Sequence LS_<name>: made, or emptied when it is there."""
-    asset = "LS_" + name
-    path = DESTINATION + "/" + asset
+def level_sequence():
+    """The Level Sequence ASSET: made, or emptied when it is there."""
+    path = DESTINATION + "/" + ASSET
     if unreal.EditorAssetLibrary.does_asset_exist(path):
         sequence = unreal.load_asset(path)
         if not isinstance(sequence, unreal.LevelSequence):
@@ -623,7 +623,7 @@ def level_sequence(name):
         for track in sequence.get_tracks():
             sequence.remove_track(track)
         return sequence
-    return unreal.AssetToolsHelpers.get_asset_tools().create_asset(asset, DESTINATION, unreal.LevelSequence,
+    return unreal.AssetToolsHelpers.get_asset_tools().create_asset(ASSET, DESTINATION, unreal.LevelSequence,
                                                                    unreal.LevelSequenceFactoryNew())
 
 
@@ -711,7 +711,7 @@ def add_actor(sequence, actor, first, last):
 
 def main():
     data = load()
-    sequence = level_sequence(data["name"])
+    sequence = level_sequence()
     sequence.set_display_rate(unreal.FrameRate(*data["rate"]))
     first, last = data["frames"]
     sequence.set_playback_start(first)
@@ -724,8 +724,8 @@ def main():
         cut.set_camera_binding_id(sequence.get_binding_id(binding))
     actors = [actor for actor in data["actors"] if add_actor(sequence, actor, first, last) is not None]
     unreal.EditorAssetLibrary.save_loaded_asset(sequence)
-    unreal.log("%s: Level Sequence %s/LS_%s, %d shots and %d actors" % (data["name"], DESTINATION, data["name"],
-                                                                       len(data["shots"]), len(actors)))
+    unreal.log("%s: Level Sequence %s/%s, %d shots and %d actors" % (data["name"], DESTINATION, ASSET,
+                                                                    len(data["shots"]), len(actors)))
 
 
 main()
@@ -733,8 +733,13 @@ main()
 
 
 def sequence_script(name: str, file: str, folder: str) -> str:
-    """The Unreal script building the Level Sequence ``LS_<name>`` from the sequence file ``file``
+    """The Unreal script building the Level Sequence ``LS_<name>`` (any character but a letter,
+    digit or ``_`` made ``_``: an asset name) from the sequence file ``file``
     (``agent.cinematic.export_sequence``'s, in ``folder``), as text."""
-    values = {"NAME": name, "FOLDER": repr(folder), "FILE": file, "FILE_REPR": repr(file)}
+    asset = "LS_" + re.sub(r"[^A-Za-z0-9_]", "_", name)
+    # Values go into the script as literals (repr), or made safe for its docstring.
+    values = {"ASSET": asset, "ASSET_REPR": repr(asset), "FOLDER": repr(folder),
+              "FILE": re.sub(r"[^A-Za-z0-9_.-]", "_", file), "FILE_REPR": repr(file)}
     # One pass, so nothing a value holds is taken for a placeholder.
-    return re.sub(r"@(NAME|FOLDER|FILE_REPR|FILE)@", lambda match: values[match.group(1)], _SEQUENCE_TEMPLATE)
+    return re.sub(r"@(ASSET_REPR|ASSET|FOLDER|FILE_REPR|FILE)@", lambda match: values[match.group(1)],
+                  _SEQUENCE_TEMPLATE)

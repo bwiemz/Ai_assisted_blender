@@ -14,8 +14,9 @@ these arguments (``ue.run_script(..., args=...)``):
 Reports through ``AGENT_UE {json}`` log lines (``ue.results``):
 
 - ``character``: the character script's destination.
-- ``sequence``: the Level Sequence ``LS_<name>`` as the second run left it (``found`` False when it
-  is not there): its display rate and playback range; each binding's display name, its template's
+- ``sequence``: the Level Sequence the script names (its ``ASSET``: ``LS_<name>``, any character
+  but a letter, digit or ``_`` made ``_``) as the second run left it (``found`` False when it is
+  not there): its display rate and playback range; each binding's display name, its template's
   class, the camera's focal length and filmback or the character's skeletal mesh, its transform
   keys (``[frame, x, y, z, forward (3), up (3)]``, forward and up read back from the keyed rotation
   through ``MathLibrary``) and skeletal animation sections (animation, start and end frames); and
@@ -131,8 +132,7 @@ def main():
     report(step="character", destination=run_import(character)["DESTINATION"])
     run_import(script)
     namespace = run_import(script)  # again: the sequence is laid out afresh, not added to
-    name = namespace["load"]()["name"]
-    report(step="sequence", **read_sequence(f"{namespace['DESTINATION']}/LS_{name}"))
+    report(step="sequence", **read_sequence(f"{namespace['DESTINATION']}/{namespace['ASSET']}"))
 
 
 try:
