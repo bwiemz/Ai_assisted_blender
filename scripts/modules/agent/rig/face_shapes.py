@@ -836,6 +836,7 @@ def _add_shapes(head_obj: bpy.types.Object, recipes: dict[str, Callable[[_Face],
         block = keys.key_blocks.get(name)
         if block is None:
             block = head_obj.shape_key_add(name=name, from_mix=False)
+            block.value = 0.0  # Blender adds a key at 1: the head must look as it did
         block.data.foreach_set("co", (face.co + moves[name]).reshape(-1))
     mesh.update()
     return names
@@ -850,8 +851,9 @@ def add_arkit_shapes(
     """
     Add ARKit's 52 face shapes (``ARKIT_52``) to a template head as shape keys.
 
-    Keys are made relative to the head's basis (a "Basis" key is added when the mesh has none);
-    an existing key of the same name is overwritten, other keys are left alone. ``mouthClose``
+    Keys are made relative to the head's basis (a "Basis" key is added when the mesh has none)
+    at value 0, so the head looks as it did; an existing key of the same name is overwritten and
+    keeps its value, other keys are left alone. ``mouthClose``
     on its own tucks the lower lip up behind the upper one: like ARKit's, it is meant to be
     mixed with ``jawOpen`` (together the jaw drops and the lips stay shut). ``tongueOut`` only
     opens the mouth a little, as the template has no tongue. At intensity 1 no shape makes the

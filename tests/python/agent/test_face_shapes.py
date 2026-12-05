@@ -335,6 +335,27 @@ class FaceShapesOptionsTest(unittest.TestCase):
         np.testing.assert_allclose(key_positions(head, "mine"), basis + 0.001, atol=1e-7)
         self.assertEqual([k.name for k in keys.key_blocks], ["Basis", "mine", "jawOpen"])
 
+    def test_new_keys_start_off(self) -> None:
+        # Blender adds a shape key at value 1: a head given its shapes must still look as it did.
+        head = agent.retopo.anime_head(name="Head", subdivisions=0)
+        rest = positions(mesh_of(head))
+        _ = agent.rig.add_arkit_shapes(head)
+        _ = agent.rig.add_anime_shapes(head)
+        keys = mesh_of(head).shape_keys
+        assert keys is not None
+        self.assertEqual([k.name for k in keys.key_blocks if k.value != 0.0 and k != keys.reference_key], [])
+        evaluated = head.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        shown = evaluated.to_mesh()
+        assert shown is not None
+        try:
+            np.testing.assert_allclose(positions(shown), rest, atol=1e-6, err_msg="the head looks as it did")
+        finally:
+            evaluated.to_mesh_clear()
+        # A key made again keeps the value it was set to.
+        keys.key_blocks["jawOpen"].value = 0.4
+        _ = agent.rig.add_arkit_shapes(head, only=["jawOpen"])
+        self.assertAlmostEqual(keys.key_blocks["jawOpen"].value, 0.4, places=6)
+
     def test_refuses_bad_input(self) -> None:
         head = agent.retopo.anime_head(name="Head", subdivisions=0)
         with self.assertRaises(ValueError):
