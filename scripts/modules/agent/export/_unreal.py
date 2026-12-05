@@ -4,8 +4,8 @@
 
 """
 The Unreal Editor Python script ``export_asset`` writes beside a UE5 export: it imports the files
-the manifest lists with the options they need, sets the LOD screen sizes, adds bone sockets and
-makes a material instance from the texture set, or for a toon export instances of the toon and
+the manifest lists with the options they need, sets the LOD screen sizes and the lightmap's UV
+channel, adds bone sockets and makes a material instance from the texture set, or for a toon export instances of the toon and
 outline master materials with every contract parameter.
 """
 
@@ -173,6 +173,32 @@ def set_lods(mesh, kind):
         unreal.log_warning("set the LOD screen sizes of %s by hand (%s)" % (mesh.get_name(), ex))
 
 
+#: Unreal's limit on a static mesh's UV channels (MAX_MESH_TEXTURE_COORDS_MD).
+MOST_UV_CHANNELS = 8
+
+
+def set_lightmap_channel(mesh):
+    """Generated lightmap UVs go on the first UV channel the file left free, on every LOD.
+    Unreal picks that channel on a first import only: a re-export that replaces the mesh keeps
+    the old one, and the lightmap UVs it generates there would overwrite a channel the material
+    reads (a toon face mask, a hair highlight, an alpha). With no channel free, no lightmap UVs
+    are generated."""
+    subsystem = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+    levels = range(subsystem.get_lod_count(mesh))
+    free = max([subsystem.get_num_uv_channels(mesh, level) for level in levels] or [0])
+    for level in levels:
+        settings = subsystem.get_lod_build_settings(mesh, level)
+        if free < MOST_UV_CHANNELS:
+            settings.set_editor_property("dst_lightmap_index", free)
+        else:
+            settings.set_editor_property("generate_lightmap_u_vs", False)
+        subsystem.set_lod_build_settings(mesh, level, settings)
+    if free < MOST_UV_CHANNELS:
+        mesh.set_editor_property("light_map_coordinate_index", free)
+    else:
+        unreal.log_warning("%s uses all %d UV channels: no lightmap UVs generated"
+                           % (mesh.get_name(), MOST_UV_CHANNELS))
+
 def add_bone_sockets(mesh):
     for socket in MANIFEST.get("sockets", []):
         if not socket.get("bone"):
@@ -333,6 +359,8 @@ def main():
     assets = _import(_path(mesh_file["path"]), _fbx_options(kind))
     mesh = _first(assets, unreal.StaticMesh if kind == "static" else unreal.SkeletalMesh)
     set_lods(mesh, kind)
+    if kind == "static":
+        set_lightmap_channel(mesh)
     if kind == "skeletal":
         add_bone_sockets(mesh)
         import_animations(mesh.get_editor_property("skeleton"))

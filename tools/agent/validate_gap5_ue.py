@@ -300,13 +300,17 @@ def _held_otherwise(values: Mapping[str, Any], contract: Mapping[str, Any]) -> l
     return sorted(wrong)
 
 
+#: The toon contract's UV channels, each read by the material when 0 or over.
+_UV_SCALARS = ("FaceMaskUV", "HighlightUV", "AlphaUV")
+
 def check_import(step: Step, reports: list[dict[str, Any]], contract: Mapping[str, Any],
                  manifest: Mapping[str, Any]) -> None:
     """MI_<NAME> is M_AgentToon's with every contract parameter at its value, and every slot of
     the mesh holds the instance (and ``_Outline`` overlay) its material's entry in the
     contract's ``materials`` names (MI_<NAME> for a slot it does not name), each instance with
     its entry's values and, where its alpha cuts (``AlphaFromAttribute``), blend mode Masked at
-    clip 0.5 (otherwise not Masked); the face mask's UV channel survived."""
+    clip 0.5 (otherwise not Masked); every UV channel an instance reads (``_UV_SCALARS``) is on
+    the mesh and is not the one Unreal put its lightmap on."""
     found = [r for r in reports if r.get("step") == "import"]
     if not step.need(bool(found) and "error" not in found[-1],
                      f"the import failed: {found[-1].get('error') if found else 'no report'}"):
@@ -318,7 +322,7 @@ def check_import(step: Step, reports: list[dict[str, Any]], contract: Mapping[st
     _ = step.need(not missing, f"MI_{NAME} lacks contract parameters {missing}")
     wrong = _held_otherwise(result["values"], contract)
     _ = step.need(not wrong, f"MI_{NAME} holds other values for {wrong}: {result['values']}")
-    primary = {**contract, "instance": f"MI_{NAME}"}
+    primary: dict[str, Any] = {**contract, "instance": f"MI_{NAME}"}
     entries = {slot_key(material): entry for material, entry in contract.get("materials", {}).items()}
     instances = result.get("instances", {})
     for entry in {str(e["instance"]): e for e in entries.values()}.values():
@@ -347,11 +351,13 @@ def check_import(step: Step, reports: list[dict[str, Any]], contract: Mapping[st
                       f"slot {slot['name']} holds {slot['material']}, not {name}")
         _ = step.need(str(slot["overlay"]).endswith(f".{name}_Outline"),
                       f"slot {slot['name']}'s overlay is {slot['overlay']}, not {name}_Outline")
-    channel = int(contract["scalars"]["FaceMaskUV"])
-    if manifest.get("kind") == "static" and channel >= 0:
+    if manifest.get("kind") == "static":
         uv = mesh["uv"]
-        _ = step.need(uv["channels"] > channel and uv["lightmap"] != channel,
-                      f"the face mask's UV channel {channel} did not survive: {uv}")
+        for entry in {str(e["instance"]): e for e in (primary, *entries.values())}.values():
+            for key in _UV_SCALARS:
+                channel = int(entry["scalars"].get(key, -1))
+                _ = step.need(channel < 0 or (uv["channels"] > channel and uv["lightmap"] != channel),
+                              f"{entry['instance']}'s {key} {channel} is not on the mesh or is the lightmap's: {uv}")
 
 
 #: Blender side of reading screenshots: each PNG's luminance (Rec. 709 weights of its stored

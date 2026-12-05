@@ -15,7 +15,8 @@ import tempfile
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, cast, override
+from types import SimpleNamespace
+from typing import Any, cast, final, override
 
 import bmesh
 import bpy
@@ -572,6 +573,94 @@ class ExportEnginesTest(unittest.TestCase):
                        "TC_NORMALMAP", "set_material_instance_texture_parameter_value"):
             self.assertIn(needed, text)
         self.assertEqual([lod["screen_size"] for lod in manifest["lods"]], [1.0, 0.5 ** 0.5, 0.5])
+
+    def test_ue_script_sets_lightmap_channel(self) -> None:
+        """Unreal picks the lightmap channel on a first import only; a re-export that replaces the
+        mesh with more UV channels kept the old one and its lightmap UVs overwrote the toon face
+        mask (gap list 5's Phase B validation). The script puts it on the first free channel."""
+        obj = crate()
+        out = self.folder / "lightmap"
+        _ = export.export_asset([obj], target="UE5", out_dir=str(out), textures=self._textures())
+        text = (out / "import_Crate.py").read_text()
+        tree = ast.parse(text)
+        wanted = {"set_lightmap_channel", "MOST_UV_CHANNELS"}
+        kept: list[ast.stmt] = [node for node in tree.body
+                if (isinstance(node, ast.FunctionDef) and node.name in wanted)
+                or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in wanted
+                                                         for t in node.targets))]
+        self.assertEqual(len(kept), 2, "the script has no set_lightmap_channel")
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        self.assertIn("set_lightmap_channel(mesh)", ast.unparse(main))
+
+        class Settings:
+            values: dict[str, Any]
+
+            def __init__(self) -> None:
+                self.values = {"generate_lightmap_u_vs": True, "dst_lightmap_index": 2}
+
+            def set_editor_property(self, name: str, value: Any) -> None:
+                self.values[name] = value
+
+        @final
+        class Mesh(Settings):
+            def __init__(self) -> None:
+                super().__init__()
+                self.values = {"light_map_coordinate_index": 2}
+
+            def get_name(self) -> str:
+                return "SM_Crate"
+
+        @final
+        class Subsystem:
+            """Unreal's StaticMeshEditorSubsystem, for a mesh whose levels have ``channels`` UV channels."""
+
+            def __init__(self, channels: Sequence[int]) -> None:
+                self.channels = list(channels)
+                self.settings = [Settings() for _ in channels]
+
+            def get_lod_count(self, _mesh: Mesh) -> int:
+                return len(self.channels)
+
+            def get_num_uv_channels(self, _mesh: Mesh, level: int) -> int:
+                return self.channels[level]
+
+            def get_lod_build_settings(self, _mesh: Mesh, level: int) -> Settings:
+                return self.settings[level]
+
+            def set_lod_build_settings(self, _mesh: Mesh, level: int, made: Settings) -> None:
+                self.settings[level] = made
+
+        def run(channels: Sequence[int]) -> tuple[Mesh, list[Settings], list[str]]:
+            mesh, warnings, subsystem = Mesh(), list[str](), Subsystem(channels)
+            settings = subsystem.settings
+
+            def editor_subsystem(_kind: object) -> Subsystem:
+                return subsystem
+
+            unreal = SimpleNamespace(StaticMeshEditorSubsystem=object, get_editor_subsystem=editor_subsystem,
+                                     log_warning=warnings.append)
+            scope: dict[str, Any] = {"unreal": unreal}
+            # The generated script's own code, run against a stand-in for Unreal's API.
+            exec(compile(ast.Module(body=kept, type_ignores=[]), "import_Crate.py", "exec"), scope)  # noqa: S102
+            scope["set_lightmap_channel"](mesh)
+            return mesh, settings, warnings
+
+        # The face mask on channel 2 of 4; Phase A's import left the lightmap on 2.
+        mesh, settings, warnings = run([4, 4])
+        self.assertEqual(mesh.values["light_map_coordinate_index"], 4)
+        self.assertEqual([s.values["dst_lightmap_index"] for s in settings], [4, 4])
+        self.assertTrue(all(s.values["generate_lightmap_u_vs"] for s in settings))
+        self.assertEqual(warnings, [])
+        # A level with fewer channels still gets the channel the mesh's lightmap index names.
+        mesh, settings, _ = run([3, 2])
+        self.assertEqual((mesh.values["light_map_coordinate_index"], [s.values["dst_lightmap_index"] for s in settings]),
+                         (3, [3, 3]))
+        # Every channel used: no lightmap UVs rather than overwriting one.
+        mesh, settings, warnings = run([8])
+        self.assertFalse(settings[0].values["generate_lightmap_u_vs"])
+        self.assertEqual(mesh.values["light_map_coordinate_index"], 2)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("SM_Crate", warnings[0])
 
     def test_materialx_validates(self) -> None:
         maps = self.folder / "textures"

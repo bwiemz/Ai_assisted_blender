@@ -28,8 +28,13 @@ the order they were made, labelled by task or by a gap's review (G25–G46). The
   (y negated), so the character's left is `cross(forward, up)` there.
 - **Overlay materials:** a static mesh has one per material slot (`static_materials[i].overlay_material_interface`), a
   skeletal mesh one for the mesh (`set_overlay_material`).
-- **UV channels and lightmaps:** the FBX import keeps the exported UV maps in order (UVMap 0, FaceMask 1) and puts the
-  generated lightmap UV in a new channel after them (2), so `FaceMaskUV` survives. Half-float textures
+- **UV channels and lightmaps:** the FBX import keeps the exported UV maps in order (UVMap 0, FaceMask 1) and, on a
+  first import, puts the generated lightmap UV in a new channel after them (2), so `FaceMaskUV` survives. A re-import
+  over an existing mesh keeps that mesh's lightmap channel (`InterchangeStaticMeshFactory.cpp` sets
+  `DstLightmapIndex` and `LightMapCoordinateIndex` only when `!bIsAReimport`): a re-export with more UV channels had
+  its face mask overwritten by lightmap UVs (Phase B's validation). The generated import script therefore sets both,
+  on every LOD, to `get_num_uv_channels` (the source mesh description's count, which never holds the generated
+  channel), and turns lightmap generation off when all 8 channels are used. Half-float textures
   (`TC_HALF_FLOAT`) always build as R16F, one channel (`Texture.cpp`), so a shader reads their red channel: read as
   `.rgb` they give (v, 0, 0).
 - **Screenshots:** `unreal.AutomationLibrary.take_high_res_screenshot(w, h, file, camera)` works in an offscreen editor
