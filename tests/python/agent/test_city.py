@@ -7,13 +7,16 @@
 """Cities: ``agent.city``'s road networks, the blocks between their roads and the lots in a block."""
 
 import json
+import math
 import time
 import unittest
-from typing import Any
+from typing import Any, override
 
+import bpy
 import numpy as np
 import numpy.typing as npt
-from agent import city
+from agent import building, city, terrain
+from mathutils import Vector
 
 Floats = npt.NDArray[np.float64]
 
@@ -160,6 +163,250 @@ class LotTest(unittest.TestCase):
         self.assertGreater(len(found), 500)
         self.assertGreater(count, 5 * len(found))
         self.assertLess(elapsed, 10.0, f"{len(found)} blocks, {count} lots in {elapsed:.1f} s")
+
+
+def co_of(obj: bpy.types.Object) -> Floats:
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    co = np.zeros(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", co)
+    return co.reshape(-1, 3)
+
+
+def per_face(obj: bpy.types.Object, key: str, width: int = 1) -> Floats:
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    values = np.zeros(len(mesh.polygons) * width)
+    mesh.polygons.foreach_get(key, values)
+    return values.reshape(-1, width) if width > 1 else values
+
+
+def slot_points(obj: bpy.types.Object, slot: int) -> Floats:
+    """The vertices of the faces in material slot ``slot``."""
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    slots = np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("material_index", slots)
+    starts, totals = np.zeros(len(mesh.polygons), dtype=np.int32), np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_start", starts)
+    mesh.polygons.foreach_get("loop_total", totals)
+    corners = np.zeros(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corners)
+    loops = [k for start, total, mine in zip(starts, totals, slots == slot, strict=True) if mine
+             for k in range(start, start + total)]
+    return co_of(obj)[np.unique(corners[loops])]
+
+
+def hit(obj: bpy.types.Object, xy: Floats) -> float | None:
+    """The height of ``obj``'s surface straight under a point (its transform is the identity)."""
+    found, where, _normal, _index = obj.ray_cast(Vector((float(xy[0]), float(xy[1]), 1e4)), Vector((0.0, 0.0, -1.0)))
+    return float(where.z) if found else None
+
+
+def sample(hf: terrain.Heightfield, xy: Floats) -> Floats:
+    """Bilinear heights of a heightfield centred on the origin."""
+    east, north = hf.extent
+    column, row = (xy[:, 0] + east / 2.0) / hf.cell_size, (xy[:, 1] + north / 2.0) / hf.cell_size
+    c0, r0 = np.floor(column).astype(int), np.floor(row).astype(int)
+    fc, fr = column - c0, row - r0
+    data = hf.data.astype(np.float64)
+    low = data[r0, c0] * (1 - fc) + data[r0, c0 + 1] * fc
+    high = data[r0 + 1, c0] * (1 - fc) + data[r0 + 1, c0 + 1] * fc
+    return low * (1 - fr) + high * fr
+
+
+def to_roads(point: Floats, a: Floats, b: Floats) -> float:
+    return float(to_segments(point[None], a, b).min())
+
+
+def along_path(points: Floats, path: Floats) -> Floats:
+    """Each point's distance along a polyline (to its nearest point on it)."""
+    a, b = path[:-1], path[1:]
+    ab = b - a
+    t = np.clip(np.einsum("pmk,mk->pm", points[:, None, :] - a[None], ab) / np.sum(ab * ab, axis=1), 0.0, 1.0)
+    gap = np.linalg.norm(points[:, None, :] - (a[None] + t[..., None] * ab[None]), axis=2)
+    nearest = gap.argmin(axis=1)
+    start = np.concatenate([[0.0], np.cumsum(np.linalg.norm(ab, axis=1))])
+    return start[nearest] + t[np.arange(len(points)), nearest] * np.linalg.norm(ab, axis=1)[nearest]
+
+
+class MeshTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_roads_flat(self) -> None:
+        graph = city.road_network((0.0, 0.0, 240.0, 180.0))
+        made = city.road_mesh(graph, curb=0.15)
+        self.assertEqual([obj.name for obj in made], ["Roads", "Roads_sidewalks", "Roads_markings"])
+        roads, walks, marks = made
+        np.testing.assert_allclose(co_of(roads)[:, 2], 0.0, atol=1e-6)
+        normals = per_face(walks, "normal", 3)
+        tops = normals[:, 2] > 0.99
+        np.testing.assert_allclose(per_face(walks, "center", 3)[tops, 2], 0.15, atol=1e-6)
+        self.assertTrue((np.abs(normals[:, 2]) < 1e-6).any())  # the curb's faces
+        self.assertTrue(((co_of(marks)[:, 2] > 0.0) & (co_of(marks)[:, 2] < 0.05)).all())
+        for road in graph.edges:  # every road's middle is paved
+            middle = (graph.nodes[road.a] + graph.nodes[road.b]) / 2.0
+            self.assertIsNotNone(hit(roads, middle), middle)
+        for node in graph.nodes:  # and every crossing
+            self.assertIsNotNone(hit(roads, node), node)
+        self.assertIsNone(hit(roads, np.array([40.0, 30.0])))  # not a block
+        # UVs along the first road: u across from its right kerb, v along it in widths.
+        road = graph.edges[0]
+        a, b = graph.nodes[road.a], graph.nodes[road.b]
+        length = float(np.linalg.norm(b - a))
+        unit = (b - a) / length
+        left = np.array([-unit[1], unit[0]])
+        mesh = roads.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        layer = mesh.uv_layers["UVMap"].data
+        checked = 0
+        for face in mesh.polygons:
+            centre = np.array(face.center[:2])
+            s = float((centre - a) @ unit)
+            if abs(float((centre - a) @ left)) < road.width / 2.0 - 1e-3 and road.width < s < length - road.width:
+                for loop in range(face.loop_start, face.loop_start + face.loop_total):
+                    point = np.array(mesh.vertices[mesh.loops[loop].vertex_index].co[:2])
+                    expected = (float((point - a) @ left) / road.width + 0.5, float((point - a) @ unit) / road.width)
+                    np.testing.assert_allclose(layer[loop].uv[:], expected, atol=1e-5)
+                    checked += 1
+        self.assertGreater(checked, 0)
+        again = city.road_mesh(graph)
+        self.assertEqual(again[0].name, "Roads.001")
+
+    def test_roads_on_slope(self) -> None:
+        side = 201
+        xs = (np.arange(side) - side // 2) * 2.0
+        data = np.tile(0.2 * xs, (side, 1)) + 3.0 * np.sin(xs[:, None] / 15.0)  # 20 % up to the east, waves north
+        hf = terrain.Heightfield(data.astype(np.float32), cell_size=2.0)
+        graph = city.road_network((-160.0, -120.0, 160.0, 120.0))
+        flat = city.conform_terrain(hf, graph, max_grade=0.08)
+        self.assertEqual(flat.data.shape, hf.data.shape)
+        middle = np.array([[-120.0, -90.0]])  # a block's middle, out of every road's reach
+        np.testing.assert_allclose(sample(flat, middle), sample(hf, middle), atol=1e-4)
+        roads = city.road_mesh(graph, heightfield=flat)[0]
+        for road in graph.edges:
+            a, b = graph.nodes[road.a], graph.nodes[road.b]
+            length = float(np.linalg.norm(b - a))
+            s = np.linspace(road.width, length - road.width, 25)  # clear of the crossings
+            points = a + (s[:, None] / length) * (b - a)
+            z = np.array([hit(roads, p) for p in points], dtype=np.float64)
+            np.testing.assert_allclose(z, sample(flat, points), atol=0.01)
+            self.assertLessEqual(float(np.abs(np.diff(z) / np.diff(s)).max()), 0.08 + 1e-3)
+
+    def test_lamp_spacing(self) -> None:
+        lamp = bpy.data.objects.new("Lamp", bpy.data.meshes.new("Lamp"))
+        graph = city.road_network((0.0, 0.0, 400.0, 300.0))
+        made = city.furniture(graph, {"lamp": lamp})
+        placed = [obj for obj in made.objects if obj.data == lamp.data]
+        self.assertGreater(len(placed), 50)
+        where = np.array([obj.location[:2] for obj in placed])
+        self.assertTrue(((where > 0.0) & (where < (400.0, 300.0))).all())  # only where a block lines the road
+        clear = max(road.width for road in graph.edges)
+        nearest = np.linalg.norm(where[:, None] - graph.nodes[None], axis=2).min(axis=1)
+        self.assertTrue((nearest >= clear - 1e-4).all())  # locations are float32
+        a = graph.nodes[[road.a for road in graph.edges]]
+        b = graph.nodes[[road.b for road in graph.edges]]
+        rows = 0
+        for k, road in enumerate(graph.edges):  # lamps along one side of a road are 25 m apart
+            length = float(np.linalg.norm(b[k] - a[k]))
+            unit = (b[k] - a[k]) / length
+            lateral = (where - a[k]) @ np.array([-unit[1], unit[0]])
+            s = (where - a[k]) @ unit
+            for sign in (-1.0, 1.0):
+                mine = (np.abs(lateral - sign * (road.width / 2.0 + 0.6)) < 1e-4) & (s > 0.0) & (s < length)
+                if mine.sum() > 1:
+                    np.testing.assert_allclose(np.diff(np.sort(s[mine])), 25.0, atol=0.5)
+                    rows += 1
+        self.assertGreater(rows, 10)
+        bpy.context.view_layer.update()  # matrix_world
+        for obj in placed:  # facing the road: local -Y toward the nearest centreline
+            forward = obj.matrix_world.to_3x3() @ Vector((0.0, -1.0, 0.0))
+            here = np.array(obj.location[:2])
+            self.assertLess(to_roads(here + 0.5 * np.array(forward[:2]), a, b), to_roads(here, a, b))
+            self.assertAlmostEqual(obj.location.z, 0.15)
+
+    def test_rail_gauge(self) -> None:
+        bend = [(40.0 + 100.0 * math.sin(t), 100.0 - 100.0 * math.cos(t), 1.0) for t in np.radians(np.arange(2, 61, 2))]
+        path = np.array([(0.0, 0.0, 0.0), (20.0, 0.0, 0.5), (40.0, 0.0, 1.0), *bend])
+        obj = city.rail(path.tolist(), gauge=1.435, sleeper_spacing=0.6)
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertEqual([m.name for m in mesh.materials if m], [f"AgentRail_{s}" for s in city.RAIL_SLOTS])
+        rails = slot_points(obj, city.RAIL_SLOTS.index("rail"))
+        station = np.linalg.norm(rails[:, None, :2] - path[None, :, :2], axis=2).argmin(axis=1)
+        heads = rails[:, 2] - path[station, 2] > 0.16  # the heads' top corners
+        for k in range(len(path)):  # at every station, the two heads' inner top corners are the gauge apart
+            here = rails[heads & (station == k)]
+            tangent = path[min(k + 1, len(path) - 1)] - path[max(k - 1, 0)]
+            lateral = (here[:, 0] - path[k, 0]) * -tangent[1] + (here[:, 1] - path[k, 1]) * tangent[0]
+            gap = np.linalg.norm(here[:, :2] - path[k, :2], axis=1)
+            left = here[lateral > 0][gap[lateral > 0].argmin()]
+            right = here[lateral < 0][gap[lateral < 0].argmin()]
+            np.testing.assert_allclose(np.linalg.norm(left[:2] - right[:2]), 1.435, atol=1e-3)
+        sleeper = city.RAIL_SLOTS.index("sleeper")
+        slots = np.zeros(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("material_index", slots)
+        tops = (slots == sleeper) & (per_face(obj, "normal", 3)[:, 2] > 0.9)
+        places = np.sort(along_path(per_face(obj, "center", 3)[tops, :2], path[:, :2]))
+        np.testing.assert_allclose(np.diff(places), 0.6, atol=0.01)
+        self.assertGreater(len(places), 150)
+
+    def test_ballast_meets_ground(self) -> None:
+        side = 61
+        ys = (np.arange(side) - side // 2) * 1.0
+        hf = terrain.Heightfield(np.tile((0.4 * ys)[:, None], (1, side)).astype(np.float32), cell_size=1.0)  # z = 0.4 y
+        obj = city.rail([(-20.0, 0.0, 1.0), (0.0, 0.0, 1.0), (20.0, 0.0, 1.0)], ground=hf)
+        bed = slot_points(obj, city.RAIL_SLOTS.index("ballast"))
+        feet = bed[np.abs(bed[:, 1]) > 1.6 + 1e-3]  # the side slopes' feet, outside the bed's top
+        self.assertGreater(float(feet[:, 1].max()), 1.7)  # the high side's foot
+        self.assertLess(float(feet[:, 1].min()), -7.0)  # the low side's, far out down the slope
+        np.testing.assert_allclose(feet[:, 2], sample(hf, feet[:, :2]), atol=0.02)  # both stand on the ground
+
+    def test_bridge_piers(self) -> None:
+        side = 101
+        xs = (np.arange(side) - side // 2) * 2.0
+        hf = terrain.Heightfield(np.tile(0.002 * xs * xs, (side, 1)).astype(np.float32), cell_size=2.0)  # a valley
+        obj = city.bridge([(-60.0, 0.0, 20.0), (0.0, 0.0, 20.0), (60.0, 0.0, 20.0)], ground=hf, supports_every=20.0)
+        concrete = slot_points(obj, 0)
+        low = concrete[concrete[:, 2] < 20.0 - 0.6 - 0.01]  # the piers' feet
+        feet = np.unique(np.round(low[:, 0] / 20.0)) * 20.0
+        np.testing.assert_allclose(feet, (-40.0, -20.0, 0.0, 20.0, 40.0))
+        for x in feet:  # each pier reaches the lowest ground under its corners
+            mine = low[np.abs(low[:, 0] - x) < 1.0]
+            np.testing.assert_allclose(mine[:, 2], sample(hf, mine[:, :2]).min(), atol=0.01)
+        self.assertGreater(len(slot_points(obj, 1)), 0)  # railings
+        self.assertEqual(len(bpy.data.objects), 1)  # the railings' own objects are gone
+
+    def test_populate_one_per_lot(self) -> None:
+        block = city.blocks(city.road_network((0.0, 0.0, 160.0, 120.0)))[0]
+        found = city.lots(block, seed=1)
+        made = city.populate(found, floors=(2, 4), seed=3)
+        record = json.loads(made[city.CITY_RECORD])
+        self.assertEqual((record["built"], record["skipped"]), (list(range(len(found))), []))
+        self.assertEqual(len(made.children), len(found))
+        for child, lot in zip(made.children, found, strict=True):
+            built = json.loads(child[building.BUILDING_RECORD])
+            self.assertTrue(2 <= built["floors"] <= 4)
+            corners = np.array(built["footprint"])[:, :2]
+            self.assertTrue(all(float(np.linalg.norm(lot - c, axis=1).min()) < 1e-6 for c in corners))
+
+    def test_failed_roads_leave_nothing(self) -> None:
+        graph = city.road_network((0.0, 0.0, 240.0, 180.0))
+        counts = (len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials), len(bpy.data.collections))
+        with self.assertRaisesRegex(ValueError, "sidewalk"):
+            city.road_mesh(graph, sidewalk=-1.0)
+        with self.assertRaisesRegex(TypeError, "sidewalk"):
+            city.road_mesh(graph, sidewalk="wide")  # pyright: ignore[reportArgumentType] (MCP callers send any JSON type)
+        with self.assertRaisesRegex(ValueError, "gauge"):
+            city.rail([(0, 0, 0), (10, 0, 0)], gauge=0.0)
+        with self.assertRaisesRegex(ValueError, "floors"):
+            city.populate([[(0, 0), (10, 0), (10, 10), (0, 10)]], floors=(4, 2))
+        with self.assertRaisesRegex(ValueError, "rules"):
+            city.furniture(graph, {}, rules={"bench": {"spacing": 10.0}})
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials),
+                          len(bpy.data.collections)), counts)
 
 
 if __name__ == "__main__":

@@ -136,13 +136,23 @@ def blocks(graph: RoadGraph) -> list[Floats]:
         a crossing, unconnected roads, ...), naming ``graph.nodes`` or ``graph.edges``.
     """
     nodes, roads = checked(graph)
+    return [block for _corners, _sides, block in faced_blocks(nodes, roads)]
+
+
+def faced_blocks(nodes: Floats, roads: Sequence[Road]) -> list[tuple[list[int], list[int], Floats]]:
+    """Each block (``blocks``) with the face it is cut from: the face's crossings and the road along each side."""
     half = np.array([road.width for road in roads]) / 2.0
-    found: list[Floats] = []
+    found: list[tuple[list[int], list[int], Floats]] = []
     for corners, sides in _faces(nodes, roads):
         block = _inset(nodes[corners], half[sides])
         if block is not None:
-            found.append(block)
+            found.append((corners, sides, block))
     return found
+
+
+def inset(poly: Floats, distance: float) -> Floats | None:
+    """A counter-clockwise outline moved in by ``distance`` on every side, corner for corner; None when no room is left."""
+    return _inset(poly, np.full(len(poly), distance))
 
 
 def _hull(poly: Floats) -> Floats:
