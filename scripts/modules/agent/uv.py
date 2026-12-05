@@ -6,8 +6,9 @@
 
 """
 UV tools: islands, texel density (measure and set), straightening quad-grid islands, laying
-strips onto trim-sheet rows, packing islands of several objects into one atlas, distortion and
-overlap checks, and cutting seams to a distortion target (``auto_seams``, ``unwrap``).
+strips onto trim-sheet rows, packing islands of several objects into one atlas, lightmap UVs,
+distortion and overlap checks, and cutting seams to a distortion target (``auto_seams``,
+``unwrap``).
 
 Islands are faces joined across edges whose UVs coincide (as in ``agent.health``), numbered in
 order of each island's first face. Areas and lengths are in world space (the object's matrix
@@ -57,6 +58,7 @@ __all__ = (
     "auto_seams",
     "distortion",
     "islands",
+    "lightmap",
     "overlaps",
     "pack",
     "set_texel_density",
@@ -833,6 +835,210 @@ def pack(objects: Sequence[bpy.types.Object], uv_map: str | None = None, *, text
     covered = sum(float(np.abs(d.uv_area).sum()) for d in (_load(d.obj, d.uv_map) for d in datas))
     density = math.sqrt(covered / total_3d) * size if total_3d > 0.0 else 0.0
     return {"utilization": covered, "scale": scale, "islands": len(entries), "texel_density": density}
+
+
+# ---------------------------------------------------------------------------------------------
+# Lightmaps
+
+#: The mesh record ``lightmap`` leaves for ``export.export_asset``: {"uv_map", "resolution"}.
+LIGHTMAP_RECORD = "agent_lightmap"
+_MOST_LIGHTMAP = 4096  # the finest lightmap resolution taken, in texels
+_MOST_PAIRS = 1 << 20  # point-to-edge distances measured at once
+
+
+def _uv_maps(mesh: bpy.types.Mesh) -> list[tuple[str, npt.NDArray[np.float32]]]:
+    """Every UV map of ``mesh`` in order: (name, corner UVs)."""
+    maps: list[tuple[str, npt.NDArray[np.float32]]] = []
+    for layer in mesh.uv_layers:
+        values = np.zeros(len(mesh.loops) * 2, dtype=np.float32)
+        layer.uv.foreach_get("vector", values)
+        maps.append((layer.name, values))
+    return maps
+
+
+def _set_uv_maps(obj: bpy.types.Object, mesh: bpy.types.Mesh, maps: Sequence[tuple[str, npt.NDArray[np.float32]]],
+                 active: str | None, render: str | None) -> None:
+    """Make ``mesh``'s UV maps ``maps`` (name, corner UVs), in that order, ``active`` the active one
+    and ``render`` the one that renders. A map already first stays (others are made again)."""
+    now = [layer.name for layer in mesh.uv_layers]
+    kept = maps[0][0] if maps and now and now[0] == maps[0][0] else None
+    for name in reversed(now):
+        if name != kept:
+            mesh.uv_layers.remove(mesh.uv_layers[name])
+    for name, values in maps:
+        layer = mesh.uv_layers.get(name) if name == kept else mesh.uv_layers.new(name=name, do_init=False)
+        if layer is None:
+            raise ValueError(f"{obj.name!r} cannot hold another UV map ({len(mesh.uv_layers)} is the most)")
+        if layer.name != name:  # another attribute holds the name
+            mesh.uv_layers.remove(layer)
+            raise ValueError(f"{obj.name!r} has an attribute named {name!r}: give the UV map another name")
+        layer.uv.foreach_set("vector", values)
+    for layer in mesh.uv_layers:
+        if layer.name == render:
+            layer.active_render = True
+    if active is not None and mesh.uv_layers.get(active) is not None:
+        mesh.uv_layers.active_index = mesh.uv_layers.find(active)
+
+
+def _distance(points: Floats, starts: Floats, ends: Floats) -> float:
+    """The least distance from any of ``points`` to any segment ``starts``..``ends``."""
+    if not len(points) or not len(starts):
+        return math.inf
+    along = ends - starts
+    length = np.maximum(np.einsum("ij,ij->i", along, along), 1e-30)
+    best = math.inf
+    rows = max(1, _MOST_PAIRS // len(starts))
+    for first in range(0, len(points), rows):
+        chunk = points[first:first + rows]
+        offset = chunk[:, None, :] - starts[None, :, :]
+        t = np.clip(np.einsum("ijk,jk->ij", offset, along) / length[None, :], 0.0, 1.0)
+        nearest = offset - t[..., None] * along[None, :, :]
+        best = min(best, float(np.sqrt(np.einsum("ijk,ijk->ij", nearest, nearest).min())))
+    return best
+
+
+def _boundary(data: _Data) -> npt.NDArray[np.bool_]:
+    """Per corner, whether its edge (to the next corner) borders its island: no other corner of
+    the island crosses the same mesh edge with the same UVs."""
+    corner_island = data.island[data.face_of]
+    edges = int(data.corner_edges.max()) + 1 if len(data.corner_edges) else 0
+    key = corner_island * max(edges, 1) + data.corner_edges
+    order = np.argsort(key, kind="stable")
+    first = np.flatnonzero(np.diff(key[order], prepend=-1))  # each group's first position
+    sizes = np.diff(np.append(first, len(order)))
+    border = np.ones(len(key), dtype=np.bool_)
+    pairs = first[sizes == 2]
+    a, b = order[pairs], order[pairs + 1]
+    shared = (np.abs(data.uvs[a] - data.uvs[data.nxt[b]]).max(axis=1) <= _UV_EPS) & (
+        np.abs(data.uvs[data.nxt[a]] - data.uvs[b]).max(axis=1) <= _UV_EPS)
+    border[a[shared]] = False
+    border[b[shared]] = False
+    return border
+
+
+def _smallest_gap(data: _Data) -> float | None:
+    """The least UV distance between two islands (between their border edges), or None with fewer
+    than two. Islands are taken not to cross one another (as ``pack`` lays them out)."""
+    count = int(data.island.max()) + 1 if len(data.island) else 0
+    if count < 2:
+        return None
+    border = np.flatnonzero(_boundary(data))
+    island_of = data.island[data.face_of[border]]
+    starts, ends = data.uvs[border], data.uvs[data.nxt[border]]
+    group = np.argsort(island_of, kind="stable")
+    split = np.cumsum(np.bincount(island_of, minlength=count))[:-1]
+    members = np.split(group, split)
+    low = np.full((count, 2), np.inf)
+    high = np.full((count, 2), -np.inf)
+    for index, chosen in enumerate(members):
+        if len(chosen):
+            low[index] = np.minimum(starts[chosen], ends[chosen]).min(axis=0)
+            high[index] = np.maximum(starts[chosen], ends[chosen]).max(axis=0)
+
+    def box_gap(a: int, others: Ints) -> Floats:
+        apart = np.maximum(np.maximum(low[others] - high[a], low[a] - high[others]), 0.0)
+        return np.sqrt((apart * apart).sum(axis=1))
+
+    def near(chosen: Ints, lo: Floats, hi: Floats, reach: float) -> Ints:
+        """Those of ``chosen``'s edges within ``reach`` of the box ``lo``..``hi``."""
+        edge_lo = np.minimum(starts[chosen], ends[chosen])
+        edge_hi = np.maximum(starts[chosen], ends[chosen])
+        apart = np.maximum(np.maximum(edge_lo - hi, lo - edge_hi), 0.0)
+        return chosen[np.sqrt((apart * apart).sum(axis=1)) < reach]
+
+    best = math.inf
+    order = np.argsort(low[:, 0], kind="stable")  # a sweep along u
+    sorted_low = low[order, 0]
+    for position, a in enumerate(order.tolist()):
+        if not len(members[a]):
+            continue
+        end = len(order) if not finite(best) else int(np.searchsorted(sorted_low, high[a, 0] + best, side="left"))
+        others = order[position + 1:end]
+        if not len(others):
+            continue
+        gaps = box_gap(a, others)
+        for k in np.argsort(gaps, kind="stable").tolist():
+            if gaps[k] >= best:
+                break
+            b = int(others[k])
+            edges_a = near(members[a], low[b], high[b], best)
+            edges_b = near(members[b], low[a], high[a], best)
+            points_a = np.concatenate((starts[edges_a], ends[edges_a]))
+            points_b = np.concatenate((starts[edges_b], ends[edges_b]))
+            best = min(best, _distance(points_a, starts[edges_b], ends[edges_b]),
+                       _distance(points_b, starts[edges_a], ends[edges_a]))
+    return best if finite(best) else None
+
+
+@returns("uv_map", "islands", "min_gap_texels", "utilization", optional=("warning",))
+def lightmap(obj: bpy.types.Object, *, uv_map: str = "Lightmap", resolution: int = 64, padding: int = 2,
+             source: str | None = None) -> dict[str, Any]:
+    """
+    Give ``obj`` lightmap UVs: the islands of its UV map ``source`` copied into the UV map
+    ``uv_map``, each scaled to its world area, and packed (``pack``) with at least ``padding``
+    texels between islands at ``resolution`` (half that to the square's edges): no island lies on
+    another, mirrored and stacked ones included. The map goes second among the mesh's UV maps
+    (UV channel 1, where engines read lightmap UVs); the others keep their order, UVs, and active
+    and render flags (pins and UV selection of the maps after the first are not kept). The mesh
+    records ``agent_lightmap`` ({"uv_map", "resolution"}), which ``export.export_asset`` hands to
+    the engine. Run again, it replaces the map it made.
+
+    :param uv_map: The lightmap's name. A UV map of that name must be one this made.
+    :param resolution: The lightmap's width in texels, 4 to 4096.
+    :param padding: Texels between islands at ``resolution``.
+    :param source: The UV map whose islands it lays out (default the active one).
+    :return: {"uv_map", "islands", "min_gap_texels": the least distance between two islands in
+        texels at ``resolution`` (None with one island), "utilization": UV area covered (0..1)},
+        and "warning" when faces still overlap (an island of ``source`` folded over itself).
+    A call that raises leaves the UV maps as they were.
+
+    :raises TypeError: For a non-mesh object.
+    :raises ValueError: For bad options, a missing ``source`` (or no UV map), ``source`` the same
+        as ``uv_map``, a UV map ``uv_map`` this did not make, a mesh without faces or in Edit
+        Mode, or islands that do not fit.
+    """
+    obj, mesh = _mesh_object(obj)
+    _with_faces(obj, mesh)
+    if not isinstance(cast(object, uv_map), str) or not uv_map:
+        raise ValueError(f"uv_map must be a name, not {shown(uv_map)}")
+    size = _whole("resolution", resolution, 4, _MOST_LIGHTMAP)
+    margin = _whole("padding", padding, 0, size)
+    if source is None:
+        if mesh.uv_layers.active is None:
+            raise ValueError(f"{obj.name!r} has no UV map to lay the lightmap out from: unwrap it first (uv.unwrap)")
+        source = mesh.uv_layers.active.name
+    elif not isinstance(cast(object, source), str) or mesh.uv_layers.get(source) is None:
+        names = ", ".join(layer.name for layer in mesh.uv_layers) or "none"
+        raise ValueError(f"{obj.name!r} has no UV map {shown(source)} for source (UV maps: {names})")
+    if source == uv_map:
+        raise ValueError(f"source and uv_map are both {uv_map!r}: lay the lightmap out from another UV map")
+    record = mesh.get(LIGHTMAP_RECORD)
+    ours = record is not None and hasattr(record, "get") and record.get("uv_map") == uv_map
+    if mesh.uv_layers.get(uv_map) is not None and not ours:
+        raise ValueError(f"{obj.name!r} already has a UV map {uv_map!r} that uv.lightmap did not make: "
+                         f"give the lightmap another name")
+
+    before = _uv_maps(mesh)
+    active = mesh.uv_layers.active.name if mesh.uv_layers.active is not None else None
+    render = next((layer.name for layer in mesh.uv_layers if layer.active_render), None)
+    others = [entry for entry in before if entry[0] != uv_map]
+    copied = next(values for name, values in before if name == source).copy()
+    try:
+        _set_uv_maps(obj, mesh, [others[0], (uv_map, copied), *others[1:]], active, render)
+        packed = pack([obj], uv_map, texture_size=size, margin_px=margin, keep_density=False)
+    except BaseException:
+        _set_uv_maps(obj, mesh, before, active, render)
+        raise
+    gap = _smallest_gap(_load(obj, uv_map))
+    result: dict[str, Any] = {"uv_map": uv_map, "islands": packed["islands"],
+                              "min_gap_texels": None if gap is None else gap * size,
+                              "utilization": float(packed["utilization"])}
+    overlapping = int(overlaps(obj, uv_map)["overlapping_faces"])
+    if overlapping:
+        result["warning"] = (f"{overlapping} faces of {uv_map!r} overlap: an island of {source!r} folds over "
+                             f"itself; cut it (uv.unwrap) and run again")
+    mesh[LIGHTMAP_RECORD] = {"uv_map": uv_map, "resolution": size}
+    return result
 
 
 # ---------------------------------------------------------------------------------------------

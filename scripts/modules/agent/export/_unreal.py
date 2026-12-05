@@ -4,8 +4,9 @@
 
 """
 The Unreal Editor Python script ``export_asset`` writes beside a UE5 export: it imports the files
-the manifest lists with the options they need, sets the LOD screen sizes and the lightmap's UV
-channel (none past Lightmass's 4), adds bone sockets and makes a material instance from the texture set, or for a toon export instances of the toon and
+the manifest lists with the options they need, sets the LOD screen sizes and the lightmap (the
+file's own lightmap UVs when the manifest has them, else generated ones on a free UV channel,
+none past Lightmass's 4), adds bone sockets and makes a material instance from the texture set, or for a toon export instances of the toon and
 outline master materials with every contract parameter. With a ragdoll it logs that the physics JSON
 was not applied: the physics asset is the one Unreal makes on import. With springs it imports
 ``<name>.springs.json`` as ``DA_<name>_Springs`` through the BlenderAgentRuntime plugin's factory
@@ -201,7 +202,10 @@ LIGHTMASS_UV_CHANNELS = 4
 
 
 def set_lightmap_channel(mesh):
-    """Generated lightmap UVs go on the first UV channel the file left free, on every LOD.
+    """With the manifest's ``lightmap`` (Blender's agent.uv.lightmap made them), the file's own
+    lightmap UVs are used: none generated on any LOD, the mesh's lightmap channel and resolution
+    set from it. Without, generated lightmap UVs go on the first UV channel the file left free,
+    on every LOD.
     Unreal picks that channel on a first import only: a re-export that replaces the mesh keeps
     the old one, and the lightmap UVs it generates there would overwrite a channel the material
     reads (a toon face mask, a hair highlight, an alpha). With none of Lightmass's 4 channels
@@ -209,6 +213,15 @@ def set_lightmap_channel(mesh):
     whatever this set, a channel the file uses."""
     subsystem = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
     levels = range(subsystem.get_lod_count(mesh))
+    authored = MANIFEST.get("lightmap")
+    if authored:
+        for level in levels:
+            settings = subsystem.get_lod_build_settings(mesh, level)
+            settings.set_editor_property("generate_lightmap_u_vs", False)
+            subsystem.set_lod_build_settings(mesh, level, settings)
+        mesh.set_editor_property("light_map_coordinate_index", authored["uv_index"])
+        mesh.set_editor_property("light_map_resolution", authored["resolution"])
+        return
     free = max([subsystem.get_num_uv_channels(mesh, level) for level in levels] or [0])
     for level in levels:
         settings = subsystem.get_lod_build_settings(mesh, level)

@@ -22,7 +22,7 @@ import bmesh
 import bpy
 import MaterialX as mx  # pyright: ignore[reportMissingImports]
 import numpy as np
-from agent import anim_layers, export, scene_scale
+from agent import anim_layers, export, scene_scale, uv
 from agent.texgraph.package import validate_materialx
 
 
@@ -151,6 +151,72 @@ def checks_of(report: dict[str, Any], file: str, name: str) -> dict[str, Any]:
     found = [c for c in report["checks"] if c["file"] == file and c["check"] == name]
     assert len(found) == 1, (file, name, [(c["file"], c["check"]) for c in report["checks"]])
     return found[0]
+
+
+class Settings:
+    """A stand-in for Unreal's static mesh LOD build settings (and, below, the mesh)."""
+
+    values: dict[str, Any]
+
+    def __init__(self, generate: bool = True) -> None:
+        self.values = {"generate_lightmap_u_vs": generate, "dst_lightmap_index": 2}
+
+    def set_editor_property(self, name: str, value: Any) -> None:
+        self.values[name] = value
+
+
+@final
+class Mesh(Settings):
+    def __init__(self) -> None:
+        super().__init__()
+        self.values = {"light_map_coordinate_index": 2}
+
+    def get_name(self) -> str:
+        return "SM_Crate"
+
+
+@final
+class Subsystem:
+    """Unreal's StaticMeshEditorSubsystem, for a mesh whose levels have ``channels`` UV channels."""
+
+    def __init__(self, channels: Sequence[int], generate: bool) -> None:
+        self.channels = list(channels)
+        self.settings = [Settings(generate) for _ in channels]
+
+    def get_lod_count(self, _mesh: Mesh) -> int:
+        return len(self.channels)
+
+    def get_num_uv_channels(self, _mesh: Mesh, level: int) -> int:
+        return self.channels[level]
+
+    def get_lod_build_settings(self, _mesh: Mesh, level: int) -> Settings:
+        return self.settings[level]
+
+    def set_lod_build_settings(self, _mesh: Mesh, level: int, made: Settings) -> None:
+        self.settings[level] = made
+
+
+def run_lightmap_channel(text: str, channels: Sequence[int], generate: bool = True,
+                         manifest: dict[str, Any] | None = None) -> tuple[Mesh, list[Settings], list[str]]:
+    """The import script ``text``'s own ``set_lightmap_channel``, run against a stand-in for
+    Unreal's API on a mesh whose levels have ``channels`` UV channels."""
+    wanted = {"set_lightmap_channel", "LIGHTMASS_UV_CHANNELS"}
+    kept: list[ast.stmt] = [node for node in ast.parse(text).body
+                            if (isinstance(node, ast.FunctionDef) and node.name in wanted)
+                            or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in wanted
+                                                                     for t in node.targets))]
+    assert len(kept) == 2, "the script has no set_lightmap_channel"
+    mesh, warnings, subsystem = Mesh(), list[str](), Subsystem(channels, generate)
+
+    def editor_subsystem(_kind: object) -> Subsystem:
+        return subsystem
+
+    unreal = SimpleNamespace(StaticMeshEditorSubsystem=object, get_editor_subsystem=editor_subsystem,
+                             log_warning=warnings.append)
+    scope: dict[str, Any] = {"unreal": unreal, "MANIFEST": manifest or {}}
+    exec(compile(ast.Module(body=kept, type_ignores=[]), "import_Crate.py", "exec"), scope)  # noqa: S102
+    scope["set_lightmap_channel"](mesh)
+    return mesh, subsystem.settings, warnings
 
 
 class ExportEnginesTest(unittest.TestCase):
@@ -584,68 +650,11 @@ class ExportEnginesTest(unittest.TestCase):
         out = self.folder / "lightmap"
         _ = export.export_asset([obj], target="UE5", out_dir=str(out), textures=self._textures())
         text = (out / "import_Crate.py").read_text()
-        tree = ast.parse(text)
-        wanted = {"set_lightmap_channel", "LIGHTMASS_UV_CHANNELS"}
-        kept: list[ast.stmt] = [node for node in tree.body
-                if (isinstance(node, ast.FunctionDef) and node.name in wanted)
-                or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in wanted
-                                                         for t in node.targets))]
-        self.assertEqual(len(kept), 2, "the script has no set_lightmap_channel")
-        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        main = next(node for node in ast.parse(text).body if isinstance(node, ast.FunctionDef) and node.name == "main")
         self.assertIn("set_lightmap_channel(mesh)", ast.unparse(main))
 
-        class Settings:
-            values: dict[str, Any]
-
-            def __init__(self, generate: bool = True) -> None:
-                self.values = {"generate_lightmap_u_vs": generate, "dst_lightmap_index": 2}
-
-            def set_editor_property(self, name: str, value: Any) -> None:
-                self.values[name] = value
-
-        @final
-        class Mesh(Settings):
-            def __init__(self) -> None:
-                super().__init__()
-                self.values = {"light_map_coordinate_index": 2}
-
-            def get_name(self) -> str:
-                return "SM_Crate"
-
-        @final
-        class Subsystem:
-            """Unreal's StaticMeshEditorSubsystem, for a mesh whose levels have ``channels`` UV channels."""
-
-            def __init__(self, channels: Sequence[int], generate: bool) -> None:
-                self.channels = list(channels)
-                self.settings = [Settings(generate) for _ in channels]
-
-            def get_lod_count(self, _mesh: Mesh) -> int:
-                return len(self.channels)
-
-            def get_num_uv_channels(self, _mesh: Mesh, level: int) -> int:
-                return self.channels[level]
-
-            def get_lod_build_settings(self, _mesh: Mesh, level: int) -> Settings:
-                return self.settings[level]
-
-            def set_lod_build_settings(self, _mesh: Mesh, level: int, made: Settings) -> None:
-                self.settings[level] = made
-
         def run(channels: Sequence[int], generate: bool = True) -> tuple[Mesh, list[Settings], list[str]]:
-            mesh, warnings, subsystem = Mesh(), list[str](), Subsystem(channels, generate)
-            settings = subsystem.settings
-
-            def editor_subsystem(_kind: object) -> Subsystem:
-                return subsystem
-
-            unreal = SimpleNamespace(StaticMeshEditorSubsystem=object, get_editor_subsystem=editor_subsystem,
-                                     log_warning=warnings.append)
-            scope: dict[str, Any] = {"unreal": unreal}
-            # The generated script's own code, run against a stand-in for Unreal's API.
-            exec(compile(ast.Module(body=kept, type_ignores=[]), "import_Crate.py", "exec"), scope)  # noqa: S102
-            scope["set_lightmap_channel"](mesh)
-            return mesh, settings, warnings
+            return run_lightmap_channel(text, channels, generate)
 
         # The face mask on channel 2 of 3; Phase A's import left the lightmap on 2.
         mesh, settings, warnings = run([3, 3])
@@ -671,6 +680,37 @@ class ExportEnginesTest(unittest.TestCase):
                 self.assertEqual(len(warnings), 1)
                 self.assertIn("SM_Crate", warnings[0])
                 self.assertIn("Lightmass", warnings[0])
+
+    def test_ue_script_uses_authored_lightmap(self) -> None:
+        """A mesh given lightmap UVs (``uv.lightmap``) exports their channel and resolution, and the
+        Unreal script uses them as they are: no generated lightmap UVs, on any level."""
+        obj = crate()
+        _ = uv.lightmap(obj, resolution=128)
+        out = self.folder / "authored"
+        manifest = export.export_asset([obj], target="UE5", out_dir=str(out), textures=self._textures())
+        self.assertEqual(manifest["lightmap"], {"uv_index": 1, "resolution": 128})
+        on_disk = json.loads((out / "manifest.json").read_text())
+        self.assertEqual(on_disk["lightmap"], {"uv_index": 1, "resolution": 128})
+        text = (out / "import_Crate.py").read_text()
+        mesh, settings, warnings = run_lightmap_channel(text, [2, 2], manifest=on_disk)
+        self.assertEqual(mesh.values["light_map_coordinate_index"], 1)
+        self.assertEqual(mesh.values["light_map_resolution"], 128)
+        self.assertFalse(any(s.values["generate_lightmap_u_vs"] for s in settings))
+        self.assertEqual(warnings, [])
+        # Without one, nothing is said and Unreal generates them as before.
+        bare = crate("Bare")
+        plain = export.export_asset([bare], target="UE5", out_dir=str(self.folder / "plain"))
+        self.assertNotIn("lightmap", plain)
+        # One static mesh, one lightmap: all of the asset's meshes have them, on one channel.
+        mixed = self.folder / "mixed"
+        with self.assertRaisesRegex(ValueError, "not on Bare"):
+            _ = export.export_asset([obj, bare], target="UE5", out_dir=str(mixed))
+        _ = uv.lightmap(bare)
+        bare_mesh = cast(bpy.types.Mesh, bare.data)
+        bare_mesh.uv_layers.remove(bare_mesh.uv_layers["UVMap"])  # its lightmap now on channel 0
+        with self.assertRaisesRegex(ValueError, r"channels \[0, 1\]"):
+            _ = export.export_asset([obj, bare], target="UE5", out_dir=str(mixed))
+        self.assertFalse(mixed.exists())
 
     def test_materialx_validates(self) -> None:
         maps = self.folder / "textures"

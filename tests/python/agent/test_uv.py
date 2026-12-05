@@ -10,13 +10,15 @@ import math
 import time
 import unittest
 from collections.abc import Callable, Sequence
-from typing import override
+from typing import Any, override
 
 import _agent
+import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
 from agent import uv
+from mathutils import Matrix
 
 Floats = npt.NDArray[np.float64]
 Vec2 = tuple[float, float]
@@ -492,6 +494,140 @@ class DistortionTest(UVTestCase):
         self.assertAlmostEqual(report["angle"]["mean"], 15.0, places=3)
         self.assertEqual([entry["face"] for entry in report["worst_faces"]], [1, 2])
         self.assertAlmostEqual(report["worst_faces"][0]["angle"], 45.0, places=3)
+
+
+def segment_distances(points: Floats, starts: Floats, ends: Floats) -> Floats:
+    """Each point's distance (rows) to each segment (columns)."""
+    along = ends - starts
+    length = np.maximum((along * along).sum(axis=1), 1e-30)
+    t = np.clip(((points[:, None] - starts[None]) * along[None]).sum(axis=2) / length[None], 0.0, 1.0)
+    return np.linalg.norm(points[:, None] - (starts[None] + t[..., None] * along[None]), axis=2)
+
+
+class LightmapTest(UVTestCase):
+    def blocks(self) -> bpy.types.Object:
+        """Boxes of 1, 2 and 1 m whose "UVMap" islands lie on one another (each box unwrapped alike,
+        as kit pieces are), then a "Detail" map, the one that renders."""
+        bm = bmesh.new()
+        _ = bm.loops.layers.uv.new("UVMap")
+        for size, x in ((1.0, 0.0), (2.0, 3.0), (1.0, 6.0)):
+            _ = bmesh.ops.create_cube(bm, size=size, matrix=Matrix.Translation((x, 0.0, 0.0)), calc_uvs=True)
+        mesh = bpy.data.meshes.new("Blocks")
+        bm.to_mesh(mesh)
+        bm.free()
+        detail = mesh.uv_layers.new(name="Detail")
+        assert detail is not None
+        detail.uv.foreach_set("vector", (self.values(mesh, "UVMap") * 3.0 + 0.1).astype(np.float32).ravel())
+        mesh.uv_layers.active_index = 0
+        detail.active_render = True
+        obj = bpy.data.objects.new("Blocks", mesh)
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.collection.objects.link(obj)
+        return obj
+
+    @staticmethod
+    def values(mesh: bpy.types.Mesh, name: str) -> Floats:
+        values = np.zeros(len(mesh.loops) * 2, dtype=np.float32)
+        mesh.uv_layers[name].uv.foreach_get("vector", values)
+        return values.reshape(-1, 2).astype(np.float64)
+
+    def smallest_gap(self, obj: bpy.types.Object, name: str) -> float:
+        """The least UV distance between edges of different islands (every corner's edge, by brute force)."""
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        points = self.values(mesh, name)
+        island_of = np.zeros(len(points), dtype=np.int64)
+        for island in uv.islands(obj, name):
+            island_of[island.corners] = island.index
+        following = np.arange(len(points)) + 1
+        for polygon in mesh.polygons:
+            following[polygon.loop_start + polygon.loop_total - 1] = polygon.loop_start
+        ends = points[following]
+        apart = island_of[:, None] != island_of[None, :]
+        to_edges = segment_distances(points, points, ends)  # a corner to every edge
+        both = np.minimum(to_edges, to_edges.T)  # either edge's corner to the other edge
+        return float(both[apart].min())
+
+    def test_lightmap_uv(self) -> None:
+        obj = self.blocks()
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertGreater(uv.overlaps(obj, "UVMap")["overlapping_faces"], 0)  # the boxes share UV space
+        before = {name: self.values(mesh, name) for name in ("UVMap", "Detail")}
+        result = uv.lightmap(obj)
+        self.assertEqual(result["uv_map"], "Lightmap")
+        self.assertEqual(mesh.uv_layers.keys(), ["UVMap", "Lightmap", "Detail"])  # second, where engines look
+        for name, values in before.items():
+            np.testing.assert_array_equal(self.values(mesh, name), values)
+        active = mesh.uv_layers.active
+        assert active is not None
+        self.assertEqual(active.name, "UVMap")
+        self.assertEqual([layer.name for layer in mesh.uv_layers if layer.active_render], ["Detail"])
+        report = uv.overlaps(obj, "Lightmap")
+        self.assertEqual((report["overlapping_faces"], report["out_of_bounds_faces"], report["flipped_faces"]),
+                         (0, 0, 0))
+        found = uv.islands(obj, "Lightmap")
+        self.assertEqual(result["islands"], len(found))
+        self.assertEqual(len(found), len(uv.islands(obj, "UVMap")))
+        density = [island.uv_area / island.area_3d for island in found]
+        np.testing.assert_allclose(density, density[0], rtol=1e-3)  # each island at its world size
+        self.assertAlmostEqual(result["utilization"], sum(island.uv_area for island in found), places=5)
+        gap = self.smallest_gap(obj, "Lightmap") * 64
+        self.assertGreaterEqual(gap, 2.0 * (1.0 - 1e-3))  # padding texels at the resolution
+        self.assertAlmostEqual(result["min_gap_texels"], gap, places=3)
+        self.assertEqual(mesh["agent_lightmap"].to_dict(), {"uv_map": "Lightmap", "resolution": 64})
+        # Again, finer: the map is replaced in its place.
+        again = uv.lightmap(obj, resolution=128, padding=4)
+        self.assertEqual(mesh.uv_layers.keys(), ["UVMap", "Lightmap", "Detail"])
+        self.assertGreaterEqual(self.smallest_gap(obj, "Lightmap") * 128, 4.0 * (1.0 - 1e-3))
+        self.assertGreaterEqual(again["min_gap_texels"], 4.0 * (1.0 - 1e-3))
+        self.assertEqual(mesh["agent_lightmap"].to_dict(), {"uv_map": "Lightmap", "resolution": 128})
+        np.testing.assert_array_equal(self.values(mesh, "Detail"), before["Detail"])
+
+    def test_lightmap_of_one_map(self) -> None:
+        stacked = merge(grid((0.0, 1.0), (0.0, 1.0), lambda i, j: (0.5 * i, 0.5 * j)),
+                        grid((2.0, 4.0), (0.0, 1.0), lambda i, j: (0.5 * i, 0.5 * j)))
+        obj = mesh_object("Lone", *stacked)
+        result = uv.lightmap(obj, uv_map="LM", resolution=32, padding=1)
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertEqual(mesh.uv_layers.keys(), ["UVMap", "LM"])
+        self.assertEqual(result["islands"], 2)
+        self.assertEqual(uv.overlaps(obj, "LM")["overlapping_faces"], 0)
+        self.assertGreaterEqual(result["min_gap_texels"], 1.0 * (1.0 - 1e-3))
+        found = uv.islands(obj, "LM")
+        self.assertAlmostEqual(found[1].uv_area / found[0].uv_area, 2.0, places=3)  # 2 m against 1 m
+
+    def test_lightmap_bad_input(self) -> None:
+        obj = self.blocks()
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        names, kept = mesh.uv_layers.keys(), {n: self.values(mesh, n) for n in ("UVMap", "Detail")}
+        cases: list[tuple[dict[str, Any], str]] = [
+            ({"resolution": 0}, "resolution"), ({"resolution": True}, "resolution"),
+            ({"resolution": 2.5}, "resolution"), ({"padding": -1}, "padding"), ({"padding": "2"}, "padding"),
+            ({"uv_map": ""}, "uv_map"), ({"uv_map": 3}, "uv_map"), ({"source": "Nope"}, "Nope"),
+            ({"source": 7}, "source"), ({"uv_map": "UVMap"}, "UVMap"),
+            ({"uv_map": "Detail"}, "Detail"),  # not a lightmap of its own: kept
+            ({"resolution": 4, "padding": 4}, "fit"),
+        ]
+        for options, message in cases:
+            with self.subTest(options=options), self.assertRaisesRegex((TypeError, ValueError), message):
+                _ = uv.lightmap(obj, **options)
+            self.assertEqual(mesh.uv_layers.keys(), names)
+            for name, values in kept.items():
+                np.testing.assert_array_equal(self.values(mesh, name), values)
+            self.assertIsNone(mesh.get("agent_lightmap"))
+        empty = bpy.data.objects.new("Empty", None)
+        with self.assertRaises(TypeError):
+            _ = uv.lightmap(empty)
+        bare = bpy.data.objects.new("Bare", bpy.data.meshes.new("Bare"))
+        bare_mesh = bare.data
+        assert isinstance(bare_mesh, bpy.types.Mesh)
+        bare_mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0)], [], [(0, 1, 2)])
+        with self.assertRaisesRegex(ValueError, "no UV map"):
+            _ = uv.lightmap(bare)
 
 
 if __name__ == "__main__":

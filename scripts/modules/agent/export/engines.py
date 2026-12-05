@@ -37,6 +37,7 @@ from ..normals import smooth_normals_to_attribute
 from ..texture._png import write_png
 from ..texture.layers import CHANNELS
 from ..texture.pack import export_texture_set, pack
+from ..uv import LIGHTMAP_RECORD
 from ._read import FileScene
 from ._read import read as read_file
 from ._records import armature_of, owned, record
@@ -210,6 +211,39 @@ def _gather(objects: object) -> _Asset:
             raise ValueError(f"{obj.name!r} is frozen by agent.scene_scale.freeze_rigs; a frozen mesh holds a "
                              "pose the skin would deform again: thaw_rigs first")
     return _Asset(meshes, armature, "skeletal" if armature is not None else "static")
+
+
+def _lightmap(asset: _Asset) -> dict[str, int] | None:
+    """
+    The lightmap UVs ``agent.uv.lightmap`` gave a static asset's meshes, for the engine:
+    {"uv_index": their UV channel, "resolution": the finest}; None when no mesh has them, or for
+    a skeletal asset (lit as a movable mesh).
+
+    :raises ValueError: When some of the meshes have them and others not, or on different channels.
+    """
+    if asset.kind != "static":
+        return None
+    found: dict[str, tuple[int, int]] = {}
+    for obj in asset.meshes:
+        mesh = cast(bpy.types.Mesh, obj.data)
+        stored = mesh.get(LIGHTMAP_RECORD)
+        if stored is None or not hasattr(stored, "get"):
+            continue
+        name = stored.get("uv_map")
+        index = mesh.uv_layers.find(name) if isinstance(name, str) else -1
+        if index >= 0:
+            found[obj.name] = (index, int(stored.get("resolution", 0)))
+    if not found:
+        return None
+    missing = [obj.name for obj in asset.meshes if obj.name not in found]
+    if missing:
+        raise ValueError(f"lightmap UVs (agent.uv.lightmap) on {', '.join(sorted(found))} but not on "
+                         f"{', '.join(missing)}: give every mesh of the asset them, or none")
+    channels = {index for index, _resolution in found.values()}
+    if len(channels) > 1:
+        raise ValueError(f"the asset's lightmap UVs are on UV channels {sorted(channels)}: Unreal reads one; "
+                         f"put them on one channel (agent.uv.lightmap puts them second)")
+    return {"uv_index": channels.pop(), "resolution": max(resolution for _index, resolution in found.values())}
 
 
 def _asset_name(name: object, asset: _Asset) -> str:
@@ -1253,8 +1287,8 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
 
 @returns("format", "target", "name", "kind", "blender", "fps", "units", "axes", "files", "lods",
           "collision", "sockets", "animations", "textures", "issues", "manifest_path",
-          optional=("script", "toon", "physics", "springs"),
-          nested={"units": ("per_meter",), "axes": ("front", "up"),
+          optional=("script", "toon", "physics", "springs", "lightmap"),
+          nested={"units": ("per_meter",), "axes": ("front", "up"), "lightmap": ("uv_index", "resolution"),
                   "lods": ("level", "ratio", "screen_size", "file", "morph_targets"),
                   "collision": ("name", "kind", "of"),
                   "animations": ("action", "file", "frames", "start", "end", "events?", "root_motion?"),
@@ -1365,8 +1399,11 @@ def export_asset(
         ``ratio``, ``screen_size``, ``file`` and ``morph_targets``: the shape keys its meshes
         write, every level the same when ``make_lods`` kept them), ``collision``,
         ``sockets``, ``animations``, ``textures``, ``issues``, ``script`` for UE5, ``toon``
-        (the contract's file) with ``toon``, ``physics`` (the JSON's file) with ``physics``, and
-        ``springs`` (the file holding them) with ``springs``.
+        (the contract's file) with ``toon``, ``physics`` (the JSON's file) with ``physics``,
+        ``springs`` (the file holding them) with ``springs``, and ``lightmap`` (``uv_index``: the
+        UV channel, ``resolution``) for a static asset whose meshes have lightmap UVs
+        (``agent.uv.lightmap``): the UE5 script then generates none and sets the mesh's lightmap
+        channel and resolution from it. Every mesh of the asset needs them, on one channel.
     """
     if not isinstance(target, str) or target.upper() not in TARGETS:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise ValueError(f"target must be one of {', '.join(TARGETS)}, not {target!r}")
@@ -1383,6 +1420,7 @@ def export_asset(
         raise TypeError(f"springs must be true or false, not {springs!r}")
     _unit_settings(bpy.context.scene)
     asset = _gather(objects)
+    lightmap = _lightmap(asset)
     plan: _Toon | None = None
     if toon:
         plan, textures = _toon_check(asset.meshes, textures, target)
@@ -1412,6 +1450,8 @@ def export_asset(
     try:
         manifest = _export(asset, target, stem, staging, levels, hulls, socket_objects, actions, plan,
                            deform=spring_bones)
+        if lightmap is not None:
+            manifest["lightmap"] = lightmap
         if springs:
             _write_springs(asset, target, stem, staging, manifest)
         manifest["textures"] = _textures(textures, target, stem, staging, "UE_STANDARD" if plan is None else "UE_ANIME")
