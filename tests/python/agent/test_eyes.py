@@ -7,6 +7,7 @@
 """Anime eyes (``agent.eyes``): the eye texture, eyes that close the head template's eye holes,
 gaze through ``look_x`` / ``look_y``, and highlight cards."""
 
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,7 +19,9 @@ import numpy as np
 import numpy.typing as npt
 from agent import eyes, snapshot, toon
 from agent.retopo import anime_head
+from agent.rig import face_shapes
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 from test_hair import image_values, reloaded_pixels
 
 LUMA = np.array([0.2126, 0.7152, 0.0722])
@@ -67,6 +70,48 @@ def boundary(eye: bpy.types.Object) -> list[int]:
         return sorted({v.index for e in bm.edges if e.is_boundary for v in e.verts})
     finally:
         bm.free()
+
+
+def inside(points: npt.NDArray[np.float64], a: npt.NDArray[np.float64], b: npt.NDArray[np.float64]
+           ) -> npt.NDArray[np.bool_]:
+    """Whether each 2D point is inside the closed outline the 2D segments a -> b make (in any order)."""
+    px, py = points[:, 0:1], points[:, 1:2]
+    ax, ay, bx, by = a[None, :, 0], a[None, :, 1], b[None, :, 0], b[None, :, 1]
+    spans = (ay > py) != (by > py)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        crossing = px < ax + (py - ay) * (bx - ax) / (by - ay)
+    return ((spans & crossing).sum(axis=1) % 2) == 1
+
+
+def tree_of(co: npt.NDArray[np.float64], mesh: bpy.types.Mesh) -> BVHTree:
+    """A BVH of ``mesh``'s triangles on the points ``co``."""
+    mesh.calc_loop_triangles()
+    tris = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get("vertices", tris)
+    return BVHTree.FromPolygons(co.tolist(), tris.reshape(-1, 3).tolist(), all_triangles=True)
+
+
+def head_tree(head: bpy.types.Object) -> BVHTree:
+    """The head as evaluated now (its shape keys' values), in its object space."""
+    bpy.context.view_layer.update()
+    evaluated = head.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    assert mesh is not None
+    try:
+        co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
+        mesh.vertices.foreach_get("co", co)
+        return tree_of(co.reshape(-1, 3), mesh)
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def first_hit(tree: BVHTree, start: Vector, into: Vector) -> tuple[float, float]:
+    """The distance to the first face along ``into`` and how far its normal points along
+    ``into`` (below 0: it faces the ray's start); (inf, 0) when the ray hits nothing."""
+    _, normal, _, far = tree.ray_cast(start, into)
+    if normal is None or far is None:
+        return math.inf, 0.0
+    return far, normal.dot(into)
 
 
 def vertex_uvs(eye: bpy.types.Object) -> npt.NDArray[np.float64]:
@@ -138,23 +183,83 @@ class EyeBuildTest(unittest.TestCase):
                 a, b = ring_segments(head, side)
                 self.assertGreater(len(a), 8)
                 points = in_head_space(eye, head)
+                # The rim (24 segments by default) follows the hole; the skirt beyond it is the
+                # eye's open edge, behind the hole's plane.
+                self.assertEqual(int((distance_to_segments(points, a, b) <= 0.001).sum()), 24)
                 edge = boundary(eye)
-                self.assertGreater(len(edge), 8)
-                self.assertLessEqual(float(distance_to_segments(points[edge], a, b).max()), 0.001)
+                self.assertEqual(len(edge), 24)
                 ring = np.vstack([a, b])
                 middle = ring.mean(axis=0)
                 normal = np.linalg.svd(ring - middle)[2][2]
                 if normal[1] > 0.0:  # facing the front (-Y)
                     normal = -normal
                 behind = (middle - points) @ normal
-                deepest = int(np.argmax(behind))
-                self.assertAlmostEqual(float(behind[deepest]), 0.004, delta=0.0005)
-                np.testing.assert_allclose(vertex_uvs(eye)[deepest], (0.5, 0.5), atol=0.02)
+                self.assertGreater(float(behind[edge].min()), 0.004)
+                uvs = vertex_uvs(eye)
+                middle_of_eye = int(np.argmin(np.linalg.norm(uvs - 0.5, axis=1)))
+                self.assertAlmostEqual(float(behind[middle_of_eye]), 0.004, delta=0.0005)
+                np.testing.assert_allclose(uvs[middle_of_eye], (0.5, 0.5), atol=0.02)
                 self.assertIs(eye.parent, head)
                 settings = toon.settings_of(eye)
                 assert settings is not None
                 self.assertFalse(settings.draw_over)
                 self.assertEqual((eye["look_x"], eye["look_y"]), (0.0, 0.0))
+
+    def test_open_lids_show_eye(self) -> None:
+        """Lids opened by shape keys (eyeWide, eyeLook*) show more eye, never the inside of the
+        head; at rest, what of the eye lies outside its hole stays behind the skin (gap list 5's
+        Phase B review, Ia: the eye's rim was the hole's, so a lifted lid opened a gap)."""
+        head = anime_head(subdivisions=1)
+        made = eyes.build(head)
+        words = {"L": "Left", "R": "Right"}
+        _ = face_shapes.add_arkit_shapes(head, only=[f"eye{kind}{word}" for word in words.values()
+                                                      for kind in ("Wide", "LookUp", "LookDown", "LookIn", "LookOut")])
+        _ = face_shapes.add_anime_shapes(head, only=["eyeWideL", "eyeWideR"])
+        mesh = head.data
+        assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is not None
+        keys = mesh.shape_keys.key_blocks
+        for eye, side in zip(made, ("L", "R"), strict=True):
+            record = eye["agent_eye"]
+            centre, normal = np.array(record["centre"]), np.array(record["normal"])
+            u_axis, v_axis = np.array(record["u"]), np.array(record["v"])
+            eye_mesh = eye.data
+            assert isinstance(eye_mesh, bpy.types.Mesh)
+            eye_tree = tree_of(in_head_space(eye, head), eye_mesh)
+            a, b = ring_segments(head, side)
+            a2, b2 = (np.stack([(x - centre) @ u_axis, (x - centre) @ v_axis], axis=1) for x in (a, b))
+            low, high = np.minimum(a2, b2).min(axis=0), np.maximum(a2, b2).max(axis=0)
+            reach = 0.5 * float(high[1] - low[1])
+            grid = np.stack(np.meshgrid(np.linspace(low[0] - reach, high[0] + reach, 48),
+                                        np.linspace(low[1] - reach, high[1] + reach, 40)), axis=-1).reshape(-1, 2)
+            in_hole = inside(grid, a2, b2)
+            clear = distance_to_segments(grid, a2, b2) > 0.0005
+            word = words[side]
+            cases: dict[str, dict[str, float]] = {
+                "rest": {}, "eyeWide": {f"eyeWide{side}": 1.0},
+                "eyeWide + eyeLookUp": {f"eyeWide{side}": 1.0, f"eyeLookUp{word}": 1.0},
+                "eyeLookDown": {f"eyeLookDown{word}": 1.0}, "eyeLookIn": {f"eyeLookIn{word}": 1.0},
+                "eyeLookOut": {f"eyeLookOut{word}": 1.0}}
+            for case, values in cases.items():
+                with self.subTest(side=side, case=case):
+                    for key in keys:
+                        key.value = values.get(key.name, 0.0)
+                    skin = head_tree(head)
+                    into = Vector((-normal).tolist())
+                    gaps, eye_shown, eye_back = 0, 0, 0
+                    for (x, y), hole, away in zip(grid, in_hole, clear, strict=True):
+                        start = Vector((centre + x * u_axis + y * v_axis + normal * 0.05).tolist())
+                        head_far, head_facing = first_hit(skin, start, into)
+                        eye_far, eye_facing = first_hit(eye_tree, start, into)
+                        if eye_far < head_far:
+                            eye_back += int(eye_facing > 0.0)
+                            eye_shown += int(case == "rest" and not hole and away)
+                        elif head_far == math.inf or head_facing > 0.0:
+                            gaps += 1  # through the hole into the head, or out of its back
+                    self.assertEqual(gaps, 0, "rays see the inside of the head")
+                    self.assertEqual(eye_back, 0, "rays see the back of the eye")
+                    self.assertEqual(eye_shown, 0, "the eye shows outside its hole at rest")
+        for key in keys:
+            key.value = 0.0
 
     def test_eye_textures_survive_saving(self) -> None:
         """A generated image's pixels are not saved with the file: the eyes came back black (Phase B
@@ -207,7 +312,7 @@ class EyeBuildTest(unittest.TestCase):
         self.assertEqual((left.parent_type, left.parent_bone), ('BONE', "skull"))
         bpy.context.view_layer.update()
         a, b = ring_segments(head, "L")  # the head's own space is the world's here
-        self.assertLessEqual(float(distance_to_segments(in_head_space(left, head)[boundary(left)], a, b).max()), 0.001)
+        self.assertEqual(int((distance_to_segments(in_head_space(left, head), a, b) <= 0.001).sum()), 24)  # the rim
         rest = left.matrix_world.copy()
         pose = rig.pose
         assert pose is not None

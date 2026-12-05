@@ -160,7 +160,8 @@ class TextureSwapTest(unittest.TestCase):
         np.testing.assert_allclose(tuple(mapping.inputs["Scale"].default_value)[:2], (0.25, 0.5))
 
         def view() -> npt.NDArray[np.uint8]:
-            return snapshot.view_pixels([left], "front", "TOON", size=128)
+            # 256 px: the view frames the eye's skirt behind the lids too, so its opening is smaller.
+            return snapshot.view_pixels([left], "front", "TOON", size=256)
 
         def located(cell: str) -> None:
             column, row = layout[cell]
@@ -183,7 +184,7 @@ class TextureSwapTest(unittest.TestCase):
         self.assertEqual(left["expr_eye"], 0)
         bpy.context.view_layer.update()
         located("NORMAL")
-        reference = snapshot.view_pixels([plain], "front", "TOON", size=128).astype(np.int64)
+        reference = snapshot.view_pixels([plain], "front", "TOON", size=256).astype(np.int64)
         self.assertLess(float(np.abs(view().astype(np.int64) - reference).mean()), 2.0)
 
         # Setting the toon look up again keeps the swap.

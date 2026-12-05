@@ -57,6 +57,11 @@ _UV_LOW, _UV_HIGH = 0.02, 0.98
 #: Pupil, lid shadow and limbal ring colours as shares of ``iris_dark``: the pupil is always the
 #: darkest.
 _PUPIL_SHARE, _LID_SHARE, _LIMBAL_SHARE = 0.15, 0.5, 0.6
+#: How far the eye's skirt reaches out from its rim, and back behind it, as a share of the
+#: opening's height: the face shapes open the lids by up to half of it (``eyeWide`` and
+#: ``eyeLookUp`` together), and the template's skin falls back at most about 0.4 as far as it
+#: reaches out, so the skirt stays behind the skin at rest.
+_SKIRT = 0.6
 _RECORD = "agent_eye"
 _GAZE, _GAZE_KEY, _GAZE_VERSION = "AgentGaze", "agent_eyes_gaze", 1
 _UV_MAP = "UVMap"
@@ -244,6 +249,7 @@ class _Eye:
     u: npt.NDArray[np.float64]
     v: npt.NDArray[np.float64]
     metres: float  # metres per texture unit
+    height: float  # the opening's height
 
     def __init__(self, head: bpy.types.Object, side: str, landmarks: dict[str, int]) -> None:
         mesh = cast(bpy.types.Mesh, head.data)
@@ -273,6 +279,7 @@ class _Eye:
             raise ValueError(f"head_obj: the eye opening on side {side} has no height (eye_top_{side} and "
                              f"eye_bottom_{side} meet)")
         self.metres = IRIS_SHARE * height / (2.0 * IRIS_RADIUS)
+        self.height = height
         # Counter-clockwise seen from the front, so faces face the viewer.
         turning = np.cross(hole - self.plane_centre, np.roll(hole, -1, axis=0) - self.plane_centre) @ normal
         self.ring = hole if float(turning.sum()) > 0.0 else hole[::-1]
@@ -282,7 +289,10 @@ class _Eye:
         return np.stack([0.5 + offset @ self.u / self.metres, 0.5 + offset @ self.v / self.metres], axis=1)
 
     def surface(self, depth: float, segments: int) -> tuple[npt.NDArray[np.float64], list[tuple[int, ...]]]:
-        """Points and faces of the concave surface closing the ring, ``depth`` behind it at the centre."""
+        """Points and faces of the concave surface closing the ring, ``depth`` behind it at the
+        centre, then the skirt: a ring ``_SKIRT`` of the opening's height out from the rim and as
+        far behind it, joined to the rim by the last ``segments`` faces. A lid that a shape key
+        opens shows the skirt, not the inside of the head."""
         edge = _resampled(self.ring, segments)
         rings = max(2, segments // 4)
         points: list[npt.NDArray[np.float64]] = []
@@ -297,11 +307,19 @@ class _Eye:
                       for i in range(segments)]
         last, centre = (rings - 1) * segments, rings * segments
         faces += [(last + i, last + (i + 1) % segments, centre) for i in range(segments)]
+        outward = edge - self.plane_centre
+        outward -= np.outer(outward @ self.normal, self.normal)
+        outward /= np.maximum(np.linalg.norm(outward, axis=1), 1e-12)[:, None]
+        reach = _SKIRT * self.height
+        points.append(edge + outward * reach - self.normal * reach)
+        skirt = centre + 1
+        faces += [(skirt + i, skirt + (i + 1) % segments, (i + 1) % segments, i) for i in range(segments)]
         return np.vstack(points), faces
 
-    def record(self, depth: float) -> dict[str, Any]:
+    def record(self, depth: float, segments: int) -> dict[str, Any]:
         return {"side": self.side, "centre": self.centre.tolist(), "normal": self.normal.tolist(),
-                "u": self.u.tolist(), "v": self.v.tolist(), "metres": self.metres, "depth": depth}
+                "u": self.u.tolist(), "v": self.v.tolist(), "metres": self.metres, "depth": depth,
+                "skirt_faces": segments}
 
 
 def _head_bone(head: bpy.types.Object) -> tuple[bpy.types.Object, str] | None:
@@ -474,7 +492,9 @@ def build(head_obj: bpy.types.Object, *, sides: Sequence[str] = _SIDES, depth: f
     """
     Close the head's eye holes with anime eyes: for each side, ``<name>_Eye_<side>``, a concave
     surface whose rim follows the hole's open edges and whose centre sits ``depth`` behind their
-    plane. Its UV map ``UVMap`` is planar: the landmarks' centre at (0.5, 0.5), u toward the
+    plane, and a skirt from the rim out and back behind the skin, 0.6 of the opening's height
+    each way: lids the face shapes open (``eyeWide``, ``eyeLook*``) show more eye, not the inside
+    of the head. Its UV map ``UVMap`` is planar: the landmarks' centre at (0.5, 0.5), u toward the
     character's left on both eyes, v up, the texture's iris spanning ``IRIS_SHARE`` of the
     opening's height. Both eyes share material ``AgentEye`` (the texture, edges extended) and
     then get ``agent.toon.setup`` (``draw_over=False``, no outline: the head's draws the lash
@@ -485,7 +505,8 @@ def build(head_obj: bpy.types.Object, *, sides: Sequence[str] = _SIDES, depth: f
     keeps the UVs in the texture's sclera margin, so the opening's corners never sample the next
     tile). Set them with ``look``: Blender re-evaluates the drivers when animation or the UI
     changes a property, not when Python does. Each eye records ``agent_eye`` (side, centre,
-    normal, the texture's u and v axes, metres per texture unit, depth) for ``highlights``.
+    normal, the texture's u and v axes, metres per texture unit, depth, and how many of its last
+    faces are the skirt) for ``highlights``.
 
     :param head_obj: A head with ``agent_landmarks`` (``eye_inner``, ``eye_outer``, ``eye_top``
         and ``eye_bottom`` of each side) and vertex groups ``eye_ring_<side>``, as
@@ -558,7 +579,7 @@ def build(head_obj: bpy.types.Object, *, sides: Sequence[str] = _SIDES, depth: f
             modifier = cast(bpy.types.NodesModifier, eye.modifiers.new(_GAZE, 'NODES'))
             modifier.node_group = group
             _drive_gaze(eye, modifier)
-            eye[_RECORD] = frame.record(deep)
+            eye[_RECORD] = frame.record(deep, count)
             _ = toon_setup(eye, draw_over=False, outline_width=0.0)
             made.append(eye)
     except BaseException:
@@ -618,7 +639,11 @@ def highlights(eye_obj: bpy.types.Object, spots: Sequence[tuple[float, float, fl
     mesh.calc_loop_triangles()
     tris = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
     mesh.loop_triangles.foreach_get("vertices", tris)
-    tree = BVHTree.FromPolygons(co.reshape(-1, 3).tolist(), tris.reshape(-1, 3).tolist(), all_triangles=True)
+    owners = np.zeros(len(mesh.loop_triangles), dtype=np.int32)
+    mesh.loop_triangles.foreach_get("polygon_index", owners)
+    # The skirt behind the lids is not the eye's face: a spot off the opening is off the eye.
+    front = owners < len(mesh.polygons) - int(record.get("skirt_faces", 0))
+    tree = BVHTree.FromPolygons(co.reshape(-1, 3).tolist(), tris.reshape(-1, 3)[front].tolist(), all_triangles=True)
     points: list[npt.NDArray[np.float64]] = []
     faces: list[tuple[int, ...]] = []
     for su, sv, radius in found:

@@ -29,7 +29,8 @@ its error):
   hip girths with a ruffle on its hem and lace below it, a bow at her collar and buttons down
   her front;
 - ``sweep``: everything toon-shaded under a light moving round the front (``toon.light_sweep``),
-  for the head and for the body, and a QA sheet.
+  for the head and for the body, and a QA sheet (eyeHappy with mouthCat, eyeWide and the blush
+  on the head; the outfit front and back, its lace cut by its own texture).
 
 Everything goes to ``out_dir``: ``results.json`` (each step's record), the sheets, the
 textures, and with ``--blend`` the scene as ``gap5.blend``. A failed step is recorded and the
@@ -543,7 +544,10 @@ def run(rec: Recorder, assets: Path, out: Path, only: set[str]) -> dict[str, Any
                 panels += [{"objects": head_parts, "view": "three_quarter", "mode": "TOON", "label": "head 3/4"}]
                 if "shapes" in state:
                     panels += [{"objects": head_parts, "view": "front", "mode": "TOON", "label": "eyeHappy + mouthCat",
-                                "shape_keys": {"eyeHappyL": 1.0, "eyeHappyR": 1.0, "mouthCat": 1.0}}]
+                                "shape_keys": {"eyeHappyL": 1.0, "eyeHappyR": 1.0, "mouthCat": 1.0}},
+                               # The lids open past the eye's rim: its skirt shows, not the head's inside.
+                               {"objects": head_parts, "view": "front", "mode": "TOON", "label": "eyeWide",
+                                "shape_keys": {"eyeWideL": 1.0, "eyeWideR": 1.0}}]
                 if "blush" in state:
                     panels += [{"objects": head_parts, "view": "front", "mode": "TOON", "label": "blush",
                                 "shape_keys": {state["blush"]: 1.0}}]
