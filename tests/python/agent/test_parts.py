@@ -183,5 +183,49 @@ class PartsTest(unittest.TestCase):
         self.assertEqual(sorted(by_name(proxy)), ["crate", "sides", "top"])
 
 
+    def test_stale_table_is_no_parts(self) -> None:
+        a = cube("A")
+        _ = parts.stamp(a, "crate")
+        # A remesh replaces the faces and drops their attributes, but keeps the mesh's ID properties.
+        mesh_of(a).attributes.remove(mesh_of(a).attributes[parts.PART_ATTRIBUTE])
+        self.assertFalse(parts.has_parts(a))
+        self.assertEqual(parts.summary(a)["parts"], [])
+        self.assertEqual(set(parts.labels(a)), {None})
+        b = cube("B", location=(4.0, 0.0, 0.0))
+        _ = parts.stamp(b, "lid")
+        joined = parts.join([a, b])
+        self.assertEqual(list(by_name(joined)), ["lid"])
+
+    def test_hlod_with_boolean_operand_parts(self) -> None:
+        a = cube("A", cuts=2)
+        _ = parts.stamp(a, "wall")
+        cutter = cube("Cutter", location=(1.0, 0.0, 1.0), scale=(0.5, 0.5, 0.5), cuts=1)
+        _ = parts.stamp(cutter, "lid")
+        inside = [p.index for p in mesh_of(cutter).polygons if p.normal.z < -0.9]  # its bottom, within A
+        _ = parts.stamp(cutter, "rim", inside)  # ids 1 and 2: A's table names only 1
+        modifier = a.modifiers.new("Cut", 'BOOLEAN')
+        assert isinstance(modifier, bpy.types.BooleanModifier)
+        modifier.object = cutter
+        modifier.operation = 'DIFFERENCE'
+        cutter.hide_set(True)
+        evaluated = a.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        copy = bpy.data.meshes.new_from_object(evaluated)
+        try:
+            ids = np.zeros(len(copy.polygons), dtype=np.int32)
+            attribute = copy.attributes[parts.PART_ATTRIBUTE]
+            assert isinstance(attribute, bpy.types.IntAttribute)
+            attribute.data.foreach_get("value", ids)
+            self.assertIn(2, set(ids.tolist()))  # the cutter's faces brought their own ids
+            with self.assertRaisesRegex(ValueError, parts.PART_ATTRIBUTE):
+                _ = parts.labels(a, mesh=copy)
+            loose = parts.labels(a, mesh=copy, strict=False)
+            self.assertEqual(len(loose), len(copy.polygons))
+            self.assertIn(None, loose)
+        finally:
+            bpy.data.meshes.remove(copy)
+        proxy = hlod.merge_proxy([a], ratio=0.5, bake_size=64)
+        self.assertIn("wall", by_name(proxy))
+
+
 if __name__ == "__main__":
     _ = unittest.main()

@@ -116,7 +116,8 @@ def _joined(objects: Sequence[bpy.types.Object], depsgraph: bpy.types.Depsgraph,
         mesh = _world_mesh(obj, depsgraph)
         made.append(mesh)
         verts, loops, faces = len(mesh.vertices), len(mesh.loops), len(mesh.polygons)
-        names += labels(obj, mesh=mesh) if has_parts(obj) else [None] * faces
+        # Not strict: a modifier (a Boolean) brings in another mesh's faces with that mesh's ids.
+        names += labels(obj, mesh=mesh, strict=False) if has_parts(obj) else [None] * faces
         co.append(_array(mesh.vertices, "co", verts * 3, np.float32))
         corner_verts.append(_array(mesh.loops, "vertex_index", loops, np.int32) + vertices)
         sizes.append(_array(mesh.polygons, "loop_total", faces, np.int32))

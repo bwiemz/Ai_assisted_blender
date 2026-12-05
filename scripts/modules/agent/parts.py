@@ -59,6 +59,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+from mathutils.kdtree import KDTree
 
 if TYPE_CHECKING:
     from ._seams import Graph
@@ -127,7 +128,7 @@ def _ids(mesh: bpy.types.Mesh) -> Ints:
 
 def _table(mesh: bpy.types.Mesh) -> Table:
     raw: object = mesh.get(TABLE_PROPERTY)
-    if raw is None:
+    if raw is None or _attribute(mesh) is None:  # a remesh drops the attribute and keeps the table: no parts
         return {}
     entries = cast(Any, raw).to_dict() if hasattr(raw, "to_dict") else raw
     if not isinstance(entries, Mapping):
@@ -184,18 +185,31 @@ def _write(obj: bpy.types.Object, mesh: bpy.types.Mesh, ids: Ints, table: Table)
     assert isinstance(attribute, bpy.types.IntAttribute)
     attribute.data.foreach_set("value", ids.astype(np.int32))
     mesh[TABLE_PROPERTY] = {str(pid): {"name": name, "kind": kind} for pid, (name, kind) in kept.items()}
-    names = {GROUP_PREFIX + name for name, _ in kept.values()}
-    for group in [g for g in obj.vertex_groups if g.name.startswith(GROUP_PREFIX) and g.name not in names]:
+    # Every part's group made anew: emptying a group takes a list of every vertex, per part.
+    for group in [g for g in obj.vertex_groups if g.name.startswith(GROUP_PREFIX)]:
         obj.vertex_groups.remove(group)
-    every = list(range(len(mesh.vertices)))
-    corner_verts, corner_faces = _corners(mesh)
-    corner_ids = ids[corner_faces]
-    for pid, (name, _) in kept.items():
-        group = obj.vertex_groups.get(GROUP_PREFIX + name) or obj.vertex_groups.new(name=GROUP_PREFIX + name)
-        group.remove(every)
-        group.add(np.unique(corner_verts[corner_ids == pid]).tolist(), 1.0, 'REPLACE')
+    for pid, members in _part_vertices(mesh, ids, kept).items():
+        obj.vertex_groups.new(name=GROUP_PREFIX + kept[pid][0]).add(members.tolist(), 1.0, 'REPLACE')
     mesh.update()
     return kept
+
+
+def _by_part(mesh: bpy.types.Mesh, ids: Ints) -> tuple[Ints, Ints]:
+    """The corners' vertices, ordered by their faces' part ids, and those ids in that order."""
+    corner_verts, corner_faces = _corners(mesh)
+    corner_ids = ids[corner_faces]
+    order = np.argsort(corner_ids, kind="stable")
+    return corner_verts[order], corner_ids[order]
+
+
+def _part_vertices(mesh: bpy.types.Mesh, ids: Ints, table: Table) -> dict[int, Ints]:
+    """The vertices of each part of ``table``'s faces (one sort of the corners, not a pass per part)."""
+    verts, sorted_ids = _by_part(mesh, ids)
+    found: dict[int, Ints] = {}
+    for pid in table:
+        low, high = np.searchsorted(sorted_ids, (pid, pid + 1))
+        found[pid] = np.unique(verts[low:high])
+    return found
 
 
 def _faces(value: object, count: int) -> Ints:
@@ -270,30 +284,41 @@ def assign(obj: bpy.types.Object, labels: Sequence[str | None]) -> dict[str, int
         raise TypeError(f"labels must be a list of part names (or None), one per face, not {shown(labels)}")
     if len(labels) != len(mesh.polygons):
         raise ValueError(f"labels: one per face ({len(mesh.polygons)}), not {len(labels)}")
-    order = {check_name(n, "labels"): 0 for n in labels if n is not None}
-    numbers = {n: i + 1 for i, n in enumerate(order)}
-    ids = np.array([0 if n is None else numbers[n] for n in labels], dtype=np.int64)
+    numbers: dict[str, int] = {}
+    ids = np.zeros(len(labels), dtype=np.int64)
+    for face, label in enumerate(labels):
+        if label is None:
+            continue
+        pid = numbers.get(label) if isinstance(cast(object, label), str) else None  # once per name: MCP sends any type
+        if pid is None:
+            pid = numbers[check_name(label, "labels")] = len(numbers) + 1
+        ids[face] = pid
     _ = _write(obj, mesh, ids, {i: (n, "") for n, i in numbers.items()})
     return numbers
 
 
-def labels(obj: bpy.types.Object, *, mesh: bpy.types.Mesh | None = None) -> list[str | None]:
+def labels(obj: bpy.types.Object, *, mesh: bpy.types.Mesh | None = None, strict: bool = True) -> list[str | None]:
     """
     Each face's part name (None: no part), in face order: of mesh object ``obj``, or of ``mesh``,
     a copy of ``obj``'s mesh with its modifiers applied (whose ids ``obj``'s table names).
 
-    :raises ValueError: When the table does not name every id the ``agent_part`` attribute holds.
+    :param strict: Whether an id the table does not name is an error (True) or no part (False):
+        modifiers that bring in another mesh's faces, such as a Boolean, bring that mesh's ids.
+    :raises ValueError: With ``strict``, when the table does not name every id the ``agent_part``
+        attribute holds.
     """
     own = _mesh(obj)
     if mesh is not None and not isinstance(cast(object, mesh), bpy.types.Mesh):  # MCP callers send any JSON type
         raise TypeError(f"mesh must be a mesh or None, not {shown(mesh)}")
+    if not isinstance(cast(object, strict), bool):  # MCP callers send any JSON type
+        raise TypeError(f"strict must be True or False, not {shown(strict)}")
     table = _table(own)
     ids = _ids(own if mesh is None else mesh)
     unnamed = sorted(set(np.unique(ids).tolist()) - set(table) - {0})
-    if unnamed:
+    if unnamed and strict:
         raise ValueError(f"{PART_ATTRIBUTE} holds part ids {unnamed} that {obj.name!r}'s {TABLE_PROPERTY} does not "
                          f"name: the table and the attribute disagree")
-    return [table[pid][0] if pid else None for pid in ids.tolist()]
+    return [table[pid][0] if pid in table else None for pid in ids.tolist()]
 
 
 def has_parts(obj: bpy.types.Object) -> bool:
@@ -332,16 +357,18 @@ def summary(obj: bpy.types.Object) -> dict[str, Any]:
     mesh = _mesh(obj)
     ids, table = _read(mesh)
     world = _world(obj, mesh)
-    areas = _face_areas(mesh, world) if table else np.zeros(0)
-    corner_verts, corner_faces = _corners(mesh)
+    size = max(int(ids.max(initial=0)), max(table, default=0)) + 1
+    counts = np.bincount(ids, minlength=size)
+    areas = np.bincount(ids, weights=_face_areas(mesh, world), minlength=size) if table else np.zeros(size)
+    verts, sorted_ids = _by_part(mesh, ids)
     found: list[dict[str, Any]] = []
     for pid, (name, kind) in sorted(table.items()):
-        chosen = ids == pid
-        points = world[np.unique(corner_verts[chosen[corner_faces]])]
-        found.append({"id": pid, "name": name, "kind": kind or None, "faces": int(chosen.sum()),
-                      "area": float(areas[chosen].sum()),
+        low, high = np.searchsorted(sorted_ids, (pid, pid + 1))
+        points = world[verts[low:high]]
+        found.append({"id": pid, "name": name, "kind": kind or None, "faces": int(counts[pid]),
+                      "area": float(areas[pid]),
                       "bbox": [points.min(axis=0).tolist(), points.max(axis=0).tolist()] if len(points) else None})
-    return {"parts": found, "unassigned": int((ids == 0).sum())}
+    return {"parts": found, "unassigned": int(counts[0])}
 
 
 def faces_of(obj: bpy.types.Object, name: str) -> Ints:
@@ -806,10 +833,13 @@ def _segments(obj: bpy.types.Object, mesh: bpy.types.Mesh, features: tuple[str, 
         mesh.update()
 
 
-def _absorb(mesh_graph: Graph, labels: Ints, min_faces: int) -> Ints:
+def _absorb(mesh_graph: Graph, labels: Ints, min_faces: int) -> tuple[Ints, Ints]:
     """
     Pieces (joined faces of one label) under ``min_faces`` faces take the label of their
     largest neighbouring piece, smallest first; a piece with no neighbour keeps its own.
+
+    :return: Each face's new label, and each new label's old one (the label of the piece the
+        others joined, never one of an absorbed piece's).
     """
     import heapq
 
@@ -822,7 +852,7 @@ def _absorb(mesh_graph: Graph, labels: Ints, min_faces: int) -> Ints:
     pieces = charts(mesh_graph, seams)
     size = np.bincount(pieces).tolist()
     if min(size) >= min_faces:
-        return labels
+        return labels, np.arange(int(labels.max()) + 1, dtype=np.int64)
     piece_label = np.zeros(len(size), dtype=np.int64)
     piece_label[pieces] = labels
     border = two & seams
@@ -853,7 +883,8 @@ def _absorb(mesh_graph: Graph, labels: Ints, min_faces: int) -> Ints:
         while parent[root] != root:
             root = parent[root]
         piece_label[p] = piece_label[root]
-    return np.unique(piece_label[pieces], return_inverse=True)[1].ravel().astype(np.int64)
+    old, new = np.unique(piece_label[pieces], return_inverse=True)
+    return new.ravel().astype(np.int64), old.astype(np.int64)
 
 
 def _mirrored(obj: bpy.types.Object, mesh_graph: Graph, labels: Ints, named: dict[int, str]
@@ -881,12 +912,16 @@ def _mirrored(obj: bpy.types.Object, mesh_graph: Graph, labels: Ints, named: dic
     lefts = [k for k in open_ if side[k] > reach]
     rights = [k for k in open_ if side[k] < -reach]
     candidates: list[tuple[float, int, int]] = []
+    tree = KDTree(len(rights))
+    for index, right in enumerate(rights):
+        tree.insert(middle[right].tolist(), index)
+    tree.balance()
     for left in lefts:
         image = middle[left] - 2.0 * side[left] * normal
-        for right in rights:
+        for _point, index, distance in tree.find_range(image.tolist(), reach):
+            right = rights[index]
             similar = max(areas[left], areas[right]) <= _MIRROR_AREA * min(areas[left], areas[right])
-            distance = float(np.linalg.norm(middle[right] - image))
-            if named.get(left) == named.get(right) and similar and distance <= reach:
+            if named.get(left) == named.get(right) and similar:
                 candidates.append((distance, left, right))
     pairs: list[tuple[int, int]] = []
     taken: set[int] = set()
@@ -1008,12 +1043,8 @@ def auto(obj: bpy.types.Object, *, by: Sequence[str] | None = None, min_faces: i
             split = _creases(mesh_graph, crease)
         labels, named = _split(labels, named, split, by_named)
     if smallest > 0:
-        kept = _absorb(mesh_graph, labels, smallest)
-        # Each new label is one of the old ones: carry its name.
-        old_of = np.zeros(int(kept.max()) + 1, dtype=np.int64)
-        old_of[kept] = labels
-        named = {k: named[int(old)] for k, old in enumerate(old_of.tolist()) if int(old) in named}
-        labels = kept
+        labels, old_of = _absorb(mesh_graph, labels, smallest)
+        named = {k: named[old] for k, old in enumerate(old_of.tolist()) if old in named}
     areas = np.bincount(labels, mesh_graph.areas, minlength=int(labels.max()) + 1)
     pairs = _mirrored(obj, mesh_graph, labels, named) if symmetry else []
     found = _final_names(labels, named, pairs, areas)

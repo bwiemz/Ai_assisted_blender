@@ -7,6 +7,7 @@
 """Automatic parts (``agent.parts.auto``) for meshes made elsewhere: by loose piece, material, bone,
 colour, normal and curvature, cleaned up, mirrored and named."""
 
+import time
 import unittest
 from typing import Any, override
 
@@ -187,6 +188,63 @@ class AutoPartsTest(unittest.TestCase):
         self.assertEqual(found["method"], ["CONNECTIVITY", "MATERIAL", "CURVATURE"])
         self.assertEqual([p["name"] for p in found["parts"]], ["part_00"])
         self.assertEqual(attribute_names(obj), before | {parts.PART_ATTRIBUTE})
+
+    def test_auto_absorbed_piece_keeps_the_larger_name(self) -> None:
+        body = Body()
+        rig = build("Rig", ue, body)
+        spine, hand = body.slots["spine"][0], body.slots["hand_l"][0]
+        n = 6
+        verts = [(x * 0.1, 0.0, 1.0 + z * 0.1) for z in range(n + 1) for x in range(n + 1)]
+        faces = [(z * (n + 1) + x, z * (n + 1) + x + 1, (z + 1) * (n + 1) + x + 1, (z + 1) * (n + 1) + x)
+                 for z in range(n) for x in range(n)]
+        # Two faces more off the right edge, last in face order: a fragment the hand weighs most on.
+        edge = [z * (n + 1) + n for z in range(3)]
+        outer = [len(verts) + k for k in range(3)]
+        verts += [((n + 1) * 0.1, 0.0, 1.0 + z * 0.1) for z in range(3)]
+        faces += [(edge[k], outer[k], outer[k + 1], edge[k + 1]) for k in range(2)]
+        mesh = bpy.data.meshes.new("Torso")
+        mesh.from_pydata(verts, [], faces)
+        obj = bpy.data.objects.new("Torso", mesh)
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.collection.objects.link(obj)
+        obj.vertex_groups.new(name=spine).add(list(range((n + 1) ** 2)), 1.0, 'REPLACE')
+        obj.vertex_groups.new(name=hand).add(edge + outer, 1.0, 'REPLACE')
+        modifier = obj.modifiers.new("Armature", 'ARMATURE')
+        assert isinstance(modifier, bpy.types.ArmatureModifier)
+        modifier.object = rig
+        found = parts.auto(obj, by=("BONE",), min_faces=1, symmetry=False)
+        self.assertEqual(sorted(p["name"] for p in found["parts"]), ["hand_L", "torso"])
+        found = parts.auto(obj, by=("BONE",), min_faces=10, symmetry=False)
+        self.assertEqual([(p["name"], p["faces"]) for p in found["parts"]], [("torso", n * n + 2)])
+
+    def test_auto_many_parts_is_fast(self) -> None:
+        # 1,600 loose 10 x 10 patches (160,000 faces), mirrored across x = 0.
+        side = 10
+        grid = np.stack(np.meshgrid(np.arange(side + 1), np.arange(side + 1), indexing="xy"), axis=-1).reshape(-1, 2)
+        quad = np.array([(z * (side + 1) + x, z * (side + 1) + x + 1, (z + 1) * (side + 1) + x + 1,
+                          (z + 1) * (side + 1) + x) for z in range(side) for x in range(side)])
+        verts: list[np.ndarray] = []
+        faces: list[np.ndarray] = []
+        for i in range(40):  # 20 columns each side, the nearest 2 m from the plane (past its 2 % reach)
+            for j in range(40):
+                origin = np.array(((1.0 if i >= 20 else -1.0) * (2.0 + 1.2 * (i % 20)) - 0.5, j * 1.2 + 0.37 * (j % 3)))
+                points = grid * 0.1 + origin
+                faces.append(quad + len(verts) * len(grid))
+                bow = 3.0 * grid[:, 0] / side * (1.0 - grid[:, 0] / side)  # so the sheet's own plane mirrors nothing
+                verts.append(np.column_stack((points[:, 0], bow, points[:, 1])))
+        mesh = bpy.data.meshes.new("Patches")
+        mesh.from_pydata(np.concatenate(verts).tolist(), [], np.concatenate(faces).tolist())
+        obj = bpy.data.objects.new("Patches", mesh)
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.collection.objects.link(obj)
+        start = time.perf_counter()
+        found = parts.auto(obj, by=("CONNECTIVITY",), min_faces=0)
+        elapsed = time.perf_counter() - start
+        self.assertEqual(len(found["parts"]), 1600)
+        self.assertEqual(sum(1 for p in found["parts"] if p["name"].endswith("_L")), 800)
+        self.assertLess(elapsed, 8.0)
 
     def test_auto_refuses_bad_input(self) -> None:
         bm = bmesh.new()
