@@ -15,6 +15,7 @@ Never touches port 9876 (stock Blender MCP) or 9877 (an interactive blender-agen
 
 import asyncio
 import base64
+import importlib.util
 import json
 import os
 import shlex
@@ -99,9 +100,29 @@ def json_of(result: CallToolResult) -> dict[str, Any]:
     return cast("dict[str, Any]", json.loads(text_of(result)))
 
 
+def make_ledger(folder: str) -> None:
+    """
+    Create a throwaway spend ledger in ``folder``: the server's tools never create one, since
+    a recreated ledger would forget the breaker. The source tree's ledger code shares the
+    installed one's schema.
+    """
+    source = Path(__file__).resolve().parent / "spend" / "ledger.py"
+    spec = importlib.util.spec_from_file_location("smoke_spend_ledger", source)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {source}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # @dataclass looks its module up while the module runs
+    try:
+        spec.loader.exec_module(module)
+        module.Ledger(Path(folder) / "spend.sqlite", create=True)
+    finally:
+        del sys.modules[spec.name]
+
+
 async def run(port: int, checks: Checks) -> None:
     # The spend tools write to a throwaway label store, never the real ledger.
     with tempfile.TemporaryDirectory() as labels:
+        make_ledger(labels)
         await run_session(port, checks, labels)
 
 

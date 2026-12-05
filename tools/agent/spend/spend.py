@@ -26,6 +26,7 @@ import argparse
 import json
 import os
 import shutil
+import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -46,7 +47,8 @@ def _destination() -> Path:
 
 def install() -> Path:
     """
-    Copy the gate's files and the ``agent_labels`` package into ``~/BlenderAgent/install/spend``.
+    Copy the gate's files and the ``agent_labels`` package into ``~/BlenderAgent/install/spend``,
+    and create the ledger when it is missing (nothing else creates one).
 
     The first install needs no terminal; replacing an installation already there does.
 
@@ -63,6 +65,7 @@ def install() -> Path:
         shutil.copy2(HERE / name, dest / name)
     labels = HERE.parents[2] / "scripts" / "modules" / "agent_labels"
     shutil.copytree(labels, dest / "agent_labels", dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+    _ = ledger.Ledger(create=True)
     return dest
 
 
@@ -86,18 +89,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         return 0
     book = ledger.Ledger()
-    if args.command == "status":
-        print(json.dumps(book.status(), indent=2))
-    elif args.command == "history":
-        for row in book.history(args.limit):
-            print(json.dumps(row))
-    else:
-        try:
+    try:
+        if args.command == "status":
+            print(json.dumps(book.status(), indent=2))
+        elif args.command == "history":
+            for row in book.history(args.limit):
+                print(json.dumps(row))
+        else:
             book.unlock(args.reason)
-        except PermissionError as error:
-            print(error, file=sys.stderr)
-            return 2
-        print("breaker reset")
+            print("breaker reset")
+    except (PermissionError, FileNotFoundError, sqlite3.DatabaseError) as error:
+        print(error, file=sys.stderr)
+        return 2
     return 0
 
 

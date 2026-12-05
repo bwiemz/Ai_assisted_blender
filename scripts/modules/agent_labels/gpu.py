@@ -14,6 +14,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import sys
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -48,6 +49,8 @@ def _check(owner: object, timeout: object) -> None:
         raise ValueError("owner must not be empty")
     if isinstance(timeout, bool) or not isinstance(timeout, int | float):
         raise TypeError(f"timeout must be a number, not {type(timeout).__name__}")
+    if isinstance(timeout, int) and timeout > sys.float_info.max:  # the deadline's float() would overflow
+        raise ValueError(f"timeout must be a finite number of seconds, at most {sys.float_info.max:.3g}")
     if not 0.0 <= timeout < float("inf"):  # rejects NaN as well as negatives and infinity
         raise ValueError(f"timeout must be a finite number of seconds, not {timeout!r}")
 

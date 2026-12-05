@@ -13,7 +13,9 @@ reservation; anything else, any fault included, is denied. The global breaker tr
 or month cap would be passed and stays tripped until Brandon runs ``spend.py unlock`` in his
 own terminal.
 
-Stdlib only. The ledger is ``spend.sqlite`` in :func:`agent_labels.labels_dir`.
+Stdlib only. The ledger is ``spend.sqlite`` in :func:`agent_labels.labels_dir`, created once by
+``spend.py install``; a missing or unreadable ledger denies every paid call and is never
+recreated quietly, since a new one would forget the breaker and the spend so far.
 """
 
 from __future__ import annotations
@@ -77,6 +79,7 @@ CREATE TABLE IF NOT EXISTS breaker (
     id INTEGER PRIMARY KEY CHECK (id = 1), tripped INTEGER NOT NULL, reason TEXT NOT NULL, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, detail TEXT NOT NULL, at REAL NOT NULL);
 """
+_TABLES = frozenset({"reservations", "calls", "results", "breaker", "events"})
 
 
 class PolicyError(ValueError):
@@ -149,7 +152,8 @@ def input_files(tool: str, tool_input: Mapping[str, Any], prices: Mapping[str, A
                           else f"{tool} needs {key}: a local image file")
     files: list[Path] = []
     for value in values:
-        path = Path(value).expanduser() if isinstance(value, str) and value else None
+        # Not expanded: a tool that does not expand ``~`` itself would send a different file.
+        path = Path(value) if isinstance(value, str) and value else None
         if path is None or not path.is_absolute() or not path.is_file():
             raise PolicyError(f"{tool} needs {key} to name local image files by absolute path (remote URLs, task "
                               f"ids and prompts cannot be hashed or reserved), not {value!r}")
@@ -197,12 +201,12 @@ def price_usd(tool: str, tool_input: Mapping[str, Any], prices: Mapping[str, Any
         if not isinstance(textured, bool) or not isinstance(hd, bool):
             raise PolicyError(f"no price for should_texture={textured!r}, hd_texture={hd!r} on {tool}")
         if textured:
-            if resolution not in row["texture"]:
+            if not isinstance(resolution, str) or resolution not in row["texture"]:
                 raise PolicyError(f"no price for texture_resolution={resolution!r} with {model} on {tool}")
             credits += float(row["texture"][resolution])
     if "geometry" in row:
         geometry = params.pop("geometry_resolution", "standard")
-        if geometry not in row["geometry"]:
+        if not isinstance(geometry, str) or geometry not in row["geometry"]:
             raise PolicyError(f"no price for geometry_resolution={geometry!r} with {model} on {tool}")
         credits += float(row["geometry"][geometry])
     for name, value in params.items():
@@ -257,8 +261,20 @@ def _check_digest(value: object) -> None:
         raise ValueError(f"input_hash must be a SHA-256 hex digest, not {value!r}")
 
 
+def _check_tier(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):  # 2.0 would hash as 2 and pass the lookup
+        raise TypeError(f"tier must be an integer (1, 2 or 3), not {value!r}")
+    if value not in FALLBACK:
+        raise ValueError(f"tier must be 1, 2 or 3, not {value!r}")
+    return value
+
+
 def _check_usd(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float) or not 0.0 <= value < float("inf"):
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(f"est_usd must be a finite number of dollars, not {type(value).__name__}")
+    if isinstance(value, int) and value > sys.float_info.max:  # float() would overflow
+        raise ValueError(f"est_usd must be a finite number of dollars, at most {sys.float_info.max:.3g}")
+    if not 0.0 <= value < float("inf"):  # rejects NaN as well as negatives and infinity
         raise ValueError(f"est_usd must be a finite number of dollars, not {value!r}")
     return float(value)
 
@@ -277,22 +293,46 @@ class Ledger:
     :param policy: Caps and tool lists; default ``policy.json`` beside this file.
     :param prices: The price table; default ``prices.json`` beside this file.
     :param clock: Seconds since the epoch (for tests).
+    :param create: Create the database when it is missing (:func:`spend.install` does, once).
     """
 
     def __init__(self, path: Path | None = None, *, policy: Mapping[str, Any] | None = None,
-                 prices: Mapping[str, Any] | None = None, clock: Callable[[], float] = time.time) -> None:
+                 prices: Mapping[str, Any] | None = None, clock: Callable[[], float] = time.time,
+                 create: bool = False) -> None:
         self.path: Path = agent_labels.labels_dir() / "spend.sqlite" if path is None else path
         self.policy: Mapping[str, Any] = load_policy() if policy is None else policy
         self.prices: Mapping[str, Any] = load_prices() if prices is None else prices
         self.clock: Callable[[], float] = clock
+        if create:
+            conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
+            try:
+                conn.execute("PRAGMA busy_timeout=10000")
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.executescript(_SCHEMA)
+            finally:
+                conn.close()
 
     @contextmanager
     def _transaction(self) -> Generator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
+        """
+        One write transaction on the existing ledger. A missing ledger is never recreated here:
+        a new one would forget the breaker and the spend so far.
+
+        :raises FileNotFoundError: The ledger is missing.
+        :raises sqlite3.DatabaseError: The file is not a spend ledger.
+        """
+        if not self.path.is_file():
+            raise FileNotFoundError(f"the spend ledger {self.path} is missing, and a new one would forget the breaker "
+                                    f"and the spend so far: Brandon restores it, or recreates it from his terminal "
+                                    f"with the source tree's spend.py install")
+        conn = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=rw", uri=True, timeout=10.0,
+                               isolation_level=None)
         try:
             conn.execute("PRAGMA busy_timeout=10000")
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(_SCHEMA)
+            tables = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if not _TABLES <= tables:
+                raise sqlite3.DatabaseError(f"{self.path} is not a spend ledger: it lacks the "
+                                            f"{', '.join(sorted(_TABLES - tables))} tables")
             conn.execute("BEGIN IMMEDIATE")
             try:
                 yield conn
@@ -364,7 +404,9 @@ class Ledger:
         :param service: ``meshy`` or ``tripo``.
         :param tool: The MCP tool, full (``mcp__meshy__meshy_image_to_3d``) or short.
         :param input_hash: :func:`input_hash` of the call's input.
-        :param tier: 1 (hero parts), 2 (modular and midground) or 3 (filler props).
+        :param tier: 1 (hero parts), 2 (modular and midground) or 3 (filler props), fixed at the
+            asset's first reservation: a later one under another tier is refused with the first
+            tier's fallback.
         :param asset: The asset's id; for Tier 1, the hero.
         :param part: The part regenerated; required for Tier 1.
         :param loop: The polish loop asking, if any (one paid regeneration per loop).
@@ -380,8 +422,7 @@ class Ledger:
         if _spec(full, self.prices)["service"] != service:
             raise ValueError(f"service must be {_spec(full, self.prices)['service']!r} for {full}, not {service!r}")
         _check_digest(input_hash)
-        if isinstance(tier, bool) or tier not in FALLBACK:
-            raise ValueError(f"tier must be 1, 2 or 3, not {tier!r}")
+        tier = _check_tier(tier)
         asset = cast("str", _check_text(asset, "asset"))
         part = _check_text(part, "part", optional=True)
         loop = _check_text(loop, "loop", optional=True)
@@ -400,6 +441,12 @@ class Ledger:
                 return {"refused": "this input was generated before: use the cached result", "cached": cached[0]}
             if not framing_ok:
                 return {"refused": "the input image failed the framing check: fix the image and reserve again"}
+            first = conn.execute("SELECT tier FROM reservations WHERE asset = ? ORDER BY id LIMIT 1",
+                                 (asset,)).fetchone()
+            if first is not None and int(first[0]) != tier:  # another tier would buy the asset other caps
+                fixed = int(first[0])
+                return {"refused": f"{asset} was reserved as tier {fixed}; an asset's tier is fixed at its first "
+                                   f"reservation (changing it is Brandon's call)", "fallback": FALLBACK[fixed]}
             capped = self._cap_refusal(conn, tier=tier, asset=asset, loop=loop, now=now, live=True)
             if capped is not None:
                 return {"refused": capped, "fallback": FALLBACK[tier]}

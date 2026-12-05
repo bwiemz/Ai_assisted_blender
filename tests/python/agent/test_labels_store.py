@@ -65,6 +65,15 @@ class LabelsTest(unittest.TestCase):
             self.assertEqual(agent_labels.threshold(conn, "G1", "silhouette", tier="T2", kind="modular",
                                                     view="front", region="all"), 0.83)
             self.assertIsNone(agent_labels.threshold(conn, "G1", "silhouette", view="back", region="all"))
+            # View and region fall back too, and the most specific row wins (tier, then kind, view, region).
+            agent_labels.set_threshold(conn, "G1", "silhouette", 0.7)
+            self.assertEqual(agent_labels.threshold(conn, "G1", "silhouette", view="back", region="all"), 0.7)
+            self.assertEqual(agent_labels.threshold(conn, "G1", "silhouette", view="front", region="all"), 0.83)
+            agent_labels.set_threshold(conn, "G1", "silhouette", 0.75, tier="T2")
+            self.assertEqual(agent_labels.threshold(conn, "G1", "silhouette", tier="T2", view="back", region="all"),
+                             0.75)
+            self.assertEqual(agent_labels.threshold(conn, "G1", "silhouette", tier="T2", view="front",
+                                                    region="all"), 0.75)
 
             with self.assertRaisesRegex(ValueError, "verdict"):
                 agent_labels.add_label(conn, aid, "MAYBE")
@@ -78,6 +87,8 @@ class LabelsTest(unittest.TestCase):
                 agent_labels.add_pair(conn, aid, other, "C")
             with self.assertRaisesRegex(ValueError, "value"):
                 agent_labels.set_threshold(conn, "G1", "silhouette", float("nan"))
+            with self.assertRaisesRegex(ValueError, "value"):
+                agent_labels.set_threshold(conn, "G1", "silhouette", 10**400)
             with self.assertRaisesRegex(ValueError, "reason"):
                 agent_labels.enqueue(conn, aid, "later")
 
@@ -137,4 +148,6 @@ class LabelsTest(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertIn("unreal", str(result[0]))
         with self.assertRaisesRegex(ValueError, "owner"), gpu.lock(""):
+            pass
+        with self.assertRaisesRegex(ValueError, "timeout"), gpu.lock("critic", timeout=10**400):
             pass

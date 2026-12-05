@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+import sys
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -122,6 +123,8 @@ def _choice(value: object, name: str, choices: Iterable[str]) -> str:
 def _number(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise TypeError(f"{name} must be a number, not {type(value).__name__}")
+    if isinstance(value, int) and abs(value) > sys.float_info.max:  # float() would overflow
+        raise ValueError(f"{name} must be finite, at most {sys.float_info.max:.3g} in size")
     result = float(value)
     if not float("-inf") < result < float("inf"):  # rejects NaN as well as the infinities
         raise ValueError(f"{name} must be finite, not {value!r}")
@@ -343,20 +346,19 @@ def set_threshold(conn: sqlite3.Connection, gate: str, check: str, value: float,
 def threshold(conn: sqlite3.Connection, gate: str, check: str, *, tier: str = "", kind: str = "",
               view: str = "", region: str = "") -> float | None:
     """
-    The threshold for a check: the row for this tier and kind, else for the tier, else for the
-    kind, else the generic one.
+    The threshold for a check: the most specific row that matches, where a row's empty
+    ``tier``, ``kind``, ``view`` or ``region`` matches any. Specificity ranks the tier first,
+    then the kind, the view and the region: a row for this tier beats a generic-tier row for
+    this view.
 
     :returns: The value, or None when no row matches.
     """
-    tier, kind = _text(tier, "tier", empty=True), _text(kind, "kind", empty=True)
-    for t, k in ((tier, kind), (tier, ""), ("", kind), ("", "")):
-        row = conn.execute("SELECT value FROM thresholds WHERE gate=? AND \"check\"=? AND tier=? AND kind=? "
-                           "AND view=? AND region=?",
-                           (_text(gate, "gate"), _text(check, "check"), t, k, _text(view, "view", empty=True),
-                            _text(region, "region", empty=True))).fetchone()
-        if row is not None:
-            return float(row[0])
-    return None
+    key = (_text(gate, "gate"), _text(check, "check"), _text(tier, "tier", empty=True),
+           _text(kind, "kind", empty=True), _text(view, "view", empty=True), _text(region, "region", empty=True))
+    row = conn.execute("SELECT value FROM thresholds WHERE gate=? AND \"check\"=? AND tier IN (?, '') "
+                       "AND kind IN (?, '') AND view IN (?, '') AND region IN (?, '') "
+                       "ORDER BY tier = '', kind = '', view = '', region = '' LIMIT 1", key).fetchone()
+    return None if row is None else float(row[0])
 
 
 def enqueue(conn: sqlite3.Connection, asset: str, reason: str, *, sheet_id: int | None = None) -> int:

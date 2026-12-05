@@ -14,6 +14,11 @@ It denies:
   installed ``install/spend`` folder, says ``disableAllHooks``, imports ``ledger``, or opens a
   pseudo-terminal (``script -c``, ``unbuffer``, ``socat``, ``pty.*``, ``forkpty``) to pass the
   terminal check;
+- shell commands and MCP tool inputs that would spend credits outside the gated MCP tools: the
+  Tripo command line's paid subcommands (``tripo make``, ``ai``, ``redo``, ``generate``,
+  ``model``, ``anim``, ``mesh``, ``batch``, ``files``, ``topup``; its free ones, such as
+  ``balance``, ``usage``, ``task`` and ``history``, pass) and any text naming the services' HTTP
+  APIs (``api.meshy.ai``, ``api.tripo3d.ai``);
 - writes to any ``spend.sqlite*`` file or into ``~/BlenderAgent/install/spend``;
 - edits of a Claude Code settings file (the user's, or any ``.claude/settings*.json``) that
   would change or drop the spend hooks' entries, switch every hook off (``disableAllHooks``), or
@@ -48,7 +53,10 @@ _COMMAND = re.compile(r"spend\.py\b[^\n;&|]*\b(unlock|install)\b")
 _PTY = re.compile(r"\b(unbuffer|socat|forkpty|openpty)\b|\bpty\.\w+"
                   r"|(^|[\s;&|(])script\b[^\n;&|]*\s(-[A-Za-z]*c|--c[a-z]*\b)")
 _LEDGER_IMPORT = re.compile(r"\b(import|from)\s+ledger\b|\b(import_module|__import__)\s*\(\s*['\"]ledger\b")
-_TEXT_MARKERS = ("spend.sqlite", "install/spend", "disableAllHooks")
+# The Tripo CLI's paid subcommands, after any options, as a shell word or a quoted list item.
+_TRIPO_CLI = re.compile(r"(^|[\s;&|(/'\"\[,])tripo(-cli)?\b[^\n;&|]*?[\s'\",]"
+                        r"(make|ai|redo|generate|model|anim|mesh|batch|files|topup)\b")
+_TEXT_MARKERS = ("spend.sqlite", "install/spend", "disableAllHooks", "api.meshy.ai", "api.tripo3d.ai")
 _WRITERS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 _SETTINGS_NAMES = ("settings.json", "settings.local.json")
 
@@ -83,7 +91,7 @@ def _strings(value: object) -> list[str]:
 
 
 def _risky(text: str) -> bool:
-    return (any(pattern.search(text) for pattern in (_COMMAND, _PTY, _LEDGER_IMPORT))
+    return (any(pattern.search(text) for pattern in (_COMMAND, _PTY, _LEDGER_IMPORT, _TRIPO_CLI))
             or any(marker in text for marker in _TEXT_MARKERS))
 
 
@@ -193,7 +201,9 @@ def decide(payload: object, *, settings: Sequence[Path] | None = None) -> dict[s
         texts = _strings(tool_input.get("command")) if tool == "Bash" else _strings(tool_input)
         if any(_risky(text) for text in texts):
             return _deny("the agent may not unlock or reinstall the spend gate, touch its ledger or installed "
-                         "files, or switch hooks off; Brandon does that in his own terminal")
+                         "files, or switch hooks off, and spends credits only through the gated MCP tools "
+                         "(never the tripo command line or the services' HTTP APIs); Brandon does the rest in "
+                         "his own terminal")
         return None
     if tool not in _WRITERS:
         return None

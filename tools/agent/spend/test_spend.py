@@ -66,7 +66,7 @@ class SpendTest(unittest.TestCase):
         policy = ledger.load_policy()
         if caps:
             policy = {**policy, "caps": {**policy["caps"], **caps}}
-        return ledger.Ledger(policy=policy, clock=lambda: self.now)
+        return ledger.Ledger(policy=policy, clock=lambda: self.now, create=True)
 
     def image(self, name: str, suffix: str = ".png") -> str:
         path = self.folder / f"{name}{suffix}"
@@ -149,6 +149,71 @@ class SpendTest(unittest.TestCase):
         self.assertIn("loop", second["refused"])
         with self.assertRaisesRegex(ValueError, "tier"):
             self.reserve(self.image("t"), tier=4)
+        for bad in (2.0, "2", None):
+            with self.assertRaisesRegex(TypeError, "tier"):
+                self.reserve(self.image("t"), tier=bad)  # pyright: ignore[reportArgumentType] (an MCP caller's JSON)
+        with self.assertRaisesRegex(ValueError, "est_usd"):
+            _ = self.ledger.reserve("meshy", IMAGE, "0" * 64, tier=3, asset="huge", est_usd=10**400, framing_ok=True)
+
+    def test_tier_fixed_at_first_reservation(self) -> None:
+        # Re-declaring an asset's tier would buy it another tier's caps: the first reservation fixes it.
+        self.assertIn("reservation", self.reserve(self.image("a"), asset="crate"))
+        for tier, part in ((2, None), (1, "lid")):
+            moved = self.reserve(self.image(f"b{tier}"), tier=tier, asset="crate", part=part)
+            self.assertIn("tier 3", moved.get("refused", ""), moved)
+            self.assertEqual(moved.get("fallback"), "LOCAL_OR_TRIAGE", moved)
+        self.now += 3601.0  # even once that reservation has expired unused
+        later = self.reserve(self.image("c"), tier=2, asset="crate")
+        self.assertIn("tier 3", later.get("refused", ""), later)
+        self.assertIn("reservation", self.reserve(self.image("d"), asset="crate"))
+
+    def test_home_relative_input_refused(self) -> None:
+        # The ledger hashes the file it sees; a tool that does not expand ~ would send another one.
+        _ = self.image("a")
+        with mock.patch.dict(os.environ, {"HOME": str(self.folder)}):
+            with self.assertRaisesRegex(ledger.PolicyError, "absolute"):
+                _ = ledger.input_files(IMAGE, {"file_path": "~/a.png"})
+            self.assertFalse(self.ledger.consume(IMAGE, {"file_path": "~/a.png"}).allow)
+
+    def test_breaker_stops_earlier_reservations(self) -> None:
+        # A reservation made before the breaker tripped is not spent after it.
+        book = self.make(day_usd=1.0)
+        a = self.image("a")
+        self.reserve(a, tier=2, asset="wall", book=book)
+        self.assertTrue(book.consume(IMAGE, {"file_path": a}).allow)  # $0.60 of the day's $1.00
+        c = self.image("c")
+        self.assertIn("reservation", self.reserve(c, tier=2, asset="arch", book=book, ai_model="meshy-6-lite",
+                                                  should_texture=False))  # $0.10
+        tripped = self.reserve(self.image("d"), tier=2, asset="door", book=book)  # $0.60 more passes $1.00
+        self.assertEqual(tripped.get("fallback"), "BLOCKED_UNTIL_UNLOCK", tripped)
+        late = book.consume(IMAGE, {"file_path": c, "ai_model": "meshy-6-lite", "should_texture": False})
+        self.assertFalse(late.allow)
+        self.assertIn("breaker", late.reason)
+
+    def test_missing_ledger_denies(self) -> None:
+        # A missing ledger is never quietly recreated: a new one would forget the breaker and the
+        # day's spend. Only Brandon recreates it, from his terminal.
+        a = self.image("a")
+        self.reserve(a)
+        path = agent_labels.labels_dir() / "spend.sqlite"
+        for suffix in ("", "-wal", "-shm"):
+            path.with_name(path.name + suffix).unlink(missing_ok=True)
+        payload = {"tool_name": IMAGE, "tool_input": {"file_path": a}}
+        out = hook.decide(payload)
+        assert out is not None
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("missing", out["hookSpecificOutput"]["permissionDecisionReason"])
+        with self.assertRaisesRegex(FileNotFoundError, "missing"):
+            _ = self.reserve(self.image("b"))
+        with self.assertRaisesRegex(FileNotFoundError, "missing"):
+            _ = self.ledger.status()
+        self.assertFalse(path.exists())
+        path.write_bytes(b"")  # an empty file reads as a database with no tables: denied, and left as it is
+        out = hook.decide(payload)
+        assert out is not None
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("DatabaseError", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(path.stat().st_size, 0)
 
     def test_cap_fallbacks(self) -> None:
         self.reserve(self.image("a"), asset="crate")
@@ -239,6 +304,10 @@ class SpendTest(unittest.TestCase):
             self.assertTrue(self.ledger.consume(tool, {}).allow, tool)
         with self.assertRaisesRegex(ValueError, "price"):
             ledger.price_usd(IMAGE, {"file_path": a, "ai_model": "meshy-6", "geometry_resolution": "2k"})
+        for name in ("texture_resolution", "geometry_resolution"):  # an MCP caller may send any JSON
+            with self.assertRaisesRegex(ValueError, name):
+                _ = ledger.price_usd(IMAGE, {"file_path": a, name: ["2k"]})
+            self.assertFalse(self.ledger.consume(IMAGE, {"file_path": a, name: {"2k": 1}}).allow)
 
     def test_prices(self) -> None:
         a = self.image("a")
@@ -262,6 +331,7 @@ class SpendTest(unittest.TestCase):
     def test_hook_fails_closed(self) -> None:
         a = self.image("a")
         payload = {"tool_name": IMAGE, "tool_input": {"file_path": a}}
+        self.reserve(a)  # a live reservation: only the faults below stop the call
         with mock.patch.object(ledger.Ledger, "consume", side_effect=RuntimeError("boom")):
             out = hook.decide(payload)
         assert out is not None
@@ -271,6 +341,7 @@ class SpendTest(unittest.TestCase):
         out = hook.decide(payload)
         assert out is not None
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("DatabaseError", out["hookSpecificOutput"]["permissionDecisionReason"])
         # Garbage on stdin is a deny too, never a crash that lets the call through.
         printed = io.StringIO()
         with mock.patch.object(sys, "stdin", io.StringIO("{not json")), redirect_stdout(printed):
@@ -353,6 +424,14 @@ class SpendTest(unittest.TestCase):
             {"tool_name": "Bash", "tool_input": {"command": "python3 -c 'import os; os.forkpty()'"}},
             {"tool_name": "Bash", "tool_input": {"command": "python3 -c \"__import__('ledger')\""}},
             {"tool_name": "Bash", "tool_input": {"command": "python3 -c \"importlib.import_module('ledger')\""}},
+            # The Tripo command line, and the services' HTTP APIs, spend credits outside the MCP hook.
+            {"tool_name": "Bash", "tool_input": {"command": "tripo make /x/a.png"}},
+            {"tool_name": "Bash", "tool_input": {"command": "tripo --json make x"}},
+            {"tool_name": "Bash", "tool_input": {"command": "~/.local/bin/tripo mesh decimate x"}},
+            {"tool_name": "Bash", "tool_input": {"command": "npx tripo-cli ai 'a crate'"}},
+            {"tool_name": "Bash", "tool_input": {"command": "cd /tmp && tripo topup"}},
+            {"tool_name": "Bash", "tool_input": {"command": "curl -X POST https://api.meshy.ai/openapi/v1/image-to-3d"}},
+            {"tool_name": "Bash", "tool_input": {"command": "curl https://api.tripo3d.ai/v2/openapi/task"}},
             # Nesting too deep for Python's parser must not let the guard fail open on a settings file.
             {"tool_name": "Write", "tool_input": {"file_path": str(settings),
                                                   "content": "{\"x\": " + "[" * 100000 + "]" * 100000 + "}"}},
@@ -379,6 +458,10 @@ class SpendTest(unittest.TestCase):
             {"tool_name": "Write", "tool_input": {"file_path": str(project), "content": "{\"model\": \"opus\"}"}},
             {"tool_name": blender, "tool_input": {"code": "import bpy\nbpy.ops.mesh.primitive_cube_add()"}},
             {"tool_name": "mcp__meshy__meshy_check_balance", "tool_input": {}},
+            {"tool_name": "Bash", "tool_input": {"command": "tripo balance"}},
+            {"tool_name": "Bash", "tool_input": {"command": "tripo --json usage"}},
+            {"tool_name": "Bash", "tool_input": {"command": "tripo task get abc && tripo history"}},
+            {"tool_name": "Bash", "tool_input": {"command": "git commit -m 'spend: price tripo_make'"}},
         ]
         for payload in allowed:
             self.assertIsNone(guard.decide(payload, settings=protected), payload)
