@@ -19,7 +19,8 @@ becomes a montage ``AM_<name>`` with a section per step, through the plugin's ``
 (5.9's Python can make a montage but not give it sections), or the script says the plugin is needed.
 
 ``sequence_script`` is the one ``agent.cinematic.export_sequence`` writes: it builds a Level Sequence
-from the sequence file beside it.
+from the sequence file beside it. ``layout_script`` is the one ``agent.export.layout.export_layout``
+writes: it places a level's instances as Hierarchical Instanced Static Mesh components.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-__all__ = ("sequence_script", "unreal_script")
+__all__ = ("layout_script", "sequence_script", "unreal_script")
 
 # Unreal's Python API (5.x) as documented; the script is generated and compiled here, not run.
 _TEMPLATE = '''"""
@@ -756,3 +757,83 @@ def sequence_script(name: str, file: str, folder: str) -> str:
     # One pass, so nothing a value holds is taken for a placeholder.
     return re.sub(r"@(ASSET_REPR|ASSET|FOLDER|FILE_REPR|FILE)@", lambda match: values[match.group(1)],
                   _SEQUENCE_TEMPLATE)
+
+# Unreal's Python API (5.9) as read from its source (SubobjectDataSubsystem, InstancedStaticMeshComponent).
+_LAYOUT_TEMPLATE = '''"""
+Place the instances of @FILE@ (beside this script) in the open Unreal level: per cell of its grid
+an actor @NAME@_<x>_<y> at the cell's corner, holding one Hierarchical Instanced Static Mesh
+component per asset with an instance per placement. Each asset's static mesh loads from the path
+the layout's "content" names, where that asset's own import script (beside its manifest, written
+by Blender's agent.export.export_asset) puts it: import the assets first. Written by Blender's
+agent.export.layout.export_layout. Run it in the Unreal Editor (Python Editor Script Plugin
+enabled): py "<this file>". Run again, it places them again: delete the earlier actors first.
+"""
+
+import unreal
+
+NAME = @NAME_REPR@
+LAYOUT = @LAYOUT@
+
+
+def _component(subsystem, root, mesh):
+    """A Hierarchical Instanced Static Mesh component showing ``mesh``, added under ``root``."""
+    library = unreal.SubobjectDataBlueprintFunctionLibrary
+    params = unreal.AddNewSubobjectParams(parent_handle=root,
+                                          new_class=unreal.HierarchicalInstancedStaticMeshComponent)
+    handle, reason = subsystem.add_new_subobject(params)
+    if not library.is_handle_valid(handle):
+        raise RuntimeError("%s: no component added for %s (%s)" % (NAME, mesh.get_name(), reason))
+    component = library.get_object(library.get_data(handle))
+    component.set_static_mesh(mesh)
+    return component
+
+
+def _transform(placement):
+    moved = placement["transform"]
+    x, y, z, w = moved["rotation"]
+    return unreal.Transform(location=unreal.Vector(*moved["location"]), rotation=unreal.Quat(x, y, z, w).rotator(),
+                            scale=unreal.Vector(*moved["scale"]))
+
+
+def main():
+    meshes = {}
+    for asset, path in sorted(LAYOUT["content"].items()):
+        meshes[asset] = unreal.EditorAssetLibrary.load_asset(path)
+        if meshes[asset] is None:
+            unreal.log_warning("%s: %s is not in the project: run %s's import script first; its instances "
+                               "are left out" % (NAME, path, asset))
+    cells = {}
+    for placement in LAYOUT["placements"]:
+        if meshes.get(placement["asset"]) is not None:
+            cells.setdefault(tuple(placement["cell"]), {}).setdefault(placement["asset"], []).append(
+                _transform(placement))
+    origins = {tuple(cell["cell"]): cell["origin"] for cell in LAYOUT["cells"]}
+    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    subsystem = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
+    placed = 0
+    for cell in sorted(cells):
+        origin = unreal.Vector(*origins[cell])
+        actor = actors.spawn_actor_from_class(unreal.Actor, origin)
+        actor.set_actor_label("%s_%d_%d" % (NAME, cell[0], cell[1]))
+        root = subsystem.k2_gather_subobject_data_for_instance(actor)[0]
+        components = {asset: _component(subsystem, root, meshes[asset]) for asset in sorted(cells[cell])}
+        actor.set_actor_location(origin, False, False)  # the first component became its root
+        for asset, component in components.items():
+            component.add_instances(cells[cell][asset], False, True)  # world-space transforms
+            placed += len(cells[cell][asset])
+    unreal.log("%s: placed %d instances in %d cells" % (NAME, placed, len(cells)))
+
+
+main()
+'''
+
+
+def layout_script(layout: Mapping[str, Any], file_name: str, name: str) -> str:
+    """The Unreal Editor script placing ``layout`` (``agent.export.layout``'s, written as
+    ``file_name``), whose actors are named ``<name>_<x>_<y>``, as text."""
+    values = {
+        "FILE": file_name,
+        "NAME_REPR": repr(name),
+        "LAYOUT": pprint.pformat(dict(layout), width=100, sort_dicts=False),
+    }
+    return re.sub(r"@(FILE|NAME_REPR|LAYOUT)@", lambda match: values[match.group(1)], _LAYOUT_TEMPLATE)

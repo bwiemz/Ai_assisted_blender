@@ -8,12 +8,13 @@ texture sizes) with safe fixes, LOD chains, simple collision (convex decompositi
 capsule) and sockets, named and laid out as Unreal, Unity and Godot import them; engine exports
 (FBX or glTF with the engine's units and axes, LOD and action files, texture sets, a manifest and
 an Unreal import script) verified by reading the files back; MaterialX materials. ``hlod``
-merges a cluster of objects into one baked proxy mesh.
+merges a cluster of objects into one baked proxy mesh, ``impostor`` draws octahedral impostor
+atlases and their card, and ``layout`` writes where a level's instances go.
 """
 
 from __future__ import annotations
 
-from . import hlod
+from . import hlod, impostor, layout
 from .checks import MAX_INFLUENCES, TARGETS, UE_ROOT, Issue, check, fix
 from .collision import COLLISION_KINDS, add_socket, make_collision
 from .engines import EXPORT_SETTINGS, MANIFEST_FORMAT, export_asset, to_engine, verify
@@ -35,6 +36,8 @@ __all__ = (
     "export_materialx",
     "fix",
     "hlod",
+    "impostor",
+    "layout",
     "lod_record",
     "make_collision",
     "make_lods",

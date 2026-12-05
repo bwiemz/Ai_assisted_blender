@@ -30,7 +30,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Euler, Matrix, Vector
 
-from ._numbers import finite, shown, whole
+from ._numbers import finite, number, shown, whole
 from ._posing import posing
 from ._result import returns
 from .image import grid as _image_grid
@@ -577,7 +577,7 @@ class GBuffer:
 
 
 def gbuffer(objects: Iterable[bpy.types.Object | str], view: str = "front", *, size: int = 384,
-            attributes: Sequence[str] = ()) -> GBuffer:
+            attributes: Sequence[str] = (), direction: Sequence[float] | None = None) -> GBuffer:
     """
     The visibility buffer of one view of the evaluated objects, framed as ``view_pixels`` frames
     them, for shading on the CPU (``toon.shade``) or reading mesh values per pixel. The scene is
@@ -587,16 +587,45 @@ def gbuffer(objects: Iterable[bpy.types.Object | str], view: str = "front", *, s
     :param size: Width and height in pixels, 32 to 4096.
     :param attributes: Attribute names to keep for ``GBuffer.attribute`` (point, corner or face
         domain; numbers, vectors or colours). A mesh without one simply has none.
+    :param direction: Instead of ``view``, any view: the direction from the objects to the camera
+        (x, y, z, any length but 0), framed alike. Up is +Z, or, looking straight down (up), +Y
+        (-Y), as the named views have it: ``(0, -1, 0)`` draws as ``"front"`` does.
     :raises ValueError: For an attribute ``GBuffer.attribute`` cannot read (an edge domain, a
-        matrix, ...).
+        matrix, ...), or a direction of length 0.
     """
     size = _check_size(size)
     names = cast(object, attributes)  # callers send any JSON
     if isinstance(names, str) or not isinstance(names, Sequence) or \
             not all(isinstance(n, str) for n in names):
         raise TypeError(f"attributes must be a list of attribute names, not {attributes!r}")
-    objs, depsgraph, view_matrix, projection = _frame(objects, view, None)
+    if direction is None:
+        objs, depsgraph, view_matrix, projection = _frame(objects, view, None)
+    else:
+        towards = _direction(direction)
+        objs = _resolve(objects)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        centre, radius = _world_bounds(objs, depsgraph)
+        view_matrix, projection = _look(towards, _up_for(towards), centre, radius)
     return _draw_gbuffer(objs, depsgraph, view_matrix, projection, size, attributes)
+
+
+def _direction(direction: object) -> Vector:
+    """``direction`` as a unit vector, else an error naming it."""
+    if isinstance(direction, str) or not isinstance(direction, Sequence) or len(direction) != 3:
+        raise TypeError(f"direction must be 3 numbers (x, y, z), not {shown(direction)}")
+    values = [number(value, "direction") for value in direction]
+    towards = Vector(values)
+    if towards.length == 0.0:
+        raise ValueError("direction must not be 0: give the direction from the objects to the camera")
+    return towards.normalized()
+
+
+def _up_for(towards: Vector) -> Vector:
+    """The up the named views use for a camera looking back along ``towards``: +Z, or +Y looking
+    straight down and -Y straight up."""
+    if abs(towards.x) <= 1e-12 and abs(towards.y) <= 1e-12:
+        return Vector((0.0, 1.0 if towards.z > 0.0 else -1.0, 0.0))
+    return Vector((0.0, 0.0, 1.0))
 
 
 def _draw_gbuffer(objs: Sequence[bpy.types.Object], depsgraph: bpy.types.Depsgraph, view_matrix: Matrix,
