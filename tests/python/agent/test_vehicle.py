@@ -1,0 +1,318 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""Vehicles (``agent.vehicle``): wheels found on a model, a rig for an engine's wheeled vehicle,
+and the numbers its setup needs."""
+
+import math
+import unittest
+from typing import Any, cast, override
+
+import bpy
+import numpy as np
+import numpy.typing as npt
+from agent import shapes, vehicle
+from mathutils import Matrix, Vector
+
+Floats = npt.NDArray[np.float64]
+
+RADIUS = 0.33
+WIDTH = 0.22
+#: Wheel centres (x, y) of the test car, which faces -Y: its left is +X.
+CENTRES = {"FL": (0.85, -1.35), "FR": (-0.85, -1.35), "RL": (0.85, 1.35), "RR": (-0.85, 1.35)}
+#: Its six-wheeled version adds a middle axle.
+MIDDLE = {"ML": (0.85, 0.2), "MR": (-0.85, 0.2)}
+RIGHT = np.array((-1.0, 0.0, 0.0))  # the car's right (facing -Y, Z up)
+
+
+def mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
+    return cast(bpy.types.Mesh, obj.data)
+
+
+def wheel(slot: str, x: float, y: float) -> bpy.types.Object:
+    """A tube wheel along X, its centre at (x, y, RADIUS)."""
+    return shapes.tube([(x - 0.5 * WIDTH, y, RADIUS), (x + 0.5 * WIDTH, y, RADIUS)], RADIUS, sides=24, cap="NGON",
+                       name=f"Wheel{slot}")
+
+
+def car(centres: dict[str, tuple[float, float]] = CENTRES) -> list[bpy.types.Object]:
+    """The test car: a closed box body 1.8 x 4.2 x 1.2 m from z 0.3, and tube wheels."""
+    def section(z: float) -> list[tuple[float, float, float]]:
+        return [(-0.9, -2.1, z), (0.9, -2.1, z), (0.9, 2.1, z), (-0.9, 2.1, z)]
+
+    body = shapes.loft([section(0.3), section(1.5)], name="Body")
+    return [body, *(wheel(slot, x, y) for slot, (x, y) in centres.items())]
+
+
+def joined(parts: list[bpy.types.Object], name: str = "Car") -> bpy.types.Object:
+    """``parts`` (all at the origin) as one mesh of loose parts; the parts are removed."""
+    points: list[list[float]] = []
+    faces: list[list[int]] = []
+    for part in parts:
+        mesh = mesh_of(part)
+        start = len(points)
+        co = np.zeros(len(mesh.vertices) * 3)
+        mesh.vertices.foreach_get("co", co)
+        corners = np.zeros(len(mesh.loops), dtype=np.int64)
+        mesh.loops.foreach_get("vertex_index", corners)
+        totals = np.zeros(len(mesh.polygons), dtype=np.int64)
+        mesh.polygons.foreach_get("loop_total", totals)
+        points.extend(co.reshape(-1, 3).tolist())
+        faces.extend((face + start).tolist() for face in np.split(corners, np.cumsum(totals)[:-1]))
+        bpy.data.objects.remove(part)
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(points, [], faces)
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    return obj
+
+
+def prism_volume() -> float:
+    """A 24-sided tube wheel's volume."""
+    return 12.0 * RADIUS ** 2 * math.sin(math.radians(15.0)) * WIDTH
+
+
+def weights(obj: bpy.types.Object, group: str) -> Floats:
+    """Each vertex's weight in ``group`` (0 where it is not in it)."""
+    index = obj.vertex_groups[group].index
+    found = np.zeros(len(mesh_of(obj).vertices))
+    for vert in mesh_of(obj).vertices:
+        for element in vert.groups:
+            if element.group == index:
+                found[vert.index] = element.weight
+    return found
+
+
+def evaluated(obj: bpy.types.Object) -> Floats:
+    """``obj``'s evaluated vertices in world space."""
+    source = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = source.to_mesh()
+    assert mesh is not None
+    try:
+        co = np.zeros(len(mesh.vertices) * 3)
+        mesh.vertices.foreach_get("co", co)
+    finally:
+        source.to_mesh_clear()
+    world = np.array(obj.matrix_world, dtype=np.float64)
+    return co.reshape(-1, 3) @ world[:3, :3].T + world[:3, 3]
+
+
+class VehicleTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def assert_wheels(self, found: list[dict[str, Any]], centres: dict[str, Floats], right: Floats) -> None:
+        self.assertEqual(sorted(w["slot"] for w in found), sorted(centres))
+        for item in found:
+            self.assertEqual(set(item), {"part", "center", "radius", "width", "axle", "slot"})
+            np.testing.assert_allclose(item["center"], centres[item["slot"]], atol=1e-3)
+            self.assertAlmostEqual(item["radius"], RADIUS, delta=1e-3)
+            self.assertAlmostEqual(item["width"], WIDTH, delta=1e-3)
+            axle = np.array(item["axle"])
+            self.assertAlmostEqual(float(np.linalg.norm(axle)), 1.0, places=6)
+            # Every axle points to the vehicle's right, within 1 degree.
+            self.assertGreater(float(axle @ right), math.cos(math.radians(1.0)))
+
+    def test_find_four_wheels(self) -> None:
+        centres = {slot: np.array((x, y, RADIUS)) for slot, (x, y) in CENTRES.items()}
+        parts = car()
+        found = vehicle.find_wheels(parts)
+        self.assert_wheels(found, centres, RIGHT)
+        self.assertEqual({w["slot"]: w["part"] for w in found}, {slot: f"Wheel{slot}" for slot in CENTRES})
+        self.assertEqual(vehicle.find_wheels(["Body", "WheelFL", "WheelFR", "WheelRL", "WheelRR"]), found)
+        # One mesh of loose parts: the same wheels.
+        one = joined(parts)
+        self.assert_wheels(vehicle.find_wheels(one), centres, RIGHT)
+        # Facing +Y instead: front and back, left and right swap.
+        flipped = vehicle.find_wheels(one, forward=(0.0, 1.0, 0.0))
+        swap = {"FL": "RR", "FR": "RL", "RL": "FR", "RR": "FL"}
+        self.assert_wheels(flipped, {swap[slot]: centre for slot, centre in centres.items()}, -RIGHT)
+        # Six wheels: a middle axle.
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        six = car({**CENTRES, **MIDDLE})
+        middle = {slot: np.array((x, y, RADIUS)) for slot, (x, y) in {**CENTRES, **MIDDLE}.items()}
+        self.assert_wheels(vehicle.find_wheels(six), middle, RIGHT)
+        # A disc high up (a steering wheel) and a flat box are not wheels.
+        _ = shapes.tube([(0.4, -0.6, 1.1), (0.4, -0.65, 1.1)], 0.18, sides=24, cap="NGON", name="Steering")
+        self.assertEqual(len(vehicle.find_wheels(list(bpy.data.objects))), 6)
+
+    def test_find_wheels_refuses(self) -> None:
+        parts = car()
+        cases: list[tuple[Any, dict[str, Any], str]] = [
+            ("Body", {}, "obj_or_parts"), ([parts[0], 3], {}, "obj_or_parts"), (["Missing"], {}, "obj_or_parts"),
+            ([], {}, "obj_or_parts"), (parts, {"forward": (0.0, 0.0, 1.0)}, "forward"),
+            (parts, {"forward": "ahead"}, "forward"), (parts, {"forward": (1.0, 0.0, 0.0)}, "forward"),
+        ]
+        for value, options, message in cases:
+            with self.subTest(value=value, options=options), self.assertRaisesRegex((TypeError, ValueError), message):
+                _ = vehicle.find_wheels(value, **options)
+        # Three wheels cannot be slotted: the error says what was found.
+        bpy.data.objects.remove(bpy.data.objects["WheelRR"])
+        with self.assertRaisesRegex(ValueError, "3 wheels"):
+            _ = vehicle.find_wheels(list(bpy.data.objects))
+        self.assertEqual(vehicle.find_wheels([bpy.data.objects["Body"]]), [])  # none at all
+
+    def test_rig_weights(self) -> None:
+        parts = car()
+        door = shapes.loft([[(0.9, -0.8, z), (0.95, -0.8, z), (0.95, 0.4, z), (0.9, 0.4, z)] for z in (0.5, 1.2)],
+                           name="Door")
+        objects = len(bpy.data.objects)
+        armature = vehicle.rig(parts, doors=[door])
+        self.assertEqual(armature.type, 'ARMATURE')
+        self.assertEqual(armature.name, "Body_Rig")
+        self.assertEqual(len(bpy.data.objects), objects + 1)
+        bones = cast(bpy.types.Armature, armature.data).bones
+        self.assertEqual(sorted(b.name for b in bones),
+                         sorted(["root", "body", "wheel_FL", "wheel_FR", "wheel_RL", "wheel_RR", "door_0"]))
+        parent = bones["body"].parent
+        self.assertEqual(None if parent is None else parent.name, "root")
+        world = np.array(armature.matrix_world, dtype=np.float64)
+
+        def at(point: Any) -> Floats:
+            return np.array(point, dtype=np.float64) @ world[:3, :3].T + world[:3, 3]
+
+        for slot, (x, y) in CENTRES.items():
+            bone = bones[f"wheel_{slot}"]
+            np.testing.assert_allclose(at(bone.head_local), (x, y, RADIUS), atol=1e-3)
+            axis = at(bone.tail_local) - at(bone.head_local)
+            self.assertGreater(float(axis @ RIGHT) / float(np.linalg.norm(axis)), math.cos(math.radians(1.0)))
+        # The door's hinge: its forward-most outer vertical edge, bottom to top.
+        np.testing.assert_allclose(at(bones["door_0"].head_local), (0.95, -0.8, 0.5), atol=1e-3)
+        np.testing.assert_allclose(at(bones["door_0"].tail_local), (0.95, -0.8, 1.2), atol=1e-3)
+        # Each part is weighted 1.0 to its bone alone.
+        for part, group in ((parts[0], "body"), *((parts[i + 1], f"wheel_{s}") for i, s in enumerate(CENTRES)),
+                            (door, "door_0")):
+            with self.subTest(part=part.name):
+                self.assertIs(part.parent, armature)
+                self.assertTrue(any(isinstance(m, bpy.types.ArmatureModifier) and m.object is armature for m in part.modifiers))
+                np.testing.assert_array_equal(weights(part, group), 1.0)
+                for other in part.vertex_groups:
+                    if other.name != group:
+                        np.testing.assert_array_equal(weights(part, other.name), 0.0)
+        # Parenting kept every part where it was; spinning a wheel bone turns that wheel only.
+        before = {part.name: evaluated(part) for part in [*parts, door]}
+        for part in [*parts, door]:
+            np.testing.assert_allclose(evaluated(part), before[part.name], atol=1e-5)
+        assert armature.pose is not None
+        pose = armature.pose.bones["wheel_FL"]
+        pose.rotation_mode = 'XYZ'
+        pose.rotation_euler = (0.0, math.radians(90.0), 0.0)  # about the bone's own axis: the axle
+        bpy.context.view_layer.update()
+        spun = evaluated(parts[1])
+        self.assertGreater(float(np.abs(spun - before["WheelFL"]).max()), 0.1)
+        np.testing.assert_allclose(spun.mean(axis=0), before["WheelFL"].mean(axis=0), atol=1e-4)
+        np.testing.assert_allclose(np.linalg.norm(spun - (0.85, -1.35, RADIUS), axis=1),
+                                   np.linalg.norm(before["WheelFL"] - (0.85, -1.35, RADIUS), axis=1), atol=1e-5)
+        for part in [parts[0], *parts[2:], door]:
+            np.testing.assert_allclose(evaluated(part), before[part.name], atol=1e-5)
+        # One mesh of loose parts is weighted part by part.
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        one = joined(car())
+        rig = vehicle.rig(one, name="Single")
+        self.assertEqual(rig.name, "Single")
+        co = evaluated(one)
+        wheeled = np.zeros(len(co), dtype=bool)
+        for slot, (x, y) in CENTRES.items():
+            near = np.linalg.norm(co[:, [0, 1]] - (x, y), axis=1) < RADIUS + WIDTH
+            low = co[:, 2] <= 2.0 * RADIUS + 1e-6
+            inside = near & low & (np.abs(co[:, 0] - x) <= 0.5 * WIDTH + 1e-6)
+            np.testing.assert_array_equal(weights(one, f"wheel_{slot}") == 1.0, inside, slot)
+            wheeled |= inside
+        np.testing.assert_array_equal(weights(one, "body") == 1.0, ~wheeled)
+
+    def test_rig_refuses(self) -> None:
+        parts = car()
+        objects, armatures = len(bpy.data.objects), len(bpy.data.armatures)
+        groups = {part.name: len(part.vertex_groups) for part in parts}
+        good = vehicle.find_wheels(parts)
+        cases: list[tuple[dict[str, Any], str]] = [
+            ({"wheels": [{**good[0], "radius": -1.0}, *good[1:]]}, "wheels"),
+            ({"wheels": [{**good[0], "slot": "XX"}, *good[1:]]}, "wheels"),
+            ({"wheels": [good[0], good[0], *good[2:]]}, "wheels"),  # a slot twice
+            ({"wheels": [{**good[0], "center": "here"}, *good[1:]]}, "wheels"),
+            ({"doors": [parts[1]]}, "doors"),  # a wheel is no door
+            ({"doors": ["Missing"]}, "doors"),
+            ({"name": ""}, "name"),
+        ]
+        for options, message in cases:
+            with self.subTest(options=options), self.assertRaisesRegex((TypeError, ValueError), message):
+                _ = vehicle.rig(parts, **options)
+        with self.assertRaisesRegex(ValueError, "wheels"):  # none found: say how to rig one without
+            _ = vehicle.rig([parts[0]])
+        # Nothing was made or changed.
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.armatures)), (objects, armatures))
+        self.assertEqual({part.name: len(part.vertex_groups) for part in parts}, groups)
+        self.assertTrue(all(part.parent is None and not part.modifiers for part in parts))
+        # A vehicle without wheels is rigged when asked for in so many words; a re-rig names the Blender way.
+        boat = vehicle.rig([parts[0]], wheels=[])
+        self.assertEqual(sorted(b.name for b in cast(bpy.types.Armature, boat.data).bones), ["body", "root"])
+        again = vehicle.rig(parts)
+        self.assertEqual(again.name, "Body_Rig.001")
+        self.assertEqual(sum(m.type == 'ARMATURE' for m in parts[0].modifiers), 1)  # moved on, not stacked
+        self.assertIs(parts[0].parent, again)
+
+    def test_report_wheelbase(self) -> None:
+        parts = car()
+        report = vehicle.report(vehicle.rig(parts), density=150.0)
+        self.assertEqual(set(report), {"wheelbase", "track_front", "track_rear", "wheel_radius", "wheel_width", "mass",
+                                       "center_of_mass"})
+        self.assertAlmostEqual(report["wheelbase"], 2.7, delta=1e-3)
+        self.assertAlmostEqual(report["track_front"], 1.7, delta=1e-3)
+        self.assertAlmostEqual(report["track_rear"], 1.7, delta=1e-3)
+        self.assertAlmostEqual(report["wheel_radius"], RADIUS, delta=1e-3)
+        self.assertAlmostEqual(report["wheel_width"], WIDTH, delta=1e-3)
+        body = 1.8 * 4.2 * 1.2
+        volume = body + 4.0 * prism_volume()
+        self.assertAlmostEqual(report["mass"], volume * 150.0, delta=1e-3 * volume * 150.0)
+        height = (body * 0.9 + 4.0 * prism_volume() * RADIUS) / volume
+        np.testing.assert_allclose(report["center_of_mass"], (0.0, 0.0, height), atol=1e-3)
+        self.assertAlmostEqual(vehicle.report(bpy.data.objects["Body_Rig"], density=300.0)["mass"],
+                               2.0 * report["mass"], delta=1e-6 * report["mass"])
+        refused: list[tuple[Any, dict[str, Any], str]] = [
+            (parts[0], {}, "armature"), ("Body_Rig", {"density": 0.0}, "density"),
+            ("Body_Rig", {"density": "heavy"}, "density"),
+        ]
+        for value, options, message in refused:
+            with self.subTest(value=value, options=options), self.assertRaisesRegex((TypeError, ValueError), message):
+                _ = vehicle.report(value if not isinstance(value, str) else bpy.data.objects[value], **options)
+        plain = bpy.data.objects.new("Plain", bpy.data.armatures.new("Plain"))
+        with self.assertRaisesRegex(ValueError, "armature"):
+            _ = vehicle.report(plain)
+
+    def test_rig_rotated_car(self) -> None:
+        parts = car()
+        straight = vehicle.report(vehicle.rig(parts))
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        parts = car()
+        pivot = bpy.data.objects.new("Pivot", None)
+        bpy.context.collection.objects.link(pivot)
+        pivot.location = (5.0, 2.0, 0.0)
+        pivot.rotation_euler = (0.0, 0.0, math.radians(30.0))
+        for part in parts:
+            part.parent = pivot
+        bpy.context.view_layer.update()
+        turn = Matrix.Rotation(math.radians(30.0), 3, 'Z')
+        centres = {slot: np.array((turn @ Vector((x, y, RADIUS)))[:]) + (5.0, 2.0, 0.0)
+                   for slot, (x, y) in CENTRES.items()}
+        right = np.array((turn @ Vector(RIGHT.tolist()))[:])
+        found = vehicle.find_wheels(parts)
+        self.assert_wheels(found, centres, right)
+        armature = vehicle.rig(parts, wheels=found)
+        self.assertIs(armature.parent, pivot)  # the rig takes the parts' place in the hierarchy
+        world = np.array(armature.matrix_world, dtype=np.float64)
+        for slot, centre in centres.items():
+            head = np.array(cast(bpy.types.Armature, armature.data).bones[f"wheel_{slot}"].head_local)
+            np.testing.assert_allclose(head @ world[:3, :3].T + world[:3, 3], centre, atol=1e-3)
+        turned = vehicle.report(armature)
+        for key in ("wheelbase", "track_front", "track_rear", "wheel_radius", "wheel_width", "mass"):
+            self.assertAlmostEqual(turned[key], straight[key], delta=1e-3 * max(1.0, abs(straight[key])), msg=key)
+        # In the rig's own space the centre of mass is where the straight car's is.
+        np.testing.assert_allclose(turned["center_of_mass"], straight["center_of_mass"], atol=1e-3)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

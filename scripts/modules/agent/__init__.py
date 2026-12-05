@@ -69,6 +69,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``rocks``       faceted rocks: a hull chiselled by planar cuts, soft normals, box-mapped UVs
 - ``water``       rivers on a heightfield: a course traced down its flow, a water surface, flow and shore maps
 - ``gameplay``    gameplay metadata: ledges, climbable walls, grapple points, vaults, tags, engine export
+- ``vehicle``     wheeled vehicles: wheels found on a model, a rig with wheel and door bones, engine setup numbers
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -142,6 +143,7 @@ if TYPE_CHECKING:
     from . import usd as usd
     from . import uv as uv
     from . import variants as variants
+    from . import vehicle as vehicle
     from . import vfx as vfx
     from . import water as water
     from . import wrangle as wrangle
@@ -204,6 +206,7 @@ SUBMODULES: tuple[str, ...] = (
     "rocks",
     "water",
     "gameplay",
+    "vehicle",
 )
 
 
