@@ -10,7 +10,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, override
+from typing import Any, cast, override
 
 import bpy
 import numpy as np
@@ -90,6 +90,33 @@ class AtlasTest(unittest.TestCase):
             _ = image.atlas(cells, origin="UP")
         with self.assertRaisesRegex(ValueError, "missing"):
             _ = image.atlas({"missing": "/no/such/file.png"}, origin="BOTTOM")
+
+    def test_saved_atlas_keeps_its_colours(self) -> None:
+        """A saved atlas of eye cells (linear colours) is a colour texture, which Blender and
+        Unreal read as sRGB: an eye that loads the file looks as one given the sheet does (gap
+        list 5's Phase B review, Ie: the file held the linear values, so it read darker)."""
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        cells = expressions.eye_cells(64)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "atlas.png"
+            sheet, _ = image.atlas({"NORMAL": cells["NORMAL"]}, columns=1, cell_size=64, origin="BOTTOM",
+                                   filepath=str(path), srgb=True)
+            raw = image.read(path, origin="BOTTOM")
+            np.testing.assert_allclose(raw[..., :3] * 255.0, srgb8(sheet[..., :3]), atol=0.51)
+            np.testing.assert_allclose(raw[..., 3], sheet[..., 3], atol=0.51 / 255.0)  # alpha as it is
+
+            # A file cell is a colour too: read back into an atlas, it is the linear sheet again.
+            again, _ = image.atlas({"file": str(path)}, columns=1, cell_size=64, origin="BOTTOM", srgb=True)
+            np.testing.assert_allclose(again, sheet, atol=0.01)
+
+            from_sheet, _ = eyes.build(anime_head(subdivisions=1), texture=sheet)
+            from_file, _ = eyes.build(anime_head(subdivisions=1), texture=str(path))
+            bpy.context.view_layer.update()
+            want = snapshot.view_pixels([from_sheet], "front", "TOON", size=128).astype(np.int64)
+            got = snapshot.view_pixels([from_file], "front", "TOON", size=128).astype(np.int64)
+            self.assertLess(float(np.abs(got - want).mean()), 1.0)
+        with self.assertRaisesRegex(TypeError, "srgb"):
+            _ = image.atlas(cells, origin="BOTTOM", srgb=cast(bool, cast(object, "yes")))
 
     def test_eye_cells(self) -> None:
         cells = expressions.eye_cells(64)

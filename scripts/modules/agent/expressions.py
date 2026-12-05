@@ -141,8 +141,9 @@ def eye_cells(size: int = 256, *, lid_color: Sequence[float] = _LID, **texture_a
               ) -> dict[str, npt.NDArray[np.float32]]:
     """
     The eye's expression cells, for an expression atlas: ``EYE_CELLS`` in order, each
-    ``agent.eyes.texture``'s kind of RGBA float32, ``size`` × ``size``, bottom row first (pack
-    them with ``agent.image.atlas(cells, origin="BOTTOM")``).
+    ``agent.eyes.texture``'s kind of RGBA float32 (linear colour), ``size`` × ``size``, bottom row
+    first (pack them with ``agent.image.atlas(cells, origin="BOTTOM")``, and save the atlas with
+    its ``filepath`` and ``srgb=True``, as a colour texture is saved).
 
     - ``NORMAL``: ``agent.eyes.texture`` as ``texture_args`` give it.
     - ``CLOSED``: the lid (``lid_color``) with the lash line sagging across it (a relaxed lid);
@@ -154,7 +155,7 @@ def eye_cells(size: int = 256, *, lid_color: Sequence[float] = _LID, **texture_a
     :param size: Width and height in pixels (4 to 8192).
     :param lid_color: The closed lid's colour, linear RGB(A).
     :param texture_args: ``agent.eyes.texture``'s keyword arguments but ``filepath`` (save the
-        atlas instead); a cell's own pupil or highlights replace those given.
+        atlas instead, with ``srgb=True``); a cell's own pupil or highlights replace those given.
     :raises TypeError: For an argument of the wrong type, naming it.
     :raises ValueError: For a value out of range, naming it.
     """

@@ -412,8 +412,21 @@ def _resampled(cell: npt.NDArray[np.float32], size: int) -> npt.NDArray[np.float
     return (top * (1.0 - fr) + bottom * fr).astype(np.float32)
 
 
+def _to_srgb(linear: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+    """Linear values (clipped to 0..1) encoded with the sRGB transfer function."""
+    c = np.clip(linear, 0.0, 1.0)
+    return np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(c, 1.0 / 2.4) - 0.055).astype(np.float32)
+
+
+def _from_srgb(encoded: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+    """sRGB-encoded values (clipped to 0..1) decoded to linear."""
+    c = np.clip(encoded, 0.0, 1.0)
+    return np.where(c <= 0.04045, c / 12.92, np.power((c + 0.055) / 1.055, 2.4)).astype(np.float32)
+
+
 def atlas(cells: Mapping[str, npt.ArrayLike | str], *, columns: int = 4, cell_size: int = 256, origin: str,
-          filepath: str | Path | None = None) -> tuple[npt.NDArray[np.float32], dict[str, tuple[int, int]]]:
+          filepath: str | Path | None = None, srgb: bool = False
+          ) -> tuple[npt.NDArray[np.float32], dict[str, tuple[int, int]]]:
     """
     Cells packed into one sheet (a texture atlas), in the order of ``cells``: left to right,
     top row first.
@@ -426,12 +439,19 @@ def atlas(cells: Mapping[str, npt.ArrayLike | str], *, columns: int = 4, cell_si
         and tall.
     :param origin: Which row of the arrays (given and returned) is the top of the picture:
         ``"TOP"`` or ``"BOTTOM"`` (as ``Image.pixels`` and ``agent.eyes.texture``). Required.
-    :param filepath: Also write the sheet here (an 8-bit PNG, values as they are).
+    :param filepath: Also write the sheet here (an 8-bit PNG, values as they are unless ``srgb``).
+    :param srgb: The cells are colours in linear RGB, as ``agent.eyes.texture`` and
+        ``agent.expressions.eye_cells`` give them: a cell given as a file, or as an 8-bit image
+        in the sRGB colour space, is decoded from sRGB to linear, and ``filepath`` gets the
+        sheet's RGB encoded as sRGB (alpha as it is), as a colour texture's file holds it, so
+        Blender and Unreal, which read the file as sRGB, get the sheet's colours back. False
+        (the default) takes and writes every value as it is, for data (masks, normals).
     :return: (the sheet, rows·``cell_size`` tall and ``columns``·``cell_size`` wide, H x W x 4
         float32 with ``origin``, transparent black where no cell is; the layout, name ->
         (column, row), row 0 the top row). In UV space a cell spans u from column / columns
         and v from (rows - 1 - row) / rows, each 1 / columns by 1 / rows.
-    :raises TypeError: ``cells`` that is not a mapping, or a cell or argument of the wrong type, naming it.
+    :raises TypeError: ``cells`` that is not a mapping, or a cell or argument of the wrong type
+        (``srgb`` not a bool), naming it.
     :raises ValueError: No cells, a bad origin, columns or cell size, a sheet over 16384 pixels,
         or a cell that is no file, image or picture, naming it.
     """
@@ -442,6 +462,8 @@ def atlas(cells: Mapping[str, npt.ArrayLike | str], *, columns: int = 4, cell_si
     if not cells:
         raise ValueError("cells must name at least one cell")
     columns, cell_size = _check_int("columns", columns), _check_int("cell_size", cell_size)
+    if not isinstance(cast(object, srgb), bool):
+        raise TypeError(f"srgb must be True or False, not {shown(srgb)}")
     if columns < 1:
         raise ValueError(f"columns must be at least 1, not {columns}")
     if cell_size < 1:
@@ -459,6 +481,9 @@ def atlas(cells: Mapping[str, npt.ArrayLike | str], *, columns: int = 4, cell_si
             if found is None and not Path(cell).expanduser().is_file():
                 raise ValueError(f"cells[{name!r}]: {cell!r} is no file and no image")
             pixels = read(found if found is not None else cell, origin="TOP")
+            # A file and an 8-bit image hold sRGB-encoded values; a float image holds linear ones.
+            if srgb and (found is None or (not found.is_float and found.colorspace_settings.name == "sRGB")):
+                pixels[..., :3] = _from_srgb(pixels[..., :3])
         else:
             try:
                 pixels = _top_first(_rgba(cell), origin)
@@ -473,5 +498,8 @@ def atlas(cells: Mapping[str, npt.ArrayLike | str], *, columns: int = 4, cell_si
         layout[name] = (column, row)
     out = np.ascontiguousarray(_top_first(sheet, origin))
     if target is not None:
-        _ = write(target, out, origin=origin)
+        written = out.copy()
+        if srgb:
+            written[..., :3] = _to_srgb(written[..., :3])
+        _ = write(target, written, origin=origin)
     return out, layout
