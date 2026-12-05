@@ -6,7 +6,8 @@
 The Unreal Editor Python script ``export_asset`` writes beside a UE5 export: it imports the files
 the manifest lists with the options they need, sets the LOD screen sizes and the lightmap's UV
 channel (none past Lightmass's 4), adds bone sockets and makes a material instance from the texture set, or for a toon export instances of the toon and
-outline master materials with every contract parameter.
+outline master materials with every contract parameter. With a ragdoll it logs that the physics JSON
+was not applied: the physics asset is the one Unreal makes on import.
 """
 
 from __future__ import annotations
@@ -370,6 +371,18 @@ def make_toon_instances(textures, mesh, kind):
     return instance
 
 
+def report_physics(mesh):
+    """Unreal 5.9's Python cannot add, remove or shape physics bodies (the body setups and their
+    shapes are not exposed to it), so the mesh keeps the physics asset Unreal made on import, and
+    the ragdoll JSON stays the contract for a C++ or editor-utility importer."""
+    if not MANIFEST.get("physics"):
+        return
+    asset = mesh.get_editor_property("physics_asset")
+    unreal.log_warning("%s: %s was not applied: the physics asset %s is Unreal's own (Unreal 5.9's Python "
+                       "cannot shape physics bodies)" % (MANIFEST["name"], MANIFEST["physics"],
+                                                         asset.get_path_name() if asset else "(none)"))
+
+
 def main():
     kind = MANIFEST["kind"]
     textures = import_textures()
@@ -382,6 +395,7 @@ def main():
     if kind == "skeletal":
         add_bone_sockets(mesh)
         import_animations(mesh.get_editor_property("skeleton"))
+        report_physics(mesh)
     if TOON is None or make_toon_instances(textures, mesh, kind) is None:
         make_material_instance(textures, mesh, kind)
     unreal.EditorAssetLibrary.save_loaded_asset(mesh)

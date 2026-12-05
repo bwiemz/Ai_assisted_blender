@@ -710,6 +710,23 @@ def _toon_module() -> Any:
     return importlib.import_module("..toon", __package__)
 
 
+def _physics_module() -> Any:
+    """``agent.rig.physics``, imported when used: it imports this package for the engine axes."""
+    return importlib.import_module("..rig.physics", __package__)
+
+
+def _ragdoll(asset: _Asset) -> tuple[Any, Any]:
+    """The skeleton's stored ragdoll, bodies and joints, for ``export_asset(physics=True)``."""
+    if asset.armature is None:
+        raise ValueError("physics: a static asset has no ragdoll; export the meshes with the armature that "
+                         "deforms them")
+    stored = _physics_module()._stored(asset.armature)  # the package's own reader
+    if stored is None:
+        raise ValueError(f"physics: {asset.armature.name!r} has no ragdoll; make one with "
+                         "agent.rig.physics.ragdoll first")
+    return stored
+
+
 def _float_attribute(obj: bpy.types.Object, name: str) -> bpy.types.FloatAttribute | None:
     """``obj``'s float attribute ``name`` on points or corners, else None."""
     found = next((a for a in cast(bpy.types.Mesh, obj.data).attributes if a.name == name), None)
@@ -1202,7 +1219,8 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
 
 
 @returns("format", "target", "name", "kind", "blender", "fps", "units", "axes", "files", "lods",
-          "collision", "sockets", "animations", "textures", "issues", "manifest_path", optional=("script", "toon"),
+          "collision", "sockets", "animations", "textures", "issues", "manifest_path",
+          optional=("script", "toon", "physics"),
           nested={"units": ("per_meter",), "axes": ("front", "up"),
                   "lods": ("level", "ratio", "screen_size", "file", "morph_targets"),
                   "collision": ("name", "kind", "of"), "animations": ("action", "file", "frames", "start", "end"),
@@ -1220,6 +1238,7 @@ def export_asset(
     textures: Mapping[str, str] | None = None,
     check_first: bool = True,
     toon: bool = False,
+    physics: bool = False,
 ) -> dict[str, Any]:
     """
     Write an asset the way ``target``'s importer takes it (``EXPORT_SETTINGS`` says how), with
@@ -1289,12 +1308,17 @@ def export_asset(
         meshes with at most 3 UV maps; and on each mesh with an ``alpha_attribute``, its value as
         the u of UV map ``AlphaMask`` at the channel after (``AlphaUV``), which must be below 4
         too, as must a highlight's UV map. Outline shells are never written, toon or not.
+    :param physics: Write the skeleton's ragdoll (``agent.rig.physics.ragdoll``, and its joints:
+        those ``joint_limits`` stored, else its defaults) as ``<name>.physics.json``
+        (``export_physics``, in the target's axes and units). Unreal 5.9's Python cannot shape
+        physics bodies, so the UE5 script keeps the physics asset Unreal makes on import and logs
+        that the JSON was not applied: the JSON is the contract.
     :return: The manifest, with ``manifest_path``: ``format``, ``target``, ``name``, ``kind``,
         ``blender``, ``fps``, ``units``, ``axes``, ``files``, ``lods`` (each level's ``level``,
         ``ratio``, ``screen_size``, ``file`` and ``morph_targets``: the shape keys its meshes
         write, every level the same when ``make_lods`` kept them), ``collision``,
-        ``sockets``, ``animations``, ``textures``, ``issues``, ``script`` for UE5, and ``toon``
-        (the contract's file) with ``toon``.
+        ``sockets``, ``animations``, ``textures``, ``issues``, ``script`` for UE5, ``toon``
+        (the contract's file) with ``toon``, and ``physics`` (the JSON's file) with ``physics``.
     """
     if not isinstance(target, str) or target.upper() not in TARGETS:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise ValueError(f"target must be one of {', '.join(TARGETS)}, not {target!r}")
@@ -1305,11 +1329,14 @@ def export_asset(
         raise TypeError(f"check_first must be true or false, not {check_first!r}")
     if not isinstance(cast(object, toon), bool):  # MCP callers send any JSON type
         raise TypeError(f"toon must be true or false, not {toon!r}")
+    if not isinstance(cast(object, physics), bool):  # MCP callers send any JSON type
+        raise TypeError(f"physics must be true or false, not {physics!r}")
     _unit_settings(bpy.context.scene)
     asset = _gather(objects)
     plan: _Toon | None = None
     if toon:
         plan, textures = _toon_check(asset.meshes, textures, target)
+    ragdoll = _ragdoll(asset) if physics else None
     stem = _asset_name(name, asset)
     actions = _actions(asset, animations)
     requested = _requested(asset, lods, collision, sockets)
@@ -1337,6 +1364,10 @@ def export_asset(
         contract = None if plan is None else _write_toon(plan, manifest["textures"], stem, staging)
         if contract is not None:
             manifest["toon"] = f"{stem}.toon.json"
+        if ragdoll is not None:
+            manifest["physics"] = f"{stem}.physics.json"
+            _ = _physics_module().export_physics(asset.armature, *ragdoll, str(staging / manifest["physics"]),
+                                                 target=target)
         manifest["issues"] = [issue.as_dict() for issue in issues]
         if target == "UE5":
             manifest["script"] = f"import_{stem}.py"
@@ -1530,6 +1561,8 @@ def _manifest(path: Path) -> dict[str, Any]:
         _ = _bare(manifest["script"], "the import script")
     if manifest.get("toon"):
         _ = _bare(manifest["toon"], "the toon contract")
+    if manifest.get("physics"):
+        _ = _bare(manifest["physics"], "the physics file")
     return manifest
 
 

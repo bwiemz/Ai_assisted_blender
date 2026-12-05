@@ -50,6 +50,24 @@ the order they were made, labelled by task or by a gap's review (G25–G46). The
   in 358 s (global shaders; the own Zen cache was warm from Wanderlight), later runs in 16 s; the import with its
   screenshots takes 136 s (a 90 s wait and a 30 s gap).
 
+### Task 107: physics assets
+
+Read from the 5.9 source. 5.9's Python wraps a property only when it is `BlueprintVisible` (or carries Python
+metadata), and `get_editor_property`/`set_editor_property` reach `Edit` ones; it wraps a struct only when it is
+`BlueprintType` or has such a property (`PyGenUtil.cpp`: `IsScriptExposedProperty`, `ShouldExportStruct`).
+
+- **Not reachable: the bodies.** `UPhysicsAsset::SkeletalBodySetups` and `ConstraintSetup` are `UPROPERTY(instanced)`
+  with neither flag. A body's shapes, `UBodySetup::AggGeom`, are `EditAnywhere`, but `FKAggregateGeom`,
+  `FKSphylElem` and `FKBoxElem` are plain `USTRUCT()`s with no Blueprint-visible field, so Python cannot hold them.
+  `UPhysicsAssetFactory` has no `UFUNCTION`; its `CreatePhysicsAssetFromMesh` is C++ only. Python can therefore
+  neither add, remove nor shape a body.
+- **Reachable.** `SkeletalMeshEditorSubsystem.create_physics_asset(mesh, set_to_mesh, lod)` makes UE's own physics
+  asset, as the FBX import's `create_physics_asset` does. On an existing constraint,
+  `PhysicsAsset.get_constraint_by_bone_names(child, parent)` and `ConstraintInstanceBlueprintLibrary.set_angular_limits`
+  set symmetric swing and twist limits. `BodyInstance.mass_in_kg_override` is `BlueprintReadOnly`.
+- **What the import script does:** the brief's fallback. The import makes UE's own physics asset, and the script logs
+  that `<name>.physics.json` was not applied. The JSON stays the contract, for a C++ or editor-utility importer.
+
 ## Rulings
 
 The ledger (`.superpowers/sdd/2026-12-04-gap-list-5-plan/progress.md`) holds the rulings as they are made; they are

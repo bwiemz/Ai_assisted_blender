@@ -22,7 +22,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import bpy
 import numpy as np
@@ -168,7 +168,6 @@ def fit_capsules(
     """
     if not isinstance(mesh_obj.data, bpy.types.Mesh):
         raise TypeError(f"{mesh_obj.name!r} is not a mesh object (type {mesh_obj.type})")
-    mesh = mesh_obj.data
     data = _armature(armature_obj)
     if not 0.0 < weight_threshold <= 1.0:
         raise ValueError(f"weight_threshold must be in (0, 1], not {weight_threshold}")
@@ -181,20 +180,45 @@ def fit_capsules(
     else:
         springy = {j for s in _load(armature_obj, _SPRINGS) for j in s["joints"]}
         names = [b.name for b in data.bones if b.use_deform and b.name not in springy]
+    capsules = _fit(mesh_obj, armature_obj, names, weight_threshold, radius_percentile, explicit=explicit)
+    # Bones fitted or skipped alike lose their old capsules: the colliders match the mesh now.
+    _store_colliders(armature_obj, capsules, set(names))
+    return capsules
 
+
+def _part_weights(mesh_obj: bpy.types.Object, parts: Sequence[tuple[str, Sequence[str]]]) -> tuple[Array, Array]:
+    """
+    The skinned ``mesh_obj``'s vertices in world space at rest, and each part's weight on each of
+    them (a column per part ``(bone, bones)``: its bones' weights added).
+    """
+    mesh = cast(bpy.types.Mesh, mesh_obj.data)
     count = len(mesh.vertices)
     local = np.zeros(count * 3)
     mesh.vertices.foreach_get("co", local)
     m = np.array(mesh_obj.matrix_world)
     world = local.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
-    group_column = {g.index: names.index(g.name) for g in mesh_obj.vertex_groups if g.name in names}
-    weights = np.zeros((count, len(names)))
+    columns: dict[str, list[int]] = {}
+    for k, (_, weighing) in enumerate(parts):
+        for name in weighing:
+            columns.setdefault(name, []).append(k)
+    group_columns = {g.index: columns[g.name] for g in mesh_obj.vertex_groups if g.name in columns}
+    weights = np.zeros((count, len(parts)))
     for v in mesh.vertices:
         for element in v.groups:
-            k = group_column.get(element.group)
-            if k is not None:
-                weights[v.index, k] = element.weight
+            for k in group_columns.get(element.group, ()):
+                weights[v.index, k] += element.weight
+    return world, weights
 
+
+def _fit(mesh_obj: bpy.types.Object, armature_obj: bpy.types.Object, names: Sequence[str],
+         weight_threshold: float, radius_percentile: float, *, explicit: bool) -> list[Capsule]:
+    """
+    The capsules ``fit_capsules`` fits to ``names``' parts of the skinned ``mesh_obj``; nothing is
+    stored. A bone with fewer than 4 vertices, or all on its axis, raises with ``explicit`` and is
+    skipped without.
+    """
+    data = _armature(armature_obj)
+    world, weights = _part_weights(mesh_obj, [(name, (name,)) for name in names])
     capsules: list[Capsule] = []
     for k, name in enumerate(names):
         chosen = weights[:, k] >= weight_threshold
@@ -213,8 +237,6 @@ def fit_capsules(
         y0, y1 = float(points[:, 1].min()), float(points[:, 1].max())
         ends = (y0 + radius, y1 - radius) if y1 - y0 > 2.0 * radius else ((y0 + y1) / 2.0,) * 2
         capsules.append(Capsule(name, radius, Vector((cx, ends[0], cz)), Vector((cx, ends[1], cz))))
-    # Bones fitted or skipped alike lose their old capsules: the colliders match the mesh now.
-    _store_colliders(armature_obj, capsules, set(names))
     return capsules
 
 
