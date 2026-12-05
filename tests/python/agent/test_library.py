@@ -8,17 +8,20 @@
 and removed; its catalogs read by Blender."""
 
 import json
+import os
 import re
 import shutil
+import stat
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, ClassVar, cast, override
+from unittest import mock
 
 import bmesh
 import bpy
 import numpy as np
-from agent import library
+from agent import library, snapshot
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
@@ -65,6 +68,19 @@ def triangles(objects: list[bpy.types.Object]) -> int:
         mesh.calc_loop_triangles()
         total += len(mesh.loop_triangles)
     return total
+
+
+def listing(root: Path) -> dict[str, bytes]:
+    """Every file under ``root`` (its path from root) with its bytes; {} when there is no folder."""
+    if not root.exists():
+        return {}
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def stored(collection: bpy.types.Collection) -> tuple[str, str, list[str]] | None:
+    """A collection's asset mark: (catalog_id, description, tags), or None when it has none."""
+    data = collection.asset_data
+    return None if data is None else (data.catalog_id, data.description, [t.name for t in data.tags])
 
 
 def catalogs(root: Path) -> dict[str, str]:
@@ -209,6 +225,8 @@ class LibraryTest(unittest.TestCase):
         self.assertIs(shelf.load("StreetLamp"), linked)  # loaded once
         local = shelf.load("Bench", link=False)
         self.assertIsNone(local.library)
+        self.assertIsNone(local.asset_data)  # a local copy is the file's own, not an asset
+        self.assertFalse(local.use_fake_user)
         self.assertEqual(sorted(o.name for o in local.all_objects), ["BenchBack", "BenchSeat"])
         with self.assertRaisesRegex(ValueError, "Submarine"):
             _ = shelf.load("Submarine")
@@ -237,6 +255,177 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual(len(shelf.entries), 4)
         with self.assertRaisesRegex(ValueError, "Bench"):
             shelf.remove("Bench")
+
+    def test_failed_add_leaves_the_folder(self) -> None:
+        # A failure after the asset file is written leaves the folder (catalogs included) and the
+        # collection's own asset mark as they were.
+        shelf = library.Library(str(self.root))
+        _ = shelf.add([cube("Crate", (1.0, 1.0, 1.0))], name="Crate", kind="prop", catalog="props")
+        group = bpy.data.collections.new("Shed")
+        bpy.context.scene.collection.children.link(group)
+        shed = cube("ShedBox", (2.0, 3.0, 2.5))
+        bpy.context.collection.objects.unlink(shed)
+        group.objects.link(shed)
+        group.asset_mark()
+        data = cast(bpy.types.AssetMetaData, group.asset_data)
+        data.description = "mine"
+        _ = data.tags.new("own")
+        mark = stored(group)
+        before = listing(self.root)
+        with mock.patch.object(library.Library, "_write_index", side_effect=OSError("disk full")), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            _ = shelf.add(group, name="Shed", kind="building", catalog="buildings/sheds")
+        self.assertEqual(listing(self.root), before)
+        self.assertEqual(stored(group), mark)
+        # A new root, its parents new too: nothing of them is left.
+        deep = self.root.parent / "new" / "deeper" / "lib"
+        with mock.patch.object(library, "multiview", side_effect=RuntimeError("no GPU")), \
+                self.assertRaisesRegex(RuntimeError, "no GPU"):
+            _ = library.Library(str(deep)).add([cube("Barrel", (0.6, 0.6, 1.0))], name="Barrel", kind="prop")
+        self.assertFalse((self.root.parent / "new").exists())
+        # A vertex that is no number is refused by the argument's name, before anything is written.
+        bad = cube("Bad", (1.0, 1.0, 1.0))
+        cast(bpy.types.Mesh, bad.data).vertices[0].co = (float("nan"), 0.0, 0.0)
+        with self.assertRaisesRegex(ValueError, "objects_or_collection"):
+            _ = shelf.add([bad], name="Bad", kind="prop")
+        self.assertEqual(listing(self.root), before)
+        # A file already where the asset would go, not in the index, is not overwritten.
+        (self.root / "assets" / "Spare.blend").write_bytes(b"keep")
+        before = listing(self.root)
+        with self.assertRaisesRegex(ValueError, "Spare"):
+            _ = shelf.add([cube("Spare", (1.0, 2.0, 3.0))], name="Spare", kind="prop")
+        self.assertEqual(listing(self.root), before)
+
+    def test_two_libraries_on_one_folder(self) -> None:
+        # Another Library adds to the folder while this one draws its thumbnail: both assets are
+        # kept, and both catalogs.
+        first, second = library.Library(str(self.root)), library.Library(str(self.root))
+        drawn = snapshot.multiview
+        calls: list[int] = []
+
+        def draw(*args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            if len(calls) == 1:
+                _ = second.add([cube("Other", (1.0, 2.0, 0.5), (5.0, 0.0, 0.0))], name="Other", kind="prop",
+                               catalog="b/c")
+            return drawn(*args, **kwargs)
+
+        with mock.patch.object(library, "multiview", side_effect=draw):
+            _ = first.add([cube("Mine", (0.5, 0.5, 2.0))], name="Mine", kind="prop", catalog="a")
+        self.assertEqual(sorted(e["name"] for e in library.Library(str(self.root)).entries), ["Mine", "Other"])
+        self.assertEqual(sorted(catalogs(self.root)), ["a", "b", "b/c"])
+
+    def test_damaged_index(self) -> None:
+        # A hand-edited index is refused, naming it, and never sends a file outside the folder.
+        shelf = library.Library(str(self.root))
+        _ = self.five(shelf)
+        victim = self.root.parent / "victim.txt"
+        _ = victim.write_text("keep", encoding="utf-8")
+        index = json.loads((self.root / "index.json").read_text(encoding="utf-8"))
+        bench = next(e for e in index["entries"] if e["name"] == "Bench")
+        others = [e for e in index["entries"] if e is not bench]
+        damaged = [
+            {**index, "entries": [*others, {**bench, "file": "../victim.txt"}]},
+            {**index, "entries": [*others, {**bench, "thumbnail": str(victim)}]},
+            {**index, "entries": [*others, {k: v for k, v in bench.items() if k != "hash"}]},
+            {**index, "entries": [*others, {**bench, "shape": bench["shape"][:3]}]},
+            {**index, "entries": [*others, {**bench, "shape": [float("nan"), *bench["shape"][1:]]}]},
+            {**index, "entries": [*others, {**bench, "tags": "street"}]},
+            {**index, "entries": "Bench"},
+        ]
+        for value in damaged:
+            _ = (self.root / "index.json").write_text(json.dumps(value), encoding="utf-8")
+            with self.subTest(index=json.dumps(value)[-120:]):
+                with self.assertRaisesRegex(ValueError, "index.json"):
+                    shelf.remove("Bench")
+                with self.assertRaisesRegex(ValueError, "index.json"):
+                    _ = shelf.search("bench")
+        self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+        self.assertTrue((self.root / "assets" / "Bench.blend").is_file())
+
+    def test_files_readable_by_others(self) -> None:
+        # The library's files get the usual permissions (a shared folder stays readable).
+        shelf = library.Library(str(self.root))
+        _ = shelf.add([cube("Crate", (1.0, 1.0, 1.0))], name="Crate", kind="prop", catalog="props")
+        mask = os.umask(0)
+        _ = os.umask(mask)
+        for name in ("index.json", "blender_assets.cats.txt", "assets/Crate.blend", "thumbs/Crate.png"):
+            self.assertEqual(stat.S_IMODE((self.root / name).stat().st_mode), 0o666 & ~mask, name)
+
+    def test_unsaved_image_refused(self) -> None:
+        # An image whose pixels are only in memory would be written blank: refused until packed.
+        shelf = library.Library(str(self.root))
+        crate = cube("Crate", (1.0, 1.0, 1.0))
+        image = bpy.data.images.new("Bake", 8, 8)
+        image.pixels.foreach_set(np.full(8 * 8 * 4, 0.5, dtype=np.float32))  # pyright: ignore[reportArgumentType] (takes any buffer)
+        material = bpy.data.materials.new("CrateWood")
+        material.use_nodes = True
+        tree = material.node_tree
+        assert tree is not None
+        texture = tree.nodes.new("ShaderNodeTexImage")
+        assert isinstance(texture, bpy.types.ShaderNodeTexImage)
+        texture.image = image
+        cast(bpy.types.Mesh, crate.data).materials.append(material)
+        self.assertTrue(image.is_dirty)
+        with self.assertRaisesRegex(ValueError, "Bake"):
+            _ = shelf.add([crate], name="Crate", kind="prop")
+        self.assertFalse((self.root / "assets" / "Crate.blend").exists())
+        image.pack()
+        self.assertEqual(shelf.add([crate], name="Crate", kind="prop")["images"], ["Bake"])
+
+    def test_facts_of_objects_outside_the_view_layer(self) -> None:
+        # Objects in a collection not in the scene, an excluded one, or disabled in viewports are
+        # measured as evaluated (modifiers) where they stand; all is left as it was. Outline
+        # shells (snapshot's skip attribute) are not counted.
+        shelf = library.Library(str(self.root))
+        collections = len(bpy.data.collections)
+
+        def smoothed(name: str, size: tuple[float, float, float], at: tuple[float, float, float]
+                     ) -> bpy.types.Object:
+            obj = cube(name, size, at)
+            _ = obj.modifiers.new("Smooth", 'SUBSURF')
+            return obj
+
+        def centre(entry: dict[str, Any]) -> Any:
+            return (np.array(entry["bounds"]["min"]) + np.array(entry["bounds"]["max"])) / 2.0
+
+        store = bpy.data.collections.new("Store")  # in no scene
+        crate = smoothed("Crate", (1.0, 1.0, 1.0), (3.0, 0.0, 0.5))
+        bpy.context.collection.objects.unlink(crate)
+        store.objects.link(crate)
+        entry = shelf.add(store, name="Crate", kind="prop")
+        self.assertEqual(entry["triangles"], 48)
+        np.testing.assert_allclose(centre(entry), (3.0, 0.0, 0.5), atol=1e-4)
+        shed = bpy.data.collections.new("Shed")
+        bpy.context.scene.collection.children.link(shed)
+        box = smoothed("ShedBox", (2.0, 2.0, 2.0), (8.0, 0.0, 1.0))
+        bpy.context.collection.objects.unlink(box)
+        shed.objects.link(box)
+        layer = bpy.context.view_layer.layer_collection.children["Shed"]
+        layer.exclude = True
+        entry = shelf.add(shed, name="Shed", kind="building")
+        self.assertEqual(entry["triangles"], 48)
+        np.testing.assert_allclose(centre(entry), (8.0, 0.0, 1.0), atol=1e-4)
+        self.assertTrue(layer.exclude)
+        post = smoothed("Post", (0.2, 0.2, 3.0), (12.0, 0.0, 1.5))
+        post.hide_viewport = True
+        entry = shelf.add([post], name="Post", kind="prop")
+        self.assertEqual(entry["triangles"], 48)
+        np.testing.assert_allclose(centre(entry), (12.0, 0.0, 1.5), atol=1e-4)
+        self.assertTrue(post.hide_viewport)
+        self.assertEqual(len(bpy.data.collections), collections + 2)  # Store and Shed: nothing left over
+
+        def shelled(bm: bmesh.types.BMesh) -> None:
+            _ = bmesh.ops.create_cube(bm, size=1.0)
+            _ = bmesh.ops.create_cube(bm, size=1.2)
+
+        outlined = mesh_object("Outlined", shelled, (20.0, 0.0, 0.5))
+        mesh = cast(bpy.types.Mesh, outlined.data)
+        skip = mesh.attributes.new("agent_snapshot_skip", 'BOOLEAN', 'POINT')
+        skip.data.foreach_set("value", [False] * 8 + [True] * 8)  # pyright: ignore[reportAttributeAccessIssue] (a boolean attribute's data)
+        entry = shelf.add([outlined], name="Outlined", kind="prop")
+        self.assertEqual(entry["triangles"], 12)
+        np.testing.assert_allclose(entry["bounds"]["size"], (1.0, 1.0, 1.0), atol=1e-5)
 
     def test_catalog_readable(self) -> None:
         shelf = library.Library(str(self.root))
