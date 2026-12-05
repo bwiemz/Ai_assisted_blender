@@ -743,6 +743,10 @@ def _write_springs(asset: _Asset, target: str, stem: str, staging: Path, manifes
                                       format="AGENT_UE" if target == "UE5" else "VRMC_springBone")
 
 
+def _combat_module() -> Any:
+    return importlib.import_module("..motion.combat", __package__)
+
+
 def _ragdoll(asset: _Asset) -> tuple[Any, Any]:
     """The skeleton's stored ragdoll, bodies and joints, for ``export_asset(physics=True)``."""
     if asset.armature is None:
@@ -1232,7 +1236,8 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
         keep = {item.name for item in staging.iterdir()}
         listed = [*(str(f.get("path", "")) for f in previous.get("files", []) if isinstance(f, dict)),
                   *(str(t) for t in cast(dict[str, Any], previous.get("textures") or {}).values()),
-                  str(previous.get("script") or ""), str(previous.get("toon") or "")]
+                  str(previous.get("script") or ""), str(previous.get("toon") or ""),
+                  *(str(a.get("events") or "") for a in previous.get("animations", []) if isinstance(a, dict))]
         for name in listed:
             if name and name not in keep and Path(name).name == name:  # a bare file name in this folder
                 stale.append(folder / name)
@@ -1251,7 +1256,8 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
           optional=("script", "toon", "physics", "springs"),
           nested={"units": ("per_meter",), "axes": ("front", "up"),
                   "lods": ("level", "ratio", "screen_size", "file", "morph_targets"),
-                  "collision": ("name", "kind", "of"), "animations": ("action", "file", "frames", "start", "end"),
+                  "collision": ("name", "kind", "of"),
+                  "animations": ("action", "file", "frames", "start", "end", "events?", "root_motion?"),
                   "textures": ("*",), "issues": ("code", "object", "message", "fix", "data")})
 def export_asset(
     objects: Sequence[bpy.types.Object] | bpy.types.Object,
@@ -1298,7 +1304,13 @@ def export_asset(
       ``<name>@<action>.glb``; ``<name>_albedo``, ``_normal`` and ``_orm.png``.
 
     Action files hold the skeleton (deform bones and their parents) and the action baked on every
-    frame of its range, no mesh. Files are written to a staging folder first and moved into
+    frame of its range, no mesh. An action with a move (``agent.motion.combat.mark``) also writes
+    ``<name>@<action>.events.json`` (``AGENT_EVENTS``: the move, a notify for each of its markers
+    and events and a window for each cancel window, frames and seconds from the animation's
+    start), its entry in ``animations`` naming it under ``events``; an action whose travel
+    ``combat.root_motion`` put on its root has ``root_motion`` there, and the Unreal script
+    enables root motion on it and adds the notifies (Montage Notifies named after them, on a
+    ``BlenderAgent`` track). Files are written to a staging folder first and moved into
     ``out_dir`` only when all were written, ``manifest.json`` last; files an earlier export of the
     same asset listed and this one does not are removed. One asset per folder: a folder holding
     another asset's export is refused. The scene's selection, names, visibility, frame range and
@@ -1413,8 +1425,10 @@ def export_asset(
         manifest["issues"] = [issue.as_dict() for issue in issues]
         if target == "UE5":
             manifest["script"] = f"import_{stem}.py"
-            (staging / manifest["script"]).write_text(unreal_script(manifest, str(folder), toon=contract),
-                                                      encoding="utf-8")
+            events = {a["events"]: json.loads((staging / a["events"]).read_text(encoding="utf-8"))
+                      for a in manifest["animations"] if a.get("events")}
+            (staging / manifest["script"]).write_text(unreal_script(manifest, str(folder), toon=contract,
+                                                                    events=events), encoding="utf-8")
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         _publish(staging, folder, manifest)
     finally:
@@ -1537,8 +1551,16 @@ def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[d
             _write(session, target, staging / anim_path, [armature], animate=True, static=False)
             count = frames[1] - frames[0] + 1
             manifest["files"].append(entry(anim_path, "animation", [armature], [], action=action.name, frames=count))
-            manifest["animations"].append({"action": action.name, "file": anim_path, "frames": count,
-                                           "start": frames[0], "end": frames[1]})
+            animation: dict[str, Any] = {"action": action.name, "file": anim_path, "frames": count,
+                                         "start": frames[0], "end": frames[1]}
+            combat = _combat_module()
+            events = combat._engine_events(action, frames[0], frames[1], fps)  # the module's own writer
+            if events is not None:
+                animation["events"] = f"{stem}@{clean}.events.json"
+                (staging / animation["events"]).write_text(json.dumps(events, indent=2), encoding="utf-8")
+            if combat._root_motion_of(action):
+                animation["root_motion"] = True
+            manifest["animations"].append(animation)
     except BaseException as ex:
         try:
             session.restore()
@@ -1614,7 +1636,22 @@ def _manifest(path: Path) -> dict[str, Any]:
         _ = _bare(manifest["physics"], "the physics file")
     if manifest.get("springs"):
         _ = _bare(manifest["springs"], "the springs' file")
+    animations = cast(object, manifest.get("animations") or [])
+    if not isinstance(animations, list) or not all(isinstance(a, dict) for a in cast(list[object], animations)):
+        raise ValueError("the manifest's animations must be a list of entries")
+    for animation in cast(list[dict[str, Any]], animations):
+        if animation.get("events"):
+            _ = _bare(animation["events"], "an animation's events file")
     return manifest
+
+
+def _events_file(path: Path) -> bool:
+    """Whether ``path`` is an events file (``AGENT_EVENTS``)."""
+    try:
+        data = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(data, dict) and cast(dict[str, Any], data).get("format") == "AGENT_EVENTS"
 
 
 @returns("ok", "target", "checks", "failed", "toon",
@@ -1747,6 +1784,10 @@ def verify(manifest_path: str) -> dict[str, Any]:
             _verify_morphs(lods, sorted(set(listed)), level_morphs, add)
     for key, relative in manifest.get("textures", {}).items():
         add(str(relative), f"texture {key}", (folder / str(relative)).is_file())
+    for animation in manifest.get("animations", []):
+        if animation.get("events"):
+            add(str(animation["events"]), "events", _events_file(folder / str(animation["events"])),
+                message="the animation's events file (AGENT_EVENTS) is missing or unreadable")
     toon = _verify_toon(folder, manifest.get("toon"), add)
     script = manifest.get("script")
     if script:

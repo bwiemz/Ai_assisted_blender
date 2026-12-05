@@ -9,7 +9,11 @@ channel (none past Lightmass's 4), adds bone sockets and makes a material instan
 outline master materials with every contract parameter. With a ragdoll it logs that the physics JSON
 was not applied: the physics asset is the one Unreal makes on import. With springs it imports
 ``<name>.springs.json`` as ``DA_<name>_Springs`` through the BlenderAgentRuntime plugin's factory
-(``tools/agent/unreal/Plugins``), or says the plugin is needed.
+(``tools/agent/unreal/Plugins``), or says the plugin is needed. Each animation with a move gets
+its markers and events as Montage Notifies named after them and its cancel windows as Montage
+Notify Windows (5.9's Python cannot name skeleton notifies: ``AddAnimationNotifyEvent`` leaves the
+name empty and the notifies list is hidden), and root motion is enabled where Blender put the
+travel on the root.
 """
 
 from __future__ import annotations
@@ -49,6 +53,11 @@ FOLDER = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() e
 TOON = @TOON@
 
 MANIFEST = @MANIFEST@
+
+#: Each animation's notifies and notify windows (times in seconds), by its events file.
+EVENTS = @EVENTS@
+#: The notify track the events go on (a re-import replaces what is on it).
+NOTIFY_TRACK = "BlenderAgent"
 
 
 def _path(relative):
@@ -225,9 +234,34 @@ def add_bone_sockets(mesh):
             unreal.log_warning("add socket %s to bone %s by hand (%s)" % (socket["name"], socket["bone"], ex))
 
 
+def add_notifies(sequence, events):
+    """The move's markers and events as Montage Notifies named after them, its cancel windows as
+    Montage Notify Windows (a montage's Play Montage node reports both by name), on NOTIFY_TRACK."""
+    library = unreal.AnimationLibrary
+    if library.is_valid_anim_notify_track_name(sequence, NOTIFY_TRACK):
+        library.remove_animation_notify_events_by_track(sequence, NOTIFY_TRACK)
+    else:
+        library.add_animation_notify_track(sequence, NOTIFY_TRACK)
+    for name, time in events["notifies"]:
+        notify = library.add_animation_notify_event(sequence, NOTIFY_TRACK, time, unreal.AnimNotify_PlayMontageNotify)
+        notify.set_editor_property("notify_name", name)
+    for name, time, duration in events["windows"]:
+        window = library.add_animation_notify_state_event(sequence, NOTIFY_TRACK, time, duration,
+                                                          unreal.AnimNotify_PlayMontageNotifyWindow)
+        window.set_editor_property("notify_name", name)
+
+
 def import_animations(skeleton):
     for animation in MANIFEST.get("animations", []):
-        _import(_path(animation["file"]), _fbx_options("animation", skeleton), DESTINATION + "/Animations")
+        assets = _import(_path(animation["file"]), _fbx_options("animation", skeleton), DESTINATION + "/Animations")
+        if not animation.get("events") and not animation.get("root_motion"):
+            continue
+        sequence = _first(assets, unreal.AnimSequence)
+        if animation.get("root_motion"):
+            sequence.set_editor_property("enable_root_motion", True)
+        if animation.get("events"):
+            add_notifies(sequence, EVENTS[animation["events"]])
+        unreal.EditorAssetLibrary.save_loaded_asset(sequence)
 
 
 def _material_instance(name, parent):
@@ -433,14 +467,20 @@ main()
 '''
 
 
-def unreal_script(manifest: Mapping[str, Any], folder: str, toon: Mapping[str, Any] | None = None) -> str:
+def unreal_script(manifest: Mapping[str, Any], folder: str, toon: Mapping[str, Any] | None = None,
+                  events: Mapping[str, Mapping[str, Any]] | None = None) -> str:
     """The import script for ``manifest`` (written to ``folder``), as text; with ``toon`` (the
-    toon contract), it makes the toon material instances."""
+    toon contract), it makes the toon material instances; ``events`` are the animations' events
+    files (``AGENT_EVENTS``) by name, whose notifies it adds."""
+    notifies = {file: {"notifies": [(n["name"], n["time"]) for n in data["notifies"]],
+                       "windows": [(w["name"], w["time"], w["duration"]) for w in data["windows"]]}
+                for file, data in (events or {}).items()}
     values = {
         "NAME": str(manifest["name"]),
         "FOLDER": repr(folder),
         "TOON": "None" if toon is None else pprint.pformat(dict(toon), width=100, sort_dicts=False),
         "MANIFEST": pprint.pformat(dict(manifest), width=100, sort_dicts=False),
+        "EVENTS": pprint.pformat(notifies, width=100, sort_dicts=False),
     }
     # One pass, so nothing a value holds is taken for a placeholder.
-    return re.sub(r"@(NAME|FOLDER|TOON|MANIFEST)@", lambda match: values[match.group(1)], _TEMPLATE)
+    return re.sub(r"@(NAME|FOLDER|TOON|MANIFEST|EVENTS)@", lambda match: values[match.group(1)], _TEMPLATE)

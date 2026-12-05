@@ -19,6 +19,7 @@ __all__ = (
 )
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Any
@@ -54,6 +55,7 @@ class _Shape:
     head: tuple[float, float] = (0.0, 0.0)  # yaw and lean over the chest, spread over the neck and head
     arms: tuple[Arm, Arm] = (_HANG, _HANG)  # left, right
     legs: tuple[float, float] | None = None  # thighs swung forward, knees bent (in the air); None: on the feet
+    kick: tuple[str, float, float] | None = None  # one leg ("l" or "r") swung so, the other standing
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,7 @@ class _Place:
     turn: float = 0.0  # degrees left
     forward: float = 0.0  # of the leg length
     left: float = 0.0
+    lift: float = 1.0  # a step's lift arriving here, of _STEP_LIFT (0: the foot pivots on the ground)
 
 
 @dataclass
@@ -143,7 +146,7 @@ class _Feet:
                 s = smoothstep(u)
                 place = _Place(before.turn + (after.turn - before.turn) * s, before.forward + (after.forward - before.forward) * s,
                                before.left + (after.left - before.left) * s)
-                lift = _STEP_LIFT * math.sin(math.pi * u)
+                lift = _STEP_LIFT * after.lift * math.sin(math.pi * u)
                 break
             place = after
         leg = rig.legs[side]
@@ -171,21 +174,31 @@ def _rotations(rig: Rig, shape: _Shape) -> tuple[dict[str, Quaternion], dict[str
     for side, (swing, out, elbow) in zip(("l", "r"), shape.arms, strict=True):
         if side in rig.arms:
             rotations.update(rig.arm(side, swing, elbow, out, base=chest))
-    if shape.legs is not None:
-        thigh, knee = shape.legs
-        for leg in rig.legs.values():
-            rotations[leg.thigh] = hips_turn @ rig.lean(-thigh) @ rig.rest_rotation(leg.thigh)
-            for bone in (leg.calf, leg.foot, leg.toe):
-                if bone is not None:
-                    rotations[bone] = hips_turn @ rig.lean(knee - thigh) @ rig.rest_rotation(bone)
+    swung = [(leg, *shape.legs) for leg in rig.legs.values()] if shape.legs is not None else []
+    if shape.kick is not None:
+        side, thigh, knee = shape.kick
+        swung.append((rig.legs[side], thigh, knee))
+    for leg, thigh, knee in swung:
+        rotations[leg.thigh] = hips_turn @ rig.lean(-thigh) @ rig.rest_rotation(leg.thigh)
+        for bone in (leg.calf, leg.foot, leg.toe):
+            if bone is not None:
+                rotations[bone] = hips_turn @ rig.lean(knee - thigh) @ rig.rest_rotation(bone)
     return rotations, heads
 
 
-def _standing(rig: Rig, feet: _Feet, frame: float, matrices: dict[str, Matrix]) -> dict[str, Quaternion]:
-    """Leg and foot rotations putting both feet where they stand on ``frame``."""
+def _standing_sides(shape: _Shape) -> tuple[str, ...]:
+    """The legs ``shape`` stands on."""
+    if shape.legs is not None:
+        return ()
+    return tuple(side for side in ("l", "r") if shape.kick is None or side != shape.kick[0])
+
+
+def _standing(rig: Rig, feet: _Feet, frame: float, matrices: dict[str, Matrix],
+              sides: Sequence[str] = ("l", "r")) -> dict[str, Quaternion]:
+    """Leg and foot rotations putting the ``sides`` feet where they stand on ``frame``."""
     goals: dict[str, Vector] = {}
     rotations: dict[str, Quaternion] = {}
-    for side in ("l", "r"):
+    for side in sides:
         goals[side], turn = feet.at(side, frame)
         rotations.update(rig.foot(side, 0.0, turn))
     rotations.update(rig.legs_to(matrices, goals))
@@ -196,9 +209,10 @@ def _pose_of(rig: Rig, shape: _Shape, feet: _Feet, frame: float) -> dict[str, di
     """``shape`` on ``frame`` as a pose dict for ``block``."""
     rotations, heads = _rotations(rig, shape)
     identity = rig.identity()
-    if shape.legs is None:
+    sides = _standing_sides(shape)
+    if sides:
         matrices, _ = rig.solve(identity, rotations, heads)
-        rotations.update(_standing(rig, feet, frame, matrices))
+        rotations.update(_standing(rig, feet, frame, matrices, sides))
     _, bases = rig.solve(identity, rotations, heads)
     pose_bones = _pose.pose(rig.obj).bones
     out: dict[str, dict[str, tuple[float, ...]]] = {}
@@ -209,20 +223,23 @@ def _pose_of(rig: Rig, shape: _Shape, feet: _Feet, frame: float) -> dict[str, di
     return out
 
 
-def _plant(rig: Rig, action: bpy.types.Action, feet: _Feet, last: int) -> None:
-    """Key the legs on every frame so the feet stand where they should (not in flight)."""
+def _plant(rig: Rig, action: bpy.types.Action, feet: _Feet, last: int, *, first: int = 1,
+           sides: Sequence[str] = ("l", "r")) -> None:
+    """Key the ``sides`` legs on every frame from ``first`` to ``last`` so their feet stand where
+    they should (not in flight)."""
     obj = rig.obj
-    legs = [b for leg in rig.legs.values() for b in (leg.thigh, leg.calf, leg.foot, leg.toe) if b is not None]
-    frames = list(range(1, last + 1))
+    legs = [b for side in sides for leg in (rig.legs[side],) for b in (leg.thigh, leg.calf, leg.foot, leg.toe)
+            if b is not None]
+    frames = list(range(first, last + 1))
     keys = _pose.Keys(obj)
     for frame, sample in zip(frames, _pose.sample(obj, action, frames), strict=True):
         bases = sample.bases
         if not feet.airborne(frame):
-            _, bases = rig.solve(sample.bases, _standing(rig, feet, frame, sample.matrices))
+            _, bases = rig.solve(sample.bases, _standing(rig, feet, frame, sample.matrices, sides))
             bases = {**sample.bases, **bases}
         for bone in legs:
             keys.basis(bone, bases[bone])
-    keys.write(action, _pose.action_slot(action, obj), 1)
+    keys.write(action, _pose.action_slot(action, obj), first)
 
 
 def template(armature: bpy.types.Object, kind: str, *, intensity: float = 1.0, frames: int | None = None,
