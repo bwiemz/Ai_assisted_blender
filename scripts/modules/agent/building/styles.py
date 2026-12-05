@@ -3,24 +3,36 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """
-Facade styles: rule sets for ``building.grammar``, each a dict of ``start`` (the rule a facade
-starts as), ``rules``, ``floor_height`` (metres) and ``floor_rules`` (the rules that make one
-floor each, counted as floors).
+Facade styles: rule sets for ``building.evaluate``, each a dict of ``start`` (the rule a facade
+starts as), ``rules``, ``floor_height`` (metres), ``floor_rules`` (the rules that make one floor
+each, counted as floors), ``corner`` (how ``building.mass`` dresses a building's corners, one of
+``CORNERS``) and ``name``.
 
 - ``VICTORIAN``: a rusticated ground floor of shop fronts or doors under a cornice; upper floors
   of round-arched windows with keystones, a bay window every third bay, a cornice per floor;
-  floors 3.6 m.
+  floors 3.6 m; quoins at the corners.
 - ``MODERN``: a glazed ground floor under a sign band; upper floors of curtain wall, mullions
-  every 1.5 m above a spandrel; a parapet with a coping; floors 3.4 m.
+  every 1.5 m above a spandrel; a parapet with a coping; floors 3.4 m; a pilaster at each corner.
 
-A custom style is a dict of the same keys.
+A custom style is a dict of the same keys: ``start`` and ``rules`` are needed, the others
+optional (``corner`` defaults to ``PILLAR``, ``name`` to ``custom``).
 """
 
 from __future__ import annotations
 
-__all__ = ("STYLES",)
+__all__ = ("CORNERS", "STYLES", "Style", "resolve")
 
-from typing import Any
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, cast
+
+from .._numbers import number, shown
+from ..schema import suggest
+
+#: How ``building.mass`` dresses a building's convex corners: alternating quoin blocks, a
+#: pilaster wrapping the corner, or nothing.
+CORNERS: tuple[str, ...] = ("QUOINS", "PILLAR", "NONE")
+_KEYS = ("name", "start", "rules", "floor_height", "floor_rules", "corner")
 
 _RUSTIC: dict[str, Any] = {"rusticated": True}
 
@@ -28,6 +40,7 @@ _VICTORIAN: dict[str, Any] = {
     "start": "facade",
     "floor_height": 3.6,
     "floor_rules": ["ground", "upper_floor"],
+    "corner": "QUOINS",
     "rules": {
         "facade": {"split": "Y", "parts": [{"size": "3.6m", "rule": "ground"}, {"size": "~3.6m", "rule": "upper_floor"}]},
         "ground": {"split": "Y", "parts": [{"size": "1r", "rule": "ground_bays"}, {"size": "0.35m", "rule": "CORNICE"}]},
@@ -69,6 +82,7 @@ _MODERN: dict[str, Any] = {
     "start": "facade",
     "floor_height": 3.4,
     "floor_rules": ["ground", "upper_floor"],
+    "corner": "PILLAR",
     "rules": {
         "facade": {"split": "Y", "parts": [
             {"size": "3.4m", "rule": "ground"},
@@ -88,3 +102,64 @@ _MODERN: dict[str, Any] = {
 
 #: The built-in facade styles, by name.
 STYLES: dict[str, dict[str, Any]] = {"VICTORIAN": _VICTORIAN, "MODERN": _MODERN}
+
+
+@dataclass(frozen=True)
+class Style:
+    """
+    A style, checked.
+
+    :param name: A built-in style's name, a dict's ``name``, else ``custom``.
+    :param start: The rule a facade starts as.
+    :param rules: The rules, by name.
+    :param floor_height: A floor's height in metres; None when the style gives none.
+    :param floor_rules: The rules that make one floor each.
+    :param corner: How ``building.mass`` dresses corners: one of ``CORNERS``.
+    """
+
+    name: str
+    start: str
+    rules: Mapping[str, Any]
+    floor_height: float | None
+    floor_rules: tuple[str, ...]
+    corner: str
+
+
+def resolve(style: object) -> Style:
+    """
+    ``style`` (a name in ``STYLES``, or a dict with ``start`` and ``rules`` and optionally
+    ``name``, ``floor_height``, ``floor_rules`` and ``corner``) as a ``Style``.
+
+    :raises TypeError: For a style or key of the wrong type.
+    :raises ValueError: For an unknown style name, key or corner.
+    """
+    if isinstance(style, str):
+        if style not in STYLES:
+            raise ValueError(f"style: unknown style {style!r}{suggest(style, STYLES)}; styles: {', '.join(STYLES)}")
+        name, given = style, cast(Mapping[str, object], STYLES[style])
+    elif isinstance(style, Mapping):
+        name, given = "custom", cast(Mapping[str, object], style)
+    else:
+        raise TypeError(f"style must be a style's name or a dict of 'start' and 'rules', not {shown(style)}")
+    unknown = sorted(str(key) for key in set(given) - set(_KEYS))
+    if unknown:
+        raise ValueError(f"style: unknown key {unknown[0]!r}{suggest(unknown[0], _KEYS)}; a style has "
+                         f"{', '.join(repr(key) for key in _KEYS)}")
+    start, rules = given.get("start"), given.get("rules")
+    if not isinstance(start, str):
+        raise TypeError(f"style['start'] must be a rule's name, not {shown(start)}")
+    if not isinstance(rules, Mapping):
+        raise TypeError(f"style['rules'] must be a dict of rules, not {shown(rules)}")
+    floors = given.get("floor_rules", ())
+    if isinstance(floors, str | bytes) or not isinstance(floors, Sequence) or not all(
+            isinstance(f, str) for f in floors):
+        raise TypeError(f"style['floor_rules'] must be a list of rule names, not {shown(floors)}")
+    given_name = given.get("name", name)
+    if not isinstance(given_name, str) or not given_name:
+        raise TypeError(f"style['name'] must be a non-empty string, not {shown(given_name)}")
+    storey = given.get("floor_height")
+    height = None if storey is None else number(storey, "style['floor_height']", low=0.0, above=True)
+    corner = given.get("corner", "PILLAR")
+    if not isinstance(corner, str) or corner not in CORNERS:
+        raise ValueError(f"style['corner'] must be one of {', '.join(CORNERS)}, not {shown(corner)}")
+    return Style(given_name, start, cast(Mapping[str, Any], rules), height, tuple(cast(Sequence[str], floors)), corner)

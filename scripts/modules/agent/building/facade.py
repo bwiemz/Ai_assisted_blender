@@ -34,21 +34,16 @@ from .._uvproject import world_aligned
 from ..schema import suggest
 from ..shapes import arch, railing
 from ..shapes.core import Grid, Layout, add_grid, name_arg
+from ._plan import SLOTS, TEXEL_DENSITY, TEXTURE_SIZE, slot_materials
 from .grammar import Cell, evaluate
-from .styles import STYLES
+from .styles import resolve
 
-#: The material slots, in order: walls (and reveals), trims (cornices, sills, pilasters, keystones,
-#: risers), glass, frames (window and door frames, mullions, railings) and signs.
-SLOTS: tuple[str, ...] = ("wall", "trim", "glass", "frame", "sign")
 #: The face attribute holding each face's cell: its index in ``obj["agent_facade"]["cells"]``.
 CELL_ATTRIBUTE = "facade_cell"
 #: The custom property holding the facade's style, seed, size, floors and cells (JSON).
 RECORD = "agent_facade"
 #: How far anything comes out of the wall face, in metres.
 MOST_PROJECTION = 0.4
-#: World-aligned UVs: texture pixels per metre, at this texture size.
-TEXEL_DENSITY = 512.0
-TEXTURE_SIZE = 2048
 
 _WINDOW_REVEAL = 0.15
 _DOOR_REVEAL = 0.2
@@ -70,9 +65,6 @@ _RAIL = 1.0  # a balcony railing's height
 _WELD = 1e-5  # metres: vertices this close become one
 _TERMINAL_ARGS: dict[str, tuple[str, ...]] = {"WALL": ("rusticated",), "ARCH_WINDOW": ("keystone",),
                                               "SHOPFRONT": ("riser",), "CURTAIN_WALL": ("mullion",)}
-_COLOURS: dict[str, tuple[float, float, float, float]] = {
-    "wall": (0.72, 0.62, 0.52, 1.0), "trim": (0.86, 0.84, 0.78, 1.0), "glass": (0.16, 0.24, 0.32, 1.0),
-    "frame": (0.18, 0.18, 0.2, 1.0), "sign": (0.55, 0.12, 0.1, 1.0)}
 
 _OUT = Vector((0.0, -1.0, 0.0))
 _IN = Vector((0.0, 1.0, 0.0))
@@ -243,11 +235,15 @@ def _bay_window(b: _Builder, cell: Cell) -> None:
     b.face([(x, y, z0) for x, y in plan], "trim", _DOWN)
 
 
+def cornice_profile(height: float) -> tuple[tuple[float, float], ...]:
+    """A cornice's profile ``height`` tall, as (y, z): out toward -Y (at most ``MOST_PROJECTION``), up from its bottom."""
+    out = min(MOST_PROJECTION, 0.9 * height)
+    return ((0.0, 0.0), (-0.25 * out, 0.2 * height), (-0.5 * out, 0.45 * height), (-out, 0.7 * height), (-out, height),
+            (0.0, height))
+
+
 def _cornice(b: _Builder, cell: Cell) -> None:
-    out, tall = min(MOST_PROJECTION, 0.9 * cell.h), cell.h
-    profile = ((0.0, 0.0), (-0.25 * out, 0.2 * tall), (-0.5 * out, 0.45 * tall), (-out, 0.7 * tall), (-out, tall),
-               (0.0, tall))
-    rows = [[(x, y, cell.y + z) for y, z in profile] for x in (cell.x, cell.x + cell.w)]
+    rows = [[(x, y, cell.y + z) for y, z in cornice_profile(cell.h)] for x in (cell.x, cell.x + cell.w)]
     b.grid(Grid(np.array(rows, dtype=np.float64), closed_profile=True, closed_path=False, cap="NGON"), "trim")
 
 
@@ -331,32 +327,6 @@ _TERMINALS: dict[str, Callable[[_Builder, Cell], None]] = {
     "CURTAIN_WALL": _curtain_wall}
 
 
-def _style(style: object) -> tuple[str, Mapping[str, Any], str, tuple[str, ...]]:
-    """The style's name (``custom`` for a dict), rules, start rule and floor rules."""
-    if isinstance(style, str):
-        if style not in STYLES:
-            raise ValueError(f"style: unknown style {style!r}{suggest(style, STYLES)}; styles: {', '.join(STYLES)}")
-        name, given = style, cast(Mapping[str, object], STYLES[style])
-    elif isinstance(style, Mapping):
-        name, given = "custom", cast(Mapping[str, object], style)
-    else:
-        raise TypeError(f"style must be a style's name or a dict of 'start' and 'rules', not {shown(style)}")
-    unknown = sorted(set(given) - {"start", "rules", "floor_height", "floor_rules"})
-    if unknown:
-        raise ValueError(f"style: unknown key {unknown[0]!r}; a style has 'start', 'rules', 'floor_height' and "
-                         "'floor_rules'")
-    start, rules = given.get("start"), given.get("rules")
-    if not isinstance(start, str):
-        raise TypeError(f"style['start'] must be a rule's name, not {shown(start)}")
-    if not isinstance(rules, Mapping):
-        raise TypeError(f"style['rules'] must be a dict of rules, not {shown(rules)}")
-    floors = given.get("floor_rules", ())
-    if isinstance(floors, str | bytes) or not isinstance(floors, Sequence) or not all(
-            isinstance(f, str) for f in floors):
-        raise TypeError(f"style['floor_rules'] must be a list of rule names, not {shown(floors)}")
-    return name, cast(Mapping[str, Any], rules), start, tuple(cast(Sequence[str], floors))
-
-
 def _floors(cells: Sequence[Cell], floor_rules: Sequence[str]) -> int:
     """How many floor-rule applications the cells came from."""
     found: set[str] = set()
@@ -367,19 +337,6 @@ def _floors(cells: Sequence[Cell], floor_rules: Sequence[str]) -> int:
                 found.add("/".join(steps[:k + 1]))
                 break
     return len(found)
-
-
-def _materials(created: list[bpy.types.Material]) -> list[bpy.types.Material]:
-    found: list[bpy.types.Material] = []
-    for slot in SLOTS:
-        name = f"AgentFacade_{slot}"
-        material = bpy.data.materials.get(name)
-        if material is None:
-            material = bpy.data.materials.new(name)
-            created.append(material)
-            material.diffuse_color = _COLOURS[slot]  # pyright: ignore[reportAttributeAccessIssue]  # stub types it as a fixed-size array
-        found.append(material)
-    return found
 
 
 def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VICTORIAN", seed: int = 0,
@@ -407,7 +364,7 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
     :param width: The facade's width in metres.
     :param height: Its height in metres.
     :param style: A name in ``STYLES`` or a style dict (``start``, ``rules``, and optionally
-        ``floor_height`` and ``floor_rules``).
+        ``name``, ``floor_height``, ``floor_rules`` and ``corner``).
     :param seed: Picks the rules' ``choose`` options.
     :param name: The object's name; Blender adds ``.001`` if it is taken.
     :return: The new object, in the active collection.
@@ -417,7 +374,8 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
     """
     wide = number(width, "width", low=0.0, above=True)
     tall = number(height, "height", low=0.0, above=True)
-    style_name, rules, start, floor_rules = _style(style)
+    chosen = resolve(style)
+    style_name, rules, start, floor_rules = chosen.name, chosen.rules, chosen.start, chosen.floor_rules
     label = name_arg(name)
     cells = evaluate(rules, start, wide, tall, seed=seed)
     for cell in cells:
@@ -444,7 +402,7 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
         try:
             builder.bm.to_mesh(mesh)
             mesh.update()
-            for material in _materials(created):
+            for material in slot_materials(created):
                 mesh.materials.append(material)
             obj = bpy.data.objects.new(label, mesh)
         except BaseException:

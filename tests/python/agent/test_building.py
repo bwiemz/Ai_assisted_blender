@@ -8,6 +8,7 @@
 
 import hashlib
 import json
+import math
 import unittest
 from typing import Any, override
 
@@ -16,6 +17,8 @@ import numpy as np
 import numpy.typing as npt
 from agent import building
 from agent.building import grammar
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int32]
@@ -52,12 +55,39 @@ def cells_of(mesh: bpy.types.Mesh) -> Ints:
     return values
 
 
+def face_vertices(mesh: bpy.types.Mesh) -> list[list[int]]:
+    corners = np.zeros(len(mesh.loops), dtype=np.int64)
+    starts = np.zeros(len(mesh.polygons), dtype=np.int64)
+    totals = np.zeros(len(mesh.polygons), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", corners)
+    mesh.polygons.foreach_get("loop_start", starts)
+    mesh.polygons.foreach_get("loop_total", totals)
+    return [corners[s:s + n].tolist() for s, n in zip(starts.tolist(), totals.tolist(), strict=True)]
+
+
 def record(obj: bpy.types.Object) -> dict[str, Any]:
     value = obj[building.RECORD]
     assert isinstance(value, str)
     found = json.loads(value)
     assert isinstance(found, dict)
     return found
+
+
+def world_co(obj: bpy.types.Object) -> Floats:
+    m = np.array(obj.matrix_world)
+    return co_of(mesh_of(obj)) @ m[:3, :3].T + m[:3, 3]
+
+
+def face_ints(mesh: bpy.types.Mesh, name: str) -> Ints:
+    found = mesh.attributes.get(name)
+    assert isinstance(found, bpy.types.IntAttribute) and found.domain == 'FACE'
+    values = np.zeros(len(found.data), dtype=np.int32)
+    found.data.foreach_get("value", values)
+    return values
+
+
+RECT = [(0.0, 0.0), (10.0, 0.0), (10.0, 8.0), (0.0, 8.0)]
+L_SHAPE = [(0.0, 0.0), (12.0, 0.0), (12.0, 6.0), (6.0, 6.0), (6.0, 12.0), (0.0, 12.0)]
 
 
 def mesh_hash(obj: bpy.types.Object) -> str:
@@ -184,6 +214,143 @@ class FacadeTest(unittest.TestCase):
             building.facade(4.0, 0.12, style=tiny)
         self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials)), counts)
 
+
+class MassTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def facades(self, made: bpy.types.Collection) -> list[bpy.types.Object]:
+        found = [obj for obj in made.objects if building.RECORD in obj]
+        return sorted(found, key=lambda obj: int(obj.name.rsplit("_", 1)[1]))
+
+    def drop(self, made: bpy.types.Collection, at: tuple[float, float]) -> float | None:
+        """The height of the first thing a ray down through ``at`` meets in ``made``, if any."""
+        found: float | None = None
+        for obj in made.objects:
+            tree = BVHTree.FromPolygons(world_co(obj).tolist(), face_vertices(mesh_of(obj)))
+            hit = tree.ray_cast(Vector((at[0], at[1], 100.0)), Vector((0.0, 0.0, -1.0)))[0]
+            if hit is not None and (found is None or hit.z > found):
+                found = hit.z
+        return found
+
+    def test_mass_rectangle(self) -> None:
+        height = 3 * 3.6  # VICTORIAN floors
+        steep, low = math.tan(math.radians(70.0)), math.tan(math.radians(20.0))
+        for kind in building.ROOF_KINDS:
+            with self.subTest(roof=kind):
+                made = building.mass(RECT, floors=3, roof=kind, name=f"B_{kind}")
+                self.assertIn(made.name, bpy.context.scene.collection.children)
+                facades = self.facades(made)
+                self.assertEqual(len(facades), 4)
+                for obj in facades:
+                    self.assertEqual(record(obj)["floors"], 3, obj.name)
+                for k, (x, y) in enumerate(RECT):
+                    for obj in (facades[k], facades[k - 1]):  # the facades either side of corner k share it
+                        co = world_co(obj)
+                        for z in (0.0, height):
+                            gap = float(np.linalg.norm(co - (x, y, z), axis=1).min())
+                            self.assertLess(gap, 1e-4, f"{obj.name} at corner {k}, z {z}")
+                front = world_co(facades[0])  # along y = 0: out is -Y, openings set back into the building
+                self.assertLess(float(front[:, 1].min()), -0.1)
+                self.assertLessEqual(float(front[:, 1].max()), 0.25)
+                (roof,) = [obj for obj in made.objects if obj.name.endswith("_roof")]
+                co = world_co(roof)
+                inside = co[(co[:, 0] > -1e-6) & (co[:, 0] < 10.0 + 1e-6) & (co[:, 1] > -1e-6) & (co[:, 1] < 8.0 + 1e-6)]
+                self.assertAlmostEqual(float(inside[:, 2].min()), height, delta=1e-3)
+                if kind == "MANSARD":
+                    curb = height + 0.7 * 4.0 / (0.7 / steep + 0.3 / low)
+                    self.assertLess(float(np.abs(co[:, 2] - curb).min()), 1e-4)
+                if kind == "FLAT":  # the top cornice turns each corner: from above, just outside one, it is there
+                    for x, y, dx, dy in ((0.0, 0.0, -1, -1), (10.0, 8.0, 1, 1)):
+                        down = self.drop(made, (x + 0.2 * dx, y + 0.2 * dy))
+                        self.assertIsNotNone(down, (x, y))
+                        assert down is not None
+                        self.assertAlmostEqual(down, height, delta=1e-4)
+
+    def test_mass_any_footprint(self) -> None:
+        made = building.mass(L_SHAPE, floors=2, style="MODERN", seed=3)
+        facades = self.facades(made)
+        self.assertEqual(len(facades), 6)
+        self.assertEqual({record(obj)["floors"] for obj in facades}, {2})
+        co = np.concatenate([world_co(obj) for obj in made.objects])
+        self.assertAlmostEqual(float(co[:, 2].max()), 2 * 3.4 + 1.0, delta=0.05)  # MODERN's own parapet
+        (roof,) = [obj for obj in made.objects if obj.name.endswith("_roof")]
+        lining = world_co(roof)  # the facades' parapet is lined inside: from the roof its back is never seen
+        self.assertAlmostEqual(float(lining[:, 2].max()), 2 * 3.4 + 1.0, delta=1e-4)
+        tall = building.mass(RECT, floors=4, floor_height=4.0, name="Tall")  # floors kept at another floor height
+        self.assertEqual({record(obj)["floors"] for obj in self.facades(tall)}, {4})
+        self.assertAlmostEqual(float(world_co(self.facades(tall)[0])[:, 2].max()), 16.0, delta=1e-4)
+
+    def test_mass_errors(self) -> None:
+        counts = (len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials), len(bpy.data.collections))
+        with self.assertRaisesRegex(ValueError, "floors"):
+            building.mass(RECT, floors=0)
+        with self.assertRaisesRegex(ValueError, "DOME"):
+            building.mass(RECT, floors=2, roof="DOME")
+        with self.assertRaisesRegex(ValueError, "footprint"):  # a hip roof needs a rectangle or regular polygon
+            building.mass(L_SHAPE, floors=2, roof="HIP")
+        with self.assertRaisesRegex(ValueError, "footprint"):
+            building.mass([(0.0, 0.0), (4.0, 4.0), (4.0, 0.0), (0.0, 4.0)], floors=1)  # crosses itself
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials),
+                          len(bpy.data.collections)), counts)
+
+    def test_interior_cards(self) -> None:
+        made = building.mass(RECT, floors=3)
+        cards = building.interior_cards(made, depth=3.0, atlas_cells=8, seed=1)
+        self.assertIn(cards.name, made.objects)
+        facades = self.facades(made)
+        windows = sorted((obj.name, k) for obj in facades for k, cell in enumerate(record(obj)["cells"])
+                         if cell["rule"] in building.GLAZED)
+        mesh = mesh_of(cards)
+        self.assertEqual(len(mesh.polygons), len(windows))
+        rooms = face_ints(mesh, building.CARD_ATTRIBUTE)
+        self.assertTrue(((rooms >= 0) & (rooms < 8)).all())
+        self.assertGreater(len(set(rooms.tolist())), 1)
+        placed = json.loads(str(cards[building.CARDS_RECORD]))["cards"]
+        self.assertEqual(sorted((card["facade"], card["cell"]) for card in placed), windows)
+        world = world_co(cards)
+        glass = building.SLOTS.index("glass")
+        for ring, card in zip(face_vertices(mesh), placed, strict=True):
+            facade = bpy.data.objects[card["facade"]]
+            own = mesh_of(facade)
+            mine = (cells_of(own) == card["cell"]) & (slots(own) == glass)
+            corners = sorted({v for k, face in enumerate(face_vertices(own)) if mine[k] for v in face})
+            glass_y = float(co_of(own)[corners, 1].max())  # the innermost glass
+            m = np.array(facade.matrix_world.inverted())
+            local = world[ring] @ m[:3, :3].T + m[:3, 3]
+            np.testing.assert_allclose(local[:, 1], glass_y + 3.0, atol=1e-4)
+
+    def test_floor_plan_reachable(self) -> None:
+        footprint = [(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]
+        plan = building.floor_plan(footprint, rooms=5, seed=2)
+        found = json.loads(str(plan[building.PLAN_RECORD]))
+        rooms, doors = found["rooms"], found["doors"]
+        self.assertEqual(len(rooms), 5)
+        for room in rooms:
+            corners = np.array(room["corners"])
+            self.assertGreaterEqual(float(np.ptp(corners, axis=0).min()), 2.5 - 1e-9, room)
+        reached, todo = {0}, [0]
+        while todo:
+            here = todo.pop()
+            for door in doors:
+                if here in door["rooms"]:
+                    other = door["rooms"][1 - door["rooms"].index(here)]
+                    if other not in reached:
+                        reached.add(other)
+                        todo.append(other)
+        self.assertEqual(reached, set(range(5)))
+        mesh = mesh_of(plan)
+        self.assertEqual(set(face_ints(mesh, building.ROOM_ATTRIBUTE).tolist()) - {-1}, set(range(5)))
+        tree = BVHTree.FromPolygons(co_of(mesh).tolist(), face_vertices(mesh))
+        for door in doors:  # a door is a gap: a ray along the wall's normal through it meets no wall
+            centre, normal = Vector((*door["centre"], 1.0)), Vector((*door["normal"], 0.0))
+            hit = tree.ray_cast(centre - normal * 0.5, normal, 1.0)[0]
+            self.assertIsNone(hit, door)
+        with self.assertRaisesRegex(ValueError, "rooms"):
+            building.floor_plan(footprint, rooms=40)
+        with self.assertRaisesRegex(ValueError, "rooms"):
+            building.floor_plan(footprint, rooms=0)
 
 if __name__ == "__main__":
     _ = unittest.main()

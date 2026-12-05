@@ -223,6 +223,23 @@ class ShapesArchitectureTest(unittest.TestCase):
             shapes.roof(hexagon(2.0), kind="GABLE")
         self.assertEqual(len(bpy.data.objects), objects)
 
+    def test_roof_mansard(self) -> None:
+        # A steep lower slope (70 degrees) to a curb at 70 % of the height, then a low hip (20 degrees).
+        steep, low = math.tan(math.radians(70.0)), math.tan(math.radians(20.0))
+        height = 2.5 / (0.7 / steep + 0.3 / low)  # RECT's half width reached by both slopes
+        curb = 0.7 * height / steep  # the curb's inset from the wall line
+        co = coordinates(shapes.roof(RECT, kind="MANSARD", overhang=0.0, thickness=0.05))
+        self.assertAlmostEqual(float(co[:, 2].min()), 0.0, places=6)
+        self.assertAlmostEqual(float(co[:, 2].max()), height + 0.05 / math.cos(math.radians(20.0)), places=6)
+        at_curb = co[np.abs(co[:, 2] - 0.7 * height) < 1e-6]
+        self.assertTrue(np.isclose(np.abs(at_curb[:, 1]), 2.5 - curb, atol=1e-6).any())  # the long sides' curb
+        self.assertTrue(np.isclose(np.abs(at_curb[:, 0]), 4.0 - curb, atol=1e-6).any())  # the hipped ends'
+        self.assertEqual(health.report(shapes.roof(RECT, kind="MANSARD"), check_uv=False)["non_manifold_edges"], 0)
+        peak = coordinates(shapes.roof(hexagon(3.0), kind="MANSARD", overhang=0.0))
+        self.assertEqual(int((peak[:, 2] > peak[:, 2].max() - 1e-6).sum()), 1)  # a regular polygon's hips meet
+        with self.assertRaisesRegex(ValueError, "pitch.*MANSARD"):
+            shapes.roof(RECT, kind="MANSARD", pitch=50.0)
+
     def test_pagoda_tiers(self) -> None:
         pitch = math.radians(30.0)
         apothem = 3.0 * math.cos(math.pi / 6.0)

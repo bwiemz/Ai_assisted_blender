@@ -1,0 +1,196 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+Shared by the building tools: footprints, outlines moved in or out, faces wound to look a given
+way, the facade materials and finished objects.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from typing import cast
+
+import bmesh
+import bpy
+import numpy as np
+import numpy.typing as npt
+from mathutils import Vector
+
+from .._uvproject import world_aligned
+from ..shapes.core import points, unrepeated
+
+Floats = npt.NDArray[np.float64]
+Colour = tuple[float, float, float, float]
+
+#: The material slots, in order: walls (and reveals), trims (cornices, sills, pilasters, keystones,
+#: risers, quoins), glass, frames (window and door frames, mullions, railings) and signs.
+SLOTS: tuple[str, ...] = ("wall", "trim", "glass", "frame", "sign")
+#: World-aligned UVs: texture pixels per metre, at this texture size.
+TEXEL_DENSITY = 512.0
+TEXTURE_SIZE = 2048
+#: Each slot's material's viewport colour.
+SLOT_COLOURS: dict[str, Colour] = {
+    "wall": (0.72, 0.62, 0.52, 1.0), "trim": (0.86, 0.84, 0.78, 1.0), "glass": (0.16, 0.24, 0.32, 1.0),
+    "frame": (0.18, 0.18, 0.2, 1.0), "sign": (0.55, 0.12, 0.1, 1.0)}
+WELD = 1e-5  # metres: vertices this close become one
+_MOST_CORNERS = 256
+_SHARPEST = math.radians(170.0)  # the most an outline may turn at a corner
+
+
+def _crosses(a: Floats, b: Floats, c: Floats, d: Floats) -> bool:
+    """Whether segments ab and cd cross (touching ends do not count)."""
+
+    def side(p: Floats, q: Floats, r: Floats) -> float:
+        return float((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]))
+
+    return side(c, d, a) * side(c, d, b) < 0.0 and side(a, b, c) * side(a, b, d) < 0.0
+
+
+def footprint(value: object, arg: str = "footprint") -> tuple[Floats, float]:
+    """
+    An outline given as (x, y) points or level (x, y, z) ones: its corners, counter-clockwise
+    (N, 2), and its height, else an error naming ``arg``. It must enclose an area, not cross
+    itself and not turn back on itself at a corner.
+    """
+    try:
+        dims = len(cast(Sequence[Sequence[object]], value)[0])  # ``points`` names any other shape
+    except (TypeError, IndexError, KeyError):
+        dims = 2
+    array = unrepeated(points(value, arg, 3 if dims == 3 else 2, least=3), 3)
+    if len(array) > _MOST_CORNERS:
+        raise ValueError(f"{arg} has {len(array)} corners, over the {_MOST_CORNERS} a building takes")
+    size = max(float(np.ptp(array[:, :2], axis=0).max()), 1e-9)
+    level = 0.0
+    if array.shape[1] == 3:
+        if float(np.ptp(array[:, 2])) > 1e-6 * max(size, 1.0):
+            raise ValueError(f"{arg}: its points must be level (all at one height)")
+        level = float(array[0, 2])
+    corners = array[:, :2].copy()
+    area = 0.5 * float(np.sum(corners[:, 0] * np.roll(corners[:, 1], -1) - np.roll(corners[:, 0], -1) * corners[:, 1]))
+    if abs(area) < 1e-9 * size * size:
+        raise ValueError(f"{arg}: its points enclose no area")
+    if area < 0.0:
+        corners = corners[::-1].copy()
+    edges = np.roll(corners, -1, axis=0) - corners
+    lengths = np.linalg.norm(edges, axis=1)
+    if float(lengths.min()) < 1e-6:
+        raise ValueError(f"{arg}: two of its points are in the same place")
+    count = len(corners)
+    for i in range(count):
+        for j in range(i + 2, count - (1 if i == 0 else 0)):
+            if _crosses(corners[i], corners[(i + 1) % count], corners[j], corners[(j + 1) % count]):
+                raise ValueError(f"{arg}: its sides {i} and {j} cross")
+    unit = edges / lengths[:, None]
+    before = np.roll(unit, 1, axis=0)
+    turns = np.arctan2(before[:, 0] * unit[:, 1] - before[:, 1] * unit[:, 0], np.sum(before * unit, axis=1))
+    sharp = np.flatnonzero(np.abs(turns) > _SHARPEST)
+    if len(sharp):
+        raise ValueError(f"{arg}: it turns back on itself at corner {int(sharp[0])}")
+    return corners, level
+
+
+def inset(corners: Floats, d: float) -> Floats:
+    """A counter-clockwise outline moved ``d`` inward (outward for d < 0), its corners mitred."""
+    edges = np.roll(corners, -1, axis=0) - corners
+    unit = edges / np.linalg.norm(edges, axis=1)[:, None]
+    inward = np.column_stack([-unit[:, 1], unit[:, 0]])  # left of each side: inside a counter-clockwise outline
+    before = np.roll(inward, 1, axis=0)
+    return corners + d * (before + inward) / (1.0 + np.sum(before * inward, axis=1))[:, None]
+
+
+def slot_materials(created: list[bpy.types.Material]) -> list[bpy.types.Material]:
+    """The ``AgentFacade_<slot>`` materials in ``SLOTS`` order, each made when missing (and added to ``created``)."""
+    return materials([(f"AgentFacade_{slot}", SLOT_COLOURS[slot]) for slot in SLOTS], created)
+
+
+def materials(specs: Sequence[tuple[str, Colour]], created: list[bpy.types.Material]) -> list[bpy.types.Material]:
+    """The materials named in ``specs``, each made with its viewport colour when missing (and added to ``created``)."""
+    found: list[bpy.types.Material] = []
+    for name, colour in specs:
+        material = bpy.data.materials.get(name)
+        if material is None:
+            material = bpy.data.materials.new(name)
+            created.append(material)
+            material.diffuse_color = colour  # pyright: ignore[reportAttributeAccessIssue]  # stub types it as a fixed-size array
+        found.append(material)
+    return found
+
+
+class Faces:
+    """A bmesh being built: faces wound to look a given way, each with its material index."""
+
+    def __init__(self) -> None:
+        self.bm: bmesh.types.BMesh = bmesh.new()
+
+    def add(self, corners: Sequence[Sequence[float]], material: int, facing: Sequence[float]) -> bmesh.types.BMFace:
+        made = self.bm.faces.new([self.bm.verts.new(c) for c in corners])
+        made.normal_update()
+        if made.normal.dot(Vector(facing)) < 0.0:
+            made.normal_flip()
+        made.material_index = material
+        return made
+
+    def prism(self, outline: Floats, z0: float, z1: float, material: int, *, hole: Floats | None = None,
+              bottom: bool = True, outer: bool = True) -> None:
+        """
+        A prism on a counter-clockwise outline from ``z0`` up to ``z1``; with ``hole`` (the
+        outline moved inward, corner for corner) a ring round it. ``bottom=False`` leaves it open
+        below, ``outer=False`` a ring without its outer sides (a lining).
+        """
+        count = len(outline)
+        rings = ([(outline, 1.0)] if outer or hole is None else []) + ([] if hole is None else [(hole, -1.0)])
+        for ring, sign in rings:  # the outer sides look out, the hole's look into it
+            for k in range(count):
+                a, b = ring[k], ring[(k + 1) % count]
+                normal = (sign * float(b[1] - a[1]), -sign * float(b[0] - a[0]), 0.0)
+                self.add(((a[0], a[1], z0), (b[0], b[1], z0), (b[0], b[1], z1), (a[0], a[1], z1)), material, normal)
+        for z, facing, wanted in ((z1, 1.0, True), (z0, -1.0, bottom)):
+            if not wanted:
+                continue
+            if hole is None:
+                self.add([(float(x), float(y), z) for x, y in outline], material, (0.0, 0.0, facing))
+                continue
+            for k in range(count):
+                a, b, c, d = outline[k], outline[(k + 1) % count], hole[(k + 1) % count], hole[k]
+                self.add([(float(p[0]), float(p[1]), z) for p in (a, b, c, d)], material, (0.0, 0.0, facing))
+
+    def free(self) -> None:
+        self.bm.free()
+
+    def finish(self, name: str, slots: Sequence[bpy.types.Material], collection: bpy.types.Collection, *,
+               uvs: bool = True) -> bpy.types.Object:
+        """
+        The faces welded, flat, with world-aligned UVs (unless ``uvs`` is False: the caller laid
+        its own), as a new object named ``name`` in ``collection``; nothing is left behind if
+        that fails. Frees the bmesh.
+        """
+        try:
+            _ = bmesh.ops.remove_doubles(self.bm, verts=list(self.bm.verts), dist=WELD)
+            for face in self.bm.faces:
+                face.smooth = False
+            if uvs:
+                world_aligned(self.bm, TEXEL_DENSITY / TEXTURE_SIZE)
+            mesh = bpy.data.meshes.new(name)
+            try:
+                self.bm.to_mesh(mesh)
+                mesh.update()
+                for material in slots:
+                    mesh.materials.append(material)
+                obj = bpy.data.objects.new(name, mesh)
+            except BaseException:
+                bpy.data.meshes.remove(mesh)
+                raise
+            try:
+                collection.objects.link(obj)
+            except BaseException:
+                bpy.data.objects.remove(obj)
+                bpy.data.meshes.remove(mesh)
+                raise
+            return obj
+        finally:
+            self.bm.free()

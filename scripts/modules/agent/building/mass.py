@@ -1,0 +1,314 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+Buildings from footprints: ``mass`` stands a facade on every side of a footprint, dresses its
+corners and puts a roof on top.
+"""
+
+from __future__ import annotations
+
+__all__ = ("BUILDING_RECORD", "ROOF_KINDS", "mass")
+
+import json
+import math
+import random
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any, cast
+
+import bpy
+import numpy as np
+from mathutils import Matrix
+
+from .._numbers import number, whole
+from ..shapes import roof as shapes_roof
+from ..shapes.core import choice, name_arg
+from ._plan import (
+    TEXEL_DENSITY,
+    TEXTURE_SIZE,
+    Faces,
+    Floats,
+    inset,
+    materials,
+    slot_materials,
+)
+from ._plan import footprint as outline_of
+from .facade import RECORD, cornice_profile, facade
+from .styles import Style, resolve
+
+#: The roofs ``mass`` puts on: flat (a deck, and a parapet unless the facades end in one), or a
+#: ``shapes.roof`` of that kind (these need a rectangle or regular polygon).
+ROOF_KINDS: tuple[str, ...] = ("FLAT", "GABLE", "HIP", "MANSARD")
+#: The custom property on a building's collection: its footprint, floors, style, roof and parts (JSON).
+BUILDING_RECORD = "agent_building"
+
+_MOST_FLOORS = 200
+_OVERHANG = {"GABLE": 0.3, "HIP": 0.3, "MANSARD": 0.1}  # metres: a MANSARD's eaves run on down its steep slope
+_PITCH = 35.0  # GABLE and HIP roofs' pitch (``shapes.roof``'s default)
+_PARAPET = (0.25, 0.9)  # a FLAT roof's parapet: thickness, height
+_LINING = 0.2  # how thick a FLAT roof makes the facades' own parapet, lining its inside
+_COPING = (0.05, 0.1)  # its coping: how far it comes out each side, its height
+_QUOIN = (0.45, 0.25, 0.3, 0.03, 0.04)  # a long and a short block, a course's height, the joint, how far out
+_PILLAR = (0.3, 0.12)  # a corner pilaster's width along each side, how far out
+_ROOF_COLOUR = (0.24, 0.25, 0.28, 1.0)
+_METRES = re.compile(r"\s*(~?)(\d+(?:\.\d*)?|\.\d+)m\s*")
+
+
+def _restoreyed(rules: Mapping[str, Any], old: float, new: float) -> dict[str, Any]:
+    """``rules`` with every split part sized exactly ``old`` metres (fixed or repeated) sized ``new``."""
+    found: dict[str, Any] = {}
+    for name, rule in rules.items():
+        parts = rule.get("parts") if isinstance(rule, Mapping) else None
+        if isinstance(parts, Sequence) and not isinstance(parts, str | bytes):
+            changed: list[object] = []
+            for part in parts:
+                size = part.get("size") if isinstance(part, Mapping) else None
+                matched = _METRES.fullmatch(size) if isinstance(size, str) else None
+                if matched is not None and abs(float(matched.group(2)) - old) < 1e-9:
+                    part = {**cast(Mapping[str, object], part), "size": f"{matched.group(1)}{new:.9f}m"}
+                changed.append(part)
+            rule = {**cast(Mapping[str, object], rule), "parts": changed}
+        found[name] = rule
+    return found
+
+
+def _cap(style: Style, rules: Mapping[str, Any]) -> float:
+    """The metres a facade has above its floors: its start rule's fixed parts that are not floors (a parapet)."""
+    start = rules.get(style.start)
+    parts = start.get("parts") if isinstance(start, Mapping) and start.get("split") == "Y" else None
+    if not isinstance(parts, Sequence) or isinstance(parts, str | bytes):
+        return 0.0
+    total = 0.0
+    for part in parts:
+        if not isinstance(part, Mapping):
+            continue
+        size, rule = part.get("size"), part.get("rule")
+        matched = _METRES.fullmatch(size) if isinstance(size, str) else None
+        if matched is not None and not matched.group(1) and isinstance(rule, str) and rule not in style.floor_rules:
+            total += float(matched.group(2))
+    return total
+
+
+def _placed(a: Floats, b: Floats, level: float) -> Matrix:
+    """A facade's matrix: its x along a -> b, its face (-Y) out of a counter-clockwise footprint."""
+    u = (b - a) / float(np.linalg.norm(b - a))
+    return Matrix(((u[0], -u[1], 0.0, a[0]), (u[1], u[0], 0.0, a[1]), (0.0, 0.0, 1.0, level), (0.0, 0.0, 0.0, 1.0)))
+
+
+def _corner_block(faces: Faces, c: Floats, back: Floats, ahead: Floats, lengths: tuple[float, float], out: float,
+                  z0: float, z1: float) -> None:
+    """A block wrapping a convex corner ``c``: ``lengths`` back along the side before and ahead along the one after."""
+    n1 = np.array([back[1], -back[0]])  # the sides' outward normals (``back`` and ``ahead`` point along the outline)
+    n2 = np.array([ahead[1], -ahead[0]])
+    tip = c + out * (n1 + n2) / (1.0 + float(np.dot(n1, n2)))
+    outline = np.array([c - back * lengths[0], c - back * lengths[0] + n1 * out, tip, c + ahead * lengths[1] + n2 * out,
+                        c + ahead * lengths[1], c])
+    faces.prism(outline, z0, z1, 1)
+
+
+def _corners(faces: Faces, corners: Floats, level: float, height: float, dressing: str) -> None:
+    count = len(corners)
+    edges = np.roll(corners, -1, axis=0) - corners
+    lengths = np.linalg.norm(edges, axis=1)
+    unit = edges / lengths[:, None]
+    for k in range(count):
+        back, ahead = unit[k - 1], unit[k]
+        if back[0] * ahead[1] - back[1] * ahead[0] <= 1e-9 or dressing == "NONE":
+            continue  # a concave (or straight) corner: nothing to wrap
+        room = 0.45 * min(float(lengths[k - 1]), float(lengths[k]))
+        if dressing == "PILLAR":
+            width, out = _PILLAR
+            _corner_block(faces, corners[k], back, ahead, (min(width, room), min(width, room)), out, level,
+                          level + height)
+            continue
+        long, short, course, joint, out = _QUOIN
+        rows = max(1, round(height / course))
+        step = height / rows
+        for row in range(rows):
+            sizes = (long, short) if row % 2 == 0 else (short, long)
+            _corner_block(faces, corners[k], back, ahead, (min(sizes[0], room), min(sizes[1], room)), out,
+                          level + row * step + joint / 2.0, level + (row + 1) * step - joint / 2.0)
+
+
+def _cornice_corners(faces: Faces, corners: Floats, sides: Sequence[bpy.types.Object], level: float) -> None:
+    """
+    At each convex corner, the cornices both facades end in there turned round it: their profile
+    swept from one facade's end to the other's start through the mitre.
+    """
+    count = len(corners)
+    edges = np.roll(corners, -1, axis=0) - corners
+    lengths = np.linalg.norm(edges, axis=1)
+    unit = edges / lengths[:, None]
+    bands: list[set[tuple[float, float]]] = []
+    for k, side in enumerate(sides):  # each facade's cornices at its start (x = 0) and end (x = its length)
+        cells = cast(list[dict[str, Any]], json.loads(str(side[RECORD]))["cells"])
+        bands.append({(round(float(c["y"]), 6), round(float(c["h"]), 6)) for c in cells if c["rule"] == "CORNICE"
+                      and abs(float(c["x"])) < 1e-6})
+        bands.append({(round(float(c["y"]), 6), round(float(c["h"]), 6)) for c in cells if c["rule"] == "CORNICE"
+                      and abs(float(c["x"]) + float(c["w"]) - float(lengths[k])) < 1e-6})
+    for k in range(count):
+        back, ahead = unit[k - 1], unit[k]
+        if back[0] * ahead[1] - back[1] * ahead[0] <= 1e-9:
+            continue  # at a concave corner the cornices run into each other, a mitre of their own
+        n1, n2 = np.array([back[1], -back[0]]), np.array([ahead[1], -ahead[0]])
+        directions = (n1, (n1 + n2) / (1.0 + float(np.dot(n1, n2))), n2)  # out of the side before, the mitre, the side after
+        for y, h in sorted(bands[2 * ((k - 1) % count) + 1] & bands[2 * k]):
+            profile = cornice_profile(h)
+            rows = [[(*(corners[k] - d * p), level + y + z) for p, z in profile] for d in directions]
+            for r in range(2):
+                for j in range(len(profile)):
+                    j1 = (j + 1) % len(profile)
+                    (y0, z0), (y1, z1) = profile[j], profile[j1]
+                    across = (-(z1 - z0), y1 - y0)  # the profile side's outward normal in (y, z): it runs clockwise
+                    out = -(directions[r] + directions[r + 1]) / 2.0 * across[0]
+                    faces.add((rows[r][j], rows[r + 1][j], rows[r + 1][j1], rows[r][j1]), 1,
+                              (float(out[0]), float(out[1]), float(across[1])))
+
+
+def _gables(faces: Faces, corners: Floats, base: float) -> None:
+    """The triangles filling a GABLE roof's ends, on the rectangle's shorter sides (``shapes.roof`` puts the ridge along its length)."""
+    lengths = np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
+    ends = (1, 3) if lengths[0] + lengths[2] >= lengths[1] + lengths[3] else (0, 2)
+    half = 0.25 * float(lengths[ends[0]] + lengths[ends[1]])
+    rise = half * math.tan(math.radians(_PITCH))
+    for k in ends:
+        a, b = corners[k], corners[(k + 1) % 4]
+        middle = (a + b) / 2.0
+        facing = (float(b[1] - a[1]), -float(b[0] - a[0]), 0.0)
+        faces.add(((a[0], a[1], base), (b[0], b[1], base), (middle[0], middle[1], base + rise)), 0, facing)
+
+
+def _flat(faces: Faces, corners: Floats, base: float, cap: float) -> None:
+    """
+    A FLAT roof: a deck at ``base``; a parapet ring with a coping when the facades end at the
+    deck (``cap`` 0), else a lining inside their own ``cap`` metres above it.
+    """
+    faces.add([(float(x), float(y), base) for x, y in corners], 2, (0.0, 0.0, 1.0))
+    if cap > 0.0:
+        faces.prism(corners, base, base + cap, 0, hole=inset(corners, _LINING), bottom=False, outer=False)
+    else:
+        thick, tall = _PARAPET
+        out, cap = _COPING
+        faces.prism(corners, base, base + tall, 0, hole=inset(corners, thick), bottom=False)
+        faces.prism(inset(corners, -out), base + tall, base + tall + cap, 1, hole=inset(corners, thick + out))
+
+
+def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: float | None = None,
+         style: str | Mapping[str, Any] = "VICTORIAN", roof: str = "FLAT", seed: int = 0,
+         name: str = "Building") -> bpy.types.Collection:
+    """
+    Build a building on a footprint: a ``facade`` on each side (its x along the side, its face
+    out), the sides' ends meeting at the footprint's corners; the style's corner dressing (quoins
+    or a pilaster) round each convex corner; a roof at the top of the floors.
+
+    The facades are ``floors`` x ``floor_height`` tall plus whatever their start rule has above
+    the floors (MODERN's parapet). A ``floor_height`` other than the style's resizes the rules'
+    parts sized exactly the style's floor height, so the facades keep ``floors`` floors.
+
+    :param footprint: The outline, counter-clockwise or not, as (x, y) points or level
+        (x, y, z) points to set the ground's height. Any simple outline for FLAT; a rectangle or
+        regular polygon for the other roofs.
+    :param floors: How many floors, 1 to 200.
+    :param floor_height: A floor's height in metres; None takes the style's.
+    :param style: A name in ``STYLES`` or a style dict (see ``facade``).
+    :param roof: One of ``ROOF_KINDS``: FLAT (a deck, with a parapet and coping when the facades
+        have none), GABLE (with its end walls filled), HIP or MANSARD.
+    :param seed: Seeds each side's facade (each side gets its own).
+    :param name: The collection's name; Blender adds ``.001`` if it is taken. Its objects are
+        ``<collection>_facade_<side>``, ``<collection>_roof`` and ``<collection>_corners``.
+    :return: A new collection, in the active collection, holding the building's objects, with
+        ``BUILDING_RECORD``: ``{"footprint", "level", "floors", "floor_height", "height", "style",
+        "roof", "seed"}``.
+    :raises TypeError: For arguments of the wrong type.
+    :raises ValueError: For a footprint that crosses itself or encloses nothing, a roof its
+        footprint cannot take, a style without a floor height when none is given, or a side too
+        short for its facade's rules (naming the rule). Nothing is left behind.
+    """
+    corners, level = outline_of(footprint)
+    count = whole(floors, "floors", low=1, high=_MOST_FLOORS)
+    chosen = resolve(style)
+    kind = cast(str, choice(roof, "roof", ROOF_KINDS))
+    if floor_height is None:
+        if chosen.floor_height is None:
+            raise ValueError("floor_height: the style gives none; pass floor_height")
+        storey = chosen.floor_height
+    else:
+        storey = number(floor_height, "floor_height", low=0.0, above=True)
+    seeds = random.Random(whole(seed, "seed", low=-(2**63), high=2**63 - 1))
+    label = name_arg(name)
+    rules = chosen.rules
+    if chosen.floor_height is not None and abs(storey - chosen.floor_height) > 1e-9:
+        rules = _restoreyed(rules, chosen.floor_height, storey)
+    cap = _cap(chosen, rules)
+    top = count * storey
+    sides = {"name": chosen.name, "start": chosen.start, "rules": rules, "floor_height": storey,
+             "floor_rules": list(chosen.floor_rules), "corner": chosen.corner}
+    known = set(bpy.data.materials.keys())
+    created: list[bpy.types.Object] = []
+    collection = bpy.data.collections.new(label)
+    try:
+        bpy.context.collection.children.link(collection)
+        prefix = collection.name
+
+        def adopt(obj: bpy.types.Object) -> bpy.types.Object:
+            created.append(obj)
+            collection.objects.link(obj)
+            for owner in list(obj.users_collection):
+                if owner != collection:
+                    owner.objects.unlink(obj)
+            return obj
+
+        # The roof first: it refuses a footprint it cannot take before anything else is built.
+        made_materials: list[bpy.types.Material] = []
+        roofing = materials([("AgentRoof", _ROOF_COLOUR)], made_materials)
+        if kind == "FLAT":
+            faces = Faces()
+            try:
+                _flat(faces, corners, level + top, cap)
+            except BaseException:
+                faces.free()
+                raise
+            created.append(faces.finish(f"{prefix}_roof", [*slot_materials(made_materials)[:2], *roofing], collection))
+        else:
+            outline = [(float(x), float(y), level + top) for x, y in corners]
+            covering = adopt(shapes_roof(outline, kind=kind, overhang=_OVERHANG[kind], name=f"{prefix}_roof",
+                                         uv_scale=TEXEL_DENSITY / TEXTURE_SIZE))
+            cast(bpy.types.Mesh, covering.data).materials.append(roofing[0])
+        placed: list[bpy.types.Object] = []
+        for k in range(len(corners)):
+            a, b = corners[k], corners[(k + 1) % len(corners)]
+            side = adopt(facade(float(np.linalg.norm(b - a)), top + cap, style=sides, seed=seeds.randrange(2**31),
+                                name=f"{prefix}_facade_{k}"))
+            side.matrix_world = _placed(a, b, level)
+            placed.append(side)
+        dressing = Faces()
+        try:
+            _corners(dressing, corners, level, top + cap, chosen.corner)
+            _cornice_corners(dressing, corners, placed, level)
+            if kind == "GABLE":
+                _gables(dressing, corners, level + top)
+        except BaseException:
+            dressing.free()
+            raise
+        if len(dressing.bm.faces):
+            created.append(dressing.finish(f"{prefix}_corners", slot_materials(made_materials)[:2], collection))
+        else:
+            dressing.free()
+        collection[BUILDING_RECORD] = json.dumps({
+            "footprint": corners.tolist(), "level": level, "floors": count, "floor_height": storey,
+            "height": top + cap, "style": chosen.name, "roof": kind, "seed": seed})
+    except BaseException:
+        for obj in created:
+            data = obj.data
+            bpy.data.objects.remove(obj)
+            if isinstance(data, bpy.types.Mesh) and data.users == 0:
+                bpy.data.meshes.remove(data)
+        bpy.data.collections.remove(collection)
+        for material_name in set(bpy.data.materials.keys()) - known:
+            bpy.data.materials.remove(bpy.data.materials[material_name])
+        raise
+    return collection

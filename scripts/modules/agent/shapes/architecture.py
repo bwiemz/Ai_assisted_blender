@@ -58,8 +58,9 @@ from .core import (
 #: Arch shapes: a semicircle; two arcs meeting in a point (equilateral); an arc flatter than a
 #: semicircle (its ``rise`` given); an S-curved point; a flat lintel.
 ARCHES: tuple[str, ...] = ("ROUND", "POINTED", "SEGMENTAL", "OGEE", "FLAT")
-#: Roof shapes: two slopes and open gable ends; slopes on every side; stacked hip roofs.
-ROOFS: tuple[str, ...] = ("GABLE", "HIP", "PAGODA")
+#: Roof shapes: two slopes and open gable ends; slopes on every side; stacked hip roofs; a steep
+#: lower slope to a curb, then a low hip.
+ROOFS: tuple[str, ...] = ("GABLE", "HIP", "PAGODA", "MANSARD")
 #: Stair shapes: a straight flight; steps round a vertical axis.
 STAIRS: tuple[str, ...] = ("STRAIGHT", "SPIRAL")
 
@@ -67,6 +68,8 @@ _SHARP = 30.0  # degrees between two faces that make their edge sharp
 _RISER = 0.18  # the tallest riser ``stairs`` picks by itself (metres)
 _OGEE = (math.radians(70.0), math.radians(40.0))  # an ogee's lower arc turns in, then its upper arc turns back
 _TIER = 0.7  # a pagoda tier's size against the one below
+_MANSARD = (70.0, 20.0, 0.7)  # a mansard's lower and upper slopes (degrees), its curb's share of the roof's height
+_PITCH = 35.0  # roof's default pitch; a MANSARD takes no other
 _SLOPE_ROWS = 8  # rows of quads from a roof's wall line to its top
 _STRING = 1.5  # a stringer's depth in risers
 _MOST_TIERS = 32  # a pagoda's most tiers (each 0.7 x the one below: the 32nd is 1e-5 of the first)
@@ -578,21 +581,49 @@ def _counts(lengths: Array, curved: bool) -> list[int]:
 
 
 def _hip_slab(part: _Part, inset: Callable[[float], Array], counts: Sequence[int], *, overhang: float, top: float,
-              closed: bool, rows: int, tan: float, rise: float, lift: float, base: float) -> None:
+              closed: bool, rows: int, tan: float, rise: float, lift: float, base: float,
+              crease: tuple[float, float, float] | None = None) -> None:
     """
     One hip roof slab from its eave (``overhang`` outside the wall line) up to ``top`` inside it:
     to the ridge or apex when ``closed``, else to an open ring closed by an edge face. Its top is
-    ``rise`` above its underside; its eaves' corners are lifted by ``lift``.
+    ``rise`` above its underside; its eaves' corners are lifted by ``lift``. With ``crease``
+    (inset, tan, rise) the slope turns at that inset to the second tan and rise (a mansard's
+    curb), the top surface's two slopes meeting mitred above it.
     """
-    reach = ([-overhang, -0.5 * overhang] if overhang > 0.0 else []) + np.linspace(0.0, top, rows + 1).tolist()
+    lower = rows  # the ring at the crease, counted from the wall line
+    if crease is None:
+        inner = np.linspace(0.0, top, rows + 1).tolist()
+    else:
+        lower = min(rows - 1, max(1, round(rows * crease[0] / top)))
+        inner = np.linspace(0.0, crease[0], lower + 1).tolist() + np.linspace(crease[0], top, rows - lower + 1)[1:].tolist()
+    reach = ([-overhang, -0.5 * overhang] if overhang > 0.0 else []) + inner
     weight = [1.0, 0.25] if overhang > 0.0 else []
     along, side = _eaves(counts)
+
+    def height(d: float) -> float:
+        """The underside's height above ``base`` at inset ``d``."""
+        if crease is None or d <= crease[0]:
+            return d * tan
+        return crease[0] * tan + (d - crease[0]) * crease[1]
+
+    def over(crease: tuple[float, float, float], k: int, d: float) -> tuple[float, float]:
+        """The top surface's inset and height above the underside's ring ``k`` (at inset ``d``)."""
+        if k != len(reach) - len(inner) + lower:
+            return d, height(d) + (rise if d < crease[0] else crease[2])
+        shift = (crease[2] - rise) / (tan - crease[1])  # where the two slopes' offset lines meet
+        return d + shift, (d + shift) * tan + rise
+
     under: list[Array] = []
+    upper: list[Array] = []
     for k, d in enumerate(reach):
-        flat = _ring(inset(d), counts)
-        z = base + d * tan + (lift * weight[k] * along if k < len(weight) else np.zeros(len(flat)))
-        under.append(np.column_stack([flat, z]))
-    upper = [ring + np.array([0.0, 0.0, rise]) for ring in under]
+        eave = lift * weight[k] * along if k < len(weight) else np.zeros(len(along))
+        ring = np.column_stack([_ring(inset(d), counts), base + height(d) + eave])
+        under.append(ring)
+        if crease is None:
+            upper.append(ring + np.array([0.0, 0.0, rise]))
+        else:
+            d_over, h_over = over(crease, k, d)
+            upper.append(np.column_stack([_ring(inset(d_over), counts), base + h_over + eave]))
 
     def named(word: str) -> list[str]:
         return [f"{word}{i}" for i in side]
@@ -635,7 +666,7 @@ def _gable_slab(part: _Part, shape: _Footprint, along_count: int, *, overhang: f
 
 
 @builder
-def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: float = 35.0, overhang: float = 0.3,
+def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: float = _PITCH, overhang: float = 0.3,
          thickness: float = 0.12, eave_curve: float = 0.0, tiers: int = 1, tier_height: float | None = None,
          name: str = "Roof", uv_scale: float = 1.0) -> bpy.types.Object:
     """
@@ -649,8 +680,11 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
     :param footprint: The outline the roof sits on: a rectangle (GABLE, HIP) or a regular polygon
         (HIP, PAGODA), as (x, y) points, or level (x, y, z) points to set its height. Rounded
         coordinates are fine: within 0.1 % of regular (or square) it is made exact.
-    :param kind: "GABLE" (ridge along the rectangle's length, open ends), "HIP" or "PAGODA".
-    :param pitch: The slope in degrees, over 0 and at most 75.
+    :param kind: "GABLE" (ridge along the rectangle's length, open ends), "HIP", "PAGODA" or
+        "MANSARD" (hipped: a 70 degree slope from the eaves to a curb at 70 % of the roof's height,
+        then a 20 degree one to the ridge or apex; the eaves overhang runs on down the steep slope).
+    :param pitch: The slope in degrees, over 0 and at most 75. A MANSARD's slopes are fixed: leave
+        it at 35.
     :param overhang: How far the eaves reach past the footprint (and a gable's ends past its own).
     :param thickness: The slab's thickness, square to the slope.
     :param eave_curve: 0 to 1: lift the eaves' corners by eave_curve x overhang x 1.5, rising
@@ -688,6 +722,9 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
         raise ValueError("footprint: a PAGODA roof needs a regular polygon")
     if form != "PAGODA" and (count != 1 or spacing is not None):
         raise ValueError(f"tiers and tier_height are for PAGODA roofs only, not {form}")
+    if form == "MANSARD" and slope != _PITCH:
+        raise ValueError(f"pitch: a MANSARD's slopes are fixed at {_MANSARD[0]:g} and {_MANSARD[1]:g} degrees; leave "
+                         f"pitch at {_PITCH:g}, not {slope:g}")
     tan = math.tan(math.radians(slope))
     rise = thick / math.cos(math.radians(slope))
 
@@ -702,6 +739,16 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
         top = shape.half[1] if shape.rectangle else shape.apothem
         _hip_slab(part, shape.inset, _counts(shape.sides(), curve > 0.0), overhang=out, top=top, closed=True,
                   rows=_SLOPE_ROWS, tan=tan, rise=rise, lift=curve * out * 1.5, base=shape.level)
+        parts.append(part)
+    elif form == "MANSARD":
+        steep, low = (math.tan(math.radians(angle)) for angle in _MANSARD[:2])
+        top = shape.half[1] if shape.rectangle else shape.apothem
+        tall = top / (_MANSARD[2] / steep + (1.0 - _MANSARD[2]) / low)  # both slopes together reach ``top``
+        part = _Part()
+        _hip_slab(part, shape.inset, _counts(shape.sides(), curve > 0.0), overhang=out, top=top, closed=True,
+                  rows=_SLOPE_ROWS, tan=steep, rise=thick / math.cos(math.radians(_MANSARD[0])),
+                  lift=curve * out * 1.5, base=shape.level,
+                  crease=(_MANSARD[2] * tall / steep, low, thick / math.cos(math.radians(_MANSARD[1]))))
         parts.append(part)
     else:  # PAGODA (a regular polygon)
         skirt = (1.0 - _TIER) * shape.apothem
