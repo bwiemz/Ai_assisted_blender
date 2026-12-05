@@ -145,13 +145,13 @@ class VerdictTest(unittest.TestCase):
         """An instance cut by its base colour's alpha (lace) is Masked at clip 0.5 too."""
         lace = {**BAND_ENTRY, "flags": {**BAND_ENTRY["flags"], "AlphaFromBaseColor": True}}
         contract = {**TWO, "materials": {"AgentToon_AnimeHead": HEAD_ENTRY, "AgentToon_Band.001": lace}}
-        for what, band_cut, expected in (("masked", {"masked": True, "clip": 0.5}, []), ("opaque", OPAQUE, None)):
+        for what, band_cut, passes in (("masked", {"masked": True, "clip": 0.5}, True), ("opaque", OPAQUE, False)):
             with self.subTest(what=what):
                 step = Step("import")
                 check_import(step, import_report(GOOD_SLOTS, band_entry=lace, cuts={"MI_AgentHead_Band_001": band_cut}),
                              contract, {"kind": "static"})
-                if expected is not None:
-                    self.assertEqual(step.problems, expected)
+                if passes:
+                    self.assertEqual(step.problems, [])
                 else:
                     self.assertTrue(any(p.startswith("MI_AgentHead_Band_001") and "Masked" in p for p in step.problems),
                                     step.problems)
