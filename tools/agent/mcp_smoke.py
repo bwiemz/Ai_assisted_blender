@@ -100,12 +100,66 @@ def json_of(result: CallToolResult) -> dict[str, Any]:
 
 
 async def run(port: int, checks: Checks) -> None:
-    async with stdio_client(server_params(port)) as (read, write), ClientSession(read, write) as session:
+    # The spend tools write to a throwaway label store, never the real ledger.
+    with tempfile.TemporaryDirectory() as labels:
+        await run_session(port, checks, labels)
+
+
+async def check_spend(session: ClientSession, checks: Checks, folder: str) -> None:
+    """The reservation step of paid generation, against a throwaway ledger: no paid call."""
+    good, cut = f"{folder}/input.png", f"{folder}/cut.png"
+    _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+        "import numpy as np\nfrom agent import image\n"
+        "p = np.zeros((1024, 1024, 4), np.float32)\np[200:824, 300:724] = (0.8, 0.1, 0.1, 1.0)\n"
+        f"image.write({good!r}, p, origin='TOP')\n"
+        "p[:, :] = 0.0\np[300:700, 0:400] = (0.8, 0.1, 0.1, 1.0)\n"
+        f"image.write({cut!r}, p, origin='TOP')\nresult = {{}}")}))
+    lite = {"ai_model": "meshy-6-lite", "should_texture": False}
+    made = json_of(await session.call_tool("agent_spend_reserve", {
+        "service": "meshy", "tool": "meshy_image_to_3d", "inputs": {"file_path": good, **lite}, "tier": 3,
+        "asset": "smoke_prop"}))
+    framing = cast("list[dict[str, Any]]", made.get("framing", []))
+    checks.check(isinstance(made.get("reservation"), int) and made.get("est_usd") == 0.1
+                 and len(framing) == 1 and framing[0].get("ok") is True,
+                 f"agent_spend_reserve reserves a framed input at $0.10 (got {json.dumps(made)[:300]})")
+    again = json_of(await session.call_tool("agent_spend_reserve", {
+        "service": "meshy", "tool": "meshy_image_to_3d", "inputs": {"file_path": good, **lite}, "tier": 3,
+        "asset": "smoke_prop"}))
+    checks.check(again.get("fallback") == "LOCAL_OR_TRIAGE" and again.get("queued") == "cap_hit",
+                 f"a second Tier 3 generation is refused and queued for triage (got {json.dumps(again)[:300]})")
+    status = json_of(await session.call_tool("agent_spend_status", {}))
+    live = cast("list[dict[str, Any]]", status.get("live", []))
+    checks.check(status.get("day_usd") == 0 and len(live) == 1 and live[0].get("asset") == "smoke_prop",
+                 f"agent_spend_status lists the live reservation (got {json.dumps(status)[:300]})")
+    _ = json_of(await session.call_tool("agent_spend_result", {"input_hash": made.get("input_hash"),
+                                                              "path": f"{folder}/smoke.glb"}))
+    cached = json_of(await session.call_tool("agent_spend_reserve", {
+        "service": "meshy", "tool": "meshy_image_to_3d", "inputs": {"file_path": good, **lite}, "tier": 2,
+        "asset": "smoke_wall"}))
+    checks.check(cached.get("cached") == f"{folder}/smoke.glb",
+                 f"an input generated before is refused with its cached result (got {json.dumps(cached)[:300]})")
+    edge = json_of(await session.call_tool("agent_spend_reserve", {
+        "service": "meshy", "tool": "meshy_image_to_3d", "inputs": {"file_path": cut, **lite}, "tier": 2,
+        "asset": "smoke_edge"}))
+    edge_framing = cast("list[dict[str, Any]]", edge.get("framing", []))
+    checks.check("framing" in str(edge.get("refused")) and bool(edge_framing)
+                 and "touches_edge" in edge_framing[0].get("problems", []),
+                 f"an input cut at the edge is refused by the framing check (got {json.dumps(edge)[:300]})")
+    remesh = await session.call_tool("agent_spend_reserve", {
+        "service": "meshy", "tool": "meshy_remesh", "inputs": {"input_task_id": "t"}, "tier": 3, "asset": "x"})
+    checks.check(remesh.isError and "meshy_remesh" in text_of(remesh),
+                 f"a processing tool cannot be reserved (got {text_of(remesh)[:200]})")
+
+
+async def run_session(port: int, checks: Checks, labels: str) -> None:
+    async with stdio_client(server_params(port, BLENDER_AGENT_LABELS=labels)) as (read, write), \
+            ClientSession(read, write) as session:
         _ = await session.initialize()
         tools = {t.name: t for t in (await session.list_tools()).tools}
         for name in ("agent_mesh_health", "agent_snapshot", "agent_node_schema", "agent_rna_schema",
                      "agent_build_node_tree", "agent_checkpoint", "agent_api_reference", "agent_qa_sheet",
-                     "agent_reference_match", "agent_toon_snapshot", "agent_style_check", "agent_library_search"):
+                     "agent_reference_match", "agent_toon_snapshot", "agent_style_check", "agent_library_search",
+                     "agent_spend_reserve", "agent_spend_result", "agent_spend_status"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -217,6 +271,8 @@ async def run(port: int, checks: Checks) -> None:
                      f"a bad kind is an error naming it (got {text_of(bad_kind)[:200]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             f"import shutil, os\nshutil.rmtree(os.path.dirname({library_root!r}))\nresult = {{}}")}))
+
+        await check_spend(session, checks, labels)
 
         schema = json_of(await session.call_tool("agent_node_schema", {"search": "principled"}))
         idnames = {n["bl_idname"] for n in schema.get("node_types", [])}

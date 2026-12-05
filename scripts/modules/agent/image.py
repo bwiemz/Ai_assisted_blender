@@ -22,6 +22,7 @@ from __future__ import annotations
 __all__ = (
     "ORIGINS",
     "atlas",
+    "framing",
     "grid",
     "read",
     "text",
@@ -42,7 +43,8 @@ import imbuf
 import numpy as np
 import numpy.typing as npt
 
-from ._numbers import shown
+from ._numbers import number, shown, whole
+from ._result import returns
 from .schema import suggest
 
 ORIGINS = ("TOP", "BOTTOM")
@@ -184,6 +186,81 @@ def write(path: str | Path, pixels: npt.ArrayLike, *, origin: str, bit_depth: in
     target = _check_path("path", path)
     array = np.asarray(pixels, dtype=np.float32)
     return write_png(target, array[::-1] if origin == "TOP" else array, bit_depth=bit_depth)
+
+
+#: How far a pixel's colour may stray from the corners' and still be background (no alpha).
+_BACKGROUND_TOLERANCE = 0.08
+#: Share of the border that may differ from the corners before a background counts as busy.
+_BUSY_BORDER = 0.25
+
+
+@returns("ok", "problems", "alpha", "bbox", "subject_share", "size")
+def framing(path: str | Path, *, origin: str = "TOP", min_size: int = 512, margin: float = 0.03,
+            min_share: float = 0.2, max_share: float = 0.9) -> dict[str, Any]:
+    """
+    Whether an image is framed for image-to-3D generation: big enough, one subject clear of the
+    edges and filling a fair share of the frame, on transparency or a plain background. The
+    spend gate refuses a paid generation whose input fails this.
+
+    The subject is where alpha is over 0.5 when the image has transparency, else what differs
+    from the corners' colour by more than 0.08 in any channel.
+
+    :param path: The image file.
+    :param origin: ``"TOP"``: ``bbox`` rows count from the top; ``"BOTTOM"``: from the bottom.
+    :param min_size: The shorter side's least size in pixels.
+    :param margin: The least gap between the subject and each edge, as a share of that side.
+    :param min_share: The subject's larger extent (as a share of its side) at least this…
+    :param max_share: …and at most this.
+    :return: ``ok`` (no problems); ``problems``, any of ``too_small``, ``touches_edge``,
+        ``too_small_subject``, ``too_large_subject``, ``no_alpha_and_busy_background`` and
+        ``no_subject``; ``alpha`` (whether the image has transparency); ``bbox`` ``[x0, y0, x1,
+        y1]`` in pixels, ends exclusive (None without a subject); ``subject_share``; ``size``
+        ``[width, height]``.
+    """
+    _check_origin(origin)
+    least = whole(min_size, "min_size", low=1)
+    gap = number(margin, "margin", low=0.0, high=0.45)
+    low_share = number(min_share, "min_share", low=0.0, high=1.0)
+    high_share = number(max_share, "max_share", low=0.0, high=1.0)
+    if low_share > high_share:
+        raise ValueError(f"min_share ({low_share:g}) must not exceed max_share ({high_share:g})")
+    pixels = read(_check_path("path", path), origin="TOP")
+    height, width = int(pixels.shape[0]), int(pixels.shape[1])
+    problems: list[str] = []
+    if min(width, height) < least:
+        problems.append("too_small")
+    alpha = bool((pixels[..., 3] < 0.999).any())
+    if alpha:
+        mask = pixels[..., 3] > 0.5
+    else:
+        rgb = pixels[..., :3]
+        k = max(1, min(width, height) // 50)
+        corners = np.concatenate([rgb[:k, :k].reshape(-1, 3), rgb[:k, -k:].reshape(-1, 3),
+                                  rgb[-k:, :k].reshape(-1, 3), rgb[-k:, -k:].reshape(-1, 3)])
+        background = np.median(corners, axis=0)
+        mask = np.abs(rgb - background).max(axis=2) > _BACKGROUND_TOLERANCE
+        border = np.concatenate([mask[:k].ravel(), mask[-k:].ravel(), mask[:, :k].ravel(), mask[:, -k:].ravel()])
+        if float(border.mean()) > _BUSY_BORDER:
+            problems.append("no_alpha_and_busy_background")
+    if not mask.any():
+        problems.append("no_subject")
+        return {"ok": False, "problems": problems, "alpha": alpha, "bbox": None, "subject_share": 0.0,
+                "size": [width, height]}
+    rows = np.flatnonzero(mask.any(axis=1))
+    cols = np.flatnonzero(mask.any(axis=0))
+    x0, x1 = int(cols[0]), int(cols[-1]) + 1
+    y0, y1 = int(rows[0]), int(rows[-1]) + 1
+    if x0 < gap * width or y0 < gap * height or x1 > width - gap * width or y1 > height - gap * height:
+        problems.append("touches_edge")
+    share = max((x1 - x0) / width, (y1 - y0) / height)
+    if share < low_share:
+        problems.append("too_small_subject")
+    elif share > high_share:
+        problems.append("too_large_subject")
+    if origin == "BOTTOM":
+        y0, y1 = height - y1, height - y0
+    return {"ok": not problems, "problems": problems, "alpha": alpha, "bbox": [x0, y0, x1, y1],
+            "subject_share": round(share, 4), "size": [width, height]}
 
 
 def to_blender(pixels: npt.ArrayLike, name: str, *, origin: str, colorspace: str = "sRGB") -> bpy.types.Image:

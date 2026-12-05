@@ -1,0 +1,26 @@
+{
+  "_about": "BlenderAgent's paid-generation policy (gap list 6). Tools not listed are denied. Caps: per asset by tier (1 hero parts, 2 modular and midground, 3 filler props), per polish loop, and global in US dollars per local calendar day and month. Only Brandon changes this file: spend.py install copies it into ~/BlenderAgent/install/spend.",
+  "caps": {
+    "tier": {"1": 3, "2": 2, "3": 1},
+    "loop": 1,
+    "day_usd": 5.0,
+    "month_usd": 50.0
+  },
+  "free": [
+    "mcp__meshy__meshy_cancel_task",
+    "mcp__meshy__meshy_check_balance",
+    "mcp__meshy__meshy_download_model",
+    "mcp__meshy__meshy_get_task_status",
+    "mcp__meshy__meshy_list_models",
+    "mcp__meshy__meshy_list_tasks",
+    "mcp__tripo__tripo_balance",
+    "mcp__tripo__tripo_history",
+    "mcp__tripo__tripo_task_get",
+    "mcp__tripo__tripo_task_wait"
+  ],
+  "generation": [
+    "mcp__meshy__meshy_image_to_3d",
+    "mcp__meshy__meshy_multi_image_to_3d",
+    "mcp__tripo__tripo_make"
+  ]
+}

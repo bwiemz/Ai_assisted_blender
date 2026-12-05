@@ -1,0 +1,319 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# unittest keeps per-test state in attributes set by setUp, not __init__.
+# pyright: reportUninitializedInstanceVariable=false
+
+"""
+The paid-generation gate: the spend ledger, the PreToolUse hook on Meshy and Tripo tools, and
+the guard on the agent's own shell and file tools. Stdlib only, no network, no paid call::
+
+    python3 tools/agent/spend/test_spend.py
+"""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from collections.abc import Mapping
+from contextlib import redirect_stdout
+from datetime import datetime
+from pathlib import Path
+from typing import Any, override
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parents[2] / "scripts" / "modules")]
+
+import agent_labels
+import guard  # pyright: ignore[reportImplicitRelativeImport] (run beside it, as Claude Code runs the hooks)
+import hook  # pyright: ignore[reportImplicitRelativeImport] (run beside it, as Claude Code runs the hooks)
+import ledger  # pyright: ignore[reportImplicitRelativeImport] (run beside it, as Claude Code runs the hooks)
+
+IMAGE = "mcp__meshy__meshy_image_to_3d"
+MULTI = "mcp__meshy__meshy_multi_image_to_3d"
+TRIPO = "mcp__tripo__tripo_make"
+NOON = datetime(2026, 12, 7, 12, 0, 0).timestamp()  # local noon: a day and a month from either edge
+DAY = 86400.0
+
+
+class SpendTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        self.tmp: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory()
+        self.folder: Path = Path(self.tmp.name)
+        self.old: str | None = os.environ.get("BLENDER_AGENT_LABELS")
+        os.environ["BLENDER_AGENT_LABELS"] = str(self.folder / "labels")
+        self.now: float = NOON
+        self.ledger: ledger.Ledger = self.make()
+
+    @override
+    def tearDown(self) -> None:
+        if self.old is None:
+            os.environ.pop("BLENDER_AGENT_LABELS", None)
+        else:
+            os.environ["BLENDER_AGENT_LABELS"] = self.old
+        self.tmp.cleanup()
+
+    def make(self, **caps: float) -> ledger.Ledger:
+        policy = ledger.load_policy()
+        if caps:
+            policy = {**policy, "caps": {**policy["caps"], **caps}}
+        return ledger.Ledger(policy=policy, clock=lambda: self.now)
+
+    def image(self, name: str, suffix: str = ".png") -> str:
+        path = self.folder / f"{name}{suffix}"
+        path.write_bytes(name.encode("utf-8") * 64)
+        return str(path)
+
+    def reserve(self, path: str, *, tier: int = 3, asset: str = "crate", part: str | None = None,
+                loop: str | None = None, framing_ok: bool = True, book: ledger.Ledger | None = None,
+                **params: object) -> dict[str, Any]:
+        inputs = {"file_path": path, **params}
+        return (book or self.ledger).reserve("meshy", IMAGE, ledger.input_hash(IMAGE, inputs), tier=tier,
+                                             asset=asset, part=part, loop=loop,
+                                             est_usd=ledger.price_usd(IMAGE, inputs), framing_ok=framing_ok)
+
+    def test_hook_denies_without_reservation(self) -> None:
+        out = hook.decide({"tool_name": IMAGE, "tool_input": {"file_path": self.image("a")}})
+        assert out is not None
+        decision = out["hookSpecificOutput"]
+        self.assertEqual((decision["hookEventName"], decision["permissionDecision"]), ("PreToolUse", "deny"))
+        self.assertIn("reservation", decision["permissionDecisionReason"])
+
+    def test_reserve_then_call(self) -> None:
+        a = self.image("a")
+        made = self.reserve(a, tier=2, asset="wall")
+        self.assertIn("reservation", made, made)
+        self.assertAlmostEqual(made["est_usd"], 0.60)  # latest, textured: 30 credits
+        allowed = self.ledger.consume(IMAGE, {"file_path": a})
+        self.assertTrue(allowed.allow, allowed.reason)
+        again = self.ledger.consume(IMAGE, {"file_path": a})
+        self.assertFalse(again.allow)
+        self.assertIn("reservation", again.reason)
+        # Through the hook: an allowed call gets no decision, so the normal permission flow runs.
+        b = self.image("b")
+        self.reserve(b, tier=2, asset="wall")
+        self.assertIsNone(hook.decide({"tool_name": IMAGE, "tool_input": {"file_path": b}}, book=self.ledger))
+        status = self.ledger.status()
+        self.assertAlmostEqual(status["day_usd"], 1.20)
+        # A reservation lives an hour.
+        c = self.image("c")
+        self.reserve(c, tier=2, asset="arch")
+        self.now += 3601.0
+        late = self.ledger.consume(IMAGE, {"file_path": c})
+        self.assertFalse(late.allow)
+
+    def test_input_hash_must_match(self) -> None:
+        self.reserve(self.image("a"))
+        other = self.ledger.consume(IMAGE, {"file_path": self.image("b")})
+        self.assertFalse(other.allow)
+        self.assertIn("reservation", other.reason)
+        # A call that costs more than its reservation is no match either.
+        c = self.image("c")
+        self.reserve(c, asset="lamp", should_texture=False)
+        dearer = self.ledger.consume(IMAGE, {"file_path": c})
+        self.assertFalse(dearer.allow)
+        self.assertIn("reserved", dearer.reason)
+
+    def test_tier_caps(self) -> None:
+        # Tier 3: one generation, no paid retries (a consumed call counts).
+        a = self.image("a")
+        self.reserve(a, asset="crate")
+        self.assertTrue(self.ledger.consume(IMAGE, {"file_path": a}).allow)
+        retry = self.reserve(self.image("a2"), asset="crate")
+        self.assertEqual(retry.get("fallback"), "LOCAL_OR_TRIAGE", retry)
+        # Tier 2: at most two generations (live reservations count too).
+        self.assertIn("reservation", self.reserve(self.image("b1"), tier=2, asset="wall"))
+        self.assertIn("reservation", self.reserve(self.image("b2"), tier=2, asset="wall"))
+        third = self.reserve(self.image("b3"), tier=2, asset="wall")
+        self.assertEqual(third.get("fallback"), "FREEZE_BEST_SEED", third)
+        # Tier 1: at most three part calls per hero.
+        for index, part in enumerate(("eye_L", "eye_R", "hair_bangs")):
+            self.assertIn("reservation", self.reserve(self.image(f"h{index}"), tier=1, asset="lyra", part=part))
+        fourth = self.reserve(self.image("h4"), tier=1, asset="lyra", part="ear_L")
+        self.assertEqual(fourth.get("fallback"), "MANUAL_REVIEW", fourth)
+        with self.assertRaisesRegex(ValueError, "part"):
+            self.reserve(self.image("h5"), tier=1, asset="kai")
+        # One paid regeneration per polish loop, whatever the asset.
+        self.assertIn("reservation", self.reserve(self.image("l1"), tier=2, asset="door", loop="loop-1"))
+        second = self.reserve(self.image("l2"), tier=2, asset="gate", loop="loop-1")
+        self.assertEqual(second.get("fallback"), "FREEZE_BEST_SEED", second)
+        self.assertIn("loop", second["refused"])
+        with self.assertRaisesRegex(ValueError, "tier"):
+            self.reserve(self.image("t"), tier=4)
+
+    def test_cap_fallbacks(self) -> None:
+        self.reserve(self.image("a"), asset="crate")
+        prop = self.reserve(self.image("b"), asset="crate")
+        self.assertEqual(ledger.fallback_queue(prop, "crate"), "cap_hit")
+        for index in range(3):
+            self.reserve(self.image(f"h{index}"), tier=1, asset="lyra", part=f"part_{index}")
+        hero = self.reserve(self.image("h3"), tier=1, asset="lyra", part="part_3")
+        self.assertEqual(ledger.fallback_queue(hero, "lyra"), "manual_review")
+        for index in range(2):
+            self.reserve(self.image(f"w{index}"), tier=2, asset="wall")
+        wall = self.reserve(self.image("w2"), tier=2, asset="wall")
+        self.assertEqual(wall["fallback"], "FREEZE_BEST_SEED")
+        self.assertIsNone(ledger.fallback_queue(wall, "wall"))
+        conn = agent_labels.connect()
+        try:
+            queued = [(item["asset_id"], item["reason"]) for item in agent_labels.next_items(conn)]
+        finally:
+            conn.close()
+        self.assertEqual(queued, [("lyra", "manual_review"), ("crate", "cap_hit")])
+
+    def test_daily_cap_race(self) -> None:
+        # Scaled down: a $1.00 day and two $0.60 calls stand for $5 left and two $3 calls.
+        books = [self.make(day_usd=1.0), self.make(day_usd=1.0)]
+        paths = [self.image("a"), self.image("b")]
+        for index, (book, path) in enumerate(zip(books, paths, strict=True)):
+            self.assertIn("reservation", self.reserve(path, tier=2, asset=f"wall{index}", book=book))
+        barrier = threading.Barrier(2)
+        results: list[ledger.Decision] = []
+
+        def call(book: ledger.Ledger, path: str) -> None:
+            barrier.wait(5.0)
+            results.append(book.consume(IMAGE, {"file_path": path}))
+
+        threads = [threading.Thread(target=call, args=pair) for pair in zip(books, paths, strict=True)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10.0)
+        self.assertEqual(sorted(result.allow for result in results), [False, True])
+        self.assertTrue(books[0].status()["breaker"]["tripped"])
+        self.assertAlmostEqual(books[0].status()["day_usd"], 0.60)
+
+    def test_breaker_needs_unlock(self) -> None:
+        book = self.make(day_usd=0.5)
+        blocked = self.reserve(self.image("a"), tier=2, asset="wall", book=book)
+        self.assertEqual(blocked.get("fallback"), "BLOCKED_UNTIL_UNLOCK", blocked)
+        self.assertTrue(book.status()["breaker"]["tripped"])
+        self.now += DAY  # a new day: the breaker stays tripped
+        cheap = self.reserve(self.image("b"), tier=2, asset="wall", book=book, ai_model="meshy-6-lite",
+                             should_texture=False)
+        self.assertEqual(cheap.get("fallback"), "BLOCKED_UNTIL_UNLOCK", cheap)
+        free = book.consume("mcp__meshy__meshy_check_balance", {})
+        self.assertTrue(free.allow, free.reason)
+        book.unlock("checked by Brandon")
+        self.assertFalse(book.status()["breaker"]["tripped"])
+        self.assertIn("reservation", self.reserve(self.image("c"), tier=2, asset="wall", book=book,
+                                                  ai_model="meshy-6-lite", should_texture=False))
+
+    def test_policy_denies_processing(self) -> None:
+        a = self.image("a")
+        glb = self.image("model", ".glb")
+        for tool, tool_input in (
+                ("mcp__meshy__meshy_remesh", {"input_task_id": "t1"}),
+                ("mcp__meshy__meshy_rig", {"input_task_id": "t1"}),
+                ("mcp__meshy__meshy_uv_unwrap", {"input_task_id": "t1"}),
+                ("mcp__meshy__meshy_retexture", {"input_task_id": "t1"}),
+                ("mcp__meshy__meshy_text_to_3d", {"prompt": "a crate"}),
+                ("mcp__meshy__meshy_future_tool", {}),
+                (TRIPO, {"input": a, "then": "rig"}),
+                (TRIPO, {"input": a, "then": "texture"}),
+                (TRIPO, {"input": a, "scenario": "game-pc"}),
+                (TRIPO, {"input": glb}),
+                (TRIPO, {"input": "a wooden crate"}),
+                (IMAGE, {"image_url": "https://example.com/a.png"}),
+                (IMAGE, {"file_path": a, "ai_model": "meshy-6-lite", "texture_resolution": "8k"}),
+                (IMAGE, {"file_path": a, "enable_pbr": True})):
+            decision = self.ledger.consume(tool, tool_input)
+            self.assertFalse(decision.allow, f"{tool} {tool_input}")
+        for tool in ("mcp__meshy__meshy_check_balance", "mcp__tripo__tripo_task_get",
+                     "mcp__meshy__meshy_download_model", "mcp__tripo__tripo_balance"):
+            self.assertTrue(self.ledger.consume(tool, {}).allow, tool)
+        with self.assertRaisesRegex(ValueError, "price"):
+            ledger.price_usd(IMAGE, {"file_path": a, "ai_model": "meshy-6", "geometry_resolution": "2k"})
+
+    def test_prices(self) -> None:
+        a = self.image("a")
+        cases: list[tuple[str, Mapping[str, object], float]] = [
+            (IMAGE, {"file_path": a}, 0.60),
+            (IMAGE, {"file_path": a, "should_texture": False}, 0.40),
+            (IMAGE, {"file_path": a, "texture_resolution": "8k"}, 0.70),
+            (IMAGE, {"file_path": a, "geometry_resolution": "2k"}, 0.70),
+            (IMAGE, {"file_path": a, "ai_model": "meshy-6-lite", "should_texture": False}, 0.10),
+            (IMAGE, {"file_path": a, "ai_model": "meshy-t2", "model_type": "smart-topology"}, 0.30),
+            (MULTI, {"file_paths": [a, self.image("b")]}, 0.60),
+            (TRIPO, {"input": a}, 0.30),
+        ]
+        for tool, tool_input, usd in cases:
+            self.assertAlmostEqual(ledger.price_usd(tool, tool_input), usd, msg=f"{tool} {tool_input}")
+        # A multi-image input hashes the same in any order.
+        b = self.image("b")
+        self.assertEqual(ledger.input_hash(MULTI, {"file_paths": [a, b]}),
+                         ledger.input_hash(MULTI, {"file_paths": [b, a]}))
+
+    def test_hook_fails_closed(self) -> None:
+        a = self.image("a")
+        payload = {"tool_name": IMAGE, "tool_input": {"file_path": a}}
+        with mock.patch.object(ledger.Ledger, "consume", side_effect=RuntimeError("boom")):
+            out = hook.decide(payload)
+        assert out is not None
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("boom", out["hookSpecificOutput"]["permissionDecisionReason"])
+        (agent_labels.labels_dir() / "spend.sqlite").write_bytes(b"not a database" * 100)
+        out = hook.decide(payload)
+        assert out is not None
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        # Garbage on stdin is a deny too, never a crash that lets the call through.
+        printed = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO("{not json")), redirect_stdout(printed):
+            self.assertEqual(hook.main(), 0)
+        self.assertEqual(json.loads(printed.getvalue())["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_guard(self) -> None:
+        settings = self.folder / "settings.json"
+        settings.write_text(json.dumps({"hooks": {"PreToolUse": [
+            {"matcher": "mcp__meshy__.*|mcp__tripo__.*", "hooks": [{"type": "command",
+                                                                    "command": "python3 x/spend/hook.py"}]},
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 x/spend/guard.py"}]}]}}))
+        protected = (settings,)
+        denied = [
+            {"tool_name": "Bash", "tool_input": {"command": "python3 spend.py unlock"}},
+            {"tool_name": "Bash", "tool_input": {"command": "python3 tools/agent/spend/spend.py install"}},
+            {"tool_name": "Bash", "tool_input": {"command": "rm ~/BlenderAgent/labels/spend.sqlite"}},
+            {"tool_name": "Bash", "tool_input": {"command": "cp x ~/BlenderAgent/install/spend/policy.json"}},
+            {"tool_name": "Write", "tool_input": {"file_path": str(agent_labels.labels_dir() / "spend.sqlite"),
+                                                  "content": ""}},
+            {"tool_name": "Edit", "tool_input": {"file_path": str(Path.home() / "BlenderAgent" / "install" / "spend"
+                                                                  / "policy.json"),
+                                                 "old_string": "a", "new_string": "b"}},
+            {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "x/spend/hook.py",
+                                                 "new_string": "true"}},
+            {"tool_name": "Write", "tool_input": {"file_path": str(settings), "content": "{}"}},
+        ]
+        for payload in denied:
+            out = guard.decide(payload, settings=protected)
+            assert out is not None, payload
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny", payload)
+        allowed = [
+            {"tool_name": "Bash", "tool_input": {"command": "ls"}},
+            {"tool_name": "Bash", "tool_input": {"command": "python3 tools/agent/spend/spend.py status"}},
+            {"tool_name": "Write", "tool_input": {"file_path": str(self.folder / "notes.txt"), "content": "x"}},
+            {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "\"Bash\"",
+                                                 "new_string": "\"Bash|Write\""}},
+            {"tool_name": "Write", "tool_input": {"file_path": str(settings),
+                                                  "content": settings.read_text() + "\n"}},
+        ]
+        for payload in allowed:
+            self.assertIsNone(guard.decide(payload, settings=protected), payload)
+
+    def test_cached_input_refused(self) -> None:
+        a = self.image("a")
+        self.ledger.record_result(ledger.input_hash(IMAGE, {"file_path": a}), "/models/a.glb")
+        cached = self.reserve(a)
+        self.assertEqual(cached.get("cached"), "/models/a.glb", cached)
+        self.assertIn("refused", cached)
+        framed = self.reserve(self.image("b"), framing_ok=False)
+        self.assertIn("framing", framed["refused"])
+
+
+if __name__ == "__main__":
+    unittest.main()

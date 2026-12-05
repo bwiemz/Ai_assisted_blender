@@ -68,6 +68,7 @@ fi
 # Tools-side tests that need no Blender (stdlib only), with the system Python, on full runs only.
 plain_tests=(
   "tools/agent/test_agent_labels.py"
+  "tools/agent/spend/test_spend.py"
 )
 if [[ -z "${1:-}" ]]; then
   for test in "${plain_tests[@]}"; do

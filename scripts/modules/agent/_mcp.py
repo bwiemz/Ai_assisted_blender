@@ -25,6 +25,7 @@ import bpy
 from . import checkpoint as _checkpoint
 from . import docs as _docs
 from . import health as _health
+from . import image as _image
 from . import library as _library
 from . import reference as _reference
 from . import schema as _schema
@@ -36,6 +37,7 @@ __all__ = (
     "api_reference",
     "build_node_tree",
     "checkpoint",
+    "image_framing",
     "library_search",
     "mesh_health",
     "node_schema",
@@ -286,6 +288,22 @@ def style_check(objects: Sequence[str], guide_path: str, asset_class: str) -> di
     guide = _style.load(str(file))
     resolved = [resolve_object(name) for name in objects]
     return _style.check(resolved, guide, asset_class)
+
+
+def image_framing(path: str) -> dict[str, Any]:
+    """
+    ``agent.image.framing`` of the image file at ``path``: whether it is framed for a paid
+    image-to-3D generation (the spend gate's check).
+
+    :return: {"ok", "problems", "alpha", "bbox", "subject_share", "size"} as ``agent.image.framing``
+        gives them.
+    """
+    if not isinstance(path, str) or not path:  # pyright: ignore[reportUnnecessaryIsInstance] (clients send any JSON)
+        raise ValueError(f"path must be the path of an image file, not {path!r}")
+    file = Path(path).expanduser()
+    if not file.is_file():
+        raise ValueError(f"path {path!r} is not a file")
+    return dict(_image.framing(file))
 
 
 def library_search(root: str, query: str = "", kind: str | None = None, tags: Sequence[str] | None = None,

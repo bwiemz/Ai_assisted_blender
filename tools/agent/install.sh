@@ -116,6 +116,12 @@ mkdir -p "${unreal_dst}"
 rsync -a --delete --exclude "__pycache__" --exclude "test_*.py" \
   "${src_dir}/tools/agent/unreal/" "${unreal_dst}/"
 
+# The spend gate (paid-generation ledger and Claude Code hooks): installed here the first time.
+# Replacing installed gate files needs a terminal (Brandon's), so the agent cannot widen its caps.
+if ! python3 "${src_dir}/tools/agent/spend/spend.py" install; then
+  echo "spend gate left as installed in ${root}/install/spend" >&2
+fi
+
 mkdir -p "${HOME}/.local/bin"
 ln -sfn "${install_dir}/blender" "${HOME}/.local/bin/blender-agent"
 echo "installed $("${install_dir}/blender" --version 2>/dev/null | head -1) at ${install_dir}"
