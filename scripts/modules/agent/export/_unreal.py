@@ -112,17 +112,29 @@ def _fbx_options(kind, skeleton=None):
     return ui
 
 
+def _colour_files():
+    """The files the toon contract marks sRGB (base colours, expression atlases): colour textures."""
+    if TOON is None:
+        return set()
+    entries = [TOON] + list(TOON.get("materials", {}).values())
+    return {entry["file"] for owner in entries for entry in owner.get("textures", {}).values() if entry.get("srgb")}
+
+
 def import_textures():
     textures = {}
+    colour = _colour_files()
     for key, relative in MANIFEST.get("textures", {}).items():
         texture = _first(_import(_path(relative)), unreal.Texture2D)
-        if key == "N":
+        if key == "BC" or relative in colour:
+            texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_DEFAULT)
+            texture.set_editor_property("srgb", True)
+        elif key == "N":
             texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_NORMALMAP)
             texture.set_editor_property("srgb", False)
         elif key == "SDF" or key.startswith("SDF_"):  # a 16-bit threshold map: 8 bits would band the face shadow
             texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_HALF_FLOAT)
             texture.set_editor_property("srgb", False)
-        elif key != "BC":
+        else:
             texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_MASKS)
             texture.set_editor_property("srgb", False)
         unreal.EditorAssetLibrary.save_loaded_asset(texture)
@@ -222,8 +234,20 @@ def _slot_key(name):
     return "".join(c if c.isalnum() else "_" for c in str(name)).lower()
 
 
+def _cut_by_alpha(instance, cut):
+    """Blend mode Masked, clip 0.5, where the contract's alpha cuts the surface (the master is
+    opaque); the master's own otherwise."""
+    overrides = instance.get_editor_property("base_property_overrides")
+    overrides.set_editor_property("override_blend_mode", cut)
+    overrides.set_editor_property("blend_mode", unreal.BlendMode.BLEND_MASKED if cut else unreal.BlendMode.BLEND_OPAQUE)
+    overrides.set_editor_property("override_opacity_mask_clip_value", cut)
+    overrides.set_editor_property("opacity_mask_clip_value", 0.5)
+    instance.set_editor_property("base_property_overrides", overrides)
+
+
 def _toon_instance(name, contract, parent, by_file):
-    """Material instance ``name`` of ``parent`` with every parameter of ``contract``."""
+    """Material instance ``name`` of ``parent`` with every parameter of ``contract``, cut by its
+    alpha when ``AlphaFromAttribute`` is set."""
     library = unreal.MaterialEditingLibrary
     instance = _material_instance(name, parent)
     for key, entry in contract["textures"].items():
@@ -238,15 +262,20 @@ def _toon_instance(name, contract, parent, by_file):
         library.set_material_instance_vector_parameter_value(instance, key, unreal.LinearColor(*value))
     for key, value in contract["flags"].items():
         library.set_material_instance_static_switch_parameter_value(instance, key, bool(value))
+    _cut_by_alpha(instance, bool(contract["flags"].get("AlphaFromAttribute", False)))
     library.update_material_instance(instance)
     unreal.EditorAssetLibrary.save_loaded_asset(instance)
     return instance
 
 
 def _outline_instance(name, contract, parent):
-    """Material instance ``name`` of ``parent`` with ``contract``'s outline width and colour."""
+    """Material instance ``name`` of ``parent`` with ``contract``'s outline width and colour, cut
+    where its surface is (``AlphaFromAttribute``, ``AlphaUV``)."""
     library = unreal.MaterialEditingLibrary
     outline = _material_instance(name, parent)
+    library.set_material_instance_scalar_parameter_value(outline, "AlphaUV", float(contract["scalars"].get("AlphaUV", -1.0)))
+    library.set_material_instance_static_switch_parameter_value(
+        outline, "AlphaFromAttribute", bool(contract["flags"].get("AlphaFromAttribute", False)))
     library.set_material_instance_scalar_parameter_value(outline, "OutlineWidth",
                                                          float(contract["scalars"]["OutlineWidth"]))
     library.set_material_instance_vector_parameter_value(outline, "OutlineColor",

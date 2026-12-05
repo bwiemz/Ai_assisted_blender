@@ -205,11 +205,11 @@ class ToonExportTest(unittest.TestCase):
         self.assertEqual(contract, json.loads((out / "Head.toon.json").read_text()))
         self.assertEqual({group: set(contract[group]) for group in ("scalars", "vectors", "flags")},
                          {"scalars": SCALARS, "vectors": VECTORS, "flags": FLAGS})
-        for needed in ("set_material_instance_texture_parameter_value", "set_material_instance_scalar_parameter_value",
-                       "set_material_instance_vector_parameter_value",
-                       "set_material_instance_static_switch_parameter_value", "overlay_material", '"_Outline"',
-                       "TC_HALF_FLOAT"):
-            self.assertIn(needed, text)
+        needed = ("set_material_instance_texture_parameter_value", "set_material_instance_scalar_parameter_value",
+                  "set_material_instance_vector_parameter_value", "set_material_instance_static_switch_parameter_value",
+                  "overlay_material", '"_Outline"', "TC_HALF_FLOAT", "BLEND_MASKED", "override_blend_mode", '"AlphaUV"',
+                  "_colour_files()")
+        self.assertEqual([word for word in needed if word not in text], [])
 
         # Without toon, the script has no toon contract and still compiles.
         plain = export.export_asset([head], target="UE5", out_dir=str(self.folder / "pbr"), name="Head",
@@ -558,6 +558,25 @@ class ToonExportTest(unittest.TestCase):
         manifest = export.export_asset([head], target="UE5", out_dir=str(out), name="Head", textures=maps, toon=True,
                                        lods=False)
         self.assertTrue(export.verify(manifest["manifest_path"])["ok"])
+
+    def test_master_declares_the_contract(self) -> None:
+        # M_AgentToon declares every contract parameter by name (build_toon_master.py's dicts); a
+        # mask the shading multiplies lit by defaults to white, one it adds defaults to black, and
+        # the textures the contract marks sRGB are its colour samplers.
+        master = Path(__file__).resolve().parents[3] / "tools" / "agent" / "unreal" / "build_toon_master.py"
+        tree = ast.parse(master.read_text(encoding="utf-8"))
+        declared: dict[str, Any] = {target.id: ast.literal_eval(node.value) for node in tree.body
+                                    if isinstance(node, ast.Assign) for target in node.targets
+                                    if isinstance(target, ast.Name)
+                                    and target.id in ("TEXTURES", "SCALARS", "VECTORS", "FLAGS")}
+        self.assertLessEqual(SCALARS, set(declared["SCALARS"]))
+        self.assertLessEqual(VECTORS, set(declared["VECTORS"]))
+        self.assertLessEqual(FLAGS, set(declared["FLAGS"]))
+        textures = {"BaseColor", "ILM", "SDF", "Highlight", "HairShadow", "ExpressionAtlas"}
+        self.assertLessEqual(textures, set(declared["TEXTURES"]))
+        self.assertEqual(declared["TEXTURES"]["HairShadow"][0], (255, 255, 255, 255))
+        self.assertEqual(declared["TEXTURES"]["Highlight"][0], (0, 0, 0, 255))
+        self.assertEqual({key for key, value in declared["TEXTURES"].items() if value[1]}, {"BaseColor", "ExpressionAtlas"})
 
     def test_face_mask_stays_in_the_master_uv_channels(self) -> None:
         # M_AgentToon reads the face mask from UV channels 0-3 (build_toon_master.MASK_CHANNELS).
