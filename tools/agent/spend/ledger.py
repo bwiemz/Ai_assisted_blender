@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -44,6 +45,7 @@ __all__ = (
     "PolicyError",
     "classify",
     "fallback_queue",
+    "from_terminal",
     "input_files",
     "input_hash",
     "load_policy",
@@ -87,6 +89,14 @@ class Decision:
 
     allow: bool
     reason: str
+
+
+def from_terminal() -> bool:
+    """Whether this process reads from a terminal: Brandon's own shell, never the agent's."""
+    try:
+        return os.isatty(sys.stdin.fileno())
+    except (AttributeError, OSError, ValueError):  # no stdin, or one without a file descriptor
+        return False
 
 
 def load_policy(folder: Path = HERE) -> dict[str, Any]:
@@ -486,8 +496,14 @@ class Ledger:
         return [{**row, "at": _local_iso(float(row["at"]))} for row in rows[:limit]]
 
     def unlock(self, reason: str) -> None:
-        """Reset a tripped breaker. Only Brandon calls this, from ``spend.py unlock``."""
+        """
+        Reset a tripped breaker. Only Brandon calls this, from ``spend.py unlock`` in his terminal.
+
+        :raises PermissionError: Not run from a terminal (the agent's shell has none).
+        """
         reason = cast("str", _check_text(reason, "reason"))
+        if not from_terminal():
+            raise PermissionError("unlocking the spend breaker needs a terminal: Brandon runs it in his own shell")
         now = self.clock()
         with self._transaction() as conn:
             conn.execute("INSERT INTO breaker (id, tripped, reason, at) VALUES (1, 0, ?, ?) ON CONFLICT (id) "

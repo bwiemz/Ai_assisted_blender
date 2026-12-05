@@ -8,7 +8,10 @@ Claude Code's PreToolUse hook on ``mcp__meshy__*`` and ``mcp__tripo__*``: the pa
 
 Reads the hook's JSON from stdin. A call the spend ledger allows gets no decision, so Claude
 Code's own permission flow runs as before; any other call is denied with the reason, and so is
-every fault (bad input, a corrupt ledger, an exception): the gate fails closed.
+every fault (bad input, a corrupt ledger, a missing or broken ``ledger.py``, an exception): the
+gate fails closed. The ledger is imported inside that guard, never at the top of this file, since
+a crash (exit 1) is a non-blocking error to Claude Code. The settings entry adds
+``"onFailure": "block"`` for the faults this file cannot catch (no Python, no file, a timeout).
 """
 
 from __future__ import annotations
@@ -16,9 +19,10 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-import ledger  # pyright: ignore[reportImplicitRelativeImport] (Claude Code runs this file beside ledger.py)
+if TYPE_CHECKING:
+    import ledger  # pyright: ignore[reportImplicitRelativeImport] (Claude Code runs this file beside ledger.py)
 
 __all__ = ("decide", "deny", "main")
 
@@ -27,6 +31,13 @@ def deny(reason: str) -> dict[str, Any]:
     """The hook output that stops a tool call, with ``reason`` shown to the agent."""
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                    "permissionDecisionReason": f"BlenderAgent spend gate: {reason}"}}
+
+
+def _real_ledger() -> ledger.Ledger:
+    """The ledger in its default place, imported here so that an import fault denies the call."""
+    import ledger  # pyright: ignore[reportImplicitRelativeImport] (see the module docstring)
+
+    return ledger.Ledger()
 
 
 def decide(payload: object, *, book: ledger.Ledger | None = None) -> dict[str, Any] | None:
@@ -44,7 +55,7 @@ def decide(payload: object, *, book: ledger.Ledger | None = None) -> dict[str, A
         name, tool_input = event.get("tool_name"), event.get("tool_input", {})
         if not isinstance(name, str) or not isinstance(tool_input, Mapping):
             return deny("the hook received no tool name or input")
-        decision = (ledger.Ledger() if book is None else book).consume(name, cast("Mapping[str, Any]", tool_input))
+        decision = (_real_ledger() if book is None else book).consume(name, cast("Mapping[str, Any]", tool_input))
     except Exception as error:  # noqa: BLE001 (fail closed: any fault denies the paid call)
         return deny(f"the spend ledger failed ({type(error).__name__}: {error}), so the call is denied")
     return None if decision.allow else deny(decision.reason)

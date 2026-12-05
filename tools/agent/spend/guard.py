@@ -4,20 +4,26 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """
-Claude Code's PreToolUse hook on ``Bash``, ``Write``, ``Edit`` and ``MultiEdit``: keeps the agent
-away from the spend gate's own parts.
+Claude Code's PreToolUse hook on ``Bash``, ``Write``, ``Edit``, ``MultiEdit``, ``NotebookEdit`` and
+every MCP tool (``mcp__.*``): keeps the agent away from the spend gate's own parts.
 
 It denies:
 
-- shell commands that run ``spend.py unlock`` or ``spend.py install``, or name ``spend.sqlite``
-  or the installed ``install/spend`` folder;
+- shell commands, and MCP tool inputs (``execute_blender_code``'s code, a shell tool's command,
+  …), whose text runs ``spend.py unlock`` or ``spend.py install``, names ``spend.sqlite`` or the
+  installed ``install/spend`` folder, or says ``disableAllHooks``;
 - writes to any ``spend.sqlite*`` file or into ``~/BlenderAgent/install/spend``;
-- edits of Claude Code's settings that touch the spend hooks' entries.
+- edits of a Claude Code settings file (the user's, or any ``.claude/settings*.json``) that
+  would change or drop the spend hooks' entries, switch every hook off (``disableAllHooks``), or
+  leave a file holding those entries unreadable. The edit is applied to a copy and the result
+  parsed, so renaming a key away or editing a neighbouring line counts too.
 
 Everything else passes untouched. It matches text, so it stops the agent's ordinary routes,
-not a determined adversary; the paid calls themselves are gated by ``hook.py``, which fails
-closed. A fault here lets the tool call through (and says so on stderr), so a guard bug can
-never stop every shell command in every session.
+not a determined adversary (a script written to a file and run later is not read); the paid
+calls themselves are gated by ``hook.py``, which fails closed, and :meth:`ledger.Ledger.unlock`
+and :func:`spend.install` refuse to run without a terminal. A fault here lets the tool call
+through (and says so on stderr), so a guard bug can never stop every tool call in every
+session.
 """
 
 from __future__ import annotations
@@ -26,16 +32,18 @@ import json
 import os
 import re
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-__all__ = ("decide", "main")
+__all__ = ("HOOK_FILES", "decide", "main")
 
-#: Text that marks the spend hooks' entries in Claude Code's settings.
-MARKERS = ("spend/hook.py", "spend/guard.py", "mcp__meshy__", "mcp__tripo__")
+#: The spend hooks' scripts, which mark their entries in Claude Code's settings.
+HOOK_FILES = ("spend/hook.py", "spend/guard.py")
 _COMMAND = re.compile(r"spend\.py\b[^\n;&|]*\b(unlock|install)\b")
+_TEXT_MARKERS = ("spend.sqlite", "install/spend", "disableAllHooks")
 _WRITERS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
+_SETTINGS_NAMES = ("settings.json", "settings.local.json")
 
 
 def _deny(reason: str) -> dict[str, Any]:
@@ -53,31 +61,93 @@ def _settings() -> tuple[Path, ...]:
     return home / "settings.json", home / "settings.local.json"
 
 
-def _marked(texts: Iterable[object]) -> bool:
-    return any(isinstance(text, str) and any(marker in text for marker in MARKERS) for text in texts)
+def _strings(value: object) -> list[str]:
+    """Every string in ``value``: itself, or the keys and values of its mappings and lists."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Mapping):
+        found: list[str] = []
+        for key, item in cast("Mapping[object, object]", value).items():
+            found += _strings(key) + _strings(item)
+        return found
+    if isinstance(value, (list, tuple)):
+        return [text for item in cast("Sequence[object]", value) for text in _strings(item)]
+    return []
 
 
-def _old_strings(edits: object) -> list[object]:
-    """The ``old_string`` of each of a MultiEdit's edits."""
-    found: list[object] = []
-    for item in cast("list[object]", edits) if isinstance(edits, list) else []:
-        if isinstance(item, Mapping):
-            found.append(cast("Mapping[str, Any]", item).get("old_string"))
-    return found
+def _risky(text: str) -> bool:
+    return bool(_COMMAND.search(text)) or any(marker in text for marker in _TEXT_MARKERS)
 
 
-def _settings_edit(tool: str, path: Path, tool_input: Mapping[str, Any]) -> bool:
-    """Whether an edit of a settings file would change or drop the spend hooks."""
-    if tool == "Edit":
-        return _marked([tool_input.get("old_string")])
-    if tool == "MultiEdit":
-        return _marked(_old_strings(tool_input.get("edits")))
+def _items(value: object) -> list[object]:
+    return list(cast("list[object]", value)) if isinstance(value, list) else []
+
+
+def _parse(text: str) -> Mapping[str, Any] | None:
+    """A settings file's JSON object, or None when the text is not one."""
+    try:
+        document: object = json.loads(text)
+    except ValueError:
+        return None
+    return cast("Mapping[str, Any]", document) if isinstance(document, Mapping) else None
+
+
+def _spend_entries(settings: Mapping[str, Any] | None) -> list[str]:
+    """The hook entries in ``settings`` that run the spend hook or guard, each as canonical JSON."""
+    hooks = settings.get("hooks") if settings is not None else None
+    if not isinstance(hooks, Mapping):
+        return []
+    found: list[str] = []
+    for event, groups in cast("Mapping[str, object]", hooks).items():
+        for group in _items(groups):
+            if not isinstance(group, Mapping):
+                continue
+            matcher = cast("Mapping[str, Any]", group).get("matcher")
+            for entry in _items(cast("Mapping[str, Any]", group).get("hooks")):
+                command = cast("Mapping[str, Any]", entry).get("command") if isinstance(entry, Mapping) else None
+                if isinstance(command, str) and any(name in command for name in HOOK_FILES):
+                    found.append(json.dumps({"event": event, "matcher": matcher, "hook": entry}, sort_keys=True))
+    return sorted(found)
+
+
+def _edited(tool: str, current: str, tool_input: Mapping[str, Any]) -> str | None:
+    """The file's text after the tool call, or None when the call cannot apply (the tool then fails)."""
     if tool == "Write":
-        current = path.read_text(encoding="utf-8") if path.is_file() else ""
         content = tool_input.get("content")
-        new = content if isinstance(content, str) else ""
-        return "spend/hook.py" in current and not ("spend/hook.py" in new and "spend/guard.py" in new)
-    return False
+        return content if isinstance(content, str) else None
+    if tool == "Edit":
+        edits: list[object] = [tool_input]
+    elif tool == "MultiEdit":
+        edits = _items(tool_input.get("edits"))
+    else:
+        return None
+    text = current
+    for edit in edits:
+        if not isinstance(edit, Mapping):
+            return None
+        fields = cast("Mapping[str, Any]", edit)
+        old, new = fields.get("old_string"), fields.get("new_string")
+        if not isinstance(old, str) or not isinstance(new, str) or not old or old not in text:
+            return None
+        text = text.replace(old, new) if fields.get("replace_all") is True else text.replace(old, new, 1)
+    return text
+
+
+def _settings_refusal(tool: str, path: Path, tool_input: Mapping[str, Any]) -> str | None:
+    """Why a write to a settings file is refused, or None to allow it."""
+    current = path.read_text(encoding="utf-8") if path.is_file() else ""
+    text = _edited(tool, current, tool_input)
+    if text is None:
+        return None
+    before = _spend_entries(_parse(current))
+    after = _parse(text)
+    if after is None:
+        return "it would leave the file unreadable, which switches off every hook in it" if before else None
+    if after.get("disableAllHooks"):
+        return "it would switch off every hook (disableAllHooks)"
+    if _spend_entries(after) != before:
+        return "it would change or drop the spend hooks' entries"
+    return None
 
 
 def decide(payload: object, *, settings: Sequence[Path] | None = None) -> dict[str, Any] | None:
@@ -85,7 +155,8 @@ def decide(payload: object, *, settings: Sequence[Path] | None = None) -> dict[s
     The guard's answer to one PreToolUse event.
 
     :param payload: The event (``tool_name``, ``tool_input``, …).
-    :param settings: Claude Code's settings files to protect; default the user's.
+    :param settings: Claude Code's user settings files to protect; default the user's. Any
+        ``.claude/settings*.json`` is checked as well.
     :returns: A deny, or None to let the call through.
     """
     if not isinstance(payload, Mapping):
@@ -93,12 +164,11 @@ def decide(payload: object, *, settings: Sequence[Path] | None = None) -> dict[s
     event = cast("Mapping[str, Any]", payload)
     tool, raw = event.get("tool_name"), event.get("tool_input")
     tool_input: Mapping[str, Any] = cast("Mapping[str, Any]", raw) if isinstance(raw, Mapping) else {}
-    if tool == "Bash":
-        command = tool_input.get("command")
-        if isinstance(command, str) and (_COMMAND.search(command) or "spend.sqlite" in command
-                                         or "install/spend" in command):
-            return _deny("the agent may not unlock or reinstall the spend gate, or touch its ledger or installed "
-                         "files; Brandon does that in his own terminal")
+    if tool == "Bash" or (isinstance(tool, str) and tool.startswith("mcp__")):
+        texts = _strings(tool_input.get("command")) if tool == "Bash" else _strings(tool_input)
+        if any(_risky(text) for text in texts):
+            return _deny("the agent may not unlock or reinstall the spend gate, touch its ledger or installed "
+                         "files, or switch hooks off; Brandon does that in his own terminal")
         return None
     if tool not in _WRITERS:
         return None
@@ -109,8 +179,10 @@ def decide(payload: object, *, settings: Sequence[Path] | None = None) -> dict[s
     if path.name.startswith("spend.sqlite") or path.is_relative_to(_installed()):
         return _deny(f"{path} belongs to the spend gate; only Brandon changes it")
     protected = {Path(p).expanduser().resolve() for p in (_settings() if settings is None else settings)}
-    if path in protected and _settings_edit(str(tool), path, tool_input):
-        return _deny(f"this edit would change the spend hooks in {path}; only Brandon changes them")
+    if path in protected or (path.name in _SETTINGS_NAMES and path.parent.name == ".claude"):
+        reason = _settings_refusal(str(tool), path, tool_input)
+        if reason is not None:
+            return _deny(f"this edit of {path} is refused: {reason}; only Brandon changes the spend hooks")
     return None
 
 

@@ -15,12 +15,14 @@ the guard on the agent's own shell and file tools. Stdlib only, no network, no p
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from collections.abc import Mapping
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from typing import Any, override
@@ -33,6 +35,7 @@ import agent_labels
 import guard  # pyright: ignore[reportImplicitRelativeImport] (run beside it, as Claude Code runs the hooks)
 import hook  # pyright: ignore[reportImplicitRelativeImport] (run beside it, as Claude Code runs the hooks)
 import ledger  # pyright: ignore[reportImplicitRelativeImport] (run beside it, as Claude Code runs the hooks)
+import spend  # pyright: ignore[reportImplicitRelativeImport] (run beside it, as Brandon runs the command line)
 
 IMAGE = "mcp__meshy__meshy_image_to_3d"
 MULTI = "mcp__meshy__meshy_multi_image_to_3d"
@@ -200,7 +203,13 @@ class SpendTest(unittest.TestCase):
         self.assertEqual(cheap.get("fallback"), "BLOCKED_UNTIL_UNLOCK", cheap)
         free = book.consume("mcp__meshy__meshy_check_balance", {})
         self.assertTrue(free.allow, free.reason)
-        book.unlock("checked by Brandon")
+        # Only from a terminal: the agent's shell has none, whatever route it takes to the ledger.
+        with mock.patch.object(ledger, "from_terminal", return_value=False), \
+                self.assertRaisesRegex(PermissionError, "terminal"):
+            book.unlock("from the agent's shell")
+        self.assertTrue(book.status()["breaker"]["tripped"])
+        with mock.patch.object(ledger, "from_terminal", return_value=True):
+            book.unlock("checked by Brandon")
         self.assertFalse(book.status()["breaker"]["tripped"])
         self.assertIn("reservation", self.reserve(self.image("c"), tier=2, asset="wall", book=book,
                                                   ai_model="meshy-6-lite", should_texture=False))
@@ -268,42 +277,98 @@ class SpendTest(unittest.TestCase):
             self.assertEqual(hook.main(), 0)
         self.assertEqual(json.loads(printed.getvalue())["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_hook_script_fails_closed(self) -> None:
+        # Run as Claude Code runs it, but with no ledger beside it: an import fault is a deny too,
+        # never a crash (exit 1), which Claude Code would treat as a non-blocking error.
+        alone = self.folder / "alone"
+        alone.mkdir()
+        _ = shutil.copy2(HERE / "hook.py", alone / "hook.py")
+        env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+        run = subprocess.run([sys.executable, str(alone / "hook.py")], capture_output=True, text=True, env=env,
+                             input=json.dumps({"tool_name": IMAGE, "tool_input": {"file_path": self.image("a")}}),
+                             timeout=60, check=False)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        out = json.loads(run.stdout)["hookSpecificOutput"]
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("ModuleNotFoundError", out["permissionDecisionReason"])
+
     def test_guard(self) -> None:
         settings = self.folder / "settings.json"
-        settings.write_text(json.dumps({"hooks": {"PreToolUse": [
-            {"matcher": "mcp__meshy__.*|mcp__tripo__.*", "hooks": [{"type": "command",
+        settings.write_text(json.dumps({"model": "opus", "hooks": {"PreToolUse": [
+            {"matcher": "Write|Edit", "hooks": [{"type": "command", "command": "python3 other.py"}]},
+            {"matcher": "mcp__meshy__.*|mcp__tripo__.*", "hooks": [{"type": "command", "onFailure": "block",
                                                                     "command": "python3 x/spend/hook.py"}]},
             {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 x/spend/guard.py"}]}]}}))
         protected = (settings,)
-        denied = [
+        project = self.folder / "project" / ".claude" / "settings.local.json"
+        blender = "mcp__blender-agent__execute_blender_code"
+        denied: list[dict[str, object]] = [
             {"tool_name": "Bash", "tool_input": {"command": "python3 spend.py unlock"}},
             {"tool_name": "Bash", "tool_input": {"command": "python3 tools/agent/spend/spend.py install"}},
             {"tool_name": "Bash", "tool_input": {"command": "rm ~/BlenderAgent/labels/spend.sqlite"}},
             {"tool_name": "Bash", "tool_input": {"command": "cp x ~/BlenderAgent/install/spend/policy.json"}},
+            {"tool_name": "Bash", "tool_input": {"command": "echo '{\"disableAllHooks\": true}' > .claude/s.json"}},
             {"tool_name": "Write", "tool_input": {"file_path": str(agent_labels.labels_dir() / "spend.sqlite"),
                                                   "content": ""}},
             {"tool_name": "Edit", "tool_input": {"file_path": str(Path.home() / "BlenderAgent" / "install" / "spend"
                                                                   / "policy.json"),
                                                  "old_string": "a", "new_string": "b"}},
+            # Settings: the spend entries changed, renamed away or dropped, hooks switched off, or broken JSON.
             {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "x/spend/hook.py",
                                                  "new_string": "true"}},
+            {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "\"Bash\"",
+                                                 "new_string": "\"Bashful\""}},
+            {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "\"PreToolUse\"",
+                                                 "new_string": "\"PreToolUseOff\""}},
+            {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "\"block\"",
+                                                 "new_string": "\"continue\""}},
+            {"tool_name": "MultiEdit", "tool_input": {"file_path": str(settings), "edits": [
+                {"old_string": "\"opus\"", "new_string": "\"sonnet\""},
+                {"old_string": "\"model\"", "new_string": "\"disableAllHooks\": true, \"model\""}]}},
             {"tool_name": "Write", "tool_input": {"file_path": str(settings), "content": "{}"}},
+            {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "\"opus\"",
+                                                 "new_string": "\"opus\",,"}},
+            {"tool_name": "Write", "tool_input": {"file_path": str(project), "content": "{\"disableAllHooks\": true}"}},
+            # Other tools that run code or shell commands.
+            {"tool_name": blender, "tool_input": {"code": "open('/h/BlenderAgent/labels/spend.sqlite', 'wb')"}},
+            {"tool_name": "mcp__plugin_serena_serena__execute_shell_command",
+             "tool_input": {"command": "python3 spend.py unlock --reason x"}},
         ]
         for payload in denied:
             out = guard.decide(payload, settings=protected)
             assert out is not None, payload
             self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny", payload)
-        allowed = [
+        allowed: list[dict[str, object]] = [
             {"tool_name": "Bash", "tool_input": {"command": "ls"}},
             {"tool_name": "Bash", "tool_input": {"command": "python3 tools/agent/spend/spend.py status"}},
             {"tool_name": "Write", "tool_input": {"file_path": str(self.folder / "notes.txt"), "content": "x"}},
-            {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "\"Bash\"",
-                                                 "new_string": "\"Bash|Write\""}},
+            {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "\"opus\"",
+                                                 "new_string": "\"sonnet\""}},
+            {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "other.py",
+                                                 "new_string": "other2.py"}},
+            {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "not in the file",
+                                                 "new_string": "x"}},  # the Edit tool itself fails
             {"tool_name": "Write", "tool_input": {"file_path": str(settings),
-                                                  "content": settings.read_text() + "\n"}},
+                                                  "content": json.dumps(json.loads(settings.read_text()), indent=2)}},
+            {"tool_name": "Write", "tool_input": {"file_path": str(project), "content": "{\"model\": \"opus\"}"}},
+            {"tool_name": blender, "tool_input": {"code": "import bpy\nbpy.ops.mesh.primitive_cube_add()"}},
+            {"tool_name": "mcp__meshy__meshy_check_balance", "tool_input": {}},
         ]
         for payload in allowed:
             self.assertIsNone(guard.decide(payload, settings=protected), payload)
+
+    def test_install_needs_terminal_to_replace(self) -> None:
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_ROOT": str(self.folder / "root")}), \
+                mock.patch.object(ledger, "from_terminal", return_value=False):
+            dest = spend.install()  # the first install needs no terminal
+            self.assertTrue((dest / "hook.py").is_file())
+            self.assertTrue((dest / "agent_labels" / "store.py").is_file())
+            with self.assertRaisesRegex(RuntimeError, "already installed"):
+                _ = spend.install()
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                _ = spend.main(["install", "--force"])  # no way around the terminal
+            with mock.patch.object(ledger, "from_terminal", return_value=True):
+                self.assertEqual(spend.install(), dest)
 
     def test_cached_input_refused(self) -> None:
         a = self.image("a")

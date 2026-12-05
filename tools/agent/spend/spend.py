@@ -15,7 +15,9 @@ and, from the source tree, to install or update the gate's files::
     python3 tools/agent/spend/spend.py install
 
 ``unlock`` needs a terminal, and ``install`` needs one to replace files already installed (the
-first install, from ``tools/agent/install.sh``, does not): the agent's shell has none.
+first install, from ``tools/agent/install.sh``, does not): the agent's shell has none. Both
+checks live in the functions themselves (:meth:`ledger.Ledger.unlock`, :func:`install`), not
+only in this command line, and there is no flag around them.
 """
 
 from __future__ import annotations
@@ -42,17 +44,18 @@ def _destination() -> Path:
     return root / "install" / "spend"
 
 
-def install(*, force: bool = False) -> Path:
+def install() -> Path:
     """
     Copy the gate's files and the ``agent_labels`` package into ``~/BlenderAgent/install/spend``.
 
-    :param force: Replace an installation already there (otherwise that needs a terminal).
+    The first install needs no terminal; replacing an installation already there does.
+
     :raises RuntimeError: Run from the installed copy, or replacing files without a terminal.
     """
     dest = _destination()
     if HERE == dest.resolve():
         raise RuntimeError("run install from the source tree (tools/agent/spend/spend.py), not the installed copy")
-    if (dest / "hook.py").exists() and not force and not sys.stdin.isatty():
+    if (dest / "hook.py").exists() and not ledger.from_terminal():
         raise RuntimeError(f"the spend gate is already installed in {dest}; Brandon updates it from his own "
                            f"terminal: python3 {HERE / 'spend.py'} install")
     dest.mkdir(parents=True, exist_ok=True)
@@ -72,13 +75,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     history.add_argument("--limit", type=int, default=50)
     unlock = commands.add_parser("unlock", help="reset a tripped breaker (needs a terminal)")
     unlock.add_argument("--reason", default="unlocked from the command line")
-    setup = commands.add_parser("install", help="install or update the gate's files")
-    setup.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
+    commands.add_parser("install", help="install or update the gate's files (updating needs a terminal)")
     args = parser.parse_args(argv)
 
     if args.command == "install":
         try:
-            print(f"installed the spend gate in {install(force=args.force)}")
+            print(f"installed the spend gate in {install()}")
         except RuntimeError as error:
             print(error, file=sys.stderr)
             return 2
@@ -90,10 +92,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         for row in book.history(args.limit):
             print(json.dumps(row))
     else:
-        if not sys.stdin.isatty():
-            print("unlock needs a terminal: run it yourself", file=sys.stderr)
+        try:
+            book.unlock(args.reason)
+        except PermissionError as error:
+            print(error, file=sys.stderr)
             return 2
-        book.unlock(args.reason)
         print("breaker reset")
     return 0
 
