@@ -70,6 +70,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``water``       rivers on a heightfield: a course traced down its flow, a water surface, flow and shore maps
 - ``gameplay``    gameplay metadata: ledges, climbable walls, grapple points, vaults, tags, engine export
 - ``vehicle``     wheeled vehicles: wheels found on a model, a rig with wheel and door bones, engine setup numbers
+- ``library``     a local asset library: assets added with their facts, searched, compared, loaded; Blender catalogs
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -117,6 +118,7 @@ if TYPE_CHECKING:
     from . import insert as insert
     from . import job as job
     from . import kit as kit
+    from . import library as library
     from . import lipsync as lipsync
     from . import mocap as mocap
     from . import modstack as modstack
@@ -207,6 +209,7 @@ SUBMODULES: tuple[str, ...] = (
     "water",
     "gameplay",
     "vehicle",
+    "library",
 )
 
 

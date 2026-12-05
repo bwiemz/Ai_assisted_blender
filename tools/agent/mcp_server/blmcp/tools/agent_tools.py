@@ -199,6 +199,27 @@ def register(mcp: FastMCP) -> None:
         return _as_dict(call_agent("style_check", {"objects": objects, "guide_path": guide_path,
                                                    "asset_class": asset_class}))
 
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Library Search", readOnlyHint=True))
+    def agent_library_search(root: str, query: str = "", kind: str | None = None, tags: list[str] | None = None,
+                             limit: int = 20) -> dict[str, Any]:
+        """
+        Search a local asset library (``agent.library``: the folder ``root`` holding
+        ``index.json``, ``assets/<name>.blend``, ``thumbs/<name>.png`` and Blender's
+        ``blender_assets.cats.txt``) before modelling something it may already hold.
+
+        Assets are ranked by how well ``query`` matches their name (CamelCase split), tags and
+        description (TF-IDF, cosine); with no query every asset passing the filters comes, by
+        name. ``kind`` keeps one kind (``prop``, ``building``, ``foliage``...; any case),
+        ``tags`` keeps assets holding all of them, ``limit`` is 1 to 1000. Returns ``results``:
+        each with ``name``, ``kind``, ``tags``, ``description``, ``catalog``, ``catalog_id``,
+        ``collection``, ``file`` and ``thumbnail`` (paths from ``root``), ``triangles``,
+        ``bounds`` (``min``, ``max``, ``size`` in metres), ``materials``, ``images``, ``hash``
+        and ``score`` (0 to 1). Use ``agent.library.Library(root)`` in ``execute_blender_code`` to
+        add, load (link or append), find similar shapes, filter by size or triangles, or remove.
+        """
+        return _as_dict(call_agent("library_search", {"root": root, "query": query, "kind": kind,
+                                                      "tags": tags, "limit": limit}))
+
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Node Schema", readOnlyHint=True))
     def agent_node_schema(
         tree_type: TreeType = "ShaderNodeTree",

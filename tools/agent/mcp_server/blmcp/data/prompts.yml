@@ -23,6 +23,9 @@ initial_instructions: |
       material will show it; look at it after every toon change.
     * `agent_style_check` - an asset against a style guide file: triangle budget, texel
       density, palette, value shares, outline width, heads tall, eye size.
+  Reuse before you model:
+    * `agent_library_search` - assets already in a local asset library folder, by words, kind
+      and tags; `agent.library` adds, loads (link or append) and finds similar shapes.
   Never guess Blender names:
     * `agent_node_schema` / `agent_rna_schema` - exact node types, sockets, properties and
       enum values of this build.

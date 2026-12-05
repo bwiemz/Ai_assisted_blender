@@ -26,6 +26,7 @@ _FUNCTIONS = frozenset((
     "api_reference",
     "build_node_tree",
     "checkpoint",
+    "library_search",
     "mesh_health",
     "node_schema",
     "qa_sheet",

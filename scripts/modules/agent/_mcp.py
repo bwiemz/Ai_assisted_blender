@@ -25,6 +25,7 @@ import bpy
 from . import checkpoint as _checkpoint
 from . import docs as _docs
 from . import health as _health
+from . import library as _library
 from . import reference as _reference
 from . import schema as _schema
 from . import skin as _skin
@@ -35,6 +36,7 @@ __all__ = (
     "api_reference",
     "build_node_tree",
     "checkpoint",
+    "library_search",
     "mesh_health",
     "node_schema",
     "qa_sheet",
@@ -284,6 +286,24 @@ def style_check(objects: Sequence[str], guide_path: str, asset_class: str) -> di
     guide = _style.load(str(file))
     resolved = [resolve_object(name) for name in objects]
     return _style.check(resolved, guide, asset_class)
+
+
+def library_search(root: str, query: str = "", kind: str | None = None, tags: Sequence[str] | None = None,
+                   limit: int = 20) -> dict[str, Any]:
+    """
+    ``agent.library.Library(root).search``: assets ranked by how well ``query`` matches their
+    name, tags and description, kept if of ``kind`` and holding every one of ``tags``.
+
+    :return: {"results": [entries as ``Library.add`` gives them, each with "score", without
+        their shape signature]}, best first.
+    """
+    if not isinstance(root, str) or not root:  # pyright: ignore[reportUnnecessaryIsInstance] (clients send any JSON)
+        raise ValueError(f"root must be the path of an asset library folder, not {root!r}")
+    folder = Path(root).expanduser()
+    if not folder.is_dir():
+        raise ValueError(f"root {root!r} is not a folder")
+    found = _library.Library(str(folder)).search(query, kind=kind, tags=() if tags is None else tags, limit=limit)
+    return {"results": [{key: value for key, value in entry.items() if key != "shape"} for entry in found]}
 
 
 def node_schema(

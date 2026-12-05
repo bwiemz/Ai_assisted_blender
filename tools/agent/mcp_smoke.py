@@ -105,7 +105,7 @@ async def run(port: int, checks: Checks) -> None:
         tools = {t.name: t for t in (await session.list_tools()).tools}
         for name in ("agent_mesh_health", "agent_snapshot", "agent_node_schema", "agent_rna_schema",
                      "agent_build_node_tree", "agent_checkpoint", "agent_api_reference", "agent_qa_sheet",
-                     "agent_reference_match", "agent_toon_snapshot", "agent_style_check"):
+                     "agent_reference_match", "agent_toon_snapshot", "agent_style_check", "agent_library_search"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -197,6 +197,26 @@ async def run(port: int, checks: Checks) -> None:
                      f"an unknown asset class is an error naming the guide's classes (got {text_of(wrong_class)[:200]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             f"import shutil, os\nshutil.rmtree(os.path.dirname({guide_path!r}))\nresult = {{}}")}))
+
+        made_library = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import agent, os, tempfile, bpy\n"
+            "root = os.path.join(tempfile.mkdtemp(prefix='agent_smoke_'), 'lib')\n"
+            "shelf = agent.library.Library(root)\n"
+            "shelf.add([bpy.data.objects['Cube']], name='SmokeCrate', kind='prop', tags=['crate'],\n"
+            "          description='a wooden crate', catalog='props/smoke')\n"
+            "result = {'root': root}")}))
+        library_root = str(result_of(made_library).get("root"))
+        searched = json_of(await session.call_tool("agent_library_search", {
+            "root": library_root, "query": "wooden crate", "kind": "PROP"}))
+        hits = cast("list[dict[str, Any]]", searched.get("results", []))
+        checks.check(len(hits) == 1 and hits[0].get("name") == "SmokeCrate" and hits[0].get("triangles") == 12
+                     and "shape" not in hits[0],
+                     f"agent_library_search finds the crate (got {json.dumps(searched)[:300]})")
+        bad_kind = await session.call_tool("agent_library_search", {"root": library_root, "kind": 3})
+        checks.check(bad_kind.isError and "kind" in text_of(bad_kind),
+                     f"a bad kind is an error naming it (got {text_of(bad_kind)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            f"import shutil, os\nshutil.rmtree(os.path.dirname({library_root!r}))\nresult = {{}}")}))
 
         schema = json_of(await session.call_tool("agent_node_schema", {"search": "principled"}))
         idnames = {n["bl_idname"] for n in schema.get("node_types", [])}
