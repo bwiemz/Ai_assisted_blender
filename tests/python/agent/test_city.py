@@ -9,7 +9,9 @@
 import json
 import math
 import time
+import tracemalloc
 import unittest
+from collections.abc import Callable
 from typing import Any, override
 
 import bpy
@@ -132,6 +134,75 @@ class RoadTest(unittest.TestCase):
             city.lots([(0, 0), (40, 0)])
         with self.assertRaisesRegex(TypeError, "graph"):
             city.blocks({"nodes": []})  # pyright: ignore[reportArgumentType]
+
+
+    def test_block_beside_close_crossing(self) -> None:
+        loop = [[0.0, 0.0], [4.0, 0.0], [80.0, 0.0], [80.0, 60.0], [0.0, 60.0]]  # a crossing 4 m from a corner
+        graph = city.RoadGraph.from_dict({"nodes": loop, "edges": [
+            {"a": k, "b": (k + 1) % 5, "width": 10.0, "klass": "STREET"} for k in range(5)]})
+        found = city.blocks(graph)
+        self.assertEqual(len(found), 1)  # the 4 m side vanishes under the kerbs; the block stays
+        self.assertAlmostEqual(area(found[0]), 70.0 * 50.0, places=6)
+        np.testing.assert_allclose(found[0].min(axis=0), (5.0, 5.0), atol=1e-9)
+        np.testing.assert_allclose(found[0].max(axis=0), (75.0, 55.0), atol=1e-9)
+        spur = city.RoadGraph.from_dict({  # a dead end 2 m long, under the kerb of the road it leaves
+            "nodes": [[0.0, 0.0], [40.0, 0.0], [80.0, 0.0], [80.0, 60.0], [0.0, 60.0], [40.0, 2.0]],
+            "edges": [{"a": k, "b": (k + 1) % 5, "width": 10.0, "klass": "STREET"} for k in range(5)]
+            + [{"a": 1, "b": 5, "width": 10.0, "klass": "STREET"}]})
+        found = city.blocks(spur)
+        self.assertEqual(len(found), 1)
+        self.assertAlmostEqual(area(found[0]), 70.0 * 50.0, places=6)
+
+    def test_long_ring_block(self) -> None:
+        count = 6000  # a ring road of 1 m sides
+        angles = 2.0 * math.pi * np.arange(count) / count
+        radius = count / (2.0 * math.pi)
+        graph = city.RoadGraph.from_dict({
+            "nodes": (radius * np.column_stack([np.cos(angles), np.sin(angles)])).tolist(),
+            "edges": [{"a": k, "b": (k + 1) % count, "width": 10.0, "klass": "STREET"} for k in range(count)]})
+        tracemalloc.start()
+        try:
+            found = city.blocks(graph)
+            _now, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(len(found), 1)
+        self.assertAlmostEqual(area(found[0]) / (math.pi * (radius - 5.0) ** 2), 1.0, places=3)
+        self.assertLess(peak, 100e6, f"{peak / 1e6:.0f} MB to find one block")  # not count x count
+
+    def test_far_apart_crossings(self) -> None:
+        started = time.perf_counter()  # roads a millimetre long beside one 10,000 km long
+        graph = city.RoadGraph.from_dict({
+            "nodes": [[0.0, 0.0], [0.001, 0.0], [0.002, 0.0], [1e7, 3e6]],
+            "edges": [{"a": k, "b": k + 1, "width": 10.0, "klass": "STREET"} for k in range(3)]})
+        self.assertEqual(city.blocks(graph), [])
+        self.assertLess(time.perf_counter() - started, 5.0)
+
+    def test_too_many_roads(self) -> None:
+        count = 40  # every crossing joined to every other: they must cross
+        angles = 2.0 * math.pi * np.arange(count) / count
+        nodes = (100.0 * np.column_stack([np.cos(angles), np.sin(angles)])).tolist()
+        edges = [{"a": i, "b": j, "width": 4.0, "klass": "STREET"} for i in range(count) for j in range(i + 1, count)]
+        with self.assertRaisesRegex(ValueError, "edges: .*at most 114"):
+            city.RoadGraph.from_dict({"nodes": nodes, "edges": edges})
+        rows = 5000  # long roads 1 cm apart, joined end to end: valid, but every pair is close
+        nodes = [[x, 0.01 * k] for k in range(rows) for x in (0.0, 100.0)]
+        edges = [{"a": 2 * k, "b": 2 * k + 1, "width": 0.005, "klass": "ALLEY"} for k in range(rows)]
+        edges += [{"a": 2 * k + 1 - k % 2, "b": 2 * k + 3 - k % 2, "width": 0.005, "klass": "ALLEY"}
+                  for k in range(rows - 1)]
+        started = time.perf_counter()
+        with self.assertRaisesRegex(ValueError, "edges: .*crowded"):
+            city.RoadGraph.from_dict({"nodes": nodes, "edges": edges})
+        self.assertLess(time.perf_counter() - started, 10.0)
+
+    def test_tiny_sizes(self) -> None:
+        for kind in ("GRID", "RADIAL"):
+            with self.assertRaisesRegex(ValueError, "block"):
+                city.road_network((0.0, 0.0, 400.0, 300.0), kind=kind, block=(1e-307, 1e-307))  # 400 m / 1e-307 m is inf
+            with self.assertRaisesRegex(ValueError, r"block: .* over the 100000"):  # and says so readably
+                city.road_network((0.0, 0.0, 400.0, 300.0), kind=kind, block=(1e-200, 1e-200))
+        with self.assertRaisesRegex(ValueError, "frontage"):
+            city.lots([(0, 0), (40, 0), (40, 30), (0, 30)], frontage=1e-200, depth=1e-200)
 
 
 class LotTest(unittest.TestCase):
@@ -408,6 +479,83 @@ class MeshTest(unittest.TestCase):
         self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials),
                           len(bpy.data.collections)), counts)
 
+
+    def test_crossing_stays_by_its_roads(self) -> None:
+        graph = city.RoadGraph.from_dict({  # a wide road going on, almost straight, as a narrow one
+            "nodes": [[0.0, 0.0], [60.0, 0.0], [-60.0, 1.0472]],
+            "edges": [{"a": 0, "b": 1, "width": 16.0, "klass": "MAIN"}, {"a": 0, "b": 2, "width": 10.0, "klass": "STREET"}]})
+        roads = city.road_mesh(graph, markings=False)[0]
+        a = graph.nodes[[road.a for road in graph.edges]]
+        b = graph.nodes[[road.b for road in graph.edges]]
+        half = np.array([road.width for road in graph.edges]) / 2.0
+        out = (to_segments(co_of(roads)[:, :2], a, b) - half[None]).min(axis=1)  # past every road's kerb
+        self.assertLess(float(out.max()), 1e-4, co_of(roads)[out.argmax()])
+
+    def test_lamps_clear_of_acute_crossings(self) -> None:
+        lamp = bpy.data.objects.new("Lamp", bpy.data.meshes.new("Lamp"))
+        graph = city.road_network((-200.0, -200.0, 200.0, 200.0), kind="RADIAL")  # spokes 45 degrees apart
+        made = city.furniture(graph, {"lamp": lamp})
+        where = np.array([obj.location[:2] for obj in made.objects])
+        self.assertGreater(len(where), 20)
+        a = graph.nodes[[road.a for road in graph.edges]]
+        b = graph.nodes[[road.b for road in graph.edges]]
+        half = np.array([road.width for road in graph.edges]) / 2.0
+        kerb = (to_segments(where, a, b) - half[None]).min(axis=1)  # each lamp's distance in from the nearest kerb
+        self.assertGreaterEqual(float(kerb.min()), 0.6 - 1e-3, where[kerb.argmin()])
+
+    def test_road_mesh_scale(self) -> None:
+        seconds: list[float] = []
+        for side in (1500.0, 3000.0):  # 1,521 crossings, then 5,776
+            graph = city.road_network((0.0, 0.0, side, side), block=(40.0, 40.0))
+            _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+            started = time.perf_counter()
+            made = city.road_mesh(graph, markings=False)
+            seconds.append(time.perf_counter() - started)
+            self.assertEqual(len(made), 2)
+        # 3.8 times the crossings: about 3.8 times as long, not 3.8 squared
+        self.assertLess(seconds[1] / seconds[0], 6.0, f"{seconds[0]:.2f} s, then {seconds[1]:.2f} s")
+
+    def refused(self, pattern: str, call: Callable[[], object]) -> None:
+        """``call`` raises a ValueError matching ``pattern`` and leaves the file as it was."""
+        counts = (len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials), len(bpy.data.collections))
+        started = time.perf_counter()
+        with self.assertRaisesRegex(ValueError, pattern):
+            _ = call()
+        self.assertLess(time.perf_counter() - started, 5.0)
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials),
+                          len(bpy.data.collections)), counts)
+
+    def test_road_mesh_station_limit(self) -> None:
+        fine = terrain.Heightfield(np.zeros((3, 3), dtype=np.float32), cell_size=1e-4)  # 0.1 mm cells
+        self.refused("heightfield", lambda: city.road_mesh(city.road_network((0.0, 0.0, 240.0, 180.0)), heightfield=fine))
+
+    def test_conform_station_limit(self) -> None:
+        fine = terrain.Heightfield(np.zeros((3, 3), dtype=np.float32), cell_size=1e-4)
+        self.refused("hf", lambda: city.conform_terrain(fine, city.road_network((0.0, 0.0, 240.0, 180.0))))
+
+    def test_rail_station_limit(self) -> None:
+        fine = terrain.Heightfield(np.zeros((3, 3), dtype=np.float32), cell_size=1e-4)
+        self.refused("ground", lambda: city.rail([(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)], ground=fine))
+
+    def test_bridge_post_limit(self) -> None:  # 250,000 railing posts a side
+        self.refused("path", lambda: city.bridge([(0.0, 0.0, 10.0), (300_000.0, 0.0, 10.0)], supports_every=1000.0))
+
+    def test_furniture_spacing_limit(self) -> None:
+        lamp = bpy.data.objects.new("Lamp", bpy.data.meshes.new("Lamp"))
+        graph = city.road_network((0.0, 0.0, 240.0, 180.0))
+        self.refused("spacing", lambda: city.furniture(graph, {"lamp": lamp}, rules={"lamp": {"spacing": 1e-9}}))
+
+    def test_populate_lot_limit(self) -> None:
+        square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+        self.refused("lots", lambda: city.populate([square] * 50_001))
+
+    def test_conform_reach_refused(self) -> None:
+        graph = city.road_network((-500.0, -500.0, 500.0, 500.0), block=(40.0, 40.0))  # 1,300 roads
+        hf = terrain.Heightfield(np.zeros((1001, 1001), dtype=np.float32), cell_size=1.0)
+        started = time.perf_counter()
+        with self.assertRaisesRegex(ValueError, "margin"):  # each road's reach covers the whole field
+            city.conform_terrain(hf, graph, margin=5000.0)
+        self.assertLess(time.perf_counter() - started, 5.0)
 
 if __name__ == "__main__":
     _ = unittest.main()

@@ -22,6 +22,7 @@ import numpy.typing as npt
 
 from .._numbers import number, whole
 from ..building._plan import footprint
+from ._near import near_pairs, turns
 from .roads import Road, RoadGraph, checked
 
 Floats = npt.NDArray[np.float64]
@@ -75,52 +76,54 @@ def _faces(nodes: Floats, roads: Sequence[Road]) -> list[tuple[list[int], list[i
 
 
 def _simple(poly: Floats) -> bool:
-    """Whether no two sides of an outline cross (sides that share a corner are not compared)."""
-    a, b = poly[:, None, :], np.roll(poly, -1, axis=0)[:, None, :]
-    c, d = poly[None], np.roll(poly, -1, axis=0)[None]
-
-    def side(p: Floats, q: Floats, r: Floats) -> Floats:
-        return (q[..., 0] - p[..., 0]) * (r[..., 1] - p[..., 1]) - (q[..., 1] - p[..., 1]) * (r[..., 0] - p[..., 0])
-
-    crossing = (side(c, d, a) * side(c, d, b) < 0.0) & (side(a, b, c) * side(a, b, d) < 0.0)
-    apart = np.abs(np.subtract.outer(np.arange(len(poly)), np.arange(len(poly))))
-    return not bool((crossing & (apart > 1) & (apart < len(poly) - 1)).any())
+    """Whether no two sides of an outline cross (sides that share a corner are not compared); only sides near each other are tested."""
+    count = len(poly)
+    after = np.roll(poly, -1, axis=0)
+    size = max(float(np.median(np.linalg.norm(after - poly, axis=1))), 1e-6)
+    for one, other in near_pairs(np.minimum(poly, after), np.maximum(poly, after), size)[1]:
+        apart = other - one
+        keep = (apart > 1) & (apart < count - 1)
+        a, b, c, d = poly[one[keep]], after[one[keep]], poly[other[keep]], after[other[keep]]
+        if ((turns(c, d, a) * turns(c, d, b) < 0.0) & (turns(a, b, c) * turns(a, b, d) < 0.0)).any():
+            return False
+    return True
 
 
 def _inset(poly: Floats, distances: Floats) -> Floats | None:
     """
     A counter-clockwise outline with side k moved in by ``distances[k]``, its corners where the
-    moved sides meet; None when a side vanishes or turns round (no room left).
+    moved sides meet: corner k where side k starts, sides straight on from each other but moved
+    in by different distances meeting in a step (two corners). A side the kerbs close over (it
+    would run backwards, or vanish) is left out and its neighbours meet instead, as often as it
+    takes; None when under three sides are left, or what is left crosses itself or encloses nothing.
     """
-    count = len(poly)
     along = np.roll(poly, -1, axis=0) - poly
     along /= np.linalg.norm(along, axis=1)[:, None]
     inward = np.column_stack([-along[:, 1], along[:, 0]])
-    made: list[Floats] = []
-    sides: list[int] = []  # the side each new corner starts, -1 for a step between two
-    for k in range(count):
-        before, after = k - 1, k
-        turn = float(along[before, 0] * along[after, 1] - along[before, 1] * along[after, 0])
-        first = poly[k] + distances[before] * inward[before]
-        if abs(turn) < 1e-9:  # straight on (or straight back, round a dead end)
-            second = poly[k] + distances[after] * inward[after]
-            if float(np.linalg.norm(second - first)) > 1e-9:
-                made.append(first)
-                sides.append(-1)
-            made.append(second)
-        else:
-            gap = first - (poly[k] + distances[after] * inward[after])
-            reach = -float(gap[0] * along[after, 1] - gap[1] * along[after, 0]) / turn
-            made.append(first + reach * along[before])
-        sides.append(after)
-    result = np.array(made)
-    onward = np.roll(result, -1, axis=0) - result
-    for side, step in zip(sides, onward, strict=True):
-        if side >= 0 and float(step @ along[side]) <= 1e-9:
+    moved = poly + distances[:, None] * inward  # each side's start, moved in
+    kept = np.arange(len(poly))
+    while len(kept) >= 3:
+        before, after = np.roll(kept, 1), kept  # meeting p: side kept[p - 1] runs into side kept[p]
+        da, db = along[before], along[after]
+        turn = da[:, 0] * db[:, 1] - da[:, 1] * db[:, 0]
+        straight = np.abs(turn) < 1e-9  # straight on, or straight back round a dead end
+        first = moved[before] + np.einsum("ij,ij->i", poly[after] - moved[before], da)[:, None] * da  # beside the corner, on the side before
+        second = moved[after]
+        gap = first - second
+        reach = -(gap[:, 0] * db[:, 1] - gap[:, 1] * db[:, 0]) / np.where(straight, 1.0, turn)
+        corner = first + reach[:, None] * da
+        ends = np.where(straight[:, None], first, corner)  # where side kept[p - 1] ends
+        starts = np.where(straight[:, None], second, corner)  # where side kept[p] starts
+        backward = np.einsum("ij,ij->i", np.roll(ends, -1, axis=0) - starts, db) <= 1e-9
+        if backward.any():
+            kept = kept[~backward]
+            continue
+        step = straight & (np.linalg.norm(gap, axis=1) > 1e-9)
+        result = np.stack([first, starts], axis=1)[np.column_stack([step, np.ones(len(step), dtype=np.bool_)])]
+        if _area(result) <= 1e-9 or not _simple(result):
             return None
-    if _area(result) <= 1e-9 or not _simple(result):
-        return None
-    return result
+        return result
+    return None
 
 
 def blocks(graph: RoadGraph) -> list[Floats]:
@@ -151,7 +154,10 @@ def faced_blocks(nodes: Floats, roads: Sequence[Road]) -> list[tuple[list[int], 
 
 
 def inset(poly: Floats, distance: float) -> Floats | None:
-    """A counter-clockwise outline moved in by ``distance`` on every side, corner for corner; None when no room is left."""
+    """
+    A counter-clockwise outline moved in by ``distance`` on every side, corner for corner unless
+    a side it closes over is left out; None when no room is left.
+    """
     return _inset(poly, np.full(len(poly), distance))
 
 
@@ -296,7 +302,7 @@ def lots(block: Floats | Sequence[Sequence[float]], *, frontage: float = 12.0, d
     chance = random.Random(whole(seed, "seed", low=-(2**63), high=2**63 - 1))
     first, second = _box(corners)
     deep = min(first[2] - first[1], second[2] - second[1]) / 2.0 if given is None else given
-    if _area(corners) / (wide * deep) > _MOST_LOTS:
+    if _area(corners) / wide / deep > _MOST_LOTS:  # one at a time: a hair by a hair is 0 m2
         raise ValueError(f"frontage and depth: {wide:g} x {deep:g} m lots in a {_area(corners):g} m2 block would be "
                          f"over {_MOST_LOTS} lots")
     todo: list[tuple[Floats, Bools]] = [(corners, np.ones(len(corners), dtype=np.bool_))]

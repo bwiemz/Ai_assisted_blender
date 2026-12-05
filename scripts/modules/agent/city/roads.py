@@ -27,8 +27,11 @@ import numpy.typing as npt
 from .._numbers import number, shown, whole
 from .._result import returns
 from ..shapes.core import choice, points
+from ._near import near_pairs, turns
 
 Floats = npt.NDArray[np.float64]
+Ints = npt.NDArray[np.int64]
+Bools = npt.NDArray[np.bool_]
 
 #: The ways ``road_network`` lays roads out.
 ROAD_KINDS: tuple[str, ...] = ("GRID", "RADIAL", "ORGANIC")
@@ -42,6 +45,7 @@ _MOST_NODES = 100_000
 _MOST_SIZE = 100_000.0  # metres: the most bounds, a block or a road's width may span
 _MOST_COORD = 1e7  # metres from the origin
 _LEAST = 1e-6  # metres: crossings closer than this are one place, roads closer than this meet
+_MOST_PAIRS = 20_000_000  # pairs of roads close enough to test for meeting
 
 
 @dataclass(frozen=True)
@@ -126,60 +130,48 @@ def _klass(value: object, arg: str) -> str:
     return value
 
 
-def _distance(p: Sequence[float], a: Sequence[float], b: Sequence[float]) -> float:
-    """Point p's distance to segment ab."""
-    dx, dy = b[0] - a[0], b[1] - a[1]
-    t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)
-    t = min(1.0, max(0.0, t))
-    return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
+def _distances(p: Floats, a: Floats, b: Floats) -> Floats:
+    """Each point p's distance to its segment ab (rows)."""
+    ab = b - a
+    t = np.clip(np.einsum("ij,ij->i", p - a, ab) / np.einsum("ij,ij->i", ab, ab), 0.0, 1.0)
+    return np.linalg.norm(p - a - t[:, None] * ab, axis=1)
 
 
-def _side(p: Sequence[float], q: Sequence[float], r: Sequence[float]) -> float:
-    return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+def _meeting(nodes: Floats, ends: Ints, one: Ints, other: Ints) -> Bools:
+    """Which pairs of roads (``ends``: each road's two crossings) touch anywhere but at a crossing they share."""
+    a1, b1, a2, b2 = ends[one, 0], ends[one, 1], ends[other, 0], ends[other, 1]
+    p, q, r, s = nodes[a1], nodes[b1], nodes[a2], nodes[b2]
+    one_a = (a1 == a2) | (a1 == b2)  # one's first crossing is the one they share
+    other_a = (a2 == a1) | (a2 == b1)
+    shared = one_a | (b1 == a2) | (b1 == b2)
+    far_one = np.where(one_a[:, None], q, p)
+    far_other = np.where(other_a[:, None], s, r)
+    along = (_distances(far_one, r, s) < _LEAST) | (_distances(far_other, p, q) < _LEAST)  # from it, along each other
+    crossing = (turns(r, s, p) * turns(r, s, q) < 0.0) & (turns(p, q, r) * turns(p, q, s) < 0.0)
+    close = np.minimum.reduce([_distances(p, r, s), _distances(q, r, s), _distances(r, p, q),
+                               _distances(s, p, q)]) < _LEAST
+    return np.where(shared, along, crossing | close)
 
 
-def _meet(xy: list[list[float]], one: Road, other: Road) -> bool:
-    """Whether two roads touch anywhere but at a crossing they share."""
-    p, q, r, s = xy[one.a], xy[one.b], xy[other.a], xy[other.b]
-    shared = {one.a, one.b} & {other.a, other.b}
-    if shared:  # they meet at it; they must not run along each other from there
-        far_one = q if one.a in shared else p
-        far_other = s if other.a in shared else r
-        return _distance(far_one, r, s) < _LEAST or _distance(far_other, p, q) < _LEAST
-    if _side(r, s, p) * _side(r, s, q) < 0.0 and _side(p, q, r) * _side(p, q, s) < 0.0:
-        return True
-    return min(_distance(p, r, s), _distance(q, r, s), _distance(r, p, q), _distance(s, p, q)) < _LEAST
-
-
-def _first_meeting(nodes: Floats, roads: Sequence[Road]) -> tuple[int, int] | None:
-    """The first two roads that meet away from a crossing they share (``_meet``), else None."""
-    ends_a = nodes[[road.a for road in roads]]
-    ends_b = nodes[[road.b for road in roads]]
-    low = np.minimum(ends_a, ends_b) - _LEAST
-    high = np.maximum(ends_a, ends_b) + _LEAST
+def _first_meeting(nodes: Floats, roads: Sequence[Road], prefix: str) -> tuple[int, int] | None:
+    """
+    Two roads that meet away from a crossing they share (``_meeting``), else None: the lowest pair
+    in the first batch of near pairs holding one. Roads crowded so close that over
+    ``_MOST_PAIRS`` pairs need a test are refused, naming ``prefix`` + ``edges``.
+    """
+    ends = np.array([(road.a, road.b) for road in roads], dtype=np.int64)
+    ends_a, ends_b = nodes[ends[:, 0]], nodes[ends[:, 1]]
     size = max(float(np.median(np.linalg.norm(ends_b - ends_a, axis=1))), 1e-3)
-    while True:  # a grid of cells no road spans too many of
-        first, last = np.floor(low / size).astype(np.int64), np.floor(high / size).astype(np.int64)
-        if int(np.prod(last - first + 1, axis=1).sum()) <= 16 * len(roads) + 1024:
-            break
-        size *= 2.0
-    cells: dict[tuple[int, int], list[int]] = {}
-    for k, ((x0, y0), (x1, y1)) in enumerate(zip(first.tolist(), last.tolist(), strict=True)):
-        for cx in range(x0, x1 + 1):
-            for cy in range(y0, y1 + 1):
-                cells.setdefault((cx, cy), []).append(k)
-    xy = nodes.tolist()
-    tried: set[tuple[int, int]] = set()
-    found: tuple[int, int] | None = None
-    for members in cells.values():
-        for i, one in enumerate(members):
-            for other in members[i + 1:]:
-                if (one, other) in tried:
-                    continue
-                tried.add((one, other))
-                if _meet(xy, roads[one], roads[other]) and (found is None or (one, other) < found):
-                    found = (one, other)
-    return found
+    total, batches = near_pairs(np.minimum(ends_a, ends_b) - _LEAST, np.maximum(ends_a, ends_b) + _LEAST, size)
+    if total > _MOST_PAIRS:
+        raise ValueError(f"{prefix}edges: the roads are too crowded to check: over {_MOST_PAIRS} pairs of them lie "
+                         "close together")
+    for one, other in batches:
+        meets = _meeting(nodes, ends, one, other)
+        if meets.any():
+            found = int(np.argmin(one[meets] * len(roads) + other[meets]))
+            return int(one[meets][found]), int(other[meets][found])
+    return None
 
 
 def checked(graph: object, prefix: str = "graph.") -> tuple[Floats, list[Road]]:
@@ -224,8 +216,11 @@ def checked(graph: object, prefix: str = "graph.") -> tuple[Floats, list[Road]]:
         if pair in pairs:
             raise ValueError(f"{where} joins crossings {pair[0]} and {pair[1]}, as edges[{pairs[pair]}] does")
         pairs[pair] = k
+    if len(nodes) >= 3 and len(roads) > 3 * len(nodes) - 6:  # Euler: a planar graph's most edges
+        raise ValueError(f"{prefix}edges: {len(roads)} roads; a network of {len(nodes)} crossings has at most "
+                         f"{3 * len(nodes) - 6} (3 x crossings - 6) when roads meet only at crossings")
     checked_roads = cast(list[Road], roads)
-    meeting = _first_meeting(nodes, checked_roads)
+    meeting = _first_meeting(nodes, checked_roads, prefix)
     if meeting is not None:
         raise ValueError(f"{prefix}edges: roads {meeting[0]} and {meeting[1]} cross or touch away from a crossing "
                          "they share; split them at a crossing where they meet")
@@ -279,14 +274,18 @@ def _widths(value: object) -> dict[str, float]:
     return found
 
 
-def _too_many(count: int, what: str) -> ValueError:
-    return ValueError(f"block: {what} make {count} crossings, over the {_MOST_NODES} a network may have")
+def _too_many(count: float, what: str) -> ValueError:
+    many = f"{count:.0f}" if count < 1e12 else "over a trillion"
+    return ValueError(f"block: {what} make {many} crossings, over the {_MOST_NODES} a network may have")
 
 
 def _grid(bounds: tuple[float, float, float, float], block: tuple[float, float], main_every: int,
           widths: Mapping[str, float], jitter: float, chance: random.Random) -> tuple[Floats, list[Road], int, int]:
     """A lattice of roads round and across the bounds, ``block`` apart (stretched to fit)."""
     x0, y0, x1, y1 = bounds
+    lines = ((x1 - x0) / block[0] + 1.0) * ((y1 - y0) / block[1] + 1.0)  # inf for a block of a hair
+    if lines > 2.0 * _MOST_NODES:
+        raise _too_many(lines, f"{block[0]:g} x {block[1]:g} m blocks over the bounds")
     across, up = max(1, round((x1 - x0) / block[0])), max(1, round((y1 - y0) / block[1]))
     if (across + 1) * (up + 1) > _MOST_NODES:
         raise _too_many((across + 1) * (up + 1), f"{block[0]:g} x {block[1]:g} m blocks over the bounds")
@@ -351,6 +350,8 @@ def _radial(bounds: tuple[float, float, float, float], ring: float, main_every: 
     """Rings every ``ring`` metres round the bounds' centre, through ``_SPOKES`` spokes."""
     x0, y0, x1, y1 = bounds
     reach = min(x1 - x0, y1 - y0) / 2.0
+    if 1.0 + _SPOKES * reach / ring > 2.0 * _MOST_NODES:  # inf for rings a hair apart
+        raise _too_many(1.0 + _SPOKES * reach / ring, f"rings {ring:g} m apart")
     rings = math.floor(reach / ring + 1e-9)
     if rings < 1:
         raise ValueError(f"block: a RADIAL network's first ring, {ring:g} m out, does not fit in bounds "

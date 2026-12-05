@@ -64,7 +64,13 @@ _RAIL = np.array([(-0.075, 0.0), (0.075, 0.0), (0.075, 0.012), (0.008, 0.03), (0
                   (-0.075, 0.012)])  # a flat-bottomed rail's section, its foot on the sleepers
 _SLEEPER = (2.6, 0.25, 0.2)  # length across the track, width along it, depth below the rails
 _BALLAST = (1.6, 0.05, 1.5, 0.5)  # the bed's top half width, top below the rails, side slope (run per rise), depth without ground
-_MOST_PIECES = 200_000  # sleepers, piers or furniture one call may make
+_MOST_PIECES = 200_000  # sleepers, piers, railing posts (a side) or furniture one call may make
+_MOST_STATIONS = 500_000  # places along roads or a track sampled for the ground's height
+_MOST_CELLS = 200_000_000  # heightfield cells conform_terrain visits, counting each road's reach
+_STRIP = 1 << 22  # heightfield cells levelled at a time
+_MOST_BUILDINGS = 50_000  # lots one populate call builds on
+_POSTS = 1.2  # metres between a bridge railing's posts, at most
+_PROP_CLEAR = 0.5  # metres a prop stands past a crossing's surface (beyond its offset)
 _MOST_MARCH = 1024  # samples along a ballast slope looking for the ground
 _MOST_SAMPLES = 2_000_000  # ground samples per batch while looking
 _LEAST_SIDE = 1.5  # metres: populate merges a lot's shorter sides before building on it
@@ -170,7 +176,9 @@ def conform_terrain(hf: Heightfield, graph: RoadGraph, *, margin: float = 4.0, m
     :param max_grade: The steepest a road may climb, rise over run, over 0.
     :return: The levelled terrain, the same size as ``hf``.
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For a margin under 0, a grade not over 0, or a graph ``blocks`` refuses.
+    :raises ValueError: For a margin under 0, a grade not over 0, a graph ``blocks`` refuses, an
+        ``hf`` so fine its roads need over 500,000 samples, or a margin whose reach covers over
+        200,000,000 cells (counting each road's).
     """
     field = _field(hf, "hf")
     if field is None:
@@ -180,34 +188,47 @@ def conform_terrain(hf: Heightfield, graph: RoadGraph, *, margin: float = 4.0, m
     grade = number(max_grade, "max_grade", low=0.0, high=100.0, above=True)
     sample = _sampler(field)
     heights = _node_heights(sample(nodes), roads, nodes, grade)
-    original = field.data.astype(np.float64)
-    result = original.copy()
-    inside = np.full(original.shape, np.inf)  # how far each cell is outside the edge of the road it follows
     size = field.cell_size
     east, north = field.extent
+    ends_a, ends_b = nodes[[road.a for road in roads]], nodes[[road.b for road in roads]]
+    if float(np.linalg.norm(ends_b - ends_a, axis=1).sum()) / (size / 2.0) > _MOST_STATIONS:
+        raise ValueError(f"hf: its {size:g} m cells sample the roads every half cell, at over {_MOST_STATIONS} places; "
+                         "give a coarser heightfield")
+    original = field.data.astype(np.float64)
     rows, columns = original.shape
-    for road in roads:
+    reach = np.array([road.width for road in roads]) / 2.0 + size + blend
+    centre = np.array([east / 2.0, north / 2.0])
+    first = np.maximum(0.0, np.ceil((np.minimum(ends_a, ends_b) - reach[:, None] + centre) / size))  # (column, row)
+    last = np.minimum((columns - 1.0, rows - 1.0), np.floor((np.maximum(ends_a, ends_b) + reach[:, None] + centre) / size))
+    cells = float(np.prod(np.maximum(0.0, last - first + 1.0), axis=1).sum())
+    if cells > _MOST_CELLS:
+        raise ValueError(f"margin: the roads' reach, {blend:g} m past their edges, covers {cells:.0f} heightfield cells "
+                         f"(counting each road's), over the {_MOST_CELLS} one call may level; give a smaller margin")
+    result = original.copy()
+    inside = np.full(original.shape, np.inf)  # how far each cell is outside the edge of the road it follows
+    for k, road in enumerate(roads):
+        if not bool((first[k] <= last[k]).all()):  # off the heightfield
+            continue
+        (c0, r0), (c1, r1) = first[k].astype(np.int64).tolist(), last[k].astype(np.int64).tolist()
         a, b = nodes[road.a], nodes[road.b]
         s, z = _profile(sample, a, b, float(heights[road.a]), float(heights[road.b]), grade, size / 2.0)
         flat = road.width / 2.0 + size  # a cell beyond the edge too, so the edge samples the road
-        reach = flat + blend
-        low, high = np.minimum(a, b) - reach, np.maximum(a, b) + reach
-        c0, c1 = max(0, math.ceil((low[0] + east / 2.0) / size)), min(columns - 1, math.floor((high[0] + east / 2.0) / size))
-        r0, r1 = max(0, math.ceil((low[1] + north / 2.0) / size)), min(rows - 1, math.floor((high[1] + north / 2.0) / size))
-        if c0 > c1 or r0 > r1:
-            continue
-        x, y = np.meshgrid(np.arange(c0, c1 + 1) * size - east / 2.0, np.arange(r0, r1 + 1) * size - north / 2.0)
         length = float(s[-1])
         unit = (b - a) / length
-        along = np.clip((x - a[0]) * unit[0] + (y - a[1]) * unit[1], 0.0, length)
-        outside = np.hypot(x - a[0] - along * unit[0], y - a[1] - along * unit[1]) - flat
-        level = np.interp(along, s, z)
-        share = np.clip(outside / blend, 0.0, 1.0) if blend > 0.0 else (outside > 0.0).astype(np.float64)
-        share = share * share * (3.0 - 2.0 * share)
-        window = (slice(r0, r1 + 1), slice(c0, c1 + 1))
-        wins = (outside <= blend) & (outside < inside[window])
-        result[window][wins] = (level + (original[window] - level) * share)[wins]
-        inside[window][wins] = outside[wins]
+        xs = np.arange(c0, c1 + 1) * size - east / 2.0
+        band = max(1, _STRIP // (c1 - c0 + 1))
+        for top in range(r0, r1 + 1, band):
+            bottom = min(r1, top + band - 1)
+            x, y = np.meshgrid(xs, np.arange(top, bottom + 1) * size - north / 2.0)
+            along = np.clip((x - a[0]) * unit[0] + (y - a[1]) * unit[1], 0.0, length)
+            outside = np.hypot(x - a[0] - along * unit[0], y - a[1] - along * unit[1]) - flat
+            level = np.interp(along, s, z)
+            share = np.clip(outside / blend, 0.0, 1.0) if blend > 0.0 else (outside > 0.0).astype(np.float64)
+            share = share * share * (3.0 - 2.0 * share)
+            window = (slice(top, bottom + 1), slice(c0, c1 + 1))
+            wins = (outside <= blend) & (outside < inside[window])
+            result[window][wins] = (level + (original[window] - level) * share)[wins]
+            inside[window][wins] = outside[wins]
     return Heightfield(result.astype(np.float32), cell_size=size)
 
 
@@ -231,6 +252,7 @@ def _junctions(nodes: Floats, roads: Sequence[Road]) -> tuple[Floats, list[tuple
     width = np.array([road.width for road in roads])
     setback = np.zeros((len(roads), 2))
     meetings: list[list[tuple[str, Floats] | None]] = [[] for _ in range(len(nodes))]
+    fronts: list[tuple[int, int, int, int, int, int, float, float]] = []  # crossing, meeting, ki, ei, kj, ej, t, u
     for node, ends in enumerate(around):
         ends.sort()
         count = len(ends)
@@ -248,10 +270,13 @@ def _junctions(nodes: Floats, roads: Sequence[Road]) -> tuple[Floats, list[tuple
             t = float(gapv[0] * dj[1] - gapv[1] * dj[0]) / turn
             u = float(gapv[0] * di[1] - gapv[1] * di[0]) / turn
             corner = left_i + t * di
-            if gap < math.pi:  # the kerbs meet in front: each road stops past the corner
+            if gap < math.pi and t >= 0.0 and u >= 0.0:  # the kerbs meet in front: each road stops past the corner
                 setback[ki, ei] = max(setback[ki, ei], t)
                 setback[kj, ej] = max(setback[kj, ej], u)
+                fronts.append((node, len(meetings[node]), ki, ei, kj, ej, t, u))
                 meetings[node].append(("front", corner))
+            elif gap < math.pi:  # behind one road's end (a wide road going on as a narrow one): kerb to kerb
+                meetings[node].append(None)
             elif float(np.linalg.norm(corner - nodes[node])) <= 2.0 * max(width[ki], width[kj]):
                 meetings[node].append(("behind", corner))  # the outside of a bend or a corner of the network
             else:
@@ -259,6 +284,9 @@ def _junctions(nodes: Floats, roads: Sequence[Road]) -> tuple[Floats, list[tuple
     lengths = np.linalg.norm(nodes[[r.b for r in roads]] - nodes[[r.a for r in roads]], axis=1)
     over = setback.sum(axis=1) > 0.9 * lengths  # two crossings' surfaces would meet: share the road
     setback[over] *= (0.9 * lengths[over] / setback[over].sum(axis=1))[:, None]
+    for node, place, ki, ei, kj, ej, t, u in fronts:  # a corner past a setback cut short: kerb to kerb
+        if t > setback[ki, ei] + 1e-6 or u > setback[kj, ej] + 1e-6:
+            meetings[node][place] = None
     surfaces: list[tuple[int, Floats]] = []
     for node, ends in enumerate(around):
         if len(ends) < 2:
@@ -322,10 +350,16 @@ def road_mesh(graph: RoadGraph, *, heightfield: Heightfield | None = None, sidew
     :param name: The roads' object's name; Blender adds ``.001`` (to each) if taken.
     :return: The new objects, roads, sidewalks and (with ``markings``) markings, in the active collection.
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For a sidewalk not over 0, a curb under 0, or a graph ``blocks`` refuses.
+    :raises ValueError: For a sidewalk not over 0, a curb under 0, a graph ``blocks`` refuses, or a
+        heightfield so fine its roads need over 500,000 samples.
     """
     nodes, roads = checked(graph)
     field = _field(heightfield, "heightfield")
+    if field is not None:
+        lengths = np.linalg.norm(nodes[[road.b for road in roads]] - nodes[[road.a for road in roads]], axis=1)
+        if float(lengths.sum()) / (field.cell_size / 2.0) > _MOST_STATIONS:
+            raise ValueError(f"heightfield: its {field.cell_size:g} m cells sample the roads every half cell, at over "
+                             f"{_MOST_STATIONS} places; give a coarser heightfield")
     walk = number(sidewalk, "sidewalk", low=0.0, high=1000.0, above=True)
     rise = number(curb, "curb", low=0.0, high=100.0)
     paint = flag(markings, "markings")
@@ -392,31 +426,36 @@ def _roads(faces: Faces, nodes: Floats, roads: Sequence[Road], setback: Floats, 
                 across = float((point - a) @ left) / road.width + 0.5
                 loop[uv].uv = (min(1.0, max(0.0, across)), float((point - a) @ ((b - a) / length)) / road.width)
     widths = np.zeros(len(nodes))
-    for road in roads:
+    ends: list[list[tuple[int, int]]] = [[] for _ in range(len(nodes))]  # each crossing's road ends: (road, end)
+    for k, road in enumerate(roads):
         widths[road.a] = max(widths[road.a], road.width)
         widths[road.b] = max(widths[road.b], road.width)
+        ends[road.a].append((k, 0))
+        ends[road.b].append((k, 1))
     for node, outline in surfaces:
-        heights = _crossing_heights(nodes, roads, node, outline, setback, sample)
+        heights = _crossing_heights(nodes, roads, ends[node], node, outline, setback, sample)
         made = faces.add([(*p, h) for p, h in zip(outline, heights, strict=True)], 0, (0.0, 0.0, 1.0))
         for loop in made.loops:
             loop[uv].uv = tuple(((np.array(loop.vert.co[:2]) - nodes[node]) / widths[node]).tolist())
 
 
-def _crossing_heights(nodes: Floats, roads: Sequence[Road], node: int, outline: Floats, setback: Floats,
-                      sample: Sampler) -> Floats:
-    """A crossing surface's corner heights: a road end's corners take its centreline's height there (as its strip does), others the crossing's."""
+def _crossing_heights(nodes: Floats, roads: Sequence[Road], ends: Sequence[tuple[int, int]], node: int, outline: Floats,
+                      setback: Floats, sample: Sampler) -> Floats:
+    """
+    A crossing surface's corner heights: the corners of a road end there (``ends``: (road, end))
+    take its centreline's height (as its strip does), others the crossing's.
+    """
     heights = np.full(len(outline), float(sample(nodes[node : node + 1])[0]))
-    for k, road in enumerate(roads):
-        for end, (here, there) in enumerate(((road.a, road.b), (road.b, road.a))):
-            if here != node:
-                continue
-            d = nodes[there] - nodes[here]
-            d /= np.linalg.norm(d)
-            reach = nodes[here] + d * setback[k, end]
-            ends = reach + np.outer((-1.0, 1.0), np.array([-d[1], d[0]]) * road.width / 2.0)
-            level = float(sample(reach[None])[0])
-            for corner in ends:
-                heights[np.linalg.norm(outline - corner, axis=1) < 1e-6] = level
+    for k, end in ends:
+        road = roads[k]
+        here, there = (road.a, road.b) if end == 0 else (road.b, road.a)
+        d = nodes[there] - nodes[here]
+        d /= np.linalg.norm(d)
+        reach = nodes[here] + d * setback[k, end]
+        kerbs = reach + np.outer((-1.0, 1.0), np.array([-d[1], d[0]]) * road.width / 2.0)
+        level = float(sample(reach[None])[0])
+        for corner in kerbs:
+            heights[np.linalg.norm(outline - corner, axis=1) < 1e-6] = level
     return heights
 
 
@@ -501,14 +540,23 @@ def _rules(value: object, props: Mapping[str, bpy.types.Object]) -> list[tuple[s
     return found
 
 
+def _to_segments(points: Floats, a: Floats, b: Floats) -> Floats:
+    """Each point's distance (rows) to each segment ab (columns)."""
+    ab = b - a
+    t = np.clip(np.einsum("pmk,mk->pm", points[:, None, :] - a[None], ab) / np.sum(ab * ab, axis=1), 0.0, 1.0)
+    return np.linalg.norm(points[:, None, :] - (a[None] + t[..., None] * ab[None]), axis=2)
+
+
 def furniture(graph: RoadGraph, props: Mapping[str, bpy.types.Object], *,
               rules: Mapping[str, Mapping[str, Any]] = FURNITURE_RULES, heightfield: Heightfield | None = None,
               curb: float = 0.15, seed: int = 0, name: str = "Furniture") -> bpy.types.Collection:
     """
     Street furniture along ``graph``'s sidewalks: copies of ``props`` sharing their data (linked
     duplicates), each standing ``offset`` metres in from a road's kerb, ``spacing`` metres apart
-    along it, on its left, right or both sides wherever a block (``blocks``) lines it, and kept
-    ``max(widths)`` metres clear of every crossing. Each faces the road: its local -Y points at it.
+    along it, on its left, right or both sides wherever a block (``blocks``) lines it: at least
+    ``max(widths)`` metres from every crossing and 0.5 m (plus ``offset``) past the end of its
+    surface, and never within ``offset`` of the kerb of another road at the road's crossings (a
+    place that would be is left empty). Each faces the road: its local -Y points at it.
 
     :param graph: The roads (``road_network``'s or ``RoadGraph.from_dict``'s).
     :param props: Prop name -> the object to copy (its data, scale and, for an empty, its instancing).
@@ -536,16 +584,29 @@ def furniture(graph: RoadGraph, props: Mapping[str, bpy.types.Object], *,
     lined = {(corners[k], corners[(k + 1) % len(corners)]) for corners, _sides, _block in faced_blocks(nodes, roads)
              for k in range(len(corners))}  # a crossing pair with a block on its left
     clear = max(road.width for road in roads)
+    setback, _surfaces = _junctions(nodes, roads)
+    touching: list[set[int]] = [set() for _ in range(len(nodes))]
+    for k, road in enumerate(roads):
+        touching[road.a].add(k)
+        touching[road.b].add(k)
+    starts, stops = nodes[[road.a for road in roads]], nodes[[road.b for road in roads]]
+    halves = np.array([road.width for road in roads]) / 2.0
     places: list[tuple[bpy.types.Object, Floats, float]] = []
     for prop_name, spacing, side, offset, fill in wanted:
-        for road in roads:
+        for k, road in enumerate(roads):
             a, b = nodes[road.a], nodes[road.b]
             length = float(np.linalg.norm(b - a))
-            if length < 2.0 * clear:
+            first = max(clear, float(setback[k, 0]) + offset + _PROP_CLEAR)
+            last = length - max(clear, float(setback[k, 1]) + offset + _PROP_CLEAR)
+            if last < first:
                 continue
+            count = math.floor((last - first) / spacing + 1e-9) + 1
+            if count > _MOST_PIECES:  # before the places are made
+                raise ValueError(f"rules: over {_MOST_PIECES} props; give a wider spacing")
             unit = (b - a) / length
             left = np.array([-unit[1], unit[0]])
-            along = np.arange(clear, length - clear + 1e-9, spacing)
+            along = first + spacing * np.arange(count)
+            others = sorted((touching[road.a] | touching[road.b]) - {k})  # the roads sharing its crossings
             for sign, pair in ((1.0, (road.a, road.b)), (-1.0, (road.b, road.a))):
                 if side != "BOTH" and (side == "LEFT") != (sign > 0.0):
                     continue
@@ -553,10 +614,15 @@ def furniture(graph: RoadGraph, props: Mapping[str, bpy.types.Object], *,
                     continue
                 toward = -sign * left  # from the sidewalk to the road
                 turn = math.atan2(float(toward[0]), -float(toward[1]))  # turning by it takes local -Y, (sin, -cos), onto ``toward``
-                for s in along.tolist():
+                spots = a + along[:, None] * unit - toward * (road.width / 2.0 + offset)
+                room = np.full(len(spots), np.inf)  # how far in from the nearest other road's kerb
+                if others:
+                    room = (_to_segments(spots, starts[others], stops[others]) - halves[others]).min(axis=1)
+                for spot, free in zip(spots, (room >= offset - 1e-9).tolist(), strict=True):
                     if fill < 1.0 and chance.random() >= fill:
                         continue
-                    places.append((props[prop_name], a + unit * s - toward * (road.width / 2.0 + offset), turn))
+                    if free:
+                        places.append((props[prop_name], spot, turn))
                     if len(places) > _MOST_PIECES:
                         raise ValueError(f"rules: over {_MOST_PIECES} props; give a wider spacing")
     heights = sample(np.array([p for _prop, p, _turn in places]).reshape(-1, 2)) + rise
@@ -659,7 +725,7 @@ def bridge(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float =
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a path that loops or has two points in one place, sizes not over 0,
-        or over 200,000 piers.
+        or over 200,000 piers or (with ``railing``) railing posts a side, one every 1.2 m.
     """
     line = _open_path(path)
     wide = number(width, "width", low=0.0, high=1000.0, above=True)
@@ -671,6 +737,9 @@ def bridge(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float =
     total = _length(line)
     if total / every > _MOST_PIECES:
         raise ValueError(f"supports_every: {every:g} m along {total:g} m is over {_MOST_PIECES} piers")
+    if rails and total / _POSTS > _MOST_PIECES:
+        raise ValueError(f"path: {total:g} m of bridge needs over {_MOST_PIECES} railing posts a side (one every "
+                         f"{_POSTS:g} m); give railing=False or build it in parts")
     faces = Faces()
     try:
         _ = _sweep(faces, np.array([(-wide / 2.0, -thick), (wide / 2.0, -thick), (wide / 2.0, 0.0), (-wide / 2.0, 0.0)]),
@@ -690,7 +759,7 @@ def bridge(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float =
         if rails:
             for sign in (-1.0, 1.0):
                 edge = sweep_rows(np.array([(sign * (wide / 2.0 - _RAILING[1]), 0.0)]), line, False, up=_Z)[:, 0, :]
-                temporary = make_railing(edge.tolist(), height=_RAILING[0], name=f"{label}_railing")
+                temporary = make_railing(edge.tolist(), height=_RAILING[0], post_spacing=_POSTS, name=f"{label}_railing")
                 _adopt(faces, temporary, 1)
     except BaseException:
         faces.free()
@@ -738,7 +807,8 @@ def rail(path: Sequence[Sequence[float]] | bpy.types.Object, *, gauge: float = 1
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a path that loops or has two points in one place, a gauge or spacing
-        not over 0, or over 200,000 sleepers.
+        not over 0, over 200,000 sleepers, or (with ``ballast``) over 500,000 places the bed is
+        sampled at (every ``ground`` cell, or every 2 m without one).
     """
     line = _open_path(path)
     wide = number(gauge, "gauge", low=0.0, high=10.0, above=True)
@@ -749,6 +819,10 @@ def rail(path: Sequence[Sequence[float]] | bpy.types.Object, *, gauge: float = 1
     total = _length(line)
     if total / spacing > _MOST_PIECES:
         raise ValueError(f"sleeper_spacing: {spacing:g} m along {total:g} m is over {_MOST_PIECES} sleepers")
+    step = _ballast_step(field)
+    if bed and total / step > _MOST_STATIONS:
+        raise ValueError(f"{'path' if field is None else 'ground'}: the ballast is sampled every {step:g} m, at over "
+                         f"{_MOST_STATIONS} places along {total:g} m; give a coarser ground, a shorter path or ballast=False")
     faces = Faces()
     try:
         for sign in (-1.0, 1.0):
@@ -772,10 +846,15 @@ def rail(path: Sequence[Sequence[float]] | bpy.types.Object, *, gauge: float = 1
         raise
 
 
+def _ballast_step(field: Heightfield | None) -> float:
+    """Metres between the places the ballast bed is sampled at: a ground cell, else 2 m."""
+    return 2.0 if field is None else field.cell_size
+
+
 def _ballast(faces: Faces, line: Floats, field: Heightfield | None) -> None:
     """The bed under a track: its top just under the sleepers' tops, its sides sloping to the ground."""
     half, below, slope, depth = _BALLAST
-    step = 2.0 if field is None else field.cell_size
+    step = _ballast_step(field)
     fine = [line[0]]
     for a, b in itertools.pairwise(line):
         pieces = max(1, math.ceil(float(np.linalg.norm(b - a)) / step))
@@ -894,11 +973,13 @@ def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str |
     :return: A new collection, in the active collection, with a child collection per building and
         ``CITY_RECORD``: ``{"lots": count, "built": [lot index, ...], "skipped": [{"lot", "reason"}]}``.
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For a lot that crosses itself or encloses nothing (naming it), floors out
-        of order or range, or an unknown style.
+    :raises ValueError: For a lot that crosses itself or encloses nothing (naming it), over 50,000
+        lots, floors out of order or range, or an unknown style.
     """
     if isinstance(lots, str | bytes) or not isinstance(cast(object, lots), Sequence | np.ndarray):
         raise TypeError(f"lots must be a list of outlines, not {shown(lots)}")
+    if len(lots) > _MOST_BUILDINGS:
+        raise ValueError(f"lots: {len(lots)} lots, over the {_MOST_BUILDINGS} one call builds on; populate them in parts")
     outlines = [footprint(lot, f"lots[{k}]")[0] for k, lot in enumerate(lots)]
     if isinstance(floors, str | bytes) or not isinstance(cast(object, floors), Sequence) or len(floors) != 2:
         raise TypeError(f"floors must be (fewest, most), not {shown(floors)}")
