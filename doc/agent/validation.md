@@ -1413,3 +1413,163 @@ Seconds per step, on Task 59's machine:
 | A snapshot of a 45k–75k-triangle head | 0.02–0.06 |
 
 The unwrap is still most of an ingest: 107–169 s of each.
+
+
+# The fifth gap list on a real character (Phase B)
+
+Phase B's close ran its character tools (anime eyes, anime face shapes and expression overlays,
+hair shading data, outfit details, and the toon light sweep) on ResonantHorizon's Lyra,
+`SK_Lyra.fbx`, copied to scratch first. She is one Meshy-made mesh of 34,139 vertices (68,404
+triangles), 1.66 m tall, skinned to a UE5 skeleton, with 57 shape keys (ARKit's 52 and a few
+more).
+
+`tools/agent/validate_gap5.py` reproduces every number here. They come from a run on 2026-12-04 on
+the code at e61d8506 (Unreal's at bb1b0018), with the defaults the script passes. Unreal's half of the phase, the toon
+master with hair's parity, ran through `tools/agent/validate_gap5_ue.py` (see
+[In Unreal](#in-unreal)).
+
+## Running it
+
+```sh
+~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup --python-exit-code 1 \
+    --python tools/agent/validate_gap5.py -- <assets_dir> <out_dir> \
+    [--only head,eyes,shapes,hair,outfit,sweep] [--blend]
+```
+
+`assets_dir` holds `SK_Lyra.fbx` and its `SK_Lyra.fbm` textures, which are read, never written.
+As in `validate_gap4.py`, each step is recorded in `out_dir/results.json` with its status, seconds
+and numbers (or its error); a step that needs an earlier one's result is skipped, and the exit
+code is 0 when no step failed.
+
+## Lyra, as a generator made her
+
+Three things about the mesh shaped the run:
+
+- **Her material names do not say what they hold.** All six slots share one texture atlas.
+  "Face" holds her bangs and the upper face, "Outfit" the lower face, the jacket and the arms, and
+  "Eyes" two cards on her forehead under the bangs. Her eyes are painted on the face.
+- **She has no skull.** The hair is the back of the head; the face is a mask in front of it.
+- **Her arms hang beside her waist** (an A-pose), 2 cm out from her torso at the waist.
+
+So the run crops her head by position (inside 11 cm of the mid-line, from 3.5 cm below the
+mouth up, without the mouth bag and the cards), and her torso likewise (inside 19 cm, from 45 % to
+86 % of her height).
+
+## What the run found and what changed
+
+| Finding | What changed | Before | After |
+|---|---|---|---|
+| Every new shape key came out at value 1. Blender 5.3's `shape_key_add` makes a key at 1, and `add_arkit_shapes` and `add_anime_shapes` never set it back. The fitted head showed all 16 anime shapes at once (closed eyes, a scribbled mouth), and an export would carry them as default morph weights of 1. The ARKit half predates gap list 5. | 3c390c6e: a new key starts at 0; a key made again keeps its value. | every expression on | the head at rest; each shape on its own |
+| `retopo.guess_landmarks` cannot read a head whose hair and face are one mesh. It takes the highest point for the crown (a twin tail's ornament) and the most forward for the nose (a bang). 22 of its 24 landmarks scored under 0.5 confidence. Its docstring says it works best on a head without hair. | None: a limit of gap list 2's guess, recorded. The run reads the landmarks off `face_map.png`, a front view of her face in her texture with a centimetre grid, as an AI corrects a guess before fitting. | guesses off by a median of 7.1 cm (13.4 cm at the crown) | the fit lands within 2–5 mm of each landmark read |
+| `health` on the toon eyes counted every face twice and found about 120 intersecting pairs per eye. `toon.setup`'s outline is a Geometry Nodes modifier that joins a flipped copy of the mesh, and every tool that reads the evaluated mesh read it too. The phase review found the same shell in the hair shadow bake (faces facing inward, area doubled), `insert.place`, the belt's hull and the hair's scalp. | ab84aeb3: those readers hide the outline while they read. | 288 faces and 119–120 intersecting pairs per eye | 168 faces (with the skirt, below) and 0 pairs |
+| Images that earlier gap lists make in memory (`image.to_blender`, `face_sdf` and `mesh_maps` bakes without a `filepath`) are not kept by a save unless they are packed or saved. `to_blender` says so. | None: recorded. Phase B's own images are packed now (dd83974a, below). | — | — |
+| Unreal kept Phase A's lightmap channel when the export replaced the mesh. Interchange picks the first free UV channel for generated lightmap UVs on a first import only, so the lightmap went to channel 2, over the face mask. | 32cab30c: the generated import script puts the lightmap on the first free channel on every import, or generates none when all 8 are used. | import failed: the face mask's channel 2 was the lightmap's | every channel a material reads intact |
+| After the reimport fix, Unreal still reported the strands' alpha channel (3) as the mesh's lightmap channel. Lightmass reads only UV channels 0–3, and Unreal clamps a mesh's lightmap channel to 3 on every build (`UStaticMesh::EnforceLightmapRestrictions`), whatever the script sets. The lightmap UVs themselves went to channel 4, so nothing was overwritten, but static lighting would have read the alpha mask as lightmap coordinates. | bb1b0018: a mesh that already uses 4 UV channels gets no lightmap UVs, with a warning to light it as movable; the check tests the channels lightmap UVs are written into. | the strands' alpha channel was the lightmap's | 4 channels, none written into |
+
+The phase's review found five more, fixed and tested before this run:
+
+- **Images were lost on save** (dd83974a). The eyes' texture, the overlays, the lace and the hair
+  shadow mask lived in memory. They are packed now, and a float image is packed premultiplied as
+  Blender writes it, so its colours come back exactly.
+- **Lids opened by the face shapes showed the inside of the head** (e61d8506). The eye ended
+  exactly at the hole's rim. Each eye now has a skirt reaching 0.6 of the opening's height out
+  from the rim and as far back, hidden by the skin at rest. Before it, about 150 of 1,920 rays
+  from the front went into the head under `eyeWide`; now none do.
+- **A flat-colour toon mesh took the asset's base colour texture in Unreal** (c415a05e). It now
+  gets a small texture of its own colour.
+- **Lace lost its cut under the toon look** (8a907dc9). `toon.setup(..., alpha_from_base_color=True)`
+  cuts a mesh by its base colour image's alpha, in Blender and in Unreal.
+- **A saved expression atlas read darker** (25c44278). `image.atlas(..., srgb=True)` writes a
+  colour atlas the way Blender and Unreal read it.
+
+![The head: Lyra's cropped head, and retopo.anime_head fitted to it from the front, three-quarters and the side](img/validation_gap5_head.png)
+
+![Where the landmarks were read: her face from the front in her texture, a line every centimetre (brighter every 5 cm, red at x = 0), x from -0.1 to 0.1 m, z from 1.33 to 1.63 m](img/validation_gap5_face_map.png)
+
+## The numbers
+
+**Head.**
+
+- The crop: 13,854 vertices.
+- `fit_template` with the 15 landmarks read: 3,906 vertices, 3,824 quads.
+  - Every vertex within 0.19 mm of her surface at the 99th percentile; the median is 0.
+  - Each landmark 2–5 mm from where it was read (the fit averages left and right about its
+    mid-plane; her painted features are up to 3 mm off a mirror image).
+- `health` on the fit: 1 degenerate face and 59 intersecting face pairs.
+
+**Eyes.** `eyes.build` closed both eye holes: 169 vertices each (a rim of 24 on the hole, and a
+skirt of 24 behind the lids), with a highlight card each and the gaze turned (0.3, 0.1). `health`:
+no non-manifold edges, no degenerate faces, no intersections.
+
+**Shapes.**
+
+- `add_anime_shapes`: 16 keys. Their largest moves:
+  - 19 mm: `eyeHappy`;
+  - 14 mm: `eyeClosedFlat`;
+  - 13 mm: `mouthGrinWide`;
+  - 8 mm: `mouthTriangle` and `mouthSmallO`;
+  - 2–4 mm: the brows, `mouthCat`, `mouthWavy` and `mouthPout`.
+- `expressions.overlay(BLUSH)`: the key `ovl_BLUSH`.
+
+**Hair.**
+
+- 36 guides over the fitted head became 395 faces of ribbon.
+- `highlight_uvs`, a 256-pixel `highlight_texture`, and `tip_alpha` (`hair_alpha`).
+- `shadow_mask` at 1024: the head's mirrored UV islands overlap by 3.9 %, under the 5 % at which
+  it warns.
+- `hair.check`: 2 vertices of one strand inside the head, by at most 0.73 mm.
+- `highlight_uvs` on Lyra's own back hair (35,144 faces), round her head: the angel ring's UVs on
+  a generated hair shell.
+
+**Outfit**, on her torso:
+
+| Part | Made | Faces | Quads | Non-manifold edges | Intersecting pairs |
+|---|---|---|---|---|---|
+| Belt | at her waist (girth 0.747 m), rectangular buckle | 360 | 352 | 0 | 0 |
+| Pleated skirt | 24 knife pleats, waist and hip sized from hers | 576 | 576 | 0 | 0 |
+| Ruffle | on the skirt's hem | 2,232 | 2,232 | 0 | 0 |
+| Lace | SCALLOP, along the hem, 512 px texture, toon-shaded and cut by it | 824 | 824 | 0 | 0 |
+| Bow | at her collar | 420 | 420 | 0 | 135 (the knot's shells, by design: Task 99) |
+| Buttons | 3, separate, down her front | 624 | 360 | 0 | 1 |
+
+The hip girth (1.126 m) includes her own flared skirt. Nothing was left behind: 0 meshes without
+users after the step.
+
+**The look.** `toon.light_sweep` on the head (fitted head, eyes, highlight cards and strands) and
+on the body (Lyra and the outfit), at -90°, -45°, 0°, 45° and 90°.
+
+![The QA sheet: the head at three-quarters, with eyeHappy and mouthCat, with eyeWide, with the blush overlay; the outfit from the front and back](img/validation_gap5_lyra.png)
+
+![Light sweep on the head: the terminator crosses the face; the bangs' shadow mask darkens the forehead](img/validation_gap5_sweep_head.png)
+
+![Light sweep on the body and outfit](img/validation_gap5_sweep_body.png)
+
+## In Unreal
+
+`python3 tools/agent/validate_gap5_ue.py --only toon` ran alone in Unreal Engine 5.9 (the source
+build, with its own Zen server) on the scratch project `~/BlenderAgent/ue/AgentCheck`. Its scene is a
+toon `anime_head` (a painted ILM, a face SDF and a hair shadow mask), with hair strands (an
+angel-ring highlight and tip alpha) and lace (cut by its own texture) hidden inside it, exported
+with `toon=True`. The asset already held the earlier runs' mesh, so the import was a reimport.
+
+| Step | What it checked | Seconds |
+|---|---|---|
+| export | `verify` passes; the contract names three instances: `MI_AgentHead`, `MI_AgentHead_Strands` (`AlphaFromAttribute`) and `MI_AgentHead_Lace` (`AlphaFromBaseColor`, with its own base colour texture) | 0.9 |
+| master | M_AgentToon and M_AgentOutline compile with no errors; M_AgentToon declares every contract parameter, the new `AlphaFromBaseColor` switch included, and compiles to 684 pixel-shader instructions | 17.1 |
+| import | every slot holds its instance and that instance's `_Outline` overlay; the strands' and lace's instances are Masked at 0.5; all 4 UV channels intact, with no lightmap UVs generated (the Lightmass warning) | 148.8 |
+| render | the two shots lit from the left agree (0.0002 mean change); the lit half against the other: 1.123 lit from the left (Blender 1.175) and 0.894 from the right (Blender 0.857), within 0.1 | 0.9 |
+
+![The toon head lit from its left and from its right: Blender's TOON view above, Unreal below](img/validation_gap5_ue.png)
+
+## Timings
+
+| Step | Seconds |
+|---|---|
+| import | 0.65 |
+| head | 3.53 |
+| eyes | 0.10 |
+| shapes | 0.04 |
+| hair | 0.38 |
+| outfit | 0.30 |
+| sweep | 2.60 |
+| **all** | **7.61** |
