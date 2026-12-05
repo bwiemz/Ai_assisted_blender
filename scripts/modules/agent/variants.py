@@ -26,7 +26,7 @@ import os
 import shutil
 import tempfile
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, cast
 
@@ -235,22 +235,60 @@ def _key_names(obj: bpy.types.Object) -> list[str]:
     return [] if keys is None else [k.name for k in keys.key_blocks if k != keys.reference_key]
 
 
+_GOLDEN_ANGLE = 137.50776405003785  # degrees: each variant's hue turn is this far from the one before
+
+
+class _GuideColours:
+    """
+    ``generate``'s recolouring inside a guide: variant ``index`` turns every part's base colours
+    about the L* axis by one angle (golden-angle steps from a seeded start, so neighbouring variants
+    differ), each then taken to the guide's nearest colour in a* and b* (``palette_variants``'
+    way); a material recoloured to a colour once is shared by every variant that comes to it.
+    """
+
+    def __init__(self, guide: style.Guide, seed: int) -> None:
+        self.allowed: F64 = _lab(np.array(guide.palette))
+        self.start: float = float(np.random.default_rng([seed, 1]).uniform(0.0, 360.0))
+        self.bases: dict[str, tuple[_Base, F64, F64] | None] = {}  # source name: base, texels, mean Lab
+        self.made: dict[tuple[str, tuple[float, ...]], bpy.types.Material] = {}
+
+    def material(self, source: bpy.types.Material, index: int) -> bpy.types.Material | None:
+        """``source`` recoloured for variant ``index`` (None when it has no base colour to change)."""
+        if source.name not in self.bases:
+            base = _Base(source)
+            pixels = base.texels() if base.usable else None
+            self.bases[source.name] = None if pixels is None else (
+                base, pixels, _lab(pixels[..., :3].reshape(-1, 3)).mean(axis=0))
+        entry = self.bases[source.name]
+        if entry is None:
+            return None
+        base, pixels, mean = entry
+        target = _turned({source.name: mean}, self.start + index * _GOLDEN_ANGLE, self.allowed)[source.name]
+        key = (source.name, tuple(round(float(c), 3) for c in target))
+        if key not in self.made:
+            count = sum(1 for name, _ in self.made if name == source.name)
+            made = _apply(base, pixels, {source.name: target}, None, None, count)
+            assert made is not None
+            self.made[key] = made
+        return self.made[key]
+
+
 def _variant(index: int, rig: bpy.types.Object, parts: dict[str, bpy.types.Object], seed: int, join: bool,
-             guide: style.Guide | None) -> bpy.types.Collection:
+             guide: style.Guide | None, colours: _GuideColours | None) -> bpy.types.Collection:
     collection = bpy.data.collections.new(f"{rig.name}_Variant")
     bpy.context.scene.collection.children.link(collection)
     copies: list[bpy.types.Object] = []
-    for k, part in enumerate(parts.values()):
+    for part in parts.values():
         copy = cast(bpy.types.Object, part.copy())  # shares the part's mesh
         collection.objects.link(copy)
         copies.append(copy)
-        if guide is not None:
-            recoloured = {cast(str, json.loads(cast(str, m[_RECORD]))["of"]): m
-                          for m in palette_variants(part, 1, guide=guide, seed=(seed * 1009 + index) * 16 + k)}
+        if colours is not None:
             for slot in copy.material_slots:
-                if slot.material is not None and slot.material.name in recoloured:
+                source = slot.material
+                made = colours.material(source, index) if source is not None else None
+                if made is not None:
                     slot.link = 'OBJECT'
-                    slot.material = recoloured[slot.material.name]
+                    slot.material = made
     if join:
         _ = _joined(copies, collection.name)
     collection[_RECORD] = json.dumps({"index": index, "seed": seed, "armature": rig.name, "joined": join,
@@ -270,8 +308,12 @@ def generate(n: int, outfits: Mapping[str, Any], *, seed: int = 0, join: bool = 
     :param join: Join each variant's parts into one mesh (named after its collection) on the same
         armature: vertex groups and shape keys merged by name, each vertex keeping its 8 heaviest
         bone influences, normalised. The parts stay as they are.
-    :param guide: Recolour each variant's parts with a palette generated inside the guide's
-        (``palette_variants(part, 1, guide=guide)``), assigned to the copy's material slots.
+    :param guide: Recolour each variant's parts inside the guide: all of a variant's base colours
+        turned about the L* axis by one hue angle (golden-angle steps from a start ``seed``
+        picks, so neighbouring variants differ), each then taken to the guide's nearest colour in
+        a* and b*, as ``palette_variants`` recolours (L* kept per texel); the copies' material
+        slots are linked to the object and hold them. A material recoloured to a colour once is
+        shared by every variant that comes to the same colour.
     :return: The collections, in the scene.
     :raises TypeError: For n or seed not whole numbers, join not a bool or guide not a Guide.
     :raises ValueError: For n under 1 or over 1000, a negative seed, or outfits that are not
@@ -289,9 +331,10 @@ def generate(n: int, outfits: Mapping[str, Any], *, seed: int = 0, join: bool = 
     made: list[bpy.types.Collection] = []
     try:
         with transaction():
+            colours = _GuideColours(guide, chance) if guide is not None else None
             for index, choice in enumerate(picks):
                 parts = {slot: slots[slot][i] for slot, i in zip(names, choice, strict=True)}
-                made.append(_variant(index, rig, parts, chance, join, guide))
+                made.append(_variant(index, rig, parts, chance, join, guide, colours))
     except RolledBack as rolled:
         raise rolled.original from None
     return made
@@ -457,11 +500,15 @@ def _id_regions(id_map: object) -> tuple[dict[str, int], F64]:
 def _id_labels(ids: Mapping[str, int], pixels: F64, rows: int, columns: int) -> npt.NDArray[np.int64]:
     """Each texel's ID (-1 for none), the ID map read at a ``rows`` x ``columns`` image's texels."""
     picked = pixels[(np.arange(rows) * pixels.shape[0]) // rows][:, (np.arange(columns) * pixels.shape[1]) // columns]
-    numbers = np.array(sorted(set(ids.values())), dtype=np.int64)
-    colours = np.array([colorsys.hsv_to_rgb((int(i) * 0.618034) % 1.0, 0.7, 0.95) for i in numbers])
-    distance = np.linalg.norm(picked[:, :, None, :] - colours[None, None], axis=-1)
-    nearest = distance.argmin(axis=-1)
-    return np.where(distance.min(axis=-1) <= _ID_DISTANCE, numbers[nearest], -1)
+    best = np.full((rows, columns), np.inf)
+    labels = np.full((rows, columns), -1, dtype=np.int64)
+    for region in sorted(set(ids.values())):  # one ID at a time: memory for one image, not one an ID
+        colour = np.array(colorsys.hsv_to_rgb((region * 0.618034) % 1.0, 0.7, 0.95))
+        distance = np.linalg.norm(picked - colour, axis=-1)
+        closer = distance < best
+        best[closer] = distance[closer]
+        labels[closer] = region
+    return np.where(best <= _ID_DISTANCE, labels, -1)
 
 
 def _palettes(value: object, names: Sequence[str]) -> list[dict[str, F64]] | int:
@@ -493,19 +540,23 @@ def _generated(count: int, means: Mapping[str, F64], guide: style.Guide | None, 
     taken to the guide's nearest in a* and b* with one."""
     rng = np.random.default_rng(seed)
     allowed = _lab(np.array(guide.palette)) if guide is not None else None
-    made: list[dict[str, F64]] = []
-    for k in range(count):
-        angle = math.radians(360.0 * (k + 1) / (count + 1) + float(rng.uniform(-15.0, 15.0)))
-        turn = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
-        palette: dict[str, F64] = {}
-        for name, mean in means.items():
-            colour = mean.copy()
-            colour[1:] = turn @ mean[1:]
-            if allowed is not None:
-                colour[1:] = allowed[int(np.linalg.norm(allowed[:, 1:] - colour[1:], axis=1).argmin()), 1:]
-            palette[name] = colour
-        made.append(palette)
-    return made
+    return [_turned(means, 360.0 * (k + 1) / (count + 1) + float(rng.uniform(-15.0, 15.0)), allowed)
+            for k in range(count)]
+
+
+def _turned(means: Mapping[str, F64], degrees: float, allowed: F64 | None) -> dict[str, F64]:
+    """Each Lab colour turned ``degrees`` about the L* axis, then taken to the nearest of
+    ``allowed`` (Lab) in a* and b* when given."""
+    angle = math.radians(degrees)
+    turn = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
+    palette: dict[str, F64] = {}
+    for name, mean in means.items():
+        colour = mean.copy()
+        colour[1:] = turn @ mean[1:]
+        if allowed is not None:
+            colour[1:] = allowed[int(np.linalg.norm(allowed[:, 1:] - colour[1:], axis=1).argmin()), 1:]
+        palette[name] = colour
+    return palette
 
 
 def _store(base: _Base, pixels: F64, name: str) -> bpy.types.Image:
@@ -526,10 +577,10 @@ def _store(base: _Base, pixels: F64, name: str) -> bpy.types.Image:
     return made
 
 
-def _apply(base: _Base, palette: Mapping[str, F64], labels: npt.NDArray[np.int64] | None,
+def _apply(base: _Base, pixels: F64, palette: Mapping[str, F64], labels: npt.NDArray[np.int64] | None,
            ids: Mapping[str, int] | None, index: int) -> bpy.types.Material | None:
-    """A copy of ``base``'s material recoloured by ``palette`` (None when it names none of it)."""
-    pixels = base.texels()
+    """A copy of ``base``'s material, its base colour ``pixels`` (``_Base.texels``) recoloured by
+    ``palette`` (None when it names none of it)."""
     flat = pixels[..., :3].reshape(-1, 3)
     out = flat.copy()
     changed = False
@@ -619,6 +670,9 @@ def palette_variants(obj: bpy.types.Object, palettes: Sequence[Mapping[str, Sequ
     else:
         names = [b.material.name for b in bases]
     checked = _palettes(palettes, names)
+    if ids is None and not isinstance(checked, int):  # only the materials a palette names are read
+        named = {name for palette in checked for name in palette}
+        bases = [b for b in bases if b.material.name in named]
     texels = {b.material.name: b.texels() for b in bases}
     labels: dict[str, npt.NDArray[np.int64]] = {}
     if ids is not None and id_pixels is not None:
@@ -639,7 +693,8 @@ def palette_variants(obj: bpy.types.Object, palettes: Sequence[Mapping[str, Sequ
         with transaction():
             for index, palette in enumerate(checked):
                 for base in bases:
-                    material = _apply(base, palette, labels.get(base.material.name), ids, index)
+                    material = _apply(base, texels[base.material.name], palette, labels.get(base.material.name), ids,
+                                      index)
                     if material is not None:
                         made.append(material)
     except RolledBack as rolled:
@@ -772,6 +827,26 @@ def _morphs(points: F64, m: Mapping[str, F64], shapes: Sequence[str]) -> dict[st
     return found
 
 
+def _rest_markers(obj: bpy.types.Object, basis: F64, ahead: Vector) -> dict[str, Vector]:
+    """``markers_from_mesh`` on a bare copy of ``obj``'s mesh at ``basis`` (no modifiers, no shape
+    keys), placed as ``obj`` is; the copy is gone afterwards."""
+    source = obj.data
+    assert isinstance(source, bpy.types.Mesh)
+    mesh = cast(bpy.types.Mesh, source.copy())
+    rest = bpy.data.objects.new("__agent_body_rest", mesh)
+    try:
+        bpy.context.scene.collection.objects.link(rest)
+        if mesh.shape_keys is not None:
+            rest.shape_key_clear()
+        mesh.vertices.foreach_set("co", cast(Sequence[float], cast(object, basis.ravel())))
+        mesh.update()
+        rest.matrix_world = obj.matrix_world.copy()
+        return markers_from_mesh(rest, forward=ahead[:])
+    finally:
+        bpy.data.objects.remove(rest)
+        bpy.data.meshes.remove(mesh)
+
+
 def body_morphs(body_obj: bpy.types.Object, *, shapes: Sequence[str] = BODY_SHAPES,
                 forward: Sequence[float] = (0.0, -1.0, 0.0)) -> list[str]:
     """
@@ -792,11 +867,17 @@ def body_morphs(body_obj: bpy.types.Object, *, shapes: Sequence[str] = BODY_SHAP
     :param forward: The way the body faces (world), as ``markers_from_mesh`` takes it.
     :return: The shape keys' names, in the order of ``shapes``.
     :raises TypeError: For ``body_obj`` not a mesh object.
-    :raises ValueError: For no shapes, an unknown or repeated one, or a body whose joints cannot be
-        found (``markers_from_mesh``'s message). Nothing is added then.
+    The joints are found on the mesh's rest shape (its reference key, or its vertices), not as its
+    modifiers or shape key values show it: a posed armature or a displacement does not move them.
+
+    :raises ValueError: For no shapes, an unknown or repeated one, a body in Edit mode, or one whose
+        joints cannot be found (``markers_from_mesh``'s message). Nothing is added then.
     """
     if not isinstance(body_obj, bpy.types.Object) or body_obj.type != 'MESH':  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise TypeError(f"body_obj must be a mesh object, not {shown(body_obj)}")
+    if body_obj.mode == 'EDIT':
+        raise ValueError(f"body_obj {body_obj.name!r} is in Edit mode, whose changes live in a separate copy; switch "
+                         "to Object mode")
     given = cast(object, shapes)
     if isinstance(given, (str, bytes)) or not isinstance(given, Sequence) or not given:
         raise ValueError(f"shapes must list some of {', '.join(BODY_SHAPES)}, not {shown(given)}")
@@ -815,10 +896,6 @@ def body_morphs(body_obj: bpy.types.Object, *, shapes: Sequence[str] = BODY_SHAP
         raise ValueError(f"forward must not be vertical, not {shown(forward)}")
     ahead.normalize()
     left = Vector((-ahead.y, ahead.x, 0.0))  # up x ahead: the body's left
-    try:
-        markers = markers_from_mesh(body_obj, forward=ahead[:])
-    except ValueError as ex:
-        raise ValueError(f"body_obj: {ex}") from ex
     mesh = body_obj.data
     assert isinstance(mesh, bpy.types.Mesh)
     keys = mesh.shape_keys
@@ -828,6 +905,10 @@ def body_morphs(body_obj: bpy.types.Object, *, shapes: Sequence[str] = BODY_SHAP
     else:
         mesh.vertices.foreach_get("co", basis)
     basis = basis.reshape(-1, 3)
+    try:
+        markers = _rest_markers(body_obj, basis, ahead)
+    except ValueError as ex:
+        raise ValueError(f"body_obj: {ex}") from ex
     world = body_obj.matrix_world
     linear = np.array(world.to_3x3())
     placed = basis @ linear.T + np.array(world.translation[:])
@@ -915,6 +996,41 @@ def _rig_of(obj: bpy.types.Object) -> bpy.types.Object | None:
         if isinstance(modifier, bpy.types.ArmatureModifier) and modifier.object is not None:
             return modifier.object
     return None
+
+
+def _missing_folders(folder: Path) -> list[Path]:
+    """The folders ``folder.mkdir(parents=True)`` would make, deepest first."""
+    missing: list[Path] = []
+    probe = folder
+    while not probe.exists() and probe != probe.parent:
+        missing.append(probe)
+        probe = probe.parent
+    return missing
+
+
+def _move_in(staging: Path, folder: Path) -> None:
+    """``staging``'s files into ``folder``; if a move fails, those moved are taken out again and the
+    files they replaced put back."""
+    kept = staging / ".replaced"
+    kept.mkdir()
+    replaced: list[str] = []
+    moved: list[str] = []
+    try:
+        for path in sorted(p for p in staging.iterdir() if p.is_file()):
+            target = folder / path.name
+            if target.exists():
+                os.replace(target, kept / path.name)
+                replaced.append(path.name)
+            os.replace(path, target)
+            moved.append(path.name)
+    except BaseException:
+        for name in moved:
+            with suppress(OSError):
+                (folder / name).unlink()
+        for name in replaced:
+            with suppress(OSError):
+                os.replace(kept / name, folder / name)
+        raise
 
 
 def _check_crowd(meshes: object, actions: object) -> tuple[bpy.types.Object, list[bpy.types.Object],
@@ -1065,8 +1181,9 @@ def vat_crowd(variant_meshes: Sequence[bpy.types.Object], actions: Sequence[bpy.
     clips. The armature's animation, the scene's frame and frame rate are as they were afterwards.
 
     :param fps: The rate the clips are sampled and played at.
-    :param out_dir: The folder (``//`` is the blend file's); its files are written only once all
-        the bakes are done.
+    :param out_dir: The folder (``//`` is the blend file's; made if missing); its files are written
+        only once all the bakes are done, and a call that fails leaves it as it was (files it
+        would have replaced put back, folders it made removed).
     :return: ``format`` (``AGENT_VAT_CROWD``), ``armature``, ``fps``, ``frame_count`` (all the
         clips'), ``clips`` (by action name: ``start_frame``, the clip's first frame in the
         textures; ``start_row``, its first texture row; ``frames``), ``files`` (by mesh name: its
@@ -1084,9 +1201,11 @@ def vat_crowd(variant_meshes: Sequence[bpy.types.Object], actions: Sequence[bpy.
         raise TypeError(f"out_dir must be a folder path, not {shown(out_dir)}")
     rig, meshes, clips = _check_crowd(variant_meshes, actions)
     folder = Path(bpy.path.abspath(str(out_dir)))
+    made_folders = _missing_folders(folder)
     folder.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".crowd_", dir=folder))
     scene = bpy.context.scene
+    done = False
     try:
         with transaction():
             with _rate(scene, rate) as scene_rate, _clips_laid_out(rig, clips, rate / scene_rate) as laid:
@@ -1106,15 +1225,19 @@ def vat_crowd(variant_meshes: Sequence[bpy.types.Object], actions: Sequence[bpy.
             record = {"format": _CROWD, "version": 1, "armature": rig.name, "fps": rate, "frame_count": total,
                       "clips": table, "files": {name: Path(made["manifest"]).name for name, made in files.items()}}
             _ = manifest_path.write_text(json.dumps(record, indent=1), encoding="utf-8")
-            for path in sorted(staging.iterdir()):
-                os.replace(path, folder / path.name)
+            _move_in(staging, folder)
             for made in files.values():
                 final = folder / Path(made["manifest"]).name
                 made["manifest"] = str(final)
                 bpy.data.objects[made["object"]]["agent_vat"] = str(final)
+        done = True
     except RolledBack as rolled:
         raise rolled.original from None
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+        if not done:  # out_dir as it was: the folders this call made go too
+            for made_folder in made_folders:
+                with suppress(OSError):
+                    made_folder.rmdir()
     return {"format": _CROWD, "armature": rig.name, "fps": rate, "frame_count": total, "clips": table,
             "files": files, "manifest": str(folder / manifest_path.name)}

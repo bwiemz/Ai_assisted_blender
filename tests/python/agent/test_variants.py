@@ -10,12 +10,14 @@
 import colorsys
 import json
 import math
+import os
 import shutil
 import tempfile
+import tracemalloc
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, cast, override
+from typing import Any, Literal, cast, override
 from unittest import mock
 
 import bmesh
@@ -202,6 +204,29 @@ class OutfitTest(unittest.TestCase):
             _ = variants.generate(2, {"armature": "Rig"})
         self.assertEqual((len(bpy.data.objects), len(bpy.data.collections)), before)
 
+    def test_generate_guide_varies(self) -> None:
+        outfits = self.outfits()
+        for name in ("Shirt", "Coat"):
+            mesh = bpy.data.objects[name].data
+            assert isinstance(mesh, bpy.types.Mesh)
+            mesh.materials.append(material(f"{name}Cloth", (0.6, 0.2, 0.2)))
+        guide = style.Guide("Crowd", palette=((0.8, 0.2, 0.2), (0.2, 0.6, 0.3), (0.2, 0.3, 0.8), (0.7, 0.6, 0.2)))
+        before = set(bpy.data.materials.keys())
+        made = variants.generate(8, outfits, seed=200_000, guide=guide)  # any seed generate takes
+        used: set[bpy.types.Material] = set()
+        colours: list[tuple[float, ...]] = []
+        for collection in made:
+            (top,) = [o for o in collection.objects if o.name.startswith(("Shirt", "Coat"))]
+            recoloured = top.material_slots[0].material
+            assert recoloured is not None and recoloured.name not in before
+            used.add(recoloured)
+            colours.append(tuple(round(c, 3) for c in base_of(recoloured)))
+        self.assertGreater(len(set(colours)), 1)  # the guide's colours vary over the crowd
+        # One material a source and colour: variants sharing a colour share it.
+        self.assertEqual(set(bpy.data.materials.keys()) - before, {m.name for m in used})
+        self.assertEqual(len({(json.loads(m["agent_variant"])["of"], tuple(round(c, 3) for c in base_of(m)))
+                              for m in used}), len(used))
+
     def test_joined_variant(self) -> None:
         outfits = self.outfits()
         sizes = {o.name: vertex_count(o) for o in bpy.data.objects if o.type == 'MESH'}
@@ -270,6 +295,31 @@ class PaletteTest(unittest.TestCase):
                 ab = lab(encoded(base_of(made_one)))[1:]
                 self.assertLess(min(float(np.linalg.norm(ab - lab(np.array(c))[1:])) for c in guide.palette), 1.0)
 
+    def test_palette_reads_only_named_images(self) -> None:
+        with mock.patch.object(variants, "_MOST_TEXELS", 100):  # ClothColour (256 texels) is over it
+            (trim,) = variants.palette_variants(self.shirt, [{"Trim": (0.1, 0.3, 0.9)}])
+            self.assertEqual(trim.name, "Trim_V1")
+            with self.assertRaisesRegex(ValueError, "ClothColour"):
+                _ = variants.palette_variants(self.shirt, [{"Cloth": (0.1, 0.3, 0.9)}])
+
+    def test_palette_id_regions_memory(self) -> None:
+        big = np.ones((512, 512, 4))
+        big[..., :3] = 0.5
+        mesh = self.shirt.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        mesh.materials.append(material("Big", image("BigColour", big)))
+        id_pixels = np.ones((64, 64, 4))
+        id_pixels[..., :3] = id_colour(1)
+        id_map = image("bake_id", id_pixels)
+        id_map["agent_mesh_map"] = {"map": "ID", "ids": {"": 0, **{f"M{k}": k + 1 for k in range(60)}}}
+        tracemalloc.start()
+        try:
+            _ = variants.palette_variants(self.shirt, [{"M0": (0.1, 0.2, 0.9)}], regions="ID", id_map=id_map)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 200 * 2**20)  # every texel against every ID at once: 384 MB
+
     def test_palette_id_regions(self) -> None:
         ids = {"": 0, "Skin": 1, "Cloth": 2}
         id_pixels = np.ones((16, 16, 4))
@@ -308,24 +358,31 @@ class PaletteTest(unittest.TestCase):
         self.assertEqual((len(bpy.data.materials), len(bpy.data.images)), count)
 
 
+def mirrored(name: str) -> bpy.types.Object:
+    """The test humanoid and its mirror image in one mesh: exactly symmetric, vertex i + half mirrors i."""
+    body = humanoid(name)
+    mesh = body.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    copied = bmesh.ops.duplicate(bm, geom=list(bm.verts) + list(bm.edges) + list(bm.faces))
+    bmesh.ops.scale(bm, vec=(-1.0, 1.0, 1.0), verts=[g for g in copied["geom"] if isinstance(g, bmesh.types.BMVert)])
+    bmesh.ops.reverse_faces(bm, faces=[g for g in copied["geom"] if isinstance(g, bmesh.types.BMFace)])
+    bm.to_mesh(mesh)
+    bm.free()
+    return body
+
+
 class BodyMorphTest(unittest.TestCase):
     @override
     def setUp(self) -> None:
         _ = bpy.ops.wm.read_factory_settings(use_empty=True)
 
     def test_body_morphs_symmetric(self) -> None:
-        half = humanoid("Half")
-        mesh = half.data
+        body = mirrored("Half")
+        mesh = body.data
         assert isinstance(mesh, bpy.types.Mesh)
-        count = len(mesh.vertices)
-        bm = bmesh.new()
-        bm.from_mesh(mesh)
-        copied = bmesh.ops.duplicate(bm, geom=list(bm.verts) + list(bm.edges) + list(bm.faces))
-        bmesh.ops.scale(bm, vec=(-1.0, 1.0, 1.0), verts=[g for g in copied["geom"] if isinstance(g, bmesh.types.BMVert)])
-        bmesh.ops.reverse_faces(bm, faces=[g for g in copied["geom"] if isinstance(g, bmesh.types.BMFace)])
-        bm.to_mesh(mesh)  # the body and its mirror image: exactly symmetric, vertex i + count mirrors i
-        bm.free()
-        body = half
+        count = len(mesh.vertices) // 2
         names = variants.body_morphs(body)
         self.assertEqual(names, ["height", "weight", "muscle", "shoulders", "hips"])
         keys = mesh.shape_keys
@@ -347,6 +404,32 @@ class BodyMorphTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "belly"):
             _ = variants.body_morphs(body, shapes=["belly"])
         self.assertEqual(len(keys.key_blocks), 7)
+
+    def test_body_morphs_from_the_rest_shape(self) -> None:
+        body = mirrored("Body")
+        lift = body.modifiers.new("Lift", 'DISPLACE')
+        assert isinstance(lift, bpy.types.DisplaceModifier)
+        lift.direction, lift.strength = 'Z', 2.0  # (mid level 0.5): the evaluated body 1 m up
+        (name,) = variants.body_morphs(body, shapes=["height"])
+        mesh = body.data
+        assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is not None
+        basis, tall = key_co(mesh.shape_keys.key_blocks[0]), key_co(mesh.shape_keys.key_blocks[name])
+        top = int(np.argmax(basis[:, 2]))
+        self.assertAlmostEqual(float(tall[top, 2] - basis[top, 2]), 0.08 * 1.42, delta=0.03)  # as without it
+        # In Edit mode the mesh's vertices are stale: refused.
+        bpy.context.view_layer.objects.active = body
+
+        def mode(name: Literal['EDIT', 'OBJECT']) -> None:
+            with bpy.context.temp_override(active_object=body, object=body, selected_objects=[body],
+                                           selected_editable_objects=[body]):
+                _ = bpy.ops.object.mode_set(mode=name)
+
+        mode('EDIT')
+        try:
+            with self.assertRaisesRegex(ValueError, "Edit"):
+                _ = variants.body_morphs(body, shapes=["hips"])
+        finally:
+            mode('OBJECT')
 
 
 class CrowdTest(unittest.TestCase):
@@ -488,6 +571,39 @@ class CrowdTest(unittest.TestCase):
         animation = bpy.data.objects["Rig"].animation_data
         assert animation is not None
         self.assertEqual((len(animation.nla_tracks), bpy.context.scene.render.fps), (0, 24))
+
+    def test_vat_failure_keeps_out_dir(self) -> None:
+        shirt = part("Shirt", self.rig, ["spine_01"], z=1.2, size=0.4)
+        sleeve = part("Sleeve", self.rig, ["upperarm_l"], z=1.45, size=0.2)
+        bend = self.clip("Bend", "spine_01", 12, Quaternion((1.0, 0.0, 0.0), 0.5))
+        real, calls = vfx.export_vat, []
+
+        def failing(*args: Any, **kwargs: Any) -> Any:
+            if calls:
+                raise RuntimeError("the disk is full")
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        fresh = self.folder / "new" / "deeper"
+        with mock.patch.object(vfx, "export_vat", failing), self.assertRaisesRegex(RuntimeError, "disk"):
+            _ = variants.vat_crowd([shirt, sleeve], [bend], out_dir=str(fresh))
+        self.assertFalse((self.folder / "new").exists())  # the folders it made are gone
+        # An earlier crowd's files: a move failing halfway puts them back.
+        shirt, sleeve, bend = bpy.data.objects["Shirt"], bpy.data.objects["Sleeve"], bpy.data.actions["Bend"]
+        for name in ("Shirt_VAT_vat.json", "Sleeve_VAT_vat.json"):
+            _ = (self.folder / name).write_text("earlier", encoding="utf-8")
+        real_replace = os.replace
+
+        def replace(source: Any, target: Any) -> None:
+            if Path(target) == self.folder / "Sleeve_VAT_vat.json" and Path(source).parent.name.startswith(".crowd_"):
+                raise OSError("the disk is full")
+            real_replace(source, target)
+
+        with mock.patch.object(os, "replace", replace), self.assertRaisesRegex(OSError, "disk"):
+            _ = variants.vat_crowd([shirt, sleeve], [bend], out_dir=str(self.folder))
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["Shirt_VAT_vat.json", "Sleeve_VAT_vat.json"])
+        self.assertEqual({(self.folder / n).read_text(encoding="utf-8") for n in ("Shirt_VAT_vat.json",
+                                                                                 "Sleeve_VAT_vat.json")}, {"earlier"})
 
     def test_crowd_lods_keep_keys(self) -> None:
         body = part("Body", self.rig, ["spine_01", "pelvis"], z=1.0, size=0.5, sphere=True)
