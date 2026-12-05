@@ -7,10 +7,13 @@
 """Vehicles (``agent.vehicle``): wheels found on a model, a rig for an engine's wheeled vehicle,
 and the numbers its setup needs."""
 
+import json
 import math
+import time
 import unittest
 from typing import Any, cast, override
 
+import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
@@ -313,6 +316,147 @@ class VehicleTest(unittest.TestCase):
         # In the rig's own space the centre of mass is where the straight car's is.
         np.testing.assert_allclose(turned["center_of_mass"], straight["center_of_mass"], atol=1e-3)
 
+
+    def test_find_wheels_beside_lamps(self) -> None:
+        # Round fog lamps low at the front, and a spare wheel on the back, face along the car: not wheels.
+        centres = {slot: np.array((x, y, RADIUS)) for slot, (x, y) in CENTRES.items()}
+        parts = car()
+        lamps = [shapes.tube([(x, -2.1, 0.45), (x, -2.16, 0.45)], 0.08, sides=24, cap="NGON", name=f"Lamp{i}")
+                 for i, x in enumerate((0.6, -0.6))]
+        self.assert_wheels(vehicle.find_wheels([*parts, *lamps]), centres, RIGHT)
+        spare = shapes.tube([(0.0, 2.1, 0.5), (0.0, 2.32, 0.5)], RADIUS, sides=24, cap="NGON", name="Spare")
+        self.assert_wheels(vehicle.find_wheels([*parts, *lamps, spare]), centres, RIGHT)
+        armature = vehicle.rig([*parts, *lamps, spare])
+        self.assertEqual(sorted(b.name for b in cast(bpy.types.Armature, armature.data).bones),
+                         sorted(["root", "body", "wheel_FL", "wheel_FR", "wheel_RL", "wheel_RR"]))
+        for part in [*lamps, spare]:
+            np.testing.assert_array_equal(weights(part, "body"), 1.0)
+
+    def test_rig_shared_meshes(self) -> None:
+        # Wheels and doors that are linked duplicates (one mesh) are each weighted to their own bone.
+        body = car({})[0]
+        first = wheel("FL", 0.0, 0.0)
+        shared = mesh_of(first)
+        wheels = [first]
+        for slot in ("FR", "RL", "RR"):
+            twin = bpy.data.objects.new(f"Wheel{slot}", shared)
+            bpy.context.collection.objects.link(twin)
+            wheels.append(twin)
+        for part, (x, y) in zip(wheels, CENTRES.values(), strict=True):
+            part.location = (x, y, 0.0)
+        spare = bpy.data.objects.new("Spare", shared)  # not part of the car
+        bpy.context.collection.objects.link(spare)
+        spare.location = (8.0, 8.0, 0.0)
+        left = shapes.loft([[(0.9, -0.8, z), (0.95, -0.8, z), (0.95, 0.4, z), (0.9, 0.4, z)] for z in (0.5, 1.2)],
+                           name="DoorL")
+        right = bpy.data.objects.new("DoorR", left.data)
+        bpy.context.collection.objects.link(right)
+        right.scale.x = -1.0  # the mirror image, on the other side
+        bpy.context.view_layer.update()
+        armature = vehicle.rig([body, *wheels], doors=[left, right])
+        for part, slot in zip(wheels, CENTRES, strict=True):
+            with self.subTest(part=part.name):
+                self.assertEqual([g.name for g in part.vertex_groups], [f"wheel_{slot}"])
+                np.testing.assert_array_equal(weights(part, f"wheel_{slot}"), 1.0)
+        for door, group in ((left, "door_0"), (right, "door_1")):
+            with self.subTest(part=door.name):
+                self.assertEqual([g.name for g in door.vertex_groups], [group])
+        # What is not rigged keeps the shared mesh, untouched.
+        self.assertIs(spare.data, shared)
+        self.assertEqual(len(spare.vertex_groups), 0)
+        before = {part.name: evaluated(part) for part in wheels}
+        assert armature.pose is not None
+        pose = armature.pose.bones["wheel_FL"]
+        pose.rotation_mode = 'XYZ'
+        pose.rotation_euler = (0.0, math.radians(90.0), 0.0)
+        bpy.context.view_layer.update()
+        self.assertGreater(float(np.abs(evaluated(first) - before["WheelFL"]).max()), 0.1)
+        for part in wheels[1:]:
+            np.testing.assert_allclose(evaluated(part), before[part.name], atol=1e-5)
+
+    def test_rig_many_parts(self) -> None:
+        # Trim of 20,000 loose parts (bolts on the roof) is searched and rigged in seconds, all to the body.
+        parts = car()
+        count = 20000
+        corners = np.array([(x, y, z) for z in (0, 1) for y in (0, 1) for x in (0, 1)], dtype=np.float64) * 0.01
+        grid = np.stack(np.meshgrid(np.arange(200), np.arange(100), indexing="ij"), axis=-1).reshape(-1, 2)
+        origins = np.column_stack((-0.8 + grid[:, 1] * 0.016, -2.0 + grid[:, 0] * 0.02, np.full(count, 1.5)))
+        points = (origins[:, None, :] + corners[None, :, :]).reshape(-1, 3)
+        cube = np.array([(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)])
+        faces = (cube[None, :, :] + 8 * np.arange(count)[:, None, None]).reshape(-1, 4)
+        mesh = bpy.data.meshes.new("Trim")
+        mesh.from_pydata(points.tolist(), [], faces.tolist())
+        trim = bpy.data.objects.new("Trim", mesh)
+        bpy.context.collection.objects.link(trim)
+        start = time.perf_counter()
+        self.assertEqual(len(vehicle.find_wheels([*parts, trim])), 4)
+        _ = vehicle.rig([*parts, trim])
+        took = time.perf_counter() - start
+        self.assertLess(took, 8.0)
+        np.testing.assert_array_equal(weights(trim, "body"), 1.0)
+
+    def test_rig_empty_mesh(self) -> None:
+        # An empty mesh among the parts rides along; an empty door is refused by name.
+        parts = car()
+        empty = bpy.data.objects.new("Placeholder", bpy.data.meshes.new("Placeholder"))
+        bpy.context.collection.objects.link(empty)
+        with self.assertRaisesRegex(ValueError, "Placeholder"):
+            _ = vehicle.rig(parts, doors=[empty])
+        with self.assertRaisesRegex(ValueError, "body"):
+            _ = vehicle.rig([empty], wheels=[])
+        self.assertEqual(len(vehicle.find_wheels([*parts, empty])), 4)
+        armature = vehicle.rig([*parts, empty])
+        self.assertIs(empty.parent, armature)
+        self.assertGreater(vehicle.report(armature)["mass"], 0.0)
+
+    def test_report_open_body(self) -> None:
+        # A body without an underside weighs the same wherever the car stands.
+        def weigh(offset: tuple[float, float, float]) -> dict[str, Any]:
+            parts = car()
+            body = mesh_of(parts[0])
+            bm = bmesh.new()
+            bm.from_mesh(body)
+            bottom: list[bmesh.types.BMVert | bmesh.types.BMEdge | bmesh.types.BMFace] = [
+                f for f in bm.faces if f.normal.z < -0.9 and f.calc_center_median().z < 0.31]
+            self.assertEqual(len(bottom), 1)
+            bmesh.ops.delete(bm, geom=bottom, context='FACES_ONLY')
+            bm.to_mesh(body)
+            bm.free()
+            for part in parts:
+                part.location = offset
+            bpy.context.view_layer.update()
+            return vehicle.report(vehicle.rig(parts))
+
+        here = weigh((0.0, 0.0, 0.0))
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        there = weigh((100.0, -50.0, 10.0))
+        self.assertAlmostEqual(there["mass"], here["mass"], delta=1e-4 * here["mass"])
+        np.testing.assert_allclose(there["center_of_mass"], here["center_of_mass"], atol=1e-3)
+
+    def test_report_refuses_damage(self) -> None:
+        # A damaged record, a lost bone or a rig scaled to nothing is refused by the armature's name.
+        armature = vehicle.rig(car())
+        record = cast(str, armature[vehicle.RECORD])
+        good = json.loads(record)
+        damaged = ["{", json.dumps([1, 2]), json.dumps({**good, "wheels": None}),
+                   json.dumps({k: v for k, v in good.items() if k != "forward"}),
+                   json.dumps({**good, "forward": [0.0, "x", 0.0]}), json.dumps({**good, "parts": [3]}),
+                   json.dumps({**good, "wheels": [{"slot": "FL"}]})]
+        for text in damaged:
+            armature[vehicle.RECORD] = text
+            with self.subTest(record=text), self.assertRaisesRegex(ValueError, "Body_Rig.*record"):
+                _ = vehicle.report(armature)
+        armature[vehicle.RECORD] = record
+        _ = vehicle.report(armature)
+        bones = cast(bpy.types.Armature, armature.data).bones
+        bones["wheel_FL"].name = "Spin"
+        with self.assertRaisesRegex(ValueError, "Body_Rig.*wheel_FL"):
+            _ = vehicle.report(armature)
+        bones["Spin"].name = "wheel_FL"
+        armature.scale = (0.0, 0.0, 0.0)
+        bpy.context.view_layer.update()
+        with self.assertRaisesRegex(ValueError, "Body_Rig.*scale"):
+            _ = vehicle.report(armature)
 
 if __name__ == "__main__":
     _ = unittest.main()

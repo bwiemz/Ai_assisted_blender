@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -27,7 +28,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector
 
-from ._numbers import finite, number, real, shown
+from ._numbers import as_float, finite, number, real, shown
 from ._result import returns
 from .checkpoint import RolledBack, transaction
 from .dressing import _components  # pyright: ignore[reportPrivateUsage] (the package's one union of linked items)
@@ -47,6 +48,7 @@ _ROUND = 0.10  # a wheel's two wide extents agree within this share
 _THIN = 0.90  # ... and its width is at most this share of them
 _LOW = 0.40  # a wheel's centre lies in this lowest share of the vehicle's height
 _LEVEL = 0.5  # a wheel's axle rises at most this (sin 30°)
+_SHARED = math.cos(math.radians(45.0))  # wheels' axles lie within 45° of the direction most share
 _ACROSS = 0.5  # forward must lie within 60° of the vehicle's own forward or backward
 _MODIFIER = "Vehicle"  # the parts' Armature modifier
 _OURS = re.compile(r"root|body|wheel_(FL|FR|ML|MR|RL|RR)|door_\d+")
@@ -136,13 +138,16 @@ def _loose(obj: bpy.types.Object) -> list[_Part]:
     edges = np.zeros(len(mesh.edges) * 2, dtype=np.int64)
     mesh.edges.foreach_get("vertices", edges)
     edges = edges.reshape(-1, 2)
-    labels = _components(len(co), edges[:, 0], edges[:, 1])
-    groups = np.unique(labels)
-    if len(groups) == 1:
-        return [_Part(obj.name, obj, np.arange(len(co)), co, True)]
-    parts = [_Part(f"{obj.name}[{n}]", obj, np.flatnonzero(labels == label), co[labels == label], False)
-             for n, label in enumerate(groups.tolist())]
-    return [*parts, _Part(obj.name, obj, np.arange(len(co)), co, True)]
+    labels = _components(len(co), edges[:, 0], edges[:, 1])  # each part's first vertex
+    order = np.argsort(labels, kind="stable")  # each part's vertices together, in index order
+    ranked = labels[order]
+    starts = np.flatnonzero(np.concatenate(([True], ranked[1:] != ranked[:-1])))
+    whole = _Part(obj.name, obj, np.arange(len(co)), co, True)
+    if len(starts) == 1:
+        return [whole]
+    parts = [_Part(f"{obj.name}[{n}]", obj, indices, co[indices], False)
+             for n, indices in enumerate(np.split(order, starts[1:]))]
+    return [*parts, whole]
 
 
 def _cylinder(part: _Part) -> _Wheel | None:
@@ -228,21 +233,36 @@ def _slotted(wheels: list[_Wheel], given: Floats) -> list[_Wheel]:
     return sorted(wheels, key=lambda w: SLOTS.index(w.slot))
 
 
-def _found(objects: Sequence[bpy.types.Object]) -> list[_Wheel]:
-    """Near-cylinders in the lowest 40 % of ``objects``, their axles near level; one per wheel
-    (the widest round part, so a rim inside a tyre does not count again)."""
-    parts = [part for obj in _meshes(objects) for part in _loose(obj)]
+def _across(wheels: list[_Wheel]) -> list[_Wheel]:
+    """The ``wheels`` whose axles lie within 45° of the direction most of them share (the widest
+    break a tie): round fog lamps or a spare wheel facing ahead are not wheels."""
+    if not wheels:
+        return wheels
+    axles = np.array([wheel.axle for wheel in wheels])
+    near = np.abs(axles @ axles.T) >= _SHARED
+    best = max(range(len(wheels)), key=lambda i: (int(near[i].sum()), wheels[i].radius))
+    return [wheel for wheel, keep in zip(wheels, near[best].tolist(), strict=True) if keep]
+
+
+def _found(objects: Sequence[bpy.types.Object], loose: Mapping[str, list[_Part]] | None = None) -> list[_Wheel]:
+    """Near-cylinders in the lowest 40 % of ``objects``, their axles near level and across the
+    vehicle as most of theirs are; one per wheel (the widest round part, so a rim inside a tyre
+    does not count again). ``loose`` holds each object's ``_loose`` parts when they are known."""
+    parts = [part for obj in _meshes(objects) for part in (_loose(obj) if loose is None else loose[obj.name])]
     if not parts:
         return []
-    heights = np.concatenate([part.co[:, 2] for part in parts])
+    heights = np.concatenate([part.co[:, 2] for part in parts if part.whole])
     bottom, top = float(heights.min()), float(heights.max())
+    limit = bottom + _LOW * (top - bottom)
     found: list[_Wheel] = []
     for part in parts:
+        if float(part.co[:, 2].min()) > limit:  # its centre cannot lie low enough
+            continue
         wheel = _cylinder(part)
-        if wheel is None or abs(float(wheel.axle[2])) > _LEVEL or wheel.center[2] > bottom + _LOW * (top - bottom):
+        if wheel is None or abs(float(wheel.axle[2])) > _LEVEL or wheel.center[2] > limit:
             continue
         found.append(wheel)
-    by_size = sorted(found, key=lambda w: (-round(w.radius, 6), "[" in w.part, w.part))
+    by_size = sorted(_across(found), key=lambda w: (-round(w.radius, 6), "[" in w.part, w.part))
     kept: list[_Wheel] = []
     for wheel in by_size:
         if not any(float(np.linalg.norm(wheel.center - other.center)) <= 0.5 * other.radius for other in kept):
@@ -254,8 +274,9 @@ def find_wheels(obj_or_parts: object, *, forward: Sequence[float] = (0.0, -1.0, 
     """
     Find a vehicle's wheels: loose parts or objects shaped like a wheel (a near-cylinder: two
     principal extents within 10 % of each other and round between them, the third, its width,
-    smaller) whose centres lie in the lowest 40 % of the vehicle, axles within 30° of level. A
-    rim or hub inside a tyre is one wheel with it. Each gets a slot from where it stands: ``FL``,
+    smaller) whose centres lie in the lowest 40 % of the vehicle, axles within 30° of level and
+    within 45° of the direction most such parts' axles share (round fog lamps or a spare wheel
+    facing ahead are not wheels). A rim or hub inside a tyre is one wheel with it. Each gets a slot from where it stands: ``FL``,
     ``FR``, ``RL``, ``RR`` (front/rear, left/right), and ``ML``, ``MR`` for a middle axle.
 
     Front and rear come from the vehicle itself: its axles fix the line it drives along, and
@@ -344,7 +365,9 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
     Every part is weighted 1.0 to its bone: a wheel's loose parts (everything inside its
     cylinder: tyre, rim, hub) to it, each door to its bone, the rest to ``body``. Parts are
     parented to the armature where they stand and get an Armature modifier ("Vehicle"; a re-rig
-    moves it to the new armature); vertex groups named as the bones are replaced. The armature
+    moves it to the new armature); vertex groups named as the bones are replaced. A part whose
+    mesh other objects use too (a linked duplicate) is given its own copy first, since weights
+    live on the mesh; what is not rigged keeps the shared one. The armature
     takes the parts' common parent and faces ``forward`` in its own space, so ``report`` gives
     the same numbers wherever the vehicle stands.
 
@@ -364,16 +387,21 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
     parts = _meshes(_objects(body, "body"))
     if not parts:
         raise ValueError(f"body holds no mesh: give the vehicle's mesh or parts, not {shown(body)}")
+    if not any(len(cast(bpy.types.Mesh, obj.data).vertices) for obj in parts):
+        raise ValueError(f"body holds only empty meshes: give the vehicle's mesh or parts, not {shown(body)}")
     gates = _objects(doors, "doors")
     for door in gates:
         if door.type != 'MESH':
             raise ValueError(f"doors must be mesh objects, not {door.name!r} ({door.type})")
+        if not len(cast(bpy.types.Mesh, door.data).vertices):
+            raise ValueError(f"doors holds {door.name!r}, an empty mesh (a door's shape gives its hinge)")
     given = _forward(forward)
     if name is not None and (not isinstance(cast(object, name), str) or not name.strip()):
         raise ValueError(f"name must be a non-empty name, not {shown(name)}")
     everything = [*parts, *(door for door in gates if door not in parts)]
+    loose = {obj.name: _loose(obj) for obj in everything}
     if wheels is None:
-        found = _found(everything)
+        found = _found(everything, loose)
         if not found:
             raise ValueError("found no wheels on body (wheels are loose parts or objects shaped like one): "
                              "pass wheels, or wheels=[] for a vehicle without")
@@ -392,7 +420,7 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
         if obj.name in names:
             own[names[obj.name]] = list(range(len(cast(bpy.types.Mesh, obj.data).vertices)))
         else:
-            pieces = _loose(obj)
+            pieces = loose[obj.name]
             for part in [p for p in pieces if not p.whole] or pieces:
                 bone = "body"
                 for wheel in rolling:
@@ -425,7 +453,12 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
     heading = Vector(given.tolist())
     wheel_only = {o.name for o in everything if groups[o.name] and all(n.startswith("wheel_") for n in groups[o.name])}
     rest = [o for o in everything if o.name not in names and o.name not in wheel_only]
-    reference = max(rest or everything, key=lambda o: float(np.prod(np.ptp(_world(o), axis=0) + 1e-9)))
+
+    def extent(obj: bpy.types.Object) -> float:
+        co = _world(obj)
+        return float(np.prod(np.ptp(co, axis=0) + 1e-9)) if len(co) else -1.0
+
+    reference = max(rest or everything, key=extent)
     label = name if name is not None else f"{reference.name}_Rig"
     parent = reference.parent if all(obj.parent == reference.parent for obj in everything) else None
     while parent is not None and parent.type == 'ARMATURE' and RECORD in parent:
@@ -466,6 +499,13 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
                         bone.tail = bone.head + Vector((0.0, 0.0, 0.1))
                     bone.parent = hull
             armature[RECORD] = json.dumps(record)
+            # Weights live on the mesh: a part sharing its mesh (a linked duplicate) gets its own.
+            users = Counter(cast(bpy.types.Mesh, o.data).name_full for o in bpy.data.objects if o.type == 'MESH')
+            for obj in everything:
+                mesh = cast(bpy.types.Mesh, obj.data)
+                if users[mesh.name_full] > 1:
+                    users[mesh.name_full] -= 1
+                    obj.data = mesh.copy()
             for obj in everything:
                 for group in [g for g in obj.vertex_groups if _OURS.fullmatch(g.name)]:
                     obj.vertex_groups.remove(group)
@@ -486,7 +526,10 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
 
 
 def _volume(obj: bpy.types.Object) -> tuple[float, Floats]:
-    """``obj``'s closed volume (as evaluated, world space) and its centroid."""
+    """``obj``'s volume (as evaluated, world space) and its centroid. Each loose part is measured
+    from its own middle and counts whichever way its faces turn: an open part (a body without an
+    underside) weighs the same wherever it stands, and a part turned inside out (mirrored, its
+    normals not recalculated) does not cancel another."""
     source = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
     mesh = source.to_mesh()
     if mesh is None:  # no geometry to weigh
@@ -502,13 +545,69 @@ def _volume(obj: bpy.types.Object) -> tuple[float, Floats]:
         source.to_mesh_clear()
     world = np.array(obj.matrix_world, dtype=np.float64)
     co = co.reshape(-1, 3) @ world[:3, :3].T + world[:3, 3]
-    a, b, c = (co[tris.reshape(-1, 3)[:, k]] for k in range(3))
-    signed = np.einsum("ij,ij->i", a, np.cross(b, c)) / 6.0
-    total = float(signed.sum())
-    if abs(total) <= 1e-12:
-        return 0.0, co.mean(axis=0) if len(co) else np.zeros(3)
-    centroid = (signed[:, None] * (a + b + c)).sum(axis=0) / (4.0 * total)
-    return abs(total), centroid
+    if not len(tris):
+        return 0.0, co.mean(axis=0) if len(co) else world[:3, 3]
+    tris = tris.reshape(-1, 3)
+    labels = _components(len(co), np.concatenate((tris[:, 0], tris[:, 1])), np.concatenate((tris[:, 1], tris[:, 2])))
+    _, piece = np.unique(labels, return_inverse=True)
+    count = int(piece.max()) + 1
+    middles = np.column_stack([np.bincount(piece, weights=co[:, k], minlength=count) for k in range(3)])
+    middles /= np.bincount(piece, minlength=count)[:, None]
+    owner = piece[tris[:, 0]]
+    r = middles[owner]
+    a, b, c = (co[tris[:, k]] for k in range(3))
+    signed = np.einsum("ij,ij->i", a - r, np.cross(b - r, c - r)) / 6.0
+    volumes = np.bincount(owner, weights=signed, minlength=count)
+    weighted = signed[:, None] * (r + a + b + c) / 4.0
+    moments = np.column_stack([np.bincount(owner, weights=weighted[:, k], minlength=count) for k in range(3)])
+    total = float(np.abs(volumes).sum())
+    if total <= 1e-12:
+        return 0.0, co.mean(axis=0)
+    return total, (np.sign(volumes)[:, None] * moments).sum(axis=0) / total
+
+
+def _record(armature: bpy.types.Object) -> tuple[Floats, list[tuple[str, float, float]], list[str]]:
+    """``armature``'s ``rig`` record, checked: forward (unit, level), its wheels (slot, radius,
+    width) and its parts' names."""
+    stored = armature.get(RECORD) if armature.type == 'ARMATURE' else None
+    text = stored if isinstance(stored, str) else ""
+    if not text:
+        raise ValueError(f"armature {armature.name!r} was not made by vehicle.rig")
+
+    def damaged(what: str) -> ValueError:
+        return ValueError(f"armature {armature.name!r} has a damaged vehicle.rig record (its {what}): rig the "
+                          f"vehicle again")
+
+    try:
+        loaded: object = json.loads(text)
+    except ValueError:
+        raise damaged("text is not JSON") from None
+    if not isinstance(loaded, dict):
+        raise damaged("text is not a dict")
+    record = cast(dict[str, object], loaded)
+    raw = record.get("forward")
+    if isinstance(raw, str | bytes) or not isinstance(raw, Sequence) or len(raw) != 3 \
+            or not all(real(v) and finite(v) for v in raw):
+        raise damaged("forward")
+    ahead = np.array([as_float(cast(float, raw[0])), as_float(cast(float, raw[1])), 0.0])
+    size = float(np.linalg.norm(ahead))
+    if size <= 1e-9:
+        raise damaged("forward")
+    listed = record.get("wheels")
+    if not isinstance(listed, list):
+        raise damaged("wheels")
+    wheels: list[tuple[str, float, float]] = []
+    for item in cast(list[object], listed):
+        entry = cast(dict[str, object], item) if isinstance(item, dict) else {}
+        slot, radius, width = entry.get("slot"), entry.get("radius"), entry.get("width")
+        if not isinstance(slot, str) or slot not in SLOTS or not real(radius) or not real(width) \
+                or not finite(radius) or not finite(width) or float(radius) <= 0.0 or float(width) <= 0.0:
+            raise damaged("wheels")
+        wheels.append((slot, float(radius), float(width)))
+    names = record.get("parts")
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in cast(list[object], names)):
+        raise damaged("parts")
+    return ahead / size, wheels, cast(list[str], names)
 
 
 @returns("wheelbase", "track_front", "track_rear", "wheel_radius", "wheel_width", "mass", "center_of_mass")
@@ -517,8 +616,9 @@ def report(armature: bpy.types.Object, *, density: float = 150.0) -> dict[str, A
     The numbers an engine's wheeled vehicle (Unreal's ChaosWheeledVehicle and the like) is set up
     with, from a ``rig``: wheelbase (front to rear axle, along forward), the front and rear
     tracks (between the left and right wheels' centres, across), the wheels' mean radius and
-    width, the mass (every part's closed volume times ``density``) and the centre of mass. Write
-    it next to the vehicle's export.
+    width, the mass (every part's volume times ``density``: each loose part measured from its own
+    middle, so an open one, a body without an underside, weighs the same wherever it stands, if
+    less than closed) and the centre of mass. Write it next to the vehicle's export.
 
     :param armature: An armature ``rig`` made.
     :param density: Kilograms per cubic metre, over 0 (150 is a car's mass over its volume).
@@ -526,21 +626,25 @@ def report(armature: bpy.types.Object, *, density: float = 150.0) -> dict[str, A
         without such wheels), "mass" (kg) and "center_of_mass" ([x, y, z] metres in the
         armature's own space: from its root, with forward as ``rig`` was given it).
     :raises TypeError: If ``armature`` is not an object.
-    :raises ValueError: For an object ``rig`` did not make, a part gone since, or ``density``
-        not over 0.
+    :raises ValueError: For an object ``rig`` did not make, a damaged record, a wheel bone or a
+        part gone since, an armature scaled to nothing, or ``density`` not over 0.
     """
     if not isinstance(cast(object, armature), bpy.types.Object):
         raise TypeError(f"armature must be an object, not {shown(armature)}")
     weight = number(density, "density", low=0.0, above=True)
-    stored = armature.get(RECORD) if armature.type == 'ARMATURE' else None
-    record = cast(dict[str, Any], json.loads(stored)) if isinstance(stored, str) else None
-    if record is None:
-        raise ValueError(f"armature {armature.name!r} was not made by vehicle.rig")
-    bones = cast(bpy.types.Armature, armature.data).bones
-    ahead = np.array(record["forward"], dtype=np.float64)
+    ahead, wheels, names = _record(armature)
     right = np.cross(ahead, _UP)
-    heads = {w["slot"]: np.array(bones[f"wheel_{w['slot']}"].head_local, dtype=np.float64)
-             for w in record["wheels"] if f"wheel_{w['slot']}" in bones}
+    bones = cast(bpy.types.Armature, armature.data).bones
+    heads: dict[str, Floats] = {}
+    for slot, _radius, _width in wheels:
+        bone = bones.get(f"wheel_{slot}")
+        if bone is None:
+            raise ValueError(f"armature {armature.name!r} has lost its bone 'wheel_{slot}': rig the vehicle again")
+        heads[slot] = np.array(bone.head_local, dtype=np.float64)
+    world = np.array(armature.matrix_world, dtype=np.float64)
+    if abs(float(np.linalg.det(world[:3, :3]))) <= 1e-12:
+        raise ValueError(f"armature {armature.name!r} is scaled to nothing (its scale is "
+                         f"{[round(s, 6) for s in armature.scale]}): its own space has no size")
 
     def axle(letter: str) -> Floats | None:
         found = [heads[s] for s in (letter + "L", letter + "R") if s in heads]
@@ -552,22 +656,20 @@ def report(armature: bpy.types.Object, *, density: float = 150.0) -> dict[str, A
 
     front, rear = axle("F"), axle("R")
     wheelbase = 0.0 if front is None or rear is None else abs(float((front - rear) @ ahead))
-    wheels = record["wheels"]
     total = 0.0
     moment = np.zeros(3)
-    for part_name in record["parts"]:
+    for part_name in names:
         part = bpy.data.objects.get(part_name)
         if part is None:
             raise ValueError(f"armature {armature.name!r}: its part {part_name!r} is gone")
         volume, centroid = _volume(part)
         total += volume
         moment += volume * centroid
-    world = np.array(armature.matrix_world, dtype=np.float64)
     centre = moment / total if total > 0.0 else world[:3, 3]
     inverse = np.linalg.inv(world)
     return {
         "wheelbase": wheelbase, "track_front": track("F"), "track_rear": track("R"),
-        "wheel_radius": float(np.mean([w["radius"] for w in wheels])) if wheels else 0.0,
-        "wheel_width": float(np.mean([w["width"] for w in wheels])) if wheels else 0.0,
+        "wheel_radius": float(np.mean([radius for _slot, radius, _width in wheels])) if wheels else 0.0,
+        "wheel_width": float(np.mean([width for _slot, _radius, width in wheels])) if wheels else 0.0,
         "mass": total * weight, "center_of_mass": (inverse[:3, :3] @ centre + inverse[:3, 3]).tolist(),
     }
