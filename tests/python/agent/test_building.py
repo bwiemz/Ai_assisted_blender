@@ -122,6 +122,20 @@ class GrammarTest(unittest.TestCase):
             grammar.evaluate({"row": {"split": "X", "parts": [{"size": "5m", "rule": "WALL"}]}}, "row", 4.0, 3.0)
 
 
+    def test_grammar_bounds(self) -> None:
+        # Work the cell and depth caps cannot see: refused at once, naming the rule.
+        loop = {"a": {"split": "X", "parts": [{"size": "1r", "rule": "a"}, {"size": "1r", "rule": "a"}]}}
+        with self.assertRaisesRegex(ValueError, "'a'.*itself"):
+            grammar.evaluate(loop, "a", 0.001, 3.0)  # 1 mm: the loop would end below 1e-6 m without a cell
+        fine = {"row": {"split": "X", "parts": [{"size": "~0.000001m", "rule": "WALL"}]}}
+        with self.assertRaisesRegex(ValueError, "'row'"):
+            grammar.evaluate(fine, "row", 1.0, 3.0)
+        with self.assertRaisesRegex(ValueError, "width"):
+            grammar.evaluate({"row": {"split": "X", "parts": [{"size": "1r", "rule": "WALL"}]}}, "row", 1e10, 3.0)
+        with self.assertRaisesRegex(ValueError, "'row'.*3 m of 6 m"):  # metre-sized parts leaving a hole
+            grammar.evaluate({"row": {"split": "X", "parts": [{"size": "3m", "rule": "WALL"}]}}, "row", 6.0, 3.0)
+
+
 class FacadeTest(unittest.TestCase):
     @override
     def setUp(self) -> None:
@@ -195,6 +209,16 @@ class FacadeTest(unittest.TestCase):
         self.assertEqual([c["rule"] for c in found["cells"]], list(grammar.TERMINALS))
         self.assertEqual(sorted(set(cells_of(mesh_of(obj)).tolist())), list(range(len(parts))))
         self.assertEqual({m.name for m in bpy.data.meshes}, {"Sampler"})  # the arch's and railing's meshes are gone
+
+    def test_facade_piece_caps(self) -> None:
+        wide = {"start": "row", "rules": {"row": {"split": "X", "parts": [
+            {"size": "1r", "rule": "CURTAIN_WALL", "args": {"mullion": 0.07}}]}}}
+        with self.assertRaisesRegex(ValueError, "row/CURTAIN_WALL"):  # 14,000 mullions
+            building.facade(1000.0, 3.0, style=wide)
+        tall = {"start": "col", "rules": {"col": {"split": "Y", "parts": [
+            {"size": "1r", "rule": "WALL", "args": {"rusticated": True}}]}}}
+        with self.assertRaisesRegex(ValueError, "col/WALL"):  # 13,000 courses
+            building.facade(2.0, 4000.0, style=tall)
 
     def test_facade_errors(self) -> None:
         counts = (len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials))
@@ -281,6 +305,11 @@ class MassTest(unittest.TestCase):
         tall = building.mass(RECT, floors=4, floor_height=4.0, name="Tall")  # floors kept at another floor height
         self.assertEqual({record(obj)["floors"] for obj in self.facades(tall)}, {4})
         self.assertAlmostEqual(float(world_co(self.facades(tall)[0])[:, 2].max()), 16.0, delta=1e-4)
+
+    def test_mass_floor_height_kept(self) -> None:
+        # 11/3 m written to 9 decimals rounds up: 20 floors' repeats would fit only 19 of them.
+        made = building.mass(RECT, floors=20, floor_height=11.0 / 3.0)
+        self.assertEqual({record(obj)["floors"] for obj in self.facades(made)}, {20})
 
     def test_mass_errors(self) -> None:
         counts = (len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials), len(bpy.data.collections))

@@ -15,9 +15,12 @@ Rules are JSON-able dicts, by name:
   stretched to fill what the metre-sized parts leave). A split has repeated or weighted parts,
   not both. A repeated part's ``rule`` may be a list of names, used in turn (``["bay", "bay",
   "oriel"]``: every third repeat an oriel). A part naming a terminal may give ``"args"``, a dict
-  passed to that terminal's builder.
+  passed to that terminal's builder. A split whose parts are all metre-sized must fill its
+  rectangle: give one a weight or a repeat to take up the rest.
 - ``{"choose": [{"rule": name, "weight": w}, ...]}`` picks one option for the whole rectangle,
   at random by the seed (with ``"args"`` like a part).
+
+A rule must not lead back to itself, directly or through others: rules cut down to terminals.
 
 Typical use::
 
@@ -33,7 +36,7 @@ __all__ = ("SPLITS", "TERMINALS", "Cell", "evaluate")
 import math
 import random
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -181,6 +184,34 @@ def _compile(name: str, rule: object) -> _Split | _Choice:
     raise ValueError(f"rule {name!r} must have 'split' or 'choose'")
 
 
+def _targets(rule: _Split | _Choice) -> list[str]:
+    """The rules (and terminals) ``rule`` names."""
+    if isinstance(rule, _Split):
+        return [target for part in rule.parts for target in part.rules]
+    return [target for target, _weight, _args_ in rule.options]
+
+
+def _refuse_loops(found: Mapping[str, _Split | _Choice]) -> None:
+    """Raise naming the first rule that leads back to itself: such rules would cut forever."""
+    done: set[str] = set()
+    for root in found:
+        if root in done:
+            continue
+        path = [root]
+        todo: list[Iterator[str]] = [iter(_targets(found[root]))]
+        while todo:  # depth first, without Python's recursion limit
+            target = next(todo[-1], None)
+            if target is None:
+                done.add(path.pop())
+                _ = todo.pop()
+            elif target in path:
+                loop = " -> ".join([*path[path.index(target):], target])
+                raise ValueError(f"rule {target!r} leads back to itself ({loop}); rules must not loop")
+            elif target in found and target not in done:
+                path.append(target)
+                todo.append(iter(_targets(found[target])))
+
+
 def _compiled(rules: object) -> dict[str, _Split | _Choice]:
     if not isinstance(rules, Mapping):
         raise TypeError(f"rules must be a dict of name -> rule, not {shown(rules)}")
@@ -192,12 +223,11 @@ def _compiled(rules: object) -> dict[str, _Split | _Choice]:
             raise ValueError(f"rule {name!r} has a terminal's name")
         found[name] = _compile(name, rule)
     for name, rule in found.items():
-        targets = ([t for part in rule.parts for t in part.rules] if isinstance(rule, _Split)
-                   else [target for target, _weight, _args_ in rule.options])
-        for target in targets:
+        for target in _targets(rule):
             if target not in found and target not in TERMINALS:
                 known = [*found, *TERMINALS]
                 raise ValueError(f"rule {name!r} names an unknown rule {target!r}{suggest(target, known)}")
+    _refuse_loops(found)
     return found
 
 
@@ -206,6 +236,9 @@ def _sizes(split: _Split, extent: float, name: str) -> list[tuple[_Part, int, fl
     fixed = sum(part.amount for part in split.parts if part.kind == "m")
     if fixed > extent + 1e-9:
         raise ValueError(f"rule {name!r}: its metre-sized parts take {fixed:g} m of {extent:g} m")
+    if fixed < extent - 1e-6 and all(part.kind == "m" for part in split.parts):  # else a hole in the facade
+        raise ValueError(f"rule {name!r}: its parts are all metre-sized and take {fixed:g} m of {extent:g} m; "
+                         "give one a weight ('1r') or a repeat ('~') to fill the rest")
     left = max(extent - fixed, 0.0)
     weights = sum(part.amount for part in split.parts if part.kind == "r")
     nominal = sum(part.amount for part in split.parts if part.kind == "~")
@@ -217,7 +250,11 @@ def _sizes(split: _Split, extent: float, name: str) -> list[tuple[_Part, int, fl
             slices.append((part, 0, left * part.amount / weights))
         else:
             share = left * part.amount / nominal  # repeated parts share what is left by their nominal sizes
-            count = max(1, math.floor(share / part.amount + 1e-9))
+            repeats = share / part.amount
+            if repeats > _MOST_CELLS:  # refused before any is made (and before an infinite count)
+                raise ValueError(f"rule {name!r}: its ~{part.amount:g}m part would repeat {repeats:.3g} times in "
+                                 f"{share:g} m, over the {_MOST_CELLS} cells the rules may make")
+            count = max(1, math.floor(repeats + 1e-9))
             slices.extend((part, k, share / count) for k in range(count))
     return slices
 
@@ -230,21 +267,23 @@ def evaluate(rules: Mapping[str, Mapping[str, Any]], start: str, width: float, h
 
     :param rules: Rule name -> rule (see the module's description). Names must not be terminals'.
     :param start: The rule (or terminal) the whole rectangle starts as.
-    :param width: The rectangle's width in metres, over 0.
-    :param height: Its height in metres, over 0.
+    :param width: The rectangle's width in metres, over 0 and at most 100,000.
+    :param height: Its height in metres, over 0 and at most 100,000.
     :param seed: Picks the ``choose`` options; the same seed gives the same cells.
     :return: The terminal cells, in the order the rules made them (depth first; parts left to
         right, bottom to top). Parts under 1e-6 m are dropped.
     :raises TypeError: For a rule, part, size or name of the wrong type.
-    :raises ValueError: For an unknown rule (named), a bad size or split, metre-sized parts that
-        do not fit, rules nested over 64 deep (a cycle) or over 100,000 cells.
+    :raises ValueError: For an unknown rule (named), a rule that leads back to itself, a bad size
+        or split, metre-sized parts that do not fit (or, alone in a split, do not fill it), rules
+        nested over 64 deep, or over 100,000 cells (a repeat that would make them is refused before
+        it is made).
     """
     compiled = _compiled(rules)
     if not isinstance(cast(object, start), str) or (start not in compiled and start not in TERMINALS):
         known = [*compiled, *TERMINALS]
         raise ValueError(f"start: unknown rule {start!r}{suggest(str(start), known)}")
-    wide = number(width, "width", low=0.0, above=True)
-    tall = number(height, "height", low=0.0, above=True)
+    wide = number(width, "width", low=0.0, high=_MOST_SIZE, above=True)
+    tall = number(height, "height", low=0.0, high=_MOST_SIZE, above=True)
     chance = random.Random(whole(seed, "seed", low=-(2**63), high=2**63 - 1))
     cells: list[Cell] = []
 
@@ -258,7 +297,7 @@ def evaluate(rules: Mapping[str, Mapping[str, Any]], start: str, width: float, h
                 raise ValueError(f"the rules make over {_MOST_CELLS} cells; is a repeated size too small?")
             return
         if depth > _MOST_DEPTH:
-            raise ValueError(f"rule {name!r} is nested over {_MOST_DEPTH} deep: do the rules loop?")
+            raise ValueError(f"rule {name!r} is nested over {_MOST_DEPTH} deep")
         rule = compiled[name]
         if isinstance(rule, _Choice):
             pick = chance.random() * sum(weight for _target, weight, _args_ in rule.options)

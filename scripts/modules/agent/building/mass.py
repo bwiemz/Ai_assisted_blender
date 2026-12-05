@@ -69,7 +69,8 @@ def _restoreyed(rules: Mapping[str, Any], old: float, new: float) -> dict[str, A
                 size = part.get("size") if isinstance(part, Mapping) else None
                 matched = _METRES.fullmatch(size) if isinstance(size, str) else None
                 if matched is not None and abs(float(matched.group(2)) - old) < 1e-9:
-                    part = {**cast(Mapping[str, object], part), "size": f"{matched.group(1)}{new:.9f}m"}
+                    exact = np.format_float_positional(new, trim="-")  # rounded, 20 floors could fit only 19
+                    part = {**cast(Mapping[str, object], part), "size": f"{matched.group(1)}{exact}m"}
                 changed.append(part)
             rule = {**cast(Mapping[str, object], rule), "parts": changed}
         found[name] = rule

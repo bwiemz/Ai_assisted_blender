@@ -63,6 +63,7 @@ _TRANSOM = 0.06
 _SLAB = 0.15  # a balcony slab's thickness
 _RAIL = 1.0  # a balcony railing's height
 _WELD = 1e-5  # metres: vertices this close become one
+_MOST_PIECES = 10_000  # mullions or rusticated courses in one cell
 _TERMINAL_ARGS: dict[str, tuple[str, ...]] = {"WALL": ("rusticated",), "ARCH_WINDOW": ("keystone",),
                                               "SHOPFRONT": ("riser",), "CURTAIN_WALL": ("mullion",)}
 
@@ -164,12 +165,19 @@ def _too_small(cell: Cell, need: str) -> ValueError:
     return ValueError(f"{cell.path}: a {cell.rule} cell {cell.w:.3g} x {cell.h:.3g} m is too small; it needs {need}")
 
 
+def _too_many(cell: Cell, count: int, what: str) -> ValueError:
+    return ValueError(f"{cell.path}: a {cell.rule} cell {cell.w:.3g} x {cell.h:.3g} m would have {count} {what}, "
+                      f"over the {_MOST_PIECES} a cell may have")
+
+
 def _wall(b: _Builder, cell: Cell) -> None:
     x0, x1, z0 = cell.x, cell.x + cell.w, cell.y
     rusticated = cell.args.get("rusticated", False)
     if not isinstance(rusticated, bool):
         raise TypeError(f"{cell.path}: args['rusticated'] must be true or false, not {shown(rusticated)}")
     courses = max(1, round(cell.h / _COURSE)) if rusticated else 1
+    if courses > _MOST_PIECES:
+        raise _too_many(cell, courses, f"rusticated courses ({_COURSE:g} m each)")
     step = cell.h / courses
     half, deep = _GROOVE[0] / 2.0, _GROOVE[1]
     for k in range(courses):
@@ -309,6 +317,8 @@ def _curtain_wall(b: _Builder, cell: Cell) -> None:
         raise _too_small(cell, f"over {2.0 * _TRANSOM:g} m of height for its transoms")
     width, out = _MULLION
     first, last = math.ceil(x0 / pitch - 1e-9), math.floor(x1 / pitch + 1e-9)
+    if last - first + 1 > _MOST_PIECES:
+        raise _too_many(cell, last - first + 1, f"mullions (one every {pitch:g} m); give a wider 'mullion'")
     centres = sorted({x0, x1, *(k * pitch for k in range(first, last + 1))})  # on the facade's grid of ``pitch``
     for k, centre in enumerate(centres):
         left, right = max(x0, centre - width / 2.0), min(x1, centre + width / 2.0)
@@ -370,7 +380,8 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For an unknown style, rule or terminal argument, sizes the rules cannot
-        fit, or a cell too small for its terminal (naming its path).
+        fit, or a cell too small for its terminal or with over 10,000 mullions or rusticated courses
+        (naming its path).
     """
     wide = number(width, "width", low=0.0, above=True)
     tall = number(height, "height", low=0.0, above=True)
