@@ -258,6 +258,27 @@ class ExportPrepTest(unittest.TestCase):
         self.assertEqual(len(export.make_collision(shape)), len(hulls))
         self.assertEqual(len([o for o in bpy.data.objects if o.name.startswith("UCX_")]), len(hulls))
 
+    def test_collision_leaves_out_toon_outline(self) -> None:
+        """toon.setup's outline (a flipped copy pushed out along the normals) is not the surface:
+        it grew the box and, inside out, hollowed the voxels the hulls come from (gap list 5's
+        Phase B fix-pass review)."""
+        from agent import toon
+        shape = mesh_object("L", l_shape)
+        _ = toon.setup(shape, outline_width=0.05)
+        vertices = positions(shape)
+        (box,) = export.make_collision(shape, kind="BOX")
+        np.testing.assert_allclose(positions(box).min(axis=0), vertices.min(axis=0), atol=1e-6)
+        np.testing.assert_allclose(positions(box).max(axis=0), vertices.max(axis=0), atol=1e-6)
+        hulls = export.make_collision(shape, kind="CONVEX", max_hulls=8)
+        volume = 0.0
+        for hull in hulls:
+            bm = bmesh.new()
+            bm.from_mesh(mesh_of(hull))
+            volume += bm.calc_volume()
+            bm.free()
+        self.assertTrue(1.5 * 0.97 < volume < 1.5 * 1.15, volume)
+        self.assertTrue(shape.modifiers["AgentOutline"].show_viewport)
+
     def test_box_sphere_capsule_fit(self) -> None:
         _ = bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=0.5, depth=3.0, location=(1.0, 2.0, 0.0))
         rod = bpy.context.active_object

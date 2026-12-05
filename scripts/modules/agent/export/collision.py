@@ -16,6 +16,7 @@ import heapq
 import math
 import re
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 
 import _agent
@@ -25,6 +26,7 @@ import numpy as np
 from mathutils import Matrix, Vector
 
 from .._numbers import finite
+from .._outline import outline_off
 from ._records import owned
 
 __all__ = (
@@ -51,9 +53,12 @@ def _mesh_object(obj: object) -> bpy.types.Object:
 
 
 def _evaluated(obj: bpy.types.Object) -> bpy.types.Mesh:
-    """The object's mesh with its modifiers, in object space, as a new data-block (the caller removes it)."""
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    return bpy.data.meshes.new_from_object(obj.evaluated_get(depsgraph), depsgraph=depsgraph)
+    """The object's mesh with its modifiers but ``agent.toon``'s outline (not its surface), in
+    object space, as a new data-block (the caller removes it)."""
+    with ExitStack() as cleanup:
+        _ = outline_off(obj, cleanup)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        return bpy.data.meshes.new_from_object(obj.evaluated_get(depsgraph), depsgraph=depsgraph)
 
 
 def _positions(mesh: bpy.types.Mesh) -> np.ndarray:
