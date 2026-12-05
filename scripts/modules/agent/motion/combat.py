@@ -8,8 +8,10 @@
 Combat moves: a move's frame timing (startup, active, recovery), its hits, cancel windows and
 events, kept on its action as pose markers and as JSON the engine export writes beside the
 animation; attacks (two slashes, a thrust, a punch, a kick and a spin) keyed with ``block``; root
-motion moved onto the root bone or taken out; and held timing, each pose kept two frames or more
-("on twos").
+motion moved onto the root bone or taken out; held timing, each pose kept two frames or more
+("on twos"); smears (a shape key stretching a mesh back along its motion on the active frames) and
+weapon trails (a ribbon the blade sweeps); and combos, moves chained through their cancel windows,
+written for the engine (an Unreal montage with a section per move).
 """
 
 from __future__ import annotations
@@ -19,16 +21,22 @@ __all__ = (
     "MARKERS",
     "Move",
     "attack",
+    "combo",
+    "export_combo",
     "mark",
     "move_of",
     "on_twos",
     "root_motion",
+    "smear",
+    "weapon_trail",
 )
 
 import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import pairwise
+from pathlib import Path
 from typing import Any, cast
 
 import bpy
@@ -782,3 +790,435 @@ def _engine_events(action: bpy.types.Action, first: int, last: int,  # pyright: 
     return {"format": "AGENT_EVENTS", "version": 1, "action": action.name, "fps": fps, "frames": last - first + 1,
             "move": move.to_json(), "notifies": notifies, "windows": windows}
 
+
+
+# ---------------------------------------------------------------------------------------------
+# Smears, weapon trails and combos
+
+_COMBO = "AGENT_COMBO"
+
+
+def _window(action: bpy.types.Action, frames: object, *, before: int = 0) -> list[int]:
+    """``frames`` (each once, rising), or the active frames of the action's move with ``before``
+    frames before them (none before the action's first)."""
+    if frames is None:
+        found = _stored(action)
+        if found is None:
+            raise ValueError(f"frames: action {action.name!r} has no move (agent.motion.combat.mark) to take its "
+                             "active frames from: pass frames")
+        move, start = found
+        low = max(start + move.startup - before, _first_frame(action)[0])
+        return list(range(low, start + move.startup + move.active))
+    chosen = sorted({whole(f, f"frames[{k}]", low=-(2**31)) for k, f in enumerate(_items(frames, "frames"))})
+    if not chosen:
+        raise ValueError("frames must not be empty")
+    return chosen
+
+
+def _skin(mesh_obj: bpy.types.Object, obj: bpy.types.Object) -> tuple[list[str], np.ndarray, bool]:
+    """
+    The bones of ``obj`` that move ``mesh_obj``'s vertices and each vertex's weights for them,
+    normalised as the Armature modifier does (a row of zeros for a vertex none moves); and whether
+    the mesh hangs from one bone (parented to it) rather than being skinned.
+    """
+    data = obj.data
+    mesh = mesh_obj.data
+    assert isinstance(data, bpy.types.Armature) and isinstance(mesh, bpy.types.Mesh)
+    count = len(mesh.vertices)
+    if mesh_obj.parent == obj and mesh_obj.parent_type == 'BONE' and mesh_obj.parent_bone in data.bones:
+        return [mesh_obj.parent_bone], np.ones((count, 1)), True
+    if not any(isinstance(m, bpy.types.ArmatureModifier) and m.object == obj and m.use_vertex_groups
+               for m in mesh_obj.modifiers):
+        raise ValueError(f"mesh_obj {mesh_obj.name!r} is not deformed by {obj.name!r}: give it an Armature modifier "
+                         "for it, or parent it to one of its bones")
+    columns: dict[int, int] = {}
+    names: list[str] = []
+    for group in mesh_obj.vertex_groups:
+        bone = data.bones.get(group.name)
+        if bone is not None and bone.use_deform:
+            columns[group.index] = len(names)
+            names.append(group.name)
+    weights = np.zeros((count, len(names)))
+    for vertex in mesh.vertices:
+        for element in vertex.groups:
+            column = columns.get(element.group)
+            if column is not None:
+                weights[vertex.index, column] += element.weight
+    total = weights.sum(axis=1, keepdims=True)
+    weights = np.divide(weights, total, out=np.zeros_like(weights), where=total > 0.0)
+    if not weights.any():
+        raise ValueError(f"mesh_obj {mesh_obj.name!r} is not deformed by {obj.name!r}: none of its vertices is "
+                         "weighted to one of its deforming bones")
+    return names, weights, False
+
+
+def _motions(mesh_obj: bpy.types.Object, obj: bpy.types.Object, action: bpy.types.Action, names: Sequence[str],
+             parented: bool, frames: Sequence[int]) -> tuple[dict[int, np.ndarray], np.ndarray]:
+    """
+    At each of ``frames``, ``action`` playing: each bone's matrix from the mesh's rest coordinates
+    to the world, as the Armature modifier moves them (or the mesh's own, when it hangs from the
+    bone), shape (bones, 4, 4); and each bone's centre in rest coordinates, shape (bones, 3).
+    """
+    data = obj.data
+    pose = obj.pose
+    assert isinstance(data, bpy.types.Armature) and pose is not None
+    scene = bpy.context.scene
+    out: dict[int, np.ndarray] = {}
+    centres = np.zeros((len(names), 3))
+    with _pose.playing(obj, action):
+        for frame in frames:
+            scene.frame_set(frame)
+            into = obj.matrix_world.inverted() @ mesh_obj.matrix_world
+            matrices = [mesh_obj.matrix_world.copy() if parented else
+                        obj.matrix_world @ pose.bones[name].matrix @ data.bones[name].matrix_local.inverted() @ into
+                        for name in names]
+            out[frame] = np.array([np.array(m) for m in matrices])
+            if frame == frames[0]:
+                for k, name in enumerate(names):
+                    bone = pose.bones[name]
+                    centre = obj.matrix_world @ ((bone.head + bone.tail) / 2.0)
+                    centres[k] = np.array(matrices[k].inverted() @ centre)
+    return out, centres
+
+
+def smear(mesh_obj: bpy.types.Object, armature: bpy.types.Object, action: bpy.types.Action, *,
+          frames: Sequence[int] | None = None, stretch: float = 1.0, name: str = "smear") -> str:
+    """
+    A smear for ``mesh_obj`` on the frames of ``action`` it is fastest: a shape key that moves each
+    vertex on its trailing side back along its motion, by the distance it travels in a frame
+    (velocity / fps) times ``stretch``, keyed 1 on ``frames`` and 0 on every other frame.
+
+    The mesh is skinned to ``armature`` (an Armature modifier and vertex groups), or parented to
+    one of its bones. A vertex's motion is its bone's (the one weighing on it most): measured on each
+    of ``frames`` from the frame before to the frame after, in the bone's own space (where a swing's
+    blade moves much the same way all through it) and averaged. Its trailing side is where
+    (vertex − the bone's centre) · velocity < 0; the rest of the mesh stays as it is.
+
+    The key's value is keyed on ``action`` itself, for the mesh's shape keys (a slot named after
+    them), constant between frames, so the smear goes with that attack and no other. To see it in
+    Blender, play the action on the shape keys too::
+
+        keys = mesh_obj.data.shape_keys
+        keys.animation_data_create().action = action
+        keys.animation_data.action_slot = next(s for s in action.slots if s.target_id_type == 'KEY'
+                                               and s.name_display == keys.name)
+
+    A "Basis" key is made first when the mesh has no shape keys.
+
+    :param frames: The frames it shows on (the action's frames); default the active frames of the
+        action's move (``mark``).
+    :param stretch: How far back, in frames of travel: over 0.
+    :param name: The shape key's name; a taken name gets the Blender way's next (``smear.001``).
+    :return: The shape key's name.
+    :raises TypeError: For a non-mesh ``mesh_obj``, a non-armature, a non-action, or a frame or
+        stretch of the wrong type.
+    :raises ValueError: For a mesh the armature does not deform, no frames (or none to take: an
+        action without a move), a stretch of 0 or less, or an empty name.
+    """
+    if not isinstance(cast(object, mesh_obj), bpy.types.Object) or not isinstance(mesh_obj.data, bpy.types.Mesh):
+        raise TypeError(f"mesh_obj must be a mesh object, not {shown(mesh_obj)}")
+    obj = _pose.armature(armature, "armature")
+    source = _pose.check_action(action)
+    factor = number(stretch, "stretch", low=0.0, above=True)
+    key_name = check_name(name, "smear")
+    window = _window(source, frames)
+    names, weights, parented = _skin(mesh_obj, obj)
+    mesh = mesh_obj.data
+    count = len(mesh.vertices)
+    keys = mesh.shape_keys
+    rest = np.zeros(count * 3)
+    (keys.reference_key.data if keys is not None else mesh.vertices).foreach_get("co", rest)
+    rest = rest.reshape(count, 3)
+
+    motions, centres = _motions(mesh_obj, obj, source, names, parented,
+                                sorted({g for f in window for g in (f - 1, f, f + 1)}))
+    points = np.column_stack([rest, np.ones(count)])
+
+    def at(frame: int) -> np.ndarray:
+        moved = np.einsum("jab,vb->vja", motions[frame], points)[:, :, :3]
+        return np.einsum("vj,vja->va", weights, moved)
+
+    bone = np.argmax(weights, axis=1)
+    held = weights.any(axis=1)
+    velocity = np.zeros((count, 3))
+    for frame in window:
+        world = (at(frame + 1) - at(frame - 1)) / 2.0
+        into_rest = np.linalg.inv(motions[frame][:, :3, :3])
+        velocity += np.einsum("vab,vb->va", into_rest[bone], world)
+    velocity /= len(window)
+    trailing = held & (np.einsum("va,va->v", rest - centres[bone], velocity) < 0.0)
+    offsets = np.where(trailing[:, None], -factor * velocity, 0.0)
+
+    made_basis = keys is None
+    key: bpy.types.ShapeKey | None = None
+    slot: bpy.types.ActionSlot | None = None
+    made_slot = False
+    try:
+        if made_basis:
+            _ = mesh_obj.shape_key_add(name="Basis", from_mix=False)
+        key = mesh_obj.shape_key_add(name=key_name, from_mix=False)
+        key.data.foreach_set("co", (rest + offsets).ravel())
+        keys = mesh.shape_keys
+        assert keys is not None
+        slot = next((s for s in source.slots if s.target_id_type == 'KEY' and s.name_display == keys.name), None)
+        if slot is None:
+            slot, made_slot = source.slots.new(id_type='KEY', name=keys.name), True
+        bag = _pose.channelbag(source, slot, create=True)
+        path = f'key_blocks["{bpy.utils.escape_identifier(key.name)}"].value'
+        old = bag.fcurves.find(path)
+        if old is not None:
+            bag.fcurves.remove(old)
+        curve = bag.fcurves.new(path)
+        shown_on = set(window)
+        span = list(range(window[0] - 1, window[-1] + 2))
+        curve.keyframe_points.add(len(span))
+        curve.keyframe_points.foreach_set("co", [v for f in span for v in (float(f), 1.0 if f in shown_on else 0.0)])
+        curve.keyframe_points.foreach_set("interpolation", [_CONSTANT] * len(span))
+        curve.update()
+    except Exception:
+        if made_slot and slot is not None:
+            source.slots.remove(slot)
+        if made_basis:
+            mesh_obj.shape_key_clear()
+        elif key is not None:
+            mesh_obj.shape_key_remove(key)
+        raise
+    return key.name
+
+
+def weapon_trail(armature: bpy.types.Object, action: bpy.types.Action, *, bone: str, base: float = 0.0,
+                 tip: float = 1.0, frames: Sequence[int] | None = None, name: str = "Trail") -> bpy.types.Object:
+    """
+    A weapon trail: a ribbon through the blade's place on each of ``frames`` of ``action``, the
+    blade the part of ``bone`` from ``base`` to ``tip`` (shares of its length from its head).
+
+    Each frame is a column of two vertices (the blade's base, then its tip), in world space (the
+    object stays at the origin), joined to the next frame's by a quad. UV map ``UVMap``: u is the
+    time (0 on the first frame, 1 on the last), v the way along the blade (0 at its base, 1 at its
+    tip). The point attribute ``trail_alpha`` falls with age: 1 on the last frame, 0 on the first
+    (u again), for a material to fade it by. It goes in the armature's first collection.
+
+    :param bone: The weapon's bone.
+    :param base: Where the blade starts along the bone, as a share of its length (finite).
+    :param tip: Where it ends, past ``base``.
+    :param frames: The frames it sweeps (two or more); default the frame before the action's
+        move's active frames (``mark``) and those frames.
+    :param name: The object's name (and its mesh's); a taken one gets the Blender way's next.
+    :return: The trail.
+    :raises TypeError: For a non-armature, a non-action, or a bone, frame or share of the wrong type.
+    :raises ValueError: For a bone the armature does not have, a ``tip`` not past ``base``, fewer
+        than two frames (or none to take: an action without a move), or an empty name.
+    """
+    obj = _pose.armature(armature, "armature")
+    source = _pose.check_action(action)
+    if not isinstance(cast(object, bone), str):  # MCP callers send any JSON type
+        raise TypeError(f"bone must be a bone's name, not {shown(bone)}")
+    bones = _pose.bones(obj)
+    if bone not in bones:
+        raise ValueError(f"bone {bone!r} is not a bone of {obj.name!r}")
+    low = number(base, "base")
+    high = number(tip, "tip")
+    if high <= low:
+        raise ValueError(f"base ({low:g}) must be below tip ({high:g})")
+    trail_name = check_name(name, "Trail")
+    window = _window(source, frames, before=1)
+    if len(window) < 2:
+        raise ValueError(f"frames: a trail sweeps two frames or more, not {window}")
+    length = bones[bone].length
+    vertices: list[tuple[float, float, float]] = []
+    for sample in _pose.sample(obj, source, window, names=[bone]):
+        matrix = sample.world @ sample.matrices[bone]
+        vertices.extend(_pose.xyz(matrix @ Vector((0.0, length * share, 0.0))) for share in (low, high))
+    faces = [(2 * k, 2 * k + 2, 2 * k + 3, 2 * k + 1) for k in range(len(window) - 1)]
+    times = [(f - window[0]) / (window[-1] - window[0]) for f in window]
+    mesh = bpy.data.meshes.new(trail_name)
+    try:
+        mesh.from_pydata(vertices, [], faces)
+        uv = mesh.uv_layers.new(name="UVMap")
+        assert uv is not None
+        corners = np.zeros(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", corners)
+        column, row = np.divmod(corners, 2)
+        uv.data.foreach_set("uv", np.column_stack([np.asarray(times)[column], row]).astype(np.float32).ravel())
+        alpha = mesh.attributes.new("trail_alpha", 'FLOAT', 'POINT')
+        assert isinstance(alpha, bpy.types.FloatAttribute)
+        alpha.data.foreach_set("value", np.repeat(np.asarray(times, dtype=np.float32), 2))
+        mesh.update()
+        trail = bpy.data.objects.new(mesh.name, mesh)
+    except Exception:
+        bpy.data.meshes.remove(mesh)
+        raise
+    collections = obj.users_collection
+    (collections[0] if collections else bpy.context.scene.collection).objects.link(trail)
+    return trail
+
+
+def _section_name(name: str, used: set[str]) -> str:
+    """``name``, or the Blender way's next (``name.001``) when a section has it."""
+    if name not in used:
+        return name
+    k = 1
+    while f"{name}.{k:03d}" in used:
+        k += 1
+    return f"{name}.{k:03d}"
+
+
+@returns("fps", "sections", "transitions",
+         nested={"sections": ("name", "action", "move", "start", "frames"),
+                 "transitions": ("from", "to", "frame", "time", "window", "blend")})
+def combo(steps: Sequence[tuple[bpy.types.Action, Move]], *, blend: int = 3) -> dict[str, Any]:
+    """
+    A combo: ``steps`` (each an action and its move) played one after another, each going into
+    the next in the first of its move's cancel windows that leads there (one whose ``into`` names
+    the next move, or an empty ``into``: into any move).
+
+    The result is what ``export_combo`` writes for the engine:
+
+    * ``sections``: one per step: its ``name`` (the move's, the Blender way's next for a move met
+      again: ``Slash_H.001``), ``action``, ``move`` (``Move.to_json``), ``start`` (the frame the
+      move starts on in its action) and ``frames`` (the action's first and last, as exported).
+    * ``transitions``: one per step but the last: ``from`` and ``to`` (sections), ``frame`` (the
+      move's frame it can go on from, the window's first), ``time`` (seconds into its exported
+      animation), ``window`` (the window's first and last frames) and ``blend`` (frames).
+    * ``fps``: the scene's frame rate, which ``time`` counts in.
+
+    :param steps: ``(action, move)`` pairs, the move a ``Move`` or its ``to_json`` dict (for one
+        ``mark`` put on the action: ``move_of(action)``).
+    :param blend: Frames to blend over at each transition (0 or more).
+    :raises TypeError: For steps, a step, an action or a move of the wrong type (naming the step).
+    :raises ValueError: For no steps, a step that is not a pair, a move longer than its action
+        from its start, a step whose move has no cancel window into the next (naming it), or a
+        blend under 0.
+    """
+    items = _items(steps, "steps")
+    if not items:
+        raise ValueError("steps must hold a step or more: (action, move) pairs")
+    frames_blend = whole(blend, "blend", low=0)
+    fps = scene_fps()
+    sections: list[dict[str, Any]] = []
+    played: list[tuple[Move, int, int]] = []
+    used: set[str] = set()
+    for i, step in enumerate(items):
+        where = f"steps[{i}]"
+        parts = _items(step, where)
+        if len(parts) != 2:
+            raise ValueError(f"{where} must be (action, move), not {shown(step)}")
+        action = parts[0]
+        if not isinstance(action, bpy.types.Action):
+            raise TypeError(f"{where}[0] must be an action, not {shown(action)}")
+        try:
+            move = _check_move(parts[1])
+            found = _stored(action)
+        except (TypeError, ValueError) as ex:
+            raise type(ex)(f"{where}: {ex}") from ex
+        first, last = _first_frame(action)
+        start = found[1] if found is not None else first
+        if start + move.length > last:
+            raise ValueError(f"{where}: move {move.name!r} runs {move.length} frames from frame {start}, past action "
+                             f"{action.name!r}'s last frame {last}")
+        section = _section_name(move.name, used)
+        used.add(section)
+        sections.append({"name": section, "action": action.name, "move": move.to_json(), "start": start,
+                         "frames": [first, last]})
+        played.append((move, start, first))
+    transitions: list[dict[str, Any]] = []
+    for i, ((move, start, first), (following, _, _)) in enumerate(pairwise(played)):
+        windows = [(low, high) for low, high, into in move.cancel_windows if not into or following.name in into]
+        if not windows:
+            raise ValueError(f"steps[{i}]: move {move.name!r} has no cancel window into {following.name!r} "
+                             f"(steps[{i + 1}]): give it one (Move.cancel_windows)")
+        low, high = min(windows)
+        transitions.append({"from": sections[i]["name"], "to": sections[i + 1]["name"], "frame": low,
+                            "time": (start + low - first) / fps, "window": [low, high], "blend": frames_blend})
+    return {"fps": fps, "sections": sections, "transitions": transitions}
+
+
+def _mapping(value: object, arg: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{arg} must be a dict, not {shown(value)}")
+    return cast(Mapping[str, Any], value)
+
+
+def _pair(value: object, arg: str, low: int) -> list[int]:
+    parts = _items(value, arg)
+    if len(parts) != 2:
+        raise ValueError(f"{arg} must be [first, last], not {shown(value)}")
+    first, last = (whole(p, f"{arg}[{k}]", low=low) for k, p in enumerate(parts))
+    if last < first:
+        raise ValueError(f"{arg} runs backwards: {first} to {last}")
+    return [first, last]
+
+
+def _checked_combo(combo_: object) -> dict[str, Any]:
+    """``combo``'s result (or the same as JSON), checked, as JSON values."""
+    data = _mapping(combo_, "combo")
+    missing = [key for key in ("fps", "sections", "transitions") if key not in data]
+    if missing:
+        raise ValueError(f"combo has no {', '.join(missing)}: pass what agent.motion.combat.combo returns")
+    fps = number(data["fps"], "combo['fps']", low=0.0, above=True)
+    sections: list[dict[str, Any]] = []
+    for k, item in enumerate(_items(data["sections"], "combo['sections']")):
+        where = f"combo['sections'][{k}]"
+        section = _mapping(item, where)
+        try:
+            move = _check_move(section.get("move"))
+        except (TypeError, ValueError) as ex:
+            raise type(ex)(f"{where}['move']: {ex}") from ex
+        sections.append({"name": _move_name(section.get("name"), f"{where}['name']"),
+                         "action": _move_name(section.get("action"), f"{where}['action']"),
+                         "move": move.to_json(), "start": whole(section.get("start"), f"{where}['start']", low=-(2**31)),
+                         "frames": _pair(section.get("frames"), f"{where}['frames']", -(2**31))})
+    if not sections:
+        raise ValueError("combo['sections'] must not be empty")
+    names = [s["name"] for s in sections]
+    if len(set(names)) != len(names):
+        raise ValueError(f"combo['sections'] must have names of their own, not {names}")
+    transitions: list[dict[str, Any]] = []
+    for k, item in enumerate(_items(data["transitions"], "combo['transitions']")):
+        where = f"combo['transitions'][{k}]"
+        transition = _mapping(item, where)
+        ends = [_move_name(transition.get(end), f"{where}['{end}']") for end in ("from", "to")]
+        for end in ends:
+            if end not in names:
+                raise ValueError(f"{where} names section {end!r}, which the combo does not have ({names})")
+        transitions.append({"from": ends[0], "to": ends[1], "frame": whole(transition.get("frame"), f"{where}['frame']", low=0),
+                            "time": number(transition.get("time"), f"{where}['time']", low=0.0),
+                            "window": _pair(transition.get("window"), f"{where}['window']", 0),
+                            "blend": whole(transition.get("blend"), f"{where}['blend']", low=0)})
+    return {"fps": fps, "sections": sections, "transitions": transitions}
+
+
+@returns("path", "name", "montage", "sections", "transitions")
+def export_combo(combo: Mapping[str, Any], filepath: str | Path) -> dict[str, Any]:
+    """
+    Write ``combo`` (what ``combo`` returns) as JSON for the engine (``AGENT_COMBO``): its
+    sections and transitions, the frame rate, and its name (the file's, without ``.combo.json``).
+
+    Written beside a UE5 export (``agent.export.export_asset``'s folder), the export's Unreal
+    script makes it a montage ``AM_<name>`` in the asset's folder: a section per step, each playing
+    its animation, none leading on to another (gameplay jumps to the next in its cancel window,
+    which the animation's Montage Notify Window ``cancel:<moves>`` marks). The engine's Python
+    cannot give a montage sections, so that takes the BlenderAgentRuntime plugin
+    (``tools/agent/unreal/Plugins``); without it the script says so, and makes no montage.
+
+    :param filepath: The file: ``<name>.combo.json`` (``.json`` at least), in a folder that exists.
+    :return: ``path``, ``name``, ``montage`` (the montage's name), and the counts of ``sections``
+        and ``transitions``.
+    :raises TypeError: For a combo or path of the wrong type.
+    :raises ValueError: For a combo that is not one (naming what is wrong), a path not ending in
+        ``.json`` or with no name before it, or a folder that does not exist.
+    """
+    if not isinstance(cast(object, filepath), (str, Path)):  # MCP callers send any JSON type
+        raise TypeError(f"filepath must be a path, not {shown(filepath)}")
+    path = Path(filepath)
+    if not path.name.endswith(".json"):
+        raise ValueError(f"filepath must end in .json (<name>.combo.json), not {str(path)!r}")
+    name = bpy.path.clean_name(path.name.removesuffix(".json").removesuffix(".combo"))
+    if not name.strip("_"):
+        raise ValueError(f"filepath must name the combo before .json, not {str(path)!r}")
+    if not path.parent.is_dir():
+        raise ValueError(f"filepath's folder {str(path.parent)!r} does not exist")
+    data = _checked_combo(combo)
+    _ = path.write_text(json.dumps({"format": _COMBO, "version": 1, "name": name, **data}, indent=2), encoding="utf-8")
+    return {"path": str(path), "name": name, "montage": f"AM_{name}", "sections": len(data["sections"]),
+            "transitions": len(data["transitions"])}

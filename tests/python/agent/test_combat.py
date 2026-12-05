@@ -434,5 +434,207 @@ class ExportEventsTest(unittest.TestCase):
             self.assertFalse((Path(folder) / "Box@Slash_H.events.json").exists())
 
 
+def blade(obj: bpy.types.Object, bone: str, width: float = 0.03) -> bpy.types.Object:
+    """A flat box along ``bone`` (wider one way than the other), skinned to it alone."""
+    data = obj.data
+    assert isinstance(data, bpy.types.Armature)
+    rest = data.bones[bone]
+    head, tail = obj.matrix_world @ rest.head_local, obj.matrix_world @ rest.tail_local
+    along = (tail - head).normalized()
+    side = along.orthogonal().normalized()
+    edge = cast(Vector, along.cross(side)).normalized()  # cross is typed for 2D too
+    corners = [head + (tail - head) * t + side * s * width + edge * e * width * 4.0
+               for t in (0.0, 1.0) for s in (-1.0, 1.0) for e in (-1.0, 1.0)]
+    faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    mesh = bpy.data.meshes.new("Blade")
+    mesh.from_pydata([(c.x, c.y, c.z) for c in corners], [], faces)
+    box = bpy.data.objects.new("Blade", mesh)
+    bpy.context.scene.collection.objects.link(box)
+    box.vertex_groups.new(name=bone).add(list(range(8)), 1.0, 'REPLACE')
+    modifier = box.modifiers.new("Armature", 'ARMATURE')
+    assert isinstance(modifier, bpy.types.ArmatureModifier)
+    modifier.object = obj
+    return box
+
+
+def bone_motion(obj: bpy.types.Object, bone: str, frame: int) -> Any:
+    """World from rest space for what ``bone`` deforms (its skin, the armature and skin unmoved objects)."""
+    bpy.context.scene.frame_set(frame)
+    data = obj.data
+    assert isinstance(data, bpy.types.Armature)
+    return obj.matrix_world @ pose_bone(obj, bone).matrix @ data.bones[bone].matrix_local.inverted()
+
+
+class SmearTrailComboTest(unittest.TestCase):
+    obj: bpy.types.Object
+    sword: str
+    action: bpy.types.Action
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.context.scene.render.fps = 30
+        self.obj, _ = humanoid()
+        self.sword = add_sword(self.obj)
+        self.action = combat.attack(self.obj, "SLASH_H", weapon_bone=self.sword)  # active frames 8 to 11
+
+    def test_smear_on_active_frames(self) -> None:
+        box = blade(self.obj, self.sword)
+        name = combat.smear(box, self.obj, self.action)
+        self.assertEqual(name, "smear")
+        mesh = box.data
+        assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is not None
+        keys = mesh.shape_keys
+        self.assertEqual([k.name for k in keys.key_blocks], ["Basis", "smear"])
+        # Keyed on the attack, for the shape keys: 1 on the active frames, 0 on every other.
+        slot = next(s for s in self.action.slots if s.target_id_type == 'KEY')
+        self.assertEqual(slot.name_display, keys.name)
+        curve = next(c for c in curves(self.action) if c.data_path == 'key_blocks["smear"].value')
+        values = {f: curve.evaluate(f) for f in range(-3, 30)}
+        self.assertEqual({f for f, v in values.items() if v != 0.0}, set(range(8, 12)))
+        self.assertTrue(all(values[f] == 1.0 for f in range(8, 12)))
+        # The trailing side moves back along the motion; the leading side stays.
+        rest = [Vector(cast(Any, k).co) for k in keys.key_blocks["Basis"].data]
+        offsets = [Vector(cast(Any, k).co) - r for k, r in zip(keys.key_blocks["smear"].data, rest, strict=True)]
+        moved = [i for i, d in enumerate(offsets) if d.length > 1e-6]
+        self.assertTrue(0 < len(moved) < len(rest), f"moved {moved}")
+        for frame in range(8, 12):
+            before, now, after = (bone_motion(self.obj, self.sword, f) for f in (frame - 1, frame, frame + 1))
+            for i in moved:
+                velocity = (after @ rest[i] - before @ rest[i]) / 2.0
+                self.assertLess((now.to_3x3() @ offsets[i]).dot(velocity), 0.0, f"vertex {i} on frame {frame}")
+        # Again, stretched twice as far: the Blender way's next name, and offsets twice the size.
+        self.assertEqual(combat.smear(box, self.obj, self.action, stretch=2.0), "smear.001")
+        twice = [Vector(cast(Any, k).co) - r for k, r in zip(keys.key_blocks["smear.001"].data, rest, strict=True)]
+        for one, two in zip(offsets, twice, strict=True):
+            self.assertLess((two - one * 2.0).length, 1e-5)
+        # Chosen frames; and wrong input changes nothing.
+        _ = combat.smear(box, self.obj, self.action, frames=[3, 5], name="early")
+        early = next(c for c in curves(self.action) if c.data_path == 'key_blocks["early"].value')
+        self.assertEqual({f for f in range(-3, 30) if early.evaluate(f) != 0.0}, {3, 5})
+        loose = blade(self.obj, self.sword)
+        loose.modifiers.clear()
+        cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+            ({"mesh_obj": self.obj}, TypeError, "mesh_obj"),
+            ({"mesh_obj": loose}, ValueError, "not deformed"),
+            ({"stretch": 0.0}, ValueError, "stretch"),
+            ({"frames": []}, ValueError, "frames"),
+            ({"frames": [1.5]}, TypeError, "frames"),
+            ({"name": ""}, ValueError, "name"),
+        ]
+        slots = len(self.action.slots)
+        for change, error, word in cases:
+            with self.subTest(change=change):
+                arguments: dict[str, Any] = {"mesh_obj": box, "armature": self.obj, "action": self.action, **change}
+                with self.assertRaisesRegex(error, word):
+                    _ = combat.smear(**arguments)
+                self.assertEqual(len(keys.key_blocks), 4)
+                self.assertEqual(len(self.action.slots), slots)
+        unmarked = bpy.data.actions.new("Unmarked")
+        with self.assertRaisesRegex(ValueError, "frames"):
+            _ = combat.smear(box, self.obj, unmarked)
+
+    def test_trail_follows_blade(self) -> None:
+        trail = combat.weapon_trail(self.obj, self.action, bone=self.sword, base=0.25)
+        self.assertEqual(trail.name, "Trail")
+        mesh = trail.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        frames = list(range(7, 12))  # the active frames and the one before
+        self.assertEqual((len(mesh.vertices), len(mesh.polygons)), (2 * len(frames), len(frames) - 1))
+        uv = mesh.uv_layers.active
+        assert uv is not None
+        alpha = cast(Any, mesh.attributes["trail_alpha"])
+        self.assertEqual((alpha.domain, alpha.data_type), ('POINT', 'FLOAT'))
+        for column, frame in enumerate(frames):
+            head, tail = world(self.obj, self.sword, frame), world(self.obj, self.sword, frame, tail=True)
+            for row, along in enumerate((0.25, 1.0)):
+                index = 2 * column + row
+                got = trail.matrix_world @ mesh.vertices[index].co
+                self.assertLess((got - head.lerp(tail, along)).length, 1e-5, f"frame {frame}, row {row}")
+                self.assertAlmostEqual(alpha.data[index].value, column / (len(frames) - 1), places=6)
+        for loop in mesh.loops:
+            column, row = divmod(loop.vertex_index, 2)
+            self.assertLess((Vector(cast(Any, uv.data[loop.index]).uv) - Vector((column / (len(frames) - 1), row))).length, 1e-6)
+        # Chosen frames, a second trail named the Blender way, the armature still playing as it was.
+        again = combat.weapon_trail(self.obj, self.action, bone=self.sword, frames=[2, 4, 10])
+        self.assertEqual(again.name, "Trail.001")
+        again_mesh = again.data
+        assert isinstance(again_mesh, bpy.types.Mesh)
+        self.assertLess((again_mesh.vertices[5].co - world(self.obj, self.sword, 10, tail=True)).length, 1e-5)
+        assert self.obj.animation_data is not None
+        self.assertEqual(self.obj.animation_data.action, self.action)
+        objects = len(bpy.data.objects)
+        cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+            ({"bone": "nope"}, ValueError, "bone"),
+            ({"base": 1.0, "tip": 0.5}, ValueError, "base"),
+            ({"frames": [4]}, ValueError, "frames"),
+            ({"armature": trail}, TypeError, "armature"),
+        ]
+        for change, error, word in cases:
+            with self.subTest(change=change):
+                arguments: dict[str, Any] = {"armature": self.obj, "action": self.action, "bone": self.sword, **change}
+                with self.assertRaisesRegex(error, word):
+                    _ = combat.weapon_trail(**arguments)
+                self.assertEqual(len(bpy.data.objects), objects)
+
+    def test_combo_transitions(self) -> None:
+        first = self.action
+        second = combat.attack(self.obj, "SLASH_V", weapon_bone=self.sword)
+        third = combat.attack(self.obj, "THRUST", weapon_bone=self.sword)
+        moves = [combat.move_of(a) for a in (first, second, third)]
+        assert moves[0] is not None and moves[1] is not None and moves[2] is not None
+        opener = dataclasses.replace(moves[0], cancel_windows=((14, 20, ("Kick",)), (12, 20, ("Slash_V",))))
+        follow = dataclasses.replace(moves[1], cancel_windows=((15, 19, ()),))  # into any move
+        steps = [(first, opener), (second, follow), (third, moves[2])]
+        made = combat.combo(steps, blend=4)
+        self.assertEqual([s["name"] for s in made["sections"]], ["Slash_H", "Slash_V", "Thrust"])
+        self.assertEqual([s["action"] for s in made["sections"]], ["Slash_H", "Slash_V", "Thrust"])
+        self.assertEqual(made["sections"][0]["move"], opener.to_json())
+        self.assertEqual(made["fps"], 30.0)
+        moves_by_name = {"Slash_H": opener, "Slash_V": follow}
+        self.assertEqual([(t["from"], t["to"], t["frame"], t["blend"]) for t in made["transitions"]],
+                         [("Slash_H", "Slash_V", 12, 4), ("Slash_V", "Thrust", 15, 4)])
+        for transition in made["transitions"]:
+            source = moves_by_name[transition["from"]]
+            self.assertTrue(any(low <= transition["frame"] <= high for low, high, _ in source.cancel_windows))
+            self.assertAlmostEqual(transition["time"], transition["frame"] / 30)
+        # A step played twice is its own section; a step with no window into the next is refused, by name.
+        twice = combat.combo([(second, follow), (second, follow)])
+        self.assertEqual([s["name"] for s in twice["sections"]], ["Slash_V", "Slash_V.001"])
+        with self.assertRaisesRegex(ValueError, r"steps\[1\].*Slash_V.*Thrust") as caught:
+            _ = combat.combo([(first, opener), (second, moves[1]), (third, moves[2])])
+        self.assertIn("steps[1]", str(caught.exception))
+        with self.assertRaisesRegex(ValueError, r"steps\[0\]"):
+            _ = combat.combo([(third, moves[2]), (first, opener)])
+        with self.assertRaisesRegex(ValueError, "steps"):
+            _ = combat.combo([])
+        with self.assertRaisesRegex(TypeError, r"steps\[0\]"):
+            _ = combat.combo(cast(Any, [("Slash_H", opener)]))
+        with self.assertRaisesRegex(ValueError, "blend"):
+            _ = combat.combo(steps, blend=-1)
+        # Written for the engine: the file, and the Unreal script that makes its montage.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "Fighter.combo.json"
+            written = combat.export_combo(made, path)
+            self.assertEqual((written["path"], written["name"], written["montage"]), (str(path), "Fighter", "AM_Fighter"))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual((data["format"], data["version"], data["name"]), ("AGENT_COMBO", 1, "Fighter"))
+            self.assertEqual(data["sections"], json.loads(json.dumps(made["sections"])))
+            self.assertEqual(data["transitions"], json.loads(json.dumps(made["transitions"])))
+            broken = {**made, "transitions": [{**made["transitions"][0], "to": "Nope"}]}
+            with self.assertRaisesRegex(ValueError, "transitions"):
+                _ = combat.export_combo(broken, Path(folder) / "Broken.combo.json")
+            self.assertFalse((Path(folder) / "Broken.combo.json").exists())
+            with self.assertRaisesRegex(ValueError, "filepath"):
+                _ = combat.export_combo(made, Path(folder) / "Fighter.txt")
+            with self.assertRaisesRegex(TypeError, "filepath"):
+                _ = combat.export_combo(made, cast(Any, 3))
+            box = skin_box(self.obj)
+            manifest = export.export_asset([box], target="UE5", out_dir=folder, lods=False, animations=["Slash_H"])
+            script = (Path(folder) / manifest["script"]).read_text()
+            for word in ("AGENT_COMBO", "AgentMontageLibrary", "AnimMontageFactory", "make_montages(sequences)"):
+                self.assertTrue(word in script, f"{word} is not in the Unreal script")
+
+
 if __name__ == "__main__":
     unittest.main()

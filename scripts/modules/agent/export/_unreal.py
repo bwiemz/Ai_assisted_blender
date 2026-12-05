@@ -13,7 +13,9 @@ was not applied: the physics asset is the one Unreal makes on import. With sprin
 its markers and events as Montage Notifies named after them and its cancel windows as Montage
 Notify Windows (5.9's Python cannot name skeleton notifies: ``AddAnimationNotifyEvent`` leaves the
 name empty and the notifies list is hidden), and root motion is enabled where Blender put the
-travel on the root.
+travel on the root. Each combo file beside it (``AGENT_COMBO``, ``agent.motion.combat.export_combo``)
+becomes a montage ``AM_<name>`` with a section per step, through the plugin's ``AgentMontageLibrary``
+(5.9's Python can make a montage but not give it sections), or the script says the plugin is needed.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ agent.export.export_asset. Run it in the Unreal Editor (Python Editor Script Plu
 the Output Log's Python console, py "<this file>", or File > Execute Python Script.
 """
 
+import json
 import os
 
 import unreal
@@ -252,16 +255,79 @@ def add_notifies(sequence, events):
 
 
 def import_animations(skeleton):
+    """Each animation of the manifest, with its notifies and root motion: the sequences by action."""
+    sequences = {}
     for animation in MANIFEST.get("animations", []):
         assets = _import(_path(animation["file"]), _fbx_options("animation", skeleton), DESTINATION + "/Animations")
         if not animation.get("events") and not animation.get("root_motion"):
+            found = [asset for asset in assets if isinstance(asset, unreal.AnimSequence)]
+            if found:
+                sequences[animation["action"]] = found[0]
             continue
         sequence = _first(assets, unreal.AnimSequence)
+        sequences[animation["action"]] = sequence
         if animation.get("root_motion"):
             sequence.set_editor_property("enable_root_motion", True)
         if animation.get("events"):
             add_notifies(sequence, EVENTS[animation["events"]])
         unreal.EditorAssetLibrary.save_loaded_asset(sequence)
+    return sequences
+
+
+def _combos():
+    """The combo files beside this script (``AGENT_COMBO``), by file name."""
+    found = {}
+    for name in sorted(os.listdir(FOLDER)):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(_path(name), encoding="utf-8") as file:
+                data = json.load(file)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("format") == "AGENT_COMBO":
+            found[name] = data
+    return found
+
+
+def make_montages(sequences):
+    """A montage ``AM_<name>`` for each combo file beside this script: a section per step, each
+    playing its animation, none leading on to another (gameplay jumps in the cancel windows). The
+    engine's Python can make a montage (AnimMontageFactory) but not give it sections: those take the
+    BlenderAgentRuntime plugin's AgentMontageLibrary; without it no montage is made (the script says
+    so). A montage already there is laid out again."""
+    made = []
+    for file, combo in _combos().items():
+        name = "AM_" + combo["name"]
+        steps = [sequences.get(section["action"]) for section in combo["sections"]]
+        missing = sorted({section["action"] for section, step in zip(combo["sections"], steps) if step is None})
+        if missing:
+            unreal.log_warning("%s was not made: %s plays animations this export has not: %s" % (name, file, missing))
+            continue
+        library = getattr(unreal, "AgentMontageLibrary", None)
+        if library is None:
+            unreal.log_warning("%s was not made: enable BlenderAgent's BlenderAgentRuntime plugin "
+                               "(tools/agent/unreal/Plugins) for a montage with a section per step (the steps and "
+                               "their cancel windows are in %s)" % (name, file))
+            continue
+        path = DESTINATION + "/" + name
+        montage = unreal.load_asset(path) if unreal.EditorAssetLibrary.does_asset_exist(path) else None
+        if montage is not None and not isinstance(montage, unreal.AnimMontage):
+            unreal.log_warning("%s was not made: %s is another kind of asset" % (name, path))
+            continue
+        if montage is None:
+            factory = unreal.AnimMontageFactory()
+            factory.set_editor_property("source_animation", steps[0])
+            montage = unreal.AssetToolsHelpers.get_asset_tools().create_asset(name, DESTINATION, unreal.AnimMontage,
+                                                                              factory)
+        sections = [section["name"] for section in combo["sections"]]
+        if montage is None or not library.set_sections(montage, steps, sections):
+            unreal.log_warning("%s: its sections were not laid out (see the warning above)" % name)
+            continue
+        unreal.EditorAssetLibrary.save_loaded_asset(montage)
+        unreal.log("%s: montage %s with sections %s" % (MANIFEST["name"], path, sections))
+        made.append(montage)
+    return made
 
 
 def _material_instance(name, parent):
@@ -454,7 +520,8 @@ def main():
         set_lightmap_channel(mesh)
     if kind == "skeletal":
         add_bone_sockets(mesh)
-        import_animations(mesh.get_editor_property("skeleton"))
+        sequences = import_animations(mesh.get_editor_property("skeleton"))
+        make_montages(sequences)
         report_physics(mesh)
         import_springs()
     if TOON is None or make_toon_instances(textures, mesh, kind) is None:

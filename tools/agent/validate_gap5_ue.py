@@ -7,7 +7,7 @@ The fifth gap list's checks in Unreal Engine 5.9, headless, through ``tools/agen
 Run with any Python 3.11+ that has numpy, alone (no Blender test suite, validation or
 other Unreal at the same time: Unreal takes 10-20 GB)::
 
-    python3 tools/agent/validate_gap5_ue.py [--only toon|springs] [--out DIR] [--project DIR] [--no-render]
+    python3 tools/agent/validate_gap5_ue.py [--only toon|springs|combat] [--out DIR] [--project DIR] [--no-render]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -48,6 +48,22 @@ engine never starts one itself, so as not to replace the machine's shared one).
    and all pass: ``Settle`` and ``Collide`` (the C++ solver's tip after 120 steps against
    Blender's ``simulate_springs``, without and with a collider), ``Pose``, ``Json`` (the
    ``AGENT_UE`` reader) and ``Import`` (the ``.springs.json`` factory).
+
+``combat`` (Tasks 110-111):
+
+1. ``export``: the installed build makes a humanoid with a sword, a horizontal slash (marked with
+   a sound event on frame 10 and a cancel window into the vertical slash), the vertical slash and
+   a walk with its root motion extracted, exports them for UE5 with a skinned box, and writes the
+   combo of the two slashes beside them (``Fighter.combo.json``); ``verify`` must pass.
+2. ``build`` and ``tests``: as ``springs``, the plugin's automation tests now with
+   ``BlenderAgent.Montage.Sections`` (``AgentMontageLibrary.SetSections``: section times, no
+   section leading on, the montage's length, a factory montage laid out, and refusals leaving it
+   as it was).
+3. ``import``: ``check_combat_import.py`` runs the export's own script: each slash's notifies are
+   the events file's, by class (Montage Notify, Montage Notify Window), name and time (within
+   ``EVENT_TOLERANCE`` seconds); root motion is on for the walk alone; and ``AM_Fighter`` has a
+   section per slash, in order, each segment its slash's sequence, starting where the one before
+   ends, the montage as long as both.
 
 Results go to ``<out>/results_ue.json`` (default out: ``~/BlenderAgent/bench-out/gap5_ue``).
 Exit code 0 when every step passed.
@@ -184,6 +200,71 @@ print("AGENT_EXPORT " + json.dumps({"manifest": manifest["manifest_path"], "scri
                                     "toon": str(folder / manifest["toon"]), "verify_ok": check["ok"],
                                     "verify_failed": check["failed"], "verify_toon": check["toon"],
                                     "blender_shots": shots}))
+'''
+
+
+#: Blender side of the ``combat`` export (run with ``--python``; its folder is the argument after --).
+_COMBAT_EXPORT = '''
+import sys
+sys.path[:0] = [@MODULES@, @TESTS@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+import dataclasses
+import json
+from pathlib import Path
+import bmesh
+import bpy
+from agent import export
+from agent.motion import combat
+from mocap_rigs import Body, build, key_walk, ue
+
+out = Path(sys.argv[sys.argv.index("--") + 1])
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.context.scene.render.fps = 30
+body = Body(arm_angle=45.0, root=True)
+rig = build("Rig", ue, body)
+bpy.context.view_layer.objects.active = rig
+bpy.ops.object.mode_set(mode='EDIT')
+hand = rig.data.edit_bones["hand_r"]
+sword = rig.data.edit_bones.new("sword")
+sword.head, sword.tail, sword.parent = hand.tail, hand.tail + (hand.tail - hand.head).normalized() * 0.8, hand
+bpy.ops.object.mode_set(mode='OBJECT')
+rig.pose.bones["sword"].rotation_mode = 'QUATERNION'
+mesh = bpy.data.meshes.new("Fighter")
+bm = bmesh.new()
+bm.loops.layers.uv.new("UVMap")
+bmesh.ops.create_cube(bm, size=0.3, calc_uvs=True)
+bmesh.ops.translate(bm, verts=list(bm.verts), vec=(0.0, 0.0, 1.0))
+bm.to_mesh(mesh)
+bm.free()
+box = bpy.data.objects.new("Fighter", mesh)
+bpy.context.scene.collection.objects.link(box)
+box.vertex_groups.new(name="pelvis").add(list(range(len(mesh.vertices))), 1.0, 'REPLACE')
+box.modifiers.new("Armature", 'ARMATURE').object = rig
+
+slash = combat.attack(rig, "SLASH_H", weapon_bone="sword")
+opener = dataclasses.replace(combat.move_of(slash), events=((10, "sfx", {"sound": "swing"}),),
+                             cancel_windows=((12, 20, ("Slash_V",)),))
+combat.mark(slash, opener)
+follow = combat.attack(rig, "SLASH_V", weapon_bone="sword")
+for action in (slash, follow):
+    action.use_fake_user = True
+rig.animation_data.action = None  # key_walk keys the action that plays
+key_walk(rig, body)
+walk = rig.animation_data.action
+walk.name, walk.use_fake_user = "Walk", True
+combat.root_motion(walk, rig)
+rig.animation_data.action = None
+manifest = export.export_asset([box], target="UE5", out_dir=str(out / "ue"), lods=False,
+                               animations=["Slash_H", "Slash_V", "Walk"])
+folder = Path(manifest["manifest_path"]).parent
+combo = combat.combo([(slash, opener), (follow, combat.move_of(follow))])
+written = combat.export_combo(combo, folder / "Fighter.combo.json")
+check = export.verify(manifest["manifest_path"])
+events = {a["action"]: str(folder / a["events"]) for a in manifest["animations"] if a.get("events")}
+print("AGENT_EXPORT " + json.dumps({"manifest": manifest["manifest_path"], "script": str(folder / manifest["script"]),
+                                    "events": events, "combo": written["path"], "verify_ok": check["ok"],
+                                    "verify_failed": check["failed"]}))
 '''
 
 
@@ -518,9 +599,9 @@ SPRING_TESTS = "BlenderAgent.Springs"
 SPRING_TEST_NAMES = ("Settle", "Collide", "Pose", "Json", "Import")
 
 
-def springs(out: Path, project: Path, render: bool) -> list[Step]:
-    """Build the plugin in the project, then run its automation tests (no renderer either way)."""
-    del out, render  # Nothing to write but the logs, which are the project's; no screenshots.
+def build_and_test(project: Path, tests: str, names: Sequence[str]) -> tuple[list[Step], Path | None]:
+    """Make the project with the plugin, build it, then run its automation tests whose names start
+    with ``tests`` (no renderer): the steps, and the project when every test ran and passed."""
     project_file = ue.make_project(project, plugins=(PLUGIN,))
     steps = [Step("build")]
     try:
@@ -528,30 +609,139 @@ def springs(out: Path, project: Path, render: bool) -> list[Step]:
     except RuntimeError as refused:  # It would have changed the engine: nothing was built.
         _ = steps[0].need(False, str(refused))
         steps[0].end()
-        return steps
+        return steps, None
     steps[0].found.update({"log": str(built.log), "returncode": built.returncode, "build_seconds": round(built.seconds, 1),
                            "errors": built.errors[:20]})
     ok = steps[0].need(built.returncode == 0, f"the build failed with {built.returncode} (see {built.log})")
     steps[0].end()
     if not ok:
-        return steps
+        return steps, None
     step = Step("tests")
     steps.append(step)
-    run = ue.run_automation(project_file, SPRING_TESTS)
+    run = ue.run_automation(project_file, tests)
     lines = run.log.read_text(encoding="utf-8", errors="replace").splitlines()
     results = ue.automation_results(lines)
     step.found.update({"log": str(run.log), "returncode": run.returncode, "ue_seconds": round(run.seconds, 1),
                        "results": results, "tips": [line.strip() for line in lines if "cm apart" in line][:4]})
-    expected = {f"{SPRING_TESTS}.{name}" for name in SPRING_TEST_NAMES}
+    expected = {f"{tests}.{name}" for name in names}
     _ = step.need(set(results) == expected, f"tests that ran: {sorted(results)}, not {sorted(expected)}")
     failed = sorted(name for name, result in results.items() if result != "Success")
     _ = step.need(not failed, f"failed: {failed} (see {run.log})")
     _ = step.need(run.returncode == 0, f"Unreal exited with {run.returncode} (log {run.log})")
     step.end()
+    return steps, project_file if not step.problems else None
+
+
+def springs(out: Path, project: Path, render: bool) -> list[Step]:
+    """Build the plugin in the project, then run its automation tests (no renderer either way)."""
+    del out, render  # Nothing to write but the logs, which are the project's; no screenshots.
+    steps, _ = build_and_test(project, SPRING_TESTS, SPRING_TEST_NAMES)
     return steps
 
 
-CHECKS: dict[str, Callable[[Path, Path, bool], list[Step]]] = {"toon": toon, "springs": springs}
+#: Every automation test of the plugin (``BlenderAgent.*``), springs' and the montage library's.
+PLUGIN_TEST_NAMES = (*(f"Springs.{name}" for name in SPRING_TEST_NAMES), "Montage.Sections")
+#: Seconds a notify's time in Unreal may differ from the events file's.
+EVENT_TOLERANCE = 2e-3
+#: Montage Notify and Montage Notify Window, the classes the import gives markers and windows.
+NOTIFY_CLASSES = ("AnimNotify_PlayMontageNotify", "AnimNotify_PlayMontageNotifyWindow")
+
+
+def export_combat(out: Path, step: Step) -> dict[str, Any] | None:
+    """The Blender export (``combat`` step 1): what it printed, or None when it failed."""
+    script = out / "export_combat.py"
+    _ = script.write_text(_COMBAT_EXPORT.replace("@MODULES@", repr(str(MODULES)))
+                          .replace("@TESTS@", repr(str(ROOT / "tests" / "python" / "agent"))), encoding="utf-8")
+    line = [str(BLENDER), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script),
+            "--", str(out)]
+    done = subprocess.run(line, capture_output=True, text=True, timeout=900, check=False)
+    log = out / "export_combat.log"
+    _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+    printed = [json.loads(text[len("AGENT_EXPORT "):]) for text in done.stdout.splitlines()
+               if text.startswith("AGENT_EXPORT ")]
+    if not step.need(done.returncode == 0 and len(printed) == 1, f"the Blender export failed (see {log})"):
+        return None
+    found = cast(dict[str, Any], printed[0])
+    _ = step.need(bool(found["verify_ok"]), f"verify failed: {found['verify_failed']}")
+    step.found.update(found)
+    return found
+
+
+def _expected_notifies(events: Mapping[str, Any]) -> list[tuple[str, str, float, float]]:
+    """The notifies an events file asks for: (class, name, time, duration), in time order."""
+    marks = [(NOTIFY_CLASSES[0], str(n["name"]), float(n["time"]), 0.0) for n in events["notifies"]]
+    windows = [(NOTIFY_CLASSES[1], str(w["name"]), float(w["time"]), float(w["duration"])) for w in events["windows"]]
+    return sorted([*marks, *windows], key=lambda n: (n[2], n[1]))
+
+
+def check_combat_import(step: Step, reports: list[dict[str, Any]], exported: Mapping[str, Any]) -> None:
+    """``combat`` step 3: the notifies, root motion and montage against what Blender wrote."""
+    by_step = {str(r.get("step")): r for r in reports}
+    if not step.need("sequences" in by_step and "montages" in by_step, f"the check reported {sorted(by_step)}"):
+        return
+    sequences = cast(dict[str, dict[str, Any]], by_step["sequences"]["sequences"])
+    step.found["sequences"] = sequences
+    missing = sorted(action for action, found in sequences.items() if found.get("missing"))
+    if not step.need(not missing and set(sequences) == {"Slash_H", "Slash_V", "Walk"},
+                     f"sequences {sorted(sequences)}, missing {missing}"):
+        return
+    for action, path in cast(dict[str, str], exported["events"]).items():
+        expected = _expected_notifies(cast(dict[str, Any], json.loads(Path(path).read_text(encoding="utf-8"))))
+        got = [(str(n["class"]), str(n["name"]), float(n["time"]), float(n["duration"])) for n in sequences[action]["notifies"]]
+        same = len(got) == len(expected) and all(
+            a[:2] == b[:2] and abs(a[2] - b[2]) <= EVENT_TOLERANCE and abs(a[3] - b[3]) <= EVENT_TOLERANCE
+            for a, b in zip(got, expected, strict=True))
+        _ = step.need(same, f"{action}'s notifies {got} are not its events file's {expected}")
+    _ = step.need("ev:sfx" in {n[1] for n in _expected_notifies(json.loads(Path(exported["events"]["Slash_H"]).read_text(encoding="utf-8")))}
+                  and any(n["name"] == "cancel:Slash_V" for n in sequences["Slash_H"]["notifies"]),
+                  "Slash_H lacks its sound event or its cancel window")
+    roots = {action: bool(found["root_motion"]) for action, found in sequences.items()}
+    _ = step.need(roots == {"Slash_H": False, "Slash_V": False, "Walk": True}, f"root motion on: {roots}")
+    montages = by_step["montages"]
+    step.found["montages"] = montages
+    _ = step.need(bool(montages.get("plugin")), "unreal.AgentMontageLibrary is missing: the plugin is not loaded")
+    montage = cast(dict[str, Any] | None, cast(dict[str, Any], montages["montages"]).get(Path(exported["combo"]).name))
+    if not step.need(montage is not None, f"no montage for {exported['combo']}"):
+        return
+    assert montage is not None
+    _ = step.need(montage["sections"] == ["Slash_H", "Slash_V"], f"sections {montage['sections']}")
+    segments = cast(list[dict[str, Any]], montage["segments"])
+    paths = [sequences[a]["path"] for a in ("Slash_H", "Slash_V")]
+    _ = step.need([s["sequence"] for s in segments] == paths, f"segments {segments}, not {paths}")
+    lengths = [float(sequences[a]["length"]) for a in ("Slash_H", "Slash_V")]
+    starts = [float(s["start"]) for s in segments]
+    _ = step.need(len(starts) == 2 and abs(starts[0]) <= 1e-4 and abs(starts[1] - lengths[0]) <= 1e-3,
+                  f"segment starts {starts} for lengths {lengths}")
+    _ = step.need(abs(float(montage["length"]) - sum(lengths)) <= 1e-2, f"montage length {montage['length']}, not {sum(lengths)}")
+
+
+def combat(out: Path, project: Path, render: bool) -> list[Step]:
+    """Export the attacks, walk and combo; build the plugin and run its tests; import and check."""
+    del render  # The import check needs no renderer.
+    folder = out / "combat"
+    folder.mkdir(parents=True, exist_ok=True)
+    step = Step("export")
+    exported = export_combat(folder, step)
+    step.end()
+    if exported is None:
+        return [step]
+    built, project_file = build_and_test(project, "BlenderAgent", PLUGIN_TEST_NAMES)
+    steps = [step, *built]
+    if project_file is None:
+        return steps
+    step = Step("import")
+    steps.append(step)
+    run = ue.run_script(project_file, TOOLS / "unreal" / "check_combat_import.py", args={"script": str(exported["script"])})
+    step.found.update({"log": str(run.log), "returncode": run.returncode, "ue_seconds": round(run.seconds, 1)})
+    _ = step.need(run.returncode == 0, f"Unreal exited with {run.returncode} (log {run.log})")
+    note_errors(step, run.errors, run.log)
+    reports = cast(list[dict[str, Any]], ue.results(run.log.read_text(encoding="utf-8", errors="replace").splitlines()))
+    check_combat_import(step, reports, exported)
+    step.end()
+    return steps
+
+
+CHECKS: dict[str, Callable[[Path, Path, bool], list[Step]]] = {"toon": toon, "springs": springs, "combat": combat}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
