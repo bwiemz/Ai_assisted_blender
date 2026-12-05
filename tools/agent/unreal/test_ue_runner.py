@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,6 +30,15 @@ LogPython: Error: Traceback (most recent call last):
 LogMaterial: Error: [SM6] M_AgentOutline: Failed to compile Material for platform SF_VULKAN_SM6
 LogInit: Display: Engine is initialized. Leaving FEngineLoop::PreInit.
 """
+
+
+def _alive(pid: int) -> bool:
+    """Whether process ``pid`` runs (a zombie, killed but not yet reaped, does not)."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        return False
+    return state != "Z"
 
 
 class UERunnerTest(unittest.TestCase):
@@ -83,8 +93,9 @@ class UERunnerTest(unittest.TestCase):
             for call in popen.call_args_list:
                 line = call.args[0]
                 bwrap = line.index("bwrap")
-                self.assertEqual(line[bwrap + 1:bwrap + 9], ["--dev-bind", "/", "/", "--overlay-src", str(engine.resolve()),
-                                                             "--tmp-overlay", str(engine.resolve()), "--"])
+                self.assertEqual(line[bwrap + 1:bwrap + 10], ["--die-with-parent", "--dev-bind", "/", "/",
+                                                              "--overlay-src", str(engine.resolve()),
+                                                              "--tmp-overlay", str(engine.resolve()), "--"])
                 self.assertLess(bwrap, line.index("/ue/UnrealEditor"))
             with mock.patch.object(ue, "zen_listening", return_value=True), \
                     mock.patch.object(ue, "find_editor", return_value=Path("/ue/UnrealEditor")), \
@@ -167,6 +178,39 @@ class UERunnerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "a C# name"):
                 _ = ue.make_project(Path(root) / "Agent Check", plugins=("Springy",))
 
+    def test_a_changed_plugin_file_is_newer_than_the_last_build(self) -> None:
+        # UBT rebuilds what is newer than its build: a changed file copied in from a worktree made
+        # before that build must not keep the worktree's older time.
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "Plugins" / "Springy"
+            cpp = source / "Source" / "Springy" / "Private" / "A.cpp"
+            cpp.parent.mkdir(parents=True)
+            (source / "Springy.uplugin").write_text("{}")
+            cpp.write_text("int a;")
+            with mock.patch.object(ue, "PLUGINS", Path(root) / "Plugins"):
+                project = ue.make_project(Path(root) / "AgentCheck", plugins=("Springy",))
+                cpp.write_text("int b;")
+                os.utime(cpp, (946684800, 946684800))  # 2000-01-01: older than any build
+                before = time.time() - 1.0
+                _ = ue.make_project(project.parent, plugins=("Springy",))
+            copied = project.parent / "Plugins" / "Springy" / "Source" / "Springy" / "Private" / "A.cpp"
+            self.assertEqual(copied.read_text(), "int b;")
+            self.assertGreaterEqual(copied.stat().st_mtime, before)
+
+    def test_a_timed_out_run_takes_what_it_started(self) -> None:
+        # UBT's dotnet and the editor under bwrap are children of the process the runner starts:
+        # a timeout kills them too, or a hung editor keeps its memory beside the next run.
+        with tempfile.TemporaryDirectory() as root:
+            started = Path(root) / "child.pid"
+            line = ["sh", "-c", f'sleep 60 & echo $! > "{started}"; wait']
+            run = ue._run(line, Path(root) / "run.log", 1.0, os.environ)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(run.returncode, -9)
+            child = int(started.read_text())
+            deadline = time.monotonic() + 5.0
+            while _alive(child) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(_alive(child), "the run's child outlived its timeout")
+
     def test_build_command_overlays_the_engine(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             engine = Path(root) / "UE"
@@ -179,6 +223,8 @@ class UERunnerTest(unittest.TestCase):
                 dry = ue.build_command(Path("/p/AgentCheck.uproject"), log=Path("/p/ubt.log"),
                                        outdated=Path("/p/outdated.json"))
             self.assertEqual(line[0], "bwrap")
+            # The sandbox ends with the runner: a killed or crashed runner leaves no Unreal behind.
+            self.assertIn("--die-with-parent", line[:line.index("--")])
             # The engine is the lower layer of an overlay whose writes go to a throwaway tmpfs.
             source = line.index("--overlay-src")
             self.assertEqual(line[source + 1], str(engine))

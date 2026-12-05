@@ -604,6 +604,20 @@ class EngineSpringTest(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         self.assertIn("BlenderAgentRuntime", warnings[0])
 
+    def test_export_bad_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = export.export_asset([self.mesh], target="GODOT", out_dir=folder, lods=False, springs=True)
+            path = Path(folder) / manifest["springs"]
+            before = path.read_bytes()
+            _ = rig.set_spring(self.arm, HAIR_CHAIN, rig.SpringSettings(stiffness=0.25))  # a patch would show
+            with self.assertRaisesRegex(TypeError, "filepath must be a path"):
+                _ = rig.export_springbones(self.arm, cast(Any, 123), into_gltf=str(path))
+            self.assertEqual(path.read_bytes(), before)  # refused before the file was patched
+            with self.assertRaisesRegex(TypeError, "into_gltf must be a path"):
+                _ = rig.export_springbones(self.arm, None, into_gltf=cast(Any, ["a"]))
+            with self.assertRaisesRegex(TypeError, "filepath must be a path"):
+                _ = rig.export_springbones(self.arm, cast(Any, {"a": 1}))
+
     def test_springs_json_for_unity(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             manifest = export.export_asset([self.mesh], target="UNITY", out_dir=folder, lods=False, springs=True)

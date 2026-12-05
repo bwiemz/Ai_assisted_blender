@@ -462,12 +462,16 @@ def export_springbones(armature_obj: bpy.types.Object, filepath: str | Path | No
     A deform-only export leaves out bones that deform nothing, such as springs' tips:
     ``agent.export.export_asset(springs=True)`` keeps them.
 
-    :raises TypeError: For a non-armature, or no ``filepath`` without ``into_gltf``.
+    :raises TypeError: For a non-armature, a ``filepath`` or ``into_gltf`` that is not a path,
+        or no ``filepath`` without ``into_gltf``.
     :raises ValueError: For an unknown format, springs or colliders whose bones are gone, or
         with ``into_gltf``: another format, a file that is not glTF 2.0, or bones it has no node
         for.
     """
     data = _armature(armature_obj)
+    for name, path in (("filepath", filepath), ("into_gltf", into_gltf)):
+        if path is not None and not isinstance(cast(object, path), (str, Path)):  # MCP callers send any JSON type
+            raise TypeError(f"{name} must be a path, not {shown(path)}")
     if filepath is None and into_gltf is None:
         raise TypeError("filepath must be a path (or None with into_gltf)")
     if format not in (_VRMC, "AGENT_UE"):

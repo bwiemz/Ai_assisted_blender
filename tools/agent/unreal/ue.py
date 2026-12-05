@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import time
@@ -120,8 +121,10 @@ def _same(a: Path, b: Path) -> bool:
 
 def _copy_plugin(source: Path, destination: Path) -> None:
     """Bring ``destination``'s copy of plugin ``source`` up to date: its descriptor and source
-    folders, files rewritten only when they differ (so the build sees what changed), files gone
-    from the source removed. The built folders are left as they are."""
+    folders, files rewritten only when they differ, files gone from the source removed. The built
+    folders are left as they are. A rewritten file gets the current time, not its source's: UBT
+    rebuilds what is newer than its build, and a worktree's file can be older than the last build
+    from another one."""
     wanted: dict[Path, Path] = {Path(f"{source.name}.uplugin"): source / f"{source.name}.uplugin"}
     for part in _PLUGIN_PARTS:
         if (source / part).is_dir():
@@ -130,7 +133,7 @@ def _copy_plugin(source: Path, destination: Path) -> None:
         copy = destination / relative
         if not _same(original, copy):
             copy.parent.mkdir(parents=True, exist_ok=True)
-            _ = shutil.copy2(original, copy)
+            _ = shutil.copyfile(original, copy)
     for part in _PLUGIN_PARTS:
         folder = destination / part
         if not folder.is_dir():
@@ -258,14 +261,15 @@ def sandboxed(line: Sequence[str]) -> list[str]:
     ``line`` run where the engine's folder (``engine_root``) is the read-only lower layer of an
     overlay whose writes go to a throwaway tmpfs (``bwrap``): what it writes there is gone when
     it ends, and the engine is never written. The rest of the machine is as it is (devices, the
-    GPU and the network included).
+    GPU and the network included). The sandbox ends with the process that started it.
 
     :raises RuntimeError: Without ``bwrap``: nothing Unreal runs unsandboxed.
     """
     if shutil.which("bwrap") is None:
         raise RuntimeError("bwrap is not installed: Unreal only runs with its engine folder kept unwritten")
     root = str(engine_root().resolve())
-    return ["bwrap", "--dev-bind", "/", "/", "--overlay-src", root, "--tmp-overlay", root, "--", *line]
+    return ["bwrap", "--die-with-parent", "--dev-bind", "/", "/", "--overlay-src", root, "--tmp-overlay", root,
+            "--", *line]
 
 
 def engine_outputs(outdated: Mapping[str, object], root: Path) -> list[str]:
@@ -412,11 +416,14 @@ def _log(project: Path, name: str) -> Path:
 def _run(line: Sequence[str], log: Path, timeout: float, env: Mapping[str, str]) -> UERun:
     start = time.monotonic()
     with log.open("w", encoding="utf-8", errors="replace") as out:
-        process = subprocess.Popen(list(line), stdout=out, stderr=subprocess.STDOUT, env=dict(env))
+        # Its own process group, so that a timeout kills what it started too (UBT's dotnet, the
+        # editor under bwrap), not only the first process.
+        process = subprocess.Popen(list(line), stdout=out, stderr=subprocess.STDOUT, env=dict(env),
+                                   start_new_session=True)
         try:
             returncode = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            process.kill()
+            os.killpg(process.pid, signal.SIGKILL)
             returncode = -9
             _ = process.wait()
     errors, warnings = parse_log(log.read_text(encoding="utf-8", errors="replace").splitlines())
