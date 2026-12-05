@@ -169,6 +169,7 @@ class Move:
         """The move's frames: startup, active and recovery."""
         return self.startup + self.active + self.recovery
 
+    @returns("name", "startup", "active", "recovery", "cancel_windows", "hit_frames", "events")
     def to_json(self) -> dict[str, Any]:
         """The move as JSON values (``from_json`` reads them back)."""
         return {
