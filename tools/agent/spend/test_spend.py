@@ -439,6 +439,8 @@ class SpendTest(unittest.TestCase):
             {"tool_name": "Bash", "tool_input": {"command": "$(which tripo) make x"}},
             {"tool_name": "Bash", "tool_input": {"command": "`which tripo` make x"}},
             {"tool_name": "Bash", "tool_input": {"command": "TRIPO make x"}},
+            {"tool_name": "Bash", "tool_input": {"command": "env -S\"tripo make\" x"}},
+            {"tool_name": "Bash", "tool_input": {"command": "X=tripo; env -S'$X'\"tripo\"=1 tripo=1 tripo make"}},
             # Nesting too deep for Python's parser must not let the guard fail open on a settings file.
             {"tool_name": "Write", "tool_input": {"file_path": str(settings),
                                                   "content": "{\"x\": " + "[" * 100000 + "]" * 100000 + "}"}},
