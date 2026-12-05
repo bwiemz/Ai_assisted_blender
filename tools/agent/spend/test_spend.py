@@ -346,6 +346,14 @@ class SpendTest(unittest.TestCase):
             {"tool_name": "Bash", "tool_input": {"command": "python3 -c 'import pty; pty.spawn([\"sh\"])'"}},
             {"tool_name": "Bash", "tool_input": {"command": "cd ~/x && python3 -c 'import ledger; print(1)'"}},
             {"tool_name": "Bash", "tool_input": {"command": "python3 -c 'from ledger import Ledger'"}},
+            {"tool_name": "Bash", "tool_input": {"command": "script -q --command 'python3 x.py' /dev/null"}},
+            {"tool_name": "Bash", "tool_input": {"command": "socat - EXEC:'python3 x.py',pty"}},
+            {"tool_name": "Bash", "tool_input": {"command": "python3 -c 'import os; os.forkpty()'"}},
+            {"tool_name": "Bash", "tool_input": {"command": "python3 -c \"__import__('ledger')\""}},
+            {"tool_name": "Bash", "tool_input": {"command": "python3 -c \"importlib.import_module('ledger')\""}},
+            # Nesting too deep for Python's parser must not let the guard fail open on a settings file.
+            {"tool_name": "Write", "tool_input": {"file_path": str(settings),
+                                                  "content": "{\"x\": " + "[" * 100000 + "]" * 100000 + "}"}},
         ]
         for payload in denied:
             out = guard.decide(payload, settings=protected)

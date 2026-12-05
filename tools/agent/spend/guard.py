@@ -12,7 +12,8 @@ It denies:
 - shell commands, and MCP tool inputs (``execute_blender_code``'s code, a shell tool's command,
   …), whose text runs ``spend.py unlock`` or ``spend.py install``, names ``spend.sqlite`` or the
   installed ``install/spend`` folder, says ``disableAllHooks``, imports ``ledger``, or opens a
-  pseudo-terminal (``script -c``, ``unbuffer``, ``pty.spawn``) to pass the terminal check;
+  pseudo-terminal (``script -c``, ``unbuffer``, ``socat``, ``pty.*``, ``forkpty``) to pass the
+  terminal check;
 - writes to any ``spend.sqlite*`` file or into ``~/BlenderAgent/install/spend``;
 - edits of a Claude Code settings file (the user's, or any ``.claude/settings*.json``) that
   would change or drop the spend hooks' entries, switch every hook off (``disableAllHooks``), or
@@ -26,7 +27,7 @@ not a determined adversary (a script written to a file and run later is not read
 calls themselves are gated by ``hook.py``, which fails closed, and :meth:`ledger.Ledger.unlock`
 and :func:`spend.install` refuse to run without a terminal. A fault here lets the tool call
 through (and says so on stderr), so a guard bug can never stop every tool call in every
-session.
+session; the one exception is a write to a settings file, which a fault refuses.
 """
 
 from __future__ import annotations
@@ -44,8 +45,9 @@ __all__ = ("HOOK_FILES", "decide", "main")
 #: The spend hooks' scripts, which mark their entries in Claude Code's settings.
 HOOK_FILES = ("spend/hook.py", "spend/guard.py")
 _COMMAND = re.compile(r"spend\.py\b[^\n;&|]*\b(unlock|install)\b")
-_PTY = re.compile(r"\b(unbuffer|pty\.spawn|pty\.fork|openpty)\b|(^|[\s;&|(])script\s+(-[A-Za-z]+\s+)*-[A-Za-z]*c")
-_LEDGER_IMPORT = re.compile(r"\b(import|from)\s+ledger\b")
+_PTY = re.compile(r"\b(unbuffer|socat|forkpty|openpty)\b|\bpty\.\w+"
+                  r"|(^|[\s;&|(])script\b[^\n;&|]*\s(-[A-Za-z]*c\b|--command\b)")
+_LEDGER_IMPORT = re.compile(r"\b(import|from)\s+ledger\b|\b(import_module|__import__)\s*\(\s*['\"]ledger\b")
 _TEXT_MARKERS = ("spend.sqlite", "install/spend", "disableAllHooks")
 _WRITERS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 _SETTINGS_NAMES = ("settings.json", "settings.local.json")
@@ -144,7 +146,20 @@ def _edited(tool: str, current: str, tool_input: Mapping[str, Any]) -> str | Non
 
 
 def _settings_refusal(tool: str, path: Path, tool_input: Mapping[str, Any]) -> str | None:
-    """Why a write to a settings file is refused, or None to allow it."""
+    """
+    Why a write to a settings file is refused, or None to allow it.
+
+    Unlike the rest of the guard this fails closed: any fault while checking (nesting too deep
+    for Python's parser, an unreadable file, …) refuses the write, since the parser Claude Code
+    uses might read the same text and lose the spend hooks.
+    """
+    try:
+        return _settings_check(tool, path, tool_input)
+    except Exception as error:  # noqa: BLE001 (fail closed on settings files: see the docstring)
+        return f"the guard could not check this edit ({type(error).__name__}), so it is refused"
+
+
+def _settings_check(tool: str, path: Path, tool_input: Mapping[str, Any]) -> str | None:
     current = path.read_text(encoding="utf-8") if path.is_file() else ""
     before = _spend_entries(_parse(current))
     text = _edited(tool, current, tool_input)
