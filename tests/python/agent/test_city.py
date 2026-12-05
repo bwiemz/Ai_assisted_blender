@@ -512,6 +512,24 @@ class MeshTest(unittest.TestCase):
                           len(bpy.data.collections)), counts)
 
 
+    def test_sidewalk_ring_past_a_short_side(self) -> None:
+        cut = 80.0 - 5.0 / math.sqrt(2.0)  # a 5 m road across the north-east corner, at 135 degrees to its neighbours
+        graph = city.RoadGraph.from_dict({"nodes": [[0, 0], [80, 0], [80, cut], [cut, 80], [0, 80]],
+                                          "edges": [{"a": k, "b": (k + 1) % 5, "width": 10, "klass": "STREET"}
+                                                    for k in range(5)]})
+        self.assertEqual(len(city.blocks(graph)[0]), 5)  # the kerb keeps the short side (0.9 m of it)
+        land = city.blocks(graph, sidewalk=3.0)[0]
+        self.assertEqual(len(land), 4)  # the land behind the sidewalk does not
+        walks = city.road_mesh(graph, markings=False)[1]
+        self.assertIsNone(hit(walks, np.array([40.0, 40.0])))  # a ring, not the block paved whole
+        for xy in ((6.5, 40.0), (40.0, 73.5), (73.5, 40.0), (73.65, 73.65)):  # on the ring, by each side (by the short one: x + y = 147.3)
+            self.assertAlmostEqual(hit(walks, np.array(xy)) or 0.0, 0.15, delta=2e-3, msg=str(xy))  # rays from 10 km: float32
+        tops = per_face(walks, "normal", 3)[:, 2] > 0.99
+        area = float(per_face(walks, "area")[tops].sum())
+        kerb, behind = city.blocks(graph)[0], land
+        ring = 0.5 * float(np.cross(kerb, np.roll(kerb, -1, axis=0)).sum() - np.cross(behind, np.roll(behind, -1, axis=0)).sum())
+        self.assertAlmostEqual(area, ring, delta=1e-3 * ring)  # exactly the band between the kerb and the land
+
     def test_crossing_stays_by_its_roads(self) -> None:
         graph = city.RoadGraph.from_dict({  # a wide road going on, almost straight, as a narrow one
             "nodes": [[0.0, 0.0], [60.0, 0.0], [-60.0, 1.0472]],

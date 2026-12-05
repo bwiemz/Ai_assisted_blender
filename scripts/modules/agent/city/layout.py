@@ -97,6 +97,22 @@ def _inset(poly: Floats, distances: Floats) -> Floats | None:
     would run backwards, or vanish) is left out and its neighbours meet instead, as often as it
     takes; None when under three sides are left, or what is left crosses itself or encloses nothing.
     """
+    met = _meet(poly, distances)
+    if met is None:
+        return None
+    _kept, ends, starts, step = met
+    result = np.stack([ends, starts], axis=1)[np.column_stack([step, np.ones(len(step), dtype=np.bool_)])]
+    if _area(result) <= 1e-9 or not _simple(result):
+        return None
+    return result
+
+
+def _meet(poly: Floats, distances: Floats) -> tuple[npt.NDArray[np.int64], Floats, Floats, Bools] | None:
+    """
+    ``_inset``'s moved sides: the sides kept, and at each meeting p (side kept[p - 1] running into
+    side kept[p]) where the first ends, where the second starts and whether they differ (a step);
+    None when under three sides are left.
+    """
     along = np.roll(poly, -1, axis=0) - poly
     along /= np.linalg.norm(along, axis=1)[:, None]
     inward = np.column_stack([-along[:, 1], along[:, 0]])
@@ -118,11 +134,7 @@ def _inset(poly: Floats, distances: Floats) -> Floats | None:
         if backward.any():
             kept = kept[~backward]
             continue
-        step = straight & (np.linalg.norm(gap, axis=1) > 1e-9)
-        result = np.stack([first, starts], axis=1)[np.column_stack([step, np.ones(len(step), dtype=np.bool_)])]
-        if _area(result) <= 1e-9 or not _simple(result):
-            return None
-        return result
+        return kept, ends, starts, straight & (np.linalg.norm(gap, axis=1) > 1e-9)
     return None
 
 
@@ -167,6 +179,26 @@ def inset(poly: Floats, distance: float) -> Floats | None:
     a side it closes over is left out; None when no room is left.
     """
     return _inset(poly, np.full(len(poly), distance))
+
+
+def inner_sides(poly: Floats, distance: float) -> tuple[Floats, Floats] | None:
+    """
+    Where each side of a counter-clockwise outline runs once ``inset`` by ``distance``: its
+    starts and its ends (N, 2 each), a side ``inset`` leaves out narrowing to the point its
+    neighbours meet at; None where ``inset`` gives None. Corner k of a step lies between side
+    k - 1's end and side k's start.
+    """
+    distances = np.full(len(poly), distance)
+    met = _meet(poly, distances)
+    if met is None or _inset(poly, distances) is None:
+        return None
+    kept, ends, starts, _step = met
+    count = len(kept)
+    at = np.searchsorted(kept, np.arange(len(poly))) % count  # the first side kept from each side on
+    own = kept[at] == np.arange(len(poly))
+    begin = np.where(own[:, None], starts[at], ends[at])
+    finish = np.where(own[:, None], ends[(at + 1) % count], ends[at])
+    return begin, finish
 
 
 def _hull(poly: Floats) -> Floats:

@@ -35,7 +35,7 @@ from ..building.styles import resolve
 from ..shapes.architecture import railing as make_railing
 from ..shapes.core import choice, flag, frames, name_arg, path_points, sweep_rows
 from ..terrain import Heightfield, _bilinear  # pyright: ignore[reportPrivateUsage]  # the terrain's own sampler
-from .layout import faced_blocks, inset
+from .layout import faced_blocks, inner_sides
 from .roads import Road, RoadGraph, checked
 
 Floats = npt.NDArray[np.float64]
@@ -334,7 +334,8 @@ def road_mesh(graph: RoadGraph, *, heightfield: Heightfield | None = None, sidew
       right kerb) to 1, v along it in metres / the road's width; crossings are mapped flat.
     - Sidewalks (``<name>_sidewalks``): a ring ``sidewalk`` metres wide inside each block's kerb
       (``blocks``), raised by ``curb``, with the curb's face down to the road and a step down
-      into the block; a block too small for the ring is paved whole.
+      into the block, its inner edge ``blocks(graph, sidewalk=sidewalk)``'s outline (a side too
+      short for the ring narrows to a point); a block too small for the ring is paved whole.
     - Markings (``<name>_markings``, unless ``markings`` is False): MAIN roads get two solid
       centre lines, STREETs a dashed one (3 m on, 6 m off), other classes none; 0.12 m wide,
       1 cm above the road.
@@ -462,9 +463,7 @@ def _crossing_heights(nodes: Floats, roads: Sequence[Road], ends: Sequence[tuple
 def _sidewalks(faces: Faces, nodes: Floats, roads: Sequence[Road], walk: float, rise: float, sample: Sampler,
                step: float | None) -> None:
     for _corners, _sides, block in faced_blocks(nodes, roads):
-        inner = inset(block, walk)
-        if inner is not None and len(inner) != len(block):
-            inner = None
+        inner = inner_sides(block, walk)
         count = len(block)
         if inner is None:  # paved whole
             z = sample(block) + rise
@@ -480,7 +479,19 @@ def _sidewalks(faces: Faces, nodes: Floats, roads: Sequence[Road], walk: float, 
                 faces.add(((*p, ground[i]), (*q, ground[i + 1]), (*q, ground[i + 1] + rise), (*p, ground[i] + rise)), 1, out)
             if inner is None:
                 continue
-            c, d = inner[k], inner[(k + 1) % count]
+            c, d = inner[0][k], inner[1][k]
+            gap = inner[1][k - 1]  # where the ring's inner edge left off, at this side's start
+            if float(np.linalg.norm(c - gap)) > 1e-9:  # a step between the sides: close it
+                low = sample(np.array([a, gap, c]))
+                faces.add(((*a, low[0] + rise), (*gap, low[1] + rise), (*c, low[2] + rise)), 0, (0.0, 0.0, 1.0))
+                faces.add(((*gap, low[1] + rise), (*c, low[2] + rise), (*c, low[2]), (*gap, low[1])), 1,
+                          (float(gap[1] - c[1]), float(c[0] - gap[0]), 0.0))
+            if float(np.linalg.norm(d - c)) < 1e-9:  # a side the ring closes over: down to the point its neighbours meet
+                point = float(sample(c[None])[0]) + rise
+                for i in range(len(shares) - 1):
+                    faces.add(((*outer[i], ground[i] + rise), (*outer[i + 1], ground[i + 1] + rise), (*c, point)), 0,
+                              (0.0, 0.0, 1.0))
+                continue
             inside = c + shares[:, None] * (d - c)
             floor = sample(inside)
             for i in range(len(shares) - 1):
