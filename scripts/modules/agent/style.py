@@ -41,7 +41,7 @@ from .reference import _fill_holes  # pyright: ignore[reportPrivateUsage] (the s
 from .reference import match as _reference_match
 from .schema import suggest
 from .snapshot import SKIP_ATTRIBUTE, VIEWS, bounds, gbuffer
-from .toon import FACE_ATTRIBUTE, settings_of, shade
+from .toon import gbuffer_attributes, settings_of, shade
 from .uv import texel_density
 
 __all__ = (
@@ -533,7 +533,7 @@ def _surface(drawn: Sequence[bpy.types.Object], views: Sequence[str], size: int)
         return np.empty((0, 3))
     colours: list[npt.NDArray[np.float64]] = []
     for view in views:
-        buffer = gbuffer(drawn, view, size=size, attributes=(FACE_ATTRIBUTE,))
+        buffer = gbuffer(drawn, view, size=size, attributes=gbuffer_attributes(drawn))
         shaded = shade(buffer, outlines=False)
         colours.append(shaded[buffer.object >= 0][:, :3].astype(np.float64) / 255.0)
     return np.concatenate(colours)
@@ -889,7 +889,7 @@ def compare(objects: Iterable[bpy.types.Object | str], concept: str | npt.NDArra
     drawn = [obj for obj in objs if _triangles(obj, depsgraph)]
     if not drawn:
         raise ValueError(f"objects draw nothing: {', '.join(obj.name for obj in objs)} have no triangles")
-    buffer = gbuffer(drawn, name, size=pixels, attributes=(FACE_ATTRIBUTE,))
+    buffer = gbuffer(drawn, name, size=pixels, attributes=gbuffer_attributes(drawn))
     model = (shade(buffer, light=light)[::-1].astype(np.float64) / 255.0)
     covered = np.ascontiguousarray((buffer.object >= 0)[::-1])
     model_rows = np.nonzero(covered)[0]

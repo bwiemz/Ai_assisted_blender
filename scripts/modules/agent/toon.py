@@ -27,7 +27,10 @@ The shading, in world space (N the shading normal, L toward the light, V toward 
 - **Ramp tint:** ILM alpha k / (n - 1) picks ``ramp_tints[k]`` of n (white without tints).
 - **Colour:** base × tint × mix(``shadow_tint``, 1, lit), plus white × ILM red where
   N·H > 1 - ``specular_size`` (H halfway between L and V), plus ``rim`` × lit colour ×
-  smoothstep(0.55, 0.75, 1 - N·V).
+  smoothstep(0.55, 0.75, 1 - N·V), plus white × lit × the ``highlight`` image's red at UV map
+  ``highlight_uv`` (hair's angel ring: ``agent.hair.highlight_uvs``).
+- **Alpha:** with an ``alpha_attribute``, the surface is not drawn where it is under 0.5 (an
+  alpha test: hair tips, ``agent.hair.tip_alpha``), the outline neither.
 
 Records other modules leave for the toon look to honour:
 
@@ -75,6 +78,7 @@ from .snapshot import (
 )
 
 __all__ = (
+    "ALPHA_UV",
     "CONTRACT_SCHEMA",
     "DRAW_OVER_KEY",
     "EXPRESSIONS_KEY",
@@ -87,6 +91,7 @@ __all__ = (
     "VIEW_CORRECTIVES_KEY",
     "ToonSettings",
     "contract",
+    "gbuffer_attributes",
     "light",
     "light_sweep",
     "outline_modifier",
@@ -114,7 +119,7 @@ _LIGHT_KEY = "agent_toon_light"
 #: Point attribute the outline modifier writes from ``face_group``, read by the toon material.
 FACE_ATTRIBUTE = "agent_toon_face"
 #: Bumped when a shared group's nodes change, so an older group in a file is rebuilt.
-_GROUP_VERSION = 1
+_GROUP_VERSION = 2
 _DEFAULT_LIGHT: Vec3 = (0.4, -0.6, 0.7)
 _IMAGE_FIELDS = ("base_color", "ilm", "sdf", "highlight", "hair_shadow")
 #: Face attribute marking hair (``agent.hair`` writes it): ``shade`` draws ``draw_over`` over it.
@@ -198,10 +203,12 @@ class ToonSettings:
     #: Colour attribute whose alpha scales the outline width (``agent.normals.paint_attribute``);
     #: ``setup`` records None when the mesh has no such attribute.
     outline_attribute: str | None = "OutlineNormal"
-    #: Hair highlight texture and its UV map (gap 31).
+    #: Hair highlight texture (``agent.hair.highlight_texture``), its red added on lit pixels,
+    #: sampled through UV map ``highlight_uv`` (``agent.hair.highlight_uvs``).
     highlight: str | None = None
     highlight_uv: str = "HighlightUV"
-    #: Colour attribute whose alpha is the coverage of strand tips (gap 31).
+    #: Float attribute (point or corner) whose value under 0.5 cuts the surface: strand tips
+    #: (``agent.hair.tip_alpha``).
     alpha_attribute: str | None = None
     #: Hair shadow mask image (Task 97).
     hair_shadow: str | None = None
@@ -452,6 +459,12 @@ def outline_modifier(obj: bpy.types.Object) -> bpy.types.Modifier | None:
     return next((m for m in obj.modifiers if m.name == _MODIFIER), None)
 
 
+def _float_attribute(mesh: bpy.types.Mesh, name: str) -> bool:
+    """Whether ``mesh`` has a float attribute ``name`` on its points or corners."""
+    found = next((a for a in mesh.attributes if a.name == name), None)
+    return found is not None and found.data_type == 'FLOAT' and found.domain in {'POINT', 'CORNER'}
+
+
 def _check(obj: bpy.types.Object, settings: ToonSettings) -> ToonSettings:
     """Names in ``settings`` that must exist; the outline attribute dropped when the mesh lacks it."""
     mesh = cast(bpy.types.Mesh, obj.data)
@@ -462,6 +475,13 @@ def _check(obj: bpy.types.Object, settings: ToonSettings) -> ToonSettings:
     if settings.uv_map is not None and mesh.uv_layers.get(settings.uv_map) is None:
         raise ValueError(f"uv_map: {mesh.name!r} has no UV map {settings.uv_map!r}"
                          f"{suggest(settings.uv_map, mesh.uv_layers.keys())}")
+    if settings.highlight is not None and mesh.uv_layers.get(settings.highlight_uv) is None:
+        raise ValueError(f"highlight_uv: {mesh.name!r} has no UV map {settings.highlight_uv!r} for the highlight "
+                         f"(agent.hair.highlight_uvs makes one){suggest(settings.highlight_uv, mesh.uv_layers.keys())}")
+    if settings.alpha_attribute is not None and not _float_attribute(mesh, settings.alpha_attribute):
+        raise ValueError(f"alpha_attribute: {mesh.name!r} has no float point or corner attribute "
+                         f"{settings.alpha_attribute!r} (agent.hair.tip_alpha makes one)"
+                         f"{suggest(settings.alpha_attribute, mesh.attributes.keys())}")
     if settings.face_group is not None and obj.vertex_groups.get(settings.face_group) is None:
         raise ValueError(f"face_group: {obj.name!r} has no vertex group {settings.face_group!r}"
                          f"{suggest(settings.face_group, obj.vertex_groups.keys())}")
@@ -568,6 +588,7 @@ _TOON_SOCKETS: tuple[tuple[str, str, str, Any], ...] = (
     ("SDF Mirrored", 'INPUT', "NodeSocketFloat", 0.0),
     ("Forward", 'INPUT', "NodeSocketVector", (0.0, -1.0, 0.0)),
     ("Up", 'INPUT', "NodeSocketVector", (0.0, 0.0, 1.0)),
+    ("Highlight", 'INPUT', "NodeSocketFloat", 0.0),
     ("Shader", 'OUTPUT', "NodeSocketShader", None),
     ("Color", 'OUTPUT', "NodeSocketColor", None),
 )
@@ -628,7 +649,8 @@ def _toon_spec() -> dict[str, Any]:
     rim = g.math("rim", 'MULTIPLY', g.math("rim_lit", 'MULTIPLY', "rim_edge.Result", lit), "in.Rim")
     with_rim = g.mix("with_rim", rim, shaded, colour)
     _ = g.nodes["with_rim"]["props"].update(blend_type='ADD')
-    final = g.mix("final", spec, with_rim, (1.0, 1.0, 1.0, 1.0))
+    highlight = g.math("highlight", 'MULTIPLY', "in.Highlight", lit)
+    final = g.mix("final", g.math("spec_highlight", 'ADD', spec, highlight), with_rim, (1.0, 1.0, 1.0, 1.0))
     _ = g.nodes["final"]["props"].update(blend_type='ADD', clamp_result=True)
     _ = g.add("emit", "ShaderNodeEmission", inputs={"Color": final, "Strength": 1.0})
     _ = g.add("out", "NodeGroupOutput", inputs={"Shader": "emit.Emission", "Color": final})
@@ -774,6 +796,18 @@ def _material(name: str, created: list[bpy.types.ID]) -> bpy.types.Material:
     return material
 
 
+def _alpha_cut(g: _Graph, settings: ToonSettings, shader: str) -> str:
+    """``shader``, see-through where the ``alpha_attribute`` is under 0.5 (EEVEE's dithered
+    surfaces make a 0-or-1 mix a clean cut); ``shader`` itself without one."""
+    if settings.alpha_attribute is None:
+        return shader
+    _ = g.add("alpha", "ShaderNodeAttribute", {"attribute_type": 'GEOMETRY', "attribute_name": settings.alpha_attribute})
+    _ = g.add("clear", "ShaderNodeBsdfTransparent")
+    _ = g.add("cut", "ShaderNodeMixShader", inputs={"Fac": g.math("alpha_under", 'LESS_THAN', "alpha.Fac", 0.5),
+                                                    "Shader": shader, "Shader_001": "clear.BSDF"})
+    return "cut.Shader"
+
+
 def _toon_material(obj: bpy.types.Object, settings: ToonSettings, group: bpy.types.NodeTree,
                    created: list[bpy.types.ID]) -> bpy.types.Material:
     material = _material(f"{_GROUP}_{obj.name}", created)
@@ -815,8 +849,13 @@ def _toon_material(obj: bpy.types.Object, settings: ToonSettings, group: bpy.typ
         inputs["SDF Mirrored"] = f"{texture('sdf_mirrored', settings.sdf, 'uv_mirror.Vector')}.Color"
         _ = g.add("face", "ShaderNodeAttribute", {"attribute_type": 'GEOMETRY', "attribute_name": FACE_ATTRIBUTE})
         inputs["Face"] = "face.Fac"
+    if settings.highlight is not None:
+        _ = g.add("highlight_uv", "ShaderNodeUVMap", {"uv_map": settings.highlight_uv})
+        _ = g.add("highlight_rgb", "ShaderNodeSeparateColor",
+                  inputs={"Color": f"{texture('highlight', settings.highlight, 'highlight_uv.UV')}.Color"})
+        inputs["Highlight"] = "highlight_rgb.Red"
     _ = g.add("toon", "ShaderNodeGroup", {"node_tree": group}, inputs)
-    _ = g.add("output", "ShaderNodeOutputMaterial", inputs={"Surface": "toon.Shader"})
+    _ = g.add("output", "ShaderNodeOutputMaterial", inputs={"Surface": _alpha_cut(g, settings, "toon.Shader")})
     tree = material.node_tree
     if tree is not None:
         _clear_expression_drivers(tree)
@@ -833,7 +872,7 @@ def _outline_material(obj: bpy.types.Object, settings: ToonSettings,
     material.use_backface_culling = True
     g = _Graph()
     _ = g.add("emit", "ShaderNodeEmission", inputs={"Color": settings.outline_color, "Strength": 1.0})
-    _ = g.add("output", "ShaderNodeOutputMaterial", inputs={"Surface": "emit.Emission"})
+    _ = g.add("output", "ShaderNodeOutputMaterial", inputs={"Surface": _alpha_cut(g, settings, "emit.Emission")})
     _ = build_node_tree(material, g.spec())
     return material
 
@@ -1007,6 +1046,8 @@ def light(direction: Sequence[float] = _DEFAULT_LIGHT, *, name: str = "AgentToon
 CONTRACT_SCHEMA = "agent_toon/1"
 #: The UV map ``export_asset(toon=True)`` puts the face group's weight in (as u).
 FACE_MASK_UV = "FaceMask"
+#: The UV map ``export_asset(toon=True)`` puts the ``alpha_attribute`` in (as u).
+ALPHA_UV = "AlphaMask"
 
 
 def _image_file(name: str) -> str:
@@ -1047,13 +1088,16 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     - ``scalars``: ``ShadowSoftness``, ``SpecularSize``, ``Rim``; ``OutlineWidth`` in engine
       units; ``RampCount`` (ILM alpha k / (RampCount - 1) picks ``RampTint<k>``);
       ``SDFMirrorU`` (the face island's mirror line); ``FaceMaskUV``, the UV channel the export
-      puts the face group's weight in (u), -1 without a face SDF.
+      puts the face group's weight in (u), -1 without a face SDF; ``HighlightUV``, the UV channel
+      of ``highlight_uv``, -1 without a highlight; ``AlphaUV``, the UV channel the export puts
+      the ``alpha_attribute`` in (u; ``ALPHA_UV``), after the face mask's, -1 without one.
     - ``vectors``, four numbers each: ``ShadowTint``, ``OutlineColor`` and ``RampTint0`` to
       ``RampTint3`` (linear RGBA; white without tints, the last repeated); ``FaceForward`` and
       ``FaceUp``, unit directions in the engine's axes with the object's rotation applied, w 0.
     - ``flags``: ``FaceSDF`` (an SDF map and a face group), ``DrawOverHair``,
       ``OutlineFromVertexColor`` (the vertex colour holds the outline normal, rgb = 0.5 n + 0.5
-      in the corner's tangent frame, and the width scale in alpha; an export always bakes it).
+      in the corner's tangent frame, and the width scale in alpha; an export always bakes it),
+      ``AlphaFromAttribute`` (cut where ``AlphaUV``'s u is under 0.5: an alpha test).
     - ``expressions``, only for an expression atlas (``agent.expressions.texture_swap``):
       ``property`` (the object's int custom property picking the cell), ``columns``, ``rows``
       and ``layout`` (cell name -> [column, row], row 0 the top row, in index order).
@@ -1095,6 +1139,8 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
         "RampCount": float(len(settings.ramp_tints)),
         "SDFMirrorU": settings.sdf_mirror_u if settings.sdf_mirror_u is not None else 0.5,
         "FaceMaskUV": float(len(mesh.uv_layers)) if face_sdf else -1.0,
+        "HighlightUV": float(mesh.uv_layers.find(settings.highlight_uv)) if settings.highlight is not None else -1.0,
+        "AlphaUV": float(len(mesh.uv_layers) + int(face_sdf)) if settings.alpha_attribute is not None else -1.0,
     }
     vectors: dict[str, list[float]] = {"ShadowTint": list(settings.shadow_tint),
                                        "OutlineColor": list(settings.outline_color)}
@@ -1103,7 +1149,8 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     vectors["FaceForward"] = _engine_direction(obj, settings.forward, target)
     vectors["FaceUp"] = _engine_direction(obj, settings.up, target)
     flags = {"FaceSDF": face_sdf, "DrawOverHair": settings.draw_over,
-             "OutlineFromVertexColor": settings.outline_attribute is not None}
+             "OutlineFromVertexColor": settings.outline_attribute is not None,
+             "AlphaFromAttribute": settings.alpha_attribute is not None}
     result: dict[str, Any] = {"schema": CONTRACT_SCHEMA, "textures": textures, "scalars": scalars,
                               "vectors": vectors, "flags": flags}
     if record is not None and "ExpressionAtlas" in textures:
@@ -1289,6 +1336,10 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
     shaded += rim[:, None] * colour
     half = _unit(light_dir + view_dir)
     shaded += (specular_mask * ((normals @ half) > 1.0 - settings.specular_size))[:, None]
+    ring_uvs = tables.uv_maps.get(settings.highlight_uv) if settings.highlight is not None else None
+    ring = images.sample(settings.highlight, buffer.corner_values(index, ring_uvs)[mask]) if ring_uvs is not None else None
+    if ring is not None:
+        shaded += (ring[:, 0] * lit)[:, None]
 
     over = np.full(count, settings.draw_over)
     slots = obj.material_slots if obj is not None else []
@@ -1312,6 +1363,49 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
             shaded[here[opaque]] = drawn[opaque, :3]  # overlays are drawn flat, unlit
             over[here[opaque]] |= flagged
     return np.clip(shaded, 0.0, 1.0), normals, over
+
+
+def gbuffer_attributes(objects: Iterable[bpy.types.Object | str]) -> list[str]:
+    """
+    The attributes ``shade`` reads from a buffer of ``objects`` (``snapshot.gbuffer``'s
+    ``attributes``): ``FACE_ATTRIBUTE`` and each object's ``alpha_attribute``, once each.
+
+    :raises TypeError: If ``objects`` is not objects or names.
+    """
+    given = cast(object, objects)
+    if isinstance(given, (str, bytes)) or not isinstance(given, Iterable):
+        raise TypeError(f"objects must be a list of objects or names, not {shown(objects)}")
+    names = [FACE_ATTRIBUTE]
+    for item in given:
+        if not isinstance(item, (bpy.types.Object, str)):
+            raise TypeError(f"objects must be objects or names, not {shown(item)}")
+        alpha = _settings_for(item.name if isinstance(item, bpy.types.Object) else item).alpha_attribute
+        if alpha is not None and alpha not in names:
+            names.append(alpha)
+    return names
+
+
+def _alpha_tested(gbuffer: GBuffer, settings: Sequence[ToonSettings]) -> GBuffer:
+    """``gbuffer`` with each pixel an ``alpha_attribute`` under 0.5 cuts showing what is behind:
+    the view drawn again without the objects that cut (their own surfaces behind are not seen)."""
+    cut = np.zeros(gbuffer.tri.shape, dtype=np.bool_)
+    cutters: list[str] = []
+    for index, own in enumerate(settings):
+        alpha = gbuffer.attribute(index, own.alpha_attribute) if own.alpha_attribute is not None else None
+        if alpha is None or alpha.ndim != 2:
+            continue
+        with np.errstate(invalid="ignore"):
+            here = gbuffer.mask(index) & (alpha < 0.5)
+        if here.any():
+            cut |= here
+            cutters.append(gbuffer.names[index])
+    if not cutters:
+        return gbuffer
+    under = gbuffer.without(cutters)
+    to_ours = np.array([gbuffer.names.index(name) for name in under.names] + [-1], dtype=np.int32)
+    tri, bary, ids, depth = gbuffer.tri.copy(), gbuffer.bary.copy(), gbuffer.object.copy(), gbuffer.depth.copy()
+    tri[cut], bary[cut], ids[cut], depth[cut] = under.tri[cut], under.bary[cut], to_ours[under.object[cut]], under.depth[cut]
+    return dataclasses.replace(gbuffer, tri=tri, bary=bary, object=ids, depth=depth)
 
 
 def _is_hair(tables: MeshTables) -> bool:
@@ -1362,8 +1456,11 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: b
 
     Outlines are drawn on the object's side of every pixel where the object, the depth (a jump
     of over 2 %) or the normal (over 60°) changes from a neighbour, ``outline_width`` wide (at
-    least a pixel) in ``outline_color``. Face shading needs the buffer made with
-    ``attributes=(FACE_ATTRIBUTE,)``; without it faces shade by N·L. Missing images are left out.
+    least a pixel) in ``outline_color``. Face shading and alpha tests need the buffer made with
+    ``attributes=gbuffer_attributes(objects)``; without them faces shade by N·L and nothing is
+    cut. Where an ``alpha_attribute`` is under 0.5 the view is drawn again without that object
+    to see what is behind (another object; not the object's own surface behind). The highlight is
+    added where it is lit. Missing images are left out.
 
     An expression atlas is sampled at the cell its object's index property picks; overlay slots
     are drawn flat in their image's colour where its alpha is at least 0.5; and where hair (an
@@ -1384,12 +1481,12 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: b
     linear = np.zeros((height, width, 3))
     normals = np.zeros((height, width, 3))
     images = _Images()
-    settings: list[ToonSettings] = []
-    for index, tables in enumerate(gbuffer.meshes):
-        settings.append(_settings_for(tables.name))
+    settings = [_settings_for(tables.name) for tables in gbuffer.meshes]
+    gbuffer = _alpha_tested(gbuffer, settings)
+    for index, own in enumerate(settings):
         mask = gbuffer.mask(index)
         if mask.any():
-            linear[mask], normals[mask], _ = _shade_object(gbuffer, index, settings[-1], images, light_dir, view_dir)
+            linear[mask], normals[mask], _ = _shade_object(gbuffer, index, own, images, light_dir, view_dir)
     _draw_over_hair(gbuffer, settings, linear, images, light_dir, view_dir)
 
     # Outlines: where the object, the distance or the normal changes between neighbours.

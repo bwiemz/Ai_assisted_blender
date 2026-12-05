@@ -27,6 +27,7 @@ from typing import Any, cast
 
 import bpy
 import numpy as np
+import numpy.typing as npt
 from bpy_extras import anim_utils
 
 from .._result import returns
@@ -684,13 +685,14 @@ _TOON_ILM_CHANNELS = ("specular_mask", "shadow_threshold", "ramp_id")
 class _Toon:
     """A toon export: each mesh's ``ToonSettings``, the mesh whose settings make the asset's
     contract (the first with a face SDF, else the first), that contract, each mesh's own
-    (``agent.toon.contract``; the primary's is ``contract``), and the UV channel of the face mask
-    (-1 without one), set while exporting."""
+    (``agent.toon.contract``; the primary's is ``contract``), and the UV channels of the face mask
+    and of the alpha (-1 without one), set while exporting."""
 
     settings: dict[bpy.types.Object, Any]
     primary: bpy.types.Object
     contract: dict[str, Any]
     mask_index: int = -1
+    alpha_index: int = -1
     contracts: dict[bpy.types.Object, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -707,13 +709,29 @@ def _toon_module() -> Any:
     return importlib.import_module("..toon", __package__)
 
 
+def _float_attribute(obj: bpy.types.Object, name: str) -> bpy.types.FloatAttribute | None:
+    """``obj``'s float attribute ``name`` on points or corners, else None."""
+    found = next((a for a in cast(bpy.types.Mesh, obj.data).attributes if a.name == name), None)
+    if isinstance(found, bpy.types.FloatAttribute) and found.domain in {'POINT', 'CORNER'}:
+        return found
+    return None
+
+
+def _alpha_channel(meshes: Sequence[bpy.types.Object], settings: Mapping[bpy.types.Object, Any], mask: int) -> int:
+    """The UV channel the alpha goes in for every mesh with an ``alpha_attribute``: after the face
+    mask's (``mask``), else after every mesh's UV maps; -1 when none has one."""
+    if not any(settings[mesh].alpha_attribute is not None for mesh in meshes):
+        return -1
+    return mask + 1 if mask >= 0 else max(len(cast(bpy.types.Mesh, mesh.data).uv_layers) for mesh in meshes)
+
+
 def _toon_check(meshes: Sequence[bpy.types.Object], textures: object, target: str) -> tuple[_Toon, dict[str, str]]:
     """
     Check a toon export before anything is made: every mesh set up, the images the contract
     needs on disk (its ILM image too: the engine gets that file, as ``agent.toon`` shades with it,
-    so baked ILM channels may not be given as well), and the face mask within M_AgentToon's UV
-    channels. Returns the plan, and the baked maps with ``face_sdf`` taken from the SDF image's
-    file when not given.
+    so baked ILM channels may not be given as well), the alpha attributes there, and the face
+    mask, the alpha and the highlight maps within M_AgentToon's UV channels. Returns the plan,
+    and the baked maps with ``face_sdf`` taken from the SDF image's file when not given.
     """
     if target != "UE5":
         raise ValueError(f"toon=True exports for UE5 only (the M_AgentToon master material), not {target}")
@@ -763,6 +781,22 @@ def _toon_check(meshes: Sequence[bpy.types.Object], textures: object, target: st
             raise ValueError(f"toon=True: {', '.join(map(repr, full))} has {_FACE_MASK_CHANNELS} UV maps or more: "
                              f"the face mask needs a UV channel below {_FACE_MASK_CHANNELS} (M_AgentToon reads no "
                              "further); remove a UV map")
+    for mesh in meshes:
+        own = settings[mesh]
+        channel = cast(bpy.types.Mesh, mesh.data).uv_layers.find(own.highlight_uv)
+        if own.highlight is not None and channel >= _FACE_MASK_CHANNELS:
+            raise ValueError(f"toon=True: {mesh.name!r}'s highlight UV map {own.highlight_uv!r} is UV channel {channel}: "
+                             f"M_AgentToon reads channels below {_FACE_MASK_CHANNELS}; remove a UV map before it")
+        if own.alpha_attribute is not None and _float_attribute(mesh, own.alpha_attribute) is None:
+            raise ValueError(f"toon=True: {mesh.name!r} has no float point or corner attribute alpha_attribute "
+                             f"{own.alpha_attribute!r} (agent.hair.tip_alpha makes one)")
+    mask = max(len(cast(bpy.types.Mesh, m.data).uv_layers) for m in meshes) if contract["flags"]["FaceSDF"] else -1
+    alpha = _alpha_channel(meshes, settings, mask)
+    if alpha >= _FACE_MASK_CHANNELS:
+        cut = [m.name for m in meshes if settings[m].alpha_attribute is not None]
+        raise ValueError(f"toon=True: {', '.join(map(repr, cut))} need{'s' if len(cut) == 1 else ''} the alpha in UV "
+                         f"channel {alpha}, after every mesh's UV maps{' and the face mask' if mask >= 0 else ''}: "
+                         f"M_AgentToon reads channels below {_FACE_MASK_CHANNELS}; remove a UV map")
     return _Toon(settings, primary, contract, contracts=contracts), maps
 
 
@@ -855,14 +889,43 @@ def _bake_face_mask(session: _Session, obj: bpy.types.Object, settings: Any, ind
     """The face group's weight as the u of UV map ``FaceMask`` at channel ``index`` (empty maps
     pad up to it); removed afterwards."""
     mesh = cast(bpy.types.Mesh, obj.data)
+    corner_verts = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corner_verts)
+    _put_uv(session, obj, index, str(_toon_module().FACE_MASK_UV),
+            _group_weights(obj, settings.face_group)[corner_verts], "the face mask")
+
+
+def _bake_alpha(session: _Session, obj: bpy.types.Object, settings: Any, index: int) -> None:
+    """The ``alpha_attribute`` as the u of UV map ``ALPHA_UV`` at channel ``index`` (empty maps pad
+    up to it); removed afterwards."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    name = str(settings.alpha_attribute)
+    found = _float_attribute(obj, name)
+    if found is None:
+        raise ValueError(f"toon=True: {obj.name!r} has no float point or corner attribute alpha_attribute {name!r} "
+                         "(a LOD level that lost it?)")
+    values = np.empty(len(found.data), dtype=np.float64)
+    found.data.foreach_get("value", values)
+    if found.domain == 'POINT':
+        corner_verts = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", corner_verts)
+        values = values[corner_verts]
+    _put_uv(session, obj, index, str(_toon_module().ALPHA_UV), values, "the alpha")
+
+
+def _put_uv(session: _Session, obj: bpy.types.Object, index: int, name: str, u: npt.NDArray[np.float64],
+            what: str) -> None:
+    """Per-corner ``u`` as the u of UV map ``name`` at channel ``index`` (empty maps named
+    ``<name>Pad`` pad up to it); removed afterwards."""
+    mesh = cast(bpy.types.Mesh, obj.data)
     layers = mesh.uv_layers
     active = layers.active.name if layers.active is not None else None
     render = next((layer.name for layer in layers if layer.active_render), None)
     added: list[str] = []
 
     def put_back() -> None:
-        for name in reversed(added):
-            layer = layers.get(name)
+        for made_name in reversed(added):
+            layer = layers.get(made_name)
             if layer is not None:
                 layers.remove(layer)
         if active is not None and layers.get(active) is not None:
@@ -871,35 +934,39 @@ def _bake_face_mask(session: _Session, obj: bpy.types.Object, settings: Any, ind
             layers[render].active_render = True
 
     session.later(put_back)
-    toon = _toon_module()
     while len(layers) <= index:
-        made = layers.new(name=f"{toon.FACE_MASK_UV}Pad" if len(layers) < index else str(toon.FACE_MASK_UV),
-                          do_init=False)
+        made = layers.new(name=f"{name}Pad" if len(layers) < index else name, do_init=False)
         if made is None:
-            raise ValueError(f"toon=True: {obj.name!r} has no room for the face mask UV map (at most {_MOST_UV_MAPS})")
+            raise ValueError(f"toon=True: {obj.name!r} has no room for {what} UV map (at most {_MOST_UV_MAPS})")
         added.append(made.name)
-    corner_verts = np.empty(len(mesh.loops), dtype=np.int32)
-    mesh.loops.foreach_get("vertex_index", corner_verts)
     uv = np.zeros((len(mesh.loops), 2), dtype=np.float64)
-    uv[:, 0] = _group_weights(obj, settings.face_group)[corner_verts]
+    uv[:, 0] = u
     layers[added[-1]].uv.foreach_set("vector", uv.reshape(-1))
 
 
 def _prepare_toon(session: _Session, toon: _Toon, pairs: Sequence[tuple[bpy.types.Object, bpy.types.Object]]) -> None:
     """Bake what the toon material reads into each exported mesh (``pairs``: the object and the
-    asset mesh whose settings it takes, a LOD level its source's): the outline normals, and for
-    a face SDF the face mask, at one UV channel for all."""
+    asset mesh whose settings it takes, a LOD level its source's): the outline normals, for a
+    face SDF the face mask, at one UV channel for all, and each ``alpha_attribute`` at one
+    channel after it."""
     session.toon = True
     if toon.contract["flags"]["FaceSDF"]:
         toon.mask_index = max(len(cast(bpy.types.Mesh, obj.data).uv_layers) for obj, _ in pairs)
         if toon.mask_index >= _FACE_MASK_CHANNELS:
             raise ValueError(f"toon=True: a mesh has {toon.mask_index} UV maps: the face mask needs a UV channel "
                              f"below {_FACE_MASK_CHANNELS} (M_AgentToon reads no further); remove a UV map")
+    toon.alpha_index = _alpha_channel([obj for obj, _ in pairs], {obj: toon.settings[source] for obj, source in pairs},
+                                      toon.mask_index)
+    if toon.alpha_index >= _FACE_MASK_CHANNELS:
+        raise ValueError(f"toon=True: a mesh needs the alpha in UV channel {toon.alpha_index}: M_AgentToon reads "
+                         f"channels below {_FACE_MASK_CHANNELS}; remove a UV map")
     for obj, source in pairs:
         settings = toon.settings[source]
         _bake_outline_normals(session, obj, settings)
         if toon.mask_index >= 0:
             _bake_face_mask(session, obj, settings, toon.mask_index)
+        if settings.alpha_attribute is not None:
+            _bake_alpha(session, obj, settings, toon.alpha_index)
 
 
 def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path) -> dict[str, Any]:
@@ -912,8 +979,8 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
     and its parameters (and ``expressions`` for an expression atlas, ``view_correctives`` for a
     head with them), its own images copied once
     each (the base colour is the asset's unless the mesh's is an image other than the primary's,
-    and the face mask's channel is the asset's; without an ILM image, the texture set's ILM, kept
-    as ``ILMSet`` when the primary's image replaced it).
+    and the face mask's and the alpha's channels are the asset's; without an ILM image, the
+    texture set's ILM, kept as ``ILMSet`` when the primary's image replaced it).
     """
     source = cast(dict[str, dict[str, Any]], toon.contract["textures"])
     others = [mesh for mesh in toon.contracts if mesh is not toon.primary]
@@ -949,8 +1016,12 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
                     old.unlink()
         files[key] = {"file": copy(key, str(entry["file"])), "srgb": bool(entry["srgb"])}
     mask = float(toon.mask_index)
+
+    def alpha(own: Mapping[str, Any]) -> float:
+        return float(toon.alpha_index) if own["flags"]["AlphaFromAttribute"] else -1.0
+
     data: dict[str, Any] = {**toon.contract, "textures": files,
-                            "scalars": {**toon.contract["scalars"], "FaceMaskUV": mask},
+                            "scalars": {**toon.contract["scalars"], "FaceMaskUV": mask, "AlphaUV": alpha(toon.contract)},
                             "flags": {**toon.contract["flags"], "OutlineFromVertexColor": True}}
     entries: dict[str, dict[str, Any]] = {}
     used = {f"MI_{stem}"}
@@ -973,7 +1044,7 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
             if "ILM" not in own_files:
                 own_files["ILM"] = {"file": set_ilm, "srgb": False}
             entry = {"instance": instance, "textures": own_files,
-                     "scalars": {**own["scalars"], "FaceMaskUV": mask}, "vectors": own["vectors"],
+                     "scalars": {**own["scalars"], "FaceMaskUV": mask, "AlphaUV": alpha(own)}, "vectors": own["vectors"],
                      "flags": {**own["flags"], "OutlineFromVertexColor": True}}
             for key in ("expressions", "view_correctives"):
                 if key in own:
@@ -1196,7 +1267,9 @@ def export_asset(
         (``normals.smooth_normals_to_attribute``, written as stored) and, for a face SDF, the
         face group's weight as the u of UV map ``FaceMask``, at the contract's ``FaceMaskUV``
         channel on every mesh (empty maps pad up to it), which must be below 4: a face SDF needs
-        meshes with at most 3 UV maps. Outline shells are never written, toon or not.
+        meshes with at most 3 UV maps; and on each mesh with an ``alpha_attribute``, its value as
+        the u of UV map ``AlphaMask`` at the channel after (``AlphaUV``), which must be below 4
+        too, as must a highlight's UV map. Outline shells are never written, toon or not.
     :return: The manifest, with ``manifest_path``: ``format``, ``target``, ``name``, ``kind``,
         ``blender``, ``fps``, ``units``, ``axes``, ``files``, ``lods`` (each level's ``level``,
         ``ratio``, ``screen_size``, ``file`` and ``morph_targets``: the shape keys its meshes

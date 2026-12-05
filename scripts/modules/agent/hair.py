@@ -7,7 +7,8 @@
 """
 Anime hair from guides: a ribbon (a quad strip) or a clump (a tube of lens cross-section) along
 each guide curve, with the attributes a toon shader and a hair rig read, a check against the head,
-and a bone chain per strand.
+and a bone chain per strand; and its shading data for ``agent.toon``: angel-ring UVs and texture
+(``highlight_uvs``, ``highlight_texture``) and strand-tip alpha (``tip_alpha``).
 
 Guides come from a hair ``Curves`` object, a legacy curve object or point lists; each is followed
 through its points as Blender draws hair (Catmull-Rom) and cut into segments of about
@@ -22,7 +23,10 @@ __all__ = (
     "chains",
     "check",
     "guides",
+    "highlight_texture",
+    "highlight_uvs",
     "strands",
+    "tip_alpha",
 )
 
 import math
@@ -35,7 +39,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils.bvhtree import BVHTree
 
-from ._numbers import finite, shown
+from ._numbers import finite, number, shown, whole
 from ._result import returns
 
 Array = npt.NDArray[np.float64]
@@ -686,3 +690,235 @@ def chains(hair_obj: bpy.types.Object, armature_obj: bpy.types.Object, parent: s
         raise ValueError(f"{hair_obj.name!r} has no point attribute hair_root_distance: make it with hair.strands")
     return chains_from_strips(armature_obj, hair_obj, parent, root_attribute="hair_root_distance",
                               bones_per_chain=bones_per_chain, prefix=prefix, island_min_verts=3)
+
+
+# ---------------------------------------------------------------------------------------------
+# Shading data
+
+
+def _vector(name: str, value: object) -> Array:
+    """Three finite numbers, else an error naming ``name``."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise TypeError(f"{name} must be three numbers, not {shown(value)}")
+    items: Sequence[object] = value
+    if len(items) != 3:
+        raise ValueError(f"{name} must be three numbers, not {len(items)}")
+    return np.array([number(v, name) for v in items], dtype=np.float64)
+
+
+def _name(name: str, value: object) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string, not {shown(value)}")
+    if not value.strip():
+        raise ValueError(f"{name} must not be empty")
+    return value
+
+
+def highlight_uvs(
+    hair_obj: bpy.types.Object,
+    head_obj: bpy.types.Object | None = None,
+    *,
+    uv_map: str = "HighlightUV",
+    center: Sequence[float] | None = None,
+    up: Sequence[float] = (0.0, 0.0, 1.0),
+) -> str:
+    """
+    Angel-ring UVs: UV map ``uv_map`` on the hair, in which a band of rows of a texture
+    (``highlight_texture``) is one ring round the head across every strand. Round the centre
+    (``center``, else the world bounding-box centre of ``head_obj``, else of the hair), u is
+    the azimuth about ``up`` over one turn (0 along world +X, or +Y when ``up`` is along X,
+    a quarter turn toward ``up`` × that), and v the height along ``up``: 0 at the hair's lowest
+    point and 1 at its highest, so a row of the texture is a level ring. A face whose corners
+    straddle the turn's seam has those past it a turn on (u over 1; the texture repeats).
+
+    The map is added after the hair's others (the active and render maps stay as they were),
+    or rewritten when the hair has one of that name. Give the hair the ring with
+    ``agent.toon.setup(hair, highlight=<image>, highlight_uv=uv_map)``.
+
+    :param hair_obj: The hair mesh (``strands``' or any).
+    :param head_obj: Any object, whose bounding box's centre is the ring's.
+    :param uv_map: The UV map's name.
+    :param center: The ring's centre in world space; overrides ``head_obj``.
+    :param up: The ring's axis, in world space (any length but 0).
+    :return: ``uv_map``.
+    :raises TypeError: If ``hair_obj`` is not a mesh object or ``head_obj`` not an object, or
+        for an argument of the wrong type.
+    :raises ValueError: For an empty ``uv_map``, a ``center`` or ``up`` that is not three finite
+        numbers (``up`` of length 0), a hair that has no faces or no height along ``up``, or one
+        with no room for another UV map. Nothing is changed then.
+    """
+    hair = _mesh_object(hair_obj, "hair_obj")
+    if head_obj is not None and not isinstance(cast(object, head_obj), bpy.types.Object):
+        raise TypeError(f"head_obj must be an object or None, not {shown(head_obj)}")
+    name = _name("uv_map", uv_map)
+    axis = _vector("up", up)
+    if float(np.linalg.norm(axis)) == 0.0:
+        raise ValueError("up must not be (0, 0, 0)")
+    axis = axis / np.linalg.norm(axis)
+    if center is not None:
+        middle = _vector("center", center)
+    else:
+        boxed = head_obj if head_obj is not None else hair
+        corners = np.array([list(c) for c in boxed.bound_box], dtype=np.float64)
+        middle = _world(corners, boxed).mean(axis=0)
+    mesh = cast(bpy.types.Mesh, hair.data)
+    if not len(mesh.polygons):
+        raise ValueError(f"hair_obj: {hair.name!r} has no faces")
+    co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
+    mesh.vertices.foreach_get("co", co)
+    corner_verts = np.zeros(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corner_verts)
+    rel = _world(co.reshape(-1, 3), hair)[corner_verts] - middle
+    height = rel @ axis
+    span = float(height.max() - height.min())
+    if span <= 1e-9:
+        raise ValueError(f"hair_obj: {hair.name!r} has no height along up {tuple(up)}: v has nothing to spread over")
+    east = np.array([0.0, 1.0, 0.0]) if abs(float(axis[0])) > 0.9 else np.array([1.0, 0.0, 0.0])
+    east = east - float(east @ axis) * axis
+    east /= np.linalg.norm(east)
+    north = np.cross(axis, east)
+    u = (np.arctan2(rel @ north, rel @ east) / (2.0 * math.pi)) % 1.0
+    sides = np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", sides)
+    face = np.repeat(np.arange(len(sides)), sides)  # corners are stored face by face
+    high = np.full(len(sides), -np.inf)
+    np.maximum.at(high, face, u)
+    low = np.full(len(sides), np.inf)
+    np.minimum.at(low, face, u)
+    u = np.where(((high - low) > 0.5)[face] & (u < 0.5), u + 1.0, u)
+    uv = np.column_stack((u, (height - height.min()) / span))
+
+    layers = mesh.uv_layers
+    layer = layers.get(name)
+    if layer is None:
+        active = layers.active.name if layers.active is not None else None
+        layer = layers.new(name=name, do_init=False)
+        if layer is None:
+            raise ValueError(f"uv_map: {hair.name!r} has no room for another UV map")
+        if active is not None:
+            layers.active = layers[active]
+    layer.uv.foreach_set("vector", uv.astype(np.float32).ravel())
+    mesh.update()
+    return name
+
+
+def _smooth_step(edge: Array, half: float, v: Array) -> Array:
+    """0 below ``edge - half``, 1 above ``edge + half``, smoothly between (a step at ``half`` 0)."""
+    if half <= 0.0:
+        return (v >= edge).astype(np.float64)
+    t = np.clip((v - (edge - half)) / (2.0 * half), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+#: Strands ``highlight_texture`` breaks the band into, round u.
+_RING_STRANDS = 48
+
+
+def highlight_texture(
+    size: int = 256,
+    *,
+    band: tuple[float, float] = (0.62, 0.72),
+    softness: float = 0.15,
+    breakup: float = 0.5,
+    seed: int = 0,
+    filepath: str | None = None,
+) -> np.ndarray:
+    """
+    An angel-ring texture for ``highlight_uvs``' map: a grey band across it, white in its middle,
+    from row v = ``band[0]`` up to ``band[1]`` (v 0 at the bottom), its edges feathered over
+    ``softness`` of the band's height. Round u it is broken into 48 strands of random widths, each
+    a spike: the lower edge reaches down by up to ``breakup`` of the band's height at the
+    strand's middle, the upper edge dips by up to half that; the same for the same ``seed``, and
+    continuous across u's seam. ``agent.toon`` adds its red channel on lit pixels.
+
+    :param size: Width and height in pixels, 8 to 4096.
+    :param band: The band's lower and upper rows, as v from 0 to 1.
+    :param softness: The edges' feather, as a share of the band's height (0 to 1).
+    :param breakup: How far the strands reach, as a share of the band's height (0, a plain band,
+        to 1).
+    :param seed: Picks the strands.
+    :param filepath: Also save it here, as an 8-bit PNG of the values (not sRGB: a data image).
+    :return: RGBA float32, (size, size, 4), grey in RGB, alpha 1, bottom row first.
+    :raises TypeError: For an argument of the wrong type.
+    :raises ValueError: For a value out of range, naming it, or an empty ``filepath``.
+    """
+    pixels = whole(size, "size", low=8, high=4096)
+    if isinstance(band, (str, bytes)) or not isinstance(cast(object, band), Sequence) or len(band) != 2:
+        raise ValueError(f"band must be two rows (low, high), not {shown(band)}")
+    low, high = number(band[0], "band", low=0.0, high=1.0), number(band[1], "band", low=0.0, high=1.0)
+    if not low < high:
+        raise ValueError(f"band must go up, low to high, not {shown(band)}")
+    feather = number(softness, "softness", low=0.0, high=1.0)
+    reach = number(breakup, "breakup", low=0.0, high=1.0)
+    pick = whole(seed, "seed", low=-(2**63), high=2**63 - 1)
+    if filepath is not None:
+        _ = _name("filepath", filepath)
+
+    rng = np.random.default_rng(pick % 2**64)
+    widths = rng.uniform(0.5, 1.5, _RING_STRANDS)
+    starts = np.concatenate([[0.0], np.cumsum(widths)]) / widths.sum()
+    down, dip = rng.uniform(0.0, 1.0, _RING_STRANDS), rng.uniform(0.0, 1.0, _RING_STRANDS)
+    u = (np.arange(pixels) + 0.5) / pixels
+    strand = np.clip(np.searchsorted(starts, u, side="right") - 1, 0, _RING_STRANDS - 1)
+    across = (u - starts[strand]) / (starts[strand + 1] - starts[strand])
+    spike = 1.0 - np.abs(2.0 * across - 1.0)  # 0 at a strand's sides, 1 at its middle
+    tall = high - low
+    lower = low - reach * tall * down[strand] * spike
+    upper = high - 0.5 * reach * tall * dip[strand] * spike
+    v = ((np.arange(pixels) + 0.5) / pixels)[:, None]
+    half = 0.5 * feather * tall
+    grey = _smooth_step(lower[None, :], half, v) * (1.0 - _smooth_step(upper[None, :], half, v))
+    out = np.ones((pixels, pixels, 4), dtype=np.float32)
+    out[..., :3] = grey[..., None]
+    if filepath is not None:
+        image = bpy.data.images.new("_agent_highlight_texture", pixels, pixels, alpha=True)
+        try:
+            image.pixels.foreach_set(cast(Sequence[float], cast(object, out.ravel())))
+            image.filepath_raw = bpy.path.abspath(filepath)
+            image.file_format = 'PNG'
+            image.save()
+        finally:
+            bpy.data.images.remove(image)
+    return out
+
+
+def tip_alpha(hair_obj: bpy.types.Object, *, start: float = 0.75, name: str = "hair_alpha") -> str:
+    """
+    Strand-tip alpha: point float attribute ``name``, 1 along each strand up to ``start`` of the
+    way from root to tip (``hair_root_distance``) and falling linearly to 0 at the tip.
+    ``agent.toon.setup(hair, alpha_attribute=name)`` then cuts the hair where it is under 0.5 (the
+    outer half of the fall), in the toon view, EEVEE and the engine material, so tips taper
+    however wide the strand. An attribute of that name is rewritten.
+
+    :param start: Where the fall begins, as a share of the strand's length (0 to under 1).
+    :param name: The attribute's name.
+    :return: ``name``.
+    :raises TypeError: If ``hair_obj`` is not a mesh object, or for an argument of the wrong type.
+    :raises ValueError: For hair without the point float ``hair_root_distance`` (make it with
+        ``strands``), a ``start`` out of range, or an empty name or one the mesh needs for itself
+        (``position``, ``hair_root_distance``, ...). Nothing is changed then.
+    """
+    hair = _mesh_object(hair_obj, "hair_obj")
+    begin = number(start, "start", low=0.0)
+    if begin >= 1.0:
+        raise ValueError(f"start must be under 1, not {shown(start)}")
+    attribute = _name("name", name)
+    mesh = cast(bpy.types.Mesh, hair.data)
+    found = next((a for a in mesh.attributes if a.name == "hair_root_distance"), None)
+    if not isinstance(found, bpy.types.FloatAttribute) or found.domain != 'POINT':
+        raise ValueError(f"{hair.name!r} has no point float attribute hair_root_distance: make the hair with "
+                         "agent.hair.strands")
+    existing = next((a for a in mesh.attributes if a.name == attribute), None)
+    if attribute == "hair_root_distance" or (existing is not None and (existing.is_required or existing.is_internal)):
+        raise ValueError(f"name: {attribute!r} is an attribute {hair.name!r} needs for itself")
+    distance = np.zeros(len(found.data), dtype=np.float64)
+    found.data.foreach_get("value", distance)
+    alpha = np.clip((1.0 - distance) / (1.0 - begin), 0.0, 1.0)
+    if existing is not None and not (existing.data_type == 'FLOAT' and existing.domain == 'POINT'):
+        mesh.attributes.remove(existing)
+        existing = None
+    made = existing if existing is not None else mesh.attributes.new(attribute, 'FLOAT', 'POINT')
+    assert isinstance(made, bpy.types.FloatAttribute)
+    made.data.foreach_set("value", alpha.astype(np.float32))
+    mesh.update()
+    return attribute

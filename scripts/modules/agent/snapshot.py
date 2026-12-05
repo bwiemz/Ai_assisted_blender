@@ -299,7 +299,7 @@ def _render(
     if mode == "TOON":
         # agent.toon builds on this module, so it is loaded when first needed, not imported.
         toon = importlib.import_module(".toon", __package__)
-        buffer = _draw_gbuffer(objs, depsgraph, view_matrix, projection, size, (toon.FACE_ATTRIBUTE,))
+        buffer = _draw_gbuffer(objs, depsgraph, view_matrix, projection, size, toon.gbuffer_attributes(objs))
         np.minimum(depth, buffer.depth.ravel(), out=depth)
         shaded: np.ndarray = toon.shade(buffer) if light is None else toon.shade(buffer, light=light)
         return shaded, {}

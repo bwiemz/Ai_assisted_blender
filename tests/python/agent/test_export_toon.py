@@ -22,9 +22,10 @@ import bpy
 import numpy as np
 from agent import export
 
-SCALARS = {"ShadowSoftness", "SpecularSize", "Rim", "OutlineWidth", "RampCount", "SDFMirrorU", "FaceMaskUV"}
+SCALARS = {"ShadowSoftness", "SpecularSize", "Rim", "OutlineWidth", "RampCount", "SDFMirrorU", "FaceMaskUV",
+           "HighlightUV", "AlphaUV"}
 VECTORS = {"ShadowTint", "OutlineColor", "RampTint0", "RampTint1", "RampTint2", "RampTint3", "FaceForward", "FaceUp"}
-FLAGS = {"FaceSDF", "DrawOverHair", "OutlineFromVertexColor"}
+FLAGS = {"FaceSDF", "DrawOverHair", "OutlineFromVertexColor", "AlphaFromAttribute"}
 
 
 def saved_image(path: Path, colour: tuple[float, float, float, float], *, data: bool) -> bpy.types.Image:
@@ -95,7 +96,9 @@ class ToonExportTest(unittest.TestCase):
         self.assertEqual(set(contract["scalars"]), SCALARS)
         self.assertEqual(set(contract["vectors"]), VECTORS)
         self.assertEqual(contract["flags"], {"FaceSDF": True, "DrawOverHair": False,
-                                             "OutlineFromVertexColor": settings.outline_attribute is not None})
+                                             "OutlineFromVertexColor": settings.outline_attribute is not None,
+                                             "AlphaFromAttribute": False})
+        self.assertEqual((contract["scalars"]["HighlightUV"], contract["scalars"]["AlphaUV"]), (-1.0, -1.0))
         # Blender's front (-Y) is Unreal's +Y; widths are in centimetres.
         np.testing.assert_allclose(contract["vectors"]["FaceForward"], (0.0, 1.0, 0.0, 0.0), atol=1e-6)
         np.testing.assert_allclose(contract["vectors"]["FaceUp"], (0.0, 0.0, 1.0, 0.0), atol=1e-6)
@@ -256,6 +259,79 @@ class ToonExportTest(unittest.TestCase):
         self.assertEqual(data["materials"][f"AgentToon_{head.name}"]["view_correctives"], table)
         report = export.verify(manifest["manifest_path"])
         self.assertTrue(report["ok"], report["failed"])
+
+    def test_hair_highlight_and_alpha_in_the_export(self) -> None:
+        # Hair with an angel-ring highlight and tip alpha: its entry has the highlight's copy and UV
+        # channel, and the alpha in the u of a UV channel after the face mask's.
+        head, maps = self.head()
+        hair = agent.hair.strands([np.array([[x, 0.0, 0.3], [x, -0.05, 0.2], [x, -0.05, 0.1]]) for x in (-0.03, 0.0, 0.03)])
+        _ = agent.hair.highlight_uvs(hair)
+        _ = agent.hair.tip_alpha(hair)
+        hair_mesh = cast(bpy.types.Mesh, hair.data)
+        layers = [layer.name for layer in hair_mesh.uv_layers]
+        ring = saved_image(self.folder / "maps" / "ring.png", (0.5, 0.5, 0.5, 1.0), data=True)
+        _ = agent.toon.setup(hair, base_color=(0.1, 0.1, 0.1, 1.0), highlight=ring.name, alpha_attribute="hair_alpha")
+        out = self.folder / "hair"
+        manifest = export.export_asset([head, hair], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                       toon=True, lods=False)
+        data = json.loads((out / "Head.toon.json").read_text())
+        entry = data["materials"]["AgentToon_Hair"]
+        self.assertEqual(data["scalars"]["FaceMaskUV"], 2.0)  # after the hair's two maps
+        self.assertEqual((entry["scalars"]["HighlightUV"], entry["scalars"]["AlphaUV"]), (1.0, 3.0))
+        self.assertTrue(entry["flags"]["AlphaFromAttribute"])
+        self.assertEqual((data["scalars"]["HighlightUV"], data["scalars"]["AlphaUV"]), (-1.0, -1.0))  # the head's
+        self.assertFalse(data["flags"]["AlphaFromAttribute"])
+        copied = entry["textures"]["Highlight"]
+        self.assertFalse(copied["srgb"])
+        self.assertEqual((out / copied["file"]).read_bytes(), (self.folder / "maps" / "ring.png").read_bytes())
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+        self.assertEqual([layer.name for layer in hair_mesh.uv_layers], layers)  # the scene's hair as it was
+
+        corner_verts = np.empty(len(hair_mesh.loops), dtype=np.int32)
+        hair_mesh.loops.foreach_get("vertex_index", corner_verts)
+        alpha = np.empty(len(hair_mesh.vertices), dtype=np.float64)
+        cast(bpy.types.FloatAttribute, hair_mesh.attributes["hair_alpha"]).data.foreach_get("value", alpha)
+        _ = bpy.ops.import_scene.fbx(filepath=str(out / manifest["files"][0]["path"]))
+        imported = next(o for o in bpy.context.selected_objects if o.type == 'MESH' and o.name.startswith("Hair"))
+        data_in = cast(bpy.types.Mesh, imported.data)
+        self.assertEqual(data_in.uv_layers[3].name, agent.toon.ALPHA_UV)
+        uvs = np.empty(len(data_in.loops) * 2, dtype=np.float64)
+        data_in.uv_layers[3].uv.foreach_get("vector", uvs)
+        # The file's faces are triangles: the same values, on more corners.
+        np.testing.assert_allclose(np.unique(uvs[0::2].round(4)), np.unique(alpha[corner_verts].round(4)), atol=1e-4)
+
+    def test_hair_channels_stay_in_the_master_uv_channels(self) -> None:
+        # M_AgentToon reads UV channels 0-3: an alpha channel or a highlight map past them is refused.
+        head, maps = self.head()
+        hair = agent.hair.strands([np.array([[0.0, 0.0, 0.3], [0.0, -0.05, 0.1]])])
+        hair_mesh = cast(bpy.types.Mesh, hair.data)
+        _ = hair_mesh.uv_layers.new(name="A")
+        _ = agent.hair.highlight_uvs(hair)  # channel 2: the face mask goes in 3, the alpha would in 4
+        _ = agent.hair.tip_alpha(hair)
+        ring = saved_image(self.folder / "maps" / "ring.png", (0.5, 0.5, 0.5, 1.0), data=True)
+        look = {"base_color": (0.1, 0.1, 0.1, 1.0), "highlight": ring.name}
+        _ = agent.toon.setup(hair, {**look, "alpha_attribute": "hair_alpha"})
+        out = self.folder / "full"
+        with self.assertRaisesRegex(ValueError, "'Hair'.*alpha.*UV channel 4"):
+            _ = export.export_asset([head, hair], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                    toon=True, lods=False)
+        self.assertFalse(out.exists() and any(out.iterdir()))
+        # Alone it fits (channel 3), but an attribute removed after setup is named.
+        hair_mesh.attributes.remove(hair_mesh.attributes["hair_alpha"])
+        with self.assertRaisesRegex(ValueError, "alpha_attribute.*hair_alpha"):
+            _ = export.export_asset([hair], target="UE5", out_dir=str(out), name="Hair", textures=maps,
+                                    toon=True, lods=False)
+        # A highlight map in channel 4.
+        hair_mesh.uv_layers.remove(hair_mesh.uv_layers["HighlightUV"])
+        for extra in ("B", "C"):
+            _ = hair_mesh.uv_layers.new(name=extra)
+        _ = agent.hair.highlight_uvs(hair)
+        _ = agent.toon.setup(hair, look)
+        with self.assertRaisesRegex(ValueError, "'Hair'.*HighlightUV.*UV channel 4"):
+            _ = export.export_asset([hair], target="UE5", out_dir=str(out), name="Hair", textures=maps,
+                                    toon=True, lods=False)
+        self.assertFalse(out.exists() and any(out.iterdir()))
 
     def test_own_base_colour_kept(self) -> None:
         # A mesh whose base colour is an image of its own (an eye) keeps it in Unreal; one sharing
