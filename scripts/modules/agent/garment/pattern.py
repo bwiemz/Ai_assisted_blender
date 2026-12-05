@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ from mathutils import Vector
 from mathutils.geometry import delaunay_2d_cdt
 
 from .._numbers import finite, shown
+from ..parts import NAME_PATTERN, check_name, stamp
 from ..schema import suggest
 
 __all__ = (
@@ -333,7 +335,7 @@ def _triangulate(sampled: _Sampled, spacing: float, name: str) -> npt.NDArray[np
 
 
 def build_pattern(panels: Sequence[Panel], seams: Sequence[Seam] = (), *, edge_length: float = 0.015,
-                  name: str = "Garment") -> bpy.types.Object:
+                  name: str = "Garment", part: str | None = None) -> bpy.types.Object:
     """
     Mesh the panels into one garment object, laid flat in the XY plane (Z = 0), panels side by
     side as ``layout`` places them.
@@ -353,9 +355,13 @@ def build_pattern(panels: Sequence[Panel], seams: Sequence[Seam] = (), *, edge_l
       (the seam each pair belongs to), ``agent_pattern`` (the panels and seams as JSON; see
       ``pattern_of``) and ``agent_pattern_vertices`` (the vertex count the seams index into).
 
-    The object is linked into the active collection.
+    The object is linked into the active collection, every face in one part (``agent.parts``):
+    ``part``, or the garment's name as a part name (``Skirt`` -> ``skirt``; a side ending
+    ``_L``/``.L``/``_R``/``.R`` kept as ``_L``/``_R``, for a pair of sleeves), or ``garment`` when
+    the name makes none.
 
     :param edge_length: Target triangle side in metres.
+    :param part: The part; None takes it from ``name``.
     :raises ValueError: For a panel with fewer than 3 points, a point that is not finite, no
         area, a clockwise or self-crossing outline, two panels of one name, a seam naming an
         unknown panel, an edge out of range or empty, or a segment used by two seams.
@@ -364,6 +370,7 @@ def build_pattern(panels: Sequence[Panel], seams: Sequence[Seam] = (), *, edge_l
         raise ValueError(f"edge_length must be positive, not {shown(edge_length)}")
     if not panels:
         raise ValueError("no panels")
+    own_part = _garment_part(name) if part is None else check_name(part)
     by_name = _check(panels, seams)
     seam_counts = _seam_segments(panels, seams, by_name, edge_length)
     offsets = layout(panels)
@@ -410,6 +417,7 @@ def build_pattern(panels: Sequence[Panel], seams: Sequence[Seam] = (), *, edge_l
 
     obj = bpy.data.objects.new(name, mesh)
     bpy.context.collection.objects.link(obj)
+    _ = stamp(obj, own_part)
     all_ids = np.concatenate(panel_ids)
     for index, panel in enumerate(panels):
         group = obj.vertex_groups.new(name=panel.name)
@@ -436,6 +444,16 @@ def build_pattern(panels: Sequence[Panel], seams: Sequence[Seam] = (), *, edge_l
         "edge_length": edge_length,
     })
     return obj
+
+
+def _garment_part(name: object) -> str:
+    """The part a garment named ``name`` is in: its name as a part name, or ``garment``."""
+    text = name if isinstance(name, str) else ""
+    side = re.search(r"[._ ]([LRlr])$", text)
+    stem = text[:side.start()] if side else text
+    words = "_".join(re.findall(r"[a-z0-9]+", stem.lower()))
+    label = f"{words}_{side.group(1).upper()}" if side and words else words
+    return label if re.fullmatch(NAME_PATTERN, label) else "garment"
 
 
 def pattern_of(obj: bpy.types.Object) -> tuple[list[Panel], list[Seam]]:

@@ -410,6 +410,17 @@ def road_mesh(graph: RoadGraph, *, heightfield: Heightfield | None = None, sidew
     return made
 
 
+def _stamped(obj: bpy.types.Object, by_slot: Sequence[str], part: str | None,
+             created: Sequence[bpy.types.Material]) -> bpy.types.Object:
+    """``obj`` with its parts stamped (``_stamp_parts``); on a failure it and ``created`` are removed."""
+    try:
+        _stamp_parts(obj, by_slot, part)
+    except BaseException:
+        _remove([obj], created)
+        raise
+    return obj
+
+
 def _stamp_parts(obj: bpy.types.Object, by_slot: Sequence[str], part: str | None) -> None:
     """Put ``obj``'s faces in ``part``, or each in its material slot's part in ``by_slot``."""
     if part is not None:
@@ -741,12 +752,13 @@ def _length(line: Floats) -> float:
 
 def bridge(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 10.0, deck: float = 0.6,
            supports_every: float = 20.0, railing: bool = True, ground: Heightfield | None = None,
-           name: str = "Bridge") -> bpy.types.Object:
+           name: str = "Bridge", part: str | None = None) -> bpy.types.Object:
     """
     A bridge along ``path``: a deck ``width`` wide and ``deck`` deep swept along it (its top on the
     path), piers every ``supports_every`` metres between its ends down to the ground (or z = 0),
     and railings 1 m tall along both edges (``shapes.railing``). Material slots
     ``AgentCity_concrete`` (deck and piers) and ``AgentCity_metal`` (railings); world-aligned UVs.
+    Parts (``agent.parts``): ``deck`` (with the piers) and ``railing``, or every face ``part``.
 
     :param path: 3D points (world space) or a curve object; it must have two ends.
     :param width: The deck's width in metres.
@@ -756,6 +768,7 @@ def bridge(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float =
     :param railing: Add the railings.
     :param ground: The ground the piers stand on (``terrain.Heightfield``); None is z = 0.
     :param name: The object's name; Blender adds ``.001`` if it is taken.
+    :param part: Put every face in this one part instead.
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a path that loops or has two points in one place, sizes not over 0,
@@ -768,6 +781,7 @@ def bridge(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float =
     rails = flag(railing, "railing")
     sample = _sampler(_field(ground, "ground"))
     label = name_arg(name)
+    own_part = None if part is None else check_name(part)
     total = _length(line)
     if total / every > _MOST_PIECES:
         raise ValueError(f"supports_every: {every:g} m along {total:g} m is over {_MOST_PIECES} piers")
@@ -801,10 +815,11 @@ def bridge(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float =
     created: list[bpy.types.Material] = []
     try:
         specs = [("AgentCity_concrete", _COLOURS["concrete"]), ("AgentCity_metal", _COLOURS["metal"])]
-        return faces.finish(label, materials(specs, created), bpy.context.collection)
+        made = faces.finish(label, materials(specs, created), bpy.context.collection)
     except BaseException:
         _remove([], created)
         raise
+    return _stamped(made, ["deck", "railing"], own_part, created)
 
 
 def _adopt(faces: Faces, obj: bpy.types.Object, slot: int) -> None:
@@ -822,7 +837,8 @@ def _adopt(faces: Faces, obj: bpy.types.Object, slot: int) -> None:
 
 
 def rail(path: Sequence[Sequence[float]] | bpy.types.Object, *, gauge: float = 1.435, sleeper_spacing: float = 0.6,
-         ballast: bool = True, ground: Heightfield | None = None, name: str = "Rail") -> bpy.types.Object:
+         ballast: bool = True, ground: Heightfield | None = None, name: str = "Rail",
+         part: str | None = None) -> bpy.types.Object:
     """
     A railway track along ``path`` (the rails' foot, on the sleepers' tops): two flat-bottomed
     rails 0.172 m tall whose heads' inner faces are ``gauge`` apart, sleepers 2.6 x 0.25 x 0.2 m
@@ -838,6 +854,8 @@ def rail(path: Sequence[Sequence[float]] | bpy.types.Object, *, gauge: float = 1
     :param ballast: Add the ballast bed.
     :param ground: The ground the bed stands on (``terrain.Heightfield``); None makes it 0.5 m deep.
     :param name: The object's name; Blender adds ``.001`` if it is taken.
+    :param part: Put every face in this one part (``agent.parts``) instead of ``rail``, ``sleeper``
+        and ``ballast``, by material slot.
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a path that loops or has two points in one place, a gauge or spacing
@@ -850,6 +868,7 @@ def rail(path: Sequence[Sequence[float]] | bpy.types.Object, *, gauge: float = 1
     bed = flag(ballast, "ballast")
     field = _field(ground, "ground")
     label = name_arg(name)
+    own_part = None if part is None else check_name(part)
     total = _length(line)
     if total / spacing > _MOST_PIECES:
         raise ValueError(f"sleeper_spacing: {spacing:g} m along {total:g} m is over {_MOST_PIECES} sleepers")
@@ -874,10 +893,11 @@ def rail(path: Sequence[Sequence[float]] | bpy.types.Object, *, gauge: float = 1
     created: list[bpy.types.Material] = []
     try:
         specs = [(f"AgentRail_{slot}", _COLOURS[slot]) for slot in RAIL_SLOTS]
-        return faces.finish(label, materials(specs, created), bpy.context.collection)
+        made = faces.finish(label, materials(specs, created), bpy.context.collection)
     except BaseException:
         _remove([], created)
         raise
+    return _stamped(made, list(RAIL_SLOTS), own_part, created)
 
 
 def _ballast_step(field: Heightfield | None) -> float:

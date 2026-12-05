@@ -17,10 +17,13 @@ A mesh keeps its parts three ways, always in step:
   vertices, for modifiers and masks (a vertex on a border is in both parts' groups).
 
 Every writer here (:func:`stamp`, :func:`assign`, :func:`rename`, :func:`merge`, :func:`join`,
-:func:`transfer`) keeps the three in step and drops a part left with no faces. An attribute
-holding an id the table does not name is an error (ValueError naming ``agent_part``), never
-guessed at. The generators (shapes, kit pieces, buildings, roads, rocks, water, terrain,
-foliage, vehicles, decals) stamp their parts as they build.
+:func:`transfer`, :func:`carry`) keeps the three in step and drops a part left with no faces. An
+attribute holding an id the table does not name is an error (ValueError naming ``agent_part``),
+never guessed at. Blender's own copies (a bmesh copy into a new mesh, ``new_from_object``, a
+join, a Boolean) keep the attribute but not the table: code that copies faces into another
+mesh names them with :func:`carry`. The generators (shapes, kit pieces, buildings, roads,
+bridges, rails, rocks, water, terrain, foliage, vehicles, decals, hair, garments and their
+details, eyes, the head template) stamp their parts as they build.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ __all__ = (
     "PART_ATTRIBUTE",
     "TABLE_PROPERTY",
     "assign",
+    "carry",
     "check_name",
     "faces_of",
     "has_parts",
@@ -157,10 +161,8 @@ def _corners(mesh: bpy.types.Mesh) -> tuple[Ints, Ints]:
     """Each corner's vertex, and each corner's face."""
     verts = np.zeros(len(mesh.loops), dtype=np.int32)
     mesh.loops.foreach_get("vertex_index", verts)
-    starts, totals = _ranges(mesh)
-    faces = np.zeros(len(mesh.loops), dtype=np.int64)
-    for face, (start, total) in enumerate(zip(starts.tolist(), totals.tolist(), strict=True)):
-        faces[start:start + total] = face
+    _starts, totals = _ranges(mesh)
+    faces = np.repeat(np.arange(len(totals), dtype=np.int64), totals)  # a mesh's faces own its corners in order
     return verts.astype(np.int64), faces
 
 
@@ -240,7 +242,8 @@ def stamp(obj: bpy.types.Object, name: str, faces: Sequence[int] | npt.NDArray[A
     chosen = np.arange(count, dtype=np.int64) if faces is None else _faces(faces, count)
     if chosen.size == 0:
         raise ValueError(f"faces: part {label!r} needs at least one face")
-    ids, table = _read(mesh)
+    # Every face anew: ids copied in without their table (see carry) are overwritten, not read.
+    ids, table = (np.zeros(count, dtype=np.int64), _table(mesh)) if faces is None else _read(mesh)
     pid = next((p for p, (n, _) in table.items() if n == label), _next_id(table))
     old_kind = table.get(pid, ("", ""))[1]
     ids[chosen] = pid
@@ -495,10 +498,54 @@ def join(objects: Sequence[bpy.types.Object], *, name: str | None = None) -> bpy
         if mesh.users == 0:
             bpy.data.meshes.remove(mesh)
     joined = _mesh(first)
-    _ = _write(first, joined, _ids(joined), merged)
+    if merged or _attribute(joined) is not None:
+        _ = _write(first, joined, _ids(joined), merged)
     if name is not None:
         first.name = name
     return first
+
+
+def carry(source: bpy.types.Mesh, target: bpy.types.Object,
+          faces: Sequence[int] | npt.NDArray[Any] | None = None) -> None:
+    """
+    Name the parts of faces copied from mesh ``source`` into mesh object ``target``: a bmesh
+    copy into a new mesh, ``new_from_object``, a join or a Boolean keeps the ``agent_part`` ids but
+    not ``source``'s table. ``faces`` (every face when None) hold ``source``'s ids; they join
+    ``target``'s parts as :func:`join` merges them (a name both have becomes one part), and the
+    other faces keep ``target``'s own. Nothing is done when ``target`` has no ``agent_part``.
+
+    :param source: The mesh the faces were copied from, its table intact.
+    :param target: The mesh object holding the copies.
+    :param faces: The copied faces: indices, a mask of every face, or None for all.
+    :raises ValueError: When a copied face holds an id ``source``'s table does not name, or a face
+        of ``target``'s own one its table does not (naming ``agent_part``).
+    """
+    if not isinstance(cast(object, source), bpy.types.Mesh):  # MCP callers send any JSON type
+        raise TypeError(f"source must be a mesh, not {shown(source)}")
+    mesh = _mesh(target, "target")
+    if _attribute(mesh) is None:
+        return
+    ids = _ids(mesh)
+    copied = np.ones(len(ids), dtype=np.bool_)
+    if faces is not None:
+        copied[:] = False
+        copied[_faces(faces, len(ids))] = True
+    theirs = _table(source)
+    merged: Table = {} if faces is None else _table(mesh)
+    for where, table, owner in ((copied, theirs, source.name), (~copied, merged, mesh.name)):
+        unnamed = sorted(set(np.unique(ids[where]).tolist()) - set(table) - {0})
+        if unnamed:
+            raise ValueError(f"{PART_ATTRIBUTE} on {mesh.name!r} holds part ids {unnamed} that {TABLE_PROPERTY} "
+                             f"of {owner!r} does not name: the table and the attribute disagree")
+    numbers = {n: p for p, (n, _) in merged.items()}
+    remap = np.zeros(max(theirs, default=0) + 1, dtype=np.int64)
+    for pid, (part, kind) in theirs.items():
+        if part not in numbers:
+            numbers[part] = _next_id(merged)
+            merged[numbers[part]] = (part, kind)
+        remap[pid] = numbers[part]
+    ids[copied] = remap[ids[copied]]
+    _ = _write(target, mesh, ids, merged)
 
 
 @returns("parts", "assigned", "unassigned")

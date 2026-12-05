@@ -42,6 +42,7 @@ from ..checkpoint import RolledBack, transaction
 from ..hardsurface import chamfer
 from ..insert import MODES as INSERT_MODES
 from ..insert import place
+from ..parts import assign, check_name, stamp
 from ..shapes import lathe
 from ..shapes.core import Grid, Layout, add_grid, sweep_rows
 from ..texture._png import write_png
@@ -72,7 +73,7 @@ _MOST_PLEATS = 512
 _MOST_SEGMENTS = 64
 _MOST_ROWS = 1024
 _MOST_WAVES = 100_000
-_FRILL_ARGS = ("waves", "amplitude", "gather", "rows", "name")
+_FRILL_ARGS = ("waves", "amplitude", "gather", "rows", "name", "part")
 _SMOOTH = 30.0  # degrees: a ribbon's profile corners turn more, so they are sharp
 _KNOT = 0.1  # a bow's knot half-width, as a share of its width
 _TEARDROP = 4.0 / (3.0 * math.sqrt(3.0))  # the largest value of sin(t) sin(t / 2)
@@ -94,11 +95,12 @@ class _Frill:
     gather: float
     rows: int
     name: str
+    part: str | None = None
 
 
 def pleated_skirt(waist: float = 0.68, hip: float = 0.92, length: float = 0.45, *, pleats: int = 16,
                   depth: float = 0.025, kind: str = "KNIFE", flare: float = 0.2, segments_per_pleat: int = 4,
-                  rows: int = 12, name: str = "PleatedSkirt") -> bpy.types.Object:
+                  rows: int = 12, name: str = "PleatedSkirt", part: str | None = None) -> bpy.types.Object:
     """
     A pleated skirt: a loft of zig-zag rings from the waist (z = 0) down to the hem
     (z = ``-length``), round the Z axis, its front toward -Y.
@@ -121,6 +123,7 @@ def pleated_skirt(waist: float = 0.68, hip: float = 0.92, length: float = 0.45, 
     :param segments_per_pleat: Vertices a ``BOX`` pleat, at least 3.
     :param rows: Rings below the waist, evenly spaced (the mesh has ``rows + 1``).
     :param name: The object's and mesh's name; Blender adds ``.001`` and so on when it is taken.
+    :param part: The part (``agent.parts``) its faces are in; None is ``pleats``.
     :return: A new mesh object of quads in the active collection, smooth shaded with its folds
         marked sharp, with the face int attribute ``pleat_index`` (0 to ``pleats - 1``,
         counter-clockwise from the front, seen from above), the vertex group ``waist`` (the top
@@ -142,6 +145,7 @@ def pleated_skirt(waist: float = 0.68, hip: float = 0.92, length: float = 0.45, 
     segments = whole(segments_per_pleat, "segments_per_pleat", low=3 if fold == "BOX" else 2, high=_MOST_SEGMENTS)
     rings = whole(rows, "rows", low=1, high=_MOST_ROWS)
     label = _name(name)
+    own_part = _part(part, "pleats")
     down = np.linspace(0.0, drop, rings + 1)
     outer = _outer_radius(down, round_waist, round_hip, drop, widen)
     narrowest = float(outer.min())
@@ -184,12 +188,14 @@ def pleated_skirt(waist: float = 0.68, hip: float = 0.92, length: float = 0.45, 
         assert isinstance(sharp, bpy.types.BoolAttribute)
         sharp.data.foreach_set("value", (ends[:, 0] == ends[:, 1]) & fold_line[ends[:, 0]])
         obj.vertex_groups.new(name="waist").add(range(columns), 1.0, 'REPLACE')
+        _ = stamp(obj, own_part)
 
     return _quads_object(label, co.reshape(-1, 3), quads, uv, dress)
 
 
 def frill(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 0.04, waves: int | None = None,
-          amplitude: float = 0.012, gather: float = 1.6, rows: int = 3, name: str = "Frill") -> bpy.types.Object:
+          amplitude: float = 0.012, gather: float = 1.6, rows: int = 3, name: str = "Frill",
+          part: str | None = None) -> bpy.types.Object:
     """
     A frill: a strip sewn straight along ``path`` and hanging ``width`` down from it (straight
     down, square to the path), its free edge waving ``waves`` times from side to side.
@@ -205,6 +211,7 @@ def frill(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 
         ``waves``.
     :param rows: Bands of quads from the sewn edge to the free edge.
     :param name: The object's and mesh's name; Blender adds ``.001`` and so on when it is taken.
+    :param part: The part (``agent.parts``) its faces are in; None is ``frill``.
     :return: A new mesh object of quads in the active collection: ``rows + 1`` lines of vertices
         from the sewn edge out, each following the path (8 vertices a wave, and one on each of the
         path's corners). Its faces face the right of the path seen from above (outward round a
@@ -218,7 +225,8 @@ def frill(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 
         distinct points or its object's edges do not make one chain, the frill would have over
         1,000,000 vertices (too many waves or rows for the path), or ``name`` is empty.
     """
-    settings = _settings(width=width, waves=waves, amplitude=amplitude, gather=gather, rows=rows, name=name)
+    settings = _settings(width=width, waves=waves, amplitude=amplitude, gather=gather, rows=rows, name=name,
+                         part=part)
     points, closed = _path(path)
     drop = np.broadcast_to(np.array([0.0, 0.0, -1.0]), points.shape)
     return _strip(settings, points, closed, drop, None)
@@ -236,8 +244,8 @@ def ruffle_on_edge(garment_obj: bpy.types.Object, *, boundary: str = "HEM", widt
     :param boundary: ``HEM``: the open edge loop lowest on average (a hem, a cuff); ``TOP``: the
         highest (a waist, a neckline).
     :param width: From the sewn edge to the free edge in metres.
-    :param frill_args: ``waves``, ``amplitude``, ``gather``, ``rows`` and ``name`` as ``frill``
-        takes them; ``name`` is ``"Ruffle"`` when not given.
+    :param frill_args: ``waves``, ``amplitude``, ``gather``, ``rows``, ``name`` and ``part`` as
+        ``frill`` takes them; ``name`` is ``"Ruffle"`` and ``part`` ``ruffle`` when not given.
     :return: The ruffle, a new mesh object as ``frill`` makes it.
     :raises TypeError: If ``garment_obj`` is not a mesh object, ``frill_args`` holds a name
         ``frill`` does not take, or an argument has the wrong type.
@@ -247,7 +255,7 @@ def ruffle_on_edge(garment_obj: bpy.types.Object, *, boundary: str = "HEM", widt
     unknown = sorted(set(frill_args) - set(_FRILL_ARGS))
     if unknown:
         raise TypeError(f"ruffle_on_edge takes no argument {unknown[0]!r} (frill_args: {', '.join(_FRILL_ARGS)})")
-    settings = _settings(width=width, **{"name": "Ruffle", **frill_args})  # pyright: ignore[reportArgumentType]
+    settings = _settings(width=width, **{"name": "Ruffle", **frill_args}, default_part="ruffle")  # pyright: ignore[reportArgumentType]
     edge = _choice(boundary, "boundary", BOUNDARIES)
     garment = _mesh_object(garment_obj, "garment_obj")
     with ExitStack() as cleanup:
@@ -257,12 +265,18 @@ def ruffle_on_edge(garment_obj: bpy.types.Object, *, boundary: str = "HEM", widt
 
 
 def _settings(*, width: float = 0.04, waves: int | None = None, amplitude: float = 0.012, gather: float = 1.6,
-              rows: int = 3, name: str = "Frill") -> _Frill:
+              rows: int = 3, name: str = "Frill", part: str | None = None, default_part: str = "frill") -> _Frill:
     """A frill's settings, checked: the keywords ``frill`` takes after its path."""
     return _Frill(width=number(width, "width", low=0.0, above=True),
                   waves=None if waves is None else whole(waves, "waves", low=1, high=_MOST_WAVES),
                   amplitude=number(amplitude, "amplitude", low=0.0), gather=number(gather, "gather", low=1.0),
-                  rows=whole(rows, "rows", low=1, high=_MOST_ROWS), name=_name(name))
+                  rows=whole(rows, "rows", low=1, high=_MOST_ROWS), name=_name(name),
+                  part=_part(part, default_part))
+
+
+def _part(value: str | None, default: str) -> str:
+    """The part (``agent.parts``) a detail's faces go in: ``value``, checked, or ``default``."""
+    return default if value is None else check_name(value)
 
 
 def _name(value: object) -> str:
@@ -576,6 +590,7 @@ def _strip(settings: _Frill, points: Floats, closed: bool, drop: Floats, lift: F
 
     def dress(obj: bpy.types.Object, _mesh: bpy.types.Mesh) -> None:
         obj.vertex_groups.new(name="sewn").add(range(samples), 1.0, 'REPLACE')
+        _ = stamp(obj, settings.part or "frill")
 
     return _quads_object(settings.name, co.reshape(-1, 3), quads, uv, dress)
 
@@ -637,7 +652,7 @@ def _gone(obj: bpy.types.Object | None) -> None:
 
 def bow(location: Sequence[float], *, width: float = 0.08, loop_height: float = 0.04, tails: int = 2,
         tail_length: float = 0.06, thickness: float = 0.006, normal: Sequence[float] = (0.0, -1.0, 0.0),
-        up: Sequence[float] = (0.0, 0.0, 1.0), name: str = "Bow") -> bpy.types.Object:
+        up: Sequence[float] = (0.0, 0.0, 1.0), name: str = "Bow", part: str | None = None) -> bpy.types.Object:
     """
     A ribbon bow centred on ``location``: two loops, a knot wrapped round their middle and tails
     hanging from it, mirror-symmetric across the plane of ``up`` and ``normal``.
@@ -656,6 +671,7 @@ def bow(location: Sequence[float], *, width: float = 0.08, loop_height: float = 
     :param normal: The way the bow faces (its front).
     :param up: The bow's up, made square to ``normal``; it must not lie along it.
     :param name: The object's and mesh's name; Blender adds ``.001`` and so on when it is taken.
+    :param part: The part (``agent.parts``) its faces are in; None is ``bow``.
     :return: A new mesh object in the active collection, smooth shaded with the ribbon's edges
         sharp, its UVs in ``UVMap`` as ``agent.shapes.sweep`` lays them: each ribbon a strip in
         metres, side by side.
@@ -685,6 +701,7 @@ def bow(location: Sequence[float], *, width: float = 0.08, loop_height: float = 
         raise ValueError(f"up must not lie along normal ({shown(normal)}), not {shown(up)}")
     rise /= np.linalg.norm(rise)
     label = _name(name)
+    own_part = _part(part, "bow")
 
     # Built across x (right), up y and out z (front), then turned into place.
     x_axis, y_axis, z_axis = np.eye(3)
@@ -731,14 +748,17 @@ def bow(location: Sequence[float], *, width: float = 0.08, loop_height: float = 
         for grid in grids:
             add_grid(bm, grid, layout, 1.0, _SMOOTH)
         bmesh.ops.transform(bm, matrix=frame, verts=list(bm.verts))
-        return _new_object(label, bm.to_mesh)
+        def dress(obj: bpy.types.Object, _mesh: bpy.types.Mesh) -> None:
+            _ = stamp(obj, own_part)
+
+        return _new_object(label, bm.to_mesh, dress)
     finally:
         bm.free()
 
 
 def belt(body_obj: bpy.types.Object, *, height: float, width: float = 0.04, thickness: float = 0.004,
          offset: float = 0.003, buckle: str | None = "RECT", forward: Sequence[float] = (0.0, -1.0, 0.0),
-         name: str = "Belt") -> bpy.types.Object:
+         name: str = "Belt", part: str | None = None) -> bpy.types.Object:
     """
     A belt round a body at world height ``height``: a strap ``width`` tall and ``thickness`` thick
     whose inside follows the body's outer outline there, ``offset`` off it, with a buckle in front.
@@ -756,6 +776,8 @@ def belt(body_obj: bpy.types.Object, *, height: float, width: float = 0.04, thic
         where the outline reaches furthest along ``forward``.
     :param forward: The belt's front, laid level; it must not point straight up or down.
     :param name: The object's and mesh's name; Blender adds ``.001`` and so on when it is taken.
+    :param part: Put every face in this part (``agent.parts``) instead of ``belt`` (the strap)
+        and ``buckle``.
     :return: A new mesh object in the active collection with the vertex groups ``strap`` and
         ``buckle`` (empty without a buckle), the strap's UVs in ``UVMap`` (metres, as
         ``agent.shapes.sweep`` lays them) and the buckle's projected from its front beside them.
@@ -777,6 +799,7 @@ def belt(body_obj: bpy.types.Object, *, height: float, width: float = 0.04, thic
         raise ValueError(f"forward must point to the side, not straight up or down: {shown(forward)}")
     ahead /= np.linalg.norm(ahead)
     label = _name(name)
+    own_part = _part(part, "belt")
     with ExitStack() as cleanup:
         mesh, matrix = evaluated_mesh(body, bpy.context.evaluated_depsgraph_get(), cleanup)
         co = world_positions(mesh, matrix)
@@ -802,13 +825,13 @@ def belt(body_obj: bpy.types.Object, *, height: float, width: float = 0.04, thic
     centre = np.array([front[0], front[1], level]) + thick * ahead
 
     bm = bmesh.new()
-    part: bpy.types.Object | None = None
+    clasp: bpy.types.Object | None = None
     try:
         add_grid(bm, Grid(rows, closed_profile=True, closed_path=True), Layout(), 1.0, _SMOOTH)
         strap_verts, strap_faces = len(bm.verts), len(bm.faces)
         if kind is not None:
-            part = _buckle(kind, centre, ahead, strap, thick)
-            baked = bpy.data.meshes.new_from_object(part.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+            clasp = _buckle(kind, centre, ahead, strap, thick)
+            baked = bpy.data.meshes.new_from_object(clasp.evaluated_get(bpy.context.evaluated_depsgraph_get()))
             try:
                 bm.from_mesh(baked)
             finally:
@@ -821,15 +844,19 @@ def belt(body_obj: bpy.types.Object, *, height: float, width: float = 0.04, thic
             held = obj.vertex_groups.new(name="buckle")
             if total > strap_verts:
                 held.add(range(strap_verts, total), 1.0, 'REPLACE')
+            if part is not None:
+                _ = stamp(obj, own_part)
+            else:
+                _ = assign(obj, ["belt"] * strap_faces + ["buckle"] * (len(obj.data.polygons) - strap_faces))  # pyright: ignore[reportOptionalMemberAccess, reportAttributeAccessIssue]
 
         return _new_object(label, bm.to_mesh, dress)
     finally:
         bm.free()
-        _gone(part)
+        _gone(clasp)
 
 
 def buttons(target: bpy.types.Object, points: Sequence[Sequence[float]], *, radius: float = 0.006,
-            holes: int = 4, mode: str = "JOIN", name: str = "Buttons") -> bpy.types.Object:
+            holes: int = 4, mode: str = "JOIN", name: str = "Buttons", part: str | None = None) -> bpy.types.Object:
     """
     Buttons on ``target``: a turned (lathe) button with ``holes`` sewing holes, put with
     ``agent.insert.place`` at the surface point nearest each of ``points``, standing on the
@@ -844,6 +871,8 @@ def buttons(target: bpy.types.Object, points: Sequence[Sequence[float]], *, radi
         target (each its own insert id in the face attribute ``agent_insert``); ``SEPARATE`` makes
         one new object of them all, named ``name`` and parented to the target.
     :param name: The ``SEPARATE`` object's name (other modes do not use it).
+    :param part: The part (``agent.parts``) the buttons' faces are in, in the target or the
+        ``SEPARATE`` object; None is ``button``.
     :return: The object now holding the buttons: the target, or the new ``SEPARATE`` object.
     :raises TypeError: If ``target`` is not a mesh object or an argument has the wrong type.
     :raises ValueError: If ``points`` is empty or a point is not three finite numbers,
@@ -860,16 +889,18 @@ def buttons(target: bpy.types.Object, points: Sequence[Sequence[float]], *, radi
         raise ValueError("holes must be 0 or 2 to 8, not 1: a single hole would run down the button's axis")
     how = _choice(mode, "mode", INSERT_MODES)
     label = _name(name)
+    own_part = _part(part, "button")
     if surface.mode != 'OBJECT':
         raise ValueError(f"target: {surface.name!r} is in {surface.mode.lower()} mode: leave it first")
     try:
         with transaction():
-            part = _button(size, count)
+            button = _button(size, count)
             try:
-                held = [place(surface, part, point, offset=_BUTTON_LIFT, mode=how,
+                _ = stamp(button, own_part)  # the inserts carry it into the target
+                held = [place(surface, button, point, offset=_BUTTON_LIFT, mode=how,
                                      name=label if how == "SEPARATE" else None)["object"] for point in spots.tolist()]
             finally:
-                _gone(part)
+                _gone(button)
             if how != "SEPARATE":
                 return surface
             made = [bpy.data.objects[holder] for holder in held]
@@ -880,7 +911,8 @@ def buttons(target: bpy.types.Object, points: Sequence[Sequence[float]], *, radi
 
 
 def lace(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 0.03, pattern: str = "SCALLOP",
-         texture_size: int = 512, filepath: str | None = None, name: str = "Lace") -> bpy.types.Object:
+         texture_size: int = 512, filepath: str | None = None, name: str = "Lace",
+         part: str | None = None) -> bpy.types.Object:
     """
     Lace trim along ``path``: a strip ``width`` broad hanging from it as ``frill`` hangs (without
     waves), cut by an alpha-clipped lace texture drawn here.
@@ -894,6 +926,7 @@ def lace(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 0
         without one the image is packed into the blend file.
     :param name: The object's, mesh's, material's and image's name; Blender adds ``.001`` and so
         on when it is taken.
+    :param part: The part (``agent.parts``) its faces are in; None is ``lace``.
     :return: A new mesh object in the active collection with the vertex group ``sewn`` and UVs in
         ``UVMap``: u counts pattern repeats along the path, v runs from 1 at the sewn edge to 0 at
         the free edge. Its material shows the texture (white thread, alpha where the lace is), cut
@@ -913,7 +946,8 @@ def lace(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 0
     label = _name(name)
     points, closed = _path(path)
     pixels = _lace_pixels(kind, size)
-    settings = _Frill(width=across, waves=None, amplitude=0.0, gather=1.0, rows=1, name=label)
+    settings = _Frill(width=across, waves=None, amplitude=0.0, gather=1.0, rows=1, name=label,
+                      part=_part(part, "lace"))
     drop = np.broadcast_to(np.array([0.0, 0.0, -1.0]), points.shape)
     image: bpy.types.Image | None = None
     material: bpy.types.Material | None = None

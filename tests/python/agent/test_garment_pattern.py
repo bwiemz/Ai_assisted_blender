@@ -16,7 +16,7 @@ from typing import Any, override
 import bpy
 import numpy as np
 import numpy.typing as npt
-from agent import garment
+from agent import garment, parts
 from agent.garment import Panel, Seam
 
 Floats = npt.NDArray[np.float64]
@@ -139,7 +139,7 @@ class PatternTest(unittest.TestCase):
         self.assertLessEqual(float(uv.max()), 1.0 + 1e-6)
         self.assertGreaterEqual(float(uv.min()), -1e-6)
         groups = {group.name for group in obj.vertex_groups}
-        self.assertEqual(groups, {p.name for p in panels})
+        self.assertEqual(groups, {p.name for p in panels} | {f"{parts.GROUP_PREFIX}garment"})  # and its part's
 
     def test_bad_panels(self) -> None:
         square = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))

@@ -25,6 +25,8 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from ..parts import assign, check_name, stamp
+
 __all__ = (
     "LANDMARKS",
     "TEMPLATE_ID",
@@ -456,7 +458,7 @@ def _subdivided(obj: bpy.types.Object, levels: int) -> bpy.types.Mesh:
     return mesh
 
 
-def anime_head(*, name: str = "AnimeHead", subdivisions: int = 1) -> bpy.types.Object:
+def anime_head(*, name: str = "AnimeHead", subdivisions: int = 1, part: str | None = None) -> bpy.types.Object:
     """
     Create the anime head template: an all-quad head and neck with edge loops for animation.
 
@@ -468,14 +470,18 @@ def anime_head(*, name: str = "AnimeHead", subdivisions: int = 1) -> bpy.types.O
     Carries: ``obj["agent_template"] = "anime_head_v1"``; ``obj["agent_landmarks"]`` (name ->
     vertex index, names in ``LANDMARKS``); vertex groups ``VERTEX_GROUPS``; UV map "UVMap" (the
     face projected from the front on the right half, the rest unwrapped around the head with
-    the seam at the back, the cap top left).
+    the seam at the back, the cap top left); parts (``agent.parts``) ``face``, ``ear_L`` and
+    ``ear_R`` (the faces of those vertex groups), ``neck`` (below 2 cm under the chin) and
+    ``head`` (the rest).
 
     :param name: Object and mesh name.
     :param subdivisions: Catmull-Clark levels applied to the cage (0 = the cage, about 1,200
         quads; each level multiplies the faces by 4).
+    :param part: Put every face in this one part instead.
     """
     if not 0 <= subdivisions <= 4:
         raise ValueError(f"subdivisions must be between 0 and 4, not {subdivisions}")
+    own_part = None if part is None else check_name(part)
     mesh, landmarks, groups = _cage_mesh(name)
     obj = bpy.data.objects.new(name, mesh)
     try:
@@ -500,6 +506,10 @@ def anime_head(*, name: str = "AnimeHead", subdivisions: int = 1) -> bpy.types.O
             moved = np.linalg.norm(_co(mesh)[:cage_count] - cage_co, axis=1)
             if float(moved.max()) > 0.02:
                 raise RuntimeError("subdivision reordered the cage vertices; landmarks would be wrong")
+        if own_part is not None:
+            _ = stamp(obj, own_part)
+        else:
+            _ = assign(obj, _head_parts(obj))
     except BaseException:
         bpy.data.objects.remove(obj)
         if mesh.users == 0:
@@ -508,6 +518,34 @@ def anime_head(*, name: str = "AnimeHead", subdivisions: int = 1) -> bpy.types.O
     obj["agent_template"] = TEMPLATE_ID
     obj["agent_landmarks"] = dict(landmarks)
     return obj
+
+
+def _head_parts(obj: bpy.types.Object) -> list[str]:
+    """Each face's part on the template head: the group most of its weight is in, else by height."""
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    regions = ("ear_L", "ear_R", "face")
+    index = {obj.vertex_groups[name].index: k for k, name in enumerate(regions)}
+    weights = np.zeros((len(regions), len(mesh.vertices)))
+    for vertex in mesh.vertices:
+        for element in vertex.groups:
+            k = index.get(element.group)
+            if k is not None:
+                weights[k, vertex.index] = element.weight
+    corners = np.zeros(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", corners)
+    totals = np.zeros(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("loop_total", totals)
+    owner = np.repeat(np.arange(len(totals)), totals)  # each corner's face
+
+    def mean(values: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        return np.bincount(owner, weights=values[corners], minlength=len(totals)) / totals
+
+    height = mean(_co(mesh)[:, 2])
+    found = np.where(height < ROW_Z[2], "neck", "head").astype(object)
+    for k in reversed(range(len(regions))):  # the ears before the face
+        found[mean(weights[k]) > 0.5] = regions[k]
+    return [str(label) for label in found]
 
 
 def _co(mesh: bpy.types.Mesh) -> npt.NDArray[np.float64]:

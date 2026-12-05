@@ -47,6 +47,7 @@ from ._images import data_image, keep
 from ._numbers import finite, number, shown, whole
 from ._outline import outline_off
 from ._result import returns
+from .parts import assign, check_name
 from .texture._png import write_png
 from .texture.mesh_maps import evaluated_mesh, texel_samples, world_positions
 
@@ -61,6 +62,10 @@ _DENSE = 16  # Catmull-Rom samples per guide segment, before the even resampling
 #: The most segments one ``strands`` call cuts its guides into (a units slip, not a hair set).
 _MOST_SEGMENTS = 1_000_000
 _MOST_SIDES = 64  # a clump's most corners around
+_BANGS = 40.0  # degrees either side of the face's forward direction: bangs (above the eyes)
+_BACK = 140.0  # degrees from forward and beyond: the back; between the two, the sides
+_AHOGE = 20.0  # degrees from the crown: a strand rising from there is an ahoge
+_HEAD_LANDMARKS = ("ear_top_L", "ear_top_R", "eye_top_L", "eye_top_R", "nose_tip", "crown")
 
 
 def _number(name: str, value: object, *, low: float | None = None, above: float | None = None) -> float:
@@ -457,6 +462,7 @@ def strands(
     tiles: tuple[int, int] = (1, 1),
     seed: int = 0,
     name: str = "Hair",
+    part: str | None = None,
 ) -> bpy.types.Object:
     """
     A hair mesh with one strand along each guide, in world space (the object at the identity,
@@ -483,6 +489,15 @@ def strands(
     (around a clump); with ``tiles=(columns, rows)`` each strand is put in one tile, picked by ``seed``
     (the same every run). For clean cel shading: ``normals.from_proxy(hair, "ELLIPSOID")``.
 
+    Parts (``agent.parts``), by where each strand's root lies round the head's up axis:
+    ``hair_bangs`` within 40 degrees of the face's forward direction and above the eyes,
+    ``hair_side_L`` and ``hair_side_R`` (the character's left and right) beyond that to 140
+    degrees (or in front, below the eyes), ``hair_back`` the rest, and ``hair_ahoge`` a strand
+    rising from within 20 degrees of the crown. The head is the scalp's ``agent_landmarks``
+    (``retopo.anime_head``'s: the ears, eyes, nose tip and crown); without them, the head bone of
+    the armature deforming or parenting the scalp (a bone named ``head``: its middle, pointing
+    up, the armature facing -Y); without that, the guides' middle, +Z up and -Y forward.
+
     :param guides: Guides as ``guides`` takes them (an object or point lists).
     :param width: Width at the root, metres (``width_profile`` scales it).
     :param width_profile: Width factors spread evenly from root to tip (linear between); all
@@ -495,6 +510,7 @@ def strands(
     :param offset: How far out of the scalp the strands stay, metres.
     :param tiles: Tiles (columns, rows) of a hair texture to spread the strands over.
     :param seed: Picks each strand's tile.
+    :param part: Put every strand in this one part instead.
     :return: The new mesh object.
     :raises TypeError: For guides ``guides`` refuses, a scalp that is not a mesh object, or a seed
         that is not an int.
@@ -526,6 +542,7 @@ def strands(
         raise ValueError(f"name must be a non-empty string, not {name!r}")
     if scalp is not None:
         _mesh_object(scalp, "scalp")
+    own_part = None if part is None else check_name(part)
     lines, curves = _guides(guides)
     lengths = [float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum()) for line in lines]
     # Counted in floats first: a step small enough makes the quotient too large to count in an int.
@@ -572,10 +589,82 @@ def strands(
     uv[:, 0] = (tile[corner_strand] % columns + uv[:, 0]) / columns
     uv[:, 1] = (tile[corner_strand] // columns + uv[:, 1]) / rows
     build.strand = np.asarray(curves, dtype=np.int32)[strand].tolist()  # each strand's index in the source
-    return _mesh(name, build, uv)
+    if own_part is not None:
+        kinds = [own_part] * len(lines)
+    else:
+        roots, tips = np.array([line[0] for line in lines]), np.array([line[-1] for line in lines])
+        kinds = _hair_parts(roots, tips, _head(scalp, middle))
+    return _mesh(name, build, uv, [kinds[i] for i in strand.tolist()])
 
 
-def _mesh(name: str, build: _Builder, uv: Array) -> bpy.types.Object:
+def _head(scalp: bpy.types.Object | None, middle: Array) -> tuple[Array, Array, Array, float, Array]:
+    """
+    The head ``strands`` sorts strands round: its centre, up, forward (square to up), the eyes'
+    height over the centre along up, and the crown's direction from the centre (world space).
+    """
+    up, forward = np.array([0.0, 0.0, 1.0]), np.array([0.0, -1.0, 0.0])
+    if scalp is None:
+        return middle, up, forward, 0.0, up
+    world = np.array(scalp.matrix_world, dtype=np.float64)
+    mesh = cast(bpy.types.Mesh, scalp.data)
+    raw: object = scalp.get("agent_landmarks")
+    marks = cast(Any, raw).to_dict() if hasattr(raw, "to_dict") else {}
+    if all(isinstance(marks.get(k), int) and 0 <= marks[k] < len(mesh.vertices) for k in _HEAD_LANDMARKS):
+        at = {k: world[:3, :3] @ np.array(mesh.vertices[marks[k]].co, dtype=np.float64) + world[:3, 3]
+              for k in _HEAD_LANDMARKS}
+        up = _unit_or(world[:3, :3] @ up, up)
+        centre = 0.5 * (at["ear_top_L"] + at["ear_top_R"])
+        ahead = at["nose_tip"] - centre
+        forward = _unit_or(ahead - (ahead @ up) * up, _unit_or(world[:3, :3] @ forward, forward))
+        eyes = 0.5 * (at["eye_top_L"] + at["eye_top_R"])
+        return centre, up, forward, float((eyes - centre) @ up), _unit_or(at["crown"] - centre, up)
+    rig = scalp.parent if scalp.parent is not None and scalp.parent.type == 'ARMATURE' else next(
+        (m.object for m in scalp.modifiers if isinstance(m, bpy.types.ArmatureModifier) and m.object is not None), None)
+    bones = cast(bpy.types.Armature, rig.data).bones if rig is not None and rig.type == 'ARMATURE' else None
+    bone = next((b for b in bones if b.name.lower().split(":")[-1].removeprefix("def-") == "head"), None) \
+        if bones is not None else None
+    if rig is None or bone is None:
+        return middle, up, forward, 0.0, up
+    frame = np.array(rig.matrix_world, dtype=np.float64)
+    head, tail = (frame[:3, :3] @ np.array(p, dtype=np.float64) + frame[:3, 3] for p in (bone.head_local, bone.tail_local))
+    up = _unit_or(tail - head, up)
+    facing = frame[:3, :3] @ forward
+    return 0.5 * (head + tail), up, _unit_or(facing - (facing @ up) * up, forward), 0.0, up
+
+
+def _unit_or(vector: Array, fallback: Array) -> Array:
+    """``vector`` made unit length, or ``fallback`` when it has none."""
+    length = float(np.linalg.norm(vector))
+    return vector / length if length > 1e-9 else fallback
+
+
+def _hair_parts(roots: Array, tips: Array, head: tuple[Array, Array, Array, float, Array]) -> list[str]:
+    """Each strand's part, from its root's place round the head (see ``strands``)."""
+    centre, up, forward, eye_level, crown = head
+    left = np.cross(up, forward)  # the character's left: +X for a head facing -Y, Z up
+    offset = roots - centre
+    height = offset @ up
+    flat = offset - height[:, None] * up
+    azimuth = np.degrees(np.arctan2(flat @ left, flat @ forward))
+    lengths = np.linalg.norm(offset, axis=1)
+    toward = np.divide(offset @ crown, lengths, out=np.zeros(len(roots)), where=lengths > 1e-12)
+    rising = (tips - roots) @ up > 0.0
+    found: list[str] = []
+    for turn, high, polar, up_ward in zip(azimuth.tolist(), (height > eye_level).tolist(),
+                                          np.degrees(np.arccos(np.clip(toward, -1.0, 1.0))).tolist(),
+                                          rising.tolist(), strict=True):
+        if polar <= _AHOGE and up_ward:
+            found.append("hair_ahoge")
+        elif abs(turn) <= _BANGS and high:
+            found.append("hair_bangs")
+        elif abs(turn) > _BACK:
+            found.append("hair_back")
+        else:
+            found.append("hair_side_L" if turn >= 0.0 else "hair_side_R")
+    return found
+
+
+def _mesh(name: str, build: _Builder, uv: Array, face_parts: Sequence[str]) -> bpy.types.Object:
     co = np.concatenate(build.co)
     mesh = bpy.data.meshes.new(name)
     try:
@@ -601,6 +690,12 @@ def _mesh(name: str, build: _Builder, uv: Array) -> bpy.types.Object:
         strand.data.foreach_set("value", np.array(build.strand, dtype=np.int32))
         obj = bpy.data.objects.new(name, mesh)
     except BaseException:
+        bpy.data.meshes.remove(mesh)
+        raise
+    try:
+        _ = assign(obj, face_parts)
+    except BaseException:
+        bpy.data.objects.remove(obj)
         bpy.data.meshes.remove(mesh)
         raise
     bpy.context.collection.objects.link(obj)

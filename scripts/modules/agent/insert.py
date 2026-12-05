@@ -26,7 +26,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from contextlib import ExitStack
-from typing import Any, final
+from typing import Any, cast, final
 
 import _agent
 import bmesh
@@ -39,6 +39,7 @@ from mathutils.kdtree import KDTree
 from ._outline import outline_off
 from ._result import returns
 from ._surface import Array, face_areas, frame, number, read_co, vector3, world_matrix
+from .parts import carry, has_parts, labels
 
 __all__ = ("MODES", "along", "place")
 
@@ -81,6 +82,10 @@ def _check(target: bpy.types.Object, part: bpy.types.Object, mode: str, name: ob
         raise ValueError(f"name must be a non-empty string of at most 63 characters, not {name!r}")
     if name is not None and mode != "SEPARATE":
         raise ValueError(f"name names the SEPARATE object; {mode} adds the part to {target.name!r}")
+    # Their parts (agent.parts) are carried over: a table that disagrees with its ids stops it here.
+    for obj in (part,) if mode == "SEPARATE" else (part, target):
+        if obj.mode == 'OBJECT' and has_parts(obj):
+            _ = labels(obj)
     if mode == "SEPARATE":
         return name
     if target.mode != 'OBJECT':
@@ -195,6 +200,7 @@ class _Part:
 
     def __init__(self, part: bpy.types.Object) -> None:
         self.name = part.name
+        self.source = cast(bpy.types.Mesh, part.data)  # its parts' table: copies keep only the ids
         with ExitStack() as cleanup:
             _ = outline_off(part, cleanup)
             self.mesh = bpy.data.meshes.new_from_object(part.evaluated_get(bpy.context.evaluated_depsgraph_get()))
@@ -325,6 +331,7 @@ def _commit(target: bpy.types.Object, part: _Part, make: Callable[[Array], bpy.t
         obj.parent = target
         obj.matrix_parent_inverse = Matrix(np.linalg.inv(world_matrix(target)).tolist())
         obj.matrix_basis = Matrix(basis.tolist())
+        carry(part.source, obj)
         return {"ids": ids, "object": obj.name, "faces_added": len(mesh.polygons), "face_set": None,
                 "manifold": _closed(mesh)}
 
@@ -351,6 +358,9 @@ def _commit(target: bpy.types.Object, part: _Part, make: Callable[[Array], bpy.t
             bpy.data.objects.remove(left)
         bpy.data.meshes.remove(mesh)
     face_set = _mark(target_mesh, ids)
+    inserted = _int_faces(target_mesh, _ID)
+    assert inserted is not None
+    carry(part.source, target, np.isin(inserted, ids))
     return {"ids": ids, "object": target.name, "faces_added": len(target_mesh.polygons) - before,
             "face_set": face_set, "manifold": _closed(target_mesh)}
 

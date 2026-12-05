@@ -30,6 +30,7 @@ from mathutils.bvhtree import BVHTree
 from ._images import keep
 from ._numbers import number, shown, whole
 from .mocap import characterize
+from .parts import check_name, stamp
 from .toon import setup as toon_setup
 
 __all__ = (
@@ -487,8 +488,8 @@ def _place(obj: bpy.types.Object, head: bpy.types.Object, bone: tuple[bpy.types.
 
 
 def build(head_obj: bpy.types.Object, *, sides: Sequence[str] = _SIDES, depth: float = 0.004, segments: int = 24,
-          texture: str | npt.NDArray[np.floating[Any]] | None = None, name: str | None = None
-          ) -> list[bpy.types.Object]:
+          texture: str | npt.NDArray[np.floating[Any]] | None = None, name: str | None = None,
+          part: str | None = None) -> list[bpy.types.Object]:
     """
     Close the head's eye holes with anime eyes: for each side, ``<name>_Eye_<side>``, a concave
     surface whose rim follows the hole's open edges and whose centre sits ``depth`` behind their
@@ -518,6 +519,8 @@ def build(head_obj: bpy.types.Object, *, sides: Sequence[str] = _SIDES, depth: f
         first), or None for ``texture()``'s defaults (an image packed into the blend file: save
         it to a file before a toon export).
     :param name: The eyes' name prefix; default the head's name.
+    :param part: The part (``agent.parts``) both eyes' faces are in; None is ``eye_L`` and
+        ``eye_R``, each eye its own side's.
     :return: The eyes, in the order of ``sides``.
     :raises TypeError: For an argument of the wrong type, naming it.
     :raises ValueError: For a head without ``agent_landmarks``, an ``eye_ring_<side>`` group or an
@@ -531,6 +534,7 @@ def build(head_obj: bpy.types.Object, *, sides: Sequence[str] = _SIDES, depth: f
     count = whole(segments, "segments", low=8, high=256)
     if name is not None and (not isinstance(cast(object, name), str) or not name.strip()):
         raise ValueError(f"name must be a non-empty string or None, not {shown(name)}")
+    own_part = None if part is None else check_name(part)
     if texture is not None and not isinstance(cast(object, texture), (str, np.ndarray)):
         raise TypeError(f"texture must be an image name or file, pixels or None, not {type(texture).__name__}")
     if isinstance(texture, np.ndarray) and (texture.ndim != 3 or texture.shape[2] not in (3, 4)
@@ -580,6 +584,7 @@ def build(head_obj: bpy.types.Object, *, sides: Sequence[str] = _SIDES, depth: f
             modifier.node_group = group
             _drive_gaze(eye, modifier)
             eye[_RECORD] = frame.record(deep, count)
+            _ = stamp(eye, own_part or f"eye_{frame.side}")
             _ = toon_setup(eye, draw_over=False, outline_width=0.0)
             made.append(eye)
     except BaseException:

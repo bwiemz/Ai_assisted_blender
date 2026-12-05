@@ -293,7 +293,8 @@ class TemplateTest(unittest.TestCase):
         self.assertLess(landmarks["nose_tip"].y, landmarks["lip_top"].y)  # the nose sticks out
         self.assertGreater(landmarks["eye_top_L"].z, landmarks["eye_bottom_L"].z)
         self.assertGreater(landmarks["eye_outer_L"].x, landmarks["eye_inner_L"].x)
-        self.assertEqual(sorted(g.name for g in head.vertex_groups), sorted(agent.retopo.templates.VERTEX_GROUPS))
+        own = [g.name for g in head.vertex_groups if not g.name.startswith(agent.parts.GROUP_PREFIX)]
+        self.assertEqual(sorted(own), sorted(agent.retopo.templates.VERTEX_GROUPS))  # beside its parts' groups
         mesh = mesh_of(head)
         counts = {g.name: 0 for g in head.vertex_groups}
         names = [g.name for g in head.vertex_groups]

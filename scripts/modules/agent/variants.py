@@ -41,6 +41,8 @@ from .checkpoint import RolledBack, transaction
 from .export import lod_record, make_lods
 from .image import read as read_image
 from .mocap import _pose
+from .parts import GROUP_PREFIX
+from .parts import join as join_parts
 from .rig import markers_from_mesh
 from .style import _TO_XYZ, _WHITE, Guide  # pyright: ignore[reportPrivateUsage] (the package's colour science)
 from .style import _lab as _style_lab  # pyright: ignore[reportPrivateUsage]
@@ -79,12 +81,13 @@ def _armature(value: object, arg: str) -> bpy.types.Object:
 
 
 def _check_part(obj: object, rig: bpy.types.Object, bones: set[str], where: str) -> bpy.types.Object:
-    """``obj`` as a part: a mesh skinned to ``rig`` whose vertex groups are all ``rig``'s bones."""
+    """``obj`` as a part: a mesh skinned to ``rig`` whose vertex groups are all ``rig``'s bones (or
+    ``agent.parts``' ``part:<name>`` groups, which deform nothing)."""
     if not isinstance(obj, bpy.types.Object) or obj.type != 'MESH':
         raise TypeError(f"{where} must be a mesh object, not {shown(obj)}")
     if not any(isinstance(m, bpy.types.ArmatureModifier) and m.object == rig for m in obj.modifiers):
         raise ValueError(f"{where}: {obj.name!r} is not skinned to {rig.name!r} (it needs an Armature modifier on it)")
-    foreign = sorted(g.name for g in obj.vertex_groups if g.name not in bones)
+    foreign = sorted(g.name for g in obj.vertex_groups if g.name not in bones and not g.name.startswith(GROUP_PREFIX))
     if foreign:
         raise ValueError(f"{where}: {obj.name!r} has vertex groups that are not bones of {rig.name!r}: "
                          f"{', '.join(foreign)}")
@@ -182,12 +185,15 @@ def _picks(rng: np.random.Generator, sizes: Sequence[int], count: int) -> list[t
 
 
 def _limit_influences(obj: bpy.types.Object, most: int) -> None:
-    """Each vertex's ``most`` heaviest groups, their weights summing to 1."""
+    """Each vertex's ``most`` heaviest bone groups, their weights summing to 1 (``agent.parts``'
+    groups, no bone's, are left alone)."""
     mesh = obj.data
     assert isinstance(mesh, bpy.types.Mesh)
     groups = obj.vertex_groups
+    deforming = {g.index for g in groups if not g.name.startswith(GROUP_PREFIX)}
     for vertex in mesh.vertices:
-        weights = sorted(((g.group, g.weight) for g in vertex.groups), key=lambda gw: (-gw[1], gw[0]))
+        weights = sorted(((g.group, g.weight) for g in vertex.groups if g.group in deforming),
+                         key=lambda gw: (-gw[1], gw[0]))
         for group, _ in weights[most:]:
             groups[group].remove([vertex.index])
         kept = weights[:most]
@@ -217,15 +223,8 @@ def _joined(copies: list[bpy.types.Object], name: str) -> bpy.types.Object:
         for key in dict.fromkeys(keys):
             if key not in _key_names(first):
                 _ = first.shape_key_add(name=key, from_mix=False)  # the others' keys survive the join
-    joined = [cast(bpy.types.Mesh, obj.data) for obj in copies[1:]]
-    with bpy.context.temp_override(active_object=first, object=first, selected_objects=copies,
-                                   selected_editable_objects=copies):
-        result = bpy.ops.object.join()
-    if 'FINISHED' not in result:
-        raise RuntimeError(f"joining the parts of {name!r} failed")
-    for mesh in joined:  # the joined copies' meshes, left with no user
-        if mesh.users == 0:
-            bpy.data.meshes.remove(mesh)
+    if len(copies) > 1:
+        _ = join_parts(copies, name=name)  # Blender's join, keeping each part's agent.parts apart
     first.name = name
     _limit_influences(first, _MOST_INFLUENCES)
     return first
