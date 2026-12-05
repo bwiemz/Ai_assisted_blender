@@ -7,7 +7,7 @@ The fifth gap list's checks in Unreal Engine 5.9, headless, through ``tools/agen
 Run with any Python 3.11+ that has numpy, alone (no Blender test suite, validation or
 other Unreal at the same time: Unreal takes 10-20 GB)::
 
-    python3 tools/agent/validate_gap5_ue.py [--only toon|springs|combat|cinematic|roundtrip|layout] [--out DIR] [--project DIR] [--no-render]
+    python3 tools/agent/validate_gap5_ue.py [--only toon|springs|combat|cinematic|roundtrip|layout|lyra] [--out DIR] [--project DIR] [--no-render] [--lyra DIR]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -112,11 +112,18 @@ engine never starts one itself, so as not to replace the machine's shared one).
    every placement is an instance; and Unreal's own reading of each block instance's transform
    puts the socket's point within ``LAYOUT_TOLERANCE`` cm of where Blender has the corner.
 
+``lyra`` (Task 122): ResonantHorizon's Lyra as ``validate_gap5.py``'s Phase D steps left her (toon
+look, three LODs with her 57 shape keys, a ragdoll, a slash with a sound event, springs on her
+hair, scarf and coat tails), from ``--lyra`` (the export step's folder, holding her
+``manifest.json`` and ``lyra.blend``): ``verify`` passes and ``roundtrip.run`` (with a render
+unless ``--no-render``) finds no mismatch. Without ``--lyra`` the check is skipped.
+
 Results go to ``<out>/results_ue.json`` (default out: ``~/BlenderAgent/bench-out/gap5_ue``).
 Exit code 0 when every step passed.
 """
 
 import argparse
+import functools
 import json
 import os
 import subprocess
@@ -1366,9 +1373,65 @@ def layout(out: Path, project: Path, render: bool) -> list[Step]:
     return steps
 
 
+#: Blender side of the ``lyra`` check: run in the installed build on the ``lyra.blend`` that
+#: ``validate_gap5.py``'s export step saved beside her manifest (the arguments after -- are the
+#: manifest and the project): ``verify``, then ``roundtrip.run`` with a render beside her TOON view.
+_LYRA_ROUNDTRIP = """
+import sys
+sys.path[:0] = [@MODULES@, @UNREAL@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+import json
+from pathlib import Path
+from agent import export
+import roundtrip
+
+manifest, project = sys.argv[sys.argv.index("--") + 1:sys.argv.index("--") + 3]
+report = export.verify(manifest)
+result = roundtrip.run(manifest, project=Path(project), render=@RENDER@)
+print("AGENT_EXPORT " + json.dumps({"manifest": manifest, "verify_ok": report["ok"], "verify_failed": report["failed"],
+                                    "roundtrip": result}))
+"""
+
+
+def lyra(out: Path, project: Path, render: bool, export: Path | None = None) -> list[Step]:
+    """Lyra as ``validate_gap5.py`` exported her (``export``, its ``--lyra``: the folder holding
+    her ``manifest.json`` and ``lyra.blend``) through ``roundtrip.run``, with a render when
+    ``render``; skipped without the folder."""
+    step = Step("character")
+    if export is None:
+        step.skipped = "no --lyra: give the folder validate_gap5.py's export step wrote (<out_dir>/ue)"
+        step.end()
+        return [step]
+    export = export.expanduser().resolve()
+    missing = [name for name in ("lyra.blend", "manifest.json") if not (export / name).is_file()]
+    if not step.need(not missing, f"{export} holds no {' or '.join(missing)}: run validate_gap5.py's export step"):
+        step.end()
+        return [step]
+    folder = out / "lyra"
+    folder.mkdir(parents=True, exist_ok=True)
+    script = folder / "lyra_roundtrip.py"
+    _ = script.write_text(_LYRA_ROUNDTRIP.replace("@MODULES@", repr(str(MODULES)))
+                          .replace("@UNREAL@", repr(str(TOOLS / "unreal"))).replace("@RENDER@", repr(render)),
+                          encoding="utf-8")
+    line = [str(BLENDER), "--background", "--factory-startup", str(export / "lyra.blend"), "--python-exit-code", "1",
+            "--python", str(script), "--", str(export / "manifest.json"), str(project)]
+    done = subprocess.run(line, capture_output=True, text=True, timeout=ROUNDTRIP_TIMEOUT, check=False)
+    log = folder / "lyra_roundtrip.log"
+    _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+    printed = [json.loads(text[len("AGENT_EXPORT "):]) for text in done.stdout.splitlines()
+               if text.startswith("AGENT_EXPORT ")]
+    if step.need(done.returncode == 0 and len(printed) == 1, f"Lyra's round-trip failed (see {log})"):
+        found = cast(dict[str, Any], printed[0])
+        step.found.update(found)
+        judge_roundtrip(step, found)
+    step.end()
+    return [step]
+
+
 CHECKS: dict[str, Callable[[Path, Path, bool], list[Step]]] = {"toon": toon, "springs": springs, "combat": combat,
                                                                "cinematic": cinematic, "roundtrip": roundtrip,
-                                                               "layout": layout}
+                                                               "layout": layout, "lyra": lyra}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1377,7 +1440,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     _ = parser.add_argument("--project", type=Path, default=DEFAULT_PROJECT)
     _ = parser.add_argument("--no-render", action="store_true", help="skip the screenshot checks")
+    _ = parser.add_argument("--lyra", type=Path, help="for lyra: the folder validate_gap5.py's export step wrote")
     options = parser.parse_args(argv)
+    checks = {**CHECKS, "lyra": functools.partial(lyra, export=cast(Path | None, options.lyra))}
     out = cast(Path, options.out).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
     if not ue.zen_listening():
@@ -1385,7 +1450,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     results: dict[str, Any] = {}
     for name in cast(list[str] | None, options.only) or sorted(CHECKS):
-        results[name] = {step.name: step.record() for step in CHECKS[name](out, cast(Path, options.project),
+        results[name] = {step.name: step.record() for step in checks[name](out, cast(Path, options.project),
                                                                            not options.no_render)}
     ok = all(step["ok"] for check in results.values() for step in check.values())
     _ = (out / "results_ue.json").write_text(json.dumps({"ok": ok, "checks": results}, indent=1) + "\n",

@@ -433,6 +433,19 @@ class ExportEnginesTest(unittest.TestCase):
         self.assertEqual([c["name"] for c in manifest["collision"]], ["UBX_SM_Crate_00"])
         self.assertTrue(export.verify(manifest["manifest_path"])["ok"])
 
+    def test_animation_export_keeps_the_pose(self) -> None:
+        """Exporting actions plays each on the rig; the pose it had (set by hand, no action) comes
+        back afterwards, not the last frame the export played."""
+        rig, body = rig_and_body()
+        _ = key_action(rig, "Wave", "arm", 21)
+        assert rig.pose is not None
+        rig.pose.bones["arm"].rotation_euler = (0.3, 0.2, 0.1)
+        rig.pose.bones["spine"].location = (0.0, 0.02, 0.0)
+        before = {bone.name: np.array(bone.matrix_basis) for bone in rig.pose.bones}
+        _ = export.export_asset([body], target="UE5", out_dir=str(self.folder / "posed"), animations=["Wave"])
+        for bone in rig.pose.bones:
+            np.testing.assert_allclose(np.array(bone.matrix_basis), before[bone.name], atol=1e-6, err_msg=bone.name)
+
     def test_skeletal_with_split_animations(self) -> None:
         rig, body = rig_and_body()
         _ = key_action(rig, "Walk", "spine", 31)

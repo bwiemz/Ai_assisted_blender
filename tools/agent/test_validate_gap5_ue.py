@@ -9,6 +9,7 @@ Blender or Unreal. Run with any Python 3.11+ that has numpy::
     python3 tools/agent/test_validate_gap5_ue.py
 """
 
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from validate_gap5_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     check_master,
     judge_render,
     judge_roundtrip,
+    lyra,
     note_errors,
 )
 
@@ -299,6 +301,17 @@ class VerdictTest(unittest.TestCase):
         step = Step("import")
         check_layout(step, reports([[50.0, 30.0, 80.0]]), exported, {**layout, "assets": {"Block": 3, "HLOD_Kit": 1}})
         self.assertTrue(any("instances by mesh" in p for p in step.problems), step.problems)
+
+    def test_lyra_needs_her_export(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            # Without --lyra the check is skipped, not failed.
+            (step,) = lyra(out, out, True)
+            self.assertTrue(step.skipped and not step.problems, step.record())
+            # A folder without her export fails at once, naming what is missing; no Blender runs.
+            (step,) = lyra(out, out, True, export=out)
+            self.assertTrue(any("lyra.blend" in p for p in step.problems), step.problems)
+            self.assertFalse((out / "lyra" / "lyra_roundtrip.log").exists())
 
 
 if __name__ == "__main__":

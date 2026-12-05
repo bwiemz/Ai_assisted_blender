@@ -503,7 +503,7 @@ def _layer_objects(view_layer: bpy.types.ViewLayer) -> list[bpy.types.Object]:
 
 class _Session:
     """Scene state an export changes for a while (selection, visibility, names, the frame range,
-    the armature's action), put back by ``restore``."""
+    the armature's action and pose), put back by ``restore``."""
 
     def __init__(self) -> None:
         self.scene: bpy.types.Scene = bpy.context.scene
@@ -515,6 +515,10 @@ class _Session:
         self.names: list[tuple[bpy.types.Object, str]] = []
         self.hidden: dict[bpy.types.Object, tuple[bool, bool, bool]] = {}
         self.animation: tuple[bpy.types.Object, bool, Any, Any, bool] | None = None
+        #: Each pose bone's channels before the first action played: unassigning an action leaves
+        #: its last evaluated pose on the bones.
+        self.pose: dict[str, tuple[Any, Any, Any, Any]] = {}
+        self.axis_angles: npt.NDArray[np.float32] | None = None
         #: Steps putting back what the export changed on its own (``later``), run last first.
         self.undo: list[Callable[[], object]] = []
         #: A toon export: FBX colours as stored, the active one first (the outline normals).
@@ -568,6 +572,12 @@ class _Session:
         if self.animation is None:
             self.animation = (armature, data is not None, data.action if data else None,
                               data.action_slot if data else None, data.use_nla if data else True)
+            pose = armature.pose
+            if pose is not None:  # The channels themselves, as agent._posing keeps them.
+                self.pose = {bone.name: (bone.location.copy(), bone.rotation_quaternion.copy(),
+                                         bone.rotation_euler.copy(), bone.scale.copy()) for bone in pose.bones}
+                self.axis_angles = np.zeros(len(pose.bones) * 4, dtype=np.float32)
+                pose.bones.foreach_get("rotation_axis_angle", self.axis_angles)
         data = armature.animation_data or armature.animation_data_create()
         assert data is not None
         data.use_nla = False
@@ -624,15 +634,20 @@ class _Session:
             return
         armature, had, action, slot, use_nla = self.animation
         data = armature.animation_data
-        if data is None:
-            return
-        if had:
-            data.action = action
-            if action is not None and slot is not None:
-                data.action_slot = slot
-            data.use_nla = use_nla
-        else:
-            armature.animation_data_clear()
+        if data is not None:
+            if had:
+                data.action = action
+                if action is not None and slot is not None:
+                    data.action_slot = slot
+                data.use_nla = use_nla
+            else:
+                armature.animation_data_clear()
+        pose = armature.pose
+        if pose is not None and self.axis_angles is not None and len(pose.bones) * 4 == len(self.axis_angles):
+            pose.bones.foreach_set("rotation_axis_angle", self.axis_angles)
+            for bone in pose.bones:
+                if bone.name in self.pose:
+                    bone.location, bone.rotation_quaternion, bone.rotation_euler, bone.scale = self.pose[bone.name]
 
 
 def _wrote(result: object, path: Path) -> None:

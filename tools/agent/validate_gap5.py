@@ -11,12 +11,13 @@ tools (Phase C) over a district and an interior, and record what they report.
 Usage::
 
     blender -b --factory-startup --python-exit-code 1 --python tools/agent/validate_gap5.py -- \\
-        [<assets_dir>] <out_dir> [--only head,eyes,shapes,hair,outfit,sweep,district,interior,city_look] [--blend]
+        [<assets_dir>] <out_dir> [--only head,eyes,shapes,hair,outfit,sweep,toon,style,lods,physics,attack,
+        springs,export,district,interior,city_look] [--blend]
 
 ``assets_dir`` holds ``SK_Lyra.fbx`` (ResonantHorizon's Lyra: one Meshy-made mesh of 34k
-triangles, skinned, with ARKit shape keys) and its ``SK_Lyra.fbm`` textures; it is read, never
-written: give a scratch copy. The steps, each recorded with its status, seconds and numbers (or
-its error):
+triangles, skinned, with ARKit shape keys), its ``SK_Lyra.fbm`` textures and her concept art,
+``concept_lyra_front.png``; it is read, never written: give a scratch copy. The steps, each
+recorded with its status, seconds and numbers (or its error):
 
 - ``head``: ``retopo.guess_landmarks`` on her head (recorded: how far each guess is from the
   landmark read off a textured front map of her face, ``face_map.png``, which this step also
@@ -32,6 +33,25 @@ its error):
 - ``sweep``: everything toon-shaded under a light moving round the front (``toon.light_sweep``),
   for the head and for the body, and a QA sheet (eyeHappy with mouthCat, eyeWide and the blush
   on the head; the outfit front and back, its lace cut by its own texture).
+
+Phase D's steps take Lyra herself (her own mesh and rig, not the fitted head) to the engine:
+
+- ``toon``: ``toon.setup`` on her body (her atlas as the base colour) and its UE5 contract;
+- ``style``: a guide whose palette is ``style.palette_from_images`` of her concept art, its grey
+  backdrop and floor shadow masked out first (recorded: the share masked), and ``style.check``
+  of her toon look against it (as a ``hero``: under 100k triangles, 6 to 8 heads tall);
+- ``lods``: ``export.make_lods`` at 1, 0.5 and 0.25 with her shape keys (recorded: each level's
+  triangles and keys, and how far jawOpen moves its points on each);
+- ``physics``: ``rig.ragdoll`` on her skin and ``rig.joint_limits``;
+- ``attack``: ``combat.attack`` SLASH_H with her right weapon bone, a sound event marked on it;
+- ``springs``: her own hair, scarf and coat-tail chains (``hair_f_*``, ``hair_s_*``,
+  ``hair_b_*``, ``scarf_*``, ``coat_*``) made springs, colliders fitted to the rest of her
+  (``rig.fit_capsules``), and the springs simulated through the slash (recorded: the deepest a
+  joint got into a collider);
+- ``export``: ``export.export_asset`` to UE5 with the LODs, the slash and its events, the toon
+  set, the ragdoll and the springs, ``export.verify``, and the file saved (her rig at rest, as
+  Unreal shows her) beside the manifest as ``lyra.blend``; ``validate_gap5_ue.py --only lyra
+  --lyra <out_dir>/ue`` takes it through Unreal (``roundtrip.run``).
 
 Phase C's steps need no assets:
 
@@ -60,6 +80,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import json
 import math
 import sys
@@ -89,26 +110,31 @@ from agent import (
     city,
     decals,
     dressing,
+    export,
     expressions,
     eyes,
     hair,
     health,
     image,
     retopo,
+    rig,
     snapshot,
+    style,
     terrain,
     toon,
 )
 from agent.garment import details
+from agent.motion import combat
 from agent.rig import add_anime_shapes
 from agent.texture._png import write_png
-from mathutils import Vector
+from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
-#: The steps ``main`` runs, in order: Phase B's on Lyra, then Phase C's.
-STEPS = ("head", "eyes", "shapes", "hair", "outfit", "sweep", "district", "interior", "city_look")
+#: The steps ``main`` runs, in order: Phase B's and Phase D's on Lyra, then Phase C's.
+STEPS = ("head", "eyes", "shapes", "hair", "outfit", "sweep", "toon", "style", "lods", "physics", "attack", "springs",
+         "export", "district", "interior", "city_look")
 #: The steps that need Lyra (``assets_dir``).
-CHARACTER_STEPS = STEPS[:6]
+CHARACTER_STEPS = STEPS[:13]
 
 # Lyra's material slots by what they hold. Meshy's names do not say it: "Face" holds the bangs
 # and the upper face, "Outfit" the lower face, the jacket and the arms, and "Eyes" two cards on
@@ -132,6 +158,18 @@ _READ_LANDMARKS: dict[str, tuple[float, float]] = {
 }
 #: The front map's window: x from -0.1 to 0.1, z from 1.33 to 1.63, 0.5 mm a pixel.
 _MAP = (-0.1, 0.1, 1.33, 1.63, 0.0005)
+#: Her concept art (ResonantHorizon's ``SourceArt/Concepts``), beside her FBX.
+_CONCEPT = "concept_lyra_front.png"
+#: Her texture atlas, every material's base colour.
+_ATLAS = Path("SK_Lyra.fbm") / "T_Lyra_Meshy_D.png"
+#: The concept's backdrop and floor shadow: grey (channels within this of each other) and light
+#: (the brightest channel over this).
+_BACKDROP = (0.08, 0.55)
+#: Her spring chains: each bone-name prefix and its bones (``<prefix>_01`` ... root first): front,
+#: side and back hair, the scarf, and the coat's tails.
+_CHAINS = {"hair_f_l": 4, "hair_f_c": 4, "hair_f_r": 4, "hair_s_l": 4, "hair_s_r": 4, "hair_b_l": 5,
+           "hair_b_c": 5, "hair_b_r": 5, "scarf": 4, "coat_fl": 4, "coat_fr": 4, "coat_bl": 4, "coat_bc": 4,
+           "coat_br": 4}
 
 
 class Skipped(Exception):
@@ -589,7 +627,153 @@ def run(rec: Recorder, assets: Path, out: Path, only: set[str]) -> dict[str, Any
             sheet = snapshot.sheet(panels, columns=5, size=384, title="Lyra: Phase B on a real character",
                                    filepath=str(out / "character.png"))
             entry.update(light_sweeps=result, sheet=sheet["filepath"], panels=sheet["panels"])
+    run_engine(rec, assets, out, only, state)
     return state
+
+
+# -- Phase D: Lyra herself, to the engine ----------------------------------------------------------
+
+
+def _concept_palette(path: Path) -> tuple[list[tuple[float, float, float]], float]:
+    """``style.palette_from_images`` of the concept with its backdrop masked out (grey and light
+    pixels made transparent, as an agent would before reading a palette off a sheet): the palette
+    and the share of pixels masked."""
+    pixels = image.read(path, origin="TOP")
+    rgb = pixels[..., :3]
+    backdrop = (np.ptp(rgb, axis=2) < _BACKDROP[0]) & (rgb.max(axis=2) > _BACKDROP[1])
+    masked = np.concatenate([rgb, (~backdrop)[..., None].astype(np.float32)], axis=2)
+    palette = style.palette_from_images([masked], k=8, origin="TOP")
+    return [(round(r, 3), round(g, 3), round(b, 3)) for r, g, b in palette], round(float(backdrop.mean()), 3)
+
+
+def _key_move(obj: bpy.types.Object, name: str) -> float | None:
+    """How far shape key ``name`` moves the farthest point of ``obj``'s mesh, or None without it."""
+    keys = _mesh(obj).shape_keys
+    if keys is None or name not in keys.key_blocks:
+        return None
+    basis = np.zeros(len(keys.reference_key.data) * 3)
+    shaped = np.zeros_like(basis)
+    keys.reference_key.data.foreach_get("co", basis)
+    keys.key_blocks[name].data.foreach_get("co", shaped)
+    return round(float(np.linalg.norm((shaped - basis).reshape(-1, 3), axis=1).max()), 5)
+
+
+def run_engine(rec: Recorder, assets: Path, out: Path, only: set[str], state: dict[str, Any]) -> None:
+    """Phase D's steps on Lyra's own mesh and rig, to a verified UE5 export."""
+    if "toon" in only:
+        with rec.step("toon") as entry:
+            _need(state, "body")
+            settings = toon.setup(state["body"])
+            contract = toon.contract(state["body"], target="UE5")
+            state["toon"] = True
+            entry.update(base_color=settings.base_color, outline_width_m=settings.outline_width,
+                         contract_keys=sorted(contract))
+
+    if "style" in only:
+        with rec.step("style") as entry:
+            _need(state, "body")
+            concept = assets / _CONCEPT
+            if not concept.is_file():
+                raise Skipped(f"no {_CONCEPT} beside the FBX")
+            palette, masked = _concept_palette(concept)
+            guide = style.Guide(name="Lyra concept", palette=tuple(palette),
+                                classes={"hero": style.ClassRules(triangles=(None, 100_000), heads_tall=(6.0, 8.0))})
+            parts = [state["body"], *([state["armature"]] if state["armature"] else [])]
+            report = style.check(parts, guide, "hero")
+            entry.update(palette=palette, backdrop_masked=masked, passed=report["passed"],
+                         unmeasured=report["unmeasured"],
+                         checks={c["name"]: {"passed": c["passed"], "value": c["value"], "expected": c["expected"]}
+                                 for c in report["checks"]})
+
+    if "lods" in only:
+        with rec.step("lods") as entry:
+            _need(state, "body")
+            levels = export.make_lods(state["body"], ratios=(1.0, 0.5, 0.25))
+            entry.update(levels=[{"name": level.name, "triangles": export.triangle_count(_mesh(level)),
+                                  "shape_keys": len(keys.key_blocks) if (keys := _mesh(level).shape_keys) else 0,
+                                  "jawOpen_move_m": _key_move(level, "jawOpen"),
+                                  "seams": dict(level["agent_lod"]).get("seams") if "agent_lod" in level else None}
+                                 for level in levels])
+
+    if "physics" in only:
+        with rec.step("physics") as entry:
+            _need(state, "body", "armature")
+            if state["armature"] is None:
+                raise Skipped("Lyra has no armature")
+            bodies = rig.ragdoll(state["armature"], state["body"])
+            joints = rig.joint_limits(state["armature"], bodies)
+            state["physics"] = True
+            entry.update(bodies={b.bone: {"shape": b.shape, "radius": round(b.radius, 4), "length": round(b.length, 4),
+                                          "mass_kg": round(b.mass, 2)} for b in bodies},
+                         mass_kg=round(sum(b.mass for b in bodies), 2), joints=len(joints))
+
+    if "attack" in only:
+        with rec.step("attack") as entry:
+            _need(state, "armature")
+            if state["armature"] is None:
+                raise Skipped("Lyra has no armature")
+            arm = state["armature"]
+            slash = combat.attack(arm, "SLASH_H", weapon_bone="weapon_r", name="Lyra_Slash")
+            move = combat.move_of(slash)
+            assert move is not None
+            combat.mark(slash, dataclasses.replace(move, events=((move.startup + 2, "sfx", {"sound": "swing"}),)))
+            slash.use_fake_user = True
+            marked = combat.move_of(slash)
+            assert marked is not None
+            state["attack"] = slash
+            entry.update(action=slash.name, frames=[int(f) for f in slash.frame_range], startup=marked.startup,
+                         active=marked.active, recovery=marked.recovery, hit_frames=list(marked.hit_frames),
+                         events=[list(e[:2]) for e in marked.events])
+
+    if "springs" in only:
+        with rec.step("springs") as entry:
+            _need(state, "body", "armature")
+            if state["armature"] is None:
+                raise Skipped("Lyra has no armature")
+            arm, body = state["armature"], state["body"]
+            per_metre = 1.0 / max(arm.matrix_world.to_scale())
+            settings = rig.SpringSettings(hit_radius=0.015 * per_metre)
+            joints = {prefix: rig.set_spring(arm, [f"{prefix}_{i:02d}" for i in range(1, count + 1)], settings)
+                      for prefix, count in _CHAINS.items()}
+            capsules = rig.fit_capsules(body, arm)
+            entry.update(springs=len(joints), joints=sum(len(j) for j in joints.values()),
+                         colliders=sorted(c.bone for c in capsules), armature_scale=round(1.0 / per_metre, 5))
+            if "attack" in state:
+                scene = bpy.context.scene
+                assert scene is not None and arm.animation_data is not None
+                arm.animation_data.action = state["attack"]
+                scene.frame_set(0)
+                frames = int(state["attack"].frame_range[1]) + 10
+                simulated = rig.simulate_springs(arm, frames=frames)
+                arm.animation_data.action = None
+                scene.frame_set(0)
+                entry.update(simulated_frames=frames,
+                             max_penetration=round(float(simulated["max_penetration"]) / per_metre, 4),
+                             max_angle_from_rest_deg=round(float(simulated["max_angle_from_rest"]), 1))
+            state["springs"] = True
+
+    if "export" in only:
+        with rec.step("export") as entry:
+            _need(state, "body")
+            folder = out / "ue"
+            if state["armature"] is not None:
+                # At rest, as Unreal shows her: unassigning an action leaves its last pose behind.
+                arm = state["armature"]
+                if arm.animation_data is not None:
+                    arm.animation_data.action = None
+                for bone in arm.pose.bones:
+                    bone.matrix_basis = Matrix.Identity(4)
+            made = export.export_asset(
+                [state["body"]], target="UE5", out_dir=str(folder), lods=True,
+                animations=[state["attack"].name] if "attack" in state else False,
+                textures={"base_color": str(assets / _ATLAS)} if state.get("toon") else None,
+                toon=bool(state.get("toon")), physics=bool(state.get("physics")),
+                springs=bool(state.get("springs")))
+            report = export.verify(made["manifest_path"])
+            _ = bpy.ops.wm.save_as_mainfile(filepath=str(folder / "lyra.blend"), copy=True)
+            files = sorted(p.name for p in folder.iterdir() if p.is_file())
+            entry.update(manifest=made["manifest_path"], files=files, verify_ok=report["ok"],
+                         verify_failed=report["failed"], blend=str(folder / "lyra.blend"))
 
 
 
