@@ -774,6 +774,8 @@ def run_engine(rec: Recorder, assets: Path, out: Path, only: set[str], state: di
             files = sorted(p.name for p in folder.iterdir() if p.is_file())
             entry.update(manifest=made["manifest_path"], files=files, verify_ok=report["ok"],
                          verify_failed=report["failed"], blend=str(folder / "lyra.blend"))
+            if not report["ok"]:
+                raise RuntimeError(f"verify failed: {', '.join(map(str, report['failed']))}")
 
 
 
