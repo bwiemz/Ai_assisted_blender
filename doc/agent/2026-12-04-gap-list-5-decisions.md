@@ -68,6 +68,26 @@ metadata), and `get_editor_property`/`set_editor_property` reach `Edit` ones; it
 - **What the import script does:** the brief's fallback. The import makes UE's own physics asset, and the script logs
   that `<name>.physics.json` was not applied. The JSON stays the contract, for a C++ or editor-utility importer.
 
+### Task 109: building and running code against the shared engine
+
+- **The engine is shared, and its build products follow the last project built.** Other projects build
+  their editor targets against `~/UE5.9-src` (ResonantHorizon's, without `-NoEngineChanges`), so the engine's
+  intermediates (unity files, link response files) match their environment. Building with `-NoEngineChanges`
+  leaves engine files out of the adaptive unity working set (5.9's patch), regroups engine modules' unity files,
+  and would remake them: UBT rewrote `.rsp` and unity files of Engine, RHI, HairStrandsCore and MeshBuilder
+  before compiling anything. Without it, the plugin's 6 actions are the only outdated ones.
+- **Every Unreal process runs in an overlay of the engine.** `tools/agent/unreal/ue.py` runs UBT and the editor
+  under `bwrap --overlay-src <engine> --tmp-overlay <engine>`: they see a writable engine, their writes go to a
+  throwaway tmpfs, and the engine folder is never written (0 changed files after a build, the springs tests and
+  the toon check). A dry run (`-WriteOutdatedActions`) refuses a build that would make or remake any engine file.
+- **What the editor writes in its engine when left alone:** for a project with code, UBT target queries
+  (`Engine/Programs/UnrealBuildTool/Log_QueryTargets.*`, `Trace.uba`), whose log rotation deletes older backups;
+  for `Automation RunTests`, the bytecode of every engine plugin's Python test module it imports to list the
+  tests; and `Engine/Saved/Config/LinuxEditor/EditorSettings.ini`. The first unsandboxed springs runs did all
+  three (115 new files, one rewritten, one old trace backup deleted).
+- **The C++ solver matches Blender's** to 0.00001 cm after 120 steps, without and with a collider
+  (`BlenderAgent.Springs.Settle`, `.Collide`).
+
 ## Rulings
 
 The ledger (`.superpowers/sdd/2026-12-04-gap-list-5-plan/progress.md`) holds the rulings as they are made; they are

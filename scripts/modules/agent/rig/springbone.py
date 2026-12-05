@@ -451,7 +451,9 @@ def export_springbones(armature_obj: bpy.types.Object, filepath: str | Path | No
       Blender's glTF exporter writes the bones. Every spring collides with every collider.
     - ``"AGENT_UE"``: the same content for Unreal, by bone name, in armature (component) space
       at rest, in UE's axes (Blender (x, y, z) = UE (x, -y, z)) and centimetres (armature units
-      times 100).
+      times 100). Stiffness and gravity power stay as in Blender (armature units per second): a
+      consumer in centimetres multiplies them by 100, as the BlenderAgentRuntime plugin's node
+      does (``conventions["rates"]``).
 
     With ``into_gltf`` (a ``.gltf`` file or a GLB), the ``VRMC_springBone`` object goes into that
     file, in place: its node indices are the file's nodes of the same names (no
@@ -510,6 +512,7 @@ def export_springbones(armature_obj: bpy.types.Object, filepath: str | Path | No
                 "space": "armature (component) space at rest, UE axes: Blender (x, y, z) = UE (x, -y, z)",
                 "units": "centimetres (armature units x 100)",
                 "gravity_dir": "unit vector in UE world axes",
+                "rates": "stiffness and gravity_power as in Blender, armature units per second: x 100 for centimetres",
             },
             "colliders": [{"bone": c.bone, "radius": c.radius * 100.0,
                            "head": (_UE @ _point(rest_matrix(c.bone), c.head)).tolist(),

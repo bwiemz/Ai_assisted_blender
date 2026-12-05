@@ -62,6 +62,37 @@ class UERunnerTest(unittest.TestCase):
                 _ = ue.run_script(Path(root) / "P.uproject", Path(root) / "x.py")
             popen.assert_not_called()
 
+    def test_editor_runs_never_write_the_engine(self) -> None:
+        """The editor writes in its engine (Python bytecode, saved config, UBT's target queries and
+        their log rotation, which deletes old backups): every run is in the engine's overlay."""
+        with tempfile.TemporaryDirectory() as root:
+            engine = Path(root) / "UE"
+            project = ue.make_project(Path(root) / "AgentCheck")
+
+            def which(name: str) -> str:
+                return f"/usr/bin/{name}"
+
+            with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_ROOT": str(engine)}), \
+                    mock.patch.object(ue, "zen_listening", return_value=True), \
+                    mock.patch.object(ue, "find_editor", return_value=Path("/ue/UnrealEditor")), \
+                    mock.patch("shutil.which", side_effect=which), \
+                    mock.patch("subprocess.Popen") as popen:
+                popen.return_value.wait.return_value = 0
+                _ = ue.run_script(project, Path(root) / "x.py")
+                _ = ue.run_automation(project, "BlenderAgent.Springs")
+            for call in popen.call_args_list:
+                line = call.args[0]
+                bwrap = line.index("bwrap")
+                self.assertEqual(line[bwrap + 1:bwrap + 9], ["--dev-bind", "/", "/", "--overlay-src", str(engine.resolve()),
+                                                             "--tmp-overlay", str(engine.resolve()), "--"])
+                self.assertLess(bwrap, line.index("/ue/UnrealEditor"))
+            with mock.patch.object(ue, "zen_listening", return_value=True), \
+                    mock.patch.object(ue, "find_editor", return_value=Path("/ue/UnrealEditor")), \
+                    mock.patch("shutil.which", return_value=None), mock.patch("subprocess.Popen") as popen, \
+                    self.assertRaisesRegex(RuntimeError, "bwrap"):
+                _ = ue.run_script(project, Path(root) / "x.py")
+            popen.assert_not_called()
+
     def test_arguments_reach_the_environment(self) -> None:
         env = ue.environment({"export": "/tmp/out", "name": "Head"}, base={"PATH": "/bin"})
         self.assertEqual(env, {"PATH": "/bin", "AGENT_UE_ARG_EXPORT": "/tmp/out", "AGENT_UE_ARG_NAME": "Head"})
@@ -96,6 +127,131 @@ class UERunnerTest(unittest.TestCase):
             self.assertIn("r.Substrate=True", (project.parent / "Config" / "DefaultEngine.ini").read_text())
             self.assertTrue((project.parent / "Content" / "BlenderAgent").is_dir())
             self.assertEqual(ue.make_project(project.parent), project)  # kept as it is
+
+    def test_plugins_are_copied_in(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "Plugins" / "Springy"
+            (source / "Source" / "Springy" / "Private").mkdir(parents=True)
+            (source / "Springy.uplugin").write_text("{}")
+            (source / "Source" / "Springy" / "Private" / "A.cpp").write_text("int a;")
+            (source / "Binaries").mkdir()
+            (source / "Binaries" / "lib.so").write_text("built")
+            existing = ue.make_project(Path(root) / "AgentCheck")
+            with mock.patch.object(ue, "PLUGINS", Path(root) / "Plugins"):
+                project = ue.make_project(existing.parent, plugins=("Springy",))
+                copied = project.parent / "Plugins" / "Springy"
+                self.assertEqual((copied / "Source" / "Springy" / "Private" / "A.cpp").read_text(), "int a;")
+                self.assertTrue((copied / "Springy.uplugin").is_file())
+                self.assertFalse((copied / "Binaries").exists())  # build products are not source
+                enabled = {p["Name"] for p in json.loads(project.read_text())["Plugins"] if p["Enabled"]}
+                self.assertEqual(enabled, {"PythonScriptPlugin", "EditorScriptingUtilities", "Springy"})
+                target = (project.parent / "Source" / "AgentCheckEditor.Target.cs").read_text()
+                self.assertIn("class AgentCheckEditorTarget : TargetRules", target)
+                self.assertIn("Type = TargetType.Editor;", target)
+                # A second run brings the copy up to date: changed and removed files, built files kept.
+                (source / "Source" / "Springy" / "Private" / "A.cpp").write_text("int b;")
+                (source / "Source" / "Springy" / "Private" / "B.cpp").write_text("int c;")
+                (copied / "Source" / "Springy" / "Private" / "Old.cpp").write_text("gone")
+                (copied / "Binaries").mkdir()
+                (copied / "Binaries" / "UnrealEditor-Springy.so").write_text("built")
+                unchanged = (copied / "Springy.uplugin").stat().st_mtime_ns
+                self.assertEqual(ue.make_project(project.parent, plugins=("Springy",)), project)
+                private = copied / "Source" / "Springy" / "Private"
+                self.assertEqual(sorted(f.name for f in private.iterdir()), ["A.cpp", "B.cpp"])
+                self.assertEqual((private / "A.cpp").read_text(), "int b;")
+                self.assertTrue((copied / "Binaries" / "UnrealEditor-Springy.so").is_file())
+                self.assertEqual((copied / "Springy.uplugin").stat().st_mtime_ns, unchanged)  # not rewritten
+                self.assertEqual(len(json.loads(project.read_text())["Plugins"]), 3)  # listed once
+                with self.assertRaisesRegex(ValueError, "plugins: no plugin 'Nope'"):
+                    _ = ue.make_project(project.parent, plugins=("Nope",))
+            with self.assertRaisesRegex(ValueError, "a C# name"):
+                _ = ue.make_project(Path(root) / "Agent Check", plugins=("Springy",))
+
+    def test_build_command_overlays_the_engine(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            engine = Path(root) / "UE"
+            script = engine / "Engine" / "Build" / "BatchFiles" / "Linux" / "Build.sh"
+            script.parent.mkdir(parents=True)
+            script.write_text("")
+            with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_ROOT": str(engine)}), \
+                    mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+                line = ue.build_command(Path("/p/AgentCheck.uproject"), log=Path("/p/Saved/Logs/ubt.log"), jobs=6)
+                dry = ue.build_command(Path("/p/AgentCheck.uproject"), log=Path("/p/ubt.log"),
+                                       outdated=Path("/p/outdated.json"))
+            self.assertEqual(line[0], "bwrap")
+            # The engine is the lower layer of an overlay whose writes go to a throwaway tmpfs.
+            source = line.index("--overlay-src")
+            self.assertEqual(line[source + 1], str(engine))
+            self.assertEqual(line[source + 2:source + 4], ["--tmp-overlay", str(engine)])
+            build = line.index(str(script))
+            self.assertLess(source, build)  # the build runs inside the sandbox
+            self.assertEqual(line[build + 1:build + 4], ["AgentCheckEditor", "Linux", "Development"])
+            for flag in ("-Project=/p/AgentCheck.uproject", "-Log=/p/Saved/Logs/ubt.log", "-MaxParallelActions=6"):
+                self.assertIn(flag, line)
+            # Not -NoEngineChanges: Unreal 5.9's patch then regroups the engine's unity files.
+            self.assertNotIn("-NoEngineChanges", line)
+            self.assertFalse(any(arg.startswith("-WriteOutdatedActions") for arg in line))
+            self.assertIn("-WriteOutdatedActions=/p/outdated.json", dry)
+            with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_ROOT": str(engine)}), \
+                    mock.patch("shutil.which", return_value=None), self.assertRaisesRegex(RuntimeError, "bwrap"):
+                _ = ue.build_command(Path("/p/AgentCheck.uproject"), log=Path("/p/ubt.log"))
+
+    def test_engine_outputs(self) -> None:
+        outdated: dict[str, object] = {"Environment": {}, "Actions": [
+            {"Type": "Compile", "ProducedItems": ["/p/Plugins/X/Intermediate/a.o", "/p/Plugins/X/Intermediate/a.d"]},
+            {"Type": "Link", "ProducedItems": ["/ue/Engine/Binaries/Linux/libUnrealEditor-Engine.so"]},
+            {"Type": "Compile", "ProducedItems": ["/ue/Engine/Plugins/Y/Intermediate/b.o", "/ue2/c.o"]},
+        ]}
+        self.assertEqual(ue.engine_outputs(outdated, Path("/ue")),
+                         ["/ue/Engine/Binaries/Linux/libUnrealEditor-Engine.so", "/ue/Engine/Plugins/Y/Intermediate/b.o"])
+        self.assertEqual(ue.engine_outputs({"Actions": []}, Path("/ue")), [])
+
+    def test_build_refuses_to_change_the_engine(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            project = ue.make_project(Path(root) / "AgentCheck")
+            engine = Path(root) / "UE"
+
+            def fake(produced: list[str]) -> mock.Mock:
+                calls: list[list[str]] = []
+
+                def run(line: list[str], log: Path, _timeout: float, _env: object) -> ue.UERun:
+                    calls.append(line)
+                    dry = next((a for a in line if a.startswith("-WriteOutdatedActions=")), None)
+                    if dry is not None:
+                        Path(dry.split("=", 1)[1]).write_text(json.dumps({"Actions": [{"ProducedItems": produced}]}))
+                    return ue.UERun(0, log, [], [], 1.0)
+
+                return mock.Mock(side_effect=run, calls=calls)
+
+            with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_ROOT": str(engine)}), \
+                    mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+                refused = fake([str(engine / "Engine" / "Intermediate" / "x.o"), str(project.parent / "y.o")])
+                with mock.patch.object(ue, "_run", refused), self.assertRaisesRegex(RuntimeError, "x.o"):
+                    _ = ue.build_plugins(project)
+                self.assertEqual(refused.call_count, 1)  # the dry run only
+                allowed = fake([str(project.parent / "y.o")])
+                with mock.patch.object(ue, "_run", allowed):
+                    run = ue.build_plugins(project)
+                self.assertEqual(allowed.call_count, 2)
+                self.assertEqual(run.log.name, "agent_build.log")
+
+    def test_automation_command_and_results(self) -> None:
+        line = ue.automation_command(Path("/ue/UnrealEditor"), Path("/p/AgentCheck.uproject"), "BlenderAgent.Springs")
+        self.assertEqual(line[:2], ["/ue/UnrealEditor", "/p/AgentCheck.uproject"])
+        self.assertIn("-ExecCmds=Automation RunTests BlenderAgent.Springs;Quit", line)
+        for flag in ("-unattended", "-nullrhi", "-NoZenAutoLaunch=127.0.0.1:8559", "-stdout"):
+            self.assertIn(flag, line)
+        log = [
+            ("LogAutomationController: Display: Test Completed. Result={Success} Name={Settle} "
+             "Path={BlenderAgent.Springs.Settle}"),
+            ("LogAutomationController: Display: Test Completed. Result={Fail} Name={Json} "
+             "Path={BlenderAgent.Springs.Json}"),
+            "LogAutomationCommandLine: Display: **** TEST COMPLETE. EXIT CODE: -1 ****",
+        ]
+        self.assertEqual(ue.automation_results(log), {"BlenderAgent.Springs.Settle": "Success",
+                                                      "BlenderAgent.Springs.Json": "Fail"})
+        with self.assertRaisesRegex(ValueError, "tests"):
+            _ = ue.automation_command(Path("/ue/UnrealEditor"), Path("/p/A.uproject"), "A;Quit")
 
 
 if __name__ == "__main__":

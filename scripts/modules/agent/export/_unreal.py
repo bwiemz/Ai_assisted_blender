@@ -7,7 +7,9 @@ The Unreal Editor Python script ``export_asset`` writes beside a UE5 export: it 
 the manifest lists with the options they need, sets the LOD screen sizes and the lightmap's UV
 channel (none past Lightmass's 4), adds bone sockets and makes a material instance from the texture set, or for a toon export instances of the toon and
 outline master materials with every contract parameter. With a ragdoll it logs that the physics JSON
-was not applied: the physics asset is the one Unreal makes on import.
+was not applied: the physics asset is the one Unreal makes on import. With springs it imports
+``<name>.springs.json`` as ``DA_<name>_Springs`` through the BlenderAgentRuntime plugin's factory
+(``tools/agent/unreal/Plugins``), or says the plugin is needed.
 """
 
 from __future__ import annotations
@@ -53,7 +55,7 @@ def _path(relative):
     return os.path.join(FOLDER, relative)
 
 
-def _import(filename, options=None, destination=DESTINATION):
+def _import(filename, options=None, destination=DESTINATION, name=None, factory=None):
     task = unreal.AssetImportTask()
     task.set_editor_property("filename", filename)
     task.set_editor_property("destination_path", destination)
@@ -62,6 +64,10 @@ def _import(filename, options=None, destination=DESTINATION):
     task.set_editor_property("save", True)
     if options is not None:
         task.set_editor_property("options", options)
+    if name is not None:
+        task.set_editor_property("destination_name", name)
+    if factory is not None:
+        task.set_editor_property("factory", factory)
     unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
     paths = list(task.get_editor_property("imported_object_paths"))
     if not paths:
@@ -383,6 +389,26 @@ def report_physics(mesh):
                                                          asset.get_path_name() if asset else "(none)"))
 
 
+def import_springs():
+    """The springs data asset ``DA_<name>_Springs``, for the Spring Bones (BlenderAgent) AnimGraph
+    node, imported from the springs JSON with the BlenderAgentRuntime plugin's factory; None
+    without springs, or without the plugin (then the script says so)."""
+    relative = MANIFEST.get("springs")
+    if not relative:
+        return None
+    factory = getattr(unreal, "AgentSpringDataFactory", None)
+    if factory is None:
+        unreal.log_warning("%s: %s was not imported: enable BlenderAgent's BlenderAgentRuntime plugin "
+                           "(tools/agent/unreal/Plugins) for its springs asset and AnimGraph node"
+                           % (MANIFEST["name"], relative))
+        return None
+    name = "DA_%s_Springs" % MANIFEST["name"]
+    (asset,) = _import(_path(relative), name=name, factory=factory())
+    unreal.log("%s: springs in %s/%s (the Spring Bones (BlenderAgent) AnimGraph node uses it)"
+               % (MANIFEST["name"], DESTINATION, name))
+    return asset
+
+
 def main():
     kind = MANIFEST["kind"]
     textures = import_textures()
@@ -396,6 +422,7 @@ def main():
         add_bone_sockets(mesh)
         import_animations(mesh.get_editor_property("skeleton"))
         report_physics(mesh)
+        import_springs()
     if TOON is None or make_toon_instances(textures, mesh, kind) is None:
         make_material_instance(textures, mesh, kind)
     unreal.EditorAssetLibrary.save_loaded_asset(mesh)

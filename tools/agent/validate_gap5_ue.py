@@ -7,7 +7,7 @@ The fifth gap list's checks in Unreal Engine 5.9, headless, through ``tools/agen
 Run with any Python 3.11+ that has numpy, alone (no Blender test suite, validation or
 other Unreal at the same time: Unreal takes 10-20 GB)::
 
-    python3 tools/agent/validate_gap5_ue.py --only toon [--out DIR] [--project DIR] [--no-render]
+    python3 tools/agent/validate_gap5_ue.py [--only toon|springs] [--out DIR] [--project DIR] [--no-render]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -37,6 +37,17 @@ engine never starts one itself, so as not to replace the machine's shared one).
    character's left (the image's right) to its other half is above 1 lit from the left and
    below 1 from the right, within ``RATIO_TOLERANCE`` of Blender's. An editor that cannot take a
    screenshot offscreen is recorded as "no offscreen device", not a failure.
+
+``springs`` (Task 109):
+
+1. ``build``: ``make_project`` copies the ``BlenderAgentRuntime`` plugin
+   (``tools/agent/unreal/Plugins``) into the project with an editor target, and
+   ``ue.build_plugins`` builds it with UBT, the engine never written (an overlay; a build that
+   would make engine files is refused): the build exits 0.
+2. ``tests``: the plugin's automation tests (``BlenderAgent.Springs.*``) run in a headless editor
+   and all pass: ``Settle`` and ``Collide`` (the C++ solver's tip after 120 steps against
+   Blender's ``simulate_springs``, without and with a collider), ``Pose``, ``Json`` (the
+   ``AGENT_UE`` reader) and ``Import`` (the ``.springs.json`` factory).
 
 Results go to ``<out>/results_ue.json`` (default out: ``~/BlenderAgent/bench-out/gap5_ue``).
 Exit code 0 when every step passed.
@@ -500,7 +511,47 @@ def _toon(folder: Path, project: Path, render: bool, begin: Callable[[str], Step
     return steps
 
 
-CHECKS: dict[str, Callable[[Path, Path, bool], list[Step]]] = {"toon": toon}
+#: The code plugin the springs check builds, and the prefix of its automation tests.
+PLUGIN = "BlenderAgentRuntime"
+SPRING_TESTS = "BlenderAgent.Springs"
+#: Every one of its tests: all must run and pass.
+SPRING_TEST_NAMES = ("Settle", "Collide", "Pose", "Json", "Import")
+
+
+def springs(out: Path, project: Path, render: bool) -> list[Step]:
+    """Build the plugin in the project, then run its automation tests (no renderer either way)."""
+    del out, render  # Nothing to write but the logs, which are the project's; no screenshots.
+    project_file = ue.make_project(project, plugins=(PLUGIN,))
+    steps = [Step("build")]
+    try:
+        built = ue.build_plugins(project_file)
+    except RuntimeError as refused:  # It would have changed the engine: nothing was built.
+        _ = steps[0].need(False, str(refused))
+        steps[0].end()
+        return steps
+    steps[0].found.update({"log": str(built.log), "returncode": built.returncode, "build_seconds": round(built.seconds, 1),
+                           "errors": built.errors[:20]})
+    ok = steps[0].need(built.returncode == 0, f"the build failed with {built.returncode} (see {built.log})")
+    steps[0].end()
+    if not ok:
+        return steps
+    step = Step("tests")
+    steps.append(step)
+    run = ue.run_automation(project_file, SPRING_TESTS)
+    lines = run.log.read_text(encoding="utf-8", errors="replace").splitlines()
+    results = ue.automation_results(lines)
+    step.found.update({"log": str(run.log), "returncode": run.returncode, "ue_seconds": round(run.seconds, 1),
+                       "results": results, "tips": [line.strip() for line in lines if "cm apart" in line][:4]})
+    expected = {f"{SPRING_TESTS}.{name}" for name in SPRING_TEST_NAMES}
+    _ = step.need(set(results) == expected, f"tests that ran: {sorted(results)}, not {sorted(expected)}")
+    failed = sorted(name for name, result in results.items() if result != "Success")
+    _ = step.need(not failed, f"failed: {failed} (see {run.log})")
+    _ = step.need(run.returncode == 0, f"Unreal exited with {run.returncode} (log {run.log})")
+    step.end()
+    return steps
+
+
+CHECKS: dict[str, Callable[[Path, Path, bool], list[Step]]] = {"toon": toon, "springs": springs}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

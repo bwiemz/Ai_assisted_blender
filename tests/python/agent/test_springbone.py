@@ -8,8 +8,10 @@
 """Secondary chains (from hair cards and curves), collision capsules, spring-bone export and the
 preview simulation."""
 
+import ast
 import json
 import math
+import os
 import struct
 import tempfile
 import unittest
@@ -531,6 +533,76 @@ class EngineSpringTest(unittest.TestCase):
             mesh_file = next(f for f in manifest["files"] if f["role"] == "mesh")
             self.assertEqual(mesh_file["bones"], {"count": 8, "roots": ["root"]})  # 7 bones and the tip
             self.assertTrue(export.verify(manifest["manifest_path"])["ok"])
+            # Stiffness and gravity stay Blender's (metres per second): Unreal's node scales them.
+            self.assertIn("x 100", written["conventions"]["rates"])
+            self.assertEqual(written["springs"][0]["stiffness"], 0.5)
+
+    def test_unreal_script_imports_springs(self) -> None:
+        """The UE5 import script imports ``<name>.springs.json`` as ``DA_<name>_Springs`` with the
+        BlenderAgentRuntime plugin's factory, or says the plugin is needed."""
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = export.export_asset([self.mesh], target="UE5", out_dir=folder, lods=False, springs=True)
+            text = (Path(folder) / manifest["script"]).read_text()
+        tree = ast.parse(text)
+        wanted = {"_path", "_import", "import_springs", "MANIFEST", "DESTINATION", "FOLDER"}
+        kept: list[ast.stmt] = [node for node in tree.body
+                                if (isinstance(node, ast.FunctionDef) and node.name in wanted)
+                                or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in wanted
+                                                                         for t in node.targets))]
+        self.assertEqual(len(kept), 6, "the script has no import_springs")
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        self.assertIn("import_springs()", ast.unparse(main))
+        name = manifest["name"]
+
+        class Task:
+            values: dict[str, Any]
+
+            def __init__(self) -> None:
+                self.values = {}
+
+            def set_editor_property(self, key: str, value: Any) -> None:
+                self.values[key] = value
+
+            def get_editor_property(self, key: str) -> Any:
+                assert key == "imported_object_paths"
+                return [f"{self.values['destination_path']}/{self.values['destination_name']}"]
+
+        class Factory:
+            pass
+
+        def run(plugin: bool) -> tuple[Any, list[Task], list[str]]:
+            tasks: list[Task] = []
+            warnings: list[str] = []
+            tools = mock.Mock()
+            tools.import_asset_tasks.side_effect = tasks.extend
+            unreal = mock.Mock(spec=["AssetImportTask", "AssetToolsHelpers", "load_asset", "log", "log_warning",
+                                     *(["AgentSpringDataFactory"] if plugin else [])])
+            unreal.AssetImportTask = Task
+            unreal.AssetToolsHelpers.get_asset_tools.return_value = tools
+            def load_asset(path: str) -> str:
+                return "loaded " + path
+
+            unreal.load_asset.side_effect = load_asset
+            unreal.log_warning.side_effect = warnings.append
+            if plugin:
+                unreal.AgentSpringDataFactory = Factory
+            scope: dict[str, Any] = {"unreal": unreal, "os": os, "__file__": str(Path(folder) / manifest["script"])}
+            # The generated script's own code, run against a stand-in for Unreal's API.
+            exec(compile(ast.Module(body=kept, type_ignores=[]), manifest["script"], "exec"), scope)  # noqa: S102
+            return scope["import_springs"](), tasks, warnings
+
+        made, tasks, warnings = run(plugin=True)
+        self.assertEqual(made, f"loaded /Game/{name}/DA_{name}_Springs")
+        (task,) = tasks
+        self.assertEqual(task.values["filename"], str(Path(folder) / f"{name}.springs.json"))
+        self.assertEqual(task.values["destination_name"], f"DA_{name}_Springs")
+        self.assertIsInstance(task.values["factory"], Factory)
+        self.assertEqual(warnings, [])
+        made, tasks, warnings = run(plugin=False)
+        self.assertIsNone(made)
+        self.assertEqual(tasks, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("BlenderAgentRuntime", warnings[0])
 
     def test_springs_json_for_unity(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

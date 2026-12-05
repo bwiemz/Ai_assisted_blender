@@ -4,8 +4,15 @@
 
 """
 Unreal Editor, headless, for BlenderAgent's engine checks: find the editor, make the scratch
-project, run a Python script in it and read its log. Blender-free: the checks run it from any
-Python 3.11+.
+project (with this folder's code plugins copied in), build those plugins, run a Python script or
+automation tests in it and read its log. Blender-free: the checks run it from any Python 3.11+.
+
+Nothing here writes in the engine's folder: every Unreal process (the editor, UBT) runs in a
+sandbox (``bwrap``, ``sandboxed``) where that folder is the read-only lower layer of an overlay
+whose writes go to a throwaway tmpfs. Left alone, the editor writes there: Python bytecode of the
+engine's plugins, saved editor settings, and for a project with code UBT's target queries, whose
+log rotation deletes older backups. Plugins are built by UBT for the project's own editor target,
+after a dry run that refuses a build that would make or remake any file in the engine.
 
 Unreal runs alone (never next to the Blender test suite, a validation or another Unreal), capped
 at 20 GB of memory. Its first start compiles the global shaders, about 9 minutes.
@@ -29,8 +36,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-__all__ = ("UERun", "capped", "command", "environment", "find_editor", "make_project", "parse_log", "results",
-           "run_script", "zen_listening")
+__all__ = ("UERun", "automation_command", "automation_results", "build_command", "build_plugins", "capped",
+           "command", "engine_outputs", "engine_root", "environment", "find_editor", "make_project", "parse_log",
+           "results", "run_automation", "run_script", "sandboxed", "zen_listening")
 
 #: Where Unreal is built when ``BLENDER_AGENT_UE_ROOT`` does not say.
 DEFAULT_ROOT = Path("~/UE5.9-src")
@@ -40,10 +48,15 @@ CONTENT_FOLDER = "BlenderAgent"
 ZEN_PORT = int(os.environ.get("BLENDER_AGENT_UE_ZEN_PORT", "8559"))
 #: The most memory an Unreal run may take.
 MEMORY_MAX = "20G"
+#: The code plugins ``make_project`` can copy into a project (``Plugins/<name>`` beside this file).
+PLUGINS = Path(__file__).resolve().parent / "Plugins"
+#: What of a plugin is source, and copied: the rest (Binaries, Intermediate) is built in the project.
+_PLUGIN_PARTS = ("Source", "Resources", "Config", "Content", "Shaders")
 
 _ERROR = re.compile(r"\bError:|LogPython: Error")
 _RESULT = re.compile(r"LogPython: AGENT_UE (\{.*\})\s*$")
 _WARNING = re.compile(r"\bWarning:|LogPython: Warning")
+_TEST = re.compile(r"Test Completed\. Result=\{(\w+)\} Name=\{[^}]*\} Path=\{([^}]*)\}")
 
 
 @dataclass(frozen=True)
@@ -58,6 +71,11 @@ class UERun:
     seconds: float
 
 
+def engine_root() -> Path:
+    """The Unreal build's folder: ``BLENDER_AGENT_UE_ROOT``, default ``~/UE5.9-src``."""
+    return Path(os.environ.get("BLENDER_AGENT_UE_ROOT", str(DEFAULT_ROOT))).expanduser()
+
+
 def find_editor() -> Path:
     """
     ``UnrealEditor`` of the Unreal build at ``BLENDER_AGENT_UE_ROOT`` (default ``~/UE5.9-src``):
@@ -65,8 +83,7 @@ def find_editor() -> Path:
 
     :raises FileNotFoundError: If it is not there.
     """
-    root = Path(os.environ.get("BLENDER_AGENT_UE_ROOT", str(DEFAULT_ROOT))).expanduser()
-    editor = root / "Engine" / "Binaries" / "Linux" / "UnrealEditor"
+    editor = engine_root() / "Engine" / "Binaries" / "Linux" / "UnrealEditor"
     if not editor.is_file():
         raise FileNotFoundError(f"no UnrealEditor at {editor}: build Unreal or set BLENDER_AGENT_UE_ROOT")
     return editor
@@ -82,17 +99,97 @@ GameDefaultMap=/Engine/Maps/Entry
 """
 
 
-def make_project(path: Path) -> Path:
+_TARGET = """using UnrealBuildTool;
+
+// Made by BlenderAgent's ue.py: the editor target that builds the project's code plugins.
+public class @NAME@EditorTarget : TargetRules
+{
+	public @NAME@EditorTarget(TargetInfo Target) : base(Target)
+	{
+		Type = TargetType.Editor;
+		DefaultBuildSettings = BuildSettingsVersion.Latest;
+		IncludeOrderVersion = EngineIncludeOrderVersion.Latest;
+	}
+}
+"""
+
+
+def _same(a: Path, b: Path) -> bool:
+    return b.is_file() and a.stat().st_size == b.stat().st_size and a.read_bytes() == b.read_bytes()
+
+
+def _copy_plugin(source: Path, destination: Path) -> None:
+    """Bring ``destination``'s copy of plugin ``source`` up to date: its descriptor and source
+    folders, files rewritten only when they differ (so the build sees what changed), files gone
+    from the source removed. The built folders are left as they are."""
+    wanted: dict[Path, Path] = {Path(f"{source.name}.uplugin"): source / f"{source.name}.uplugin"}
+    for part in _PLUGIN_PARTS:
+        if (source / part).is_dir():
+            wanted.update({f.relative_to(source): f for f in (source / part).rglob("*") if f.is_file()})
+    for relative, original in wanted.items():
+        copy = destination / relative
+        if not _same(original, copy):
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            _ = shutil.copy2(original, copy)
+    for part in _PLUGIN_PARTS:
+        folder = destination / part
+        if not folder.is_dir():
+            continue
+        for f in sorted(folder.rglob("*"), reverse=True):  # files before their folders
+            if f.is_file() and f.relative_to(destination) not in wanted:
+                f.unlink()
+            elif f.is_dir() and not any(f.iterdir()):
+                f.rmdir()
+
+
+def _link_plugins(project: Path, plugins: Sequence[str]) -> None:
+    """Copy ``plugins`` into ``project``, enable them in it and give it an editor target to build them."""
+    name = project.stem
+    if not name.isidentifier():
+        raise ValueError(f"plugins: the project name {name!r} must be a C# name to build plugins (its target class)")
+    missing = [p for p in plugins if not (PLUGINS / p / f"{p}.uplugin").is_file()]
+    if missing:
+        raise ValueError(f"plugins: no plugin {missing[0]!r} in {PLUGINS}")
+    for plugin in plugins:
+        _copy_plugin(PLUGINS / plugin, project.parent / "Plugins" / plugin)
+    descriptor = cast(dict[str, object], json.loads(project.read_text(encoding="utf-8")))
+    entries = cast(list[dict[str, object]], descriptor.setdefault("Plugins", []))
+    changed = False
+    for plugin in plugins:
+        entry = next((e for e in entries if e.get("Name") == plugin), None)
+        if entry is None:
+            entries.append({"Name": plugin, "Enabled": True})
+            changed = True
+        elif entry.get("Enabled") is not True:
+            entry["Enabled"] = True
+            changed = True
+    if changed:
+        _ = project.write_text(json.dumps(descriptor, indent=1) + "\n", encoding="utf-8")
+    target = project.parent / "Source" / f"{name}Editor.Target.cs"
+    text = _TARGET.replace("@NAME@", name)
+    if not target.is_file() or target.read_text(encoding="utf-8") != text:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _ = target.write_text(text, encoding="utf-8")
+
+
+def make_project(path: Path, *, plugins: Sequence[str] = ()) -> Path:
     """
     A blank content-only project in folder ``path`` (made if missing), named after it: Python and
     the editor scripting utilities on, Substrate on, and a ``/Game/BlenderAgent`` folder. An
     existing project there is kept as it is.
 
+    :param plugins: Code plugins of this folder's ``Plugins`` to copy into the project's
+        ``Plugins`` (brought up to date on every call: a copy, so their build products stay in
+        the project) and enable, with an editor target ``<name>Editor`` to build them
+        (``build_plugins``).
     :return: The ``.uproject`` file.
+    :raises ValueError: For an unknown plugin, or with plugins a project name that is not a C# name.
     """
     path = path.expanduser().resolve()
     project = path / f"{path.name}.uproject"
     if project.is_file():
+        if plugins:
+            _link_plugins(project, plugins)
         return project
     (path / "Config").mkdir(parents=True, exist_ok=True)
     (path / "Content" / CONTENT_FOLDER).mkdir(parents=True, exist_ok=True)
@@ -106,6 +203,8 @@ def make_project(path: Path) -> Path:
     }
     (path / "Config" / "DefaultEngine.ini").write_text(_ENGINE_INI, encoding="utf-8")
     project.write_text(json.dumps(descriptor, indent=1) + "\n", encoding="utf-8")
+    if plugins:
+        _link_plugins(project, plugins)
     return project
 
 
@@ -121,6 +220,70 @@ def command(editor: Path, project: Path, script: Path, *, render: bool = False) 
     return [str(editor), str(project.resolve()), f"-ExecutePythonScript={script.resolve()}", "-unattended",
             "-nosplash", "-nopause", "-stdout", "-FullStdOutLogOutput", "-log",
             f"-NoZenAutoLaunch=127.0.0.1:{ZEN_PORT}", "-RenderOffscreen" if render else "-nullrhi"]
+
+
+def automation_command(editor: Path, project: Path, tests: str) -> list[str]:
+    """The command line that runs the automation tests whose names start with ``tests`` in
+    ``project`` (no renderer, on the engine's own Zen) and quits."""
+    if not tests or not re.fullmatch(r"[\w.+ -]+", tests):
+        raise ValueError(f"tests: expected a test name or prefix, not {tests!r}")
+    return [str(editor), str(project.resolve()), f"-ExecCmds=Automation RunTests {tests};Quit", "-unattended",
+            "-nosplash", "-nopause", "-stdout", "-FullStdOutLogOutput", "-log", f"-NoZenAutoLaunch=127.0.0.1:{ZEN_PORT}",
+            "-nullrhi"]
+
+
+def build_command(project: Path, *, log: Path, jobs: int = 8, outdated: Path | None = None) -> list[str]:
+    """
+    The command line that builds ``project``'s editor target (its code plugins) with UBT, in
+    Development, in a sandbox where the engine's folder is the read-only lower layer of an overlay
+    whose writes (UBT's action history, logs and traces) go to a throwaway tmpfs: the engine is
+    never written. Not ``-NoEngineChanges``: Unreal 5.9's patch then leaves engine files out of the
+    adaptive unity working set, which regroups the unity files of engine modules the shared engine
+    built otherwise. ``build_plugins`` checks with a dry run instead.
+
+    :param outdated: Only list the actions the build would run, as JSON in this file (UBT's
+        ``-WriteOutdatedActions``), and build nothing.
+    :raises RuntimeError: Without ``bwrap`` (no sandbox: no build).
+    """
+    script = engine_root().resolve() / "Engine" / "Build" / "BatchFiles" / "Linux" / "Build.sh"
+    line = [str(script), f"{project.stem}Editor", "Linux", "Development", f"-Project={project}", f"-Log={log}",
+            f"-MaxParallelActions={jobs}", "-WaitMutex"]
+    if outdated is not None:
+        line.append(f"-WriteOutdatedActions={outdated}")
+    return sandboxed(line)
+
+
+def sandboxed(line: Sequence[str]) -> list[str]:
+    """
+    ``line`` run where the engine's folder (``engine_root``) is the read-only lower layer of an
+    overlay whose writes go to a throwaway tmpfs (``bwrap``): what it writes there is gone when
+    it ends, and the engine is never written. The rest of the machine is as it is (devices, the
+    GPU and the network included).
+
+    :raises RuntimeError: Without ``bwrap``: nothing Unreal runs unsandboxed.
+    """
+    if shutil.which("bwrap") is None:
+        raise RuntimeError("bwrap is not installed: Unreal only runs with its engine folder kept unwritten")
+    root = str(engine_root().resolve())
+    return ["bwrap", "--dev-bind", "/", "/", "--overlay-src", root, "--tmp-overlay", root, "--", *line]
+
+
+def engine_outputs(outdated: Mapping[str, object], root: Path) -> list[str]:
+    """The files under ``root`` (the engine) that the actions of a UBT ``-WriteOutdatedActions``
+    listing would make or remake."""
+    actions = cast(list[dict[str, object]], outdated.get("Actions", []))
+    produced = (cast(list[str], action.get("ProducedItems", [])) for action in actions)
+    return [item for items in produced for item in items if Path(item).is_relative_to(root)]
+
+
+def automation_results(lines: Sequence[str]) -> dict[str, str]:
+    """Each finished automation test's result (``Success``, ``Fail``, ...) by its full name."""
+    found: dict[str, str] = {}
+    for line in lines:
+        match = _TEST.search(line)
+        if match is not None:
+            found[match.group(2)] = match.group(1)
+    return found
 
 
 def capped(line: Sequence[str], *, memory: str = MEMORY_MAX) -> list[str]:
@@ -179,20 +342,77 @@ def run_script(project: Path, script: Path, *, args: Mapping[str, str] | None = 
         where materials do not compile (``recompile_material`` raises).
     :param timeout: Seconds before the run is killed (its return code is then -9).
     :return: The run; its log is ``Saved/Logs/agent_<script>.log`` in the project.
-    :raises RuntimeError: If the engine's own Zen server is not running.
+    :raises RuntimeError: If the engine's own Zen server is not running, or without ``bwrap``
+        (``sandboxed``).
     :raises FileNotFoundError: If there is no editor (``find_editor``).
     """
     editor = find_editor()
+    _need_zen()
+    line = sandboxed(command(editor, project, script, render=render))
+    log = _log(project, f"agent_{script.stem}.log")
+    return _run(capped(line), log, timeout, environment(args or {}))
+
+
+def run_automation(project: Path, tests: str, *, timeout: float = 3600.0) -> UERun:
+    """
+    Run the automation tests whose names start with ``tests`` in ``project`` with Unreal Editor
+    headless (no renderer) and wait for it; ``automation_results`` reads each test's result from
+    the log. The editor quits when they are done, with exit code 0 only when all passed.
+
+    :return: The run; its log is ``Saved/Logs/agent_tests.log`` in the project.
+    :raises RuntimeError: If the engine's own Zen server is not running, or without ``bwrap``.
+    :raises FileNotFoundError: If there is no editor (``find_editor``).
+    :raises ValueError: For a ``tests`` that is not a test name or prefix.
+    """
+    line = sandboxed(automation_command(find_editor(), project, tests))
+    _need_zen()
+    return _run(capped(line), _log(project, "agent_tests.log"), timeout, dict(os.environ))
+
+
+def build_plugins(project: Path, *, jobs: int = 8, timeout: float = 3600.0) -> UERun:
+    """
+    Build ``project``'s code plugins (``make_project(..., plugins=...)``) with UBT
+    (``build_command``: the engine never written), capped in memory like an editor run. A dry run
+    first lists what the build would do; the build is refused if any of it is in the engine (the
+    engine's build products are not those of this target: another project's build changed them,
+    or the engine needs building). The binaries go to ``Plugins/<name>/Binaries`` in the project.
+
+    :return: The build; its log (UBT's output) is ``Saved/Logs/agent_build.log`` in the project,
+        UBT's own ``Saved/Logs/agent_ubt.log``. A failed dry run is returned as it is.
+    :raises RuntimeError: Without ``bwrap``, or when the build would make or remake engine files.
+    """
+    project = project.resolve()
+    log = _log(project, "agent_build.log")
+    listing = project.parent / "Saved" / "agent_outdated.json"
+    listing.unlink(missing_ok=True)
+    dry = _run(capped(build_command(project, log=log.with_name("agent_ubt_dry.log"), jobs=jobs, outdated=listing)),
+               log.with_name("agent_build_dry.log"), timeout, dict(os.environ))
+    if dry.returncode != 0 or not listing.is_file():
+        return dry
+    changes = engine_outputs(json.loads(listing.read_text(encoding="utf-8")), engine_root().resolve())
+    if changes:
+        raise RuntimeError(f"the build would make or remake {len(changes)} files in the engine, so it was not run "
+                           f"(see {listing}): {', '.join(changes[:5])}")
+    return _run(capped(build_command(project, log=log.with_name("agent_ubt.log"), jobs=jobs)), log, timeout,
+                dict(os.environ))
+
+
+def _need_zen() -> None:
     if not zen_listening():
         raise RuntimeError(f"nothing listens on Zen port {ZEN_PORT}: start the engine's own Zen server first (it is "
                            "isolated and never auto-launches one, so as not to replace the machine's shared Zen)")
+
+
+def _log(project: Path, name: str) -> Path:
     logs = project.resolve().parent / "Saved" / "Logs"
     logs.mkdir(parents=True, exist_ok=True)
-    log = logs / f"agent_{script.stem}.log"
+    return logs / name
+
+
+def _run(line: Sequence[str], log: Path, timeout: float, env: Mapping[str, str]) -> UERun:
     start = time.monotonic()
     with log.open("w", encoding="utf-8", errors="replace") as out:
-        process = subprocess.Popen(capped(command(editor, project, script, render=render)), stdout=out,
-                                   stderr=subprocess.STDOUT, env=environment(args or {}))
+        process = subprocess.Popen(list(line), stdout=out, stderr=subprocess.STDOUT, env=dict(env))
         try:
             returncode = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:

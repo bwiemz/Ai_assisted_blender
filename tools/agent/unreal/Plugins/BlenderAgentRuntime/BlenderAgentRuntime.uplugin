@@ -1,0 +1,25 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "BlenderAgent Runtime",
+	"Description": "Spring bones made in BlenderAgent: a data asset imported from <name>.springs.json and an AnimGraph node that simulates them as agent.rig.simulate_springs does in Blender.",
+	"Category": "Animation",
+	"CreatedBy": "BlenderAgent",
+	"EnabledByDefault": false,
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "BlenderAgentRuntime",
+			"Type": "Runtime",
+			"LoadingPhase": "PreDefault"
+		},
+		{
+			"Name": "BlenderAgentRuntimeEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		}
+	]
+}
