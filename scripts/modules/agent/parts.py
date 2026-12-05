@@ -29,11 +29,13 @@ details, eyes, the head template) stamp their parts as they build.
 from __future__ import annotations
 
 __all__ = (
+    "AUTO_SOURCES",
     "GROUP_PREFIX",
     "NAME_PATTERN",
     "PART_ATTRIBUTE",
     "TABLE_PROPERTY",
     "assign",
+    "auto",
     "carry",
     "check_name",
     "faces_of",
@@ -50,13 +52,16 @@ __all__ = (
 
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import bpy
 import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+
+if TYPE_CHECKING:
+    from ._seams import Graph
 
 from ._numbers import number, shown, whole
 from ._result import returns
@@ -103,8 +108,8 @@ def _mesh(obj: object, arg: str = "obj") -> bpy.types.Mesh:
     return obj.data
 
 
-def _attribute(mesh: bpy.types.Mesh) -> bpy.types.Attribute | None:
-    return next((a for a in mesh.attributes if a.name == PART_ATTRIBUTE), None)
+def _attribute(mesh: bpy.types.Mesh, name: str = PART_ATTRIBUTE) -> bpy.types.Attribute | None:
+    return next((a for a in mesh.attributes if a.name == name), None)
 
 
 def _ids(mesh: bpy.types.Mesh) -> Ints:
@@ -595,3 +600,429 @@ def _alive(block: bpy.types.ID) -> bool:
     except ReferenceError:
         return False
     return True
+
+
+# ---------------------------------------------------------------------------------------------
+# Automatic parts
+
+#: What :func:`auto` can split a mesh by, in the order it applies them.
+AUTO_SOURCES: tuple[str, ...] = ("CONNECTIVITY", "MATERIAL", "BONE", "COLOR", "NORMAL", "CURVATURE")
+# Body regions for the slots of agent.mocap.characterize (a finger joint is the hand's).
+_BODY = {"hips": "torso", "spine": "torso", "neck": "neck", "head": "head", "clavicle": "arm", "upperarm": "arm",
+         "forearm": "arm", "hand": "hand", "thigh": "leg", "calf": "leg", "foot": "foot", "toe": "foot"}
+_MIRROR_SCORE = 0.8  # agent.ingest.symmetry's score from which a mesh counts as mirrored
+_MIRROR_REACH = 0.02  # how near (a fraction of the bounding box diagonal) a mirrored centre must fall
+_MIRROR_AREA = 1.25  # how much larger one of a mirrored pair may be than the other
+
+
+def _sided(name: str) -> tuple[str, str]:
+    """A part name's stem and side (``_L``, ``_R``, or ``""`` for none)."""
+    return (name[:-2], name[-2:]) if name.endswith(("_L", "_R")) else (name, "")
+
+
+def _auto_by(by: object) -> tuple[tuple[str, ...], bool]:
+    """The sources asked for, in :data:`AUTO_SOURCES` order, and whether each must apply."""
+    if by is None:
+        return AUTO_SOURCES, False
+    if isinstance(by, (str, bytes)) or not isinstance(by, Sequence):
+        raise TypeError(f"by must be a list of sources ({', '.join(AUTO_SOURCES)}) or None, not {shown(by)}")
+    asked = list(by)
+    for source in asked:
+        if not isinstance(source, str) or source not in AUTO_SOURCES:
+            raise ValueError(f"by: {shown(source)} is not a source; sources: {', '.join(AUTO_SOURCES)}")
+    if not asked:
+        raise ValueError(f"by must name at least one source ({', '.join(AUTO_SOURCES)}), or be None for all")
+    return tuple(s for s in AUTO_SOURCES if s in asked), True
+
+
+def _auto_names(names: object) -> dict[str, str]:
+    if names is None:
+        return {}
+    if not isinstance(names, Mapping):
+        raise TypeError(f"names must map found part names to new ones, or be None, not {shown(names)}")
+    renames: dict[str, str] = {}
+    for old, new in cast(Mapping[object, object], names).items():
+        if not isinstance(old, str):
+            raise TypeError(f"names: keys must be part names, not {shown(old)}")
+        renames[old] = check_name(new, "names")
+    return renames
+
+
+def _deformer(obj: bpy.types.Object) -> bpy.types.Object | None:
+    """The armature deforming ``obj``: its first Armature modifier's, else an armature parent's."""
+    for modifier in obj.modifiers:
+        if isinstance(modifier, bpy.types.ArmatureModifier) and modifier.object is not None \
+                and modifier.object.type == 'ARMATURE':
+            return modifier.object
+    parent = obj.parent
+    if parent is not None and parent.type == 'ARMATURE' and obj.parent_type == 'ARMATURE':
+        return parent
+    return None
+
+
+def _has_colors(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> bool:
+    """Whether ``obj`` has colour beyond its materials' own: a base-colour image or vertex colours."""
+    from .ingest._colors import base_color  # see _segments
+
+    active = mesh.color_attributes.active_color
+    if isinstance(active, bpy.types.ByteColorAttribute | bpy.types.FloatColorAttribute) \
+            and active.domain in ('POINT', 'CORNER'):
+        return True
+    return any(base_color(slot.material).image is not None for slot in obj.material_slots if slot.material)
+
+
+def _split(labels: Ints, named: dict[int, str], by: Ints, by_named: dict[int, str]) -> tuple[Ints, dict[int, str]]:
+    """Each face's label split by ``by``: one label per pair of labels, keeping either's name."""
+    stride = int(by.max()) + 1 if by.size else 1
+    pairs, inverse = np.unique(labels * stride + by, return_inverse=True)
+    merged: dict[int, str] = {}
+    for label, pair in enumerate(pairs.tolist()):
+        old, new = divmod(int(pair), stride)
+        name = named.get(old) or by_named.get(new)
+        if name is not None:
+            merged[label] = name
+    return inverse.ravel().astype(np.int64), merged
+
+
+def _centres(mesh_graph: Graph) -> npt.NDArray[np.float64]:
+    """Each face's centre (the mean of its corners), world space."""
+    corners = mesh_graph.positions[mesh_graph.corner_verts].astype(np.float64)
+    faces = len(mesh_graph.starts)
+    summed = np.stack([np.bincount(mesh_graph.face_of, corners[:, k], minlength=faces) for k in range(3)], axis=1)
+    return summed / np.maximum(mesh_graph.counts, 1)[:, None]
+
+
+def _loose(mesh_graph: Graph) -> Ints:
+    """Each face's loose piece: faces joined through shared vertices."""
+    from ._seams import components
+
+    faces = len(mesh_graph.starts)
+    roots = components(faces + len(mesh_graph.positions), mesh_graph.face_of.astype(np.int64),
+                        faces + mesh_graph.corner_verts.astype(np.int64))
+    return np.unique(roots[:faces], return_inverse=True)[1].ravel().astype(np.int64)
+
+
+def _creases(mesh_graph: Graph, crease_angle: float) -> Ints:
+    """Each face's region, grown across every edge but concave ones sharper than ``crease_angle``."""
+    from ._seams import charts
+
+    sharp = np.flatnonzero((mesh_graph.face_count == 2) & (mesh_graph.dihedral() > crease_angle))
+    f0, f1 = mesh_graph.edge_faces[sharp, 0], mesh_graph.edge_faces[sharp, 1]
+    centres = _centres(mesh_graph)
+    # Concave: each face's centre lies in front of the other face (summed, so the test is symmetric).
+    rise = np.einsum("ij,ij->i", centres[f1] - centres[f0], mesh_graph.normals[f0] - mesh_graph.normals[f1])
+    cuts = np.zeros(len(mesh_graph.edges), dtype=np.bool_)
+    cuts[sharp] = rise > 0.0
+    return charts(mesh_graph, cuts)
+
+
+def _body_part(slot: str) -> str:
+    """The body region a characterized slot belongs to: ``upperarm_l`` is ``arm_L``."""
+    base, *rest = slot.split("_")
+    region = "hand" if len(rest) == 2 else _BODY[base]  # thumb_l_1: a finger joint
+    return f"{region}_{rest[0].upper()}" if rest else region
+
+
+def _bone_parts(rig: bpy.types.Object) -> dict[str, str]:
+    """Each bone's body region, through the nearest characterized bone up its chain."""
+    from .mocap import characterize  # agent.mocap imports modules that import this one
+
+    data = rig.data
+    assert isinstance(data, bpy.types.Armature)
+    try:
+        slots = characterize(rig).bones()
+    except ValueError:  # not a humanoid: the bones still split the mesh, unnamed
+        slots = {}
+    regions: dict[str, str] = {}
+    for bone in data.bones:
+        walk: bpy.types.Bone | None = bone
+        while walk is not None and walk.name not in slots:
+            walk = walk.parent
+        if walk is not None:
+            regions[bone.name] = _body_part(slots[walk.name])
+    return regions
+
+
+def _bones(obj: bpy.types.Object, mesh: bpy.types.Mesh, mesh_graph: Graph, rig: bpy.types.Object
+           ) -> tuple[Ints, dict[int, str]]:
+    """Each face's label by the body region (else the bone) weighing most on its corners."""
+    data = rig.data
+    assert isinstance(data, bpy.types.Armature)
+    regions = _bone_parts(rig)
+    keys: list[str] = []  # a region's name, or "bone:<name>" for a bone in no region
+    column: dict[int, int] = {}
+    for group in obj.vertex_groups:
+        bone = data.bones.get(group.name)
+        if bone is not None and bone.use_deform:
+            key = regions.get(bone.name, f"bone:{bone.name}")
+            if key not in keys:
+                keys.append(key)
+            column[group.index] = keys.index(key)
+    weights = np.zeros((len(mesh.vertices), len(keys) + 1))  # the last column: no bone
+    for vertex in mesh.vertices:
+        for element in vertex.groups:
+            k = column.get(element.group)
+            if k is not None:
+                weights[vertex.index, k] += element.weight
+    face_weights = np.zeros((len(mesh_graph.starts), len(keys) + 1))
+    np.add.at(face_weights, mesh_graph.face_of, weights[mesh_graph.corner_verts])
+    face_weights[:, -1] = np.where(face_weights[:, :-1].sum(axis=1) > 0.0, -1.0, 1.0)
+    labels = face_weights.argmax(axis=1).astype(np.int64)
+    return labels, {k: key for k, key in enumerate(keys) if not key.startswith("bone:")}
+
+
+def _segments(obj: bpy.types.Object, mesh: bpy.types.Mesh, features: tuple[str, ...], min_faces: int,
+              seed: int) -> Ints:
+    """Each face's segment from agent.ingest.segment, leaving no attribute and the face sets as they were."""
+    # The module, not the package: agent.ingest imports modules that import this one.
+    from .ingest.parts import segment
+
+    face_sets = ".sculpt_face_set"
+    work = "agent_auto_segment"
+    while _attribute(mesh, work) is not None:
+        work += "_"
+    held = _attribute(mesh, face_sets)
+    kept: Ints | None = None
+    if isinstance(held, bpy.types.IntAttribute) and held.domain == 'FACE':
+        values = np.zeros(len(mesh.polygons), dtype=np.int32)
+        held.data.foreach_get("value", values)
+        kept = values.astype(np.int64)
+    try:
+        _ = segment(obj, by=features, min_faces=min_faces, seed=seed, attribute=work)
+        found = _attribute(mesh, work)
+        assert isinstance(found, bpy.types.IntAttribute)
+        labels = np.zeros(len(mesh.polygons), dtype=np.int32)
+        found.data.foreach_get("value", labels)
+        return labels.astype(np.int64)
+    finally:
+        made = _attribute(mesh, work)
+        if made is not None:
+            mesh.attributes.remove(made)
+        sets = _attribute(mesh, face_sets)
+        if kept is None and sets is not None:
+            mesh.attributes.remove(sets)
+        elif kept is not None and isinstance(sets, bpy.types.IntAttribute) and sets.domain == 'FACE':
+            sets.data.foreach_set("value", kept.astype(np.int32))
+        mesh.update()
+
+
+def _absorb(mesh_graph: Graph, labels: Ints, min_faces: int) -> Ints:
+    """
+    Pieces (joined faces of one label) under ``min_faces`` faces take the label of their
+    largest neighbouring piece, smallest first; a piece with no neighbour keeps its own.
+    """
+    import heapq
+
+    from ._seams import charts
+
+    two = mesh_graph.face_count == 2
+    ends = mesh_graph.edge_faces
+    seams = np.zeros(len(ends), dtype=np.bool_)
+    seams[two] = labels[ends[two, 0]] != labels[ends[two, 1]]
+    pieces = charts(mesh_graph, seams)
+    size = np.bincount(pieces).tolist()
+    if min(size) >= min_faces:
+        return labels
+    piece_label = np.zeros(len(size), dtype=np.int64)
+    piece_label[pieces] = labels
+    border = two & seams
+    neighbours: list[set[int]] = [set() for _ in size]
+    for p, q in zip(pieces[ends[border, 0]].tolist(), pieces[ends[border, 1]].tolist(), strict=True):
+        neighbours[p].add(q)
+        neighbours[q].add(p)
+    parent = list(range(len(size)))
+    queue = [(count, p) for p, count in enumerate(size) if count < min_faces]
+    heapq.heapify(queue)
+    while queue:
+        count, p = heapq.heappop(queue)
+        if parent[p] != p or count != size[p] or not neighbours[p]:
+            continue
+        q = max(neighbours[p], key=lambda r: (size[r], -r))  # the largest; of equals, the first
+        parent[p] = q
+        size[q] += size[p]
+        for r in neighbours[p] - {q}:
+            neighbours[r].discard(p)
+            neighbours[r].add(q)
+            neighbours[q].add(r)
+        neighbours[q].discard(p)
+        neighbours[p] = set()
+        if size[q] < min_faces:
+            heapq.heappush(queue, (size[q], q))
+    for p in range(len(size)):
+        root = p
+        while parent[root] != root:
+            root = parent[root]
+        piece_label[p] = piece_label[root]
+    return np.unique(piece_label[pieces], return_inverse=True)[1].ravel().astype(np.int64)
+
+
+def _mirrored(obj: bpy.types.Object, mesh_graph: Graph, labels: Ints, named: dict[int, str]
+              ) -> list[tuple[int, int]]:
+    """Pairs (left, right) of labels mirroring each other, when the mesh is mirrored."""
+    from .ingest.prep import symmetry  # see _segments
+
+    count = int(labels.max()) + 1
+    open_ = [k for k in range(count) if not _sided(named.get(k, ""))[1]]
+    if len(open_) < 2:
+        return []
+    plane = symmetry(obj)
+    if float(plane["score"]) < _MIRROR_SCORE:
+        return []
+    normal = np.asarray(plane["plane_normal"], dtype=np.float64)
+    point = np.asarray(plane["plane_point"], dtype=np.float64)
+    areas = np.bincount(labels, mesh_graph.areas, minlength=count)
+    weights = mesh_graph.areas + 1e-12  # a part of faces without area still has a centre
+    centres = _centres(mesh_graph)
+    middle = np.stack([np.bincount(labels, centres[:, k] * weights, minlength=count) for k in range(3)], axis=1)
+    middle /= np.bincount(labels, weights, minlength=count)[:, None]
+    positions = mesh_graph.positions
+    reach = _MIRROR_REACH * float(np.linalg.norm(positions.max(axis=0) - positions.min(axis=0)))
+    side = (middle - point) @ normal
+    lefts = [k for k in open_ if side[k] > reach]
+    rights = [k for k in open_ if side[k] < -reach]
+    candidates: list[tuple[float, int, int]] = []
+    for left in lefts:
+        image = middle[left] - 2.0 * side[left] * normal
+        for right in rights:
+            similar = max(areas[left], areas[right]) <= _MIRROR_AREA * min(areas[left], areas[right])
+            distance = float(np.linalg.norm(middle[right] - image))
+            if named.get(left) == named.get(right) and similar and distance <= reach:
+                candidates.append((distance, left, right))
+    pairs: list[tuple[int, int]] = []
+    taken: set[int] = set()
+    for _distance, left, right in sorted(candidates):
+        if left not in taken and right not in taken:
+            taken |= {left, right}
+            pairs.append((left, right))
+    return pairs
+
+
+def _final_names(labels: Ints, named: dict[int, str], pairs: list[tuple[int, int]], areas: npt.NDArray[np.float64]
+                 ) -> list[str]:
+    """Each label's part name: named regions numbered past the first, the rest ``part_NN``."""
+    count = int(labels.max()) + 1
+    sides = {left: "_L" for left, _ in pairs} | {right: "_R" for _, right in pairs}
+    result = [""] * count
+    regions: dict[tuple[str, str], list[int]] = {}
+    for label, name in named.items():
+        stem, side = _sided(name)
+        side = side or sides.get(label, "")
+        regions.setdefault((stem, side), []).append(label)
+    for (stem, side), members in regions.items():
+        members.sort(key=lambda k: (-areas[k], k))
+        for n, label in enumerate(members):
+            result[label] = f"{stem}_{n:02d}{side}" if n else f"{stem}{side}"
+    partner = {left: right for left, right in pairs} | {right: left for left, right in pairs}
+    units: list[tuple[float, int, list[tuple[int, str]]]] = []
+    for label in range(count):
+        if label in named or (label in partner and sides[label] == "_R"):
+            continue
+        if label in partner:
+            right = partner[label]
+            units.append((-max(areas[label], areas[right]), min(label, right), [(label, "_L"), (right, "_R")]))
+        else:
+            units.append((-areas[label], label, [(label, "")]))
+    units.sort(key=lambda unit: (unit[0], unit[1]))
+    for n, (_area, _first, members) in enumerate(units):
+        for label, side in members:
+            result[label] = f"part_{n:02d}{side}"
+    return result
+
+
+@returns("parts", "method", nested={"parts": ("id", "name", "kind", "faces", "area", "bbox")})
+def auto(obj: bpy.types.Object, *, by: Sequence[str] | None = None, min_faces: int = 50, crease_angle: float = 50.0,
+         symmetry: bool = True, seed: int = 0, names: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """
+    Give mesh object ``obj`` parts found from its shape, for a mesh made elsewhere (an import, a
+    scan, a generated model). Each source splits the parts the ones before it found:
+
+    - ``CONNECTIVITY``: loose pieces;
+    - ``MATERIAL``: material slots;
+    - ``BONE``: the body region of the deform bones weighing most on each face, from
+      :func:`agent.mocap.characterize` (``head``, ``neck``, ``torso``, ``arm_L``, ``hand_L``,
+      ``leg_L``, ``foot_L``; a bone outside them counts as the nearest one up its chain, and on a
+      rig that is not a humanoid each bone is an unnamed part);
+    - ``COLOR`` and ``NORMAL``: :func:`agent.ingest.segment` (both at once when both are asked
+      for); its attribute is removed and the sculpt face sets left as they were;
+    - ``CURVATURE``: regions grown across every edge but concave ones sharper than ``crease_angle``.
+
+    Then pieces under ``min_faces`` faces join their largest neighbour; with ``symmetry``, parts
+    mirroring each other across the mesh's mirror plane (:func:`agent.ingest.symmetry`, when it
+    scores at least 0.8) get ``_L`` (the side the plane's normal points to: a character's left,
+    +X) and ``_R``. Body regions keep their names (``arm_L``; a second ``arm_L`` piece is
+    ``arm_01_L``); the others are ``part_00``, ``part_01``, …, largest first (a mirrored pair is
+    one number). ``obj``'s parts are replaced.
+
+    :param by: The sources, or None for every source that applies to ``obj``: ``BONE`` when an
+        armature deforms it, ``COLOR`` and ``NORMAL`` when it has a base-colour image or vertex
+        colours. A ``BONE`` asked for by name needs an armature.
+    :param min_faces: Pieces with fewer faces join a neighbour (0: none do).
+    :param crease_angle: How sharp (degrees between face normals) a concave edge must be to cut.
+    :param symmetry: Whether mirrored parts get sides.
+    :param seed: Seeds :func:`agent.ingest.segment`: the same seed gives the same parts.
+    :param names: Renames, found name to new name, applied last.
+    :return: ``parts``: as :func:`summary` gives them; ``method``: the sources applied, in order.
+    :raises ValueError: For an unknown source, ``BONE`` asked for with no armature, a mesh without
+        faces, or ``names`` naming a part not found, giving a bad name or two parts one name.
+    """
+    mesh = _mesh(obj)
+    sources, strict = _auto_by(by)
+    smallest = whole(min_faces, "min_faces", low=0)
+    crease = number(crease_angle, "crease_angle", low=0.0, high=180.0)
+    if not isinstance(cast(object, symmetry), bool):  # MCP callers send any JSON type
+        raise TypeError(f"symmetry must be True or False, not {shown(symmetry)}")
+    if isinstance(seed, bool) or not isinstance(cast(object, seed), int):
+        raise TypeError(f"seed must be a whole number, not {shown(seed)}")
+    renames = _auto_names(names)
+    if not mesh.polygons:
+        raise ValueError(f"obj: {obj.name!r} has no faces to make parts of")
+    rig = _deformer(obj)
+    if "BONE" in sources and rig is None:
+        if strict:
+            raise ValueError(f"by: BONE needs an armature deforming {obj.name!r} (an Armature modifier or an "
+                             "armature parent), and it has none")
+        sources = tuple(s for s in sources if s != "BONE")
+    if not strict and not _has_colors(obj, mesh):
+        sources = tuple(s for s in sources if s not in ("COLOR", "NORMAL"))
+
+    from ._seams import graph
+
+    mesh_graph = graph(obj)
+    labels = np.zeros(len(mesh.polygons), dtype=np.int64)
+    named: dict[int, str] = {}
+    features = tuple(s for s in sources if s in ("COLOR", "NORMAL"))
+    for source in sources:
+        by_named: dict[int, str] = {}
+        if source == "CONNECTIVITY":
+            split = _loose(mesh_graph)
+        elif source == "MATERIAL":
+            split = np.maximum(mesh_graph.materials.astype(np.int64), 0)
+        elif source == "BONE":
+            assert rig is not None
+            split, by_named = _bones(obj, mesh, mesh_graph, rig)
+        elif source in features:
+            if source != features[0]:
+                continue  # segmented with the source before it
+            split = _segments(obj, mesh, features, smallest, seed)
+        else:
+            split = _creases(mesh_graph, crease)
+        labels, named = _split(labels, named, split, by_named)
+    if smallest > 0:
+        kept = _absorb(mesh_graph, labels, smallest)
+        # Each new label is one of the old ones: carry its name.
+        old_of = np.zeros(int(kept.max()) + 1, dtype=np.int64)
+        old_of[kept] = labels
+        named = {k: named[int(old)] for k, old in enumerate(old_of.tolist()) if int(old) in named}
+        labels = kept
+    areas = np.bincount(labels, mesh_graph.areas, minlength=int(labels.max()) + 1)
+    pairs = _mirrored(obj, mesh_graph, labels, named) if symmetry else []
+    found = _final_names(labels, named, pairs, areas)
+    unknown = sorted(set(renames) - set(found))
+    if unknown:
+        raise ValueError(f"names: {', '.join(unknown)} not found; the parts found: {', '.join(sorted(found))}")
+    final = [renames.get(name, name) for name in found]
+    if len(set(final)) < len(final):
+        twice = sorted({name for name in final if final.count(name) > 1})
+        raise ValueError(f"names gives two parts the name {', '.join(twice)}")
+    _ = assign(obj, [final[k] for k in labels.tolist()])
+    return {"parts": summary(obj)["parts"], "method": list(sources)}

@@ -33,6 +33,7 @@ from mathutils import Matrix, Vector, kdtree
 from mathutils.bvhtree import BVHTree
 
 from ._numbers import number, shown, whole
+from ._seams import components as _components
 from ._surface import world_matrix
 from .shapes.core import choice, flag
 
@@ -123,22 +124,6 @@ def _objects(value: object) -> list[bpy.types.Object]:
     if not found:
         raise ValueError("objects holds no mesh objects")
     return found
-
-
-def _components(count: int, a: Ints, b: Ints) -> Ints:
-    """Each item's label (the smallest item it is linked to through ``a[i]``-``b[i]`` links)."""
-    parent = np.arange(count)
-    while True:
-        pa, pb = parent[a], parent[b]
-        differ = pa != pb
-        if not differ.any():
-            return parent
-        np.minimum.at(parent, np.maximum(pa, pb)[differ], np.minimum(pa, pb)[differ])  # hook roots onto roots
-        while True:  # point every item at its root
-            jumped = parent[parent]
-            if np.array_equal(jumped, parent):
-                break
-            parent = jumped
 
 
 @dataclass

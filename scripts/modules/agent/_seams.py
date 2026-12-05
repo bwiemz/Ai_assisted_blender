@@ -682,6 +682,22 @@ def lengthen(mesh_graph: Graph, seams: Bools, faces: Ints, weights: Floats) -> l
     return sorted(path)
 
 
+def components(count: int, a: Ints, b: Ints) -> Ints:
+    """Each of ``count`` items' label: the smallest item it is linked to through ``a[i]``-``b[i]`` links."""
+    parent = np.arange(count)
+    while True:
+        pa, pb = parent[a], parent[b]
+        differ = pa != pb
+        if not differ.any():
+            return parent
+        np.minimum.at(parent, np.maximum(pa, pb)[differ], np.minimum(pa, pb)[differ])  # hook roots onto roots
+        while True:  # point every item at its root
+            jumped = parent[parent]
+            if np.array_equal(jumped, parent):
+                break
+            parent = jumped
+
+
 def charts(mesh_graph: Graph, seams: Bools) -> Ints:
     """
     Each face's chart: faces joined across uncut edges, numbered from 0 in the order of each

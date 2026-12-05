@@ -30,8 +30,8 @@ from mathutils import Matrix, Vector
 
 from ._numbers import as_float, finite, number, real, shown
 from ._result import returns
+from ._seams import components as _components
 from .checkpoint import RolledBack, transaction
-from .dressing import _components  # pyright: ignore[reportPrivateUsage] (the package's one union of linked items)
 from .parts import assign, check_name, stamp
 from .rig.builder import (
     _editing,  # pyright: ignore[reportPrivateUsage] (the rig builder's Edit mode)

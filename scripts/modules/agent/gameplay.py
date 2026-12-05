@@ -32,11 +32,9 @@ from mathutils.bvhtree import BVHTree
 
 from ._numbers import MOST_INT, finite, number, real, shown, whole
 from ._result import returns
+from ._seams import components as _components
 from .checkpoint import RolledBack, transaction
-from .dressing import (
-    _bounds,  # pyright: ignore[reportPrivateUsage] (the package's bounds of what an object shows)
-    _components,  # pyright: ignore[reportPrivateUsage] (the package's one union of linked items)
-)
+from .dressing import _bounds  # pyright: ignore[reportPrivateUsage] (the package's bounds of what an object shows)
 from .export import EXPORT_SETTINGS, TARGETS, to_engine
 from .export._records import record
 from .export.layout import (
