@@ -255,6 +255,54 @@ class ScatterTest(unittest.TestCase):
             _ = decals.scatter(building, self.atlas(), rules=[{"kind": "grime", "count": 6000, "where": "WALLS"}] * 2)
         self.assertEqual((len(bpy.data.objects), len(bpy.data.materials), len(bpy.data.images)), before)
 
+    def ground(self) -> bpy.types.Object:
+        """A 10 m square of 20,000 triangles."""
+        bm = bmesh.new()
+        _ = bmesh.ops.create_grid(bm, x_segments=100, y_segments=100, size=5.0)
+        mesh = bpy.data.meshes.new("Ground")
+        bm.to_mesh(mesh)
+        bm.free()
+        obj = bpy.data.objects.new("Ground", mesh)
+        bpy.context.collection.objects.link(obj)
+        return obj
+
+    def test_scatter_size_limit(self) -> None:
+        ground = self.ground()
+        before = (len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials), len(bpy.data.images))
+        start = time.perf_counter()
+        with self.assertRaisesRegex(ValueError, r"rules\[1\]\.size"):  # 120 decals each over the whole ground
+            _ = decals.scatter(ground, self.atlas(), rules=[{"kind": "puddle", "count": 5, "where": "GROUND"},
+                                                            {"kind": "puddle", "count": 120, "where": "GROUND",
+                                                             "size": [100.0, 100.0]}])
+        self.assertLess(time.perf_counter() - start, 2.0)  # refused before the work, not after it
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials), len(bpy.data.images)),
+                         before)
+
+    def test_scatter_dense_patch_limit(self) -> None:
+        ground = self.ground()
+        bm = bmesh.new()
+        bm.from_mesh(mesh_of(ground))
+        wall = [bm.verts.new(co) for co in ((-1e3, 50.0, 0.0), (1e3, 50.0, 0.0), (0.0, 50.0, 1e3))]  # one vast wall
+        _ = bm.faces.new(wall)
+        bm.to_mesh(mesh_of(ground))
+        bm.free()
+        before = (len(bpy.data.objects), len(bpy.data.meshes))
+        with mock.patch.object(decals, "_MOST_NEAR", 2000), self.assertRaisesRegex(ValueError, "triangles"):
+            _ = decals.scatter(ground, self.atlas(), rules=[{"kind": "puddle", "count": 40, "where": "GROUND"}])
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes)), before)  # the mean triangle's huge: counted as met
+
+    def test_scatter_reuses_its_atlas(self) -> None:
+        ground = self.ground()
+        images, materials = len(bpy.data.images), len(bpy.data.materials)
+        rule = [{"kind": "puddle", "count": 2, "where": "GROUND"}]
+        first = decals.scatter(ground, self.atlas(), rules=rule, seed=1)
+        second = decals.scatter(ground, self.atlas(), rules=rule, seed=2)  # the same sheet again
+        self.assertEqual((len(bpy.data.images), len(bpy.data.materials)), (images + 1, materials + 1))
+        self.assertEqual(mesh_of(first[0]).materials[0], mesh_of(second[0]).materials[0])
+        sheet, layout = self.atlas()
+        _ = decals.scatter(ground, (sheet * 0.5, layout), rules=rule)  # another sheet: another image
+        self.assertEqual(len(bpy.data.images), images + 2)
+
     def test_scatter_scale(self) -> None:
         bm = bmesh.new()
         _ = bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((0.0, 0.0, 4.0)) @ Matrix.Diagonal((10.0, 6.0, 8.0, 1.0)))

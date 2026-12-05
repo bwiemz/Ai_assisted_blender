@@ -20,6 +20,7 @@ Typical use::
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
@@ -50,6 +51,8 @@ DECAL_RECORD = "agent_decal"
 _MOST_TEXTURE = 4096
 _MOST_SIZE = 1e5  # metres
 _MOST_DECALS = 10_000
+_MOST_NEAR = 2_000_000  # triangles one scatter call's decals may clip in all (about 10 us each)
+_ATLAS_RECORD = "agent_decal_atlas"  # on scatter's atlas image: a hash of the sheet it holds
 _MOST_MITRE = 6.0  # a vertex where faces meet moves at most this many offsets, to clear them all
 _SIDE = 0.2  # faces whose normal's z is within this of 0 are walls
 _UP = 0.9  # and at least this, ground
@@ -676,11 +679,17 @@ def _band(corners: Floats, top: float) -> tuple[Floats, Floats]:
     return fan, 0.5 * np.linalg.norm(np.cross(fan[:, 1] - fan[:, 0], fan[:, 2] - fan[:, 0]), axis=1)
 
 
+def _reach(side: float) -> float:
+    """How far from its centre a scattered decal of ``side`` metres looks: its box, lifted, and a hair."""
+    return side * math.sqrt(3.0) / 2.0 + _MOST_MITRE * _OFFSET + 0.01
+
+
 def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tuple[int, int]]], *,
             rules: Sequence[Mapping[str, Any]], seed: int = 0) -> list[bpy.types.Object]:
     """
-    Decals scattered over ``target`` by rules, in order, all from one atlas (one image and one
-    material for the call). A rule is a dict:
+    Decals scattered over ``target`` by rules, in order, all from one atlas: one image and one
+    material, made by the first call given this sheet and shared by every later one. A rule is a
+    dict:
 
     - ``kind``: the atlas cell to show (a name of its layout);
     - ``count``: how many (default 1; at most 10,000 over all the rules);
@@ -692,7 +701,9 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
 
     Places are picked at random by area (by length on edges), turned at random (walls by up to
     15 degrees). A decal that finds no faces is tried elsewhere, 8 times at most. Each decal is
-    ``project``'s, its ``agent_decal`` record also naming its ``kind``.
+    ``project``'s, its ``agent_decal`` record also naming its ``kind``. One call clips at most
+    2,000,000 of the target's triangles in all (each decal those within its reach): rules asking
+    for more, by the target's mean triangle, are refused before any is made.
 
     :param target: The mesh object.
     :param atlas: (sheet, layout) as ``image.atlas(..., origin="BOTTOM")`` gives it: an H x W x 4
@@ -702,8 +713,9 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
     :return: The decal objects.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a rule naming no cell of the atlas or an unknown place, values out of
-        range, over 10,000 decals in all, or a target with no faces of a rule's place. A failure
-        leaves the scene as it was.
+        range, over 10,000 decals in all, decals meeting over 2,000,000 triangles in all (named
+        by the rule whose sizes ask the most), or a target with no faces of a rule's place. A
+        failure leaves the scene as it was.
     """
     obj = _target(target)
     sheet, layout, columns, rows = _atlas(atlas)
@@ -716,6 +728,14 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
     tree = BVHTree.FromPolygons(points.tolist(), tris.tolist(), all_triangles=True) if len(tris) else None
     corners = points[tris]
     areas = 0.5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+    mean = float(areas.sum()) / len(areas) if len(areas) else 0.0
+    guesses = [count * min(float(len(tris)), math.pi * _reach(high) ** 2 / mean) if mean > 0.0 else 0.0
+               for _kind, count, _place, _low, high in plans]  # triangles within reach of each rule's decals
+    if sum(guesses) > _MOST_NEAR:
+        k = int(np.argmax(guesses))
+        raise ValueError(f"rules[{k}].size: {plans[k][1]} decals up to {plans[k][4]:g} m would clip about "
+                         f"{guesses[k]:.3g} of {obj.name!r}'s triangles ({sum(guesses):.3g} for the call), over the "
+                         f"{_MOST_NEAR} one call may; give smaller decals, fewer of them, or a coarser target")
     walls = np.abs(normals[:, 2]) <= _SIDE
     foot = float(points[:, 2].min()) if len(points) else 0.0
     surfaces: dict[str, tuple[Floats, Floats, Floats]] = {}
@@ -742,11 +762,17 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
     created: list[bpy.types.ID] = []
     made: list[bpy.types.Object] = []
     try:
-        picture = bpy.data.images.new("AgentDecalAtlas", sheet.shape[1], sheet.shape[0], alpha=True,
-                                      float_buffer=True)
-        created.append(picture)
-        picture.pixels.foreach_set(cast(Sequence[float], cast(object, np.ascontiguousarray(sheet).ravel())))
-        _ = keep(picture)
+        pixels = np.ascontiguousarray(sheet)
+        digest = hashlib.sha256(str(pixels.shape).encode() + pixels.tobytes()).hexdigest()
+        picture = next((item for item in bpy.data.images if item.get(_ATLAS_RECORD) == digest), None)
+        if picture is None:  # the first call with this sheet
+            picture = bpy.data.images.new("AgentDecalAtlas", sheet.shape[1], sheet.shape[0], alpha=True,
+                                          float_buffer=True)
+            created.append(picture)
+            picture.pixels.foreach_set(cast(Sequence[float], cast(object, pixels.ravel())))
+            picture[_ATLAS_RECORD] = digest
+            _ = keep(picture)
+        met = 0  # triangles the decals have clipped
         _ = _material(picture, created)  # made here, so the decals share it and a failure takes it away
         for kind, count, place, low, high in plans:
             shapes, weights, faces_normal = surfaces[place]
@@ -768,9 +794,13 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
                     length = float(np.linalg.norm(faces_normal[pick]))
                     if not length > 0.0:  # a face with no area faces nowhere
                         continue
-                    reach = side * math.sqrt(3.0) / 2.0 + _MOST_MITRE * _OFFSET + 0.01  # the box, lifted, and a hair
+                    near = _near(tree, (points, tris, normals), at, _reach(side))
+                    met += len(near[1])
+                    if met > _MOST_NEAR:  # denser where they go than the mean triangle told
+                        raise ValueError(f"rules: the decals met over {_MOST_NEAR} of {obj.name!r}'s triangles, the "
+                                         "most one call may clip; give smaller decals, fewer of them, or a coarser target")
                     try:
-                        decal = _project(obj, _near(tree, (points, tris, normals), at, reach), at,
+                        decal = _project(obj, near, at,
                                          faces_normal[pick] / length, (side, side), turn, picture,
                                          (columns, rows, column, row), _OFFSET, _ANGLE, f"{obj.name}_decal")
                     except ValueError:
