@@ -191,6 +191,8 @@ def set_lightmap_channel(mesh):
     for level in levels:
         settings = subsystem.get_lod_build_settings(mesh, level)
         if free < LIGHTMASS_UV_CHANNELS:
+            # On: an earlier import of more channels may have turned it off, and a reimport keeps that.
+            settings.set_editor_property("generate_lightmap_u_vs", True)
             settings.set_editor_property("dst_lightmap_index", free)
         else:
             settings.set_editor_property("generate_lightmap_u_vs", False)

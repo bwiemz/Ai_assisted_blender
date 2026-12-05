@@ -597,8 +597,8 @@ class ExportEnginesTest(unittest.TestCase):
         class Settings:
             values: dict[str, Any]
 
-            def __init__(self) -> None:
-                self.values = {"generate_lightmap_u_vs": True, "dst_lightmap_index": 2}
+            def __init__(self, generate: bool = True) -> None:
+                self.values = {"generate_lightmap_u_vs": generate, "dst_lightmap_index": 2}
 
             def set_editor_property(self, name: str, value: Any) -> None:
                 self.values[name] = value
@@ -616,9 +616,9 @@ class ExportEnginesTest(unittest.TestCase):
         class Subsystem:
             """Unreal's StaticMeshEditorSubsystem, for a mesh whose levels have ``channels`` UV channels."""
 
-            def __init__(self, channels: Sequence[int]) -> None:
+            def __init__(self, channels: Sequence[int], generate: bool) -> None:
                 self.channels = list(channels)
-                self.settings = [Settings() for _ in channels]
+                self.settings = [Settings(generate) for _ in channels]
 
             def get_lod_count(self, _mesh: Mesh) -> int:
                 return len(self.channels)
@@ -632,8 +632,8 @@ class ExportEnginesTest(unittest.TestCase):
             def set_lod_build_settings(self, _mesh: Mesh, level: int, made: Settings) -> None:
                 self.settings[level] = made
 
-        def run(channels: Sequence[int]) -> tuple[Mesh, list[Settings], list[str]]:
-            mesh, warnings, subsystem = Mesh(), list[str](), Subsystem(channels)
+        def run(channels: Sequence[int], generate: bool = True) -> tuple[Mesh, list[Settings], list[str]]:
+            mesh, warnings, subsystem = Mesh(), list[str](), Subsystem(channels, generate)
             settings = subsystem.settings
 
             def editor_subsystem(_kind: object) -> Subsystem:
@@ -657,6 +657,10 @@ class ExportEnginesTest(unittest.TestCase):
         mesh, settings, _ = run([3, 2])
         self.assertEqual((mesh.values["light_map_coordinate_index"], [s.values["dst_lightmap_index"] for s in settings]),
                          (3, [3, 3]))
+        # An earlier import of 4 channels turned generation off; Unreal keeps it off on a reimport.
+        mesh, settings, _ = run([3], generate=False)
+        self.assertEqual((mesh.values["light_map_coordinate_index"], settings[0].values["dst_lightmap_index"]), (3, 3))
+        self.assertTrue(settings[0].values["generate_lightmap_u_vs"])
         # Lightmass's 4 channels all used (a toon hair's alpha on 3), or more: no lightmap UVs
         # rather than ones on a channel Lightmass cannot read.
         for channels in ([4], [5, 4], [8]):
