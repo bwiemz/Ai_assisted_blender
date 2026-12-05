@@ -74,6 +74,13 @@ _OUT = ((0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.
 _LEVEL_WITH = 1e-4  # metres: faces this near a ray's hit lie level with the one it met
 _RAYS = 12  # occlusion rays per vertex
 _LIFT = 1e-4  # metres: rays start this far off the surface
+_CREVICE = 1.0  # metres: the farthest MOSS, DIRT and WET look for crevices unless told
+_ON = 1e-4  # metres: a point this little behind a face is on it (the BVH's float32 points)
+_ACROSS = 0.25  # metres: rays at most this far apart look for the wall behind a prop backed against it
+_MOST_ACROSS = 32  # and at most this many
+_INSET = 0.02  # metres: from this far inside the prop's back
+_BACKING = 0.1  # metres: they meet the wall this near behind it
+_EDGE = 0.01  # metres: the outer ones this far in from its sides
 
 
 @dataclass(frozen=True)
@@ -436,11 +443,16 @@ def _wall_direction(walls: BVHTree, normals: Floats, point: Floats, reach: float
     """
     The horizontal direction away from the wall within ``reach`` of ``point``; for a corner, out
     of a corner of two walls facing it (a foot square to each, their directions over 30 degrees
-    apart). None where there is none.
+    apart). None where there is none, or where the point is behind the wall face nearest it:
+    inside a wall, as a floor running under the walls is.
     """
     if not corner:
         near, _normal, index, _distance = walls.find_nearest(point.tolist(), reach)
         if near is None:  # nothing within reach
+            return None
+        offset = point - np.array(near)
+        offset[2] = 0.0
+        if float(offset @ _horizontal(normals[index][None])[0]) < -_ON:
             return None
         return _away(point, np.array(near), normals[index], 0.999)
     hits = walls.find_nearest_range(point.tolist(), reach)
@@ -450,11 +462,14 @@ def _wall_direction(walls: BVHTree, normals: Floats, point: Floats, reach: float
     wall = _horizontal(normals[[hit[2] for hit in hits]])
     offset = point - near
     offset[:, 2] = 0.0
+    front = np.sum(offset * wall, axis=1) >= -_ON  # the point is before the face, not behind it
+    if not front[int(np.argmin([hit[3] for hit in hits]))]:
+        return None  # behind the wall face nearest it: inside the wall
     length = np.linalg.norm(offset, axis=1)
     direction = np.where((length < 1e-9)[:, None], wall, offset / np.maximum(length, 1e-9)[:, None])
     agree = np.sum(direction * wall, axis=1)  # as _away, for all the hits at once
     direction = np.where((np.abs(agree) >= 0.99)[:, None], np.copysign(1.0, agree)[:, None] * wall, direction)
-    faced = np.abs(np.sum(direction * wall, axis=1)) > 1.0 - 1e-9  # the foot is square to the wall: a side
+    faced = front & (np.abs(np.sum(direction * wall, axis=1)) > 1.0 - 1e-9)  # square to a wall it faces: a side
     sides = np.unique(np.round(direction[faced], 6), axis=0)  # one per wall direction, not per triangle
     if len(sides) < 2:
         return None
@@ -626,7 +641,8 @@ class _Scene:
     space: triangles and points to test boxes against.
     """
 
-    def __init__(self, leave_out: Iterable[bpy.types.Object]) -> None:
+    def __init__(self, leave_out: Iterable[bpy.types.Object], low: Floats, high: Floats) -> None:
+        """Reads what lies (by its bounds) in the box from ``low`` to ``high``."""
         skip = set(leave_out)
         depsgraph = bpy.context.evaluated_depsgraph_get()
         points: list[Floats] = []
@@ -641,6 +657,10 @@ class _Scene:
             owner = (parent if parent is not None else evaluated).original
             if owner is None or owner in skip or evaluated.original in skip or not owner.visible_get():
                 continue
+            matrix = np.array(instance.matrix_world, dtype=np.float64)
+            bounds = np.array([tuple(corner) for corner in evaluated.bound_box]) @ matrix[:3, :3].T + matrix[:3, 3]
+            if (bounds.max(axis=0) < low).any() or (bounds.min(axis=0) > high).any():
+                continue  # far from where props go
             data = evaluated.data
             key = data.as_pointer() if data is not None else evaluated.as_pointer()
             shape = shapes.get(key)
@@ -656,7 +676,6 @@ class _Scene:
                 finally:
                     evaluated.to_mesh_clear()
                 shape = shapes[key] = (co.reshape(-1, 3), corner.reshape(-1, 3))
-            matrix = np.array(instance.matrix_world, dtype=np.float64)
             co_local, corner_local = shape
             points.append(co_local @ matrix[:3, :3].T + matrix[:3, 3])
             tris.append(corner_local + total)
@@ -714,9 +733,10 @@ def _against(scene: _Scene, box: _Box, offsets: Floats, spot: Candidate, check: 
     on a FLOOR_WALL or CORNER candidate against what is behind it, as a ray from the candidate
     (``_LOOK`` over it, or half the prop's height if less) back past the prop's own reach plus
     ``_MOST_REACH`` finds it; none where nothing is. With ``check``, a prop that still meets the
-    scene there (a corner's other wall) moves out further, in steps across its depth and then back
-    by halves; None when no step clears it. ``offsets`` are the prop's bound corners from where it
-    stands.
+    scene there (a corner's other wall) moves out further (``_out``). None when no step clears it,
+    when the ray meets a face's back (the candidate is inside a wall), or when the wall (on a
+    CORNER, either wall) does not run behind the prop's whole width (``_backed``): it would stand
+    in or over a doorway. ``offsets`` are the prop's bound corners from where it stands.
     """
     normal = np.array(spot.normal)
     away = np.cross(normal, np.array(spot.tangent))
@@ -727,13 +747,27 @@ def _against(scene: _Scene, box: _Box, offsets: Floats, spot: Candidate, check: 
     behind = float((offsets @ -away).max())
     lift = min(_LOOK, float(np.ptp(offsets @ normal)) / 2.0)
     start = Vector((np.array(spot.position) + normal * lift).tolist())
-    hit, _normal, _index, distance = scene.tree.ray_cast(start, Vector((-away).tolist()),
-                                                         max(behind, 0.0) + _MOST_REACH)
-    if hit is None or distance is None:
+    hit, facing, _index, distance = scene.tree.ray_cast(start, Vector((-away).tolist()),
+                                                        max(behind, 0.0) + _MOST_REACH)
+    if hit is None or facing is None or distance is None:
         return np.zeros(3)
-    shift = behind - distance + 2.0 * _GAP  # its back 4 mm off the wall: the test box below stands 2 mm off
-    if not check:
-        return away * shift
+    if float(np.dot(np.array(facing), away)) < 0.0:  # met a face's back: the candidate is inside a wall
+        return None
+    shift = behind - distance + 2.0 * _GAP  # its back 4 mm off the wall: _out's test box stands 2 mm off
+    move = _out(scene, box, offsets, normal, away, shift) if check else away * shift
+    sides = [away] if spot.kind == "FLOOR_WALL" else _sides(np.array(facing), normal, away)
+    if move is None or sides is None:
+        return None
+    base = np.array(spot.position) + normal * lift + move
+    return move if all(_backed(scene, base, offsets, normal, side) for side in sides) else None
+
+
+def _out(scene: _Scene, box: _Box, offsets: Floats, normal: Floats, away: Floats, shift: float) -> Floats | None:
+    """
+    ``away * shift``, or, where the prop's ``box`` moved that far still meets the scene, the
+    nearest move along ``away`` that clears it: in ``_STEPS`` steps across the prop's depth, then
+    back by halves. None when no step clears it.
+    """
     probe = _Box(centre=box.centre, axes=box.axes,  # as big as the prop and 2 mm more, but not into the floor
                  half=box.half + 2.0 * _GAP * (1.0 - np.abs(box.axes @ normal)))
     if not scene.hits(_moved(probe, away * shift)):
@@ -754,6 +788,46 @@ def _against(scene: _Scene, box: _Box, offsets: Floats, spot: Candidate, check: 
         else:
             clear = middle
     return away * clear
+
+
+def _sides(facing: Floats, normal: Floats, away: Floats) -> list[Floats] | None:
+    """
+    A corner's two walls' directions out of it: that of the face its ray back met (``facing``),
+    laid along the floor, and that one mirrored about ``away`` (their bisector). None where that
+    face does not face out of the corner.
+    """
+    wall = facing - normal * float(facing @ normal)
+    size = float(np.linalg.norm(wall))
+    if size < 1e-9 or float(wall @ away) <= 1e-6 * size:
+        return None
+    wall /= size
+    return [wall, 2.0 * float(wall @ away) * away - wall]
+
+
+def _backed(scene: _Scene, base: Floats, offsets: Floats, normal: Floats, side: Floats) -> bool:
+    """
+    Whether a wall runs behind a prop all across its width: rays ``_ACROSS`` apart or less
+    (``_MOST_ACROSS`` at most, ``_EDGE`` in from its sides) start ``_INSET`` inside the prop's back
+    and go toward the wall whose direction out is ``side``, at ``base`` 's height (``offsets`` are
+    the prop's bound corners from ``base``); each must meet a face's front within ``_BACKING``
+    behind the prop. A doorway, a wall's end or a recess deeper than that behind it is a miss.
+    """
+    tree = scene.tree
+    assert tree is not None
+    along = np.cross(side, normal)
+    along /= max(float(np.linalg.norm(along)), 1e-12)
+    span = offsets @ along
+    width = float(np.ptp(span))
+    edge = min(_EDGE, width / 4.0)
+    back = float((offsets @ -side).max())
+    toward = Vector((-side).tolist())
+    for step in np.linspace(float(span.min()) + edge, float(span.max()) - edge,
+                            min(_MOST_ACROSS, max(2, math.ceil(width / _ACROSS) + 1))):
+        start = Vector((base + along * float(step) - side * (back - _INSET)).tolist())
+        hit, facing, _index, _distance = tree.ray_cast(start, toward, _INSET + _BACKING)
+        if hit is None or facing is None or float(np.dot(np.array(facing), side)) <= 0.0:
+            return False
+    return True
 
 
 def _frame(spot: Candidate, align: str, yaw: float) -> Floats:
@@ -798,13 +872,18 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
     On FLOOR_WALL and CORNER candidates a prop then slides along normal x tangent (out of its
     wall or corner) to stand against what is behind it: a ray from the candidate, 5 cm over it,
     finds that within the prop's reach and 10 m more (nothing found: it stays on the candidate).
+    Against a wall it needs the wall behind its whole width, and in a corner both walls (rays at
+    most 25 cm apart across it, each meeting a wall within 10 cm behind it), so none stands in or
+    over a doorway or past a wall's end; a candidate whose ray meets the back of a face (inside a
+    wall) places nothing either.
     With ``avoid_overlap`` a prop there that still meets the scene (a corner's other wall) moves
     out further, by at most its own depth, to clear it.
 
     With ``avoid_overlap`` a prop whose oriented bounding box (2 mm in from each face) overlaps
     one already placed, or the scene's visible meshes and instances (the props' own objects left
-    out), or stands inside a closed one (every ray from it, up and across, leaves through the back
-    of a face), is not put there; it tries the rule's next candidate, so a rule can place fewer
+    out; only those within 10 m and twice the widest prop of the candidates are read), or stands
+    inside a closed one (every ray from it, up and across, leaves through the back of a face), is
+    not put there; it tries the rule's next candidate, so a rule can place fewer
     than it asks. A rule's ``density`` may ask for at most 100,000 props.
 
     :param props: Names to objects (any type; bounds from ``bound_box``, or for an empty showing a
@@ -849,8 +928,12 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
     widest = max((float(np.linalg.norm((local.max(axis=0) - local.min(axis=0)) / 2.0 * np.linalg.norm(own, axis=0)))
                   * plan.scale[1] for plan, (own, local) in zip(plans, shapes, strict=True)), default=0.0)
     backed = np.array([spot.kind in _BACKED for spot in spots], dtype=np.bool_)
-    scene = _Scene(protos.values()) if avoid or any(bool((ok & backed).any()) for ok in eligible) else None
     at = np.array([spot.position for spot in spots], dtype=np.float64).reshape(-1, 3)
+    margin = 2.0 * widest + _MOST_REACH + 1.0  # what a prop or a ray back to a wall can reach
+    low, high = (at.min(axis=0) - margin, at.max(axis=0) + margin) if len(at) else (np.full(3, np.inf),
+                                                                                    np.full(3, -np.inf))
+    scene = _Scene(protos.values(), low, high) if avoid or any(bool((ok & backed).any()) for ok in eligible) \
+        else None
     near = kdtree.KDTree(len(spots))
     for k, point in enumerate(at.tolist()):
         near.insert(point, k)
@@ -977,7 +1060,8 @@ def _smoothstep(low: float, high: float, x: Floats) -> Floats:
 
 
 def blend_mask(obj: bpy.types.Object, kind: str, *, attribute: str | None = None, up_bias: float = 0.6,
-               ao: bool = True, curvature: bool = True, noise_scale: float = 0.5, seed: int = 0) -> str:
+               ao: bool = True, curvature: bool = True, noise_scale: float = 0.5, ao_distance: float | None = None,
+               seed: int = 0) -> str:
     """
     Writes a mask for moss, dirt, wet or snow as a point colour attribute (FLOAT_COLOR; the weight
     in R, G and B, alpha 1) on the object's mesh, for ``texture.layers``' ``VERTEX_COLOR`` masks.
@@ -991,8 +1075,8 @@ def blend_mask(obj: bpy.types.Object, kind: str, *, attribute: str | None = None
     Up-facing weight rises from 0 where the normal's z is ``1 - up_bias`` to 1 straight up. With
     ``noise_scale`` over 0, value noise of features that size (metres) breaks up the mask's edges;
     the weight then goes through a smoothstep from 0.2 to 0.8. Occlusion looks for the object's
-    own faces only, within a quarter of its bounding box's diagonal. A mesh shared by several
-    objects gets the one mask, from this object's placement.
+    own faces only, within ``ao_distance``. A mesh shared by several objects gets the one mask,
+    from this object's placement.
 
     The mask lives on vertices: across a face it blends its corners' weights, so a large face (a
     room's floor of one quad) shows one smooth ramp, not dirt gathering along its walls. Give such
@@ -1007,6 +1091,9 @@ def blend_mask(obj: bpy.types.Object, kind: str, *, attribute: str | None = None
     :param ao: Use ambient occlusion (12 rays a vertex) for crevices and shelter.
     :param curvature: Use curvature: hollows for DIRT and WET, less on sharp ridges for MOSS.
     :param noise_scale: Noise feature size in metres; 0 is none.
+    :param ao_distance: How far occlusion looks, in metres. None is a quarter of the bounding
+        box's diagonal, at most 1 m for MOSS, DIRT and WET, whose crevices are near (dirt gathers
+        along a room's walls, not across its floor); SNOW's shelter looks the whole quarter.
     :param seed: The noise's random seed.
     :return: The attribute's name.
     :raises TypeError: For an object that is not a mesh object, or arguments of the wrong type.
@@ -1029,6 +1116,7 @@ def blend_mask(obj: bpy.types.Object, kind: str, *, attribute: str | None = None
     occlusion = flag(ao, "ao")
     bends = flag(curvature, "curvature")
     feature = number(noise_scale, "noise_scale", low=0.0, high=_MOST_SIZE)
+    look_at = None if ao_distance is None else number(ao_distance, "ao_distance", low=0.0, high=_MOST_SIZE, above=True)
     noise_seed = whole(seed, "seed", low=0)
     if not len(mesh.vertices):
         raise ValueError(f"obj: {obj.name!r} has no vertices")
@@ -1050,7 +1138,9 @@ def blend_mask(obj: bpy.types.Object, kind: str, *, attribute: str | None = None
         mesh.loop_triangles.foreach_get("vertices", tris)
         if len(tris):
             tree = BVHTree.FromPolygons(points.tolist(), tris.reshape(-1, 3).tolist(), all_triangles=True)
-            shut = 1.0 - _open(tree, points, normals, 0.25 * diagonal, _LIFT * diagonal)
+            if look_at is None:
+                look_at = 0.25 * diagonal if look == "SNOW" else min(0.25 * diagonal, _CREVICE)
+            shut = 1.0 - _open(tree, points, normals, look_at, _LIFT * diagonal)
     hollow, ridge = np.zeros(len(points)), np.zeros(len(points))
     if bends and len(mesh.edges):
         ends = np.zeros(len(mesh.edges) * 2, dtype=np.int64)

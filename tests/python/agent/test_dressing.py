@@ -6,6 +6,7 @@
 
 """Set dressing: ``agent.dressing``'s placement candidates, prop placement and blend masks."""
 
+import json
 import math
 import time
 import unittest
@@ -15,7 +16,7 @@ import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
-from agent import dressing
+from agent import building, dressing
 from mathutils import Matrix, kdtree
 
 Floats = npt.NDArray[np.float64]
@@ -72,6 +73,42 @@ def table() -> bpy.types.Object:
             lx, ly = cx + ex * (sx / 2 - 0.05), cy + ey * (sy / 2 - 0.05)
             box(bm, (lx - 0.03, ly - 0.03, 0.0), (lx + 0.03, ly + 0.03, height - 0.05))
     return mesh_object("Table", bm)
+
+
+def walled() -> bpy.types.Object:
+    """A floor running under four walls 0.2 m thick (boxes facing out), as floor plans build rooms."""
+    bm = bmesh.new()
+    x, y, z = ROOM
+    _ = bm.faces.new([bm.verts.new(co) for co in ((-x / 2, -y / 2, 0.0), (x / 2, -y / 2, 0.0), (x / 2, y / 2, 0.0),
+                                                  (-x / 2, y / 2, 0.0))])  # counter-clockwise from above: up
+    t = 0.1
+    box(bm, (-x / 2 - t, -y / 2 - t, 0.0), (x / 2 + t, -y / 2 + t, z))
+    box(bm, (-x / 2 - t, y / 2 - t, 0.0), (x / 2 + t, y / 2 + t, z))
+    box(bm, (-x / 2 - t, -y / 2 + t, 0.0), (-x / 2 + t, y / 2 - t, z))
+    box(bm, (x / 2 - t, -y / 2 + t, 0.0), (x / 2 + t, y / 2 - t, z))
+    return mesh_object("Walled", bm)
+
+
+def doorway(at: float) -> bpy.types.Object:
+    """``walled``'s room with a doorway 0.9 m wide through its south wall, centred at x = ``at``."""
+    bm = bmesh.new()
+    x, y, z = ROOM
+    _ = bm.faces.new([bm.verts.new(co) for co in ((-x / 2, -y / 2, 0.0), (x / 2, -y / 2, 0.0), (x / 2, y / 2, 0.0),
+                                                  (-x / 2, y / 2, 0.0))])
+    t = 0.1
+    box(bm, (-x / 2 - t, -y / 2 - t, 0.0), (at - 0.45, -y / 2 + t, z))
+    box(bm, (at + 0.45, -y / 2 - t, 0.0), (x / 2 + t, -y / 2 + t, z))
+    box(bm, (-x / 2 - t, y / 2 - t, 0.0), (x / 2 + t, y / 2 + t, z))
+    box(bm, (-x / 2 - t, -y / 2 + t, 0.0), (-x / 2 + t, y / 2 - t, z))
+    box(bm, (x / 2 - t, -y / 2 + t, 0.0), (x / 2 + t, y / 2 - t, z))
+    return mesh_object("Doorway", bm)
+
+
+def door_zone(at: float) -> Floats:
+    """``doorway(at)``'s opening and 0.6 m in front of it, inside the room, in (x, y)."""
+    y = ROOM[1]
+    return np.array([(at - 0.45, -y / 2 - 0.1), (at + 0.45, -y / 2 - 0.1), (at + 0.45, -y / 2 + 0.7),
+                     (at - 0.45, -y / 2 + 0.7)])
 
 
 def crate(size: float = 0.5) -> bpy.types.Object:
@@ -210,6 +247,15 @@ class CandidateTest(unittest.TestCase):
         print(f"{len(found)} corners of dense walls in {elapsed:.2f} s")
         self.assertGreaterEqual(len(found), 4)
         self.assertLess(elapsed, 15.0)  # each point's nearby walls are sorted out at once, not one by one
+
+    def test_candidates_not_under_walls(self) -> None:
+        walls = walled()
+        x, y, _z = ROOM
+        inner = np.array([x / 2 - 0.1, y / 2 - 0.1])  # the walls' inner faces
+        for kind, least in (("FLOOR_WALL", 20), ("CORNER", 4)):
+            found = dressing.candidates([walls], kind)
+            self.assertGreaterEqual(len(found), least)
+            self.assertTrue((np.abs(positions(found)[:, :2]) <= inner + 1e-6).all(), kind)  # none inside a wall
 
     def test_wall_distance_limit(self) -> None:
         with self.assertRaisesRegex(ValueError, "wall_distance"):
@@ -384,6 +430,98 @@ class PlaceTest(unittest.TestCase):
             for b in feet[i + 1:]:
                 self.assertFalse(overlap_2d(a, b))
 
+    def test_place_refuses_spots_inside_walls(self) -> None:
+        walls = walled()
+        x, _y, _z = ROOM
+        # Inside the east wall, facing out of the room (as a floor under the wall gave before).
+        spot = dressing.Candidate(position=(x / 2 - 0.03, 0.0, 0.0), normal=(0.0, 0.0, 1.0), tangent=(0.0, -1.0, 0.0),
+                                  object=walls.name, kind="FLOOR_WALL", area=0.1)
+        placed = dressing.place({"big": crate(0.8)}, [spot], [{"prop": "big", "count": 1, "align": "WALL"}])
+        self.assertEqual(placed, [])  # not slid out through the wall's far side
+
+    def test_place_keeps_doorways_clear(self) -> None:
+        walls = doorway(0.0)
+        _x, y, _z = ROOM
+        shelf = crate(0.5)
+        mesh_of(shelf).transform(Matrix.Diagonal((3.2, 0.8, 3.6, 1.0)))  # 1.6 m wide, 0.4 m deep, 1.8 m tall
+        found = dressing.candidates([walls], "FLOOR_WALL", spacing=0.15)
+        by_door = [c for c in found if math.hypot(c.position[0], c.position[1] + y / 2) < 1.2]  # in it and beside it
+        self.assertGreater(len(by_door), 5)
+        rule = [{"prop": "shelf", "count": 4, "align": "WALL"}]
+        placed = dressing.place({"shelf": shelf}, by_door, rule, seed=1)
+        self.assertEqual([obj.name for obj in placed if overlap_2d(footprint(obj), door_zone(0.0))], [])
+        for obj in placed:
+            bpy.data.objects.remove(obj)
+        placed = dressing.place({"shelf": shelf}, found, rule, seed=1)
+        self.assertEqual(len(placed), 4)  # along the walls elsewhere
+        self.assertEqual([obj.name for obj in placed if overlap_2d(footprint(obj), door_zone(0.0))], [])
+
+    def test_corner_props_keep_doorways_clear(self) -> None:
+        x, y, _z = ROOM
+        at = x / 2 - 0.1 - 0.15 - 0.45  # a doorway 15 cm from the south-east corner
+        walls = doorway(at)
+        h = math.sqrt(0.5)
+
+        def corner(cx: float) -> dressing.Candidate:  # 5 cm out of a south corner, normal x tangent out of it
+            away = (-math.copysign(h, cx), h, 0.0)
+            return dressing.Candidate(position=(cx - math.copysign(0.05, cx), -y / 2 + 0.15, 0.0), normal=(0.0, 0.0, 1.0),
+                                      tangent=(away[1], -away[0], 0.0), object=walls.name, kind="CORNER", area=0.1)
+
+        spots = [corner(x / 2 - 0.1), corner(-x / 2 + 0.1)]  # by the doorway, and a corner with walls all along
+        placed = dressing.place({"barrel": crate(0.6)}, spots, [{"prop": "barrel", "count": 2, "align": "RANDOM_YAW"}],
+                                seed=1)
+        self.assertEqual([obj.name for obj in placed if overlap_2d(footprint(obj), door_zone(at))], [])
+        self.assertEqual(len(placed), 1)
+        self.assertLess(float(footprint(placed[0])[:, 0].mean()), 0.0)  # in the west corner
+
+    def test_place_in_floor_plan(self) -> None:
+        plan = building.floor_plan([(0.0, 0.0), (12.0, 0.0), (12.0, 9.0), (0.0, 9.0)], rooms=4, seed=3)
+        record = json.loads(plan[building.PLAN_RECORD])
+        shelf, box_ = crate(0.5), crate(0.6)
+        mesh_of(shelf).transform(Matrix.Diagonal((3.2, 0.8, 3.6, 1.0)))
+        found = (dressing.candidates(plan, "FLOOR_WALL", spacing=0.5, seed=3)
+                 + dressing.candidates(plan, "CORNER", spacing=0.5, seed=3))
+        placed = dressing.place({"shelf": shelf, "crate": box_}, found, seed=3, rules=[
+            {"prop": "shelf", "count": 6, "kinds": ["FLOOR_WALL"], "align": "WALL"},
+            {"prop": "crate", "count": 4, "kinds": ["CORNER"], "align": "RANDOM_YAW"},
+            {"prop": "crate", "count": 12, "kinds": ["FLOOR_WALL"], "cluster": 1.5, "align": "RANDOM_YAW"}])
+        self.assertGreater(len(placed), 15)
+        half = record["wall"] / 2.0
+        for obj in placed:
+            foot = footprint(obj)
+            self.assertTrue(((foot >= -1e-3) & (foot <= np.array([12.0, 9.0]) + 1e-3)).all(), obj.name)  # in the outline
+            for door in record["doors"]:
+                centre, normal = np.array(door["centre"])[:2], np.array(door["normal"])[:2]
+                along = np.array([-normal[1], normal[0]]) * door["width"] / 2.0
+                opening = np.array([centre - along - normal * half, centre + along - normal * half,
+                                    centre + along + normal * half, centre - along + normal * half])
+                self.assertFalse(overlap_2d(foot, opening), f"{obj.name} in a doorway")
+
+    def test_place_ignores_far_scenery(self) -> None:
+        walls = room()
+        prop = crate(0.3)
+        floor = dressing.candidates([walls], "TOP", floor_z=-1.0)
+
+        def timed() -> float:
+            best = math.inf
+            for _ in range(3):
+                start = time.perf_counter()
+                made = dressing.place({"crate": prop}, floor, [{"prop": "crate", "count": 10}], seed=1)
+                best = min(best, time.perf_counter() - start)
+                for obj in made:
+                    bpy.data.objects.remove(obj)
+            return best
+
+        near = timed()
+        bm = bmesh.new()
+        _ = bmesh.ops.create_grid(bm, x_segments=1000, y_segments=1000, size=50.0)
+        far = mesh_object("FarCity", bm)  # two million triangles, 5 km off
+        far.location = (5000.0, 0.0, 0.0)
+        bpy.context.view_layer.update()
+        far_time = timed()
+        print(f"10 props in {near:.3f} s, with far scenery {far_time:.3f} s")
+        self.assertLess(far_time, 3.0 * near + 0.2)  # what is far from the candidates is not read
+
     def test_place_limits(self) -> None:
         walls = room()
         prop = crate(0.2)
@@ -475,6 +613,25 @@ class BlendMaskTest(unittest.TestCase):
         self.assertLess(float(reads["WET"][world_top].max()), 0.05)
         with self.assertRaisesRegex(ValueError, "kind"):
             _ = dressing.blend_mask(cube, "RUST")
+
+    def test_dirt_gathers_by_walls(self) -> None:
+        bm = bmesh.new()
+        x, y, z = ROOM
+        box(bm, (-x / 2, -y / 2, 0.0), (x / 2, y / 2, z))
+        _ = bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=29, use_grid_fill=True)
+        bmesh.ops.reverse_faces(bm, faces=list(bm.faces))
+        shell = mesh_object("Shell", bm)  # a room seen from inside, a vertex every 0.2 m
+        co = np.array([v.co for v in mesh_of(shell).vertices])
+        floor = co[:, 2] < 1e-6
+        to_wall = np.minimum(x / 2 - np.abs(co[:, 0]), y / 2 - np.abs(co[:, 1]))
+        red = reds(shell, dressing.blend_mask(shell, "DIRT", noise_scale=0.0))
+        self.assertGreater(float(red[floor & (to_wall < 0.25)].mean()), 0.5)  # along the walls
+        self.assertLess(float(red[floor & (to_wall > 1.0)].mean()), 0.1)  # not across the room
+        tight = reds(shell, dressing.blend_mask(shell, "DIRT", noise_scale=0.0, ao_distance=0.3))
+        band = floor & (to_wall > 0.3) & (to_wall < 0.6)
+        self.assertLess(float(tight[band].mean()), float(red[band].mean()))  # a shorter look, a narrower band
+        with self.assertRaisesRegex(ValueError, "ao_distance"):
+            _ = dressing.blend_mask(shell, "DIRT", ao_distance=0.0)
 
     def test_blend_mask_refuses_edit_mode(self) -> None:
         bm = bmesh.new()

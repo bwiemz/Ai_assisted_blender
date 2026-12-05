@@ -83,6 +83,7 @@ _use_worktree_modules()
 import bmesh
 import bpy
 import numpy as np
+import numpy.typing as npt
 from agent import (
     building,
     city,
@@ -702,6 +703,31 @@ def _world_bvh(obj: bpy.types.Object, room: int | None = None) -> BVHTree:
         evaluated.to_mesh_clear()
 
 
+def _footprints(objects: Sequence[bpy.types.Object]) -> list[npt.NDArray[np.float64]]:
+    """Each object's bounding box corners in world (x, y)."""
+    out: list[npt.NDArray[np.float64]] = []
+    for obj in objects:
+        corners = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
+        out.append(np.array([(co.x, co.y) for co in corners], dtype=np.float64))
+    return out
+
+
+def _in_doorways(objects: Sequence[bpy.types.Object], record: Mapping[str, Any]) -> list[str]:
+    """The objects reaching into a floor plan's doorways (``record``): an opening or 0.6 m either side of it."""
+    reach = float(record["wall"]) / 2.0 + 0.6
+    found: list[str] = []
+    for obj, corners in zip(objects, _footprints(objects), strict=True):
+        for door in record["doors"]:
+            centre, normal = np.array(door["centre"], dtype=np.float64)[:2], np.array(door["normal"], dtype=np.float64)[:2]
+            along = np.array([-normal[1], normal[0]])
+            a, n = (corners - centre) @ along, (corners - centre) @ normal
+            half = float(door["width"]) / 2.0
+            if a.max() > -half and a.min() < half and n.max() > -reach and n.min() < reach:
+                found.append(obj.name)
+                break
+    return found
+
+
 def _overlapping(objects: Sequence[bpy.types.Object]) -> int:
     """Pairs of the objects whose meshes intersect (world space)."""
     trees = [_world_bvh(obj) for obj in objects]
@@ -811,7 +837,8 @@ def run_city(rec: Recorder, out: Path, only: set[str]) -> dict[str, Any]:
                      "cup": _prop("Cup", [((0.0, 0.0, 0.05), (0.08, 0.08, 0.1))], segments=12)}
             table = _prop("Table", [((0.0, 0.0, 0.72), (1.2, 0.7, 0.06))] + [
                 ((sx * 0.55, sy * 0.3, 0.345), (0.06, 0.06, 0.69)) for sx in (-1, 1) for sy in (-1, 1)])
-            rooms = json.loads(plan[building.PLAN_RECORD])["rooms"]
+            record = json.loads(plan[building.PLAN_RECORD])
+            rooms = record["rooms"]
             tables: list[bpy.types.Object] = []
             for room in rooms:  # a table in the middle of each room, as a caller lays out the room's centre
                 copy = table.copy()
@@ -864,11 +891,14 @@ def run_city(rec: Recorder, out: Path, only: set[str]) -> dict[str, Any]:
             cup_z = [round(obj.location.z, 4) for obj in placed if obj.data == props["cup"].data]
             plan_tree = _world_bvh(plan, room=-1)  # the walls
             into_walls = sum(1 for obj in placed if obj.data != props["cup"].data and _world_bvh(obj).overlap(plan_tree))
+            outside = [obj.name for obj, corners in zip(placed, _footprints(placed), strict=True)
+                       if (corners < np.array([x0, y0]) - 1e-3).any() or (corners > np.array([x0 + 12.0, y0 + 9.0]) + 1e-3).any()]
             state.update(interior=[plan, *tables, *placed], interior_decals=made_decals, plan=plan, dirt=dirt)
             entry.update(stage_seconds=seconds, rooms=len(rooms), candidates={"FLOOR_WALL": len(along), "CORNER": len(corners),
                                                                          "TOP": len(tops)},
                          asked=asked, placed=kinds, props_overlapping=_overlapping(placed),
-                         props_into_walls=into_walls, cup_heights_m=sorted(set(cup_z)),
+                         props_into_walls=into_walls, props_outside=outside, props_in_doorways=_in_doorways(placed, record),
+                         cup_heights_m=sorted(set(cup_z)),
                          dirt={"attribute": dirt, "vertices": len(mesh.vertices),
                                "min": round(float(weights[0::4].min()), 3),
                                "mean": round(float(weights[0::4].mean()), 3), "max": round(float(weights[0::4].max()), 3)},
