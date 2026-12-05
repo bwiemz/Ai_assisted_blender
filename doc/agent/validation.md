@@ -1573,3 +1573,149 @@ with `toon=True`. The asset already held the earlier runs' mesh, so the import w
 | outfit | 0.30 |
 | sweep | 2.60 |
 | **all** | **7.61** |
+
+# The fifth gap list on a district and an interior (Phase C)
+
+Phase C's close ran its environment tools (modular kits, buildings, city layout, set dressing and
+decals) on a generated district and a generated interior, and looked at them through the toon
+view. Nothing in it is read from outside the repository: the terrain, the roads, the buildings and
+the props are all made by the run.
+
+`tools/agent/validate_gap5.py` reproduces every number here. They come from a run on 2026-12-05 on the
+code at 160f4c92, with the defaults the script passes. Phase C has no Unreal half.
+
+## Running it
+
+```sh
+~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup --python-exit-code 1 \
+    --python tools/agent/validate_gap5.py -- <out_dir> --only district,interior,city_look
+```
+
+The three steps need no assets. `district` builds:
+
+- a 600 x 400 m terrain;
+- a GRID road network on it, which `conform_terrain` levels for the roads and their sidewalks;
+- the road, sidewalk and marking meshes;
+- the blocks behind the sidewalks, cut into lots;
+- a VICTORIAN building on every lot, standing on the levelled ground;
+- lamps and benches along the kerbs, and decals on the middle block's facades and on the roads.
+
+`interior` lays out a 12 x 9 m floor plan of four rooms, 1 km from the district. It then:
+
+- dresses the plan with shelves, barrels, crates, and cups on a table in each room;
+- masks its floor with dirt;
+- scatters grime, cracks and puddles on it.
+
+`city_look` renders both in the TOON view on one sheet. Results go to `out_dir/results.json` as in
+Phase B.
+
+## What the run found and what changed
+
+| Finding | What changed | Before | After |
+|---|---|---|---|
+| Lots ran onto the sidewalks. `city.blocks` gives the land inside the kerbs, and `road_mesh` lays a 3 m sidewalk inside them. | 25def9f1: `blocks(graph, sidewalk=3.0)` gives the land behind the sidewalks. | 762 of 762 lots on the sidewalk | 0 of 643 |
+| Buildings were sunk deep into hills. `populate` stood each building at its lot's own z (0), not on the ground. | 25def9f1: `populate(heightfield=)` stands each building at the lowest ground under its lot's corners. | buried up to 9.89 m (median 5.44 m) | up to 2.73 m (median 0.82 m), the uphill side of a sloping lot |
+| Props by walls were refused or left floating. Wall and corner candidates sat up to 0.42 m off the wall, so a prop wider than that band met the wall. | 25def9f1: `place` slides a FLOOR_WALL or CORNER prop back against what is behind it. | crates 1 of 12, barrels 0 of 4 | crates 12 of 12, barrels 3 of 4 (the fourth corner is beside a door) |
+| Props stood outside the building, after the slide. A floor plan's floors run under its walls, so some wall candidates lay inside a wall and slid out through it. The phase review found the same (C1). | 986b6c3d: candidates behind their nearest wall face are dropped; a slide that meets the back of a face places nothing. | 3 props outside the outline | 0 |
+| Props stood in doorways (all 3 doors). Some candidates sat in an opening against a jamb's edge; some shelves overhung an opening; a barrel stood in a corner beside a door. | 986b6c3d: a prop backed against a wall needs wall behind its whole width, and one in a corner needs both walls. | 3 props in doorways | 0 in an opening; 1 within 0.6 m of one (below) |
+| `place` read the whole scene. The 8M-triangle district 1 km away cost 6 s for 34 props. The phase review found it too (I4). | 986b6c3d: `place` reads only scenery within reach of its candidates. | place 6.18 s | place 0.05 s |
+| Dirt covered every floor. Occlusion looked a quarter of the plan's diagonal (3.8 m), so a room's middle read as a crevice. | 986b6c3d: MOSS, DIRT and WET look at most 1 m unless given `ao_distance`. | dirt mean 0.49 | dirt mean 0.22, along the walls and in the corners |
+
+The phase's review found six more, fixed and tested before this run:
+
+- **A mirrored room took no props, and a mirrored pillar took them inside it** (I1). `place`'s
+  scene kept each triangle's winding under a negative-scale transform.
+- **A block with a short side was paved whole** (I2). Where the 3 m sidewalk closed over a
+  chamfered corner, the sidewalk ring became one raised slab, and `blocks(sidewalk=)` still gave
+  lots on it. The ring now narrows to a point there.
+- **The ground came up through the sidewalks on fills** (I3). The ring runs straight from the
+  kerb, but the ground under it was levelled only a cell past the road. `conform_terrain` now keeps
+  the sidewalk's width level (`sidewalk=3.0`).
+- **`decals.scatter` was bounded in count, not in size** (I5). It now refuses, before making
+  anything, decals that would clip over 2,000,000 of the target's triangles.
+- **Each scatter call made a new 6 MB atlas image** (I6), one per facade at city scale. A sheet's
+  image is now made once and shared.
+- **`building.mass` and `city.populate` had no per-call limit** (I7). Both now refuse over
+  4,000,000 m² of facade.
+
+Two limits, recorded:
+
+- `place` keeps backed props out of openings but does not know doors. A prop against one wall can
+  still stand near a door in the wall beside it (here one shelf, its end 0.37 m in front of a door and across 0.2 m of its width). A caller with a floor plan's record
+  can drop the candidates near its doors.
+- Buildings on slopes stand at the lowest ground under their corners, so their uphill side is
+  buried, and BASE decals on those sides land underground. There is no plinth yet.
+
+![Phase C in the TOON view: the district from three-quarters and from above, the middle block with its decals, the interior from above and from three-quarters, and its dirt mask (white is dirt)](img/validation_gap5_city.png)
+
+## The numbers
+
+**District.**
+
+- The network: 72 crossings and 127 roads (GRID, 600 x 400 m). They make 56 blocks behind their
+  3 m sidewalks, cut into 643 lots. Every lot was built on and none was skipped.
+- Every lot is at least 3.0 m in from its kerb, so none is on a sidewalk.
+- No building floats. The most buried stands 2.73 m into its hill, and the median 0.82 m (see the
+  limit above).
+- 448 lamps line the kerbs.
+- 88 decals on the facades of the middle block's 11 buildings, and 30 on the roads, from one
+  atlas image shared by all the calls.
+- The levelled ground runs from 0.03 to 9.99 m.
+
+| Part | Triangles |
+|---|---|
+| Ground | 140,800 |
+| Roads | 14,002 |
+| Sidewalks | 73,236 |
+| Markings | 12,852 |
+| Buildings | 7,842,047 |
+| Lamps | 10,752 |
+| Decals | 2,575 |
+| **All** | **8,096,264** (4,516 objects) |
+
+The buildings are 97 % of it, about 12,200 triangles each, full detail at every distance. Phase
+D's HLOD and impostors are for that.
+
+The lamps' gap to the ground reads 0 by construction. The validation samples the ground the way
+`furniture` does, so it cannot see a lamp off the pavement. The same holds for the floating
+buildings and `populate`'s samples. Both are recorded as minors. I3's test checks the pavement
+against the ground directly.
+
+**Interior.**
+
+- 4 rooms. Candidates: 81 along the walls, 9 in corners and 51 on the tables' tops. The 4 wall and
+  4 corner candidates that lay inside walls are gone.
+- Placed: 6 of 6 shelves, 12 of 12 crates, 3 of 4 barrels and 12 of 12 cups. None overlaps
+  another or a wall, and none is outside the outline. The cups are at 0.75 m, on the tables.
+- The dirt mask: 10,136 vertices (the plan subdivided so the mask has a vertex about every 0.5 m),
+  mean 0.22.
+- 15 decals: grime along the walls' feet, cracks on the walls and puddles on the floors.
+
+| Part | Triangles |
+|---|---|
+| Plan (subdivided) | 20,160 |
+| Tables | 240 |
+| Props | 924 |
+| Decals | 440 |
+
+## Timings
+
+| Step | Stage | Seconds |
+|---|---|---|
+| district | network, `conform_terrain`, ground mesh | 0.04 |
+| | `road_mesh` | 0.52 |
+| | blocks and lots | 0.09 |
+| | `populate` (643 buildings) | 109.18 |
+| | furniture | 0.05 |
+| | decals | 4.48 |
+| interior | plan | 0.19 |
+| | candidates | 0.02 |
+| | `place` | 0.05 |
+| | `blend_mask` (and subdividing) | 0.29 |
+| | decals | 0.21 |
+| city_look | the sheet | 21.34 |
+| **all** | | **137.04** |
+
+`populate` took 80.65 s for the same 643 buildings in the run before the fixes. This run shared
+the machine with other work (load average 8–11), and its triangles are identical. Each building
+takes about 125–170 ms.
