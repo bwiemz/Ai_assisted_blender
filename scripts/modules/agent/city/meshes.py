@@ -956,7 +956,8 @@ def _simplified(corners: Floats) -> Floats:
 
 
 def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str | Mapping[str, Any] = "VICTORIAN",
-             floors: tuple[int, int] = (2, 6), seed: int = 0, name: str = "Buildings") -> bpy.types.Collection:
+             floors: tuple[int, int] = (2, 6), seed: int = 0, heightfield: Heightfield | None = None,
+             name: str = "Buildings") -> bpy.types.Collection:
     """
     A building on every lot: ``building.mass`` on its outline (corners that barely turn dropped,
     sides under 1.5 m merged), a seeded number of floors from ``floors``, each building's
@@ -964,10 +965,14 @@ def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str |
     facades) is skipped, and named with the reason in the record; any other failure removes
     everything this call made.
 
-    :param lots: Outlines, (x, y) points each (``lots`` gives them).
+    :param lots: Outlines, (x, y) points each (``lots`` gives them), or level (x, y, z) points to
+        set a building's ground height.
     :param style: A name in ``building.STYLES`` or a style dict.
     :param floors: The fewest and most floors, 1 to 200.
     :param seed: Picks each building's floors and seeds its facades.
+    :param heightfield: The ground (``conform_terrain``'s): each building stands at the lowest
+        ground under its lot's corners, so none hangs over a slope (the uphill side goes into
+        it). None keeps each lot's own height: a level outline's z, else 0.
     :param name: The new collection's name; Blender adds ``.001`` if it is taken. Buildings are
         ``<name>_<lot>``.
     :return: A new collection, in the active collection, with a child collection per building and
@@ -980,7 +985,11 @@ def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str |
         raise TypeError(f"lots must be a list of outlines, not {shown(lots)}")
     if len(lots) > _MOST_BUILDINGS:
         raise ValueError(f"lots: {len(lots)} lots, over the {_MOST_BUILDINGS} one call builds on; populate them in parts")
-    outlines = [footprint(lot, f"lots[{k}]")[0] for k, lot in enumerate(lots)]
+    parsed = [footprint(lot, f"lots[{k}]") for k, lot in enumerate(lots)]
+    outlines = [corners for corners, _level in parsed]
+    field = _field(heightfield, "heightfield")
+    levels = [level for _corners, level in parsed] if field is None else \
+        [float(_sampler(field)(corners).min()) for corners in outlines]
     if isinstance(floors, str | bytes) or not isinstance(cast(object, floors), Sequence) or len(floors) != 2:
         raise TypeError(f"floors must be (fewest, most), not {shown(floors)}")
     fewest, most = (whole(value, f"floors[{k}]", low=1, high=200) for k, value in enumerate(floors))
@@ -998,7 +1007,8 @@ def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str |
         for k, outline in enumerate(outlines):
             count, facades = chance.randint(fewest, most), chance.randrange(2**31)
             try:
-                made = mass(_simplified(outline).tolist(), floors=count, style=style, seed=facades, name=f"{label}_{k}")
+                made = mass([(x, y, levels[k]) for x, y in _simplified(outline).tolist()], floors=count, style=style,
+                            seed=facades, name=f"{label}_{k}")
             except ValueError as error:
                 skipped.append({"lot": k, "reason": str(error)})
                 continue

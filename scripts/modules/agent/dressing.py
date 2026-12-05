@@ -66,6 +66,10 @@ _GAP = 0.002  # metres: boxes nearer than this touch without overlapping
 _MOST_REACH = 10.0  # metres: the farthest from a wall FLOOR_WALL and CORNER candidates go
 _DEPTH = 8  # collections showing collections: how deep a prop's bounds look
 _AROUND = tuple(product((-1, 0, 1), repeat=3))  # a grid cell and its neighbours
+_BACKED = ("FLOOR_WALL", "CORNER")  # candidates whose props stand against what is behind them
+_LOOK = 0.05  # metres over the floor: where a prop by a wall looks back for it
+_STEPS = 16  # steps out, across a prop's depth, to clear a corner's other wall
+_HALVES = 8  # then halvings back toward it
 _OUT = ((0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, -1.0, 0.0))  # up and across
 _LEVEL_WITH = 1e-4  # metres: faces this near a ray's hit lie level with the one it met
 _RAYS = 12  # occlusion rays per vertex
@@ -700,6 +704,58 @@ class _Scene:
         return True
 
 
+def _moved(box: _Box, move: Floats) -> _Box:
+    return _Box(centre=box.centre + move, axes=box.axes, half=box.half)
+
+
+def _against(scene: _Scene, box: _Box, offsets: Floats, spot: Candidate, check: bool) -> Floats | None:
+    """
+    The move (a world vector along normal x tangent, out of the wall or corner) that stands a prop
+    on a FLOOR_WALL or CORNER candidate against what is behind it, as a ray from the candidate
+    (``_LOOK`` over it, or half the prop's height if less) back past the prop's own reach plus
+    ``_MOST_REACH`` finds it; none where nothing is. With ``check``, a prop that still meets the
+    scene there (a corner's other wall) moves out further, in steps across its depth and then back
+    by halves; None when no step clears it. ``offsets`` are the prop's bound corners from where it
+    stands.
+    """
+    normal = np.array(spot.normal)
+    away = np.cross(normal, np.array(spot.tangent))
+    size = float(np.linalg.norm(away))
+    if scene.tree is None or size < 1e-9:
+        return np.zeros(3)
+    away /= size
+    behind = float((offsets @ -away).max())
+    lift = min(_LOOK, float(np.ptp(offsets @ normal)) / 2.0)
+    start = Vector((np.array(spot.position) + normal * lift).tolist())
+    hit, _normal, _index, distance = scene.tree.ray_cast(start, Vector((-away).tolist()),
+                                                         max(behind, 0.0) + _MOST_REACH)
+    if hit is None or distance is None:
+        return np.zeros(3)
+    shift = behind - distance + 2.0 * _GAP  # its back 4 mm off the wall: the test box below stands 2 mm off
+    if not check:
+        return away * shift
+    probe = _Box(centre=box.centre, axes=box.axes,  # as big as the prop and 2 mm more, but not into the floor
+                 half=box.half + 2.0 * _GAP * (1.0 - np.abs(box.axes @ normal)))
+    if not scene.hits(_moved(probe, away * shift)):
+        return away * shift
+    step = max(float(np.ptp(offsets @ away)), _GAP) / _STEPS
+    clear: float | None = None
+    for k in range(1, _STEPS + 1):
+        if not scene.hits(_moved(probe, away * (shift + k * step))):
+            clear = shift + k * step
+            break
+    if clear is None:
+        return None
+    blocked = clear - step
+    for _ in range(_HALVES):
+        middle = (blocked + clear) / 2.0
+        if scene.hits(_moved(probe, away * middle)):
+            blocked = middle
+        else:
+            clear = middle
+    return away * clear
+
+
 def _frame(spot: Candidate, align: str, yaw: float) -> Floats:
     """The prop's axes (columns X, Y, Z) on a candidate."""
     normal, tangent = np.array(spot.normal), np.array(spot.tangent)
@@ -738,6 +794,12 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
       from the wall beside it on the floor, or along normal x tangent elsewhere; RANDOM_YAW is
       SURFACE turned about the normal at random;
     - ``scale``: [lowest, highest] uniform scale, picked at random (default [1, 1]).
+
+    On FLOOR_WALL and CORNER candidates a prop then slides along normal x tangent (out of its
+    wall or corner) to stand against what is behind it: a ray from the candidate, 5 cm over it,
+    finds that within the prop's reach and 10 m more (nothing found: it stays on the candidate).
+    With ``avoid_overlap`` a prop there that still meets the scene (a corner's other wall) moves
+    out further, by at most its own depth, to clear it.
 
     With ``avoid_overlap`` a prop whose oriented bounding box (2 mm in from each face) overlaps
     one already placed, or the scene's visible meshes and instances (the props' own objects left
@@ -786,7 +848,8 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
     shapes = [(world_matrix(protos[plan.prop])[:3, :3], _bounds(protos[plan.prop])) for plan in plans]
     widest = max((float(np.linalg.norm((local.max(axis=0) - local.min(axis=0)) / 2.0 * np.linalg.norm(own, axis=0)))
                   * plan.scale[1] for plan, (own, local) in zip(plans, shapes, strict=True)), default=0.0)
-    scene = _Scene(protos.values()) if avoid else None
+    backed = np.array([spot.kind in _BACKED for spot in spots], dtype=np.bool_)
+    scene = _Scene(protos.values()) if avoid or any(bool((ok & backed).any()) for ok in eligible) else None
     at = np.array([spot.position for spot in spots], dtype=np.float64).reshape(-1, 3)
     near = kdtree.KDTree(len(spots))
     for k, point in enumerate(at.tolist()):
@@ -831,7 +894,13 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
                 box = _Box(centre=origin + linear @ ((low + high) / 2.0),
                            axes=(linear / np.maximum(lengths, 1e-12)).T,
                            half=np.maximum((high - low) / 2.0 * lengths - _GAP, 0.0))
-                if scene is not None and (boxes.hits(box) or scene.hits(box)):
+                if scene is not None and spot.kind in _BACKED:
+                    move = _against(scene, box, offsets, spot, avoid)
+                    if move is None:
+                        continue
+                    origin = origin + move
+                    box = _moved(box, move)
+                if avoid and scene is not None and (boxes.hits(box) or scene.hits(box)):
                     continue
                 obj = cast(bpy.types.Object, proto.copy())
                 obj.parent = None
@@ -924,6 +993,10 @@ def blend_mask(obj: bpy.types.Object, kind: str, *, attribute: str | None = None
     the weight then goes through a smoothstep from 0.2 to 0.8. Occlusion looks for the object's
     own faces only, within a quarter of its bounding box's diagonal. A mesh shared by several
     objects gets the one mask, from this object's placement.
+
+    The mask lives on vertices: across a face it blends its corners' weights, so a large face (a
+    room's floor of one quad) shows one smooth ramp, not dirt gathering along its walls. Give such
+    faces vertices to hold detail first (subdivide or remesh them, about one per noise feature).
 
     :param obj: A mesh object.
     :param kind: One of ``MASK_KINDS``.

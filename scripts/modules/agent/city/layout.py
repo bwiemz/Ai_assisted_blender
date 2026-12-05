@@ -126,20 +126,28 @@ def _inset(poly: Floats, distances: Floats) -> Floats | None:
     return None
 
 
-def blocks(graph: RoadGraph) -> list[Floats]:
+def blocks(graph: RoadGraph, *, sidewalk: float = 0.0) -> list[Floats]:
     """
     The blocks between ``graph``'s roads: each bounded face of the planar graph as a
     counter-clockwise outline (N, 2), its sides moved in by half the width of the road along each,
     so a block's edge is the kerb. A face its roads leave no room in is left out.
 
     :param graph: A ``RoadGraph`` (``road_network``'s or ``RoadGraph.from_dict``'s).
+    :param sidewalk: Move each block in this many metres more: the land behind ``road_mesh``'s
+        sidewalks of this width (3 m unless given otherwise), for ``lots`` whose buildings keep
+        off the pavement. A block with no room left is left out.
     :return: The blocks, in metres.
     :raises TypeError: For a graph, crossing or road of the wrong type.
     :raises ValueError: For a graph ``RoadGraph.from_dict`` would refuse (roads crossing away from
-        a crossing, unconnected roads, ...), naming ``graph.nodes`` or ``graph.edges``.
+        a crossing, unconnected roads, ...), naming ``graph.nodes`` or ``graph.edges``, or a
+        sidewalk under 0.
     """
     nodes, roads = checked(graph)
-    return [block for _corners, _sides, block in faced_blocks(nodes, roads)]
+    walk = number(sidewalk, "sidewalk", low=0.0, high=_MOST_SIZE)
+    found = [block for _corners, _sides, block in faced_blocks(nodes, roads)]
+    if walk == 0.0:
+        return found
+    return [inner for inner in (inset(block, walk) for block in found) if inner is not None]
 
 
 def faced_blocks(nodes: Floats, roads: Sequence[Road]) -> list[tuple[list[int], list[int], Floats]]:

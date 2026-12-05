@@ -361,6 +361,29 @@ class PlaceTest(unittest.TestCase):
         pillar = np.array([(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)])
         self.assertEqual(sum(overlap_2d(footprint(obj), pillar) for obj in placed), 0)
 
+    def test_place_against_walls(self) -> None:
+        walls = room()
+        x, y, _z = ROOM
+        along = dressing.candidates([walls], "FLOOR_WALL")
+        corners = dressing.candidates([walls], "CORNER")
+        big, small = crate(0.8), crate(0.1)
+        placed = dressing.place({"big": big, "small": small}, along + corners, [
+            {"prop": "big", "count": 4, "kinds": ["CORNER"], "align": "RANDOM_YAW"},
+            {"prop": "big", "count": 4, "kinds": ["FLOOR_WALL"], "align": "WALL"},
+            {"prop": "small", "count": 6, "kinds": ["FLOOR_WALL"], "align": "WALL"}], seed=2)
+        shown = [obj.data for obj in placed]
+        self.assertEqual(shown.count(big.data), 8)  # wider than the band by the walls, and still placed
+        self.assertEqual(shown.count(small.data), 6)
+        for obj in placed:
+            foot = footprint(obj)
+            gaps = np.concatenate([x / 2 - np.abs(foot[:, 0]), y / 2 - np.abs(foot[:, 1])])
+            self.assertGreaterEqual(float(gaps.min()), 0.0)  # inside the room
+            self.assertLess(float(gaps.min()), 0.01)  # and against a wall
+        feet = [footprint(obj) for obj in placed]
+        for i, a in enumerate(feet):
+            for b in feet[i + 1:]:
+                self.assertFalse(overlap_2d(a, b))
+
     def test_place_limits(self) -> None:
         walls = room()
         prop = crate(0.2)

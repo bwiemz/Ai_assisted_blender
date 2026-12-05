@@ -225,6 +225,24 @@ class LotTest(unittest.TestCase):
         self.assertEqual([lot.tolist() for lot in city.lots(rectangle, seed=5)],
                          [lot.tolist() for lot in city.lots(rectangle, seed=5)])
 
+    def test_blocks_behind_sidewalks(self) -> None:
+        graph = city.road_network((0.0, 0.0, 400.0, 300.0))
+        kerbs = city.blocks(graph)
+        land = city.blocks(graph, sidewalk=3.0)
+        self.assertEqual(len(land), len(kerbs))
+        a = graph.nodes[[road.a for road in graph.edges]]
+        b = graph.nodes[[road.b for road in graph.edges]]
+        half = np.array([road.width for road in graph.edges]) / 2.0
+        for kerb, inner in zip(kerbs, land, strict=True):  # each kerb rectangle 3 m smaller all round
+            width, depth = np.ptp(kerb, axis=0)
+            self.assertAlmostEqual(area(inner), (width - 6.0) * (depth - 6.0), places=6)
+            for lot in city.lots(inner, seed=1):  # lots keep 3 m off every kerb
+                room = (to_segments(lot, a, b) - half[None]).min()
+                self.assertGreaterEqual(float(room), 3.0 - 1e-6)
+        self.assertEqual(city.blocks(graph, sidewalk=0.0)[0].tolist(), kerbs[0].tolist())
+        with self.assertRaisesRegex(ValueError, "sidewalk"):
+            city.blocks(graph, sidewalk=-1.0)
+
     def test_city_scale(self) -> None:
         started = time.perf_counter()
         graph = city.road_network((0.0, 0.0, 2000.0, 2000.0), kind="GRID")
@@ -462,6 +480,20 @@ class MeshTest(unittest.TestCase):
             self.assertTrue(2 <= built["floors"] <= 4)
             corners = np.array(built["footprint"])[:, :2]
             self.assertTrue(all(float(np.linalg.norm(lot - c, axis=1).min()) < 1e-6 for c in corners))
+
+    def test_populate_on_the_ground(self) -> None:
+        side = 61
+        ys = (np.arange(side) - side // 2) * 1.0
+        hf = terrain.Heightfield(np.tile((0.1 * ys)[:, None], (1, side)).astype(np.float32), cell_size=1.0)  # z = 0.1 y
+        lots = [[(-10.0, -20.0), (0.0, -20.0), (0.0, -10.0), (-10.0, -10.0)],
+                [(5.0, 5.0), (15.0, 5.0), (15.0, 15.0), (5.0, 15.0)]]
+        made = city.populate(lots, floors=(2, 2), seed=1, heightfield=hf)
+        for child, low in zip(made.children, (-2.0, 0.5), strict=True):  # the lowest ground under its corners
+            self.assertAlmostEqual(json.loads(child[building.BUILDING_RECORD])["level"], low, places=4)
+            bottom = min(float(co_of(obj)[:, 2].min() + obj.matrix_world.translation.z) for obj in child.all_objects)
+            self.assertAlmostEqual(bottom, low, places=3)
+        raised = city.populate([[(0.0, 0.0, 4.0), (10.0, 0.0, 4.0), (10.0, 10.0, 4.0), (0.0, 10.0, 4.0)]], floors=(2, 2))
+        self.assertAlmostEqual(json.loads(raised.children[0][building.BUILDING_RECORD])["level"], 4.0)  # its own height
 
     def test_failed_roads_leave_nothing(self) -> None:
         graph = city.road_network((0.0, 0.0, 240.0, 180.0))

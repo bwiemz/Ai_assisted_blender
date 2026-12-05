@@ -5,12 +5,13 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
 """
-Run the fifth gap list's character tools (Phase B) over a real character and record what they report.
+Run the fifth gap list's character tools (Phase B) over a real character, and its environment
+tools (Phase C) over a district and an interior, and record what they report.
 
 Usage::
 
     blender -b --factory-startup --python-exit-code 1 --python tools/agent/validate_gap5.py -- \\
-        <assets_dir> <out_dir> [--only head,eyes,shapes,hair,outfit,sweep] [--blend]
+        [<assets_dir>] <out_dir> [--only head,eyes,shapes,hair,outfit,sweep,district,interior,city_look] [--blend]
 
 ``assets_dir`` holds ``SK_Lyra.fbx`` (ResonantHorizon's Lyra: one Meshy-made mesh of 34k
 triangles, skinned, with ARKit shape keys) and its ``SK_Lyra.fbm`` textures; it is read, never
@@ -32,6 +33,20 @@ its error):
   for the head and for the body, and a QA sheet (eyeHappy with mouthCat, eyeWide and the blush
   on the head; the outfit front and back, its lace cut by its own texture).
 
+Phase C's steps need no assets:
+
+- ``district``: a 600 x 400 m GRID district on hills (``terrain.generate``) levelled for its
+  roads (``city.conform_terrain``): the ground, the roads with sidewalks and markings, lots in
+  every block with a VICTORIAN building on each (``city.populate``), street lamps
+  (``city.furniture``), decals on the buildings of the middle block and puddles on the roads
+  (``decals.scatter``); recorded with times, triangles, and how it sits (lots off the
+  sidewalks, buildings on the ground, lamps on the pavement);
+- ``interior``: a 12 x 9 m floor plan of four rooms (``building.floor_plan``), a table in each
+  room, shelves, crates and barrels along its walls and in its corners and cups on the tables
+  (``dressing.candidates`` and ``place``), a dirt mask (``dressing.blend_mask``, on the plan
+  subdivided so its floors have vertices to hold it) and decals;
+- ``city_look``: a TOON sheet of both (``city.png``).
+
 Everything goes to ``out_dir``: ``results.json`` (each step's record), the sheets, the
 textures, and with ``--blend`` the scene as ``gap5.blend``. A failed step is recorded and the
 next one runs (a step that needs an earlier one's result is skipped); the exit code is 0 when
@@ -52,7 +67,7 @@ import time
 import traceback
 from collections.abc import Generator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 
 def _use_worktree_modules() -> None:
@@ -68,15 +83,31 @@ _use_worktree_modules()
 import bmesh
 import bpy
 import numpy as np
-from agent import expressions, eyes, hair, health, retopo, snapshot, toon
+from agent import (
+    building,
+    city,
+    decals,
+    dressing,
+    expressions,
+    eyes,
+    hair,
+    health,
+    image,
+    retopo,
+    snapshot,
+    terrain,
+    toon,
+)
 from agent.garment import details
 from agent.rig import add_anime_shapes
 from agent.texture._png import write_png
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
-#: The steps ``main`` runs, in order.
-STEPS = ("head", "eyes", "shapes", "hair", "outfit", "sweep")
+#: The steps ``main`` runs, in order: Phase B's on Lyra, then Phase C's.
+STEPS = ("head", "eyes", "shapes", "hair", "outfit", "sweep", "district", "interior", "city_look")
+#: The steps that need Lyra (``assets_dir``).
+CHARACTER_STEPS = STEPS[:6]
 
 # Lyra's material slots by what they hold. Meshy's names do not say it: "Face" holds the bangs
 # and the upper face, "Outfit" the lower face, the jacket and the arms, and "Eyes" two cards on
@@ -560,9 +591,317 @@ def run(rec: Recorder, assets: Path, out: Path, only: set[str]) -> dict[str, Any
     return state
 
 
+
+# -- Phase C: a district and a dressed interior ---------------------------------------------------
+
+#: The district: 600 x 400 m of GRID roads (80 x 60 m blocks), VICTORIAN, on hills.
+_DISTRICT = (-300.0, -200.0, 300.0, 200.0)
+#: The terrain under it: 2 m cells, 20 m wider than the district each way, 0 to 10 m high.
+_GROUND = ((321, 221), 2.0, (0.0, 10.0))
+#: road_mesh's default sidewalk: lots behind it keep buildings off the pavement.
+_SIDEWALK = 3.0
+#: The interior: 12 x 9 m in four rooms, far from the district so neither sees the other.
+_ROOM_AT = (1000.0, 1000.0)
+
+
+def _triangles(objects: Sequence[bpy.types.Object]) -> int:
+    """The triangles of the objects' meshes as the scene shows them (modifiers applied)."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    total = 0
+    for obj in objects:
+        if obj.type != 'MESH':
+            continue
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        assert mesh is not None
+        try:
+            totals = np.zeros(len(mesh.polygons), dtype=np.int64)
+            mesh.polygons.foreach_get("loop_total", totals)
+            total += int((totals - 2).sum())
+        finally:
+            evaluated.to_mesh_clear()
+    return total
+
+
+def _prop(name: str, parts: Sequence[tuple[tuple[float, float, float], tuple[float, float, float]]],
+          *, segments: int = 0) -> bpy.types.Object:
+    """
+    A prop of boxes (or, with ``segments``, upright cylinders): each part (centre, size), its
+    origin at the bottom of its bounds; hidden, so only its copies show.
+    """
+    bm = bmesh.new()
+    try:
+        for (cx, cy, cz), (sx, sy, sz) in parts:
+            if segments:
+                made = bmesh.ops.create_cone(bm, cap_ends=True, segments=segments, radius1=sx / 2.0,
+                                             radius2=sx / 2.0, depth=sz)
+            else:
+                made = bmesh.ops.create_cube(bm, size=1.0)
+                bmesh.ops.scale(bm, vec=(sx, sy, sz), verts=made["verts"])
+            bmesh.ops.translate(bm, vec=(cx, cy, cz), verts=made["verts"])
+        mesh = bpy.data.meshes.new(name)
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    obj.hide_set(True)
+    obj.hide_render = True
+    return obj
+
+
+def _sample(hf: terrain.Heightfield, xy: np.ndarray) -> np.ndarray:
+    """Bilinear heights of a heightfield centred on the origin (its edges beyond it)."""
+    east, north = hf.extent
+    column = np.clip((xy[:, 0] + east / 2.0) / hf.cell_size, 0.0, hf.width - 1.000001)
+    row = np.clip((xy[:, 1] + north / 2.0) / hf.cell_size, 0.0, hf.height - 1.000001)
+    c0, r0 = np.floor(column).astype(int), np.floor(row).astype(int)
+    fc, fr = column - c0, row - r0
+    data = hf.data.astype(np.float64)
+    low = data[r0, c0] * (1 - fc) + data[r0, c0 + 1] * fc
+    high = data[r0 + 1, c0] * (1 - fc) + data[r0 + 1, c0 + 1] * fc
+    return low * (1 - fr) + high * fr
+
+
+def _kerb_room(graph: city.RoadGraph, points: np.ndarray) -> np.ndarray:
+    """Each point's distance in from the nearest road's kerb (negative on the road)."""
+    a = graph.nodes[[road.a for road in graph.edges]]
+    b = graph.nodes[[road.b for road in graph.edges]]
+    half = np.array([road.width for road in graph.edges]) / 2.0
+    ab = b - a
+    t = np.clip(np.einsum("pmk,mk->pm", points[:, None, :] - a[None], ab) / np.sum(ab * ab, axis=1), 0.0, 1.0)
+    gap = np.linalg.norm(points[:, None, :] - (a[None] + t[..., None] * ab[None]), axis=2)
+    return (gap - half[None]).min(axis=1)
+
+
+def _building_objects(collection: bpy.types.Collection) -> list[bpy.types.Object]:
+    return [obj for child in collection.children for obj in child.all_objects]
+
+
+def _world_bvh(obj: bpy.types.Object, room: int | None = None) -> BVHTree:
+    """A BVH of the object's evaluated mesh in world space; with ``room``, of its faces whose ``room`` is that."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    assert mesh is not None
+    try:
+        co = np.zeros(len(mesh.vertices) * 3)
+        mesh.vertices.foreach_get("co", co)
+        matrix = np.array(evaluated.matrix_world)
+        verts: list[list[float]] = (co.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]).tolist()
+        rooms = None
+        if room is not None:
+            rooms = np.zeros(len(mesh.polygons), dtype=np.int32)
+            attribute = mesh.attributes["room"]
+            assert isinstance(attribute, bpy.types.IntAttribute)
+            attribute.data.foreach_get("value", rooms)
+        faces = [list(cast(Sequence[int], cast(object, p.vertices))) for k, p in enumerate(mesh.polygons)
+                 if rooms is None or rooms[k] == room]
+        return BVHTree.FromPolygons(verts, faces)
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def _overlapping(objects: Sequence[bpy.types.Object]) -> int:
+    """Pairs of the objects whose meshes intersect (world space)."""
+    trees = [_world_bvh(obj) for obj in objects]
+    return sum(1 for i in range(len(trees)) for j in range(i + 1, len(trees)) if trees[i].overlap(trees[j]))
+
+
+def run_city(rec: Recorder, out: Path, only: set[str]) -> dict[str, Any]:
+    state: dict[str, Any] = {}
+    if "district" in only:
+        with rec.step("district") as entry:
+            seconds: dict[str, float] = {}
+
+            def timed(name: str, start: float) -> float:
+                seconds[name] = round(time.perf_counter() - start, 2)
+                return time.perf_counter()
+
+            started = time.perf_counter()
+            size, cell, heights = _GROUND
+            hf = terrain.generate(size, cell_size=cell, kind="HILLS", height_range=heights, seed=7)
+            graph = city.road_network(_DISTRICT, kind="GRID", seed=7)
+            started = timed("network", started)
+            flat = city.conform_terrain(hf, graph)
+            started = timed("conform_terrain", started)
+            ground = terrain.to_mesh(flat, name="DistrictGround", material_masks=False)
+            started = timed("ground_mesh", started)
+            roads = city.road_mesh(graph, heightfield=flat, sidewalk=_SIDEWALK, name="DistrictRoads")
+            started = timed("road_mesh", started)
+            found = city.blocks(graph, sidewalk=_SIDEWALK)  # the land behind the sidewalks
+            lots: list[np.ndarray] = []
+            lot_block: list[int] = []
+            for k, block in enumerate(found):
+                mine = city.lots(block, seed=k)
+                lots += mine
+                lot_block += [k] * len(mine)
+            started = timed("blocks_and_lots", started)
+            buildings = city.populate(lots, style="VICTORIAN", floors=(2, 5), seed=7, heightfield=flat,
+                                      name="DistrictBuildings")
+            record = json.loads(buildings[city.CITY_RECORD])
+            started = timed("populate", started)
+            lamp = _prop("Lamp", [((0.0, 0.0, 2.25), (0.16, 0.16, 4.5)), ((0.0, -0.45, 4.4), (0.25, 0.9, 0.12))])
+            furniture = city.furniture(graph, {"lamp": lamp}, heightfield=flat, name="DistrictFurniture")
+            started = timed("furniture", started)
+            # Decals on the buildings of the block nearest the middle, and puddles on the roads.
+            middle = int(np.argmin([float(np.linalg.norm(block.mean(axis=0))) for block in found]))
+            built_lots = [int(k) for k in record["built"]]
+            in_middle = [i for i, k in enumerate(built_lots) if lot_block[k] == middle]
+            sheet_cells = {kind: decals.textures(kind, 256, seed=3) for kind in decals.DECAL_KINDS}
+            atlas = image.atlas(sheet_cells, columns=3, cell_size=256, origin="BOTTOM")
+            made_decals: list[bpy.types.Object] = []
+            children = list(buildings.children)
+            for n, i in enumerate(in_middle):
+                facades = [obj for obj in children[i].all_objects if "_facade_" in obj.name]
+                rules = [{"kind": "GRIME", "count": 2, "where": "BASE", "size": [0.8, 1.6]},
+                         {"kind": "POSTER" if n % 2 else "GRAFFITI", "count": 1, "where": "WALLS", "size": [0.8, 1.6]},
+                         {"kind": "CRACK", "count": 1, "where": "WALLS", "size": [0.5, 1.0]}]
+                for side in facades[:2]:
+                    made_decals += decals.scatter(side, atlas, rules=rules, seed=n)
+            building_decals = list(made_decals)
+            made_decals += decals.scatter(roads[0], atlas, seed=7,
+                                          rules=[{"kind": "PUDDLE", "count": 30, "where": "GROUND", "size": [1.0, 2.5]}])
+            started = timed("decals", started)
+
+            # How it sits: lots off the sidewalks, buildings on the ground, lamps on the pavement.
+            room = np.array([float(_kerb_room(graph, lot).min()) for lot in lots])
+            floating, buried = [], []
+            for child in children:
+                built = json.loads(child[building.BUILDING_RECORD])
+                corners = np.array(built["footprint"])[:, :2]
+                under = _sample(flat, corners)
+                floating.append(float(built["level"]) - float(under.min()))
+                buried.append(float(under.max()) - float(built["level"]))
+            lamps = [obj for obj in furniture.objects]
+            where = np.array([obj.location[:] for obj in lamps])
+            lamp_gap = where[:, 2] - (_sample(flat, where[:, :2]) + 0.15)
+            district = [ground, *roads, *_building_objects(buildings), *lamps]
+            state.update(district=district, ground=ground, roads=roads, buildings=buildings, middle_lots=in_middle,
+                         building_decals=building_decals, graph=graph)
+            entry.update(
+                stage_seconds=seconds, crossings=len(graph.nodes), roads=len(graph.edges), blocks=len(found), lots=len(lots),
+                built=len(record["built"]), skipped=len(record["skipped"]),
+                skip_reasons=sorted({s["reason"][:80] for s in record["skipped"]})[:6], lamps=len(lamps),
+                decals={"buildings": len(building_decals), "roads": len(made_decals) - len(building_decals)},
+                decal_buildings=len(in_middle),
+                lot_kerb_room_min_m=round(float(room.min()), 3),
+                lots_on_sidewalk=int((room < _SIDEWALK - 1e-3).sum()),
+                building_floating_max_m=round(max(floating), 3), buildings_floating=int(sum(f > 0.01 for f in floating)),
+                building_buried_max_m=round(max(buried), 3), building_buried_median_m=round(float(np.median(buried)), 3),
+                lamp_ground_gap_max_m=round(float(np.abs(lamp_gap).max()), 4),
+                ground_height_range_m=[round(float(flat.data.min()), 2), round(float(flat.data.max()), 2)],
+                triangles={"ground": _triangles([ground]), "roads": _triangles(roads[:1]),
+                           "sidewalks": _triangles(roads[1:2]), "markings": _triangles(roads[2:]),
+                           "buildings": _triangles(_building_objects(buildings)), "lamps": _triangles(lamps),
+                           "decals": _triangles(made_decals)},
+                objects=len(district) + len(made_decals))
+            entry["triangles"]["total"] = sum(entry["triangles"].values())
+
+    if "interior" in only:
+        with rec.step("interior") as entry:
+            seconds = {}
+            started = time.perf_counter()
+            x0, y0 = _ROOM_AT
+            plan = building.floor_plan([(x0, y0), (x0 + 12.0, y0), (x0 + 12.0, y0 + 9.0), (x0, y0 + 9.0)], rooms=4,
+                                       seed=3, name="Interior")
+            props = {"shelf": _prop("Shelf", [((0.0, 0.0, 0.9), (1.6, 0.4, 1.8))]),
+                     "crate": _prop("Crate", [((0.0, 0.0, 0.3), (0.6, 0.6, 0.6))]),
+                     "barrel": _prop("Barrel", [((0.0, 0.0, 0.45), (0.6, 0.6, 0.9))], segments=16),
+                     "cup": _prop("Cup", [((0.0, 0.0, 0.05), (0.08, 0.08, 0.1))], segments=12)}
+            table = _prop("Table", [((0.0, 0.0, 0.72), (1.2, 0.7, 0.06))] + [
+                ((sx * 0.55, sy * 0.3, 0.345), (0.06, 0.06, 0.69)) for sx in (-1, 1) for sy in (-1, 1)])
+            rooms = json.loads(plan[building.PLAN_RECORD])["rooms"]
+            tables: list[bpy.types.Object] = []
+            for room in rooms:  # a table in the middle of each room, as a caller lays out the room's centre
+                copy = table.copy()
+                assert copy is not None
+                bpy.context.scene.collection.objects.link(copy)
+                copy.hide_set(False)
+                copy.hide_render = False
+                copy.location = (*np.array(room["corners"]).mean(axis=0).tolist(), 0.0)
+                tables.append(copy)
+            bpy.context.view_layer.update()
+            seconds["plan"] = round(time.perf_counter() - started, 2)
+            started = time.perf_counter()
+            along = dressing.candidates(plan, "FLOOR_WALL", spacing=0.5, seed=3)
+            corners = dressing.candidates(plan, "CORNER", spacing=0.5, seed=3)
+            tops = dressing.candidates(tables, "TOP", floor_z=0.0, spacing=0.2, seed=3)
+            seconds["candidates"] = round(time.perf_counter() - started, 2)
+            started = time.perf_counter()
+            asked = {"shelf": 6, "barrel": 4, "crate": 12, "cup": 3 * len(tables)}
+            placed = dressing.place(props, along + corners + tops, seed=3, rules=[
+                {"prop": "shelf", "count": asked["shelf"], "kinds": ["FLOOR_WALL"], "align": "WALL"},
+                {"prop": "barrel", "count": asked["barrel"], "kinds": ["CORNER"], "align": "RANDOM_YAW"},
+                {"prop": "crate", "count": asked["crate"], "kinds": ["FLOOR_WALL"], "cluster": 1.5,
+                 "align": "RANDOM_YAW", "scale": [0.8, 1.2]},
+                {"prop": "cup", "count": asked["cup"], "kinds": ["TOP"], "align": "RANDOM_YAW"}])
+            seconds["place"] = round(time.perf_counter() - started, 2)
+            started = time.perf_counter()
+            grid = bmesh.new()  # a quad a room's floor: give the mask vertices about every 0.5 m, its noise's size
+            grid.from_mesh(_mesh(plan))
+            _ = bmesh.ops.subdivide_edges(grid, edges=list(grid.edges), cuts=11, use_grid_fill=True)
+            grid.to_mesh(_mesh(plan))
+            grid.free()
+            seconds["subdivide"] = round(time.perf_counter() - started, 2)
+            started = time.perf_counter()
+            dirt = dressing.blend_mask(plan, "DIRT", seed=3)
+            seconds["blend_mask"] = round(time.perf_counter() - started, 2)
+            started = time.perf_counter()
+            sheet_cells = {kind: decals.textures(kind, 256, seed=5) for kind in decals.DECAL_KINDS}
+            atlas = image.atlas(sheet_cells, columns=3, cell_size=256, origin="BOTTOM")
+            made_decals = decals.scatter(plan, atlas, seed=3, rules=[
+                {"kind": "GRIME", "count": 8, "where": "BASE", "size": [0.6, 1.2]},
+                {"kind": "CRACK", "count": 4, "where": "WALLS", "size": [0.5, 1.0]},
+                {"kind": "PUDDLE", "count": 3, "where": "GROUND", "size": [0.8, 1.4]}])
+            seconds["decals"] = round(time.perf_counter() - started, 2)
+            kinds = {name: sum(1 for obj in placed if obj.data == prop.data) for name, prop in props.items()}
+            mesh = _mesh(plan)
+            weights = np.zeros(len(mesh.vertices) * 4)
+            mask = mesh.attributes[dirt]
+            assert isinstance(mask, bpy.types.FloatColorAttribute)
+            mask.data.foreach_get("color", weights)
+            cup_z = [round(obj.location.z, 4) for obj in placed if obj.data == props["cup"].data]
+            plan_tree = _world_bvh(plan, room=-1)  # the walls
+            into_walls = sum(1 for obj in placed if obj.data != props["cup"].data and _world_bvh(obj).overlap(plan_tree))
+            state.update(interior=[plan, *tables, *placed], interior_decals=made_decals, plan=plan, dirt=dirt)
+            entry.update(stage_seconds=seconds, rooms=len(rooms), candidates={"FLOOR_WALL": len(along), "CORNER": len(corners),
+                                                                         "TOP": len(tops)},
+                         asked=asked, placed=kinds, props_overlapping=_overlapping(placed),
+                         props_into_walls=into_walls, cup_heights_m=sorted(set(cup_z)),
+                         dirt={"attribute": dirt, "vertices": len(mesh.vertices),
+                               "min": round(float(weights[0::4].min()), 3),
+                               "mean": round(float(weights[0::4].mean()), 3), "max": round(float(weights[0::4].max()), 3)},
+                         decals=len(made_decals),
+                         triangles={"plan": _triangles([plan]), "tables": _triangles(tables),
+                                    "props": _triangles(placed), "decals": _triangles(made_decals)})
+
+    if "city_look" in only:
+        with rec.step("city_look") as entry:
+            _need(state, "district", "interior")
+            children = list(state["buildings"].children)
+            middle = [obj for i in state["middle_lots"] for obj in children[i].all_objects]
+            panels: list[dict[str, Any]] = [
+                {"objects": state["district"], "view": "three_quarter", "mode": "TOON", "label": "district 3/4"},
+                {"objects": state["district"], "view": "top", "mode": "TOON", "label": "district from above"},
+                {"objects": middle + state["building_decals"], "view": "three_quarter", "mode": "TOON",
+                 "label": "the middle block, with decals"},
+                {"objects": state["interior"] + state["interior_decals"], "view": "top", "mode": "TOON",
+                 "label": "interior from above"},
+                {"objects": state["interior"] + state["interior_decals"], "view": "three_quarter", "mode": "TOON",
+                 "label": "interior 3/4"},
+                {"objects": [state["plan"]], "view": "top", "mode": "ATTRIBUTE", "attribute": state["dirt"],
+                 "label": f"interior {state['dirt']}"}]
+            sheet = snapshot.sheet(panels, columns=3, size=512, title="Phase C: a district and a dressed interior",
+                                   filepath=str(out / "city.png"))
+            entry.update(sheet=sheet["filepath"], panels=sheet["panels"])
+    return state
+
+
 def _arguments(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="validate_gap5.py", description="Validate gap list 5's character tools.")
-    parser.add_argument("assets", type=Path, help="a scratch copy of the folder holding SK_Lyra.fbx and SK_Lyra.fbm")
+    parser.add_argument("assets", type=Path, nargs="?",
+                        help="a scratch copy of the folder holding SK_Lyra.fbx and SK_Lyra.fbm (for Phase B's steps)")
     parser.add_argument("out_dir", type=Path)
     parser.add_argument("--only", default=",".join(STEPS), help=f"comma-separated steps of {', '.join(STEPS)}")
     parser.add_argument("--blend", action="store_true", help="also save the scene as gap5.blend")
@@ -570,19 +909,24 @@ def _arguments(argv: Sequence[str]) -> argparse.Namespace:
     unknown = set(args.only.split(",")) - set(STEPS)
     if unknown:
         parser.error(f"unknown steps {sorted(unknown)}; choose from {', '.join(STEPS)}")
+    if args.assets is None and set(args.only.split(",")) & set(CHARACTER_STEPS):
+        parser.error(f"the steps {', '.join(CHARACTER_STEPS)} need assets_dir")
     return args
 
 
 def main(argv: Sequence[str]) -> int:
     args = _arguments(argv)
-    assets: Path = args.assets.resolve()
+    assets: Path | None = None if args.assets is None else args.assets.resolve()
     out: Path = args.out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     rec = Recorder(out)
-    _ = run(rec, assets, out, set(args.only.split(",")))
+    only = set(args.only.split(","))
+    if assets is not None and only & set(CHARACTER_STEPS):
+        _ = run(rec, assets, out, only)
+    _ = run_city(rec, out, only)
     if args.blend:
         _ = bpy.ops.wm.save_as_mainfile(filepath=str(out / "gap5.blend"))
-    path = rec.write({"assets": str(assets), "blender": bpy.app.version_string})
+    path = rec.write({"assets": None if assets is None else str(assets), "blender": bpy.app.version_string})
     print(f"[validate] results: {path}", flush=True)
     return 1 if any(step["status"] == "failed" for step in rec.steps.values()) else 0
 
