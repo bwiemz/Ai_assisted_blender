@@ -33,6 +33,7 @@ from bpy_extras import anim_utils
 from .._result import returns
 from ..anim_layers import BASE, layer_of, unmerged
 from ..normals import smooth_normals_to_attribute
+from ..texture._png import write_png
 from ..texture.layers import CHANNELS
 from ..texture.pack import export_texture_set, pack
 from ._read import FileScene
@@ -969,6 +970,14 @@ def _prepare_toon(session: _Session, toon: _Toon, pairs: Sequence[tuple[bpy.type
             _bake_alpha(session, obj, settings, toon.alpha_index)
 
 
+def _flat_texture(path: Path, colour: Sequence[float]) -> str:
+    """A 4 x 4 8-bit sRGB PNG at ``path`` of the linear ``colour`` (RGB; any alpha left out, as
+    the toon shades it opaque): a flat toon base colour as M_AgentToon samples it. Its name."""
+    linear = np.clip(np.asarray(colour, dtype=np.float64)[:3], 0.0, 1.0)
+    pixels = np.ones((4, 4, 4))
+    pixels[..., :3] = np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * linear ** (1.0 / 2.4) - 0.055)
+    return write_png(path, pixels, bit_depth=8).name
+
 def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path) -> dict[str, Any]:
     """
     The asset's toon contract with its own files, written as ``<stem>.toon.json`` in ``staging``:
@@ -979,7 +988,7 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
     and its parameters (and ``expressions`` for an expression atlas, ``view_correctives`` for a
     head with them), its own images copied once
     each (the base colour is the asset's unless the mesh's is an image other than the primary's,
-    and the face mask's and the alpha's channels are the asset's; without an ILM image, the
+    or a flat colour, written as a texture of that colour, and the face mask's and the alpha's channels are the asset's; without an ILM image, the
     texture set's ILM, kept as ``ILMSet`` when the primary's image replaced it).
     """
     source = cast(dict[str, dict[str, Any]], toon.contract["textures"])
@@ -1038,6 +1047,11 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
                 instance += "_"
             used.add(instance)
             own_files: dict[str, dict[str, Any]] = {"BaseColor": files["BaseColor"]}
+            flat: object = toon.settings[mesh].base_color
+            if not isinstance(flat, str):  # a flat colour: a texture of it, not the asset's set
+                key = f"BaseColor_{instance.removeprefix(f'MI_{stem}_')}"
+                textures[key] = _flat_texture(staging / f"T_{stem}_{key}.png", cast(Sequence[float], flat))
+                own_files["BaseColor"] = {"file": textures[key], "srgb": True}
             for key, image in cast(dict[str, dict[str, Any]], own["textures"]).items():
                 if key != "BaseColor" or _own_base_colour(toon.settings, mesh, toon.primary):
                     own_files[key] = {"file": copy(f"{key}_{suffix}", str(image["file"])), "srgb": bool(image["srgb"])}

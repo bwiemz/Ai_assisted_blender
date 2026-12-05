@@ -372,6 +372,34 @@ class ToonExportTest(unittest.TestCase):
                                     textures=maps, toon=True, lods=False)
         self.assertFalse(refused.exists() and any(refused.iterdir()))
 
+    def test_flat_base_colour_kept(self) -> None:
+        """A mesh shaded with a flat colour (a highlight card, an outfit detail) keeps that colour in
+        Unreal instead of sampling the body's texture set with its own UVs (Phase B review Ic)."""
+        head, maps = self.head()
+        bpy.ops.mesh.primitive_cube_add(size=0.05, location=(0.1, 0.0, 1.8))
+        bow = bpy.context.active_object
+        assert bow is not None
+        bow.name = "Bow"
+        _ = agent.toon.setup(bow, base_color=(0.8, 0.1, 0.02, 1.0))
+        out = self.folder / "flat"
+        manifest = export.export_asset([head, bow], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                       toon=True, lods=False)
+        data = json.loads((out / "Head.toon.json").read_text())
+        own = data["materials"]["AgentToon_Bow"]["textures"]["BaseColor"]
+        self.assertTrue(own["srgb"])
+        self.assertNotEqual(own["file"], data["textures"]["BaseColor"]["file"])
+        self.assertIn(own["file"], manifest["textures"].values())
+        stored = agent.image.read(str(out / own["file"]), origin="TOP")
+        linear = np.array([0.8, 0.1, 0.02])
+        encoded = np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * linear ** (1.0 / 2.4) - 0.055)
+        np.testing.assert_allclose(stored[..., :3].reshape(-1, 3), np.broadcast_to(encoded, (stored.shape[0] * stored.shape[1], 3)),
+                                   atol=0.6 / 255)
+        np.testing.assert_allclose(stored[..., 3], 1.0)
+        self.assertEqual(data["materials"][f"AgentToon_{head.name}"]["textures"]["BaseColor"],
+                         data["textures"]["BaseColor"])
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+
     def test_each_toon_mesh_keeps_its_own_settings(self) -> None:
         # A character of several toon meshes: each mesh's materials get its own settings and images
         # in the contract, and the Unreal script gives every slot a toon instance.
@@ -407,7 +435,8 @@ class ToonExportTest(unittest.TestCase):
                 self.assertEqual(entry["vectors"], contract["vectors"])
                 self.assertEqual(entry["scalars"], {**contract["scalars"], "FaceMaskUV": data["scalars"]["FaceMaskUV"]})
                 self.assertEqual(entry["flags"], {**contract["flags"], "OutlineFromVertexColor": True})
-                self.assertEqual(entry["textures"]["BaseColor"], data["textures"]["BaseColor"])
+                # A flat base colour (the default grey here) is the colour Blender shows: its own texture.
+                self.assertEqual(entry["textures"]["BaseColor"], {"file": f"T_Head_BaseColor_{obj.name}.png", "srgb": True})
                 self.assertIn(entry["textures"]["ILM"]["file"], manifest["textures"].values())
         band_ilm_file = materials["AgentToon_Band"]["textures"]["ILM"]["file"]
         self.assertEqual((out / band_ilm_file).read_bytes(), (self.folder / "maps" / "band_ilm.png").read_bytes())
