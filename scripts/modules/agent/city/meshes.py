@@ -159,24 +159,28 @@ def _profile(sample: Sampler, a: Floats, b: Floats, za: float, zb: float, grade:
     return s, (under + over) / 2.0
 
 
-def conform_terrain(hf: Heightfield, graph: RoadGraph, *, margin: float = 4.0, max_grade: float = 0.08) -> Heightfield:
+def conform_terrain(hf: Heightfield, graph: RoadGraph, *, margin: float = 4.0, max_grade: float = 0.08,
+                    sidewalk: float = 3.0) -> Heightfield:
     """
     The terrain levelled for ``graph``'s roads, as a new heightfield (``hf`` is unchanged).
 
     Each crossing gets a height near the ground's such that no road between two crossings climbs
     over ``max_grade``; each road's centreline follows the ground sampled along it, kept within
-    ``max_grade`` (as near the ground as that allows). The terrain under a road, and one cell
-    beyond its edges, is set to the road's height across it; the next ``margin`` metres blend back
-    to the ground (smoothstep). Where roads' reaches overlap, the road a cell is most inside wins.
+    ``max_grade`` (as near the ground as that allows). The terrain under a road and its sidewalks
+    (``sidewalk`` metres beyond each edge), and one cell beyond, is set to the road's height across
+    it, so ``road_mesh``'s pavement lies on level ground; the next ``margin`` metres blend back to
+    the ground (smoothstep). Where roads' reaches overlap, the road a cell is most inside wins.
 
     :param hf: The terrain (``terrain.Heightfield``, centred on the origin; the roads' crossings
         are in the same metres). Roads off it see its edge heights.
     :param graph: The roads (``road_network``'s or ``RoadGraph.from_dict``'s).
     :param margin: Metres beyond a road's edge over which the terrain blends back.
     :param max_grade: The steepest a road may climb, rise over run, over 0.
+    :param sidewalk: Metres beyond each road's edge kept level with it: the width given to
+        ``road_mesh`` (0 for roads without sidewalks).
     :return: The levelled terrain, the same size as ``hf``.
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For a margin under 0, a grade not over 0, a graph ``blocks`` refuses, an
+    :raises ValueError: For a margin or sidewalk under 0, a grade not over 0, a graph ``blocks`` refuses, an
         ``hf`` so fine its roads need over 500,000 samples, or a margin whose reach covers over
         200,000,000 cells (counting each road's).
     """
@@ -186,6 +190,7 @@ def conform_terrain(hf: Heightfield, graph: RoadGraph, *, margin: float = 4.0, m
     nodes, roads = checked(graph)
     blend = number(margin, "margin", low=0.0, high=10_000.0)
     grade = number(max_grade, "max_grade", low=0.0, high=100.0, above=True)
+    walk = number(sidewalk, "sidewalk", low=0.0, high=1000.0)
     sample = _sampler(field)
     heights = _node_heights(sample(nodes), roads, nodes, grade)
     size = field.cell_size
@@ -196,13 +201,13 @@ def conform_terrain(hf: Heightfield, graph: RoadGraph, *, margin: float = 4.0, m
                          "give a coarser heightfield")
     original = field.data.astype(np.float64)
     rows, columns = original.shape
-    reach = np.array([road.width for road in roads]) / 2.0 + size + blend
+    reach = np.array([road.width for road in roads]) / 2.0 + walk + size + blend
     centre = np.array([east / 2.0, north / 2.0])
     first = np.maximum(0.0, np.ceil((np.minimum(ends_a, ends_b) - reach[:, None] + centre) / size))  # (column, row)
     last = np.minimum((columns - 1.0, rows - 1.0), np.floor((np.maximum(ends_a, ends_b) + reach[:, None] + centre) / size))
     cells = float(np.prod(np.maximum(0.0, last - first + 1.0), axis=1).sum())
     if cells > _MOST_CELLS:
-        raise ValueError(f"margin: the roads' reach, {blend:g} m past their edges, covers {cells:.0f} heightfield cells "
+        raise ValueError(f"margin: the roads' reach, {blend:g} m past their sidewalks ({walk:g} m), covers {cells:.0f} heightfield cells "
                          f"(counting each road's), over the {_MOST_CELLS} one call may level; give a smaller margin")
     result = original.copy()
     inside = np.full(original.shape, np.inf)  # how far each cell is outside the edge of the road it follows
@@ -212,7 +217,7 @@ def conform_terrain(hf: Heightfield, graph: RoadGraph, *, margin: float = 4.0, m
         (c0, r0), (c1, r1) = first[k].astype(np.int64).tolist(), last[k].astype(np.int64).tolist()
         a, b = nodes[road.a], nodes[road.b]
         s, z = _profile(sample, a, b, float(heights[road.a]), float(heights[road.b]), grade, size / 2.0)
-        flat = road.width / 2.0 + size  # a cell beyond the edge too, so the edge samples the road
+        flat = road.width / 2.0 + walk + size  # a cell beyond the sidewalk too, so its edge samples the road's height
         length = float(s[-1])
         unit = (b - a) / length
         xs = np.arange(c0, c1 + 1) * size - east / 2.0

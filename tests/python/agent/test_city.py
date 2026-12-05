@@ -530,6 +530,27 @@ class MeshTest(unittest.TestCase):
         ring = 0.5 * float(np.cross(kerb, np.roll(kerb, -1, axis=0)).sum() - np.cross(behind, np.roll(behind, -1, axis=0)).sum())
         self.assertAlmostEqual(area, ring, delta=1e-3 * ring)  # exactly the band between the kerb and the land
 
+    def test_sidewalks_over_a_fill(self) -> None:
+        size, cell = 160.0, 2.0  # roads round an 80 m square on level ground, falling away inside it
+        xs = np.arange(int(size / cell) + 1) * cell - size / 2.0
+        x, y = np.meshgrid(xs, xs)
+        inward = 40.0 - np.maximum(np.abs(x), np.abs(y))  # metres in from the roads' centrelines
+        hf = terrain.Heightfield((-np.clip(inward - 5.0, 0.0, 6.0)).astype(np.float32), cell_size=cell)  # 1 in 1 from the kerb
+        graph = city.RoadGraph.from_dict({"nodes": [[-40, -40], [40, -40], [40, 40], [-40, 40]],
+                                          "edges": [{"a": k, "b": (k + 1) % 4, "width": 10, "klass": "STREET"}
+                                                    for k in range(4)]})
+        levelled = city.conform_terrain(hf, graph)
+        walks = city.road_mesh(graph, heightfield=levelled, markings=False)[1]
+        for d in np.linspace(5.2, 7.8, 14):  # across the south side's 3 m ring
+            xy = np.array([0.0, -40.0 + float(d)])
+            top = hit(walks, xy)
+            assert top is not None
+            self.assertGreater(top - float(sample(levelled, xy[None])[0]), 0.1, float(d))  # the pavement over the ground
+        with self.assertRaisesRegex(ValueError, "sidewalk"):
+            _ = city.conform_terrain(hf, graph, sidewalk=-1.0)
+        with self.assertRaisesRegex(TypeError, "sidewalk"):
+            _ = city.conform_terrain(hf, graph, sidewalk="wide")  # pyright: ignore[reportArgumentType] (MCP callers send any JSON type)
+
     def test_crossing_stays_by_its_roads(self) -> None:
         graph = city.RoadGraph.from_dict({  # a wide road going on, almost straight, as a narrow one
             "nodes": [[0.0, 0.0], [60.0, 0.0], [-60.0, 1.0472]],

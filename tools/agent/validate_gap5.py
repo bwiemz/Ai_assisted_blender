@@ -749,7 +749,7 @@ def run_city(rec: Recorder, out: Path, only: set[str]) -> dict[str, Any]:
             hf = terrain.generate(size, cell_size=cell, kind="HILLS", height_range=heights, seed=7)
             graph = city.road_network(_DISTRICT, kind="GRID", seed=7)
             started = timed("network", started)
-            flat = city.conform_terrain(hf, graph)
+            flat = city.conform_terrain(hf, graph, sidewalk=_SIDEWALK)
             started = timed("conform_terrain", started)
             ground = terrain.to_mesh(flat, name="DistrictGround", material_masks=False)
             started = timed("ground_mesh", started)
