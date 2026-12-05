@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
+from typing import Any, cast
 
 import _agent
 import bmesh
@@ -24,11 +25,11 @@ import numpy.typing as npt
 from mathutils import Matrix
 
 from .._images import data_image
-from .._numbers import finite, shown
+from .._numbers import finite, shown, whole
 from .._result import returns
 from ._png import write_png
 
-__all__ = ("MESH_MAPS", "bake_mesh_maps")
+__all__ = ("MESH_MAPS", "bake_mesh_maps", "texel_samples")
 
 MESH_MAPS: tuple[str, ...] = (
     "AO", "THICKNESS", "CURVATURE", "POSITION", "WORLD_NORMAL", "TANGENT_NORMAL", "HEIGHT",
@@ -328,3 +329,56 @@ def bake_mesh_maps(
         bounds = (measured_co.min(axis=0), measured_co.max(axis=0))
         images[map_name] = store_map(map_name, pixels, f"{prefix}_{map_name.lower()}", info, bounds, out_dir)
     return images
+
+
+@returns("position", "normal", "mask")
+def texel_samples(obj: bpy.types.Object, *, size: int, uv_map: str | None = None) -> dict[str, npt.NDArray[Any]]:
+    """
+    Where each texel of ``obj``'s UV layout lies on its surface, for work done per texel (ray
+    tests, masks): the world-space point at each texel's centre and the interpolated normal
+    there, as the scene shows the object (modifiers applied). Nothing is made: no image, no data.
+
+    :param size: The layout's width and height in texels, 1 to 16384.
+    :param uv_map: The UV map (default: the active one).
+    :return: ``position`` (size, size, 3), the points in world space; ``normal`` (size, size, 3),
+        unit normals in world space; ``mask`` (size, size), True where a UV triangle covers the
+        texel (position and normal are 0 elsewhere). Rows bottom first, as images store them.
+    :raises TypeError: If ``obj`` is not a mesh object, or for ``size`` or ``uv_map`` of the wrong
+        type.
+    :raises ValueError: For a size out of range, a mesh without faces, or a missing UV map
+        (naming ``uv_map``).
+    """
+    _mesh_object(obj, "obj")
+    texels = whole(size, "size", low=1, high=_MAX_SIZE)
+    if uv_map is not None:
+        if not isinstance(cast(object, uv_map), str):
+            raise TypeError(f"uv_map must be a UV map's name or None, not {shown(uv_map)}")
+        if not uv_map:
+            raise ValueError("uv_map must not be empty")
+    with ExitStack() as cleanup:
+        obj.update_tag(refresh={'DATA'})
+        mesh, matrix = evaluated_mesh(obj, bpy.context.evaluated_depsgraph_get(), cleanup)
+        if len(mesh.polygons) == 0:
+            raise ValueError(f"{obj.name!r} has no faces")
+        if uv_map is None:
+            active = mesh.uv_layers.active
+            if active is None:
+                raise ValueError(f"uv_map: {obj.name!r} has no UV map")
+            uv_map = active.name
+        elif mesh.uv_layers.get(uv_map) is None:
+            layers = ", ".join(layer.name for layer in mesh.uv_layers) or "none"
+            raise ValueError(f"uv_map: {obj.name!r} has no UV map {uv_map!r} (UV maps: {layers})")
+        result = _agent.bake_mesh_maps(mesh, uv_map, texels, texels, ("POSITION", "WORLD_NORMAL"), low_matrix=matrix,
+                                       padding=0)
+        co = world_positions(mesh, matrix)
+    # POSITION is the point within the world bounding box of the vertices, 0..1 per axis.
+    low, high = co.min(axis=0), co.max(axis=0)
+    encoded = np.frombuffer(result["POSITION"], dtype=np.float32).reshape(texels, texels, 4)
+    mask = encoded[..., 3] > 0.0
+    position = low + encoded[..., :3].astype(np.float64) * (high - low)
+    normal = np.frombuffer(result["WORLD_NORMAL"], dtype=np.float32).reshape(texels, texels, 4)[..., :3] * 2.0 - 1.0
+    normal = normal.astype(np.float64)
+    normal /= np.maximum(np.linalg.norm(normal, axis=2), 1e-12)[..., None]
+    position[~mask] = 0.0
+    normal[~mask] = 0.0
+    return {"position": position, "normal": normal, "mask": mask}

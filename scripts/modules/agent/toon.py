@@ -24,6 +24,8 @@ The shading, in world space (N the shading normal, L toward the light, V toward 
   instead: θ is the light's angle from ``forward`` toward the character's left (``up`` ×
   ``forward``) in the plane of the two, over 180°, and T the map at the UV, or at
   (2 · ``sdf_mirror_u`` - u, v) when the light is on the right (``agent.face_sdf``'s convention).
+- **Hair shadow:** with a ``hair_shadow`` mask (``agent.hair.shadow_mask``), lit (either of
+  the above) is multiplied by its red at the UV.
 - **Ramp tint:** ILM alpha k / (n - 1) picks ``ramp_tints[k]`` of n (white without tints).
 - **Colour:** base × tint × mix(``shadow_tint``, 1, lit), plus white × ILM red where
   N·H > 1 - ``specular_size`` (H halfway between L and V), plus ``rim`` × lit colour ×
@@ -119,7 +121,7 @@ _LIGHT_KEY = "agent_toon_light"
 #: Point attribute the outline modifier writes from ``face_group``, read by the toon material.
 FACE_ATTRIBUTE = "agent_toon_face"
 #: Bumped when a shared group's nodes change, so an older group in a file is rebuilt.
-_GROUP_VERSION = 2
+_GROUP_VERSION = 3
 _DEFAULT_LIGHT: Vec3 = (0.4, -0.6, 0.7)
 _IMAGE_FIELDS = ("base_color", "ilm", "sdf", "highlight", "hair_shadow")
 #: Face attribute marking hair (``agent.hair`` writes it): ``shade`` draws ``draw_over`` over it.
@@ -210,7 +212,8 @@ class ToonSettings:
     #: Float attribute (point or corner) whose value under 0.5 cuts the surface: strand tips
     #: (``agent.hair.tip_alpha``).
     alpha_attribute: str | None = None
-    #: Hair shadow mask image (Task 97).
+    #: Hair shadow mask (``agent.hair.shadow_mask``): lit is multiplied by its red, sampled through
+    #: ``uv_map``.
     hair_shadow: str | None = None
     #: Drawn over hair, for eyebrows and eyes (Task 93).
     draw_over: bool = False
@@ -589,6 +592,7 @@ _TOON_SOCKETS: tuple[tuple[str, str, str, Any], ...] = (
     ("Forward", 'INPUT', "NodeSocketVector", (0.0, -1.0, 0.0)),
     ("Up", 'INPUT', "NodeSocketVector", (0.0, 0.0, 1.0)),
     ("Highlight", 'INPUT', "NodeSocketFloat", 0.0),
+    ("Hair Shadow", 'INPUT', "NodeSocketFloat", 1.0),
     ("Shader", 'OUTPUT', "NodeSocketShader", None),
     ("Color", 'OUTPUT', "NodeSocketColor", None),
 )
@@ -623,7 +627,7 @@ def _toon_spec() -> dict[str, Any]:
     sdf = g.mix("sdf", on_left, "in.SDF Mirrored", "in.SDF", 'FLOAT')
     lit_f = g.smoothstep("lit_f", g.math("a_lo", 'SUBTRACT', theta, soft), g.math("a_hi", 'ADD', theta, soft), sdf)
     face = g.math("face", 'GREATER_THAN', "in.Face", 0.5)
-    lit = g.mix("lit", face, lit_n, lit_f, 'FLOAT')
+    lit = g.math("hair_lit", 'MULTIPLY', g.mix("lit", face, lit_n, lit_f, 'FLOAT'), "in.Hair Shadow")
 
     # Ramp tint: Tint k+1 from ramp id k / (n - 1); the material repeats the last tint.
     index = g.math("index", 'ROUND', g.math("id_scaled", 'MULTIPLY', "in.Ramp ID",
@@ -854,6 +858,10 @@ def _toon_material(obj: bpy.types.Object, settings: ToonSettings, group: bpy.typ
         _ = g.add("highlight_rgb", "ShaderNodeSeparateColor",
                   inputs={"Color": f"{texture('highlight', settings.highlight, 'highlight_uv.UV')}.Color"})
         inputs["Highlight"] = "highlight_rgb.Red"
+    if settings.hair_shadow is not None:
+        _ = g.add("hair_shadow_rgb", "ShaderNodeSeparateColor",
+                  inputs={"Color": f"{texture('hair_shadow', settings.hair_shadow)}.Color"})
+        inputs["Hair Shadow"] = "hair_shadow_rgb.Red"
     _ = g.add("toon", "ShaderNodeGroup", {"node_tree": group}, inputs)
     _ = g.add("output", "ShaderNodeOutputMaterial", inputs={"Surface": _alpha_cut(g, settings, "toon.Shader")})
     tree = material.node_tree
@@ -1325,6 +1333,9 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
             assert values is not None
             lit_face = _smoothstep(theta - softness, theta + softness, values[:, :3] @ _LUMA)
             lit = np.where(face, lit_face, lit)
+    hair_shadow = images.sample(settings.hair_shadow, uv)
+    if hair_shadow is not None:
+        lit = lit * hair_shadow[:, 0]
 
     tints = [t[:3] for t in settings.ramp_tints] or [(1.0, 1.0, 1.0)]
     tints += [tints[-1]] * (MOST_RAMP_TINTS - len(tints))

@@ -853,6 +853,58 @@ class OutputTest(unittest.TestCase):
         self.assertEqual(sorted(m.name for m in bpy.data.meshes), ["NoFaces", "Plane"])
 
 
+class TexelSamplesTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_points_and_normals_in_world_space(self) -> None:
+        # A sphere of radius 1 in the world (0.5, scaled 2), moved and turned.
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=32, radius=0.5, location=(1.0, 2.0, 3.0),
+                                             rotation=(0.3, 0.0, 0.5), scale=(2.0, 2.0, 2.0))
+        sphere = active()
+        bpy.ops.object.shade_smooth()
+        samples = agent.texture.texel_samples(sphere, size=64)
+        self.assertEqual(sorted(samples), ["mask", "normal", "position"])
+        mask, position, normal = samples["mask"], samples["position"], samples["normal"]
+        self.assertEqual((mask.shape, position.shape, normal.shape), ((64, 64), (64, 64, 3), (64, 64, 3)))
+        self.assertGreater(float(mask.mean()), 0.9)  # the sphere's layout fills its square
+        out = position[mask] - np.array([1.0, 2.0, 3.0])
+        radius = np.linalg.norm(out, axis=1)
+        np.testing.assert_allclose(radius, 1.0, atol=0.01)
+        np.testing.assert_allclose(np.linalg.norm(normal[mask], axis=1), 1.0, atol=1e-5)
+        self.assertGreater(float(np.einsum("nc,nc->n", normal[mask], out / radius[:, None]).min()), 0.99)
+        np.testing.assert_array_equal(position[~mask], 0.0)
+        np.testing.assert_array_equal(normal[~mask], 0.0)
+        self.assertEqual(len(bpy.data.images), 0, "no images are made")
+
+        # Another UV map: its own layout, here squeezed into the lower-left quarter.
+        layer = mesh_of(sphere).uv_layers.new(name="Small", do_init=True)
+        assert layer is not None
+        uv = np.zeros(len(layer.uv) * 2, dtype=np.float32)
+        layer.uv.foreach_get("vector", uv)
+        layer.uv.foreach_set("vector", uv * 0.5)
+        small = agent.texture.texel_samples(sphere, size=64, uv_map="Small")["mask"]
+        self.assertFalse(small[32:].any() or small[:, 32:].any())
+        self.assertGreater(float(small[:32, :32].mean()), 0.9)
+        np.testing.assert_array_equal(agent.texture.texel_samples(sphere, size=64)["mask"], mask)  # still the active
+
+    def test_bad_input_names_itself(self) -> None:
+        bpy.ops.mesh.primitive_plane_add()
+        plane = active()
+        with self.assertRaisesRegex(ValueError, "uv_map"):
+            _ = agent.texture.texel_samples(plane, size=8, uv_map="Nope")
+        with self.assertRaisesRegex(ValueError, "uv_map"):
+            _ = agent.texture.texel_samples(plane, size=8, uv_map="")
+        with self.assertRaisesRegex(ValueError, "size"):
+            _ = agent.texture.texel_samples(plane, size=0)
+        with self.assertRaises(TypeError):
+            _ = agent.texture.texel_samples(bpy.data.objects.new("Empty", None), size=8)
+        mesh_of(plane).uv_layers.remove(mesh_of(plane).uv_layers["UVMap"])
+        with self.assertRaisesRegex(ValueError, "uv_map"):
+            _ = agent.texture.texel_samples(plane, size=8)
+
+
 class SpeedTest(unittest.TestCase):
     def test_a_million_texels_of_a_hundred_thousand_triangles(self) -> None:
         bpy.ops.wm.read_factory_settings(use_empty=True)

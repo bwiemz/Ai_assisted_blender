@@ -8,7 +8,8 @@
 Anime hair from guides: a ribbon (a quad strip) or a clump (a tube of lens cross-section) along
 each guide curve, with the attributes a toon shader and a hair rig read, a check against the head,
 and a bone chain per strand; and its shading data for ``agent.toon``: angel-ring UVs and texture
-(``highlight_uvs``, ``highlight_texture``) and strand-tip alpha (``tip_alpha``).
+(``highlight_uvs``, ``highlight_texture``), strand-tip alpha (``tip_alpha``) and the hair's
+shadow on the face (``shadow_mask``).
 
 Guides come from a hair ``Curves`` object, a legacy curve object or point lists; each is followed
 through its points as Blender draws hair (Catmull-Rom) and cut into segments of about
@@ -25,22 +26,28 @@ __all__ = (
     "guides",
     "highlight_texture",
     "highlight_uvs",
+    "shadow_mask",
     "strands",
     "tip_alpha",
 )
 
 import math
 from collections.abc import Iterable, Sequence
+from contextlib import ExitStack
 from itertools import chain
 from typing import Any, cast
 
+import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
 from mathutils.bvhtree import BVHTree
 
+from ._images import data_image
 from ._numbers import finite, number, shown, whole
 from ._result import returns
+from .texture._png import write_png
+from .texture.mesh_maps import evaluated_mesh, texel_samples, world_positions
 
 Array = npt.NDArray[np.float64]
 #: What ``guides`` (and ``strands``) take: a curves or curve object, or point lists.
@@ -922,3 +929,143 @@ def tip_alpha(hair_obj: bpy.types.Object, *, start: float = 0.75, name: str = "h
     made.data.foreach_set("value", alpha.astype(np.float32))
     mesh.update()
     return attribute
+
+
+#: How far each shadow ray starts off the head, along the texel's normal (world units).
+_SHADOW_LIFT = 0.001
+#: Texels past the UV islands' edges that take their nearest covered texel's value.
+_SHADOW_PADDING = 8
+
+
+def _gaussian(values: Array, sigma: float) -> Array:
+    """``values`` blurred by a Gaussian of ``sigma`` texels, zero outside the image (in the
+    frequency domain, padded so that nothing wraps round)."""
+    height, width = values.shape
+    pad = min(math.ceil(4.0 * sigma), 2 * max(height, width))
+    shape = (height + pad, width + pad)
+    fy = np.fft.fftfreq(shape[0])[:, None]
+    fx = np.fft.rfftfreq(shape[1])[None, :]
+    kernel = np.exp(-2.0 * math.pi**2 * sigma**2 * (fx * fx + fy * fy))
+    return np.fft.irfft2(np.fft.rfft2(values, s=shape) * kernel, s=shape)[:height, :width]
+
+
+def _texel_size(head: bpy.types.Object, uv_map: str | None, size: int) -> float:
+    """World units per texel of ``head``'s UV layout at ``size``: the square root of its surface's
+    world area over its layout's area, over ``size`` (0 for a layout or surface without area)."""
+    with ExitStack() as cleanup:
+        mesh, matrix = evaluated_mesh(head, bpy.context.evaluated_depsgraph_get(), cleanup)
+        layer = mesh.uv_layers.active if uv_map is None else mesh.uv_layers.get(uv_map)
+        assert layer is not None  # texel_samples found it
+        mesh.calc_loop_triangles()
+        corners = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get("loops", corners)
+        verts = np.zeros(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", verts)
+        uv = np.zeros(len(mesh.loops) * 2, dtype=np.float64)
+        layer.uv.foreach_get("vector", uv)
+        co = world_positions(mesh, matrix)
+    tris = corners.reshape(-1, 3)
+    p = co[verts[tris]]
+    world = 0.5 * float(np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1).sum())
+    t = uv.reshape(-1, 2)[tris]
+    e1, e2 = t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]
+    layout = 0.5 * float(np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]).sum())
+    return math.sqrt(world / layout) / size if world > 0.0 and layout > 0.0 else 0.0
+
+
+def shadow_mask(
+    head_obj: bpy.types.Object,
+    hair_obj: bpy.types.Object,
+    *,
+    size: int = 1024,
+    light: Sequence[float] = (0.0, -1.0, 0.35),
+    softness: float = 0.004,
+    uv_map: str | None = None,
+    filepath: str | None = None,
+    image_name: str = "HairShadow",
+) -> bpy.types.Image:
+    """
+    The hair's shadow on the head, baked into the head's UV layout for ``agent.toon``'s
+    ``hair_shadow``, which multiplies the lit term by it: white where the head is lit, black where
+    the hair stands between it and the light.
+
+    Each texel facing the light (``agent.texture.texel_samples``: the head as the scene shows it)
+    sends a ray toward ``light`` from 1 mm off the surface along its normal; where the ray meets
+    the hair (either side of its faces, as the scene shows it) the texel is in shadow. Texels
+    facing away stay white: the toon's lit term darkens them already. The mask is then blurred by
+    ``softness``, turned into texels by the layout's scale (the square root of the head's world
+    area over its UV area), within the texels the layout covers; they then pad 8 texels past the
+    islands' edges, and the rest is white. Bake it in the UV map the toon material samples (its
+    ``uv_map``; both default to the active map), for the light the look is judged in: the mask
+    does not follow a light that moves.
+
+    :param head_obj: The head: a mesh with a UV layout.
+    :param hair_obj: The hair mesh, whose faces cast the shadow.
+    :param size: The image's width and height in pixels, 8 to 8192.
+    :param light: The direction toward the light in world space (any length but 0): the default
+        is in front of a character facing -Y, a little above.
+    :param softness: The shadow edge's blur, a Gaussian's standard deviation in world units (0
+        for a hard edge).
+    :param uv_map: The head's UV map (default: its active one).
+    :param filepath: Also save the mask here, as an 8-bit grey PNG that the image then loads from.
+    :param image_name: The image's name; an image of that name is replaced.
+    :return: The image: float, Non-Color, the mask in RGB, alpha 1.
+    :raises TypeError: If ``head_obj`` or ``hair_obj`` is not a mesh object, or for an argument of
+        the wrong type.
+    :raises ValueError: For a missing UV map or one that covers no texel (naming ``uv_map``), a
+        head or hair without faces, the same object twice, or a value out of range (naming it).
+        No image is made then.
+    """
+    head = _mesh_object(head_obj, "head_obj")
+    hair = _mesh_object(hair_obj, "hair_obj")
+    if head == hair:
+        raise ValueError("hair_obj is head_obj: the hair must be an object of its own")
+    pixels = whole(size, "size", low=8, high=8192)
+    toward = _vector("light", light)
+    length = float(np.linalg.norm(toward))
+    if length < 1e-12:
+        raise ValueError(f"light must be a direction, not {shown(light)}")
+    toward /= length
+    blur = number(softness, "softness", low=0.0)
+    if filepath is not None:
+        _ = _name("filepath", filepath)
+    name = _name("image_name", image_name)
+
+    samples = texel_samples(head, size=pixels, uv_map=uv_map)
+    covered: npt.NDArray[np.bool_] = samples["mask"]
+    if not covered.any():
+        raise ValueError(f"uv_map: {head.name!r}'s UV layout covers no texel at size {pixels}")
+    tree = _Scalp(hair, "hair_obj").tree
+    scale = _texel_size(head, uv_map, pixels)
+
+    points: Array = samples["position"][covered]
+    normals: Array = samples["normal"][covered]
+    facing = np.nonzero(normals @ toward > 0.0)[0]
+    origins = points[facing] + _SHADOW_LIFT * normals[facing]
+    cast_ray, direction = tree.ray_cast, toward.tolist()
+    # One query per texel runs in Python; the tree's hit index is None for a miss.
+    blocked = np.fromiter((cast_ray(origin, direction)[2] is not None for origin in origins.tolist()),
+                          dtype=bool, count=len(origins))
+    values = np.ones(len(points))
+    values[facing[blocked]] = 0.0
+    lit = np.ones((pixels, pixels))
+    lit[covered] = values
+    if blur > 0.0 and scale > 0.0:
+        weight = covered.astype(np.float64)
+        sigma = blur / scale
+        spread = _gaussian(lit * weight, sigma) / np.maximum(_gaussian(weight, sigma), 1e-12)
+        lit = np.where(covered, np.clip(spread, 0.0, 1.0), 1.0)
+    holes = np.ascontiguousarray(np.where(covered, lit, np.nan), dtype=np.float32)
+    filled = np.frombuffer(_agent.uv_dilate(holes, pixels, pixels, 1, _SHADOW_PADDING), dtype=np.float32)
+    mask = np.nan_to_num(filled.reshape(pixels, pixels), nan=1.0)
+
+    out = np.ones((pixels, pixels, 4), dtype=np.float32)
+    out[..., :3] = mask[..., None]
+    image = data_image(name, pixels, pixels)
+    image.pixels.foreach_set(cast(Sequence[float], cast(object, out.ravel())))
+    image.update()
+    if filepath is not None:
+        path = write_png(bpy.path.abspath(filepath), mask, bit_depth=8)
+        image.source = 'FILE'
+        image.filepath = str(path)  # frees the buffer: it loads from the file
+    return image

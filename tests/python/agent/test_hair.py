@@ -579,6 +579,39 @@ def card_and_wall() -> tuple[bpy.types.Object, bpy.types.Object]:
     return card, wall
 
 
+def fringe() -> bpy.types.Object:
+    """A fringe card in front of ``scalp()``'s forehead: 13 cm in front of its centre, 14 cm wide,
+    from 3 cm to 15 cm above the centre, facing -Y."""
+    y = float(CENTER[1]) - 0.13
+    co = [(x, y, float(CENTER[2]) + z) for z in (0.03, 0.15) for x in (-0.07, 0.07)]
+    mesh = bpy.data.meshes.new("Fringe")
+    mesh.from_pydata(co, [], [(0, 1, 3, 2)])
+    obj = bpy.data.objects.new("Fringe", mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def head_texels(head: bpy.types.Object, size: int) -> tuple[np.ndarray, np.ndarray]:
+    """Which of the head's texels lie on its forehead (in the fringe's shadow for a light from the
+    front at 45 degrees up) and on its left cheek (well below that shadow's edge)."""
+    samples = agent.texture.texel_samples(head, size=size)
+    p = samples["position"] - CENTER
+    front = samples["mask"] & (p[..., 1] < 0.0)
+    forehead = front & (np.abs(p[..., 0]) < 0.03) & (p[..., 2] > 0.025) & (p[..., 2] < 0.055)
+    cheek = front & (p[..., 0] > 0.03) & (p[..., 0] < 0.055) & (p[..., 2] > -0.08) & (p[..., 2] < -0.055)
+    return forehead, cheek
+
+
+def red(image: bpy.types.Image) -> np.ndarray:
+    """An image's red channel, (height, width), bottom row first."""
+    size = np.zeros(2, dtype=np.int32)
+    image.size.foreach_get(size)
+    width, height = int(size[0]), int(size[1])
+    pixels = np.zeros(width * height * 4, dtype=np.float32)
+    image.pixels.foreach_get(pixels)
+    return pixels.reshape(height, width, 4)[..., 0]
+
+
 class HairShadingTest(unittest.TestCase):
     @override
     def setUp(self) -> None:
@@ -745,6 +778,87 @@ class HairShadingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "highlight_uv"):
             _ = agent.toon.setup(card, highlight=ring.name)  # no HighlightUV map
         self.assertIsNone(agent.toon.settings_of(card))
+
+    def test_shadow_from_fringe(self) -> None:
+        head, hair = scalp(), fringe()
+        forehead, cheek = head_texels(head, 256)
+        self.assertGreater(int(forehead.sum()), 100)
+        self.assertGreater(int(cheek.sum()), 100)
+        image = agent.hair.shadow_mask(head, hair, size=256, light=(0.0, -1.0, 1.0))
+        mask = red(image)
+        self.assertEqual((image.name, mask.shape), ("HairShadow", (256, 256)))
+        self.assertLess(float(mask[forehead].max()), 0.3)
+        self.assertGreater(float(mask[cheek].min()), 0.9)
+        # Lit from below, the light passes under the fringe.
+        below = red(agent.hair.shadow_mask(head, hair, size=256, light=(0.0, -1.0, -1.0), image_name="Below"))
+        self.assertGreater(float(below[forehead].min()), 0.9)
+        # The edge is soft over softness (world units), hard without.
+        covered = agent.texture.texel_samples(head, size=256)["mask"]
+
+        def between(values: np.ndarray) -> int:
+            return int(((values > 0.05) & (values < 0.95) & covered).sum())
+
+        hard = red(agent.hair.shadow_mask(head, hair, size=256, light=(0.0, -1.0, 1.0), softness=0.0, image_name="Hard"))
+        soft = red(agent.hair.shadow_mask(head, hair, size=256, light=(0.0, -1.0, 1.0), softness=0.02,
+                                          image_name="Soft"))
+        self.assertLess(between(hard), between(mask))
+        self.assertLess(between(mask), between(soft))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "shadow.png"
+            saved = agent.hair.shadow_mask(head, hair, size=64, light=(0.0, -1.0, 1.0), filepath=str(path),
+                                           image_name="Saved")
+            self.assertTrue(path.is_file())
+            self.assertEqual(saved.source, 'FILE')
+
+    def test_shadow_needs_uvs(self) -> None:
+        hair = fringe()
+        bpy.ops.mesh.primitive_ico_sphere_add(radius=RADIUS, location=tuple(CENTER))
+        bare = bpy.context.active_object
+        assert bare is not None
+        for layer in list(mesh_of(bare).uv_layers):
+            mesh_of(bare).uv_layers.remove(layer)
+        with self.assertRaisesRegex(ValueError, "uv_map"):
+            _ = agent.hair.shadow_mask(bare, hair, size=64)
+        head = scalp()
+        with self.assertRaisesRegex(ValueError, "uv_map"):
+            _ = agent.hair.shadow_mask(head, hair, size=64, uv_map="Nope")
+        for kwargs, name in (({"size": 4}, "size"), ({"light": (0.0, 0.0, 0.0)}, "light"),
+                             ({"light": (0.0, math.nan, 1.0)}, "light"), ({"softness": -0.01}, "softness"),
+                             ({"image_name": ""}, "image_name"), ({"filepath": " "}, "filepath")):
+            with self.assertRaisesRegex(ValueError, name, msg=str(kwargs)):
+                _ = agent.hair.shadow_mask(head, hair, **kwargs)  # pyright: ignore[reportArgumentType]
+        with self.assertRaises(TypeError):
+            _ = agent.hair.shadow_mask(head, bpy.data.objects.new("Empty", None))
+        self.assertEqual(len(bpy.data.images), 0, "a refused call makes no image")
+
+    def test_hair_shadow_darkens_the_toon(self) -> None:
+        head, hair = scalp(), fringe()
+        shadow = agent.hair.shadow_mask(head, hair, size=256, light=(0.0, -1.0, 1.0))
+        look = {"base_color": (0.8, 0.7, 0.6, 1.0), "shadow_tint": (0.3, 0.3, 0.4, 1.0), "outline_width": 0.0}
+
+        def view(hair_shadow: str | None) -> np.ndarray:
+            _ = agent.toon.setup(head, {**look, "hair_shadow": hair_shadow})
+            return agent.snapshot.view_pixels([head], "front", "TOON", size=128, light=(0.0, -1.0, 1.0)).astype(int)
+
+        darker = (view(None) - view(shadow.name))[..., :3].sum(axis=2) > 60
+        self.assertGreater(int(darker.sum()), 20)
+        buffer = agent.snapshot.gbuffer([head], "front", size=128)
+        rows = np.nonzero(buffer.object == 0)[0]
+        self.assertGreater(float(np.nonzero(darker)[0].mean()), float(rows.mean()), "the forehead, above the middle")
+
+        # EEVEE multiplies lit by the mask's red too; the contract hands the engine the mask.
+        tree = bpy.data.materials["AgentToon_Head"].node_tree
+        assert tree is not None
+        toon_node = next(node for node in tree.nodes if node.bl_idname == "ShaderNodeGroup")
+        links = toon_node.inputs["Hair Shadow"].links
+        self.assertEqual(len(links or ()), 1)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "shadow.png"
+            saved = agent.hair.shadow_mask(head, hair, size=64, light=(0.0, -1.0, 1.0), filepath=str(path),
+                                           image_name="Saved")
+            _ = agent.toon.setup(head, {**look, "hair_shadow": saved.name})
+            entry = agent.toon.contract(head)["textures"]["HairShadow"]
+            self.assertEqual((Path(entry["file"]).resolve(), entry["srgb"]), (path.resolve(), False))
 
 
 class ChainsTest(unittest.TestCase):
