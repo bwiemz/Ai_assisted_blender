@@ -7,7 +7,7 @@ The fifth gap list's checks in Unreal Engine 5.9, headless, through ``tools/agen
 Run with any Python 3.11+ that has numpy, alone (no Blender test suite, validation or
 other Unreal at the same time: Unreal takes 10-20 GB)::
 
-    python3 tools/agent/validate_gap5_ue.py [--only toon|springs|combat|cinematic|roundtrip] [--out DIR] [--project DIR] [--no-render]
+    python3 tools/agent/validate_gap5_ue.py [--only toon|springs|combat|cinematic|roundtrip|layout] [--out DIR] [--project DIR] [--no-render]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -96,6 +96,20 @@ engine never starts one itself, so as not to replace the machine's shared one).
    ``springs``; ``verify`` passes and ``roundtrip.run(render=True)`` finds no mismatch. Its
    front screenshot beside Blender's TOON view is ``<out>/roundtrip/character/ue/roundtrip_sheet.png``
    (only recorded when the editor has no offscreen device).
+
+``layout`` (Phase D's validation of Tasks 115 and 116):
+
+1. ``export``: the installed build makes a block whose top corner no turn maps onto another, exports
+   it for UE5 with a socket there, and places it six times (turned about every axis, one scaled
+   unevenly) over four cells of 4 m; a WALL_WINDOW and a PILLAR kit piece, the wall textured with a
+   tiling stripes image and the pillar a flat colour, become one HLOD proxy (``hlod.merge_proxy``)
+   exported with its baked texture; ``export_layout`` writes the level. ``verify`` passes for
+   both, and the proxy's baked colour is within ``COLOUR_LIMIT`` (mean CIE76) of the kit pieces'
+   at each face's centre (the image at the nearest wall point's UV, or the pillar's colour).
+2. ``import``: ``check_layout_import.py`` runs both assets' scripts, then the layout's (no plugin
+   needed): both meshes and the proxy's texture import; there is an actor per cell, at its corner;
+   every placement is an instance; and Unreal's own reading of each block instance's transform
+   puts the socket's point within ``LAYOUT_TOLERANCE`` cm of where Blender has the corner.
 
 Results go to ``<out>/results_ue.json`` (default out: ``~/BlenderAgent/bench-out/gap5_ue``).
 Exit code 0 when every step passed.
@@ -1100,8 +1114,257 @@ def roundtrip(out: Path, project: Path, render: bool) -> list[Step]:
     return steps
 
 
+#: Blender side of the ``layout`` check (run with ``--python``; its folder is the argument after --).
+_LAYOUT_EXPORT = '''
+import sys
+sys.path[:0] = [@MODULES@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+import json
+import math
+from pathlib import Path
+import bmesh
+import bpy
+import numpy as np
+from agent import export, kit, style
+from agent.export import hlod
+from agent.export.engines import to_engine
+from agent.export.layout import export_layout
+from agent.image import read as read_pixels
+from mathutils import Euler, Vector, geometry
+from mathutils.bvhtree import BVHTree
+
+out = Path(sys.argv[sys.argv.index("--") + 1])
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+
+# A block whose top corner TIP no turn or mirror maps onto another of its corners.
+TIP = (0.5, -0.3, 0.8)
+mesh = bpy.data.meshes.new("Block")
+bm = bmesh.new()
+bm.loops.layers.uv.new("UVMap")
+bmesh.ops.create_cube(bm, size=1.0, calc_uvs=True)
+bmesh.ops.scale(bm, vec=(1.0, 0.6, 0.8), verts=list(bm.verts))
+bmesh.ops.translate(bm, vec=(0.0, 0.0, 0.4), verts=list(bm.verts))
+bm.to_mesh(mesh)
+bm.free()
+block = bpy.data.objects.new("Block", mesh)
+scene.collection.objects.link(block)
+made = export.export_asset([block], target="UE5", out_dir=str(out / "Block"), lods=False,
+                           sockets=[{"name": "Tip", "location": TIP}])
+checks = [export.verify(made["manifest_path"])]
+# Linked copies turned about every axis, one scaled unevenly, over four cells of 4 m.
+for k, (at, degrees, scale) in enumerate([((1.0, 2.0, 0.0), (0, 0, 90), (1, 1, 1)),
+                                          ((3.0, 1.0, 0.5), (30, 0, 0), (1, 1, 1)),
+                                          ((-1.0, 3.0, 0.0), (0, 45, 20), (1.0, 2.0, 0.5)),
+                                          ((5.0, -3.0, 0.2), (10, 20, 30), (1, 1, 1)),
+                                          ((6.5, 4.5, 0.0), (-15, 60, -120), (0.5, 0.5, 0.5))]):
+    copy = bpy.data.objects.new("Block.%d" % k, mesh)
+    scene.collection.objects.link(copy)
+    copy.location = at
+    copy.rotation_euler = Euler([math.radians(d) for d in degrees], "XYZ")
+    copy.scale = scale
+bpy.context.view_layer.update()
+blocks = [o for o in scene.objects if o.data is mesh]
+tips = [(to_engine("UE5") @ np.array(o.matrix_world @ Vector(TIP))).tolist() for o in blocks]
+
+# Kit pieces with an image texture (stripes, tiling over the pieces' world-aligned UVs) and a
+# flat colour, stood in for by one HLOD proxy.
+stripes = bpy.data.images.new("KitStripes", 64, 64)
+pixels = np.zeros((64, 64, 4))
+pixels[:, :32] = (0.75, 0.35, 0.2, 1.0)
+pixels[:, 32:] = (0.15, 0.55, 0.6, 1.0)
+stripes.pixels.foreach_set(pixels.ravel())
+stripes.filepath_raw = str(out / "kit_stripes.png")
+stripes.file_format = "PNG"
+stripes.save()
+PILLAR = (0.7, 0.7, 0.62)
+
+
+def material(name, colour=None, image=None):
+    made = bpy.data.materials.new(name)
+    made.use_nodes = True
+    tree = made.node_tree
+    principled = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+    if image is None:
+        principled.inputs["Base Color"].default_value = (*colour, 1.0)
+    else:
+        node = tree.nodes.new("ShaderNodeTexImage")
+        node.image = image
+        tree.links.new(node.outputs["Color"], principled.inputs["Base Color"])
+    return made
+
+
+wall = kit.piece("WALL_WINDOW", name="Wall")
+pillar = kit.piece("PILLAR", name="Pillar")
+wall.location = (0.0, 10.0, 0.0)
+pillar.location = (-0.6, 10.0, 0.0)
+wall.data.materials.append(material("Wall", image=stripes))
+pillar.data.materials.append(material("Pillar", colour=PILLAR))
+bpy.context.view_layer.update()
+proxy = hlod.merge_proxy([wall, pillar], ratio=0.25, bake_size=256, name="HLOD_Kit", out_dir=str(out / "bake"))
+
+
+def surface(obj):
+    data = obj.data
+    world = [obj.matrix_world @ v.co for v in data.vertices]
+    uv = data.uv_layers["UVMap"].data
+    corners = [[(world[data.loops[i].vertex_index], uv[i].uv.to_3d()) for i in p.loop_indices] for p in data.polygons]
+    return BVHTree.FromPolygons(world, [tuple(p.vertices) for p in data.polygons]), corners
+
+
+def uv_at(corners, point):
+    first = corners[0]
+    for second, third in zip(corners[1:-1], corners[2:]):
+        if geometry.intersect_point_tri(point, first[0], second[0], third[0]) is not None:
+            break
+    found = geometry.barycentric_transform(point, first[0], second[0], third[0], first[1], second[1], third[1])
+    return found.x % 1.0, found.y % 1.0
+
+
+def encoded(linear):
+    c = np.clip(np.asarray(linear, dtype=np.float64), 0.0, 1.0)
+    return np.where(c <= 0.0031308, 12.92 * c, 1.055 * c ** (1.0 / 2.4) - 0.055)
+
+
+# The baked colour at each proxy face's centre against the source's there: the stripes image at the
+# nearest wall point's UV, or the pillar's colour (Task 115's measure, test_hlod's colour_error).
+source_pixels = read_pixels(stripes, origin="BOTTOM")
+node = next(n for n in proxy.active_material.node_tree.nodes if n.type == "TEX_IMAGE")
+baked = read_pixels(node.image, origin="BOTTOM")
+layer = proxy.data.uv_layers.active
+sources = {"Wall": surface(wall), "Pillar": surface(pillar)}
+found, wanted, areas = [], [], []
+for polygon in proxy.data.polygons:
+    u = sum(layer.data[i].uv.x for i in polygon.loop_indices) / polygon.loop_total
+    v = sum(layer.data[i].uv.y for i in polygon.loop_indices) / polygon.loop_total
+    found.append(baked[min(int(v * baked.shape[0]), baked.shape[0] - 1), min(int(u * baked.shape[1]), baked.shape[1] - 1), :3])
+    centre = proxy.matrix_world @ polygon.center
+    hits = {name: tree.find_nearest(centre) for name, (tree, _) in sources.items()}
+    name = min(hits, key=lambda n: hits[n][3])
+    if name == "Pillar":
+        wanted.append(encoded(PILLAR))
+    else:
+        su, sv = uv_at(sources["Wall"][1][hits[name][2]], hits[name][0])
+        wanted.append(source_pixels[min(int(sv * 64), 63), min(int(su * 64), 63), :3])
+    areas.append(polygon.area)
+difference = np.linalg.norm(style._lab(np.array(found)) - style._lab(np.array(wanted)), axis=1)
+colour_error = float(np.average(difference, weights=areas))
+
+proxy.data.calc_loop_triangles()
+hlod_made = export.export_asset([proxy], target="UE5", out_dir=str(out / "HLOD_Kit"), lods=False,
+                                textures={"BC": str(out / "bake" / "HLOD_Kit_base_color.png")})
+checks.append(export.verify(hlod_made["manifest_path"]))
+placed = export_layout(blocks + [proxy], str(out / "level" / "Level.json"), cell_size=4.0,
+                       names={mesh.name: "Block", proxy.data.name: "HLOD_Kit"})
+scripts = [str(Path(m["manifest_path"]).parent / m["script"]) for m in (made, hlod_made)]
+print("AGENT_EXPORT " + json.dumps({
+    "name": "Level", "assets": scripts, "layout_file": placed["filepath"], "layout_script": placed["script"],
+    "probe": made["sockets"][0]["location"], "probe_asset": mesh.name, "tips": tips,
+    "colour_error": colour_error, "proxy_triangles": len(proxy.data.loop_triangles),
+    "verify_ok": all(c["ok"] for c in checks), "verify_failed": [f for c in checks for f in c["failed"]]}))
+'''
+#: Centimetres a block's corner may be from where Blender puts it (Unreal keeps float32 transforms).
+LAYOUT_TOLERANCE = 0.05
+#: The most the HLOD's mean colour difference (CIE76) from its sources may be (Task 115's bar).
+COLOUR_LIMIT = 5.0
+
+
+def export_layout_case(out: Path, step: Step) -> dict[str, Any] | None:
+    """The Blender export (``layout`` step 1): what it printed, or None when it failed."""
+    script = out / "export_layout.py"
+    _ = script.write_text(_LAYOUT_EXPORT.replace("@MODULES@", repr(str(MODULES))), encoding="utf-8")
+    line = [str(BLENDER), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script),
+            "--", str(out)]
+    done = subprocess.run(line, capture_output=True, text=True, timeout=900, check=False)
+    log = out / "export_layout.log"
+    _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+    printed = [json.loads(text[len("AGENT_EXPORT "):]) for text in done.stdout.splitlines()
+               if text.startswith("AGENT_EXPORT ")]
+    if not step.need(done.returncode == 0 and len(printed) == 1, f"the Blender export failed (see {log})"):
+        return None
+    found = cast(dict[str, Any], printed[0])
+    _ = step.need(bool(found["verify_ok"]), f"verify failed: {found['verify_failed']}")
+    _ = step.need(float(found["colour_error"]) < COLOUR_LIMIT,
+                  f"the HLOD's baked colour is {found['colour_error']:.2f} ΔE from its kit pieces' (most {COLOUR_LIMIT})")
+    step.found.update(found)
+    return found
+
+
+def check_layout(step: Step, reports: list[dict[str, Any]], exported: Mapping[str, Any],
+                 layout: Mapping[str, Any]) -> None:
+    """``layout`` step 2: the assets imported, an actor per cell at its corner, every placement an
+    instance, and each block's corner where Blender has it."""
+    by_step = {str(r.get("step")): r for r in reports}
+    if not step.need("assets" in by_step and "layout" in by_step, f"the check reported {sorted(by_step)}"):
+        return
+    for asset in cast(list[dict[str, Any]], by_step["assets"]["assets"]):
+        _ = step.need(bool(asset["loads"]), f"{asset['mesh']} did not import")
+        missing = [key for key, there in cast(dict[str, bool], asset["textures"]).items() if not there]
+        _ = step.need(not missing, f"{asset['name']}'s textures {missing} did not import")
+    actors = cast(list[dict[str, Any]], by_step["layout"]["actors"])
+    step.found["actors"] = actors
+    cells = {f"{exported['name']}_{c['cell'][0]}_{c['cell'][1]}": c["origin"]
+             for c in cast(list[dict[str, Any]], layout["cells"])}
+    labels = sorted(str(a["label"]) for a in actors)
+    if not step.need(labels == sorted(cells), f"actors {labels}, not {sorted(cells)}"):
+        return
+    counts: dict[str, int] = {}
+    probes: list[list[float]] = []
+    for actor in actors:
+        corner = cells[str(actor["label"])]
+        _ = step.need(bool(np.allclose(actor["location"], corner, atol=LAYOUT_TOLERANCE)),
+                      f"{actor['label']} stands at {actor['location']}, not at its cell's corner {corner}")
+        for component in cast(list[dict[str, Any]], actor["components"]):
+            counts[str(component["mesh"])] = counts.get(str(component["mesh"]), 0) + int(component["count"])
+            probes.extend(cast(list[list[float]], component.get("probes", [])))
+    content = cast(dict[str, str], layout["content"])
+    wanted = {content[asset]: int(count) for asset, count in cast(dict[str, int], layout["assets"]).items()}
+    _ = step.need(counts == wanted, f"instances by mesh {counts}, not {wanted}")
+    tips = np.array(exported["tips"], dtype=np.float64).reshape(-1, 3)
+    got = np.array(probes, dtype=np.float64).reshape(-1, 3)
+    if not step.need(len(got) == len(tips), f"{len(got)} block corners placed, not {len(tips)}"):
+        return
+    nearest = np.linalg.norm(tips[:, None, :] - got[None, :, :], axis=2).min(axis=1)
+    step.found["corner_error_cm"] = float(nearest.max())
+    far = [tips[k].round(3).tolist() for k in np.flatnonzero(nearest > LAYOUT_TOLERANCE)]
+    _ = step.need(not far, f"{len(far)} block corners are not where Blender has them (within {LAYOUT_TOLERANCE} cm), "
+                           f"e.g. {far[:2]}, the nearest {float(nearest.max()):.3f} cm off")
+
+
+def layout(out: Path, project: Path, render: bool) -> list[Step]:
+    """Export turned blocks and an HLOD of textured kit pieces; place them with the layout's own
+    script in Unreal and read back where each block's corner went."""
+    del render  # The check reads transforms; it renders nothing.
+    folder = out / "layout"
+    folder.mkdir(parents=True, exist_ok=True)
+    step = Step("export")
+    exported = export_layout_case(folder, step)
+    step.end()
+    if exported is None:
+        return [step]
+    steps = [step]
+    step = Step("import")
+    steps.append(step)
+    data = cast(dict[str, Any], json.loads(Path(exported["layout_file"]).read_text(encoding="utf-8")))
+    project_file = ue.make_project(project)
+    probe = ",".join(str(float(v)) for v in exported["probe"])
+    run = ue.run_script(project_file, TOOLS / "unreal" / "check_layout_import.py",
+                        args={"assets": os.pathsep.join(exported["assets"]), "layout": str(exported["layout_script"]),
+                              "name": str(exported["name"]), "probe": probe,
+                              "probe_mesh": data["content"][exported["probe_asset"]]})
+    step.found.update({"log": str(run.log), "returncode": run.returncode, "ue_seconds": round(run.seconds, 1)})
+    _ = step.need(run.returncode == 0, f"Unreal exited with {run.returncode} (log {run.log})")
+    note_errors(step, run.errors, run.log)
+    reports = cast(list[dict[str, Any]], ue.results(run.log.read_text(encoding="utf-8", errors="replace").splitlines()))
+    check_layout(step, reports, exported, data)
+    step.end()
+    return steps
+
+
 CHECKS: dict[str, Callable[[Path, Path, bool], list[Step]]] = {"toon": toon, "springs": springs, "combat": combat,
-                                                               "cinematic": cinematic, "roundtrip": roundtrip}
+                                                               "cinematic": cinematic, "roundtrip": roundtrip,
+                                                               "layout": layout}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

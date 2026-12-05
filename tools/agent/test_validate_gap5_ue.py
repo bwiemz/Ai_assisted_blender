@@ -18,6 +18,7 @@ import numpy.typing as npt
 from validate_gap5_ue import (  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it; tools/agent on extraPaths would shadow the stdlib's typing with tools/agent/typing)
     Step,
     check_import,
+    check_layout,
     check_master,
     judge_render,
     judge_roundtrip,
@@ -255,6 +256,45 @@ class VerdictTest(unittest.TestCase):
         step = Step("character")
         judge_roundtrip(step, {"verify_failed": [{"file": "SK_Hero.fbx", "check": "bones", "ok": False}], "roundtrip": clean})
         self.assertTrue(any("verify failed" in p and "bones" in p for p in step.problems), step.problems)
+
+    def test_layout_verdict(self) -> None:
+        layout: dict[str, Any] = {
+            "cells": [{"cell": [0, 0], "origin": [0.0, 0.0, 0.0]}, {"cell": [1, -1], "origin": [400.0, 400.0, 0.0]}],
+            "assets": {"Block": 2, "HLOD_Kit": 1},
+            "content": {"Block": "/Game/Block/SM_Block", "HLOD_Kit": "/Game/HLOD_Kit/SM_HLOD_Kit"}}
+        exported: dict[str, Any] = {"name": "Level", "tips": [[50.0, 30.0, 80.0], [450.0, 330.0, 80.0]]}
+
+        def reports(probes: list[list[float]], labels: tuple[str, str] = ("Level_0_0", "Level_1_-1"),
+                    loads: bool = True) -> list[dict[str, Any]]:
+            assets: list[dict[str, Any]] = [{"name": "Block", "mesh": "/Game/Block/SM_Block", "loads": loads, "textures": {}},
+                      {"name": "HLOD_Kit", "mesh": "/Game/HLOD_Kit/SM_HLOD_Kit", "loads": True, "textures": {"BC": True}}]
+            first = {"label": labels[0], "location": [0.0, 0.0, 0.0],
+                     "components": [{"mesh": "/Game/Block/SM_Block", "count": 1, "probes": probes[:1]},
+                                    {"mesh": "/Game/HLOD_Kit/SM_HLOD_Kit", "count": 1}]}
+            second = {"label": labels[1], "location": [400.0, 400.0, 0.0],
+                      "components": [{"mesh": "/Game/Block/SM_Block", "count": 1, "probes": probes[1:]}]}
+            return [{"step": "assets", "assets": assets}, {"step": "layout", "actors": [first, second]}]
+
+        step = Step("import")
+        check_layout(step, reports([[50.0, 30.0, 80.0], [450.01, 330.0, 80.0]]), exported, layout)
+        self.assertEqual(step.problems, [])
+        self.assertAlmostEqual(step.found["corner_error_cm"], 0.01, places=6)
+        # Unreal turning a block the other way round puts its corner elsewhere.
+        step = Step("import")
+        check_layout(step, reports([[50.0, -30.0, 80.0], [450.0, 330.0, 80.0]]), exported, layout)
+        self.assertTrue(any("block corners" in p for p in step.problems), step.problems)
+        # A cell's actor missing, a mesh that did not import.
+        step = Step("import")
+        check_layout(step, reports([[50.0, 30.0, 80.0], [450.0, 330.0, 80.0]], labels=("Level_0_0", "Level_1_1")),
+                     exported, layout)
+        self.assertTrue(any(p.startswith("actors") for p in step.problems), step.problems)
+        step = Step("import")
+        check_layout(step, reports([[50.0, 30.0, 80.0], [450.0, 330.0, 80.0]], loads=False), exported, layout)
+        self.assertTrue(any("did not import" in p for p in step.problems), step.problems)
+        # A placement left out.
+        step = Step("import")
+        check_layout(step, reports([[50.0, 30.0, 80.0]]), exported, {**layout, "assets": {"Block": 3, "HLOD_Kit": 1}})
+        self.assertTrue(any("instances by mesh" in p for p in step.problems), step.problems)
 
 
 if __name__ == "__main__":
