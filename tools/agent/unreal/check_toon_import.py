@@ -120,8 +120,19 @@ def read_instances(destination, toon):
         if name in found or instance is None:
             continue
         values, _ = read_instance(instance, entry)
-        found[name] = {"parent": _name(instance.get_editor_property("parent")), "values": values}
+        found[name] = {"parent": _name(instance.get_editor_property("parent")), "values": values,
+                       "cut": read_cut(instance)}
     return found
+
+
+def read_cut(instance):
+    """Whether ``instance`` overrides its blend mode to Masked, and its clip value if it overrides that."""
+    overrides = instance.get_editor_property("base_property_overrides")
+    masked = (bool(overrides.get_editor_property("override_blend_mode"))
+              and overrides.get_editor_property("blend_mode") == unreal.BlendMode.BLEND_MASKED)
+    clip = (float(overrides.get_editor_property("opacity_mask_clip_value"))
+            if overrides.get_editor_property("override_opacity_mask_clip_value") else None)
+    return {"masked": masked, "clip": clip}
 
 
 class Shots:

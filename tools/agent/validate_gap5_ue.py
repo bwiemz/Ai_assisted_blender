@@ -16,17 +16,18 @@ engine never starts one itself, so as not to replace the machine's shared one).
 
 1. ``export``: the installed BlenderAgent build, with this checkout's ``agent`` package, makes a
    toon ``anime_head`` (base colour, a painted ILM: specular, threshold and ramp tint differ by
-   quarter; and a baked face SDF), with a second toon mesh of its own settings hidden inside it,
-   and exports them for UE5 with ``toon=True``; ``verify`` must pass.
+   quarter; a baked face SDF; and a hair shadow mask), with hair strands of their own toon
+   settings hidden inside it (an angel-ring highlight and tip alpha), and exports them for UE5
+   with ``toon=True``; ``verify`` must pass.
 2. ``master``: ``make_project`` (``--project``, default ``~/BlenderAgent/ue/AgentCheck``) and
    ``build_toon_master.py``: the run exits 0 with no Python or shader compiler errors in its log,
    both masters compile with no errors to a pixel shader of some instructions, and M_AgentToon
    declares every contract parameter by name. The Substrate Toon BSDF's pins are recorded.
 3. ``import``: ``check_toon_import.py`` runs the export's own ``import_<name>.py``: ``MI_<name>``
    is parented to M_AgentToon and holds every contract parameter at its value; every material
-   slot holds the instance its material's entry in the contract names (the hidden mesh's,
-   ``MI_<name>_Pin``, with its own values) and that instance's ``_Outline`` as its overlay; and
-   the face mask's UV channel survived the import.
+   slot holds the instance its material's entry in the contract names (the strands',
+   ``MI_<name>_Strands``, with their own values, blend mode Masked at clip 0.5) and that
+   instance's ``_Outline`` as its overlay; and the face mask's UV channel survived the import.
 4. ``render`` (unless ``--no-render``): the head screenshotted from the front, lit from its left
    (``LIGHT``; twice, 30 seconds apart, and the two must agree: shaders compiled), then from
    its right (``LIGHT_RIGHT``), against ``agent.toon.shade``'s TOON views of it under the same
@@ -129,17 +130,23 @@ head = agent.retopo.anime_head(subdivisions=1)
 skin = image(maps / "skin.png", (0.9, 0.75, 0.7, 1.0), False)
 ilm = painted_ilm(maps / "ilm.png")
 sdf = agent.face_sdf.bake(head, size=256, face_group="face", filepath=str(maps / "sdf.png"))
-agent.toon.setup(head, base_color=skin.name, ilm=ilm.name, sdf=sdf.name, face_group="face",
-                 ramp_tints=((1.0, 0.9, 0.9, 1.0), (0.8, 0.8, 1.0, 1.0)))
-# A second toon mesh with settings of its own, inside the head where no camera sees it: its
-# material slot gets its own instance, MI_<name>_Pin.
+# Hair strands with settings of their own, inside the head where no camera sees them: their
+# material slot gets its own instance, MI_<name>_Strands, cut by their tip alpha (Masked) and lit
+# by an angel ring; the head gets their shadow mask (white: from inside, they shadow nothing).
 centre = sum((head.matrix_world @ Vector(corner) for corner in head.bound_box), Vector()) / 8.0
-bpy.ops.mesh.primitive_cube_add(size=0.02, location=centre)
-pin = bpy.context.active_object
-pin.name = "Pin"
-agent.toon.setup(pin, shadow_tint=(0.2, 0.3, 0.6, 1.0), outline_color=(1.0, 0.0, 0.0, 1.0),
-                 ramp_tints=((0.5, 0.5, 1.0, 1.0),))
-manifest = export.export_asset([head, pin], target="UE5", out_dir=str(out / "ue"), name=@NAME@,
+guides = [[tuple(centre + Vector((0.004 * k - 0.01, 0.0, 0.01 - 0.01 * t))) for t in (0.0, 0.5, 1.0)]
+          for k in range(6)]
+strands = agent.hair.strands(guides, kind="RIBBON", width=0.004, name="Strands")
+ring_uv = agent.hair.highlight_uvs(strands, head)
+_ = agent.hair.highlight_texture(64, filepath=str(maps / "ring.png"))
+ring = bpy.data.images.load(str(maps / "ring.png"))
+alpha = agent.hair.tip_alpha(strands)
+shadow = agent.hair.shadow_mask(head, strands, size=256, filepath=str(maps / "hair_shadow.png"))
+agent.toon.setup(head, base_color=skin.name, ilm=ilm.name, sdf=sdf.name, face_group="face", hair_shadow=shadow.name,
+                 ramp_tints=((1.0, 0.9, 0.9, 1.0), (0.8, 0.8, 1.0, 1.0)))
+agent.toon.setup(strands, highlight=ring.name, highlight_uv=ring_uv, alpha_attribute=alpha,
+                 shadow_tint=(0.2, 0.3, 0.6, 1.0), outline_color=(1.0, 0.0, 0.0, 1.0), ramp_tints=((0.5, 0.5, 1.0, 1.0),))
+manifest = export.export_asset([head, strands], target="UE5", out_dir=str(out / "ue"), name=@NAME@,
                                textures={"base_color": str(maps / "skin.png"), "face_sdf": str(maps / "sdf.png")},
                                toon=True, lods=False)
 folder = Path(manifest["manifest_path"]).parent
@@ -298,7 +305,8 @@ def check_import(step: Step, reports: list[dict[str, Any]], contract: Mapping[st
     """MI_<NAME> is M_AgentToon's with every contract parameter at its value, and every slot of
     the mesh holds the instance (and ``_Outline`` overlay) its material's entry in the
     contract's ``materials`` names (MI_<NAME> for a slot it does not name), each instance with
-    its entry's values; the face mask's UV channel survived."""
+    its entry's values and, where its alpha cuts (``AlphaFromAttribute``), blend mode Masked at
+    clip 0.5 (otherwise not Masked); the face mask's UV channel survived."""
     found = [r for r in reports if r.get("step") == "import"]
     if not step.need(bool(found) and "error" not in found[-1],
                      f"the import failed: {found[-1].get('error') if found else 'no report'}"):
@@ -321,6 +329,15 @@ def check_import(step: Step, reports: list[dict[str, Any]], contract: Mapping[st
         _ = step.need(str(made["parent"]).endswith(".M_AgentToon"), f"{name}'s parent is {made['parent']}")
         wrong = _held_otherwise(made["values"], entry)
         _ = step.need(not wrong, f"{name} holds other values for {wrong}: {made['values']}")
+        held_cut = made.get("cut")
+        if not step.need(held_cut is not None, f"{name}: the import reported no blend mode"):
+            continue
+        if entry["flags"].get("AlphaFromAttribute", False):
+            clip = held_cut["clip"]
+            _ = step.need(bool(held_cut["masked"]) and clip is not None and _close([clip], [0.5]),
+                          f"{name} is cut by its alpha but is not Masked at clip 0.5: {held_cut}")
+        else:
+            _ = step.need(not held_cut["masked"], f"{name} is Masked though its alpha cuts nothing: {held_cut}")
     mesh = result["mesh"]
     slots = mesh.get("slots", [])
     _ = step.need(bool(slots), f"the mesh has no material slots: {mesh}")

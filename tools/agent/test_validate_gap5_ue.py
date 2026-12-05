@@ -72,15 +72,24 @@ def held(entry: dict[str, Any]) -> dict[str, Any]:
     return {"scalars": entry["scalars"], "vectors": entry["vectors"], "flags": entry["flags"], "textures": textures}
 
 
-def import_report(slots: list[tuple[str, str, str]], band_rim: float = 0.7) -> list[dict[str, Any]]:
-    band = {**BAND_ENTRY, "scalars": {**BAND_ENTRY["scalars"], "Rim": band_rim}}
+#: How check_toon_import reports an instance that does not override its blend mode.
+OPAQUE: dict[str, Any] = {"masked": False, "clip": None}
+
+
+def import_report(slots: list[tuple[str, str, str]], band_rim: float = 0.7, band_entry: dict[str, Any] | None = None,
+                  cuts: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    entry = BAND_ENTRY if band_entry is None else band_entry
+    band = {**entry, "scalars": {**entry["scalars"], "Rim": band_rim}}
+    cut = cuts or {}
     names = {"scalar": ["Rim", "OutlineWidth", "FaceMaskUV"], "vector": ["ShadowTint"], "texture": ["ILM"],
              "static_switch": ["FaceSDF"]}
     path = "/Game/AgentHead/{0}.{0}"
     return [{"step": "import", "instance": path.format("MI_AgentHead"), "parent": TOON_PARENT,
              "values": held(HEAD_ENTRY), "names": names,
-             "instances": {"MI_AgentHead": {"parent": TOON_PARENT, "values": held(HEAD_ENTRY)},
-                           "MI_AgentHead_Band_001": {"parent": TOON_PARENT, "values": held(band)}},
+             "instances": {"MI_AgentHead": {"parent": TOON_PARENT, "values": held(HEAD_ENTRY),
+                                            "cut": cut.get("MI_AgentHead", OPAQUE)},
+                           "MI_AgentHead_Band_001": {"parent": TOON_PARENT, "values": held(band),
+                                                     "cut": cut.get("MI_AgentHead_Band_001", OPAQUE)}},
              "mesh": {"materials": [path.format(m) for _, m, _ in slots],
                       "overlays": [path.format(o) for _, _, o in slots],
                       "slots": [{"name": n, "material": path.format(m), "overlay": path.format(o)} for n, m, o in slots],
@@ -108,6 +117,27 @@ class VerdictTest(unittest.TestCase):
                 check_import(step, report, TWO, manifest)
                 self.assertTrue(any(expected in p for p in step.problems), step.problems)
 
+
+    def test_cut_instances_are_masked(self) -> None:
+        """An instance whose alpha cuts the surface is Masked at clip 0.5; any other is not Masked."""
+        cut_band = {**BAND_ENTRY, "flags": {**BAND_ENTRY["flags"], "AlphaFromAttribute": True}}
+        contract = {**TWO, "materials": {"AgentToon_AnimeHead": HEAD_ENTRY, "AgentToon_Band.001": cut_band}}
+        masked = {"masked": True, "clip": 0.5}
+        for what, band_cut, head_cut, expected in (
+            ("masked", masked, OPAQUE, None),
+            ("opaque", OPAQUE, OPAQUE, "MI_AgentHead_Band_001"),
+            ("other clip", {"masked": True, "clip": 0.3}, OPAQUE, "MI_AgentHead_Band_001"),
+            ("head masked", masked, masked, "MI_AgentHead "),
+        ):
+            with self.subTest(what=what):
+                report = import_report(GOOD_SLOTS, band_entry=cut_band,
+                                       cuts={"MI_AgentHead": head_cut, "MI_AgentHead_Band_001": band_cut})
+                step = Step("import")
+                check_import(step, report, contract, {"kind": "static"})
+                if expected is None:
+                    self.assertEqual(step.problems, [])
+                else:
+                    self.assertTrue(any(p.startswith(expected) and "Masked" in p for p in step.problems), step.problems)
 
     def test_errors_in_the_log(self) -> None:
         """Python and shader compiler errors fail a step; other errors are only recorded."""
