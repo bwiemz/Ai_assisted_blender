@@ -30,12 +30,12 @@ import bpy
 import numpy as np
 from mathutils import Euler, Matrix, Vector
 
-from . import lipsync
 from ._numbers import finite, number, shown, whole
 from ._result import returns
 from .checkpoint import RolledBack, transaction
 from .export import engines
 from .export._unreal import sequence_script
+from .lipsync import key, phonemes, track_from_alignment
 from .mocap import _pose
 from .motion._body import check_name, scene_fps
 
@@ -470,7 +470,7 @@ def _words(text: object, arg: str) -> list[dict[str, Any]]:
     timed: list[dict[str, Any]] = []
     cursor = 0.0
     for word in text.split():
-        sounds = sum(len(p) for p in lipsync.phonemes(word))
+        sounds = sum(len(p) for p in phonemes(word))
         if not sounds:
             continue
         length = max(0.18, 0.09 * sounds)
@@ -500,7 +500,7 @@ def _line(item: object, k: int, fps: float) -> _Line:
         raise TypeError(f"{where}.listener must be an object, not {shown(listener)}")
     try:
         alignment = _words(line["text"], f"{where}.text") if "text" in line else line["alignment"]
-        track = lipsync.track_from_alignment(alignment)
+        track = track_from_alignment(alignment)
     except (TypeError, ValueError) as ex:
         raise type(ex)(f"{where}: {ex}") from ex
     seconds = float(track[-1]["end"]) if track else 0.0
@@ -675,7 +675,7 @@ def dialogue(lines: Sequence[Mapping[str, Any]], *, blink_every: float = 3.5, se
                         track.append({"start": track[-1]["end"], "end": offset, "viseme": "REST", "phoneme": ""})
                     track += [{**entry, "start": float(entry["start"]) + offset, "end": float(entry["end"]) + offset}
                               for entry in line.track]
-                keyed[head] = lipsync.key(head, track, start_frame=own[0].start, fps=fps, shapes=shapes)
+                keyed[head] = key(head, track, start_frame=own[0].start, fps=fps, shapes=shapes)
             for k, head in enumerate(blinking):
                 rng = np.random.default_rng([chance, k])
                 times: list[float] = []

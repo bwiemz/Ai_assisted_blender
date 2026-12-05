@@ -6,6 +6,7 @@
 
 import inspect
 import unittest
+from pathlib import Path
 
 
 class ModuleTest(unittest.TestCase):
@@ -94,6 +95,18 @@ class ModuleTest(unittest.TestCase):
                     shown = agent.docs(f"{name}.{function}")  # the signature and the docstring
                     self.assertIn(f"agent.{name}.{function}(", shown)
                     self.assertIn(doc.splitlines()[0], shown)
+
+    def test_overview_lists_every_submodule(self) -> None:
+        """``agent.docs()`` is how an agent finds the toolkit: every submodule has a line in it,
+        and type checkers know each one."""
+        import agent
+
+        overview = agent.docs()
+        source = Path(agent.__file__).read_text(encoding="utf-8")
+        for name in agent.SUBMODULES:
+            with self.subTest(module=name):
+                self.assertRegex(overview, rf"\n- ``{name}``\s+\S")
+                self.assertIn(f"    from . import {name} as {name}\n", source)
 
     def test_unknown_attribute(self) -> None:
         import agent

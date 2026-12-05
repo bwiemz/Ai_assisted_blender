@@ -48,6 +48,26 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
                   against them
 - ``eyes``        anime eyes: eye textures, eye surfaces closing a head's eye holes, gaze, highlight cards
 - ``expressions`` expression textures: eye cells, texture swaps through an atlas, overlays a shape key brings in
+- ``anim_layers`` animation layers on an armature: override and additive layers over a base, evaluated, merged
+- ``modstack``    a non-destructive Edit Poly stack (extrude, inset, bevel, delete...), instanced, collapsed
+- ``hardsurface`` mid-poly hard surface: chamfered edges and weighted normals
+- ``insert``      insert meshes laid on a surface, singly or along a curve, as ZBrush's IMM brushes
+- ``job``         long jobs (the agent_job_* MCP tools): progress, saving what a job made, loading it
+- ``script``      background scripts: their options, a clean file to start from, a result a caller reads
+- ``image``       images as numpy arrays with the row order stated: read, write, grids, text, to Blender
+- ``kit``         modular building kits: pieces made to one grid, checked against it, assembled cell by cell
+- ``building``    buildings: facades from a split grammar in a style, whole buildings on a footprint,
+                  interior cards, floor plans
+- ``city``        cities: road networks, blocks and lots, terrain levelled for the roads, road meshes,
+                  street furniture, bridges, railways and a building on every lot
+- ``dressing``    set dressing: where props can go, props placed by rules, moss, dirt, wet and snow masks
+- ``decals``      mesh decals: decal pictures, decals projected onto a mesh, decals scattered by rules
+- ``cinematic``   cutscenes: framed camera shots with moves, a timeline, dialogue on heads, export to
+                  OpenTimelineIO and engine sequences
+- ``variants``    character variants on one skeleton for crowds: outfits, recolours, body morphs, crowd LODs
+                  and VAT clips
+- ``rocks``       faceted rocks: a hull chiselled by planar cuts, soft normals, box-mapped UVs
+- ``water``       rivers on a heightfield: a course traced down its flow, a water surface, flow and shore maps
 
 Conventions: world-space metres unless a docstring says "object space"; images are row-major
 with the bottom row first; UVs are Blender UVs (v = 0 at the bottom).
@@ -73,8 +93,13 @@ if TYPE_CHECKING:
     # Submodules load lazily through ``__getattr__`` below; this tells type checkers they exist.
     # Add each submodule here when it is created.
     from . import anim_layers as anim_layers
+    from . import building as building
     from . import checkpoint as checkpoint
+    from . import cinematic as cinematic
+    from . import city as city
+    from . import decals as decals
     from . import dense as dense
+    from . import dressing as dressing
     from . import export as export
     from . import expressions as expressions
     from . import eyes as eyes
@@ -88,6 +113,7 @@ if TYPE_CHECKING:
     from . import ingest as ingest
     from . import insert as insert
     from . import job as job
+    from . import kit as kit
     from . import lipsync as lipsync
     from . import mocap as mocap
     from . import modstack as modstack
@@ -97,6 +123,7 @@ if TYPE_CHECKING:
     from . import reference as reference
     from . import retopo as retopo
     from . import rig as rig
+    from . import rocks as rocks
     from . import scene_scale as scene_scale
     from . import schema as schema
     from . import script as script
@@ -112,7 +139,9 @@ if TYPE_CHECKING:
     from . import toon as toon
     from . import usd as usd
     from . import uv as uv
+    from . import variants as variants
     from . import vfx as vfx
+    from . import water as water
     from . import wrangle as wrangle
 
 __all__ = (
@@ -170,6 +199,8 @@ SUBMODULES: tuple[str, ...] = (
     "decals",
     "cinematic",
     "variants",
+    "rocks",
+    "water",
 )
 
 

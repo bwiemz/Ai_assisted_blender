@@ -64,7 +64,6 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix
 
-from . import uv
 from ._numbers import MOST_INT, number, shown, whole
 from ._result import returns
 from ._surface import world_matrix
@@ -73,6 +72,7 @@ from .health import report
 from .schema import suggest
 from .shapes import stairs
 from .shapes.core import Grid, Layout, add_grid, choice, name_arg, points, unrepeated
+from .uv import TrimRow, TrimSheet, islands, trim_align
 
 Floats = npt.NDArray[np.float64]
 
@@ -182,7 +182,7 @@ class KitSpec:
     snap: float = 0.5
     pivot: str = "CORNER"
     texel_density: float = 512.0
-    trim_rows: Sequence[uv.TrimRow] = ()
+    trim_rows: Sequence[TrimRow] = ()
     opening: Opening = Opening()
     texture_size: int = 2048
 
@@ -225,13 +225,13 @@ class KitSpec:
             object.__setattr__(self, name, value)
 
 
-def _trim_rows(value: object, size: int) -> tuple[uv.TrimRow, ...]:
+def _trim_rows(value: object, size: int) -> tuple[TrimRow, ...]:
     if isinstance(value, str | bytes | Mapping) or not isinstance(value, Sequence):
         raise TypeError(f"trim_rows must be a list of trim rows, not {shown(value)}")
     if not value:
         return ()
-    sheet = uv.TrimSheet("kit", size, list(cast(Sequence[Any], value)))  # checks each row and their names
-    return tuple(uv.TrimRow(**asdict(row)) for row in sheet.rows)  # copies: the spec is frozen
+    sheet = TrimSheet("kit", size, list(cast(Sequence[Any], value)))  # checks each row and their names
+    return tuple(TrimRow(**asdict(row)) for row in sheet.rows)  # copies: the spec is frozen
 
 
 #: The spec ``piece`` and ``assemble`` take by default: every ``KitSpec`` field at its default.
@@ -467,8 +467,8 @@ def _shape(form: str, spec: KitSpec, profiles: dict[str, Floats], body: bmesh.ty
         add_grid(trims, _strip(_strip_profile(profiles[key], key, spec), length), layout, uv_scale, 0.0)
 
 
-def _sheet(spec: KitSpec) -> uv.TrimSheet:
-    return uv.TrimSheet("kit", spec.texture_size, list(spec.trim_rows))
+def _sheet(spec: KitSpec) -> TrimSheet:
+    return TrimSheet("kit", spec.texture_size, list(spec.trim_rows))
 
 
 def _join_trims(body: bmesh.types.BMesh, trims: bmesh.types.BMesh, spec: KitSpec, label: str) -> None:
@@ -483,7 +483,7 @@ def _join_trims(body: bmesh.types.BMesh, trims: bmesh.types.BMesh, spec: KitSpec
         if spec.trim_rows:
             holder = bpy.data.objects.new(mesh.name, mesh)  # trim_align reads an object; this one is in no scene
             try:
-                _ = uv.trim_align(holder, _sheet(spec), px_per_m=spec.texel_density, uv_map=UV_MAP)
+                _ = trim_align(holder, _sheet(spec), px_per_m=spec.texel_density, uv_map=UV_MAP)
             finally:
                 bpy.data.objects.remove(holder)
         for face in body.faces:
@@ -684,7 +684,7 @@ def _issues(obj: bpy.types.Object, spec: KitSpec) -> list[dict[str, Any]]:
         return found
     trims = _trim_mask(mesh)
     target = spec.texel_density
-    found_islands = uv.islands(obj)
+    found_islands = islands(obj)
     off: list[tuple[int, float]] = []
     astray: list[tuple[int, float, float]] = []
     for island in found_islands:

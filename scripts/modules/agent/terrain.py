@@ -21,14 +21,14 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
 
-from ._numbers import as_float, finite, shown
+from ._numbers import as_float, finite, number, shown, whole
 from ._result import returns
 from .texture._png import write_png
 
@@ -42,9 +42,11 @@ __all__ = (
     "erode",
     "export_heightmap",
     "export_masks",
+    "flow_map",
     "generate",
     "masks",
     "scatter",
+    "terrace",
     "to_mesh",
 )
 
@@ -415,6 +417,140 @@ def masks(
     del laplacian
     result["height"] = _normalised(hf.data)
     return {name: result[name] for name in MASKS}
+
+
+# --------------------------------------------------------------------------------------------
+# Stylized shapes and flow
+
+
+def _field(hf: object) -> Heightfield:
+    if not isinstance(hf, Heightfield):
+        raise TypeError(f"hf must be a Heightfield, not {shown(hf)}")
+    return hf
+
+
+def terrace(hf: Heightfield, *, steps: int = 8, sharpness: float = 0.7) -> Heightfield:
+    """
+    Stepped cliffs, as stylized terrain draws them: the field's height range cut into ``steps``
+    levels, each a flat tread rising into a steep riser up to the next. Within a step, a height a
+    share f of the way up becomes f ** (1 / (1 - ``sharpness``)) of the way: sharpness 0 keeps
+    the field as it is, near 1 the risers turn to walls. Heights keep their order and range.
+
+    :param steps: Levels, 1 to 1024.
+    :param sharpness: 0 (no change) to below 1 (sheer risers).
+    :return: A new field (``hf`` is unchanged).
+    :raises TypeError: If ``hf`` is not a ``Heightfield``.
+    :raises ValueError: For ``steps`` or ``sharpness`` out of range.
+    """
+    field = _field(hf)
+    count = whole(steps, "steps", low=1, high=1024)
+    sharp = number(sharpness, "sharpness", low=0.0, high=1.0)
+    if sharp >= 1.0:
+        raise ValueError("sharpness must be below 1 (1 would make the risers vertical walls)")
+    low, high = field.height_range
+    if high <= low:
+        return Heightfield(field.data, field.cell_size)
+    share = (field.data.astype(np.float64) - low) / (high - low) * count
+    level = np.clip(np.floor(share), 0.0, count - 1.0)
+    within = np.clip(share - level, 0.0, 1.0) ** (1.0 / (1.0 - sharp))
+    stepped = low + (level + within) / count * (high - low)
+    return Heightfield(stepped.astype(np.float32), field.cell_size)
+
+
+#: The least share of ``flow_map``'s unit vectors pointing down the slope.
+_DOWNHILL = 0.1
+#: How many cells into a flat (a filled hollow) ``flow_map`` carries the flow around it.
+_FLAT_REACH = 256
+#: The 8 neighbours (row, column offsets) ``flow_map`` shares water among.
+_NEIGHBOURS = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+
+
+def _box_blur(values: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """A 3 x 3 box blur of an H x W x C array, edges repeated."""
+    padded = np.pad(values, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    height, width = values.shape[:2]
+    out = np.zeros_like(values)
+    for dy in range(3):
+        for dx in range(3):
+            out += padded[dy:dy + height, dx:dx + width]
+    return out / 9.0
+
+
+def _unit_or_zero(vectors: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    length = np.linalg.norm(vectors, axis=2, keepdims=True)
+    return np.where(length > 1e-12, vectors / np.maximum(length, 1e-12), 0.0)
+
+
+def flow_map(hf: Heightfield, eroded_maps: Mapping[str, npt.ArrayLike] | None = None, *,
+             smoothing: int = 2) -> npt.NDArray[np.float32]:
+    """
+    Where water runs on the field, for flow-map shaders: an H x W x 2 float32 array of unit
+    vectors (x east, y north), each the sum of the directions to the cell's lower neighbours,
+    weighted by the drop per metre to each and the square root of the water passing through it,
+    so the flow runs downhill and, where water gathers, along the stream. Then blurred
+    ``smoothing`` times (3 x 3) and made unit again; flats (filled hollows) take the flow around
+    them (up to 256 cells in). Last, a vector the blur turned across or up the slope turns back
+    until a tenth of it points down the slope. Cells on ground flat all around are (0, 0).
+
+    :param eroded_maps: ``erode``'s maps: their ``flow`` (where the droplets ran) is the water
+        passing each cell. Without it, the area draining through each cell (``masks``' flow,
+        before its log scale).
+    :param smoothing: Blur passes, 0 to 16.
+    :raises TypeError: If ``hf`` is not a ``Heightfield`` or ``eroded_maps`` not a mapping.
+    :raises ValueError: If the maps' ``flow`` is not the field's shape, or ``smoothing`` is out
+        of range.
+    """
+    field = _field(hf)
+    passes = whole(smoothing, "smoothing", low=0, high=16)
+    shape = field.data.shape
+    if eroded_maps is not None and not isinstance(cast(object, eroded_maps), Mapping):
+        raise TypeError(f"eroded_maps must be erode's maps (a mapping), not {shown(eroded_maps)}")
+    if eroded_maps is not None and "flow" in eroded_maps:
+        water = np.asarray(eroded_maps["flow"], dtype=np.float64)
+        if water.shape != shape:
+            raise ValueError(f"eroded map 'flow' has shape {water.shape}, not the field's {shape}")
+        if not np.isfinite(water).all():
+            raise ValueError("eroded map 'flow' must be finite")
+        water = np.maximum(water, 0.0)
+    else:
+        water = np.frombuffer(_agent.terrain_flow(field.data, field.width, field.height),
+                              dtype=np.float32).reshape(shape).astype(np.float64)
+    heights = field.data.astype(np.float64)
+    # Edges extended along their slope, so water at the rim keeps running off the map.
+    padded = np.pad(heights, 1, mode="reflect", reflect_type="odd")
+    passing = np.sqrt(np.pad(water, 1, mode="edge"))
+    height, width = shape
+    vectors = np.zeros((height, width, 2))
+    for dy, dx in _NEIGHBOURS:
+        distance = field.cell_size * math.hypot(dx, dy)
+        lower = padded[1 + dy:1 + dy + height, 1 + dx:1 + dx + width]
+        weight = np.maximum(heights - lower, 0.0) / distance * passing[1 + dy:1 + dy + height, 1 + dx:1 + dx + width]
+        vectors[..., 0] += weight * (dx / math.hypot(dx, dy))
+        vectors[..., 1] += weight * (dy / math.hypot(dx, dy))
+    flow = _unit_or_zero(vectors)
+    for _ in range(passes):
+        flow = _unit_or_zero(_box_blur(flow))
+    # Flats: the flow around them, blurred in a cell a pass (up to _FLAT_REACH cells deep).
+    empty = np.linalg.norm(flow, axis=2) == 0.0
+    for _ in range(_FLAT_REACH):
+        if not empty.any():
+            break
+        grown = _unit_or_zero(_box_blur(flow))
+        filled = empty & (np.linalg.norm(grown, axis=2) > 0.0)
+        if not filled.any():
+            break
+        flow[filled] = grown[filled]
+        empty &= ~filled
+    # Never uphill: where the blur leaves the flow less than _DOWNHILL down the slope (central
+    # differences), it turns toward the slope until it is.
+    grad_y, grad_x = np.gradient(heights, field.cell_size)
+    slope = np.stack((-grad_x, -grad_y), axis=2)
+    steep = np.linalg.norm(slope, axis=2, keepdims=True)
+    down = slope / np.maximum(steep, 1e-12)
+    short = np.maximum(_DOWNHILL - np.sum(flow * down, axis=2, keepdims=True), 0.0)
+    moved = (steep > 1e-9) & (np.linalg.norm(flow, axis=2, keepdims=True) > 0.0)
+    flow = np.where(moved, _unit_or_zero(flow + short * down), flow)
+    return flow.astype(np.float32)
 
 
 # --------------------------------------------------------------------------------------------

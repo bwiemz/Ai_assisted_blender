@@ -563,7 +563,7 @@ class CrowdTest(unittest.TestCase):
             calls.append(1)
             return real(*args, **kwargs)
 
-        with mock.patch.object(vfx, "export_vat", failing), self.assertRaisesRegex(RuntimeError, "disk"):
+        with mock.patch.object(variants, "export_vat", failing), self.assertRaisesRegex(RuntimeError, "disk"):
             _ = variants.vat_crowd([shirt, sleeve], [bend], out_dir=folder)
         self.assertEqual(calls, [1])
         self.assertEqual(list(self.folder.iterdir()), [])
@@ -585,7 +585,7 @@ class CrowdTest(unittest.TestCase):
             return real(*args, **kwargs)
 
         fresh = self.folder / "new" / "deeper"
-        with mock.patch.object(vfx, "export_vat", failing), self.assertRaisesRegex(RuntimeError, "disk"):
+        with mock.patch.object(variants, "export_vat", failing), self.assertRaisesRegex(RuntimeError, "disk"):
             _ = variants.vat_crowd([shirt, sleeve], [bend], out_dir=str(fresh))
         self.assertFalse((self.folder / "new").exists())  # the folders it made are gone
         # An earlier crowd's files: a move failing halfway puts them back.

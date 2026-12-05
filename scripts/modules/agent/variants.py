@@ -35,7 +35,6 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 
-from . import style, vfx
 from ._numbers import number, shown, whole
 from ._result import returns
 from .checkpoint import RolledBack, transaction
@@ -43,6 +42,10 @@ from .export import lod_record, make_lods
 from .image import read as read_image
 from .mocap import _pose
 from .rig import markers_from_mesh
+from .style import _TO_XYZ, _WHITE, Guide  # pyright: ignore[reportPrivateUsage] (the package's colour science)
+from .style import _lab as _style_lab  # pyright: ignore[reportPrivateUsage]
+from .style import _srgb as _style_srgb  # pyright: ignore[reportPrivateUsage]
+from .vfx import export_vat
 
 __all__ = ("BODY_SHAPES", "REGIONS", "SLOTS", "body_morphs", "crowd_lods", "generate", "outfit_set", "palette_variants",
            "vat_crowd")
@@ -246,7 +249,7 @@ class _GuideColours:
     way); a material recoloured to a colour once is shared by every variant that comes to it.
     """
 
-    def __init__(self, guide: style.Guide, seed: int) -> None:
+    def __init__(self, guide: Guide, seed: int) -> None:
         self.allowed: F64 = _lab(np.array(guide.palette))
         self.start: float = float(np.random.default_rng([seed, 1]).uniform(0.0, 360.0))
         self.bases: dict[str, tuple[_Base, F64, F64] | None] = {}  # source name: base, texels, mean Lab
@@ -274,7 +277,7 @@ class _GuideColours:
 
 
 def _variant(index: int, rig: bpy.types.Object, parts: dict[str, bpy.types.Object], seed: int, join: bool,
-             guide: style.Guide | None, colours: _GuideColours | None) -> bpy.types.Collection:
+             guide: Guide | None, colours: _GuideColours | None) -> bpy.types.Collection:
     collection = bpy.data.collections.new(f"{rig.name}_Variant")
     bpy.context.scene.collection.children.link(collection)
     copies: list[bpy.types.Object] = []
@@ -298,7 +301,7 @@ def _variant(index: int, rig: bpy.types.Object, parts: dict[str, bpy.types.Objec
 
 
 def generate(n: int, outfits: Mapping[str, Any], *, seed: int = 0, join: bool = False,
-             guide: style.Guide | None = None) -> list[bpy.types.Collection]:
+             guide: Guide | None = None) -> list[bpy.types.Collection]:
     """
     ``n`` variants of ``outfits`` (``outfit_set``'s result), each a collection holding one part of
     every slot (a copy, sharing the part's mesh, skinned to the same armature), none twice until
@@ -323,7 +326,7 @@ def generate(n: int, outfits: Mapping[str, Any], *, seed: int = 0, join: bool = 
     chance = whole(seed, "seed", low=0)
     if not isinstance(cast(object, join), bool):
         raise TypeError(f"join must be True or False, not {shown(join)}")
-    if guide is not None and not isinstance(cast(object, guide), style.Guide):
+    if guide is not None and not isinstance(cast(object, guide), Guide):
         raise TypeError(f"guide must be an agent.style.Guide, not {shown(guide)}")
     rig, slots = _outfits(outfits)
     names = list(slots)
@@ -355,11 +358,11 @@ def _decode(encoded: F64) -> F64:
 
 
 def _lab(srgb: npt.ArrayLike) -> F64:
-    return style._lab(srgb)  # pyright: ignore[reportPrivateUsage] (the package's own colour science)
+    return _style_lab(srgb)
 
 
 def _srgb(lab: F64) -> F64:
-    return style._srgb(lab)  # pyright: ignore[reportPrivateUsage]
+    return _style_srgb(lab)
 
 
 def _in_gamut(lab: F64) -> npt.NDArray[np.bool_]:
@@ -368,7 +371,7 @@ def _in_gamut(lab: F64) -> npt.NDArray[np.bool_]:
     f = np.stack((fy + lab[..., 1] / 500.0, fy, fy - lab[..., 2] / 200.0), axis=-1)
     delta = 6.0 / 29.0
     t = np.where(f > delta, f ** 3, 3.0 * delta ** 2 * (f - 4.0 / 29.0))
-    linear = (t * style._WHITE) @ np.linalg.inv(style._TO_XYZ).T  # pyright: ignore[reportPrivateUsage]
+    linear = (t * _WHITE) @ np.linalg.inv(_TO_XYZ).T
     return np.all((linear >= -1e-6) & (linear <= 1.0 + 1e-6), axis=-1)
 
 
@@ -534,7 +537,7 @@ def _palettes(value: object, names: Sequence[str]) -> list[dict[str, F64]] | int
     return found
 
 
-def _generated(count: int, means: Mapping[str, F64], guide: style.Guide | None, seed: int) -> list[dict[str, F64]]:
+def _generated(count: int, means: Mapping[str, F64], guide: Guide | None, seed: int) -> list[dict[str, F64]]:
     """``count`` palettes: every region's mean colour turned about the L* axis by one angle (a hue
     rotation keeps the colours' relations), the angles spread round the circle; each colour then
     taken to the guide's nearest in a* and b* with one."""
@@ -619,7 +622,7 @@ def _apply(base: _Base, pixels: F64, palette: Mapping[str, F64], labels: npt.NDA
 
 
 def palette_variants(obj: bpy.types.Object, palettes: Sequence[Mapping[str, Sequence[float]]] | int, *,
-                     regions: str = "MATERIAL", guide: style.Guide | None = None, seed: int = 0,
+                     regions: str = "MATERIAL", guide: Guide | None = None, seed: int = 0,
                      id_map: bpy.types.Image | str | None = None) -> list[bpy.types.Material]:
     """
     Recoloured copies of ``obj``'s materials, one set a palette. A material's base colour is the
@@ -656,7 +659,7 @@ def palette_variants(obj: bpy.types.Object, palettes: Sequence[Mapping[str, Sequ
     if regions not in REGIONS:
         raise ValueError(f"regions must be one of {', '.join(REGIONS)}, not {shown(regions)}")
     chance = whole(seed, "seed", low=0)
-    if guide is not None and not isinstance(cast(object, guide), style.Guide):
+    if guide is not None and not isinstance(cast(object, guide), Guide):
         raise TypeError(f"guide must be an agent.style.Guide, not {shown(guide)}")
     bases = [b for b in (_Base(m) for m in _materials(obj)) if b.usable]
     ids: dict[str, int] | None = None
@@ -1210,7 +1213,7 @@ def vat_crowd(variant_meshes: Sequence[bpy.types.Object], actions: Sequence[bpy.
         with transaction():
             with _rate(scene, rate) as scene_rate, _clips_laid_out(rig, clips, rate / scene_rate) as laid:
                 total = sum(frames for _, frames in laid)
-                files = {obj.name: dict(vfx.export_vat(obj, frame_start=_FIRST_FRAME,
+                files = {obj.name: dict(export_vat(obj, frame_start=_FIRST_FRAME,
                                                        frame_end=_FIRST_FRAME + total - 1, out_dir=staging))
                          for obj in meshes}
             rows = {name: int(made["rows_per_frame"]) for name, made in files.items()}
