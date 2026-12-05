@@ -9,17 +9,22 @@
 
 import colorsys
 import json
+import math
+import shutil
+import tempfile
 import unittest
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, cast, override
+from unittest import mock
 
 import bmesh
 import bpy
 import numpy as np
-from agent import style, variants
+from agent import style, variants, vfx
 from agent.image import read as read_pixels
-from mathutils import Matrix
-from mocap_rigs import Body, build, ue
+from mathutils import Matrix, Quaternion
+from mocap_rigs import Body, build, key_rotation, pose_bone, ue
 from test_rig_builder import humanoid
 
 
@@ -55,11 +60,16 @@ def key_co(block: bpy.types.ShapeKey) -> np.ndarray:
     return co.reshape(-1, 3)
 
 
-def part(name: str, rig: bpy.types.Object, bones: list[str], *, z: float = 1.0, size: float = 0.2) -> bpy.types.Object:
-    """A box at height ``z`` skinned to ``bones`` (each vertex in all of them, weights falling)."""
+def part(name: str, rig: bpy.types.Object, bones: list[str], *, z: float = 1.0, size: float = 0.2,
+         sphere: bool = False) -> bpy.types.Object:
+    """A box (or a sphere) at height ``z`` skinned to ``bones`` (each vertex in all of them, weights falling)."""
     mesh = bpy.data.meshes.new(name)
     bm = bmesh.new()
-    bmesh.ops.create_cube(bm, size=size, matrix=Matrix.Translation((0.0, 0.0, z)))
+    if sphere:
+        _ = bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=12, radius=size / 2.0,
+                                      matrix=Matrix.Translation((0.0, 0.0, z)))
+    else:
+        bmesh.ops.create_cube(bm, size=size, matrix=Matrix.Translation((0.0, 0.0, z)))
     bm.to_mesh(mesh)
     bm.free()
     obj = bpy.data.objects.new(name, mesh)
@@ -337,6 +347,188 @@ class BodyMorphTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "belly"):
             _ = variants.body_morphs(body, shapes=["belly"])
         self.assertEqual(len(keys.key_blocks), 7)
+
+
+class CrowdTest(unittest.TestCase):
+    rig: bpy.types.Object
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.rig = build("Rig", ue, Body())
+        self.folder = Path(tempfile.mkdtemp(prefix="agent_crowd_"))
+
+    @override
+    def tearDown(self) -> None:
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def clip(self, name: str, bone: str, frames: int, turn: Quaternion) -> bpy.types.Action:
+        """An action turning ``bone`` from rest at frame 1 to ``turn`` at ``frames``; unassigned, the bone at rest."""
+        key_rotation(self.rig, bone, 1, Quaternion())
+        key_rotation(self.rig, bone, frames, turn)
+        animation = self.rig.animation_data
+        assert animation is not None and animation.action is not None
+        action = animation.action
+        action.name = name
+        animation.action = None
+        pose_bone(self.rig, bone).rotation_quaternion = Quaternion()
+        return action
+
+    def evaluated(self, obj: bpy.types.Object) -> np.ndarray:
+        """``obj``'s evaluated vertex places (object space)."""
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        mesh = evaluated.to_mesh()
+        assert mesh is not None
+        co = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
+        mesh.vertices.foreach_get("co", co)
+        evaluated.to_mesh_clear()
+        return co.reshape(-1, 3)
+
+    def rest(self) -> None:
+        """Every bone at rest (playing an action writes its values back into the pose bones)."""
+        pose = self.rig.pose
+        assert pose is not None
+        for bone in pose.bones:
+            bone.location, bone.rotation_quaternion, bone.scale = (0.0, 0.0, 0.0), Quaternion(), (1.0, 1.0, 1.0)
+
+    def playing(self, action: bpy.types.Action, time: float, obj: bpy.types.Object) -> np.ndarray:
+        """``obj``'s evaluated places with ``action`` alone on the rig at frame ``time``, the other bones at rest."""
+        animation = self.rig.animation_data
+        assert animation is not None
+        self.rest()
+        animation.action = action
+        animation.action_slot = action.slots[0]
+        whole_frame = math.floor(time)
+        bpy.context.scene.frame_set(whole_frame, subframe=time - whole_frame)
+        try:
+            return self.evaluated(obj)
+        finally:
+            animation.action = None
+
+    def test_vat_round_trip(self) -> None:
+        shirt = part("Shirt", self.rig, ["spine_01"], z=1.2, size=0.4)
+        sleeve = part("Sleeve", self.rig, ["upperarm_l"], z=1.45, size=0.2)
+        bend = self.clip("Bend", "spine_01", 12, Quaternion((1.0, 0.0, 0.0), 0.5))
+        wave = self.clip("Wave", "upperarm_l", 20, Quaternion((0.0, 1.0, 0.0), 0.8))
+        scene = bpy.context.scene
+        scene.frame_set(7)
+        made = variants.vat_crowd([shirt, sleeve], [bend, wave], out_dir=str(self.folder))
+        # From the scene's 24 fps to 30: 11 frames are 13.75 at 30, so 14 samples; 19 are 23.75, so 24.
+        self.assertEqual(dict(made["clips"]["Bend"]), {"start_frame": 0, "start_row": 0, "frames": 14})
+        self.assertEqual(dict(made["clips"]["Wave"]), {"start_frame": 14, "start_row": 14, "frames": 24})
+        self.assertEqual((made["fps"], made["frame_count"], made["armature"]), (30.0, 38, "Rig"))
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()),
+                         sorted(["Rig_crowd.json", *(f"{n}_VAT_{s}" for n in ("Shirt", "Sleeve")
+                                                     for s in ("pos.exr", "nrm.exr", "vat.json"))]))
+        record = json.loads((self.folder / "Rig_crowd.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["clips"]["Wave"]["start_frame"], 14)
+        self.assertEqual(record["files"], {"Shirt": "Shirt_VAT_vat.json", "Sleeve": "Sleeve_VAT_vat.json"})
+        self.assertEqual(bpy.data.objects["Shirt_VAT"]["agent_vat"], str(self.folder / "Shirt_VAT_vat.json"))
+        # The rig, the scene's frame and rate are as they were.
+        animation = self.rig.animation_data
+        assert animation is not None
+        self.assertEqual((len(animation.nla_tracks), animation.action), (0, None))
+        self.assertEqual((scene.render.fps, scene.render.fps_base, scene.frame_current), (24, 1.0, 7))
+        self.assertEqual(sorted(bpy.data.actions.keys()), ["Bend", "Wave"])
+        for bone in ("spine_01", "upperarm_l"):  # the pose as it was, not the last clip's
+            self.assertAlmostEqual(pose_bone(self.rig, bone).rotation_quaternion.angle, 0.0, places=6)
+        # Three frames of each clip decode to where the mesh is with that action alone (the bone
+        # the other clip turns at rest), within 1 mm.
+        for obj in (shirt, sleeve):
+            decoded = vfx.decode_vat(made["files"][obj.name])
+            self.assertEqual(decoded.shape[0], 38)
+            for action in (bend, wave):
+                clip = made["clips"][action.name]
+                for j in (0, clip["frames"] // 2, clip["frames"] - 1):
+                    with self.subTest(mesh=obj.name, clip=action.name, frame=j):
+                        expected = self.playing(action, 1.0 + j * 24.0 / 30.0, obj)
+                        np.testing.assert_allclose(decoded[clip["start_frame"] + j], expected, atol=1e-3)
+
+    def test_vat_bad_input(self) -> None:
+        shirt = part("Shirt", self.rig, ["spine_01"], z=1.2, size=0.4)
+        sleeve = part("Sleeve", self.rig, ["upperarm_l"], z=1.45, size=0.2)
+        loose = part("Loose", self.rig, ["spine_01"])
+        loose.modifiers.clear()
+        bend = self.clip("Bend", "spine_01", 12, Quaternion((1.0, 0.0, 0.0), 0.5))
+        objects, actions = sorted(bpy.data.objects.keys()), sorted(bpy.data.actions.keys())
+        folder = str(self.folder)
+        with self.assertRaisesRegex(ValueError, "Loose"):
+            _ = variants.vat_crowd([loose], [bend], out_dir=folder)
+        with self.assertRaisesRegex(ValueError, "^actions"):
+            _ = variants.vat_crowd([shirt], [], out_dir=folder)
+        with self.assertRaisesRegex(TypeError, r"actions\[0\]"):
+            _ = variants.vat_crowd([shirt], cast(Any, ["Bend"]), out_dir=folder)
+        with self.assertRaisesRegex(ValueError, "^fps"):
+            _ = variants.vat_crowd([shirt], [bend], fps=0, out_dir=folder)
+        with self.assertRaisesRegex(TypeError, r"variant_meshes\[0\]"):
+            _ = variants.vat_crowd(cast(Any, [self.rig]), [bend], out_dir=folder)
+        # Too many frames for one texture: refused before anything is written.
+        long = self.clip("Long", "upperarm_l", 20000, Quaternion((0.0, 1.0, 0.0), 0.8))
+        actions.append("Long")
+        with self.assertRaisesRegex(ValueError, "rows"):
+            _ = variants.vat_crowd([shirt, sleeve], [bend, long], out_dir=folder)
+        # (A failed call rolls the file back: its objects are new Python objects.)
+        shirt, sleeve, bend = bpy.data.objects["Shirt"], bpy.data.objects["Sleeve"], bpy.data.actions["Bend"]
+        self.rig = bpy.data.objects["Rig"]
+        # A bake failing after another was made: nothing is kept, in the file or the folder.
+        real, calls = vfx.export_vat, []
+
+        def failing(*args: Any, **kwargs: Any) -> Any:
+            if calls:
+                raise RuntimeError("the disk is full")
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        with mock.patch.object(vfx, "export_vat", failing), self.assertRaisesRegex(RuntimeError, "disk"):
+            _ = variants.vat_crowd([shirt, sleeve], [bend], out_dir=folder)
+        self.assertEqual(calls, [1])
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertEqual((sorted(bpy.data.objects.keys()), sorted(bpy.data.actions.keys())), (objects, sorted(actions)))
+        animation = bpy.data.objects["Rig"].animation_data
+        assert animation is not None
+        self.assertEqual((len(animation.nla_tracks), bpy.context.scene.render.fps), (0, 24))
+
+    def test_crowd_lods_keep_keys(self) -> None:
+        body = part("Body", self.rig, ["spine_01", "pelvis"], z=1.0, size=0.5, sphere=True)
+        _ = body.shape_key_add(name="Basis", from_mix=False)
+        smile = body.shape_key_add(name="Smile", from_mix=False)
+        co = key_co(smile)
+        co[co[:, 2] > 1.1, 2] += 0.05  # the top of the head
+        smile.data.foreach_set("co", cast(Sequence[float], cast(object, co.ravel())))
+        hair = part("Hair", self.rig, ["head"], z=1.7)
+        outfits = variants.outfit_set(self.rig, {"body": [body], "hair": [hair]})
+        (variant,) = variants.generate(1, outfits, join=True)
+        levels = variants.crowd_lods(variant)
+        self.assertEqual(len(levels), 3)
+        triangles = []
+        for level in levels:
+            mesh = level.data
+            assert isinstance(mesh, bpy.types.Mesh)
+            mesh.calc_loop_triangles()
+            triangles.append(len(mesh.loop_triangles))
+            with self.subTest(level=level.name):
+                self.assertIn(level.name, variant.objects)
+                self.assertTrue(any(isinstance(m, bpy.types.ArmatureModifier) and m.object == self.rig
+                                    for m in level.modifiers))
+                keys = mesh.shape_keys
+                assert keys is not None
+                self.assertIn("Smile", keys.key_blocks)
+                moved = key_co(keys.key_blocks["Smile"]) - key_co(keys.key_blocks[0])
+                self.assertGreater(float(np.abs(moved).max()), 0.04)
+        self.assertGreater(triangles[0], triangles[1])
+        self.assertGreater(triangles[1], triangles[2])
+        # Again: the levels are replaced, not added to.
+        _ = variants.crowd_lods(variant)
+        self.assertEqual(len(variant.objects), 3)
+        # A variant not joined, a collection generate did not make, or no collection: refused.
+        (loose,) = variants.generate(1, outfits, seed=1)
+        with self.assertRaisesRegex(ValueError, "join"):
+            _ = variants.crowd_lods(loose)
+        with self.assertRaisesRegex(ValueError, "generate"):
+            _ = variants.crowd_lods(bpy.data.collections.new("Other"))
+        with self.assertRaisesRegex(TypeError, "variant"):
+            _ = variants.crowd_lods(cast(Any, body))
 
 
 if __name__ == "__main__":

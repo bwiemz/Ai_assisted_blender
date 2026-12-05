@@ -9,7 +9,9 @@
 """
 Character variants on one shared skeleton, for crowds: outfit parts by slot (``outfit_set``),
 recoloured materials (``palette_variants``), body morph shape keys (``body_morphs``), and
-combinations of parts as collections, joined into one skinned mesh if asked (``generate``).
+combinations of parts as collections, joined into one skinned mesh if asked (``generate``); for
+the crowd's far ranks, LOD chains that keep the shape keys (``crowd_lods``) and vertex animation
+textures holding every clip one after another (``vat_crowd``).
 
 Every part of an outfit is a mesh skinned to the same armature (an Armature modifier on it, and
 no vertex group but the armature's bones), so any combination plays the same animations.
@@ -20,7 +22,12 @@ from __future__ import annotations
 import colorsys
 import json
 import math
-from collections.abc import Mapping, Sequence
+import os
+import shutil
+import tempfile
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, cast
 
 import bpy
@@ -28,14 +35,17 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 
-from . import style
+from . import style, vfx
 from ._numbers import number, shown, whole
 from ._result import returns
 from .checkpoint import RolledBack, transaction
+from .export import lod_record, make_lods
 from .image import read as read_image
+from .mocap import _pose
 from .rig import markers_from_mesh
 
-__all__ = ("BODY_SHAPES", "REGIONS", "SLOTS", "body_morphs", "generate", "outfit_set", "palette_variants")
+__all__ = ("BODY_SHAPES", "REGIONS", "SLOTS", "body_morphs", "crowd_lods", "generate", "outfit_set", "palette_variants",
+           "vat_crowd")
 
 #: The outfit slots, in the order variants list them.
 SLOTS: tuple[str, ...] = ("body", "hair", "top", "bottom", "shoes", "accessory")
@@ -844,3 +854,267 @@ def body_morphs(body_obj: bpy.types.Object, *, shapes: Sequence[str] = BODY_SHAP
         raise rolled.original from None
     return names
 
+
+# ---------------------------------------------------------------------------------------------
+# Crowds
+
+_CROWD = "AGENT_VAT_CROWD"
+_FIRST_FRAME = 1  # where the clips are laid out for the bake
+_MOST_FPS = 240.0
+#: A pose bone's transform channels (property, values), all keyed in the bake's base pose.
+_POSE_CHANNELS = (("location", 3), ("rotation_quaternion", 4), ("rotation_euler", 3), ("rotation_axis_angle", 4),
+                  ("scale", 3))
+
+
+def _variant_record(variant: bpy.types.Collection) -> dict[str, Any]:
+    raw = variant.get(_RECORD)
+    try:
+        record: object = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        record = None
+    if isinstance(record, dict):
+        return cast(dict[str, Any], record)
+    # A collection, but not one generate made: a wrong value rather than a wrong type.
+    raise ValueError(f"variant {variant.name!r} is not one agent.variants.generate made (it has no {_RECORD} record)")
+
+
+def crowd_lods(variant: bpy.types.Collection, *, ratios: Sequence[float] = (1.0, 0.4, 0.15)
+               ) -> list[bpy.types.Object]:
+    """
+    A LOD chain for a joined variant (``generate(..., join=True)``): ``agent.export.make_lods`` of
+    the mesh its parts were joined into, which keeps every shape key (body morphs, expressions)
+    and the Armature modifier on each level, in the variant's collection. Running it again
+    replaces the levels it made.
+
+    :param ratios: Shares of the mesh's triangles, the first 1.0, falling (as ``make_lods`` takes them).
+    :return: The levels, the joined mesh (LOD0) first.
+    :raises TypeError: For a variant that is not a collection.
+    :raises ValueError: For a collection ``generate`` did not make or did not join (make each
+        part's LODs instead), or ratios ``make_lods`` refuses. Nothing is made then.
+    """
+    if not isinstance(cast(object, variant), bpy.types.Collection):  # MCP callers send any JSON type
+        raise TypeError(f"variant must be a collection agent.variants.generate made, not {shown(variant)}")
+    if not _variant_record(variant).get("joined"):
+        raise ValueError(f"variant {variant.name!r} was not joined (generate(..., join=True)); make its parts' LODs "
+                         "with agent.export.make_lods")
+    meshes = [obj for obj in variant.objects if obj.type == 'MESH' and _level(obj) == 0]
+    if len(meshes) != 1:
+        raise ValueError(f"variant {variant.name!r} holds {len(meshes)} meshes that are not LOD levels, not the one "
+                         "its parts were joined into")
+    return make_lods(meshes[0], ratios=ratios, shape_keys=True)
+
+
+def _level(obj: bpy.types.Object) -> int:
+    record = lod_record(obj)
+    return 0 if record is None else int(record.get("level", 0))
+
+
+def _rig_of(obj: bpy.types.Object) -> bpy.types.Object | None:
+    """The armature ``obj``'s first Armature modifier deforms it by."""
+    for modifier in obj.modifiers:
+        if isinstance(modifier, bpy.types.ArmatureModifier) and modifier.object is not None:
+            return modifier.object
+    return None
+
+
+def _check_crowd(meshes: object, actions: object) -> tuple[bpy.types.Object, list[bpy.types.Object],
+                                                            list[bpy.types.Action]]:
+    """The shared armature, the meshes and the actions of ``vat_crowd``, checked."""
+    if isinstance(meshes, (str, bytes)) or not isinstance(meshes, Sequence) or not meshes:
+        raise ValueError(f"variant_meshes must list mesh objects skinned to one armature, not {shown(meshes)}")
+    if isinstance(actions, (str, bytes)) or not isinstance(actions, Sequence) or not actions:
+        raise ValueError(f"actions must list the armature's actions, not {shown(actions)}")
+    objects: list[bpy.types.Object] = []
+    for k, obj in enumerate(meshes):
+        if not isinstance(obj, bpy.types.Object) or obj.type != 'MESH':
+            raise TypeError(f"variant_meshes[{k}] must be a mesh object, not {shown(obj)}")
+        objects.append(obj)
+    rigs = {obj.name: _rig_of(obj) for obj in objects}
+    loose = [name for name, rig in rigs.items() if rig is None or rig.type != 'ARMATURE']
+    if loose:
+        raise ValueError(f"variant_meshes: {', '.join(map(repr, loose))} not skinned to an armature (an Armature "
+                         "modifier on it)")
+    found = {rig.name: rig for rig in rigs.values() if rig is not None}
+    if len(found) > 1:
+        raise ValueError(f"variant_meshes are skinned to several armatures ({', '.join(sorted(found))}): bake each "
+                         "armature's meshes in their own call")
+    if len({obj.name for obj in objects}) != len(objects):
+        raise ValueError("variant_meshes lists a mesh twice")
+    stems = [bpy.path.clean_name(f"{obj.name}_VAT") for obj in objects]
+    clash = sorted({s for s in stems if stems.count(s) > 1})
+    if clash:
+        raise ValueError(f"variant_meshes: names that would write the same files ({', '.join(clash)}): rename them")
+    clips: list[bpy.types.Action] = []
+    for k, action in enumerate(actions):
+        if not isinstance(action, bpy.types.Action):
+            raise TypeError(f"actions[{k}] must be an action, not {shown(action)}")
+        clips.append(action)
+    if len({a.name for a in clips}) != len(clips):
+        raise ValueError("actions lists an action twice")
+    rig = next(iter(found.values()))
+    for k, action in enumerate(clips):
+        try:
+            _ = _pose.action_slot(action, rig)
+        except ValueError as ex:
+            raise ValueError(f"actions[{k}]: {ex}") from None
+    return rig, objects, clips
+
+
+@contextmanager
+def _clips_laid_out(rig: bpy.types.Object, actions: Sequence[bpy.types.Action], scale: float
+                    ) -> Generator[list[tuple[int, int]]]:
+    """
+    ``actions`` one after another on ``rig`` from ``_FIRST_FRAME`` (NLA strips, each over its own
+    frames, stretched by ``scale``), over the pose ``rig`` holds now: a base track keys every
+    bone's transform at it, so what an action does not key stays there in every clip rather than
+    keeping what the clip before left. Yields each clip's first frame and frame count; ``rig``'s
+    animation is as it was afterwards.
+    """
+    created = rig.animation_data is None
+    animation = rig.animation_data or rig.animation_data_create()
+    assert animation is not None
+    if animation.use_tweak_mode:
+        raise ValueError(f"{rig.name!r} is in NLA tweak mode; leave it first")
+    saved = (animation.action, animation.action_slot, animation.use_nla)
+    tracks = [(track, track.mute, track.is_solo) for track in animation.nla_tracks]
+    # Playing writes the animated values back into the pose bones: they are put back afterwards.
+    pose = rig.pose
+    assert pose is not None
+    posed = [(bone, prop, tuple(getattr(bone, prop))) for bone in pose.bones for prop, _ in _POSE_CHANNELS]
+    pose_action, pose_slot = _pose.new_action(f"{rig.name}|crowd_pose", rig)
+    base = top = None
+    try:
+        bag = _pose.channelbag(pose_action, pose_slot, create=True)
+        for bone, prop, values in posed:
+            for index, value in enumerate(values):
+                curve = bag.fcurves.new(_pose.bone_path(bone.name, prop), index=index)
+                _ = curve.keyframe_points.insert(_FIRST_FRAME, float(value), options={'FAST'})
+        for track, _mute, solo in tracks:
+            if solo:
+                track.is_solo = False
+            track.mute = True
+        animation.action = None
+        animation.use_nla = True
+        base = animation.nla_tracks.new()
+        base.name = "AgentCrowdPose"
+        held = base.strips.new("pose", _FIRST_FRAME, pose_action)
+        held.action_slot = pose_slot
+        held.extrapolation = 'HOLD'
+        top = animation.nla_tracks.new(prev=base)
+        top.name = "AgentCrowdClips"
+        laid: list[tuple[int, int]] = []
+        start = _FIRST_FRAME
+        for action in actions:
+            strip = top.strips.new(action.name, start, action)
+            strip.action_slot = _pose.action_slot(action, rig)
+            strip.use_auto_blend = False
+            strip.blend_in = strip.blend_out = 0.0
+            strip.blend_type = 'REPLACE'
+            strip.extrapolation = 'NOTHING'
+            strip.use_sync_length = False
+            strip.scale = scale
+            frames = math.floor((strip.action_frame_end - strip.action_frame_start) * scale + 1e-6) + 1
+            laid.append((start, frames))
+            start += frames
+        yield laid
+    finally:
+        for track in (top, base):
+            if track is not None:
+                animation.nla_tracks.remove(track)
+        bpy.data.actions.remove(pose_action)
+        for bone, prop, values in posed:
+            setattr(bone, prop, values)
+        for track, mute, solo in tracks:
+            track.mute = mute
+            if solo:
+                track.is_solo = True
+        if created:
+            rig.animation_data_clear()
+        else:
+            animation.use_nla = saved[2]
+            animation.action = saved[0]
+            if saved[0] is not None and saved[1] is not None:
+                animation.action_slot = saved[1]
+
+
+@contextmanager
+def _rate(scene: bpy.types.Scene, fps: float) -> Generator[float]:
+    """The scene's frame rate set to ``fps``; yields the rate it had, which it has again afterwards."""
+    render = scene.render
+    saved = (render.fps, render.fps_base)
+    try:
+        render.fps = max(1, round(fps))
+        render.fps_base = render.fps / fps
+        yield saved[0] / saved[1]
+    finally:
+        render.fps, render.fps_base = saved
+
+
+@returns("format", "armature", "fps", "frame_count", "clips", "files", "manifest",
+         nested={"clips.*": ("start_frame", "start_row", "frames"), "files": ("*",)})
+def vat_crowd(variant_meshes: Sequence[bpy.types.Object], actions: Sequence[bpy.types.Action], *,
+              fps: float = 30.0, out_dir: str | Path) -> dict[str, Any]:
+    """
+    Vertex animation textures for a crowd: every one of ``actions`` (clips of the armature the
+    meshes are skinned to) baked for each of ``variant_meshes`` through ``agent.vfx.export_vat``,
+    the clips one after another in one texture a mesh (frame 0 at the top, see ``agent.vfx``'s
+    layout), sampled at ``fps`` (an action's frames are the scene's: at another rate it is
+    resampled, its length in seconds kept, up to its last whole frame). A bone an action does not
+    key holds the pose the armature has now, in every clip. Each mesh gets its VAT mesh
+    (``<mesh>_VAT``) and files as ``export_vat`` makes them; ``<armature>_crowd.json`` records the
+    clips. The armature's animation, the scene's frame and frame rate are as they were afterwards.
+
+    :param fps: The rate the clips are sampled and played at.
+    :param out_dir: The folder (``//`` is the blend file's); its files are written only once all
+        the bakes are done.
+    :return: ``format`` (``AGENT_VAT_CROWD``), ``armature``, ``fps``, ``frame_count`` (all the
+        clips'), ``clips`` (by action name: ``start_frame``, the clip's first frame in the
+        textures; ``start_row``, its first texture row; ``frames``), ``files`` (by mesh name: its
+        ``export_vat`` manifest) and ``manifest`` (the crowd manifest's path).
+    :raises TypeError: For a mesh that is not a mesh object, an action that is not an action, or
+        fps not a number.
+    :raises ValueError: For no meshes or actions, a mesh not skinned to an armature, meshes on
+        several armatures or listed twice, names that would write the same files, an action that
+        does not animate the armature, fps outside 1 to 240, the armature in NLA tweak mode, meshes
+        whose frames take different numbers of texture rows (over 8192 vertices: bake them apart),
+        or what ``export_vat`` refuses (textures too large). Nothing is made then.
+    """
+    rate = number(fps, "fps", low=1.0, high=_MOST_FPS)
+    if not isinstance(cast(object, out_dir), (str, Path)):
+        raise TypeError(f"out_dir must be a folder path, not {shown(out_dir)}")
+    rig, meshes, clips = _check_crowd(variant_meshes, actions)
+    folder = Path(bpy.path.abspath(str(out_dir)))
+    folder.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".crowd_", dir=folder))
+    scene = bpy.context.scene
+    try:
+        with transaction():
+            with _rate(scene, rate) as scene_rate, _clips_laid_out(rig, clips, rate / scene_rate) as laid:
+                total = sum(frames for _, frames in laid)
+                files = {obj.name: dict(vfx.export_vat(obj, frame_start=_FIRST_FRAME,
+                                                       frame_end=_FIRST_FRAME + total - 1, out_dir=staging))
+                         for obj in meshes}
+            rows = {name: int(made["rows_per_frame"]) for name, made in files.items()}
+            if len(set(rows.values())) > 1:
+                raise ValueError(f"variant_meshes' frames take different numbers of texture rows "
+                                 f"({', '.join(f'{n}: {r}' for n, r in rows.items())}; a mesh of over 8192 vertices "
+                                 "takes more than one): bake them in separate calls")
+            per_frame = next(iter(rows.values()))
+            table = {action.name: {"start_frame": start - _FIRST_FRAME, "start_row": (start - _FIRST_FRAME) * per_frame,
+                                   "frames": frames} for action, (start, frames) in zip(clips, laid, strict=True)}
+            manifest_path = staging / f"{bpy.path.clean_name(rig.name)}_crowd.json"
+            record = {"format": _CROWD, "version": 1, "armature": rig.name, "fps": rate, "frame_count": total,
+                      "clips": table, "files": {name: Path(made["manifest"]).name for name, made in files.items()}}
+            _ = manifest_path.write_text(json.dumps(record, indent=1), encoding="utf-8")
+            for path in sorted(staging.iterdir()):
+                os.replace(path, folder / path.name)
+            for made in files.values():
+                final = folder / Path(made["manifest"]).name
+                made["manifest"] = str(final)
+                bpy.data.objects[made["object"]]["agent_vat"] = str(final)
+    except RolledBack as rolled:
+        raise rolled.original from None
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return {"format": _CROWD, "armature": rig.name, "fps": rate, "frame_count": total, "clips": table,
+            "files": files, "manifest": str(folder / manifest_path.name)}
