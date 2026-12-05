@@ -36,9 +36,11 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix
 
-from .. import hardsurface, insert
 from .._numbers import number, shown, whole
 from ..checkpoint import RolledBack, transaction
+from ..hardsurface import chamfer
+from ..insert import MODES as INSERT_MODES
+from ..insert import place
 from ..shapes import lathe
 from ..shapes.core import Grid, Layout, add_grid, sweep_rows
 from ..texture._png import write_png
@@ -855,7 +857,7 @@ def buttons(target: bpy.types.Object, points: Sequence[Sequence[float]], *, radi
     count = whole(holes, "holes", low=0, high=_MOST_HOLES)
     if count == 1:
         raise ValueError("holes must be 0 or 2 to 8, not 1: a single hole would run down the button's axis")
-    how = _choice(mode, "mode", insert.MODES)
+    how = _choice(mode, "mode", INSERT_MODES)
     label = _name(name)
     if surface.mode != 'OBJECT':
         raise ValueError(f"target: {surface.name!r} is in {surface.mode.lower()} mode: leave it first")
@@ -863,7 +865,7 @@ def buttons(target: bpy.types.Object, points: Sequence[Sequence[float]], *, radi
         with transaction():
             part = _button(size, count)
             try:
-                held = [insert.place(surface, part, point, offset=_BUTTON_LIFT, mode=how,
+                held = [place(surface, part, point, offset=_BUTTON_LIFT, mode=how,
                                      name=label if how == "SEPARATE" else None)["object"] for point in spots.tolist()]
             finally:
                 _gone(part)
@@ -1019,7 +1021,7 @@ def _buckle(kind: str, centre: Floats, facing: Floats, strap: float, thick: floa
 
     made = _new_object("_agent_buckle", fill)
     try:
-        _ = hardsurface.chamfer(made, edges="ANGLE", angle=30.0, width=min(0.3 * bar, 0.3 * depth), segments=2)
+        _ = chamfer(made, edges="ANGLE", angle=30.0, width=min(0.3 * bar, 0.3 * depth), segments=2)
     except BaseException:
         _gone(made)
         raise
