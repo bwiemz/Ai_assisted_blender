@@ -65,6 +65,26 @@ if [[ -z "${1:-}" && -x "${mcp_python}" ]]; then
   files+=("mcp_smoke")
 fi
 
+# Tools-side tests that need no Blender (stdlib only), with the system Python, on full runs only.
+plain_tests=(
+  "tools/agent/test_agent_labels.py"
+)
+if [[ -z "${1:-}" ]]; then
+  for test in "${plain_tests[@]}"; do
+    name="$(basename "${test}" .py)"
+    log="${log_dir}/${name}.log"
+    start=${SECONDS}
+    if python3 "${src_dir}/${test}" >"${log}" 2>&1; then
+      echo "PASS ${name} ($((SECONDS - start)) s)"
+    else
+      echo "FAIL ${name} ($((SECONDS - start)) s) — ${log}"
+      grep -E "^(FAIL|ERROR):|Error" "${log}" | head -20 || true
+      failed+=("${name}")
+    fi
+    files+=("${name}")
+  done
+fi
+
 if [[ ${#failed[@]} -gt 0 ]]; then
   echo "${#failed[@]} failed: ${failed[*]}"
   exit 1
