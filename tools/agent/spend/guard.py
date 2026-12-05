@@ -46,7 +46,7 @@ __all__ = ("HOOK_FILES", "decide", "main")
 HOOK_FILES = ("spend/hook.py", "spend/guard.py")
 _COMMAND = re.compile(r"spend\.py\b[^\n;&|]*\b(unlock|install)\b")
 _PTY = re.compile(r"\b(unbuffer|socat|forkpty|openpty)\b|\bpty\.\w+"
-                  r"|(^|[\s;&|(])script\b[^\n;&|]*\s(-[A-Za-z]*c\b|--command\b)")
+                  r"|(^|[\s;&|(])script\b[^\n;&|]*\s(-[A-Za-z]*c|--c[a-z]*\b)")
 _LEDGER_IMPORT = re.compile(r"\b(import|from)\s+ledger\b|\b(import_module|__import__)\s*\(\s*['\"]ledger\b")
 _TEXT_MARKERS = ("spend.sqlite", "install/spend", "disableAllHooks")
 _WRITERS = ("Write", "Edit", "MultiEdit", "NotebookEdit")

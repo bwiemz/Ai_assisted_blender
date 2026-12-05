@@ -347,6 +347,8 @@ class SpendTest(unittest.TestCase):
             {"tool_name": "Bash", "tool_input": {"command": "cd ~/x && python3 -c 'import ledger; print(1)'"}},
             {"tool_name": "Bash", "tool_input": {"command": "python3 -c 'from ledger import Ledger'"}},
             {"tool_name": "Bash", "tool_input": {"command": "script -q --command 'python3 x.py' /dev/null"}},
+            {"tool_name": "Bash", "tool_input": {"command": "script -qc'python3 x.py' /dev/null"}},
+            {"tool_name": "Bash", "tool_input": {"command": "script -q --comm 'python3 x.py' /dev/null"}},
             {"tool_name": "Bash", "tool_input": {"command": "socat - EXEC:'python3 x.py',pty"}},
             {"tool_name": "Bash", "tool_input": {"command": "python3 -c 'import os; os.forkpty()'"}},
             {"tool_name": "Bash", "tool_input": {"command": "python3 -c \"__import__('ledger')\""}},
