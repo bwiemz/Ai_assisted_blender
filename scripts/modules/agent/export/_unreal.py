@@ -830,10 +830,13 @@ main()
 
 def layout_script(layout: Mapping[str, Any], file_name: str, name: str) -> str:
     """The Unreal Editor script placing ``layout`` (``agent.export.layout``'s, written as
-    ``file_name``), whose actors are named ``<name>_<x>_<y>``, as text."""
+    ``file_name``), whose actors are named ``<name>_<x>_<y>``, as text. The names go into its
+    docstring with anything but letters, digits, ``_``, ``.`` and ``-`` made ``_`` (a file name
+    can hold quotes and line breaks, which would end the docstring)."""
     values = {
-        "FILE": file_name,
+        "FILE": re.sub(r"[^A-Za-z0-9_.-]", "_", file_name),
+        "NAME": re.sub(r"[^A-Za-z0-9_]", "_", name),
         "NAME_REPR": repr(name),
         "LAYOUT": pprint.pformat(dict(layout), width=100, sort_dicts=False),
     }
-    return re.sub(r"@(FILE|NAME_REPR|LAYOUT)@", lambda match: values[match.group(1)], _LAYOUT_TEMPLATE)
+    return re.sub(r"@(FILE|NAME_REPR|NAME|LAYOUT)@", lambda match: values[match.group(1)], _LAYOUT_TEMPLATE)

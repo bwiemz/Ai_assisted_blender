@@ -213,17 +213,20 @@ def _gather(objects: object) -> _Asset:
     return _Asset(meshes, armature, "skeletal" if armature is not None else "static")
 
 
-def _lightmap(asset: _Asset) -> dict[str, int] | None:
+def _lightmap(asset: _Asset, lods: object) -> dict[str, int] | None:
     """
     The lightmap UVs ``agent.uv.lightmap`` gave a static asset's meshes, for the engine:
     {"uv_index": their UV channel, "resolution": the finest}; None when no mesh has them, or for
-    a skeletal asset (lit as a movable mesh).
+    a skeletal asset (lit as a movable mesh). With ``lods`` True (the LOD levels already made go
+    with the export), each of those levels must have them too, on the same channel.
 
-    :raises ValueError: When some of the meshes have them and others not, or on different channels.
+    :raises ValueError: When some of the meshes have them and others not, or on different
+        channels, or a LOD level going with the export lacks them (made before them).
     """
     if asset.kind != "static":
         return None
     found: dict[str, tuple[int, int]] = {}
+    names: dict[str, str] = {}
     for obj in asset.meshes:
         mesh = cast(bpy.types.Mesh, obj.data)
         stored = mesh.get(LIGHTMAP_RECORD)
@@ -231,8 +234,9 @@ def _lightmap(asset: _Asset) -> dict[str, int] | None:
             continue
         name = stored.get("uv_map")
         index = mesh.uv_layers.find(name) if isinstance(name, str) else -1
-        if index >= 0:
+        if index >= 0 and isinstance(name, str):
             found[obj.name] = (index, int(stored.get("resolution", 0)))
+            names[obj.name] = name
     if not found:
         return None
     missing = [obj.name for obj in asset.meshes if obj.name not in found]
@@ -243,7 +247,18 @@ def _lightmap(asset: _Asset) -> dict[str, int] | None:
     if len(channels) > 1:
         raise ValueError(f"the asset's lightmap UVs are on UV channels {sorted(channels)}: Unreal reads one; "
                          f"put them on one channel (agent.uv.lightmap puts them second)")
-    return {"uv_index": channels.pop(), "resolution": max(resolution for _index, resolution in found.values())}
+    channel = channels.pop()
+    if lods is True:  # the levels already made go with it (new ones are made from the meshes as they are)
+        for obj in asset.meshes:
+            for level in owned(obj.name, "agent_lod"):
+                data = record(level, "agent_lod")
+                if level is obj or data is None or level.type != 'MESH' or int(data.get("level", 0)) < 1:
+                    continue
+                if cast(bpy.types.Mesh, level.data).uv_layers.find(names[obj.name]) != channel:
+                    raise ValueError(f"LOD level {level.name!r} of {obj.name!r} has no lightmap UVs "
+                                     f"({names[obj.name]!r}) on UV channel {channel}: it was made before "
+                                     "agent.uv.lightmap; run make_lods again (or export with lods=False)")
+    return {"uv_index": channel, "resolution": max(resolution for _index, resolution in found.values())}
 
 
 def _asset_name(name: object, asset: _Asset) -> str:
@@ -1420,7 +1435,7 @@ def export_asset(
         raise TypeError(f"springs must be true or false, not {springs!r}")
     _unit_settings(bpy.context.scene)
     asset = _gather(objects)
-    lightmap = _lightmap(asset)
+    lightmap = _lightmap(asset, lods)
     plan: _Toon | None = None
     if toon:
         plan, textures = _toon_check(asset.meshes, textures, target)

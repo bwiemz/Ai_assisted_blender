@@ -599,6 +599,60 @@ class LightmapTest(UVTestCase):
         found = uv.islands(obj, "LM")
         self.assertAlmostEqual(found[1].uv_area / found[0].uv_area, 2.0, places=3)  # 2 m against 1 m
 
+    def test_lightmap_gap_search(self) -> None:
+        """The least gap between islands is the one a brute force finds, for scattered islands of
+        every size with jagged borders; and long islands side by side, whose every border edge a
+        plain search would measure against the other's every edge, take little time."""
+        rng = np.random.default_rng(11)
+        load = uv._load  # pyright: ignore[reportPrivateUsage] (the search is measured on its own)
+        gap_of = uv._smallest_gap  # pyright: ignore[reportPrivateUsage]
+        for case in range(6):
+            with self.subTest(case=case):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                verts: list[Vec3] = []
+                faces: list[list[int]] = []
+                uvs: list[list[Vec2]] = []
+                boxes: list[Floats] = []
+                while len(boxes) < 8:
+                    cols, rows = int(rng.integers(1, 12)), int(rng.integers(1, 6))
+                    width, height = float(rng.uniform(0.02, 0.3)), float(rng.uniform(0.02, 0.3))
+                    corner = rng.uniform(0.0, 0.7, 2)
+                    jitter = rng.uniform(-0.3, 0.3, (cols + 1, rows + 1, 2)) * (width / cols, height / rows)
+                    at = np.array([[corner + (i * width / cols, j * height / rows) + jitter[i, j]
+                                    for j in range(rows + 1)] for i in range(cols + 1)])
+                    box = np.array((at[..., 0].min(), at[..., 1].min(), at[..., 0].max(), at[..., 1].max()))
+                    if any(box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3] for b in boxes):
+                        continue
+                    boxes.append(box)
+                    height3d = float(len(boxes))  # each island apart in 3D too
+                    v, f, u = grid([float(i) for i in range(cols + 1)], [float(j) for j in range(rows + 1)],
+                                   lambda i, j, at=at: (float(at[i, j, 0]), float(at[i, j, 1])),
+                                   lambda _i, _j, z=height3d: z)
+                    faces += [[k + len(verts) for k in face] for face in f]
+                    verts += v
+                    uvs += u
+                obj = mesh_object("Scatter", verts, faces, uvs)
+                found = gap_of(load(obj, "UVMap"))
+                assert found is not None
+                self.assertAlmostEqual(found, self.smallest_gap(obj, "UVMap"), delta=1e-7)
+        # Two 1 x 0.01 strips 0.002 apart, 8000 quads each.
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        verts, faces, uvs = [], [], []
+        quads = 8000
+        for k, low in enumerate((0.0, 0.012)):
+            v, f, u = grid([i / quads for i in range(quads + 1)], [2.0 * k, 2.0 * k + 1.0],
+                           lambda i, j, low=low: (i / quads, low + 0.01 * j))
+            faces += [[n + len(verts) for n in face] for face in f]
+            verts += v
+            uvs += u
+        data = load(mesh_object("Strips", verts, faces, uvs), "UVMap")
+        began = time.perf_counter()
+        found = gap_of(data)
+        took = time.perf_counter() - began
+        assert found is not None
+        self.assertAlmostEqual(found, 0.002, delta=1e-6)
+        self.assertLess(took, 2.0)
+
     def test_lightmap_bad_input(self) -> None:
         obj = self.blocks()
         mesh = obj.data

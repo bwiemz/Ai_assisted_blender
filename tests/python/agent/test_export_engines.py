@@ -712,6 +712,23 @@ class ExportEnginesTest(unittest.TestCase):
             _ = export.export_asset([obj, bare], target="UE5", out_dir=str(mixed))
         self.assertFalse(mixed.exists())
 
+    def test_lightmap_reaches_the_lods(self) -> None:
+        """LOD levels made before ``uv.lightmap`` lack its UVs: the export refuses them rather than
+        have Unreal read a channel they do not have. Left out, or made after, they pass."""
+        obj = crate()
+        _ = export.make_lods(obj, ratios=(1.0, 0.5))
+        _ = uv.lightmap(obj, resolution=64)
+        early = self.folder / "early"
+        with self.assertRaisesRegex(ValueError, "Crate_LOD1.*make_lods"):
+            _ = export.export_asset([obj], target="UE5", out_dir=str(early))
+        self.assertFalse(early.exists())
+        alone = export.export_asset([obj], target="UE5", out_dir=str(self.folder / "alone"), lods=False)
+        self.assertEqual(alone["lightmap"], {"uv_index": 1, "resolution": 64})
+        made = export.export_asset([obj], target="UE5", out_dir=str(self.folder / "made"), lods=[1.0, 0.5])
+        self.assertEqual(made["lightmap"], {"uv_index": 1, "resolution": 64})
+        lod1 = cast(bpy.types.Mesh, bpy.data.objects["Crate_LOD1"].data)
+        self.assertEqual(lod1.uv_layers.find("Lightmap"), 1)
+
     def test_materialx_validates(self) -> None:
         maps = self.folder / "textures"
         maps.mkdir()

@@ -40,7 +40,8 @@ def rock_mesh() -> bpy.types.Mesh:
 
 
 def level() -> list[bpy.types.Object]:
-    """Two rocks sharing a mesh, two instances of the "Tree" collection, and a camera."""
+    """Two rocks sharing a mesh, two instances of the "Tree" collection (whose instance offset is
+    0.5 m along X; the second instance turned 90 degrees about Z), and a camera."""
     rock = rock_mesh()
     first = link(bpy.data.objects.new("Rock.A", rock))
     first.matrix_world = Matrix.LocRotScale((1.0, 2.0, 3.0), Euler((0.0, 0.0, math.radians(90.0))), None)
@@ -48,12 +49,15 @@ def level() -> list[bpy.types.Object]:
     second.matrix_world = Matrix.LocRotScale((-1.0, -1.0, 0.0), None, (1.0, 2.0, 0.5))
     tree = bpy.data.collections.new("Tree")
     _ = link(bpy.data.objects.new("Trunk", bpy.data.meshes.new("Trunk")), tree)
+    tree.instance_offset = (0.5, 0.0, 0.0)
     placed: list[bpy.types.Object] = []
     for label, where in (("Tree.A", (200.0, -5.0, 0.0)), ("Tree.B", (130.5, 10.0, 0.0))):
         instance = link(bpy.data.objects.new(label, None))
         instance.instance_type = 'COLLECTION'
         instance.instance_collection = tree
         instance.location = where
+        if label == "Tree.B":
+            instance.rotation_euler = Euler((0.0, 0.0, math.radians(90.0)))
         placed.append(instance)
     camera = link(bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera")))
     layer = bpy.context.view_layer
@@ -98,8 +102,12 @@ class LayoutTest(unittest.TestCase):
                 # Cells: floor(position / cell_size) on Blender's ground plane.
                 self.assertIn(("Tree", (1, -1)), by_asset)
                 self.assertIn(("Tree", (1, 0)), by_asset)
+                # A collection instance shows the collection moved back by its instance offset,
+                # turned with the instance: (130.5, 10, 0) less 0.5 m along the turned X (+Y).
                 np.testing.assert_allclose(by_asset[("Tree", (1, 0))]["transform"]["location"],
-                                           engine @ np.array((130.5, 10.0, 0.0)), atol=1e-6)
+                                           engine @ np.array((130.5, 9.5, 0.0)), atol=1e-5)
+                np.testing.assert_allclose(by_asset[("Tree", (1, -1))]["transform"]["location"],
+                                           engine @ np.array((199.5, -5.0, 0.0)), atol=1e-5)
                 on_disk = json.loads(path.read_text())
                 self.assertEqual(on_disk["target"], target)
                 self.assertEqual(on_disk["assets"], result["assets"])
@@ -124,10 +132,50 @@ class LayoutTest(unittest.TestCase):
         for needed in ("import unreal", "HierarchicalInstancedStaticMeshComponent", "SubobjectDataSubsystem",
                        "add_new_subobject", "add_instances", "spawn_actor_from_class"):
             self.assertIn(needed, text)
-        self.assertEqual(json.loads(path.read_text())["content"], {"Rock": "/Game/Rock/SM_Rock",
-                                                                   "Tree": "/Game/Tree/SM_Tree"})
+        docstring = ast.get_docstring(tree)
+        assert docstring is not None
+        self.assertIn("Level_<x>_<y>", docstring)
+        self.assertNotIn("@NAME@", text)
+        # Each asset's static mesh is where export_asset's own import script puts it: by default,
+        # the name export_asset gives the asset's objects (the first placing object for a mesh,
+        # less SM_/SK_; the collection's first mesh object for a collection) ...
+        self.assertEqual(json.loads(path.read_text())["content"], {"Rock": "/Game/Rock_A/SM_Rock_A",
+                                                                   "Tree": "/Game/Trunk/SM_Trunk"})
+        # ... or the name the asset was exported under.
+        named = layout.export_layout(objects, str(self.folder / "named" / "Level.json"),
+                                     names={"Tree": "Tree", "Rock": "SM_Boulder 2"})
+        self.assertEqual(named["content"], {"Rock": "/Game/SM_Boulder_2/SM_SM_Boulder_2",
+                                            "Tree": "/Game/Tree/SM_Tree"})
         unity = layout.export_layout(objects, str(self.folder / "unity" / "Level.json"), target="UNITY")
         self.assertNotIn("script", unity)
+
+    def test_layout_file_name_stays_text(self) -> None:
+        """A file name that would end the script's docstring and run code is written as text."""
+        objects = level()
+        path = self.folder / 'Level"""\nimport os\n""".json'
+        result = layout.export_layout(objects, str(path))
+        text = Path(result["script"]).read_text()
+        tree = ast.parse(text)
+        self.assertEqual([type(node).__name__ for node in tree.body],
+                         ["Expr", "Import", "Assign", "Assign", "FunctionDef", "FunctionDef", "FunctionDef", "Expr"])
+        imported = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
+        self.assertEqual(imported, ["unreal"])
+
+    def test_layout_failure_writes_nothing(self) -> None:
+        """A layout whose script cannot be written leaves its JSON file as it was (or absent)."""
+        objects = level()
+        fresh = self.folder / "fresh"
+        fresh.mkdir()
+        (fresh / "import_Level.py").mkdir()  # a folder where the script goes
+        with self.assertRaises(OSError):
+            _ = layout.export_layout(objects, str(fresh / "Level.json"))
+        self.assertFalse((fresh / "Level.json").exists())
+        self.assertEqual(sorted(p.name for p in fresh.iterdir()), ["import_Level.py"])
+        (fresh / "Level.json").write_text("before")
+        with self.assertRaises(OSError):
+            _ = layout.export_layout(objects, str(fresh / "Level.json"))
+        self.assertEqual((fresh / "Level.json").read_text(), "before")
+        self.assertEqual(sorted(p.name for p in fresh.iterdir()), ["Level.json", "import_Level.py"])
 
     def test_layout_bad_input(self) -> None:
         objects = level()
@@ -136,6 +184,8 @@ class LayoutTest(unittest.TestCase):
             ({"cell_size": 0.0}, "cell_size"), ({"cell_size": "big"}, "cell_size"),
             ({"filepath": ""}, "filepath"), ({"filepath": "level.txt"}, ".json"),
             ({"objects": [objects[-1]]}, "nothing"),
+            ({"names": "Rock"}, "names"), ({"names": {"Bush": "Bush"}}, "Bush"), ({"names": {"Rock": ""}}, "names"),
+            ({"names": {"Rock": 4}}, "names"),
         ]
         for options, message in cases:
             arguments: dict[str, Any] = {"objects": objects, "filepath": str(self.folder / "bad" / "Level.json"),

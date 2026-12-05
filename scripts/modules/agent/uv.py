@@ -844,6 +844,7 @@ def pack(objects: Sequence[bpy.types.Object], uv_map: str | None = None, *, text
 LIGHTMAP_RECORD = "agent_lightmap"
 _MOST_LIGHTMAP = 4096  # the finest lightmap resolution taken, in texels
 _MOST_PAIRS = 1 << 20  # point-to-edge distances measured at once
+_MOST_PIECES = 1 << 22  # pieces the gap search cuts border edges into, at most
 
 
 def _uv_maps(mesh: bpy.types.Mesh) -> list[tuple[str, npt.NDArray[np.float32]]]:
@@ -880,23 +881,6 @@ def _set_uv_maps(obj: bpy.types.Object, mesh: bpy.types.Mesh, maps: Sequence[tup
         mesh.uv_layers.active_index = mesh.uv_layers.find(active)
 
 
-def _distance(points: Floats, starts: Floats, ends: Floats) -> float:
-    """The least distance from any of ``points`` to any segment ``starts``..``ends``."""
-    if not len(points) or not len(starts):
-        return math.inf
-    along = ends - starts
-    length = np.maximum(np.einsum("ij,ij->i", along, along), 1e-30)
-    best = math.inf
-    rows = max(1, _MOST_PAIRS // len(starts))
-    for first in range(0, len(points), rows):
-        chunk = points[first:first + rows]
-        offset = chunk[:, None, :] - starts[None, :, :]
-        t = np.clip(np.einsum("ijk,jk->ij", offset, along) / length[None, :], 0.0, 1.0)
-        nearest = offset - t[..., None] * along[None, :, :]
-        best = min(best, float(np.sqrt(np.einsum("ijk,ijk->ij", nearest, nearest).min())))
-    return best
-
-
 def _boundary(data: _Data) -> npt.NDArray[np.bool_]:
     """Per corner, whether its edge (to the next corner) borders its island: no other corner of
     the island crosses the same mesh edge with the same UVs."""
@@ -916,58 +900,102 @@ def _boundary(data: _Data) -> npt.NDArray[np.bool_]:
     return border
 
 
+def _pieces(starts: Floats, ends: Floats, island_of: Ints) -> tuple[Floats, Floats, Ints, float]:
+    """The edges ``starts``..``ends`` cut into pieces no longer than the median edge (one long edge
+    would otherwise widen every grid cell of the search), with their islands and the longest
+    piece's length."""
+    along = ends - starts
+    lengths = np.sqrt(np.einsum("ij,ij->i", along, along))
+    positive = lengths[lengths > 0.0]
+    piece = float(np.median(positive)) if len(positive) else 1.0
+    splits = np.maximum(1, np.ceil(lengths / piece)).astype(np.int64)
+    total = int(splits.sum())
+    if total > _MOST_PIECES:  # a few very long edges among many short ones: longer pieces
+        splits = np.maximum(1, np.ceil(lengths / (piece * total / _MOST_PIECES))).astype(np.int64)
+    owner = np.repeat(np.arange(len(lengths)), splits)
+    step = (np.arange(len(owner)) - np.repeat(np.cumsum(splits) - splits, splits)).astype(np.float64)
+    first = starts[owner] + along[owner] * (step / splits[owner])[:, None]
+    last = starts[owner] + along[owner] * ((step + 1.0) / splits[owner])[:, None]
+    return first, last, island_of[owner], float((lengths / splits).max(initial=0.0))
+
+
+def _grid_pass(points: Floats, point_island: Ints, first: Floats, last: Floats, island: Ints, cell: float) -> float:
+    """The least distance from one of ``points`` to a piece ``first``..``last`` of another island,
+    among the pieces whose middle lies in the point's cell of a grid ``cell`` wide or the 8 around
+    it: every piece within ``cell`` less half the longest piece's length of the point is."""
+    islands = int(max(point_island.max(), island.max())) + 1
+    point_cell = np.floor(points / cell).astype(np.int64)
+    middle_cell = np.floor((first + last) / (2.0 * cell)).astype(np.int64)
+    low = np.minimum(point_cell.min(axis=0), middle_cell.min(axis=0)) - 1
+    high = np.maximum(point_cell.max(axis=0), middle_cell.max(axis=0)) + 1
+    rows = int(high[1] - low[1] + 1)
+    # Pieces sorted by cell, then island: a cell's pieces of other islands than i are two runs.
+    key = ((middle_cell[:, 0] - low[0]) * rows + (middle_cell[:, 1] - low[1])) * islands + island
+    order = np.argsort(key, kind="stable")
+    sorted_key = key[order]
+    along = last - first
+    length = np.maximum(np.einsum("ij,ij->i", along, along), 1e-30)
+    best = math.inf
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            base = ((point_cell[:, 0] + dx - low[0]) * rows + (point_cell[:, 1] + dy - low[1])) * islands
+            for below, above in ((base, base + point_island), (base + point_island + 1, base + islands)):
+                begin = np.searchsorted(sorted_key, below, side="left")
+                count = np.searchsorted(sorted_key, above, side="left") - begin
+                best = min(best, _measure(points, first, along, length, order, begin, count))
+    return best
+
+
+def _measure(points: Floats, first: Floats, along: Floats, length: Floats, order: Ints, begin: Ints,
+             count: Ints) -> float:
+    """The least distance from point k of ``points`` to the pieces ``order[begin[k]:begin[k] +
+    count[k]]`` (``first`` + t ``along``), in chunks of about ``_MOST_PAIRS`` pairs."""
+    best = math.inf
+    total = np.cumsum(count)
+    start = 0
+    while start < len(points):
+        done = int(total[start - 1]) if start else 0
+        stop = max(int(np.searchsorted(total, done + _MOST_PAIRS, side="right")), start + 1)
+        taken = count[start:stop]
+        pairs = int(taken.sum())
+        if pairs:
+            which = np.repeat(np.arange(start, stop), taken)
+            offset = np.arange(pairs) - np.repeat(np.cumsum(taken) - taken, taken)
+            piece = order[np.repeat(begin[start:stop], taken) + offset]
+            d = points[which] - first[piece]
+            t = np.clip(np.einsum("ij,ij->i", d, along[piece]) / length[piece], 0.0, 1.0)
+            near = d - t[:, None] * along[piece]
+            best = min(best, float(np.sqrt(np.einsum("ij,ij->i", near, near).min())))
+        start = stop
+    return best
+
+
 def _smallest_gap(data: _Data) -> float | None:
     """The least UV distance between two islands (between their border edges), or None with fewer
-    than two. Islands are taken not to cross one another (as ``pack`` lays them out)."""
+    than two. Islands are taken not to cross one another (as ``pack`` lays them out), so the least
+    distance is from an end of one's border edge to the other's border: a grid search, its cells
+    grown until the closest pair found is surely the closest there is."""
     count = int(data.island.max()) + 1 if len(data.island) else 0
     if count < 2:
         return None
     border = np.flatnonzero(_boundary(data))
-    island_of = data.island[data.face_of[border]]
-    starts, ends = data.uvs[border], data.uvs[data.nxt[border]]
-    group = np.argsort(island_of, kind="stable")
-    split = np.cumsum(np.bincount(island_of, minlength=count))[:-1]
-    members = np.split(group, split)
-    low = np.full((count, 2), np.inf)
-    high = np.full((count, 2), -np.inf)
-    for index, chosen in enumerate(members):
-        if len(chosen):
-            low[index] = np.minimum(starts[chosen], ends[chosen]).min(axis=0)
-            high[index] = np.maximum(starts[chosen], ends[chosen]).max(axis=0)
-
-    def box_gap(a: int, others: Ints) -> Floats:
-        apart = np.maximum(np.maximum(low[others] - high[a], low[a] - high[others]), 0.0)
-        return np.sqrt((apart * apart).sum(axis=1))
-
-    def near(chosen: Ints, lo: Floats, hi: Floats, reach: float) -> Ints:
-        """Those of ``chosen``'s edges within ``reach`` of the box ``lo``..``hi``."""
-        edge_lo = np.minimum(starts[chosen], ends[chosen])
-        edge_hi = np.maximum(starts[chosen], ends[chosen])
-        apart = np.maximum(np.maximum(edge_lo - hi, lo - edge_hi), 0.0)
-        return chosen[np.sqrt((apart * apart).sum(axis=1)) < reach]
-
-    best = math.inf
-    order = np.argsort(low[:, 0], kind="stable")  # a sweep along u
-    sorted_low = low[order, 0]
-    for position, a in enumerate(order.tolist()):
-        if not len(members[a]):
-            continue
-        end = len(order) if not finite(best) else int(np.searchsorted(sorted_low, high[a, 0] + best, side="left"))
-        others = order[position + 1:end]
-        if not len(others):
-            continue
-        gaps = box_gap(a, others)
-        for k in np.argsort(gaps, kind="stable").tolist():
-            if gaps[k] >= best:
-                break
-            b = int(others[k])
-            edges_a = near(members[a], low[b], high[b], best)
-            edges_b = near(members[b], low[a], high[a], best)
-            points_a = np.concatenate((starts[edges_a], ends[edges_a]))
-            points_b = np.concatenate((starts[edges_b], ends[edges_b]))
-            best = min(best, _distance(points_a, starts[edges_b], ends[edges_b]),
-                       _distance(points_b, starts[edges_a], ends[edges_a]))
-    return best if finite(best) else None
+    if not len(border):
+        return None
+    island_of = data.island[data.face_of[border]].astype(np.int64)
+    starts = data.uvs[border].astype(np.float64)
+    ends = data.uvs[data.nxt[border]].astype(np.float64)
+    first, last, island, longest = _pieces(starts, ends, island_of)
+    half = 0.5 * longest
+    keyed = np.column_stack((np.concatenate((starts, ends)), np.concatenate((island_of, island_of)).astype(np.float64)))
+    unique: Floats = np.unique(keyed, axis=0)  # each border corner once
+    points, point_island = unique[:, :2], unique[:, 2].astype(np.int64)
+    span = float(np.ptp(np.concatenate((points, first, last)), axis=0).max())
+    cell = max(4.0 * half, 1e-6 * span, 1e-12)
+    while True:
+        best = _grid_pass(points, point_island, first, last, island, cell)
+        if best + half <= cell * (1.0 - 1e-6) or cell > span:
+            return best if finite(best) else None
+        cell = (best + half) * 1.01 if finite(best) else cell * 4.0
 
 
 @returns("uv_map", "islands", "min_gap_texels", "utilization", optional=("warning",))

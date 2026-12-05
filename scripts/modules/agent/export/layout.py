@@ -13,8 +13,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -57,17 +58,68 @@ def _gather(objects: object) -> list[bpy.types.Object]:
     return [found[name] for name in sorted(found)]
 
 
+def _own_mesh(obj: bpy.types.Object) -> bool:
+    """Whether ``obj`` is a mesh of its own, not a LOD level, collision hull or socket (which
+    ``export_asset`` exports with the mesh they belong to)."""
+    if obj.type != 'MESH' or obj.data is None or any(record(obj, key) is not None for key in _HELPERS):
+        return False
+    lod = record(obj, "agent_lod")
+    return lod is None or int(lod.get("level", 0)) == 0
+
+
 def _asset(obj: bpy.types.Object) -> str | None:
     """What ``obj`` places: the collection it instances, else its mesh; None for anything else
     (cameras, lights, empties, LOD levels, collision hulls, sockets)."""
     if obj.instance_type == 'COLLECTION' and obj.instance_collection is not None:
         return obj.instance_collection.name
-    if obj.type != 'MESH' or obj.data is None or any(record(obj, key) is not None for key in _HELPERS):
+    if not _own_mesh(obj):
         return None
-    lod = record(obj, "agent_lod")
-    if lod is not None and int(lod.get("level", 0)) != 0:
-        return None
+    assert obj.data is not None
     return obj.data.name
+
+
+def _placed(obj: bpy.types.Object) -> Floats:
+    """Where ``obj`` puts its asset, as a 4 x 4 world matrix: its own, or for a collection instance,
+    its own after the collection's instance offset (Blender draws the collection's objects moved
+    back by it, and the asset's own export keeps them where they stand)."""
+    world = np.array(obj.matrix_world, dtype=np.float64)
+    if obj.instance_type == 'COLLECTION' and obj.instance_collection is not None:
+        offset = np.identity(4)
+        offset[:3, 3] = -np.array(obj.instance_collection.instance_offset, dtype=np.float64)
+        world = world @ offset
+    return world
+
+
+def _default_name(obj: bpy.types.Object) -> str:
+    """The name ``export_asset`` gives by default to an export of what ``obj`` places: for a mesh,
+    ``obj`` itself; for a collection instance, the collection's objects (its first mesh object)."""
+    raw = obj.name
+    if obj.instance_type == 'COLLECTION' and obj.instance_collection is not None:
+        meshes = [o for o in obj.instance_collection.all_objects if _own_mesh(o)]
+        raw = meshes[0].name if meshes else obj.instance_collection.name
+    for prefix in ("SM_", "SK_"):
+        raw = raw.removeprefix(prefix)
+    return bpy.path.clean_name(raw)
+
+
+def _export_names(names: object, owners: Mapping[str, bpy.types.Object]) -> dict[str, str]:
+    """Each asset's export name: ``names``' if given, else ``_default_name`` of its first placing
+    object (by name)."""
+    if names is None:
+        names = {}
+    if not isinstance(names, Mapping):
+        raise TypeError(f"names must map assets to the names they were exported under, not {shown(names)}")
+    given = cast(Mapping[object, object], names)
+    out: dict[str, str] = {}
+    for asset, export_name in given.items():
+        if not isinstance(asset, str) or asset not in owners:
+            raise ValueError(f"names gives {shown(asset)}, which the layout does not place (its assets: "
+                             f"{', '.join(sorted(owners))})")
+        if not isinstance(export_name, str) or not export_name.strip() or not bpy.path.clean_name(
+                export_name).strip("_"):
+            raise ValueError(f"names[{asset!r}] must be the name {asset!r} was exported under, not {shown(export_name)}")
+        out[asset] = bpy.path.clean_name(export_name)
+    return {asset: out.get(asset) or _default_name(owner) for asset, owner in sorted(owners.items())}
 
 
 def _quaternion(rotation: Floats) -> list[float]:
@@ -93,12 +145,11 @@ def _quaternion(rotation: Floats) -> list[float]:
     return [float(v) for v in values]
 
 
-def _transform(obj: bpy.types.Object, target: str) -> dict[str, list[float]]:
-    """``obj``'s world transform in ``target``'s axes and units: location, rotation (x, y, z, w)
+def _transform(world: Floats, target: str) -> dict[str, list[float]]:
+    """The world matrix ``world`` in ``target``'s axes and units: location, rotation (x, y, z, w)
     and scale. A mirroring transform keeps a proper rotation with every scale negated."""
     engine = to_engine(target)
     axes = engine / float(EXPORT_SETTINGS[target]["per_meter"])
-    world = np.array(obj.matrix_world, dtype=np.float64)
     linear = axes @ world[:3, :3] @ axes.T
     scale = np.linalg.norm(linear, axis=0)
     scale[scale == 0.0] = 1.0
@@ -109,21 +160,37 @@ def _transform(obj: bpy.types.Object, target: str) -> dict[str, list[float]]:
             "scale": [float(s) for s in scale]}
 
 
-def _cell(obj: bpy.types.Object, size: float) -> list[int]:
-    """The grid cell of ``obj``'s origin on Blender's ground plane: floor(x / size), floor(y / size)."""
-    x, y = obj.matrix_world.translation.x, obj.matrix_world.translation.y
-    return [math.floor(x / size), math.floor(y / size)]
+def _cell(world: Floats, size: float) -> list[int]:
+    """The grid cell of the world matrix ``world``'s origin on Blender's ground plane:
+    floor(x / size), floor(y / size)."""
+    return [math.floor(float(world[0, 3]) / size), math.floor(float(world[1, 3]) / size)]
 
 
-def _write(path: Path, text: str) -> None:
-    """``text`` written to ``path`` whole (a temporary file beside it, then renamed)."""
-    handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+def _write(files: Sequence[tuple[Path, str]]) -> None:
+    """Each (path, text) of ``files`` written whole, or none: every text goes to a temporary file
+    beside its path first, then each is renamed into place, the last named last (the layout
+    after its script). Folders made for them are removed again on failure."""
+    folder = files[0][0].parent
+    made: Path | None = None  # the outermost folder this call makes
+    for candidate in (folder, *folder.parents):
+        if candidate.exists():
+            break
+        made = candidate
+    temporaries: list[Path] = []
     try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            _ = stream.write(text)
-        os.replace(temporary, path)
+        folder.mkdir(parents=True, exist_ok=True)
+        for path, text in files:
+            handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+            temporaries.append(Path(temporary))
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                _ = stream.write(text)
+        for (path, _text), temporary in zip(files, temporaries, strict=True):
+            os.replace(temporary, path)
     except BaseException:
-        Path(temporary).unlink(missing_ok=True)
+        for temporary in temporaries:
+            temporary.unlink(missing_ok=True)
+        if made is not None:
+            shutil.rmtree(made, ignore_errors=True)
         raise
 
 
@@ -132,7 +199,8 @@ def _write(path: Path, text: str) -> None:
          nested={"units": ("per_meter",), "assets": ("*",), "placements": ("asset", "transform", "cell"),
                  "cells": ("cell", "origin"), "content": ("*",)})
 def export_layout(objects_or_collection: Sequence[bpy.types.Object] | bpy.types.Collection, filepath: str, *,
-                  target: str = "UE5", cell_size: float = 128.0) -> dict[str, Any]:
+                  target: str = "UE5", cell_size: float = 128.0,
+                  names: Mapping[str, str] | None = None) -> dict[str, Any]:
     """
     Write where each instance of each asset goes, for ``target``: the JSON file ``filepath``
     (``AGENT_LAYOUT``) and, for UE5, the Unreal Editor script ``import_<stem>.py`` beside it, which
@@ -142,20 +210,28 @@ def export_layout(objects_or_collection: Sequence[bpy.types.Object] | bpy.types.
     An object places an asset when it instances a collection (the asset is the collection's
     name) or is a mesh (the asset is its mesh's name, so linked duplicates are one asset); other
     objects, LOD levels, collision hulls and sockets are skipped. A collection gives every object
-    in it and its children.
+    in it and its children. A collection instance places its collection's objects where Blender
+    shows them: at the instance's transform after the collection's instance offset.
 
     :param filepath: The ``.json`` file to write (its folder is made; a file there is replaced).
     :param target: ``UE5``, ``UNITY`` or ``GODOT``.
     :param cell_size: The grid's cell width in metres (Blender units) on Blender's ground plane.
+    :param names: For UE5, the name each asset was exported under (``export_asset``'s ``name``),
+        by asset; an asset not named gets ``export_asset``'s default for its objects: its first
+        placing object's name (by name), or for a collection its first mesh object's, less an
+        ``SM_``/``SK_`` prefix.
     :return: The file's contents: {"format", "target", "units": {"per_meter"}, "cell_size",
         "assets": {asset: count}, "placements": [{"asset", "transform": {"location", "rotation":
         quaternion (x, y, z, w), "scale"} in the engine's axes and units, "cell": [x, y]}],
         "cells": [{"cell", "origin": its corner in the engine}], "skipped": names, "content"
         (UE5): {asset: the static mesh path its own export's import script makes,
-        ``/Game/<asset>/SM_<asset>``}}, with "filepath" and, for UE5, "script".
+        ``/Game/<name>/SM_<name>`` for the name it was exported under}}, with "filepath" and, for
+        UE5, "script". Both files are written, or neither changes.
 
-    :raises TypeError: For objects that are neither a collection nor a list of objects.
-    :raises ValueError: For a bad target, cell size or file path, or nothing to place.
+    :raises TypeError: For objects that are neither a collection nor a list of objects, or
+        ``names`` that is not a mapping.
+    :raises ValueError: For a bad target, cell size or file path, a name for an asset the layout
+        does not place or an empty one, or nothing to place.
     """
     if not isinstance(cast(object, target), str) or target.upper() not in TARGETS:
         raise ValueError(f"target must be one of {', '.join(TARGETS)}, not {shown(target)}")
@@ -169,14 +245,18 @@ def export_layout(objects_or_collection: Sequence[bpy.types.Object] | bpy.types.
     objects = _gather(objects_or_collection)
     placements: list[dict[str, Any]] = []
     skipped: list[str] = []
+    owners: dict[str, bpy.types.Object] = {}
     for obj in objects:
         asset = _asset(obj)
         if asset is None:
             skipped.append(obj.name)
             continue
-        placements.append({"asset": asset, "transform": _transform(obj, target), "cell": _cell(obj, size)})
+        _ = owners.setdefault(asset, obj)  # objects come by name: the first by name
+        world = _placed(obj)
+        placements.append({"asset": asset, "transform": _transform(world, target), "cell": _cell(world, size)})
     if not placements:
         raise ValueError("nothing to place: give mesh objects or collection instances")
+    export_names = _export_names(names, owners) if target == "UE5" else {}
     assets: dict[str, int] = {}
     for placement in placements:
         assets[placement["asset"]] = assets.get(placement["asset"], 0) + 1
@@ -191,15 +271,16 @@ def export_layout(objects_or_collection: Sequence[bpy.types.Object] | bpy.types.
         "skipped": skipped,
     }
     if target == "UE5":
-        layout["content"] = {asset: f"/Game/{bpy.path.clean_name(asset)}/SM_{bpy.path.clean_name(asset)}"
+        layout["content"] = {asset: f"/Game/{export_names[asset]}/SM_{export_names[asset]}"
                              for asset in layout["assets"]}
     stem = bpy.path.clean_name(path.stem)
     script = path.with_name(f"import_{stem}.py") if target == "UE5" else None
-    text = layout_script(layout, path.name, stem) if script is not None else None
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _write(path, json.dumps(layout, indent=2))
+    files: list[tuple[Path, str]] = []
+    if script is not None:
+        files.append((script, layout_script(layout, path.name, stem)))
+    files.append((path, json.dumps(layout, indent=2)))
+    _write(files)
     result = {**layout, "filepath": str(path)}
-    if script is not None and text is not None:
-        _write(script, text)
+    if script is not None:
         result["script"] = str(script)
     return result
