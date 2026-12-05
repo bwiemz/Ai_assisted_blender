@@ -31,6 +31,7 @@ from mathutils import Vector
 
 from .._numbers import number, shown
 from .._uvproject import world_aligned
+from ..parts import assign, check_name, stamp
 from ..schema import suggest
 from ..shapes import arch, railing
 from ..shapes.core import Grid, Layout, add_grid, name_arg
@@ -331,6 +332,29 @@ def _curtain_wall(b: _Builder, cell: Cell) -> None:
                 b.front(pane0, pane1, z0 + _TRANSOM, z1 - _TRANSOM, 0.0, "glass")
 
 
+#: The part (``agent.parts``) of a terminal's faces that are not wall: the rest are ``trim``.
+_PARTS = {"WINDOW": "window", "ARCH_WINDOW": "window", "BAY_WINDOW": "window", "CURTAIN_WALL": "window",
+          "SHOPFRONT": "window", "DOOR": "door", "CORNICE": "cornice", "BALCONY": "balcony"}
+
+
+def _stamp_parts(obj: bpy.types.Object, cells: Sequence[Cell], part: str | None) -> None:
+    """Every face in a part: ``part`` when given, else ``wall`` for the wall slot and the cell's own part."""
+    if part is not None:
+        _ = stamp(obj, part)
+        return
+    mesh = cast(bpy.types.Mesh, obj.data)
+    count = len(mesh.polygons)
+    owner = np.zeros(count, dtype=np.int32)
+    found = next(a for a in mesh.attributes if a.name == CELL_ATTRIBUTE)
+    assert isinstance(found, bpy.types.IntAttribute)
+    found.data.foreach_get("value", owner)
+    slot = np.zeros(count, dtype=np.int32)
+    mesh.polygons.foreach_get("material_index", slot)
+    wall = SLOTS.index("wall")
+    _ = assign(obj, ["wall" if s == wall else _PARTS.get(cells[c].rule, "trim")
+                     for c, s in zip(owner.tolist(), slot.tolist(), strict=True)])
+
+
 _TERMINALS: dict[str, Callable[[_Builder, Cell], None]] = {
     "WALL": _wall, "WINDOW": _window, "DOOR": _door, "ARCH_WINDOW": _arch_window, "BAY_WINDOW": _bay_window,
     "CORNICE": _cornice, "BALCONY": _balcony, "SHOPFRONT": _shopfront, "PILLAR": _pillar, "SIGN": _sign,
@@ -350,7 +374,7 @@ def _floors(cells: Sequence[Cell], floor_rules: Sequence[str]) -> int:
 
 
 def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VICTORIAN", seed: int = 0,
-           name: str = "Facade") -> bpy.types.Object:
+           name: str = "Facade", part: str | None = None) -> bpy.types.Object:
     """
     Build a facade: ``style``'s rules evaluated over ``width`` x ``height`` (``building.evaluate``),
     every terminal cell built as mesh. The object stands in the XZ plane, its bottom-left corner
@@ -367,7 +391,9 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
 
     The mesh has material slots ``SLOTS`` (wall, trim, glass, frame, sign, with materials
     ``AgentFacade_<slot>`` made once and shared), flat faces, world-aligned UVs at 512 px/m (of a
-    2048 texture) in ``UVMap``, the face int attribute ``facade_cell`` and ``obj["agent_facade"]``
+    2048 texture) in ``UVMap``, parts (``agent.parts``: ``wall`` for the wall slot, else ``window``,
+    ``door``, ``cornice``, ``balcony`` or ``trim`` by the cell's terminal), the face int attribute
+    ``facade_cell`` and ``obj["agent_facade"]``
     (JSON): ``{"style", "seed", "width", "height", "floors", "cells": [{"rule", "x", "y", "w", "h",
     "path"}]}``, ``floors`` counting the style's ``floor_rules``.
 
@@ -377,6 +403,7 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
         ``name``, ``floor_height``, ``floor_rules`` and ``corner``).
     :param seed: Picks the rules' ``choose`` options.
     :param name: The object's name; Blender adds ``.001`` if it is taken.
+    :param part: One part (``agent.parts``) for every face instead of the parts by terminal.
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For an unknown style, rule or terminal argument, sizes the rules cannot
@@ -388,6 +415,7 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
     chosen = resolve(style)
     style_name, rules, start, floor_rules = chosen.name, chosen.rules, chosen.start, chosen.floor_rules
     label = name_arg(name)
+    own_part = None if part is None else check_name(part)
     cells = evaluate(rules, start, wide, tall, seed=seed)
     for cell in cells:
         unknown = sorted(set(cell.args) - set(_TERMINAL_ARGS.get(cell.rule, ())))
@@ -424,6 +452,7 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
         try:
             bpy.context.collection.objects.link(obj)  # refused when the active collection is linked from a library
             obj[RECORD] = record
+            _stamp_parts(obj, cells, own_part)
         except BaseException:
             bpy.data.objects.remove(obj)
             bpy.data.meshes.remove(mesh)

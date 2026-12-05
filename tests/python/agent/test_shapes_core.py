@@ -16,7 +16,7 @@ from typing import Any, override
 
 import bpy
 import numpy as np
-from agent import health, shapes, uv
+from agent import health, parts, shapes, uv
 
 DIAMOND = [(0.1, 0.0), (0.0, 0.1), (-0.1, 0.0), (0.0, -0.1)]
 VASE = [(0.3, 0.0), (0.4, 0.3), (0.25, 0.6), (0.3, 0.8)]
@@ -322,7 +322,8 @@ class ShapesCoreTest(unittest.TestCase):
             same = shapes.rebuild(obj, radius=0.2)
         self.assertIs(same, obj)
         self.assertTrue(any("Grip" in str(w.message) for w in caught))
-        self.assertEqual(len(obj.vertex_groups), 0)
+        # The user's groups go; the part's (``agent.parts``) is stamped anew.
+        self.assertEqual([g.name for g in obj.vertex_groups], [f"{parts.GROUP_PREFIX}tube"])
         self.assertEqual([m.name for m in obj.data.materials], ["Metal"])  # pyright: ignore[reportAttributeAccessIssue, reportOptionalMemberAccess]
         self.assertEqual([(m.name, m.type) for m in obj.modifiers], [("Bevel", 'BEVEL')])
         self.assertEqual(obj.location[:], (1.0, 2.0, 3.0))

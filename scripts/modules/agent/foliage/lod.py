@@ -508,6 +508,7 @@ def _reduced(
         "leaf_atlas": tuple(info["leaf_atlas"]),
         "junction_blend": bool(info["junction_blend"]),
         "crown_normals": bool(info["crown_normals"]),
+        "part": str(info.get("part", "")) or None,
     }
     rungs = _rungs(info, skeleton, aggressive)
     built: dict[int, tuple[bpy.types.Object, int]] = {}

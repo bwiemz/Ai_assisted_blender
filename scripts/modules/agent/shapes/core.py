@@ -41,6 +41,7 @@ import numpy.typing as npt
 from mathutils import Vector, geometry
 
 from .._numbers import number, real, whole
+from ..parts import GROUP_PREFIX, check_name, stamp
 
 Array = npt.NDArray[np.float64]
 
@@ -344,7 +345,12 @@ def add_grid(bm: bmesh.types.BMesh, grid: Grid, layout: Layout, uv_scale: float,
 
 
 def finish(bm: bmesh.types.BMesh, *, name: str, builder_name: str, args: Mapping[str, Any]) -> bpy.types.Object:
-    """``bm`` as a new mesh object in the active collection, its arguments in ``agent_shape``."""
+    """
+    ``bm`` as a new mesh object in the active collection, its arguments in ``agent_shape``, every
+    face in part ``args["part"]`` (``agent.parts``), or ``builder_name`` when that is None.
+    """
+    given = args.get("part")
+    own_part = builder_name if given is None else check_name(given)
     record = json.dumps({"builder": builder_name, "args": stored(dict(args))})
     mesh = bpy.data.meshes.new(name)
     try:
@@ -357,6 +363,7 @@ def finish(bm: bmesh.types.BMesh, *, name: str, builder_name: str, args: Mapping
     try:
         bpy.context.collection.objects.link(obj)  # refused when the active collection is linked from a library
         obj["agent_shape"] = record
+        _ = stamp(obj, own_part)
     except BaseException:
         bpy.data.objects.remove(obj)
         bpy.data.meshes.remove(mesh)
@@ -513,7 +520,8 @@ def sweep_rows(profile: Array, line: Array, closed_path: bool, *, twist: float =
 
 @builder
 def loft(sections: Sequence[Sequence[Sequence[float]]], *, closed: bool = True, cap: str | None = "NGON",
-         name: str = "Loft", uv_scale: float = 1.0, smooth_angle: float = 30.0) -> bpy.types.Object:
+         name: str = "Loft", uv_scale: float = 1.0, smooth_angle: float = 30.0,
+         part: str | None = None) -> bpy.types.Object:
     """
     A surface through ``sections`` in order: quads between each section's points and the next's.
     Closed sections make faces that point out. An open sheet (``closed=False``) faces the cross
@@ -528,6 +536,8 @@ def loft(sections: Sequence[Sequence[Sequence[float]]], *, closed: bool = True, 
         over for an odd count) or None.
     :param uv_scale: UVs are metres times this: u round the sections, v from one to the next.
     :param smooth_angle: Section corners turning more than this (degrees) are sharp edges.
+    :param part: The part (``agent.parts``) every face is in; default ``loft``, the builder's
+        name.
     :return: The new object, in the active collection.
     :raises ValueError: For fewer than 2 sections, sections of different point counts (naming
         them) or other bad values.
@@ -549,7 +559,7 @@ def loft(sections: Sequence[Sequence[Sequence[float]]], *, closed: bool = True, 
         raise ValueError(f"sections have {', '.join(map(str, counts))} points: give each the same number")
     grid = Grid(np.stack(rings), closed_profile=is_closed, closed_path=False, cap=kind if is_closed else None)
     return build([grid], name=label, builder_name="loft", uv_scale=scale, smooth_angle=angle,
-                 args={"sections": rings, "closed": is_closed, "cap": kind, "name": label, "uv_scale": scale,
+                 args={"part": part, "sections": rings, "closed": is_closed, "cap": kind, "name": label, "uv_scale": scale,
                        "smooth_angle": angle})
 
 
@@ -579,7 +589,8 @@ def _scale(value: object, count: int, arg: str, *, repeated: bool = False) -> Ar
 def sweep(profile: Sequence[Sequence[float]], path: Sequence[Sequence[float]] | bpy.types.Object, *,
           closed_profile: bool = True, closed_path: bool = False, twist: float = 0.0,
           scale: float | Sequence[float] = 1.0, up: Sequence[float] | None = None, cap: str | None = "NGON",
-          name: str = "Sweep", uv_scale: float = 1.0, smooth_angle: float = 30.0) -> bpy.types.Object:
+          name: str = "Sweep", uv_scale: float = 1.0, smooth_angle: float = 30.0,
+          part: str | None = None) -> bpy.types.Object:
     """
     A 2D profile swept along a path.
 
@@ -602,6 +613,8 @@ def sweep(profile: Sequence[Sequence[float]], path: Sequence[Sequence[float]] | 
     :param cap: Close the ends (closed profile, open path): "NGON", "FAN", "QUAD" or None.
     :param uv_scale: UVs are metres times this: u round the profile, v along the path.
     :param smooth_angle: Profile corners turning more than this (degrees) are sharp edges.
+    :param part: The part (``agent.parts``) every face is in; default ``sweep``, the builder's
+        name.
     :return: The new object, in the active collection.
     :raises TypeError: For a path that is neither points nor a curve object.
     :raises ValueError: For a path of fewer than 2 points or two in the same place, a profile of
@@ -633,7 +646,7 @@ def sweep(profile: Sequence[Sequence[float]], path: Sequence[Sequence[float]] | 
     grid = Grid(rows, closed_profile=is_closed, closed_path=is_closed_path,
                 cap=kind if is_closed and not is_closed_path else None)
     return build([grid], name=label, builder_name="sweep", uv_scale=uvs, smooth_angle=angle,
-                 args={"profile": shape, "path": path if isinstance(path, bpy.types.Object) else line,
+                 args={"part": part, "profile": shape, "path": path if isinstance(path, bpy.types.Object) else line,
                        "closed_profile": is_closed, "closed_path": flag(closed_path, "closed_path"), "twist": turn,
                        "scale": float(sizes[0]) if real(scale) else sizes, "up": direction, "cap": kind,
                        "name": label, "uv_scale": uvs, "smooth_angle": angle})
@@ -642,7 +655,8 @@ def sweep(profile: Sequence[Sequence[float]], path: Sequence[Sequence[float]] | 
 @builder
 def lathe(profile: Sequence[Sequence[float]], *, segments: int = 32, angle: float = 360.0, axis: str = "Z",
           cap: str | None = "FAN", name: str = "Lathe", uv_scale: float = 1.0,
-          smooth_angle: float = 30.0) -> bpy.types.Object:
+          smooth_angle: float = 30.0,
+          part: str | None = None) -> bpy.types.Object:
     """
     A profile turned about an axis through the origin.
 
@@ -656,6 +670,8 @@ def lathe(profile: Sequence[Sequence[float]], *, segments: int = 32, angle: floa
     :param cap: Close the profile's open ends (full turns only): "NGON", "FAN", "QUAD" or None.
     :param uv_scale: UVs are metres times this: u along the profile, v round the axis.
     :param smooth_angle: Profile corners turning more than this (degrees) are sharp edges.
+    :param part: The part (``agent.parts``) every face is in; default ``lathe``, the builder's
+        name.
     :return: The new object, in the active collection.
     :raises ValueError: For a negative radius, fewer than 3 segments, an angle outside 0-360 or
         other bad values.
@@ -681,14 +697,15 @@ def lathe(profile: Sequence[Sequence[float]], *, segments: int = 32, angle: floa
     grid = Grid(rows, closed_profile=full, closed_path=ring_closed, cap=kind if full and not ring_closed else None,
                 lathe=np.array({"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}[str(about)]))
     return build([grid], name=label, builder_name="lathe", uv_scale=uvs, smooth_angle=sharp,
-                 args={"profile": shape, "segments": steps, "angle": turn, "axis": about, "cap": kind, "name": label,
+                 args={"part": part, "profile": shape, "segments": steps, "angle": turn, "axis": about, "cap": kind, "name": label,
                        "uv_scale": uvs, "smooth_angle": sharp})
 
 
 @builder
 def tube(path: Sequence[Sequence[float]] | bpy.types.Object, radius: float | Sequence[float], *, sides: int = 12,
          closed_path: bool = False, cap: str | None = "FAN", name: str = "Tube",
-         uv_scale: float = 1.0) -> bpy.types.Object:
+         uv_scale: float = 1.0,
+         part: str | None = None) -> bpy.types.Object:
     """
     A round tube along a path (a ``sweep`` of a circle), its radius one number or one per path
     point.
@@ -699,6 +716,8 @@ def tube(path: Sequence[Sequence[float]] | bpy.types.Object, radius: float | Seq
     :param closed_path: The path's last point joins its first (a ring).
     :param cap: Close the ends (open path): "NGON", "FAN", "QUAD" or None.
     :param uv_scale: UVs are metres times this: u round the tube, v along it.
+    :param part: The part (``agent.parts``) every face is in; default ``tube``, the builder's
+        name.
     :return: The new object, in the active collection.
     :raises ValueError: For a radius that is not over 0 or not one per point, fewer than 3 sides,
         a path of fewer than 2 points, or other bad values.
@@ -719,7 +738,7 @@ def tube(path: Sequence[Sequence[float]] | bpy.types.Object, radius: float | Seq
     grid = Grid(rows, closed_profile=True, closed_path=is_closed_path, cap=None if is_closed_path else kind,
                 round_profile=True)
     return build([grid], name=label, builder_name="tube", uv_scale=uvs, smooth_angle=30.0,
-                 args={"path": path if isinstance(path, bpy.types.Object) else line,
+                 args={"part": part, "path": path if isinstance(path, bpy.types.Object) else line,
                        "radius": float(sizes[0]) if real(radius) else sizes, "sides": count,
                        "closed_path": flag(closed_path, "closed_path"), "cap": kind, "name": label, "uv_scale": uvs})
 
@@ -770,7 +789,8 @@ def rebuild(obj: bpy.types.Object, **changes: Any) -> bpy.types.Object:
                          f"{', '.join(sorted(accepted))}")
     args = {k: _restored(v, k) for k, v in cast(dict[str, Any], entry.get("args", {})).items()}
     args.update(changes)
-    groups = [group.name for group in obj.vertex_groups]  # their names live on the mesh being replaced
+    # Their names live on the mesh being replaced; the parts' groups come back with the new mesh.
+    groups = [group.name for group in obj.vertex_groups if not group.name.startswith(GROUP_PREFIX)]
     made = function(**args)
     old = obj.data
     new = made.data

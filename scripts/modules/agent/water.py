@@ -26,6 +26,7 @@ import numpy.typing as npt
 
 from ._numbers import number, shown
 from .checkpoint import RolledBack, transaction
+from .parts import check_name, stamp
 from .terrain import Heightfield, flow_map, masks
 from .texture._png import write_png
 
@@ -246,7 +247,8 @@ def _strip(course: Floats, surface: Floats, width: float, label: str) -> bpy.typ
 
 
 def river(hf: Heightfield, *, threshold: float = 0.6, width: float = 6.0, depth: float = 0.5,
-          name: str = "River", out_dir: str | None = None) -> tuple[bpy.types.Object, dict[str, str]]:
+          name: str = "River", out_dir: str | None = None, part: str = "water",
+          ) -> tuple[bpy.types.Object, dict[str, str]]:
     """
     A river on ``hf``: its course, a water surface along it, and its textures.
 
@@ -271,15 +273,17 @@ def river(hf: Heightfield, *, threshold: float = 0.6, width: float = 6.0, depth:
     :param depth: The water's depth over the ground along the course, metres, 0 or more.
     :param name: The object's and mesh's name; Blender adds ``.001`` and so on when taken.
     :param out_dir: The textures' folder (made if missing); default Blender's temporary folder.
+    :param part: The part (``agent.parts``) every face is in.
     :return: The new object in the active collection (``obj["agent_river"]`` = {"width",
         "depth", "threshold", "flow", "shore", "course": [x, y, z] per point}) and {"flow":
         path, "shore": path}.
     :raises TypeError: If ``hf`` is not a ``terrain.Heightfield``.
-    :raises ValueError: For settings out of range, an empty name or out_dir, or no river (no
-        course falling over 3 cells or more).
+    :raises ValueError: For settings out of range, an empty name or out_dir, a part name that is
+        not one, or no river (no course falling over 3 cells or more).
     """
     if not isinstance(cast(object, hf), Heightfield):
         raise TypeError(f"hf must be a Heightfield, not {shown(hf)}")
+    own_part = check_name(part)
     level = number(threshold, "threshold", low=0.0, high=1.0)
     across = number(width, "width", low=0.0, above=True)
     deep = number(depth, "depth", low=0.0)
@@ -302,6 +306,7 @@ def river(hf: Heightfield, *, threshold: float = 0.6, width: float = 6.0, depth:
             mesh = _strip(course, surface, across, label)
             obj = bpy.data.objects.new(label, mesh)
             bpy.context.collection.objects.link(obj)
+            _ = stamp(obj, own_part)
             stem = bpy.path.clean_name(obj.name)
             folder.mkdir(parents=True, exist_ok=True)
             staging = Path(tempfile.mkdtemp(prefix=".agent_river_", dir=folder))

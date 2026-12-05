@@ -25,6 +25,7 @@ import numpy as np
 from mathutils import Matrix
 
 from .._numbers import number, whole
+from ..parts import check_name, stamp
 from ..shapes import roof as shapes_roof
 from ..shapes.core import choice, name_arg
 from ._plan import (
@@ -201,7 +202,7 @@ def _flat(faces: Faces, corners: Floats, base: float, cap: float) -> None:
 
 def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: float | None = None,
          style: str | Mapping[str, Any] = "VICTORIAN", roof: str = "FLAT", seed: int = 0,
-         name: str = "Building") -> bpy.types.Collection:
+         name: str = "Building", part: str | None = None) -> bpy.types.Collection:
     """
     Build a building on a footprint: a ``facade`` on each side (its x along the side, its face
     out), the sides' ends meeting at the footprint's corners; the style's corner dressing (quoins
@@ -222,6 +223,8 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
     :param seed: Seeds each side's facade (each side gets its own).
     :param name: The collection's name; Blender adds ``.001`` if it is taken. Its objects are
         ``<collection>_facade_<side>``, ``<collection>_roof`` and ``<collection>_corners``.
+    :param part: One part (``agent.parts``) for every face of every object; by default the
+        facades' own parts, ``roof`` on the roof and ``trim`` on the corners.
     :return: A new collection, in the active collection, holding the building's objects, with
         ``BUILDING_RECORD``: ``{"footprint", "level", "floors", "floor_height", "height", "style",
         "roof", "seed"}``.
@@ -233,6 +236,7 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
     """
     corners, level = outline_of(footprint)
     count = whole(floors, "floors", low=1, high=_MOST_FLOORS)
+    own_part = None if part is None else check_name(part)
     chosen = resolve(style)
     kind = cast(str, choice(roof, "roof", ROOF_KINDS))
     if floor_height is None:
@@ -280,17 +284,19 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
             except BaseException:
                 faces.free()
                 raise
-            created.append(faces.finish(f"{prefix}_roof", [*slot_materials(made_materials)[:2], *roofing], collection))
+            deck = faces.finish(f"{prefix}_roof", [*slot_materials(made_materials)[:2], *roofing], collection)
+            created.append(deck)
+            _ = stamp(deck, own_part or "roof")
         else:
             outline = [(float(x), float(y), level + top) for x, y in corners]
             covering = adopt(shapes_roof(outline, kind=kind, overhang=_OVERHANG[kind], name=f"{prefix}_roof",
-                                         uv_scale=TEXEL_DENSITY / TEXTURE_SIZE))
+                                         uv_scale=TEXEL_DENSITY / TEXTURE_SIZE, part=own_part or "roof"))
             cast(bpy.types.Mesh, covering.data).materials.append(roofing[0])
         placed: list[bpy.types.Object] = []
         for k in range(len(corners)):
             a, b = corners[k], corners[(k + 1) % len(corners)]
             side = adopt(facade(float(np.linalg.norm(b - a)), top + cap, style=sides, seed=seeds.randrange(2**31),
-                                name=f"{prefix}_facade_{k}"))
+                                name=f"{prefix}_facade_{k}", part=own_part))
             side.matrix_world = _placed(a, b, level)
             placed.append(side)
         dressing = Faces()
@@ -303,7 +309,9 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
             dressing.free()
             raise
         if len(dressing.bm.faces):
-            created.append(dressing.finish(f"{prefix}_corners", slot_materials(made_materials)[:2], collection))
+            dressed = dressing.finish(f"{prefix}_corners", slot_materials(made_materials)[:2], collection)
+            created.append(dressed)
+            _ = stamp(dressed, own_part or "trim")
         else:
             dressing.free()
         collection[BUILDING_RECORD] = json.dumps({

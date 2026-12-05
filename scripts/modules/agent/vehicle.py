@@ -32,6 +32,7 @@ from ._numbers import as_float, finite, number, real, shown
 from ._result import returns
 from .checkpoint import RolledBack, transaction
 from .dressing import _components  # pyright: ignore[reportPrivateUsage] (the package's one union of linked items)
+from .parts import assign, check_name, stamp
 from .rig.builder import (
     _editing,  # pyright: ignore[reportPrivateUsage] (the rig builder's Edit mode)
     _object_mode,  # pyright: ignore[reportPrivateUsage] (and its Object mode)
@@ -356,7 +357,8 @@ def _hinge(door: bpy.types.Object, ahead: Floats, right: Floats, middle: float) 
 
 
 def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, doors: Sequence[bpy.types.Object] = (),
-        forward: Sequence[float] = (0.0, -1.0, 0.0), name: str | None = None) -> bpy.types.Object:
+        forward: Sequence[float] = (0.0, -1.0, 0.0), name: str | None = None,
+        part: str | None = None) -> bpy.types.Object:
     """
     Rig a vehicle for an engine's wheeled-vehicle setup: an armature with ``root`` on the ground
     under the vehicle's middle, ``body`` at its middle, ``wheel_<slot>`` at each wheel's centre
@@ -369,7 +371,9 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
     mesh other objects use too (a linked duplicate) is given its own copy first, since weights
     live on the mesh; what is not rigged keeps the shared one. The armature
     takes the parts' common parent and faces ``forward`` in its own space, so ``report`` gives
-    the same numbers wherever the vehicle stands.
+    the same numbers wherever the vehicle stands. Each face is put in a part (``agent.parts``,
+    replacing the parts it had) named for its bone: ``body``, ``door_<i>``, and ``wheel_f_L``,
+    ``wheel_r_R`` and so on for ``wheel_FL``, ``wheel_RR`` (part names end in ``_L`` or ``_R``).
 
     :param body: The vehicle, as ``find_wheels`` takes it.
     :param wheels: As ``find_wheels`` gives them; found when None. ``[]`` rigs a vehicle without
@@ -378,12 +382,14 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
     :param forward: As for ``find_wheels``.
     :param name: The armature's name; ``<body>_Rig`` by default (the largest part not a wheel or
         door), numbered the Blender way if taken.
+    :param part: Put every face in this one part instead.
     :return: The armature object, in the body's collection.
     :raises TypeError: For ``body``, ``wheels`` or ``doors`` of the wrong kind.
     :raises ValueError: For an unknown name, no mesh, no wheels found (pass ``wheels=[]`` for a
         vehicle without), a wheel holding no loose part, bad wheel values, a door that is a wheel,
-        a bad ``forward`` or ``name``. Nothing is changed then.
+        a bad ``forward``, ``name`` or ``part``. Nothing is changed then.
     """
+    own_part = None if part is None else check_name(part)
     parts = _meshes(_objects(body, "body"))
     if not parts:
         raise ValueError(f"body holds no mesh: give the vehicle's mesh or parts, not {shown(body)}")
@@ -421,14 +427,14 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
             own[names[obj.name]] = list(range(len(cast(bpy.types.Mesh, obj.data).vertices)))
         else:
             pieces = loose[obj.name]
-            for part in [p for p in pieces if not p.whole] or pieces:
+            for piece in [p for p in pieces if not p.whole] or pieces:
                 bone = "body"
                 for wheel in rolling:
-                    if wheel.holds(part.co):
+                    if wheel.holds(piece.co):
                         bone = f"wheel_{wheel.slot}"
                         claimed[wheel.slot] += 1
                         break
-                own.setdefault(bone, []).extend(part.indices.tolist())
+                own.setdefault(bone, []).extend(piece.indices.tolist())
         groups[obj.name] = own
     for wheel in rolling:
         if not claimed[wheel.slot]:
@@ -511,6 +517,10 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
                     obj.vertex_groups.remove(group)
                 for bone_name, indices in groups[obj.name].items():
                     obj.vertex_groups.new(name=bone_name).add(indices, 1.0, 'REPLACE')
+                if own_part is not None:
+                    _ = stamp(obj, own_part)
+                else:
+                    _ = assign(obj, _face_parts(obj, groups[obj.name]))
                 modifier = next((m for m in obj.modifiers if m.type == 'ARMATURE' and m.name == _MODIFIER), None)
                 if modifier is None:
                     modifier = obj.modifiers.new(_MODIFIER, 'ARMATURE')
@@ -523,6 +533,21 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
         raise rolled.original from None
     assert armature is not None
     return armature
+
+
+def _face_parts(obj: bpy.types.Object, groups: Mapping[str, list[int]]) -> list[str | None]:
+    """Each face's part name, from the bone its first vertex is weighted to (None if none)."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    bone_of = np.full(len(mesh.vertices), -1, dtype=np.int64)
+    names: list[str] = []
+    for i, (bone, indices) in enumerate(groups.items()):
+        bone_of[np.asarray(indices, dtype=np.int64)] = i
+        names.append(f"wheel_{bone[6].lower()}_{bone[7]}" if bone.startswith("wheel_") else bone)
+    starts = np.zeros(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("loop_start", starts)
+    loops = np.zeros(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", loops)
+    return [None if b < 0 else names[b] for b in bone_of[loops[starts]].tolist()]
 
 
 def _volume(obj: bpy.types.Object) -> tuple[float, Floats]:

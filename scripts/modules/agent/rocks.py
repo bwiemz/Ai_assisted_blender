@@ -22,6 +22,7 @@ import numpy.typing as npt
 
 from ._numbers import number, shown, whole
 from .normals import from_proxy
+from .parts import check_name, stamp
 
 __all__ = (
     "KINDS",
@@ -166,7 +167,7 @@ def _box_uvs(bm: bmesh.types.BMesh) -> None:
 
 
 def rock(kind: str = "BOULDER", *, size: Sequence[float] = (1.0, 1.0, 0.8), facets: int = 24, chisel: float = 0.3,
-         seed: int = 0, name: str = "Rock") -> bpy.types.Object:
+         seed: int = 0, name: str = "Rock", part: str = "rock") -> bpy.types.Object:
     """
     A faceted rock: the convex hull of seeded points on a sphere, cut ``facets`` times by planes
     (``bmesh.ops.bisect_plane``, the outer side cleared), each as deep as ``chisel`` times the
@@ -188,10 +189,11 @@ def rock(kind: str = "BOULDER", *, size: Sequence[float] = (1.0, 1.0, 0.8), face
     :param chisel: 0 (the hull alone) to 1 (deep cuts).
     :param seed: Random seed, 0 or more; the same seed makes the same rock.
     :param name: The object's and mesh's name; Blender adds ``.001`` and so on when taken.
+    :param part: The part (``agent.parts``) every face is in.
     :return: A new mesh object in the active collection, its origin at the middle of its base,
         with ``obj["agent_rock"]`` = {"kind", "size", "facets", "chisel", "seed"}.
     :raises ValueError: For an unknown kind, a size that is not 3 positive numbers, ``facets``,
-        ``chisel`` or ``seed`` out of range, or an empty name.
+        ``chisel`` or ``seed`` out of range, an empty name, or a part name that is not one.
     """
     shape = _kind(kind)
     extent = _size(size)
@@ -199,6 +201,7 @@ def rock(kind: str = "BOULDER", *, size: Sequence[float] = (1.0, 1.0, 0.8), face
     depth = number(chisel, "chisel", low=0.0, high=1.0)
     start = whole(seed, "seed", low=0)
     label = _name(name)
+    own_part = check_name(part)
     bm = _shape(shape, cuts, depth, start)
     try:
         _fit(bm, extent)
@@ -216,6 +219,7 @@ def rock(kind: str = "BOULDER", *, size: Sequence[float] = (1.0, 1.0, 0.8), face
                                radii=tuple(float(v) for v in extent / 2.0))
         obj[RECORD] = {"kind": shape, "size": [float(v) for v in extent], "facets": cuts, "chisel": depth,
                        "seed": start}
+        _ = stamp(obj, own_part)
     except BaseException:
         if obj is not None:
             bpy.data.objects.remove(obj)

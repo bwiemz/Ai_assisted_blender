@@ -380,7 +380,8 @@ def _xz(line: Array, y: float) -> Array:
 @builder
 def arch(width: float, height: float, depth: float, *, kind: str = "ROUND", rise: float | None = None,
          thickness: float | None = None, wall: Sequence[float] | None = None, segments: int = 12, name: str = "Arch",
-         uv_scale: float = 1.0) -> bpy.types.Object:
+         uv_scale: float = 1.0,
+         part: str | None = None) -> bpy.types.Object:
     """
     An arch standing on z = 0, centred on x = 0 and ``depth`` deep along Y: a band round an
     opening ``width`` wide and ``height`` tall (to the curve's apex), its jambs down to the
@@ -398,6 +399,8 @@ def arch(width: float, height: float, depth: float, *, kind: str = "ROUND", rise
     :param segments: Steps along the curve, 4 to 1024, rounded up to an even number (so one point is the apex).
     :param name: The new object's name.
     :param uv_scale: UVs are metres times this.
+    :param part: The part (``agent.parts``) every face is in; default ``arch``, the builder's
+        name.
     :return: The new object, in the active collection.
     :raises TypeError: For a ``wall`` that is not two numbers, or arguments of the wrong type.
     :raises ValueError: For an opening lower than its kind of arch rises, a ``rise`` given to
@@ -460,16 +463,16 @@ def arch(width: float, height: float, depth: float, *, kind: str = "ROUND", rise
                        for k in range(len(rim) - 1)]
 
     front, back = -0.5 * deep, 0.5 * deep
-    part = _Part()
-    part.strip(_xz(opening, front), _xz(rim, front), "front")
-    part.strip(_xz(opening, back), _xz(rim, back), "back")
-    part.strip(_xz(opening, front), _xz(opening, back), "inner", mapped=True)
-    part.strip(_xz(rim, front), _xz(rim, back), rim_islands, mapped=outside is None)
+    piece = _Part()
+    piece.strip(_xz(opening, front), _xz(rim, front), "front")
+    piece.strip(_xz(opening, back), _xz(rim, back), "back")
+    piece.strip(_xz(opening, front), _xz(opening, back), "inner", mapped=True)
+    piece.strip(_xz(rim, front), _xz(rim, back), rim_islands, mapped=outside is None)
     for end in (0, -1):
-        part.face([_xz(opening, front)[end], _xz(rim, front)[end], _xz(rim, back)[end], _xz(opening, back)[end]],
-                  f"foot{end}")
-    return _build([part], [], name=label, builder_name="arch", uv_scale=scale,
-                  args={"width": wide, "height": tall, "depth": deep, "kind": form, "rise": rise,
+        piece.face([_xz(opening, front)[end], _xz(rim, front)[end], _xz(rim, back)[end], _xz(opening, back)[end]],
+                   f"foot{end}")
+    return _build([piece], [], name=label, builder_name="arch", uv_scale=scale,
+                  args={"part": part, "width": wide, "height": tall, "depth": deep, "kind": form, "rise": rise,
                         "thickness": thickness, "wall": None if outside is None else list(outside),
                         "segments": segments, "name": label, "uv_scale": scale})
 
@@ -668,7 +671,8 @@ def _gable_slab(part: _Part, shape: _Footprint, along_count: int, *, overhang: f
 @builder
 def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: float = _PITCH, overhang: float = 0.3,
          thickness: float = 0.12, eave_curve: float = 0.0, tiers: int = 1, tier_height: float | None = None,
-         name: str = "Roof", uv_scale: float = 1.0) -> bpy.types.Object:
+         name: str = "Roof", uv_scale: float = 1.0,
+         part: str | None = None) -> bpy.types.Object:
     """
     A roof slab on a footprint: its underside meets the footprint's outline (the eaves line, at
     the footprint's height) and rises inward at ``pitch``; its eaves overhang outward, running on
@@ -695,6 +699,8 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
         leaves 0.3 x the footprint's apothem between a skirt's top and the next tier.
     :param name: The new object's name.
     :param uv_scale: UVs are metres times this.
+    :param part: The part (``agent.parts``) every face is in; default ``roof``, the builder's
+        name.
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a footprint that is not a rectangle or regular polygon ("roof
@@ -730,26 +736,26 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
 
     parts: list[_Part] = []
     if form == "GABLE":
-        part = _Part()
-        _gable_slab(part, shape, _counts(shape.sides()[:1], curve > 0.0)[0], overhang=out, tan=tan, rise=rise,
+        piece = _Part()
+        _gable_slab(piece, shape, _counts(shape.sides()[:1], curve > 0.0)[0], overhang=out, tan=tan, rise=rise,
                     lift=curve * out * 1.5)
-        parts.append(part)
+        parts.append(piece)
     elif form == "HIP":
-        part = _Part()
+        piece = _Part()
         top = shape.half[1] if shape.rectangle else shape.apothem
-        _hip_slab(part, shape.inset, _counts(shape.sides(), curve > 0.0), overhang=out, top=top, closed=True,
+        _hip_slab(piece, shape.inset, _counts(shape.sides(), curve > 0.0), overhang=out, top=top, closed=True,
                   rows=_SLOPE_ROWS, tan=tan, rise=rise, lift=curve * out * 1.5, base=shape.level)
-        parts.append(part)
+        parts.append(piece)
     elif form == "MANSARD":
         steep, low = (math.tan(math.radians(angle)) for angle in _MANSARD[:2])
         top = shape.half[1] if shape.rectangle else shape.apothem
         tall = top / (_MANSARD[2] / steep + (1.0 - _MANSARD[2]) / low)  # both slopes together reach ``top``
-        part = _Part()
-        _hip_slab(part, shape.inset, _counts(shape.sides(), curve > 0.0), overhang=out, top=top, closed=True,
+        piece = _Part()
+        _hip_slab(piece, shape.inset, _counts(shape.sides(), curve > 0.0), overhang=out, top=top, closed=True,
                   rows=_SLOPE_ROWS, tan=steep, rise=thick / math.cos(math.radians(_MANSARD[0])),
                   lift=curve * out * 1.5, base=shape.level,
                   crease=(_MANSARD[2] * tall / steep, low, thick / math.cos(math.radians(_MANSARD[1]))))
-        parts.append(part)
+        parts.append(piece)
     else:  # PAGODA (a regular polygon)
         skirt = (1.0 - _TIER) * shape.apothem
         least = skirt * tan + rise
@@ -763,13 +769,13 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
                                     shape.given, shape.spread, shape.bend)
             last = tier == count - 1
             top = tier_shape.apothem if last else (1.0 - _TIER) * tier_shape.apothem
-            part = _Part()
-            _hip_slab(part, tier_shape.inset, _counts(tier_shape.sides(), curve > 0.0), overhang=out * size, top=top,
+            piece = _Part()
+            _hip_slab(piece, tier_shape.inset, _counts(tier_shape.sides(), curve > 0.0), overhang=out * size, top=top,
                       closed=last, rows=_SLOPE_ROWS if last else max(1, math.ceil(_SLOPE_ROWS * (1.0 - _TIER))),
                       tan=tan, rise=rise, lift=curve * out * size * 1.5, base=shape.level + tier * step)
-            parts.append(part)
+            parts.append(piece)
     return _build(parts, [], name=label, builder_name="roof", uv_scale=scale,
-                  args={"footprint": shape.given, "kind": form, "pitch": slope, "overhang": out, "thickness": thick,
+                  args={"part": part, "footprint": shape.given, "kind": form, "pitch": slope, "overhang": out, "thickness": thick,
                         "eave_curve": curve, "tiers": count, "tier_height": tier_height, "name": label,
                         "uv_scale": scale})
 
@@ -793,7 +799,8 @@ def _string(inner: float, outer: float, angles: Array, bottom: Array, depth: flo
 @builder
 def stairs(width: float, height: float, run: float, *, steps: int | None = None, kind: str = "STRAIGHT",
            inner_radius: float = 0.3, turn: float = 360.0, stringers: bool = True, name: str = "Stairs",
-           uv_scale: float = 1.0) -> bpy.types.Object:
+           uv_scale: float = 1.0,
+           part: str | None = None) -> bpy.types.Object:
     """
     A flight of steps from z = 0 up to ``height``: STRAIGHT climbs along +Y from y = 0, ``width``
     wide across x = 0; SPIRAL climbs counter-clockwise round the Z axis from +X, its steps from
@@ -814,6 +821,8 @@ def stairs(width: float, height: float, run: float, *, steps: int | None = None,
     :param stringers: Add the stringers.
     :param name: The new object's name.
     :param uv_scale: UVs are metres times this.
+    :param part: The part (``agent.parts``) every face is in; default ``stairs``, the builder's
+        name.
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a STRAIGHT run that is not over 0, a SPIRAL inner_radius that is not
@@ -846,7 +855,7 @@ def stairs(width: float, height: float, run: float, *, steps: int | None = None,
         x0, x1 = (-0.5 * wide + board, 0.5 * wide - board) if boxed else (-0.5 * wide, 0.5 * wide)
         ys = np.linspace(0.0, length, count + 1)
         zs = heights
-        part = _Part()
+        piece = _Part()
 
         def at(x: float, y: float, z: float) -> Array:
             return np.array([x, y, z])
@@ -854,17 +863,17 @@ def stairs(width: float, height: float, run: float, *, steps: int | None = None,
         for side, x in (("side0", x0), ("side1", x1)):
             for i in range(count):
                 for j in range(i + 1):
-                    part.face([at(x, ys[i], zs[j]), at(x, ys[i + 1], zs[j]), at(x, ys[i + 1], zs[j + 1]),
+                    piece.face([at(x, ys[i], zs[j]), at(x, ys[i + 1], zs[j]), at(x, ys[i + 1], zs[j + 1]),
                                at(x, ys[i], zs[j + 1])], side)
         for i in range(count):
-            part.face([at(x0, ys[i], zs[i + 1]), at(x1, ys[i], zs[i + 1]), at(x1, ys[i + 1], zs[i + 1]),
+            piece.face([at(x0, ys[i], zs[i + 1]), at(x1, ys[i], zs[i + 1]), at(x1, ys[i + 1], zs[i + 1]),
                        at(x0, ys[i + 1], zs[i + 1])], f"tread{i}")
-            part.face([at(x0, ys[i], zs[i]), at(x1, ys[i], zs[i]), at(x1, ys[i], zs[i + 1]), at(x0, ys[i], zs[i + 1])],
+            piece.face([at(x0, ys[i], zs[i]), at(x1, ys[i], zs[i]), at(x1, ys[i], zs[i + 1]), at(x0, ys[i], zs[i + 1])],
                       f"riser{i}")
-            part.face([at(x0, ys[i], 0.0), at(x1, ys[i], 0.0), at(x1, ys[i + 1], 0.0), at(x0, ys[i + 1], 0.0)], "bottom")
-            part.face([at(x0, length, zs[i]), at(x1, length, zs[i]), at(x1, length, zs[i + 1]),
+            piece.face([at(x0, ys[i], 0.0), at(x1, ys[i], 0.0), at(x1, ys[i + 1], 0.0), at(x0, ys[i + 1], 0.0)], "bottom")
+            piece.face([at(x0, length, zs[i]), at(x1, length, zs[i]), at(x1, length, zs[i + 1]),
                        at(x0, length, zs[i + 1])], "back")
-        parts.append(part)
+        parts.append(piece)
         if boxed:
             ends = np.array([0.0, length])
             for a, b in ((-0.5 * wide, x0), (x1, 0.5 * wide)):
@@ -883,14 +892,14 @@ def stairs(width: float, height: float, run: float, *, steps: int | None = None,
             low, high = float(heights[k]), float(heights[k + 1])
             low_in, low_out = a_in * ring + low * _Z, a_out * ring + low * _Z
             high_in, high_out = a_in * ring + high * _Z, a_out * ring + high * _Z
-            part = _Part()
-            part.strip(high_in, high_out, "top")
-            part.strip(low_in, low_out, "bottom")
-            part.strip(low_in, high_in, "inner", mapped=True)
-            part.strip(low_out, high_out, "outer", mapped=True)
-            part.face([low_in[0], low_out[0], high_out[0], high_in[0]], "riser")
-            part.face([low_in[-1], low_out[-1], high_out[-1], high_in[-1]], "back")
-            parts.append(part)
+            piece = _Part()
+            piece.strip(high_in, high_out, "top")
+            piece.strip(low_in, low_out, "bottom")
+            piece.strip(low_in, high_in, "inner", mapped=True)
+            piece.strip(low_out, high_out, "outer", mapped=True)
+            piece.face([low_in[0], low_out[0], high_out[0], high_in[0]], "riser")
+            piece.face([low_in[-1], low_out[-1], high_out[-1], high_in[-1]], "back")
+            parts.append(piece)
         if boxed:
             samples = max(2, math.ceil(angle / 10.0 - 1e-9) + 1)
             angles = np.linspace(0.0, math.radians(angle), samples)
@@ -898,7 +907,7 @@ def stairs(width: float, height: float, run: float, *, steps: int | None = None,
             for a, b in ((inner, a_in), (a_out, outer)):
                 grids.append(_string(a, b, angles, bottom, _STRING * riser, spiral=True))
     return _build(parts, grids, name=label, builder_name="stairs", uv_scale=scale,
-                  args={"width": wide, "height": tall, "run": length, "steps": steps, "kind": form,
+                  args={"part": part, "width": wide, "height": tall, "run": length, "steps": steps, "kind": form,
                         "inner_radius": inner, "turn": angle, "stringers": boxed, "name": label, "uv_scale": scale})
 
 
@@ -981,7 +990,8 @@ def _box(part: _Part, base: Array, along: Array, size: float, tall: float) -> No
 @builder
 def railing(path: Sequence[Sequence[float]] | bpy.types.Object, *, height: float = 1.0, post_spacing: float = 1.2,
             post_size: float = 0.06, rail_profile: Sequence[Sequence[float]] | None = None, balusters: int = 0,
-            name: str = "Railing", uv_scale: float = 1.0) -> bpy.types.Object:
+            name: str = "Railing", uv_scale: float = 1.0,
+            part: str | None = None) -> bpy.types.Object:
     """
     A railing along a path: square posts at its ends, at corners turning over 30 degrees and
     evenly between, at most ``post_spacing`` apart; a rail swept along the path with its top
@@ -997,6 +1007,8 @@ def railing(path: Sequence[Sequence[float]] | bpy.types.Object, *, height: float
     :param balusters: Bars between each pair of neighbouring posts, 0 to 100.
     :param name: The new object's name.
     :param uv_scale: UVs are metres times this.
+    :param part: The part (``agent.parts``) every face is in; default ``railing``, the builder's
+        name.
     :return: The new object, in the active collection.
     :raises TypeError: For a path that is neither points nor a curve object, or arguments of the
         wrong type.
@@ -1026,19 +1038,19 @@ def railing(path: Sequence[Sequence[float]] | bpy.types.Object, *, height: float
     parts: list[_Part] = []
     for place in places:
         point, along = _point_at(line, cyclic, place)
-        part = _Part()
-        _box(part, point, along, size, reach)
-        parts.append(part)
+        piece = _Part()
+        _box(piece, point, along, size, reach)
+        parts.append(piece)
     if between:
         total = float(np.sum(np.linalg.norm(np.diff(np.vstack([line, line[:1]]) if cyclic else line, axis=0), axis=1)))
         for start, end in itertools.pairwise([*places, places[0] + total] if cyclic else places):
             for i in range(between):
                 point, along = _point_at(line, cyclic, start + (end - start) * (i + 1) / (between + 1))
-                part = _Part()
-                _box(part, point, along, 0.5 * size, reach)
-                parts.append(part)
+                piece = _Part()
+                _box(piece, point, along, 0.5 * size, reach)
+                parts.append(piece)
     return _build(parts, [rail], name=label, builder_name="railing", uv_scale=scale,
-                  args={"path": path if isinstance(path, bpy.types.Object) else given, "height": tall,
+                  args={"part": part, "path": path if isinstance(path, bpy.types.Object) else given, "height": tall,
                         "post_spacing": spacing, "post_size": size,
                         "rail_profile": None if rail_profile is None else profile,
                         "balusters": between, "name": label, "uv_scale": scale})

@@ -12,7 +12,7 @@ from typing import Any, override
 import bmesh
 import bpy
 import numpy as np
-from agent import parts
+from agent import building, city, foliage, kit, parts, rocks, shapes, terrain, vehicle
 from agent.export import hlod, lod
 
 
@@ -136,6 +136,42 @@ class PartsTest(unittest.TestCase):
         for name, part in source.items():
             self.assertGreater(reduced[name]["area"], 0.95 * part["area"], name)
         self.assertEqual(len(group_vertices(chain[2], "part:top")) > 0, True)
+
+    def test_generators_stamp_parts(self) -> None:
+        self.assertLessEqual({"wall", "window"}, set(by_name(building.facade(12.0, 14.4))))
+        self.assertIn("frame", by_name(kit.piece("WALL_DOOR")))
+        self.assertLessEqual({"trunk", "leaves"}, set(by_name(foliage.build_tree(foliage.grow(foliage.SPECIES["broadleaf"],
+                                                                                                seed=3)))))
+        body = shapes.loft([[(-0.9, -2.1, z), (0.9, -2.1, z), (0.9, 2.1, z), (-0.9, 2.1, z)] for z in (0.3, 1.5)],
+                           name="Body")
+        wheels = [shapes.tube([(x - 0.11, y, 0.33), (x + 0.11, y, 0.33)], 0.33, sides=24, cap="NGON")
+                  for x, y in ((0.85, -1.35), (-0.85, -1.35), (0.85, 1.35), (-0.85, 1.35))]
+        car = parts.join([body, *wheels], name="Car")
+        _ = vehicle.rig(car)
+        named = set(by_name(car))
+        self.assertEqual(sorted(n for n in named if n.startswith("wheel_")),
+                         ["wheel_f_L", "wheel_f_R", "wheel_r_L", "wheel_r_R"])
+        self.assertIn("body", named)
+        # The single-part generators, and ``part`` overriding the default name.
+        self.assertEqual(list(by_name(rocks.rock())), ["rock"])
+        self.assertEqual(list(by_name(shapes.lathe([(0.5, 0.0), (0.5, 1.0)], name="Pot"))), ["lathe"])
+        self.assertEqual(list(by_name(shapes.arch(1.0, 2.0, 0.3, part="doorway"))), ["doorway"])
+        # Builders that make their mesh in pieces name the builder, or the part given, all the same.
+        footprint = [(0.0, 0.0), (6.0, 0.0), (6.0, 4.0), (0.0, 4.0)]
+        self.assertEqual(list(by_name(shapes.roof(footprint, kind="HIP"))), ["roof"])
+        self.assertEqual(list(by_name(shapes.roof(footprint, kind="GABLE", part="eaves"))), ["eaves"])
+        self.assertEqual(list(by_name(shapes.stairs(1.2, 1.0, 2.0))), ["stairs"])
+        self.assertEqual(list(by_name(shapes.railing([(0.0, 0.0, 0.0), (4.0, 0.0, 0.0)], part="rail"))), ["rail"])
+        self.assertEqual(list(by_name(rocks.rock(part="boulder"))), ["boulder"])
+        block = building.mass([(0.0, 0.0), (10.0, 0.0), (10.0, 8.0), (0.0, 8.0)], floors=2)
+        self.assertIn("roof", by_name(bpy.data.objects[f"{block.name}_roof"]))
+        with self.assertRaisesRegex(ValueError, "part"):
+            _ = rocks.rock(part="Not A Name")
+        roads, walks, _marks = city.road_mesh(city.road_network((0.0, 0.0, 240.0, 180.0)), curb=0.15)
+        self.assertEqual(list(by_name(roads)), ["road"])
+        self.assertLessEqual({"sidewalk", "curb"}, set(by_name(walks)))
+        hf = terrain.generate(size=33, seed=1)
+        self.assertEqual(list(by_name(terrain.to_mesh(hf))), ["terrain"])
 
     def test_parts_survive_hlod(self) -> None:
         a = cube("A")

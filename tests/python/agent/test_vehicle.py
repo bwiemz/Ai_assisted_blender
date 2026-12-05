@@ -17,6 +17,7 @@ import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
+from agent import parts as part_ids
 from agent import shapes, vehicle
 from mathutils import Matrix, Vector
 
@@ -76,6 +77,11 @@ def joined(parts: list[bpy.types.Object], name: str = "Car") -> bpy.types.Object
 def prism_volume() -> float:
     """A 24-sided tube wheel's volume."""
     return 12.0 * RADIUS ** 2 * math.sin(math.radians(15.0)) * WIDTH
+
+
+def bone_groups(obj: bpy.types.Object) -> list[str]:
+    """``obj``'s vertex group names but the parts' (``part:<name>``, which no bone deforms)."""
+    return [g.name for g in obj.vertex_groups if not g.name.startswith(part_ids.GROUP_PREFIX)]
 
 
 def weights(obj: bpy.types.Object, group: str) -> Floats:
@@ -193,9 +199,9 @@ class VehicleTest(unittest.TestCase):
                 self.assertIs(part.parent, armature)
                 self.assertTrue(any(isinstance(m, bpy.types.ArmatureModifier) and m.object is armature for m in part.modifiers))
                 np.testing.assert_array_equal(weights(part, group), 1.0)
-                for other in part.vertex_groups:
-                    if other.name != group:
-                        np.testing.assert_array_equal(weights(part, other.name), 0.0)
+                for other in bone_groups(part):
+                    if other != group:
+                        np.testing.assert_array_equal(weights(part, other), 0.0)
         # Parenting kept every part where it was; spinning a wheel bone turns that wheel only.
         before = {part.name: evaluated(part) for part in [*parts, door]}
         for part in [*parts, door]:
@@ -356,14 +362,14 @@ class VehicleTest(unittest.TestCase):
         armature = vehicle.rig([body, *wheels], doors=[left, right])
         for part, slot in zip(wheels, CENTRES, strict=True):
             with self.subTest(part=part.name):
-                self.assertEqual([g.name for g in part.vertex_groups], [f"wheel_{slot}"])
+                self.assertEqual(bone_groups(part), [f"wheel_{slot}"])
                 np.testing.assert_array_equal(weights(part, f"wheel_{slot}"), 1.0)
         for door, group in ((left, "door_0"), (right, "door_1")):
             with self.subTest(part=door.name):
-                self.assertEqual([g.name for g in door.vertex_groups], [group])
+                self.assertEqual(bone_groups(door), [group])
         # What is not rigged keeps the shared mesh, untouched.
         self.assertIs(spare.data, shared)
-        self.assertEqual(len(spare.vertex_groups), 0)
+        self.assertEqual(bone_groups(spare), [])
         before = {part.name: evaluated(part) for part in wheels}
         assert armature.pose is not None
         pose = armature.pose.bones["wheel_FL"]

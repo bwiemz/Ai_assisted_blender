@@ -69,6 +69,7 @@ from ._result import returns
 from ._surface import world_matrix
 from ._uvproject import UV_MAP, world_aligned
 from .health import report
+from .parts import assign, check_name, stamp
 from .schema import suggest
 from .shapes import stairs
 from .shapes.core import Grid, Layout, add_grid, choice, name_arg, points, unrepeated
@@ -516,8 +517,27 @@ def _finish(body: bmesh.types.BMesh, *, label: str, record: str) -> bpy.types.Ob
     return obj
 
 
+#: Each kind's part (``agent.parts``) for its body; walls and corners are ``wall``.
+_BODY_PARTS = {"FLOOR": "floor", "STAIR": "floor", "CEILING": "panel", "PILLAR": "pillar"}
+
+
+def _stamp_parts(obj: bpy.types.Object, form: str, part: str | None) -> None:
+    """Every face in a part: ``part`` when given, else by role (body, frame or trim)."""
+    if part is not None:
+        _ = stamp(obj, part)
+        return
+    mesh = cast(bpy.types.Mesh, obj.data)
+    marked = np.zeros(len(mesh.polygons), dtype=np.int32)
+    found = next((a for a in mesh.attributes if a.name == TRIM_ATTRIBUTE), None)
+    if isinstance(found, bpy.types.IntAttribute):
+        found.data.foreach_get("value", marked)
+    body = _BODY_PARTS.get(form, "wall")
+    strip = "frame" if form in ("WALL_DOOR", "WALL_WINDOW") else "trim"
+    _ = assign(obj, [strip if mark else body for mark in marked.tolist()])
+
+
 def piece(kind: str, spec: KitSpec | Mapping[str, Any] = DEFAULT_SPEC, *, style: Mapping[str, Any] | None = None,
-          name: str | None = None) -> bpy.types.Object:
+          name: str | None = None, part: str | None = None) -> bpy.types.Object:
     """
     Make one kit piece: a mesh object in the active collection, its origin at its pivot (its least
     x, y and z), its kind, spec and style in ``obj["agent_kit"]`` (JSON).
@@ -527,7 +547,10 @@ def piece(kind: str, spec: KitSpec | Mapping[str, Any] = DEFAULT_SPEC, *, style:
     WALL_WINDOW's frame sweeps ``style["frame_profile"]`` round the opening, inside it and inside
     the wall's thickness. The other kinds are listed with ``KINDS``. Faces are flat-shaded, UVs
     world-aligned at the spec's texel density (``UVMap``), trims marked in ``agent_kit_trim``
-    and laid onto ``spec.trim_rows`` when it has any.
+    and laid onto ``spec.trim_rows`` when it has any. Parts (``agent.parts``) by face role:
+    ``wall`` (walls and corners), ``floor`` (floors and stairs), ``panel`` (ceilings) or
+    ``pillar`` for the body; ``frame`` for a door's or window's frame, ``trim`` for TRIM and
+    ROOF_EDGE strips.
 
     :param kind: One of ``KINDS``.
     :param spec: The kit's ``KitSpec`` (or a dict of its fields).
@@ -539,6 +562,7 @@ def piece(kind: str, spec: KitSpec | Mapping[str, Any] = DEFAULT_SPEC, *, style:
         0.15 m at the inner): ROOF_EDGE's, likewise. A trim or edge profile is moved so its least
         coordinates are 0, and may be at most a snap each way.
     :param name: The object's name (default ``Kit_<kind>``); Blender adds ``.001`` if it is taken.
+    :param part: One part (``agent.parts``) for every face instead of the parts by role.
     :return: The new object.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For an unknown kind or style key, a profile enclosing no area, a frame
@@ -548,6 +572,7 @@ def piece(kind: str, spec: KitSpec | Mapping[str, Any] = DEFAULT_SPEC, *, style:
     kit_spec = _spec(spec)
     profiles = _profiles(style, kit_spec)
     label = name_arg(f"Kit_{form}" if name is None else name)
+    own_part = None if part is None else check_name(part)
     body, trims = bmesh.new(), bmesh.new()
     try:
         _shape(form, kit_spec, profiles, body, trims, label)
@@ -558,7 +583,16 @@ def piece(kind: str, spec: KitSpec | Mapping[str, Any] = DEFAULT_SPEC, *, style:
             face.smooth = False
         record = json.dumps({"kind": form, "spec": asdict(kit_spec),
                              "style": {key: value.tolist() for key, value in profiles.items()}})
-        return _finish(body, label=label, record=record)
+        obj = _finish(body, label=label, record=record)
+        try:
+            _stamp_parts(obj, form, own_part)
+        except BaseException:
+            mesh = obj.data
+            bpy.data.objects.remove(obj)
+            if isinstance(mesh, bpy.types.Mesh):
+                bpy.data.meshes.remove(mesh)
+            raise
+        return obj
     finally:
         body.free()
         trims.free()

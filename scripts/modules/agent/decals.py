@@ -32,6 +32,7 @@ from mathutils.bvhtree import BVHTree
 
 from ._images import keep
 from ._numbers import number, shown, whole
+from .parts import check_name, stamp
 from .shapes.core import choice
 from .terrain import _fbm  # pyright: ignore[reportPrivateUsage]  # one noise for the package
 
@@ -415,7 +416,7 @@ def _material(picture: bpy.types.Image | None, created: list[bpy.types.ID]) -> b
 def project(target: bpy.types.Object, location: Sequence[float], normal: Sequence[float], *,
             size: tuple[float, float] = (1.0, 1.0), angle: float = 0.0, image: str | np.ndarray | None = None,
             cell: tuple[int, int, int, int] | None = None, offset: float = 0.002, max_angle: float = 80.0,
-            name: str | None = None) -> bpy.types.Object:
+            name: str | None = None, part: str | None = None) -> bpy.types.Object:
     """
     A decal on ``target``: a new mesh of the target's faces (as the scene shows them, in world
     space) inside the decal box that face within ``max_angle`` of ``normal``, clipped to the box
@@ -444,6 +445,7 @@ def project(target: bpy.types.Object, location: Sequence[float], normal: Sequenc
     :param offset: Metres off the surface.
     :param max_angle: The most degrees a face may turn from ``normal`` and still be covered.
     :param name: The object's name; None is "<target>_decal". Blender adds ``.001`` if it is taken.
+    :param part: The part (``agent.parts``) its faces are in; None is ``decal``.
     :return: The decal object.
     :raises TypeError: For a target that is not a mesh object, or arguments of the wrong type.
     :raises ValueError: For a zero normal, values out of range, a bad cell or picture, or a box
@@ -465,8 +467,9 @@ def project(target: bpy.types.Object, location: Sequence[float], normal: Sequenc
     if name is not None and (not isinstance(cast(object, name), str) or not name):
         raise TypeError(f"name must be a non-empty string or None, not {shown(name)}")
     label = name if name is not None else f"{obj.name}_decal"
+    own_part = "decal" if part is None else check_name(part)
     return _project(obj, _world_mesh(obj), centre, facing, (width, height), turn, image, atlas_cell, lift, widest,
-                    label)
+                    label, own_part)
 
 
 def _near(tree: BVHTree | None, mesh: tuple[Floats, Ints, Floats], centre: Floats, radius: float
@@ -484,7 +487,8 @@ def _near(tree: BVHTree | None, mesh: tuple[Floats, Ints, Floats], centre: Float
 
 def _project(obj: bpy.types.Object, mesh: tuple[Floats, Ints, Floats], centre: Floats, facing: Floats,
              size: tuple[float, float], turn: float, image: bpy.types.Image | str | np.ndarray | None,
-             cell: tuple[int, int, int, int] | None, lift: float, widest: float, label: str) -> bpy.types.Object:
+             cell: tuple[int, int, int, int] | None, lift: float, widest: float, label: str, part: str,
+             ) -> bpy.types.Object:
     """``project`` with its arguments checked, given the target's world mesh (or its part near the decal)."""
     width, height = size
     axes = _frame(facing, turn)
@@ -506,6 +510,7 @@ def _project(obj: bpy.types.Object, mesh: tuple[Floats, Ints, Floats], centre: F
         decal.matrix_parent_inverse = obj.matrix_world.inverted()
         decal[DECAL_RECORD] = {"target": obj.name, "location": centre.tolist(), "normal": facing.tolist(),
                                "size": [width, height], "angle": turn, "kind": ""}
+        _ = stamp(decal, part)
     except BaseException:
         for item in reversed(created):
             _remove(item)
@@ -685,7 +690,7 @@ def _reach(side: float) -> float:
 
 
 def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tuple[int, int]]], *,
-            rules: Sequence[Mapping[str, Any]], seed: int = 0) -> list[bpy.types.Object]:
+            rules: Sequence[Mapping[str, Any]], seed: int = 0, part: str | None = None) -> list[bpy.types.Object]:
     """
     Decals scattered over ``target`` by rules, in order, all from one atlas: one image and one
     material, made by the first call given this sheet and shared by every later one. A rule is a
@@ -710,6 +715,7 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
         array, row 0 the bottom, and cell name -> (column, row), row 0 the top row.
     :param rules: The rules.
     :param seed: Random seed: the same seed, target and rules give the same decals.
+    :param part: The part (``agent.parts``) every decal's faces are in; None is ``decal``.
     :return: The decal objects.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a rule naming no cell of the atlas or an unknown place, values out of
@@ -718,6 +724,7 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
         failure leaves the scene as it was.
     """
     obj = _target(target)
+    own_part = "decal" if part is None else check_name(part)
     sheet, layout, columns, rows = _atlas(atlas)
     plans = _rules(rules, layout)
     total = sum(count for _kind, count, _place, _low, _high in plans)
@@ -802,7 +809,8 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
                     try:
                         decal = _project(obj, near, at,
                                          faces_normal[pick] / length, (side, side), turn, picture,
-                                         (columns, rows, column, row), _OFFSET, _ANGLE, f"{obj.name}_decal")
+                                         (columns, rows, column, row), _OFFSET, _ANGLE, f"{obj.name}_decal",
+                                         own_part)
                     except ValueError:
                         continue
                     made.append(decal)

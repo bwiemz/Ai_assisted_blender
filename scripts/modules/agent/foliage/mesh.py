@@ -23,6 +23,7 @@ from mathutils.bvhtree import BVHTree
 
 from .._numbers import finite, shown
 from ..normals import from_proxy
+from ..parts import assign, check_name, stamp
 from .growth import Branch, Skeleton
 
 __all__ = (
@@ -371,6 +372,7 @@ def build_tree(
     leaves: bool = True,
     leaf_share: float = 1.0,
     leaf_clusters: int | None = None,
+    part: str | None = None,
 ) -> bpy.types.Object:
     """
     Build a tree mesh from a skeleton and link it to the scene.
@@ -405,10 +407,13 @@ def build_tree(
         each grown to cover the same area: for lower detail.
     :param leaf_clusters: Instead of leaves, two crossed upright cards for each branch of this
         level that bears leaves, covering them (in a random atlas cell): for low detail.
+    :param part: Put every face in this part (``agent.parts``). By default the faces are split
+        into parts ``trunk`` (level 0's bark), ``branch`` (the other bark), ``leaves`` (the leaf
+        and cluster cards) and ``blade`` (ribbon levels).
     :return: The object; ``agent_foliage`` records the species, height, seed, counts
         (``leaves``: distinct leaves shown, one per cluster with ``leaf_clusters``) and every
         build setting (``with_leaves`` for ``leaves``; ``max_level`` the deepest level built;
-        ``leaf_clusters`` -1 for none),
+        ``leaf_clusters`` -1 for none; ``part`` "" for none),
         which ``make_lods`` builds its levels from.
     :raises ValueError: For settings out of range, or more than 2^24 vertices.
     """
@@ -423,6 +428,7 @@ def build_tree(
         raise ValueError(f"min_radius must be 0 or more metres, not {shown(min_radius)}")
     if not (finite(leaf_share) and 0.0 < leaf_share <= 1.0):
         raise ValueError(f"leaf_share must be above 0 and at most 1, not {shown(leaf_share)}")
+    own_part = None if part is None else check_name(part)
     depth = len(skeleton.species.levels) - 1
     for arg, value in (("max_level", max_level), ("leaf_clusters", leaf_clusters)):
         if value is not None and not 0 <= value <= depth:
@@ -498,6 +504,14 @@ def build_tree(
             if crown_normals:
                 _ = from_proxy(obj, "ELLIPSOID", center=tuple(skeleton.crown_center),
                                radii=tuple(skeleton.crown_radii), mask_group=LEAF_GROUP)
+        if own_part is not None:
+            _ = stamp(obj, own_part)
+        else:
+            first = loops[np.concatenate(([0], np.cumsum(sizes)[:-1]))]  # each face's first vertex
+            leaf_of = np.concatenate(parts.leaf)[first]
+            bark = np.where(np.concatenate(parts.level)[first] == 0, "trunk", "branch")
+            ribbon = np.array(parts.materials) == 1
+            _ = assign(obj, np.where(leaf_of >= 0, "leaves", np.where(ribbon, "blade", bark)).tolist())
         leaf_ids = np.concatenate(parts.leaf)
         obj["agent_foliage"] = {
             "species": skeleton.species.name,
@@ -516,6 +530,7 @@ def build_tree(
             "with_leaves": leaves,
             "leaf_share": leaf_share,
             "leaf_clusters": -1 if leaf_clusters is None else leaf_clusters,
+            "part": own_part or "",
         }
     except BaseException:
         # Leave nothing half-built behind.

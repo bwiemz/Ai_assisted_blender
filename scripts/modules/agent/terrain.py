@@ -30,6 +30,7 @@ import numpy.typing as npt
 
 from ._numbers import as_float, finite, number, shown, whole
 from ._result import returns
+from .parts import check_name, stamp
 from .texture._png import write_png
 
 __all__ = (
@@ -726,6 +727,7 @@ def to_mesh(
     lod_step: int = 1,
     material_masks: bool = True,
     mask_values: Mapping[str, npt.ArrayLike] | None = None,
+    part: str = "terrain",
 ) -> bpy.types.Object:
     """
     A grid mesh of the field, centred on the origin, linked to the scene, smooth shaded, with a
@@ -737,10 +739,13 @@ def to_mesh(
         attributes, four per attribute in the order of ``MASKS``: ``terrain_masks_0`` (slope,
         flow, deposition, erosion) and ``terrain_masks_1`` (talus, curvature, aspect, height),
         for terrain materials to blend layers by. Neither becomes the active colour.
+    :param part: The part (``agent.parts``) every face is in.
     :return: The object; its ``agent_terrain`` property records the cell size, the LOD step
         and the mask packing.
-    :raises ValueError: For a ``lod_step`` under 1, or a mesh of more than 2^24 vertices.
+    :raises ValueError: For a ``lod_step`` under 1, a mesh of more than 2^24 vertices, or a part
+        name that is not one.
     """
+    own_part = check_name(part)
     if lod_step < 1:
         raise ValueError(f"lod_step must be at least 1, not {lod_step}")
     columns, rows = _axis_samples(hf.width, lod_step), _axis_samples(hf.height, lod_step)
@@ -804,6 +809,12 @@ def to_mesh(
     scene = bpy.context.scene
     assert scene is not None
     scene.collection.objects.link(obj)
+    try:
+        _ = stamp(obj, own_part)
+    except BaseException:
+        bpy.data.objects.remove(obj)
+        bpy.data.meshes.remove(mesh)
+        raise
     obj["agent_terrain"] = info
     return obj
 

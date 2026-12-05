@@ -32,6 +32,7 @@ from .._numbers import number, shown, whole
 from ..building._plan import Colour, Faces, footprint, materials
 from ..building.mass import mass
 from ..building.styles import resolve
+from ..parts import assign, check_name, stamp
 from ..shapes.architecture import railing as make_railing
 from ..shapes.core import choice, flag, frames, name_arg, path_points, sweep_rows
 from ..terrain import Heightfield, _bilinear  # pyright: ignore[reportPrivateUsage]  # the terrain's own sampler
@@ -330,7 +331,7 @@ def _strip_points(a: Floats, b: Floats, start: float, end: float, step: float | 
 
 
 def road_mesh(graph: RoadGraph, *, heightfield: Heightfield | None = None, sidewalk: float = 3.0, curb: float = 0.15,
-              markings: bool = True, name: str = "Roads") -> list[bpy.types.Object]:
+              markings: bool = True, name: str = "Roads", part: str | None = None) -> list[bpy.types.Object]:
     """
     Meshes for ``graph``'s roads: the road surfaces, the sidewalks and the road markings.
 
@@ -347,7 +348,8 @@ def road_mesh(graph: RoadGraph, *, heightfield: Heightfield | None = None, sidew
       1 cm above the road.
 
     Materials ``AgentCity_asphalt``, ``AgentCity_pavement`` and ``AgentCity_curb``, and
-    ``AgentCity_paint``, are made once and shared.
+    ``AgentCity_paint``, are made once and shared. Parts (``agent.parts``): ``road``;
+    ``sidewalk`` and ``curb`` (by material); ``marking``.
 
     :param graph: The roads (``road_network``'s or ``RoadGraph.from_dict``'s).
     :param heightfield: The ground (``conform_terrain``'s, so roads keep their grade); None is flat at z = 0.
@@ -355,12 +357,14 @@ def road_mesh(graph: RoadGraph, *, heightfield: Heightfield | None = None, sidew
     :param curb: How far the sidewalks stand above the road, in metres.
     :param markings: Make the markings.
     :param name: The roads' object's name; Blender adds ``.001`` (to each) if taken.
+    :param part: Put every face of the three in this one part instead.
     :return: The new objects, roads, sidewalks and (with ``markings``) markings, in the active collection.
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For a sidewalk not over 0, a curb under 0, a graph ``blocks`` refuses, or a
-        heightfield so fine its roads need over 500,000 samples.
+    :raises ValueError: For a sidewalk not over 0, a curb under 0, a graph ``blocks`` refuses, a
+        heightfield so fine its roads need over 500,000 samples, or a part name that is not one.
     """
     nodes, roads = checked(graph)
+    own_part = None if part is None else check_name(part)
     field = _field(heightfield, "heightfield")
     if field is not None:
         lengths = np.linalg.norm(nodes[[road.b for road in roads]] - nodes[[road.a for road in roads]], axis=1)
@@ -396,12 +400,25 @@ def road_mesh(graph: RoadGraph, *, heightfield: Heightfield | None = None, sidew
     try:
         for k, (title, specs, uvs) in enumerate(parts):
             made.append(built[k].finish(title, materials(specs, created), bpy.context.collection, uvs=uvs))
+        for obj, by_slot in zip(made, (["road"], ["sidewalk", "curb"], ["marking"]), strict=False):
+            _stamp_parts(obj, by_slot, own_part)
     except BaseException:
         for faces in built[len(made) + 1:len(parts)]:
             faces.free()
         _remove(made, created)
         raise
     return made
+
+
+def _stamp_parts(obj: bpy.types.Object, by_slot: Sequence[str], part: str | None) -> None:
+    """Put ``obj``'s faces in ``part``, or each in its material slot's part in ``by_slot``."""
+    if part is not None:
+        _ = stamp(obj, part)
+        return
+    mesh = cast(bpy.types.Mesh, obj.data)
+    slots = np.zeros(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("material_index", slots)
+    _ = assign(obj, [by_slot[min(i, len(by_slot) - 1)] for i in slots.tolist()])
 
 
 def _remove(objects: Sequence[bpy.types.Object], created: Sequence[bpy.types.Material]) -> None:
