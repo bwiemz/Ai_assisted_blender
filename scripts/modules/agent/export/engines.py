@@ -13,6 +13,7 @@ files back and check.
 
 from __future__ import annotations
 
+import functools
 import importlib
 import json
 import math
@@ -715,6 +716,33 @@ def _physics_module() -> Any:
     return importlib.import_module("..rig.physics", __package__)
 
 
+def _spring_bones(asset: _Asset) -> list[str]:
+    """The bones of the skeleton's springs, for ``export_asset(springs=True)``, its springs and
+    colliders checked."""
+    if asset.armature is None:
+        raise ValueError("springs: a static asset has no springs; export the meshes with the armature that "
+                         "deforms them")
+    springbone = importlib.import_module("..rig.springbone", __package__)
+    springs = cast(list[dict[str, Any]], springbone._springs(asset.armature))  # the package's own reader
+    if not springs:
+        raise ValueError(f"springs: {asset.armature.name!r} has no springs; add them with agent.rig.set_spring")
+    springbone._check_collider_bones(asset.armature, springbone._capsules(asset.armature))
+    return list(dict.fromkeys(str(bone) for spring in springs for bone in spring["joints"]))
+
+
+def _write_springs(asset: _Asset, target: str, stem: str, staging: Path, manifest: dict[str, Any]) -> None:
+    """The springs' file: UE5's ``<stem>.springs.json`` (``AGENT_UE``), Unity's (``VRMC_springBone``),
+    or for Godot the main glTF file, holding the ``VRMC_springBone`` extension."""
+    springbone = importlib.import_module("..rig.springbone", __package__)
+    if target == "GODOT":
+        manifest["springs"] = next(item["path"] for item in manifest["files"] if item["role"] == "mesh")
+        _ = springbone.export_springbones(asset.armature, None, into_gltf=str(staging / manifest["springs"]))
+        return
+    manifest["springs"] = f"{stem}.springs.json"
+    _ = springbone.export_springbones(asset.armature, str(staging / manifest["springs"]),
+                                      format="AGENT_UE" if target == "UE5" else "VRMC_springBone")
+
+
 def _ragdoll(asset: _Asset) -> tuple[Any, Any]:
     """The skeleton's stored ragdoll, bodies and joints, for ``export_asset(physics=True)``."""
     if asset.armature is None:
@@ -1220,7 +1248,7 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
 
 @returns("format", "target", "name", "kind", "blender", "fps", "units", "axes", "files", "lods",
           "collision", "sockets", "animations", "textures", "issues", "manifest_path",
-          optional=("script", "toon", "physics"),
+          optional=("script", "toon", "physics", "springs"),
           nested={"units": ("per_meter",), "axes": ("front", "up"),
                   "lods": ("level", "ratio", "screen_size", "file", "morph_targets"),
                   "collision": ("name", "kind", "of"), "animations": ("action", "file", "frames", "start", "end"),
@@ -1239,6 +1267,7 @@ def export_asset(
     check_first: bool = True,
     toon: bool = False,
     physics: bool = False,
+    springs: bool = False,
 ) -> dict[str, Any]:
     """
     Write an asset the way ``target``'s importer takes it (``EXPORT_SETTINGS`` says how), with
@@ -1313,12 +1342,19 @@ def export_asset(
         (``export_physics``, in the target's axes and units). Unreal 5.9's Python cannot shape
         physics bodies, so the UE5 script keeps the physics asset Unreal makes on import and logs
         that the JSON was not applied: the JSON is the contract.
+    :param springs: Write the skeleton's springs and colliders (``agent.rig.set_spring``,
+        ``set_colliders``): UE5 as ``<name>.springs.json`` (``export_springbones``' ``AGENT_UE``),
+        Unity as ``<name>.springs.json`` in the ``VRMC_springBone`` format (Unity's FBX path has
+        no glTF extension), Godot as the ``VRMC_springBone`` extension in the main ``.glb``. The
+        springs' bones are written as deform bones (in the files, not in the scene), so the
+        files keep their tips.
     :return: The manifest, with ``manifest_path``: ``format``, ``target``, ``name``, ``kind``,
         ``blender``, ``fps``, ``units``, ``axes``, ``files``, ``lods`` (each level's ``level``,
         ``ratio``, ``screen_size``, ``file`` and ``morph_targets``: the shape keys its meshes
         write, every level the same when ``make_lods`` kept them), ``collision``,
         ``sockets``, ``animations``, ``textures``, ``issues``, ``script`` for UE5, ``toon``
-        (the contract's file) with ``toon``, and ``physics`` (the JSON's file) with ``physics``.
+        (the contract's file) with ``toon``, ``physics`` (the JSON's file) with ``physics``, and
+        ``springs`` (the file holding them) with ``springs``.
     """
     if not isinstance(target, str) or target.upper() not in TARGETS:  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise ValueError(f"target must be one of {', '.join(TARGETS)}, not {target!r}")
@@ -1331,12 +1367,15 @@ def export_asset(
         raise TypeError(f"toon must be true or false, not {toon!r}")
     if not isinstance(cast(object, physics), bool):  # MCP callers send any JSON type
         raise TypeError(f"physics must be true or false, not {physics!r}")
+    if not isinstance(cast(object, springs), bool):  # MCP callers send any JSON type
+        raise TypeError(f"springs must be true or false, not {springs!r}")
     _unit_settings(bpy.context.scene)
     asset = _gather(objects)
     plan: _Toon | None = None
     if toon:
         plan, textures = _toon_check(asset.meshes, textures, target)
     ragdoll = _ragdoll(asset) if physics else None
+    spring_bones = _spring_bones(asset) if springs else []
     stem = _asset_name(name, asset)
     actions = _actions(asset, animations)
     requested = _requested(asset, lods, collision, sockets)
@@ -1359,7 +1398,10 @@ def export_asset(
     folder.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".agent_export_", dir=folder))
     try:
-        manifest = _export(asset, target, stem, staging, levels, hulls, socket_objects, actions, plan)
+        manifest = _export(asset, target, stem, staging, levels, hulls, socket_objects, actions, plan,
+                           deform=spring_bones)
+        if springs:
+            _write_springs(asset, target, stem, staging, manifest)
         manifest["textures"] = _textures(textures, target, stem, staging, "UE_STANDARD" if plan is None else "UE_ANIME")
         contract = None if plan is None else _write_toon(plan, manifest["textures"], stem, staging)
         if contract is not None:
@@ -1382,7 +1424,10 @@ def export_asset(
 
 def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[dict[str, Any]],
             hulls: list[bpy.types.Object], socket_objects: list[bpy.types.Object],
-            actions: list[tuple[bpy.types.Action, bpy.types.ActionSlot]], toon: _Toon | None = None) -> dict[str, Any]:
+            actions: list[tuple[bpy.types.Action, bpy.types.ActionSlot]], toon: _Toon | None = None, *,
+            deform: Sequence[str] = ()) -> dict[str, Any]:
+    """The files of the asset, written in ``staging``, and their manifest; ``deform``: bones written
+    as deform bones too (the export writes deform bones only)."""
     settings = EXPORT_SETTINGS[target]
     file_format = str(settings["format"])
     extension = ".glb" if file_format == "GLTF" else ".fbx"
@@ -1404,6 +1449,10 @@ def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[d
     }
     session = _Session()
     try:
+        bones = armature.data.bones if armature is not None and isinstance(armature.data, bpy.types.Armature) else None
+        for bone in [] if bones is None else [bones[name] for name in deform if not bones[name].use_deform]:
+            session.later(functools.partial(setattr, bone, "use_deform", False))
+            bone.use_deform = True
         # Each mesh written, LOD levels too, with the asset mesh whose settings it takes.
         pairs = [*((m, m) for m in asset.meshes),
                  *((obj, m) for level in levels for m, obj in zip(asset.meshes, level["objects"], strict=True))]
@@ -1563,6 +1612,8 @@ def _manifest(path: Path) -> dict[str, Any]:
         _ = _bare(manifest["toon"], "the toon contract")
     if manifest.get("physics"):
         _ = _bare(manifest["physics"], "the physics file")
+    if manifest.get("springs"):
+        _ = _bare(manifest["springs"], "the springs' file")
     return manifest
 
 

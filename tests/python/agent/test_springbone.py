@@ -10,15 +10,16 @@ preview simulation."""
 
 import json
 import math
+import struct
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, override
+from typing import Any, cast, override
 from unittest import mock
 
 import bpy
 import numpy as np
-from agent import rig, skin
+from agent import export, rig, skin
 from agent.rig import springbone
 from bpy_extras import anim_utils
 from mathutils import Matrix, Vector
@@ -427,6 +428,130 @@ class SpringTest(unittest.TestCase):
         self.assertEqual(spring["bones"], [*HAIR_CHAIN, "hair_04_tip"])
         np.testing.assert_allclose(spring["gravity_dir"], [0.0, -math.sqrt(0.5), -math.sqrt(0.5)])
         self.assertAlmostEqual(spring["hit_radius"], 2.0)
+
+
+def one_root_rig() -> bpy.types.Object:
+    """``hair_rig`` with the body and shoulder bones under the root: one root, as engines want."""
+    return armature("Rig", [
+        ("root", None, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+        ("hair_01", "root", (0.0, 0.0, 1.0), (0.2, 0.0, 1.0)),
+        ("hair_02", "hair_01", (0.2, 0.0, 1.0), (0.4, 0.0, 1.0)),
+        ("hair_03", "hair_02", (0.4, 0.0, 1.0), (0.6, 0.0, 1.0)),
+        ("hair_04", "hair_03", (0.6, 0.0, 1.0), (0.8, 0.0, 1.0)),
+        ("body", "root", (-0.1, 0.0, 0.85), (0.9, 0.0, 0.85)),
+        ("shoulder", "root", (0.25, -0.5, 0.85), (0.25, 0.5, 0.85)),
+    ])
+
+
+def ribbons(arm: bpy.types.Object) -> bpy.types.Object:
+    """A ribbon along the hair chain, each rung weighted to its bone, and one along the body bone."""
+    verts: list[tuple[float, float, float]] = []
+    faces: list[tuple[int, int, int, int]] = []
+    for z, rungs in ((1.0, 9), (0.85, 11)):
+        base = len(verts)
+        verts += [(-0.1 + 0.1 * i if z < 1.0 else 0.1 * i, y, z) for i in range(rungs) for y in (-0.02, 0.02)]
+        faces += [(base + 2 * i, base + 2 * i + 1, base + 2 * i + 3, base + 2 * i + 2) for i in range(rungs - 1)]
+    mesh = bpy.data.meshes.new("Hair")
+    mesh.from_pydata(verts, [], faces)
+    obj = bpy.data.objects.new("Hair", mesh)
+    bpy.context.collection.objects.link(obj)
+    for k, bone in enumerate(HAIR_CHAIN):
+        obj.vertex_groups.new(name=bone).add([4 * k + j for j in range(4)], 1.0, 'REPLACE')
+    obj.vertex_groups.new(name="body").add(list(range(18, 40)), 1.0, 'REPLACE')
+    obj.vertex_groups["hair_04"].add([16, 17], 1.0, 'REPLACE')
+    modifier = obj.modifiers.new("Armature", 'ARMATURE')
+    assert isinstance(modifier, bpy.types.ArmatureModifier)
+    modifier.object = arm
+    obj.parent = arm
+    return obj
+
+
+def glb_chunks(path: Path) -> tuple[dict[str, Any], bytes]:
+    """A GLB file's JSON chunk, read, and the bytes after it (its binary chunk)."""
+    raw = path.read_bytes()
+    assert raw[:4] == b"glTF"
+    version, length = struct.unpack_from("<II", raw, 4)
+    assert (version, length) == (2, len(raw))
+    size, kind = struct.unpack_from("<II", raw, 12)
+    assert kind == 0x4E4F534A and size % 4 == 0  # "JSON", padded to 4 bytes
+    return json.loads(raw[20:20 + size]), raw[20 + size:]
+
+
+class EngineSpringTest(unittest.TestCase):
+    """``export_asset(springs=True)`` and ``export_springbones(into_gltf=)``."""
+
+    arm: bpy.types.Object
+    mesh: bpy.types.Object
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.arm = one_root_rig()
+        self.mesh = ribbons(self.arm)
+        rig.set_colliders(self.arm, [BODY_CAPSULE])
+        _ = rig.set_spring(self.arm, HAIR_CHAIN, rig.SpringSettings(stiffness=0.5))
+
+    def test_vrm_extension_in_glb(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = export.export_asset([self.mesh], target="GODOT", out_dir=folder, lods=False, springs=True)
+            path = Path(folder) / manifest["springs"]
+            self.assertEqual(manifest["springs"], next(f["path"] for f in manifest["files"] if f["role"] == "mesh"))
+            doc, binary = glb_chunks(path)
+            self.assertEqual(doc["extensionsUsed"].count("VRMC_springBone"), 1)
+            extension = doc["extensions"]["VRMC_springBone"]
+            self.assertEqual(extension["specVersion"], "1.0")
+            self.assertNotIn("agent_nodes", extension)
+            names = [node.get("name") for node in doc["nodes"]]
+            (spring,) = extension["springs"]
+            self.assertEqual([names[j["node"]] for j in spring["joints"]], [*HAIR_CHAIN, "hair_04_tip"])
+            self.assertEqual([names[c["node"]] for c in extension["colliders"]], ["body"])
+            # The tips deform in the file only.
+            data = self.arm.data
+            assert isinstance(data, bpy.types.Armature)
+            self.assertFalse(data.bones["hair_04_tip"].use_deform)
+            self.assertTrue(export.verify(manifest["manifest_path"])["ok"])
+            # Patching again replaces the extension and keeps the binary chunk byte for byte.
+            _ = rig.set_spring(self.arm, HAIR_CHAIN, rig.SpringSettings(stiffness=0.25))
+            result = rig.export_springbones(self.arm, None, into_gltf=str(path))
+            again, binary_again = glb_chunks(path)
+            self.assertEqual(binary_again, binary)
+            self.assertEqual(again["extensionsUsed"].count("VRMC_springBone"), 1)
+            self.assertEqual(again["extensions"]["VRMC_springBone"], json.loads(json.dumps(result)))
+            self.assertEqual(again["extensions"]["VRMC_springBone"]["springs"][0]["joints"][0]["stiffness"], 0.25)
+            self.assertEqual({k: v for k, v in again.items() if k not in ("extensions", "extensionsUsed")},
+                             {k: v for k, v in doc.items() if k not in ("extensions", "extensionsUsed")})
+
+    def test_springs_json_for_ue(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as other:
+            manifest = export.export_asset([self.mesh], target="UE5", out_dir=folder, lods=False, springs=True)
+            self.assertEqual(manifest["springs"], f"{manifest['name']}.springs.json")
+            written = json.loads((Path(folder) / manifest["springs"]).read_text())
+            expected = rig.export_springbones(self.arm, Path(other) / "ue.json", format="AGENT_UE")
+            self.assertEqual(written, json.loads(json.dumps(expected)))
+            mesh_file = next(f for f in manifest["files"] if f["role"] == "mesh")
+            self.assertEqual(mesh_file["bones"], {"count": 8, "roots": ["root"]})  # 7 bones and the tip
+            self.assertTrue(export.verify(manifest["manifest_path"])["ok"])
+
+    def test_springs_json_for_unity(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = export.export_asset([self.mesh], target="UNITY", out_dir=folder, lods=False, springs=True)
+            written = json.loads((Path(folder) / manifest["springs"]).read_text())
+        self.assertEqual(written["specVersion"], "1.0")
+        nodes = written["agent_nodes"]
+        self.assertEqual([nodes[j["node"]] for j in written["springs"][0]["joints"]], [*HAIR_CHAIN, "hair_04_tip"])
+
+    def test_springs_bad_input(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(TypeError, "springs"):
+                _ = export.export_asset([self.mesh], target="GODOT", out_dir=folder, springs=cast(Any, "yes"))
+            self.assertEqual(rig.clear_springs(self.arm), 1)
+            with self.assertRaisesRegex(ValueError, "springs: 'Rig' has no springs"):
+                _ = export.export_asset([self.mesh], target="GODOT", out_dir=folder, lods=False, springs=True)
+            self.assertEqual(list(Path(folder).iterdir()), [])  # refused before anything was written
+            with self.assertRaisesRegex(ValueError, "VRMC_springBone"):
+                _ = rig.export_springbones(self.arm, None, format="AGENT_UE", into_gltf=str(Path(folder) / "x.glb"))
+            with self.assertRaisesRegex(TypeError, "filepath"):
+                _ = rig.export_springbones(self.arm, None)
 
 
 class SimulateTest(unittest.TestCase):

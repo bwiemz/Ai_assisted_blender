@@ -19,7 +19,8 @@ from __future__ import annotations
 import itertools
 import json
 import math
-from collections.abc import Sequence
+import struct
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -355,10 +356,91 @@ def _point(matrix: Array, p: Vector) -> Array:
     return matrix[:3, :3] @ np.array(p.to_tuple()) + matrix[:3, 3]
 
 
+#: A GLB's chunk types (glTF 2.0, "Binary glTF Layout").
+_GLB_JSON, _GLB_MAGIC = 0x4E4F534A, b"glTF"
+_VRMC = "VRMC_springBone"
+
+
+def _read_gltf(path: Path) -> tuple[dict[str, Any], bytes | None]:
+    """A ``.gltf`` file's JSON, or a GLB's JSON chunk and every byte after it (None for ``.gltf``)."""
+    try:
+        raw = path.read_bytes()
+    except OSError as ex:
+        raise ValueError(f"into_gltf: cannot read {str(path)!r}: {ex}") from ex
+    rest: bytes | None = None
+    try:
+        if raw[:4] == _GLB_MAGIC:
+            if len(raw) < 20:
+                raise ValueError("it is cut short")
+            version, length = struct.unpack_from("<II", raw, 4)
+            size, kind = struct.unpack_from("<II", raw, 12)
+            if version != 2 or length != len(raw) or kind != _GLB_JSON or 20 + size > len(raw):
+                raise ValueError("its header or JSON chunk is not glTF 2.0's")
+            loaded = cast(object, json.loads(raw[20:20 + size]))
+            rest = raw[20 + size:]
+        else:
+            loaded = cast(object, json.loads(raw.decode("utf-8")))
+    except (ValueError, UnicodeDecodeError, struct.error) as ex:
+        raise ValueError(f"into_gltf: {str(path)!r} is not a glTF 2.0 file ({ex})") from ex
+    if not isinstance(loaded, dict) or not cast(dict[str, Any], loaded).get("asset"):
+        raise ValueError(f"into_gltf: {str(path)!r} is not a glTF 2.0 file (no asset)")
+    return cast(dict[str, Any], loaded), rest
+
+
+def _write_gltf(path: Path, document: Mapping[str, Any], rest: bytes | None) -> None:
+    """Write ``document`` back: a GLB's JSON chunk padded with spaces to 4 bytes, ``rest`` as it was."""
+    if rest is None:
+        path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+        return
+    chunk = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    chunk += b" " * (-len(chunk) % 4)
+    path.write_bytes(_GLB_MAGIC + struct.pack("<II", 2, 20 + len(chunk) + len(rest))
+                     + struct.pack("<II", len(chunk), _GLB_JSON) + chunk + rest)
+
+
+def _gltf_nodes(document: Mapping[str, Any]) -> dict[str, int]:
+    """Node index by name, a skin's joints first (a mesh node may share a bone's name)."""
+    nodes = cast(list[dict[str, Any]], document.get("nodes") or [])
+    skins = cast(list[dict[str, Any]], document.get("skins") or [])
+    joints = [int(j) for skin in skins for j in cast(list[int], skin.get("joints") or [])]
+    index: dict[str, int] = {}
+    for i in [*joints, *range(len(nodes))]:
+        name = nodes[i].get("name") if 0 <= i < len(nodes) else None
+        if isinstance(name, str):
+            index.setdefault(name, i)
+    return index
+
+
+def _vrmc(springs: Sequence[Mapping[str, Any]], capsules: Sequence[Capsule], node: Mapping[str, int]
+          ) -> dict[str, Any]:
+    """The ``VRMC_springBone`` 1.0 object, each bone's node index from ``node``."""
+    colliders: list[dict[str, Any]] = []
+    for c in capsules:
+        offset = (_GLTF @ np.array(c.head.to_tuple())).tolist()
+        if (c.tail - c.head).length < 1e-9:
+            shape: dict[str, Any] = {"sphere": {"offset": offset, "radius": c.radius}}
+        else:
+            shape = {"capsule": {"offset": offset, "radius": c.radius,
+                                 "tail": (_GLTF @ np.array(c.tail.to_tuple())).tolist()}}
+        colliders.append({"node": node[c.bone], "shape": shape})
+    return {
+        "specVersion": "1.0",
+        "colliders": colliders,
+        "colliderGroups": [{"name": "all", "colliders": list(range(len(colliders)))}] if colliders else [],
+        "springs": [{
+            "name": s["name"],
+            "joints": [{"node": node[j], "hitRadius": s["hit_radius"], "stiffness": s["stiffness"],
+                        "gravityPower": s["gravity_power"], "gravityDir": (_GLTF @ np.array(s["gravity_dir"])).tolist(),
+                        "dragForce": s["drag"]} for j in s["joints"]],
+            "colliderGroups": [0] if colliders else [],
+        } for s in springs],
+    }
+
+
 @returns("colliders", "springs",  # VRMC_springBone, or AGENT_UE:
           optional=("specVersion", "colliderGroups", "agent_nodes", "format", "version", "conventions"))
-def export_springbones(armature_obj: bpy.types.Object, filepath: str | Path, *,
-                       format: str = "VRMC_springBone") -> dict[str, Any]:
+def export_springbones(armature_obj: bpy.types.Object, filepath: str | Path | None, *,
+                       format: str = "VRMC_springBone", into_gltf: str | Path | None = None) -> dict[str, Any]:
     """
     Write the armature's springs and colliders as JSON, and return the same data.
 
@@ -371,41 +453,50 @@ def export_springbones(armature_obj: bpy.types.Object, filepath: str | Path, *,
       at rest, in UE's axes (Blender (x, y, z) = UE (x, -y, z)) and centimetres (armature units
       times 100).
 
-    :raises TypeError: For a non-armature.
-    :raises ValueError: For an unknown format, or springs or colliders whose bones are gone.
+    With ``into_gltf`` (a ``.gltf`` file or a GLB), the ``VRMC_springBone`` object goes into that
+    file, in place: its node indices are the file's nodes of the same names (no
+    ``agent_nodes``), it replaces any in the file's ``extensions``, and ``extensionsUsed`` lists
+    it. A GLB's binary chunk is kept byte for byte. ``filepath`` may then be None: no JSON file.
+    A deform-only export leaves out bones that deform nothing, such as springs' tips:
+    ``agent.export.export_asset(springs=True)`` keeps them.
+
+    :raises TypeError: For a non-armature, or no ``filepath`` without ``into_gltf``.
+    :raises ValueError: For an unknown format, springs or colliders whose bones are gone, or
+        with ``into_gltf``: another format, a file that is not glTF 2.0, or bones it has no node
+        for.
     """
     data = _armature(armature_obj)
+    if filepath is None and into_gltf is None:
+        raise TypeError("filepath must be a path (or None with into_gltf)")
+    if format not in (_VRMC, "AGENT_UE"):
+        raise ValueError(f"format must be 'VRMC_springBone' or 'AGENT_UE', not {format!r}")
+    if into_gltf is not None and format != _VRMC:
+        raise ValueError(f"into_gltf: only the VRMC_springBone format goes into a glTF file, not {format!r}")
     springs = _springs(armature_obj)
     capsules = _capsules(armature_obj)
     _check_collider_bones(armature_obj, capsules)
     result: dict[str, Any]
-    if format == "VRMC_springBone":
-        nodes = [b.name for b in data.bones]
-        index = {n: i for i, n in enumerate(nodes)}
-        colliders: list[dict[str, Any]] = []
-        for c in capsules:
-            offset = (_GLTF @ np.array(c.head.to_tuple())).tolist()
-            if (c.tail - c.head).length < 1e-9:
-                shape: dict[str, Any] = {"sphere": {"offset": offset, "radius": c.radius}}
-            else:
-                shape = {"capsule": {"offset": offset, "radius": c.radius,
-                                     "tail": (_GLTF @ np.array(c.tail.to_tuple())).tolist()}}
-            colliders.append({"node": index[c.bone], "shape": shape})
-        result = {
-            "specVersion": "1.0",
-            "colliders": colliders,
-            "colliderGroups": [{"name": "all", "colliders": list(range(len(colliders)))}] if colliders else [],
-            "springs": [{
-                "name": s["name"],
-                "joints": [{"node": index[j], "hitRadius": s["hit_radius"], "stiffness": s["stiffness"],
-                            "gravityPower": s["gravity_power"], "gravityDir": (_GLTF @ np.array(s["gravity_dir"])).tolist(),
-                            "dragForce": s["drag"]} for j in s["joints"]],
-                "colliderGroups": [0] if colliders else [],
-            } for s in springs],
-            "agent_nodes": nodes,
-        }
-    elif format == "AGENT_UE":
-        def rest(bone: str) -> Array:
+    if into_gltf is not None:
+        gltf = Path(into_gltf)
+        document, rest = _read_gltf(gltf)
+        nodes = _gltf_nodes(document)
+        wanted = [*(c.bone for c in capsules), *(j for s in springs for j in s["joints"])]
+        missing = sorted({bone for bone in wanted if bone not in nodes})
+        if missing:
+            raise ValueError(f"into_gltf: {str(gltf)!r} has no nodes for bones {', '.join(missing)} (a deform-only "
+                             "export leaves out bones that deform nothing; export_asset(springs=True) keeps them)")
+        result = _vrmc(springs, capsules, nodes)
+        extensions = cast(dict[str, Any], document.setdefault("extensions", {}))
+        extensions[_VRMC] = result
+        used = cast(list[str], document.setdefault("extensionsUsed", []))
+        if _VRMC not in used:
+            used.append(_VRMC)
+        _write_gltf(gltf, document, rest)
+    elif format == _VRMC:
+        bones = [b.name for b in data.bones]
+        result = {**_vrmc(springs, capsules, {name: i for i, name in enumerate(bones)}), "agent_nodes": bones}
+    else:
+        def rest_matrix(bone: str) -> Array:
             return np.array(data.bones[bone].matrix_local)
 
         def direction(world: Sequence[float]) -> list[float]:
@@ -421,15 +512,14 @@ def export_springbones(armature_obj: bpy.types.Object, filepath: str | Path, *,
                 "gravity_dir": "unit vector in UE world axes",
             },
             "colliders": [{"bone": c.bone, "radius": c.radius * 100.0,
-                           "head": (_UE @ _point(rest(c.bone), c.head)).tolist(),
-                           "tail": (_UE @ _point(rest(c.bone), c.tail)).tolist()} for c in capsules],
+                           "head": (_UE @ _point(rest_matrix(c.bone), c.head)).tolist(),
+                           "tail": (_UE @ _point(rest_matrix(c.bone), c.tail)).tolist()} for c in capsules],
             "springs": [{"name": s["name"], "bones": s["joints"], "stiffness": s["stiffness"], "drag": s["drag"],
                          "gravity_power": s["gravity_power"], "gravity_dir": direction(s["gravity_dir"]),
                          "hit_radius": s["hit_radius"] * 100.0} for s in springs],
         }
-    else:
-        raise ValueError(f"format must be 'VRMC_springBone' or 'AGENT_UE', not {format!r}")
-    Path(filepath).write_text(json.dumps(result, indent=2))
+    if filepath is not None:
+        Path(filepath).write_text(json.dumps(result, indent=2))
     return result
 
 
