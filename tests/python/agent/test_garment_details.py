@@ -203,6 +203,50 @@ class FrillTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             _ = details.frill(bpy.data.objects.new("Empty", None))
 
+    def test_frill_awkward_paths(self) -> None:
+        # A path vertical to within float noise hangs toward the front (-Y), as an exactly vertical one does.
+        for top in ((0.0, 0.0, 1.0), (1e-7, 0.0, 1.0), (0.0, 3e-8, 1.0)):
+            frill = details.frill([(0.0, 0.0, 0.0), top], width=0.05, amplitude=0.0)
+            co = world_co(frill)
+            sewn = len(members(frill, "sewn"))
+            hang = (co[-sewn:] - co[:sewn]).mean(axis=0)
+            np.testing.assert_allclose(hang, (0.0, -0.05, 0.0), atol=1e-4, err_msg=str(top))
+
+        # A mesh path's repeated point is skipped, not divided by; a path of one repeated point is refused.
+        mesh = bpy.data.meshes.new("Chain")
+        mesh.from_pydata([(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.2, 0.0, 0.0), (0.2, 0.0, 0.0)],
+                         [(0, 1), (1, 2), (2, 3)], [])
+        chain = bpy.data.objects.new("Chain", mesh)
+        bpy.context.collection.objects.link(chain)
+        co = world_co(details.frill(chain, width=0.03))
+        self.assertTrue(np.isfinite(co).all(), "no NaN vertices")
+        self.assertAlmostEqual(float(np.ptp(co[:, 0])), 0.2, delta=0.002)
+        dot_mesh = bpy.data.meshes.new("Dot")
+        dot_mesh.from_pydata([(0.3, 0.0, 0.0)] * 3, [(0, 1), (1, 2)], [])
+        dot = bpy.data.objects.new("Dot", dot_mesh)
+        bpy.context.collection.objects.link(dot)
+        before = counts()
+        with self.assertRaisesRegex(ValueError, "path"):
+            _ = details.frill(dot)
+        self.assertEqual(counts(), before)
+
+    def test_size_cap(self) -> None:
+        # Each argument is in range, but together they would make millions of vertices: refused up front.
+        before = counts()
+        with self.assertRaisesRegex(ValueError, "vertices"):
+            _ = details.frill([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], waves=50_000, rows=3)
+        with self.assertRaisesRegex(ValueError, "width") as caught:
+            _ = details.lace([(0.0, 0.0, 0.0), (300.0, 0.0, 0.0)], width=0.001)
+        self.assertNotIn("waves", str(caught.exception), "lace has no waves argument to give")
+        self.assertEqual(counts(), before)
+        bpy.ops.mesh.primitive_cylinder_add(vertices=64, radius=0.15, depth=1.0, location=(0.0, 0.0, 1.0))
+        body = bpy.context.active_object
+        assert body is not None
+        before = counts()
+        with self.assertRaisesRegex(ValueError, "width"):
+            _ = details.belt(body, height=1.0, width=6e-6, thickness=1e-6, buckle=None)
+        self.assertEqual(counts(), before)
+
     def test_ruffle_on_skirt_hem(self) -> None:
         skirt = details.pleated_skirt()
         co = world_co(skirt)
@@ -375,7 +419,9 @@ class OutfitDetailTest(unittest.TestCase):
             self.assertEqual(euler, 2 - 2 * 4, "a closed button with 4 holes")
 
         # SEPARATE: one new object holding them all, parented to the target.
+        before = counts()
         separate = details.buttons(body, points[:3], holes=2, mode="SEPARATE", name="Studs")
+        self.assertEqual(counts(), (before[0] + 1, before[1] + 1), "one new object and mesh, nothing left over")
         self.assertEqual(separate.name, "Studs")
         self.assertEqual(separate.parent, body)
         self.assertEqual(len(set(face_ints(separate, "agent_insert").tolist())), 3)

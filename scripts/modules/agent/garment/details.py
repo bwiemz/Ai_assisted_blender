@@ -78,6 +78,7 @@ _BUTTON_LIFT = 0.001  # metres a button's base sits off the surface
 _MOST_TAILS = 4
 _MOST_HOLES = 8
 _MOST_POINTS = 10_000
+_MOST_VERTICES = 1_000_000  # a frill's, lace's or belt's strap: past this, a call would hang, not build
 
 
 @dataclass(frozen=True)
@@ -211,7 +212,8 @@ def frill(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 
         mesh or curve.
     :raises ValueError: If a size is not finite or out of range (``width`` over 0, ``amplitude`` at
         least 0, ``gather`` at least 1, ``waves`` and ``rows`` at least 1), ``path`` has fewer than 2
-        distinct points or its object's edges do not make one chain, or ``name`` is empty.
+        distinct points or its object's edges do not make one chain, the frill would have over
+        1,000,000 vertices (too many waves or rows for the path), or ``name`` is empty.
     """
     settings = _settings(width=width, waves=waves, amplitude=amplitude, gather=gather, rows=rows, name=name)
     points, closed = _path(path)
@@ -353,18 +355,26 @@ def _path(path: object) -> tuple[Floats, bool]:
             raise ValueError(f"path: the edges of {path.name!r} must make one chain, open or closed, not "
                              f"{len(runs) + tangled} pieces{' (some branching)' if tangled else ''}")
         order, closed = runs[0]
-        return co[order], closed
-    if isinstance(path, (str, bytes)) or not isinstance(path, Iterable):
-        raise TypeError(f"path must be points or a mesh or curve object, not {shown(path)}")
-    co = _points(path, "path")
-    if len(co):
-        co = co[np.concatenate([[True], np.linalg.norm(np.diff(co, axis=0), axis=1) > 1e-9])]
-    closed = len(co) > 3 and float(np.linalg.norm(co[-1] - co[0])) <= 1e-9
-    if closed:
-        co = co[:-1]
+        co = _distinct(co[order])
+        if closed and len(co) > 1 and float(np.linalg.norm(co[-1] - co[0])) <= 1e-9:
+            co = co[:-1]
+    else:
+        if isinstance(path, (str, bytes)) or not isinstance(path, Iterable):
+            raise TypeError(f"path must be points or a mesh or curve object, not {shown(path)}")
+        co = _distinct(_points(path, "path"))
+        closed = len(co) > 3 and float(np.linalg.norm(co[-1] - co[0])) <= 1e-9
+        if closed:
+            co = co[:-1]
     if len(co) < 2:
         raise ValueError(f"path must have at least 2 distinct points, not {len(co)}")
     return co, closed
+
+
+def _distinct(co: Floats) -> Floats:
+    """``co`` without a point that repeats the one before it (within 1 nm)."""
+    if not len(co):
+        return co
+    return co[np.concatenate([[True], np.linalg.norm(np.diff(co, axis=0), axis=1) > 1e-9])]
 
 
 def _points(value: object, arg: str) -> Floats:
@@ -505,10 +515,15 @@ def _strip(settings: _Frill, points: Floats, closed: bool, drop: Floats, lift: F
         length = length[:-1]
     at = np.concatenate([[0.0], np.cumsum(length)])
     total = float(at[-1])
-    waves = settings.waves if settings.waves is not None else max(1, round(total * settings.gather / settings.width))
-    if waves > _MOST_WAVES:
-        raise ValueError(f"waves: a path {total:g} m long would wave {waves} times at width {settings.width:g} "
-                         f"(at most {_MOST_WAVES}): give waves, or a larger width")
+    wanted = float(settings.waves) if settings.waves is not None else total * settings.gather / settings.width
+    if (_SAMPLES_PER_WAVE * (max(1.0, wanted) + 1.0) + count + 1) * (settings.rows + 1) > _MOST_VERTICES:
+        if repeat is not None:
+            raise ValueError(f"width: lace {settings.width:g} m wide along a path {total:g} m long would have over "
+                             f"{_MOST_VERTICES} vertices: give a larger width or a shorter path")
+        raise ValueError(f"waves: a frill along a path {total:g} m long, with {max(1.0, wanted):.0f} waves and "
+                         f"{settings.rows} rows, would have over {_MOST_VERTICES} vertices: give fewer waves or "
+                         f"rows, a larger width or a shorter path")
+    waves = settings.waves if settings.waves is not None else max(1, round(wanted))
     uniform = np.linspace(0.0, total, _SAMPLES_PER_WAVE * waves + (0 if closed else 1), endpoint=not closed)
     s = np.union1d(uniform, at[:-1] if closed else at)
     s = s[np.concatenate([[True], np.diff(s) > 1e-7 * total])]
@@ -525,9 +540,11 @@ def _strip(settings: _Frill, points: Floats, closed: bool, drop: Floats, lift: F
     straight = _unit(points[after] - points[index])
     tangent = np.where(np.linalg.norm(tangent, axis=1, keepdims=True) > 0.0, tangent, straight)
     down = lerp(np.asarray(drop, dtype=np.float64))
-    down = _unit(down - np.einsum("ij,ij->i", down, tangent)[:, None] * tangent)
+    square = down - np.einsum("ij,ij->i", down, tangent)[:, None] * tangent
+    # Drop along the path (to within rounding): hang toward the front instead.
+    lost = np.linalg.norm(square, axis=1) <= 1e-6 * np.linalg.norm(down, axis=1)
+    down = _unit(square)
     front = np.array([0.0, -1.0, 0.0])
-    lost = np.linalg.norm(down, axis=1) == 0.0  # drop along the path: hang toward the front instead
     down[lost] = _unit(front - (tangent[lost] @ front)[:, None] * tangent[lost])
     sway = np.cross(down, tangent)
     if lift is not None:
@@ -741,8 +758,9 @@ def belt(body_obj: bpy.types.Object, *, height: float, width: float = 0.04, thic
         ``agent.shapes.sweep`` lays them) and the buckle's projected from its front beside them.
     :raises TypeError: If ``body_obj`` is not a mesh object or an argument has the wrong type.
     :raises ValueError: If ``height`` is not finite or misses the body, a size is not a finite
-        number over 0 (``offset`` at least 0), ``buckle`` is not None or in ``BUCKLES``,
-        ``forward`` is zero or vertical, or ``name`` is empty.
+        number over 0 (``offset`` at least 0), ``width`` is so small the strap would have over
+        1,000,000 vertices, ``buckle`` is not None or in ``BUCKLES``, ``forward`` is zero or
+        vertical, or ``name`` is empty.
     """
     body = _mesh_object(body_obj, "body_obj")
     level = number(height, "height")
@@ -766,7 +784,12 @@ def belt(body_obj: bpy.types.Object, *, height: float, width: float = 0.04, thic
         low, high = (float(co[:, 2].min()), float(co[:, 2].max())) if len(co) else (0.0, 0.0)
         raise ValueError(f"height: {body.name!r} has no cross-section to go round at z = {level:g} "
                          f"(it runs from z = {low:g} to {high:g})")
-    outline = _divided(_grown(hull, gap), 0.5 * strap)
+    grown = _grown(hull, gap)
+    perimeter = float(np.linalg.norm(np.roll(grown, -1, axis=0) - grown, axis=1).sum())
+    if 4.0 * (perimeter / (0.5 * strap) + len(grown)) > _MOST_VERTICES:
+        raise ValueError(f"width: a strap {strap:g} m wide round an outline {perimeter:g} m long would have over "
+                         f"{_MOST_VERTICES} vertices: give a larger width")
+    outline = _divided(grown, 0.5 * strap)
     path = np.column_stack([outline, np.full(len(outline), level)])
     # The profile's x points into a counter-clockwise loop: the strap stands outward from the path.
     profile = np.array([[0.0, -0.5 * strap], [0.0, 0.5 * strap], [-thick, 0.5 * strap], [-thick, -0.5 * strap]])
@@ -875,7 +898,8 @@ def lace(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 0
         mesh or curve.
     :raises ValueError: If ``width`` is not a finite number over 0, ``pattern`` is not in
         ``LACE_PATTERNS``, ``texture_size`` is outside 16 to 4096, ``filepath`` or ``name`` is
-        empty, or ``path`` is not a chain of at least 2 distinct points.
+        empty, ``path`` is not a chain of at least 2 distinct points, or the lace would have over
+        1,000,000 vertices (a path too long for ``width``).
     """
     across = number(width, "width", low=0.0, above=True)
     kind = _choice(pattern, "pattern", LACE_PATTERNS)
@@ -1072,11 +1096,14 @@ def _join(objects: list[bpy.types.Object]) -> None:
     if len(objects) < 2:
         return
     first = objects[0]
+    joined = [obj.data for obj in objects[1:]]
     with bpy.context.temp_override(active_object=first, object=first, selected_objects=objects,
                                    selected_editable_objects=objects):
         result = bpy.ops.object.join()
     if 'FINISHED' not in result:
         raise RuntimeError(f"joining the buttons into {first.name!r} failed")
+    # Joining removes the objects but not their meshes.
+    bpy.data.batch_remove([mesh for mesh in joined if mesh is not None and mesh.users == 0])
 
 
 def _lace_material(name: str, image: bpy.types.Image) -> bpy.types.Material:
