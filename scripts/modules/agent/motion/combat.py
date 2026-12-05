@@ -230,11 +230,14 @@ def _check_move(move: object) -> Move:
     raise TypeError(f"move must be a Move (or its to_json dict), not {shown(move)}")
 
 
-def _marked(move: Move) -> list[tuple[str, int]]:
-    """The move's markers: its phases, hits and events."""
-    phases = [("startup", 0), ("active", move.startup), ("recovery", move.startup + move.active),
-              ("end", move.length)]
-    return [*phases, *(("hit", h) for h in move.hit_frames), *((_EVENT + n, f) for f, n, _ in move.events)]
+def _marked(move: Move) -> list[tuple[str, int, dict[str, Any] | None]]:
+    """The move's markers: its phases, hits and events (each event's with its own data, events
+    of one name too)."""
+    phases: list[tuple[str, int, dict[str, Any] | None]] = [
+        ("startup", 0, None), ("active", move.startup, None), ("recovery", move.startup + move.active, None),
+        ("end", move.length, None)]
+    return [*phases, *(("hit", h, None) for h in move.hit_frames),
+            *((_EVENT + n, f, dict(d)) for f, n, d in move.events)]
 
 
 def _first_frame(action: bpy.types.Action) -> tuple[int, int]:
@@ -263,7 +266,7 @@ def mark(action: bpy.types.Action, move: Move) -> None:
     markers = source.pose_markers
     for marker in [m for m in markers if m.name in MARKERS or m.name.startswith(_EVENT)]:
         markers.remove(marker)
-    for name, frame in _marked(checked):
+    for name, frame, _ in _marked(checked):
         made = markers.new(name)
         made.frame = first + frame
     source[_MOVE] = json.dumps({**checked.to_json(), "start": first})
@@ -776,12 +779,11 @@ def _engine_events(action: bpy.types.Action, first: int, last: int,  # pyright: 
                              f"{first} to {last}: mark it again (agent.motion.combat.mark)")
         return absolute - first
 
-    data = {_EVENT + name: dict(values) for _, name, values in move.events}
     notifies: list[dict[str, Any]] = []
-    for name, frame in _marked(move):
+    for name, frame, data in _marked(move):
         offset = at(frame, name)
         notifies.append({"name": name, "frame": offset, "time": offset / fps,
-                         **({"data": data[name]} if name in data else {})})
+                         **({"data": data} if data is not None else {})})
     windows: list[dict[str, Any]] = []
     for low, high, into in move.cancel_windows:
         begin, finish = at(low, "cancel window"), at(high, "cancel window")
@@ -796,11 +798,14 @@ def _engine_events(action: bpy.types.Action, first: int, last: int,  # pyright: 
 # Smears, weapon trails and combos
 
 _COMBO = "AGENT_COMBO"
+_LAST_FRAME = 1048574  # Blender's last frame (and minus it, its first)
+_COLLAPSED = 1e-24  # a bone's matrix with a determinant this small has been scaled to nothing
 
 
 def _window(action: bpy.types.Action, frames: object, *, before: int = 0) -> list[int]:
     """``frames`` (each once, rising), or the active frames of the action's move with ``before``
-    frames before them (none before the action's first)."""
+    frames before them (none before the action's first): at most ``_pose.MAX_FRAMES``, each with
+    the frames either side of it in Blender's."""
     if frames is None:
         found = _stored(action)
         if found is None:
@@ -808,10 +813,14 @@ def _window(action: bpy.types.Action, frames: object, *, before: int = 0) -> lis
                              "active frames from: pass frames")
         move, start = found
         low = max(start + move.startup - before, _first_frame(action)[0])
-        return list(range(low, start + move.startup + move.active))
-    chosen = sorted({whole(f, f"frames[{k}]", low=-(2**31)) for k, f in enumerate(_items(frames, "frames"))})
-    if not chosen:
-        raise ValueError("frames must not be empty")
+        chosen = list(range(low, start + move.startup + move.active))
+    else:
+        chosen = sorted({whole(f, f"frames[{k}]", low=1 - _LAST_FRAME, high=_LAST_FRAME - 1)
+                         for k, f in enumerate(_items(frames, "frames"))})
+        if not chosen:
+            raise ValueError("frames must not be empty")
+    if len(chosen) > _pose.MAX_FRAMES:
+        raise ValueError(f"frames: at most {_pose.MAX_FRAMES}, not {len(chosen)}")
     return chosen
 
 
@@ -857,14 +866,15 @@ def _motions(mesh_obj: bpy.types.Object, obj: bpy.types.Object, action: bpy.type
     """
     At each of ``frames``, ``action`` playing: each bone's matrix from the mesh's rest coordinates
     to the world, as the Armature modifier moves them (or the mesh's own, when it hangs from the
-    bone), shape (bones, 4, 4); and each bone's centre in rest coordinates, shape (bones, 3).
+    bone), shape (bones, 4, 4); and each bone's centre in rest coordinates, shape (bones, 3), from
+    the first frame its matrix is not scaled to nothing on (the origin when it is on all of them).
     """
     data = obj.data
     pose = obj.pose
     assert isinstance(data, bpy.types.Armature) and pose is not None
     scene = bpy.context.scene
     out: dict[int, np.ndarray] = {}
-    centres = np.zeros((len(names), 3))
+    posed: dict[int, np.ndarray] = {}
     with _pose.playing(obj, action):
         for frame in frames:
             scene.frame_set(frame)
@@ -873,11 +883,13 @@ def _motions(mesh_obj: bpy.types.Object, obj: bpy.types.Object, action: bpy.type
                         obj.matrix_world @ pose.bones[name].matrix @ data.bones[name].matrix_local.inverted() @ into
                         for name in names]
             out[frame] = np.array([np.array(m) for m in matrices])
-            if frame == frames[0]:
-                for k, name in enumerate(names):
-                    bone = pose.bones[name]
-                    centre = obj.matrix_world @ ((bone.head + bone.tail) / 2.0)
-                    centres[k] = np.array(matrices[k].inverted() @ centre)
+            posed[frame] = np.array([[*(obj.matrix_world @ ((pose.bones[name].head + pose.bones[name].tail) / 2.0)),
+                                      1.0] for name in names])
+    centres = np.zeros((len(names), 3))
+    for k in range(len(names)):
+        frame = next((f for f in frames if abs(np.linalg.det(out[f][k][:3, :3])) > _COLLAPSED), None)
+        if frame is not None:
+            centres[k] = (np.linalg.inv(out[frame][k]) @ posed[frame][k])[:3]
     return out, centres
 
 
@@ -892,7 +904,9 @@ def smear(mesh_obj: bpy.types.Object, armature: bpy.types.Object, action: bpy.ty
     one of its bones. A vertex's motion is its bone's (the one weighing on it most): measured on each
     of ``frames`` from the frame before to the frame after, in the bone's own space (where a swing's
     blade moves much the same way all through it) and averaged. Its trailing side is where
-    (vertex − the bone's centre) · velocity < 0; the rest of the mesh stays as it is.
+    (vertex − the bone's centre) · velocity < 0; the rest of the mesh stays as it is. A frame whose
+    measure takes in one where the bone is scaled to nothing (a part hidden) gives its vertices no
+    motion; the other frames still count.
 
     The key's value is keyed on ``action`` itself, for the mesh's shape keys (a slot named after
     them), constant between frames, so the smear goes with that attack and no other. To see it in
@@ -905,15 +919,18 @@ def smear(mesh_obj: bpy.types.Object, armature: bpy.types.Object, action: bpy.ty
 
     A "Basis" key is made first when the mesh has no shape keys.
 
-    :param frames: The frames it shows on (the action's frames); default the active frames of the
-        action's move (``mark``).
+    :param frames: The frames it shows on (the action's frames), at most ``agent.mocap._pose``'s
+        ``MAX_FRAMES``, each with the frames either side of it in Blender's (-1048574 to 1048574);
+        default the active frames of the action's move (``mark``). The frames sampled (these and
+        their neighbours) times the mesh's bones are at most ``MAX_SAMPLES``.
     :param stretch: How far back, in frames of travel: over 0.
     :param name: The shape key's name; a taken name gets the Blender way's next (``smear.001``).
     :return: The shape key's name.
     :raises TypeError: For a non-mesh ``mesh_obj``, a non-armature, a non-action, or a frame or
         stretch of the wrong type.
     :raises ValueError: For a mesh the armature does not deform, no frames (or none to take: an
-        action without a move), a stretch of 0 or less, or an empty name.
+        action without a move), too many frames or a frame out of Blender's, a stretch of 0 or
+        less, or an empty name.
     """
     if not isinstance(cast(object, mesh_obj), bpy.types.Object) or not isinstance(mesh_obj.data, bpy.types.Mesh):
         raise TypeError(f"mesh_obj must be a mesh object, not {shown(mesh_obj)}")
@@ -923,6 +940,10 @@ def smear(mesh_obj: bpy.types.Object, armature: bpy.types.Object, action: bpy.ty
     key_name = check_name(name, "smear")
     window = _window(source, frames)
     names, weights, parented = _skin(mesh_obj, obj)
+    sampled = sorted({g for f in window for g in (f - 1, f, f + 1)})
+    if len(sampled) * len(names) > _pose.MAX_SAMPLES:
+        raise ValueError(f"frames: {len(sampled)} frames to sample (each with the frames either side) for "
+                         f"{len(names)} bones is over {_pose.MAX_SAMPLES} bone samples: pass fewer frames")
     mesh = mesh_obj.data
     count = len(mesh.vertices)
     keys = mesh.shape_keys
@@ -930,8 +951,8 @@ def smear(mesh_obj: bpy.types.Object, armature: bpy.types.Object, action: bpy.ty
     (keys.reference_key.data if keys is not None else mesh.vertices).foreach_get("co", rest)
     rest = rest.reshape(count, 3)
 
-    motions, centres = _motions(mesh_obj, obj, source, names, parented,
-                                sorted({g for f in window for g in (f - 1, f, f + 1)}))
+    motions, centres = _motions(mesh_obj, obj, source, names, parented, sampled)
+    whole_bones = {f: np.abs(np.linalg.det(m[:, :3, :3])) > _COLLAPSED for f, m in motions.items()}
     points = np.column_stack([rest, np.ones(count)])
 
     def at(frame: int) -> np.ndarray:
@@ -941,11 +962,17 @@ def smear(mesh_obj: bpy.types.Object, armature: bpy.types.Object, action: bpy.ty
     bone = np.argmax(weights, axis=1)
     held = weights.any(axis=1)
     velocity = np.zeros((count, 3))
+    counted = np.zeros(count)
     for frame in window:
+        usable = whole_bones[frame - 1] & whole_bones[frame] & whole_bones[frame + 1]
+        moving = usable[bone]
+        if not moving.any():
+            continue
         world = (at(frame + 1) - at(frame - 1)) / 2.0
-        into_rest = np.linalg.inv(motions[frame][:, :3, :3])
-        velocity += np.einsum("vab,vb->va", into_rest[bone], world)
-    velocity /= len(window)
+        into_rest = np.linalg.inv(np.where(usable[:, None, None], motions[frame][:, :3, :3], np.eye(3)))
+        velocity[moving] += np.einsum("vab,vb->va", into_rest[bone[moving]], world[moving])
+        counted += moving
+    velocity = np.divide(velocity, counted[:, None], out=np.zeros_like(velocity), where=counted[:, None] > 0.0)
     trailing = held & (np.einsum("va,va->v", rest - centres[bone], velocity) < 0.0)
     offsets = np.where(trailing[:, None], -factor * velocity, 0.0)
 
@@ -969,11 +996,10 @@ def smear(mesh_obj: bpy.types.Object, armature: bpy.types.Object, action: bpy.ty
         if old is not None:
             bag.fcurves.remove(old)
         curve = bag.fcurves.new(path)
-        shown_on = set(window)
-        span = list(range(window[0] - 1, window[-1] + 2))
-        curve.keyframe_points.add(len(span))
-        curve.keyframe_points.foreach_set("co", [v for f in span for v in (float(f), 1.0 if f in shown_on else 0.0)])
-        curve.keyframe_points.foreach_set("interpolation", [_CONSTANT] * len(span))
+        shown_on = set(window)  # keyed 1 on these and 0 on the frames either side: constant, 0 everywhere else
+        curve.keyframe_points.add(len(sampled))
+        curve.keyframe_points.foreach_set("co", [v for f in sampled for v in (float(f), 1.0 if f in shown_on else 0.0)])
+        curve.keyframe_points.foreach_set("interpolation", [_CONSTANT] * len(sampled))
         curve.update()
     except Exception:
         if made_slot and slot is not None:
@@ -1001,13 +1027,15 @@ def weapon_trail(armature: bpy.types.Object, action: bpy.types.Action, *, bone: 
     :param bone: The weapon's bone.
     :param base: Where the blade starts along the bone, as a share of its length (finite).
     :param tip: Where it ends, past ``base``.
-    :param frames: The frames it sweeps (two or more); default the frame before the action's
-        move's active frames (``mark``) and those frames.
+    :param frames: The frames it sweeps (two or more, at most ``agent.mocap._pose``'s
+        ``MAX_FRAMES``, from -1048573 to 1048573); default the frame before the action's move's
+        active frames (``mark``) and those frames.
     :param name: The object's name (and its mesh's); a taken one gets the Blender way's next.
     :return: The trail.
     :raises TypeError: For a non-armature, a non-action, or a bone, frame or share of the wrong type.
     :raises ValueError: For a bone the armature does not have, a ``tip`` not past ``base``, fewer
-        than two frames (or none to take: an action without a move), or an empty name.
+        than two frames (or none to take: an action without a move), too many frames or a frame
+        out of Blender's, or an empty name.
     """
     obj = _pose.armature(armature, "armature")
     source = _pose.check_action(action)
@@ -1066,7 +1094,7 @@ def _section_name(name: str, used: set[str]) -> str:
 @returns("fps", "sections", "transitions",
          nested={"sections": ("name", "action", "move", "start", "frames"),
                  "transitions": ("from", "to", "frame", "time", "window", "blend")})
-def combo(steps: Sequence[tuple[bpy.types.Action, Move]], *, blend: int = 3) -> dict[str, Any]:
+def combo(steps: Sequence[tuple[bpy.types.Action, Move | Mapping[str, Any]]], *, blend: int = 3) -> dict[str, Any]:
     """
     A combo: ``steps`` (each an action and its move) played one after another, each going into
     the next in the first of its move's cancel windows that leads there (one whose ``into`` names
@@ -1082,13 +1110,14 @@ def combo(steps: Sequence[tuple[bpy.types.Action, Move]], *, blend: int = 3) -> 
       animation), ``window`` (the window's first and last frames) and ``blend`` (frames).
     * ``fps``: the scene's frame rate, which ``time`` counts in.
 
-    :param steps: ``(action, move)`` pairs, the move a ``Move`` or its ``to_json`` dict (for one
-        ``mark`` put on the action: ``move_of(action)``).
+    :param steps: ``(action, move)`` pairs, the move a ``Move`` or its ``to_json`` dict: the one
+        ``mark`` put on the action (``move_of(action)``) when it has one, since the export writes
+        the action's cancel windows from that.
     :param blend: Frames to blend over at each transition (0 or more).
     :raises TypeError: For steps, a step, an action or a move of the wrong type (naming the step).
-    :raises ValueError: For no steps, a step that is not a pair, a move longer than its action
-        from its start, a step whose move has no cancel window into the next (naming it), or a
-        blend under 0.
+    :raises ValueError: For no steps, a step that is not a pair, a move other than the one marked
+        on its action, a move longer than its action from its start, a step whose move has no
+        cancel window into the next (naming it), or a blend under 0.
     """
     items = _items(steps, "steps")
     if not items:
@@ -1111,6 +1140,10 @@ def combo(steps: Sequence[tuple[bpy.types.Action, Move]], *, blend: int = 3) -> 
             found = _stored(action)
         except (TypeError, ValueError) as ex:
             raise type(ex)(f"{where}: {ex}") from ex
+        if found is not None and found[0] != move:
+            raise ValueError(f"{where}: move {move.name!r} is not the one marked on action {action.name!r} "
+                             f"({found[0].name!r}, whose cancel windows its export gives the engine): pass "
+                             "move_of(action), or mark this one on it (agent.motion.combat.mark)")
         first, last = _first_frame(action)
         start = found[1] if found is not None else first
         if start + move.length > last:

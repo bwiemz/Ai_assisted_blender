@@ -274,8 +274,23 @@ def import_animations(skeleton):
     return sequences
 
 
+def _combo_problem(data):
+    """Why ``data`` (a combo file's) is not a combo a montage can be made of; None when it is."""
+    if not isinstance(data.get("name"), str) or not data["name"]:
+        return "its name is not a string"
+    sections = data.get("sections")
+    if not isinstance(sections, list) or not sections:
+        return "it has no sections"
+    for k, section in enumerate(sections):
+        if not isinstance(section, dict) or not all(isinstance(section.get(key), str) and section[key]
+                                                    for key in ("name", "action")):
+            return "its section %d has no name or no action" % k
+    return None
+
+
 def _combos():
-    """The combo files beside this script (``AGENT_COMBO``), by file name."""
+    """The combo files beside this script (``AGENT_COMBO``), by file name. One this script cannot
+    read is passed over with a warning naming it."""
     found = {}
     for name in sorted(os.listdir(FOLDER)):
         if not name.endswith(".json"):
@@ -285,8 +300,14 @@ def _combos():
                 data = json.load(file)
         except (OSError, ValueError):
             continue
-        if isinstance(data, dict) and data.get("format") == "AGENT_COMBO":
-            found[name] = data
+        if not isinstance(data, dict) or data.get("format") != "AGENT_COMBO":
+            continue
+        problem = _combo_problem(data)
+        if problem is not None:
+            unreal.log_warning("%s is not a combo this script can read (%s): no montage is made from it"
+                               % (name, problem))
+            continue
+        found[name] = data
     return found
 
 

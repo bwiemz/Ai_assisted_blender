@@ -7,14 +7,19 @@
 
 """``agent.motion.combat``: move timing, events, attacks, root motion, held timing and their export."""
 
+import ast
 import dataclasses
+import importlib
 import json
 import math
+import os
 import tempfile
 import unittest
 from itertools import pairwise
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast, override
+from unittest import mock
 
 import bmesh
 import bpy
@@ -386,7 +391,8 @@ class ExportEventsTest(unittest.TestCase):
         slash = combat.attack(obj, "SLASH_H")
         move = combat.move_of(slash)
         assert move is not None
-        combat.mark(slash, dataclasses.replace(move, events=((10, "sfx", {"sound": "swing"}),),
+        # Two events of one name (a sound each), each with its own data.
+        combat.mark(slash, dataclasses.replace(move, events=((10, "sfx", {"sound": "swing"}), (20, "sfx", {"sound": "clang"})),
                                                cancel_windows=((14, 26, ("Kick",)),)))
         slash.use_fake_user = True
         assert obj.animation_data is not None
@@ -410,11 +416,11 @@ class ExportEventsTest(unittest.TestCase):
             self.assertEqual(events["action"], "Slash_H")
             names = {(n["name"], n["frame"]) for n in events["notifies"]}
             self.assertEqual(names, {("startup", 0), ("active", 8), ("hit", 8), ("recovery", 12), ("end", 26),
-                                     ("ev:sfx", 10)})
+                                     ("ev:sfx", 10), ("ev:sfx", 20)})
             hit = next(n for n in events["notifies"] if n["name"] == "hit")
             self.assertAlmostEqual(hit["time"], 8 / 30)
-            sfx = next(n for n in events["notifies"] if n["name"] == "ev:sfx")
-            self.assertEqual(sfx["data"], {"sound": "swing"})
+            sfx = {n["frame"]: n["data"] for n in events["notifies"] if n["name"] == "ev:sfx"}
+            self.assertEqual(sfx, {10: {"sound": "swing"}, 20: {"sound": "clang"}})
             (window,) = events["windows"]
             self.assertEqual((window["name"], window["into"]), ("cancel:Kick", ["Kick"]))
             self.assertAlmostEqual(window["time"], 14 / 30)
@@ -534,6 +540,51 @@ class SmearTrailComboTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "frames"):
             _ = combat.smear(box, self.obj, unmarked)
 
+    def test_smear_frames_bounded(self) -> None:
+        """Keys only on the frames the smear shows on and their neighbours, however far apart; no
+        frame past Blender's (the frames around it are sampled); no more frames than a call samples."""
+        box = blade(self.obj, self.sword)
+        _ = combat.smear(box, self.obj, self.action, frames=[3, 400_000], name="far")
+        curve = next(c for c in curves(self.action) if c.data_path == 'key_blocks["far"].value')
+        self.assertEqual([(round(k.co[0]), k.co[1]) for k in curve.keyframe_points],
+                         [(2, 0.0), (3, 1.0), (4, 0.0), (399_999, 0.0), (400_000, 1.0), (400_001, 0.0)])
+        mesh = box.data
+        assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is not None
+        keys = len(mesh.shape_keys.key_blocks)
+        pose = importlib.import_module("agent.mocap._pose")
+        cases: list[tuple[list[int], dict[str, Any]]] = [
+            ([1_048_574], {}), ([-1_048_574], {}), ([1, 2, 3, 4, 5], {"MAX_FRAMES": 4}),
+            ([3, 10], {"MAX_SAMPLES": 5}),  # 6 frames sampled for 1 bone
+        ]
+        for frames, limits in cases:
+            with self.subTest(frames=frames[:3], limits=limits), \
+                    mock.patch.multiple(pose, **(limits or {"MAX_FRAMES": pose.MAX_FRAMES})):
+                with self.assertRaisesRegex(ValueError, "frames"):
+                    _ = combat.smear(box, self.obj, self.action, frames=frames)
+                self.assertEqual(len(mesh.shape_keys.key_blocks), keys)
+
+    def test_smear_skips_collapsed_bone(self) -> None:
+        """A bone scaled to nothing on a frame (a common way to hide a part) gives its vertices no
+        motion on the smear's frames that sample it; the rest still count."""
+        box = blade(self.obj, self.sword)
+        bone = pose_bone(self.obj, self.sword)
+        for frame, size in ((0, 1.0), (9, 0.0), (10, 1.0)):
+            bone.scale = (size, size, size)
+            _ = bone.keyframe_insert("scale", frame=frame)
+        name = combat.smear(box, self.obj, self.action)  # active frames 8 to 11: 8, 9 and 10 sample frame 9
+        only = combat.smear(box, self.obj, self.action, frames=[11], name="only")
+        nothing = combat.smear(box, self.obj, self.action, frames=[10], name="nothing")
+        mesh = box.data
+        assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is not None
+        blocks = mesh.shape_keys.key_blocks
+        rest = [Vector(cast(Any, k).co) for k in blocks["Basis"].data]
+        found = {n: [Vector(cast(Any, k).co) - r for k, r in zip(blocks[n].data, rest, strict=True)]
+                 for n in (name, only, nothing)}
+        self.assertTrue(any(d.length > 1e-6 for d in found[only]))
+        for got, wanted in zip(found[name], found[only], strict=True):
+            self.assertLess((got - wanted).length, 1e-5)
+        self.assertTrue(all(d.length == 0.0 for d in found[nothing]))
+
     def test_trail_follows_blade(self) -> None:
         trail = combat.weapon_trail(self.obj, self.action, bone=self.sword, base=0.25)
         self.assertEqual(trail.name, "Trail")
@@ -585,6 +636,9 @@ class SmearTrailComboTest(unittest.TestCase):
         assert moves[0] is not None and moves[1] is not None and moves[2] is not None
         opener = dataclasses.replace(moves[0], cancel_windows=((14, 20, ("Kick",)), (12, 20, ("Slash_V",))))
         follow = dataclasses.replace(moves[1], cancel_windows=((15, 19, ()),))  # into any move
+        # Marked on the actions, as the export writes their cancel windows for the engine.
+        combat.mark(first, opener)
+        combat.mark(second, follow)
         steps = [(first, opener), (second, follow), (third, moves[2])]
         made = combat.combo(steps, blend=4)
         self.assertEqual([s["name"] for s in made["sections"]], ["Slash_H", "Slash_V", "Thrust"])
@@ -601,11 +655,19 @@ class SmearTrailComboTest(unittest.TestCase):
         # A step played twice is its own section; a step with no window into the next is refused, by name.
         twice = combat.combo([(second, follow), (second, follow)])
         self.assertEqual([s["name"] for s in twice["sections"]], ["Slash_V", "Slash_V.001"])
-        with self.assertRaisesRegex(ValueError, r"steps\[1\].*Slash_V.*Thrust") as caught:
-            _ = combat.combo([(first, opener), (second, moves[1]), (third, moves[2])])
-        self.assertIn("steps[1]", str(caught.exception))
-        with self.assertRaisesRegex(ValueError, r"steps\[0\]"):
+        self.assertEqual(combat.combo([(first, opener.to_json()), (second, follow)])["sections"][0]["move"],
+                         opener.to_json())
+        with self.assertRaisesRegex(ValueError, r"steps\[0\]: move 'Thrust' has no cancel window into 'Slash_H'"):
             _ = combat.combo([(third, moves[2]), (first, opener)])
+        # A move other than the one marked on its action: the montage's transitions and the
+        # animation's cancel windows would disagree in the engine.
+        with self.assertRaisesRegex(ValueError, r"steps\[1\]: move 'Slash_V' is not the one marked on action "
+                                                r"'Slash_V'.*mark"):
+            _ = combat.combo([(first, opener), (second, moves[1]), (third, moves[2])])
+        combat.mark(second, moves[1])
+        with self.assertRaisesRegex(ValueError, r"steps\[1\]: move 'Slash_V' has no cancel window into 'Thrust'"):
+            _ = combat.combo([(first, opener), (second, moves[1]), (third, moves[2])])
+        combat.mark(second, follow)
         with self.assertRaisesRegex(ValueError, "steps"):
             _ = combat.combo([])
         with self.assertRaisesRegex(TypeError, r"steps\[0\]"):
@@ -634,6 +696,31 @@ class SmearTrailComboTest(unittest.TestCase):
             script = (Path(folder) / manifest["script"]).read_text()
             for word in ("AGENT_COMBO", "AgentMontageLibrary", "AnimMontageFactory", "make_montages(sequences)"):
                 self.assertTrue(word in script, f"{word} is not in the Unreal script")
+            # A combo file the script cannot read is passed over with a warning naming it; the rest
+            # are still made (here: without the plugin, Fighter's warning says so).
+            broken = {"Absent.combo.json": {"name": "Absent"}, "Action.combo.json": {"name": "Odd", "sections": [{"name": "A"}]},
+                      "Named.combo.json": {"name": ["x"], "sections": [{"name": "A", "action": "Slash_H"}]},
+                      "Text.combo.json": {"name": "Text", "sections": "Slash_H"},
+                      "Empty.combo.json": {"name": "Empty", "sections": []}}
+            for file, data in broken.items():
+                _ = (Path(folder) / file).write_text(json.dumps({"format": "AGENT_COMBO", **data}), encoding="utf-8")
+            tree = ast.parse(script)
+            kept: list[ast.stmt] = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                                    and node.name in {"_path", "_combo_problem", "_combos", "make_montages"}]
+            self.assertEqual(len(kept), 4)
+            warnings: list[str] = []
+            logged: list[str] = []
+            unreal = SimpleNamespace(log_warning=warnings.append, log=logged.append)
+            scope: dict[str, Any] = {"unreal": unreal, "os": os, "json": json, "FOLDER": folder,
+                                     "DESTINATION": "/Game/Box", "MANIFEST": manifest}
+            # The generated script's own code, run against a stand-in for Unreal's API.
+            exec(compile(ast.Module(body=kept, type_ignores=[]), "import_Box.py", "exec"), scope)  # noqa: S102
+            self.assertEqual(scope["make_montages"]({"Slash_H": object(), "Slash_V": object(), "Thrust": object()}), [])
+            for file in broken:
+                self.assertTrue(any(file in w for w in warnings), f"no warning names {file}: {warnings}")
+            plugin = [w for w in warnings if "BlenderAgentRuntime" in w]
+            self.assertEqual(len(plugin), 1, warnings)
+            self.assertIn("AM_Fighter", plugin[0])
 
 
 if __name__ == "__main__":
