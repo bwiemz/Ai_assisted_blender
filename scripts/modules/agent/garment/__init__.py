@@ -8,7 +8,7 @@ Garments from 2D patterns, as in pattern-drafting tools: flat panels and the sea
 into a garment whose UVs are the pattern itself, arranged round a body (``arrange``,
 ``arrange_humanoid``), sewn and draped with fabric properties (``drape``, ``FABRICS``), welded
 (``weld_seams``) and skinned to the body's skeleton (``bind_to_avatar``). ``to_svg`` writes the
-pattern sheet.
+pattern sheet. ``details`` builds pleated skirts, frills and ruffles sewn to a garment's edges.
 
 Typical use::
 
@@ -22,6 +22,7 @@ Typical use::
 
 from __future__ import annotations
 
+from . import details
 from .drape import SLOTS, arrange, arrange_humanoid, bind_to_avatar, drape, weld_seams
 from .fabric import FABRICS, Fabric
 from .pattern import (
@@ -51,6 +52,7 @@ __all__ = (
     "arrange_humanoid",
     "bind_to_avatar",
     "build_pattern",
+    "details",
     "drape",
     "edge_length",
     "layout",
