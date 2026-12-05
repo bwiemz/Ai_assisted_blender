@@ -38,20 +38,20 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `retopo` | Guided quad remesh (loop guides, density), an anime head template, and template fitting |
 | `normals` | Stylized custom normals from proxies, and outline normals baked into colours or UVs |
 | `face_sdf` | Face shadow SDF threshold maps |
-| `rig` | UE5-mannequin rig builder, ARKit-52 face shapes, RBF correctives, secondary chains, spring bones with capsules, VRMC_springBone and UE export, and a preview simulation |
+| `rig` | UE5-mannequin rig builder, ARKit-52 and anime face shapes, RBF correctives, secondary chains, spring bones with capsules, VRMC_springBone and UE export, a preview simulation, ragdolls with joint limits, and cloth masks |
 | `skin` | Geodesic voxel binding, weight checks, and range-of-motion deformation checks |
 | `texture` | Mesh maps (AO, curvature, thickness, position, normals), layer stacks, one-call multi-channel bakes, channel packing, engine texture sets, trim-sheet kits, and bake groups with quick previews and a cage view |
-| `uv` | Islands, texel density, straightening, packing, distortion, trim-sheet alignment, seams cut automatically to a stretch target, and a one-call unwrap at a texel density |
-| `garment` | 2D pattern garments: panels and seams, templates, arranging round a body, draping with fabric presets, welding, and binding to the body's skeleton |
+| `uv` | Islands, texel density, straightening, packing, distortion, trim-sheet alignment, seams cut automatically to a stretch target, a one-call unwrap at a texel density, and lightmap UVs |
+| `garment` | 2D pattern garments: panels and seams, templates, arranging round a body, draping with fabric presets, welding, binding to the body's skeleton, and details: pleated skirts, frills and ruffles, bows, belts, buttons and lace |
 | `texgraph` | Tiling texture graphs (Substance-style) evaluated to PBR maps, materials, and packages with MaterialX and engine texture sets |
-| `terrain` | Heightfields, hydraulic and thermal erosion, masks, engine heightmaps, terrain meshes and Poisson-disc scattering |
-| `foliage` | Trees and plants grown from rules, bark and junctions, leaf cards, LOD chains down to billboards, and wind data |
+| `terrain` | Heightfields, hydraulic and thermal erosion, masks, engine heightmaps, terrain meshes, Poisson-disc scattering, terraces and flow maps |
+| `foliage` | Trees and plants grown from rules, bark and junctions, leaf cards, LOD chains down to billboards, wind data, and painted leaf atlases for the cards |
 | `wrangle` | VEX-style attribute snippets compiled to Geometry Nodes modifiers |
 | `pdg` | Batch task graphs run in parallel background Blenders, cached by content |
 | `sim` | Cloth, soft bodies, grains and strands cached per frame, and headless Mantaflow and Bullet bakes |
 | `vfx` | Vertex animation textures (VAT) and flipbook sprite sheets |
 | `mocap` | Characterisation, retargeting (BVH included), cleanup, take splicing, and physical checks on motion |
-| `export` | Pre-flight checks and fixes, LODs, collision and sockets, and FBX/glTF exports for Unreal, Unity and Godot, verified by reading them back |
+| `export` | Pre-flight checks and fixes, LODs (keeping shape keys), collision and sockets, HLOD proxies, impostors and level layouts, and FBX/glTF exports for Unreal, Unity and Godot (with toon texture sets, ragdolls, springs and combat events), verified by reading them back and, for Unreal, by a round-trip through the editor |
 | `usd` | Layered USD component assets, variants, override layers, composition checks, and Hydra Storm look-dev renders |
 | `dense` | Region edits on dense meshes without Edit mode, and masked bulk operations driven by expressions |
 | `scene_scale` | Scene audits, shared meshes and collection instances, a reversible display budget, and frozen rigs |
@@ -64,10 +64,26 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `image` | Images as numpy arrays with the row order always stated (`origin`): PNG read and write, image data-blocks, text drawn headless, labelled contact sheets |
 | `reference` | Concept turnarounds: split a sheet into its views, render the model's silhouettes, and score the match per view (IoU, proportions, width per height band) with a red/cyan overlay |
 | `ingest` | Meshes from image-to-3D services (Meshy, Tripo): imported as one object, cleaned, stood upright at a known height, mirrored to symmetry, split into parts by colour, retopologized with their colour baked across, painted-in lighting taken out, and on to rigging and skinning in one call |
-| `hair` | Anime hair from guide curves: ribbons or clumps with the attributes a toon shader and a hair rig read, a check against the head, and a bone chain per strand |
-| `motion` | Keyframe animation from intent: pose assets (blended, mirrored), blocking with eases, anticipation, overshoot and holds, walk and run cycles and ready-made actions for any humanoid rig, and follow-through on spring bones |
+| `hair` | Anime hair from guide curves: ribbons or clumps with the attributes a toon shader and a hair rig read, a check against the head, a bone chain per strand, and shading data: angel-ring UVs and texture, tip alpha and shadow masks |
+| `motion` | Keyframe animation from intent: pose assets (blended, mirrored), blocking with eases, anticipation, overshoot and holds, walk and run cycles and ready-made actions for any humanoid rig, follow-through on spring bones, and combat moves (attacks with startup, active and recovery frames, cancel windows and events, combos, root motion, animating on twos, smears and weapon trails) |
 | `lipsync` | Words to phonemes (no network), viseme tracks from a text-to-speech timing alignment or straight from a WAV file, keyed onto ARKit or viseme shape keys with the sound, and the inside of the mouth |
 | `shapes` | Lofts, sweeps, lathes and tubes, and arches, roofs, stairs and railings, as clean quads with UVs, seams and sharp edges laid as they are built; `rebuild` makes one again with new arguments |
+| `toon` | Anime cel shading on any mesh, in EEVEE and in a CPU TOON view (`agent_toon_snapshot`) that shades as the engine material does: ILM and face SDF maps, an inverted-hull outline, light sweeps, and the contract the UE5 toon master reads |
+| `style` | Style guides as data (a palette and per-class budgets and proportions), palettes proposed from concept art, and checks of an asset against a guide (`agent_style_check`) or a concept |
+| `eyes` | Anime eyes: an eye texture (iris, pupil, limbal ring, lid shadow, highlights), eye surfaces that close a head's eye holes, gaze, and highlight cards |
+| `expressions` | Expressions drawn as textures: eye expression cells in an atlas the toon material shows one at a time, and overlays a shape key brings on (blush, gloom lines, a sweat drop, an anger mark, tears) |
+| `kit` | Modular building kits made to one grid: walls, openings, floors, stairs and pillars with their pivots and world-aligned UVs, checked against the grid and assembled cell by cell |
+| `building` | Facades from a split grammar in a style (VICTORIAN, MODERN or your own), whole buildings on a footprint with interior cards behind their windows, and floor plans of rooms and doors |
+| `city` | Road networks (a grid, rings and spokes, or an organic grid), blocks and lots, terrain levelled for the roads, road, sidewalk and marking meshes, street furniture, bridges and railways, and a building on every lot |
+| `dressing` | Set dressing: where props can go (table tops, along walls, corners, walls at hand height, ceilings), props placed there by rules without overlaps, and moss, dirt, wet and snow masks |
+| `decals` | Decal pictures (grime, cracks, puddles, posters, graffiti), decals projected onto a mesh, and decals scattered by rules (convex edges, wall bases, walls, ground) |
+| `cinematic` | Cutscenes: shots framed on a head by shot size with a camera move, a timeline of shots, dialogue keyed on heads, and their export as OpenTimelineIO and as an Unreal Level Sequence |
+| `variants` | Character variants on one skeleton for crowds: outfit parts by slot, recoloured materials, body morphs, generated combinations, LOD chains that keep shape keys, and crowd VAT textures |
+| `rocks` | Faceted stylized rocks: chiselled hulls with soft normals and box-mapped UVs |
+| `water` | Rivers on a terrain heightfield: the course along its flow, a water surface that never rises downstream, and flow and shoreline-foam maps |
+| `gameplay` | Gameplay metadata for a level: ledges, climbable surfaces, grapple points and vaults, tags, written for an engine in its axes and units |
+| `vehicle` | Wheeled vehicles: wheels found on a model, a rig with a bone per wheel and door, and the numbers an engine's vehicle setup asks for |
+| `library` | A local asset library: assets added with tags, catalogs and TOON thumbnails, searched by text, kind, tags or shape (`agent_library_search`), and brought into a file |
 
 The conventions:
 
@@ -85,6 +101,9 @@ The MCP server adds these tools to the stock set:
 - `agent_snapshot` (returns a PNG)
 - `agent_qa_sheet` (a labelled PNG of every range-of-motion pose, or of each shape key, and its panel list)
 - `agent_reference_match` (the model's silhouettes against a concept turnaround sheet: an overlay PNG and per-view scores)
+- `agent_toon_snapshot` (the toon look as the engine material shows it, as a PNG) and `agent_style_check` (an asset
+  against a style guide file)
+- `agent_library_search` (assets in a local asset library folder, by words, kind and tags)
 - `agent_node_schema`, `agent_rna_schema` and `agent_build_node_tree`
 - `agent_checkpoint`
 - `agent_api_reference`
@@ -213,6 +232,57 @@ decisions made while building it, with what each costs if wrong, are in
 [validation.md](validation.md) has the fourth-gap steps run on that project's generated
 characters and props, and its hand-written builders beside `shapes`.
 
+## The fifth gap list
+
+All twenty-two gaps are built: what an AI needs to make the characters and places of anime
+action games (Wuthering Waves and its peers) and take them into the engine. The plan is
+[2026-12-04-gap-list-5-plan.md](2026-12-04-gap-list-5-plan.md), and the decisions made while
+building it, with what each costs if wrong, are in
+[2026-12-04-gap-list-5-decisions.md](2026-12-04-gap-list-5-decisions.md).
+
+| Gap | Where |
+|---|---|
+| G25 Toon look-dev | `toon`, `agent_toon_snapshot` |
+| G26 The engine toon material (UE 5.9) | `tools/agent/unreal` (the `M_AgentToon` and `M_AgentOutline` masters), `export_asset(toon=True)` |
+| G27 Art-direction QA | `style`, `agent_style_check` |
+| G28 Character LODs that keep their faces | `export.make_lods(shape_keys=True)`, `verify`'s morph-target check |
+| G29 Anime eyes and expression textures | `eyes`, `expressions` |
+| G30 Stylized face shapes | `rig.add_anime_shapes` |
+| G31 Hair shading data | `hair` (angel-ring UVs and texture, tip alpha, shadow masks) |
+| G32 Outfit details | `garment.details` |
+| G33 Modular kits | `kit` |
+| G34 Facades and buildings | `building` |
+| G35 City layout | `city` |
+| G36 Set dressing and decals | `dressing`, `decals` |
+| G37 Physics in the engine | `rig.ragdoll`, `rig.joint_limits`, `rig.cloth_mask`, springs for UE5, the `BlenderAgentRuntime` plugin |
+| G38 Combat animation | `motion.combat` |
+| G39 Cutscenes | `cinematic` |
+| G40 Crowds and variants | `variants` |
+| G41 Large worlds | `uv.lightmap`, `export.hlod`, `export.impostor`, `export.layout` |
+| G42 Stylized nature | `foliage.textures`, `rocks`, `water`, `terrain.terrace` and `flow_map` |
+| G43 Gameplay metadata | `gameplay` |
+| G44 Vehicles | `vehicle` |
+| G45 Asset library | `library`, `agent_library_search` |
+| G46 Engine round-trip | `export.verify(unreal=True)`, `tools/agent/unreal/roundtrip.py` |
+
+Unreal work runs through `tools/agent/unreal/ue.py`, against an Unreal 5.9 build that it never
+writes to: every editor and build runs in a sandbox whose writes inside the engine vanish
+(bubblewrap), in a scratch project of its own. The engine's own Zen server must be running
+(the scripts never start one, so as not to replace a machine's shared one). These variables
+point the tooling at things:
+
+| Variable | Default | What |
+|---|---|---|
+| `BLENDER_AGENT_UE_ROOT` | `~/UE5.9-src` | The Unreal build |
+| `BLENDER_AGENT_UE_ZEN_PORT` | `8559` | The engine's own Zen server |
+| `BLENDER_AGENT_UE_PROJECT` | `~/BlenderAgent/ue/AgentCheck` | The scratch project imports and round-trips go into |
+| `BLENDER_AGENT_UE_TOOLS` | the checkout's `tools/agent/unreal`, else `install/unreal` | Where `verify(unreal=True)` finds `roundtrip.py` |
+
+`tools/agent/validate_gap5.py` (Blender) and `tools/agent/validate_gap5_ue.py` (Unreal, run
+alone) reproduce [validation.md](validation.md)'s numbers: a shipped character through every
+character tool and into Unreal, a district and an interior, and each engine path checked
+against what Unreal holds after its own import.
+
 ## Building, testing, installing
 
 ```sh
@@ -281,8 +351,9 @@ Add-ons and extensions installed into the stock config do not come across with i
 - **Sizes are capped**: terrain generation at 8192 cells a side, VAT textures at 16,777,216
   texels, flipbook sheets at 8192 pixels a side.
 - **Engine export** writes per-level LOD files for Unreal and Godot, because Blender's FBX
-  exporter has no LodGroup. The Unreal import script is generated and compiled here, but has not
-  been run inside Unreal.
+  exporter has no LodGroup. The Unreal import scripts run inside Unreal 5.9 in
+  `validate_gap5_ue.py` and `verify(unreal=True)`; Unity's and Godot's are not run in their
+  engines.
 - **USD override layers** express edits and removed connections. Removed prims and schemas are
   not expressed. A skinned outfit in a variant must be parented under its armature, as
   `skin.bind` and `garment.bind_to_avatar` leave it; otherwise the export refuses it.
@@ -360,3 +431,28 @@ Add-ons and extensions installed into the stock config do not come across with i
   straight, but where sections differ in size its density does not hold: on a vase whose neck
   is 0.4 of its belly's width, the checker comes out about 1.5 times finer on the neck. An open
   sheet faces the way its input order turns it (see `loft` and `sweep`).
+- **The TOON view has no anti-aliasing.** `toon.shade` (and `agent_toon_snapshot`) shades one
+  sample per pixel, so edges step. Render it larger and scale down when edges matter.
+- **Facades come in two styles**, VICTORIAN and MODERN, plus styles you write yourself.
+  **Organic road networks** are grids with their crossings moved, not grown street patterns.
+- **A palette read off concept art takes the backdrop as a colour.** `style.palette_from_images` reads
+  every opaque pixel; mask the background first. On Lyra's concept it was 73 % of the picture.
+  `style.check` measures `heads_tall` to the chin only when there is a `face` vertex group.
+  Otherwise it measures to the head bone's joint, which rigs put anywhere from the neck to the
+  eyes: on Meshy's rig, Lyra's sits at her eyes, so she read 8.2 heads tall instead of 5.9.
+- **Physics in Unreal.** 5.9's Python cannot shape physics bodies, so the import keeps the physics
+  asset the editor makes from the bones. For Lyra that is 4 bodies (pelvis, two spine, head)
+  against the ragdoll's 12. `<name>.physics.json` holds the whole ragdoll for a C++ or
+  editor-utility importer. The round-trip notes the difference and does not fail on it.
+- **Combat events in Unreal** are Montage Notifies (`AnimNotify_PlayMontageNotify`, named by
+  `notify_name`) on `BlenderAgent` tracks. 5.9's Python cannot make named skeleton notifies.
+  - An Anim Blueprint playing the sequence outside a montage does not hear them by name. The
+    events JSON has them all.
+  - Events that start together go on tracks of their own (`BlenderAgent 2`, ...): Unreal moves
+    one of two notifies that share a time on a track.
+  - Loading such a sequence logs "contains invalid notify". This is expected.
+- **Unreal's FBX import (Interchange) drops things the import script then puts back.** These are
+  the physics asset, the UCX collision hulls (it turns `auto_generate_collision` on for them)
+  and the skeletal LOD screen sizes (set through the `BlenderAgentRuntime` plugin). A static
+  mesh's in-editor screen sizes read 0 after the import, so the round-trip reads its source
+  models' instead.

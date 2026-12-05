@@ -42,10 +42,14 @@ initial_instructions: |
   `agent_api_reference` documents the `agent` Python package for use inside
   `execute_blender_code`: sculpting, retopology, normals, rigging, skinning, texturing, UVs
   and automatic seams, cleanup of image-to-3D meshes (`agent.ingest`), anime hair, keyframe
-  animation from intent, lip sync, and shape builders (lofts, sweeps, arches, roofs, stairs,
-  railings). Its dict results name their keys: a key that is not there raises a KeyError
-  listing the keys there are. `execute_blender_code` lists the operators that did not finish
-  or made reports (`operators`) and warns when one was cancelled without a reason.
+  animation from intent, lip sync, shape builders (lofts, sweeps, arches, roofs, stairs,
+  railings), the toon look and its engine material, style checks, anime eyes and face shapes,
+  outfit details, modular kits, buildings and cities, set dressing, ragdolls, combat moves,
+  cutscenes, crowds, large worlds, stylized nature, gameplay data, vehicles, an asset library,
+  and engine exports checked by a round-trip through Unreal. Its dict results name their keys:
+  a key that is not there raises a KeyError listing the keys there are. `execute_blender_code`
+  lists the operators that did not finish or made reports (`operators`) and warns when one was
+  cancelled without a reason.
 
   IMPORTANT: Respect existing structure and naming conventions.
   NEVER assume missing values - inspect the scene first.

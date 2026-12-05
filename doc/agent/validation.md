@@ -1719,3 +1719,152 @@ against the ground directly.
 `populate` took 80.65 s for the same 643 buildings in the run before the fixes. This run shared
 the machine with other work (load average 8–11), and its triangles are identical. Each building
 takes about 125–170 ms.
+
+# The fifth gap list, closed: Lyra into Unreal (Task 122)
+
+The close took ResonantHorizon's Lyra herself, not a head fitted to her, through Phase D's tools and
+into Unreal:
+- the toon look;
+- a style check against her concept art;
+- LODs that keep her face;
+- a ragdoll;
+- a slash with an event;
+- springs on her own hair, scarf and coat tails;
+- the UE5 export.
+
+Unreal imported that export with its own script, and what it then held was read back and compared
+(`roundtrip.run`). The same run repeats Phase B's steps and Phase C's district and interior, so
+every step of the list has a time from one run.
+
+`tools/agent/validate_gap5.py` and `tools/agent/validate_gap5_ue.py --only lyra` reproduce every
+number here. They come from runs on 2026-12-05 on the code at 4cdfd63b, with the defaults the scripts
+pass, on scratch copies of `SK_Lyra.fbx`, its textures and `concept_lyra_front.png`.
+
+## Running it
+
+```sh
+~/BlenderAgent/install/blender-5.3-agent/blender -b --factory-startup --python-exit-code 1 \
+    --python tools/agent/validate_gap5.py -- <assets_dir> <out_dir> [--only ...]
+python3 tools/agent/validate_gap5_ue.py --only lyra --lyra <out_dir>/ue   # alone, with the engine's own Zen running
+```
+
+`assets_dir` holds `SK_Lyra.fbx`, `SK_Lyra.fbm/` and `concept_lyra_front.png`, read and never
+written. The Phase D steps are:
+
+| Step | What it does |
+|---|---|
+| `toon` | `toon.setup` on her body, with her atlas as the base colour, and its UE5 contract. |
+| `style` | Builds a `hero` guide (under 100k triangles, 6 to 8 heads tall) whose palette is `palette_from_images` of the concept, with its grey backdrop masked out, then runs `style.check` on her toon look. |
+| `lods` | `make_lods` at 1, 0.5 and 0.25, keeping her 57 shape keys. |
+| `physics` | `ragdoll` and `joint_limits`. |
+| `attack` | `combat.attack` SLASH_H with her `weapon_r`, marked with a sound event two frames after the hit. |
+| `springs` | Her 14 chains made springs, colliders fitted to the rest of her, and the springs simulated through the slash. |
+| `export` | `export_asset` to UE5 with all of the above and `verify`, then her file saved at rest beside the manifest. |
+
+`validate_gap5_ue.py --only lyra` opens that file and runs `roundtrip.run` with a render.
+
+## What the run found
+
+The Phase D tools ran on her as they were, with one fix to the package. The first sheet put her
+guard pose beside Unreal's bind pose, for two reasons:
+- The run's own slash and spring steps unassigned their action and left its last pose on her
+  bones. The script now puts her at rest before saving.
+- `export_asset` did the same. It plays each action it exports and put back only the action, so
+  every export with animations left the rig in its last exported pose and lost a pose set by
+  hand. 4cdfd63b keeps every pose bone's channels and restores them
+  (`test_animation_export_keeps_the_pose`).
+
+- **Her palette is not the concept's.** 63.8 % of her drawn TOON pixels are within ΔE 12 of the
+  concept's 8 colours; the guide asks 85 %. The concept had to be masked first: 73.1 % of it is
+  backdrop and floor shadow, which `palette_from_images` would otherwise have taken as her
+  colours (it reads every opaque pixel). The TOON view puts 55.5 % of her in the dark band
+  (light 21.2 %, mid 23.3 %), and the concept is drawn lit from the front.
+- **Heads tall reads 8.24 because the measurement fell back to her head bone.** She has no `face`
+  vertex group, so `check` measures to the head bone's joint. Meshy's rig puts that joint at
+  1.459 m, at her eyes (the eye corners read off her face map are at 1.4575–1.461 m), not at her
+  neck. Measured to her chin, read at 1.3775 m, she is 5.9 heads tall, inside the rule. A `face`
+  vertex group gives `check` the chin.
+- **Her ragdoll follows Meshy's weights, which are lopsided.** Her left upper arm's capsule is
+  8.4 cm in radius over 25.5 cm of skin; her right one is 4.9 cm over 14.1 cm. Her left thigh is
+  10.2 cm; her right 8.1 cm.
+- **Unreal's physics asset has 4 bodies, not 12.** 5.9's Python cannot shape physics bodies.
+  The import keeps the physics asset the editor makes from her bones: pelvis, spine_01, spine_05
+  and head. Her arms and legs have no bodies there. `Lyra.physics.json` holds all 12, with
+  their capsules, masses and 11 joints, for a C++ or editor-utility importer. The round-trip
+  records this as a note, not a mismatch.
+
+## The numbers
+
+**Style** (guide from the concept: 8 colours, the darkest a deep violet, the lightest her skin).
+
+| Check | Rule | Measured | Passed |
+|---|---|---|---|
+| triangles | at most 100,000 | 68,404 | yes |
+| palette | 85 % within ΔE 12 | 63.8 % | no |
+| heads tall | 6 to 8 | 8.24 (to the head bone; 5.9 to the chin) | no |
+| texel density | (none) | 936 px/m | |
+| value shares | (none) | light 0.21, mid 0.23, dark 0.56 | |
+| outline width | (none) | 2 mm | |
+
+**LODs.**
+
+| Level | Triangles | Shape keys | jawOpen's largest move | Seams | Unreal: triangles, morph targets, screen size |
+|---|---|---|---|---|---|
+| 0 | 68,404 | 57 | 15.4 mm | kept | 68,404, 56, 1.0 |
+| 1 | 34,202 | 57 | 15.4 mm | kept | 34,202, 56, 0.707 |
+| 2 | 17,100 | 57 | 15.2 mm | eased | 17,100, 56, 0.5 |
+
+Blender counts the basis among the 57 keys; Unreal's 56 morph targets are the others, the same
+names on every level.
+
+**Ragdoll.** 12 capsules, 70 kg (de Leva's shares: the thighs 9.9 kg each, the head 4.9 kg) and
+11 joints.
+
+**Attack.** `Lyra_Slash` runs frames 0–26 at 24 fps: 8 startup, 4 active and 14 recovery frames,
+with the hit on frame 8 and the sound on frame 10. In Unreal the notifies read back at the same
+times. `hit` is on its own track (`BlenderAgent 2`) because it shares a time with `active`.
+
+**Springs.** 14 chains with 73 joints (a tip bone added to each), against 18 colliders:
+- 9 chains of hair, the scarf and 5 coat tails;
+- the 18 colliders are capsules on her body bones.
+
+Simulated through the slash and 10 frames after it, no joint went into a collider. The most a
+joint swung from its rest direction was 60.6°. In Unreal, `DA_Lyra_Springs` holds the same 14
+chains, in centimetres (hit radius 1.5).
+
+**Export.**
+- Files: the three LOD FBX files, the slash, and the toon set (`T_Lyra_BC`, `_ILM`, `_ORM`).
+- `Lyra.toon.json`, `Lyra.physics.json`, `Lyra.springs.json` and the slash's events file.
+- `verify` passed every check.
+- Unreal's round-trip found no mismatch: 152 bones (her 138 and the 14 tip bones), the toon
+  material instance and its outline, the three levels, the springs and the notifies.
+
+![Lyra in Blender's TOON view and in Unreal after the round-trip, both at rest](img/validation_gap5_lyra_unreal.png)
+
+## Timings
+
+One run of every step, Phase B's and C's included, on one machine with other sessions at work:
+
+| Step | Seconds |
+|---|---|
+| import (68k triangles, 57 keys) | 0.62 |
+| head (landmarks, front map, fit) | 3.52 |
+| eyes | 0.11 |
+| shapes | 0.04 |
+| hair | 0.43 |
+| outfit | 0.31 |
+| sweep (two light sweeps and a sheet) | 3.35 |
+| toon | 0.00 |
+| style | 1.12 |
+| lods | 1.26 |
+| physics | 0.05 |
+| attack | 1.00 |
+| springs (with 36 frames simulated) | 3.45 |
+| export | 2.34 |
+| district (643 buildings) | 95.84 |
+| interior | 0.86 |
+| city_look | 21.05 |
+| **Blender, all steps** | **135.36** |
+| Unreal: `roundtrip.run` (import, readback, render) | 134.3 |
+
+`toon` took 0.002 s here because `sweep` had already set her up. Alone it takes 0.08 s.
