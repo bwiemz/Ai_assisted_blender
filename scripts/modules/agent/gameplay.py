@@ -32,7 +32,10 @@ from mathutils.bvhtree import BVHTree
 from ._numbers import MOST_INT, finite, number, real, shown, whole
 from ._result import returns
 from .checkpoint import RolledBack, transaction
-from .dressing import _components  # pyright: ignore[reportPrivateUsage] (the package's one union of linked items)
+from .dressing import (
+    _bounds,  # pyright: ignore[reportPrivateUsage] (the package's bounds of what an object shows)
+    _components,  # pyright: ignore[reportPrivateUsage] (the package's one union of linked items)
+)
 from .export import EXPORT_SETTINGS, TARGETS, to_engine
 from .export._records import record
 from .export.layout import (
@@ -62,8 +65,8 @@ RECORD = "agent_gameplay"
 
 _WALKABLE = math.cos(math.radians(35.0))  # a face whose normal is this close to up can be walked on
 _LEVEL = math.sin(math.radians(10.0))  # an edge rising less than this per metre is level
-_RUN = math.cos(math.radians(5.0))  # rim edges this close in direction continue one another
-_SAME_SIDE = math.cos(math.radians(10.0))  # ... and this close in outward direction
+_BEND = math.cos(math.radians(20.0))  # rim edges turning less than this from one to the next continue it
+_BOW = 0.03  # metres a straight run of rim edges may stray from the rim (a curve is cut into runs)
 _TURN = math.cos(math.radians(45.0))  # rims meeting at a sharper turn than this make a corner
 _STEP = 0.5  # metres between ray tests along an edge
 _REACH = 30.0  # metres round a grapple point its ground points are drawn from
@@ -71,6 +74,7 @@ _POLE_WIDTH = 1.0  # a piece at most this wide (metres) ...
 _POLE_HEIGHT = 2.0  # ... and at least this tall is a pole
 _VAULT_WIDTH = 0.4  # a vault is at least this wide (metres)
 _NESTING = 8  # collection instances followed this deep
+_THROUGH = 64  # steep surfaces a ray down passes through looking for the ground
 _RESERVED = ("sharp_face",)  # Blender's own face booleans (and every name starting with ".")
 _DEPTH = 8  # nesting of a tag's data
 
@@ -88,6 +92,10 @@ class _Piece:
     co: Floats  # (V, 3)
     edges: Ints  # (E, 2) vertex pairs
     edge_faces: Ints  # (E, 2) the two faces of each edge with exactly two, else -1
+    edge_loops: Ints  # (E, 2) the corners of those faces on the edge (as edge_faces), else -1
+    loop_vert: Ints  # (L,) each face corner's vertex
+    following: Ints  # (L,) the corner after it round its face
+    winding: float  # -1.0 under a mirror (corners then run clockwise round each normal), else 1.0
     normals: Floats  # (F, 3) unit (zero for a face with no area)
     centres: Floats  # (F, 3)
     low: Floats  # (F,) each face's lowest z
@@ -155,8 +163,8 @@ def _read(mesh: bpy.types.Mesh, world: Floats, owner: str, original: bpy.types.M
     here, there = co[loop_vert], co[loop_vert[following]]
     area = np.zeros((faces, 3))
     np.add.at(area, loop_face, np.cross(here, there))
-    if np.linalg.det(world[:3, :3]) < 0.0:  # a mirror turns the winding inward
-        area = -area
+    winding = -1.0 if np.linalg.det(world[:3, :3]) < 0.0 else 1.0
+    area *= winding  # a mirror turns the winding inward
     size = np.linalg.norm(area, axis=1)
     normals = np.where(size[:, None] > 1e-12, area / np.maximum(size, 1e-300)[:, None], 0.0)
     centres = np.zeros((faces, 3))
@@ -166,17 +174,19 @@ def _read(mesh: bpy.types.Mesh, world: Floats, owner: str, original: bpy.types.M
     high = np.full(faces, -np.inf)
     np.minimum.at(low, loop_face, here[:, 2])
     np.maximum.at(high, loop_face, here[:, 2])
-    # The two faces of each edge that has exactly two.
+    # The two corners (and so faces) on each edge that has exactly two.
+    edge_loops = np.full((len(edges), 2), -1, dtype=np.int64)
     edge_faces = np.full((len(edges), 2), -1, dtype=np.int64)
     if loops:
         order = np.argsort(loop_edge, kind="stable")
         counts = np.bincount(loop_edge, minlength=len(edges))
         first = np.searchsorted(loop_edge[order], np.arange(len(edges)))
         two = np.flatnonzero(counts == 2)
-        edge_faces[two, 0] = loop_face[order[first[two]]]
-        edge_faces[two, 1] = loop_face[order[first[two] + 1]]
-    return _Piece(owner, original, co, edges, edge_faces, normals, centres, low, high, tris.reshape(-1, 3),
-                  tri_faces)
+        edge_loops[two, 0] = order[first[two]]
+        edge_loops[two, 1] = order[first[two] + 1]
+        edge_faces[two] = loop_face[edge_loops[two]]
+    return _Piece(owner, original, co, edges, edge_faces, edge_loops, loop_vert, following, winding, normals, centres,
+                  low, high, tris.reshape(-1, 3), tri_faces)
 
 
 def _pieces(objects: Sequence[bpy.types.Object], evaluated: bool) -> list[_Piece]:
@@ -240,19 +250,25 @@ class _Level:
         if not self.pieces:
             raise ValueError("objects holds no mesh geometry (meshes or collection instances of meshes)")
 
-    def down(self, point: Floats) -> tuple[float, float] | None:
-        """The first surface straight below ``point``: its height and its normal's z; None if none."""
+    def ground(self, point: Floats) -> float | None:
+        """The height of the first walkable surface straight below ``point``, through steeper ones
+        (a sloping wall, the underside of an overhang); None over nothing."""
         if self.tree is None:
             return None
-        location, _normal, index, _distance = self.tree.ray_cast(Vector(point.tolist()), Vector((0.0, 0.0, -1.0)))
-        if location is None or index is None:
-            return None
-        return float(location[2]), float(self.up[index])
+        start = Vector(point.tolist())
+        for _ in range(_THROUGH):
+            location, _normal, index, _distance = self.tree.ray_cast(start, Vector((0.0, 0.0, -1.0)))
+            if location is None or index is None:
+                return None
+            if self.up[index] > _WALKABLE:
+                return float(location[2])
+            start = Vector((location[0], location[1], location[2] - 1e-4))
+        return None
 
     def drop(self, point: Floats) -> float:
-        """How far the ground lies below ``point`` (inf over nothing)."""
-        below = self.down(point)
-        return math.inf if below is None else float(point[2]) - below[0]
+        """How far below ``point`` the ground lies (``ground``; inf over nothing)."""
+        below = self.ground(point)
+        return math.inf if below is None else float(point[2]) - below
 
     def blocked(self, start: Floats, end: Floats) -> bool:
         """Whether a surface lies between ``start`` and ``end``."""
@@ -279,6 +295,9 @@ class _Rim:
     start: Floats
     end: Floats
     out: Floats
+    top: Floats  # the walkable top's unit normal
+    first: int  # the piece's vertex at the start
+    last: int  # and at the end
 
     @property
     def length(self) -> float:
@@ -297,55 +316,87 @@ class _Rim:
         return points, probes
 
 
+def _bow(co: Floats, starts: Sequence[int], end: int) -> float:
+    """How far (level) the vertices ``starts`` stray from the line from the first to ``end``."""
+    first, last = co[starts[0], :2], co[end, :2]
+    chord = last - first
+    size = float(np.linalg.norm(chord))
+    if size <= 1e-12:
+        return math.inf
+    off = co[list(starts[1:]), :2] - first
+    return float(np.abs(off[:, 0] * chord[1] - off[:, 1] * chord[0]).max(initial=0.0)) / size
+
+
 def _rims(piece: _Piece) -> list[_Rim]:
-    """``piece``'s rims: convex level edges with a walkable face on one side only, joined into
-    runs where they continue one another."""
+    """``piece``'s rims: convex level edges with a walkable face on one side only, chained round
+    the top's outline into straight runs (a corner of 20° or more ends a run, and a curved rim is
+    cut into runs straying at most 3 cm from it, not one chord across the roof)."""
+    if not len(piece.normals):
+        return []
     a, b = piece.edge_faces[:, 0], piece.edge_faces[:, 1]
     manifold = a >= 0
     a, b = np.where(manifold, a, 0), np.where(manifold, b, 0)
-    if not len(piece.normals):
-        return []
     walk_a = piece.normals[a, 2] > _WALKABLE
     walk_b = piece.normals[b, 2] > _WALKABLE
     top, side = np.where(walk_a, a, b), np.where(walk_a, b, a)
-    v0, v1 = piece.co[piece.edges[:, 0]], piece.co[piece.edges[:, 1]]
-    way = v1 - v0
+    # Each edge the way the top's own corners go round it: counterclockwise about its normal (a
+    # mirror's clockwise winding turned back), so the top lies on the left. Unlike a face's vertex
+    # average, this holds on a concave n-gon.
+    corner = np.maximum(np.where(walk_a, piece.edge_loops[:, 0], piece.edge_loops[:, 1]), 0)
+    tail, head = piece.loop_vert[corner], piece.loop_vert[piece.following[corner]]
+    if piece.winding < 0.0:
+        tail, head = head, tail
+    way = piece.co[head] - piece.co[tail]
     length = np.linalg.norm(way, axis=1)
     along = way / np.maximum(length, 1e-12)[:, None]
-    middle = 0.5 * (v0 + v1)
-    convex = np.einsum("ij,ij->i", piece.normals[top], piece.centres[side] - middle) < -1e-7
+    # Convex: the side turns down away from the top (their normals' cross product runs along).
+    convex = np.einsum("ij,ij->i", np.cross(piece.normals[top], piece.normals[side]), along) > 1e-6
     keep = manifold & (walk_a ^ walk_b) & (length > 1e-9) & (np.abs(along[:, 2]) <= _LEVEL) & convex
     keep &= np.linalg.norm(piece.normals[side], axis=1) > 0.0
     chosen = np.flatnonzero(keep)
     if not len(chosen):
         return []
-    level = np.column_stack((along[chosen, 1], -along[chosen, 0], np.zeros(len(chosen))))
-    level /= np.linalg.norm(level, axis=1, keepdims=True)
-    away = np.einsum("ij,ij->i", level, middle[chosen] - piece.centres[top[chosen]]) < 0.0
-    level[away] = -level[away]
-    # Join edges meeting at a vertex that run on in one direction with one outward side.
-    at: dict[int, list[int]] = {}
-    for i, edge in enumerate(chosen.tolist()):
-        for vertex in piece.edges[edge].tolist():
-            at.setdefault(vertex, []).append(i)
-    first: list[int] = []
-    second: list[int] = []
+    level = np.cross(along[chosen], piece.normals[top[chosen]])  # out of the top, across the edge
+    level[:, 2] = 0.0
+    level /= np.maximum(np.linalg.norm(level, axis=1, keepdims=True), 1e-12)
     directions = along[chosen]
-    for meeting in at.values():
-        for i, j in ((i, j) for n, i in enumerate(meeting) for j in meeting[n + 1:]):
-            if abs(float(directions[i] @ directions[j])) > _RUN and float(level[i] @ level[j]) > _SAME_SIDE:
-                first.append(i)
-                second.append(j)
-    labels = _components(len(chosen), np.array(first, dtype=np.int64), np.array(second, dtype=np.int64))
+    tails, heads = tail[chosen].tolist(), head[chosen].tolist()
+    # Chain each edge to the one starting where it ends, if it turns under 20° (not a corner).
+    starting: dict[int, list[int]] = {}
+    for i, vertex in enumerate(tails):
+        starting.setdefault(vertex, []).append(i)
+    following = [-1] * len(chosen)
+    taken = [False] * len(chosen)
+    for i, vertex in enumerate(heads):
+        best, score = -1, _BEND
+        for j in starting.get(vertex, ()):
+            turn = float(directions[i] @ directions[j])
+            if j != i and not taken[j] and turn > score:
+                best, score = j, turn
+        if best >= 0:
+            following[i], taken[best] = best, True
+    # Cut each chain into runs that stay within _BOW of their chord.
+    runs: list[list[int]] = []
+    done = [False] * len(chosen)
+    for i in [*(i for i in range(len(chosen)) if not taken[i]), *range(len(chosen))]:  # chain starts, then loops
+        run: list[int] = []
+        while i >= 0 and not done[i]:
+            done[i] = True
+            if run and _bow(piece.co, [*(tails[k] for k in run), tails[i]], heads[i]) > _BOW:
+                runs.append(run)
+                run = []
+            run.append(i)
+            i = following[i]
+        if run:
+            runs.append(run)
     rims: list[_Rim] = []
-    for label in np.unique(labels).tolist():
-        members = np.flatnonzero(labels == label)
-        out = level[members].sum(axis=0)
+    for run in runs:
+        out = level[run].sum(axis=0)
         out /= max(float(np.linalg.norm(out)), 1e-12)
-        heading = np.cross(_UP, out)
-        ends = piece.co[piece.edges[chosen[members]].ravel()]
-        reach = ends @ heading
-        rims.append(_Rim(piece.owner, ends[int(np.argmin(reach))].copy(), ends[int(np.argmax(reach))].copy(), out))
+        up = piece.normals[top[chosen[run]]].sum(axis=0)
+        up /= max(float(np.linalg.norm(up)), 1e-12)
+        start, end = tails[run[0]], heads[run[-1]]
+        rims.append(_Rim(piece.owner, piece.co[start].copy(), piece.co[end].copy(), out, up, start, end))
     return rims
 
 
@@ -367,7 +418,9 @@ def _ledges(level: _Level, min_length: float, min_drop: float, clearance: float)
     for piece in level.pieces:
         for rim in _rims(piece):
             points, probes = rim.samples()
-            passed = [level.free_above(p - rim.out * 0.1 + _UP * 1e-3, clearance)
+            # 10 cm in over the top, lifted clear of a top that rises away from the edge.
+            lift = 0.1 * max(float(rim.top @ rim.out), 0.0) / max(float(rim.top[2]), 1e-6) + 0.01
+            passed = [level.free_above(p - rim.out * 0.1 + _UP * lift, clearance)
                       and level.drop(p + rim.out * 0.05 - _UP * 0.01) >= min_drop for p in probes]
             for first, last in _runs(passed):
                 start, end = points[first], points[last]
@@ -383,10 +436,12 @@ def ledges(objects: object, *, min_length: float = 0.5, min_drop: float = 1.5,
     """
     Ledges a character can hang from: convex, level edges (within 10°) where a walkable face (up
     to 35° from level) meets a steeper one below it, with ``clearance`` metres of free space
-    above the walkable side and at least ``min_drop`` metres to whatever lies below the edge (or
-    nothing at all). Edges that continue one another are joined; a ledge partly covered or
-    over a short drop is cut where it fails, to the nearest half metre (it is tested every
-    0.5 m by ray casts against all of ``objects``).
+    above the walkable side and at least ``min_drop`` metres down to the first walkable surface
+    below the edge (through a sloping or battered wall's face; or nothing at all). Edges that
+    run on with under 20° turn are joined into straight ledges, and a curved rim (a round tower)
+    is cut into straight ledges within 3 cm of it. A ledge partly covered or over a short drop is
+    cut where it fails, to the nearest half metre (it is tested every 0.5 m by ray casts against
+    all of ``objects``).
 
     :param objects: The level: objects, a collection, or a list of objects or their names.
         Meshes count as they stand in the world (parents, transforms, modifiers) and collection
@@ -481,19 +536,21 @@ def climbable(objects: object, *, min_height: float = 2.0, max_overhang: float =
     return int(sum(int(mark.sum()) for mark in marks.values()))
 
 
-def _corners(rims: Sequence[_Rim]) -> list[tuple[Floats, Floats]]:
-    """Where two rims end together at a turn: the point and the outward direction between them."""
+def _corners(piece: _Piece, rims: Sequence[_Rim]) -> list[tuple[Floats, Floats]]:
+    """Where one rim ends and the next starts at a turn over 45°: the point and the outward
+    direction between the two."""
+    starting: dict[int, list[_Rim]] = {}
+    for rim in rims:
+        starting.setdefault(rim.first, []).append(rim)
     found: list[tuple[Floats, Floats]] = []
-    for n, rim in enumerate(rims):
-        for other in rims[n + 1:]:
-            heading = (rim.end - rim.start) / max(rim.length, 1e-12)
+    for rim in rims:
+        heading = (rim.end - rim.start) / max(rim.length, 1e-12)
+        for other in starting.get(rim.last, ()):
             turning = (other.end - other.start) / max(other.length, 1e-12)
-            if abs(float(heading @ turning)) >= _TURN:
-                continue
-            for point in (rim.start, rim.end):
-                if min(float(np.linalg.norm(point - other.start)), float(np.linalg.norm(point - other.end))) <= 1e-4:
-                    out = rim.out + other.out
-                    found.append((point, out / max(float(np.linalg.norm(out)), 1e-12)))
+            out = rim.out + other.out
+            size = float(np.linalg.norm(out))
+            if float(heading @ turning) < _TURN and size > 1e-6:
+                found.append((piece.co[rim.last].copy(), out / size))
     return found
 
 
@@ -513,7 +570,7 @@ def _candidates(level: _Level, spacing: float) -> list[tuple[Floats, Floats, Flo
             poles.append((top, _UP.copy(), beside))
             continue
         rims = _rims(piece)
-        for point, out in _corners(rims):
+        for point, out in _corners(piece, rims):
             corners.append((point, out, point + out * 0.05 - _UP * 0.01))
         for rim in rims:
             heading = (rim.end - rim.start) / max(rim.length, 1e-12)
@@ -530,8 +587,8 @@ def grapple_points(objects: object, *, min_height: float = 4.0, spacing: float =
     """
     Grapple anchors: the tops of poles (pieces at most 1 m wide and 2 m tall), roof corners (two
     roof edges meeting at a turn over 45°) and points along roof edges (``ledges``' edges,
-    without its clearance or drop rules), each at least ``min_height`` metres above what lies
-    below it, at least ``spacing`` metres apart (taken in that order, so corners win over edge
+    without its clearance or drop rules), each at least ``min_height`` metres above the first
+    walkable surface below it, at least ``spacing`` metres apart (taken in that order, so corners win over edge
     points), and seen by ray test from at least one of ``samples`` ground points: spots drawn
     within 30 m (seeded) where a walkable surface lies at least ``min_height`` below the
     anchor, looked from ``from_ground`` metres above it.
@@ -560,12 +617,20 @@ def grapple_points(objects: object, *, min_height: float = 4.0, spacing: float =
 
 def _grapple(level: _Level, height: float, apart: float, eye: float, count: int, seed: int) -> list[dict[str, Any]]:
     rng = np.random.default_rng(seed)
-    kept: list[Floats] = []
+    kept: dict[tuple[int, ...], list[Floats]] = {}  # anchors so far, binned in cells ``apart`` wide
+
+    def cell(point: Floats) -> tuple[int, ...]:
+        return tuple(math.floor(float(c) / apart) for c in point)
+
+    def crowded(point: Floats) -> bool:
+        x, y, z = cell(point)
+        return any(float(np.linalg.norm(point - other)) < apart - 1e-9
+                   for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)
+                   for other in kept.get((x + dx, y + dy, z + dz), ()))
+
     found: list[dict[str, Any]] = []
     for position, normal, probe in _candidates(level, apart):
-        if any(float(np.linalg.norm(position - other)) < apart - 1e-9 for other in kept):
-            continue
-        if level.drop(probe) < height:
+        if crowded(position) or level.drop(probe) < height:
             continue
         target = position + normal * 0.05 + _UP * 0.05
         angle = rng.uniform(0.0, 2.0 * math.pi, count)
@@ -573,13 +638,13 @@ def _grapple(level: _Level, height: float, apart: float, eye: float, count: int,
         seen = 0
         for x, y in zip((target[0] + radius * np.cos(angle)).tolist(), (target[1] + radius * np.sin(angle)).tolist(),
                         strict=True):
-            below = level.down(np.array((x, y, float(position[2]) + 0.1)))
-            if below is None or below[1] <= _WALKABLE or float(position[2]) - below[0] < height:
+            below = level.ground(np.array((x, y, float(position[2]) + 0.1)))
+            if below is None or float(position[2]) - below < height:
                 continue
-            if not level.blocked(np.array((x, y, below[0] + eye)), target):
+            if not level.blocked(np.array((x, y, below + eye)), target):
                 seen += 1
         if seen:
-            kept.append(position)
+            kept.setdefault(cell(position), []).append(position)
             found.append({"position": position.tolist(), "normal": normal.tolist(), "visible_from": seen})
     return found
 
@@ -729,6 +794,15 @@ def _climbing(objects: Sequence[bpy.types.Object], engine: Floats) -> list[dict[
     return found
 
 
+def _shown(obj: bpy.types.Object) -> Floats:
+    """The 8 corners of what ``obj`` shows, in its own space: an empty's display box (its size each
+    way; a trigger volume), a collection instance's collection, or its ``bound_box``."""
+    if obj.type == 'EMPTY' and (obj.instance_type != 'COLLECTION' or obj.instance_collection is None):
+        size = float(obj.empty_display_size)
+        return np.array([(x, y, z) for x in (-size, size) for y in (-size, size) for z in (-size, size)])
+    return _bounds(obj)
+
+
 def _tags(objects: Sequence[bpy.types.Object], target: str, engine: Floats) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     for obj in objects:
@@ -736,8 +810,7 @@ def _tags(objects: Sequence[bpy.types.Object], target: str, engine: Floats) -> l
         if kept is None:
             continue
         world = np.array(obj.matrix_world, dtype=np.float64)
-        box = np.array([tuple(corner) for corner in obj.bound_box], dtype=np.float64)
-        corners = (box @ world[:3, :3].T + world[:3, 3]) @ engine.T
+        corners = (_shown(obj) @ world[:3, :3].T + world[:3, 3]) @ engine.T
         found.append({"object": obj.name, "kind": str(kept.get("kind", "")), "data": dict(kept.get("data", {})),
                       **_transform(world, target), "min": corners.min(axis=0).tolist(),
                       "max": corners.max(axis=0).tolist()})
@@ -763,7 +836,8 @@ def export_gameplay(objects: object, filepath: str, *, target: str = "UE5") -> d
     - "climbable": per placed mesh with faces ``climbable`` marked (run it first):
       {"object", "faces" (the count), "min", "max" (their bounds)}.
     - "tags": per object of ``objects`` that ``tag`` marked: {"object", "kind", "data",
-      "location", "rotation" (x, y, z, w), "scale", "min", "max" (its bounds)}.
+      "location", "rotation" (x, y, z, w), "scale", "min", "max" (its bounds: for an empty,
+      such as a trigger volume, the box it shows, its display size each way)}.
     - "filepath": where it was written.
 
     Positions and bounds are converted points, "normal"s unit directions in the engine's axes.

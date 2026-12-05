@@ -12,6 +12,7 @@ import json
 import math
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any, cast, override
@@ -21,8 +22,9 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from agent import gameplay
-from agent.export import EXPORT_SETTINGS, to_engine
+from agent.export import EXPORT_SETTINGS, TARGETS, to_engine
 from mathutils import Vector
+from mathutils.kdtree import KDTree
 
 Floats = npt.NDArray[np.float64]
 
@@ -93,6 +95,45 @@ def pole(name: str, height: float, location: tuple[float, float, float]) -> bpy.
 
 def ends(ledge: dict[str, Any]) -> tuple[Floats, Floats]:
     return np.array(ledge["start"], dtype=np.float64), np.array(ledge["end"], dtype=np.float64)
+
+
+def solid(name: str, bottom: list[tuple[float, float, float]], top: list[tuple[float, float, float]]) -> bpy.types.Object:
+    """A closed solid between two outlines of as many points, counterclockwise seen from above:
+    the top as one n-gon, the bottom as another, a quad a side."""
+    count = len(bottom)
+    sides = [(i, (i + 1) % count, count + (i + 1) % count, count + i) for i in range(count)]
+    faces = [tuple(range(count, 2 * count)), tuple(reversed(range(count))), *sides]
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata([*bottom, *top], [], faces)
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    return obj
+
+
+def blocks(name: str, count: int, pitch: float) -> bpy.types.Object:
+    """``count`` x ``count`` closed 8 x 8 x 10 m boxes ``pitch`` metres apart round the origin, as one mesh."""
+    points: list[tuple[float, float, float]] = []
+    faces: list[tuple[int, ...]] = []
+    for row in range(count):
+        for column in range(count):
+            x, y, start = (column - 0.5 * (count - 1)) * pitch, (row - 0.5 * (count - 1)) * pitch, len(points)
+            points.extend((x + dx, y + dy, z) for z in (0.0, 10.0) for dx, dy in ((-4, -4), (4, -4), (4, 4), (-4, 4)))
+            faces.extend(tuple(start + i for i in face) for face in
+                         ((4, 5, 6, 7), (3, 2, 1, 0), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)))
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(points, [], faces)
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    return obj
+
+
+def inside(outline: Floats, point: Floats) -> bool:
+    """Whether ``point`` (x, y) lies inside the polygon ``outline`` (x, y rows), by ray crossing."""
+    crossings = 0
+    for (x0, y0), (x1, y1) in zip(outline.tolist(), np.roll(outline, -1, axis=0).tolist(), strict=True):
+        if (y0 > point[1]) != (y1 > point[1]) and point[0] < x0 + (point[1] - y0) * (x1 - x0) / (y1 - y0):
+            crossings += 1
+    return crossings % 2 == 1
 
 
 class GameplayTest(unittest.TestCase):
@@ -168,6 +209,67 @@ class GameplayTest(unittest.TestCase):
         # By name, or a collection, as an MCP caller gives them.
         self.assertEqual(len([ledge for ledge in gameplay.ledges(["Building", "Ground"])
                               if ledge["object"] == "Building"]), 4)
+
+    def test_ledges_on_shaped_roofs(self) -> None:
+        floor = ground(200.0)
+        # An L-shaped roof as one n-gon, whose vertex average is its inner corner; and its mirror image.
+        outline = [(0.0, 0.0), (8.0, 0.0), (8.0, 4.0), (4.0, 4.0), (4.0, 8.0), (0.0, 8.0)]
+        for mirrored in (False, True):
+            with self.subTest(mirrored=mirrored):
+                ell = solid("Ell", [(x, y, 0.0) for x, y in outline], [(x, y, 10.0) for x, y in outline])
+                if mirrored:
+                    ell.scale = (-1.0, 1.0, 1.0)
+                    bpy.context.view_layer.update()
+                plan = world(ell, [(x, y, 10.0) for x, y in outline])[:, :2]
+                found = [ledge for ledge in gameplay.ledges([ell, floor]) if ledge["object"] == ell.name]
+                self.assertEqual(len(found), 6, found)
+                for ledge in found:
+                    start, end = ends(ledge)
+                    normal, middle = np.array(ledge["normal"]), 0.5 * (start + end)
+                    self.assertFalse(inside(plan, middle[:2] + 0.1 * normal[:2]), ledge)  # out over the drop
+                    self.assertTrue(inside(plan, middle[:2] - 0.1 * normal[:2]), ledge)
+                    self.assertGreater(float(np.cross(normal, end - start)[2]), 0.0)
+                bpy.data.objects.remove(ell)
+        # A shed roof rising 30 degrees: its low eave is a ledge as much as its high edge.
+        rise = 8.0 * math.tan(math.radians(30.0))
+        square = [(-4.0, -4.0), (4.0, -4.0), (4.0, 4.0), (-4.0, 4.0)]
+        shed = solid("Shed", [(x, y + 30.0, 0.0) for x, y in square],
+                     [(x, y + 30.0, 6.0 + (y + 4.0) / 8.0 * rise) for x, y in square])
+        found = [ledge for ledge in gameplay.ledges([shed, floor]) if ledge["object"] == "Shed"]
+        self.assertEqual(sorted(round(float(ends(ledge)[0][2]), 3) for ledge in found), [6.0, round(6.0 + rise, 3)])
+        # A round tower of 128 sides: ledges follow the rim (straight runs within 3 cm of it, not a
+        # chord across the roof).
+        around = np.linspace(0.0, 2.0 * math.pi, 128, endpoint=False)
+        ring = [(5.0 * math.cos(a) - 40.0, 5.0 * math.sin(a)) for a in around.tolist()]
+        tower = solid("Tower", [(x, y, 0.0) for x, y in ring], [(x, y, 12.0) for x, y in ring])
+        found = [ledge for ledge in gameplay.ledges([tower, floor]) if ledge["object"] == "Tower"]
+        self.assertAlmostEqual(sum(float(np.linalg.norm(np.subtract(*ends(ledge)))) for ledge in found),
+                               2.0 * math.pi * 5.0, delta=0.02 * 2.0 * math.pi * 5.0)
+        for ledge in found:
+            start, end = ends(ledge)
+            middle = 0.5 * (start + end)[:2] - (-40.0, 0.0)
+            self.assertAlmostEqual(float(np.linalg.norm(middle)), 5.0, delta=0.03)
+            self.assertGreater(float(np.array(ledge["normal"])[:2] @ middle) / float(np.linalg.norm(middle)),
+                               math.cos(math.radians(5.0)))
+        # A battered keep: walls leaning in 1 m over 12 m still drop 12 m below the roof's edge.
+        base = [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)]
+        keep = solid("Keep", [(x, y - 40.0, 0.0) for x, y in base], [(0.8 * x, 0.8 * y - 40.0, 12.0) for x, y in base])
+        self.assertEqual(len([ledge for ledge in gameplay.ledges([keep, floor]) if ledge["object"] == "Keep"]), 4)
+
+    def test_grapple_scale(self) -> None:
+        floor = ground(700.0)
+        city = blocks("City", 30, 20.0)  # 900 buildings in one mesh, 12 m streets between them
+        began = time.perf_counter()
+        found = gameplay.grapple_points([city, floor])
+        took = time.perf_counter() - began
+        self.assertLess(took, 15.0)
+        self.assertGreaterEqual(len(found), 3000)  # nearly every roof corner
+        tree = KDTree(len(found))
+        for i, point in enumerate(found):
+            tree.insert(point["position"], i)
+        tree.balance()
+        for point in found:  # each alone within the spacing
+            self.assertEqual(len(tree.find_range(point["position"], 8.0 - 1e-6)), 1)
 
     def test_ledges_on_parented_building(self) -> None:
         floor = ground(200.0)
@@ -369,6 +471,27 @@ class GameplayTest(unittest.TestCase):
                 options: dict[str, Any] = {"filepath": str(self.folder / "new" / "gameplay.json"), **kwargs}
                 _ = gameplay.export_gameplay(objects, **options)
             self.assertFalse((self.folder / "new").exists())
+
+    def test_export_tagged_empty(self) -> None:
+        # A trigger volume is an empty: its bounds are the box it shows, not a point.
+        floor = ground()
+        zone = bpy.data.objects.new("Zone", None)
+        bpy.context.collection.objects.link(zone)
+        zone.empty_display_type = 'CUBE'
+        zone.empty_display_size = 1.5
+        zone.location = (10.0, 0.0, 1.0)
+        zone.scale = (1.0, 2.0, 1.0)
+        bpy.context.view_layer.update()
+        gameplay.tag(zone, "TRIGGER", event="ambush")
+        box_corners = np.array([(x, y, z) for x in (8.5, 11.5) for y in (-3.0, 3.0) for z in (-0.5, 2.5)])
+        for target in TARGETS:
+            with self.subTest(target=target):
+                result = gameplay.export_gameplay([floor, zone], str(self.folder / "zone.json"), target=target)
+                (tagged,) = result["tags"]
+                converted = box_corners @ to_engine(target).T
+                scale = float(EXPORT_SETTINGS[target]["per_meter"])
+                np.testing.assert_allclose(tagged["min"], converted.min(axis=0), atol=1e-4 * scale)
+                np.testing.assert_allclose(tagged["max"], converted.max(axis=0), atol=1e-4 * scale)
 
 
 if __name__ == "__main__":
