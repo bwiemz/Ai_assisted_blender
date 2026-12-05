@@ -407,6 +407,25 @@ class PlaceTest(unittest.TestCase):
         pillar = np.array([(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)])
         self.assertEqual(sum(overlap_2d(footprint(obj), pillar) for obj in placed), 0)
 
+    def test_place_in_mirrored_room(self) -> None:
+        walls = room()
+        walls.scale = (-1.0, 1.0, 1.0)  # mirrored: the same room, its triangles wound the other way in world space
+        bpy.context.view_layer.update()
+        floor = dressing.candidates([walls], "TOP", floor_z=-1.0)
+        placed = dressing.place({"crate": crate(0.3)}, floor, [{"prop": "crate", "count": 10}], seed=1)
+        self.assertEqual(len(placed), 10)  # the room is around them, not a solid they stand in
+
+    def test_place_around_mirrored_pillar(self) -> None:
+        _ = room()
+        pillar = self.kit("Pillar", (-1.0, -1.0, 0.0), (1.0, 1.0, 3.0))
+        pillar.scale = (-1.0, 1.0, 1.0)  # the same place, mirrored
+        bpy.context.view_layer.update()
+        floor = dressing.candidates([bpy.data.objects["Room"]], "TOP", floor_z=-1.0, spacing=0.2)
+        placed = dressing.place({"crate": crate(0.3)}, floor, [{"prop": "crate", "count": 60}], seed=6)
+        self.assertGreater(len(placed), 30)
+        inside = np.array([(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)])
+        self.assertEqual(sum(overlap_2d(footprint(obj), inside) for obj in placed), 0)
+
     def test_place_against_walls(self) -> None:
         walls = room()
         x, y, _z = ROOM

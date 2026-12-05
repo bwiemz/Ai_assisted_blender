@@ -638,7 +638,8 @@ class _Boxes:
 class _Scene:
     """
     The scene's visible meshes, instances included, but the props' (and what they show), in world
-    space: triangles and points to test boxes against.
+    space (a mirrored one's triangles wound back, so their normals keep facing out): triangles and
+    points to test boxes against.
     """
 
     def __init__(self, leave_out: Iterable[bpy.types.Object], low: Floats, high: Floats) -> None:
@@ -677,6 +678,8 @@ class _Scene:
                     evaluated.to_mesh_clear()
                 shape = shapes[key] = (co.reshape(-1, 3), corner.reshape(-1, 3))
             co_local, corner_local = shape
+            if np.linalg.det(matrix[:3, :3]) < 0.0:  # mirrored: wound the other way, so normals still face out
+                corner_local = corner_local[:, ::-1]
             points.append(co_local @ matrix[:3, :3].T + matrix[:3, 3])
             tris.append(corner_local + total)
             total += len(co_local)
