@@ -27,6 +27,7 @@ import numpy.typing as npt
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
+from ._images import keep
 from ._numbers import number, shown, whole
 from .mocap import characterize
 from .toon import setup as toon_setup
@@ -419,7 +420,7 @@ def _eye_image(given: object, name: str) -> bpy.types.Image:
         pixels = np.concatenate([pixels, np.ones((height, width, 1), dtype=np.float32)], axis=2)
     image = bpy.data.images.new(name, width, height, alpha=True, float_buffer=True)
     image.pixels.foreach_set(cast(Sequence[float], cast(object, pixels.ravel())))
-    return image
+    return keep(image)  # saved with the blend file
 
 
 def _eye_material(image: bpy.types.Image, name: str) -> bpy.types.Material:
@@ -493,8 +494,8 @@ def build(head_obj: bpy.types.Object, *, sides: Sequence[str] = _SIDES, depth: f
     :param depth: How far the eye's centre sits behind its rim's plane, in metres.
     :param segments: Vertices around each eye (8 to 256).
     :param texture: An image's name or an image file, pixels (H × W × 3 or 4, linear, bottom row
-        first), or None for ``texture()``'s defaults (an image held in the file: save it before
-        a toon export).
+        first), or None for ``texture()``'s defaults (an image packed into the blend file: save
+        it to a file before a toon export).
     :param name: The eyes' name prefix; default the head's name.
     :return: The eyes, in the order of ``sides``.
     :raises TypeError: For an argument of the wrong type, naming it.

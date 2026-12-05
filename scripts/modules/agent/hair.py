@@ -43,7 +43,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils.bvhtree import BVHTree
 
-from ._images import data_image
+from ._images import data_image, keep
 from ._numbers import finite, number, shown, whole
 from ._outline import outline_off
 from ._result import returns
@@ -1016,7 +1016,8 @@ def shadow_mask(
     :param softness: The shadow edge's blur, a Gaussian's standard deviation in world units (0
         for a hard edge); past a quarter of the layout's width it blurs no further.
     :param uv_map: The head's UV map (default: its active one).
-    :param filepath: Also save the mask here, as an 8-bit grey PNG that the image then loads from.
+    :param filepath: Also save the mask here, as an 8-bit grey PNG that the image then loads from;
+        without one the image is packed into the blend file.
     :param image_name: The image's name; an image of that name is replaced.
     :return: The image: float, Non-Color, the mask in RGB, alpha 1. Its ``agent_hair_shadow``
         property records ``uv_map``, ``light`` (unit), ``softness`` and ``overlap``: the share of
@@ -1087,5 +1088,7 @@ def shadow_mask(
         path = write_png(bpy.path.abspath(filepath), mask, bit_depth=8)
         image.source = 'FILE'
         image.filepath = str(path)  # frees the buffer: it loads from the file
+    else:
+        _ = keep(image)  # saved with the blend file
     image["agent_hair_shadow"] = {"uv_map": layer, "light": toward.tolist(), "softness": blur, "overlap": overlap}
     return image

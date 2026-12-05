@@ -18,6 +18,7 @@ import numpy.typing as npt
 from agent import expressions, eyes, image, snapshot, toon
 from agent.retopo import anime_head
 from mathutils.bvhtree import BVHTree
+from test_hair import image_values, reloaded_pixels
 
 LUMA = np.array([0.2126, 0.7152, 0.0722])
 
@@ -268,6 +269,18 @@ class OverlayTest(unittest.TestCase):
         for kind in ("SHADOW_LINES", "SWEAT", "ANGER_MARK", "TEARS"):
             with self.subTest(kind=kind):
                 self.assertEqual(expressions.overlay(head, kind, scale=1.2), f"ovl_{kind}")
+
+    def test_overlay_survives_saving(self) -> None:
+        """A generated image's pixels are not saved with the file: the overlay came back black
+        (Phase B review C2). Its colour is kept where it is see-through, too."""
+        head = anime_head(subdivisions=1)
+        _ = toon.setup(head)
+        _ = expressions.overlay(head, "BLUSH")
+        made = [image for image in bpy.data.images if image.users]
+        self.assertTrue(made)
+        before = {image.name: image_values(image) for image in made}
+        for name, values in reloaded_pixels(made).items():
+            np.testing.assert_allclose(values, before[name], atol=1e-6, err_msg=name)
 
     def test_overlay_needs_landmarks(self) -> None:
         _ = bpy.ops.mesh.primitive_uv_sphere_add()

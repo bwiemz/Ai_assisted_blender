@@ -36,6 +36,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix
 
+from .._images import keep
 from .._numbers import number, shown, whole
 from ..checkpoint import RolledBack, transaction
 from ..hardsurface import chamfer
@@ -889,7 +890,8 @@ def lace(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 0
     :param pattern: ``SCALLOP`` (a net with flowers above a scalloped edge) or ``EYELET`` (cotton
         cut with eyelets, broderie anglaise).
     :param texture_size: The square texture's side in pixels, 16 to 4096.
-    :param filepath: Also save the texture here as an 8-bit PNG (the image then loads from it).
+    :param filepath: Also save the texture here as an 8-bit PNG (the image then loads from it);
+        without one the image is packed into the blend file.
     :param name: The object's, mesh's, material's and image's name; Blender adds ``.001`` and so
         on when it is taken.
     :return: A new mesh object in the active collection with the vertex group ``sewn`` and UVs in
@@ -928,6 +930,8 @@ def lace(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 0
             saved = write_png(bpy.path.abspath(target), pixels, bit_depth=8)
             image.source = 'FILE'
             image.filepath = str(saved)  # frees the buffer: it loads from the file
+        else:
+            _ = keep(image)  # saved with the blend file
     except BaseException:
         _gone(obj)
         if material is not None:

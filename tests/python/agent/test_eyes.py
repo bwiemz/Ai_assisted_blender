@@ -19,6 +19,7 @@ import numpy.typing as npt
 from agent import eyes, snapshot, toon
 from agent.retopo import anime_head
 from mathutils import Vector
+from test_hair import image_values, reloaded_pixels
 
 LUMA = np.array([0.2126, 0.7152, 0.0722])
 
@@ -154,6 +155,17 @@ class EyeBuildTest(unittest.TestCase):
                 assert settings is not None
                 self.assertFalse(settings.draw_over)
                 self.assertEqual((eye["look_x"], eye["look_y"]), (0.0, 0.0))
+
+    def test_eye_textures_survive_saving(self) -> None:
+        """A generated image's pixels are not saved with the file: the eyes came back black (Phase B
+        review C2)."""
+        head = anime_head(subdivisions=1)
+        _ = eyes.build(head, depth=0.004)
+        made = [image for image in bpy.data.images if image.users]
+        self.assertTrue(made)
+        before = {image.name: image_values(image) for image in made}
+        for name, values in reloaded_pixels(made).items():
+            np.testing.assert_allclose(values, before[name], atol=1e-6, err_msg=name)
 
     def test_look_moves_iris(self) -> None:
         head = anime_head(subdivisions=1)

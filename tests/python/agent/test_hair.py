@@ -70,6 +70,16 @@ def image_values(image: bpy.types.Image) -> np.ndarray:
     image.pixels.foreach_get(values)
     return values
 
+
+def reloaded_pixels(images: list[bpy.types.Image]) -> dict[str, np.ndarray]:
+    """Each image's pixels after the file is saved and opened again: what the user gets back."""
+    names = [image.name for image in images]
+    with tempfile.TemporaryDirectory() as folder:
+        path = str(Path(folder) / "saved.blend")
+        _ = bpy.ops.wm.save_as_mainfile(filepath=path)
+        _ = bpy.ops.wm.open_mainfile(filepath=path)
+        return {name: image_values(bpy.data.images[name]) for name in names}
+
 def mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
     mesh = obj.data
     assert isinstance(mesh, bpy.types.Mesh)
@@ -943,6 +953,32 @@ class HairShadingTest(unittest.TestCase):
             _ = agent.toon.setup(head, {**look, "hair_shadow": saved.name})
             entry = agent.toon.contract(head)["textures"]["HairShadow"]
             self.assertEqual((Path(entry["file"]).resolve(), entry["srgb"]), (path.resolve(), False))
+
+    def test_shadow_survives_saving(self) -> None:
+        """A generated image's pixels are not saved with the file: the mask came back black, the
+        whole face in shadow (Phase B review C2). Made again under its name, the new one is kept."""
+        head, hair = scalp(), fringe()
+        _ = agent.hair.shadow_mask(head, hair, size=64, light=(0.0, -1.0, 1.0), image_name="Shadow")
+        shadow = agent.hair.shadow_mask(head, hair, size=64, light=(1.0, -1.0, 0.2), image_name="Shadow")
+        self.assertEqual(shadow.name, "Shadow")
+        shadow.use_fake_user = True
+        before = image_values(shadow)
+        self.assertLess(float(before.min()), 0.5, "some of the head is in the fringe's shadow")
+        np.testing.assert_allclose(reloaded_pixels([shadow])["Shadow"], before, atol=1e-6)
+
+    def test_shadow_to_a_file_after_a_packed_one(self) -> None:
+        """Made again under its name into a file, the mask loads from the file, not the pixels an
+        earlier call packed."""
+        head, hair = scalp(), fringe()
+        packed = agent.hair.shadow_mask(head, hair, size=64, light=(1.0, -1.0, 0.2), image_name="Shadow")
+        self.assertIsNotNone(packed.packed_file)
+        with tempfile.TemporaryDirectory() as folder:
+            filed = agent.hair.shadow_mask(head, hair, size=64, light=(0.0, -1.0, 1.0), image_name="Shadow",
+                                           filepath=str(Path(folder) / "shadow.png"))
+            self.assertEqual(filed.name, "Shadow")
+            self.assertIsNone(filed.packed_file)
+            from_file = agent.image.read(str(Path(folder) / "shadow.png"), origin="BOTTOM")
+            np.testing.assert_allclose(image_values(filed).reshape(64, 64, 4)[..., 0], from_file[..., 0], atol=1e-6)
 
     def test_shadow_after_toon_setup(self) -> None:
         """toon.setup's outline shell is a flipped copy of the mesh on the same UVs: a bake that read

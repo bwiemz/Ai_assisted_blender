@@ -29,6 +29,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils.bvhtree import BVHTree
 
+from ._images import keep
 from ._numbers import number, shown, whole
 from ._result import returns
 from .eyes import IRIS_RADIUS
@@ -517,7 +518,7 @@ def _overlay_image(image: object, name: str, kind: str) -> bpy.types.Image:
     height, width = pixels.shape[:2]
     made = bpy.data.images.new(name, width, height, alpha=True, float_buffer=True)
     made.pixels.foreach_set(cast(Sequence[float], cast(object, np.ascontiguousarray(pixels).ravel())))
-    return made
+    return keep(made)  # saved with the blend file
 
 
 def _overlay_material(name: str, image: bpy.types.Image, kind: str) -> bpy.types.Material:
@@ -573,7 +574,8 @@ def overlay(head_obj: bpy.types.Object, kind: str, *, image: str | np.ndarray | 
     ``Basis`` first.
 
     :param image: The overlay's picture: an image's name, pixels (H x W x 3 or 4, linear RGBA,
-        bottom row first) or None for the kind's own (a 256 px drawing).
+        bottom row first) or None for the kind's own (a 256 px drawing); pixels become an image
+        packed into the blend file.
     :param scale: The pieces' size, times the default (0.1 to 4).
     :return: The shape key's name, ``ovl_<kind>``.
     :raises TypeError: If ``head_obj`` is not a mesh object, or for an argument of the wrong type.

@@ -20,6 +20,7 @@ import numpy.typing as npt
 from agent.garment import details
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+from test_hair import image_values, reloaded_pixels
 
 Floats = npt.NDArray[np.float64]
 
@@ -444,6 +445,17 @@ class OutfitDetailTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, word, msg=str(kwargs)):
                 _ = details.buttons(body, *args, **kwargs)  # pyright: ignore[reportArgumentType]
         self.assertEqual((counts(), len(mesh_of(body).polygons)), (before, faces_before))
+
+    def test_lace_survives_saving(self) -> None:
+        """A generated image's pixels are not saved with the file: lace made without a filepath came
+        back an opaque black strip (Phase B review C2)."""
+        lace = details.lace([(0.0, 0.0, 0.0), (0.3, 0.0, 0.0)], width=0.03, texture_size=64)
+        material = lace.active_material
+        assert material is not None and material.node_tree is not None
+        image = next(n.image for n in material.node_tree.nodes if isinstance(n, bpy.types.ShaderNodeTexImage))
+        assert image is not None
+        name, before = image.name, image_values(image)
+        np.testing.assert_allclose(reloaded_pixels([image])[name], before, atol=1e-6)
 
     def test_lace_alpha(self) -> None:
         for pattern in details.LACE_PATTERNS:
