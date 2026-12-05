@@ -40,6 +40,7 @@ from .._numbers import number
 from .._result import returns
 from ..retopo._common import edge_pairs, mesh_object, positions
 from ..retopo.templates import LANDMARKS, TEMPLATE_ID
+from ..toon import OVERLAY_KEY
 
 __all__ = (
     "ANIME_SHAPES",
@@ -134,6 +135,8 @@ _HAPPY_ARCH = 0.25
 _GROUP_SMOOTHING = 2
 #: Vertex groups the recipes read.
 _GROUPS = ("eye_ring_L", "eye_ring_R", "mouth_ring", "jaw", "lip_lower")
+#: And the view correctives, besides.
+_VIEW_GROUPS = ("nose", "cheek_L", "cheek_R")
 
 
 def _smoothstep(x: Array) -> Array:
@@ -214,8 +217,10 @@ def _opening(co: Array, border: Indices, across: Array, up: Array) -> _Opening:
 class _Face:
     """A template head's geometry, frame, groups and openings, for the shape recipes."""
 
-    def __init__(self, obj: bpy.types.Object) -> None:
+    def __init__(self, obj: bpy.types.Object, groups: Sequence[str] = ()) -> None:
+        """Read ``obj``, which must have the template's groups and ``groups`` besides."""
         mesh = mesh_object(obj, "the head")
+        self.name: str = obj.name
         if obj.get("agent_template") != TEMPLATE_ID:
             raise ValueError(f"{obj.name!r} is not an {TEMPLATE_ID} head (agent_template is "
                              f"{obj.get('agent_template')!r}): face shapes need the template's "
@@ -227,7 +232,7 @@ class _Face:
         if raw is None:
             raise ValueError(f"{obj.name!r} has no agent_landmarks")
         missing = [n for n in LANDMARKS if n not in raw] + \
-            [f"group {g}" for g in _GROUPS if obj.vertex_groups.get(g) is None]
+            [f"group {g}" for g in (*_GROUPS, *groups) if obj.vertex_groups.get(g) is None]
         if missing:
             raise ValueError(f"{obj.name!r} lacks the template's {', '.join(missing)}")
         if any(not 0 <= int(i) < len(mesh.vertices) for i in raw.values()):
@@ -269,6 +274,16 @@ class _Face:
 
         corner_edges = np.zeros(len(mesh.loops), dtype=np.int32)
         mesh.loops.foreach_get("edge_index", corner_edges)
+        # Overlay pieces (agent.expressions.overlay) are free-edged grids weighted like the skin
+        # beneath them: their edges are no opening's border.
+        overlays = [k for k, slot in enumerate(obj.material_slots)
+                    if slot.material is not None and OVERLAY_KEY in slot.material]
+        if overlays:
+            material = np.zeros(len(mesh.polygons), dtype=np.int32)
+            mesh.polygons.foreach_get("material_index", material)
+            sides = np.zeros(len(mesh.polygons), dtype=np.int32)
+            mesh.polygons.foreach_get("loop_total", sides)
+            corner_edges = corner_edges[np.repeat(~np.isin(material, overlays), sides)]  # corners in face order
         border = set(self.edges[np.bincount(corner_edges, minlength=len(mesh.edges)) == 1].ravel().tolist())
         self.eyes: dict[str, _Opening] = {}
         for side, sign in (("L", 1.0), ("R", -1.0)):
@@ -743,8 +758,13 @@ def _nose(f: _Face) -> tuple[Array, Array, Array, float]:
     w = f.raw_groups["nose"]
     tip = f.landmarks["nose_tip"]
     above = (f.co - tip) @ f.up
-    top = float(above[w > 0.0].max())  # the bridge's top, above the tip
-    rim = float((f.co @ f.forward)[(w > 0.0) & (w <= 0.25)].mean())
+    inside, soft = w > 0.0, (w > 0.0) & (w <= 0.25)
+    top = float(above[inside].max()) if inside.any() else 0.0  # the bridge's top, above the tip
+    if not soft.any() or top <= 0.0:
+        raise ValueError(f"{f.name!r}: its nose group is not painted as the template's: the nose's depth is "
+                         "measured from the group's soft edge on the face (weights up to 0.25) and its "
+                         "bridge from the group's top, above agent_landmarks' nose_tip")
+    rim = float((f.co @ f.forward)[soft].mean())
     depth = float(tip @ f.forward) - rim
     near_tip = f.dome(tip, _NOSE_REACH * top) * w
     bridge = np.sin(math.pi * np.clip(above / top, 0.0, 1.0)) ** 2 * w
@@ -795,13 +815,17 @@ _VIEW_RECIPES: dict[str, Callable[[_Face], Array]] = {
 
 
 def _add_shapes(head_obj: bpy.types.Object, recipes: dict[str, Callable[[_Face], Array]], names: list[str],
-                intensity: float, what: str = "intensity") -> list[str]:
-    """Make ``names`` (keys of ``recipes``, checked) as shape keys of a template head;
-    ``intensity`` (named ``what`` in errors) scales them."""
+                intensity: float, what: str = "intensity", groups: Sequence[str] = ()) -> list[str]:
+    """Make ``names`` (keys of ``recipes``, checked) as shape keys of a template head that has
+    ``groups`` besides the template's; ``intensity`` (named ``what`` in errors) scales them."""
     if not intensity > 0.0:
         raise ValueError(f"{what} must be positive, not {intensity}")
-    face = _Face(head_obj)
+    face = _Face(head_obj, groups)
     moves = {name: intensity * recipes[name](face) for name in names}
+    broken = [name for name in names if not np.isfinite(moves[name]).all()]
+    if broken:
+        raise ValueError(f"{head_obj.name!r}: shapes {broken} came out not finite; its geometry, landmarks "
+                         "or groups are not the template's")
 
     if mesh_object(head_obj, "the head").shape_keys is None:
         _ = head_obj.shape_key_add(name="Basis", from_mix=False)
@@ -917,14 +941,17 @@ def add_view_correctives(head_obj: bpy.types.Object, *, strength: float = 1.0) -
     are left alone), and the table is recorded on the object as ``VIEW_RECORD``.
 
     :param head_obj: An ``anime_head_v1`` head (``agent.retopo.anime_head()`` or a
-        ``fit_template`` result: it needs the template's ``agent_landmarks`` and groups).
+        ``fit_template`` result): it needs the template's ``agent_landmarks``, groups (those
+        above, painted as the template paints them: the nose's soft edge is where its depth is
+        measured from) and open eye and mouth borders, as ``add_arkit_shapes`` does.
     :param strength: Scales every corrective (1 = the sizes above).
     :return: The names of the keys made, in order.
     :raises TypeError: If ``head_obj`` is not a mesh object.
-    :raises ValueError: For a non-template head (naming ``agent_landmarks``), a head in Edit mode
-        or a strength that is not positive.
+    :raises ValueError: For a non-template head (naming ``agent_landmarks``), one missing a group
+        (naming it) or with a nose group painted otherwise, a head in Edit mode or a strength
+        that is not positive. Nothing is changed then.
     """
-    names = _add_shapes(head_obj, _VIEW_RECIPES, list(VIEW_CORRECTIVES), strength, "strength")
+    names = _add_shapes(head_obj, _VIEW_RECIPES, list(VIEW_CORRECTIVES), strength, "strength", _VIEW_GROUPS)
     head_obj[VIEW_RECORD] = json.dumps(dict(view_corrective_table(head_obj)))
     return names
 

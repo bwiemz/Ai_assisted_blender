@@ -503,6 +503,21 @@ class AnimeShapesOptionsTest(unittest.TestCase):
         self.assertEqual([(c.data_path, c.driver.expression if c.driver is not None else "")
                           for c in animation.drivers], drivers)
 
+    def test_overlays_leave_the_shapes_alone(self) -> None:
+        # Overlay pieces' free edges, weighted like the eye ring beneath them, are not an eye's or
+        # the mouth's border: the head's own vertices move as they do on a head without overlays.
+        plain = agent.retopo.anime_head(name="Plain", subdivisions=1)
+        head = agent.retopo.anime_head(name="Head", subdivisions=1)
+        count = len(mesh_of(head).vertices)
+        for kind in ("TEARS", "BLUSH"):
+            _ = agent.expressions.overlay(head, kind)
+        names = ["eyeClosedFlatL", "eyeHappyR", "mouthTriangle"]
+        for obj in (plain, head):
+            _ = agent.rig.add_anime_shapes(obj, only=names)
+            _ = agent.rig.add_arkit_shapes(obj, only=["eyeBlinkLeft"])
+        for name in [*names, "eyeBlinkLeft"]:
+            np.testing.assert_allclose(delta(head, name)[:count], delta(plain, name), atol=1e-7, err_msg=name)
+
     def test_anime_only_intensity_and_errors(self) -> None:
         head = agent.retopo.anime_head(name="Head", subdivisions=0)
         self.assertEqual(agent.rig.add_anime_shapes(head, only=["mouthCat"]), ["mouthCat"])
@@ -697,6 +712,39 @@ class ViewCorrectivesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "agent_landmarks"):
             _ = agent.rig.add_view_correctives(sculpt)
         self.assertIsNone(mesh_of(sculpt).shape_keys)
+
+    def test_view_correctives_check_the_groups(self) -> None:
+        # The groups the correctives stay inside are checked first, by name.
+        for group in ("nose", "cheek_L"):
+            head, _camera = self.head_and_camera()
+            head.vertex_groups.remove(head.vertex_groups[group])
+            with self.assertRaisesRegex(ValueError, f"group {group}"):
+                _ = agent.rig.add_view_correctives(head)
+            self.assertIsNone(mesh_of(head).shape_keys)
+        # A nose group painted only at full weight has no soft edge on the face to measure the
+        # nose's depth from.
+        head, _camera = self.head_and_camera()
+        nose = head.vertex_groups["nose"]
+        soft = [v.index for v in mesh_of(head).vertices
+                if any(g.group == nose.index and g.weight <= 0.25 for g in v.groups)]
+        self.assertGreater(len(soft), 0)
+        nose.remove(soft)
+        with self.assertRaisesRegex(ValueError, "nose"):
+            _ = agent.rig.add_view_correctives(head)
+        self.assertIsNone(mesh_of(head).shape_keys)
+
+    def test_shapes_that_are_not_finite_are_refused(self) -> None:
+        head, _camera = self.head_and_camera()
+        recipes = agent.rig.face_shapes._VIEW_RECIPES  # pyright: ignore[reportPrivateUsage]
+        real = recipes["viewNoseProfile"]
+        recipes["viewNoseProfile"] = lambda f: np.full_like(f.co, np.nan)
+        try:
+            with self.assertRaisesRegex(ValueError, "viewNoseProfile"):
+                _ = agent.rig.add_view_correctives(head)
+        finally:
+            recipes["viewNoseProfile"] = real
+        self.assertIsNone(mesh_of(head).shape_keys)
+        self.assertIsNone(head.get(agent.rig.face_shapes.VIEW_RECORD))
 
 
 if __name__ == "__main__":
