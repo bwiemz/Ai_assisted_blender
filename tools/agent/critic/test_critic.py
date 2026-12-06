@@ -364,6 +364,26 @@ class CriticTest(unittest.TestCase):
         self.assertTrue(launch.stop(port=at)["stopped"])
         self.assertFalse(client.health(port=at)["available"])
 
+    def test_launch_after_a_worker_killed_at_its_cap(self) -> None:
+        """
+        A worker killed at its memory cap leaves no failed unit behind, so the next start runs it
+        again instead of systemd refusing the unit's name (exit 1).
+        """
+        import launch
+
+        if shutil.which("systemd-run") is None or shutil.which("systemctl") is None:
+            self.skipTest("no systemd user session")
+        at = free_port()
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "reset-failed", f"{launch.unit(at)}.scope"],
+                        check=False, capture_output=True)
+        plenty = f"MemTotal: {60 * GIB // 1024} kB\nMemAvailable: {40 * GIB // 1024} kB\n"
+        with mock.patch.object(launch, "_meminfo", return_value=plenty), \
+                mock.patch.object(policy, "memory_cap", return_value=20 * 1024 * 1024):  # the module launch uses
+            tries = [launch.start(port=at, mode="RESIDENT", wait=60.0) for _ in range(2)]
+        for found in tries:
+            self.assertFalse(found["started"], found)
+            self.assertIn("code -9", found["reason"])  # killed at the cap both times
+
     def test_advisory_until_calibrated(self) -> None:
         from agent_labels import connect
 

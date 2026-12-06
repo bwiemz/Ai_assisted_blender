@@ -319,7 +319,7 @@ class DefectsTest(unittest.TestCase):
             {"asset": "b", "defect": "plastic", "G1": True},
             {"asset": "c", "defect": "lumpy", "G1": None},  # not judged
         ]
-        found = bench_defects._rates(records, "G1")  # pyright: ignore[reportPrivateUsage]
+        found = bench_defects._rates(records, "G1")
         self.assertEqual((found["catch_rate"], found["false_reject"], found["n_bad"], found["n_good"], found["excluded"]),
                          (0.5, 0.5, 2, 2, 2))
         self.assertEqual(found["by_defect"], {"lumpy": 1.0, "plastic": 0.0})

@@ -127,8 +127,9 @@ def refresh(conn: sqlite3.Connection) -> None:
 
     - ``bootstrap``: assets with a picture sheet and no explicit label, oldest first, until
       :data:`BOOTSTRAP` assets are labelled (labelled and waiting together);
-    - ``borderline``: assets with a gate value within :data:`BORDERLINE` of its threshold that
-      no explicit label or borderline item has followed;
+    - ``borderline``: assets with a gate value within :data:`BORDERLINE` of its non-zero threshold
+      (a check passed at zero, such as no open edges, is clean) that no explicit label or
+      borderline item has followed;
     - ``audit``: auto-accepted assets (an implicit Accept and no explicit label) that the
       :func:`audit_draw` of their acceptance day picks, never queued for audit before.
     """
@@ -151,7 +152,7 @@ def refresh(conn: sqlite3.Connection) -> None:
                 _ = agent_labels.enqueue(conn, str(row[0]), "bootstrap")
         near = conn.execute(
             "SELECT DISTINCT g.asset_id FROM gate_results g WHERE g.value IS NOT NULL AND g.threshold IS NOT NULL "
-            "AND abs(g.value - g.threshold) <= ? * abs(g.threshold) "
+            "AND g.threshold != 0 AND abs(g.value - g.threshold) <= ? * abs(g.threshold) "
             "AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.asset_id = g.asset_id AND q.reason = 'borderline' "
             "AND q.created_at >= g.created_at) "
             f"AND NOT EXISTS (SELECT 1 FROM labels l WHERE l.asset_id = g.asset_id AND l.source IN ({explicit}) "

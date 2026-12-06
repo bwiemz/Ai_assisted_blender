@@ -574,8 +574,7 @@ def _material_overlap(mesh: bpy.types.Mesh, material: int, uv_map: str) -> int:
         bm.from_mesh(mesh)
         _ = bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.material_index != material], context='FACES')
         bm.to_mesh(temp)
-        found = cast(dict[str, Any], _agent.mesh_health(temp, uv_map=uv_map, texture_size=1024, self_intersections=False,
-                                                       max_pairs=0))
+        found = _agent.mesh_health(temp, uv_map=uv_map, texture_size=1024, self_intersections=False, max_pairs=0)
         return int(found["uv"]["overlapping_faces"])
     finally:
         bm.free()
@@ -655,13 +654,37 @@ def _store_row(entry: Mapping[str, Any]) -> dict[str, Any]:
             "value": entry["value"], "threshold": limit, "passed": entry["passed"], "advisory": False}
 
 
+def _tagged(roots: Sequence[bpy.types.Object]) -> str | None:
+    """
+    The id the asset ``roots`` make already has: a root's ``agent_asset_id``, else the nearest
+    tagged ancestor's (the roots are part of that asset, as a rig's meshes are), else the one id
+    their descendants carry (a gate tagged the meshes before the rig was tagged). None when
+    there is none, or when the descendants carry several ids: they are several assets.
+    """
+    def tag(obj: bpy.types.Object) -> str | None:
+        value = obj.get("agent_asset_id")
+        return str(value) if value else None
+
+    for root in roots:
+        if (found := tag(root)) is not None:
+            return found
+    for root in roots:
+        above = root.parent
+        while above is not None:
+            if (found := tag(above)) is not None:
+                return found
+            above = above.parent
+    below = {found for root in roots for obj in root.children_recursive if (found := tag(obj)) is not None}
+    return below.pop() if len(below) == 1 else None
+
+
 def _asset_for(roots: Sequence[bpy.types.Object]) -> str:
     """
-    The roots' ``agent_asset_id``, else a new id: from the file and the roots' names in a saved
-    file, else a unique one (an unsaved file's names say nothing lasting: another session's
-    unsaved "Box" is another asset).
+    The id the roots already have (:func:`_tagged`), else a new one: from the file and the
+    roots' names in a saved file, else a unique one (an unsaved file's names say nothing
+    lasting: another session's unsaved "Box" is another asset).
     """
-    tagged = next((str(r["agent_asset_id"]) for r in roots if r.get("agent_asset_id")), None)
+    tagged = _tagged(roots)
     if tagged:
         return tagged
     names = ",".join(sorted(o.name for o in roots))
@@ -678,8 +701,9 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
     """
     Run Gate 1 on an asset: ``objects`` and their descendants (the meshes among them with faces
     are checked). The results go to the label store's ``gate_results`` under the asset's id: the
-    roots' ``agent_asset_id`` (:func:`tag_asset`), else a new one, which the roots are given
-    (with ``record`` False, neither: ``asset_id`` is then None unless the roots have one).
+    one it has (the roots' ``agent_asset_id``, a tagged ancestor's, or the one id its
+    descendants carry: :func:`tag_asset`), else a new one, which the roots are given (with
+    ``record`` False, neither: ``asset_id`` is then None unless the asset has one).
 
     :param tier: ``T1``, ``T2`` or ``T3`` (:data:`TIERS`).
     :param kind: What the asset is (:data:`KINDS`): it picks the budget and the size rule.
@@ -755,7 +779,7 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
                                        kind=sort)
             _ = agent_labels.add_gate_results(conn, asset, [_store_row(c) for c in checks])
         else:
-            asset = next((str(r["agent_asset_id"]) for r in roots if r.get("agent_asset_id")), None)
+            asset = _tagged(roots)
     finally:
         conn.close()
     for root in roots if record else ():
@@ -872,8 +896,9 @@ def concept_masks(objects: bpy.types.Object | Sequence[bpy.types.Object],
 def asset_of(objects: bpy.types.Object | Sequence[bpy.types.Object]) -> str:
     """
     The id of the asset ``objects`` (with their descendants) make, changing nothing: the roots'
-    ``agent_asset_id``, else one made as :func:`tag_asset` makes it (from the file and the roots'
-    names in a saved file, else a unique one).
+    ``agent_asset_id``, else the nearest tagged ancestor's, else the one id their descendants
+    carry, else one made as :func:`tag_asset` makes it (from the file and the roots' names in a
+    saved file, else a unique one).
     """
     _every, roots = _asset_objects(objects)
     return _asset_for(roots)
@@ -883,12 +908,14 @@ def tag_asset(objects: bpy.types.Object | Sequence[bpy.types.Object], *, tier: s
               asset_id: str | None = None) -> str:
     """
     Mark ``objects`` (with their descendants) as one asset: its root objects get ``agent_tier``,
-    ``agent_kind`` and ``agent_asset_id``, and the label store records it.
+    ``agent_kind`` and ``agent_asset_id``, and the label store records it. One asset keeps one
+    id whichever of its objects are named: a rig's meshes take the rig's id, and a rig takes the
+    id its meshes were given.
 
     :param tier: ``T1``, ``T2`` or ``T3``.
     :param kind: One of :data:`KINDS`.
-    :param asset_id: The id to give it; None keeps the roots' ``agent_asset_id``, else makes one
-        (from the file and the roots' names in a saved file, else a unique one).
+    :param asset_id: The id to give it; None keeps the id it has (as :func:`asset_of` finds it),
+        else makes one (from the file and the roots' names in a saved file, else a unique one).
     :return: The asset's id.
     """
     _every, roots = _asset_objects(objects)
@@ -969,8 +996,8 @@ def record_sheets(objects: bpy.types.Object | Sequence[bpy.types.Object], *,
     ``labels_dir()/sheets/<asset id>/<UTC time>``. The scene is not changed; when drawing fails,
     nothing is written or recorded.
 
-    :param objects: The asset: objects and their descendants, its roots tagged (:func:`tag_asset`
-        or :func:`check` tags them).
+    :param objects: The asset: objects and their descendants, tagged (:func:`tag_asset` or
+        :func:`check` tags them; as :func:`asset_of` finds the id).
     :param views: Views and turntable presets, or one preset (default 8 round the asset).
     :param size: Pixels per panel side, 32 to 1024.
     :return: ``asset_id``, ``folder``, ``diagnostic`` (the sheet's PNG), ``panels`` (the
@@ -980,7 +1007,7 @@ def record_sheets(objects: bpy.types.Object | Sequence[bpy.types.Object], *,
     """
     every, roots = _asset_objects(objects)
     meshes = _meshes(every)
-    asset = next((str(r["agent_asset_id"]) for r in roots if r.get("agent_asset_id")), None)
+    asset = _tagged(roots)
     if asset is None:
         raise ValueError(f"objects: {', '.join(repr(r.name) for r in roots)} are not a tagged asset; tag it first "
                          "(tag_asset, or check)")

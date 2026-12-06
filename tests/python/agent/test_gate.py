@@ -343,6 +343,39 @@ class GateTest(unittest.TestCase):
         self.assertIsNone(verdict(leaves, "uv_overlap"))
         self.assertGreater(found(leaves, "uv_overlap")[0]["value"], 0.5)  # still reported
 
+    def test_asset_id_follows_the_hierarchy(self) -> None:
+        """
+        One asset has one id whichever of its objects a caller names: a tagged ancestor's id is
+        its descendants', and an untagged root takes the one id its descendants carry (the labels
+        panel tags the topmost parent; the gates are given the meshes).
+        """
+        scene = bpy.context.scene
+        assert scene is not None
+
+        def rig(name: str) -> tuple[bpy.types.Object, list[bpy.types.Object]]:
+            root = bpy.data.objects.new(name, None)
+            scene.collection.objects.link(root)
+            meshes: list[bpy.types.Object] = []
+            for part in ("Body", "Hair"):
+                obj = bpy.data.objects.new(f"{name}_{part}", bpy.data.meshes.new(f"{name}_{part}"))
+                scene.collection.objects.link(obj)
+                obj.parent = root
+                meshes.append(obj)
+            return root, meshes
+
+        rig_a, meshes_a = rig("A")
+        tagged = gate.tag_asset(rig_a, tier="T1", kind="character")  # the panel tags the topmost parent
+        self.assertEqual(gate.asset_of(meshes_a), tagged)
+        rig_b, meshes_b = rig("B")
+        first = gate.tag_asset(meshes_b, tier="T1", kind="character")  # a gate tagged the meshes first
+        self.assertEqual(gate.tag_asset(rig_b, tier="T1", kind="character"), first)
+        level = bpy.data.objects.new("Level", None)
+        scene.collection.objects.link(level)
+        rig_a.parent = level
+        rig_b.parent = level
+        self.assertEqual(gate.asset_of(meshes_a), tagged)  # the nearest tagged ancestor
+        self.assertNotIn(gate.asset_of(level), {tagged, first})  # two ids below: neither is the level's
+
     def test_record_sheets(self) -> None:
         """A tagged asset's diagnostic sheet and encoder panels, written under the store's sheets
         folder and recorded for the triage app and the taste critic."""

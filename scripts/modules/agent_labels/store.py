@@ -414,6 +414,8 @@ def threshold(conn: sqlite3.Connection, gate: str, check: str, *, tier: str = ""
 def enqueue(conn: sqlite3.Connection, asset: str, reason: str, *, sheet_id: int | None = None) -> int:
     """
     Put an asset in the triage queue, unless it is already waiting there for the same reason.
+    An asset not recorded yet (one the spend gate stopped before it was made) is recorded with
+    its id as its name and source ``unknown``, so triage can show and label it.
 
     :param asset: The asset's id.
     :param reason: One of :data:`QUEUE_REASONS`.
@@ -426,6 +428,8 @@ def enqueue(conn: sqlite3.Connection, asset: str, reason: str, *, sheet_id: int 
                        (_text(asset, "asset"), reason)).fetchone()
     if row is not None:
         return int(row[0])
+    conn.execute("INSERT OR IGNORE INTO assets (asset_id, name, source, created_at) VALUES (?, ?, 'unknown', ?)",
+                 (asset, asset, _now()))
     cursor = conn.execute("INSERT INTO queue (asset_id, reason, sheet_id, created_at) VALUES (?, ?, ?, ?)",
                           (asset, reason, sheet, _now()))
     return int(cursor.lastrowid or 0)

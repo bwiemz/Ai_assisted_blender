@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 from typing import Any, cast
 
+import bench_defects  # pyright: ignore[reportImplicitRelativeImport] (run beside it: test_bootstrap puts tools/agent on sys.path)
 import bmesh
 import bpy
 import validate_gap6  # pyright: ignore[reportImplicitRelativeImport] (run beside it: test_bootstrap puts tools/agent on sys.path)
@@ -104,7 +105,7 @@ class ValidateGap6Test(unittest.TestCase):
 
             critic = Critic()
             meshes = [obj for obj in bpy.data.objects if obj.type == 'MESH']
-            _ = validate_gap6.bench_defects.encoder_scores((critic, None), meshes, asset.text, Path(tmp) / "panels")
+            _ = bench_defects.encoder_scores((critic, None), meshes, asset.text, Path(tmp) / "panels")
             scored = {(p["pass"], p["view"]) for p in critic.sent if p["pass"] in ("CLAY", "SILHOUETTE")}
         self.assertTrue(scored)
         self.assertEqual(bible, scored)

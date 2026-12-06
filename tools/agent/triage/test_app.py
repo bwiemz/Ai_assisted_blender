@@ -141,6 +141,30 @@ class TriageTest(unittest.TestCase):
                          "manual_review")
         self.assertEqual(self.client.get("/api/queue", params={"limit": 0}).status_code, 422)
 
+    def test_zero_threshold_pass_is_not_borderline(self) -> None:
+        """
+        A check passed at a zero threshold (no open edges, no flipped faces) is clean, not
+        borderline: only a value within 10 % of a non-zero threshold is near it.
+        """
+        clean = self.asset("Clean")
+        _ = agent_labels.add_gate_results(self.conn, clean, [
+            {"gate": "G1", "check": check, "value": 0.0, "threshold": 0.0, "passed": True, "advisory": False}
+            for check in ("manifold", "normals", "scale")])
+        self.assertEqual(self.queue(), [])
+
+    def test_queued_unrecorded_asset_can_be_labelled(self) -> None:
+        """
+        The spend gate queues a cap_hit for an asset not made yet, so not in the store: triage can
+        still show and label it.
+        """
+        _ = agent_labels.enqueue(self.conn, "crate_07", "cap_hit")
+        items = self.queue()
+        self.assertEqual([(item["asset_id"], item["reason"], item["name"]) for item in items],
+                         [("crate_07", "cap_hit", "crate_07")])
+        sent = self.client.post("/api/label", json={"asset_id": "crate_07", "verdict": 1})
+        self.assertEqual(sent.status_code, 200, sent.text)
+        self.assertEqual(self.queue(), [])
+
     def test_bootstrap_stops(self) -> None:
         first = self.asset("First", sheet=True)
         with mock.patch.object(app, "BOOTSTRAP", 1):

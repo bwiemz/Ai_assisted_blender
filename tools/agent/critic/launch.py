@@ -7,7 +7,8 @@ Start and stop the critic worker under a RAM cap (stdlib only).
 
 ``start`` runs ``worker.py`` in a transient systemd user scope (``agent-critic-<port>``) with
 ``MemoryMax`` set to the cap (``policy.memory_cap``: ``BLENDER_AGENT_CRITIC_MEMORY``, 6G-8G, 8G
-by default) and no swap, so the kernel stops the worker, not the machine, if it outgrows it. It
+by default) and no swap, so the kernel stops the worker, not the machine, if it outgrows it. The
+scope is collected even when it fails, so a worker killed at the cap can be started again. It
 refuses to start when the machine's available memory less the cap would leave under 16 GiB
 (``policy.memory_ok``). The worker runs with the install's venv (``.venv`` beside this file), or
 this Python when there is none; it logs to ``labels_dir()/critic/worker-<port>.log`` and finds the
@@ -109,8 +110,8 @@ def start(*, port: int | None = None, mode: str | None = None, wait: float = STA
     folder = labels_dir() / "critic"
     folder.mkdir(mode=0o700, exist_ok=True)
     log = folder / f"worker-{at}.log"
-    command = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit(at)}", "-p", f"MemoryMax={cap}",
-               "-p", "MemorySwapMax=0", _python(), str(HERE / "worker.py"), "--port", str(at)]
+    command = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit(at)}", "-p",
+               f"MemoryMax={cap}", "-p", "MemorySwapMax=0", _python(), str(HERE / "worker.py"), "--port", str(at)]
     if mode is not None:
         command += ["--mode", mode]
     env = {**os.environ, fetch.HOME_VARIABLE: str(fetch.models_dir())}
