@@ -149,6 +149,22 @@ class TriageTest(unittest.TestCase):
             _ = self.asset("Second", sheet=True)
             self.assertEqual(self.queue(), [])  # one labelled asset is the whole bootstrap here
 
+    def test_panels_listing_is_not_a_sheet_to_show(self) -> None:
+        """A ``panels`` row (a listing for the taste critic, not a picture) neither bootstraps an
+        asset nor replaces its newest picture."""
+        listing = agent_labels.labels_dir() / "sheets" / "panels" / "panels.json"
+        listing.parent.mkdir(parents=True, exist_ok=True)
+        _ = listing.write_text('{"panels": []}', encoding="utf-8")
+        bare = self.asset("Bare")
+        _ = agent_labels.add_sheet(self.conn, bare, listing, kind="panels")
+        crate = self.asset("Crate", sheet=True)
+        picture = int(self.conn.execute("SELECT max(id) FROM sheets WHERE asset_id = ?", (crate,)).fetchone()[0])
+        _ = agent_labels.add_sheet(self.conn, crate, listing, kind="panels")
+        items = self.queue()
+        self.assertEqual([item["asset_id"] for item in items], [crate])
+        self.assertEqual(items[0]["sheet_id"], picture)
+        self.assertEqual(self.client.get(items[0]["sheet_url"]).status_code, 200)
+
     def test_sheet_path_traversal(self) -> None:
         door = self.asset("Door", sheet=True)
         outside = Path(self.tmp.name) / "secret.png"  # a picture, so only the folder check refuses it

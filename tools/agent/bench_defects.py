@@ -51,7 +51,7 @@ from agent import checkpoint, critique, defects, gate, snapshot
 
 HERE = Path(__file__).resolve().parent
 
-__all__ = ("GATES", "NO_CRITIC", "RUBRIC", "main", "run")
+__all__ = ("GATES", "NO_CRITIC", "RUBRIC", "critic_client", "encoder_scores", "main", "run")
 
 RUBRIC = critique.RUBRIC
 #: The gates the report covers.
@@ -86,8 +86,8 @@ def _assets(path: Path) -> list[dict[str, Any]]:
     return found
 
 
-def _critic(port: int | None) -> tuple[Any, str | None]:
-    """The critic client and the worker's port, or None and why not."""
+def critic_client(port: int | None) -> tuple[Any, str | None]:
+    """The critic client (the critic's stdlib ``client`` module) and the worker's port, or None and why not."""
     if port == NO_CRITIC:
         return None, "no critic worker asked for"
     sys.path.insert(0, str(HERE / "critic"))
@@ -129,9 +129,14 @@ def _g3_flagged(answer: object) -> bool | None:
     return bool(held.get("critique")) or any(sound.get(qid) not in (None, value) for qid, value in answers.items())
 
 
-def _scores(critic: tuple[Any, int | None], objects: Sequence[bpy.types.Object], text: str | None,
-            folder: Path) -> dict[str, float | str]:
-    """Each model's score of the asset (its worst view's, or its one value), or why it has none."""
+def encoder_scores(critic: tuple[Any, int | None], objects: Sequence[bpy.types.Object], text: str | None,
+                   folder: Path) -> dict[str, float | str]:
+    """
+    Each critic model's score of ``objects`` (its worst view's, or its one value), or why it has
+    none: their panels (CLAY, SILHOUETTE and TOON, round them and, with ``text``, Reward3D's
+    views) drawn into ``folder`` and sent to the worker ``critic`` (:func:`critic_client`'s).
+    The image-text models run only with ``text``.
+    """
     client, port = critic
     models = [name for name in _MODELS if text or name not in _TEXT_MODELS]
     drawn = snapshot.panels(list(objects), views=["TURNTABLE_8", *_REWARD3D_VIEWS] if text else "TURNTABLE_8",
@@ -222,7 +227,7 @@ def run(assets: Path, out: Path, *, strengths: Sequence[float] = (0.5, 1.0), see
     given = None if answers is None else cast(object, json.loads(answers.read_text(encoding="utf-8")))
     if given is not None and not isinstance(given, dict):
         raise ValueError(f"{answers} must map packet keys to answers")
-    critic, why_not = _critic(critic_port)
+    critic, why_not = critic_client(critic_port)
     records: list[dict[str, Any]] = []
     skipped: list[str] = []
     packets: dict[str, str] = {}
@@ -256,7 +261,7 @@ def run(assets: Path, out: Path, *, strengths: Sequence[float] = (0.5, 1.0), see
                 if given is not None:
                     record["G3"] = _g3_flagged(cast(dict[str, object], given).get(f"{label}/{key}"))
                 if critic is not None:
-                    record["scores"] = _scores(critic, objects, cast(str | None, entry.get("text")),
+                    record["scores"] = encoder_scores(critic, objects, cast(str | None, entry.get("text")),
                                                out / "panels" / label / key)
                 records.append(record)
         finally:

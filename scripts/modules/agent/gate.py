@@ -28,7 +28,8 @@ failed check fails the asset.
 Everything is measured in world space on the evaluated meshes (modifiers applied, toon outlines
 left out), so a parented, rotated or scaled asset measures as it shows. Results go to the label
 store (``agent_labels``) under the asset's id; :func:`record_implicit` records there what the
-pipeline did with an asset (promoted it, regenerated it, or kept a polish that beat it).
+pipeline did with an asset (promoted it, regenerated it, or kept a polish that beat it), and
+:func:`record_sheets` the pictures the triage app and the taste critic judge it by.
 """
 
 from __future__ import annotations
@@ -40,21 +41,26 @@ __all__ = (
     "DEFAULT_THRESHOLDS",
     "KINDS",
     "REGIONS",
+    "SHEET_PANELS",
     "TIERS",
     "asset_of",
     "calibrate",
     "check",
     "concept_masks",
     "record_implicit",
+    "record_sheets",
     "tag_asset",
 )
 
 import json
 import math
+import re
+import shutil
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, cast
 
 import agent_labels
@@ -73,7 +79,8 @@ from .health import report as health_report
 from .parts import PART_ATTRIBUTE, has_parts, summary
 from .parts import labels as part_labels
 from .reference import _buffer, _concept_frames, _fit, _mask_of, _view_name, align  # pyright: ignore[reportPrivateUsage]
-from .snapshot import DEFAULT_VIEWS, VIEWS, GBuffer
+from .snapshot import DEFAULT_VIEWS, VIEWS, GBuffer, diagnostic_sheet, resolve_views
+from .snapshot import panels as encoder_panels
 from .uv import texel_density
 
 #: The asset tiers: ``T1`` heroes, ``T2`` set pieces, ``T3`` filler.
@@ -869,3 +876,64 @@ def record_implicit(asset_id: str, event: str, *, pair: str | None = None) -> di
         conn.close()
     return {"asset_id": asset_id, "event": happened, "table": table, "id": row,
             "weight": agent_labels.IMPLICIT_WEIGHT[happened]}
+
+
+#: The encoder panels :func:`record_sheets` draws: CLAY (DINOv2's) and TOON (SigLIP 2's, which
+#: the taste critic reads when there is no Unreal lookdev).
+SHEET_PANELS: tuple[str, ...] = ("CLAY", "TOON")
+
+
+@returns("asset_id", "folder", "diagnostic", "panels", "sheets")
+def record_sheets(objects: bpy.types.Object | Sequence[bpy.types.Object], *,
+                  views: str | Sequence[str] = "TURNTABLE_8", size: int = 256) -> dict[str, Any]:
+    """
+    Draw a tagged asset's sheets and record them in the label store: its diagnostic sheet
+    (``agent.snapshot.diagnostic_sheet``, kind ``diagnostic``: the picture the triage app shows)
+    and its encoder panels (``agent.snapshot.panels`` in :data:`SHEET_PANELS`, kind ``panels``:
+    the listing the taste critic trains on), in a new folder
+    ``labels_dir()/sheets/<asset id>/<UTC time>``. The scene is not changed; when drawing fails,
+    nothing is written or recorded.
+
+    :param objects: The asset: objects and their descendants, its roots tagged (:func:`tag_asset`
+        or :func:`check` tags them).
+    :param views: Views and turntable presets, or one preset (default 8 round the asset).
+    :param size: Pixels per panel side, 32 to 1024.
+    :return: ``asset_id``, ``folder``, ``diagnostic`` (the sheet's PNG), ``panels`` (the
+        ``panels.json`` listing) and ``sheets`` (each kind's row id).
+    :raises ValueError: For an asset that is not tagged, objects holding no mesh, an unknown view
+        or a size out of range.
+    """
+    every, roots = _asset_objects(objects)
+    meshes = _meshes(every)
+    asset = next((str(r["agent_asset_id"]) for r in roots if r.get("agent_asset_id")), None)
+    if asset is None:
+        raise ValueError(f"objects: {', '.join(repr(r.name) for r in roots)} are not a tagged asset; tag it first "
+                         "(tag_asset, or check)")
+    cell = whole(size, "size", low=32, high=1024)
+    shown_views = resolve_views(views)
+    if not shown_views:
+        raise ValueError("views is empty")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    folder = ((agent_labels.labels_dir() / "sheets").resolve() / re.sub(r"[^A-Za-z0-9_-]", "_", asset)
+              / f"{stamp}-{uuid.uuid4().hex[:6]}")
+    folder.mkdir(parents=True)
+    try:
+        sheet = diagnostic_sheet(meshes, views=shown_views, size=cell, filepath=str(folder / "diagnostic.png"))
+        drawn = encoder_panels(meshes, views=shown_views, passes=SHEET_PANELS, size=cell, folder=str(folder / "panels"))
+        conn = agent_labels.connect()
+        try:
+            _ = conn.execute("BEGIN IMMEDIATE")
+            try:
+                ids = {"diagnostic": agent_labels.add_sheet(conn, asset, str(sheet["filepath"]), kind="diagnostic"),
+                       "panels": agent_labels.add_sheet(conn, asset, str(drawn["listing"]), kind="panels")}
+            except BaseException:
+                _ = conn.execute("ROLLBACK")
+                raise
+            _ = conn.execute("COMMIT")
+        finally:
+            conn.close()
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return {"asset_id": asset, "folder": str(folder), "diagnostic": str(sheet["filepath"]),
+            "panels": str(drawn["listing"]), "sheets": ids}

@@ -7,6 +7,7 @@
 
 """Gate 1's deterministic checks (``agent.gate``): health, scale, UVs, size and triangle budgets per tier."""
 
+import json
 import math
 import os
 import tempfile
@@ -305,6 +306,38 @@ class GateTest(unittest.TestCase):
         self.assertEqual(gate.tag_asset([cube], tier="T2", kind="prop", asset_id="hero_cube"), "hero_cube")
         with self.assertRaisesRegex(ValueError, "tier"):
             _ = gate.tag_asset([cube], tier="T4", kind="prop")
+
+    def test_record_sheets(self) -> None:
+        """A tagged asset's diagnostic sheet and encoder panels, written under the store's sheets
+        folder and recorded for the triage app and the taste critic."""
+        cube = box()
+        with self.assertRaisesRegex(ValueError, "objects"):
+            _ = gate.record_sheets([cube], views=["front"], size=64)  # not tagged
+        asset = gate.tag_asset([cube], tier="T2", kind="prop")
+        with self.assertRaisesRegex(ValueError, "size"):
+            _ = gate.record_sheets([cube], size=8)
+        with self.assertRaisesRegex(ValueError, "view"):
+            _ = gate.record_sheets([cube], views=["sideways"], size=64)
+        sheets = agent_labels.labels_dir() / "sheets"
+        self.assertEqual(list(sheets.rglob("*")) if sheets.exists() else [], [])  # the refusals wrote nothing
+        names = sorted(obj.name for obj in bpy.data.objects)
+        found = gate.record_sheets([cube], views=["front", "right"], size=64)
+        self.assertEqual(found["asset_id"], asset)
+        folder = Path(found["folder"])
+        self.assertTrue(folder.is_relative_to(sheets.resolve()))
+        self.assertTrue(Path(found["diagnostic"]).is_file())
+        listing = json.loads(Path(found["panels"]).read_text(encoding="utf-8"))
+        self.assertEqual(sorted((p["pass"], p["view"]) for p in listing["panels"]),
+                         [("CLAY", "front"), ("CLAY", "right"), ("TOON", "front"), ("TOON", "right")])
+        conn = agent_labels.connect()
+        try:
+            rows = conn.execute("SELECT id, kind, path FROM sheets WHERE asset_id = ? ORDER BY id", (asset,)).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual([(row[1], row[2]) for row in rows],
+                         [("diagnostic", found["diagnostic"]), ("panels", found["panels"])])
+        self.assertEqual(found["sheets"], {"diagnostic": rows[0][0], "panels": rows[1][0]})
+        self.assertEqual(sorted(obj.name for obj in bpy.data.objects), names)  # the scene is unchanged
 
     def test_check_refuses_bad_input(self) -> None:
         cube = box()

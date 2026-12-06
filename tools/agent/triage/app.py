@@ -71,6 +71,8 @@ VERDICTS = {1: "ACCEPT", 2: "POLISH", 3: "REJECT"}
 _EXPLICIT = ("triage", "panel")
 _SHEET_ID = re.compile(r"[0-9]{1,18}")
 _SHEET_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+#: SQL true for a sheets row that is a picture (a ``panels`` row is a listing for the taste critic).
+_PICTURE = "(" + " OR ".join(f"lower(path) LIKE '%{suffix}'" for suffix in sorted(_SHEET_SUFFIXES)) + ")"
 _HEADERS = {
     "Content-Security-Policy": ("default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
                                 "script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; "
@@ -123,7 +125,7 @@ def refresh(conn: sqlite3.Connection) -> None:
     """
     Queue what the store's rows call for, once each, and only for assets not already waiting:
 
-    - ``bootstrap``: assets with a sheet and no explicit label, oldest first, until
+    - ``bootstrap``: assets with a picture sheet and no explicit label, oldest first, until
       :data:`BOOTSTRAP` assets are labelled (labelled and waiting together);
     - ``borderline``: assets with a gate value within :data:`BORDERLINE` of its threshold that
       no explicit label or borderline item has followed;
@@ -140,7 +142,8 @@ def refresh(conn: sqlite3.Connection) -> None:
         room = BOOTSTRAP - labelled - waiting
         if room > 0:
             fresh = conn.execute(
-                "SELECT a.asset_id FROM assets a WHERE EXISTS (SELECT 1 FROM sheets s WHERE s.asset_id = a.asset_id) "
+                "SELECT a.asset_id FROM assets a WHERE EXISTS (SELECT 1 FROM sheets s WHERE s.asset_id = a.asset_id "
+                f"AND {_PICTURE}) "
                 f"AND NOT EXISTS (SELECT 1 FROM labels l WHERE l.asset_id = a.asset_id AND l.source IN ({explicit})) "
                 "AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.asset_id = a.asset_id AND q.done_at IS NULL) "
                 "ORDER BY a.created_at, a.asset_id LIMIT ?", (room,)).fetchall()
@@ -173,11 +176,12 @@ def refresh(conn: sqlite3.Connection) -> None:
 
 
 def _item(conn: sqlite3.Connection, item: dict[str, Any]) -> dict[str, Any]:
-    """A queue item with its asset's name, tier and kind, and the sheet to show."""
+    """A queue item with its asset's name, tier and kind, and the sheet to show (its newest picture)."""
     asset = conn.execute("SELECT name, tier, kind FROM assets WHERE asset_id = ?", (item["asset_id"],)).fetchone()
     sheet = item["sheet_id"]
     if sheet is None:
-        latest = conn.execute("SELECT max(id) FROM sheets WHERE asset_id = ?", (item["asset_id"],)).fetchone()
+        latest = conn.execute(f"SELECT max(id) FROM sheets WHERE asset_id = ? AND {_PICTURE}",
+                              (item["asset_id"],)).fetchone()
         sheet = latest[0] if latest is not None else None
     return {"id": item["id"], "asset_id": item["asset_id"], "reason": item["reason"], "created_at": item["created_at"],
             "name": None if asset is None else asset["name"], "tier": None if asset is None else asset["tier"],
