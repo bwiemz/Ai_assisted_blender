@@ -65,6 +65,8 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
                   undone when it fails or breaks the mesh
 - ``loop``        the refinement loop: checkpoint a part, critique it, apply the router's operators, keep a
                   step only when Gate 1 holds and a pairwise judgement prefers it, else roll back
+- ``hero``        the hero character's core: its CC0 base meshes (an MPFB2 body with build keys, a stylized
+                  head)
 - ``kit``         modular building kits: pieces made to one grid, checked against it, assembled cell by cell
 - ``building``    buildings: facades from a split grammar in a style, whole buildings on a footprint,
                   interior cards, floor plans
@@ -126,6 +128,7 @@ if TYPE_CHECKING:
     from . import hair as hair
     from . import hardsurface as hardsurface
     from . import health as health
+    from . import hero as hero
     from . import image as image
     from . import ingest as ingest
     from . import insert as insert
@@ -232,6 +235,7 @@ SUBMODULES: tuple[str, ...] = (
     "defects",
     "polish",
     "loop",
+    "hero",
 )
 
 

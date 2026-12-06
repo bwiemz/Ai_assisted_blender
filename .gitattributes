@@ -115,3 +115,4 @@ scripts/modules/_bpy_internal/assets/remote_library/*_openapi.py linguist-genera
 # BlenderAgent's own files, plain git files in this copy: GitHub takes no Git LFS uploads to a
 # fork of blender/blender.
 /doc/agent/img/*.png !filter !diff !merge
+/scripts/modules/agent/hero/data/*.blend !filter !diff !merge
