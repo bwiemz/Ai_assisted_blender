@@ -1,0 +1,326 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""Material polish operators (agent.polish.material): edge wear, AO tint, breakup and gradients."""
+
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, cast, override
+
+import bmesh
+import bpy
+import numpy as np
+import numpy.typing as npt
+from agent import export, parts, polish, snapshot, toon
+
+Floats = npt.NDArray[np.float64]
+
+MATERIAL = ("edge_wear", "shadow_tint_from_ao", "roughness_breakup", "top_down_gradient")
+#: The polish mask where nothing is polished: no wear, no AO tint, no breakup, no change of value.
+NO_EFFECT = (0.0, 0.0, 0.0, 0.0)
+SCALARS = {"EdgeWear", "AOTint", "RoughBreakup", "GradientTop", "GradientBottom"}
+
+
+def link(name: str, bm: bmesh.types.BMesh) -> bpy.types.Object:
+    mesh = bpy.data.meshes.new(name)
+    try:
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    scene = bpy.context.scene
+    assert scene is not None
+    scene.collection.objects.link(obj)
+    return obj
+
+
+def mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    return mesh
+
+
+def lidded_box(name: str = "Box", *, recess: float = 0.0) -> bpy.types.Object:
+    """A unit cube cut 3 times along each edge, unwrapped: its top and the top row of its sides
+    ``lid``, the rest ``box``; with ``recess``, the top's inner 3 x 3 vertices sunk that far (a
+    hollow the AO mask sees)."""
+    bm = bmesh.new()
+    _ = bm.loops.layers.uv.new("UVMap")
+    _ = bmesh.ops.create_cube(bm, size=1.0, calc_uvs=True)
+    _ = bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=3, use_grid_fill=True)
+    for vert in bm.verts:
+        if vert.co.z > 0.49 and abs(vert.co.x) < 0.3 and abs(vert.co.y) < 0.3:
+            vert.co.z -= recess
+    obj = link(name, bm)
+    mesh = mesh_of(obj)
+    found = np.zeros(len(mesh.polygons) * 3)
+    mesh.polygons.foreach_get("center", found)
+    _ = parts.assign(obj, ["lid" if z > 0.25 else "box" for z in found.reshape(-1, 3)[:, 2]])
+    return obj
+
+
+def corner_verts(mesh: bpy.types.Mesh) -> npt.NDArray[np.int64]:
+    found = np.zeros(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", found)
+    return found
+
+
+def corner_parts(obj: bpy.types.Object, part: str) -> npt.NDArray[np.bool_]:
+    """Which corners are on ``part``'s faces."""
+    mesh = mesh_of(obj)
+    sizes = np.zeros(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("loop_total", sizes)
+    ours = np.zeros(len(mesh.polygons), dtype=np.bool_)
+    ours[parts.faces_of(obj, part)] = True
+    return np.repeat(ours, sizes)
+
+
+def point_values(obj: bpy.types.Object, name: str) -> Floats:
+    mesh = mesh_of(obj)
+    found = np.zeros(len(mesh.vertices))
+    cast(Any, mesh.attributes[name]).data.foreach_get("value", found)
+    return found
+
+
+def polish_mask(obj: bpy.types.Object) -> Floats:
+    """The polish strengths by corner: the mask vector's x (wear), y (AO tint), z (breakup) and the gradient."""
+    mesh = mesh_of(obj)
+    vector, gradient = mesh.attributes.get(polish.MASK_ATTRIBUTE), mesh.attributes.get(polish.GRADIENT_ATTRIBUTE)
+    assert vector is not None and vector.domain == 'CORNER' and vector.data_type == 'FLOAT_VECTOR'
+    assert gradient is not None and gradient.domain == 'CORNER' and gradient.data_type == 'FLOAT'
+    found = np.zeros(len(mesh.loops) * 3)
+    cast(Any, vector).data.foreach_get("vector", found)
+    value = np.zeros(len(mesh.loops))
+    cast(Any, gradient).data.foreach_get("value", value)
+    return np.column_stack((found.reshape(-1, 3), value))
+
+
+def principled(obj: bpy.types.Object, colour: tuple[float, float, float, float]) -> bpy.types.Material:
+    material = bpy.data.materials.new(f"{obj.name}Material")
+    tree = material.node_tree
+    assert tree is not None
+    bsdf = tree.nodes.get("Principled BSDF")
+    assert bsdf is not None
+    cast(Any, bsdf.inputs["Base Color"]).default_value = colour
+    cast(Any, bsdf.inputs["Roughness"]).default_value = 0.5
+    mesh_of(obj).materials.append(material)
+    return material
+
+
+def baked_base_colour(obj: bpy.types.Object) -> Floats:
+    """Each corner's base colour as Cycles shades it (a DIFFUSE colour bake into a corner colour)."""
+    scene = bpy.context.scene
+    assert scene is not None
+    scene.render.engine = 'CYCLES'
+    scene.cycles.samples = 1
+    scene.cycles.device = 'CPU'
+    mesh = mesh_of(obj)
+    target = mesh.color_attributes.get("baked") or mesh.color_attributes.new("baked", 'FLOAT_COLOR', 'CORNER')
+    mesh.color_attributes.active_color = target
+    view_layer = bpy.context.view_layer
+    assert view_layer is not None
+    view_layer.update()  # objects made since the last update have no base to select yet
+    for other in view_layer.objects:
+        other.select_set(other == obj)
+    view_layer.objects.active = obj
+    view_layer.update()
+    _ = bpy.ops.object.bake(type='DIFFUSE', pass_filter={'COLOR'}, target='VERTEX_COLORS')
+    found = np.zeros(len(mesh.loops) * 4)
+    cast(Any, mesh.color_attributes["baked"]).data.foreach_get("color", found)
+    return found.reshape(-1, 4)
+
+
+def value(pixels: npt.NDArray[np.uint8]) -> Floats:
+    """Each pixel's HSV value, 0..1."""
+    return pixels[..., :3].max(axis=-1).astype(np.float64) / 255.0
+
+
+class PolishMaterialTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_registry(self) -> None:
+        """The four material operators, each in the MATERIAL domain, bounded as the plan gives them."""
+        for name in MATERIAL:
+            with self.subTest(operator=name):
+                self.assertEqual(polish.OPERATORS[name].domain, "MATERIAL")
+        bounds = {(name, param.name): (param.low, param.high) for name in MATERIAL
+                  for param in polish.OPERATORS[name].params}
+        self.assertEqual(bounds[("edge_wear", "amount")], (0.0, 1.0))
+        self.assertEqual(bounds[("edge_wear", "width")], (0.05, 0.5))
+        self.assertEqual(bounds[("shadow_tint_from_ao", "strength")], (0.0, 1.0))
+        for channel in ("tint_r", "tint_g", "tint_b"):
+            self.assertEqual(bounds[("shadow_tint_from_ao", channel)], (0.0, 1.0))
+        self.assertEqual(bounds[("roughness_breakup", "amount")], (0.0, 0.5))
+        self.assertEqual(bounds[("roughness_breakup", "scale")], (0.01, 0.5))
+        self.assertEqual(bounds[("top_down_gradient", "top")], (0.7, 1.3))
+        self.assertEqual(bounds[("top_down_gradient", "bottom")], (0.7, 1.3))
+        self.assertEqual(bounds[("top_down_gradient", "falloff")], (0.1, 1.0))
+
+    def test_edge_wear_toon_and_principled(self) -> None:
+        """
+        Edge wear on a toon lid brightens the TOON view's edge pixels by at least 0.05 in value
+        (darkening none, and only where the lid curves out); on a Principled lid the base colour
+        Cycles shades changes only where ``mask_curvature`` is over 0.5.
+        """
+        box = lidded_box()
+        mesh_of(box).shade_smooth()
+        _ = toon.setup(box, base_color=(0.5, 0.5, 0.5, 1.0))
+        before = snapshot.view_pixels([box], "three_quarter", "TOON", size=160)
+        result = polish.apply(box, "edge_wear", "lid", amount=0.8, width=0.3)
+        self.assertEqual(result["params"], {"amount": 0.8, "width": 0.3})
+        box = bpy.data.objects["Box"]
+        after = snapshot.view_pixels([box], "three_quarter", "TOON", size=160)
+        change = value(after) - value(before)
+        self.assertGreaterEqual(float(change.max()), 0.05)
+        self.assertGreaterEqual(float(change.min()), -1.5 / 255.0)
+        buffer = snapshot.gbuffer([box], "three_quarter", size=160, attributes=["mask_curvature"])
+        curvature = buffer.attribute(0, "mask_curvature")
+        assert curvature is not None
+        brighter = change > 2.5 / 255.0
+        self.assertGreater(int(brighter.sum()), 20)
+        self.assertGreater(float(np.nanmin(np.where(brighter, curvature, np.nan))), 0.5)
+
+        plain = lidded_box("Plain")
+        material = principled(plain, (0.4, 0.4, 0.4, 1.0))
+        twin = lidded_box("Twin")  # shares the material, never polished
+        mesh_of(twin).materials.append(material)
+        unpolished = baked_base_colour(twin)[:, :3]  # Cycles' diffuse colour of a 0.4 base (a little under it)
+        _ = polish.apply(plain, "edge_wear", "lid", amount=0.8, width=0.3)
+        plain = bpy.data.objects["Plain"]
+        baked = baked_base_colour(plain)[:, :3]
+        convex = point_values(plain, "mask_curvature")[corner_verts(mesh_of(plain))] > 0.5
+        np.testing.assert_allclose(baked[~convex], unpolished[~convex], atol=2e-3)
+        self.assertGreaterEqual(float((baked - unpolished)[convex].max()), 0.05)
+        np.testing.assert_allclose(baked_base_colour(bpy.data.objects["Twin"])[:, :3], unpolished, atol=2e-3)
+
+    def test_masks_baked_when_missing(self) -> None:
+        """A material operator on a mesh without masks bakes them first (``bake_masks``)."""
+        box = lidded_box()
+        self.assertIsNone(mesh_of(box).attributes.get("mask_curvature"))
+        _ = polish.apply(box, "shadow_tint_from_ao", "lid", strength=0.6)
+        box = bpy.data.objects["Box"]
+        for name in ("mask_curvature", "mask_cavity", "mask_ao"):
+            self.assertIsNotNone(mesh_of(box).attributes.get(name), name)
+
+    def test_material_op_part_only(self) -> None:
+        """
+        Each material operator writes the polish mask on the lid's corners only (the box's keep
+        no effect), changes no geometry, and records its parameters in ``agent_polish``.
+        """
+        expected = {"edge_wear": (0, {"amount": 0.7, "width": 0.4}),
+                    "shadow_tint_from_ao": (1, {"strength": 0.9, "tint_r": 0.3, "tint_g": 0.2, "tint_b": 0.6}),
+                    "roughness_breakup": (2, {"amount": 0.4, "scale": 0.1}),
+                    "top_down_gradient": (3, {"top": 1.25, "bottom": 0.75, "falloff": 0.5})}
+        for op, (channel, params) in expected.items():
+            with self.subTest(op=op):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                box = lidded_box(recess=0.2)
+                co_before = np.zeros(len(mesh_of(box).vertices) * 3)
+                mesh_of(box).vertices.foreach_get("co", co_before)
+                _ = polish.apply(box, op, "lid", **params)
+                box = bpy.data.objects["Box"]
+                mask = polish_mask(box)
+                lid = corner_parts(box, "lid")
+                np.testing.assert_allclose(mask[~lid], np.tile(NO_EFFECT, (int((~lid).sum()), 1)), atol=1e-6)
+                self.assertGreater(float(np.abs(mask[lid, channel] - NO_EFFECT[channel]).max()), 0.05)
+                others = [k for k in range(4) if k != channel]
+                np.testing.assert_allclose(mask[lid][:, others], np.tile(np.array(NO_EFFECT)[others], (int(lid.sum()), 1)),
+                                           atol=1e-6)
+                co_after = np.zeros(len(mesh_of(box).vertices) * 3)
+                mesh_of(box).vertices.foreach_get("co", co_after)
+                np.testing.assert_array_equal(co_after, co_before)
+                record = json.loads(str(box[polish.RECORD_KEY]))
+                self.assertEqual(record["parts"]["lid"][op], params)
+
+    def test_gradient_runs_bottom_to_top(self) -> None:
+        """top_down_gradient's value multiplier runs from ``bottom`` at the part's lowest corners to ``top`` at its highest."""
+        box = lidded_box()
+        _ = polish.apply(box, "top_down_gradient", "box", top=1.2, bottom=0.8, falloff=1.0)
+        box = bpy.data.objects["Box"]
+        mesh = mesh_of(box)
+        co = np.zeros(len(mesh.vertices) * 3)
+        mesh.vertices.foreach_get("co", co)
+        z = co.reshape(-1, 3)[corner_verts(mesh), 2]
+        ours = corner_parts(box, "box")
+        multiplier = 1.0 + polish_mask(box)[:, 3]
+        np.testing.assert_allclose(multiplier[ours & (z < -0.49)], 0.8, atol=2e-3)
+        self.assertGreater(float(multiplier[ours & (z > 0.2)].min()), 1.0)
+
+    def test_contract_has_polish(self) -> None:
+        """
+        ``toon.contract`` gains the polish scalars (no effect until an operator runs) and the
+        record; ``export_asset(toon=True)`` writes ``T_<name>_PM`` and names it ``PolishMask``.
+        """
+        box = lidded_box("Crate", recess=0.2)
+        _ = toon.setup(box, base_color=(0.6, 0.5, 0.4, 1.0))
+        plain = toon.contract(box)
+        self.assertLessEqual(SCALARS, set(plain["scalars"]))
+        self.assertEqual({k: plain["scalars"][k] for k in SCALARS},
+                         {"EdgeWear": 0.0, "AOTint": 0.0, "RoughBreakup": 0.0, "GradientTop": 1.0, "GradientBottom": 1.0})
+        self.assertEqual(plain["vectors"]["AOTintColor"], [1.0, 1.0, 1.0, 1.0])
+        self.assertNotIn("polish", plain)
+        _ = polish.apply(box, "edge_wear", "box", amount=0.5)
+        _ = polish.apply(bpy.data.objects["Crate"], "shadow_tint_from_ao", "lid", strength=0.8, tint_r=0.5, tint_g=0.4,
+                         tint_b=0.7)
+        box = bpy.data.objects["Crate"]
+        contract = toon.contract(box)
+        self.assertEqual({k: contract["scalars"][k] for k in SCALARS},
+                         {"EdgeWear": 1.0, "AOTint": 1.0, "RoughBreakup": 0.0, "GradientTop": 1.0, "GradientBottom": 1.0})
+        np.testing.assert_allclose(contract["vectors"]["AOTintColor"], (0.5, 0.4, 0.7, 1.0))
+        self.assertEqual(contract["polish"]["parts"]["box"]["edge_wear"]["amount"], 0.5)
+        self.assertEqual(json.loads(json.dumps(contract)), contract)
+
+        folder = Path(tempfile.mkdtemp(prefix="agent_polish_material_test_"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        base = bpy.data.images.new("crate_bc", 8, 8, alpha=True)
+        base.pixels.foreach_set(np.tile(np.array((0.6, 0.5, 0.4, 1.0), dtype=np.float32), 64).tolist())
+        base.filepath_raw = str(folder / "crate_bc.png")
+        base.file_format = 'PNG'
+        base.save()
+        out = folder / "ue"
+        manifest = export.export_asset([box], target="UE5", out_dir=str(out), name="Crate",
+                                       textures={"base_color": str(folder / "crate_bc.png")}, toon=True, lods=False)
+        written = json.loads((out / "Crate.toon.json").read_text())
+        self.assertEqual(written["textures"]["PolishMask"]["srgb"], False)
+        self.assertTrue(written["textures"]["PolishMask"]["file"].startswith("T_Crate_PM"))
+        self.assertTrue((out / written["textures"]["PolishMask"]["file"]).is_file())
+        self.assertEqual(written["scalars"]["EdgeWear"], 1.0)
+        pm = bpy.data.images.load(str(out / written["textures"]["PolishMask"]["file"]))
+        size = np.zeros(2, dtype=np.int32)
+        pm.size.foreach_get(size)
+        pixels = np.zeros(int(size[0]) * int(size[1]) * 4, dtype=np.float32)
+        pm.pixels.foreach_get(pixels)
+        pixels = pixels.reshape(-1, 4)
+        self.assertGreater(float(pixels[:, 0].max()), 0.2)  # the box's worn edges
+        self.assertGreater(float(pixels[:, 1].max()), 0.05)  # the AO tint in the lid's hollow
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+
+    def test_material_param_bounds(self) -> None:
+        """Out-of-bounds and unknown parameters are refused by name, changing nothing."""
+        box = lidded_box()
+        for op, params, name in (("edge_wear", {"amount": 1.5}, "amount"), ("edge_wear", {"width": 0.01}, "width"),
+                                 ("shadow_tint_from_ao", {"tint_g": -0.1}, "tint_g"),
+                                 ("roughness_breakup", {"amount": 0.6}, "amount"),
+                                 ("top_down_gradient", {"top": 1.4}, "top"),
+                                 ("top_down_gradient", {"shade": 1.0}, "shade")):
+            with self.subTest(op=op, name=name), self.assertRaisesRegex(ValueError, name):
+                _ = polish.apply(box, op, "lid", **params)
+            box = bpy.data.objects["Box"]
+        self.assertIsNone(mesh_of(box).attributes.get(polish.MASK_ATTRIBUTE))
+        self.assertNotIn(polish.RECORD_KEY, box.keys())
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.argv = [__file__] + (sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
+    unittest.main()

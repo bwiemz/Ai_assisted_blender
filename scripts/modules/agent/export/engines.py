@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
@@ -1121,6 +1122,47 @@ def _flat_texture(path: Path, colour: Sequence[float]) -> str:
     pixels[..., :3] = np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * linear ** (1.0 / 2.4) - 0.055)
     return write_png(path, pixels, bit_depth=8).name
 
+#: Width and height of the ``PolishMask`` texture a toon export bakes (``T_<name>_PM``).
+_POLISH_SIZE = 1024
+#: Its texels where nothing is polished, as M_AgentToon reads them: no wear or AO tint, breakup
+#: 0.5 (none) and a value multiplier of 1 ((1 - 0.7) / 0.6).
+_POLISH_NONE = (0.0, 0.0, 0.5, 0.5)
+
+
+def _polish_mask(obj: bpy.types.Object, path: Path) -> str | None:
+    """
+    ``obj``'s polish (``agent.polish``'s material operators: the ``agent.toon.POLISH_ATTRIBUTE``
+    corner vector and ``POLISH_GRADIENT`` value) drawn through its first UV map (the toon's) into
+    an 8-bit RGBA PNG at ``path``, as M_AgentToon's ``PolishMask`` reads it: R wear, G AO tint,
+    B 0.5 + breakup, A (0.3 + gradient) / 0.6, and ``_POLISH_NONE`` where no face is drawn. Its
+    file name, or None when ``obj`` has neither attribute.
+    """
+    toon = _toon_module()
+    mesh = cast(bpy.types.Mesh, obj.data)
+    vector, gradient = mesh.attributes.get(toon.POLISH_ATTRIBUTE), mesh.attributes.get(toon.POLISH_GRADIENT)
+    if (vector is None and gradient is None) or not len(mesh.uv_layers):
+        return None
+    corners = len(mesh.loops)
+    values = np.zeros((corners, 5), dtype=np.float32)
+    values[:, 4] = 1.0  # drawn: 0 where the image has no face, nor one near it
+    if vector is not None and vector.domain == 'CORNER' and vector.data_type == 'FLOAT_VECTOR':
+        found = np.zeros(corners * 3, dtype=np.float32)
+        cast(bpy.types.FloatVectorAttribute, vector).data.foreach_get("vector", found)
+        values[:, :3] = found.reshape(-1, 3)
+    if gradient is not None and gradient.domain == 'CORNER' and gradient.data_type == 'FLOAT':
+        found = np.zeros(corners, dtype=np.float32)
+        cast(bpy.types.FloatAttribute, gradient).data.foreach_get("value", found)
+        values[:, 3] = found
+    values[:, 2] += 0.5
+    values[:, 3] = (0.3 + values[:, 3]) / 0.6
+    size = _POLISH_SIZE
+    raw, _coverage = _agent.uv_rasterize(mesh, mesh.uv_layers[0].name, np.ascontiguousarray(values.ravel()), 5, size,
+                                         size, padding=4)
+    image = np.frombuffer(raw, dtype=np.float32).reshape(size, size, 5).astype(np.float64)
+    pixels = np.where(image[..., 4:] > 0.5, image[..., :4], np.array(_POLISH_NONE))
+    return write_png(path, pixels, bit_depth=8).name
+
+
 def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path) -> dict[str, Any]:
     """
     The asset's toon contract with its own files, written as ``<stem>.toon.json`` in ``staging``:
@@ -1132,7 +1174,9 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
     head with them), its own images copied once
     each (the base colour is the asset's unless the mesh's is an image other than the primary's,
     or a flat colour, written as a texture of that colour, and the face mask's and the alpha's channels are the asset's; without an ILM image, the
-    texture set's ILM, kept as ``ILMSet`` when the primary's image replaced it).
+    texture set's ILM, kept as ``ILMSet`` when the primary's image replaced it). A mesh with
+    ``agent.polish`` material operators' strengths gets ``PolishMask``, ``T_<name>_PM`` (the
+    primary's; ``T_<name>_PM_<mesh>``), baked from them (``_polish_mask``).
     """
     source = cast(dict[str, dict[str, Any]], toon.contract["textures"])
     others = [mesh for mesh in toon.contracts if mesh is not toon.primary]
@@ -1158,6 +1202,10 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
         textures["ILMSet"] = set_ilm = kept
     if "SDF" in source:
         files["SDF"] = {"file": textures["SDF"], "srgb": False}
+    polish = _polish_mask(toon.primary, staging / f"T_{stem}_PM.png")
+    if polish is not None:
+        textures["PolishMask"] = polish
+        files["PolishMask"] = {"file": polish, "srgb": False}
     for key, entry in source.items():
         if key in files:
             continue
@@ -1200,6 +1248,10 @@ def _write_toon(toon: _Toon, textures: dict[str, str], stem: str, staging: Path)
                     own_files[key] = {"file": copy(f"{key}_{suffix}", str(image["file"])), "srgb": bool(image["srgb"])}
             if "ILM" not in own_files:
                 own_files["ILM"] = {"file": set_ilm, "srgb": False}
+            own_polish = _polish_mask(mesh, staging / f"T_{stem}_PM_{suffix}.png")
+            if own_polish is not None:
+                textures[f"PolishMask_{suffix}"] = own_polish
+                own_files["PolishMask"] = {"file": own_polish, "srgb": False}
             entry = {"instance": instance, "textures": own_files,
                      "scalars": {**own["scalars"], "FaceMaskUV": mask, "AlphaUV": alpha(own)}, "vectors": own["vectors"],
                      "flags": {**own["flags"], "OutlineFromVertexColor": True}}
@@ -1382,7 +1434,8 @@ def export_asset(
       BlenderAgentRuntime plugin in the project), adds bone sockets and makes a material
       instance. With ``toon``: the ``UE_ANIME`` texture set (adding ``_ILM``, and ``_SDF`` for a
       face SDF), ``<name>.toon.json`` (``agent.toon.contract`` with these files, and each toon
-      mesh's own under ``materials``), and a script that gives every material slot an instance
+      mesh's own under ``materials``), ``_PM`` for a mesh polished (``agent.polish``'s material
+      operators), and a script that gives every material slot an instance
       of ``M_AgentToon`` with its mesh's contract parameters (``MI_<name>``, and
       ``MI_<name>_<mesh>`` for each other toon mesh) and that instance's ``_Outline`` of
       ``M_AgentOutline`` as the slot's overlay material.

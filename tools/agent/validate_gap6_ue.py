@@ -7,7 +7,7 @@ The sixth gap list's checks in Unreal Engine 5.9, headless, through ``tools/agen
 with any Python 3.11+ that has numpy, alone (no Blender test suite, validation, critic or other
 Unreal at the same time: Unreal takes 10-20 GB)::
 
-    python3 tools/agent/validate_gap6_ue.py [--only gym] [--out DIR] [--project DIR]
+    python3 tools/agent/validate_gap6_ue.py [--only gym] [--only polish] [--out DIR] [--project DIR]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -26,6 +26,16 @@ and dark shares within ``gym.PASS_SHARE_DELTA`` of Blender's; each view's number
 (the script gap list 5 wrote imports her animations at 1/100 of her skeleton's size; the files
 are unchanged) and runs ``gym.strip`` on ``Lyra_Slash`` from ``three_quarter`` at 8 times. Every
 time's IoU must be at least ``gym.STRIP_IOU``; each time's numbers and the sheet are recorded.
+
+``polish`` (Task 144): the same hero, unwrapped (``agent.uv.unwrap``: its UV map is a placeholder
+that cannot carry a texture), its parts found (``agent.parts.auto``) and one material operator of
+each kind applied (``POLISH_OPS``, each on the first part, by name, it takes), exported for UE5
+(``verify`` must pass; the toon contract's polish scalars on, ``PolishMask`` written with texels
+of each effect), then
+``gym.run`` on ``POLISH_VIEWS`` (every view must pass, its editor log hold no shader compiler
+error, and the wear show in Unreal's shots: ``WORN_LEVEL``), then ``check_toon_import.py`` reads
+``MI_Hero`` back: its parent declaring every contract parameter, and each, the polish's with them,
+at its value and ``PolishMask`` the export's texture.
 """
 
 from __future__ import annotations
@@ -47,6 +57,7 @@ sys.path.insert(0, str(TOOLS / "unreal"))
 # validate_gap5_ue is beside this file, whose folder is first on sys.path (above) as it runs as a
 # script: gap list 5's runner, Step and round-trip hero.
 import gym  # tools/agent/unreal
+import roundtrip  # tools/agent/unreal
 import ue  # tools/agent/unreal
 import validate_gap5_ue as gap5  # pyright: ignore[reportImplicitRelativeImport]
 
@@ -94,6 +105,83 @@ events = {a["events"]: json.loads((folder / a["events"]).read_text(encoding="utf
 (folder / data["script"]).write_text(unreal_script(data, str(folder), toon=toon, events=events), encoding="utf-8")
 result = gym.strip(manifest, @ACTION@, frames=@FRAMES@, view="three_quarter", project=project, out=out)
 print("AGENT_STRIP " + json.dumps(result))
+"""
+
+
+#: ``polish``'s operators and parameters, in order (``agent.polish``'s material operators).
+POLISH_OPS: tuple[tuple[str, dict[str, float]], ...] = (
+    ("edge_wear", {"amount": 0.6, "width": 0.3}), ("shadow_tint_from_ao", {"strength": 0.8}),
+    ("roughness_breakup", {"amount": 0.3}), ("top_down_gradient", {"top": 1.2, "bottom": 0.8}))
+#: The polish scalars the contract must hold with one operator of each kind applied.
+POLISH_ON = {"EdgeWear": 1.0, "AOTint": 1.0, "RoughBreakup": 0.5, "GradientTop": 1.3, "GradientBottom": 0.7}
+#: The gym's views for ``polish``.
+POLISH_VIEWS = ("front", "three_quarter", "back")
+#: Shots' pixels are worn where every channel is over this (the hero's lit skin is under it,
+#: edge wear toward white over it), and a view is judged from this many worn pixels in Blender's.
+WORN_LEVEL = 0.85
+WORN_SHOWN = 20
+#: A PolishMask texel with no effect (``agent.export.engines``' encoding: wear, AO, 0.5 + breakup,
+#: (0.3 + gradient) / 0.6).
+POLISH_NONE = (0.0, 0.0, 0.5, 0.5)
+
+#: Blender side of ``polish``: gap list 5's hero, polished just before its export (``make_hero``
+#: exports it: ``export_asset`` is wrapped), then the gym. Its folder is the argument after --.
+_POLISH_MAIN = """
+
+from agent import parts as polish_parts, polish
+_export_asset = export.export_asset
+applied = {}
+
+
+def _polished_export(objects, **options):
+    kept = [o.name for o in objects]  # a refused operator restores the file: look objects up again by name
+    name = kept[0]
+    _ = uv.unwrap(bpy.data.objects[name])  # the hero's UV map is a placeholder (every face the whole square)
+    if not polish_parts.has_parts(bpy.data.objects[name]):
+        _ = polish_parts.auto(bpy.data.objects[name])
+    names = sorted(polish_parts.names(bpy.data.objects[name]).values())
+    for op, params in @OPS@:
+        for part in names:
+            try:
+                _ = polish.apply(bpy.data.objects[name], op, part, **params)
+            except ValueError:
+                continue  # restored: the next part
+            applied[op] = part
+            break
+    return _export_asset([bpy.data.objects[n] for n in kept], **options)
+
+
+export.export_asset = _polished_export
+manifest = make_hero()
+report = export.verify(manifest["manifest_path"])
+folder = Path(manifest["manifest_path"]).parent
+written = json.loads((folder / manifest["toon"]).read_text(encoding="utf-8"))
+mask = bpy.data.images.load(str(folder / written["textures"]["PolishMask"]["file"]))
+mask.colorspace_settings.name = "Non-Color"
+size = np.zeros(2, dtype=np.int32)
+mask.size.foreach_get(size)
+texels = np.zeros(int(size[0]) * int(size[1]) * 4, dtype=np.float32)
+mask.pixels.foreach_get(texels)
+texels = np.abs(texels.reshape(-1, 4) - np.array(@NONE@)) > 0.02
+mask_texels = {effect: int(texels[:, i].sum()) for i, effect in enumerate(("wear", "ao", "breakup", "gradient"))}
+import gym
+result = gym.run(manifest["manifest_path"], views=@VIEWS@, lighting="toon_default", project=Path(@PROJECT@),
+                 out=str(out / "gym"))
+worn = {}
+for shot in result["shots"]:
+    counts = []
+    for path in (Path(result["sheet"]).parent / f"blender_{shot['view']}.png", Path(shot["lit"])):
+        picture = bpy.data.images.load(str(path))
+        picture.colorspace_settings.name = "Non-Color"
+        size = np.zeros(2, dtype=np.int32)
+        picture.size.foreach_get(size)
+        pixels = np.zeros(int(size[0]) * int(size[1]) * 4, dtype=np.float32)
+        picture.pixels.foreach_get(pixels)
+        counts.append(int((pixels.reshape(-1, 4)[:, :3].min(axis=1) > @WORN@).sum()))
+    worn[shot["view"]] = counts
+print("AGENT_POLISH " + json.dumps({"manifest": manifest["manifest_path"], "verify_ok": report["ok"],
+                                    "verify_failed": report["failed"], "applied": applied, "mask_texels": mask_texels,
+                                    "worn": worn, "gym": result}))
 """
 
 
@@ -183,7 +271,118 @@ def gym_check(out: Path, project: Path) -> list[gap5.Step]:
     return [step, strip_check(out, project)]
 
 
-CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"gym": gym_check}
+def judge_polish_export(step: gap5.Step, found: Mapping[str, Any], toon: Mapping[str, Any]) -> None:
+    """The polished export's verdict: an operator of each kind applied, ``verify`` passed (apart
+    from its Unreal checks), the toon contract (``toon``, as written) with the polish on, and its
+    PolishMask holding some texels of each effect (``mask_texels``)."""
+    applied = cast(dict[str, str], found["applied"])
+    step.found["applied"] = applied
+    _ = step.need(sorted(applied) == sorted(op for op, _ in POLISH_OPS),
+                  f"operators applied {sorted(applied)}, not {sorted(op for op, _ in POLISH_OPS)}")
+    failed = [f for f in cast(list[dict[str, Any]], found["verify_failed"]) if not str(f.get("check", "")).startswith("unreal ")]
+    _ = step.need(not failed, f"verify failed: {failed}")
+    scalars = cast(dict[str, float], toon["scalars"])
+    held = {key: scalars.get(key) for key in POLISH_ON}
+    step.found["polish_scalars"] = held
+    step.found["ao_tint_colour"] = cast(dict[str, Any], toon["vectors"]).get("AOTintColor")
+    _ = step.need(held == POLISH_ON, f"the contract's polish scalars are {held}, not {POLISH_ON}")
+    textures = cast(dict[str, Any], toon["textures"])
+    _ = step.need("PolishMask" in textures, f"the contract has no PolishMask texture: {sorted(textures)}")
+    texels = cast(dict[str, int], found["mask_texels"])
+    step.found["mask_texels"] = texels
+    empty = sorted(effect for effect, count in texels.items() if count <= 0)
+    _ = step.need(not empty, f"PolishMask has no texel of {empty}: its UVs do not carry the polish")
+
+
+def judge_polish_gym(step: gap5.Step, result: Mapping[str, Any], log_lines: Sequence[str],
+                     worn: Mapping[str, Sequence[int]]) -> None:
+    """The gym's verdict on the polished hero: each of ``POLISH_VIEWS`` shot and passed, with
+    its numbers recorded, no shader compiler error in the editor's log (``log_lines``), and the
+    wear showing in Unreal: in each view where Blender's shot has at least ``WORN_SHOWN`` worn
+    pixels (``worn``: per view Blender's count, then Unreal's), Unreal's has at least half as many."""
+    views = cast(list[dict[str, Any]], result["compare"])
+    step.found["views"] = {entry["view"]: {"iou": entry["iou"], "share_delta": entry["share_delta"]} for entry in views}
+    step.found["sheet"] = result.get("sheet")
+    _ = step.need([entry["view"] for entry in views] == list(POLISH_VIEWS),
+                  f"views {[entry['view'] for entry in views]} compared, not {list(POLISH_VIEWS)}")
+    for entry in views:
+        _ = step.need(bool(entry["passed"]), f"{entry['view']}: IoU {entry['iou']} (at least {gym.PASS_IOU}), "
+                                             f"share delta {entry['share_delta']} (at most {gym.PASS_SHARE_DELTA})")
+    errors, _warnings = ue.parse_log(log_lines)
+    shaders = [e for e in errors if any(name in e for name in gap5.SHADER_LOGS)]
+    step.found["shader_errors"] = shaders[:20]
+    _ = step.need(not shaders, f"shader compiler errors in the gym's log: {shaders[:3]}")
+    step.found["worn_pixels"] = {view: list(counts) for view, counts in worn.items()}
+    for view, (blender, unreal) in worn.items():
+        _ = step.need(blender < WORN_SHOWN or 2 * unreal >= blender,
+                      f"{view}: the wear shows in {unreal} of Unreal's pixels, {blender} of Blender's")
+
+
+def judge_polish_instance(step: gap5.Step, reports: Sequence[Mapping[str, Any]], toon: Mapping[str, Any]) -> None:
+    """``check_toon_import``'s verdict: MI_<name>'s parent declares every contract parameter
+    (an older master leaves the polish's values on the instance doing nothing) and the instance
+    holds each at its value, the polish scalars and ``PolishMask`` with them."""
+    imported = [r for r in reports if r.get("step") == "import" and "values" in r]
+    if not step.need(len(imported) == 1, f"check_toon_import reported no import: {list(reports)[-3:]}"):
+        return
+    values = cast(dict[str, Any], imported[0]["values"])
+    step.found["instance"] = imported[0].get("instance")
+    missing = gap5._missing(cast(dict[str, list[str]], imported[0]["names"]), toon)  # pyright: ignore[reportPrivateUsage]  (gap list 5's name check)
+    _ = step.need(not missing, f"MI_Hero's parent declares no {missing}: a master older than the contract")
+    step.found["polish_values"] = {key: values["scalars"].get(key) for key in POLISH_ON}
+    step.found["polish_mask"] = values["textures"].get("PolishMask")
+    wrong = gap5._held_otherwise(values, toon)  # pyright: ignore[reportPrivateUsage]  (gap list 5's comparison, as its toon check makes it)
+    _ = step.need(not wrong, f"MI holds {wrong} otherwise than the contract")
+
+
+def polish_check(out: Path, project: Path) -> list[gap5.Step]:
+    """The polished hero through its export, the gym and the instance's parameters (module notes)."""
+    step = gap5.Step("export")
+    folder = out / "polish"
+    folder.mkdir(parents=True, exist_ok=True)
+    script = folder / "polish_case.py"
+    cases = gap5._ROUNDTRIP_CASES  # pyright: ignore[reportPrivateUsage]  (gap list 5's hero, built the same way)
+    text = ((cases + _POLISH_MAIN).replace("@MODULES@", repr(str(gap5.MODULES)))
+            .replace("@TESTS@", repr(str(gap5.ROOT / "tests" / "python" / "agent")))
+            .replace("@UNREAL@", repr(str(TOOLS / "unreal"))).replace("@PROJECT@", repr(str(project)))
+            .replace("@OPS@", repr(POLISH_OPS)).replace("@VIEWS@", repr(list(POLISH_VIEWS)))
+            .replace("@NONE@", repr(list(POLISH_NONE))).replace("@WORN@", repr(WORN_LEVEL)))
+    _ = script.write_text(text, encoding="utf-8")
+    line = [str(gap5.BLENDER), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script),
+            "--", str(folder), "character"]
+    env = {**os.environ, "BLENDER_AGENT_UE_PROJECT": str(project)}
+    done = subprocess.run(line, capture_output=True, text=True, timeout=GYM_TIMEOUT, check=False, env=env)
+    log = folder / "polish_case.log"
+    _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+    printed = [json.loads(text[len("AGENT_POLISH "):]) for text in done.stdout.splitlines()
+               if text.startswith("AGENT_POLISH ")]
+    if not step.need(done.returncode == 0 and len(printed) == 1, f"the polish case failed (see {log})"):
+        step.end()
+        return [step]
+    found = cast(dict[str, Any], printed[0])
+    manifest_path = Path(str(found["manifest"]))
+    manifest = cast(dict[str, Any], json.loads(manifest_path.read_text(encoding="utf-8")))
+    toon = cast(dict[str, Any], json.loads((manifest_path.parent / str(manifest["toon"])).read_text(encoding="utf-8")))
+    step.found["manifest"] = str(manifest_path)
+    judge_polish_export(step, found, toon)
+    step.end()
+    shots = gap5.Step("gym")
+    result = cast(dict[str, Any], found["gym"])
+    editor_log = Path(str(result["log"]))
+    if shots.need(editor_log.is_file(), f"the gym wrote no editor log ({editor_log})"):
+        judge_polish_gym(shots, result, editor_log.read_text(encoding="utf-8", errors="replace").splitlines(),
+                         cast(dict[str, list[int]], found["worn"]))
+    shots.end()
+    read = gap5.Step("instance")
+    project_file = ue.make_project(project, plugins=(roundtrip.PLUGIN,))
+    reports = gap5.run_in_ue(read, project_file, "check_toon_import.py",
+                             {"script": str(manifest_path.parent / str(manifest["script"]))})
+    judge_polish_instance(read, reports, toon)
+    read.end()
+    return [step, shots, read]
+
+
+CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"gym": gym_check, "polish": polish_check}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

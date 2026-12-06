@@ -22,6 +22,10 @@ For a contact strip (``gym.strip``), also ``animation`` (the manifest's action) 
 (JSON, seconds): the one view is shot at each time of the action's sequence, played on the
 skeletal mesh actor in single-node mode, not playing, at that position.
 
+The masters (``build_toon_master.py``) are built first when ``M_AgentMask`` is missing or, for a
+toon export, ``M_AgentToon`` is missing or declares no parameter of the export's toon contract
+(a master built before the parameter existed: the instance's value would do nothing).
+
 The level's directional lights are replaced by the preset's sun; an unbound post-process volume
 holds the preset's settings. The meshes show their first LOD whatever their size on screen, as
 Blender draws the export's full-detail objects.
@@ -65,6 +69,24 @@ def needed(name):
     if not value:
         raise RuntimeError(f"pass {name} as AGENT_UE_ARG_{name.upper()}")
     return value
+
+
+#: The toon contract's parameter groups and the kinds the material library lists them by.
+_KINDS = {"scalars": "scalar", "vectors": "vector", "textures": "texture", "flags": "static_switch"}
+
+
+def master_lacks(manifest_path, manifest):
+    """The parameters of the export's toon contract ``M_AgentToon`` does not declare (all of them
+    when there is no M_AgentToon); none for an export without a toon contract."""
+    if not manifest.get("toon"):
+        return []
+    contract = json.loads((Path(manifest_path).parent / manifest["toon"]).read_text(encoding="utf-8"))
+    material = unreal.load_asset(TOON_MATERIAL) if unreal.EditorAssetLibrary.does_asset_exist(TOON_MATERIAL) else None
+    names = {}
+    if material is not None:
+        names = {kind: {str(n) for n in getattr(unreal.MaterialEditingLibrary, f"get_{kind}_parameter_names")(material)}
+                 for kind in _KINDS.values()}
+    return sorted(key for group, kind in _KINDS.items() for key in contract.get(group, {}) if key not in names.get(kind, ()))
 
 
 # run_file, find_mesh and named_after are roundtrip_ue.py's: that file runs its round-trip when loaded.
@@ -260,14 +282,18 @@ class Shots:
 
 
 def main(out):
-    manifest = json.loads(Path(needed("manifest")).read_text(encoding="utf-8"))
+    manifest_path = needed("manifest")
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     views = json.loads(needed("views"))
     if not views:
         raise RuntimeError("no views to shoot")
     centre, radius = _vector(json.loads(needed("centre"))), float(needed("radius"))
     preset = json.loads(needed("lighting"))
     assets = unreal.EditorAssetLibrary
-    if not assets.does_asset_exist(MASK_MATERIAL) or (manifest.get("toon") and not assets.does_asset_exist(TOON_MATERIAL)):
+    lacking = master_lacks(manifest_path, manifest)
+    if not assets.does_asset_exist(MASK_MATERIAL) or lacking:
+        if lacking:
+            unreal.log(f"gym: building the masters: M_AgentToon declares no {lacking}")
         _ = run_file(HERE / "build_toon_master.py")
     namespace = run_file(needed("script"))
     shown = stage(find_mesh(namespace["DESTINATION"], manifest["kind"]), preset)

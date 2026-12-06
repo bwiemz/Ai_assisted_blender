@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -294,6 +295,56 @@ class GymTest(unittest.TestCase):
                 mock.patch.object(ue, "_run", fake_run), mock.patch.object(ue, "sandboxed", bare):
             _ = ue.run_script(Path(tempfile.mkdtemp()) / "P.uproject", script, cvars={"r.Streaming.PoolSize": "2048"})
         self.assertIn("-dpcvars=r.Streaming.PoolSize=2048", lines[0])
+
+
+def gym_ue_with(declared: dict[str, list[str]] | None) -> Any:
+    """gym_ue's definitions (it runs its shots once loaded: everything before that), against a
+    stand-in ``unreal`` whose M_AgentToon declares ``declared`` (by kind), or none at all when None."""
+    import types
+
+    def exists(_path: str) -> bool:
+        return declared is not None
+
+    def load(_path: str) -> object:
+        return object()
+
+    def lister(kind: str) -> Callable[[object], list[str]]:
+        def names(_material: object) -> list[str]:
+            return list((declared or {}).get(kind, []))
+        return names
+
+    fake: Any = types.ModuleType("unreal")
+    fake.EditorAssetLibrary = types.SimpleNamespace(does_asset_exist=exists)
+    fake.load_asset = load
+    fake.MaterialEditingLibrary = types.SimpleNamespace(**{
+        f"get_{kind}_parameter_names": lister(kind) for kind in ("scalar", "vector", "texture", "static_switch")})
+    path = Path(__file__).resolve().parent / "gym_ue.py"
+    source = path.read_text(encoding="utf-8")
+    namespace: dict[str, Any] = {"__name__": "gym_ue", "__file__": str(path)}
+    with mock.patch.dict(sys.modules, {"unreal": fake}):
+        exec(compile(source[:source.index('\n_out = argument("out")')], str(path), "exec"), namespace)  # noqa: S102 (this checkout's gym_ue.py)
+    return types.SimpleNamespace(**namespace)
+
+
+class MasterTest(unittest.TestCase):
+    def test_master_lacks(self) -> None:
+        """The toon contract's parameters M_AgentToon does not declare: all without a master, the
+        polish's from one built before them, none from a current one or for a non-toon export."""
+        contract: dict[str, Any] = {"scalars": {"Rim": 0.3, "EdgeWear": 1.0}, "vectors": {"AOTintColor": [1.0, 1.0, 1.0, 1.0]},
+                    "textures": {"ILM": {}, "PolishMask": {}}, "flags": {"FaceSDF": False}}
+        current = {"scalar": ["Rim", "EdgeWear"], "vector": ["AOTintColor"], "texture": ["ILM", "PolishMask"],
+                   "static_switch": ["FaceSDF"]}
+        older = {"scalar": ["Rim"], "vector": [], "texture": ["ILM"], "static_switch": ["FaceSDF"]}
+        with tempfile.TemporaryDirectory() as folder:
+            manifest_path = Path(folder) / "manifest.json"
+            _ = (Path(folder) / "Hero.toon.json").write_text(json.dumps(contract), encoding="utf-8")
+            manifest = {"toon": "Hero.toon.json"}
+            self.assertEqual(gym_ue_with(None).master_lacks(manifest_path, manifest),
+                             ["AOTintColor", "EdgeWear", "FaceSDF", "ILM", "PolishMask", "Rim"])
+            self.assertEqual(gym_ue_with(older).master_lacks(manifest_path, manifest),
+                             ["AOTintColor", "EdgeWear", "PolishMask"])
+            self.assertEqual(gym_ue_with(current).master_lacks(manifest_path, manifest), [])
+            self.assertEqual(gym_ue_with(older).master_lacks(manifest_path, {"toon": None}), [])
 
 
 if __name__ == "__main__":

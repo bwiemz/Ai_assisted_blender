@@ -69,6 +69,7 @@ fi
 plain_tests=(
   "tools/agent/test_agent_labels.py"
   "tools/agent/spend/test_spend.py"
+  "tools/agent/test_validate_gap6_ue.py"
 )
 if [[ -z "${1:-}" ]]; then
   for test in "${plain_tests[@]}"; do

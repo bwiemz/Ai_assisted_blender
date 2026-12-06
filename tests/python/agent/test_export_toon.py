@@ -23,8 +23,9 @@ import numpy as np
 from agent import export
 
 SCALARS = {"ShadowSoftness", "SpecularSize", "Rim", "OutlineWidth", "RampCount", "SDFMirrorU", "FaceMaskUV",
-           "HighlightUV", "AlphaUV"}
-VECTORS = {"ShadowTint", "OutlineColor", "RampTint0", "RampTint1", "RampTint2", "RampTint3", "FaceForward", "FaceUp"}
+           "HighlightUV", "AlphaUV", "EdgeWear", "AOTint", "RoughBreakup", "GradientTop", "GradientBottom"}
+VECTORS = {"ShadowTint", "OutlineColor", "RampTint0", "RampTint1", "RampTint2", "RampTint3", "FaceForward", "FaceUp",
+           "AOTintColor"}
 FLAGS = {"FaceSDF", "DrawOverHair", "OutlineFromVertexColor", "AlphaFromAttribute", "AlphaFromBaseColor"}
 
 

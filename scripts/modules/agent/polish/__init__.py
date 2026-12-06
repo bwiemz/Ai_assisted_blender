@@ -18,7 +18,10 @@ The shape operators (``shape``): ``adjust_proportion_lattice``, ``part_translate
 ``relax_topology`` and ``symmetrize_part``. The surface and topology operators (``surface``):
 ``bevel_hard_edges``, ``transfer_normal_cage``, ``recalc_weighted_normals``, ``fix_normals``,
 ``weld_seams``, ``fill_holes``, ``place_seams``, ``bake_masks`` and ``clean_part_topology``.
-Lengths are fractions of the part's size ``s`` (the largest side of its bounding box) unless a
+The material operators (``material``): ``edge_wear``, ``shadow_tint_from_ao``,
+``roughness_breakup`` and ``top_down_gradient``, which write strengths on the part's corners
+(``MASK_ATTRIBUTE``, ``GRADIENT_ATTRIBUTE``) that a toon or Principled material, and an engine's
+toon material instance, shade with; each records its parameters in ``RECORD_KEY``. Lengths are fractions of the part's size ``s`` (the largest side of its bounding box) unless a
 parameter's unit says otherwise.
 
 Typical use::
@@ -26,6 +29,7 @@ Typical use::
     agent.polish.apply(hero, "smooth_lumps", "torso", iterations=6, strength=0.8)
     agent.polish.apply(crate, "sharpen_creases", "lid", angle=30.0)
     agent.polish.apply(crate, "clean_part_topology", "lid", distance=1e-4)
+    agent.polish.apply(crate, "edge_wear", "lid", amount=0.4, width=0.2)
     agent.polish.OPERATORS["part_scale"].params    # each parameter's bounds and default
 
 ``register`` adds an operator of one's own: a ``run(obj, region, params)`` that changes the
@@ -34,7 +38,7 @@ Typical use::
 
 from __future__ import annotations
 
-from . import shape, surface
+from . import material, shape, surface
 from ._core import (
     DOMAINS,
     OPERATORS,
@@ -47,10 +51,14 @@ from ._core import (
     apply,
     register,
 )
+from .material import GRADIENT_ATTRIBUTE, MASK_ATTRIBUTE, RECORD_KEY
 
 __all__ = (
     "DOMAINS",
+    "GRADIENT_ATTRIBUTE",
+    "MASK_ATTRIBUTE",
     "OPERATORS",
+    "RECORD_KEY",
     "STRONGER",
     "UNITS",
     "Operator",
@@ -58,6 +66,7 @@ __all__ = (
     "PolishFailed",
     "Region",
     "apply",
+    "material",
     "register",
     "shape",
     "surface",

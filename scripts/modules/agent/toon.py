@@ -31,6 +31,12 @@ The shading, in world space (N the shading normal, L toward the light, V toward 
   N·H > 1 - ``specular_size`` (H halfway between L and V), plus ``rim`` × lit colour ×
   smoothstep(0.55, 0.75, 1 - N·V), plus white × lit × the ``highlight`` image's red at UV map
   ``highlight_uv`` (hair's angel ring: ``agent.hair.highlight_uvs``).
+- **Polish** (``agent.polish``'s material operators): with W, A and B the ``POLISH_ATTRIBUTE``
+  corner vector's components, G the ``POLISH_GRADIENT`` corner value and the scalars
+  ``contract`` gives from the ``POLISH_KEY`` record, t gains 2 B × ``RoughBreakup``, and the
+  base × tint colour c becomes mix(c, white, W × ``EdgeWear``), then mix(that, that ×
+  ``AOTintColor``, A × ``AOTint``), times ``GradientBottom`` + (``GradientTop`` -
+  ``GradientBottom``) × (0.3 + G) / 0.6. Without the attributes (read as 0) nothing changes.
 - **Alpha:** with an ``alpha_attribute``, the surface is not drawn where it is under 0.5 (an
   alpha test: hair tips, ``agent.hair.tip_alpha``), the outline neither; with
   ``alpha_from_base_color``, likewise where the base colour image's alpha is (lace,
@@ -49,6 +55,10 @@ Records other modules leave for the toon look to honour:
   hair hides it.
 - ``VIEW_CORRECTIVES_KEY`` on an object (``agent.rig.add_view_correctives``): shape keys an
   engine drives from its camera's yaw, which ``contract`` passes on.
+- ``POLISH_KEY`` on an object (``agent.polish``'s material operators): each part's operators and
+  their parameters, from which ``contract`` takes the polish scalars; the strengths themselves
+  are in the ``POLISH_ATTRIBUTE`` and ``POLISH_GRADIENT`` corner attributes, which the material
+  and ``shade`` read.
 """
 
 from __future__ import annotations
@@ -93,6 +103,9 @@ __all__ = (
     "MAPPING_NODE",
     "MOST_RAMP_TINTS",
     "OVERLAY_KEY",
+    "POLISH_ATTRIBUTE",
+    "POLISH_GRADIENT",
+    "POLISH_KEY",
     "VIEW_CORRECTIVES_KEY",
     "ToonSettings",
     "contract",
@@ -123,8 +136,27 @@ _ORIGINAL_KEY = "agent_toon_original"
 _LIGHT_KEY = "agent_toon_light"
 #: Point attribute the outline modifier writes from ``face_group``, read by the toon material.
 FACE_ATTRIBUTE = "agent_toon_face"
+#: Corner vector ``agent.polish``'s material operators write on a part's corners: x edge wear
+#: (0-1), y AO tint (0-1), z the shadow threshold's (a Principled material's roughness's)
+#: breakup, signed. All 0, no effect, where nothing is polished, so a mesh without it shades as
+#: before (a vector, not a colour attribute: exporters leave it out of the files).
+POLISH_ATTRIBUTE = "agent_polish_mask"
+#: Corner value beside it: the value multiplier less 1 (-0.3 to 0.3), 0 where nothing is polished.
+POLISH_GRADIENT = "agent_polish_gradient"
+#: On an object: JSON of ``agent.polish``'s material operators' parameters,
+#: ``{"parts": {part: {op: params}}, "tint": [r, g, b]}`` (the last AO tint's colour).
+POLISH_KEY = "agent_polish"
+#: The polish scalars with no effect, and those an operator of each kind turns on anywhere: the
+#: per-corner strengths are in ``POLISH_ATTRIBUTE`` and ``POLISH_GRADIENT``, and these scale them
+#: as an engine's ``PolishMask`` texture holds them (``agent.export``: x, y, 0.5 + z and
+#: (0.3 + gradient) / 0.6).
+_POLISH_OFF: dict[str, float] = {"EdgeWear": 0.0, "AOTint": 0.0, "RoughBreakup": 0.0, "GradientTop": 1.0,
+                                 "GradientBottom": 1.0}
+_POLISH_ON: dict[str, dict[str, float]] = {
+    "edge_wear": {"EdgeWear": 1.0}, "shadow_tint_from_ao": {"AOTint": 1.0}, "roughness_breakup": {"RoughBreakup": 0.5},
+    "top_down_gradient": {"GradientTop": 1.3, "GradientBottom": 0.7}}
 #: Bumped when a shared group's nodes change, so an older group in a file is rebuilt.
-_GROUP_VERSION = 3
+_GROUP_VERSION = 4
 _DEFAULT_LIGHT: Vec3 = (0.4, -0.6, 0.7)
 _IMAGE_FIELDS = ("base_color", "ilm", "sdf", "highlight", "hair_shadow")
 #: Face attribute marking hair (``agent.hair`` writes it): ``shade`` draws ``draw_over`` over it.
@@ -332,6 +364,22 @@ def _json_record(owner: bpy.types.ID | None, key: str) -> dict[str, Any] | None:
     except ValueError:
         return None
     return cast(dict[str, Any], record) if isinstance(record, dict) else None
+
+
+def _polish_parameters(obj: bpy.types.Object | None) -> tuple[dict[str, float], list[float]]:
+    """The polish scalars (``_POLISH_OFF``'s keys) and ``AOTintColor`` (RGBA) ``obj``'s
+    ``POLISH_KEY`` record gives: no effect without one."""
+    scalars = dict(_POLISH_OFF)
+    tint = [1.0, 1.0, 1.0, 1.0]
+    record = _json_record(obj, POLISH_KEY) if obj is not None else None
+    found = record.get("parts") if record is not None else None
+    for ops in cast(dict[str, Any], found).values() if isinstance(found, dict) else ():
+        for op in cast(dict[str, Any], ops) if isinstance(ops, dict) else ():
+            scalars.update(_POLISH_ON.get(str(op), {}))
+    given = record.get("tint") if record is not None else None
+    if isinstance(given, list) and len(cast(list[Any], given)) == 3:
+        tint = [float(c) for c in cast(list[float], given)] + [1.0]
+    return scalars, tint
 
 
 def _cell_offsets(record: Mapping[str, Any]) -> list[tuple[float, float]]:
@@ -604,6 +652,14 @@ _TOON_SOCKETS: tuple[tuple[str, str, str, Any], ...] = (
     ("Up", 'INPUT', "NodeSocketVector", (0.0, 0.0, 1.0)),
     ("Highlight", 'INPUT', "NodeSocketFloat", 0.0),
     ("Hair Shadow", 'INPUT', "NodeSocketFloat", 1.0),
+    ("Polish Mask", 'INPUT', "NodeSocketColor", (0.0, 0.0, 0.0, 1.0)),
+    ("Gradient", 'INPUT', "NodeSocketFloat", 0.0),
+    ("Edge Wear", 'INPUT', "NodeSocketFloat", 0.0),
+    ("AO Tint", 'INPUT', "NodeSocketFloat", 0.0),
+    ("AO Tint Color", 'INPUT', "NodeSocketColor", (1.0, 1.0, 1.0, 1.0)),
+    ("Breakup", 'INPUT', "NodeSocketFloat", 0.0),
+    ("Gradient Bottom", 'INPUT', "NodeSocketFloat", 1.0),
+    ("Gradient Top", 'INPUT', "NodeSocketFloat", 1.0),
     ("Shader", 'OUTPUT', "NodeSocketShader", None),
     ("Color", 'OUTPUT', "NodeSocketColor", None),
 )
@@ -620,9 +676,11 @@ def _toon_spec() -> dict[str, Any]:
     ndl = g.vector("ndl", 'DOT_PRODUCT', "geo.Normal", l_dir, out="Value")
     half = g.math("half", 'MULTIPLY_ADD', ndl, 0.5, 0.5)
     _ = g.add("ilm", "ShaderNodeSeparateColor", inputs={"Color": "in.ILM"})
+    _ = g.add("polish", "ShaderNodeSeparateColor", inputs={"Color": "in.Polish Mask"})
+    threshold = g.math("threshold", 'MULTIPLY_ADD', "polish.Blue", g.math("breakup", 'MULTIPLY', "in.Breakup", 2.0),
+                       "ilm.Green")
     soft = g.math("soft", 'MAXIMUM', "in.Softness", 1e-4)
-    lit_n = g.smoothstep("lit_n", g.math("t_lo", 'SUBTRACT', "ilm.Green", soft),
-                         g.math("t_hi", 'ADD', "ilm.Green", soft), half)
+    lit_n = g.smoothstep("lit_n", g.math("t_lo", 'SUBTRACT', threshold, soft), g.math("t_hi", 'ADD', threshold, soft), half)
 
     # Face: the light's angle from forward toward the left, over 180 degrees, against the map.
     for key, socket in (("fwd", "in.Forward"), ("upw", "in.Up")):
@@ -647,8 +705,18 @@ def _toon_spec() -> dict[str, Any]:
     tint = "in.Tint 1"
     for k in (2, 3, 4):
         tint = g.mix(f"tint{k}", g.math(f"pick{k}", 'GREATER_THAN', index, k - 1.5), tint, f"in.Tint {k}")
-    colour = g.mix("base_tint", 1.0, "in.Base Color", tint)
+    tinted = g.mix("base_tint", 1.0, "in.Base Color", tint)
     _ = g.nodes["base_tint"]["props"].update(blend_type='MULTIPLY')
+
+    # Polish: wear toward white, AO tint, then the value gradient.
+    worn = g.mix("worn", g.math("wear", 'MULTIPLY', "in.Edge Wear", "polish.Red"), tinted, (1.0, 1.0, 1.0, 1.0))
+    ao_colour = g.mix("ao_colour", 1.0, worn, "in.AO Tint Color")
+    _ = g.nodes["ao_colour"]["props"].update(blend_type='MULTIPLY')
+    occluded = g.mix("occluded", g.math("ao", 'MULTIPLY', "in.AO Tint", "polish.Green"), worn, ao_colour)
+    along = g.math("gradient_at", 'DIVIDE', g.math("gradient_shift", 'ADD', "in.Gradient", 0.3), 0.6)
+    multiplier = g.math("gradient", 'MULTIPLY_ADD', g.math("gradient_span", 'SUBTRACT', "in.Gradient Top",
+                                                           "in.Gradient Bottom"), along, "in.Gradient Bottom")
+    colour = g.vector("graded", 'SCALE', occluded, multiplier)
     shadow = g.mix("shadowed", 1.0, colour, "in.Shadow Tint")
     _ = g.nodes["shadowed"]["props"].update(blend_type='MULTIPLY')
     shaded = g.mix("shaded", lit, shadow, colour)
@@ -881,6 +949,13 @@ def _toon_material(obj: bpy.types.Object, settings: ToonSettings, group: bpy.typ
         _ = g.add("hair_shadow_rgb", "ShaderNodeSeparateColor",
                   inputs={"Color": f"{texture('hair_shadow', settings.hair_shadow)}.Color"})
         inputs["Hair Shadow"] = "hair_shadow_rgb.Red"
+    scales, tint = _polish_parameters(obj)
+    _ = g.add("polish", "ShaderNodeAttribute", {"attribute_type": 'GEOMETRY', "attribute_name": POLISH_ATTRIBUTE})
+    _ = g.add("polish_gradient", "ShaderNodeAttribute",
+              {"attribute_type": 'GEOMETRY', "attribute_name": POLISH_GRADIENT})
+    inputs.update({"Polish Mask": "polish.Color", "Gradient": "polish_gradient.Fac", "Edge Wear": scales["EdgeWear"],
+                   "AO Tint": scales["AOTint"], "AO Tint Color": tuple(tint), "Breakup": scales["RoughBreakup"],
+                   "Gradient Bottom": scales["GradientBottom"], "Gradient Top": scales["GradientTop"]})
     _ = g.add("toon", "ShaderNodeGroup", {"node_tree": group}, inputs)
     base_alpha = "base_color.Alpha" if isinstance(settings.base_color, str) else None
     _ = g.add("output", "ShaderNodeOutputMaterial",
@@ -1103,10 +1178,11 @@ def _engine_direction(obj: bpy.types.Object, direction: Vec3, target: str) -> li
     return [float(unit[0]), float(unit[1]), float(unit[2]), 0.0]
 
 
-@returns("schema", "textures", "scalars", "vectors", "flags", "expressions?", "view_correctives?",
+@returns("schema", "textures", "scalars", "vectors", "flags", "expressions?", "view_correctives?", "polish?",
          nested={"textures": ("*",), "scalars": ("*",), "vectors": ("*",), "flags": ("*",),
                  "expressions": ("property", "columns", "rows", "layout"), "expressions.layout": ("*",),
-                 "view_correctives": ("*",), "view_correctives.*": ("yaw", "side")})
+                 "view_correctives": ("*",), "view_correctives.*": ("yaw", "side"), "polish": ("parts", "tint?"),
+                 "polish.parts": ("*",)})
 def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     """
     What an engine's toon material needs to shade ``obj`` as ``setup`` does, by parameter name:
@@ -1126,10 +1202,15 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
       ``SDFMirrorU`` (the face island's mirror line); ``FaceMaskUV``, the UV channel the export
       puts the face group's weight in (u), -1 without a face SDF; ``HighlightUV``, the UV channel
       of ``highlight_uv``, -1 without a highlight; ``AlphaUV``, the UV channel the export puts
-      the ``alpha_attribute`` in (u; ``ALPHA_UV``), after the face mask's, -1 without one.
+      the ``alpha_attribute`` in (u; ``ALPHA_UV``), after the face mask's, -1 without one;
+      ``EdgeWear``, ``AOTint``, ``RoughBreakup``, ``GradientTop`` and ``GradientBottom``, the
+      polish's scales (the module docstring): 0, 0, 0, 1 and 1, no effect, until an
+      ``agent.polish`` material operator runs, then 1, 1, 0.5, 1.3 and 0.7 for those of its
+      kinds (the strengths, by part, are in the export's ``PolishMask`` texture).
     - ``vectors``, four numbers each: ``ShadowTint``, ``OutlineColor`` and ``RampTint0`` to
       ``RampTint3`` (linear RGBA; white without tints, the last repeated); ``FaceForward`` and
-      ``FaceUp``, unit directions in the engine's axes with the object's rotation applied, w 0.
+      ``FaceUp``, unit directions in the engine's axes with the object's rotation applied, w 0;
+      ``AOTintColor``, the polish's AO tint colour (white without one).
     - ``flags``: ``FaceSDF`` (an SDF map and a face group), ``DrawOverHair``,
       ``OutlineFromVertexColor`` (the vertex colour holds the outline normal, rgb = 0.5 n + 0.5
       in the corner's tangent frame, and the width scale in alpha; an export always bakes it),
@@ -1144,6 +1225,8 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
       a1, a2, a3], "side"}``: 0 up to a0 degrees, 1 from a1 to a2, 0 from a3, of the yaw (side
       ``L``: positive when the camera sees the head's left), minus it (``R``) or its size
       (``BOTH``), as ``agent.rig.view_corrective_table`` gives.
+    - ``polish``, only for an object polished (``agent.polish``'s material operators): its
+      ``POLISH_KEY`` record, ``parts`` (each part's operators and their parameters) and ``tint``.
 
     :param target: ``UE5``, ``UNITY`` or ``GODOT``: the axes and units (``EXPORT_SETTINGS``).
     :raises TypeError: If ``obj`` is not a mesh object.
@@ -1186,6 +1269,9 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
         vectors[f"RampTint{k}"] = list(tint)
     vectors["FaceForward"] = _engine_direction(obj, settings.forward, target)
     vectors["FaceUp"] = _engine_direction(obj, settings.up, target)
+    polish_scalars, tint = _polish_parameters(obj)
+    scalars.update(polish_scalars)
+    vectors["AOTintColor"] = tint
     flags = {"FaceSDF": face_sdf, "DrawOverHair": settings.draw_over,
              "OutlineFromVertexColor": settings.outline_attribute is not None,
              "AlphaFromAttribute": settings.alpha_attribute is not None,
@@ -1200,6 +1286,9 @@ def contract(obj: bpy.types.Object, *, target: str = "UE5") -> dict[str, Any]:
     views = _view_correctives(obj)
     if views:
         result["view_correctives"] = views
+    polished = _json_record(obj, POLISH_KEY)
+    if polished is not None:
+        result["polish"] = polished
     return result
 
 
@@ -1341,6 +1430,14 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
     specular_mask = ilm[:, 0] if ilm is not None else np.zeros(count)
     threshold = ilm[:, 1] if ilm is not None else np.full(count, 0.5)
     ramp_id = ilm[:, 3] if ilm is not None else np.zeros(count)
+    strengths = np.zeros((count, 4))
+    polished, gradient = buffer.attribute(index, POLISH_ATTRIBUTE), buffer.attribute(index, POLISH_GRADIENT)
+    if polished is not None and polished.ndim == 3 and polished.shape[2] == 3:
+        strengths[:, :3] = np.nan_to_num(polished[mask])
+    if gradient is not None and gradient.ndim == 2:
+        strengths[:, 3] = np.nan_to_num(gradient[mask])
+    scales, ao_tint = _polish_parameters(obj)
+    threshold = threshold + 2.0 * scales["RoughBreakup"] * strengths[:, 2]
 
     softness = max(settings.shadow_softness, 1e-4)
     lit = _smoothstep(threshold - softness, threshold + softness, 0.5 * (normals @ light_dir) + 0.5)
@@ -1367,6 +1464,10 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
     tints += [tints[-1]] * (MOST_RAMP_TINTS - len(tints))
     pick = np.floor(ramp_id * max(len(settings.ramp_tints) - 1, 0) + 0.5).astype(np.int64)
     colour = base * np.array(tints)[np.clip(pick, 0, MOST_RAMP_TINTS - 1)]
+    colour = colour + (1.0 - colour) * np.clip(scales["EdgeWear"] * strengths[:, 0], 0.0, 1.0)[:, None]
+    colour = colour + (colour * np.array(ao_tint[:3]) - colour) * np.clip(scales["AOTint"] * strengths[:, 1], 0.0, 1.0)[:, None]
+    span = scales["GradientTop"] - scales["GradientBottom"]
+    colour = colour * (scales["GradientBottom"] + span * (0.3 + strengths[:, 3]) / 0.6)[:, None]
     shadow_tint = np.array(settings.shadow_tint[:3])
     shaded = colour * (shadow_tint + (1.0 - shadow_tint) * lit[:, None])
     rim = _smoothstep(0.55, 0.75, 1.0 - normals @ view_dir) * lit * settings.rim
@@ -1405,7 +1506,9 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
 def gbuffer_attributes(objects: Iterable[bpy.types.Object | str]) -> list[str]:
     """
     The attributes ``shade`` reads from a buffer of ``objects`` (``snapshot.gbuffer``'s
-    ``attributes``): ``FACE_ATTRIBUTE`` and each object's ``alpha_attribute``, once each.
+    ``attributes``): ``FACE_ATTRIBUTE``, ``POLISH_ATTRIBUTE`` and ``POLISH_GRADIENT`` where a
+    mesh among them has it (without them the polish has no effect), and each object's
+    ``alpha_attribute``, once each.
 
     :raises TypeError: If ``objects`` is not objects or names.
     """
@@ -1416,6 +1519,10 @@ def gbuffer_attributes(objects: Iterable[bpy.types.Object | str]) -> list[str]:
     for item in given:
         if not isinstance(item, (bpy.types.Object, str)):
             raise TypeError(f"objects must be objects or names, not {shown(item)}")
+        obj = item if isinstance(item, bpy.types.Object) else bpy.data.objects.get(item)
+        data = obj.data if obj is not None else None
+        if isinstance(data, bpy.types.Mesh):
+            names += [n for n in (POLISH_ATTRIBUTE, POLISH_GRADIENT) if n not in names and data.attributes.get(n) is not None]
         alpha = _settings_for(item.name if isinstance(item, bpy.types.Object) else item).alpha_attribute
         if alpha is not None and alpha not in names:
             names.append(alpha)

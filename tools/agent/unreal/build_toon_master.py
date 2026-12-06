@@ -22,7 +22,11 @@ Unreal's half-float textures have one) with the light's angle around the head (`
 right, on the face only (the face group's weight in UV channel ``FaceMaskUV``'s u), the hair's
 shadow (``HairShadow``'s red multiplying lit), the ramp tint the ILM alpha picks, the shadow tint,
 the rim, the ILM-masked specular and the hair's angel ring (``Highlight``'s red at UV channel
-``HighlightUV``, times lit, added as white). With ``AlphaFromAttribute`` its opacity mask is u of
+``HighlightUV``, times lit, added as white). The polish (``agent.polish``'s material operators,
+baked by the export to ``PolishMask``) moves the threshold by (B - 0.5) × 2 × ``RoughBreakup``,
+wears the colour toward white by R × ``EdgeWear``, tints it toward itself × ``AOTintColor`` by
+G × ``AOTint`` and multiplies it by lerp(``GradientBottom``, ``GradientTop``, A); its defaults
+(0, 0, 0, 1, 1) change nothing. With ``AlphaFromAttribute`` its opacity mask is u of
 UV channel ``AlphaUV`` (the strand-tip alpha the export bakes there), and with
 ``AlphaFromBaseColor`` that times ``BaseColor``'s alpha (lace); the export's Unreal script sets
 such an instance's blend mode to Masked, clip 0.5, so it is cut where ``toon.shade`` cuts. The colour is the
@@ -69,7 +73,8 @@ LIBRARY = unreal.MaterialEditingLibrary
 #: export's Unreal script imports for that key (the contract's sRGB files colour, SDF 16-bit linear,
 #: the rest masks). The ILM default is ``agent.toon``'s look without one: no specular, threshold
 #: 0.5, ramp 0 (alpha 1/255, not 0: Unreal refills the colour of fully transparent PNG pixels).
-#: HairShadow multiplies lit, so it defaults to white; Highlight is added, so to black.
+#: HairShadow multiplies lit, so it defaults to white; Highlight is added, so to black. PolishMask
+#: defaults to no wear, no AO tint, breakup 0.5 (none) and the gradient's middle (a multiplier of 1).
 TEXTURES = {
     "BaseColor": ((255, 255, 255, 255), True, "TC_DEFAULT", "SAMPLERTYPE_COLOR"),
     "ILM": ((0, 128, 0, 1), False, "TC_MASKS", "SAMPLERTYPE_MASKS"),
@@ -77,15 +82,17 @@ TEXTURES = {
     "Highlight": ((0, 0, 0, 255), False, "TC_MASKS", "SAMPLERTYPE_MASKS"),
     "HairShadow": ((255, 255, 255, 255), False, "TC_MASKS", "SAMPLERTYPE_MASKS"),
     "ExpressionAtlas": ((255, 255, 255, 255), True, "TC_DEFAULT", "SAMPLERTYPE_COLOR"),
+    "PolishMask": ((0, 0, 128, 128), False, "TC_MASKS", "SAMPLERTYPE_MASKS"),
 }
 #: Scalar parameters and their defaults (``ToonSettings``'s; a UV channel of -1: none).
 SCALARS = {"ShadowSoftness": 0.02, "SpecularSize": 0.05, "Rim": 0.0, "OutlineWidth": 0.2, "RampCount": 0.0,
-           "SDFMirrorU": 0.5, "FaceMaskUV": -1.0, "HighlightUV": -1.0, "AlphaUV": -1.0}
+           "SDFMirrorU": 0.5, "FaceMaskUV": -1.0, "HighlightUV": -1.0, "AlphaUV": -1.0,
+           "EdgeWear": 0.0, "AOTint": 0.0, "RoughBreakup": 0.0, "GradientTop": 1.0, "GradientBottom": 1.0}
 #: Vector parameters and their defaults (directions in Unreal's axes: the face looks along +Y).
 VECTORS = {"ShadowTint": (0.6, 0.6, 0.7, 1.0), "OutlineColor": (0.05, 0.05, 0.05, 1.0),
            "RampTint0": (1.0, 1.0, 1.0, 1.0), "RampTint1": (1.0, 1.0, 1.0, 1.0),
            "RampTint2": (1.0, 1.0, 1.0, 1.0), "RampTint3": (1.0, 1.0, 1.0, 1.0),
-           "FaceForward": (0.0, 1.0, 0.0, 0.0), "FaceUp": (0.0, 0.0, 1.0, 0.0)}
+           "FaceForward": (0.0, 1.0, 0.0, 0.0), "FaceUp": (0.0, 0.0, 1.0, 0.0), "AOTintColor": (1.0, 1.0, 1.0, 1.0)}
 #: Static switches and their defaults.
 FLAGS = {"FaceSDF": False, "DrawOverHair": False, "OutlineFromVertexColor": True, "AlphaFromAttribute": False,
          "AlphaFromBaseColor": False}
@@ -105,8 +112,10 @@ float3 light = ResolvedView.DirectionalLightColor.rgb;
 if (dot(L, L) < 1e-8) { L = float3(0.4, 0.6, 0.7); light = float3(1.0, 1.0, 1.0); }
 L = normalize(L);
 float4 ilm = Texture2DSample(IlmTex, IlmTexSampler, UV);
+float4 polish = Texture2DSample(PolishTex, PolishTexSampler, UV);
+float t = ilm.g + (polish.b - 0.5) * 2.0 * RoughBreakup;
 float s = max(Softness, 1e-4);
-float lit = smoothstep(ilm.g - s, ilm.g + s, 0.5 * dot(N, L) + 0.5);
+float lit = smoothstep(t - s, t + s, 0.5 * dot(N, L) + 0.5);
 if (FaceMask > 0.5)
 {
     float3 fwd = normalize(Forward);
@@ -123,6 +132,9 @@ lit *= Texture2DSample(HairShadowTex, HairShadowTexSampler, UV).r;
 int k = (int)clamp(floor(ilm.a * max(RampCount - 1.0, 0.0) + 0.5), 0.0, 3.0);
 float3 tint = k == 0 ? Tint0 : (k == 1 ? Tint1 : (k == 2 ? Tint2 : Tint3));
 float3 colour = Texture2DSample(BaseTex, BaseTexSampler, UV).rgb * tint;
+colour = lerp(colour, float3(1.0, 1.0, 1.0), saturate(EdgeWear * polish.r));
+colour = lerp(colour, colour * AOTintColor, saturate(AOTint * polish.g));
+colour *= lerp(GradientBottom, GradientTop, polish.a);
 float3 shaded = colour * (ShadowTint + (1.0 - ShadowTint) * lit);
 shaded += smoothstep(0.55, 0.75, 1.0 - dot(N, V)) * lit * Rim * colour;
 shaded += ilm.r * (dot(N, normalize(L + V)) > 1.0 - SpecularSize ? 1.0 : 0.0);
@@ -336,7 +348,10 @@ def build_toon(textures, profile):
         "RampCount": (scalar["RampCount"], ""), "MirrorU": (scalar["SDFMirrorU"], ""),
         "ShadowTint": (vector["ShadowTint"], ""), "Tint0": (vector["RampTint0"], ""),
         "Tint1": (vector["RampTint1"], ""), "Tint2": (vector["RampTint2"], ""), "Tint3": (vector["RampTint3"], ""),
-        "Forward": (local["FaceForward"], ""), "Up": (local["FaceUp"], ""), "Reserved": (reserved, "")})
+        "Forward": (local["FaceForward"], ""), "Up": (local["FaceUp"], ""), "Reserved": (reserved, ""),
+        "PolishTex": (tex["PolishMask"], ""), "EdgeWear": (scalar["EdgeWear"], ""), "AOTint": (scalar["AOTint"], ""),
+        "AOTintColor": (vector["AOTintColor"], ""), "RoughBreakup": (scalar["RoughBreakup"], ""),
+        "GradientTop": (scalar["GradientTop"], ""), "GradientBottom": (scalar["GradientBottom"], "")})
     bsdf = g.node(unreal.MaterialExpressionSubstrateToonBSDF, 0)
     report(step="pins", node="SubstrateToonBSDF", inputs=list(LIBRARY.get_material_expression_input_names(bsdf)),
            types=[int(t) for t in LIBRARY.get_material_expression_input_types(bsdf)])
