@@ -69,6 +69,31 @@ def mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
     return mesh
 
 
+def evaluated(obj: bpy.types.Object) -> npt.NDArray[np.float64]:
+    """Each vertex's position in the evaluated mesh (after shape keys and modifiers)."""
+    held = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = held.to_mesh()
+    assert mesh is not None
+    try:
+        co = np.zeros(len(mesh.vertices) * 3)
+        mesh.vertices.foreach_get("co", co)
+    finally:
+        held.to_mesh_clear()
+    return co.reshape(-1, 3)
+
+
+def key_offsets(obj: bpy.types.Object) -> npt.NDArray[np.float64]:
+    """What each shape key adds to the basis, per key and vertex."""
+    keys = mesh_of(obj).shape_keys
+    assert keys is not None
+    found = []
+    for block in keys.key_blocks:
+        co = np.zeros(len(block.data) * 3)
+        block.data.foreach_get("co", co)
+        found.append(co.reshape(-1, 3))
+    return np.stack(found) - found[0]
+
+
 def corners(obj: bpy.types.Object) -> npt.NDArray[np.float64]:
     """Each face corner's position, in corner order."""
     mesh = obj.data
@@ -192,6 +217,31 @@ class DefectsTest(unittest.TestCase):
         self.assertEqual((whole["part"], whole["faces"]), (None, len(mesh_of(box).polygons)))
         self.assertAlmostEqual(whole["params"]["scale"], 1.1)
 
+    def test_inject_moves_a_shape_keyed_mesh(self) -> None:
+        """
+        A mesh with shape keys is drawn from its keys, not its vertices: each defect that moves
+        vertices moves the evaluated mesh, keeps what each key adds, and leaves the other part.
+        """
+        box = lidded_box()
+        lid = np.zeros(len(mesh_of(box).vertices), dtype=np.bool_)
+        for face in parts.faces_of(box, "lid"):
+            lid[list(cast(Any, mesh_of(box).polygons[int(face)].vertices))] = True
+        _ = box.shape_key_add(name="Basis")
+        smile = box.shape_key_add(name="Smile", from_mix=False)
+        cast(bpy.types.ShapeKeyPoint, cast(object, smile.data[0])).co.z += 0.1
+        smile.value = 1.0
+        good = checkpoint.push("good")
+        for defect in ("lumpy", "melted_edges", "proportion_drift", "inconsistent_back"):
+            with self.subTest(defect=defect):
+                checkpoint.restore(good)
+                box = bpy.data.objects["Box"]
+                before, adds = evaluated(box), key_offsets(box)
+                _ = defects.inject(box, defect, part="lid", seed=1)
+                after = evaluated(box)
+                self.assertGreater(float(np.abs(after[lid] - before[lid]).max()), 1e-4)
+                np.testing.assert_allclose(after[~lid], before[~lid], atol=1e-6)
+                np.testing.assert_allclose(key_offsets(box), adds, atol=1e-6)
+
     def test_inconsistent_back_recolours_the_back(self) -> None:
         """The faces behind the median before flattening are recoloured, at every strength (at 2.0
         the flattened back lies on the median plane)."""
@@ -252,6 +302,27 @@ class DefectsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "worst"):
             _ = defects.pick_threshold(good, bad, worst="up")
         self.assertIsNone(defects.pick_threshold([], bad, worst="max"))
+
+    def test_catch_rate_needs_the_good_copy_passed(self) -> None:
+        """A gate that flags an asset's good copy is not credited with catching its broken copies."""
+        sys.path.insert(0, str(TOOLS))
+        try:
+            import bench_defects  # pyright: ignore[reportMissingImports] (tools/agent, put on the path above)
+        finally:
+            sys.path.remove(str(TOOLS))
+        records = [
+            {"asset": "a", "defect": None, "G1": False},
+            {"asset": "a", "defect": "lumpy", "G1": True},
+            {"asset": "a", "defect": "plastic", "G1": False},
+            {"asset": "b", "defect": None, "G1": True},  # the gate fails b as it is
+            {"asset": "b", "defect": "lumpy", "G1": True},
+            {"asset": "b", "defect": "plastic", "G1": True},
+            {"asset": "c", "defect": "lumpy", "G1": None},  # not judged
+        ]
+        found = bench_defects._rates(records, "G1")  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual((found["catch_rate"], found["false_reject"], found["n_bad"], found["n_good"], found["excluded"]),
+                         (0.5, 0.5, 2, 2, 2))
+        self.assertEqual(found["by_defect"], {"lumpy": 1.0, "plastic": 0.0})
 
     def test_benchmark_small(self) -> None:
         sys.path.insert(0, str(TOOLS))

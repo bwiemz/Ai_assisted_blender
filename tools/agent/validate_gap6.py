@@ -11,12 +11,12 @@ gap list 5's district, and record what they report.
 Usage::
 
     blender -b --factory-startup --python-exit-code 1 --python tools/agent/validate_gap6.py -- \\
-        <rh_dir> <out_dir> [--only import,parts,gate,sheets,encoders,bench] [--critic-port N | --no-critic] \\
+        <rh_dir> <out_dir> [--only import,parts,gate,sheets,bible,encoders,bench] [--critic-port N | --no-critic] \\
         [--answers G3.json] [--labels DIR] [--strengths 0.5,1.0] [--seeds 2]
 
 ``rh_dir`` is a scratch copy of ResonantHorizon's ``SourceArt`` holding the files :data:`ASSETS`
 names (Lyra's ``SK_Lyra.fbx`` with its ``SK_Lyra.fbm`` textures and her concept, a weapon, a house,
-a wall segment, a tree and a prop); it is read, never written. The block is built here: the
+a wall segment, a tree and a prop) and :data:`BIBLE`'s; it is read, never written. The block is built here: the
 lots of the block nearest the middle of gap list 5's district (``validate_gap5``'s layout, on the
 same hills), a VICTORIAN building on each, each building an asset (``T3``, ``building``).
 
@@ -30,10 +30,13 @@ The steps, each recorded per asset with its status, seconds and numbers (or its 
   front (recorded: what failed and what could not measure, and per tier how many passed);
 - ``sheets``: ``gate.record_sheets``: each asset's diagnostic sheet and encoder panels,
   recorded in the label store for the triage app and the taste critic;
+- ``bible``: CLAY panels round each of :data:`BIBLE`'s assets (RH assets the benchmark leaves
+  out) in ``<out_dir>/bible/<name>``, for ``tools/agent/critic/bible.py add default`` to make the
+  style bible ``dino`` measures against (it runs in the critic's venv, not here);
 - ``encoders``: each asset scored by the critic worker's models (``bench_defects.encoder_scores``)
   when the worker is up; it is not started here (``tools/agent/critic/launch.py start``);
 - ``bench``: the defect benchmark (``bench_defects.run``) on every RH asset and the block's first
-  building, at ``--strengths`` and ``--seeds``, with the worker when it is up and G3's answers
+  building, each broken on one part (:func:`inject_target`), at ``--strengths`` and ``--seeds``, with the worker when it is up and G3's answers
   when given (its packets are written for the agent to answer either way).
 
 Everything goes to ``out_dir``: ``results.json`` (each step's record), the files, the sheets and
@@ -73,7 +76,7 @@ Skipped = gap5.Skipped
 import bench_defects  # pyright: ignore[reportImplicitRelativeImport]
 import bpy
 import numpy as np
-from agent import city, gate, parts, terrain
+from agent import city, gate, parts, snapshot, terrain
 
 
 @dataclass(frozen=True)
@@ -92,16 +95,23 @@ class Asset:
 ASSETS: tuple[Asset, ...] = (
     Asset("Lyra", "Characters/Lyra/SK_Lyra.fbx", "T1", "character",
           "an anime girl hero with long hair, a scarf and a long coat, full body", "Concepts/concept_lyra_front.png"),
-    Asset("Solstice", "Weapons/SM_Weapon_Solstice.fbx", "T2", "weapon", "an ornate fantasy sword"),
+    Asset("Solstice", "Weapons/SM_Weapon_Solstice.fbx", "T1", "weapon", "an ornate fantasy sword"),
     Asset("House_A", "Environment/SM_Bastion_House_A.fbx", "T2", "building", "a fantasy town house"),
     Asset("WallSegment", "Environment/SM_Bastion_WallSegment.fbx", "T2", "modular", "a segment of a castle wall"),
     Asset("AncientOak", "Environment/SM_Fol_AncientOak.fbx", "T2", "vegetation", "a large stylised oak tree"),
     Asset("SupplyCrates", "Environment/SM_Camp_SupplyCrates.fbx", "T3", "prop", "a stack of wooden supply crates"),
 )
+#: RH assets kept out of the benchmark, whose CLAY panels stand in for the style bible's
+#: gold-standard renders (``dino`` measures against them): 3 x 8 views, within its 15 to 30.
+BIBLE: tuple[Asset, ...] = (
+    Asset("House_B", "Environment/SM_Bastion_House_B.fbx", "T2", "building", "a fantasy town house"),
+    Asset("Volta", "Weapons/SM_Weapon_Volta.fbx", "T1", "weapon", "an ornate fantasy weapon"),
+    Asset("Barricade", "Environment/SM_Camp_Barricade.fbx", "T2", "prop", "a camp barricade"),
+)
 #: The block's file name, and its buildings' tier, kind and description.
 BLOCK = "Block"
 BLOCK_TIER, BLOCK_KIND, BLOCK_TEXT = "T3", "building", "a Victorian town house"
-STEPS = ("import", "parts", "gate", "sheets", "encoders", "bench")
+STEPS = ("import", "parts", "gate", "sheets", "bible", "encoders", "bench")
 #: The scene's property listing the assets a file holds.
 LISTING = "agent_validate_assets"
 SHEET_VIEWS = "TURNTABLE_8"
@@ -199,6 +209,26 @@ def import_block(path: Path) -> dict[str, Any]:
     return {"lots": len(lots), "buildings": len(entries), "meshes": len(meshes), "triangles": _triangles(meshes)}
 
 
+def bible_panels(rh: Path, asset: Asset, folder: Path) -> dict[str, Any]:
+    """
+    ``asset``'s CLAY and SILHOUETTE panels from each of ``bench_defects.ENCODER_VIEWS``, in
+    ``folder``, for the style bible: dino compares each panel the bench sends with the bible's of
+    the same pass and view.
+    """
+    source = rh / asset.path
+    if not source.is_file():
+        raise Skipped(f"{source} is missing from the scratch copy")
+    _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+    if 'FINISHED' not in bpy.ops.import_scene.fbx(filepath=str(source)):
+        raise RuntimeError(f"the FBX import of {asset.path} failed")
+    meshes = [obj for obj in bpy.data.objects if obj.type == 'MESH']
+    if not meshes:
+        raise RuntimeError(f"{asset.path} holds no mesh")
+    drawn = snapshot.panels(meshes, views=list(bench_defects.ENCODER_VIEWS), passes=["CLAY", "SILHOUETTE"],
+                            folder=str(folder))
+    return {"folder": str(folder), "panels": len(drawn["panels"])}
+
+
 def parts_of(entry: Mapping[str, Any]) -> dict[str, Any]:
     """``parts.auto`` on each of the asset's meshes."""
     found: dict[str, Any] = {}
@@ -221,6 +251,41 @@ def gate_of(entry: Mapping[str, Any]) -> dict[str, Any]:
     return {"passed": result["passed"], "asset_id": result["asset_id"], "checks": len(checks),
             "failed": [brief(c) for c in checks if c["passed"] is False],
             "unmeasured": [brief(c) for c in checks if c["passed"] is None]}
+
+
+def _world_area(obj: bpy.types.Object) -> float:
+    """The area of ``obj``'s faces in world space, in m²."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    mesh.calc_loop_triangles()
+    co = np.zeros(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", co)
+    world = co.reshape(-1, 3) @ np.asarray(obj.matrix_world)[:3, :3].T
+    corners = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get("vertices", corners)
+    a, b, c = (world[corners.reshape(-1, 3)[:, k]] for k in range(3))
+    return float(0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1).sum())
+
+
+def inject_target(entry: Mapping[str, Any]) -> dict[str, str]:
+    """
+    Where the benchmark breaks the asset: the largest part by area of all its meshes (a mesh
+    without parts counts whole). A defect on a part is what the gates must catch; on the whole of a
+    one-mesh asset, ``proportion_drift`` would only scale it, which no view shows. The mesh with
+    the most faces is no guide: on a generated building it is the trim, whose parts are small.
+    """
+    best: tuple[float, dict[str, str]] | None = None
+    for obj in _meshes(entry):
+        if parts.has_parts(obj):
+            found = [(float(part["area"]), {"object": obj.name, "part": str(part["name"])})
+                     for part in cast(list[dict[str, Any]], parts.summary(obj)["parts"])]
+        else:
+            found = [(_world_area(obj), {"object": obj.name})]
+        for candidate in found:
+            if best is None or candidate[0] > best[0]:
+                best = candidate
+    if best is None:
+        raise ValueError(f"{entry.get('objects')} holds no mesh to break")
+    return best[1]
 
 
 def by_tier(records: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -280,6 +345,10 @@ def run(rec: gap5.Recorder, rh: Path, out: Path, only: set[str], *, critic_port:
                 with rec.step(f"sheets:{item['name']}") as entry:
                     made = gate.record_sheets(_objects(item), views=SHEET_VIEWS, size=SHEET_SIZE)
                     entry.update(made)
+    if "bible" in only:
+        for asset in BIBLE:
+            with rec.step(f"bible:{asset.name}") as entry:
+                entry.update(bible_panels(rh, asset, out / "bible" / asset.name))
     critic, why_not = bench_defects.critic_client(critic_port)
     if "encoders" in only:
         with rec.step("encoders:worker") as entry:
@@ -304,7 +373,7 @@ def run(rec: gap5.Recorder, rh: Path, out: Path, only: set[str], *, critic_port:
                 listed = _open(path)
                 for item in listed[:1]:
                     chosen.append({"blend": str(path), "tier": item["tier"], "kind": item["kind"], "text": item["text"],
-                                   "objects": [obj.name for obj in _meshes(item)]})
+                                   "objects": [obj.name for obj in _meshes(item)], "inject": inject_target(item)})
             assets = out / "bench" / "assets.json"
             assets.parent.mkdir(parents=True, exist_ok=True)
             _ = assets.write_text(json.dumps({"assets": chosen}, indent=1), encoding="utf-8")

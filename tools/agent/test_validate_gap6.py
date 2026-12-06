@@ -15,9 +15,13 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+import bmesh
+import bpy
 import validate_gap6  # pyright: ignore[reportImplicitRelativeImport] (run beside it: test_bootstrap puts tools/agent on sys.path)
+from agent import parts
+from mathutils import Matrix
 
 
 class ValidateGap6Test(unittest.TestCase):
@@ -36,6 +40,75 @@ class ValidateGap6Test(unittest.TestCase):
             "T3": {"assets": 1, "passed": 0, "failed_checks": {"manifold": 1}},
         })
 
+    def test_inject_target_is_the_largest_part_by_area(self) -> None:
+        """
+        The largest part by area of all the asset's meshes, not on the mesh with the most faces;
+        a mesh without parts counts whole.
+        """
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        scene = bpy.context.scene
+        assert scene is not None
+
+        def grid(name: str, segments: int, size: float, at: float = 0.0) -> bpy.types.Object:
+            bm = bmesh.new()
+            _ = bmesh.ops.create_grid(bm, x_segments=segments, y_segments=segments, size=size,
+                                      matrix=Matrix.Translation((at, 0.0, 0.0)))
+            mesh = bpy.data.meshes.new(name)
+            bm.to_mesh(mesh)
+            bm.free()
+            obj = bpy.data.objects.new(name, mesh)
+            scene.collection.objects.link(obj)
+            return obj
+
+        two = grid("Two", 4, 0.1)  # 16 small faces
+        bm = bmesh.new()
+        bm.from_mesh(cast(bpy.types.Mesh, two.data))
+        _ = bmesh.ops.create_grid(bm, x_segments=1, y_segments=1, size=2.0,
+                                  matrix=Matrix.Translation((5.0, 0.0, 0.0)))  # 1 big face
+        bm.to_mesh(cast(bpy.types.Mesh, two.data))
+        bm.free()
+        _ = parts.assign(two, ["many"] * 16 + ["big"])
+        dense = grid("Dense", 20, 0.5)  # the most faces, all small
+        _ = parts.assign(dense, ["dense"] * 400)
+        wide = grid("Wide", 1, 10.0)  # no parts, larger than any part
+        plain = bpy.data.objects.new("Plain", bpy.data.meshes.new("Plain"))
+        scene.collection.objects.link(plain)
+        self.assertEqual(validate_gap6.inject_target({"objects": ["Dense", "Two", "Plain"]}),
+                         {"object": "Two", "part": "big"})
+        self.assertEqual(validate_gap6.inject_target({"objects": ["Two", wide.name]}), {"object": "Wide"})
+        self.assertEqual(validate_gap6.inject_target({"objects": ["Plain"]}), {"object": "Plain"})
+
+    def test_bible_panels_cover_what_dino_scores(self) -> None:
+        """
+        dino compares each CLAY and SILHOUETTE panel the bench sends with the bible's renders of
+        the same pass and view, so the bible draws exactly those.
+        """
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        _ = bpy.ops.mesh.primitive_cube_add()
+        with tempfile.TemporaryDirectory() as tmp:
+            rh = Path(tmp) / "rh"
+            rh.mkdir()
+            _ = bpy.ops.export_scene.fbx(filepath=str(rh / "Cube.fbx"))
+            asset = validate_gap6.Asset("Cube", "Cube.fbx", "T3", "prop", "a cube")
+            drawn = validate_gap6.bible_panels(rh, asset, Path(tmp) / "bible")
+            listed = json.loads((Path(drawn["folder"]) / "panels.json").read_text(encoding="utf-8"))["panels"]
+            bible = {(p["pass"], p["view"]) for p in listed}
+
+            class Critic:
+                def __init__(self) -> None:
+                    self.sent: list[dict[str, str]] = []
+
+                def score(self, images: list[dict[str, str]], *_args: object, **_kwargs: object) -> dict[str, Any]:
+                    self.sent.extend(images)
+                    return {"available": False, "reason": "a test"}
+
+            critic = Critic()
+            meshes = [obj for obj in bpy.data.objects if obj.type == 'MESH']
+            _ = validate_gap6.bench_defects.encoder_scores((critic, None), meshes, asset.text, Path(tmp) / "panels")
+            scored = {(p["pass"], p["view"]) for p in critic.sent if p["pass"] in ("CLAY", "SILHOUETTE")}
+        self.assertTrue(scored)
+        self.assertEqual(bible, scored)
+
     def test_block_without_rh_assets(self) -> None:
         """
         With an empty scratch copy, each RH asset's steps are skipped (not failed), and the block's
@@ -47,7 +120,8 @@ class ValidateGap6Test(unittest.TestCase):
             rh, out = Path(tmp) / "rh", Path(tmp) / "out"
             rh.mkdir()
             try:
-                code = validate_gap6.main([str(rh), str(out), "--only", "import,parts,gate,sheets", "--no-critic"])
+                code = validate_gap6.main([str(rh), str(out), "--only", "import,parts,gate,sheets,bible",
+                                           "--no-critic"])
                 self.assertEqual(os.environ["BLENDER_AGENT_LABELS"], str((out / "labels").resolve()))
             finally:
                 if old is None:
@@ -61,6 +135,8 @@ class ValidateGap6Test(unittest.TestCase):
                 self.assertEqual(steps[f"import:{asset.name}"]["status"], "skipped")
                 self.assertIn("missing", steps[f"import:{asset.name}"]["reason"])
                 self.assertEqual(steps[f"gate:{asset.name}:open"]["status"], "skipped")
+            for asset in validate_gap6.BIBLE:
+                self.assertEqual(steps[f"bible:{asset.name}"]["status"], "skipped")
             block = steps[f"import:{validate_gap6.BLOCK}"]
             self.assertEqual(block["status"], "ok")
             buildings = int(block["buildings"])

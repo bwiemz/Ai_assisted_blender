@@ -6,7 +6,9 @@
 
 """
 The defect benchmark: how often each gate catches deliberately broken copies of good assets
-(the catch rate), and how often it flags the good assets themselves (the false-reject rate).
+(the catch rate), and how often it flags the good assets themselves (the false-reject rate). A
+gate's catch rate counts only the copies of assets it passes as they are: catching a copy of an
+asset it already flags proves nothing (those copies are reported as left out).
 
     blender --background --factory-startup --python tools/agent/bench_defects.py -- \\
         <assets.json> <out> [--answers G3.json] [--strengths 0.5,1.0] [--seeds 2] [--calibrate] \\
@@ -51,7 +53,7 @@ from agent import checkpoint, critique, defects, gate, snapshot
 
 HERE = Path(__file__).resolve().parent
 
-__all__ = ("GATES", "NO_CRITIC", "RUBRIC", "critic_client", "encoder_scores", "main", "run")
+__all__ = ("ENCODER_VIEWS", "GATES", "NO_CRITIC", "RUBRIC", "critic_client", "encoder_scores", "main", "run")
 
 RUBRIC = critique.RUBRIC
 #: The gates the report covers.
@@ -64,6 +66,9 @@ _MODELS: dict[str, tuple[str, str]] = {"dino": ("G2c", "max"), "siglip": ("G2c",
 _TEXT_MODELS = ("siglip", "aesthetic", "reward3d")
 _ALWAYS_ADVISORY = ("reward3d",)
 _REWARD3D_VIEWS = ("az0el10", "az90el10", "az180el10", "az270el10")
+#: The views :func:`encoder_scores` draws for an asset with text (without: ``TURNTABLE_8`` alone): a
+#: style bible needs CLAY and SILHOUETTE renders of each, for dino.
+ENCODER_VIEWS: tuple[str, ...] = ("TURNTABLE_8", *_REWARD3D_VIEWS)
 _MAX_FALSE_REJECT = 0.05
 
 
@@ -139,7 +144,7 @@ def encoder_scores(critic: tuple[Any, int | None], objects: Sequence[bpy.types.O
     """
     client, port = critic
     models = [name for name in _MODELS if text or name not in _TEXT_MODELS]
-    drawn = snapshot.panels(list(objects), views=["TURNTABLE_8", *_REWARD3D_VIEWS] if text else "TURNTABLE_8",
+    drawn = snapshot.panels(list(objects), views=list(ENCODER_VIEWS) if text else "TURNTABLE_8",
                             passes=["CLAY", "SILHOUETTE", "TOON"], folder=str(folder))
     images = [{"path": p["path"], "view": p["view"], "pass": p["pass"]} for p in drawn["panels"]]
     found: dict[str, float | str] = {}
@@ -154,9 +159,15 @@ def encoder_scores(critic: tuple[Any, int | None], objects: Sequence[bpy.types.O
 
 
 def _rates(records: Sequence[Mapping[str, Any]], flagged: str) -> dict[str, Any]:
-    """Catch and false-reject rates of the records' ``flagged`` key, overall and per defect."""
+    """
+    Catch and false-reject rates of the records' ``flagged`` key, overall and per defect. A broken
+    copy counts toward the catch rate only when the gate passed its asset's good copy: a gate that
+    flags the good asset is not credited with its copies, which are counted in ``excluded``.
+    """
     good = [r[flagged] for r in records if r["defect"] is None and r.get(flagged) is not None]
-    bad = [r for r in records if r["defect"] is not None and r.get(flagged) is not None]
+    passed = {r["asset"] for r in records if r["defect"] is None and r.get(flagged) is False}
+    judged = [r for r in records if r["defect"] is not None and r.get(flagged) is not None]
+    bad = [r for r in judged if r["asset"] in passed]
     by_defect: dict[str, float] = {}
     for defect in defects.DEFECTS:
         mine = [r[flagged] for r in bad if r["defect"] == defect]
@@ -164,7 +175,7 @@ def _rates(records: Sequence[Mapping[str, Any]], flagged: str) -> dict[str, Any]
             by_defect[defect] = sum(mine) / len(mine)
     return {"catch_rate": sum(r[flagged] for r in bad) / len(bad) if bad else None,
             "false_reject": sum(good) / len(good) if good else None, "by_defect": by_defect,
-            "n_good": len(good), "n_bad": len(bad)}
+            "n_good": len(good), "n_bad": len(bad), "excluded": len(judged) - len(bad)}
 
 
 def _learned(records: list[dict[str, Any]], model: str) -> dict[str, Any] | None:
@@ -190,13 +201,15 @@ def _report_md(report: Mapping[str, Any]) -> str:
     lines = ["# Defect benchmark", "",
              (f"{report['assets']} good assets, {report['variants']} broken copies (strengths "
               f"{', '.join(map(str, report['strengths']))}; {report['seeds']} seeds), {len(report['skipped'])} skipped."),
-             "", "| Gate | Ran | Catch rate | False-reject rate | Good | Broken |", "|---|---|---|---|---|---|"]
+             "", "| Gate | Ran | Catch rate | False-reject rate | Good | Broken | Left out |",
+             "|---|---|---|---|---|---|---|"]
     for name in GATES:
         entry = report["gates"][name]
         lines.append(f"| {name} | {'yes' if entry['ran'] else 'no: ' + str(entry.get('reason'))} | "
                      f"{rate(entry['catch_rate'])} | {rate(entry['false_reject'])} | {entry.get('n_good', 0)} | "
-                     f"{entry.get('n_bad', 0)} |")
-    lines += ["", "## Catch rate per defect", "", "| Gate | " + " | ".join(defects.DEFECTS) + " |",
+                     f"{entry.get('n_bad', 0)} | {entry.get('excluded', 0)} |")
+    lines += ["", "Left out: broken copies of an asset whose good copy the gate flagged (no credit for catching them).",
+              "", "## Catch rate per defect", "", "| Gate | " + " | ".join(defects.DEFECTS) + " |",
               "|---" * (len(defects.DEFECTS) + 1) + "|"]
     for name in GATES:
         found = report["gates"][name].get("by_defect") or {}

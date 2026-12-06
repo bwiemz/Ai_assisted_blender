@@ -14,8 +14,10 @@ failed check fails the asset.
 - ``normals``: edges whose faces wind against each other, and the share of back faces a ray sees
   in each of the clay views (:data:`CLAY_VIEWS`, cards left out);
 - ``scale``: an object scale an engine would mishandle (``agent.export.checks``' ``SCALE_*``);
-- ``uv_overlap``: the share of faces whose UVs overlap (allowed on an object whose
-  ``obj["agent_uv_mirrored"]`` says its UVs are mirrored on purpose);
+- ``uv_overlap``: the share of faces whose UVs overlap another face of their own material
+  (allowed on an object whose ``obj["agent_uv_mirrored"]`` says its UVs are mirrored on purpose);
+  a tiling material's faces, most of whose UVs leave the 0-1 square, share texels by design and
+  are left out, and vegetation's overlap (leaf cards sharing an atlas) is reported, not judged;
 - ``texel_spread``: the area-weighted 95th over 5th percentile of texel density, per object;
 - ``size``: a character's height; each door's clear opening in buildings and modular pieces
   against the character height;
@@ -63,7 +65,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
 
+import _agent
 import agent_labels
+import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
@@ -542,10 +546,76 @@ def _silhouettes(meshes: Sequence[bpy.types.Object], concepts: Mapping[str, Mapp
     return found
 
 
+#: A material at least this share of whose faces have UVs outside the 0-1 square tiles its texture:
+#: its faces share texels by design, so their overlap is not counted.
+_TILING_SHARE = 0.5
+_UV_EPS = 1e-5
+
+
+def _uv_faces(mesh: bpy.types.Mesh, uv_map: str) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.bool_]]:
+    """Each face's material index, and whether any of its UVs leaves the 0-1 square."""
+    count = len(mesh.polygons)
+    index = np.zeros(count, np.int64)
+    mesh.polygons.foreach_get("material_index", index)
+    starts = np.zeros(count, np.int64)
+    mesh.polygons.foreach_get("loop_start", starts)
+    uv = np.zeros(len(mesh.loops) * 2, np.float32)
+    mesh.uv_layers[uv_map].uv.foreach_get("vector", uv)
+    corners = uv.reshape(-1, 2)
+    outside = np.any((corners < -_UV_EPS) | (corners > 1.0 + _UV_EPS), axis=1)
+    return index, (np.logical_or.reduceat(outside, starts) if count else np.zeros(0, np.bool_))
+
+
+def _material_overlap(mesh: bpy.types.Mesh, material: int, uv_map: str) -> int:
+    """How many faces of ``material`` have UVs overlapping another face of it."""
+    bm = bmesh.new()
+    temp = bpy.data.meshes.new("agent_gate_uv")
+    try:
+        bm.from_mesh(mesh)
+        _ = bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.material_index != material], context='FACES')
+        bm.to_mesh(temp)
+        found = cast(dict[str, Any], _agent.mesh_health(temp, uv_map=uv_map, texture_size=1024, self_intersections=False,
+                                                       max_pairs=0))
+        return int(found["uv"]["overlapping_faces"])
+    finally:
+        bm.free()
+        bpy.data.meshes.remove(temp)
+
+
+def _overlap(obj: bpy.types.Object, report: Mapping[str, Any]) -> tuple[int, int, list[str]]:
+    """
+    The faces of ``obj`` whose UVs overlap another face of their own material and the faces
+    counted, tiling materials (:data:`_TILING_SHARE`) left out, and the tiling materials' names.
+    Measured on the evaluated mesh, its toon outline off, as ``report`` was.
+    """
+    uv_map = str(report["uv"]["map"])
+    with ExitStack() as cleanup:
+        _ = outline_off(obj, cleanup)
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        mesh = evaluated.to_mesh()
+        assert mesh is not None
+        try:
+            index, outside = _uv_faces(mesh, uv_map)
+            slots = list(mesh.materials)
+            names = {int(m): slots[m].name if m < len(slots) and slots[m] is not None else f"slot {m}"
+                     for m in np.unique(index)}
+            tiling = [m for m in names if float(outside[index == m].mean()) >= _TILING_SHARE]
+            kept = [m for m in names if m not in tiling]
+            if len(names) == 1:
+                overlapping = 0 if tiling else int(report["uv"]["overlapping_faces"])
+            else:
+                overlapping = sum(_material_overlap(mesh, m, uv_map) for m in kept)
+            counted = int(np.isin(index, kept).sum())
+        finally:
+            evaluated.to_mesh_clear()
+    return overlapping, counted, [names[m] for m in tiling]
+
+
 def _uv_checks(meshes: Sequence[bpy.types.Object], reports: Sequence[Mapping[str, Any]], texture_size: int,
-               limits: Mapping[str, Any]) -> list[dict[str, Any]]:
+               limits: Mapping[str, Any], kind: str) -> list[dict[str, Any]]:
     overlapping = faces = 0
     mirrored: list[str] = []
+    tiling: set[str] = set()
     spreads: dict[str, float] = {}
     for obj, report in zip(meshes, reports, strict=True):
         found = report.get("uv")
@@ -554,15 +624,19 @@ def _uv_checks(meshes: Sequence[bpy.types.Object], reports: Sequence[Mapping[str
         if obj.get("agent_uv_mirrored"):
             mirrored.append(obj.name)
         else:
-            overlapping += int(found["overlapping_faces"])
-            faces += int(report["faces"])
+            mine, counted, tiles = _overlap(obj, report)
+            overlapping += mine
+            faces += counted
+            tiling.update(tiles)
         density = texel_density(obj, texture_size)
         if density["p5"] and density["p95"] is not None:
             spreads[obj.name] = float(density["p95"]) / float(density["p5"])
     limit = float(limits["uv_overlap"])
-    share = overlapping / faces if faces else None
-    overlap = _entry("uv_overlap", None if share is None else share <= limit, share, limit,
-                     overlapping_faces=overlapping, mirrored=mirrored)
+    share = overlapping / faces if faces else (0.0 if tiling else None)
+    judged = None if share is None or kind == "vegetation" else share <= limit
+    reason = {"reason": "vegetation's cards share texels by design"} if kind == "vegetation" else {}
+    overlap = _entry("uv_overlap", judged, share, limit, overlapping_faces=overlapping, mirrored=mirrored,
+                     tiling=sorted(tiling), **reason)
     spread_limit = float(limits["texel_spread"])
     worst = max(spreads.values()) if spreads else None
     spread = _entry("texel_spread", None if worst is None else worst <= spread_limit, worst, spread_limit,
@@ -666,7 +740,7 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
         scaled = sorted({issue.object for issue in export_check(meshes) if issue.code.startswith("SCALE_")})
         checks.append(_entry("scale", len(scaled) <= float(limits["scale"]), len(scaled), float(limits["scale"]),
                              objects=scaled))
-        checks += _uv_checks(meshes, reports, size, limits)
+        checks += _uv_checks(meshes, reports, size, limits, sort)
         checks += _size(scene, sort, tallest, limits)
         triangles = int(sum(len(s.tris) for s in shapes))
         if budget is None:

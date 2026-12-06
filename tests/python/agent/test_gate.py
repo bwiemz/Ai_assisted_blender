@@ -307,6 +307,42 @@ class GateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tier"):
             _ = gate.tag_asset([cube], tier="T4", kind="prop")
 
+    def test_uv_overlap_by_material(self) -> None:
+        """
+        Faces of different materials share no texels, and a tiling material's (most of its faces'
+        UVs outside the 0-1 square) overlap by design: neither counts; vegetation's overlap is
+        reported, not judged.
+        """
+        def two_cubes(name: str, *, split: bool = False, tile: bool = False) -> bpy.types.Object:
+            bm = bmesh.new()
+            for x in (-1.0, 1.0):
+                cut_cube(bm, matrix=Matrix.Translation((x, 0.0, 0.0)))  # their UV islands lie on one another
+            layer = bm.loops.layers.uv.active
+            assert layer is not None
+            for face in bm.faces:
+                face.material_index = 1 if split and face.calc_center_median().x > 0.0 else 0
+                for loop in face.loops:
+                    if tile:
+                        loop[layer].uv = (loop[layer].uv.x * 4.0 + 1.0, loop[layer].uv.y * 4.0)
+            obj = linked(name, bm)
+            mesh = obj.data
+            assert isinstance(mesh, bpy.types.Mesh)
+            for n in range(2):
+                mesh.materials.append(bpy.data.materials.new(f"{name}{n}"))
+            return obj
+
+        stacked = gate.check(two_cubes("Stacked"), "T3", "prop", record=False)
+        self.assertIs(verdict(stacked, "uv_overlap"), False)  # one material: its faces overlap each other
+        apart = gate.check(two_cubes("Apart", split=True), "T3", "prop", record=False)
+        self.assertIs(verdict(apart, "uv_overlap"), True)
+        self.assertEqual(found(apart, "uv_overlap")[0]["value"], 0.0)
+        tiled = gate.check(two_cubes("Tiled", tile=True), "T3", "prop", record=False)
+        self.assertIs(verdict(tiled, "uv_overlap"), True)
+        self.assertEqual(found(tiled, "uv_overlap")[0]["detail"]["tiling"], ["Tiled0"])
+        leaves = gate.check(two_cubes("Leaves"), "T3", "vegetation", record=False)
+        self.assertIsNone(verdict(leaves, "uv_overlap"))
+        self.assertGreater(found(leaves, "uv_overlap")[0]["value"], 0.5)  # still reported
+
     def test_record_sheets(self) -> None:
         """A tagged asset's diagnostic sheet and encoder panels, written under the store's sheets
         folder and recorded for the triage app and the taste critic."""

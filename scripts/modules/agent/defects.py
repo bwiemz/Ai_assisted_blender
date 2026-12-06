@@ -21,7 +21,8 @@ part of an asset the way generated assets go wrong, so each gate's catch rate ca
 
 Only the part's own vertices move (those no face of another part uses), and a material change
 goes on copies of the part's materials, given to its faces: every other face stays exactly as it
-was. A part's size is the largest side of its bounding box in the mesh's own space.
+was. On a mesh with shape keys the basis is broken and every key moves with it, keeping what each
+key adds. A part's size is the largest side of its bounding box in the mesh's own space.
 :func:`pick_threshold` picks a learned gate's threshold from good and broken scores.
 """
 
@@ -76,7 +77,8 @@ class _Part:
 
     mesh: bpy.types.Mesh
     faces: Ints
-    co: Floats  # every vertex, mesh space
+    co: Floats  # every vertex, mesh space (the basis shape key's, when the mesh has keys)
+    written: Floats  # ``co`` as last written to the mesh
     normals: Floats  # every vertex's
     corner_verts: Ints
     corner_faces: Ints
@@ -99,7 +101,9 @@ def _ints(collection: Any, prop: str, count: int, width: int = 1) -> Ints:
 
 def _part(mesh: bpy.types.Mesh, faces: Ints) -> _Part:
     co = np.zeros(len(mesh.vertices) * 3, dtype=np.float32)
-    mesh.vertices.foreach_get("co", co)
+    keys = mesh.shape_keys
+    # A mesh with shape keys is drawn from them: its basis is what the defect breaks.
+    (keys.reference_key.data if keys is not None else mesh.vertices).foreach_get("co", co)
     normals = np.zeros(len(mesh.vertices) * 3, dtype=np.float32)
     mesh.vertex_normals.foreach_get("vector", normals)
     corner_verts = _ints(mesh.loops, "vertex_index", len(mesh.loops))
@@ -111,13 +115,23 @@ def _part(mesh: bpy.types.Mesh, faces: Ints) -> _Part:
     verts[corner_verts[in_part[corner_faces]]] = True
     others = np.zeros(len(mesh.vertices), dtype=np.bool_)
     others[corner_verts[~in_part[corner_faces]]] = True
-    return _Part(mesh, faces, co.reshape(-1, 3).astype(np.float64), normals.reshape(-1, 3).astype(np.float64),
-                 corner_verts, corner_faces, _ints(mesh.edges, "vertices", len(mesh.edges), 2), in_part, verts,
-                 verts & ~others)
+    start = co.reshape(-1, 3).astype(np.float64)
+    return _Part(mesh, faces, start, start.copy(), normals.reshape(-1, 3).astype(np.float64), corner_verts,
+                 corner_faces, _ints(mesh.edges, "vertices", len(mesh.edges), 2), in_part, verts, verts & ~others)
 
 
 def _write(part: _Part) -> None:
-    part.mesh.vertices.foreach_set("co", part.co.astype(np.float32).ravel())
+    """
+    Move the mesh's vertices, and every shape key, by how far ``part.co`` moved since the last
+    write: what each key adds to the basis is kept.
+    """
+    moved = part.co - part.written
+    keys = part.mesh.shape_keys
+    for data in [*(block.data for block in (keys.key_blocks if keys is not None else ())), part.mesh.vertices]:
+        co = np.zeros(len(part.mesh.vertices) * 3, dtype=np.float32)
+        data.foreach_get("co", co)
+        data.foreach_set("co", (co.reshape(-1, 3) + moved).astype(np.float32).ravel())
+    part.written = part.co.copy()
     part.mesh.update()
 
 
