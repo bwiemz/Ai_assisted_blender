@@ -1,0 +1,186 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""The diagnostic passes (silhouette, wireframe, MatCap, parts), orbit views and turntables, and the sheet."""
+
+import os
+import tempfile
+import unittest
+from typing import override
+
+import bmesh
+import bpy
+import numpy as np
+import numpy.typing as npt
+from agent import image, parts, reference, snapshot
+
+Bytes = npt.NDArray[np.uint8]
+
+
+def linked(name: str, bm: bmesh.types.BMesh) -> bpy.types.Object:
+    mesh = bpy.data.meshes.new(name)
+    try:
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    scene = bpy.context.scene
+    assert scene is not None
+    scene.collection.objects.link(obj)
+    bpy.context.view_layer.update()
+    return obj
+
+
+def cube(name: str = "Cube") -> bpy.types.Object:
+    """A 2 m cube, one quad a side, its top face first."""
+    bm = bmesh.new()
+    for co in [(x, y, z) for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)]:
+        _ = bm.verts.new(co)
+    bm.verts.ensure_lookup_table()
+    for face in ((1, 5, 7, 3), (0, 2, 6, 4), (0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6)):
+        _ = bm.faces.new([bm.verts[i] for i in face])
+    _ = bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))  # outward; the order stays
+    return linked(name, bm)
+
+
+def stamped(name: str = "Cube") -> bpy.types.Object:
+    """``cube`` with its top in the part ``top`` (id 1) and the rest in ``sides`` (id 2)."""
+    obj = cube(name)
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    ids = parts.assign(obj, ["top" if p.normal.z > 0.5 else "sides" for p in mesh.polygons])
+    assert ids == {"top": 1, "sides": 2}, ids
+    return obj
+
+
+def background() -> Bytes:
+    return np.array([round(c * 255) for c in snapshot.BACKGROUND], dtype=np.uint8)
+
+
+def palette(number: int) -> Bytes:
+    return np.array([round(c * 255) for c in snapshot.PART_PALETTE[number - 1]], dtype=np.uint8)
+
+
+class DiagnosticTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_silhouette_matches_reference(self) -> None:
+        obj = cube()
+        obj.rotation_euler = (0.3, 0.2, 0.5)
+        bpy.context.view_layer.update()
+        pixels = snapshot.view_pixels([obj], "three_quarter", "SILHOUETTE", size=128)
+        top = pixels[::-1]
+        mask = top[..., 0] > 127
+        drawn = reference.silhouette([obj], "three_quarter", origin="TOP", size=128)
+        self.assertEqual(int((mask & drawn).sum()) / int((mask | drawn).sum()), 1.0)
+        self.assertTrue((top[mask] == 255).all())  # white, opaque
+        self.assertTrue((top[~mask] == 0).all())  # black, clear
+
+    def test_wireframe_has_edges_only(self) -> None:
+        obj = cube()
+        top = snapshot.view_pixels([obj], "front", "WIREFRAME", size=128)[::-1]
+        self.assertTrue((top[64, 64] == background()).all(), top[64, 64])
+        lit = top[..., :3].min(axis=2) > 200
+        covered = reference.silhouette([obj], "front", origin="TOP", size=128)
+        self.assertTrue(lit.any())
+        self.assertFalse((lit & ~covered).any())  # edges are drawn on the mesh
+        rows, cols = np.nonzero(lit)
+        inside_rows, inside_cols = np.nonzero(covered)
+        self.assertEqual((rows.min(), rows.max(), cols.min(), cols.max()),
+                         (inside_rows.min(), inside_rows.max(), inside_cols.min(), inside_cols.max()))
+        self.assertLess(int(lit.sum()), 0.1 * int(covered.sum()))  # the outline, not the face
+
+    def test_matcap_variants(self) -> None:
+        bm = bmesh.new()
+        _ = bmesh.ops.create_uvsphere(bm, u_segments=48, v_segments=24, radius=1.0)
+        for face in bm.faces:
+            face.smooth = True
+        ball = linked("Ball", bm)
+        clay = snapshot.view_pixels([ball], "front", "MATCAP", size=128, matcap="CLAY")[::-1].astype(np.float64)
+        metal = snapshot.view_pixels([ball], "front", "MATCAP", size=128, matcap="METAL")[::-1].astype(np.float64)
+        covered = reference.silhouette([ball], "front", origin="TOP", size=128)
+        self.assertGreater(float(np.abs(clay - metal)[covered].mean()), 10.0)
+        for name, picture in (("CLAY", clay), ("METAL", metal)):
+            light = picture[..., :3].mean(axis=2)[covered]
+            self.assertGreater(float(light.std()), 10.0, name)  # shaded by the normal, not flat
+            self.assertNotEqual(float(picture[64, 64, :3].mean()), float(picture[64, 10, :3].mean()), name)
+        self.assertTrue((clay[~covered][:, :3] == background()[:3]).all())
+        with self.assertRaisesRegex(ValueError, "matcap"):
+            _ = snapshot.view_pixels([ball], "front", "MATCAP", size=64, matcap="CHROME")
+
+    def test_parts_pass_tags(self) -> None:
+        obj = stamped()
+        size = 256
+        top = snapshot.view_pixels([obj], "az30el40", "PARTS", size=size)[::-1]
+        buffer = snapshot.gbuffer([obj], "az30el40", size=size, attributes=("agent_part",))
+        ids = buffer.attribute(0, "agent_part")
+        assert ids is not None
+        ids = np.nan_to_num(ids, nan=0.0)[::-1]
+        regions = {number: ids == number for number in (1, 2)}
+        covered = regions[1] | regions[2]
+        colours = {number: (top[..., :3] == palette(number)[:3]).all(axis=2) for number in (1, 2)}
+        for number, region in regions.items():
+            self.assertGreater(int((colours[number] & region).sum()), 0.8 * int(region.sum()), number)
+            self.assertFalse((colours[number] & ~region).any(), number)
+        tags = covered & ~colours[1] & ~colours[2]
+        stray = ~covered & ~(top[..., :3] == background()[:3]).all(axis=2)
+        self.assertFalse(stray.any(), "a tag spills off its part")
+        for number, region in regions.items():
+            self.assertGreater(int((tags & region).sum()), 5, f"no tag in part {number}")
+        sheet = snapshot.diagnostic_sheet([obj], views=["az30el40"], passes=["PARTS"], size=128)
+        self.assertEqual(sheet["legend"], {1: "top", 2: "sides"})
+        self.assertEqual(sheet["notes"], [])
+        bare = cube("Bare")
+        sheet = snapshot.diagnostic_sheet([obj, bare], views=["front"], passes=["PARTS"], size=64)
+        self.assertEqual(sheet["legend"], {1: "top", 2: "sides"})
+        self.assertEqual(len(sheet["notes"]), 1)
+        self.assertIn("Bare", sheet["notes"][0])
+
+    def test_turntable_views(self) -> None:
+        obj = stamped()
+        views = snapshot.resolve_views("TURNTABLE_8")
+        self.assertEqual(len(views), 8)
+        self.assertEqual(len(set(views)), 8)
+        self.assertEqual(len(snapshot.resolve_views(["TURNTABLE_6"])), 6)
+        self.assertEqual(snapshot.resolve_views(["front", "az45el10"]), ["front", "az45el10"])
+        self.assertTrue(np.array_equal(snapshot.view_pixels([obj], "az90el0", "CLAY", size=64),
+                                       snapshot.view_pixels([obj], "right", "CLAY", size=64)))
+        self.assertEqual(len(snapshot.multiview([obj], views="TURNTABLE_6", size=32)["cells"]), 6)
+        sheet = snapshot.diagnostic_sheet([obj], passes=["CLAY", "SILHOUETTE"], size=64)
+        self.assertEqual(sheet["views"], views)
+        self.assertEqual(sheet["passes"], ["CLAY", "SILHOUETTE"])
+        self.assertEqual(sheet["width"], 8 * 64)
+        for bad, kind in (("az45", ValueError), ("az10el95", ValueError), ("TURNTABLE_9", ValueError),
+                          ("frnot", ValueError)):
+            with self.assertRaises(kind, msg=bad) as caught:
+                _ = snapshot.view_pixels([obj], bad, "CLAY", size=32)
+            self.assertIn(repr(bad), str(caught.exception))
+
+    def test_part_close_up(self) -> None:
+        obj = stamped()
+        folder = tempfile.mkdtemp()
+
+        def width(part: str | None) -> float:
+            path = os.path.join(folder, f"close_{part}.png")
+            result = snapshot.diagnostic_sheet([obj], views=["top"], passes=["PARTS"], size=128, part=part,
+                                               filepath=path)
+            picture = image.read(result["filepath"], origin="TOP")
+            cell = picture[picture.shape[0] - 128:]  # below the legend's row
+            colour = palette(1)[:3].astype(np.float32) / 255.0
+            on = (np.abs(cell[..., :3] - colour) < 1.5 / 255.0).all(axis=2)
+            cols = np.nonzero(on.any(axis=0))[0]
+            return (int(cols.max()) - int(cols.min()) + 1) / 128.0
+
+        self.assertGreater(width("top"), 0.6)
+        self.assertLess(width(None), 0.6)
+        with self.assertRaisesRegex(ValueError, "tpo"):
+            _ = snapshot.diagnostic_sheet([obj], views=["top"], passes=["PARTS"], size=64, part="tpo")
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

@@ -14,7 +14,10 @@ initial_instructions: |
   Check your work instead of assuming it:
     * `agent_mesh_health` - topology, poles, intersections and UV problems in one report.
     * `agent_snapshot` - multi-view contact sheet (clay, normals, attributes, UV checker,
-      islands); look at it after every geometry change.
+      islands, silhouette, wireframe, MatCap, parts; any "az<deg>el<deg>" view or a
+      TURNTABLE_6 / TURNTABLE_8 preset); look at it after every geometry change.
+    * `agent_diagnostic_sheet` - one sheet to judge an asset by: passes in rows, a turntable
+      in columns, every part numbered with a legend, so a critique can name the exact part.
     * `agent_qa_sheet` - labelled sheets of a character in every range-of-motion pose, or of
       each shape key alone; look at them after skinning or making face shapes.
     * `agent_reference_match` - the model's silhouettes against a concept turnaround sheet,

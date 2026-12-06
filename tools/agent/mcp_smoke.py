@@ -180,7 +180,7 @@ async def run_session(port: int, checks: Checks, labels: str) -> None:
         for name in ("agent_mesh_health", "agent_snapshot", "agent_node_schema", "agent_rna_schema",
                      "agent_build_node_tree", "agent_checkpoint", "agent_api_reference", "agent_qa_sheet",
                      "agent_reference_match", "agent_toon_snapshot", "agent_style_check", "agent_library_search",
-                     "agent_spend_reserve", "agent_spend_result", "agent_spend_status"):
+                     "agent_spend_reserve", "agent_spend_result", "agent_spend_status", "agent_diagnostic_sheet"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -252,6 +252,31 @@ async def run_session(port: int, checks: Checks, labels: str) -> None:
         toon_images = [c for c in toon.content if isinstance(c, ImageContent)]
         checks.check(not toon.isError and len(toon_images) == 1 and len(base64.b64decode(toon_images[0].data)) > 100,
                      f"agent_toon_snapshot draws the cube (got {text_of(toon)[:200]})")
+        orbit = await session.call_tool("agent_snapshot", {"objects": ["Cube"], "views": ["TURNTABLE_6"],
+                                                           "modes": ["SILHOUETTE"], "size": 32})
+        orbit_images = [c for c in orbit.content if isinstance(c, ImageContent)]
+        orbit_size = struct.unpack(">II", base64.b64decode(orbit_images[0].data)[16:24]) if orbit_images else None
+        checks.check(not orbit.isError and orbit_size == (192, 32),
+                     f"agent_snapshot takes a turntable preset and SILHOUETTE (got {orbit_size}, {text_of(orbit)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import agent, bpy\nsource = bpy.data.objects['Cube']\n"
+            "stamp = source.copy()\nstamp.data = source.data.copy()\nstamp.name = 'SmokeParts'\n"
+            "bpy.context.scene.collection.objects.link(stamp)\n"
+            "_ = agent.parts.assign(stamp, ['top' if p.normal.z > 0.5 else 'sides' for p in stamp.data.polygons])\n"
+            "result = {}")}))
+        diagnostic = await session.call_tool("agent_diagnostic_sheet", {
+            "objects": ["SmokeParts"], "views": ["front", "az45el30"], "passes": ["CLAY", "PARTS"], "size": 64})
+        sheet_images = [c for c in diagnostic.content if isinstance(c, ImageContent)]
+        sheet_size = struct.unpack(">II", base64.b64decode(sheet_images[0].data)[16:24]) if sheet_images else None
+        sheet_notes = [json.loads(c.text) for c in diagnostic.content
+                       if isinstance(c, TextContent) and c.text.startswith("{")]
+        legend = cast("dict[str, str]", sheet_notes[0].get("legend", {})) if sheet_notes else {}
+        checks.check(not diagnostic.isError and sheet_size == (128, 148) and sorted(legend.values()) == ["sides", "top"],
+                     "agent_diagnostic_sheet draws the stamped cube with its part legend "
+                     + f"(got {sheet_size}, {text_of(diagnostic)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nstamp = bpy.data.objects['SmokeParts']\nmesh = stamp.data\n"
+            "bpy.data.objects.remove(stamp)\nbpy.data.meshes.remove(mesh)\nresult = {}")}))
         made_guide = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import agent, os, tempfile\n"
             "path = os.path.join(tempfile.mkdtemp(prefix='agent_smoke_'), 'guide.json')\n"

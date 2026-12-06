@@ -9,9 +9,14 @@ Multi-view diagnostic snapshots, rendered on the CPU (no GPU, window or scene ch
 
 Modes: CLAY (back faces tinted red), NORMAL (object normal as colour), ATTRIBUTE (a float
 attribute on a blue-to-red ramp, or a colour attribute as stored), UV_CHECKER, ISLANDS, DEPTH,
-TOON (``agent.toon.shade``: each object's toon settings, lit from ``light``).
+TOON (``agent.toon.shade``: each object's toon settings, lit from ``light``), and the diagnostic
+passes: SILHOUETTE (flat white on black, with alpha), WIREFRAME (the visible edges of faces
+only), MATCAP (view-space normals on a sphere picture, :data:`MATCAPS`) and PARTS (a colour per
+``agent.parts`` part, each numbered where most of it shows).
 Views use Blender axes: "front" looks along +Y (from -Y), "right" looks along -X (from +X),
-"top" looks down -Z, "three_quarter" is front-right at 45 degrees azimuth, 20 degrees up.
+"top" looks down -Z, "three_quarter" is front-right at 45 degrees azimuth, 20 degrees up. Any
+other view is ``"az<degrees>el<degrees>"`` (:func:`view_vectors`), and a list of views can hold
+turntable presets (:data:`TURNTABLES`).
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ from __future__ import annotations
 import importlib
 import math
 import os
+import re
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -42,24 +48,43 @@ from .skin import ROM_HUMANOID, BoneRotation, resolve_pose
 
 __all__ = (
     "BACKGROUND",
+    "DIAGNOSTIC_PASSES",
+    "MATCAPS",
     "MODES",
+    "PART_PALETTE",
     "SKIP_ATTRIBUTE",
+    "TURNTABLES",
+    "UNASSIGNED_COLOR",
     "VIEWS",
     "WIRE_MIN_EDGE_PX",
     "GBuffer",
     "MeshTables",
     "bounds",
     "compare",
+    "diagnostic_sheet",
     "expressions",
     "gbuffer",
     "multiview",
     "poses",
+    "resolve_views",
     "sheet",
     "view_matrices",
     "view_pixels",
+    "view_vectors",
 )
 
-MODES: tuple[str, ...] = ("CLAY", "NORMAL", "ATTRIBUTE", "UV_CHECKER", "ISLANDS", "DEPTH", "TOON")
+MODES: tuple[str, ...] = ("CLAY", "NORMAL", "ATTRIBUTE", "UV_CHECKER", "ISLANDS", "DEPTH", "TOON", "SILHOUETTE",
+                          "WIREFRAME", "MATCAP", "PARTS")
+#: The sphere pictures MATCAP shades with: a warm clay, a soft grey, and polished metal.
+MATCAPS: tuple[str, ...] = ("CLAY", "SOFT_GREY", "METAL")
+#: Part colours (sRGB, 0..1) by a part's number in the legend (the first is 1), repeating after the last.
+PART_PALETTE: tuple[tuple[float, float, float], ...] = (
+    (0.90, 0.30, 0.25), (0.25, 0.60, 0.90), (0.35, 0.80, 0.35), (0.95, 0.75, 0.20), (0.70, 0.40, 0.85),
+    (0.20, 0.80, 0.80), (0.95, 0.55, 0.70), (0.55, 0.40, 0.25), (0.65, 0.85, 0.20), (0.30, 0.35, 0.80),
+    (0.95, 0.50, 0.15), (0.50, 0.75, 0.60),
+)
+#: The colour of faces in no part, and of objects without parts.
+UNASSIGNED_COLOR: tuple[float, float, float] = (0.55, 0.55, 0.55)
 
 #: A boolean point attribute: points where it is true are left out of every snapshot, with the
 #: triangles and edges that touch them (an outline shell, say).
@@ -82,6 +107,17 @@ VIEWS: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]] 
 }
 
 DEFAULT_VIEWS: tuple[str, ...] = ("front", "right", "back", "left", "top", "three_quarter")
+#: Turntable presets a list of views can hold: the views round the objects 10 degrees up, every 60 or 45 degrees.
+TURNTABLES: dict[str, tuple[str, ...]] = {
+    "TURNTABLE_6": tuple(f"az{azimuth}el10" for azimuth in range(0, 360, 60)),
+    "TURNTABLE_8": tuple(f"az{azimuth}el10" for azimuth in range(0, 360, 45)),
+}
+#: The passes ``diagnostic_sheet`` draws by default, a row each.
+DIAGNOSTIC_PASSES: tuple[str, ...] = ("CLAY", "SILHOUETTE", "WIREFRAME", "MATCAP", "UV_CHECKER", "PARTS")
+_BUFFER_MODES = ("SILHOUETTE", "WIREFRAME", "MATCAP", "PARTS")  # drawn from the visibility buffer
+_ORBIT = re.compile(r"az(-?\d+(?:\.\d+)?)el(-?\d+(?:\.\d+)?)")
+_EDGE_COLOR = (235, 235, 235, 255)  # WIREFRAME's lines
+_MATCAP_LIGHT = np.array((-0.45, 0.6, 0.66)) / np.linalg.norm((-0.45, 0.6, 0.66))  # view space: toward the light
 
 #: The colour behind every view, linear RGBA (its bytes are 46, 46, 46, 255).
 BACKGROUND: tuple[float, float, float, float] = (0.18, 0.18, 0.18, 1.0)
@@ -187,11 +223,80 @@ def _names_list(kind: str, value: object, names: Iterable[str]) -> list[str]:
     return [_check_name(kind, item, known, f"{kind}s") for item in value]
 
 
+def _orbit(view: str, what: str) -> tuple[float, float] | None:
+    """An ``"az<deg>el<deg>"`` view's azimuth and elevation; None for another string."""
+    found = _ORBIT.fullmatch(view)
+    if found is None:
+        return None
+    azimuth, elevation = float(found.group(1)), float(found.group(2))
+    if not -90.0 <= elevation <= 90.0:
+        raise ValueError(f"{what}: view {view!r}: the elevation must be from -90 to 90 degrees")
+    return azimuth, elevation
+
+
+def _check_view(value: object, what: str) -> str:
+    """``value`` if it names a view; else an error naming ``what`` and the value."""
+    if not isinstance(value, str):
+        raise TypeError(f"{what}: view must be a view name, not {type(value).__name__}")
+    if value in VIEWS or _orbit(value, what) is not None:
+        return value
+    if value in TURNTABLES:
+        raise ValueError(f"{what}: {value!r} is a list of views, not one: give it where a list of views goes")
+    raise ValueError(f"{what}: unknown view {value!r}{suggest(value, [*VIEWS, *TURNTABLES])}; views: "
+                     f"{', '.join(VIEWS)}, or 'az<degrees>el<degrees>' (such as 'az45el10')")
+
+
+def view_vectors(view: str) -> tuple[Vector, Vector]:
+    """
+    A view's direction from the objects to the camera, and its up. ``view`` is a :data:`VIEWS`
+    name or ``"az<degrees>el<degrees>"``: the azimuth goes round from the front toward the right
+    (az0el0 is "front", az90el0 "right", az180el0 "back", az270el0 "left"), the elevation up from
+    level (-90 to 90; az0el90 looks straight down, as "top"). Up is +Z, or, looking straight down
+    (up), +Y (-Y), as the named views have it.
+
+    :raises ValueError: For an unknown view, or an elevation out of range (naming the view).
+    """
+    name = _check_view(view, "view")
+    if name in VIEWS:
+        direction, up = VIEWS[name]
+        return Vector(direction), Vector(up)
+    orbit = _orbit(name, "view")
+    assert orbit is not None
+    azimuth, elevation = math.radians(orbit[0]), math.radians(orbit[1])
+    parts = (math.sin(azimuth) * math.cos(elevation), -math.cos(azimuth) * math.cos(elevation), math.sin(elevation))
+    direction = Vector([0.0 if abs(v) < 1e-12 else v for v in parts])  # az90el0 is exactly "right"
+    return direction, _up_for(direction)
+
+
+def resolve_views(views: str | Sequence[str]) -> list[str]:
+    """
+    The views a ``views`` argument names, each checked: a turntable preset
+    (:data:`TURNTABLES`), or a list of views and presets, each preset expanded where it stands.
+
+    :raises TypeError: For something other than a preset or a list (one view name is not a list:
+        it would be read letter by letter).
+    :raises ValueError: For an unknown view or preset (naming it).
+    """
+    given = cast(object, views)  # callers send any JSON
+    if isinstance(given, str) and given in TURNTABLES:
+        return list(TURNTABLES[given])
+    if not isinstance(given, (list, tuple)):
+        raise TypeError(f"views must be a list of views (such as ['front']) or a turntable preset "
+                        f"({', '.join(TURNTABLES)}), not {shown(given)}")
+    items = list(cast(Sequence[object], given))
+    found: list[str] = []
+    for item in items:
+        if isinstance(item, str) and item in TURNTABLES:
+            found.extend(TURNTABLES[item])
+        else:
+            found.append(_check_view(item, "views"))
+    return found
+
+
 def _view_projection(view: str, centre: Vector, radius: float) -> tuple[Matrix, Matrix]:
     """View matrix (world to camera, camera looks down -Z) and orthographic projection."""
-    _ = _check_name("view", view, VIEWS, "view")
-    direction, up_hint = VIEWS[view]
-    return _look(Vector(direction), Vector(up_hint), centre, radius)
+    direction, up_hint = view_vectors(view)
+    return _look(direction, up_hint, centre, radius)
 
 
 def _look(direction: Vector, up_hint: Vector, centre: Vector, radius: float) -> tuple[Matrix, Matrix]:
@@ -256,6 +361,7 @@ def view_pixels(
     attribute: str | None = None,
     uv_map: str | None = None,
     light: Sequence[float] | None = None,
+    matcap: str = "CLAY",
 ) -> np.ndarray:
     """
     Render one view of the evaluated objects.
@@ -266,9 +372,13 @@ def view_pixels(
     :param light: For TOON: the direction toward the light, in world space (default: toward
         the sun the toon materials follow, as ``agent.toon.shade``). TOON draws no wire: its
         outlines are its own.
+    :param matcap: For MATCAP: one of :data:`MATCAPS`.
     :return: uint8 array of shape (size, size, 4), rows bottom first (Blender pixel order).
+        SILHOUETTE is white and opaque where the objects are, black and clear elsewhere; the other
+        diagnostic passes (WIREFRAME, MATCAP, PARTS) and TOON draw no wire.
     """
-    return _render(objects, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map, light=light)[0]
+    return _render(objects, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map, light=light,
+                   matcap=matcap)[0]
 
 
 def _render(
@@ -283,16 +393,20 @@ def _render(
     framing: Sequence[bpy.types.Object] | None = None,
     depth_out: np.ndarray | None = None,
     light: Sequence[float] | None = None,
+    matcap: str = "CLAY",
+    bounds: tuple[Vector, float] | None = None,
 ) -> tuple[np.ndarray, dict[str, float | None]]:
     """
     ``view_pixels``, and the objects whose wire was too dense to draw: name -> the median edge
     length on screen in pixels (None when not measured: more edges than the view has pixels).
     ``framing``: frame these objects' bounds instead of the drawn objects'. ``depth_out``: a
     ``size * size`` float32 array of inf to use as the depth buffer (bottom row first); it holds
-    the depth where the objects cover a pixel and stays inf elsewhere.
+    the depth where the objects cover a pixel and stays inf elsewhere. ``bounds``: frame this
+    (centre, radius) instead.
     """
     _ = _check_name("mode", mode, MODES, "mode")
-    objs, depsgraph, view_matrix, projection = _frame(objects, view, framing)
+    _ = _check_name("matcap", matcap, MATCAPS, "matcap")
+    objs, depsgraph, view_matrix, projection = _frame(objects, view, framing, bounds)
 
     depth = np.full(size * size, np.inf, dtype=np.float32) if depth_out is None else depth_out
     if depth.shape != (size * size,) or depth.dtype != np.float32:
@@ -304,6 +418,19 @@ def _render(
         np.minimum(depth, buffer.depth.ravel(), out=depth)
         shaded: np.ndarray = toon.shade(buffer) if light is None else toon.shade(buffer, light=light)
         return shaded, {}
+    if mode in _BUFFER_MODES:
+        numbers = _part_numbers(objs) if mode == "PARTS" else None
+        buffer = _draw_gbuffer(objs, depsgraph, view_matrix, projection, size,
+                               (_parts_module().PART_ATTRIBUTE,) if numbers is not None else ())
+        np.minimum(depth, buffer.depth.ravel(), out=depth)
+        if mode == "SILHOUETTE":
+            return _shade_silhouette(buffer), {}
+        if mode == "WIREFRAME":
+            return _shade_wireframe(buffer), {}
+        if mode == "MATCAP":
+            return _shade_matcap(buffer, matcap), {}
+        assert numbers is not None
+        return _shade_parts(buffer, numbers[1], size), {}
 
     color = np.empty((size, size, 4), dtype=np.uint8)
     color[:, :] = [round(c * 255) for c in _BACKGROUND]
@@ -348,12 +475,16 @@ def _render(
     return color, wire_skipped
 
 
-def _frame(objects: Iterable[bpy.types.Object | str], view: str, framing: Sequence[bpy.types.Object] | None
+def _frame(objects: Iterable[bpy.types.Object | str], view: str, framing: Sequence[bpy.types.Object] | None,
+           bounds: tuple[Vector, float] | None = None
            ) -> tuple[list[bpy.types.Object], bpy.types.Depsgraph, Matrix, Matrix]:
-    """The objects with geometry, the evaluated depsgraph, and the view and projection framing them."""
+    """
+    The objects with geometry, the evaluated depsgraph, and the view and projection framing them
+    (or ``framing``'s objects, or the sphere ``bounds``: (centre, radius)).
+    """
     objs = _resolve(objects)
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    centre, radius = _world_bounds(list(framing) if framing else objs, depsgraph)
+    centre, radius = bounds if bounds is not None else _world_bounds(list(framing) if framing else objs, depsgraph)
     view_matrix, projection = _view_projection(view, centre, radius)
     return objs, depsgraph, view_matrix, projection
 
@@ -680,7 +811,7 @@ _snapshot_counter = 0
 def multiview(
     objects: Iterable[bpy.types.Object | str],
     *,
-    views: Sequence[str] = DEFAULT_VIEWS,
+    views: str | Sequence[str] = DEFAULT_VIEWS,
     modes: Sequence[str] = ("CLAY",),
     size: int = 384,
     wire: bool = True,
@@ -688,17 +819,20 @@ def multiview(
     uv_map: str | None = None,
     filepath: str | None = None,
     light: Sequence[float] | None = None,
+    matcap: str = "CLAY",
 ) -> dict[str, Any]:
     """
     Render a contact sheet: one row per mode, one column per view, each cell ``size`` pixels.
 
     :param objects: Objects (or names); their evaluated geometry is drawn together.
-    :param views: Names from ``VIEWS``.
+    :param views: Views (``VIEWS`` names or ``"az<deg>el<deg>"``) and turntable presets
+        (:data:`TURNTABLES`), or one preset.
     :param modes: Names from ``MODES``. ATTRIBUTE needs ``attribute``.
     :param wire: Draw mesh edges on top (depth tested), except, in each view, on meshes whose
         edges are shorter than ``WIRE_MIN_EDGE_PX`` on screen (the median), or more than a cell
         has pixels: their wire would cover them, so they are drawn shaded only.
     :param light: For TOON: the direction toward the light, as ``view_pixels`` takes it.
+    :param matcap: For MATCAP: one of :data:`MATCAPS`.
     :param filepath: PNG path; default ``<bpy.app.tempdir>/agent_snapshot_<n>.png``.
     :return: {"filepath", "width", "height", "cells": [[view, mode], ...], "wire_skipped": [names],
         "wire_notes": {name: {"median_edge_px", "views_skipped": [views]}}} with cells in reading
@@ -708,7 +842,7 @@ def multiview(
     """
     global _snapshot_counter
     objs = _resolve(objects)
-    views, modes = _names_list("view", views, VIEWS), _names_list("mode", modes, MODES)
+    views, modes = resolve_views(views), _names_list("mode", modes, MODES)
     rows, cols = len(modes), len(views)
     if rows == 0 or cols == 0:
         raise ValueError("need at least one view and one mode")
@@ -719,7 +853,7 @@ def multiview(
     for r, mode in enumerate(modes):
         for c, view in enumerate(views):
             cell, skipped = _render(
-                objs, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map, light=light)
+                objs, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map, light=light, matcap=matcap)
             for name, median in skipped.items():
                 if name not in wire_skipped:
                     wire_skipped.append(name)
@@ -730,7 +864,7 @@ def multiview(
                     note["median_edge_px"] = median
             # Row 0 is the top of the picture; pixel rows are stored bottom first.
             top = (rows - 1 - r) * size
-            sheet[top:top + size, c * size:(c + 1) * size] = cell
+            sheet[top:top + size, c * size:(c + 1) * size] = _opaque(cell)
             cells.append([view, mode])
 
     if filepath is None:
@@ -745,7 +879,7 @@ def multiview(
 
 #: The keys a ``sheet`` panel may have.
 PANEL_KEYS = ("objects", "view", "mode", "label", "armature", "pose", "shape_keys", "frame", "wire", "attribute",
-              "uv_map", "light", "image")
+              "uv_map", "light", "image", "matcap")
 #: Expression sheets show at most this many shape keys.
 _MAX_EXPRESSIONS = 24
 _LABEL_COLOR = (0.95, 0.95, 0.95, 1.0)
@@ -901,13 +1035,14 @@ def sheet(panels: Sequence[Mapping[str, Any]], *, columns: int | None = None, si
     - ``image``, instead of ``objects``: a picture file (PNG, JPEG, ...) shown whole, fitted in the
       cell on the background, its values as stored; only ``label`` goes with it (default: the
       file's name);
-    - ``view`` (default ``"front"``, from ``VIEWS``) and ``mode`` (default ``"CLAY"``, from ``MODES``);
+    - ``view`` (default ``"front"``: a ``VIEWS`` name or ``"az<deg>el<deg>"``) and ``mode``
+      (default ``"CLAY"``, from ``MODES``);
     - ``label``: the text on the cell's darkened top strip (default ``"<view> <mode>"``);
     - ``armature`` with ``pose``: bone rotations as ``skin.resolve_pose`` takes them (local Euler
       degrees or anatomical motions), or a name from ``skin.ROM_HUMANOID``; other bones go to rest;
     - ``shape_keys``: ``{name: value}`` on the panel's objects;
     - ``frame``: the scene frame;
-    - ``wire`` (default False), ``attribute``, ``uv_map`` and ``light``, as for ``multiview``.
+    - ``wire`` (default False), ``attribute``, ``uv_map``, ``light`` and ``matcap``, as for ``multiview``.
 
     Pose, shape keys and frame are applied for their panel only and put back exactly afterwards.
 
@@ -951,14 +1086,15 @@ def _render_panels(panels: Sequence[Mapping[str, Any]], cell_size: int, framing:
         if "objects" not in panel:
             raise ValueError(f"{what} has no objects")
         objs = _objects_of(panel["objects"], f"{what}: objects")
-        view = _check_name("view", panel.get("view", "front"), VIEWS, what)
+        view = _check_view(panel.get("view", "front"), what)
         mode = _check_name("mode", panel.get("mode", "CLAY"), MODES, what)
         label = str(panel.get("label", f"{view} {mode}"))
         with _panel_state(panel, objs, what):
             pixels, _skipped = _render(objs, view, mode, size=cell_size, wire=bool(panel.get("wire", False)),
                                        attribute=panel.get("attribute"), uv_map=panel.get("uv_map"),
-                                       framing=framing, light=panel.get("light"))
-        cells.append(_label_cell(pixels, label, cell_size))
+                                       framing=framing, light=panel.get("light"),
+                                       matcap=panel.get("matcap", "CLAY"))
+        cells.append(_label_cell(_opaque(pixels), label, cell_size))
         labels.append(label)
     return cells, labels
 
@@ -1018,7 +1154,7 @@ def poses(mesh_obj: bpy.types.Object | str | Sequence[bpy.types.Object | str], a
     """
     objects = _objects_of(mesh_obj, "mesh_obj")
     rig = _objects_of(armature_obj, "armature_obj")[0]
-    views = _names_list("view", views, VIEWS)
+    views = resolve_views(views)
     chosen = ROM_HUMANOID if poses is None else poses
     if not chosen:
         raise ValueError("poses is empty")
@@ -1092,7 +1228,7 @@ def compare(before: bpy.types.Object | str | Sequence[bpy.types.Object | str],
     second = _objects_of(after, "after")
     if len(cast("Sequence[object]", labels)) != 2:
         raise ValueError(f"labels must be two strings, not {labels!r}")
-    views = _names_list("view", views, VIEWS)
+    views = resolve_views(views)
     if not views:
         raise ValueError("views is empty")
     cell_size = _check_size(size)
@@ -1100,3 +1236,298 @@ def compare(before: bpy.types.Object | str | Sequence[bpy.types.Object | str],
               for objects, label in ((first, labels[0]), (second, labels[1])) for view in views]
     cells, names = _render_panels(panels, cell_size, [*first, *second])
     return _assemble(cells, len(views), cell_size, None, filepath, names)
+
+
+# --- Diagnostic passes ---------------------------------------------------------------------------
+
+
+def _opaque(pixels: np.ndarray) -> np.ndarray:
+    """A rendered cell with every pixel opaque: on a sheet, SILHOUETTE's clear black shows as black."""
+    out = np.array(pixels, dtype=np.uint8, copy=True)
+    out[..., 3] = 255
+    return out
+
+
+def _filled(shape: tuple[int, ...]) -> npt.NDArray[np.uint8]:
+    out = np.empty((*shape, 4), dtype=np.uint8)
+    out[...] = [round(c * 255) for c in _BACKGROUND]
+    return out
+
+
+def _shade_silhouette(buffer: GBuffer) -> npt.NDArray[np.uint8]:
+    """White and opaque where anything is drawn, black and clear elsewhere."""
+    out = np.zeros((*buffer.tri.shape, 4), dtype=np.uint8)
+    out[buffer.tri >= 0] = 255
+    return out
+
+
+def _shade_wireframe(buffer: GBuffer) -> npt.NDArray[np.uint8]:
+    """
+    The edges of the faces drawn, on the background: a pixel is on an edge where its neighbour
+    to the right or below shows another face (of any object) or nothing. Only what is in front is
+    drawn, so hidden edges are not; a face's own triangulation is not an edge.
+    """
+    key = np.full(buffer.tri.shape, -1, dtype=np.int64)
+    for index, tables in enumerate(buffer.meshes):
+        mask = buffer.mask(index)
+        if mask.any():
+            key[mask] = (index << 32) | tables.tri_faces[buffer.tri[mask]].astype(np.int64)
+    drawn = key >= 0
+    edge = np.zeros(key.shape, dtype=np.bool_)
+    across = key[:, 1:] != key[:, :-1]
+    edge[:, :-1] |= across & drawn[:, :-1]
+    edge[:, 1:] |= across & drawn[:, 1:] & ~drawn[:, :-1]  # a face's left side, with nothing left of it
+    down = key[1:] != key[:-1]
+    edge[:-1] |= down & drawn[:-1]
+    edge[1:] |= down & drawn[1:] & ~drawn[:-1]
+    out = _filled(key.shape)
+    out[edge] = _EDGE_COLOR
+    return out
+
+
+def _matcap_rgb(normals: npt.NDArray[np.float64], matcap: str) -> npt.NDArray[np.float64]:
+    """The sphere picture ``matcap`` at view-space unit normals (x right, y up, z toward the camera), 0..1."""
+    lit = normals @ _MATCAP_LIGHT
+    if matcap == "CLAY":
+        rim = (1.0 - np.clip(normals[:, 2], 0.0, 1.0)) ** 3
+        shade = 0.22 + 0.78 * np.clip(lit, 0.0, 1.0)
+        rgb = np.array((0.78, 0.60, 0.48))[None, :] * shade[:, None] + 0.18 * rim[:, None]
+    elif matcap == "SOFT_GREY":
+        wrap = np.clip((lit + 0.6) / 1.6, 0.0, 1.0)
+        rgb = np.repeat((0.12 + 0.7 * wrap)[:, None], 3, axis=1)
+    else:  # METAL: a bright sky over a dark ground, reflected, and a tight highlight
+        reflected = 2.0 * normals[:, 2:3] * normals - np.array((0.0, 0.0, 1.0))
+        up = reflected[:, 1]
+        environment = np.where(up > 0.0, 0.55 + 0.4 * up, 0.08 + 0.12 * (1.0 + up))
+        highlight = np.clip(reflected @ _MATCAP_LIGHT, 0.0, 1.0) ** 60
+        rgb = environment[:, None] * np.array((0.78, 0.80, 0.86))[None, :] + highlight[:, None]
+    return np.clip(rgb, 0.0, 1.0)
+
+
+def _shade_matcap(buffer: GBuffer, matcap: str) -> npt.NDArray[np.uint8]:
+    """Each pixel's normal (custom normals included), turned into view space, looked up on ``matcap``."""
+    normals = np.full((*buffer.tri.shape, 3), np.nan)
+    to_view = np.array(buffer.view_matrix.to_3x3(), dtype=np.float64)
+    for index, tables in enumerate(buffer.meshes):
+        mask = buffer.mask(index)
+        if not mask.any():
+            continue
+        try:
+            to_world = np.linalg.inv(tables.matrix_world[:3, :3]).T  # normals turn by the inverse transpose
+        except np.linalg.LinAlgError:
+            continue  # a scale of 0 flattens it: no normal to show
+        corner = tables.corner_normals.astype(np.float64) @ (to_view @ to_world).T
+        normals[mask] = buffer.corner_values(index, corner)[mask]
+    shown_at = np.isfinite(normals).all(axis=2)
+    found = normals[shown_at]
+    found /= np.maximum(np.linalg.norm(found, axis=1, keepdims=True), 1e-12)
+    found[found[:, 2] < 0.0] *= -1.0  # a back face shows its other side
+    out = _filled(buffer.tri.shape)
+    out[shown_at, :3] = np.round(_matcap_rgb(found, matcap) * 255.0).astype(np.uint8)
+    return out
+
+
+def _parts_module() -> Any:
+    """``agent.parts``, loaded when first needed: it imports modules that import this one."""
+    return importlib.import_module(".parts", __package__)
+
+
+def _part_numbers(objs: Sequence[bpy.types.Object]) -> tuple[dict[str, int], list[dict[int, int]], list[str]]:
+    """
+    The legend (each part name's number, from 1, in the order of the objects and then of their
+    part ids; a name on several objects has one number), each object's part id -> number, and
+    the objects drawn without parts.
+    """
+    parts = _parts_module()
+    legend: dict[str, int] = {}
+    numbers: list[dict[int, int]] = []
+    bare: list[str] = []
+    for obj in objs:
+        if obj.type != 'MESH' or not parts.has_parts(obj):
+            numbers.append({})
+            bare.append(obj.name)
+            continue
+        found: dict[int, int] = {}
+        for part in sorted(parts.summary(obj)["parts"], key=lambda p: int(p["id"])):
+            found[int(part["id"])] = legend.setdefault(str(part["name"]), len(legend) + 1)
+        numbers.append(found)
+    return legend, numbers, bare
+
+
+def _largest_region(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
+    """The largest 4-connected region of ``mask``: each pixel takes the least index around it, jumping on, until still."""
+    height, width = mask.shape
+    outside = height * width
+    label = np.where(mask, np.arange(outside, dtype=np.int64).reshape(height, width), outside)
+    while True:
+        least = label.copy()
+        least[:, 1:] = np.minimum(least[:, 1:], np.where(mask[:, 1:], label[:, :-1], outside))
+        least[:, :-1] = np.minimum(least[:, :-1], np.where(mask[:, :-1], label[:, 1:], outside))
+        least[1:] = np.minimum(least[1:], np.where(mask[1:], label[:-1], outside))
+        least[:-1] = np.minimum(least[:-1], np.where(mask[:-1], label[1:], outside))
+        flat = least.ravel()
+        inside = flat < outside
+        flat[inside] = flat[flat[inside]]  # a label's own label is no larger: jump to it
+        if np.array_equal(least, label):
+            break
+        label = least
+    sizes = np.bincount(label[mask])
+    return mask & (label == int(np.argmax(sizes)))
+
+
+def _deepest(region: npt.NDArray[np.bool_]) -> tuple[int, int]:
+    """The (row, column) of ``region`` furthest in from its edge (the last left as it is worn away), nearest its middle."""
+    core = region
+    while True:
+        worn = core.copy()
+        worn[1:] &= core[:-1]
+        worn[:-1] &= core[1:]
+        worn[:, 1:] &= core[:, :-1]
+        worn[:, :-1] &= core[:, 1:]
+        worn[[0, -1], :] = False
+        worn[:, [0, -1]] = False
+        if not worn.any():
+            break
+        core = worn
+    rows, cols = np.nonzero(core)
+    nearest = int(np.argmin((rows - rows.mean()) ** 2 + (cols - cols.mean()) ** 2))
+    return int(rows[nearest]), int(cols[nearest])
+
+
+def _tag(cell: npt.NDArray[np.float32], label: str, row: int, col: int, size_px: int) -> npt.NDArray[np.float32]:
+    """``cell`` (top row first) with ``label`` in white on a dark shadow, centred on (row, col)."""
+    scratch = np.zeros((math.ceil(size_px * 1.6), size_px * len(label) + 8, 4), dtype=np.float32)
+    drawn = _image_text(scratch, label, (2, 0), origin="TOP", size_px=size_px, color=(1.0, 1.0, 1.0, 1.0))
+    rows, cols = np.nonzero(drawn[..., 3] > 0.0)
+    if not len(rows):
+        return cell
+    x = col - (int(cols.max()) - int(cols.min()) + 1) // 2 - (int(cols.min()) - 2)
+    y = row - (int(rows.max()) - int(rows.min()) + 1) // 2 - int(rows.min())
+    cell = _image_text(cell, label, (x + 1, y + 1), origin="TOP", size_px=size_px, color=(0.0, 0.0, 0.0, 0.9))
+    return _image_text(cell, label, (x, y), origin="TOP", size_px=size_px, color=(1.0, 1.0, 1.0, 1.0))
+
+
+def _shade_parts(buffer: GBuffer, numbers: Sequence[Mapping[int, int]], size: int) -> npt.NDArray[np.uint8]:
+    """Each part's colour by its legend number, the unassigned colour for no part, and each number on its part."""
+    attribute = _parts_module().PART_ATTRIBUTE
+    number = np.full(buffer.tri.shape, -1, dtype=np.int64)
+    for index, lookup in enumerate(numbers):
+        mask = buffer.mask(index)
+        values = buffer.attribute(index, attribute) if lookup else None
+        if values is None:
+            number[mask] = 0
+            continue
+        ids = np.nan_to_num(values[mask], nan=0.0).astype(np.int64)
+        keys = np.array(sorted(lookup), dtype=np.int64)
+        place = np.clip(np.searchsorted(keys, ids), 0, len(keys) - 1)
+        known = keys[place] == ids
+        number[mask] = np.where(known, np.array([lookup[int(k)] for k in keys], dtype=np.int64)[place], 0)
+    most = int(number.max(initial=0))
+    colours = np.array([UNASSIGNED_COLOR] + [PART_PALETTE[(n - 1) % len(PART_PALETTE)] for n in range(1, most + 1)])
+    out = _filled(number.shape)
+    drawn = number >= 0
+    out[drawn, :3] = np.round(colours[number[drawn]] * 255.0).astype(np.uint8)
+    top = number[::-1]
+    cell = out[::-1].astype(np.float32) / 255.0
+    size_px = max(9, round(size / 16))
+    for each in range(1, most + 1):
+        if (top == each).any():
+            row, col = _deepest(_largest_region(top == each))
+            cell = _tag(cell, str(each), row, col, size_px)
+    return np.round(np.clip(cell, 0.0, 1.0) * 255.0).astype(np.uint8)[::-1].copy()
+
+
+def _part_bounds(objs: Sequence[bpy.types.Object], part: object) -> tuple[Vector, float]:
+    """The sphere round the evaluated faces of the part named ``part`` on any of the objects."""
+    if not isinstance(part, str) or not part:
+        raise TypeError(f"part must be a part's name, not {shown(part)}")
+    parts = _parts_module()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    points: list[npt.NDArray[np.float64]] = []
+    known: set[str] = set()
+    for obj in objs:
+        if obj.type != 'MESH' or not parts.has_parts(obj):
+            continue
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        if mesh is None:
+            continue
+        try:
+            names = cast("list[str | None]", parts.labels(obj, mesh=mesh, strict=False))
+            known.update(name for name in names if name)
+            chosen = np.array([name == part for name in names], dtype=np.bool_)
+            if not chosen.any():
+                continue
+            totals = np.zeros(len(mesh.polygons), dtype=np.int64)
+            mesh.polygons.foreach_get("loop_total", totals)
+            corner_verts = np.zeros(len(mesh.loops), dtype=np.int64)
+            mesh.loops.foreach_get("vertex_index", corner_verts)
+            co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
+            mesh.vertices.foreach_get("co", co)
+            verts = np.unique(corner_verts[np.repeat(chosen, totals)])
+            world = np.array(evaluated.matrix_world, dtype=np.float64)
+            points.append(co.reshape(-1, 3)[verts] @ world[:3, :3].T + world[:3, 3])
+        finally:
+            evaluated.to_mesh_clear()
+    if not points:
+        raise ValueError(f"part {part!r}: no object drawn has it{suggest(part, sorted(known))}; parts: "
+                         f"{', '.join(sorted(known)) or 'none'}")
+    every = np.concatenate(points)
+    low, high = Vector(every.min(axis=0).tolist()), Vector(every.max(axis=0).tolist())
+    return (low + high) * 0.5, max((high - low).length * 0.5, 1e-6)
+
+
+@returns("filepath", "width", "height", "views", "passes", "legend", "notes")
+def diagnostic_sheet(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *,
+                     views: str | Sequence[str] = "TURNTABLE_8", passes: Sequence[str] = DIAGNOSTIC_PASSES,
+                     size: int = 256, part: str | None = None, matcap: str = "CLAY",
+                     filepath: str | None = None) -> dict[str, Any]:
+    """
+    The sheet a critic reads: one row per pass, one column per view, each cell labelled
+    ``"<view> <pass>"``, with the PARTS legend above when PARTS is drawn. The scene is not changed.
+
+    :param objects: Objects (or names) drawn together.
+    :param views: Views and turntable presets, or one preset (default 8 round the objects, 10
+        degrees up).
+    :param passes: Modes, a row each (:data:`DIAGNOSTIC_PASSES` by default; any of ``MODES`` but
+        ATTRIBUTE, which needs an attribute: draw that with ``multiview``).
+    :param size: Pixels per cell side.
+    :param part: A part's name: every cell is framed on that part's faces (a close-up).
+    :param matcap: The MATCAP picture: one of :data:`MATCAPS`.
+    :param filepath: PNG path; default ``<bpy.app.tempdir>/agent_sheet_<n>.png``.
+    :return: ``filepath``, ``width``, ``height``, ``views`` and ``passes`` (as drawn, presets
+        expanded), ``legend`` ({number: part name}, the numbers PARTS tags its parts with) and
+        ``notes`` (with PARTS: the objects drawn without parts, in the unassigned colour).
+    :raises ValueError: For an unknown view, pass, matcap or part (naming it).
+    """
+    objs = _resolve(_objects_of(objects, "objects"))
+    names = resolve_views(views)
+    if not names:
+        raise ValueError("views is empty")
+    given = cast(object, passes)  # callers send any JSON
+    if isinstance(given, str) or not isinstance(given, (list, tuple)):
+        raise TypeError(f"passes must be a list of modes (such as ['CLAY']), not {shown(given)}")
+    rows = [_check_name("mode", item, MODES, "passes") for item in cast(Sequence[object], given)]
+    if not rows:
+        raise ValueError("passes is empty")
+    if "ATTRIBUTE" in rows:
+        raise ValueError("passes: ATTRIBUTE needs an attribute to draw; draw it with multiview(attribute=...)")
+    cell = _check_size(size)
+    look = _check_name("matcap", matcap, MATCAPS, "matcap")
+    framed = None if part is None else _part_bounds(objs, part)
+    legend, _numbers, bare = _part_numbers(objs)
+    cells: list[npt.NDArray[np.float32]] = []
+    labels: list[str] = []
+    for mode in rows:
+        for view in names:
+            pixels, _skipped = _render(objs, view, mode, size=cell, wire=False, attribute=None, uv_map=None,
+                                       matcap=look, bounds=framed)
+            label = f"{view} {mode}"
+            cells.append(_label_cell(_opaque(pixels), label, cell))
+            labels.append(label)
+    drawn_parts = "PARTS" in rows
+    title = "parts: " + "   ".join(f"{n} {name}" for name, n in legend.items()) if drawn_parts and legend else None
+    written = _assemble(cells, len(names), cell, title, filepath, labels)
+    notes = [f"{name} has no parts: drawn in the unassigned colour" for name in bare] if drawn_parts else []
+    return {"filepath": written["filepath"], "width": written["width"], "height": written["height"], "views": names,
+            "passes": rows, "legend": {n: name for name, n in legend.items()}, "notes": notes}

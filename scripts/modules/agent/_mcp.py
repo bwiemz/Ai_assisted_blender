@@ -37,6 +37,7 @@ __all__ = (
     "api_reference",
     "build_node_tree",
     "checkpoint",
+    "diagnostic_sheet",
     "image_framing",
     "library_search",
     "mesh_health",
@@ -121,9 +122,11 @@ def snapshot(
     wire: bool = True,
     attribute: str | None = None,
     uv_map: str | None = None,
+    matcap: str = "CLAY",
 ) -> dict[str, Any]:
     """
-    A contact sheet (one row per mode, one column per view) as base64 PNG.
+    A contact sheet (one row per mode, one column per view) as base64 PNG. Views are
+    ``agent.snapshot`` views (names or ``"az<deg>el<deg>"``) and turntable presets.
 
     :return: {"png_base64", "width", "height", "cells": [[view, mode], ...], "wire_skipped",
         "wire_notes"}: ``wire_skipped`` names the objects drawn without their wire in some view,
@@ -132,7 +135,8 @@ def snapshot(
         pixels. ``wire_notes`` gives each one's ``median_edge_px`` (the shortest over those
         views; None when not measured) and ``views_skipped``.
     """
-    objects, views, modes = _names("objects", objects), _names("views", views), _names("modes", modes)
+    objects, modes = _names("objects", objects), _names("modes", modes)
+    views = _snapshot.resolve_views(_names("views", views))
     if not objects:
         raise ValueError("objects is empty; give at least one object name")
     if size < 32:
@@ -147,7 +151,7 @@ def snapshot(
     path = Path(name)
     try:
         info = _snapshot.multiview(resolved, views=views, modes=modes, size=size, wire=wire,
-                                   attribute=attribute, uv_map=uv_map, filepath=str(path))
+                                   attribute=attribute, uv_map=uv_map, filepath=str(path), matcap=matcap)
         png = path.read_bytes()
     finally:
         path.unlink(missing_ok=True)
@@ -159,6 +163,45 @@ def snapshot(
         "wire_skipped": info["wire_skipped"],
         "wire_notes": info["wire_notes"],
     }
+
+
+def diagnostic_sheet(
+    objects: Sequence[str],
+    *,
+    views: str | Sequence[str] = "TURNTABLE_8",
+    passes: Sequence[str] = _snapshot.DIAGNOSTIC_PASSES,
+    size: int = 256,
+    part: str | None = None,
+    matcap: str = "CLAY",
+) -> dict[str, Any]:
+    """
+    ``agent.snapshot.diagnostic_sheet`` of ``objects`` (one row per pass, one column per view,
+    labelled; part numbers in the PARTS row) as base64 PNG.
+
+    :return: {"png_base64", "width", "height", "views", "passes", "legend": {number: part name},
+        "notes"}.
+    """
+    objects, passes = _names("objects", objects), _names("passes", passes)
+    views = _snapshot.resolve_views(_names("views", views))
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    if size < 32:
+        raise ValueError(f"size {size} is too small (minimum 32)")
+    if max(1, len(views)) * max(1, len(passes)) * size * size > _MAX_SHEET_PIXELS:
+        raise ValueError(f"{len(passes)} passes x {len(views)} views at {size} px exceeds {_MAX_SHEET_PIXELS} "
+                         "pixels; lower size or ask for fewer views or passes")
+    resolved = [resolve_object(name) for name in objects]
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_diagnostic_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        info = _snapshot.diagnostic_sheet(resolved, views=views, passes=passes, size=size, part=part, matcap=matcap,
+                                          filepath=str(path))
+        png = path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+    return {"png_base64": base64.b64encode(png).decode("ascii"), "width": info["width"], "height": info["height"],
+            "views": info["views"], "passes": info["passes"], "legend": info["legend"], "notes": info["notes"]}
 
 
 def qa_sheet(

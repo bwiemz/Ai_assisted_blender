@@ -23,8 +23,13 @@ from blmcp.tools_helpers import bridge_process
 from blmcp.tools_helpers.agent_call import call_agent
 from blmcp.tools_helpers.environment import get_connection_params
 
-View = Literal["front", "back", "right", "left", "top", "bottom", "three_quarter"]
-Mode = Literal["CLAY", "NORMAL", "ATTRIBUTE", "UV_CHECKER", "ISLANDS", "DEPTH"]
+#: A view: "front", "back", "right", "left", "top", "bottom", "three_quarter", or "az<deg>el<deg>"
+#: (azimuth round from the front toward the right: az90el0 is "right"; elevation up, -90 to 90);
+#: in a list, also a turntable preset, "TURNTABLE_6" or "TURNTABLE_8" (every 60 or 45 degrees, 10 up).
+View = str
+Mode = Literal["CLAY", "NORMAL", "ATTRIBUTE", "UV_CHECKER", "ISLANDS", "DEPTH", "SILHOUETTE", "WIREFRAME", "MATCAP",
+               "PARTS"]
+Matcap = Literal["CLAY", "SOFT_GREY", "METAL"]
 TreeType = Literal["ShaderNodeTree", "GeometryNodeTree", "CompositorNodeTree", "TextureNodeTree"]
 
 
@@ -73,24 +78,30 @@ def register(mcp: FastMCP) -> None:
         wire: bool = True,
         attribute: str | None = None,
         uv_map: str | None = None,
+        matcap: Matcap = "CLAY",
     ) -> list[Image | str]:
         """
         Render a contact sheet of the objects' evaluated geometry (CPU, no window needed).
 
         Layout: one row per mode (top to bottom, in the order given), one column per view
         (left to right). Default views: front, right, back, left, top, three_quarter; default
-        mode: CLAY. Views use Blender axes (front looks along +Y).
+        mode: CLAY. Views use Blender axes (front looks along +Y); any other view is
+        "az<deg>el<deg>" (az90el0 is right), and "TURNTABLE_6" / "TURNTABLE_8" stand for 6 or 8
+        views round the objects, 10 degrees up.
 
         Modes: CLAY (back faces tinted red: flipped normals show up), NORMAL (object normal
         as colour), ATTRIBUTE (``attribute``: float on a blue-to-red ramp, or a colour
-        attribute), UV_CHECKER (``uv_map``), ISLANDS (one colour per mesh island), DEPTH.
+        attribute), UV_CHECKER (``uv_map``), ISLANDS (one colour per mesh island), DEPTH,
+        SILHOUETTE (white on black), WIREFRAME (visible face edges only), MATCAP (normals on a
+        sphere picture: ``matcap`` CLAY, SOFT_GREY or METAL), PARTS (a colour per agent.parts
+        part; agent_diagnostic_sheet also gives their legend).
         ``wire`` draws edges at partial opacity, except on a mesh whose median edge is under
         4 px on screen in a view (or that has more edges than a cell has pixels): the wire would
         cover it, so it is drawn shaded only, and a JSON note follows the image (``wire_skipped``,
         and per object ``median_edge_px`` and ``views_skipped``). At most 4 Mpixel in total.
         """
         args: dict[str, object] = {"objects": objects, "size": size, "wire": wire,
-                                   "attribute": attribute, "uv_map": uv_map}
+                                   "attribute": attribute, "uv_map": uv_map, "matcap": matcap}
         if views:
             args["views"] = list(views)
         if modes:
@@ -100,6 +111,34 @@ def register(mcp: FastMCP) -> None:
         if not result.get("wire_skipped"):
             return [image]
         return [image, json.dumps({"wire_skipped": result["wire_skipped"], "wire_notes": result.get("wire_notes")})]
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Diagnostic Sheet", readOnlyHint=True),
+              structured_output=False)
+    def agent_diagnostic_sheet(
+        objects: list[str],
+        views: list[View] | None = None,
+        passes: list[Mode] | None = None,
+        size: int = 256,
+        part: str | None = None,
+    ) -> list[Image | str]:
+        """
+        The sheet to judge an asset by (CPU render, no window needed), then its numbers as JSON.
+
+        Rows are passes (default CLAY, SILHOUETTE, WIREFRAME, MATCAP, UV_CHECKER, PARTS), columns
+        views (default TURNTABLE_8: 8 views round the objects, 10 degrees up), each cell labelled
+        "<view> <pass>". PARTS colours each agent.parts part and writes its number where most of it
+        shows; the JSON's ``legend`` maps those numbers to part names, so a critique can name the
+        exact part, and ``notes`` lists objects drawn without parts. ``part``: frame every cell on
+        that part (a close-up). Views as for agent_snapshot. At most 4 Mpixel in total.
+        """
+        args: dict[str, object] = {"objects": objects, "size": size, "part": part}
+        if views:
+            args["views"] = list(views)
+        if passes:
+            args["passes"] = list(passes)
+        result = _as_dict(call_agent("diagnostic_sheet", args))
+        png = base64.b64decode(str(result.pop("png_base64")))
+        return [Image(data=png, format="png"), json.dumps(result)]
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: QA Sheet", readOnlyHint=True), structured_output=False)
     def agent_qa_sheet(
