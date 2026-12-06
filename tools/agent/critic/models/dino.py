@@ -17,7 +17,8 @@ from typing import Any, cast
 import numpy as np
 import numpy.typing as npt
 
-__all__ = ("ALWAYS_ADVISORY", "MODEL", "NEAREST", "PASSES", "WORST", "embed", "load", "score", "unload")
+__all__ = ("ALWAYS_ADVISORY", "MODEL", "NEAREST", "PASSES", "WORST", "embed", "load", "open_model", "score",
+           "unload")
 
 MODEL = "facebook/dinov2-base"
 ALWAYS_ADVISORY = False
@@ -31,15 +32,23 @@ _BATCH = 16
 _held: dict[str, Any] = {}
 
 
-def load() -> None:
-    """Read the pinned weights onto the GPU (or the CPU)."""
+def open_model() -> dict[str, Any]:
+    """
+    The pinned weights on the GPU (or the CPU), as ``{"model", "device"}``: for another backend
+    (``taste``) to hold its own copy and pass to :func:`embed` as ``held``.
+    """
     from transformers import AutoModel
 
     from ._common import device, snapshot
 
     model = cast(Any, AutoModel.from_pretrained(str(snapshot(MODEL)), local_files_only=True))
-    _held["device"] = device()
-    _held["model"] = model.eval().to(_held["device"])
+    found = device()
+    return {"device": found, "model": model.eval().to(found)}
+
+
+def load() -> None:
+    """Read the pinned weights onto the GPU (or the CPU)."""
+    _held.update(open_model())
 
 
 def unload() -> None:
@@ -47,10 +56,11 @@ def unload() -> None:
     _held.clear()
 
 
-def embed(paths: Sequence[str]) -> npt.NDArray[np.float32]:
+def embed(paths: Sequence[str], held: Mapping[str, Any] | None = None) -> npt.NDArray[np.float32]:
     """
     Unit CLS embeddings of the panels at ``paths``, a row each.
 
+    :param held: The weights :func:`open_model` gave, else those :func:`load` read.
     :raises RuntimeError: When the model is not loaded.
     :raises ValueError: For an image that cannot be read.
     """
@@ -59,7 +69,8 @@ def embed(paths: Sequence[str]) -> npt.NDArray[np.float32]:
 
     from ._common import normalized, rgb, square
 
-    model = _held.get("model")
+    using = _held if held is None else held
+    model = using.get("model")
     if model is None:
         raise RuntimeError("dino is not loaded")
     rows: list[npt.NDArray[np.float32]] = []
@@ -67,7 +78,7 @@ def embed(paths: Sequence[str]) -> npt.NDArray[np.float32]:
         batch = np.stack([normalized(square(rgb(path), 256, 224, Image.Resampling.BICUBIC), _MEAN, _STD)
                           for path in paths[start:start + _BATCH]])
         with torch.inference_mode():
-            found = model(pixel_values=torch.from_numpy(batch).to(_held["device"])).pooler_output
+            found = model(pixel_values=torch.from_numpy(batch).to(using["device"])).pooler_output
         rows.append(found.float().cpu().numpy())
     vectors = np.concatenate(rows) if rows else np.zeros((0, 768), np.float32)
     return (vectors / np.linalg.norm(vectors, axis=1, keepdims=True)).astype(np.float32)

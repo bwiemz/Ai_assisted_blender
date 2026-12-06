@@ -914,7 +914,9 @@ def unit_encoder_plan(checks: Checks) -> None:
             (["reward3d"], ["CLAY"], ["front", "az90el10"], True,
              (["CLAY", "TOON"], ["front", "az90el10", "az0el10", "az180el10", "az270el10"])),  # az90el10 once
             (["reward3d", "siglip"], None, "TURNTABLE_6", False,
-             (["CLAY", "SILHOUETTE", "TOON"], ["TURNTABLE_6", *turntable]))):
+             (["CLAY", "SILHOUETTE", "TOON"], ["TURNTABLE_6", *turntable])),
+            (["taste"], None, ["front"], True, (["CLAY", "SILHOUETTE"], ["front"])),
+            (["taste"], ["SILHOUETTE"], ["front"], False, (["SILHOUETTE", "TOON", "CLAY"], ["front"]))):  # CLAY too
         found = plan(models, passes, views, lookdev)
         said = f"encoder panels for {models} with {passes}, {views} and lookdev {lookdev}: {expected}"
         checks.check(found == expected, f"{said} (got {found})")

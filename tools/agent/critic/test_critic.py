@@ -56,6 +56,15 @@ def have(model_id: str) -> bool:
     return True
 
 
+def have_torch() -> bool:
+    """Whether this Python has torch (the critic venv does)."""
+    try:
+        import torch  # noqa: F401  # pyright: ignore[reportUnusedImport]
+    except ImportError:
+        return False
+    return True
+
+
 def draw(path: Path, kind: str, turn: int = 0) -> str:
     """A synthetic render on a transparent background: a red ``cube`` (``turn`` quarter turns
     shade its faces differently), a green ``tree`` or ``noise``."""
@@ -464,6 +473,130 @@ class CriticTest(unittest.TestCase):
         missing = client.score(same[:3], ["reward3d"], "a red cube", port=worker.port)
         self.assertIn("az270el10", missing["error"])  # all four views are needed
         self.assertIn("text", client.score(same, ["reward3d"], port=worker.port)["error"])
+
+    def planted(self, n: int = 100, dims: int = 32, *, source: str = "triage", seed: int = 3,
+                pairs: int = 0) -> tuple[dict[str, Any], Any]:
+        """
+        ``n`` assets with synthetic features and a planted direction: those on its positive side
+        labelled ACCEPT, the rest REJECT (``source`` ``implicit``: as promoted and regenerated),
+        and ``pairs`` pairs won by the asset further along it. Returns the features and the direction.
+        """
+        import numpy as np
+        from agent_labels import add_label, add_pair, connect
+
+        rng = np.random.default_rng(seed)
+        direction = rng.normal(size=dims)
+        found = {f"asset{index:03d}": rng.normal(size=dims).astype(np.float32) for index in range(n)}
+        conn = connect()
+        try:
+            for asset, vector in found.items():
+                good = float(vector @ direction) > 0.0
+                event = None if source != "implicit" else ("promoted" if good else "regenerated")
+                _ = add_label(conn, asset, "ACCEPT" if good else "REJECT", source=source, event=event)
+            names = list(found)
+            for _index in range(pairs):
+                a, b = rng.choice(len(names), size=2, replace=False)
+                first, second = names[int(a)], names[int(b)]
+                winner = "A" if float(found[first] @ direction) > float(found[second] @ direction) else "B"
+                _ = add_pair(conn, first, second, winner)
+        finally:
+            conn.close()
+        return found, direction
+
+    @unittest.skipUnless(have_torch(), "needs torch (the critic venv)")
+    def test_train_refuses_below_minimum(self) -> None:
+        import taste
+
+        found, _direction = self.planted(3)
+        refused = taste.train(features=found)
+        self.assertFalse(refused["trained"])
+        self.assertEqual((refused["explicit"], refused["min_labels"]), (3, 80))
+        self.assertIn("min_labels", refused["reason"])
+        self.assertFalse((self.labels / "taste").exists())  # nothing saved
+        with self.assertRaisesRegex(ValueError, "min_labels"):
+            _ = taste.train(min_labels=-1, features=found)
+        with self.assertRaisesRegex(ValueError, "folds"):
+            _ = taste.train(folds=1, features=found)
+
+    @unittest.skipUnless(have_torch(), "needs torch (the critic venv)")
+    def test_train_separates_synthetic(self) -> None:
+        import numpy as np
+        import taste
+
+        found, direction = self.planted(100, pairs=150)
+        trained = taste.train(features=found)
+        self.assertTrue(trained["trained"], trained)
+        self.assertEqual((trained["explicit"], trained["labels"], trained["pairs"]), (100, 100, 150))
+        self.assertGreaterEqual(trained["auc"], 0.9)
+        self.assertGreaterEqual(trained["pair_accuracy"], 0.8)
+        path = Path(trained["path"])
+        self.assertEqual(path.parent, self.labels / "taste")
+        self.assertRegex(path.name, r"^\d{4}-\d{2}-\d{2}\.pt$")
+        critic = taste.read(path)
+        self.assertEqual((critic.auc, critic.pair_accuracy), (trained["auc"], trained["pair_accuracy"]))
+        names = list(found)
+        p = critic.p_accept(np.stack([found[name] for name in names]))
+        good = np.array([float(found[name] @ direction) > 0.0 for name in names])
+        self.assertGreater(float(p[good].mean()), 0.7)
+        self.assertLess(float(p[~good].mean()), 0.3)
+        ranked = critic.rank(np.stack([found[name] for name in names]))
+        self.assertGreater(float(np.corrcoef(ranked, [found[name] @ direction for name in names])[0, 1]), 0.8)
+        again = taste.train(features=found)
+        self.assertEqual(again["auc"], trained["auc"])  # seeded: the same folds and fits
+
+    @unittest.skipUnless(have_torch(), "needs torch (the critic venv)")
+    def test_implicit_weighting(self) -> None:
+        import numpy as np
+        import taste
+
+        found, _direction = self.planted(100, source="implicit")
+        refused = taste.train(features=found)
+        self.assertEqual(refused["explicit"], 0)  # implicit labels do not count towards min_labels
+        implicit = taste.read(Path(taste.train(min_labels=0, features=found)["path"]))
+        (self.labels / "labels.sqlite").unlink()  # the same labels, marked explicit
+        _ = self.planted(100, source="panel")
+        explicit = taste.read(Path(taste.train(min_labels=0, features=found)["path"]))
+        vectors = np.stack(list(found.values()))
+        moved = {name: float(np.abs(critic.p_accept(vectors) - 0.5).mean())
+                 for name, critic in (("implicit", implicit), ("explicit", explicit))}
+        self.assertLess(moved["implicit"], moved["explicit"])  # weighted 0.5: less evidence
+
+    @unittest.skipUnless(have("facebook/dinov2-base") and have("google/siglip2-base-patch16-224"),
+                         "needs the critic venv and the DINOv2 and SigLIP 2 weights")
+    def test_taste_from_sheets(self) -> None:
+        import taste
+        from agent_labels import add_label, add_sheet, connect
+
+        def sheet(kind: str, turn: int) -> dict[str, str]:
+            folder = self.labels / "sheets" / f"{kind}{turn}"
+            folder.mkdir(parents=True)
+            image = draw(folder / "front.png", kind, turn)
+            panels = [{"path": "front.png", "view": "front", "pass": name} for name in ("CLAY", "TOON")]
+            _ = (folder / "panels.json").write_text(json.dumps({"panels": panels}), encoding="utf-8")
+            return {"path": image, "folder": str(folder)}
+
+        conn = connect()
+        try:
+            for turn in range(4):
+                for kind, verdict in (("cube", "ACCEPT"), ("tree" if turn % 2 else "noise", "REJECT")):
+                    made = sheet(kind, turn)
+                    _ = add_sheet(conn, f"{kind}{turn}", made["folder"], kind="panels")
+                    _ = add_label(conn, f"{kind}{turn}", verdict, source="panel")
+        finally:
+            conn.close()
+        trained = taste.train(min_labels=8, folds=2)
+        self.assertTrue(trained["trained"], trained)
+        self.assertEqual((trained["explicit"], trained["assets"]), (8, 8))
+        self.assertEqual(len(list((self.labels / "taste" / "features").glob("*.npz"))), 8)  # cached per sheet
+        with mock.patch.object(taste, "encoders", side_effect=AssertionError("the cache was not used")):
+            self.assertEqual(taste.train(min_labels=8, folds=2)["auc"], trained["auc"])
+        worker = self.worker("--mode", "RESIDENT")
+        scored = {kind: client.score([{"path": draw(self.folder / f"{kind}.png", kind), "view": "front", "pass": name}
+                                      for name in ("CLAY", "TOON")], ["taste"], port=worker.port)
+                  for kind in ("cube", "tree")}
+        self.assertEqual(list(scored["cube"]["scores"]["taste"]), ["asset"], scored)  # one value for the asset
+        self.assertGreater(scored["cube"]["scores"]["taste"]["asset"], scored["tree"]["scores"]["taste"]["asset"])
+        self.assertIs(scored["cube"]["advisory"]["taste"], True)  # until calibrated
 
     def test_binds_localhost_only(self) -> None:
         worker = self.worker("--mode", "RESIDENT")
