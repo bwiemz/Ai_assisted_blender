@@ -28,6 +28,8 @@ REQUIRED = ("eye_tilt", "eye_size", "eye_spacing", "eye_height", "brow_ridge", "
             "cheekbone_height", "jaw_taper", "jaw_width", "chin_length", "nose_profile", "nose_length", "nose_bridge",
             "mouth_width", "lip_fullness", "head_size", "head_width", "ear_size", "neck_length", "neck_width",
             "shoulder_width", "chest", "waist", "hips", "arm_length", "leg_length", "torso_length")
+#: The stored keys whose extremes press the source's touching toes harder (MPFB's data).
+TOES_PRESSED = ("build_height", "build_height_low")
 GROUPS = ("face", "eye", "brow", "nose", "mouth", "jaw", "cheek", "ear", "head", "neck", "torso", "arm", "leg", "build")
 
 
@@ -229,8 +231,9 @@ class HeroSlidersTest(unittest.TestCase):
 
     def test_extremes_no_self_intersection(self) -> None:
         """No key at its least or its most adds a self-intersecting face pair to the rest pose's
-        (the closed lips press together and the toes touch in the source meshes), except between
-        the toes of one foot, which MPFB's height targets press together harder."""
+        (the closed lips press together and the toes touch in the source meshes), except that
+        MPFB's height targets (stored, not authored here) press the toes of one foot together
+        harder."""
         obj = self.obj
         keys = mesh_of(obj).shape_keys
         assert keys is not None
@@ -243,7 +246,7 @@ class HeroSlidersTest(unittest.TestCase):
                 for value in (low, high):
                     block.value = value
                     new = {(a, b) for a, b in intersecting_pairs(obj) - rest
-                           if not any(a in foot and b in foot for foot in feet)}
+                           if name not in TOES_PRESSED or not any(a in foot and b in foot for foot in feet)}
                     if new:
                         added[f"{name}={value:g}"] = len(new)
             finally:

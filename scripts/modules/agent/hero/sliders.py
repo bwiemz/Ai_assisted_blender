@@ -254,6 +254,7 @@ def _library() -> tuple[_Entry, ...]:
     return entries
 
 
+@returns(dynamic=True)
 def ranges() -> dict[str, tuple[float, float]]:
     """Every slider of the library (a ``PAIR`` key as its ``_L`` and ``_R``) with its range, in order."""
     return {name: (entry.low, entry.high) for entry in _library() for name in entry.keys}
@@ -529,6 +530,7 @@ def _library_blocks(obj: bpy.types.Object) -> dict[str, bpy.types.ShapeKey]:
     return blocks
 
 
+@returns(dynamic=True)
 def get(obj: bpy.types.Object) -> dict[str, float]:
     """
     Every slider's value on ``obj``, by name in the library's order.
