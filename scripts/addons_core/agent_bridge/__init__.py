@@ -7,7 +7,8 @@ BlenderAgent MCP bridge: the socket server that BlenderAgent's MCP server talks 
 
 Forked from Blender Lab's MCP add-on. It listens on port 9877 (the stock add-on uses 9876) so
 the custom build and the stock Blender can both be connected at once, and it can roll a request
-back when the request asks for a checkpoint.
+back when the request asks for a checkpoint. Its Asset review panel (``labels_panel``) gives
+explicit verdicts on assets for BlenderAgent's label store.
 """
 
 bl_info = {
@@ -35,6 +36,7 @@ from bpy.props import (
 )  # pylint: disable=import-error
 
 from . import mcp_to_blender_server
+from . import labels_panel
 
 _PORT_MIN = 1024
 _PORT_MAX = 65535
@@ -198,6 +200,15 @@ class _BlenderMCPPreferences(bpy.types.AddonPreferences):  # type: ignore[misc]
         update=_update_timer_interval_idle_delay,
     )
 
+    export_dir: StringProperty(  # type: ignore[valid-type]
+        name="Export Folder",
+        description=(
+            "Where the Asset review panel's Approve & Export to UE5 writes each asset,\n"
+            "in a folder named after the asset"
+        ),
+        subtype="DIR_PATH",
+    )
+
     def draw(self, context: bpy.types.Context) -> None:
         del context
         layout = self.layout
@@ -209,6 +220,7 @@ class _BlenderMCPPreferences(bpy.types.AddonPreferences):  # type: ignore[misc]
         layout.prop(self, "timer_interval_idle")
         layout.prop(self, "timer_interval_idle_delay")
         layout.prop(self, "use_log")
+        layout.prop(self, "export_dir")
 
         if mcp_to_blender_server.is_running():
             layout.operator("agent_bridge.server_stop", icon="CANCEL")
@@ -329,6 +341,7 @@ _classes = (
     _BlenderMCPPreferences,
     _AGENT_BRIDGE_OT_server_start,
     _AGENT_BRIDGE_OT_server_stop,
+    *labels_panel.classes,
 )
 
 

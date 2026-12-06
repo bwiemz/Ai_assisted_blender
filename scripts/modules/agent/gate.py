@@ -27,7 +27,8 @@ failed check fails the asset.
 
 Everything is measured in world space on the evaluated meshes (modifiers applied, toon outlines
 left out), so a parented, rotated or scaled asset measures as it shows. Results go to the label
-store (``agent_labels``) under the asset's id.
+store (``agent_labels``) under the asset's id; :func:`record_implicit` records there what the
+pipeline did with an asset (promoted it, regenerated it, or kept a polish that beat it).
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ __all__ = (
     "asset_of",
     "calibrate",
     "check",
+    "record_implicit",
     "tag_asset",
 )
 
@@ -787,3 +789,46 @@ def tag_asset(objects: bpy.types.Object | Sequence[bpy.types.Object], *, tier: s
         root["agent_kind"] = sort
         root["agent_asset_id"] = asset
     return asset
+
+
+_IMPLICIT_VERDICTS = {"promoted": "ACCEPT", "regenerated": "REJECT"}
+
+
+@returns("asset_id", "event", "table", "id", "weight")
+def record_implicit(asset_id: str, event: str, *, pair: str | None = None) -> dict[str, Any]:
+    """
+    Record what the pipeline did with an asset as an implicit label, weighted below an explicit
+    verdict's 1.0 (``agent_labels.IMPLICIT_WEIGHT``): a ``promoted`` asset gets an ``ACCEPT``
+    label, a ``regenerated`` one a ``REJECT`` label, and a ``polish_win`` (the polished
+    ``asset_id`` beat the version it came from) a pair, ``asset_id`` the winner over ``pair``.
+
+    :param asset_id: The asset's id.
+    :param event: ``promoted``, ``regenerated`` or ``polish_win``.
+    :param pair: For ``polish_win`` only: the id of the version it beat.
+    :return: ``asset_id``, ``event``, ``table`` (``labels`` or ``pairs``), the row's ``id`` and
+        its ``weight``.
+    """
+    if not isinstance(cast(object, asset_id), str) or not asset_id:
+        raise TypeError(f"asset_id must be a non-empty string, not {shown(asset_id)}")
+    happened = _choice(event, "event", tuple(agent_labels.IMPLICIT_WEIGHT))
+    if happened == "polish_win":
+        if not isinstance(cast(object, pair), str) or not pair:
+            raise ValueError(f"pair must name the version a polish_win beat, not {shown(pair)}")
+        if pair == asset_id:
+            raise ValueError(f"pair must be another version than asset_id {asset_id!r}")
+    elif pair is not None:
+        raise ValueError(f"pair is only for polish_win, not {happened}")
+    conn = agent_labels.connect()
+    try:
+        if happened == "polish_win":
+            table = "pairs"
+            row = agent_labels.add_pair(conn, asset_id, cast(str, pair), "A", consistent=True, source="implicit",
+                                        event=happened)
+        else:
+            table = "labels"
+            row = agent_labels.add_label(conn, asset_id, _IMPLICIT_VERDICTS[happened], source="implicit",
+                                         event=happened)
+    finally:
+        conn.close()
+    return {"asset_id": asset_id, "event": happened, "table": table, "id": row,
+            "weight": agent_labels.IMPLICIT_WEIGHT[happened]}
