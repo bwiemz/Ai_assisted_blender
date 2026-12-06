@@ -1,0 +1,570 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+Gate 1: the deterministic checks an asset must pass for its tier (``T1`` heroes, ``T2`` set
+pieces, ``T3`` filler) and kind, before anything learned looks at it. They are hard gates: a
+failed check fails the asset.
+
+- ``manifold``: boundary and non-manifold edges (cards, such as hair cards, decals and foliage,
+  are exempt, and vegetation wholly);
+- ``normals``: edges whose faces wind against each other, and the share of back faces a ray sees
+  in each of the clay views (:data:`CLAY_VIEWS`, cards left out);
+- ``scale``: an object scale an engine would mishandle (``agent.export.checks``' ``SCALE_*``);
+- ``uv_overlap``: the share of faces whose UVs overlap (allowed on an object whose
+  ``obj["agent_uv_mirrored"]`` says its UVs are mirrored on purpose);
+- ``texel_spread``: the area-weighted 95th over 5th percentile of texel density, per object;
+- ``size``: a character's height; each door's clear opening in buildings and modular pieces
+  against the character height;
+- ``triangles``: the triangle count against the tier's and kind's budget (:data:`DEFAULT_BUDGETS`).
+
+Everything is measured in world space on the evaluated meshes (modifiers applied, toon outlines
+left out), so a parented, rotated or scaled asset measures as it shows. Results go to the label
+store (``agent_labels``) under the asset's id.
+"""
+
+from __future__ import annotations
+
+__all__ = (
+    "CLAY_VIEWS",
+    "DEFAULT_BUDGETS",
+    "DEFAULT_THRESHOLDS",
+    "KINDS",
+    "TIERS",
+    "check",
+    "tag_asset",
+)
+
+import json
+import math
+from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass
+from typing import Any, cast
+
+import agent_labels
+import bpy
+import numpy as np
+import numpy.typing as npt
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+
+from ._numbers import number, shown, whole
+from ._outline import outline_off
+from ._result import returns
+from ._seams import components
+from .export.checks import check as export_check
+from .health import report as health_report
+from .parts import has_parts, summary
+from .parts import labels as part_labels
+from .snapshot import DEFAULT_VIEWS, VIEWS
+from .uv import texel_density
+
+#: The asset tiers: ``T1`` heroes, ``T2`` set pieces, ``T3`` filler.
+TIERS: tuple[str, ...] = ("T1", "T2", "T3")
+#: The asset kinds.
+KINDS: tuple[str, ...] = ("character", "weapon", "prop", "modular", "building", "vegetation", "terrain")
+#: Triangles (least, most) per (tier, kind); a pair not listed has no budget.
+DEFAULT_BUDGETS: dict[tuple[str, str], tuple[int, int]] = {
+    ("T1", "character"): (20_000, 150_000),
+    ("T1", "weapon"): (2_000, 40_000),
+    ("T2", "modular"): (50, 20_000),
+    ("T2", "building"): (500, 60_000),
+    ("T2", "prop"): (300, 15_000),
+    ("T3", "prop"): (20, 3_000),
+    ("T3", "vegetation"): (20, 8_000),
+}
+#: Each threshold's default. ``character_height`` and ``triangles`` (which defaults to the budget)
+#: are (least, most); ``door_height`` is a multiple of the character height; the rest are the
+#: most a check allows, except ``door_width`` (metres), the least.
+DEFAULT_THRESHOLDS: dict[str, float | tuple[float, float]] = {
+    "manifold": 0.0,
+    "normals": 0.0,
+    "back_faces": 0.005,
+    "scale": 0.0,
+    "uv_overlap": 0.005,
+    "texel_spread": 2.0,
+    "character_height": (1.2, 2.4),
+    "door_height": 1.15,
+    "door_width": 0.8,
+}
+#: The views ``normals`` looks for back faces from (``agent.snapshot`` views).
+CLAY_VIEWS: tuple[str, ...] = DEFAULT_VIEWS
+
+_GATE = "G1"
+_RANGES = ("character_height", "triangles")
+_CARD_PARTS = ("hair", "leaves", "blade", "decal", "card")  # part names (and their name_* forms) that are cards
+_CARD_RECORDS = ("agent_decal", "agent_foliage", "agent_card")  # an object holding one is a card throughout
+_DOOR_KINDS = ("building", "modular")
+_RAYS = 64  # rays across each clay view, each way
+_REACH = 0.25  # metres either side of a door's frame along its normal that its passage is probed
+_NUDGE = 1e-4  # metres a ray steps past a face it ignores
+
+Floats = npt.NDArray[np.float64]
+Ints = npt.NDArray[np.int64]
+Bools = npt.NDArray[np.bool_]
+
+
+# ---------------------------------------------------------------------------------------------
+# Arguments
+
+
+def _choice(value: object, arg: str, choices: Sequence[str]) -> str:
+    if not isinstance(value, str) or value not in choices:
+        raise ValueError(f"{arg} must be one of {', '.join(choices)}, not {shown(value)}")
+    return value
+
+
+def _given(objects: object) -> list[bpy.types.Object]:
+    if isinstance(objects, bpy.types.Object):
+        return [objects]
+    if isinstance(objects, (str, bytes)) or not isinstance(objects, Sequence):
+        raise TypeError(f"objects must be an object or a list of objects, not {shown(objects)}")
+    given = list(objects)
+    for index, item in enumerate(given):
+        if not isinstance(item, bpy.types.Object):
+            raise TypeError(f"objects[{index}] must be an object, not {shown(item)}")
+    if not given:
+        raise ValueError("objects must hold at least one object")
+    return cast(list[bpy.types.Object], given)
+
+
+def _asset_objects(objects: object) -> tuple[list[bpy.types.Object], list[bpy.types.Object]]:
+    """The asset's objects (those given and their descendants) and its roots."""
+    given = _given(objects)
+    every: dict[str, bpy.types.Object] = {}
+    for obj in given:
+        for each in (obj, *obj.children_recursive):
+            every.setdefault(each.name, each)
+    roots = [obj for obj in given if obj.parent is None or obj.parent.name not in every]
+    return list(every.values()), roots or given[:1]
+
+
+def _meshes(objects: Sequence[bpy.types.Object]) -> list[bpy.types.Object]:
+    meshes = [obj for obj in objects if obj.type == 'MESH']
+    if not meshes:
+        raise ValueError(f"objects: {', '.join(repr(o.name) for o in objects)} hold no mesh object")
+    for obj in meshes:
+        if obj.mode == 'EDIT':
+            raise ValueError(f"objects: {obj.name!r} is in Edit mode, whose changes live in a separate copy; "
+                             "switch to Object mode")
+    return meshes
+
+
+def _limits(given: object, conn: Any, tier: str, kind: str) -> dict[str, Any]:
+    """Each threshold: ``given`` first, then the label store's for this tier and kind, then the default."""
+    if given is None:
+        given = {}
+    if not isinstance(given, Mapping):
+        raise TypeError(f"thresholds must map check names to values, or be None, not {shown(given)}")
+    known = (*DEFAULT_THRESHOLDS, "triangles")
+    limits: dict[str, Any] = {}
+    for key, value in cast(Mapping[object, object], given).items():
+        if not isinstance(key, str) or key not in known:
+            raise ValueError(f"thresholds: {shown(key)} is no threshold; thresholds: {', '.join(known)}")
+        if key in _RANGES:
+            if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or len(value) != 2:
+                raise TypeError(f"thresholds[{key!r}] must be (least, most), not {shown(value)}")
+            low, high = (number(v, f"thresholds[{key!r}]", low=0.0) for v in value)
+            if high < low:
+                raise ValueError(f"thresholds[{key!r}]: the most ({high:g}) is under the least ({low:g})")
+            limits[key] = (low, high)
+        else:
+            limits[key] = number(value, f"thresholds[{key!r}]", low=0.0)
+    for key, default in DEFAULT_THRESHOLDS.items():
+        if key not in limits:
+            stored = None if key in _RANGES else agent_labels.threshold(conn, _GATE, key, tier=tier, kind=kind)
+            limits[key] = default if stored is None else stored
+    return limits
+
+
+# ---------------------------------------------------------------------------------------------
+# The evaluated asset
+
+
+@dataclass
+class _Shape:
+    """One object's evaluated mesh, world space, with what the checks need of its faces."""
+
+    obj: bpy.types.Object
+    positions: Floats  # vertices x 3
+    tris: Ints  # triangles x 3: vertices
+    tri_face: Ints  # triangles: their face
+    faces: int
+    open_edges: int  # boundary and non-manifold edges, cards' left out
+    card: Bools  # faces: a card's
+    door: Bools  # faces: a door's own (a leaf that opens: not in the way)
+    door_frame: Bools  # faces: a door's frame (measured, and in the way)
+
+
+def _named(name: str | None, stems: Sequence[str]) -> bool:
+    return name is not None and any(name == stem or name.startswith(f"{stem}_") for stem in stems)
+
+
+def _kit_kind(obj: bpy.types.Object) -> str | None:
+    raw: object = obj.get("agent_kit")
+    if not isinstance(raw, str):
+        return None
+    try:
+        record: object = json.loads(raw)
+    except ValueError:
+        return None
+    kind = cast(Mapping[str, object], record).get("kind") if isinstance(record, Mapping) else None
+    return kind if isinstance(kind, str) else None
+
+
+def _shape(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph) -> _Shape:
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    assert mesh is not None
+    try:
+        faces, verts = len(mesh.polygons), len(mesh.vertices)
+        co = np.zeros(verts * 3, dtype=np.float64)
+        mesh.vertices.foreach_get("co", co)
+        m = np.array(evaluated.matrix_world, dtype=np.float64)
+        positions = co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+        mesh.calc_loop_triangles()
+        tris = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get("vertices", tris)
+        tri_face = np.zeros(len(mesh.loop_triangles), dtype=np.int32)
+        mesh.loop_triangles.foreach_get("polygon_index", tri_face)
+        totals = np.zeros(faces, dtype=np.int64)
+        mesh.polygons.foreach_get("loop_total", totals)
+        corner_edges = np.zeros(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("edge_index", corner_edges)
+        names = part_labels(obj, mesh=mesh, strict=False) if has_parts(obj) else [None] * faces
+    finally:
+        evaluated.to_mesh_clear()
+    door_kinds = {p["name"] for p in summary(obj)["parts"] if p["kind"] == "door"} if has_parts(obj) else set()
+    whole_card = any(obj.get(record) is not None for record in _CARD_RECORDS)
+    card = np.array([whole_card or _named(n, _CARD_PARTS) for n in names], dtype=np.bool_)
+    door = np.array([_named(n, ("door",)) for n in names], dtype=np.bool_)
+    framed = _kit_kind(obj) == "WALL_DOOR"
+    door_frame = np.array([(framed and _named(n, ("frame",))) or (n in door_kinds and not _named(n, ("door",)))
+                           for n in names], dtype=np.bool_)
+    corner_face = np.repeat(np.arange(faces, dtype=np.int64), totals)
+    edge_count = max(int(corner_edges.max(initial=-1)) + 1, 0)
+    uses = np.bincount(corner_edges, minlength=edge_count)
+    card_uses = np.bincount(corner_edges, weights=card[corner_face].astype(np.float64), minlength=edge_count)
+    open_edges = int((((uses == 1) | (uses > 2)) & (card_uses < uses)).sum())
+    return _Shape(obj, positions, tris.reshape(-1, 3).astype(np.int64), tri_face.astype(np.int64), faces,
+                  open_edges, card, door, door_frame)
+
+
+@dataclass
+class _Scene:
+    """Every shape's triangles in one ray tree, and what each triangle is."""
+
+    tree: BVHTree
+    positions: Floats
+    tris: Ints
+    card: Bools  # triangles
+    door: Bools
+    door_frame: Bools
+
+
+def _scene(shapes: Sequence[_Shape]) -> _Scene:
+    offsets = np.cumsum([0, *(len(s.positions) for s in shapes)])
+    positions = np.concatenate([s.positions for s in shapes])
+    tris = np.concatenate([s.tris + offsets[k] for k, s in enumerate(shapes)])
+    card = np.concatenate([s.card[s.tri_face] for s in shapes])
+    door = np.concatenate([s.door[s.tri_face] for s in shapes])
+    door_frame = np.concatenate([s.door_frame[s.tri_face] for s in shapes])
+    tree = BVHTree.FromPolygons(positions.tolist(), tris.tolist())
+    return _Scene(tree, positions, tris, card, door, door_frame)
+
+
+def _cast(tree: BVHTree, origin: Floats, direction: Floats, reach: float, skip: Bools, *,
+          fronts_only: bool) -> tuple[float, int, bool] | None:
+    """
+    The first face along a ray that ``skip`` does not name (and that faces the ray, with
+    ``fronts_only``): its distance, triangle and whether it faces away. None for none.
+    """
+    point, travelled = Vector(origin.tolist()), 0.0
+    way = Vector(direction.tolist())
+    for _ in range(64):
+        hit, normal, index, distance = tree.ray_cast(point, way, reach - travelled)
+        if hit is None or index is None or normal is None or distance is None:
+            return None
+        travelled += distance + _NUDGE
+        back = normal.dot(way) > 0.0
+        if not skip[index] and not (fronts_only and back):
+            return travelled - _NUDGE, index, back
+        point = hit + way * _NUDGE
+        if travelled >= reach:
+            return None
+    return None
+
+
+# ---------------------------------------------------------------------------------------------
+# Checks
+
+
+def _entry(name: str, passed: bool | None, value: float | None, threshold: Any, *, view: str | None = None,
+           region: str | None = None, **detail: Any) -> dict[str, Any]:
+    return {"gate": _GATE, "name": name, "passed": passed, "value": value, "threshold": threshold, "view": view,
+            "region": region, "detail": detail}
+
+
+def _back_faces(scene: _Scene, limit: float, kind: str) -> list[dict[str, Any]]:
+    """Each clay view's share of back faces among the faces rays from it meet first."""
+    positions = scene.positions
+    found: list[dict[str, Any]] = []
+    for view in CLAY_VIEWS:
+        toward, up_hint = (np.asarray(v, dtype=np.float64) for v in VIEWS[view])
+        toward /= np.linalg.norm(toward)
+        across = np.cross(up_hint, toward)
+        across /= np.linalg.norm(across)
+        up = np.cross(toward, across)
+        depth = positions @ toward
+        a, b = positions @ across, positions @ up
+        reach = float(depth.max() - depth.min()) + 2.0
+        hits = backs = 0
+        for p in np.linspace(a.min(), a.max(), _RAYS + 2)[1:-1]:
+            for q in np.linspace(b.min(), b.max(), _RAYS + 2)[1:-1]:
+                origin = p * across + q * up + (float(depth.max()) + 1.0) * toward
+                hit = _cast(scene.tree, origin, -toward, reach, scene.card, fronts_only=False)
+                if hit is not None:
+                    hits += 1
+                    backs += hit[2]
+        share = backs / hits if hits else None
+        if kind == "vegetation":
+            found.append(_entry("normals", None, share, limit, view=view, reason="vegetation is exempt"))
+        else:
+            found.append(_entry("normals", None if share is None else share <= limit, share, limit, view=view,
+                                rays=hits))
+    return found
+
+
+def _clusters(scene: _Scene) -> list[Ints]:
+    """The triangles of each door: door and door-frame triangles joined through shared vertices, then
+    joined again where their bounds meet."""
+    measured = np.flatnonzero(scene.door | scene.door_frame)
+    if not measured.size:
+        return []
+    tris = scene.tris[measured]
+    count = len(scene.positions)
+    roots = components(count, np.concatenate((tris[:, 0], tris[:, 1])), np.concatenate((tris[:, 1], tris[:, 2])))
+    labels = np.unique(roots[tris[:, 0]], return_inverse=True)[1].ravel()
+    groups = [measured[labels == k] for k in range(int(labels.max()) + 1)]
+    merged = True
+    while merged and len(groups) > 1:
+        merged = False
+        bounds = [(scene.positions[scene.tris[g]].reshape(-1, 3).min(axis=0) - 0.01,
+                   scene.positions[scene.tris[g]].reshape(-1, 3).max(axis=0) + 0.01) for g in groups]
+        for i in range(len(groups)):
+            for j in range(i + 1, len(groups)):
+                if np.all(bounds[i][0] <= bounds[j][1]) and np.all(bounds[j][0] <= bounds[i][1]):
+                    groups[i] = np.concatenate((groups[i], groups.pop(j)))
+                    merged = True
+                    break
+            if merged:
+                break
+    return groups
+
+
+def _doors(scene: _Scene, character_height: float, limits: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Each door's clear height and width: the least free span found across its passage."""
+    need_height = float(limits["door_height"]) * character_height
+    need_width = float(limits["door_width"])
+    skip = scene.door | scene.card  # a door's leaf opens; cards are not walls
+    up = np.array((0.0, 0.0, 1.0))
+    found: list[dict[str, Any]] = []
+    for k, group in enumerate(_clusters(scene)):
+        points = scene.positions[scene.tris[group]].reshape(-1, 3)
+        flat = points[:, :2] - points[:, :2].mean(axis=0)
+        values, vectors = np.linalg.eigh(flat.T @ flat)
+        if values[-1] <= 0.0:
+            continue
+        along = np.array((vectors[0, -1], vectors[1, -1], 0.0))
+        normal = np.array((-along[1], along[0], 0.0))
+        s, t, z = points @ along, points @ normal, points[:, 2]
+        middle, half = (float(s.min()) + float(s.max())) / 2.0, (float(s.max()) - float(s.min())) / 2.0
+        centre_t, half_t = (float(t.min()) + float(t.max())) / 2.0, (float(t.max()) - float(t.min())) / 2.0
+        floor = float(z.min())
+        # Across the frame's own depth finely (a stepped profile reaches in by bands), and beyond it.
+        beyond = np.array((0.05, 0.15, _REACH))
+        depths = np.concatenate((centre_t - half_t - beyond, centre_t + np.linspace(-half_t, half_t, 11),
+                                 centre_t + half_t + beyond))
+        reach = 1e4
+        heights: list[float] = []
+        for depth in depths:
+            for offset in (-0.25, 0.0, 0.25):
+                origin = (middle + offset * half) * along + float(depth) * normal + (floor + 0.01) * up
+                hit = _cast(scene.tree, origin, up, reach, skip, fronts_only=True)
+                heights.append(math.inf if hit is None else hit[0] + 0.01)
+        height = min(heights)
+        span = min(height, need_height)
+        widths: list[float] = []
+        for depth in depths:
+            for share in (0.1, 0.5, 0.9):
+                origin = middle * along + float(depth) * normal + (floor + share * span) * up
+                sides = [_cast(scene.tree, origin, way, reach, skip, fronts_only=True) for way in (along, -along)]
+                widths.append(math.inf if None in sides else sum(cast(tuple[float, int, bool], h)[0] for h in sides))
+        width = min(widths)
+        passed = height >= need_height and width >= need_width
+        shown_height = float(height) if np.isfinite(height) else None  # None: open above
+        found.append(_entry("size", passed, shown_height, need_height, region="door", opening=k, height=shown_height,
+                            width=float(width) if np.isfinite(width) else None, min_width=need_width))
+    return found
+
+
+def _size(scene: _Scene, kind: str, character_height: float, limits: Mapping[str, Any]) -> list[dict[str, Any]]:
+    positions = scene.positions
+    height = float(positions[:, 2].max() - positions[:, 2].min())
+    if kind == "character":
+        low, high = limits["character_height"]
+        return [_entry("size", low <= height <= high, height, [low, high])]
+    if kind in _DOOR_KINDS:
+        doors = _doors(scene, character_height, limits)
+        if doors:
+            return doors
+        return [_entry("size", None, height, None, reason="no door or door frame parts")]
+    return [_entry("size", None, height, None, reason=f"no size rule for {kind}")]
+
+
+def _uv_checks(meshes: Sequence[bpy.types.Object], reports: Sequence[Mapping[str, Any]], texture_size: int,
+               limits: Mapping[str, Any]) -> list[dict[str, Any]]:
+    overlapping = faces = 0
+    mirrored: list[str] = []
+    spreads: dict[str, float] = {}
+    for obj, report in zip(meshes, reports, strict=True):
+        found = report.get("uv")
+        if not found:
+            continue
+        if obj.get("agent_uv_mirrored"):
+            mirrored.append(obj.name)
+        else:
+            overlapping += int(found["overlapping_faces"])
+            faces += int(report["faces"])
+        density = texel_density(obj, texture_size)
+        if density["p5"] and density["p95"] is not None:
+            spreads[obj.name] = float(density["p95"]) / float(density["p5"])
+    limit = float(limits["uv_overlap"])
+    share = overlapping / faces if faces else None
+    overlap = _entry("uv_overlap", None if share is None else share <= limit, share, limit,
+                     overlapping_faces=overlapping, mirrored=mirrored)
+    spread_limit = float(limits["texel_spread"])
+    worst = max(spreads.values()) if spreads else None
+    spread = _entry("texel_spread", None if worst is None else worst <= spread_limit, worst, spread_limit,
+                    per_object=spreads)
+    return [overlap, spread]
+
+
+def _store_row(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """A check as a ``gate_results`` row: a (least, most) threshold stored as the bound nearer its value."""
+    limit = entry["threshold"]
+    if isinstance(limit, list):
+        low, high = cast(list[float], limit)
+        value = entry["value"]
+        limit = low if value is None or abs(value - low) <= abs(value - high) else high
+    return {"gate": entry["gate"], "check": entry["name"], "view": entry["view"], "region": entry["region"],
+            "value": entry["value"], "threshold": limit, "passed": entry["passed"], "advisory": False}
+
+
+def _asset_key(roots: Sequence[bpy.types.Object]) -> str:
+    return f"{bpy.data.filepath or '<unsaved>'}|{','.join(sorted(o.name for o in roots))}"
+
+
+@returns("passed", "tier", "kind", "checks", "advisory",
+         nested={"checks": ("gate", "name", "passed", "value", "threshold", "view", "region", "detail")})
+def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kind: str, *, texture_size: int = 2048,
+          character_height: float = 1.8, concept: Mapping[str, Any] | None = None,
+          thresholds: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """
+    Run Gate 1 on an asset: ``objects`` and their descendants (the meshes among them are checked).
+    The results go to the label store's ``gate_results`` under the asset's id (the roots'
+    ``agent_asset_id`` from :func:`tag_asset`, else one made from the file and the roots' names).
+
+    :param tier: ``T1``, ``T2`` or ``T3`` (:data:`TIERS`).
+    :param kind: What the asset is (:data:`KINDS`): it picks the budget and the size rule.
+    :param texture_size: The texture size texel density is measured at, in pixels.
+    :param character_height: The height (m) doors must let through, at ``door_height`` times it.
+    :param concept: Concept masks for the silhouette check (not yet: it must be None).
+    :param thresholds: Overrides of :data:`DEFAULT_THRESHOLDS` (and ``triangles``: (least, most)).
+        Without one, a threshold the label store holds for this tier and kind wins over the default.
+    :return: ``passed`` (no check failed: one that could not measure, ``passed`` None, does not
+        fail), ``tier``, ``kind``, ``checks`` (``{"gate": "G1", "name", "passed", "value",
+        "threshold", "view", "region", "detail"}`` each) and ``advisory`` (learned scores: none yet).
+    :raises ValueError: For a bad tier, kind, size or threshold, or objects holding no mesh.
+    """
+    every, roots = _asset_objects(objects)
+    level = _choice(tier, "tier", TIERS)
+    sort = _choice(kind, "kind", KINDS)
+    size = whole(texture_size, "texture_size", low=1)
+    tallest = number(character_height, "character_height", low=0.0, above=True)
+    if concept is not None:
+        raise ValueError("concept: the silhouette check against concept views is not built yet; pass None")
+    meshes = _meshes(every)
+    conn = agent_labels.connect()
+    try:
+        limits = _limits(thresholds, conn, level, sort)
+        budget = limits.get("triangles", DEFAULT_BUDGETS.get((level, sort)))
+        with ExitStack() as cleanup:
+            for obj in meshes:
+                _ = outline_off(obj, cleanup)  # a render effect, not the mesh
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            shapes = [_shape(obj, depsgraph) for obj in meshes]
+        reports = [health_report(obj, self_intersections=False) for obj in meshes]
+        scene = _scene(shapes)
+        checks: list[dict[str, Any]] = []
+        open_edges = sum(s.open_edges for s in shapes)
+        manifold = float(limits["manifold"])
+        checks.append(_entry("manifold", None, open_edges, manifold, reason="vegetation is exempt") if sort == "vegetation"
+                      else _entry("manifold", open_edges <= manifold, open_edges, manifold))
+        winding = sum(int(r["inconsistent_winding_edges"]) for r in reports)
+        checks.append(_entry("normals", winding <= float(limits["normals"]), winding, float(limits["normals"])))
+        checks += _back_faces(scene, float(limits["back_faces"]), sort)
+        scaled = sorted({issue.object for issue in export_check(meshes) if issue.code.startswith("SCALE_")})
+        checks.append(_entry("scale", len(scaled) <= float(limits["scale"]), len(scaled), float(limits["scale"]),
+                             objects=scaled))
+        checks += _uv_checks(meshes, reports, size, limits)
+        checks += _size(scene, sort, tallest, limits)
+        triangles = int(sum(len(s.tris) for s in shapes))
+        if budget is None:
+            checks.append(_entry("triangles", None, triangles, None, reason=f"no budget for {level} {sort}"))
+        else:
+            low, high = budget
+            checks.append(_entry("triangles", low <= triangles <= high, triangles, [low, high]))
+        asset = next((str(r["agent_asset_id"]) for r in roots if r.get("agent_asset_id")), None) \
+            or agent_labels.asset_id(_asset_key(roots))
+        _ = agent_labels.add_asset(conn, asset, name=", ".join(r.name for r in roots), source="blender", tier=level,
+                                   kind=sort)
+        _ = agent_labels.add_gate_results(conn, asset, [_store_row(c) for c in checks])
+    finally:
+        conn.close()
+    return {"passed": all(c["passed"] is not False for c in checks), "tier": level, "kind": sort, "checks": checks,
+            "advisory": []}
+
+
+def tag_asset(objects: bpy.types.Object | Sequence[bpy.types.Object], *, tier: str, kind: str,
+              asset_id: str | None = None) -> str:
+    """
+    Mark ``objects`` (with their descendants) as one asset: its root objects get ``agent_tier``,
+    ``agent_kind`` and ``agent_asset_id``, and the label store records it.
+
+    :param tier: ``T1``, ``T2`` or ``T3``.
+    :param kind: One of :data:`KINDS`.
+    :param asset_id: The id to give it; None makes one from the file and the roots' names.
+    :return: The asset's id.
+    """
+    _every, roots = _asset_objects(objects)
+    level = _choice(tier, "tier", TIERS)
+    sort = _choice(kind, "kind", KINDS)
+    if asset_id is not None and (not isinstance(cast(object, asset_id), str) or not asset_id):
+        raise TypeError(f"asset_id must be a non-empty string or None, not {shown(asset_id)}")
+    asset = asset_id or agent_labels.asset_id(_asset_key(roots))
+    conn = agent_labels.connect()
+    try:
+        _ = agent_labels.add_asset(conn, asset, name=", ".join(r.name for r in roots), source="blender", tier=level,
+                                   kind=sort)
+    finally:
+        conn.close()
+    for root in roots:
+        root["agent_tier"] = level
+        root["agent_kind"] = sort
+        root["agent_asset_id"] = asset
+    return asset

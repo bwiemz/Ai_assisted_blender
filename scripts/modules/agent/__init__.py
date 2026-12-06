@@ -56,6 +56,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``script``      background scripts: their options, a clean file to start from, a result a caller reads
 - ``image``       images as numpy arrays with the row order stated: read, write, grids, text, to Blender
 - ``parts``       part ids: named face regions stamped by every generator, kept through joins, LODs and HLODs
+- ``gate``        Gate 1: an asset's deterministic checks per tier and kind (health, scale, UVs, size, budget)
 - ``kit``         modular building kits: pieces made to one grid, checked against it, assembled cell by cell
 - ``building``    buildings: facades from a split grammar in a style, whole buildings on a footprint,
                   interior cards, floor plans
@@ -111,6 +112,7 @@ if TYPE_CHECKING:
     from . import foliage as foliage
     from . import gameplay as gameplay
     from . import garment as garment
+    from . import gate as gate
     from . import hair as hair
     from . import hardsurface as hardsurface
     from . import health as health
@@ -213,6 +215,7 @@ SUBMODULES: tuple[str, ...] = (
     "vehicle",
     "library",
     "parts",
+    "gate",
 )
 
 
