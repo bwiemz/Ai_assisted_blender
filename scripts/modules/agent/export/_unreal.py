@@ -139,13 +139,16 @@ def _fbx_options(kind, skeleton=None):
         data = ui.get_editor_property("anim_sequence_import_data")
         data.set_editor_property("animation_length", unreal.FBXAnimationLengthImportType.FBXALIT_EXPORTED_TIME)
         # Unreal drops a Blender file's top-level node named Armature from the skeleton, baking its
-        # transform (the export's unit scale) into the reference pose's root bone, but keeps the
-        # animation's root keys relative to it: they would play at 1/per_meter of the skeleton's
-        # size. The import's offset puts the node's scale back on them. A node Unreal keeps
-        # (UE_ROOT) is a bone of the animation too, and needs none.
+        # transform (the export's unit scale times the rig's own) into the reference pose's root
+        # bone, but keeps the animation's root keys relative to it: they would play at 1/scale of
+        # the skeleton's size. The import's offset puts the node's scale back on them (a manifest
+        # from before it recorded armature_scale: the unit scale). A node Unreal keeps (UE_ROOT)
+        # is a bone of the animation too, and needs none.
         mesh_file = next((entry for entry in MANIFEST["files"] if entry["role"] == "mesh"), {})
         if str(mesh_file.get("armature_node") or "").lower() == "armature":
-            data.set_editor_property("import_uniform_scale", float(MANIFEST["units"]["per_meter"]))
+            scale = mesh_file.get("armature_scale")
+            data.set_editor_property("import_uniform_scale",
+                                     float(MANIFEST["units"]["per_meter"] if scale is None else scale))
     return ui
 
 

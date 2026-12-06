@@ -1578,6 +1578,14 @@ def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[d
             armature_node = UE_ROOT  # Unreal keeps the node, as the one root bone above them (see UE_ROOT)
         if armature is not None and armature_node:
             names[armature] = str(armature_node)
+        # The armature node's scale in the file: the unit scale times the rig's own, evaluated as
+        # the FBX exporter evaluates it (uniform; a non-uniform one is SCALE_NON_UNIFORM's).
+        # Unreal bakes a node it drops into the reference pose, and the import script gives its
+        # animations the same (_unreal.py).
+        node_scale = None
+        if armature is not None and armature_node:
+            world = np.array(armature.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world)
+            node_scale = float(settings["per_meter"]) * float(np.mean(np.linalg.norm(world[:3, :3], axis=0)))
         for hull in hulls:
             data = record(hull, "agent_collision") or {}
             owner, kind, index = str(data.get("of", "")), str(data.get("kind", "CONVEX")), int(data.get("index", 0))
@@ -1605,6 +1613,7 @@ def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[d
             item["nodes"] = sorted(o.name for o in objects)
             item["bones"] = _bones(armature, file_format, objects) if armature is not None else None
             item["armature_node"] = armature_node
+            item["armature_scale"] = node_scale
             return item
 
         skeleton = [armature] if armature is not None else []
@@ -1792,8 +1801,10 @@ def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
     files and names are there; each mesh's size and place in engine units (a 1 m cube is 100
     units in Unreal, 1 in Unity and Godot); its marker vertex, which a wrong forward axis or a
     mirror moves; triangle counts; LOD levels and collision hulls; each LOD level's morph targets
-    (the same names as LOD0's, else ``MORPH_MISMATCH``); the bone count and root bone;
-    action files hold no mesh and their frame count. For UE5, FBX files must be in centimetres
+    (the same names as LOD0's, else ``MORPH_MISMATCH``); the bone count and root bone, the
+    armature node and its scale (``armature_scale``: the unit scale times the rig's, which the
+    UE5 import script gives the animations); action files hold no mesh and their frame count.
+    For UE5, FBX files must be in centimetres
     (UnitScaleFactor 1), which Unreal reads the same with or without "Convert Scene Unit".
 
     A toon export's contract (``toon``) must be readable, and every texture it names present.
@@ -1902,6 +1913,12 @@ def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
                                for i in scene.bones() if scene.nodes[i].name in roots}
                     add(relative, "armature node", parents == {node_name}, node_name, sorted(parents),
                         "the root bones' parent node, which Unreal drops by this name")
+                    wanted = item.get("armature_scale")
+                    held = [n for n in scene.nodes if n.name == node_name]
+                    if wanted is not None and len(held) == 1:
+                        scale = float(np.mean(np.linalg.norm(held[0].local[:3, :3], axis=0)))
+                        add(relative, "armature scale", abs(scale - float(wanted)) <= 1e-4 * max(1.0, abs(float(wanted))),
+                            wanted, scale, "the armature node's scale, which the import script gives the animations")
             if item["role"] == "lod":
                 lod_levels.add(int(item["level"]))
             if item["role"] == "animation":

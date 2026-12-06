@@ -862,19 +862,47 @@ class ExportEnginesTest(unittest.TestCase):
         manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
         text = (self.folder / "ue" / manifest["script"]).read_text()
         kinds = SimpleNamespace(FBXIT_SKELETAL_MESH=2, FBXIT_ANIMATION=3)
-        for node, kind, wanted in (("Armature", "animation", 100.0), (export.UE_ROOT, "animation", None),
-                                   ("Armature", "skeletal", None)):
-            with self.subTest(node=node, kind=kind):
+        # The node's scale is the manifest's armature_scale (a rig scaled 0.5: 50); a manifest from
+        # before it was recorded gives per_meter (the rig's own scale 1).
+        for node, scale, kind, wanted in (("Armature", 50.0, "animation", 50.0), ("Armature", None, "animation", 100.0),
+                                          (export.UE_ROOT, 50.0, "animation", None), ("Armature", 50.0, "skeletal", None)):
+            with self.subTest(node=node, scale=scale, kind=kind):
                 scope = script_functions(text, "_fbx_options")
                 scope["unreal"] = SimpleNamespace(
                     FbxImportUI=Properties, FBXImportType=kinds,
                     FBXNormalImportMethod=SimpleNamespace(FBXNIM_IMPORT_NORMALS_AND_TANGENTS=2),
                     FBXAnimationLengthImportType=SimpleNamespace(FBXALIT_EXPORTED_TIME=0))
-                scope["MANIFEST"] = {"units": {"per_meter": 100.0}, "collision": [],
-                                     "files": [{"role": "mesh", "armature_node": node}]}
+                held: dict[str, Any] = {"role": "mesh", "armature_node": node}
+                if scale is not None:
+                    held["armature_scale"] = scale
+                scope["MANIFEST"] = {"units": {"per_meter": 100.0}, "collision": [], "files": [held]}
                 ui = scope["_fbx_options"](kind, "SK_Hero_Skeleton")
                 data = ui.values["anim_sequence_import_data" if kind == "animation" else "skeletal_mesh_import_data"]
                 self.assertEqual(data.values.get("import_uniform_scale"), wanted)
+
+    def test_ue_manifest_records_the_armature_node_scale(self) -> None:
+        """The node Unreal drops carries the unit scale times the rig's own (here an unapplied 0.5):
+        the manifest records it for the import script, verify reads it back from the file, and a
+        manifest that says otherwise fails verify."""
+        for scale, wanted in ((1.0, 100.0), (0.5, 50.0)):
+            with self.subTest(scale=scale):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                rig, body = rig_and_body()
+                rig.scale = (scale, scale, scale)
+                _ = key_action(rig, "Wave", "arm", 21)
+                manifest = export.export_asset([body], target="UE5", out_dir=str(self.folder / f"scaled_{scale:g}"),
+                                               animations=["Wave"])
+                main = manifest["files"][0]
+                self.assertAlmostEqual(main["armature_scale"], wanted, places=4)
+                report = export.verify(manifest["manifest_path"])
+                self.assertTrue(report["ok"], report["failed"])
+                self.assertAlmostEqual(checks_of(report, main["path"], "armature scale")["found"], wanted, places=3)
+        path = Path(manifest["manifest_path"])
+        held = json.loads(path.read_text())
+        held["files"][0]["armature_scale"] = 100.0
+        _ = path.write_text(json.dumps(held))
+        report = export.verify(str(path))
+        self.assertFalse(checks_of(report, held["files"][0]["path"], "armature scale")["ok"])
 
     def test_ue_script_makes_the_physics_asset(self) -> None:
         """Interchange's reading of the FBX options never makes a physics asset: the script makes
