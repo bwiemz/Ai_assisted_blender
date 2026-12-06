@@ -2064,10 +2064,12 @@ Each case is one loop on the broken part: at most 3 tries, 192 px panels, and th
 
 The critic is a fresh subagent each round, the session's model standing in for the agent. It is shown only the round's folder. Case ids are shuffled, and neither the asset's file nor the defect appears in what it sees.
 
-`tools/agent/validate_gap6_loop.py` reproduces every number here. The runs were on 2026-12-06:
+`tools/agent/validate_gap6_loop.py` reproduces every number here, with the answers in the run's folders. The runs were on 2026-12-06:
 
-- **The main run:** rounds 1-4 on the loop at 3587c560, rounds 5-6 with the pair-title fix (1f003522).
-- **The melted-edge re-run:** the loop at 1f003522.
+- **The main run:** the loop at 3587c560. Rounds 5-6 ran with the pair-title fix applied as well. That fix changes the pair pictures and nothing the loop decides, so 3587c560 replays every round.
+- **The melted-edge re-run:** the loop at 1f003522, which holds both the title fix and the try fix, with the harness at 90817a25.
+
+The phase review's fixes (a71f689a) came after both runs and change what the loop tries: a route gives one signed operator at a time, and a failed try spends only the operator that raised. A replay at a71f689a or later asks other questions than the recorded answers were given to, so it does not reproduce these numbers.
 
 Credits spent: $0. A regeneration the loop asks for is counted against its cap and not made, because paid generation comes in at Task 154. The spend ledger reads $0.00 for the day and the month, against the $5 and $50 caps.
 
@@ -2095,7 +2097,7 @@ The part's vertex RMS against the good copy is reported beside it, as `geometry`
 | Finding | What changed | Before | After |
 |---|---|---|---|
 | Each side of a pair was titled with its close-up's name ("closeups_0" against "closeups_2_after"). The judge could read which side was the after, so the two-way judgement was not blind. | The title names the part alone. | rounds 1-4: the after named | rounds 5-6 and the re-run: blind |
-| A try whose first operator raised marked both of its routed attempts tried, so the second never ran. On a melted part `sharpen_creases` always raises, because melting leaves no crease, so `bevel_hard_edges` was spent unrun. | Only the attempts that ran are marked tried. | c07 and c12: `bevel_hard_edges` never ran | the re-run: it ran, and the critic kept it on both |
+| A try whose first operator raised marked both of its routed attempts tried, so the second never ran. On a melted part `sharpen_creases` always raises, because melting leaves no crease, so `bevel_hard_edges` was spent unrun. | Only the attempts that ran are marked tried (since a71f689a, only the one that raised). | c07 and c12: `bevel_hard_edges` never ran | the re-run: it ran, and the critic kept it on both |
 | The district building's meshes all carry `parts.auto`'s `part_00`, which `loop.begin` refuses. | The harness renames the broken part after its mesh, in the open copy only. | 3 cases failed | 3 cases ran |
 
 Four findings about the loop's operators and router are recorded, not fixed:
@@ -2128,7 +2130,7 @@ Four findings about the loop's operators and router are recorded, not fixed:
 | inconsistent_back | 2 | 2 | 0 | 0 % | 0 |
 | **overall** | 20 | 18 | 2 | **11 %** | 0 |
 
-- **The two fixes** are proportion drift: c08 (SupplyCrates, 20 % left, geometry 0.21) and c20 (WallSegment, 14 % left, geometry 0.50). Both came from `adjust_proportion_lattice:-` with `part_scale:-`, on the first try.
+- **The two fixes** are proportion drift: c08 (SupplyCrates, 20 % left, geometry 0.21) and c20 (WallSegment, 14 % left, geometry 0.50). Both came from `adjust_proportion_lattice:-` with `part_scale:-`, on the first try. Since a71f689a the router gives those two one at a time, as two scales in one try compound.
 - **The loops ended** 15 `clean` and 5 `exhausted`.
 - **Tries per part:** mean 0.95, at most 2. The critique that ends a loop clean is not a try, and no loop reached its third try.
 - **The pairs:** 12 judged. 4 were kept and 6 lost to the before. 2 were rolled back for a Gate 1 regression: the oak's silhouette in three views, and the kit wall's normals in six. None was inconsistent between the two orders.
