@@ -74,6 +74,8 @@ def _port(port: object) -> int:
         raise TypeError(f"port must be an int, not {type(port).__name__}")
     if not 0 < port < 65536:
         raise ValueError(f"port must be from 1 to 65535, not {port}")
+    if port in client.RESERVED_PORTS:
+        raise ValueError(f"port {port} is reserved (the Blender MCP bridges' or Zen's): the critic never uses it")
     return port
 
 

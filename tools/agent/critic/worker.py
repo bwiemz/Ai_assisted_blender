@@ -77,7 +77,8 @@ READY = "AGENT_CRITIC_READY"
 GPU_WAIT = 540.0
 #: Seconds without a score before RESIDENT unloads (and PER_ASSET exits).
 IDLE = 30.0
-RESERVED_PORTS = frozenset({8558, 8559, 9876, 9877})
+#: Ports it never binds (``client.RESERVED_PORTS``).
+RESERVED_PORTS = client.RESERVED_PORTS
 _MOST_BODY = 1 << 20
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
 _BIBLE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -223,7 +224,12 @@ class Critic:
             with gpu.lock("critic", timeout=GPU_WAIT), self.work:
                 for name, backend in backends.items():
                     if name not in self.loaded:
-                        backend.load()
+                        try:
+                            backend.load()
+                        except BaseException:
+                            backend.unload()  # what reached the GPU before the failure, never in loaded
+                            _free_cuda()
+                            raise
                         self.loaded[name] = backend
                     try:
                         found = backend.score(images, context)

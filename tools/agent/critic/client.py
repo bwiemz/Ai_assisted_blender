@@ -9,7 +9,8 @@ Every call has a timeout and never raises for the worker: absent, killed, refusi
 result is ``{"available": False, "reason"}`` (hard gates still decide; learned scores only
 advise). A request the worker understands but refuses (a bad image path, an unknown model) comes
 back as ``{"available": True, "error"}``. The worker listens on 127.0.0.1 at
-``BLENDER_AGENT_CRITIC_PORT`` (``DEFAULT_PORT``). Proxies are never used for it.
+``BLENDER_AGENT_CRITIC_PORT`` (``DEFAULT_PORT``). Proxies are never used for it. A port in
+``RESERVED_PORTS`` is refused with ValueError before anything is sent.
 """
 
 from __future__ import annotations
@@ -30,6 +31,8 @@ PORT_VARIABLE = "BLENDER_AGENT_CRITIC_PORT"
 HEALTH_TIMEOUT = 2.0
 SCORE_TIMEOUT = 600.0
 UNLOAD_TIMEOUT = 30.0
+#: Ports never spoken to: the Blender MCP bridges' (9876 stock, 9877 BlenderAgent) and Zen's (8558, 8559).
+RESERVED_PORTS = frozenset({8558, 8559, 9876, 9877})
 
 # Straight to localhost: an http_proxy in the environment must not carry the request away.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -39,13 +42,16 @@ def port() -> int:
     """
     The worker's port: ``BLENDER_AGENT_CRITIC_PORT``, else ``DEFAULT_PORT``.
 
-    :raises ValueError: For a value that is not a port number.
+    :raises ValueError: For a value that is not a port number, or a reserved one.
     """
     held = os.environ.get(PORT_VARIABLE)
     if not held:
         return DEFAULT_PORT
     if not held.isdigit() or not 0 < int(held) < 65536:
         raise ValueError(f"{PORT_VARIABLE} must be a port number, not {held!r}")
+    if int(held) in RESERVED_PORTS:
+        raise ValueError(f"{PORT_VARIABLE} is {held}, a port the critic never uses (reserved: "
+                         f"{', '.join(map(str, sorted(RESERVED_PORTS)))})")
     return int(held)
 
 
@@ -59,6 +65,8 @@ def _timeout(value: object, name: str) -> float:
 
 def _call(method: str, path: str, body: Mapping[str, Any] | None, timeout: float, at: int | None) -> dict[str, Any]:
     where = port() if at is None else at
+    if where in RESERVED_PORTS:
+        raise ValueError(f"port {where} is reserved (the Blender MCP bridges' or Zen's): the critic never uses it")
     data = None if body is None else json.dumps(body).encode("utf-8")
     request = urllib.request.Request(f"http://127.0.0.1:{where}{path}", data=data, method=method,
                                      headers={"Content-Type": "application/json"})

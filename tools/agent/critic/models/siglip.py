@@ -7,7 +7,8 @@
 not Google's CC-BY JAX checkpoints): how well each lookdev render matches the asset's
 description. A panel's value is the cosine similarity of its image embedding and the text's;
 a view's value is the mean over its panels. Lower is worse. It reads ``LOOKDEV`` renders when the
-request has any, else Blender's ``TOON`` panels, and needs ``text``.
+request has any, else Blender's ``TOON`` panels, and needs ``text`` (lowercased, as the model was
+trained).
 """
 
 from __future__ import annotations
@@ -73,7 +74,9 @@ def score(images: Sequence[Mapping[str, str]], context: Mapping[str, Any]) -> di
     chosen = select(images, PASSES, "siglip", first=True)
     pixels = np.stack([normalized(rgb(image["path"]).resize((224, 224), Image.Resampling.BILINEAR), _MEAN, _STD)
                        for image in chosen])
-    tokens = tokenizer([text], padding="max_length", max_length=_TEXT_TOKENS, truncation=True, return_tensors="pt")
+    # SigLIP 2 was trained on lowercased text: "A Red Cube" must read as "a red cube".
+    tokens = tokenizer([text.lower()], padding="max_length", max_length=_TEXT_TOKENS, truncation=True,
+                       return_tensors="pt")
     with torch.inference_mode():
         seen = _features(model.get_image_features(pixel_values=torch.from_numpy(pixels).to(_held["device"])))
         said = _features(model.get_text_features(input_ids=tokens["input_ids"].to(_held["device"])))

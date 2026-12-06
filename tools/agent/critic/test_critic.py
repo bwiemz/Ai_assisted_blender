@@ -264,6 +264,66 @@ class CriticTest(unittest.TestCase):
                     self.assertEqual(worker.main(["--port", str(reserved), "--mode", "RESIDENT"]), 2)
             server.assert_not_called()  # it never binds them
 
+    def test_client_refuses_reserved_ports(self) -> None:
+        import launch
+
+        images = [{"path": "x.png", "view": "front", "pass": "CLAY"}]
+        # Any request that got as far as the network would fail this test, and never leave this process.
+        with mock.patch.object(client._OPENER, "open", side_effect=AssertionError("a request went out")):  # pyright: ignore[reportPrivateUsage]
+            for reserved in (9876, 9877, 8558, 8559):
+                with self.subTest(port=reserved):
+                    with mock.patch.dict(os.environ, {client.PORT_VARIABLE: str(reserved)}), \
+                            self.assertRaises(ValueError):
+                        _ = client.port()
+                    for call in (client.health, client.unload, client.shutdown, launch.start, launch.stop):
+                        self.assertRaises(ValueError, call, port=reserved)
+                    self.assertRaises(ValueError, client.score, images, ["fake"], port=reserved)
+
+    def test_failed_load_unloads(self) -> None:
+        import models
+        import worker
+
+        broken = mock.Mock(ALWAYS_ADVISORY=False, WORST="min", PASSES=("CLAY",))  # weights in, then the tokenizer fails
+        broken.load.side_effect = OSError("no tokenizer")
+        critic = worker.Critic("RESIDENT", 30.0, None)
+        front = png(self.folder, "front.png", b"front")
+        with mock.patch.object(models, "backend", return_value=broken), self.assertRaises(OSError):
+            _ = critic.score({"images": [{"path": front, "view": "front", "pass": "CLAY"}], "models": ["broken"]})
+        broken.unload.assert_called_once_with()  # what it put on the GPU is dropped
+        self.assertEqual(critic.loaded, {})
+
+    def test_refuses_foreign_requests(self) -> None:
+        import http.client
+
+        worker = self.worker("--mode", "RESIDENT")
+        for method, headers, status in (("GET", {"Host": "rebound.example"}, 403),
+                                        ("POST", {"Host": "rebound.example:9891", "Content-Type": "application/json"}, 403),
+                                        ("POST", {"Host": "127.0.0.1", "Content-Type": "text/plain"}, 415)):
+            with self.subTest(method=method, headers=headers):
+                connection = http.client.HTTPConnection("127.0.0.1", worker.port, timeout=5)
+                try:
+                    connection.request(method, "/health" if method == "GET" else "/unload",
+                                       body=None if method == "GET" else b"{}", headers=headers)
+                    response = connection.getresponse()
+                    _ = response.read()
+                    response.close()
+                finally:
+                    connection.close()
+                self.assertEqual(response.status, status)
+        self.assertTrue(client.health(port=worker.port)["available"])  # it still answers its own client
+
+    def test_per_asset_exits_when_idle(self) -> None:
+        worker = self.worker("--mode", "PER_ASSET", "--idle", "0.5")
+        self.assertEqual(worker.process.wait(10), 0)  # no score came: it leaves
+
+    def test_idle_never_cuts_a_score(self) -> None:
+        worker = self.worker("--mode", "PER_ASSET", "--idle", "1.5", "--fake-delay", "4")
+        front = png(self.folder, "front.png", b"front")
+        found = client.score([{"path": front, "view": "front", "pass": "CLAY"}], ["fake"], port=worker.port,
+                             timeout=20.0)
+        self.assertTrue(found["available"], found)  # a score longer than --idle still finishes
+        self.assertIn("front", found["scores"]["fake"])
+
     def test_launch_refuses_low_memory(self) -> None:
         import launch
 
@@ -353,6 +413,14 @@ class CriticTest(unittest.TestCase):
         self.assertTrue(cube["available"], cube)
         self.assertGreater(cube["scores"]["siglip"]["front"], tree["scores"]["siglip"]["front"])
         self.assertIn("text", client.score(panel, ["siglip"], port=worker.port)["error"])
+
+    @unittest.skipUnless(have("google/siglip2-base-patch16-224"), "needs the critic venv and SigLIP 2's weights")
+    def test_siglip_ignores_case(self) -> None:
+        worker = self.worker("--mode", "RESIDENT")
+        panel = [{"path": draw(self.folder / "cube.png", "cube"), "view": "front", "pass": "TOON"}]
+        lower = client.score(panel, ["siglip"], "a red cube", port=worker.port)
+        upper = client.score(panel, ["siglip"], "A Red CUBE", port=worker.port)
+        self.assertAlmostEqual(lower["scores"]["siglip"]["front"], upper["scores"]["siglip"]["front"], places=6)
 
     @unittest.skipUnless(have("THUDM/ImageReward") and have("bert-base-uncased"),
                          "needs the critic venv and ImageReward's weights and tokenizer")
