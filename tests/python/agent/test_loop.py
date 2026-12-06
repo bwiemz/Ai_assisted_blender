@@ -400,6 +400,77 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(self.rows("SELECT paid, tries FROM loops"), [(1, 2)])
         self.assertEqual(state("Ball"), held)
 
+    def test_one_open_loop_at_a_time(self) -> None:
+        """A loop's rollback restores the whole file, so a second open loop, on another part or
+        another asset, is refused until the first ends (G57 review)."""
+        _ = dome()
+        _ = box()
+        first = self.begin("Ball", "dome")
+        for obj, part in (("Ball", "base"), ("Box", "lid")):
+            with self.subTest(part=part), self.assertRaisesRegex(ValueError, first["loop"]):
+                _ = self.begin(obj, part)
+        _ = loop.abandon(first["loop"])
+        _ = loop.abandon(self.begin("Box", "lid")["loop"])
+
+    def test_rebase_failure_keeps_old_base(self) -> None:
+        """A rebase that fails changes nothing: the loop still waits for one, and abandoning goes
+        back to the base it had (G57 review)."""
+        _ = dome()
+        began = self.begin("Ball", "dome")
+        held = state("Ball")
+        _ = loop.step(began["loop"], answer(began["packet"], ("dome", "inconsistent_back", 3)))
+        mesh_of(bpy.data.objects["Ball"]).vertices[0].co.z += 0.1  # the regenerated part
+        with mock.patch.object(loop, "_packet_of", mock.Mock(side_effect=RuntimeError("no packet"))), \
+                self.assertRaisesRegex(RuntimeError, "no packet"):
+            _ = loop.rebase(began["loop"])
+        with self.assertRaisesRegex(ValueError, "rebase"):
+            _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 1)))
+        _ = loop.abandon(began["loop"])
+        self.assertEqual(state("Ball"), held)
+
+    def test_decide_failure_changes_nothing(self) -> None:
+        """A decision that fails part way changes nothing: the step still waits, no row or label
+        is written, and the same decision then goes through (G57 review)."""
+        ball = dome()
+        _ = defects.inject(ball, "lumpy", part="dome", strength=1.0, seed=3)
+        began = self.begin("Ball", "dome")
+        _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+        after = state("Ball")
+        with mock.patch.object(loop, "_packet_of", mock.Mock(side_effect=RuntimeError("no packet"))), \
+                self.assertRaisesRegex(RuntimeError, "no packet"):
+            _ = loop.decide(began["loop"], *AFTER)
+        self.assertEqual(state("Ball"), after)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM loop_steps"), [(0,)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM pairs"), [(0,)])
+        self.assertEqual(self.rows("SELECT tries FROM loops"), [(0,)])
+        decided = loop.decide(began["loop"], *AFTER)
+        self.assertEqual((decided["kept"], decided["tries"]), (True, 1))
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM pairs"), [(1,)])
+
+    def test_no_regenerate_on_last_try(self) -> None:
+        """A regeneration asked for on the loop's last try is not offered: nothing would be left
+        to take it in and judge it (G57 review)."""
+        _ = dome()
+        began = self.begin("Ball", "dome", max_tries=3)
+        for defect in ("lumpy", "melted_edges"):
+            with operators(nudge):
+                _ = loop.step(began["loop"], answer(began["packet"], ("dome", defect, 1)))
+            _ = loop.decide(began["loop"], *BEFORE)
+        last = loop.step(began["loop"], answer(began["packet"], ("dome", "inconsistent_back", 3)))
+        self.assertEqual((last["regenerate"], last["reason"], last["done"]), (None, "no_tries_left", True))
+        self.assertEqual(self.rows("SELECT paid, tries, status FROM loops"), [(0, 3, "done")])
+
+    def test_door_openings_keyed_apart(self) -> None:
+        """Gate 1 checks each door opening apart: one that failed before and after is no
+        regression of another that passed (G57 review)."""
+        def door(opening: int, passed: bool) -> dict[str, Any]:
+            return {"name": "size", "view": None, "region": "door", "passed": passed, "detail": {"opening": opening}}
+
+        regressed = loop._regressed  # pyright: ignore[reportPrivateUsage]  (the regression key, tested alone)
+        before = {"checks": [door(0, True), door(1, False)]}
+        self.assertEqual(regressed(before, before), [])
+        self.assertEqual(regressed(before, {"checks": [door(0, False), door(1, False)]}), ["size door opening 0"])
+
     def test_mcp_loop_round_trip(self) -> None:
         """The MCP layer's loop: begin gives the close-ups and the packet's sheet as PNG, a step
         its pair's two images, a kept decision the next sheet; a concept path that is not

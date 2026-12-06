@@ -33,7 +33,11 @@ A flaw no bounded edit fixes (``inconsistent_back``, ``melted_subpart``) routes 
 ``REGENERATE``: the step applies nothing and returns ``regenerate`` (``{"part", "defect"}``) for
 the loop's one paid regeneration (``agent.regen``). Reserve it with ``loop=<id>``, so the spend
 ledger holds the same cap. Then :func:`rebase` takes the scene, regenerated or not, as the new
-base. A second ``REGENERATE`` in a loop is skipped and logged ``paid_cap``.
+base. A second ``REGENERATE`` in a loop is skipped and logged ``paid_cap``, and none is offered
+on the loop's last try (``no_tries_left``: nothing would be left to judge it).
+
+One loop is open at a time: a loop's rollback restores the whole file, so it would undo another
+loop's kept steps.
 
 With a concept, the router's signed operators (scales, offsets) go one way: ``"smaller"`` when
 the part's silhouette region (``hair`` for a hair part, else ``body``) covers more of the figure
@@ -230,20 +234,23 @@ def _close_ups(state: _Loop, name: str) -> str:
     return str(drawn["filepath"])
 
 
-def _packet(state: _Loop) -> dict[str, Any]:
-    """The critique packet of the part as it is. Lookdev renders show the first base only: the
-    loop cannot render Unreal again after each step."""
-    first = state.versions == 0 and state.tries == 0
+def _packet(state: _Loop, versions: int) -> dict[str, Any]:
+    """The critique packet of the part as it is, the loop's version ``versions``. Lookdev renders
+    show the first base only: the loop cannot render Unreal again after each step."""
+    first = versions == 0 and state.tries == 0
     made = _packet_of(_live(state), part=state.part, concept=state.picture,
-                           lookdev=state.lookdev if first else None,
-                           out_dir=str(state.out / f"packet_{state.versions}_{state.tries}"), size=state.size)
+                      lookdev=state.lookdev if first else None,
+                      out_dir=str(state.out / f"packet_{versions}_{state.tries}"), size=state.size)
     return {key: made[key] for key in _PACKET_KEYS}
 
 
 def _regressed(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[str]:
-    """The Gate 1 checks that passed before and fail after (a view and region named with them)."""
+    """The Gate 1 checks that passed before and fail after (a view, region and door opening named
+    with them: each door is checked apart)."""
     def key(check: Mapping[str, Any]) -> str:
-        return " ".join(str(word) for word in (check["name"], check["view"], check["region"]) if word)
+        opening = cast(Mapping[str, Any], check.get("detail") or {}).get("opening")
+        words = (check["name"], check["view"], check["region"], None if opening is None else f"opening {opening}")
+        return " ".join(str(word) for word in words if word is not None and word != "")
 
     passed = {key(c) for c in cast(list[dict[str, Any]], before["checks"]) if c["passed"] is True}
     return sorted({key(c) for c in cast(list[dict[str, Any]], after["checks"])
@@ -281,15 +288,17 @@ def _direction(state: _Loop, defect: str) -> str | None:
 
 
 def _record(state: _Loop, flaw: Mapping[str, Any] | None, ops: Sequence[Mapping[str, Any]], *, kept: bool,
-            reason: str, try_number: int | None = None) -> None:
-    """Log a step and bring the loop's row up to date, in one transaction."""
+            reason: str, try_number: int | None = None, tries: int | None = None) -> None:
+    """Log a step and bring the loop's row up to date (``tries``: the count to write, default the
+    loop's), in one transaction."""
+    count = state.tries if tries is None else tries
     conn = agent_labels.connect()
     try:
         _ = conn.execute("BEGIN IMMEDIATE")
-        _ = agent_labels.add_loop_step(conn, state.id, state.tries if try_number is None else try_number,
+        _ = agent_labels.add_loop_step(conn, state.id, count if try_number is None else try_number,
                                        None if flaw is None else dict(flaw), [dict(op) for op in ops], kept=kept,
                                        reason=reason)
-        agent_labels.update_loop(conn, state.id, tries=state.tries, paid=state.paid, status=state.status)
+        agent_labels.update_loop(conn, state.id, tries=count, paid=state.paid, status=state.status)
         _ = conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
@@ -373,9 +382,9 @@ def begin(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], pa
     :return: ``loop`` (its id), ``packet`` (``agent.critique.packet``'s result: answer it to
         :func:`step`), ``checkpoint`` (``loop:<id>:base``) and ``closeups`` (the close-ups' PNG).
     :raises TypeError: For an argument of the wrong type.
-    :raises ValueError: For an unknown object or part, a part held by several meshes, a part
-        with an open loop, ``max_tries`` or ``size`` out of range, no tier or kind, or a bad
-        concept.
+    :raises ValueError: For an unknown object or part, a part held by several meshes, another
+        loop open (one at a time: a loop's rollback restores the whole file), ``max_tries`` or
+        ``size`` out of range, no tier or kind, or a bad concept.
     """
     given = _objects(cast(object, objects))
     meshes = _meshes(given)
@@ -408,9 +417,9 @@ def begin(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], pa
     for other in _LOOPS.values():
         if other.status == "open" and _stale(other):
             _drop_stale(other)
-        elif other.status == "open" and other.holder == holder.name and other.part == part:
-            raise ValueError(f"part: {part!r} of {holder.name!r} is in open loop {other.id!r}; decide or abandon "
-                             "it first")
+        elif other.status == "open":  # its rollbacks restore the whole file, so they would undo this loop's
+            raise ValueError(f"loop {other.id!r} (part {other.part!r} of {other.holder!r}) is open: one loop at a "
+                             "time, as a loop's rollback restores the whole file; end or abandon it first")
     loop_id = uuid.uuid4().hex[:12]
     asset = asset_id or asset_of(given)
     folder = Path(out_dir).expanduser().resolve() if out_dir else agent_labels.labels_dir() / "loops"
@@ -423,7 +432,7 @@ def begin(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], pa
     try:
         state.gates = _gate(state)
         state.before = _close_ups(state, "closeups_0")
-        state.packet = _packet(state)
+        state.packet = _packet(state, state.versions)
         conn = agent_labels.connect()
         try:
             agent_labels.add_loop(conn, loop_id, asset, part, max_tries=tries)
@@ -451,7 +460,8 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
         ``regressed``: the checks that passed and now fail), ``regenerate`` (``{"part",
         "defect"}`` when the flaw asks for the loop's one paid regeneration), ``done`` (the loop
         ended) and ``reason`` (why nothing waits for a decision: ``clean``, ``regenerate``,
-        ``paid_cap``, an operator's failure, or every attempt tried; None when ``pair`` waits).
+        ``paid_cap``, ``no_tries_left`` (a regeneration on the last try is not offered), an
+        operator's failure, or every attempt tried; None when ``pair`` waits).
     :raises TypeError: For an argument of the wrong type.
     :raises ValueError: For an unknown loop, a loop that ended, one waiting for :func:`decide` or
         :func:`rebase`, or a critique ``agent.critique.submit`` refuses or that names another
@@ -487,11 +497,13 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
         tried.append(router.REGENERATE)
         state.tries += 1
         regenerate = None
-        if state.paid == 0:
+        if state.paid:
+            reason = "paid_cap"
+        elif state.tries >= state.max_tries:
+            reason = "no_tries_left"  # nothing would be left to take the regeneration in and judge it
+        else:
             state.paid, state.regenerating, reason = 1, True, "regenerate"
             regenerate = {"part": state.part, "defect": defect}
-        else:
-            reason = "paid_cap"
         _record(state, flaw, [_logged(steps[0])], kept=False, reason=reason)
         return {**none, "regenerate": regenerate, "done": _at_most(state), "reason": reason}
     applied: list[dict[str, Any]] = []
@@ -535,7 +547,8 @@ def decide(loop: str, answer_ab: Mapping[str, str], answer_ba: Mapping[str, str]
         ``packet`` (what the next critique answers; None when done).
     :raises TypeError: For an argument of the wrong type.
     :raises ValueError: For an unknown loop, one that ended or has no step waiting, or an answer
-        ``agent.critique.resolve`` refuses; nothing changes then.
+        ``agent.critique.resolve`` refuses. When it raises, nothing has changed: the step still
+        waits.
     """
     state = _loop(cast(object, loop))
     _open(state)
@@ -554,24 +567,28 @@ def decide(loop: str, answer_ab: Mapping[str, str], answer_ba: Mapping[str, str]
     else:
         reason = "kept"
     kept = reason == "kept"
-    state.pending = None
     flaw = cast(dict[str, Any], pending["flaw"])
     steps = cast(list[dict[str, Any]], pending["steps"])
-    state.tried.setdefault(str(flaw["defect"]), []).extend(str(each["attempt"]) for each in steps)
-    state.tries += 1
+    tries = state.tries + 1
+    # What can fail comes first: until it has all worked, the step still waits and the loop is as it was.
+    versions, version, packet = state.versions, state.version, state.packet
     if kept:
-        older = state.version
-        state.versions += 1
-        state.version = f"{state.asset}@{state.id}.{state.versions}"
-        _ = _push(state.base, summary=False)
-        state.before, state.gates = str(pending["after"]), cast(dict[str, Any], pending["gates"])
-        _ = record_implicit(state.version, "polish_win", pair=older)
+        versions += 1
+        version = f"{state.asset}@{state.id}.{versions}"
+        if tries < state.max_tries:
+            packet = _packet(state, versions)  # the scene holds the after
+        _ = record_implicit(version, "polish_win", pair=state.version)
     else:
         _restore(state.base)
-    _record(state, flaw, steps, kept=kept, reason=reason)
+    _record(state, flaw, steps, kept=kept, reason=reason, tries=tries)
+    if kept:
+        _ = _push(state.base, summary=False)
+        state.versions, state.version, state.packet = versions, version, packet
+        state.before, state.gates = str(pending["after"]), cast(dict[str, Any], pending["gates"])
+    state.pending = None
+    state.tried.setdefault(str(flaw["defect"]), []).extend(str(each["attempt"]) for each in steps)
+    state.tries = tries
     done = _at_most(state)
-    if kept and not done:
-        state.packet = _packet(state)
     return {"kept": kept, "reason": reason, "tries": state.tries, "done": done,
             "packet": None if done else state.packet}
 
@@ -581,7 +598,7 @@ def rebase(loop: str) -> dict[str, Any]:
     """
     Take the scene as it is as loop ``loop``'s new base: after the paid regeneration a step asked
     for has been taken in (``agent.regen``), or to go on without it. The checkpoint, Gate 1, the
-    close-ups and the packet are made again.
+    close-ups and the packet are made again. When it raises, nothing has changed.
 
     :return: As :func:`begin`.
     :raises ValueError: For an unknown loop, one that ended, or one with a step waiting for
@@ -591,13 +608,14 @@ def rebase(loop: str) -> dict[str, Any]:
     _open(state)
     if state.pending is not None:
         raise ValueError(f"loop {state.id!r} has a step waiting for decide: decide it before rebasing")
+    versions = state.versions + 1
+    gates = _gate(state)
+    before = _close_ups(state, f"closeups_{state.tries}_rebased_{versions}")
+    packet = _packet(state, versions)
     _ = _push(state.base, summary=False)
+    state.versions, state.version = versions, f"{state.asset}@{state.id}.{versions}"
+    state.gates, state.before, state.packet = gates, before, packet
     state.regenerating = False
-    state.versions += 1
-    state.version = f"{state.asset}@{state.id}.{state.versions}"
-    state.gates = _gate(state)
-    state.before = _close_ups(state, f"closeups_{state.tries}_rebased")
-    state.packet = _packet(state)
     return {"loop": state.id, "packet": state.packet, "checkpoint": state.base, "closeups": state.before}
 
 
