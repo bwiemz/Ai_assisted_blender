@@ -1,0 +1,214 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false
+
+"""The hero base character (agent.hero.base_character, face_loops, topology_hash) and gate's
+hero_topology check."""
+
+import json
+import math
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, ClassVar, cast, override
+
+import bmesh
+import bpy
+import numpy as np
+import numpy.typing as npt
+from agent import gate, hero, parts, skin, toon
+from agent.retopo.templates import LANDMARKS as FACE_LANDMARKS
+
+Floats = npt.NDArray[np.float64]
+
+
+def mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    return mesh
+
+
+def positions(obj: bpy.types.Object) -> Floats:
+    mesh = mesh_of(obj)
+    co = np.zeros(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", co)
+    return co.reshape(-1, 3)
+
+
+def copy_of(obj: bpy.types.Object) -> bpy.types.Object:
+    """A copy of ``obj`` with its own mesh, in the scene."""
+    copy = cast(bpy.types.Object, obj.copy())
+    copy.data = cast(bpy.types.Mesh, mesh_of(obj).copy())
+    scene = bpy.context.scene
+    assert scene is not None
+    scene.collection.objects.link(copy)
+    return copy
+
+
+class HeroCharacterTest(unittest.TestCase):
+    """One base character, built once: each test reads it, or changes a copy."""
+
+    built: ClassVar[dict[str, Any]]
+    labels: ClassVar[tempfile.TemporaryDirectory[str]]
+    old_labels: ClassVar[str | None]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        cls.labels = tempfile.TemporaryDirectory()
+        cls.old_labels = os.environ.get("BLENDER_AGENT_LABELS")
+        os.environ["BLENDER_AGENT_LABELS"] = str(Path(cls.labels.name) / "labels")
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        cls.built = dict(hero.base_character())
+
+    @classmethod
+    @override
+    def tearDownClass(cls) -> None:
+        if cls.old_labels is None:
+            os.environ.pop("BLENDER_AGENT_LABELS", None)
+        else:
+            os.environ["BLENDER_AGENT_LABELS"] = cls.old_labels
+        cls.labels.cleanup()
+
+    @property
+    def obj(self) -> bpy.types.Object:
+        return bpy.data.objects[cast(str, self.built["mesh"])]
+
+    @property
+    def armature(self) -> bpy.types.Object:
+        return bpy.data.objects[cast(str, self.built["armature"])]
+
+    def test_base_character(self) -> None:
+        """The joined base at 1.65 m with its landmarks, parts, face normals and toon look, rigged,
+        skinned (no vertex over 8 bones), its elbows not collapsing at 120 degrees, correctives on
+        shoulders, elbows, hips and knees, and its topology recorded."""
+        obj, armature = self.obj, self.armature
+        self.assertEqual(sorted(self.built), ["armature", "landmarks", "mesh", "topology"])
+        self.assertEqual((obj.name, obj.type, armature.type), ("Hero", "MESH", "ARMATURE"))
+        co = positions(obj)
+        self.assertAlmostEqual(float(co[:, 2].max() - co[:, 2].min()), 1.65, places=3)
+        # Landmarks: the face template's names and the body's, symmetric side to side.
+        marks = cast(dict[str, int], self.built["landmarks"])
+        self.assertEqual(cast(Any, obj["agent_landmarks"]).to_dict(), marks)
+        self.assertTrue(set(FACE_LANDMARKS) <= set(marks), sorted(set(FACE_LANDMARKS) - set(marks)))
+        self.assertTrue({"shoulder_L", "wrist_L", "hip_L", "waist_L", "chest_L", "knee_L", "ankle_L", "heel_L",
+                         "crotch"} <= set(marks))
+        for name, index in marks.items():
+            if name.endswith("_L"):
+                with self.subTest(landmark=name):
+                    left, right = co[index], co[marks[name[:-2] + "_R"]]
+                    self.assertGreater(left[0], 0.0)
+                    np.testing.assert_allclose(left * (-1.0, 1.0, 1.0), right, atol=2e-3)
+        self.assertGreater(co[marks["crown"], 2], co[marks["chin"], 2])
+        self.assertGreater(co[marks["chin"], 2], co[marks["shoulder_L"], 2])
+        self.assertGreater(co[marks["shoulder_L"], 2], co[marks["hip_L"], 2])
+        self.assertGreater(co[marks["knee_L"], 2], co[marks["ankle_L"], 2])
+        # Parts from the bones, and the face.
+        found = {p["name"] for p in parts.summary(obj)["parts"]}
+        self.assertTrue({"head", "face", "neck", "torso", "arm_L", "arm_R", "hand_L", "leg_L", "foot_L"} <= found,
+                        sorted(found))
+        # The face: its shading normals from an ellipsoid, then the toon look with a face SDF.
+        self.assertTrue(mesh_of(obj).has_custom_normals)
+        settings = toon.settings_of(obj)
+        assert settings is not None
+        self.assertEqual(settings.face_group, "face")
+        self.assertIsNotNone(settings.sdf)
+        image = bpy.data.images[cast(str, settings.sdf)]
+        self.assertIsNotNone(image.packed_file)  # kept with the .blend
+        # Rigged and skinned.
+        self.assertIn("pelvis", cast(bpy.types.Armature, armature.data).bones)
+        weights = skin.check_weights(obj, armature, max_influences=8)
+        self.assertEqual((weights["over_influence_verts"], weights["zero_weight_verts"]), (0, 0), weights)
+        # The elbows bent to 120 degrees from straight: the base's rest pose already bends them.
+        bones = cast(bpy.types.Armature, armature.data).bones
+        elbows: dict[str, tuple[str, float]] = {}
+        for side in ("l", "r"):
+            upper, lower = bones[f"upperarm_{side}"], bones[f"lowerarm_{side}"]
+            rest = math.degrees((upper.tail_local - upper.head_local).angle(lower.tail_local - lower.head_local))
+            elbows[f"lowerarm_{side}"] = ("flex", 120.0 - rest)
+        bent = skin.check_deformation(obj, armature, {"elbow_120": elbows})
+        self.assertEqual(bent["poses"]["elbow_120"]["collapsed_faces"], 0, bent["poses"]["elbow_120"])
+        # The correctives: a driven shape key per joint and side.
+        keys = mesh_of(obj).shape_keys
+        assert keys is not None
+        names = [block.name for block in keys.key_blocks]
+        self.assertEqual(len([n for n in names if n.startswith("build_")]), 20)
+        joints = [f"rbf_{joint}_{side}" for joint in ("shoulder", "elbow", "hip", "knee") for side in ("l", "r")]
+        self.assertTrue(set(joints) <= set(names), names)
+        drivers = cast(dict[str, str], cast(Any, armature["agent_rbf"]).to_dict())
+        self.assertEqual(sorted(drivers), sorted(joint[len("rbf_"):] for joint in joints))
+        for name, value in drivers.items():
+            spec = json.loads(value)
+            self.assertEqual([pose["shape_key"] for pose in spec["poses"]], [None, f"rbf_{name}"], name)
+            self.assertEqual(spec["mesh"], obj.name)
+        # The topology, recorded for the gate.
+        self.assertEqual(self.built["topology"], hero.topology_hash(obj))
+        self.assertEqual(cast(Any, obj["agent_hero"]).to_dict(), {"topology": self.built["topology"]})
+        self.assertEqual(len(cast(str, self.built["topology"])), 64)
+
+    def test_face_loops(self) -> None:
+        """Around each eye and the mouth at least 3 concentric loops, and no 5+ pole inside the eye
+        loops; a mesh without the landmarks is refused."""
+        loops = hero.face_loops(self.obj)
+        self.assertEqual(sorted(loops), ["eye_loops", "mouth_loops", "poles_in_face"])
+        for side in ("L", "R"):
+            self.assertGreaterEqual(loops["eye_loops"][side], 3, loops)
+            self.assertEqual(loops["poles_in_face"][f"eye_{side}"], 0, loops)
+        self.assertGreaterEqual(loops["mouth_loops"], 3, loops)
+        plain = bpy.data.objects.new("Plain", bpy.data.meshes.new("Plain"))
+        with self.assertRaisesRegex(ValueError, "agent_landmarks"):
+            _ = hero.face_loops(plain)
+        with self.assertRaisesRegex(TypeError, "obj"):
+            _ = hero.face_loops(cast(Any, "Hero"))
+
+    def test_topology_lock(self) -> None:
+        """Sliding a key keeps the hash; deleting a face changes it, and gate.check fails
+        hero_topology for a T1 character (only one carrying agent_hero is checked)."""
+        copy = copy_of(self.obj)
+        keys = mesh_of(copy).shape_keys
+        assert keys is not None
+        keys.key_blocks["build_weight"].value = 1.0
+        self.assertEqual(hero.topology_hash(copy), self.built["topology"])
+
+        def topology_check(obj: bpy.types.Object) -> dict[str, Any] | None:
+            report = gate.check(obj, "T1", "character", record=False)
+            return next((c for c in report["checks"] if c["name"] == "hero_topology"), None)
+
+        kept = topology_check(copy)
+        assert kept is not None
+        self.assertIs(kept["passed"], True)
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(mesh_of(copy))
+            bm.faces.ensure_lookup_table()
+            bmesh.ops.delete(bm, geom=[bm.faces[0]], context='FACES_ONLY')
+            bm.to_mesh(mesh_of(copy))
+        finally:
+            bm.free()
+        self.assertNotEqual(hero.topology_hash(copy), self.built["topology"])
+        broken = topology_check(copy)
+        assert broken is not None
+        self.assertIs(broken["passed"], False)
+        self.assertEqual(broken["detail"]["objects"], [copy.name])
+        del copy["agent_hero"]
+        self.assertIsNone(topology_check(copy))
+        with self.assertRaisesRegex(TypeError, "obj"):
+            _ = hero.topology_hash(cast(Any, None))
+
+    def test_refuses(self) -> None:
+        """A bad height or name is refused, and leaves the scene as it was."""
+        counts = (len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.armatures))
+        cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+            ({"height": 0.0}, ValueError, "height"), ({"height": "tall"}, TypeError, "height"),
+            ({"name": ""}, TypeError, "name")]
+        for kwargs, error, pattern in cases:
+            with self.subTest(**kwargs), self.assertRaisesRegex(error, pattern):
+                _ = hero.base_character(**kwargs)
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.armatures)), counts)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

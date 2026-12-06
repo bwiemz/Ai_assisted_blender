@@ -22,6 +22,10 @@ failed check fails the asset.
 - ``size``: a character's height; each door's clear opening in buildings and modular pieces
   against the character height;
 - ``triangles``: the triangle count against the tier's and kind's budget (:data:`DEFAULT_BUDGETS`);
+- ``hero_topology``: for a ``T1`` character, each mesh made from the hero base
+  (``agent.hero.base_character``, which records its topology in ``obj["agent_hero"]``) still has
+  that topology (``agent.hero.topology_hash``): shaped by keys and moved vertices, never by
+  added, removed or renumbered ones; absent when no mesh records one;
 - ``silhouette``: with concept views, the IoU of the asset's silhouette with each view's, the
   asset first turned to the concept's camera (``agent.reference.align``); per view and per region
   (:data:`REGIONS`: the whole, the hair parts, the rest), against :data:`DEFAULT_SILHOUETTE` or
@@ -643,6 +647,26 @@ def _uv_checks(meshes: Sequence[bpy.types.Object], reports: Sequence[Mapping[str
     return [overlap, spread]
 
 
+def _hero_topology(meshes: Sequence[bpy.types.Object]) -> list[dict[str, Any]]:
+    """
+    The ``hero_topology`` check over the meshes recording a hero base topology
+    (``obj["agent_hero"]["topology"]``): each mesh whose faces no longer hash to it fails; none
+    when no mesh records one.
+    """
+    from .hero.character import topology_hash
+
+    heroes = [obj for obj in meshes if obj.get("agent_hero") is not None]
+    if not heroes:
+        return []
+    changed: list[str] = []
+    for obj in heroes:
+        record = cast(Any, obj["agent_hero"])
+        recorded = record.get("topology") if hasattr(record, "get") else None
+        if recorded != topology_hash(obj):
+            changed.append(obj.name)
+    return [_entry("hero_topology", not changed, len(changed), 0, objects=changed)]
+
+
 def _store_row(entry: Mapping[str, Any]) -> dict[str, Any]:
     """A check as a ``gate_results`` row: a (least, most) threshold stored as the bound nearer its value."""
     limit = entry["threshold"]
@@ -772,6 +796,8 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
         else:
             low, high = budget
             checks.append(_entry("triangles", low <= triangles <= high, triangles, [low, high]))
+        if level == "T1" and sort == "character":
+            checks += _hero_topology(meshes)
         checks += outlines
         if record:
             asset: str | None = _asset_for(roots)

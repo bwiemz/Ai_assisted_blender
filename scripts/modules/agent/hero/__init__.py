@@ -11,6 +11,11 @@ Meshes' stylized head; ``base.load("BODY" | "HEAD")`` appends one into the scene
 ``base.join_neck(body, head)`` joins them into one closed mesh (parts ``body``, ``neck``, ``head``)
 whose build keys carry the head along.
 
+``character`` builds the hero base character from them: :func:`base_character` gives the joined
+base at a height with its landmarks, parts, face shading, rig, skin and pose correctives, and
+records its topology (:func:`topology_hash`), which ``agent.gate.check`` holds T1 characters to
+(``hero_topology``); :func:`face_loops` counts the edge loops around its eyes and mouth.
+
 Typical use::
 
     body = agent.hero.base.load("BODY")
@@ -18,10 +23,14 @@ Typical use::
     body["agent_provenance"]["licence"]        # "CC0-1.0"
     joined = agent.hero.base.join_neck(body, head)
     joined["max_normal_angle"], joined["gap"]  # the seam's checks
+
+    hero = agent.hero.base_character(height=1.6)
+    agent.hero.face_loops(bpy.data.objects[hero["mesh"]])["eye_loops"]
 """
 
 from __future__ import annotations
 
-from . import base
+from . import base, character
+from .character import base_character, face_loops, topology_hash
 
-__all__ = ("base",)
+__all__ = ("base", "base_character", "character", "face_loops", "topology_hash")
