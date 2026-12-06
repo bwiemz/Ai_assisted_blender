@@ -24,7 +24,9 @@ values)`` sets them, clamped to their ranges.
 silhouettes (and marked regions: eyes, mouth, hands) best match the concept's views, returning the
 best sets for a pairwise tournament. Name the keys the concept differs in (``keys=``): left out,
 every slider that moves the silhouette is fitted, more than the default budget settles.
-:func:`measure` gives the hero's height, girths and lengths.
+:func:`measure` gives the hero's height, girths and lengths, and ``outfit`` dresses it:
+``outfit.fit(obj, spec)`` makes hair, garments sized from those measurements, details and
+accessories with the existing generators, each stamped with parts and bound to the rig.
 
 Typical use::
 
@@ -46,8 +48,9 @@ Typical use::
 
 from __future__ import annotations
 
-from . import base, character, fit, sliders
+from . import base, character, fit, outfit, sliders
 from .character import base_character, face_loops, topology_hash
 from .fit import measure
 
-__all__ = ("base", "base_character", "character", "face_loops", "fit", "measure", "sliders", "topology_hash")
+__all__ = ("base", "base_character", "character", "face_loops", "fit", "measure", "outfit", "sliders",
+           "topology_hash")

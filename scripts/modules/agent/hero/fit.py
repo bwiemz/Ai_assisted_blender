@@ -113,7 +113,7 @@ def _mesh_object(value: object, arg: str) -> bpy.types.Object:
     return value
 
 
-def _landmarks_of(obj: bpy.types.Object, needed: Sequence[str]) -> dict[str, int]:
+def _landmarks_of(obj: bpy.types.Object, needed: Sequence[str], arg: str = "obj") -> dict[str, int]:
     raw = obj.get("agent_landmarks")
     found: dict[str, int] = {}
     if raw is not None and hasattr(raw, "items"):
@@ -122,7 +122,7 @@ def _landmarks_of(obj: bpy.types.Object, needed: Sequence[str]) -> dict[str, int
     count = len(cast(bpy.types.Mesh, obj.data).vertices)
     missing = sorted({name for name in needed if not 0 <= found.get(name, -1) < count})
     if missing:
-        raise ValueError(f"obj: {obj.name!r} lacks agent_landmarks {', '.join(missing)} (vertex indices), as "
+        raise ValueError(f"{arg}: {obj.name!r} lacks agent_landmarks {', '.join(missing)} (vertex indices), as "
                          "agent.hero.base_character gives the hero")
     return found
 
