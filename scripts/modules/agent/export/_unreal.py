@@ -8,7 +8,8 @@ the manifest lists with the options they need, sets the LOD screen sizes (a skel
 the BlenderAgentRuntime plugin's AgentLodLibrary: 5.9's Python cannot reach them) and the lightmap (the
 file's own lightmap UVs when the manifest has them, else generated ones on a free UV channel,
 none past Lightmass's 4), adds bone sockets and makes a material instance from the texture set, or for a toon export instances of the toon and
-outline master materials with every contract parameter. With a ragdoll it logs that the physics JSON
+outline master materials with every contract parameter (warning of any the toon master, built
+before them, does not declare). With a ragdoll it logs that the physics JSON
 was not applied: the physics asset is the one Unreal makes from the bones (made through the editor
 when the import made none, as 5.9's Interchange import does not). With springs it imports
 ``<name>.springs.json`` as ``DA_<name>_Springs`` through the BlenderAgentRuntime plugin's factory
@@ -520,6 +521,21 @@ def _outline_instance(name, contract, parent, by_file):
     return outline
 
 
+#: The toon contract's parameter groups and the kinds the material library lists them by.
+TOON_KINDS = {"scalars": "scalar", "vectors": "vector", "textures": "texture", "flags": "static_switch"}
+
+
+def _master_lacks(parent, contracts):
+    """The parameters of ``contracts`` (the toon contract and its materials' entries) the master
+    ``parent`` does not declare: it was built before them, and an instance's values for them do
+    nothing."""
+    library = unreal.MaterialEditingLibrary
+    names = {kind: {str(n) for n in getattr(library, "get_%s_parameter_names" % kind)(parent)}
+             for kind in TOON_KINDS.values()}
+    return sorted({key for contract in contracts for group, kind in TOON_KINDS.items()
+                   for key in contract.get(group, {}) if key not in names[kind]})
+
+
 def make_toon_instances(textures, mesh, kind):
     """Every material slot of the mesh gets a toon material instance of TOON_MATERIAL: the one its
     material's entry in TOON["materials"] names, with that entry's parameters (MI_<name>, the
@@ -530,6 +546,10 @@ def make_toon_instances(textures, mesh, kind):
     if parent is None:
         unreal.log_warning("no toon master at %s: keeping the PBR material instance" % TOON_MATERIAL)
         return None
+    lacking = _master_lacks(parent, [TOON] + list(TOON.get("materials", {}).values()))
+    if lacking:
+        unreal.log_warning("%s declares no %s: it was built before them, so their values do nothing; run "
+                           "build_toon_master.py again" % (TOON_MATERIAL, ", ".join(lacking)))
     outline_parent = unreal.load_asset(OUTLINE_MATERIAL)
     if outline_parent is None:
         unreal.log_warning("no outline master at %s: no outline overlay" % OUTLINE_MATERIAL)

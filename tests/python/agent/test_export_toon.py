@@ -190,6 +190,43 @@ class ToonExportTest(unittest.TestCase):
         self.assertTrue(report["ok"], report["failed"])
         self.assertEqual(report["toon"], {"present": False, "missing_textures": []})
 
+    def test_unreal_script_warns_older_master(self) -> None:
+        """The import script names the contract parameters M_AgentToon does not declare (a master
+        built before them: the instance's values would do nothing) in a warning that says to run
+        build_toon_master.py again; none against a master declaring them all."""
+        head, maps = self.head()
+        out = self.folder / "older"
+        manifest = export.export_asset([head], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                       toon=True, lods=False)
+        text = (out / manifest["script"]).read_text()
+        tree = ast.parse(text)
+        kept: list[ast.stmt] = [node for node in tree.body if (isinstance(node, ast.FunctionDef) and node.name == "_master_lacks")
+                or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in {"TOON", "TOON_KINDS"}
+                                                         for t in node.targets))]
+        self.assertEqual(len(kept), 3)
+        declared: dict[str, list[str]] = {}
+
+        def lister(kind: str) -> Any:
+            def names(_material: object) -> list[str]:
+                return declared.get(kind, [])
+            return names
+
+        library = type("Library", (), {f"get_{kind}_parameter_names": staticmethod(lister(kind))
+                                        for kind in ("scalar", "vector", "texture", "static_switch")})
+        namespace: dict[str, Any] = {"unreal": type("Unreal", (), {"MaterialEditingLibrary": library})}
+        exec(compile(ast.Module(body=kept, type_ignores=[]), manifest["script"], "exec"), namespace)  # noqa: S102 (the export's own script's function)
+        contract = namespace["TOON"]
+        polish = {"EdgeWear", "AOTint", "RoughBreakup", "GradientTop", "GradientBottom"}
+        declared.update({"scalar": [k for k in contract["scalars"] if k not in polish],
+                         "vector": [k for k in contract["vectors"] if k != "AOTintColor"],
+                         "texture": list(contract["textures"]), "static_switch": list(contract["flags"])})
+        lacking = namespace["_master_lacks"](object(), [contract])
+        self.assertEqual(lacking, sorted({*polish, "AOTintColor"}))
+        declared.update({"scalar": list(contract["scalars"]), "vector": list(contract["vectors"])})
+        self.assertEqual(namespace["_master_lacks"](object(), [contract]), [])
+        self.assertIn("_master_lacks(parent, ", text)
+        self.assertIn("build_toon_master.py", text)
+
     def test_unreal_script_toon_branch(self) -> None:
         head, maps = self.head()
         out = self.folder / "script"

@@ -10,6 +10,7 @@ import json
 import shutil
 import tempfile
 import unittest
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, cast, override
 
@@ -79,6 +80,81 @@ def corner_parts(obj: bpy.types.Object, part: str) -> npt.NDArray[np.bool_]:
     ours = np.zeros(len(mesh.polygons), dtype=np.bool_)
     ours[parts.faces_of(obj, part)] = True
     return np.repeat(ours, sizes)
+
+
+def face_uvs(obj: bpy.types.Object, part: str, place: Callable[[int, npt.NDArray[np.float32]], Sequence[float]]) -> None:
+    """Give each face of ``part`` the UVs ``place(k, uv)`` returns for its k-th corner (``uv`` its
+    current one)."""
+    mesh = mesh_of(obj)
+    uvs = np.zeros(len(mesh.loops) * 2, dtype=np.float32)
+    mesh.uv_layers[0].data.foreach_get("uv", uvs)
+    uvs = uvs.reshape(-1, 2)
+    ours = corner_parts(obj, part)
+    for polygon in mesh.polygons:
+        for k, corner in enumerate(range(polygon.loop_start, polygon.loop_start + polygon.loop_total)):
+            if ours[corner]:
+                uvs[corner] = place(k, uvs[corner].copy())
+    mesh.uv_layers[0].data.foreach_set("uv", uvs.ravel())
+
+
+#: A quad's corners on a square: the k-th corner of each face placed there (a placeholder map).
+SQUARE = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
+
+
+def on_square(k: int, _uv: npt.NDArray[np.float32]) -> Sequence[float]:
+    """Every face on the whole UV square (all of them overlap)."""
+    return SQUARE[k % 4]
+
+
+def to_middle(_k: int, _uv: npt.NDArray[np.float32]) -> Sequence[float]:
+    """Every corner at the square's middle (no UV area)."""
+    return (0.5, 0.5)
+
+
+def left_half(_k: int, uv: npt.NDArray[np.float32]) -> Sequence[float]:
+    """The layout squeezed into the square's left half."""
+    return (float(uv[0]) * 0.5, float(uv[1]))
+
+
+def stacked(k: int, _uv: npt.NDArray[np.float32]) -> Sequence[float]:
+    """Every face on one small square in the top right (all of them overlap there)."""
+    return (0.85 + 0.1 * SQUARE[k % 4][0], 0.85 + 0.1 * SQUARE[k % 4][1])
+
+
+def overlapping(obj: bpy.types.Object) -> None:
+    """The lid's and the box's faces all on the whole square."""
+    face_uvs(obj, "lid", on_square)
+    face_uvs(obj, "box", on_square)
+
+
+def flattened(obj: bpy.types.Object) -> None:
+    """The lid's faces with no UV area."""
+    face_uvs(obj, "lid", to_middle)
+
+
+def export_toon(case: unittest.TestCase, obj: bpy.types.Object) -> Path:
+    """``obj`` exported for UE5 with its toon contract into a fresh folder; the folder."""
+    folder = Path(tempfile.mkdtemp(prefix="agent_polish_material_test_"))
+    case.addCleanup(shutil.rmtree, folder, True)
+    base = bpy.data.images.new(f"{obj.name}_bc", 8, 8, alpha=True)
+    base.pixels.foreach_set(np.tile(np.array((0.6, 0.5, 0.4, 1.0), dtype=np.float32), 64).tolist())
+    base.filepath_raw = str(folder / f"{obj.name}_bc.png")
+    base.file_format = 'PNG'
+    base.save()
+    _ = export.export_asset([obj], target="UE5", out_dir=str(folder / "ue"), name=obj.name, toon=True, lods=False,
+                            textures={"base_color": str(folder / f"{obj.name}_bc.png")})
+    return folder / "ue"
+
+
+def polish_pixels(folder: Path, name: str) -> Floats:
+    """The PolishMask texture the export wrote for ``name``: one RGBA row per texel."""
+    written = json.loads((folder / f"{name}.toon.json").read_text())
+    pm = bpy.data.images.load(str(folder / written["textures"]["PolishMask"]["file"]))
+    size = np.zeros(2, dtype=np.int32)
+    pm.size.foreach_get(size)
+    pixels = np.zeros(int(size[0]) * int(size[1]) * 4, dtype=np.float32)
+    pm.pixels.foreach_get(pixels)
+    return pixels.reshape(-1, 4).astype(np.float64)
 
 
 def point_values(obj: bpy.types.Object, name: str) -> Floats:
@@ -303,6 +379,51 @@ class PolishMaterialTest(unittest.TestCase):
         self.assertGreater(float(pixels[:, 1].max()), 0.05)  # the AO tint in the lid's hollow
         report = export.verify(manifest["manifest_path"])
         self.assertTrue(report["ok"], report["failed"])
+
+    def test_export_refuses_uvs_that_cannot_carry_polish(self) -> None:
+        """A worn lid whose UVs overlap the box's (every face on the whole square), one of whose
+        faces has no UV area, or with no UV map at all: the export refuses, naming the object and
+        the polish, as Unreal would show the wear elsewhere or nowhere."""
+        cases: tuple[tuple[str, Callable[[bpy.types.Object], None] | None], ...] = (
+            ("Overlap", overlapping), ("Flat", flattened), ("Bare", None))
+        for name, spoil in cases:
+            with self.subTest(case=name):
+                box = lidded_box(name)
+                _ = toon.setup(box, base_color=(0.6, 0.5, 0.4, 1.0))
+                _ = polish.apply(box, "edge_wear", "lid", amount=0.6)
+                box = bpy.data.objects[name]
+                if spoil is None:
+                    mesh_of(box).uv_layers.remove(mesh_of(box).uv_layers[0])
+                else:
+                    spoil(box)
+                with self.assertRaises(ValueError) as caught:
+                    _ = export_toon(self, box)
+                self.assertIn(repr(name), str(caught.exception))
+                if spoil is not None:  # without a UV map every toon export is refused (its outline normals need one)
+                    self.assertIn("polish", str(caught.exception))
+
+    def test_export_allows_overlap_without_polish(self) -> None:
+        """The box's faces stacked on one square away from the worn lid's: only unpolished faces
+        overlap, so the export writes the PolishMask with the lid's wear."""
+        box = lidded_box("Stacked")
+        _ = toon.setup(box, base_color=(0.6, 0.5, 0.4, 1.0))
+        _ = polish.apply(box, "edge_wear", "lid", amount=0.6)
+        box = bpy.data.objects["Stacked"]
+        face_uvs(box, "lid", left_half)
+        face_uvs(box, "box", stacked)
+        pixels = polish_pixels(export_toon(self, box), "Stacked")
+        self.assertGreater(float(pixels[:, 0].max()), 0.2)
+
+    def test_gradient_floor_keeps_texel_alpha(self) -> None:
+        """A box graded at the bounds (bottom 0.7) and worn: its flat bottom's texels hold alpha
+        above 0, since Unreal's PNG import refills the colour of fully transparent pixels and
+        would lose the wear there."""
+        box = lidded_box("Graded")
+        _ = toon.setup(box, base_color=(0.6, 0.5, 0.4, 1.0))
+        _ = polish.apply(box, "top_down_gradient", "box", top=1.3, bottom=0.7)
+        _ = polish.apply(bpy.data.objects["Graded"], "edge_wear", "box", amount=0.6)
+        pixels = polish_pixels(export_toon(self, bpy.data.objects["Graded"]), "Graded")
+        self.assertGreaterEqual(float(pixels[:, 3].min()), 0.5 / 255.0)
 
     def test_material_param_bounds(self) -> None:
         """Out-of-bounds and unknown parameters are refused by name, changing nothing."""

@@ -1127,6 +1127,48 @@ _POLISH_SIZE = 1024
 #: Its texels where nothing is polished, as M_AgentToon reads them: no wear or AO tint, breakup
 #: 0.5 (none) and a value multiplier of 1 ((1 - 0.7) / 0.6).
 _POLISH_NONE = (0.0, 0.0, 0.5, 0.5)
+#: The least alpha a drawn texel holds: Unreal's PNG import refills the colour of fully
+#: transparent pixels, which would lose the wear, AO tint and breakup where a gradient bottoms out.
+_POLISH_ALPHA_FLOOR = 1.0 / 255.0
+#: Texels where faces with different polish overlap that the export tolerates (stray packing
+#: overlaps); from this many it refuses, as Unreal would show one face's polish on the other.
+_POLISH_OVERLAP_TEXELS = 16
+
+
+def _polish_uv_problems(mesh: bpy.types.Mesh, uv_map: str, strengths: npt.NDArray[np.float32]) -> tuple[int, int]:
+    """
+    Why ``mesh``'s first UV map cannot carry its polish (``strengths``: per corner wear, AO tint,
+    breakup and gradient): the texels at ``_POLISH_SIZE`` covered by two faces whose mean
+    strengths differ (drawn twice through ``uv_map``, the highest face index winning, then the
+    lowest), and the polished faces with no UV area (the engine samples them at one point of
+    another face's texels).
+    """
+    faces = len(mesh.polygons)
+    starts = np.zeros(faces, dtype=np.int64)
+    totals = np.zeros(faces, dtype=np.int64)
+    mesh.polygons.foreach_get("loop_start", starts)
+    mesh.polygons.foreach_get("loop_total", totals)
+    face_of = np.repeat(np.arange(faces), totals)
+    means = np.add.reduceat(strengths.astype(np.float64), starts, axis=0) / totals[:, None]
+    polished = np.maximum.reduceat(np.abs(strengths).max(axis=1), starts) > 1e-6
+    uvs = np.zeros(len(mesh.loops) * 2, dtype=np.float32)
+    mesh.uv_layers[uv_map].data.foreach_get("uv", uvs)
+    uvs = uvs.reshape(-1, 2).astype(np.float64)
+    following = np.arange(len(uvs)) + 1
+    following[starts + totals - 1] = starts
+    cross = uvs[:, 0] * uvs[following, 1] - uvs[following, 0] * uvs[:, 1]
+    flat = int((polished & (0.5 * np.abs(np.add.reduceat(cross, starts)) < 1e-12)).sum())
+    size = _POLISH_SIZE
+    ids = np.ascontiguousarray(face_of.astype(np.float32))
+    last, covered = _agent.uv_rasterize(mesh, uv_map, ids, 1, size, size, padding=0)
+    first, _covered = _agent.uv_rasterize(mesh, uv_map, ids, 1, size, size, padding=0,
+                                          face_priority=np.ascontiguousarray(-np.arange(faces, dtype=np.float32)))
+    drawn = np.frombuffer(covered, dtype=np.uint8) > 0
+    one = np.rint(np.frombuffer(last, dtype=np.float32)[drawn]).astype(np.int64)
+    other = np.rint(np.frombuffer(first, dtype=np.float32)[drawn]).astype(np.int64)
+    both = one != other
+    differ = np.abs(means[one[both]] - means[other[both]]).max(axis=1) > 1e-3
+    return int(differ.sum()), flat
 
 
 def _polish_mask(obj: bpy.types.Object, path: Path) -> str | None:
@@ -1135,7 +1177,12 @@ def _polish_mask(obj: bpy.types.Object, path: Path) -> str | None:
     corner vector and ``POLISH_GRADIENT`` value) drawn through its first UV map (the toon's) into
     an 8-bit RGBA PNG at ``path``, as M_AgentToon's ``PolishMask`` reads it: R wear, G AO tint,
     B 0.5 + breakup, A (0.3 + gradient) / 0.6, and ``_POLISH_NONE`` where no face is drawn. Its
-    file name, or None when ``obj`` has neither attribute.
+    file name, or None when ``obj`` has neither attribute. A drawn texel's A is at least
+    ``_POLISH_ALPHA_FLOOR``.
+
+    :raises ValueError: When the UV map cannot carry the polish (``_polish_uv_problems``): from
+        ``_POLISH_OVERLAP_TEXELS`` texels where faces with different polish overlap, or any
+        polished face with no UV area.
     """
     toon = _toon_module()
     mesh = cast(bpy.types.Mesh, obj.data)
@@ -1153,8 +1200,14 @@ def _polish_mask(obj: bpy.types.Object, path: Path) -> str | None:
         found = np.zeros(corners, dtype=np.float32)
         cast(bpy.types.FloatAttribute, gradient).data.foreach_get("value", found)
         values[:, 3] = found
+    overlaps, flat = _polish_uv_problems(mesh, mesh.uv_layers[0].name, values[:, :4])
+    if overlaps >= _POLISH_OVERLAP_TEXELS or flat:
+        raise ValueError(f"{obj.name!r}'s polish cannot be carried to the engine by its UV map "
+                         f"{mesh.uv_layers[0].name!r}: {overlaps} texels where faces with different polish overlap, "
+                         f"{flat} polished faces with no UV area; give the polished parts UV space of their own "
+                         f"(agent.uv.unwrap) or clear the polish")
     values[:, 2] += 0.5
-    values[:, 3] = (0.3 + values[:, 3]) / 0.6
+    values[:, 3] = np.clip((0.3 + values[:, 3]) / 0.6, _POLISH_ALPHA_FLOOR, 1.0)
     size = _POLISH_SIZE
     raw, _coverage = _agent.uv_rasterize(mesh, mesh.uv_layers[0].name, np.ascontiguousarray(values.ravel()), 5, size,
                                          size, padding=4)
