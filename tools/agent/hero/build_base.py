@@ -20,8 +20,10 @@ two CC0 sources (``doc/agent/2026-12-05-gap-list-6-decisions.md``, Task 148)::
   ``build_<name>_low`` the ``decr`` one). One end is not the other's negative: a measured
   target's ``decr`` differs from minus its ``incr`` by up to 64 % of its largest move (the
   waist's alone is exact).
-- **The head:** Human Base Meshes' ``Head - Stylized`` (``GEO-head_stylized``), its neck cap cut
-  away on the lowest vertical ring, which leaves one open neck loop.
+- **The head:** Human Base Meshes' ``Head - Stylized`` (``GEO-head_stylized``), its neck cut away
+  up to the neck's narrowest ring (where its wall is upright, as the body's is at its cut; below
+  it the neck flares towards the shoulders), which leaves one open neck loop. Only its mesh is
+  kept: the source's custom properties and drivers are dropped.
 
 MPFB2 (GPL code) runs only in a Blender started by this script, with ``BLENDER_USER_RESOURCES``
 a temporary folder: it is never installed in the user's Blender, and none of its code reaches the
@@ -60,7 +62,7 @@ PROVENANCE = {
                           "macros, helper geometry removed, cut below the head",
                 "version": MPFB_VERSION, "licence": "CC0-1.0", "url": MPFB_URL},
     HEAD_NAME: {"source": "Blender Studio, Human Base Meshes: 'Head - Stylized' (GEO-head_stylized, by Julien "
-                          "Kaspar), its neck cap removed",
+                          "Kaspar), its neck cut at its narrowest ring",
                 "version": "1.4.1", "licence": "CC0-1.0", "url": HEAD_URL},
 }
 #: The macros keyed at both ends: (key, MPFB property, value).
@@ -84,6 +86,7 @@ _DEFAULT_MACRO = 0.5
 _MIDLINE = 1e-4  # |x| of a vertex on the mirror plane
 _RING_STEPS = 400
 _RING_SPREAD = 0.08  # the most a neck ring may climb, in metres
+_NECK_ROWS = 10  # how many rows up the head's neck to look for its narrowest ring
 _MPFB_PREFIX = "src/mpfb/"
 
 
@@ -308,8 +311,39 @@ def _body() -> tuple[bpy.types.Object, dict[str, float]]:
     return body, symmetry
 
 
+def _narrowest(bm: bmesh.types.BMesh) -> int:
+    """
+    Cut the open neck of ``bm`` up to its narrowest ring (by mean distance from the ring's centre
+    across z), among its first :data:`_NECK_ROWS` rows that are each a ring of as many vertices as
+    the open loop; how many rows that cut.
+    """
+    import bmesh
+    import numpy as np
+
+    loop = {v for e in bm.edges if e.is_boundary for v in e.verts}
+    rows, seen = [loop], set(loop)
+    while len(rows) < _NECK_ROWS:
+        row = {e.other_vert(v) for v in rows[-1] for e in v.link_edges} - seen
+        if len(row) != len(loop):
+            break
+        rows.append(row)
+        seen |= row
+
+    def radius(row: set[bmesh.types.BMVert]) -> float:
+        co = np.array([v.co[:2] for v in row])
+        return float(np.linalg.norm(co - co.mean(axis=0), axis=1).mean())
+
+    best = min(range(len(rows)), key=lambda k: radius(rows[k]))
+    if best:
+        ring = [e for e in bm.edges if e.verts[0] in rows[best] and e.verts[1] in rows[best]]
+        away = next(f for e in bm.edges if e.is_boundary for f in e.link_faces)
+        _ = _cut(bm, ring, away)
+        bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context="VERTS")
+    return best
+
+
 def _head(bundle: Path) -> bpy.types.Object:
-    """The stylized head, appended from ``bundle``, its neck cap cut away (module notes)."""
+    """The stylized head, appended from ``bundle``, its neck cut at its narrowest ring (module notes)."""
     import bmesh
     import bpy
 
@@ -330,9 +364,15 @@ def _head(bundle: Path) -> bpy.types.Object:
         ring = _neck_ring(sorted(walls, key=lambda v: v.co.z)[:6])
         _ = _cut(bm, ring, min(bm.faces, key=lambda f: f.calc_center_median().z))
         bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context="VERTS")
+        print(f"[hero_base] head: neck cut {_narrowest(bm)} rows higher, at its narrowest ring")
         bm.to_mesh(mesh)
     finally:
         bm.free()
+    head.animation_data_clear()
+    head.modifiers.clear()
+    for owner in (head, mesh):
+        for key in list(owner.keys()):
+            del owner[key]
     mesh.materials.clear()
     for name in [a.name for a in mesh.attributes if a.name.startswith(".sculpt")]:
         mesh.attributes.remove(mesh.attributes[name])

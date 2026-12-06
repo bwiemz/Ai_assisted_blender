@@ -115,6 +115,42 @@ class HeroBaseTest(unittest.TestCase):
             with self.subTest(which=which):
                 self.assertEqual(hero.base.load(which)["agent_provenance"]["licence"], "CC0-1.0")
 
+    def test_no_leftovers(self) -> None:
+        """Neither object brings anything from its source file but its mesh: no custom property
+        but ``agent_provenance``, no drivers, no modifiers."""
+        for which in hero.base.KINDS:
+            with self.subTest(which=which):
+                obj = hero.base.load(which)
+                self.assertEqual(list(obj.keys()), ["agent_provenance"])
+                self.assertIsNone(obj.animation_data)
+                self.assertEqual(len(obj.modifiers), 0)
+                self.assertEqual(list(mesh_of(obj).keys()), [])
+
+    def test_neck_loops_upright(self) -> None:
+        """Each neck is cut where its wall is upright, so the join meets two near-vertical walls:
+        the loop's mean normal (from its own faces) is within 6 degrees of horizontal, and for the
+        head the loop is its neck's narrowest ring."""
+        for which in hero.base.KINDS:
+            with self.subTest(which=which):
+                obj = hero.base.load(which)
+                bm = bmesh.new()
+                try:
+                    bm.from_mesh(mesh_of(obj))
+                    bm.normal_update()
+                    loop = {v for e in bm.edges if e.is_boundary for v in e.verts}
+                    tilt = float(np.mean([v.normal.z for v in loop]))
+                    self.assertLess(abs(tilt), np.sin(np.radians(6.0)), tilt)
+                    if which == "HEAD":
+                        above = {e.other_vert(v) for v in loop for e in v.link_edges if not e.is_boundary}
+
+                        def radius(verts: set[bmesh.types.BMVert]) -> float:
+                            co = np.array([v.co[:] for v in verts])
+                            return float(np.linalg.norm(co[:, :2] - co[:, :2].mean(axis=0), axis=1).mean())
+
+                        self.assertLessEqual(radius(loop), radius(above))
+                finally:
+                    bm.free()
+
     def test_load_refuses_unknown(self) -> None:
         """An unknown kind is refused naming ``which`` and the kinds; a non-string by its type."""
         for bad in ("ARM", "body", ""):
