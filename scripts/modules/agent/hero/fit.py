@@ -446,8 +446,9 @@ def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequ
     :param regions: Boxes the agent marked on the concept: ``{view: {region: box or mask}}``, a
         region one of :data:`REGIONS`, a box ``[left, top, right, bottom]`` in the view's pixels
         (top row first), a mask (as a concept's) taken as its bounds.
-    :param keys: The sliders to fit; None: every slider that moves the silhouette by a framed
-        row over its range, or a marked region by a render pixel.
+    :param keys: The sliders to fit, best those the concept differs in; None: every slider that
+        moves the silhouette by a framed row over its range, or a marked region by a render pixel
+        (35 on the base, more than the default budget settles).
     :param budget: The most renders: ``align`` takes 15 per view each time, each try one per view.
     :param seed: Picks which way each key is tried first.
     :param top_k: How many of the best distinct slider sets ``candidates`` lists.

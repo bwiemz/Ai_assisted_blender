@@ -22,7 +22,9 @@ values)`` sets them, clamped to their ranges.
 
 ``fit`` fits them to a concept sheet: ``fit.to_concept(obj, concept)`` searches the sliders whose
 silhouettes (and marked regions: eyes, mouth, hands) best match the concept's views, returning the
-best sets for a pairwise tournament; :func:`measure` gives the hero's height, girths and lengths.
+best sets for a pairwise tournament. Name the keys the concept differs in (``keys=``): left out,
+every slider that moves the silhouette is fitted, more than the default budget settles.
+:func:`measure` gives the hero's height, girths and lengths.
 
 Typical use::
 
@@ -36,6 +38,10 @@ Typical use::
     agent.hero.face_loops(bpy.data.objects[hero["mesh"]])["eye_loops"]
     agent.hero.sliders.build(bpy.data.objects[hero["mesh"]])
     agent.hero.sliders.set(bpy.data.objects[hero["mesh"]], {"eye_size": 0.5, "jaw_taper": 0.3})
+    found = agent.hero.fit.to_concept(bpy.data.objects[hero["mesh"]], {"front": front, "right": side},
+                                      keys=["head_size", "leg_length", "shoulder_width"], origin="TOP")
+    found["candidates"]                        # the best sets, for critique.tournament_packets
+    agent.hero.measure(bpy.data.objects[hero["mesh"]])["heads_tall"]
 """
 
 from __future__ import annotations
