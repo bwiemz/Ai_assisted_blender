@@ -260,7 +260,7 @@ def _schema(ids: Sequence[str], part_names: Sequence[str]) -> dict[str, Any]:
 def packet(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *,
            questions: Sequence[str] | None = None, part: str | None = None, concept: str | None = None,
            lookdev: str | Sequence[Mapping[str, str]] | None = None, out_dir: str | None = None,
-           size: int = 256) -> dict[str, Any]:
+           size: int = 256, asset_id: str | None = None) -> dict[str, Any]:
     """
     A rubric packet for the critic: one labelled sheet of the asset (``objects`` and their
     descendants) and the questions to answer from it, each tied to its panels by their labels
@@ -276,6 +276,9 @@ def packet(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *
     :param out_dir: Where ``sheet.png`` and ``packet.json`` go; None: the label store's
         ``critiques`` folder.
     :param size: Pixels per panel side.
+    :param asset_id: The id :func:`submit` records the critique under; None: the asset's
+        (``agent.gate.asset_of``; an untagged asset in an unsaved file gets a new one each time,
+        so a caller that asks for several critiques of one asset gives its id).
     :return: ``sheet`` (``path``, ``width``, ``height``, ``panels``: the labels in reading order),
         ``questions`` (each ``id``, ``text``, ``defect`` and ``panels``), ``schema`` (the answer's
         JSON Schema), ``parts`` (what a critique may name: the asset's parts, else its meshes),
@@ -296,6 +299,8 @@ def packet(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *
     picture = None if concept is None else _picture(concept, "concept")
     renders = _lookdev(lookdev)
     cell = whole(size, "size", low=32, high=1024)
+    if asset_id is not None and (not isinstance(cast(object, asset_id), str) or not asset_id):
+        raise TypeError(f"asset_id must be a non-empty string or None, not {shown(asset_id)}")
     target = _out_dir(out_dir, "critiques")
     panels: list[dict[str, Any]] = []
     keys: dict[tuple[str, ...], str] = {}
@@ -343,7 +348,7 @@ def packet(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *
              "panels": list(drawn["panels"])}
     ids = [question.id for question, _tied in asked]
     schema = _schema(ids, names)
-    asset = asset_of(given)
+    asset = asset_id or asset_of(given)
     listed = [{"id": q.id, "text": q.text, "defect": q.defect, "panels": tied} for q, tied in asked]
     record = {"format": _PACKET_FORMAT, "version": 1, "asset_id": asset, "objects": [obj.name for obj in given],
               "sheet": sheet, "questions": [{**entry, "views": list(q.views), "passing": q.passing}

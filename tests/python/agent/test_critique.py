@@ -14,7 +14,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, override
+from typing import Any, cast, override
 
 import agent._mcp as mcp_api
 import agent_labels
@@ -129,6 +129,22 @@ class CritiqueTest(unittest.TestCase):
             _ = critique.packet([obj], questions=["lumpyy"], out_dir=str(self.folder), size=64)
         with self.assertRaisesRegex(ValueError, "hat"):
             _ = critique.packet([obj], part="hat", out_dir=str(self.folder), size=64)
+
+    def test_packet_asset_id(self) -> None:
+        """An untagged asset in an unsaved file has a new id at each packet; a given id is the
+        packet's, and its critique is recorded under it; an id that is not a string is refused."""
+        obj = asset()
+        ids = {critique.packet([obj], questions=["topology"], out_dir=str(self.folder / str(n)), size=64)["asset_id"]
+               for n in range(2)}
+        self.assertEqual(len(ids), 2)
+        given = critique.packet([obj], questions=["topology"], out_dir=str(self.folder / "given"), size=64,
+                                asset_id="hero-1")
+        self.assertEqual(given["asset_id"], "hero-1")
+        _ = critique.submit(given, {"answers": {"topology": "yes"}, "critique": []})
+        self.assertEqual([row[0] for row in self.rows()], ["hero-1"])
+        for bad in (3, "", ["hero-1"]):
+            with self.subTest(asset_id=bad), self.assertRaisesRegex(TypeError, "asset_id"):
+                _ = critique.packet([obj], out_dir=str(self.folder), size=64, asset_id=cast(Any, bad))
 
     def test_submit_validates(self) -> None:
         obj = asset()

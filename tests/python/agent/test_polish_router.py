@@ -61,25 +61,26 @@ class PolishRouterTest(unittest.TestCase):
     def test_route_direction(self) -> None:
         """``proportion_drift`` made smaller scales below 1; with no direction the lattice goes above
         1 first, then below 1 once ``adjust_proportion_lattice:+`` is tried; its taper (not signed)
-        stays at its default."""
+        stays at its default. Each call gives one of these signed attempts."""
         smaller = router.route(flaw("proportion_drift"), direction="smaller")
-        self.assertEqual([step["attempt"] for step in smaller], ["adjust_proportion_lattice:-", "part_scale:-"])
+        self.assertEqual([step["attempt"] for step in smaller], ["adjust_proportion_lattice:-"])
         for axis in ("scale_x", "scale_y", "scale_z"):
             self.assertLess(smaller[0]["params"][axis], 1.0)
-        self.assertLess(smaller[1]["params"]["factor"], 1.0)
+        scale = router.route(flaw("proportion_drift"), tried=["adjust_proportion_lattice:-"], direction="smaller")
+        self.assertEqual([step["attempt"] for step in scale], ["part_scale:-"])
+        self.assertLess(scale[0]["params"]["factor"], 1.0)
         larger = router.route(flaw("proportion_drift"), direction="larger")
         self.assertGreater(larger[0]["params"]["scale_x"], 1.0)
         either = router.route(flaw("proportion_drift"))
-        self.assertEqual([step["attempt"] for step in either], ["adjust_proportion_lattice:+", "part_scale:+"])
+        self.assertEqual([step["attempt"] for step in either], ["adjust_proportion_lattice:+"])
         self.assertGreater(either[0]["params"]["scale_x"], 1.0)
         self.assertEqual(either[0]["params"]["taper"], 0.0)
         then = router.route(flaw("proportion_drift"), tried=["adjust_proportion_lattice:+"])
-        self.assertEqual(then[0]["attempt"], "adjust_proportion_lattice:-")
+        self.assertEqual([step["attempt"] for step in then], ["adjust_proportion_lattice:-"])
         self.assertLess(then[0]["params"]["scale_x"], 1.0)
-        self.assertEqual(then[1]["attempt"], "part_scale:+")
         self.assertEqual([step["attempt"] for step in router.route(
-            flaw("proportion_drift"), tried=["adjust_proportion_lattice:+", "part_scale:+"])],
-            ["adjust_proportion_lattice:-", "part_scale:-"])
+            flaw("proportion_drift"), tried=["adjust_proportion_lattice:+", "adjust_proportion_lattice:-"])],
+            ["part_scale:+"])
         # An operator's own name marks every attempt of it tried.
         self.assertEqual(router.route(flaw("proportion_drift"), tried=["adjust_proportion_lattice"])[0]["attempt"],
                          "part_scale:+")
@@ -94,6 +95,19 @@ class PolishRouterTest(unittest.TestCase):
                     with self.subTest(defect=defect, severity=severity, tried=list(tried)):
                         ops = [step["op"] for step in steps]
                         self.assertEqual(len(ops), len(set(ops)), steps)
+                    tried += [step["attempt"] for step in steps]
+
+    def test_route_one_signed_attempt_per_call(self) -> None:
+        """One ``route`` gives at most one signed attempt: two shape changes in one step compound
+        (a lattice scale times a part scale overshoots at severity 3) and spend each other's
+        attempt unjudged (Phase B review)."""
+        signed = {name for name, op in polish.OPERATORS.items() if any(p.stronger == "both" for p in op.params)}
+        for defect in critique.DEFECTS:
+            for direction in (None, *router.DIRECTIONS):
+                tried: list[str] = []
+                while steps := router.route(flaw(defect, 3), tried=tried, direction=direction):
+                    with self.subTest(defect=defect, direction=direction, tried=list(tried)):
+                        self.assertLessEqual(sum(step["op"] in signed for step in steps), 1, steps)
                     tried += [step["attempt"] for step in steps]
 
     def test_route_exhausts(self) -> None:

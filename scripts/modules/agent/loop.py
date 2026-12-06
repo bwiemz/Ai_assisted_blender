@@ -20,8 +20,9 @@ measurably helps.
    ``polish_win``: the new version over the one it came from).
 
 Every try is logged in ``loop_steps``. A try whose operator raises is rolled back at once and
-counted; an operator routed after the one that raised never ran, and is tried later. Each
-defect's operators are tried in the router's order, each attempt once.
+counted, and only the attempt that raised is spent: the operators applied before it were rolled
+back unjudged, and one routed after it never ran, so both are tried later. Each defect's
+operators are tried in the router's order, each attempt once.
 
 The loop ends, and its checkpoint is dropped, when:
 
@@ -243,7 +244,8 @@ def _packet(state: _Loop, versions: int) -> dict[str, Any]:
     first = versions == 0 and state.tries == 0
     made = _packet_of(_live(state), part=state.part, concept=state.picture,
                       lookdev=state.lookdev if first else None,
-                      out_dir=str(state.out / f"packet_{versions}_{state.tries}"), size=state.size)
+                      out_dir=str(state.out / f"packet_{versions}_{state.tries}"), size=state.size,
+                      asset_id=state.asset)
     return {key: made[key] for key in _PACKET_KEYS}
 
 
@@ -516,9 +518,10 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
             applied.append({**result, "attempt": each["attempt"]})
     except Exception as error:  # noqa: BLE001 (an operator's failure of any kind is a failed try: rolled back, logged)
         _restore(state.base)
-        # The attempts that ran: those applied and the one that raised. One routed after it never
-        # ran and stays to be tried (a melted part's sharpen_creases raises; its bevel is not spent).
-        tried += [each["attempt"] for each in steps[:len(applied) + 1]]
+        # Only the attempt that raised is spent. Those applied before it were rolled back unjudged,
+        # and one routed after it never ran: both stay to be tried (a melted part's sharpen_creases
+        # raises; its bevel is not spent).
+        tried.append(steps[len(applied)]["attempt"])
         state.tries += 1
         reason = f"failed: {type(error).__name__}: {error}"
         _record(state, flaw, [_logged(each) for each in steps], kept=False, reason=reason)

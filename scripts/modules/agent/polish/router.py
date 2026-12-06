@@ -19,10 +19,12 @@ in ``tried``, each ``{"op", "params", "part", "attempt"}``: ``agent.polish.apply
   moves only those, all one way: ``direction="larger"`` towards ``high``, ``"smaller"`` towards
   ``low``. The critique's fixed JSON carries no direction, so the caller gives it (the loop
   derives it from the concept); without one each such operator is two attempts, ``"<op>:+"``
-  then ``"<op>:-"``, never both in one ``route`` (applied together they would cancel). Any
-  other operator is one attempt, ``"<op>"``; an operator's own name in ``tried`` marks all of
-  its attempts tried. ``tried`` holds one flaw's attempts: keep it per part and defect, as
-  operators recur across defects.
+  then ``"<op>:-"``, never both in one ``route`` (applied together they would cancel), and one
+  ``route`` gives at most one signed operator (two shape changes compound: a lattice scale times
+  a part scale overshoots, and the pair could not tell which helped). Any other operator is one
+  attempt, ``"<op>"``; an operator's own name in ``tried`` marks all of its attempts tried.
+  ``tried`` holds one flaw's attempts: keep it per part and defect, as operators recur across
+  defects.
 - **REGENERATE:** a defect no bounded edit fixes (``inconsistent_back``, ``melted_subpart``) routes
   to ``REGENERATE`` alone: the loop's answer is a new generation, not an operator.
 
@@ -136,11 +138,16 @@ def _params(op: str, sign: int, share: float) -> dict[str, Any]:
     return values
 
 
+def _signed(op: str) -> bool:
+    """Whether operator ``op`` has signed parameters (``Param.stronger`` ``both``)."""
+    return op != REGENERATE and any(p.stronger == "both" for p in OPERATORS[op].params)
+
+
 def _attempts(defect: str, direction: str | None) -> list[tuple[str, str, int]]:
     """Each attempt of ``defect``'s operators in order: (op, attempt name, sign)."""
     found: list[tuple[str, str, int]] = []
     for op in TABLE[defect]:
-        if op == REGENERATE or not any(p.stronger == "both" for p in OPERATORS[op].params):
+        if not _signed(op):
             found.append((op, op, 1))
             continue
         signs = (1, -1) if direction is None else ((1,) if direction == "larger" else (-1,))
@@ -153,7 +160,7 @@ def route(critique: Mapping[str, Any], *, tried: Sequence[str] = (), direction: 
     """
     The next attempts at a critique's flaw (module notes): up to ``STEPS`` of its defect's
     operators' attempts not in ``tried``, in ``TABLE`` order, each ``{"op", "params", "part",
-    "attempt"}`` and no operator twice; ``REGENERATE`` comes alone (``params`` empty). Empty once
+    "attempt"}``, no operator twice and at most one signed one; ``REGENERATE`` comes alone (``params`` empty). Empty once
     every attempt is tried.
 
     :param critique: ``{"part", "defect", "severity"}``: the defect one of ``TABLE``'s, severity
@@ -176,6 +183,8 @@ def route(critique: Mapping[str, Any], *, tried: Sequence[str] = (), direction: 
             if steps:
                 break
             return [{"op": REGENERATE, "params": {}, "part": part, "attempt": REGENERATE}]
+        if _signed(op) and any(_signed(step["op"]) for step in steps):
+            break  # one shape change per call: two compound, and the pair could not tell them apart
         steps.append({"op": op, "params": _params(op, sign, share), "part": part, "attempt": attempt})
         if len(steps) == STEPS:
             break

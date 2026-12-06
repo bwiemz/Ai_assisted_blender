@@ -250,6 +250,25 @@ class LoopTest(unittest.TestCase):
         self.assertEqual([applied["op"] for applied in again["applied"]],
                          ["recalc_weighted_normals", "transfer_normal_cage"])
 
+    def test_failed_try_spends_only_the_raiser(self) -> None:
+        """An operator that applied before the one that raised was rolled back unjudged: it is
+        given again; the one that raised is not."""
+        ball = dome()
+        began = self.begin(ball, "dome")
+
+        def second_breaks(obj: bpy.types.Object, op: str, part: str, **params: Any) -> dict[str, Any]:
+            if op == "recalc_weighted_normals":
+                raise RuntimeError(f"{op} on {part} broke")
+            return nudge(obj, op, part, **params)
+
+        with operators(second_breaks):
+            stepped = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+            self.assertIn("recalc_weighted_normals on dome broke", stepped["reason"])
+            again = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+        ops = [applied["op"] for applied in again["applied"]]
+        self.assertEqual(ops[0], "smooth_lumps")
+        self.assertNotIn("recalc_weighted_normals", ops)
+
     def test_inconsistent_pairwise_is_no_win(self) -> None:
         """Two orders that disagree are no win: the step is rolled back."""
         ball = dome()
@@ -368,6 +387,31 @@ class LoopTest(unittest.TestCase):
         self.assertIn("tried", ended["reason"])
         self.assertEqual(self.rows("SELECT status FROM loops WHERE loop_id=?", other["loop"]), [("exhausted",)])
         self.assertEqual(len(self.rows("SELECT * FROM queue WHERE reason='cap_hit'")), 2)
+
+    def test_one_asset_id_for_the_whole_loop(self) -> None:
+        """Every packet, critique, win and cap_hit of a loop is under the loop's asset id: the one
+        given to begin, else the one found once, even for an untagged asset in an unsaved file
+        (asked for again, its id would be new)."""
+        for name, given in (("Box", "hero-1"), ("Other", None)):
+            lidded = box(name)
+            del lidded["agent_asset_id"]
+            began = self.begin(lidded, "lid", max_tries=3, asset_id=given)
+            asset = self.rows("SELECT asset_id FROM loops WHERE loop_id=?", began["loop"])[0][0]
+            self.assertEqual(asset, given or asset)
+            packets = [began["packet"]]
+            for judged in (AFTER, BEFORE, BEFORE):  # a win, then two losses: done at max_tries
+                with operators(nudge):
+                    _ = loop.step(began["loop"], answer(packets[-1], ("lid", "proportion_drift", 1)))
+                decided = loop.decide(began["loop"], *judged)
+                if decided["packet"] is not None:
+                    packets.append(decided["packet"])
+            self.assertTrue(decided["done"])
+            self.assertEqual({packet["asset_id"] for packet in packets}, {asset})
+            self.assertIn((asset,), self.rows("SELECT DISTINCT asset_id FROM gate_results WHERE gate='G3'"))
+            self.assertEqual(self.rows("SELECT b FROM pairs WHERE a LIKE ?", f"{asset}@%"), [(asset,)])
+            self.assertIn((asset, "cap_hit"), self.rows("SELECT asset_id, reason FROM queue"))
+        # Nothing of either loop went under an id of its own.
+        self.assertEqual(len(self.rows("SELECT DISTINCT asset_id FROM gate_results WHERE gate='G3'")), 2)
 
     def test_no_checkpoint_leak(self) -> None:
         """After a loop is done, abandoned or found clean, none of its checkpoints is left, and
