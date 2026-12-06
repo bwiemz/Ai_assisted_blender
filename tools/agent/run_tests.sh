@@ -86,6 +86,31 @@ if [[ -z "${1:-}" ]]; then
   done
 fi
 
+# Tools-side tests that need their own installed venv, on full runs only.
+venv_tests=(
+  "tools/agent/triage/test_app.py:${root}/install/triage/.venv/bin/python"
+)
+if [[ -z "${1:-}" ]]; then
+  for entry in "${venv_tests[@]}"; do
+    test="${entry%%:*}"
+    python="${entry#*:}"
+    name="$(basename "${test}" .py)"
+    log="${log_dir}/${name}.log"
+    start=${SECONDS}
+    if [[ ! -x "${python}" ]]; then
+      echo "FAIL ${name} — no ${python}; run tools/agent/install.sh"
+      failed+=("${name}")
+    elif "${python}" "${src_dir}/${test}" >"${log}" 2>&1; then
+      echo "PASS ${name} ($((SECONDS - start)) s)"
+    else
+      echo "FAIL ${name} ($((SECONDS - start)) s) — ${log}"
+      grep -E "^(FAIL|ERROR):|Error" "${log}" | head -20 || true
+      failed+=("${name}")
+    fi
+    files+=("${name}")
+  done
+fi
+
 if [[ ${#failed[@]} -gt 0 ]]; then
   echo "${#failed[@]} failed: ${failed[*]}"
   exit 1

@@ -22,11 +22,12 @@ fi
 cd "${repo}"
 
 # Options go to every check; file paths go to the check whose project holds them. With no
-# paths, all three projects are checked whole.
+# paths, all four projects are checked whole.
 options=()
 toolkit_paths=()
 server_paths=()
 critic_paths=()
+triage_paths=()
 for arg in "$@"; do
     if [[ "${arg}" == -* ]]; then
         options+=("${arg}")
@@ -34,11 +35,13 @@ for arg in "$@"; do
         server_paths+=("${arg}")
     elif [[ "$(realpath -m "${arg}")" == "${repo}/tools/agent/critic"* ]]; then
         critic_paths+=("${arg}")
+    elif [[ "$(realpath -m "${arg}")" == "${repo}/tools/agent/triage"* ]]; then
+        triage_paths+=("${arg}")
     else
         toolkit_paths+=("${arg}")
     fi
 done
-any_paths=$(( ${#toolkit_paths[@]} + ${#server_paths[@]} + ${#critic_paths[@]} ))
+any_paths=$(( ${#toolkit_paths[@]} + ${#server_paths[@]} + ${#critic_paths[@]} + ${#triage_paths[@]} ))
 
 status=0
 if [[ ${any_paths} -eq 0 || ${#toolkit_paths[@]} -gt 0 ]]; then
@@ -64,6 +67,17 @@ if [[ ${any_paths} -eq 0 || ${#critic_paths[@]} -gt 0 ]]; then
             "${critic_paths[@]}" || status=$?
     else
         echo "skipped the critic: run tools/agent/install.sh first (needs ${critic_venv_python})" >&2
+    fi
+fi
+
+# The triage app, against the installed triage venv (it has FastAPI).
+if [[ ${any_paths} -eq 0 || ${#triage_paths[@]} -gt 0 ]]; then
+    triage_venv_python="${root}/install/triage/.venv/bin/python"
+    if [[ -x "${triage_venv_python}" ]]; then
+        basedpyright -p tools/agent/triage --pythonpath "${triage_venv_python}" "${options[@]}" \
+            "${triage_paths[@]}" || status=$?
+    else
+        echo "skipped the triage app: run tools/agent/install.sh first (needs ${triage_venv_python})" >&2
     fi
 fi
 exit "${status}"

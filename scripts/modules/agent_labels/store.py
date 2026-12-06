@@ -31,6 +31,7 @@ __all__ = (
     "add_gate_results",
     "add_label",
     "add_pair",
+    "add_sheet",
     "asset_id",
     "connect",
     "enqueue",
@@ -294,6 +295,24 @@ def add_pair(conn: sqlite3.Connection, a: str, b: str, winner: str | None, *, co
                           "VALUES (?, ?, ?, ?, ?, ?, ?)",
                           (_text(a, "a"), _text(b, "b"), side, _flag(consistent, "consistent"), source, weight,
                            _now()))
+    return int(cursor.lastrowid or 0)
+
+
+def add_sheet(conn: sqlite3.Connection, asset: str, path: str | Path, *, kind: str) -> int:
+    """
+    Record a sheet of an asset (a picture to judge it by), for the triage app to show. The app
+    serves only files under :func:`labels_dir`'s ``sheets`` folder.
+
+    :param asset: The asset's id.
+    :param path: The picture's absolute path.
+    :param kind: What it shows, such as ``diagnostic`` or ``lookdev``.
+    :returns: The sheet's row id.
+    """
+    where = _path(path, "path")
+    if not where.is_absolute():
+        raise ValueError(f"path must be absolute, not {str(where)!r}")
+    cursor = conn.execute("INSERT INTO sheets (asset_id, path, kind, created_at) VALUES (?, ?, ?, ?)",
+                          (_text(asset, "asset"), str(where), _text(kind, "kind"), _now()))
     return int(cursor.lastrowid or 0)
 
 

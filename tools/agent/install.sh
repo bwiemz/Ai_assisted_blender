@@ -12,6 +12,7 @@
 # - copies tools/agent/unreal (the Unreal round-trip and its plugin) to ${root}/install/unreal,
 #   where agent.export.verify(..., unreal=True) finds it once the worktree is gone
 # - copies tools/agent/critic (the critic worker) to ${root}/install/critic and syncs its venv
+# - copies tools/agent/triage (the triage web app) to ${root}/install/triage and syncs its venv
 # - links ~/.local/bin/blender-agent
 set -euo pipefail
 
@@ -24,6 +25,7 @@ readonly stock_dir="${BLENDER_AGENT_STOCK_DIR:-${HOME}/Downloads/blender-5.3.0-l
 readonly mcp_dst="${root}/install/mcp_server"
 readonly unreal_dst="${root}/install/unreal"
 readonly critic_dst="${root}/install/critic"
+readonly triage_dst="${root}/install/triage"
 # Stock Blender MCP extension: only read, to copy its bundled user manual.
 readonly stock_mcp_dir="${BLENDER_AGENT_STOCK_MCP_DIR:-${HOME}/.config/Claude/Claude Extensions/ant.dir.gh.blender.blender-mcp}"
 
@@ -48,6 +50,7 @@ refuse_protected "${install_dir}" "the install directory"
 refuse_protected "${mcp_dst}" "the MCP server directory"
 refuse_protected "${unreal_dst}" "the Unreal tools directory"
 refuse_protected "${critic_dst}" "the critic worker directory"
+refuse_protected "${triage_dst}" "the triage app directory"
 
 # Blender's own variables would move the user config out of portable/; the agent build ignores them.
 agent_blender=(env -u BLENDER_USER_RESOURCES -u BLENDER_USER_CONFIG -u BLENDER_USER_SCRIPTS
@@ -128,6 +131,15 @@ rsync -a --delete --exclude ".venv" --exclude "__pycache__" --exclude "test_*.py
 rsync -a --delete --exclude "__pycache__" \
   "${src_dir}/scripts/modules/agent_labels/" "${critic_dst}/agent_labels/"
 (cd "${critic_dst}" && uv sync --quiet --locked)
+
+# Triage app: the labelling page (FastAPI on 127.0.0.1) in its own venv, with a copy of
+# agent_labels; start it with ${triage_dst}/.venv/bin/python ${triage_dst}/app.py.
+mkdir -p "${triage_dst}"
+rsync -a --delete --exclude ".venv" --exclude "__pycache__" --exclude "test_*.py" --exclude "/agent_labels" \
+  "${src_dir}/tools/agent/triage/" "${triage_dst}/"
+rsync -a --delete --exclude "__pycache__" \
+  "${src_dir}/scripts/modules/agent_labels/" "${triage_dst}/agent_labels/"
+(cd "${triage_dst}" && uv sync --quiet --locked)
 
 # The spend gate (paid-generation ledger and Claude Code hooks): installed here the first time.
 # Replacing installed gate files needs a terminal (Brandon's), so the agent cannot widen its caps.

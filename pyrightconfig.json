@@ -8,8 +8,9 @@
 // - The forked Agent MCP Bridge add-on (scripts/addons_core/agent_bridge) and MCP server keep
 //   their upstream code as is and are not checked here; tools/agent/mcp_server/pyrightconfig.json
 //   checks BlenderAgent's own server files against the server's venv.
-// - The critic (tools/agent/critic) imports torch and transformers: its own pyrightconfig.json
-//   checks it against the installed critic's venv.
+// - The critic (tools/agent/critic) imports torch and transformers, and the triage app
+//   (tools/agent/triage) FastAPI: each has its own pyrightconfig.json, checked against its
+//   installed venv.
 // - Scripts that run inside Unreal Editor (build_toon_master.py, check_toon_import.py,
 //   check_combat_import.py, check_sequence_import.py, check_layout_import.py, roundtrip_ue.py,
 //   gym_ue.py in tools/agent/unreal)
@@ -25,6 +26,7 @@
     "tools/agent/typing",
     "tools/agent/mcp_server",
     "tools/agent/critic",
+    "tools/agent/triage",
     "tools/agent/mcp_smoke.py",
     "tools/agent/validate_gap4_mcp.py",
     "tools/agent/test_validate_gap4_mcp.py",

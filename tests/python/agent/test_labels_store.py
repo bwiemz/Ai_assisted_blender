@@ -103,6 +103,26 @@ class LabelsTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_sheets(self) -> None:
+        conn = agent_labels.connect()
+        try:
+            aid = agent_labels.asset_id("kit/door.blend")
+            agent_labels.add_asset(conn, aid, name="Door", source="kit")
+            path = agent_labels.labels_dir() / "sheets" / "door.png"
+            first = agent_labels.add_sheet(conn, aid, path, kind="diagnostic")
+            second = agent_labels.add_sheet(conn, aid, str(path), kind="diagnostic")
+            self.assertNotEqual(first, second)
+            row = conn.execute("SELECT asset_id, path, kind FROM sheets WHERE id = ?", (first,)).fetchone()
+            self.assertEqual(tuple(row), (aid, str(path), "diagnostic"))
+            with self.assertRaisesRegex(ValueError, "path"):
+                agent_labels.add_sheet(conn, aid, "door.png", kind="diagnostic")  # a relative path
+            with self.assertRaisesRegex(ValueError, "kind"):
+                agent_labels.add_sheet(conn, aid, path, kind="")
+            with self.assertRaisesRegex(TypeError, "path"):
+                agent_labels.add_sheet(conn, aid, 3, kind="diagnostic")  # pyright: ignore[reportArgumentType] (an MCP caller's JSON)
+        finally:
+            conn.close()
+
     def test_refuses_blender_config(self) -> None:
         os.environ["BLENDER_AGENT_LABELS"] = str(Path.home() / ".config" / "blender" / "5.3" / "x")
         with self.assertRaisesRegex(ValueError, "BLENDER_AGENT_LABELS"):
