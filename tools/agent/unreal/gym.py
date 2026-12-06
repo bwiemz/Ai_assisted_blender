@@ -11,10 +11,13 @@ through ``gym_ue.py``, with orthographic cameras framing the sphere round the ex
 (``framing``) as ``agent.snapshot`` frames a view (on the view's direction at twice the radius,
 1.05 radii to each side): lit under the toon materials, then with every material slot and overlay
 set to ``M_AgentMask`` (unlit white) on black. Blender draws the same views of the export's objects
-on the same sphere (TOON under the preset's sun, and SILHOUETTE); ``compare`` gives each view's
-silhouette IoU and the light, mid and dark shares of lightness inside each side's mask (L*/100
-banded at ``BANDS``, as ``agent.style`` bands value shares). A view passes with an IoU of at least
-``PASS_IOU`` and no share more than ``PASS_SHARE_DELTA`` from Blender's.
+on the same sphere: toon-shaded under the preset's sun without outlines, as ``agent.style``
+measures value shares (Blender's preview outlines are at least a pixel wide, Unreal's hull
+narrower), with its coverage for the silhouette, and at rest, as Unreal shows a skeletal mesh with
+no animation (its reference pose); the posed file is given back as it was. ``compare`` gives each
+view's silhouette IoU and the light, mid and dark shares of lightness inside each side's mask
+(L*/100 banded at ``BANDS``, as ``agent.style`` bands value shares). A view passes with an IoU of
+at least ``PASS_IOU`` and no share more than ``PASS_SHARE_DELTA`` from Blender's.
 
 ``run`` holds the GPU (``agent_labels.gpu.lock("unreal")``) for the whole run, and runs inside
 Blender with the file the export came from open (it draws Blender's side); ``compare``,
@@ -27,11 +30,12 @@ Lighting presets are ``lighting/<name>.json`` beside this file (``lighting_prese
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -262,13 +266,39 @@ def _blender_views(manifest: Mapping[str, Any], views: str | Sequence[str]) -> l
     return found
 
 
+@contextlib.contextmanager
+def _at_rest(objs: Sequence[Any]) -> Generator[None, None, None]:
+    """The armatures deforming ``objs`` (by modifier or armature parent) at rest, then as they were."""
+    import bpy
+
+    armatures: dict[str, Any] = {}
+    for obj in objs:
+        found = [modifier.object for modifier in obj.modifiers if isinstance(modifier, bpy.types.ArmatureModifier)]
+        if obj.parent is not None and obj.parent_type == 'ARMATURE':
+            found.append(obj.parent)
+        for rig in found:
+            if rig is not None and isinstance(rig.data, bpy.types.Armature):
+                armatures.setdefault(rig.data.name, rig.data)
+    before = {name: data.pose_position for name, data in armatures.items()}
+    try:
+        for data in armatures.values():
+            data.pose_position = 'REST'
+        bpy.context.view_layer.update()
+        yield
+    finally:
+        for name, data in armatures.items():
+            data.pose_position = before[name]
+        bpy.context.view_layer.update()
+
+
 def _blender_side(manifest: Mapping[str, Any], views: Sequence[View], shots: Sequence[Mapping[str, str]],
                   sphere: tuple[list[float], float], preset: Mapping[str, Any], folder: Path
                   ) -> tuple[list[dict[str, Any]], str]:
-    """Blender's TOON and SILHOUETTE views of the export's objects on the same sphere, compared with
-    Unreal's shots, and the sheet: Blender TOON | Unreal lit | the masks, a row per view."""
+    """Blender's views of the export's objects at rest on the same sphere (toon-shaded without
+    outlines, and their coverage), compared with Unreal's shots, and the sheet: Blender | Unreal
+    lit | the masks, a row per view."""
     import bpy
-    from agent import image, snapshot
+    from agent import image, snapshot, toon
 
     objs = [bpy.data.objects[name] for name in _object_names(manifest)]
     per_meter = float(cast(Mapping[str, Any], manifest["units"])["per_meter"])
@@ -277,26 +307,31 @@ def _blender_side(manifest: Mapping[str, Any], views: Sequence[View], shots: Seq
     sun = [float(v) for v in UE_AXES.T @ np.array(preset["sun"], dtype=np.float64)]
     masks: tuple[list[npt.NDArray[np.bool_]], list[npt.NDArray[np.bool_]]] = ([], [])
     lights: tuple[list[npt.NDArray[np.float64]], list[npt.NDArray[np.float64]]] = ([], [])
+    drawings: list[tuple[npt.NDArray[np.uint8], npt.NDArray[np.bool_]]] = []
+    with _at_rest(objs):
+        attributes = toon.gbuffer_attributes(objs)
+        for name, _direction, _up in views:
+            buffer = snapshot.gbuffer(objs, name, size=SIZE, attributes=attributes, bounds=bounds)
+            # Rows top first, as the shots are read.
+            drawings.append((toon.shade(buffer, light=sun, outlines=False)[::-1], (buffer.tri >= 0)[::-1]))
     pictures: list[tuple[str, str]] = []
-    for (name, _direction, _up), shot in zip(views, shots, strict=True):
-        toon = snapshot.view_pixels(objs, name, "TOON", size=SIZE, light=sun, bounds=bounds)[::-1]
-        ours = snapshot.view_pixels(objs, name, "SILHOUETTE", size=SIZE, bounds=bounds)[::-1][..., 0] > 127
+    for (name, _direction, _up), shot, (shaded, ours) in zip(views, shots, drawings, strict=True):
         lit, flat = image.read(shot["lit"], origin="TOP"), image.read(shot["mask"], origin="TOP")
         if lit.shape[:2] != (SIZE, SIZE) or flat.shape[:2] != (SIZE, SIZE):
             raise RuntimeError(f"view {name!r}: Unreal's shots are {lit.shape[:2]} and {flat.shape[:2]}, not {SIZE}")
         theirs = lightness(flat) > 0.5
         masks[0].append(ours)
         masks[1].append(theirs)
-        lights[0].append(lightness(toon.astype(np.float64) / 255.0))
+        lights[0].append(lightness(shaded.astype(np.float64) / 255.0))
         lights[1].append(lightness(lit))
-        drawn = image.write(folder / f"blender_{name}.png", toon.astype(np.float64) / 255.0, origin="TOP")
+        drawn = image.write(folder / f"blender_{name}.png", shaded.astype(np.float64) / 255.0, origin="TOP")
         both = np.zeros((SIZE, SIZE, 3), dtype=np.float64)
         both[ours & theirs], both[ours & ~theirs], both[~ours & theirs] = _BOTH, _BLENDER_ONLY, _UE_ONLY
         pictures.append((str(drawn), str(image.write(folder / f"masks_{name}.png", both, origin="TOP"))))
     compared = compare(masks[0], masks[1], lights[0], lights[1], views=[view[0] for view in views])
     panels: list[dict[str, Any]] = []
     for entry, shot, (drawn, both) in zip(compared, shots, pictures, strict=True):
-        panels += [{"image": drawn, "label": f"{entry['view']} Blender TOON"},
+        panels += [{"image": drawn, "label": f"{entry['view']} Blender, at rest"},
                    {"image": shot["lit"], "label": f"{entry['view']} Unreal"},
                    {"image": both, "label": f"IoU {entry['iou']:.3f}  shares {entry['share_delta']:.2f}"}]
     made = snapshot.sheet(panels, columns=3, size=SHEET_CELL, filepath=str(folder / SHEET_FILE),

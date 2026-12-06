@@ -755,7 +755,8 @@ class GBuffer:
 
 
 def gbuffer(objects: Iterable[bpy.types.Object | str], view: str = "front", *, size: int = 384,
-            attributes: Sequence[str] = (), direction: Sequence[float] | None = None) -> GBuffer:
+            attributes: Sequence[str] = (), direction: Sequence[float] | None = None,
+            bounds: tuple[Sequence[float], float] | None = None) -> GBuffer:
     """
     The visibility buffer of one view of the evaluated objects, framed as ``view_pixels`` frames
     them, for shading on the CPU (``toon.shade``) or reading mesh values per pixel. The scene is
@@ -768,6 +769,8 @@ def gbuffer(objects: Iterable[bpy.types.Object | str], view: str = "front", *, s
     :param direction: Instead of ``view``, any view: the direction from the objects to the camera
         (x, y, z, any length but 0), framed alike. Up is +Z, or, looking straight down (up), +Y
         (-Y), as the named views have it: ``(0, -1, 0)`` draws as ``"front"`` does.
+    :param bounds: ``(centre, radius)``: frame this world-space sphere instead of the objects'
+        bounds, as ``view_pixels`` does.
     :raises ValueError: For an attribute ``GBuffer.attribute`` cannot read (an edge domain, a
         matrix, ...), or a direction of length 0.
     """
@@ -776,13 +779,14 @@ def gbuffer(objects: Iterable[bpy.types.Object | str], view: str = "front", *, s
     if isinstance(names, str) or not isinstance(names, Sequence) or \
             not all(isinstance(n, str) for n in names):
         raise TypeError(f"attributes must be a list of attribute names, not {attributes!r}")
+    sphere = None if bounds is None else _check_bounds(bounds)
     if direction is None:
-        objs, depsgraph, view_matrix, projection = _frame(objects, view, None)
+        objs, depsgraph, view_matrix, projection = _frame(objects, view, None, sphere)
     else:
         towards = _direction(direction)
         objs = _resolve(objects)
         depsgraph = bpy.context.evaluated_depsgraph_get()
-        centre, radius = _world_bounds(objs, depsgraph)
+        centre, radius = sphere if sphere is not None else _world_bounds(objs, depsgraph)
         view_matrix, projection = _look(towards, _up_for(towards), centre, radius)
     return _draw_gbuffer(objs, depsgraph, view_matrix, projection, size, attributes)
 

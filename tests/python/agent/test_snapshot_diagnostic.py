@@ -247,6 +247,18 @@ class DiagnosticTest(unittest.TestCase):
             with self.assertRaisesRegex((TypeError, ValueError), "bounds", msg=repr(bad)):
                 _ = covered(bounds=bad)
 
+    def test_gbuffer_on_given_bounds(self) -> None:
+        obj = cube()
+        sphere = ((1.0, 0.0, 0.5), 3.0)
+        drawn = snapshot.view_pixels([obj], "az30el20", "SILHOUETTE", size=64, bounds=sphere)[..., 0] > 127
+        buffer = snapshot.gbuffer([obj], "az30el20", size=64, bounds=sphere)
+        self.assertTrue(np.array_equal(buffer.tri >= 0, drawn))
+        self.assertFalse(np.array_equal(snapshot.gbuffer([obj], "az30el20", size=64).tri >= 0, drawn))
+        along = snapshot.gbuffer([obj], size=64, direction=(0.5, -1.0, 0.4), bounds=sphere)
+        self.assertTrue((along.tri >= 0).any())
+        with self.assertRaisesRegex(TypeError, "bounds"):
+            _ = snapshot.gbuffer([obj], "front", size=64, bounds=(1.0, 2.0))  # pyright: ignore[reportArgumentType]
+
     def test_dense_wireframe_is_noted(self) -> None:
         bm = bmesh.new()
         _ = bmesh.ops.create_uvsphere(bm, u_segments=128, v_segments=64, radius=1.0)

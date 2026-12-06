@@ -109,6 +109,9 @@ class GymTest(unittest.TestCase):
         preset = gym.lighting_preset("toon_default")
         self.assertEqual(preset["sun"], [1.0, 0.3, 0.4])  # gap list 5's sun
         self.assertEqual(preset["post"]["auto_exposure_method"], "AEM_MANUAL")
+        # Unreal's tone curve off, so the toon master's colours show as authored (Blender's TOON has none).
+        self.assertEqual({key: preset["post"][key] for key in ("tone_curve_amount", "expand_gamut", "blue_correction")},
+                         {"tone_curve_amount": 0.0, "expand_gamut": 0.0, "blue_correction": 0.0})
         self.assertIn("toon_default", gym.lighting_presets())
         with self.assertRaisesRegex(ValueError, "toon_defualt"):
             _ = gym.lighting_preset("toon_defualt")
