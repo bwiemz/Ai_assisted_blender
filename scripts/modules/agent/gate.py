@@ -47,6 +47,7 @@ __all__ = (
 
 import json
 import math
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -282,6 +283,8 @@ def _shape(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph) -> _Shape:
         mesh.calc_loop_triangles()
         tris = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
         mesh.loop_triangles.foreach_get("vertices", tris)
+        if np.linalg.det(m[:3, :3]) < 0.0:
+            tris = tris.reshape(-1, 3)[:, ::-1].ravel()  # a mirroring transform: drawn the right way out
         tri_face = np.zeros(len(mesh.loop_triangles), dtype=np.int32)
         mesh.loop_triangles.foreach_get("polygon_index", tri_face)
         totals = np.zeros(faces, dtype=np.int64)
@@ -567,19 +570,29 @@ def _store_row(entry: Mapping[str, Any]) -> dict[str, Any]:
             "value": entry["value"], "threshold": limit, "passed": entry["passed"], "advisory": False}
 
 
-def _asset_key(roots: Sequence[bpy.types.Object]) -> str:
-    return f"{bpy.data.filepath or '<unsaved>'}|{','.join(sorted(o.name for o in roots))}"
+def _asset_for(roots: Sequence[bpy.types.Object]) -> str:
+    """
+    The roots' ``agent_asset_id``, else a new id: from the file and the roots' names in a saved
+    file, else a unique one (an unsaved file's names say nothing lasting: another session's
+    unsaved "Box" is another asset).
+    """
+    tagged = next((str(r["agent_asset_id"]) for r in roots if r.get("agent_asset_id")), None)
+    if tagged:
+        return tagged
+    names = ",".join(sorted(o.name for o in roots))
+    return agent_labels.asset_id(f"{bpy.data.filepath}|{names}" if bpy.data.filepath
+                                 else f"<unsaved>|{names}|{uuid.uuid4().hex}")
 
 
-@returns("passed", "tier", "kind", "checks", "advisory",
+@returns("passed", "tier", "kind", "checks", "advisory", "asset_id",
          nested={"checks": ("gate", "name", "passed", "value", "threshold", "view", "region", "detail")})
 def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kind: str, *, texture_size: int = 2048,
           character_height: float = 1.8, concept: Mapping[str, Any] | None = None,
           thresholds: Mapping[str, Any] | None = None, origin: str | None = None) -> dict[str, Any]:
     """
-    Run Gate 1 on an asset: ``objects`` and their descendants (the meshes among them are checked).
-    The results go to the label store's ``gate_results`` under the asset's id (the roots'
-    ``agent_asset_id`` from :func:`tag_asset`, else one made from the file and the roots' names).
+    Run Gate 1 on an asset: ``objects`` and their descendants (the meshes among them with faces
+    are checked). The results go to the label store's ``gate_results`` under the asset's id: the
+    roots' ``agent_asset_id`` (:func:`tag_asset`), else a new one, which the roots are given.
 
     :param tier: ``T1``, ``T2`` or ``T3`` (:data:`TIERS`).
     :param kind: What the asset is (:data:`KINDS`): it picks the budget and the size rule.
@@ -597,8 +610,10 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
     :param origin: Row order of arrays in ``concept``: 'TOP' or 'BOTTOM'; required when it holds any.
     :return: ``passed`` (no check failed: one that could not measure, ``passed`` None, does not
         fail), ``tier``, ``kind``, ``checks`` (``{"gate": "G1", "name", "passed", "value",
-        "threshold", "view", "region", "detail"}`` each) and ``advisory`` (learned scores: none yet).
-    :raises ValueError: For a bad tier, kind, size, threshold or concept, or objects holding no mesh.
+        "threshold", "view", "region", "detail"}`` each), ``advisory`` (learned scores: none yet)
+        and ``asset_id``.
+    :raises ValueError: For a bad tier, kind, size, threshold or concept, or objects holding no
+        mesh with faces.
     """
     every, roots = _asset_objects(objects)
     level = _choice(tier, "tier", TIERS)
@@ -615,7 +630,10 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
             for obj in meshes:
                 _ = outline_off(obj, cleanup)  # a render effect, not the mesh
             depsgraph = bpy.context.evaluated_depsgraph_get()
-            shapes = [_shape(obj, depsgraph) for obj in meshes]
+            shapes = [shape for obj in meshes if (shape := _shape(obj, depsgraph)).faces]
+            if not shapes:
+                raise ValueError(f"objects: {', '.join(repr(o.name) for o in meshes)} have no faces to check")
+            meshes = [shape.obj for shape in shapes]
             outlines = _silhouettes(meshes, concepts, lambda view, region: _silhouette_limit(
                 limits, conn, level, sort, view, region))
         reports = [health_report(obj, self_intersections=False) for obj in meshes]
@@ -640,15 +658,17 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
             low, high = budget
             checks.append(_entry("triangles", low <= triangles <= high, triangles, [low, high]))
         checks += outlines
-        asset = next((str(r["agent_asset_id"]) for r in roots if r.get("agent_asset_id")), None) \
-            or agent_labels.asset_id(_asset_key(roots))
+        asset = _asset_for(roots)
         _ = agent_labels.add_asset(conn, asset, name=", ".join(r.name for r in roots), source="blender", tier=level,
                                    kind=sort)
         _ = agent_labels.add_gate_results(conn, asset, [_store_row(c) for c in checks])
     finally:
         conn.close()
+    for root in roots:
+        if not root.get("agent_asset_id") and root.library is None:  # a linked object takes no property
+            root["agent_asset_id"] = asset
     return {"passed": all(c["passed"] is not False for c in checks), "tier": level, "kind": sort, "checks": checks,
-            "advisory": []}
+            "advisory": [], "asset_id": asset}
 
 
 def _report_checks(reports: object) -> list[tuple[str, str, list[Mapping[str, Any]]]]:
@@ -735,7 +755,8 @@ def tag_asset(objects: bpy.types.Object | Sequence[bpy.types.Object], *, tier: s
 
     :param tier: ``T1``, ``T2`` or ``T3``.
     :param kind: One of :data:`KINDS`.
-    :param asset_id: The id to give it; None makes one from the file and the roots' names.
+    :param asset_id: The id to give it; None keeps the roots' ``agent_asset_id``, else makes one
+        (from the file and the roots' names in a saved file, else a unique one).
     :return: The asset's id.
     """
     _every, roots = _asset_objects(objects)
@@ -743,7 +764,7 @@ def tag_asset(objects: bpy.types.Object | Sequence[bpy.types.Object], *, tier: s
     sort = _choice(kind, "kind", KINDS)
     if asset_id is not None and (not isinstance(cast(object, asset_id), str) or not asset_id):
         raise TypeError(f"asset_id must be a non-empty string or None, not {shown(asset_id)}")
-    asset = asset_id or agent_labels.asset_id(_asset_key(roots))
+    asset = asset_id or _asset_for(roots)
     conn = agent_labels.connect()
     try:
         _ = agent_labels.add_asset(conn, asset, name=", ".join(r.name for r in roots), source="blender", tier=level,

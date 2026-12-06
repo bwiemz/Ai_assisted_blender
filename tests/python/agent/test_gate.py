@@ -210,6 +210,56 @@ class GateTest(unittest.TestCase):
         window = kit.piece("WALL_WINDOW")
         self.assertEqual(found(gate.check(window, "T2", "modular"), "size", "door"), [])
 
+    def test_mirrored_asset_measures_as_shown(self) -> None:
+        """A piece mirrored by a parent's negative scale draws right way out, and measures as the unmirrored one."""
+        scene = bpy.context.scene
+        assert scene is not None
+
+        def mirrored(child: bpy.types.Object, name: str) -> bpy.types.Object:
+            holder = bpy.data.objects.new(name, None)
+            scene.collection.objects.link(holder)
+            holder.scale = (-1.0, 1.0, 1.0)
+            child.parent = holder
+            bpy.context.view_layer.update()
+            return holder
+
+        def shares(result: dict[str, Any]) -> dict[str | None, float | None]:
+            return {c["view"]: c["value"] for c in found(result, "normals") if c["view"] is not None}
+
+        plain = shares(gate.check(box("Plain"), "T3", "prop"))
+        self.assertEqual(shares(gate.check(mirrored(box("Flipped"), "Mirror"), "T3", "prop")), plain)
+        (entry,) = found(gate.check(mirrored(kit.piece("WALL_DOOR"), "DoorMirror"), "T2", "modular"), "size", "door")
+        self.assertAlmostEqual(entry["value"], 2.34, delta=0.01)
+        self.assertAlmostEqual(entry["detail"]["width"], 1.08, delta=0.01)
+
+    def test_unsaved_assets_get_their_own_ids(self) -> None:
+        """In an unsaved file the roots' names say nothing lasting: each asset gets its own id, kept on its roots."""
+        first = box()
+        result = gate.check(first, "T3", "prop")
+        asset = first.get("agent_asset_id")
+        self.assertIsInstance(asset, str)
+        self.assertEqual(result["asset_id"], asset)
+        self.assertEqual(gate.check(first, "T3", "prop")["asset_id"], asset)
+        self.assertEqual(gate.tag_asset(first, tier="T3", kind="prop"), asset)
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        second = box()  # another unsaved file's "Box"
+        self.assertNotEqual(gate.check(second, "T3", "prop")["asset_id"], asset)
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.assertNotEqual(gate.tag_asset(box(), tier="T3", kind="prop"), asset)
+
+    def test_mesh_without_faces(self) -> None:
+        scene = bpy.context.scene
+        assert scene is not None
+        hollow = bpy.data.objects.new("Hollow", bpy.data.meshes.new("Hollow"))
+        scene.collection.objects.link(hollow)
+        with self.assertRaisesRegex(ValueError, "Hollow"):
+            _ = gate.check(hollow, "T3", "prop")
+        cube = box()
+        hollow.parent = cube
+        bpy.context.view_layer.update()
+        result = gate.check(cube, "T3", "prop")  # beside a mesh with faces, it is left out
+        self.assertTrue(result["passed"], result["checks"])
+
     def test_rotated_parented_asset(self) -> None:
         turn = Matrix.Rotation(math.radians(30.0), 4, 'Z') @ Matrix.Rotation(math.radians(15.0), 4, 'X')
         place = Matrix.Translation((3.0, -2.0, 1.0)) @ turn @ Matrix.Scale(2.0, 4)
