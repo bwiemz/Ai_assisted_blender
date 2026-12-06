@@ -210,5 +210,53 @@ class HeroCharacterTest(unittest.TestCase):
         self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.armatures)), counts)
 
 
+class HeroNamesTest(unittest.TestCase):
+    """base_character never takes over datablocks another character owns."""
+
+    @override
+    def setUp(self) -> None:
+        labels = tempfile.TemporaryDirectory()
+        self.addCleanup(labels.cleanup)
+        old = os.environ.get("BLENDER_AGENT_LABELS")
+        self.addCleanup(lambda: os.environ.__setitem__("BLENDER_AGENT_LABELS", old) if old is not None
+                        else os.environ.pop("BLENDER_AGENT_LABELS", None))
+        os.environ["BLENDER_AGENT_LABELS"] = str(Path(labels.name) / "labels")
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_names_never_overwrite(self) -> None:
+        """After the first hero's mesh is renamed, a second one gets a rig, face SDF image and toon
+        materials of its own (named the Blender way): the first's are left as they were."""
+        first = hero.base_character()
+        alice = bpy.data.objects[cast(str, first["mesh"])]
+        alice.name = "Alice"
+        rig = bpy.data.objects[cast(str, first["armature"])]
+        settings = toon.settings_of(alice)
+        assert settings is not None
+        image = bpy.data.images[cast(str, settings.sdf)]
+        width, height = cast(tuple[int, int], tuple(cast(Any, image.size)))  # the stubs give size no indexing
+        count = width * height * image.channels
+        pixels = np.zeros(count, dtype=np.float32)
+        image.pixels.foreach_get(pixels)
+        bones = len(cast(bpy.types.Armature, rig.data).bones)
+        materials = {m.name for m in mesh_of(alice).materials if m is not None}
+
+        second = hero.base_character()
+        new = bpy.data.objects[cast(str, second["mesh"])]
+        self.assertNotEqual(second["armature"], first["armature"])
+        self.assertIsNot(bpy.data.objects[cast(str, second["armature"])], rig)
+        self.assertEqual((rig.name, len(cast(bpy.types.Armature, rig.data).bones)), (first["armature"], bones))
+        skinned = [m for m in alice.modifiers if isinstance(m, bpy.types.ArmatureModifier)]
+        self.assertEqual([m.object for m in skinned], [rig])
+        new_settings = toon.settings_of(new)
+        assert new_settings is not None
+        self.assertNotEqual(new_settings.sdf, settings.sdf)
+        self.assertIsNotNone(image.packed_file)
+        kept = np.zeros(count, dtype=np.float32)
+        image.pixels.foreach_get(kept)
+        np.testing.assert_array_equal(kept, pixels)
+        self.assertTrue(materials.isdisjoint(m.name for m in mesh_of(new).materials if m is not None))
+        self.assertEqual({m.name for m in mesh_of(alice).materials if m is not None}, materials)
+
+
 if __name__ == "__main__":
     _ = unittest.main()

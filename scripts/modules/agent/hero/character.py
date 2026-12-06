@@ -83,6 +83,8 @@ CORRECTIVES: tuple[tuple[str, str, str, float], ...] = (
 )
 _HINGES = {"elbow": "upperarm", "knee": "thigh"}  # each hinge joint's upper bone
 _RELAX_STEPS, _RELAX_RATE = 60, 0.5  # the correctives' sliding (measured on the base, Task 150)
+#: The materials ``agent.toon.setup`` names after the object (``<prefix>_<object name>``).
+_TOON_MATERIALS = ("AgentToon", "AgentOutline")
 _TOPOLOGY_TAG = b"agent-hero-topology/1:"
 _SDF_SIZE = 512
 _FACE_BLEND_RINGS = 3  # the face's normals blend into the head's over this many edge rings
@@ -280,7 +282,10 @@ def base_character(*, name: str = "Hero", height: float = 1.65) -> dict[str, Any
     The build keys (``build_*``) are kept, at 0. On any failure the file is restored as it was
     (``agent.checkpoint.transaction``).
 
-    :param name: The mesh object's name (named the Blender way when taken).
+    :param name: The mesh object's name, named the Blender way (``Hero.001``) when it or a name made
+        from it is taken: its rig ``<name>_rig``, its face SDF image ``<name>_FaceSDF``, its toon
+        materials ``AgentToon_<name>`` and ``AgentOutline_<name>``; nothing another character owns
+        is taken over.
     :param height: The character's height in metres.
     :return: ``mesh`` and ``armature`` (object names), ``landmarks`` (name -> vertex index),
         ``topology`` (the hash).
@@ -296,7 +301,7 @@ def base_character(*, name: str = "Hero", height: float = 1.65) -> dict[str, Any
     recorded, marks = _read_landmarks()
     with transaction():
         body, head = load("BODY"), load("HEAD")
-        obj = bpy.data.objects[cast(str, join_neck(body, head, name=name)["object"])]
+        obj = bpy.data.objects[cast(str, join_neck(body, head, name=_free_name(name))["object"])]
         for part in (body, head):
             data = part.data
             bpy.data.objects.remove(part)
@@ -320,6 +325,22 @@ def base_character(*, name: str = "Hero", height: float = 1.65) -> dict[str, Any
         _face_shading(obj, faces)
         obj["agent_hero"] = {"topology": topology}
     return {"mesh": obj.name, "armature": armature.name, "landmarks": dict(marks), "topology": topology}
+
+
+def _taken(stem: str) -> bool:
+    """Whether an object ``stem``, or anything :func:`base_character` names after it, exists."""
+    data = bpy.data
+    return (stem in data.objects or f"{stem}_rig" in data.objects or f"{stem}_FaceSDF" in data.images
+            or any(f"{prefix}_{stem}" in data.materials for prefix in _TOON_MATERIALS))
+
+
+def _free_name(name: str) -> str:
+    """``name``, else the first of ``name.001``, ``name.002``, ... that is not :func:`_taken`."""
+    stem, count = name, 0
+    while _taken(stem):
+        count += 1
+        stem = f"{name}.{count:03d}"
+    return stem
 
 
 def _correctives(obj: bpy.types.Object, armature: bpy.types.Object) -> None:
