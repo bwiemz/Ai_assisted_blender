@@ -41,6 +41,7 @@ from mcp.types import CallToolResult, ImageContent, TextContent
 ROOT = Path(os.environ.get("BLENDER_AGENT_ROOT", Path.home() / "BlenderAgent"))
 BLENDER = ROOT / "install" / "blender-5.3-agent" / "blender"
 SERVER = ROOT / "install" / "mcp_server" / ".venv" / "bin" / "blender-agent-mcp"
+CRITIC_WORKER = Path(__file__).resolve().parent / "critic" / "worker.py"
 RESERVED_PORTS = {9876, 9877}
 
 
@@ -119,11 +120,48 @@ def make_ledger(folder: str) -> None:
         del sys.modules[spec.name]
 
 
+def start_critic(labels: str) -> subprocess.Popen[str]:
+    """The critic worker with only its weightless fake model in use, on a private port, reading ``labels``."""
+    return subprocess.Popen([sys.executable, str(CRITIC_WORKER), "--port", "0", "--mode", "RESIDENT"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                            env={**os.environ, "BLENDER_AGENT_LABELS": labels})
+
+
 async def run(port: int, checks: Checks) -> None:
-    # The spend tools write to a throwaway label store, never the real ledger.
+    # The spend tools write to a throwaway label store, never the real ledger; the critic worker
+    # (the weightless fake model, on a private port) reads the same one.
     with tempfile.TemporaryDirectory() as labels:
         make_ledger(labels)
-        await run_session(port, checks, labels)
+        worker = start_critic(labels)
+        try:
+            assert worker.stdout is not None
+            ready = worker.stdout.readline()
+            checks.check(ready.startswith("AGENT_CRITIC_READY "), f"the critic worker starts (got {ready!r})")
+            critic = str(json.loads(ready.split(" ", 1)[1])["port"]) if ready.startswith("AGENT_CRITIC_READY ") else "0"
+            await run_session(port, checks, labels, critic)
+        finally:
+            worker.kill()
+            _ = worker.wait(10)
+            if worker.stdout is not None:
+                worker.stdout.close()
+
+
+async def check_encoder(session: ClientSession, checks: Checks, labels: str) -> None:
+    """agent_encoder_scores: the cube's panels drawn in Blender, scored by the fake model (no weights)."""
+    found = json_of(await session.call_tool("agent_encoder_scores", {
+        "objects": ["Cube"], "views": ["front", "back"], "models": ["fake"]}))
+    scores = cast("dict[str, dict[str, float]]", found.get("scores") or {})
+    checks.check(found.get("available") is True and set(scores.get("fake", {})) == {"front", "back"}
+                 and found.get("advisory") == {"fake": True} and found.get("worst", {}).get("fake") in ("front", "back"),
+                 f"agent_encoder_scores scores the cube's front and back (got {json.dumps(found)[:300]})")
+    sheet = Path(str(found.get("sheet")))
+    listing = sheet / "panels.json"
+    listed = cast("dict[str, list[object]]", json.loads(listing.read_text(encoding="utf-8")) if listing.is_file() else {})
+    checks.check(sheet.is_relative_to(Path(labels) / "sheets") and len(listed.get("panels", [])) == 4,
+                 f"its panels (2 views x CLAY, SILHOUETTE) are in the label store's sheets (got {sheet})")
+    unknown = json_of(await session.call_tool("agent_encoder_scores", {"objects": ["Cube"], "views": ["front"],
+                                                                      "models": ["nope"]}))
+    checks.check("unknown model" in str(unknown.get("error")), f"an unknown model is named (got {unknown})")
 
 
 async def check_spend(session: ClientSession, checks: Checks, folder: str) -> None:
@@ -172,15 +210,17 @@ async def check_spend(session: ClientSession, checks: Checks, folder: str) -> No
                  f"a processing tool cannot be reserved (got {text_of(remesh)[:200]})")
 
 
-async def run_session(port: int, checks: Checks, labels: str) -> None:
-    async with stdio_client(server_params(port, BLENDER_AGENT_LABELS=labels)) as (read, write), \
+async def run_session(port: int, checks: Checks, labels: str, critic: str) -> None:
+    async with stdio_client(server_params(port, BLENDER_AGENT_LABELS=labels, BLENDER_AGENT_CRITIC_PORT=critic)) \
+            as (read, write), \
             ClientSession(read, write) as session:
         _ = await session.initialize()
         tools = {t.name: t for t in (await session.list_tools()).tools}
         for name in ("agent_mesh_health", "agent_snapshot", "agent_node_schema", "agent_rna_schema",
                      "agent_build_node_tree", "agent_checkpoint", "agent_api_reference", "agent_qa_sheet",
                      "agent_reference_match", "agent_toon_snapshot", "agent_style_check", "agent_library_search",
-                     "agent_spend_reserve", "agent_spend_result", "agent_spend_status", "agent_diagnostic_sheet"):
+                     "agent_spend_reserve", "agent_spend_result", "agent_spend_status", "agent_diagnostic_sheet",
+                     "agent_encoder_scores"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -319,6 +359,7 @@ async def run_session(port: int, checks: Checks, labels: str) -> None:
             f"import shutil, os\nshutil.rmtree(os.path.dirname({library_root!r}))\nresult = {{}}")}))
 
         await check_spend(session, checks, labels)
+        await check_encoder(session, checks, labels)
 
         schema = json_of(await session.call_tool("agent_node_schema", {"search": "principled"}))
         idnames = {n["bl_idname"] for n in schema.get("node_types", [])}

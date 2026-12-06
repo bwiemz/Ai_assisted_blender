@@ -4,6 +4,7 @@
   "include": [
     "blmcp/tools/agent_tools.py",
     "blmcp/tools/agent_spend.py",
+    "blmcp/tools/agent_critic.py",
     "blmcp/tools_helpers/agent_call.py",
     "../mcp_smoke.py",
     "../validate_gap4_mcp.py",

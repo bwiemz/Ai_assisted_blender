@@ -6,10 +6,13 @@
 
 """The diagnostic passes (silhouette, wireframe, MatCap, parts), orbit views and turntables, and the sheet."""
 
+import json
 import os
+import shutil
 import tempfile
 import unittest
-from typing import override
+from pathlib import Path
+from typing import Any, override
 
 import bmesh
 import bpy
@@ -161,6 +164,35 @@ class DiagnosticTest(unittest.TestCase):
                 _ = snapshot.view_pixels([obj], bad, "CLAY", size=32)
             self.assertIn(repr(bad), str(caught.exception))
 
+    def test_encoder_panels(self) -> None:
+        folder = tempfile.mkdtemp(prefix="agent_panels_")
+        self.addCleanup(shutil.rmtree, folder, True)
+        big, small = cube("Big"), cube("Small")
+        small.scale = (0.2, 0.2, 0.2)
+        small.location = (0.0, 0.0, 3.0)  # above the big cube: the top of every side view
+        bpy.context.view_layer.update()
+        before = len(bpy.data.objects), len(bpy.data.images)
+        found = snapshot.panels([big, small], views=["front", "back"], passes=["CLAY", "SILHOUETTE"], size=64,
+                                folder=folder)
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.images)), before)  # the scene is not changed
+        listing = json.loads(Path(found["listing"]).read_text(encoding="utf-8"))
+        self.assertEqual([(panel["view"], panel["pass"]) for panel in listing["panels"]],
+                         [("front", "CLAY"), ("back", "CLAY"), ("front", "SILHOUETTE"), ("back", "SILHOUETTE")])
+        self.assertEqual([panel["path"] for panel in listing["panels"]],
+                         ["front_CLAY.png", "back_CLAY.png", "front_SILHOUETTE.png", "back_SILHOUETTE.png"])
+        self.assertEqual([panel["path"] for panel in found["panels"]],
+                         [os.path.join(folder, panel["path"]) for panel in listing["panels"]])
+        shape = image.read(found["panels"][2]["path"], origin="TOP")
+        self.assertEqual(shape.shape, (64, 64, 4))
+        covered = shape[..., 3] > 0.5
+        self.assertEqual(float(shape[0, 0, 3]), 0.0)  # the background stays clear
+        self.assertLess(int(covered[:21].sum()), int(covered[-21:].sum()))  # the small cube is at the top
+        for bad, kind in ((["ATTRIBUTE"], ValueError), (["NOPE"], ValueError), ("CLAY", TypeError)):
+            with self.subTest(passes=bad), self.assertRaises(kind):
+                _ = snapshot.panels([big], views=["front"], passes=bad, size=64, folder=folder)
+        with self.assertRaises(TypeError):
+            _ = snapshot.panels([big], views=["front"], size=64, folder=cast_any(3))
+
     def test_part_close_up(self) -> None:
         obj = stamped()
         folder = tempfile.mkdtemp()
@@ -275,3 +307,7 @@ class DiagnosticTest(unittest.TestCase):
 
 if __name__ == "__main__":
     _ = unittest.main()
+
+
+def cast_any(value: object) -> Any:
+    return value

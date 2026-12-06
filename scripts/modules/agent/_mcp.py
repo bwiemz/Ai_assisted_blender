@@ -38,6 +38,7 @@ __all__ = (
     "build_node_tree",
     "checkpoint",
     "diagnostic_sheet",
+    "encoder_panels",
     "image_framing",
     "library_search",
     "mesh_health",
@@ -202,6 +203,33 @@ def diagnostic_sheet(
         path.unlink(missing_ok=True)
     return {"png_base64": base64.b64encode(png).decode("ascii"), "width": info["width"], "height": info["height"],
             "views": info["views"], "passes": info["passes"], "legend": info["legend"], "notes": info["notes"]}
+
+
+def encoder_panels(
+    objects: Sequence[str],
+    *,
+    folder: str,
+    views: str | Sequence[str] = "TURNTABLE_8",
+    passes: Sequence[str] = _snapshot.ENCODER_PASSES,
+    size: int = 256,
+) -> dict[str, Any]:
+    """
+    ``agent.snapshot.panels`` of ``objects``: one unlabelled PNG per pass and view in ``folder``
+    (an absolute path), listed in its ``panels.json``, for the critic's encoders.
+
+    :return: {"folder", "listing", "panels": [{"path", "view", "pass"}], "views", "passes", "notes"}.
+    """
+    objects, passes = _names("objects", objects), _names("passes", passes)
+    views = _snapshot.resolve_views(_names("views", views))
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    if not isinstance(cast(object, folder), str):
+        raise TypeError(f"folder must be an absolute path, not {type(folder).__name__}")
+    if not os.path.isabs(folder):
+        raise ValueError(f"folder must be an absolute path, not {folder!r}")
+    _check_int_range("size", size, 32, 1024)
+    resolved = [resolve_object(name) for name in objects]
+    return dict(_snapshot.panels(resolved, views=views, passes=passes, size=size, folder=folder))
 
 
 def qa_sheet(

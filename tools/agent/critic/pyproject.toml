@@ -8,6 +8,8 @@ requires-python = ">=3.13,<3.14"
 dependencies = [
     "huggingface_hub>=0.30",
     "numpy>=2.1",
+    # Decodes the rendered panels (PNG) for every model.
+    "pillow>=11",
     "safetensors>=0.5",
     # CUDA 12.8 builds: the first with Blackwell (sm_120) kernels.
     "torch>=2.7",

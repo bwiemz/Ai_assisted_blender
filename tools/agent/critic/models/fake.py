@@ -5,7 +5,7 @@
 """
 ``fake``: a backend with no weights, for the tests. An image's value is a hash of its file's
 bytes, from 0 up to (not including) 1; a view's value is the mean of its images'. The same files
-always score the same.
+always score the same. It reads every panel, whatever its pass.
 """
 
 from __future__ import annotations
@@ -14,11 +14,13 @@ import hashlib
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
-__all__ = ("ADVISORY", "DELAY", "WORST", "load", "score", "unload")
+__all__ = ("ALWAYS_ADVISORY", "DELAY", "PASSES", "WORST", "load", "score", "unload")
 
-ADVISORY = True
+ALWAYS_ADVISORY = False
 WORST = "min"
+PASSES: tuple[str, ...] = ()  # every pass
 #: Seconds each score waits first (the worker's ``--fake-delay``), so a test can catch one midway.
 DELAY = 0.0
 
@@ -31,13 +33,13 @@ def unload() -> None:
     """Nothing to drop."""
 
 
-def score(images: Sequence[Mapping[str, str]], text: str | None) -> dict[str, float]:
+def score(images: Sequence[Mapping[str, str]], context: Mapping[str, Any]) -> dict[str, float]:
     """
     A value per view: the mean over the view's images of a hash of each file's bytes.
 
     :raises ValueError: For an image that cannot be read, naming it.
     """
-    _ = text  # the interface's: the fake ignores it
+    _ = context  # the interface's: the fake ignores it
     if DELAY > 0.0:
         time.sleep(DELAY)
     values: dict[str, list[float]] = {}

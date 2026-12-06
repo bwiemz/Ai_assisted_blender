@@ -21,21 +21,24 @@ fi
 
 cd "${repo}"
 
-# Options go to both checks; file paths go to the check whose project holds them. With no
-# paths, both projects are checked whole.
+# Options go to every check; file paths go to the check whose project holds them. With no
+# paths, all three projects are checked whole.
 options=()
 toolkit_paths=()
 server_paths=()
+critic_paths=()
 for arg in "$@"; do
     if [[ "${arg}" == -* ]]; then
         options+=("${arg}")
     elif [[ "$(realpath -m "${arg}")" == "${repo}/tools/agent/mcp_server"* ]]; then
         server_paths+=("${arg}")
+    elif [[ "$(realpath -m "${arg}")" == "${repo}/tools/agent/critic"* ]]; then
+        critic_paths+=("${arg}")
     else
         toolkit_paths+=("${arg}")
     fi
 done
-any_paths=$(( ${#toolkit_paths[@]} + ${#server_paths[@]} ))
+any_paths=$(( ${#toolkit_paths[@]} + ${#server_paths[@]} + ${#critic_paths[@]} ))
 
 status=0
 if [[ ${any_paths} -eq 0 || ${#toolkit_paths[@]} -gt 0 ]]; then
@@ -50,6 +53,17 @@ if [[ ${any_paths} -eq 0 || ${#server_paths[@]} -gt 0 ]]; then
             "${server_paths[@]}" || status=$?
     else
         echo "skipped MCP server files: run tools/agent/install.sh first (needs ${mcp_venv_python})" >&2
+    fi
+fi
+
+# The critic and its models, against the installed critic's venv (it has torch and transformers).
+if [[ ${any_paths} -eq 0 || ${#critic_paths[@]} -gt 0 ]]; then
+    critic_venv_python="${root}/install/critic/.venv/bin/python"
+    if [[ -x "${critic_venv_python}" ]]; then
+        basedpyright -p tools/agent/critic --pythonpath "${critic_venv_python}" "${options[@]}" \
+            "${critic_paths[@]}" || status=$?
+    else
+        echo "skipped the critic: run tools/agent/install.sh first (needs ${critic_venv_python})" >&2
     fi
 fi
 exit "${status}"

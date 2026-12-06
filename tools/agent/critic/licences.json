@@ -6,38 +6,68 @@
   {
    "id": "facebook/dinov2-base",
    "repo": "facebook/dinov2-base",
-   "revision": null,
-   "files": [],
-   "sha256": {},
+   "revision": "f9e44c814b77203eaa57a6bdbbd535f21ede1415",
+   "files": [
+    "config.json",
+    "preprocessor_config.json",
+    "model.safetensors"
+   ],
+   "sha256": {
+    "config.json": "f7ff4cfa73d2f70647dbf6950541ad25d73082d54c2e7e9bded160c7656b2a70",
+    "preprocessor_config.json": "14e780d86fa1861f8751f868d7f45425b5feb55c38ca26f152ca5097ab30f828",
+    "model.safetensors": "d73036b56966966d07975d696bde331762f37297e2f095de8cea0040c3aa0841"
+   },
    "licence": "apache-2.0",
    "source_url": "https://huggingface.co/facebook/dinov2-base",
    "verified": "2026-12-05",
-   "confirmed": null,
-   "notes": "Code and weights Apache-2.0 since 2023-08-31 (CC-BY-NC before; github.com/facebookresearch/dinov2). Base: 86.6M parameters, 346 MB. The Cell-DINO models in the same repository are non-commercial: never use them. Revision, files and sha256 are pinned at Task 134."
+   "confirmed": "2026-12-05",
+   "notes": "Code and weights Apache-2.0 since 2023-08-31 (CC-BY-NC before; github.com/facebookresearch/dinov2). Base: 86.6M parameters, 346 MB. The Cell-DINO models in the same repository are non-commercial: never use them."
   },
   {
    "id": "google/siglip2-base-patch16-224",
    "repo": "google/siglip2-base-patch16-224",
-   "revision": null,
-   "files": [],
-   "sha256": {},
+   "revision": "75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2",
+   "files": [
+    "config.json",
+    "preprocessor_config.json",
+    "model.safetensors",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer.model",
+    "tokenizer_config.json"
+   ],
+   "sha256": {
+    "config.json": "fe8b5fe6d5734360678fd71c11c21e1ea3364bd8598d34295d9206335973ffd7",
+    "preprocessor_config.json": "9b36b57ebaf20f09bf4c22100ccc21877ea6bfe5aead0c00c59f8af8ccefacfc",
+    "model.safetensors": "612923381c76ec5a9bed335d1c48827e3f2e506ac31b044b63b2031fadee6a0b",
+    "special_tokens_map.json": "baec30ea10906f16adb8c18af7a34023002c1746542612b8b41c9f09e1351351",
+    "tokenizer.json": "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
+    "tokenizer.model": "61a7b147390c64585d6c3543dd6fc636906c9af3865a5548f27f31aee1d4c8e2",
+    "tokenizer_config.json": "14afe629fe4959b9e0d51e1852b8d9f7ad074f90a1a7125a4fcdd17f06e78fc8"
+   },
    "licence": "apache-2.0",
    "source_url": "https://huggingface.co/google/siglip2-base-patch16-224",
    "verified": "2026-12-05",
-   "confirmed": null,
-   "notes": "The Hugging Face card is apache-2.0 and not gated. 375M parameters, 1.5 GB. Google's JAX checkpoints are CC-BY: use the Hugging Face weights only. Revision, files and sha256 are pinned at Task 134."
+   "confirmed": "2026-12-05",
+   "notes": "The Hugging Face card is apache-2.0 and not gated. 375M parameters, 1.5 GB. Google's JAX checkpoints are CC-BY: use the Hugging Face weights only."
   },
   {
    "id": "THUDM/ImageReward",
    "repo": "THUDM/ImageReward",
-   "revision": null,
-   "files": [],
-   "sha256": {},
+   "revision": "5736be03b2652728fb87788c9797b0570450ab72",
+   "files": [
+    "ImageReward.pt",
+    "med_config.json"
+   ],
+   "sha256": {
+    "ImageReward.pt": "d71dc8d4912bc633c06ab8ef1ef6a81e8199d4369f14b47b29baf1d19de561f6",
+    "med_config.json": "d8b5029cc3c0124313d17009d043f0701bbe497f3721fa4ceb818720fe665326"
+   },
    "licence": "apache-2.0",
    "source_url": "https://huggingface.co/THUDM/ImageReward",
    "verified": "2026-12-05",
-   "confirmed": null,
-   "notes": "ImageReward v1.0: Apache-2.0 weights; it is also Reward3D's backbone (BLIP, BSD-3). The plan's recommended aesthetics model in place of PickScore_v1 (Decision 2: Brandon chooses at Task 134). Revision, files and sha256 are pinned at Task 134."
+   "confirmed": "2026-12-05",
+   "notes": "ImageReward v1.0: Apache-2.0 weights; it is also Reward3D's backbone (BLIP, BSD-3). The plan's recommended aesthetics model in place of PickScore_v1 (Decision 2: Brandon chooses at Task 134)."
   },
   {
    "id": "yuvalkirstain/PickScore_v1",
@@ -49,31 +79,45 @@
    "source_url": "https://huggingface.co/yuvalkirstain/PickScore_v1",
    "verified": "2026-12-05",
    "confirmed": null,
-   "notes": "The weights' card declares no licence. Fine-tuned from CLIP-H (laion/CLIP-ViT-H-14-laion2B-s32B-b79K, MIT); the Pick-a-Pic data's terms could not be read. 986M parameters, 3.9 GB. Decision 2: Brandon chooses (a) PickScore_v1 for internal QA only, (b) ImageReward instead, or (c) no aesthetics model."
+   "notes": "The weights' card declares no licence. Fine-tuned from CLIP-H (laion/CLIP-ViT-H-14-laion2B-s32B-b79K, MIT); the Pick-a-Pic data's terms could not be read. 986M parameters, 3.9 GB. Decision 2: Brandon chooses (a) PickScore_v1 for internal QA only, (b) ImageReward instead, or (c) no aesthetics model. Brandon chose (b), ImageReward, on 2026-12-05: PickScore_v1 stays unconfirmed and is never fetched."
   },
   {
    "id": "yejunliang23/Reward3D",
    "repo": "yejunliang23/Reward3D",
-   "revision": null,
-   "files": ["Reward3D_Scorer.pt"],
-   "sha256": {},
+   "revision": "0fd49c4b443f401251e89f4fa0875f82a4ebf95d",
+   "files": [
+    "Reward3D_Scorer.pt"
+   ],
+   "sha256": {
+    "Reward3D_Scorer.pt": "b10fb57d8c68fcbe257c521cb34e17c3956f46cc2681de6e08748b420f56c9ef"
+   },
    "licence": "mit",
    "source_url": "https://huggingface.co/yejunliang23/Reward3D",
    "verified": "2026-12-05",
-   "confirmed": null,
-   "notes": "MIT, not gated, no research-only terms found. ImageReward/BLIP backbone (Apache-2.0 / BSD-3). Input: 4 views at 224 px plus a prompt. Reward3D_Scorer.pt is 1.79 GB. Needs the bert-base-uncased tokenizer cached. Revision and sha256 are pinned at Task 134."
+   "confirmed": "2026-12-05",
+   "notes": "MIT, not gated, no research-only terms found. ImageReward/BLIP backbone (Apache-2.0 / BSD-3). Input: 4 views at 224 px plus a prompt. Reward3D_Scorer.pt is 1.79 GB. Needs the bert-base-uncased tokenizer cached."
   },
   {
    "id": "bert-base-uncased",
    "repo": "google-bert/bert-base-uncased",
-   "revision": null,
-   "files": [],
-   "sha256": {},
+   "revision": "86b5e0934494bd15c9632b12f734a8a67f723594",
+   "files": [
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.txt"
+   ],
+   "sha256": {
+    "config.json": "7160e1553ad2ca51d8c1cb066be533db31826e12d173824c1bb0cb1a4f187d20",
+    "tokenizer.json": "ce64fce797c24f68df90b40a3f74f579b336a493db14bd583fd520ea0d8c9a98",
+    "tokenizer_config.json": "a025160ef0431f1a392f6f050c1310f4c5d9fb6f275932dbccba73c4d214bf10",
+    "vocab.txt": "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"
+   },
    "licence": "apache-2.0",
    "source_url": "https://huggingface.co/google-bert/bert-base-uncased",
    "verified": "2026-12-05",
-   "confirmed": null,
-   "notes": "The tokenizer only (vocabulary and configuration files, no weights), for Reward3D and ImageReward. Revision, files and sha256 are pinned at Task 134."
+   "confirmed": "2026-12-05",
+   "notes": "The tokenizer only (vocabulary and configuration files, no weights), for Reward3D and ImageReward."
   }
  ]
 }

@@ -27,6 +27,7 @@ _FUNCTIONS = frozenset((
     "build_node_tree",
     "checkpoint",
     "diagnostic_sheet",
+    "encoder_panels",
     "image_framing",
     "library_search",
     "mesh_health",

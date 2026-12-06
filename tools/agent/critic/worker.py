@@ -7,8 +7,10 @@ The critic worker: learned models scoring rendered panels, in a process and venv
 never in Blender's Python or the agent package. It speaks HTTP on 127.0.0.1 only (``client.py``):
 
 - ``GET /health`` -> ``{"mode", "loaded", "vram", "pid"}``;
-- ``POST /score {"images": [{"path", "view", "pass"}], "models": [...], "text"?}`` ->
+- ``POST /score {"images": [{"path", "view", "pass"}], "models": [...], "text"?, "bible"?}`` ->
   ``{"scores": {model: {view: value}}, "worst": {model: view}, "advisory": {model: bool}}``;
+  each model reads the panels of its passes (``models``); ``advisory`` is true for a model that
+  only ever advises, or until the label store's ``calibration`` table has a row for it;
   400 ``{"error"}`` for a request it refuses (an unknown model, an image it cannot read), 503
   when the GPU stays taken, 500 when a model fails;
 - ``POST /unload`` -> ``{"loaded": []}``;
@@ -36,10 +38,13 @@ under a RAM cap. Ports 9876 and 9877 (the Blender bridges) and 8558 and 8559 (Ze
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import math
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -59,10 +64,13 @@ if (MODULES / "agent_labels").is_dir() and str(MODULES) not in sys.path:  # in t
 import client  # beside this file
 import models  # beside this file
 import policy  # beside this file
-from agent_labels import gpu  # beside this file once installed, else scripts/modules
+from agent_labels import (  # beside this file once installed, else scripts/modules
+    connect,
+    gpu,
+)
 from models import fake
 
-__all__ = ("GPU_WAIT", "IDLE", "READY", "RESERVED_PORTS", "Critic", "Server", "gpu_memory", "main")
+__all__ = ("GPU_WAIT", "IDLE", "READY", "RESERVED_PORTS", "Critic", "Server", "calibrated", "gpu_memory", "main")
 
 READY = "AGENT_CRITIC_READY"
 #: Seconds a score waits for the GPU: less than the client's score timeout, so it gets an answer.
@@ -72,6 +80,7 @@ IDLE = 30.0
 RESERVED_PORTS = frozenset({8558, 8559, 9876, 9877})
 _MOST_BODY = 1 << 20
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
+_BIBLE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 class Refused(ValueError):
@@ -132,8 +141,8 @@ def _images(value: object) -> list[dict[str, str]]:
     return found
 
 
-def _request(body: object) -> tuple[list[dict[str, str]], dict[str, models.Backend], str | None]:
-    """A score request's images, backends (in the order asked, once each) and text."""
+def _request(body: object) -> tuple[list[dict[str, str]], dict[str, models.Backend], dict[str, Any]]:
+    """A score request's images, backends (in the order asked, once each) and context (``text``, ``bible``)."""
     if not isinstance(body, dict):
         raise Refused(f"the request must be a JSON object, not {type(body).__name__}")
     held = cast(dict[str, object], body)
@@ -149,7 +158,21 @@ def _request(body: object) -> tuple[list[dict[str, str]], dict[str, models.Backe
     text = held.get("text")
     if text is not None and not isinstance(text, str):
         raise Refused(f"text must be a string, not {type(text).__name__}")
-    return _images(held.get("images")), backends, text
+    bible = held.get("bible")
+    if bible is not None and (not isinstance(bible, str) or not _BIBLE.fullmatch(bible)):
+        raise Refused(f"bible must be a bible's name (letters, digits, '_' or '-'), not {bible!r}")
+    return _images(held.get("images")), backends, {"text": text, "bible": bible}
+
+
+def calibrated(name: str) -> bool:
+    """Whether the label store's ``calibration`` table has a row for the model ``name``."""
+    with contextlib.suppress(sqlite3.Error, OSError, ValueError):  # no store: not calibrated, so advisory
+        conn = connect()
+        try:
+            return conn.execute("SELECT 1 FROM calibration WHERE model = ? LIMIT 1", (name,)).fetchone() is not None
+        finally:
+            conn.close()
+    return False
 
 
 @final
@@ -192,7 +215,7 @@ class Critic:
         :raises TimeoutError: When the GPU stays taken for ``GPU_WAIT`` seconds.
         :raises RuntimeError: When a model gives no value or a non-finite one.
         """
-        images, backends, text = _request(body)
+        images, backends, context = _request(body)
         scores: dict[str, dict[str, float]] = {}
         with self.state:
             self.busy += 1
@@ -203,7 +226,7 @@ class Critic:
                         backend.load()
                         self.loaded[name] = backend
                     try:
-                        found = backend.score(images, text)
+                        found = backend.score(images, context)
                     except ValueError as error:  # an image the model cannot read
                         raise Refused(f"{name}: {error}") from None
                     finally:
@@ -216,7 +239,8 @@ class Critic:
                 self.last = time.monotonic()
         worst = {name: (min if backends[name].WORST == "min" else max)(values, key=values.__getitem__)
                  for name, values in scores.items()}
-        return {"scores": scores, "worst": worst, "advisory": {name: bool(backends[name].ADVISORY) for name in scores}}
+        advisory = {name: bool(backends[name].ALWAYS_ADVISORY) or not calibrated(name) for name in scores}
+        return {"scores": scores, "worst": worst, "advisory": advisory}
 
     def watch(self, server: Server, stop: threading.Event) -> None:
         """
@@ -368,6 +392,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     os.environ["HF_HUB_OFFLINE"] = "1"  # local weights only
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"  # keep the log to the worker's own lines
+    os.environ["TRANSFORMERS_VERBOSITY"] = "error"
     vram = gpu_memory()
     mode = cast(str | None, args.mode) or policy.mode(vram)
     fake.DELAY = delay

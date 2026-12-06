@@ -7,12 +7,15 @@ The critic worker's model backends, by name (``names``, ``backend``).
 
 A backend is a module beside this file with:
 
-- ``ADVISORY``: True while its scores only advise (every learned model, until calibrated);
+- ``ALWAYS_ADVISORY``: True when its scores only ever advise; otherwise they advise until the
+  label store's ``calibration`` table has a row for the model (the worker checks);
 - ``WORST``: ``"min"`` or ``"max"``, the end of its scores that is worse;
+- ``PASSES``: the panels it reads (the worker sends it the request's images; it picks these);
 - ``load() -> None`` and ``unload() -> None``;
-- ``score(images, text) -> dict[str, float]``: a value per view, from the images (each
-  ``{"path", "view", "pass"}``) and the asset's description (None when it has none). It raises
-  ValueError for an image it cannot read, naming the image.
+- ``score(images, context) -> dict[str, float]``: a value per view, from the images (each
+  ``{"path", "view", "pass"}``) and the request's ``context`` (``text``: the asset's description
+  or None; ``bible``: the style bible's name). It raises ValueError for a request it cannot
+  score (no panel it reads, an image it cannot read, no text where it needs one), naming why.
 
 Backends import torch and read their weights in ``load``, never at import, so the worker and
 its tests start without them; the weights are local files in ``HF_HOME`` (``fetch.py``).
@@ -22,19 +25,20 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Mapping, Sequence
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
 __all__ = ("BACKENDS", "Backend", "backend", "names")
 
 #: Model names and their modules beside this file.
-BACKENDS: dict[str, str] = {"fake": "fake"}
+BACKENDS: dict[str, str] = {"aesthetic": "aesthetic", "dino": "dino", "fake": "fake", "siglip": "siglip"}
 
 
 class Backend(Protocol):
     """What the worker uses of a backend module (module notes)."""
 
-    ADVISORY: bool
+    ALWAYS_ADVISORY: bool
     WORST: str
+    PASSES: tuple[str, ...]
 
     def load(self) -> None:
         """Read the weights (onto the GPU, when there is one)."""
@@ -42,7 +46,7 @@ class Backend(Protocol):
     def unload(self) -> None:
         """Drop the weights."""
 
-    def score(self, images: Sequence[Mapping[str, str]], text: str | None) -> dict[str, float]:
+    def score(self, images: Sequence[Mapping[str, str]], context: Mapping[str, Any]) -> dict[str, float]:
         """A value per view."""
         ...
 

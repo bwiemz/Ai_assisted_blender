@@ -92,17 +92,18 @@ def health(*, port: int | None = None, timeout: float = HEALTH_TIMEOUT) -> dict[
 
 
 def score(images: Sequence[Mapping[str, str]], models: Sequence[str], text: str | None = None, *,
-          port: int | None = None, timeout: float = SCORE_TIMEOUT) -> dict[str, Any]:
+          bible: str | None = None, port: int | None = None, timeout: float = SCORE_TIMEOUT) -> dict[str, Any]:
     """
     Scores of rendered panels by each model, per view.
 
     :param images: Each ``{"path", "view", "pass"}``: a PNG and the view and pass it shows.
     :param models: Model names the worker knows (``models.names()``).
     :param text: The asset's description, for the image-text models.
+    :param bible: The style bible ``dino`` measures against (the worker's default when None).
     :returns: ``{"available": True, "scores": {model: {view: value}}, "worst": {model: view},
         "advisory": {model: bool}}``; ``{"available": True, "error"}`` for a request the worker
         refused; ``{"available": False, "reason"}`` without a worker.
-    :raises TypeError: For ``images``, ``models`` or ``text`` of the wrong type.
+    :raises TypeError: For ``images``, ``models``, ``text`` or ``bible`` of the wrong type.
     """
     held_images, held_models, held_text = cast(object, images), cast(object, models), cast(object, text)
     if isinstance(held_images, str | bytes) or not isinstance(held_images, Sequence):
@@ -114,9 +115,13 @@ def score(images: Sequence[Mapping[str, str]], models: Sequence[str], text: str 
         raise TypeError("models must be a list of model names")
     if held_text is not None and not isinstance(held_text, str):
         raise TypeError(f"text must be a string or None, not {type(held_text).__name__}")
+    if not isinstance(cast(object, bible), str | None):
+        raise TypeError(f"bible must be a bible's name or None, not {type(bible).__name__}")
     body: dict[str, Any] = {"images": [dict(image) for image in images], "models": list(models)}
     if text is not None:
         body["text"] = text
+    if bible is not None:
+        body["bible"] = bible
     return _call("POST", "/score", body, _timeout(timeout, "timeout"), port)
 
 

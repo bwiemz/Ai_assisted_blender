@@ -35,12 +35,52 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "unreal"))
+sys.path.append(str(HERE.parents[2] / "scripts" / "modules"))  # agent_labels
 
 import client
 import fetch
 import policy
 
 GIB = 2**30
+
+
+def have(model_id: str) -> bool:
+    """Whether this Python can run ``model_id``: torch and Pillow, and its fetched weights."""
+    try:
+        import torch  # noqa: F401  # pyright: ignore[reportUnusedImport]
+        from models import _common
+
+        _ = _common.snapshot(model_id)
+    except (ImportError, ValueError):
+        return False
+    return True
+
+
+def draw(path: Path, kind: str, turn: int = 0) -> str:
+    """A synthetic render on a transparent background: a red ``cube`` (``turn`` quarter turns
+    shade its faces differently), a green ``tree`` or ``noise``."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    if kind == "noise":
+        pixels = np.random.default_rng(7).integers(0, 256, (256, 256, 3), dtype=np.uint8)
+        Image.fromarray(pixels).save(path)
+        return str(path)
+    image = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(image)
+    if kind == "cube":
+        shades = [(230, 40, 40), (170, 25, 25), (110, 15, 15)]
+        top, left, right = shades[turn % 3], shades[(turn + 1) % 3], shades[(turn + 2) % 3]
+        pen.polygon([(128, 40), (212, 84), (128, 128), (44, 84)], fill=(*top, 255))
+        pen.polygon([(44, 84), (128, 128), (128, 220), (44, 176)], fill=(*left, 255))
+        pen.polygon([(128, 128), (212, 84), (212, 176), (128, 220)], fill=(*right, 255))
+    elif kind == "tree":
+        pen.rectangle((116, 170, 140, 230), fill=(110, 70, 30, 255))
+        pen.polygon([(128, 30), (200, 180), (56, 180)], fill=(30, 150, 40, 255))
+    else:
+        raise ValueError(kind)
+    image.save(path)
+    return str(path)
 
 
 class Worker:
@@ -184,10 +224,11 @@ class CriticTest(unittest.TestCase):
             self.assertEqual(fetch.main(["acme/model", "--licences", str(licences)]), 2)
             self.assertEqual(fetch.main(["other/model", "--licences", str(licences)]), 2)
             download.assert_not_called()
-        # The shipped file confirms nothing until Brandon does (Task 134).
-        shipped = json.loads((HERE / "licences.json").read_text(encoding="utf-8"))
-        self.assertTrue(shipped["models"])
-        self.assertTrue(all(model["confirmed"] is None for model in shipped["models"]))
+        # The shipped file: Brandon confirmed every model but PickScore_v1 (2026-12-05, Task 134);
+        # each confirmed one is pinned, so fetch.py may download it.
+        shipped = fetch.read_licences(HERE / "licences.json")
+        self.assertEqual({model["id"] for model in shipped if model["confirmed"] is None}, {"yuvalkirstain/PickScore_v1"})
+        self.assertEqual([fetch.refusal(model) for model in shipped if model["confirmed"] is not None], [None] * 5)
 
     def test_fetch_checks_sha256(self) -> None:
         licences = self.folder / "licences.json"
@@ -253,6 +294,78 @@ class CriticTest(unittest.TestCase):
         self.assertEqual((again["started"], again["running"]), (False, True))
         self.assertTrue(launch.stop(port=at)["stopped"])
         self.assertFalse(client.health(port=at)["available"])
+
+    def test_advisory_until_calibrated(self) -> None:
+        from agent_labels import connect
+
+        worker = self.worker("--mode", "RESIDENT")
+        front = [{"path": png(self.folder, "front.png", b"front"), "view": "front", "pass": "CLAY"}]
+        self.assertEqual(client.score(front, ["fake"], port=worker.port)["advisory"], {"fake": True})
+        conn = connect()
+        try:
+            with conn:
+                _ = conn.execute("INSERT INTO calibration (gate, model, threshold, catch_rate, false_reject, n_good, "
+                                 "n_bad, created_at) VALUES ('G4', 'fake', 0.5, 0.9, 0.05, 20, 20, '2026-12-05')")
+        finally:
+            conn.close()
+        self.assertEqual(client.score(front, ["fake"], port=worker.port)["advisory"], {"fake": False})
+
+    @unittest.skipUnless(have("facebook/dinov2-base"), "needs the critic venv and DINOv2's weights (fetch.py)")
+    def test_dino_same_image_identical(self) -> None:
+        import bible
+
+        worker = self.worker("--mode", "RESIDENT")
+        cube, tree = draw(self.folder / "cube.png", "cube"), draw(self.folder / "tree.png", "tree")
+        added = bible.add("test", [{"path": cube, "view": "front", "pass": "CLAY"}])
+        self.assertEqual(added["renders"], 1)
+        same = client.score([{"path": cube, "view": "front", "pass": "CLAY"}], ["dino"], bible="test",
+                            port=worker.port)
+        self.assertTrue(same["available"], same)
+        self.assertAlmostEqual(same["scores"]["dino"]["front"], 0.0, places=4)
+        other = client.score([{"path": tree, "view": "front", "pass": "CLAY"}], ["dino"], bible="test",
+                             port=worker.port)
+        self.assertGreater(other["scores"]["dino"]["front"], 0.05)
+        self.assertEqual(other["advisory"], {"dino": True})
+        missing = client.score([{"path": cube, "view": "front", "pass": "CLAY"}], ["dino"], bible="nothing",
+                               port=worker.port)
+        self.assertIn("bible", missing["error"])
+
+    @unittest.skipUnless(have("facebook/dinov2-base"), "needs the critic venv and DINOv2's weights (fetch.py)")
+    def test_bible_worst_view(self) -> None:
+        import bible
+
+        worker = self.worker("--mode", "RESIDENT")
+        views = ("front", "left", "back", "right")
+        gold = [{"path": draw(self.folder / f"gold_{view}.png", "cube", turn), "view": view, "pass": "CLAY"}
+                for turn, view in enumerate(views)]
+        _ = bible.add("test", gold)
+        asset = [dict(panel) for panel in gold]
+        asset[2]["path"] = draw(self.folder / "noise.png", "noise")  # the back
+        found = client.score(asset, ["dino"], bible="test", port=worker.port)
+        self.assertEqual(found["worst"], {"dino": "back"}, found)
+
+    @unittest.skipUnless(have("google/siglip2-base-patch16-224"), "needs the critic venv and SigLIP 2's weights")
+    def test_siglip_text_match(self) -> None:
+        worker = self.worker("--mode", "RESIDENT")
+        panel = [{"path": draw(self.folder / "cube.png", "cube"), "view": "front", "pass": "TOON"}]
+        cube = client.score(panel, ["siglip"], "a red cube", port=worker.port)
+        tree = client.score(panel, ["siglip"], "a green tree", port=worker.port)
+        self.assertTrue(cube["available"], cube)
+        self.assertGreater(cube["scores"]["siglip"]["front"], tree["scores"]["siglip"]["front"])
+        self.assertIn("text", client.score(panel, ["siglip"], port=worker.port)["error"])
+
+    @unittest.skipUnless(have("THUDM/ImageReward") and have("bert-base-uncased"),
+                         "needs the critic venv and ImageReward's weights and tokenizer")
+    def test_aesthetic_runs(self) -> None:
+        import math
+
+        worker = self.worker("--mode", "PER_ASSET")
+        panels = [{"path": draw(self.folder / f"{view}.png", "cube", turn), "view": view, "pass": "TOON"}
+                  for turn, view in enumerate(("front", "back"))]
+        found = client.score(panels, ["aesthetic"], "a red cube", port=worker.port)
+        self.assertTrue(found["available"], found)
+        self.assertEqual(set(found["scores"]["aesthetic"]), {"front", "back"})
+        self.assertTrue(all(math.isfinite(value) for value in found["scores"]["aesthetic"].values()))
 
     def test_binds_localhost_only(self) -> None:
         worker = self.worker("--mode", "RESIDENT")

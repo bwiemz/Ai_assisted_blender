@@ -22,6 +22,7 @@ turntable presets (:data:`TURNTABLES`).
 from __future__ import annotations
 
 import importlib
+import json
 import math
 import os
 import re
@@ -65,6 +66,7 @@ __all__ = (
     "expressions",
     "gbuffer",
     "multiview",
+    "panels",
     "poses",
     "resolve_views",
     "sheet",
@@ -1600,3 +1602,63 @@ def diagnostic_sheet(objects: bpy.types.Object | str | Sequence[bpy.types.Object
     notes = part_notes + gathered.lines()
     return {"filepath": written["filepath"], "width": written["width"], "height": written["height"], "views": names,
             "passes": rows, "legend": {n: name for name, n in legend.items()}, "notes": notes}
+
+
+#: The panels the critic's encoders read, unless asked for others.
+ENCODER_PASSES: tuple[str, ...] = ("CLAY", "SILHOUETTE")
+
+
+@returns("folder", "listing", "panels", "views", "passes", "notes")
+def panels(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *,
+           views: str | Sequence[str] = "TURNTABLE_8", passes: Sequence[str] = ENCODER_PASSES, size: int = 256,
+           folder: str) -> dict[str, Any]:
+    """
+    One PNG per pass and view for the critic's encoders: ``<view>_<pass>.png`` in ``folder``,
+    unlabelled, the background clear, and ``panels.json`` listing them
+    (``{"panels": [{"path", "view", "pass"}]}``, paths relative to ``folder``), passes outer and
+    views inner as ``diagnostic_sheet`` lays them out. The scene is not changed.
+
+    :param objects: Objects (or names) drawn together.
+    :param views: Views and turntable presets, or one preset (default 8 round the objects).
+    :param passes: Modes, as ``diagnostic_sheet`` takes them (default CLAY and SILHOUETTE).
+    :param size: Pixels per panel side.
+    :param folder: Where to write (made when missing; panels of the same name are replaced).
+    :return: ``folder``, ``listing`` (``panels.json``), ``panels`` (each ``path``, absolute,
+        ``view`` and ``pass``), ``views`` and ``passes`` (as drawn, presets expanded) and ``notes``:
+        what a pass could not show as asked.
+    :raises TypeError: For ``passes`` that is not a list, or ``folder`` that is not a path.
+    :raises ValueError: For an unknown view or pass, ATTRIBUTE, no views or passes, or a size out
+        of range.
+    """
+    objs = _resolve(_objects_of(objects, "objects"))
+    names = resolve_views(views)
+    if not names:
+        raise ValueError("views is empty")
+    given = cast(object, passes)  # callers send any JSON
+    if isinstance(given, str) or not isinstance(given, (list, tuple)):
+        raise TypeError(f"passes must be a list of modes (such as ['CLAY']), not {shown(given)}")
+    rows = [_check_name("mode", item, MODES, "passes") for item in cast(Sequence[object], given)]
+    if not rows:
+        raise ValueError("passes is empty")
+    if "ATTRIBUTE" in rows:
+        raise ValueError("passes: ATTRIBUTE needs an attribute to draw; draw it with multiview(attribute=...)")
+    if not isinstance(cast(object, folder), str) or not folder:
+        raise TypeError(f"folder must be a path, not {shown(cast(object, folder))}")
+    cell = _check_size(size)
+    target = os.path.abspath(folder)
+    os.makedirs(target, exist_ok=True)
+    gathered = _SheetNotes()
+    listed: list[dict[str, str]] = []
+    for mode in rows:
+        for view in names:
+            pixels, _skipped = _render(objs, view, mode, size=cell, wire=False, attribute=None, uv_map=None,
+                                       notes=gathered)
+            name = f"{re.sub(r'[^A-Za-z0-9_-]', '_', view)}_{mode}.png"
+            _ = _image_write(os.path.join(target, name), pixels.astype(np.float32) / 255.0, origin="BOTTOM")
+            listed.append({"path": name, "view": view, "pass": mode})
+    listing = os.path.join(target, "panels.json")
+    with open(listing, "w", encoding="utf-8") as stream:
+        json.dump({"panels": listed}, stream, indent=1)
+    return {"folder": target, "listing": listing,
+            "panels": [{**panel, "path": os.path.join(target, panel["path"])} for panel in listed],
+            "views": names, "passes": rows, "notes": gathered.lines()}
