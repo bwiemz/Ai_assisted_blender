@@ -34,7 +34,7 @@ Array = npt.NDArray[np.float64]
 Point = Sequence[float]
 
 #: Proxy shapes of ``from_proxy``.
-PROXIES: tuple[str, ...] = ("ELLIPSOID", "SPHERE", "OBJECT")
+PROXIES: tuple[str, ...] = ("ELLIPSOID", "SPHERE", "OBJECT", "CYLINDER")
 _ENCODINGS = ("TANGENT", "OBJECT")
 _TARGETS = ("COLOR", "UV")
 _CHANNELS = "RGBA"
@@ -187,6 +187,41 @@ def _centre_of_curvature(co: Array, normals: Array, weights: Array) -> Array:
     return np.linalg.solve(system, rhs)
 
 
+def _cylinder_axis(normals: Array, weights: Array) -> Array:
+    """The direction the normals are most nearly square to (the least eigenvector of their
+    weighted scatter): a cylinder's axis, whatever its length against its width."""
+    scatter = (weights[:, None, None] * normals[:, :, None] * normals[:, None, :]).sum(axis=0)
+    eigenvalues, eigenvectors = np.linalg.eigh(scatter)
+    if eigenvalues[1] <= 1e-6 * max(float(eigenvalues[-1]), 1e-30):
+        raise ValueError("the masked vertices' normals all lie along one line, so no cylinder fits them; "
+                         "pass center and axis")
+    return eigenvectors[:, 0]
+
+
+def _cylinder_centre(co: Array, normals: Array, weights: Array, axis: Array) -> Array:
+    """The point on the cylinder's axis nearest every vertex's normal line (weighted least squares
+    across the axis), level along it with the vertices' weighted mean."""
+    across = np.eye(3) - np.outer(axis, axis)
+    flat = normals @ across
+    lengths = np.linalg.norm(flat, axis=1)
+    usable = lengths > 1e-6
+    if not usable.any():
+        raise ValueError("the masked vertices' normals all run along the axis; pass center")
+    flat = flat[usable] / lengths[usable, None]
+    w = weights[usable]
+    projectors = across[None, :, :] - flat[:, :, None] * flat[:, None, :]
+    total = float(w.sum())
+    system = (w[:, None, None] * projectors).sum(axis=0) + total * np.outer(axis, axis)
+    mean = (weights[:, None] * co).sum(axis=0) / float(weights.sum())
+    rhs = (w[:, None, None] * projectors @ (co[usable] @ across)[:, :, None]).sum(axis=0)[:, 0] \
+        + total * axis * float(mean @ axis)
+    eigenvalues = np.linalg.eigvalsh(system)
+    if eigenvalues[0] <= 1e-6 * max(float(eigenvalues[-1]), 1e-30):
+        raise ValueError("the masked vertices' normals are (nearly) parallel, so they do not point to "
+                         "an axis; pass center and axis")
+    return np.linalg.solve(system, rhs)
+
+
 def _semi_axes(co: Array, centre: Array, weights: Array) -> Array:
     """Semi-axes of the axis-aligned ellipsoid about ``centre`` that best fits the vertices
     (weighted least squares on (x/a)^2 + (y/b)^2 + (z/c)^2 = 1). An axis the vertices cannot
@@ -223,6 +258,7 @@ def from_proxy(
     radii: Point | None = None,
     mask_group: str | None = None,
     strength: float = 1.0,
+    axis: Point | None = None,
 ) -> int:
     """
     Set custom normals from a simple proxy shape, for soft, clean cel shading (an ellipsoid over
@@ -233,21 +269,28 @@ def from_proxy(
     normal.
 
     :param proxy: "ELLIPSOID" (normals of the ellipsoid ``center``/``radii``), "SPHERE" (pointing
-        away from ``center``) or "OBJECT" (the normal of ``proxy_object``'s surface at the nearest
-        point, with its own smooth or flat shading, interpolated).
+        away from ``center``), "CYLINDER" (pointing straight away from the line through ``center``
+        along ``axis``: a sleeve, a limb, a strand of hair) or "OBJECT" (the normal of
+        ``proxy_object``'s surface at the nearest point, with its own smooth or flat shading,
+        interpolated).
     :param center: Proxy centre in object space; default the point nearest the masked vertices'
-        normal lines (their centre of curvature: inside a head for a face mask).
+        normal lines (their centre of curvature: inside a head for a face mask). For a CYLINDER,
+        a point on its axis; default the one nearest those lines, level with the masked vertices'
+        weighted mean.
     :param radii: Ellipsoid semi-axes along the object's axes; default the least-squares fit
         to the masked vertices about the centre (an axis they cannot fix takes their mean
         distance from it).
     :param mask_group: Vertex group weighting the effect; None for all vertices.
     :param strength: 0-1, scales every weight.
+    :param axis: The CYLINDER's direction in object space (any length but 0); default the
+        direction the masked vertices' normals are most nearly square to. Only with CYLINDER.
     :return: How many corners turned (weight times strength above 0, and a proxy normal there:
-        the centre of a sphere or ellipsoid has none).
+        the centre of a sphere or ellipsoid, or the axis of a cylinder, has none).
     :raises TypeError: If ``obj`` is not a mesh object.
     :raises ValueError: For an unknown proxy, a missing ``proxy_object`` or group, radii that are
-        not positive, a strength outside 0-1, an object or proxy in Edit mode, or (without
-        ``center``) masked vertices too flat to have a centre.
+        not positive, an axis of length 0 or one given without CYLINDER, a strength outside 0-1,
+        an object or proxy in Edit mode, or (without ``center``) masked vertices too flat to have a
+        centre.
     """
     mesh = _mesh(obj)
     if proxy not in PROXIES:
@@ -265,6 +308,15 @@ def from_proxy(
         raise ValueError(f"center must be finite numbers, not {tuple(center)}")
     if radii is not None and not all(finite(r) and r > 0.0 for r in (as_float(r) for r in radii)):
         raise ValueError(f"radii must be positive, finite numbers, not {tuple(radii)}")
+    direction = None
+    if axis is not None:
+        if proxy != "CYLINDER":
+            raise ValueError(f'axis is a cylinder\'s: pass it with proxy="CYLINDER", not {proxy!r}')
+        direction = np.array([as_float(a) for a in axis], dtype=np.float64)
+        length = float(np.linalg.norm(direction)) if len(direction) == 3 and all(finite(a) for a in direction) else 0.0
+        if length <= 1e-12:
+            raise ValueError(f"axis must be 3 finite numbers, not all 0, not {tuple(axis)}")
+        direction /= length
 
     weights = (_group_weights(obj, mesh, mask_group) if mask_group is not None
                else np.ones(len(mesh.vertices))) * strength
@@ -285,21 +337,29 @@ def from_proxy(
         # Both fits use the masked vertices on faces (loose ones have no surface normal).
         surface = _geometric_vertex_normals(mesh)
         fit = selected & (np.linalg.norm(surface, axis=1) > 0.5)
-        if (center is None or (proxy == "ELLIPSOID" and radii is None)) and not fit.any():
+        if (center is None or (proxy == "ELLIPSOID" and radii is None)
+                or (proxy == "CYLINDER" and direction is None)) and not fit.any():
             raise ValueError("no masked vertex lies on a face, so there is no surface to fit; "
-                             "pass center (and radii)")
-        centre = (np.array([float(c) for c in center], dtype=np.float64) if center is not None else
-                  _centre_of_curvature(co[fit], surface[fit], weights[fit]))
-        if proxy == "SPHERE":
-            target_at_vertex = _normalized(co - centre)
+                             "pass center (and radii, or axis)")
+        given = np.array([float(c) for c in center], dtype=np.float64) if center is not None else None
+        if proxy == "CYLINDER":
+            if direction is None:
+                direction = _cylinder_axis(surface[fit], weights[fit])
+            centre = given if given is not None else _cylinder_centre(co[fit], surface[fit], weights[fit], direction)
+            offset = co - centre
+            target_at_vertex = _normalized(offset - np.outer(offset @ direction, direction))
         else:
-            axes = (np.array([float(r) for r in radii], dtype=np.float64) if radii is not None else
-                    _semi_axes(co[fit], centre, weights[fit]))
-            target_at_vertex = _normalized((co - centre) / axes**2)
+            centre = given if given is not None else _centre_of_curvature(co[fit], surface[fit], weights[fit])
+            if proxy == "SPHERE":
+                target_at_vertex = _normalized(co - centre)
+            else:
+                axes = (np.array([float(r) for r in radii], dtype=np.float64) if radii is not None else
+                        _semi_axes(co[fit], centre, weights[fit]))
+                target_at_vertex = _normalized((co - centre) / axes**2)
 
     current = _corner_normals(mesh)
     target = target_at_vertex[verts]
-    usable = changed & (np.linalg.norm(target, axis=1) > 0.5)  # the centre itself has no direction
+    usable = changed & (np.linalg.norm(target, axis=1) > 0.5)  # the centre (or axis) itself has no direction
     result = current.copy()
     result[usable] = _slerp(current[usable], target[usable], t[usable])
     _set_custom_normals(mesh, result)

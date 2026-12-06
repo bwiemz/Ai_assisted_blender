@@ -1187,6 +1187,19 @@ def _seam_uv_map(mesh: bpy.types.Mesh, uv_map: str | None) -> str:
     return uv_map
 
 
+def _visibility(value: object, edges: int) -> Floats:
+    """``auto_seams``'s ``visibility``: one number from 0 to 1 per edge."""
+    if isinstance(value, str | bytes) or not isinstance(value, Sequence | np.ndarray):
+        raise TypeError(f"visibility must be one number per edge, not {shown(value)}")
+    items = cast(Sequence[object], value.tolist() if isinstance(value, np.ndarray) else value)
+    if len(items) != edges:
+        raise ValueError(f"visibility must hold one number per edge ({edges}), not {len(items)}")
+    for index, v in enumerate(items):
+        if isinstance(v, bool) or not isinstance(v, int | float) or not 0.0 <= v <= 1.0:
+            raise ValueError(f"visibility must be numbers from 0 to 1, not {shown(v)} (edge {index})")
+    return np.array(items, dtype=np.float64)
+
+
 def _object_mode(obj: bpy.types.Object) -> None:
     if bpy.context.mode != 'OBJECT':
         raise ValueError(f"cutting seams on {obj.name!r} needs Object Mode, not {bpy.context.mode}: switch first")
@@ -1254,7 +1267,8 @@ def _island_p95(mesh_graph: Graph, area: Floats, valid: npt.NDArray[np.bool_], i
          "met", optional=("warning",), nested={"stretch": SUMMARY_KEYS, "angle": SUMMARY_KEYS})
 def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: float = 60.0, max_islands: int = 64,
                hide: bool = True, keep_existing: bool = False, uv_map: str | None = None,
-               method: str = "MINIMUM_STRETCH", iterations: int = 40) -> dict[str, Any]:
+               method: str = "MINIMUM_STRETCH", iterations: int = 40,
+               visibility: Sequence[float] | Floats | None = None) -> dict[str, Any]:
     """
     Cut seams on ``obj``'s mesh until its unwrap stretches each island's area by at most
     ``max_stretch`` (the 95th percentile of its faces' area distortion, weighted by world area:
@@ -1285,7 +1299,10 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
     Routes cost their edges' world length, times 1 + 4 x visibility with ``hide``: where a cut
     has a choice of route (a slit opening a closed chart, a loop, a split's path near its
     place), it takes the least seen (see ``visibility``). Edges cut by angle or material, and
-    where a split goes, do not move for it.
+    where a split goes, do not move for it. ``visibility`` gives each edge's (0 to 1, in edge
+    order) instead of measuring ``obj`` alone: for a piece cut from a larger model, its edges'
+    visibility on the whole, where the rest hides some of them (``agent.polish``'s
+    ``place_seams``).
 
     It stops when every island meets the target (``met``), or, with ``met`` false and a
     ``warning``, at ``max_islands`` islands, after ``iterations`` cuts, or when no cut betters an
@@ -1310,11 +1327,12 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
     most = _whole("max_islands", max_islands, 1)
     rounds = _whole("iterations", iterations, 0)
     unwrap_method = _choice("method", method, UNWRAP_METHODS)
+    given = _visibility(visibility, len(mesh.edges)) if visibility is not None else None
     _object_mode(obj)
     name = _seam_uv_map(mesh, uv_map)
 
     mesh_graph = _seam_graph(obj)
-    seen = edge_visibility(obj, mesh_graph, directions=26, size=256, ground=True)
+    seen = given if given is not None else edge_visibility(obj, mesh_graph, directions=26, size=256, ground=True)
     weights = mesh_graph.lengths * (1.0 + _HIDE * seen) if hide else mesh_graph.lengths.copy()
     seams = mesh_graph.dihedral() > sharp
     seams &= ~_small_creases(mesh_graph, seams, most)

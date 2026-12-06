@@ -332,7 +332,8 @@ class PolishShapeTest(unittest.TestCase):
             ("relax_topology", {"iterations": 5}),
             ("symmetrize_part", {"side": "NEGATIVE"}),
         ]
-        self.assertEqual({op for op, _ in cases} | {"sharpen_creases"}, set(polish.OPERATORS))
+        shape = {name for name, op in polish.OPERATORS.items() if op.run.__module__ == polish.shape.__name__}
+        self.assertEqual({op for op, _ in cases} | {"sharpen_creases"}, shape)
         for op, params in cases:
             with self.subTest(op=op, params=params):
                 _ = bpy.ops.wm.read_factory_settings(use_empty=True)

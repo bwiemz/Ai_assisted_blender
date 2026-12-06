@@ -15,7 +15,7 @@ import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 Positions = npt.NDArray[np.float64]
 
@@ -239,6 +239,47 @@ class ProxyNormalsTest(unittest.TestCase):
         _ = agent.normals.from_proxy(ball, "OBJECT", proxy_object=cube)
         normals = corner_normals(mesh_of(ball))
         self.assertLess(float(angles(normals, np.tile([1.0, 0.0, 0.0], (len(normals), 1))).max()), STORED)
+
+    def test_cylinder_proxy(self) -> None:
+        # A bumpy open tube, turned and moved off the origin: CYLINDER points every corner straight
+        # away from the axis it fits (the direction the normals are most square to), or from the
+        # axis given.
+        bpy.ops.mesh.primitive_cylinder_add(vertices=48, radius=0.5, depth=3.0, end_fill_type='NOTHING')
+        obj = bpy.context.active_object
+        assert obj is not None
+        mesh = mesh_of(obj)
+        co = np.zeros(len(mesh.vertices) * 3)
+        mesh.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        co[:, :2] *= (1.0 + np.random.default_rng(3).uniform(-0.004, 0.004, len(co)))[:, None]
+        mesh.vertices.foreach_set("co", co.reshape(-1))
+        turn = Matrix.Rotation(0.6, 4, 'X') @ Matrix.Rotation(0.3, 4, 'Z')
+        mesh.transform(Matrix.Translation((0.2, -0.1, 0.4)) @ turn)
+        mesh.update()
+        bpy.ops.object.shade_smooth()
+        axis = np.array(turn.to_3x3() @ Vector((0.0, 0.0, 1.0)))
+        centre = np.array([0.2, -0.1, 0.4])
+
+        def radial(about: npt.NDArray[np.float64], along: npt.NDArray[np.float64]) -> Positions:
+            p = corner_positions(mesh) - about
+            return p - np.outer(p @ along, along)
+
+        changed = agent.normals.from_proxy(obj, "CYLINDER")
+        self.assertEqual(changed, len(mesh.loops))
+        self.assertLess(float(angles(corner_normals(mesh), radial(centre, axis)).max()), 1.0)
+        # A given axis and centre: the tube's own x axis through the origin.
+        x_axis = np.array([1.0, 0.0, 0.0])
+        _ = agent.normals.from_proxy(obj, "CYLINDER", center=(0.0, 0.0, 0.0), axis=(2.0, 0.0, 0.0))
+        found = corner_normals(mesh)
+        clear = np.linalg.norm(radial(np.zeros(3), x_axis), axis=1) > 0.05
+        self.assertLess(float(angles(found[clear], radial(np.zeros(3), x_axis)[clear]).max()), STORED)
+        for bad in ((0.0, 0.0, 0.0), (math.nan, 1.0, 0.0)):
+            with self.assertRaises(ValueError) as caught:
+                _ = agent.normals.from_proxy(obj, "CYLINDER", axis=bad)
+            self.assertIn("axis", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:  # an axis is the cylinder's alone
+            _ = agent.normals.from_proxy(obj, "SPHERE", axis=(0.0, 0.0, 1.0))
+        self.assertIn("axis", str(caught.exception))
 
     def test_starts_from_existing_custom_normals(self) -> None:
         obj = noisy_ellipsoid()

@@ -181,19 +181,25 @@ def dihedral(obj: bpy.types.Object) -> Floats:
                  len(mesh.edges))
 
 
-def ao(obj: bpy.types.Object, samples: int = 32, seed: int = 0) -> Floats:
+def ao(obj: bpy.types.Object, samples: int = 32, seed: int = 0,
+       vertices: npt.NDArray[np.bool_] | None = None) -> Floats:
     """
     Ambient occlusion, 0 to 1 (1: nothing in the way), at each vertex of mesh object ``obj``:
     the share of ``samples`` cosine-weighted rays over the vertex's normal that leave the mesh,
     reaching as far as its bounding box's diagonal. The same rays for the same ``seed``. A vertex
     without a normal reads 1.
 
-    :raises ValueError: For ``samples`` outside 1-1024 or a negative ``seed``.
+    :param vertices: Measure only these (a mask over the vertices; the rest read 1), the whole
+        mesh still in the way.
+    :raises ValueError: For ``samples`` outside 1-1024, a negative ``seed`` or a ``vertices`` mask
+        of the wrong length.
     """
     mesh = _mesh(obj)
     count = whole(samples, "samples", low=1, high=1024)
     seeded = whole(seed, "seed", low=0)
     co = positions(mesh)
+    if vertices is not None and np.shape(vertices) != (len(co),):
+        raise ValueError(f"vertices must be a mask of the {len(co)} vertices, not of shape {np.shape(vertices)}")
     tris = _triangles(mesh)
     found = np.ones(len(co))
     if not len(co) or not len(tris):
@@ -212,7 +218,10 @@ def ao(obj: bpy.types.Object, samples: int = 32, seed: int = 0) -> Floats:
     bitangent = np.cross(normals, tangent)
     tree = BVHTree.FromPolygons(co.tolist(), tris.tolist())
     nudge = 1e-5 * reach
-    for vertex in np.flatnonzero(np.linalg.norm(normals, axis=1) > 0.0):
+    measured = np.linalg.norm(normals, axis=1) > 0.0
+    if vertices is not None:
+        measured &= np.asarray(vertices, dtype=np.bool_)
+    for vertex in np.flatnonzero(measured):
         frame = np.stack([tangent[vertex], bitangent[vertex], normals[vertex]])
         start = Vector((co[vertex] + nudge * normals[vertex]).tolist())
         hits = 0

@@ -15,13 +15,17 @@ with any face outside the part changed (``PolishFailed``).
 
 The shape operators (``shape``): ``adjust_proportion_lattice``, ``part_translate``,
 ``part_rotate``, ``part_scale``, ``smooth_lumps``, ``sharpen_creases``, ``inflate``,
-``relax_topology`` and ``symmetrize_part``. Lengths are fractions of the part's size ``s`` (the
-largest side of its bounding box) unless a parameter's unit says otherwise.
+``relax_topology`` and ``symmetrize_part``. The surface and topology operators (``surface``):
+``bevel_hard_edges``, ``transfer_normal_cage``, ``recalc_weighted_normals``, ``fix_normals``,
+``weld_seams``, ``fill_holes``, ``place_seams``, ``bake_masks`` and ``clean_part_topology``.
+Lengths are fractions of the part's size ``s`` (the largest side of its bounding box) unless a
+parameter's unit says otherwise.
 
 Typical use::
 
     agent.polish.apply(hero, "smooth_lumps", "torso", iterations=6, strength=0.8)
     agent.polish.apply(crate, "sharpen_creases", "lid", angle=30.0)
+    agent.polish.apply(crate, "clean_part_topology", "lid", distance=1e-4)
     agent.polish.OPERATORS["part_scale"].params    # each parameter's bounds and default
 
 ``register`` adds an operator of one's own: a ``run(obj, region, params)`` that changes the
@@ -30,7 +34,7 @@ Typical use::
 
 from __future__ import annotations
 
-from . import shape
+from . import shape, surface
 from ._core import (
     DOMAINS,
     OPERATORS,
@@ -56,4 +60,5 @@ __all__ = (
     "apply",
     "register",
     "shape",
+    "surface",
 )
