@@ -230,6 +230,23 @@ class DiagnosticTest(unittest.TestCase):
         self.assertEqual(len(sheet["notes"]), 1, sheet["notes"])
         self.assertIn("Broken", sheet["notes"][0])
 
+    def test_view_pixels_on_given_bounds(self) -> None:
+        obj = cube()  # bounds centred on the origin, radius sqrt(3)
+        root3 = 3.0 ** 0.5
+
+        def covered(**kwargs: object) -> npt.NDArray[np.bool_]:
+            return snapshot.view_pixels([obj], "front", "SILHOUETTE", size=64, **kwargs)[..., 0] > 127  # pyright: ignore[reportArgumentType]
+
+        own = covered()
+        self.assertTrue(np.array_equal(own, covered(bounds=((0.0, 0.0, 0.0), root3))))
+        self.assertLess(int(covered(bounds=((0.0, 0.0, 0.0), 2.0 * root3)).sum()), 0.3 * int(own.sum()))
+        right = np.nonzero(covered(bounds=((1.0, 0.0, 0.0), root3)).any(axis=0))[0]
+        self.assertLess(float(right.mean()), float(np.nonzero(own.any(axis=0))[0].mean()))  # framed to its right
+        for bad in ((0.0, 1.0), ((0.0, 0.0), 1.0), ((0.0, 0.0, 0.0), 0.0), ((0.0, 0.0, "x"), 1.0),
+                    ((0.0, 0.0, 0.0), float("inf")), "front"):
+            with self.assertRaisesRegex((TypeError, ValueError), "bounds", msg=repr(bad)):
+                _ = covered(bounds=bad)
+
     def test_dense_wireframe_is_noted(self) -> None:
         bm = bmesh.new()
         _ = bmesh.ops.create_uvsphere(bm, u_segments=128, v_segments=64, radius=1.0)

@@ -365,6 +365,7 @@ def view_pixels(
     uv_map: str | None = None,
     light: Sequence[float] | None = None,
     matcap: str = "CLAY",
+    bounds: tuple[Sequence[float], float] | None = None,
 ) -> np.ndarray:
     """
     Render one view of the evaluated objects.
@@ -376,12 +377,25 @@ def view_pixels(
         the sun the toon materials follow, as ``agent.toon.shade``). TOON draws no wire: its
         outlines are its own.
     :param matcap: For MATCAP: one of :data:`MATCAPS`.
+    :param bounds: ``(centre, radius)``, a world-space sphere to frame instead of the objects'
+        bounds (another renderer's view of the same sphere then lines up pixel for pixel).
     :return: uint8 array of shape (size, size, 4), rows bottom first (Blender pixel order).
         SILHOUETTE is white and opaque where the objects are, black and clear elsewhere; the other
         diagnostic passes (WIREFRAME, MATCAP, PARTS) and TOON draw no wire.
     """
     return _render(objects, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map, light=light,
-                   matcap=matcap)[0]
+                   matcap=matcap, bounds=None if bounds is None else _check_bounds(bounds))[0]
+
+
+def _check_bounds(value: object) -> tuple[Vector, float]:
+    """``view_pixels``' ``bounds``: (centre, radius), checked."""
+    if not isinstance(value, (list, tuple)) or len(cast(Sequence[object], value)) != 2:
+        raise TypeError(f"bounds must be (centre, radius), not {shown(value)}")
+    centre, radius = cast(Sequence[object], value)
+    if isinstance(centre, str) or not isinstance(centre, Sequence) or len(centre) != 3:
+        raise TypeError(f"bounds: the centre must be 3 numbers (x, y, z), not {shown(centre)}")
+    point = Vector([number(v, f"bounds centre[{i}]") for i, v in enumerate(centre)])
+    return point, number(radius, "bounds radius", low=0.0, above=True)
 
 
 @dataclass

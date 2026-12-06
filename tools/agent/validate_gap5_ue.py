@@ -964,8 +964,9 @@ def cinematic(out: Path, project: Path, render: bool) -> list[Step]:
 #: Blender side of the ``roundtrip`` checks (run with ``--python``; its folder is the argument
 #: after --, then ``prop`` or ``character``). The prop goes through ``export.verify(unreal=True)``
 #: (the project from ``BLENDER_AGENT_UE_PROJECT``), the character through ``roundtrip.run`` with a
-#: render, placed beside Blender's TOON view of it on a sheet.
-_ROUNDTRIP_EXPORT = """
+#: render, placed beside Blender's TOON view of it on a sheet. ``_ROUNDTRIP_CASES`` is all of it but
+#: the last line, which runs a case.
+_ROUNDTRIP_CASES = """
 import sys
 sys.path[:0] = [@MODULES@, @TESTS@, @UNREAL@]
 for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
@@ -1011,9 +1012,10 @@ def prop():
             "roundtrip": report["unreal"]}
 
 
-def hero():
+def make_hero():
     # The primitive humanoid on the UE mannequin rig, skinned, with a smile, a hair chain of springs
-    # against a head collider, a ragdoll, and a slash marked with a sound event; toon-shaded.
+    # against a head collider, a ragdoll, and a slash marked with a sound event; toon-shaded and
+    # exported for UE5. validate_gap6_ue.py's gym builds it too.
     from test_rig_physics import mannequin
     arm, body = mannequin()
     body.name = "Hero"
@@ -1053,15 +1055,20 @@ def hero():
     skin.filepath_raw, skin.file_format = str(maps / "skin.png"), "PNG"
     skin.save()
     agent.toon.setup(body, base_color=skin.name)
-    manifest = export.export_asset([body], target="UE5", out_dir=str(out / "ue"), lods=[1.0, 0.5],
-                                   animations=["Slash"], textures={"base_color": str(maps / "skin.png")},
-                                   toon=True, physics=True, springs=True)
+    return export.export_asset([body], target="UE5", out_dir=str(out / "ue"), lods=[1.0, 0.5],
+                               animations=["Slash"], textures={"base_color": str(maps / "skin.png")},
+                               toon=True, physics=True, springs=True)
+
+
+def hero():
+    manifest = make_hero()
     report = export.verify(manifest["manifest_path"])
     import roundtrip
     result = roundtrip.run(manifest["manifest_path"], project=Path(@PROJECT@), render=True)
     return {"manifest": manifest["manifest_path"], "verify_ok": report["ok"], "verify_failed": report["failed"],
             "roundtrip": result}
-
+"""
+_ROUNDTRIP_EXPORT = _ROUNDTRIP_CASES + """
 
 print("AGENT_EXPORT " + json.dumps(prop() if case == "prop" else hero()))
 """

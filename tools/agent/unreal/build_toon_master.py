@@ -6,13 +6,14 @@
 Build BlenderAgent's toon master materials in Unreal Editor 5.9: ``/Game/BlenderAgent/M_AgentToon``
 and ``/Game/BlenderAgent/M_AgentOutline``, which the Unreal script of a toon export
 (``agent.export.export_asset(..., toon=True)``) parents ``MI_<name>`` and ``MI_<name>_Outline``
-to. Run it inside the editor with a renderer (materials only compile with one)::
+to, and ``/Game/BlenderAgent/M_AgentMask``, which the lookdev gym (``gym.py``) puts on every slot
+for its silhouette shots. Run it inside the editor with a renderer (materials only compile with one)::
 
     python3 -c "import sys; sys.path.insert(0, 'tools/agent/unreal'); import ue; \\
         print(ue.run_script(ue.make_project(Path('~/BlenderAgent/ue/AgentCheck')), \\
         Path('tools/agent/unreal/build_toon_master.py'), render=True))"
 
-or from the editor's Output Log (``py "<this file>"``). Run again, it rebuilds both graphs in place,
+or from the editor's Output Log (``py "<this file>"``). Run again, it rebuilds the graphs in place,
 so the instances made from them keep their parent.
 
 **M_AgentToon** shades as ``agent.toon.shade`` does, in Custom HLSL: the ILM threshold (green)
@@ -38,6 +39,9 @@ vertex normal) times ``OutlineWidth`` (centimetres) times the vertex colour's al
 to where u of UV channel ``AlphaUV`` is at least 0.5, as the surface is, and with
 ``AlphaFromBaseColor`` times its ``BaseColor``'s alpha at UV channel 0.
 
+**M_AgentMask** is unlit emissive white, two-sided, with no parameters: on black, the shot of a
+mesh wearing it is its silhouette.
+
 Every parameter of the toon contract (``agent.toon.contract``) is a parameter of M_AgentToon by
 the same name; DrawOverHair (the CPU view's drawing over hair) and ExpressionAtlas (an eye's
 expression cells) are declared for the contract and do not change the look yet. The script reports through ``AGENT_UE {json}`` log lines (``ue.results``):
@@ -57,6 +61,7 @@ import unreal
 FOLDER = "/Game/BlenderAgent"
 TOON = "M_AgentToon"
 OUTLINE = "M_AgentOutline"
+MASK = "M_AgentMask"
 PROFILE = "TP_AgentToon"
 LIBRARY = unreal.MaterialEditingLibrary
 
@@ -386,6 +391,18 @@ def build_outline(textures):
     return material
 
 
+def build_mask():
+    material = empty_material(MASK)
+    material.set_editor_property("two_sided", True)
+    usages(material)
+    g = Graph(material)
+    white = g.node(unreal.MaterialExpressionConstant3Vector, 1, constant=unreal.LinearColor(1.0, 1.0, 1.0, 1.0))
+    unlit = g.node(unreal.MaterialExpressionSubstrateUnlitBSDF, 0)
+    g.connect(white, "", unlit, "EmissiveColor")
+    g.output(unlit, "", "MP_FRONT_MATERIAL")
+    return material
+
+
 def compile_and_save(material):
     errors = [str(e) for e in LIBRARY.recompile_material(material)]
     for error in errors:
@@ -404,6 +421,7 @@ def main():
     profile = toon_profile()
     ok = compile_and_save(build_toon(textures, profile))
     ok = compile_and_save(build_outline(textures)) and ok
+    ok = compile_and_save(build_mask()) and ok
     report(step="done", ok=ok)
 
 

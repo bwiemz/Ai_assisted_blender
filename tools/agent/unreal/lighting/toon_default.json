@@ -1,0 +1,13 @@
+{
+ "description": "Gap list 5's round-trip light: one movable sun toward (1, 0.3, 0.4) in Unreal's axes, at an intensity whose view colour is 1, with fixed exposure and no bloom, vignette or motion blur.",
+ "sun": [1.0, 0.3, 0.4],
+ "intensity": 3.141592653589793,
+ "post": {
+  "auto_exposure_method": "AEM_MANUAL",
+  "auto_exposure_bias": 0.0,
+  "auto_exposure_apply_physical_camera_exposure": false,
+  "bloom_intensity": 0.0,
+  "vignette_intensity": 0.0,
+  "motion_blur_amount": 0.0
+ }
+}

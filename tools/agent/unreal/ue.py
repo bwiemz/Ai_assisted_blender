@@ -218,11 +218,35 @@ def zen_listening(port: int = ZEN_PORT) -> bool:
         return probe.connect_ex(("127.0.0.1", port)) == 0
 
 
-def command(editor: Path, project: Path, script: Path, *, render: bool = False) -> list[str]:
-    """The command line that runs ``script`` (made absolute) in ``project``, on the engine's own Zen."""
-    return [str(editor), str(project.resolve()), f"-ExecutePythonScript={script.resolve()}", "-unattended",
+def command(editor: Path, project: Path, script: Path, *, render: bool = False,
+            cvars: Mapping[str, str] | None = None) -> list[str]:
+    """
+    The command line that runs ``script`` (made absolute) in ``project``, on the engine's own Zen.
+
+    :param cvars: Console variables set from the start (``-dpcvars=name=value,...``), such as
+        ``{"r.Streaming.PoolSize": "2048"}``.
+    :raises ValueError: For a console variable name or value that is empty or holds a space, a
+        comma or (in a name) an equals sign.
+    """
+    line = [str(editor), str(project.resolve()), f"-ExecutePythonScript={script.resolve()}", "-unattended",
             "-nosplash", "-nopause", "-stdout", "-FullStdOutLogOutput", "-log",
             f"-NoZenAutoLaunch=127.0.0.1:{ZEN_PORT}", "-RenderOffscreen" if render else "-nullrhi"]
+    pairs = [f"{name}={value}" for name, value in _cvars(cvars).items()]
+    return [*line, "-dpcvars=" + ",".join(pairs)] if pairs else line
+
+
+def _cvars(cvars: Mapping[str, str] | None) -> dict[str, str]:
+    if cvars is None:
+        return {}
+    if not isinstance(cast(object, cvars), Mapping):
+        raise TypeError(f"cvars must map console variable names to values, not {type(cvars).__name__}")
+    for name, value in cvars.items():
+        if not isinstance(cast(object, name), str) or not isinstance(cast(object, value), str):
+            raise TypeError(f"cvars: names and values must be strings, not {name!r}: {value!r}")
+        if not re.fullmatch(r"[A-Za-z][\w.]*", name) or not re.fullmatch(r"[^\s,]+", value):
+            raise ValueError(f"cvars: {name!r}={value!r} is not a console variable setting (a name of letters, "
+                             "digits, _ and ., and a value with no space or comma)")
+    return dict(cvars)
 
 
 def automation_command(editor: Path, project: Path, tests: str) -> list[str]:
@@ -333,7 +357,7 @@ def results(lines: Sequence[str]) -> list[dict[str, object]]:
 
 
 def run_script(project: Path, script: Path, *, args: Mapping[str, str] | None = None, render: bool = False,
-               timeout: float = 3600.0) -> UERun:
+               timeout: float = 3600.0, cvars: Mapping[str, str] | None = None) -> UERun:
     """
     Run ``script`` in ``project`` with Unreal Editor headless and wait for it. The editor quits on
     the tick after the script returns, with exit code 1 when it raised. A script that goes on
@@ -345,6 +369,7 @@ def run_script(project: Path, script: Path, *, args: Mapping[str, str] | None = 
     :param render: Render offscreen (a GPU is needed); else no renderer at all (``-nullrhi``),
         where materials do not compile (``recompile_material`` raises).
     :param timeout: Seconds before the run is killed (its return code is then -9).
+    :param cvars: Console variables set from the start (``command``).
     :return: The run; its log is ``Saved/Logs/agent_<script>.log`` in the project.
     :raises RuntimeError: If the engine's own Zen server is not running, or without ``bwrap``
         (``sandboxed``).
@@ -352,7 +377,7 @@ def run_script(project: Path, script: Path, *, args: Mapping[str, str] | None = 
     """
     editor = find_editor()
     _need_zen()
-    line = sandboxed(command(editor, project, script, render=render))
+    line = sandboxed(command(editor, project, script, render=render, cvars=cvars))
     log = _log(project, f"agent_{script.stem}.log")
     return _run(capped(line), log, timeout, environment(args or {}))
 
