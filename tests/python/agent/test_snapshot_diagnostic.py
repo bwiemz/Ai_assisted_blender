@@ -217,6 +217,27 @@ class DiagnosticTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tpo"):
             _ = snapshot.diagnostic_sheet([obj], views=["top"], passes=["PARTS"], size=64, part="tpo")
 
+    def test_sheet_panel_part(self) -> None:
+        obj = stamped()
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+
+        def width(part: str | None) -> float:
+            panel: dict[str, Any] = {"objects": [obj], "view": "top", "mode": "PARTS"}
+            if part is not None:
+                panel["part"] = part
+            result = snapshot.sheet([panel], size=128, filepath=os.path.join(folder, f"sheet_{part}.png"))
+            cell = image.read(result["filepath"], origin="TOP")
+            colour = palette(1)[:3].astype(np.float32) / 255.0
+            on = (np.abs(cell[..., :3] - colour) < 1.5 / 255.0).all(axis=2)
+            cols = np.nonzero(on.any(axis=0))[0]
+            return (int(cols.max()) - int(cols.min()) + 1) / 128.0
+
+        self.assertGreater(width("top"), 0.6)  # the panel framed on its part: a close-up
+        self.assertLess(width(None), 0.6)
+        with self.assertRaisesRegex(ValueError, "tpo"):
+            _ = snapshot.sheet([{"objects": [obj], "part": "tpo"}], size=64, filepath=os.path.join(folder, "x.png"))
+
     def test_sheet_draws_meshes_without_uvs(self) -> None:
         bare = cube("Blockout")  # a blockout has no UV map
         mesh = bare.data

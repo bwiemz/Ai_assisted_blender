@@ -40,6 +40,7 @@ __all__ = (
     "KINDS",
     "REGIONS",
     "TIERS",
+    "asset_of",
     "calibrate",
     "check",
     "tag_asset",
@@ -745,6 +746,16 @@ def calibrate(reports: Sequence[Mapping[str, Any]], *, quantile: float = 0.05, m
     finally:
         conn.close()
     return {"thresholds": rows, "n": len(given)}
+
+
+def asset_of(objects: bpy.types.Object | Sequence[bpy.types.Object]) -> str:
+    """
+    The id of the asset ``objects`` (with their descendants) make, changing nothing: the roots'
+    ``agent_asset_id``, else one made as :func:`tag_asset` makes it (from the file and the roots'
+    names in a saved file, else a unique one).
+    """
+    _every, roots = _asset_objects(objects)
+    return _asset_for(roots)
 
 
 def tag_asset(objects: bpy.types.Object | Sequence[bpy.types.Object], *, tier: str, kind: str,

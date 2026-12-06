@@ -1,0 +1,225 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# (tmp, folder and old are set in setUp, as unittest does)
+# pyright: reportUninitializedInstanceVariable=false
+
+"""Gate 3's critique harness: rubric packets, fixed-JSON critiques and both-order pairwise judging."""
+
+import base64
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, override
+
+import agent._mcp as mcp_api
+import agent_labels
+import bmesh
+import bpy
+import numpy as np
+from agent import critique, image, parts
+
+
+def asset(name: str = "Hero") -> bpy.types.Object:
+    """A 2 m cube in two parts: its front (-Y) face is ``face``, the rest ``body``."""
+    bm = bmesh.new()
+    for co in [(x, y, z) for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)]:
+        _ = bm.verts.new(co)
+    bm.verts.ensure_lookup_table()
+    for face in ((1, 5, 7, 3), (0, 2, 6, 4), (0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6)):
+        _ = bm.faces.new([bm.verts[i] for i in face])
+    _ = bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    _ = parts.assign(obj, ["face" if p.normal.y < -0.5 else "body" for p in mesh.polygons])
+    return obj
+
+
+class CritiqueTest(unittest.TestCase):
+    tmp: tempfile.TemporaryDirectory[str]
+    folder: Path
+    old: str | None
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+        self.old = os.environ.get("BLENDER_AGENT_LABELS")
+        os.environ["BLENDER_AGENT_LABELS"] = str(self.folder / "labels")
+
+    @override
+    def tearDown(self) -> None:
+        if self.old is None:
+            os.environ.pop("BLENDER_AGENT_LABELS", None)
+        else:
+            os.environ["BLENDER_AGENT_LABELS"] = self.old
+        self.tmp.cleanup()
+
+    def picture(self, name: str, colour: tuple[float, float, float] = (0.8, 0.3, 0.3)) -> str:
+        pixels = np.ones((48, 64, 4), dtype=np.float32)
+        pixels[..., :3] = colour
+        return str(image.write(self.folder / name, pixels, origin="TOP"))
+
+    def rows(self) -> list[tuple[Any, ...]]:
+        conn = agent_labels.connect()
+        try:
+            return [tuple(row) for row in conn.execute(
+                'SELECT asset_id, gate, "check", region, value, passed, advisory FROM gate_results ORDER BY id')]
+        except sqlite3.OperationalError:
+            return []
+        finally:
+            conn.close()
+
+    def test_packet_questions_tied_to_panels(self) -> None:
+        obj = asset()
+        lookdev = [{"path": self.picture("lit_front.png"), "view": "front"},
+                   {"path": self.picture("lit_back.png", (0.3, 0.3, 0.8)), "view": "back"}]
+        before = len(bpy.data.objects), len(bpy.data.images), len(bpy.data.materials)
+        found = critique.packet([obj], concept=self.picture("concept.png"), lookdev=lookdev, out_dir=str(self.folder),
+                                size=64)
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.images), len(bpy.data.materials)), before)
+        self.assertNotIn("agent_asset_id", obj.keys())  # nothing in the scene changes
+        self.assertTrue(os.path.isfile(found["sheet"]["path"]))
+        labels: list[str] = found["sheet"]["panels"]
+        self.assertEqual(len(set(labels)), len(labels))  # each panel once, however many questions use it
+        questions = {q["id"]: q for q in found["questions"]}
+        self.assertEqual(list(questions), [q.id for q in critique.RUBRIC])
+        for qid, question in questions.items():
+            with self.subTest(question=qid):
+                self.assertTrue(question["panels"])
+                self.assertLessEqual(set(question["panels"]), set(labels))  # tied to panels on the sheet
+        self.assertTrue(all(label.endswith("three_quarter CLAY") for label in questions["melted_edges"]["panels"]))
+        self.assertEqual(len(questions["lumpy"]["panels"]), 6)
+        self.assertTrue(all("MATCAP" in label for label in questions["lumpy"]["panels"]))
+        self.assertTrue(any("back TOON" in label for label in questions["back_matches_front"]["panels"]))
+        self.assertTrue(any("lookdev back" in label for label in questions["back_matches_front"]["panels"]))
+        self.assertTrue(any("concept" in label for label in questions["proportions"]["panels"]))
+        self.assertTrue(all("lookdev" in label for label in questions["plastic"]["panels"]))
+        self.assertTrue(any(label.endswith("MATCAP face") for label in questions["face_shading"]["panels"]))
+        self.assertEqual(found["parts"], ["body", "face"])
+        schema = found["schema"]
+        self.assertEqual(schema["properties"]["answers"]["required"], list(questions))
+        self.assertEqual(schema["properties"]["critique"]["maxItems"], 1)
+        item = schema["properties"]["critique"]["items"]["properties"]
+        self.assertEqual(item["defect"]["enum"], list(critique.DEFECTS))
+        self.assertEqual(item["part"]["enum"], ["body", "face"])
+        self.assertEqual(found["skipped"], [])
+        self.assertEqual(json.loads(Path(found["packet"]).read_text(encoding="utf-8"))["asset_id"], found["asset_id"])
+
+    def test_packet_without_concept_or_lookdev(self) -> None:
+        obj = asset()
+        found = critique.packet([obj], out_dir=str(self.folder), size=64)
+        self.assertEqual([s["id"] for s in found["skipped"]], ["proportions", "plastic"])  # they need what is missing
+        self.assertNotIn("proportions", [q["id"] for q in found["questions"]])
+        back = next(q for q in found["questions"] if q["id"] == "back_matches_front")
+        self.assertFalse(any("lookdev" in label for label in back["panels"]))
+        close = critique.packet([obj], questions=["melted_edges"], part="face", out_dir=str(self.folder / "close"),
+                                size=64)
+        self.assertEqual([q["id"] for q in close["questions"]], ["melted_edges"])
+        self.assertTrue(all(label.endswith("face") for label in close["sheet"]["panels"]))  # every panel on the part
+        with self.assertRaisesRegex(ValueError, "lumpyy"):
+            _ = critique.packet([obj], questions=["lumpyy"], out_dir=str(self.folder), size=64)
+        with self.assertRaisesRegex(ValueError, "hat"):
+            _ = critique.packet([obj], part="hat", out_dir=str(self.folder), size=64)
+
+    def test_submit_validates(self) -> None:
+        obj = asset()
+        obj["agent_asset_id"] = "crit01"
+        found = critique.packet([obj], questions=["melted_edges", "topology"], out_dir=str(self.folder), size=64)
+        self.assertEqual(found["asset_id"], "crit01")
+        good: dict[str, Any] = {"answers": {"melted_edges": "no", "topology": "yes"},
+                                "critique": [{"part": "face", "defect": "bad_topology", "severity": 2}]}
+        flaw = good["critique"][0]
+        for bad, word in (({**good, "critique": [{**flaw, "defect": "wobbly"}]}, "defect"),
+                          ({**good, "critique": [{**flaw, "part": "hat"}]}, "part"),
+                          ({**good, "critique": [{**flaw, "severity": 4}]}, "severity"),
+                          ({**good, "critique": [{**flaw, "severity": True}]}, "severity"),
+                          ({**good, "critique": [flaw, flaw]}, "critique"),
+                          ({**good, "critique": [{**flaw, "note": "x"}]}, "note"),
+                          ({**good, "answers": {**good["answers"], "lumpy": "no"}}, "lumpy"),
+                          ({**good, "answers": {"melted_edges": "no"}}, "topology"),
+                          ({**good, "answers": {**good["answers"], "topology": "maybe"}}, "topology"),
+                          ({**good, "notes": "x"}, "notes")):
+            with self.subTest(word=word), self.assertRaisesRegex(ValueError, word):
+                _ = critique.submit(found, bad)
+        self.assertEqual(self.rows(), [])  # a refused answer writes nothing
+        result = critique.submit(found["packet"], good)  # the packet's file stands for the packet
+        self.assertEqual((result["answers"], result["critique"]), (good["answers"], good["critique"]))
+        self.assertEqual(self.rows(), [("crit01", "G3", "melted_edges", None, None, 1, 1),
+                                       ("crit01", "G3", "topology", None, None, 0, 1),
+                                       ("crit01", "G3", "critique.bad_topology", "face", 2.0, 0, 1)])
+        _ = critique.submit(found, {"answers": good["answers"], "critique": []})  # no flaw is an answer too
+        self.assertEqual(len(self.rows()), 5)
+
+    def test_resolve_orders(self) -> None:
+        a, b = self.picture("a.png"), self.picture("b.png", (0.2, 0.7, 0.2))
+        pair = critique.pair(a, b, "Which reads better as a toon prop?", out_dir=str(self.folder))
+        first, second = pair["packets"]
+        self.assertEqual((first["order"], first["left"], first["right"]), ("AB", a, b))
+        self.assertEqual((second["order"], second["left"], second["right"]), ("BA", b, a))
+        self.assertTrue(os.path.isfile(first["image"]) and os.path.isfile(second["image"]))
+        self.assertEqual(first["schema"]["properties"]["winner"]["enum"], ["left", "right", "tie"])
+        left, right, tie = ({"winner": side} for side in ("left", "right", "tie"))
+        for ab, ba, expected in ((left, right, ("A", True)), (right, left, ("B", True)), (left, left, (None, False)),
+                                 (tie, tie, (None, True)), (tie, left, (None, False))):
+            with self.subTest(ab=ab, ba=ba):
+                found = critique.resolve(pair, ab, ba)
+                self.assertEqual((found["winner"], found["consistent"]), expected)
+        self.assertEqual(critique.resolve(pair["path"], left, right)["winner"], "A")  # the pair's file too
+        for bad in ({"winner": "up"}, {"winner": "left", "why": "x"}, "left"):
+            with self.subTest(bad=bad), self.assertRaises((TypeError, ValueError)):
+                _ = critique.resolve(pair, bad, right)  # pyright: ignore[reportArgumentType] (MCP callers send any JSON type)
+
+    def test_rank(self) -> None:
+        a, b, c = (self.picture(f"{n}.png", colour) for n, colour in
+                   (("a", (0.9, 0.1, 0.1)), ("b", (0.1, 0.9, 0.1)), ("c", (0.1, 0.1, 0.9))))
+        packets = critique.tournament_packets([a, b, c], out_dir=str(self.folder))
+        self.assertEqual(len(packets), 3)  # a round robin
+        better = {a: 3, b: 2, c: 1}
+
+        def judged(pair: dict[str, Any], agree: bool = True) -> list[dict[str, str]]:
+            first = "left" if better[pair["a"]] > better[pair["b"]] else "right"
+            second = {"left": "right", "right": "left"}[first] if agree else first
+            return [{"winner": first}, {"winner": second}]
+
+        ranked = critique.rank(packets, [judged(p) for p in packets])
+        self.assertEqual(ranked["ranking"], [a, b, c])
+        self.assertEqual(ranked["wins"], {a: 2, b: 1, c: 0})
+        mixed = critique.rank(packets, [judged(p, agree={p["a"], p["b"]} != {a, b}) for p in packets])
+        self.assertEqual(mixed["wins"], {a: 1, b: 1, c: 0})  # the inconsistent pair counts for nobody
+        with self.assertRaisesRegex(ValueError, "answers"):
+            _ = critique.rank(packets, [judged(p) for p in packets][:2])
+
+    def test_mcp_entry_points(self) -> None:
+        obj = asset()
+        critiques = self.folder / "labels" / "critiques"
+        with self.assertRaisesRegex(ValueError, "concept"):
+            _ = mcp_api.critique_packet([obj.name], concept="concept.png")  # a client's paths are absolute
+        with self.assertRaisesRegex(ValueError, "pixels"):
+            _ = mcp_api.critique_packet([obj.name], size=512)  # 18 panels of 512 px: over 4 Mpixel
+        self.assertEqual(list(critiques.iterdir()) if critiques.is_dir() else [], [])  # the refused sheet is gone
+        found = mcp_api.critique_packet([obj.name], questions=["melted_edges"], size=64)
+        self.assertTrue(base64.b64decode(found["png_base64"]).startswith(b"\x89PNG"))
+        self.assertTrue(Path(found["packet"]).is_relative_to(critiques))  # kept in the label store
+        sent = mcp_api.critique_submit(found["packet"], {"answers": {"melted_edges": "no"}, "critique": []})
+        self.assertEqual(sent, {"answers": {"melted_edges": "no"}, "critique": []})
+        with self.assertRaisesRegex(ValueError, "packet"):
+            _ = mcp_api.critique_submit("packet.json", {"answers": {"melted_edges": "no"}, "critique": []})
+        a, b = self.picture("a.png"), self.picture("b.png", (0.2, 0.7, 0.2))
+        pair = mcp_api.pairwise_packet(a, b, "Which?")
+        self.assertEqual([p["order"] for p in pair["packets"]], ["AB", "BA"])
+        self.assertTrue(all(base64.b64decode(p["png_base64"]).startswith(b"\x89PNG") for p in pair["packets"]))
+        self.assertEqual(mcp_api.pairwise_resolve(pair["path"], {"winner": "right"}, {"winner": "left"}),
+                         {"winner": "B", "consistent": True})
+
+
+if __name__ == "__main__":
+    unittest.main()

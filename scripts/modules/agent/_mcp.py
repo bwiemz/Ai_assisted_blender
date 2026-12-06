@@ -15,14 +15,17 @@ from __future__ import annotations
 
 import base64
 import os
+import shutil
+import struct
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import bpy
 
 from . import checkpoint as _checkpoint
+from . import critique as _critique
 from . import docs as _docs
 from . import health as _health
 from . import image as _image
@@ -37,12 +40,16 @@ __all__ = (
     "api_reference",
     "build_node_tree",
     "checkpoint",
+    "critique_packet",
+    "critique_submit",
     "diagnostic_sheet",
     "encoder_panels",
     "image_framing",
     "library_search",
     "mesh_health",
     "node_schema",
+    "pairwise_packet",
+    "pairwise_resolve",
     "qa_sheet",
     "reference_match",
     "resolve_object",
@@ -63,6 +70,21 @@ def _check_choice(name: str, value: object, choices: Sequence[str]) -> None:
 def _check_int_range(name: str, value: object, low: int, high: int) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
         raise ValueError(f"{name} must be an int from {low} to {high}, not {value!r}")
+
+
+def _absolute(what: str, value: object) -> str:
+    """``value`` if it is an absolute path, else a TypeError or ValueError naming ``what``."""
+    if not isinstance(value, str):
+        raise TypeError(f"{what} must be an absolute path, not {type(value).__name__}")
+    if not os.path.isabs(value):
+        raise ValueError(f"{what} must be an absolute path, not {value!r}")
+    return value
+
+
+def _png_pixels(png: bytes) -> int:
+    """Width x height of a PNG, from its header."""
+    width, height = struct.unpack(">II", png[16:24])
+    return int(width) * int(height)
 
 
 def _names(what: str, value: object) -> list[str]:
@@ -223,13 +245,87 @@ def encoder_panels(
     views = _snapshot.resolve_views(_names("views", views))
     if not objects:
         raise ValueError("objects is empty; give at least one object name")
-    if not isinstance(cast(object, folder), str):
-        raise TypeError(f"folder must be an absolute path, not {type(folder).__name__}")
-    if not os.path.isabs(folder):
-        raise ValueError(f"folder must be an absolute path, not {folder!r}")
+    _ = _absolute("folder", folder)
     _check_int_range("size", size, 32, 1024)
     resolved = [resolve_object(name) for name in objects]
     return dict(_snapshot.panels(resolved, views=views, passes=passes, size=size, folder=folder))
+
+
+def critique_packet(
+    objects: Sequence[str],
+    *,
+    questions: Sequence[str] | None = None,
+    part: str | None = None,
+    concept: str | None = None,
+    lookdev: str | Sequence[Mapping[str, str]] | None = None,
+    size: int = 256,
+) -> dict[str, Any]:
+    """
+    ``agent.critique.packet`` of ``objects`` (names), kept in the label store's ``critiques``,
+    with its sheet as base64 PNG. Picture paths (``concept``, ``lookdev``) are absolute.
+
+    :return: The packet's keys ("sheet", "questions", "schema", "parts", "asset_id", "packet",
+        "skipped") and "png_base64".
+    """
+    objects = _names("objects", objects)
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    if concept is not None:
+        _ = _absolute("concept", concept)
+    if isinstance(lookdev, str):
+        _ = _absolute("lookdev", lookdev)
+    elif isinstance(lookdev, (list, tuple)):
+        for index, item in enumerate(cast("Sequence[object]", lookdev)):
+            if isinstance(item, Mapping) and isinstance(cast("Mapping[str, object]", item).get("path"), str):
+                _ = _absolute(f"lookdev[{index}].path", cast("Mapping[str, object]", item)["path"])
+    _check_int_range("size", size, 32, 512)
+    resolved = [resolve_object(name) for name in objects]
+    found = dict(_critique.packet(resolved, questions=questions, part=part, concept=concept, lookdev=lookdev,
+                                  size=size))
+    png = Path(found["sheet"]["path"]).read_bytes()
+    if _png_pixels(png) > _MAX_SHEET_PIXELS:
+        shutil.rmtree(Path(found["packet"]).parent, ignore_errors=True)
+        raise ValueError(f"the sheet's {len(found['sheet']['panels'])} panels at {size} px exceed "
+                         f"{_MAX_SHEET_PIXELS} pixels; lower size or ask fewer questions")
+    return {**found, "png_base64": base64.b64encode(png).decode("ascii")}
+
+
+def critique_submit(packet: str, answer: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.critique.submit``: check ``answer`` against the packet at ``packet`` (its absolute
+    ``packet.json`` path) and record it in the label store.
+
+    :return: {"answers", "critique"}.
+    """
+    return dict(_critique.submit(_absolute("packet", packet), answer))
+
+
+def pairwise_packet(a: str, b: str, question: str) -> dict[str, Any]:
+    """
+    ``agent.critique.pair`` of the pictures at ``a`` and ``b`` (absolute paths), kept in the label
+    store's ``pairs``, each order's image as base64 PNG.
+
+    :return: {"a", "b", "question", "path", "packets": [{"order", "left", "right", "image",
+        "question", "schema", "png_base64"}]}.
+    """
+    found = dict(_critique.pair(_absolute("a", a), _absolute("b", b), question))
+    packets: list[dict[str, Any]] = []
+    for each in cast("list[dict[str, Any]]", found["packets"]):
+        png = Path(each["image"]).read_bytes()
+        if _png_pixels(png) > _MAX_SHEET_PIXELS:
+            shutil.rmtree(Path(found["path"]).parent, ignore_errors=True)
+            raise ValueError(f"the pair's images exceed {_MAX_SHEET_PIXELS} pixels; give smaller pictures")
+        packets.append({**each, "png_base64": base64.b64encode(png).decode("ascii")})
+    return {**found, "packets": packets}
+
+
+def pairwise_resolve(pair: str, answer_ab: Mapping[str, Any], answer_ba: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.critique.resolve`` of the pair at ``pair`` (its absolute ``pair.json`` path).
+
+    :return: {"winner": "A" | "B" | None, "consistent"}.
+    """
+    return dict(_critique.resolve(_absolute("pair", pair), answer_ab, answer_ba))
 
 
 def qa_sheet(

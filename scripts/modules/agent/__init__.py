@@ -57,6 +57,8 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``image``       images as numpy arrays with the row order stated: read, write, grids, text, to Blender
 - ``parts``       part ids: named face regions stamped by every generator, kept through joins, LODs and HLODs
 - ``gate``        Gate 1: an asset's deterministic checks per tier and kind (health, scale, UVs, size, budget)
+- ``critique``    Gate 3: rubric packets for a vision-model critic, fixed-JSON critiques, pairwise judging in
+                  both orders, round-robin ranking
 - ``kit``         modular building kits: pieces made to one grid, checked against it, assembled cell by cell
 - ``building``    buildings: facades from a split grammar in a style, whole buildings on a footprint,
                   interior cards, floor plans
@@ -102,6 +104,7 @@ if TYPE_CHECKING:
     from . import checkpoint as checkpoint
     from . import cinematic as cinematic
     from . import city as city
+    from . import critique as critique
     from . import decals as decals
     from . import dense as dense
     from . import dressing as dressing
@@ -216,6 +219,7 @@ SUBMODULES: tuple[str, ...] = (
     "library",
     "parts",
     "gate",
+    "critique",
 )
 
 

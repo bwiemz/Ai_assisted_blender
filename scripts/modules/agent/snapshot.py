@@ -931,7 +931,7 @@ def multiview(
 
 #: The keys a ``sheet`` panel may have.
 PANEL_KEYS = ("objects", "view", "mode", "label", "armature", "pose", "shape_keys", "frame", "wire", "attribute",
-              "uv_map", "light", "image", "matcap")
+              "uv_map", "light", "image", "matcap", "part")
 #: Expression sheets show at most this many shape keys.
 _MAX_EXPRESSIONS = 24
 _LABEL_COLOR = (0.95, 0.95, 0.95, 1.0)
@@ -1094,7 +1094,8 @@ def sheet(panels: Sequence[Mapping[str, Any]], *, columns: int | None = None, si
       degrees or anatomical motions), or a name from ``skin.ROM_HUMANOID``; other bones go to rest;
     - ``shape_keys``: ``{name: value}`` on the panel's objects;
     - ``frame``: the scene frame;
-    - ``wire`` (default False), ``attribute``, ``uv_map``, ``light`` and ``matcap``, as for ``multiview``.
+    - ``wire`` (default False), ``attribute``, ``uv_map``, ``light`` and ``matcap``, as for ``multiview``;
+    - ``part``: an ``agent.parts`` part's name: the panel is framed on that part's faces (a close-up).
 
     Pose, shape keys and frame are applied for their panel only and put back exactly afterwards.
 
@@ -1141,11 +1142,12 @@ def _render_panels(panels: Sequence[Mapping[str, Any]], cell_size: int, framing:
         view = _check_view(panel.get("view", "front"), what)
         mode = _check_name("mode", panel.get("mode", "CLAY"), MODES, what)
         label = str(panel.get("label", f"{view} {mode}"))
+        close_up = _part_bounds(objs, panel["part"]) if "part" in panel else None
         with _panel_state(panel, objs, what):
             pixels, _skipped = _render(objs, view, mode, size=cell_size, wire=bool(panel.get("wire", False)),
                                        attribute=panel.get("attribute"), uv_map=panel.get("uv_map"),
                                        framing=framing, light=panel.get("light"),
-                                       matcap=panel.get("matcap", "CLAY"))
+                                       matcap=panel.get("matcap", "CLAY"), bounds=close_up)
         cells.append(_label_cell(_opaque(pixels), label, cell_size))
         labels.append(label)
     return cells, labels

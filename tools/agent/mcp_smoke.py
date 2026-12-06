@@ -21,6 +21,7 @@ import os
 import shlex
 import signal
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -54,11 +55,12 @@ def free_port() -> int:
             return port
 
 
-def start_bridge(port: int) -> subprocess.Popen[bytes]:
+def start_bridge(port: int, labels: str) -> subprocess.Popen[bytes]:
+    """A headless bridge on ``port`` whose label store (G1 and G3 rows, critiques, pairs) is ``labels``."""
     proc = subprocess.Popen(
         [str(BLENDER), "--background", "--factory-startup", "--online-mode", "--addons", "agent_bridge",
          "--command", "agent_bridge", "--port", str(port)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "BLENDER_AGENT_LABELS": labels})
     deadline = time.monotonic() + 60.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -127,23 +129,22 @@ def start_critic(labels: str) -> subprocess.Popen[str]:
                             env={**os.environ, "BLENDER_AGENT_LABELS": labels})
 
 
-async def run(port: int, checks: Checks) -> None:
-    # The spend tools write to a throwaway label store, never the real ledger; the critic worker
-    # (the weightless fake model, on a private port) reads the same one.
-    with tempfile.TemporaryDirectory() as labels:
-        make_ledger(labels)
-        worker = start_critic(labels)
-        try:
-            assert worker.stdout is not None
-            ready = worker.stdout.readline()
-            checks.check(ready.startswith("AGENT_CRITIC_READY "), f"the critic worker starts (got {ready!r})")
-            critic = str(json.loads(ready.split(" ", 1)[1])["port"]) if ready.startswith("AGENT_CRITIC_READY ") else "0"
-            await run_session(port, checks, labels, critic)
-        finally:
-            worker.kill()
-            _ = worker.wait(10)
-            if worker.stdout is not None:
-                worker.stdout.close()
+async def run(port: int, checks: Checks, labels: str) -> None:
+    # The spend tools write to a throwaway label store (``labels``, the bridge's too), never the
+    # real ledger; the critic worker (the weightless fake model, on a private port) reads the same one.
+    make_ledger(labels)
+    worker = start_critic(labels)
+    try:
+        assert worker.stdout is not None
+        ready = worker.stdout.readline()
+        checks.check(ready.startswith("AGENT_CRITIC_READY "), f"the critic worker starts (got {ready!r})")
+        critic = str(json.loads(ready.split(" ", 1)[1])["port"]) if ready.startswith("AGENT_CRITIC_READY ") else "0"
+        await run_session(port, checks, labels, critic)
+    finally:
+        worker.kill()
+        _ = worker.wait(10)
+        if worker.stdout is not None:
+            worker.stdout.close()
 
 
 async def check_encoder(session: ClientSession, checks: Checks, labels: str) -> None:
@@ -162,6 +163,69 @@ async def check_encoder(session: ClientSession, checks: Checks, labels: str) -> 
     unknown = json_of(await session.call_tool("agent_encoder_scores", {"objects": ["Cube"], "views": ["front"],
                                                                       "models": ["nope"]}))
     checks.check("unknown model" in str(unknown.get("error")), f"an unknown model is named (got {unknown})")
+
+
+def g3_rows(labels: str) -> list[tuple[Any, ...]]:
+    """The G3 rows in the throwaway label store ``labels``."""
+    store = Path(labels) / "labels.sqlite"
+    if not store.is_file():
+        return []
+    conn = sqlite3.connect(store)
+    try:
+        query = 'SELECT "check", region, value, passed, advisory FROM gate_results WHERE gate = ? ORDER BY id'
+        return conn.execute(query, ("G3",)).fetchall()
+    finally:
+        conn.close()
+
+
+async def check_critique(session: ClientSession, checks: Checks, labels: str) -> None:
+    """Gate 3's harness: a rubric packet of the cube, its answer recorded, and an A/B pair in both orders."""
+    made = await session.call_tool("agent_critique_packet", {"objects": ["Cube"],
+                                                             "questions": ["melted_edges", "topology"], "size": 64})
+    pictures = [c for c in made.content if isinstance(c, ImageContent)]
+    texts = [json.loads(c.text) for c in made.content if isinstance(c, TextContent) and c.text.startswith("{")]
+    found: dict[str, Any] = texts[0] if texts else {}
+    asked = [q.get("id") for q in cast("list[dict[str, Any]]", found.get("questions", []))]
+    packet = str(found.get("packet"))
+    checks.check(not made.isError and len(pictures) == 1 and asked == ["melted_edges", "topology"]
+                 and found.get("parts") == ["Cube"] and found.get("schema", {}).get("properties", {})
+                 .get("answers", {}).get("required") == asked and Path(packet).is_relative_to(Path(labels) / "critiques"),
+                 f"agent_critique_packet gives the sheet, its questions and schema (got {text_of(made)[:300]})")
+    answer = {"answers": {"melted_edges": "no", "topology": "yes"},
+              "critique": [{"part": "Cube", "defect": "bad_topology", "severity": 1}]}
+    wrong = await session.call_tool("agent_critique_submit", {"packet": packet, "answer": {
+        **answer, "critique": [{"part": "Cube", "defect": "wobbly", "severity": 1}]}})
+    checks.check(wrong.isError and "defect" in text_of(wrong) and g3_rows(labels) == [],
+                 f"an unknown defect is refused, naming defect, and nothing is recorded (got {text_of(wrong)[:200]})")
+    sent = json_of(await session.call_tool("agent_critique_submit", {"packet": packet, "answer": answer}))
+    checks.check(sent.get("answers") == answer["answers"]
+                 and g3_rows(labels) == [("melted_edges", None, None, 1, 1), ("topology", None, None, 0, 1),
+                                         ("critique.bad_topology", "Cube", 1.0, 0, 1)],
+                 f"agent_critique_submit records advisory G3 rows (got {sent}, {g3_rows(labels)})")
+    pictured = [f"{labels}/smoke_a.png", f"{labels}/smoke_b.png"]
+    _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+        "import numpy as np\nfrom agent import image\np = np.ones((48, 64, 4), np.float32)\n"
+        f"image.write({pictured[0]!r}, p, origin='TOP')\np[..., 1] = 0.2\n"
+        f"image.write({pictured[1]!r}, p, origin='TOP')\nresult = {{}}")}))
+    paired = await session.call_tool("agent_pairwise_packet", {"a": pictured[0], "b": pictured[1],
+                                                               "question": "Which reads better?"})
+    pair_images = [c for c in paired.content if isinstance(c, ImageContent)]
+    pair_texts = [json.loads(c.text) for c in paired.content if isinstance(c, TextContent) and c.text.startswith("{")]
+    pair: dict[str, Any] = pair_texts[0] if pair_texts else {}
+    orders = [(p.get("order"), p.get("left")) for p in cast("list[dict[str, Any]]", pair.get("packets", []))]
+    checks.check(not paired.isError and len(pair_images) == 2 and orders == [("AB", pictured[0]), ("BA", pictured[1])]
+                 and Path(str(pair.get("path"))).is_relative_to(Path(labels) / "pairs"),
+                 f"agent_pairwise_packet shows the pair in both orders (got {text_of(paired)[:300]})")
+    same = json_of(await session.call_tool("agent_pairwise_resolve", {
+        "pair": str(pair.get("path")), "answer_ab": {"winner": "left"}, "answer_ba": {"winner": "right"}}))
+    split = json_of(await session.call_tool("agent_pairwise_resolve", {
+        "pair": str(pair.get("path")), "answer_ab": {"winner": "left"}, "answer_ba": {"winner": "left"}}))
+    checks.check(same == {"winner": "A", "consistent": True} and split == {"winner": None, "consistent": False},
+                 f"agent_pairwise_resolve: a winner only when both orders agree (got {same}, {split})")
+    relative = await session.call_tool("agent_pairwise_packet", {"a": "smoke_a.png", "b": pictured[1],
+                                                                 "question": "Which reads better?"})
+    checks.check(relative.isError and "absolute" in text_of(relative),
+                 f"a relative picture path is refused (got {text_of(relative)[:200]})")
 
 
 async def check_spend(session: ClientSession, checks: Checks, folder: str) -> None:
@@ -220,7 +284,8 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_build_node_tree", "agent_checkpoint", "agent_api_reference", "agent_qa_sheet",
                      "agent_reference_match", "agent_toon_snapshot", "agent_style_check", "agent_library_search",
                      "agent_spend_reserve", "agent_spend_result", "agent_spend_status", "agent_diagnostic_sheet",
-                     "agent_encoder_scores"):
+                     "agent_encoder_scores", "agent_critique_packet", "agent_critique_submit",
+                     "agent_pairwise_packet", "agent_pairwise_resolve"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -360,6 +425,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
 
         await check_spend(session, checks, labels)
         await check_encoder(session, checks, labels)
+        await check_critique(session, checks, labels)
 
         schema = json_of(await session.call_tool("agent_node_schema", {"search": "principled"}))
         idnames = {n["bl_idname"] for n in schema.get("node_types", [])}
@@ -929,12 +995,13 @@ def main() -> int:
             return 2
     port = free_port()
     print(f"bridge on port {port}")
-    bridge = start_bridge(port)
-    try:
-        asyncio.run(run(port, checks))
-        check_token(port, checks)
-    finally:
-        stop_bridge(bridge)
+    with tempfile.TemporaryDirectory() as labels:
+        bridge = start_bridge(port, labels)
+        try:
+            asyncio.run(run(port, checks, labels))
+            check_token(port, checks)
+        finally:
+            stop_bridge(bridge)
     checks.check(not token_path(port).exists(), "the token file is removed when the bridge stops")
     for scenario in (run_autostart, run_autostart_kill9, run_autostart_off, run_for_cli_without_bridge,
                      run_jobs, run_jobs_queue):
