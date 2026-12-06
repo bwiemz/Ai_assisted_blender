@@ -12,7 +12,8 @@ A backend is a module beside this file with:
 - ``WORST``: ``"min"`` or ``"max"``, the end of its scores that is worse;
 - ``PASSES``: the panels it reads (the worker sends it the request's images; it picks these);
 - ``load() -> None`` and ``unload() -> None``;
-- ``score(images, context) -> dict[str, float]``: a value per view, from the images (each
+- ``score(images, context) -> dict[str, float]``: a value per view (``reward3d``: one value for
+  the asset, under its ``KEY``), from the images (each
   ``{"path", "view", "pass"}``) and the request's ``context`` (``text``: the asset's description
   or None; ``bible``: the style bible's name). It raises ValueError for a request it cannot
   score (no panel it reads, an image it cannot read, no text where it needs one), naming why.
@@ -30,7 +31,8 @@ from typing import Any, Protocol, cast
 __all__ = ("BACKENDS", "Backend", "backend", "names")
 
 #: Model names and their modules beside this file.
-BACKENDS: dict[str, str] = {"aesthetic": "aesthetic", "dino": "dino", "fake": "fake", "siglip": "siglip"}
+BACKENDS: dict[str, str] = {"aesthetic": "aesthetic", "dino": "dino", "fake": "fake", "reward3d": "reward3d",
+                            "siglip": "siglip"}
 
 
 class Backend(Protocol):

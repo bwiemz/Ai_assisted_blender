@@ -835,8 +835,27 @@ def unit_failed_spawn_keeps_job_limit(checks: Checks) -> None:
         checks.check(most == 1, f"at most one job runs with BLENDER_AGENT_MAX_JOBS=1 (got {most} at once)")
 
 
+def unit_encoder_plan(checks: Checks) -> None:
+    """agent_encoder_scores draws the panels each model reads, and Reward3D's four views."""
+    from blmcp.tools import agent_critic
+
+    plan = agent_critic._plan  # pyright: ignore[reportPrivateUsage]
+    turntable = ["az0el10", "az90el10", "az180el10", "az270el10"]
+    for models, passes, views, lookdev, expected in (
+            (["dino"], None, "TURNTABLE_8", False, (["CLAY", "SILHOUETTE"], ["TURNTABLE_8"])),
+            (["siglip"], None, ["front"], False, (["CLAY", "SILHOUETTE", "TOON"], ["front"])),
+            (["aesthetic"], ["CLAY"], ["front"], True, (["CLAY"], ["front"])),
+            (["reward3d"], ["CLAY"], ["front", "az90el10"], True,
+             (["CLAY", "TOON"], ["front", "az90el10", "az0el10", "az180el10", "az270el10"])),  # az90el10 once
+            (["reward3d", "siglip"], None, "TURNTABLE_6", False,
+             (["CLAY", "SILHOUETTE", "TOON"], ["TURNTABLE_6", *turntable]))):
+        found = plan(models, passes, views, lookdev)
+        said = f"encoder panels for {models} with {passes}, {views} and lookdev {lookdev}: {expected}"
+        checks.check(found == expected, f"{said} (got {found})")
+
+
 def run_units(checks: Checks) -> None:
-    for unit in (unit_busy_bridge_is_kept, unit_job_result_survives_exit_code, unit_prune_keeps_other_servers_jobs,
+    for unit in (unit_encoder_plan, unit_busy_bridge_is_kept, unit_job_result_survives_exit_code, unit_prune_keeps_other_servers_jobs,
                  unit_script_error_lines_are_read, unit_exit_stops_queued_jobs, unit_relative_jobs_dir,
                  unit_status_answers_while_bridge_starts, unit_failed_spawn_keeps_job_limit):
         print(unit.__name__)

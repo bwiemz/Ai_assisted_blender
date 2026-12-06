@@ -367,6 +367,36 @@ class CriticTest(unittest.TestCase):
         self.assertEqual(set(found["scores"]["aesthetic"]), {"front", "back"})
         self.assertTrue(all(math.isfinite(value) for value in found["scores"]["aesthetic"].values()))
 
+    def turntable(self, kind: str) -> list[dict[str, str]]:
+        """``kind`` drawn for Reward3D's four TOON views (front, right, back, left at 10 degrees up)."""
+        return [{"path": draw(self.folder / f"{kind}_{view}.png", kind, turn), "view": view, "pass": "TOON"}
+                for turn, view in enumerate(("az0el10", "az90el10", "az180el10", "az270el10"))]
+
+    @unittest.skipUnless(have("yejunliang23/Reward3D") and have("bert-base-uncased"),
+                         "needs the critic venv and Reward3D's weights and tokenizer")
+    def test_reward3d_shape(self) -> None:
+        import math
+
+        worker = self.worker("--mode", "PER_ASSET")
+        found = client.score(self.turntable("cube"), ["reward3d"], "a red cube", port=worker.port)
+        self.assertTrue(found["available"], found)
+        self.assertEqual(list(found["scores"]["reward3d"]), ["turntable"])  # one score for the asset
+        self.assertTrue(math.isfinite(found["scores"]["reward3d"]["turntable"]))
+        self.assertIs(found["advisory"]["reward3d"], True)  # an internal offline gate: always advisory
+
+    @unittest.skipUnless(have("yejunliang23/Reward3D") and have("bert-base-uncased"),
+                         "needs the critic venv and Reward3D's weights and tokenizer")
+    def test_reward3d_inconsistent_back(self) -> None:
+        worker = self.worker("--mode", "RESIDENT")
+        same = self.turntable("cube")
+        swapped = [*same[:2], {**same[2], "path": draw(self.folder / "tree_back.png", "tree")}, same[3]]
+        consistent = client.score(same, ["reward3d"], "a red cube", port=worker.port)
+        broken = client.score(swapped, ["reward3d"], "a red cube", port=worker.port)
+        self.assertGreater(consistent["scores"]["reward3d"]["turntable"], broken["scores"]["reward3d"]["turntable"])
+        missing = client.score(same[:3], ["reward3d"], "a red cube", port=worker.port)
+        self.assertIn("az270el10", missing["error"])  # all four views are needed
+        self.assertIn("text", client.score(same, ["reward3d"], port=worker.port)["error"])
+
     def test_binds_localhost_only(self) -> None:
         worker = self.worker("--mode", "RESIDENT")
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:  # no packet is sent

@@ -31,8 +31,10 @@ from mcp.types import ToolAnnotations  # pylint: disable=import-error,no-name-in
 from blmcp.tools_helpers.agent_call import call_agent
 
 _MODULE = "blender_agent_critic_launch"
-#: Models that read lookdev renders and the asset's description.
-_TEXT_MODELS = frozenset(("siglip", "aesthetic"))
+#: Models that read lookdev renders, else TOON panels.
+_LOOKDEV_MODELS = frozenset(("siglip", "aesthetic"))
+#: The views ``reward3d`` reads (the critic's ``models/reward3d.py``, ``VIEWS``), in TOON.
+_REWARD3D_VIEWS = ("az0el10", "az90el10", "az180el10", "az270el10")
 Pass = Literal["CLAY", "NORMAL", "UV_CHECKER", "ISLANDS", "DEPTH", "TOON", "SILHOUETTE", "WIREFRAME", "MATCAP",
                "PARTS"]
 
@@ -105,6 +107,23 @@ def _lookdev(lookdev: object) -> list[dict[str, str]]:
     return panels
 
 
+def _plan(models: list[str], passes: list[str] | None, views: list[str] | str,
+          lookdev: bool) -> tuple[list[str], list[str]]:
+    """
+    The passes and views to draw for ``models``: ``passes`` (default CLAY and SILHOUETTE), with
+    TOON added for ``reward3d``, and for ``siglip`` and ``aesthetic`` without ``lookdev``
+    renders; ``views``, with ``reward3d``'s four added where missing (Blender draws a view named
+    twice once).
+    """
+    drawn = list(passes) if passes else ["CLAY", "SILHOUETTE"]
+    if ("reward3d" in models or (_LOOKDEV_MODELS.intersection(models) and not lookdev)) and "TOON" not in drawn:
+        drawn.append("TOON")
+    asked = [views] if isinstance(views, str) else list(views)
+    if "reward3d" in models:
+        asked += [view for view in _REWARD3D_VIEWS if view not in asked]
+    return drawn, asked
+
+
 def register(mcp: FastMCP) -> None:
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Encoder Scores", destructiveHint=False))
     def agent_encoder_scores(
@@ -127,22 +146,23 @@ def register(mcp: FastMCP) -> None:
         renders to ``text``, the asset's description, and ``aesthetic``, ImageReward of ``text``
         for the renders (both lower is worse). These two read ``lookdev`` (a lookdev gym's
         ``gym.json``, or a list of ``{"path", "view"}`` renders) when given, else Blender's TOON
-        panels (added to ``passes``). ``passes`` default CLAY and SILHOUETTE; views as for
-        agent_snapshot.
+        panels (added to ``passes``). ``reward3d``: Reward3D's one score for the asset (higher is
+        better; always advisory) from TOON panels of four views, front, right, back and left at
+        10 degrees up (added to ``views`` and ``passes``), against ``text``. ``passes`` default
+        CLAY and SILHOUETTE; views as for agent_snapshot.
 
-        Returns ``available``, ``scores`` ({model: {view: value}}), ``worst`` ({model: view}),
+        Returns ``available``, ``scores`` ({model: {view: value}}; reward3d's only key is
+        ``turntable``), ``worst`` ({model: view}),
         ``advisory`` ({model: true}: a learned score only advises until calibrated; never a gate
         by itself) and ``sheet`` (the panels' folder); ``error`` for a request the worker
         refused, or ``available: false`` with ``reason`` when no worker can run.
         """
         launch = _launch()
         chosen = list(models) if models else ["dino"]
-        drawn: list[str] = [str(name) for name in passes] if passes else ["CLAY", "SILHOUETTE"]
         looks = _lookdev(lookdev)
-        if _TEXT_MODELS.intersection(chosen) and not looks and "TOON" not in drawn:
-            drawn.append("TOON")
+        drawn, asked = _plan(chosen, [str(name) for name in passes] if passes else None, views, bool(looks))
         folder = Path(launch.labels_dir()) / "sheets" / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
-        found = call_agent("encoder_panels", {"objects": objects, "views": views, "passes": drawn,
+        found = call_agent("encoder_panels", {"objects": objects, "views": asked, "passes": drawn,
                                               "folder": str(folder)})
         if not isinstance(found, dict):
             raise TypeError(f"expected a dict from Blender, got {type(found).__name__}")

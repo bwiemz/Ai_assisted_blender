@@ -1619,7 +1619,8 @@ def panels(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *
     views inner as ``diagnostic_sheet`` lays them out. The scene is not changed.
 
     :param objects: Objects (or names) drawn together.
-    :param views: Views and turntable presets, or one preset (default 8 round the objects).
+    :param views: Views and turntable presets, or one preset (default 8 round the objects); a view
+        named twice is drawn once.
     :param passes: Modes, as ``diagnostic_sheet`` takes them (default CLAY and SILHOUETTE).
     :param size: Pixels per panel side.
     :param folder: Where to write (made when missing; panels of the same name are replaced).
@@ -1631,7 +1632,7 @@ def panels(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *
         of range.
     """
     objs = _resolve(_objects_of(objects, "objects"))
-    names = resolve_views(views)
+    names = list(dict.fromkeys(resolve_views(views)))
     if not names:
         raise ValueError("views is empty")
     given = cast(object, passes)  # callers send any JSON

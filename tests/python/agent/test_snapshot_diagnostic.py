@@ -192,6 +192,10 @@ class DiagnosticTest(unittest.TestCase):
                 _ = snapshot.panels([big], views=["front"], passes=bad, size=64, folder=folder)
         with self.assertRaises(TypeError):
             _ = snapshot.panels([big], views=["front"], size=64, folder=cast_any(3))
+        twice = snapshot.panels([big], views=["TURNTABLE_8", "az0el10", "front"], passes=["CLAY"], size=32,
+                                folder=folder)
+        self.assertEqual(twice["views"], [*snapshot.TURNTABLES["TURNTABLE_8"], "front"])  # a view named twice: once
+        self.assertEqual(len(twice["panels"]), 9)
 
     def test_part_close_up(self) -> None:
         obj = stamped()
