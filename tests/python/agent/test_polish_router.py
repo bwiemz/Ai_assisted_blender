@@ -70,16 +70,31 @@ class PolishRouterTest(unittest.TestCase):
         larger = router.route(flaw("proportion_drift"), direction="larger")
         self.assertGreater(larger[0]["params"]["scale_x"], 1.0)
         either = router.route(flaw("proportion_drift"))
-        self.assertEqual([step["attempt"] for step in either], ["adjust_proportion_lattice:+", "adjust_proportion_lattice:-"])
+        self.assertEqual([step["attempt"] for step in either], ["adjust_proportion_lattice:+", "part_scale:+"])
         self.assertGreater(either[0]["params"]["scale_x"], 1.0)
         self.assertEqual(either[0]["params"]["taper"], 0.0)
         then = router.route(flaw("proportion_drift"), tried=["adjust_proportion_lattice:+"])
         self.assertEqual(then[0]["attempt"], "adjust_proportion_lattice:-")
         self.assertLess(then[0]["params"]["scale_x"], 1.0)
         self.assertEqual(then[1]["attempt"], "part_scale:+")
+        self.assertEqual([step["attempt"] for step in router.route(
+            flaw("proportion_drift"), tried=["adjust_proportion_lattice:+", "part_scale:+"])],
+            ["adjust_proportion_lattice:-", "part_scale:-"])
         # An operator's own name marks every attempt of it tried.
         self.assertEqual(router.route(flaw("proportion_drift"), tried=["adjust_proportion_lattice"])[0]["attempt"],
                          "part_scale:+")
+
+    def test_route_one_sign_per_call(self) -> None:
+        """One ``route`` never gives both ways of a signed operator: applied together they cancel
+        (scale 1.25 then 0.8 is 1), so the step would compare the part with itself (G56 review)."""
+        for defect in critique.DEFECTS:
+            for severity in (1, 2, 3):
+                tried: list[str] = []
+                while steps := router.route(flaw(defect, severity), tried=tried):
+                    with self.subTest(defect=defect, severity=severity, tried=list(tried)):
+                        ops = [step["op"] for step in steps]
+                        self.assertEqual(len(ops), len(set(ops)), steps)
+                    tried += [step["attempt"] for step in steps]
 
     def test_route_exhausts(self) -> None:
         """Once every attempt of a defect's operators is tried there is nothing left: ``route``

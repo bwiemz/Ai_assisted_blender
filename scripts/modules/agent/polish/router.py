@@ -19,8 +19,10 @@ in ``tried``, each ``{"op", "params", "part", "attempt"}``: ``agent.polish.apply
   moves only those, all one way: ``direction="larger"`` towards ``high``, ``"smaller"`` towards
   ``low``. The critique's fixed JSON carries no direction, so the caller gives it (the loop
   derives it from the concept); without one each such operator is two attempts, ``"<op>:+"``
-  then ``"<op>:-"``. Any other operator is one attempt, ``"<op>"``; an operator's own name in
-  ``tried`` marks all of its attempts tried.
+  then ``"<op>:-"``, never both in one ``route`` (applied together they would cancel). Any
+  other operator is one attempt, ``"<op>"``; an operator's own name in ``tried`` marks all of
+  its attempts tried. ``tried`` holds one flaw's attempts: keep it per part and defect, as
+  operators recur across defects.
 - **REGENERATE:** a defect no bounded edit fixes (``inconsistent_back``, ``melted_subpart``) routes
   to ``REGENERATE`` alone: the loop's answer is a new generation, not an operator.
 
@@ -151,7 +153,8 @@ def route(critique: Mapping[str, Any], *, tried: Sequence[str] = (), direction: 
     """
     The next attempts at a critique's flaw (module notes): up to ``STEPS`` of its defect's
     operators' attempts not in ``tried``, in ``TABLE`` order, each ``{"op", "params", "part",
-    "attempt"}``; ``REGENERATE`` comes alone (``params`` empty). Empty once every attempt is tried.
+    "attempt"}`` and no operator twice; ``REGENERATE`` comes alone (``params`` empty). Empty once
+    every attempt is tried.
 
     :param critique: ``{"part", "defect", "severity"}``: the defect one of ``TABLE``'s, severity
         1 to 3.
@@ -167,8 +170,8 @@ def route(critique: Mapping[str, Any], *, tried: Sequence[str] = (), direction: 
     share = severity / 3.0
     steps: list[dict[str, Any]] = []
     for op, attempt, sign in _attempts(defect, way):
-        if attempt in done or op in done:
-            continue
+        if attempt in done or op in done or any(step["op"] == op for step in steps):
+            continue  # one way per call: "<op>:+" then "<op>:-" together would cancel
         if op == REGENERATE:  # alone: after other attempts it waits for them
             if steps:
                 break
