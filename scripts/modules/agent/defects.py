@@ -236,12 +236,13 @@ def _inconsistent_back(obj: bpy.types.Object, part: _Part, strength: float, seed
     _need_movable(part, "inconsistent_back")
     median = float(np.median(part.co[part.verts, 1]))
     factor = 1.0 - _FLATTEN * strength
-    moving = np.flatnonzero(part.movable & (part.co[:, 1] > median))
-    part.co[moving, 1] = median + (part.co[moving, 1] - median) * factor
+    # The back faces are picked before flattening: at full strength the back lies on the median.
     centres = np.zeros((len(part.mesh.polygons), 3))
     np.add.at(centres, part.corner_faces, part.co[part.corner_verts])
     centres /= np.bincount(part.corner_faces, minlength=len(part.mesh.polygons))[:, None]
     back = part.faces[centres[part.faces, 1] > median]
+    moving = np.flatnonzero(part.movable & (part.co[:, 1] > median))
+    part.co[moving, 1] = median + (part.co[moving, 1] - median) * factor
     _write(part)
     copies = _own_materials(obj, back, "back", _turn_hue)
     return {"median": median, "flatten": round(1.0 - factor, 12), "vertices": len(moving), "back_faces": len(back),

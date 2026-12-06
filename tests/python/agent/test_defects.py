@@ -192,6 +192,32 @@ class DefectsTest(unittest.TestCase):
         self.assertEqual((whole["part"], whole["faces"]), (None, len(mesh_of(box).polygons)))
         self.assertAlmostEqual(whole["params"]["scale"], 1.1)
 
+    def test_inconsistent_back_recolours_the_back(self) -> None:
+        """The faces behind the median before flattening are recoloured, at every strength (at 2.0
+        the flattened back lies on the median plane)."""
+        box = lidded_box()
+        mesh = mesh_of(box)
+        co = np.zeros(len(mesh.vertices) * 3)
+        mesh.vertices.foreach_get("co", co)
+        median = float(np.median(co.reshape(-1, 3)[:, 1]))
+        centres = np.zeros(len(mesh.polygons) * 3)
+        mesh.polygons.foreach_get("center", centres)
+        behind = np.flatnonzero(centres.reshape(-1, 3)[:, 1] > median + 1e-9)
+        self.assertGreater(len(behind), 0)
+        good = checkpoint.push("good")
+        for strength in (1.0, 2.0):
+            with self.subTest(strength=strength):
+                checkpoint.restore(good)
+                box = bpy.data.objects["Box"]
+                found = defects.inject(box, "inconsistent_back", strength=strength)
+                self.assertEqual(found["params"]["back_faces"], len(behind))
+                self.assertTrue(found["params"]["materials"])
+                paint = bpy.data.materials["BoxPaint"]
+                turned = {f for f, face in enumerate(mesh_of(box).polygons)
+                          if mesh_of(box).materials[face.material_index] is not paint}
+                self.assertEqual(turned, {int(f) for f in behind})
+        checkpoint.restore(good)
+
     def test_inject_refuses_unknown(self) -> None:
         box = lidded_box()
         before = face_state(box, np.arange(len(mesh_of(box).polygons)))
