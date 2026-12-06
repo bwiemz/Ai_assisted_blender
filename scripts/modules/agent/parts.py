@@ -44,6 +44,7 @@ __all__ = (
     "labels",
     "mask",
     "merge",
+    "names",
     "rename",
     "stamp",
     "summary",
@@ -319,6 +320,23 @@ def labels(obj: bpy.types.Object, *, mesh: bpy.types.Mesh | None = None, strict:
         raise ValueError(f"{PART_ATTRIBUTE} holds part ids {unnamed} that {obj.name!r}'s {TABLE_PROPERTY} does not "
                          f"name: the table and the attribute disagree")
     return [table[pid][0] if pid in table else None for pid in ids.tolist()]
+
+
+@returns(dynamic=True)
+def names(obj: bpy.types.Object) -> dict[int, str]:
+    """
+    Each part id's name, as mesh object ``obj``'s table holds it, without checking the faces
+    against it: it reads in Edit mode, and after a plain join whose ids the table does not all
+    name. Empty when ``obj`` has no parts.
+
+    :raises TypeError: When ``obj`` is not a mesh object, or the table is not a mapping.
+    :raises ValueError: For a table entry that is not ``{name, kind}`` under a part id.
+    """
+    if not isinstance(cast(object, obj), bpy.types.Object) or obj.type != 'MESH':  # MCP callers send any JSON type
+        raise TypeError(f"obj must be a mesh object, not {getattr(obj, 'name', None) or type(obj).__name__!r}")
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    return {pid: name for pid, (name, _kind) in sorted(_table(mesh).items())}
 
 
 def has_parts(obj: bpy.types.Object) -> bool:

@@ -7,7 +7,7 @@
 """Part ids (``agent.parts``): stamping and reading parts, and parts surviving joins, LODs and HLODs."""
 
 import unittest
-from typing import Any, override
+from typing import Any, cast, override
 
 import bmesh
 import bpy
@@ -110,6 +110,26 @@ class PartsTest(unittest.TestCase):
         del mesh_of(obj)[parts.TABLE_PROPERTY]["2"]
         with self.assertRaisesRegex(ValueError, "agent_part"):
             _ = parts.summary(obj)
+        self.assertEqual(parts.names(obj), {1: "sides"})  # the table as it is, unchecked
+
+    def test_names_read_the_table_as_it_is(self) -> None:
+        obj = cube("Box")
+        self.assertEqual(parts.names(obj), {})
+        _ = parts.stamp(obj, "sides")
+        _ = parts.stamp(obj, "top", facing_up(obj))
+        self.assertEqual(parts.names(obj), {1: "sides", 2: "top"})
+        bpy.context.view_layer.objects.active = obj
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            self.assertEqual(parts.names(obj), {1: "sides", 2: "top"})  # summary refuses Edit mode
+        finally:
+            _ = bpy.ops.object.mode_set(mode='OBJECT')
+        for bad in (None, "Box", bpy.data.objects.new("Empty", None)):
+            with self.assertRaisesRegex(TypeError, "obj"):
+                _ = parts.names(cast(Any, bad))
+        mesh_of(obj)[parts.TABLE_PROPERTY] = {"one": {"name": "top", "kind": ""}}
+        with self.assertRaisesRegex(ValueError, "one"):
+            _ = parts.names(obj)
 
     def test_parts_survive_join_and_lods(self) -> None:
         a = cube("A")

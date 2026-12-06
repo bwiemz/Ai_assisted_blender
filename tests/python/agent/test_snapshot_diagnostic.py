@@ -181,6 +181,68 @@ class DiagnosticTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tpo"):
             _ = snapshot.diagnostic_sheet([obj], views=["top"], passes=["PARTS"], size=64, part="tpo")
 
+    def test_sheet_draws_meshes_without_uvs(self) -> None:
+        bare = cube("Blockout")  # a blockout has no UV map
+        mesh = bare.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertEqual(len(mesh.uv_layers), 0)
+        sheet = snapshot.diagnostic_sheet([bare], views=["front"], size=64)  # the default passes draw UV_CHECKER
+        self.assertIn("UV_CHECKER", sheet["passes"])
+        uv_notes = [note for note in sheet["notes"] if "UV" in note]
+        self.assertEqual(len(uv_notes), 1, sheet["notes"])
+        self.assertIn("Blockout", uv_notes[0])
+        with self.assertRaisesRegex(ValueError, "UV map"):  # asked for alone, the pass still says why it cannot draw
+            _ = snapshot.view_pixels([bare], "front", "UV_CHECKER", size=32)
+
+    def test_sheet_survives_unreadable_parts(self) -> None:
+        obj = stamped()
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        ids = mesh.attributes[parts.PART_ATTRIBUTE]
+        assert isinstance(ids, bpy.types.IntAttribute)
+        ids.data[0].value = 7  # the top face: an id the table does not name
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            _ = parts.summary(obj)
+        sheet = snapshot.diagnostic_sheet([obj], views=["top"], passes=["CLAY"], size=64)
+        self.assertEqual(sheet["notes"], [])
+        sheet = snapshot.diagnostic_sheet([obj], views=["top"], passes=["PARTS"], size=64)
+        self.assertEqual(sheet["legend"][2], "sides")
+        self.assertEqual(len(sheet["notes"]), 1, sheet["notes"])
+        self.assertIn("7", sheet["notes"][0])
+        self.assertIn("Cube", sheet["notes"][0])
+
+        scene = bpy.context.scene
+        assert scene is not None
+        bpy.context.view_layer.objects.active = obj
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            sheet = snapshot.diagnostic_sheet([obj], views=["front"], passes=["CLAY", "PARTS"], size=64)
+        finally:
+            _ = bpy.ops.object.mode_set(mode='OBJECT')
+        self.assertEqual(sheet["legend"][2], "sides")
+
+        broken = stamped("Broken")
+        mesh = broken.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        mesh[parts.TABLE_PROPERTY] = {"one": {"name": "top", "kind": ""}}
+        sheet = snapshot.diagnostic_sheet([broken], views=["front"], passes=["PARTS"], size=64)
+        self.assertEqual(sheet["legend"], {})
+        self.assertEqual(len(sheet["notes"]), 1, sheet["notes"])
+        self.assertIn("Broken", sheet["notes"][0])
+
+    def test_dense_wireframe_is_noted(self) -> None:
+        bm = bmesh.new()
+        _ = bmesh.ops.create_uvsphere(bm, u_segments=128, v_segments=64, radius=1.0)
+        ball = linked("Dense", bm)
+        sheet = snapshot.diagnostic_sheet([ball], views=["front", "top"], passes=["WIREFRAME"], size=64)
+        self.assertEqual(len(sheet["notes"]), 1, sheet["notes"])
+        self.assertIn("WIREFRAME", sheet["notes"][0])
+        self.assertIn("front", sheet["notes"][0])
+        self.assertIn("top", sheet["notes"][0])
+        self.assertIn("part=", sheet["notes"][0])
+        sheet = snapshot.diagnostic_sheet([cube()], views=["front"], passes=["WIREFRAME"], size=64)
+        self.assertEqual(sheet["notes"], [])
+
 
 if __name__ == "__main__":
     _ = unittest.main()

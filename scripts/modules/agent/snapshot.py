@@ -117,6 +117,9 @@ DIAGNOSTIC_PASSES: tuple[str, ...] = ("CLAY", "SILHOUETTE", "WIREFRAME", "MATCAP
 _BUFFER_MODES = ("SILHOUETTE", "WIREFRAME", "MATCAP", "PARTS")  # drawn from the visibility buffer
 _ORBIT = re.compile(r"az(-?\d+(?:\.\d+)?)el(-?\d+(?:\.\d+)?)")
 _EDGE_COLOR = (235, 235, 235, 255)  # WIREFRAME's lines
+# Covered pixels a visible face under which WIREFRAME's lines run together: a face 3 pixels
+# across is more line than face, and the row reads as the silhouette.
+_WIRE_MIN_FACE_PX = 9.0
 _MATCAP_LIGHT = np.array((-0.45, 0.6, 0.66)) / np.linalg.norm((-0.45, 0.6, 0.66))  # view space: toward the light
 
 #: The colour behind every view, linear RGBA (its bytes are 46, 46, 46, 255).
@@ -381,6 +384,26 @@ def view_pixels(
                    matcap=matcap)[0]
 
 
+@dataclass
+class _SheetNotes:
+    """What a diagnostic sheet's cells could not show as asked, gathered across its cells."""
+
+    no_uv: dict[str, None] = field(default_factory=dict)  # objects without a UV map, in order
+    dense: dict[str, float] = field(default_factory=dict)  # view -> covered pixels a visible face
+    unnamed: dict[str, set[int]] = field(default_factory=dict)  # object -> part ids its table does not name
+
+    def lines(self) -> list[str]:
+        """The notes, one line each."""
+        found = [f"{name} has no UV map: drawn in CLAY in the UV_CHECKER row" for name in self.no_uv]
+        found += [f"{name} draws part ids {sorted(ids)} that its part table does not name: drawn in the unassigned "
+                  f"colour" for name, ids in self.unnamed.items()]
+        if self.dense:
+            found.append(f"WIREFRAME is too dense to read in {', '.join(self.dense)} (as few as "
+                         f"{min(self.dense.values()):.1f} pixels a visible face): draw a part close-up with part=, "
+                         f"or a larger size")
+        return found
+
+
 def _render(
     objects: Iterable[bpy.types.Object | str],
     view: str,
@@ -395,6 +418,7 @@ def _render(
     light: Sequence[float] | None = None,
     matcap: str = "CLAY",
     bounds: tuple[Vector, float] | None = None,
+    notes: _SheetNotes | None = None,
 ) -> tuple[np.ndarray, dict[str, float | None]]:
     """
     ``view_pixels``, and the objects whose wire was too dense to draw: name -> the median edge
@@ -402,7 +426,8 @@ def _render(
     ``framing``: frame these objects' bounds instead of the drawn objects'. ``depth_out``: a
     ``size * size`` float32 array of inf to use as the depth buffer (bottom row first); it holds
     the depth where the objects cover a pixel and stays inf elsewhere. ``bounds``: frame this
-    (centre, radius) instead.
+    (centre, radius) instead. ``notes``: gather here what the view could not show as asked, and
+    draw on where a mode cannot instead of raising (UV_CHECKER draws a mesh without UVs in CLAY).
     """
     _ = _check_name("mode", mode, MODES, "mode")
     _ = _check_name("matcap", matcap, MATCAPS, "matcap")
@@ -419,18 +444,21 @@ def _render(
         shaded: np.ndarray = toon.shade(buffer) if light is None else toon.shade(buffer, light=light)
         return shaded, {}
     if mode in _BUFFER_MODES:
-        numbers = _part_numbers(objs) if mode == "PARTS" else None
+        numbers = _part_numbers(objs)[1] if mode == "PARTS" else None
         buffer = _draw_gbuffer(objs, depsgraph, view_matrix, projection, size,
                                (_parts_module().PART_ATTRIBUTE,) if numbers is not None else ())
         np.minimum(depth, buffer.depth.ravel(), out=depth)
         if mode == "SILHOUETTE":
             return _shade_silhouette(buffer), {}
         if mode == "WIREFRAME":
-            return _shade_wireframe(buffer), {}
+            lines, per_face = _shade_wireframe(buffer)
+            if notes is not None and per_face < _WIRE_MIN_FACE_PX:
+                notes.dense[view] = per_face
+            return lines, {}
         if mode == "MATCAP":
             return _shade_matcap(buffer, matcap), {}
         assert numbers is not None
-        return _shade_parts(buffer, numbers[1], size), {}
+        return _shade_parts(buffer, numbers, size, None if notes is None else notes.unnamed), {}
 
     color = np.empty((size, size, 4), dtype=np.uint8)
     color[:, :] = [round(c * 255) for c in _BACKGROUND]
@@ -442,6 +470,10 @@ def _render(
             continue
         try:
             object_to_view = view_matrix @ obj_eval.matrix_world
+            drawn_as = mode
+            if mode == "UV_CHECKER" and notes is not None and uv_map is None and not len(mesh.uv_layers):
+                drawn_as = "CLAY"
+                notes.no_uv[obj.name] = None
             draw_wire = wire
             if wire:
                 # More edges than pixels: lines a pixel or less long that cover the whole
@@ -458,7 +490,7 @@ def _render(
                 _flatten(projection @ object_to_view),
                 size,
                 size,
-                mode,
+                drawn_as,
                 view_matrix=_flatten(object_to_view),
                 attribute=attribute,
                 uv_map=uv_map,
@@ -1261,11 +1293,12 @@ def _shade_silhouette(buffer: GBuffer) -> npt.NDArray[np.uint8]:
     return out
 
 
-def _shade_wireframe(buffer: GBuffer) -> npt.NDArray[np.uint8]:
+def _shade_wireframe(buffer: GBuffer) -> tuple[npt.NDArray[np.uint8], float]:
     """
     The edges of the faces drawn, on the background: a pixel is on an edge where its neighbour
     to the right or below shows another face (of any object) or nothing. Only what is in front is
-    drawn, so hidden edges are not; a face's own triangulation is not an edge.
+    drawn, so hidden edges are not; a face's own triangulation is not an edge. Also the covered
+    pixels a visible face (inf when nothing is drawn): under a few, the lines run together.
     """
     key = np.full(buffer.tri.shape, -1, dtype=np.int64)
     for index, tables in enumerate(buffer.meshes):
@@ -1282,7 +1315,8 @@ def _shade_wireframe(buffer: GBuffer) -> npt.NDArray[np.uint8]:
     edge[1:] |= down & drawn[1:] & ~drawn[:-1]
     out = _filled(key.shape)
     out[edge] = _EDGE_COLOR
-    return out
+    faces = int(np.unique(key[drawn]).size)
+    return out, int(drawn.sum()) / faces if faces else math.inf
 
 
 def _matcap_rgb(normals: npt.NDArray[np.float64], matcap: str) -> npt.NDArray[np.float64]:
@@ -1336,22 +1370,27 @@ def _part_numbers(objs: Sequence[bpy.types.Object]) -> tuple[dict[str, int], lis
     """
     The legend (each part name's number, from 1, in the order of the objects and then of their
     part ids; a name on several objects has one number), each object's part id -> number, and
-    the objects drawn without parts.
+    a note on each object drawn without parts. Only the part tables are read, so an object in
+    Edit mode, or whose faces carry ids its table does not name, still draws: ``_shade_parts``
+    draws those faces in the unassigned colour and reports them.
     """
     parts = _parts_module()
     legend: dict[str, int] = {}
     numbers: list[dict[int, int]] = []
-    bare: list[str] = []
+    notes: list[str] = []
     for obj in objs:
-        if obj.type != 'MESH' or not parts.has_parts(obj):
-            numbers.append({})
-            bare.append(obj.name)
-            continue
-        found: dict[int, int] = {}
-        for part in sorted(parts.summary(obj)["parts"], key=lambda p: int(p["id"])):
-            found[int(part["id"])] = legend.setdefault(str(part["name"]), len(legend) + 1)
-        numbers.append(found)
-    return legend, numbers, bare
+        table: dict[int, str] = {}
+        if obj.type == 'MESH':
+            try:
+                table = parts.names(obj)
+            except (TypeError, ValueError) as error:  # a hand-edited table: the sheet still draws, and says so
+                notes.append(f"{obj.name}: its part table cannot be read ({error}): drawn in the unassigned colour")
+                numbers.append({})
+                continue
+        if not table:
+            notes.append(f"{obj.name} has no parts: drawn in the unassigned colour")
+        numbers.append({pid: legend.setdefault(name, len(legend) + 1) for pid, name in table.items()})
+    return legend, numbers, notes
 
 
 def _largest_region(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
@@ -1407,8 +1446,13 @@ def _tag(cell: npt.NDArray[np.float32], label: str, row: int, col: int, size_px:
     return _image_text(cell, label, (x, y), origin="TOP", size_px=size_px, color=(1.0, 1.0, 1.0, 1.0))
 
 
-def _shade_parts(buffer: GBuffer, numbers: Sequence[Mapping[int, int]], size: int) -> npt.NDArray[np.uint8]:
-    """Each part's colour by its legend number, the unassigned colour for no part, and each number on its part."""
+def _shade_parts(buffer: GBuffer, numbers: Sequence[Mapping[int, int]], size: int,
+                 unnamed: dict[str, set[int]] | None = None) -> npt.NDArray[np.uint8]:
+    """
+    Each part's colour by its legend number, the unassigned colour for no part (or an id the
+    object's table does not name: added to ``unnamed`` under the object's name), and each number
+    on its part.
+    """
     attribute = _parts_module().PART_ATTRIBUTE
     number = np.full(buffer.tri.shape, -1, dtype=np.int64)
     for index, lookup in enumerate(numbers):
@@ -1422,6 +1466,9 @@ def _shade_parts(buffer: GBuffer, numbers: Sequence[Mapping[int, int]], size: in
         place = np.clip(np.searchsorted(keys, ids), 0, len(keys) - 1)
         known = keys[place] == ids
         number[mask] = np.where(known, np.array([lookup[int(k)] for k in keys], dtype=np.int64)[place], 0)
+        stray = np.unique(ids[~known & (ids != 0)])
+        if unnamed is not None and stray.size:
+            unnamed.setdefault(buffer.names[index], set()).update(int(pid) for pid in stray)
     most = int(number.max(initial=0))
     colours = np.array([UNASSIGNED_COLOR] + [PART_PALETTE[(n - 1) % len(PART_PALETTE)] for n in range(1, most + 1)])
     out = _filled(number.shape)
@@ -1497,7 +1544,10 @@ def diagnostic_sheet(objects: bpy.types.Object | str | Sequence[bpy.types.Object
     :param filepath: PNG path; default ``<bpy.app.tempdir>/agent_sheet_<n>.png``.
     :return: ``filepath``, ``width``, ``height``, ``views`` and ``passes`` (as drawn, presets
         expanded), ``legend`` ({number: part name}, the numbers PARTS tags its parts with) and
-        ``notes`` (with PARTS: the objects drawn without parts, in the unassigned colour).
+        ``notes``: what a row could not show as asked. With PARTS, the objects drawn without
+        parts and faces whose part ids their table does not name (both in the unassigned
+        colour); with UV_CHECKER, the objects without a UV map (drawn in CLAY); with WIREFRAME,
+        the views too dense to read.
     :raises ValueError: For an unknown view, pass, matcap or part (naming it).
     """
     objs = _resolve(_objects_of(objects, "objects"))
@@ -1515,19 +1565,20 @@ def diagnostic_sheet(objects: bpy.types.Object | str | Sequence[bpy.types.Object
     cell = _check_size(size)
     look = _check_name("matcap", matcap, MATCAPS, "matcap")
     framed = None if part is None else _part_bounds(objs, part)
-    legend, _numbers, bare = _part_numbers(objs)
+    drawn_parts = "PARTS" in rows
+    legend, _numbers, part_notes = _part_numbers(objs) if drawn_parts else ({}, [], [])
+    gathered = _SheetNotes()
     cells: list[npt.NDArray[np.float32]] = []
     labels: list[str] = []
     for mode in rows:
         for view in names:
             pixels, _skipped = _render(objs, view, mode, size=cell, wire=False, attribute=None, uv_map=None,
-                                       matcap=look, bounds=framed)
+                                       matcap=look, bounds=framed, notes=gathered)
             label = f"{view} {mode}"
             cells.append(_label_cell(_opaque(pixels), label, cell))
             labels.append(label)
-    drawn_parts = "PARTS" in rows
     title = "parts: " + "   ".join(f"{n} {name}" for name, n in legend.items()) if drawn_parts and legend else None
     written = _assemble(cells, len(names), cell, title, filepath, labels)
-    notes = [f"{name} has no parts: drawn in the unassigned colour" for name in bare] if drawn_parts else []
+    notes = part_notes + gathered.lines()
     return {"filepath": written["filepath"], "width": written["width"], "height": written["height"], "views": names,
             "passes": rows, "legend": {n: name for name, n in legend.items()}, "notes": notes}
