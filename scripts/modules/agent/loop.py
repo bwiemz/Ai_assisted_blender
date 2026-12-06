@@ -20,7 +20,8 @@ measurably helps.
    ``polish_win``: the new version over the one it came from).
 
 Every try is logged in ``loop_steps``. A try whose operator raises is rolled back at once and
-counted. Each defect's operators are tried in the router's order, each attempt once.
+counted; an operator routed after the one that raised never ran, and is tried later. Each
+defect's operators are tried in the router's order, each attempt once.
 
 The loop ends, and its checkpoint is dropped, when:
 
@@ -229,8 +230,10 @@ def _close_ups(state: _Loop, name: str) -> str:
     meshes = _meshes(_live(state))
     panels = [{"objects": meshes, "view": view, "mode": mode, "part": state.part, "label": f"{view} {mode}"}
               for view in CLOSE_UP_VIEWS for mode in CLOSE_UP_PASSES]
-    drawn = draw_sheet(panels, columns=len(CLOSE_UP_PASSES), size=state.size,
-                       title=f"{state.part}: {name}", filepath=str(state.out / f"{name}.png"))
+    # The title names the part alone: a pair shows two of these sheets, and the judge must not read
+    # which is the after (the file name keeps the version, for people).
+    drawn = draw_sheet(panels, columns=len(CLOSE_UP_PASSES), size=state.size, title=state.part,
+                       filepath=str(state.out / f"{name}.png"))
     return str(drawn["filepath"])
 
 
@@ -513,7 +516,9 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
             applied.append({**result, "attempt": each["attempt"]})
     except Exception as error:  # noqa: BLE001 (an operator's failure of any kind is a failed try: rolled back, logged)
         _restore(state.base)
-        tried += [each["attempt"] for each in steps]
+        # The attempts that ran: those applied and the one that raised. One routed after it never
+        # ran and stays to be tried (a melted part's sharpen_creases raises; its bevel is not spent).
+        tried += [each["attempt"] for each in steps[:len(applied) + 1]]
         state.tries += 1
         reason = f"failed: {type(error).__name__}: {error}"
         _record(state, flaw, [_logged(each) for each in steps], kept=False, reason=reason)

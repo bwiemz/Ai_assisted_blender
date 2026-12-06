@@ -25,7 +25,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from agent import _mcp as agent_mcp
-from agent import checkpoint, defects, gate, loop, parts
+from agent import checkpoint, defects, gate, loop, parts, snapshot
 from agent.polish import _masks
 
 Floats = npt.NDArray[np.float64]
@@ -168,6 +168,24 @@ class LoopTest(unittest.TestCase):
     def loop_checkpoints(self, loop_id: str) -> list[str]:
         return [name for name, _size in checkpoint.list() if name.startswith(f"loop:{loop_id}:")]
 
+    def test_pair_does_not_tell_before_from_after(self) -> None:
+        """The before and after close-up sheets carry the same title: nothing in the pair's pictures
+        says which side is the after (a judge who can read it is not blind)."""
+        ball = dome()
+        _ = defects.inject(ball, "lumpy", part="dome", strength=1.0, seed=3)
+        titles: list[object] = []
+        real = snapshot.sheet  # what the loop draws its sheets with
+
+        def drawn(panels: Any, **kwargs: Any) -> dict[str, Any]:
+            titles.append(kwargs.get("title"))
+            return real(panels, **kwargs)
+
+        with mock.patch.object(loop, "draw_sheet", side_effect=drawn):
+            began = self.begin(ball, "dome")
+            _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+        self.assertEqual(len(titles), 2)
+        self.assertEqual(titles[0], titles[1])
+
     def test_loop_keeps_win(self) -> None:
         """A lumpy dome, a critique naming it lumpy and a pairwise win for "after": the step is
         kept, the dome's curvature varies less, and the win is an implicit label."""
@@ -208,7 +226,8 @@ class LoopTest(unittest.TestCase):
 
     def test_loop_rolls_back_failed_op(self) -> None:
         """An operator that changes the mesh and then raises leaves it byte-identical to the
-        loop's checkpoint; the try is logged ``kept`` 0, and its attempts are not given again."""
+        loop's checkpoint; the try is logged ``kept`` 0, and the attempt that raised is not given
+        again, while the one routed after it, which never ran, is."""
         ball = dome()
         began = self.begin(ball, "dome")
         held = state("Ball")
@@ -226,9 +245,10 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(state("Ball"), held)
         self.assertEqual(self.rows("SELECT try, kept FROM loop_steps WHERE loop_id=?", began["loop"]), [(1, 0)])
         self.assertEqual(self.rows("SELECT tries FROM loops WHERE loop_id=?", began["loop"]), [(1,)])
-        # No decision waits: the next step goes on, to the defect's next operator.
+        # No decision waits: the next step goes on, from the operator that never ran.
         again = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
-        self.assertEqual([applied["op"] for applied in again["applied"]], ["transfer_normal_cage"])
+        self.assertEqual([applied["op"] for applied in again["applied"]],
+                         ["recalc_weighted_normals", "transfer_normal_cage"])
 
     def test_inconsistent_pairwise_is_no_win(self) -> None:
         """Two orders that disagree are no win: the step is rolled back."""
