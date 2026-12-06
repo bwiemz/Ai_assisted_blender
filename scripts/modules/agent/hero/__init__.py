@@ -16,6 +16,10 @@ base at a height with its landmarks, parts, face shading, rig, skin and pose cor
 records its topology (:func:`topology_hash`), which ``agent.gate.check`` holds T1 characters to
 (``hero_topology``); :func:`face_loops` counts the edge loops around its eyes and mouth.
 
+``sliders`` shapes it: ``sliders.build(obj)`` makes the library of ``hero/keys.json`` (50-100 shape
+keys by group, with ranges and mirror symmetry) on a base character, and ``sliders.set(obj,
+values)`` sets them, clamped to their ranges.
+
 Typical use::
 
     body = agent.hero.base.load("BODY")
@@ -26,11 +30,13 @@ Typical use::
 
     hero = agent.hero.base_character(height=1.6)
     agent.hero.face_loops(bpy.data.objects[hero["mesh"]])["eye_loops"]
+    agent.hero.sliders.build(bpy.data.objects[hero["mesh"]])
+    agent.hero.sliders.set(bpy.data.objects[hero["mesh"]], {"eye_size": 0.5, "jaw_taper": 0.3})
 """
 
 from __future__ import annotations
 
-from . import base, character
+from . import base, character, sliders
 from .character import base_character, face_loops, topology_hash
 
-__all__ = ("base", "base_character", "character", "face_loops", "topology_hash")
+__all__ = ("base", "base_character", "character", "face_loops", "sliders", "topology_hash")
