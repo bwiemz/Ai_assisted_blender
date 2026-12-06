@@ -150,6 +150,9 @@ class CritiqueTest(unittest.TestCase):
                           ({**good, "notes": "x"}, "notes")):
             with self.subTest(word=word), self.assertRaisesRegex(ValueError, word):
                 _ = critique.submit(found, bad)
+        for odd in (["bad_topology"], {"bad_topology": 1}):  # unhashable: still refused naming the defect
+            with self.subTest(defect=odd), self.assertRaisesRegex(TypeError, "defect"):
+                _ = critique.submit(found, {**good, "critique": [{**flaw, "defect": odd}]})
         self.assertEqual(self.rows(), [])  # a refused answer writes nothing
         result = critique.submit(found["packet"], good)  # the packet's file stands for the packet
         self.assertEqual((result["answers"], result["critique"]), (good["answers"], good["critique"]))
@@ -158,6 +161,10 @@ class CritiqueTest(unittest.TestCase):
                                        ("crit01", "G3", "critique.bad_topology", "face", 2.0, 0, 1)])
         _ = critique.submit(found, {"answers": good["answers"], "critique": []})  # no flaw is an answer too
         self.assertEqual(len(self.rows()), 5)
+        whole = critique.submit(found, {**good, "critique": [{**flaw, "severity": 2.0}]})  # JSON Schema's integer
+        self.assertEqual(whole["critique"], [{**flaw, "severity": 2}])
+        self.assertIsInstance(whole["critique"][0]["severity"], int)
+        self.assertEqual(len(self.rows()), 8)
 
     def test_resolve_orders(self) -> None:
         a, b = self.picture("a.png"), self.picture("b.png", (0.2, 0.7, 0.2))

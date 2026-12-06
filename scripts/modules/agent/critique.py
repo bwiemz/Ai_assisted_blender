@@ -389,9 +389,10 @@ def submit(packet: Mapping[str, Any] | str, answer: Mapping[str, Any]) -> dict[s
 
     :param packet: What :func:`packet` returned, or its ``packet.json``.
     :param answer: ``{"answers": {question id: "yes" | "no"}, "critique": [{"part", "defect",
-        "severity"}]}``: every question answered, at most one flaw, ``severity`` 1 (minor) to 3.
-    :return: ``answers`` and ``critique``, as recorded.
-    :raises TypeError: For an answer, answers or critique of the wrong type.
+        "severity"}]}``: every question answered, at most one flaw, ``severity`` 1 (minor) to 3 (a whole number;
+        ``2.0`` counts, as JSON Schema's integers do).
+    :return: ``answers`` and ``critique``, as recorded (``severity`` an int).
+    :raises TypeError: For an answer, answers, critique or defect of the wrong type.
     :raises ValueError: Naming the unknown or missing key, the question, the part, the defect or the
         severity at fault; nothing is recorded then.
     """
@@ -425,12 +426,16 @@ def submit(packet: Mapping[str, Any] | str, answer: Mapping[str, Any]) -> dict[s
         if part not in part_names:
             raise ValueError(f"critique[0].part: the asset has no part {shown(part)}"
                              f"{suggest(str(part), part_names)}; parts: {', '.join(part_names)}")
+        if not isinstance(defect, str):
+            raise TypeError(f"critique[0].defect must be a defect's name, not {shown(defect)}; "
+                            f"defects: {', '.join(DEFECTS)}")
         if defect not in DEFECTS:
-            raise ValueError(f"critique[0].defect: unknown defect {shown(defect)}{suggest(str(defect), list(DEFECTS))}; "
+            raise ValueError(f"critique[0].defect: unknown defect {shown(defect)}{suggest(defect, list(DEFECTS))}; "
                              f"defects: {', '.join(DEFECTS)}")
-        if isinstance(severity, bool) or not isinstance(severity, int) or not 1 <= severity <= 3:
+        # 2.0 is an integer to JSON Schema (the packet's schema), so an integral float counts.
+        if isinstance(severity, bool) or not isinstance(severity, (int, float)) or severity not in (1, 2, 3):
             raise ValueError(f"critique[0].severity must be 1, 2 or 3, not {shown(severity)}")
-        checked.append({"part": part, "defect": defect, "severity": severity})
+        checked.append({"part": part, "defect": defect, "severity": int(severity)})
     said = {qid: str(cast(Mapping[str, object], answers)[qid]) for qid in ids}
     rows: list[dict[str, Any]] = [
         {"gate": _GATE, "check": q["id"], "view": ",".join(q["views"]) or None, "region": None, "value": None,
