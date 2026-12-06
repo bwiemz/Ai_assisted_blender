@@ -170,9 +170,12 @@ def sequence_of(manifest, action, destination):
 def posed_at(shown, sequence, time):
     """Poses ``shown``'s skeletal meshes: ``sequence`` in single-node mode, not playing, at ``time``
     seconds. OverrideAnimationData ticks the animation once and refreshes the bones itself, which
-    an editor world (where animation does not tick) needs."""
+    an editor world (where animation does not tick) needs. Its SetAnimationMode initialises the
+    instance with the new position only when the mode changes, so a component already in
+    single-node mode would keep its first time: each pose leaves that mode first."""
     def pose():
         for component in shown.get_components_by_class(unreal.SkeletalMeshComponent):
+            component.set_animation_mode(unreal.AnimationMode.ANIMATION_BLUEPRINT)
             component.override_animation_data(sequence, False, False, float(time), 0.0)
     return pose
 

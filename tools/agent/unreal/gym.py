@@ -38,6 +38,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import re
 import shutil
 import sys
 import tempfile
@@ -59,8 +60,8 @@ import roundtrip  # beside this file
 import ue  # beside this file
 from agent_labels import gpu  # scripts/modules
 
-__all__ = ("BANDS", "CVARS", "MOST_FRAMES", "PASS_IOU", "PASS_SHARE_DELTA", "SIZE", "STRIP_IOU", "compare", "framing",
-           "lighting_preset", "lighting_presets", "lightness", "run", "strip", "strip_times")
+__all__ = ("BANDS", "CVARS", "MOST_FRAMES", "PASS_IOU", "PASS_SHARE_DELTA", "SIZE", "STILL_PIXELS", "STRIP_IOU",
+           "compare", "framing", "lighting_preset", "lighting_presets", "lightness", "run", "strip", "strip_times")
 
 GYM_FILE = "gym.json"
 SHEET_FILE = "gym_sheet.png"
@@ -76,6 +77,9 @@ PASS_IOU = 0.95
 PASS_SHARE_DELTA = 0.15
 #: The least silhouette IoU of each time of a contact strip.
 STRIP_IOU = 0.9
+#: Pixels Blender's mask must change by, from one time of a strip to the next, for an unchanged
+#: Unreal mask to fail the time (Unreal's pose did not move).
+STILL_PIXELS = 16
 #: The most times a contact strip shoots.
 MOST_FRAMES = 64
 #: Lightness (L*/100) under the first is dark, from the second up light, as ``agent.style`` bands.
@@ -339,8 +343,9 @@ def _playing(objs: Sequence[Any], action_name: str) -> Generator[Callable[[float
     """
     The one armature deforming ``objs`` playing the action ``action_name`` (with the slot the
     export plays it with, no NLA, in Pose Position): yields ``at(frame)``, which shows that frame
-    (fractions too). Afterwards the armature's action, slot, NLA use, pose channels and pose
-    position, and the scene's frame, are as they were.
+    (fractions too). Afterwards the armature's action, slot, NLA use, pose channels, pose position
+    and every other property of it the slot keys (``_keyed``), and the scene's frame, are as they
+    were.
 
     :raises RuntimeError: Unless exactly one armature deforms ``objs``, for an action the open
         file lacks, or an armature in NLA tweak mode.
@@ -370,6 +375,7 @@ def _playing(objs: Sequence[Any], action_name: str) -> Generator[Callable[[float
         bone.name: (bone.location.copy(), bone.rotation_quaternion.copy(), bone.rotation_euler.copy(),
                     bone.scale.copy(), tuple(bone.rotation_axis_angle)) for bone in pose.bones}
     position = rig.data.pose_position
+    keyed = _keyed(rig, action, slot)
 
     def at(shown: float) -> None:
         whole = math.floor(shown)
@@ -397,8 +403,48 @@ def _playing(objs: Sequence[Any], action_name: str) -> Generator[Callable[[float
             if bone.name in channels:
                 bone.location, bone.rotation_quaternion, bone.rotation_euler, bone.scale, axis = channels[bone.name]
                 bone.rotation_axis_angle = axis
+        for path, index, value in keyed:
+            _put(rig, path, index, value)
         rig.data.pose_position = position
         bpy.context.view_layer.update()
+
+
+def _keyed(rig: Any, action: Any, slot: Any) -> list[tuple[str, int | None, object]]:
+    """Each property of ``rig`` the ``action``'s ``slot`` keys, as it is now: (data path, index in
+    an array property or None, value). Paths that do not resolve on ``rig`` are left out."""
+    from agent.mocap import _pose
+
+    bag = _pose.channelbag(action, slot)
+    curves = [] if bag is None else [(str(curve.data_path), int(curve.array_index)) for curve in bag.fcurves]
+    found: list[tuple[str, int | None, object]] = []
+    for path, index in curves:
+        try:
+            value = cast(object, rig.path_resolve(path))
+        except ValueError:  # a curve for a bone or property this rig lacks
+            continue
+        if isinstance(value, str) or not hasattr(value, "__len__"):
+            found.append((path, None, value))
+        elif index < len(cast(Sequence[object], value)):
+            found.append((path, index, cast(Sequence[object], value)[index]))
+    return found
+
+
+def _put(rig: Any, path: str, index: int | None, value: object) -> None:
+    """``value`` into ``rig``'s property at ``path`` (its ``index`` in an array property), as
+    ``_keyed`` read it. A property Blender refuses to set (read-only, gone) is left as it is: the
+    strip gives back what it can rather than stop half-way."""
+    try:
+        if index is not None:
+            rig.path_resolve(path)[index] = value
+        elif path.endswith('"]'):  # a custom property: owner["name"]
+            cut = path.rfind('["')
+            owner = rig if cut == 0 else rig.path_resolve(path[:cut])
+            owner[re.sub(r"\\(.)", r"\1", path[cut + 2:-2])] = value  # bpy.utils.escape_identifier undone
+        else:
+            owner_path, _, leaf = path.rpartition(".")
+            setattr(rig if not owner_path else rig.path_resolve(owner_path), leaf, value)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return
 
 
 def _blender_terms(manifest: Mapping[str, Any], sphere: tuple[list[float], float], preset: Mapping[str, Any]
@@ -480,6 +526,17 @@ def _blender_side(manifest: Mapping[str, Any], views: Sequence[View], shots: Seq
     return compared, sheet
 
 
+def _still(ours: Sequence[npt.NDArray[np.bool_]], shots: Sequence[Mapping[str, Any]]) -> list[bool]:
+    """Per time, whether Unreal held still there: its mask is the previous time's, pixel for pixel,
+    while Blender's moved by more than ``STILL_PIXELS`` pixels (a pose that never reached Unreal
+    passes a low-motion action's IoU)."""
+    from agent import image
+
+    theirs = [lightness(image.read(str(shot["mask"]), origin="TOP")) > 0.5 for shot in shots]
+    return [index > 0 and bool(np.array_equal(theirs[index], theirs[index - 1]))
+            and int(np.count_nonzero(ours[index] != ours[index - 1])) > STILL_PIXELS for index in range(len(ours))]
+
+
 def _blender_strip(manifest: Mapping[str, Any], animation: Mapping[str, Any], view: View, times: Sequence[float],
                    shots: Sequence[Mapping[str, Any]], sphere: tuple[list[float], float], preset: Mapping[str, Any],
                    folder: Path) -> tuple[list[dict[str, Any]], str]:
@@ -498,9 +555,11 @@ def _blender_strip(manifest: Mapping[str, Any], animation: Mapping[str, Any], vi
             at(frame)
             drawings.append(_draw(objs, view[0], bounds, sun, attributes))
     compared, pictures = _judge([f"strip_{index:02d}" for index in range(len(times))], drawings, shots, folder)
+    still = _still([drawing[1] for drawing in drawings], shots)
     found = [{"time": time, "frame": frame, "iou": entry["iou"], "share_delta": entry["share_delta"],
-              "shares_blender": entry["shares_blender"], "shares_ue": entry["shares_ue"],
-              "passed": entry["iou"] >= STRIP_IOU} for time, frame, entry in zip(times, frames, compared, strict=True)]
+              "shares_blender": entry["shares_blender"], "shares_ue": entry["shares_ue"], "unreal_still": held,
+              "passed": entry["iou"] >= STRIP_IOU and not held}
+             for time, frame, entry, held in zip(times, frames, compared, still, strict=True)]
     captions = [(f"{entry['time']:.3f} s (frame {entry['frame']:g}) Blender", f"{entry['time']:.3f} s Unreal",
                  f"IoU {entry['iou']:.3f}  shares {entry['share_delta']:.2f}") for entry in found]
     sheet = _sheet([(drawn, str(shot["lit"]), both) for (drawn, both), shot in zip(pictures, shots, strict=True)],
@@ -625,8 +684,9 @@ def strip(manifest_path: str, animation: str, *, frames: int = 8, view: str = "t
     :param project: The Unreal project's folder; None: ``roundtrip.DEFAULT_PROJECT``.
     :param out: The folder to write to; None: ``gym`` beside the manifest.
     :return: ``frames`` (per time ``time`` in seconds, ``frame`` (Blender's), ``iou``,
-        ``share_delta``, ``shares_blender``, ``shares_ue`` and ``passed``: an IoU of at least
-        ``STRIP_IOU``), ``sheet``, ``passed`` (every time passed), ``shots`` (per time ``view``,
+        ``share_delta``, ``shares_blender``, ``shares_ue``, ``unreal_still`` (Unreal's mask the
+        previous time's while Blender's moved: Unreal's pose did not change) and ``passed``: an
+        IoU of at least ``STRIP_IOU`` and Unreal not still), ``sheet``, ``passed`` (every time passed), ``shots`` (per time ``view``,
         ``time``, ``lit`` and ``mask``), ``log`` (the editor's) and ``path`` (``strip.json``).
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For an action the export lacks (naming those it has), a ``view`` that is

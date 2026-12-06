@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import override
+from typing import cast, override
 
 import bmesh
 import bpy
@@ -148,6 +148,71 @@ class GymBlenderTest(unittest.TestCase):
         self.assertIsNone(data.action)  # given back
         self.assertTrue(np.allclose([arm.rotation_euler.x, arm.rotation_euler.y, arm.rotation_euler.z], (0.3, 0.0, 0.0)))
         self.assertEqual(scene.frame_current, 3)
+        self.assertEqual([entry["unreal_still"] for entry in frames], [False, False, False])
+
+    def test_playing_gives_every_keyed_property_back(self) -> None:
+        # The action also keys a custom property of the bone (an IK/FK switch, say) and the rig's own
+        # place: after the strip they are as the file had them, not as its last time left them.
+        rig, bar = rigged()
+        pose = rig.pose
+        assert pose is not None
+        arm = pose.bones["arm"]
+        for frame, value in ((0, 0.0), (10, 1.0)):
+            arm["ik"] = value
+            _ = arm.keyframe_insert('["ik"]', frame=frame)
+            rig.location.x = value * 0.5
+            _ = rig.keyframe_insert("location", index=0, frame=frame)
+        data = rig.animation_data
+        assert data is not None and data.action is not None
+        action = data.action
+        data.action = None
+        arm["ik"] = 0.3
+        rig.location.x = 0.25
+        with gym._playing([bar], action.name) as at:  # pyright: ignore[reportPrivateUsage]
+            at(10.0)
+            self.assertAlmostEqual(cast(float, arm["ik"]), 1.0)  # it plays them
+            self.assertAlmostEqual(rig.location.x, 0.5)
+        self.assertAlmostEqual(cast(float, arm["ik"]), 0.3)
+        self.assertAlmostEqual(rig.location.x, 0.25)
+
+    def test_strip_fails_an_unreal_that_holds_still(self) -> None:
+        # Unreal shows the first time's pose at every time while Blender's bar moves a little: each
+        # IoU is above STRIP_IOU, but the times after the first did not move in Unreal.
+        rig, bar = rigged()
+        scene = bpy.context.scene
+        assert scene is not None
+        pose = rig.pose
+        assert pose is not None
+        arm = pose.bones["arm"]
+        arm.rotation_mode = 'XYZ'
+        for frame, angle in ((0, 0.0), (10, 0.01)):
+            arm.rotation_euler = (angle, 0.0, 0.0)  # a swing seen from the front, not a roll
+            _ = arm.keyframe_insert("rotation_euler", frame=frame)
+        data = rig.animation_data
+        assert data is not None and data.action is not None
+        action = data.action
+        folder = Path(tempfile.mkdtemp())
+        centre, radius = (0.5, 0.0, 1.0), 1.2
+        sun = (-0.5, -1.0, 0.6)
+        scene.frame_set(0)
+        buffer = snapshot.gbuffer([bar], "front", size=gym.SIZE, attributes=toon.gbuffer_attributes([bar]),
+                                  bounds=(centre, radius))
+        lit = toon.shade(buffer, light=sun, outlines=False)[::-1].astype(np.float64) / 255.0
+        covered = (buffer.tri >= 0)[::-1]
+        still = {"view": "front", "lit": str(image.write(folder / "lit.png", lit, origin="TOP")),
+                 "mask": str(image.write(folder / "mask.png", covered.astype(np.float64), origin="TOP"))}
+        times = [0.0, 5.0 / 24.0, 10.0 / 24.0]
+        shots = [{**still, "time": str(time)} for time in times]
+        manifest = {"name": "Bar", "units": {"per_meter": 100.0}, "fps": 24.0,
+                    "files": [{"role": "mesh", "meshes": [{"object": "Bar"}]}]}
+        animation = {"action": action.name, "file": "A_Bar.fbx", "frames": 11, "start": 0, "end": 10}
+        sphere = ([float(v) for v in gym.UE_AXES @ np.array(centre) * 100.0], radius * 100.0)
+        preset = {"name": "test", "sun": [float(v) for v in gym.UE_AXES @ np.array(sun)]}
+        view: gym.View = ("front", (0.0, -1.0, 0.0), (0.0, 0.0, 1.0))
+        frames, _sheet = gym._blender_strip(manifest, animation, view, times, shots, sphere, preset, folder)  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(all(entry["iou"] >= gym.STRIP_IOU for entry in frames), [entry["iou"] for entry in frames])
+        self.assertEqual([entry["unreal_still"] for entry in frames], [False, True, True])
+        self.assertEqual([entry["passed"] for entry in frames], [True, False, False])
 
 
 if __name__ == "__main__":

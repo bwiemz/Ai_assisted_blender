@@ -22,7 +22,9 @@ and dark shares within ``gym.PASS_SHARE_DELTA`` of Blender's; each view's number
 
 ``gym`` also runs the animated contact strip (Task 132) on gap list 5's Lyra export
 (``STRIP_SOURCE``, copied to ``<out>/gym/strip/export`` first): the installed build opens its
-``lyra.blend`` and runs ``gym.strip`` on ``Lyra_Slash`` from ``three_quarter`` at 8 times. Every
+``lyra.blend``, writes the copy's import script afresh from its manifest, toon contract and events
+(the script gap list 5 wrote imports her animations at 1/100 of her skeleton's size; the files
+are unchanged) and runs ``gym.strip`` on ``Lyra_Slash`` from ``three_quarter`` at 8 times. Every
 time's IoU must be at least ``gym.STRIP_IOU``; each time's numbers and the sheet are recorded.
 """
 
@@ -72,15 +74,24 @@ print("AGENT_GYM " + json.dumps({"manifest": manifest["manifest_path"], "verify_
 
 
 #: Blender side of the strip, in the export's own file: its manifest, out folder and project
-#: are the arguments after --.
+#: are the arguments after --. The import script is written afresh, as this checkout's export
+#: writes it (``agent.export.engines.export_asset``).
 _STRIP_MAIN = """
 import json
 import sys
+from pathlib import Path
 sys.path[:0] = [@MODULES@, @UNREAL@]
 for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
     del sys.modules[_name]
 import gym
+from agent.export._unreal import unreal_script
 manifest, out, project = sys.argv[sys.argv.index("--") + 1:][:3]
+folder = Path(manifest).parent
+data = json.loads(Path(manifest).read_text(encoding="utf-8"))
+toon = json.loads((folder / data["toon"]).read_text(encoding="utf-8")) if data.get("toon") else None
+events = {a["events"]: json.loads((folder / a["events"]).read_text(encoding="utf-8"))
+          for a in data["animations"] if a.get("events")}
+(folder / data["script"]).write_text(unreal_script(data, str(folder), toon=toon, events=events), encoding="utf-8")
 result = gym.strip(manifest, @ACTION@, frames=@FRAMES@, view="three_quarter", project=project, out=out)
 print("AGENT_STRIP " + json.dumps(result))
 """
@@ -111,15 +122,17 @@ def judge_gym(step: gap5.Step, found: Mapping[str, Any]) -> None:
 
 
 def judge_strip(step: gap5.Step, result: Mapping[str, Any]) -> None:
-    """The strip's verdict: ``STRIP_FRAMES`` times, each with an IoU of at least ``gym.STRIP_IOU``,
-    with each time's numbers recorded."""
+    """The strip's verdict: ``STRIP_FRAMES`` times, each with an IoU of at least ``gym.STRIP_IOU``
+    and Unreal's pose moving where Blender's does, with each time's numbers recorded."""
     frames = cast(list[dict[str, Any]], result["frames"])
     step.found["frames"] = [{"time": round(entry["time"], 4), "frame": entry["frame"], "iou": entry["iou"],
-                             "share_delta": entry["share_delta"]} for entry in frames]
+                             "share_delta": entry["share_delta"], "unreal_still": entry["unreal_still"]}
+                            for entry in frames]
     step.found["sheet"], step.found["strip_json"] = result["sheet"], result["path"]
     _ = step.need(len(frames) == STRIP_FRAMES, f"{len(frames)} times shot, not {STRIP_FRAMES}")
     for entry in frames:
-        _ = step.need(bool(entry["passed"]), f"{entry['time']:.3f} s: IoU {entry['iou']} (at least {gym.STRIP_IOU})")
+        still = "; Unreal's pose did not move from the previous time" if entry["unreal_still"] else ""
+        _ = step.need(bool(entry["passed"]), f"{entry['time']:.3f} s: IoU {entry['iou']} (at least {gym.STRIP_IOU}){still}")
 
 
 def strip_check(out: Path, project: Path) -> gap5.Step:
