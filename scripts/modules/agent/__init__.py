@@ -61,6 +61,8 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
                   both orders, round-robin ranking
 - ``defects``     deliberate defects (lumpy, melted edges, proportion drift, inconsistent back, plastic) for
                   the defect benchmark, and picking a learned gate's threshold
+- ``polish``      bounded polish operators on one part (proportions, lumps, creases, symmetry...), each
+                  undone when it fails or breaks the mesh
 - ``kit``         modular building kits: pieces made to one grid, checked against it, assembled cell by cell
 - ``building``    buildings: facades from a split grammar in a style, whole buildings on a footprint,
                   interior cards, floor plans
@@ -135,6 +137,7 @@ if TYPE_CHECKING:
     from . import normals as normals
     from . import parts as parts
     from . import pdg as pdg
+    from . import polish as polish
     from . import reference as reference
     from . import retopo as retopo
     from . import rig as rig
@@ -224,6 +227,7 @@ SUBMODULES: tuple[str, ...] = (
     "gate",
     "critique",
     "defects",
+    "polish",
 )
 
 
