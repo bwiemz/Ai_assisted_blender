@@ -841,6 +841,7 @@ def calibrate(reports: Sequence[Mapping[str, Any]], *, quantile: float = 0.05, m
     return {"thresholds": rows, "n": len(given)}
 
 
+@returns(dynamic=True)  # view names, then region names
 def concept_masks(objects: bpy.types.Object | Sequence[bpy.types.Object],
                   views: Sequence[str] = ("front", "right", "back")) -> dict[str, dict[str, Mask]]:
     """

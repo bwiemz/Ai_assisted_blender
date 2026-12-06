@@ -413,6 +413,7 @@ def inject(obj: bpy.types.Object, defect: str, *, part: str | None = None, stren
             "params": {"strength": amount, "seed": seeded, **done}}
 
 
+@returns("threshold", "catch_rate", "false_reject", "n_good", "n_bad")
 def pick_threshold(good: Sequence[float], bad: Sequence[float], *, worst: str,
                    max_false_reject: float = 0.05) -> dict[str, Any] | None:
     """
