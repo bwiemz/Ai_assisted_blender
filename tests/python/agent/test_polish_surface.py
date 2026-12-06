@@ -359,6 +359,79 @@ class PolishSurfaceTest(unittest.TestCase):
             _ = polish.apply(box, "fix_normals", "lid")
         self.assertIn("fix_normals", str(caught.exception))
 
+    def test_fix_normals_turns_custom_normals(self) -> None:
+        """
+        Faces fix_normals turns keep custom normals on their outer side: ones set while the faces
+        were inside out (pointing in) turn with them, ones pointing out already stay out.
+        """
+        for outward in (False, True):
+            with self.subTest(outward=outward):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                box = lidded_box()
+                mesh = mesh_of(box)
+                mesh.shade_smooth()
+                bm = bmesh.new()
+                bm.from_mesh(mesh)
+                _ = bmesh.ops.reverse_faces(bm, faces=[f for f in bm.faces if f.calc_center_median().z > 0.45])
+                bm.to_mesh(mesh)
+                bm.free()
+                if outward:
+                    _ = normals.from_proxy(box, "SPHERE", center=(0.0, 0.0, 0.0))
+                else:  # each corner its face's own normal: inward on the turned top
+                    found = np.zeros(len(mesh.polygons) * 3)
+                    mesh.polygons.foreach_get("normal", found)
+                    mesh.normals_split_custom_set(found.reshape(-1, 3)[corner_faces(mesh)].tolist())
+                top = centres(box)[corner_faces(mesh), 2] > 0.45
+                self.assertEqual(bool((corner_normals(mesh)[top, 2] > 0.0).all()), outward)
+                _ = polish.apply(box, "fix_normals", "lid")
+                top = centres(box)[corner_faces(mesh), 2] > 0.45
+                self.assertGreater(float(corner_normals(mesh)[top, 2].min()), 0.5)
+
+    def test_weld_moves_no_vertex_past_distance(self) -> None:
+        """
+        Three corners in a row 8e-5 apart, welded at 1e-4: two merge, the third (1.6e-4 from the
+        first) stays; no corner moves further than the distance.
+        """
+        bm = bmesh.new()
+        quads = (((-1.0, -1.0), (0.0, -1.0), (0.0, 0.0), (-1.0, 0.0)),
+                 ((8e-5, 0.0), (1.0, 0.0), (1.0, 1.0), (8e-5, 1.0)),
+                 ((1.6e-4, -1.0), (0.9, -1.0), (0.9, 0.0), (1.6e-4, 0.0)),
+                 ((5.0, 5.0), (6.0, 5.0), (6.0, 6.0), (5.0, 6.0)))
+        for quad in quads:
+            _ = bm.faces.new([bm.verts.new((x, y, 0.0)) for x, y in quad])
+        obj = link("Chain", bm)
+        _ = parts.assign(obj, ["lid", "lid", "lid", "base"])
+        mesh = mesh_of(obj)
+        before = co_of(obj)[corner_verts(mesh)]
+        _ = polish.apply(obj, "weld_seams", "lid", distance=1e-4)
+        self.assertEqual(len(mesh.vertices), 15)  # one merge
+        moved = np.linalg.norm(co_of(obj)[corner_verts(mesh)] - before, axis=1)
+        self.assertLessEqual(float(moved.max()), 1e-4 + 1e-9)
+
+    def test_shading_keeps_other_parts_automatic(self) -> None:
+        """
+        On a mesh without custom normals, the shading operators leave the other parts' normals
+        automatic: moving one of the box's vertices afterwards turns its normals as it would
+        on a box never polished.
+        """
+        for op, params in (("recalc_weighted_normals", {}), ("transfer_normal_cage", {})):
+            with self.subTest(op=op):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                polished, plain = lidded_box("Polished"), lidded_box("Plain")
+                for obj in (polished, plain):
+                    mesh_of(obj).shade_smooth()
+                _ = polish.apply(polished, op, "lid", **params)
+                polished = bpy.data.objects["Polished"]
+                vertex = int(np.argmin(np.linalg.norm(co_of(plain) - [0.5, 0.0, -0.25], axis=1)))
+                for obj in (polished, plain):
+                    mesh = mesh_of(obj)
+                    mesh.vertices[vertex].co.x += 0.2
+                    mesh.update()
+                at = corner_verts(mesh_of(plain)) == vertex
+                self.assertGreater(int(at.sum()), 0)
+                self.assertLess(float(angles(corner_normals(mesh_of(polished))[at],
+                                             corner_normals(mesh_of(plain))[at]).max()), STORED)
+
     def test_fill_and_weld(self) -> None:
         """
         A lid split from its box, slit and holed: weld_seams closes the split and the slit (moving

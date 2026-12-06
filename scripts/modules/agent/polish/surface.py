@@ -49,9 +49,15 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import kdtree
 
-from .. import modstack, normals, uv
 from ..hardsurface import chamfer
+from ..modstack import edits as stack_edits
+from ..modstack import remove as stack_remove
+from ..modstack import tag as stack_tag
+from ..normals import from_proxy
 from ..parts import GROUP_PREFIX, PART_ATTRIBUTE
+from ..uv import auto_seams, pack
+from ..uv import islands as uv_islands
+from ..uv import visibility as uv_visibility
 from ._core import Operator, Param, Region, register
 from ._masks import ao, concavity, mean_curvature, vertex_normals
 
@@ -160,7 +166,7 @@ def _cage(obj: bpy.types.Object, region: Region, params: Mapping[str, Any]) -> N
     group = obj.vertex_groups.new(name=_OWN_GROUP)
     try:
         group.add(np.flatnonzero(own).tolist(), 1.0, 'REPLACE')
-        _ = normals.from_proxy(obj, str(params["proxy"]), mask_group=group.name, strength=float(params["strength"]))
+        _ = from_proxy(obj, str(params["proxy"]), mask_group=group.name, strength=float(params["strength"]))
     finally:
         obj.vertex_groups.remove(group)
 
@@ -222,14 +228,14 @@ def _chamfer_name(part: str) -> str:
 def _bevel(obj: bpy.types.Object, region: Region, params: Mapping[str, Any]) -> None:
     own = _own(region, "bevel_hard_edges")
     name = _chamfer_name(region.part)
-    if any(edit["name"] == f"{name}.edges" for edit in modstack.edits(obj)):
-        modstack.remove(obj, f"{name}.edges")
+    if any(edit["name"] == f"{name}.edges" for edit in stack_edits(obj)):
+        stack_remove(obj, f"{name}.edges")
     if obj.modifiers.get(name) is not None:
-        modstack.remove(obj, name)
+        stack_remove(obj, name)
     edges = np.flatnonzero(own[region.edges].all(axis=1))
     if not len(edges):
         raise ValueError(f"bevel_hard_edges: part {region.part!r} has no edge with both ends its own to chamfer")
-    _ = modstack.tag(obj, name, domain="EDGE", indices=edges.tolist())
+    _ = stack_tag(obj, name, domain="EDGE", indices=edges.tolist())
     scale = obj.matrix_world.to_scale()
     world = (abs(scale.x) + abs(scale.y) + abs(scale.z)) / 3.0  # chamfer refuses a scale not the same on every axis
     angle = float(params["angle"])
@@ -244,8 +250,36 @@ def _bevel(obj: bpy.types.Object, region: Region, params: Mapping[str, Any]) -> 
 # Topology
 
 
+def _corner_verts(mesh: bpy.types.Mesh) -> npt.NDArray[np.int32]:
+    found = np.zeros(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", found)
+    return found
+
+
+def _keep_custom_normals(mesh: bpy.types.Mesh, shown: Floats, verts: npt.NDArray[np.int32],
+                         turned: list[int]) -> None:
+    """
+    Set the custom normals the corners showed before ``_fix_normals`` (``shown``, ``verts``: by
+    corner then), matched again by face and vertex; a turned face's corners keep theirs on its
+    outer side. The round trip through bmesh turns a custom normal with its face, so one set
+    pointing out while the face was inside out would point in now.
+    """
+    sizes = np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", sizes)
+    face_of = np.repeat(np.arange(len(sizes)), sizes)
+    values = np.empty_like(shown)
+    values[np.lexsort((_corner_verts(mesh), face_of))] = shown[np.lexsort((verts, face_of))]
+    facing = _floats("normal", mesh.polygons, 3)
+    corners = np.flatnonzero(np.isin(face_of, turned))
+    inward = (values[corners] * facing[face_of[corners]]).sum(axis=1) < 0.0
+    values[corners[inward]] *= -1.0
+    mesh.normals_split_custom_set(values.tolist())
+
+
 def _fix_normals(region: Region) -> int:
     """Turn the part's faces outward (recalculated over everything joined to them); how many turned."""
+    shown = _corner_normals(region.mesh) if region.mesh.has_custom_normals else None
+    verts = _corner_verts(region.mesh)
     bm = bmesh.new()
     try:
         bm.from_mesh(region.mesh)
@@ -272,8 +306,11 @@ def _fix_normals(region: Region) -> int:
             _ = bmesh.ops.reverse_faces(bm, faces=outside, flip_multires=True)
         count = len(flipped) - len(outside)
         if count:
+            ours = [face.index for face in flipped if region.in_part[face.index]]
             bm.to_mesh(region.mesh)
             region.mesh.update()
+            if shown is not None:
+                _keep_custom_normals(region.mesh, shown, verts, ours)
         return count
     finally:
         bm.free()
@@ -288,8 +325,10 @@ def _fix(obj: bpy.types.Object, region: Region, params: Mapping[str, Any]) -> No
 
 def _weld_seams(obj: bpy.types.Object, region: Region, distance: float) -> int:
     """
-    Merge each of the part's own vertices into the nearest vertex within ``distance``: another
-    part's first (it stays put), else the lowest numbered of its own nearby. How many merged.
+    Merge each of the part's own vertices within ``distance`` of another part's onto the nearest
+    such (it stays put); then, in index order, each own vertex left takes in the own vertices
+    left within ``distance`` of it, as Merge by Distance does: a merged vertex takes in no other,
+    so none moves further than ``distance``. How many merged.
     """
     own = region.movable
     used = np.zeros(len(region.co), dtype=np.bool_)
@@ -299,35 +338,20 @@ def _weld_seams(obj: bpy.types.Object, region: Region, distance: float) -> int:
     for vertex in candidates.tolist():
         tree.insert(region.co[vertex].tolist(), vertex)
     tree.balance()
-    # Own vertices within reach of one another join one cluster (its lowest index the root);
-    # a cluster with another part's vertex in reach goes to the nearest such vertex.
-    root = np.arange(len(region.co))
-
-    def find(v: int) -> int:
-        while root[v] != v:
-            root[v] = root[root[v]]
-            v = int(root[v])
-        return v
-
-    anchor: dict[int, tuple[float, int]] = {}
-    near: dict[int, list[tuple[float, int]]] = {}
-    for vertex in np.flatnonzero(own & used).tolist():
-        found = [(dist, int(index)) for _co, index, dist in tree.find_range(region.co[vertex].tolist(), distance)
-                 if index != vertex]
-        near[vertex] = found
-        for _dist, other in found:
-            if own[other]:
-                a, b = find(vertex), find(other)
-                if a != b:
-                    root[max(a, b)] = min(a, b)
+    near = {vertex: sorted((dist, int(index)) for _co, index, dist in tree.find_range(region.co[vertex].tolist(), distance)
+                           if index != vertex)
+            for vertex in np.flatnonzero(own & used).tolist()}
+    targets: dict[int, int] = {}
     for vertex, found in near.items():
-        for dist, other in found:
-            if not own[other]:
-                key = find(vertex)
-                if key not in anchor or (dist, other) < anchor[key]:
-                    anchor[key] = (dist, other)
-    targets = {v: anchor[find(v)][1] if find(v) in anchor else find(v) for v in near}
-    targets = {v: t for v, t in targets.items() if t != v}
+        fixed = [other for _dist, other in found if not own[other]]
+        if fixed:
+            targets[vertex] = fixed[0]
+    for vertex in sorted(near):
+        if vertex in targets:
+            continue
+        for _dist, other in near[vertex]:
+            if own[other] and other not in targets:
+                targets[other] = vertex
     if not targets:
         return 0
     bm = bmesh.new()
@@ -514,16 +538,16 @@ def _draws_images(obj: bpy.types.Object) -> bool:
 def _place_seams(obj: bpy.types.Object, region: Region, params: Mapping[str, Any]) -> None:
     mesh = region.mesh
     uv_map = mesh.uv_layers.active.name if mesh.uv_layers.active is not None else "UVMap"
-    seen = uv.visibility(obj)
+    seen = uv_visibility(obj)
     piece, edge_of, face_of = _piece(obj, region)
     piece_mesh = cast(bpy.types.Mesh, piece.data)
     try:
-        _ = uv.auto_seams(piece, max_stretch=float(params["max_stretch"]), hard_angle=float(params["hard_angle"]),
-                          hide=params["hide"] == "ON", uv_map=uv_map, visibility=seen[edge_of])
+        _ = auto_seams(piece, max_stretch=float(params["max_stretch"]), hard_angle=float(params["hard_angle"]),
+                       hide=params["hide"] == "ON", uv_map=uv_map, visibility=seen[edge_of])
         cut = np.zeros(len(piece_mesh.edges), dtype=np.bool_)
         piece_mesh.edges.foreach_get("use_seam", cut)
         piece_uvs = _uvs(piece_mesh, uv_map)
-        islands = [(island.corners, island.uv_area, island.area_3d) for island in uv.islands(piece, uv_map)]
+        islands = [(island.corners, island.uv_area, island.area_3d) for island in uv_islands(piece, uv_map)]
         piece_starts = np.zeros(len(piece_mesh.polygons), dtype=np.int64)
         piece_mesh.polygons.foreach_get("loop_start", piece_starts)
         piece_sizes = np.zeros(len(piece_mesh.polygons), dtype=np.int64)
@@ -568,7 +592,7 @@ def _place_seams(obj: bpy.types.Object, region: Region, params: Mapping[str, Any
             uvs[corner_of[corners]] = points
         mesh.uv_layers[uv_map].uv.foreach_set("vector", uvs.astype(np.float32).ravel())
         if laid is None:  # every island packed again, each keeping its texel density
-            _ = uv.pack([obj], uv_map, keep_density=True)
+            _ = pack([obj], uv_map, keep_density=True)
             return
     mesh.uv_layers[uv_map].uv.foreach_set("vector", uvs.astype(np.float32).ravel())
 
