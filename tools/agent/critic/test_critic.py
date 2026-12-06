@@ -1,0 +1,324 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""
+The critic worker without real models: its memory and VRAM policy, its HTTP protocol on
+127.0.0.1 with the weightless ``fake`` model, the stdlib client's behaviour when the worker is
+absent or dies, ``fetch.py``'s licence refusal and sha256 check, ``launch.py`` (its memory
+guard, and a real systemd user scope when there is one) and the gym asking it to unload before
+Unreal. The worker never binds the reserved ports (the test of that mocks the server).
+Run with the critic venv (``~/BlenderAgent/install/critic/.venv/bin/python``) or any Python
+3.13+ with numpy; nothing here downloads, and the label store is a temporary folder.
+"""
+
+# pyright: reportUninitializedInstanceVariable=false
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any, override
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "unreal"))
+
+import client
+import fetch
+import policy
+
+GIB = 2**30
+
+
+class Worker:
+    """A worker process on port 0 with the fake model, its port read from its ready line."""
+
+    def __init__(self, labels: Path, *extra: str) -> None:
+        env = {**os.environ, "BLENDER_AGENT_LABELS": str(labels)}
+        self.process: subprocess.Popen[str] = subprocess.Popen([sys.executable, str(HERE / "worker.py"), "--port", "0", *extra],
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+        assert self.process.stdout is not None
+        line = self.process.stdout.readline()
+        if not line.startswith("AGENT_CRITIC_READY "):
+            self.process.kill()
+            raise AssertionError(f"the worker did not start: {line!r}")
+        self.port: int = int(json.loads(line.split(" ", 1)[1])["port"])
+
+    def stop(self) -> None:
+        if self.process.poll() is None:
+            self.process.kill()
+        _ = self.process.wait(10)
+        if self.process.stdout is not None:
+            self.process.stdout.close()
+
+
+def png(folder: Path, name: str, content: bytes) -> str:
+    path = folder / name
+    _ = path.write_bytes(b"\x89PNG\r\n\x1a\n" + content)
+    return str(path)
+
+
+class CriticTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        self.folder: Path = Path(tempfile.mkdtemp(prefix="agent_critic_test_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.labels: Path = self.folder / "labels"
+        patcher = mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(self.labels)})
+        _ = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def worker(self, *extra: str) -> Worker:
+        started = Worker(self.labels, *extra)
+        self.addCleanup(started.stop)
+        return started
+
+    def test_policy_modes(self) -> None:
+        self.assertEqual(policy.mode(34_200_000_000), policy.RESIDENT)
+        self.assertEqual(policy.mode(16_000_000_000), policy.PER_ASSET)
+        self.assertEqual(policy.mode(None), policy.PER_ASSET)
+        self.assertEqual(policy.mode(32 * 10**9), policy.RESIDENT)  # decimal, as nvidia-smi reports
+        with self.assertRaises(TypeError):
+            _ = policy.mode(cast_any("32G"))
+        with self.assertRaises(ValueError):
+            _ = policy.mode(-1)
+
+    def test_memory_guard(self) -> None:
+        cap = policy.memory_cap({})
+        self.assertEqual(cap, 8 * GIB)
+        ok, reason = policy.memory_ok({"MemAvailable": 20 * GIB}, cap)
+        self.assertFalse(ok)
+        self.assertIn("16 GiB", reason)
+        self.assertEqual(policy.memory_ok({"MemAvailable": 26 * GIB}, cap), (True, ""))
+        self.assertEqual(policy.read_meminfo("MemTotal: 2 kB\nMemAvailable:       1024 kB\n")["MemAvailable"], 1024 * 1024)
+        self.assertEqual(policy.memory_cap({policy.CAP_VARIABLE: "6G"}), 6 * GIB)
+        for wrong in ("4G", "9G", "lots"):
+            with self.subTest(cap=wrong), self.assertRaises(ValueError):
+                _ = policy.memory_cap({policy.CAP_VARIABLE: wrong})
+
+    def test_worker_protocol(self) -> None:
+        worker = self.worker("--mode", "RESIDENT")
+        front = png(self.folder, "front.png", b"front")
+        back = png(self.folder, "back.png", b"back")
+        state = client.health(port=worker.port)
+        self.assertEqual((state["available"], state["mode"], state["loaded"]), (True, "RESIDENT", []))
+        self.assertIn("vram", state)
+        images = [{"path": front, "view": "front", "pass": "CLAY"}, {"path": back, "view": "back", "pass": "CLAY"}]
+        found = client.score(images, ["fake"], port=worker.port)
+        self.assertTrue(found["available"], found)
+        self.assertEqual(set(found["scores"]["fake"]), {"front", "back"})
+        self.assertTrue(all(0.0 <= v < 1.0 for v in found["scores"]["fake"].values()))
+        worst = min(found["scores"]["fake"], key=found["scores"]["fake"].get)
+        self.assertEqual(found["worst"], {"fake": worst})
+        self.assertEqual(found["advisory"], {"fake": True})
+        self.assertEqual(client.score(images, ["fake"], port=worker.port)["scores"], found["scores"])  # deterministic
+        self.assertEqual(client.health(port=worker.port)["loaded"], ["fake"])  # resident
+        refused = client.score([{"path": str(self.folder / "missing.png"), "view": "front", "pass": "CLAY"}], ["fake"],
+                               port=worker.port)
+        self.assertTrue(refused["available"])
+        self.assertIn("missing.png", refused["error"])
+        self.assertIn("unknown", client.score(images, ["nope"], port=worker.port)["error"])
+        self.assertEqual(client.unload(port=worker.port)["loaded"], [])
+        self.assertEqual(client.health(port=worker.port)["loaded"], [])
+
+    def test_per_asset_scores_and_exits(self) -> None:
+        worker = self.worker("--mode", "PER_ASSET")
+        front = png(self.folder, "front.png", b"front")
+        found = client.score([{"path": front, "view": "front", "pass": "CLAY"}], ["fake"], port=worker.port)
+        self.assertTrue(found["available"], found)
+        self.assertEqual(worker.process.wait(10), 0)  # it exits once it has answered
+
+    def test_idle_unload(self) -> None:
+        worker = self.worker("--mode", "RESIDENT", "--idle", "0.5")
+        front = png(self.folder, "front.png", b"front")
+        _ = client.score([{"path": front, "view": "front", "pass": "CLAY"}], ["fake"], port=worker.port)
+        self.assertEqual(client.health(port=worker.port)["loaded"], ["fake"])
+        deadline = time.monotonic() + 5.0
+        while client.health(port=worker.port)["loaded"] and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(client.health(port=worker.port)["loaded"], [])
+
+    def test_client_without_worker(self) -> None:
+        free = free_port()
+        start = time.monotonic()
+        for found in (client.health(port=free), client.unload(port=free),
+                      client.score([{"path": "x.png", "view": "front", "pass": "CLAY"}], ["fake"], port=free)):
+            self.assertFalse(found["available"])
+            self.assertIn(str(free), found["reason"])
+        self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_worker_killed_midway(self) -> None:
+        worker = self.worker("--mode", "RESIDENT", "--fake-delay", "30")
+        front = png(self.folder, "front.png", b"front")
+        found: list[dict[str, Any]] = []
+        scoring = threading.Thread(target=lambda: found.append(
+            client.score([{"path": front, "view": "front", "pass": "CLAY"}], ["fake"], port=worker.port, timeout=20.0)))
+        scoring.start()
+        time.sleep(1.0)
+        os.kill(worker.process.pid, signal.SIGKILL)
+        scoring.join(10.0)
+        self.assertFalse(scoring.is_alive())
+        self.assertFalse(found[0]["available"])
+        self.assertIn("reason", found[0])
+
+    def test_fetch_refuses_unconfirmed(self) -> None:
+        licences = self.folder / "licences.json"
+        entry = {"id": "acme/model", "repo": "acme/model", "revision": "0" * 40, "files": ["model.safetensors"],
+                 "sha256": {"model.safetensors": "0" * 64}, "licence": "apache-2.0", "source_url": "https://example.invalid",
+                 "verified": "2026-12-05", "confirmed": None, "notes": ""}
+        _ = licences.write_text(json.dumps({"format": "AGENT_CRITIC_LICENCES", "version": 1, "models": [entry]}))
+        with mock.patch.object(fetch, "_download") as download:
+            self.assertEqual(fetch.main(["acme/model", "--licences", str(licences)]), 2)
+            self.assertEqual(fetch.main(["other/model", "--licences", str(licences)]), 2)
+            download.assert_not_called()
+        # The shipped file confirms nothing until Brandon does (Task 134).
+        shipped = json.loads((HERE / "licences.json").read_text(encoding="utf-8"))
+        self.assertTrue(shipped["models"])
+        self.assertTrue(all(model["confirmed"] is None for model in shipped["models"]))
+
+    def test_fetch_checks_sha256(self) -> None:
+        licences = self.folder / "licences.json"
+        good, bad = b"weights", b"tampered"
+        entry = {"id": "acme/model", "repo": "acme/model", "revision": "a" * 40, "files": ["model.safetensors"],
+                 "sha256": {"model.safetensors": hashlib.sha256(good).hexdigest()}, "licence": "apache-2.0",
+                 "source_url": "https://example.invalid", "verified": "2026-12-05", "confirmed": "2026-12-05",
+                 "notes": ""}
+        _ = licences.write_text(json.dumps({"format": "AGENT_CRITIC_LICENCES", "version": 1, "models": [entry]}))
+        for content, code in ((good, 0), (bad, 1)):
+            with self.subTest(content=content):
+                held = self.folder / "hub" / "model.safetensors"
+                held.parent.mkdir(exist_ok=True)
+                _ = held.write_bytes(content)
+                with mock.patch.object(fetch, "_download", return_value=[held]) as download, \
+                        mock.patch.dict(os.environ, {"HF_HOME": str(self.folder / "hub")}):
+                    self.assertEqual(fetch.main(["acme/model", "--licences", str(licences)]), code)
+                download.assert_called_once()
+                self.assertEqual(held.exists(), code == 0)  # a file that fails its check is removed
+
+        class XetDownloadError(Exception):  # huggingface_hub raises types beyond OSError
+            pass
+
+        with mock.patch.object(fetch, "_download", side_effect=XetDownloadError("the transfer broke")):
+            self.assertEqual(fetch.main(["acme/model", "--licences", str(licences)]), 1)
+
+    def test_worker_refuses_reserved_ports(self) -> None:
+        import worker
+
+        with mock.patch.object(worker, "Server") as server:
+            for reserved in (9876, 9877, 8558, 8559):
+                with self.subTest(port=reserved):
+                    self.assertEqual(worker.main(["--port", str(reserved), "--mode", "RESIDENT"]), 2)
+            server.assert_not_called()  # it never binds them
+
+    def test_launch_refuses_low_memory(self) -> None:
+        import launch
+
+        low = f"MemTotal: {60 * GIB // 1024} kB\nMemAvailable: {20 * GIB // 1024} kB\n"
+        with mock.patch.object(launch, "_meminfo", return_value=low), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            found = launch.start(port=free_port())
+        self.assertFalse(found["started"])
+        self.assertIn("16 GiB", found["reason"])
+        popen.assert_not_called()
+
+    def test_launch_starts_and_stops(self) -> None:
+        import launch
+
+        if shutil.which("systemd-run") is None or shutil.which("systemctl") is None:
+            self.skipTest("no systemd user session")
+        at = free_port()
+        plenty = f"MemTotal: {60 * GIB // 1024} kB\nMemAvailable: {40 * GIB // 1024} kB\n"
+        with mock.patch.object(launch, "_meminfo", return_value=plenty):
+            found = launch.start(port=at, mode="RESIDENT")
+        self.addCleanup(launch.stop, port=at)
+        self.assertTrue(found["started"], found)
+        self.assertEqual(found["port"], at)
+        self.assertTrue(Path(found["log"]).is_relative_to(self.labels))
+        state = client.health(port=at)
+        self.assertEqual((state["available"], state["mode"]), (True, "RESIDENT"))
+        again = launch.start(port=at)  # one already answers: it is not started twice
+        self.assertEqual((again["started"], again["running"]), (False, True))
+        self.assertTrue(launch.stop(port=at)["stopped"])
+        self.assertFalse(client.health(port=at)["available"])
+
+    def test_binds_localhost_only(self) -> None:
+        worker = self.worker("--mode", "RESIDENT")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:  # no packet is sent
+            try:
+                route.connect(("10.255.255.255", 1))
+                lan = str(route.getsockname()[0])
+            except OSError:
+                lan = "127.0.0.1"
+        if lan.startswith("127."):
+            self.skipTest("this machine has no address besides loopback")
+        with socket.socket() as attempt, self.assertRaises(OSError):
+            attempt.settimeout(2.0)
+            attempt.connect((lan, worker.port))
+        self.assertTrue(client.health(port=worker.port)["available"])
+
+    def test_gym_unloads_critic(self) -> None:
+        import gym
+        import test_gym
+        import ue
+
+        worker = self.worker("--mode", "RESIDENT")
+        front = png(self.folder, "front.png", b"front")
+        _ = client.score([{"path": front, "view": "front", "pass": "CLAY"}], ["fake"], port=worker.port)
+        self.assertEqual(client.health(port=worker.port)["loaded"], ["fake"])
+        path = test_gym.manifest(self.folder)
+        seen: list[object] = []
+
+        class Stop(Exception):
+            pass
+
+        def fake_run(_project: Path, _script: Path, **_kwargs: Any) -> ue.UERun:
+            seen.append(client.health(port=worker.port).get("loaded"))
+            raise Stop
+
+        def fake_project(path: Path, *, plugins: tuple[str, ...] = ()) -> Path:
+            _ = plugins
+            return Path(path) / "Project.uproject"
+
+        def no_build(_project: Path) -> None:
+            return None
+
+        def fake_views(_manifest: object, _views: object) -> list[gym.View]:
+            return [("front", (0.0, -1.0, 0.0), (0.0, 0.0, 1.0))]
+
+        with mock.patch.object(ue, "run_script", fake_run), mock.patch.object(ue, "make_project", fake_project), \
+                mock.patch.object(gym, "_build", no_build), mock.patch.object(gym, "_blender_views", fake_views):
+            with mock.patch.dict(os.environ, {client.PORT_VARIABLE: str(worker.port)}), self.assertRaises(Stop):
+                _ = gym.run(str(path), views=["front"], project=self.folder / "Project")
+            self.assertEqual(seen, [[]])  # unloaded before Unreal ran
+            worker.stop()
+            with mock.patch.dict(os.environ, {client.PORT_VARIABLE: str(worker.port)}), self.assertRaises(Stop):
+                _ = gym.run(str(path), views=["front"], project=self.folder / "Project")  # no worker: it goes ahead
+        self.assertEqual(len(seen), 2)
+
+
+def cast_any(value: object) -> Any:
+    return value
+
+
+def free_port() -> int:
+    """A port nothing listens on now (bound then released)."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

@@ -24,7 +24,8 @@ skeletal mesh actor in single-node mode and shot from one view at evenly spaced 
 (``strip_times``), against Blender playing the same action at the same times. Each time passes
 with an IoU of at least ``STRIP_IOU``; its shares are recorded (the turntable judges shading).
 
-``run`` holds the GPU (``agent_labels.gpu.lock("unreal")``) for the whole run, and runs inside
+``run`` holds the GPU (``agent_labels.gpu.lock("unreal")``) for the whole run, first asking the
+critic worker, if one runs, to unload its models (``../critic/client.py``), and runs inside
 Blender with the file the export came from open (it draws Blender's side); ``compare``,
 ``framing``, ``lightness`` and the lighting presets need neither Blender nor Unreal. Unreal runs as
 ``ue.run_script`` runs it: sandboxed, on the engine's own Zen server, alone (10-20 GB), with
@@ -36,6 +37,7 @@ Lighting presets are ``lighting/<name>.json`` beside this file (``lighting_prese
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import math
 import re
@@ -86,6 +88,8 @@ MOST_FRAMES = 64
 BANDS = (0.33, 0.66)
 CVARS: Mapping[str, str] = {"r.Streaming.PoolSize": "2048"}
 LIGHTING = HERE / "lighting"
+#: The critic worker's client, beside this folder in the source tree and in the install.
+CRITIC_CLIENT = HERE.parent / "critic" / "client.py"
 #: Seconds the editor waits before the first shot, for the shaders the import brings to compile.
 SHADER_WAIT = 90.0
 #: Unreal's axes for Blender's, as ``agent.export`` writes a UE5 export (its ``blender_to_engine``);
@@ -625,6 +629,23 @@ def _shoot(path: Path, manifest: Mapping[str, Any], shot_views: Sequence[View], 
     return shots, Path(editor.log)
 
 
+def _unload_critic() -> None:
+    """
+    Ask the critic worker, if one runs, to unload its models, freeing their VRAM for Unreal. Called
+    with the GPU lock held, so no score can load them again before Unreal is done. Best effort: no
+    client, no worker or a bad ``BLENDER_AGENT_CRITIC_PORT`` lets Unreal go ahead.
+    """
+    if not CRITIC_CLIENT.is_file():
+        return
+    spec = importlib.util.spec_from_file_location("agent_critic_client", CRITIC_CLIENT)
+    if spec is None or spec.loader is None:
+        return
+    critic = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(critic)
+    with contextlib.suppress(ValueError):  # a port variable that is not a port: no worker to reach
+        _ = critic.unload()
+
+
 def run(manifest_path: str, *, views: str | Sequence[str] = "TURNTABLE_8", lighting: str = "toon_default",
         project: str | Path | None = None, out: str | Path | None = None) -> dict[str, Any]:
     """
@@ -651,6 +672,7 @@ def run(manifest_path: str, *, views: str | Sequence[str] = "TURNTABLE_8", light
     shot_views = _blender_views(manifest, views)
     folder = Path(out).expanduser().resolve() if out is not None else path.parent / "gym"
     with gpu.lock("unreal"):
+        _unload_critic()
         names = [view[0] for view in shot_views]
         shots, log = _shoot(path, manifest, shot_views, sphere, preset, project, folder, names)
         if [shot["view"] for shot in shots] != names:
@@ -719,6 +741,7 @@ def strip(manifest_path: str, animation: str, *, frames: int = 8, view: str = "t
         raise ValueError(f"view must be one view, not {view!r} ({len(shot_views)} views)")
     folder = Path(out).expanduser().resolve() if out is not None else path.parent / "gym"
     with gpu.lock("unreal"):
+        _unload_critic()
         labels = [f"strip_{index:02d}" for index in range(len(times))]
         shots, log = _shoot(path, manifest, shot_views, sphere, preset, project, folder, labels,
                             {"animation": animation, "times": json.dumps(times)})

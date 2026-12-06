@@ -11,6 +11,7 @@
 # - installs the MCP server copy with API docs generated from this build
 # - copies tools/agent/unreal (the Unreal round-trip and its plugin) to ${root}/install/unreal,
 #   where agent.export.verify(..., unreal=True) finds it once the worktree is gone
+# - copies tools/agent/critic (the critic worker) to ${root}/install/critic and syncs its venv
 # - links ~/.local/bin/blender-agent
 set -euo pipefail
 
@@ -22,6 +23,7 @@ readonly install_dir="${BLENDER_AGENT_INSTALL_DIR:-${root}/install/blender-5.3-a
 readonly stock_dir="${BLENDER_AGENT_STOCK_DIR:-${HOME}/Downloads/blender-5.3.0-linux-x64/blender-5.3.0-linux-x64}"
 readonly mcp_dst="${root}/install/mcp_server"
 readonly unreal_dst="${root}/install/unreal"
+readonly critic_dst="${root}/install/critic"
 # Stock Blender MCP extension: only read, to copy its bundled user manual.
 readonly stock_mcp_dir="${BLENDER_AGENT_STOCK_MCP_DIR:-${HOME}/.config/Claude/Claude Extensions/ant.dir.gh.blender.blender-mcp}"
 
@@ -45,6 +47,7 @@ refuse_protected() {
 refuse_protected "${install_dir}" "the install directory"
 refuse_protected "${mcp_dst}" "the MCP server directory"
 refuse_protected "${unreal_dst}" "the Unreal tools directory"
+refuse_protected "${critic_dst}" "the critic worker directory"
 
 # Blender's own variables would move the user config out of portable/; the agent build ignores them.
 agent_blender=(env -u BLENDER_USER_RESOURCES -u BLENDER_USER_CONFIG -u BLENDER_USER_SCRIPTS
@@ -115,6 +118,16 @@ fi
 mkdir -p "${unreal_dst}"
 rsync -a --delete --exclude "__pycache__" --exclude "test_*.py" \
   "${src_dir}/tools/agent/unreal/" "${unreal_dst}/"
+
+# Critic worker: learned models in their own venv, never in Blender's Python. It takes a copy of
+# agent_labels (the GPU lock); the weights stay in ${root}/models (HF_HOME), outside the install,
+# so a reinstall keeps them.
+mkdir -p "${critic_dst}"
+rsync -a --delete --exclude ".venv" --exclude "__pycache__" --exclude "test_*.py" --exclude "/agent_labels" \
+  "${src_dir}/tools/agent/critic/" "${critic_dst}/"
+rsync -a --delete --exclude "__pycache__" \
+  "${src_dir}/scripts/modules/agent_labels/" "${critic_dst}/agent_labels/"
+(cd "${critic_dst}" && uv sync --quiet --locked)
 
 # The spend gate (paid-generation ledger and Claude Code hooks): installed here the first time.
 # Replacing installed gate files needs a terminal (Brandon's), so the agent cannot widen its caps.

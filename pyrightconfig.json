@@ -33,7 +33,8 @@
     "tools/agent/unreal/roundtrip_ue.py",
     "tools/agent/unreal/gym_ue.py"
   ],
-  "extraPaths": ["tools/agent/typing", "scripts/addons_core", "tests/python/agent", "tools/agent/unreal"],
+  "extraPaths": ["tools/agent/typing", "scripts/addons_core", "tests/python/agent", "tools/agent/unreal",
+                 "tools/agent/critic"],
   "stubPath": "tools/agent/stubs",
   "pythonVersion": "3.13",
 

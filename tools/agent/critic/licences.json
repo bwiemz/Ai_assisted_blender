@@ -1,0 +1,79 @@
+{
+ "format": "AGENT_CRITIC_LICENCES",
+ "version": 1,
+ "note": "fetch.py downloads a model only once Brandon has confirmed its licence (\"confirmed\": the date) and its revision, files and sha256 are pinned. Licences read 2026-12-05 from the primary sources (plan: Verified facts).",
+ "models": [
+  {
+   "id": "facebook/dinov2-base",
+   "repo": "facebook/dinov2-base",
+   "revision": null,
+   "files": [],
+   "sha256": {},
+   "licence": "apache-2.0",
+   "source_url": "https://huggingface.co/facebook/dinov2-base",
+   "verified": "2026-12-05",
+   "confirmed": null,
+   "notes": "Code and weights Apache-2.0 since 2023-08-31 (CC-BY-NC before; github.com/facebookresearch/dinov2). Base: 86.6M parameters, 346 MB. The Cell-DINO models in the same repository are non-commercial: never use them. Revision, files and sha256 are pinned at Task 134."
+  },
+  {
+   "id": "google/siglip2-base-patch16-224",
+   "repo": "google/siglip2-base-patch16-224",
+   "revision": null,
+   "files": [],
+   "sha256": {},
+   "licence": "apache-2.0",
+   "source_url": "https://huggingface.co/google/siglip2-base-patch16-224",
+   "verified": "2026-12-05",
+   "confirmed": null,
+   "notes": "The Hugging Face card is apache-2.0 and not gated. 375M parameters, 1.5 GB. Google's JAX checkpoints are CC-BY: use the Hugging Face weights only. Revision, files and sha256 are pinned at Task 134."
+  },
+  {
+   "id": "THUDM/ImageReward",
+   "repo": "THUDM/ImageReward",
+   "revision": null,
+   "files": [],
+   "sha256": {},
+   "licence": "apache-2.0",
+   "source_url": "https://huggingface.co/THUDM/ImageReward",
+   "verified": "2026-12-05",
+   "confirmed": null,
+   "notes": "ImageReward v1.0: Apache-2.0 weights; it is also Reward3D's backbone (BLIP, BSD-3). The plan's recommended aesthetics model in place of PickScore_v1 (Decision 2: Brandon chooses at Task 134). Revision, files and sha256 are pinned at Task 134."
+  },
+  {
+   "id": "yuvalkirstain/PickScore_v1",
+   "repo": "yuvalkirstain/PickScore_v1",
+   "revision": null,
+   "files": [],
+   "sha256": {},
+   "licence": "none declared for the weights (MIT covers the GitHub code only)",
+   "source_url": "https://huggingface.co/yuvalkirstain/PickScore_v1",
+   "verified": "2026-12-05",
+   "confirmed": null,
+   "notes": "The weights' card declares no licence. Fine-tuned from CLIP-H (laion/CLIP-ViT-H-14-laion2B-s32B-b79K, MIT); the Pick-a-Pic data's terms could not be read. 986M parameters, 3.9 GB. Decision 2: Brandon chooses (a) PickScore_v1 for internal QA only, (b) ImageReward instead, or (c) no aesthetics model."
+  },
+  {
+   "id": "yejunliang23/Reward3D",
+   "repo": "yejunliang23/Reward3D",
+   "revision": null,
+   "files": ["Reward3D_Scorer.pt"],
+   "sha256": {},
+   "licence": "mit",
+   "source_url": "https://huggingface.co/yejunliang23/Reward3D",
+   "verified": "2026-12-05",
+   "confirmed": null,
+   "notes": "MIT, not gated, no research-only terms found. ImageReward/BLIP backbone (Apache-2.0 / BSD-3). Input: 4 views at 224 px plus a prompt. Reward3D_Scorer.pt is 1.79 GB. Needs the bert-base-uncased tokenizer cached. Revision and sha256 are pinned at Task 134."
+  },
+  {
+   "id": "bert-base-uncased",
+   "repo": "google-bert/bert-base-uncased",
+   "revision": null,
+   "files": [],
+   "sha256": {},
+   "licence": "apache-2.0",
+   "source_url": "https://huggingface.co/google-bert/bert-base-uncased",
+   "verified": "2026-12-05",
+   "confirmed": null,
+   "notes": "The tokenizer only (vocabulary and configuration files, no weights), for Reward3D and ImageReward. Revision, files and sha256 are pinned at Task 134."
+  }
+ ]
+}

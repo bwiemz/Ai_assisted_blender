@@ -1,0 +1,27 @@
+# The critic worker's own venv (tools/agent/install.sh: uv sync in ~/BlenderAgent/install/critic).
+# Learned models run here only, never in Blender's Python or the agent package.
+[project]
+name = "blender-agent-critic"
+version = "1.0.0"
+description = "BlenderAgent's critic worker: local models scoring rendered panels, on 127.0.0.1"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "huggingface_hub>=0.30",
+    "numpy>=2.1",
+    "safetensors>=0.5",
+    # CUDA 12.8 builds: the first with Blackwell (sm_120) kernels.
+    "torch>=2.7",
+    # SigLIP 2 arrived in 4.49.
+    "transformers>=4.49",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
