@@ -44,6 +44,7 @@ __all__ = (
     "asset_of",
     "calibrate",
     "check",
+    "concept_masks",
     "record_implicit",
     "tag_asset",
 )
@@ -591,11 +592,13 @@ def _asset_for(roots: Sequence[bpy.types.Object]) -> str:
          nested={"checks": ("gate", "name", "passed", "value", "threshold", "view", "region", "detail")})
 def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kind: str, *, texture_size: int = 2048,
           character_height: float = 1.8, concept: Mapping[str, Any] | None = None,
-          thresholds: Mapping[str, Any] | None = None, origin: str | None = None) -> dict[str, Any]:
+          thresholds: Mapping[str, Any] | None = None, origin: str | None = None,
+          record: bool = True) -> dict[str, Any]:
     """
     Run Gate 1 on an asset: ``objects`` and their descendants (the meshes among them with faces
     are checked). The results go to the label store's ``gate_results`` under the asset's id: the
-    roots' ``agent_asset_id`` (:func:`tag_asset`), else a new one, which the roots are given.
+    roots' ``agent_asset_id`` (:func:`tag_asset`), else a new one, which the roots are given
+    (with ``record`` False, neither: ``asset_id`` is then None unless the roots have one).
 
     :param tier: ``T1``, ``T2`` or ``T3`` (:data:`TIERS`).
     :param kind: What the asset is (:data:`KINDS`): it picks the budget and the size rule.
@@ -611,6 +614,8 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
         ``silhouette``: the least IoU in every view and region). Without one, a threshold the
         label store holds for this tier and kind (and view and region) wins over the default.
     :param origin: Row order of arrays in ``concept``: 'TOP' or 'BOTTOM'; required when it holds any.
+    :param record: Write the results to the label store and tag the roots; False for a copy that
+        is not an asset of its own (a defect benchmark's broken copies).
     :return: ``passed`` (no check failed: one that could not measure, ``passed`` None, does not
         fail), ``tier``, ``kind``, ``checks`` (``{"gate": "G1", "name", "passed", "value",
         "threshold", "view", "region", "detail"}`` each), ``advisory`` (learned scores: none yet)
@@ -624,6 +629,8 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
     size = whole(texture_size, "texture_size", low=1)
     tallest = number(character_height, "character_height", low=0.0, above=True)
     concepts = _concepts(concept, origin)
+    if not isinstance(cast(object, record), bool):
+        raise TypeError(f"record must be true or false, not {shown(record)}")
     meshes = _meshes(every)
     conn = agent_labels.connect()
     try:
@@ -661,13 +668,16 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
             low, high = budget
             checks.append(_entry("triangles", low <= triangles <= high, triangles, [low, high]))
         checks += outlines
-        asset = _asset_for(roots)
-        _ = agent_labels.add_asset(conn, asset, name=", ".join(r.name for r in roots), source="blender", tier=level,
-                                   kind=sort)
-        _ = agent_labels.add_gate_results(conn, asset, [_store_row(c) for c in checks])
+        if record:
+            asset: str | None = _asset_for(roots)
+            _ = agent_labels.add_asset(conn, asset, name=", ".join(r.name for r in roots), source="blender", tier=level,
+                                       kind=sort)
+            _ = agent_labels.add_gate_results(conn, asset, [_store_row(c) for c in checks])
+        else:
+            asset = next((str(r["agent_asset_id"]) for r in roots if r.get("agent_asset_id")), None)
     finally:
         conn.close()
-    for root in roots:
+    for root in roots if record else ():
         if not root.get("agent_asset_id") and root.library is None:  # a linked object takes no property
             root["agent_asset_id"] = asset
     return {"passed": all(c["passed"] is not False for c in checks), "tier": level, "kind": sort, "checks": checks,
@@ -748,6 +758,33 @@ def calibrate(reports: Sequence[Mapping[str, Any]], *, quantile: float = 0.05, m
     finally:
         conn.close()
     return {"thresholds": rows, "n": len(given)}
+
+
+def concept_masks(objects: bpy.types.Object | Sequence[bpy.types.Object],
+                  views: Sequence[str] = ("front", "right", "back")) -> dict[str, dict[str, Mask]]:
+    """
+    The asset's own silhouettes as a concept for :func:`check`: per view, each region's pixels
+    (:data:`REGIONS`), top row first (``origin="TOP"``), drawn as the silhouette check draws them.
+    A good asset's, to measure a changed copy against (the defect benchmark does). The scene is
+    not changed.
+
+    :param views: The views (``"side"`` means ``"right"``).
+    :raises ValueError: For an unknown view, or objects holding no mesh with faces.
+    """
+    every, _roots = _asset_objects(objects)
+    meshes = [obj for obj in _meshes(every) if isinstance(obj.data, bpy.types.Mesh) and len(obj.data.polygons)]
+    if not meshes:
+        raise ValueError(f"objects: {', '.join(repr(o.name) for o in every)} have no faces to draw")
+    if isinstance(views, str) or not isinstance(cast(object, views), Sequence):
+        raise TypeError(f"views must be a list of view names, not {shown(views)}")
+    found: dict[str, dict[str, Mask]] = {}
+    with ExitStack() as cleanup:
+        for obj in meshes:
+            _ = outline_off(obj, cleanup)
+        for view in views:
+            name = _view_name(view)
+            found[name] = _regions(_buffer(meshes, name, 0.0, _SILHOUETTE_SIZE, (PART_ATTRIBUTE,)))
+    return found
 
 
 def asset_of(objects: bpy.types.Object | Sequence[bpy.types.Object]) -> str:

@@ -28,6 +28,7 @@ __all__ = (
     "TAGS",
     "VERDICTS",
     "add_asset",
+    "add_calibration",
     "add_gate_results",
     "add_label",
     "add_pair",
@@ -342,6 +343,36 @@ def add_gate_results(conn: sqlite3.Connection, asset: str, results: Iterable[Map
     conn.executemany("INSERT INTO gate_results (asset_id, gate, \"check\", view, region, value, threshold, passed, "
                      "advisory, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
     return len(rows)
+
+
+def add_calibration(conn: sqlite3.Connection, gate: str, model: str, threshold: float, *, catch_rate: float,
+                    false_reject: float, n_good: int, n_bad: int) -> int:
+    """
+    Record a learned model's calibration against the defect benchmark. Once a model has a row,
+    the critic worker stops marking its scores advisory.
+
+    :param gate: The gate it serves (``G2c``, ``G4``…).
+    :param model: The critic worker's model name.
+    :param threshold: The score past which an asset is flagged.
+    :param catch_rate: The share of broken copies flagged at ``threshold``, 0 to 1.
+    :param false_reject: The share of good assets flagged at ``threshold``, 0 to 1.
+    :param n_good: Good assets measured.
+    :param n_bad: Broken copies measured.
+    :returns: The row's id.
+    """
+    rates = [_number(catch_rate, "catch_rate"), _number(false_reject, "false_reject")]
+    for name, rate in zip(("catch_rate", "false_reject"), rates, strict=True):
+        if not 0.0 <= rate <= 1.0:
+            raise ValueError(f"{name} must be from 0 to 1, not {rate!r}")
+    counts = [_whole(n_good, "n_good"), _whole(n_bad, "n_bad")]
+    for name, count in zip(("n_good", "n_bad"), counts, strict=True):
+        if count < 0:
+            raise ValueError(f"{name} must be at least 0, not {count}")
+    cursor = conn.execute("INSERT INTO calibration (gate, model, threshold, catch_rate, false_reject, n_good, n_bad, "
+                          "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                          (_text(gate, "gate"), _text(model, "model"), _number(threshold, "threshold"), *rates,
+                           *counts, _now()))
+    return int(cursor.lastrowid or 0)
 
 
 def set_threshold(conn: sqlite3.Connection, gate: str, check: str, value: float, *, tier: str = "",

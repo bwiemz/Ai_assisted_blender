@@ -1,0 +1,308 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# (tmp, folder and old are set in setUp, as unittest does)
+# pyright: reportUninitializedInstanceVariable=false
+
+"""Deliberate defects (agent.defects) and the defect benchmark that measures each gate against them."""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, cast, override
+
+import agent_labels
+import bmesh
+import bpy
+import numpy as np
+import numpy.typing as npt
+from agent import checkpoint, defects, gate, parts
+from mathutils import Matrix
+
+TOOLS = Path(__file__).resolve().parents[3] / "tools" / "agent"
+
+
+def lidded_box(name: str = "Box") -> bpy.types.Object:
+    """
+    A cube cut 3 times along each edge: its top and the top row of its sides the part ``lid``
+    (so the rim's sharp edges lie inside it), the rest ``box``, one material on all, the rim's
+    edges marked sharp and creased.
+    """
+    bm = bmesh.new()
+    mesh = bpy.data.meshes.new(name)
+    try:
+        _ = bmesh.ops.create_cube(bm, size=1.0)
+        _ = bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=3, use_grid_fill=True)
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    scene = bpy.context.scene
+    assert scene is not None
+    scene.collection.objects.link(obj)
+    centres = np.zeros(len(mesh.polygons) * 3)
+    mesh.polygons.foreach_get("center", centres)
+    top = centres.reshape(-1, 3)[:, 2] > 0.25
+    _ = parts.assign(obj, ["lid" if up else "box" for up in top])
+    material = bpy.data.materials.new(f"{name}Paint")
+    material.use_nodes = True
+    mesh.materials.append(material)
+    sharp = cast(Any, mesh.attributes.new("sharp_edge", 'BOOLEAN', 'EDGE'))
+    crease = cast(Any, mesh.attributes.new("crease_edge", 'FLOAT', 'EDGE'))
+    for edge in mesh.edges:
+        ends = [mesh.vertices[v].co for v in cast(Any, edge.vertices)]
+        rim = all(abs(co.z - 0.5) < 1e-6 and max(abs(co.x), abs(co.y)) > 0.5 - 1e-6 for co in ends)
+        sharp.data[edge.index].value = rim
+        crease.data[edge.index].value = 1.0 if rim else 0.0
+    bpy.context.view_layer.update()
+    return obj
+
+
+def mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    return mesh
+
+
+def corners(obj: bpy.types.Object) -> npt.NDArray[np.float64]:
+    """Each face corner's position, in corner order."""
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    co = np.zeros(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", co)
+    verts = np.zeros(len(mesh.loops), np.int64)
+    mesh.loops.foreach_get("vertex_index", verts)
+    return co.reshape(-1, 3)[verts]
+
+
+def face_state(obj: bpy.types.Object, faces: npt.NDArray[np.int64]) -> bytes:
+    """The bytes of ``faces``' corner positions and material indices."""
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    starts = np.zeros(len(mesh.polygons), np.int64)
+    mesh.polygons.foreach_get("loop_start", starts)
+    sizes = np.zeros(len(mesh.polygons), np.int64)
+    mesh.polygons.foreach_get("loop_total", sizes)
+    index = np.zeros(len(mesh.polygons), np.int64)
+    mesh.polygons.foreach_get("material_index", index)
+    every = corners(obj)
+    rows = np.concatenate([np.arange(int(starts[f]), int(starts[f] + sizes[f])) for f in faces])
+    return every[rows].tobytes() + index[faces].tobytes()
+
+
+def figure(arm: bool) -> list[bpy.types.Object]:
+    """A body box with a hair cap (part ``hair_top``) on top, and an arm held out when ``arm``."""
+    made: list[bpy.types.Object] = []
+    for name, size, centre, part in (("Body", (0.4, 0.3, 1.5), (0.0, 0.0, 0.75), None),
+                                     ("Hair", (0.36, 0.36, 0.25), (0.0, 0.0, 1.625), "hair_top"),
+                                     *((("Arm", (0.3, 0.1, 0.1), (0.35, -0.25, 1.0), None),) if arm else ())):
+        bm = bmesh.new()
+        mesh = bpy.data.meshes.new(name)
+        try:
+            _ = bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.LocRotScale(centre, None, size))
+            bm.to_mesh(mesh)
+        finally:
+            bm.free()
+        obj = bpy.data.objects.new(name, mesh)
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.collection.objects.link(obj)
+        if part is not None:
+            _ = parts.assign(obj, [part] * len(mesh.polygons))
+        made.append(obj)
+    bpy.context.view_layer.update()
+    return made
+
+
+class DefectsTest(unittest.TestCase):
+    tmp: tempfile.TemporaryDirectory[str]
+    folder: Path
+    old: str | None
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+        self.old = os.environ.get("BLENDER_AGENT_LABELS")
+        os.environ["BLENDER_AGENT_LABELS"] = str(self.folder / "labels")
+
+    @override
+    def tearDown(self) -> None:
+        checkpoint.clear()
+        if self.old is None:
+            os.environ.pop("BLENDER_AGENT_LABELS", None)
+        else:
+            os.environ["BLENDER_AGENT_LABELS"] = self.old
+        self.tmp.cleanup()
+
+    def test_inject_each(self) -> None:
+        box = lidded_box()
+        lid, rest = parts.faces_of(box, "lid"), parts.faces_of(box, "box")
+        good = checkpoint.push("good")
+        for defect in defects.DEFECTS:
+            with self.subTest(defect=defect):
+                checkpoint.restore(good)
+                box = bpy.data.objects["Box"]
+                before_lid, before_rest = face_state(box, lid), face_state(box, rest)
+                paint = bpy.data.materials["BoxPaint"]
+                found = defects.inject(box, defect, part="lid", seed=1)
+                self.assertEqual((found["defect"], found["part"], found["faces"]), (defect, "lid", len(lid)))
+                self.assertEqual(face_state(box, rest), before_rest)  # the other part, byte for byte
+                self.assertNotEqual(face_state(box, lid), before_lid)
+                self.assertIs(bpy.data.materials["BoxPaint"], paint)  # the shared material is left alone
+                self.assertIs(mesh_of(box).materials[0], paint)
+                again = face_state(box, lid)
+                checkpoint.restore(good)
+                box = bpy.data.objects["Box"]
+                _ = defects.inject(box, defect, part="lid", seed=1)
+                self.assertEqual(face_state(box, lid), again)  # reproducible by seed
+        checkpoint.restore(good)
+        box = bpy.data.objects["Box"]
+        _ = defects.inject(box, "lumpy", part="lid", seed=1)
+        one = face_state(box, lid)
+        checkpoint.restore(good)
+        box = bpy.data.objects["Box"]
+        _ = defects.inject(box, "lumpy", part="lid", seed=2)
+        self.assertNotEqual(face_state(box, lid), one)  # another seed, other lumps
+        checkpoint.restore(good)
+        box = bpy.data.objects["Box"]
+        found = defects.inject(box, "melted_edges", part="lid")
+        mesh = box.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertGreater(found["params"]["edges"], 0)
+        self.assertFalse(any(item.value for item in cast(Any, mesh.attributes["sharp_edge"]).data))  # marks cleared
+        self.assertEqual(max(item.value for item in cast(Any, mesh.attributes["crease_edge"]).data), 0.0)
+        checkpoint.restore(good)
+        box = bpy.data.objects["Box"]
+        found = defects.inject(box, "plastic", part="lid")
+        own = {mesh_of(box).materials[i] for i in np.unique([mesh_of(box).polygons[f].material_index for f in lid])}
+        self.assertNotIn(bpy.data.materials["BoxPaint"], own)
+        bsdf = next(node for node in next(iter(own)).node_tree.nodes if node.type == 'BSDF_PRINCIPLED')
+        self.assertAlmostEqual(bsdf.inputs["Roughness"].default_value, 0.05)
+        self.assertAlmostEqual(bsdf.inputs["Specular IOR Level"].default_value, 1.0)
+        checkpoint.restore(good)
+        box = bpy.data.objects["Box"]
+        whole = defects.inject(box, "proportion_drift", strength=0.5)  # the whole object
+        self.assertEqual((whole["part"], whole["faces"]), (None, len(mesh_of(box).polygons)))
+        self.assertAlmostEqual(whole["params"]["scale"], 1.1)
+
+    def test_inject_refuses_unknown(self) -> None:
+        box = lidded_box()
+        before = face_state(box, np.arange(len(mesh_of(box).polygons)))
+        for args, kwargs, error, word in ((("dented",), {}, ValueError, "defect"),
+                                          ((3,), {}, TypeError, "defect"),
+                                          (("lumpy",), {"part": "handle"}, ValueError, "part"),
+                                          (("lumpy",), {"strength": 0.0}, ValueError, "strength"),
+                                          (("lumpy",), {"strength": 2.5}, ValueError, "strength"),
+                                          (("lumpy",), {"seed": -1}, ValueError, "seed")):
+            with self.subTest(args=args, kwargs=kwargs), self.assertRaisesRegex(error, word):
+                _ = defects.inject(box, *args, **kwargs)  # pyright: ignore[reportArgumentType] (wrong on purpose)
+        with self.assertRaisesRegex(TypeError, "obj"):
+            _ = defects.inject(bpy.data.objects.new("Empty", None), "lumpy")
+        flat = bpy.data.objects.new("Flat", bpy.data.meshes.new("Flat"))
+        mesh_of(flat).from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+        with self.assertRaisesRegex(ValueError, "40"):
+            _ = defects.inject(flat, "melted_edges")  # no edge to melt
+        self.assertEqual(face_state(box, np.arange(len(mesh_of(box).polygons))), before)  # refused: unchanged
+
+    def test_pick_threshold(self) -> None:
+        good = [0.1, 0.2, 0.3, 0.25, 0.15] * 4  # 20 good assets
+        bad = [0.9, 0.8, 0.35, 0.05, 0.6]
+        picked = defects.pick_threshold(good, bad, worst="max")
+        assert picked is not None
+        self.assertEqual((picked["false_reject"], picked["catch_rate"]), (0.0, 0.8))  # 0.05 hides among the good
+        self.assertGreater(picked["threshold"], 0.3)
+        self.assertLess(picked["threshold"], 0.35)
+        self.assertEqual((picked["n_good"], picked["n_bad"]), (20, 5))
+        lower = defects.pick_threshold([-value for value in good], [-value for value in bad], worst="min")
+        assert lower is not None
+        self.assertEqual(lower["catch_rate"], 0.8)
+        with self.assertRaisesRegex(ValueError, "worst"):
+            _ = defects.pick_threshold(good, bad, worst="up")
+        self.assertIsNone(defects.pick_threshold([], bad, worst="max"))
+
+    def test_benchmark_small(self) -> None:
+        sys.path.insert(0, str(TOOLS))
+        try:
+            import bench_defects  # pyright: ignore[reportMissingImports] (tools/agent, put on the path above)
+        finally:
+            sys.path.remove(str(TOOLS))
+        listed = []
+        for arm in (False, True):
+            _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+            _ = figure(arm)
+            blend = self.folder / f"figure{int(arm)}.blend"
+            _ = bpy.ops.wm.save_as_mainfile(filepath=str(blend))
+            listed.append({"blend": str(blend), "objects": ["Body", "Hair", *(["Arm"] if arm else [])], "tier": "T3",
+                           "kind": "prop", "inject": {"object": "Body"}})
+        assets = self.folder / "assets.json"
+        _ = assets.write_text(json.dumps({"assets": listed}), encoding="utf-8")
+        out = self.folder / "bench"
+        report = bench_defects.run(assets, out, strengths=(1.0,), seeds=1, critic_port=bench_defects.NO_CRITIC)
+        self.assertEqual((report["variants"], report["good"]), (10, 2))
+        g1 = report["gates"]["G1"]
+        self.assertIs(g1["ran"], True)
+        self.assertEqual(g1["by_defect"]["proportion_drift"], 1.0)  # against the good asset's own silhouettes
+        self.assertEqual(g1["false_reject"], 0.0)
+        for name in ("G1", "G2c", "G3", "G4"):
+            with self.subTest(gate=name):
+                self.assertTrue({"ran", "catch_rate", "false_reject"} <= set(report["gates"][name]))
+        self.assertIs(report["gates"]["G2c"]["ran"], False)  # no critic worker
+        self.assertIs(report["gates"]["G3"]["ran"], False)  # packets written, no answers yet
+        self.assertTrue((out / "bench_defects.json").is_file())
+        self.assertTrue((out / "bench_defects.md").is_file())
+        conn = agent_labels.connect()
+        try:  # a benchmark's broken copies are not assets: nothing recorded
+            self.assertEqual(conn.execute("SELECT count(*) FROM gate_results").fetchone()[0], 0)
+        finally:
+            conn.close()
+        # G3 from answers: a flaw named on every broken copy, none on the good ones.
+        packets = json.loads((out / "G3" / "packets.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(packets), 12)
+        answers = {}
+        for key, packet in packets.items():
+            held = json.loads(Path(packet).read_text(encoding="utf-8"))
+            sound = {q["id"]: next(r.passing for r in bench_defects.RUBRIC if r.id == q["id"]) for q in held["questions"]}
+            flaw = [] if key.endswith("/good") else [{"part": held["parts"][0], "defect": "lumpy", "severity": 2}]
+            answers[key] = {"answers": sound, "critique": flaw}
+        sheet = self.folder / "G3.json"
+        _ = sheet.write_text(json.dumps(answers), encoding="utf-8")
+        report = bench_defects.run(assets, out, strengths=(1.0,), seeds=1, critic_port=bench_defects.NO_CRITIC,
+                                   answers=sheet)
+        g3 = report["gates"]["G3"]
+        self.assertEqual((g3["ran"], g3["catch_rate"], g3["false_reject"]), (True, 1.0, 0.0))
+
+    def test_concept_masks_pass(self) -> None:
+        body, hair = figure(False)
+        concept = gate.concept_masks([body, hair])
+        self.assertEqual(set(concept), {"front", "right", "back"})
+        self.assertEqual(set(concept["front"]), {"all", "hair", "body"})
+        result = gate.check([body, hair], "T3", "prop", concept=concept, origin="TOP", record=False)
+        self.assertTrue(result["passed"], [c for c in result["checks"] if c["passed"] is False])
+        self.assertNotIn("agent_asset_id", body.keys())  # not recorded: not tagged either
+        conn = agent_labels.connect()
+        try:
+            self.assertEqual(conn.execute("SELECT count(*) FROM gate_results").fetchone()[0], 0)
+        finally:
+            conn.close()
+
+    def test_calibration_rows(self) -> None:
+        conn = agent_labels.connect()
+        try:
+            row = agent_labels.add_calibration(conn, "G2c", "dino", 0.32, catch_rate=0.8, false_reject=0.0,
+                                               n_good=20, n_bad=5)
+            found = tuple(conn.execute("SELECT gate, model, threshold, catch_rate, false_reject, n_good, n_bad "
+                                       "FROM calibration WHERE id = ?", (row,)).fetchone())
+        finally:
+            conn.close()
+        self.assertEqual(found, ("G2c", "dino", 0.32, 0.8, 0.0, 20, 5))
+
+
+if __name__ == "__main__":
+    unittest.main()

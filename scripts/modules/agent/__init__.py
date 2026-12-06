@@ -59,6 +59,8 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``gate``        Gate 1: an asset's deterministic checks per tier and kind (health, scale, UVs, size, budget)
 - ``critique``    Gate 3: rubric packets for a vision-model critic, fixed-JSON critiques, pairwise judging in
                   both orders, round-robin ranking
+- ``defects``     deliberate defects (lumpy, melted edges, proportion drift, inconsistent back, plastic) for
+                  the defect benchmark, and picking a learned gate's threshold
 - ``kit``         modular building kits: pieces made to one grid, checked against it, assembled cell by cell
 - ``building``    buildings: facades from a split grammar in a style, whole buildings on a footprint,
                   interior cards, floor plans
@@ -106,6 +108,7 @@ if TYPE_CHECKING:
     from . import city as city
     from . import critique as critique
     from . import decals as decals
+    from . import defects as defects
     from . import dense as dense
     from . import dressing as dressing
     from . import export as export
@@ -220,6 +223,7 @@ SUBMODULES: tuple[str, ...] = (
     "parts",
     "gate",
     "critique",
+    "defects",
 )
 
 
