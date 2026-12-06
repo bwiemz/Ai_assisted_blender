@@ -154,7 +154,7 @@ SKELETAL_GOT: dict[str, Any] = {
     "collision": None,
     "physics": {"asset": f"{_GAME}SK_Hero_PhysicsAsset.SK_Hero_PhysicsAsset",
                 "bodies": [{"bone": "pelvis", "shapes": {"BOX": 0, "SPHERE": 0, "CAPSULE": 1, "CONVEX": 0}}]},
-    "animations": {"Slash": {"path": f"{_GAME}Animations/A_Slash", "keys": 25, "root_motion": False,
+    "animations": {"Slash": {"path": f"{_GAME}Animations/A_Slash", "keys": 25, "root_motion": False, "size": 1.0,
                              "notifies": [{"class": "AnimNotify_PlayMontageNotify", "name": "ev:sfx", "time": 0.3,
                                            "duration": 0.0},
                                           {"class": "AnimNotify_PlayMontageNotifyWindow", "name": "cancel:Slash",
@@ -266,6 +266,8 @@ class RoundtripCompareTest(unittest.TestCase):
             "materials.MI_Hero.BaseColor": lambda g: g["materials"]["instances"]["MI_Hero"]["textures"].update(BaseColor=None),
             "animations.Slash.notifies": lambda g: g["animations"]["Slash"]["notifies"].pop(),
             "animations.Slash.keys": lambda g: g["animations"]["Slash"].update(keys=24),
+            # Unreal playing it at 1/100 of the skeleton's size (the import's offset missing).
+            "animations.Slash.size": lambda g: g["animations"]["Slash"].update(size=0.01),
             "lods[1].morph_targets": lambda g: g["lods"][1].update(morph_targets=[]),
             "bones.count": lambda g: g["bones"].update(count=4),
             "sockets.Grip.bone": lambda g: g["sockets"][0].update(bone="spine"),

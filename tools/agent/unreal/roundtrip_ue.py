@@ -200,6 +200,25 @@ def named_after(paths, stem, others):
     return exact + takes
 
 
+def pose_size(sequence):
+    """The size ``sequence`` plays at, against its skeleton's: at its start, the median of its
+    bones' world scales (each the mean of its axes) over the reference pose's. 1 when the import
+    put the reference pose's root offset on its root keys, 1/100 when not (see the import
+    script's animation options)."""
+    poses = unreal.AnimPoseExtensions
+    pose = poses.get_anim_pose_at_time(sequence, 0.0, unreal.AnimPoseEvaluationOptions())
+    world = unreal.AnimPoseSpaces.WORLD
+    ratios = []
+    for bone in poses.get_bone_names(pose):
+        posed = poses.get_bone_pose(pose, bone, world).scale3d
+        rest = poses.get_ref_bone_pose(pose, bone, world).scale3d
+        size = (abs(rest.x) + abs(rest.y) + abs(rest.z)) / 3.0
+        if size > 0.0:
+            ratios.append((abs(posed.x) + abs(posed.y) + abs(posed.z)) / 3.0 / size)
+    ratios.sort()
+    return ratios[len(ratios) // 2] if ratios else None
+
+
 def read_animations(destination, manifest):
     """Each of the manifest's animations as imported: the sequence in ``<destination>/Animations``
     named after its file (Unreal may add the take's name)."""
@@ -218,7 +237,7 @@ def read_animations(destination, manifest):
         found[animation["action"]] = {"path": named[0], "keys": unreal.AnimationLibrary.get_num_keys(sequence),
                                       "length": sequence.get_play_length(),
                                       "root_motion": bool(sequence.get_editor_property("enable_root_motion")),
-                                      "notifies": read_notifies(sequence)}
+                                      "size": pose_size(sequence), "notifies": read_notifies(sequence)}
     return found
 
 

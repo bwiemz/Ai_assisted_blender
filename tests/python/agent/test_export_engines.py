@@ -853,6 +853,29 @@ class ExportEnginesTest(unittest.TestCase):
                 data = ui.values["static_mesh_import_data"]
                 self.assertIs(data.values["auto_generate_collision"], wanted)
 
+    def test_ue_script_plays_animations_at_the_skeleton_size(self) -> None:
+        """Unreal drops a Blender FBX's top-level node named Armature from the skeleton, baking its
+        transform (the export's unit scale) into the reference pose's root bone, but keeps the
+        animation's root keys relative to it: the script gives the animation import that scale as
+        its uniform scale. The mesh import gets none, nor does an animation whose node Unreal
+        keeps as the root bone (UE_ROOT)."""
+        manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
+        text = (self.folder / "ue" / manifest["script"]).read_text()
+        kinds = SimpleNamespace(FBXIT_SKELETAL_MESH=2, FBXIT_ANIMATION=3)
+        for node, kind, wanted in (("Armature", "animation", 100.0), (export.UE_ROOT, "animation", None),
+                                   ("Armature", "skeletal", None)):
+            with self.subTest(node=node, kind=kind):
+                scope = script_functions(text, "_fbx_options")
+                scope["unreal"] = SimpleNamespace(
+                    FbxImportUI=Properties, FBXImportType=kinds,
+                    FBXNormalImportMethod=SimpleNamespace(FBXNIM_IMPORT_NORMALS_AND_TANGENTS=2),
+                    FBXAnimationLengthImportType=SimpleNamespace(FBXALIT_EXPORTED_TIME=0))
+                scope["MANIFEST"] = {"units": {"per_meter": 100.0}, "collision": [],
+                                     "files": [{"role": "mesh", "armature_node": node}]}
+                ui = scope["_fbx_options"](kind, "SK_Hero_Skeleton")
+                data = ui.values["anim_sequence_import_data" if kind == "animation" else "skeletal_mesh_import_data"]
+                self.assertEqual(data.values.get("import_uniform_scale"), wanted)
+
     def test_ue_script_makes_the_physics_asset(self) -> None:
         """Interchange's reading of the FBX options never makes a physics asset: the script makes
         the one the FBX importer did (<mesh>_PhysicsAsset), unless the mesh has one already."""

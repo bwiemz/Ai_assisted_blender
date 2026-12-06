@@ -138,6 +138,14 @@ def _fbx_options(kind, skeleton=None):
         ui.set_editor_property("mesh_type_to_import", unreal.FBXImportType.FBXIT_ANIMATION)
         data = ui.get_editor_property("anim_sequence_import_data")
         data.set_editor_property("animation_length", unreal.FBXAnimationLengthImportType.FBXALIT_EXPORTED_TIME)
+        # Unreal drops a Blender file's top-level node named Armature from the skeleton, baking its
+        # transform (the export's unit scale) into the reference pose's root bone, but keeps the
+        # animation's root keys relative to it: they would play at 1/per_meter of the skeleton's
+        # size. The import's offset puts the node's scale back on them. A node Unreal keeps
+        # (UE_ROOT) is a bone of the animation too, and needs none.
+        mesh_file = next((entry for entry in MANIFEST["files"] if entry["role"] == "mesh"), {})
+        if str(mesh_file.get("armature_node") or "").lower() == "armature":
+            data.set_editor_property("import_uniform_scale", float(MANIFEST["units"]["per_meter"]))
     return ui
 
 

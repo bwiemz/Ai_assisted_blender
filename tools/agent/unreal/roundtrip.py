@@ -32,7 +32,9 @@ What is compared (``expected`` gives each, ``roundtrip_ue.py`` reads each back t
   shapes. Unreal 5.9's Python cannot shape physics bodies, so the import keeps the asset Unreal
   makes: bodies other than the JSON's are a note (``notes``), not a mismatch.
 - ``animations``, by action: imported, with its frame count, root motion and notifies (class,
-  name, time and duration from its events file, within ``EVENT_TOLERANCE`` seconds).
+  name, time and duration from its events file, within ``EVENT_TOLERANCE`` seconds), playing at
+  the skeleton's size: at its start, the median of its bones' world scales over the reference
+  pose's is 1 (within ``POSE_SIZE_TOLERANCE``).
 - ``lightmap``, for a static export with its own lightmap UVs: Unreal's channel and resolution
   are the manifest's and no LOD generates lightmap UVs.
 - ``springs``: ``DA_<name>_Springs`` holds the springs JSON's chains and colliders.
@@ -79,6 +81,9 @@ SIZE_TOLERANCE = 1e-4
 VALUE_TOLERANCE = 1e-4
 #: Seconds a notify's time or duration may be from the events file's.
 EVENT_TOLERANCE = 2e-3
+#: How far an animation's size may be from the skeleton's: the median of its bones' world scales
+#: at its start over the reference pose's (a 1/100 size is the import's offset missing).
+POSE_SIZE_TOLERANCE = 0.05
 #: Montage Notify and Montage Notify Window: the classes the import gives events and windows.
 NOTIFY_CLASSES = ("AnimNotify_PlayMontageNotify", "AnimNotify_PlayMontageNotifyWindow")
 #: Simple collision shapes, as the manifest names them.
@@ -125,7 +130,7 @@ def expected(manifest_path: str | Path) -> dict[str, Any]:
         ``triangles``, ``bounds``, ``morph_targets`` and ``screen_size``; None where the manifest
         does not say), ``bones``, ``sockets`` (by name: ``bone``, ``location``), ``materials``,
         ``collision`` (by shape), ``physics``, ``animations`` (by action: ``keys``,
-        ``root_motion``, ``notifies``), ``lightmap`` and ``springs``: None where there is nothing
+        ``root_motion``, ``size`` (1), ``notifies``), ``lightmap`` and ``springs``: None where there is nothing
         to compare.
     :raises TypeError: For a ``manifest_path`` that is not a path.
     :raises ValueError: For a file that is not an export manifest, one not for UE5 or without its
@@ -231,7 +236,7 @@ def _expected(manifest: Mapping[str, Any], folder: Path) -> dict[str, Any]:
             notifies.sort(key=lambda n: (n["time"], n["name"]))
         animations[str(animation["action"])] = {"keys": int(animation["frames"]),
                                                 "root_motion": bool(animation.get("root_motion")),
-                                                "notifies": notifies}
+                                                "size": 1.0, "notifies": notifies}
     lightmap: dict[str, Any] | None = None
     if kind == "static" and manifest.get("lightmap"):
         held_map = cast(dict[str, Any], manifest["lightmap"])
@@ -452,6 +457,10 @@ def _compare_animations(want: Mapping[str, Any], got: Mapping[str, Any], verdict
             verdict.differ(f"{at}.keys", animation["keys"], held.get("keys"))
         if bool(held.get("root_motion")) is not animation["root_motion"]:
             verdict.differ(f"{at}.root_motion", animation["root_motion"], held.get("root_motion"))
+        size = held.get("size")
+        if not (isinstance(size, (int, float)) and not isinstance(size, bool) and math.isfinite(float(size))
+                and abs(float(size) - animation["size"]) <= POSE_SIZE_TOLERANCE):
+            verdict.differ(f"{at}.size", animation["size"], size)
         notifies = cast(list[dict[str, Any]], animation["notifies"])
         found = cast(list[dict[str, Any]], held.get("notifies") or [])
         same = len(found) == len(notifies) and all(
