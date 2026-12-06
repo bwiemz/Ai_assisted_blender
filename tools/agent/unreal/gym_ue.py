@@ -9,13 +9,18 @@ orthographic camera, lit under a lighting preset, then with every material slot 
 to ``M_AgentMask`` (unlit white) on black; write where the shots are.
 
 Arguments (``AGENT_UE_ARG_<NAME>``): ``script`` and ``manifest`` (the export's); ``out`` (the JSON
-this writes: ``format`` ``AGENT_GYM_UE``, ``shots`` (per view ``view``, ``lit`` and ``mask``, PNG
-paths) and ``error``); ``shots`` (the folder for the PNGs); ``views`` (JSON: per view ``view``,
-``direction`` toward the camera and ``up``, in Unreal's axes); ``centre`` (JSON) and ``radius``
-(centimetres: the sphere to frame); ``size`` (pixels a side); ``lighting`` (the preset, JSON, as
-``gym.lighting_preset`` gives it); ``wait`` (seconds before the first shot, for the import's
-shaders to compile). Each camera sits on its direction at twice the radius from the centre and
-sees ``ORTHO_SCALE`` radii to each side, as ``agent.snapshot`` frames a view.
+this writes: ``format`` ``AGENT_GYM_UE``, ``shots`` (per shot ``view``, ``time`` (None but for a
+strip), ``lit`` and ``mask``, PNG paths) and ``error``); ``shots`` (the folder for the PNGs);
+``views`` (JSON: per view ``view``, ``direction`` toward the camera and ``up``, in Unreal's axes);
+``centre`` (JSON) and ``radius`` (centimetres: the sphere to frame); ``size`` (pixels a side);
+``lighting`` (the preset, JSON, as ``gym.lighting_preset`` gives it); ``wait`` (seconds before the
+first shot, for the import's shaders to compile). Each camera sits on its direction at twice the
+radius from the centre and sees ``ORTHO_SCALE`` radii to each side, as ``agent.snapshot`` frames a
+view.
+
+For a contact strip (``gym.strip``), also ``animation`` (the manifest's action) and ``times``
+(JSON, seconds): the one view is shot at each time of the action's sequence, played on the
+skeletal mesh actor in single-node mode, not playing, at that position.
 
 The level's directional lights are replaced by the preset's sun; an unbound post-process volume
 holds the preset's settings. The meshes show their first LOD whatever their size on screen, as
@@ -62,7 +67,7 @@ def needed(name):
     return value
 
 
-# run_file and find_mesh are roundtrip_ue.py's: that file runs its round-trip when loaded.
+# run_file, find_mesh and named_after are roundtrip_ue.py's: that file runs its round-trip when loaded.
 def run_file(path):
     """Run a Python file as the editor's console would; its globals."""
     namespace = {"__file__": str(path), "__name__": "__agent_import__"}
@@ -134,6 +139,44 @@ def camera(view, centre, radius):
     return shot
 
 
+def named_after(paths, stem, others):
+    """The ``paths`` named after a file's stem: the one of that very name first, then those Unreal
+    named with a take's name added (``<stem>_<take>``) that no longer stem among ``others`` names
+    (A_Walk_Fast is not a take of A_Walk)."""
+    longer = [other for other in others if other != stem and other.startswith(stem + "_")]
+    exact = [p for p in paths if p.rsplit("/", 1)[-1] == stem]
+    takes = sorted(p for p in paths if (leaf := p.rsplit("/", 1)[-1]).startswith(stem + "_")
+                   and not any(leaf == o or leaf.startswith(o + "_") for o in longer))
+    return exact + takes
+
+
+def sequence_of(manifest, action, destination):
+    """The imported sequence of the manifest's ``action``: in ``<DESTINATION>/Animations``, named
+    after its file (Unreal may add the take's name), as ``roundtrip_ue.read_animations`` finds it."""
+    animations = manifest.get("animations", [])
+    entry = next((a for a in animations if a["action"] == action), None)
+    if entry is None:
+        raise RuntimeError(f"the manifest has no animation {action!r}")
+    folder = f"{destination}/Animations"
+    paths = [p.split(".")[0] for p in unreal.EditorAssetLibrary.list_assets(folder, recursive=False)]
+    stems = [Path(a["file"]).stem for a in animations]
+    named = named_after(paths, Path(entry["file"]).stem, stems)
+    sequence = unreal.load_asset(named[0]) if named else None
+    if isinstance(sequence, unreal.AnimSequence):
+        return sequence
+    raise RuntimeError(f"no sequence of {action!r} in {folder}")
+
+
+def posed_at(shown, sequence, time):
+    """Poses ``shown``'s skeletal meshes: ``sequence`` in single-node mode, not playing, at ``time``
+    seconds. OverrideAnimationData ticks the animation once and refreshes the bones itself, which
+    an editor world (where animation does not tick) needs."""
+    def pose():
+        for component in shown.get_components_by_class(unreal.SkeletalMeshComponent):
+            component.override_animation_data(sequence, False, False, float(time), 0.0)
+    return pose
+
+
 def mask(shown, material):
     """Every material slot and the overlay of ``shown``'s meshes set to ``material``."""
     for component in shown.get_components_by_class(unreal.MeshComponent):
@@ -143,12 +186,14 @@ def mask(shown, material):
 
 
 class Shots:
-    """Each view lit, then each masked, a screenshot at a time on editor ticks; then the record written."""
+    """Each job lit, then each masked, a screenshot at a time on editor ticks; then the record
+    written. A job is ``view``, ``time`` (None but for a strip), ``camera`` and ``pose`` (None, or
+    what poses the mesh before its shots)."""
 
-    def __init__(self, shown, cameras, views, folder, size, wait, out):
-        self.shown, self.cameras, self.views = shown, cameras, views
+    def __init__(self, shown, jobs, folder, size, wait, out):
+        self.shown, self.jobs = shown, jobs
         self.folder, self.size, self.out = Path(folder), size, out
-        self.queue = [("lit", index) for index in range(len(views))] + [("mask", index) for index in range(len(views))]
+        self.queue = [("lit", index) for index in range(len(jobs))] + [("mask", index) for index in range(len(jobs))]
         self.masked, self.pending, self.files = False, None, {}
         self.ready_at = time.monotonic() + wait
         # The -ExecutePythonScript runner quits the editor on the tick after the script returns,
@@ -178,9 +223,12 @@ class Shots:
             self.masked, self.ready_at = True, now + MASK_WAIT
             return
         self.queue.pop(0)
+        job = self.jobs[index]
+        if job["pose"] is not None:
+            job["pose"]()
         file = self.folder / f"{kind}_{index:02d}.png"
         file.unlink(missing_ok=True)
-        unreal.AutomationLibrary.take_high_res_screenshot(self.size, self.size, str(file), self.cameras[index],
+        unreal.AutomationLibrary.take_high_res_screenshot(self.size, self.size, str(file), job["camera"],
                                                           delay=SETTLE)
         self.pending = {"kind": kind, "index": index, "file": file, "since": now, "size": -1, "steady": None}
 
@@ -201,8 +249,8 @@ class Shots:
 
     def done(self, error):
         unreal.unregister_slate_post_tick_callback(self.handle)
-        shots = [] if error else [{"view": view["view"], "lit": self.files[("lit", index)],
-                                   "mask": self.files[("mask", index)]} for index, view in enumerate(self.views)]
+        shots = [] if error else [{"view": job["view"], "time": job["time"], "lit": self.files[("lit", index)],
+                                   "mask": self.files[("mask", index)]} for index, job in enumerate(self.jobs)]
         write(self.out, {"format": "AGENT_GYM_UE", "version": 1, "shots": shots, "error": error})
         report(step="gym", ok=not error, error=error, shots=len(shots))
         unreal.EditorPythonScripting.set_keep_python_script_alive(False)
@@ -220,9 +268,20 @@ def main(out):
         _ = run_file(HERE / "build_toon_master.py")
     namespace = run_file(needed("script"))
     shown = stage(find_mesh(namespace["DESTINATION"], manifest["kind"]), preset)
-    cameras = [camera(view, centre, radius) for view in views]
-    return Shots(shown, cameras, views, needed("shots"), int(argument("size", "512")), float(argument("wait", "90")),
-                 out)
+    action = argument("animation")
+    if action:  # a contact strip: the one view at each time
+        if len(views) != 1 or manifest["kind"] != "skeletal":
+            raise RuntimeError(f"a strip shoots one view of a skeletal mesh, not {len(views)} of a {manifest['kind']} one")
+        sequence = sequence_of(manifest, action, namespace["DESTINATION"])
+        shot = camera(views[0], centre, radius)
+        jobs = [{"view": views[0]["view"], "time": float(time), "camera": shot, "pose": posed_at(shown, sequence, time)}
+                for time in json.loads(needed("times"))]
+    else:
+        jobs = [{"view": view["view"], "time": None, "camera": camera(view, centre, radius), "pose": None}
+                for view in views]
+    if not jobs:
+        raise RuntimeError("no shots to take")
+    return Shots(shown, jobs, needed("shots"), int(argument("size", "512")), float(argument("wait", "90")), out)
 
 
 _out = argument("out")

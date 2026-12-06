@@ -19,6 +19,11 @@ it for UE5 (``verify`` must pass) and runs ``gym.run`` on it inside Blender: ``T
 ``toon_default``. Every view's silhouette IoU must be at least ``gym.PASS_IOU`` and its light, mid
 and dark shares within ``gym.PASS_SHARE_DELTA`` of Blender's; each view's numbers, the sheet and
 ``gym.json`` are recorded (``<out>/gym/character/gym``).
+
+``gym`` also runs the animated contact strip (Task 132) on gap list 5's Lyra export
+(``STRIP_SOURCE``, copied to ``<out>/gym/strip/export`` first): the installed build opens its
+``lyra.blend`` and runs ``gym.strip`` on ``Lyra_Slash`` from ``three_quarter`` at 8 times. Every
+time's IoU must be at least ``gym.STRIP_IOU``; each time's numbers and the sheet are recorded.
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -46,6 +52,10 @@ DEFAULT_OUT = Path("~/BlenderAgent/bench-out/gap6_ue").expanduser()
 #: Seconds the gym case may take: the hero's export, the plugin build and an editor run with 16
 #: shots (and the shaders the import compiles).
 GYM_TIMEOUT = 3600
+#: Gap list 5's Lyra export (its close-out): lyra.blend, the manifest and Lyra_Slash (27 frames at 24 fps).
+STRIP_SOURCE = Path("~/BlenderAgent/bench-out/gap5_close/ue").expanduser()
+STRIP_ACTION = "Lyra_Slash"
+STRIP_FRAMES = 8
 
 #: Blender side of ``gym``: gap list 5's round-trip cases (its hero), then the gym on the hero.
 #: Its folder is the argument after --, then the case (``character``, read by the cases' header).
@@ -58,6 +68,21 @@ result = gym.run(manifest["manifest_path"], views="TURNTABLE_8", lighting="toon_
                  out=str(out / "gym"))
 print("AGENT_GYM " + json.dumps({"manifest": manifest["manifest_path"], "verify_ok": report["ok"],
                                  "verify_failed": report["failed"], "gym": result}))
+"""
+
+
+#: Blender side of the strip, in the export's own file: its manifest, out folder and project
+#: are the arguments after --.
+_STRIP_MAIN = """
+import json
+import sys
+sys.path[:0] = [@MODULES@, @UNREAL@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+import gym
+manifest, out, project = sys.argv[sys.argv.index("--") + 1:][:3]
+result = gym.strip(manifest, @ACTION@, frames=@FRAMES@, view="three_quarter", project=project, out=out)
+print("AGENT_STRIP " + json.dumps(result))
 """
 
 
@@ -85,8 +110,46 @@ def judge_gym(step: gap5.Step, found: Mapping[str, Any]) -> None:
                                              f"share delta {entry['share_delta']} (at most {gym.PASS_SHARE_DELTA})")
 
 
+def judge_strip(step: gap5.Step, result: Mapping[str, Any]) -> None:
+    """The strip's verdict: ``STRIP_FRAMES`` times, each with an IoU of at least ``gym.STRIP_IOU``,
+    with each time's numbers recorded."""
+    frames = cast(list[dict[str, Any]], result["frames"])
+    step.found["frames"] = [{"time": round(entry["time"], 4), "frame": entry["frame"], "iou": entry["iou"],
+                             "share_delta": entry["share_delta"]} for entry in frames]
+    step.found["sheet"], step.found["strip_json"] = result["sheet"], result["path"]
+    _ = step.need(len(frames) == STRIP_FRAMES, f"{len(frames)} times shot, not {STRIP_FRAMES}")
+    for entry in frames:
+        _ = step.need(bool(entry["passed"]), f"{entry['time']:.3f} s: IoU {entry['iou']} (at least {gym.STRIP_IOU})")
+
+
+def strip_check(out: Path, project: Path) -> gap5.Step:
+    """``gym.strip`` on a copy of gap list 5's Lyra export, in the installed build (module notes)."""
+    step = gap5.Step("strip")
+    folder = out / "gym" / "strip"
+    export = folder / "export"
+    if not step.need((STRIP_SOURCE / "manifest.json").is_file(), f"no Lyra export in {STRIP_SOURCE}"):
+        step.end()
+        return step
+    _ = shutil.copytree(STRIP_SOURCE, export, dirs_exist_ok=True)
+    script = folder / "strip_case.py"
+    text = (_STRIP_MAIN.replace("@MODULES@", repr(str(gap5.MODULES))).replace("@UNREAL@", repr(str(TOOLS / "unreal")))
+            .replace("@ACTION@", repr(STRIP_ACTION)).replace("@FRAMES@", str(STRIP_FRAMES)))
+    _ = script.write_text(text, encoding="utf-8")
+    line = [str(gap5.BLENDER), "--background", "--factory-startup", str(export / "lyra.blend"), "--python-exit-code",
+            "1", "--python", str(script), "--", str(export / "manifest.json"), str(folder / "out"), str(project)]
+    done = subprocess.run(line, capture_output=True, text=True, timeout=GYM_TIMEOUT, check=False)
+    log = folder / "strip_case.log"
+    _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+    printed = [json.loads(text[len("AGENT_STRIP "):]) for text in done.stdout.splitlines()
+               if text.startswith("AGENT_STRIP ")]
+    if step.need(done.returncode == 0 and len(printed) == 1, f"the strip case failed (see {log})"):
+        judge_strip(step, cast(dict[str, Any], printed[0]))
+    step.end()
+    return step
+
+
 def gym_check(out: Path, project: Path) -> list[gap5.Step]:
-    """The hero through ``gym.run`` in the installed build (module notes)."""
+    """The hero through ``gym.run``, then the Lyra strip, in the installed build (module notes)."""
     step = gap5.Step("character")
     folder = out / "gym" / "character"
     folder.mkdir(parents=True, exist_ok=True)
@@ -104,7 +167,7 @@ def gym_check(out: Path, project: Path) -> list[gap5.Step]:
         step.found["manifest"] = found["manifest"]
         judge_gym(step, found)
     step.end()
-    return [step]
+    return [step, strip_check(out, project)]
 
 
 CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"gym": gym_check}

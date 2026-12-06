@@ -19,6 +19,11 @@ view's silhouette IoU and the light, mid and dark shares of lightness inside eac
 (L*/100 banded at ``BANDS``, as ``agent.style`` bands value shares). A view passes with an IoU of
 at least ``PASS_IOU`` and no share more than ``PASS_SHARE_DELTA`` from Blender's.
 
+``strip`` is the animated contact strip: one of the export's animations, played in Unreal on its
+skeletal mesh actor in single-node mode and shot from one view at evenly spaced times
+(``strip_times``), against Blender playing the same action at the same times. Each time passes
+with an IoU of at least ``STRIP_IOU``; its shares are recorded (the turntable judges shading).
+
 ``run`` holds the GPU (``agent_labels.gpu.lock("unreal")``) for the whole run, and runs inside
 Blender with the file the export came from open (it draws Blender's side); ``compare``,
 ``framing``, ``lightness`` and the lighting presets need neither Blender nor Unreal. Unreal runs as
@@ -32,10 +37,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import shutil
 import sys
 import tempfile
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -53,18 +59,25 @@ import roundtrip  # beside this file
 import ue  # beside this file
 from agent_labels import gpu  # scripts/modules
 
-__all__ = ("BANDS", "CVARS", "PASS_IOU", "PASS_SHARE_DELTA", "SIZE", "compare", "framing", "lighting_preset",
-           "lighting_presets", "lightness", "run")
+__all__ = ("BANDS", "CVARS", "MOST_FRAMES", "PASS_IOU", "PASS_SHARE_DELTA", "SIZE", "STRIP_IOU", "compare", "framing",
+           "lighting_preset", "lighting_presets", "lightness", "run", "strip", "strip_times")
 
 GYM_FILE = "gym.json"
 SHEET_FILE = "gym_sheet.png"
 GYM_FORMAT = "AGENT_GYM"
+STRIP_FILE = "strip.json"
+STRIP_SHEET_FILE = "strip_sheet.png"
+STRIP_FORMAT = "AGENT_GYM_STRIP"
 #: Pixels a side of each shot, in both programs.
 SIZE = 512
 #: Pixels a side of each cell of the sheet.
 SHEET_CELL = 256
 PASS_IOU = 0.95
 PASS_SHARE_DELTA = 0.15
+#: The least silhouette IoU of each time of a contact strip.
+STRIP_IOU = 0.9
+#: The most times a contact strip shoots.
+MOST_FRAMES = 64
 #: Lightness (L*/100) under the first is dark, from the second up light, as ``agent.style`` bands.
 BANDS = (0.33, 0.66)
 CVARS: Mapping[str, str] = {"r.Streaming.PoolSize": "2048"}
@@ -235,6 +248,27 @@ def compare(blender_masks: Sequence[npt.ArrayLike], ue_masks: Sequence[npt.Array
     return found
 
 
+def strip_times(length: int, fps: float, frames: int) -> list[float]:
+    """
+    ``frames`` evenly spaced times (seconds from the action's first frame) over an action
+    ``length`` frames long at ``fps``: from its first frame to its last (one frame long: 0 each time).
+
+    :raises TypeError: For a ``length`` or ``frames`` that is not an int.
+    :raises ValueError: For a ``length`` or ``frames`` below 1, ``frames`` above ``MOST_FRAMES``,
+        or an ``fps`` that is not a finite number above 0.
+    """
+    for name, value in (("length", length), ("frames", frames)):
+        if isinstance(value, bool) or not isinstance(cast(object, value), int):
+            raise TypeError(f"{name} must be an int, not {type(value).__name__}")
+        if value < 1:
+            raise ValueError(f"{name} must be at least 1, not {value}")
+    if frames > MOST_FRAMES:
+        raise ValueError(f"frames must be at most {MOST_FRAMES}, not {frames}")
+    if not _real(fps) or fps <= 0.0:
+        raise ValueError(f"fps must be a finite number above 0, not {fps!r}")
+    return [float(t) for t in np.linspace(0.0, (length - 1) / float(fps), frames)]
+
+
 def _build(project_file: Path) -> None:
     """The project's copy of BlenderAgent's plugin, built as ``roundtrip`` builds it."""
     roundtrip._build(project_file)  # pyright: ignore[reportPrivateUsage]  (the same plugin, the same retry)
@@ -267,19 +301,27 @@ def _blender_views(manifest: Mapping[str, Any], views: str | Sequence[str]) -> l
     return found
 
 
-@contextlib.contextmanager
-def _at_rest(objs: Sequence[Any]) -> Generator[None, None, None]:
-    """The armatures deforming ``objs`` (by modifier or armature parent) at rest, then as they were."""
+def _rigs(objs: Sequence[Any]) -> list[Any]:
+    """The armature objects deforming ``objs`` (by modifier or armature parent), each once."""
     import bpy
 
-    armatures: dict[str, Any] = {}
+    found: dict[str, Any] = {}
     for obj in objs:
-        found = [modifier.object for modifier in obj.modifiers if isinstance(modifier, bpy.types.ArmatureModifier)]
+        rigs = [modifier.object for modifier in obj.modifiers if isinstance(modifier, bpy.types.ArmatureModifier)]
         if obj.parent is not None and obj.parent_type == 'ARMATURE':
-            found.append(obj.parent)
-        for rig in found:
+            rigs.append(obj.parent)
+        for rig in rigs:
             if rig is not None and isinstance(rig.data, bpy.types.Armature):
-                armatures.setdefault(rig.data.name, rig.data)
+                found.setdefault(rig.name, rig)
+    return list(found.values())
+
+
+@contextlib.contextmanager
+def _at_rest(objs: Sequence[Any]) -> Generator[None, None, None]:
+    """The armatures deforming ``objs`` at rest, then as they were."""
+    import bpy
+
+    armatures = {rig.data.name: rig.data for rig in _rigs(objs)}
     before = {name: data.pose_position for name, data in armatures.items()}
     try:
         for data in armatures.values():
@@ -292,53 +334,236 @@ def _at_rest(objs: Sequence[Any]) -> Generator[None, None, None]:
         bpy.context.view_layer.update()
 
 
-def _blender_side(manifest: Mapping[str, Any], views: Sequence[View], shots: Sequence[Mapping[str, str]],
-                  sphere: tuple[list[float], float], preset: Mapping[str, Any], folder: Path
-                  ) -> tuple[list[dict[str, Any]], str]:
-    """Blender's views of the export's objects at rest on the same sphere (toon-shaded without
-    outlines, and their coverage), compared with Unreal's shots, and the sheet: Blender | Unreal
-    lit | the masks, a row per view."""
+@contextlib.contextmanager
+def _playing(objs: Sequence[Any], action_name: str) -> Generator[Callable[[float], None], None, None]:
+    """
+    The one armature deforming ``objs`` playing the action ``action_name`` (with the slot the
+    export plays it with, no NLA, in Pose Position): yields ``at(frame)``, which shows that frame
+    (fractions too). Afterwards the armature's action, slot, NLA use, pose channels and pose
+    position, and the scene's frame, are as they were.
+
+    :raises RuntimeError: Unless exactly one armature deforms ``objs``, for an action the open
+        file lacks, or an armature in NLA tweak mode.
+    """
     import bpy
-    from agent import image, snapshot, toon
+    from agent.mocap import _pose  # the slot export picks to play an action with
+
+    rigs = _rigs(objs)
+    if len(rigs) != 1:
+        raise RuntimeError(f"the strip plays one armature's action, and {len(rigs)} armatures deform "
+                           f"{[obj.name for obj in objs]}")
+    rig = rigs[0]
+    action = bpy.data.actions.get(action_name)
+    if action is None:
+        raise RuntimeError(f"the open file has no action {action_name!r}: open the file the export came from")
+    slot = _pose.action_slot(action, rig)
+    data = rig.animation_data
+    if data is not None and data.use_tweak_mode:
+        raise RuntimeError(f"{rig.name!r} is in NLA tweak mode: leave it for the strip to play {action_name!r}")
+    scene = bpy.context.scene
+    if scene is None:
+        raise RuntimeError("the strip plays the action in a scene, and there is none")
+    frame = (scene.frame_current, scene.frame_subframe)
+    kept = None if data is None else (data.action, data.action_slot, data.use_nla)
+    pose = rig.pose
+    channels = {} if pose is None else {
+        bone.name: (bone.location.copy(), bone.rotation_quaternion.copy(), bone.rotation_euler.copy(),
+                    bone.scale.copy(), tuple(bone.rotation_axis_angle)) for bone in pose.bones}
+    position = rig.data.pose_position
+
+    def at(shown: float) -> None:
+        whole = math.floor(shown)
+        scene.frame_set(whole, subframe=shown - whole)
+
+    try:
+        playing = rig.animation_data or rig.animation_data_create()
+        playing.use_nla = False
+        playing.action = action
+        playing.action_slot = slot
+        rig.data.pose_position = 'POSE'
+        yield at
+    finally:
+        if kept is None:
+            rig.animation_data_clear()
+        else:
+            restored = rig.animation_data
+            restored.action = kept[0]
+            if kept[0] is not None and kept[1] is not None:
+                restored.action_slot = kept[1]
+            restored.use_nla = kept[2]
+        scene.frame_set(frame[0], subframe=frame[1])
+        # The channels themselves after the frame: an unkeyed pose stays as it was.
+        for bone in pose.bones if pose is not None else ():
+            if bone.name in channels:
+                bone.location, bone.rotation_quaternion, bone.rotation_euler, bone.scale, axis = channels[bone.name]
+                bone.rotation_axis_angle = axis
+        rig.data.pose_position = position
+        bpy.context.view_layer.update()
+
+
+def _blender_terms(manifest: Mapping[str, Any], sphere: tuple[list[float], float], preset: Mapping[str, Any]
+                   ) -> tuple[list[Any], tuple[list[float], float], list[float]]:
+    """The export's objects in the open file, the sphere both programs frame and the preset's sun,
+    in Blender's axes and units."""
+    import bpy
 
     objs = [bpy.data.objects[name] for name in _object_names(manifest)]
     per_meter = float(cast(Mapping[str, Any], manifest["units"])["per_meter"])
     centre = (UE_AXES.T @ np.array(sphere[0])) / per_meter
     bounds = ([float(v) for v in centre], sphere[1] / per_meter)
-    sun = [float(v) for v in UE_AXES.T @ np.array(preset["sun"], dtype=np.float64)]
+    return objs, bounds, [float(v) for v in UE_AXES.T @ np.array(preset["sun"], dtype=np.float64)]
+
+
+def _draw(objs: Sequence[Any], name: str, bounds: tuple[list[float], float], sun: list[float],
+          attributes: Sequence[str]) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.bool_]]:
+    """Blender's view ``name`` of ``objs`` on ``bounds``, toon-shaded under ``sun`` without
+    outlines, and where it covers: rows top first, as Unreal's shots are read."""
+    from agent import snapshot, toon
+
+    buffer = snapshot.gbuffer(objs, name, size=SIZE, attributes=attributes, bounds=bounds)
+    return toon.shade(buffer, light=sun, outlines=False)[::-1], (buffer.tri >= 0)[::-1]
+
+
+def _judge(labels: Sequence[str], drawings: Sequence[tuple[npt.NDArray[np.uint8], npt.NDArray[np.bool_]]],
+           shots: Sequence[Mapping[str, Any]], folder: Path) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
+    """Each of Blender's drawings against Unreal's shots of it (``compare``, by ``labels``), with
+    Blender's picture and the masks written as ``blender_<label>.png`` and ``masks_<label>.png``."""
+    from agent import image
+
     masks: tuple[list[npt.NDArray[np.bool_]], list[npt.NDArray[np.bool_]]] = ([], [])
     lights: tuple[list[npt.NDArray[np.float64]], list[npt.NDArray[np.float64]]] = ([], [])
-    drawings: list[tuple[npt.NDArray[np.uint8], npt.NDArray[np.bool_]]] = []
-    with _at_rest(objs):
-        attributes = toon.gbuffer_attributes(objs)
-        for name, _direction, _up in views:
-            buffer = snapshot.gbuffer(objs, name, size=SIZE, attributes=attributes, bounds=bounds)
-            # Rows top first, as the shots are read.
-            drawings.append((toon.shade(buffer, light=sun, outlines=False)[::-1], (buffer.tri >= 0)[::-1]))
     pictures: list[tuple[str, str]] = []
-    for (name, _direction, _up), shot, (shaded, ours) in zip(views, shots, drawings, strict=True):
-        lit, flat = image.read(shot["lit"], origin="TOP"), image.read(shot["mask"], origin="TOP")
+    for label, (shaded, ours), shot in zip(labels, drawings, shots, strict=True):
+        lit, flat = image.read(str(shot["lit"]), origin="TOP"), image.read(str(shot["mask"]), origin="TOP")
         if lit.shape[:2] != (SIZE, SIZE) or flat.shape[:2] != (SIZE, SIZE):
-            raise RuntimeError(f"view {name!r}: Unreal's shots are {lit.shape[:2]} and {flat.shape[:2]}, not {SIZE}")
+            raise RuntimeError(f"{label}: Unreal's shots are {lit.shape[:2]} and {flat.shape[:2]}, not {SIZE}")
         theirs = lightness(flat) > 0.5
         masks[0].append(ours)
         masks[1].append(theirs)
         lights[0].append(lightness(shaded.astype(np.float64) / 255.0))
         lights[1].append(lightness(lit))
-        drawn = image.write(folder / f"blender_{name}.png", shaded.astype(np.float64) / 255.0, origin="TOP")
+        drawn = image.write(folder / f"blender_{label}.png", shaded.astype(np.float64) / 255.0, origin="TOP")
         both = np.zeros((SIZE, SIZE, 3), dtype=np.float64)
         both[ours & theirs], both[ours & ~theirs], both[~ours & theirs] = _BOTH, _BLENDER_ONLY, _UE_ONLY
-        pictures.append((str(drawn), str(image.write(folder / f"masks_{name}.png", both, origin="TOP"))))
-    compared = compare(masks[0], masks[1], lights[0], lights[1], views=[view[0] for view in views])
-    panels: list[dict[str, Any]] = []
-    for entry, shot, (drawn, both) in zip(compared, shots, pictures, strict=True):
-        panels += [{"image": drawn, "label": f"{entry['view']} Blender, at rest"},
-                   {"image": shot["lit"], "label": f"{entry['view']} Unreal"},
-                   {"image": both, "label": f"IoU {entry['iou']:.3f}  shares {entry['share_delta']:.2f}"}]
-    made = snapshot.sheet(panels, columns=3, size=SHEET_CELL, filepath=str(folder / SHEET_FILE),
-                          title=f"{manifest['name']}: Blender | Unreal ({preset['name']}) | masks: red Blender, "
-                                f"blue Unreal")
-    return compared, str(made["filepath"])
+        pictures.append((str(drawn), str(image.write(folder / f"masks_{label}.png", both, origin="TOP"))))
+    return compare(masks[0], masks[1], lights[0], lights[1], views=list(labels)), pictures
+
+
+def _sheet(rows: Sequence[tuple[str, str, str]], captions: Sequence[tuple[str, str, str]], title: str,
+           path: Path) -> str:
+    """A sheet of three pictures a row (Blender | Unreal | the masks), each captioned."""
+    from agent import snapshot
+
+    panels = [{"image": picture, "label": caption} for row, words in zip(rows, captions, strict=True)
+              for picture, caption in zip(row, words, strict=True)]
+    return str(snapshot.sheet(panels, columns=3, size=SHEET_CELL, filepath=str(path), title=title)["filepath"])
+
+
+def _blender_side(manifest: Mapping[str, Any], views: Sequence[View], shots: Sequence[Mapping[str, Any]],
+                  sphere: tuple[list[float], float], preset: Mapping[str, Any], folder: Path
+                  ) -> tuple[list[dict[str, Any]], str]:
+    """Blender's views of the export's objects at rest on the same sphere (toon-shaded without
+    outlines, and their coverage), compared with Unreal's shots, and the sheet: Blender | Unreal
+    lit | the masks, a row per view."""
+    from agent import toon
+
+    objs, bounds, sun = _blender_terms(manifest, sphere, preset)
+    with _at_rest(objs):
+        attributes = toon.gbuffer_attributes(objs)
+        drawings = [_draw(objs, name, bounds, sun, attributes) for name, _direction, _up in views]
+    compared, pictures = _judge([view[0] for view in views], drawings, shots, folder)
+    captions = [(f"{entry['view']} Blender, at rest", f"{entry['view']} Unreal",
+                 f"IoU {entry['iou']:.3f}  shares {entry['share_delta']:.2f}") for entry in compared]
+    sheet = _sheet([(drawn, str(shot["lit"]), both) for (drawn, both), shot in zip(pictures, shots, strict=True)],
+                   captions, f"{manifest['name']}: Blender | Unreal ({preset['name']}) | masks: red Blender, blue Unreal",
+                   folder / SHEET_FILE)
+    return compared, sheet
+
+
+def _blender_strip(manifest: Mapping[str, Any], animation: Mapping[str, Any], view: View, times: Sequence[float],
+                   shots: Sequence[Mapping[str, Any]], sphere: tuple[list[float], float], preset: Mapping[str, Any],
+                   folder: Path) -> tuple[list[dict[str, Any]], str]:
+    """Blender playing the export's ``animation`` at each of ``times`` from ``view`` on the same
+    sphere, compared with Unreal's shots at those times, and the sheet: a row per time."""
+    from agent import toon
+
+    objs, bounds, sun = _blender_terms(manifest, sphere, preset)
+    fps, start = float(manifest["fps"]), float(animation.get("start", 0))
+    # Rounded: 5/24 s at 24 fps is frame 4.999...
+    frames = [round(start + time * fps, 6) for time in times]
+    drawings: list[tuple[npt.NDArray[np.uint8], npt.NDArray[np.bool_]]] = []
+    with _playing(objs, str(animation["action"])) as at:
+        attributes = toon.gbuffer_attributes(objs)
+        for frame in frames:
+            at(frame)
+            drawings.append(_draw(objs, view[0], bounds, sun, attributes))
+    compared, pictures = _judge([f"strip_{index:02d}" for index in range(len(times))], drawings, shots, folder)
+    found = [{"time": time, "frame": frame, "iou": entry["iou"], "share_delta": entry["share_delta"],
+              "shares_blender": entry["shares_blender"], "shares_ue": entry["shares_ue"],
+              "passed": entry["iou"] >= STRIP_IOU} for time, frame, entry in zip(times, frames, compared, strict=True)]
+    captions = [(f"{entry['time']:.3f} s (frame {entry['frame']:g}) Blender", f"{entry['time']:.3f} s Unreal",
+                 f"IoU {entry['iou']:.3f}  shares {entry['share_delta']:.2f}") for entry in found]
+    sheet = _sheet([(drawn, str(shot["lit"]), both) for (drawn, both), shot in zip(pictures, shots, strict=True)],
+                   captions, f"{manifest['name']} {animation['action']} ({view[0]}): Blender | Unreal ({preset['name']}) "
+                   f"| masks: red Blender, blue Unreal", folder / STRIP_SHEET_FILE)
+    return found, sheet
+
+
+def _read(manifest_path: object, project: object, out: object) -> tuple[Path, dict[str, Any]]:
+    """The manifest's path and contents, the paths checked."""
+    for name, value in (("manifest_path", manifest_path), ("project", project), ("out", out)):
+        if (value is not None or name == "manifest_path") and not isinstance(value, (str, Path)):
+            raise TypeError(f"{name} must be a path, not {type(value).__name__}")
+    path = Path(cast(str, manifest_path)).expanduser().resolve()
+    try:
+        return path, cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"manifest_path: cannot read {path}: {error}") from None
+
+
+def _shoot(path: Path, manifest: Mapping[str, Any], shot_views: Sequence[View], sphere: tuple[list[float], float],
+           preset: Mapping[str, Any], project: str | Path | None, folder: Path, labels: Sequence[str],
+           extra: Mapping[str, str] | None = None) -> tuple[list[dict[str, Any]], Path]:
+    """
+    Unreal's shots, under the GPU lock the caller holds: the project with BlenderAgent's plugin
+    built, ``gym_ue.py`` run (with ``extra`` arguments), and its shots, one per label in order,
+    moved into ``folder`` as ``unreal_{lit|mask}_<label>.png``. Also the editor's log.
+    """
+    project_file = ue.make_project(Path(project or roundtrip.DEFAULT_PROJECT).expanduser(), plugins=(roundtrip.PLUGIN,))
+    _build(project_file)
+    # The editor writes into a scratch folder: a run that fails leaves the last shots as they were.
+    scratch = Path(tempfile.mkdtemp(prefix="agent_gym_"))
+    try:
+        listing = scratch / "gym_ue.json"
+        cameras = [{"view": name, "direction": [float(v) for v in UE_AXES @ np.array(direction)],
+                    "up": [float(v) for v in UE_AXES @ np.array(up)]} for name, direction, up in shot_views]
+        args = {"script": str(path.parent / str(manifest["script"])), "manifest": str(path), "out": str(listing),
+                "shots": str(scratch), "views": json.dumps(cameras), "centre": json.dumps(sphere[0]),
+                "radius": repr(sphere[1]), "size": str(SIZE), "lighting": json.dumps(preset),
+                "wait": repr(SHADER_WAIT), **(extra or {})}
+        editor = ue.run_script(project_file, HERE / "gym_ue.py", args=args, render=True, cvars=CVARS)
+        if not listing.is_file():
+            raise RuntimeError(f"Unreal shot nothing (exit code {editor.returncode}, log {editor.log}): "
+                               f"{'; '.join(editor.errors[:3])}")
+        got = cast(dict[str, Any], json.loads(listing.read_text(encoding="utf-8")))
+        if got.get("error"):
+            raise RuntimeError(f"the gym failed in Unreal: {got['error']} (log {editor.log})")
+        taken = cast(list[dict[str, Any]], got["shots"])
+        if len(taken) != len(labels):
+            raise RuntimeError(f"Unreal shot {len(taken)} pictures, not {len(labels)} (log {editor.log})")
+        folder.mkdir(parents=True, exist_ok=True)
+        shots: list[dict[str, Any]] = []
+        for label, shot in zip(labels, taken, strict=True):
+            moved: dict[str, Any] = {"view": shot["view"], **({"time": shot["time"]} if shot.get("time") is not None
+                                                              else {})}
+            for kind in ("lit", "mask"):
+                target = folder / f"unreal_{kind}_{label}.png"
+                _ = shutil.move(shot[kind], target)
+                moved[kind] = str(target)
+            shots.append(moved)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return shots, Path(editor.log)
 
 
 def run(manifest_path: str, *, views: str | Sequence[str] = "TURNTABLE_8", lighting: str = "toon_default",
@@ -361,57 +586,90 @@ def run(manifest_path: str, *, views: str | Sequence[str] = "TURNTABLE_8", light
     :raises RuntimeError: Outside Blender or without the export's objects, if the engine's own Zen
         server is not running, the plugin does not build, or Unreal shoots nothing.
     """
-    for name, value in (("manifest_path", manifest_path), ("project", project), ("out", out)):
-        if (value is not None or name == "manifest_path") and not isinstance(cast(object, value), (str, Path)):
-            raise TypeError(f"{name} must be a path, not {type(value).__name__}")
-    path = Path(manifest_path).expanduser().resolve()
-    try:
-        manifest = cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, json.JSONDecodeError) as error:
-        raise ValueError(f"manifest_path: cannot read {path}: {error}") from None
+    path, manifest = _read(manifest_path, project, out)
     preset = lighting_preset(lighting)
     sphere = framing(manifest)
     shot_views = _blender_views(manifest, views)
     folder = Path(out).expanduser().resolve() if out is not None else path.parent / "gym"
     with gpu.lock("unreal"):
-        project_file = ue.make_project(Path(project or roundtrip.DEFAULT_PROJECT).expanduser(),
-                                       plugins=(roundtrip.PLUGIN,))
-        _build(project_file)
-        # The editor writes into a scratch folder: a run that fails leaves the last shots as they were.
-        scratch = Path(tempfile.mkdtemp(prefix="agent_gym_"))
-        try:
-            listing = scratch / "gym_ue.json"
-            cameras = [{"view": name, "direction": [float(v) for v in UE_AXES @ np.array(direction)],
-                        "up": [float(v) for v in UE_AXES @ np.array(up)]} for name, direction, up in shot_views]
-            args = {"script": str(path.parent / str(manifest["script"])), "manifest": str(path), "out": str(listing),
-                    "shots": str(scratch), "views": json.dumps(cameras), "centre": json.dumps(sphere[0]),
-                    "radius": repr(sphere[1]), "size": str(SIZE), "lighting": json.dumps(preset),
-                    "wait": repr(SHADER_WAIT)}
-            editor = ue.run_script(project_file, HERE / "gym_ue.py", args=args, render=True, cvars=CVARS)
-            if not listing.is_file():
-                raise RuntimeError(f"Unreal shot nothing (exit code {editor.returncode}, log {editor.log}): "
-                                   f"{'; '.join(editor.errors[:3])}")
-            got = cast(dict[str, Any], json.loads(listing.read_text(encoding="utf-8")))
-            if got.get("error"):
-                raise RuntimeError(f"the gym failed in Unreal: {got['error']} (log {editor.log})")
-            folder.mkdir(parents=True, exist_ok=True)
-            shots: list[dict[str, str]] = []
-            for shot in cast(list[dict[str, str]], got["shots"]):
-                moved = {"view": shot["view"]}
-                for kind in ("lit", "mask"):
-                    target = folder / f"unreal_{kind}_{shot['view']}.png"
-                    _ = shutil.move(shot[kind], target)
-                    moved[kind] = str(target)
-                shots.append(moved)
-        finally:
-            shutil.rmtree(scratch, ignore_errors=True)
-        if [shot["view"] for shot in shots] != [view[0] for view in shot_views]:
-            raise RuntimeError(f"Unreal shot {[shot['view'] for shot in shots]}, not {[v[0] for v in shot_views]}")
+        names = [view[0] for view in shot_views]
+        shots, log = _shoot(path, manifest, shot_views, sphere, preset, project, folder, names)
+        if [shot["view"] for shot in shots] != names:
+            raise RuntimeError(f"Unreal shot {[shot['view'] for shot in shots]}, not {names}")
         compared, sheet = _blender_side(manifest, shot_views, shots, sphere, preset, folder)
-    result = {"shots": shots, "compare": compared, "sheet": sheet, "log": str(editor.log),
+    result = {"shots": shots, "compare": compared, "sheet": sheet, "log": str(log),
               "passed": bool(compared) and all(entry["passed"] for entry in compared)}
     record = {"format": GYM_FORMAT, "version": 1, "manifest": str(path), "lighting": preset,
               "framing": {"centre": sphere[0], "radius": sphere[1]}, **result}
     gym_file = folder / GYM_FILE
     _ = gym_file.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
     return {**result, "path": str(gym_file)}
+
+
+def strip(manifest_path: str, animation: str, *, frames: int = 8, view: str = "three_quarter",
+          lighting: str = "toon_default", project: str | Path | None = None,
+          out: str | Path | None = None) -> dict[str, Any]:
+    """
+    The animated contact strip: one of a UE5 export's animations in Unreal, played on its skeletal
+    mesh actor in single-node mode and shot from ``view`` at ``frames`` evenly spaced times
+    (``strip_times``), against Blender playing the same action at the same times on the same
+    sphere (module notes). Run inside Blender with the file the export came from open; it holds
+    the GPU throughout, and writes ``strip.json``, the shots and the sheet to ``out``.
+
+    :param manifest_path: The export's ``manifest.json``.
+    :param animation: The action, as the manifest's ``animations`` name it.
+    :param frames: How many times to shoot, from the action's first frame to its last (1 to
+        ``MOST_FRAMES``).
+    :param view: One ``agent.snapshot`` view.
+    :param lighting: A lighting preset's name (``lighting_presets``).
+    :param project: The Unreal project's folder; None: ``roundtrip.DEFAULT_PROJECT``.
+    :param out: The folder to write to; None: ``gym`` beside the manifest.
+    :return: ``frames`` (per time ``time`` in seconds, ``frame`` (Blender's), ``iou``,
+        ``share_delta``, ``shares_blender``, ``shares_ue`` and ``passed``: an IoU of at least
+        ``STRIP_IOU``), ``sheet``, ``passed`` (every time passed), ``shots`` (per time ``view``,
+        ``time``, ``lit`` and ``mask``), ``log`` (the editor's) and ``path`` (``strip.json``).
+    :raises TypeError: For arguments of the wrong type.
+    :raises ValueError: For an action the export lacks (naming those it has), a ``view`` that is
+        not one view, ``frames`` out of range, an export without its frame rate, or as ``run``.
+    :raises RuntimeError: As ``run``; unless one armature deforms the export's objects, or if the
+        open file lacks the action.
+    """
+    if not isinstance(cast(object, animation), str):
+        raise TypeError(f"animation must be an action's name, not {type(animation).__name__}")
+    if not isinstance(cast(object, view), str):
+        raise TypeError(f"view must be one view's name, not {type(view).__name__}")
+    path, manifest = _read(manifest_path, project, out)
+    animations = cast(list[Mapping[str, Any]], manifest.get("animations") or [])
+    entry = next((item for item in animations if item.get("action") == animation), None)
+    if entry is None:
+        raise ValueError(f"animation: the export has no action {animation!r}; it has: "
+                         f"{', '.join(str(item.get('action')) for item in animations) or 'none'}")
+    length = cast(object, entry.get("frames"))
+    if isinstance(length, bool) or not isinstance(length, int):
+        # ValueError, not TypeError: the caller passed a good path; the manifest it names is broken
+        raise ValueError(f"manifest: animation {animation!r} lists no frame count, but {length!r}")  # noqa: TRY004
+    fps = cast(object, manifest.get("fps"))
+    if not _real(fps):
+        raise ValueError(f"manifest: the export lists no frame rate, but {fps!r}")
+    times = strip_times(length, cast(float, fps), frames)
+    preset = lighting_preset(lighting)
+    sphere = framing(manifest)
+    shot_views = _blender_views(manifest, [view])
+    if len(shot_views) != 1:
+        raise ValueError(f"view must be one view, not {view!r} ({len(shot_views)} views)")
+    folder = Path(out).expanduser().resolve() if out is not None else path.parent / "gym"
+    with gpu.lock("unreal"):
+        labels = [f"strip_{index:02d}" for index in range(len(times))]
+        shots, log = _shoot(path, manifest, shot_views, sphere, preset, project, folder, labels,
+                            {"animation": animation, "times": json.dumps(times)})
+        if any(shot["view"] != view or shot.get("time") is None for shot in shots):
+            raise RuntimeError(f"Unreal shot {[(shot['view'], shot.get('time')) for shot in shots]}, not {view!r} at "
+                               f"each time")
+        found, sheet = _blender_strip(manifest, entry, shot_views[0], times, shots, sphere, preset, folder)
+    result = {"frames": found, "sheet": sheet, "passed": bool(found) and all(item["passed"] for item in found),
+              "shots": shots, "log": str(log)}
+    record = {"format": STRIP_FORMAT, "version": 1, "manifest": str(path), "animation": animation, "view": view,
+              "lighting": preset, "framing": {"centre": sphere[0], "radius": sphere[1]}, **result}
+    strip_file = folder / STRIP_FILE
+    _ = strip_file.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+    return {**result, "path": str(strip_file)}

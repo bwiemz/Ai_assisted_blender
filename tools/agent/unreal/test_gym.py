@@ -50,7 +50,8 @@ def manifest(folder: Path) -> Path:
     path = folder / "manifest.json"
     _ = path.write_text(json.dumps({
         "format": "agent.export/1", "target": "UE5", "name": "Hero", "kind": "skeletal", "script": "import_Hero.py",
-        "units": {"per_meter": 100.0}, "axes": {"front": [0.0, 1.0, 0.0], "up": [0.0, 0.0, 1.0]},
+        "units": {"per_meter": 100.0}, "axes": {"front": [0.0, 1.0, 0.0], "up": [0.0, 0.0, 1.0]}, "fps": 24.0,
+        "animations": [{"action": "Hero_Slash", "file": "A_Hero_Slash.fbx", "frames": 26, "start": 0, "end": 25}],
         "files": [{"path": "SK_Hero.fbx", "role": "mesh",
                    "meshes": [{"object": "Hero", "bounds": [[-50.0, -10.0, 0.0], [50.0, 10.0, 200.0]]}]},
                   {"path": "SK_Hero_LOD1.fbx", "role": "lod",
@@ -198,6 +199,72 @@ class GymTest(unittest.TestCase):
         self.assertEqual(json.loads(args["centre"]), [0.0, 0.0, 100.0])
         self.assertEqual(json.loads(args["lighting"])["sun"], [1.0, 0.3, 0.4])
         self.assertEqual(args["script"], str(folder / "import_Hero.py"))
+
+    def test_strip_times(self) -> None:
+        times = gym.strip_times(26, 24.0, 8)
+        self.assertEqual(len(times), 8)
+        self.assertEqual(times[0], 0.0)
+        self.assertAlmostEqual(times[-1], 25.0 / 24.0)
+        self.assertTrue(np.allclose(np.diff(times), 25.0 / 24.0 / 7))
+        self.assertEqual(gym.strip_times(26, 24.0, 1), [0.0])
+        self.assertEqual(gym.strip_times(1, 24.0, 3), [0.0, 0.0, 0.0])  # a one-frame action has one time
+        for bad in ((0, 24.0, 8), (26, 0.0, 8), (26, 24.0, 0), (26, float("nan"), 8)):
+            with self.assertRaises(ValueError):
+                _ = gym.strip_times(*bad)
+        with self.assertRaises(TypeError):
+            _ = gym.strip_times(26, 24.0, 8.0)  # pyright: ignore[reportArgumentType]  (callers send any JSON)
+
+    def test_strip_shoots_one_view_at_each_time(self) -> None:
+        folder = Path(tempfile.mkdtemp())
+        path = manifest(folder)
+        calls: list[dict[str, Any]] = []
+        held: list[dict[str, Any] | None] = []
+
+        def fake_run(project: Path, script: Path, **kwargs: Any) -> ue.UERun:
+            calls.append({"project": project, "script": script, **kwargs})
+            held.append(gpu.holder())
+            raise Stop
+
+        def fake_project(path: Path, *, plugins: tuple[str, ...] = ()) -> Path:
+            self.assertEqual(plugins, ("BlenderAgentRuntime",))
+            return Path(path) / "Project.uproject"
+
+        def no_build(_project: Path) -> None:
+            return None
+
+        asked: list[object] = []
+
+        def fake_views(_manifest: object, views: object) -> list[gym.View]:
+            asked.append(views)  # a preset is its views: TURNTABLE_8 is 8
+            names = [f"az{a}el10" for a in range(0, 360, 45)] if views == ["TURNTABLE_8"] else ["three_quarter"]
+            return [(name, (0.66, -0.66, 0.34), (0.0, 0.0, 1.0)) for name in names]
+
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(folder / "labels")}), \
+                mock.patch.object(ue, "run_script", fake_run), mock.patch.object(ue, "make_project", fake_project), \
+                mock.patch.object(gym, "_build", no_build), mock.patch.object(gym, "_blender_views", fake_views):
+            with self.assertRaises(Stop):
+                _ = gym.strip(str(path), "Hero_Slash", project=folder / "Project")
+            self.assertIsNone(gpu.holder())
+            with self.assertRaisesRegex(ValueError, "Hero_Slash"):  # the actions it has, named
+                _ = gym.strip(str(path), "Hero_Slsh", project=folder / "Project")
+            with self.assertRaisesRegex(ValueError, "view"):
+                _ = gym.strip(str(path), "Hero_Slash", view="TURNTABLE_8", project=folder / "Project")
+            with self.assertRaisesRegex(TypeError, "view"):
+                _ = gym.strip(str(path), "Hero_Slash", view=["front"], project=folder / "Project")  # pyright: ignore[reportArgumentType]
+            with self.assertRaisesRegex(TypeError, "animation"):
+                _ = gym.strip(str(path), 3, project=folder / "Project")  # pyright: ignore[reportArgumentType]
+            with self.assertRaisesRegex(ValueError, "frames"):
+                _ = gym.strip(str(path), "Hero_Slash", frames=0, project=folder / "Project")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(asked[0], ["three_quarter"])
+        holder = held[0]
+        assert holder is not None
+        self.assertEqual(holder["owner"], "unreal")
+        args = calls[0]["args"]
+        self.assertEqual(calls[0]["script"].name, "gym_ue.py")
+        self.assertEqual(args["animation"], "Hero_Slash")
+        self.assertTrue(np.allclose(json.loads(args["times"]), gym.strip_times(26, 24.0, 8)))
+        self.assertEqual([view["view"] for view in json.loads(args["views"])], ["three_quarter"])
 
     def test_cvars_in_command(self) -> None:
         editor, project, script = Path("/e/UnrealEditor"), Path("/p/P.uproject"), Path("/s/gym_ue.py")

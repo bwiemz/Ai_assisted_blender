@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """The lookdev gym's Blender side (``tools/agent/unreal/gym.py``), with no Unreal: Blender's views
-of the export's objects at rest, without outlines, on the sphere both programs frame."""
+of the export's objects at rest, without outlines, on the sphere both programs frame, and the
+contact strip's frames of an action."""
 
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from typing import override
 import bmesh
 import bpy
 import numpy as np
+import numpy.typing as npt
 from agent import image, snapshot, toon
 
 UNREAL_TOOLS = Path(__file__).resolve().parents[3] / "tools" / "agent" / "unreal"
@@ -93,6 +95,59 @@ class GymBlenderTest(unittest.TestCase):
         assert isinstance(data, bpy.types.Armature)
         self.assertEqual(data.pose_position, 'POSE')  # given back
         self.assertTrue(np.allclose([arm.rotation_euler.x, arm.rotation_euler.y, arm.rotation_euler.z], (0.6, 0.0, 0.6)))  # the pose kept (float32)
+
+    def test_strip_plays_the_action_and_gives_the_file_back(self) -> None:
+        rig, bar = rigged()
+        scene = bpy.context.scene
+        assert scene is not None
+        pose = rig.pose
+        assert pose is not None
+        arm = pose.bones["arm"]
+        arm.rotation_mode = 'XYZ'
+        for frame, angle in ((0, 0.0), (10, 1.2)):
+            arm.rotation_euler = (0.0, angle, 0.0)  # the bar swings down, seen from the front
+            _ = arm.keyframe_insert("rotation_euler", frame=frame)
+        data = rig.animation_data
+        assert data is not None and data.action is not None
+        action = data.action
+        folder = Path(tempfile.mkdtemp())
+        centre, radius = (0.5, 0.0, 1.0), 1.2
+        sun = (-0.5, -1.0, 0.6)
+        times = [0.0, 5.0 / 24.0, 10.0 / 24.0]
+        # Unreal's shots, stood in for by Blender's own frames of the action.
+        shots: list[dict[str, str]] = []
+        coverage: list[npt.NDArray[np.bool_]] = []
+        for index, time in enumerate(times):
+            scene.frame_set(round(time * 24.0))
+            buffer = snapshot.gbuffer([bar], "front", size=gym.SIZE, attributes=toon.gbuffer_attributes([bar]),
+                                      bounds=(centre, radius))
+            lit = toon.shade(buffer, light=sun, outlines=False)[::-1].astype(np.float64) / 255.0
+            covered = (buffer.tri >= 0)[::-1]
+            coverage.append(covered)
+            shots.append({"view": "front", "time": str(time),
+                          "lit": str(image.write(folder / f"lit{index}.png", lit, origin="TOP")),
+                          "mask": str(image.write(folder / f"mask{index}.png", covered.astype(np.float64), origin="TOP"))})
+        self.assertFalse(np.array_equal(coverage[0], coverage[2]))  # the action shows from the front
+
+        # The file as someone left it: no action, a pose of their own, another frame.
+        data.action = None
+        arm.rotation_euler = (0.3, 0.0, 0.0)
+        scene.frame_set(3)
+        manifest = {"name": "Bar", "units": {"per_meter": 100.0}, "fps": 24.0,
+                    "files": [{"role": "mesh", "meshes": [{"object": "Bar"}]}]}
+        animation = {"action": action.name, "file": "A_Bar.fbx", "frames": 11, "start": 0, "end": 10}
+        sphere = ([float(v) for v in gym.UE_AXES @ np.array(centre) * 100.0], radius * 100.0)
+        preset = {"name": "test", "sun": [float(v) for v in gym.UE_AXES @ np.array(sun)]}
+        view: gym.View = ("front", (0.0, -1.0, 0.0), (0.0, 0.0, 1.0))
+        frames, sheet = gym._blender_strip(manifest, animation, view, times, shots, sphere, preset, folder)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual([entry["frame"] for entry in frames], [0.0, 5.0, 10.0])
+        self.assertEqual([entry["iou"] for entry in frames], [1.0, 1.0, 1.0])
+        self.assertEqual([entry["share_delta"] for entry in frames], [0.0, 0.0, 0.0])
+        self.assertTrue(all(entry["passed"] for entry in frames))
+        self.assertTrue(Path(sheet).is_file())
+        self.assertIsNone(data.action)  # given back
+        self.assertTrue(np.allclose([arm.rotation_euler.x, arm.rotation_euler.y, arm.rotation_euler.z], (0.3, 0.0, 0.0)))
+        self.assertEqual(scene.frame_current, 3)
 
 
 if __name__ == "__main__":
