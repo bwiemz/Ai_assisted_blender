@@ -1868,3 +1868,186 @@ One run of every step, Phase B's and C's included, on one machine with other ses
 | Unreal: `roundtrip.run` (import, readback, render) | 134.3 |
 
 `toon` took 0.002 s here because `sweep` had already set her up. Alone it takes 0.08 s.
+
+# The sixth gap list's art gates on real assets (Phase A)
+
+Phase A's close ran the art-QA gates on real assets:
+
+- G1, the deterministic gate;
+- G2c, the encoders;
+- G3, the critique packet;
+- G4, the taste critic.
+
+The defect benchmark measured each gate's catch rate and false-reject rate.
+
+The assets are scratch copies of six ResonantHorizon meshes, copied out of RH first and only read there:
+
+| Asset | Tier | Kind |
+|---|---|---|
+| Lyra (the hero, a Meshy mesh) | T1 | character |
+| Solstice | T1 | weapon |
+| House_A | T2 | building |
+| WallSegment | T2 | modular |
+| AncientOak | T2 | vegetation |
+| SupplyCrates | T3 | prop |
+
+The seventh asset is one block of gap list 5's Phase C district (11 VICTORIAN buildings, T3 building). Three more RH meshes the bench does not use (House_B, Volta, Barricade) make the style bible.
+
+`tools/agent/validate_gap6.py` reproduces every Blender number here, from runs on 2026-12-06 on the code at 9f769ce8. `tools/agent/validate_gap6_ue.py` reproduces the Unreal ones. Credits spent: $0. No step calls Meshy or Tripo, and the spend ledger reads $0.00 for the day and the month, against the $5 and $50 caps.
+
+## Running it
+
+```sh
+B=~/BlenderAgent/install/blender-5.3-agent/blender
+V="-b --factory-startup --python-exit-code 1 --python tools/agent/validate_gap6.py --"
+$B $V <rh_copy> <out> --only import,parts,gate,sheets,bible --no-critic         # part A
+BLENDER_AGENT_LABELS=<out>/labels ~/BlenderAgent/install/critic/.venv/bin/python \
+    ~/BlenderAgent/install/critic/bible.py add default <out>/bible/*             # the style bible
+$B $V <rh_copy> <out> --only encoders,bench --critic-port 9891                   # part B
+$B $V <rh_copy> <out> --only bench --answers G3.json --critic-port 9891          # part C
+python3 tools/agent/validate_gap6_ue.py --only gym                               # Unreal, alone
+```
+
+Part B needs the critic worker running (`launch.py start`, port 9891) with the run's label store (`BLENDER_AGENT_LABELS=<out>/labels`). By default the script writes labels to `<out>/labels`, never the real store, and it never passes `--calibrate`. Seven assets are too few to end a learned model's advisory status.
+
+- **The bench** breaks each asset's largest part by area with each defect, at strengths 0.5 and 1.0 and 2 seeds: 140 broken copies.
+- **G3's answers** come from a blind sample, described below.
+- **G4** did not run. No taste critic is trained, and training one needs 80 triage labels that do not exist yet.
+
+## What the run found and what changed
+
+| Finding | What changed | Before | After |
+|---|---|---|---|
+| G1 failed every asset on `uv_overlap`, measured over the whole mesh. Each of Lyra's materials has its own atlas from 0,0, and RH's environment pieces use tiling trims. | UV overlap is measured per material. A material whose faces mostly lie outside 0-1 tiles, and is left out. Vegetation's cards share texels by design and are not judged. | Lyra 75 %. 17 of 17 assets failed G1. | Lyra 2.8 %. House_A, WallSegment, AncientOak and SupplyCrates pass. |
+| G1 "caught" 100 % of copies at a 100 % false-reject rate: the gate failed the good assets too. | A gate's catches count only on assets whose good copy it passed. The rest are reported as left out. | G1 100 % / 100 % | G1 15 % / 43 %, 60 copies left out |
+| The bench broke the whole mesh, so `proportion_drift` was a uniform scale that no view can see. | It breaks the largest part by area. | whole mesh | one part |
+| Then it picked the mesh with the most faces. On the generated building that is the corner quoins, so every defect landed on a 12-vertex box. | It picks the largest part by world area across all of the asset's meshes. | the Block's sheets 0.000-0.003 % changed | the roof: 0.04-11 % |
+| Every defect on Lyra changed nothing. She has 57 ARKit shape keys, and a mesh with keys is drawn from them, so writes to its vertices were thrown away. | `defects.inject` breaks the basis key and moves every key by the same offset, as `sculpt`, `retopo` and `rbf` already do. | 0.000 % of her sheet changed, encoder scores identical | 0.4-5.8 % |
+| dino never scored. The style bible held only CLAY renders, and dino compares each CLAY and SILHOUETTE panel with the bible's renders of the same pass and view. | The bible is drawn as CLAY and SILHOUETTE from each of `bench_defects.ENCODER_VIEWS`: 48 renders. | dino: no score | dino scores every copy |
+| Triage would have queued taste's `panels.json` listings as sheets to show. | Triage shows only picture sheets. `gate.record_sheets` records a tagged asset's diagnostic sheet and its CLAY and TOON panels in one transaction. | — | — |
+
+Five findings about the assets themselves are recorded, not fixed:
+
+- **The generated buildings fail `manifold` and `normals`.** All 11 fail. Their facades are open shells: 832 of Block_0's 1586 facade faces lie on a boundary. The roof slab meets the parapet's outer walls, so four faces share an edge there, though every face points the right way. Whether to close the facades or to allow boundaries for buildings is Brandon's call.
+- **Lyra's Meshy mesh** has 36 non-manifold edges and 70 flipped faces, and her front silhouette matches her concept at 0.77, below 0.85.
+- **Solstice's UVs are stacked**: 95 % of its faces overlap.
+- **Its texel density spreads 4.96 times**, past T1's 2.0.
+- **No triangle budget exists for (T3, building), (T2, weapon) or (T2, vegetation).** Those checks are unmeasured.
+
+Four limits of the gates, recorded:
+
+- **No gate can see `plastic`.** It changes a material's roughness and specular. No panel renders the material's own shading: CLAY, MATCAP, SILHOUETTE and WIREFRAME override it, and TOON uses the toon settings. Every plastic copy's sheet and encoder panels are pixel-identical to the good asset's, so all 28 plastic copies count as misses for every gate. Catching it needs a lit material pass in `snapshot` and in the sheet. That is not built here.
+- **Lumps are below the sheet's resolution.** `lumpy` at strength 1.0 changes 0.04-1.9 % of a sheet's pixels. G3 caught none.
+- **Generic part names.** On meshes without named parts, `parts.auto` names them `part_00` and so on. A critique cannot name the broken part from the sheet alone, which shows no part names.
+- **Defects tear interleaved parts.** On Meshy's Lyra, `proportion_drift` scales only the vertices the torso does not share with other parts, so it tears the mesh into spikes rather than resizing the torso.
+
+![The bench's defects at strength 1.0 on their largest part. Top: House_A's base, good, melted, grown and its back flattened. Bottom: Lyra's torso from the back, good, melted, torn by proportion drift, and its back recoloured](img/validation_gap6_defects.png)
+
+## The numbers
+
+**G1 per tier** (part A):
+
+| Tier | Assets | Passed | Failed checks |
+|---|---|---|---|
+| T1 | 2 | 0 | uv_overlap 2, manifold 1, normals 1, silhouette 1, texel_spread 1 |
+| T2 | 3 | 3 | — |
+| T3 | 12 | 1 | manifold 11, normals 11 (the block's buildings) |
+
+**The defect benchmark** (part C): 7 good assets, 140 broken copies, none skipped.
+
+| Gate | Catch rate | False-reject rate | Good | Broken | Left out |
+|---|---|---|---|---|---|
+| G1 | 15 % | 43 % | 7 | 80 | 60 |
+| G2c | 11 % | 0 % | 7 | 140 | 0 |
+| G3 (blind sample) | 55 % | 0 % | 4 | 20 | 0 |
+| G4 | did not run: no taste critic is trained | | | | |
+
+G1's false rejects are real faults in the good assets (above): Lyra, Solstice and the Block.
+
+Catch rate per defect:
+
+| Gate | lumpy | melted_edges | proportion_drift | inconsistent_back | plastic |
+|---|---|---|---|---|---|
+| G1 | 0 % | 25 % | 50 % | 0 % | 0 % |
+| G2c | 14 % | 14 % | 29 % | 0 % | 0 % |
+| G3 | 0 % | 100 % | 100 % | 75 % | 0 % |
+
+**G1 is geometric.** It catches what moves its numbers:
+
+- `proportion_drift` through `texel_spread`;
+- `melted_edges` through the silhouette.
+
+It cannot see a back that differs in detail or colour.
+
+**G2c at a false-reject rate of 5 % or less** is weak with 7 good assets: no threshold may flag any good one. Each model's threshold and catch rate:
+
+| Model | Threshold | Catch rate |
+|---|---|---|
+| dino (style distance to the bible) | 0.824 | 1 % |
+| siglip | 0.0244 | 6 % |
+| aesthetic | -2.280 | 3 % |
+| reward3d | -2.944 | 1 % |
+
+G2c flags a copy when any model does, which gives 11 %. The learned gates stay advisory, as the spec has them, until a larger calibration set exists.
+
+**G3, sampled blind.** G3 has no model in Phase A: the agent answers the packet. Here the agent was this session's model. The sample was 4 assets (Lyra, House_A, SupplyCrates, the Block), each with its good copy and each defect at strength 1.0, seed 0: 24 sheets. They were copied under shuffled numbers, and the key was read only after every answer was written. After the injection fixes, Lyra's and the Block's 12 sheets were drawn and sampled again. The other 12 sheets were pixel-identical to the first draw, and their answers stand.
+
+- 11 of the 20 broken copies were flagged, and 0 of the 4 good ones.
+- Every flag was on a broken copy.
+- Nine named the defect that was injected. Two named another: a melted roof read as oversized, and a torn torso as lumpy.
+- Leaving out the four plastic copies, which nothing can see, G3 caught 11 of 16.
+
+Each asset's six copies were in the same sample. A real critique has no such reference, so 55 % is an upper bound.
+
+**How much each defect shows** (share of the sheet's pixels changed against the good copy, strength 1.0, seed 0):
+
+| Asset | lumpy | melted_edges | proportion_drift | inconsistent_back | plastic |
+|---|---|---|---|---|---|
+| Lyra | 0.42 % | 2.55 % | 5.84 % | 4.03 % | 0 % |
+| Solstice | 0.27 % | 1.07 % | 0.94 % | 1.59 % | 0 % |
+| House_A | 1.87 % | 10.0 % | 8.95 % | 0.95 % | 0 % |
+| WallSegment | 0.06 % | 2.49 % | 11.7 % | 0.33 % | 0 % |
+| AncientOak | 0.36 % | 6.28 % | 7.13 % | 0.16 % | 0 % |
+| SupplyCrates | 0.24 % | 6.33 % | 6.42 % | 0.85 % | 0 % |
+| Block | 0.04 % | 3.06 % | 11.1 % | 0.91 % | 0 % |
+
+**Run 1, before the fixes** (the whole mesh broken, UV overlap measured mesh-wide, no exclusion):
+
+- G1: 100 % caught at 100 % false reject.
+- G2c: 9.3 % at 0 %.
+
+The G2c figure is not comparable. Whole-mesh defects change more of every view, and dino did not score then.
+
+## In Unreal
+
+`validate_gap6_ue.py --only gym` ran alone, with the critic worker stopped and the engine's own Zen on 8559. Afterwards no file in the engine tree was newer than the run.
+
+**The turntable gym** used gap list 5's toon hero, TURNTABLE_8, under `toon_default`. It took 162 s. Every view passed: silhouette IoU 0.980-0.988, light, mid and dark share delta at most 0.019.
+
+| View | IoU | Share delta |
+|---|---|---|
+| az0 | 0.984 | 0.002 |
+| az45 | 0.980 | 0.019 |
+| az90 | 0.985 | 0.017 |
+| az135 | 0.981 | 0.003 |
+| az180 | 0.988 | 0.006 |
+| az225 | 0.982 | 0.006 |
+| az270 | 0.985 | 0.010 |
+| az315 | 0.983 | 0.002 |
+
+**The animated strip** played Lyra_Slash from three_quarter at 8 times. It took 170 s.
+
+- Every time passed: IoU 0.969-0.984, against 0.9.
+- At no time did Unreal stand still.
+- The light, mid and dark shares differ by 0.81-0.86 at every time. They are recorded, not gated: Blender's G-buffer preview draws Lyra's base colour without her textures (Task 132).
+
+## Timings
+
+| Step | Time |
+|---|---|
+| Import (7 assets and the block) | 0.04-1.0 s each |
+| `parts.auto` | 0.2-1.3 s (Lyra 1.3 s, 48 parts; House_A 0.9 s, 494 parts) |
+| `gate.check` | 0.2-2.4 s (Lyra 2.4 s); the block's 11 buildings 2.3 s together |
+| Diagnostic sheet and panels | 0.6-4.8 s |
+| Encoders (critic worker resident; 4 models, taste untrained) | Lyra 8.0 s, the others 0.5-1.1 s |
+| The bench (147 copies: G1, a G3 packet and 4 encoders each) | 517 s, about 3.5 s a copy |
