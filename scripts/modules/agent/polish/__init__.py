@@ -32,13 +32,14 @@ Typical use::
     agent.polish.apply(crate, "edge_wear", "lid", amount=0.4, width=0.2)
     agent.polish.OPERATORS["part_scale"].params    # each parameter's bounds and default
 
-``register`` adds an operator of one's own: a ``run(obj, region, params)`` that changes the
+``router`` maps a critique's defect to the operators to try and their parameters
+(``router.route``). ``register`` adds an operator of one's own: a ``run(obj, region, params)`` that changes the
 ``Region``'s ``co`` and calls its ``write``.
 """
 
 from __future__ import annotations
 
-from . import material, shape, surface
+from . import material, router, shape, surface
 from ._core import (
     DOMAINS,
     OPERATORS,
@@ -68,6 +69,7 @@ __all__ = (
     "apply",
     "material",
     "register",
+    "router",
     "shape",
     "surface",
 )
