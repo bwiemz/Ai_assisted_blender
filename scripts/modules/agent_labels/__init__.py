@@ -15,6 +15,7 @@ from __future__ import annotations
 from . import gpu
 from .store import (
     IMPLICIT_WEIGHT,
+    LOOP_STATUSES,
     QUEUE_REASONS,
     SCHEMA_VERSION,
     SOURCES,
@@ -24,6 +25,8 @@ from .store import (
     add_calibration,
     add_gate_results,
     add_label,
+    add_loop,
+    add_loop_step,
     add_pair,
     add_sheet,
     asset_id,
@@ -33,10 +36,12 @@ from .store import (
     next_items,
     set_threshold,
     threshold,
+    update_loop,
 )
 
 __all__ = (
     "IMPLICIT_WEIGHT",
+    "LOOP_STATUSES",
     "QUEUE_REASONS",
     "SCHEMA_VERSION",
     "SOURCES",
@@ -46,6 +51,8 @@ __all__ = (
     "add_calibration",
     "add_gate_results",
     "add_label",
+    "add_loop",
+    "add_loop_step",
     "add_pair",
     "add_sheet",
     "asset_id",
@@ -56,4 +63,5 @@ __all__ = (
     "next_items",
     "set_threshold",
     "threshold",
+    "update_loop",
 )

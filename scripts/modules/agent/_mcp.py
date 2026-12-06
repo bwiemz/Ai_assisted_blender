@@ -30,6 +30,7 @@ from . import docs as _docs
 from . import health as _health
 from . import image as _image
 from . import library as _library
+from . import loop as _loop
 from . import reference as _reference
 from . import schema as _schema
 from . import skin as _skin
@@ -46,6 +47,11 @@ __all__ = (
     "encoder_panels",
     "image_framing",
     "library_search",
+    "loop_abandon",
+    "loop_begin",
+    "loop_decide",
+    "loop_rebase",
+    "loop_step",
     "mesh_health",
     "node_schema",
     "pairwise_packet",
@@ -272,12 +278,7 @@ def critique_packet(
         raise ValueError("objects is empty; give at least one object name")
     if concept is not None:
         _ = _absolute("concept", concept)
-    if isinstance(lookdev, str):
-        _ = _absolute("lookdev", lookdev)
-    elif isinstance(lookdev, (list, tuple)):
-        for index, item in enumerate(cast("Sequence[object]", lookdev)):
-            if isinstance(item, Mapping) and isinstance(cast("Mapping[str, object]", item).get("path"), str):
-                _ = _absolute(f"lookdev[{index}].path", cast("Mapping[str, object]", item)["path"])
+    _lookdev_files(lookdev)
     _check_int_range("size", size, 32, 512)
     resolved = [resolve_object(name) for name in objects]
     found = dict(_critique.packet(resolved, questions=questions, part=part, concept=concept, lookdev=lookdev,
@@ -326,6 +327,119 @@ def pairwise_resolve(pair: str, answer_ab: Mapping[str, Any], answer_ba: Mapping
     :return: {"winner": "A" | "B" | None, "consistent"}.
     """
     return dict(_critique.resolve(_absolute("pair", pair), answer_ab, answer_ba))
+
+
+def _png(path: object, what: str) -> str:
+    """The PNG at ``path`` as base64, refused when it is larger than a client should be sent."""
+    png = Path(str(path)).read_bytes()
+    if _png_pixels(png) > _MAX_SHEET_PIXELS:
+        raise ValueError(f"{what} exceeds {_MAX_SHEET_PIXELS} pixels; lower size")
+    return base64.b64encode(png).decode("ascii")
+
+
+def _concept_files(concept: object) -> None:
+    """A concept's views are files on this machine: their paths must be absolute."""
+    if not isinstance(concept, Mapping):
+        return
+    for view, value in cast("Mapping[str, object]", concept).items():
+        masks = cast("Mapping[str, object]", value) if isinstance(value, Mapping) else {"all": value}
+        for region, path in masks.items():
+            if isinstance(path, str):
+                _ = _absolute(f"concept[{view!r}][{region!r}]", path)
+
+
+def _lookdev_files(lookdev: object) -> None:
+    """Lookdev renders (a gym.json, or a list of {"path", "view"}) are files: their paths must be absolute."""
+    if isinstance(lookdev, str):
+        _ = _absolute("lookdev", lookdev)
+    elif isinstance(lookdev, (list, tuple)):
+        for index, item in enumerate(cast("Sequence[object]", lookdev)):
+            if isinstance(item, Mapping) and isinstance(cast("Mapping[str, object]", item).get("path"), str):
+                _ = _absolute(f"lookdev[{index}].path", cast("Mapping[str, object]", item)["path"])
+
+
+def _with_sheets(found: Mapping[str, Any]) -> dict[str, Any]:
+    """A loop's result with its close-ups and its packet's sheet as base64 PNG."""
+    result = dict(found)
+    if result.get("closeups"):
+        result["closeups_png_base64"] = _png(result["closeups"], "the close-ups")
+    packet = result.get("packet")
+    if isinstance(packet, Mapping):
+        result["png_base64"] = _png(cast("Mapping[str, Any]", packet)["sheet"]["path"], "the packet's sheet")
+    return result
+
+
+def loop_begin(
+    objects: Sequence[str],
+    part: str,
+    *,
+    max_tries: int = 4,
+    concept: Mapping[str, Any] | None = None,
+    lookdev: str | Sequence[Mapping[str, str]] | None = None,
+    tier: str | None = None,
+    kind: str | None = None,
+    size: int = 192,
+) -> dict[str, Any]:
+    """
+    ``agent.loop.begin`` on ``part`` of ``objects`` (names), its pictures in the label store's
+    ``loops``. Concept and lookdev paths are absolute.
+
+    :return: {"loop", "packet", "checkpoint", "closeups", "closeups_png_base64", "png_base64"}
+        (the packet's sheet).
+    """
+    names = _names("objects", objects)
+    if not names:
+        raise ValueError("objects is empty; give at least one object name")
+    _concept_files(concept)
+    _lookdev_files(lookdev)
+    _check_int_range("size", size, 32, 256)
+    resolved = [resolve_object(name) for name in names]
+    return _with_sheets(_loop.begin(resolved, part, max_tries=max_tries, concept=concept, lookdev=lookdev,
+                                    tier=tier, kind=kind, size=size))
+
+
+def loop_step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.loop.step``: one try at the flaw ``critique`` (the answer to the loop's packet) names.
+
+    :return: {"applied", "pair", "gates", "regenerate", "done", "reason"}; the pair's packets each
+        with "png_base64".
+    """
+    found = dict(_loop.step(loop, critique))
+    pair = found.get("pair")
+    if isinstance(pair, Mapping):
+        packets = [{**each, "png_base64": _png(each["image"], f"the pair's {each['order']} image")}
+                   for each in cast("list[dict[str, Any]]", cast("Mapping[str, Any]", pair)["packets"])]
+        found["pair"] = {**pair, "packets": packets}
+    return found
+
+
+def loop_decide(loop: str, answer_ab: Mapping[str, Any], answer_ba: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.loop.decide``: keep or roll back the loop's waiting step.
+
+    :return: {"kept", "reason", "tries", "done", "packet"}, and "png_base64" (the next packet's
+        sheet) unless done.
+    """
+    return _with_sheets(_loop.decide(loop, answer_ab, answer_ba))
+
+
+def loop_rebase(loop: str) -> dict[str, Any]:
+    """
+    ``agent.loop.rebase``: the scene as it is becomes the loop's base.
+
+    :return: As :func:`loop_begin`.
+    """
+    return _with_sheets(_loop.rebase(loop))
+
+
+def loop_abandon(loop: str) -> dict[str, Any]:
+    """
+    ``agent.loop.abandon``: restore the loop's base and end it.
+
+    :return: {"loop", "status", "tries"}.
+    """
+    return dict(_loop.abandon(loop))
 
 
 def qa_sheet(

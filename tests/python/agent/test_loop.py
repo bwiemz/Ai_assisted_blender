@@ -1,0 +1,447 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# (tmp, folder and old are set in setUp, as unittest does)
+# pyright: reportUninitializedInstanceVariable=false
+
+"""The refinement loop (agent.loop): checkpoint, critique, apply, judge, keep or roll back."""
+
+import base64
+import json
+import os
+import tempfile
+import unittest
+from collections.abc import Callable, Generator, Mapping
+from contextlib import closing, contextmanager
+from pathlib import Path
+from typing import Any, cast, override
+from unittest import mock
+
+import agent_labels
+import bmesh
+import bpy
+import numpy as np
+import numpy.typing as npt
+from agent import _mcp as agent_mcp
+from agent import checkpoint, defects, gate, loop, parts
+from agent.polish import _masks
+
+Floats = npt.NDArray[np.float64]
+
+#: Pairwise answers preferring the after (a is the before, b the after), and the before.
+AFTER = ({"winner": "right"}, {"winner": "left"})  # AB has the after on the right, BA on the left
+BEFORE = ({"winner": "left"}, {"winner": "right"})
+
+
+def link(name: str, bm: bmesh.types.BMesh) -> bpy.types.Object:
+    mesh = bpy.data.meshes.new(name)
+    try:
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    scene = bpy.context.scene
+    assert scene is not None
+    scene.collection.objects.link(obj)
+    return obj
+
+
+def mesh_of(obj: bpy.types.Object) -> bpy.types.Mesh:
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    return mesh
+
+
+def co_of(obj: bpy.types.Object) -> Floats:
+    mesh = mesh_of(obj)
+    co = np.zeros(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", co)
+    return co.reshape(-1, 3)
+
+
+def state(name: str) -> bytes:
+    """The mesh's positions and face corners, as bytes: equal only when the mesh is."""
+    mesh = mesh_of(bpy.data.objects[name])
+    co = np.zeros(len(mesh.vertices) * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    corners = np.zeros(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corners)
+    return co.tobytes() + corners.tobytes()
+
+
+def dome(name: str = "Ball") -> bpy.types.Object:
+    """An icosphere: its upper half the part ``dome``, the rest ``base``; a T3 prop."""
+    bm = bmesh.new()
+    _ = bmesh.ops.create_icosphere(bm, subdivisions=4, radius=1.0)
+    ball = link(name, bm)
+    mesh = mesh_of(ball)
+    centres = np.zeros(len(mesh.polygons) * 3)
+    mesh.polygons.foreach_get("center", centres)
+    _ = parts.assign(ball, ["dome" if z > 0.0 else "base" for z in centres.reshape(-1, 3)[:, 2]])
+    _ = gate.tag_asset(ball, tier="T3", kind="prop")
+    return ball
+
+
+def box(name: str = "Box", width: float = 1.0) -> bpy.types.Object:
+    """A cube cut twice along each edge, ``width`` wide in x: its top the part ``lid``, the rest ``box``."""
+    bm = bmesh.new()
+    _ = bmesh.ops.create_cube(bm, size=1.0)
+    _ = bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=2, use_grid_fill=True)
+    for vert in bm.verts:
+        vert.co.x *= width
+    obj = link(name, bm)
+    mesh = mesh_of(obj)
+    centres = np.zeros(len(mesh.polygons) * 3)
+    mesh.polygons.foreach_get("center", centres)
+    _ = parts.assign(obj, ["lid" if z > 0.25 else "box" for z in centres.reshape(-1, 3)[:, 2]])
+    _ = gate.tag_asset(obj, tier="T3", kind="prop")
+    return obj
+
+
+def answer(packet: Mapping[str, Any], *flaw: tuple[str, str, int]) -> dict[str, Any]:
+    """An answer to ``packet``: every question "yes", and the flaw given, if any."""
+    return {"answers": {q["id"]: "yes" for q in packet["questions"]},
+            "critique": [{"part": part, "defect": defect, "severity": severity} for part, defect, severity in flaw]}
+
+
+def dome_curvature(name: str) -> float:
+    """The variance of the dome's curvature away from its rim."""
+    ball = bpy.data.objects[name]
+    co = co_of(ball)
+    faces = parts.faces_of(ball, "dome")
+    mesh = mesh_of(ball)
+    held = np.zeros(len(mesh.vertices), dtype=np.bool_)
+    for face in faces:
+        held[list(cast(Any, mesh.polygons[int(face)].vertices))] = True
+    inner = np.flatnonzero(held & (co[:, 2] > 0.3))
+    return float(np.var(_masks.curvature(ball)[inner]))
+
+
+def nudge(obj: bpy.types.Object, op: str, part: str, **params: Any) -> dict[str, Any]:
+    """A stand-in operator that always applies: it lifts the part's first face's first corner."""
+    mesh = mesh_of(obj)
+    face = mesh.polygons[int(parts.faces_of(obj, part)[0])]
+    mesh.vertices[cast(Any, face.vertices)[0]].co.z += 0.01
+    mesh.update()
+    return {"op": op, "part": part, "params": params, "changed_faces": 1}
+
+
+@contextmanager
+def operators(run: Callable[..., dict[str, Any]]) -> Generator[None, None, None]:
+    """Every polish operator the loop applies is ``run`` instead."""
+    with mock.patch.object(loop, "_apply", run):
+        yield
+
+
+class LoopTest(unittest.TestCase):
+    tmp: tempfile.TemporaryDirectory[str]
+    folder: Path
+    old: str | None
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        checkpoint.clear()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+        self.old = os.environ.get("BLENDER_AGENT_LABELS")
+        os.environ["BLENDER_AGENT_LABELS"] = str(self.folder / "labels")
+
+    @override
+    def tearDown(self) -> None:
+        checkpoint.clear()
+        if self.old is None:
+            os.environ.pop("BLENDER_AGENT_LABELS", None)
+        else:
+            os.environ["BLENDER_AGENT_LABELS"] = self.old
+        self.tmp.cleanup()
+
+    def rows(self, sql: str, *args: object) -> list[tuple[Any, ...]]:
+        with closing(agent_labels.connect()) as conn:
+            return [tuple(row) for row in conn.execute(sql, args).fetchall()]
+
+    def begin(self, obj: bpy.types.Object | str, part: str, **kwargs: Any) -> dict[str, Any]:
+        return loop.begin(obj, part, size=64, out_dir=str(self.folder / "loops"), **kwargs)
+
+    def loop_checkpoints(self, loop_id: str) -> list[str]:
+        return [name for name, _size in checkpoint.list() if name.startswith(f"loop:{loop_id}:")]
+
+    def test_loop_keeps_win(self) -> None:
+        """A lumpy dome, a critique naming it lumpy and a pairwise win for "after": the step is
+        kept, the dome's curvature varies less, and the win is an implicit label."""
+        ball = dome()
+        _ = defects.inject(ball, "lumpy", part="dome", strength=1.0, seed=3)
+        lumpy = dome_curvature("Ball")
+        began = self.begin(ball, "dome")
+        self.assertEqual(self.loop_checkpoints(began["loop"]), [began["checkpoint"]])
+        self.assertEqual(began["checkpoint"], f"loop:{began['loop']}:base")
+        self.assertTrue(Path(began["closeups"]).is_file())
+        self.assertEqual(self.rows("SELECT part, max_tries, tries, paid, status FROM loops WHERE loop_id=?",
+                                   began["loop"]), [("dome", 4, 0, 0, "open")])
+        stepped = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+        self.assertEqual([applied["op"] for applied in stepped["applied"]], ["smooth_lumps", "recalc_weighted_normals"])
+        self.assertIsNone(stepped["regenerate"])
+        self.assertEqual(stepped["gates"]["regressed"], [])
+        self.assertEqual([p["order"] for p in stepped["pair"]["packets"]], ["AB", "BA"])
+        smooth = dome_curvature("Ball")
+        self.assertLess(smooth, lumpy)
+        decided = loop.decide(began["loop"], *AFTER)
+        self.assertEqual((decided["kept"], decided["reason"], decided["tries"], decided["done"]),
+                         (True, "kept", 1, False))
+        self.assertTrue(Path(decided["packet"]["packet"]).is_file())
+        self.assertAlmostEqual(dome_curvature("Ball"), smooth)  # kept: not rolled back
+        steps = self.rows("SELECT try, ops, kept, reason, critique FROM loop_steps WHERE loop_id=?", began["loop"])
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0][:1] + steps[0][2:4], (1, 1, "kept"))
+        self.assertEqual([op["op"] for op in json.loads(steps[0][1])], ["smooth_lumps", "recalc_weighted_normals"])
+        self.assertEqual(json.loads(steps[0][4]), {"part": "dome", "defect": "lumpy", "severity": 2})
+        wins = self.rows("SELECT a, b, winner, source FROM pairs")
+        self.assertEqual(len(wins), 1)
+        self.assertEqual(wins[0][2:], ("A", "implicit"))
+        self.assertEqual(wins[0][1], gate.asset_of(bpy.data.objects["Ball"]))
+        self.assertNotEqual(wins[0][0], wins[0][1])
+        # The kept state is the new base: abandoning goes back to it, not to the lumpy dome.
+        _ = loop.abandon(began["loop"])
+        self.assertAlmostEqual(dome_curvature("Ball"), smooth)
+
+    def test_loop_rolls_back_failed_op(self) -> None:
+        """An operator that changes the mesh and then raises leaves it byte-identical to the
+        loop's checkpoint; the try is logged ``kept`` 0, and its attempts are not given again."""
+        ball = dome()
+        began = self.begin(ball, "dome")
+        held = state("Ball")
+
+        def broken(obj: bpy.types.Object, op: str, part: str, **_params: Any) -> dict[str, Any]:
+            mesh = mesh_of(obj)
+            mesh.vertices[0].co.z += 0.5
+            raise RuntimeError(f"{op} on {part} broke")
+
+        with operators(broken):
+            stepped = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+        self.assertEqual(stepped["applied"], [])
+        self.assertIsNone(stepped["pair"])
+        self.assertIn("smooth_lumps on dome broke", stepped["reason"])
+        self.assertEqual(state("Ball"), held)
+        self.assertEqual(self.rows("SELECT try, kept FROM loop_steps WHERE loop_id=?", began["loop"]), [(1, 0)])
+        self.assertEqual(self.rows("SELECT tries FROM loops WHERE loop_id=?", began["loop"]), [(1,)])
+        # No decision waits: the next step goes on, to the defect's next operator.
+        again = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+        self.assertEqual([applied["op"] for applied in again["applied"]], ["transfer_normal_cage"])
+
+    def test_inconsistent_pairwise_is_no_win(self) -> None:
+        """Two orders that disagree are no win: the step is rolled back."""
+        ball = dome()
+        _ = defects.inject(ball, "lumpy", part="dome", strength=1.0, seed=3)
+        began = self.begin(ball, "dome")
+        held = state("Ball")
+        _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+        self.assertNotEqual(state("Ball"), held)
+        decided = loop.decide(began["loop"], {"winner": "right"}, {"winner": "right"})
+        self.assertFalse(decided["kept"])
+        self.assertIn("inconsistent", decided["reason"])
+        self.assertEqual(state("Ball"), held)
+        self.assertEqual(self.rows("SELECT kept FROM loop_steps"), [(0,)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM pairs"), [(0,)])
+        # The before winning, or a tie, is no win either.
+        for answers, why in ((BEFORE, "before"), (({"winner": "tie"}, {"winner": "tie"}), "tie")):
+            with operators(nudge):
+                _ = loop.step(began["loop"], answer(began["packet"], ("dome", "melted_edges", 1)))
+            decided = loop.decide(began["loop"], *answers)
+            self.assertFalse(decided["kept"])
+            self.assertIn(why, decided["reason"])
+            self.assertEqual(state("Ball"), held)
+
+    def test_gate_regression_rolls_back(self) -> None:
+        """An operator that opens a hole fails Gate 1's manifold check: rolled back, even when
+        the pairwise judgement prefers it."""
+        lidded = box()
+        began = self.begin(lidded, "lid")
+        held = state("Box")
+
+        def punch(obj: bpy.types.Object, op: str, part: str, **params: Any) -> dict[str, Any]:
+            mesh = mesh_of(obj)
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(mesh)
+                bm.faces.ensure_lookup_table()
+                _ = bmesh.ops.delete(bm, geom=[bm.faces[int(parts.faces_of(obj, part)[0])]], context='FACES_ONLY')
+                bm.to_mesh(mesh)
+            finally:
+                bm.free()
+            return {"op": op, "part": part, "params": params, "changed_faces": 1}
+
+        with operators(punch):
+            stepped = loop.step(began["loop"], answer(began["packet"], ("lid", "bad_topology", 1)))
+        self.assertIn("manifold", stepped["gates"]["regressed"])
+        self.assertTrue(stepped["gates"]["before"])
+        self.assertFalse(stepped["gates"]["after"])
+        decided = loop.decide(began["loop"], *AFTER)
+        self.assertFalse(decided["kept"])
+        self.assertIn("manifold", decided["reason"])
+        self.assertEqual(state("Box"), held)
+
+    def test_bad_critique_names_field(self) -> None:
+        """A critique that is wrong is refused, naming the field at fault, and changes nothing:
+        no try, no row, the mesh as it was. So are an unknown loop and a flaw on another part."""
+        ball = dome()
+        began = self.begin(ball, "dome")
+        held = state("Ball")
+        good = answer(began["packet"], ("dome", "lumpy", 2))
+        cases: list[tuple[object, type[Exception], str]] = [
+            ({**good, "critique": [{"part": "dome", "defect": "lumpy", "severity": 7}]}, ValueError, "severity"),
+            ({**good, "critique": [{"part": "dome", "defect": "lumpi", "severity": 2}]}, ValueError, "lumpy"),
+            ({"critique": good["critique"]}, ValueError, "answers"),
+            ({**good, "critique": [{"part": "base", "defect": "lumpy", "severity": 2}]}, ValueError, "part"),
+            (["lumpy"], TypeError, "answer"),
+        ]
+        for bad, kind, name in cases:
+            with self.subTest(name=name), self.assertRaisesRegex(kind, name):
+                _ = loop.step(began["loop"], bad)  # pyright: ignore[reportArgumentType]  (an MCP caller's wrong type)
+        with self.assertRaisesRegex(ValueError, "loop"):
+            _ = loop.step("nope", good)
+        with self.assertRaisesRegex(ValueError, "decide|step"):
+            _ = loop.decide(began["loop"], *AFTER)  # no step waits
+        self.assertEqual(state("Ball"), held)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM loop_steps"), [(0,)])
+        self.assertEqual(self.rows("SELECT tries FROM loops"), [(0,)])
+        # A step waiting for its decision takes no other step; a bad answer to the pair changes nothing.
+        _ = loop.step(began["loop"], good)
+        with self.assertRaisesRegex(ValueError, "decide"):
+            _ = loop.step(began["loop"], good)
+        with self.assertRaisesRegex(ValueError, "winner"):
+            _ = loop.decide(began["loop"], {"winner": "after"}, AFTER[1])
+        self.assertTrue(loop.decide(began["loop"], *AFTER)["kept"] in (True, False))
+        for bad_tries in (2, 6, 4.5):
+            with self.subTest(max_tries=bad_tries), self.assertRaisesRegex((ValueError, TypeError), "max_tries"):
+                _ = self.begin("Ball", "dome", max_tries=bad_tries)
+        with self.assertRaisesRegex(ValueError, "part"):
+            _ = self.begin("Ball", "lid")
+        self.assertEqual(len(self.rows("SELECT * FROM loops")), 1)
+
+    def test_max_tries_enqueues_cap_hit(self) -> None:
+        """A loop whose tries all fail is done at ``max_tries``, and its asset waits in triage as
+        ``cap_hit``; a done loop takes no more steps."""
+        lidded = box()
+        began = self.begin(lidded, "lid", max_tries=3)
+        flaw = ("lid", "proportion_drift", 1)
+        for tries in (1, 2, 3):
+            with operators(nudge):
+                _ = loop.step(began["loop"], answer(began["packet"], flaw))
+            decided = loop.decide(began["loop"], *BEFORE)
+            self.assertEqual((decided["kept"], decided["tries"], decided["done"]), (False, tries, tries == 3))
+        self.assertIsNone(decided["packet"])
+        self.assertEqual(self.rows("SELECT asset_id, reason FROM queue"),
+                         [(gate.asset_of(bpy.data.objects["Box"]), "cap_hit")])
+        self.assertEqual(self.rows("SELECT tries, status FROM loops"), [(3, "done")])
+        with self.assertRaisesRegex(ValueError, "done"):
+            _ = loop.step(began["loop"], answer(began["packet"], flaw))
+        # Every attempt of a defect tried: the loop ends there, in triage too.
+        other = self.begin(box("Other"), "lid", max_tries=5)
+        with operators(nudge):
+            stepped = loop.step(other["loop"], answer(other["packet"], ("lid", "bad_topology", 1)))
+        self.assertEqual([applied["op"] for applied in stepped["applied"]], ["relax_topology", "clean_part_topology"])
+        _ = loop.decide(other["loop"], *BEFORE)
+        ended = loop.step(other["loop"], answer(other["packet"], ("lid", "bad_topology", 1)))
+        self.assertTrue(ended["done"])
+        self.assertIn("tried", ended["reason"])
+        self.assertEqual(self.rows("SELECT status FROM loops WHERE loop_id=?", other["loop"]), [("exhausted",)])
+        self.assertEqual(len(self.rows("SELECT * FROM queue WHERE reason='cap_hit'")), 2)
+
+    def test_no_checkpoint_leak(self) -> None:
+        """After a loop is done, abandoned or found clean, none of its checkpoints is left, and
+        abandoning restores its base (a waiting step's change undone)."""
+        before = checkpoint.list()
+        ball = dome()
+        done = self.begin(ball, "dome", max_tries=3)
+        for defect in ("lumpy", "melted_edges", "face_artifact"):
+            with operators(nudge):
+                _ = loop.step(done["loop"], answer(done["packet"], ("dome", defect, 1)))
+            _ = loop.decide(done["loop"], *BEFORE)
+        self.assertEqual(self.loop_checkpoints(done["loop"]), [])
+        held = state("Ball")
+        left = self.begin("Ball", "dome")
+        _ = loop.step(left["loop"], answer(left["packet"], ("dome", "lumpy", 3)))
+        self.assertNotEqual(state("Ball"), held)
+        abandoned = loop.abandon(left["loop"])
+        self.assertEqual(abandoned["status"], "abandoned")
+        self.assertEqual(state("Ball"), held)
+        self.assertEqual(self.loop_checkpoints(left["loop"]), [])
+        clean = self.begin("Ball", "dome")
+        ended = loop.step(clean["loop"], answer(clean["packet"]))
+        self.assertEqual((ended["done"], ended["reason"], ended["applied"]), (True, "clean", None))
+        self.assertEqual(self.loop_checkpoints(clean["loop"]), [])
+        self.assertEqual(checkpoint.list(), before)
+        self.assertEqual(self.rows("SELECT status FROM loops ORDER BY created_at, rowid"),
+                         [("done",), ("abandoned",), ("clean",)])
+        with self.assertRaisesRegex(ValueError, "abandoned"):
+            _ = loop.abandon(left["loop"])
+
+    def test_one_paid_per_loop(self) -> None:
+        """A defect no operator fixes asks for one paid regeneration; a second in the same loop is
+        skipped and logged ``paid_cap``. Until the first is taken in (``rebase``), no step runs."""
+        ball = dome()
+        began = self.begin(ball, "dome")
+        held = state("Ball")
+        first = loop.step(began["loop"], answer(began["packet"], ("dome", "inconsistent_back", 3)))
+        self.assertEqual(first["regenerate"], {"part": "dome", "defect": "inconsistent_back"})
+        self.assertEqual((first["applied"], first["pair"], first["gates"]), (None, None, None))
+        self.assertEqual(self.rows("SELECT paid, tries FROM loops"), [(1, 1)])
+        with self.assertRaisesRegex(ValueError, "rebase"):
+            _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 1)))
+        rebased = loop.rebase(began["loop"])
+        self.assertEqual(rebased["checkpoint"], began["checkpoint"])
+        second = loop.step(began["loop"], answer(rebased["packet"], ("dome", "melted_subpart", 3)))
+        self.assertIsNone(second["regenerate"])
+        self.assertEqual(second["reason"], "paid_cap")
+        self.assertEqual(self.rows("SELECT reason, kept FROM loop_steps ORDER BY id"),
+                         [("regenerate", 0), ("paid_cap", 0)])
+        self.assertEqual(self.rows("SELECT paid, tries FROM loops"), [(1, 2)])
+        self.assertEqual(state("Ball"), held)
+
+    def test_mcp_loop_round_trip(self) -> None:
+        """The MCP layer's loop: begin gives the close-ups and the packet's sheet as PNG, a step
+        its pair's two images, a kept decision the next sheet; a concept path that is not
+        absolute is refused by name."""
+        _ = dome()
+        began = agent_mcp.loop_begin(["Ball"], "dome", size=64)
+        for key in ("closeups_png_base64", "png_base64"):
+            self.assertTrue(base64.b64decode(began[key]).startswith(b"\x89PNG"), key)
+        stepped = agent_mcp.loop_step(began["loop"], answer(began["packet"], ("dome", "lumpy", 1)))
+        self.assertEqual([p["order"] for p in stepped["pair"]["packets"]], ["AB", "BA"])
+        for packet in stepped["pair"]["packets"]:
+            self.assertTrue(base64.b64decode(packet["png_base64"]).startswith(b"\x89PNG"))
+        decided = agent_mcp.loop_decide(began["loop"], *AFTER)
+        self.assertTrue(decided["kept"])
+        self.assertTrue(base64.b64decode(decided["png_base64"]).startswith(b"\x89PNG"))
+        self.assertEqual(agent_mcp.loop_abandon(began["loop"])["status"], "abandoned")
+        with self.assertRaisesRegex(ValueError, r"concept\['front'\]\['all'\] must be an absolute path"):
+            _ = agent_mcp.loop_begin(["Ball"], "dome", concept={"front": "concept.png"})
+        with self.assertRaisesRegex(ValueError, "size"):
+            _ = agent_mcp.loop_begin(["Ball"], "dome", size=512)
+        with self.assertRaisesRegex(ValueError, r"lookdev\[0\]\.path must be an absolute path"):
+            _ = agent_mcp.loop_begin(["Ball"], "dome", lookdev=[{"path": "front.png", "view": "front"}])
+
+    def test_concept_gives_direction(self) -> None:
+        """With a concept, proportion drift is fixed one way only: a part narrower than the
+        concept's is made larger, a wider one smaller."""
+        for width, way in ((1.6, "+"), (0.6, "-")):
+            with self.subTest(width=width):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                shape = box("Concept", width=width)
+                concept = gate.concept_masks(shape)
+                bpy.data.objects.remove(shape)
+                lidded = box()
+                began = self.begin(lidded, "lid", concept=concept, origin="TOP")
+                stepped = loop.step(began["loop"], answer(began["packet"], ("lid", "proportion_drift", 1)))
+                attempts = [applied["attempt"] for applied in stepped["applied"]]
+                self.assertTrue(attempts and all(a.endswith(f":{way}") for a in attempts), attempts)
+                _ = loop.abandon(began["loop"])
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.argv = [__file__] + (sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
+    _ = unittest.main()

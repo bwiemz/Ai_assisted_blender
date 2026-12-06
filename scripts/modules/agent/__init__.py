@@ -63,6 +63,8 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
                   the defect benchmark, and picking a learned gate's threshold
 - ``polish``      bounded polish operators on one part (proportions, lumps, creases, symmetry...), each
                   undone when it fails or breaks the mesh
+- ``loop``        the refinement loop: checkpoint a part, critique it, apply the router's operators, keep a
+                  step only when Gate 1 holds and a pairwise judgement prefers it, else roll back
 - ``kit``         modular building kits: pieces made to one grid, checked against it, assembled cell by cell
 - ``building``    buildings: facades from a split grammar in a style, whole buildings on a footprint,
                   interior cards, floor plans
@@ -131,6 +133,7 @@ if TYPE_CHECKING:
     from . import kit as kit
     from . import library as library
     from . import lipsync as lipsync
+    from . import loop as loop
     from . import mocap as mocap
     from . import modstack as modstack
     from . import motion as motion
@@ -228,6 +231,7 @@ SUBMODULES: tuple[str, ...] = (
     "critique",
     "defects",
     "polish",
+    "loop",
 )
 
 

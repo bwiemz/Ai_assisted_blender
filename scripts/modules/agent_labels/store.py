@@ -12,6 +12,7 @@ Stdlib only: Blender, the MCP server, the critic worker and the triage app all i
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import sys
@@ -22,6 +23,7 @@ from typing import Any
 
 __all__ = (
     "IMPLICIT_WEIGHT",
+    "LOOP_STATUSES",
     "QUEUE_REASONS",
     "SCHEMA_VERSION",
     "SOURCES",
@@ -31,6 +33,8 @@ __all__ = (
     "add_calibration",
     "add_gate_results",
     "add_label",
+    "add_loop",
+    "add_loop_step",
     "add_pair",
     "add_sheet",
     "asset_id",
@@ -40,6 +44,7 @@ __all__ = (
     "next_items",
     "set_threshold",
     "threshold",
+    "update_loop",
 )
 
 #: The schema :func:`connect` migrates a store to (``PRAGMA user_version``).
@@ -54,6 +59,8 @@ SOURCES = ("triage", "panel", "implicit")
 IMPLICIT_WEIGHT: Mapping[str, float] = {"promoted": 0.5, "regenerated": 0.5, "polish_win": 0.3}
 #: Triage queue reasons, most urgent first: the order :func:`next_items` serves them in.
 QUEUE_REASONS = ("bootstrap", "manual_review", "cap_hit", "borderline", "audit")
+#: A refinement loop's status: ``open``, then how it ended (``agent.loop``).
+LOOP_STATUSES = ("open", "clean", "done", "exhausted", "abandoned")
 
 _DEFAULT_DIR = Path("~/BlenderAgent/labels")
 _FORBIDDEN = Path("~/.config/blender")
@@ -432,6 +439,56 @@ def enqueue(conn: sqlite3.Connection, asset: str, reason: str, *, sheet_id: int 
                  (asset, asset, _now()))
     cursor = conn.execute("INSERT INTO queue (asset_id, reason, sheet_id, created_at) VALUES (?, ?, ?, ?)",
                           (asset, reason, sheet, _now()))
+    return int(cursor.lastrowid or 0)
+
+
+def add_loop(conn: sqlite3.Connection, loop_id: str, asset: str, part: str, *, max_tries: int) -> None:
+    """
+    Record a refinement loop as it begins: no tries yet, none of them paid, ``open``.
+
+    :param loop_id: The loop's id.
+    :param asset: The id of the asset it polishes.
+    :param part: The part it polishes.
+    :param max_tries: The most tries it takes.
+    """
+    now = _now()
+    _ = conn.execute("INSERT INTO loops (loop_id, asset_id, part, max_tries, tries, paid, status, created_at, "
+                     "updated_at) VALUES (?, ?, ?, ?, 0, 0, 'open', ?, ?)",
+                     (_text(loop_id, "loop_id"), _text(asset, "asset"), _text(part, "part"),
+                      _whole(max_tries, "max_tries"), now, now))
+
+
+def update_loop(conn: sqlite3.Connection, loop_id: str, *, tries: int, paid: int, status: str) -> None:
+    """
+    Bring a loop's row up to date: its tries, its paid regenerations and its status.
+
+    :param status: One of :data:`LOOP_STATUSES`.
+    :raises ValueError: For an unknown status, or a loop not recorded.
+    """
+    state = _choice(status, "status", LOOP_STATUSES)
+    cursor = conn.execute("UPDATE loops SET tries=?, paid=?, status=?, updated_at=? WHERE loop_id=?",
+                          (_whole(tries, "tries"), _whole(paid, "paid"), state, _now(), _text(loop_id, "loop_id")))
+    if cursor.rowcount == 0:
+        raise ValueError(f"loop_id: no loop {loop_id!r} is recorded")
+
+
+def add_loop_step(conn: sqlite3.Connection, loop_id: str, try_number: int, critique: object, ops: object, *,
+                  kept: bool, reason: str) -> int:
+    """
+    Log one step of a refinement loop.
+
+    :param try_number: The try it was (1 for the first).
+    :param critique: The flaw it answered (``{"part", "defect", "severity"}``, or None for none),
+        stored as JSON.
+    :param ops: What it tried (each ``{"op", "params", "attempt"}``), stored as JSON.
+    :param kept: Whether its change was kept.
+    :param reason: Why it was kept or not (``kept``, ``paid_cap``, a failure...).
+    :returns: The step's row id.
+    """
+    cursor = conn.execute("INSERT INTO loop_steps (loop_id, try, critique, ops, kept, reason, created_at) "
+                          "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                          (_text(loop_id, "loop_id"), _whole(try_number, "try_number"), json.dumps(critique),
+                           json.dumps(ops), _flag(kept, "kept"), _text(reason, "reason"), _now()))
     return int(cursor.lastrowid or 0)
 
 
