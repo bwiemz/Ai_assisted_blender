@@ -20,6 +20,10 @@ records its topology (:func:`topology_hash`), which ``agent.gate.check`` holds T
 keys by group, with ranges and mirror symmetry) on a base character, and ``sliders.set(obj,
 values)`` sets them, clamped to their ranges.
 
+``fit`` fits them to a concept sheet: ``fit.to_concept(obj, concept)`` searches the sliders whose
+silhouettes (and marked regions: eyes, mouth, hands) best match the concept's views, returning the
+best sets for a pairwise tournament; :func:`measure` gives the hero's height, girths and lengths.
+
 Typical use::
 
     body = agent.hero.base.load("BODY")
@@ -36,7 +40,8 @@ Typical use::
 
 from __future__ import annotations
 
-from . import base, character, sliders
+from . import base, character, fit, sliders
 from .character import base_character, face_loops, topology_hash
+from .fit import measure
 
-__all__ = ("base", "base_character", "character", "face_loops", "sliders", "topology_hash")
+__all__ = ("base", "base_character", "character", "face_loops", "fit", "measure", "sliders", "topology_hash")
