@@ -17,7 +17,7 @@ from typing import Any, override
 import agent_labels
 import bmesh
 import bpy
-from agent import gate, kit
+from agent import gate, kit, parts
 from mathutils import Matrix
 
 
@@ -178,6 +178,22 @@ class GateTest(unittest.TestCase):
         mirrored = stacked()
         mirrored["agent_uv_mirrored"] = True
         self.assertIsNot(verdict(gate.check(mirrored, "T3", "prop"), "uv_overlap"), False)
+
+    def test_card_lying_on_a_face(self) -> None:
+        """A card on a face (a hair cap's underside on the scalp) leaves the face seen, not the inside past it."""
+        cube = box()
+        bm = bmesh.new()
+        made = bmesh.ops.create_cube(bm, size=0.6, matrix=Matrix.Translation((0.0, 0.0, 0.8)))  # its bottom at z 0.5
+        cap = linked("Cap", bm)
+        mesh = cap.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertEqual(len(made["verts"]), 8)
+        _ = parts.assign(cap, ["hair_cap"] * len(mesh.polygons))
+        result = gate.check([cube, cap], "T3", "prop")
+        shares = {c["view"]: c["value"] for c in found(result, "normals") if c["view"] is not None}
+        self.assertEqual(set(shares), set(gate.CLAY_VIEWS))
+        for view, share in shares.items():
+            self.assertEqual(share, 0.0, view)
 
     def test_door_clearance(self) -> None:
         door = kit.piece("WALL_DOOR")

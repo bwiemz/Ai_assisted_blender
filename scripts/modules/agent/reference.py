@@ -6,7 +6,8 @@
 
 """
 Matching a model to its concept turnaround: split the turnaround sheet into its views, render the
-model's silhouette in each, and measure how the shapes differ.
+model's silhouette in each, and measure how the shapes differ; ``align`` also finds how far the
+model is turned from the concept's camera.
 
 Shape only: both silhouettes are scaled to the same height, so the model's absolute size is not
 judged (``height_m`` reports it). Views are world-space, as in ``agent.snapshot``: "front" looks
@@ -17,29 +18,41 @@ along +Y, "right" (alias "side") along -X. Masks are boolean arrays whose row or
 from __future__ import annotations
 
 __all__ = (
+    "align",
     "match",
     "silhouette",
     "split_sheet",
 )
 
+import math
 import os
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
-from ._numbers import number
+from ._numbers import number, whole
 from ._result import returns
 from .image import ORIGINS
 from .image import grid as _image_grid
 from .image import read as _image_read
 from .image import write as _image_write
 from .schema import suggest
-from .snapshot import VIEWS, _check_size, _render, _resolve  # pyright: ignore[reportPrivateUsage]
+from .snapshot import (
+    VIEWS,
+    GBuffer,
+    _check_size,  # pyright: ignore[reportPrivateUsage]
+    _draw_gbuffer,  # pyright: ignore[reportPrivateUsage]
+    _look,  # pyright: ignore[reportPrivateUsage]
+    _render,  # pyright: ignore[reportPrivateUsage]
+    _resolve,  # pyright: ignore[reportPrivateUsage]
+    _world_bounds,  # pyright: ignore[reportPrivateUsage]
+)
 
 Mask = npt.NDArray[np.bool_]
 Ints = npt.NDArray[np.int64]
@@ -336,6 +349,24 @@ def _align(a: Mask, b: Mask, bands: int) -> tuple[dict[str, Any], npt.NDArray[np
     return numbers, overlay
 
 
+def _mask_of(value: object, what: str, origin: str | None) -> Mask:
+    """
+    A mask, top row first: a file's figure, or an array in ``origin`` order (a boolean mask, or an
+    image whose figure is taken).
+    """
+    if isinstance(value, (str, Path)):
+        return _foreground(_image_read(value, origin="TOP"), "AUTO", 0.08)
+    if origin is None:
+        raise ValueError(f"origin is required when {what} is an array: 'TOP' or 'BOTTOM'")
+    order = _check_origin(origin)
+    array = np.asarray(value)
+    if array.dtype == np.bool_:
+        if array.ndim != 2:
+            raise ValueError(f"{what} must be an H x W mask, not shape {array.shape}")
+        return array if order == "TOP" else array[::-1]
+    return _foreground(_pixels(array, order), "AUTO", 0.08)  # _pixels gives rows top first
+
+
 def _reference_masks(reference: object, names: list[str], origin: str | None) -> dict[str, Mask]:
     """The reference as top-first masks for ``names``."""
     if isinstance(reference, Mapping):
@@ -350,23 +381,7 @@ def _reference_masks(reference: object, names: list[str], origin: str | None) ->
         missing = [name for name in names if name not in given]
         if missing:
             raise ValueError(f"the reference has no {', '.join(missing)} view (it has {', '.join(given)})")
-        masks: dict[str, Mask] = {}
-        for name in names:
-            value = given[name]
-            if isinstance(value, (str, Path)):
-                masks[name] = _foreground(_image_read(value, origin="TOP"), "AUTO", 0.08)
-                continue
-            array = np.asarray(value)
-            if origin is None:
-                raise ValueError("origin is required when the reference holds arrays: 'TOP' or 'BOTTOM'")
-            order = _check_origin(origin)
-            if array.dtype == np.bool_:
-                if array.ndim != 2:
-                    raise ValueError(f"the {name} mask must be H x W, not shape {array.shape}")
-                masks[name] = array if order == "TOP" else array[::-1]
-            else:
-                masks[name] = _foreground(_pixels(array, order), "AUTO", 0.08)  # _pixels gives rows top first
-        return masks
+        return {name: _mask_of(given[name], f"the reference's {name} view", origin) for name in names}
     if isinstance(reference, (str, Path)):
         return split_sheet(reference, views=names, origin="TOP")
     if origin is None:
@@ -444,3 +459,156 @@ def match(objects: Iterable[bpy.types.Object | str], reference: str | Path | npt
     mean_iou = round(float(np.mean([numbers["iou"] for numbers in results.values()])), 4)
     return {"views": results, "mean_iou": mean_iou, "height_m": _height_m(objs), "filepath": str(written)}
 
+
+
+# ---------------------------------------------------------------------------------------------
+# Lining the model up with a concept view
+
+
+def _turned(view: str, yaw: float) -> tuple[Vector, Vector]:
+    """
+    ``view``'s direction to the camera and its up, with the model turned ``yaw`` degrees about +Z
+    (counter-clockwise seen from above): the camera turned the other way.
+    """
+    direction, up = VIEWS[view]
+    turn = Matrix.Rotation(math.radians(-yaw), 3, 'Z')
+    return turn @ Vector(direction), turn @ Vector(up)
+
+
+def _buffer(objects: Sequence[bpy.types.Object], view: str, yaw: float, size: int,
+            attributes: Sequence[str] = ()) -> GBuffer:
+    """
+    The visibility buffer of ``view`` in ``snapshot``'s framing, with the objects turned ``yaw``
+    degrees about +Z through the centre of their bounds (the camera is turned: the scene is not
+    changed).
+    """
+    drawn = _resolve(objects)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    centre, radius = _world_bounds(drawn, depsgraph)
+    direction, up = _turned(view, yaw)
+    view_matrix, projection = _look(direction, up, centre, radius)
+    return _draw_gbuffer(drawn, depsgraph, view_matrix, projection, size, attributes)
+
+
+@dataclass(frozen=True)
+class _Framed:
+    """Masks cropped to the whole silhouette's bounds and scaled to ``_ROWS`` rows, and where that crop sat."""
+
+    masks: dict[str, Mask]
+    top: int
+    left: int
+    height: int
+
+
+def _framed(masks: Mapping[str, Mask], what: str) -> _Framed:
+    """
+    ``masks`` framed by the whole silhouette (``"all"``) as ``match`` frames one: its enclosed
+    background filled, cropped to its bounds and scaled to ``_ROWS`` rows. The other masks (its
+    regions, the same shape) get the same crop and scale, unfilled.
+    """
+    filled = _fill_holes(masks["all"])
+    rows, columns = np.nonzero(filled)
+    if len(rows) == 0:
+        raise ValueError(f"{what} is empty: nothing to compare")
+    top, bottom, left, right = int(rows.min()), int(rows.max()) + 1, int(columns.min()), int(columns.max()) + 1
+    framed = {"all": _to_rows(filled[top:bottom, left:right], _ROWS)}
+    if not framed["all"].any():
+        raise ValueError(f"{what} thins away when scaled to {_ROWS} rows: its strokes are too thin; give "
+                         f"filled figures or closed outlines")
+    for name, mask in masks.items():
+        if name != "all":
+            framed[name] = _to_rows(mask[top:bottom, left:right], _ROWS)
+    return _Framed(framed, top, left, bottom - top)
+
+
+def _concept_frames(concept: Mapping[str, Mask], view: str) -> list[tuple[bool, _Framed]]:
+    """The concept's masks framed as drawn and, in a view in ``_FACING``, mirrored left to right."""
+    tries = (False, True) if view in _FACING else (False,)
+    return [(mirrored, _framed({name: np.ascontiguousarray(mask[:, ::-1]) if mirrored else mask
+                                for name, mask in concept.items()}, f"the {view} concept")) for mirrored in tries]
+
+
+def _overlap(model: _Framed, concept: _Framed) -> tuple[dict[str, float | None], int]:
+    """
+    Each concept region's IoU with the model's (None where both are empty), the two placed as
+    ``_align`` places whole silhouettes: centred across on the whole silhouettes' centroids. Also
+    how many framed columns the model is shifted right on the concept.
+    """
+    a, b = model.masks["all"], concept.masks["all"]
+    shift = round(float(np.nonzero(b)[1].mean()) - float(np.nonzero(a)[1].mean()))
+    left = min(0, shift)
+    width = max(b.shape[1], shift + a.shape[1]) - left
+    ious: dict[str, float | None] = {}
+    for name, theirs in concept.masks.items():
+        ours = np.zeros((_ROWS, width), dtype=np.bool_)
+        drawn = np.zeros((_ROWS, width), dtype=np.bool_)
+        ours[:, shift - left:shift - left + a.shape[1]] = model.masks[name]
+        drawn[:, -left:-left + b.shape[1]] = theirs
+        union = int((ours | drawn).sum())
+        ious[name] = round(int((ours & drawn).sum()) / union, 4) if union else None
+    return ious, shift
+
+
+def _fit(model: Mapping[str, Mask], concept: Sequence[tuple[bool, _Framed]], view: str
+         ) -> tuple[dict[str, float | None], bool, float, list[float]]:
+    """
+    Each concept region's IoU with the model's, both framed by their whole silhouettes (the
+    concept mirrored when that matches the whole better); whether it was mirrored; and where the
+    model's mask lands on the concept's: pixel (x, y) at ``scale * (x, y) + offset``.
+    """
+    ours = _framed(model, f"the model's {view} silhouette")
+    best: tuple[dict[str, float | None], bool, _Framed, int] | None = None
+    for mirrored, theirs in concept:
+        ious, shift = _overlap(ours, theirs)
+        if best is None or (ious["all"] or 0.0) > (best[0]["all"] or 0.0):
+            best = (ious, mirrored, theirs, shift)
+    assert best is not None
+    ious, mirrored, theirs, shift = best
+    scale = theirs.height / ours.height
+    offset = [theirs.left - scale * ours.left + shift * theirs.height / _ROWS, theirs.top - scale * ours.top]
+    return ious, mirrored, scale, offset
+
+
+@returns("yaw", "scale", "offset", "iou", "mirrored")
+def align(objects: Iterable[bpy.types.Object | str], mask: str | Path | npt.ArrayLike, view: str, *,
+          yaw_range: float = 15.0, steps: int = 31, size: int = 512, origin: str | None = None) -> dict[str, Any]:
+    """
+    Line the model's camera up with a concept view: turn the model about its up axis (+Z, through
+    the centre of its bounds) over ``-yaw_range`` to ``yaw_range`` degrees in ``steps`` even
+    steps, frame each silhouette on the concept's as ``match`` does (enclosed background filled,
+    cropped, scaled to the same height, centred across on the centroids; in side and
+    three-quarter views the concept is also tried mirrored), and keep the turn whose silhouette
+    matches best (the least turn among equals). The scene is not changed: the camera turns.
+
+    :param objects: Objects (or names) drawn together.
+    :param mask: The concept's silhouette in ``view``: a file (its figure), or an array in
+        ``origin`` order (a boolean mask, or an image whose figure is taken).
+    :param view: The view the concept shows ("side" means "right").
+    :param yaw_range: The most the model is turned either way, in degrees (0 to 180).
+    :param steps: How many turns are tried (1 to 721): one tries no turn; an odd count includes it.
+    :param size: Pixels per side of each silhouette render.
+    :param origin: Row order of ``mask`` when it is an array: 'TOP' or 'BOTTOM'.
+    :return: ``yaw``: the degrees the model is turned (counter-clockwise seen from above) to match
+        best; ``scale`` and ``offset`` ([x, y]): where that silhouette render (``size`` pixels,
+        top row first) lands on the concept: its pixel (x, y) at ``scale * (x, y) + offset`` (on
+        the concept mirrored left to right, when ``mirrored``); ``iou``; ``mirrored``.
+    """
+    objs = _objects(objects)
+    name = _view_name(view)
+    turn = number(yaw_range, "yaw_range", low=0.0, high=180.0)
+    count = whole(steps, "steps", low=1, high=721)
+    pixels = _check_size(size)
+    concept = _concept_frames({"all": _mask_of(mask, "mask", origin)}, name)
+    yaws: list[float] = np.linspace(-turn, turn, count).tolist() if count > 1 else [0.0]
+    best: tuple[float, float, bool, float, list[float]] | None = None
+    for yaw in sorted(yaws, key=abs):
+        drawn = np.ascontiguousarray((_buffer(objs, name, yaw, pixels).tri >= 0)[::-1])
+        ious, mirrored, scale, offset = _fit({"all": drawn}, concept, name)
+        iou = ious["all"] or 0.0
+        if best is None or iou > best[1]:
+            best = (yaw, iou, mirrored, scale, offset)
+    assert best is not None
+    yaw, iou, mirrored, scale, offset = best
+    # + 0.0 turns a -0.0 turn into 0.0.
+    return {"yaw": round(yaw, 4) + 0.0, "scale": round(scale, 4), "offset": [round(v, 2) for v in offset],
+            "iou": iou, "mirrored": mirrored}

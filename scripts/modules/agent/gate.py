@@ -19,7 +19,11 @@ failed check fails the asset.
 - ``texel_spread``: the area-weighted 95th over 5th percentile of texel density, per object;
 - ``size``: a character's height; each door's clear opening in buildings and modular pieces
   against the character height;
-- ``triangles``: the triangle count against the tier's and kind's budget (:data:`DEFAULT_BUDGETS`).
+- ``triangles``: the triangle count against the tier's and kind's budget (:data:`DEFAULT_BUDGETS`);
+- ``silhouette``: with concept views, the IoU of the asset's silhouette with each view's, the
+  asset first turned to the concept's camera (``agent.reference.align``); per view and per region
+  (:data:`REGIONS`: the whole, the hair parts, the rest), against :data:`DEFAULT_SILHOUETTE` or
+  thresholds :func:`calibrate` set from accepted assets.
 
 Everything is measured in world space on the evaluated meshes (modifiers applied, toon outlines
 left out), so a parented, rotated or scaled asset measures as it shows. Results go to the label
@@ -31,16 +35,19 @@ from __future__ import annotations
 __all__ = (
     "CLAY_VIEWS",
     "DEFAULT_BUDGETS",
+    "DEFAULT_SILHOUETTE",
     "DEFAULT_THRESHOLDS",
     "KINDS",
+    "REGIONS",
     "TIERS",
+    "calibrate",
     "check",
     "tag_asset",
 )
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, cast
@@ -58,9 +65,10 @@ from ._result import returns
 from ._seams import components
 from .export.checks import check as export_check
 from .health import report as health_report
-from .parts import has_parts, summary
+from .parts import PART_ATTRIBUTE, has_parts, summary
 from .parts import labels as part_labels
-from .snapshot import DEFAULT_VIEWS, VIEWS
+from .reference import _buffer, _concept_frames, _fit, _mask_of, _view_name, align  # pyright: ignore[reportPrivateUsage]
+from .snapshot import DEFAULT_VIEWS, VIEWS, GBuffer
 from .uv import texel_density
 
 #: The asset tiers: ``T1`` heroes, ``T2`` set pieces, ``T3`` filler.
@@ -93,6 +101,14 @@ DEFAULT_THRESHOLDS: dict[str, float | tuple[float, float]] = {
 }
 #: The views ``normals`` looks for back faces from (``agent.snapshot`` views).
 CLAY_VIEWS: tuple[str, ...] = DEFAULT_VIEWS
+#: The silhouette's regions: the whole silhouette, the hair parts (``hair`` and ``hair_*``) and the rest.
+REGIONS: tuple[str, ...] = ("all", "body", "hair")
+#: The least silhouette IoU per view and region by default: front and back, and every other view ("side").
+DEFAULT_SILHOUETTE: dict[str, dict[str, float]] = {
+    "front": {"all": 0.85, "body": 0.85, "hair": 0.70},
+    "back": {"all": 0.85, "body": 0.85, "hair": 0.70},
+    "side": {"all": 0.80, "body": 0.80, "hair": 0.65},
+}
 
 _GATE = "G1"
 _RANGES = ("character_height", "triangles")
@@ -102,10 +118,14 @@ _DOOR_KINDS = ("building", "modular")
 _RAYS = 64  # rays across each clay view, each way
 _REACH = 0.25  # metres either side of a door's frame along its normal that its passage is probed
 _NUDGE = 1e-4  # metres a ray steps past a face it ignores
+_SILHOUETTE_SIZE = 512  # pixels per side of the asset's silhouette renders
+_CALIBRATED = ("silhouette",)  # the checks calibrate sets: higher is better, and accepted assets show how high
+_LEAST_REPORTS = 5  # accepted assets calibrate needs
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
 Bools = npt.NDArray[np.bool_]
+Mask = npt.NDArray[np.bool_]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -143,6 +163,36 @@ def _asset_objects(objects: object) -> tuple[list[bpy.types.Object], list[bpy.ty
     return list(every.values()), roots or given[:1]
 
 
+def _concepts(concept: object, origin: str | None) -> dict[str, dict[str, Mask]]:
+    """``concept`` as {view: {region: mask, top row first}}, its views' names canonical ("side" is "right")."""
+    if concept is None:
+        return {}
+    if not isinstance(concept, Mapping):
+        raise TypeError(f"concept must map views to masks (or to {{region: mask}}), or be None, not {shown(concept)}")
+    found: dict[str, dict[str, Mask]] = {}
+    for key, value in cast(Mapping[object, object], concept).items():
+        view = _view_name(key)
+        if view in found:
+            raise ValueError(f"concept gives the {view} view twice ('side' means 'right')")
+        if isinstance(value, Mapping):
+            masks: dict[str, Mask] = {}
+            for region, mask in cast(Mapping[object, object], value).items():
+                if not isinstance(region, str) or region not in REGIONS:
+                    raise ValueError(f"concept[{key!r}]: {shown(region)} is no region; regions: {', '.join(REGIONS)}")
+                masks[region] = _mask_of(mask, f"concept[{key!r}][{region!r}]", origin)
+            if "all" not in masks:
+                raise ValueError(f"concept[{key!r}] needs the whole silhouette, 'all', to line the asset up with")
+        else:
+            masks = {"all": _mask_of(value, f"concept[{key!r}]", origin)}
+        height, width = masks["all"].shape
+        for region, mask in masks.items():
+            if mask.shape != (height, width):
+                raise ValueError(f"concept[{key!r}][{region!r}] is {mask.shape[1]} x {mask.shape[0]} pixels, not the "
+                                 f"size of its 'all' mask, {width} x {height}")
+        found[view] = masks
+    return found
+
+
 def _meshes(objects: Sequence[bpy.types.Object]) -> list[bpy.types.Object]:
     meshes = [obj for obj in objects if obj.type == 'MESH']
     if not meshes:
@@ -155,12 +205,15 @@ def _meshes(objects: Sequence[bpy.types.Object]) -> list[bpy.types.Object]:
 
 
 def _limits(given: object, conn: Any, tier: str, kind: str) -> dict[str, Any]:
-    """Each threshold: ``given`` first, then the label store's for this tier and kind, then the default."""
+    """
+    Each threshold: ``given`` first, then the label store's for this tier and kind, then the
+    default. ``silhouette`` is there only when given: it varies by view and region otherwise.
+    """
     if given is None:
         given = {}
     if not isinstance(given, Mapping):
         raise TypeError(f"thresholds must map check names to values, or be None, not {shown(given)}")
-    known = (*DEFAULT_THRESHOLDS, "triangles")
+    known = (*DEFAULT_THRESHOLDS, "triangles", "silhouette")
     limits: dict[str, Any] = {}
     for key, value in cast(Mapping[object, object], given).items():
         if not isinstance(key, str) or key not in known:
@@ -173,7 +226,7 @@ def _limits(given: object, conn: Any, tier: str, kind: str) -> dict[str, Any]:
                 raise ValueError(f"thresholds[{key!r}]: the most ({high:g}) is under the least ({low:g})")
             limits[key] = (low, high)
         else:
-            limits[key] = number(value, f"thresholds[{key!r}]", low=0.0)
+            limits[key] = number(value, f"thresholds[{key!r}]", low=0.0, high=1.0 if key == "silhouette" else None)
     for key, default in DEFAULT_THRESHOLDS.items():
         if key not in limits:
             stored = None if key in _RANGES else agent_labels.threshold(conn, _GATE, key, tier=tier, kind=kind)
@@ -290,6 +343,13 @@ def _cast(tree: BVHTree, origin: Floats, direction: Floats, reach: float, skip: 
         if hit is None or index is None or normal is None or distance is None:
             return None
         travelled += distance + _NUDGE
+        if skip[index]:
+            # A face it ignores can lie on one it does not (a hair cap's underside on the scalp), at the same
+            # distance: the step past would miss that face, so it is taken here.
+            for _co, other_normal, other, _gap in tree.find_nearest_range(hit, _NUDGE / 10.0):
+                if not skip[other] and abs(other_normal.dot(normal)) > 0.999:
+                    index, normal = other, other_normal
+                    break
         back = normal.dot(way) > 0.0
         if not skip[index] and not (fronts_only and back):
             return travelled - _NUDGE, index, back
@@ -426,6 +486,48 @@ def _size(scene: _Scene, kind: str, character_height: float, limits: Mapping[str
     return [_entry("size", None, height, None, reason=f"no size rule for {kind}")]
 
 
+def _regions(buffer: GBuffer) -> dict[str, Mask]:
+    """The pixels each region is drawn on, top row first: the whole silhouette, the hair parts and the rest."""
+    covered = buffer.tri >= 0
+    hair = np.zeros(covered.shape, dtype=np.bool_)
+    for index, name in enumerate(buffer.names):
+        obj = bpy.data.objects[name]
+        ids = [p["id"] for p in summary(obj)["parts"] if _named(p["name"], ("hair",))] if has_parts(obj) else []
+        values = buffer.attribute(index, PART_ATTRIBUTE) if ids else None
+        if values is not None:
+            hair |= np.isin(np.nan_to_num(values, nan=-1.0), ids)
+    return {region: np.ascontiguousarray(mask[::-1]) for region, mask in
+            (("all", covered), ("hair", hair), ("body", covered & ~hair))}
+
+
+def _silhouette_limit(limits: Mapping[str, Any], conn: Any, tier: str, kind: str, view: str, region: str) -> float:
+    """The silhouette threshold: given, else the label store's for this view and region, else the default."""
+    if "silhouette" in limits:
+        return float(limits["silhouette"])
+    stored = agent_labels.threshold(conn, _GATE, "silhouette", tier=tier, kind=kind, view=view, region=region)
+    return stored if stored is not None else DEFAULT_SILHOUETTE.get(view, DEFAULT_SILHOUETTE["side"])[region]
+
+
+def _silhouettes(meshes: Sequence[bpy.types.Object], concepts: Mapping[str, Mapping[str, Mask]],
+                 limit: Callable[[str, str], float]) -> list[dict[str, Any]]:
+    """Per concept view, the asset turned to it and each region's IoU with the concept's."""
+    found: list[dict[str, Any]] = []
+    for view, masks in concepts.items():
+        fit = align(meshes, masks["all"], view, size=_SILHOUETTE_SIZE, origin="TOP")
+        drawn = _regions(_buffer(meshes, view, float(fit["yaw"]), _SILHOUETTE_SIZE, (PART_ATTRIBUTE,)))
+        ious, mirrored, _scale, _offset = _fit(drawn, _concept_frames(masks, view), view)
+        for region in REGIONS:
+            least = limit(view, region)
+            if region not in masks:
+                found.append(_entry("silhouette", None, None, least, view=view, region=region,
+                                    reason="no concept mask for this region"))
+                continue
+            iou = ious[region]
+            found.append(_entry("silhouette", None if iou is None else iou >= least, iou, least, view=view,
+                                region=region, yaw=fit["yaw"], mirrored=mirrored))
+    return found
+
+
 def _uv_checks(meshes: Sequence[bpy.types.Object], reports: Sequence[Mapping[str, Any]], texture_size: int,
                limits: Mapping[str, Any]) -> list[dict[str, Any]]:
     overlapping = faces = 0
@@ -473,7 +575,7 @@ def _asset_key(roots: Sequence[bpy.types.Object]) -> str:
          nested={"checks": ("gate", "name", "passed", "value", "threshold", "view", "region", "detail")})
 def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kind: str, *, texture_size: int = 2048,
           character_height: float = 1.8, concept: Mapping[str, Any] | None = None,
-          thresholds: Mapping[str, Any] | None = None) -> dict[str, Any]:
+          thresholds: Mapping[str, Any] | None = None, origin: str | None = None) -> dict[str, Any]:
     """
     Run Gate 1 on an asset: ``objects`` and their descendants (the meshes among them are checked).
     The results go to the label store's ``gate_results`` under the asset's id (the roots'
@@ -483,21 +585,27 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
     :param kind: What the asset is (:data:`KINDS`): it picks the budget and the size rule.
     :param texture_size: The texture size texel density is measured at, in pixels.
     :param character_height: The height (m) doors must let through, at ``door_height`` times it.
-    :param concept: Concept masks for the silhouette check (not yet: it must be None).
-    :param thresholds: Overrides of :data:`DEFAULT_THRESHOLDS` (and ``triangles``: (least, most)).
-        Without one, a threshold the label store holds for this tier and kind wins over the default.
+    :param concept: The concept's views for the silhouette check: ``{view: mask}``, or ``{view:
+        {region: mask}}`` with the whole silhouette, ``"all"``, and any of the other
+        :data:`REGIONS` (``"side"`` means ``"right"``). A mask is a file (its figure) or an array
+        in ``origin`` order (a boolean mask, or an image whose figure is taken); a region's is
+        the pixels it shows, the same size as its view's ``"all"``. A region without one is
+        reported unmeasured. None: no silhouette check.
+    :param thresholds: Overrides of :data:`DEFAULT_THRESHOLDS` (and ``triangles``: (least, most);
+        ``silhouette``: the least IoU in every view and region). Without one, a threshold the
+        label store holds for this tier and kind (and view and region) wins over the default.
+    :param origin: Row order of arrays in ``concept``: 'TOP' or 'BOTTOM'; required when it holds any.
     :return: ``passed`` (no check failed: one that could not measure, ``passed`` None, does not
         fail), ``tier``, ``kind``, ``checks`` (``{"gate": "G1", "name", "passed", "value",
         "threshold", "view", "region", "detail"}`` each) and ``advisory`` (learned scores: none yet).
-    :raises ValueError: For a bad tier, kind, size or threshold, or objects holding no mesh.
+    :raises ValueError: For a bad tier, kind, size, threshold or concept, or objects holding no mesh.
     """
     every, roots = _asset_objects(objects)
     level = _choice(tier, "tier", TIERS)
     sort = _choice(kind, "kind", KINDS)
     size = whole(texture_size, "texture_size", low=1)
     tallest = number(character_height, "character_height", low=0.0, above=True)
-    if concept is not None:
-        raise ValueError("concept: the silhouette check against concept views is not built yet; pass None")
+    concepts = _concepts(concept, origin)
     meshes = _meshes(every)
     conn = agent_labels.connect()
     try:
@@ -508,6 +616,8 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
                 _ = outline_off(obj, cleanup)  # a render effect, not the mesh
             depsgraph = bpy.context.evaluated_depsgraph_get()
             shapes = [_shape(obj, depsgraph) for obj in meshes]
+            outlines = _silhouettes(meshes, concepts, lambda view, region: _silhouette_limit(
+                limits, conn, level, sort, view, region))
         reports = [health_report(obj, self_intersections=False) for obj in meshes]
         scene = _scene(shapes)
         checks: list[dict[str, Any]] = []
@@ -529,6 +639,7 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
         else:
             low, high = budget
             checks.append(_entry("triangles", low <= triangles <= high, triangles, [low, high]))
+        checks += outlines
         asset = next((str(r["agent_asset_id"]) for r in roots if r.get("agent_asset_id")), None) \
             or agent_labels.asset_id(_asset_key(roots))
         _ = agent_labels.add_asset(conn, asset, name=", ".join(r.name for r in roots), source="blender", tier=level,
@@ -538,6 +649,82 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
         conn.close()
     return {"passed": all(c["passed"] is not False for c in checks), "tier": level, "kind": sort, "checks": checks,
             "advisory": []}
+
+
+def _report_checks(reports: object) -> list[tuple[str, str, list[Mapping[str, Any]]]]:
+    """Each report's tier, kind and checks, else an error naming ``reports``."""
+    if isinstance(reports, (str, bytes, Mapping)) or not isinstance(reports, Sequence):
+        raise TypeError(f"reports must be a list of check results, not {shown(reports)}")
+    given = reports
+    if len(given) < _LEAST_REPORTS:
+        raise ValueError(f"reports: calibrating needs at least {_LEAST_REPORTS} accepted assets' reports, not "
+                         f"{len(given)}")
+    found: list[tuple[str, str, list[Mapping[str, Any]]]] = []
+    for index, report in enumerate(given):
+        if not isinstance(report, Mapping):
+            raise TypeError(f"reports[{index}] must be a check result, not {shown(report)}")
+        fields = cast(Mapping[str, object], report)
+        checks = fields.get("checks")
+        if isinstance(checks, (str, bytes)) or not isinstance(checks, Sequence) or \
+                not all(isinstance(c, Mapping) for c in checks):
+            raise TypeError(f"reports[{index}]['checks'] must be a list of checks, not {shown(checks)}")
+        tier = _choice(fields.get("tier"), f"reports[{index}]['tier']", TIERS)
+        kind = _choice(fields.get("kind"), f"reports[{index}]['kind']", KINDS)
+        found.append((tier, kind, list(cast(Sequence[Mapping[str, Any]], checks))))
+    return found
+
+
+@returns("thresholds", "n", nested={"thresholds": ("check", "view", "region", "tier", "kind", "value", "values")})
+def calibrate(reports: Sequence[Mapping[str, Any]], *, quantile: float = 0.05, margin: float = 0.02) -> dict[str, Any]:
+    """
+    Set Gate 1's silhouette thresholds from accepted assets: per check, view and region, the
+    ``quantile`` of the values the reports measured, less ``margin`` (and not under 0). They go
+    to the label store's thresholds (source ``calibrated``) under the reports' tier and kind when
+    they all share one, else for any; :func:`check` then uses them in place of
+    :data:`DEFAULT_SILHOUETTE`. A view and region fewer than 5 reports measured is left as it was.
+
+    :param reports: :func:`check` results of assets a person accepted: at least 5.
+    :param quantile: Which quantile of the accepted values, 0 to 1 (0.05: all but the lowest 5 %).
+    :param margin: How far under that quantile the threshold sits.
+    :return: ``thresholds``: those set, ``{"check", "view", "region", "tier", "kind" ("" for
+        any), "value", "values" (how many it came from)}`` each; ``n``: the reports.
+    :raises ValueError: For fewer than 5 reports, or a quantile or margin out of range.
+    """
+    given = _report_checks(reports)
+    share = number(quantile, "quantile", low=0.0, high=1.0)
+    below = number(margin, "margin", low=0.0)
+    groups: dict[tuple[str, str, str], tuple[list[float], set[str], set[str]]] = {}
+    for tier, kind, checks in given:
+        for entry in checks:
+            name, value = entry.get("name"), entry.get("value")
+            if name not in _CALIBRATED or value is None:
+                continue
+            key = (cast(str, name), str(entry.get("view") or ""), str(entry.get("region") or ""))
+            values, tiers, kinds = groups.setdefault(key, ([], set(), set()))
+            values.append(number(value, f"reports: {name} value"))
+            tiers.add(tier)
+            kinds.add(kind)
+    rows: list[dict[str, Any]] = []
+    for (name, view, region), (values, tiers, kinds) in sorted(groups.items()):
+        if len(values) < _LEAST_REPORTS:
+            continue
+        value = round(max(0.0, float(np.quantile(values, share)) - below), 4)
+        rows.append({"check": name, "view": view, "region": region, "tier": next(iter(tiers)) if len(tiers) == 1 else "",
+                     "kind": next(iter(kinds)) if len(kinds) == 1 else "", "value": value, "values": len(values)})
+    conn = agent_labels.connect()
+    try:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        try:
+            for row in rows:
+                agent_labels.set_threshold(conn, _GATE, row["check"], row["value"], tier=row["tier"], kind=row["kind"],
+                                           view=row["view"], region=row["region"], source="calibrated")
+        except BaseException:
+            _ = conn.execute("ROLLBACK")
+            raise
+        _ = conn.execute("COMMIT")
+    finally:
+        conn.close()
+    return {"thresholds": rows, "n": len(given)}
 
 
 def tag_asset(objects: bpy.types.Object | Sequence[bpy.types.Object], *, tier: str, kind: str,
