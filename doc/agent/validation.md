@@ -2051,3 +2051,102 @@ The G2c figure is not comparable. Whole-mesh defects change more of every view, 
 | Diagnostic sheet and panels | 0.6-4.8 s |
 | Encoders (critic worker resident; 4 models, taste untrained) | Lyra 8.0 s, the others 0.5-1.1 s |
 | The bench (147 copies: G1, a G3 packet and 4 encoders each) | 517 s, about 3.5 s a copy |
+
+# The sixth gap list's refinement loop on seeded defects (Phase B)
+
+Phase B's close ran the refinement loop (G57) over broken copies of real assets. The question was how many seeded defects it fixes without a hard-gate regression, how many tries it spends on a part, and what it spends against the caps.
+
+The assets are Phase A's scratch files: RH's environment and prop pieces (House_A, WallSegment, AncientOak, SupplyCrates), the district block's first building (T3 building), and an `agent.kit` WALL_DOOR (T3 modular). Lyra and Solstice are left to Phase C.
+
+There are 20 cases. Each asset's largest part by area gets each of `lumpy`, `melted_edges` and `proportion_drift`, at strength 1.0 and seed 0. SupplyCrates and the kit piece also get `inconsistent_back`, which routes to the loop's paid regeneration. `plastic` is left out, because no panel shows it (Phase A).
+
+Each case is one loop on the broken part: at most 3 tries, 192 px panels, and the good asset's own silhouettes as its concept.
+
+The critic is a fresh subagent each round, the session's model standing in for the agent. It is shown only the round's folder. Case ids are shuffled, and neither the asset's file nor the defect appears in what it sees.
+
+`tools/agent/validate_gap6_loop.py` reproduces every number here. The runs were on 2026-12-06:
+
+- **The main run:** rounds 1-4 on the loop at 3587c560, rounds 5-6 with the pair-title fix (1f003522).
+- **The melted-edge re-run:** the loop at 1f003522.
+
+Credits spent: $0. A regeneration the loop asks for is counted against its cap and not made, because paid generation comes in at Task 154. The spend ledger reads $0.00 for the day and the month, against the $5 and $50 caps.
+
+## Running it
+
+```sh
+B=~/BlenderAgent/install/blender-5.3-agent/blender
+V="-b --factory-startup --python-exit-code 1 --python tools/agent/validate_gap6_loop.py --"
+$B $V <phaseA_out>/assets <out>                  # writes <out>/rounds/01 for the critic
+# the critic writes <out>/rounds/01/answers.json; run again for round 02, and so on
+$B $V <phaseA_out>/assets <out> --cases c02,c07  # a subset, under the same ids
+```
+
+Each run replays every case from the start with every answer given so far, and stops it at its first unanswered critique or pair. The loop is deterministic, so a replay reaches the same state the critic judged. When no case waits, the run measures each case and writes `results.json` and `report.md`. Each run's label store is `<out>/runs/<NN>/labels`, made fresh.
+
+**The measure.** A defect counts as fixed when two things hold:
+
+- At most 50 % of what it changed in the renders is left. The renders are CLAY and MATCAP in four views, framed on the good part with one fixed sphere for the good, broken and final copies.
+- No Gate 1 check that passed on the broken copy fails on the final one.
+
+The part's vertex RMS against the good copy is reported beside it, as `geometry`.
+
+## What the run found and what changed
+
+| Finding | What changed | Before | After |
+|---|---|---|---|
+| Each side of a pair was titled with its close-up's name ("closeups_0" against "closeups_2_after"). The judge could read which side was the after, so the two-way judgement was not blind. | The title names the part alone. | rounds 1-4: the after named | rounds 5-6 and the re-run: blind |
+| A try whose first operator raised marked both of its routed attempts tried, so the second never ran. On a melted part `sharpen_creases` always raises, because melting leaves no crease, so `bevel_hard_edges` was spent unrun. | Only the attempts that ran are marked tried. | c07 and c12: `bevel_hard_edges` never ran | the re-run: it ran, and the critic kept it on both |
+| The district building's meshes all carry `parts.auto`'s `part_00`, which `loop.begin` refuses. | The harness renames the broken part after its mesh, in the open copy only. | 3 cases failed | 3 cases ran |
+
+Four findings about the loop's operators and router are recorded, not fixed:
+
+- **Melting cannot be undone on low-poly parts.** `melted_edges` smooths every vertex within 2 rings of a hard edge. On a game-resolution mesh, that is every face, so no flat side is left for `sharpen_creases` to fit. `bevel_hard_edges` crisps what edges remain; the critic preferred it in both orders, yet 99-102 % of the render change stayed. `recalc_weighted_normals` changes shading only. None of the six melted cases was fixed.
+- **`smooth_lumps` folds a thin slab.** On the kit wall, where every vertex lies on an edge or corner, smoothing pulled the front face through the back. Gate 1's `normals` check failed in every view and the step was rolled back, as designed.
+- **The concept gives no direction when the part is the whole figure.** The router compares the part's region area over the figure's height squared, and a uniform scale leaves that ratio nearly unchanged. On the kit wall (c19), the direction came out "larger" for a part grown 20 %. Every signed attempt in a loop goes one way, so the loop could never shrink it.
+- **Detection bounds the fix rate.** The first critique named the seeded defect in 9 of 20 cases:
+
+  | Seeded defect | Named in the first critique |
+  |---|---|
+  | `lumpy` | 1 of 6 |
+  | `melted_edges` | 2 of 6 |
+  | `proportion_drift` | 5 of 6 |
+  | `inconsistent_back` | 1 of 2 |
+
+  Seven cases got no flaw at all, so their loops ended `clean` with nothing tried. Lumps on the roof and on WallSegment changed under 0.1 % of the renders.
+
+![Three cases at three_quarter, CLAY and MATCAP; rows good, broken, final. Left: SupplyCrates' crate grown 20 %, shrunk back by part_scale (c08, 20 % left). Middle: WallSegment grown, shrunk back (c20, 14 % left). Right: House_A's melted base after the re-run's kept bevel (c12): still a pillow](img/validation_gap6_loop.png)
+
+## The numbers
+
+**The main run** (20 cases, 6 rounds, 51 critic answers, none refused):
+
+| Defect | Cases | Visible | Fixed | Share | With a regression |
+|---|---|---|---|---|---|
+| lumpy | 6 | 4 | 0 | 0 % | 0 |
+| melted_edges | 6 | 6 | 0 | 0 % | 0 |
+| proportion_drift | 6 | 6 | 2 | 33 % | 0 |
+| inconsistent_back | 2 | 2 | 0 | 0 % | 0 |
+| **overall** | 20 | 18 | 2 | **11 %** | 0 |
+
+- **The two fixes** are proportion drift: c08 (SupplyCrates, 20 % left, geometry 0.21) and c20 (WallSegment, 14 % left, geometry 0.50). Both came from `adjust_proportion_lattice:-` with `part_scale:-`, on the first try.
+- **The loops ended** 15 `clean` and 5 `exhausted`.
+- **Tries per part:** mean 0.95, at most 2. The critique that ends a loop clean is not a try, and no loop reached its third try.
+- **The pairs:** 12 judged. 4 were kept and 6 lost to the before. 2 were rolled back for a Gate 1 regression: the oak's silhouette in three views, and the kit wall's normals in six. None was inconsistent between the two orders.
+- **Operator failures:** 3 tries failed on an operator. In all three, `sharpen_creases` found no crease.
+- **Spend:** the loops asked for 4 regenerations, at most 1 a loop, the cap. None was made: no paid calls and $0.00. A second `melted_subpart` on WallSegment ended its loop `exhausted`, the regeneration already tried.
+
+**The melted-edge re-run** (c02, c07, c12 with the try fix, 5 rounds):
+
+| Case | Asset | Status | Tries | Kept | Left of the render change |
+|---|---|---|---|---|---|
+| c02 | WallSegment | clean | 1 | 0 | 100 % |
+| c07 | SupplyCrates | exhausted | 2 | 1 (`bevel_hard_edges`, `recalc_weighted_normals`) | 99 % |
+| c12 | House_A | exhausted | 2 | 1 (`bevel_hard_edges`, `recalc_weighted_normals`) | 102 % |
+
+## Timings
+
+| Step | Time |
+|---|---|
+| One replay run, 20 cases | 89 s (round 1) to 148 s (round 6) |
+| A case's setup: concept, good and broken renders, Gate 1 twice, the loop's first packet | 1.6-13 s (the district building's 13 s) |
+| A critic round, 2-17 questions | 15 s (2 pairs) to 18 min (17 critiques) |
