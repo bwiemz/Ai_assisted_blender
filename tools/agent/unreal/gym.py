@@ -187,9 +187,10 @@ def _shares(light: npt.NDArray[np.float64], mask: npt.NDArray[np.bool_]) -> list
     inside = light[mask]
     if not inside.size:
         return [0.0, 0.0, 0.0]
+    # Each counted, not the dark one as the rest: 1 - 0.8 - 0.2 is a rounding error below zero.
     bright = float(np.mean(inside >= BANDS[1]))
     mid = float(np.mean((inside >= BANDS[0]) & (inside < BANDS[1])))
-    return [bright, mid, 1.0 - bright - mid]
+    return [bright, mid, float(np.mean(inside < BANDS[0]))]
 
 
 def compare(blender_masks: Sequence[npt.ArrayLike], ue_masks: Sequence[npt.ArrayLike],

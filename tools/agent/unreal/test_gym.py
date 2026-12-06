@@ -86,6 +86,13 @@ class GymTest(unittest.TestCase):
         self.assertGreater(darker[0]["share_delta"], gym.PASS_SHARE_DELTA)
         self.assertFalse(darker[0]["passed"])
 
+        # Four light pixels and one mid: no dark share, not one a rounding error below zero.
+        five = np.zeros((1, 5), dtype=np.bool_) | True
+        values = np.array([[0.9, 0.9, 0.9, 0.9, 0.5]])
+        split = gym.compare([five], [five], [values], [values])
+        self.assertEqual(split[0]["shares_ue"], [0.8, 0.2, 0.0])
+        self.assertFalse(np.signbit(split[0]["shares_ue"][2]))
+
         empty = np.zeros((64, 64), dtype=np.bool_)
         nothing = gym.compare([empty], [mask], [shaded(empty)], [shaded(mask)])
         self.assertEqual(nothing[0]["iou"], 0.0)
