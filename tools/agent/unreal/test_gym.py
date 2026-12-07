@@ -235,6 +235,27 @@ class GymTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, words):
                         _ = gym.lighting_preset("rig")
 
+    def test_outline_normal_threshold_is_a_sobel_sum(self) -> None:
+        """The normal threshold is compared with the normals' Sobel sum (about 4 x their difference
+        across a crease: 5.7 at 90 degrees, at most 8), so it takes values up to 8 and no more."""
+        rig: dict[str, Any] = {
+            "description": "a rig", "key": {"rotation": {"pitch": -45.0, "yaw": -150.0}, "intensity": 3.0,
+                                            "color": [1.0, 1.0, 1.0]},
+            "exposure_ev100": 0.0,
+            "outline": {"enabled": True, "width": 1.0, "color": [0.0, 0.0, 0.0], "depth_threshold": 0.1,
+                        "normal_threshold": 5.7}}
+        with tempfile.TemporaryDirectory() as name, mock.patch.object(gym, "LIGHTING", Path(name)):
+            path = Path(name) / "rig.json"
+            for value in (5.7, 8.0):
+                with self.subTest(value=value):
+                    rig["outline"]["normal_threshold"] = value
+                    _ = path.write_text(json.dumps(rig), encoding="utf-8")
+                    self.assertEqual(gym.lighting_preset("rig")["outline"]["normal_threshold"], value)
+            rig["outline"]["normal_threshold"] = 8.5
+            _ = path.write_text(json.dumps(rig), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "normal_threshold"):
+                _ = gym.lighting_preset("rig")
+
     def test_applied_reads_back_the_rig(self) -> None:
         """``applied`` holds what Unreal read back against the preset: nothing wrong when it staged
         every part as asked; otherwise each part that differs, named."""

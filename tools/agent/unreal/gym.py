@@ -99,6 +99,9 @@ EXPOSURE_SETTINGS = ("auto_exposure_method", "auto_exposure_apply_physical_camer
 LIT_VIEW = "VMI_LIT"
 #: The widest post-process outline, pixels.
 MOST_OUTLINE_WIDTH = 8.0
+#: The largest outline normal threshold: the normals' Sobel sum, about 4 x their difference across
+#: a crease (1.4 at 20 degrees, 5.7 at 90), reaches 8 where unit normals turn right round.
+MOST_NORMAL_THRESHOLD = 8.0
 #: How far a light read back may point from the preset's direction, degrees.
 STAGED_DEGREES = 0.5
 #: How far a light colour read back may be from the preset's (Unreal keeps it as 8-bit sRGB).
@@ -143,8 +146,11 @@ def lighting_preset(name: str) -> dict[str, Any]:
     ``exposure_ev100`` (manual exposure, no physical camera: the image is scaled by
     2^-EV100, so the toon master's colours show as authored at log2(key intensity / pi)),
     ``outline`` (``M_AgentPostOutline``: ``enabled``, true or false; ``width`` in pixels, above 0
-    and at most ``MOST_OUTLINE_WIDTH``; ``color``, display RGB 0 to 1; ``depth_threshold``, a
-    fraction of the depth, and ``normal_threshold``, of the normals' difference (0 to 2), above 0),
+    and at most ``MOST_OUTLINE_WIDTH``; ``color``, display RGB 0 to 1; ``depth_threshold``, the
+    depth's Sobel sum as a fraction of the depth (8 x a face's slope per pixel x ``width``: 0.1
+    keeps silhouettes and leaves slanted faces), above 0; ``normal_threshold``, the normals' Sobel
+    sum (about 4 x their difference across a crease: 1.4 at 20 degrees, 5.7 at 90), above 0 and at
+    most ``MOST_NORMAL_THRESHOLD``),
     ``grading`` (``saturation``, at least 0; ``contrast``, above 0: 1 changes nothing), ``post``
     and ``description``. Every part but ``key`` is optional; a part holds every field named here
     and no other.
@@ -287,7 +293,8 @@ def _outline(value: object, where: str) -> dict[str, Any]:
             "width": _amount(held["width"], f"{where}.width", most=MOST_OUTLINE_WIDTH),
             "color": _colour(held["color"], f"{where}.color", most=1.0),
             "depth_threshold": _amount(held["depth_threshold"], f"{where}.depth_threshold"),
-            "normal_threshold": _amount(held["normal_threshold"], f"{where}.normal_threshold", most=2.0)}
+            "normal_threshold": _amount(held["normal_threshold"], f"{where}.normal_threshold",
+                                        most=MOST_NORMAL_THRESHOLD)}
 
 
 def applied(preset: Mapping[str, Any], staged: object) -> list[str]:
