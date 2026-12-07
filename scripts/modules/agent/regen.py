@@ -614,6 +614,35 @@ def _cut(source: bpy.types.Object, centre: Floats, normal: Floats, name: str) ->
     return obj
 
 
+def _trim_crowded(mesh: bpy.types.Mesh) -> None:
+    """
+    At each of ``mesh``'s edges with more than two faces, keep the two that continue each other
+    best (wound opposite ways along it, then the closest normals) and delete the others, with
+    the edges and vertices only they used.
+    """
+    corner_edges = np.zeros(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("edge_index", corner_edges)
+    crowded = np.flatnonzero(np.bincount(corner_edges, minlength=len(mesh.edges)) > 2)
+    if not len(crowded):
+        return
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.edges.ensure_lookup_table()
+        bm.normal_update()
+        doomed: set[bmesh.types.BMFace] = set()
+        for index in crowded.tolist():
+            loops = list(bm.edges[index].link_loops)
+            pairs = [(a, b) for i, a in enumerate(loops) for b in loops[i + 1:]]
+            first, second = max(pairs, key=lambda p: (p[0].vert != p[1].vert, p[0].face.normal.dot(p[1].face.normal)))
+            doomed.update(loop.face for loop in loops if loop.face not in (first.face, second.face))
+        geom: list[bmesh.types.BMVert | bmesh.types.BMEdge | bmesh.types.BMFace] = list(doomed)
+        _ = bmesh.ops.delete(bm, geom=geom, context='FACES')
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+
+
 def _quadriflow(obj: bpy.types.Object, target: int) -> bpy.types.Object:
     """``retopo.quad_remesh`` of ``obj``, keeping its open edge, trying seeds until QuadriFlow succeeds."""
     error: RuntimeError | None = None
@@ -1091,7 +1120,10 @@ def integrate(obj: bpy.types.Object, part: str, mesh_path: str | Path, *, target
     Put a regenerated mesh (the downloaded result of the paid call :func:`request` prepared) in
     ``part``'s place on ``obj``, in one transaction:
 
-    1. import it (``ingest.import_mesh``) and repair it (``ingest.clean``);
+    1. import it (``ingest.import_mesh``) and repair it (``ingest.clean``); at an edge its weld
+       leaves with more than two faces (generated surfaces touching at a seam), the two faces
+       that continue each other are kept and the rest deleted, as QuadriFlow takes no such edge
+       (and its merge would weld a split one shut);
     2. align it to the part: centroid onto the part's, scaled by the bounding boxes' diagonals,
        then rigid ICP on the part's vertices (30 rounds);
     3. for a part with an opening (its border with the rest of the mesh, one closed loop): keep
@@ -1166,6 +1198,7 @@ def _integrate(obj: bpy.types.Object, mesh: bpy.types.Mesh, part: str, path: Pat
     imported_mesh.transform(obj.matrix_world.inverted() @ imported.matrix_world)
     imported.matrix_world = obj.matrix_world.copy()
     _ = clean(imported)
+    _trim_crowded(imported_mesh)
     _align(imported_mesh, old.co[np.unique(old.triangles)])
     target = wanted or len(old.faces)
     fitted: _Fitted | None = None

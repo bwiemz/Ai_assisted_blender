@@ -66,8 +66,13 @@ def head(cone: float = 35.0) -> bpy.types.Object:
     return obj
 
 
-def noisy_sphere(path: Path) -> None:
-    """An icosphere of radius 3 cm, its vertices pushed up to 1 mm along their normals, blue, far from the head, as OBJ."""
+def noisy_sphere(path: Path, *, fin: bool = False) -> None:
+    """
+    An icosphere of radius 3 cm, its vertices pushed up to 1 mm along their normals, blue, far
+    from the head, as OBJ. With ``fin``, a triangle stands 1 cm out of one of its edges on its
+    own copies of the edge's vertices, as a generated mesh's touching surfaces do: the weld on
+    import gives that edge three faces.
+    """
     mesh = bpy.data.meshes.new("Regenerated")
     bm = bmesh.new()
     try:
@@ -75,6 +80,11 @@ def noisy_sphere(path: Path) -> None:
         rng = np.random.default_rng(7)
         for vert in bm.verts:
             vert.co += vert.co.normalized() * float(rng.uniform(-0.001, 0.001))
+        if fin:
+            bm.edges.ensure_lookup_table()
+            start, end = (vert.co.copy() for vert in bm.edges[0].verts)
+            middle = (start + end) / 2.0
+            _ = bm.faces.new([bm.verts.new(start), bm.verts.new(end), bm.verts.new(middle + middle.normalized() * 0.01)])
         bm.to_mesh(mesh)
     finally:
         bm.free()
@@ -411,6 +421,18 @@ class RegenIntegrate(unittest.TestCase):
         for vertex in np.intersect1d(vertex_of[new], vertex_of[~new]).tolist():
             at = uvs[vertex_of == vertex]
             self.assertLess(float(np.abs(at - at[0]).max()), 1e-4)
+
+    def test_integrate_trims_edges_the_weld_gives_three_faces(self) -> None:
+        """A regeneration whose seams, welded, leave an edge with three faces (a Meshy skirt's did)
+        keeps the two that continue each other there and is remeshed, not refused by QuadriFlow;
+        here an island part, as a garment object is."""
+        obj = head()
+        _ = parts.stamp(obj, "head")  # the whole sphere one part, no opening
+        finned = self.folder / "finned.obj"
+        noisy_sphere(finned, fin=True)
+        result = regen.integrate(obj, "head", str(finned), out_dir=str(self.folder))
+        self.assertGreater(result["faces_after"], 0)
+        self.assertEqual(result["faces_after"], len(parts.faces_of(obj, "head")))
 
     def test_integrate_failure_restores(self) -> None:
         obj = head()
