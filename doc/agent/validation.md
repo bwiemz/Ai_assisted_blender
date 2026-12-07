@@ -2152,3 +2152,182 @@ Four findings about the loop's operators and router are recorded, not fixed:
 | One replay run, 20 cases | 89 s (round 1) to 148 s (round 6) |
 | A case's setup: concept, good and broken renders, Gate 1 twice, the loop's first packet | 1.6-13 s (the district building's 13 s) |
 | A critic round, 2-17 questions | 15 s (2 pairs) to 18 min (17 critiques) |
+
+# The sixth gap list's hero core on Lyra (Phase C)
+
+Phase C's close (Task 155) made a T1 hero from the parametric base, with Lyra's front concept as its brief, and took it through the hero core end to end:
+
+1. The base was fitted to the concept.
+2. It was dressed.
+3. Five of its parts were each polished by a loop.
+4. One part was regenerated through the paid path (G61).
+
+There were three questions:
+
+- How close does the hero come to the concept?
+- What does the loop do on a real hero, rather than on seeded defects?
+- What does one paid regeneration cost, and what does it give?
+
+**The concept.** The concept is a scratch copy of RH's `SourceArt/Concepts/concept_lyra_front.png`, a front view of 848 × 1264 px. The agent marked five regions on it:
+
+- the eyes, as one box around both;
+- the nose;
+- the mouth;
+- each hand.
+
+The feet were left out. Her stance is about 60 px a side wider than the base's, and no slider changes it.
+
+The fit reads `fit_mask.png`, not the raw sheet. The mask is the concept's silhouette, read as Gate 1 reads it, with two cuts:
+
+- every row above the head's top (y 75);
+- every pixel whose mirror about the eyes' centre (x 424.5) is background.
+
+The cuts remove the hair's crown, the twin tails and the one-sided ornaments, which no body slider can match. The fit holds the view straight on (`yaw_range` 0), because the sheet is drawn without a turn.
+
+**The hero.** The fit covered 8 sliders and used 225 of its 300 renders. The agent judged the 4 best sets in a round robin.
+
+The outfit was hair, a top, a skirt, a belt, a bow, buttons and a pouch. Hair is bangs, side locks, back hair and twin tails. There are no boots, because `outfit` has no footwear template.
+
+Loops ran on the face, torso, left foot, skirt and back hair, in that order, each with at most 3 tries. The face was polished, not the head, because the hair covers the skull.
+
+**The critic.** The critic was this session's model, answering each round's items itself: 26 answers over 21 rounds. It was not blind, as Phase B's subagent was: it knew which loop and which part it was judging.
+
+**Reproducing it.** `tools/agent/validate_gap6_hero.py` reproduces every number here, with the answers in the run's folder. The run was on 2026-12-06, at 1018c791.
+
+**Credits spent: $0.60.** There was one Meshy image-to-3D call: meshy-7.1, 2K texture, GLB, 30 credits. It was reserved first (`agent_spend_reserve`, reservation 1, tier 1) and recorded after. The ledger, read through `agent_spend_status`, stands as follows:
+
+| What it counts | Used | Cap |
+|---|---|---|
+| Today | $0.60 | $5 |
+| This month | $0.60 | $50 |
+| The hero's T1 part calls | 1 | 3 |
+| The skirt loop's paid regeneration | 1 | 1 |
+| T2 generations | 0 | 2 |
+| T3 generations | 0 | 1 |
+
+The breaker did not trip.
+
+The first integration of the mesh failed and was rolled back (see below). After the fix, the same mesh was taken in, so there was no second call.
+
+## Running it
+
+```sh
+B=~/BlenderAgent/install/blender-5.3-agent/blender
+V="-b --factory-startup --python-exit-code 1 --python tools/agent/validate_gap6_hero.py --"
+$B $V <concept_lyra_front.png> <out>   # writes <out>/rounds/01 for the critic
+# the critic writes <out>/rounds/01/answers.json ({item id: answer}); run again for round 02, and so on
+# regen_<part> waits for the agent: reserve, call the service, save the mesh, record it, answer {"mesh": path, ...}
+$B -b --factory-startup --python-exit-code 1 --python tools/agent/bench_defects.py -- \
+    <out>/bench_assets.json <out>/bench --answers G3.json    # the benchmark on the final hero
+$B $V <concept_lyra_front.png> <out>   # once more: the report takes in spend_status.json and the benchmark
+```
+
+Each run replays from `dressed.blend` with every answer given so far, and stops at the first unanswered item. Each run's label store is `<out>/runs/<NN>/labels`, made fresh.
+
+The benchmark's assets are the final hero three times, once for each part that takes the defects: the head, the torso and the skirt.
+
+## What the run found and what changed
+
+| Finding | What changed | Before | After |
+|---|---|---|---|
+| The fit, on the raw sheet, turned the body to fill the twin tails and ornaments. | `hero.fit.to_concept` takes `yaw_range`, and 0 holds a view straight on (0b9350ad). The validator fits to the cut mask. | yaw −15°, IoU 0.43 with the head and neck at their maxima and the legs at their minimum | yaw 0°; IoU 0.408 against the mask |
+| The base's face part stopped above the mouth: the mouth and chin were in the neck's faces. | `face` takes the head's and the neck's faces in front of the ears (23a351b4). | the face loop could not reach the mouth | `test_face_part_holds_the_mouth_and_chin` |
+| The bundled head was shaded flat and the body smooth, so the face showed facets in every MATCAP panel. | `hero.base_character` shades every face smooth (23a351b4). | facets on the face in every MATCAP panel | `test_shaded_smooth` |
+| The weld (`ingest.clean`) closed the paid skirt's 312,024 seam edges and left 2 edges with three faces. QuadriFlow refuses such edges, so the integration raised and was rolled back. | `regen._integrate` keeps the two faces that best continue each other at each such edge, and deletes the rest before remeshing (d79d5a86). | refused, rolled back | 1,626 → 1,394 faces |
+| A loop's rollback restores the file. The objects the next loop was given were then stale, and the back-hair loop raised `ReferenceError`. | The validator looks the objects up by name before each loop (1018c791). | run 16 raised | runs 17-22 ran |
+
+Seven findings are recorded, not fixed.
+
+**1. A regeneration is not paired against the part it replaced.** `loop.rebase` makes the regenerated scene the loop's new base. The later pairs compare tries against it, never against the before, so a worse regeneration becomes the base unjudged. This happened here (see 2). It is raised in the phase review.
+
+**2. The regenerated skirt reads as shorts.** `regen.request` crops the concept around the part's box, and the box holds the thighs. Meshy modelled the legs inside the skirt, so the integrated part is shorts-shaped from behind. The integration's own checks passed: seam gap 0, normal angle 0.
+
+**3. Ties end nothing.**
+- The round robin's four candidates differ by 1/32 of a slider step, and all six pairs tied. The winner is the fit's best score.
+- In the loops, 3 of the 8 pairs tied (the hair's lattice and scale, the skirt's lattice), and a tie is no win.
+
+**4. eye_size went to −1, its floor, though the concept's eyes are large.** The eyes region is one box around both eyes, so it measures their span, not their size.
+
+**5. The face's kept try changes its toon shading.** The face's critique routes to `transfer_normal_cage` with `recalc_weighted_normals`. Together they replace the base's ellipsoid toon normals, so the face shades less flat in TOON. The critic kept the try for the MATCAP panels.
+
+**6. Gate 1 fails before the polish starts:**
+- **On the neutral base:** UV overlap 0.59 (7,755 faces) and texel spread 3.09, both from the body's own UVs.
+- **From the garments:** non-manifold edges (210 dressed, 104 final), and a back normals failure that only the dressed copy has (0.0083 against 0.005).
+- **The front silhouette:** 0.51 against 0.85. The concept has the hair's crown, the twin tails, the ornaments and boots, and the hero has none of them.
+
+**7. Two benchmark gates measure nothing here:**
+- **G1:** it rejects the good copies already, so every broken copy is left out.
+- **G2c and G4:** the critic worker could not start. 21 GB was available, below the 16 GiB kept free plus its 6-8 GB.
+
+![The final hero: front and back TOON, three-quarter MATCAP and face. The back shows the regenerated skirt's shorts shape](img/validation_gap6_hero.png)
+
+## The numbers
+
+**The fit.** The concept is one front view, so each stage has one IoU, taken against the whole concept, not the cut mask. "Gate 1's" is the IoU at Gate 1's own best turn (−15°); "straight on" holds the view at 0°.
+
+| Stage | Front IoU (Gate 1's) | Straight on |
+|---|---|---|
+| neutral base | 0.406 | 0.395 |
+| fitted | 0.412 | 0.398 |
+| dressed | 0.505 | 0.484 |
+| final | 0.509 | 0.487 |
+
+- **The fit's own IoU** was 0.408, against the cut mask at 0°.
+- **Region IoU:** eyes 0.72, nose 0.65, mouth 0.52, right hand 0.24, left hand 0.24.
+- **The slider values the fit found:** arm_length −1, leg_length 0, hand_size 0.19, head_size 0.5, neck_length 0.19, shoulder_width 0, torso_length 0, eye_size −1.
+- **heads_tall: 6.55**, against the neutral base's 6.76. That is a head 0.246 m tall on a 1.613 m figure.
+- **The other measures:** chest 0.756 m, waist 0.635, hip 0.836, shoulder width 0.275, arm 0.507, leg 0.726.
+
+**The loops:**
+
+| Part | Ended | Tries | Kept | Rolled back | Attempts |
+|---|---|---|---|---|---|
+| face | done | 3 | 1 | 2 | `transfer_normal_cage` + `recalc_weighted_normals` (kept); `adjust_proportion_lattice:+`; `part_scale:+` |
+| torso | clean | 0 | 0 | 0 | — |
+| foot_L | clean | 0 | 0 | 0 | — |
+| skirt | done | 3 | 0 | 2 | regeneration (paid); `adjust_proportion_lattice:+` (tie); `part_rotate:+` |
+| hair_back | done | 3 | 0 | 3 | `adjust_proportion_lattice:+` (tie); `part_scale:+` (tie); `part_translate:+` |
+
+- **The skirt's first critique** named `inconsistent_back`, which routes to a regeneration.
+- **Operator failures and refusals:** none.
+- **Tries per polished part:** mean 1.8, at most 3.
+
+**The regeneration** was Meshy task 01a24e1f-6a9f-70d3-b62e-f1814b489243:
+- **The crop:** 1024 px, framed OK, the subject 78 % of the picture.
+- **Taking it in:** 1,626 → 1,394 faces, texel density 1,407, seam gap 0.
+
+**The defect benchmark on the hero's parts.** The final hero was tested three times, once with the defects on the head, the torso and the skirt. That is 3 good copies and 60 broken ones (5 defects at strengths 0.5 and 1.0, 2 seeds each).
+
+| Gate | Catch rate | False-reject rate | Good | Broken | Left out |
+|---|---|---|---|---|---|
+| G1 | — | 100 % | 3 | 0 | 60 |
+| G3 (blind sample) | 60 % | 0 % | 3 | 15 | 0 |
+| G2c, G4 | not run: no critic worker | — | — | — | — |
+
+**G3, sampled blind.** The sample was each part's good copy and each defect at strength 1.0, seed 0: 18 sheets.
+- The sheets were copied under shuffled numbers. The key was read only after every answer was written.
+- The answers came from the sheets and from crops of the same panel across the 18 set side by side.
+
+The results:
+- 9 of the 15 broken copies were flagged, and 0 of the 3 good ones. Every flag was on a broken copy.
+- 6 flags named the defect that was injected. On the head, lumps and melting were read as each other. The torso's pushed-in back was read as a dent in the skirt over it.
+- Leaving out the three plastic copies, which nothing can see, G3 caught 9 of 12.
+- The misses were the skirt's lumps, the torso's melting and the head's back. The head's back is under the hair.
+
+| Part | lumpy | melted_edges | proportion_drift | inconsistent_back | plastic |
+|---|---|---|---|---|---|
+| head | flagged (as melting) | flagged (as lumps) | flagged | missed | missed |
+| torso | flagged | missed | flagged | flagged (as the skirt) | missed |
+| skirt | missed | flagged | flagged | flagged | missed |
+
+The three good copies are the same file, so their sheets are identical, and each part's copies were in the same sample. A real critique has neither reference, so 60 % is an upper bound.
+
+## Timings
+
+| Step | Time |
+|---|---|
+| The fit: 8 sliders, 225 renders | 4.3 s (the stage, with its candidate pictures: 11.5 s) |
+| Dressing (`hero.outfit.fit`) | 4.5 s |
+| One replay run: five loops from `dressed.blend` | 95-100 s (runs 20-30) |
+| A loop's replay | face 8.1 s, torso 2.2 s, foot_L 2.1 s, hair_back 7.4 s; skirt 68 s, most of it the regeneration's remesh |
+| The benchmark: 63 copies, Gate 1 and a G3 packet each | about 85 s a part, 4.2 min |
