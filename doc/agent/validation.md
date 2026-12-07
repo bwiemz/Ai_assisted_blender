@@ -2692,4 +2692,4 @@ The first run to pass, on 2026-12-07, passed every step:
 
 Earlier runs on the same day found two faults:
 - Run 1 passed the layout but spawned every point in every branch of the other two graphs: 472 cones and 472 cylinders, and 17 cubes and 17 spheres. Each filter still selected `$Density`, its default. A filter that cannot compare a String constant with a Double passes all its points. The selector helpers return a changed copy and leave their argument as it was. `pcg_ue.py` now changes the selector through its own method, then reads back each filter's attribute and constant.
-- Run 2 stopped before making anything. Unreal's `delete_asset` unloaded run 1's level but left its file. `pcg.build` now deletes the earlier level's and graphs' files before Unreal starts.
+- Run 2 stopped before making anything. Unreal's `delete_asset` unloaded run 1's level but left its file. `pcg.build` now deletes the earlier level's and graphs' files just before Unreal starts, once the plugin has built and the engine's Zen is found running.

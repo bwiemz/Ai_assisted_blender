@@ -40,11 +40,13 @@ and the HLOD actors. A make that fails skips both.
 
 The checks: ``made`` (the level, with no error); ``hlod_build`` (the builder ran to the end);
 ``read`` (the level read back, partitioned, with no error); ``resolution`` (the landscape's, the
-heightmap's); ``extent`` (its size, the sidecar's extent within ``TOLERANCE`` of it); ``heights``
-(its lowest and highest heights, the sidecar's within ``TOLERANCE`` of its range); ``layers``
-(each mask's layer, with its layer info, its mean weight within ``WEIGHT_TOLERANCE`` of the
-mask's); ``placements`` (every planned actor, no other, each with its meshes' instance counts:
-in all the layout's placement count); ``assigned`` (each actor in its planned HLOD layer);
+heightmap's); ``extent`` (its size, the sidecar's extent within ``TOLERANCE`` of it);
+``location`` (its lower corner, the sidecar's centre less half its extent, within ``TOLERANCE`` of
+the extent); ``heights`` (its lowest and highest heights, the sidecar's within ``TOLERANCE`` of its
+range); ``layers`` (each mask's layer, with its layer info, its mean weight within
+``WEIGHT_TOLERANCE`` of the mask's); ``placements`` (every planned actor, no other, each with its
+meshes' instance counts: in all the layout's placement count); ``assigned`` (each actor in its
+planned HLOD layer);
 ``hlod_setups`` (both layers in an HLOD setup of the level's main partition); and per HLOD layer
 holding actors, ``hlod.<layer>`` (at least one HLOD actor of it, labelled ``<layer>/<cell>``).
 
@@ -407,6 +409,11 @@ def _landscape_checks(land: Mapping[str, Any], planned: Mapping[str, Any]) -> li
     error = (None if low is None or high is None
              else max(abs((high[i] - low[i]) - extent[i]) / extent[i] for i in range(2)))
     checks.append(_check("extent", error, TOLERANCE, error is not None and error <= TOLERANCE))
+    # Where it sits: its lower corner against the sidecar's centre less half the extent, as a
+    # fraction of the extent (a corner taken for the centre moves it by half).
+    centre = cast(list[float], want.get("centre"))
+    error = None if low is None else max(abs(low[i] - (centre[i] - extent[i] / 2.0)) / extent[i] for i in range(2))
+    checks.append(_check("location", error, TOLERANCE, error is not None and error <= TOLERANCE))
     heights = _mapping(land.get("heights"))
     lowest, highest = _number(heights.get("min")), _number(heights.get("max"))
     span = cast(list[float], want.get("heights_cm"))

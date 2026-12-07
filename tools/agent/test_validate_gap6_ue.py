@@ -576,8 +576,8 @@ class SmearTest(unittest.TestCase):
 
 def world_result(**changes: Any) -> dict[str, Any]:
     """``world.build``'s result for the district: every check passed."""
-    names = ["made", "hlod_build", "read", "resolution", "extent", "heights", "layers", "placements", "assigned",
-             "hlod_setups", *(f"hlod.HL_{layer}" for layer in WORLD_LAYERS)]
+    names = ["made", "hlod_build", "read", "resolution", "extent", "location", "heights", "layers", "placements",
+             "assigned", "hlod_setups", *(f"hlod.HL_{layer}" for layer in WORLD_LAYERS)]
     checks = [{"name": n, "passed": True, "value": 1, "limit": 1} for n in names]
     checks[names.index("placements")] = {"name": "placements", "passed": True, "value": 18, "limit": 18}
     found: dict[str, Any] = {"passed": True, "checks": checks, "map": "/Game/World/District/District",

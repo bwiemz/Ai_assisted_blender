@@ -10,7 +10,8 @@ judged, in a report that reads like ``world.build``'s: ``passed``, then each che
 
 ``build(layout=..., points=..., gameplay=..., assets=...)`` makes the level
 ``/Game/PCG/<name>/<name>`` (not partitioned), afresh each run: an earlier level and earlier graphs
-at its paths are deleted first, as files, before Unreal starts. Each file given gets a graph ``PCG_<name>_<Kind>`` (``Layout``,
+at its paths are deleted as files just before Unreal starts, once the plugin has built and the
+engine's Zen is found running. Each file given gets a graph ``PCG_<name>_<Kind>`` (``Layout``,
 ``Points`` or ``Gameplay``) in the level's folder: an Agent JSON node (``UPCGAgentJsonSettings``,
 the BlenderAgentRuntime plugin's) reading the file, then per branch an attribute filter (``Kind``
 equal to the branch's kind) and a Static Mesh Spawner, its output the graph's. Each graph is set
@@ -330,7 +331,9 @@ def build(*, layout: str | Path | None = None, points: str | Path | None = None,
     Make ``/Game/PCG/<name>/<name>`` in Unreal with a generated PCG graph per file (module notes),
     judged (``evaluate``). Arguments are refused before Unreal starts. The level and its graphs are
     made afresh: the files of earlier ones at their paths (the level's ``.umap``, each graph's
-    ``.uasset``, in the project's ``Content``) are deleted first; other files there stay.
+    ``.uasset``, in the project's ``Content``) are deleted once the plugin has built and the
+    engine's Zen is found running, just before Unreal starts; other files there stay. A call that
+    stops before then deletes nothing and makes no ``out`` folder.
 
     :param layout: As ``plan``; so are ``points``, ``gameplay``, ``assets``, ``meshes`` and ``name``.
     :param project: The Unreal project's folder; None: ``roundtrip.DEFAULT_PROJECT``.
@@ -350,7 +353,6 @@ def build(*, layout: str | Path | None = None, points: str | Path | None = None,
             raise TypeError(f"{label} must be a folder, not {type(value).__name__}")
     first = Path(str(planned["graphs"][0]["file"]))
     folder = Path(out).expanduser().resolve() if out is not None else first.parent / "pcg" / str(planned["name"])
-    folder.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="agent_pcg_"))
     try:
         spec, listing = scratch / "spec.json", scratch / "pcg.json"
@@ -359,13 +361,16 @@ def build(*, layout: str | Path | None = None, points: str | Path | None = None,
             gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (the gym's courtesy to the critic, the same worker)
             project_file = ue.make_project(Path(project or roundtrip.DEFAULT_PROJECT).expanduser(),
                                            plugins=(roundtrip.PLUGIN,))
+            gym._build(project_file)  # pyright: ignore[reportPrivateUsage]  (the same plugin, the same retry)
+            ue._need_zen()  # pyright: ignore[reportPrivateUsage]  (run_script's own check, made before the deletes)
             # Deleted as files, Unreal not running: in 5.9 the editor's own delete of a level holding
             # PCG volumes unloads it but leaves its file (the gap list 6 decisions document, Task 163).
+            # Only once nothing is left that can stop the run before Unreal starts.
             for earlier in _earlier(project_file, planned):
                 earlier.unlink(missing_ok=True)
-            gym._build(project_file)  # pyright: ignore[reportPrivateUsage]  (the same plugin, the same retry)
             run = ue.run_script(project_file, HERE / "pcg_ue.py", args={"spec": str(spec), "out": str(listing)},
                                 render=True, cvars=gym.CVARS)
+        folder.mkdir(parents=True, exist_ok=True)
         kept = folder / "pcg.log"
         if run.log.is_file():
             _ = shutil.copyfile(run.log, kept)

@@ -314,14 +314,15 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(failed(report), [])
         self.assertIs(report["passed"], True)
         names = [check["name"] for check in report["checks"]]
-        self.assertEqual(names, ["made", "hlod_build", "read", "resolution", "extent", "heights", "layers", "placements",
-                                 "assigned", "hlod_setups", "hlod.HL_Instanced", "hlod.HL_Merged"])
+        self.assertEqual(names, ["made", "hlod_build", "read", "resolution", "extent", "location", "heights", "layers",
+                                 "placements", "assigned", "hlod_setups", "hlod.HL_Instanced", "hlod.HL_Merged"])
 
     def test_within_tolerance_passes(self) -> None:
-        """Extent and heights within 1 % pass; layer weights within ``WEIGHT_TOLERANCE``."""
+        """Extent, location and heights within 1 % pass; layer weights within ``WEIGHT_TOLERANCE``."""
         got = record(self.planned)
         land = got["read"]["landscape"]
         land["bounds"]["max"][0] += 0.005 * self.planned["landscape"]["extent_cm"][0]
+        land["bounds"]["min"][1] -= 0.005 * self.planned["landscape"]["extent_cm"][1]
         land["heights"]["max"] -= 0.005 * 1000.0
         land["layers"]["flow"]["mean"] += world.WEIGHT_TOLERANCE / 2.0
         self.assertEqual(failed(world.evaluate(got, self.planned)), [])
@@ -339,6 +340,13 @@ class EvaluateTest(unittest.TestCase):
 
         def low(got: dict[str, Any]) -> None:
             got["read"]["landscape"]["heights"]["min"] -= 0.02 * 1000.0
+
+        def shifted(got: dict[str, Any]) -> None:
+            """The right size in the wrong place: moved 5 % of its width along x (its corner taken for
+            its centre would move it by half)."""
+            bounds = got["read"]["landscape"]["bounds"]
+            for end in ("min", "max"):
+                bounds[end][0] += 0.05 * land["extent_cm"][0]
 
         def one_less(got: dict[str, Any]) -> None:
             got["read"]["placements"][0]["meshes"]["/Game/Lamp/SM_Lamp"] -= 1
@@ -363,6 +371,7 @@ class EvaluateTest(unittest.TestCase):
             (lambda got: got["read"].update(partitioned=False), ["read"]),
             (lambda got: got["read"]["landscape"].update(resolution=[1009, 505]), ["resolution"]),
             (far, ["extent"]),
+            (shifted, ["location"]),
             (low, ["heights"]),
             (lambda got: got["read"]["landscape"]["layers"].pop("slope"), ["layers"]),
             (lambda got: got["read"]["landscape"]["layers"]["flow"].update(mean=0.6), ["layers"]),

@@ -321,6 +321,7 @@ class BuildRunTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(folder / "labels")}), \
                 mock.patch.object(ue, "run_script", fake_run), mock.patch.object(ue, "make_project", fake_project), \
                 mock.patch.object(gym, "_build", no_build), mock.patch.object(gym, "_unload_critic", no_critic), \
+                mock.patch.object(ue, "_need_zen", lambda: None), \
                 mock.patch.object(urllib.request.OpenerDirector, "open", no_network):
             found = pcg.build(layout=folder / "block_layout.json", points=folder / "scatter.json",
                               gameplay=folder / "level_gameplay.json",
@@ -366,6 +367,49 @@ class BuildRunTest(unittest.TestCase):
             _ = (content / name).write_bytes(b"earlier")
         _found, calls = self._run(folder, planned)
         self.assertEqual(calls[0]["left"], ["Notes.uasset", "PCG_District_Other.uasset"])
+
+    def test_a_rerun_stopped_before_unreal_keeps_the_earlier_level_and_graphs(self) -> None:
+        """A rerun that stops before Unreal starts (the plugin does not build, or the engine's own Zen
+        is not running) deletes no earlier file and makes no ``out`` folder: the earlier build stays."""
+        def plugin_fails(_project: Path) -> None:
+            raise RuntimeError("the plugin did not build")
+
+        def zen_down() -> None:
+            raise RuntimeError("nothing listens on Zen port 8559")
+
+        def zen_up() -> None:
+            """Stands in for the engine's own Zen server running."""
+
+        def project_at(path: Path, *, plugins: tuple[str, ...] = ()) -> Path:
+            self.assertEqual(plugins, ("BlenderAgentRuntime",))
+            return Path(path) / "Project.uproject"
+
+        earlier = ["District.umap", "PCG_District_Gameplay.uasset", "PCG_District_Layout.uasset",
+                   "PCG_District_Points.uasset"]
+        cases: list[tuple[str, Callable[[Path], None], Callable[[], None]]] = [
+            ("plugin did not build", plugin_fails, zen_up), ("Zen port", no_build, zen_down)]
+        for words, plugin, zen in cases:
+            with self.subTest(words=words):
+                folder = scratch(self)
+                _ = full_plan(folder)
+                content = folder / "Project" / "Content" / "PCG" / "District"
+                content.mkdir(parents=True)
+                for name in earlier:
+                    _ = (content / name).write_bytes(b"earlier")
+                with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(folder / "labels")}), \
+                        mock.patch.object(ue, "make_project", project_at), mock.patch.object(gym, "_build", plugin), \
+                        mock.patch.object(gym, "_unload_critic", no_critic), \
+                        mock.patch.object(ue, "find_editor", return_value=folder / "UnrealEditor"), \
+                        mock.patch.object(ue, "_need_zen", zen), \
+                        mock.patch.object(ue, "_run", side_effect=AssertionError("Unreal started")), \
+                        mock.patch.object(urllib.request.OpenerDirector, "open", no_network), \
+                        self.assertRaisesRegex(RuntimeError, words):
+                    _ = pcg.build(layout=folder / "block_layout.json", points=folder / "scatter.json",
+                                  gameplay=folder / "level_gameplay.json",
+                                  assets=[folder / "assets" / name / "manifest.json" for name in ("House", "Lamp", "Shed")],
+                                  name="District", project=folder / "Project")
+                self.assertEqual(sorted(path.name for path in content.glob("*")), earlier)
+                self.assertFalse((folder / "pcg").exists(), "a failed build made its out folder")
 
     def test_unreal_writing_nothing_fails(self) -> None:
         folder = scratch(self)
