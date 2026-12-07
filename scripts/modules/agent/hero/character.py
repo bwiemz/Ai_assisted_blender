@@ -25,6 +25,7 @@ from __future__ import annotations
 __all__ = (
     "BODY_LANDMARKS",
     "CORRECTIVES",
+    "FACE_NORMALS_GROUP",
     "LANDMARKS_FILE",
     "base_character",
     "face_loops",
@@ -49,16 +50,25 @@ from ..checkpoint import transaction
 from ..face_sdf import bake as _bake_sdf
 from ..normals import from_proxy
 from ..parts import auto as _auto_parts
+from ..parts import faces_of
 from ..parts import stamp as _stamp
 from ..rig.builder import build_rig
 from ..rig.markers import markers_from_mesh
 from ..rig.rbf import add_pose_driver, make_corrective
-from ..skin import bind, resolve_pose
+from ..skin import (
+    _weight_matrix,  # pyright: ignore[reportPrivateUsage]  (skin's own reader of the bound weights)
+    bind,
+    resolve_pose,
+)
 from ..toon import setup as _toon_setup
+from ..uv import pack as _pack_uvs
 from .base import join_neck, load
 
 Floats = npt.NDArray[np.float64]
 
+#: The vertex group weighting the face's normals from its ellipsoid (``agent.normals.from_proxy``):
+#: the polish loop leaves the normals of a part with weight in it alone (``agent.loop``).
+FACE_NORMALS_GROUP = "face_normals"
 #: The landmark data: ``{"topology": <hash>, "landmarks": {name: vertex index}}``.
 LANDMARKS_FILE = Path(__file__).with_name("landmarks.json")
 #: The body's landmarks (vertex indices on the skin; ``_L`` is the character's left, +x).
@@ -88,6 +98,15 @@ _TOON_MATERIALS = ("AgentToon", "AgentOutline")
 _TOPOLOGY_TAG = b"agent-hero-topology/1:"
 _SDF_SIZE = 512
 _FACE_BLEND_RINGS = 3  # the face's normals blend into the head's over this many edge rings
+#: The rigid head (:func:`_rigid_head`): the ``head`` bone takes a vertex whole down to this far
+#: below the jaw line, then blends back into the skin's weights over this much further, both in
+#: chin-to-lower-lip heights. Measured on the base (30-degree head twist and nod): a shorter blend
+#: overstretches or crushes the under-jaw, a longer one hands the throat to the head.
+_HEAD_UNDER_JAW, _HEAD_BLEND = 0.0, 3.0
+_HEAD_CHAIN = ("head", "neck_01", "neck_02")  # the bones a vertex the head may take is weighted to
+_HEAD_CHAIN_RAMP = (0.25, 0.75)  # chain weight where the head starts to take a vertex, and takes it whole
+_BIND_INFLUENCES = 4  # ``agent.skin.bind``'s bones per vertex, kept
+_UV_MAP = "UVMap"  # the body's and the head's own UVs (:func:`_unwrap`)
 
 
 def _mesh_object(value: object, arg: str) -> bpy.types.Object:
@@ -265,15 +284,18 @@ def base_character(*, name: str = "Hero", height: float = 1.65) -> dict[str, Any
 
     - ``agent_landmarks``: the face template's landmarks and :data:`BODY_LANDMARKS`, from
       ``landmarks.json``;
+    - one UV atlas in map ``UVMap``: the body's and the head's own islands and the neck's bridge
+      (unrolled), each at one texel density, packed apart;
     - the UE5 mannequin rig (``agent.rig.build_rig`` on ``agent.rig.markers_from_mesh``), named
-      ``<name>_rig``, the mesh skinned to it (``agent.skin.bind``), and a pose-space corrective
-      per :data:`CORRECTIVES` joint and side (``agent.rig.make_corrective``, driven by
-      ``agent.rig.add_pose_driver``);
+      ``<name>_rig``, the mesh skinned to it (``agent.skin.bind``) with the head above its jaw
+      line (the plane through the chin and the jaw's angles) taken whole by bone ``head``, the
+      under-jaw blending into the neck, and a pose-space corrective per :data:`CORRECTIVES` joint
+      and side (``agent.rig.make_corrective``, driven by ``agent.rig.add_pose_driver``);
     - parts from the bones (``head``, ``neck``, ``torso``, ``arm_L``, ``hand_L``, ``leg_L``,
       ``foot_L``, …: ``agent.parts.auto``), and ``face``: the head's faces in front of its ears and
       jaw, from below the chin to the forehead, also vertex group ``face``;
     - the face's shading normals from an ellipsoid fitted to it (``agent.normals.from_proxy``),
-      blending into the head's over a few rings (vertex group ``face_normals``), then the toon look
+      blending into the head's over a few rings (vertex group :data:`FACE_NORMALS_GROUP`), then the toon look
       (``agent.toon.setup``) with a face SDF baked into UV map ``FaceSDF`` (the face projected
       from the front, mirror-symmetric about u = 0.5), its image packed;
     - ``obj["agent_hero"] = {"topology": topology_hash(obj)}``, which ``gate.check`` holds T1
@@ -318,9 +340,11 @@ def base_character(*, name: str = "Hero", height: float = 1.65) -> dict[str, Any
         # The bundled head is shaded flat, the body smooth: the head's faces would show as facets
         # wherever the face's normals do not reach.
         mesh.polygons.foreach_set("use_smooth", np.ones(len(mesh.polygons), dtype=bool))
+        _unwrap(obj, faces_of(obj, "neck"))  # join_neck's part "neck" is the bridge, until the bones' parts
         obj["agent_landmarks"] = marks
         armature = build_rig(markers_from_mesh(obj), name=f"{obj.name}_rig")
-        _ = bind(obj, armature)
+        _ = bind(obj, armature, max_influences=_BIND_INFLUENCES)
+        _rigid_head(obj, armature, marks)
         _correctives(obj, armature)
         _ = _auto_parts(obj, by=["BONE"])
         faces = _face_faces(obj, marks)
@@ -344,6 +368,81 @@ def _free_name(name: str) -> str:
         count += 1
         stem = f"{name}.{count:03d}"
     return stem
+
+
+def _unwrap(obj: bpy.types.Object, bridge: npt.NDArray[np.int64]) -> None:
+    """
+    One atlas for the base in UV map :data:`_UV_MAP`. The body and the head each fill their own
+    0-1 square, and the bridge's UVs blend the two (``join_neck``'s placeholders), joining a head
+    island to the body's: faces shared texels across the whole base. The bridge, ``bridge``'s faces,
+    is unrolled as a cylinder about the vertical through its middle (cut at the back, +y), then
+    every island is given one texel density and packed (``agent.uv.pack``).
+    """
+    mesh = cast(bpy.types.Mesh, obj.data)
+    layer = mesh.uv_layers.get(_UV_MAP)
+    if layer is None:
+        raise ValueError(f"{obj.name!r} has no UV map {_UV_MAP!r}: the bundled base's own UVs")
+    totals = np.zeros(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("loop_total", totals)
+    corner_verts = np.zeros(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", corner_verts)
+    co = _co(mesh)
+    face_of = np.repeat(np.arange(len(mesh.polygons)), totals)
+    corners = np.flatnonzero(np.isin(face_of, bridge))
+    owner = face_of[corners]
+    at = co[corner_verts[corners]]
+    middle = co[np.unique(corner_verts[corners])].mean(axis=0)
+    angle = np.arctan2(at[:, 0] - middle[0], middle[1] - at[:, 1])  # 0 at the front, +-pi at the back
+    for face in np.unique(owner).tolist():  # a face across the cut: its corners on one side of it
+        mine = owner == face
+        if float(angle[mine].max() - angle[mine].min()) > np.pi:
+            angle[mine & (angle < 0.0)] += 2.0 * np.pi
+    radius = float(np.linalg.norm((at - middle)[:, :2], axis=1).mean())
+    uvs = np.zeros(len(mesh.loops) * 2)
+    layer.uv.foreach_get("vector", uvs)
+    uvs = uvs.reshape(-1, 2)
+    uvs[corners] = np.stack((angle * radius, at[:, 2]), axis=1)
+    layer.uv.foreach_set("vector", uvs.ravel())
+    _ = _pack_uvs([obj], _UV_MAP, keep_density=False)
+
+
+def _rigid_head(obj: bpy.types.Object, armature: bpy.types.Object, marks: dict[str, int]) -> None:
+    """
+    Make the head move as one piece with bone ``head``. The skin's weights fall off with distance
+    from each bone, and the face sits in front of the neck's bones, below the head bone's start:
+    they took a third to a half of the eyes, mouth and chin, so turning the head sheared the
+    mouth. Each vertex gets ``share * head + (1 - share) * its weights``: share 1 above the jaw
+    line lowered by :data:`_HEAD_UNDER_JAW`, falling to 0 over :data:`_HEAD_BLEND` (both in
+    chin-to-lower-lip heights), times a ramp in its weight on :data:`_HEAD_CHAIN` (0 to 1 over
+    :data:`_HEAD_CHAIN_RAMP`: the shoulders stay as they were); then its
+    :data:`_BIND_INFLUENCES` largest weights are kept, summing to 1.
+    """
+    mesh = cast(bpy.types.Mesh, obj.data)
+    co = _co(mesh)
+    chin, left, right = (co[marks[k]] for k in ("chin", "jaw_angle_L", "jaw_angle_R"))
+    up = np.cross(left - chin, right - chin)
+    up = up / np.linalg.norm(up) * (1.0 if up[2] > 0.0 else -1.0)
+    unit = float(co[marks["lip_bottom"], 2] - chin[2])
+    share = np.clip(((co - chin) @ up + (_HEAD_UNDER_JAW + _HEAD_BLEND) * unit) / (_HEAD_BLEND * unit), 0.0, 1.0)
+    bones = cast(bpy.types.Armature, armature.data).bones
+    names = [b.name for b in bones if b.use_deform and b.name in obj.vertex_groups]
+    weights = _weight_matrix(obj, names)
+    chain = weights[:, [names.index(n) for n in _HEAD_CHAIN]].sum(axis=1)
+    low, high = _HEAD_CHAIN_RAMP
+    share = share * np.clip((chain - low) / (high - low), 0.0, 1.0)
+    taken = np.flatnonzero(share > 0.0)
+    head = np.zeros(len(names))
+    head[names.index("head")] = 1.0
+    new = share[taken, None] * head + (1.0 - share[taken, None]) * weights[taken]
+    weakest = np.argsort(new, axis=1)[:, : max(len(names) - _BIND_INFLUENCES, 0)]
+    np.put_along_axis(new, weakest, 0.0, axis=1)
+    new /= new.sum(axis=1, keepdims=True)
+    vertices = taken.tolist()
+    for k, name in enumerate(names):
+        group = obj.vertex_groups[name]
+        group.remove(vertices)
+        for row in np.flatnonzero(new[:, k] > 0.0).tolist():
+            group.add([vertices[row]], float(new[row, k]), 'REPLACE')
 
 
 def _correctives(obj: bpy.types.Object, armature: bpy.types.Object) -> None:
@@ -434,8 +533,6 @@ def _face_faces(obj: bpy.types.Object, marks: dict[str, int]) -> list[int]:
     plane = float(np.mean([co[marks[k], 1] for k in ("ear_top_L", "ear_top_R", "jaw_angle_L", "jaw_angle_R")]))
     chin, mouth = float(co[marks["chin"], 2]), float(co[marks["lip_bottom"], 2])
     top = float(co[marks["forehead"], 2])
-    from ..parts import faces_of
-
     head = np.union1d(faces_of(obj, "head"), faces_of(obj, "neck"))
     keep = (centres[head, 1] < plane) & (centres[head, 2] > chin - 0.5 * (mouth - chin)) & (centres[head, 2] < top)
     return cast(list[int], head[keep].tolist())
@@ -472,7 +569,7 @@ def _face_shading(obj: bpy.types.Object, faces: list[int]) -> None:
             reached[edges[near, b]] = True
         rings[reached & (rings == -1)] = step
     weights = np.where(rings == -1, 1.0, np.clip(rings, 0, None) / _FACE_BLEND_RINGS)
-    blend = obj.vertex_groups.new(name="face_normals")
+    blend = obj.vertex_groups.new(name=FACE_NORMALS_GROUP)
     for weight in np.unique(weights[inside & (weights > 0.0)]):
         blend.add(np.nonzero(inside & (weights == weight))[0].tolist(), float(weight), 'REPLACE')
     _ = from_proxy(obj, "ELLIPSOID", mask_group=blend.name)

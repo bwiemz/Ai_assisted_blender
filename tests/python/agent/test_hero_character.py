@@ -172,6 +172,67 @@ class HeroCharacterTest(unittest.TestCase):
                 self.assertGreater(len(around), 0)
                 self.assertTrue(face[around].all(), sorted({names[int(i)] for i in ids[around]}))
 
+    def test_head_turn_carries_the_face(self) -> None:
+        """The head bone turned or nodded 30 degrees carries the lips, mouth corners and chin with
+        it as one rigid piece: each lands within a tenth of its own travel of where the head's
+        rigid motion puts it (the skin gave them to the neck's bones, shearing the mouth). The neck
+        it turns over neither collapses a face nor overstretches an edge."""
+        obj, armature = self.obj, self.armature
+        marks = cast(dict[str, int], self.built["landmarks"])
+        watched = ("lip_top", "lip_bottom", "mouth_corner_L", "mouth_corner_R", "chin")
+        index = [marks[m] for m in watched]
+        world = np.array(obj.matrix_world, dtype=np.float64)
+        rest = positions(obj)[index] @ world[:3, :3].T + world[:3, 3]
+        rig_pose = armature.pose
+        assert rig_pose is not None
+        head = rig_pose.bones["head"]
+        mode = head.rotation_mode
+        head.rotation_mode = 'XYZ'
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        try:
+            for motion, axis in (("nod", 0), ("turn", 1)):
+                with self.subTest(motion=motion):
+                    angles = [0.0, 0.0, 0.0]
+                    angles[axis] = math.radians(30.0)
+                    head.rotation_euler = angles
+                    depsgraph.update()
+                    evaluated = obj.evaluated_get(depsgraph)
+                    posed_mesh = evaluated.to_mesh()
+                    assert posed_mesh is not None
+                    try:
+                        co = np.zeros(len(posed_mesh.vertices) * 3)
+                        posed_mesh.vertices.foreach_get("co", co)
+                    finally:
+                        evaluated.to_mesh_clear()
+                    posed = co.reshape(-1, 3)[index] @ world[:3, :3].T + world[:3, 3]
+                    to_world = np.array(armature.matrix_world, dtype=np.float64)
+                    rigid_m = (to_world @ np.array(head.matrix, dtype=np.float64)
+                               @ np.linalg.inv(np.array(head.bone.matrix_local, dtype=np.float64))
+                               @ np.linalg.inv(to_world))
+                    rigid = rest @ rigid_m[:3, :3].T + rigid_m[:3, 3]
+                    travel = np.linalg.norm(rigid - rest, axis=1)
+                    off = np.linalg.norm(posed - rigid, axis=1)
+                    self.assertTrue((travel > 0.01).all(), dict(zip(watched, travel.round(4).tolist())))
+                    self.assertTrue((off < 0.1 * travel).all(),
+                                    dict(zip(watched, (off / travel).round(3).tolist())))
+        finally:
+            head.rotation_euler = (0.0, 0.0, 0.0)
+            head.rotation_mode = mode
+            depsgraph.update()
+        for motion in ("twist", "flex"):
+            with self.subTest(neck=motion):
+                pose = skin.check_deformation(obj, armature, {motion: {"head": (motion, 30.0)}})["poses"][motion]
+                self.assertEqual((pose["collapsed_faces"], pose["overstretched_edges"]), (0, 0), pose)
+
+    def test_uvs_pass_gate_one(self) -> None:
+        """The base's own UVs pass Gate 1: the body's and the head's atlases packed into one, no
+        face sharing texels with another, every island at one texel density."""
+        report = gate.check(self.obj, "T1", "character", record=False)
+        checks = {c["name"]: c for c in report["checks"]}
+        for name in ("uv_overlap", "texel_spread"):
+            with self.subTest(check=name):
+                self.assertIs(checks[name]["passed"], True, checks[name])
+
     def test_shaded_smooth(self) -> None:
         """The whole base is shaded smooth, the bundled head (flat) too: every face, and one normal
         for all corners at the crown, an ear's top, the chin and the jaw's angle."""
