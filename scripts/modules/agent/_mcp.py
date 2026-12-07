@@ -52,6 +52,7 @@ __all__ = (
     "loop_decide",
     "loop_rebase",
     "loop_step",
+    "loop_take_regeneration",
     "mesh_health",
     "node_schema",
     "pairwise_packet",
@@ -405,13 +406,27 @@ def loop_step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
     :return: {"applied", "pair", "gates", "regenerate", "done", "reason"}; the pair's packets each
         with "png_base64".
     """
-    found = dict(_loop.step(loop, critique))
+    return _with_pair(dict(_loop.step(loop, critique)))
+
+
+def _with_pair(found: dict[str, Any]) -> dict[str, Any]:
+    """A step's result with its pair's packets each carrying "png_base64"."""
     pair = found.get("pair")
     if isinstance(pair, Mapping):
         packets = [{**each, "png_base64": _png(each["image"], f"the pair's {each['order']} image")}
                    for each in cast("list[dict[str, Any]]", cast("Mapping[str, Any]", pair)["packets"])]
         found["pair"] = {**pair, "packets": packets}
     return found
+
+
+def loop_take_regeneration(loop: str) -> dict[str, Any]:
+    """
+    ``agent.loop.take_regeneration``: judge the regeneration the loop's step asked for, as a pair
+    of the part as it was and as it is.
+
+    :return: As :func:`loop_step`.
+    """
+    return _with_pair(dict(_loop.take_regeneration(loop)))
 
 
 def loop_decide(loop: str, answer_ab: Mapping[str, Any], answer_ba: Mapping[str, Any]) -> dict[str, Any]:
@@ -426,7 +441,8 @@ def loop_decide(loop: str, answer_ab: Mapping[str, Any], answer_ba: Mapping[str,
 
 def loop_rebase(loop: str) -> dict[str, Any]:
     """
-    ``agent.loop.rebase``: the scene as it is becomes the loop's base.
+    ``agent.loop.rebase``: the scene as it is becomes the loop's base, unjudged (a person's own
+    edit); refused on a Gate 1 regression or while a regeneration waits.
 
     :return: As :func:`loop_begin`.
     """

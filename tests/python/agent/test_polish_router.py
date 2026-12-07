@@ -110,6 +110,18 @@ class PolishRouterTest(unittest.TestCase):
                         self.assertLessEqual(sum(step["op"] in signed for step in steps), 1, steps)
                     tried += [step["attempt"] for step in steps]
 
+    def test_route_keeps_authored_normals(self) -> None:
+        """``keep_normals`` leaves out the operators that replace the part's custom normals
+        (``SETS_NORMALS``): a face shaded by its proxy's normals keeps them."""
+        self.assertEqual(set(router.SETS_NORMALS), {"transfer_normal_cage", "recalc_weighted_normals"})
+        flaw = {"part": "face", "defect": "face_artifact", "severity": 2}
+        self.assertEqual([s["op"] for s in router.route(flaw)], ["transfer_normal_cage", "recalc_weighted_normals"])
+        self.assertEqual([s["op"] for s in router.route(flaw, keep_normals=True)], ["fix_normals"])
+        lumpy = {"part": "face", "defect": "lumpy", "severity": 2}
+        self.assertEqual([s["op"] for s in router.route(lumpy, keep_normals=True)], ["smooth_lumps"])
+        self.assertEqual(router.route(flaw, tried=["fix_normals"], keep_normals=True), [])
+        self.assertIsNone(router.next_attempt(flaw, ["fix_normals"], keep_normals=True))
+
     def test_route_exhausts(self) -> None:
         """Once every attempt of a defect's operators is tried there is nothing left: ``route``
         gives none and ``next_attempt`` None. REGENERATE comes alone, until tried."""

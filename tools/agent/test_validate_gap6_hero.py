@@ -28,6 +28,8 @@ from agent import gate, hero, image, parts
 
 WIN = {"ab": {"winner": "left"}, "ba": {"winner": "right"}}
 LOSE = {"ab": {"winner": "right"}, "ba": {"winner": "left"}}
+#: A loop pair's answer keeping the after (the before is A: on the left of AB, the right of BA).
+AFTER = {"ab": {"winner": "right"}, "ba": {"winner": "left"}}
 
 
 def head() -> bpy.types.Object:
@@ -173,7 +175,8 @@ class ValidateGap6HeroTest(unittest.TestCase):
 
     def test_run_loop_waits_for_the_regeneration_then_takes_it_in(self) -> None:
         """A loop that asks for a regeneration waits on regen_<part> with the crop; given the mesh, the
-        part is replaced and the loop goes on from it; a clean critique then ends it, counted as regenerated."""
+        part is replaced and judged as a pair against the part as it was (take_regeneration); kept, the
+        loop goes on from it, and a clean critique then ends it, counted as regenerated."""
         first = self.run_loop([], [])
         self.assertEqual((first["state"], first["waiting"]["kind"], first["waiting"]["id"]), ("waiting", "critique",
                                                                                              "eye_L"))
@@ -188,13 +191,17 @@ class ValidateGap6HeroTest(unittest.TestCase):
         generated(mesh_path)
         record = {"mesh": str(mesh_path), "task": "test"}
         taken = self.run_loop([asked], [record])
-        self.assertEqual((taken["state"], taken["waiting"]["kind"]), ("waiting", "critique"))
-        self.assertIs(taken["log"][-1]["rebased"], True)
+        self.assertEqual((taken["state"], taken["waiting"]["kind"], taken["waiting"]["id"]),
+                         ("waiting", "pair", "eye_L"))
+        self.assertIs(taken["log"][-1]["taken"], True)
+        self.assertEqual(sorted(taken["waiting"]["pictures"]), ["ab", "ba"])
         integrated = taken["regeneration"]["integrated"]
         self.assertNotIn("error", integrated)
         self.assertGreater(integrated["faces_after"], 0)
         self.assertEqual(taken["regeneration"]["agent"], record)
-        done = self.run_loop([asked, critique(item)], [record])
+        kept = self.run_loop([asked, AFTER], [record])
+        self.assertEqual((kept["waiting"]["kind"], kept["log"][-1]["kept"]), ("critique", True))
+        done = self.run_loop([asked, AFTER, critique(item)], [record])
         self.assertEqual(done["state"], "done")
         outcome = done["outcome"]
         self.assertEqual((outcome["regenerated"], outcome["paid"], outcome["refused"]), (True, 1, 0))

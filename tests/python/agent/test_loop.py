@@ -100,6 +100,44 @@ def box(name: str = "Box", width: float = 1.0) -> bpy.types.Object:
     return obj
 
 
+def belt(name: str = "Belt") -> bpy.types.Object:
+    """An icosphere whose band about its middle (|z| < 0.3) is the part ``band``, meeting the rest
+    along two loops, the rest ``rest``; a T3 prop."""
+    bm = bmesh.new()
+    _ = bmesh.ops.create_icosphere(bm, subdivisions=4, radius=1.0)
+    obj = link(name, bm)
+    mesh = mesh_of(obj)
+    centres = np.zeros(len(mesh.polygons) * 3)
+    mesh.polygons.foreach_get("center", centres)
+    _ = parts.assign(obj, ["band" if abs(z) < 0.3 else "rest" for z in centres.reshape(-1, 3)[:, 2]])
+    _ = gate.tag_asset(obj, tier="T3", kind="prop")
+    return obj
+
+
+def swell(name: str) -> None:
+    """Stand in for a regeneration taken in: the dome's vertices above z 0.2 pushed out 10 %."""
+    mesh = mesh_of(bpy.data.objects[name])
+    for vertex in mesh.vertices:
+        if vertex.co.z > 0.2:
+            vertex.co *= 1.1
+    mesh.update()
+
+
+def hole(name: str) -> None:
+    """Open the dome: delete its first face (the mesh no longer closed, Gate 1's manifold fails)."""
+    mesh = mesh_of(bpy.data.objects[name])
+    first = int(parts.faces_of(bpy.data.objects[name], "dome")[0])
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.faces.ensure_lookup_table()
+        _ = bmesh.ops.delete(bm, geom=[bm.faces[first]], context='FACES_ONLY')
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    mesh.update()
+
+
 def answer(packet: Mapping[str, Any], *flaw: tuple[str, str, int]) -> dict[str, Any]:
     """An answer to ``packet``: every question "yes", and the flaw given, if any."""
     return {"answers": {q["id"]: "yes" for q in packet["questions"]},
@@ -223,6 +261,23 @@ class LoopTest(unittest.TestCase):
         # The kept state is the new base: abandoning goes back to it, not to the lumpy dome.
         _ = loop.abandon(began["loop"])
         self.assertAlmostEqual(dome_curvature("Ball"), smooth)
+
+    def test_authored_normals_are_kept(self) -> None:
+        """A part whose vertices carry weight in vertex group ``face_normals`` (a hero face's
+        normals, from its proxy) is never given an operator that replaces its custom normals: a
+        lumpy critique smooths it and no more, and once the rest is spent the loop says why."""
+        ball = dome()
+        _ = defects.inject(ball, "lumpy", part="dome", strength=1.0, seed=3)
+        mesh = mesh_of(ball)
+        held = sorted({v for f in parts.faces_of(ball, "dome").tolist() for v in mesh.polygons[f].vertices})
+        ball.vertex_groups.new(name="face_normals").add(held, 1.0, 'REPLACE')
+        began = self.begin(ball, "dome")
+        stepped = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+        self.assertEqual([applied["op"] for applied in stepped["applied"]], ["smooth_lumps"])
+        decided = loop.decide(began["loop"], *BEFORE)
+        ended = loop.step(began["loop"], answer(decided["packet"], ("dome", "lumpy", 2)))
+        self.assertTrue(ended["done"])
+        self.assertIn("face_normals", ended["reason"])
 
     def test_loop_rolls_back_failed_op(self) -> None:
         """An operator that changes the mesh and then raises leaves it byte-identical to the
@@ -444,7 +499,8 @@ class LoopTest(unittest.TestCase):
 
     def test_one_paid_per_loop(self) -> None:
         """A defect no operator fixes asks for one paid regeneration; a second in the same loop is
-        skipped and logged ``paid_cap``. Until the first is taken in (``rebase``), no step runs."""
+        skipped and logged ``paid_cap``. Until the first is taken in (``take_regeneration``), no
+        step runs; without one taken in, its pair shows the part twice and a tie rolls back."""
         ball = dome()
         began = self.begin(ball, "dome")
         held = state("Ball")
@@ -452,17 +508,111 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(first["regenerate"], {"part": "dome", "defect": "inconsistent_back"})
         self.assertEqual((first["applied"], first["pair"], first["gates"]), (None, None, None))
         self.assertEqual(self.rows("SELECT paid, tries FROM loops"), [(1, 1)])
-        with self.assertRaisesRegex(ValueError, "rebase"):
+        with self.assertRaisesRegex(ValueError, "take_regeneration"):
             _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 1)))
-        rebased = loop.rebase(began["loop"])
-        self.assertEqual(rebased["checkpoint"], began["checkpoint"])
-        second = loop.step(began["loop"], answer(rebased["packet"], ("dome", "melted_subpart", 3)))
+        _ = loop.take_regeneration(began["loop"])
+        tie = {"winner": "tie"}
+        skipped = loop.decide(began["loop"], tie, tie)
+        self.assertEqual((skipped["kept"], skipped["tries"]), (False, 1))
+        second = loop.step(began["loop"], answer(skipped["packet"], ("dome", "melted_subpart", 3)))
         self.assertIsNone(second["regenerate"])
         self.assertEqual(second["reason"], "paid_cap")
         self.assertEqual(self.rows("SELECT reason, kept FROM loop_steps ORDER BY id"),
-                         [("regenerate", 0), ("paid_cap", 0)])
+                         [("regenerate", 0), ("rolled back: a tie is no win", 0), ("paid_cap", 0)])
         self.assertEqual(self.rows("SELECT paid, tries FROM loops"), [(1, 2)])
         self.assertEqual(state("Ball"), held)
+
+    def test_regeneration_is_judged_against_the_part_it_replaced(self) -> None:
+        """A regeneration taken in is judged as a step is (G57; Phase C review): Gate 1 runs and
+        the part as it was and as regenerated are a pair. When the before wins, the part as it was
+        before the regeneration comes back, and the try is not counted twice. rebase refuses it."""
+        _ = dome()
+        began = self.begin("Ball", "dome")
+        held = state("Ball")
+        _ = loop.step(began["loop"], answer(began["packet"], ("dome", "inconsistent_back", 3)))
+        swell("Ball")
+        with self.assertRaisesRegex(ValueError, "take_regeneration"):
+            _ = loop.rebase(began["loop"])
+        taken = loop.take_regeneration(began["loop"])
+        self.assertIsNotNone(taken["pair"])
+        self.assertEqual((taken["applied"], taken["regenerate"], taken["done"], taken["reason"]),
+                         (None, None, False, None))
+        self.assertEqual(taken["gates"]["regressed"], [])
+        with self.assertRaisesRegex(ValueError, "decide"):
+            _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 1)))
+        decided = loop.decide(began["loop"], *BEFORE)
+        self.assertEqual((decided["kept"], decided["reason"], decided["tries"]),
+                         (False, "rolled back: the before won", 1))
+        self.assertEqual(state("Ball"), held)
+        self.assertEqual(self.rows("SELECT reason, kept FROM loop_steps ORDER BY id"),
+                         [("regenerate", 0), ("rolled back: the before won", 0)])
+        self.assertEqual(self.rows("SELECT paid, tries FROM loops"), [(1, 1)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM labels"), [(0,)])
+        with self.assertRaisesRegex(ValueError, "regeneration"):
+            _ = loop.take_regeneration(began["loop"])
+        _ = loop.abandon(began["loop"])
+
+    def test_kept_regeneration_is_the_new_base(self) -> None:
+        """A regeneration that passes Gate 1 and wins both orders is the new base: the version it
+        replaced gets an implicit REJECT (``regenerated``), the new one a win over it."""
+        _ = dome()
+        began = self.begin("Ball", "dome")
+        _ = loop.step(began["loop"], answer(began["packet"], ("dome", "inconsistent_back", 3)))
+        swell("Ball")
+        regenerated = state("Ball")
+        _ = loop.take_regeneration(began["loop"])
+        decided = loop.decide(began["loop"], *AFTER)
+        self.assertEqual((decided["kept"], decided["tries"], decided["done"]), (True, 1, False))
+        self.assertEqual(self.rows("SELECT verdict, source FROM labels"), [("REJECT", "implicit")])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM pairs"), [(1,)])
+        _ = loop.abandon(began["loop"])
+        self.assertEqual(state("Ball"), regenerated)
+
+    def test_regeneration_breaking_a_hard_gate_is_rolled_back(self) -> None:
+        """A regeneration that fails a Gate 1 check the part passed is rolled back whatever the
+        pair says: it never becomes the base unjudged (Phase C review)."""
+        _ = dome()
+        began = self.begin("Ball", "dome")
+        held = state("Ball")
+        _ = loop.step(began["loop"], answer(began["packet"], ("dome", "inconsistent_back", 3)))
+        hole("Ball")
+        taken = loop.take_regeneration(began["loop"])
+        self.assertTrue(any(name.startswith("manifold") for name in taken["gates"]["regressed"]), taken["gates"])
+        decided = loop.decide(began["loop"], *AFTER)
+        self.assertFalse(decided["kept"])
+        self.assertIn("Gate 1 regressed", decided["reason"])
+        self.assertEqual(state("Ball"), held)
+        _ = loop.abandon(began["loop"])
+
+    def test_rebase_refuses_a_hard_gate_regression(self) -> None:
+        """rebase takes a person's own edit as the base, unjudged, but not one that fails a Gate 1
+        check the base passed: it raises naming the check, and the scene stays as edited."""
+        _ = dome()
+        began = self.begin("Ball", "dome")
+        hole("Ball")
+        edited = state("Ball")
+        with self.assertRaisesRegex(ValueError, "manifold"):
+            _ = loop.rebase(began["loop"])
+        self.assertEqual(state("Ball"), edited)
+        _ = loop.abandon(began["loop"])
+
+    def test_no_regeneration_for_a_part_integrate_refuses(self) -> None:
+        """A part regen.integrate cannot take (one meeting the rest along two loops; any part of a
+        hero's own mesh) is offered no paid regeneration: the try is spent and logged
+        ``not_regenerable``, and the loop's paid cap is left (Phase C review)."""
+        _ = belt()
+        hero = dome("Hero")
+        hero["agent_hero"] = {"topology": "stand-in"}
+        for name, part, why in (("Belt", "band", "2 loops"), ("Hero", "dome", "agent_hero")):
+            with self.subTest(part=part):
+                began = self.begin(name, part)
+                stepped = loop.step(began["loop"], answer(began["packet"], (part, "inconsistent_back", 3)))
+                self.assertIsNone(stepped["regenerate"])
+                reason = str(stepped["reason"])
+                self.assertTrue(reason.startswith("not_regenerable"), reason)
+                self.assertIn(why, reason)
+                _ = loop.abandon(began["loop"])
+        self.assertEqual(self.rows("SELECT paid, tries FROM loops ORDER BY created_at, rowid"), [(0, 1), (0, 1)])
 
     def test_one_open_loop_at_a_time(self) -> None:
         """A loop's rollback restores the whole file, so a second open loop, on another part or
@@ -477,17 +627,19 @@ class LoopTest(unittest.TestCase):
         _ = loop.abandon(self.begin("Box", "lid")["loop"])
 
     def test_rebase_failure_keeps_old_base(self) -> None:
-        """A rebase that fails changes nothing: the loop still waits for one, and abandoning goes
-        back to the base it had (G57 review)."""
+        """A take_regeneration that fails changes nothing: the regenerated scene stays, the loop
+        still waits for it, and abandoning goes back to the base it had (G57 review)."""
         _ = dome()
         began = self.begin("Ball", "dome")
         held = state("Ball")
         _ = loop.step(began["loop"], answer(began["packet"], ("dome", "inconsistent_back", 3)))
         mesh_of(bpy.data.objects["Ball"]).vertices[0].co.z += 0.1  # the regenerated part
-        with mock.patch.object(loop, "_packet_of", mock.Mock(side_effect=RuntimeError("no packet"))), \
-                self.assertRaisesRegex(RuntimeError, "no packet"):
-            _ = loop.rebase(began["loop"])
-        with self.assertRaisesRegex(ValueError, "rebase"):
+        regenerated = state("Ball")
+        with mock.patch.object(loop, "_pair", mock.Mock(side_effect=RuntimeError("no pair"))), \
+                self.assertRaisesRegex(RuntimeError, "no pair"):
+            _ = loop.take_regeneration(began["loop"])
+        self.assertEqual(state("Ball"), regenerated)
+        with self.assertRaisesRegex(ValueError, "take_regeneration"):
             _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 1)))
         _ = loop.abandon(began["loop"])
         self.assertEqual(state("Ball"), held)
@@ -557,6 +709,18 @@ class LoopTest(unittest.TestCase):
             _ = agent_mcp.loop_begin(["Ball"], "dome", size=512)
         with self.assertRaisesRegex(ValueError, r"lookdev\[0\]\.path must be an absolute path"):
             _ = agent_mcp.loop_begin(["Ball"], "dome", lookdev=[{"path": "front.png", "view": "front"}])
+
+    def test_mcp_take_regeneration(self) -> None:
+        """The MCP wrapper of take_regeneration gives its pair's two images, as loop_step does."""
+        _ = dome()
+        began = agent_mcp.loop_begin(["Ball"], "dome", size=64)
+        stepped = agent_mcp.loop_step(began["loop"], answer(began["packet"], ("dome", "inconsistent_back", 3)))
+        self.assertEqual(stepped["reason"], "regenerate")
+        taken = agent_mcp.loop_take_regeneration(began["loop"])
+        self.assertEqual([p["order"] for p in taken["pair"]["packets"]], ["AB", "BA"])
+        for packet in taken["pair"]["packets"]:
+            self.assertTrue(base64.b64decode(packet["png_base64"]).startswith(b"\x89PNG"))
+        self.assertEqual(agent_mcp.loop_abandon(began["loop"])["status"], "abandoned")
 
     def test_concept_gives_direction(self) -> None:
         """With a concept, proportion drift is fixed one way only: a part narrower than the

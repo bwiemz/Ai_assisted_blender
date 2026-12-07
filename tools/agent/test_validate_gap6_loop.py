@@ -178,12 +178,13 @@ class ValidateGap6LoopTest(unittest.TestCase):
 
     def test_regeneration_is_counted_not_made(self) -> None:
         """inconsistent_back asks for the loop's paid regeneration: counted, not made, at no cost; the
-        loop goes on from the scene as it is."""
+        loop judges the part unchanged (take_regeneration), the harness answers its pair a tie, and
+        the loop goes on from its base."""
         first = self.run_case("inconsistent_back", [])["waiting"]
         asked = critique(first, ("dome", "inconsistent_back", 2))
         waiting = self.run_case("inconsistent_back", [asked])
         self.assertEqual(waiting["waiting"]["kind"], "critique")
-        self.assertIs(waiting["log"][-1]["rebased"], True)
+        self.assertIs(waiting["log"][-1]["went_on"], True)
         done = self.run_case("inconsistent_back", [asked, critique(first)])["outcome"]
         self.assertEqual((done["regenerations"], done["paid_calls"], done["credits"]), (1, 0, 0.0))
 

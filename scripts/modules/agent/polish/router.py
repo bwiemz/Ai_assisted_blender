@@ -27,6 +27,9 @@ in ``tried``, each ``{"op", "params", "part", "attempt"}``: ``agent.polish.apply
   defects.
 - **REGENERATE:** a defect no bounded edit fixes (``inconsistent_back``, ``melted_subpart``) routes
   to ``REGENERATE`` alone: the loop's answer is a new generation, not an operator.
+- **Authored normals:** ``keep_normals=True`` leaves out ``SETS_NORMALS``, the operators that
+  replace the part's custom normals, for a part shaded by normals made on purpose (a hero face's,
+  from its proxy: ``agent.hero.base_character``), which a critic judging MATCAP would trade away.
 
 Typical use::
 
@@ -44,7 +47,7 @@ from .._numbers import number, real, shown
 from ..schema import suggest
 from ._core import OPERATORS, Param
 
-__all__ = ("DIRECTIONS", "REGENERATE", "STEPS", "TABLE", "next_attempt", "route")
+__all__ = ("DIRECTIONS", "REGENERATE", "SETS_NORMALS", "STEPS", "TABLE", "next_attempt", "route")
 
 #: The table's answer to a defect no bounded edit fixes: generate the part (or asset) again.
 REGENERATE = "REGENERATE"
@@ -61,6 +64,8 @@ TABLE: dict[str, tuple[str, ...]] = {
     "inconsistent_back": (REGENERATE,),
     "melted_subpart": (REGENERATE,),
 }
+#: The operators that replace the part's custom normals (``route``'s ``keep_normals`` leaves them out).
+SETS_NORMALS: tuple[str, ...] = ("transfer_normal_cage", "recalc_weighted_normals")
 #: The directions a caller may give: which way signed parameters move.
 DIRECTIONS: tuple[str, ...] = ("larger", "smaller")
 #: The most attempts ``route`` gives at once.
@@ -155,8 +160,8 @@ def _attempts(defect: str, direction: str | None) -> list[tuple[str, str, int]]:
     return found
 
 
-def route(critique: Mapping[str, Any], *, tried: Sequence[str] = (), direction: str | None = None
-          ) -> list[dict[str, Any]]:
+def route(critique: Mapping[str, Any], *, tried: Sequence[str] = (), direction: str | None = None,
+          keep_normals: bool = False) -> list[dict[str, Any]]:
     """
     The next attempts at a critique's flaw (module notes): up to ``STEPS`` of its defect's
     operators' attempts not in ``tried``, in ``TABLE`` order, each ``{"op", "params", "part",
@@ -167,13 +172,18 @@ def route(critique: Mapping[str, Any], *, tried: Sequence[str] = (), direction: 
         1 to 3.
     :param tried: Attempts already tried (their ``attempt``, or an operator's name for all of its).
     :param direction: ``"larger"`` or ``"smaller"`` for signed parameters; None: each way in turn.
-    :raises TypeError: For a critique, ``tried`` or field of the wrong type.
+    :param keep_normals: Leave out ``SETS_NORMALS``: the part's custom normals are made on purpose.
+    :raises TypeError: For a critique, ``tried``, field or ``keep_normals`` of the wrong type.
     :raises ValueError: For an unknown defect or key, a missing key, a severity other than 1 to 3,
         or an unknown direction.
     """
     part, defect, severity = _flaw(cast(object, critique))
     done = _tried(cast(object, tried))
     way = _direction(cast(object, direction))
+    if not isinstance(cast(object, keep_normals), bool):  # MCP callers send any JSON type
+        raise TypeError(f"keep_normals must be True or False, not {shown(keep_normals)}")
+    if keep_normals:
+        done |= set(SETS_NORMALS)
     share = severity / 3.0
     steps: list[dict[str, Any]] = []
     for op, attempt, sign in _attempts(defect, way):
@@ -191,8 +201,8 @@ def route(critique: Mapping[str, Any], *, tried: Sequence[str] = (), direction: 
     return steps
 
 
-def next_attempt(critique: Mapping[str, Any], tried: Sequence[str], *, direction: str | None = None
-                 ) -> list[dict[str, Any]] | None:
+def next_attempt(critique: Mapping[str, Any], tried: Sequence[str], *, direction: str | None = None,
+                 keep_normals: bool = False) -> list[dict[str, Any]] | None:
     """
     ``route``'s attempts at ``critique`` past ``tried``, or None once its defect's operators are
     exhausted (the loop then stops, or regenerates).
@@ -200,5 +210,5 @@ def next_attempt(critique: Mapping[str, Any], tried: Sequence[str], *, direction
     :raises TypeError: As ``route``.
     :raises ValueError: As ``route``.
     """
-    steps = route(critique, tried=tried, direction=direction)
+    steps = route(critique, tried=tried, direction=direction, keep_normals=keep_normals)
     return steps or None

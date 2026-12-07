@@ -83,9 +83,11 @@ def register(mcp: FastMCP) -> None:
         (no flaw named: the loop ends), an operator's failure (rolled back, counted as a try),
         every attempt at the flaw tried (the loop ends, the asset goes to triage), ``regenerate``
         (``regenerate`` gives {"part", "defect"}: the loop's one paid part regeneration; reserve
-        it with agent_spend_reserve and loop=<id>, then agent_loop_rebase), or ``paid_cap`` (a
-        second regeneration, skipped). ``gates``: Gate 1 passed before and after, and the checks
-        that regressed (a regression is rolled back whatever the judgement).
+        it with agent_spend_reserve and loop=<id>, take the result in with agent.regen.integrate,
+        then agent_loop_take_regeneration), ``paid_cap`` (a second regeneration, skipped) or
+        ``not_regenerable: ...`` (a part integrate refuses: none offered). ``gates``: Gate 1
+        passed before and after, and the checks that regressed (a regression is rolled back
+        whatever the judgement).
         """
         result = _as_dict(call_agent("loop_step", {"loop": loop, "critique": critique}))
         pair = result.get("pair")
@@ -109,12 +111,32 @@ def register(mcp: FastMCP) -> None:
         result = _as_dict(call_agent("loop_decide", {"loop": loop, "answer_ab": answer_ab, "answer_ba": answer_ba}))
         return [*_image(result, "png_base64"), json.dumps(result)]
 
-    @mcp.tool(annotations=ToolAnnotations(title="Agent: Loop Rebase", destructiveHint=False),
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Loop Take Regeneration", destructiveHint=False),
+              structured_output=False)
+    def agent_loop_take_regeneration(loop: str) -> list[Image | str]:
+        """
+        Judge the part regeneration the loop's step asked for (after agent.regen.integrate took it
+        in), as a step is judged: Gate 1 runs again, and the part as it was and as it is come back
+        as a pair in both orders: the AB image (before on the left), the BA image, then JSON.
+        Judge each image, then call agent_loop_decide: the regeneration is kept only when no Gate
+        1 check regressed and both orders pick it; otherwise the part as it was comes back.
+        Without a regeneration taken in, the pair shows the part twice: answer a tie to go on.
+        """
+        result = _as_dict(call_agent("loop_take_regeneration", {"loop": loop}))
+        pair = result.get("pair")
+        images: list[Image] = []
+        if isinstance(pair, dict):
+            for each in cast("list[dict[str, Any]]", cast("dict[str, Any]", pair)["packets"]):
+                images += _image(each, "png_base64")
+        return [*images, json.dumps(result)]
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Loop Rebase", destructiveHint=True),
               structured_output=False)
     def agent_loop_rebase(loop: str) -> list[Image | str]:
         """
-        Take the scene as it is as the loop's new base, after the part regeneration a step asked
-        for has been integrated (or to go on without one). Returns as agent_loop_begin does.
+        Take the scene as it is as the loop's new base, unjudged: a person's own edit. The old base
+        is let go. Refused when a Gate 1 check the base passed now fails, and while a regeneration
+        waits (agent_loop_take_regeneration judges that). Returns as agent_loop_begin does.
         """
         result = _as_dict(call_agent("loop_rebase", {"loop": loop}))
         images = _image(result, "closeups_png_base64") + _image(result, "png_base64")

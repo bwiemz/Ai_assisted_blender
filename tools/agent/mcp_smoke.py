@@ -286,7 +286,8 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_spend_reserve", "agent_spend_result", "agent_spend_status", "agent_diagnostic_sheet",
                      "agent_encoder_scores", "agent_critique_packet", "agent_critique_submit",
                      "agent_pairwise_packet", "agent_pairwise_resolve", "agent_loop_begin", "agent_loop_step",
-                     "agent_loop_decide", "agent_loop_rebase", "agent_loop_abandon"):
+                     "agent_loop_decide", "agent_loop_rebase", "agent_loop_take_regeneration",
+                     "agent_loop_abandon"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")

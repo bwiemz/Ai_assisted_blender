@@ -22,7 +22,9 @@ measurably helps.
 Every try is logged in ``loop_steps``. A try whose operator raises is rolled back at once and
 counted, and only the attempt that raised is spent: the operators applied before it were rolled
 back unjudged, and one routed after it never ran, so both are tried later. Each defect's
-operators are tried in the router's order, each attempt once.
+operators are tried in the router's order, each attempt once. A part with weight in vertex group
+``face_normals`` (``agent.hero.FACE_NORMALS_GROUP``: a hero face, shaded by its proxy's normals) is
+never given an operator that replaces its custom normals (the router's ``keep_normals``).
 
 The loop ends, and its checkpoint is dropped, when:
 
@@ -34,9 +36,12 @@ The loop ends, and its checkpoint is dropped, when:
 A flaw no bounded edit fixes (``inconsistent_back``, ``melted_subpart``) routes to
 ``REGENERATE``: the step applies nothing and returns ``regenerate`` (``{"part", "defect"}``) for
 the loop's one paid regeneration (``agent.regen``). Reserve it with ``loop=<id>``, so the spend
-ledger holds the same cap. Then :func:`rebase` takes the scene, regenerated or not, as the new
-base. A second ``REGENERATE`` in a loop is skipped and logged ``paid_cap``, and none is offered
-on the loop's last try (``no_tries_left``: nothing would be left to judge it).
+ledger holds the same cap. Then :func:`take_regeneration` judges the scene, regenerated or not,
+as a step is judged: Gate 1, and a pair of the part as it was and as it is, for :func:`decide`
+to keep or roll back to the base it had before. A second ``REGENERATE`` in a loop is skipped and
+logged ``paid_cap``; none is offered on the loop's last try (``no_tries_left``), nor for a part
+``agent.regen.integrate`` would refuse whatever the regeneration (``not_regenerable``: any part
+of a hero's own mesh, or one meeting the rest along more than one loop).
 
 One loop is open at a time: a loop's rollback restores the whole file, so it would undo another
 loop's kept steps.
@@ -89,14 +94,21 @@ from .gate import (
     record_implicit,
 )
 from .gate import check as _gate_check
-from .parts import has_parts
+from .hero.character import FACE_NORMALS_GROUP
+from .parts import (
+    _corners,  # pyright: ignore[reportPrivateUsage]  (parts' own corner-to-vertex and -face tables)
+    faces_of,
+    has_parts,
+)
 from .parts import names as parts_of
 from .polish import OPERATORS, router
 from .polish import apply as _apply
+from .regen import _refusal  # pyright: ignore[reportPrivateUsage]  (integrate's own refusal, read before a paid call)
 from .schema import suggest
 from .snapshot import sheet as draw_sheet
 
-__all__ = ("CLOSE_UP_PASSES", "CLOSE_UP_VIEWS", "TRIES", "abandon", "begin", "decide", "rebase", "step")
+__all__ = ("CLOSE_UP_PASSES", "CLOSE_UP_VIEWS", "TRIES", "abandon", "begin", "decide", "rebase", "step",
+           "take_regeneration")
 
 #: The passes of the part's close-ups: shape, wireframe, the part-ID overlay, shading and the
 #: toon look (the material polish shows there).
@@ -142,6 +154,7 @@ class _Loop:
     tried: dict[str, list[str]] = field(default_factory=dict[str, list[str]])  # per defect
     pending: dict[str, Any] | None = None  # a step waiting for decide
     regenerating: bool = False
+    asked: dict[str, Any] | None = None  # the flaw and logged step that asked for the regeneration
 
 
 _LOOPS: dict[str, _Loop] = {}
@@ -225,6 +238,23 @@ def _gate(state: _Loop) -> dict[str, Any]:
     """Gate 1 on the asset as it is, recorded nowhere (the loop's versions are not assets)."""
     return dict(_gate_check(_live(state), state.tier, state.kind, concept=state.concept, origin=state.origin,
                            record=False))
+
+
+def _authored_normals(state: _Loop) -> bool:
+    """Whether a vertex of the loop's part has weight in :data:`FACE_NORMALS_GROUP`: its custom
+    normals are made on purpose, and the router leaves out the operators that replace them."""
+    obj = _holder(state)
+    group = obj.vertex_groups.get(FACE_NORMALS_GROUP)
+    if group is None:
+        return False
+    corner_verts, face_of = _corners(cast(bpy.types.Mesh, obj.data))
+    for vertex in np.unique(corner_verts[np.isin(face_of, faces_of(obj, state.part))]).tolist():
+        try:
+            if group.weight(vertex) > 0.0:
+                return True
+        except RuntimeError:  # not in the group
+            continue
+    return False
 
 
 def _close_ups(state: _Loop, name: str) -> str:
@@ -465,20 +495,21 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
         ``regressed``: the checks that passed and now fail), ``regenerate`` (``{"part",
         "defect"}`` when the flaw asks for the loop's one paid regeneration), ``done`` (the loop
         ended) and ``reason`` (why nothing waits for a decision: ``clean``, ``regenerate``,
-        ``paid_cap``, ``no_tries_left`` (a regeneration on the last try is not offered), an
+        ``paid_cap``, ``no_tries_left`` (a regeneration on the last try is not offered),
+        ``not_regenerable: <why>`` (nor one for a part ``agent.regen.integrate`` refuses), an
         operator's failure, or every attempt tried; None when ``pair`` waits).
     :raises TypeError: For an argument of the wrong type.
     :raises ValueError: For an unknown loop, a loop that ended, one waiting for :func:`decide` or
-        :func:`rebase`, or a critique ``agent.critique.submit`` refuses or that names another
-        part (naming the field at fault); nothing changes then.
+        :func:`take_regeneration`, or a critique ``agent.critique.submit`` refuses or that names
+        another part (naming the field at fault); nothing changes then.
     """
     state = _loop(cast(object, loop))
     _open(state)
     if state.pending is not None:
         raise ValueError(f"loop {state.id!r} has a step waiting for decide: judge its pair and call decide first")
     if state.regenerating:
-        raise ValueError(f"loop {state.id!r} asked for a regeneration: take the regenerated part in with rebase "
-                         "(or rebase as it is, to go on without one)")
+        raise ValueError(f"loop {state.id!r} asked for a regeneration: judge it with take_regeneration (without "
+                         "one taken in, its pair shows the part twice and a tie goes on from the base)")
     _on_part(state, cast(object, critique))
     said = _submit(state.packet["packet"], critique)
     flaws = cast(list[dict[str, Any]], said["critique"])
@@ -491,9 +522,13 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
     flaw = flaws[0]
     defect = str(flaw["defect"])
     tried = state.tried.setdefault(defect, [])
-    steps = router.route(flaw, tried=tried, direction=_direction(state, defect))
+    authored = _authored_normals(state)
+    steps = router.route(flaw, tried=tried, direction=_direction(state, defect), keep_normals=authored)
     if not steps:
         reason = f"exhausted: every attempt at {defect} was tried"
+        if authored and any(op in router.SETS_NORMALS for op in router.TABLE[defect]):
+            reason += (f" (those replacing custom normals are left out: the part's come from its proxy, vertex group "
+                       f"{FACE_NORMALS_GROUP!r})")
         state.status = "exhausted"
         _record(state, flaw, [], kept=False, reason=reason, try_number=state.tries + 1)
         _end(state, "exhausted", triage=True)
@@ -502,12 +537,16 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
         tried.append(router.REGENERATE)
         state.tries += 1
         regenerate = None
+        refused = _refusal(_holder(state), state.part)
         if state.paid:
             reason = "paid_cap"
         elif state.tries >= state.max_tries:
             reason = "no_tries_left"  # nothing would be left to take the regeneration in and judge it
+        elif refused is not None:
+            reason = f"not_regenerable: {refused}"
         else:
             state.paid, state.regenerating, reason = 1, True, "regenerate"
+            state.asked = {"flaw": flaw, "step": _logged(steps[0])}
             regenerate = {"part": state.part, "defect": defect}
         _record(state, flaw, [_logged(steps[0])], kept=False, reason=reason)
         return {**none, "regenerate": regenerate, "done": _at_most(state), "reason": reason}
@@ -548,7 +587,9 @@ def decide(loop: str, answer_ab: Mapping[str, str], answer_ba: Mapping[str, str]
     Judge loop ``loop``'s waiting step from the answers to its pair (``{"winner": "left" |
     "right" | "tie"}`` for the AB and the BA picture; the before is A, the after B): keep it only
     when no Gate 1 check regressed and both orders pick the after; otherwise restore the
-    checkpoint. A kept step is the new base, and the new version's win an implicit label.
+    checkpoint. A kept step is the new base, and the new version's win an implicit label; a kept
+    regeneration (:func:`take_regeneration`) also labels the version it replaced ``regenerated``
+    (an implicit REJECT). A regeneration's try was counted when :func:`step` asked for it.
 
     :return: ``kept``, ``reason`` (``kept``, or why it was rolled back), ``tries`` (made so far),
         ``done`` (the loop ended at ``max_tries``: its asset waits in triage as ``cap_hit``) and
@@ -577,7 +618,8 @@ def decide(loop: str, answer_ab: Mapping[str, str], answer_ba: Mapping[str, str]
     kept = reason == "kept"
     flaw = cast(dict[str, Any], pending["flaw"])
     steps = cast(list[dict[str, Any]], pending["steps"])
-    tries = state.tries + 1
+    regenerated = bool(pending.get("regenerated"))
+    tries = state.tries if regenerated else state.tries + 1
     # What can fail comes first: until it has all worked, the step still waits and the loop is as it was.
     versions, version, packet = state.versions, state.version, state.packet
     if kept:
@@ -585,6 +627,8 @@ def decide(loop: str, answer_ab: Mapping[str, str], answer_ba: Mapping[str, str]
         version = f"{state.asset}@{state.id}.{versions}"
         if tries < state.max_tries:
             packet = _packet(state, versions)  # the scene holds the after
+        if regenerated:
+            _ = record_implicit(state.version, "regenerated")
         _ = record_implicit(version, "polish_win", pair=state.version)
     else:
         _restore(state.base)
@@ -594,36 +638,80 @@ def decide(loop: str, answer_ab: Mapping[str, str], answer_ba: Mapping[str, str]
         state.versions, state.version, state.packet = versions, version, packet
         state.before, state.gates = str(pending["after"]), cast(dict[str, Any], pending["gates"])
     state.pending = None
-    state.tried.setdefault(str(flaw["defect"]), []).extend(str(each["attempt"]) for each in steps)
+    if not regenerated:  # step marked the regeneration tried when it asked for it
+        state.tried.setdefault(str(flaw["defect"]), []).extend(str(each["attempt"]) for each in steps)
     state.tries = tries
     done = _at_most(state)
     return {"kept": kept, "reason": reason, "tries": state.tries, "done": done,
             "packet": None if done else state.packet}
 
 
+@returns(*_STEP_KEYS, nested={"pair": _PAIR_KEYS, "gates": ("before", "after", "regressed"),
+                              "regenerate": ("part", "defect")})
+def take_regeneration(loop: str) -> dict[str, Any]:
+    """
+    Judge the paid regeneration loop ``loop``'s step asked for, as a step is judged: Gate 1 runs
+    on the scene as it is (the part taken in with ``agent.regen.integrate``), and the part as it
+    was and as it is are given as a pair to judge in both orders. :func:`decide` then keeps it
+    only when no Gate 1 check regressed and both orders pick it, and otherwise restores the base
+    as it was before the regeneration. Without one taken in, the pair shows the part twice: a tie
+    goes on from the base. When it raises, nothing has changed: the loop still waits for it.
+
+    :return: As :func:`step`: ``pair`` and ``gates`` to judge, ``applied`` and ``regenerate``
+        None, ``done`` False, ``reason`` None.
+    :raises TypeError: For an argument of the wrong type.
+    :raises ValueError: For an unknown loop, one that ended, or one that waits for no
+        regeneration.
+    """
+    state = _loop(cast(object, loop))
+    _open(state)
+    if not state.regenerating or state.asked is None:
+        raise ValueError(f"loop {state.id!r} waits for no regeneration: a step asks for one ('regenerate')")
+    flaw = cast(dict[str, Any], state.asked["flaw"])
+    after_gates = _gate(state)
+    after = _close_ups(state, f"closeups_{state.tries}_regenerated")
+    question = f"Which shows the part {state.part!r} better, with less {str(flaw['defect']).replace('_', ' ')}?"
+    made = _pair(state.before, after, question, out_dir=str(state.out / f"pair_{state.tries}_regenerated"))
+    pair = {key: made[key] for key in _PAIR_KEYS}
+    regressed = _regressed(state.gates, after_gates)
+    state.pending = {"flaw": flaw, "steps": [state.asked["step"]], "gates": after_gates, "after": after,
+                     "pair": pair, "regressed": regressed, "regenerated": True}
+    state.regenerating, state.asked = False, None
+    gates = {"before": state.gates["passed"], "after": after_gates["passed"], "regressed": regressed}
+    return {"applied": None, "pair": pair, "gates": gates, "regenerate": None, "done": False, "reason": None}
+
+
 @returns("loop", "packet", "checkpoint", "closeups", nested={"packet": _PACKET_KEYS})
 def rebase(loop: str) -> dict[str, Any]:
     """
-    Take the scene as it is as loop ``loop``'s new base: after the paid regeneration a step asked
-    for has been taken in (``agent.regen``), or to go on without it. The checkpoint, Gate 1, the
-    close-ups and the packet are made again. When it raises, nothing has changed.
+    Take the scene as it is as loop ``loop``'s new base, unjudged: a person's own edit. The
+    checkpoint, Gate 1, the close-ups and the packet are made again. It is refused when a Gate 1
+    check the base passed fails now, and while a regeneration waits (:func:`take_regeneration`
+    judges that). When it raises, nothing has changed.
 
     :return: As :func:`begin`.
-    :raises ValueError: For an unknown loop, one that ended, or one with a step waiting for
-        :func:`decide`.
+    :raises ValueError: For an unknown loop, one that ended, one with a step waiting for
+        :func:`decide` or a regeneration waiting for :func:`take_regeneration`, or a Gate 1
+        regression (naming the checks).
     """
     state = _loop(cast(object, loop))
     _open(state)
     if state.pending is not None:
         raise ValueError(f"loop {state.id!r} has a step waiting for decide: decide it before rebasing")
+    if state.regenerating:
+        raise ValueError(f"loop {state.id!r} waits for its regeneration: judge it with take_regeneration, which "
+                         "keeps it only when it passes Gate 1 and wins its pair")
     versions = state.versions + 1
     gates = _gate(state)
+    regressed = _regressed(state.gates, gates)
+    if regressed:
+        raise ValueError(f"loop {state.id!r}: the scene fails Gate 1 checks its base passed ({', '.join(regressed)}); "
+                         "a base must not regress: undo the edit, or abandon the loop")
     before = _close_ups(state, f"closeups_{state.tries}_rebased_{versions}")
     packet = _packet(state, versions)
     _ = _push(state.base, summary=False)
     state.versions, state.version = versions, f"{state.asset}@{state.id}.{versions}"
     state.gates, state.before, state.packet = gates, before, packet
-    state.regenerating = False
     return {"loop": state.id, "packet": state.packet, "checkpoint": state.base, "closeups": state.before}
 
 

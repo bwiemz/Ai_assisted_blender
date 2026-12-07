@@ -37,8 +37,9 @@ When no case waits, the run measures each case and writes ``results.json`` and `
 A seeded defect is fixed when the loop undid at least half of what the defect changed in renders
 framed on the good part (:func:`residual`, :data:`FIXED`) and no Gate 1 check that passed on the
 broken copy fails on the final one. A regeneration the loop asks for is counted against its cap
-and not made (paid generation comes in at Task 154): the loop goes on from the scene as it is
-(``agent.loop.rebase``). Each run's label store is ``<out_dir>/runs/<NN>/labels``, made fresh;
+and not made (paid generation comes in at Task 154): the loop judges the part unchanged
+(``agent.loop.take_regeneration``), the harness answers that pair a tie (it shows the part
+twice), and the loop goes on from its base. Each run's label store is ``<out_dir>/runs/<NN>/labels``, made fresh;
 the case key is ``<out_dir>/key.json``.
 """
 
@@ -421,8 +422,13 @@ def run_case(case: Case, target_of: Callable[[], Target], answers: Sequence[obje
                 done = bool(stepped["done"])
                 if not done and stepped["regenerate"] is not None:
                     regenerations += 1  # counted against the loop's cap, not made (module notes)
-                    packet = cast(Mapping[str, Any], loop.rebase(loop_id)["packet"])
-                    entry["rebased"] = True
+                    _ = loop.take_regeneration(loop_id)
+                    tie = {"winner": "tie"}
+                    went_on = loop.decide(loop_id, tie, tie)  # the part twice: nothing to keep
+                    entry["went_on"] = True
+                    done = bool(went_on["done"])
+                    if not done:
+                        packet = cast(Mapping[str, Any], went_on["packet"])
                 elif not done and stepped["pair"] is not None:
                     pair = cast(Mapping[str, Any], stepped["pair"])
                 # else a failed operator or a second regeneration: the scene is as it was, the packet asked again
@@ -437,6 +443,10 @@ def run_case(case: Case, target_of: Callable[[], Target], answers: Sequence[obje
     finally:
         if not done:
             _ = loop.abandon(loop_id)
+    # A rollback restores the whole file, which makes references to what it touched stale
+    # (agent.checkpoint.restore): look the objects up again by name.
+    objects = [bpy.data.objects[name] for name in target.objects]
+    obj = bpy.data.objects[target.obj]
     final = _measure(objects, obj, target, concept, frame, compare_size)
     row = _loop_row(loop_id)
     pixels = residual(good["pixels"], broken["pixels"], final["pixels"])

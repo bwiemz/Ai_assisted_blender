@@ -38,7 +38,8 @@ agent writes ``answers.json`` there, ``{item id: answer}``):
    reserves the call (``agent_spend_reserve``, tier 1, the asset, the part and the loop), makes it,
    saves the mesh, records it (``agent_spend_result``) and answers ``{"mesh": path, ...}`` (the
    rest is kept as the record). The next run takes the mesh in (``regen.integrate``) and the loop
-   goes on from it (``loop.rebase``).
+   judges it as a pair against the part as it was (``loop.take_regeneration``; item: the part,
+   answered as ``loop.decide`` takes it).
 4. **report**: Gate 1 and the measures of the fitted, dressed and final hero, ``final.blend``,
    ``bench_assets.json`` (the final hero's :data:`BENCH_PARTS`, for ``bench_defects.py``),
    ``results.json`` and ``report.md``. The spend ledger's status (``agent_spend_status``, saved by
@@ -458,7 +459,7 @@ def run_loop(part: str, objects: Sequence[bpy.types.Object], answers: Sequence[o
                 if not done and result["regenerate"] is not None:
                     asked = cast(Mapping[str, Any], result["regenerate"])
                     target = str(asked["part"])
-                    crop = dict(regen.request(list(objects), target, concept, view="front",
+                    crop = dict(regen.request(list(objects), target, concept, view="front", yaw_range=0.0,
                                               out=str(out / "regen" / f"{target}.png")))
                     made = list(generated)
                     record["regeneration"] = {"part": target, "loop": loop_id, "asset": asset, "request": crop,
@@ -478,8 +479,8 @@ def run_loop(part: str, objects: Sequence[bpy.types.Object], answers: Sequence[o
                     except Exception as error:  # noqa: BLE001 (a failed integration is the finding; the scene is restored)
                         integrated = {"error": f"{type(error).__name__}: {error}"}
                     cast(dict[str, Any], record["regeneration"])["integrated"] = integrated
-                    packet = cast(Mapping[str, Any], loop.rebase(loop_id)["packet"])
-                    entry["rebased"] = True
+                    pair = cast(Mapping[str, Any], loop.take_regeneration(loop_id)["pair"])
+                    entry["taken"] = True
                 elif not done and result["pair"] is not None:
                     pair = cast(Mapping[str, Any], result["pair"])
             else:

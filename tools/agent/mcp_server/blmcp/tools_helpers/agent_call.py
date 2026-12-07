@@ -37,6 +37,7 @@ _FUNCTIONS = frozenset((
     "loop_decide",
     "loop_rebase",
     "loop_step",
+    "loop_take_regeneration",
     "mesh_health",
     "node_schema",
     "pairwise_packet",
