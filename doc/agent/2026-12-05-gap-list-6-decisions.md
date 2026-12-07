@@ -128,3 +128,60 @@ One slot: Lyra's six Blender slots share one material, so Unreal gives her one s
 - A cloth binds to a whole section, so her cloth is her whole mesh. Every vertex that no coat spring bone weighs is pinned at 0.
 - This binds and simulates, but Chaos then carries tens of thousands of fixed particles.
 - A garment meant to be cloth should have a material of its own, so it gets a section of its own.
+
+### Task 159 (G65a): IK rigs, retargeting and a Control Rig from the chains
+
+| Value | What 5.9's Python reaches | Used |
+|---|---|---|
+| The IK rig | `IKRigDefinitionFactory` makes one. `IKRigController.get_controller(rig)` sets its mesh and retarget root, adds the full-body IK solver (`add_solver("/Script/IKRig.IKRigFullBodyIKSolver")`), its start bone, goals (`add_new_goal`, `connect_goal_to_solver`) and retarget chains (`add_retarget_chain(name, start, end, goal)`), and removes each of them. `validate_ik_rig(mesh)` gives `is_valid`, `errors` and `warnings`. | Python. |
+| The retargeter | `IKRetargetFactory` makes one. `IKRetargeterController` sets its source and target IK rigs and preview meshes, replaces its ops (`remove_all_ops`, `add_default_ops`: pelvis motion, FK chains, run IK rig, root motion, remap curves), gives every op the IK rigs (`assign_ik_rig_to_all_ops`) and maps the chains by name (`auto_map_chains(AutoMapChainType.EXACT, True)`). `validate_retargeter` gives `is_ready`, `errors`, `warnings` and `ops_that_cannot_run`. | Python. |
+| Retargeting the clips | `IKRetargetBatchOperation.run_batch_retarget_with_results(IKRetargetBatchOperationInputs)` retargets a list of sequences into a folder and reports each one's status and reason. | Python: every clip the source's import made, into `Animations/<source>/` beside the target, copies made before replaced. |
+| Reading the clips | `AnimPoseExtensions.get_anim_pose_at_frame`, `get_bone_pose` and `get_ref_bone_pose`, in world (component) space. `AnimationLibrary.get_num_frames` gives the intervals, one less than the keys. | Python: the root's and the legs' bones in each frame. |
+| The Control Rig | `ControlRigBlueprintFactory.create_new_control_rig_asset(path)`. Its hierarchy controller imports the mesh's bones and adds controls with settings, offsets and values. Its graph controller adds unit nodes by struct path, sets pin defaults (arrays and items as text) and links pins. `recompile_vm` compiles it; the blueprint's `status` says whether it is up to date. | Python. |
+| Running the Control Rig | `unreal.new_object(bp.generated_class())` makes an instance (5.9's Python has no `get_transient_package`). It holds an empty hierarchy until `execute("Construction")` copies the blueprint's in (`ResetToDefault`, then the initial pose; it returns False for a rig with no construction graph, after copying). Then `execute("Forwards Solve")` runs it. Its hierarchy's controls can be set and its bones read. | Python: the rest, FK and IK checks, after checking the instance holds the blueprint's bones. |
+| Remaking the Control Rig | `get_hierarchy_controller().remove_element` on a rig loaded from disk asserts `IsTopologyExclusivelyOwned()` (its topology is shared) and the editor dies (exit 139). A rig made in the same session mutates fine. | Python: an existing `CR_<name>` is deleted (`delete_asset`, then `collect_garbage`) and made anew. The IK rigs and retargeter clear in place. |
+| The IK solver's root | `IKRigController.get_solver_controller(i)` gives the solver's controller (`IKRigFBIKController`). Its `get_solver_settings` and `set_solver_settings` read and write `root_behavior` (`PBIKRootBehavior`: `PRE_PULL` by default, `PIN_TO_INPUT`, `FREE`). | Python: pinned to its input (below). |
+| The pelvis op | `IKRetargeterController.get_op_controller(i)` gives each op's controller. The pelvis op's (`IKRetargetPelvisMotionController`) `get_settings` and `set_settings` read and write `scale_horizontal`, `scale_vertical`, `translation_offset_global`, `affect_ik_horizontal` and `affect_ik_vertical`. | Python: scaled by the legs (below). |
+| Reference poses | `AnimPoseExtensions.get_reference_pose(mesh.skeleton)`, then `get_ref_bone_pose(pose, bone, WORLD)`. | Python: the legs' lengths and the pelvis heights. |
+
+No C++ fallback is needed: the plan's fallback (a function library for the IK rig and retargeter) was not built.
+
+The rig's chains come from Blender:
+- `agent.rig.export_chains` names them from `mocap.characterize`'s slots, the same names for every rig it reads. So the retargeter maps them by exact name, with no table.
+- `agent.export.export_asset(chains=True)` writes them as `<name>.chains.json` (UE5 only) and names the file in the manifest.
+
+How the Control Rig works:
+- Each bone gets an FK control, parented as the bones are.
+  - Its offset is the bone's initial local transform (global for the root), so at value identity it sits on the bone.
+  - The graph copies every FK control's global transform onto its bone (Get/SetTransformItemArray, global space, no propagation).
+- Each limb then gets a two-bone IK on top:
+  - Its effector is the IK control, its pole the pole control.
+  - Its weight is the blend control (0 at first, so FK rules until it is raised).
+  - Its axes come from the reference pose: the primary axis is the start bone's local direction to the middle joint, the secondary the bend.
+
+The check holds the pelvis path to the source's, scaled by leg length:
+- Each pelvis is measured from its first frame. The largest distance between the target's path and the source's scaled one must be at most 5 % of the scaled path's extent.
+- The extent is the path's farthest point from its first frame, at least 1 cm, so a still source holds the target still within 0.05 cm.
+
+The retargeter strips bone scale, so skeletons need unit-scale bones:
+- The batch retarget reads the source in component space and sets every bone's scale to 1 (`IKRetargetBatchOperation.cpp`). The processor strips scale from its global retarget pose too (`IKRetargetProcessor.cpp`).
+- A UE5 export put the unit scale (100) on the armature node, which Unreal drops, keeping the 100 on the root bone. So the first walk retargeted to Lyra came out at 1/100 of her size.
+- Neither the Root Motion op's settings nor disabling it changed that.
+- `export_asset(unit_bones=True)` (UE5 skeletal assets only, off by default) writes the skeleton in centimetres with scale 1 on the armature node and every bone. Each bone stays where it was; the meshes and animations are as before; the manifest's `units` says `unit_bones` and `armature_scale` is 1. `verify` checks every bone's scale in the file.
+- `anim.setup` refuses an export without unit bones.
+- How the export does it: Blender's FBX exporter takes every node transform it writes (rest pose, bind pose, skin clusters, baked animation) from one method, `ObjectWrapper.fbx_object_matrix`. For the length of the write, `agent.export._unit_bones.scaled` wraps it so the skeleton's frames are rescaled. The scene is not touched, and the method is put back afterwards, also when the write fails.
+- Moving the unit scale into the file's UnitScaleFactor ("FBX All") was not used. It would leave the conversion to the importer: the FBX SDK's `ConvertScene` (5.9's default parser) or ufbx's adjust transforms (opt-in). With centimetre bones and UnitScaleFactor 1 there is nothing to convert.
+
+What the walk needs from its source:
+- No IK controls. `build_rig`'s IK constraints on the legs would override the FK keys `agent.motion` writes, pinning the feet. The validation builds the mannequin with `controls=False`. The motion module ignoring those constraints is its own task after Phase D.
+- The mesh file at rest. `export_asset` writes the skeleton in the scene's current pose, and Unreal takes it as the reference pose; `locomotion` leaves its action assigned. The validation rests the rig before exporting, as gap list 5's did for Lyra. Exporting mesh files at rest whatever the scene shows is its own task too.
+- Fresh asset names. A replacing import keeps an existing Skeleton asset's reference pose (Interchange's `bUpdateSkeletonReferencePose` is off; the mesh's own is always updated). Lyra's and the mannequin's earlier imports hold the scaled root, so the validation imports them as `AnimLyra` and `AnimMannequin`.
+
+The pelvis follows the source's motion times the legs' ratio:
+- With unit bones, run 5 retargeted the walk at full size, but its pelvis strayed from the scaled path by 55 % of its extent. Probe 5 found two causes.
+- The full-body IK solver's default root behaviour, pre-pull, moves its root toward stretched goals, dragging the pelvis off the place the pelvis op gave it. Pinned to its input, the error fell to 9.5 %.
+- Unreal's pelvis op moves the target's pelvis by the source's motion times the ratio of their pelvis heights: h_t / h_s, 1.079 for Lyra over the mannequin. The plan scales by the legs' lengths: K, 0.986. The two differ by the ankles' heights and the hips' depths.
+- `anim_ue.pelvis_scale` sets both of the op's scales to c = K / (h_t / h_s) and its global offset to (0, 0, h_t (1 − c)). The target's pelvis then rests at its own height and moves by K times the source's motion. The error fell to 0.0 %.
+- `affect_ik_vertical` (how much the op's change moves the IK goals, 0 by default) gave 0.0 % either way, with the feet within 1 cm of each other. It keeps Unreal's default.
+- A skeleton with no leg chains, or with a pelvis or leg shorter than 1 cm, keeps Unreal's own scaling. The record's `pelvis` is then None.
+- The lengths and heights come from the Skeleton asset's reference pose, which a fresh import makes the mesh's (see fresh asset names, above).

@@ -71,6 +71,7 @@ plain_tests=(
   "tools/agent/spend/test_spend.py"
   "tools/agent/test_validate_gap6_ue.py"
   "tools/agent/unreal/test_perf.py"
+  "tools/agent/unreal/test_anim.py"
 )
 if [[ -z "${1:-}" ]]; then
   for test in "${plain_tests[@]}"; do

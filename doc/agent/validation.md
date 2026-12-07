@@ -2490,3 +2490,47 @@ Lyra matched with no mismatch:
 - Her hair tips moved 7.6 to 84.7 cm.
 
 No engine file and no Blender config file was written.
+
+## IK rigs, retargeting and a Control Rig from the chains (Task 159)
+
+```bash
+python3 tools/agent/validate_gap6_ue.py --only anim --out ~/BlenderAgent/bench-out/gap6_ue_anim
+```
+
+The check has two steps:
+
+- **Export.** Gap list 5's export of Lyra is copied first. The installed build opens the copy's `lyra.blend`, rests her rig and exports her skeleton again as `AnimLyra` with unit-scale bones (`export_asset(chains=True, unit_bones=True)`). The export carries her retarget chains and springs, and no LODs or animations. Then, in an empty scene, it builds a mannequin: the test humanoid, remeshed, rigged by `rig.build_rig` without IK controls, and skinned. It gives the mannequin a WALK (`motion.locomotion`), rests it, and exports it as `AnimMannequin` with the walk, its chains and unit bones. `verify` must pass both exports.
+- **Setup.** `anim.setup` imports both exports into AgentCheck. It makes `IK_AnimLyra`, `IK_AnimMannequin`, `RTG_AnimMannequin_to_AnimLyra` and `CR_AnimLyra`, retargets the walk onto Lyra and judges what it reads back.
+
+Each step must pass. The setup must meet five conditions:
+
+- Both IK rigs are valid, and the retargeter is ready, with no error.
+- The walk is retargeted, with as many frames as the source has.
+- The retargeted pelvis path is within 5 % of the source's, scaled by leg length.
+- In every frame, every leg bone is a number, scaled above 0 and apart from its neighbours.
+- The Control Rig compiles, and three self-checks pass:
+  - at rest, no bone leaves its reference pose;
+  - turning an arm's FK control moves its hand;
+  - each IK control brings its limb's end to it.
+
+The sixth run, on 2026-12-07, passed both steps. The export took 2.4 s and the setup 28.2 s. No engine file and no Blender config file was written.
+
+| | Lyra, from the mannequin |
+|---|---|
+| IK rigs | `IK_AnimLyra`: 35 chains, goals on both hands and feet, the root `pelvis` pinned to its input. `IK_AnimMannequin`: 21 chains. Both are valid, with no warning. |
+| Retargeter | Unreal's five default ops; Lyra's 21 body chains mapped to the mannequin's by name, her 14 spring chains left unmapped; ready, with no warning. |
+| Pelvis op | scale 0.9135 and offset 8.26 cm: a leg ratio of 0.986, and pelvis heights of 88.5 cm (mannequin) and 95.5 cm (Lyra) |
+| Walk | `RETARGETED`, 27 frames, as many as the source's |
+| Pelvis path | 7e-6 cm from the source's path scaled by 0.986, against an extent of 8.57 cm: a share of 1e-6 (limit 0.05) |
+| Feet | no bad frame; every leg bone at scale 1 throughout |
+| Control Rig | `CR_AnimLyra`: 152 FK controls, plus 4 IK, 4 pole and 4 blend controls, in 19 nodes, compiled. At rest, no bone moved. The FK turn moved each hand 22.1 cm. Each IK control was reached within 5e-7 cm. |
+
+Each of the five runs before it found a problem:
+
+1. **The Control Rig check crashed.** A rig instance holds no bones until its construction event runs. `_instance` now runs that event, and refuses an instance without the blueprint's bones.
+2. **The editor crashed (exit code 139) clearing a Control Rig loaded from disk.** 5.9 asserts when an element is removed from a loaded rig. An existing `CR_<name>` is now deleted and made anew.
+3. **Every check passed except the pelvis path, at 88 %.** The IK retargeter strips bone scale, so a skeleton with Unreal's ×100 on its root retargets at 1/100 of its size. Brandon chose opt-in unit-scale bones: `export_asset(unit_bones=True)`, which `anim.setup` now requires. The same run showed `build_rig`'s leg IK controls holding the feet still under `agent.motion`'s FK keys, so the mannequin is now built without them. Fixing that in the motion module is its own task after Phase D.
+4. **With unit bones, the pelvis path was off by 275 %.** The mannequin's mesh file held the walk's pose, which Unreal took as its reference pose. The validation now rests the rig before exporting. Exporting mesh files at rest, whatever the scene shows, is its own task after Phase D.
+5. **The pelvis path was off by 55 %.** The IK solver dragged the pelvis toward the stretched feet, and Unreal's pelvis op scales by pelvis heights, not legs. Probe 5 found the fix: the solver's root pinned to its input, and the pelvis op scaled by the legs. The decisions document gives the details.
+
+The full record is `anim.json`, in `<out>/anim/lyra_unit/`.

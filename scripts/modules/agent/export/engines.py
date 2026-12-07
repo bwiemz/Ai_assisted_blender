@@ -13,6 +13,7 @@ files back and check.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import importlib
 import importlib.util
@@ -40,6 +41,7 @@ from ..texture._png import write_png
 from ..texture.layers import CHANNELS
 from ..texture.pack import export_texture_set, pack
 from ..uv import LIGHTMAP_RECORD
+from . import _unit_bones
 from ._read import FileScene
 from ._read import read as read_file
 from ._records import armature_of, owned, record
@@ -492,6 +494,12 @@ def _bones(armature: bpy.types.Object, file_format: str, exported: Sequence[bpy.
     return {"count": len(kept_bones(data, file_format, carriers)), "roots": file_roots(data, file_format, carriers)}
 
 
+def _rig_scale(armature: bpy.types.Object) -> np.ndarray:
+    """The armature's world scale on each axis, evaluated as the FBX exporter evaluates it."""
+    world = np.array(armature.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world)
+    return np.linalg.norm(world[:3, :3], axis=0)
+
+
 # ---------------------------------------------------------------------------------------------
 # Scene state for the export
 
@@ -524,6 +532,8 @@ class _Session:
         self.undo: list[Callable[[], object]] = []
         #: A toon export: FBX colours as stored, the active one first (the outline normals).
         self.toon: bool = False
+        #: ``unit_bones``: the armature and its node's scale, moved into its bones in the files.
+        self.unit_bones: tuple[bpy.types.Object, float] | None = None
 
     def later(self, step: Callable[[], object]) -> None:
         """Run ``step`` in ``restore``: register it before making the change it undoes."""
@@ -673,10 +683,13 @@ def _write(session: _Session, target: str, path: Path, objects: Sequence[bpy.typ
     if not static:
         options["bake_space_transform"] = False  # Blender's exporter does not support it with armatures
     types = cast(Any, {obj.type for obj in objects})  # the operator's enum set: object types
-    _wrote(bpy.ops.export_scene.fbx(filepath=str(path), use_selection=True, object_types=types, bake_anim=animate,
-                                    bake_anim_use_all_bones=True, bake_anim_use_nla_strips=False,
-                                    bake_anim_use_all_actions=False, bake_anim_force_startend_keying=True,
-                                    bake_anim_step=1.0, bake_anim_simplify_factor=0.0, **options), path)
+    unit = session.unit_bones if session.unit_bones is not None and session.unit_bones[0] in objects else None
+    with contextlib.nullcontext() if unit is None else _unit_bones.scaled(*unit):
+        _wrote(bpy.ops.export_scene.fbx(filepath=str(path), use_selection=True, object_types=types,
+                                        bake_anim=animate, bake_anim_use_all_bones=True,
+                                        bake_anim_use_nla_strips=False, bake_anim_use_all_actions=False,
+                                        bake_anim_force_startend_keying=True, bake_anim_step=1.0,
+                                        bake_anim_simplify_factor=0.0, **options), path)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -780,6 +793,11 @@ def _toon_module() -> Any:
 def _physics_module() -> Any:
     """``agent.rig.physics``, imported when used: it imports this package for the engine axes."""
     return importlib.import_module("..rig.physics", __package__)
+
+
+def _chains_module() -> Any:
+    """``agent.rig.chains``, imported when used, as ``_physics_module``."""
+    return importlib.import_module("..rig.chains", __package__)
 
 
 def _spring_bones(asset: _Asset) -> list[str]:
@@ -1431,6 +1449,7 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
         listed = [*(str(f.get("path", "")) for f in previous.get("files", []) if isinstance(f, dict)),
                   *(str(t) for t in cast(dict[str, Any], previous.get("textures") or {}).values()),
                   str(previous.get("script") or ""), str(previous.get("toon") or ""),
+                  str(previous.get("chains") or ""),
                   *(str(a.get("events") or "") for a in previous.get("animations", []) if isinstance(a, dict))]
         for name in listed:
             if name and name not in keep and Path(name).name == name:  # a bare file name in this folder
@@ -1447,8 +1466,8 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
 
 @returns("format", "target", "name", "kind", "blender", "fps", "units", "axes", "files", "lods",
           "collision", "sockets", "animations", "textures", "issues", "manifest_path",
-          optional=("script", "toon", "physics", "springs", "lightmap", "cloth"),
-          nested={"units": ("per_meter",), "axes": ("front", "up"), "lightmap": ("uv_index", "resolution"),
+          optional=("script", "toon", "physics", "springs", "lightmap", "cloth", "chains"),
+          nested={"units": ("per_meter", "unit_bones?"), "axes": ("front", "up"), "lightmap": ("uv_index", "resolution"),
                   "lods": ("level", "ratio", "screen_size", "file", "morph_targets"),
                   "collision": ("name", "kind", "of"),
                   "animations": ("action", "file", "frames", "start", "end", "events?", "root_motion?"),
@@ -1469,6 +1488,8 @@ def export_asset(
     physics: bool = False,
     springs: bool = False,
     cloth: Mapping[str, str] | None = None,
+    chains: bool = False,
+    unit_bones: bool = False,
 ) -> dict[str, Any]:
     """
     Write an asset the way ``target``'s importer takes it (``EXPORT_SETTINGS`` says how), with
@@ -1565,13 +1586,26 @@ def export_asset(
         ``cloth_mask`` max distance). The script binds a cloth to the material's section at LOD 0
         through BlenderAgent's BlenderAgentRuntime plugin (5.9's Python cannot make cloth);
         without the plugin it logs that the file was not applied.
+    :param chains: UE5 only: write the skeleton's retarget chains (``agent.rig.export_chains``:
+        the hips as the retarget root; the spine, neck, head, clavicles, arms, legs, toes and
+        fingers; with ``springs``, the springs' chains) as ``<name>.chains.json``, from which
+        ``tools/agent/unreal/anim.py`` builds the IK rig, retargeter and Control Rig.
+    :param unit_bones: UE5 skeletal assets only: write the skeleton in centimetres with scale 1
+        on the armature node and every bone, each bone where it was (by default the node holds
+        the unit scale times the rig's, 100 for an unscaled rig, which Unreal keeps on the root
+        bone). Unreal's IK retargeter strips bone scale, so a skeleton retargeted from such a
+        root comes out at 1/100 of its size: ``tools/agent/unreal/anim.py`` needs this. The
+        manifest's ``units`` then holds ``unit_bones`` and its files' ``armature_scale`` is 1;
+        the meshes, their places and the animations are as before. The rig's scale must be
+        uniform. The scene is not changed: only what Blender's FBX exporter writes.
     :return: The manifest, with ``manifest_path``: ``format``, ``target``, ``name``, ``kind``,
         ``blender``, ``fps``, ``units``, ``axes``, ``files``, ``lods`` (each level's ``level``,
         ``ratio``, ``screen_size``, ``file`` and ``morph_targets``: the shape keys its meshes
         write, every level the same when ``make_lods`` kept them), ``collision``,
         ``sockets``, ``animations``, ``textures``, ``issues``, ``script`` for UE5, ``toon``
         (the contract's file) with ``toon``, ``physics`` (the JSON's file) with ``physics``,
-        ``springs`` (the file holding them) with ``springs``, and ``lightmap`` (``uv_index``: the
+        ``springs`` (the file holding them) with ``springs``, ``cloth`` and ``chains`` (their
+        files) with those, and ``lightmap`` (``uv_index``: the
         UV channel, ``resolution``) for a static asset whose meshes have lightmap UVs
         (``agent.uv.lightmap``): the UE5 script then generates none and sets the mesh's lightmap
         channel and resolution from it. Every mesh of the asset needs them, on one channel.
@@ -1593,8 +1627,27 @@ def export_asset(
         raise TypeError(f"cloth must map material names to presets, not {cloth!r}")
     if cloth is not None and target != "UE5":
         raise ValueError(f"cloth: only UE5's import builds cloth from the file, not {target}'s")
+    if not isinstance(cast(object, chains), bool):  # MCP callers send any JSON type
+        raise TypeError(f"chains must be true or false, not {chains!r}")
+    if chains and target != "UE5":
+        raise ValueError(f"chains: only UE5's animation setup (tools/agent/unreal/anim.py) reads them, not {target}'s")
+    if not isinstance(cast(object, unit_bones), bool):  # MCP callers send any JSON type
+        raise TypeError(f"unit_bones must be true or false, not {unit_bones!r}")
+    if unit_bones and target != "UE5":
+        raise ValueError(f"unit_bones: only UE5's skeletons need unit-scale bones (its IK retargeter strips bone "
+                         f"scale), not {target}'s")
     _unit_settings(bpy.context.scene)
     asset = _gather(objects)
+    if chains and asset.armature is None:
+        raise ValueError("chains: a static asset has no skeleton; export the meshes with the armature that deforms them")
+    if unit_bones:
+        if asset.armature is None:
+            raise ValueError("unit_bones: a static asset has no skeleton; export the meshes with the armature that "
+                             "deforms them")
+        scale = _rig_scale(asset.armature)
+        if float(np.ptp(scale)) > 1e-6 * float(np.max(scale)):
+            raise ValueError(f"unit_bones: {asset.armature.name!r}'s scale is not uniform "
+                             f"({', '.join(f'{v:g}' for v in scale)}): apply it first (Object > Apply > Scale)")
     lightmap = _lightmap(asset, lods)
     plan: _Toon | None = None
     if toon:
@@ -1616,6 +1669,8 @@ def export_asset(
                          "check_first=False exports anyway): " + "; ".join(i.message for i in blocking))
     physics_text = _checked_physics(asset, ragdoll, target)
     cloth_data = None if cloth is None else _physics_module().export_cloth(asset.meshes, None, cloths=cloth)
+    chains_data = (None if not chains or asset.armature is None
+                   else _chains_module().export_chains(asset.armature, springs=springs))
     _check_events(actions)
     _make(asset, requested)
     levels = _levels(asset.meshes) if lods is not False else []
@@ -1627,7 +1682,7 @@ def export_asset(
     staging = Path(tempfile.mkdtemp(prefix=".agent_export_", dir=folder))
     try:
         manifest = _export(asset, target, stem, staging, levels, hulls, socket_objects, actions, plan,
-                           deform=spring_bones)
+                           deform=spring_bones, unit_bones=unit_bones)
         if lightmap is not None:
             manifest["lightmap"] = lightmap
         if springs:
@@ -1642,6 +1697,9 @@ def export_asset(
         if cloth_data is not None:
             manifest["cloth"] = f"{stem}.cloth.json"
             (staging / manifest["cloth"]).write_text(json.dumps(cloth_data), encoding="utf-8")
+        if chains_data is not None:
+            manifest["chains"] = f"{stem}.chains.json"
+            (staging / manifest["chains"]).write_text(json.dumps(chains_data, indent=1) + "\n", encoding="utf-8")
         manifest["issues"] = [issue.as_dict() for issue in issues]
         if target == "UE5":
             manifest["script"] = f"import_{stem}.py"
@@ -1659,9 +1717,10 @@ def export_asset(
 def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[dict[str, Any]],
             hulls: list[bpy.types.Object], socket_objects: list[bpy.types.Object],
             actions: list[tuple[bpy.types.Action, bpy.types.ActionSlot]], toon: _Toon | None = None, *,
-            deform: Sequence[str] = ()) -> dict[str, Any]:
+            deform: Sequence[str] = (), unit_bones: bool = False) -> dict[str, Any]:
     """The files of the asset, written in ``staging``, and their manifest; ``deform``: bones written
-    as deform bones too (the export writes deform bones only)."""
+    as deform bones too (the export writes deform bones only); ``unit_bones``: the skeleton with
+    scale 1 on every node (``export_asset``)."""
     settings = EXPORT_SETTINGS[target]
     file_format = str(settings["format"])
     extension = ".glb" if file_format == "GLTF" else ".fbx"
@@ -1676,7 +1735,7 @@ def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[d
     manifest: dict[str, Any] = {
         "format": MANIFEST_FORMAT, "target": target, "name": stem, "kind": asset.kind,
         "blender": bpy.app.version_string, "fps": fps,
-        "units": {"per_meter": settings["per_meter"]},
+        "units": {"per_meter": settings["per_meter"], **({"unit_bones": True} if unit_bones else {})},
         # Where Blender's front (-Y) and up (+Z) point in the engine.
         "axes": {"front": (axes @ np.array([0.0, -1.0, 0.0])).tolist(), "up": (axes @ np.array([0.0, 0.0, 1.0])).tolist()},
         "files": [], "lods": [], "collision": [], "sockets": [], "animations": [],
@@ -1706,8 +1765,11 @@ def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[d
         # animations the same (_unreal.py).
         node_scale = None
         if armature is not None and armature_node:
-            world = np.array(armature.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world)
-            node_scale = float(settings["per_meter"]) * float(np.mean(np.linalg.norm(world[:3, :3], axis=0)))
+            node_scale = float(settings["per_meter"]) * float(np.mean(_rig_scale(armature)))
+        if unit_bones and armature is not None:
+            # The exporter moves the node's scale into the bones' translations (_unit_bones).
+            session.unit_bones = (armature, float(settings["per_meter"]) * float(np.mean(_rig_scale(armature))))
+            node_scale = 1.0 if armature_node else None
         for hull in hulls:
             data = record(hull, "agent_collision") or {}
             owner, kind, index = str(data.get("of", "")), str(data.get("kind", "CONVEX")), int(data.get("index", 0))
@@ -1867,6 +1929,8 @@ def _manifest(path: Path) -> dict[str, Any]:
         _ = _bare(manifest["cloth"], "the cloth file")
     if manifest.get("springs"):
         _ = _bare(manifest["springs"], "the springs' file")
+    if manifest.get("chains"):
+        _ = _bare(manifest["chains"], "the chains file")
     animations = cast(object, manifest.get("animations") or [])
     if not isinstance(animations, list) or not all(isinstance(a, dict) for a in cast(list[object], animations)):
         raise ValueError("the manifest's animations must be a list of entries")
@@ -1927,7 +1991,8 @@ def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
     mirror moves; triangle counts; LOD levels and collision hulls; each LOD level's morph targets
     (the same names as LOD0's, else ``MORPH_MISMATCH``); the bone count and root bone, the
     armature node and its scale (``armature_scale``: the unit scale times the rig's, which the
-    UE5 import script gives the animations); action files hold no mesh and their frame count.
+    UE5 import script gives the animations), and with ``unit_bones`` every bone at scale 1; action
+    files hold no mesh and their frame count.
     For UE5, FBX files must be in centimetres
     (UnitScaleFactor 1), which Unreal reads the same with or without "Convert Scene Unit".
 
@@ -2043,6 +2108,12 @@ def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
                         scale = float(np.mean(np.linalg.norm(held[0].local[:3, :3], axis=0)))
                         add(relative, "armature scale", abs(scale - float(wanted)) <= 1e-4 * max(1.0, abs(float(wanted))),
                             wanted, scale, "the armature node's scale, which the import script gives the animations")
+                if manifest["units"].get("unit_bones") and scene.format == "FBX" and scene.bones():
+                    scales = [float(s) for i in scene.bones() for s in np.linalg.norm(scene.world(i)[:3, :3], axis=0)]
+                    farthest = max(scales, key=lambda s: abs(s - 1.0))
+                    add(relative, "unit bones", abs(farthest - 1.0) <= 1e-4, 1.0, farthest,
+                        "the bone scale farthest from 1 in the file's scene (its own and its parents', the "
+                        "armature node's too): Unreal's IK retargeter strips bone scale")
             if item["role"] == "lod":
                 lod_levels.add(int(item["level"]))
             if item["role"] == "animation":

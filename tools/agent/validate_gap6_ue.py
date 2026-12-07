@@ -8,7 +8,7 @@ with any Python 3.11+ that has numpy, alone (no Blender test suite, validation, 
 Unreal at the same time: Unreal takes 10-20 GB)::
 
     python3 tools/agent/validate_gap6_ue.py [--only gym] [--only perf] [--only polish] [--only roundtrip]
-        [--only cloth] [--out DIR] [--project DIR]
+        [--only cloth] [--only anim] [--out DIR] [--project DIR]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -63,6 +63,20 @@ runs her springs. Through ``roundtrip.run`` it must find no mismatch (each verte
 and backstop within 1e-3 of the JSON's), the cloth must be bound to her slot's section at LOD 0
 with vertices free to move, the post-process Anim Blueprint set, and in a 2 s play of her slash
 each hair spring's tip must move over ``HAIR_MOTION`` cm from where it is without the springs.
+
+``anim`` (Task 159): a walk retargeted to Lyra. The installed build opens the ``lyra.blend`` of
+Lyra's copy (``<out>/anim/lyra``) and re-exports her at rest as ``ANIM_TARGET`` with her retarget
+chains (her springs' too) and unit-scale bones (``export_asset(chains=True, unit_bones=True)``:
+Unreal's IK retargeter strips bone scale; ``<out>/anim/lyra_unit``); then makes gap list 5's
+primitive humanoid on the UE mannequin rig (``agent.rig.build_rig`` without IK controls, which
+would override the FK keys ``agent.motion`` makes; skinned), gives it a ``ANIM_GAIT`` cycle
+(``agent.motion.locomotion``, in place) and exports it at rest the same way as ``ANIM_SOURCE``
+with the cycle (``<out>/anim/mannequin``; the mesh file holds the scene's pose, which Unreal takes
+as the reference pose). Both must pass ``verify``. ``anim.setup`` then makes her IK rig
+and Control Rig and the mannequin's IK rig, and retargets the walk to her: every check must pass
+(the walk retargeted, its pelvis path within ``anim.PATH_TOLERANCE`` of the mannequin's scaled by
+their legs' lengths, her leg bones whole in every frame; the Control Rig's rest, FK and IK), and
+the walk (``ANIM_ACTION``) must be among the clips retargeted.
 """
 
 from __future__ import annotations
@@ -83,6 +97,7 @@ sys.path.insert(0, str(TOOLS / "unreal"))
 
 # validate_gap5_ue is beside this file, whose folder is first on sys.path (above) as it runs as a
 # script: gap list 5's runner, Step and round-trip hero.
+import anim  # tools/agent/unreal
 import gym  # tools/agent/unreal
 import perf  # tools/agent/unreal
 import roundtrip  # tools/agent/unreal
@@ -739,8 +754,115 @@ def cloth_check(out: Path, project: Path) -> list[gap5.Step]:
     return steps
 
 
-CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"cloth": cloth_check, "gym": gym_check, "perf": perf_check,
-                                                              "polish": polish_check, "roundtrip": roundtrip_check}
+#: ``anim``'s source cycle: its gait, and the action ``agent.motion.locomotion`` names it.
+ANIM_GAIT = "WALK"
+ANIM_ACTION = "Walk"
+#: ``anim``'s exports' names, which are their folders in Unreal: fresh ones, because Unreal keeps
+#: an existing skeleton's reference pose when an import replaces its mesh, and Lyra's and the
+#: mannequin's earlier imports (gap list 5's, and before unit bones) hold the unit scale on their
+#: root bones.
+ANIM_TARGET = "AnimLyra"
+ANIM_SOURCE = "AnimMannequin"
+
+#: Blender side of ``anim``, in the copy's lyra.blend: Lyra re-exported with her chains and unit
+#: bones, then the mannequin made, walked and exported the same way, beside her copy (module
+#: notes). Her copy's manifest is the argument after --.
+_ANIM_MAIN = """
+import json
+import sys
+from pathlib import Path
+sys.path[:0] = [@MODULES@, @TESTS@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+import bpy
+from agent import export, motion, rig, sculpt, skin
+from mathutils import Matrix
+manifest = Path(sys.argv[sys.argv.index("--") + 1])
+folder = manifest.parent.parent
+data = json.loads(manifest.read_text(encoding="utf-8"))
+body = bpy.data.objects[data["files"][0]["meshes"][0]["object"]]
+arm = body.find_armature()
+# At rest, as gap list 5 exported her: unassigning an action leaves its last pose behind.
+if arm.animation_data is not None:
+    arm.animation_data.action = None
+for bone in arm.pose.bones:
+    bone.matrix_basis = Matrix.Identity(4)
+lyra = export.export_asset([body], target="UE5", out_dir=str(folder / "lyra_unit"), name=@TARGET@, lods=False,
+                           animations=False, springs=bool(data.get("springs")), chains=True, unit_bones=True)
+lyra_report = export.verify(lyra["manifest_path"])
+chains = json.loads((Path(lyra["manifest_path"]).parent / lyra["chains"]).read_text(encoding="utf-8"))
+bpy.ops.wm.read_factory_settings(use_empty=True)
+from test_rig_builder import humanoid
+body = humanoid()
+sculpt.remesh(body, 0.015)
+# No IK controls: agent.motion keys FK, which build_rig's IK constraints would override.
+arm = rig.build_rig(rig.markers_from_mesh(body), controls=False)
+skin.bind(body, arm, max_influences=4)
+walk = motion.locomotion(arm, gait=@GAIT@)
+# At rest for the mesh file, as Lyra above: the file holds the scene's pose, which Unreal takes as the
+# skeleton's reference pose (the walk plays only in its own file).
+arm.animation_data.action = None
+for bone in arm.pose.bones:
+    bone.matrix_basis = Matrix.Identity(4)
+made = export.export_asset([body], target="UE5", out_dir=str(folder / "mannequin"), name=@SOURCE@,
+                           lods=False, animations=[walk.name], chains=True, unit_bones=True)
+report = export.verify(made["manifest_path"])
+print("AGENT_ANIM " + json.dumps({"lyra": lyra["manifest_path"], "lyra_verify_failed": lyra_report["failed"],
+                                  "chains": len(chains["chains"]), "mannequin": made["manifest_path"],
+                                  "walk": walk.name, "animations": [a["action"] for a in made["animations"]],
+                                  "verify_failed": report["failed"]}))
+"""
+
+
+def judge_anim(step: gap5.Step, found: Mapping[str, Any], action: str) -> None:
+    """``anim.setup``'s result: a retargeted clip of ``action``, and every check passed (each
+    failed one a problem, with its value and limit); its assets, clips and checks recorded."""
+    for key in ("passed", "name", "source", "assets", "clips", "checks", "path"):
+        step.found[key] = found.get(key)
+    clips = cast(list[dict[str, Any]], found.get("clips") or [])
+    _ = step.need(any(c.get("action") == action and c.get("status") == "RETARGETED" for c in clips),
+                  f"no retargeted clip of {action}: {[(c.get('action'), c.get('status')) for c in clips]}")
+    for check in cast(list[dict[str, Any]], found.get("checks") or []):
+        _ = step.need(bool(check.get("passed")),
+                      f"{check.get('name')}: {check.get('value')} (limit {check.get('limit')})")
+
+
+def anim_check(out: Path, project: Path) -> list[gap5.Step]:
+    """Lyra and the walking mannequin exported with their chains and unit bones, then the walk
+    retargeted to her through ``anim.setup`` (module notes)."""
+    step = gap5.Step("export")
+    folder = out / "anim"
+    for made_before in ("lyra_unit", "mannequin"):
+        if (folder / made_before).exists():
+            shutil.rmtree(folder / made_before)
+    main = (_ANIM_MAIN.replace("@TESTS@", repr(str(gap5.ROOT / "tests" / "python" / "agent")))
+            .replace("@GAIT@", repr(ANIM_GAIT)).replace("@TARGET@", repr(ANIM_TARGET))
+            .replace("@SOURCE@", repr(ANIM_SOURCE)))
+    _, printed, log, code = _lyra_case(folder, main, "AGENT_ANIM ", blend=True)
+    if not step.need(code == 0 and len(printed) == 1, f"the anim case failed (see {log})"):
+        step.end()
+        return [step]
+    made = printed[0]
+    step.found.update({key: made.get(key) for key in ("lyra", "chains", "mannequin", "walk", "animations")})
+    for who, key in (("Lyra", "lyra_verify_failed"), ("the mannequin", "verify_failed")):
+        failed = [f for f in cast(list[dict[str, Any]], made[key]) if not str(f.get("check", "")).startswith("unreal ")]
+        _ = step.need(not failed, f"{who}'s verify failed: {failed}")
+    _ = step.need(made.get("animations") == [ANIM_ACTION], f"the mannequin exported {made.get('animations')}, not {ANIM_ACTION}")
+    step.end()
+    setup = gap5.Step("setup")
+    try:
+        found = anim.setup(str(made["lyra"]), retarget_from=str(made["mannequin"]), project=project)
+    except (RuntimeError, ValueError) as ex:
+        _ = setup.need(False, f"anim.setup failed: {ex}")
+    else:
+        judge_anim(setup, found, ANIM_ACTION)
+    setup.end()
+    return [step, setup]
+
+
+CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"anim": anim_check, "cloth": cloth_check, "gym": gym_check,
+                                                              "perf": perf_check, "polish": polish_check,
+                                                              "roundtrip": roundtrip_check}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

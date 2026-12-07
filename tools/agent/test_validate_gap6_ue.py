@@ -14,10 +14,12 @@ from typing import Any
 
 from validate_gap5_ue import Step  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
 from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
+    ANIM_ACTION,
     HAIR_MOTION,
     POLISH_ON,
     POLISH_OPS,
     POLISH_VIEWS,
+    judge_anim,
     judge_cloth,
     judge_perf,
     judge_polish_export,
@@ -375,6 +377,61 @@ class ClothTest(unittest.TestCase):
         judge_cloth(step, run, record, cloth, springs)
         self.assertEqual(len(step.problems), 1, step.problems)
         self.assertIn("hair", step.problems[0])
+
+
+def anim_setup(**changes: Any) -> dict[str, Any]:
+    """``anim.setup``'s result on Lyra, the mannequin's walk retargeted to her (``changes`` replacing some)."""
+    checks = [{"name": name, "passed": True, "value": value, "limit": limit} for name, value, limit in (
+        ("ik_rig", "valid", "valid"), ("source_ik_rig", "valid", "valid"), ("retargeter", "ready", "ready"),
+        ("clips", 1, "at least 1"), ("clip.Walk.retargeted", "RETARGETED", "RETARGETED"), ("clip.Walk.frames", 31, 31),
+        ("clip.Walk.pelvis_path", 0.012, 0.05), ("clip.Walk.feet", 0, 0), ("control_rig.compiled", True, True),
+        ("control_rig.rest", 0.0, 0.01), ("control_rig.ik.LeftLeg", 0.002, 0.1))]
+    found: dict[str, Any] = {
+        "passed": True, "name": "Lyra", "source": "Mannequin", "checks": checks,
+        "clips": [{"action": "Walk", "path": "/Game/Lyra/Animations/Mannequin/A_Walk.A_Walk", "status": "RETARGETED",
+                   "reason": "", "frames": 31, "source_frames": 31, "scale": 0.91,
+                   "pelvis": {"error": 0.05, "extent": 4.1, "share": 0.012}, "feet": []}],
+        "assets": {"ik_rig": "/Game/Lyra/IK_Lyra.IK_Lyra", "source_ik_rig": "/Game/Mannequin/IK_Mannequin.IK_Mannequin",
+                   "retargeter": "/Game/Lyra/RTG_Mannequin_to_Lyra.RTG_Mannequin_to_Lyra",
+                   "control_rig": "/Game/Lyra/CR_Lyra.CR_Lyra",
+                   "clips": ["/Game/Lyra/Animations/Mannequin/A_Walk.A_Walk"]},
+        "path": "/out/anim/lyra/anim.json", "log": "/tmp/editor.log"}
+    found.update(changes)
+    return found
+
+
+class AnimTest(unittest.TestCase):
+    def test_passes(self) -> None:
+        """Every check passed and the walk retargeted: no problem, the assets and checks recorded."""
+        step = Step("setup")
+        judge_anim(step, anim_setup(), ANIM_ACTION)
+        self.assertEqual(step.problems, [])
+        self.assertEqual(step.found["assets"]["retargeter"], "/Game/Lyra/RTG_Mannequin_to_Lyra.RTG_Mannequin_to_Lyra")
+        self.assertEqual(step.found["clips"][0]["pelvis"]["share"], 0.012)
+        self.assertEqual(len(step.found["checks"]), 11)
+
+    def test_each_failed_check_is_a_problem(self) -> None:
+        """A failed check (the pelvis off its path, a foot collapsed) is a problem naming it and its value."""
+        found = anim_setup(passed=False)
+        found["checks"][6] = {**found["checks"][6], "passed": False, "value": 0.2}
+        found["checks"][7] = {**found["checks"][7], "passed": False, "value": 3}
+        step = Step("setup")
+        judge_anim(step, found, ANIM_ACTION)
+        self.assertEqual(len(step.problems), 2, step.problems)
+        self.assertIn("clip.Walk.pelvis_path: 0.2", step.problems[0])
+        self.assertIn("clip.Walk.feet", step.problems[1])
+
+    def test_walk_not_retargeted(self) -> None:
+        """No retargeted clip of the walk (another clip only, or the walk skipped) is a problem naming it."""
+        for status in ("RETARGETED", "SKIPPED"):
+            with self.subTest(status=status):
+                clip = {**anim_setup()["clips"][0], "status": status}
+                if status == "RETARGETED":
+                    clip["action"] = "Run"
+                step = Step("setup")
+                judge_anim(step, anim_setup(clips=[clip]), ANIM_ACTION)
+                self.assertEqual(len(step.problems), 1, step.problems)
+                self.assertIn(ANIM_ACTION, step.problems[0])
 
 
 if __name__ == "__main__":
