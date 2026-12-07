@@ -10,12 +10,13 @@ import json
 import math
 import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast, override
 
 import bpy
 import numpy as np
-from agent import export, rig, sculpt, skin
+from agent import export, rig, sculpt, skin, toon
 from agent.mocap import character
 from agent.mocap.physics import SEGMENT_MASS
 from agent.rig import physics
@@ -307,6 +308,117 @@ class ClothMaskTest(unittest.TestCase):
         mesh = cast(bpy.types.Mesh, obj.data)
         self.assertNotIn("cloth_max_distance", mesh.attributes)
         self.assertNotIn("ClothMask", mesh.color_attributes)
+
+
+def with_material(obj: bpy.types.Object, name: str, faces: Sequence[int] | None = None) -> None:
+    """Give ``obj`` a slot of material ``name`` (made when missing), on ``faces`` (default all)."""
+    material = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+    mesh = cast(bpy.types.Mesh, obj.data)
+    mesh.materials.append(material)
+    index = len(mesh.materials) - 1
+    for polygon in mesh.polygons:
+        if faces is None or polygon.index in faces:
+            polygon.material_index = index
+
+
+class ClothExportTest(unittest.TestCase):
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_export_cloth(self) -> None:
+        # A skirt whose upper half is the body's material, moved 1 m along X: the cloth is the
+        # lower half's vertices (those of its faces, the seam row included), in Unreal's axes and
+        # centimetres, each with its max distance and a backstop of the same radius.
+        obj = skirt(rows=10, ring=24)
+        obj.location.x = 1.0
+        with_material(obj, "Body")
+        with_material(obj, "Cloth", faces=range(5 * 24, 10 * 24))
+        _ = physics.cloth_mask(obj, pinned_group="waist", max_distance=0.2)
+        bpy.context.view_layer.update()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "Skirt.cloth.json"
+            data = physics.export_cloth([obj], str(path), cloths={"Cloth": "skirt"})
+            self.assertEqual(json.loads(path.read_text()), data)
+        self.assertEqual((data["format"], data["version"], data["target"]), ("agent.cloth", 1, "UE5"))
+        self.assertEqual(len(data["cloths"]), 1)
+        cloth = data["cloths"][0]
+        self.assertEqual((cloth["material"], cloth["preset"], cloth["lod"]), ("Cloth", "skirt", 0))
+        self.assertEqual(len(cloth["points"]), 6 * 24)
+        mesh = cast(bpy.types.Mesh, obj.data)
+        local = np.array([v.co for v in mesh.vertices])[5 * 24:]
+        world = local + np.array([1.0, 0.0, 0.0])
+        np.testing.assert_allclose(np.array(cloth["points"]), world @ export.to_engine("UE5").T, atol=1e-4)
+        values = point_floats(obj, "cloth_max_distance")[5 * 24:]
+        np.testing.assert_allclose(cloth["max_distance"], values * 100.0, atol=1e-4)
+        np.testing.assert_allclose(cloth["backstop"], cloth["max_distance"])
+        self.assertGreater(min(cloth["max_distance"]), 0.0)  # its seam row is below the pinned waist
+        # Without a file, the same data.
+        self.assertEqual(physics.export_cloth([obj], None, cloths={"Cloth": "skirt"}), data)
+
+    def test_export_cloth_leaves_the_outline_out(self) -> None:
+        # A toon outline shell (agent.toon's modifier, here a Solidify of its name) is left out of
+        # the cloth as the exporter leaves it out of the files, and shown again afterwards.
+        obj = skirt(rows=10, ring=24)
+        with_material(obj, "Cloth")
+        _ = physics.cloth_mask(obj, pinned_group="waist", max_distance=0.2)
+        shell = cast(bpy.types.SolidifyModifier, obj.modifiers.new("AgentOutline", 'SOLIDIFY'))
+        shell.thickness = 0.002
+        self.assertEqual(toon.outline_modifier(obj), shell)  # bpy wraps each access anew: equal, not the same
+        bpy.context.view_layer.update()
+        data = physics.export_cloth([obj], None, cloths={"Cloth": "skirt"})
+        self.assertEqual(len(data["cloths"][0]["points"]), len(cast(bpy.types.Mesh, obj.data).vertices))
+        self.assertTrue(shell.show_viewport)
+
+    def test_export_cloth_refuses(self) -> None:
+        obj = skirt()
+        with_material(obj, "Cloth")
+        bare = skirt()
+        with_material(bare, "Bare")
+        with self.assertRaisesRegex(ValueError, "cloth_max_distance"):  # no mask yet
+            _ = physics.export_cloth([obj], None, cloths={"Cloth": "skirt"})
+        _ = physics.cloth_mask(obj, pinned_group="waist")
+        with self.assertRaisesRegex(ValueError, "Nowhere"):
+            _ = physics.export_cloth([obj], None, cloths={"Nowhere": "skirt"})
+        with self.assertRaisesRegex(ValueError, "preset"):
+            _ = physics.export_cloth([obj], None, cloths={"Cloth": "cape"})
+        with self.assertRaisesRegex(ValueError, "cloths"):
+            _ = physics.export_cloth([obj], None, cloths={})
+        with self.assertRaisesRegex(TypeError, "cloths"):
+            _ = physics.export_cloth([obj], None, cloths=cast(Any, ["Cloth"]))
+        with self.assertRaisesRegex(ValueError, "target"):
+            _ = physics.export_cloth([obj], None, cloths={"Cloth": "skirt"}, target="UNITY")
+        with self.assertRaisesRegex(TypeError, "objects"):
+            _ = physics.export_cloth([cast(Any, bpy.data.objects.new("Empty", None))], None, cloths={"Cloth": "skirt"})
+        with self.assertRaisesRegex(ValueError, "Bare"):  # its faces have the material but no mask
+            _ = physics.export_cloth([obj, bare], None, cloths={"Cloth": "skirt", "Bare": "scarf"})
+
+    def test_export_asset_cloth(self) -> None:
+        arm, body = mannequin()
+        with_material(body, "Coat")
+        group = body.vertex_groups.new(name="pinned")
+        mesh = cast(bpy.types.Mesh, body.data)
+        group.add([v.index for v in mesh.vertices if v.co.z > 1.0], 1.0, 'REPLACE')
+        _ = physics.cloth_mask(body, pinned_group="pinned")
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, "cloth"):
+                _ = export.export_asset([body], target="UNITY", out_dir=folder, lods=False, cloth={"Coat": "coat"})
+            with self.assertRaisesRegex(TypeError, "cloth"):
+                _ = export.export_asset([body], target="UE5", out_dir=folder, lods=False, cloth=cast(Any, "coat"))
+            before = sorted(o.name for o in bpy.data.objects)
+            with self.assertRaisesRegex(ValueError, "Nowhere"):  # refused before the LOD levels are made
+                _ = export.export_asset([body], target="UE5", out_dir=folder, lods=[1.0, 0.5], cloth={"Nowhere": "coat"})
+            self.assertEqual(sorted(o.name for o in bpy.data.objects), before)
+            manifest = export.export_asset([body], target="UE5", out_dir=folder, lods=False, cloth={"Coat": "coat"})
+            self.assertEqual(manifest["cloth"], f"{manifest['name']}.cloth.json")
+            data = json.loads((Path(folder) / manifest["cloth"]).read_text())
+            self.assertEqual(len(data["cloths"][0]["points"]), len(mesh.vertices))
+            self.assertEqual(data["cloths"][0]["preset"], "coat")
+            script = (Path(folder) / manifest["script"]).read_text()
+            self.assertIn(manifest["cloth"], script)
+            _ = compile(script, manifest["script"], "exec")
+        self.assertEqual(arm.type, 'ARMATURE')  # the skin's rig, which the export takes along
 
 
 if __name__ == "__main__":

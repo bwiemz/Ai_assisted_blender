@@ -7,7 +7,8 @@ Import a UE5 export into Unreal Editor 5.9 with its own script and read back wha
 holds, for ``roundtrip.py``'s ``run``. Run inside the editor with the BlenderAgentRuntime plugin
 built and enabled (its ``AgentReadbackLibrary`` reads what 5.9's Python cannot: a skeletal mesh's
 levels, every level's screen size, which levels each morph target has data on, physics bodies,
-collision by shape, a static mesh's sockets), with
+collision by shape, a static mesh's sockets, clothing and what a post-process Anim Blueprint does in a
+play), with
 these arguments (``ue.run_script(..., args=...)``):
 
 - ``script``: the export's ``import_<name>.py``; ``manifest``: its ``manifest.json``;
@@ -28,7 +29,9 @@ material instance in the destination: ``parent``, ``scalars``, ``vectors``, ``te
 ``bodies`` and ``joints``, ``read_physics``'); ``animations`` by action (``path``, ``keys``, ``length``, ``root_motion``,
 ``notifies``); ``lightmap`` (static: ``uv_index``, ``resolution``, ``generated``: the levels that
 generate lightmap UVs); ``springs`` (``asset``, ``springs``, ``colliders``; None without
-springs); ``render`` (``file``, ``error``). A failure writes ``error`` instead, and raises: the
+springs); ``cloth`` (skeletal: each clothing asset's ``name``, ``lod``, ``section``, ``material``,
+``vertices``, its masks and Chaos settings, ``read_cloth``'s); ``post_process`` (with springs:
+``blueprint``, ``animation``, ``motion``, ``read_post_process``'); ``render`` (``file``, ``error``). A failure writes ``error`` instead, and raises: the
 runner quits with exit code 1.
 """
 
@@ -49,6 +52,8 @@ LIBRARY = unreal.MaterialEditingLibrary
 NOTIFY_CLASSES = ("AnimNotify_PlayMontageNotify", "AnimNotify_PlayMontageNotifyWindow")
 #: The most seconds the screenshot may take to be written.
 SHOT_TIMEOUT = 120.0
+#: Seconds the mesh plays for the post-process readback.
+PLAY_SECONDS = 2.0
 
 
 def report(**values):
@@ -298,18 +303,53 @@ def read_springs(destination, name):
     return {"asset": asset.get_path_name(), "springs": springs, "colliders": colliders}
 
 
+def read_cloth(mesh):
+    """The mesh's clothing assets (the plugin's get_cloth: 5.9's Python reaches neither their
+    binding nor their masks): each one's section, slot (None when bound to none), simulated
+    vertices in component space at rest, masks and Chaos settings."""
+    found = []
+    for cloth in _readback().get_cloth(mesh):
+        material = str(cloth.get_editor_property("material"))
+        found.append({"name": str(cloth.get_editor_property("name")), "lod": cloth.get_editor_property("lod"),
+                      "section": cloth.get_editor_property("section"),
+                      "material": None if material == "None" else material,
+                      "vertices": [_vector(v) for v in cloth.get_editor_property("vertices")],
+                      **{key: list(cloth.get_editor_property(key))
+                         for key in ("max_distance", "backstop_distance", "backstop_radius")},
+                      **{key: cloth.get_editor_property(key)
+                         for key in ("edge_stiffness", "bending_stiffness", "damping", "gravity_scale")}})
+    return found
+
+
+def read_post_process(mesh, animations):
+    """The mesh's post-process Anim Blueprint (its class's path, or None), and how far it moved
+    each bone (centimetres, ``motion``) while the mesh played the first of ``animations`` the import
+    made, or its reference pose without one, for PLAY_SECONDS (the plugin's play_post_process)."""
+    blueprint = mesh.get_editor_property("post_process_anim_blueprint")
+    if blueprint is None:
+        return {"blueprint": None, "animation": None, "motion": {}}
+    path = next((found["path"] for found in animations.values() if not found.get("missing")), None)
+    sequence = unreal.load_asset(path) if path else None
+    motion = _readback().play_post_process(mesh, sequence, PLAY_SECONDS)
+    return {"blueprint": blueprint.get_path_name(), "animation": path,
+            "motion": {str(m.get_editor_property("bone")): m.get_editor_property("max_displacement") for m in motion}}
+
+
 def read_back(manifest, destination):
     kind, name = manifest["kind"], manifest["name"]
     mesh = find_mesh(destination, kind)
     static = kind == "static"
+    animations = read_animations(destination, manifest)
     return {"format": "AGENT_ROUNDTRIP", "version": 1, "name": name, "kind": kind, "mesh": mesh.get_path_name(),
             "lods": read_levels(mesh), "bones": None if static else read_bones(mesh),
             "sockets": read_sockets(mesh), "materials": read_materials(mesh, kind, destination),
             "collision": _shapes(_readback().get_collision(mesh)) if static else None,
             "physics": None if static else read_physics(mesh),
-            "animations": read_animations(destination, manifest),
+            "animations": animations,
             "lightmap": read_lightmap(mesh) if static else None,
             "springs": read_springs(destination, name) if manifest.get("springs") else None,
+            "cloth": None if static else read_cloth(mesh),
+            "post_process": None if static or not manifest.get("springs") else read_post_process(mesh, animations),
             "render": None}
 
 

@@ -10,6 +10,12 @@
 	"CanContainContent": false,
 	"IsBetaVersion": false,
 	"Installed": false,
+	"Plugins": [
+		{
+			"Name": "ChaosCloth",
+			"Enabled": true
+		}
+	],
 	"Modules": [
 		{
 			"Name": "BlenderAgentRuntime",

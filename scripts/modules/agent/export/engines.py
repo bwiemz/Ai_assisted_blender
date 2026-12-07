@@ -1447,7 +1447,7 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
 
 @returns("format", "target", "name", "kind", "blender", "fps", "units", "axes", "files", "lods",
           "collision", "sockets", "animations", "textures", "issues", "manifest_path",
-          optional=("script", "toon", "physics", "springs", "lightmap"),
+          optional=("script", "toon", "physics", "springs", "lightmap", "cloth"),
           nested={"units": ("per_meter",), "axes": ("front", "up"), "lightmap": ("uv_index", "resolution"),
                   "lods": ("level", "ratio", "screen_size", "file", "morph_targets"),
                   "collision": ("name", "kind", "of"),
@@ -1468,6 +1468,7 @@ def export_asset(
     toon: bool = False,
     physics: bool = False,
     springs: bool = False,
+    cloth: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     Write an asset the way ``target``'s importer takes it (``EXPORT_SETTINGS`` says how), with
@@ -1558,6 +1559,12 @@ def export_asset(
         no glTF extension), Godot as the ``VRMC_springBone`` extension in the main ``.glb``. The
         springs' bones are written as deform bones (in the files, not in the scene), so the
         files keep their tips.
+    :param cloth: UE5 only: write the cloths of the meshes' materials it names, each with its
+        preset (``agent.rig.physics.CLOTH_PRESETS``), as ``<name>.cloth.json``
+        (``agent.rig.physics.export_cloth``: each vertex of the material's faces with its
+        ``cloth_mask`` max distance). The script binds a cloth to the material's section at LOD 0
+        through BlenderAgent's BlenderAgentRuntime plugin (5.9's Python cannot make cloth);
+        without the plugin it logs that the file was not applied.
     :return: The manifest, with ``manifest_path``: ``format``, ``target``, ``name``, ``kind``,
         ``blender``, ``fps``, ``units``, ``axes``, ``files``, ``lods`` (each level's ``level``,
         ``ratio``, ``screen_size``, ``file`` and ``morph_targets``: the shape keys its meshes
@@ -1582,6 +1589,10 @@ def export_asset(
         raise TypeError(f"physics must be true or false, not {physics!r}")
     if not isinstance(cast(object, springs), bool):  # MCP callers send any JSON type
         raise TypeError(f"springs must be true or false, not {springs!r}")
+    if cloth is not None and not isinstance(cast(object, cloth), Mapping):  # MCP callers send any JSON type
+        raise TypeError(f"cloth must map material names to presets, not {cloth!r}")
+    if cloth is not None and target != "UE5":
+        raise ValueError(f"cloth: only UE5's import builds cloth from the file, not {target}'s")
     _unit_settings(bpy.context.scene)
     asset = _gather(objects)
     lightmap = _lightmap(asset, lods)
@@ -1604,6 +1615,7 @@ def export_asset(
         raise ValueError("the engine would show these broken (agent.export.fix mends influences; "
                          "check_first=False exports anyway): " + "; ".join(i.message for i in blocking))
     physics_text = _checked_physics(asset, ragdoll, target)
+    cloth_data = None if cloth is None else _physics_module().export_cloth(asset.meshes, None, cloths=cloth)
     _check_events(actions)
     _make(asset, requested)
     levels = _levels(asset.meshes) if lods is not False else []
@@ -1627,6 +1639,9 @@ def export_asset(
         if physics_text is not None:
             manifest["physics"] = f"{stem}.physics.json"
             (staging / manifest["physics"]).write_text(physics_text, encoding="utf-8")
+        if cloth_data is not None:
+            manifest["cloth"] = f"{stem}.cloth.json"
+            (staging / manifest["cloth"]).write_text(json.dumps(cloth_data), encoding="utf-8")
         manifest["issues"] = [issue.as_dict() for issue in issues]
         if target == "UE5":
             manifest["script"] = f"import_{stem}.py"
@@ -1848,6 +1863,8 @@ def _manifest(path: Path) -> dict[str, Any]:
         _ = _bare(manifest["toon"], "the toon contract")
     if manifest.get("physics"):
         _ = _bare(manifest["physics"], "the physics file")
+    if manifest.get("cloth"):
+        _ = _bare(manifest["cloth"], "the cloth file")
     if manifest.get("springs"):
         _ = _bare(manifest["springs"], "the springs' file")
     animations = cast(object, manifest.get("animations") or [])

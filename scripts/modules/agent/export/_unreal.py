@@ -654,6 +654,59 @@ def import_springs():
     return asset
 
 
+def make_post_process(mesh, springs):
+    """``ABP_<name>_Post``, an Anim Blueprint holding the Spring Bones (BlenderAgent) node with the
+    springs asset, made the mesh's post-process Anim Blueprint by BlenderAgent's
+    BlenderAgentRuntime plugin (AgentAnimGraphLibrary: 5.9's Python cannot add AnimGraph nodes),
+    so the springs run on every instance of the mesh without wiring; both saved. None without
+    springs or the plugin (``import_springs`` says which), or when the plugin refuses (an error:
+    its reason is in LogAgentAnimGraph)."""
+    library = getattr(unreal, "AgentAnimGraphLibrary", None)
+    if springs is None or library is None:
+        return None
+    blueprint = library.make_post_process_blueprint(mesh, springs)
+    if blueprint is None:
+        unreal.log_error("%s: the BlenderAgentRuntime plugin made no post-process Anim Blueprint for the springs "
+                         "(the reason is in LogAgentAnimGraph)" % MANIFEST["name"])
+        return None
+    unreal.EditorAssetLibrary.save_loaded_asset(blueprint)
+    unreal.EditorAssetLibrary.save_loaded_asset(mesh)
+    unreal.log("%s: the springs run in the mesh's post-process Anim Blueprint ABP_%s_Post"
+               % (MANIFEST["name"], MANIFEST["name"]))
+    return blueprint
+
+
+def apply_cloth(mesh):
+    """Each cloth of the cloth JSON bound to its material's section at its LOD, its max distances
+    and backstops painted from the file's points and its preset applied, by BlenderAgent's
+    BlenderAgentRuntime plugin (AgentClothLibrary: 5.9's Python cannot make cloth); the mesh saved.
+    How many were bound: a cloth the plugin refuses is an error (its reason is in LogAgentCloth);
+    without the plugin the script says the file was not applied."""
+    relative = MANIFEST.get("cloth")
+    if not relative:
+        return 0
+    library = getattr(unreal, "AgentClothLibrary", None)
+    if library is None:
+        unreal.log_warning("%s: %s was not applied: enable BlenderAgent's BlenderAgentRuntime plugin "
+                           "(tools/agent/unreal/Plugins) to make its cloth" % (MANIFEST["name"], relative))
+        return 0
+    with open(_path(relative), encoding="utf-8") as handle:
+        data = json.load(handle)
+    bound = 0
+    for cloth in data["cloths"]:
+        points = [unreal.Vector(*point) for point in cloth["points"]]
+        if library.create_cloth_from_mask(mesh, cloth["lod"], cloth["material"], points, cloth["max_distance"],
+                                          cloth["backstop"], cloth["preset"]):
+            bound += 1
+        else:
+            unreal.log_error("%s: the BlenderAgentRuntime plugin refused the cloth of %s in %s (the reason is in "
+                             "LogAgentCloth)" % (MANIFEST["name"], cloth["material"], relative))
+    if bound:
+        unreal.EditorAssetLibrary.save_loaded_asset(mesh)
+        unreal.log("%s: %d cloth(s) of %s bound" % (MANIFEST["name"], bound, relative))
+    return bound
+
+
 def main():
     kind = MANIFEST["kind"]
     textures = import_textures()
@@ -669,7 +722,8 @@ def main():
         make_montages(sequences)
         make_physics_asset(mesh)
         report_physics(mesh, apply_ragdoll(mesh))
-        import_springs()
+        make_post_process(mesh, import_springs())
+        apply_cloth(mesh)
     if TOON is None or make_toon_instances(textures, mesh, kind) is None:
         make_material_instance(textures, mesh, kind)
     unreal.EditorAssetLibrary.save_loaded_asset(mesh)

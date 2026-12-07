@@ -44,6 +44,16 @@ What is compared (``expected`` gives each, ``roundtrip_ue.py`` reads each back t
 - ``lightmap``, for a static export with its own lightmap UVs: Unreal's channel and resolution
   are the manifest's and no LOD generates lightmap UVs.
 - ``springs``: ``DA_<name>_Springs`` holds the springs JSON's chains and colliders.
+- ``cloth``, for an export with a cloth file: each of its entries has clothing bound at its LOD to
+  a section of its slot (as the plugin's ``AgentClothLibrary`` binds it), no clothing is bound to
+  another slot or to none, and each simulated vertex has a point of the entry within
+  ``CLOTH_REACH`` cm whose max distance and backstop (the backstop radius; its distance 0) it holds
+  within ``CLOTH_TOLERANCE`` cm (the nearest; the lowest of equals); its Chaos settings are its
+  preset's (``CLOTH_PRESETS``).
+- ``post_process``, for an export with springs: the mesh's post-process Anim Blueprint is
+  ``ABP_<name>_Post``. How far it moved each spring's tip in a play of the first animation is
+  read back; that none moved is a note (an animation that does not move their parents, and no
+  gravity, moves none).
 """
 
 from __future__ import annotations
@@ -111,6 +121,21 @@ UE_ROOT = "root"
 TOON_MASTER = "M_AgentToon"
 #: The light of the front screenshot, toward it in Unreal's axes (Blender's has y negated).
 LIGHT = (1.0, 0.3, 0.4)
+#: Each cloth preset's Chaos settings, as the plugin's AgentClothLibrary sets them (edge and
+#: bending stiffness, damping, gravity scale).
+CLOTH_PRESETS: dict[str, dict[str, float]] = {
+    "skirt": {"edge_stiffness": 1.0, "bending_stiffness": 0.5, "damping": 0.01, "gravity_scale": 1.0},
+    "coat": {"edge_stiffness": 1.0, "bending_stiffness": 0.8, "damping": 0.03, "gravity_scale": 1.0},
+    "scarf": {"edge_stiffness": 0.9, "bending_stiffness": 0.2, "damping": 0.005, "gravity_scale": 0.7},
+}
+#: Centimetres from a simulated vertex to the cloth file's point it takes its values from (the plugin's).
+CLOTH_REACH = 0.5
+#: Centimetres a vertex's max distance or backstop may be off its point's.
+CLOTH_TOLERANCE = 1e-3
+#: How far a Chaos setting may be from its preset's (Unreal keeps them as 32-bit floats).
+CLOTH_SETTING_TOLERANCE = 1e-6
+#: Centimetres a spring's tip must have moved in the post-process play to count as moved.
+MOTION_THRESHOLD = 1e-3
 
 
 def slot_key(name: object) -> str:
@@ -195,13 +220,39 @@ def _unit(vector: Sequence[float]) -> list[float]:
     return [float(c) / length for c in vector] if length > 0.0 else [float(c) for c in vector]
 
 
-def _triple(value: object, what: str) -> list[float]:
-    """``value`` as 3 finite numbers (a position or axis of the ragdoll file)."""
+def _triple(value: object, what: str, file: str = "the physics file") -> list[float]:
+    """``value`` as 3 finite numbers (a position or axis of the ragdoll file, or ``file``)."""
     if (not isinstance(value, list) or len(cast(list[object], value)) != 3
             or not all(isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c)
                        for c in cast(list[object], value))):
-        raise ValueError(f"the physics file: {what} must be 3 finite numbers, not {value!r}")
+        raise ValueError(f"{file}: {what} must be 3 finite numbers, not {value!r}")
     return [float(c) for c in cast(list[float], value)]
+
+
+def _cloth(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What the plugin binds from a cloth file (``agent.rig.export_cloth``'s JSON): each entry's
+    slot, LOD, points and values, and its preset's Chaos settings."""
+    if data.get("format") != "agent.cloth":
+        raise ValueError(f"the cloth file is in format {data.get('format')!r}, not agent.cloth")
+    out: list[dict[str, Any]] = []
+    for index, entry in enumerate(cast(list[dict[str, Any]], data.get("cloths") or [])):
+        where = f"cloths[{index}]"
+        preset = entry.get("preset")
+        if preset not in CLOTH_PRESETS:
+            raise ValueError(f"the cloth file: {where} has preset {preset!r}, not one of {', '.join(CLOTH_PRESETS)}")
+        points = [_triple(point, f"{where}.points[{i}]", "the cloth file")
+                  for i, point in enumerate(cast(list[object], entry.get("points") or []))]
+        values: dict[str, list[float]] = {}
+        for key in ("max_distance", "backstop"):
+            held = cast(list[object], entry.get(key) or [])
+            number = [_number(v) for v in held]
+            if not points or len(held) != len(points) or any(v is None or v < 0.0 for v in number):
+                raise ValueError(f"the cloth file: {where}.{key} must hold a number 0 or above for each of its "
+                                 f"{len(points)} points")
+            values[key] = cast(list[float], number)
+        out.append({"material": str(entry.get("material")), "preset": str(preset), "lod": int(entry.get("lod") or 0),
+                    "points": points, **values, "settings": dict(CLOTH_PRESETS[str(preset)])})
+    return out
 
 
 def _ragdoll(data: Mapping[str, Any]) -> dict[str, Any]:
@@ -307,9 +358,18 @@ def _expected(manifest: Mapping[str, Any], folder: Path) -> dict[str, Any]:
                    "colliders": [{"bone": str(c["bone"]), "radius": float(c["radius"]),
                                   "head": [float(v) for v in c["head"]], "tail": [float(v) for v in c["tail"]]}
                                  for c in cast(list[dict[str, Any]], data["colliders"])]}
+    cloth = None
+    if kind == "skeletal" and manifest.get("cloth"):
+        cloth = _cloth(_read(folder, manifest["cloth"], "the cloth file"))
+    post_process = None
+    if kind == "skeletal" and springs is not None:
+        post_process = {"blueprint": f"ABP_{name}_Post",
+                        "tips": [chain["bones"][-1] for chain in cast(list[dict[str, Any]], springs["springs"])
+                                 if chain["bones"]]}
     return {"name": name, "kind": kind, "destination": f"/Game/{name}", "lods": lods, "bones": bones,
             "sockets": sockets, "materials": materials, "collision": collision, "physics": physics,
-            "animations": animations, "lightmap": lightmap, "springs": springs}
+            "animations": animations, "lightmap": lightmap, "springs": springs, "cloth": cloth,
+            "post_process": post_process}
 
 
 def _close(got: object, want: float) -> bool:
@@ -388,6 +448,10 @@ def _compare(want: Mapping[str, Any], got: Mapping[str, Any], verdict: _Verdict)
                 verdict.differ(f"lightmap.{key}", want["lightmap"][key], held.get(key))
     if want["springs"] is not None:
         _compare_springs(want["springs"], cast(dict[str, Any] | None, got.get("springs")), verdict)
+    if want["cloth"] is not None:
+        _compare_cloth(want["cloth"], cast(list[dict[str, Any]], got.get("cloth") or []), verdict)
+    if want["post_process"] is not None:
+        _compare_post_process(want["post_process"], cast(dict[str, Any] | None, got.get("post_process")), verdict)
 
 
 def _compare_lods(want: Mapping[str, Any], got: Mapping[str, Any], verdict: _Verdict) -> None:
@@ -793,3 +857,99 @@ def run(manifest_path: str, *, project: Path | None = None, render: bool = False
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     return {**verdict, "render": picture, "path": str(out), "log": str(editor.log)}
+
+
+class _PointGrid:
+    """A cloth file's points bucketed in cubes ``CLOTH_REACH`` on a side: the one nearest a place
+    within ``CLOTH_REACH`` (the lowest of equals), as the plugin finds it."""
+
+    def __init__(self, points: Sequence[Sequence[float]]) -> None:
+        self.points: Sequence[Sequence[float]] = points
+        self.cells: dict[tuple[int, ...], list[int]] = {}
+        for index, point in enumerate(points):
+            self.cells.setdefault(self._cell(point), []).append(index)
+
+    @staticmethod
+    def _cell(place: Sequence[float]) -> tuple[int, ...]:
+        return tuple(math.floor(float(c) / CLOTH_REACH) for c in place)
+
+    def nearest(self, place: Sequence[float]) -> int | None:
+        """The index of the point nearest ``place`` within ``CLOTH_REACH``, or None."""
+        cell = self._cell(place)
+        best: int | None = None
+        best_squared = CLOTH_REACH * CLOTH_REACH
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for index in self.cells.get((cell[0] + dx, cell[1] + dy, cell[2] + dz), ()):
+                        squared = sum((float(a) - float(b)) ** 2 for a, b in zip(self.points[index], place, strict=True))
+                        if squared < best_squared or (squared == best_squared and (best is None or index < best)):
+                            best, best_squared = index, squared
+        return best
+
+
+def _compare_cloth(want: Sequence[Mapping[str, Any]], held: Sequence[Mapping[str, Any]], verdict: _Verdict) -> None:
+    slots = {slot_key(entry["material"]) for entry in want}
+    for item in held:
+        lod = _number(item.get("lod"))
+        if lod is None or lod < 0 or item.get("material") is None or slot_key(item.get("material")) not in slots:
+            verdict.differ(f"cloth.{item.get('material') or item.get('name')}", None,
+                           {"name": item.get("name"), "lod": item.get("lod"), "section": item.get("section")})
+    for entry in want:
+        bound = [item for item in held if item.get("material") is not None
+                 and slot_key(item.get("material")) == slot_key(entry["material"]) and item.get("lod") == entry["lod"]]
+        if not bound:
+            verdict.differ(f"cloth.{entry['material']}", f"clothing bound at LOD {entry['lod']}",
+                           [{"material": item.get("material"), "lod": item.get("lod")} for item in held])
+            continue
+        grid = _PointGrid(cast(list[list[float]], entry["points"]))
+        for item in bound:
+            _compare_cloth_item(entry, item, grid, verdict)
+
+
+def _compare_cloth_item(entry: Mapping[str, Any], item: Mapping[str, Any], grid: _PointGrid, verdict: _Verdict) -> None:
+    at = f"cloth.{entry['material']}"
+    vertices = cast(list[list[float]], item.get("vertices") or [])
+    masks = {key: cast(list[float], item.get(key) or []) for key in ("max_distance", "backstop_distance", "backstop_radius")}
+    if not vertices or any(len(values) != len(vertices) for values in masks.values()):
+        verdict.differ(f"{at}.masks", f"{len(vertices)} values each", {key: len(v) for key, v in masks.items()})
+        return
+    unmatched: list[int] = []
+    off_max: list[int] = []
+    off_backstop: list[int] = []
+    for index, vertex in enumerate(vertices):
+        nearest = grid.nearest(vertex)
+        if nearest is None:
+            unmatched.append(index)
+            continue
+        if abs(float(masks["max_distance"][index]) - float(entry["max_distance"][nearest])) > CLOTH_TOLERANCE:
+            off_max.append(index)
+        if (abs(float(masks["backstop_radius"][index]) - float(entry["backstop"][nearest])) > CLOTH_TOLERANCE
+                or abs(float(masks["backstop_distance"][index])) > CLOTH_TOLERANCE):
+            off_backstop.append(index)
+    if unmatched:
+        verdict.differ(f"{at}.vertices", f"each within {CLOTH_REACH} cm of a point",
+                       {"far": len(unmatched), "first": vertices[unmatched[0]]})
+    if off_max:
+        verdict.differ(f"{at}.max_distance", "its nearest point's", {"off": len(off_max), "first": off_max[0]})
+    if off_backstop:
+        verdict.differ(f"{at}.backstop", "its nearest point's radius, at distance 0",
+                       {"off": len(off_backstop), "first": off_backstop[0]})
+    for key, value in cast(dict[str, float], entry["settings"]).items():
+        got = _number(item.get(key))
+        if got is None or abs(got - value) > CLOTH_SETTING_TOLERANCE:
+            verdict.differ(f"{at}.{key}", value, item.get(key))
+
+
+def _compare_post_process(want: Mapping[str, Any], held: Mapping[str, Any] | None, verdict: _Verdict) -> None:
+    blueprint = str(want["blueprint"])
+    path = None if not held else held.get("blueprint")
+    if not isinstance(path, str) or not path.endswith(f"/{blueprint}.{blueprint}_C"):
+        verdict.differ("post_process.blueprint", blueprint, path)
+        return
+    motion = cast(dict[str, Any], (held or {}).get("motion") or {})
+    tips = {str(tip): motion.get(tip) for tip in cast(list[str], want["tips"])}
+    if not any((_number(moved) or 0.0) > MOTION_THRESHOLD for moved in tips.values()):
+        verdict.notes.append({"note": "post_process.motion", "tips": tips, "animation": (held or {}).get("animation"),
+                              "why": "no spring's tip moved in the play: its animation moves none of their parents, "
+                                     "and no gravity bends them"})

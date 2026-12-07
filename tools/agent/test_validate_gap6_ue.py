@@ -14,9 +14,11 @@ from typing import Any
 
 from validate_gap5_ue import Step  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
 from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
+    HAIR_MOTION,
     POLISH_ON,
     POLISH_OPS,
     POLISH_VIEWS,
+    judge_cloth,
     judge_perf,
     judge_polish_export,
     judge_polish_gym,
@@ -281,6 +283,98 @@ class RagdollTest(unittest.TestCase):
         run, _, physics = ragdoll_case()
         judge_ragdoll(step, run, {"physics": None}, physics)
         self.assertTrue(step.problems)
+
+
+def cloth_case(**result: Any) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """``roundtrip.run``'s ``result`` on Lyra with her coat as cloth, its readback (her slot's cloth
+    bound at LOD 0, two of its four vertices free; the post-process Anim Blueprint set, both hair
+    tips moved 3 cm and 2.5 cm), her cloth JSON and her springs JSON (two hair chains and a coat's)."""
+    run: dict[str, Any] = {"passed": True, "mismatches": [], "notes": [], "path": "/out/cloth/lyra/roundtrip.json",
+                           **result}
+    record: dict[str, Any] = {
+        "cloth": [{"name": "AgentToon_SK_Lyra_Cloth_0", "lod": 0, "section": 0, "material": "AgentToon_SK_Lyra",
+                   "vertices": [[0.0, 0.0, 100.0]] * 4, "max_distance": [0.0, 0.0, 7.5, 15.0]}],
+        "post_process": {"blueprint": "/Game/Lyra/ABP_Lyra_Post.ABP_Lyra_Post_C", "animation": "/Game/Lyra/A_Lyra_Slash",
+                         "motion": {"hair_a_03_tip": 3.0, "hair_b_03_tip": 2.5, "coat_01_03_tip": 0.0}}}
+    cloth: dict[str, Any] = {"format": "agent.cloth", "cloths": [{"material": "AgentToon_SK_Lyra", "preset": "coat", "lod": 0}]}
+    springs: dict[str, Any] = {"springs": [{"name": "hair_a_01", "bones": ["hair_a_01", "hair_a_02", "hair_a_03_tip"]},
+                                           {"name": "hair_b_01", "bones": ["hair_b_01", "hair_b_02", "hair_b_03_tip"]},
+                                           {"name": "coat_01", "bones": ["coat_01", "coat_02", "coat_01_03_tip"]}]}
+    return run, record, cloth, springs
+
+
+class ClothTest(unittest.TestCase):
+    def test_passes(self) -> None:
+        """Her slot's cloth bound with free vertices, the post-process Anim Blueprint set and every
+        hair tip moved: no problem; what was read back recorded (the coat's tip is no hair)."""
+        step = Step("lyra")
+        judge_cloth(step, *cloth_case())
+        self.assertEqual(step.problems, [])
+        self.assertEqual(step.found["cloth"], [{"material": "AgentToon_SK_Lyra", "lod": 0, "section": 0,
+                                                "vertices": 4, "free": 2, "max_distance": 15.0}])
+        self.assertEqual(step.found["blueprint"], "/Game/Lyra/ABP_Lyra_Post.ABP_Lyra_Post_C")
+        self.assertEqual(step.found["hair"], {"hair_a_03_tip": 3.0, "hair_b_03_tip": 2.5})
+
+    def test_mismatches_are_problems(self) -> None:
+        """A round-trip mismatch (a max distance off the JSON's by over 1e-3) is a problem naming its field."""
+        step = Step("lyra")
+        mismatch: dict[str, Any] = {"field": "cloth.AgentToon_SK_Lyra.max_distance", "expected": 7.5, "got": 7.6}
+        judge_cloth(step, *cloth_case(passed=False, mismatches=[mismatch]))
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("cloth.AgentToon_SK_Lyra.max_distance", step.problems[0])
+
+    def test_cloth_bound_elsewhere_or_not_at_all(self) -> None:
+        """A cloth bound to no section, or at another LOD, is not the JSON's: a problem naming the slot."""
+        for change in ({"section": -1}, {"lod": 1}, {"material": None}):
+            with self.subTest(change=change):
+                step = Step("lyra")
+                run, record, cloth, springs = cloth_case()
+                record["cloth"][0].update(change)
+                judge_cloth(step, run, record, cloth, springs)
+                self.assertEqual(len(step.problems), 1, step.problems)
+                self.assertIn("AgentToon_SK_Lyra", step.problems[0])
+
+    def test_no_free_vertex(self) -> None:
+        """A cloth every vertex of which is pinned does not move: a problem."""
+        step = Step("lyra")
+        run, record, cloth, springs = cloth_case()
+        record["cloth"][0]["max_distance"] = [0.0] * 4
+        judge_cloth(step, run, record, cloth, springs)
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("free", step.problems[0])
+
+    def test_no_post_process_blueprint(self) -> None:
+        """No post-process Anim Blueprint read back: a problem, and no play to judge."""
+        nothing: dict[str, Any] = {"blueprint": None, "animation": None, "motion": {}}
+        for held in (None, nothing):
+            with self.subTest(post_process=held):
+                step = Step("lyra")
+                run, record, cloth, springs = cloth_case()
+                record["post_process"] = held
+                judge_cloth(step, run, record, cloth, springs)
+                self.assertEqual(len(step.problems), 1, step.problems)
+                self.assertIn("post-process", step.problems[0])
+
+    def test_each_hair_tip_must_move(self) -> None:
+        """A hair tip that moved HAIR_MOTION or less, or was not measured, is a problem naming it."""
+        for motion, named in (({"hair_a_03_tip": HAIR_MOTION, "hair_b_03_tip": 2.5}, "hair_a_03_tip"),
+                              ({"hair_a_03_tip": 3.0}, "hair_b_03_tip")):
+            with self.subTest(motion=motion):
+                step = Step("lyra")
+                run, record, cloth, springs = cloth_case()
+                record["post_process"]["motion"] = motion
+                judge_cloth(step, run, record, cloth, springs)
+                self.assertEqual(len(step.problems), 1, step.problems)
+                self.assertIn(named, step.problems[0])
+
+    def test_no_hair_spring(self) -> None:
+        """Springs with no hair chain leave nothing to judge the play by: a problem."""
+        step = Step("lyra")
+        run, record, cloth, springs = cloth_case()
+        springs["springs"] = springs["springs"][2:]
+        judge_cloth(step, run, record, cloth, springs)
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("hair", step.problems[0])
 
 
 if __name__ == "__main__":

@@ -2418,3 +2418,41 @@ Two runs before it failed, and each failure changed the code:
 Run 2 was refused before it built. Unreal's build tool would have recompiled the engine's NetCore module. A plugin header had changed, so the dry run ran UnrealHeaderTool. The header tool rewrote `NetCore.init.gen.cpp` in the sandbox with a package CRC other than the engine's, and so NetCore looked outdated. `ue.build_plugins` now runs its dry run a second time before refusing: by then the header tool's output is up to date, and the second dry run lists only the plugin.
 
 The full record is `roundtrip.json`, in `<out>/roundtrip/lyra/`.
+
+## Cloth from the masks, and springs that run themselves (Task 158)
+
+```bash
+python3 tools/agent/validate_gap6_ue.py --only cloth --out ~/BlenderAgent/bench-out/gap6_ue_cloth
+```
+
+The check has three steps:
+
+- **Build.** The BlenderAgentRuntime plugin is built into AgentCheck.
+- **Tests.** Every plugin automation test runs, `BlenderAgent.Cloth.Build` and `BlenderAgent.AnimGraph.PostProcess` included.
+- **Lyra.** Gap list 5's export of Lyra is copied first. The installed build opens the copy's `lyra.blend` and pins every vertex of her mesh that no coat spring bone weighs. It makes the coat's mask, 15 cm at the tails, and writes `Lyra.cloth.json` for her one slot, `AgentToon_SK_Lyra`, at the coat preset. It then writes the import script again; the script binds the cloth and gives her mesh the post-process Anim Blueprint. `roundtrip.run` imports her and compares.
+
+Each step must pass. Lyra must meet four conditions:
+
+- No mismatch.
+- Her slot's section holds the cloth, with vertices free to move.
+- The post-process Anim Blueprint is set.
+- In 2 s of her slash, every hair spring's tip moves more than 1 cm from where it is without the springs.
+
+The run of 2026-12-07 passed all three steps on its first try. The build took 4.8 s, the eleven automation tests 14.6 s, and Lyra 40.8 s. No engine file was written.
+
+| | Lyra |
+|---|---|
+| Cloth | `AgentToon_SK_Lyra_Cloth_0`, bound to section 0 at LOD 0 |
+| Simulation vertices | 34,107: her 34,139 points, less 32 that share a position with another, which Unreal welds |
+| Free vertices | 3,561, the coat's, with max distances up to 15 cm. The other 30,546 are pinned at 0. |
+| Backstop | radius equal to the max distance and distance 0, at every vertex |
+| Preset | coat: edge stiffness 1.0, bending stiffness 0.8, damping 0.03, gravity scale 1.0 |
+| Mismatches | none. Each vertex's position, max distance, backstop distance and radius is checked against its nearest point in the JSON, within 1e-3, and so are the preset's settings. |
+| Post-process Anim Blueprint | `ABP_Lyra_Post`, set on `SK_Lyra` |
+| Hair tips over 2 s of `A_Lyra_Slash` | 7.6 cm (the front fringe, 8 cm long) to 84.7 cm (the back hair, 93 cm long) |
+
+Every hair chain swung by about the same angle at its root, 53° to 54°, from the shortest to the longest. So the springs lag the slash; they do not blow up. No bone outside a spring chain moved. The coat's tips moved 43 to 49 cm and the scarf's 76.5 cm. The play runs with cloth off, so there the springs move the coat. In a game where both run, the cloth simulates on top of the spring-driven skinning.
+
+A dry run of the Blender side, before the first Unreal run, found one bug. `export_cloth` wrote 68,278 points for her 34,139 vertices: it evaluated her toon outline shell, which the exporter leaves out of the files. It now leaves the shell out too, and `test_export_cloth_leaves_the_outline_out` pins the fix.
+
+The full record is `roundtrip.json`, in `<out>/cloth/lyra/`.

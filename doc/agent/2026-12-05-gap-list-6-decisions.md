@@ -91,3 +91,40 @@ Bones scaled at rest. Unreal's import scales a Blender rig's bones 100 times at 
 - A bone scaled unevenly, or mirrored, is refused: Unreal would stretch a capsule's radius by the larger scale and no stored size gives the file's shape.
 - `GetRagdoll` reads the sizes the asset holds, scaled as Unreal scales them: a capsule's radius by the larger of the X and Y scales and its length by Z, a box by each axis. Unreal's run-time floors are left out (`GetScaledCylinderLength` never goes below 0.1 cm), so a sphere-like capsule (Lyra's `spine_01`) reads length 0, as its JSON says.
 
+
+### Task 158 (G64): cloth from the cloth masks, and springs that run themselves
+
+| Value | What 5.9's Python reaches | Used |
+|---|---|---|
+| The cloth route | Two exist. The Chaos Cloth Asset (`UChaosClothAsset`) is an asset of its own: a Dataflow graph builds it, and a component of its own draws it beside the mesh. The older clothing asset (`UClothingAssetCommon`, with a `UChaosClothConfig`) binds to a section of the skeletal mesh, and the mesh's own component simulates it with Chaos. | The clothing asset. The brief binds the cloth to the mesh's section, so every instance of the mesh carries it, with no second component to place. |
+| Making it | No UFUNCTION makes one. The factory comes from `FClothingSystemEditorInterfaceModule::GetClothingAssetFactory()`, a module interface. Its `CreateFromSkeletalMesh` takes `FSkeletalMeshClothBuildParams`, a plain struct. `SkeletalMesh.get_mesh_clothing_assets()` lists a mesh's clothing assets, but not their data. | C++: `AgentClothLibrary.CreateClothFromMask`. |
+| Painting the masks | `UClothingAssetCommon::LodData` is a bare `UPROPERTY()`. So are each `FPointWeightMap`'s `Values`, `CurrentTarget` and `bEnabled`. | C++: the max distance, backstop distance and backstop radius maps are set, then `ApplyParameterMasks` copies them into the simulation mesh. |
+| The preset | `ClothConfigs` is readable (`VisibleAnywhere`, `BlueprintReadOnly`) and a `UChaosClothConfig`'s fields are editable, but only on an asset Python cannot make. | C++: the Chaos config's edge and bending stiffness, damping and gravity scale, set from the preset. |
+| Binding to a section | `FSkelMeshSection` is not a USTRUCT, so neither its `ClothingData` nor the binding is visible. | C++: `FSkeletalMeshClothingSystemUtilities::AssignClothingToSection`. |
+| Reading it back | None of the above. | C++: `AgentReadbackLibrary.GetCloth(mesh)` reads each asset's section, slot, simulation vertices, masks and Chaos settings. |
+| The post-process Anim Blueprint | `PostProcessAnimBlueprint` is `EditAnywhere`, so Python can set it, and `AnimBlueprintFactory` can make an empty one. But no Python call adds an AnimGraph node or wires a pin: `AnimationGraph.get_graph_nodes_of_class` only reads. | C++: `AgentAnimGraphLibrary.MakePostProcessBlueprint` makes the blueprint, wires Input Pose → Spring Bones → Output Pose, compiles it and sets it on the mesh. |
+| Playing it | No Python call ticks a component's animation outside a running world. | C++: `AgentReadbackLibrary.PlayPostProcess(mesh, animation, seconds)`, in a preview scene. |
+
+How the factory builds the simulation mesh, from `ClothingAssetFactory.cpp`:
+- It welds the section's vertices by exact position. A section has duplicates wherever a UV seam or hard edge splits a vertex.
+- It fails the whole build on any triangle whose cross product has a squared length of `SMALL_NUMBER` or less, which is an area under 5×10⁻⁵ cm².
+- `CreateClothFromMask` checks both conditions first and refuses with the reason, leaving the mesh unchanged.
+
+The cloth JSON carries a position for each vertex, not an index:
+- Unreal orders a section's vertices its own way, and its import splits them at seams.
+- Each simulation vertex takes the values of its nearest point within 0.5 cm, the lowest index among equals.
+- The round-trip compare finds the same point by the same rule.
+
+The backstop:
+- The file's backstop is a sphere with the max distance's radius, touching the vertex's rest position from behind.
+- So Unreal's backstop radius gets the file's value, and its backstop distance gets 0.
+
+The spring node runs in component space:
+- Moving the component does not move the springs. Only the parents' animation, gravity or wind do, and Lyra's springs have no gravity.
+- So `PlayPostProcess` plays one animation on two components, one with the post-process Anim Blueprint and one without.
+- It reads, for each bone, the furthest it gets from itself in the other component. That distance is what the springs add.
+
+One slot: Lyra's six Blender slots share one material, so Unreal gives her one section.
+- A cloth binds to a whole section, so her cloth is her whole mesh. Every vertex that no coat spring bone weighs is pinned at 0.
+- This binds and simulates, but Chaos then carries tens of thousands of fixed particles.
+- A garment meant to be cloth should have a material of its own, so it gets a section of its own.

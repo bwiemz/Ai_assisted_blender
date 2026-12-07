@@ -17,6 +17,12 @@ public class BlenderAgentRuntimeEditor : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"BlueprintGraph", "UnrealEd", "MeshDescription", "StaticMeshDescription", "Json", "PhysicsUtilities",
+			// Cloth from BlenderAgent's masks (AgentClothLibrary) and its readback.
+			"ClothingSystemRuntimeCommon", "ClothingSystemRuntimeInterface", "ClothingSystemEditorInterface",
+			"SkeletalMeshEditor", "ChaosCloth",
+			// The automation tests' skinned mesh, built from a mesh description.
+			"SkeletalMeshDescription", "SkeletalMeshUtilitiesCommon", "AnimationCore",
+			"AssetRegistry",
 		});
 	}
 }

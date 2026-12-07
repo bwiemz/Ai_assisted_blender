@@ -4,8 +4,12 @@
 
 #include "AgentReadbackLibrary.h"
 
+#include "Animation/AnimSequenceBase.h"
 #include "Animation/MorphTarget.h"
 #include "AnimationRuntime.h"
+#include "ChaosCloth/ChaosClothConfig.h"
+#include "ClothingAsset.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkeletalMeshSocket.h"
 #include "Engine/SkinnedAssetCommon.h"
@@ -15,6 +19,7 @@
 #include "Engine/Texture2D.h"
 #include "GameFramework/Actor.h"
 #include "MeshDescription.h"
+#include "PreviewScene.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/PhysicsConstraintTemplate.h"
@@ -32,6 +37,18 @@ DEFINE_LOG_CATEGORY_STATIC(LogAgentReadback, Log, All);
 
 namespace
 {
+/** The slot Mesh renders section Section of LOD Lod with (made with slot Slot): as FSkeletalMeshSceneProxy routes it,
+ * the LOD's material map where its entry is a slot. */
+FName SectionSlotName(const USkeletalMesh& Mesh, int32 Lod, int32 Section, int32 Slot)
+{
+	const FSkeletalMeshLODInfo* Info = Mesh.GetLODInfo(Lod);
+	if (Info && Info->LODMaterialMap.IsValidIndex(Section) && Mesh.IsValidMaterialIndex(Info->LODMaterialMap[Section]))
+	{
+		Slot = Info->LODMaterialMap[Section];
+	}
+	return Mesh.GetMaterials().IsValidIndex(Slot) ? Mesh.GetMaterials()[Slot].MaterialSlotName : NAME_None;
+}
+
 FAgentShapeCounts Count(const FKAggregateGeom& Geometry)
 {
 	FAgentShapeCounts Counts;
@@ -388,4 +405,134 @@ bool UAgentReadbackLibrary::IsHLODRelevant(AActor* Actor)
 		return false;
 	}
 	return Actor->IsHLODRelevant();
+}
+
+TArray<FAgentClothReadback> UAgentReadbackLibrary::GetCloth(USkeletalMesh* Mesh)
+{
+	TArray<FAgentClothReadback> Result;
+	if (!Mesh)
+	{
+		UE_LOG(LogAgentReadback, Warning, TEXT("GetCloth: the mesh is None"));
+		return Result;
+	}
+	const FSkeletalMeshModel* Model = Mesh->GetImportedModel();
+	for (UClothingAssetBase* Base : Mesh->GetMeshClothingAssets())
+	{
+		FAgentClothReadback& Item = Result.AddDefaulted_GetRef();
+		if (!Base)
+		{
+			continue;
+		}
+		Item.Name = Base->GetName();
+		for (int32 Lod = 0; Model && Lod < Model->LODModels.Num() && Item.Lod == INDEX_NONE; ++Lod)
+		{
+			const TArray<FSkelMeshSection>& Sections = Model->LODModels[Lod].Sections;
+			for (int32 Section = 0; Section < Sections.Num(); ++Section)
+			{
+				if (Sections[Section].ClothingData.AssetGuid.IsValid() && Sections[Section].ClothingData.AssetGuid == Base->GetAssetGuid())
+				{
+					Item.Lod = Lod;
+					Item.Section = Section;
+					Item.Material = SectionSlotName(*Mesh, Lod, Section, Sections[Section].MaterialIndex);
+					break;
+				}
+			}
+		}
+		const UClothingAssetCommon* Asset = Cast<UClothingAssetCommon>(Base);
+		if (!Asset || Asset->LodData.IsEmpty())
+		{
+			continue;
+		}
+		const FClothPhysicalMeshData& Physical = Asset->LodData[0].PhysicalMeshData;
+		for (const FVector3f& Vertex : Physical.Vertices)
+		{
+			Item.Vertices.Add(FVector(Vertex));
+		}
+		if (const FPointWeightMap* Map = Physical.FindWeightMap(EWeightMapTargetCommon::MaxDistance))
+		{
+			Item.MaxDistance = Map->Values;
+		}
+		if (const FPointWeightMap* Map = Physical.FindWeightMap(EWeightMapTargetCommon::BackstopDistance))
+		{
+			Item.BackstopDistance = Map->Values;
+		}
+		if (const FPointWeightMap* Map = Physical.FindWeightMap(EWeightMapTargetCommon::BackstopRadius))
+		{
+			Item.BackstopRadius = Map->Values;
+		}
+		if (const UChaosClothConfig* Config = Asset->GetClothConfig<UChaosClothConfig>())
+		{
+			Item.EdgeStiffness = Config->EdgeStiffnessWeighted.Low;
+			Item.BendingStiffness = Config->BendingStiffnessWeighted.Low;
+			Item.Damping = Config->DampingCoefficient;
+			Item.GravityScale = Config->GravityScale;
+		}
+	}
+	return Result;
+}
+
+TArray<FAgentBoneMotionReadback> UAgentReadbackLibrary::PlayPostProcess(USkeletalMesh* Mesh,
+	UAnimSequenceBase* Animation, float Seconds)
+{
+	TArray<FAgentBoneMotionReadback> Result;
+	if (!Mesh)
+	{
+		UE_LOG(LogAgentReadback, Warning, TEXT("PlayPostProcess: the mesh is None"));
+		return Result;
+	}
+	if (!Mesh->GetPostProcessAnimBlueprint())
+	{
+		UE_LOG(LogAgentReadback, Warning, TEXT("PlayPostProcess: %s has no post-process Anim Blueprint"), *Mesh->GetName());
+		return Result;
+	}
+	if (!(Seconds > 0.0f && Seconds <= 60.0f))
+	{
+		UE_LOG(LogAgentReadback, Warning, TEXT("PlayPostProcess: the seconds must be above 0 and at most 60, not %f"), Seconds);
+		return Result;
+	}
+	FPreviewScene Scene(FPreviewScene::ConstructionValues().SetEditor(true).ShouldSimulatePhysics(false));
+	auto Place = [&Scene, Mesh, Animation](bool bPostProcess)
+	{
+		USkeletalMeshComponent* Component = NewObject<USkeletalMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
+		Component->bDisableClothSimulation = true;
+		Component->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+		Component->SetDisablePostProcessBlueprint(!bPostProcess);
+		Component->SetSkeletalMeshAsset(Mesh);
+		Scene.AddComponent(Component, FTransform::Identity);
+		if (Animation)
+		{
+			Component->PlayAnimation(Animation, /*bLooping=*/true);
+		}
+		return Component;
+	};
+	USkeletalMeshComponent* Posted = Place(true);
+	USkeletalMeshComponent* Plain = Place(false);
+	const int32 Bones = Mesh->GetRefSkeleton().GetNum();
+	TArray<float> Most;
+	Most.Init(0.0f, Bones);
+	const int32 Updates = FMath::Max(1, FMath::RoundToInt32(Seconds * 60.0f));
+	const float Step = Seconds / Updates;
+	for (int32 Update = 0; Update < Updates; ++Update)
+	{
+		for (USkeletalMeshComponent* Component : {Posted, Plain})
+		{
+			Component->TickAnimation(Step, false);
+			Component->RefreshBoneTransforms();
+		}
+		const TArray<FTransform>& With = Posted->GetComponentSpaceTransforms();
+		const TArray<FTransform>& Without = Plain->GetComponentSpaceTransforms();
+		if (With.Num() != Bones || Without.Num() != Bones)
+		{
+			continue;
+		}
+		for (int32 Bone = 0; Bone < Bones; ++Bone)
+		{
+			Most[Bone] = FMath::Max(Most[Bone], static_cast<float>(FVector::Dist(With[Bone].GetLocation(), Without[Bone].GetLocation())));
+		}
+	}
+	for (int32 Bone = 0; Bone < Bones; ++Bone)
+	{
+		Result.Add({Mesh->GetRefSkeleton().GetBoneName(Bone), Most[Bone]});
+	}
+	return Result;
 }

@@ -17,7 +17,7 @@ import unittest
 from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast, final, override
+from typing import Any, ClassVar, cast, final, override
 
 import bmesh
 import bpy
@@ -1003,6 +1003,109 @@ class ExportEnginesTest(unittest.TestCase):
         calls = [c.func.id for c in ast.walk(body) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)]
         self.assertLess(calls.index("make_physics_asset"), calls.index("apply_ragdoll"))
         self.assertLess(calls.index("make_physics_asset"), calls.index("report_physics"))
+
+    def test_ue_script_binds_the_cloth(self) -> None:
+        """With the cloth JSON and BlenderAgent's plugin, the script has AgentClothLibrary bind
+        each cloth to its material's section (points as vectors, its max distances, backstops and
+        preset) and saves the mesh; a refusal is an error, a missing plugin a warning."""
+        manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
+        text = (self.folder / "ue" / manifest["script"]).read_text()
+        cloth = {"format": "agent.cloth", "version": 1, "target": "UE5",
+                 "cloths": [{"material": "Coat", "preset": "coat", "lod": 0, "points": [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]],
+                             "max_distance": [0.0, 10.0], "backstop": [0.0, 10.0]},
+                            {"material": "Scarf", "preset": "scarf", "lod": 0, "points": [[6.0, 7.0, 8.0]],
+                             "max_distance": [5.0], "backstop": [5.0]}]}
+        (self.folder / "Hero.cloth.json").write_text(json.dumps(cloth))
+        calls: list[tuple[Any, ...]] = []
+        saved: list[object] = []
+        said: dict[str, list[str]] = {"log": [], "log_warning": [], "log_error": []}
+
+        class Library:
+            refuses: ClassVar[set[str]] = set()
+
+            @classmethod
+            def create_cloth_from_mask(cls, *args: Any) -> bool:
+                calls.append(args)
+                return args[2] not in cls.refuses
+
+        def run(*, plugin: bool, relative: str | None = "Hero.cloth.json") -> int:
+            for kept in said.values():
+                kept.clear()
+            scope = script_functions(text, "apply_cloth", "_path")
+            unreal = SimpleNamespace(EditorAssetLibrary=SimpleNamespace(save_loaded_asset=saved.append),
+                                     Vector=lambda x, y, z: ("V", x, y, z),  # pyright: ignore[reportUnknownLambdaType]
+                                     log=said["log"].append, log_warning=said["log_warning"].append,
+                                     log_error=said["log_error"].append)
+            if plugin:
+                unreal.AgentClothLibrary = Library
+            scope.update(unreal=unreal, MANIFEST={"name": "Hero", "cloth": relative}, FOLDER=str(self.folder),
+                         os=os, json=json)
+            return int(scope["apply_cloth"]("SK_Hero"))
+
+        self.assertEqual(run(plugin=True), 2)
+        self.assertEqual(calls[0], ("SK_Hero", 0, "Coat", [("V", 0.0, 1.0, 2.0), ("V", 3.0, 4.0, 5.0)],
+                                    [0.0, 10.0], [0.0, 10.0], "coat"))
+        self.assertEqual(calls[1][2:], ("Scarf", [("V", 6.0, 7.0, 8.0)], [5.0], [5.0], "scarf"))
+        self.assertEqual(saved, ["SK_Hero"])
+        self.assertEqual((said["log_warning"], said["log_error"]), ([], []))
+        Library.refuses = {"Scarf"}
+        self.assertEqual(run(plugin=True), 1)
+        self.assertEqual(len(said["log_error"]), 1)
+        self.assertIn("Scarf", said["log_error"][0])
+        self.assertIn("LogAgentCloth", said["log_error"][0])
+        self.assertEqual(run(plugin=False), 0)
+        self.assertEqual(len(calls), 4)
+        self.assertIn("BlenderAgentRuntime", said["log_warning"][0])
+        self.assertEqual(run(plugin=True, relative=None), 0)  # no cloth: nothing to say
+        self.assertEqual((said["log_warning"], said["log_error"], len(calls)), ([], [], 4))
+
+    def test_ue_script_makes_the_post_process_blueprint(self) -> None:
+        """With springs and BlenderAgent's plugin, the script has AgentAnimGraphLibrary make
+        ABP_<name>_Post with the springs, sets it as the mesh's post-process Anim Blueprint (the
+        plugin does) and saves it; nothing without springs or the plugin; a refusal is an error."""
+        manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
+        text = (self.folder / "ue" / manifest["script"]).read_text()
+        made: list[tuple[object, object]] = []
+        saved: list[object] = []
+        said: dict[str, list[str]] = {"log": [], "log_warning": [], "log_error": []}
+
+        class Library:
+            refuses: bool = False
+
+            @classmethod
+            def make_post_process_blueprint(cls, mesh: object, springs: object) -> object:
+                made.append((mesh, springs))
+                return None if cls.refuses else "ABP_Hero_Post"
+
+        def run(*, plugin: bool, springs: object = "DA_Hero_Springs") -> object:
+            for kept in said.values():
+                kept.clear()
+            scope = script_functions(text, "make_post_process")
+            unreal = SimpleNamespace(EditorAssetLibrary=SimpleNamespace(save_loaded_asset=saved.append),
+                                     log=said["log"].append, log_warning=said["log_warning"].append,
+                                     log_error=said["log_error"].append)
+            if plugin:
+                unreal.AgentAnimGraphLibrary = Library
+            scope.update(unreal=unreal, MANIFEST={"name": "Hero"})
+            return scope["make_post_process"]("SK_Hero", springs)
+
+        self.assertEqual(run(plugin=True), "ABP_Hero_Post")
+        self.assertEqual(made, [("SK_Hero", "DA_Hero_Springs")])
+        self.assertEqual(saved, ["ABP_Hero_Post", "SK_Hero"])
+        self.assertIsNone(run(plugin=True, springs=None))
+        self.assertIsNone(run(plugin=False))  # import_springs has said the plugin is missing
+        self.assertEqual((len(made), said["log_warning"], said["log_error"]), (1, [], []))
+        Library.refuses = True
+        self.assertIsNone(run(plugin=True))
+        self.assertEqual(len(said["log_error"]), 1)
+        self.assertIn("LogAgentAnimGraph", said["log_error"][0])
+        # main makes it from the springs import_springs imported, and binds the cloth.
+        body = next(n for n in ast.parse(text).body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        calls = {c.func.id: c for c in ast.walk(body) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+        springs = calls["make_post_process"].args[1]
+        self.assertTrue(isinstance(springs, ast.Call) and isinstance(springs.func, ast.Name)
+                        and springs.func.id == "import_springs")
+        self.assertIn("apply_cloth", calls)
 
     def test_ue_script_keeps_simultaneous_notifies(self) -> None:
         """Unreal moves a notify off a track that holds one at its time. The script gives events

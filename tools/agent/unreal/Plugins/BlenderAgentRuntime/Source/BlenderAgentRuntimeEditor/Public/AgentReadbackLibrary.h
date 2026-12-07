@@ -10,6 +10,7 @@
 #include "AgentReadbackLibrary.generated.h"
 
 class AActor;
+class UAnimSequenceBase;
 class UPhysicsAsset;
 class USkeletalMesh;
 class UStaticMesh;
@@ -245,11 +246,77 @@ struct BLENDERAGENTRUNTIMEEDITOR_API FAgentSocketReadback
 	FVector Location = FVector::ZeroVector;
 };
 
+/** One clothing asset of a skeletal mesh: the section it is bound to, its simulation mesh and masks, and the Chaos
+ * settings BlenderAgent's presets set. */
+USTRUCT(BlueprintType)
+struct BLENDERAGENTRUNTIMEEDITOR_API FAgentClothReadback
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	FString Name;
+
+	/** The LOD and section it is bound to (INDEX_NONE for both when it is bound to none). */
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	int32 Lod = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	int32 Section = INDEX_NONE;
+
+	/** The material slot of that section, as the renderer resolves it (None when unbound). */
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	FName Material;
+
+	/** Its first LOD's simulation mesh: the section's vertices (welded), in component space at rest, centimetres. */
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	TArray<FVector> Vertices;
+
+	/** Each vertex's max distance, backstop distance and backstop radius, in centimetres (empty for a mask the
+	 * simulation mesh has not got). */
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	TArray<float> MaxDistance;
+
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	TArray<float> BackstopDistance;
+
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	TArray<float> BackstopRadius;
+
+	/** Its Chaos cloth config's edge and bending stiffness (their low values), damping and gravity scale (each
+	 * -1 when it has no Chaos config). */
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	float EdgeStiffness = -1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	float BendingStiffness = -1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	float Damping = -1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	float GravityScale = -1.0f;
+};
+
+/** How far a skeletal mesh's post-process Anim Blueprint moved one bone in a play. */
+USTRUCT(BlueprintType)
+struct BLENDERAGENTRUNTIMEEDITOR_API FAgentBoneMotionReadback
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	FName Bone;
+
+	/** The farthest it got from where the animation alone put it, in the component's space, centimetres. */
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	float MaxDisplacement = 0.0f;
+};
+
 /** What an imported mesh holds, for BlenderAgent's engine round-trip (tools/agent/unreal/roundtrip.py) and
  * performance report (perf.py): the engine's Python reads neither a skeletal mesh's levels and their screen sizes
  * nor which levels a morph target has data on, nor a physics asset's bodies and constraints, nor a static mesh's collision by
  * shape or its sockets, nor a texture's size with all its mips, nor how the renderer resolves a section's
- * slot, nor whether an actor goes into HLODs. */
+ * slot, nor whether an actor goes into HLODs, nor a clothing asset's binding and masks, nor what a
+ * post-process Anim Blueprint does when played. */
 UCLASS()
 class BLENDERAGENTRUNTIMEEDITOR_API UAgentReadbackLibrary : public UBlueprintFunctionLibrary
 {
@@ -300,4 +367,19 @@ public:
 	 * warning, for None. */
 	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|Readback")
 	static bool IsHLODRelevant(AActor* Actor);
+
+	/** Mesh's clothing assets in order (empty, with a warning, for None). */
+	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|Readback")
+	static TArray<FAgentClothReadback> GetCloth(USkeletalMesh* Mesh);
+
+	/**
+	 * Every bone of Mesh, in order, with the farthest Mesh's post-process Anim Blueprint moved it while Mesh
+	 * played Animation (looping; its reference pose for None) for Seconds at 60 updates a second, cloth
+	 * simulation off: the distance between its place in a component running the post-process Anim Blueprint and
+	 * in one with it disabled, ticked alike in a preview world. Empty, with a warning, for a mesh that is None or
+	 * has no post-process Anim Blueprint, or Seconds not above 0 or above 60.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|Readback")
+	static TArray<FAgentBoneMotionReadback> PlayPostProcess(USkeletalMesh* Mesh, UAnimSequenceBase* Animation,
+		float Seconds);
 };

@@ -99,7 +99,7 @@ SKELETAL: dict[str, Any] = {
     "animations": [{"action": "Slash", "file": "A_Slash.fbx", "frames": 25, "start": 1, "end": 25,
                     "events": "Hero@Slash.events.json"}],
     "textures": {"BC": "T_Hero_BC.png"}, "issues": [], "script": "import_Hero.py", "toon": "Hero.toon.json",
-    "physics": "Hero.physics.json", "springs": "Hero.springs.json",
+    "physics": "Hero.physics.json", "springs": "Hero.springs.json", "cloth": "Hero.cloth.json",
 }
 TOON: dict[str, Any] = {
     "scalars": dict(_INSTANCE), "vectors": {"ShadowTint": [0.5, 0.5, 0.6, 1.0], "OutlineColor": [0.0, 0.0, 0.0, 1.0]},
@@ -134,6 +134,13 @@ SPRINGS: dict[str, Any] = {"format": "AGENT_UE", "version": 1,
                                         "gravity_power": 0.0, "gravity_dir": [0.0, 0.0, -1.0], "hit_radius": 2.0}],
                            "colliders": [{"bone": "pelvis", "radius": 10.0, "head": [0.0, 0.0, 90.0],
                                           "tail": [0.0, 0.0, 110.0]}]}
+
+#: A skirt on the Skin slot (``agent.rig.export_cloth``'s format): its top row pinned.
+CLOTH: dict[str, Any] = {"format": "agent.cloth", "version": 1, "target": "UE5",
+                         "cloths": [{"material": "Skin", "preset": "skirt", "lod": 0,
+                                     "points": [[0.0, 0.0, 100.0], [10.0, 0.0, 100.0], [0.0, 0.0, 90.0],
+                                                [10.0, 0.0, 90.0]],
+                                     "max_distance": [0.0, 0.0, 5.0, 7.5], "backstop": [0.0, 0.0, 5.0, 7.5]}]}
 
 _GAME = "/Game/Hero/"
 
@@ -200,6 +207,13 @@ SKELETAL_GOT: dict[str, Any] = {
                 "springs": [{"name": "Hair", "bones": ["spine", "hair"], "stiffness": 1.5, "drag": 0.4,
                              "gravity_power": 0.0, "gravity_dir": [0.0, 0.0, -1.0], "hit_radius": 2.0}],
                 "colliders": [{"bone": "pelvis", "radius": 10.0, "head": [0.0, 0.0, 90.0], "tail": [0.0, 0.0, 110.0]}]},
+    "cloth": [{"name": "Skin_Cloth_0", "lod": 0, "section": 0, "material": "Skin",
+               "vertices": [[10.0, 0.0, 90.0001], [0.0, 0.0, 100.0], [10.0, 0.0, 100.0], [0.0, 0.0, 90.0]],
+               "max_distance": [7.5, 0.0, 0.0, 5.0], "backstop_distance": [0.0, 0.0, 0.0, 0.0],
+               "backstop_radius": [7.5, 0.0, 0.0, 5.0], "edge_stiffness": 1.0, "bending_stiffness": 0.5,
+               "damping": 0.01, "gravity_scale": 1.0}],
+    "post_process": {"blueprint": f"{_GAME}ABP_Hero_Post.ABP_Hero_Post_C", "animation": f"{_GAME}Animations/A_Slash",
+                     "motion": {"pelvis": 0.0, "spine": 0.0, "hair": 2.5}},
     "render": None,
 }
 
@@ -226,7 +240,7 @@ class RoundtripCompareTest(unittest.TestCase):
 
     def skeletal(self) -> Path:
         for name, data in (("Hero.toon.json", TOON), ("Hero@Slash.events.json", EVENTS),
-                           ("Hero.physics.json", PHYSICS), ("Hero.springs.json", SPRINGS)):
+                           ("Hero.physics.json", PHYSICS), ("Hero.springs.json", SPRINGS), ("Hero.cloth.json", CLOTH)):
             _ = self.write(name, data)
         return self.write("manifest.json", SKELETAL)
 
@@ -304,12 +318,46 @@ class RoundtripCompareTest(unittest.TestCase):
             "sockets.Grip.bone": lambda g: g["sockets"][0].update(bone="spine"),
             "physics.asset": lambda g: g["physics"].update(asset=None),
             "physics.bones": lambda g: g["bones"].update(names=["spine", "hair"]),
+            # G64: the clothing bound to the file's slot, each vertex with its nearest point's values.
+            "cloth.Skin": lambda g: g.update(cloth=[]),
+            "cloth.Skin.max_distance": lambda g: g["cloth"][0]["max_distance"].__setitem__(0, 7.6),
+            "cloth.Skin.backstop": lambda g: g["cloth"][0]["backstop_distance"].__setitem__(3, 1.0),
+            "cloth.Skin.vertices": lambda g: g["cloth"][0]["vertices"][1].__setitem__(1, 1.0),
+            "cloth.Skin.damping": lambda g: g["cloth"][0].update(damping=0.03),
+            "cloth.Cape": lambda g: g["cloth"].append({**g["cloth"][0], "name": "Cape_Cloth_1", "material": "Cape"}),
+            "post_process.blueprint": lambda g: g["post_process"].update(blueprint=None),
         }
         for field, change in changes.items():
             with self.subTest(field=field):
                 got = copy.deepcopy(SKELETAL_GOT)
                 change(got)
                 self.assertIn(field, fields(roundtrip.compare(expected, got)))
+
+    def test_cloth_and_post_process_compare(self) -> None:
+        """G64: a clothing asset bound at the file's LOD is the slot's; one bound elsewhere, or with
+        masks of the wrong length, is a mismatch; a play in which no spring's tip moved is a note."""
+        expected = roundtrip.expected(str(self.skeletal()))
+        self.assertEqual(expected["cloth"][0]["settings"],
+                         {"edge_stiffness": 1.0, "bending_stiffness": 0.5, "damping": 0.01, "gravity_scale": 1.0})
+        self.assertEqual(expected["post_process"], {"blueprint": "ABP_Hero_Post", "tips": ["hair"]})
+        elsewhere = copy.deepcopy(SKELETAL_GOT)
+        elsewhere["cloth"][0]["lod"] = 1
+        self.assertEqual(fields(roundtrip.compare(expected, elsewhere)), ["cloth.Skin"])
+        unbound = copy.deepcopy(SKELETAL_GOT)
+        unbound["cloth"].append({**unbound["cloth"][0], "name": "Old", "lod": -1, "section": -1, "material": None})
+        self.assertEqual(fields(roundtrip.compare(expected, unbound)), ["cloth.Old"])
+        short = copy.deepcopy(SKELETAL_GOT)
+        short["cloth"][0]["backstop_radius"].pop()
+        self.assertEqual(fields(roundtrip.compare(expected, short)), ["cloth.Skin.masks"])
+        still = copy.deepcopy(SKELETAL_GOT)
+        still["post_process"]["motion"]["hair"] = 0.0
+        result = roundtrip.compare(expected, still)
+        self.assertEqual(result["mismatches"], [])
+        self.assertEqual([n["note"] for n in result["notes"]], ["post_process.motion"])
+        # No cloth file, no springs: neither is compared.
+        bare = {key: value for key, value in SKELETAL.items() if key not in ("cloth", "springs")}
+        plain = roundtrip.expected(str(self.write("manifest.json", bare)))
+        self.assertEqual((plain["cloth"], plain["post_process"]), (None, None))
 
     def test_physics_compare(self) -> None:
         """The ragdoll as the plugin builds it (G63): the bodies and joints exactly, each body's size
@@ -459,13 +507,73 @@ class RoundtripCompareTest(unittest.TestCase):
         self.assertEqual(read["joints"], [SKELETAL_GOT["physics"]["joints"][1]])
         self.assertEqual(scope["read_physics"](Struct(physics_asset=None)), {"asset": None, "bodies": [], "joints": []})
 
+    def test_read_cloth_and_post_process(self) -> None:
+        """roundtrip_ue.py reads the clothing through the plugin's get_cloth (an unbound asset's slot
+        None), and the post-process Anim Blueprint's play through play_post_process, on the first
+        animation the import made (the reference pose without one)."""
+        text = (UNREAL_TOOLS / "roundtrip_ue.py").read_text(encoding="utf-8")
+        names = ("read_cloth", "read_post_process", "_vector")
+        kept: list[ast.stmt] = [node for node in ast.parse(text).body
+                                if isinstance(node, ast.FunctionDef) and node.name in names]
+        self.assertEqual(sorted(cast(ast.FunctionDef, n).name for n in kept), sorted(names))
+
+        class Struct:
+            values: dict[str, object]
+
+            def __init__(self, **values: object) -> None:
+                self.values = values
+
+            def get_editor_property(self, name: str) -> object:
+                return self.values[name]
+
+        settings = {"edge_stiffness": 1.0, "bending_stiffness": 0.5, "damping": 0.01, "gravity_scale": 1.0}
+        bound = Struct(name="Skin_Cloth_0", lod=0, section=0, material="Skin",
+                       vertices=[SimpleNamespace(x=10.0, y=0.0, z=90.0)], max_distance=[7.5],
+                       backstop_distance=[0.0], backstop_radius=[7.5], **settings)
+        loose = Struct(name="Old", lod=-1, section=-1, material="None", vertices=[], max_distance=[],
+                       backstop_distance=[], backstop_radius=[], edge_stiffness=-1.0, bending_stiffness=-1.0,
+                       damping=-1.0, gravity_scale=-1.0)
+        asked: list[object] = []
+
+        class Library:
+            @staticmethod
+            def get_cloth(mesh: object) -> list[Struct]:
+                asked.append(mesh)
+                return [bound, loose]
+
+            @staticmethod
+            def play_post_process(mesh: object, animation: object, seconds: float) -> list[Struct]:
+                asked.append((mesh, animation, seconds))
+                return [Struct(bone="spine", max_displacement=0.0), Struct(bone="hair", max_displacement=2.5)]
+
+        scope: dict[str, Any] = {"_readback": lambda: Library, "PLAY_SECONDS": 2.0,
+                                 "unreal": SimpleNamespace(load_asset=lambda path: f"loaded {path}")}
+        exec(compile(ast.Module(body=kept, type_ignores=[]), "roundtrip_ue.py", "exec"), scope)  # noqa: S102
+        mesh = Struct(post_process_anim_blueprint=SimpleNamespace(
+            get_path_name=lambda: "/Game/Hero/ABP_Hero_Post.ABP_Hero_Post_C"))
+        cloth = cast(list[dict[str, Any]], scope["read_cloth"](mesh))
+        self.assertEqual(cloth[0], {"name": "Skin_Cloth_0", "lod": 0, "section": 0, "material": "Skin",
+                                    "vertices": [[10.0, 0.0, 90.0]], "max_distance": [7.5], "backstop_distance": [0.0],
+                                    "backstop_radius": [7.5], **settings})
+        self.assertEqual((cloth[1]["material"], cloth[1]["lod"]), (None, -1))
+        animations = {"Walk": {"path": "/Game/Hero/Animations/A_Walk", "missing": True},
+                      "Slash": {"path": "/Game/Hero/Animations/A_Slash", "keys": 25}}
+        played = scope["read_post_process"](mesh, animations)
+        self.assertEqual(played, {"blueprint": "/Game/Hero/ABP_Hero_Post.ABP_Hero_Post_C",
+                                  "animation": "/Game/Hero/Animations/A_Slash", "motion": {"spine": 0.0, "hair": 2.5}})
+        self.assertEqual(asked[-1], (mesh, "loaded /Game/Hero/Animations/A_Slash", 2.0))
+        self.assertEqual(scope["read_post_process"](mesh, {})["animation"], None)
+        self.assertEqual(asked[-1], (mesh, None, 2.0))
+        self.assertEqual(scope["read_post_process"](Struct(post_process_anim_blueprint=None), animations),
+                         {"blueprint": None, "animation": None, "motion": {}})
+
     def test_root_node_kept(self) -> None:
         # An armature node named root is the one root bone Unreal keeps above the file's roots.
         manifest = copy.deepcopy(SKELETAL)
         for item in manifest["files"]:
             item["armature_node"], item["bones"] = "root", {"count": 3, "roots": ["hip_l", "hip_r"]}
         for name, data in (("Hero.toon.json", TOON), ("Hero@Slash.events.json", EVENTS),
-                           ("Hero.physics.json", PHYSICS), ("Hero.springs.json", SPRINGS)):
+                           ("Hero.physics.json", PHYSICS), ("Hero.springs.json", SPRINGS), ("Hero.cloth.json", CLOTH)):
             _ = self.write(name, data)
         expected = roundtrip.expected(str(self.write("manifest.json", manifest)))
         self.assertEqual(expected["bones"], {"count": 4, "roots": ["root"]})
@@ -542,6 +650,18 @@ class RoundtripCompareTest(unittest.TestCase):
         (self.folder / "Hero.physics.json").write_text("{", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Hero.physics.json"):
             _ = roundtrip.expected(str(self.folder / "manifest.json"))
+        for change, words in (({"format": "other"}, "agent.cloth"), ({"preset": "cape"}, "preset"),
+                              ({"backstop": [0.0]}, "backstop"), ({"points": [[0.0, 0.0]] * 4}, "points")):
+            with self.subTest(cloth=change):
+                _ = self.skeletal()
+                bad = copy.deepcopy(CLOTH)
+                if "format" in change:
+                    bad.update(change)
+                else:
+                    bad["cloths"][0].update(change)
+                _ = self.write("Hero.cloth.json", bad)
+                with self.assertRaisesRegex(ValueError, words):
+                    _ = roundtrip.expected(str(self.folder / "manifest.json"))
         with self.assertRaises(TypeError):
             _ = roundtrip.expected(3)  # pyright: ignore[reportArgumentType] (MCP callers send any JSON type)
 

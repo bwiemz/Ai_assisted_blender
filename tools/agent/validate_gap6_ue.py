@@ -8,7 +8,7 @@ with any Python 3.11+ that has numpy, alone (no Blender test suite, validation, 
 Unreal at the same time: Unreal takes 10-20 GB)::
 
     python3 tools/agent/validate_gap6_ue.py [--only gym] [--only perf] [--only polish] [--only roundtrip]
-        [--out DIR] [--project DIR]
+        [--only cloth] [--out DIR] [--project DIR]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -51,6 +51,18 @@ tier's budgets is recorded with the numbers: it judges the asset, not the run.
 ``<out>/roundtrip/lyra``, its import script written afresh as for the strip: it builds her
 ragdoll through the plugin) through ``roundtrip.run``. It must find no mismatch, and her physics
 asset must read back every body and joint of her ragdoll JSON (12 and 11).
+
+``cloth`` (Task 158): the plugin built and its automation tests run (the ``roundtrip`` case's,
+``BlenderAgent.Cloth.Build`` and ``BlenderAgent.AnimGraph.PostProcess``), then Lyra's copy
+(``<out>/cloth/lyra``) with her coat as cloth: the installed build opens its ``lyra.blend``, pins
+every vertex of her mesh no coat spring bone weighs (``CLOTH_GROUPS``), makes the coat's mask
+(``agent.rig.cloth_mask``, ``CLOTH_MAX_DISTANCE``) and writes her cloth JSON (``export_cloth``:
+her one slot, ``CLOTH_MATERIAL``, at ``CLOTH_PRESET``), names it in the manifest and writes the
+import script afresh: it binds the cloth and gives her mesh the post-process Anim Blueprint that
+runs her springs. Through ``roundtrip.run`` it must find no mismatch (each vertex's max distance
+and backstop within 1e-3 of the JSON's), the cloth must be bound to her slot's section at LOD 0
+with vertices free to move, the post-process Anim Blueprint set, and in a 2 s play of her slash
+each hair spring's tip must move over ``HAIR_MOTION`` cm from where it is without the springs.
 """
 
 from __future__ import annotations
@@ -554,6 +566,28 @@ def judge_ragdoll(step: gap5.Step, result: Mapping[str, Any], record: Mapping[st
     _ = step.need(joints == want_joints, f"{joints} joints read back, not the JSON's {want_joints}")
 
 
+def _lyra_case(folder: Path, main: str, tag: str, *, blend: bool = False) -> tuple[Path, list[dict[str, Any]], Path, int]:
+    """Gap list 5's Lyra export (``STRIP_SOURCE``) copied afresh to ``folder``/lyra, then the
+    Blender script ``main`` run on the copy's manifest by the installed build (on the copy's
+    ``lyra.blend`` when ``blend``): the copy, the JSON of each line it printed starting ``tag``,
+    its log (``folder``/<name>_case.log) and its exit code."""
+    lyra = folder / "lyra"
+    if lyra.exists():
+        shutil.rmtree(lyra)
+    folder.mkdir(parents=True, exist_ok=True)
+    _ = shutil.copytree(STRIP_SOURCE, lyra)
+    script = folder / f"{folder.name}_case.py"
+    _ = script.write_text(main.replace("@MODULES@", repr(str(gap5.MODULES))), encoding="utf-8")
+    line = [str(gap5.BLENDER), "--background", "--factory-startup", *([str(lyra / "lyra.blend")] if blend else []),
+            "--python-exit-code", "1", "--python", str(script), "--", str(lyra / "manifest.json")]
+    done = subprocess.run(line, capture_output=True, text=True, timeout=ROUNDTRIP_BLENDER_TIMEOUT, check=False)
+    log = folder / f"{folder.name}_case.log"
+    _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+    printed = [cast(dict[str, Any], json.loads(text[len(tag):])) for text in done.stdout.splitlines()
+               if text.startswith(tag)]
+    return lyra, printed, log, done.returncode
+
+
 def roundtrip_check(out: Path, project: Path) -> list[gap5.Step]:
     """The plugin's automation tests, then Lyra's copy through ``roundtrip.run`` (module notes)."""
     with gpu.lock("unreal"):
@@ -563,22 +597,8 @@ def roundtrip_check(out: Path, project: Path) -> list[gap5.Step]:
             return steps
         step = gap5.Step("lyra")
         steps.append(step)
-        folder = out / "roundtrip"
-        lyra = folder / "lyra"
-        if lyra.exists():
-            shutil.rmtree(lyra)
-        folder.mkdir(parents=True, exist_ok=True)
-        _ = shutil.copytree(STRIP_SOURCE, lyra)
-        script = folder / "roundtrip_case.py"
-        _ = script.write_text(_ROUNDTRIP_MAIN.replace("@MODULES@", repr(str(gap5.MODULES))), encoding="utf-8")
-        line = [str(gap5.BLENDER), "--background", "--factory-startup", "--python-exit-code", "1", "--python",
-                str(script), "--", str(lyra / "manifest.json")]
-        done = subprocess.run(line, capture_output=True, text=True, timeout=ROUNDTRIP_BLENDER_TIMEOUT, check=False)
-        log = folder / "roundtrip_case.log"
-        _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
-        printed = [json.loads(text[len("AGENT_SCRIPT "):]) for text in done.stdout.splitlines()
-                   if text.startswith("AGENT_SCRIPT ")]
-        if not step.need(done.returncode == 0 and len(printed) == 1 and bool(printed[0].get("physics")),
+        lyra, printed, log, code = _lyra_case(out / "roundtrip", _ROUNDTRIP_MAIN, "AGENT_SCRIPT ")
+        if not step.need(code == 0 and len(printed) == 1 and bool(printed[0].get("physics")),
                          f"the import script was not written, or Lyra has no ragdoll (see {log})"):
             step.end()
             return steps
@@ -594,7 +614,132 @@ def roundtrip_check(out: Path, project: Path) -> list[gap5.Step]:
     return steps
 
 
-CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"gym": gym_check, "perf": perf_check,
+#: The plugin's automation tests the ``cloth`` case runs: the ``roundtrip`` case's and G64's.
+CLOTH_TESTS = (*RAGDOLL_TESTS, "Cloth.Build", "AnimGraph.PostProcess")
+#: Lyra's coat as cloth: the vertex groups (by prefix: her coat's spring bones) whose vertices
+#: are free, every other vertex of her mesh pinned; her one slot, the cloth's; its preset; and the
+#: max distance at the coat's tails (metres).
+CLOTH_GROUPS = "coat_"
+CLOTH_MATERIAL = "AgentToon_SK_Lyra"
+CLOTH_PRESET = "coat"
+CLOTH_MAX_DISTANCE = 0.15
+#: Centimetres each hair spring's tip must move over in the post-process play.
+HAIR_MOTION = 1.0
+
+#: Blender side of ``cloth``: on Lyra's copied lyra.blend, her coat's cloth JSON and the import
+#: script written afresh (module notes). Her manifest is the argument after --.
+_CLOTH_MAIN = """
+import json
+import sys
+from pathlib import Path
+sys.path[:0] = [@MODULES@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+import bpy
+from agent.export._unreal import unreal_script
+from agent.rig import physics
+manifest = Path(sys.argv[sys.argv.index("--") + 1])
+folder = manifest.parent
+data = json.loads(manifest.read_text(encoding="utf-8"))
+lyra = bpy.data.objects[data["files"][0]["meshes"][0]["object"]]
+coat = {group.index for group in lyra.vertex_groups if group.name.startswith(@GROUPS@)}
+held = [v.index for v in lyra.data.vertices if not any(g.group in coat and g.weight > 0.0 for g in v.groups)]
+lyra.vertex_groups.new(name="cloth_pinned").add(held, 1.0, "REPLACE")
+physics.cloth_mask(lyra, pinned_group="cloth_pinned", max_distance=@MAX_DISTANCE@)
+cloth = physics.export_cloth([lyra], str(folder / "Lyra.cloth.json"), cloths={@MATERIAL@: @PRESET@})
+data["cloth"] = "Lyra.cloth.json"
+manifest.write_text(json.dumps(data, indent=1), encoding="utf-8")
+contract = json.loads((folder / data["toon"]).read_text(encoding="utf-8")) if data.get("toon") else None
+events = {a["events"]: json.loads((folder / a["events"]).read_text(encoding="utf-8"))
+          for a in data["animations"] if a.get("events")}
+(folder / data["script"]).write_text(unreal_script(data, str(folder), toon=contract, events=events), encoding="utf-8")
+values = cloth["cloths"][0]["max_distance"]
+print("AGENT_CLOTH " + json.dumps({"cloth": data["cloth"], "springs": data.get("springs"), "points": len(values),
+                                   "pinned": len(held), "free": sum(1 for value in values if value > 0.0)}))
+"""
+
+
+def _distances(item: Mapping[str, Any]) -> list[float]:
+    """A cloth readback's max distances (centimetres), none when it has none."""
+    return cast(list[float], item.get("max_distance") or [])
+
+
+def judge_cloth(step: gap5.Step, result: Mapping[str, Any], record: Mapping[str, Any], cloth: Mapping[str, Any],
+                springs: Mapping[str, Any]) -> None:
+    """``roundtrip.run``'s ``result`` on Lyra with her coat as cloth: no mismatch (its compare holds
+    each cloth's vertices and masks to the JSON's within ``roundtrip.CLOTH_TOLERANCE``); each cloth
+    of her cloth JSON (``cloth``) bound to a section of its slot at its LOD in the readback
+    (``record``), some vertex of it free; the post-process Anim Blueprint set; and the tip (last
+    bone) of each of her hair springs (``springs``' chains named ``hair*``) moved over
+    ``HAIR_MOTION`` cm in the play. What was read back is recorded."""
+    held = cast(list[dict[str, Any]], record.get("cloth") or [])
+    step.found.update({"path": result.get("path"), "mismatches": result.get("mismatches"), "notes": result.get("notes"),
+                       "cloth": [{"material": item.get("material"), "lod": item.get("lod"), "section": item.get("section"),
+                                  "vertices": len(item.get("vertices") or []),
+                                  "free": sum(1 for value in _distances(item) if value > 0.0),
+                                  "max_distance": max(_distances(item), default=0.0)} for item in held]})
+    _ = step.need(bool(result.get("passed")) and not result.get("mismatches"),
+                  f"mismatches: {[m.get('field') for m in cast(list[dict[str, Any]], result.get('mismatches') or [])]}")
+    for entry in cast(list[dict[str, Any]], cloth.get("cloths") or []):
+        material = str(entry.get("material"))
+        bound = [item for item in held if item.get("material") is not None
+                 and roundtrip.slot_key(item["material"]) == roundtrip.slot_key(material)
+                 and item.get("lod") == entry.get("lod") and isinstance(item.get("section"), int) and item["section"] >= 0]
+        if step.need(bool(bound), f"no cloth was bound to a section of {material} at LOD {entry.get('lod')}"):
+            _ = step.need(any(value > 0.0 for item in bound for value in _distances(item)),
+                          f"every vertex of {material}'s cloth is pinned: none is free to move")
+    play = cast(dict[str, Any] | None, record.get("post_process"))
+    blueprint = play.get("blueprint") if play else None
+    step.found.update({"blueprint": blueprint, "animation": play.get("animation") if play else None})
+    if not step.need(bool(blueprint), "no post-process Anim Blueprint was read back on her mesh"):
+        return
+    motion = cast(dict[str, Any], (play or {}).get("motion") or {})
+    tips = [str(chain["bones"][-1]) for chain in cast(list[dict[str, Any]], springs.get("springs") or [])
+            if str(chain.get("name", "")).startswith("hair") and chain.get("bones")]
+    step.found["hair"] = {tip: motion.get(tip) for tip in tips}
+    if not step.need(bool(tips), "her springs have no hair chain to judge the play by"):
+        return
+    for tip in tips:
+        moved = motion.get(tip)
+        if not isinstance(moved, (int, float)):
+            _ = step.need(False, f"{tip} was not measured in the play")
+        else:
+            _ = step.need(moved > HAIR_MOTION, f"{tip} moved {moved:.3f} cm in the play, not over {HAIR_MOTION} cm")
+
+
+def cloth_check(out: Path, project: Path) -> list[gap5.Step]:
+    """The plugin's automation tests, then Lyra's copy with her coat as cloth through
+    ``roundtrip.run`` (module notes)."""
+    with gpu.lock("unreal"):
+        gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (the gym's courtesy to the critic, the same worker)
+        steps, project_file = gap5.build_and_test(project, "BlenderAgent", CLOTH_TESTS)
+        if project_file is None:
+            return steps
+        step = gap5.Step("lyra")
+        steps.append(step)
+        main = (_CLOTH_MAIN.replace("@GROUPS@", repr(CLOTH_GROUPS)).replace("@MAX_DISTANCE@", repr(CLOTH_MAX_DISTANCE))
+                .replace("@MATERIAL@", repr(CLOTH_MATERIAL)).replace("@PRESET@", repr(CLOTH_PRESET)))
+        lyra, printed, log, code = _lyra_case(out / "cloth", main, "AGENT_CLOTH ", blend=True)
+        if not step.need(code == 0 and len(printed) == 1 and bool(printed[0].get("springs")),
+                         f"her cloth JSON or import script was not written, or she has no springs (see {log})"):
+            step.end()
+            return steps
+        made = printed[0]
+        step.found.update({"points": made.get("points"), "pinned": made.get("pinned"), "free_points": made.get("free")})
+        cloth = json.loads((lyra / str(made["cloth"])).read_text(encoding="utf-8"))
+        springs = json.loads((lyra / str(made["springs"])).read_text(encoding="utf-8"))
+        try:
+            result = roundtrip.run(str(lyra / "manifest.json"), project=project)
+        except (RuntimeError, ValueError) as ex:
+            _ = step.need(False, f"roundtrip.run failed: {ex}")
+        else:
+            record = json.loads(Path(str(result["path"])).read_text(encoding="utf-8"))
+            judge_cloth(step, result, record, cloth, springs)
+        step.end()
+    return steps
+
+
+CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"cloth": cloth_check, "gym": gym_check, "perf": perf_check,
                                                               "polish": polish_check, "roundtrip": roundtrip_check}
 
 

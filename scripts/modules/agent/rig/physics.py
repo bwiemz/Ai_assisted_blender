@@ -9,7 +9,7 @@ Ragdolls and cloth for game engines: collision bodies fitted to a skinned charac
 de Leva's segment masses (``ragdoll``), the joints between them with their limits
 (``joint_limits``), a cloth's max-distance mask (``cloth_mask``), and all of it as JSON in an
 engine's axes and units (``export_physics``, which ``agent.export.export_asset(physics=True)``
-writes beside the asset).
+writes beside the asset; ``export_cloth``, which ``export_asset(cloth=...)`` writes).
 
 Bodies and joints live on the armature object, as JSON in ``armature["agent_ragdoll"]`` and
 ``armature["agent_ragdoll_joints"]``.
@@ -31,6 +31,7 @@ import numpy.typing as npt
 from mathutils import Vector
 
 from .._numbers import finite, number, shown
+from .._outline import OUTLINE_MODIFIER
 from .._result import returns
 from ..export.engines import EXPORT_SETTINGS, to_engine
 from ..mocap.character import (
@@ -44,11 +45,13 @@ from ..mocap.physics import SEGMENT_MASS
 from .springbone import _part_weights  # pyright: ignore[reportPrivateUsage]
 
 __all__ = (
+    "CLOTH_PRESETS",
     "KINDS",
     "SHAPES",
     "Body",
     "Joint",
     "cloth_mask",
+    "export_cloth",
     "export_physics",
     "joint_limits",
     "ragdoll",
@@ -60,6 +63,8 @@ Array = npt.NDArray[np.float64]
 SHAPES: tuple[str, ...] = ("CAPSULE", "BOX")
 #: A joint's kinds.
 KINDS: tuple[str, ...] = ("HINGE", "CONE", "LOCKED")
+#: The cloths an engine has settings for (stiffness, damping, gravity: the engine's own).
+CLOTH_PRESETS: tuple[str, ...] = ("skirt", "coat", "scarf")
 
 _BODIES = "agent_ragdoll"
 _JOINTS = "agent_ragdoll_joints"
@@ -673,3 +678,114 @@ def cloth_mask(
         colours.default_color_name = default
     data.update()
     return attribute
+
+
+def _cloth_part(obj: bpy.types.Object, material: str, attribute: str) -> tuple[Array, Array] | None:
+    """The world positions (metres) at rest and mask values of ``obj``'s vertices on faces of
+    ``material``, as the exporter writes the mesh (its modifiers, not its skinning or a toon outline
+    shell); None when no face has it."""
+    paused = [m for m in obj.modifiers if m.show_viewport
+              and (isinstance(m, bpy.types.ArmatureModifier) or m.name == OUTLINE_MODIFIER)]
+    for modifier in paused:
+        modifier.show_viewport = False
+    try:
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+        assert mesh is not None
+        try:
+            slots = [i for i, slot in enumerate(obj.material_slots)
+                     if slot.material is not None and slot.material.name == material]
+            indices = np.zeros(len(mesh.polygons), dtype=np.int64)
+            mesh.polygons.foreach_get("material_index", indices)
+            faces = np.flatnonzero(np.isin(indices, slots))
+            if len(faces) == 0:
+                return None
+            found = mesh.attributes.get(attribute)
+            if found is None or (found.domain, found.data_type) != ('POINT', 'FLOAT'):
+                raise ValueError(f"cloths: {obj.name!r} has faces of {material!r} but no point float attribute "
+                                 f"{attribute!r}; make its mask with agent.rig.physics.cloth_mask")
+            counts = np.zeros(len(mesh.polygons), dtype=np.int64)
+            mesh.polygons.foreach_get("loop_total", counts)
+            starts = np.zeros(len(mesh.polygons), dtype=np.int64)
+            mesh.polygons.foreach_get("loop_start", starts)
+            corners = np.zeros(len(mesh.loops), dtype=np.int64)
+            mesh.loops.foreach_get("vertex_index", corners)
+            used = np.unique(np.concatenate([corners[starts[f]:starts[f] + counts[f]] for f in faces]))
+            local = np.zeros(len(mesh.vertices) * 3)
+            mesh.vertices.foreach_get("co", local)
+            values = np.zeros(len(mesh.vertices))
+            cast(bpy.types.FloatAttribute, found).data.foreach_get("value", values)
+        finally:
+            evaluated.to_mesh_clear()
+    finally:
+        for modifier in paused:
+            modifier.show_viewport = True
+    matrix = np.array(obj.matrix_world)
+    world = local.reshape(-1, 3)[used] @ matrix[:3, :3].T + matrix[:3, 3]
+    return world, values[used]
+
+
+@returns("format", "version", "target", "cloths",
+         nested={"cloths": ("material", "preset", "lod", "points", "max_distance", "backstop")})
+def export_cloth(
+    objects: Sequence[bpy.types.Object],
+    filepath: str | None,
+    *,
+    cloths: Mapping[str, str],
+    attribute: str = "cloth_max_distance",
+    target: str = "UE5",
+) -> dict[str, Any]:
+    """
+    The cloths of ``objects`` as JSON, written to ``filepath`` unless it is None, and the same
+    data. Each cloth is the vertices of the faces of one material (``cloths`` maps a material's
+    name to its preset, one of ``CLOTH_PRESETS``): Unreal binds a cloth to the mesh section of
+    that material, at LOD 0. For each vertex: its position at rest in ``target``'s axes and
+    units (``agent.export.to_engine``: Unreal's component space, centimetres), as the exporter
+    writes the mesh, its modifiers but not its skinning or toon outline shell; its max distance (``cloth_mask``'s
+    ``attribute``, times ``per_meter``); and its backstop, a sphere of the same radius behind the
+    vertex, touching its rest position, so the cloth swings out from the body and never into it.
+
+    :param target: ``UE5``: the only engine whose import builds cloth from this file.
+    :raises TypeError: For an object that is not a mesh, or ``cloths`` not a mapping of names.
+    :raises ValueError: For no cloths, an unknown preset or target, a material no face of
+        ``objects`` has, or an object with faces of a cloth's material but no ``attribute``.
+    """
+    if not isinstance(cast(object, target), str) or target.upper() != "UE5":
+        raise ValueError(f"target must be UE5 (the only engine that builds cloth from this file), not {shown(target)}")
+    target = target.upper()
+    if not isinstance(cast(object, objects), Sequence) or not all(
+            isinstance(o, bpy.types.Object) and isinstance(o.data, bpy.types.Mesh) for o in objects):  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
+        raise TypeError(f"objects must be mesh objects, not {shown(objects)}")
+    if not isinstance(cast(object, cloths), Mapping) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in cast(Mapping[object, object], cloths).items()):
+        raise TypeError(f"cloths must map material names to presets, not {shown(cloths)}")
+    if not cloths:
+        raise ValueError("cloths must name at least one material")
+    for material, preset in cloths.items():
+        if preset not in CLOTH_PRESETS:
+            raise ValueError(f"cloths: {material!r}'s preset must be one of {', '.join(CLOTH_PRESETS)}, not {preset!r}")
+    if not isinstance(cast(object, attribute), str):  # MCP callers send any JSON type
+        raise TypeError(f"attribute must be a name, not {shown(attribute)}")
+    if filepath is not None and not isinstance(cast(object, filepath), (str, Path)):  # MCP callers send any JSON type
+        raise TypeError(f"filepath must be a path or None, not {shown(filepath)}")
+    engine = to_engine(target)
+    per_meter = float(EXPORT_SETTINGS[target]["per_meter"])
+    out: list[dict[str, Any]] = []
+    for material, preset in cloths.items():
+        parts = [part for part in (_cloth_part(o, material, attribute) for o in objects) if part is not None]
+        if not parts:
+            raise ValueError(f"cloths: no face of {', '.join(repr(o.name) for o in objects)} has material {material!r}")
+        world = np.concatenate([p for p, _ in parts])
+        values = np.concatenate([v for _, v in parts]) * per_meter
+        distances = [float(v) for v in values]
+        if not all(finite(v) and v >= 0.0 for v in distances):
+            raise ValueError(f"cloths: {material!r}'s {attribute!r} holds a value that is not a distance (0 or more)")
+        out.append({"material": material, "preset": preset, "lod": 0,
+                    "points": [[float(c) for c in point] for point in world @ engine.T],
+                    "max_distance": distances, "backstop": list(distances)})
+    data: dict[str, Any] = {"format": "agent.cloth", "version": 1, "target": target, "cloths": out}
+    if filepath is not None:
+        _ = Path(filepath).write_text(json.dumps(data), encoding="utf-8")
+    return data
+
