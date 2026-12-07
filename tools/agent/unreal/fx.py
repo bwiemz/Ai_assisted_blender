@@ -52,7 +52,9 @@ kind's class); for a VAT ``mesh`` and ``material`` (the renderer draws the impor
 instance) and ``parameters`` (the instance's parent, values and textures as planned); for a
 flipbook ``material`` and ``parameters`` likewise and ``sub_images`` (the renderer's grid, the
 sheet's columns and rows); for a trail ``points`` (each of its three arrays holds every point);
-``shots`` (one a time) and ``shot.<i>`` (each lit shot draws at least ``MIN_COVERED`` pixels:
+``inputs`` (every module input the plan sets reads back as planned: a value's fields, an enum's
+entry, a dynamic input's script, a data interface's arrays; an input that cannot be read back,
+such as an HLSL expression, fails); ``shots`` (one a time) and ``shot.<i>`` (each lit shot draws at least ``MIN_COVERED`` pixels:
 pixels whose lightness is more than ``LIT_LEVEL`` from the background's, the median of the shot's
 border, since the stage's empty background is a grey, not black);
 and inside Blender a VAT's ``silhouette.<i>``.
@@ -192,6 +194,15 @@ def _load(value: object) -> tuple[Path, dict[str, Any]]:
     return path, cast(dict[str, Any], data)
 
 
+def _beside(path: Path, name: object, what: str) -> Path:
+    """The file ``name`` names beside ``path`` (a bare file name, as exports write them), refused
+    (naming ``manifest``) when it names another folder or no file: the import script runs inside
+    Unreal."""
+    if not isinstance(name, str) or not name or Path(name).name != name or not (path.parent / name).is_file():
+        raise ValueError(f"manifest: {path}'s {what} {name!r} is not beside it")
+    return path.parent / name
+
+
 def _count(data: Mapping[str, Any], key: str, what: str) -> int:
     value = data.get(key)
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -260,7 +271,8 @@ def _vat_plan(path: Path, manifest: Mapping[str, Any]) -> dict[str, Any]:
     files = _mapping(manifest.get("vat"))
     if not isinstance(files.get("file"), str):
         raise ValueError(f"manifest: {path} has no VAT: export the export_vat mesh with vat=True")  # noqa: TRY004  (a bad file)
-    vat_path, vat = _load(path.parent / str(files["file"]))
+    script = _beside(path, manifest["script"], "import script")
+    vat_path, vat = _load(_beside(path, files["file"], "VAT"))
     if vat.get("format") != VAT_FORMAT or vat.get("version") != 1 or vat.get("target") != "UE5":
         raise ValueError(f"manifest: {vat_path} is no UE5 {VAT_FORMAT} manifest (version 1)")
     what = f"the VAT {vat_path.name}"
@@ -312,7 +324,7 @@ def _vat_plan(path: Path, manifest: Mapping[str, Any]) -> dict[str, Any]:
     return {"name": name, "folder": None, "frames": shot, "times": [(f + 0.5) / fps for f in shot],
             "seconds": seconds, "fps": fps, "edits": edits,
             "framing": _sphere(rest_low + moved.min(axis=0), rest_high + moved.max(axis=0)),
-            "import": {"script": str(path.parent / str(manifest["script"])), "manifest": str(path)},
+            "import": {"script": str(script), "manifest": str(path)},
             "material": {"parent": VAT_MASTER, "name": f"MI_{name}_VAT",
                          "scalars": {"FrameCount": frames, "Height": height, "RowsPerFrame": rows, "VATUV": channel,
                                      "Frame": -1.0, "Mask": 0.0},
@@ -625,6 +637,79 @@ def _kind_checks(record: Mapping[str, Any], planned: Mapping[str, Any], emitter:
     return [_check("points", counts, want, all(count == want for count in counts.values()))]
 
 
+def _read_input(emitters: Sequence[Mapping[str, Any]], edit: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The input an ``input`` edit sets, as read back: its emitter's script's module's input, then
+    each further name in the one before's ``chain``; None when any is missing."""
+    found = [e for e in emitters if e.get("name") == edit.get("emitter")]
+    modules = [_mapping(m) for m in _list(_mapping(found[0].get("scripts")).get(str(edit.get("script"))))] if found else []
+    named = [m for m in modules if m.get("module") == edit.get("module")]
+    items = _list(named[0].get("inputs")) if named else []
+    item: Mapping[str, Any] | None = None
+    for name in _list(edit.get("input")):
+        matches = [_mapping(i) for i in items if _mapping(i).get("name") == name]
+        if not matches:
+            return None
+        item = matches[0]
+        items = _list(item.get("chain"))
+    return item
+
+
+def _same(got: object, want: object) -> bool:
+    """Whether ``got`` (read back) is ``want`` (planned): numbers within ``PARAMETER_TOLERANCE`` of
+    their size, a mapping's planned keys in any case, lists item by item, anything else equal."""
+    if isinstance(want, Mapping):
+        planned = cast(Mapping[str, object], want)
+        return isinstance(got, Mapping) and all(_same(_field(cast(object, got), str(key)), item)
+                                               for key, item in planned.items())
+    if isinstance(want, list):
+        wanted, items = cast(list[object], want), _list(got)
+        return isinstance(got, list) and len(items) == len(wanted) and all(
+            _same(g, w) for g, w in zip(items, wanted, strict=True))
+    if isinstance(want, (int, float)) and not isinstance(want, bool):
+        number = _number(got)
+        return number is not None and abs(number - float(want)) <= PARAMETER_TOLERANCE * max(1.0, abs(float(want)))
+    return got == want
+
+
+def _as_planned(read: Mapping[str, Any], edit: Mapping[str, Any]) -> bool:
+    """Whether an input read back holds what its edit set: a value of fields, an enum entry (by
+    name or display name), a dynamic input's script, a data interface's properties or a linked
+    parameter. Anything else (an HLSL expression) is not read back here, so it is not as planned."""
+    value = _mapping(read.get("value"))
+    kind, data = str(value.get("kind") or ""), _mapping(value.get("data"))
+    if "dynamic" in edit:
+        asset = str(data.get("DynamicInputAsset") or "")
+        quoted = asset.split("'")[1] if asset.count("'") == 2 else asset
+        return kind.endswith("_DynamicInput") and edit["dynamic"] == quoted
+    if "data_interface" in edit:
+        text = data.get("PropertyValues")
+        try:
+            held = cast(object, json.loads(text)) if isinstance(text, str) else None
+        except json.JSONDecodeError:
+            held = None
+        return kind.endswith("_DataInterface") and _same(held, edit["data_interface"])
+    if "linked" in edit:
+        return _field(data.get("LinkedVariable"), "Name") == edit["linked"]
+    want = edit.get("value")
+    if isinstance(want, str):
+        entry = str(data.get("EnumName") or "").rsplit("::", 1)[-1]
+        return kind.endswith("_Enum") and want in (data.get("DisplayName"), entry)
+    return want is not None and _same(data, want)
+
+
+def _input_checks(planned: Mapping[str, Any], emitters: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Every input the plan sets reads back as planned (Unreal may keep an input's old value
+    without an error: a value of fields with a field it lacks, say)."""
+    wrong: list[str] = []
+    for edit in map(_mapping, _list(planned.get("edits"))):
+        if edit.get("op") != "input":
+            continue
+        read = _read_input(emitters, edit)
+        if read is None or not _as_planned(read, edit):
+            wrong.append(f"{edit.get('module')}: {' > '.join(str(n) for n in _list(edit.get('input')))}")
+    return [_check("inputs", wrong or "as planned", "as planned", not wrong)]
+
+
 def evaluate(record: Mapping[str, Any], planned: Mapping[str, Any]) -> dict[str, Any]:
     """
     ``fx_ue.py``'s record of a system ``plan`` planned, judged (module notes): ``passed`` and
@@ -646,6 +731,7 @@ def evaluate(record: Mapping[str, Any], planned: Mapping[str, Any]) -> dict[str,
     classes = [r.get("class") for r in renderers]
     checks.append(_check("renderer", classes, [planned.get("renderer")], classes == [planned.get("renderer")]))
     checks += _kind_checks(record, planned, emitter, _mapping(renderers[0].get("properties")) if renderers else {})
+    checks += _input_checks(planned, emitters)
     shots = [_mapping(s) for s in _list(record.get("shots"))]
     times = _list(planned.get("times"))
     checks.append(_check("shots", len(shots), len(times), len(shots) == len(times)))
@@ -739,8 +825,9 @@ def build(kind: str, manifest: str | Path, *, name: str | None = None, project: 
     """
     Make ``NS_<name>`` in Unreal from an effect's file and shoot it (module notes), in one
     headless editor run, judged (``evaluate``); a VAT's silhouettes too inside Blender, with the
-    file it came from open. Arguments are refused before Unreal starts. A system that does not
-    compile leaves the last ``NS_<name>`` as it was.
+    file it came from open. Arguments are refused before Unreal starts. ``NS_<name>`` is made
+    afresh: the last one is deleted first, and a system that does not compile is not saved, so a
+    failed build leaves no ``NS_<name>``, not even the last one.
 
     :param kind: One of ``KINDS``.
     :param manifest: The effect's file (``plan``).

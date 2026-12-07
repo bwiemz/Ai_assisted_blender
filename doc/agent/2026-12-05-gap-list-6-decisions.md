@@ -263,3 +263,14 @@ The masters `M_AgentVAT` and `M_AgentFlipbook` are made by `build_toon_master.py
 - `M_AgentFlipbook` is translucent and unlit: a SubUV sample of the sheet times the particle colour.
 
 The VAT's silhouettes are judged inside Blender only: the reference is Blender's drawing of `decode_vat`'s positions, so `fx.build` run outside Blender reports the Unreal checks and no IoU.
+
+After the review:
+- `fx.build` reads only files beside the manifest: the import script it runs in Unreal and the VAT file must be named there plainly, with no folders.
+- `fx.evaluate` checks every input the plan sets (`inputs`). Each is read back by `ReadFxSystem` and compared with the plan:
+  - a value's fields, within `PARAMETER_TOLERANCE`;
+  - an enum's entry, by its name or display name;
+  - a dynamic input's script;
+  - a data interface's arrays, read from its properties' JSON, keys in any case.
+
+  An input it cannot read back (an HLSL expression) fails the check.
+- `EditFxSystem` refuses a local value that does not name every field of its type, and names the ones missing. Unreal's JSON converter skips a field it is not given, so a misspelt `{"Valu": 0.5}` left the input as it was. Its own strict mode refuses that value too, but logs an engine error that fails any automation test running the edit.

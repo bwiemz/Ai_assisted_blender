@@ -196,10 +196,28 @@ bool SetInput(UNiagaraSystem* System, const TSharedPtr<FJsonObject>& Edit, FNiag
 				*Topology.Name.ToString(), *Topology.Type.GetName()));
 			return false;
 		}
-		Value.InitializeAs(Struct);
-		if (!FJsonObjectConverter::JsonObjectToUStruct(Object->ToSharedRef(), Struct, Value.GetMutableMemory()))
+		// Every field of the type must be named (in any case, as the converter matches them), else a
+		// misspelt one would leave the input as it was. Checked here, so the refusal names the field.
+		TArray<FString> Missing;
+		for (TFieldIterator<FProperty> Field(Struct); Field; ++Field)
 		{
-			Errors.Add(FString::Printf(TEXT("the value is no %s"), *Struct->GetName()));
+			const FString Name = Struct->GetAuthoredNameForField(*Field);
+			if (!(*Object)->HasField(Name))
+			{
+				Missing.Add(Name);
+			}
+		}
+		if (!Missing.IsEmpty())
+		{
+			Errors.Add(FString::Printf(TEXT("the value is no %s: it names no %s (name every one of its fields)"),
+				*Struct->GetName(), *FString::Join(Missing, TEXT(", "))));
+			return false;
+		}
+		Value.InitializeAs(Struct);
+		if (!FJsonObjectConverter::JsonObjectToUStruct(Object->ToSharedRef(), Struct, Value.GetMutableMemory(), 0, 0,
+				/*bStrictMode=*/true))
+		{
+			Errors.Add(FString::Printf(TEXT("the value is no %s (name every one of its fields)"), *Struct->GetName()));
 			return false;
 		}
 	}

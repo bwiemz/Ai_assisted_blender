@@ -122,14 +122,61 @@ def trail_file(folder: Path, name: str = "Slash", **changes: Any) -> Path:
     return path
 
 
-def chain_input(name: str, array: str, values: list[Any]) -> dict[str, Any]:
-    """A spawn input set to an array dynamic input, as ``ReadFxSystem`` reads it back."""
-    return {"name": name, "type": "Vector3f", "visible": True, "editable": True, "dynamic": True, "static_switch": False,
-            "value": {"kind": "NiagaraExt_StackInputData_DynamicInput", "data": {}},
-            "chain": [{"name": array, "type": "NiagaraDataInterfaceArrayFloat3", "visible": True, "editable": True,
-                       "static_switch": False,
-                       "value": {"kind": "NiagaraExt_StackInputData_DataInterface",
-                                 "data": {"PropertyValues": json.dumps({"FloatData": values})}}}]}
+def lowered(item: object) -> object:
+    """A data interface's array item as read back: a vector's keys in lower case."""
+    if isinstance(item, dict):
+        return {str(k).lower(): v for k, v in cast(dict[str, object], item).items()}
+    return item
+
+
+def read_value(edit: dict[str, Any]) -> dict[str, Any]:
+    """An input edit's value as ``ReadFxSystem`` reads it back in 5.9 (its kinds and fields; a data
+    interface's vectors with lower-case keys, beside its other properties)."""
+    if "dynamic" in edit:
+        return {"kind": "NiagaraExt_StackInputData_DynamicInput",
+                "data": {"DynamicInputAsset": f"/Script/Niagara.NiagaraScript'{edit['dynamic']}'"}}
+    if "data_interface" in edit:
+        arrays: dict[str, list[object]] = edit["data_interface"]
+        held = {key: [lowered(item) for item in items] for key, items in arrays.items()}
+        return {"kind": "NiagaraExt_StackInputData_DataInterface",
+                "data": {"PropertyValues": json.dumps({**held, "GpuSyncMode": "SyncCpuToGpu", "MaxElements": 0})}}
+    if isinstance(edit["value"], str):
+        return {"kind": "NiagaraExt_StackInputData_Enum",
+                "data": {"Enum": "/Script/Engine.UserDefinedEnum'/Niagara/Enums/E.E'", "EnumName": "E::NewEnumerator1",
+                         "DisplayName": edit["value"]}}
+    return {"kind": "NiagaraFloat", "data": dict(edit["value"])}
+
+
+def read_scripts(planned: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """An emitter's scripts as ``ReadFxSystem`` reads them back, holding every input the plan sets
+    (a dynamic input's own inputs in its ``chain``)."""
+    scripts: dict[str, list[dict[str, Any]]] = {
+        name: [] for name in ("EmitterSpawnScript", "EmitterUpdateScript", "ParticleSpawnScript", "ParticleUpdateScript")}
+    for edit in planned["edits"]:
+        if edit["op"] != "input":
+            continue
+        modules = scripts[edit["script"]]
+        found = [m for m in modules if m["module"] == edit["module"]]
+        module: dict[str, Any] = found[0] if found else {"module": edit["module"], "enabled": True, "inputs": []}
+        if not found:
+            modules.append(module)
+        items: list[dict[str, Any]] = module["inputs"]
+        for name in edit["input"][:-1]:
+            items = next(i for i in items if i["name"] == name).setdefault("chain", [])
+        items.append({"name": edit["input"][-1], "visible": True, "editable": True, "dynamic": "dynamic" in edit,
+                      "static_switch": False, "value": read_value(edit)})
+    return scripts
+
+
+def read_input(found: dict[str, Any], script: str, module: str, *names: str) -> dict[str, Any]:
+    """In a record's readback, the input ``names`` (a dynamic input's own inputs after it)."""
+    modules = found["readback"]["emitters"][0]["scripts"][script]
+    items = next(m for m in modules if m["module"] == module)["inputs"]
+    item: dict[str, Any] = {}
+    for name in names:
+        item = next(i for i in items if i["name"] == name)
+        items = item.get("chain", [])
+    return item
 
 
 def record(planned: dict[str, Any], folder: Path, **changes: Any) -> dict[str, Any]:
@@ -137,7 +184,6 @@ def record(planned: dict[str, Any], folder: Path, **changes: Any) -> dict[str, A
     kind, emitter = planned["kind"], planned["emitter"]
     renderer: dict[str, Any] = {"index": 0, "class": planned["renderer"], "properties": {}}
     material_path = f"{planned['folder'] or '/Game/Flag'}/{planned['material']['name']}" if planned["material"] else None
-    spawn: list[dict[str, Any]] = []
     if kind == "VAT":
         renderer["properties"] = {"Meshes": [{"mesh": {"refPath": "/Game/Flag/Flag_VAT.Flag_VAT"}}],
                                   "bOverrideMaterials": True,
@@ -145,16 +191,9 @@ def record(planned: dict[str, Any], folder: Path, **changes: Any) -> dict[str, A
     elif kind == "FLIPBOOK":
         renderer["properties"] = {"Material": {"refPath": f"{material_path}.x"},
                                   "SubImageSize": {"x": planned["columns"], "y": planned["rows"]}}
-    else:
-        count = planned["points"]
-        spawn = [{"module": "InitializeParticle", "inputs": [
-            chain_input("Position Offset", "Vector Selection Array", [{"x": 0, "y": 0, "z": 0}] * count),
-            chain_input("Ribbon Width", "Float Selection Array", [1.0] * count),
-            chain_input("Ribbon Facing Vector", "Vector Selection Array", [{"x": 1, "y": 0, "z": 0}] * count)]}]
     readback: dict[str, Any] = {"name": planned["system"], "user": [],
                 "emitters": [{"name": emitter, "enabled": True, "sim_target": "CPU",
-                              "scripts": {"EmitterSpawnScript": [], "EmitterUpdateScript": [],
-                                          "ParticleSpawnScript": spawn, "ParticleUpdateScript": []},
+                              "scripts": read_scripts(planned),
                               "renderers": [renderer]}],
                 "compile": {"status": "UpToDate", "compiling": False, "errors": False, "warnings": False, "scripts": []},
                 "errors": []}
@@ -330,6 +369,15 @@ class PlanTest(unittest.TestCase):
             (("VAT", str(gone)), {}, ValueError, "T_Gone_VAT_VATNrm.exr"),
             (("VAT", str(vat_export(folder, "Far", vat_changes={"uv_channel": 4}))), {}, ValueError, "UV channel 4"),
             (("VAT", str(vat_export(folder, "Odd", vat_changes={"frame_count": 0}))), {}, ValueError, "frame_count"),
+            # What the manifest names must be beside it: the import script runs inside Unreal.
+            (("VAT", str(vat_export(folder, "Up", script="../Flag/import_Flag.py"))), {}, ValueError,
+             "manifest: .*script '../Flag/import_Flag.py' is not beside"),
+            (("VAT", str(vat_export(folder, "Abs", script=str(vat.parent / "import_Flag.py")))), {}, ValueError,
+             "script .* is not beside"),
+            (("VAT", str(vat_export(folder, "Lost", script="import_Missing.py"))), {}, ValueError,
+             "script 'import_Missing.py' is not beside"),
+            (("VAT", str(vat_export(folder, "Off", vat={"file": "../Flag/Flag_VAT.vat.json"}))), {}, ValueError,
+             "VAT '../Flag/Flag_VAT.vat.json' is not beside"),
             (("FLIPBOOK", str(vat)), {}, ValueError, "AGENT_FLIPBOOK"),
             (("FLIPBOOK", str(flipbook_file(folder / "f2", image="none.png"))), {}, ValueError, "none.png"),
             (("FLIPBOOK", str(flipbook_file(folder / "f3", columns=0))), {}, ValueError, "columns"),
@@ -367,7 +415,7 @@ class EvaluateTest(unittest.TestCase):
                 self.assertEqual(failed(report), [])
                 self.assertIs(report["passed"], True)
                 names = [check["name"] for check in report["checks"]]
-                for name in ("built", "compiled", "emitter", "renderer", "shot.0", "shot.1", "shot.2"):
+                for name in ("built", "compiled", "emitter", "renderer", "inputs", "shot.0", "shot.1", "shot.2"):
                     self.assertIn(name, names)
                 self.assertIn({"VAT": "parameters", "FLIPBOOK": "sub_images", "TRAIL": "points"}[kind], names)
 
@@ -394,8 +442,30 @@ class EvaluateTest(unittest.TestCase):
         bad["readback"]["emitters"][0]["renderers"][0]["properties"]["SubImageSize"] = {"x": 8, "y": 8}
         self.assertIn("sub_images", failed(fx.evaluate(bad, flip)))
         bad = record(trail, self.folder)
-        bad["readback"]["emitters"][0]["scripts"]["ParticleSpawnScript"][0]["inputs"].pop(1)
+        spawned = bad["readback"]["emitters"][0]["scripts"]["ParticleSpawnScript"][0]["inputs"]
+        spawned.remove(read_input(bad, "ParticleSpawnScript", "InitializeParticle", "Ribbon Width"))
         self.assertIn("points", failed(fx.evaluate(bad, trail)))
+        self.assertIn("inputs", failed(fx.evaluate(bad, trail)))
+        # Every input the plan sets must read back as planned: a value, an entry, a dynamic input's
+        # script, a data interface's values.
+        faults: list[tuple[dict[str, Any], dict[str, Any], tuple[str, ...], dict[str, Any]]] = [
+            (trail, record(trail, self.folder), ("ParticleSpawnScript", "InitializeParticle", "Position Offset",
+                                                  "Array Sampling Mode"), {"DisplayName": "Random"}),
+            (trail, record(trail, self.folder), ("ParticleSpawnScript", "InitializeParticle", "Ribbon Width",
+                                                  "Direct Array Index"),
+             {"DynamicInputAsset": "/Script/Niagara.NiagaraScript'/Niagara/DynamicInputs/Other.Other'"}),
+            (trail, record(trail, self.folder), ("ParticleSpawnScript", "InitializeParticle", "Position Offset",
+                                                  "Vector Selection Array"),
+             {"PropertyValues": json.dumps({"FloatData": [{"x": 0, "y": 0, "z": 0}] * TRAIL_POINTS})}),
+            (vat, record(vat, self.folder), ("EmitterUpdateScript", "EmitterState", "Loop Behavior"),
+             {"DisplayName": "Once"}),
+            (vat, record(vat, self.folder), ("EmitterUpdateScript", "EmitterState", "Loop Duration"), {"Value": 1.0}),
+            (flip, record(flip, self.folder), ("ParticleSpawnScript", "InitializeParticle", "Lifetime"), {"Value": 9.0}),
+        ]
+        for planned, bad, where, data in faults:
+            with self.subTest(where=where):
+                read_input(bad, *where)["value"]["data"].update(data)
+                self.assertEqual(failed(fx.evaluate(bad, planned)), ["inputs"])
         bad = record(trail, self.folder)
         bad["readback"]["emitters"].append(dict(bad["readback"]["emitters"][0], name="Extra"))
         self.assertIn("emitter", failed(fx.evaluate(bad, trail)))

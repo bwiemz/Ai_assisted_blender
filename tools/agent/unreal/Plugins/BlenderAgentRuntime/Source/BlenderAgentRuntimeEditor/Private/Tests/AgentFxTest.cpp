@@ -168,6 +168,10 @@ bool FAgentFxEditTest::RunTest(const FString& Parameters)
 	double Number = 0.0;
 	TestTrue(TEXT("its value reads back"), Value.IsValid()
 		&& Value->GetObjectField(TEXT("data"))->TryGetNumberField(TEXT("Value"), Number) && FMath::IsNearlyEqual(Number, 0.25));
+	// A value must name every field of its type: a misspelt one would leave the input as it was.
+	const FString Misspelt = UAgentFxLibrary::EditFxSystem(System, InputEdit(Script, Module, Input, TEXT("\"value\": {\"Valu\": 0.5}")));
+	TestFalse(FString::Printf(TEXT("a misspelt field: refused: %s"), *Misspelt), Ok(Misspelt));
+	TestTrue(FString::Printf(TEXT("the refusal names the missing field: %s"), *Misspelt), Misspelt.Contains(TEXT("names no Value")));
 
 	// A dynamic input reads back with its own inputs: a uniform range has a minimum and a maximum, both floats.
 	const FString Ranged = UAgentFxLibrary::EditFxSystem(System, InputEdit(Script, Module, Input,

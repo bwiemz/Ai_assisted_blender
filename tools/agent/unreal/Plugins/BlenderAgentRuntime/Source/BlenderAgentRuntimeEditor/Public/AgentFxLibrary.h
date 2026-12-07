@@ -30,8 +30,8 @@ public:
 	 * - "add_emitter": a copy of the emitter asset "template" (an object path), named "name".
 	 * - "input": set the input "input" (a list of names: the module's input, then a dynamic input's, and so on) of
 	 *   the module "module" in the stack "script" (EmitterSpawnScript, EmitterUpdateScript, ParticleSpawnScript or
-	 *   ParticleUpdateScript) of the emitter "emitter", to one of: "value" (a local value: a JSON object of the
-	 *   input's own type's fields, such as {"Value": 2} for a float, or an enum entry's name), "hlsl" (an expression),
+	 *   ParticleUpdateScript) of the emitter "emitter", to one of: "value" (a local value: a JSON object of
+	 *   every one of the input's own type's fields, such as {"Value": 2} for a float, or an enum entry's name), "hlsl" (an expression),
 	 *   "linked" (the name of a parameter of the input's type), "dynamic" (a dynamic input script's object path) or
 	 *   "data_interface" (a JSON object of the data interface's properties).
 	 * - "enable_module": the module "module" in "script" of "emitter" on or off ("enabled").

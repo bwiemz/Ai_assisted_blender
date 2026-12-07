@@ -2618,3 +2618,10 @@ The first run, on 2026-12-07, passed every step:
 Before this run, `fx_ue.py` was fixed against `vat_case.py`, a flag VAT built inside Blender in a scratch folder:
 - The VAT system first drew nothing. Once its emitter looped, its silhouettes passed the 0.9 floor (0.91, 0.96, 0.97) while showing the wrong frames. Scored against all 12 of Blender's frames, the masks were frames 3, 4, 5 and the lit shots 0, 2, 2: a component sought from age to age did not land on the ages.
 - Shot on a fresh component advanced to each time, every lit and mask shot's best-scoring frame is its planned one (decisions, Task 161).
+
+After the review's fixes, the second run, on 2026-12-07, passed every step:
+- Times: the build took 5.1 s, the tests 15.4 s, the export 131.6 s, the trail 123.7 s, the flipbook 132.4 s and the smear 23.3 s.
+- All 16 plugin tests succeeded. `Fx.Edit` now also refuses a value that misspells a field ("it names no Value").
+- Each system passed the new `inputs` check: every module input its plan sets read back as planned.
+- The VAT's IoU was 0.9966, 0.9962 and 0.9972 again. The shots drew 76947, 76866 and 76819 pixels (VAT); 20535, 20537 and 20522 (trail); and 4816, 36233 and 70068 (flipbook). The smear's curve was over 0.01 on frames 8 to 11.
+- No engine file and no Blender config file was written.
