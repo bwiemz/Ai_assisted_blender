@@ -16,7 +16,7 @@ from typing import override
 import bpy
 import numpy as np
 import numpy.typing as npt
-from agent import terrain
+from agent import export, terrain
 from agent.terrain import Heightfield
 
 F32 = npt.NDArray[np.float32]
@@ -283,6 +283,65 @@ class ExportTest(unittest.TestCase):
             flat = terrain.export_heightmap(Heightfield(np.full((9, 9), 4.0, dtype=np.float32)), Path(tmp, "f.raw"),
                                             engine="UNITY")
             self.assertGreater(flat["unity"]["size"][1], 0.0, "Unity needs a terrain height above 0")
+
+    def test_export_points(self) -> None:
+        field = ramp(32, 24, east=0.5)
+        points = terrain.scatter(field, np.ones((24, 32), dtype=np.float32), density=0.5, min_distance=2.0, seed=3)
+        count = len(points)
+        self.assertGreater(count, 10)
+        kinds = ["foliage" if index % 3 else "prop" for index in range(count)]
+        scales = [1.0 + 0.1 * index for index in range(count)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "sub", "points.json")
+            written = terrain.export_points(points, str(path), attributes={"Kind": kinds, "Scale": scales})
+            self.assertEqual(json.loads(path.read_text()), written)
+            self.assertEqual((written["format"], written["target"], written["count"]), ("AGENT_POINTS", "UE5", count))
+            self.assertEqual(written["units"], {"per_meter": 100.0})
+            self.assertEqual(written["filepath"], str(path))
+            # UE5: centimetres, Y mirrored (export.to_engine).
+            x, y, z = (float(value) for value in points[0])
+            np.testing.assert_allclose(written["points"][0], [x * 100.0, -y * 100.0, z * 100.0], atol=1e-9)
+            self.assertEqual(len(written["points"]), count)
+            self.assertEqual(written["attributes"], {"Kind": kinds, "Scale": scales})
+            # Another engine converts through its own matrix; no attributes is an empty set.
+            godot = terrain.export_points([[1.0, 2.0, 3.0]], str(Path(tmp, "godot.json")), target="GODOT")
+            expected = (export.to_engine("GODOT") @ np.array([1.0, 2.0, 3.0])).tolist()
+            np.testing.assert_allclose(godot["points"][0], expected, atol=1e-12)
+            self.assertEqual((godot["count"], godot["attributes"]), (1, {}))
+            # No points is a file of none.
+            none = terrain.export_points(np.zeros((0, 3)), str(Path(tmp, "none.json")), attributes={"Id": []})
+            self.assertEqual((none["count"], none["points"], none["attributes"]), (0, [], {"Id": []}))
+
+    def test_export_points_refuses(self) -> None:
+        good = [[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]]
+        cases: list[tuple[dict[str, object], type[Exception], str]] = [
+            ({"points": [[0.0, 0.0]]}, ValueError, "points"),
+            ({"points": [[0.0, math.nan, 0.0]]}, ValueError, "points"),
+            ({"points": "points"}, ValueError, "points"),
+            ({"target": "CRYENGINE"}, ValueError, "target"),
+            ({"filepath": "out/points.txt"}, ValueError, "filepath"),
+            ({"filepath": ""}, ValueError, "filepath"),
+            ({"attributes": ["Kind"]}, TypeError, "attributes"),
+            ({"attributes": {"": ["a", "b"]}}, ValueError, "attribute name"),
+            ({"attributes": {"Two Words": ["a", "b"]}}, ValueError, "attribute name"),
+            ({"attributes": {"$Density": [1.0, 2.0]}}, ValueError, "attribute name"),
+            ({"attributes": {"Kind": ["a"]}}, ValueError, "Kind"),
+            ({"attributes": {"Kind": "ab"}}, TypeError, "Kind"),
+            ({"attributes": {"Kind": ["a", 1.0]}}, ValueError, "Kind"),
+            ({"attributes": {"Scale": [1.0, math.inf]}}, ValueError, "Scale"),
+            ({"attributes": {"Flag": [True, False]}}, ValueError, "Flag"),
+            ({"attributes": {"Kind": [None, None]}}, ValueError, "Kind"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for change, error, words in cases:
+                arguments: dict[str, object] = {"points": good, "filepath": "out/p.json", **change}
+                if arguments["filepath"]:
+                    arguments["filepath"] = str(Path(tmp, str(arguments["filepath"])))
+                with self.subTest(change=change):
+                    with self.assertRaises(error) as caught:
+                        _ = terrain.export_points(**arguments)  # pyright: ignore[reportArgumentType]
+                    self.assertIn(words, str(caught.exception))
+                    self.assertFalse(Path(tmp, "out").exists(), "nothing written")
 
 
 class MeshTest(unittest.TestCase):

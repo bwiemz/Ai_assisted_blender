@@ -25,6 +25,8 @@ public class BlenderAgentRuntimeEditor : ModuleRules
 			"AssetRegistry",
 			// Effects (AgentFxLibrary): Niagara's external edit utilities, and JSON in and out.
 			"Niagara", "NiagaraCore", "NiagaraEditor", "JsonUtilities",
+			// PCG generation (AgentPCGLibrary).
+			"PCG",
 		});
 	}
 }

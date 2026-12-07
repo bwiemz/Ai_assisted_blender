@@ -10,7 +10,8 @@ public class BlenderAgentRuntime : ModuleRules
 	{
 		// No precompiled headers: a shared PCH would be the engine's, which this build only reads.
 		PCHUsage = PCHUsageMode.NoPCHs;
-		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "AnimGraphRuntime" });
+		// PCG: the Agent JSON node (UPCGAgentJsonSettings), a PCG settings class.
+		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "AnimGraphRuntime", "PCG" });
 		PrivateDependencyModuleNames.AddRange(new string[] { "Json" });
 	}
 }

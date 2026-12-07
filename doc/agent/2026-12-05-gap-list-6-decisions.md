@@ -304,3 +304,31 @@ Findings from the probes:
 - An instanced static mesh component is Movable by default (its constructor sets it), and `UStaticMeshComponent::IsHLODRelevant` refuses a Movable component; an actor whose only components are such is no HLOD source. The first full validation run built HLODs and made no HLOD actor for either layer. Setting the components Static was not enough: an actor spawned from the `Actor` class gets a Movable `DefaultSceneRoot`, and a Static component is not attached under a non-Static parent (`USceneComponent::AttachToComponent`: "is not static, cannot attach ... Aborting"), so the components came back Movable (probe 5). `world_ue.py` makes the root Static first, then its components. `export_layout`'s own layout script makes Movable instanced components too, so its actors are no HLOD sources either.
 - The template's runtime hash set has two HLOD setups, `HLOD0` (spatially loaded) and `None` (the persistent one, made when explicit HLOD layer assignment is required). `SetHLODLayers` puts the layers in the first spatially loaded setup.
 - The plugin's editor module builds as one unity file: helpers in anonymous namespaces clash between .cpp files, so the world library's helpers are in named namespaces.
+
+### Task 163 (G67b): PCG graphs that read our exports
+
+Discovery (Unreal 5.9 source and a probe in AgentCheck, 2026-12-07). What Python reaches:
+
+| Step | Python in 5.9 | How |
+|---|---|---|
+| A PCG graph asset | yes | `AssetTools.create_asset(name, folder, PCGGraph, PCGGraphFactory())` |
+| Nodes and their settings | yes | `graph.add_node_of_type(settings_class)` returns `(node, settings)`; settings by `set_editor_property` |
+| Edges | yes | `graph.add_edge(from_node, "Out", to_node, "In")`. The attribute filter's outputs are `InsideFilter` and `OutsideFilter`; the output node (`graph.get_output_node()`) takes `Out`. |
+| Filter by an attribute | yes | `PCGAttributeFilteringSettings`: `operator`, `target_attribute`, `use_constant_threshold`, `attribute_types` (`type`, `string_value`, `double_value`). The selector property is read as a copy. The selector helpers (`set_attribute_name`, `set_from_string`) take it by `UPARAM(ref)`: called on `PCGAttributePropertySelectorBlueprintHelpers`, Python leaves the argument as it was and returns a changed copy, of the base selector type, or None when nothing changed. Called as the selector's own method (`selector.set_attribute_name("Kind")`), it changes the selector in place. Then it is set back. |
+| Static Mesh Spawner | yes | `set_mesh_selector_type(PCGMeshSelectorWeighted)` or `(PCGMeshSelectorByAttribute)`, then its `mesh_selector_parameters`: `mesh_entries` (`PCGMeshSelectorWeightedEntry`, its `descriptor.static_mesh`) or `attribute_name` |
+| A PCG volume holding the graph | yes | `spawn_actor_from_class(PCGVolume, location)`, then its `PCGComponent`: `set_graph`, `generation_trigger` |
+| Start a generation | **no** | `UPCGComponent::Generate` and `GenerateLocal` are BlueprintCallable but ScriptNoExport. The probe got "'PCGComponent' object has no attribute 'generate_local'". `IsGenerating` is not a UFUNCTION. |
+| Whether a component generated | yes | Its `generated` property (`bGenerated`, BlueprintReadOnly) |
+
+So the plan's fallback is used for one step only: `UAgentPCGLibrary::Generate` and `IsGenerating`, in `BlenderAgentRuntimeEditor`. The brief puts the Agent JSON node, `UPCGAgentJsonSettings`, in the runtime module. `BlenderAgentRuntime` now depends on PCG, and its `.uplugin` enables the PCG plugin.
+
+Findings:
+- In 5.9, `FJsonObject::Values` is keyed by `UE::TSharedString`, not `FString`. A range-for over it with `const TPair<FString, ...>&` builds a temporary pair per item. Clang's `-Wrange-loop-construct` refuses that, and UBT's `-Werror` makes it an error. The node reads each key through `Field.Key.ToView()`.
+- 5.9's point data: `UPCGBasePointData` and its value ranges (`SetNumPoints`, `AllocateProperties`, `GetTransformValueRange`, `GetSeedValueRange`, `GetMetadataEntryValueRange`). The node makes its output with `FPCGContext::NewPointData_AnyThread`. `UPCGPointArrayData` is MinimalAPI, so a plugin cannot construct it directly.
+- The node's element is not cacheable (`IsCacheable` false): the file can change while the settings stay the same, and a cached result would hide the change.
+- Every point the node makes has a `Kind`: `placement` for a layout; `ledge`, `vault`, `grapple`, `climbable` or `tag` for gameplay markers; for points, their own Kind attribute, or `point` when they have none. Each graph filters on `Kind`, the one attribute every format has.
+- The node reads only files written for UE5. A file's positions are in its target engine's axes and units (`export.to_engine`). The node takes them as Unreal's, so another engine's file would be placed wrongly.
+- A PCG volume spawned from Python has a brush: a 200 cm cube, its extent 100 cm times its scale (run 1). `pcg.plan` sizes each volume to its file's points with that in mind.
+- An attribute filter that cannot compare warns and passes every point to `InsideFilter`, so a broken filter fails open. In run 1, every filter still selected `$Density`, a Double, against a String constant. `pcg_ue.py` reads back each filter's attribute and constant, and raises unless they hold Kind and the branch's string.
+- `delete_asset` on run 1's level failed in run 2. That level is not partitioned and holds PCG volumes. The editor loaded it, force-deleted it and cleaned up its world, yet `ForceDeleteObjects` deleted nothing and the `.umap` stayed on disk. The log gives no reason. `pcg.build` therefore deletes the earlier level's and graphs' files (its own paths only) before Unreal starts.
+- Three graphs (7, 472 and 16 instances) were all seen generated at the first look, 3 s after generation started.

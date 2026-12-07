@@ -8,7 +8,7 @@ with any Python 3.11+ that has numpy, alone (no Blender test suite, validation, 
 Unreal at the same time: Unreal takes 10-20 GB)::
 
     python3 tools/agent/validate_gap6_ue.py [--only gym] [--only perf] [--only polish] [--only roundtrip]
-        [--only cloth] [--only anim] [--only fx] [--only world] [--out DIR] [--project DIR]
+        [--only cloth] [--only anim] [--only fx] [--only world] [--only pcg] [--out DIR] [--project DIR]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -111,6 +111,19 @@ placed, and the layout of both (``layout/block_layout.json``). ``world.build`` t
 landscape's extent and height range within ``world.TOLERANCE`` of the sidecar's, each layer
 painted, every placement made in its HLOD layer, HLOD actors of both layers), with the layout's
 placement count planned.
+
+``pcg`` (Task 163): the plugins built and their automation tests run (the Agent JSON node's
+``BlenderAgent.PCG.Json`` among them), then the installed build writes into ``<out>/pcg``, in an
+empty file: ``PCG_PROPS``, boxes exported for UE5 (``assets/<prop>``) and placed by linked
+duplicates, and their layout (``layout/props_layout.json``); points scattered on gap list 5's hills
+(``validate_gap5.py``'s ground) where they are gentle (``PCG_SCATTER``: density and spacing), each
+a prop with chance ``PCG_PROP_SHARE`` and foliage otherwise, with a Scale
+(``scatter/scatter_points.json``, ``agent.terrain.export_points``); and a blockout's gameplay
+markers (``PCG_BLOCKOUT``: ground, a tower and a platform, and a tagged spawn point;
+``gameplay/blockout_gameplay.json``), which must hold ledges and grapple points. ``pcg.build``
+then makes the level ``PCG_NAME`` with a graph per file: it must pass every check (each graph
+generated, with each mesh's instances as planned), each graph planned with the count Blender wrote
+(``PCG_COUNTS``: the layout's placements, the scattered points, the ledges and grapple points).
 """
 
 from __future__ import annotations
@@ -134,6 +147,7 @@ sys.path.insert(0, str(TOOLS / "unreal"))
 import anim  # tools/agent/unreal
 import fx  # tools/agent/unreal
 import gym  # tools/agent/unreal
+import pcg  # tools/agent/unreal
 import perf  # tools/agent/unreal
 import roundtrip  # tools/agent/unreal
 import ue  # tools/agent/unreal
@@ -575,12 +589,12 @@ def perf_check(out: Path, project: Path) -> list[gap5.Step]:
 
 #: Every automation test of the plugins (``BlenderAgent.*``): gap list 5's, the physics
 #: library's, the cloth library's, the anim-graph library's, the motion-matching plugin's, the
-#: effects library's and the world library's. The ``roundtrip``, ``cloth``, ``anim``, ``fx`` and
-#: ``world`` cases each build both plugins and run them all (``plugin_tests``): Unreal runs every
-#: test the plugins declare, so each case expects them all.
+#: effects library's, the world library's and the Agent JSON PCG node's. The ``roundtrip``,
+#: ``cloth``, ``anim``, ``fx``, ``world`` and ``pcg`` cases each build both plugins and run them
+#: all (``plugin_tests``): Unreal runs every test the plugins declare, so each case expects them all.
 PLUGIN_TESTS = (*gap5.PLUGIN_TEST_NAMES, "Physics.Build", "Cloth.Build", "Cloth.Rebuild", "AnimGraph.PostProcess",
                 "AnimGraph.Locomotion", "MotionMatching.Database", "Fx.Edit", "Fx.Compile",
-                "World.HLODSetup")
+                "World.HLODSetup", "PCG.Json")
 #: Seconds the Blender side of ``roundtrip`` may take (an import script written).
 ROUNDTRIP_BLENDER_TIMEOUT = 600
 
@@ -1284,9 +1298,167 @@ def world_check(out: Path, project: Path) -> list[gap5.Step]:
     return [*tests, step, built]
 
 
+#: The level ``pcg`` makes.
+PCG_NAME = "Exports"
+#: The props ``pcg`` exports and places: per prop its boxes (centre, size, in metres) and the
+#: spots (x, y) its copies stand on.
+PCG_PROPS = (("Lamp", (((0.0, 0.0, 2.25), (0.16, 0.16, 4.5)), ((0.0, -0.45, 4.4), (0.25, 0.9, 0.12))),
+              ((-12.0, -6.0), (-4.0, -6.0), (4.0, -6.0), (12.0, -6.0))),
+             ("Crate", (((0.0, 0.0, 0.4), (0.8, 0.8, 0.8)),), ((-8.0, 6.0), (0.0, 6.0), (8.0, 6.0))))
+#: The scatter's candidates per square metre and least spacing (metres).
+PCG_SCATTER = (0.002, 6.0)
+#: The chance a scattered point is a prop (else foliage).
+PCG_PROP_SHARE = 0.25
+#: The gameplay blockout: per piece its boxes (centre, size, in metres).
+PCG_BLOCKOUT = (("Ground", (((0.0, 0.0, -0.1), (80.0, 80.0, 0.2)),)),
+                ("Tower", (((0.0, 20.0, 4.0), (12.0, 12.0, 8.0)),)),
+                ("Platform", (((-20.0, 0.0, 1.25), (6.0, 10.0, 2.5)),)))
+#: Per graph, the export case's counts its planned instances add up to.
+PCG_COUNTS = {"layout": ("placements",), "points": ("scattered",), "gameplay": ("ledges", "grapple_points")}
+#: Seconds the Blender side of ``pcg`` may take: two props' exports, the scatter and the markers.
+PCG_BLENDER_TIMEOUT = 900
+
+#: Blender side of ``pcg``, in an empty file (module notes). Its folder is the argument after --.
+_PCG_MAIN = """
+import json
+import sys
+from pathlib import Path
+sys.path[:0] = [@MODULES@, @TOOLS@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+import bpy
+import numpy as np
+from agent import export, gameplay, terrain
+import validate_gap5 as gap5
+folder = Path(sys.argv[sys.argv.index("--") + 1])
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+manifests, placed, names, failed = [], [], {}, []
+for asset, parts, spots in @PROPS@:
+    prop = gap5._prop(asset, parts)
+    prop.hide_set(False)
+    prop.hide_render = False
+    exported = export.export_asset([prop], target="UE5", out_dir=str(folder / "assets" / asset), name=asset,
+                                   lods=False)
+    failed += [f for f in export.verify(exported["manifest_path"])["failed"]
+               if not str(f.get("check", "")).startswith("unreal ")]
+    manifests.append(exported["manifest_path"])
+    names[prop.data.name] = asset
+    for index, (x, y) in enumerate(spots):
+        standing = bpy.data.objects.new(f"{asset}_{index}", prop.data)
+        standing.location = (x, y, 0.0)
+        standing.rotation_euler[2] = 0.5 * index
+        scene.collection.objects.link(standing)
+        placed.append(standing)
+layout = export.layout.export_layout(placed, str(folder / "layout" / "props_layout.json"), names=names)
+size, cell, heights = gap5._GROUND
+hf = terrain.generate(size, cell_size=cell, kind="HILLS", height_range=heights, seed=7)
+gentle = np.clip(1.0 - 2.0 * terrain.masks(hf)["slope"], 0.0, 1.0)
+density, spacing = @SCATTER@
+points = terrain.scatter(hf, gentle, density=density, min_distance=spacing, seed=7)
+rng = np.random.default_rng(7)
+kinds = ["prop" if value < @PROP_SHARE@ else "foliage" for value in rng.random(len(points))]
+scales = [round(0.8 + 0.6 * float(value), 3) for value in rng.random(len(points))]
+scattered = terrain.export_points(points, str(folder / "scatter" / "scatter_points.json"),
+                                  attributes={"Kind": kinds, "Scale": scales})
+level = []
+for piece, parts in @BLOCKOUT@:
+    obj = gap5._prop(piece, parts)
+    obj.hide_set(False)
+    obj.hide_render = False
+    level.append(obj)
+spawn = bpy.data.objects.new("Spawn", None)
+spawn.location = (0.0, -10.0, 0.0)
+scene.collection.objects.link(spawn)
+gameplay.tag(spawn, "spawn", team=1)
+markers = gameplay.export_gameplay([*level, spawn], str(folder / "gameplay" / "blockout_gameplay.json"))
+print("AGENT_PCG " + json.dumps({
+    "layout": layout["filepath"], "assets": manifests, "placements": len(layout["placements"]),
+    "points": scattered["filepath"], "scattered": scattered["count"],
+    "kinds": {kind: kinds.count(kind) for kind in sorted(set(kinds))},
+    "gameplay": markers["filepath"], "ledges": len(markers["ledges"]),
+    "grapple_points": len(markers["grapple_points"]), "tags": len(markers["tags"]), "verify_failed": failed}))
+"""
+
+
+def judge_pcg(step: gap5.Step, result: Mapping[str, Any], made: Mapping[str, Any]) -> None:
+    """``pcg.build``'s result for the exports: every check passed (each failed one a problem, with
+    its value and limit), and a ``graph.<kind>`` check for each of ``PCG_COUNTS``, its planned
+    instances adding up to the count Blender wrote; the level, checks, graphs, log and report
+    recorded."""
+    for key in ("map", "checks", "graphs", "log", "path"):
+        step.found[key] = result.get(key)
+    checks = cast(list[dict[str, Any]], result.get("checks") or [])
+    for check in checks:
+        _ = step.need(bool(check.get("passed")), f"{check.get('name')}: {check.get('value')} (limit {check.get('limit')})")
+    by_name = {str(check.get("name")): check for check in checks}
+    for kind, keys in PCG_COUNTS.items():
+        check = by_name.get(f"graph.{kind}")
+        if check is None:
+            _ = step.need(False, f"no graph.{kind} check: no {kind} graph was made")
+            continue
+        limit = check.get("limit")
+        planned = sum(int(count) for count in cast(Mapping[str, int], limit).values()) if isinstance(limit, Mapping) else None
+        wanted = sum(int(made.get(key) or 0) for key in keys)
+        _ = step.need(planned == wanted, f"graph.{kind} was planned with {planned} instances, not the file's {wanted}")
+
+
+def pcg_check(out: Path, project: Path) -> list[gap5.Step]:
+    """The plugins' tests, then props, scattered points and gameplay markers exported in Blender and
+    spawned by PCG graphs in Unreal (module notes)."""
+    with gpu.lock("unreal"):
+        gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (the gym's courtesy to the critic, the same worker)
+        tests, project_file = plugin_tests(project)
+    if project_file is None:
+        return tests
+    step = gap5.Step("export")
+    folder = out / "pcg"
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    script = folder / "pcg_case.py"
+    replaced = {"@MODULES@": repr(str(gap5.MODULES)), "@TOOLS@": repr(str(TOOLS)), "@PROPS@": repr(PCG_PROPS),
+                "@SCATTER@": repr(PCG_SCATTER), "@PROP_SHARE@": repr(PCG_PROP_SHARE), "@BLOCKOUT@": repr(PCG_BLOCKOUT)}
+    text = _PCG_MAIN
+    for mark, value in replaced.items():
+        text = text.replace(mark, value)
+    _ = script.write_text(text, encoding="utf-8")
+    line = [str(gap5.BLENDER), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script),
+            "--", str(folder)]
+    done = subprocess.run(line, capture_output=True, text=True, timeout=PCG_BLENDER_TIMEOUT, check=False)
+    log = folder / "pcg_case.log"
+    _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+    printed = [cast(dict[str, Any], json.loads(text[len("AGENT_PCG "):])) for text in done.stdout.splitlines()
+               if text.startswith("AGENT_PCG ")]
+    if not step.need(done.returncode == 0 and len(printed) == 1, f"the pcg case failed (see {log})"):
+        step.end()
+        return [*tests, step]
+    made = printed[0]
+    step.found.update({key: made.get(key) for key in ("placements", "scattered", "kinds", "ledges", "grapple_points",
+                                                      "tags", "layout", "points", "gameplay")})
+    _ = step.need(not made["verify_failed"], f"an asset's verify failed: {made['verify_failed']}")
+    kinds = cast(dict[str, int], made["kinds"])
+    _ = step.need(int(made["placements"]) > 0 and sorted(kinds) == ["foliage", "prop"],
+                  f"{made['placements']} placements and points of kinds {sorted(kinds)}: each graph needs points")
+    _ = step.need(int(made["ledges"]) > 0 and int(made["grapple_points"]) > 0,
+                  f"{made['ledges']} ledges and {made['grapple_points']} grapple points: the blockout needs both")
+    step.end()
+    built = gap5.Step("pcg")
+    try:
+        result = pcg.build(layout=str(made["layout"]), points=str(made["points"]), gameplay=str(made["gameplay"]),
+                           assets=cast(list[str], made["assets"]), name=PCG_NAME, project=project)
+    except (RuntimeError, ValueError) as ex:
+        _ = built.need(False, f"pcg.build failed: {ex}")
+    else:
+        judge_pcg(built, result, made)
+    built.end()
+    return [*tests, step, built]
+
+
 CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"anim": anim_check, "cloth": cloth_check, "fx": fx_check,
-                                                              "gym": gym_check, "perf": perf_check, "polish": polish_check,
-                                                              "roundtrip": roundtrip_check, "world": world_check}
+                                                              "gym": gym_check, "pcg": pcg_check, "perf": perf_check,
+                                                              "polish": polish_check, "roundtrip": roundtrip_check,
+                                                              "world": world_check}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

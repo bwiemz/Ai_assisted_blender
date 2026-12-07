@@ -31,6 +31,7 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     judge_anim,
     judge_cloth,
     judge_fx,
+    judge_pcg,
     judge_perf,
     judge_polish_export,
     judge_polish_gym,
@@ -624,6 +625,63 @@ class WorldTest(unittest.TestCase):
         judge_world(step, found, WORLD_MADE)
         self.assertEqual(len(step.problems), 1, step.problems)
         self.assertIn("hlod.HL_Instanced", step.problems[0])
+
+
+def pcg_result(**changes: Any) -> dict[str, Any]:
+    """``pcg.build``'s result for the exports: every check passed."""
+    expected = {"layout": {"/Game/Crate/SM_Crate": 3, "/Game/Lamp/SM_Lamp": 4},
+                "points": {"/Engine/BasicShapes/Cone": 90, "/Engine/BasicShapes/Cylinder": 30},
+                "gameplay": {"/Engine/BasicShapes/Cube": 8, "/Engine/BasicShapes/Sphere": 4}}
+    level = "/Game/PCG/Exports/Exports"
+    checks = [{"name": "made", "passed": True, "value": level, "limit": level},
+              *({"name": f"graph.{kind}", "passed": True, "value": {"generated": True, "meshes": meshes},
+                 "limit": meshes} for kind, meshes in expected.items())]
+    found: dict[str, Any] = {"passed": True, "checks": checks, "map": level,
+                             "graphs": {kind: f"/Game/PCG/Exports/PCG_Exports_{kind.title()}" for kind in expected},
+                             "log": "/out/pcg/Exports/pcg.log", "path": "/out/pcg/Exports/pcg.json"}
+    found.update(changes)
+    return found
+
+
+#: What the pcg case's Blender side printed for ``pcg_result``'s files.
+PCG_MADE = {"placements": 7, "scattered": 120, "ledges": 8, "grapple_points": 4}
+
+
+class PcgTest(unittest.TestCase):
+    def test_passes(self) -> None:
+        """Every check passed, each graph planned with its file's count: no problem, the level recorded."""
+        step = Step("pcg")
+        judge_pcg(step, pcg_result(), PCG_MADE)
+        self.assertEqual(step.problems, [])
+        self.assertEqual(step.found["map"], "/Game/PCG/Exports/Exports")
+        self.assertEqual(sorted(step.found["graphs"]), ["gameplay", "layout", "points"])
+
+    def test_each_failed_check_is_a_problem(self) -> None:
+        """A failed check (a graph not generated) is a problem naming it and its value."""
+        found = pcg_result(passed=False)
+        found["checks"][2] = {**found["checks"][2], "passed": False, "value": {"generated": False, "meshes": {}}}
+        step = Step("pcg")
+        judge_pcg(step, found, PCG_MADE)
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("graph.points: {'generated': False", step.problems[0])
+
+    def test_a_graph_missing(self) -> None:
+        """Each of the three graphs must be made, so each gets its check."""
+        found = pcg_result()
+        found["checks"] = [check for check in found["checks"] if check["name"] != "graph.gameplay"]
+        step = Step("pcg")
+        judge_pcg(step, found, PCG_MADE)
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("no graph.gameplay", step.problems[0])
+
+    def test_counts_not_the_files(self) -> None:
+        """Each graph must be planned with the count Blender wrote: the scattered points, the ledges
+        and grapple points together."""
+        step = Step("pcg")
+        judge_pcg(step, pcg_result(), {**PCG_MADE, "scattered": 121, "ledges": 9})
+        self.assertEqual(len(step.problems), 2, step.problems)
+        self.assertIn("graph.points was planned with 120 instances, not the file's 121", step.problems[0])
+        self.assertIn("graph.gameplay was planned with 12 instances, not the file's 13", step.problems[1])
 
 
 class PluginTestsTest(unittest.TestCase):

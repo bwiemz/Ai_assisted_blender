@@ -74,6 +74,7 @@ plain_tests=(
   "tools/agent/unreal/test_anim.py"
   "tools/agent/unreal/test_fx.py"
   "tools/agent/unreal/test_world.py"
+  "tools/agent/unreal/test_pcg.py"
 )
 if [[ -z "${1:-}" ]]; then
   for test in "${plain_tests[@]}"; do

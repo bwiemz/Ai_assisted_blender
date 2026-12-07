@@ -2659,3 +2659,37 @@ Earlier runs on the same day found three faults:
 - Run 1 stopped in the export: its Blender script called `export_layout` from `agent.export` instead of `agent.export.layout`.
 - Runs 2 and 3 passed every check but the HLOD actors: none for either layer. The builder skips an actor with no HLOD-relevant component, and a Movable static mesh component is not relevant. Instanced static mesh components start Movable. Run 3 set them Static and they came back Movable: the spawned actor's root was Movable, and Unreal does not attach a Static component under a Movable one (probe 5, decisions). `world_ue.py` now makes the root Static first.
 - Run 2's make log was lost, because the read's log has the same name. `world.build` now keeps each run's log in its `out` folder as `make.log`, `hlods.log` and `read.log`.
+
+## PCG graphs that read the layout, scatter and gameplay exports (Task 163)
+
+```bash
+python3 tools/agent/validate_gap6_ue.py --only pcg
+```
+
+The pcg case has these steps:
+
+- **Build and tests.** AgentCheck is built and every BlenderAgent automation test runs (`PLUGIN_TESTS`, now 18). The new test, `PCG.Json`, gives the Agent JSON node's reader:
+  - a points file of 10 points, which must come back as 10 points with their Kind and Scale;
+  - a layout, whose rotated, scaled placement and mesh path must come back;
+  - a gameplay file, which must give one point per marker, with its kind and columns;
+  - nine bad files, each of which must be refused.
+- **Export.** The installed build writes, in UE5 axes and units, into an empty file:
+  - two props, `Lamp` and `Crate`, each exported (`verify` must pass), with 7 (4 lamps, 3 crates) linked duplicates placed by `export.layout.export_layout`;
+  - 472 points scattered on gap list 5's hills where the ground is gentle, 119 of them props and 353 foliage, each with a Scale (`terrain.export_points`);
+  - a blockout's gameplay markers (`gameplay.export_gameplay`): 12 ledges and 4 grapple points, plus a tagged spawn point.
+- **pcg.** `pcg.build` makes `/Game/PCG/Exports/Exports`. It runs the props' import scripts, then makes one graph per file: the Agent JSON node, then per Kind a filter and a Static Mesh Spawner. It puts each graph in a PCG volume and generates it. Every check `pcg.evaluate` makes must pass, and each graph must be planned with the count Blender wrote.
+
+The first run to pass, on 2026-12-07, passed every step:
+- Times: the build took 4.1 s, the tests 14.0 s, the export 1.0 s and the PCG step 28.1 s.
+- All 18 plugin tests succeeded.
+- No engine file and no Blender config file was written, and the log holds no PCG warning.
+
+| Graph | Instances | Expected |
+|---|---|---|
+| `PCG_Exports_Layout` (by each placement's Mesh) | `SM_Lamp` 4, `SM_Crate` 3 | the layout's 7 placements |
+| `PCG_Exports_Points` (foliage, prop) | `Cone` 353, `Cylinder` 119 | the 472 points: 353 foliage, 119 props |
+| `PCG_Exports_Gameplay` (ledge, grapple) | `Cube` 12, `Sphere` 4 | 12 ledges and 4 grapple points |
+
+Earlier runs on the same day found two faults:
+- Run 1 passed the layout but spawned every point in every branch of the other two graphs: 472 cones and 472 cylinders, and 17 cubes and 17 spheres. Each filter still selected `$Density`, its default. A filter that cannot compare a String constant with a Double passes all its points. The selector helpers return a changed copy and leave their argument as it was. `pcg_ue.py` now changes the selector through its own method, then reads back each filter's attribute and constant.
+- Run 2 stopped before making anything. Unreal's `delete_asset` unloaded run 1's level but left its file. `pcg.build` now deletes the earlier level's and graphs' files before Unreal starts.

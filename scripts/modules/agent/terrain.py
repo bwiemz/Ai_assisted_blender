@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,8 +29,10 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
-from ._numbers import as_float, finite, number, shown, whole
+from ._numbers import as_float, finite, number, real, shown, whole
 from ._result import returns
+from .export import EXPORT_SETTINGS, TARGETS, to_engine
+from .export.layout import _write  # pyright: ignore[reportPrivateUsage] (its all-or-nothing writes)
 from .parts import check_name, stamp
 from .texture._png import write_png
 
@@ -37,12 +40,14 @@ __all__ = (
     "ENGINES",
     "KINDS",
     "MASKS",
+    "POINTS_FORMAT",
     "UE_LANDSCAPE_SIZES",
     "UNITY_SIZES",
     "Heightfield",
     "erode",
     "export_heightmap",
     "export_masks",
+    "export_points",
     "flow_map",
     "generate",
     "masks",
@@ -708,6 +713,93 @@ def export_masks(masks: Mapping[str, npt.ArrayLike], out_dir: str | Path, *, bit
             raise ValueError(f"mask name {name!r} must be letters, digits and _ only")
         written[name] = write_png(folder / f"{stem}.png", array, bit_depth=bit_depth)
     return written
+
+
+#: The format ``export_points`` writes.
+POINTS_FORMAT = "AGENT_POINTS"
+
+_ATTRIBUTE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _column(name: str, values: object, count: int) -> list[float] | list[str]:
+    """``values`` of attribute ``name`` as ``count`` numbers or ``count`` strings, else an error naming it."""
+    if isinstance(values, (str, bytes)) or not isinstance(values, (Sequence, np.ndarray)):
+        raise TypeError(f"attribute {name} must be a list of {count} values, not {shown(values)}")
+    items = list(cast(Sequence[object], values))
+    if len(items) != count:
+        raise ValueError(f"attribute {name} has {len(items)} values for {count} points")
+    if all(isinstance(item, str) for item in items):
+        return [str(item) for item in items]
+    if all(real(item) for item in items):
+        numbers = [as_float(cast(float, item)) for item in items]
+        if not all(finite(value) for value in numbers):
+            raise ValueError(f"attribute {name} must hold finite numbers")
+        return numbers
+    raise ValueError(f"attribute {name} must hold only numbers or only strings")
+
+
+@returns("format", "target", "units", "count", "points", "attributes", "filepath", nested={"units": ("per_meter",)})
+def export_points(points: npt.ArrayLike, filepath: str, *, target: str = "UE5",
+                  attributes: Mapping[str, Sequence[float | str]] | None = None) -> dict[str, Any]:
+    """
+    Write points for an engine, in its axes and units (``export.to_engine``): ``AGENT_POINTS``
+    JSON, such as ``scatter``'s points for foliage and props, which Unreal's Agent JSON PCG node
+    reads into points with attributes. The file is JSON:
+
+    - "format": ``"AGENT_POINTS"``; "target": ``UE5``, ``UNITY`` or ``GODOT``; "units":
+      {"per_meter"} (engine units in a metre).
+    - "count": the number of points; "points": each [x, y, z] in the engine.
+    - "attributes": {name: one value per point, in the points' order}.
+    - "filepath": where it was written.
+
+    :param points: N x 3 positions in Blender's world (metres, Z up), as ``scatter`` returns them.
+    :param filepath: The ``.json`` file to write (its folder is made; a file there is replaced;
+        on failure nothing is left).
+    :param target: ``UE5``, ``UNITY`` or ``GODOT``.
+    :param attributes: Values by attribute name (letters, digits and ``_``, not starting with a
+        digit): each N numbers or N strings. Unreal's node gives every point a ``Kind``
+        (``"point"`` unless the attributes name one), which its graphs filter on.
+    :return: What was written.
+    :raises TypeError: For ``attributes`` that is not a mapping, or an attribute's values that
+        are not a list.
+    :raises ValueError: For points that are not N x 3 finite numbers, a bad target or file path,
+        a bad attribute name, or an attribute with the wrong number or kind of values.
+    """
+    try:
+        array = np.asarray(points, dtype=np.float64)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"points must be N x 3 numbers, not {shown(points)}") from error
+    if array.size == 0:
+        array = array.reshape(0, 3)
+    if array.ndim != 2 or array.shape[1] != 3:
+        raise ValueError(f"points must be N x 3 numbers, not shape {array.shape}")
+    if not bool(np.isfinite(array).all()):
+        raise ValueError("points must be finite")
+    if not isinstance(cast(object, target), str) or target.upper() not in TARGETS:
+        raise ValueError(f"target must be one of {', '.join(TARGETS)}, not {shown(target)}")
+    target = target.upper()
+    if not isinstance(cast(object, filepath), str) or not filepath.strip():
+        raise ValueError(f"filepath must name a .json file, not {shown(filepath)}")
+    path = Path(bpy.path.abspath(filepath))
+    if path.suffix.lower() != ".json":
+        raise ValueError(f"filepath must name a .json file, not {filepath!r}")
+    count = len(array)
+    columns: dict[str, list[float] | list[str]] = {}
+    if attributes is not None:
+        if not isinstance(cast(object, attributes), Mapping):
+            raise TypeError(f"attributes must map names to values, not {shown(attributes)}")
+        for name, values in attributes.items():
+            if not isinstance(cast(object, name), str) or not _ATTRIBUTE_NAME.fullmatch(name):
+                raise ValueError(f"attribute name {name!r} must be letters, digits and _, not starting with a digit")
+            columns[name] = _column(name, values, count)
+    result: dict[str, Any] = {
+        "format": POINTS_FORMAT, "target": target,
+        "units": {"per_meter": float(EXPORT_SETTINGS[target]["per_meter"])},
+        "count": count, "points": (array @ to_engine(target).T).tolist(), "attributes": columns,
+        "filepath": str(path),
+    }
+    _write([(path, json.dumps(result, indent=2))])
+    return result
 
 
 # --------------------------------------------------------------------------------------------
