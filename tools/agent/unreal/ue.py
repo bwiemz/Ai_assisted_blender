@@ -406,6 +406,12 @@ def build_plugins(project: Path, *, jobs: int = 8, timeout: float = 3600.0) -> U
     engine's build products are not those of this target: another project's build changed them,
     or the engine needs building). The binaries go to ``Plugins/<name>/Binaries`` in the project.
 
+    A dry run that lists engine files is run once more before refusing. UnrealHeaderTool runs
+    in a dry run when a plugin header changed. It then rewrites NetCore's ``NetCore.init.gen.cpp``
+    in the sandbox with a package CRC other than the engine's, so NetCore looks outdated. The
+    second dry run finds the header tool's output up to date, and it lists only what the build
+    really needs.
+
     :return: The build; its log (UBT's output) is ``Saved/Logs/agent_build.log`` in the project,
         UBT's own ``Saved/Logs/agent_ubt.log``. A failed dry run is returned as it is.
     :raises RuntimeError: Without ``bwrap``, or when the build would make or remake engine files.
@@ -413,12 +419,16 @@ def build_plugins(project: Path, *, jobs: int = 8, timeout: float = 3600.0) -> U
     project = project.resolve()
     log = _log(project, "agent_build.log")
     listing = project.parent / "Saved" / "agent_outdated.json"
-    listing.unlink(missing_ok=True)
-    dry = _run(capped(build_command(project, log=log.with_name("agent_ubt_dry.log"), jobs=jobs, outdated=listing)),
-               log.with_name("agent_build_dry.log"), timeout, dict(os.environ))
-    if dry.returncode != 0 or not listing.is_file():
-        return dry
-    changes = engine_outputs(json.loads(listing.read_text(encoding="utf-8")), engine_root().resolve())
+    changes: list[str] = []
+    for _ in range(2):
+        listing.unlink(missing_ok=True)
+        dry = _run(capped(build_command(project, log=log.with_name("agent_ubt_dry.log"), jobs=jobs, outdated=listing)),
+                   log.with_name("agent_build_dry.log"), timeout, dict(os.environ))
+        if dry.returncode != 0 or not listing.is_file():
+            return dry
+        changes = engine_outputs(json.loads(listing.read_text(encoding="utf-8")), engine_root().resolve())
+        if not changes:
+            break
     if changes:
         raise RuntimeError(f"the build would make or remake {len(changes)} files in the engine, so it was not run "
                            f"(see {listing}): {', '.join(changes[:5])}")

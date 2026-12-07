@@ -257,28 +257,40 @@ class UERunnerTest(unittest.TestCase):
             project = ue.make_project(Path(root) / "AgentCheck")
             engine = Path(root) / "UE"
 
-            def fake(produced: list[str]) -> mock.Mock:
+            def fake(*dries: list[str]) -> mock.Mock:
+                """A run whose dry runs list, in turn, each of ``dries`` as the items they would make."""
                 calls: list[list[str]] = []
 
                 def run(line: list[str], log: Path, _timeout: float, _env: object) -> ue.UERun:
                     calls.append(line)
                     dry = next((a for a in line if a.startswith("-WriteOutdatedActions=")), None)
                     if dry is not None:
+                        produced = dries[sum(any(a.startswith("-WriteOutdatedActions=") for a in c) for c in calls) - 1]
                         Path(dry.split("=", 1)[1]).write_text(json.dumps({"Actions": [{"ProducedItems": produced}]}))
                     return ue.UERun(0, log, [], [], 1.0)
 
                 return mock.Mock(side_effect=run, calls=calls)
 
+            engine_item = str(engine / "Engine" / "Intermediate" / "x.o")
+            plugin_item = str(project.parent / "y.o")
             with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_ROOT": str(engine)}), \
                     mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
-                refused = fake([str(engine / "Engine" / "Intermediate" / "x.o"), str(project.parent / "y.o")])
+                refused = fake([engine_item, plugin_item], [engine_item, plugin_item])
                 with mock.patch.object(ue, "_run", refused), self.assertRaisesRegex(RuntimeError, "x.o"):
                     _ = ue.build_plugins(project)
-                self.assertEqual(refused.call_count, 1)  # the dry run only
-                allowed = fake([str(project.parent / "y.o")])
+                self.assertEqual(refused.call_count, 2)  # two dry runs, no build
+                allowed = fake([plugin_item])
                 with mock.patch.object(ue, "_run", allowed):
                     run = ue.build_plugins(project)
-                self.assertEqual(allowed.call_count, 2)
+                self.assertEqual(allowed.call_count, 2)  # one dry run, then the build
+                self.assertEqual(run.log.name, "agent_build.log")
+                # UHT, run by the first dry run, rewrites an engine module's init.gen.cpp (another package
+                # CRC): its second, with UHT's output up to date, lists only the plugin. The build goes on.
+                settled = fake([engine_item, plugin_item], [plugin_item])
+                with mock.patch.object(ue, "_run", settled):
+                    run = ue.build_plugins(project)
+                self.assertEqual(settled.call_count, 3)
+                self.assertFalse(any(a.startswith("-WriteOutdatedActions=") for a in settled.calls[2]))
                 self.assertEqual(run.log.name, "agent_build.log")
 
     def test_automation_command_and_results(self) -> None:
