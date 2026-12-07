@@ -5,6 +5,7 @@
 #include "AgentReadbackLibrary.h"
 
 #include "Animation/MorphTarget.h"
+#include "AnimationRuntime.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkeletalMeshSocket.h"
 #include "Engine/SkinnedAssetCommon.h"
@@ -16,6 +17,7 @@
 #include "MeshDescription.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "PhysicsEngine/PhysicsAsset.h"
+#include "PhysicsEngine/PhysicsConstraintTemplate.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
 #include "ReferenceSkeleton.h"
 #include "Rendering/SkeletalMeshLODModel.h"
@@ -244,6 +246,100 @@ TArray<FAgentBodyReadback> UAgentReadbackLibrary::GetBodies(UPhysicsAsset* Physi
 		}
 	}
 	return Bodies;
+}
+
+namespace
+{
+FName MotionName(EAngularConstraintMotion Motion)
+{
+	return Motion == ACM_Free ? FName(TEXT("FREE")) : Motion == ACM_Limited ? FName(TEXT("LIMITED")) : FName(TEXT("LOCKED"));
+}
+
+FAgentRagdollElementReadback Element(const FName Shape, const FTransform& Place)
+{
+	FAgentRagdollElementReadback Read;
+	Read.Shape = Shape;
+	Read.Center = Place.GetLocation();
+	Read.Axis = Place.GetUnitAxis(EAxis::Z);
+	return Read;
+}
+}
+
+FAgentRagdollReadback UAgentReadbackLibrary::GetRagdoll(USkeletalMesh* Mesh)
+{
+	FAgentRagdollReadback Read;
+	if (!Mesh || !Mesh->GetPhysicsAsset())
+	{
+		UE_LOG(LogAgentReadback, Warning, TEXT("GetRagdoll: %s"), Mesh ? TEXT("the mesh has no physics asset") : TEXT("the mesh is None"));
+		return Read;
+	}
+	const FReferenceSkeleton& Skeleton = Mesh->GetRefSkeleton();
+	// A bone at rest in component space (a body on a bone the mesh lacks: at the origin).
+	auto Rest = [&Skeleton](FName Bone)
+	{
+		const int32 Index = Skeleton.FindBoneIndex(Bone);
+		return Index == INDEX_NONE ? FTransform::Identity : FAnimationRuntime::GetComponentSpaceTransformRefPose(Skeleton, Index);
+	};
+	const UPhysicsAsset* Asset = Mesh->GetPhysicsAsset();
+	for (const TObjectPtr<USkeletalBodySetup>& Setup : Asset->SkeletalBodySetups)
+	{
+		if (!Setup)
+		{
+			continue;
+		}
+		FAgentRagdollBodyReadback& Body = Read.Bodies.AddDefaulted_GetRef();
+		Body.Bone = Setup->BoneName;
+		Body.Mass = Setup->DefaultInstance.bOverrideMass ? Setup->DefaultInstance.GetMassOverride() : -1.0f;
+		// Sizes as the asset holds them, scaled as Unreal scales them by the bone's scale at rest: a capsule's
+		// radius by the larger of X and Y and its length by Z (GetScaledRadius), a box by each axis. Not Unreal's
+		// run-time floors (0.1 cm), so a sphere-like capsule reads length 0.
+		const FTransform Bone = Rest(Setup->BoneName);
+		const FVector Scale = Bone.GetScale3D().GetAbs();
+		for (const FKSphylElem& Capsule : Setup->AggGeom.SphylElems)
+		{
+			FAgentRagdollElementReadback& Shape = Body.Elements.Add_GetRef(Element(TEXT("CAPSULE"), Capsule.GetTransform() * Bone));
+			Shape.Radius = static_cast<float>(Capsule.Radius * FMath::Max(Scale.X, Scale.Y));
+			Shape.Length = static_cast<float>(Capsule.Length * Scale.Z);
+		}
+		for (const FKBoxElem& Box : Setup->AggGeom.BoxElems)
+		{
+			FAgentRagdollElementReadback& Shape = Body.Elements.Add_GetRef(Element(TEXT("BOX"), Box.GetTransform() * Bone));
+			Shape.Size = FVector(Box.X, Box.Y, Box.Z) * Scale;
+			Shape.Radius = static_cast<float>(Shape.Size.X / 2.0);
+			Shape.Length = static_cast<float>(Shape.Size.Z - Shape.Size.X);
+		}
+	}
+	for (const TObjectPtr<UPhysicsConstraintTemplate>& Template : Asset->ConstraintSetup)
+	{
+		if (!Template)
+		{
+			continue;
+		}
+		const FConstraintInstance& Instance = Template->DefaultInstance;
+		FAgentRagdollJointReadback& Joint = Read.Joints.AddDefaulted_GetRef();
+		Joint.Bone = Instance.ConstraintBone1;
+		Joint.Parent = Instance.ConstraintBone2;
+		Joint.Swing1Motion = MotionName(Instance.GetAngularSwing1Motion());
+		Joint.Swing2Motion = MotionName(Instance.GetAngularSwing2Motion());
+		Joint.TwistMotion = MotionName(Instance.GetAngularTwistMotion());
+		Joint.Swing1Limit = Instance.GetAngularSwing1Limit();
+		Joint.Swing2Limit = Instance.GetAngularSwing2Limit();
+		Joint.TwistLimit = Instance.GetAngularTwistLimit();
+		const FTransform Child = Instance.GetRefFrame(EConstraintFrame::Frame1) * Rest(Instance.ConstraintBone1);
+		const FTransform Parent = Instance.GetRefFrame(EConstraintFrame::Frame2) * Rest(Instance.ConstraintBone2);
+		// The parent's frame in the child's: the shorter way round, as a rotation vector in degrees.
+		FQuat Offset = Child.GetRotation().Inverse() * Parent.GetRotation();
+		if (Offset.W < 0.0)
+		{
+			Offset = FQuat(-Offset.X, -Offset.Y, -Offset.Z, -Offset.W);
+		}
+		Joint.Offset = FMath::RadiansToDegrees(Offset.ToRotationVector());
+		Joint.Position = Child.GetLocation();
+		Joint.ParentPosition = Parent.GetLocation();
+		Joint.TwistAxis = Child.GetUnitAxis(EAxis::X);
+		Joint.Swing1Axis = Child.GetUnitAxis(EAxis::Z);
+	}
+	return Read;
 }
 
 TArray<FAgentBoneReadback> UAgentReadbackLibrary::GetBones(USkeletalMesh* Mesh)

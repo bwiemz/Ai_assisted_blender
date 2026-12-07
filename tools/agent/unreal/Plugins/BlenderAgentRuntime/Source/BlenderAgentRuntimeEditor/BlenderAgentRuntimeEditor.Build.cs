@@ -16,7 +16,7 @@ public class BlenderAgentRuntimeEditor : ModuleRules
 		});
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
-			"BlueprintGraph", "UnrealEd", "MeshDescription", "StaticMeshDescription",
+			"BlueprintGraph", "UnrealEd", "MeshDescription", "StaticMeshDescription", "Json", "PhysicsUtilities",
 		});
 	}
 }

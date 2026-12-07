@@ -7,7 +7,8 @@ The sixth gap list's checks in Unreal Engine 5.9, headless, through ``tools/agen
 with any Python 3.11+ that has numpy, alone (no Blender test suite, validation, critic or other
 Unreal at the same time: Unreal takes 10-20 GB)::
 
-    python3 tools/agent/validate_gap6_ue.py [--only gym] [--only perf] [--only polish] [--out DIR] [--project DIR]
+    python3 tools/agent/validate_gap6_ue.py [--only gym] [--only perf] [--only polish] [--only roundtrip]
+        [--out DIR] [--project DIR]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -44,6 +45,12 @@ texture, and exports it for UE5 with one more LOD (``verify`` must pass). ``perf
 each in Unreal; every value must be measured (each check's, every material's shader instructions,
 a level with sections, its own texture memory, the HLOD reading). Whether each is within its
 tier's budgets is recorded with the numbers: it judges the asset, not the run.
+
+``roundtrip`` (Task 157): the plugin built and every automation test of it run (gap list 5's and
+``BlenderAgent.Physics.Build``), then gap list 5's Lyra export (``STRIP_SOURCE``, copied to
+``<out>/roundtrip/lyra``, its import script written afresh as for the strip: it builds her
+ragdoll through the plugin) through ``roundtrip.run``. It must find no mismatch, and her physics
+asset must read back every body and joint of her ragdoll JSON (12 and 11).
 """
 
 from __future__ import annotations
@@ -69,6 +76,7 @@ import perf  # tools/agent/unreal
 import roundtrip  # tools/agent/unreal
 import ue  # tools/agent/unreal
 import validate_gap5_ue as gap5  # pyright: ignore[reportImplicitRelativeImport]
+from agent_labels import gpu  # scripts/modules: gym puts it on the path
 
 DEFAULT_OUT = Path("~/BlenderAgent/bench-out/gap6_ue").expanduser()
 #: Seconds the gym case may take: the hero's export, the plugin build and an editor run with 16
@@ -502,8 +510,92 @@ def perf_check(out: Path, project: Path) -> list[gap5.Step]:
     return steps
 
 
+#: The plugin's automation tests the ``roundtrip`` case runs: gap list 5's and the physics library's.
+RAGDOLL_TESTS = (*gap5.PLUGIN_TEST_NAMES, "Physics.Build")
+#: Seconds the Blender side of ``roundtrip`` may take (an import script written).
+ROUNDTRIP_BLENDER_TIMEOUT = 600
+
+#: Blender side of ``roundtrip``: the import script of Lyra's copy written afresh, as this
+#: checkout's export writes it (as the strip's). Its manifest is the argument after --.
+_ROUNDTRIP_MAIN = """
+import json
+import sys
+from pathlib import Path
+sys.path[:0] = [@MODULES@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+from agent.export._unreal import unreal_script
+manifest = Path(sys.argv[sys.argv.index("--") + 1])
+folder = manifest.parent
+data = json.loads(manifest.read_text(encoding="utf-8"))
+contract = json.loads((folder / data["toon"]).read_text(encoding="utf-8")) if data.get("toon") else None
+events = {a["events"]: json.loads((folder / a["events"]).read_text(encoding="utf-8"))
+          for a in data["animations"] if a.get("events")}
+(folder / data["script"]).write_text(unreal_script(data, str(folder), toon=contract, events=events), encoding="utf-8")
+print("AGENT_SCRIPT " + json.dumps({"script": str(folder / data["script"]), "physics": data.get("physics")}))
+"""
+
+
+def judge_ragdoll(step: gap5.Step, result: Mapping[str, Any], record: Mapping[str, Any],
+                  physics: Mapping[str, Any]) -> None:
+    """``roundtrip.run``'s ``result`` on Lyra: no mismatch, and her physics asset (``record``, the
+    readback) holding every body and joint of her ragdoll JSON (``physics``), the counts recorded."""
+    held = cast(dict[str, Any], record.get("physics") or {})
+    bodies, joints = len(held.get("bodies") or []), len(held.get("joints") or [])
+    want_bodies, want_joints = len(physics.get("bodies") or []), len(physics.get("joints") or [])
+    step.found.update({"bodies": bodies, "joints": joints, "expected_bodies": want_bodies,
+                       "expected_joints": want_joints, "asset": held.get("asset"), "path": result.get("path"),
+                       "mismatches": result.get("mismatches"), "notes": result.get("notes")})
+    if not step.need(bool(held.get("asset")), "no physics asset was read back"):
+        return
+    _ = step.need(bool(result.get("passed")) and not result.get("mismatches"),
+                  f"mismatches: {[m.get('field') for m in cast(list[dict[str, Any]], result.get('mismatches') or [])]}")
+    _ = step.need(bodies == want_bodies, f"{bodies} bodies read back, not the JSON's {want_bodies}")
+    _ = step.need(joints == want_joints, f"{joints} joints read back, not the JSON's {want_joints}")
+
+
+def roundtrip_check(out: Path, project: Path) -> list[gap5.Step]:
+    """The plugin's automation tests, then Lyra's copy through ``roundtrip.run`` (module notes)."""
+    with gpu.lock("unreal"):
+        gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (the gym's courtesy to the critic, the same worker)
+        steps, project_file = gap5.build_and_test(project, "BlenderAgent", RAGDOLL_TESTS)
+        if project_file is None:
+            return steps
+        step = gap5.Step("lyra")
+        steps.append(step)
+        folder = out / "roundtrip"
+        lyra = folder / "lyra"
+        if lyra.exists():
+            shutil.rmtree(lyra)
+        folder.mkdir(parents=True, exist_ok=True)
+        _ = shutil.copytree(STRIP_SOURCE, lyra)
+        script = folder / "roundtrip_case.py"
+        _ = script.write_text(_ROUNDTRIP_MAIN.replace("@MODULES@", repr(str(gap5.MODULES))), encoding="utf-8")
+        line = [str(gap5.BLENDER), "--background", "--factory-startup", "--python-exit-code", "1", "--python",
+                str(script), "--", str(lyra / "manifest.json")]
+        done = subprocess.run(line, capture_output=True, text=True, timeout=ROUNDTRIP_BLENDER_TIMEOUT, check=False)
+        log = folder / "roundtrip_case.log"
+        _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+        printed = [json.loads(text[len("AGENT_SCRIPT "):]) for text in done.stdout.splitlines()
+                   if text.startswith("AGENT_SCRIPT ")]
+        if not step.need(done.returncode == 0 and len(printed) == 1 and bool(printed[0].get("physics")),
+                         f"the import script was not written, or Lyra has no ragdoll (see {log})"):
+            step.end()
+            return steps
+        physics = json.loads((lyra / str(printed[0]["physics"])).read_text(encoding="utf-8"))
+        try:
+            result = roundtrip.run(str(lyra / "manifest.json"), project=project)
+        except (RuntimeError, ValueError) as ex:
+            _ = step.need(False, f"roundtrip.run failed: {ex}")
+        else:
+            record = json.loads(Path(str(result["path"])).read_text(encoding="utf-8"))
+            judge_ragdoll(step, result, record, physics)
+        step.end()
+    return steps
+
+
 CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"gym": gym_check, "perf": perf_check,
-                                                              "polish": polish_check}
+                                                              "polish": polish_check, "roundtrip": roundtrip_check}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

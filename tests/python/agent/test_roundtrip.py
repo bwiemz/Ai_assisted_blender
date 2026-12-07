@@ -112,9 +112,23 @@ TOON: dict[str, Any] = {
 }
 EVENTS: dict[str, Any] = {"format": "AGENT_EVENTS", "notifies": [{"name": "ev:sfx", "time": 0.3, "frame": 10}],
                           "windows": [{"name": "cancel:Slash", "time": 0.4, "duration": 0.27}]}
-PHYSICS: dict[str, Any] = {"format": "agent.physics", "version": 1, "target": "UE5",
-                           "bodies": [{"bone": "pelvis", "shape": "CAPSULE", "radius": 12.0, "length": 20.0, "mass": 10.0}],
-                           "joints": []}
+_UP = {"x": [1.0, 0.0, 0.0], "y": [0.0, 0.0, 1.0], "z": [0.0, 1.0, 0.0]}
+#: A ragdoll of every shape and joint kind but LOCKED (``agent.rig.export_physics``' format).
+PHYSICS: dict[str, Any] = {
+    "format": "agent.physics", "version": 1, "target": "UE5",
+    "bodies": [{"bone": "pelvis", "shape": "CAPSULE", "center": [0.0, 0.0, 95.0], "axes": _UP, "radius": 12.0,
+                "length": 20.0, "mass": 10.0},
+               {"bone": "spine", "shape": "CAPSULE", "center": [0.0, 0.0, 125.0], "axes": _UP, "radius": 10.0,
+                "length": 15.0, "mass": 8.0},
+               {"bone": "hair", "shape": "BOX", "center": [0.0, -5.0, 160.0],
+                "axes": {"x": [1.0, 0.0, 0.0], "y": [0.0, -0.6, 0.8], "z": [0.0, 0.8, 0.6]}, "radius": 3.0,
+                "length": 10.0, "mass": 0.5}],
+    "joints": [{"bone": "spine", "parent": "pelvis", "kind": "CONE", "swing1": 30.0, "swing2": 20.0, "twist": 10.0,
+                "position": [0.0, 0.0, 110.0], "twist_axis": [0.0, 0.0, 1.0], "swing1_axis": [-1.0, 0.0, 0.0],
+                "swing2_axis": [0.0, 1.0, 0.0]},
+               {"bone": "hair", "parent": "spine", "kind": "HINGE", "swing1": 90.0, "swing2": 0.0, "twist": 0.0,
+                "position": [0.0, 0.0, 150.0], "twist_axis": [0.0, -0.6, 0.8], "swing1_axis": [1.0, 0.0, 0.0],
+                "swing2_axis": [0.0, -0.8, -0.6]}]}
 SPRINGS: dict[str, Any] = {"format": "AGENT_UE", "version": 1,
                            "springs": [{"name": "Hair", "bones": ["spine", "hair"], "stiffness": 1.5, "drag": 0.4,
                                         "gravity_power": 0.0, "gravity_dir": [0.0, 0.0, -1.0], "hit_radius": 2.0}],
@@ -152,8 +166,30 @@ SKELETAL_GOT: dict[str, Any] = {
                                   {"ShadowTint": [0.2, 0.3, 0.6, 1.0], "OutlineColor": [1.0, 0.0, 0.0, 1.0]},
                                   {"AlphaFromAttribute": True, "AlphaFromBaseColor": False}, True)}},
     "collision": None,
-    "physics": {"asset": f"{_GAME}SK_Hero_PhysicsAsset.SK_Hero_PhysicsAsset",
-                "bodies": [{"bone": "pelvis", "shapes": {"BOX": 0, "SPHERE": 0, "CAPSULE": 1, "CONVEX": 0}}]},
+    "physics": {
+        "asset": f"{_GAME}SK_Hero_PhysicsAsset.SK_Hero_PhysicsAsset",
+        "bodies": [{"bone": "pelvis", "shapes": {"BOX": 0, "SPHERE": 0, "CAPSULE": 1, "CONVEX": 0}, "mass": 10.0,
+                    "elements": [{"shape": "CAPSULE", "radius": 12.0, "length": 20.0, "size": [0.0, 0.0, 0.0],
+                                  "center": [0.0, 0.0, 95.0], "axis": [0.0, 0.0, 1.0]}]},
+                   {"bone": "spine", "shapes": {"BOX": 0, "SPHERE": 0, "CAPSULE": 1, "CONVEX": 0}, "mass": 8.0,
+                    "elements": [{"shape": "CAPSULE", "radius": 10.0, "length": 15.0, "size": [0.0, 0.0, 0.0],
+                                  # A capsule's axis either way along it (a float off).
+                                  "center": [0.0, 0.0, 125.0001], "axis": [0.0, 0.0, -1.0]}]},
+                   {"bone": "hair", "shapes": {"BOX": 1, "SPHERE": 0, "CAPSULE": 0, "CONVEX": 0}, "mass": 0.5,
+                    "elements": [{"shape": "BOX", "radius": 3.0, "length": 10.0, "size": [6.0, 6.0, 16.0],
+                                  "center": [0.0, -5.0, 160.0], "axis": [0.0, -0.6, 0.8]}]}],
+        # Unreal's limits are symmetric: the hinge from 0 to 90 degrees is 45 either way of a parent
+        # frame turned 45 degrees about its swing 1 axis (offset: twist, swing 2, swing 1).
+        "joints": [{"bone": "spine", "parent": "pelvis",
+                    "motions": {"swing1": "LIMITED", "swing2": "LIMITED", "twist": "LIMITED"},
+                    "limits": {"swing1": 30.0, "swing2": 20.0, "twist": 10.0}, "offset": [0.0, 0.0, 0.0],
+                    "position": [0.0, 0.0, 110.0], "parent_position": [0.0, 0.0, 110.0],
+                    "twist_axis": [0.0, 0.0, 1.0], "swing1_axis": [-1.0, 0.0, 0.0]},
+                   {"bone": "hair", "parent": "spine",
+                    "motions": {"swing1": "LIMITED", "swing2": "LOCKED", "twist": "LOCKED"},
+                    "limits": {"swing1": 45.0, "swing2": 0.0, "twist": 0.0}, "offset": [0.0, 0.0, 45.0],
+                    "position": [0.0, 0.0, 150.0], "parent_position": [0.0, 0.0, 150.0],
+                    "twist_axis": [0.0, -0.6, 0.8], "swing1_axis": [1.0, 0.0, 0.0]}]},
     "animations": {"Slash": {"path": f"{_GAME}Animations/A_Slash", "keys": 25, "root_motion": False, "size": 1.0,
                              "notifies": [{"class": "AnimNotify_PlayMontageNotify", "name": "ev:sfx", "time": 0.3,
                                            "duration": 0.0},
@@ -246,15 +282,10 @@ class RoundtripCompareTest(unittest.TestCase):
         self.assertEqual(fields(roundtrip.compare(expected, other)), ["sockets.Stray"])
 
     def test_skeletal_compare(self) -> None:
-        # A toon character: equal passes; Unreal's own physics bodies are a note, not a mismatch.
+        # A toon character: equal passes.
         expected = roundtrip.expected(str(self.skeletal()))
         result = roundtrip.compare(expected, copy.deepcopy(SKELETAL_GOT))
         self.assertEqual((result["mismatches"], result["notes"]), ([], []))
-        own = copy.deepcopy(SKELETAL_GOT)
-        own["physics"]["bodies"].append({"bone": "spine", "shapes": {"BOX": 0, "SPHERE": 0, "CAPSULE": 1, "CONVEX": 0}})
-        result = roundtrip.compare(expected, own)
-        self.assertTrue(result["passed"])
-        self.assertEqual([n["field"] for n in result["notes"]], ["physics.bodies"])
         changes: dict[str, Callable[[dict[str, Any]], object]] = {
             "springs.Hair.stiffness": lambda g: g["springs"]["springs"][0].update(stiffness=2.0),
             "springs.colliders": lambda g: g["springs"]["colliders"][0].update(radius=12.0),
@@ -279,6 +310,154 @@ class RoundtripCompareTest(unittest.TestCase):
                 got = copy.deepcopy(SKELETAL_GOT)
                 change(got)
                 self.assertIn(field, fields(roundtrip.compare(expected, got)))
+
+    def test_physics_compare(self) -> None:
+        """The ragdoll as the plugin builds it (G63): the bodies and joints exactly, each body's size
+        and place within PHYSICS_PLACE_TOLERANCE cm, its axis and each joint's axes and limits within
+        PHYSICS_ANGLE_TOLERANCE degrees. Bodies Unreal made are mismatches, no longer notes."""
+        expected = roundtrip.expected(str(self.skeletal()))
+
+        def body(got: dict[str, Any], bone: str) -> dict[str, Any]:
+            return next(b for b in got["physics"]["bodies"] if b["bone"] == bone)
+
+        def joint(got: dict[str, Any], bone: str) -> dict[str, Any]:
+            return next(j for j in got["physics"]["joints"] if j["bone"] == bone)
+
+        def element(got: dict[str, Any], bone: str) -> dict[str, Any]:
+            return body(got, bone)["elements"][0]
+
+        stray: dict[str, Any] = {"bone": "neck", "shapes": {"BOX": 0, "SPHERE": 1, "CAPSULE": 0, "CONVEX": 0},
+                                 "mass": None, "elements": []}
+        changes: dict[str, tuple[list[str], Callable[[dict[str, Any]], object]]] = {
+            "a body Unreal made": (["physics.bodies"], lambda g: g["physics"]["bodies"].append(stray)),
+            "a body lost": (["physics.bodies"], lambda g: g["physics"]["bodies"].pop()),
+            "a sphere left beside the capsule": (["physics.bodies.pelvis.shape"],
+                                                 lambda g: body(g, "pelvis")["shapes"].update(SPHERE=1)),
+            "radius off 0.2 cm": (["physics.bodies.pelvis.radius"], lambda g: element(g, "pelvis").update(radius=12.2)),
+            "radius off 0.05 cm": ([], lambda g: element(g, "pelvis").update(radius=12.05)),
+            "length off 0.2 cm": (["physics.bodies.pelvis.length"], lambda g: element(g, "pelvis").update(length=19.8)),
+            "centre off 0.2 cm": (["physics.bodies.pelvis.center"],
+                                  lambda g: element(g, "pelvis").update(center=[0.0, 0.2, 95.0])),
+            "axis off a degree": (["physics.bodies.pelvis.axis"],
+                                  lambda g: element(g, "pelvis").update(axis=[0.0174524, 0.0, 0.9998477])),
+            "mass off": (["physics.bodies.pelvis.mass"], lambda g: body(g, "pelvis").update(mass=10.5)),
+            "mass not set": (["physics.bodies.pelvis.mass"], lambda g: body(g, "pelvis").update(mass=None)),
+            "a box not square": (["physics.bodies.hair.size"], lambda g: element(g, "hair").update(size=[6.0, 8.0, 16.0])),
+            "a joint lost": (["physics.joints"], lambda g: g["physics"]["joints"].pop()),
+            "a joint to another parent": (["physics.joints"], lambda g: joint(g, "hair").update(parent="pelvis")),
+            "a free swing": (["physics.joints.spine.motions", "physics.joints.spine.limits"],
+                             lambda g: joint(g, "spine")["motions"].update(swing1="FREE")),
+            "a cone limit off a degree": (["physics.joints.spine.limits"],
+                                          lambda g: joint(g, "spine")["limits"].update(swing1=31.0)),
+            "a cone limit off 0.3 degrees": ([], lambda g: joint(g, "spine")["limits"].update(twist=10.3)),
+            "a hinge bending both ways": (["physics.joints.hair.limits"], lambda g: joint(g, "hair").update(offset=[0.0, 0.0, 0.0])),
+            "a hinge bending backwards": (["physics.joints.hair.limits"],
+                                          lambda g: joint(g, "hair").update(offset=[0.0, 0.0, -45.0])),
+            "a hinge's parent frame moved": (["physics.joints.hair.position"],
+                                             lambda g: joint(g, "hair").update(parent_position=[0.0, 0.0, 150.5])),
+            "a swing axis flipped": (["physics.joints.spine.axes"],
+                                     lambda g: joint(g, "spine").update(swing1_axis=[1.0, 0.0, 0.0])),
+        }
+        for name, (want, change) in changes.items():
+            with self.subTest(change=name):
+                got = copy.deepcopy(SKELETAL_GOT)
+                _ = change(got)
+                self.assertEqual(fields(roundtrip.compare(expected, got)), want)
+
+    def test_physics_kinds(self) -> None:
+        """Each joint kind's motions in Unreal: a LOCKED joint locks every angle, a CONE's zero
+        limit locks its angle."""
+        physics = copy.deepcopy(PHYSICS)
+        physics["joints"][0].update(kind="LOCKED")
+        physics["joints"][1].update(kind="CONE", swing1=40.0, swing2=0.0, twist=25.0)
+        _ = self.skeletal()
+        _ = self.write("Hero.physics.json", physics)
+        expected = roundtrip.expected(str(self.folder / "manifest.json"))
+        got = copy.deepcopy(SKELETAL_GOT)
+        locked = {"swing1": "LOCKED", "swing2": "LOCKED", "twist": "LOCKED"}
+        got["physics"]["joints"][0].update(motions=dict(locked), limits={"swing1": 0.0, "swing2": 0.0, "twist": 0.0})
+        got["physics"]["joints"][1].update(motions={"swing1": "LIMITED", "swing2": "LOCKED", "twist": "LIMITED"},
+                                           limits={"swing1": 40.0, "swing2": 0.0, "twist": 25.0}, offset=[0.0, 0.0, 0.0])
+        self.assertEqual(fields(roundtrip.compare(expected, got)), [])
+        got["physics"]["joints"][1]["motions"].update(swing2="LIMITED")
+        self.assertEqual(fields(roundtrip.compare(expected, got)), ["physics.joints.hair.motions"])
+
+    def test_physics_file_refused(self) -> None:
+        """A ragdoll file the export would never write is a malformed export, not a mismatch."""
+        for change in ({"shape": "SPHERE"}, {"center": [0.0, 1.0]}, {"axes": {"x": [1.0, 0.0, 0.0]}}):
+            with self.subTest(change=change):
+                physics = copy.deepcopy(PHYSICS)
+                physics["bodies"][0].update(change)
+                _ = self.skeletal()
+                _ = self.write("Hero.physics.json", physics)
+                with self.assertRaises(ValueError):
+                    _ = roundtrip.expected(str(self.folder / "manifest.json"))
+        physics = copy.deepcopy(PHYSICS)
+        physics["joints"][0].update(kind="BALL")
+        _ = self.write("Hero.physics.json", physics)
+        with self.assertRaises(ValueError):
+            _ = roundtrip.expected(str(self.folder / "manifest.json"))
+
+    def test_read_physics(self) -> None:
+        """roundtrip_ue.py reads the ragdoll through the plugin's get_ragdoll: each body's shape
+        counts, mass (None when not set) and shapes; each joint's bones, motions, limits, offset,
+        places and axes, in component space at rest."""
+        text = (UNREAL_TOOLS / "roundtrip_ue.py").read_text(encoding="utf-8")
+        names = ("read_physics", "_shapes", "_vector", "_element", "_joint")
+        kept: list[ast.stmt] = [node for node in ast.parse(text).body
+                                if isinstance(node, ast.FunctionDef) and node.name in names]
+        self.assertEqual(sorted(cast(ast.FunctionDef, n).name for n in kept), sorted(names))
+
+        class Struct:
+            values: dict[str, object]
+
+            def __init__(self, **values: object) -> None:
+                self.values = values
+
+            def get_editor_property(self, name: str) -> object:
+                return self.values[name]
+
+        def vector(x: float, y: float, z: float) -> SimpleNamespace:
+            return SimpleNamespace(x=x, y=y, z=z)
+
+        counts = Struct(boxes=0, spheres=0, capsules=1, convexes=0)
+        capsule = Struct(shape="CAPSULE", radius=12.0, length=20.0, size=vector(0.0, 0.0, 0.0),
+                         center=vector(0.0, 0.0, 95.0), axis=vector(0.0, 0.0, 1.0))
+        hinge = Struct(bone="hair", parent="spine", swing1_motion="LIMITED", swing2_motion="LOCKED",
+                       twist_motion="LOCKED", swing1_limit=45.0, swing2_limit=0.0, twist_limit=0.0,
+                       offset=vector(0.0, 0.0, 45.0), position=vector(0.0, 0.0, 150.0),
+                       parent_position=vector(0.0, 0.0, 150.0), twist_axis=vector(0.0, -0.6, 0.8),
+                       swing1_axis=vector(1.0, 0.0, 0.0))
+        ragdoll = Struct(bodies=[Struct(bone="pelvis", mass=10.0, elements=[capsule]),
+                                 Struct(bone="neck", mass=-1.0, elements=[])],
+                         joints=[hinge])
+        asked: list[object] = []
+
+        class Library:
+            @staticmethod
+            def get_bodies(asset: object) -> list[Struct]:
+                asked.append(asset)
+                return [Struct(bone="pelvis", shapes=counts), Struct(bone="neck", shapes=counts)]
+
+            @staticmethod
+            def get_ragdoll(mesh: object) -> Struct:
+                asked.append(mesh)
+                return ragdoll
+
+        asset = SimpleNamespace(get_path_name=lambda: "/Game/Hero/SK_Hero_PhysicsAsset.SK_Hero_PhysicsAsset")
+        scope: dict[str, Any] = {"_readback": lambda: Library}
+        exec(compile(ast.Module(body=kept, type_ignores=[]), "roundtrip_ue.py", "exec"), scope)  # noqa: S102
+        mesh = Struct(physics_asset=asset)
+        read = cast(dict[str, Any], scope["read_physics"](mesh))
+        self.assertEqual(asked, [mesh, asset])
+        self.assertEqual(read["asset"], "/Game/Hero/SK_Hero_PhysicsAsset.SK_Hero_PhysicsAsset")
+        self.assertEqual(read["bodies"][0], {
+            "bone": "pelvis", "shapes": {"BOX": 0, "SPHERE": 0, "CAPSULE": 1, "CONVEX": 0}, "mass": 10.0,
+            "elements": [{"shape": "CAPSULE", "radius": 12.0, "length": 20.0, "size": [0.0, 0.0, 0.0],
+                          "center": [0.0, 0.0, 95.0], "axis": [0.0, 0.0, 1.0]}]})
+        self.assertEqual((read["bodies"][1]["mass"], read["bodies"][1]["elements"]), (None, []))
+        self.assertEqual(read["joints"], [SKELETAL_GOT["physics"]["joints"][1]])
+        self.assertEqual(scope["read_physics"](Struct(physics_asset=None)), {"asset": None, "bodies": [], "joints": []})
 
     def test_root_node_kept(self) -> None:
         # An armature node named root is the one root bone Unreal keeps above the file's roots.

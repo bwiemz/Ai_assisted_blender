@@ -60,3 +60,34 @@ The validation run of 2026-12-06 (`validate_gap6_ue.py --only perf`, Lyra and a 
 Two of `get_statistics`' counts proved unusable here, and neither is budgeted:
 - Its samplers read 0 for every material.
 - Its texture-sample estimate does not see the samples a Custom node takes. The toon master samples its textures in Custom nodes.
+
+### Task 157 (G63): physics bodies from the ragdoll JSON
+
+| Value | What 5.9's Python reaches | Used |
+|---|---|---|
+| Making the asset | `SkeletalMeshEditorSubsystem.create_physics_asset(mesh, set_to_mesh)` makes `<mesh>_PhysicsAsset` with bodies Unreal fits to the mesh; `assign_physics_asset` and `is_physics_asset_compatible` also exist. | Python, as before: the import makes the asset when the mesh has none. |
+| Bodies and their shapes | `UPhysicsAsset::SkeletalBodySetups` is a bare `UPROPERTY(instanced)`: no edit or Blueprint flag, so Python cannot list, add or remove bodies. A body's `AggGeom` is editable, but Python cannot reach the body that holds it. | C++: `AgentPhysicsLibrary.BuildPhysicsAsset` (`FPhysicsAssetUtils::CreateNewBody`, then the shape in the body's bone space). |
+| Masses | `FBodyInstance.MassInKgOverride` is BlueprintReadOnly, on bodies Python cannot reach. | C++: `SetMassOverride` on each body. |
+| Constraints and limits | `UPhysicsAsset::ConstraintSetup` is also a bare `UPROPERTY(instanced)`. | C++: `FPhysicsAssetUtils::CreateNewConstraint`, with the child bone as `ConstraintBone1` and its parent as `ConstraintBone2`; frames from the JSON's position and axes; limits by kind. |
+| Reading them back | Neither list is visible to Python. | C++: `AgentReadbackLibrary.GetRagdoll(mesh)`. It reads each body's shapes and each joint's frames and limits in component space at rest, from the mesh's reference pose. |
+
+Unreal's constraint conventions, from `ConstraintTypes.h` and `PhysicsAssetUtils.cpp`:
+- Twist is about the joint frame's X axis, swing 1 about its Z axis and swing 2 about its Y axis.
+- Every limit is symmetric about the frames' rest alignment.
+- `AngularRotationOffset` only feeds a placed `UPhysicsConstraintComponent`'s frames. In a physics asset, any offset is the difference between the two frames.
+
+So the build makes each joint frame from the JSON's axes: X is `twist_axis`, Z is `swing1_axis` and Y is `swing2_axis`. In engine coordinates the exporter's axes form exactly that right-handed set.
+
+A HINGE, from 0 to `swing1`, becomes a swing-1 limit of `swing1 / 2`. Its parent's frame is the child's frame turned `swing1 / 2` about the swing-1 axis, so the symmetric range spans 0 to `swing1`. Swing 2 and twist are locked.
+
+A CONE limits each angle at its own value, and locks any angle whose limit is 0. A LOCKED joint locks all three.
+
+Bodies are built as follows:
+- A capsule's axis is its shape's Z axis, laid on the JSON's `y` axis.
+- A BOX body is an `FKBoxElem`, `2 * radius` across and `length + 2 * radius` along that axis, as the JSON's conventions define it.
+
+Bones scaled at rest. Unreal's import scales a Blender rig's bones 100 times at rest: it bakes the armature object's ×100 into the root bone (bugs.md, 2026-12-05). Every bone of Lyra's export carries a component-space scale of 100. At run time Unreal scales each body's shapes by its bone's scale. `FKSphylElem::GetScaledRadius` takes the larger of X and Y; `ScalePosition` scales the joint frames' positions.
+- A bone scaled the same on every axis keeps the file's numbers. The asset stores each shape's sizes divided by the scale, and its place and the joint frames in the bone's space, where the position is already divided by it. Unreal multiplies them back.
+- A bone scaled unevenly, or mirrored, is refused: Unreal would stretch a capsule's radius by the larger scale and no stored size gives the file's shape.
+- `GetRagdoll` reads the sizes the asset holds, scaled as Unreal scales them: a capsule's radius by the larger of the X and Y scales and its length by Z, a box by each axis. Unreal's run-time floors are left out (`GetScaledCylinderLength` never goes below 0.1 cm), so a sphere-like capsule (Lyra's `spine_01`) reads length 0, as its JSON says.
+

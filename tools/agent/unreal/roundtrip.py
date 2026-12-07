@@ -28,9 +28,15 @@ What is compared (``expected`` gives each, ``roundtrip_ue.py`` reads each back t
   toon contract names (``MI_<name>`` otherwise) and that instance's ``_Outline`` as its overlay;
   each instance is M_AgentToon's, with the contract's parameters, Masked where its alpha cuts.
 - ``collision``: a static mesh's simple collision by shape (the manifest's hulls by kind).
-- ``physics``: the physics asset is there and the skeleton has every bone the ragdoll JSON
-  shapes. Unreal 5.9's Python cannot shape physics bodies, so the import keeps the asset Unreal
-  makes: bodies other than the JSON's are a note (``notes``), not a mismatch.
+- ``physics``: the physics asset is there, the skeleton has every bone the ragdoll JSON shapes,
+  and the asset holds the JSON's ragdoll exactly, as the plugin's ``AgentPhysicsLibrary`` builds it:
+  its bodies (no other), each with exactly its shape, its radius and length (a box's size) and its
+  centre within ``PHYSICS_PLACE_TOLERANCE`` cm, its axis within ``PHYSICS_ANGLE_TOLERANCE`` degrees
+  and its mass; its joints (no other), each between its bones, with each angle's motion, its range
+  (Unreal's limits are symmetric about the frames' offset at rest: a hinge's 0 to swing1 is half
+  that either way of a frame turned half) and its twist and swing 1 axes within
+  ``PHYSICS_ANGLE_TOLERANCE``, and both frames at its position within ``PHYSICS_PLACE_TOLERANCE``.
+  An import without the plugin keeps the bodies Unreal makes: mismatches.
 - ``animations``, by action: imported, with its frame count, root motion and notifies (class,
   name, time and duration from its events file, within ``EVENT_TOLERANCE`` seconds), playing at
   the skeleton's size: at its start, the median of its bones' world scales over the reference
@@ -88,6 +94,17 @@ POSE_SIZE_TOLERANCE = 0.05
 NOTIFY_CLASSES = ("AnimNotify_PlayMontageNotify", "AnimNotify_PlayMontageNotifyWindow")
 #: Simple collision shapes, as the manifest names them.
 SHAPES = ("BOX", "SPHERE", "CAPSULE", "CONVEX")
+#: A ragdoll body's shapes and a joint's kinds (``agent.rig``'s SHAPES and KINDS), and a joint's
+#: angles: swing 1 about the joint frame's Z axis, swing 2 about its Y, twist about its X.
+RAGDOLL_SHAPES = ("CAPSULE", "BOX")
+JOINT_KINDS = ("HINGE", "CONE", "LOCKED")
+ANGLES = ("swing1", "swing2", "twist")
+#: Where each angle is in the readback's ``offset`` (a rotation vector on the frame's X, Y, Z).
+_OFFSET_INDEX = {"twist": 0, "swing2": 1, "swing1": 2}
+#: Centimetres a ragdoll body's size or place, or a joint's place, may be off.
+PHYSICS_PLACE_TOLERANCE = 0.1
+#: Degrees a body's axis, or a joint's axes or limits, may be off.
+PHYSICS_ANGLE_TOLERANCE = 0.5
 #: The armature node name Unreal keeps as the root bone (``agent.export.UE_ROOT``).
 UE_ROOT = "root"
 #: The toon master the instances are made from.
@@ -178,6 +195,44 @@ def _unit(vector: Sequence[float]) -> list[float]:
     return [float(c) / length for c in vector] if length > 0.0 else [float(c) for c in vector]
 
 
+def _triple(value: object, what: str) -> list[float]:
+    """``value`` as 3 finite numbers (a position or axis of the ragdoll file)."""
+    if (not isinstance(value, list) or len(cast(list[object], value)) != 3
+            or not all(isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c)
+                       for c in cast(list[object], value))):
+        raise ValueError(f"the physics file: {what} must be 3 finite numbers, not {value!r}")
+    return [float(c) for c in cast(list[float], value)]
+
+
+def _ragdoll(data: Mapping[str, Any]) -> dict[str, Any]:
+    """What the plugin builds from a ragdoll file (``agent.rig.export_physics``' JSON): each body's
+    bone, shape, size, mass, centre and axis (its ``y``), each joint's bones, kind, limits, position
+    and axes."""
+    bodies: list[dict[str, Any]] = []
+    for body in cast(list[dict[str, Any]], data["bodies"]):
+        where = f"body of {body.get('bone')!r}"
+        if body.get("shape") not in RAGDOLL_SHAPES:
+            raise ValueError(f"the physics file: {where} has shape {body.get('shape')!r}, not one of "
+                             f"{', '.join(RAGDOLL_SHAPES)}")
+        axes = cast(dict[str, Any], body.get("axes") or {})
+        bodies.append({"bone": str(body["bone"]), "shape": str(body["shape"]), "radius": float(body["radius"]),
+                       "length": float(body["length"]), "mass": float(body["mass"]),
+                       "center": _triple(body.get("center"), f"{where}: center"),
+                       "axis": _unit(_triple(axes.get("y"), f"{where}: axes.y"))})
+    joints: list[dict[str, Any]] = []
+    for joint in cast(list[dict[str, Any]], data.get("joints") or []):
+        where = f"joint of {joint.get('bone')!r}"
+        if joint.get("kind") not in JOINT_KINDS:
+            raise ValueError(f"the physics file: {where} has kind {joint.get('kind')!r}, not one of "
+                             f"{', '.join(JOINT_KINDS)}")
+        joints.append({"bone": str(joint["bone"]), "parent": str(joint["parent"]), "kind": str(joint["kind"]),
+                       **{angle: float(joint[angle]) for angle in ANGLES},
+                       "position": _triple(joint.get("position"), f"{where}: position"),
+                       "twist_axis": _unit(_triple(joint.get("twist_axis"), f"{where}: twist_axis")),
+                       "swing1_axis": _unit(_triple(joint.get("swing1_axis"), f"{where}: swing1_axis"))})
+    return {"bodies": bodies, "joints": joints}
+
+
 def _expected(manifest: Mapping[str, Any], folder: Path) -> dict[str, Any]:
     name, kind = str(manifest["name"]), str(manifest["kind"])
     files = cast(list[dict[str, Any]], manifest["files"])
@@ -221,9 +276,7 @@ def _expected(manifest: Mapping[str, Any], folder: Path) -> dict[str, Any]:
             collision[str(hull["kind"])] += 1
     physics = None
     if kind == "skeletal" and manifest.get("physics"):
-        data = _read(folder, manifest["physics"], "the physics file")
-        physics = {"bodies": [{"bone": str(b["bone"]), "shape": str(b["shape"])}
-                              for b in cast(list[dict[str, Any]], data["bodies"])]}
+        physics = _ragdoll(_read(folder, manifest["physics"], "the physics file"))
     animations: dict[str, dict[str, Any]] = {}
     for animation in cast(list[dict[str, Any]], manifest.get("animations") or []):
         notifies: list[dict[str, Any]] = []
@@ -431,18 +484,145 @@ def _compare_physics(want: Mapping[str, Any], got: Mapping[str, Any], verdict: _
     if not held.get("asset"):
         verdict.differ("physics.asset", "a physics asset", held.get("asset"))
     names = set(cast(list[str], cast(dict[str, Any], got.get("bones") or {}).get("names") or []))
-    bodies = cast(list[dict[str, str]], want["bodies"])
+    bodies = cast(list[dict[str, Any]], want["bodies"])
     needed = sorted({b["bone"] for b in bodies})
     if any(bone not in names for bone in needed):
         verdict.differ("physics.bones", needed, sorted(bone for bone in needed if bone in names))
-    ours = sorted([b["bone"], b["shape"]] for b in bodies)
-    theirs = sorted([str(b["bone"]), _shape_of(cast(dict[str, Any], b["shapes"]))]
-                    for b in cast(list[dict[str, Any]], held.get("bodies") or []))
+    held_bodies = cast(list[dict[str, Any]], held.get("bodies") or [])
+    ours = sorted(str(b["bone"]) for b in bodies)
+    theirs = sorted(str(b.get("bone")) for b in held_bodies)
     if ours != theirs:
-        verdict.notes.append({"field": "physics.bodies", "expected": ours, "got": theirs,
-                              "note": "Unreal 5.9's Python cannot shape physics bodies: the import keeps the physics "
-                                      "asset Unreal makes, and the physics JSON holds the ragdoll for a C++ or "
-                                      "editor-utility importer"})
+        verdict.differ("physics.bodies", ours, theirs)
+    for body in bodies:
+        found = next((b for b in held_bodies if b.get("bone") == body["bone"]), None)
+        if found is not None:
+            _compare_body(body, found, verdict)
+    joints = cast(list[dict[str, Any]], want["joints"])
+    held_joints = cast(list[dict[str, Any]], held.get("joints") or [])
+    pairs = sorted([str(j["bone"]), str(j["parent"])] for j in joints)
+    held_pairs = sorted([str(j.get("bone")), str(j.get("parent"))] for j in held_joints)
+    if pairs != held_pairs:
+        verdict.differ("physics.joints", pairs, held_pairs)
+    for joint in joints:
+        found = next((j for j in held_joints if j.get("bone") == joint["bone"] and j.get("parent") == joint["parent"]),
+                     None)
+        if found is not None:
+            _compare_joint(joint, found, verdict)
+
+
+def _number(value: object) -> float | None:
+    """``value`` as a finite float, or None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _distance(got: object, want: Sequence[float]) -> float:
+    """Centimetres from ``got`` to ``want`` (infinite for a malformed ``got``)."""
+    values = [_number(c) for c in cast(Sequence[object], got)] if isinstance(got, (list, tuple)) else []
+    if len(values) != len(want) or any(v is None for v in values):
+        return math.inf
+    return math.dist(cast(list[float], values), want)
+
+
+def _angle(got: object, want: Sequence[float], *, either_way: bool = False) -> float:
+    """Degrees between direction ``got`` and unit ``want`` (``either_way``: a line's, either sign;
+    infinite for a malformed or zero ``got``)."""
+    if _distance(got, [0.0] * len(want)) in (0.0, math.inf):
+        return math.inf
+    unit = _unit(cast(Sequence[float], got))
+    dot = sum(g * w for g, w in zip(unit, want, strict=True))
+    return math.degrees(math.acos(min(1.0, abs(dot) if either_way else max(-1.0, dot))))
+
+
+def _compare_body(want: Mapping[str, Any], found: Mapping[str, Any], verdict: _Verdict) -> None:
+    """One body: exactly its shape, its size and place within ``PHYSICS_PLACE_TOLERANCE``, its axis
+    (either way along it) within ``PHYSICS_ANGLE_TOLERANCE``, its mass."""
+    at = f"physics.bodies.{want['bone']}"
+    shape = str(want["shape"])
+    if _shape_of(cast(dict[str, Any], found.get("shapes") or {})) != shape:
+        verdict.differ(f"{at}.shape", shape, found.get("shapes"))
+    mass = _number(found.get("mass"))
+    if mass is None or not _close(mass, float(want["mass"])):
+        verdict.differ(f"{at}.mass", want["mass"], found.get("mass"))
+    element = next((e for e in cast(list[dict[str, Any]], found.get("elements") or []) if e.get("shape") == shape), None)
+    if element is None:
+        return
+    radius, length = float(want["radius"]), float(want["length"])
+    if shape == "BOX":
+        size = [2.0 * radius, 2.0 * radius, length + 2.0 * radius]
+        if not _all_close(element.get("size"), size, PHYSICS_PLACE_TOLERANCE):
+            verdict.differ(f"{at}.size", size, element.get("size"))
+    else:
+        for key, value in (("radius", radius), ("length", length)):
+            held = _number(element.get(key))
+            if held is None or abs(held - value) > PHYSICS_PLACE_TOLERANCE:
+                verdict.differ(f"{at}.{key}", value, element.get(key))
+    if _distance(element.get("center"), cast(list[float], want["center"])) > PHYSICS_PLACE_TOLERANCE:
+        verdict.differ(f"{at}.center", want["center"], element.get("center"))
+    if _angle(element.get("axis"), cast(list[float], want["axis"]), either_way=True) > PHYSICS_ANGLE_TOLERANCE:
+        verdict.differ(f"{at}.axis", want["axis"], element.get("axis"))
+
+
+def _motions(joint: Mapping[str, Any]) -> dict[str, str]:
+    """Each angle's motion in Unreal for a joint of the ragdoll file: a HINGE's swing 1, a CONE's
+    angles with a limit above 0, LIMITED; every other angle LOCKED."""
+    kind = joint["kind"]
+    if kind == "HINGE":
+        return {"swing1": "LIMITED" if joint["swing1"] > 0.0 else "LOCKED", "swing2": "LOCKED", "twist": "LOCKED"}
+    return {angle: "LIMITED" if kind == "CONE" and joint[angle] > 0.0 else "LOCKED" for angle in ANGLES}
+
+
+def _ranges(joint: Mapping[str, Any]) -> dict[str, list[float]]:
+    """The degrees each angle of a ragdoll file's joint may turn: a HINGE's swing 1 from 0 to its
+    limit, a CONE's angles either way to theirs."""
+    if joint["kind"] == "HINGE":
+        return {"swing1": [0.0, float(joint["swing1"])], "swing2": [0.0, 0.0], "twist": [0.0, 0.0]}
+    if joint["kind"] == "CONE":
+        return {angle: [-float(joint[angle]), float(joint[angle])] for angle in ANGLES}
+    return {angle: [0.0, 0.0] for angle in ANGLES}
+
+
+def _held_ranges(found: Mapping[str, Any]) -> dict[str, list[float]] | None:
+    """The degrees each angle of a joint Unreal holds may turn from rest: its limit either way of
+    the offset its frames have at rest (a FREE angle all the way round); None when malformed."""
+    motions = cast(dict[str, Any], found.get("motions") or {})
+    limits = cast(dict[str, Any], found.get("limits") or {})
+    offset = found.get("offset")
+    if not isinstance(offset, (list, tuple)) or len(cast(Sequence[object], offset)) != 3:
+        return None
+    ranges: dict[str, list[float]] = {}
+    for angle in ANGLES:
+        middle, limit = _number(cast(Sequence[object], offset)[_OFFSET_INDEX[angle]]), _number(limits.get(angle))
+        if middle is None or limit is None:
+            return None
+        motion = motions.get(angle)
+        ranges[angle] = ([-180.0, 180.0] if motion == "FREE" else [middle, middle] if motion == "LOCKED"
+                         else [middle - limit, middle + limit])
+    return ranges
+
+
+def _compare_joint(want: Mapping[str, Any], found: Mapping[str, Any], verdict: _Verdict) -> None:
+    """One joint: each angle's motion exactly, its range from rest (Unreal's limits are symmetric
+    about the frames' offset at rest) within ``PHYSICS_ANGLE_TOLERANCE``, both frames at its
+    position within ``PHYSICS_PLACE_TOLERANCE``, its twist and swing 1 axes within
+    ``PHYSICS_ANGLE_TOLERANCE``."""
+    at = f"physics.joints.{want['bone']}"
+    motions = _motions(want)
+    held_motions = cast(dict[str, Any], found.get("motions") or {})
+    if {angle: held_motions.get(angle) for angle in ANGLES} != motions:
+        verdict.differ(f"{at}.motions", motions, found.get("motions"))
+    ranges, held = _ranges(want), _held_ranges(found)
+    if held is None or any(abs(h - w) > PHYSICS_ANGLE_TOLERANCE
+                           for angle in ANGLES for h, w in zip(held[angle], ranges[angle], strict=True)):
+        verdict.differ(f"{at}.limits", ranges, held)
+    position = cast(list[float], want["position"])
+    places = [found.get("position"), found.get("parent_position")]
+    if any(_distance(place, position) > PHYSICS_PLACE_TOLERANCE for place in places):
+        verdict.differ(f"{at}.position", position, places)
+    axes = {"twist_axis": want["twist_axis"], "swing1_axis": want["swing1_axis"]}
+    if any(_angle(found.get(key), cast(list[float], axis)) > PHYSICS_ANGLE_TOLERANCE for key, axis in axes.items()):
+        verdict.differ(f"{at}.axes", axes, {key: found.get(key) for key in axes})
 
 
 def _compare_animations(want: Mapping[str, Any], got: Mapping[str, Any], verdict: _Verdict) -> None:

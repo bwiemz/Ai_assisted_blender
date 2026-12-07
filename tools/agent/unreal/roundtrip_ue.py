@@ -24,8 +24,8 @@ builds them first with ``build_toon_master.py`` beside it (a renderer is needed 
 ``bones`` (``count``, ``roots``, ``names``); ``sockets`` (each ``name``, ``bone``, ``location``);
 ``materials`` (``slots``: each ``slot``, ``material``, ``overlay``; ``instances`` by name, every
 material instance in the destination: ``parent``, ``scalars``, ``vectors``, ``textures``,
-``flags``, ``masked``); ``collision`` (static: by shape); ``physics`` (skeletal: ``asset`` and
-its ``bodies``); ``animations`` by action (``path``, ``keys``, ``length``, ``root_motion``,
+``flags``, ``masked``); ``collision`` (static: by shape); ``physics`` (skeletal: ``asset``, its
+``bodies`` and ``joints``, ``read_physics``'); ``animations`` by action (``path``, ``keys``, ``length``, ``root_motion``,
 ``notifies``); ``lightmap`` (static: ``uv_index``, ``resolution``, ``generated``: the levels that
 generate lightmap UVs); ``springs`` (``asset``, ``springs``, ``colliders``; None without
 springs); ``render`` (``file``, ``error``). A failure writes ``error`` instead, and raises: the
@@ -161,13 +161,46 @@ def _shapes(counts):
             "CAPSULE": counts.get_editor_property("capsules"), "CONVEX": counts.get_editor_property("convexes")}
 
 
+def _element(element):
+    """One capsule or box of a ragdoll body, in component space at rest."""
+    return {"shape": str(element.get_editor_property("shape")), "radius": element.get_editor_property("radius"),
+            "length": element.get_editor_property("length"), "size": _vector(element.get_editor_property("size")),
+            "center": _vector(element.get_editor_property("center")), "axis": _vector(element.get_editor_property("axis"))}
+
+
+def _joint(joint):
+    """One constraint: its bones, each angle's motion and limit, the offset its frames have at rest
+    (degrees on the child frame's twist, swing 2 and swing 1 axes), both frames' places, and the
+    child frame's twist and swing 1 axes, in component space at rest."""
+    return {"bone": str(joint.get_editor_property("bone")), "parent": str(joint.get_editor_property("parent")),
+            "motions": {angle: str(joint.get_editor_property(f"{angle}_motion")) for angle in ("swing1", "swing2", "twist")},
+            "limits": {angle: joint.get_editor_property(f"{angle}_limit") for angle in ("swing1", "swing2", "twist")},
+            "offset": _vector(joint.get_editor_property("offset")),
+            "position": _vector(joint.get_editor_property("position")),
+            "parent_position": _vector(joint.get_editor_property("parent_position")),
+            "twist_axis": _vector(joint.get_editor_property("twist_axis")),
+            "swing1_axis": _vector(joint.get_editor_property("swing1_axis"))}
+
+
 def read_physics(mesh):
+    """The mesh's physics asset: each body's shapes by kind (``get_bodies``), and its mass (None when
+    Unreal works it out) and capsules and boxes; each constraint (``get_ragdoll``: 5.9's Python
+    reaches neither list)."""
     asset = mesh.get_editor_property("physics_asset")
     if asset is None:
-        return {"asset": None, "bodies": []}
-    return {"asset": asset.get_path_name(),
-            "bodies": [{"bone": str(body.get_editor_property("bone")), "shapes": _shapes(body.get_editor_property("shapes"))}
-                       for body in _readback().get_bodies(asset)]}
+        return {"asset": None, "bodies": [], "joints": []}
+    ragdoll = _readback().get_ragdoll(mesh)
+    held = {str(body.get_editor_property("bone")): body for body in ragdoll.get_editor_property("bodies")}
+    bodies = []
+    for body in _readback().get_bodies(asset):
+        bone = str(body.get_editor_property("bone"))
+        own = held.get(bone)
+        mass = own.get_editor_property("mass") if own is not None else -1.0
+        bodies.append({"bone": bone, "shapes": _shapes(body.get_editor_property("shapes")),
+                       "mass": mass if mass >= 0.0 else None,
+                       "elements": [] if own is None else [_element(e) for e in own.get_editor_property("elements")]})
+    return {"asset": asset.get_path_name(), "bodies": bodies,
+            "joints": [_joint(joint) for joint in ragdoll.get_editor_property("joints")]}
 
 
 def read_notifies(sequence):

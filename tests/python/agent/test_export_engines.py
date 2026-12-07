@@ -941,6 +941,69 @@ class ExportEnginesTest(unittest.TestCase):
         calls = [c.func.id for c in ast.walk(body) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)]
         self.assertLess(calls.index("make_physics_asset"), calls.index("report_physics"))
 
+    def test_ue_script_applies_the_ragdoll(self) -> None:
+        """With the ragdoll JSON and BlenderAgent's plugin, the script has AgentPhysicsLibrary
+        build the mesh's physics asset from it (the bodies Unreal made replaced) and saves it; it
+        says the JSON was not applied only when it was not (no plugin, or the plugin refused it:
+        then an error)."""
+        manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
+        text = (self.folder / "ue" / manifest["script"]).read_text()
+        built: list[tuple[object, str]] = []
+        saved: list[object] = []
+        said: dict[str, list[str]] = {"log": [], "log_warning": [], "log_error": []}
+
+        class Library:
+            refuses: bool = False
+
+            @classmethod
+            def build_physics_asset(cls, mesh: object, path: str) -> object:
+                built.append((mesh, path))
+                return None if cls.refuses else "SK_Hero_PhysicsAsset"
+
+        def run(*, plugin: bool, physics: str | None = "Hero.physics.json", asset: object = "SK_Hero_PhysicsAsset") -> bool:
+            for kept in said.values():
+                kept.clear()
+            scope = script_functions(text, "apply_ragdoll", "report_physics", "_path")
+            unreal = SimpleNamespace(EditorAssetLibrary=SimpleNamespace(save_loaded_asset=saved.append),
+                                     log=said["log"].append, log_warning=said["log_warning"].append,
+                                     log_error=said["log_error"].append)
+            if plugin:
+                unreal.AgentPhysicsLibrary = Library
+            scope.update(unreal=unreal, MANIFEST={"name": "Hero", "physics": physics}, FOLDER="/export", os=os)
+            mesh = Properties()
+            mesh.values["physics_asset"] = SimpleNamespace(get_path_name=lambda: "/Game/Hero/SK_Hero_PhysicsAsset")
+            if asset is None:
+                mesh.values["physics_asset"] = None
+            mesh.get_name = lambda: "SK_Hero"  # pyright: ignore[reportAttributeAccessIssue] (as Unreal's objects have)
+            applied = bool(scope["apply_ragdoll"](mesh))
+            scope["report_physics"](mesh, applied)
+            return applied
+
+        self.assertTrue(run(plugin=True))
+        self.assertEqual([path for _, path in built], [os.path.join("/export", "Hero.physics.json")])
+        self.assertEqual(saved, ["SK_Hero_PhysicsAsset"])
+        self.assertEqual((said["log_warning"], said["log_error"]), ([], []))
+        self.assertFalse(run(plugin=False))
+        self.assertEqual(len(built), 1)
+        self.assertEqual(len(said["log_warning"]), 1)
+        self.assertIn("BlenderAgentRuntime", said["log_warning"][0])
+        Library.refuses = True
+        self.assertFalse(run(plugin=True))
+        self.assertEqual((len(built), len(saved)), (2, 1))
+        self.assertEqual(len(said["log_error"]), 1)
+        self.assertIn("LogAgentPhysics", said["log_error"][0])
+        self.assertEqual(said["log_warning"], [])  # the plugin is there: no telling to enable it
+        Library.refuses = False
+        self.assertFalse(run(plugin=True, physics=None))  # no ragdoll: nothing to say
+        self.assertFalse(run(plugin=True, asset=None))  # no asset to build on (make_physics_asset failed)
+        self.assertEqual(len(built), 2)
+        self.assertEqual(len(said["log_warning"]), 1)
+        # main builds it on the asset make_physics_asset made, then reports.
+        body = next(n for n in ast.parse(text).body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        calls = [c.func.id for c in ast.walk(body) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)]
+        self.assertLess(calls.index("make_physics_asset"), calls.index("apply_ragdoll"))
+        self.assertLess(calls.index("make_physics_asset"), calls.index("report_physics"))
+
     def test_ue_script_keeps_simultaneous_notifies(self) -> None:
         """Unreal moves a notify off a track that holds one at its time. The script gives events
         that start together tracks of their own, so a re-import replaces every one it made and

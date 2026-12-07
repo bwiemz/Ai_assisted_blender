@@ -9,9 +9,11 @@ the BlenderAgentRuntime plugin's AgentLodLibrary: 5.9's Python cannot reach them
 file's own lightmap UVs when the manifest has them, else generated ones on a free UV channel,
 none past Lightmass's 4), adds bone sockets and makes a material instance from the texture set, or for a toon export instances of the toon and
 outline master materials with every contract parameter (warning of any the toon master, built
-before them, does not declare). With a ragdoll it logs that the physics JSON
-was not applied: the physics asset is the one Unreal makes from the bones (made through the editor
-when the import made none, as 5.9's Interchange import does not). With springs it imports
+before them, does not declare). With a ragdoll, the physics asset (made through the editor when
+the import made none, as 5.9's Interchange import does not) gets the physics JSON's bodies and
+joints, in place of those Unreal makes from the bones, through the BlenderAgentRuntime plugin's
+``AgentPhysicsLibrary``; without the plugin it keeps Unreal's, and the script says the JSON was not
+applied. With springs it imports
 ``<name>.springs.json`` as ``DA_<name>_Springs`` through the BlenderAgentRuntime plugin's factory
 (``tools/agent/unreal/Plugins``), or says the plugin is needed. Each animation with a move gets
 its markers and events as Montage Notifies named after them and its cancel windows as Montage
@@ -595,16 +597,41 @@ def make_physics_asset(mesh):
     unreal.EditorAssetLibrary.save_loaded_asset(asset)
 
 
-def report_physics(mesh):
-    """Unreal 5.9's Python cannot add, remove or shape physics bodies (the body setups and their
-    shapes are not exposed to it), so the mesh keeps the physics asset Unreal made on import, and
-    the ragdoll JSON stays the contract for a C++ or editor-utility importer."""
-    if not MANIFEST.get("physics"):
+def apply_ragdoll(mesh):
+    """The ragdoll JSON's bodies and joints on the mesh's physics asset, in place of those Unreal
+    made, through BlenderAgent's BlenderAgentRuntime plugin (AgentPhysicsLibrary: Unreal 5.9's
+    Python cannot add, remove or shape physics bodies), then the asset saved. Whether it was
+    applied: not without the JSON, the asset or the plugin, nor when the plugin refuses the JSON
+    (an error: its reason is in LogAgentPhysics)."""
+    relative = MANIFEST.get("physics")
+    library = getattr(unreal, "AgentPhysicsLibrary", None)
+    if not relative or library is None or mesh.get_editor_property("physics_asset") is None:
+        return False
+    asset = library.build_physics_asset(mesh, _path(relative))
+    if asset is None:
+        unreal.log_error("%s: the BlenderAgentRuntime plugin refused %s: the physics asset is Unreal's own (the "
+                         "reason is in LogAgentPhysics)" % (MANIFEST["name"], relative))
+        return False
+    unreal.EditorAssetLibrary.save_loaded_asset(asset)
+    unreal.log("%s: the physics asset holds %s's bodies and joints" % (MANIFEST["name"], relative))
+    return True
+
+
+def report_physics(mesh, applied):
+    """A ragdoll JSON not applied, the script says why: the mesh has no physics asset, or BlenderAgent's
+    BlenderAgentRuntime plugin is missing and the mesh keeps the physics asset Unreal made on import
+    (Unreal 5.9's Python cannot shape physics bodies). A refusal by the plugin is ``apply_ragdoll``'s
+    error."""
+    if not MANIFEST.get("physics") or applied:
         return
     asset = mesh.get_editor_property("physics_asset")
-    unreal.log_warning("%s: %s was not applied: the physics asset %s is Unreal's own (Unreal 5.9's Python "
-                       "cannot shape physics bodies)" % (MANIFEST["name"], MANIFEST["physics"],
-                                                         asset.get_path_name() if asset else "(none)"))
+    if asset is None:
+        unreal.log_warning("%s: %s was not applied: %s has no physics asset" % (MANIFEST["name"], MANIFEST["physics"],
+                                                                                 mesh.get_name()))
+    elif getattr(unreal, "AgentPhysicsLibrary", None) is None:
+        unreal.log_warning("%s: %s was not applied: the physics asset %s is Unreal's own (enable BlenderAgent's "
+                           "BlenderAgentRuntime plugin, tools/agent/unreal/Plugins, to build it from the JSON)"
+                           % (MANIFEST["name"], MANIFEST["physics"], asset.get_path_name()))
 
 
 def import_springs():
@@ -641,7 +668,7 @@ def main():
         sequences = import_animations(mesh.get_editor_property("skeleton"))
         make_montages(sequences)
         make_physics_asset(mesh)
-        report_physics(mesh)
+        report_physics(mesh, apply_ragdoll(mesh))
         import_springs()
     if TOON is None or make_toon_instances(textures, mesh, kind) is None:
         make_material_instance(textures, mesh, kind)

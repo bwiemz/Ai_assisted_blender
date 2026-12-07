@@ -1547,10 +1547,11 @@ def export_asset(
         too, as must a highlight's UV map. Outline shells are never written, toon or not.
     :param physics: Write the skeleton's ragdoll (``agent.rig.physics.ragdoll``, and its joints:
         those ``joint_limits`` stored, else its defaults) as ``<name>.physics.json``
-        (``export_physics``, in the target's axes and units). Unreal 5.9's Python cannot shape
-        physics bodies, so the UE5 script keeps the physics asset Unreal makes from the bones (it
-        has the editor make one when the import made none, as 5.9's Interchange import does not)
-        and logs that the JSON was not applied: the JSON is the contract.
+        (``export_physics``, in the target's axes and units). The UE5 script has the editor make
+        the physics asset when the import made none (5.9's Interchange import does not), then
+        builds the JSON's bodies and joints on it through BlenderAgent's BlenderAgentRuntime plugin
+        (Unreal 5.9's Python cannot shape physics bodies); without the plugin the asset keeps the
+        bodies Unreal makes from the bones, and the script logs that the JSON was not applied.
     :param springs: Write the skeleton's springs and colliders (``agent.rig.set_spring``,
         ``set_colliders``): UE5 as ``<name>.springs.json`` (``export_springbones``' ``AGENT_UE``),
         Unity as ``<name>.springs.json`` in the ``VRMC_springBone`` format (Unity's FBX path has
@@ -1927,7 +1928,7 @@ def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
         ``message``) with ``failed`` the ones that did not pass; ``toon``: ``present`` (the
         manifest lists a toon contract and it reads) and ``missing_textures`` (its texture files
         not in the folder); with ``unreal``, ``unreal``: ``passed``, ``mismatches``, ``notes``
-        (differences the export does not promise away: Unreal's own physics bodies), ``render``,
+        (differences the export does not promise away), ``render``,
         ``path`` (the readback, ``roundtrip.json`` beside the manifest) and ``log``.
     :raises FileNotFoundError: With ``unreal``, when ``tools/agent/unreal`` is not found.
     :raises RuntimeError: With ``unreal``, when the round-trip cannot run (no Zen server, the

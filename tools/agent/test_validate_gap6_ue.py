@@ -21,6 +21,7 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     judge_polish_export,
     judge_polish_gym,
     judge_polish_instance,
+    judge_ragdoll,
 )
 
 
@@ -233,6 +234,53 @@ class PerfTest(unittest.TestCase):
         step = Step("kit")
         judge_perf(step, perf_report("T1"), "T2")
         self.assertEqual(len(step.problems), 1, step.problems)
+
+
+
+def ragdoll_case(bodies: int = 12, joints: int = 11, **result: Any) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """``roundtrip.run``'s result on Lyra, its readback (``bodies`` and ``joints`` read back) and
+    her ragdoll JSON (12 bodies, 11 joints)."""
+    run: dict[str, Any] = {"passed": True, "mismatches": [], "notes": [], "path": "/out/roundtrip/lyra/roundtrip.json",
+                           **result}
+    record: dict[str, Any] = {"physics": {"asset": "/Game/Lyra/SK_Lyra_PhysicsAsset.SK_Lyra_PhysicsAsset",
+                          "bodies": [{"bone": f"b{i}"} for i in range(bodies)],
+                          "joints": [{"bone": f"b{i + 1}"} for i in range(joints)]}}
+    physics: dict[str, Any] = {"bodies": [{"bone": f"b{i}"} for i in range(12)],
+                               "joints": [{"bone": f"b{i + 1}"} for i in range(11)]}
+    return run, record, physics
+
+
+class RagdollTest(unittest.TestCase):
+    def test_passes(self) -> None:
+        """Every body and joint of the JSON read back, no mismatch: no problem, the counts recorded."""
+        step = Step("lyra")
+        judge_ragdoll(step, *ragdoll_case())
+        self.assertEqual(step.problems, [])
+        self.assertEqual((step.found["bodies"], step.found["joints"]), (12, 11))
+        self.assertEqual((step.found["expected_bodies"], step.found["expected_joints"]), (12, 11))
+
+    def test_mismatches_are_problems(self) -> None:
+        """A round-trip mismatch is a problem naming its field."""
+        step = Step("lyra")
+        mismatch: dict[str, Any] = {"field": "physics.joints.calf_l.limits", "expected": {}, "got": {}}
+        judge_ragdoll(step, *ragdoll_case(passed=False, mismatches=[mismatch]))
+        self.assertEqual(len(step.problems), 1)
+        self.assertIn("physics.joints.calf_l.limits", step.problems[0])
+
+    def test_counts_are_the_jsons(self) -> None:
+        """A readback with a body or joint fewer than the JSON's is a problem, whatever the verdict says."""
+        for bodies, joints, named in ((11, 11, "bodies"), (12, 10, "joints")):
+            with self.subTest(bodies=bodies, joints=joints):
+                step = Step("lyra")
+                judge_ragdoll(step, *ragdoll_case(bodies, joints))
+                self.assertEqual(len(step.problems), 1, step.problems)
+                self.assertIn(named, step.problems[0])
+
+    def test_no_physics_asset_is_a_problem(self) -> None:
+        step = Step("lyra")
+        run, _, physics = ragdoll_case()
+        judge_ragdoll(step, run, {"physics": None}, physics)
+        self.assertTrue(step.problems)
 
 
 if __name__ == "__main__":

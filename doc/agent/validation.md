@@ -2386,3 +2386,35 @@ Two of Unreal's counts are reported but not budgeted, because they are unreliabl
 - **Texture samples.** Unreal's estimate counts only Sample expressions, and the toon master samples its textures inside Custom HLSL nodes. So its instances read 0, and the outline reads 3.
 
 The full report for each asset is `perf.json` beside its manifest, under `<out>/perf/`.
+
+## The ragdoll built from its JSON (Task 157)
+
+```bash
+python3 tools/agent/validate_gap6_ue.py --only roundtrip --out ~/BlenderAgent/bench-out/gap6_ue_roundtrip
+```
+
+The check has three steps:
+
+- **Build.** The BlenderAgentRuntime plugin is built into AgentCheck.
+- **Tests.** Every plugin automation test runs, `BlenderAgent.Physics.Build` included.
+- **Lyra.** Gap list 5's export of Lyra, copied first, gets its import script written again by this checkout. `roundtrip.run` then imports it and compares what Unreal holds against the export.
+
+Each step must pass. Lyra must show no mismatch and must hold every body and joint of her `Lyra.physics.json`.
+
+The run of 2026-12-06 passed all three. The build took 19 s, the nine automation tests 14 s, and Lyra 35 s. No engine file was written.
+
+| | Lyra |
+|---|---|
+| Physics asset | `SK_Lyra_PhysicsAsset`: Unreal's 4 bodies, replaced by the JSON's |
+| Bodies | 12 of 12, all capsules, masses 1.6 to 11.4 kg |
+| Joints | 11 of 11: 7 cones (all three angles limited), 4 hinges (swing 1 limited, swing 2 and twist locked) |
+| Mismatches | none: per body, shape, mass, radius, length, centre and axis; per joint, motions, limits, both frame positions, twist and swing-1 axes |
+
+Two runs before it failed, and each failure changed the code:
+
+- **Run 1 kept Unreal's 4 bodies.** The plugin refused every bone scaled at rest. But Unreal's import scales a Blender rig's bones 100 times: it bakes the armature object's ×100 into the root. The plugin now stores each shape's sizes divided by its bone's uniform scale, and Unreal multiplies them back. A bone scaled unevenly or mirrored is still refused. `BlenderAgent.Physics.Build` gained a ×100 skeleton that must read back the unscaled numbers.
+- **Run 3 had one mismatch.** It read `spine_01`, a sphere-like capsule of length 0, as 0.1 cm: Unreal's run-time floor for a capsule's length. The readback now gives the sizes the asset holds, times the bone's scale. The test fixture's pelvis is a zero-length capsule that must read back 0.
+
+Run 2 was refused before it built. Unreal's build tool would have recompiled the engine's NetCore module. A plugin header had changed, so the dry run ran UnrealHeaderTool. The header tool rewrote `NetCore.init.gen.cpp` in the sandbox with a package CRC other than the engine's, and so NetCore looked outdated. `ue.build_plugins` now runs its dry run a second time before refusing: by then the header tool's output is up to date, and the second dry run lists only the plugin.
+
+The full record is `roundtrip.json`, in `<out>/roundtrip/lyra/`.
