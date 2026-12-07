@@ -2625,3 +2625,37 @@ After the review's fixes, the second run, on 2026-12-07, passed every step:
 - Each system passed the new `inputs` check: every module input its plan sets read back as planned.
 - The VAT's IoU was 0.9966, 0.9962 and 0.9972 again. The shots drew 76947, 76866 and 76819 pixels (VAT); 20535, 20537 and 20522 (trail); and 4816, 36233 and 70068 (flipbook). The smear's curve was over 0.01 on frames 8 to 11.
 - No engine file and no Blender config file was written.
+
+## A World Partition level with the landscape, placements and HLOD layers (Task 162)
+
+```bash
+python3 tools/agent/validate_gap6_ue.py --only world
+```
+
+The world case has these steps:
+
+- **Build and tests.** AgentCheck is built and every BlenderAgent automation test runs (`PLUGIN_TESTS`, now 17). One is new: `World.HLODSetup` puts two HLOD layers in a new partitioned world's first spatially loaded HLOD setup and reads the setups back. Setting them again leaves each layer in one setup, and the setup keeps the layers it held. It refuses no world, a world without World Partition, and a missing layer, leaving the setups unchanged.
+- **Export.** The installed build makes gap list 5's district and exports, in UE5 axes and units:
+  - its ground as a 505 × 505 heightmap with its sidecar (`export_heightmap`), and its `slope` and `height` masks as 8-bit PNGs (`export_masks(..., bit_depth=8)`);
+  - the middle block's 11 buildings, each centred on its footprint and exported as `Building00` to `Building10` (`verify` must pass), and gap list 5's street lamp as `Lamp`;
+  - the block's layout (`export.layout.export_layout`): the buildings where they stood and the lamps within 10 m of the block, 19 placements in 2 cells.
+- **world.** `world.build` makes `/Game/World/District/District` from the Open World template, runs the assets' import scripts, makes the landscape and its two paint layers, places the layout in one actor per cell and HLOD layer, and makes `HL_Instanced` (instancing: the lamp, placed 8 times) and `HL_Merged` (merged mesh: the buildings, each placed once). It then builds HLODs with `WorldPartitionBuilderCommandlet -Builder=WorldPartitionHLODsBuilder`, sandboxed, and opens the level again to read it back. Every check `world.evaluate` makes must pass.
+
+The first run to pass, on 2026-12-07, passed every step:
+- Times: the build took 5.1 s, the tests 14.3 s, the export 2.5 s and the world 78.8 s (the HLOD build 17.0 s of it).
+- All 17 plugin tests succeeded.
+- No engine file and no Blender config file was written.
+
+| Check | Read back | Expected |
+|---|---|---|
+| Landscape | 505 × 505 (8 × 8 components of one 63-quad section), 640 × 440 m | the sidecar's size and extent: 0.0 % apart |
+| Heights | 3.92 to 999.07 cm | the sidecar's 0.039 to 9.991 m: 0.0 % apart |
+| Paint layers (mean weight) | `height` 0.4994, `slope` 0.0262 | the masks' 0.5011 and 0.0286 (within 0.05) |
+| Placements | 19 instances in 4 actors, every component Static | the layout's 19 |
+| HLOD layers | each placement actor in its planned layer; both layers in the main grid's `HLOD0` setup | |
+| HLOD actors | `HL_Instanced` 2, `HL_Merged` 2 (one per cell holding placements), all 8 of the level's built and saved | at least 1 per layer |
+
+Earlier runs on the same day found three faults:
+- Run 1 stopped in the export: its Blender script called `export_layout` from `agent.export` instead of `agent.export.layout`.
+- Runs 2 and 3 passed every check but the HLOD actors: none for either layer. The builder skips an actor with no HLOD-relevant component, and a Movable static mesh component is not relevant. Instanced static mesh components start Movable. Run 3 set them Static and they came back Movable: the spawned actor's root was Movable, and Unreal does not attach a Static component under a Movable one (probe 5, decisions). `world_ue.py` now makes the root Static first.
+- Run 2's make log was lost, because the read's log has the same name. `world.build` now keeps each run's log in its `out` folder as `make.log`, `hlods.log` and `read.log`.

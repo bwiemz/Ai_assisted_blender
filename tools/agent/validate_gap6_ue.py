@@ -8,7 +8,7 @@ with any Python 3.11+ that has numpy, alone (no Blender test suite, validation, 
 Unreal at the same time: Unreal takes 10-20 GB)::
 
     python3 tools/agent/validate_gap6_ue.py [--only gym] [--only perf] [--only polish] [--only roundtrip]
-        [--only cloth] [--only anim] [--only fx] [--out DIR] [--project DIR]
+        [--only cloth] [--only anim] [--only fx] [--only world] [--out DIR] [--project DIR]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -98,6 +98,19 @@ drawn shot at each of ``fx.SHOTS`` times, the VAT's silhouette IoU at least ``fx
 Last, ``check_combat_import.py`` imports the smeared export: her mesh must have the ``smear`` morph
 target, and her slash's ``smear`` curve, read frame by frame, must be over ``SMEAR_LEVEL`` on
 exactly the frames the smear keyed.
+
+``world`` (Task 162): the plugins built and their automation tests run (as for ``roundtrip``), then the
+installed build makes gap list 5's district terrain (``validate_gap5.py``'s: hills, the road grid
+conformed into it) and its middle block's buildings (as ``validate_gap6.py``'s ``import_block``),
+and writes into ``<out>/world``: the terrain's UE5 heightmap (``terrain/district.png`` and its
+sidecar), its ``WORLD_MASKS`` as 8-bit masks, each building exported for UE5 centred on its
+footprint (``assets/Building<k>``) and placed by a collection instance where it stood, gap list 5's
+street lamp exported (``assets/Lamp``) and its copies within ``WORLD_LAMP_REACH`` m of the block
+placed, and the layout of both (``layout/block_layout.json``). ``world.build`` then makes the level
+``WORLD_NAME`` from them, with HLOD layers ``WORLD_LAYERS``: it must pass every check (the
+landscape's extent and height range within ``world.TOLERANCE`` of the sidecar's, each layer
+painted, every placement made in its HLOD layer, HLOD actors of both layers), with the layout's
+placement count planned.
 """
 
 from __future__ import annotations
@@ -125,6 +138,7 @@ import perf  # tools/agent/unreal
 import roundtrip  # tools/agent/unreal
 import ue  # tools/agent/unreal
 import validate_gap5_ue as gap5  # pyright: ignore[reportImplicitRelativeImport]
+import world  # tools/agent/unreal
 from agent_labels import gpu  # scripts/modules: gym puts it on the path
 
 DEFAULT_OUT = Path("~/BlenderAgent/bench-out/gap6_ue").expanduser()
@@ -560,11 +574,13 @@ def perf_check(out: Path, project: Path) -> list[gap5.Step]:
 
 
 #: Every automation test of the plugins (``BlenderAgent.*``): gap list 5's, the physics
-#: library's, the cloth library's, the anim-graph library's and the motion-matching plugin's. The
-#: ``roundtrip``, ``cloth`` and ``anim`` cases each build both plugins and run them all
-#: (``plugin_tests``): Unreal runs every test the plugins declare, so each case expects them all.
+#: library's, the cloth library's, the anim-graph library's, the motion-matching plugin's, the
+#: effects library's and the world library's. The ``roundtrip``, ``cloth``, ``anim``, ``fx`` and
+#: ``world`` cases each build both plugins and run them all (``plugin_tests``): Unreal runs every
+#: test the plugins declare, so each case expects them all.
 PLUGIN_TESTS = (*gap5.PLUGIN_TEST_NAMES, "Physics.Build", "Cloth.Build", "Cloth.Rebuild", "AnimGraph.PostProcess",
-                "AnimGraph.Locomotion", "MotionMatching.Database", "Fx.Edit", "Fx.Compile")
+                "AnimGraph.Locomotion", "MotionMatching.Database", "Fx.Edit", "Fx.Compile",
+                "World.HLODSetup")
 #: Seconds the Blender side of ``roundtrip`` may take (an import script written).
 ROUNDTRIP_BLENDER_TIMEOUT = 600
 
@@ -1125,9 +1141,152 @@ def fx_check(out: Path, project: Path) -> list[gap5.Step]:
     return steps
 
 
+#: The level ``world`` makes, and its HLOD layers (instancing, merged mesh).
+WORLD_NAME = "District"
+WORLD_LAYERS = ("Instanced", "Merged")
+#: The terrain masks ``world`` paints (``agent.terrain.masks``'s).
+WORLD_MASKS = ("slope", "height")
+#: Metres round the middle block within which its street lamps are placed.
+WORLD_LAMP_REACH = 10.0
+#: Seconds the Blender side of ``world`` may take: the district and its exports.
+WORLD_BLENDER_TIMEOUT = 1800
+
+#: Blender side of ``world``, in an empty file (module notes). Its folder is the argument after --.
+_WORLD_MAIN = """
+import json
+import sys
+from pathlib import Path
+sys.path[:0] = [@MODULES@, @TOOLS@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+import bpy
+import numpy as np
+from mathutils import Matrix, Vector
+from agent import building, city, export, terrain
+import validate_gap5 as gap5
+folder = Path(sys.argv[sys.argv.index("--") + 1])
+bpy.ops.wm.read_factory_settings(use_empty=True)
+size, cell, heights = gap5._GROUND
+hf = terrain.generate(size, cell_size=cell, kind="HILLS", height_range=heights, seed=7)
+graph = city.road_network(gap5._DISTRICT, kind="GRID", seed=7)
+flat = city.conform_terrain(hf, graph, sidewalk=gap5._SIDEWALK)
+sidecar = terrain.export_heightmap(flat, str(folder / "terrain" / "district.png"), engine="UE5")
+fields = terrain.masks(flat)
+masks = terrain.export_masks({name: fields[name] for name in @MASKS@}, str(folder / "terrain"), bit_depth=8)
+blocks = city.blocks(graph, sidewalk=gap5._SIDEWALK)
+middle = int(np.argmin([float(np.linalg.norm(block.mean(axis=0))) for block in blocks]))
+lots = city.lots(blocks[middle], seed=middle)
+made = city.populate(lots, style="VICTORIAN", floors=(2, 5), seed=7, heightfield=flat, name="Block")
+placed, names, manifests, failed = [], {}, [], []
+built = [child for child in made.children if any(obj.type == "MESH" for obj in child.all_objects)]
+for index, child in enumerate(built):
+    record = json.loads(child[building.BUILDING_RECORD])
+    corners = np.array(record["footprint"])[:, :2]
+    centre = Vector((*corners.mean(axis=0), float(record["level"])))
+    for obj in child.all_objects:
+        if obj.parent is None:
+            obj.matrix_world = Matrix.Translation(-centre) @ obj.matrix_world
+    asset = f"Building{index:02d}"
+    exported = export.export_asset([obj for obj in child.all_objects if obj.type == "MESH"], target="UE5",
+                                   out_dir=str(folder / "assets" / asset), name=asset, lods=False)
+    failed += [f for f in export.verify(exported["manifest_path"])["failed"]
+               if not str(f.get("check", "")).startswith("unreal ")]
+    manifests.append(exported["manifest_path"])
+    holder = bpy.data.objects.new(f"{child.name}_at", None)
+    holder.instance_type = "COLLECTION"
+    holder.instance_collection = child
+    holder.location = centre
+    bpy.context.scene.collection.objects.link(holder)
+    names[child.name] = asset
+    placed.append(holder)
+lamp = gap5._prop("Lamp", [((0.0, 0.0, 2.25), (0.16, 0.16, 4.5)), ((0.0, -0.45, 4.4), (0.25, 0.9, 0.12))])
+furniture = city.furniture(graph, {"lamp": lamp}, heightfield=flat, name="Lamps")
+low, high = blocks[middle].min(axis=0) - @REACH@, blocks[middle].max(axis=0) + @REACH@
+lamps = [obj for obj in furniture.objects if all(low[k] <= obj.location[k] <= high[k] for k in range(2))]
+if lamps:
+    lamp.hide_set(False)
+    lamp.hide_render = False
+    exported = export.export_asset([lamp], target="UE5", out_dir=str(folder / "assets" / "Lamp"), name="Lamp",
+                                   lods=False)
+    manifests.append(exported["manifest_path"])
+    names[lamp.data.name] = "Lamp"
+layout = export.layout.export_layout([*placed, *lamps], str(folder / "layout" / "block_layout.json"), names=names)
+print("AGENT_WORLD " + json.dumps({
+    "heightmap": str(folder / "terrain" / "district.json"), "masks": {k: str(v) for k, v in masks.items()},
+    "layout": layout["filepath"], "assets": manifests, "buildings": len(placed), "lamps": len(lamps),
+    "placements": len(layout["placements"]), "cells": len(layout["cells"]), "verify_failed": failed,
+    "height_range_m": [sidecar["height_min_m"], sidecar["height_max_m"]], "size": [sidecar["width"], sidecar["height"]]}))
+"""
+
+
+def judge_world(step: gap5.Step, result: Mapping[str, Any], made: Mapping[str, Any]) -> None:
+    """``world.build``'s result for the district: every check passed (each failed one a problem,
+    with its value and limit), planned with ``made``'s placement count (the layout Blender wrote),
+    and an ``hlod.<layer>`` check for each of ``WORLD_LAYERS`` (each layer holds placements); the
+    level, checks, logs and report recorded."""
+    for key in ("map", "checks", "logs", "path"):
+        step.found[key] = result.get(key)
+    checks = cast(list[dict[str, Any]], result.get("checks") or [])
+    for check in checks:
+        _ = step.need(bool(check.get("passed")), f"{check.get('name')}: {check.get('value')} (limit {check.get('limit')})")
+    by_name = {str(check.get("name")): check for check in checks}
+    planned = by_name.get("placements", {}).get("limit")
+    _ = step.need(planned == made.get("placements"),
+                  f"the level was planned with {planned} placements, not the layout's {made.get('placements')}")
+    for layer in WORLD_LAYERS:
+        _ = step.need(f"hlod.HL_{layer}" in by_name, f"no hlod.HL_{layer} check: that HLOD layer holds no placement")
+
+
+def world_check(out: Path, project: Path) -> list[gap5.Step]:
+    """The plugins' tests, then the district made in Blender and built into a World Partition level
+    in Unreal (module notes)."""
+    with gpu.lock("unreal"):
+        gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (the gym's courtesy to the critic, the same worker)
+        tests, project_file = plugin_tests(project)
+    if project_file is None:
+        return tests
+    step = gap5.Step("export")
+    folder = out / "world"
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    script = folder / "world_case.py"
+    _ = script.write_text(_WORLD_MAIN.replace("@MODULES@", repr(str(gap5.MODULES))).replace("@TOOLS@", repr(str(TOOLS)))
+                          .replace("@MASKS@", repr(WORLD_MASKS)).replace("@REACH@", repr(WORLD_LAMP_REACH)),
+                          encoding="utf-8")
+    line = [str(gap5.BLENDER), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script),
+            "--", str(folder)]
+    done = subprocess.run(line, capture_output=True, text=True, timeout=WORLD_BLENDER_TIMEOUT, check=False)
+    log = folder / "world_case.log"
+    _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+    printed = [cast(dict[str, Any], json.loads(text[len("AGENT_WORLD "):])) for text in done.stdout.splitlines()
+               if text.startswith("AGENT_WORLD ")]
+    if not step.need(done.returncode == 0 and len(printed) == 1, f"the world case failed (see {log})"):
+        step.end()
+        return [*tests, step]
+    made = printed[0]
+    step.found.update({key: made.get(key) for key in ("size", "height_range_m", "buildings", "lamps", "placements",
+                                                      "cells", "layout")})
+    _ = step.need(not made["verify_failed"], f"an asset's verify failed: {made['verify_failed']}")
+    _ = step.need(int(made["buildings"]) > 0 and int(made["lamps"]) > 1,
+                  f"{made['buildings']} buildings and {made['lamps']} lamps: each HLOD layer needs placements")
+    step.end()
+    built = gap5.Step("world")
+    try:
+        result = world.build(str(made["heightmap"]), layout=str(made["layout"]),
+                             masks=cast(dict[str, str], made["masks"]), assets=cast(list[str], made["assets"]),
+                             hlod_layers=WORLD_LAYERS, name=WORLD_NAME, project=project)
+    except (RuntimeError, ValueError) as ex:
+        _ = built.need(False, f"world.build failed: {ex}")
+    else:
+        judge_world(built, result, made)
+    built.end()
+    return [*tests, step, built]
+
+
 CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"anim": anim_check, "cloth": cloth_check, "fx": fx_check,
                                                               "gym": gym_check, "perf": perf_check, "polish": polish_check,
-                                                              "roundtrip": roundtrip_check}
+                                                              "roundtrip": roundtrip_check, "world": world_check}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

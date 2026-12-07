@@ -4,8 +4,8 @@
 
 """
 Unreal Editor, headless, for BlenderAgent's engine checks: find the editor, make the scratch
-project (with this folder's code plugins copied in), build those plugins, run a Python script or
-automation tests in it and read its log. Blender-free: the checks run it from any Python 3.11+.
+project (with this folder's code plugins copied in), build those plugins, run a Python script,
+automation tests or a commandlet in it and read its log. Blender-free: the checks run it from any Python 3.11+.
 
 Nothing here writes in the engine's folder: every Unreal process (the editor, UBT) runs in a
 sandbox (``bwrap``, ``sandboxed``) where that folder is the read-only lower layer of an overlay
@@ -323,6 +323,29 @@ def automation_command(editor: Path, project: Path, tests: str) -> list[str]:
             "-nullrhi"]
 
 
+def commandlet_command(editor: Path, project: Path, commandlet: str, args: Sequence[str], *,
+                       render: bool = False) -> list[str]:
+    """
+    The command line that runs ``commandlet`` (``-run=<commandlet>``) in ``project`` with ``args``
+    after it, on the engine's own Zen and without source control (``-SCCProvider=None``).
+
+    :param args: The commandlet's own arguments (a map's package path, ``-Builder=...``), as given.
+    :param render: Let the commandlet render, offscreen (``-AllowCommandletRendering
+        -RenderOffscreen``), as the HLOD builder must to bake merged meshes; else it has no
+        renderer at all (``-nullrhi``).
+    :raises ValueError: For a ``commandlet`` that is not a name (letters, digits and _).
+    :raises TypeError: For ``args`` that are not all strings.
+    """
+    if not isinstance(cast(object, commandlet), str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", commandlet):
+        raise ValueError(f"commandlet: expected a commandlet's name (letters, digits and _), not {commandlet!r}")
+    if isinstance(cast(object, args), str) or not all(isinstance(cast(object, arg), str) for arg in args):
+        raise TypeError(f"args: expected a sequence of strings, not {args!r}")
+    shown = ["-AllowCommandletRendering", "-RenderOffscreen"] if render else ["-nullrhi"]
+    return [str(editor), str(project.resolve()), f"-run={commandlet}", *args, "-unattended", "-nosplash", "-nopause",
+            "-stdout", "-FullStdOutLogOutput", "-log", f"-NoZenAutoLaunch=127.0.0.1:{ZEN_PORT}", "-SCCProvider=None",
+            *shown]
+
+
 def build_command(project: Path, *, log: Path, jobs: int = 8, outdated: Path | None = None) -> list[str]:
     """
     The command line that builds ``project``'s editor target (its code plugins) with UBT, in
@@ -460,6 +483,26 @@ def run_automation(project: Path, tests: str, *, timeout: float = 3600.0) -> UER
     line = sandboxed(automation_command(find_editor(), project, tests))
     _need_zen()
     return _run(capped(line), _log(project, "agent_tests.log"), timeout, dict(os.environ))
+
+
+def run_commandlet(project: Path, commandlet: str, args: Sequence[str] = (), *, render: bool = False,
+                   timeout: float = 3600.0) -> UERun:
+    """
+    Run ``commandlet`` in ``project`` with Unreal Editor headless (``commandlet_command``) and wait
+    for it, sandboxed and capped in memory like a script run.
+
+    :param render: Let it render offscreen (a GPU is needed), as the World Partition HLOD builder
+        must.
+    :param timeout: Seconds before the run is killed (its return code is then -9).
+    :return: The run; its log is ``Saved/Logs/agent_<commandlet>.log`` in the project.
+    :raises RuntimeError: If the engine's own Zen server is not running, or without ``bwrap``.
+    :raises FileNotFoundError: If there is no editor (``find_editor``).
+    :raises ValueError: For a ``commandlet`` that is not a name.
+    :raises TypeError: For ``args`` that are not all strings.
+    """
+    line = sandboxed(commandlet_command(find_editor(), project, commandlet, args, render=render))
+    _need_zen()
+    return _run(capped(line), _log(project, f"agent_{commandlet}.log"), timeout, dict(os.environ))
 
 
 def build_plugins(project: Path, *, jobs: int = 8, timeout: float = 3600.0) -> UERun:

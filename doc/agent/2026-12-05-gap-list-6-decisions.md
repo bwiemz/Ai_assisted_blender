@@ -274,3 +274,33 @@ After the review:
 
   An input it cannot read back (an HLSL expression) fails the check.
 - `EditFxSystem` refuses a local value that does not name every field of its type, and names the ones missing. Unreal's JSON converter skips a field it is not given, so a misspelt `{"Valu": 0.5}` left the input as it was. Its own strict mode refuses that value too, but logs an engine error that fails any automation test running the edit.
+
+### Task 162 (G67a): Landscape, World Partition and HLOD layers
+
+Discovery (Unreal 5.9 source and four probes in AgentCheck, 2026-12-07). What Python reaches:
+
+| Step | Python in 5.9 | How |
+|---|---|---|
+| A World Partition level from the Open World template | yes | `LevelEditorSubsystem.new_level_from_template(path, "/Engine/Maps/Templates/OpenWorld")`. It refuses a path that holds an asset. |
+| Load every actor of a partitioned level | yes | `WorldPartitionBlueprintLibrary.get_actor_descs()` and `load_actors(guids)` |
+| Make a landscape, import heights and weights | yes | `LandscapeEditorSubsystem` (new in 5.9, experimental): `create_landscape`, `import_heightmap_from_file`, `create_target_layer_info`, `add_target_layer`, `import_weightmap_from_file`, `get_heightmap_data`, `get_weightmap_data`, `delete_landscape` |
+| HLOD layer assets | yes | `AssetTools.create_asset(name, folder, HLODLayer, HLODLayerFactory())`, then `layer_type` (`INSTANCING`, `MESH_MERGE`). Setting it replaces the builder settings. |
+| An actor's HLOD layer | yes | `actor.set_editor_property("hlod_layer", layer)` |
+| Placements | yes | Instanced-mesh components, as `export_layout`'s own script places them |
+| HLOD actors per layer, after the build | yes | Actor descriptors: an HLOD actor is labelled `<layer>/<cell>`, in folder `HLOD/<layer>` |
+| The runtime hash's HLOD setups | **no** | `FRuntimePartitionHLODSetup` and `FRuntimePartitionDesc` are plain USTRUCTs whose fields are not BlueprintVisible, so Python exports neither. `AddHLODSetup` and `SetHLODSetupLayers` are C++ only (ENGINE_API). |
+
+So the plan's fallback (`AgentWorldLibrary::ImportLandscape`) is not needed: Python makes the landscape. The one C++ piece is `UAgentWorldLibrary::SetHLODLayers` and `ReadHLODSetups`, in `BlenderAgentRuntimeEditor`, for the HLOD setups.
+
+Findings from the probes:
+- The Open World template brings its own landscape: 64 streaming proxies, 2 km a side, and 64 HLOD actors. `world.build` loads every actor, deletes that landscape (`delete_landscape`) and the HLOD actors, then makes its own. The template's sky, lights, fog, player start and mini-map stay.
+- `create_landscape` takes the landscape's centre; the actor lands on its minimum corner (−32000, −22000 for a 640 × 440 m landscape). Its z is the height stored as 32768, the sidecar's location z. A 505 × 505 heightmap of a ramp, imported with no resampling, read back exactly: 200 and 1200 cm, as the sidecar's formula gives.
+- A World Partition landscape made this way has at most 16 components per axis. `export_heightmap`'s sizes of 505, 1009 and 2017 fit; 4033 and 8129 do not, and `world.build` refuses them.
+- Weightmaps must be 8-bit PNGs (`export_masks(..., bit_depth=8)`); a mask the size of the field, not of the landscape, is resampled on import.
+- An actor whose HLOD layer is in no HLOD setup of the level's runtime hash set gets no HLOD actor: the HLOD builder built only the map's default layer (`<map>_HLOD0_Instancing`, which the template duplicates into the map's folder), 4 actors over the landscape, and none for the two test actors in `HL_Instanced` and `HL_Merged`.
+- The HLOD builder runs sandboxed as a commandlet: `-run=WorldPartitionBuilderCommandlet <map> -Builder=WorldPartitionHLODsBuilder -AllowCommandletRendering -RenderOffscreen -SCCProvider=None`. The first run took 225 s, most of it compiling shaders for the commandlet.
+- Deleting a map: `delete_asset` removed the map, its external objects and 10 of its 32 external actors; `delete_directory` refused the other 22. `new_level_from_template` at the same path cleared them: the new map held the template's 138 actors only. `world_ue.py` still checks after remaking that no placement of an earlier build is left.
+- A landscape layer info made by `create_target_layer_info` has BlendMethod None in 5.9 (no weight blending), so each mask's weights are stored as given and read back as given.
+- An instanced static mesh component is Movable by default (its constructor sets it), and `UStaticMeshComponent::IsHLODRelevant` refuses a Movable component; an actor whose only components are such is no HLOD source. The first full validation run built HLODs and made no HLOD actor for either layer. Setting the components Static was not enough: an actor spawned from the `Actor` class gets a Movable `DefaultSceneRoot`, and a Static component is not attached under a non-Static parent (`USceneComponent::AttachToComponent`: "is not static, cannot attach ... Aborting"), so the components came back Movable (probe 5). `world_ue.py` makes the root Static first, then its components. `export_layout`'s own layout script makes Movable instanced components too, so its actors are no HLOD sources either.
+- The template's runtime hash set has two HLOD setups, `HLOD0` (spatially loaded) and `None` (the persistent one, made when explicit HLOD layer assignment is required). `SetHLODLayers` puts the layers in the first spatially loaded setup.
+- The plugin's editor module builds as one unity file: helpers in anonymous namespaces clash between .cpp files, so the world library's helpers are in named namespaces.

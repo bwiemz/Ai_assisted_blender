@@ -25,6 +25,7 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     POLISH_VIEWS,
     SMEAR_LEVEL,
     STRIP_ACTION,
+    WORLD_LAYERS,
     anim,  # pyright: ignore[reportPrivateLocalImportUsage] (tools/agent/unreal's: importable only once validate_gap6_ue puts that folder on the path)
     fx,  # pyright: ignore[reportPrivateLocalImportUsage] (as anim)
     judge_anim,
@@ -36,6 +37,7 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     judge_polish_instance,
     judge_ragdoll,
     judge_smear,
+    judge_world,
 )
 
 
@@ -569,6 +571,59 @@ class SmearTest(unittest.TestCase):
         judge_smear(step, reports, SMEAR)
         self.assertEqual(len(step.problems), 1, step.problems)
         self.assertIn("no smear curve", step.problems[0])
+
+
+def world_result(**changes: Any) -> dict[str, Any]:
+    """``world.build``'s result for the district: every check passed."""
+    names = ["made", "hlod_build", "read", "resolution", "extent", "heights", "layers", "placements", "assigned",
+             "hlod_setups", *(f"hlod.HL_{layer}" for layer in WORLD_LAYERS)]
+    checks = [{"name": n, "passed": True, "value": 1, "limit": 1} for n in names]
+    checks[names.index("placements")] = {"name": "placements", "passed": True, "value": 18, "limit": 18}
+    found: dict[str, Any] = {"passed": True, "checks": checks, "map": "/Game/World/District/District",
+                             "logs": {"make": "/m.log", "hlods": "/h.log", "read": "/r.log"},
+                             "path": "/out/world/District/world.json"}
+    found.update(changes)
+    return found
+
+
+WORLD_MADE = {"placements": 18, "buildings": 11, "lamps": 7}
+
+
+class WorldTest(unittest.TestCase):
+    def test_passes(self) -> None:
+        """Every check passed and the layout's placements all made: no problem, the level recorded."""
+        step = Step("world")
+        judge_world(step, world_result(), WORLD_MADE)
+        self.assertEqual(step.problems, [])
+        self.assertEqual(step.found["map"], "/Game/World/District/District")
+        self.assertEqual(len(step.found["checks"]), len(world_result()["checks"]))
+
+    def test_each_failed_check_is_a_problem(self) -> None:
+        """A failed check (the extent off, no HLOD actor of a layer) is a problem naming it and its value."""
+        found = world_result(passed=False)
+        found["checks"][4] = {**found["checks"][4], "passed": False, "value": 0.03, "limit": 0.01}
+        found["checks"][-1] = {**found["checks"][-1], "passed": False, "value": 0}
+        step = Step("world")
+        judge_world(step, found, WORLD_MADE)
+        self.assertEqual(len(step.problems), 2, step.problems)
+        self.assertIn("extent: 0.03", step.problems[0])
+        self.assertIn("hlod.HL_Merged: 0", step.problems[1])
+
+    def test_placements_not_the_layouts(self) -> None:
+        """The level must hold the layout Blender wrote: its placement count is the plan's."""
+        step = Step("world")
+        judge_world(step, world_result(), {**WORLD_MADE, "placements": 19})
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("19", step.problems[0])
+
+    def test_a_layer_without_actors(self) -> None:
+        """Both HLOD layers must hold placements (buildings and lamps), so each gets its check."""
+        found = world_result()
+        found["checks"] = [c for c in found["checks"] if c["name"] != "hlod.HL_Instanced"]
+        step = Step("world")
+        judge_world(step, found, WORLD_MADE)
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("hlod.HL_Instanced", step.problems[0])
 
 
 class PluginTestsTest(unittest.TestCase):

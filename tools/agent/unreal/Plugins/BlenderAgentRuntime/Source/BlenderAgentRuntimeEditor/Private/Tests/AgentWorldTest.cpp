@@ -1,0 +1,143 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "AgentWorldLibrary.h"
+#include "Dom/JsonObject.h"
+#include "Engine/World.h"
+#include "Misc/AutomationTest.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "UObject/Package.h"
+#include "WorldPartition/HLOD/HLODLayer.h"
+#include "WorldPartition/RuntimeHashSet/WorldPartitionRuntimeHashSet.h"
+#include "WorldPartition/WorldPartition.h"
+
+#if WITH_DEV_AUTOMATION_TESTS
+
+namespace AgentWorldTestJson
+{
+TSharedPtr<FJsonObject> Parse(const FString& Text)
+{
+	TSharedPtr<FJsonObject> Object;
+	TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Text);
+	FJsonSerializer::Deserialize(Reader, Object);
+	return Object;
+}
+
+bool Ok(const FString& Result)
+{
+	const TSharedPtr<FJsonObject> Object = Parse(Result);
+	bool bOk = false;
+	return Object.IsValid() && Object->TryGetBoolField(TEXT("ok"), bOk) && bOk;
+}
+
+/** Each setup's layers (object paths), by "<partition>/<setup>", as ReadHLODSetups reads them back. */
+TMap<FString, TArray<FString>> Setups(const FString& Text)
+{
+	TMap<FString, TArray<FString>> Out;
+	const TSharedPtr<FJsonObject> Read = Parse(Text);
+	const TArray<TSharedPtr<FJsonValue>>* Partitions = nullptr;
+	if (!Read.IsValid() || !Read->TryGetArrayField(TEXT("partitions"), Partitions))
+	{
+		return Out;
+	}
+	for (const TSharedPtr<FJsonValue>& Partition : *Partitions)
+	{
+		const TSharedPtr<FJsonObject> Object = Partition->AsObject();
+		for (const TSharedPtr<FJsonValue>& Setup : Object->GetArrayField(TEXT("setups")))
+		{
+			const TSharedPtr<FJsonObject> Each = Setup->AsObject();
+			TArray<FString>& Layers = Out.Add(Object->GetStringField(TEXT("name")) + TEXT("/") + Each->GetStringField(TEXT("name")));
+			for (const TSharedPtr<FJsonValue>& Layer : Each->GetArrayField(TEXT("layers")))
+			{
+				Layers.Add(Layer->AsString());
+			}
+		}
+	}
+	return Out;
+}
+
+bool Same(const TMap<FString, TArray<FString>>& A, const TMap<FString, TArray<FString>>& B)
+{
+	if (A.Num() != B.Num())
+	{
+		return false;
+	}
+	for (const TPair<FString, TArray<FString>>& Setup : A)
+	{
+		const TArray<FString>* Other = B.Find(Setup.Key);
+		if (Other == nullptr || *Other != Setup.Value)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+int32 Count(const TMap<FString, TArray<FString>>& Found, const UHLODLayer* Layer)
+{
+	int32 Total = 0;
+	for (const TPair<FString, TArray<FString>>& Setup : Found)
+	{
+		Total += Setup.Value.FilterByPredicate([Layer](const FString& Path) { return Path == Layer->GetPathName(); }).Num();
+	}
+	return Total;
+}
+} // namespace AgentWorldTestJson
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAgentWorldHLODSetupTest, "BlenderAgent.World.HLODSetup",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FAgentWorldHLODSetupTest::RunTest(const FString& Parameters)
+{
+	UHLODLayer* Instanced = NewObject<UHLODLayer>(GetTransientPackage(), TEXT("HL_AgentTestInstanced"), RF_Transient);
+	UHLODLayer* Merged = NewObject<UHLODLayer>(GetTransientPackage(), TEXT("HL_AgentTestMerged"), RF_Transient);
+	Instanced->SetLayerType(EHLODLayerType::Instancing);
+	Merged->SetLayerType(EHLODLayerType::MeshMerge);
+
+	const FString NoWorld = UAgentWorldLibrary::SetHLODLayers(nullptr, {Instanced});
+	TestFalse(FString::Printf(TEXT("no world: refused: %s"), *NoWorld), AgentWorldTestJson::Ok(NoWorld));
+
+	UWorld* World = UWorld::CreateWorld(EWorldType::Editor, /*bInformEngineOfWorld=*/false, TEXT("AgentWorldHLODSetup"));
+	ON_SCOPE_EXIT
+	{
+		World->DestroyWorld(/*bInformEngineOfWorld=*/false);
+	};
+	const FString Unpartitioned = UAgentWorldLibrary::SetHLODLayers(World, {Instanced});
+	TestFalse(FString::Printf(TEXT("a world without World Partition: refused: %s"), *Unpartitioned), AgentWorldTestJson::Ok(Unpartitioned));
+	TestTrue(TEXT("... saying so"), Unpartitioned.Contains(TEXT("World Partition")));
+
+	UWorldPartition::CreateOrRepairWorldPartition(World->GetWorldSettings(), nullptr, UWorldPartitionRuntimeHashSet::StaticClass());
+	const TMap<FString, TArray<FString>> Before = AgentWorldTestJson::Setups(UAgentWorldLibrary::ReadHLODSetups(World));
+	TestTrue(TEXT("a new partitioned world reads back a setup"), Before.Num() > 0);
+
+	const FString Set = UAgentWorldLibrary::SetHLODLayers(World, {Instanced, Merged});
+	TestTrue(FString::Printf(TEXT("two layers set: %s"), *Set), AgentWorldTestJson::Ok(Set));
+	TMap<FString, TArray<FString>> After = AgentWorldTestJson::Setups(UAgentWorldLibrary::ReadHLODSetups(World));
+	TestEqual(TEXT("the instancing layer is in one setup"), AgentWorldTestJson::Count(After, Instanced), 1);
+	TestEqual(TEXT("the merged layer is in one setup"), AgentWorldTestJson::Count(After, Merged), 1);
+	const TSharedPtr<FJsonObject> Result = AgentWorldTestJson::Parse(Set);
+	const FString Where = Result.IsValid() ? Result->GetStringField(TEXT("partition")) + TEXT("/") + Result->GetStringField(TEXT("setup")) : FString();
+	TestTrue(FString::Printf(TEXT("both in the setup it names (%s)"), *Where), After.Contains(Where)
+		&& After[Where].Contains(Instanced->GetPathName()) && After[Where].Contains(Merged->GetPathName()));
+	// The setup keeps the layers it had.
+	for (const FString& Kept : Before.FindRef(Where))
+	{
+		TestTrue(FString::Printf(TEXT("the setup keeps %s"), *Kept), After[Where].Contains(Kept));
+	}
+
+	// Set again: still once each.
+	TestTrue(TEXT("set again"), AgentWorldTestJson::Ok(UAgentWorldLibrary::SetHLODLayers(World, {Instanced, Merged})));
+	After = AgentWorldTestJson::Setups(UAgentWorldLibrary::ReadHLODSetups(World));
+	TestEqual(TEXT("still one instancing layer"), AgentWorldTestJson::Count(After, Instanced), 1);
+	TestEqual(TEXT("still one merged layer"), AgentWorldTestJson::Count(After, Merged), 1);
+
+	// A missing layer: refused, nothing changed.
+	const FString Missing = UAgentWorldLibrary::SetHLODLayers(World, {Instanced, nullptr});
+	TestFalse(FString::Printf(TEXT("a missing layer: refused: %s"), *Missing), AgentWorldTestJson::Ok(Missing));
+	TestTrue(TEXT("... the setups unchanged"), AgentWorldTestJson::Same(AgentWorldTestJson::Setups(UAgentWorldLibrary::ReadHLODSetups(World)), After));
+	return true;
+}
+
+#endif

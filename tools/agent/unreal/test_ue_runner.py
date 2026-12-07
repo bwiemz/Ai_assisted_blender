@@ -36,7 +36,7 @@ def _alive(pid: int) -> bool:
     """Whether process ``pid`` runs (a zombie, killed but not yet reaped, does not)."""
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):  # gone before the open, or between it and the read
         return False
     return state != "Z"
 
@@ -54,6 +54,28 @@ class UERunnerTest(unittest.TestCase):
         self.assertIn("-RenderOffscreen", rendered)
         self.assertNotIn("-nullrhi", rendered)
 
+    def test_commandlet_command(self) -> None:
+        """A commandlet runs headless on the engine's own Zen with no source control; rendered, it
+        is allowed to render (offscreen), else it has no renderer."""
+        editor, project = Path("/ue/UnrealEditor"), Path("/p/AgentCheck.uproject")
+        line = ue.commandlet_command(editor, project, "WorldPartitionBuilderCommandlet",
+                                     ["/Game/World/District/District", "-Builder=WorldPartitionHLODsBuilder"],
+                                     render=True)
+        self.assertEqual(line[:5], ["/ue/UnrealEditor", "/p/AgentCheck.uproject", "-run=WorldPartitionBuilderCommandlet",
+                                    "/Game/World/District/District", "-Builder=WorldPartitionHLODsBuilder"])
+        for flag in ("-unattended", "-nosplash", "-nopause", "-stdout", "-log", "-NoZenAutoLaunch=127.0.0.1:8559",
+                     "-SCCProvider=None", "-AllowCommandletRendering", "-RenderOffscreen"):
+            self.assertIn(flag, line)
+        self.assertNotIn("-nullrhi", line)
+        plain = ue.commandlet_command(editor, project, "ResavePackages", [])
+        self.assertIn("-nullrhi", plain)
+        self.assertNotIn("-AllowCommandletRendering", plain)
+        for bad in ("World Partition", "-run=X", "", "A;Quit"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "commandlet"):
+                _ = ue.commandlet_command(editor, project, bad, [])
+        with self.assertRaisesRegex(TypeError, "args"):
+            _ = ue.commandlet_command(editor, project, "ResavePackages", [5])  # pyright: ignore[reportArgumentType]
+
     def test_memory_cap(self) -> None:
         line = ["/ue/UnrealEditor", "x"]
         with mock.patch("shutil.which", return_value="/usr/bin/systemd-run"):
@@ -70,6 +92,8 @@ class UERunnerTest(unittest.TestCase):
                 mock.patch("subprocess.Popen") as popen:
             with self.assertRaisesRegex(RuntimeError, "Zen"):
                 _ = ue.run_script(Path(root) / "P.uproject", Path(root) / "x.py")
+            with self.assertRaisesRegex(RuntimeError, "Zen"):
+                _ = ue.run_commandlet(Path(root) / "P.uproject", "ResavePackages")
             popen.assert_not_called()
 
     def test_editor_runs_never_write_the_engine(self) -> None:
@@ -90,6 +114,8 @@ class UERunnerTest(unittest.TestCase):
                 popen.return_value.wait.return_value = 0
                 _ = ue.run_script(project, Path(root) / "x.py")
                 _ = ue.run_automation(project, "BlenderAgent.Springs")
+                _ = ue.run_commandlet(project, "WorldPartitionBuilderCommandlet", ["/Game/M"], render=True)
+            self.assertEqual(len(popen.call_args_list), 3)
             for call in popen.call_args_list:
                 line = call.args[0]
                 bwrap = line.index("bwrap")
