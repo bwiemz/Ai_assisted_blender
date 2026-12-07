@@ -6,8 +6,8 @@
 
 """
 Exported FBX and glTF files read back as an engine's importer reads them: the node tree with each
-node's transform, mesh vertices, triangle counts and morph target names, bones, and animation
-spans. Nothing is imported into Blender.
+node's transform, mesh vertices, triangle counts and morph target names, bones, animation spans
+and (FBX) the morph target curves. Nothing is imported into Blender.
 """
 
 from __future__ import annotations
@@ -59,6 +59,9 @@ class FileScene:
     fps: float | None
     #: Animation name, start and end in seconds.
     animations: list[tuple[str, float, float]] = field(default_factory=list)
+    #: FBX: each animated morph target (blend shape channel, by name) and its keys: time in
+    #: seconds, weight in percent (0-100). Empty for glTF.
+    morph_curves: dict[str, list[tuple[float, float]]] = field(default_factory=dict)
 
     def world(self, index: int) -> np.ndarray:
         """Node ``index``'s transform in the file's scene."""
@@ -207,6 +210,8 @@ def _read_fbx(path: Path) -> FileScene:
     geometries: dict[int, Any] = {}
     stacks: list[Any] = []
     channels: dict[int, str] = {}  # blend shape channel -> its name
+    curve_nodes: set[int] = set()
+    curves: dict[int, Any] = {}
     if objects is not None:
         for elem in objects.elems:
             if elem.id == b"Model":
@@ -217,14 +222,27 @@ def _read_fbx(path: Path) -> FileScene:
                 stacks.append(elem)
             elif elem.id == b"Deformer" and bytes(elem.props[2]) == b"BlendShapeChannel":
                 channels[int(elem.props[0])] = _fbx_name(elem.props[1])
+            elif elem.id == b"AnimationCurveNode":
+                curve_nodes.add(int(elem.props[0]))
+            elif elem.id == b"AnimationCurve":
+                curves[int(elem.props[0])] = elem
     parents: dict[int, int] = {}
     geometry_of: dict[int, int] = {}
     skinned: set[int] = set()
     deformers: dict[int, int] = {}  # deformer -> geometry
     channel_of: dict[int, int] = {}  # blend shape channel -> its blend shape deformer
+    weight_of: dict[int, int] = {}  # blend shape channel -> the curve node animating its DeformPercent
+    curve_of: dict[int, int] = {}  # curve node -> its DeformPercent curve
     connections = _child(root, b"Connections")
     if connections is not None:
         for link in connections.elems:
+            if link.id == b"C" and bytes(link.props[0]) == b"OP" and len(link.props) > 3:
+                child, parent, prop = int(link.props[1]), int(link.props[2]), bytes(link.props[3])
+                if child in curve_nodes and parent in channels and prop == b"DeformPercent":
+                    weight_of[parent] = child
+                elif child in curves and parent in curve_nodes and prop == b"d|DeformPercent":
+                    curve_of[parent] = child
+                continue
             if link.id != b"C" or bytes(link.props[0]) != b"OO":
                 continue
             child, parent = int(link.props[1]), int(link.props[2])
@@ -273,7 +291,15 @@ def _read_fbx(path: Path) -> FileScene:
         start = int(props.get(b"LocalStart", [0])[0])
         stop = int(props.get(b"LocalStop", [0])[0])
         animations.append((_fbx_name(stack.props[1]), start / KTIME_SECOND, stop / KTIME_SECOND))
-    return FileScene("FBX", nodes, axes, unit_scale, fps, animations)
+    morph_curves: dict[str, list[tuple[float, float]]] = {}
+    for channel, node in weight_of.items():
+        curve = curves.get(curve_of.get(node, -1))
+        times = _child(curve, b"KeyTime") if curve is not None else None
+        values = _child(curve, b"KeyValueFloat") if curve is not None else None
+        if times is not None and values is not None:
+            morph_curves[channels[channel]] = [(int(t) / KTIME_SECOND, float(v))
+                                               for t, v in zip(times.props[0], values.props[0], strict=True)]
+    return FileScene("FBX", nodes, axes, unit_scale, fps, animations, morph_curves)
 
 
 # ---------------------------------------------------------------------------------------------

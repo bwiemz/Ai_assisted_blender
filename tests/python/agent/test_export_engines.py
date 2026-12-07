@@ -23,7 +23,9 @@ import bmesh
 import bpy
 import MaterialX as mx  # pyright: ignore[reportMissingImports]
 import numpy as np
-from agent import anim_layers, export, scene_scale, uv
+from agent import anim_layers, export, scene_scale, uv, vfx
+from agent.export._read import read as read_file
+from agent.motion import combat
 from agent.texgraph.package import validate_materialx
 
 
@@ -367,6 +369,67 @@ class ExportEnginesTest(unittest.TestCase):
             "normal": png(maps / "n.png", (0.5, 0.5, 1.0, 1.0)),
         }
 
+    def test_vat_ue5_export(self) -> None:
+        """A VAT mesh (``vfx.export_vat``'s) exported with ``vat`` carries its textures and an engine
+        manifest: its frames and layout, its UV map's channel in the file, and the matrices taking
+        its object-space offsets and normals into Unreal's axes and units where the file puts it."""
+        _ = bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=2.0, location=(1.0, 0.0, 0.5),
+                                            rotation=(0.0, 0.0, 0.5))
+        flag = bpy.context.object
+        assert flag is not None
+        flag.name = "Flag"
+        flag.scale = (2.0, 2.0, 2.0)
+        wave = flag.modifiers.new("Wave", 'WAVE')
+        assert isinstance(wave, bpy.types.WaveModifier)
+        wave.height, wave.width, wave.speed = 0.3, 0.6, 0.1
+        vat = vfx.export_vat(flag, frame_start=1, frame_end=4, out_dir=str(self.folder / "vat"))
+        made = bpy.data.objects[vat["object"]]
+        mesh = made.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        out = self.folder / "ue"
+        manifest = export.export_asset([made], target="UE5", out_dir=str(out), lods=False, vat=True)
+        self.assertEqual(manifest["vat"], {"file": "Flag_VAT.vat.json", "position": "T_Flag_VAT_VATPos.exr",
+                                           "normal": "T_Flag_VAT_VATNrm.exr"})
+        engine = json.loads((out / "Flag_VAT.vat.json").read_text(encoding="utf-8"))
+        self.assertEqual((engine["format"], engine["version"], engine["target"]), ("AGENT_VAT", 1, "UE5"))
+        for key in ("mode", "vertex_count", "frame_count", "frame_start", "frame_end", "fps", "width", "height",
+                    "rows_per_frame"):
+            self.assertEqual(engine[key], vat[key], key)
+        self.assertEqual(engine["uv_channel"], mesh.uv_layers.find("vat_index"))
+        self.assertGreater(engine["uv_channel"], 0)  # the grid's own UVMap comes first
+        linear = np.array(made.matrix_world)[:3, :3]
+        np.testing.assert_allclose(engine["offset_axes"], export.to_engine("UE5") @ linear, atol=1e-9)
+        axes = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]])
+        np.testing.assert_allclose(engine["normal_axes"], axes @ np.linalg.inv(linear).T, atol=1e-9)
+        for key, suffix in (("position", "VATPos"), ("normal", "VATNrm")):
+            self.assertEqual((out / f"T_Flag_VAT_{suffix}.exr").read_bytes(),
+                             (self.folder / "vat" / vat[key]["exr"]).read_bytes())
+        # Exported again without it, the VAT files go.
+        again = export.export_asset([made], target="UE5", out_dir=str(out), lods=False)
+        self.assertNotIn("vat", again)
+        self.assertFalse((out / "Flag_VAT.vat.json").exists())
+        self.assertFalse((out / "T_Flag_VAT_VATPos.exr").exists())
+
+        _ = bpy.ops.mesh.primitive_cube_add()
+        plain = bpy.context.object
+        assert plain is not None
+        cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+            ({"vat": "yes"}, TypeError, "vat"),
+            ({"target": "UNITY"}, ValueError, "vat: only UE5"),
+            ({"objects": [plain]}, ValueError, "vat: .*export_vat"),
+            ({"objects": [made, plain]}, ValueError, "vat: .*one mesh"),
+        ]
+        for change, error, pattern in cases:
+            with self.subTest(change=change):
+                arguments: dict[str, Any] = {"objects": [made], "target": "UE5", "out_dir": str(self.folder / "no"),
+                                             "lods": False, "vat": True, **change}
+                with self.assertRaisesRegex(error, pattern):
+                    _ = export.export_asset(**arguments)
+                self.assertFalse((self.folder / "no").exists())
+        Path(vat["manifest"]).unlink()
+        with self.assertRaisesRegex(ValueError, "vat: .*manifest"):
+            _ = export.export_asset([made], target="UE5", out_dir=str(self.folder / "no"), lods=False, vat=True)
+
     def test_static_mesh_ue5_roundtrip(self) -> None:
         obj = crate()
         _ = export.make_lods(obj, ratios=(1.0, 0.5))
@@ -488,6 +551,70 @@ class ExportEnginesTest(unittest.TestCase):
         assert data is not None and data.action is not None
         start, end = data.action.frame_range
         self.assertEqual(round(end - start) + 1, 31)
+
+    def test_smear_rides_in_its_action(self) -> None:
+        """An action that keys a mesh's shape keys (``combat.smear``'s slot) writes that mesh in its
+        file too, its keys playing the action, so Unreal reads the curve into the sequence; the
+        file's curve is non-zero on exactly the smear's frames. Other actions stay skeleton-only,
+        and the shape keys are as before afterwards."""
+        rig, body = rig_and_body()
+        slash = key_action(rig, "Slash", "arm", 21)
+        _ = key_action(rig, "Walk", "spine", 31)
+        self.assertEqual(combat.smear(body, rig, slash, frames=[9, 10, 11]), "smear")
+        mesh = body.data
+        assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is not None
+        keys = mesh.shape_keys
+        self.assertIsNone(keys.animation_data)
+        values = [block.value for block in keys.key_blocks]
+        out = self.folder / "smear"
+        manifest = export.export_asset([body], target="UE5", out_dir=str(out), animations=["Slash", "Walk"])
+        animations = {a["action"]: a for a in manifest["animations"]}
+        self.assertEqual(animations["Slash"]["morph_curves"], ["smear"])
+        self.assertNotIn("morph_curves", animations["Walk"])
+        files = {f["path"]: f for f in manifest["files"]}
+        self.assertIn("Body", files["A_Slash.fbx"]["nodes"])
+        self.assertEqual([m["node"] for m in files["A_Slash.fbx"]["meshes"]], ["Body"])
+        self.assertEqual(files["A_Walk.fbx"]["meshes"], [])
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+        self.assertTrue(checks_of(report, "A_Slash.fbx", "meshes")["ok"])
+        self.assertTrue(checks_of(report, "A_Slash.fbx", "morph curve smear")["ok"])
+        self.assertTrue(checks_of(report, "A_Walk.fbx", "no mesh")["ok"])
+        scene = read_file(out / "A_Slash.fbx")
+        self.assertEqual(scene.morph_curves.keys(), {"smear"})
+        fps = scene.fps or float(manifest["fps"])
+        start = scene.animations[0][1]
+        shown = sorted({round((t - start) * fps) + 1 for t, value in scene.morph_curves["smear"] if value > 0.0})
+        self.assertEqual(shown, [9, 10, 11])
+        self.assertTrue(all(abs(value - 100.0) < 1e-3 for _, value in scene.morph_curves["smear"] if value > 0.0))
+        self.assertEqual(read_file(out / "A_Walk.fbx").morph_curves, {})
+        # Put back: the shape keys play nothing, their values as they were.
+        self.assertIsNone(keys.animation_data)
+        self.assertEqual([block.value for block in keys.key_blocks], values)
+
+        # Refused before anything is written: a material linked to the object (the exporter would
+        # write a copy of the mesh, whose keys play nothing), shape keys in NLA tweak mode.
+        mesh.materials.append(bpy.data.materials.new("Skin"))
+        body.material_slots[0].link = 'OBJECT'
+        body.material_slots[0].material = bpy.data.materials.new("Skin.Object")
+        with self.assertRaisesRegex(ValueError, "'Body' has a material linked to the object"):
+            _ = export.export_asset([body], target="UE5", out_dir=str(self.folder / "linked"), animations=["Slash"])
+        self.assertFalse((self.folder / "linked").exists())
+        self.assertIsNone(keys.animation_data)
+        body.material_slots[0].link = 'DATA'
+        data = keys.animation_data_create()
+        assert data is not None
+        strip = data.nla_tracks.new().strips.new("Slash", 1, slash)
+        strip.select = True
+        data.use_tweak_mode = True
+        self.assertTrue(data.use_tweak_mode)
+        with self.assertRaisesRegex(ValueError, "'Body''s shape keys are in NLA tweak mode"):
+            _ = export.export_asset([body], target="UE5", out_dir=str(self.folder / "tweak"), animations=["Slash"])
+        self.assertFalse((self.folder / "tweak").exists())
+        # A Unity or Godot export leaves the smear out of its action files.
+        data.use_tweak_mode = False
+        unity = export.export_asset([body], target="UNITY", out_dir=str(self.folder / "unity"), animations=["Slash"])
+        self.assertNotIn("morph_curves", unity["animations"][0])
 
     def test_export_refuses_layers(self) -> None:
         rig, body = rig_and_body()

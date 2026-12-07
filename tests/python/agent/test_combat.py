@@ -506,6 +506,8 @@ class SmearTrailComboTest(unittest.TestCase):
         assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is not None
         keys = mesh.shape_keys
         self.assertEqual([k.name for k in keys.key_blocks], ["Basis", "smear"])
+        # Off where the attack does not play it: the mesh at rest, and a file's default weight.
+        self.assertEqual(keys.key_blocks["smear"].value, 0.0)
         # Keyed on the attack, for the shape keys: 1 on the active frames, 0 on every other.
         slot = next(s for s in self.action.slots if s.target_id_type == 'KEY')
         self.assertEqual(slot.name_display, keys.name)
@@ -641,6 +643,47 @@ class SmearTrailComboTest(unittest.TestCase):
                 with self.assertRaisesRegex(error, word):
                     _ = combat.weapon_trail(**arguments)
                 self.assertEqual(len(bpy.data.objects), objects)
+
+    def test_trail_exports(self) -> None:
+        """The blade's base and tip on each frame the trail sweeps, as Unreal reads them (its axes,
+        centimetres), with each frame's time from the action's start; nothing written when refused."""
+        folder = Path(tempfile.mkdtemp())
+        path = folder / "Slash.trail.json"
+        found = combat.export_trail(self.obj, self.action, bone=self.sword, base=0.25, filepath=path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        frames = list(range(7, 12))  # as weapon_trail: the active frames and the one before
+        self.assertEqual((data["format"], data["version"], data["target"]), ("AGENT_TRAIL", 1, "UE5"))
+        self.assertEqual((data["bone"], data["action"], data["frames"]), (self.sword, self.action.name, frames))
+        fps = bpy.context.scene.render.fps / bpy.context.scene.render.fps_base
+        start = int(self.action.frame_range[0])
+        for got, frame in zip(data["times"], frames, strict=True):
+            self.assertAlmostEqual(got, (frame - start) / fps, places=6)
+        self.assertEqual(data["units"], {"per_meter": 100.0})
+        for index, frame in enumerate(frames):
+            head, tail = world(self.obj, self.sword, frame), world(self.obj, self.sword, frame, tail=True)
+            for key, along in (("base", 0.25), ("tip", 1.0)):
+                point = head.lerp(tail, along)
+                want = (100.0 * point.x, -100.0 * point.y, 100.0 * point.z)
+                self.assertLess(math.dist(data[key][index], want), 1e-3, f"{key} at frame {frame}")
+        self.assertEqual(dict(found), {"path": str(path), "frames": len(frames),
+                                       "seconds": (frames[-1] - frames[0]) / fps, "target": "UE5"})
+        self.assertEqual(combat.export_trail(self.obj, self.action, bone=self.sword, filepath=folder / "u.json",
+                                             target="UNITY")["target"], "UNITY")
+        cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+            ({"bone": "nope"}, ValueError, "bone"),
+            ({"filepath": folder / "trail.txt"}, ValueError, "filepath"),
+            ({"filepath": folder / "missing" / "t.json"}, ValueError, "folder"),
+            ({"filepath": 3}, TypeError, "filepath"),
+            ({"target": "UE4"}, ValueError, "target"),
+            ({"frames": [4]}, ValueError, "frames"),
+        ]
+        for change, error, word in cases:
+            with self.subTest(change=change):
+                arguments: dict[str, Any] = {"armature": self.obj, "action": self.action, "bone": self.sword,
+                                             "filepath": folder / "refused.json", **change}
+                with self.assertRaisesRegex(error, word):
+                    _ = combat.export_trail(**arguments)
+                self.assertFalse((folder / "refused.json").exists())
 
     def test_combo_transitions(self) -> None:
         first = self.action

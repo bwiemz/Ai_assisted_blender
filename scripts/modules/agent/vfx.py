@@ -51,6 +51,7 @@ F64 = npt.NDArray[np.float64]
 VAT_MODES: tuple[str, ...] = ("SOFT",)
 
 _UV_MAP = "vat_index"
+_FLIPBOOK = "AGENT_FLIPBOOK"
 _MAX_WIDTH = 8192  # texture width: vertices beyond it wrap onto more rows per frame
 _MAX_HEIGHT = 16384
 _MAX_TEXELS = 1 << 24  # a VAT's texels (frames x vertices, padded): bounds the memory a bake takes
@@ -441,7 +442,7 @@ def _framing_camera(scene: bpy.types.Scene, obj: bpy.types.Object, frames: Seque
     scene.world = world
 
 
-@returns("path", "size", "columns", "rows", "cell", "frames", "coverage")
+@returns("path", "size", "columns", "rows", "cell", "frames", "coverage", "manifest")
 def render_flipbook(target: bpy.types.Scene | bpy.types.Object, *, frame_start: int, frame_end: int, columns: int,
                     rows: int, cell: int = 256, out_path: str | Path, engine: str = "CYCLES", samples: int = 16,
                     transparent: bool = True) -> dict[str, Any]:
@@ -458,7 +459,11 @@ def render_flipbook(target: bpy.types.Scene | bpy.types.Object, *, frame_start: 
     :param samples: Render samples (Cycles and EEVEE).
     :param transparent: Transparent background.
     :return: ``path``, ``size`` [width, height], ``columns``, ``rows``, ``cell``, ``frames`` (one per
-        cell, in order) and ``coverage`` (each cell's share of pixels with alpha over a half).
+        cell, in order), ``coverage`` (each cell's share of pixels with alpha over a half) and
+        ``manifest``: ``<sheet>.flipbook.json`` beside the sheet, for an engine's sprite
+        (``AGENT_FLIPBOOK``: ``image`` (the sheet's file name), these values, the frame rate
+        ``fps`` and ``seconds``, the frame range's length, from ``frame_start`` to past
+        ``frame_end``), which ``tools/agent/unreal/fx.py`` builds a Niagara system from.
     """
     columns = _count("columns", columns, 1, 64)
     rows = _count("rows", rows, 1, 64)
@@ -542,5 +547,12 @@ def render_flipbook(target: bpy.types.Scene | bpy.types.Object, *, frame_start: 
                     blocks.remove(block)  # pyright: ignore[reportArgumentType] (each collection removes its own type)
 
     _ = write_png(out, atlas[::-1], bit_depth=8)
+    source = given_scene if given_scene is not None else bpy.context.scene
+    fps = source.render.fps / source.render.fps_base
+    manifest = out.with_name(f"{out.stem}.flipbook.json")
+    _ = manifest.write_text(json.dumps(
+        {"format": _FLIPBOOK, "version": 1, "image": out.name, "size": [columns * cell, rows * cell],
+         "columns": columns, "rows": rows, "cell": cell, "frames": frames, "fps": fps,
+         "seconds": (frame_end - frame_start + 1) / fps, "coverage": coverage}, indent=1), encoding="utf-8")
     return {"path": str(out), "size": [columns * cell, rows * cell], "columns": columns, "rows": rows,
-            "cell": cell, "frames": frames, "coverage": coverage}
+            "cell": cell, "frames": frames, "coverage": coverage, "manifest": str(manifest)}

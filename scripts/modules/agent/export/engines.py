@@ -355,6 +355,42 @@ def _frames(action: bpy.types.Action) -> tuple[int, int]:
     return first, max(first, math.ceil(end - 1e-6))
 
 
+def _morph_carriers(meshes: Sequence[bpy.types.Object], action: bpy.types.Action
+                    ) -> list[tuple[bpy.types.Object, bpy.types.ActionSlot, list[str]]]:
+    """The meshes whose shape keys ``action`` animates (a slot for shape keys named after theirs,
+    as ``agent.motion.combat.smear`` keys a smear), each with that slot and the keys it animates
+    (after the basis, in the mesh's order).
+
+    :raises ValueError: For such a mesh whose shape keys are in NLA tweak mode, or with a material
+        linked to the object: Blender's FBX exporter writes a copy of that mesh, whose keys play
+        nothing.
+    """
+    found: list[tuple[bpy.types.Object, bpy.types.ActionSlot, list[str]]] = []
+    for obj in meshes:
+        mesh = obj.data
+        keys = mesh.shape_keys if isinstance(mesh, bpy.types.Mesh) else None
+        if keys is None:
+            continue
+        slot = next((s for s in action.slots if s.target_id_type == 'KEY' and s.name_display == keys.name), None)
+        bag = anim_utils.action_get_channelbag_for_slot(action, slot) if slot is not None else None
+        if slot is None or bag is None:
+            continue
+        paths = {curve.data_path for curve in bag.fcurves}
+        names = [block.name for block in keys.key_blocks[1:]
+                 if f'key_blocks["{bpy.utils.escape_identifier(block.name)}"].value' in paths]
+        if not names:
+            continue
+        if keys.animation_data is not None and keys.animation_data.use_tweak_mode:
+            raise ValueError(f"{obj.name!r}'s shape keys are in NLA tweak mode: leave it to export {action.name!r}, "
+                             "which plays them")
+        if any(slot.link == 'OBJECT' for slot in obj.material_slots):
+            raise ValueError(f"{obj.name!r} has a material linked to the object: Blender's FBX exporter writes a "
+                             f"copy of such a mesh, whose shape keys would not play {action.name!r}; link its "
+                             "materials to the mesh data")
+        found.append((obj, slot, names))
+    return found
+
+
 def _morph_targets(objects: Sequence[bpy.types.Object], file_format: str) -> list[str]:
     """The shape keys of ``objects`` the exporter writes as morph targets, in order, each name
     once: every key after the basis for FBX; for glTF those not muted and not relative to
@@ -596,6 +632,37 @@ class _Session:
         data.action_slot = slot
         self.scene.frame_start, self.scene.frame_end = frames
 
+    def play_keys(self, obj: bpy.types.Object, action: bpy.types.Action, slot: bpy.types.ActionSlot) -> None:
+        """Play ``action``'s ``slot`` on ``obj``'s shape keys; ``restore`` puts back what they played
+        and their values (unassigning an action leaves its last evaluated values on them)."""
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh) and mesh.shape_keys is not None
+        keys = mesh.shape_keys
+        data = keys.animation_data
+        had = data is not None
+        before = (data.action, data.action_slot, data.use_nla) if data is not None else None
+        values = [block.value for block in keys.key_blocks]
+
+        def undo() -> None:
+            now = keys.animation_data
+            if before is None:
+                if now is not None:
+                    keys.animation_data_clear()
+            elif now is not None:
+                now.action = before[0]
+                if before[0] is not None and before[1] is not None:
+                    now.action_slot = before[1]
+                now.use_nla = before[2]
+            for block, value in zip(keys.key_blocks, values, strict=False):
+                block.value = value
+
+        self.later(undo)
+        data = keys.animation_data if had else keys.animation_data_create()
+        assert data is not None
+        data.use_nla = False
+        data.action = action
+        data.action_slot = slot
+
     def restore(self) -> None:
         """Put back what the export changed, each part on its own: when one fails the rest still
         run, and the first failure is raised at the end."""
@@ -667,7 +734,7 @@ def _wrote(result: object, path: Path) -> None:
 
 
 def _write(session: _Session, target: str, path: Path, objects: Sequence[bpy.types.Object], *, animate: bool = False,
-           static: bool = True) -> None:
+           static: bool = True, triangulate: bool = True) -> None:
     settings = EXPORT_SETTINGS[target]
     session.select(objects)
     if settings["format"] == "GLTF":
@@ -682,6 +749,8 @@ def _write(session: _Session, target: str, path: Path, objects: Sequence[bpy.typ
         options["prioritize_active_color"] = True
     if not static:
         options["bake_space_transform"] = False  # Blender's exporter does not support it with armatures
+    if not triangulate:
+        options["use_triangles"] = False
     types = cast(Any, {obj.type for obj in objects})  # the operator's enum set: object types
     unit = session.unit_bones if session.unit_bones is not None and session.unit_bones[0] in objects else None
     with contextlib.nullcontext() if unit is None else _unit_bones.scaled(*unit):
@@ -793,6 +862,72 @@ def _toon_module() -> Any:
 def _physics_module() -> Any:
     """``agent.rig.physics``, imported when used: it imports this package for the engine axes."""
     return importlib.import_module("..rig.physics", __package__)
+
+
+#: The engine VAT manifest's format (``export_asset``'s ``vat``).
+VAT_FORMAT = "AGENT_VAT"
+
+
+@dataclass
+class _VatSource:
+    """A VAT mesh to export (``export_asset``'s ``vat``): the mesh, ``export_vat``'s manifest and its folder."""
+
+    obj: bpy.types.Object
+    data: dict[str, Any]
+    folder: Path
+
+
+def _vat_source(asset: _Asset) -> _VatSource:
+    """The asset's VAT mesh and its ``export_vat`` manifest, refused (ValueError, ``vat: ...``)
+    unless the asset is that one mesh, as the manifest describes it, its textures still there."""
+    if asset.armature is not None or len(asset.meshes) != 1:
+        raise ValueError("vat: export the one mesh agent.vfx.export_vat made, on its own (a static asset), not "
+                         f"{len(asset.meshes)} mesh(es)" + (" with an armature" if asset.armature is not None else ""))
+    obj = asset.meshes[0]
+    reference = cast(object, obj.get("agent_vat"))
+    if not isinstance(reference, str) or not reference:
+        raise ValueError(f"vat: {obj.name!r} is not a mesh agent.vfx.export_vat made (it has no agent_vat)")
+    path = Path(bpy.path.abspath(reference))
+    try:
+        loaded = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as ex:
+        raise ValueError(f"vat: {obj.name!r}'s VAT manifest {str(path)!r} cannot be read ({ex}): run export_vat again"
+                         ) from ex
+    data = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
+    if data.get("version") != 1 or data.get("object") != obj.name:
+        raise ValueError(f"vat: {str(path)!r} is not the VAT manifest of {obj.name!r}: run export_vat again")
+    mesh = obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    if data.get("vertex_count") != len(mesh.vertices) or mesh.uv_layers.find(str(data.get("uv_map"))) < 0:
+        raise ValueError(f"vat: {obj.name!r} is no longer the mesh its VAT was baked for (its vertices or its "
+                         f"{data.get('uv_map')!r} UV map changed): run export_vat again")
+    for key in ("position", "normal"):
+        name = cast(dict[str, object], data.get(key) or {}).get("exr")
+        if not isinstance(name, str) or not (path.parent / name).is_file():
+            raise ValueError(f"vat: the VAT's {key} texture {name!r} is not beside its manifest {str(path)!r}: "
+                             "run export_vat again")
+    return _VatSource(obj, data, path.parent)
+
+
+def _write_vat(source: _VatSource, target: str, stem: str, staging: Path) -> dict[str, str]:
+    """``source``'s textures and engine manifest written into ``staging``: the manifest's ``vat``."""
+    data = source.data
+    mesh = source.obj.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    linear = np.array(source.obj.matrix_world, dtype=np.float64)[:3, :3]
+    axes = np.array(EXPORT_SETTINGS[target]["blender_to_engine"], dtype=np.float64)
+    files = {"file": f"{stem}.vat.json", "position": f"T_{stem}_VATPos.exr", "normal": f"T_{stem}_VATNrm.exr"}
+    for key in ("position", "normal"):
+        _ = shutil.copyfile(source.folder / str(data[key]["exr"]), staging / files[key])
+    engine = {"format": VAT_FORMAT, "version": 1, "target": target,
+              **{key: data[key] for key in ("mode", "vertex_count", "frame_count", "frame_start", "frame_end", "fps",
+                                            "width", "height", "rows_per_frame")},
+              "uv_channel": mesh.uv_layers.find(str(data["uv_map"])),
+              "offset_axes": (to_engine(target) @ linear).tolist(),
+              "normal_axes": (axes @ np.linalg.inv(linear).T).tolist(),
+              "position": files["position"], "normal": files["normal"]}
+    (staging / files["file"]).write_text(json.dumps(engine, indent=1) + "\n", encoding="utf-8")
+    return files
 
 
 def _chains_module() -> Any:
@@ -1450,6 +1585,7 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
                   *(str(t) for t in cast(dict[str, Any], previous.get("textures") or {}).values()),
                   str(previous.get("script") or ""), str(previous.get("toon") or ""),
                   str(previous.get("chains") or ""),
+                  *(str(v) for v in cast(dict[str, Any], previous.get("vat") or {}).values()),
                   *(str(a.get("events") or "") for a in previous.get("animations", []) if isinstance(a, dict))]
         for name in listed:
             if name and name not in keep and Path(name).name == name:  # a bare file name in this folder
@@ -1466,11 +1602,13 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
 
 @returns("format", "target", "name", "kind", "blender", "fps", "units", "axes", "files", "lods",
           "collision", "sockets", "animations", "textures", "issues", "manifest_path",
-          optional=("script", "toon", "physics", "springs", "lightmap", "cloth", "chains"),
+          optional=("script", "toon", "physics", "springs", "lightmap", "cloth", "chains", "vat"),
           nested={"units": ("per_meter", "unit_bones?"), "axes": ("front", "up"), "lightmap": ("uv_index", "resolution"),
+                  "vat": ("file", "position", "normal"),
                   "lods": ("level", "ratio", "screen_size", "file", "morph_targets"),
                   "collision": ("name", "kind", "of"),
-                  "animations": ("action", "file", "frames", "start", "end", "events?", "root_motion?"),
+                  "animations": ("action", "file", "frames", "start", "end", "events?", "root_motion?",
+                                 "morph_curves?"),
                   "textures": ("*",), "issues": ("code", "object", "message", "fix", "data")})
 def export_asset(
     objects: Sequence[bpy.types.Object] | bpy.types.Object,
@@ -1490,6 +1628,7 @@ def export_asset(
     cloth: Mapping[str, str] | None = None,
     chains: bool = False,
     unit_bones: bool = False,
+    vat: bool = False,
 ) -> dict[str, Any]:
     """
     Write an asset the way ``target``'s importer takes it (``EXPORT_SETTINGS`` says how), with
@@ -1522,7 +1661,10 @@ def export_asset(
       ``<name>@<action>.glb``; ``<name>_albedo``, ``_normal`` and ``_orm.png``.
 
     Action files hold the skeleton (deform bones and their parents) and the action baked on every
-    frame of its range, no mesh. An action with a move (``agent.motion.combat.mark``) also writes
+    frame of its range, no mesh. For UE5, an action that also plays a mesh's shape keys (a slot named
+    after them: ``agent.motion.combat.smear``'s smear) holds that mesh too, untriangulated, its
+    keys playing the action, so that Unreal reads their curves into the sequence; its entry in
+    ``animations`` names those keys under ``morph_curves``. An action with a move (``agent.motion.combat.mark``) also writes
     ``<name>@<action>.events.json`` (``AGENT_EVENTS``: the move, a notify for each of its markers
     and events and a window for each cancel window, frames and seconds from the animation's
     start), its entry in ``animations`` naming it under ``events``; an action whose travel
@@ -1598,6 +1740,15 @@ def export_asset(
         manifest's ``units`` then holds ``unit_bones`` and its files' ``armature_scale`` is 1;
         the meshes, their places and the animations are as before. The rig's scale must be
         uniform. The scene is not changed: only what Blender's FBX exporter writes.
+    :param vat: UE5 only: the asset is one mesh ``agent.vfx.export_vat`` made (the mesh its
+        ``_vat.json`` names, on its own: a static asset); write its vertex animation textures as
+        ``T_<name>_VATPos.exr`` and ``T_<name>_VATNrm.exr`` and ``<name>.vat.json``
+        (``AGENT_VAT``: its frames, frame rate and texture layout as ``export_vat`` gave them;
+        ``uv_channel``, the file's UV channel of its ``vat_index`` map; ``offset_axes`` and
+        ``normal_axes``, the 3x3 matrices taking an offset and a normal of the textures (the
+        object's space, metres) to the engine's axes and units where the file puts the mesh
+        (``to_engine`` times its world matrix; the axes times the inverse transpose)), from which
+        ``tools/agent/unreal/fx.py`` builds a Niagara system playing it.
     :return: The manifest, with ``manifest_path``: ``format``, ``target``, ``name``, ``kind``,
         ``blender``, ``fps``, ``units``, ``axes``, ``files``, ``lods`` (each level's ``level``,
         ``ratio``, ``screen_size``, ``file`` and ``morph_targets``: the shape keys its meshes
@@ -1605,7 +1756,8 @@ def export_asset(
         ``sockets``, ``animations``, ``textures``, ``issues``, ``script`` for UE5, ``toon``
         (the contract's file) with ``toon``, ``physics`` (the JSON's file) with ``physics``,
         ``springs`` (the file holding them) with ``springs``, ``cloth`` and ``chains`` (their
-        files) with those, and ``lightmap`` (``uv_index``: the
+        files) with those, ``vat`` (``file``, ``position`` and ``normal``: its files) with
+        ``vat``, and ``lightmap`` (``uv_index``: the
         UV channel, ``resolution``) for a static asset whose meshes have lightmap UVs
         (``agent.uv.lightmap``): the UE5 script then generates none and sets the mesh's lightmap
         channel and resolution from it. Every mesh of the asset needs them, on one channel.
@@ -1636,8 +1788,13 @@ def export_asset(
     if unit_bones and target != "UE5":
         raise ValueError(f"unit_bones: only UE5's skeletons need unit-scale bones (its IK retargeter strips bone "
                          f"scale), not {target}'s")
+    if not isinstance(cast(object, vat), bool):  # MCP callers send any JSON type
+        raise TypeError(f"vat must be true or false, not {vat!r}")
+    if vat and target != "UE5":
+        raise ValueError(f"vat: only UE5's effects (tools/agent/unreal/fx.py) read it, not {target}'s")
     _unit_settings(bpy.context.scene)
     asset = _gather(objects)
+    vat_source = _vat_source(asset) if vat else None
     if chains and asset.armature is None:
         raise ValueError("chains: a static asset has no skeleton; export the meshes with the armature that deforms them")
     if unit_bones:
@@ -1656,6 +1813,7 @@ def export_asset(
     spring_bones = _spring_bones(asset) if springs else []
     stem = _asset_name(name, asset)
     actions = _actions(asset, animations)
+    smears = {action.name: _morph_carriers(asset.meshes, action) for action, _ in actions} if target == "UE5" else {}
     requested = _requested(asset, lods, collision, sockets)
     parts = [*asset.meshes, *([asset.armature] if asset.armature is not None else [])]
     # The sockets the file will hold, made or asked for: glTF also keeps the bones they ride.
@@ -1682,7 +1840,7 @@ def export_asset(
     staging = Path(tempfile.mkdtemp(prefix=".agent_export_", dir=folder))
     try:
         manifest = _export(asset, target, stem, staging, levels, hulls, socket_objects, actions, plan,
-                           deform=spring_bones, unit_bones=unit_bones)
+                           deform=spring_bones, unit_bones=unit_bones, smears=smears)
         if lightmap is not None:
             manifest["lightmap"] = lightmap
         if springs:
@@ -1700,6 +1858,8 @@ def export_asset(
         if chains_data is not None:
             manifest["chains"] = f"{stem}.chains.json"
             (staging / manifest["chains"]).write_text(json.dumps(chains_data, indent=1) + "\n", encoding="utf-8")
+        if vat_source is not None:
+            manifest["vat"] = _write_vat(vat_source, target, stem, staging)
         manifest["issues"] = [issue.as_dict() for issue in issues]
         if target == "UE5":
             manifest["script"] = f"import_{stem}.py"
@@ -1717,7 +1877,9 @@ def export_asset(
 def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[dict[str, Any]],
             hulls: list[bpy.types.Object], socket_objects: list[bpy.types.Object],
             actions: list[tuple[bpy.types.Action, bpy.types.ActionSlot]], toon: _Toon | None = None, *,
-            deform: Sequence[str] = (), unit_bones: bool = False) -> dict[str, Any]:
+            deform: Sequence[str] = (), unit_bones: bool = False,
+            smears: Mapping[str, list[tuple[bpy.types.Object, bpy.types.ActionSlot, list[str]]]] | None = None
+            ) -> dict[str, Any]:
     """The files of the asset, written in ``staging``, and their manifest; ``deform``: bones written
     as deform bones too (the export writes deform bones only); ``unit_bones``: the skeleton with
     scale 1 on every node (``export_asset``)."""
@@ -1839,11 +2001,22 @@ def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[d
             assert armature is not None
             frames = _frames(action)
             session.play(armature, action, slot, frames)
-            _write(session, target, staging / anim_path, [armature], animate=True, static=False)
+            # A smear's curve rides in the sequence: Unreal reads it from the mesh's keys in the file.
+            # Untriangulated: the exporter triangulates a copy of the mesh, whose keys play nothing.
+            carriers = (smears or {}).get(action.name, [])
+            for carrier, key_slot, _ in carriers:
+                session.play_keys(carrier, action, key_slot)
+            carried = [carrier for carrier, _, _ in carriers]
+            _write(session, target, staging / anim_path, [armature, *carried], animate=True, static=False,
+                   triangulate=not carried)
             count = frames[1] - frames[0] + 1
-            manifest["files"].append(entry(anim_path, "animation", [armature], [], action=action.name, frames=count))
+            manifest["files"].append(entry(anim_path, "animation", [armature, *carried], carried,
+                                           action=action.name, frames=count))
             animation: dict[str, Any] = {"action": action.name, "file": anim_path, "frames": count,
                                          "start": frames[0], "end": frames[1]}
+            curves = list(dict.fromkeys(name for _, _, names in carriers for name in names))
+            if curves:
+                animation["morph_curves"] = curves
             combat = _combat_module()
             events = combat._engine_events(action, frames[0], frames[1], fps)  # the module's own writer
             if events is not None:
@@ -1931,6 +2104,12 @@ def _manifest(path: Path) -> dict[str, Any]:
         _ = _bare(manifest["springs"], "the springs' file")
     if manifest.get("chains"):
         _ = _bare(manifest["chains"], "the chains file")
+    if manifest.get("vat"):
+        vat_files = cast(object, manifest["vat"])
+        if not isinstance(vat_files, dict):
+            raise ValueError("the manifest's vat must map file, position and normal to file names")
+        for key in ("file", "position", "normal"):
+            _ = _bare(cast(dict[str, object], vat_files).get(key), f"the VAT's {key} file")
     animations = cast(object, manifest.get("animations") or [])
     if not isinstance(animations, list) or not all(isinstance(a, dict) for a in cast(list[object], animations)):
         raise ValueError("the manifest's animations must be a list of entries")
@@ -1992,7 +2171,8 @@ def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
     (the same names as LOD0's, else ``MORPH_MISMATCH``); the bone count and root bone, the
     armature node and its scale (``armature_scale``: the unit scale times the rig's, which the
     UE5 import script gives the animations), and with ``unit_bones`` every bone at scale 1; action
-    files hold no mesh and their frame count.
+    files hold no mesh but the ones whose shape keys they play, a curve for each of their
+    ``morph_curves``, and their frame count.
     For UE5, FBX files must be in centimetres
     (UnitScaleFactor 1), which Unreal reads the same with or without "Convert Scene Unit".
 
@@ -2038,6 +2218,7 @@ def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
     level_morphs: dict[int, set[str]] = {}  # LOD level -> the morph targets its meshes hold
     inline = not EXPORT_SETTINGS[target]["lod_files"]
     try:
+        animated = {str(a["file"]): a for a in manifest.get("animations", [])}
         for item in manifest["files"]:
             relative = str(item["path"])
             file = folder / relative
@@ -2117,8 +2298,16 @@ def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
             if item["role"] == "lod":
                 lod_levels.add(int(item["level"]))
             if item["role"] == "animation":
-                meshes = [n.name for n in scene.nodes if n.kind == "mesh"]
-                add(relative, "no mesh", not meshes, [], meshes)
+                meshes = sorted(n.name for n in scene.nodes if n.kind == "mesh")
+                carried = sorted(str(m["node"]) for m in item.get("meshes", []))
+                if carried:
+                    add(relative, "meshes", meshes == carried, carried, meshes,
+                        "the meshes whose shape keys the action plays, no other")
+                else:
+                    add(relative, "no mesh", not meshes, [], meshes)
+                for name in animated.get(relative, {}).get("morph_curves", []):
+                    add(relative, f"morph curve {name}", name in scene.morph_curves, True, name in scene.morph_curves,
+                        "the action's curve for the morph target, which Unreal reads into the sequence")
                 if not scene.animations:
                     add(relative, "frames", False, item["frames"], 0, "no animation in the file")
                 else:

@@ -179,6 +179,14 @@ class VfxTest(unittest.TestCase):
         self.assertGreater(coverage[-1], 0.3)
         self.assertEqual({name: len(getattr(bpy.data, name)) for name in counts}, counts)  # nothing left over
         self.assertEqual([s.name for s in cube.users_scene], [bpy.context.scene.name])
+        # Its manifest for an engine's sprite (AGENT_FLIPBOOK), beside it.
+        manifest = self.out / "grow.flipbook.json"
+        self.assertEqual(report["manifest"], str(manifest))
+        fps = bpy.context.scene.render.fps / bpy.context.scene.render.fps_base
+        self.assertEqual(json.loads(manifest.read_text(encoding="utf-8")),
+                         {"format": "AGENT_FLIPBOOK", "version": 1, "image": "grow.png", "size": [128, 64],
+                          "columns": 4, "rows": 2, "cell": 32, "frames": list(range(1, 9)), "fps": fps,
+                          "seconds": 8 / fps, "coverage": report["coverage"]})
 
     def test_flipbook_of_a_scene_restores_settings(self) -> None:
         scene = bpy.context.scene

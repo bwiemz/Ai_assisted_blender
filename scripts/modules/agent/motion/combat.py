@@ -23,6 +23,7 @@ __all__ = (
     "attack",
     "combo",
     "export_combo",
+    "export_trail",
     "mark",
     "move_of",
     "on_twos",
@@ -45,6 +46,7 @@ from mathutils import Quaternion, Vector
 
 from .._numbers import number, shown, whole
 from .._result import returns
+from ..export import EXPORT_SETTINGS, TARGETS, to_engine
 from ..mocap import _pose, character
 from ._body import Playing, Rig, check_name, check_number, scene_fps
 from .block import block
@@ -798,6 +800,7 @@ def _engine_events(action: bpy.types.Action, first: int, last: int,  # pyright: 
 # Smears, weapon trails and combos
 
 _COMBO = "AGENT_COMBO"
+_TRAIL = "AGENT_TRAIL"
 _LAST_FRAME = 1048574  # Blender's last frame (and minus it, its first)
 _COLLAPSED = 1e-24  # a bone's matrix with a determinant this small has been scaled to nothing
 
@@ -917,7 +920,8 @@ def smear(mesh_obj: bpy.types.Object, armature: bpy.types.Object, action: bpy.ty
         keys.animation_data.action_slot = next(s for s in action.slots if s.target_id_type == 'KEY'
                                                and s.name_display == keys.name)
 
-    A "Basis" key is made first when the mesh has no shape keys.
+    The key's own value is 0: where the action does not play it, the mesh is as it was. A "Basis"
+    key is made first when the mesh has no shape keys.
 
     :param frames: The frames it shows on (the action's frames), at most ``agent.mocap._pose``'s
         ``MAX_FRAMES``, each with the frames either side of it in Blender's (-1048574 to 1048574);
@@ -984,6 +988,7 @@ def smear(mesh_obj: bpy.types.Object, armature: bpy.types.Object, action: bpy.ty
         if made_basis:
             _ = mesh_obj.shape_key_add(name="Basis", from_mix=False)
         key = mesh_obj.shape_key_add(name=key_name, from_mix=False)
+        key.value = 0.0  # a new key is on: off, the mesh rests unsmeared and a file's default weight is 0
         key.data.foreach_set("co", (rest + offsets).ravel())
         keys = mesh.shape_keys
         assert keys is not None
@@ -1037,26 +1042,9 @@ def weapon_trail(armature: bpy.types.Object, action: bpy.types.Action, *, bone: 
         than two frames (or none to take: an action without a move), too many frames or a frame
         out of Blender's, or an empty name.
     """
-    obj = _pose.armature(armature, "armature")
-    source = _pose.check_action(action)
-    if not isinstance(cast(object, bone), str):  # MCP callers send any JSON type
-        raise TypeError(f"bone must be a bone's name, not {shown(bone)}")
-    bones = _pose.bones(obj)
-    if bone not in bones:
-        raise ValueError(f"bone {bone!r} is not a bone of {obj.name!r}")
-    low = number(base, "base")
-    high = number(tip, "tip")
-    if high <= low:
-        raise ValueError(f"base ({low:g}) must be below tip ({high:g})")
+    obj, source, low, high, window = _sweep(armature, action, bone, base, tip, frames)
     trail_name = check_name(name, "Trail")
-    window = _window(source, frames, before=1)
-    if len(window) < 2:
-        raise ValueError(f"frames: a trail sweeps two frames or more, not {window}")
-    length = bones[bone].length
-    vertices: list[tuple[float, float, float]] = []
-    for sample in _pose.sample(obj, source, window, names=[bone]):
-        matrix = sample.world @ sample.matrices[bone]
-        vertices.extend(_pose.xyz(matrix @ Vector((0.0, length * share, 0.0))) for share in (low, high))
+    vertices = [_pose.xyz(point) for pair in _blade(obj, source, bone, low, high, window) for point in pair]
     faces = [(2 * k, 2 * k + 2, 2 * k + 3, 2 * k + 1) for k in range(len(window) - 1)]
     times = [(f - window[0]) / (window[-1] - window[0]) for f in window]
     mesh = bpy.data.meshes.new(trail_name)
@@ -1079,6 +1067,89 @@ def weapon_trail(armature: bpy.types.Object, action: bpy.types.Action, *, bone: 
     collections = obj.users_collection
     (collections[0] if collections else bpy.context.scene.collection).objects.link(trail)
     return trail
+
+
+def _sweep(armature: bpy.types.Object, action: bpy.types.Action, bone: str, base: float, tip: float,
+           frames: Sequence[int] | None) -> tuple[bpy.types.Object, bpy.types.Action, float, float, list[int]]:
+    """A trail's arguments checked (``weapon_trail``'s): the armature, the action, the blade's
+    shares of the bone and the frames it sweeps."""
+    obj = _pose.armature(armature, "armature")
+    source = _pose.check_action(action)
+    if not isinstance(cast(object, bone), str):  # MCP callers send any JSON type
+        raise TypeError(f"bone must be a bone's name, not {shown(bone)}")
+    if bone not in _pose.bones(obj):
+        raise ValueError(f"bone {bone!r} is not a bone of {obj.name!r}")
+    low = number(base, "base")
+    high = number(tip, "tip")
+    if high <= low:
+        raise ValueError(f"base ({low:g}) must be below tip ({high:g})")
+    window = _window(source, frames, before=1)
+    if len(window) < 2:
+        raise ValueError(f"frames: a trail sweeps two frames or more, not {window}")
+    return obj, source, low, high, window
+
+
+def _blade(obj: bpy.types.Object, source: bpy.types.Action, bone: str, low: float, high: float,
+           window: Sequence[int]) -> list[tuple[Vector, Vector]]:
+    """The blade's base and tip in world space on each frame of ``window``: the points of ``bone``
+    at shares ``low`` and ``high`` of its length from its head."""
+    length = _pose.bones(obj)[bone].length
+    pairs: list[tuple[Vector, Vector]] = []
+    for sample in _pose.sample(obj, source, window, names=[bone]):
+        matrix = sample.world @ sample.matrices[bone]
+        pairs.append((matrix @ Vector((0.0, length * low, 0.0)), matrix @ Vector((0.0, length * high, 0.0))))
+    return pairs
+
+
+@returns("path", "frames", "seconds", "target")
+def export_trail(armature: bpy.types.Object, action: bpy.types.Action, *, bone: str, filepath: str | Path,
+                 base: float = 0.0, tip: float = 1.0, frames: Sequence[int] | None = None,
+                 target: str = "UE5") -> dict[str, Any]:
+    """
+    Write the weapon trail ``weapon_trail`` makes as JSON for an engine (``AGENT_TRAIL``), for a
+    particle system to draw: the blade's base and tip on each frame it sweeps, in ``target``'s
+    axes and units (``agent.export.to_engine``). Positions are the world's as the frames pose the
+    armature: an export's space when the armature is placed as it is exported (``export_asset``).
+
+    The file: "format" ``"AGENT_TRAIL"``, "version", "target", "units" {"per_meter"},
+    "armature", "action", "bone", "along" (``base`` and ``tip``, shares of the bone), "fps",
+    "frames" (the action's frames swept), "times" (each frame's seconds from the action's first
+    frame), "base" and "tip" (each frame's point, [x, y, z]).
+
+    :param bone: The weapon's bone.
+    :param filepath: The file: ``<name>.trail.json`` (``.json`` at least), in a folder that exists.
+    :param base: Where the blade starts along the bone, as a share of its length (finite).
+    :param tip: Where it ends, past ``base``.
+    :param frames: The frames it sweeps, as ``weapon_trail`` takes them (default the frame before
+        the action's move's active frames, and those frames).
+    :param target: ``UE5``, ``UNITY`` or ``GODOT``.
+    :return: ``path``, ``frames`` (how many), ``seconds`` (from its first frame to its last) and
+        ``target``.
+    :raises TypeError: As ``weapon_trail``, or for a path of the wrong type.
+    :raises ValueError: As ``weapon_trail``, or for a path not ending in ``.json``, a folder that
+        does not exist, or another target. Nothing is written then.
+    """
+    if not isinstance(cast(object, filepath), (str, Path)):  # MCP callers send any JSON type
+        raise TypeError(f"filepath must be a path, not {shown(filepath)}")
+    path = Path(filepath)
+    if not path.name.endswith(".json"):
+        raise ValueError(f"filepath must end in .json (<name>.trail.json), not {str(path)!r}")
+    if not path.parent.is_dir():
+        raise ValueError(f"filepath's folder {str(path.parent)!r} does not exist")
+    if not isinstance(cast(object, target), str) or target not in TARGETS:
+        raise ValueError(f"target must be one of {', '.join(TARGETS)}, not {target!r}")
+    obj, source, low, high, window = _sweep(armature, action, bone, base, tip, frames)
+    engine = to_engine(target)
+    fps = scene_fps()
+    start = int(source.frame_range[0])
+    pairs = [(np.asarray(b) @ engine.T, np.asarray(t) @ engine.T) for b, t in _blade(obj, source, bone, low, high, window)]
+    data = {"format": _TRAIL, "version": 1, "target": target,
+            "units": {"per_meter": float(EXPORT_SETTINGS[target]["per_meter"])}, "armature": obj.name,
+            "action": source.name, "bone": bone, "along": [low, high], "fps": fps, "frames": list(window),
+            "times": [(f - start) / fps for f in window], "base": [p[0].tolist() for p in pairs],
+            "tip": [p[1].tolist() for p in pairs]}
+    _ = path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    return {"path": str(path), "frames": len(window), "seconds": (window[-1] - window[0]) / fps, "target": target}
 
 
 def _section_name(name: str, used: set[str]) -> str:
