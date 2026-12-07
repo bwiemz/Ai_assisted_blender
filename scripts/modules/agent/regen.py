@@ -206,10 +206,11 @@ def _resample(pixels: npt.NDArray[np.float32], figure: npt.NDArray[np.bool_], x0
     return crop.astype(np.float32)
 
 
-@returns("crop", "bbox", "framing", "tier", "part")
+@returns("crop", "bbox", "framing", "tier", "part", "yaw", "iou")
 def request(objects: bpy.types.Object | Iterable[bpy.types.Object | str], part: str,
             concept: str | Path | npt.ArrayLike, *, view: str = "front", margin: float = 0.12,
-            origin: str | None = None, out: str | None = None) -> dict[str, Any]:
+            origin: str | None = None, out: str | None = None, yaw_range: float = 15.0,
+            steps: int = 31) -> dict[str, Any]:
     """
     The input for regenerating ``part`` with a paid image-to-3D call: the part cut out of the
     concept. The model's camera is lined up with the concept view (``reference.align``: turned
@@ -219,7 +220,9 @@ def request(objects: bpy.types.Object | Iterable[bpy.types.Object | str], part: 
     everything else, as the model is drawn), transparent elsewhere and over the concept's
     background. It is written as a PNG at least 1024 pixels a side (at most 2048) and checked by
     ``agent.image.framing``, as the spend gate will check it. No service is called, and the scene
-    is not changed.
+    is not changed. A part :func:`integrate` would refuse whatever the regeneration (any part of a
+    hero's own mesh; one meeting the rest along more than one loop) is refused first, before any
+    money is spent on it.
 
     :param objects: The asset's objects (or names), drawn together, as ``align`` draws them.
     :param part: The part (on at least one of them).
@@ -228,22 +231,34 @@ def request(objects: bpy.types.Object | Iterable[bpy.types.Object | str], part: 
     :param margin: The space around the part on every side, as a share of its larger side (0 to 1).
     :param origin: Row order of ``concept`` when it is an array: 'TOP' or 'BOTTOM'.
     :param out: The PNG to write (default ``regen_<part>.png`` in Blender's temporary folder).
+    :param yaw_range: The most ``align`` turns the model either way, in degrees (0 to 180); 0 holds
+        the view straight on, at one render, for a concept drawn without a turn.
+    :param steps: How many turns ``align`` tries (1 to 721) when ``yaw_range`` is above 0.
     :return: ``crop`` (the PNG's path); ``bbox`` (the part's box on the concept, ``[x0, y0, x1,
         y1]`` in pixels, top row first); ``framing`` (``agent.image.framing`` of the crop);
-        ``tier`` (:data:`TIER`, to reserve the call under); ``part``.
+        ``tier`` (:data:`TIER`, to reserve the call under); ``part``; ``yaw`` and ``iou`` (the
+        alignment's turn and its silhouette IoU: a poor one crops other parts of the concept in).
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For a part none of the objects has, a bad margin, view or ``out``, a
-        concept that cannot be read, or a part too small to see on it.
+    :raises ValueError: For a part none of the objects has, one :func:`integrate` would refuse, a
+        bad margin, view, ``out``, ``yaw_range`` or ``steps``, a concept that cannot be read, or a
+        part too small to see on it.
     """
     objs = _objects(cast(Any, objects))
     label = check_name(part)
     holders = [obj for obj in objs if obj.type == 'MESH' and _part_id(obj, label) is not None]
     if not holders:
         raise ValueError(f"part {label!r} is on none of {', '.join(repr(o.name) for o in objs)}")
+    for holder in holders:
+        why = _refusal(holder, label)
+        if why is not None:
+            raise ValueError(why)
     gap = number(margin, "margin", low=0.0, high=1.0)
+    turn = number(yaw_range, "yaw_range", low=0.0, high=180.0)
+    count = whole(steps, "steps", low=1, high=721)
     name = _view_name(view)
     path = _png_path(out, label)
-    fitted = align(objs, cast(Any, concept), name, size=_ALIGN_SIZE, origin=origin)
+    fitted = align(objs, cast(Any, concept), name, yaw_range=turn, steps=count if turn > 0.0 else 1,
+                   size=_ALIGN_SIZE, origin=origin)
     pixels = _pixels(cast(Any, concept), origin or "TOP")
     if fitted["mirrored"]:
         pixels = np.ascontiguousarray(pixels[:, ::-1])
@@ -281,7 +296,7 @@ def request(objects: bpy.types.Object | Iterable[bpy.types.Object | str], part: 
         box = [width - box[2], box[1], width - box[0], box[3]]
     written = image_write(path, crop, origin="TOP")
     return {"crop": str(written), "bbox": [round(v, 2) for v in box], "framing": framing(written), "tier": TIER,
-            "part": label}
+            "part": label, "yaw": float(fitted["yaw"]), "iou": float(fitted["iou"])}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -387,6 +402,55 @@ def _rest_colors(mesh: bpy.types.Mesh, bm: bmesh.types.BMesh, opening: list[int]
     return colors
 
 
+def _border_loops(bm: bmesh.types.BMesh, in_part: npt.NDArray[np.bool_], part: str) -> list[list[int]]:
+    """The part's borders with the rest of the mesh, each a closed loop of vertex indices in the
+    order the part's faces run along it."""
+    after: dict[int, int] = {}
+    for edge in bm.edges:
+        inside = [f for f in edge.link_faces if in_part[f.index]]
+        if len(inside) != 1 or len(inside) == len(edge.link_faces):
+            continue
+        corner = next(c for c in edge.link_loops if c.face == inside[0])
+        start, end = corner.vert.index, corner.link_loop_next.vert.index
+        if start in after:
+            raise ValueError(f"part {part!r}: its border with the rest of the mesh meets itself at vertex {start}")
+        after[start] = end
+    return _chains(after, f"part {part!r}'s border with the rest of the mesh")
+
+
+def _too_many_loops(part: str, count: int) -> str:
+    return (f"part {part!r} meets the rest of the mesh along {count} loops: integrate replaces a part with one "
+            "opening (a hand, a foot, an eye) or none")
+
+
+def _refusal(obj: bpy.types.Object, part: str) -> str | None:
+    """
+    Why :func:`integrate` would refuse ``part`` of ``obj`` whatever the regeneration, or None: a
+    hero's own mesh (``obj["agent_hero"]``: replacing a part renumbers the vertices its landmarks
+    name and breaks its topology lock), or a part whose border with the rest is not one loop.
+    Read only: the scene is not changed.
+    """
+    if obj.get("agent_hero") is not None:
+        return (f"{obj.name!r} is a hero's own mesh (agent_hero): replacing its part {part!r} would renumber the "
+                "vertices its landmarks name and break its topology lock; regenerate a garment or accessory instead")
+    mesh = cast(bpy.types.Mesh, obj.data)
+    pid = _part_id(obj, part)
+    found = cast(object, mesh.attributes.get(PART_ATTRIBUTE))
+    if pid is None or not isinstance(found, bpy.types.IntAttribute) or found.domain != 'FACE':
+        return None  # integrate names what is missing itself
+    ids = np.zeros(len(mesh.polygons), dtype=np.int32)
+    found.data.foreach_get("value", ids)
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        loops = _border_loops(bm, ids == pid, part)
+    except ValueError as error:
+        return str(error)
+    finally:
+        bm.free()
+    return _too_many_loops(part, len(loops)) if len(loops) > 1 else None
+
+
 def _read_old(obj: bpy.types.Object, mesh: bpy.types.Mesh, part: str) -> _Old:
     pid = _part_id(obj, part)
     ids = np.zeros(len(mesh.polygons), dtype=np.int32)
@@ -400,20 +464,9 @@ def _read_old(obj: bpy.types.Object, mesh: bpy.types.Mesh, part: str) -> _Old:
         bm.from_mesh(mesh)
         bm.verts.ensure_lookup_table()
         bm.faces.ensure_lookup_table()
-        after: dict[int, int] = {}
-        for edge in bm.edges:
-            inside = [f for f in edge.link_faces if in_part[f.index]]
-            if len(inside) != 1 or len(inside) == len(edge.link_faces):
-                continue
-            corner = next(c for c in edge.link_loops if c.face == inside[0])
-            start, end = corner.vert.index, corner.link_loop_next.vert.index
-            if start in after:
-                raise ValueError(f"part {part!r}: its border with the rest of the mesh meets itself at vertex {start}")
-            after[start] = end
-        loops = _chains(after, f"part {part!r}'s border with the rest of the mesh")
+        loops = _border_loops(bm, in_part, part)
         if len(loops) > 1:
-            raise ValueError(f"part {part!r} meets the rest of the mesh along {len(loops)} loops: integrate replaces a "
-                             "part with one opening (a hand, a foot, an eye) or none")
+            raise ValueError(_too_many_loops(part, len(loops)))
         opening = loops[0] if loops else None
         rim: set[int] = set()
         colors = None
@@ -1145,7 +1198,8 @@ def integrate(obj: bpy.types.Object, part: str, mesh_path: str | Path, *, target
     8. stamp the new faces as the part again.
 
     A part with no opening (an island: an eye's own object, a hat) is replaced whole by the
-    remeshed regeneration. A part meeting the rest along more than one loop is refused. The other
+    remeshed regeneration. A part meeting the rest along more than one loop, and any part of a hero's
+    own mesh (``obj["agent_hero"]``), are refused before anything changes. The other
     parts' vertices, faces and UVs are left exactly as they were.
 
     :param mesh_path: The regenerated mesh: a glTF/GLB, FBX or OBJ file, facing as the view the
@@ -1160,7 +1214,8 @@ def integrate(obj: bpy.types.Object, part: str, mesh_path: str | Path, *, target
         ``max_normal_angle`` (degrees: the largest angle between the shading normals of two
         joined vertices about the seam; 0 for an island).
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For a part ``obj`` lacks, a missing or unreadable ``mesh_path``, bad
+    :raises ValueError: For a part ``obj`` lacks, a hero's own mesh (``obj["agent_hero"]``), a
+        part meeting the rest along more than one loop, a missing or unreadable ``mesh_path``, bad
         numbers, ``obj`` without a UV map, a mesh other objects share, or outside Object Mode.
     :raises agent.checkpoint.RolledBack: When a step fails (a regeneration that does not reach
         the opening, a retopology QuadriFlow cannot make...): the file is as it was.
@@ -1171,6 +1226,9 @@ def integrate(obj: bpy.types.Object, part: str, mesh_path: str | Path, *, target
     label = check_name(part)
     if _part_id(obj, label) is None:
         raise ValueError(f"part {label!r} is not on {obj.name!r}; its parts: {', '.join(names(obj).values()) or 'none'}")
+    why = _refusal(obj, label)
+    if why is not None:
+        raise ValueError(why)
     path = _mesh_path(mesh_path)
     wanted = None if target_faces is None else whole(target_faces, "target_faces", low=8, high=_MOST_FACES)
     rings = whole(blend_rings, "blend_rings", low=0, high=_MOST_RINGS)

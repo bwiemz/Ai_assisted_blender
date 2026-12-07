@@ -21,7 +21,7 @@ import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
-from agent import checkpoint, image, parts, regen, snapshot, uv
+from agent import checkpoint, image, parts, reference, regen, snapshot, uv
 from agent.ingest._colors import base_color
 
 Floats = npt.NDArray[np.float64]
@@ -285,6 +285,43 @@ class RegenRequest(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(error, pattern):
                 _ = regen.request(obj, part, concept, **arguments)
 
+    def test_request_refuses_parts_integrate_cannot_take(self) -> None:
+        """Any part of a hero's own mesh, or a part meeting the rest along two loops, is refused
+        before a crop is made: no paid call is spent on what integrate refuses (Phase C review)."""
+        obj = head()
+        path, _box, _height = self.concept(obj)
+        obj["agent_hero"] = {"topology": "stand-in"}
+        out = self.folder / "eye.png"
+        with self.assertRaisesRegex(ValueError, "agent_hero"):
+            _ = regen.request(obj, "eye_L", path, out=str(out))
+        del obj["agent_hero"]
+        mesh = cast(bpy.types.Mesh, obj.data)
+        centres = np.zeros(len(mesh.polygons) * 3)
+        mesh.polygons.foreach_get("center", centres)
+        _ = parts.stamp(obj, "band", np.flatnonzero(np.abs(centres.reshape(-1, 3)[:, 2]) < 0.02))
+        with self.assertRaisesRegex(ValueError, "2 loops"):
+            _ = regen.request(obj, "band", path, out=str(out))
+        self.assertFalse(out.exists())
+
+    def test_request_holds_the_view_straight(self) -> None:
+        """yaw_range 0 holds the concept view straight on, at one align render (Phase C review: a
+        crop through a turned alignment took in the thighs); the turn and the alignment's IoU are
+        returned, to judge the crop by."""
+        obj = head()
+        path, _box, _height = self.concept(obj)
+        with mock.patch.object(regen, "align", wraps=reference.align) as aligned:
+            result = regen.request(obj, "eye_L", path, yaw_range=0.0, out=str(self.folder / "straight.png"))
+        self.assertEqual((aligned.call_args.kwargs["yaw_range"], aligned.call_args.kwargs["steps"]), (0.0, 1))
+        self.assertEqual(result["yaw"], 0.0)
+        self.assertGreater(result["iou"], 0.9)
+        turned = regen.request(obj, "eye_L", path, out=str(self.folder / "turned.png"))
+        self.assertLessEqual(abs(turned["yaw"]), 15.0)
+        cases: list[tuple[dict[str, Any], type[Exception]]] = [
+            ({"yaw_range": -1.0}, ValueError), ({"yaw_range": "none"}, TypeError), ({"steps": 0}, ValueError)]
+        for change, error in cases:
+            with self.subTest(change=change), self.assertRaisesRegex(error, next(iter(change))):
+                _ = regen.request(obj, "eye_L", path, **change)
+
 
 class RegenIntegrate(unittest.TestCase):
     folder: Path
@@ -433,6 +470,18 @@ class RegenIntegrate(unittest.TestCase):
         result = regen.integrate(obj, "head", str(finned), out_dir=str(self.folder))
         self.assertGreater(result["faces_after"], 0)
         self.assertEqual(result["faces_after"], len(parts.faces_of(obj, "head")))
+
+    def test_integrate_refuses_a_hero_mesh(self) -> None:
+        """A hero's own mesh is refused before anything changes: replacing a part would move its
+        landmarks' vertices and break its topology lock (Phase C review)."""
+        obj = head()
+        obj["agent_hero"] = {"topology": "stand-in"}
+        before = faces_data(obj, "eye_L")
+        with self.assertRaises(ValueError) as caught:
+            _ = regen.integrate(obj, "eye_L", str(self.mesh_path), out_dir=str(self.folder))
+        self.assertIs(type(caught.exception), ValueError)
+        self.assertIn("agent_hero", str(caught.exception))
+        self.assertEqual(faces_data(obj, "eye_L"), before)
 
     def test_integrate_failure_restores(self) -> None:
         obj = head()
