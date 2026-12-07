@@ -2581,3 +2581,40 @@ The eighth run, after the G65 review strengthened the checks above, passed the s
 - No engine file and no Blender config file was written.
 
 The full record is `anim.json`, in `<out>/anim/lyra_unit/`: its `locomotion` and `motion` entries.
+
+## Niagara systems from the VAT, flipbook and trail files (Task 161)
+
+```bash
+python3 tools/agent/validate_gap6_ue.py --only fx --out ~/BlenderAgent/bench-out/gap6_ue_fx
+```
+
+The fx case has these steps:
+
+- **Build and tests.** AgentCheck is built and every BlenderAgent automation test runs (`PLUGIN_TESTS`, now 16). Two are new:
+  - `Fx.Edit` adds Niagara's Minimal emitter template to a fresh system, sets a float input to a value and then to a dynamic input (read back with its chain), sets a sprite renderer's grid, adds and removes a mesh renderer, sets an emitter's life cycle, loop behaviour and loop count in one list (each switch revealing the next input), and checks that a failing operation stops the list there, saying which.
+  - `Fx.Compile` compiles the template with no error, then breaks an input with a bad HLSL expression and reads the error back.
+- **Export.** The installed build opens the `lyra.blend` of Lyra's copy:
+  - smears her slash (`combat.smear`, the move's active frames) and re-exports her at rest with it as `SmearLyra` (`verify` must pass);
+  - writes the slash's weapon trail on `weapon_r`, from 1 to 12 bone lengths along it;
+  - in an empty file, renders a glowing burst into a 4 × 2 flipbook of 128 px cells (Workbench), and bakes a 24 × 12 flag waving for 12 frames into a VAT, exported for UE5 with `vat=True` (`verify` must pass);
+  - runs `fx.build("VAT")` there.
+- **vat, trail, flipbook.** Each system must pass every check `fx.evaluate` makes. The VAT's silhouette IoU against Blender's `decode_vat` at each of its three frames must be at least 0.9.
+- **smear.** `check_combat_import.py` imports `SmearLyra`. Her mesh must have the `smear` morph target, and her slash's `smear` curve, read at each frame, must be over 0.01 on exactly the frames the smear keyed.
+
+Each system is made afresh: the last `NS_<name>` is deleted first. For each shot a fresh component is advanced to the shot's time and paused (`fx_ue.Poser`).
+
+The first run, on 2026-12-07, passed every step:
+- Times: the build took 8.2 s, the tests 24.2 s, the export 150.6 s (with the VAT's build and shots), the trail 129.2 s, the flipbook 124.4 s and the smear 24.5 s.
+- All 16 plugin tests succeeded.
+- No engine file and no Blender config file was written.
+
+| | Made | Shots (pixels apart from the background) | Further |
+|---|---|---|---|
+| VAT | `/Game/Flag/NS_Flag`: SingleLoopingParticle's emitter, looping 0.5 s, a mesh renderer of `SM_Flag` with `MI_Flag_VAT` | 76912, 76924, 76819 at 0.021, 0.271, 0.479 s | silhouette IoU against `decode_vat` at frames 0, 6, 11: 0.9966, 0.9962, 0.9972 |
+| Trail | `/Game/Fx/Slash/NS_Slash`: one ribbon of the slash's 5 points | 20556, 20545, 20522 at 0.035, 0.104, 0.174 s | each array holds 5 points |
+| Flipbook | `/Game/Fx/Burst/NS_Burst`: a sprite with `MI_Burst_Flipbook`, 4 × 2 sub-images | 4818, 36223, 70063 at 0.056, 0.167, 0.278 s (the burst growing) | |
+| Smear | `SK_SmearLyra` with the `smear` morph target among her 57 | | her slash's `smear` curve is over 0.01 on frames 8, 9, 10, 11, the frames the smear keyed |
+
+Before this run, `fx_ue.py` was fixed against `vat_case.py`, a flag VAT built inside Blender in a scratch folder:
+- The VAT system first drew nothing. Once its emitter looped, its silhouettes passed the 0.9 floor (0.91, 0.96, 0.97) while showing the wrong frames. Scored against all 12 of Blender's frames, the masks were frames 3, 4, 5 and the lit shots 0, 2, 2: a component sought from age to age did not land on the ages.
+- Shot on a fresh component advanced to each time, every lit and mask shot's best-scoring frame is its planned one (decisions, Task 161).

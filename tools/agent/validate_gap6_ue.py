@@ -8,7 +8,7 @@ with any Python 3.11+ that has numpy, alone (no Blender test suite, validation, 
 Unreal at the same time: Unreal takes 10-20 GB)::
 
     python3 tools/agent/validate_gap6_ue.py [--only gym] [--only perf] [--only polish] [--only roundtrip]
-        [--only cloth] [--only anim] [--out DIR] [--project DIR]
+        [--only cloth] [--only anim] [--only fx] [--out DIR] [--project DIR]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -82,6 +82,22 @@ and their automation tests run (as for ``roundtrip``); ``anim.setup`` is given `
 (Task 160: each of Idle, Walk and Run its action), so it makes her locomotion Anim Blueprint and
 motion-matching database of the retargeted clips too, and ``ANIM_CHECKS`` must be among its
 checks, passed.
+
+``fx`` (Task 161): the plugins built and their automation tests run (as for ``roundtrip``), then the
+installed build opens the ``lyra.blend`` of Lyra's copy (``<out>/fx/lyra``): smears her slash
+(``agent.motion.combat.smear`` on her body, the move's active frames) and re-exports her at rest
+with it as ``SMEAR_TARGET`` (``<out>/fx/smear``; ``verify`` must pass), writes the slash's weapon
+trail (``combat.export_trail`` on ``TRAIL_BONE``, ``TRAIL_ALONG``: ``<out>/fx/effects/Slash.trail.json``),
+then, in an empty file, renders a glowing burst into a flipbook (``agent.vfx.render_flipbook``,
+``FLIPBOOK_GRID``: ``Burst.png``) and bakes a waving flag into a VAT (``agent.vfx.export_vat``,
+``VAT_FRAMES``), exported for UE5 with ``vat=True`` (``<out>/fx/vat``; ``verify`` must pass), and
+runs ``fx.build("VAT")`` there, with the flag open, so its silhouettes are judged against
+``decode_vat``'s. ``fx.build`` then makes the trail's and the flipbook's systems. Each system must
+pass every check (compiled with no error, the renderer and its material or points as planned, a
+drawn shot at each of ``fx.SHOTS`` times, the VAT's silhouette IoU at least ``fx.VAT_IOU`` at each).
+Last, ``check_combat_import.py`` imports the smeared export: her mesh must have the ``smear`` morph
+target, and her slash's ``smear`` curve, read frame by frame, must be over ``SMEAR_LEVEL`` on
+exactly the frames the smear keyed.
 """
 
 from __future__ import annotations
@@ -103,6 +119,7 @@ sys.path.insert(0, str(TOOLS / "unreal"))
 # validate_gap5_ue is beside this file, whose folder is first on sys.path (above) as it runs as a
 # script: gap list 5's runner, Step and round-trip hero.
 import anim  # tools/agent/unreal
+import fx  # tools/agent/unreal
 import gym  # tools/agent/unreal
 import perf  # tools/agent/unreal
 import roundtrip  # tools/agent/unreal
@@ -547,7 +564,7 @@ def perf_check(out: Path, project: Path) -> list[gap5.Step]:
 #: ``roundtrip``, ``cloth`` and ``anim`` cases each build both plugins and run them all
 #: (``plugin_tests``): Unreal runs every test the plugins declare, so each case expects them all.
 PLUGIN_TESTS = (*gap5.PLUGIN_TEST_NAMES, "Physics.Build", "Cloth.Build", "Cloth.Rebuild", "AnimGraph.PostProcess",
-                "AnimGraph.Locomotion", "MotionMatching.Database")
+                "AnimGraph.Locomotion", "MotionMatching.Database", "Fx.Edit", "Fx.Compile")
 #: Seconds the Blender side of ``roundtrip`` may take (an import script written).
 ROUNDTRIP_BLENDER_TIMEOUT = 600
 
@@ -590,11 +607,13 @@ def judge_ragdoll(step: gap5.Step, result: Mapping[str, Any], record: Mapping[st
     _ = step.need(joints == want_joints, f"{joints} joints read back, not the JSON's {want_joints}")
 
 
-def _lyra_case(folder: Path, main: str, tag: str, *, blend: bool = False) -> tuple[Path, list[dict[str, Any]], Path, int]:
+def _lyra_case(folder: Path, main: str, tag: str, *, blend: bool = False, extra: Sequence[str] = (),
+               timeout: float = ROUNDTRIP_BLENDER_TIMEOUT) -> tuple[Path, list[dict[str, Any]], Path, int]:
     """Gap list 5's Lyra export (``STRIP_SOURCE``) copied afresh to ``folder``/lyra, then the
-    Blender script ``main`` run on the copy's manifest by the installed build (on the copy's
-    ``lyra.blend`` when ``blend``): the copy, the JSON of each line it printed starting ``tag``,
-    its log (``folder``/<name>_case.log) and its exit code."""
+    Blender script ``main`` run on the copy's manifest (and ``extra`` after it) by the installed
+    build (on the copy's ``lyra.blend`` when ``blend``), for at most ``timeout`` seconds: the copy,
+    the JSON of each line it printed starting ``tag``, its log (``folder``/<name>_case.log) and its
+    exit code."""
     lyra = folder / "lyra"
     if lyra.exists():
         shutil.rmtree(lyra)
@@ -603,8 +622,8 @@ def _lyra_case(folder: Path, main: str, tag: str, *, blend: bool = False) -> tup
     script = folder / f"{folder.name}_case.py"
     _ = script.write_text(main.replace("@MODULES@", repr(str(gap5.MODULES))), encoding="utf-8")
     line = [str(gap5.BLENDER), "--background", "--factory-startup", *([str(lyra / "lyra.blend")] if blend else []),
-            "--python-exit-code", "1", "--python", str(script), "--", str(lyra / "manifest.json")]
-    done = subprocess.run(line, capture_output=True, text=True, timeout=ROUNDTRIP_BLENDER_TIMEOUT, check=False)
+            "--python-exit-code", "1", "--python", str(script), "--", str(lyra / "manifest.json"), *extra]
+    done = subprocess.run(line, capture_output=True, text=True, timeout=timeout, check=False)
     log = folder / f"{folder.name}_case.log"
     _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
     printed = [cast(dict[str, Any], json.loads(text[len(tag):])) for text in done.stdout.splitlines()
@@ -893,8 +912,221 @@ def anim_check(out: Path, project: Path) -> list[gap5.Step]:
     return [step, *tests, setup]
 
 
-CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"anim": anim_check, "cloth": cloth_check, "gym": gym_check,
-                                                              "perf": perf_check, "polish": polish_check,
+#: ``fx``: her smeared re-export's name, the trail's bone and where its blade runs along it (shares
+#: of the bone's 6.5 cm), the flipbook's columns, rows and cell size, and the VAT's frames.
+SMEAR_TARGET = "SmearLyra"
+TRAIL_BONE = "weapon_r"
+TRAIL_ALONG = (1.0, 12.0)
+FLIPBOOK_GRID = (4, 2, 128)
+VAT_FRAMES = (1, 12)
+#: A morph curve's value (0..1) over which the smear shows.
+SMEAR_LEVEL = 0.01
+#: Seconds the Blender side of ``fx`` may take: the exports, the renders and one editor run.
+FX_TIMEOUT = 3600
+
+#: Blender side of ``fx``, in the copy's lyra.blend (module notes). Its manifest and the Unreal
+#: project are the arguments after --.
+_FX_MAIN = """
+import json
+import math
+import sys
+from pathlib import Path
+sys.path[:0] = [@MODULES@, @UNREAL@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+import bpy
+from bpy_extras import anim_utils
+from mathutils import Matrix
+from agent import export, vfx
+from agent.motion import combat
+import fx
+manifest, project = (Path(a) for a in sys.argv[sys.argv.index("--") + 1:][:2])
+folder = manifest.parent.parent
+effects = folder / "effects"
+effects.mkdir(parents=True, exist_ok=True)
+data = json.loads(manifest.read_text(encoding="utf-8"))
+body = bpy.data.objects[data["files"][0]["meshes"][0]["object"]]
+arm = body.find_armature()
+slash = bpy.data.actions[@ACTION@]
+key = combat.smear(body, arm, slash)
+smeared_frames = []
+for slot in slash.slots:
+    bag = anim_utils.action_get_channelbag_for_slot(slash, slot) if slot.target_id_type == "KEY" else None
+    for curve in (bag.fcurves if bag is not None else []):
+        if curve.data_path == f'key_blocks["{key}"].value':
+            smeared_frames = sorted({round(point.co.x) for point in curve.keyframe_points if point.co.y > 0.5})
+trail = combat.export_trail(arm, slash, bone=@BONE@, base=@BASE@, tip=@TIP@,
+                            filepath=str(effects / "Slash.trail.json"))
+# At rest for the mesh file, as the anim case exports her.
+arm.animation_data.action = None
+for bone in arm.pose.bones:
+    bone.matrix_basis = Matrix.Identity(4)
+smeared = export.export_asset([body], target="UE5", out_dir=str(folder / "smear"), name=@TARGET@, lods=False,
+                              animations=[slash.name])
+smear_report = export.verify(smeared["manifest_path"])
+scene = bpy.context.scene
+smear = {"frames": smeared_frames, "first": int(round(slash.frame_range[0])),
+         "fps": scene.render.fps / scene.render.fps_base, "action": slash.name}
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+scene.render.fps, scene.render.fps_base = 24, 1.0
+burst = bpy.data.objects.new("Burst", bpy.data.meshes.new("Burst"))
+scene.collection.objects.link(burst)
+import bmesh
+made = bmesh.new()
+bmesh.ops.create_icosphere(made, subdivisions=3, radius=0.5)
+made.to_mesh(burst.data)
+made.free()
+glow = bpy.data.materials.new("Glow")
+glow.diffuse_color = (1.0, 0.75, 0.3, 1.0)
+burst.data.materials.append(glow)
+for frame, size in ((1, 0.2), (8, 1.0)):
+    burst.scale = (size, size, size)
+    burst.keyframe_insert("scale", frame=frame)
+columns, rows, cell = @GRID@
+sheet = vfx.render_flipbook(burst, frame_start=1, frame_end=8, columns=columns, rows=rows, cell=cell,
+                            out_path=str(effects / "Burst.png"), engine="BLENDER_WORKBENCH")
+
+flag = bpy.data.objects.new("Flag", bpy.data.meshes.new("Flag"))
+scene.collection.objects.link(flag)
+made = bmesh.new()
+bmesh.ops.create_grid(made, x_segments=24, y_segments=12, size=0.5)
+made.to_mesh(flag.data)
+made.free()
+flag.rotation_euler = (math.pi / 2, 0.0, 0.0)  # upright, waving out of its plane
+flag.location = (0.0, 0.0, 1.0)
+wave = flag.modifiers.new("Wave", "WAVE")
+wave.height, wave.width, wave.narrowness, wave.speed = 0.25, 0.7, 1.0, 0.06
+start, end = @VAT_FRAMES@
+baked = vfx.export_vat(flag, frame_start=start, frame_end=end, out_dir=str(folder / "vat_bake"))
+played = bpy.data.objects[baked["object"]]
+vat = export.export_asset([played], target="UE5", out_dir=str(folder / "vat"), name="Flag", lods=False, vat=True)
+vat_report = export.verify(vat["manifest_path"])
+vat_built = fx.build("VAT", vat["manifest_path"], project=str(project))
+print("AGENT_FX " + json.dumps({
+    "smear": smear, "smear_manifest": smeared["manifest_path"], "smear_script": str(Path(smeared["manifest_path"]).parent / smeared["script"]),
+    "smear_verify_failed": smear_report["failed"], "trail": trail["path"], "trail_points": trail["frames"],
+    "flipbook": sheet["manifest"], "vat": vat["manifest_path"], "vat_verify_failed": vat_report["failed"],
+    "vat_built": vat_built}))
+"""
+
+
+def judge_fx(step: gap5.Step, result: Mapping[str, Any], kind: str) -> None:
+    """``fx.build``'s result for ``kind``: every check passed (each failed one a problem, with its
+    value and limit), and a VAT's silhouettes judged; the system, checks, shots and files recorded."""
+    for key in ("system", "checks", "shots", "silhouettes", "path", "log"):
+        step.found[key] = result.get(key)
+    if not step.need(result.get("kind") == kind, f"fx.build made a {result.get('kind')}, not a {kind}"):
+        return
+    for check in cast(list[dict[str, Any]], result.get("checks") or []):
+        _ = step.need(bool(check.get("passed")), f"{check.get('name')}: {check.get('value')} (limit {check.get('limit')})")
+    if kind == "VAT":
+        silhouettes = cast(list[dict[str, Any]] | None, result.get("silhouettes"))
+        _ = step.need(silhouettes is not None and len(silhouettes) == fx.SHOTS,
+                      f"the VAT's silhouettes were not judged inside Blender ({silhouettes!r})")
+
+
+def _curve_at(times: Sequence[float], values: Sequence[float], at: float) -> float:
+    """A curve's keys read at ``at``: linearly between them, held past either end."""
+    if not times:
+        return 0.0
+    if at <= times[0]:
+        return float(values[0])
+    for (t0, v0), (t1, v1) in zip(zip(times, values, strict=True), zip(times[1:], values[1:], strict=True), strict=False):
+        if at <= t1:
+            return float(v0) if t1 <= t0 else float(v0) + (float(v1) - float(v0)) * (at - t0) / (t1 - t0)
+    return float(values[-1])
+
+
+def judge_smear(step: gap5.Step, reports: Sequence[Mapping[str, Any]], smear: Mapping[str, Any]) -> None:
+    """``check_combat_import``'s readback of the smeared export: a mesh with the ``smear`` morph
+    target, and the slash's ``smear`` curve over ``SMEAR_LEVEL`` on exactly ``smear``'s frames
+    (read at each frame of the sequence, from its ``first`` at its ``fps``)."""
+    by_step = {str(r.get("step")): r for r in reports}
+    if not step.need("sequences" in by_step and "morphs" in by_step, f"the check reported {sorted(by_step)}"):
+        return
+    morphs = cast(dict[str, list[str]], by_step["morphs"].get("morphs") or {})
+    step.found["morphs"] = morphs
+    _ = step.need(any("smear" in names for names in morphs.values()), f"no smear morph target on {morphs}")
+    sequences = cast(dict[str, dict[str, Any]], by_step["sequences"].get("sequences") or {})
+    sequence: dict[str, Any] = sequences.get(str(smear["action"])) or {}
+    if not step.need(bool(sequence) and not sequence.get("missing"), f"no sequence of {smear['action']}: {sorted(sequences)}"):
+        return
+    curves = cast(dict[str, dict[str, list[float]]], sequence.get("curves") or {})
+    curve = curves.get("smear")
+    if not step.need(curve is not None, f"no smear curve on {smear['action']}: {sorted(curves)}"):
+        return
+    assert curve is not None
+    fps, first = float(smear["fps"]), int(smear["first"])
+    count = round(float(sequence.get("length") or 0.0) * fps) + 1
+    shown = [first + k for k in range(count)
+             if _curve_at(curve["times"], curve["values"], k / fps) > SMEAR_LEVEL]
+    expected = sorted(int(f) for f in cast(list[int], smear["frames"]))
+    step.found.update({"frames_expected": expected, "frames_unreal": shown})
+    _ = step.need(bool(expected) and shown == expected,
+                  f"the smear curve shows on frames {shown}, not the smear's {expected}")
+
+
+def fx_check(out: Path, project: Path) -> list[gap5.Step]:
+    """The plugins' tests, then the effects made in Blender and built in Unreal, then Lyra's smear
+    read back (module notes)."""
+    with gpu.lock("unreal"):
+        gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (the gym's courtesy to the critic, the same worker)
+        tests, project_file = plugin_tests(project)
+    if project_file is None:
+        return tests
+    step = gap5.Step("export")
+    folder = out / "fx"
+    for made_before in ("smear", "vat", "vat_bake", "effects"):
+        if (folder / made_before).exists():
+            shutil.rmtree(folder / made_before)
+    main = (_FX_MAIN.replace("@UNREAL@", repr(str(TOOLS / "unreal"))).replace("@ACTION@", repr(STRIP_ACTION))
+            .replace("@BONE@", repr(TRAIL_BONE)).replace("@BASE@", repr(TRAIL_ALONG[0]))
+            .replace("@TIP@", repr(TRAIL_ALONG[1])).replace("@TARGET@", repr(SMEAR_TARGET))
+            .replace("@GRID@", repr(FLIPBOOK_GRID)).replace("@VAT_FRAMES@", repr(VAT_FRAMES)))
+    _, printed, log, code = _lyra_case(folder, main, "AGENT_FX ", blend=True, extra=(str(project),), timeout=FX_TIMEOUT)
+    if not step.need(code == 0 and len(printed) == 1, f"the fx case failed (see {log})"):
+        step.end()
+        return [*tests, step]
+    made = printed[0]
+    step.found.update({key: made.get(key) for key in ("smear", "smear_manifest", "trail", "trail_points", "flipbook",
+                                                      "vat")})
+    for what, key in (("the smeared Lyra", "smear_verify_failed"), ("the VAT", "vat_verify_failed")):
+        failed = [f for f in cast(list[dict[str, Any]], made[key]) if not str(f.get("check", "")).startswith("unreal ")]
+        _ = step.need(not failed, f"{what}'s verify failed: {failed}")
+    step.end()
+    steps = [*tests, step]
+    vat = gap5.Step("vat")
+    judge_fx(vat, cast(dict[str, Any], made["vat_built"]), "VAT")
+    vat.end()
+    steps.append(vat)
+    for kind, key in (("TRAIL", "trail"), ("FLIPBOOK", "flipbook")):
+        built = gap5.Step(key)
+        try:
+            result = fx.build(kind, str(made[key]), project=project)
+        except (RuntimeError, ValueError) as ex:
+            _ = built.need(False, f"fx.build failed: {ex}")
+        else:
+            judge_fx(built, result, kind)
+        built.end()
+        steps.append(built)
+    smear = gap5.Step("smear")
+    with gpu.lock("unreal"):
+        gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (as above)
+        run = ue.run_script(project_file, TOOLS / "unreal" / "check_combat_import.py",
+                            args={"script": str(made["smear_script"])})
+    smear.found.update({"log": str(run.log), "returncode": run.returncode})
+    _ = smear.need(run.returncode == 0, f"Unreal exited with {run.returncode} (log {run.log})")
+    reports = cast(list[dict[str, Any]], ue.results(run.log.read_text(encoding="utf-8", errors="replace").splitlines()))
+    judge_smear(smear, reports, cast(dict[str, Any], made["smear"]))
+    smear.end()
+    steps.append(smear)
+    return steps
+
+
+CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"anim": anim_check, "cloth": cloth_check, "fx": fx_check,
+                                                              "gym": gym_check, "perf": perf_check, "polish": polish_check,
                                                               "roundtrip": roundtrip_check}
 
 

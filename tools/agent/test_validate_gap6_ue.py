@@ -23,14 +23,19 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     POLISH_ON,
     POLISH_OPS,
     POLISH_VIEWS,
+    SMEAR_LEVEL,
+    STRIP_ACTION,
     anim,  # pyright: ignore[reportPrivateLocalImportUsage] (tools/agent/unreal's: importable only once validate_gap6_ue puts that folder on the path)
+    fx,  # pyright: ignore[reportPrivateLocalImportUsage] (as anim)
     judge_anim,
     judge_cloth,
+    judge_fx,
     judge_perf,
     judge_polish_export,
     judge_polish_gym,
     judge_polish_instance,
     judge_ragdoll,
+    judge_smear,
 )
 
 
@@ -448,6 +453,122 @@ class AnimTest(unittest.TestCase):
         judge_anim(step, found, ANIM_ACTION)
         self.assertEqual(len(step.problems), 1, step.problems)
         self.assertIn("locomotion.play", step.problems[0])
+
+
+def fx_result(kind: str, **changes: Any) -> dict[str, Any]:
+    """``fx.build``'s result for ``kind``, every check passed (``changes`` replacing some)."""
+    names = ["built", "compiled", "emitter", "renderer",
+             *{"VAT": ["mesh", "material", "parameters"], "FLIPBOOK": ["sub_images", "material", "parameters"],
+               "TRAIL": ["points"]}[kind], "shots", *(f"shot.{i}" for i in range(fx.SHOTS))]
+    silhouettes = None
+    if kind == "VAT":
+        silhouettes = [{"time": (f + 0.5) / 24, "frame": f, "iou": 0.97, "passed": True} for f in (0, 5, 11)]
+        names += [f"silhouette.{i}" for i in range(fx.SHOTS)]
+    found: dict[str, Any] = {
+        "passed": True, "kind": kind, "checks": [{"name": n, "passed": True, "value": 1, "limit": 1} for n in names],
+        "system": "/Game/Fx/X/NS_X.NS_X", "shots": [{"time": 0.1, "lit": "/out/lit_00.png", "mask": None}] * fx.SHOTS,
+        "silhouettes": silhouettes, "log": "/tmp/editor.log", "path": "/out/fx/X/fx.json"}
+    found.update(changes)
+    return found
+
+
+class FxTest(unittest.TestCase):
+    def test_passes(self) -> None:
+        """Every check passed (a VAT's silhouettes too): no problem, the system and checks recorded."""
+        for kind in fx.KINDS:
+            with self.subTest(kind=kind):
+                step = Step(kind.lower())
+                judge_fx(step, fx_result(kind), kind)
+                self.assertEqual(step.problems, [])
+                self.assertEqual(step.found["system"], "/Game/Fx/X/NS_X.NS_X")
+                self.assertEqual(len(step.found["checks"]), len(fx_result(kind)["checks"]))
+
+    def test_each_failed_check_is_a_problem(self) -> None:
+        """A failed check (a silhouette off, the system not compiled) is a problem naming it and its value."""
+        found = fx_result("VAT", passed=False)
+        found["checks"][1] = {**found["checks"][1], "passed": False, "value": "Error"}
+        found["checks"][-1] = {**found["checks"][-1], "passed": False, "value": 0.71, "limit": fx.VAT_IOU}
+        step = Step("vat")
+        judge_fx(step, found, "VAT")
+        self.assertEqual(len(step.problems), 2, step.problems)
+        self.assertIn("compiled: Error", step.problems[0])
+        self.assertIn("silhouette.2: 0.71", step.problems[1])
+
+    def test_vat_without_silhouettes(self) -> None:
+        """A VAT judged outside Blender (no silhouettes) is a problem: the IoU is what the task asks."""
+        found = fx_result("VAT", silhouettes=None)
+        found["checks"] = [c for c in found["checks"] if not c["name"].startswith("silhouette.")]
+        step = Step("vat")
+        judge_fx(step, found, "VAT")
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("silhouette", step.problems[0])
+
+    def test_wrong_kind(self) -> None:
+        step = Step("trail")
+        judge_fx(step, fx_result("FLIPBOOK"), "TRAIL")
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("FLIPBOOK", step.problems[0])
+
+
+SMEAR_FRAMES = [9, 10, 11]
+
+
+def smear_reports(values: list[float] | None = None, morphs: list[str] | None = None) -> list[dict[str, Any]]:
+    """``check_combat_import``'s reports on Lyra's smeared export: her slash 16 frames from frame 1
+    at 24 fps, its smear curve keyed each frame (``values``; default 1 on ``SMEAR_FRAMES``)."""
+    if values is None:
+        values = [1.0 if frame in SMEAR_FRAMES else 0.0 for frame in range(1, 17)]
+    curves = {"smear": {"times": [k / 24 for k in range(len(values))], "values": values}}
+    return [{"step": "sequences", "sequences": {STRIP_ACTION: {
+                "path": "/Game/SmearLyra/Animations/A_Lyra_Slash", "root_motion": False, "length": 15 / 24,
+                "notifies": [], "curves": curves}}},
+            {"step": "morphs", "morphs": {"/Game/SmearLyra/SK_SmearLyra": ["Blink", "smear"] if morphs is None else morphs}},
+            {"step": "montages", "plugin": True, "montages": {}}]
+
+
+SMEAR = {"frames": SMEAR_FRAMES, "first": 1, "fps": 24.0, "action": STRIP_ACTION}
+
+
+class SmearTest(unittest.TestCase):
+    def test_passes(self) -> None:
+        """The mesh has the smear morph target and the slash's curve is non-zero on exactly its frames."""
+        step = Step("smear")
+        judge_smear(step, smear_reports(), SMEAR)
+        self.assertEqual(step.problems, [])
+        self.assertEqual(step.found["frames_unreal"], SMEAR_FRAMES)
+
+    def test_keys_thinned_between_frames(self) -> None:
+        """Unreal may keep only the keys where the curve turns: it is read between them, frame by frame."""
+        reports = smear_reports()
+        reports[0]["sequences"][STRIP_ACTION]["curves"]["smear"] = {
+            "times": [0.0, 7 / 24, 8 / 24, 10 / 24, 11 / 24, 15 / 24], "values": [0.0, 0.0, 1.0, 1.0, 0.0, 0.0]}
+        step = Step("smear")
+        judge_smear(step, reports, SMEAR)
+        self.assertEqual(step.problems, [])
+
+    def test_no_morph_target(self) -> None:
+        step = Step("smear")
+        judge_smear(step, smear_reports(morphs=["Blink"]), SMEAR)
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("morph target", step.problems[0])
+
+    def test_curve_on_other_frames(self) -> None:
+        """A curve non-zero on a frame the smear is not (or zero on one it is) is a problem naming both sets."""
+        values = [1.0 if frame in (10, 11, 12) else 0.0 for frame in range(1, 17)]
+        step = Step("smear")
+        judge_smear(step, smear_reports(values), SMEAR)
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("[10, 11, 12]", step.problems[0])
+        self.assertIn(str(SMEAR_FRAMES), step.problems[0])
+        self.assertLess(SMEAR_LEVEL, 0.5)
+
+    def test_no_curve(self) -> None:
+        reports = smear_reports()
+        reports[0]["sequences"][STRIP_ACTION]["curves"] = {}
+        step = Step("smear")
+        judge_smear(step, reports, SMEAR)
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("no smear curve", step.problems[0])
 
 
 class PluginTestsTest(unittest.TestCase):

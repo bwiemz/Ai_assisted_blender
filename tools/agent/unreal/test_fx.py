@@ -1,0 +1,524 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+# pyright: reportUninitializedInstanceVariable=false
+
+"""
+Effects in Unreal (``fx.py``): what each kind plans from its file, the verdict from a fixture
+readback, and the run's shape with Unreal stubbed, with no Unreal or Blender::
+
+    python3 tools/agent/unreal/test_fx.py
+"""
+
+import json
+import math
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import unittest
+import urllib.request
+import zlib
+from pathlib import Path
+from typing import Any, cast, override
+from unittest import mock
+
+import numpy as np
+import numpy.typing as npt
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import fx
+import gym
+import ue
+from agent_labels import gpu  # gym puts scripts/modules on the path
+
+#: The fixture VAT: 6 frames of 4 vertices at 24 fps, its index in UV channel 1.
+VAT_FRAMES = 6
+#: The fixture trail's points.
+TRAIL_POINTS = 5
+#: The gym stage's empty background, an 8-bit grey (32: lightness 0.127, over ``fx.LIT_LEVEL``).
+GREY = 32
+
+
+def png(path: Path, rgb: npt.NDArray[np.uint8]) -> Path:
+    """``rgb`` (H x W x 3) written as an 8-bit RGB PNG, rows top first."""
+    height, width = rgb.shape[:2]
+    rows = b"".join(b"\x00" + bytes(rgb[y].astype(np.uint8).tobytes()) for y in range(height))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    _ = path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows))
+                         + chunk(b"IEND", b""))
+    return path
+
+
+def square(path: Path, size: int = 64, lit: bool = True, background: int = 0) -> Path:
+    """A shot: a white square in the middle of a ``background`` grey (the grey throughout when not
+    ``lit``)."""
+    rgb = np.full((size, size, 3), background, dtype=np.uint8)
+    if lit:
+        rgb[size // 4:3 * size // 4, size // 4:3 * size // 4] = 255
+    return png(path, rgb)
+
+
+def vat_export(folder: Path, name: str = "Flag", **changes: Any) -> Path:
+    """A UE5 static export of a VAT mesh (``export_asset(vat=True)``): its manifest, engine VAT
+    manifest and (stand-in) textures and import script, in ``folder``/``name``."""
+    where = folder / name
+    where.mkdir(parents=True, exist_ok=True)
+    stem = f"{name}_VAT"
+    vat: dict[str, Any] = {"format": "AGENT_VAT", "version": 1, "target": "UE5", "mode": "SOFT", "vertex_count": 4,
+                           "frame_count": VAT_FRAMES, "frame_start": 1, "frame_end": VAT_FRAMES, "fps": 24.0,
+                           "width": 4, "height": VAT_FRAMES, "rows_per_frame": 1, "uv_channel": 1,
+                           "offset_axes": [[100.0, 0.0, 0.0], [0.0, -100.0, 0.0], [0.0, 0.0, 100.0]],
+                           "normal_axes": [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]],
+                           "offset_bounds": [[-0.1, -0.2, 0.0], [0.1, 0.2, 0.5]],
+                           "position": f"T_{stem}_VATPos.exr", "normal": f"T_{stem}_VATNrm.exr",
+                           **changes.pop("vat_changes", {})}
+    _ = (where / f"{stem}.vat.json").write_text(json.dumps(vat), encoding="utf-8")
+    for key in ("position", "normal"):
+        _ = (where / str(vat[key])).write_bytes(b"EXR")
+    _ = (where / f"import_{name}.py").write_text("DESTINATION = '/Game/Flag'\n", encoding="utf-8")
+    manifest: dict[str, Any] = {
+        "format": "agent.export/1", "target": "UE5", "name": stem, "kind": "static", "script": f"import_{name}.py",
+        "fps": 24.0, "units": {"per_meter": 100.0},
+        "axes": {"front": [0.0, 1.0, 0.0], "up": [0.0, 0.0, 1.0]},
+        "files": [{"role": "mesh", "file": f"{stem}.fbx",
+                   "meshes": [{"object": stem, "bounds": [[-50.0, -10.0, 0.0], [50.0, 10.0, 100.0]]}]}],
+        "vat": {"file": f"{stem}.vat.json", "position": vat["position"], "normal": vat["normal"]}, **changes}
+    path = where / "manifest.json"
+    _ = path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path
+
+
+def flipbook_file(folder: Path, name: str = "Burst", **changes: Any) -> Path:
+    """A sprite sheet (stand-in) and its ``<sheet>.flipbook.json`` (``vfx.render_flipbook``'s)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    _ = square(folder / f"{name}.png")
+    data: dict[str, Any] = {"format": "AGENT_FLIPBOOK", "version": 1, "image": f"{name}.png", "size": [256, 128],
+                            "columns": 4, "rows": 2, "cell": 64, "frames": [1, 3, 5, 7, 9, 11, 13, 15], "fps": 24.0,
+                            "seconds": 16 / 24.0, "coverage": [0.5] * 8, **changes}
+    path = folder / f"{name}.flipbook.json"
+    _ = path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def trail_file(folder: Path, name: str = "Slash", **changes: Any) -> Path:
+    """``combat.export_trail``'s file: a blade sweeping round the origin, base 50 cm out, tip 150."""
+    folder.mkdir(parents=True, exist_ok=True)
+    angles = [math.radians(30.0 * k) for k in range(TRAIL_POINTS)]
+    data: dict[str, Any] = {"format": "AGENT_TRAIL", "version": 1, "target": "UE5", "units": {"per_meter": 100.0},
+                            "armature": "Rig", "action": "Slash", "bone": "weapon", "along": [0.2, 1.0], "fps": 24.0,
+                            "frames": list(range(8, 8 + TRAIL_POINTS)),
+                            "times": [k / 24.0 for k in range(TRAIL_POINTS)],
+                            "base": [[50.0 * math.cos(a), 50.0 * math.sin(a), 100.0] for a in angles],
+                            "tip": [[150.0 * math.cos(a), 150.0 * math.sin(a), 100.0] for a in angles], **changes}
+    path = folder / f"{name}.trail.json"
+    _ = path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def chain_input(name: str, array: str, values: list[Any]) -> dict[str, Any]:
+    """A spawn input set to an array dynamic input, as ``ReadFxSystem`` reads it back."""
+    return {"name": name, "type": "Vector3f", "visible": True, "editable": True, "dynamic": True, "static_switch": False,
+            "value": {"kind": "NiagaraExt_StackInputData_DynamicInput", "data": {}},
+            "chain": [{"name": array, "type": "NiagaraDataInterfaceArrayFloat3", "visible": True, "editable": True,
+                       "static_switch": False,
+                       "value": {"kind": "NiagaraExt_StackInputData_DataInterface",
+                                 "data": {"PropertyValues": json.dumps({"FloatData": values})}}}]}
+
+
+def record(planned: dict[str, Any], folder: Path, **changes: Any) -> dict[str, Any]:
+    """``fx_ue.py``'s record of a system built as ``planned`` says, every shot a white square."""
+    kind, emitter = planned["kind"], planned["emitter"]
+    renderer: dict[str, Any] = {"index": 0, "class": planned["renderer"], "properties": {}}
+    material_path = f"{planned['folder'] or '/Game/Flag'}/{planned['material']['name']}" if planned["material"] else None
+    spawn: list[dict[str, Any]] = []
+    if kind == "VAT":
+        renderer["properties"] = {"Meshes": [{"mesh": {"refPath": "/Game/Flag/Flag_VAT.Flag_VAT"}}],
+                                  "bOverrideMaterials": True,
+                                  "OverrideMaterials": [{"explicitMat": {"refPath": f"{material_path}.x"}}]}
+    elif kind == "FLIPBOOK":
+        renderer["properties"] = {"Material": {"refPath": f"{material_path}.x"},
+                                  "SubImageSize": {"x": planned["columns"], "y": planned["rows"]}}
+    else:
+        count = planned["points"]
+        spawn = [{"module": "InitializeParticle", "inputs": [
+            chain_input("Position Offset", "Vector Selection Array", [{"x": 0, "y": 0, "z": 0}] * count),
+            chain_input("Ribbon Width", "Float Selection Array", [1.0] * count),
+            chain_input("Ribbon Facing Vector", "Vector Selection Array", [{"x": 1, "y": 0, "z": 0}] * count)]}]
+    readback: dict[str, Any] = {"name": planned["system"], "user": [],
+                "emitters": [{"name": emitter, "enabled": True, "sim_target": "CPU",
+                              "scripts": {"EmitterSpawnScript": [], "EmitterUpdateScript": [],
+                                          "ParticleSpawnScript": spawn, "ParticleUpdateScript": []},
+                              "renderers": [renderer]}],
+                "compile": {"status": "UpToDate", "compiling": False, "errors": False, "warnings": False, "scripts": []},
+                "errors": []}
+    material = None
+    if planned["material"]:
+        spec = planned["material"]
+        material = {"path": f"{material_path}.x", "parent": spec["parent"], "scalars": dict(spec["scalars"]),
+                    "vectors": {k: list(v) for k, v in spec["vectors"].items()},
+                    "textures": {k: f"/Game/x/{v['asset']}.{v['asset']}" for k, v in spec["textures"].items()}}
+    shots: list[dict[str, Any]] = []
+    for index, time in enumerate(planned["times"]):
+        shot: dict[str, Any] = {"time": time, "lit": str(square(folder / f"lit_{index}.png", background=GREY)),
+                                "mask": None}
+        if kind == "VAT":
+            shot["mask"] = str(square(folder / f"mask_{index}.png"))
+        shots.append(shot)
+    found: dict[str, Any] = {"format": "AGENT_FX_UE", "version": 1, "kind": kind,
+             "system": f"{planned['folder'] or '/Game/Flag'}/{planned['system']}.{planned['system']}", "compiled": True,
+             "edit": {"ok": True, "errors": [], "done": len(planned["edits"]), "renderers": []}, "readback": readback,
+             "mesh": "/Game/Flag/Flag_VAT.Flag_VAT" if kind == "VAT" else None, "material": material, "shots": shots,
+             "error": ""}
+    found.update(changes)
+    return found
+
+
+def any_project(path: Path, **_: object) -> Path:
+    return Path(path) / "P.uproject"
+
+
+def scratch(test: unittest.TestCase) -> Path:
+    """A folder removed when ``test`` ends."""
+    folder = Path(tempfile.mkdtemp(prefix="agent_fx_test_"))
+    test.addCleanup(shutil.rmtree, folder, True)
+    return folder
+
+
+def failed(report: dict[str, Any]) -> list[str]:
+    return [check["name"] for check in report["checks"] if not check["passed"]]
+
+
+class PlanTest(unittest.TestCase):
+    def test_vat_plan(self) -> None:
+        folder = scratch(self)
+        path = vat_export(folder)
+        planned = fx.plan("VAT", str(path))
+        self.assertEqual((planned["kind"], planned["name"], planned["system"]), ("VAT", "Flag_VAT", "NS_Flag_VAT"))
+        self.assertIsNone(planned["folder"])  # beside the mesh its import script makes
+        self.assertEqual(planned["import"], {"script": str(path.parent / "import_Flag.py"), "manifest": str(path)})
+        self.assertEqual(planned["renderer"], "/Script/Niagara.NiagaraMeshRendererProperties")
+        material = planned["material"]
+        self.assertEqual((material["parent"], material["name"]), (fx.VAT_MASTER, "MI_Flag_VAT_VAT"))
+        self.assertEqual(material["scalars"], {"FrameCount": VAT_FRAMES, "Height": VAT_FRAMES, "RowsPerFrame": 1,
+                                               "VATUV": 1, "Frame": -1.0, "Mask": 0.0})
+        self.assertEqual(material["vectors"]["OffsetY"], [0.0, -100.0, 0.0, 0.0])
+        self.assertEqual(material["vectors"]["NormalZ"], [0.0, 0.0, 1.0, 0.0])
+        self.assertEqual(material["textures"]["PositionTex"],
+                         {"file": str(path.parent / "T_Flag_VAT_VATPos.exr"), "asset": "T_Flag_VAT_VATPos", "vat": True})
+        self.assertAlmostEqual(planned["seconds"], VAT_FRAMES / 24.0)
+        self.assertEqual(planned["frames"], [0, VAT_FRAMES // 2, VAT_FRAMES - 1])
+        self.assertEqual(planned["times"], [(f + 0.5) / 24.0 for f in planned["frames"]])
+        # Framed round the mesh at rest grown by the offsets' box (in Unreal's axes: y turned over).
+        centre, radius = planned["framing"]["centre"], planned["framing"]["radius"]
+        low, high = np.array([-60.0, -30.0, 0.0]), np.array([60.0, 30.0, 150.0])
+        np.testing.assert_allclose(centre, (low + high) / 2.0)
+        self.assertAlmostEqual(radius, float(np.linalg.norm(high - low)) / 2.0)
+        self.assertEqual(planned["view"]["view"], "three_quarter")
+        np.testing.assert_allclose(planned["view"]["direction"], gym.UE_AXES @ np.array(fx.VIEW[1]))
+        ops = [edit["op"] for edit in planned["edits"]]
+        self.assertEqual(ops[:2], ["clear", "add_emitter"])
+        self.assertIn({"op": "add_renderer", "emitter": "VAT", "class": planned["renderer"]}, planned["edits"])
+        loop = next(e for e in planned["edits"] if e.get("input") == ["Loop Duration"])
+        self.assertAlmostEqual(loop["value"]["Value"], VAT_FRAMES / 24.0)
+        # Looping forever, set once Self reveals it in place of the template's Once.
+        inputs = [e.get("input") for e in planned["edits"]]
+        self.assertIn(["Loop Behavior"], inputs)
+        behaviour = planned["edits"][inputs.index(["Loop Behavior"])]
+        self.assertEqual(behaviour["value"], "Infinite")
+        self.assertLess(inputs.index(["Life Cycle Mode"]), inputs.index(["Loop Behavior"]))
+        # The material override is gated by bOverrideMaterials, which Unreal wants set in an earlier call.
+        renderers = [e["properties"] for e in planned["edits"] if e["op"] == "renderer"]
+        self.assertEqual(renderers, [{"Meshes": [{"Mesh": {"refPath": "@MESH@"}}], "bOverrideMaterials": True},
+                                     {"OverrideMaterials": [{"ExplicitMat": {"refPath": "@MATERIAL@"}}]}])
+        self.assertEqual(fx.plan("VAT", str(path), name="Cape")["system"], "NS_Cape")
+
+    def test_flipbook_plan(self) -> None:
+        folder = scratch(self)
+        path = flipbook_file(folder)
+        planned = fx.plan("FLIPBOOK", str(path))
+        self.assertEqual((planned["name"], planned["system"], planned["folder"]), ("Burst", "NS_Burst", "/Game/Fx/Burst"))
+        self.assertEqual((planned["columns"], planned["rows"]), (4, 2))
+        self.assertEqual(planned["renderer"], "/Script/Niagara.NiagaraSpriteRendererProperties")
+        self.assertEqual(planned["material"]["textures"],
+                         {"Texture": {"file": str(folder / "Burst.png"), "asset": "T_Burst_Flipbook", "vat": False}})
+        self.assertEqual(planned["material"]["parent"], fx.FLIPBOOK_MASTER)
+        seconds = 16 / 24.0
+        self.assertAlmostEqual(planned["seconds"], seconds)
+        np.testing.assert_allclose(planned["times"], [seconds / 6.0, seconds / 2.0, seconds * 5.0 / 6.0])
+        grid = next(e for e in planned["edits"] if e["op"] == "renderer")
+        self.assertEqual(grid["properties"]["SubImageSize"], {"X": 4, "Y": 2})
+        self.assertEqual(grid["properties"]["Material"], {"refPath": "@MATERIAL@"})
+        lifetime = next(e for e in planned["edits"] if e.get("input") == ["Lifetime"])
+        self.assertAlmostEqual(lifetime["value"]["Value"], seconds)
+        self.assertEqual(planned["framing"], {"centre": [0.0, 0.0, 0.0], "radius": fx.SPRITE_SIZE / math.sqrt(2.0)})
+
+    def test_trail_plan(self) -> None:
+        folder = scratch(self)
+        path = trail_file(folder)
+        planned = fx.plan("TRAIL", str(path))
+        self.assertEqual((planned["name"], planned["system"], planned["folder"]), ("Slash", "NS_Slash", "/Game/Fx/Slash"))
+        self.assertIsNone(planned["material"])
+        self.assertEqual(planned["points"], TRAIL_POINTS)
+        self.assertEqual(planned["renderer"], "/Script/Niagara.NiagaraRibbonRendererProperties")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        arrays = {tuple(e["input"]): e for e in planned["edits"] if e["op"] == "input" and "data_interface" in e}
+        centres = arrays[("Position Offset", "Vector Selection Array")]["data_interface"]["FloatData"]
+        widths = arrays[("Ribbon Width", "Float Selection Array")]["data_interface"]["FloatData"]
+        sides = arrays[("Ribbon Facing Vector", "Vector Selection Array")]["data_interface"]["FloatData"]
+        for k in range(TRAIL_POINTS):
+            base, tip = np.array(data["base"][k]), np.array(data["tip"][k])
+            np.testing.assert_allclose([centres[k][a] for a in "XYZ"], (base + tip) / 2.0)
+            self.assertAlmostEqual(widths[k], float(np.linalg.norm(tip - base)))
+            np.testing.assert_allclose([sides[k][a] for a in "XYZ"], (tip - base) / np.linalg.norm(tip - base))
+        # One burst of every point, each particle reading its arrays at its index in the burst:
+        # Niagara's "Direct Set" sampling (its entry's display name) at the exec index.
+        for name in ("Position Offset", "Ribbon Width", "Ribbon Facing Vector"):
+            mode = next(e for e in planned["edits"] if e.get("input") == [name, "Array Sampling Mode"])
+            self.assertEqual(mode["value"], "Direct Set")
+            index = next(e for e in planned["edits"] if e.get("input") == [name, "Direct Array Index"])
+            self.assertEqual(index["dynamic"], "/Niagara/DynamicInputs/Execution/ReturnExecIndex.ReturnExecIndex")
+        burst = next(e for e in planned["edits"] if e.get("input") == ["Spawn Count"])
+        self.assertEqual(burst["value"], {"Value": TRAIL_POINTS})
+        # Looping, as the template does, once a trail's length; no finite loops and no link order of
+        # its own (the template's burst order is the points').
+        names = [e.get("input") for e in planned["edits"]]
+        self.assertNotIn(["Loop Behavior"], names)
+        self.assertNotIn(["Loop Count"], names)
+        self.assertNotIn(["Particles.RibbonLinkOrder"], names)
+        loop = next(e for e in planned["edits"] if e.get("input") == ["Loop Duration"])
+        self.assertAlmostEqual(loop["value"]["Value"], TRAIL_POINTS / 24.0)
+        life = next(e for e in planned["edits"] if e.get("input") == ["Lifetime"])
+        self.assertAlmostEqual(life["value"]["Value"], TRAIL_POINTS / 24.0)
+        self.assertAlmostEqual(planned["seconds"], TRAIL_POINTS / 24.0)
+        # The whole arc lives the loop: shot in the middle of each third of it.
+        np.testing.assert_allclose(planned["times"], [(k + 0.5) * TRAIL_POINTS / 3.0 / 24.0 for k in range(3)])
+        renderer = next(e for e in planned["edits"] if e["op"] == "renderer")["properties"]
+        self.assertEqual(renderer["FacingMode"], "CustomSideVector")
+        # U runs from the newest point: Niagara's default ribbon material is then brightest at the
+        # blade and fades out at the oldest point (unflipped, it drew only the older half).
+        self.assertEqual(renderer["UV0Settings"], {"Offset": {"X": 1.0, "Y": 0.0}, "Scale": {"X": -1.0, "Y": 1.0}})
+        points = np.array(data["base"] + data["tip"])
+        low, high = points.min(axis=0), points.max(axis=0)
+        np.testing.assert_allclose(planned["framing"]["centre"], (low + high) / 2.0)
+
+    def test_plan_refuses(self) -> None:
+        folder = scratch(self)
+        vat = vat_export(folder)
+        flip = flipbook_file(folder / "flip")
+        trail = trail_file(folder / "trail")
+        no_vat = vat_export(folder, "Plain")
+        manifest = json.loads(no_vat.read_text(encoding="utf-8"))
+        del manifest["vat"]
+        _ = no_vat.write_text(json.dumps(manifest), encoding="utf-8")
+        gone = vat_export(folder, "Gone")
+        (gone.parent / "T_Gone_VAT_VATNrm.exr").unlink()
+        cases: list[tuple[tuple[object, object], dict[str, Any], type[Exception], str]] = [
+            ((3, str(vat)), {}, TypeError, "kind"),
+            (("SMOKE", str(vat)), {}, ValueError, "kind must be one of VAT, FLIPBOOK, TRAIL"),
+            (("VAT", 3), {}, TypeError, "manifest"),
+            (("VAT", str(folder / "none.json")), {}, ValueError, "manifest: no file"),
+            (("VAT", str(flip)), {}, ValueError, "agent.export/1"),
+            (("VAT", str(vat_export(folder, "Unity", target="UNITY"))), {}, ValueError, "UE5"),
+            (("VAT", str(no_vat)), {}, ValueError, "vat=True"),
+            (("VAT", str(gone)), {}, ValueError, "T_Gone_VAT_VATNrm.exr"),
+            (("VAT", str(vat_export(folder, "Far", vat_changes={"uv_channel": 4}))), {}, ValueError, "UV channel 4"),
+            (("VAT", str(vat_export(folder, "Odd", vat_changes={"frame_count": 0}))), {}, ValueError, "frame_count"),
+            (("FLIPBOOK", str(vat)), {}, ValueError, "AGENT_FLIPBOOK"),
+            (("FLIPBOOK", str(flipbook_file(folder / "f2", image="none.png"))), {}, ValueError, "none.png"),
+            (("FLIPBOOK", str(flipbook_file(folder / "f3", columns=0))), {}, ValueError, "columns"),
+            (("FLIPBOOK", str(flipbook_file(folder / "f4", seconds=-1.0))), {}, ValueError, "seconds"),
+            (("TRAIL", str(flip)), {}, ValueError, "AGENT_TRAIL"),
+            (("TRAIL", str(trail_file(folder / "t2", target="GODOT"))), {}, ValueError, "UE5"),
+            (("TRAIL", str(trail_file(folder / "t3", tip=[[0.0, 0.0, 0.0]]))), {}, ValueError, "base and tip"),
+            (("TRAIL", str(trail_file(folder / "t4", base=[[0.0, 0.0, 0.0]], tip=[[1.0, 0.0, 0.0]]))), {}, ValueError,
+             "two points"),
+            (("TRAIL", str(trail_file(folder / "t5", fps=0))), {}, ValueError, "fps"),
+            (("TRAIL", str(trail_file(folder / "t6", base=[[0.0, 0.0, "x"]] * TRAIL_POINTS))), {}, ValueError, "base"),
+            (("TRAIL", str(trail)), {"name": 5}, TypeError, "name"),
+            (("TRAIL", str(trail)), {"name": "a/b"}, ValueError, "name"),
+        ]
+        for (kind, path), kwargs, error, words in cases:
+            with self.subTest(words=words), self.assertRaisesRegex(error, words):
+                _ = fx.plan(kind, path, **kwargs)  # pyright: ignore[reportArgumentType]
+
+
+class EvaluateTest(unittest.TestCase):
+    folder: Path
+    plans: dict[str, dict[str, Any]]
+
+    @override
+    def setUp(self) -> None:
+        self.folder = scratch(self)
+        self.plans = {"VAT": fx.plan("VAT", str(vat_export(self.folder))),
+                      "FLIPBOOK": fx.plan("FLIPBOOK", str(flipbook_file(self.folder / "flip"))),
+                      "TRAIL": fx.plan("TRAIL", str(trail_file(self.folder / "trail")))}
+
+    def test_good_systems_pass(self) -> None:
+        for kind, planned in self.plans.items():
+            with self.subTest(kind=kind):
+                report = fx.evaluate(record(planned, self.folder), planned)
+                self.assertEqual(failed(report), [])
+                self.assertIs(report["passed"], True)
+                names = [check["name"] for check in report["checks"]]
+                for name in ("built", "compiled", "emitter", "renderer", "shot.0", "shot.1", "shot.2"):
+                    self.assertIn(name, names)
+                self.assertIn({"VAT": "parameters", "FLIPBOOK": "sub_images", "TRAIL": "points"}[kind], names)
+
+    def test_faults_fail(self) -> None:
+        vat, flip, trail = self.plans["VAT"], self.plans["FLIPBOOK"], self.plans["TRAIL"]
+        bad = record(vat, self.folder, compiled=False)
+        self.assertIn("compiled", failed(fx.evaluate(bad, vat)))
+        bad = record(vat, self.folder)
+        bad["readback"]["compile"]["errors"] = True
+        self.assertIn("compiled", failed(fx.evaluate(bad, vat)))
+        bad = record(vat, self.folder)
+        bad["readback"]["emitters"][0]["renderers"][0]["class"] = "/Script/Niagara.NiagaraSpriteRendererProperties"
+        self.assertIn("renderer", failed(fx.evaluate(bad, vat)))
+        bad = record(vat, self.folder)
+        bad["material"]["scalars"]["FrameCount"] = 2.0
+        self.assertIn("parameters", failed(fx.evaluate(bad, vat)))
+        bad = record(vat, self.folder)
+        bad["readback"]["emitters"][0]["renderers"][0]["properties"]["OverrideMaterials"] = []
+        self.assertIn("material", failed(fx.evaluate(bad, vat)))
+        bad = record(vat, self.folder)
+        bad["readback"]["emitters"][0]["renderers"][0]["properties"]["Meshes"][0]["mesh"]["refPath"] = "/Game/x.x"
+        self.assertIn("mesh", failed(fx.evaluate(bad, vat)))
+        bad = record(flip, self.folder)
+        bad["readback"]["emitters"][0]["renderers"][0]["properties"]["SubImageSize"] = {"x": 8, "y": 8}
+        self.assertIn("sub_images", failed(fx.evaluate(bad, flip)))
+        bad = record(trail, self.folder)
+        bad["readback"]["emitters"][0]["scripts"]["ParticleSpawnScript"][0]["inputs"].pop(1)
+        self.assertIn("points", failed(fx.evaluate(bad, trail)))
+        bad = record(trail, self.folder)
+        bad["readback"]["emitters"].append(dict(bad["readback"]["emitters"][0], name="Extra"))
+        self.assertIn("emitter", failed(fx.evaluate(bad, trail)))
+        bad = record(trail, self.folder)
+        bad["shots"][1]["lit"] = str(square(self.folder / "dark.png", lit=False))
+        self.assertEqual(failed(fx.evaluate(bad, trail)), ["shot.1"])
+        # The stage's grey and nothing drawn: lit, but by the background alone.
+        bad["shots"][1]["lit"] = str(square(self.folder / "empty.png", lit=False, background=GREY))
+        self.assertEqual(failed(fx.evaluate(bad, trail)), ["shot.1"])
+        bad = record(trail, self.folder, shots=[])
+        self.assertIn("shots", failed(fx.evaluate(bad, trail)))
+        bad = record(trail, self.folder, error="RuntimeError: no template", system="", readback={})
+        report = fx.evaluate(bad, trail)
+        self.assertIs(report["passed"], False)
+        self.assertIn("built", failed(report))
+
+
+def no_build(_project: Path) -> None:
+    """Stands in for building the plugin."""
+
+
+def no_critic() -> None:
+    """Stands in for asking the critic worker to unload."""
+
+
+def no_network(*_args: object, **_kwargs: object) -> Any:
+    """Stands in for every HTTP request: a test must never reach a critic worker running on this machine."""
+    raise AssertionError("the test reached the network (a critic worker?)")
+
+
+class BuildRunTest(unittest.TestCase):
+    def test_build_refuses_before_unreal_starts(self) -> None:
+        folder = scratch(self)
+        trail = trail_file(folder)
+        started = AssertionError("Unreal started")  # each refusal must come before any Unreal-side step
+        with (mock.patch.object(gym, "_unload_critic", side_effect=started),
+              mock.patch.object(ue, "make_project", side_effect=started),
+              mock.patch.object(gym, "_build", side_effect=started),
+              mock.patch.object(ue, "run_script", side_effect=started)):
+            for kwargs, error, words in (({"kind": "SMOKE"}, ValueError, "kind"), ({"project": 5}, TypeError, "project"),
+                                         ({"out": 5}, TypeError, "out"), ({"lighting": "noon"}, ValueError, "noon"),
+                                         ({"name": "a b"}, ValueError, "name")):
+                with self.subTest(words=words), self.assertRaisesRegex(error, words):
+                    _ = fx.build(str(kwargs.pop("kind", "TRAIL")), str(trail), **kwargs)  # pyright: ignore[reportArgumentType]
+
+    def test_build_runs_unreal_once_under_the_gpu_lock(self) -> None:
+        """``build`` runs ``fx_ue.py`` once, with a renderer, holding the GPU, on the plan; moves
+        its shots into ``out``, writes ``fx.json`` there and returns the verdict."""
+        folder = scratch(self)
+        path = trail_file(folder)
+        planned = fx.plan("TRAIL", str(path))
+        calls: list[dict[str, Any]] = []
+
+        def fake_run(project: Path, script: Path, **kwargs: Any) -> ue.UERun:
+            args = dict(kwargs["args"])
+            calls.append({"project": project, "script": script, "holder": gpu.holder(),
+                          "spec": json.loads(Path(args["spec"]).read_text(encoding="utf-8")), **kwargs})
+            made = record(planned, Path(args["shots"]))
+            _ = Path(args["out"]).write_text(json.dumps(made), encoding="utf-8")
+            return ue.UERun(0, folder / "editor.log", [], [], 1.0)
+
+        def fake_project(path: Path, *, plugins: tuple[str, ...] = ()) -> Path:
+            self.assertEqual(plugins, ("BlenderAgentRuntime",))
+            return Path(path) / "Project.uproject"
+
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(folder / "labels")}), \
+                mock.patch.object(ue, "run_script", fake_run), mock.patch.object(ue, "make_project", fake_project), \
+                mock.patch.object(gym, "_build", no_build), mock.patch.object(gym, "_unload_critic", no_critic), \
+                mock.patch.object(urllib.request.OpenerDirector, "open", no_network):
+            found = fx.build("TRAIL", str(path), project=folder / "Project")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["script"].name, "fx_ue.py")
+        self.assertIs(calls[0]["render"], True)
+        self.assertEqual(calls[0]["cvars"], gym.CVARS)
+        self.assertEqual(cast(dict[str, Any], calls[0]["holder"])["owner"], "unreal")
+        self.assertEqual(calls[0]["spec"]["edits"], planned["edits"])
+        self.assertIs(found["passed"], True)
+        out = folder / "fx" / "Slash"
+        self.assertEqual(found["path"], str(out / fx.FX_FILE))
+        self.assertEqual(found["system"], "/Game/Fx/Slash/NS_Slash.NS_Slash")
+        self.assertEqual([Path(shot["lit"]).parent for shot in found["shots"]], [out] * 3)
+        self.assertTrue(all(Path(shot["lit"]).is_file() for shot in found["shots"]))
+        written = json.loads((out / fx.FX_FILE).read_text(encoding="utf-8"))
+        self.assertEqual((written["format"], written["kind"]), (fx.FX_FORMAT, "TRAIL"))
+        self.assertEqual(written["checks"], found["checks"])
+        self.assertIsNone(found["silhouettes"])  # a trail has none to compare
+
+    def test_vat_silhouettes_judged_inside_blender(self) -> None:
+        """A VAT built inside Blender has its masks compared with Blender's drawing of
+        ``decode_vat``'s positions at each frame: each IoU at least ``VAT_IOU``."""
+        folder = scratch(self)
+        path = vat_export(folder)
+        planned = fx.plan("VAT", str(path))
+
+        def fake_run(_project: Path, _script: Path, **kwargs: Any) -> ue.UERun:
+            args = dict(kwargs["args"])
+            _ = Path(args["out"]).write_text(json.dumps(record(planned, Path(args["shots"]))), encoding="utf-8")
+            return ue.UERun(0, folder / "editor.log", [], [], 1.0)
+
+        size = 64
+        good = np.zeros((size, size), dtype=np.bool_)
+        good[size // 4:3 * size // 4, size // 4:3 * size // 4] = True
+        off = np.roll(good, size // 4, axis=1)
+        drawn: list[list[npt.NDArray[np.bool_]]] = [[good, good, good], [good, off, good]]
+
+        def fake_drawings(_manifest: object, frames: list[int], _planned: object) -> list[npt.NDArray[np.bool_]]:
+            self.assertEqual(frames, planned["frames"])
+            return drawn.pop(0)
+
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(folder / "labels")}), \
+                mock.patch.object(ue, "run_script", fake_run), \
+                mock.patch.object(ue, "make_project", any_project), \
+                mock.patch.object(gym, "_build", no_build), mock.patch.object(gym, "_unload_critic", no_critic), \
+                mock.patch.object(fx, "_vat_drawings", fake_drawings), mock.patch.object(fx, "_in_blender", lambda: True):
+            found = fx.build("VAT", str(path), project=folder / "Project")
+            self.assertIs(found["passed"], True)
+            self.assertEqual([entry["iou"] for entry in found["silhouettes"]], [1.0, 1.0, 1.0])
+            self.assertEqual([entry["frame"] for entry in found["silhouettes"]], planned["frames"])
+            again = fx.build("VAT", str(path), project=folder / "Project")
+        self.assertIs(again["passed"], False)
+        self.assertEqual(failed(again), ["silhouette.1"])
+        self.assertLess(again["silhouettes"][1]["iou"], fx.VAT_IOU)
+
+
+if __name__ == "__main__":
+    unittest.main()

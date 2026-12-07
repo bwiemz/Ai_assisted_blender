@@ -14,9 +14,11 @@ BlenderAgentRuntime plugin built and enabled, with this argument (``ue.run_scrip
 Reports through ``AGENT_UE {json}`` log lines (``ue.results``):
 
 - ``sequences``: each animation of the manifest as imported, by action: its asset path, whether
-  root motion is on, and its notifies (each one's class, ``notify_name``, trigger time and
+  root motion is on, its notifies (each one's class, ``notify_name``, trigger time and
   duration), read back through ``AnimationLibrary`` (the notifies list itself is hidden from
-  Python).
+  Python), and its float curves (a morph target's among them), each one's key ``times`` and
+  ``values``.
+- ``morphs``: the morph target names of each skeletal mesh in the destination folder.
 - ``montages``: for each combo file beside the script, the montage ``AM_<name>`` (None when it was
   not made): its sections' names (``get_section_name``), its first slot track's segments (each
   one's sequence and start) and its length. Section times and links are not readable from Python:
@@ -81,7 +83,27 @@ def read_sequences(destination, manifest):
             continue
         path = named[0]
         found[animation["action"]] = {"path": path, "root_motion": bool(sequence.get_editor_property("enable_root_motion")),
-                                      "length": sequence.get_play_length(), "notifies": read_notifies(sequence)}
+                                      "length": sequence.get_play_length(), "notifies": read_notifies(sequence),
+                                      "curves": read_curves(sequence)}
+    return found
+
+
+def read_curves(sequence):
+    """Each float curve of ``sequence``: its keys' ``times`` and ``values``."""
+    found = {}
+    for name in LIBRARY.get_animation_curve_names(sequence, unreal.RawCurveTrackTypes.RCT_FLOAT):
+        times, values = LIBRARY.get_float_keys(sequence, name)
+        found[str(name)] = {"times": [float(t) for t in times], "values": [float(v) for v in values]}
+    return found
+
+
+def read_morphs(destination):
+    """The morph target names of each skeletal mesh in ``destination``."""
+    found = {}
+    for path in unreal.EditorAssetLibrary.list_assets(destination, recursive=False):
+        asset = unreal.load_asset(path)
+        if isinstance(asset, unreal.SkeletalMesh):
+            found[path.split(".")[0]] = sorted(str(name) for name in asset.get_all_morph_target_names())
     return found
 
 
@@ -113,6 +135,7 @@ def main():
     namespace = run_import(script)
     manifest, destination = namespace["MANIFEST"], namespace["DESTINATION"]
     report(step="sequences", sequences=read_sequences(destination, manifest))
+    report(step="morphs", morphs=read_morphs(destination))
     report(step="montages", plugin=hasattr(unreal, "AgentMontageLibrary"),
            montages=read_montages(destination, namespace["_combos"]()))
 

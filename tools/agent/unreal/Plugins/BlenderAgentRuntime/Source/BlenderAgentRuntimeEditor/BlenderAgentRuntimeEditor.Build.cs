@@ -23,6 +23,8 @@ public class BlenderAgentRuntimeEditor : ModuleRules
 			// The automation tests' skinned mesh, built from a mesh description.
 			"SkeletalMeshDescription", "SkeletalMeshUtilitiesCommon", "AnimationCore",
 			"AssetRegistry",
+			// Effects (AgentFxLibrary): Niagara's external edit utilities, and JSON in and out.
+			"Niagara", "NiagaraCore", "NiagaraEditor", "JsonUtilities",
 		});
 	}
 }

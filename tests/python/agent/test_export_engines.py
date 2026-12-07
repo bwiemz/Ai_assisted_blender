@@ -397,6 +397,7 @@ class ExportEnginesTest(unittest.TestCase):
             self.assertEqual(engine[key], vat[key], key)
         self.assertEqual(engine["uv_channel"], mesh.uv_layers.find("vat_index"))
         self.assertGreater(engine["uv_channel"], 0)  # the grid's own UVMap comes first
+        self.assertEqual(engine["offset_bounds"], [vat["bounds_min"], vat["bounds_max"]])  # to frame it in an engine
         linear = np.array(made.matrix_world)[:3, :3]
         np.testing.assert_allclose(engine["offset_axes"], export.to_engine("UE5") @ linear, atol=1e-9)
         axes = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]])

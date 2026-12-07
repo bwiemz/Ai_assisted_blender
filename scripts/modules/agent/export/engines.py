@@ -925,6 +925,7 @@ def _write_vat(source: _VatSource, target: str, stem: str, staging: Path) -> dic
               "uv_channel": mesh.uv_layers.find(str(data["uv_map"])),
               "offset_axes": (to_engine(target) @ linear).tolist(),
               "normal_axes": (axes @ np.linalg.inv(linear).T).tolist(),
+              "offset_bounds": [data["bounds_min"], data["bounds_max"]],
               "position": files["position"], "normal": files["normal"]}
     (staging / files["file"]).write_text(json.dumps(engine, indent=1) + "\n", encoding="utf-8")
     return files
@@ -1747,7 +1748,8 @@ def export_asset(
         ``uv_channel``, the file's UV channel of its ``vat_index`` map; ``offset_axes`` and
         ``normal_axes``, the 3x3 matrices taking an offset and a normal of the textures (the
         object's space, metres) to the engine's axes and units where the file puts the mesh
-        (``to_engine`` times its world matrix; the axes times the inverse transpose)), from which
+        (``to_engine`` times its world matrix; the axes times the inverse transpose);
+        ``offset_bounds``, the offsets' ``bounds_min`` and ``bounds_max``), from which
         ``tools/agent/unreal/fx.py`` builds a Niagara system playing it.
     :return: The manifest, with ``manifest_path``: ``format``, ``target``, ``name``, ``kind``,
         ``blender``, ``fps``, ``units``, ``axes``, ``files``, ``lods`` (each level's ``level``,

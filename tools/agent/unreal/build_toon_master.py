@@ -6,8 +6,9 @@
 Build BlenderAgent's toon master materials in Unreal Editor 5.9: ``/Game/BlenderAgent/M_AgentToon``
 and ``/Game/BlenderAgent/M_AgentOutline``, which the Unreal script of a toon export
 (``agent.export.export_asset(..., toon=True)``) parents ``MI_<name>`` and ``MI_<name>_Outline``
-to, and ``/Game/BlenderAgent/M_AgentMask``, which the lookdev gym (``gym.py``) puts on every slot
-for its silhouette shots. Run it inside the editor with a renderer (materials only compile with one)::
+to, ``/Game/BlenderAgent/M_AgentMask``, which the lookdev gym (``gym.py``) puts on every slot
+for its silhouette shots, and ``/Game/BlenderAgent/M_AgentVAT`` and ``M_AgentFlipbook``, which the
+effects ``fx.py`` makes parent its instances to. Run it inside the editor with a renderer (materials only compile with one)::
 
     python3 -c "import sys; sys.path.insert(0, 'tools/agent/unreal'); import ue; \\
         print(ue.run_script(ue.make_project(Path('~/BlenderAgent/ue/AgentCheck')), \\
@@ -46,6 +47,21 @@ to where u of UV channel ``AlphaUV`` is at least 0.5, as the surface is, and wit
 **M_AgentMask** is unlit emissive white, two-sided, with no parameters: on black, the shot of a
 mesh wearing it is its silhouette.
 
+**M_AgentVAT** plays a vertex animation texture (``agent.vfx.export_vat``'s) on a Niagara mesh
+particle: each vertex reads the texel at its index (UV channel ``VATUV``, flipped to Unreal's v)
+moved down ``Frame`` × ``RowsPerFrame`` / ``Height`` (``Frame`` below 0: the frame the particle's
+age picks, ``floor(age × FrameCount)``, clamped), point-sampled from ``PositionTex`` and
+``NormalTex``; the offset is the texel dotted with the rows ``OffsetX``, ``OffsetY``, ``OffsetZ``
+(the texture's axes and units to the mesh's local centimetres), the normal likewise with
+``NormalX``, ``NormalY``, ``NormalZ``, both turned from the particle's local space to the world's.
+Two-sided, a Substrate slab of ``Color``; ``Mask`` at 1 turns it unlit white (``fx.py``'s
+silhouette shot).
+
+**M_AgentFlipbook** draws a Niagara sprite's sub-image of ``Texture`` (a SubUV sample: the
+renderer's sub-image grid and the particle's sub-image index pick the cell, unblended),
+translucent and unlit: its colour times the particle colour, its opacity the texture's alpha times
+the particle's.
+
 Every parameter of the toon contract (``agent.toon.contract``) is a parameter of M_AgentToon by
 the same name; DrawOverHair (the CPU view's drawing over hair) and ExpressionAtlas (an eye's
 expression cells) are declared for the contract and do not change the look yet. The script reports through ``AGENT_UE {json}`` log lines (``ue.results``):
@@ -66,6 +82,8 @@ FOLDER = "/Game/BlenderAgent"
 TOON = "M_AgentToon"
 OUTLINE = "M_AgentOutline"
 MASK = "M_AgentMask"
+VAT = "M_AgentVAT"
+FLIPBOOK = "M_AgentFlipbook"
 PROFILE = "TP_AgentToon"
 LIBRARY = unreal.MaterialEditingLibrary
 
@@ -99,6 +117,22 @@ FLAGS = {"FaceSDF": False, "DrawOverHair": False, "OutlineFromVertexColor": True
 #: UV channels the face mask, the highlight UVs and the alpha may be in (Custom HLSL cannot index a
 #: channel by a parameter).
 MASK_CHANNELS = 4
+
+#: M_AgentVAT's textures, as TEXTURES (its default plays nothing: no offset, normals up), and
+#: M_AgentFlipbook's (white).
+VAT_TEXTURES = {
+    "PositionTex": ((0, 0, 0, 255), False, "TC_HDR", "SAMPLERTYPE_LINEAR_COLOR"),
+    "NormalTex": ((0, 0, 255, 255), False, "TC_HDR", "SAMPLERTYPE_LINEAR_COLOR"),
+}
+FLIPBOOK_TEXTURES = {"Texture": ((255, 255, 255, 255), True, "TC_DEFAULT", "SAMPLERTYPE_COLOR")}
+#: M_AgentVAT's scalars and their defaults: a VAT of one frame read at the particle's age
+#: (``Frame`` of -1), its index in UV channel 0, lit (``Mask`` 0; 1: unlit white).
+VAT_SCALARS = {"FrameCount": 1.0, "Height": 1.0, "RowsPerFrame": 1.0, "Frame": -1.0, "VATUV": 0.0, "Mask": 0.0}
+#: M_AgentVAT's vectors: the rows of the matrices taking a texel's offset and normal to the mesh's
+#: axes and units (identity by default), and its colour.
+VAT_VECTORS = {"OffsetX": (1.0, 0.0, 0.0, 0.0), "OffsetY": (0.0, 1.0, 0.0, 0.0), "OffsetZ": (0.0, 0.0, 1.0, 0.0),
+               "NormalX": (1.0, 0.0, 0.0, 0.0), "NormalY": (0.0, 1.0, 0.0, 0.0), "NormalZ": (0.0, 0.0, 1.0, 0.0),
+               "Color": (0.8, 0.8, 0.8, 1.0)}
 
 #: ``agent.toon``'s default light direction (toward the light) in Unreal's axes: Blender's
 #: (0.4, -0.6, 0.7) with y negated.
@@ -150,6 +184,27 @@ if (Channel < 2.5) return UV2;
 if (Channel < 3.5) return UV3;
 return float2(0.0, 0.0);
 """
+#: The VAT texel of the vertex's frame (``agent.vfx``'s layout, v down as Unreal reads the file):
+#: ``Frame``, or with a negative one the frame the particle's age (0..1) reaches.
+_VAT_TEXEL = """
+float frames = max(FrameCount, 1.0);
+float f = Frame >= 0.0 ? floor(Frame) : floor(saturate(Age) * frames);
+f = clamp(f, 0.0, frames - 1.0);
+return float2(UV.x, UV.y + f * RowsPerFrame / max(Height, 1.0));
+"""
+#: The texel at ``At`` of ``Tex``, a point-sampled float texture, by the matrix of rows X, Y, Z.
+_VAT_READ = """
+float3 t = Texture2DSampleLevel(Tex, TexSampler, At, 0.0).rgb;
+return float3(dot(X.rgb, t), dot(Y.rgb, t), dot(Z.rgb, t));
+"""
+_UNIT = "float l = length(N); return l > 1e-6 ? N / l : float3(0.0, 0.0, 1.0);"
+_VAT_ALBEDO = "return Color.rgb * (1.0 - Mask);"
+_VAT_F0 = "return (0.04 * (1.0 - Mask)).xxx;"
+_VAT_EMISSIVE = "return Mask.xxx;"
+#: A flipbook cell's straight-alpha colour as Substrate's unlit translucency takes it: the colour
+#: times its coverage, and the light let through.
+_FLIP_EMISSIVE = "return Rgb.rgb * Color.rgb * saturate(A * ColorA);"
+_FLIP_THROUGH = "return (1.0 - saturate(A * ColorA)).xxx;"
 #: A value baked into a UV channel's u (the face group's weight, the alpha): ``Channel.x``.
 _U = "return Channel.x;"
 #: ``Alpha`` (the alpha so far) times the base colour's alpha at ``UV``.
@@ -180,14 +235,15 @@ def _png(path, rgba, size=4):
                      + chunk(b"IEND", b""))
 
 
-def default_textures():
-    """``T_AgentToonDefault_<name>`` for each texture parameter, imported as an export's would be."""
+def default_textures(table=None, prefix="T_AgentToonDefault_"):
+    """``<prefix><name>`` for each texture parameter of ``table`` (default ``TEXTURES``), imported as
+    an export's would be."""
     folder = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())) / "AgentToon"
     folder.mkdir(parents=True, exist_ok=True)
     tools = unreal.AssetToolsHelpers.get_asset_tools()
     textures = {}
-    for name, (rgba, srgb, compression, _) in TEXTURES.items():
-        asset = "T_AgentToonDefault_" + name
+    for name, (rgba, srgb, compression, _) in (TEXTURES if table is None else table).items():
+        asset = prefix + name
         source = folder / (asset + ".png")
         _png(source, rgba)
         task = unreal.AssetImportTask()
@@ -418,6 +474,75 @@ def build_mask():
     return material
 
 
+def build_vat(textures):
+    """M_AgentVAT (module notes): a VAT mesh's vertices moved and turned, in the vertex shader, as its
+    textures say for the particle's frame."""
+    material = empty_material(VAT)
+    material.set_editor_property("two_sided", True)
+    material.set_editor_property("tangent_space_normal", False)
+    LIBRARY.set_material_usage(material, unreal.MaterialUsage.MATUSAGE_NIAGARA_MESH_PARTICLES)
+    g = Graph(material)
+    tex = {name: g.node(unreal.MaterialExpressionTextureObjectParameter, 4, parameter_name=name, texture=textures[name],
+                        sampler_type=getattr(unreal.MaterialSamplerType, VAT_TEXTURES[name][3]))
+           for name in VAT_TEXTURES}
+    scalar = {name: g.node(unreal.MaterialExpressionScalarParameter, 4, parameter_name=name, default_value=value)
+              for name, value in VAT_SCALARS.items()}
+    vector = {name: g.node(unreal.MaterialExpressionVectorParameter, 4, parameter_name=name,
+                           default_value=unreal.LinearColor(*value)) for name, value in VAT_VECTORS.items()}
+    channel = uv_channels(g, 4)
+    texel = g.custom(3, "AgentVAT texel", _VAT_TEXEL, {
+        "UV": (channel(scalar["VATUV"], "VAT index"), ""), "Age": (g.node(unreal.MaterialExpressionParticleRelativeTime, 4), ""),
+        "Frame": (scalar["Frame"], ""), "FrameCount": (scalar["FrameCount"], ""),
+        "RowsPerFrame": (scalar["RowsPerFrame"], ""), "Height": (scalar["Height"], "")}, output="CMOT_FLOAT2")
+
+    def world(source, column):
+        node = g.node(unreal.MaterialExpressionTransform, column,
+                      transform_source_type=unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_LOCAL,
+                      transform_type=unreal.MaterialVectorCoordTransform.TRANSFORM_WORLD)
+        g.connect(source, "", node, "")
+        return node
+
+    offset = g.custom(2, "AgentVAT offset", _VAT_READ, {"Tex": (tex["PositionTex"], ""), "At": (texel, ""),
+                                                         "X": (vector["OffsetX"], ""), "Y": (vector["OffsetY"], ""),
+                                                         "Z": (vector["OffsetZ"], "")})
+    g.output(world(offset, 1), "", "MP_WORLD_POSITION_OFFSET")
+    normal = g.custom(2, "AgentVAT normal", _VAT_READ, {"Tex": (tex["NormalTex"], ""), "At": (texel, ""),
+                                                         "X": (vector["NormalX"], ""), "Y": (vector["NormalY"], ""),
+                                                         "Z": (vector["NormalZ"], "")})
+    carried = g.node(unreal.MaterialExpressionVertexInterpolator, 1)  # read per vertex, shaded per pixel
+    g.connect(world(normal, 2), "", carried, "")
+    unit = g.custom(1, "AgentVAT unit normal", _UNIT, {"N": (carried, "")})
+    mask = scalar["Mask"]
+    slab = g.node(unreal.MaterialExpressionSubstrateSlabBSDF, 0)
+    report(step="pins", node="SubstrateSlabBSDF", inputs=list(LIBRARY.get_material_expression_input_names(slab)))
+    g.connect(g.custom(1, "AgentVAT albedo", _VAT_ALBEDO, {"Color": (vector["Color"], ""), "Mask": (mask, "")}), "",
+              slab, "Diffuse Albedo")
+    g.connect(g.custom(1, "AgentVAT F0", _VAT_F0, {"Mask": (mask, "")}), "", slab, "F0")
+    g.connect(g.custom(1, "AgentVAT emissive", _VAT_EMISSIVE, {"Mask": (mask, "")}), "", slab, "Emissive Color")
+    g.connect(unit, "", slab, "Normal")
+    g.output(slab, "", "MP_FRONT_MATERIAL")
+    return material
+
+
+def build_flipbook(textures):
+    """M_AgentFlipbook (module notes): a sprite sheet's cell for the particle's sub-image, unlit
+    and translucent, times the particle's colour."""
+    material = empty_material(FLIPBOOK)
+    material.set_editor_property("blend_mode", unreal.BlendMode.BLEND_TRANSLUCENT)
+    LIBRARY.set_material_usage(material, unreal.MaterialUsage.MATUSAGE_NIAGARA_SPRITES)
+    g = Graph(material)
+    cell = g.node(unreal.MaterialExpressionTextureSampleParameterSubUV, 2, parameter_name="Texture",
+                  texture=textures["Texture"], blend=False,
+                  sampler_type=getattr(unreal.MaterialSamplerType, FLIPBOOK_TEXTURES["Texture"][3]))
+    colour = g.node(unreal.MaterialExpressionParticleColor, 2)
+    pins = {"Rgb": (cell, "RGB"), "A": (cell, "A"), "Color": (colour, ""), "ColorA": (colour, "A")}
+    unlit = g.node(unreal.MaterialExpressionSubstrateUnlitBSDF, 0)
+    g.connect(g.custom(1, "AgentFlipbook colour", _FLIP_EMISSIVE, pins), "", unlit, "EmissiveColor")
+    g.connect(g.custom(1, "AgentFlipbook transmittance", _FLIP_THROUGH, pins), "", unlit, "TransmittanceColor")
+    g.output(unlit, "", "MP_FRONT_MATERIAL")
+    return material
+
+
 def compile_and_save(material):
     errors = [str(e) for e in LIBRARY.recompile_material(material)]
     for error in errors:
@@ -437,6 +562,8 @@ def main():
     ok = compile_and_save(build_toon(textures, profile))
     ok = compile_and_save(build_outline(textures)) and ok
     ok = compile_and_save(build_mask()) and ok
+    ok = compile_and_save(build_vat(default_textures(VAT_TEXTURES, "T_AgentVATDefault_"))) and ok
+    ok = compile_and_save(build_flipbook(default_textures(FLIPBOOK_TEXTURES, "T_AgentFlipbookDefault_"))) and ok
     report(step="done", ok=ok)
 
 
