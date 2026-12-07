@@ -92,8 +92,14 @@ def record(**changes: Any) -> dict[str, Any]:
     return data
 
 
-#: The retargeted clips the locomotion fixture plays, by state.
-CLIPS = {state: f"/Game/Lyra/Animations/Mannequin/A_{state}.A_{state}" for state in ("Idle", "Walk", "Run")}
+#: The clips the locomotion fixture plays, by state: the walk retargeted from the mannequin
+#: (``record``'s clip), the idle and run Lyra's own imports.
+CLIPS = {"Idle": "/Game/Lyra/Animations/A_Idle.A_Idle", "Walk": "/Game/Lyra/Animations/Mannequin/A_Walk.A_Walk",
+         "Run": "/Game/Lyra/Animations/A_Run.A_Run"}
+#: Lyra's own imports by action: her own walk too, which the retargeted one overrides.
+IMPORTED = {"Idle": CLIPS["Idle"], "Walk": "/Game/Lyra/Animations/A_Walk.A_Walk", "Run": CLIPS["Run"]}
+#: The locomotion option: each state played by the action of its name.
+STATES = {"Idle": "Idle", "Walk": "Walk", "Run": "Run"}
 
 
 def locomotion(**changes: Any) -> dict[str, Any]:
@@ -101,6 +107,7 @@ def locomotion(**changes: Any) -> dict[str, Any]:
     data: dict[str, Any] = {
         "path": "/Game/Lyra/ABP_Lyra_Locomotion.ABP_Lyra_Locomotion", "machine": "Locomotion",
         "states": ["Idle", "Walk", "Run"], "clips": list(CLIPS.values()), "wanted": dict(CLIPS), "compiled": True,
+        "actions": dict(STATES), "imported": dict(IMPORTED),
         "transitions": [{"from": "Idle", "to": "Walk", "rule": "Speed > 10", "blend": 0.2},
                         {"from": "Walk", "to": "Idle", "rule": "Speed < 10", "blend": 0.2},
                         {"from": "Walk", "to": "Run", "rule": "Speed > 300", "blend": 0.2},
@@ -119,8 +126,8 @@ def motion(**changes: Any) -> dict[str, Any]:
         "channels": ["Position foot_l +0.00", "Velocity foot_l +0.00", "Position foot_r +0.00", "Velocity foot_r +0.00",
                      "Position pelvis -0.40", "Position pelvis -0.20", "Position pelvis +0.00", "Velocity pelvis +0.00"],
         "clips": list(CLIPS.values()), "poses": 93, "built": True,
-        "matches": [{"state": state, "clip": path, "time": 0.0, "found": path, "found_time": 0.0, "cost": 0.1, "pose": i}
-                    for i, (state, path) in enumerate(CLIPS.items())]}
+        "matches": [{"state": state, "clip": path, "time": 0.0, "length": 1.0, "found": path, "found_time": 0.0,
+                     "cost": 0.1, "pose": i} for i, (state, path) in enumerate(CLIPS.items())]}
     data.update(changes)
     return data
 
@@ -242,7 +249,8 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(failed(found), [])
         names = [c["name"] for c in found["checks"]]
         for name in ("locomotion.compiled", "locomotion.states", "locomotion.clips", "locomotion.transitions",
-                     "locomotion.play", "motion.schema", "motion.database", "motion.match.Walk"):
+                     "locomotion.play", "motion.schema", "motion.database", "motion.match.Idle",
+                     "motion.match.Walk", "motion.match.Run"):
             self.assertIn(name, names)
         self.assertNotIn("locomotion.compiled", [c["name"] for c in anim.evaluate(record())["checks"]])
 
@@ -266,10 +274,40 @@ class EvaluateTest(unittest.TestCase):
                                            for m in motion()["matches"]]), ["motion.match.Walk"]),
             (locomotion(), motion(matches=[m for m in motion()["matches"] if m["state"] != "Walk"]),
              ["motion.match.Walk"]),
+            # The Anim Blueprint and its record agreeing on swapped clips: not the actions asked for.
+            (locomotion(clips=[CLIPS["Idle"], CLIPS["Run"], CLIPS["Walk"]],
+                        wanted={"Idle": CLIPS["Idle"], "Walk": CLIPS["Run"], "Run": CLIPS["Walk"]}), motion(),
+             ["locomotion.clips"]),
+            # A play that never leaves Idle tests neither threshold.
+            (locomotion(play={"speeds": [0.0], "states": ["Idle"]}), motion(), ["locomotion.play"]),
+            (locomotion(), motion(matches=[{**m, "found_time": 0.5} if m["state"] == "Walk" else m
+                                           for m in motion()["matches"]]), ["motion.match.Walk"]),
+            (locomotion(), motion(matches=[{**m, "found": CLIPS["Walk"]} if m["state"] == "Idle" else m
+                                           for m in motion()["matches"]]), ["motion.match.Idle"]),
+            # Found near the end of a looping clip: its start, 0.03 s on.
+            (locomotion(), motion(matches=[{**m, "found_time": 0.97} if m["state"] == "Run" else m
+                                           for m in motion()["matches"]]), []),
         ]
         for loco, mm, want in cases:
             with self.subTest(want=want):
                 self.assertEqual(failed(anim.evaluate(record(locomotion=loco, motion=mm))), want)
+
+    def test_requested_locomotion_must_come_back(self) -> None:
+        """Asked for locomotion, a record without it fails every locomotion and motion check."""
+        found = anim.evaluate(record(), locomotion=STATES)
+        self.assertIs(found["passed"], False)
+        self.assertEqual(failed(found), ["locomotion.compiled", "locomotion.states", "locomotion.clips",
+                                         "locomotion.transitions", "locomotion.play", "motion.schema",
+                                         "motion.database", "motion.match.Idle", "motion.match.Walk",
+                                         "motion.match.Run"])
+
+    def test_locomotion_clips_follow_the_request(self) -> None:
+        """The clips are judged against the actions asked for (the retargeted copy first, else the
+        target's own import), not against what the record says it wanted."""
+        good = record(locomotion=locomotion(), motion=motion())
+        self.assertEqual(failed(anim.evaluate(good, locomotion=STATES)), [])
+        found = anim.evaluate(good, locomotion={**STATES, "Run": "Walk"})
+        self.assertEqual(failed(found), ["locomotion.clips", "motion.database", "motion.match.Run"])
 
     def test_state_at_each_speed(self) -> None:
         """From rest, the thresholds pick Idle up to 10 cm/s, Walk up to 300 and Run above."""
@@ -426,6 +464,29 @@ class SetupRunTest(unittest.TestCase):
                           found["assets"]["motion_schema"]),
                          ("/Game/Lyra/ABP_Lyra_Locomotion.ABP_Lyra_Locomotion", "/Game/Lyra/PSD_Lyra.PSD_Lyra",
                           "/Game/Lyra/PSS_Lyra.PSS_Lyra"))
+
+    def test_setup_fails_when_locomotion_does_not_come_back(self) -> None:
+        """Asked for locomotion, a run whose record holds none fails the verdict."""
+        folder = Path(tempfile.mkdtemp())
+        lyra, mannequin = export(folder, "Lyra"), export(folder, "Mannequin", animations=ANIMATIONS)
+
+        def fake_run(_project: Path, _script: Path, **kwargs: Any) -> ue.UERun:
+            _ = Path(dict(kwargs["args"])["out"]).write_text(json.dumps(record()), encoding="utf-8")
+            return ue.UERun(0, folder / "editor.log", [], [], 1.0)
+
+        def fake_project(path: Path, *, plugins: tuple[str, ...] = ()) -> Path:
+            del plugins
+            return Path(path) / "Project.uproject"
+
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(folder / "labels")}), \
+                mock.patch.object(ue, "run_script", fake_run), mock.patch.object(ue, "make_project", fake_project), \
+                mock.patch.object(gym, "_build", no_build), \
+                mock.patch.object(gym, "_unload_critic", no_critic), \
+                mock.patch.object(urllib.request.OpenerDirector, "open", no_network):
+            found = anim.setup(str(lyra), retarget_from=str(mannequin), project=folder / "Project", locomotion=STATES)
+        self.assertIs(found["passed"], False)
+        self.assertIn("locomotion.compiled", failed(found))
+        self.assertIn("motion.match.Walk", failed(found))
 
     def test_unreal_error_is_raised(self) -> None:
         """A readback carrying Unreal's error raises it, and leaves no ``anim.json``."""
@@ -604,6 +665,14 @@ class AnimUeTest(unittest.TestCase):
                           "Run": "/Game/L/Animations/A_Run"})
         with self.assertRaisesRegex(RuntimeError, "'Jog'"):
             anim_ue.locomotion_clips({**states, "Run": "Jog"}, retargeted, own)
+
+    def test_object_path(self) -> None:
+        """The record names the target's own imports as the Anim Blueprint names its clips: by
+        object path."""
+        anim_ue = load_anim_ue()
+        self.assertEqual(anim_ue.object_path("/Game/L/Animations/A_Run"), "/Game/L/Animations/A_Run.A_Run")
+        self.assertEqual(anim_ue.object_path("/Game/L/Animations/A_Run.A_Run"), "/Game/L/Animations/A_Run.A_Run")
+        self.assertEqual(anim_ue.object_path("/Game/L.v2/A_Run"), "/Game/L.v2/A_Run.A_Run")
 
     def test_motion_bones(self) -> None:
         """The pelvis is the chains' root; the feet, each leg chain's end. No leg: refused."""

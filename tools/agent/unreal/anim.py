@@ -63,13 +63,16 @@ The checks:
   ``control_rig.fk.<arm>`` (turning the arm's FK control moves its hand more than ``FK_MOVE``)
   and ``control_rig.ik.<limb>`` (with the blend at 1, moving the IK control brings the limb's
   end to it, within ``IK_TOLERANCE``).
-- With ``locomotion``: ``locomotion.compiled``; ``locomotion.states`` (the machine and its
-  states, in order); ``locomotion.clips`` (each state plays the clip it was given);
+- With ``locomotion`` (asked for, or in the record): ``locomotion.compiled``;
+  ``locomotion.states`` (the machine and its states, in order); ``locomotion.clips`` (each state
+  plays its action's clip: the retargeted copy the record lists, else the target's own import);
   ``locomotion.transitions`` (the four rules, ``Speed > 10`` and so on, each with its cross-fade);
-  ``locomotion.play`` (played from rest for a second at each of a few speeds around the
-  thresholds, it settles in ``state_at``'s state); ``motion.schema`` (its channels as above);
-  ``motion.database`` (built, with poses, of the three clips); ``motion.match.Walk`` (a query
-  built from the walk's first pose finds a pose of the walk).
+  ``locomotion.play`` (played from rest for a second at each of a few speeds, which reach every
+  state, it settles in ``state_at``'s state); ``motion.schema`` (its channels as above);
+  ``motion.database`` (built, with poses, of the three clips); ``motion.match.<state>`` (a query
+  built from each state's clip's first pose finds a pose of that clip, within
+  ``MATCH_TOLERANCE`` s of its start, a looping clip's end counting as its start). Asked for
+  and missing from the record, they all fail.
 
 Distances are in Unreal's centimetres.
 """
@@ -135,6 +138,8 @@ BLEND_TOLERANCE = 1e-4
 PELVIS_OFFSETS = (-0.4, -0.2, 0.0)
 #: The plugin that makes the motion-matching database (it needs Unreal's PoseSearch).
 MOTION_PLUGIN = "BlenderAgentMotionMatching"
+#: Seconds from the query's time within which a motion-matching query must find its own pose.
+MATCH_TOLERANCE = 0.1
 
 
 def _check(name: str, value: object, limit: object, passed: bool) -> dict[str, Any]:
@@ -323,8 +328,21 @@ _TRANSITIONS = (("Idle", "Walk", ">", WALK_SPEED), ("Walk", "Idle", "<", WALK_SP
                 ("Walk", "Run", ">", RUN_SPEED), ("Run", "Walk", "<", RUN_SPEED))
 
 
-def _locomotion(value: object) -> list[dict[str, Any]]:
-    """The locomotion Anim Blueprint's checks (module notes)."""
+def _expected_clips(readback: Mapping[str, Any], actions: Mapping[str, Any]) -> dict[str, object]:
+    """Each state's clip, as ``anim_ue.locomotion_clips`` picks it from ``actions`` (state to
+    action): the action's retargeted copy the record lists, else the target's own import (None
+    for neither)."""
+    copies: dict[object, object] = {}
+    for item in cast(Sequence[object], readback.get("clips") or []):
+        clip = _mapping(item)
+        if clip.get("path"):
+            copies[clip.get("action")] = clip.get("path")
+    imported = _mapping(_mapping(readback.get("locomotion")).get("imported"))
+    return {str(state): copies.get(action) or imported.get(str(action)) for state, action in actions.items()}
+
+
+def _locomotion(value: object, clips_wanted: Mapping[str, object]) -> list[dict[str, Any]]:
+    """The locomotion Anim Blueprint's checks (module notes); ``clips_wanted``: each state's clip."""
     loco = _mapping(value)
     checks = [_check("locomotion.compiled", loco.get("compiled"), True, loco.get("compiled") is True)]
     states = cast(object, loco.get("states"))
@@ -336,8 +354,9 @@ def _locomotion(value: object) -> list[dict[str, Any]]:
     paths = cast(list[object], clips) if isinstance(clips, list) else None
     played = (dict(zip(map(str, names), map(str, paths)))
               if names is not None and paths is not None and len(names) == len(paths) else None)
-    wanted = dict(_mapping(loco.get("wanted")))
-    checks.append(_check("locomotion.clips", played, wanted, bool(wanted) and played == wanted))
+    wanted = dict(clips_wanted)
+    checks.append(_check("locomotion.clips", played, wanted,
+                         bool(wanted) and all(wanted.values()) and played == wanted))
     read: list[str] = []
     for item in cast(Sequence[object], loco.get("transitions") or []):
         got = _mapping(item)
@@ -354,11 +373,25 @@ def _locomotion(value: object) -> list[dict[str, Any]]:
     reached = cast(object, play.get("states"))
     checks.append(_check("locomotion.play", dict(zip(map(str, speeds), cast(list[object], reached)))
                          if isinstance(reached, list) else reached,
-                         dict(zip(map(str, speeds), expected)), bool(speeds) and reached == expected))
+                         dict(zip(map(str, speeds), expected)),
+                         set(expected) >= set(LOCOMOTION_STATES) and reached == expected))
     return checks
 
 
-def _motion(value: object, wanted: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _match_offset(match: Mapping[str, Any]) -> float | None:
+    """Seconds between a match's time and its query's, a clip's end counting as its start (None
+    for a match without both times)."""
+    found, time, length = _number(match.get("found_time")), _number(match.get("time")), _number(match.get("length"))
+    if found is None or time is None:
+        return None
+    apart = abs(found - time)
+    if length is not None and length > 0:
+        apart %= length
+        apart = min(apart, length - apart)
+    return apart
+
+
+def _motion(value: object, wanted: Mapping[str, object]) -> list[dict[str, Any]]:
     """The motion-matching database's checks (module notes); ``wanted``: each state's clip."""
     mm = _mapping(value)
     feet = [str(f) for f in cast(Sequence[object], mm.get("feet") or [])]
@@ -371,34 +404,43 @@ def _motion(value: object, wanted: Mapping[str, Any]) -> list[dict[str, Any]]:
     poses = _number(mm.get("poses"))
     built = {"built": mm.get("built"), "poses": mm.get("poses"), "clips": clips}
     want = {"built": True, "poses": "over 0", "clips": sorted(map(str, wanted.values()))}
+    matches = {str(_mapping(m).get("state")): _mapping(m) for m in cast(Sequence[object], mm.get("matches") or [])}
     checks.append(_check("motion.database", built, want,
                          mm.get("built") is True and poses is not None and poses > 0 and isinstance(clips, list)
                          and sorted(map(str, cast(list[object], clips))) == want["clips"]))
-    walk = next((_mapping(m) for m in cast(Sequence[object], mm.get("matches") or [])
-                 if _mapping(m).get("state") == "Walk"), None)
-    found = None if walk is None else walk.get("found")
-    checks.append(_check("motion.match.Walk", found, wanted.get("Walk"),
-                         walk is not None and bool(found) and found == walk.get("clip") == wanted.get("Walk")))
+    for state in LOCOMOTION_STATES:
+        match = matches.get(state)
+        found = None if match is None else match.get("found")
+        offset = None if match is None else _match_offset(match)
+        checks.append(_check(f"motion.match.{state}", {"clip": found, "seconds_off": offset},
+                             {"clip": wanted.get(state), "seconds_off": f"at most {MATCH_TOLERANCE}"},
+                             match is not None and bool(found) and found == match.get("clip") == wanted.get(state)
+                             and offset is not None and offset <= MATCH_TOLERANCE))
     return checks
 
 
-def evaluate(readback: Mapping[str, Any]) -> dict[str, Any]:
+def evaluate(readback: Mapping[str, Any], *, locomotion: Mapping[str, str] | None = None) -> dict[str, Any]:
     """
     Judge ``anim_ue.py``'s record of an animation setup (module notes), without Unreal.
 
     :param readback: ``anim_ue.py``'s record (format ``ANIM_FORMAT``).
+    :param locomotion: The locomotion option the setup was given (each of ``LOCOMOTION_STATES``
+        mapped to an action): its checks are made, and fail if the record has no locomotion. None:
+        they are made only if the record has locomotion, of the actions it names.
     :return: ``passed`` (every check passed), ``name``, ``source`` (the retargeted-from export's
         name, or None), ``clips`` (each ``action``, ``path``, ``status``, ``reason``; a
         retargeted one also ``frames``, ``source_frames``, ``scale`` (target leg length over
         source's), ``pelvis`` (``error`` and ``extent`` in cm, and their ``share``) and ``feet``
         (the first problems found)) and ``checks`` (each ``name``, ``passed``, ``value``,
         ``limit``).
-    :raises TypeError: For a readback that is no mapping.
+    :raises TypeError: For a readback or ``locomotion`` that is no mapping.
     :raises ValueError: For a readback that is not ``anim_ue.py``'s.
     :raises RuntimeError: For a readback that carries Unreal's error.
     """
     if not isinstance(cast(object, readback), Mapping):
         raise TypeError(f"readback must be anim_ue.py's record (a mapping), not {type(readback).__name__}")
+    if locomotion is not None and not isinstance(cast(object, locomotion), Mapping):
+        raise TypeError(f"locomotion must map states to actions, not {type(locomotion).__name__}")
     if readback.get("format") != ANIM_FORMAT:
         raise ValueError(f"readback is not anim_ue.py's record: its format is {readback.get('format')!r}, "
                          f"not {ANIM_FORMAT!r}")
@@ -417,10 +459,11 @@ def evaluate(readback: Mapping[str, Any]) -> dict[str, Any]:
             clips.append(summary)
             checks += more
     checks += _control_rig(readback.get("control_rig"))
-    if readback.get("locomotion") is not None:
-        checks += _locomotion(readback.get("locomotion"))
-    if readback.get("motion") is not None:
-        checks += _motion(readback.get("motion"), _mapping(_mapping(readback.get("locomotion")).get("wanted")))
+    if locomotion is not None or readback.get("locomotion") is not None or readback.get("motion") is not None:
+        actions = locomotion if locomotion is not None else _mapping(_mapping(readback.get("locomotion")).get("actions"))
+        expected = _expected_clips(readback, actions)
+        checks += _locomotion(readback.get("locomotion"), expected)
+        checks += _motion(readback.get("motion"), expected)
     return {"passed": all(c["passed"] for c in checks), "name": readback.get("name"),
             "source": readback.get("source"), "clips": clips, "checks": checks}
 
@@ -552,7 +595,7 @@ def setup(manifest_path: str | Path, *, retarget_from: str | Path | None = None,
         record = cast(dict[str, Any], got) if isinstance(got, dict) else {"error": f"it wrote {type(got).__name__}"}
         if record.get("error"):
             raise RuntimeError(f"the animation setup failed in Unreal: {record['error']} (log {editor.log})")
-        verdict = evaluate(record)
+        verdict = evaluate(record, locomotion=states)
         assets: dict[str, Any] = {key: _mapping(record.get(key)).get("path")
                                   for key in ("ik_rig", "source_ik_rig", "retargeter", "control_rig")}
         clips = cast(Sequence[object], record.get("clips") or [])

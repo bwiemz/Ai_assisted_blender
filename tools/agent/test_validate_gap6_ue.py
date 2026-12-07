@@ -23,6 +23,7 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     POLISH_ON,
     POLISH_OPS,
     POLISH_VIEWS,
+    anim,  # pyright: ignore[reportPrivateLocalImportUsage] (tools/agent/unreal's: importable only once validate_gap6_ue puts that folder on the path)
     judge_anim,
     judge_cloth,
     judge_perf,
@@ -459,6 +460,17 @@ class PluginTestsTest(unittest.TestCase):
                                            source.read_text(encoding="utf-8"))}
         self.assertTrue(declared)
         self.assertEqual(sorted(PLUGIN_TESTS), sorted(declared))
+
+
+class AnimChecksTest(unittest.TestCase):
+    def test_every_locomotion_check_is_expected(self) -> None:
+        """The anim case requires exactly the locomotion and motion-matching checks ``anim.evaluate``
+        makes when asked for locomotion: a check added there must be added to ``ANIM_CHECKS``."""
+        states = {state: state for state in anim.LOCOMOTION_STATES}
+        made = [c["name"] for c in anim.evaluate({"format": anim.ANIM_FORMAT}, locomotion=states)["checks"]
+                if str(c["name"]).startswith(("locomotion.", "motion."))]
+        self.assertTrue(made)
+        self.assertEqual(sorted(ANIM_CHECKS), sorted(made))
 
 
 if __name__ == "__main__":

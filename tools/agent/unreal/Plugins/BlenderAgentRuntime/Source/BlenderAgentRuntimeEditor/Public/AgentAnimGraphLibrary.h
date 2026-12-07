@@ -83,7 +83,10 @@ public:
 	 *
 	 * Mesh is unchanged, and None is returned with a warning (LogAgentAnimGraph), for: a mesh or spring data
 	 * that is None; a mesh with no skeleton; a spring bone Mesh does not have; an asset of another kind at
-	 * that path; or a blueprint that does not compile (it is left as it is, for its errors to be read).
+	 * that path; or a blueprint that does not compile (it is left as it is, for its errors to be read). The
+	 * blueprint (made, or cleared if it was there), with Mesh unchanged, is also left so, and None returned with
+	 * a warning, if its AnimGraph has no single Output Pose or Unreal's graph schema refuses a link: Unreal's
+	 * own nodes and pins having changed.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|AnimGraph")
 	static UAnimBlueprint* MakePostProcessBlueprint(USkeletalMesh* Mesh, UAgentSpringData* Springs);
@@ -99,7 +102,9 @@ public:
 	 * Nothing is made or changed, and None is returned with a warning (LogAgentAnimGraph), for: a skeleton that is
 	 * None; clips whose keys are not exactly Idle, Walk and Run; a clip that is None or not of Skeleton; an asset of
 	 * another kind at that path; or a blueprint that does not compile (it is left as it is, for its errors to be
-	 * read).
+	 * read). The blueprint (made, or cleared if it was there) is also left so, and None returned with a warning, if
+	 * its AnimGraph has no single Output Pose or Unreal's graph schema refuses a link: Unreal's own nodes and pins
+	 * having changed.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|AnimGraph")
 	static UAnimBlueprint* MakeLocomotionBlueprint(USkeleton* Skeleton, const TMap<FName, UAnimSequence*>& Clips);

@@ -48,10 +48,12 @@ source animation: ``action``, ``source``, ``path`` (the retargeted copy, or None
 ``fk_controls``, ``ik_controls``, ``pole_controls``, ``blend_controls``, ``nodes``, ``compiled``,
 and ``check``: ``check_control_rig``'s); ``locomotion`` (None without it: ``path``, ``machine``,
 ``states``, ``clips`` (each state's sequence player's), ``wanted`` (the clip each state was given),
-``transitions`` (``from``, ``to``, ``rule``, ``blend``), ``compiled``, ``play`` (``speeds`` and the
-``states`` reached)); ``motion`` (None without it: ``path``, ``schema``, ``pelvis``, ``feet``,
-``channels``, ``clips``, ``poses``, ``built``, ``matches`` (per state: the query's ``clip`` and
-``time``, the pose ``found`` (its clip), ``found_time``, ``cost`` and ``pose``)). A failure writes ``error`` instead, and raises: the
+``actions`` (each state's action, as given), ``imported`` (the target's own imports, their object
+paths by action), ``transitions`` (``from``, ``to``, ``rule``, ``blend``), ``compiled``, ``play``
+(``speeds`` and the ``states`` reached)); ``motion`` (None without it: ``path``, ``schema``,
+``pelvis``, ``feet``, ``channels``, ``clips``, ``poses``, ``built``, ``matches`` (per state: the
+query's ``clip``, ``time`` and the clip's ``length`` in seconds, the pose ``found`` (its clip),
+``found_time``, ``cost`` and ``pose``)). A failure writes ``error`` instead, and raises: the
 runner quits with exit code 1.
 """
 
@@ -643,6 +645,12 @@ def motion_bones(chains):
     return chains["root"], [leg["end"] for leg in legs]
 
 
+def object_path(package):
+    """A package path's main asset's object path: ``/Game/A/B`` as ``/Game/A/B.B`` (an object
+    path as it is)."""
+    return package if "." in package.rsplit("/", 1)[-1] else f"{package}.{package.rsplit('/', 1)[-1]}"
+
+
 def _sequences(clips):
     """``clips``' paths loaded, by state."""
     loaded = {state: unreal.load_asset(path) for state, path in clips.items()}
@@ -686,7 +694,8 @@ def make_motion(mesh, chains, clips):
     matches = []
     for state, sequence in sequences.items():
         match = library.match_pose(database, sequence, 0.0)
-        matches.append({"state": state, "clip": sequence.get_path_name(), "time": 0.0, "found": str(match.clip) or None,
+        matches.append({"state": state, "clip": sequence.get_path_name(), "time": 0.0,
+                        "length": sequence.get_play_length(), "found": str(match.clip) or None,
                         "found_time": match.time, "cost": match.cost, "pose": match.pose})
     return {"path": database.get_path_name(), "schema": str(read.schema), "pelvis": pelvis, "feet": feet,
             "channels": [str(c) for c in read.channels], "clips": [str(c) for c in read.clips], "poses": read.poses,
@@ -729,8 +738,10 @@ def main(out):
     record["control_rig"], _ = make_control_rig(destination, name, mesh, chains, front)
     states = argument("locomotion")
     if states:
-        clips = locomotion_clips(json.loads(states), record["clips"], source_clips(manifest, destination))
+        actions, own = json.loads(states), source_clips(manifest, destination)
+        clips = locomotion_clips(actions, record["clips"], own)
         record["locomotion"] = make_locomotion(mesh, clips)
+        record["locomotion"].update(actions=actions, imported={action: object_path(path) for action, path in own if path})
         record["motion"] = make_motion(mesh, chains, clips)
     Path(out).write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
     report(step="anim", ok=True)

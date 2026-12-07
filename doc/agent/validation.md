@@ -2552,11 +2552,12 @@ The anim case now has four steps:
 
 Task 159's five conditions still hold. The setup must also meet these:
 
-- The blueprint compiles. Its state machine `Locomotion` has the states Idle, Walk and Run, and each plays its own clip.
+- The blueprint compiles. Its state machine `Locomotion` has the states Idle, Walk and Run. Each plays the clip of the action it was given: that action's retargeted copy, else the target's own import of it.
 - Its four transitions are `Speed > 10`, `Speed < 10`, `Speed > 300` and `Speed < 300`, each a 0.2 s blend.
-- Played from rest for a second at each speed, it ends in the state `anim.state_at` gives for that speed.
+- Played from rest for a second at each speed, it ends in the state `anim.state_at` gives for that speed. The speeds must reach all three states.
 - The schema has the expected eight channels. The database is built, holds poses, and holds exactly the three clips.
-- The walk's first pose finds a pose of the walk.
+- Each clip's first pose finds a pose of that same clip, within 0.1 s of its start. A looping clip's end counts as its start.
+- These checks are made whenever `setup` is given `locomotion`. If the record comes back without locomotion, they all fail.
 
 The seventh run, on 2026-12-07, passed all four steps:
 - Times: the export took 2.6 s, the build 26.2 s (the copies were already built), the tests 15.5 s and the setup 29.2 s.
@@ -2573,5 +2574,10 @@ The seventh run, on 2026-12-07, passed all four steps:
 | Queries | each clip's first pose found itself, at 0.0 s: Idle at pose 0, Walk at 112, Run at 136, costs 9e-9 to 7e-8 |
 
 The run also found a fault from Task 158. The roundtrip case checks that the build ran exactly its list of tests, and that list lacked Task 158's `Cloth.*` and `AnimGraph.PostProcess` tests, so the case would have failed. All three cases now share `PLUGIN_TESTS`. `test_validate_gap6_ue` holds that list to the tests the plugins' sources declare.
+
+The eighth run, after the G65 review strengthened the checks above, passed the same way:
+- Times: the export took 1.8 s, the build 26.0 s, the tests 16.4 s and the setup 27.3 s.
+- Each of the three queries found its own clip 0.0 s from its start. The clips are 4.0 s (Idle), 1.08 s (Walk) and 0.71 s (Run) long.
+- No engine file and no Blender config file was written.
 
 The full record is `anim.json`, in `<out>/anim/lyra_unit/`: its `locomotion` and `motion` entries.

@@ -775,7 +775,8 @@ ANIM_ACTIONS = ("Idle", "Walk", "Run")
 ANIM_ACTION = "Walk"
 #: The checks ``anim.setup`` makes with ``locomotion`` (Task 160): each must be in its result.
 ANIM_CHECKS = ("locomotion.compiled", "locomotion.states", "locomotion.clips", "locomotion.transitions",
-               "locomotion.play", "motion.schema", "motion.database", "motion.match.Walk")
+               "locomotion.play", "motion.schema", "motion.database",
+               *(f"motion.match.{state}" for state in anim.LOCOMOTION_STATES))
 #: ``anim``'s exports' names, which are their folders in Unreal: fresh ones, because Unreal keeps
 #: an existing skeleton's reference pose when an import replaces its mesh, and Lyra's and the
 #: mannequin's earlier imports (gap list 5's, and before unit bones) hold the unit scale on their
