@@ -17,6 +17,7 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     POLISH_ON,
     POLISH_OPS,
     POLISH_VIEWS,
+    judge_perf,
     judge_polish_export,
     judge_polish_gym,
     judge_polish_instance,
@@ -157,6 +158,69 @@ class PolishInstanceTest(unittest.TestCase):
         """No import report (the import failed) is a problem."""
         step = Step("instance")
         judge_polish_instance(step, [{"step": "import", "ok": False, "error": "RuntimeError: no MI"}], contract())
+        self.assertEqual(len(step.problems), 1, step.problems)
+
+
+
+def perf_report(tier: str = "T1", passed: bool = True, **changes: Any) -> dict[str, Any]:
+    """``perf.report``'s result for a toon hero, measured in full (``changes`` replacing some)."""
+    found: dict[str, Any] = {
+        "passed": passed, "tier": tier, "kind": "skeletal",
+        "levels": [{"lod": 0, "triangles": 30000, "sections": 3, "draw_calls": 6},
+                   {"lod": 1, "triangles": 12000, "sections": 3, "draw_calls": 6}],
+        "materials": [{"name": "MI_Lyra", "pixel_instructions": 310, "vertex_instructions": 180, "samplers": 7},
+                      {"name": "MI_Lyra_Outline", "pixel_instructions": 60, "vertex_instructions": 150, "samplers": 1}],
+        "texture_memory_mb": 21.3, "textures": [], "nanite": False, "hlod": {"included": True, "layer": None, "error": None},
+        "checks": [{"name": "draw_calls", "passed": True, "value": 6, "limit": 8},
+                   {"name": "pixel_instructions", "passed": passed, "value": 310, "limit": 400 if passed else 300},
+                   {"name": "texture_memory_mb", "passed": True, "value": 21.3, "limit": 64.0}],
+        "path": "/tmp/perf.json", "log": "/tmp/editor.log"}
+    found.update(changes)
+    return found
+
+
+class PerfTest(unittest.TestCase):
+    def test_passes(self) -> None:
+        """A report measured in full is no problem, and its numbers are recorded."""
+        step = Step("lyra")
+        judge_perf(step, perf_report(), "T1")
+        self.assertEqual(step.problems, [])
+        self.assertEqual(step.found["levels"][0]["draw_calls"], 6)
+        self.assertEqual(step.found["texture_memory_mb"], 21.3)
+        self.assertIs(step.found["passed"], True)
+
+    def test_over_budget_is_recorded(self) -> None:
+        """An asset over its tier's budget is a finding about the asset, recorded, not a problem with the run."""
+        step = Step("kit")
+        judge_perf(step, perf_report("T2", passed=False), "T2")
+        self.assertEqual(step.problems, [])
+        self.assertIs(step.found["passed"], False)
+        self.assertEqual([c["name"] for c in step.found["checks"] if not c["passed"]], ["pixel_instructions"])
+
+    def test_unmeasured_values_are_problems(self) -> None:
+        """A check with no value, a material with no instructions (no shader compiled), no level, no
+        texture memory or no HLOD reading is a problem, each named."""
+        cases: list[tuple[dict[str, Any], str]] = [
+            ({"checks": [{"name": "pixel_instructions", "passed": False, "value": None, "limit": 400}]},
+             "pixel_instructions"),
+            ({"materials": [{"name": "MI_Lyra", "pixel_instructions": 0, "vertex_instructions": 0, "samplers": 0}]},
+             "MI_Lyra"),
+            ({"levels": []}, "level"),
+            ({"levels": [{"lod": 0, "triangles": 30000, "sections": 0, "draw_calls": 0}]}, "section"),
+            ({"texture_memory_mb": 0.0}, "texture"),
+            ({"hlod": {"included": None, "layer": None, "error": "no actor could be placed"}}, "HLOD"),
+        ]
+        for changes, named in cases:
+            with self.subTest(changes=changes):
+                step = Step("lyra")
+                judge_perf(step, perf_report(**changes), "T1")
+                self.assertEqual(len(step.problems), 1, step.problems)
+                self.assertIn(named, step.problems[0])
+
+    def test_wrong_tier(self) -> None:
+        """A report for another tier than asked is a problem."""
+        step = Step("kit")
+        judge_perf(step, perf_report("T1"), "T2")
         self.assertEqual(len(step.problems), 1, step.problems)
 
 

@@ -12,6 +12,7 @@
 class UPhysicsAsset;
 class USkeletalMesh;
 class UStaticMesh;
+class UTexture;
 
 /** Collision shapes, by kind: of a static mesh's simple collision or of one physics body. */
 USTRUCT(BlueprintType)
@@ -116,9 +117,10 @@ struct BLENDERAGENTRUNTIMEEDITOR_API FAgentSocketReadback
 	FVector Location = FVector::ZeroVector;
 };
 
-/** What an imported mesh holds, for BlenderAgent's engine round-trip (tools/agent/unreal/roundtrip.py): the
- * engine's Python reads neither a skeletal mesh's levels and their screen sizes nor which levels a morph target
- * has data on, nor a physics asset's bodies, nor a static mesh's collision by shape or its sockets. */
+/** What an imported mesh holds, for BlenderAgent's engine round-trip (tools/agent/unreal/roundtrip.py) and
+ * performance report (perf.py): the engine's Python reads neither a skeletal mesh's levels and their screen sizes
+ * nor which levels a morph target has data on, nor a physics asset's bodies, nor a static mesh's collision by
+ * shape or its sockets, nor a texture's size with all its mips. */
 UCLASS()
 class BLENDERAGENTRUNTIMEEDITOR_API UAgentReadbackLibrary : public UBlueprintFunctionLibrary
 {
@@ -150,4 +152,10 @@ public:
 	/** Mesh's reference skeleton in order, each bone with its parent (empty, with a warning, for None). */
 	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|Readback")
 	static TArray<FAgentBoneReadback> GetBones(USkeletalMesh* Mesh);
+
+	/** The bytes Texture takes with every mip loaded, for the running platform's format (5.9's Python reads only
+	 * the mips resident now, which streaming decides). Finishes the texture's compilation first; 0 for a virtual
+	 * texture (Unreal counts its pool elsewhere); -1, with a warning, for None. */
+	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|Readback")
+	static int64 GetTextureMemory(UTexture* Texture);
 };

@@ -10,6 +10,7 @@
 #include "Engine/SkinnedAssetCommon.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshSocket.h"
+#include "Engine/Texture.h"
 #include "MeshDescription.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "PhysicsEngine/PhysicsAsset.h"
@@ -19,6 +20,7 @@
 #include "Rendering/SkeletalMeshModel.h"
 #include "StaticMeshAttributes.h"
 #include "StaticMeshResources.h"
+#include "TextureCompiler.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogAgentReadback, Log, All);
 
@@ -230,4 +232,16 @@ TArray<FAgentBoneReadback> UAgentReadbackLibrary::GetBones(USkeletalMesh* Mesh)
 		Bone.Parent = Parent >= 0 ? Skeleton.GetBoneName(Parent) : NAME_None;
 	}
 	return Bones;
+}
+
+int64 UAgentReadbackLibrary::GetTextureMemory(UTexture* Texture)
+{
+	if (!Texture)
+	{
+		UE_LOG(LogAgentReadback, Warning, TEXT("GetTextureMemory: the texture is None"));
+		return -1;
+	}
+	// An import compiles its textures asynchronously: until it is done, the platform data is a placeholder's.
+	FTextureCompilingManager::Get().FinishCompilation({Texture});
+	return static_cast<int64>(Texture->CalcTextureMemorySizeEnum(TMC_AllMips));
 }

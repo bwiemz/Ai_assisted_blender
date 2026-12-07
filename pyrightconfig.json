@@ -13,7 +13,7 @@
 //   installed venv.
 // - Scripts that run inside Unreal Editor (build_toon_master.py, check_toon_import.py,
 //   check_combat_import.py, check_sequence_import.py, check_layout_import.py, roundtrip_ue.py,
-//   gym_ue.py in tools/agent/unreal)
+//   gym_ue.py, perf_ue.py in tools/agent/unreal)
 //   import its `unreal` module, which has no stubs here: they are not checked.
 {
   "include": [
@@ -36,7 +36,8 @@
     "tools/agent/unreal/check_sequence_import.py",
     "tools/agent/unreal/check_layout_import.py",
     "tools/agent/unreal/roundtrip_ue.py",
-    "tools/agent/unreal/gym_ue.py"
+    "tools/agent/unreal/gym_ue.py",
+    "tools/agent/unreal/perf_ue.py"
   ],
   "extraPaths": ["tools/agent/typing", "scripts/addons_core", "tests/python/agent", "tools/agent/unreal"],
   "stubPath": "tools/agent/stubs",

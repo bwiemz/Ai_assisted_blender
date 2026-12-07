@@ -2346,3 +2346,43 @@ The three good copies are the same file, so their sheets are identical, and each
 | One replay run: five loops from `dressed.blend` | 95-100 s (runs 20-30) |
 | A loop's replay | face 8.1 s, torso 2.2 s, foot_L 2.1 s, hair_back 7.4 s; skirt 68 s, most of it the regeneration's remesh |
 | The benchmark: 63 copies, Gate 1 and a G3 packet each | about 85 s a part, 4.2 min |
+
+# The sixth gap list's engine-side assembly in Unreal 5.9 (Phase D)
+
+Each check runs alone, in AgentCheck, with the engine's own Zen server on port 8559. After each run, no file under `~/UE5.9-src` is newer than the run's start.
+
+## Performance budgets per tier (Task 156)
+
+```bash
+python3 tools/agent/validate_gap6_ue.py --only perf --out ~/BlenderAgent/bench-out/gap6_ue_perf
+```
+
+The validation measures two exports with `perf.report`:
+
+- **Lyra, at tier T1.** Gap list 5's export, copied first, with its import script written again by this checkout.
+- **A kit piece, at tier T2.** A `WALL_WINDOW`, toon-shaded with a 256 px striped base colour, exported with one more LOD at half its triangles.
+
+Each step needs every value measured; whether the asset is within budget is recorded, not required. The run of 2026-12-06 measured both in full, in 37 s (Lyra) and 22 s (the kit piece), after a 1 s export. No engine file was written.
+
+| | Lyra (T1) | Kit wall (T2) |
+|---|---|---|
+| Triangles per LOD | 68,404 / 34,202 / 17,100 | 128 / 64 |
+| Sections, draw calls (LOD 0) | 1, 2: the outline overlay draws the section again | 1, 2 |
+| Pixel instructions: toon instance, outline | **710**, 24 | **710**, 24 |
+| Vertex instructions: toon instance, outline | 374, 403 | 374, 403 |
+| Own texture memory, every mip | 8.0 MiB (BaseColor 2.7, ILM 5.3) | 0.13 MiB |
+| Shared textures (the master's defaults, not counted) | five 1 KiB defaults | the same five |
+| Nanite | off | off |
+| HLOD | included, the world's default layer | included, the world's default layer |
+| Verdict | **fails**: pixel instructions 710, budget 400 | **fails**: pixel instructions 710, budget 300 |
+
+Draw calls and texture memory are well within both budgets.
+
+The toon master costs 710 pixel instructions, the most of its representative shaders. That is more than the T1 budget (400), so every toon-shaded asset fails the pixel check at every tier, whatever it is. The kit wall shows the same count as Lyra because its instance compiles the same permutation. Either the master is slimmed (static switches for the features an asset does not use) or the budgets are set from it; that choice is Brandon's.
+
+Two of Unreal's counts are reported but not budgeted, because they are unreliable here:
+
+- **Samplers.** Unreal read 0 for every material, including the ones that sample textures.
+- **Texture samples.** Unreal's estimate counts only Sample expressions, and the toon master samples its textures inside Custom HLSL nodes. So its instances read 0, and the outline reads 3.
+
+The full report for each asset is `perf.json` beside its manifest, under `<out>/perf/`.

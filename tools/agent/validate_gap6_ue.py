@@ -7,7 +7,7 @@ The sixth gap list's checks in Unreal Engine 5.9, headless, through ``tools/agen
 with any Python 3.11+ that has numpy, alone (no Blender test suite, validation, critic or other
 Unreal at the same time: Unreal takes 10-20 GB)::
 
-    python3 tools/agent/validate_gap6_ue.py [--only gym] [--only polish] [--out DIR] [--project DIR]
+    python3 tools/agent/validate_gap6_ue.py [--only gym] [--only perf] [--only polish] [--out DIR] [--project DIR]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -36,6 +36,14 @@ of each effect), then
 error, and the wear show in Unreal's shots: ``WORN_LEVEL``), then ``check_toon_import.py`` reads
 ``MI_Hero`` back: its parent declaring every contract parameter, and each, the polish's with them,
 at its value and ``PolishMask`` the export's texture.
+
+``perf`` (Task 156): gap list 5's Lyra export (``STRIP_SOURCE``, copied to ``<out>/perf/lyra``,
+its import script written afresh as for the strip) at tier T1, and a kit piece at T2: the
+installed build makes a ``WALL_WINDOW`` (``agent.kit``), toon-shaded with a striped base colour
+texture, and exports it for UE5 with one more LOD (``verify`` must pass). ``perf.report`` measures
+each in Unreal; every value must be measured (each check's, every material's shader instructions,
+a level with sections, its own texture memory, the HLOD reading). Whether each is within its
+tier's budgets is recorded with the numbers: it judges the asset, not the run.
 """
 
 from __future__ import annotations
@@ -57,6 +65,7 @@ sys.path.insert(0, str(TOOLS / "unreal"))
 # validate_gap5_ue is beside this file, whose folder is first on sys.path (above) as it runs as a
 # script: gap list 5's runner, Step and round-trip hero.
 import gym  # tools/agent/unreal
+import perf  # tools/agent/unreal
 import roundtrip  # tools/agent/unreal
 import ue  # tools/agent/unreal
 import validate_gap5_ue as gap5  # pyright: ignore[reportImplicitRelativeImport]
@@ -382,7 +391,116 @@ def polish_check(out: Path, project: Path) -> list[gap5.Step]:
     return [step, shots, read]
 
 
-CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"gym": gym_check, "polish": polish_check}
+#: ``perf``'s tiers: Lyra's, the kit piece's.
+PERF_TIERS = {"lyra": "T1", "kit": "T2"}
+#: Seconds the Blender side of ``perf`` may take (an import script written, a kit piece exported).
+PERF_BLENDER_TIMEOUT = 900
+
+#: Blender side of ``perf``: Lyra's copy's import script written afresh (as the strip's), then the
+#: kit piece made and exported. Its folder and Lyra's copy's manifest are the arguments after --.
+_PERF_MAIN = """
+import json
+import sys
+from pathlib import Path
+sys.path[:0] = [@MODULES@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+import bpy
+import numpy as np
+from agent import export, kit, toon
+from agent.export._unreal import unreal_script
+out, lyra = sys.argv[sys.argv.index("--") + 1:][:2]
+out = Path(out)
+folder = Path(lyra).parent
+data = json.loads(Path(lyra).read_text(encoding="utf-8"))
+contract = json.loads((folder / data["toon"]).read_text(encoding="utf-8")) if data.get("toon") else None
+events = {a["events"]: json.loads((folder / a["events"]).read_text(encoding="utf-8"))
+          for a in data["animations"] if a.get("events")}
+(folder / data["script"]).write_text(unreal_script(data, str(folder), toon=contract, events=events), encoding="utf-8")
+bpy.ops.wm.read_factory_settings(use_empty=True)
+stripes = bpy.data.images.new("KitStripes", 256, 256)
+pixels = np.zeros((256, 256, 4), dtype=np.float32)
+pixels[:, :128] = (0.75, 0.35, 0.2, 1.0)
+pixels[:, 128:] = (0.15, 0.55, 0.6, 1.0)
+stripes.pixels.foreach_set(pixels.ravel())
+stripes.filepath_raw = str(out / "kit_stripes.png")
+stripes.file_format = "PNG"
+stripes.save()
+wall = kit.piece("WALL_WINDOW", name="KitWall")
+_ = toon.setup(wall, base_color=stripes.name)
+made = export.export_asset([wall], target="UE5", out_dir=str(out / "kit"), name="KitWall",
+                           textures={"base_color": str(out / "kit_stripes.png")}, toon=True, lods=(1.0, 0.5))
+report = export.verify(made["manifest_path"])
+print("AGENT_PERF_CASES " + json.dumps({"kit": made["manifest_path"], "verify_ok": report["ok"],
+                                        "verify_failed": report["failed"]}))
+"""
+
+
+def judge_perf(step: gap5.Step, found: Mapping[str, Any], tier: str) -> None:
+    """``perf.report``'s result: for ``tier``, every value measured (each check's, every
+    material's shader instructions, a level with sections, the export's own texture memory, the
+    HLOD reading); its numbers and verdict recorded (over budget is a finding about the asset)."""
+    for key in ("passed", "tier", "levels", "materials", "texture_memory_mb", "nanite", "hlod", "checks", "path"):
+        step.found[key] = found.get(key)
+    _ = step.need(found.get("tier") == tier, f"the report is for {found.get('tier')}, not {tier}")
+    for check in cast(list[dict[str, Any]], found.get("checks") or []):
+        _ = step.need(check.get("value") is not None, f"{check.get('name')}: Unreal measured no value")
+    for material in cast(list[dict[str, Any]], found.get("materials") or []):
+        _ = step.need(bool(material.get("pixel_instructions")),
+                      f"{material.get('name')}: no pixel shader instructions (no shader compiled)")
+    levels = cast(list[dict[str, Any]], found.get("levels") or [])
+    if step.need(bool(levels), "Unreal read no level"):
+        _ = step.need(all(int(level.get("sections") or 0) > 0 for level in levels),
+                      f"a level with no section: {[level.get('sections') for level in levels]}")
+    memory = found.get("texture_memory_mb")
+    _ = step.need(memory is None or float(cast(float, memory)) > 0.0,
+                  "no texture memory: the export's own textures were not found")
+    hlod = cast(dict[str, Any], found.get("hlod") or {})
+    _ = step.need(hlod.get("included") is not None, f"no HLOD reading: {hlod.get('error')}")
+
+
+def perf_check(out: Path, project: Path) -> list[gap5.Step]:
+    """Lyra at T1 and a kit piece at T2 through ``perf.report`` (module notes)."""
+    step = gap5.Step("export")
+    folder = out / "perf"
+    lyra = folder / "lyra"
+    if lyra.exists():
+        shutil.rmtree(lyra)
+    folder.mkdir(parents=True, exist_ok=True)
+    _ = shutil.copytree(STRIP_SOURCE, lyra)
+    script = folder / "perf_case.py"
+    _ = script.write_text(_PERF_MAIN.replace("@MODULES@", repr(str(gap5.MODULES))), encoding="utf-8")
+    line = [str(gap5.BLENDER), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script),
+            "--", str(folder), str(lyra / "manifest.json")]
+    done = subprocess.run(line, capture_output=True, text=True, timeout=PERF_BLENDER_TIMEOUT, check=False)
+    log = folder / "perf_case.log"
+    _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+    printed = [json.loads(text[len("AGENT_PERF_CASES "):]) for text in done.stdout.splitlines()
+               if text.startswith("AGENT_PERF_CASES ")]
+    if not step.need(done.returncode == 0 and len(printed) == 1, f"the perf case failed (see {log})"):
+        step.end()
+        return [step]
+    made = cast(dict[str, Any], printed[0])
+    step.found["kit"] = made["kit"]
+    failed = [f for f in cast(list[dict[str, Any]], made["verify_failed"]) if not str(f.get("check", "")).startswith("unreal ")]
+    _ = step.need(not failed, f"the kit piece's verify failed: {failed}")
+    step.end()
+    steps = [step]
+    for case, manifest in (("lyra", lyra / "manifest.json"), ("kit", Path(str(made["kit"])))):
+        measured = gap5.Step(case)
+        try:
+            found = perf.report(str(manifest), tier=PERF_TIERS[case], project=project)
+        except (RuntimeError, ValueError) as ex:
+            _ = measured.need(False, f"perf.report failed: {ex}")
+        else:
+            judge_perf(measured, found, PERF_TIERS[case])
+        measured.end()
+        steps.append(measured)
+    return steps
+
+
+CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"gym": gym_check, "perf": perf_check,
+                                                              "polish": polish_check}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
