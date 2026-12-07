@@ -9,8 +9,10 @@ and the numbers its setup needs."""
 
 import json
 import math
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from typing import Any, cast, override
 
 import bmesh
@@ -463,6 +465,67 @@ class VehicleTest(unittest.TestCase):
         bpy.context.view_layer.update()
         with self.assertRaisesRegex(ValueError, "Body_Rig.*scale"):
             _ = vehicle.report(armature)
+
+    def test_export_vehicle(self) -> None:
+        """AGENT_VEHICLE: the wheels' bones, centres and sizes, the mass and the centre of mass, in the
+        armature's own space converted for the engine, the same wherever the vehicle stands."""
+        armature = vehicle.rig(car())
+        report = vehicle.report(armature)
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "out" / "car.vehicle.json"
+            written = vehicle.export_vehicle(armature, str(path))
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), written)
+            self.assertEqual(written["filepath"], str(path))
+            self.assertEqual(
+                list(written), ["format", "target", "units", "armature", "forward", "wheels", "wheelbase", "track_front",
+                                "track_rear", "mass", "center_of_mass", "filepath"])
+            self.assertEqual((written["format"], written["target"], written["units"], written["armature"]),
+                             ("AGENT_VEHICLE", "UE5", {"per_meter": 100.0}, "Body_Rig"))
+            # UE5: (x, -y, z) in centimetres; the car faces Blender's -Y, so Unreal's +Y.
+            np.testing.assert_allclose(written["forward"], (0.0, 1.0, 0.0), atol=1e-9)
+            self.assertEqual([w["slot"] for w in written["wheels"]], ["FL", "FR", "RL", "RR"])
+            for item in written["wheels"]:
+                x, y = CENTRES[item["slot"]]
+                self.assertEqual(set(item), {"slot", "bone", "position", "radius", "width"})
+                self.assertEqual(item["bone"], f"wheel_{item['slot']}")
+                np.testing.assert_allclose(item["position"], (100.0 * x, -100.0 * y, 100.0 * RADIUS), atol=0.1)
+                self.assertAlmostEqual(item["radius"], 100.0 * RADIUS, delta=0.1)
+                self.assertAlmostEqual(item["width"], 100.0 * WIDTH, delta=0.1)
+            for key in ("wheelbase", "track_front", "track_rear"):
+                self.assertAlmostEqual(written[key], 100.0 * report[key], delta=1e-6, msg=key)
+            self.assertAlmostEqual(written["mass"], report["mass"], delta=1e-9)
+            x, y, z = report["center_of_mass"]
+            np.testing.assert_allclose(written["center_of_mass"], (100.0 * x, -100.0 * y, 100.0 * z), atol=1e-6)
+
+            # Godot: metres, Y up; its own axes.
+            godot = vehicle.export_vehicle(armature, str(Path(name) / "car_godot.json"), target="godot")
+            self.assertEqual((godot["target"], godot["units"]), ("GODOT", {"per_meter": 1.0}))
+            x, y = CENTRES["FL"]
+            np.testing.assert_allclose(godot["wheels"][0]["position"], (x, RADIUS, -y), atol=1e-3)
+            self.assertAlmostEqual(godot["wheels"][0]["radius"], RADIUS, delta=1e-3)
+
+            # Moved and turned, the vehicle writes the same numbers.
+            armature.location = (5.0, 2.0, 1.0)
+            armature.rotation_euler = (0.0, 0.0, math.radians(30.0))
+            bpy.context.view_layer.update()
+            moved = vehicle.export_vehicle(armature, str(Path(name) / "moved.json"))
+            for key in ("forward", "wheelbase", "track_front", "track_rear", "mass", "center_of_mass"):
+                np.testing.assert_allclose(moved[key], written[key], atol=1e-6, err_msg=key)
+            for before, after in zip(written["wheels"], moved["wheels"], strict=True):
+                np.testing.assert_allclose(after["position"], before["position"], atol=1e-6)
+
+            refused: list[tuple[Any, dict[str, Any], str]] = [
+                ("Body", {}, "armature"), (None, {}, "armature"),
+                ("Body_Rig", {"target": "CRYENGINE"}, "target"), ("Body_Rig", {"filepath": "car.txt"}, "filepath"),
+                ("Body_Rig", {"filepath": ""}, "filepath"),
+            ]
+            for value, options, message in refused:
+                target = bpy.data.objects.get(value) if isinstance(value, str) else value
+                where = str(Path(name) / "refused" / "car.json")
+                with self.subTest(value=value, options=options), \
+                        self.assertRaisesRegex((TypeError, ValueError), message):
+                    _ = vehicle.export_vehicle(cast(bpy.types.Object, target), **{"filepath": where, **options})
+                self.assertFalse((Path(name) / "refused").exists())
 
 if __name__ == "__main__":
     _ = unittest.main()

@@ -7,7 +7,8 @@
 """
 Wheeled vehicles for game engines: the wheels found on a model (``find_wheels``), an armature with
 a bone per wheel and door, each part skinned to its bone (``rig``), and the numbers an engine's
-wheeled-vehicle setup asks for (``report``: wheelbase, tracks, wheel size, mass, centre of mass).
+wheeled-vehicle setup asks for (``report``: wheelbase, tracks, wheel size, mass, centre of mass),
+and those written for an engine (``export_vehicle``, the ``AGENT_VEHICLE`` file).
 
 A vehicle is one mesh of loose parts or a list of objects, in world space (parents, rotation and
 scale count). Up is world +Z; ``forward`` says which way the vehicle faces.
@@ -21,6 +22,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 
 import bpy
@@ -32,18 +34,22 @@ from ._numbers import as_float, finite, number, real, shown
 from ._result import returns
 from ._seams import components as _components
 from .checkpoint import RolledBack, transaction
+from .export import EXPORT_SETTINGS, TARGETS, to_engine
+from .export.layout import _write  # pyright: ignore[reportPrivateUsage] (its all-or-nothing writes)
 from .parts import assign, check_name, stamp
 from .rig.builder import (
     _editing,  # pyright: ignore[reportPrivateUsage] (the rig builder's Edit mode)
     _object_mode,  # pyright: ignore[reportPrivateUsage] (and its Object mode)
 )
 
-__all__ = ("RECORD", "SLOTS", "find_wheels", "report", "rig")
+__all__ = ("RECORD", "SLOTS", "VEHICLE_FORMAT", "export_vehicle", "find_wheels", "report", "rig")
 
 #: Wheel slots, front to rear, left before right.
 SLOTS: tuple[str, ...] = ("FL", "FR", "ML", "MR", "RL", "RR")
 #: The armature record ``rig`` leaves (JSON): its wheels, parts, doors and forward.
 RECORD = "agent_vehicle"
+#: ``export_vehicle``'s "format".
+VEHICLE_FORMAT = "AGENT_VEHICLE"
 
 _ROUND = 0.10  # a wheel's two wide extents agree within this share
 _THIN = 0.90  # ... and its width is at most this share of them
@@ -698,3 +704,71 @@ def report(armature: bpy.types.Object, *, density: float = 150.0) -> dict[str, A
         "wheel_width": float(np.mean([width for _slot, _radius, width in wheels])) if wheels else 0.0,
         "mass": total * weight, "center_of_mass": (inverse[:3, :3] @ centre + inverse[:3, 3]).tolist(),
     }
+
+
+@returns("format", "target", "units", "armature", "forward", "wheels", "wheelbase", "track_front", "track_rear", "mass",
+         "center_of_mass", "filepath",
+         nested={"units": ("per_meter",), "wheels": ("slot", "bone", "position", "radius", "width")})
+def export_vehicle(armature: bpy.types.Object, filepath: str, *, target: str = "UE5") -> dict[str, Any]:
+    """
+    Write a ``rig``'s vehicle for an engine's wheeled-vehicle setup (Unreal's
+    ChaosWheeledVehicleMovementComponent and the like), in the engine's axes and units
+    (``export.to_engine``): a contract for game code, which BlenderAgent's Unreal plugin imports as
+    a ``UAgentVehicleData``. The file is JSON:
+
+    - "format": ``"AGENT_VEHICLE"``; "target": ``UE5``, ``UNITY`` or ``GODOT``; "units":
+      {"per_meter"} (engine units in a metre; every position and length is in them); "armature":
+      its name.
+    - "forward": the way the vehicle faces, a unit direction. Unreal's Chaos vehicles drive along
+      +X, so for UE5 rig the vehicle facing Blender's +X (``rig(..., forward=(1, 0, 0))``); the
+      plugin warns of any other.
+    - "wheels": per wheel, front to rear and left before right: {"slot" (``SLOTS``), "bone"
+      (``wheel_<slot>``, where the engine's wheel setup attaches it), "position" (its centre),
+      "radius", "width"}.
+    - "wheelbase", "track_front", "track_rear": as ``report`` gives them, in engine units.
+    - "mass": kilograms (``report``'s, at its default density); "center_of_mass": a position.
+    - "filepath": where it was written.
+
+    Positions are in the armature's own space (from its origin, where ``rig`` put the root bone on
+    the ground under the vehicle's middle), converted as points: the space of the vehicle's
+    skeletal mesh when it is exported standing at the origin. So the file is the same wherever the
+    vehicle stands.
+
+    :param armature: An armature ``rig`` made.
+    :param filepath: The ``.json`` file to write (its folder is made; a file there is replaced; on
+        failure nothing is left).
+    :param target: ``UE5``, ``UNITY`` or ``GODOT``.
+    :return: What was written.
+    :raises TypeError: If ``armature`` is not an object.
+    :raises ValueError: As ``report`` for ``armature``, or for a bad target or file path.
+    """
+    if not isinstance(cast(object, armature), bpy.types.Object):
+        raise TypeError(f"armature must be an object, not {shown(armature)}")
+    if not isinstance(cast(object, target), str) or target.upper() not in TARGETS:
+        raise ValueError(f"target must be one of {', '.join(TARGETS)}, not {shown(target)}")
+    target = target.upper()
+    if not isinstance(cast(object, filepath), str) or not filepath.strip():
+        raise ValueError(f"filepath must name a .json file, not {shown(filepath)}")
+    path = Path(bpy.path.abspath(filepath))
+    if path.suffix.lower() != ".json":
+        raise ValueError(f"filepath must name a .json file, not {filepath!r}")
+    numbers = report(armature)
+    ahead, wheels, _names = _record(armature)
+    engine = to_engine(target)
+    per_meter = float(EXPORT_SETTINGS[target]["per_meter"])
+    bones = cast(bpy.types.Armature, armature.data).bones
+
+    def point(value: Sequence[float]) -> list[float]:
+        return (engine @ np.array(value, dtype=np.float64)).tolist()
+
+    result: dict[str, Any] = {
+        "format": VEHICLE_FORMAT, "target": target, "units": {"per_meter": per_meter}, "armature": armature.name,
+        "forward": ((engine / per_meter) @ ahead).tolist(),
+        "wheels": [{"slot": slot, "bone": f"wheel_{slot}", "position": point(bones[f"wheel_{slot}"].head_local[:]),
+                    "radius": radius * per_meter, "width": width * per_meter} for slot, radius, width in wheels],
+        "wheelbase": numbers["wheelbase"] * per_meter, "track_front": numbers["track_front"] * per_meter,
+        "track_rear": numbers["track_rear"] * per_meter, "mass": numbers["mass"],
+        "center_of_mass": point(numbers["center_of_mass"]), "filepath": str(path),
+    }
+    _write([(path, json.dumps(result, indent=2))])
+    return result

@@ -373,3 +373,33 @@ Findings:
 - **The gym shows the animation alone.** Blender's gym renders the skinned mesh, with no cloth simulation and no springs. Unreal's shots now match that: skeletal meshes are shot with `bDisableClothSimulation` and `bDisablePostProcessBlueprint` (the springs' post-process Anim Blueprint from Task 158, which moved Lyra's skirt and hair tips out of Blender's silhouette).
   - The masters are built with the clothing usage. Without it, Unreal sets the usage when a material goes on a cloth character and recompiles, drawing the default material meanwhile.
   - In the old Unlit view that fallback drew light grey and cleared the mask threshold. That is how the strip had passed.
+
+### Task 165 (G69): gameplay data assets, traversal queries, ability and vehicle stubs
+
+Discovery (the Unreal 5.9 source, 2026-12-07). Python cannot define the runtime pieces, so they are C++ in the plugin, as the brief's file list says. Python drives and reads them in the check:
+
+| Step | Python in 5.9 | How |
+|---|---|---|
+| Data assets for the two files | no | Python cannot define a class that saves as an asset and loads in a packaged game. `UAgentGameplayData` and `UAgentVehicleData` (`UDataAsset`) are in the runtime module. |
+| Importing the files | no | Python cannot define a `UFactory`. `UAgentGameplayDataFactory` and `UAgentVehicleDataFactory` are in the editor module. Each takes a `.json` whose "format" is its own (`FactoryCanImport`), at `DefaultImportPriority + 1`, ahead of the engine's JSON factories. An `AssetImportTask` naming no factory picks them. |
+| Traversal queries | no (game code) | Blueprint-callable statics in `UAgentTraversalLibrary`. Python calls them as `unreal.AgentTraversalLibrary.find_nearest_ledge` and so on. A `bool` return with an out parameter comes back as the struct, or None when nothing is in reach. |
+| Abilities | no | `UGameplayAbility` subclasses in a new runtime module, `BlenderAgentAbilities`, which depends on GameplayAbilities. |
+| A Chaos vehicle's setup | partly | Python can set `wheel_setups`, `mass`, `enable_center_of_mass_override` and `center_of_mass_override`, but not the wheels' radius and width (below). `UAgentVehicleData::ApplyTo` does it all in C++. |
+| Reading it back | yes | `get_editor_property` on the component and the data assets. |
+
+Findings:
+- **A wheel's radius lives on its wheel class.**
+  - `FChaosWheelSetup` holds only the class, the bone and an offset.
+  - Chaos makes each wheel when physics starts (`CreateWheels`: `NewObject(WheelClass)`, then `Init`). `GetPhysicsWheelConfig` copies that wheel's `WheelRadius` and `WheelWidth`, which default to 32 and 20 cm. `SetWheelRadius` changes only a running vehicle.
+  - So `ApplyTo` records the sizes on the component (`UAgentVehicleWheelSizes`, asset user data) and makes each setup's class `UAgentVehicleWheel`. Its `Init` takes its size from that record, by its bone.
+  - A game's own subclass of it (for steering or brakes) is kept, and so is a setup's offset.
+- **The centre of mass override is in the root body's frame.** Chaos applies `CenterOfMassOverride` as the local centre of mass of the body it moves: the root body of the skeletal mesh (`FindRootBodyIndex`, the first bone in bone order with a body). The file's centre of mass is in the mesh's component space, so `ApplyTo` moves it into that bone's rest frame.
+- **Chaos drives along +X.** A vehicle moves along its component's +X.
+  - `vehicle.rig`'s default forward, Blender's -Y, is Unreal's +Y: such a car would drive sideways.
+  - `ApplyTo` sets it up all the same and warns. The check's car is rigged facing +X.
+- **5.9's JSON objects key on shared strings.** `FJsonObject::Values` maps `UE::TSharedString` (read with `ToView()`), not `FString`.
+- **UHT names.** A class and a struct may not share an engine name: `UAgentVehicleWheel` and `FAgentVehicleWheel` clashed, so the wheel struct is `FAgentWheel`.
+- **Abilities.**
+  - `NonInstanced` is deprecated since 5.5, so the stubs are `InstancedPerActor`.
+  - `UGameplayAbility::ActivateAbility` runs a Blueprint subclass's `ActivateAbility` event only if no C++ class overrides it. The stubs therefore hand over to it themselves, once a target is found, with `LastTarget` set.
+- **Gap list 5 wrote no district gameplay export.** The gameplay check makes one: the district's middle block, as Task 162 builds it.

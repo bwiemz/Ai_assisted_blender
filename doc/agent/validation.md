@@ -2734,3 +2734,38 @@ Earlier runs on the same day found these faults:
   - The cause was the springs' post-process Anim Blueprint (Task 158), which runs on the posed mesh. Blender's strip shows the animation alone.
   - The gym now shoots skeletal meshes with neither (`bDisableClothSimulation`, `bDisablePostProcessBlueprint`).
   - The gym case had not run since Task 158 added the springs.
+
+## Gameplay data, traversal queries, abilities and a vehicle (Task 165)
+
+```bash
+python3 tools/agent/validate_gap6_ue.py --only gameplay
+```
+
+The gameplay case has these steps:
+
+- **Build and tests.** AgentCheck is built and every BlenderAgent automation test runs (`PLUGIN_TESTS`, now 22). The four new tests:
+  - `Gameplay.Import`: the gameplay factory takes an AGENT_GAMEPLAY file and leaves other files. The imported asset holds the fixture's counts and fields, and 14 bad files are each refused, naming the field, with the asset unchanged.
+  - `Gameplay.Query`: the nearest ledge, vault and grapple point to given points, ties going to the first, nothing beyond reach. In a game world, a pillar hides one grapple point from one viewpoint and not from another.
+  - `Vehicle.Apply`: the vehicle factory and the parser's refusals. `ApplyTo` on a bare component sets the setups (a game's wheel subclass and a setup's offset kept), the mass and the centre of mass. The wheels Chaos makes then take the file's radii and widths. With a skeletal mesh, the centre of mass goes into its root body's frame. A car facing other than +X is set up with a warning.
+  - `Abilities.Target`: each ability finds its target from its avatar in the owner's data (else the avatar's), records it and ends. With nothing in reach, or no data, it says so. A Blueprint subclass's ActivateAbility event takes over once a target is found.
+- **Export.** The installed build makes gap list 5's district middle block (as the world case does) and writes, for UE5:
+  - its gameplay markers (`gameplay.export_gameplay`, its climbable walls marked and a spawn point tagged);
+  - a car rigged facing +X (`vehicle.rig`) and exported (`vehicle.export_vehicle`).
+- **gameplay.** `gameplay_queries` puts 12 queries to the markers: 3 markers of each kind, spread through its list, asked from 40 cm out along their normals, plus one far query per kind. Each query carries the file's own answer. `check_gameplay_import.py` then:
+  - imports both files with no factory named;
+  - asks the traversal library the queries;
+  - sets up a Blueprint car (`WheeledVehiclePawn` is abstract) with `ApplyTo`.
+
+  Each file must come in as the plugin's data asset holding what it says. Each answer must be a marker of the file at the file's nearest distance (within 0.01 cm). The car's setups, mass and centre of mass must be the file's.
+
+The first run to pass, on 2026-12-07, passed every step:
+- Times: the build took 5.5 s, the tests 17.0 s, the export 4.9 s and the gameplay step 12.5 s.
+- All 22 plugin tests succeeded.
+- No engine file and no Blender config file was written, and the log holds no vehicle warning.
+
+| File | Written | Read back in Unreal |
+|---|---|---|
+| `district_gameplay.json` (66 buildings) | 1706 ledges, 730 vaults, 19 grapple points, 44 climbable, 1 tag | `AgentGameplayData`, the same counts; all 12 queries answered as the file answers them |
+| `car_vehicle.json` | 4 wheels (radius 33 cm), forward +X, 1405.4 kg | `AgentVehicleData`, the same; after `ApplyTo` 4 `AgentVehicleWheel` setups on `wheel_FL` to `wheel_RR`, mass 1405.4456 (a float), the centre of mass override on at (0, 0, 88.19) |
+
+An earlier run on the same day stopped at the car: `WheeledVehiclePawn` is abstract and cannot be spawned. The check now makes a Blueprint of it, as a game makes its car.

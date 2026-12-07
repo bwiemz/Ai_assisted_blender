@@ -10,8 +10,12 @@ public class BlenderAgentRuntime : ModuleRules
 	{
 		// No precompiled headers: a shared PCH would be the engine's, which this build only reads.
 		PCHUsage = PCHUsageMode.NoPCHs;
-		// PCG: the Agent JSON node (UPCGAgentJsonSettings), a PCG settings class.
-		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "AnimGraphRuntime", "PCG" });
+		// PCG: the Agent JSON node (UPCGAgentJsonSettings), a PCG settings class. ChaosVehicles: UAgentVehicleData
+		// sets up a Chaos wheeled vehicle, and UAgentVehicleWheel is a Chaos wheel.
+		PublicDependencyModuleNames.AddRange(new string[]
+		{
+			"Core", "CoreUObject", "Engine", "AnimGraphRuntime", "PCG", "ChaosVehicles",
+		});
 		PrivateDependencyModuleNames.AddRange(new string[] { "Json" });
 	}
 }

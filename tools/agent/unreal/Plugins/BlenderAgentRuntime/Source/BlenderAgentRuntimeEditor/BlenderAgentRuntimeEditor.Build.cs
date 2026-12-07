@@ -27,6 +27,8 @@ public class BlenderAgentRuntimeEditor : ModuleRules
 			"Niagara", "NiagaraCore", "NiagaraEditor", "JsonUtilities",
 			// PCG generation (AgentPCGLibrary).
 			"PCG",
+			// The gameplay and vehicle factories, and the vehicle test's Chaos component.
+			"ChaosVehicles",
 		});
 	}
 }

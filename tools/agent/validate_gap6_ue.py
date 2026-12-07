@@ -8,8 +8,8 @@ with any Python 3.11+ that has numpy, alone (no Blender test suite, validation, 
 Unreal at the same time: Unreal takes 10-20 GB)::
 
     python3 tools/agent/validate_gap6_ue.py [--only gym] [--only perf] [--only polish] [--only roundtrip]
-        [--only cloth] [--only anim] [--only fx] [--only world] [--only pcg] [--only lighting] [--out DIR]
-        [--project DIR]
+        [--only cloth] [--only anim] [--only fx] [--only world] [--only pcg] [--only lighting]
+        [--only gameplay] [--out DIR] [--project DIR]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -136,6 +136,22 @@ as asked (``gym.applied`` finds nothing), every view's silhouette IoU be at leas
 and the editor's log hold no shader compiler error; under ``LIGHTING_JUDGED``, every view's light,
 mid and dark shares must also be within ``gym.PASS_SHARE_DELTA`` of Blender's TOON, lit from the
 rig's key direction. The other rigs' shares are recorded.
+
+``gameplay`` (Task 165): the plugins built and their automation tests run (the gameplay data's,
+traversal queries', vehicle data's and traversal abilities' among them), then the installed build
+makes gap list 5's district middle block (as ``world``: hills, the road grid conformed into them,
+the block's buildings) and writes into ``<out>/gameplay`` its gameplay markers
+(``agent.gameplay.export_gameplay`` for UE5, its climbable walls marked and a spawn point tagged:
+``gameplay/district_gameplay.json``; gap list 5 wrote none), which must hold ledges and grapple
+points, and a car (``GAMEPLAY_CAR``: a box body on four tube wheels) rigged (``agent.vehicle.rig``)
+and exported (``export_vehicle``: ``vehicle/car_vehicle.json``). ``gameplay_queries`` puts queries
+to the markers (``queries.json``, each with the file's own answer), and ``check_gameplay_import.py``
+imports both files into ``GAMEPLAY_FOLDER`` (not saved) through the plugin's factories, asks its
+traversal library the queries and sets a spawned car's movement component up with the vehicle (the
+car a Blueprint of ``WheeledVehiclePawn``, as a game's is): each file must come in as the plugin's
+data asset holding what it says, each query be
+answered with the file's nearest marker (``GAMEPLAY_TOLERANCE``), and the vehicle's wheel setups,
+mass and centre of mass be the file's.
 """
 
 from __future__ import annotations
@@ -149,6 +165,8 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
+
+import numpy as np
 
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
@@ -730,12 +748,14 @@ def perf_check(out: Path, project: Path) -> list[gap5.Step]:
 
 #: Every automation test of the plugins (``BlenderAgent.*``): gap list 5's, the physics
 #: library's, the cloth library's, the anim-graph library's, the motion-matching plugin's, the
-#: effects library's, the world library's and the Agent JSON PCG node's. The ``roundtrip``,
-#: ``cloth``, ``anim``, ``fx``, ``world`` and ``pcg`` cases each build both plugins and run them
+#: effects library's, the world library's, the Agent JSON PCG node's, and the gameplay data's,
+#: traversal queries', vehicle data's and traversal abilities'. The ``roundtrip``, ``cloth``,
+#: ``anim``, ``fx``, ``world``, ``pcg`` and ``gameplay`` cases each build both plugins and run them
 #: all (``plugin_tests``): Unreal runs every test the plugins declare, so each case expects them all.
 PLUGIN_TESTS = (*gap5.PLUGIN_TEST_NAMES, "Physics.Build", "Cloth.Build", "Cloth.Rebuild", "AnimGraph.PostProcess",
                 "AnimGraph.Locomotion", "MotionMatching.Database", "Fx.Edit", "Fx.Compile",
-                "World.HLODSetup", "PCG.Json")
+                "World.HLODSetup", "PCG.Json", "Gameplay.Import", "Gameplay.Query", "Vehicle.Apply",
+                "Abilities.Target")
 #: Seconds the Blender side of ``roundtrip`` may take (an import script written).
 ROUNDTRIP_BLENDER_TIMEOUT = 600
 
@@ -1596,8 +1616,293 @@ def pcg_check(out: Path, project: Path) -> list[gap5.Step]:
     return [*tests, step, built]
 
 
+#: The car ``gameplay`` rigs and exports: its wheels' radius and width (m) and each wheel's slot
+#: and centre (x, y), its box body 4.2 x 1.8 m from 0.3 to 1.5 m up. It faces +X, as Unreal's Chaos
+#: vehicles drive.
+GAMEPLAY_CAR = (0.33, 0.22, (("FL", (1.35, 0.85)), ("FR", (1.35, -0.85)), ("RL", (-1.35, 0.85)), ("RR", (-1.35, -0.85))))
+#: Per query kind: the AGENT_GAMEPLAY list it asks about, its markers' ends (a segment's two, a
+#: point's one) and its reach (cm: the traversal abilities' own MaxDistance).
+GAMEPLAY_KINDS: dict[str, tuple[str, tuple[str, ...], float]] = {
+    "ledge": ("ledges", ("start", "end"), 200.0), "vault": ("vaults", ("start", "end"), 150.0),
+    "grapple": ("grapple_points", ("position",), 3000.0)}
+#: How many markers of each kind ``gameplay`` asks about, spread through the file's list.
+GAMEPLAY_QUERIES = 3
+#: How far (cm) out along a marker's normal (from a segment's middle) its query stands.
+GAMEPLAY_STANDOFF = 40.0
+#: Centimetres within which Unreal's answers and readbacks agree with the files.
+GAMEPLAY_TOLERANCE = 0.01
+#: The content folder ``gameplay`` imports into (not saved).
+GAMEPLAY_FOLDER = "/Game/GameplayCheck"
+#: Seconds the Blender side of ``gameplay`` may take: the district block, its markers and the car.
+GAMEPLAY_BLENDER_TIMEOUT = 900
+
+#: Blender side of ``gameplay``, in an empty file (module notes). Its folder is the argument after --.
+_GAMEPLAY_MAIN = """
+import json
+import sys
+from pathlib import Path
+sys.path[:0] = [@MODULES@, @TOOLS@]
+for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
+    del sys.modules[_name]
+import bpy
+import numpy as np
+from agent import city, gameplay, shapes, terrain, vehicle
+import validate_gap5 as gap5
+folder = Path(sys.argv[sys.argv.index("--") + 1])
+bpy.ops.wm.read_factory_settings(use_empty=True)
+size, cell, heights = gap5._GROUND
+hf = terrain.generate(size, cell_size=cell, kind="HILLS", height_range=heights, seed=7)
+graph = city.road_network(gap5._DISTRICT, kind="GRID", seed=7)
+flat = city.conform_terrain(hf, graph, sidewalk=gap5._SIDEWALK)
+blocks = city.blocks(graph, sidewalk=gap5._SIDEWALK)
+middle = int(np.argmin([float(np.linalg.norm(block.mean(axis=0))) for block in blocks]))
+lots = city.lots(blocks[middle], seed=middle)
+made = city.populate(lots, style="VICTORIAN", floors=(2, 5), seed=7, heightfield=flat, name="Block")
+level = [obj for obj in made.all_objects if obj.type == "MESH"]
+_ = gameplay.climbable(level)
+spawn = bpy.data.objects.new("Spawn", None)
+spawn.location = (float(blocks[middle].mean(axis=0)[0]), float(blocks[middle].mean(axis=0)[1]), 0.0)
+bpy.context.scene.collection.objects.link(spawn)
+gameplay.tag(spawn, "spawn", team=1)
+markers = gameplay.export_gameplay([*level, spawn], str(folder / "gameplay" / "district_gameplay.json"))
+radius, width, wheels = @CAR@
+def section(z):
+    return [(-2.1, -0.9, z), (2.1, -0.9, z), (2.1, 0.9, z), (-2.1, 0.9, z)]
+car = [shapes.loft([section(0.3), section(1.5)], name="Body")]
+car += [shapes.tube([(x, y - 0.5 * width, radius), (x, y + 0.5 * width, radius)], radius, sides=24, cap="NGON",
+                    name=f"Wheel{slot}") for slot, (x, y) in wheels]
+written = vehicle.export_vehicle(vehicle.rig(car, forward=(1.0, 0.0, 0.0)), str(folder / "vehicle" / "car_vehicle.json"))
+print("AGENT_GAMEPLAY " + json.dumps({
+    "gameplay": markers["filepath"], "vehicle": written["filepath"], "buildings": len(level),
+    **{key: len(markers[key]) for key in ("ledges", "vaults", "grapple_points", "climbable", "tags")},
+    "wheels": len(written["wheels"]), "forward": written["forward"], "mass": written["mass"]}))
+"""
+
+
+def _marker_distance(location: Sequence[float], ends: Sequence[Sequence[float]]) -> float:
+    """``location``'s distance to a marker, as the traversal library measures it: to its one point,
+    or to the nearest point of its segment (``ends``)."""
+    at, start = np.asarray(location, dtype=np.float64), np.asarray(ends[0], dtype=np.float64)
+    if len(ends) == 1:
+        return float(np.linalg.norm(at - start))
+    along = np.asarray(ends[1], dtype=np.float64) - start
+    length = float(along @ along)
+    t = 0.0 if length == 0.0 else min(max(float((at - start) @ along) / length, 0.0), 1.0)
+    return float(np.linalg.norm(at - (start + t * along)))
+
+
+def gameplay_queries(markers: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """
+    The queries ``gameplay`` puts to Unreal's traversal library about an AGENT_GAMEPLAY file
+    (``markers``, its JSON), each with the answer the file gives. Per kind of ``GAMEPLAY_KINDS``, in
+    its order: up to ``GAMEPLAY_QUERIES`` of its markers spread through its list, each asked about
+    from ``GAMEPLAY_STANDOFF`` out along its normal (a segment's from its middle); then per kind one
+    query far from every marker (beyond them all by more than any reach).
+
+    :return: Per query its ``kind``, ``location`` (cm), ``reach`` (the kind's) and ``nearest``: the
+        distance to the nearest marker of its kind within reach, by the library's measure (a
+        segment's nearest point, a grapple point itself), or None when none is.
+    """
+    listed = {kind: [cast(Mapping[str, Any], marker) for marker in cast(list[Any], markers.get(key) or [])]
+              for kind, (key, _ends, _reach) in GAMEPLAY_KINDS.items()}
+
+    def query(kind: str, location: Sequence[float]) -> dict[str, Any]:
+        _key, ends, reach = GAMEPLAY_KINDS[kind]
+        away = [_marker_distance(location, [marker[end] for end in ends]) for marker in listed[kind]]
+        within = [distance for distance in away if distance <= reach]
+        return {"kind": kind, "location": [float(value) for value in location], "reach": reach,
+                "nearest": min(within) if within else None}
+
+    queries: list[dict[str, Any]] = []
+    points: list[Sequence[float]] = []
+    for kind, (_key, ends, _reach) in GAMEPLAY_KINDS.items():
+        found = listed[kind]
+        points += [marker[end] for marker in found for end in ends]
+        spread = max(GAMEPLAY_QUERIES - 1, 1)
+        picks = sorted({round(k * (len(found) - 1) / spread) for k in range(GAMEPLAY_QUERIES)}) if found else []
+        for index in picks:
+            marker = found[index]
+            middle = np.mean([np.asarray(marker[end], dtype=np.float64) for end in ends], axis=0)
+            queries.append(query(kind, (middle + GAMEPLAY_STANDOFF * np.asarray(marker["normal"], dtype=np.float64))
+                                 .tolist()))
+    corner = np.max(np.asarray(points, dtype=np.float64), axis=0) if points else np.zeros(3)
+    far = corner + np.array((max(reach for _key, _ends, reach in GAMEPLAY_KINDS.values()) + 1000.0, 0.0, 0.0))
+    queries += [query(kind, far.tolist()) for kind in GAMEPLAY_KINDS]
+    return queries
+
+
+def _close(found: object, wanted: object, tolerance: float = GAMEPLAY_TOLERANCE) -> bool:
+    """Whether ``found`` and ``wanted`` are numbers, or lists of them, of one shape, within ``tolerance``."""
+    try:
+        a, b = np.asarray(found, dtype=np.float64), np.asarray(wanted, dtype=np.float64)
+    except (TypeError, ValueError):
+        return False
+    return a.shape == b.shape and bool(np.all(np.abs(a - b) <= tolerance))
+
+
+def _judge_answer(step: gap5.Step, index: int, query: Mapping[str, Any], answer: object,
+                  markers: Mapping[str, Any]) -> None:
+    """One query's answer: nothing where the file has nothing within reach, else a marker of the
+    file's (its ends, and its object for a ledge or vault) at the file's nearest distance."""
+    kind, nearest = str(query["kind"]), query.get("nearest")
+    where = f"{kind} query {index} at {[round(float(value), 1) for value in query['location']]}"
+    if nearest is None:
+        _ = step.need(answer is None, f"{where}: Unreal found {answer}, the file has nothing within {query['reach']} cm")
+        return
+    if not step.need(isinstance(answer, Mapping), f"{where}: Unreal found nothing, the file's nearest is "
+                                                  f"{float(nearest):.2f} cm away"):
+        return
+    found = cast(Mapping[str, Any], answer)
+    key, ends, _reach = GAMEPLAY_KINDS[kind]
+    got = [found.get(end) for end in ends]
+    known = any(all(_close(value, marker.get(end)) for value, end in zip(got, ends, strict=True))
+                and (kind == "grapple" or found.get("object") == marker.get("object"))
+                for marker in cast(list[Mapping[str, Any]], markers.get(key) or []))
+    away = _marker_distance(query["location"], cast(list[list[float]], got)) if known else None
+    _ = step.need(away is not None and abs(away - float(nearest)) <= GAMEPLAY_TOLERANCE,
+                  f"{where}: Unreal found {dict(found)}"
+                  + (f", {away:.2f} cm away" if away is not None else ", no marker of the file's")
+                  + f"; the file's nearest is {float(nearest):.2f} cm away")
+
+
+def judge_gameplay(step: gap5.Step, reports: Sequence[Mapping[str, Any]], markers: Mapping[str, Any],
+                   vehicle: Mapping[str, Any], queries: Sequence[Mapping[str, Any]]) -> None:
+    """``check_gameplay_import``'s reports on the gameplay file (``markers``) and the vehicle file
+    (``vehicle``), both their JSON: each imported by the plugin's factory as its data asset, holding
+    what the file says (the gameplay data's count of each list; the vehicle data's wheels, unit
+    forward, mass and centre of mass); each of ``queries`` (``gameplay_queries``') answered as the file
+    answers it (``GAMEPLAY_TOLERANCE``); the vehicle's movement component set up (``apply_to`` true)
+    with a setup per wheel on its bone, in order, each a UAgentVehicleWheel, the file's mass (as a
+    float) and its centre of mass override on at the file's (the pawn has no skeletal mesh, so as
+    given). The counts, assets, number of queries and setups recorded."""
+    by_step = {str(report.get("step")): report for report in reports}
+    failed = by_step.get("import")
+    if failed is not None:
+        _ = step.need(False, f"the check failed: {failed.get('error')}")
+        return
+    imported = by_step.get("imported")
+    if not step.need(imported is not None, f"the check reported {sorted(by_step)}"):
+        return
+    assert imported is not None
+    data = cast(Mapping[str, Any], imported.get("gameplay") or {})
+    counts = {key: data.get(key) for key in ("ledges", "vaults", "grapple_points", "climbable", "tagged")}
+    step.found.update({"gameplay_asset": data.get("path"), "counts": counts})
+    gameplay_ok = step.need(data.get("class") == "AgentGameplayData",
+                            f"{markers.get('filepath')} was imported as {data.get('class')!r} ({data.get('path')}), "
+                            "not an AgentGameplayData")
+    if gameplay_ok:
+        for key, listed in (("ledges", "ledges"), ("vaults", "vaults"), ("grapple_points", "grapple_points"),
+                            ("climbable", "climbable"), ("tagged", "tags")):
+            want = len(cast(list[Any], markers.get(listed) or []))
+            _ = step.need(counts[key] == want, f"the gameplay data's {key}: {counts[key]}, the file has {want}")
+    car = cast(Mapping[str, Any], imported.get("vehicle") or {})
+    step.found["vehicle_asset"] = car.get("path")
+    vehicle_ok = step.need(car.get("class") == "AgentVehicleData",
+                           f"{vehicle.get('filepath')} was imported as {car.get('class')!r} ({car.get('path')}), "
+                           "not an AgentVehicleData")
+    wheels = cast(list[Mapping[str, Any]], vehicle.get("wheels") or [])
+    if vehicle_ok:
+        held = cast(list[Mapping[str, Any]], car.get("wheels") or [])
+        if step.need(len(held) == len(wheels), f"the vehicle data has {len(held)} wheels, the file {len(wheels)}"):
+            for index, (got, want) in enumerate(zip(held, wheels, strict=True)):
+                same = (got.get("slot") == want.get("slot") and got.get("bone") == want.get("bone")
+                        and all(_close(got.get(key), want.get(key)) for key in ("position", "radius", "width")))
+                _ = step.need(same, f"the vehicle data's wheel {index}: {dict(got)}, the file's {dict(want)}")
+        ahead = np.asarray(vehicle.get("forward"), dtype=np.float64)
+        ahead = ahead / max(float(np.linalg.norm(ahead)), 1e-12)
+        _ = step.need(_close(car.get("forward"), ahead, 1e-9), f"the vehicle data's forward: {car.get('forward')}, "
+                                                                f"the file's {vehicle.get('forward')} as a unit vector")
+        _ = step.need(_close(car.get("mass"), vehicle.get("mass"), 1e-9),
+                      f"the vehicle data's mass: {car.get('mass')}, the file's {vehicle.get('mass')}")
+        _ = step.need(_close(car.get("center_of_mass"), vehicle.get("center_of_mass")),
+                      f"the vehicle data's center_of_mass: {car.get('center_of_mass')}, the file's "
+                      f"{vehicle.get('center_of_mass')}")
+    missing = [name for name, made in (("queries", gameplay_ok), ("vehicle", vehicle_ok)) if made and name not in by_step]
+    _ = step.need(not missing, f"the check reported {sorted(by_step)}: no {' or '.join(missing)}")
+    answered = by_step.get("queries")
+    if answered is not None:
+        answers = cast(list[object], answered.get("answers") or [])
+        step.found["queries"] = len(queries)
+        if step.need(len(answers) == len(queries), f"{len(answers)} answers to {len(queries)} queries"):
+            for index, (query, answer) in enumerate(zip(queries, answers, strict=True)):
+                _judge_answer(step, index, query, answer, markers)
+    setup = by_step.get("vehicle")
+    if setup is not None:
+        setups = cast(list[Mapping[str, Any]], setup.get("setups") or [])
+        step.found["setups"] = setups
+        _ = step.need(setup.get("applied") is True, "apply_to returned false (see the log)")
+        bones, want_bones = [item.get("bone") for item in setups], [wheel.get("bone") for wheel in wheels]
+        _ = step.need(bones == want_bones, f"the wheel setups are on {bones}, not the file's wheels' {want_bones}")
+        classes = sorted({str(item.get("class")) for item in setups})
+        _ = step.need(classes == ["AgentVehicleWheel"], f"the wheel setups' classes are {classes}, not AgentVehicleWheel")
+        mass = float(vehicle.get("mass") or 0.0)
+        _ = step.need(_close(setup.get("mass"), mass, 1e-6 * max(1.0, abs(mass))),
+                      f"the vehicle's mass is {setup.get('mass')}, not the file's {mass}")
+        _ = step.need(setup.get("override") is True, "the vehicle's centre of mass override is off")
+        _ = step.need(_close(setup.get("center_of_mass"), vehicle.get("center_of_mass")),
+                      f"the vehicle's center_of_mass override is {setup.get('center_of_mass')}, not the file's "
+                      f"{vehicle.get('center_of_mass')}")
+
+
+def gameplay_check(out: Path, project: Path) -> list[gap5.Step]:
+    """The plugins' tests, then the district block's gameplay markers and a car exported in Blender,
+    imported, queried and set up in Unreal (module notes)."""
+    with gpu.lock("unreal"):
+        gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (the gym's courtesy to the critic, the same worker)
+        tests, project_file = plugin_tests(project)
+    if project_file is None:
+        return tests
+    step = gap5.Step("export")
+    folder = out / "gameplay"
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    script = folder / "gameplay_case.py"
+    _ = script.write_text(_GAMEPLAY_MAIN.replace("@MODULES@", repr(str(gap5.MODULES))).replace("@TOOLS@", repr(str(TOOLS)))
+                          .replace("@CAR@", repr(GAMEPLAY_CAR)), encoding="utf-8")
+    line = [str(gap5.BLENDER), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script),
+            "--", str(folder)]
+    done = subprocess.run(line, capture_output=True, text=True, timeout=GAMEPLAY_BLENDER_TIMEOUT, check=False)
+    log = folder / "gameplay_case.log"
+    _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+    printed = [cast(dict[str, Any], json.loads(text[len("AGENT_GAMEPLAY "):])) for text in done.stdout.splitlines()
+               if text.startswith("AGENT_GAMEPLAY ")]
+    if not step.need(done.returncode == 0 and len(printed) == 1, f"the gameplay case failed (see {log})"):
+        step.end()
+        return [*tests, step]
+    made = printed[0]
+    step.found.update({key: made.get(key) for key in ("buildings", "ledges", "vaults", "grapple_points", "climbable",
+                                                      "tags", "wheels", "forward", "mass", "gameplay", "vehicle")})
+    _ = step.need(int(made["ledges"]) > 0 and int(made["grapple_points"]) > 0 and int(made["tags"]) > 0,
+                  f"{made['ledges']} ledges, {made['grapple_points']} grapple points and {made['tags']} tags: the "
+                  "district needs each")
+    _ = step.need(int(made["wheels"]) == len(GAMEPLAY_CAR[2]), f"the car has {made['wheels']} wheels, not "
+                                                                f"{len(GAMEPLAY_CAR[2])}")
+    _ = step.need(_close(made.get("forward"), (1.0, 0.0, 0.0), 1e-9),
+                  f"the car faces {made.get('forward')} in Unreal, not +X, along which Chaos drives")
+    step.end()
+    markers = cast(dict[str, Any], json.loads(Path(str(made["gameplay"])).read_text(encoding="utf-8")))
+    vehicle = cast(dict[str, Any], json.loads(Path(str(made["vehicle"])).read_text(encoding="utf-8")))
+    queries = gameplay_queries(markers)
+    asked = folder / "queries.json"
+    _ = asked.write_text(json.dumps(queries, indent=1) + "\n", encoding="utf-8")
+    read = gap5.Step("gameplay")
+    with gpu.lock("unreal"):
+        gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (as above)
+        run = ue.run_script(project_file, TOOLS / "unreal" / "check_gameplay_import.py",
+                            args={"gameplay": str(made["gameplay"]), "vehicle": str(made["vehicle"]),
+                                  "queries": str(asked), "folder": GAMEPLAY_FOLDER})
+    read.found.update({"log": str(run.log), "returncode": run.returncode})
+    _ = read.need(run.returncode == 0, f"Unreal exited with {run.returncode} (log {run.log})")
+    reports = cast(list[dict[str, Any]], ue.results(run.log.read_text(encoding="utf-8", errors="replace").splitlines()))
+    judge_gameplay(read, reports, markers, vehicle, queries)
+    read.end()
+    return [*tests, step, read]
+
+
 CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"anim": anim_check, "cloth": cloth_check, "fx": fx_check,
-                                                              "gym": gym_check, "lighting": lighting_check,
+                                                              "gameplay": gameplay_check, "gym": gym_check,
+                                                              "lighting": lighting_check,
                                                               "pcg": pcg_check, "perf": perf_check,
                                                               "polish": polish_check, "roundtrip": roundtrip_check,
                                                               "world": world_check}

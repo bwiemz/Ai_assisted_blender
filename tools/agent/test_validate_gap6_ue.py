@@ -9,15 +9,19 @@ no Blender or Unreal. Run with any Python 3.11+ that has numpy::
     python3 tools/agent/test_validate_gap6_ue.py
 """
 
+import copy
 import re
 import unittest
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from validate_gap5_ue import Step  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
 from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
     ANIM_ACTION,
     ANIM_CHECKS,
+    GAMEPLAY_KINDS,
+    GAMEPLAY_STANDOFF,
     HAIR_MOTION,
     LIGHTING_JUDGED,
     LIGHTING_PRESETS,
@@ -30,9 +34,11 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     WORLD_LAYERS,
     anim,  # pyright: ignore[reportPrivateLocalImportUsage] (tools/agent/unreal's: importable only once validate_gap6_ue puts that folder on the path)
     fx,  # pyright: ignore[reportPrivateLocalImportUsage] (as anim)
+    gameplay_queries,
     judge_anim,
     judge_cloth,
     judge_fx,
+    judge_gameplay,
     judge_lighting,
     judge_pcg,
     judge_perf,
@@ -686,6 +692,199 @@ class PcgTest(unittest.TestCase):
         self.assertEqual(len(step.problems), 2, step.problems)
         self.assertIn("graph.points was planned with 120 instances, not the file's 121", step.problems[0])
         self.assertIn("graph.gameplay was planned with 12 instances, not the file's 13", step.problems[1])
+
+
+GAMEPLAY_FILE: dict[str, Any] = {
+    "format": "AGENT_GAMEPLAY", "target": "UE5", "units": {"per_meter": 100.0},
+    "ledges": [{"object": "Wall", "start": [0.0, 0.0, 100.0], "end": [200.0, 0.0, 100.0], "normal": [0.0, -1.0, 0.0]},
+               {"object": "Roof", "start": [0.0, 500.0, 300.0], "end": [0.0, 700.0, 300.0], "normal": [-1.0, 0.0, 0.0]},
+               {"object": "Shed", "start": [1000.0, 0.0, 250.0], "end": [1000.0, 100.0, 250.0],
+                "normal": [1.0, 0.0, 0.0]}],
+    "vaults": [{"object": "Crate", "start": [0.0, 300.0, 80.0], "end": [0.0, 400.0, 80.0], "normal": [1.0, 0.0, 0.0],
+                "height": 80.0, "depth": 60.0}],
+    "grapple_points": [{"position": [500.0, 0.0, 600.0], "normal": [0.0, 0.0, 1.0], "visible_from": 3},
+                       {"position": [500.0, 400.0, 600.0], "normal": [0.0, 0.0, 1.0], "visible_from": 0}],
+    "climbable": [{"object": "Wall", "faces": 4, "min": [0.0, 0.0, 0.0], "max": [200.0, 20.0, 100.0]}],
+    "tags": [{"object": "Spawn", "kind": "spawn", "data": {"team": 1}, "location": [0.0, -1000.0, 0.0],
+              "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0], "min": [-50.0, -1050.0, -50.0],
+              "max": [50.0, -950.0, 50.0]}],
+    "filepath": "/out/gameplay/gameplay/district_gameplay.json"}
+
+VEHICLE_FILE: dict[str, Any] = {
+    "format": "AGENT_VEHICLE", "target": "UE5", "units": {"per_meter": 100.0}, "armature": "Body_Rig",
+    "forward": [0.0, 1.0, 0.0],
+    "wheels": [{"slot": slot, "bone": f"wheel_{slot}", "position": [x, y, 33.0], "radius": 33.0, "width": 22.0}
+               for slot, x, y in (("FL", 85.0, 135.0), ("FR", -85.0, 135.0), ("RL", 85.0, -135.0),
+                                  ("RR", -85.0, -135.0))],
+    "wheelbase": 270.0, "track_front": 170.0, "track_rear": 170.0, "mass": 1234.5678,
+    "center_of_mass": [0.0, 5.0, 60.0], "filepath": "/out/gameplay/vehicle/car_vehicle.json"}
+
+#: The file's markers each of ``gameplay_queries(GAMEPLAY_FILE)``'s queries finds nearest, in order: three
+#: ledges, the vault, two grapple points, then nothing for the far query of each kind.
+GAMEPLAY_NEAREST: list[tuple[str, int] | None] = [("ledges", 0), ("ledges", 1), ("ledges", 2), ("vaults", 0),
+                                                   ("grapple_points", 0), ("grapple_points", 1), None, None, None]
+
+
+def gameplay_answer(found: tuple[str, int] | None) -> dict[str, Any] | None:
+    """What the traversal library answers when it finds ``found`` (the file's list and index)."""
+    if found is None:
+        return None
+    key, index = found
+    marker = GAMEPLAY_FILE[key][index]
+    if key == "grapple_points":
+        return {"position": list(marker["position"])}
+    return {"object": marker["object"], "start": list(marker["start"]), "end": list(marker["end"])}
+
+
+def gameplay_reports(**changes: Any) -> list[dict[str, Any]]:
+    """``check_gameplay_import``'s reports on ``GAMEPLAY_FILE`` and ``VEHICLE_FILE``: all as the files
+    say (``changes`` replacing a step's report)."""
+    vehicle = copy.deepcopy({key: VEHICLE_FILE[key] for key in ("wheels", "forward", "mass", "center_of_mass")})
+    found: dict[str, dict[str, Any] | None] = {
+        "imported": {"step": "imported",
+                     "gameplay": {"path": "/Game/GameplayCheck/district_gameplay", "class": "AgentGameplayData",
+                                  "ledges": 3, "vaults": 1, "grapple_points": 2, "climbable": 1, "tagged": 1},
+                     "vehicle": {"path": "/Game/GameplayCheck/car_vehicle", "class": "AgentVehicleData", **vehicle}},
+        "queries": {"step": "queries", "answers": [gameplay_answer(found) for found in GAMEPLAY_NEAREST]},
+        "vehicle": {"step": "vehicle", "applied": True,
+                    "setups": [{"bone": wheel["bone"], "class": "AgentVehicleWheel"} for wheel in VEHICLE_FILE["wheels"]],
+                    "mass": 1234.5677490234375, "override": True, "center_of_mass": [0.0, 5.0, 60.0]}}
+    found.update(changes)
+    return [report for report in found.values() if report is not None]
+
+
+class GameplayQueriesTest(unittest.TestCase):
+    def test_queries_and_their_answers(self) -> None:
+        """Up to GAMEPLAY_QUERIES markers of each kind spread through its list, each asked about from
+        GAMEPLAY_STANDOFF out along its normal, then one far query per kind: the file's nearest
+        within reach recorded, by the library's measure (a segment's nearest point)."""
+        queries = gameplay_queries(GAMEPLAY_FILE)
+        self.assertEqual([q["kind"] for q in queries],
+                         ["ledge", "ledge", "ledge", "vault", "grapple", "grapple", "ledge", "vault", "grapple"])
+        self.assertEqual([q["reach"] for q in queries[:6]], [GAMEPLAY_KINDS[q["kind"]][2] for q in queries[:6]])
+        np.testing.assert_allclose(queries[0]["location"], [100.0, -GAMEPLAY_STANDOFF, 100.0])
+        np.testing.assert_allclose(queries[1]["location"], [-GAMEPLAY_STANDOFF, 600.0, 300.0])
+        np.testing.assert_allclose(queries[4]["location"], [500.0, 0.0, 600.0 + GAMEPLAY_STANDOFF])
+        for query in queries[:6]:
+            self.assertAlmostEqual(query["nearest"], GAMEPLAY_STANDOFF, places=9)
+        far = queries[6:]
+        self.assertEqual([q["nearest"] for q in far], [None, None, None])
+        # Beyond every marker by more than any reach.
+        self.assertGreater(far[0]["location"][0], 1000.0 + max(reach for _key, _ends, reach in GAMEPLAY_KINDS.values()))
+
+    def test_nearest_is_not_always_the_asked_marker(self) -> None:
+        """A query near two markers records the nearer, whichever it was asked from."""
+        markers = {**GAMEPLAY_FILE, "ledges": [
+            {"object": "Low", "start": [0.0, 0.0, 100.0], "end": [200.0, 0.0, 100.0], "normal": [0.0, 0.0, 1.0]},
+            {"object": "High", "start": [0.0, 0.0, 130.0], "end": [200.0, 0.0, 130.0], "normal": [0.0, -1.0, 0.0]}]}
+        queries = gameplay_queries(markers)
+        self.assertAlmostEqual(queries[0]["nearest"], 10.0, places=9)  # 40 cm above Low: High is 10 cm away
+        self.assertAlmostEqual(queries[1]["nearest"], 40.0, places=9)  # 40 cm out from High: Low is 50 cm away
+        self.assertEqual(sum(1 for q in queries if q["kind"] == "ledge"), 3)  # both, then the far one
+
+    def test_kinds_without_markers_get_only_the_far_query(self) -> None:
+        queries = gameplay_queries({**GAMEPLAY_FILE, "vaults": []})
+        vaults = [q for q in queries if q["kind"] == "vault"]
+        self.assertEqual(len(vaults), 1)
+        self.assertIsNone(vaults[0]["nearest"])
+
+
+class GameplayTest(unittest.TestCase):
+    def judged(self, reports: list[dict[str, Any]]) -> Step:
+        step = Step("gameplay")
+        judge_gameplay(step, reports, GAMEPLAY_FILE, VEHICLE_FILE, gameplay_queries(GAMEPLAY_FILE))
+        return step
+
+    def test_passes(self) -> None:
+        """Both files imported by the plugin's factories holding what they say, every query answered
+        with the file's nearest, the vehicle set up with the file's wheels, mass and centre of mass."""
+        step = self.judged(gameplay_reports())
+        self.assertEqual(step.problems, [])
+        self.assertEqual(step.found["counts"], {"ledges": 3, "vaults": 1, "grapple_points": 2, "climbable": 1,
+                                                "tagged": 1})
+        self.assertEqual(step.found["queries"], 9)
+
+    def test_counts_not_the_files(self) -> None:
+        reports = gameplay_reports()
+        reports[0]["gameplay"]["ledges"] = 2
+        step = self.judged(reports)
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("ledges: 2, the file has 3", step.problems[0])
+
+    def test_imported_by_another_factory(self) -> None:
+        """A JSON file the engine's own factory took (a data table) is a problem naming the class."""
+        reports = gameplay_reports()
+        reports[0]["gameplay"] = {"path": "/Game/GameplayCheck/district_gameplay", "class": "DataTable"}
+        step = self.judged(reports)
+        self.assertTrue(step.problems)
+        self.assertIn("DataTable", step.problems[0])
+
+    def test_a_farther_marker(self) -> None:
+        """An answer that is not the file's nearest is a problem naming the query and both distances."""
+        answers = [gameplay_answer(found) for found in GAMEPLAY_NEAREST]
+        answers[0] = gameplay_answer(("ledges", 1))
+        step = self.judged(gameplay_reports(queries={"step": "queries", "answers": answers}))
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("ledge query 0", step.problems[0])
+        self.assertIn("Roof", step.problems[0])
+
+    def test_an_answer_not_in_the_file(self) -> None:
+        """An answer at the right distance but no marker of the file's is a problem too."""
+        answers = [gameplay_answer(found) for found in GAMEPLAY_NEAREST]
+        answers[4] = {"position": [500.0, 0.0, 680.0]}  # 40 cm above the query, as the nearest is below it
+        step = self.judged(gameplay_reports(queries={"step": "queries", "answers": answers}))
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("grapple query 4", step.problems[0])
+
+    def test_found_where_nothing_is_in_reach(self) -> None:
+        answers = [gameplay_answer(found) for found in GAMEPLAY_NEAREST]
+        answers[7] = gameplay_answer(("vaults", 0))
+        step = self.judged(gameplay_reports(queries={"step": "queries", "answers": answers}))
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("vault query 7", step.problems[0])
+        self.assertIn("nothing", step.problems[0])
+
+    def test_answers_missing(self) -> None:
+        step = self.judged(gameplay_reports(queries={"step": "queries", "answers": []}))
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("0 answers to 9 queries", step.problems[0])
+        step = self.judged(gameplay_reports(queries=None, vehicle=None))
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("reported ['imported']", step.problems[0])
+
+    def test_vehicle_asset_not_the_files(self) -> None:
+        reports = gameplay_reports()
+        reports[0]["vehicle"]["wheels"][2] = {**reports[0]["vehicle"]["wheels"][2], "radius": 30.0}
+        reports[0]["vehicle"]["center_of_mass"] = [0.0, 5.0, 61.0]
+        step = self.judged(reports)
+        self.assertEqual(len(step.problems), 2, step.problems)
+        self.assertIn("wheel 2", step.problems[0])
+        self.assertIn("center_of_mass", step.problems[1])
+
+    def test_vehicle_set_up_wrong(self) -> None:
+        """The component's setups must be the file's wheel bones in order, each a UAgentVehicleWheel,
+        its mass the file's (as a float) and its centre of mass override on at the file's."""
+        setups = [{"bone": wheel["bone"], "class": "AgentVehicleWheel"} for wheel in VEHICLE_FILE["wheels"]]
+        cases: list[tuple[dict[str, Any], str]] = [
+            ({"applied": False}, "apply_to"),
+            ({"setups": setups[::-1]}, "wheel_RR"),
+            ({"setups": [*setups[:3], {"bone": "wheel_RR", "class": "ChaosVehicleWheel"}]}, "ChaosVehicleWheel"),
+            ({"mass": 1500.0}, "mass"),
+            ({"override": False}, "override"),
+            ({"center_of_mass": [0.0, 5.0, -90.0]}, "center_of_mass"),
+        ]
+        for change, words in cases:
+            with self.subTest(change=change):
+                vehicle = {**gameplay_reports()[2], **change}
+                step = self.judged(gameplay_reports(vehicle=vehicle))
+                self.assertEqual(len(step.problems), 1, step.problems)
+                self.assertIn(words, step.problems[0])
+
+    def test_the_check_failed(self) -> None:
+        """The script's own error is a problem with its words."""
+        step = self.judged([*gameplay_reports(), {"step": "import", "ok": False, "error": "RuntimeError: no folder"}])
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("no folder", step.problems[0])
 
 
 class PluginTestsTest(unittest.TestCase):
