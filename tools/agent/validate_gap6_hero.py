@@ -104,8 +104,9 @@ HEAD_TOP = 75
 AXIS = 424.5
 BUDGET = 300
 TOP_K = 4
-#: The parts polished, in order: on the body, the garments and the hair.
-POLISH: tuple[str, ...] = ("head", "torso", "foot_L", "skirt", "hair_back")
+#: The parts polished, in order: on the body, the garments and the hair. The face, not the head:
+#: the hair covers the skull, and the face is what the critic looks at.
+POLISH: tuple[str, ...] = ("face", "torso", "foot_L", "skirt", "hair_back")
 #: The final hero's parts the defect benchmark breaks.
 BENCH_PARTS: tuple[str, ...] = ("head", "torso", "skirt")
 MAX_TRIES = 3

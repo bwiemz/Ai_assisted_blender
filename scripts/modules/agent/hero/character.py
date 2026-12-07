@@ -261,7 +261,7 @@ def base_character(*, name: str = "Hero", height: float = 1.65) -> dict[str, Any
     """
     Build the hero base character: :func:`agent.hero.base.load`'s body and head joined at the
     neck (:func:`agent.hero.base.join_neck`; both inputs removed), its feet at z = 0 and scaled
-    to ``height``, with:
+    to ``height``, shaded smooth (the bundled head is flat), with:
 
     - ``agent_landmarks``: the face template's landmarks and :data:`BODY_LANDMARKS`, from
       ``landmarks.json``;
@@ -315,6 +315,9 @@ def base_character(*, name: str = "Hero", height: float = 1.65) -> dict[str, Any
         co = _co(mesh)
         low, high = float(co[:, 2].min()), float(co[:, 2].max())
         mesh.transform(Matrix.Scale(tall / (high - low), 4) @ Matrix.Translation((0.0, 0.0, -low)), shape_keys=True)
+        # The bundled head is shaded flat, the body smooth: the head's faces would show as facets
+        # wherever the face's normals do not reach.
+        mesh.polygons.foreach_set("use_smooth", np.ones(len(mesh.polygons), dtype=bool))
         obj["agent_landmarks"] = marks
         armature = build_rig(markers_from_mesh(obj), name=f"{obj.name}_rig")
         _ = bind(obj, armature)
@@ -419,7 +422,10 @@ def _rest_angle(bones: bpy.types.ArmatureBones, joint: str, bone: str, side: str
 
 
 def _face_faces(obj: bpy.types.Object, marks: dict[str, int]) -> list[int]:
-    """The head's faces in front of its ears and jaw, from below the chin to the forehead."""
+    """
+    The head's faces in front of its ears and jaw, from below the chin to the forehead: from parts
+    ``head`` and ``neck``, as the skin gives the lips and chin to the neck's bones.
+    """
     mesh = cast(bpy.types.Mesh, obj.data)
     co = _co(mesh)
     centres = np.zeros(len(mesh.polygons) * 3)
@@ -430,7 +436,7 @@ def _face_faces(obj: bpy.types.Object, marks: dict[str, int]) -> list[int]:
     top = float(co[marks["forehead"], 2])
     from ..parts import faces_of
 
-    head = faces_of(obj, "head")
+    head = np.union1d(faces_of(obj, "head"), faces_of(obj, "neck"))
     keep = (centres[head, 1] < plane) & (centres[head, 2] > chin - 0.5 * (mouth - chin)) & (centres[head, 2] < top)
     return cast(list[int], head[keep].tolist())
 

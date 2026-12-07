@@ -149,6 +149,47 @@ class HeroCharacterTest(unittest.TestCase):
         self.assertEqual(cast(Any, obj["agent_hero"]).to_dict(), {"topology": self.built["topology"]})
         self.assertEqual(len(cast(str, self.built["topology"])), 64)
 
+    def test_face_part_holds_the_mouth_and_chin(self) -> None:
+        """The face runs from below the chin to the forehead: every face around the mouth, chin,
+        nose and eyes is in part ``face``, whichever bone the skin gave it."""
+        obj, mesh = self.obj, mesh_of(self.obj)
+        marks = cast(dict[str, int], self.built["landmarks"])
+        face = parts.mask(obj, "face")
+        names = parts.names(obj)
+        ids = np.zeros(len(mesh.polygons), dtype=np.int64)
+        for number, name in names.items():
+            ids[parts.mask(obj, name)] = number
+        corner_verts = np.zeros(len(mesh.loops), dtype=np.int64)
+        mesh.loops.foreach_get("vertex_index", corner_verts)
+        totals = np.zeros(len(mesh.polygons), dtype=np.int64)
+        mesh.polygons.foreach_get("loop_total", totals)
+        face_of_corner = np.repeat(np.arange(len(mesh.polygons)), totals)
+        # Not the forehead's landmark: the face's top edge runs through it.
+        for mark in ("chin", "lip_top", "lip_bottom", "mouth_corner_L", "mouth_corner_R", "nose_tip", "eye_inner_L",
+                     "eye_outer_R"):
+            with self.subTest(landmark=mark):
+                around = np.unique(face_of_corner[corner_verts == marks[mark]])
+                self.assertGreater(len(around), 0)
+                self.assertTrue(face[around].all(), sorted({names[int(i)] for i in ids[around]}))
+
+    def test_shaded_smooth(self) -> None:
+        """The whole base is shaded smooth, the bundled head (flat) too: every face, and one normal
+        for all corners at the crown, an ear's top, the chin and the jaw's angle."""
+        mesh = mesh_of(self.obj)
+        smooth = np.zeros(len(mesh.polygons), dtype=bool)
+        mesh.polygons.foreach_get("use_smooth", smooth)
+        self.assertEqual(int((~smooth).sum()), 0)
+        corner_verts = np.zeros(len(mesh.loops), dtype=np.int64)
+        mesh.loops.foreach_get("vertex_index", corner_verts)
+        normals = np.zeros(len(mesh.loops) * 3)
+        mesh.corner_normals.foreach_get("vector", normals)
+        normals = normals.reshape(-1, 3)
+        marks = cast(dict[str, int], self.built["landmarks"])
+        for mark in ("crown", "ear_top_L", "chin", "jaw_angle_L"):
+            with self.subTest(landmark=mark):
+                at = normals[corner_verts == marks[mark]]
+                self.assertLess(float(np.linalg.norm(at - at.mean(axis=0), axis=1).max()), 1e-3)
+
     def test_face_loops(self) -> None:
         """Around each eye and the mouth at least 3 concentric loops, and no 5+ pole inside the eye
         loops; a mesh without the landmarks is refused."""
