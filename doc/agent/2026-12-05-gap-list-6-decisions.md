@@ -185,3 +185,37 @@ The pelvis follows the source's motion times the legs' ratio:
 - `affect_ik_vertical` (how much the op's change moves the IK goals, 0 by default) gave 0.0 % either way, with the feet within 1 cm of each other. It keeps Unreal's default.
 - A skeleton with no leg chains, or with a pelvis or leg shorter than 1 cm, keeps Unreal's own scaling. The record's `pelvis` is then None.
 - The lengths and heights come from the Skeleton asset's reference pose, which a fresh import makes the mesh's (see fresh asset names, above).
+
+### Task 160 (G65b): A locomotion Anim Blueprint and a motion-matching database
+
+| Value | What 5.9's Python reaches | Used |
+|---|---|---|
+| The locomotion Anim Blueprint | `AnimBlueprintFactory` makes one, but Python can neither add nodes to its AnimGraph nor wire them (Task 158): `BlueprintEditorLibrary`'s 143 functions link no pins. A state machine, its states and its transitions are editor graph nodes with graphs of their own. | C++, as the plan names it: `UAgentAnimGraphLibrary::MakeLocomotionBlueprint`, with `ReadLocomotion` and `PlayLocomotion` to read and play it. |
+| PoseSearch from Python | With the plugin enabled, Python sees 89 PoseSearch names (classes, structs, factories, libraries). | — |
+| The schema and the database | `PoseSearchSchemaFactory` and `PoseSearchDatabaseFactory` return None from `create_asset`: their `TargetSkeleton` and `TargetSchema` are plain `UPROPERTY()`s a dialog sets in `ConfigureProperties`. A database's animations (`DatabaseAnimationAssets`) are a plain `UPROPERTY()`, and `AddAnimationAsset` is C++ only. | C++: `UAgentMotionMatchingLibrary::MakeMotionDatabase`. |
+| Building the index | `FAsyncPoseSearchDatabasesManagement::RequestAsyncBuildIndex(database, NewRequest \| WaitForCompletion)`, C++ only. | C++. |
+| Searching | `UPoseSearchLibrary::MotionMatch` (Blueprint-callable) needs an anim instance with a pose history collector. `UPoseSearchDatabase::Search(FSearchContext&)` takes any `IPoseHistory`; an `FArchivedPoseHistory` filled with a clip's component-space poses works. C++ only. | C++: `MatchPose`. |
+
+The engine's PoseSearch is of an older build:
+- The engine's PoseSearch, Chooser, AnimationWarping and BlendStack binaries carry BuildId 41100368; the engine's is c9088317. The editor skips them ("Skipping out-of-date modules"), then cannot load ChooserUncooked and quits.
+- Rebuilding them in `~/UE5.9-src` is off limits. A project plugin wins over a disabled engine plugin of the same name, so `ue.make_project` copies into the project each engine plugin its plugins need, directly or not, whose BuildId is not the engine's (`ue.stale_engine_plugins`); the project's build builds them. The first build takes several minutes. Rebuilding those four in the engine would make the copies unnecessary.
+
+Motion matching is a plugin of its own, `BlenderAgentMotionMatching` (an editor module that needs PoseSearch). In `BlenderAgentRuntime` it would make every project importing springs enable PoseSearch and the six plugins it needs.
+
+The locomotion Anim Blueprint:
+- `ABP_<name>_Locomotion` (name: the skeleton's, without `SK_` and `_Skeleton`) beside the skeleton, for it.
+- A `Speed` variable (a float, cm/s) for game code to set.
+- Its AnimGraph's Output Pose is a state machine `Locomotion`: Idle, Walk and Run, each a sequence player of its clip (looping); the entry goes to Idle.
+- Its transitions: Idle to Walk when `Speed > 10`, back when `Speed < 10`; Walk to Run when `Speed > 300`, back when `Speed < 300` (Kismet's `Greater_DoubleDouble` and `Less_DoubleDouble` on the variable and a threshold); each a 0.2 s cross-fade.
+- Made again, it is rebuilt in place: its AnimGraph cleared but for the Output Pose, its `Speed` kept.
+- `PlayLocomotion` plays it from rest on a preview component of the mesh for a second at each speed and reads the machine's state: at 0 and 9 cm/s Idle, at 11 and 299 Walk, at 301 and 1000 Run.
+
+The motion-matching database:
+- `PSS_<name>`, its schema: 30 samples a second; each foot's place and velocity now; the pelvis's place 0.4 s and 0.2 s before and now, and its velocity.
+- The plan's "pelvis trajectory" is the pelvis's path, past only. A bone channel at a later time cannot be built from a pose history (a query knows only the past). PoseSearch's own trajectory channel reads where the character moves (root motion), and in-place clips have none.
+- Each channel's query comes from the character's pose (`UseCharacterPose`), not from the pose playing.
+- `PSD_<name>`, its database: the clips, searched by brute force (exact; the default PCA KD-tree is approximate, and these databases are small).
+- Made again, both are rebuilt in place: the schema's skeletons and channels emptied (they are private: through their reflected properties), the database's animations removed and added again.
+- `MatchPose` builds a query as motion matching builds one from a character's pose history: the clip's component-space poses over the 0.5 s up to the time (a looping clip wrapped), the character standing still. It returns the pose found, its clip, time and cost.
+
+`anim.setup(..., locomotion={"Idle": <action>, "Walk": <action>, "Run": <action>})` names each state's action. Each state plays the action's retargeted copy if the setup made one, else the target's own import of it. An action that neither the source's nor the target's export holds is refused before Unreal starts.

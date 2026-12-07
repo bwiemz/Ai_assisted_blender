@@ -2534,3 +2534,44 @@ Each of the five runs before it found a problem:
 5. **The pelvis path was off by 55 %.** The IK solver dragged the pelvis toward the stretched feet, and Unreal's pelvis op scales by pelvis heights, not legs. Probe 5 found the fix: the solver's root pinned to its input, and the pelvis op scaled by the legs. The decisions document gives the details.
 
 The full record is `anim.json`, in `<out>/anim/lyra_unit/`.
+
+## A locomotion Anim Blueprint and a motion-matching database (Task 160)
+
+```bash
+python3 tools/agent/validate_gap6_ue.py --only anim --out ~/BlenderAgent/bench-out/gap6_ue_anim
+```
+
+The anim case now has four steps:
+
+- **Export.** As in Task 159, but the mannequin carries three clips: an IDLE (`motion.template`), a WALK and a RUN (`motion.locomotion`).
+- **Build.** AgentCheck is built with `BlenderAgentRuntime` and `BlenderAgentMotionMatching`. The engine's PoseSearch, Chooser, AnimationWarping and BlendStack are of an older build, so `ue.make_project` copies them into the project, and this build builds them there. The first build of a fresh project takes several minutes.
+- **Tests.** Every BlenderAgent automation test runs: the 14 `PLUGIN_TESTS`, the same list the roundtrip and cloth cases run. Each must succeed, and no other may run. Two are new:
+  - `AnimGraph.Locomotion` makes the locomotion blueprint for a fixture skeleton, reads it back, plays it at six speeds and makes it again in place. It also checks the refusals: no skeleton, wrong states, a missing clip, a clip of another skeleton.
+  - `MotionMatching.Database` makes a database of three fixture clips (idle, walk and run, the feet striding 0, 25 and 50 cm), reads it back and queries it. Each clip's pose at a time finds that clip within 0.1 s. A clip of another skeleton, or a time past the clip's end, finds nothing. Made again, the database is the same.
+- **Setup.** `anim.setup(..., locomotion={"Idle": "Idle", "Walk": "Walk", "Run": "Run"})` does what Task 159's did. Then it makes `ABP_AnimLyra_Locomotion`, `PSS_AnimLyra` and `PSD_AnimLyra` from the retargeted clips.
+
+Task 159's five conditions still hold. The setup must also meet these:
+
+- The blueprint compiles. Its state machine `Locomotion` has the states Idle, Walk and Run, and each plays its own clip.
+- Its four transitions are `Speed > 10`, `Speed < 10`, `Speed > 300` and `Speed < 300`, each a 0.2 s blend.
+- Played from rest for a second at each speed, it ends in the state `anim.state_at` gives for that speed.
+- The schema has the expected eight channels. The database is built, holds poses, and holds exactly the three clips.
+- The walk's first pose finds a pose of the walk.
+
+The seventh run, on 2026-12-07, passed all four steps:
+- Times: the export took 2.6 s, the build 26.2 s (the copies were already built), the tests 15.5 s and the setup 29.2 s.
+- All 14 plugin tests succeeded.
+- No engine file and no Blender config file was written.
+
+| | Lyra, from the mannequin's three clips |
+|---|---|
+| Blueprint | `ABP_AnimLyra_Locomotion`, compiled; its machine `Locomotion` plays the retargeted `A_Idle`, `A_Walk` and `A_Run` |
+| Transitions | Idle→Walk `Speed > 10`, Walk→Idle `Speed < 10`, Walk→Run `Speed > 300`, Run→Walk `Speed < 300`; each 0.2 s |
+| Played | at 0 and 9 cm/s Idle, at 11 and 299 Walk, at 301 and 1000 Run |
+| Schema | `PSS_AnimLyra`: the place and velocity of `foot_l` and `foot_r`; the place of `pelvis` 0.4 s and 0.2 s before and now, and its velocity |
+| Database | `PSD_AnimLyra`: 149 poses of the three clips, built |
+| Queries | each clip's first pose found itself, at 0.0 s: Idle at pose 0, Walk at 112, Run at 136, costs 9e-9 to 7e-8 |
+
+The run also found a fault from Task 158. The roundtrip case checks that the build ran exactly its list of tests, and that list lacked Task 158's `Cloth.*` and `AnimGraph.PostProcess` tests, so the case would have failed. All three cases now share `PLUGIN_TESTS`. `test_validate_gap6_ue` holds that list to the tests the plugins' sources declare.
+
+The full record is `anim.json`, in `<out>/anim/lyra_unit/`: its `locomotion` and `motion` entries.

@@ -8,7 +8,9 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+class UAnimSequence;
 class USkeletalMesh;
+class USkeleton;
 
 namespace AgentTest
 {
@@ -35,6 +37,13 @@ TArray<FVector> HairPoints();
 
 /** The Tiny slot's points, in centimetres. */
 TArray<FVector> TinyPoints();
+
+/**
+ * A looping 1 s animation of Skeleton (a skeleton MakeSkinnedMesh made) at 30 frames a second, named Name in a new
+ * package beside Skeleton's: hair_tip swings Swing cm along +X and back (Swing * sin(2 pi t) from its rest), every
+ * other bone at rest.
+ */
+UAnimSequence* MakeClip(USkeleton* Skeleton, const FString& Name, double Swing);
 } // namespace AgentTest
 
 #endif

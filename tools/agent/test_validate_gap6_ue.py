@@ -9,13 +9,17 @@ no Blender or Unreal. Run with any Python 3.11+ that has numpy::
     python3 tools/agent/test_validate_gap6_ue.py
 """
 
+import re
 import unittest
+from pathlib import Path
 from typing import Any
 
 from validate_gap5_ue import Step  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
 from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
     ANIM_ACTION,
+    ANIM_CHECKS,
     HAIR_MOTION,
+    PLUGIN_TESTS,
     POLISH_ON,
     POLISH_OPS,
     POLISH_VIEWS,
@@ -385,7 +389,8 @@ def anim_setup(**changes: Any) -> dict[str, Any]:
         ("ik_rig", "valid", "valid"), ("source_ik_rig", "valid", "valid"), ("retargeter", "ready", "ready"),
         ("clips", 1, "at least 1"), ("clip.Walk.retargeted", "RETARGETED", "RETARGETED"), ("clip.Walk.frames", 31, 31),
         ("clip.Walk.pelvis_path", 0.012, 0.05), ("clip.Walk.feet", 0, 0), ("control_rig.compiled", True, True),
-        ("control_rig.rest", 0.0, 0.01), ("control_rig.ik.LeftLeg", 0.002, 0.1))]
+        ("control_rig.rest", 0.0, 0.01), ("control_rig.ik.LeftLeg", 0.002, 0.1),
+        *((name, True, True) for name in ANIM_CHECKS))]
     found: dict[str, Any] = {
         "passed": True, "name": "Lyra", "source": "Mannequin", "checks": checks,
         "clips": [{"action": "Walk", "path": "/Game/Lyra/Animations/Mannequin/A_Walk.A_Walk", "status": "RETARGETED",
@@ -408,7 +413,7 @@ class AnimTest(unittest.TestCase):
         self.assertEqual(step.problems, [])
         self.assertEqual(step.found["assets"]["retargeter"], "/Game/Lyra/RTG_Mannequin_to_Lyra.RTG_Mannequin_to_Lyra")
         self.assertEqual(step.found["clips"][0]["pelvis"]["share"], 0.012)
-        self.assertEqual(len(step.found["checks"]), 11)
+        self.assertEqual(len(step.found["checks"]), 11 + len(ANIM_CHECKS))
 
     def test_each_failed_check_is_a_problem(self) -> None:
         """A failed check (the pelvis off its path, a foot collapsed) is a problem naming it and its value."""
@@ -432,6 +437,28 @@ class AnimTest(unittest.TestCase):
                 judge_anim(step, anim_setup(clips=[clip]), ANIM_ACTION)
                 self.assertEqual(len(step.problems), 1, step.problems)
                 self.assertIn(ANIM_ACTION, step.problems[0])
+
+    def test_locomotion_checks_missing(self) -> None:
+        """A setup with no locomotion or motion-matching checks (run without ``locomotion``) is a
+        problem naming the missing ones."""
+        found = anim_setup()
+        found["checks"] = [c for c in found["checks"] if not c["name"].startswith(("locomotion.", "motion."))]
+        step = Step("setup")
+        judge_anim(step, found, ANIM_ACTION)
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("locomotion.play", step.problems[0])
+
+
+class PluginTestsTest(unittest.TestCase):
+    def test_every_plugin_test_is_expected(self) -> None:
+        """The cases expect exactly the automation tests the plugins' C++ declares: a test added
+        to a plugin must be added to ``PLUGIN_TESTS``, or every case's exact-set check fails."""
+        plugins = Path(__file__).resolve().parent / "unreal" / "Plugins"
+        declared = {name for source in plugins.rglob("*.cpp")
+                    for name in re.findall(r'AUTOMATION_TEST\(\s*\w+\s*,\s*"BlenderAgent\.([^"]+)"',
+                                           source.read_text(encoding="utf-8"))}
+        self.assertTrue(declared)
+        self.assertEqual(sorted(PLUGIN_TESTS), sorted(declared))
 
 
 if __name__ == "__main__":

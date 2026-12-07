@@ -20,6 +20,13 @@ build, from its ``<name>.chains.json`` (``agent.rig.export_chains``), in its fol
   (``<bone>_ik``), a pole control (``<bone>_pole``, out from its middle bone the way the limb
   bends) and a 0-1 blend control (``<chain>_IK``, 0: FK); Forward Solve sets every bone to its FK
   control, then solves each limb's two-bone IK toward its IK control, weighted by its blend.
+- with ``locomotion`` (each of Idle, Walk and Run mapped to an action), of those clips (each
+  action's retargeted copy, else the export's own import of it): ``ABP_<name>_Locomotion``
+  (``AgentAnimGraphLibrary.MakeLocomotionBlueprint``: a Locomotion state machine Idle, Walk, Run
+  on a Speed variable, compiled), played from rest at each of ``SPEEDS``; and ``PSS_<name>`` and
+  ``PSD_<name>`` (``AgentMotionMatchingLibrary.MakeMotionDatabase``: a schema of the feet's
+  places and velocities and the pelvis's path, a database of the clips, its index built), searched
+  with each clip's first pose (``MatchPose``).
 
 Each asset is made again when an earlier setup made it, and saved: the IK rigs and retargeter in
 place (their chains, goals, solvers and ops replaced); the Control Rig deleted and made anew, as
@@ -27,7 +34,8 @@ place (their chains, goals, solvers and ops replaced); the Control Rig deleted a
 
 Arguments (``AGENT_UE_ARG_<NAME>``): ``script``, ``manifest`` and ``chains`` (the export's import
 script, manifest and chains file); ``source_script``, ``source_manifest`` and ``source_chains``
-(the export retargeted from; none: no retargeting); ``out`` (the JSON this writes).
+(the export retargeted from; none: no retargeting); ``locomotion`` (JSON: state to action; none:
+no locomotion); ``out`` (the JSON this writes).
 
 ``out`` gets (format ``AGENT_ANIM``): ``name``, ``source``; ``ik_rig`` and ``source_ik_rig``
 (``path``, ``root``, ``root_behavior``, ``chains``, ``goals``, ``valid``, ``errors``, ``warnings``:
@@ -38,7 +46,12 @@ source animation: ``action``, ``source``, ``path`` (the retargeted copy, or None
 ``reason``, and ``source_pose`` and ``pose``: ``sample``'s); ``legs`` (each leg chain's
 ``start``, ``mid`` and ``end``, the source's and the target's); ``control_rig`` (``path``,
 ``fk_controls``, ``ik_controls``, ``pole_controls``, ``blend_controls``, ``nodes``, ``compiled``,
-and ``check``: ``check_control_rig``'s). A failure writes ``error`` instead, and raises: the
+and ``check``: ``check_control_rig``'s); ``locomotion`` (None without it: ``path``, ``machine``,
+``states``, ``clips`` (each state's sequence player's), ``wanted`` (the clip each state was given),
+``transitions`` (``from``, ``to``, ``rule``, ``blend``), ``compiled``, ``play`` (``speeds`` and the
+``states`` reached)); ``motion`` (None without it: ``path``, ``schema``, ``pelvis``, ``feet``,
+``channels``, ``clips``, ``poses``, ``built``, ``matches`` (per state: the query's ``clip`` and
+``time``, the pose ``found`` (its clip), ``found_time``, ``cost`` and ``pose``)). A failure writes ``error`` instead, and raises: the
 runner quits with exit code 1.
 """
 
@@ -72,6 +85,9 @@ CONSTRUCTION = "Construction"
 PELVIS_OP = "IKRetargetPelvisMotionController"
 #: The least pelvis height and leg length (cm) the pelvis op is scaled by.
 MIN_LENGTH = 1.0
+#: Speeds (cm/s) the locomotion Anim Blueprint is played at from rest, and the seconds of each play.
+SPEEDS = (0.0, 9.0, 11.0, 299.0, 301.0, 1000.0)
+PLAY_SECONDS = 1.0
 
 
 def report(**values):
@@ -604,6 +620,79 @@ def check_control_rig(bp, limbs, fk, axes):
     return result
 
 
+def locomotion_clips(states, retargeted, own):
+    """Each state's clip path: its action's retargeted copy (``retarget_clips``' records), else
+    the export's own import of it (``source_clips``' pairs)."""
+    copies = {r["action"]: r["path"] for r in retargeted if r.get("path")}
+    imports = {action: path for action, path in own if path}
+    found = {}
+    for state, action in states.items():
+        path = copies.get(action) or imports.get(action)
+        if not path:
+            raise RuntimeError(f"locomotion: no clip of {action!r} (for {state}) was retargeted or imported")
+        found[state] = path
+    return found
+
+
+def motion_bones(chains):
+    """The bones the motion-matching schema matches: the chains' root (the pelvis), and each leg
+    chain's end (the feet)."""
+    _, legs = chain_bones(chains)
+    if not legs:
+        raise RuntimeError("motion matching needs the feet: the chains have no leg (a limb chain named ...Leg)")
+    return chains["root"], [leg["end"] for leg in legs]
+
+
+def _sequences(clips):
+    """``clips``' paths loaded, by state."""
+    loaded = {state: unreal.load_asset(path) for state, path in clips.items()}
+    missing = [clips[state] for state, seq in loaded.items() if not isinstance(seq, unreal.AnimSequence)]
+    if missing:
+        raise RuntimeError(f"locomotion: no animation sequence at {missing[0]}")
+    return loaded
+
+
+def make_locomotion(mesh, clips):
+    """``ABP_<name>_Locomotion`` made (``AgentAnimGraphLibrary.MakeLocomotionBlueprint``) of
+    ``clips`` (path by state), saved, read back and played from rest at each of ``SPEEDS``: its
+    record (module notes)."""
+    sequences = _sequences(clips)
+    library = unreal.AgentAnimGraphLibrary
+    blueprint = library.make_locomotion_blueprint(mesh.skeleton, sequences)
+    if blueprint is None:
+        raise RuntimeError("Unreal made no locomotion Anim Blueprint (LogAgentAnimGraph's warning says why)")
+    save(blueprint)
+    read = library.read_locomotion(blueprint)
+    reached = library.play_locomotion(mesh, blueprint, list(SPEEDS), PLAY_SECONDS)
+    return {"path": blueprint.get_path_name(), "machine": str(read.machine), "states": [str(s) for s in read.states],
+            "clips": [str(c) for c in read.clips], "wanted": {s: q.get_path_name() for s, q in sequences.items()},
+            "transitions": [{"from": str(x.from_state), "to": str(x.to_state), "rule": str(x.rule), "blend": x.blend}
+                            for x in read.transitions],
+            "compiled": bool(read.compiled), "play": {"speeds": list(SPEEDS), "states": [str(s) for s in reached]}}
+
+
+def make_motion(mesh, chains, clips):
+    """``PSS_<name>`` and ``PSD_<name>`` made (``AgentMotionMatchingLibrary.MakeMotionDatabase``)
+    of ``clips`` (path by state) on the pelvis and feet (``motion_bones``), saved, read back, and
+    searched with each clip's first pose: their record (module notes)."""
+    pelvis, feet = motion_bones(chains)
+    sequences = _sequences(clips)
+    library = unreal.AgentMotionMatchingLibrary
+    database = library.make_motion_database(mesh.skeleton, list(sequences.values()), pelvis, feet)
+    if database is None:
+        raise RuntimeError("Unreal made no motion-matching database (LogAgentMotionMatching's warning says why)")
+    save(database.get_editor_property("schema"), database)
+    read = library.read_motion_database(database)
+    matches = []
+    for state, sequence in sequences.items():
+        match = library.match_pose(database, sequence, 0.0)
+        matches.append({"state": state, "clip": sequence.get_path_name(), "time": 0.0, "found": str(match.clip) or None,
+                        "found_time": match.time, "cost": match.cost, "pose": match.pose})
+    return {"path": database.get_path_name(), "schema": str(read.schema), "pelvis": pelvis, "feet": feet,
+            "channels": [str(c) for c in read.channels], "clips": [str(c) for c in read.clips], "poses": read.poses,
+            "built": bool(read.built), "matches": matches}
+
+
 def chain_bones(chains):
     """The bones ``sample`` reads: the root, and each leg's start, middle and end."""
     legs = [item for item in chains["chains"] if item.get("kind") == "limb" and "Leg" in item["name"]]
@@ -619,7 +708,7 @@ def main(out):
     manifest, destination, mesh = imported(script, manifest_file)
     name = manifest["name"]
     record = {"format": ANIM_FORMAT, "version": 1, "name": name, "source": None, "source_ik_rig": None,
-              "retargeter": None, "clips": [], "legs": None}
+              "retargeter": None, "clips": [], "legs": None, "locomotion": None, "motion": None}
     record["ik_rig"], rig = make_ik_rig(destination, name, mesh, chains)
     source_script = argument("source_script")
     if source_script:
@@ -638,6 +727,11 @@ def main(out):
                                          (manifest, destination, mesh), rtg, (source_bones, target_bones))
     front = manifest.get("axes", {}).get("front", [0.0, 1.0, 0.0])
     record["control_rig"], _ = make_control_rig(destination, name, mesh, chains, front)
+    states = argument("locomotion")
+    if states:
+        clips = locomotion_clips(json.loads(states), record["clips"], source_clips(manifest, destination))
+        record["locomotion"] = make_locomotion(mesh, clips)
+        record["motion"] = make_motion(mesh, chains, clips)
     Path(out).write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
     report(step="anim", ok=True)
 

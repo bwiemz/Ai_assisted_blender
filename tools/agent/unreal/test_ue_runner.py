@@ -178,6 +178,51 @@ class UERunnerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "a C# name"):
                 _ = ue.make_project(Path(root) / "Agent Check", plugins=("Springy",))
 
+    def test_stale_engine_plugins_are_built_in_the_project(self) -> None:
+        # An engine plugin ours needs, all the way down, whose binaries are of another engine build
+        # (or of none) will not load, and building it would write the engine: it is copied into the
+        # project (Unreal favours a project plugin over the engine's of that name) and built there.
+        with tempfile.TemporaryDirectory() as root:
+            engine = Path(root) / "UE" / "Engine"
+
+            def plugin(folder: Path, needs: tuple[str, ...], build: str | None) -> None:
+                (folder / "Source" / folder.name).mkdir(parents=True, exist_ok=True)
+                (folder / "Source" / folder.name / f"{folder.name}.cpp").write_text("int x;")
+                (folder / f"{folder.name}.uplugin").write_text(json.dumps(
+                    {"Plugins": [{"Name": n, "Enabled": True} for n in needs] + [{"Name": "Off", "Enabled": False}]}))
+                if build is not None:
+                    (folder / "Binaries" / "Linux").mkdir(parents=True, exist_ok=True)
+                    (folder / "Binaries" / "Linux" / "UnrealEditor.modules").write_text(json.dumps({"BuildId": build}))
+                    (folder / "Binaries" / "Linux" / f"libUnrealEditor-{folder.name}.so").write_text("built")
+
+            (engine / "Binaries" / "Linux").mkdir(parents=True)
+            (engine / "Binaries" / "Linux" / "UnrealEditor.modules").write_text(json.dumps({"BuildId": "now"}))
+            plugin(engine / "Plugins" / "Animation" / "Posey", ("Choosy", "Fresh"), "old")
+            plugin(engine / "Plugins" / "Choosy", ("Unbuilt",), "old")
+            plugin(engine / "Plugins" / "Fresh", ("Deep",), "now")
+            plugin(engine / "Plugins" / "Deep", (), "old")
+            plugin(engine / "Plugins" / "Unbuilt", (), None)
+            plugin(engine / "Plugins" / "Off", (), "old")
+            plugin(Path(root) / "Plugins" / "Springy", ("Posey", "Missing"), None)
+            with (mock.patch.object(ue, "PLUGINS", Path(root) / "Plugins"),
+                  mock.patch.object(ue, "engine_root", return_value=engine.parent)):
+                project = ue.make_project(Path(root) / "AgentCheck", plugins=("Springy",))
+                copies = project.parent / "Plugins"
+                self.assertEqual(sorted(p.name for p in copies.iterdir()),
+                                 ["Choosy", "Deep", "Posey", "Springy", "Unbuilt"])
+                self.assertEqual((copies / "Posey" / "Source" / "Posey" / "Posey.cpp").read_text(), "int x;")
+                self.assertTrue((copies / "Posey" / "Posey.uplugin").is_file())
+                self.assertFalse((copies / "Posey" / "Binaries").exists())  # built in the project
+                enabled = {p["Name"] for p in json.loads(project.read_text())["Plugins"]}
+                self.assertEqual(enabled, {"PythonScriptPlugin", "EditorScriptingUtilities", "Springy"})
+                # Once the engine's own are of its build, nothing more is copied.
+                for name in ("Animation/Posey", "Choosy", "Deep", "Unbuilt"):
+                    plugin(engine / "Plugins" / name, (), "now")
+                self.assertEqual(ue.stale_engine_plugins(("Springy",)), [])
+            with (mock.patch.object(ue, "PLUGINS", Path(root) / "Plugins"),
+                  mock.patch.object(ue, "engine_root", return_value=Path(root) / "Nowhere")):
+                self.assertEqual(ue.stale_engine_plugins(("Springy",)), [])  # no engine there: none
+
     def test_a_changed_plugin_file_is_newer_than_the_last_build(self) -> None:
         # UBT rebuilds what is newer than its build: a changed file copied in from a worktree made
         # before that build must not keep the worktree's older time.

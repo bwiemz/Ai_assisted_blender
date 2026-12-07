@@ -6,11 +6,15 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "Animation/AnimData/IAnimationDataController.h"
+#include "Animation/AnimSequence.h"
 #include "Animation/Skeleton.h"
 #include "BoneWeights.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAssetCommon.h"
+#include "Misc/FrameRate.h"
 #include "Misc/Guid.h"
+#include "Misc/PackageName.h"
 #include "ReferenceSkeleton.h"
 #include "SkeletalMeshAttributes.h"
 #include "SkinnedAssetCompiler.h"
@@ -140,6 +144,38 @@ USkeletalMesh* MakeSkinnedMesh(const FString& Name)
 	USkinnedAsset* const Built[] = {Mesh};
 	FSkinnedAssetCompilingManager::Get().FinishCompilation(Built);
 	return Mesh;
+}
+
+UAnimSequence* MakeClip(USkeleton* Skeleton, const FString& Name, double Swing)
+{
+	const FString Folder = FPackageName::GetLongPackagePath(Skeleton->GetOutermost()->GetName());
+	UAnimSequence* Clip = NewObject<UAnimSequence>(CreatePackage(*(Folder / Name)), *Name, RF_Public | RF_Standalone | RF_Transient);
+	Clip->SetSkeleton(Skeleton);
+	const FReferenceSkeleton& Bones = Skeleton->GetReferenceSkeleton();
+	const FName Tip = TEXT("hair_tip");
+	const FTransform Rest = Bones.GetRefBonePose()[Bones.FindBoneIndex(Tip)];
+	constexpr int32 Frames = 30;
+	IAnimationDataController& Controller = Clip->GetController();
+	Controller.OpenBracket(FText::FromString(TEXT("MakeClip")), false);
+	Controller.InitializeModel();
+	Controller.SetFrameRate(FFrameRate(Frames, 1), false);
+	Controller.SetNumberOfFrames(Frames, false);
+	Controller.AddBoneCurve(Tip, false);
+	TArray<FVector3f> Positions;
+	TArray<FQuat4f> Rotations;
+	TArray<FVector3f> Scales;
+	for (int32 Key = 0; Key <= Frames; ++Key)
+	{
+		const double Seconds = static_cast<double>(Key) / Frames;
+		Positions.Add(FVector3f(Rest.GetTranslation() + FVector(Swing * FMath::Sin(Seconds * UE_TWO_PI), 0.0, 0.0)));
+		Rotations.Add(FQuat4f(Rest.GetRotation()));
+		Scales.Add(FVector3f(Rest.GetScale3D()));
+	}
+	Controller.SetBoneTrackKeys(Tip, Positions, Rotations, Scales, false);
+	Controller.NotifyPopulated();
+	Controller.CloseBracket(false);
+	Clip->bLoop = true;
+	return Clip;
 }
 } // namespace AgentTest
 

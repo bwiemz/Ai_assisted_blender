@@ -92,6 +92,39 @@ def record(**changes: Any) -> dict[str, Any]:
     return data
 
 
+#: The retargeted clips the locomotion fixture plays, by state.
+CLIPS = {state: f"/Game/Lyra/Animations/Mannequin/A_{state}.A_{state}" for state in ("Idle", "Walk", "Run")}
+
+
+def locomotion(**changes: Any) -> dict[str, Any]:
+    """What ``anim_ue.py`` reads from Lyra's locomotion Anim Blueprint, made from ``CLIPS``."""
+    data: dict[str, Any] = {
+        "path": "/Game/Lyra/ABP_Lyra_Locomotion.ABP_Lyra_Locomotion", "machine": "Locomotion",
+        "states": ["Idle", "Walk", "Run"], "clips": list(CLIPS.values()), "wanted": dict(CLIPS), "compiled": True,
+        "transitions": [{"from": "Idle", "to": "Walk", "rule": "Speed > 10", "blend": 0.2},
+                        {"from": "Walk", "to": "Idle", "rule": "Speed < 10", "blend": 0.2},
+                        {"from": "Walk", "to": "Run", "rule": "Speed > 300", "blend": 0.2},
+                        {"from": "Run", "to": "Walk", "rule": "Speed < 300", "blend": 0.2}],
+        "play": {"speeds": [0.0, 9.0, 11.0, 299.0, 301.0, 1000.0],
+                 "states": ["Idle", "Idle", "Walk", "Walk", "Run", "Run"]}}
+    data.update(changes)
+    return data
+
+
+def motion(**changes: Any) -> dict[str, Any]:
+    """What ``anim_ue.py`` reads from Lyra's motion-matching database of ``CLIPS``."""
+    data: dict[str, Any] = {
+        "path": "/Game/Lyra/PSD_Lyra.PSD_Lyra", "schema": "/Game/Lyra/PSS_Lyra.PSS_Lyra", "pelvis": "pelvis",
+        "feet": ["foot_l", "foot_r"],
+        "channels": ["Position foot_l +0.00", "Velocity foot_l +0.00", "Position foot_r +0.00", "Velocity foot_r +0.00",
+                     "Position pelvis -0.40", "Position pelvis -0.20", "Position pelvis +0.00", "Velocity pelvis +0.00"],
+        "clips": list(CLIPS.values()), "poses": 93, "built": True,
+        "matches": [{"state": state, "clip": path, "time": 0.0, "found": path, "found_time": 0.0, "cost": 0.1, "pose": i}
+                    for i, (state, path) in enumerate(CLIPS.items())]}
+    data.update(changes)
+    return data
+
+
 class EvaluateTest(unittest.TestCase):
     def test_a_good_setup_passes(self) -> None:
         """The walk retargeted at 0.9 scale follows the source's pelvis path scaled by the legs'
@@ -201,6 +234,49 @@ class EvaluateTest(unittest.TestCase):
             with self.subTest(want=want):
                 self.assertEqual(failed(anim.evaluate(record(control_rig=value))), want)
 
+    def test_locomotion_and_motion_matching_pass(self) -> None:
+        """A locomotion Anim Blueprint compiled with its three states playing their clips, its four
+        rules and blends, the states its play reaches at each speed; a motion database built of the
+        clips on the schema's channels, its walk query finding the walk: every check passes."""
+        found = anim.evaluate(record(locomotion=locomotion(), motion=motion()))
+        self.assertEqual(failed(found), [])
+        names = [c["name"] for c in found["checks"]]
+        for name in ("locomotion.compiled", "locomotion.states", "locomotion.clips", "locomotion.transitions",
+                     "locomotion.play", "motion.schema", "motion.database", "motion.match.Walk"):
+            self.assertIn(name, names)
+        self.assertNotIn("locomotion.compiled", [c["name"] for c in anim.evaluate(record())["checks"]])
+
+    def test_locomotion_faults_fail(self) -> None:
+        """Each fault fails its own check, and only it."""
+        transitions = locomotion()["transitions"]
+        cases: list[tuple[dict[str, Any], dict[str, Any], list[str]]] = [
+            (locomotion(compiled=False), motion(), ["locomotion.compiled"]),
+            (locomotion(machine="New State Machine"), motion(), ["locomotion.states"]),
+            (locomotion(clips=[CLIPS["Idle"], CLIPS["Run"], CLIPS["Walk"]]), motion(), ["locomotion.clips"]),
+            (locomotion(transitions=[{**transitions[0], "blend": 0.5}, *transitions[1:]]), motion(),
+             ["locomotion.transitions"]),
+            (locomotion(transitions=[{**transitions[0], "rule": "Speed > 20"}, *transitions[1:]]), motion(),
+             ["locomotion.transitions"]),
+            (locomotion(transitions=transitions[:3]), motion(), ["locomotion.transitions"]),
+            (locomotion(play={"speeds": [299.0, 301.0], "states": ["Run", "Run"]}), motion(), ["locomotion.play"]),
+            (locomotion(), motion(channels=motion()["channels"][:4]), ["motion.schema"]),
+            (locomotion(), motion(built=False, poses=0), ["motion.database"]),
+            (locomotion(), motion(clips=list(CLIPS.values())[:2]), ["motion.database"]),
+            (locomotion(), motion(matches=[{**m, "found": CLIPS["Run"]} if m["state"] == "Walk" else m
+                                           for m in motion()["matches"]]), ["motion.match.Walk"]),
+            (locomotion(), motion(matches=[m for m in motion()["matches"] if m["state"] != "Walk"]),
+             ["motion.match.Walk"]),
+        ]
+        for loco, mm, want in cases:
+            with self.subTest(want=want):
+                self.assertEqual(failed(anim.evaluate(record(locomotion=loco, motion=mm))), want)
+
+    def test_state_at_each_speed(self) -> None:
+        """From rest, the thresholds pick Idle up to 10 cm/s, Walk up to 300 and Run above."""
+        for speed, state in ((0.0, "Idle"), (10.0, "Idle"), (10.5, "Walk"), (300.0, "Walk"), (300.5, "Run")):
+            with self.subTest(speed=speed):
+                self.assertEqual(anim.state_at(speed), state)
+
 
 def export(folder: Path, name: str, **changes: Any) -> Path:
     """A UE5 skeletal export's manifest (and chains file) in ``folder``/``name``."""
@@ -214,6 +290,10 @@ def export(folder: Path, name: str, **changes: Any) -> Path:
     path = where / "manifest.json"
     _ = path.write_text(json.dumps(manifest), encoding="utf-8")
     return path
+
+
+#: The source export's animations for locomotion: an action per state, each in its own file.
+ANIMATIONS = [{"action": state, "file": f"A_{state}.fbx"} for state in ("Idle", "Walk", "Run")]
 
 
 def no_build(_project: Path) -> None:
@@ -233,6 +313,7 @@ class SetupRunTest(unittest.TestCase):
     def test_setup_refuses_before_unreal_starts(self) -> None:
         folder = Path(tempfile.mkdtemp())
         lyra = export(folder, "Lyra")
+        walker = export(folder, "Walker", animations=ANIMATIONS)
         cases: list[tuple[dict[str, Any], type[Exception], str]] = [
             ({"manifest_path": 3}, TypeError, "manifest_path"),
             ({"manifest_path": str(folder / "none.json")}, ValueError, "manifest_path"),
@@ -245,6 +326,16 @@ class SetupRunTest(unittest.TestCase):
             ({"manifest_path": str(lyra), "retarget_from": str(lyra)}, ValueError, "retarget_from"),
             ({"manifest_path": str(lyra), "retarget_from": 5}, TypeError, "retarget_from"),
             ({"manifest_path": str(lyra), "project": 5}, TypeError, "project"),
+            ({"manifest_path": str(lyra), "retarget_from": str(walker), "locomotion": ["Walk"]}, TypeError,
+             "locomotion must map"),
+            ({"manifest_path": str(lyra), "retarget_from": str(walker), "locomotion": {"Idle": "Idle", "Walk": "Walk"}},
+             ValueError, "locomotion: .*Idle, Walk and Run"),
+            ({"manifest_path": str(lyra), "retarget_from": str(walker),
+              "locomotion": {"Idle": "Idle", "Walk": "Walk", "Run": 3}}, TypeError, "locomotion: the Run action must be"),
+            ({"manifest_path": str(lyra), "retarget_from": str(walker),
+              "locomotion": {"Idle": "Idle", "Walk": "Walk", "Run": "Sprint"}}, ValueError, "locomotion: .*Sprint"),
+            ({"manifest_path": str(lyra), "locomotion": {"Idle": "Idle", "Walk": "Walk", "Run": "Run"}}, ValueError,
+             "locomotion: .*Lyra.*no animation 'Idle'"),
         ]
         missing = export(folder, "Gone")
         (missing.parent / "Gone.chains.json").unlink()
@@ -302,6 +393,39 @@ class SetupRunTest(unittest.TestCase):
         written = json.loads((lyra.parent / anim.ANIM_FILE).read_text(encoding="utf-8"))
         self.assertEqual(written["checks"], found["checks"])
         self.assertEqual(written["readback"]["name"], "Lyra")
+
+    def test_setup_with_locomotion(self) -> None:
+        """With ``locomotion``, the project gets the motion-matching plugin too, ``anim_ue.py`` the
+        states' actions, and the verdict the Anim Blueprint's and database's assets and checks."""
+        folder = Path(tempfile.mkdtemp())
+        lyra, mannequin = export(folder, "Lyra"), export(folder, "Mannequin", animations=ANIMATIONS)
+        states = {"Idle": "Idle", "Walk": "Walk", "Run": "Run"}
+        calls: list[dict[str, Any]] = []
+        plugins_made: list[tuple[str, ...]] = []
+
+        def fake_run(_project: Path, _script: Path, **kwargs: Any) -> ue.UERun:
+            calls.append(dict(kwargs["args"]))
+            _ = Path(dict(kwargs["args"])["out"]).write_text(
+                json.dumps(record(locomotion=locomotion(), motion=motion())), encoding="utf-8")
+            return ue.UERun(0, folder / "editor.log", [], [], 1.0)
+
+        def fake_project(path: Path, *, plugins: tuple[str, ...] = ()) -> Path:
+            plugins_made.append(tuple(plugins))
+            return Path(path) / "Project.uproject"
+
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(folder / "labels")}), \
+                mock.patch.object(ue, "run_script", fake_run), mock.patch.object(ue, "make_project", fake_project), \
+                mock.patch.object(gym, "_build", no_build), \
+                mock.patch.object(gym, "_unload_critic", no_critic), \
+                mock.patch.object(urllib.request.OpenerDirector, "open", no_network):
+            found = anim.setup(str(lyra), retarget_from=str(mannequin), project=folder / "Project", locomotion=states)
+        self.assertEqual(plugins_made, [("BlenderAgentRuntime", "BlenderAgentMotionMatching")])
+        self.assertEqual(json.loads(calls[0]["locomotion"]), states)
+        self.assertIs(found["passed"], True)
+        self.assertEqual((found["assets"]["locomotion"], found["assets"]["motion_database"],
+                          found["assets"]["motion_schema"]),
+                         ("/Game/Lyra/ABP_Lyra_Locomotion.ABP_Lyra_Locomotion", "/Game/Lyra/PSD_Lyra.PSD_Lyra",
+                          "/Game/Lyra/PSS_Lyra.PSS_Lyra"))
 
     def test_unreal_error_is_raised(self) -> None:
         """A readback carrying Unreal's error raises it, and leaves no ``anim.json``."""
@@ -466,6 +590,28 @@ class AnimUeTest(unittest.TestCase):
         deletes["ok"] = False
         with self.assertRaisesRegex(RuntimeError, "did not delete"):
             _ = module._fresh_control_rig("/Game/Lyra/CR_Lyra")
+
+    def test_locomotion_clips(self) -> None:
+        """Each state plays its action's retargeted copy when there is one, else the export's own
+        import of it; an action with neither is refused, naming it."""
+        anim_ue = load_anim_ue()
+        retargeted = [{"action": "Walk", "path": "/Game/L/Animations/M/A_Walk.A_Walk", "status": "RETARGETED"},
+                      {"action": "Run", "path": None, "status": "Missing"}]
+        own = [("Run", "/Game/L/Animations/A_Run"), ("Idle", "/Game/L/Animations/A_Idle")]
+        states = {"Idle": "Idle", "Walk": "Walk", "Run": "Run"}
+        self.assertEqual(anim_ue.locomotion_clips(states, retargeted, own),
+                         {"Idle": "/Game/L/Animations/A_Idle", "Walk": "/Game/L/Animations/M/A_Walk.A_Walk",
+                          "Run": "/Game/L/Animations/A_Run"})
+        with self.assertRaisesRegex(RuntimeError, "'Jog'"):
+            anim_ue.locomotion_clips({**states, "Run": "Jog"}, retargeted, own)
+
+    def test_motion_bones(self) -> None:
+        """The pelvis is the chains' root; the feet, each leg chain's end. No leg: refused."""
+        anim_ue = load_anim_ue()
+        self.assertEqual(anim_ue.motion_bones({"root": "pelvis", "chains": LEGS}), ("pelvis", ["foot_l", "foot_r"]))
+        with self.assertRaisesRegex(RuntimeError, "leg"):
+            anim_ue.motion_bones({"root": "pelvis", "chains": [{"name": "Spine", "kind": "spine", "start": "spine_01",
+                                                               "end": "spine_03"}]})
 
     def test_chain_bones(self) -> None:
         """``sample`` reads the root and each leg's three bones, once each; arms are not read."""

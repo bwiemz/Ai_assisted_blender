@@ -16,8 +16,9 @@ own Zen server (which must already run), alone (it takes 10-20 GB). ``setup`` ho
 (``agent_labels.gpu.lock("unreal")``) for the run, first asking the critic worker to unload its
 models, as ``gym.run`` does.
 
-What is made, beside the export's mesh (the gap list 6 decisions document, Task 159's
-discovery, says what 5.9's Python reaches; no C++ is needed):
+What is made, beside the export's mesh (the gap list 6 decisions document, Tasks 159 and 160's
+discovery, says what 5.9's Python reaches; the locomotion Anim Blueprint and the motion-matching
+assets need the plugins' C++):
 
 - ``IK_<name>``: an IK rig on the mesh: the chains' root as its retarget root, every chain a
   retarget chain, and a full-body IK solver with a goal (``<bone>_goal``) on each limb's end, its
@@ -34,6 +35,15 @@ discovery, says what 5.9's Python reaches; no C++ is needed):
   as the bones are, set on them; and on each limb an IK control on its end (``<bone>_ik``), a
   pole control (``<bone>_pole``, out from its middle joint the way it bends) and a blend
   (``<chain>_IK``, 0: FK, 1: IK; 0 at first), solved by a two-bone IK.
+- With ``locomotion`` (Task 160), of the clips it names (each action's retargeted copy, else the
+  target's own import of it): ``ABP_<name>_Locomotion``, an Anim Blueprint whose AnimGraph plays a
+  state machine ``LOCOMOTION_MACHINE`` of ``LOCOMOTION_STATES`` on a ``Speed`` variable (cm/s):
+  Idle and Walk switch at ``WALK_SPEED``, Walk and Run at ``RUN_SPEED``, each a
+  ``LOCOMOTION_BLEND`` s cross-fade; and ``PSS_<name>`` and ``PSD_<name>``, a motion-matching
+  (PoseSearch) schema of each foot's place and velocity and the pelvis's path (its place at each
+  of ``PELVIS_OFFSETS`` and its velocity) and a database of the clips searched by brute force, its
+  index built. Their plugin, ``MOTION_PLUGIN``, is built in the project with the runtime's (it
+  needs Unreal's PoseSearch, which a project gets only with it).
 
 The checks:
 
@@ -53,6 +63,13 @@ The checks:
   ``control_rig.fk.<arm>`` (turning the arm's FK control moves its hand more than ``FK_MOVE``)
   and ``control_rig.ik.<limb>`` (with the blend at 1, moving the IK control brings the limb's
   end to it, within ``IK_TOLERANCE``).
+- With ``locomotion``: ``locomotion.compiled``; ``locomotion.states`` (the machine and its
+  states, in order); ``locomotion.clips`` (each state plays the clip it was given);
+  ``locomotion.transitions`` (the four rules, ``Speed > 10`` and so on, each with its cross-fade);
+  ``locomotion.play`` (played from rest for a second at each of a few speeds around the
+  thresholds, it settles in ``state_at``'s state); ``motion.schema`` (its channels as above);
+  ``motion.database`` (built, with poses, of the three clips); ``motion.match.Walk`` (a query
+  built from the walk's first pose finds a pose of the walk).
 
 Distances are in Unreal's centimetres.
 """
@@ -105,6 +122,19 @@ MIN_SEGMENT = 1e-3
 MIN_SCALE = 1e-4
 #: The most foot problems a clip's summary lists.
 _LISTED = 12
+#: The locomotion Anim Blueprint's states, in order, and its state machine's name.
+LOCOMOTION_STATES = ("Idle", "Walk", "Run")
+LOCOMOTION_MACHINE = "Locomotion"
+#: Speeds (cm/s) past which Idle turns to Walk and Walk to Run; each transition's cross-fade (s).
+WALK_SPEED = 10.0
+RUN_SPEED = 300.0
+LOCOMOTION_BLEND = 0.2
+#: Seconds a transition's cross-fade read back may differ from ``LOCOMOTION_BLEND`` (a float's).
+BLEND_TOLERANCE = 1e-4
+#: Seconds from now of the pelvis's places the motion-matching schema matches: its path.
+PELVIS_OFFSETS = (-0.4, -0.2, 0.0)
+#: The plugin that makes the motion-matching database (it needs Unreal's PoseSearch).
+MOTION_PLUGIN = "BlenderAgentMotionMatching"
 
 
 def _check(name: str, value: object, limit: object, passed: bool) -> dict[str, Any]:
@@ -277,6 +307,81 @@ def _control_rig(rig: object) -> list[dict[str, Any]]:
     return checks
 
 
+def state_at(speed: float) -> str:
+    """The state the locomotion Anim Blueprint settles in from rest at ``speed`` (cm/s): Run past
+    ``RUN_SPEED``, Walk past ``WALK_SPEED``, else Idle (its rules are strict comparisons)."""
+    return "Run" if speed > RUN_SPEED else "Walk" if speed > WALK_SPEED else "Idle"
+
+
+def _number_text(value: float) -> str:
+    """``value`` as a rule reads it: 10, not 10.0."""
+    return f"{value:g}"
+
+
+#: The locomotion state machine's transitions: from, to, comparison and threshold.
+_TRANSITIONS = (("Idle", "Walk", ">", WALK_SPEED), ("Walk", "Idle", "<", WALK_SPEED),
+                ("Walk", "Run", ">", RUN_SPEED), ("Run", "Walk", "<", RUN_SPEED))
+
+
+def _locomotion(value: object) -> list[dict[str, Any]]:
+    """The locomotion Anim Blueprint's checks (module notes)."""
+    loco = _mapping(value)
+    checks = [_check("locomotion.compiled", loco.get("compiled"), True, loco.get("compiled") is True)]
+    states = cast(object, loco.get("states"))
+    machine = {"machine": loco.get("machine"), "states": states}
+    want = {"machine": LOCOMOTION_MACHINE, "states": list(LOCOMOTION_STATES)}
+    checks.append(_check("locomotion.states", machine, want, machine == want))
+    clips = cast(object, loco.get("clips"))
+    names = cast(list[object], states) if isinstance(states, list) else None
+    paths = cast(list[object], clips) if isinstance(clips, list) else None
+    played = (dict(zip(map(str, names), map(str, paths)))
+              if names is not None and paths is not None and len(names) == len(paths) else None)
+    wanted = dict(_mapping(loco.get("wanted")))
+    checks.append(_check("locomotion.clips", played, wanted, bool(wanted) and played == wanted))
+    read: list[str] = []
+    for item in cast(Sequence[object], loco.get("transitions") or []):
+        got = _mapping(item)
+        blend = _number(got.get("blend"))
+        near = blend is not None and abs(blend - LOCOMOTION_BLEND) <= BLEND_TOLERANCE
+        read.append(f"{got.get('from')}->{got.get('to')}: {got.get('rule')}"
+                    f" ({_number_text(LOCOMOTION_BLEND) if near else got.get('blend')} s)")
+    rules = [f"{a}->{b}: Speed {op} {_number_text(speed)} ({_number_text(LOCOMOTION_BLEND)} s)"
+             for a, b, op, speed in _TRANSITIONS]
+    checks.append(_check("locomotion.transitions", read, rules, sorted(read) == sorted(rules)))
+    play = _mapping(loco.get("play"))
+    speeds = [_number(s) for s in cast(Sequence[object], play.get("speeds") or [])]
+    expected = [state_at(s) if s is not None else None for s in speeds]
+    reached = cast(object, play.get("states"))
+    checks.append(_check("locomotion.play", dict(zip(map(str, speeds), cast(list[object], reached)))
+                         if isinstance(reached, list) else reached,
+                         dict(zip(map(str, speeds), expected)), bool(speeds) and reached == expected))
+    return checks
+
+
+def _motion(value: object, wanted: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The motion-matching database's checks (module notes); ``wanted``: each state's clip."""
+    mm = _mapping(value)
+    feet = [str(f) for f in cast(Sequence[object], mm.get("feet") or [])]
+    pelvis = mm.get("pelvis")
+    channels = ([c for foot in feet for c in (f"Position {foot} +0.00", f"Velocity {foot} +0.00")]
+                + [f"Position {pelvis} {offset:+.2f}" for offset in PELVIS_OFFSETS] + [f"Velocity {pelvis} +0.00"])
+    checks = [_check("motion.schema", mm.get("channels"), channels,
+                     bool(feet) and bool(pelvis) and mm.get("channels") == channels)]
+    clips = cast(object, mm.get("clips"))
+    poses = _number(mm.get("poses"))
+    built = {"built": mm.get("built"), "poses": mm.get("poses"), "clips": clips}
+    want = {"built": True, "poses": "over 0", "clips": sorted(map(str, wanted.values()))}
+    checks.append(_check("motion.database", built, want,
+                         mm.get("built") is True and poses is not None and poses > 0 and isinstance(clips, list)
+                         and sorted(map(str, cast(list[object], clips))) == want["clips"]))
+    walk = next((_mapping(m) for m in cast(Sequence[object], mm.get("matches") or [])
+                 if _mapping(m).get("state") == "Walk"), None)
+    found = None if walk is None else walk.get("found")
+    checks.append(_check("motion.match.Walk", found, wanted.get("Walk"),
+                         walk is not None and bool(found) and found == walk.get("clip") == wanted.get("Walk")))
+    return checks
+
+
 def evaluate(readback: Mapping[str, Any]) -> dict[str, Any]:
     """
     Judge ``anim_ue.py``'s record of an animation setup (module notes), without Unreal.
@@ -312,6 +417,10 @@ def evaluate(readback: Mapping[str, Any]) -> dict[str, Any]:
             clips.append(summary)
             checks += more
     checks += _control_rig(readback.get("control_rig"))
+    if readback.get("locomotion") is not None:
+        checks += _locomotion(readback.get("locomotion"))
+    if readback.get("motion") is not None:
+        checks += _motion(readback.get("motion"), _mapping(_mapping(readback.get("locomotion")).get("wanted")))
     return {"passed": all(c["passed"] for c in checks), "name": readback.get("name"),
             "source": readback.get("source"), "clips": clips, "checks": checks}
 
@@ -352,8 +461,30 @@ def _export(value: object, what: str) -> tuple[Path, dict[str, Any], Path]:
     return path, manifest, file
 
 
+def _locomotion_states(value: object, exports: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """``locomotion`` checked: each state's action, one of ``exports``' animations."""
+    if not isinstance(value, Mapping):
+        raise TypeError(f"locomotion must map Idle, Walk and Run to actions, not {type(value).__name__}")
+    states = cast(Mapping[object, object], value)
+    if set(states) != set(LOCOMOTION_STATES):
+        raise ValueError(f"locomotion: its states must be Idle, Walk and Run, not {', '.join(map(str, states))}")
+    actions = {str(a.get("action")) for m in exports for a in cast(Sequence[Mapping[str, Any]], m.get("animations") or [])
+               if isinstance(cast(object, a), Mapping)}
+    names = " and ".join(repr(m["name"]) for m in exports)
+    found: dict[str, str] = {}
+    for state in LOCOMOTION_STATES:
+        action = states[state]
+        if not isinstance(action, str) or not action:
+            raise TypeError(f"locomotion: the {state} action must be a name, not {action!r}")
+        if action not in actions:
+            raise ValueError(f"locomotion: the export{'s' if len(exports) > 1 else ''} {names} "
+                             f"{'have' if len(exports) > 1 else 'has'} no animation {action!r} (for {state})")
+        found[state] = action
+    return found
+
+
 def setup(manifest_path: str | Path, *, retarget_from: str | Path | None = None,
-          project: str | Path | None = None) -> dict[str, Any]:
+          project: str | Path | None = None, locomotion: Mapping[str, str] | None = None) -> dict[str, Any]:
     """
     Import the UE5 skeletal export at ``manifest_path`` into Unreal with its own script and make
     its IK rig, Control Rig and, with ``retarget_from`` (another such export, imported too), a
@@ -368,12 +499,19 @@ def setup(manifest_path: str | Path, *, retarget_from: str | Path | None = None,
     :param retarget_from: The source export's ``manifest.json`` (also with ``chains=True`` and
         ``unit_bones=True``, its animations exported); None: no retargeting.
     :param project: The Unreal project's folder; None: ``roundtrip.DEFAULT_PROJECT``.
+    :param locomotion: Each of ``LOCOMOTION_STATES`` mapped to an action of an animation the
+        exports have: the locomotion Anim Blueprint and the motion-matching database are made of
+        those clips (each action's retargeted copy, or the target's own import of it), with
+        ``MOTION_PLUGIN`` built in the project too (module notes). None: neither is made.
     :return: ``evaluate``'s report, with ``assets`` (the paths of the ``ik_rig``,
         ``source_ik_rig``, ``retargeter``, ``control_rig`` (None for one not made) and the
-        retargeted ``clips``), ``path`` (``anim.json``) and ``log`` (the editor's).
+        retargeted ``clips``; with ``locomotion``, also the ``locomotion`` Anim Blueprint's and
+        the ``motion_database``'s and ``motion_schema``'s), ``path`` (``anim.json``) and ``log``
+        (the editor's).
     :raises TypeError: For arguments of the wrong type, or a manifest that holds no JSON object.
     :raises ValueError: For a file that is no UE5 skeletal export's manifest, one with no chains
-        file, or a ``retarget_from`` export with the target's name.
+        file, a ``retarget_from`` export with the target's name, or a ``locomotion`` whose states
+        are not ``LOCOMOTION_STATES`` or that names an action neither export has.
     :raises RuntimeError: If the engine's own Zen server is not running, the plugin does not
         build, or Unreal reads nothing back or fails.
     """
@@ -386,6 +524,8 @@ def setup(manifest_path: str | Path, *, retarget_from: str | Path | None = None,
     if source is not None and (source[0] == path or source[1]["name"] == manifest["name"]):
         raise ValueError(f"retarget_from: {source[0]} is the export {manifest['name']!r} itself, or has its name "
                          "(their IK rigs would be one asset)")
+    states = None if locomotion is None else _locomotion_states(
+        locomotion, [manifest] if source is None else [source[1], manifest])
     folder = path.parent
     out = folder / ANIM_FILE
     scratch = Path(tempfile.mkdtemp(prefix="agent_anim_"))
@@ -396,10 +536,13 @@ def setup(manifest_path: str | Path, *, retarget_from: str | Path | None = None,
         if source is not None:
             args.update(source_script=str(source[0].parent / str(source[1]["script"])),
                         source_manifest=str(source[0]), source_chains=str(source[2]))
+        if states is not None:
+            args["locomotion"] = json.dumps(states)
         with gpu.lock("unreal"):
             gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (the gym's courtesy to the critic, the same worker)
             project_file = ue.make_project(Path(project or roundtrip.DEFAULT_PROJECT).expanduser(),
-                                           plugins=(roundtrip.PLUGIN,))
+                                           plugins=(roundtrip.PLUGIN,) if states is None
+                                           else (roundtrip.PLUGIN, MOTION_PLUGIN))
             gym._build(project_file)  # pyright: ignore[reportPrivateUsage]  (the same plugin, the same retry)
             editor = ue.run_script(project_file, HERE / "anim_ue.py", args=args, render=False)
         if not read.is_file():
@@ -414,6 +557,10 @@ def setup(manifest_path: str | Path, *, retarget_from: str | Path | None = None,
                                   for key in ("ik_rig", "source_ik_rig", "retargeter", "control_rig")}
         clips = cast(Sequence[object], record.get("clips") or [])
         assets["clips"] = [_mapping(c)["path"] for c in clips if _mapping(c).get("path")]
+        if states is not None:
+            assets.update(locomotion=_mapping(record.get("locomotion")).get("path"),
+                          motion_database=_mapping(record.get("motion")).get("path"),
+                          motion_schema=_mapping(record.get("motion")).get("schema"))
         _ = out.write_text(json.dumps({**verdict, "assets": assets, "readback": record, "log": str(editor.log)},
                                       indent=1) + "\n", encoding="utf-8")
     finally:

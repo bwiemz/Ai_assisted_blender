@@ -145,8 +145,69 @@ def _copy_plugin(source: Path, destination: Path) -> None:
                 f.rmdir()
 
 
+def _build_id(folder: Path) -> str | None:
+    """The build of ``folder``'s Linux editor binaries (``Binaries/Linux/UnrealEditor.modules``), or
+    None when it has none."""
+    try:
+        return str(json.loads((folder / "Binaries" / "Linux" / "UnrealEditor.modules").read_text(encoding="utf-8"))["BuildId"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _needs(descriptor: Path) -> list[str]:
+    """The plugins a ``.uplugin`` enables (its ``Plugins``); none when it cannot be read."""
+    try:
+        entries = cast(list[object], json.loads(descriptor.read_text(encoding="utf-8")).get("Plugins", []))
+    except (OSError, ValueError, AttributeError):
+        return []
+    named: list[str] = []
+    for entry in entries:
+        if isinstance(entry, dict) and cast(dict[str, object], entry).get("Enabled") is True:
+            named.append(str(cast(dict[str, object], entry).get("Name")))
+    return named
+
+
+def _engine_plugins() -> dict[str, Path]:
+    """The engine's plugins by name: each one's folder (the first ``.uplugin`` on each branch)."""
+    found: dict[str, Path] = {}
+    for folder, dirs, files in os.walk(engine_root() / "Engine" / "Plugins"):
+        named = [f for f in files if f.endswith(".uplugin")]
+        if named:
+            _ = found.setdefault(named[0][: -len(".uplugin")], Path(folder))
+            dirs.clear()
+    return found
+
+
+def stale_engine_plugins(plugins: Sequence[str]) -> list[Path]:
+    """
+    The engine plugins that ``plugins`` (of ``PLUGINS``) need, through their descriptors' enabled
+    ``Plugins`` all the way down, whose editor binaries are of another build than the engine's, or
+    are not built: Unreal skips their modules, and building them would write the engine.
+    ``make_project`` copies them into the project, where Unreal favours them over the engine's.
+
+    :return: Their folders in the engine; none when the engine has no build there.
+    """
+    engine = _build_id(engine_root() / "Engine")
+    if engine is None:
+        return []
+    known = _engine_plugins()
+    stale: list[Path] = []
+    seen: set[str] = set()
+    queue = [PLUGINS / p / f"{p}.uplugin" for p in plugins]
+    while queue:
+        for name in _needs(queue.pop(0)):
+            if name in seen or name not in known or (PLUGINS / name).is_dir():
+                continue
+            seen.add(name)
+            if _build_id(known[name]) != engine:
+                stale.append(known[name])
+            queue.append(known[name] / f"{name}.uplugin")
+    return stale
+
+
 def _link_plugins(project: Path, plugins: Sequence[str]) -> None:
-    """Copy ``plugins`` into ``project``, enable them in it and give it an editor target to build them."""
+    """Copy ``plugins`` into ``project``, with the engine plugins they need that the engine has not
+    built (``stale_engine_plugins``), enable them in it and give it an editor target to build them."""
     name = project.stem
     if not name.isidentifier():
         raise ValueError(f"plugins: the project name {name!r} must be a C# name to build plugins (its target class)")
@@ -155,6 +216,8 @@ def _link_plugins(project: Path, plugins: Sequence[str]) -> None:
         raise ValueError(f"plugins: no plugin {missing[0]!r} in {PLUGINS}")
     for plugin in plugins:
         _copy_plugin(PLUGINS / plugin, project.parent / "Plugins" / plugin)
+    for folder in stale_engine_plugins(plugins):
+        _copy_plugin(folder, project.parent / "Plugins" / folder.name)
     descriptor = cast(dict[str, object], json.loads(project.read_text(encoding="utf-8")))
     entries = cast(list[dict[str, object]], descriptor.setdefault("Plugins", []))
     changed = False
@@ -184,7 +247,8 @@ def make_project(path: Path, *, plugins: Sequence[str] = ()) -> Path:
     :param plugins: Code plugins of this folder's ``Plugins`` to copy into the project's
         ``Plugins`` (brought up to date on every call: a copy, so their build products stay in
         the project) and enable, with an editor target ``<name>Editor`` to build them
-        (``build_plugins``).
+        (``build_plugins``). The engine plugins they need whose binaries are not of the engine's
+        build are copied in too, to be built there (``stale_engine_plugins``).
     :return: The ``.uproject`` file.
     :raises ValueError: For an unknown plugin, or with plugins a project name that is not a C# name.
     """
