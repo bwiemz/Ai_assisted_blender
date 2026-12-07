@@ -160,7 +160,8 @@ SKELETAL_GOT: dict[str, Any] = {
               "morph_targets": ["Smile"], "screen_size": 1.0},
              {"level": 1, "triangles": 60, "bounds": [[-20.0, -10.0, 0.0], [20.0, 12.0, 180.0]],
               "morph_targets": ["Smile"], "screen_size": 0.3}],
-    "bones": {"count": 3, "roots": ["pelvis"], "names": ["pelvis", "spine", "hair"]},
+    "bones": {"count": 3, "roots": ["pelvis"], "names": ["pelvis", "spine", "hair"],
+              "parents": {"pelvis": None, "spine": "pelvis", "hair": "spine"}},
     "sockets": [{"name": "Grip", "bone": "pelvis", "location": [0.0, 5.0, 10.0]}],
     "materials": {
         "slots": [{"slot": "Skin", "material": f"{_GAME}MI_Hero.MI_Hero", "overlay": f"{_GAME}MI_Hero_Outline.MI_Hero_Outline"},
@@ -326,6 +327,8 @@ class RoundtripCompareTest(unittest.TestCase):
             "cloth.Skin.damping": lambda g: g["cloth"][0].update(damping=0.03),
             "cloth.Cape": lambda g: g["cloth"].append({**g["cloth"][0], "name": "Cape_Cloth_1", "material": "Cape"}),
             "post_process.blueprint": lambda g: g["post_process"].update(blueprint=None),
+            # The play moved a bone no spring moves: the blueprint changed the pose it was given.
+            "post_process.pose": lambda g: g["post_process"]["motion"].update(pelvis=3.0),
         }
         for field, change in changes.items():
             with self.subTest(field=field):
@@ -339,7 +342,7 @@ class RoundtripCompareTest(unittest.TestCase):
         expected = roundtrip.expected(str(self.skeletal()))
         self.assertEqual(expected["cloth"][0]["settings"],
                          {"edge_stiffness": 1.0, "bending_stiffness": 0.5, "damping": 0.01, "gravity_scale": 1.0})
-        self.assertEqual(expected["post_process"], {"blueprint": "ABP_Hero_Post", "tips": ["hair"]})
+        self.assertEqual(expected["post_process"], {"blueprint": "ABP_Hero_Post", "tips": ["hair"], "chain_roots": ["spine"]})
         elsewhere = copy.deepcopy(SKELETAL_GOT)
         elsewhere["cloth"][0]["lod"] = 1
         self.assertEqual(fields(roundtrip.compare(expected, elsewhere)), ["cloth.Skin"])
@@ -349,6 +352,19 @@ class RoundtripCompareTest(unittest.TestCase):
         short = copy.deepcopy(SKELETAL_GOT)
         short["cloth"][0]["backstop_radius"].pop()
         self.assertEqual(fields(roundtrip.compare(expected, short)), ["cloth.Skin.masks"])
+        # Only bones below a spring chain's first bone may move in the play (a bead on the hair
+        # too); any other that moved means the blueprint did not pass on the pose it was given.
+        bead = copy.deepcopy(SKELETAL_GOT)
+        bead["bones"]["parents"]["bead"] = "hair"
+        bead["post_process"]["motion"]["bead"] = 2.0
+        self.assertEqual(roundtrip.compare(expected, bead)["mismatches"], [])
+        for bone in ("pelvis", "spine"):
+            with self.subTest(moved=bone):
+                moved = copy.deepcopy(SKELETAL_GOT)
+                moved["post_process"]["motion"][bone] = 3.0
+                result = roundtrip.compare(expected, moved)
+                self.assertEqual(fields(result), ["post_process.pose"])
+                self.assertEqual(result["mismatches"][0]["got"], {bone: 3.0})
         still = copy.deepcopy(SKELETAL_GOT)
         still["post_process"]["motion"]["hair"] = 0.0
         result = roundtrip.compare(expected, still)
@@ -508,11 +524,12 @@ class RoundtripCompareTest(unittest.TestCase):
         self.assertEqual(scope["read_physics"](Struct(physics_asset=None)), {"asset": None, "bodies": [], "joints": []})
 
     def test_read_cloth_and_post_process(self) -> None:
-        """roundtrip_ue.py reads the clothing through the plugin's get_cloth (an unbound asset's slot
+        """roundtrip_ue.py reads each bone's parent (None at a root) with the bones, the clothing
+        through the plugin's get_cloth (an unbound asset's slot
         None), and the post-process Anim Blueprint's play through play_post_process, on the first
         animation the import made (the reference pose without one)."""
         text = (UNREAL_TOOLS / "roundtrip_ue.py").read_text(encoding="utf-8")
-        names = ("read_cloth", "read_post_process", "_vector")
+        names = ("read_bones", "read_cloth", "read_post_process", "_vector")
         kept: list[ast.stmt] = [node for node in ast.parse(text).body
                                 if isinstance(node, ast.FunctionDef) and node.name in names]
         self.assertEqual(sorted(cast(ast.FunctionDef, n).name for n in kept), sorted(names))
@@ -542,15 +559,25 @@ class RoundtripCompareTest(unittest.TestCase):
                 return [bound, loose]
 
             @staticmethod
+            def get_bones(_mesh: object) -> list[Struct]:
+                return [Struct(name="pelvis", parent="None"), Struct(name="spine", parent="pelvis"),
+                        Struct(name="hair", parent="spine")]
+
+            @staticmethod
             def play_post_process(mesh: object, animation: object, seconds: float) -> list[Struct]:
                 asked.append((mesh, animation, seconds))
                 return [Struct(bone="spine", max_displacement=0.0), Struct(bone="hair", max_displacement=2.5)]
 
+        def load_asset(path: str) -> str:
+            return f"loaded {path}"
+
         scope: dict[str, Any] = {"_readback": lambda: Library, "PLAY_SECONDS": 2.0,
-                                 "unreal": SimpleNamespace(load_asset=lambda path: f"loaded {path}")}
+                                 "unreal": SimpleNamespace(load_asset=load_asset)}
         exec(compile(ast.Module(body=kept, type_ignores=[]), "roundtrip_ue.py", "exec"), scope)  # noqa: S102
         mesh = Struct(post_process_anim_blueprint=SimpleNamespace(
             get_path_name=lambda: "/Game/Hero/ABP_Hero_Post.ABP_Hero_Post_C"))
+        self.assertEqual(scope["read_bones"](mesh), {"count": 3, "roots": ["pelvis"], "names": ["pelvis", "spine", "hair"],
+                                                     "parents": {"pelvis": None, "spine": "pelvis", "hair": "spine"}})
         cloth = cast(list[dict[str, Any]], scope["read_cloth"](mesh))
         self.assertEqual(cloth[0], {"name": "Skin_Cloth_0", "lod": 0, "section": 0, "material": "Skin",
                                     "vertices": [[10.0, 0.0, 90.0]], "max_distance": [7.5], "backstop_distance": [0.0],

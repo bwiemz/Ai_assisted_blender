@@ -6,8 +6,14 @@
 #include "AgentReadbackLibrary.h"
 #include "AgentTestMesh.h"
 #include "Algo/Reverse.h"
+#include "ClothingAssetBase.h"
 #include "Engine/SkeletalMesh.h"
 #include "Misc/AutomationTest.h"
+#include "Rendering/SkeletalMeshLODModel.h"
+#include "Rendering/SkeletalMeshLODRenderData.h"
+#include "Rendering/SkeletalMeshModel.h"
+#include "Rendering/SkeletalMeshRenderData.h"
+#include "UObject/UObjectHash.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -22,6 +28,13 @@ void SkirtMasks(TArray<float>& MaxDistance, TArray<float>& Backstop)
 		MaxDistance.Add(5.0f * (Index / 4) + 0.25f * (Index % 4));
 		Backstop.Add(2.0f * (Index / 4) + 0.5f * (Index % 4));
 	}
+}
+
+/** Whether Mesh's clothing asset at Index is the one whose GUID is Guid. */
+bool IsAsset(const USkeletalMesh& Mesh, int32 Index, const FGuid& Guid)
+{
+	const TArray<UClothingAssetBase*>& Assets = Mesh.GetMeshClothingAssets();
+	return Assets.IsValidIndex(Index) && Assets[Index] && Assets[Index]->GetAssetGuid() == Guid;
 }
 
 /** The index in SkirtPoints of the point at Vertex, or INDEX_NONE. */
@@ -152,6 +165,86 @@ bool FAgentClothBuildTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("still on the Skirt section"), Cloth[0].Material, Skirt);
 		TestNearlyEqual(TEXT("coat bending stiffness"), Cloth[0].BendingStiffness, 0.8f, 1e-6f);
 		TestNearlyEqual(TEXT("coat damping"), Cloth[0].Damping, 0.03f, 1e-6f);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAgentClothRebuildTest, "BlenderAgent.Cloth.Rebuild",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FAgentClothRebuildTest::RunTest(const FString& Parameters)
+{
+	USkeletalMesh* Mesh = AgentTest::MakeSkinnedMesh(TEXT("SK_ClothRebuild"));
+	if (!TestNotNull(TEXT("the fixture mesh"), Mesh))
+	{
+		return false;
+	}
+	TArray<float> SkirtMax;
+	TArray<float> SkirtBackstop;
+	SkirtMasks(SkirtMax, SkirtBackstop);
+	const TArray<float> HairMax = {0.0f, 0.0f, 0.0f, 4.0f, 4.0f, 4.0f};
+	// Two cloths, then the first made again (as a re-import does). A section names its clothing by its place in the
+	// mesh's list of clothing assets, so taking the first one's old asset out moves the second's place down.
+	if (!TestTrue(TEXT("the skirt"), UAgentClothLibrary::CreateClothFromMask(Mesh, 0, TEXT("Skirt"), AgentTest::SkirtPoints(),
+			SkirtMax, SkirtBackstop, TEXT("skirt")))
+		|| !TestTrue(TEXT("the hair"), UAgentClothLibrary::CreateClothFromMask(Mesh, 0, TEXT("Hair"), AgentTest::HairPoints(),
+			HairMax, HairMax, TEXT("scarf"))))
+	{
+		return false;
+	}
+	const TArray<FAgentClothReadback> Before = UAgentReadbackLibrary::GetCloth(Mesh);
+	const FAgentClothReadback* FirstSkirt =
+		Before.FindByPredicate([](const FAgentClothReadback& Item) { return Item.Material == FName(TEXT("Skirt")); });
+	if (!TestNotNull(TEXT("the skirt's clothing"), FirstSkirt))
+	{
+		return false;
+	}
+	const FString SkirtName = FirstSkirt->Name;
+	TestTrue(TEXT("the skirt made again"), UAgentClothLibrary::CreateClothFromMask(Mesh, 0, TEXT("Skirt"), AgentTest::SkirtPoints(),
+		SkirtMax, SkirtBackstop, TEXT("coat")));
+
+	TestEqual(TEXT("clothing assets"), Mesh->GetMeshClothingAssets().Num(), 2);
+	int32 Held = 0;
+	ForEachObjectWithOuter(
+		Mesh, [&Held](UObject* Object) { Held += Object->IsA<UClothingAssetBase>() ? 1 : 0; }, EGetObjectsFlags::None);
+	TestEqual(TEXT("clothing assets the mesh holds (the replaced one gone)"), Held, 2);
+	const TArray<FAgentClothReadback> After = UAgentReadbackLibrary::GetCloth(Mesh);
+	const FAgentClothReadback* Skirt =
+		After.FindByPredicate([](const FAgentClothReadback& Item) { return Item.Material == FName(TEXT("Skirt")); });
+	if (TestNotNull(TEXT("the skirt's clothing made again"), Skirt))
+	{
+		TestEqual(TEXT("the skirt's clothing keeps its name"), Skirt->Name, SkirtName);
+	}
+
+	// Every clothed section, in the model, its build data and the render data, names its own clothing asset. Unreal's
+	// mesh build binds every clothing asset again (FLODUtilities::RestoreClothingFromBackup), which sets these places
+	// anew, so they hold even without RemoveCloth's own fixup; they catch an engine that stops doing so.
+	const FSkeletalMeshLODModel& Model = Mesh->GetImportedModel()->LODModels[0];
+	int32 Clothed = 0;
+	for (int32 Index = 0; Index < Model.Sections.Num(); ++Index)
+	{
+		const FSkelMeshSection& Section = Model.Sections[Index];
+		if (!Section.ClothingData.IsValid())
+		{
+			continue;
+		}
+		++Clothed;
+		TestTrue(FString::Printf(TEXT("section %d names its clothing"), Index),
+			IsAsset(*Mesh, Section.CorrespondClothAssetIndex, Section.ClothingData.AssetGuid));
+		const FSkelMeshSourceSectionUserData* User = Model.UserSectionsData.Find(Section.OriginalDataSectionIndex);
+		TestTrue(FString::Printf(TEXT("section %d's build data names its clothing"), Index),
+			User && IsAsset(*Mesh, User->CorrespondClothAssetIndex, User->ClothingData.AssetGuid));
+	}
+	TestEqual(TEXT("clothed sections"), Clothed, 2);
+	const FSkeletalMeshLODRenderData& Render = Mesh->GetResourceForRendering()->LODRenderData[0];
+	for (int32 Index = 0; Index < Render.RenderSections.Num(); ++Index)
+	{
+		const FSkelMeshRenderSection& Section = Render.RenderSections[Index];
+		if (Section.ClothingData.IsValid())
+		{
+			TestTrue(FString::Printf(TEXT("render section %d names its clothing"), Index),
+				IsAsset(*Mesh, Section.CorrespondClothAssetIndex, Section.ClothingData.AssetGuid));
+		}
 	}
 	return true;
 }

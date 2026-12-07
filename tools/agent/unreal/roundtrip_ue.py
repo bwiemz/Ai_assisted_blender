@@ -22,7 +22,7 @@ builds them first with ``build_toon_master.py`` beside it (a renderer is needed 
 
 ``out`` gets (format ``AGENT_ROUNDTRIP``): ``name``, ``kind``, ``mesh``; ``lods`` (each
 ``level``, ``triangles``, ``bounds`` in centimetres, ``morph_targets``, ``screen_size``);
-``bones`` (``count``, ``roots``, ``names``); ``sockets`` (each ``name``, ``bone``, ``location``);
+``bones`` (``count``, ``roots``, ``names``, ``parents``: each bone's, None at a root); ``sockets`` (each ``name``, ``bone``, ``location``);
 ``materials`` (``slots``: each ``slot``, ``material``, ``overlay``; ``instances`` by name, every
 material instance in the destination: ``parent``, ``scalars``, ``vectors``, ``textures``,
 ``flags``, ``masked``); ``collision`` (static: by shape); ``physics`` (skeletal: ``asset``, its
@@ -116,7 +116,8 @@ def read_bones(mesh):
     bones = [(str(b.get_editor_property("name")), str(b.get_editor_property("parent")))
              for b in _readback().get_bones(mesh)]
     return {"count": len(bones), "roots": sorted(name for name, parent in bones if parent == "None"),
-            "names": [name for name, _ in bones]}
+            "names": [name for name, _ in bones],
+            "parents": {name: None if parent == "None" else parent for name, parent in bones}}
 
 
 def read_sockets(mesh):

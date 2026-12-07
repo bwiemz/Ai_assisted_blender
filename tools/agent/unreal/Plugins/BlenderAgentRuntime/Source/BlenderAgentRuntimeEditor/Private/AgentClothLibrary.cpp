@@ -16,6 +16,8 @@
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "Rendering/SkeletalMeshModel.h"
 #include "SkeletalMeshClothingSystemUtilities.h"
+#include "SkeletalMeshTypes.h"
+#include "UObject/Package.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogAgentCloth, Log, All);
 
@@ -159,7 +161,12 @@ void Paint(UClothingAssetCommon& Asset, const FPointGrid& Grid, const TArray<flo
 	Asset.ApplyParameterMasks(/*bUpdateFixedVertData=*/false, /*bInvalidateDerivedDataCache=*/true);
 }
 
-/** Mesh's clothing on LOD Lod's section Section, if any, unbound; its asset removed when no section uses it now. */
+/**
+ * Mesh's clothing on LOD Lod's section Section, if any, unbound; its asset removed when no section uses it now, as
+ * Unreal's own Delete removes one (SClothAssetSelector): out of the mesh's list and renamed out of its package (so a
+ * new one can take its name), and each section whose clothing came after it in the list moved down one place, its
+ * build data too. A section names its clothing by that place, and the renderer finds its simulation by it.
+ */
 void RemoveCloth(USkeletalMesh& Mesh, int32 Lod, int32 Section)
 {
 	UClothingAssetBase* Old = Mesh.GetSectionClothingAsset(Lod, Section);
@@ -167,12 +174,40 @@ void RemoveCloth(USkeletalMesh& Mesh, int32 Lod, int32 Section)
 	{
 		return;
 	}
+	FScopedSkeletalMeshPostEditChange Rebuild(&Mesh);  // one rebuild, once the places are right
 	FSkeletalMeshClothingSystemUtilities::RemoveClothingFromSection(&Mesh, Lod, Section, nullptr);
-	TArray<UClothingAssetBase*> InUse;
-	Mesh.GetClothingAssetsInUse(InUse);
-	if (!InUse.Contains(Old))
+	// Whether another section still uses it is read from the imported model, which the unbind has just changed:
+	// GetClothingAssetsInUse reads the render data, which the rebuild above refreshes only when this returns.
+	const FGuid& Guid = Old->GetAssetGuid();
+	for (const FSkeletalMeshLODModel& Model : Mesh.GetImportedModel()->LODModels)
 	{
-		Mesh.GetMeshClothingAssets().Remove(Old);
+		for (const FSkelMeshSection& Each : Model.Sections)
+		{
+			if (Each.ClothingData.AssetGuid == Guid)
+			{
+				return;
+			}
+		}
+	}
+	int32 Removed = INDEX_NONE;
+	if (!Mesh.GetMeshClothingAssets().Find(Old, Removed))
+	{
+		return;
+	}
+	Mesh.GetMeshClothingAssets().RemoveAt(Removed);
+	Old->Rename(nullptr, GetTransientPackage());
+	for (FSkeletalMeshLODModel& Model : Mesh.GetImportedModel()->LODModels)
+	{
+		for (FSkelMeshSection& Each : Model.Sections)
+		{
+			if (Each.CorrespondClothAssetIndex > Removed)
+			{
+				--Each.CorrespondClothAssetIndex;
+				FSkelMeshSourceSectionUserData& User = Model.UserSectionsData.FindOrAdd(Each.OriginalDataSectionIndex);
+				User.CorrespondClothAssetIndex = Each.CorrespondClothAssetIndex;
+				User.ClothingData = Each.ClothingData;
+			}
+		}
 	}
 }
 } // namespace

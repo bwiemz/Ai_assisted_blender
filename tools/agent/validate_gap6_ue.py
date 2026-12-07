@@ -615,7 +615,7 @@ def roundtrip_check(out: Path, project: Path) -> list[gap5.Step]:
 
 
 #: The plugin's automation tests the ``cloth`` case runs: the ``roundtrip`` case's and G64's.
-CLOTH_TESTS = (*RAGDOLL_TESTS, "Cloth.Build", "AnimGraph.PostProcess")
+CLOTH_TESTS = (*RAGDOLL_TESTS, "Cloth.Build", "Cloth.Rebuild", "AnimGraph.PostProcess")
 #: Lyra's coat as cloth: the vertex groups (by prefix: her coat's spring bones) whose vertices
 #: are free, every other vertex of her mesh pinned; her one slot, the cloth's; its preset; and the
 #: max distance at the coat's tails (metres).

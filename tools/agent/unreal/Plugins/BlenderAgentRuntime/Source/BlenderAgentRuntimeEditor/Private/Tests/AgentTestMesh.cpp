@@ -80,6 +80,19 @@ TArray<FVector> SkirtPoints()
 	return Points;
 }
 
+TArray<FVector> HairPoints()
+{
+	TArray<FVector> Points;
+	for (int32 Row = 0; Row < 2; ++Row)
+	{
+		for (int32 Column = 0; Column < 3; ++Column)
+		{
+			Points.Add(FVector(10.0 * Column, 0.0, 155.0 - 10.0 * Row));
+		}
+	}
+	return Points;
+}
+
 TArray<FVector> TinyPoints()
 {
 	return {FVector(40.0, 0.0, 100.0), FVector(40.005, 0.0, 100.0), FVector(40.0, 0.0, 99.995),

@@ -683,7 +683,12 @@ def cloth_mask(
 def _cloth_part(obj: bpy.types.Object, material: str, attribute: str) -> tuple[Array, Array] | None:
     """The world positions (metres) at rest and mask values of ``obj``'s vertices on faces of
     ``material``, as the exporter writes the mesh (its modifiers, not its skinning or a toon outline
-    shell); None when no face has it."""
+    shell; with shape keys and no other modifier, FBX keeps the keys and writes the stored positions,
+    as ``engines._rest_mesh`` has it); None when no face has it."""
+    data = cast(bpy.types.Mesh, obj.data)
+    keeps_keys = data.shape_keys is not None and not any(
+        not isinstance(m, bpy.types.ArmatureModifier) and m.name != OUTLINE_MODIFIER and (m.show_viewport or m.show_render)
+        for m in obj.modifiers)
     paused = [m for m in obj.modifiers if m.show_viewport
               and (isinstance(m, bpy.types.ArmatureModifier) or m.name == OUTLINE_MODIFIER)]
     for modifier in paused:
@@ -713,7 +718,8 @@ def _cloth_part(obj: bpy.types.Object, material: str, attribute: str) -> tuple[A
             mesh.loops.foreach_get("vertex_index", corners)
             used = np.unique(np.concatenate([corners[starts[f]:starts[f] + counts[f]] for f in faces]))
             local = np.zeros(len(mesh.vertices) * 3)
-            mesh.vertices.foreach_get("co", local)
+            # Kept keys: the mesh is the stored one, vertex for vertex (no modifier changes it).
+            (data if keeps_keys else mesh).vertices.foreach_get("co", local)
             values = np.zeros(len(mesh.vertices))
             cast(bpy.types.FloatAttribute, found).data.foreach_get("value", values)
         finally:

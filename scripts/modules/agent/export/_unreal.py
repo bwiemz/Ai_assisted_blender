@@ -677,7 +677,8 @@ def make_post_process(mesh, springs):
 
 
 def apply_cloth(mesh):
-    """Each cloth of the cloth JSON bound to its material's section at its LOD, its max distances
+    """Each cloth of the cloth JSON bound to its material's section at its LOD (the slot found as
+    Unreal names it, ``_slot_key``: it rewrites a '.' or space in an FBX name), its max distances
     and backstops painted from the file's points and its preset applied, by BlenderAgent's
     BlenderAgentRuntime plugin (AgentClothLibrary: 5.9's Python cannot make cloth); the mesh saved.
     How many were bound: a cloth the plugin refuses is an error (its reason is in LogAgentCloth);
@@ -692,10 +693,15 @@ def apply_cloth(mesh):
         return 0
     with open(_path(relative), encoding="utf-8") as handle:
         data = json.load(handle)
+    slots = {}
+    for slot in mesh.get_editor_property("materials"):
+        name = slot.get_editor_property("material_slot_name")
+        slots.setdefault(_slot_key(name), name)
     bound = 0
     for cloth in data["cloths"]:
         points = [unreal.Vector(*point) for point in cloth["points"]]
-        if library.create_cloth_from_mask(mesh, cloth["lod"], cloth["material"], points, cloth["max_distance"],
+        material = slots.get(_slot_key(cloth["material"]), cloth["material"])
+        if library.create_cloth_from_mask(mesh, cloth["lod"], material, points, cloth["max_distance"],
                                           cloth["backstop"], cloth["preset"]):
             bound += 1
         else:

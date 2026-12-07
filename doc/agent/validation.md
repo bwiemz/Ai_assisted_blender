@@ -2428,12 +2428,12 @@ python3 tools/agent/validate_gap6_ue.py --only cloth --out ~/BlenderAgent/bench-
 The check has three steps:
 
 - **Build.** The BlenderAgentRuntime plugin is built into AgentCheck.
-- **Tests.** Every plugin automation test runs, `BlenderAgent.Cloth.Build` and `BlenderAgent.AnimGraph.PostProcess` included.
+- **Tests.** Every plugin automation test runs, `BlenderAgent.Cloth.Build`, `BlenderAgent.Cloth.Rebuild` and `BlenderAgent.AnimGraph.PostProcess` included.
 - **Lyra.** Gap list 5's export of Lyra is copied first. The installed build opens the copy's `lyra.blend` and pins every vertex of her mesh that no coat spring bone weighs. It makes the coat's mask, 15 cm at the tails, and writes `Lyra.cloth.json` for her one slot, `AgentToon_SK_Lyra`, at the coat preset. It then writes the import script again; the script binds the cloth and gives her mesh the post-process Anim Blueprint. `roundtrip.run` imports her and compares.
 
 Each step must pass. Lyra must meet four conditions:
 
-- No mismatch.
+- No mismatch. Since the G64 review this includes the pose: no bone outside a spring chain may move more than 1e-3 cm when the post-process Anim Blueprint plays.
 - Her slot's section holds the cloth, with vertices free to move.
 - The post-process Anim Blueprint is set.
 - In 2 s of her slash, every hair spring's tip moves more than 1 cm from where it is without the springs.
@@ -2456,3 +2456,37 @@ Every hair chain swung by about the same angle at its root, 53° to 54°, from t
 A dry run of the Blender side, before the first Unreal run, found one bug. `export_cloth` wrote 68,278 points for her 34,139 vertices: it evaluated her toon outline shell, which the exporter leaves out of the files. It now leaves the shell out too, and `test_export_cloth_leaves_the_outline_out` pins the fix.
 
 The full record is `roundtrip.json`, in `<out>/cloth/lyra/`.
+
+### After the G64 review
+
+The review's fix pass changed four things:
+
+- **The import now removes a replaced cloth the way Unreal's own Delete does.** It renames the cloth out of the mesh's package, so the new cloth can take its name, and moves every later section's clothing index down one.
+- **The cloth's material is found by Unreal's slot name.** `Coat.001` in Blender is `Coat_001` in Unreal.
+- **A mesh with shape keys gives the cloth the same positions FBX writes.** These are the stored positions when only skinning and the outline are on it, and the evaluated positions otherwise.
+- **The compare fails a post-process Anim Blueprint that moves bones outside the spring chains.**
+
+`BlenderAgent.Cloth.Rebuild` makes a skirt cloth and a hair cloth, then makes the skirt again, as a re-import does. With the old removal it failed in two ways:
+
+- The mesh held three clothing assets: the replaced one stayed in its package.
+- The new skirt cloth was named `Skirt_Cloth_1`, not `Skirt_Cloth_0`.
+
+Its clothing-index checks passed even then. Unreal's mesh build binds every clothing asset again (`FLODUtilities::RestoreClothingFromBackup`), which sets each section's index anew. The fix moves the indices down all the same, as Unreal's Delete does.
+
+The fix's first run failed `Cloth.Build` as well, because it asked `GetClothingAssetsInUse` whether another section still used the old cloth. That call reads the render data, which is rebuilt only when the removal returns. The removal now reads the imported model instead, which the unbind changes at once.
+
+The run of 2026-12-07 after the fix passed all three steps:
+
+| Step | Time |
+|---|---|
+| Build | 21.3 s |
+| Twelve automation tests | 12.7 s |
+| Lyra | 50.2 s |
+
+Lyra matched with no mismatch:
+
+- Her cloth, `AgentToon_SK_Lyra_Cloth_0`, has the same 34,107 vertices and 3,561 free ones as before.
+- 59 of her 152 bones moved more than 0.5 cm during the play. Every one of them is in or below a spring chain.
+- Her hair tips moved 7.6 to 84.7 cm.
+
+No engine file and no Blender config file was written.

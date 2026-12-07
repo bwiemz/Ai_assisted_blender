@@ -371,6 +371,30 @@ class ClothExportTest(unittest.TestCase):
         self.assertEqual(len(data["cloths"][0]["points"]), len(cast(bpy.types.Mesh, obj.data).vertices))
         self.assertTrue(shell.show_viewport)
 
+    def test_export_cloth_with_shape_keys(self) -> None:
+        # A skirt with a shape key at 1 (flared 30 % along X). With no modifier but its skinning
+        # (and outline), FBX keeps the keys and writes the stored positions, so the cloth takes
+        # those; with another modifier shown, FBX writes the evaluated mesh, keys applied, and so
+        # does the cloth (the exporter's rule, engines._rest_mesh).
+        obj = skirt(rows=10, ring=24)
+        with_material(obj, "Cloth")
+        _ = physics.cloth_mask(obj, pinned_group="waist", max_distance=0.2)
+        _ = obj.shape_key_add(name="Basis")
+        flare = obj.shape_key_add(name="Flare", from_mix=False)
+        for index in range(len(flare.data)):
+            cast(bpy.types.ShapeKeyPoint, cast(object, flare.data[index])).co.x *= 1.3
+        flare.value = 1.0
+        bpy.context.view_layer.update()
+        stored = np.array([v.co for v in cast(bpy.types.Mesh, obj.data).vertices])
+        engine = export.to_engine("UE5").T
+        data = physics.export_cloth([obj], None, cloths={"Cloth": "skirt"})
+        np.testing.assert_allclose(np.array(data["cloths"][0]["points"]), stored @ engine, atol=1e-4)
+        displace = cast(bpy.types.DisplaceModifier, obj.modifiers.new("Still", 'DISPLACE'))
+        displace.strength = 0.0
+        bpy.context.view_layer.update()
+        data = physics.export_cloth([obj], None, cloths={"Cloth": "skirt"})
+        np.testing.assert_allclose(np.array(data["cloths"][0]["points"]), stored * [1.3, 1.0, 1.0] @ engine, atol=1e-4)
+
     def test_export_cloth_refuses(self) -> None:
         obj = skirt()
         with_material(obj, "Cloth")

@@ -51,9 +51,10 @@ What is compared (``expected`` gives each, ``roundtrip_ue.py`` reads each back t
   within ``CLOTH_TOLERANCE`` cm (the nearest; the lowest of equals); its Chaos settings are its
   preset's (``CLOTH_PRESETS``).
 - ``post_process``, for an export with springs: the mesh's post-process Anim Blueprint is
-  ``ABP_<name>_Post``. How far it moved each spring's tip in a play of the first animation is
-  read back; that none moved is a note (an animation that does not move their parents, and no
-  gravity, moves none).
+  ``ABP_<name>_Post``. How far it moved each bone in a play of the first animation is read back:
+  a bone not below a spring chain's first bone that moved more than ``MOTION_THRESHOLD`` cm is a
+  mismatch (the blueprint did not pass on the pose it was given); that no spring's tip moved is a
+  note (an animation that does not move their parents, and no gravity, moves none).
 """
 
 from __future__ import annotations
@@ -363,9 +364,9 @@ def _expected(manifest: Mapping[str, Any], folder: Path) -> dict[str, Any]:
         cloth = _cloth(_read(folder, manifest["cloth"], "the cloth file"))
     post_process = None
     if kind == "skeletal" and springs is not None:
-        post_process = {"blueprint": f"ABP_{name}_Post",
-                        "tips": [chain["bones"][-1] for chain in cast(list[dict[str, Any]], springs["springs"])
-                                 if chain["bones"]]}
+        chains = [chain["bones"] for chain in cast(list[dict[str, Any]], springs["springs"]) if chain["bones"]]
+        post_process = {"blueprint": f"ABP_{name}_Post", "tips": [bones[-1] for bones in chains],
+                        "chain_roots": [bones[0] for bones in chains]}
     return {"name": name, "kind": kind, "destination": f"/Game/{name}", "lods": lods, "bones": bones,
             "sockets": sockets, "materials": materials, "collision": collision, "physics": physics,
             "animations": animations, "lightmap": lightmap, "springs": springs, "cloth": cloth,
@@ -451,7 +452,8 @@ def _compare(want: Mapping[str, Any], got: Mapping[str, Any], verdict: _Verdict)
     if want["cloth"] is not None:
         _compare_cloth(want["cloth"], cast(list[dict[str, Any]], got.get("cloth") or []), verdict)
     if want["post_process"] is not None:
-        _compare_post_process(want["post_process"], cast(dict[str, Any] | None, got.get("post_process")), verdict)
+        _compare_post_process(want["post_process"], cast(dict[str, Any] | None, got.get("post_process")),
+                              cast(dict[str, Any], cast(dict[str, Any], got.get("bones") or {}).get("parents") or {}), verdict)
 
 
 def _compare_lods(want: Mapping[str, Any], got: Mapping[str, Any], verdict: _Verdict) -> None:
@@ -941,13 +943,31 @@ def _compare_cloth_item(entry: Mapping[str, Any], item: Mapping[str, Any], grid:
             verdict.differ(f"{at}.{key}", value, item.get(key))
 
 
-def _compare_post_process(want: Mapping[str, Any], held: Mapping[str, Any] | None, verdict: _Verdict) -> None:
+def _below_a_chain(bone: str, parents: Mapping[str, Any], roots: set[str]) -> bool:
+    """Whether a bone of ``roots`` (the spring chains' first bones) is above ``bone``, by ``parents``."""
+    seen: set[str] = set()
+    parent = parents.get(bone)
+    while isinstance(parent, str) and parent not in seen:
+        if parent in roots:
+            return True
+        seen.add(parent)
+        parent = parents.get(parent)
+    return False
+
+
+def _compare_post_process(want: Mapping[str, Any], held: Mapping[str, Any] | None, parents: Mapping[str, Any],
+                          verdict: _Verdict) -> None:
     blueprint = str(want["blueprint"])
     path = None if not held else held.get("blueprint")
     if not isinstance(path, str) or not path.endswith(f"/{blueprint}.{blueprint}_C"):
         verdict.differ("post_process.blueprint", blueprint, path)
         return
     motion = cast(dict[str, Any], (held or {}).get("motion") or {})
+    roots = set(cast(list[str], want["chain_roots"]))
+    strays = {str(bone): moved for bone, moved in motion.items()
+              if (_number(moved) or 0.0) > MOTION_THRESHOLD and not _below_a_chain(str(bone), parents, roots)}
+    if strays:
+        verdict.differ("post_process.pose", {}, dict(sorted(strays.items(), key=lambda item: -float(item[1]))[:8]))
     tips = {str(tip): motion.get(tip) for tip in cast(list[str], want["tips"])}
     if not any((_number(moved) or 0.0) > MOTION_THRESHOLD for moved in tips.values()):
         verdict.notes.append({"note": "post_process.motion", "tips": tips, "animation": (held or {}).get("animation"),

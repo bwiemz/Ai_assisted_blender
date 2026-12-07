@@ -1007,11 +1007,12 @@ class ExportEnginesTest(unittest.TestCase):
     def test_ue_script_binds_the_cloth(self) -> None:
         """With the cloth JSON and BlenderAgent's plugin, the script has AgentClothLibrary bind
         each cloth to its material's section (points as vectors, its max distances, backstops and
-        preset) and saves the mesh; a refusal is an error, a missing plugin a warning."""
+        preset) and saves the mesh; a refusal is an error, a missing plugin a warning. A material
+        is found by its slot as Unreal names it (Unreal rewrites a '.' in an FBX name)."""
         manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
         text = (self.folder / "ue" / manifest["script"]).read_text()
         cloth = {"format": "agent.cloth", "version": 1, "target": "UE5",
-                 "cloths": [{"material": "Coat", "preset": "coat", "lod": 0, "points": [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]],
+                 "cloths": [{"material": "Coat.001", "preset": "coat", "lod": 0, "points": [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]],
                              "max_distance": [0.0, 10.0], "backstop": [0.0, 10.0]},
                             {"material": "Scarf", "preset": "scarf", "lod": 0, "points": [[6.0, 7.0, 8.0]],
                              "max_distance": [5.0], "backstop": [5.0]}]}
@@ -1028,10 +1029,25 @@ class ExportEnginesTest(unittest.TestCase):
                 calls.append(args)
                 return args[2] not in cls.refuses
 
+        class Slot:
+            name: str
+
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def get_editor_property(self, key: str) -> object:
+                return {"material_slot_name": self.name}[key]
+
+        class Mesh:
+            def get_editor_property(self, key: str) -> object:
+                return {"materials": [Slot("Coat_001"), Slot("Scarf")]}[key]
+
+        mesh = Mesh()
+
         def run(*, plugin: bool, relative: str | None = "Hero.cloth.json") -> int:
             for kept in said.values():
                 kept.clear()
-            scope = script_functions(text, "apply_cloth", "_path")
+            scope = script_functions(text, "apply_cloth", "_path", "_slot_key")
             unreal = SimpleNamespace(EditorAssetLibrary=SimpleNamespace(save_loaded_asset=saved.append),
                                      Vector=lambda x, y, z: ("V", x, y, z),  # pyright: ignore[reportUnknownLambdaType]
                                      log=said["log"].append, log_warning=said["log_warning"].append,
@@ -1040,13 +1056,13 @@ class ExportEnginesTest(unittest.TestCase):
                 unreal.AgentClothLibrary = Library
             scope.update(unreal=unreal, MANIFEST={"name": "Hero", "cloth": relative}, FOLDER=str(self.folder),
                          os=os, json=json)
-            return int(scope["apply_cloth"]("SK_Hero"))
+            return int(scope["apply_cloth"](mesh))
 
         self.assertEqual(run(plugin=True), 2)
-        self.assertEqual(calls[0], ("SK_Hero", 0, "Coat", [("V", 0.0, 1.0, 2.0), ("V", 3.0, 4.0, 5.0)],
+        self.assertEqual(calls[0], (mesh, 0, "Coat_001", [("V", 0.0, 1.0, 2.0), ("V", 3.0, 4.0, 5.0)],
                                     [0.0, 10.0], [0.0, 10.0], "coat"))
         self.assertEqual(calls[1][2:], ("Scarf", [("V", 6.0, 7.0, 8.0)], [5.0], [5.0], "scarf"))
-        self.assertEqual(saved, ["SK_Hero"])
+        self.assertEqual(saved, [mesh])
         self.assertEqual((said["log_warning"], said["log_error"]), ([], []))
         Library.refuses = {"Scarf"}
         self.assertEqual(run(plugin=True), 1)

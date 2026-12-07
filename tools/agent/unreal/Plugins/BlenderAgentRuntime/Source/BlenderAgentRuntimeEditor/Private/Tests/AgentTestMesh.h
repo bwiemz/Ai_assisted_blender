@@ -30,6 +30,9 @@ USkeletalMesh* MakeSkinnedMesh(const FString& Name);
 /** The Skirt slot's points, in centimetres, row by row from the top, each row from -X to +X. */
 TArray<FVector> SkirtPoints();
 
+/** The Hair slot's points, in centimetres, row by row from the top, each row from -X to +X. */
+TArray<FVector> HairPoints();
+
 /** The Tiny slot's points, in centimetres. */
 TArray<FVector> TinyPoints();
 } // namespace AgentTest
