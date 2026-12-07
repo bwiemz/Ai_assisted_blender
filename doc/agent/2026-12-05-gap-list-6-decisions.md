@@ -332,3 +332,44 @@ Findings:
 - An attribute filter that cannot compare warns and passes every point to `InsideFilter`, so a broken filter fails open. In run 1, every filter still selected `$Density`, a Double, against a String constant. `pcg_ue.py` reads back each filter's attribute and constant, and raises unless they hold Kind and the branch's string.
 - `delete_asset` on run 1's level failed in run 2. That level is not partitioned and holds PCG volumes. The editor loaded it, force-deleted it and cleaned up its world, yet `ForceDeleteObjects` deleted nothing and the `.umap` stayed on disk. The log gives no reason. `pcg.build` therefore deletes the earlier level's and graphs' files (its own paths only) just before Unreal starts. It does so after the plugin build and the Zen check, so a rerun that stops at either keeps the earlier level (G67 review).
 - Three graphs (7, 472 and 16 instances) were all seen generated at the first look, 3 s after generation started.
+
+### Task 164 (G68): toon lighting rigs, the post-process outline and exposure
+
+Discovery (the Unreal 5.9 source, 2026-12-07). Python reaches every step, so no C++ fallback is needed:
+
+| Step | Python in 5.9 | How |
+|---|---|---|
+| Key and rim directional lights | yes | `spawn_actor_from_class(DirectionalLight, location, make_rot_from_x(-toward))`; on its component: `set_mobility`, `set_intensity`, `set_light_color` (stored as 8-bit sRGB), and `diffuse_scale`, `specular_scale`, `cast_shadows`, `atmosphere_sun_light` and `forward_shading_priority` by `set_editor_property` |
+| Fill sky light | yes | `SkyLight`: `source_type` by `set_editor_property` (there is no setter), then `set_cubemap`, `set_intensity`, `set_light_color` and `recapture_sky` |
+| Exposure and grading | yes | The post-process volume's `settings`: each `override_<name>` and its value; `color_saturation` and `color_contrast` are `Vector4`s |
+| A post-process material | yes | `material_domain` `MD_POST_PROCESS`, `blendable_location`, `MaterialExpressionSceneTexture` (`scene_texture_id`), a Custom node, and `MaterialExpressionSubstratePostProcess` into the front material |
+| Its parameters in the volume | yes | `unreal.MaterialLibrary.create_dynamic_material_instance` (5.9's Python name for `UKismetMaterialLibrary`, as `UKismetMathLibrary` is `unreal.MathLibrary`), then `weighted_blendables`. The dynamic instance's getters are `get_scalar_parameter_value` and `get_vector_parameter_value` (their ScriptName). |
+| The Lit view for orthographic shots | yes | `LevelEditorSubsystem.pilot_level_actor(camera)`, then `AutomationLibrary.set_editor_active_viewport_view_mode(VMI_LIT)`, read back with `get_editor_active_viewport_view_mode`, then `eject_pilot_level_actor` |
+
+Findings:
+- **The toon master reads the main directional light.** `M_AgentToon` reads `ResolvedView.DirectionalLightDirection` and `DirectionalLightColor`, which come from `Scene->SimpleDirectionalLight`.
+  - That light is the first movable or stationary directional light added to the scene (`RendererScene.cpp`, `AddLightSceneInfo_RenderThread`).
+  - Removing it clears the choice, and no later removal chooses again. Only the next light added becomes the main light.
+  - So a rig's rim is added `RIM_AFTER` (1 s) after the key, once the key's render state has settled, and the key is never re-registered afterwards.
+- **Forward shading picks its own light.** Forward shading and translucency choose by `ForwardShadingPriority`, then by intensity (`LightGridInjection.cpp`). The key gets priority 1, the rim 0.
+- **Manual exposure, physical camera off.** The white point is `EV100ToLuminance(LuminanceMax, 0)`. `LuminanceMax` is 1 in AgentCheck: its `r.DefaultFeature.AutoExposure.ExtendDefaultLuminanceRange` is 0, which fixes it at 1, and with the extended range it would be `0.78 / r.EyeAdaptation.LensAttenuation`, also 1 at the default attenuation of 0.78.
+  - The image is therefore scaled by 2^`auto_exposure_bias`, and a rig's EV100 is applied exactly as `auto_exposure_bias = -EV100`.
+  - The toon master's colour is the authored colour times the view's light colour (lux / pi). A rig's EV100 of log2(key lux / pi) therefore shows the toon colours as authored. Each rig's EV100 is within 0.01 of that.
+- **The mask shots go neutral.** `M_AgentMask` is unlit white at 1, so under `toon_day`'s EV100 of 14.54 it would show at 4e-5, black. Before the mask shots the volume goes neutral: exposure 2^0, grading off, outline off.
+- **Normals under Substrate.** A post-process lookup of `PPI_WorldNormal` reads the first BSDF's Substrate GBuffer for formats 0 and 1 (`MaterialTemplate.ush`). AgentCheck sets `r.Substrate.ProjectGBufferFormat=0`.
+- **Where the outline is drawn.** `M_AgentPostOutline` is drawn after tonemapping (`BL_SceneColorAfterTonemapping`), so its `Color` is display RGB, untouched by exposure and grading. The scene textures it samples are wired into the Custom node as inputs, so the shader binds them.
+- **The gym's orthographic shots were Unlit.** `take_high_res_screenshot` locks the level viewport to the shot's camera. A viewport locked to an orthographic camera reports itself as orthographic (`FLevelEditorViewportClient::GetViewportType`: `LVT_OrthoFreelook`), and an orthographic viewport uses its orthographic view mode, Unlit by default (`SLevelViewport.cpp`).
+  - Unlit turns the Lighting show flag off. Unreal then treats the view as a debug view (`IsAutoExposureDebugMode`) and sets the exposure compensation to 1, so the volume's bias does nothing. No light reaches the materials either.
+  - The toon master still shaded, because it reads the view's main light itself. Gap list 5's sun preset (bias 0) therefore looked right: exposure 2^0 is what Unlit gives.
+  - Under a rig, the hero came out white: 400 lux / pi at exposure 1 instead of 2^-7.
+  - The gym now pilots its first camera, sets the view mode to Lit (the orthographic one, as the viewport is then orthographic), reads it back into `view_mode`, and ejects the pilot. `gym.applied` fails a run whose view mode is not Lit.
+- **How it was found.** Five probes on 2026-12-07, each run alone in AgentCheck:
+  - A lit cube and then the toon master (tinted grey), shot through a perspective camera, kept their colour from pi lux at bias 0 to 400 lux at bias -7 (123 and 122 of 255). The rim, the fill and the grading changed nothing.
+  - Through the gym itself, a sun preset at 8 pi lux with bias -3 burnt out. A rig at pi lux with EV100 0 matched Blender within 0.019 in every view.
+- **The outline's thresholds.** On a flat slope the Sobel gives `depthEdge = 8 x slope per texel x Width / depth`. In the gym's framing (0.53 cm a pixel, the hero about 224 cm away) a face at 45 degrees gives 0.028 at Width 1.5, so 0.02 would ink whole slanted faces.
+  - A silhouette over another part (a step of about 20 cm) gives about 0.36.
+  - The normal Sobel is about 4 x the normals' difference across a crease: a 20 degree crease gives 1.4 and a 90 degree one 5.7. The head's curvature gives about 0.54.
+  - The rigs use a depth threshold of 0.1 and a normal threshold of 1.5.
+- **The gym shows the animation alone.** Blender's gym renders the skinned mesh, with no cloth simulation and no springs. Unreal's shots now match that: skeletal meshes are shot with `bDisableClothSimulation` and `bDisablePostProcessBlueprint` (the springs' post-process Anim Blueprint from Task 158, which moved Lyra's skirt and hair tips out of Blender's silhouette).
+  - The masters are built with the clothing usage. Without it, Unreal sets the usage when a material goes on a cloth character and recompiles, drawing the default material meanwhile.
+  - In the old Unlit view that fallback drew light grey and cleared the mask threshold. That is how the strip had passed.

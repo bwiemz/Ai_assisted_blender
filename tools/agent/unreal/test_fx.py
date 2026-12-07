@@ -507,6 +507,7 @@ class BuildRunTest(unittest.TestCase):
               mock.patch.object(ue, "run_script", side_effect=started)):
             for kwargs, error, words in (({"kind": "SMOKE"}, ValueError, "kind"), ({"project": 5}, TypeError, "project"),
                                          ({"out": 5}, TypeError, "out"), ({"lighting": "noon"}, ValueError, "noon"),
+                                         ({"lighting": "toon_day"}, ValueError, "toon rig"),
                                          ({"name": "a b"}, ValueError, "name")):
                 with self.subTest(words=words), self.assertRaisesRegex(error, words):
                     _ = fx.build(str(kwargs.pop("kind", "TRAIL")), str(trail), **kwargs)  # pyright: ignore[reportArgumentType]

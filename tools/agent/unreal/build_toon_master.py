@@ -7,8 +7,9 @@ Build BlenderAgent's toon master materials in Unreal Editor 5.9: ``/Game/Blender
 and ``/Game/BlenderAgent/M_AgentOutline``, which the Unreal script of a toon export
 (``agent.export.export_asset(..., toon=True)``) parents ``MI_<name>`` and ``MI_<name>_Outline``
 to, ``/Game/BlenderAgent/M_AgentMask``, which the lookdev gym (``gym.py``) puts on every slot
-for its silhouette shots, and ``/Game/BlenderAgent/M_AgentVAT`` and ``M_AgentFlipbook``, which the
-effects ``fx.py`` makes parent its instances to. Run it inside the editor with a renderer (materials only compile with one)::
+for its silhouette shots, ``/Game/BlenderAgent/M_AgentVAT`` and ``M_AgentFlipbook``, which the
+effects ``fx.py`` makes parent its instances to, and ``/Game/BlenderAgent/M_AgentPostOutline``,
+the post-process outline a toon rig's ``outline`` puts in the gym's post-process volume. Run it inside the editor with a renderer (materials only compile with one)::
 
     python3 -c "import sys; sys.path.insert(0, 'tools/agent/unreal'); import ue; \\
         print(ue.run_script(ue.make_project(Path('~/BlenderAgent/ue/AgentCheck')), \\
@@ -47,6 +48,18 @@ to where u of UV channel ``AlphaUV`` is at least 0.5, as the surface is, and wit
 **M_AgentMask** is unlit emissive white, two-sided, with no parameters: on black, the shot of a
 mesh wearing it is its silhouette.
 
+M_AgentToon, M_AgentOutline and M_AgentMask are built for skeletal meshes, morph targets, clothing
+and static lighting. Without a usage a mesh needs, Unreal sets it when the material goes on and
+recompiles, drawing the default material until it is done: a cloth character's mask shots would
+show that, not white.
+
+**M_AgentPostOutline** is a post-process material after tonemapping (a Substrate Post Process):
+the scene's colour, with ``Color`` (display RGB: exposure and grading are done) where a Sobel
+filter of the scene's depth or of its world normals, sampled ``Width`` pixels apart, finds an
+edge: the depth's gradient as a fraction of the depth there above ``DepthThreshold``, or, on a
+surface, the normals' above ``NormalThreshold``. Its defaults are ``POST_OUTLINE_SCALARS`` and
+black.
+
 **M_AgentVAT** plays a vertex animation texture (``agent.vfx.export_vat``'s) on a Niagara mesh
 particle: each vertex reads the texel at its index (UV channel ``VATUV``, flipped to Unreal's v)
 moved down ``Frame`` × ``RowsPerFrame`` / ``Height`` (``Frame`` below 0: the frame the particle's
@@ -84,6 +97,7 @@ OUTLINE = "M_AgentOutline"
 MASK = "M_AgentMask"
 VAT = "M_AgentVAT"
 FLIPBOOK = "M_AgentFlipbook"
+POST_OUTLINE = "M_AgentPostOutline"
 PROFILE = "TP_AgentToon"
 LIBRARY = unreal.MaterialEditingLibrary
 
@@ -219,6 +233,38 @@ _OUTLINE_OFFSET = "return (2.0 * Normal - 1.0) * Scale * Width;"
 _VERTEX_NORMAL_OFFSET = "return Normal * Width;"
 _BACK_FACES = "return Sign < 0.0 ? Alpha : 0.0;"
 
+#: M_AgentPostOutline's scalars and colour, by default: a black line from 1-pixel samples.
+POST_OUTLINE_SCALARS = {"Width": 1.0, "DepthThreshold": 0.1, "NormalThreshold": 0.8}
+POST_OUTLINE_COLOR = (0.0, 0.0, 0.0, 1.0)
+
+#: The scene's depth and normals Sobel-filtered from samples ``Width`` pixels apart: an edge where
+#: the depth's gradient, as a fraction of the depth here, passes ``DepthThreshold``, or (on a
+#: surface: background pixels have no normal) the normals' gradient passes ``NormalThreshold``.
+_POST_OUTLINE = """
+float2 uv = GetDefaultSceneTextureUV(Parameters, PPI_SceneDepth);
+float2 texel = View.BufferSizeAndInvSize.zw * max(Width, 0.0);
+float2 offsets[8] = {float2(-1, -1), float2(0, -1), float2(1, -1), float2(-1, 0), float2(1, 0), float2(-1, 1),
+                     float2(0, 1), float2(1, 1)};
+float wx[8] = {-1, 0, 1, -2, 2, -1, 0, 1};
+float wy[8] = {-1, -2, -1, 0, 0, 1, 2, 1};
+float2 gd = float2(0, 0);
+float3 gnx = float3(0, 0, 0);
+float3 gny = float3(0, 0, 0);
+for (int i = 0; i < 8; i++)
+{
+    float2 at = uv + offsets[i] * texel;
+    float d = SceneTextureLookup(at, PPI_SceneDepth, false).r;
+    float3 n = SceneTextureLookup(at, PPI_WorldNormal, false).rgb;
+    gd += float2(wx[i], wy[i]) * d;
+    gnx += wx[i] * n;
+    gny += wy[i] * n;
+}
+float depthEdge = length(gd) / max(Depth.r, 1.0);
+float normalEdge = dot(Normal.rgb, Normal.rgb) > 0.25 ? sqrt(dot(gnx, gnx) + dot(gny, gny)) : 0.0;
+float edge = (depthEdge > DepthThreshold || normalEdge > NormalThreshold) ? 1.0 : 0.0;
+return lerp(Scene.rgb, Ink.rgb, edge);
+"""
+
 
 def report(**values):
     """One ``AGENT_UE {json}`` line for ``ue.results``."""
@@ -344,7 +390,7 @@ class Graph:
 
 
 def usages(material):
-    for usage in ("MATUSAGE_SKELETAL_MESH", "MATUSAGE_MORPH_TARGETS", "MATUSAGE_STATIC_LIGHTING"):
+    for usage in ("MATUSAGE_SKELETAL_MESH", "MATUSAGE_MORPH_TARGETS", "MATUSAGE_CLOTHING", "MATUSAGE_STATIC_LIGHTING"):
         LIBRARY.set_material_usage(material, getattr(unreal.MaterialUsage, usage))
 
 
@@ -543,6 +589,32 @@ def build_flipbook(textures):
     return material
 
 
+def build_post_outline():
+    """M_AgentPostOutline (module notes): a post-process material after tonemapping, the scene's
+    colour with ``Color`` drawn where the Sobel of its depth or normals finds an edge."""
+    material = empty_material(POST_OUTLINE)
+    material.set_editor_property("material_domain", unreal.MaterialDomain.MD_POST_PROCESS)
+    material.set_editor_property("blendable_location", unreal.BlendableLocation.BL_SCENE_COLOR_AFTER_TONEMAPPING)
+    g = Graph(material)
+    scalars = {name: g.node(unreal.MaterialExpressionScalarParameter, 2, parameter_name=name, default_value=value)
+               for name, value in POST_OUTLINE_SCALARS.items()}
+    ink = g.node(unreal.MaterialExpressionVectorParameter, 2, parameter_name="Color",
+                 default_value=unreal.LinearColor(*POST_OUTLINE_COLOR))
+
+    def scene(texture):
+        return g.node(unreal.MaterialExpressionSceneTexture, 2, scene_texture_id=getattr(unreal.SceneTextureId, texture))
+
+    # The scene textures go in as inputs (the centre's), so the shader binds them for the lookups.
+    outlined = g.custom(1, "AgentPostOutline (Sobel of depth and normals)", _POST_OUTLINE, {
+        "Scene": (scene("PPI_POST_PROCESS_INPUT0"), "Color"), "Depth": (scene("PPI_SCENE_DEPTH"), "Color"),
+        "Normal": (scene("PPI_WORLD_NORMAL"), "Color"), "Width": (scalars["Width"], ""), "Ink": (ink, ""),
+        "DepthThreshold": (scalars["DepthThreshold"], ""), "NormalThreshold": (scalars["NormalThreshold"], "")})
+    post = g.node(unreal.MaterialExpressionSubstratePostProcess, 0)
+    g.connect(outlined, "", post, "Color")
+    g.output(post, "", "MP_FRONT_MATERIAL")
+    return material
+
+
 def compile_and_save(material):
     errors = [str(e) for e in LIBRARY.recompile_material(material)]
     for error in errors:
@@ -564,6 +636,7 @@ def main():
     ok = compile_and_save(build_mask()) and ok
     ok = compile_and_save(build_vat(default_textures(VAT_TEXTURES, "T_AgentVATDefault_"))) and ok
     ok = compile_and_save(build_flipbook(default_textures(FLIPBOOK_TEXTURES, "T_AgentFlipbookDefault_"))) and ok
+    ok = compile_and_save(build_post_outline()) and ok
     report(step="done", ok=ok)
 
 

@@ -62,8 +62,9 @@ import roundtrip  # beside this file
 import ue  # beside this file
 from agent_labels import gpu  # scripts/modules
 
-__all__ = ("BANDS", "CVARS", "MOST_FRAMES", "PASS_IOU", "PASS_SHARE_DELTA", "SIZE", "STILL_PIXELS", "STRIP_IOU",
-           "compare", "framing", "lighting_preset", "lighting_presets", "lightness", "run", "strip", "strip_times")
+__all__ = ("BANDS", "CVARS", "LIT_VIEW", "MOST_FRAMES", "PASS_IOU", "PASS_SHARE_DELTA", "SIZE", "STILL_PIXELS", "STRIP_IOU",
+           "applied", "compare", "framing", "lighting_preset", "lighting_presets", "lightness", "run", "strip",
+           "strip_times")
 
 GYM_FILE = "gym.json"
 SHEET_FILE = "gym_sheet.png"
@@ -88,6 +89,22 @@ MOST_FRAMES = 64
 BANDS = (0.33, 0.66)
 CVARS: Mapping[str, str] = {"r.Streaming.PoolSize": "2048"}
 LIGHTING = HERE / "lighting"
+#: A lighting preset's fields: gap list 5's form (one sun) or a toon rig's.
+PRESET_FIELDS = frozenset({"description", "sun", "intensity", "post"})
+RIG_FIELDS = frozenset({"description", "key", "fill", "rim", "exposure_ev100", "outline", "grading", "post"})
+#: The post-process settings a rig's ``exposure_ev100`` makes: manual, no physical camera.
+EXPOSURE_SETTINGS = ("auto_exposure_method", "auto_exposure_apply_physical_camera_exposure", "auto_exposure_bias")
+#: The view mode the shots must be taken in (``gym_ue.py`` sets it): an orthographic level viewport
+#: is Unlit by default, where Unreal ignores the volume's exposure and shows no light.
+LIT_VIEW = "VMI_LIT"
+#: The widest post-process outline, pixels.
+MOST_OUTLINE_WIDTH = 8.0
+#: How far a light read back may point from the preset's direction, degrees.
+STAGED_DEGREES = 0.5
+#: How far a light colour read back may be from the preset's (Unreal keeps it as 8-bit sRGB).
+STAGED_COLOUR = 0.01
+#: How far other numbers read back may be from the preset's, relative (absolute below 1).
+STAGED_TOLERANCE = 1e-4
 #: The critic worker's client, beside this folder in the source tree and in the install.
 CRITIC_CLIENT = HERE.parent / "critic" / "client.py"
 #: Seconds the editor waits before the first shot, for the shaders the import brings to compile.
@@ -112,16 +129,35 @@ def lighting_presets() -> list[str]:
 
 def lighting_preset(name: str) -> dict[str, Any]:
     """
-    The lighting preset ``name``: ``lighting/<name>.json`` beside this file, holding ``sun`` (the
-    direction toward the sun, in Unreal's axes), ``intensity`` (lux, above 0: pi makes the view's
-    light colour 1, which the toon master reads), ``post`` (post-process settings by
-    ``PostProcessSettings`` property name: numbers, true or false, or an ``AutoExposureMethod``
-    name for ``auto_exposure_method``) and ``description``.
+    The lighting preset ``name``: ``lighting/<name>.json`` beside this file, in one of two forms.
 
-    :return: ``name``, ``description``, ``sun``, ``intensity`` and ``post``.
+    Gap list 5's form holds ``sun`` (the direction toward the sun, in Unreal's axes), ``intensity``
+    (lux, above 0: pi makes the view's light colour 1, which the toon master reads), ``post``
+    (post-process settings by ``PostProcessSettings`` property name: numbers, true or false, or an
+    ``AutoExposureMethod`` name for ``auto_exposure_method``) and ``description``.
+
+    A toon rig holds ``key`` (a directional light: ``rotation``, its ``pitch`` (-90 to 90) and
+    ``yaw`` in degrees, as Unreal's rotator gives them; ``intensity`` in lux, above 0; ``color``,
+    linear RGB), ``fill`` (a sky light: ``intensity``, at least 0, a scale; ``color``), ``rim`` (a
+    second directional light, lighting specular only: ``rotation``, ``intensity``, ``color``),
+    ``exposure_ev100`` (manual exposure, no physical camera: the image is scaled by
+    2^-EV100, so the toon master's colours show as authored at log2(key intensity / pi)),
+    ``outline`` (``M_AgentPostOutline``: ``enabled``, true or false; ``width`` in pixels, above 0
+    and at most ``MOST_OUTLINE_WIDTH``; ``color``, display RGB 0 to 1; ``depth_threshold``, a
+    fraction of the depth, and ``normal_threshold``, of the normals' difference (0 to 2), above 0),
+    ``grading`` (``saturation``, at least 0; ``contrast``, above 0: 1 changes nothing), ``post``
+    and ``description``. Every part but ``key`` is optional; a part holds every field named here
+    and no other.
+
+    :return: ``name``, ``description``, ``sun`` and ``intensity`` (the rig's key's direction
+        toward the light and its intensity: what Blender's TOON is lit from), ``post`` (with a
+        rig's EV100 as ``auto_exposure_method`` ``AEM_MANUAL``, no physical camera exposure and
+        ``auto_exposure_bias`` -EV100), ``key`` (``rotation``, None for a sun; ``direction``,
+        ``intensity``, ``color``), and ``fill``, ``rim`` (with its ``direction``),
+        ``exposure_ev100``, ``outline`` and ``grading``, each None when the preset has none.
     :raises TypeError: For a name that is not a string.
     :raises ValueError: For a preset there is not (naming those there are), or a file that breaks
-        these rules.
+        these rules (naming the field).
     """
     if not isinstance(cast(object, name), str):  # callers send any JSON
         raise TypeError(f"lighting must be a preset's name, not {type(name).__name__}")
@@ -137,22 +173,225 @@ def lighting_preset(name: str) -> dict[str, Any]:
         # ValueError, not TypeError: the caller passed a good name; the file it names is broken, as with any other rule
         raise ValueError(f"lighting preset {path} must hold an object, not {type(data).__name__}")  # noqa: TRY004
     preset = cast(dict[str, object], data)
-    sun = preset.get("sun")
-    if not isinstance(sun, list) or len(cast(list[object], sun)) != 3 or not all(_real(v) for v in cast(list[object], sun)) \
-            or not any(cast(list[float], sun)):
-        raise ValueError(f"lighting preset {path}: sun must be 3 finite numbers, not all 0, not {sun!r}")
-    intensity = preset.get("intensity")
-    if not _real(intensity) or cast(float, intensity) <= 0.0:
-        raise ValueError(f"lighting preset {path}: intensity must be a finite number above 0, not {intensity!r}")
-    post = preset.get("post", {})
-    if not isinstance(post, dict) or not all(
-            isinstance(key, str) and (isinstance(value, (bool, str)) or _real(value))
-            for key, value in cast(dict[object, object], post).items()):
-        raise ValueError(f"lighting preset {path}: post must map setting names to numbers, true/false or names, "
-                         f"not {post!r}")
-    return {"name": name, "description": str(preset.get("description", "")),
-            "sun": [float(v) for v in cast(list[float], sun)], "intensity": float(cast(float, intensity)),
-            "post": dict(cast(dict[str, Any], post))}
+    where = f"lighting preset {path}"
+    rig = "key" in preset
+    unknown = sorted(set(preset) - (RIG_FIELDS if rig else PRESET_FIELDS))
+    if unknown:
+        raise ValueError(f"{where}: unknown fields {', '.join(unknown)}; "
+                         f"{'a toon rig' if rig else 'a sun preset'} has {', '.join(sorted(RIG_FIELDS if rig else PRESET_FIELDS))}")
+    post = _post(preset.get("post", {}), where)
+    found: dict[str, Any] = {"name": name, "description": str(preset.get("description", "")), "fill": None,
+                             "rim": None, "exposure_ev100": None, "outline": None, "grading": None}
+    if not rig:
+        sun = preset.get("sun")
+        if not isinstance(sun, list) or len(cast(list[object], sun)) != 3 or not all(_real(v) for v in cast(list[object], sun)) \
+                or not any(cast(list[float], sun)):
+            raise ValueError(f"{where}: sun must be 3 finite numbers, not all 0, not {sun!r}")
+        intensity = preset.get("intensity")
+        if not _real(intensity) or cast(float, intensity) <= 0.0:
+            raise ValueError(f"{where}: intensity must be a finite number above 0, not {intensity!r}")
+        direction = [float(v) for v in cast(list[float], sun)]
+        key = {"rotation": None, "direction": direction, "intensity": float(cast(float, intensity)),
+               "color": [1.0, 1.0, 1.0]}
+        return {**found, "sun": direction, "intensity": key["intensity"], "post": post, "key": key}
+    key = _light(preset["key"], f"{where}: key", aimed=True)
+    if "fill" in preset:
+        found["fill"] = _light(preset["fill"], f"{where}: fill", aimed=False)
+    if "rim" in preset:
+        found["rim"] = _light(preset["rim"], f"{where}: rim", aimed=True)
+    if "exposure_ev100" in preset:
+        ev100 = preset["exposure_ev100"]
+        if not _real(ev100):
+            raise ValueError(f"{where}: exposure_ev100 must be a finite number, not {ev100!r}")
+        clash = sorted(set(post) & set(EXPOSURE_SETTINGS))
+        if clash:
+            raise ValueError(f"{where}: post sets {', '.join(clash)}, which exposure_ev100 sets")
+        found["exposure_ev100"] = float(cast(float, ev100))
+        post.update(auto_exposure_method="AEM_MANUAL", auto_exposure_apply_physical_camera_exposure=False,
+                    auto_exposure_bias=-found["exposure_ev100"])
+    if "outline" in preset:
+        found["outline"] = _outline(preset["outline"], f"{where}: outline")
+    if "grading" in preset:
+        grading = _fields(preset["grading"], f"{where}: grading", ("saturation", "contrast"))
+        found["grading"] = {"saturation": _amount(grading["saturation"], f"{where}: grading.saturation", zero=True),
+                            "contrast": _amount(grading["contrast"], f"{where}: grading.contrast")}
+    return {**found, "sun": key["direction"], "intensity": key["intensity"], "post": post, "key": key}
+
+
+def _post(value: object, where: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or not all(
+            isinstance(key, str) and (isinstance(item, (bool, str)) or _real(item))
+            for key, item in cast(dict[object, object], value).items()):
+        raise ValueError(f"{where}: post must map setting names to numbers, true/false or names, not {value!r}")
+    return dict(cast(dict[str, Any], value))
+
+
+def _fields(value: object, where: str, names: Sequence[str]) -> dict[str, object]:
+    """``value`` as an object holding exactly ``names``."""
+    if not isinstance(value, dict):
+        # ValueError, as for any rule of the preset file: the caller passed a good name
+        raise ValueError(f"{where} must be an object, not {value!r}")  # noqa: TRY004
+    held = cast(dict[str, object], value)
+    missing, unknown = [n for n in names if n not in held], sorted(set(held) - set(names))
+    if missing or unknown:
+        raise ValueError(f"{where} must hold {', '.join(names)}" + (f"; it lacks {', '.join(missing)}" if missing else "")
+                         + (f"; unknown fields {', '.join(unknown)}" if unknown else ""))
+    return held
+
+
+def _amount(value: object, where: str, *, zero: bool = False, most: float | None = None) -> float:
+    """A finite number above 0 (or at least 0) and at most ``most``."""
+    if not _real(value) or cast(float, value) < 0.0 or (not zero and cast(float, value) == 0.0) \
+            or (most is not None and cast(float, value) > most):
+        bound = "at least 0" if zero else "above 0"
+        raise ValueError(f"{where} must be a finite number {bound}{f' and at most {most:g}' if most is not None else ''}, "
+                         f"not {value!r}")
+    return float(cast(float, value))
+
+
+def _colour(value: object, where: str, *, most: float | None = None) -> list[float]:
+    """Three finite numbers of at least 0 (and at most ``most``)."""
+    items = cast(list[object], value) if isinstance(value, list) else []
+    if len(items) != 3 or not all(_real(v) and cast(float, v) >= 0.0 and (most is None or cast(float, v) <= most)
+                                  for v in items):
+        limit = f" from 0 to {most:g}" if most is not None else " of at least 0"
+        raise ValueError(f"{where} must be 3 finite numbers{limit}, not {value!r}")
+    return [float(cast(float, v)) for v in items]
+
+
+def _light(value: object, where: str, *, aimed: bool) -> dict[str, Any]:
+    """A rig's light: its ``intensity`` and ``color``, and for a directional light (``aimed``)
+    its ``rotation`` and the ``direction`` toward the light that rotation gives, in Unreal's axes."""
+    held = _fields(value, where, ("rotation", "intensity", "color") if aimed else ("intensity", "color"))
+    light: dict[str, Any] = {"intensity": _amount(held["intensity"], f"{where}.intensity", zero=not aimed),
+                             "color": _colour(held["color"], f"{where}.color")}
+    if aimed:
+        rotation = _fields(held["rotation"], f"{where}.rotation", ("pitch", "yaw"))
+        pitch, yaw = rotation["pitch"], rotation["yaw"]
+        if not _real(pitch) or not -90.0 <= cast(float, pitch) <= 90.0:
+            raise ValueError(f"{where}.rotation.pitch must be a number of degrees from -90 to 90, not {pitch!r}")
+        if not _real(yaw):
+            raise ValueError(f"{where}.rotation.yaw must be a finite number of degrees, not {yaw!r}")
+        p, y = math.radians(cast(float, pitch)), math.radians(cast(float, yaw))
+        # The light shines along its rotator's x axis; the direction toward it is the opposite.
+        light["rotation"] = {"pitch": float(cast(float, pitch)), "yaw": float(cast(float, yaw))}
+        light["direction"] = [-math.cos(p) * math.cos(y), -math.cos(p) * math.sin(y), -math.sin(p)]
+    return light
+
+
+def _outline(value: object, where: str) -> dict[str, Any]:
+    held = _fields(value, where, ("enabled", "width", "color", "depth_threshold", "normal_threshold"))
+    if not isinstance(held["enabled"], bool):
+        raise ValueError(f"{where}.enabled must be true or false, not {held['enabled']!r}")  # noqa: TRY004 (the file's rule)
+    return {"enabled": held["enabled"],
+            "width": _amount(held["width"], f"{where}.width", most=MOST_OUTLINE_WIDTH),
+            "color": _colour(held["color"], f"{where}.color", most=1.0),
+            "depth_threshold": _amount(held["depth_threshold"], f"{where}.depth_threshold"),
+            "normal_threshold": _amount(held["normal_threshold"], f"{where}.normal_threshold", most=2.0)}
+
+
+def applied(preset: Mapping[str, Any], staged: object) -> list[str]:
+    """
+    What differs between ``preset`` (``lighting_preset``'s) and what ``gym_ue.py`` read back after
+    staging it (``staged``): the view mode (``LIT_VIEW``), each light's direction (within ``STAGED_DEGREES``), intensity and
+    colour (within ``STAGED_COLOUR``), the count of directional lights (the key, and the rim when
+    there is one), the rim lighting specular only, each ``post`` setting overridden at its value,
+    the grading's saturation and contrast, and the outline's material in the post-process volume
+    with its parameters (none when it is off). Numbers within ``STAGED_TOLERANCE``.
+
+    :return: One line per difference; empty when Unreal staged the preset as asked.
+    """
+    if not isinstance(staged, dict):
+        return ["Unreal read back no lighting"]
+    got = cast(dict[str, Any], staged)
+    problems: list[str] = []
+    if got.get("view_mode") != LIT_VIEW:
+        problems.append(f"the view mode is {got.get('view_mode')!r}, not {LIT_VIEW} (Unlit ignores the exposure "
+                        "and every light but the view's main one)")
+    rim = preset.get("rim")
+    lights = got.get("directional_lights")
+    if lights != 1 + (rim is not None):
+        problems.append(f"{lights} directional lights in the level, not {1 + (rim is not None)} (the key"
+                        f"{' and the rim' if rim is not None else ''})")
+    key = cast(Mapping[str, Any], preset["key"])
+    problems += _light_differs("key", key, got.get("key"), aimed=True)
+    for part, aimed in (("fill", False), ("rim", True)):
+        want = preset.get(part)
+        if want is None:
+            if got.get(part) is not None:
+                problems.append(f"Unreal staged a {part} the preset does not have")
+            continue
+        problems += _light_differs(part, cast(Mapping[str, Any], want), got.get(part), aimed=aimed)
+    if rim is not None and isinstance(got.get("rim"), dict):
+        held = cast(dict[str, Any], got["rim"])
+        for name, value in (("diffuse_scale", 0.0), ("specular_scale", 1.0)):
+            if not _near(held.get(name), value):
+                problems.append(f"rim {name} is {held.get(name)!r}, not {value} (the rim lights specular only)")
+    post = cast(dict[str, Any], got["post"]) if isinstance(got.get("post"), dict) else {}
+    for name, value in cast(Mapping[str, Any], preset["post"]).items():
+        held = post.get(name)
+        same = held == value if isinstance(value, (bool, str)) or isinstance(held, bool) else _near(held, value)
+        if not same:
+            problems.append(f"post {name} is {held!r}, not {value!r}")
+    grading = preset.get("grading")
+    if grading is not None:
+        held_grading = cast(dict[str, Any], got["grading"]) if isinstance(got.get("grading"), dict) else {}
+        for name in ("saturation", "contrast"):
+            want_vector = [1.0, 1.0, 1.0, float(cast(Mapping[str, float], grading)[name])]
+            held = held_grading.get(name)
+            if not (isinstance(held, list) and len(cast(list[object], held)) == 4
+                    and all(_near(h, w) for h, w in zip(cast(list[object], held), want_vector, strict=True))):
+                problems.append(f"grading {name} is {held!r}, not {want_vector}")
+    outline = cast(Mapping[str, Any] | None, preset.get("outline"))
+    held_outline = got.get("outline")
+    if outline is not None and outline["enabled"]:
+        if not isinstance(held_outline, dict):
+            problems.append("the outline is on, but the post-process volume holds no M_AgentPostOutline")
+        else:
+            held_parts = cast(dict[str, Any], held_outline)
+            if not _near(held_parts.get("weight"), 1.0):
+                problems.append(f"outline weight is {held_parts.get('weight')!r}, not 1")
+            for name in ("width", "depth_threshold", "normal_threshold"):
+                if not _near(held_parts.get(name), outline[name]):
+                    problems.append(f"outline {name} is {held_parts.get(name)!r}, not {outline[name]}")
+            if not _close(held_parts.get("color"), outline["color"], STAGED_TOLERANCE):
+                problems.append(f"outline color is {held_parts.get('color')!r}, not {outline['color']}")
+    elif isinstance(held_outline, dict) and not _near(cast(dict[str, Any], held_outline).get("weight"), 0.0):
+        problems.append("the outline is off, but M_AgentPostOutline weighs in the post-process volume")
+    return problems
+
+
+def _near(value: object, want: float) -> bool:
+    return _real(value) and abs(cast(float, value) - want) <= STAGED_TOLERANCE * max(1.0, abs(want))
+
+
+def _close(value: object, want: Sequence[float], tolerance: float) -> bool:
+    items = cast(list[object], value) if isinstance(value, list) else []
+    return len(items) == len(want) and all(_real(v) and abs(cast(float, v) - w) <= tolerance
+                                           for v, w in zip(items, want, strict=True))
+
+
+def _light_differs(part: str, want: Mapping[str, Any], held: object, *, aimed: bool) -> list[str]:
+    if not isinstance(held, dict):
+        return [f"Unreal staged no {part}"]
+    got = cast(dict[str, Any], held)
+    problems: list[str] = []
+    if aimed:
+        direction, toward = got.get("direction"), np.array(want["direction"], dtype=np.float64)
+        items = cast(list[object], direction) if isinstance(direction, list) else []
+        if len(items) != 3 or not all(_real(v) for v in items) or not any(cast(list[float], items)):
+            problems.append(f"{part} direction is {direction!r}, not a direction")
+        else:
+            seen = np.array(items, dtype=np.float64)
+            cosine = float(seen @ toward / (np.linalg.norm(seen) * np.linalg.norm(toward)))
+            degrees = math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
+            if degrees > STAGED_DEGREES:
+                problems.append(f"{part} direction is {degrees:.2f} degrees from the preset's")
+    if not _near(got.get("intensity"), float(want["intensity"])):
+        problems.append(f"{part} intensity is {got.get('intensity')!r}, not {want['intensity']}")
+    if not _close(got.get("color"), cast(Sequence[float], want["color"]), STAGED_COLOUR):
+        problems.append(f"{part} color is {got.get('color')!r}, not {want['color']}")
+    return problems
 
 
 def _check_axes(manifest: Mapping[str, Any]) -> None:
@@ -586,11 +825,12 @@ def _read(manifest_path: object, project: object, out: object) -> tuple[Path, di
 
 def _shoot(path: Path, manifest: Mapping[str, Any], shot_views: Sequence[View], sphere: tuple[list[float], float],
            preset: Mapping[str, Any], project: str | Path | None, folder: Path, labels: Sequence[str],
-           extra: Mapping[str, str] | None = None) -> tuple[list[dict[str, Any]], Path]:
+           extra: Mapping[str, str] | None = None) -> tuple[list[dict[str, Any]], Path, object]:
     """
     Unreal's shots, under the GPU lock the caller holds: the project with BlenderAgent's plugin
     built, ``gym_ue.py`` run (with ``extra`` arguments), and its shots, one per label in order,
-    moved into ``folder`` as ``unreal_{lit|mask}_<label>.png``. Also the editor's log.
+    moved into ``folder`` as ``unreal_{lit|mask}_<label>.png``. Also the editor's log and the
+    lighting it read back after staging the preset (``applied`` judges it; None if it gave none).
     """
     project_file = ue.make_project(Path(project or roundtrip.DEFAULT_PROJECT).expanduser(), plugins=(roundtrip.PLUGIN,))
     _build(project_file)
@@ -612,6 +852,7 @@ def _shoot(path: Path, manifest: Mapping[str, Any], shot_views: Sequence[View], 
         if got.get("error"):
             raise RuntimeError(f"the gym failed in Unreal: {got['error']} (log {editor.log})")
         taken = cast(list[dict[str, Any]], got["shots"])
+        staged = cast(object, got.get("lighting"))
         if len(taken) != len(labels):
             raise RuntimeError(f"Unreal shot {len(taken)} pictures, not {len(labels)} (log {editor.log})")
         folder.mkdir(parents=True, exist_ok=True)
@@ -626,7 +867,7 @@ def _shoot(path: Path, manifest: Mapping[str, Any], shot_views: Sequence[View], 
             shots.append(moved)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
-    return shots, Path(editor.log)
+    return shots, Path(editor.log), staged
 
 
 def _unload_critic() -> None:
@@ -659,8 +900,10 @@ def run(manifest_path: str, *, views: str | Sequence[str] = "TURNTABLE_8", light
     :param project: The Unreal project's folder; None: ``roundtrip.DEFAULT_PROJECT``.
     :param out: The folder to write to; None: ``gym`` beside the manifest.
     :return: ``shots`` (per view ``view``, ``lit`` and ``mask``: Unreal's PNGs), ``compare``
-        (``compare``'s entries), ``sheet``, ``log`` (the editor's), ``passed`` (every view
-        passed) and ``path`` (``gym.json``).
+        (``compare``'s entries), ``sheet``, ``log`` (the editor's), ``staged`` (the lighting
+        Unreal read back after staging the preset), ``applied`` (``applied``'s differences),
+        ``passed`` (every view passed and the lighting was staged as asked) and ``path``
+        (``gym.json``).
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For an export the gym cannot frame (``framing``), an unknown preset or view.
     :raises RuntimeError: Outside Blender or without the export's objects, if the engine's own Zen
@@ -674,12 +917,14 @@ def run(manifest_path: str, *, views: str | Sequence[str] = "TURNTABLE_8", light
     with gpu.lock("unreal"):
         _unload_critic()
         names = [view[0] for view in shot_views]
-        shots, log = _shoot(path, manifest, shot_views, sphere, preset, project, folder, names)
+        shots, log, staged = _shoot(path, manifest, shot_views, sphere, preset, project, folder, names)
         if [shot["view"] for shot in shots] != names:
             raise RuntimeError(f"Unreal shot {[shot['view'] for shot in shots]}, not {names}")
         compared, sheet = _blender_side(manifest, shot_views, shots, sphere, preset, folder)
-    result = {"shots": shots, "compare": compared, "sheet": sheet, "log": str(log),
-              "passed": bool(compared) and all(entry["passed"] for entry in compared)}
+    problems = applied(preset, staged)
+    result = {"shots": shots, "compare": compared, "sheet": sheet, "log": str(log), "staged": staged,
+              "applied": problems, "passed": bool(compared) and all(entry["passed"] for entry in compared)
+              and not problems}
     record = {"format": GYM_FORMAT, "version": 1, "manifest": str(path), "lighting": preset,
               "framing": {"centre": sphere[0], "radius": sphere[1]}, **result}
     gym_file = folder / GYM_FILE
@@ -708,8 +953,10 @@ def strip(manifest_path: str, animation: str, *, frames: int = 8, view: str = "t
     :return: ``frames`` (per time ``time`` in seconds, ``frame`` (Blender's), ``iou``,
         ``share_delta``, ``shares_blender``, ``shares_ue``, ``unreal_still`` (Unreal's mask the
         previous time's while Blender's moved: Unreal's pose did not change) and ``passed``: an
-        IoU of at least ``STRIP_IOU`` and Unreal not still), ``sheet``, ``passed`` (every time passed), ``shots`` (per time ``view``,
-        ``time``, ``lit`` and ``mask``), ``log`` (the editor's) and ``path`` (``strip.json``).
+        IoU of at least ``STRIP_IOU`` and Unreal not still), ``sheet``, ``passed`` (every time
+        passed and the lighting was staged as asked), ``shots`` (per time ``view``, ``time``,
+        ``lit`` and ``mask``), ``log`` (the editor's), ``staged`` and ``applied`` (as ``run``'s)
+        and ``path`` (``strip.json``).
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For an action the export lacks (naming those it has), a ``view`` that is
         not one view, ``frames`` out of range, an export without its frame rate, or as ``run``.
@@ -743,14 +990,16 @@ def strip(manifest_path: str, animation: str, *, frames: int = 8, view: str = "t
     with gpu.lock("unreal"):
         _unload_critic()
         labels = [f"strip_{index:02d}" for index in range(len(times))]
-        shots, log = _shoot(path, manifest, shot_views, sphere, preset, project, folder, labels,
-                            {"animation": animation, "times": json.dumps(times)})
+        shots, log, staged = _shoot(path, manifest, shot_views, sphere, preset, project, folder, labels,
+                                    {"animation": animation, "times": json.dumps(times)})
         if any(shot["view"] != view or shot.get("time") is None for shot in shots):
             raise RuntimeError(f"Unreal shot {[(shot['view'], shot.get('time')) for shot in shots]}, not {view!r} at "
                                f"each time")
         found, sheet = _blender_strip(manifest, entry, shot_views[0], times, shots, sphere, preset, folder)
-    result = {"frames": found, "sheet": sheet, "passed": bool(found) and all(item["passed"] for item in found),
-              "shots": shots, "log": str(log)}
+    problems = applied(preset, staged)
+    result = {"frames": found, "sheet": sheet,
+              "passed": bool(found) and all(item["passed"] for item in found) and not problems,
+              "shots": shots, "log": str(log), "staged": staged, "applied": problems}
     record = {"format": STRIP_FORMAT, "version": 1, "manifest": str(path), "animation": animation, "view": view,
               "lighting": preset, "framing": {"centre": sphere[0], "radius": sphere[1]}, **result}
     strip_file = folder / STRIP_FILE

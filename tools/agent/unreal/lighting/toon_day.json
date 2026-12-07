@@ -1,0 +1,59 @@
+{
+ "description": "Midday toon rig: a high warm-white sun (75000 lux) from the front right, a blue sky fill, a white rim from behind, slightly richer colour, and the post-process outline off (its settings kept): this is the rig the gym compares with Blender's TOON, which draws no post outline. Its EV100 (log2(75000 / pi)) shows the toon master's colours as authored; the tone curve, bloom, vignette and motion blur are off, as in toon_default.",
+ "key": {
+  "rotation": {
+   "pitch": -45.0,
+   "yaw": -150.0
+  },
+  "intensity": 75000.0,
+  "color": [
+   1.0,
+   0.97,
+   0.92
+  ]
+ },
+ "fill": {
+  "intensity": 1.0,
+  "color": [
+   0.55,
+   0.68,
+   1.0
+  ]
+ },
+ "rim": {
+  "rotation": {
+   "pitch": -20.0,
+   "yaw": 30.0
+  },
+  "intensity": 60000.0,
+  "color": [
+   1.0,
+   1.0,
+   1.0
+  ]
+ },
+ "exposure_ev100": 14.54,
+ "outline": {
+  "enabled": false,
+  "width": 1.5,
+  "color": [
+   0.04,
+   0.035,
+   0.05
+  ],
+  "depth_threshold": 0.1,
+  "normal_threshold": 1.5
+ },
+ "grading": {
+  "saturation": 1.05,
+  "contrast": 1.0
+ },
+ "post": {
+  "bloom_intensity": 0.0,
+  "vignette_intensity": 0.0,
+  "motion_blur_amount": 0.0,
+  "tone_curve_amount": 0.0,
+  "expand_gamut": 0.0,
+  "blue_correction": 0.0
+ }
+}

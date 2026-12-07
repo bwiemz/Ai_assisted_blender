@@ -2693,3 +2693,44 @@ The first run to pass, on 2026-12-07, passed every step:
 Earlier runs on the same day found two faults:
 - Run 1 passed the layout but spawned every point in every branch of the other two graphs: 472 cones and 472 cylinders, and 17 cubes and 17 spheres. Each filter still selected `$Density`, its default. A filter that cannot compare a String constant with a Double passes all its points. The selector helpers return a changed copy and leave their argument as it was. `pcg_ue.py` now changes the selector through its own method, then reads back each filter's attribute and constant.
 - Run 2 stopped before making anything. Unreal's `delete_asset` unloaded run 1's level but left its file. `pcg.build` now deletes the earlier level's and graphs' files just before Unreal starts, once the plugin has built and the engine's Zen is found running.
+
+## Toon lighting rigs, the post-process outline and exposure (Task 164)
+
+```bash
+python3 tools/agent/validate_gap6_ue.py --only lighting
+```
+
+The lighting case has these steps:
+
+- **post_outline.** `build_toon_master.py` builds the masters afresh. `M_AgentPostOutline` must compile with no error and declare its parameters: `Width`, `DepthThreshold` and `NormalThreshold` (scalars) and `Color` (a vector).
+- **toon_day, toon_dusk, toon_interior.** The installed build makes gap list 5's hero. `gym.run` shoots it under each rig with `TURNTABLE_8`, eight views around it.
+  - The rig's lights, its post-process volume and the view mode are read back. `gym.applied` must find nothing staged other than as asked.
+  - The editor log must hold no shader compiler error.
+  - Every view must keep IoU of at least 0.9.
+  - Only `toon_day`'s shares are judged: at most 0.15 against Blender's TOON lit by the same key. The other rigs' shares are recorded.
+
+The first run to pass, on 2026-12-07, passed every step. No engine file and no Blender config file was written.
+
+| Step | Result |
+|---|---|
+| post_outline | compiled in 19.1 s with no error, 46 pixel-shader instructions, its four parameters declared |
+| toon_day | staged as asked, Lit; IoU at least 0.980; shares within 0.034 of Blender's in every view; no outline |
+| toon_dusk | staged as asked, Lit, with the outline (Width 1, depth 0.1, normal 1.5); IoU at least 0.980; shares recorded: 0.20 to 0.34 from Blender's, from the low side light's shadow and the ink |
+| toon_interior | staged as asked, Lit; IoU at least 0.979; shares within 0.048 of Blender's (recorded) |
+
+The gym case (`--only gym`) reran on the same day, because the gym now shoots in the Lit view mode. Its fifth run passed:
+- `gym.character` under `toon_default` kept IoU of at least 0.980, with shares within 0.029 of Blender's.
+- `gym.strip`, Lyra's slash shot at eight times, kept IoU of 0.969 to 0.985.
+
+Earlier runs on the same day found these faults:
+- **Run 1.**
+  - `toon_day` and `toon_dusk` stopped with "module 'unreal' has no attribute 'KismetMaterialLibrary'". 5.9's Python names it `unreal.MaterialLibrary`.
+  - `toon_interior` passed its checks, but its Unreal shots were burnt white. The gym's orthographic shots were in the Unlit view mode, where Unreal ignores the volume's exposure: the rig's bias of -7 did nothing. The decisions doc gives the cause and the five probes that found it. The gym now sets the Lit view mode and reads it back.
+- **Run 2.**
+  - `toon_day`'s shares were 0.33 to 0.45 from Blender's, because its post outline inked every crease of the boxy proxy hero, and Blender's TOON draws none. `toon_day` now has its outline off, and `toon_dusk` draws a one-pixel outline.
+  - The strip's masks were empty. Lyra is a cloth character, and `M_AgentMask` lacked the clothing usage, so Unreal recompiled it as it went on and drew the default material meanwhile. That fallback had cleared the mask threshold in the old Unlit view, so the strip had passed by luck. The masters are now built with the clothing usage.
+- **Runs 3 and 4.** The strip's IoU was 0.82 to 0.88. Unreal drew the back of Lyra's skirt and the tips of her hair elsewhere.
+  - Turning off cloth simulation (run 4) changed nothing.
+  - The cause was the springs' post-process Anim Blueprint (Task 158), which runs on the posed mesh. Blender's strip shows the animation alone.
+  - The gym now shoots skeletal meshes with neither (`bDisableClothSimulation`, `bDisablePostProcessBlueprint`).
+  - The gym case had not run since Task 158 added the springs.

@@ -834,13 +834,13 @@ def build(kind: str, manifest: str | Path, *, name: str | None = None, project: 
     :param name: The effect's name (``plan``).
     :param project: The Unreal project's folder; None: ``roundtrip.DEFAULT_PROJECT``.
     :param out: The folder for ``fx.json`` and the shots; None: ``fx/<name>`` beside the file.
-    :param lighting: A lighting preset's name (``gym.lighting_presets``).
+    :param lighting: A sun preset's name (``gym.lighting_presets``; not a toon rig).
     :return: ``evaluate``'s ``passed`` and ``checks``, with ``kind``, ``system`` (its path in
         Unreal), ``shots`` (per time ``time``, ``lit`` and, for a VAT, ``mask``: PNGs in ``out``),
         ``silhouettes`` (a VAT's inside Blender: per time ``time``, ``frame``, ``iou`` and
         ``passed``; else None), ``log`` (the editor's) and ``path`` (``fx.json``).
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: As ``plan``, or for an unknown lighting preset.
+    :raises ValueError: As ``plan``, or for an unknown lighting preset or a toon rig.
     :raises RuntimeError: If the engine's own Zen server is not running, the plugin does not
         build, Unreal writes nothing back, or (a VAT inside Blender) the open file lacks its mesh.
     """
@@ -849,6 +849,11 @@ def build(kind: str, manifest: str | Path, *, name: str | None = None, project: 
         if value is not None and not isinstance(cast(object, value), (str, Path)):
             raise TypeError(f"{label} must be a folder, not {type(value).__name__}")
     preset = gym.lighting_preset(lighting)
+    if preset["key"]["rotation"] is not None:
+        # fx_ue.py stages a sun and its post-process settings only; a rig's exposure would also
+        # darken the VAT's unlit mask shot.
+        raise ValueError(f"lighting: {lighting!r} is a toon rig; the effects are shot under a sun preset "
+                         f"({', '.join(name for name in gym.lighting_presets() if gym.lighting_preset(name)['key']['rotation'] is None)})")
     source = Path(str(planned["source"]))
     folder = Path(out).expanduser().resolve() if out is not None else source.parent / "fx" / str(planned["name"])
     compare = planned["kind"] == "VAT" and _in_blender()

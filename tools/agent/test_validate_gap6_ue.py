@@ -19,6 +19,8 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     ANIM_ACTION,
     ANIM_CHECKS,
     HAIR_MOTION,
+    LIGHTING_JUDGED,
+    LIGHTING_PRESETS,
     PLUGIN_TESTS,
     POLISH_ON,
     POLISH_OPS,
@@ -31,11 +33,13 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     judge_anim,
     judge_cloth,
     judge_fx,
+    judge_lighting,
     judge_pcg,
     judge_perf,
     judge_polish_export,
     judge_polish_gym,
     judge_polish_instance,
+    judge_post_outline,
     judge_ragdoll,
     judge_smear,
     judge_world,
@@ -705,6 +709,89 @@ class AnimChecksTest(unittest.TestCase):
                 if str(c["name"]).startswith(("locomotion.", "motion."))]
         self.assertTrue(made)
         self.assertEqual(sorted(ANIM_CHECKS), sorted(made))
+
+
+def outline_reports(errors: tuple[str, ...] = (), scalars: tuple[str, ...] = ("DepthThreshold", "NormalThreshold", "Width"),
+                    built: bool = True, done: bool = True) -> list[dict[str, Any]]:
+    """build_toon_master's reports: M_AgentPostOutline with ``errors`` and its ``scalars``."""
+    material = {"step": "material", "name": "M_AgentPostOutline", "path": "/Game/BlenderAgent/M_AgentPostOutline",
+                "errors": list(errors), "pixel_instructions": 140,
+                "parameters": {"scalar": list(scalars), "vector": ["Color"], "texture": [], "static_switch": []}}
+    return [*([material] if built else []), {"step": "done", "ok": done}]
+
+
+TURNTABLE = tuple(f"az{azimuth}el10" for azimuth in range(0, 360, 45))
+
+
+def lighting_found(preset: str, *, iou: float = 0.98, share: float = 0.05, applied: list[str] | None = None,
+                   views: tuple[str, ...] = TURNTABLE, failed: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """The lighting case's printed record for ``preset``: the gym over ``views``, each at ``iou``
+    and ``share``, the lighting staged as asked unless ``applied`` says otherwise."""
+    compare = [{"view": view, "iou": iou, "share_delta": share, "shares_blender": [0.5, 0.3, 0.2],
+                "shares_ue": [0.5, 0.3, 0.2], "passed": iou >= 0.95 and share <= 0.15} for view in views]
+    return {"preset": preset, "manifest": "/out/hero/manifest.json",
+            "verify_failed": [{"check": "unreal import", "detail": "no project"}] if failed is None else failed,
+            "gym": {"compare": compare, "sheet": f"/out/{preset}/gym_sheet.png", "path": f"/out/{preset}/gym.json",
+                    "log": f"/out/{preset}/editor.log", "staged": {"directional_lights": 2},
+                    "applied": [] if applied is None else applied}}
+
+
+class LightingTest(unittest.TestCase):
+    def test_presets(self) -> None:
+        self.assertEqual(LIGHTING_PRESETS, ("toon_day", "toon_dusk", "toon_interior"))
+        self.assertEqual(LIGHTING_JUDGED, "toon_day")
+
+    def test_post_outline_compiles(self) -> None:
+        step = Step("post_outline")
+        judge_post_outline(step, outline_reports())
+        self.assertEqual(step.problems, [])
+        self.assertEqual(step.found["M_AgentPostOutline"]["pixel_instructions"], 140)
+
+    def test_post_outline_faults(self) -> None:
+        for reports, words in ((outline_reports(errors=("[SM6] error X3004: undeclared identifier 'Ink'",)), "compile"),
+                               (outline_reports(scalars=("Width",)), "DepthThreshold"),
+                               (outline_reports(built=False), "not built"),
+                               (outline_reports(done=False), "did not finish")):
+            with self.subTest(words=words):
+                step = Step("post_outline")
+                judge_post_outline(step, reports)
+                self.assertIn(words, " ".join(step.problems))
+
+    def test_day_passes(self) -> None:
+        step = Step("toon_day")
+        judge_lighting(step, lighting_found("toon_day"), judged=True, log_lines=["LogInit: Display: fine"])
+        self.assertEqual(step.problems, [])
+        self.assertEqual(sorted(step.found["views"]), sorted(TURNTABLE))
+        self.assertEqual(step.found["staged"], {"directional_lights": 2})
+
+    def test_shares_judged_under_the_day_only(self) -> None:
+        """A share delta over ``gym.PASS_SHARE_DELTA`` fails ``toon_day``; under the other rigs it is
+        recorded, not judged (their light is not Blender's TOON)."""
+        step = Step("toon_day")
+        judge_lighting(step, lighting_found("toon_day", share=0.2), judged=True, log_lines=[])
+        self.assertIn("share delta", " ".join(step.problems))
+        step = Step("toon_dusk")
+        judge_lighting(step, lighting_found("toon_dusk", share=0.4), judged=False, log_lines=[])
+        self.assertEqual(step.problems, [])
+        self.assertEqual(step.found["views"]["az0el10"]["share_delta"], 0.4)
+
+    def test_faults_fail_every_rig(self) -> None:
+        shader = "[2026.12.07-10.00.00:000][  0]LogShaderCompilers: Error: M_AgentPostOutline: undeclared identifier"
+        for found, lines, words in ((lighting_found("toon_dusk", iou=0.5), [], "IoU"),
+                                    (lighting_found("toon_dusk", applied=["rim diffuse_scale is 1.0, not 0.0"]), [],
+                                     "rim diffuse_scale"),
+                                    (lighting_found("toon_dusk"), [shader], "shader"),
+                                    (lighting_found("toon_dusk", views=TURNTABLE[:4]), [], "8"),
+                                    (lighting_found("toon_dusk", failed=[{"check": "lods", "detail": "none"}]), [],
+                                     "verify")):
+            with self.subTest(words=words):
+                step = Step("toon_dusk")
+                judge_lighting(step, found, judged=False, log_lines=lines)
+                self.assertIn(words, " ".join(step.problems))
+        step = Step("toon_interior")
+        judge_lighting(step, {"preset": "toon_interior", "error": "RuntimeError: Unreal shot nothing"}, judged=False,
+                       log_lines=[])
+        self.assertIn("Unreal shot nothing", " ".join(step.problems))
 
 
 if __name__ == "__main__":

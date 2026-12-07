@@ -8,7 +8,8 @@ with any Python 3.11+ that has numpy, alone (no Blender test suite, validation, 
 Unreal at the same time: Unreal takes 10-20 GB)::
 
     python3 tools/agent/validate_gap6_ue.py [--only gym] [--only perf] [--only polish] [--only roundtrip]
-        [--only cloth] [--only anim] [--only fx] [--only world] [--only pcg] [--out DIR] [--project DIR]
+        [--only cloth] [--only anim] [--only fx] [--only world] [--only pcg] [--only lighting] [--out DIR]
+        [--project DIR]
 
 The engine's own Zen server must already be running (``ue.run_script`` refuses otherwise; the
 engine never starts one itself, so as not to replace the machine's shared one).
@@ -124,6 +125,17 @@ markers (``PCG_BLOCKOUT``: ground, a tower and a platform, and a tagged spawn po
 then makes the level ``PCG_NAME`` with a graph per file: it must pass every check (each graph
 generated, with each mesh's instances as planned), each graph planned with the count Blender wrote
 (``PCG_COUNTS``: the layout's placements, the scattered points, the ledges and grapple points).
+
+``lighting`` (Task 164): the masters built afresh in Unreal (``build_toon_master.py``): the run
+exits 0 with no Python or shader compiler errors in its log, and ``M_AgentPostOutline`` compiles
+with no errors and declares ``Width``, ``DepthThreshold``, ``NormalThreshold`` and ``Color``. Then
+the installed build makes the ``gym`` case's hero, exports it for UE5 (``verify`` must pass) and
+runs ``gym.run`` on it, ``TURNTABLE_8``, under each of ``LIGHTING_PRESETS`` (each run's editor log
+kept beside its results, ``<out>/lighting/<preset>``). Under every rig the lighting must be staged
+as asked (``gym.applied`` finds nothing), every view's silhouette IoU be at least ``gym.PASS_IOU``
+and the editor's log hold no shader compiler error; under ``LIGHTING_JUDGED``, every view's light,
+mid and dark shares must also be within ``gym.PASS_SHARE_DELTA`` of Blender's TOON, lit from the
+rig's key direction. The other rigs' shares are recorded.
 """
 
 from __future__ import annotations
@@ -284,6 +296,135 @@ def _script(project: Path) -> str:
     return ((cases + _GYM_MAIN).replace("@MODULES@", repr(str(gap5.MODULES)))
             .replace("@TESTS@", repr(str(gap5.ROOT / "tests" / "python" / "agent")))
             .replace("@UNREAL@", repr(str(TOOLS / "unreal"))).replace("@PROJECT@", repr(str(project))))
+
+
+#: The toon rigs the lighting case runs the gym under, and the one judged against Blender's TOON.
+LIGHTING_PRESETS = ("toon_day", "toon_dusk", "toon_interior")
+LIGHTING_JUDGED = "toon_day"
+#: Seconds the lighting case's Blender side may take: the hero's export, then an editor run a rig.
+LIGHTING_TIMEOUT = 5400
+#: M_AgentPostOutline's parameters, by kind.
+POST_OUTLINE_PARAMETERS = {"scalar": ("Width", "DepthThreshold", "NormalThreshold"), "vector": ("Color",)}
+
+#: Blender side of ``lighting``: the hero (as the gym case's), then ``gym.run`` under each rig,
+#: each run's editor log copied beside its results (the next run writes the same file).
+_LIGHTING_MAIN = """
+
+manifest = make_hero()
+report = export.verify(manifest["manifest_path"])
+import shutil
+import gym
+for preset in @PRESETS@:
+    try:
+        result = gym.run(manifest["manifest_path"], views="TURNTABLE_8", lighting=preset, project=Path(@PROJECT@),
+                         out=str(out / preset))
+    except Exception as ex:
+        print("AGENT_LIGHTING " + json.dumps({"preset": preset, "error": f"{type(ex).__name__}: {ex}"}))
+        continue
+    kept = out / preset / "editor.log"
+    shutil.copyfile(result["log"], kept)
+    result["log"] = str(kept)
+    print("AGENT_LIGHTING " + json.dumps({"preset": preset, "manifest": manifest["manifest_path"],
+                                          "verify_failed": report["failed"], "gym": result}, default=str))
+"""
+
+
+def _lighting_script(project: Path) -> str:
+    cases = gap5._ROUNDTRIP_CASES  # pyright: ignore[reportPrivateUsage]  (gap list 5's hero, built the same way)
+    return ((cases + _LIGHTING_MAIN).replace("@MODULES@", repr(str(gap5.MODULES)))
+            .replace("@TESTS@", repr(str(gap5.ROOT / "tests" / "python" / "agent")))
+            .replace("@UNREAL@", repr(str(TOOLS / "unreal"))).replace("@PROJECT@", repr(str(project)))
+            .replace("@PRESETS@", repr(list(LIGHTING_PRESETS))))
+
+
+def judge_post_outline(step: gap5.Step, reports: Sequence[Mapping[str, Any]]) -> None:
+    """build_toon_master's verdict on ``M_AgentPostOutline``: the run finished, and the material
+    compiled with no errors, declaring ``POST_OUTLINE_PARAMETERS``."""
+    nothing: Mapping[str, Any] = {}
+    done = next((item for item in reversed(reports) if item.get("step") == "done"), nothing)
+    _ = step.need(bool(done.get("ok")), f"build_toon_master did not finish: {done.get('error', 'no report')}")
+    material = next((item for item in reports if item.get("step") == "material"
+                     and item.get("name") == "M_AgentPostOutline"), None)
+    if not step.need(material is not None, "M_AgentPostOutline was not built"):
+        return
+    assert material is not None
+    _ = step.need(not material["errors"], f"M_AgentPostOutline does not compile: {material['errors']}")
+    names = cast(Mapping[str, Sequence[str]], material["parameters"])
+    missing = [name for kind, wanted in POST_OUTLINE_PARAMETERS.items() for name in wanted
+               if name not in names.get(kind, ())]
+    _ = step.need(not missing, f"M_AgentPostOutline lacks the parameters {missing}")
+    step.found["M_AgentPostOutline"] = {"errors": material["errors"], "parameters": material["parameters"],
+                                        "pixel_instructions": material.get("pixel_instructions")}
+
+
+def judge_lighting(step: gap5.Step, found: Mapping[str, Any], *, judged: bool, log_lines: Sequence[str]) -> None:
+    """The gym's verdict under one rig: ``verify`` passed (apart from its Unreal checks), the
+    lighting staged as asked, ``TURNTABLE_8``'s 8 views each with an IoU of at least
+    ``gym.PASS_IOU`` (and, when ``judged``, a share delta of at most ``gym.PASS_SHARE_DELTA``) and
+    no shader compiler error in the editor's log (``log_lines``); each view's numbers recorded."""
+    if found.get("error"):
+        _ = step.need(False, f"gym.run failed under {found.get('preset')}: {found['error']}")
+        return
+    failed = [f for f in cast(list[dict[str, Any]], found["verify_failed"]) if not str(f.get("check", "")).startswith("unreal ")]
+    _ = step.need(not failed, f"verify failed: {failed}")
+    result = cast(dict[str, Any], found["gym"])
+    views = cast(list[dict[str, Any]], result["compare"])
+    step.found["views"] = {entry["view"]: {"iou": entry["iou"], "share_delta": entry["share_delta"],
+                                           "shares_blender": [round(v, 4) for v in entry["shares_blender"]],
+                                           "shares_ue": [round(v, 4) for v in entry["shares_ue"]]} for entry in views}
+    step.found.update(sheet=result.get("sheet"), gym_json=result.get("path"), staged=result.get("staged"),
+                      applied=result.get("applied"))
+    _ = step.need(len(views) == 8, f"{len(views)} views compared, not TURNTABLE_8's 8")
+    problems = cast(list[str] | None, result.get("applied"))
+    _ = step.need(problems == [], f"the lighting was not staged as asked: {'; '.join(problems or ['no readback'])}")
+    for entry in views:
+        _ = step.need(float(entry["iou"]) >= gym.PASS_IOU, f"{entry['view']}: IoU {entry['iou']} (at least {gym.PASS_IOU})")
+        if judged:
+            _ = step.need(float(entry["share_delta"]) <= gym.PASS_SHARE_DELTA,
+                          f"{entry['view']}: share delta {entry['share_delta']} (at most {gym.PASS_SHARE_DELTA})")
+    errors, _warnings = ue.parse_log(log_lines)
+    shaders = [e for e in errors if any(name in e for name in gap5.SHADER_LOGS)]
+    step.found["shader_errors"] = shaders[:20]
+    _ = step.need(not shaders, f"shader compiler errors in the gym's log: {shaders[:3]}")
+
+
+def lighting_check(out: Path, project: Path) -> list[gap5.Step]:
+    """The masters built (``M_AgentPostOutline`` compiling), then the hero through ``gym.run``
+    under each toon rig, in the installed build (module notes)."""
+    built = gap5.Step("post_outline")
+    project_file = ue.make_project(project, plugins=(roundtrip.PLUGIN,))
+    with gpu.lock("unreal"):
+        gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (the gym's courtesy to the critic, the same worker)
+        reports = gap5.run_in_ue(built, project_file, "build_toon_master.py")
+    judge_post_outline(built, reports)
+    built.end()
+    folder = out / "lighting"
+    folder.mkdir(parents=True, exist_ok=True)
+    script = folder / "lighting_case.py"
+    _ = script.write_text(_lighting_script(project), encoding="utf-8")
+    line = [str(gap5.BLENDER), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script),
+            "--", str(folder), "character"]
+    env = {**os.environ, "BLENDER_AGENT_UE_PROJECT": str(project)}
+    done = subprocess.run(line, capture_output=True, text=True, timeout=LIGHTING_TIMEOUT, check=False, env=env)
+    log = folder / "lighting_case.log"
+    _ = log.write_text(done.stdout + done.stderr, encoding="utf-8")
+    printed = [cast(dict[str, Any], json.loads(text[len("AGENT_LIGHTING "):])) for text in done.stdout.splitlines()
+               if text.startswith("AGENT_LIGHTING ")]
+    by_preset = {str(found["preset"]): found for found in printed}
+    steps = [built]
+    for preset in LIGHTING_PRESETS:
+        step = gap5.Step(preset)
+        found = by_preset.get(preset)
+        if step.need(found is not None, f"the lighting case shot nothing under {preset} (exit code {done.returncode}, "
+                                        f"see {log})"):
+            assert found is not None
+            editor_log = Path(str(cast(dict[str, Any], found.get("gym") or {}).get("log")))
+            lines = editor_log.read_text(encoding="utf-8", errors="replace").splitlines() if editor_log.is_file() else []
+            _ = step.need(bool(found.get("error")) or editor_log.is_file(), f"no editor log for {preset} ({editor_log})")
+            judge_lighting(step, found, judged=preset == LIGHTING_JUDGED, log_lines=lines)
+        step.end()
+        steps.append(step)
+    return steps
 
 
 def judge_gym(step: gap5.Step, found: Mapping[str, Any]) -> None:
@@ -1456,7 +1597,8 @@ def pcg_check(out: Path, project: Path) -> list[gap5.Step]:
 
 
 CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"anim": anim_check, "cloth": cloth_check, "fx": fx_check,
-                                                              "gym": gym_check, "pcg": pcg_check, "perf": perf_check,
+                                                              "gym": gym_check, "lighting": lighting_check,
+                                                              "pcg": pcg_check, "perf": perf_check,
                                                               "polish": polish_check, "roundtrip": roundtrip_check,
                                                               "world": world_check}
 

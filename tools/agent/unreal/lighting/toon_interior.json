@@ -1,0 +1,59 @@
+{
+ "description": "Interior toon rig: a warm overhead key (400 lux), a dim warm fill, a cool rim, no post-process outline (its settings kept), slightly muted colour. Its EV100 is log2(400 / pi).",
+ "key": {
+  "rotation": {
+   "pitch": -65.0,
+   "yaw": 165.0
+  },
+  "intensity": 400.0,
+  "color": [
+   1.0,
+   0.88,
+   0.72
+  ]
+ },
+ "fill": {
+  "intensity": 0.35,
+  "color": [
+   0.85,
+   0.8,
+   0.72
+  ]
+ },
+ "rim": {
+  "rotation": {
+   "pitch": -25.0,
+   "yaw": 20.0
+  },
+  "intensity": 250.0,
+  "color": [
+   0.8,
+   0.88,
+   1.0
+  ]
+ },
+ "exposure_ev100": 7.0,
+ "outline": {
+  "enabled": false,
+  "width": 1.5,
+  "color": [
+   0.05,
+   0.04,
+   0.04
+  ],
+  "depth_threshold": 0.1,
+  "normal_threshold": 1.5
+ },
+ "grading": {
+  "saturation": 0.95,
+  "contrast": 1.0
+ },
+ "post": {
+  "bloom_intensity": 0.0,
+  "vignette_intensity": 0.0,
+  "motion_blur_amount": 0.0,
+  "tone_curve_amount": 0.0,
+  "expand_gamut": 0.0,
+  "blue_correction": 0.0
+ }
+}

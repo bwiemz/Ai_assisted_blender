@@ -26,9 +26,32 @@ The masters (``build_toon_master.py``) are built first when ``M_AgentMask`` is m
 toon export, ``M_AgentToon`` is missing or declares no parameter of the export's toon contract
 (a master built before the parameter existed: the instance's value would do nothing).
 
-The level's directional lights are replaced by the preset's sun; an unbound post-process volume
-holds the preset's settings. The meshes show their first LOD whatever their size on screen, as
-Blender draws the export's full-detail objects.
+The level's directional lights are replaced by the preset's key (its sun), with forward-shading
+priority 1; an unbound post-process volume holds the preset's settings. A toon rig also replaces
+the level's sky lights by its fill (a movable sky light on the engine's ``FILL_CUBEMAP``, tinted),
+grades colour (``color_saturation`` and ``color_contrast``: (1, 1, 1, value)) and, with its
+outline on, puts a dynamic instance of ``M_AgentPostOutline`` in the volume with its parameters.
+Its rim, a movable directional light lighting specular only (diffuse scale 0, no shadows, not the
+atmosphere's sun), is added ``RIM_AFTER`` seconds later: the toon master reads the view's main
+directional light, which Unreal takes to be the first movable or stationary one added to the
+scene, and never chooses again when one is removed, so the key must be in place, done, first.
+Then the lights and the volume are read back into the record's ``lighting`` (``gym.applied``
+judges it): ``directional_lights`` (in the level), ``key``, ``fill`` and ``rim`` (``direction``
+toward an aimed light, ``intensity``, ``color`` linear, the rim's ``diffuse_scale`` and
+``specular_scale``), ``post`` (each preset setting, None unless overridden), ``grading`` and
+``outline`` (its ``weight`` in the volume and parameters), and ``view_mode``. Before the mask
+shots the volume goes neutral: exposure 2^0 (an unlit white at 1), no grading, no outline. The
+meshes show their first LOD whatever their size on screen, as Blender draws the export's
+full-detail objects, and posed by the animation alone, as Blender shoots the skinned mesh: no
+cloth simulation (``bDisableClothSimulation``) and no post-process Anim Blueprint (the springs',
+``bDisablePostProcessBlueprint``).
+
+The shots are taken in the Lit view mode. A level viewport locked to an orthographic camera (as
+``take_high_res_screenshot`` locks it) is an orthographic viewport, whose view mode is Unlit by
+default; Unlit turns the Lighting show flag off, and then Unreal ignores the volume's exposure (2^0
+whatever its bias) and draws no light but the view's main one, which the toon master reads itself.
+So the first camera is piloted, the viewport's view mode set to Lit (its orthographic one, as the
+viewport is then orthographic) and read back into ``view_mode``, and the pilot ejected.
 """
 
 # pyright: basic
@@ -43,6 +66,11 @@ import unreal
 HERE = Path(__file__).resolve().parent
 TOON_MATERIAL = "/Game/BlenderAgent/M_AgentToon"
 MASK_MATERIAL = "/Game/BlenderAgent/M_AgentMask"
+POST_OUTLINE = "/Game/BlenderAgent/M_AgentPostOutline"
+#: The fill's sky: an engine cubemap, tinted by the fill's colour.
+FILL_CUBEMAP = "/Engine/MapTemplates/Sky/DaylightAmbientCubemap"
+#: Seconds after the key before the rim is added (several frames: the key's render state settles).
+RIM_AFTER = 1.0
 #: Radii the camera sees to each side of the centre (``agent.snapshot``'s framing).
 ORTHO_SCALE = 1.05
 #: The most seconds a screenshot may take to be written.
@@ -114,34 +142,159 @@ def _vector(values):
     return unreal.Vector(float(values[0]), float(values[1]), float(values[2]))
 
 
+def _colour(values):
+    return unreal.LinearColor(float(values[0]), float(values[1]), float(values[2]), 1.0)
+
+
+def _linear(colour):
+    """An 8-bit sRGB ``Color`` (a light's) as linear RGB."""
+    def channel(value):
+        c = value / 255.0
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    return [channel(colour.r), channel(colour.g), channel(colour.b)]
+
+
+def _plain(value):
+    """A post-process setting as JSON: an enum by its name."""
+    return value if isinstance(value, (bool, int, float, str)) else getattr(value, "name", str(value))
+
+
+def directional(light, priority):
+    """A movable directional light toward ``light``'s direction (from the light), its intensity and colour."""
+    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    actor = actors.spawn_actor_from_class(unreal.DirectionalLight, unreal.Vector(0.0, 0.0, 0.0),
+                                          unreal.MathLibrary.make_rot_from_x(-_vector(light["direction"])))
+    component = actor.get_component_by_class(unreal.DirectionalLightComponent)
+    component.set_mobility(unreal.ComponentMobility.MOVABLE)
+    component.set_intensity(float(light["intensity"]))
+    component.set_light_color(_colour(light["color"]))
+    component.set_editor_property("forward_shading_priority", priority)
+    return actor
+
+
 def stage(mesh, preset):
-    """The mesh at the origin at its first LOD, the preset's sun, and its post-process settings."""
+    """The mesh at the origin at its first LOD, the preset's key (and a rig's fill), and its
+    post-process volume (module notes); the rig, whose ``finish`` adds the rim later."""
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     for actor in actors.get_all_level_actors():
-        if isinstance(actor, unreal.DirectionalLight):
+        if isinstance(actor, unreal.DirectionalLight) or (preset.get("fill") and isinstance(actor, unreal.SkyLight)):
             actors.destroy_actor(actor)
     shown = actors.spawn_actor_from_object(mesh, unreal.Vector(0.0, 0.0, 0.0))
     for component in shown.get_components_by_class(unreal.MeshComponent):
         if isinstance(component, unreal.SkinnedMeshComponent):
             component.set_forced_lod(1)  # 1 is LOD 0; 0 lets the screen size choose
+            if isinstance(component, unreal.SkeletalMeshComponent):  # the animation alone, as Blender shoots it
+                component.set_editor_property("disable_cloth_simulation", True)
+                component.set_editor_property("disable_post_process_blueprint", True)
         elif isinstance(component, unreal.StaticMeshComponent):
             component.set_forced_lod_model(1)
-    sun_to = _vector(preset["sun"])
-    sun = actors.spawn_actor_from_class(unreal.DirectionalLight, unreal.Vector(0.0, 0.0, 0.0),
-                                        unreal.MathLibrary.make_rot_from_x(-sun_to))
-    light = sun.get_component_by_class(unreal.DirectionalLightComponent)
-    light.set_mobility(unreal.ComponentMobility.MOVABLE)
-    light.set_intensity(float(preset["intensity"]))
+    key = directional(preset["key"], 1)
+    fill = None
+    if preset.get("fill"):
+        fill = actors.spawn_actor_from_class(unreal.SkyLight, unreal.Vector(0.0, 0.0, 0.0))
+        sky = fill.get_component_by_class(unreal.SkyLightComponent)
+        sky.set_mobility(unreal.ComponentMobility.MOVABLE)
+        sky.set_editor_property("source_type", unreal.SkyLightSourceType.SLS_SPECIFIED_CUBEMAP)
+        sky.set_cubemap(unreal.load_asset(FILL_CUBEMAP))
+        sky.set_intensity(float(preset["fill"]["intensity"]))
+        sky.set_light_color(_colour(preset["fill"]["color"]))
+        sky.recapture_sky()
     volume = actors.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector(0.0, 0.0, 0.0))
     volume.set_editor_property("unbound", True)
     settings = volume.get_editor_property("settings")
-    for key, value in preset["post"].items():
-        if key == "auto_exposure_method":
+    for name, value in preset["post"].items():
+        if name == "auto_exposure_method":
             value = getattr(unreal.AutoExposureMethod, value)
-        settings.set_editor_property("override_" + key, True)
-        settings.set_editor_property(key, value)
+        settings.set_editor_property("override_" + name, True)
+        settings.set_editor_property(name, value)
+    grading = preset.get("grading")
+    if grading:
+        for name, part in (("color_saturation", "saturation"), ("color_contrast", "contrast")):
+            settings.set_editor_property("override_" + name, True)
+            settings.set_editor_property(name, unreal.Vector4(1.0, 1.0, 1.0, float(grading[part])))
+    outline = None
+    if preset.get("outline") and preset["outline"]["enabled"]:
+        world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+        outline = unreal.MaterialLibrary.create_dynamic_material_instance(world, unreal.load_asset(POST_OUTLINE))
+        for name, part in (("Width", "width"), ("DepthThreshold", "depth_threshold"),
+                           ("NormalThreshold", "normal_threshold")):
+            outline.set_scalar_parameter_value(name, float(preset["outline"][part]))
+        outline.set_vector_parameter_value("Color", _colour(preset["outline"]["color"]))
+        settings.set_editor_property("weighted_blendables", unreal.WeightedBlendables(
+            array=[unreal.WeightedBlendable(weight=1.0, object=outline)]))
     volume.set_editor_property("settings", settings)
-    return shown
+    return shown, Rig(preset, key, fill, volume, outline)
+
+
+class Rig:
+    """The preset staged in the level (module notes): ``finish`` adds the rim and reads it all
+    back into ``staged``; ``neutral`` readies the volume for the mask shots."""
+
+    def __init__(self, preset, key, fill, volume, outline):
+        self.preset, self.key, self.fill, self.volume, self.outline = preset, key, fill, volume, outline
+        self.rim, self.staged, self.view_mode = None, None, None
+        self.rim_at = time.monotonic() + RIM_AFTER
+
+    def finish(self):
+        if self.preset.get("rim"):
+            self.rim = directional(self.preset["rim"], 0)
+            component = self.rim.get_component_by_class(unreal.DirectionalLightComponent)
+            for name, value in (("diffuse_scale", 0.0), ("specular_scale", 1.0), ("cast_shadows", False),
+                                ("atmosphere_sun_light", False)):
+                component.set_editor_property(name, value)
+        self.staged = self.read()
+
+    def light(self, actor, kind, aimed):
+        component = actor.get_component_by_class(kind)
+        found = {"intensity": component.get_editor_property("intensity"),
+                 "color": _linear(component.get_editor_property("light_color"))}
+        if aimed:
+            forward = actor.get_actor_forward_vector()
+            found["direction"] = [-forward.x, -forward.y, -forward.z]
+        return found
+
+    def read(self):
+        actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        settings = self.volume.get_editor_property("settings")
+        found = {"view_mode": self.view_mode,
+                 "directional_lights": sum(isinstance(a, unreal.DirectionalLight) for a in actors.get_all_level_actors()),
+                 "key": self.light(self.key, unreal.DirectionalLightComponent, True),
+                 "fill": self.light(self.fill, unreal.SkyLightComponent, False) if self.fill is not None else None,
+                 "rim": None, "grading": None, "outline": None,
+                 "post": {name: _plain(settings.get_editor_property(name))
+                          if settings.get_editor_property("override_" + name) else None
+                          for name in self.preset["post"]}}
+        if self.rim is not None:
+            rim = self.rim.get_component_by_class(unreal.DirectionalLightComponent)
+            found["rim"] = {**self.light(self.rim, unreal.DirectionalLightComponent, True),
+                            "diffuse_scale": rim.get_editor_property("diffuse_scale"),
+                            "specular_scale": rim.get_editor_property("specular_scale")}
+        if self.preset.get("grading"):
+            found["grading"] = {part: ([v.x, v.y, v.z, v.w] if settings.get_editor_property("override_" + name) else None)
+                                for name, part in (("color_saturation", "saturation"), ("color_contrast", "contrast"))
+                                for v in [settings.get_editor_property(name)]}
+        for entry in settings.get_editor_property("weighted_blendables").get_editor_property("array"):
+            held = entry.get_editor_property("object")
+            if self.outline is not None and held == self.outline:
+                ink = held.get_vector_parameter_value("Color")
+                found["outline"] = {"weight": entry.get_editor_property("weight"),
+                                    "width": held.get_scalar_parameter_value("Width"),
+                                    "depth_threshold": held.get_scalar_parameter_value("DepthThreshold"),
+                                    "normal_threshold": held.get_scalar_parameter_value("NormalThreshold"),
+                                    "color": [ink.r, ink.g, ink.b]}
+        return found
+
+    def neutral(self):
+        """The volume for the mask shots: exposure 2^0, no grading, no outline."""
+        settings = self.volume.get_editor_property("settings")
+        for name, value in (("auto_exposure_method", unreal.AutoExposureMethod.AEM_MANUAL),
+                            ("auto_exposure_apply_physical_camera_exposure", False), ("auto_exposure_bias", 0.0),
+                            ("color_saturation", unreal.Vector4(1.0, 1.0, 1.0, 1.0)),
+                            ("color_contrast", unreal.Vector4(1.0, 1.0, 1.0, 1.0))):
+            settings.set_editor_property("override_" + name, True)
+            settings.set_editor_property(name, value)
+        settings.set_editor_property("weighted_blendables", unreal.WeightedBlendables(array=[]))
+        self.volume.set_editor_property("settings", settings)
 
 
 def camera(view, centre, radius):
@@ -159,6 +312,18 @@ def camera(view, centre, radius):
     lens.set_editor_property("ortho_far_clip_plane", 4.0 * radius)
     lens.set_editor_property("constrain_aspect_ratio", False)
     return shot
+
+
+def lit_view(shot):
+    """The level viewport's view mode, seen through the orthographic camera ``shot``, set to Lit
+    (module notes); the mode read back by name while it is piloted."""
+    level = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+    level.pilot_level_actor(shot)
+    try:
+        unreal.AutomationLibrary.set_editor_active_viewport_view_mode(unreal.ViewModeIndex.VMI_LIT)
+        return _plain(unreal.AutomationLibrary.get_editor_active_viewport_view_mode())
+    finally:
+        level.eject_pilot_level_actor()
 
 
 def named_after(paths, stem, others):
@@ -215,8 +380,8 @@ class Shots:
     written. A job is ``view``, ``time`` (None but for a strip), ``camera`` and ``pose`` (None, or
     what poses the mesh before its shots)."""
 
-    def __init__(self, shown, jobs, folder, size, wait, out):
-        self.shown, self.jobs = shown, jobs
+    def __init__(self, shown, jobs, folder, size, wait, out, rig):
+        self.shown, self.jobs, self.rig = shown, jobs, rig
         self.folder, self.size, self.out = Path(folder), size, out
         self.queue = [("lit", index) for index in range(len(jobs))] + [("mask", index) for index in range(len(jobs))]
         self.masked, self.pending, self.files = False, None, {}
@@ -234,6 +399,10 @@ class Shots:
 
     def step(self):
         now = time.monotonic()
+        if self.rig.staged is None:  # the rim after the key, then the lighting read back
+            if now >= self.rig.rim_at:
+                self.rig.finish()
+            return
         if self.pending is not None:
             self.check(now)
             return
@@ -245,6 +414,7 @@ class Shots:
         kind, index = self.queue[0]
         if kind == "mask" and not self.masked:
             mask(self.shown, unreal.load_asset(MASK_MATERIAL))
+            self.rig.neutral()
             self.masked, self.ready_at = True, now + MASK_WAIT
             return
         self.queue.pop(0)
@@ -276,7 +446,8 @@ class Shots:
         unreal.unregister_slate_post_tick_callback(self.handle)
         shots = [] if error else [{"view": job["view"], "time": job["time"], "lit": self.files[("lit", index)],
                                    "mask": self.files[("mask", index)]} for index, job in enumerate(self.jobs)]
-        write(self.out, {"format": "AGENT_GYM_UE", "version": 1, "shots": shots, "error": error})
+        write(self.out, {"format": "AGENT_GYM_UE", "version": 1, "shots": shots, "error": error,
+                         "lighting": self.rig.staged})
         report(step="gym", ok=not error, error=error, shots=len(shots))
         unreal.EditorPythonScripting.set_keep_python_script_alive(False)
 
@@ -291,12 +462,12 @@ def main(out):
     preset = json.loads(needed("lighting"))
     assets = unreal.EditorAssetLibrary
     lacking = master_lacks(manifest_path, manifest)
-    if not assets.does_asset_exist(MASK_MATERIAL) or lacking:
+    if not assets.does_asset_exist(MASK_MATERIAL) or not assets.does_asset_exist(POST_OUTLINE) or lacking:
         if lacking:
             unreal.log(f"gym: building the masters: M_AgentToon declares no {lacking}")
         _ = run_file(HERE / "build_toon_master.py")
     namespace = run_file(needed("script"))
-    shown = stage(find_mesh(namespace["DESTINATION"], manifest["kind"]), preset)
+    shown, rig = stage(find_mesh(namespace["DESTINATION"], manifest["kind"]), preset)
     action = argument("animation")
     if action:  # a contact strip: the one view at each time
         if len(views) != 1 or manifest["kind"] != "skeletal":
@@ -310,7 +481,8 @@ def main(out):
                 for view in views]
     if not jobs:
         raise RuntimeError("no shots to take")
-    return Shots(shown, jobs, needed("shots"), int(argument("size", "512")), float(argument("wait", "90")), out)
+    rig.view_mode = lit_view(jobs[0]["camera"])
+    return Shots(shown, jobs, needed("shots"), int(argument("size", "512")), float(argument("wait", "90")), out, rig)
 
 
 _out = argument("out")

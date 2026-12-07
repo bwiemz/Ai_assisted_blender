@@ -10,7 +10,9 @@ on the editor's command line, with no Unreal or Blender::
 """
 
 import json
+import math
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -18,7 +20,7 @@ import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import numpy as np
@@ -59,6 +61,26 @@ def manifest(folder: Path) -> Path:
                    "meshes": [{"object": "Hero_LOD1", "bounds": [[-500.0, -10.0, 0.0], [50.0, 10.0, 200.0]]}]}],
     }), encoding="utf-8")
     return path
+
+
+def unit(vector: list[float]) -> list[float]:
+    return [float(v) for v in np.array(vector) / np.linalg.norm(vector)]
+
+
+def staged(preset: dict[str, Any]) -> dict[str, Any]:
+    """What ``gym_ue.py`` reads back after staging ``preset`` right."""
+    rim, fill, grading, outline = preset["rim"], preset["fill"], preset["grading"], preset["outline"]
+    return {"view_mode": "VMI_LIT", "directional_lights": 1 + (rim is not None),
+            "key": {"direction": unit(preset["sun"]), "intensity": preset["intensity"], "color": preset["key"]["color"]},
+            "fill": None if fill is None else {"intensity": fill["intensity"], "color": fill["color"]},
+            "rim": None if rim is None else {"direction": unit(rim["direction"]), "intensity": rim["intensity"],
+                                             "color": rim["color"], "diffuse_scale": 0.0, "specular_scale": 1.0},
+            "post": dict(preset["post"]),
+            "grading": None if grading is None else {"saturation": [1.0, 1.0, 1.0, grading["saturation"]],
+                                                     "contrast": [1.0, 1.0, 1.0, grading["contrast"]]},
+            "outline": None if outline is None or not outline["enabled"] else {
+                "weight": 1.0, **{part: outline[part] for part in ("width", "color", "depth_threshold",
+                                                                    "normal_threshold")}}}
 
 
 class Stop(Exception):
@@ -126,6 +148,154 @@ class GymTest(unittest.TestCase):
             _ = gym.lighting_preset("toon_defualt")
         with self.assertRaisesRegex(TypeError, "lighting"):
             _ = gym.lighting_preset(3)  # pyright: ignore[reportArgumentType]  (callers send any JSON)
+
+    def test_presets_load(self) -> None:
+        """Every preset loads. A toon rig (``key``, ``fill``, ``rim``, ``exposure_ev100``, ``outline``
+        and ``grading``) gives ``sun`` from its key's rotation (toward the light, in Unreal's axes:
+        what Blender's TOON is lit from), ``intensity`` from its key, and the manual exposure of its
+        EV100 in ``post``; gap list 5's ``toon_default`` keeps its sun and has no rig parts."""
+        self.assertEqual(gym.lighting_presets(), ["toon_day", "toon_default", "toon_dusk", "toon_interior"])
+        for name in ("toon_day", "toon_dusk", "toon_interior"):
+            with self.subTest(name=name):
+                rig = gym.lighting_preset(name)
+                self.assertEqual(rig["name"], name)
+                pitch, yaw = (math.radians(rig["key"]["rotation"][axis]) for axis in ("pitch", "yaw"))
+                toward = [-math.cos(pitch) * math.cos(yaw), -math.cos(pitch) * math.sin(yaw), -math.sin(pitch)]
+                for got, want in zip(rig["sun"], toward, strict=True):
+                    self.assertAlmostEqual(got, want)
+                self.assertEqual(rig["key"]["direction"], rig["sun"])
+                self.assertGreater(rig["sun"][2], 0.0)  # the key is above
+                self.assertEqual(rig["intensity"], rig["key"]["intensity"])
+                self.assertEqual(len(rig["key"]["color"]), 3)
+                self.assertEqual(sorted(rig["fill"]), ["color", "intensity"])
+                self.assertEqual(sorted(rig["rim"]), ["color", "direction", "intensity", "rotation"])
+                self.assertEqual(sorted(rig["outline"]), ["color", "depth_threshold", "enabled", "normal_threshold",
+                                                          "width"])
+                self.assertEqual(sorted(rig["grading"]), ["contrast", "saturation"])
+                post = rig["post"]
+                self.assertEqual((post["auto_exposure_method"], post["auto_exposure_apply_physical_camera_exposure"],
+                                  post["auto_exposure_bias"]), ("AEM_MANUAL", False, -rig["exposure_ev100"]))
+                # The toon master's colour is the key's view colour (lux / pi) times the authored
+                # colour; manual exposure scales it by 2^-EV100: within a fifth of a stop of 1.
+                self.assertAlmostEqual(math.log2(rig["intensity"] / math.pi) - rig["exposure_ev100"], 0.0, delta=0.2)
+        # The judged day rig draws no post outline (Blender's TOON has none); dusk draws one.
+        self.assertIs(gym.lighting_preset("toon_day")["outline"]["enabled"], False)
+        self.assertIs(gym.lighting_preset("toon_dusk")["outline"]["enabled"], True)
+        self.assertIs(gym.lighting_preset("toon_interior")["outline"]["enabled"], False)
+        default = gym.lighting_preset("toon_default")
+        self.assertEqual(default["key"], {"rotation": None, "direction": [1.0, 0.3, 0.4], "intensity": math.pi,
+                                          "color": [1.0, 1.0, 1.0]})
+        self.assertEqual([default[part] for part in ("fill", "rim", "exposure_ev100", "outline", "grading")],
+                         [None] * 5)
+
+    def test_presets_refuse_broken_rigs(self) -> None:
+        """A rig file that breaks the rules is refused, naming what is wrong."""
+        good: dict[str, Any] = {
+            "description": "a rig", "key": {"rotation": {"pitch": -45.0, "yaw": -150.0}, "intensity": 3.0,
+                                            "color": [1.0, 1.0, 1.0]},
+            "fill": {"intensity": 1.0, "color": [0.5, 0.6, 0.9]},
+            "rim": {"rotation": {"pitch": -10.0, "yaw": 30.0}, "intensity": 2.0, "color": [1.0, 1.0, 1.0]},
+            "exposure_ev100": 0.0,
+            "outline": {"enabled": True, "width": 1.0, "color": [0.0, 0.0, 0.0], "depth_threshold": 0.02,
+                        "normal_threshold": 0.5},
+            "grading": {"saturation": 1.0, "contrast": 1.0}, "post": {"bloom_intensity": 0.0}}
+
+        def broken(change: Callable[[dict[str, Any]], object]) -> dict[str, Any]:
+            data = json.loads(json.dumps(good))
+            _ = change(data)
+            return data
+
+        cases: list[tuple[Callable[[dict[str, Any]], object], str]] = [
+            (lambda d: d["key"]["rotation"].update(pitch=120.0), "pitch"),
+            (lambda d: d["key"]["rotation"].pop("yaw"), "yaw"),
+            (lambda d: d["key"].update(intensity=0.0), "intensity"),
+            (lambda d: d["key"].update(color=[1.0, 1.0]), "color"),
+            (lambda d: d["key"].update(colour=[1.0, 1.0, 1.0]), "colour"),
+            (lambda d: d.update(fill=[1.0]), "fill"),
+            (lambda d: d["fill"].update(intensity=-1.0), "intensity"),
+            (lambda d: d["rim"].pop("rotation"), "rotation"),
+            (lambda d: d.update(exposure_ev100="bright"), "exposure_ev100"),
+            (lambda d: d["post"].update(auto_exposure_bias=1.0), "auto_exposure_bias"),
+            (lambda d: d["outline"].update(enabled="yes"), "enabled"),
+            (lambda d: d["outline"].update(widht=2.0), "widht"),
+            (lambda d: d["outline"].update(width=0.0), "width"),
+            (lambda d: d["outline"].update(color=[2.0, 0.0, 0.0]), "color"),
+            (lambda d: d["outline"].update(depth_threshold=0.0), "depth_threshold"),
+            (lambda d: d["grading"].update(saturation=-1.0), "saturation"),
+            (lambda d: d.update(sun=[1.0, 0.0, 1.0]), "sun"),
+            (lambda d: d.update(rimm={}), "rimm"),
+        ]
+        with tempfile.TemporaryDirectory() as name, mock.patch.object(gym, "LIGHTING", Path(name)):
+            folder = Path(name)
+            _ = (folder / "rig.json").write_text(json.dumps(good), encoding="utf-8")
+            self.assertEqual(gym.lighting_preset("rig")["exposure_ev100"], 0.0)
+            for index, (change, words) in enumerate(cases):
+                with self.subTest(index=index, words=words):
+                    _ = (folder / "rig.json").write_text(json.dumps(broken(change)), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, words):
+                        _ = gym.lighting_preset("rig")
+
+    def test_applied_reads_back_the_rig(self) -> None:
+        """``applied`` holds what Unreal read back against the preset: nothing wrong when it staged
+        every part as asked; otherwise each part that differs, named."""
+        day = gym.lighting_preset("toon_day")
+        self.assertEqual(gym.applied(day, staged(day)), [])
+        for name in gym.lighting_presets():
+            with self.subTest(name=name):
+                preset = gym.lighting_preset(name)
+                self.assertEqual(gym.applied(preset, staged(preset)), [])
+
+        def turned(got: dict[str, Any]) -> None:
+            yaw = math.radians(5.0)
+            x, y, z = got["key"]["direction"]
+            got["key"]["direction"] = [x * math.cos(yaw) - y * math.sin(yaw), x * math.sin(yaw) + y * math.cos(yaw), z]
+
+        def near(got: dict[str, Any]) -> None:
+            got["key"]["color"] = [v - 0.004 for v in got["key"]["color"]]  # 8-bit sRGB storage
+
+        cases: list[tuple[Callable[[dict[str, Any]], object], str]] = [
+            (turned, "key direction"),
+            (lambda got: got["key"].update(intensity=2.0 * day["intensity"]), "key intensity"),
+            (lambda got: got["key"].update(color=[1.0, 1.0, 1.0]), "key color"),
+            (lambda got: got.update(rim=None), "rim"),
+            (lambda got: got["rim"].update(diffuse_scale=1.0), "rim diffuse_scale"),
+            (lambda got: got.update(directional_lights=3), "directional lights"),
+            (lambda got: got.update(fill=None), "fill"),
+            (lambda got: got["fill"].update(intensity=0.0), "fill intensity"),
+            (lambda got: got["post"].update(auto_exposure_bias=0.0), "auto_exposure_bias"),
+            (lambda got: got["post"].update(auto_exposure_method=None), "auto_exposure_method"),
+            (lambda got: got["grading"].update(saturation=[1.0, 1.0, 1.0, 1.0]), "saturation"),
+            (lambda got: got.update(outline={"weight": 1.0}), "outline"),
+        ]
+        dusk = gym.lighting_preset("toon_dusk")
+        inked: list[tuple[Callable[[dict[str, Any]], object], str]] = [
+            (lambda got: got.update(outline=None), "outline"),
+            (lambda got: got["outline"].update(width=4.0), "outline width"),
+        ]
+        for index, (rig, (change, words)) in enumerate([(day, case) for case in cases] + [(dusk, case) for case in inked]):
+            with self.subTest(index=index, words=words):
+                got = json.loads(json.dumps(staged(rig)))
+                _ = change(got)
+                self.assertIn(words, " ".join(gym.applied(rig, got)))
+        got = json.loads(json.dumps(staged(day)))
+        near(got)
+        self.assertEqual(gym.applied(day, got), [])
+        self.assertEqual(gym.applied(day, None), ["Unreal read back no lighting"])
+
+    def test_applied_needs_a_lit_view(self) -> None:
+        """A view that is not Lit fails the staging: Unreal's ortho viewports default to Unlit,
+        where the volume's exposure is ignored and no light but the view's main one is seen."""
+        for name in ("toon_default", "toon_day"):
+            preset = gym.lighting_preset(name)
+            for mode in ("VMI_UNLIT", None):
+                with self.subTest(name=name, mode=mode):
+                    got = staged(preset)
+                    got["view_mode"] = mode
+                    self.assertIn("view mode", " ".join(gym.applied(preset, got)))
+            with self.subTest(name=name, mode="missing"):
+                got = staged(preset)
+                del got["view_mode"]
+                self.assertIn("view mode", " ".join(gym.applied(preset, got)))
 
     def test_framing(self) -> None:
         folder = Path(tempfile.mkdtemp())
@@ -200,6 +370,54 @@ class GymTest(unittest.TestCase):
         self.assertEqual(json.loads(args["centre"]), [0.0, 0.0, 100.0])
         self.assertEqual(json.loads(args["lighting"])["sun"], [1.0, 0.3, 0.4])
         self.assertEqual(args["script"], str(folder / "import_Hero.py"))
+
+    def test_run_judges_the_staged_lighting(self) -> None:
+        """``_shoot`` gives back what ``gym_ue.py`` staged; ``run`` records it with ``applied``'s
+        verdict, and fails when the lighting was not staged as asked, though every view passed."""
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = manifest(folder)
+        day = gym.lighting_preset("toon_day")
+        wrong = staged(day)
+        wrong["rim"]["diffuse_scale"] = 1.0
+
+        def fake_run(_project: Path, _script: Path, **kwargs: Any) -> ue.UERun:
+            args = cast(dict[str, str], kwargs["args"])
+            for kind in ("lit", "mask"):
+                _ = (Path(args["shots"]) / f"{kind}_00.png").write_bytes(b"png")
+            shots: list[dict[str, Any]] = [{"view": "front", "time": None, "lit": str(Path(args["shots"]) / "lit_00.png"),
+                                            "mask": str(Path(args["shots"]) / "mask_00.png")}]
+            listing: dict[str, Any] = {"format": "AGENT_GYM_UE", "version": 1, "shots": shots, "error": "",
+                                       "lighting": wrong}
+            _ = Path(args["out"]).write_text(json.dumps(listing), encoding="utf-8")
+            _ = (folder / "editor.log").write_text("log", encoding="utf-8")
+            return ue.UERun(0, folder / "editor.log", [], [], 1.0)
+
+        def fake_project(path: Path, *, plugins: tuple[str, ...] = ()) -> Path:
+            self.assertEqual(plugins, ("BlenderAgentRuntime",))
+            return Path(path) / "Project.uproject"
+
+        def no_build(_project: Path) -> None:
+            return None
+
+        def fake_views(_manifest: object, _views: object) -> list[gym.View]:
+            return [("front", (0.0, -1.0, 0.0), (0.0, 0.0, 1.0))]
+
+        def fake_blender(*_args: object) -> tuple[list[dict[str, Any]], str]:
+            return [{"view": "front", "iou": 1.0, "share_delta": 0.0, "passed": True}], str(folder / "sheet.png")
+
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(folder / "labels")}), \
+                mock.patch.object(ue, "run_script", fake_run), mock.patch.object(ue, "make_project", fake_project), \
+                mock.patch.object(gym, "_build", no_build), mock.patch.object(gym, "_blender_views", fake_views), \
+                mock.patch.object(gym, "_blender_side", fake_blender):
+            found = gym.run(str(path), views=["front"], lighting="toon_day", project=folder / "Project",
+                            out=folder / "out")
+        self.assertEqual(found["staged"], wrong)
+        self.assertEqual(found["applied"], gym.applied(day, wrong))
+        self.assertIn("rim diffuse_scale", " ".join(found["applied"]))
+        self.assertIs(found["passed"], False)  # every view passed; the rim was not staged as asked
+        written = json.loads(Path(found["path"]).read_text(encoding="utf-8"))
+        self.assertEqual((written["staged"], written["applied"]), (wrong, found["applied"]))
 
     def test_strip_times(self) -> None:
         times = gym.strip_times(26, 24.0, 8)
