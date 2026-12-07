@@ -611,8 +611,10 @@ def main(argv: Sequence[str]) -> int:
     loops: dict[str, dict[str, Any]] = {}
     if dressed is not None:
         _open(out / "dressed.blend")
-        objects = [bpy.data.objects[name] for name in cast(list[str], dressed["objects"])]
         for part in POLISH:
+            # By name each time: a loop's rollback restores the file, and an object it changed is
+            # a new one after.
+            objects = [bpy.data.objects[name] for name in cast(list[str], dressed["objects"])]
             with rec.step(f"loop:{part}") as entry:
                 record = run_loop(part, objects, given.get(part, []), given.get(f"regen_{part}", []), concept, out,
                                   str(dressed["asset"]), max_tries=cast(int, args.max_tries),
