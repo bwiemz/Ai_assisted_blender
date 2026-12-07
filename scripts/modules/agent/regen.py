@@ -296,8 +296,11 @@ class _Old:
     opening: Ints | None  # its border with the rest, in the order its faces run along it; None: none
     co: Floats  # every vertex's position
     normals: Floats  # every vertex's shading normal (its corners' mean)
+    inside: Floats  # per opening vertex, the part's shading normal there (its corners' mean)
+    outside: tuple[Ints, Ints, Floats]  # the rest's corners at the opening: face, vertex, shading normal
     rim: Ints  # the vertices outside the part next to the opening
     triangles: Ints  # the part's corner triangles, by vertex
+    uvs: dict[str, Floats]  # per UV map but the active one, the part's corner triangles' UVs
     weights: dict[str, Floats]  # per vertex group (not the parts'), each vertex's weight
     keys: dict[str, Floats]  # per shape key, each vertex's offset from its position
     colors: Floats | None  # per opening vertex, the base colour (display RGBA) of the rest there
@@ -428,7 +431,19 @@ def _read_old(obj: bpy.types.Object, mesh: bpy.types.Mesh, part: str) -> _Old:
     mesh.loop_triangles.foreach_get("vertices", triangles)
     owners = np.zeros(len(mesh.loop_triangles), dtype=np.int64)
     mesh.loop_triangles.foreach_get("polygon_index", owners)
+    triangle_corners = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int64)
+    mesh.loop_triangles.foreach_get("loops", triangle_corners)
+    triangle_corners = triangle_corners.reshape(-1, 3)[in_part[owners]]
+    active = mesh.uv_layers.active
+    uvs: dict[str, Floats] = {}
+    for layer in mesh.uv_layers:
+        if active is not None and layer.name == active.name:
+            continue
+        values = np.zeros(len(mesh.loops) * 2)
+        layer.uv.foreach_get("vector", values)
+        uvs[layer.name] = values.reshape(-1, 2)[triangle_corners]
     co = _co(mesh)
+    inside, outside = _opening_shading(mesh, opening or [], in_part)
     smooth = np.zeros(len(mesh.polygons), dtype=np.bool_)
     mesh.polygons.foreach_get("use_smooth", smooth)
     part_verts = np.unique(triangles.reshape(-1, 3)[in_part[owners]])
@@ -446,8 +461,41 @@ def _read_old(obj: bpy.types.Object, mesh: bpy.types.Mesh, part: str) -> _Old:
             block.data.foreach_get("co", values)
             keys[block.name] = values.reshape(-1, 3) - co
     return _Old(faces, None if opening is None else np.array(opening, dtype=np.int64), co, _vertex_normals(mesh),
-                np.array(sorted(rim), dtype=np.int64), triangles.reshape(-1, 3)[in_part[owners]], weights, keys,
-                colors, bool(smooth[in_part].mean() >= 0.5) if len(faces) else True)
+                inside, outside, np.array(sorted(rim), dtype=np.int64), triangles.reshape(-1, 3)[in_part[owners]],
+                uvs, weights, keys, colors, bool(smooth[in_part].mean() >= 0.5) if len(faces) else True)
+
+
+def _corner_faces(mesh: bpy.types.Mesh) -> Ints:
+    """Each corner's face."""
+    counts = np.zeros(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("loop_total", counts)
+    return np.repeat(np.arange(len(counts), dtype=np.int64), counts)
+
+
+def _corner_normals(mesh: bpy.types.Mesh) -> Floats:
+    normals = np.zeros(len(mesh.loops) * 3)
+    mesh.corner_normals.foreach_get("vector", normals)
+    return normals.reshape(-1, 3)
+
+
+def _opening_shading(mesh: bpy.types.Mesh, opening: list[int],
+                     in_part: npt.NDArray[np.bool_]) -> tuple[Floats, tuple[Ints, Ints, Floats]]:
+    """
+    The shading at the opening, either side of it: per opening vertex, the part's corners'
+    normals averaged; and the rest's corners there (face, vertex, normal), kept as they are.
+    """
+    position = np.full(len(mesh.vertices), -1, dtype=np.int64)
+    position[np.array(opening, dtype=np.int64)] = np.arange(len(opening))
+    verts = np.zeros(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", verts)
+    faces = _corner_faces(mesh)
+    normals = _corner_normals(mesh)
+    at = position[verts] >= 0
+    part_side = at & in_part[faces]
+    summed = np.zeros((len(opening), 3))
+    np.add.at(summed, position[verts[part_side]], normals[part_side])
+    rest_side = at & ~in_part[faces]
+    return _unit(summed), (faces[rest_side], verts[rest_side], normals[rest_side])
 
 
 def _kabsch(source: Floats, target: Floats) -> tuple[Floats, Floats]:
@@ -814,18 +862,15 @@ def _blend_color(patch: bpy.types.Object, uv_name: str, baked: dict[str, Any], f
     image.reload()
 
 
-def _carried(old: _Old, points: Floats) -> tuple[dict[str, Floats], dict[str, Floats]]:
-    """The old part's vertex weights and shape-key offsets at the nearest point of its surface to each point."""
-    if not old.weights and not old.keys:
-        return {}, {}
+def _nearest(old: _Old, points: Floats) -> tuple[Ints, Floats]:
+    """For each point, the old part's triangle nearest it and the barycentric weights of the nearest point on it."""
     tree = BVHTree.FromPolygons(old.co.tolist(), old.triangles.tolist())
     bary = np.zeros((len(points), 3))
-    corners = np.zeros((len(points), 3), dtype=np.int64)
+    found = np.zeros(len(points), dtype=np.int64)
     for i, point in enumerate(points.tolist()):
         location, _normal, index, _distance = tree.find_nearest(point)
         assert location is not None and index is not None
-        triangle = old.triangles[index]
-        a, b, c = old.co[triangle]
+        a, b, c = old.co[old.triangles[index]]
         v0, v1, v2 = b - a, c - a, np.array(location[:]) - a
         d00, d01, d11, d20, d21 = v0 @ v0, v0 @ v1, v1 @ v1, v2 @ v0, v2 @ v1
         denominator = d00 * d11 - d01 * d01
@@ -833,19 +878,38 @@ def _carried(old: _Old, points: Floats) -> tuple[dict[str, Floats], dict[str, Fl
         w = (d00 * d21 - d01 * d20) / denominator if denominator else 0.0
         weights = np.clip(np.array([1.0 - v - w, v, w]), 0.0, 1.0)
         bary[i] = weights / max(float(weights.sum()), 1e-12)
-        corners[i] = triangle
+        found[i] = index
+    return found, bary
+
+
+def _carried(old: _Old, found: Ints, bary: Floats) -> tuple[dict[str, Floats], dict[str, Floats], dict[str, Floats]]:
+    """
+    The old part's vertex weights, shape-key offsets and other UV maps at the nearest points
+    ``_nearest`` found.
+    """
+    corners = old.triangles[found]
     weights_at = {name: (values[corners] * bary).sum(axis=1) for name, values in old.weights.items()}
     keys_at = {name: (values[corners] * bary[..., None]).sum(axis=1) for name, values in old.keys.items()}
-    return weights_at, keys_at
+    uvs_at = {name: (values[found] * bary[..., None]).sum(axis=1) for name, values in old.uvs.items()}
+    return weights_at, keys_at, uvs_at
+
+
+@dataclass
+class _Placed:
+    """Where the patch went: the new faces, and the mesh's vertices and faces renumbered."""
+
+    faces: Ints  # the new faces
+    patch: Ints  # each patch vertex's vertex in the mesh
+    vertex: Ints  # each old vertex's index now (-1: deleted with the part)
+    face: Ints  # each old face's index now (-1: deleted with the part)
 
 
 def _replace(obj: bpy.types.Object, mesh: bpy.types.Mesh, old: _Old, patch: bpy.types.Object, fitted: _Fitted | None,
-             material: bpy.types.Material, uv_name: str) -> tuple[Ints, Ints]:
+             material: bpy.types.Material, uv_name: str) -> _Placed:
     """
     Delete the part's faces and put the patch's in their place, its open edge on the opening's
-    vertices; the new vertices take the old part's weights and shape-key offsets.
-
-    :return: The new faces, and each patch vertex's vertex in the mesh.
+    vertices; the new vertices take the old part's weights and shape-key offsets, and the new
+    corners its UVs on every UV map but ``uv_name`` (the patch's own).
     """
     if material.name not in mesh.materials:
         mesh.materials.append(material)
@@ -859,8 +923,10 @@ def _replace(obj: bpy.types.Object, mesh: bpy.types.Mesh, old: _Old, patch: bpy.
     puv = puv.reshape(-1, 2)
     on_opening = {} if fitted is None or old.opening is None else {
         patch_index: int(old.opening[j]) for j, patch_index in enumerate(fitted.boundary)}
-    fresh = np.array([i for i in range(len(pco)) if i not in on_opening], dtype=np.int64)
-    weights, keys = _carried(old, pco[fresh])
+    if old.weights or old.keys or old.uvs:
+        weights, keys, carried_uvs = _carried(old, *_nearest(old, pco))
+    else:
+        weights, keys, carried_uvs = {}, {}, {}
     groups = {name: obj.vertex_groups[name].index for name in weights if name in obj.vertex_groups}
     bm = bmesh.new()
     try:
@@ -868,28 +934,29 @@ def _replace(obj: bpy.types.Object, mesh: bpy.types.Mesh, old: _Old, patch: bpy.
         bm.faces.ensure_lookup_table()
         bm.verts.ensure_lookup_table()
         opening = {patch_index: bm.verts[index] for patch_index, index in on_opening.items()}
+        # Deleting the part's vertices renumbers the rest's: keep each old one to read its index after.
+        held_verts, held_faces = list(bm.verts), list(bm.faces)
         _ = bmesh.ops.delete(bm, geom=[bm.faces[int(f)] for f in old.faces], context='FACES')
         shapes = dict(bm.verts.layers.shape.items())
         deform = bm.verts.layers.deform.active if groups else None
         if groups and deform is None:
             deform = bm.verts.layers.deform.new()
         verts: list[bmesh.types.BMVert] = []
-        made = 0
         for i in range(len(pco)):
             if i in opening:
                 verts.append(opening[i])
                 continue
             vert = bm.verts.new(pco[i].tolist())
             for name, shape in shapes.items():
-                vert[shape] = (pco[i] + keys[name][made]).tolist() if name in keys else pco[i].tolist()
+                vert[shape] = (pco[i] + keys[name][i]).tolist() if name in keys else pco[i].tolist()
             if deform is not None:
                 blend = vert[deform]
                 for name, index in groups.items():
-                    if weights[name][made] > 0.0:
-                        blend[index] = float(weights[name][made])
+                    if weights[name][i] > 0.0:
+                        blend[index] = float(weights[name][i])
             verts.append(vert)
-            made += 1
         uv = bm.loops.layers.uv.get(uv_name)
+        others = [(layer, carried_uvs[name]) for name, layer in bm.loops.layers.uv.items() if name in carried_uvs]
         created: list[bmesh.types.BMFace] = []
         starts = np.zeros(len(source.polygons), dtype=np.int64)
         source.polygons.foreach_get("loop_start", starts)
@@ -900,47 +967,64 @@ def _replace(obj: bpy.types.Object, mesh: bpy.types.Mesh, old: _Old, patch: bpy.
             if uv is not None:
                 for offset, corner in enumerate(face.loops):
                     corner[uv].uv = puv[start + offset].tolist()
+            for layer, values in others:
+                for i, corner in zip(polygon, face.loops, strict=True):
+                    corner[layer].uv = values[i].tolist()
             created.append(face)
         bm.verts.index_update()
         bm.faces.index_update()
-        mapped = np.array([v.index for v in verts], dtype=np.int64)
-        new_faces = np.array([f.index for f in created], dtype=np.int64)
+        placed = _Placed(np.array([f.index for f in created], dtype=np.int64),
+                         np.array([v.index for v in verts], dtype=np.int64),
+                         np.array([v.index if v.is_valid else -1 for v in held_verts], dtype=np.int64),
+                         np.array([f.index if f.is_valid else -1 for f in held_faces], dtype=np.int64))
         bm.to_mesh(mesh)
     finally:
         bm.free()
     mesh.update()
-    return new_faces, mapped
+    return placed
 
 
-def _seam_normals(mesh: bpy.types.Mesh, old: _Old, fitted: _Fitted, mapped: Ints, rings: int) -> float:
+def _seam_normals(mesh: bpy.types.Mesh, old: _Old, fitted: _Fitted, placed: _Placed, rings: int) -> float:
     """
-    Shade the seam smoothly: the opening keeps its shading normal as it was, each of the patch's
-    ``rings`` rings turns from it toward its own; the largest angle between the shading normals
-    of two joined vertices about the seam, in degrees.
+    Shade the seam smoothly: the rest keeps its shading at the opening as it was, the new faces
+    take the old part's there, and each of the patch's ``rings`` rings turns from it toward its
+    own; the largest angle between the shading normals of two joined vertices about the seam,
+    in degrees.
     """
     assert old.opening is not None
-    corners = len(mesh.loops)
-    normals = np.zeros(corners * 3)
-    mesh.corner_normals.foreach_get("vector", normals)
-    normals = normals.reshape(-1, 3)
-    verts = np.zeros(corners, dtype=np.int64)
+    opening = placed.vertex[old.opening]
+    normals = _corner_normals(mesh)
+    verts = np.zeros(len(mesh.loops), dtype=np.int64)
     mesh.loops.foreach_get("vertex_index", verts)
+    faces = _corner_faces(mesh)
     own = _vertex_normals(mesh)
-    wanted = np.full((len(mesh.vertices), 3), np.nan)
-    wanted[old.opening] = old.normals[old.opening]
+    count = len(mesh.vertices)
+    # The rest's corners at the opening, as they were.
+    rest_faces, rest_verts, rest_normals = old.outside
+    was = dict(zip((placed.face[rest_faces] * count + placed.vertex[rest_verts]).tolist(), rest_normals, strict=True))
+    for corner in np.flatnonzero(np.isin(verts, opening)).tolist():
+        kept = was.get(int(faces[corner]) * count + int(verts[corner]))
+        if kept is not None:
+            normals[corner] = kept
+    # The new faces' corners: the part's side at the opening, then the blend over the rings.
+    wanted = np.full((count, 3), np.nan)
+    wanted[opening] = old.inside
     for patch_index, depth in enumerate(fitted.ring.tolist()):
         if 0 < depth <= rings:
             t = depth / (rings + 1)
-            anchor = old.normals[old.opening[fitted.source[patch_index]]]
-            wanted[mapped[patch_index]] = _unit((1.0 - t) * anchor + t * own[mapped[patch_index]])
-    chosen = ~np.isnan(wanted[verts, 0])
+            anchor = old.inside[fitted.source[patch_index]]
+            at = placed.patch[patch_index]
+            wanted[at] = _unit((1.0 - t) * anchor + t * own[at])
+    new_face = np.zeros(len(mesh.polygons), dtype=np.bool_)
+    new_face[placed.faces] = True
+    chosen = new_face[faces] & ~np.isnan(wanted[verts, 0])
     normals[chosen] = wanted[verts[chosen]]
     mesh.normals_split_custom_set(normals.tolist())
     shown_normals = _vertex_normals(mesh)
-    band = np.zeros(len(mesh.vertices), dtype=np.bool_)
-    band[old.opening] = True
-    band[old.rim] = True
-    band[mapped[(fitted.ring >= 0) & (fitted.ring <= rings + 1)]] = True
+    band = np.zeros(count, dtype=np.bool_)
+    band[opening] = True
+    band[placed.vertex[old.rim]] = True
+    band[placed.patch[(fitted.ring >= 0) & (fitted.ring <= rings + 1)]] = True
     edges = np.zeros(len(mesh.edges) * 2, dtype=np.int64)
     mesh.edges.foreach_get("vertices", edges)
     edges = edges.reshape(-1, 2)
@@ -951,14 +1035,14 @@ def _seam_normals(mesh: bpy.types.Mesh, old: _Old, fitted: _Fitted, mapped: Ints
     return float(np.degrees(np.arccos(np.clip(cosines.min(), -1.0, 1.0))))
 
 
-def _seam_gap(mesh: bpy.types.Mesh, old: _Old, new_faces: Ints) -> float:
+def _seam_gap(mesh: bpy.types.Mesh, old: _Old, placed: _Placed) -> float:
     """The largest distance from an opening vertex to the new faces (0 when they are welded to it)."""
     if old.opening is None:
         return 0.0
     co = _co(mesh)
-    tree = BVHTree.FromPolygons(co.tolist(), _polygons(mesh, new_faces))
+    tree = BVHTree.FromPolygons(co.tolist(), _polygons(mesh, placed.faces))
     gap = 0.0
-    for point in co[old.opening].tolist():
+    for point in co[placed.vertex[old.opening]].tolist():
         hit = tree.find_nearest(point)
         gap = max(gap, math.inf if hit[3] is None else float(hit[3]))
     return gap
@@ -1103,8 +1187,9 @@ def _integrate(obj: bpy.types.Object, mesh: bpy.types.Mesh, part: str, path: Pat
     image = cast(bpy.types.Image, baked["image"])
     if temporary:
         image.pack()
-    new_faces, mapped = _replace(obj, mesh, old, patch, fitted, cast(bpy.types.Material, baked["material"]), uv_name)
-    angle = 0.0 if fitted is None else _seam_normals(mesh, old, fitted, mapped, rings)
-    _ = stamp(obj, part, new_faces)
-    return {"faces_before": len(old.faces), "faces_after": len(new_faces), "texel_density": float(baked["density"]),
-            "seam_gap": _seam_gap(mesh, old, new_faces), "max_normal_angle": angle}
+    placed = _replace(obj, mesh, old, patch, fitted, cast(bpy.types.Material, baked["material"]), uv_name)
+    angle = 0.0 if fitted is None else _seam_normals(mesh, old, fitted, placed, rings)
+    _ = stamp(obj, part, placed.faces)
+    return {"faces_before": len(old.faces), "faces_after": len(placed.faces),
+            "texel_density": float(baked["density"]), "seam_gap": _seam_gap(mesh, old, placed),
+            "max_normal_angle": angle}

@@ -154,6 +154,46 @@ def part_density(obj: bpy.types.Object, part: str) -> tuple[float, int]:
     return math.sqrt(uv_area / float(areas[faces].sum())) * size, size
 
 
+def corners(mesh: bpy.types.Mesh) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], Floats]:
+    """Each corner's face and vertex, and every vertex's position."""
+    starts = np.zeros(len(mesh.polygons), dtype=np.int64)
+    counts = np.zeros(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("loop_start", starts)
+    mesh.polygons.foreach_get("loop_total", counts)
+    face_of = np.zeros(len(mesh.loops), dtype=np.int64)
+    for face, (start, count) in enumerate(zip(starts.tolist(), counts.tolist(), strict=True)):
+        face_of[start:start + count] = face
+    vertex_of = np.zeros(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", vertex_of)
+    co = np.zeros(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", co)
+    return face_of, vertex_of, co.reshape(-1, 3)
+
+
+def rest_shading(obj: bpy.types.Object, part: str) -> dict[tuple[float, ...], Floats]:
+    """The shading normal of each corner of every face not in ``part``, keyed by the face's corner positions."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    face_of, vertex_of, co = corners(mesh)
+    normals = np.zeros(len(mesh.loops) * 3)
+    mesh.corner_normals.foreach_get("vector", normals)
+    normals = normals.reshape(-1, 3)
+    keep = ~parts.mask(obj, part)
+    shading: dict[tuple[float, ...], Floats] = {}
+    for face in np.flatnonzero(keep).tolist():
+        mine = np.flatnonzero(face_of == face)
+        shading[tuple(np.round(co[vertex_of[mine]], 6).ravel().tolist())] = normals[mine]
+    return shading
+
+
+def opening_points(obj: bpy.types.Object, part: str) -> Floats:
+    """The positions of the vertices ``part`` shares with the rest of the mesh."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    face_of, vertex_of, co = corners(mesh)
+    inside = parts.mask(obj, part)[face_of]
+    shared = np.intersect1d(vertex_of[inside], vertex_of[~inside])
+    return co[shared]
+
+
 class RegenRequest(unittest.TestCase):
     folder: Path
 
@@ -296,6 +336,81 @@ class RegenIntegrate(unittest.TestCase):
         pixels = pixels.reshape(-1, 4)
         blue = pixels[:, 2] - pixels[:, 0] > 0.4
         self.assertGreater(float(blue.mean()), 0.05)
+
+    def test_integrate_smaller_patch(self) -> None:
+        # A large part replaced by fewer vertices than it had: the rest's vertices are renumbered.
+        obj = head(cone=60)
+        mesh = cast(bpy.types.Mesh, obj.data)
+        before = len(mesh.vertices)
+        seam = opening_points(obj, "eye_L")
+        result = regen.integrate(obj, "eye_L", str(self.mesh_path), target_faces=110, out_dir=str(self.folder))
+        self.assertLess(len(mesh.vertices), before)
+        self.assertLess(result["seam_gap"], 0.0005)
+        self.assertLess(result["max_normal_angle"], 90.0)
+        # The seam is where it was: every vertex of the old opening is one of the new part's.
+        now = opening_points(obj, "eye_L")
+        self.assertEqual(len(now), len(seam))
+        gaps = np.linalg.norm(seam[:, None, :] - now[None, :, :], axis=2).min(axis=1)
+        self.assertLess(float(gaps.max()), 1e-6)
+
+    def test_integrate_keeps_rest_shading(self) -> None:
+        # Shaded smooth, with the opening a sharp edge: the head's own shading there is its own.
+        obj = head()
+        mesh = cast(bpy.types.Mesh, obj.data)
+        mesh.polygons.foreach_set("use_smooth", cast(Any, np.ones(len(mesh.polygons), dtype=np.bool_)))
+        eye = parts.mask(obj, "eye_L")
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(mesh)
+            sharp = [e.index for e in bm.edges if len({bool(eye[f.index]) for f in e.link_faces}) == 2]
+        finally:
+            bm.free()
+        for index in sharp:
+            mesh.edges[index].use_edge_sharp = True
+        mesh.update()
+        shading = rest_shading(obj, "eye_L")
+        result = regen.integrate(obj, "eye_L", str(self.mesh_path), out_dir=str(self.folder))
+        self.assertLess(result["seam_gap"], 0.0005)
+        after = rest_shading(obj, "eye_L")
+        self.assertEqual(sorted(after), sorted(shading))
+        worst = max(float(np.abs(after[key] - normals).max()) for key, normals in shading.items())
+        self.assertLess(worst, 1e-3)
+
+    def test_integrate_carries_other_uv_maps(self) -> None:
+        # A second UV map (a face SDF's front projection): the new part gets the old part's UVs there.
+        obj = head()
+        mesh = cast(bpy.types.Mesh, obj.data)
+        main = mesh.uv_layers.active
+        assert main is not None
+        main_name = main.name
+        sdf = mesh.uv_layers.new(name="FaceSDF", do_init=False)
+        assert sdf is not None
+        mesh.uv_layers.active = main
+        _face_of, vertex_of, co = corners(mesh)
+
+        def projected(points: Floats) -> Floats:
+            return np.stack([0.5 + 2.0 * points[:, 0], 0.5 + 2.0 * points[:, 2]], axis=1)
+
+        sdf.uv.foreach_set("vector", cast(Any, projected(co[vertex_of]).ravel()))
+        result = regen.integrate(obj, "eye_L", str(self.mesh_path), out_dir=str(self.folder))
+        self.assertLess(result["seam_gap"], 0.0005)
+        active = mesh.uv_layers.active
+        assert active is not None
+        self.assertEqual(active.name, main_name)
+        face_of, vertex_of, co = corners(mesh)
+        uvs = np.zeros(len(mesh.loops) * 2)
+        layer = mesh.uv_layers.get("FaceSDF")
+        assert layer is not None
+        layer.uv.foreach_get("vector", uvs)
+        uvs = uvs.reshape(-1, 2)
+        new = parts.mask(obj, "eye_L")[face_of]
+        # Near the projection of each new corner's own position (the eye bulges a little off the old cap).
+        self.assertLess(float(np.abs(uvs[new] - projected(co[vertex_of[new]])).max()), 0.03)
+        self.assertGreater(float(np.ptp(uvs[new][:, 0])), 0.15)
+        # No seam at the opening: every corner of a shared vertex has the same UV there.
+        for vertex in np.intersect1d(vertex_of[new], vertex_of[~new]).tolist():
+            at = uvs[vertex_of == vertex]
+            self.assertLess(float(np.abs(at - at[0]).max()), 1e-4)
 
     def test_integrate_failure_restores(self) -> None:
         obj = head()
