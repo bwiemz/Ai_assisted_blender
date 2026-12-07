@@ -1,0 +1,341 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false
+# setUp fills the per-test folders, as unittest has it, not __init__.
+# pyright: reportUninitializedInstanceVariable=false
+
+"""Part regeneration (agent.regen): the cropped concept a paid image-to-3D call is given, and
+integrating its result into the mesh in place of the part. No service is called: a local mesh
+stands in for the generation."""
+
+import math
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, cast, override
+from unittest import mock
+
+import bmesh
+import bpy
+import numpy as np
+import numpy.typing as npt
+from agent import checkpoint, image, parts, regen, snapshot, uv
+from agent.ingest._colors import base_color
+
+Floats = npt.NDArray[np.float64]
+
+_RADIUS = 0.1
+_TEXTURE = 512
+
+
+def head(cone: float = 35.0) -> bpy.types.Object:
+    """
+    A UV-sphere head (radius 0.1) with part ``eye_L``, the faces within ``cone`` degrees of -Y
+    (facing the front camera), and part ``head``, the rest; textured by a 512 px skin image.
+    """
+    mesh = bpy.data.meshes.new("Head")
+    bm = bmesh.new()
+    try:
+        _ = bm.loops.layers.uv.new("UVMap")
+        _ = bmesh.ops.create_uvsphere(bm, u_segments=48, v_segments=24, radius=_RADIUS, calc_uvs=True)
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    obj = bpy.data.objects.new("Head", mesh)
+    cast(bpy.types.Scene, bpy.context.scene).collection.objects.link(obj)
+    centres = np.zeros(len(mesh.polygons) * 3)
+    mesh.polygons.foreach_get("center", centres)
+    centres = centres.reshape(-1, 3)
+    facing = -centres[:, 1] / np.linalg.norm(centres, axis=1) > math.cos(math.radians(cone))
+    _ = parts.stamp(obj, "head")
+    _ = parts.stamp(obj, "eye_L", np.flatnonzero(facing))
+    skin = bpy.data.images.new("Skin", _TEXTURE, _TEXTURE)
+    skin.pixels.foreach_set(cast(Any, np.tile(np.array([0.9, 0.7, 0.6, 1.0], dtype=np.float32), _TEXTURE * _TEXTURE)))
+    material = bpy.data.materials.new("SkinMaterial")
+    material.use_nodes = True
+    tree = material.node_tree
+    assert tree is not None
+    texture = cast(bpy.types.ShaderNodeTexImage, tree.nodes.new("ShaderNodeTexImage"))
+    texture.image = skin
+    inputs, outputs = tree.nodes["Principled BSDF"].inputs, texture.outputs
+    assert inputs is not None and outputs is not None
+    _ = tree.links.new(outputs["Color"], inputs["Base Color"])
+    mesh.materials.append(material)
+    return obj
+
+
+def noisy_sphere(path: Path) -> None:
+    """An icosphere of radius 3 cm, its vertices pushed up to 1 mm along their normals, blue, far from the head, as OBJ."""
+    mesh = bpy.data.meshes.new("Regenerated")
+    bm = bmesh.new()
+    try:
+        _ = bmesh.ops.create_icosphere(bm, subdivisions=3, radius=0.03)
+        rng = np.random.default_rng(7)
+        for vert in bm.verts:
+            vert.co += vert.co.normalized() * float(rng.uniform(-0.001, 0.001))
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    material = bpy.data.materials.new("Iris")
+    material.use_nodes = True
+    tree = material.node_tree
+    assert tree is not None
+    inputs = tree.nodes["Principled BSDF"].inputs
+    assert inputs is not None
+    cast(Any, inputs["Base Color"]).default_value = (0.1, 0.3, 0.9, 1.0)
+    mesh.materials.append(material)
+    obj = bpy.data.objects.new("Regenerated", mesh)
+    obj.location = (0.4, 0.3, -0.2)
+    scene = cast(bpy.types.Scene, bpy.context.scene)
+    scene.collection.objects.link(obj)
+    for other in scene.objects:
+        other.select_set(other == obj)
+    _ = bpy.ops.wm.obj_export(filepath=str(path), export_selected_objects=True, export_materials=True)
+    bpy.data.objects.remove(obj)
+    bpy.data.meshes.remove(mesh)
+    bpy.data.materials.remove(material)
+
+
+def faces_data(obj: bpy.types.Object, part: str) -> bytes:
+    """The corner positions and UVs of every face not in ``part``, in face order, as bytes."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    keep = ~parts.mask(obj, part) if part in parts.names(obj).values() else np.ones(len(mesh.polygons), np.bool_)
+    co = np.zeros(len(mesh.vertices) * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    corner_verts = np.zeros(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", corner_verts)
+    uvs = np.zeros(len(mesh.loops) * 2, dtype=np.float32)
+    layer = mesh.uv_layers.active
+    assert layer is not None
+    layer.uv.foreach_get("vector", uvs)
+    starts = np.zeros(len(mesh.polygons), dtype=np.int32)
+    counts = np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_start", starts)
+    mesh.polygons.foreach_get("loop_total", counts)
+    chunks: list[bytes] = []
+    for face in np.flatnonzero(keep):
+        corners = np.arange(int(starts[face]), int(starts[face] + counts[face]))
+        chunks.append(co.reshape(-1, 3)[corner_verts[corners]].tobytes())
+        chunks.append(uvs.reshape(-1, 2)[corners].tobytes())
+    return b"".join(chunks)
+
+
+def part_density(obj: bpy.types.Object, part: str) -> tuple[float, int]:
+    """``part``'s texel density measured on the mesh: px per metre at its material's image size, and that size."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    faces = parts.faces_of(obj, part)
+    slots = np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("material_index", slots)
+    used = np.unique(slots[faces])
+    assert len(used) == 1, used
+    found = base_color(cast(bpy.types.Material, mesh.materials[int(used[0])]))
+    assert found.image is not None
+    dimensions = np.zeros(2, dtype=np.int32)
+    found.image.size.foreach_get(dimensions)
+    size = int(dimensions[0])
+    layer = mesh.uv_layers.active
+    assert layer is not None
+    uvs = np.zeros(len(mesh.loops) * 2)
+    layer.uv.foreach_get("vector", uvs)
+    uvs = uvs.reshape(-1, 2)
+    areas = np.zeros(len(mesh.polygons))
+    mesh.polygons.foreach_get("area", areas)
+    starts = np.zeros(len(mesh.polygons), dtype=np.int64)
+    counts = np.zeros(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("loop_start", starts)
+    mesh.polygons.foreach_get("loop_total", counts)
+    uv_area = 0.0
+    for face in faces.tolist():
+        corners = uvs[starts[face]:starts[face] + counts[face]]
+        ahead = np.roll(corners, -1, axis=0)
+        uv_area += abs(float((corners[:, 0] * ahead[:, 1] - ahead[:, 0] * corners[:, 1]).sum())) / 2
+    return math.sqrt(uv_area / float(areas[faces].sum())) * size, size
+
+
+class RegenRequest(unittest.TestCase):
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def concept(self, obj: bpy.types.Object) -> tuple[Path, list[float], float]:
+        """
+        A concept of the head drawn from its own front render: the figure grey, the eye red, on
+        white, scaled 2x and moved 60 px right and 40 px down. Also the eye's box on it
+        ([x0, y0, x1, y1], top row first) and the figure's height in pixels.
+        """
+        size = 512
+        buffer = snapshot.gbuffer([obj], "front", size=size, attributes=(parts.PART_ATTRIBUTE,))
+        ids = buffer.attribute(0, parts.PART_ATTRIBUTE)
+        assert ids is not None
+        eye_id = next(pid for pid, name in parts.names(obj).items() if name == "eye_L")
+        figure = (buffer.tri >= 0)[::-1]
+        eye = (np.nan_to_num(ids, nan=-1.0) == eye_id)[::-1]
+        drawn = np.ones((size, size, 4), dtype=np.float32)
+        drawn[figure, :3] = 0.6
+        drawn[eye, :3] = (0.9, 0.1, 0.1)
+        canvas = np.ones((2 * size + 100, 2 * size + 120, 4), dtype=np.float32)
+        canvas[40:40 + 2 * size, 60:60 + 2 * size] = np.repeat(np.repeat(drawn, 2, axis=0), 2, axis=1)
+        path = self.folder / "concept.png"
+        _ = image.write(path, canvas, origin="TOP")
+        rows, columns = np.nonzero(eye)
+        box = [2.0 * float(columns.min()) + 60, 2.0 * float(rows.min()) + 40, 2.0 * float(columns.max() + 1) + 60,
+               2.0 * float(rows.max() + 1) + 40]
+        tall = np.nonzero(figure)[0]
+        return path, box, 2.0 * float(tall.max() + 1 - tall.min())
+
+    def test_request_crop(self) -> None:
+        obj = head()
+        path, box, height = self.concept(obj)
+        out = self.folder / "eye_crop.png"
+        result = regen.request([obj], "eye_L", str(path), margin=0.12, out=str(out))
+        self.assertEqual((result["part"], result["tier"], result["crop"]), ("eye_L", 1, str(out)))
+        # The box is the eye's on the concept, to the alignment's precision (256 rows of the figure).
+        for got, wanted in zip(result["bbox"], box, strict=True):
+            self.assertAlmostEqual(got, wanted, delta=2.0 * height / 256 + 2.0)
+        crop = image.read(out, origin="TOP")
+        self.assertEqual(crop.shape[0], crop.shape[1])
+        self.assertGreaterEqual(crop.shape[0], 1024)
+        self.assertTrue(result["framing"]["ok"], result["framing"])
+        opaque = crop[..., 3] > 0.5
+        self.assertGreater(int(opaque.sum()), 0)
+        # The eye alone, keyed out of the concept: red, nothing grey or white.
+        self.assertGreater(float(crop[opaque, 0].mean()), 0.8)
+        self.assertLess(float(crop[opaque, 1].mean()), 0.25)
+        # With the margin on every side: the eye's larger side is 1 / (1 + 2 x 0.12) of the crop's.
+        self.assertAlmostEqual(result["framing"]["subject_share"], 1.0 / 1.24, delta=0.06)
+        rows, columns = np.nonzero(opaque)
+        side = crop.shape[0]
+        for gap in (rows.min(), columns.min(), side - 1 - rows.max(), side - 1 - columns.max()):
+            self.assertGreater(gap / side, 0.05)
+
+    def test_request_default_crop_and_refusals(self) -> None:
+        obj = head()
+        path, _box, _height = self.concept(obj)
+        result = regen.request(obj, "eye_L", path)
+        crop = Path(result["crop"])
+        self.assertTrue(crop.is_file())
+        self.assertEqual(crop.suffix, ".png")
+        cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+            ({"part": "eye_R"}, ValueError, "part"),
+            ({"part": 3}, TypeError, "part"),
+            ({"margin": -0.1}, ValueError, "margin"),
+            ({"margin": "x"}, TypeError, "margin"),
+            ({"view": "under"}, ValueError, "view"),
+            ({"out": str(self.folder / "crop.jpg")}, ValueError, "out"),
+            ({"concept": str(self.folder / "missing.png")}, ValueError, "missing.png"),
+        ]
+        for change, error, pattern in cases:
+            arguments: dict[str, Any] = {"part": "eye_L", "concept": str(path), **change}
+            part, concept = arguments.pop("part"), arguments.pop("concept")
+            with self.subTest(change=change), self.assertRaisesRegex(error, pattern):
+                _ = regen.request(obj, part, concept, **arguments)
+
+
+class RegenIntegrate(unittest.TestCase):
+    folder: Path
+    mesh_path: Path
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.mesh_path = self.folder / "eye.obj"
+        noisy_sphere(self.mesh_path)
+
+    def test_integrate_replaces_part(self) -> None:
+        obj = head()
+        mean = uv.texel_density(obj, _TEXTURE)["mean"]
+        others = faces_data(obj, "eye_L")
+        old_faces = len(parts.faces_of(obj, "eye_L"))
+        objects = sorted(o.name for o in bpy.data.objects)
+        result = regen.integrate(obj, "eye_L", str(self.mesh_path), out_dir=str(self.folder))
+        self.assertEqual(result["faces_before"], old_faces)
+        self.assertEqual(result["faces_after"], len(parts.faces_of(obj, "eye_L")))
+        # Near the part's count; QuadriFlow keeps a small patch's open edge only from about 100 faces.
+        self.assertGreaterEqual(result["faces_after"], 0.6 * old_faces)
+        self.assertLessEqual(result["faces_after"], 3.0 * old_faces)
+        # Nothing is left behind: the imported mesh and the work objects are gone.
+        self.assertEqual(sorted(o.name for o in bpy.data.objects), objects)
+        # Closed and manifold, consistently wound: the seam is welded all round.
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(cast(bpy.types.Mesh, obj.data))
+            self.assertTrue(all(e.is_manifold and e.is_contiguous for e in bm.edges))
+            self.assertFalse(any(v.is_wire or not v.link_faces for v in bm.verts))
+        finally:
+            bm.free()
+        self.assertLess(result["seam_gap"], 0.0005)
+        self.assertGreaterEqual(result["max_normal_angle"], 0.0)
+        self.assertLess(result["max_normal_angle"], 90.0)
+        # Its texel density, at its own image's size, is the head's.
+        density, _size = part_density(obj, "eye_L")
+        self.assertAlmostEqual(density / mean, 1.0, delta=0.1)
+        self.assertAlmostEqual(result["texel_density"] / density, 1.0, delta=0.02)
+        # The other part is byte for byte as it was.
+        self.assertEqual(faces_data(obj, "eye_L"), others)
+        # The eye is the regeneration's shape, not the old cap's: it bulges out of the head.
+        mesh = cast(bpy.types.Mesh, obj.data)
+        co = np.zeros(len(mesh.vertices) * 3)
+        mesh.vertices.foreach_get("co", co)
+        reach = float(np.linalg.norm(co.reshape(-1, 3)[parts.mask(obj, "eye_L", domain="POINT")], axis=1).max())
+        self.assertGreater(reach, _RADIUS + 0.005)
+        # And blue, as generated, away from the seam.
+        slots = np.zeros(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("material_index", slots)
+        found = base_color(cast(bpy.types.Material, mesh.materials[int(slots[parts.faces_of(obj, "eye_L")[0]])]))
+        assert found.image is not None
+        dimensions = np.zeros(2, dtype=np.int32)
+        found.image.size.foreach_get(dimensions)
+        pixels = np.zeros(int(dimensions[0] * dimensions[1]) * 4, dtype=np.float32)
+        found.image.pixels.foreach_get(pixels)
+        pixels = pixels.reshape(-1, 4)
+        blue = pixels[:, 2] - pixels[:, 0] > 0.4
+        self.assertGreater(float(blue.mean()), 0.05)
+
+    def test_integrate_failure_restores(self) -> None:
+        obj = head()
+        mesh = cast(bpy.types.Mesh, obj.data)
+        before = (faces_data(obj, "nothing_here"), len(mesh.vertices), len(mesh.polygons),
+                  sorted(o.name for o in bpy.data.objects), sorted(m.name for m in bpy.data.materials),
+                  sorted(i.name for i in bpy.data.images))
+
+        def state() -> tuple[object, ...]:
+            now = cast(bpy.types.Mesh, bpy.data.objects["Head"].data)
+            return (faces_data(bpy.data.objects["Head"], "nothing_here"), len(now.vertices), len(now.polygons),
+                    sorted(o.name for o in bpy.data.objects), sorted(m.name for m in bpy.data.materials),
+                    sorted(i.name for i in bpy.data.images))
+
+        with self.assertRaisesRegex(ValueError, "mesh_path"):
+            _ = regen.integrate(obj, "eye_L", str(self.folder / "missing.obj"))
+        self.assertEqual(state(), before)
+        cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+            ({"mesh_path": str(self.folder / "eye.txt")}, ValueError, "mesh_path"),
+            ({"mesh_path": 4}, TypeError, "mesh_path"),
+            ({"part": "eye_R"}, ValueError, "part"),
+            ({"target_faces": 0}, ValueError, "target_faces"),
+            ({"target_faces": 1.5}, TypeError, "target_faces"),
+            ({"blend_rings": -1}, ValueError, "blend_rings"),
+            ({"out_dir": 7}, TypeError, "out_dir"),
+        ]
+        for change, error, pattern in cases:
+            arguments: dict[str, Any] = {"part": "eye_L", "mesh_path": str(self.mesh_path), **change}
+            part, mesh_path = arguments.pop("part"), arguments.pop("mesh_path")
+            with self.subTest(change=change), self.assertRaisesRegex(error, pattern):
+                _ = regen.integrate(bpy.data.objects["Head"], part, mesh_path, **arguments)
+            self.assertEqual(state(), before)
+        with self.assertRaisesRegex(TypeError, "obj"):
+            _ = regen.integrate(cast(Any, "Head"), "eye_L", str(self.mesh_path))
+        # A failure part-way (the retopology) rolls everything back, the import included.
+        with mock.patch.object(regen, "quad_remesh", side_effect=RuntimeError("QuadriFlow failed")), \
+                self.assertRaises(checkpoint.RolledBack):
+            _ = regen.integrate(bpy.data.objects["Head"], "eye_L", str(self.mesh_path), out_dir=str(self.folder))
+        self.assertEqual(state(), before)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

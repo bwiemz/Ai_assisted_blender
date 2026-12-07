@@ -67,6 +67,8 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
                   step only when Gate 1 holds and a pairwise judgement prefers it, else roll back
 - ``hero``        the hero character's core: its CC0 base meshes (an MPFB2 body with build keys, a stylized
                   head)
+- ``regen``       part regeneration: the concept cropped to a part for a paid image-to-3D call, its result
+                  integrated in the part's place
 - ``kit``         modular building kits: pieces made to one grid, checked against it, assembled cell by cell
 - ``building``    buildings: facades from a split grammar in a style, whole buildings on a footprint,
                   interior cards, floor plans
@@ -145,6 +147,7 @@ if TYPE_CHECKING:
     from . import pdg as pdg
     from . import polish as polish
     from . import reference as reference
+    from . import regen as regen
     from . import retopo as retopo
     from . import rig as rig
     from . import rocks as rocks
@@ -236,6 +239,7 @@ SUBMODULES: tuple[str, ...] = (
     "polish",
     "loop",
     "hero",
+    "regen",
 )
 
 
