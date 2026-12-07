@@ -101,7 +101,7 @@ class HeroFitTest(unittest.TestCase):
         concept = self.concept(known)
         before = dict(sliders.get(self.obj))
         result = fit.to_concept(self.obj, cast(Any, concept), origin="TOP", keys=list(known))
-        self.assertEqual(sorted(result), ["candidates", "history", "iou", "region_iou", "values"])
+        self.assertEqual(sorted(result), ["candidates", "history", "iou", "region_iou", "values", "yaws"])
         self.assertEqual(dict(sliders.get(self.obj)), before)
         for view in VIEWS:
             self.assertGreaterEqual(result["iou"][view], 0.97, view)
@@ -168,6 +168,22 @@ class HeroFitTest(unittest.TestCase):
         finally:
             _ = sliders.set(self.obj, {"leg_length": 0.0})
 
+    def test_yaw_range_holds_a_straight_view(self) -> None:
+        """A sheet drawn straight on: yaw_range 0 keeps the hero unturned, at one align render a view."""
+        concept = self.concept({"head_size": 0.6})
+        renders = [0]
+        aligned, searched = self.counted(renders)
+        with mock.patch.object(reference, "_buffer", aligned), mock.patch.object(fit, "_buffer", searched):
+            result = fit.to_concept(self.obj, cast(Any, concept), views=("front",), origin="TOP", keys=["head_size"],
+                                    budget=12, yaw_range=0)
+        self.assertEqual(result["yaws"], {"front": 0.0})
+        self.assertLessEqual(renders[0], 12)
+        self.assertGreater(len(cast(list[dict[str, Any]], result["history"])), 1)
+        # Turning is still searched by default, at 15 renders a view.
+        with self.assertRaisesRegex(ValueError, "budget"):
+            _ = fit.to_concept(self.obj, cast(Any, concept), views=("front",), origin="TOP", keys=["head_size"],
+                               budget=12)
+
     def test_regions_improve_face_keys(self) -> None:
         """With eye boxes marked on the concept, eye_size is recovered within 15 % of its range."""
         known = {"eye_size": 0.7}
@@ -195,6 +211,8 @@ class HeroFitTest(unittest.TestCase):
             ({"budget": 20}, ValueError, "budget"),
             ({"top_k": 0}, ValueError, "top_k"),
             ({"seed": 1.5}, TypeError, "seed"),
+            ({"yaw_range": -1.0}, ValueError, "yaw_range"),
+            ({"yaw_range": "none"}, TypeError, "yaw_range"),
         ]
         before = dict(sliders.get(self.obj))
         for change, error, pattern in cases:

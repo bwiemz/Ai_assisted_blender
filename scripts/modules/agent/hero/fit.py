@@ -423,10 +423,11 @@ def _set_values(obj: bpy.types.Object, values: Mapping[str, float]) -> None:
         keys.key_blocks[name].value = value
 
 
-@returns("values", "iou", "region_iou", "candidates", "history")
+@returns("values", "iou", "region_iou", "candidates", "history", "yaws")
 def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequence[str] = ("front", "right"),
                regions: Mapping[str, Mapping[str, Any]] | None = None, keys: Sequence[str] | None = None,
-               budget: int = 300, seed: int = 0, top_k: int = 4, origin: str | None = None) -> dict[str, Any]:
+               budget: int = 300, seed: int = 0, top_k: int = 4, origin: str | None = None,
+               yaw_range: float = 15.0) -> dict[str, Any]:
     """
     Fit the hero's sliders to a concept sheet, from their current values. The objective is the
     mean over ``views`` of the silhouette IoU (as ``agent.gate.check`` measures it, after
@@ -449,18 +450,23 @@ def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequ
     :param keys: The sliders to fit, best those the concept differs in; None: every slider that
         moves the silhouette by a framed row over its range, or a marked region by a render pixel
         (35 on the base, more than the default budget settles).
-    :param budget: The most renders: ``align`` takes 15 per view each time, each try one per view.
+    :param budget: The most renders: ``align`` takes 15 per view each time (one with ``yaw_range``
+        0), each try one per view.
     :param seed: Picks which way each key is tried first.
     :param top_k: How many of the best distinct slider sets ``candidates`` lists.
     :param origin: Row order of arrays in ``concept`` and ``regions``: 'TOP' or 'BOTTOM'.
+    :param yaw_range: The most ``align`` turns the hero either way, in degrees (0 to 180); 0 holds
+        each view straight on, for a sheet drawn without a turn whose costume or pose would
+        otherwise mislead ``align`` into one.
     :returns: ``values`` ({key: value}, the best), ``iou`` ({view: IoU} at the best),
         ``region_iou`` ({view: {region: IoU}} at the best; {} without regions), ``candidates``
         (the ``top_k`` best distinct sets, best first: {"values", "score", "iou"}) and
         ``history`` (every try in order: {"key", "value", "score", "kept", "renders"}, the
-        first the start, and each turn ``align`` finds again, with key and value None).
+        first the start, and each turn ``align`` finds again, with key and value None) and
+        ``yaws`` ({view: degrees} the hero was turned to at the end).
     :raises TypeError: For arguments of the wrong type, naming them.
     :raises ValueError: For a concept without views, views it lacks, an unknown region or key, a
-        bad box, a ``budget`` too small for one try, or an ``obj`` without its sliders,
+        bad box, a ``yaw_range`` outside 0 to 180, a ``budget`` too small for one try, or an ``obj`` without its sliders,
         landmarks or parts. The sliders are left as they were.
     """
     obj = _mesh_object(obj, "obj")
@@ -472,8 +478,10 @@ def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequ
     fitted = _views(views, concepts)
     boxes = _boxes(regions, fitted, concepts, origin)
     names = _keys(keys, limits)
+    turn = number(yaw_range, "yaw_range", low=0.0, high=180.0)
+    steps = _ALIGN_STEPS if turn > 0.0 else 1
     spend = whole(budget, "budget", low=1)
-    first = _ALIGN_STEPS * len(fitted) + len(fitted)
+    first = steps * len(fitted) + len(fitted)
     if spend < first:
         raise ValueError(f"budget: {spend} renders cannot align {len(fitted)} views and try once; give at least "
                          f"{first}")
@@ -483,13 +491,13 @@ def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequ
     with ExitStack() as cleanup:
         cleanup.callback(_set_values, obj, start)
         _ = outline_off(obj, cleanup)
-        yaws = {view: float(align([obj], concepts[view]["all"], view, steps=_ALIGN_STEPS, size=_SIZE,
+        yaws = {view: float(align([obj], concepts[view]["all"], view, yaw_range=turn, steps=steps, size=_SIZE,
                                   origin="TOP")["yaw"]) for view in fitted}
         reach = _sensitivity(obj, names or list(limits), fitted, yaws, points)
         order = sorted(names or [name for name, (rows, pixels) in reach.items() if rows >= 1.0 or pixels >= 1.0],
                        key=lambda name: -max(reach[name]))
         score = _Scorer(obj, fitted, concepts, boxes, points, yaws)
-        score.renders = _ALIGN_STEPS * len(fitted)
+        score.renders = steps * len(fitted)
         current = {name: start[name] for name in order}
         best, ious, region_ious = score()
         tried: dict[tuple[float, ...], tuple[float, dict[str, float], dict[str, dict[str, float]]]] = {
@@ -507,9 +515,9 @@ def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequ
                 # last round still moves it.
                 if score.renders + first > spend:
                     break
-                turned = {view: float(align([obj], concepts[view]["all"], view, steps=_ALIGN_STEPS, size=_SIZE,
-                                            origin="TOP")["yaw"]) for view in fitted}
-                score.renders += _ALIGN_STEPS * len(fitted)
+                turned = {view: float(align([obj], concepts[view]["all"], view, yaw_range=turn, steps=steps,
+                                            size=_SIZE, origin="TOP")["yaw"]) for view in fitted}
+                score.renders += steps * len(fitted)
                 if turned != score.yaws:
                     # Scores at the old yaw are no measure at the new one.
                     score.yaws = turned
@@ -553,4 +561,5 @@ def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequ
         ranked = sorted(tried.items(), key=lambda item: (item[0] != best_signature, -item[1][0]))[:best_k]
         candidates = [{"values": dict(zip(order, signature, strict=True)), "score": round(found[0], 6),
                        "iou": found[1]} for signature, found in ranked]
-    return {"values": current, "iou": ious, "region_iou": region_ious, "candidates": candidates, "history": history}
+    return {"values": current, "iou": ious, "region_iou": region_ious, "candidates": candidates, "history": history,
+            "yaws": dict(score.yaws)}
