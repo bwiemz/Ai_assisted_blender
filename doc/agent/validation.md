@@ -2194,6 +2194,11 @@ Loops ran on the face, torso, left foot, skirt and back hair, in that order, eac
 
 **Reproducing it.** `tools/agent/validate_gap6_hero.py` reproduces every number here, with the answers in the run's folder. The run was on 2026-12-06, at 1018c791.
 
+The phase review's fixes came after the run (see the findings below). From 50adbcdc on, a replay gives other numbers:
+- the base's head weights and UVs differ, and its parts' labels with them (b65289f2);
+- the validator asks for the regeneration's crop held straight (1fbe86ce);
+- the skirt loop waits for the regeneration's pair (`loop.take_regeneration`), so the run's answers no longer cover it.
+
 **Credits spent: $0.60.** There was one Meshy image-to-3D call: meshy-7.1, 2K texture, GLB, 30 credits. It was reserved first (`agent_spend_reserve`, reservation 1, tier 1) and recorded after. The ledger, read through `agent_spend_status`, stands as follows:
 
 | What it counts | Used | Cap |
@@ -2236,11 +2241,15 @@ The benchmark's assets are the final hero three times, once for each part that t
 | The weld (`ingest.clean`) closed the paid skirt's 312,024 seam edges and left 2 edges with three faces. QuadriFlow refuses such edges, so the integration raised and was rolled back. | `regen._integrate` keeps the two faces that best continue each other at each such edge, and deletes the rest before remeshing (d79d5a86). | refused, rolled back | 1,626 → 1,394 faces |
 | A loop's rollback restores the file. The objects the next loop was given were then stale, and the back-hair loop raised `ReferenceError`. | The validator looks the objects up by name before each loop (1018c791). | run 16 raised | runs 17-22 ran |
 
-Seven findings are recorded, not fixed.
+Seven findings were recorded, not fixed, in the run. The phase review then fixed 1, 5 and the base's half of 6, and one more of its own (8); each says how.
 
-**1. A regeneration is not paired against the part it replaced.** `loop.rebase` makes the regenerated scene the loop's new base. The later pairs compare tries against it, never against the before, so a worse regeneration becomes the base unjudged. This happened here (see 2). It is raised in the phase review.
+**1. A regeneration is not paired against the part it replaced.** `loop.rebase` makes the regenerated scene the loop's new base. The later pairs compare tries against it, never against the before, so a worse regeneration becomes the base unjudged. This happened here (see 2).
+
+**Fixed after the run (50adbcdc).** `loop.take_regeneration` judges a regeneration as a step: Gate 1, then a pair against the part it replaced, in both orders. `decide` keeps it only on a win, and otherwise restores the base from before it. `rebase` refuses while a regeneration waits.
 
 **2. The regenerated skirt reads as shorts.** `regen.request` crops the concept around the part's box, and the box holds the thighs. Meshy modelled the legs inside the skirt, so the integrated part is shorts-shaped from behind. The integration's own checks passed: seam gap 0, normal angle 0.
+
+Since 1fbe86ce the validator asks `regen.request` for the view held straight (`yaw_range` 0), and `request` reports the alignment's turn and IoU. Whether a straight crop still holds the thighs is not measured.
 
 **3. Ties end nothing.**
 - The round robin's four candidates differ by 1/32 of a slider step, and all six pairs tied. The winner is the fit's best score.
@@ -2250,14 +2259,20 @@ Seven findings are recorded, not fixed.
 
 **5. The face's kept try changes its toon shading.** The face's critique routes to `transfer_normal_cage` with `recalc_weighted_normals`. Together they replace the base's ellipsoid toon normals, so the face shades less flat in TOON. The critic kept the try for the MATCAP panels.
 
+**Fixed after the run (50adbcdc).** The router leaves out the operators that replace custom normals for a part with `face_normals` weight (`keep_normals`).
+
 **6. Gate 1 fails before the polish starts:**
-- **On the neutral base:** UV overlap 0.59 (7,755 faces) and texel spread 3.09, both from the body's own UVs.
+- **On the neutral base:** UV overlap 0.59 (7,755 faces) and texel spread 3.09, both from the body's own UVs. **Fixed after the run (b65289f2):** the neck's bridge is unrolled, and every island is packed at one texel density. UV overlap is now 0 and texel spread 1.00.
 - **From the garments:** non-manifold edges (210 dressed, 104 final), and a back normals failure that only the dressed copy has (0.0083 against 0.005).
 - **The front silhouette:** 0.51 against 0.85. The concept has the hair's crown, the twin tails, the ornaments and boots, and the hero has none of them.
 
 **7. Two benchmark gates measure nothing here:**
 - **G1:** it rejects the good copies already, so every broken copy is left out.
 - **G2c and G4:** the critic worker could not start. 21 GB was available, below the 16 GiB kept free plus its 6-8 GB.
+
+**8. A head turn shears the mouth (found in the phase review).** The base skinned the eyes, mouth and chin a third to a half to the neck bones. Turned 30°, the mouth and chin landed 55-60 % of their travel away from where the head carried them.
+
+**Fixed after the run (b65289f2).** The head above the jaw line moves whole with the head bone, blending into the neck below it.
 
 ![The final hero: front and back TOON, three-quarter MATCAP and face. The back shows the regenerated skirt's shorts shape](img/validation_gap6_hero.png)
 
