@@ -44,17 +44,17 @@ plan's C++ fallbacks are built only where it reaches nothing.
 |---|---|---|
 | Shader instructions and samplers | `MaterialEditingLibrary.get_statistics(material)` (BlueprintCallable) gives `FMaterialStatistics`: the most pixel and vertex shader instructions over the representative shaders, the samplers, the texture samples. It compiles the material first; it raises without a renderer and on a compile error. | Python. The plan's C++ `GetMaterialStats` is not built: `perf.report` runs the editor with a renderer. |
 | Texture memory | `Texture.get_memory_size()` (`Blueprint_GetMemorySize`) counts only the mips resident now (`TMC_ResidentMips`), which streaming decides. | C++: `AgentReadbackLibrary.GetTextureMemory`, every mip (`CalcTextureMemorySizeEnum(TMC_AllMips)`), after the texture's compilation finishes. |
-| Sections per LOD | `StaticMesh.get_num_sections(lod)` (BlueprintPure); `SkeletalMeshEditorSubsystem.get_num_sections(mesh, lod)` (the LOD's render sections). | Python. |
-| Each section's material slot | `StaticMeshEditorSubsystem.get_lod_material_slot` and `SkeletalMeshEditorSubsystem.get_lod_material_slot` (through the LOD's material map). | Python: a draw call more for each section whose slot, or whose mesh, has an overlay material. |
+| Sections per LOD | `StaticMesh.get_num_sections(lod)` (BlueprintPure); `SkeletalMeshEditorSubsystem.get_num_sections(mesh, lod)` (the LOD's render sections, disabled ones included, which the renderer skips). | C++, after the G62 review: the level readback's `Slots`, one per section the engine draws. |
+| Each section's material slot | `StaticMeshEditorSubsystem.get_lod_material_slot` and `SkeletalMeshEditorSubsystem.get_lod_material_slot`. The skeletal one returns a material map's `INDEX_NONE` entry as it is, where the renderer uses the section's own slot, which Python cannot read. | C++: `Slots` resolves each drawn section's slot as the scene proxies do, for both kinds. A draw call more for each section whose slot, or whose skeletal mesh, has an overlay material. |
 | Triangles per LOD | No skeletal levels. | C++, read where the round-trip reads them (`GetLevels`). |
 | Nanite | `nanite_settings` is a property of both mesh classes (`FMeshNaniteSettings.enabled`). | Python. |
-| HLOD | No mesh asset holds HLOD state: inclusion is the placed component's `bEnableAutoLODGeneration` ("Include Component in HLOD") and the actor's HLOD layer. | Python, on an actor of the mesh placed in the editor's world, then removed. Reported, not budgeted. |
+| HLOD | No mesh asset holds HLOD state. Whether a placed actor goes into HLODs is `AActor::IsHLODRelevant`, which is no UFUNCTION: never for a skinned mesh; for a static one, its flags and mobility. The component's "Include Component in HLOD" flag alone is true by default on every mesh. The actor's HLOD layer is a property. | C++ `IsHLODRelevant`, on an actor of the mesh placed in the editor's world, then removed; the layer from Python. Reported, not budgeted. |
 
 The validation run of 2026-12-06 (`validate_gap6_ue.py --only perf`, Lyra and a kit wall) confirmed each Python path:
 - `get_statistics` read the compiled toon instance's 710 pixel and 374 vertex instructions.
-- The section and slot calls gave one section per LOD on slot 0.
+- The section and slot reads gave one section per LOD, on slot 0.
 - `nanite_settings` read off.
-- The placed actor's component read "included" with no layer.
+- The HLOD reading, first taken from the component's flag, said "included" for Lyra too. The G62 review caught it; `IsHLODRelevant` reads Lyra out and the kit wall in, both with no layer.
 - `GetTextureMemory` read 2.67 MiB for Lyra's 2048 px base colour: BC1's 2 MiB, plus a third for its mips.
 
 Two of `get_statistics`' counts proved unusable here, and neither is budgeted:

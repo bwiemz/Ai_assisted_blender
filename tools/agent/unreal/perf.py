@@ -18,9 +18,10 @@ for the run, first asking the critic worker to unload its models, as ``gym.run``
 What is measured (the gap list 6 decisions document, Task 156's discovery, says which values
 5.9's Python reaches):
 
-- ``levels``: each LOD's triangles (``AgentReadbackLibrary.get_levels``), sections and draw calls:
-  one per section, and one more for each section an overlay material (its slot's, or the mesh's)
-  draws again. The base pass only: shadow, depth and velocity passes are not counted.
+- ``levels``: each LOD's triangles, sections and draw calls, from ``AgentReadbackLibrary.get_levels``
+  (the sections the engine draws, each on its slot as the renderer resolves it): one draw per
+  section, and one more for each section an overlay material (its slot's, or a skeletal mesh's
+  own) draws again. The base pass only: shadow, depth and velocity passes are not counted.
 - ``materials``: every material a slot or overlay draws with, once each: the most pixel and
   vertex shader instructions over its representative shaders, its samplers and the texture
   samples its pixel shader takes, as the material translator estimates them
@@ -31,12 +32,12 @@ What is measured (the gap list 6 decisions document, Task 156's discovery, says 
 - ``texture_memory_mb``: the textures those materials use, every mip
   (``AgentReadbackLibrary.get_texture_memory``), in MiB (2^20 bytes). Textures outside the
   export's own folder (the engine's, the toon masters' defaults) are listed as ``shared`` and not
-  counted: every asset that uses them pays for them once. A virtual texture counts 0, as Unreal
-  counts it.
+  counted: every asset that uses them pays for them once. A virtual texture counts its whole size
+  (Unreal's own count gives it 0, its pages being in a shared pool).
 - ``nanite``: whether the mesh's Nanite settings enable it.
-- ``hlod``: an actor of the mesh placed in the editor's world (and removed): whether its
-  component is included in HLODs (``included``) and the actor's HLOD layer (``layer``; None: the
-  world's default). Reported, not budgeted: Unreal's HLOD builders merge static geometry only.
+- ``hlod``: an actor of the mesh placed in the editor's world (and removed): whether Unreal's
+  HLOD builds take it (``included``, ``AgentReadbackLibrary.is_hlod_relevant``: never a skinned
+  mesh) and its HLOD layer (``layer``; None: the world's default). Reported, not budgeted.
 
 The checks (``budgets.json`` per tier; ``budgets`` overrides any of them for one report):
 
@@ -45,7 +46,9 @@ The checks (``budgets.json`` per tier; ``budgets`` overrides any of them for one
 - ``texture_memory_mb``: at most.
 - ``nanite``, where the tier's ``nanite_on_skinned`` is false: a skeletal mesh has Nanite off.
 
-A value Unreal could not measure fails its check.
+A value Unreal could not measure fails its check: none at all, or a 0 that cannot be true (pixel
+instructions, an own texture's bytes, a LOD 0 with no section drawn), Unreal's answer when it
+lacks a shader map or a texture size; so does a section on a slot the mesh does not list.
 """
 
 from __future__ import annotations
@@ -148,28 +151,36 @@ def _limits(tier: object, budgets: object) -> dict[str, Any]:
     return limits
 
 
-def _count(value: object) -> int | None:
-    """A whole number Unreal measured, or None for one it could not."""
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+def _count(value: object, least: int = 0) -> int | None:
+    """A whole number Unreal measured, at least ``least``; None for one it could not (Unreal gives 0
+    for a shader map it lacks or a texture size it could not work out, so a count that cannot be
+    0 is read from 1)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= least else None
 
 
 def _levels(readback: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Each level's triangles, sections and draw calls (module notes)."""
+    """Each level's triangles, sections and draw calls (module notes). The draw calls are None for
+    a level with no section drawn or a section on a slot the mesh does not list: whether an
+    overlay draws it again is then unknown."""
     slots = cast(list[dict[str, Any]], readback.get("slots") or [])
     redrawn = [slot.get("overlay") is not None for slot in slots]
     every = readback.get("mesh_overlay") is not None
     levels: list[dict[str, Any]] = []
     for level in cast(list[dict[str, Any]], readback.get("levels") or []):
         used = [int(s) for s in cast(list[int], level.get("slots") or [])]
-        again = sum(1 for s in used if every or (0 <= s < len(redrawn) and redrawn[s]))
+        known = bool(used) and all(0 <= s < len(redrawn) for s in used)
+        again = sum(1 for s in used if known and (every or redrawn[s]))
         levels.append({"lod": int(level["lod"]), "triangles": _count(level.get("triangles")), "sections": len(used),
-                       "draw_calls": len(used) + again})
+                       "draw_calls": len(used) + again if known else None})
     return levels
 
 
-def _texture_memory(textures: Sequence[Mapping[str, Any]]) -> float | None:
-    """The export's own textures' memory in MiB, to 3 places; None if any went unmeasured."""
-    own = [_count(texture.get("bytes")) for texture in textures if not texture.get("shared")]
+def _texture_memory(textures: Sequence[Mapping[str, Any]] | None) -> float | None:
+    """The export's own textures' memory in MiB, to 3 places; None if any went unmeasured (no
+    size, or 0 bytes: Unreal's answer for an error), or if no textures were listed at all."""
+    if textures is None:
+        return None
+    own = [_count(texture.get("bytes"), least=1) for texture in textures if not texture.get("shared")]
     if any(size is None for size in own):
         return None
     return round(sum(cast(list[int], own)) / MIB, 3)
@@ -206,12 +217,14 @@ def evaluate(readback: Mapping[str, Any], *, tier: str, budgets: Mapping[str, An
     if readback.get("error"):
         raise RuntimeError(f"the performance readback failed in Unreal: {readback['error']}")
     levels = _levels(readback)
-    materials = [{"name": str(m["name"]), "pixel_instructions": _count(m.get("pixel_instructions")),
-                  "vertex_instructions": _count(m.get("vertex_instructions")), "samplers": _count(m.get("samplers")),
+    materials = [{"name": str(m["name"]), "pixel_instructions": _count(m.get("pixel_instructions"), least=1),
+                  "vertex_instructions": _count(m.get("vertex_instructions"), least=1),
+                  "samplers": _count(m.get("samplers")),
                   "texture_samples": _count(m.get("texture_samples"))}
                  for m in cast(list[dict[str, Any]], readback.get("materials") or [])]
-    textures = cast(list[dict[str, Any]], readback.get("textures") or [])
-    memory = _texture_memory(textures)
+    listed = cast(list[dict[str, Any]] | None, readback.get("textures"))
+    textures = listed or []
+    memory = _texture_memory(listed)
     nanite = readback.get("nanite")
     kind = str(readback.get("kind"))
     draw_calls = levels[0]["draw_calls"] if levels else None

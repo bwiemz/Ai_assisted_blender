@@ -11,13 +11,17 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshSocket.h"
 #include "Engine/Texture.h"
+#include "Engine/Texture2D.h"
+#include "GameFramework/Actor.h"
 #include "MeshDescription.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
 #include "ReferenceSkeleton.h"
 #include "Rendering/SkeletalMeshLODModel.h"
+#include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Rendering/SkeletalMeshModel.h"
+#include "Rendering/SkeletalMeshRenderData.h"
 #include "StaticMeshAttributes.h"
 #include "StaticMeshResources.h"
 #include "TextureCompiler.h"
@@ -63,6 +67,13 @@ TArray<FAgentLevelReadback> StaticLevels(const UStaticMesh* Mesh)
 	{
 		const FStaticMeshLODResources& Resources = RenderData->LODResources[Index];
 		FAgentLevelReadback& Level = Levels.AddDefaulted_GetRef();
+		for (const FStaticMeshSection& Section : Resources.Sections)
+		{
+			if (Section.NumTriangles > 0) // the scene proxy draws no empty section
+			{
+				Level.Slots.Add(Section.MaterialIndex);
+			}
+		}
 		Level.Triangles = Resources.GetNumTriangles();
 		Level.Vertices = Resources.GetNumVertices();
 		Level.RenderScreenSize = Index < MAX_STATIC_MESH_LODS ? RenderData->ScreenSize[Index].Default : 0.0f;
@@ -100,12 +111,32 @@ TArray<FAgentLevelReadback> SkeletalLevels(USkeletalMesh* Mesh)
 		UE_LOG(LogAgentReadback, Warning, TEXT("%s has no imported model: no levels read"), *Mesh->GetPathName());
 		return Levels;
 	}
+	const FSkeletalMeshRenderData* RenderData = Mesh->GetResourceForRendering();
 	for (int32 Index = 0; Index < Model->LODModels.Num(); ++Index)
 	{
 		FAgentLevelReadback& Level = Levels.AddDefaulted_GetRef();
-		if (const FSkeletalMeshLODInfo* Info = Mesh->GetLODInfo(Index))
+		const FSkeletalMeshLODInfo* Info = Mesh->GetLODInfo(Index);
+		if (Info)
 		{
 			Level.ScreenSize = Info->ScreenSize.Default;
+		}
+		if (RenderData && RenderData->LODRenderData.IsValidIndex(Index))
+		{
+			const TArray<FSkelMeshRenderSection>& Sections = RenderData->LODRenderData[Index].RenderSections;
+			for (int32 Section = 0; Section < Sections.Num(); ++Section)
+			{
+				if (Sections[Section].bDisabled || Sections[Section].NumTriangles == 0)
+				{
+					continue; // FSkeletalMeshSceneProxy draws neither
+				}
+				// As FSkeletalMeshSceneProxy routes it: the LOD's material map, where its entry is a slot.
+				int32 Slot = Sections[Section].MaterialIndex;
+				if (Info && Info->LODMaterialMap.IsValidIndex(Section) && Mesh->IsValidMaterialIndex(Info->LODMaterialMap[Section]))
+				{
+					Slot = Info->LODMaterialMap[Section];
+				}
+				Level.Slots.Add(Slot);
+			}
 		}
 		for (const FSkelMeshSection& Section : Model->LODModels[Index].Sections)
 		{
@@ -243,5 +274,22 @@ int64 UAgentReadbackLibrary::GetTextureMemory(UTexture* Texture)
 	}
 	// An import compiles its textures asynchronously: until it is done, the platform data is a placeholder's.
 	FTextureCompilingManager::Get().FinishCompilation({Texture});
+	if (const UTexture2D* Texture2D = Cast<UTexture2D>(Texture); Texture2D && Texture2D->IsCurrentlyVirtualTextured())
+	{
+		// CalcTextureMemorySizeEnum gives a virtual texture 0 (its pages live in a shared pool): a budget wants the
+		// data the pool streams from. CalcTextureMemorySize is not exported; its streaming override is, by vtable.
+		const UStreamableRenderAsset* Asset = Texture2D;
+		return static_cast<int64>(Asset->CalcCumulativeLODSize(Texture2D->GetNumMips()));
+	}
 	return static_cast<int64>(Texture->CalcTextureMemorySizeEnum(TMC_AllMips));
+}
+
+bool UAgentReadbackLibrary::IsHLODRelevant(AActor* Actor)
+{
+	if (!Actor)
+	{
+		UE_LOG(LogAgentReadback, Warning, TEXT("IsHLODRelevant: the actor is None"));
+		return false;
+	}
+	return Actor->IsHLODRelevant();
 }

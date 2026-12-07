@@ -439,8 +439,9 @@ print("AGENT_PERF_CASES " + json.dumps({"kit": made["manifest_path"], "verify_ok
 def judge_perf(step: gap5.Step, found: Mapping[str, Any], tier: str) -> None:
     """``perf.report``'s result: for ``tier``, every value measured (each check's, every
     material's shader instructions, a level with sections, the export's own texture memory, the
-    HLOD reading); its numbers and verdict recorded (over budget is a finding about the asset)."""
-    for key in ("passed", "tier", "levels", "materials", "texture_memory_mb", "nanite", "hlod", "checks", "path"):
+    HLOD reading, never "included" for a skeletal mesh); its numbers and verdict recorded (over
+    budget is a finding about the asset)."""
+    for key in ("passed", "tier", "kind", "levels", "materials", "texture_memory_mb", "nanite", "hlod", "checks", "path"):
         step.found[key] = found.get(key)
     _ = step.need(found.get("tier") == tier, f"the report is for {found.get('tier')}, not {tier}")
     for check in cast(list[dict[str, Any]], found.get("checks") or []):
@@ -456,7 +457,9 @@ def judge_perf(step: gap5.Step, found: Mapping[str, Any], tier: str) -> None:
     _ = step.need(memory is None or float(cast(float, memory)) > 0.0,
                   "no texture memory: the export's own textures were not found")
     hlod = cast(dict[str, Any], found.get("hlod") or {})
-    _ = step.need(hlod.get("included") is not None, f"no HLOD reading: {hlod.get('error')}")
+    if step.need(hlod.get("included") is not None, f"no HLOD reading: {hlod.get('error')}"):
+        _ = step.need(found.get("kind") != "skeletal" or hlod.get("included") is False,
+                      "the HLOD reading says a skeletal mesh goes into HLODs, which Unreal's builds never take")
 
 
 def perf_check(out: Path, project: Path) -> list[gap5.Step]:

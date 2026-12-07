@@ -2362,7 +2362,7 @@ The validation measures two exports with `perf.report`:
 - **Lyra, at tier T1.** Gap list 5's export, copied first, with its import script written again by this checkout.
 - **A kit piece, at tier T2.** A `WALL_WINDOW`, toon-shaded with a 256 px striped base colour, exported with one more LOD at half its triangles.
 
-Each step needs every value measured; whether the asset is within budget is recorded, not required. The run of 2026-12-06 measured both in full, in 37 s (Lyra) and 22 s (the kit piece), after a 1 s export. No engine file was written.
+Each step needs every value measured; whether the asset is within budget is recorded, not required. The run of 2026-12-06, after the G62 review's fixes, measured both in full: Lyra in 63 s, including the plugin's rebuild, and the kit piece in 22 s, after a 1 s export. No engine file was written. The instruction counts are for the editor's shader platform, SM6 on Vulkan under Linux.
 
 | | Lyra (T1) | Kit wall (T2) |
 |---|---|---|
@@ -2373,7 +2373,7 @@ Each step needs every value measured; whether the asset is within budget is reco
 | Own texture memory, every mip | 8.0 MiB (BaseColor 2.7, ILM 5.3) | 0.13 MiB |
 | Shared textures (the master's defaults, not counted) | five 1 KiB defaults | the same five |
 | Nanite | off | off |
-| HLOD | included, the world's default layer | included, the world's default layer |
+| HLOD (`IsHLODRelevant`) | not included: Unreal's HLOD builds take no skinned mesh | included, in the world's default layer |
 | Verdict | **fails**: pixel instructions 710, budget 400 | **fails**: pixel instructions 710, budget 300 |
 
 Draw calls and texture memory are well within both budgets.

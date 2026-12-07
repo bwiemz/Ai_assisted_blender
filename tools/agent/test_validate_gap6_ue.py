@@ -170,7 +170,7 @@ def perf_report(tier: str = "T1", passed: bool = True, **changes: Any) -> dict[s
                    {"lod": 1, "triangles": 12000, "sections": 3, "draw_calls": 6}],
         "materials": [{"name": "MI_Lyra", "pixel_instructions": 310, "vertex_instructions": 180, "samplers": 7},
                       {"name": "MI_Lyra_Outline", "pixel_instructions": 60, "vertex_instructions": 150, "samplers": 1}],
-        "texture_memory_mb": 21.3, "textures": [], "nanite": False, "hlod": {"included": True, "layer": None, "error": None},
+        "texture_memory_mb": 21.3, "textures": [], "nanite": False, "hlod": {"included": False, "layer": None, "error": None},
         "checks": [{"name": "draw_calls", "passed": True, "value": 6, "limit": 8},
                    {"name": "pixel_instructions", "passed": passed, "value": 310, "limit": 400 if passed else 300},
                    {"name": "texture_memory_mb", "passed": True, "value": 21.3, "limit": 64.0}],
@@ -216,6 +216,17 @@ class PerfTest(unittest.TestCase):
                 judge_perf(step, perf_report(**changes), "T1")
                 self.assertEqual(len(step.problems), 1, step.problems)
                 self.assertIn(named, step.problems[0])
+
+    def test_skinned_mesh_in_hlod_is_a_problem(self) -> None:
+        """Unreal's HLOD builds never take a skinned mesh: a skeletal report saying "included" read
+        something else (a component flag), and is a problem; a static one may say either."""
+        step = Step("lyra")
+        judge_perf(step, perf_report(hlod={"included": True, "layer": None, "error": None}), "T1")
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("HLOD", step.problems[0])
+        kit = Step("kit")
+        judge_perf(kit, perf_report("T2", kind="static", hlod={"included": True, "layer": None, "error": None}), "T2")
+        self.assertEqual(kit.problems, [])
 
     def test_wrong_tier(self) -> None:
         """A report for another tier than asked is a problem."""

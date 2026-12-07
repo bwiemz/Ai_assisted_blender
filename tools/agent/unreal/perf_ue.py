@@ -13,17 +13,17 @@ this writes). The masters (``build_toon_master.py``) are built first, for a toon
 counted would otherwise be an older master's.
 
 ``out`` gets (format ``AGENT_PERF``): ``name``, ``kind``, ``mesh``; ``levels`` (each ``lod``,
-``triangles`` (``AgentReadbackLibrary.get_levels``) and ``slots``: the material slot of each of
-its sections, in order); ``slots`` (each ``slot``, ``material``, ``overlay``); ``mesh_overlay``
-(the mesh's own overlay material, or None); ``materials`` (each slot material and overlay, once:
+``triangles`` and ``slots``, both ``AgentReadbackLibrary.get_levels``': the material slot of each
+section the engine draws, in order, as the renderer resolves it); ``slots`` (each ``slot``, ``material``, ``overlay``); ``mesh_overlay``
+(a skeletal mesh's own overlay material, or None); ``materials`` (each slot material and overlay, once:
 ``name``, ``path``, ``pixel_instructions``, ``vertex_instructions``, ``samplers``,
 ``texture_samples`` (the pixel shader's, as the translator estimates them) and ``error``:
 what ``MaterialEditingLibrary.get_statistics`` raised, the counts then None); ``textures`` (each
 texture those materials use, once: ``path``, ``bytes`` (every mip,
-``AgentReadbackLibrary.get_texture_memory``; None if unknown) and ``shared``: outside the
-export's folder); ``nanite`` (its Nanite settings enable it); ``hlod`` (an actor of the mesh
-placed at the origin, then removed: ``included``, its component's Include Component in HLOD;
-``layer``, the actor's HLOD layer's path or None; ``error``). A failure writes ``error`` instead,
+``AgentReadbackLibrary.get_texture_memory``, a virtual texture's whole size; None if unknown),
+``virtual`` and ``shared``: outside the export's folder); ``nanite`` (its Nanite settings enable it); ``hlod`` (an actor of the mesh
+placed at the origin, then removed: ``included``, whether Unreal's HLOD builds take it
+(``AgentReadbackLibrary.is_hlod_relevant``); ``layer``, the actor's HLOD layer's path or None; ``error``). A failure writes ``error`` instead,
 and raises: the runner quits with exit code 1.
 """
 
@@ -95,19 +95,14 @@ def _readback():
 
 
 def read_levels(mesh, kind):
-    """Each level's triangles (the plugin's: 5.9's Python reads no skeletal levels) and its
-    sections' material slots (5.9's mesh editor subsystems)."""
-    static = kind == "static"
-    subsystem = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem if static
-                                            else unreal.SkeletalMeshEditorSubsystem)
-    levels = []
-    for index, level in enumerate(_readback().get_levels(mesh)):
-        count = mesh.get_num_sections(index) if static else subsystem.get_num_sections(mesh, index)
-        if count < 0:
-            raise RuntimeError(f"{mesh.get_path_name()} has no render data for LOD {index}")
-        levels.append({"lod": index, "triangles": level.get_editor_property("triangles"),
-                       "slots": [subsystem.get_lod_material_slot(mesh, index, section) for section in range(count)]})
-    return levels
+    """Each level's triangles and the material slot of each section the engine draws on it, as the
+    renderer resolves it (the plugin's ``get_levels``: 5.9's Python reads no skeletal levels, and
+    its slot lookup gives a skeletal material map's INDEX_NONE where the renderer falls back to
+    the section's own slot). ``kind`` is the manifest's; both kinds are read the same way."""
+    del kind
+    return [{"lod": index, "triangles": level.get_editor_property("triangles"),
+             "slots": [int(slot) for slot in level.get_editor_property("slots")]}
+            for index, level in enumerate(_readback().get_levels(mesh))]
 
 
 def read_slots(mesh, kind):
@@ -117,12 +112,12 @@ def read_slots(mesh, kind):
              "overlay": _path(slot.get_editor_property("overlay_material_interface"))} for slot in slots]
 
 
-def mesh_overlay(mesh):
-    """The mesh's own overlay material's path, or None (a mesh class without one has none)."""
-    try:
-        return _path(mesh.get_editor_property("overlay_material"))
-    except Exception:  # noqa: BLE001 (unreal raises a bare Exception for a property the class lacks)
+def mesh_overlay(mesh, kind):
+    """The mesh's own overlay material's path, or None: a static mesh has none of its own in 5.9
+    (only its slots' overlays), a skeletal mesh's is its getter's."""
+    if kind == "static":
         return None
+    return _path(mesh.get_overlay_material())
 
 
 def read_material(material):
@@ -157,19 +152,20 @@ def read_textures(materials, destination):
                 size = _readback().get_texture_memory(texture)
                 textures[texture.get_path_name()] = {
                     "path": texture.get_path_name(), "bytes": size if size >= 0 else None,
+                    "virtual": bool(texture.get_editor_property("virtual_texture_streaming")),
                     "shared": not texture.get_path_name().startswith(destination.rstrip("/") + "/")}
     return list(textures.values())
 
 
 def read_hlod(mesh):
-    """An actor of the mesh, placed and removed: whether its mesh component goes into HLODs, and its layer."""
+    """An actor of the mesh, placed and removed: whether Unreal's HLOD builds take it (the plugin's
+    ``is_hlod_relevant``, the engine's own test: never for a skinned mesh), and its HLOD layer."""
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     actor = actors.spawn_actor_from_object(mesh, unreal.Vector(0.0, 0.0, 0.0))
     if actor is None:
         return {"included": None, "layer": None, "error": "no actor could be placed"}
     try:
-        component = actor.get_component_by_class(unreal.MeshComponent)
-        included = None if component is None else bool(component.get_editor_property("enable_auto_lod_generation"))
+        included = bool(_readback().is_hlod_relevant(actor))
         try:
             layer, error = _path(actor.get_editor_property("hlod_layer")), None
         except Exception as ex:  # noqa: BLE001 (unreal raises a bare Exception for a property it does not expose)
@@ -183,7 +179,7 @@ def read(manifest, destination):
     kind, name = manifest["kind"], manifest["name"]
     mesh = find_mesh(destination, kind)
     slots = read_slots(mesh, kind)
-    overlay = mesh_overlay(mesh)
+    overlay = mesh_overlay(mesh, kind)
     materials = drawn_materials(slots, overlay)
     return {"format": "AGENT_PERF", "version": 1, "name": name, "kind": kind, "mesh": mesh.get_path_name(),
             "levels": read_levels(mesh, kind), "slots": slots, "mesh_overlay": overlay,

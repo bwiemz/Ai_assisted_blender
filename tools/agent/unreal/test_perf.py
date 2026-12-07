@@ -13,7 +13,9 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
+import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -122,6 +124,33 @@ class PerfChecksTest(unittest.TestCase):
         self.assertEqual(by_name(empty)["draw_calls"], {"name": "draw_calls", "passed": False, "value": None, "limit": 8})
         self.assertIs(empty["passed"], False)
 
+    def test_zero_is_unmeasured(self) -> None:
+        """Unreal's zeros for what it did not measure fail their checks: a material with no pixel
+        shader instructions (no shader map), an own texture of 0 bytes (an error), a readback with
+        no textures listed, and a LOD 0 with no section drawn."""
+        broken = readback()
+        broken["materials"][0] = {**broken["materials"][0], "pixel_instructions": 0, "vertex_instructions": 0}
+        found = by_name(perf.evaluate(broken, tier="T3"))
+        self.assertEqual((found["pixel_instructions"]["value"], found["pixel_instructions"]["passed"]), (None, False))
+        textures = readback()["textures"]
+        textures[1] = {**textures[1], "bytes": 0}
+        self.assertIsNone(by_name(perf.evaluate(readback(textures=textures), tier="T1"))["texture_memory_mb"]["value"])
+        unlisted = readback()
+        del unlisted["textures"]
+        self.assertIsNone(by_name(perf.evaluate(unlisted, tier="T1"))["texture_memory_mb"]["value"])
+        bare = perf.evaluate(readback(levels=[{"lod": 0, "triangles": 30000, "slots": []}]), tier="T1")
+        self.assertEqual(bare["levels"], [{"lod": 0, "triangles": 30000, "sections": 0, "draw_calls": None}])
+        self.assertEqual(by_name(bare)["draw_calls"]["passed"], False)
+
+    def test_unknown_slot_is_unmeasured(self) -> None:
+        """A section on a slot the mesh does not list (a material map's INDEX_NONE) leaves its
+        level's draw calls unknown, rather than counting the section as never redrawn."""
+        for slot in (-1, 3):
+            with self.subTest(slot=slot):
+                found = perf.evaluate(readback(levels=[{"lod": 0, "triangles": 30000, "slots": [0, slot]}]), tier="T1")
+                self.assertIsNone(found["levels"][0]["draw_calls"])
+                self.assertEqual(by_name(found)["draw_calls"]["passed"], False)
+
     def test_budgets_override_a_tier(self) -> None:
         """``budgets`` replaces the tier's values it names and keeps the rest; a true
         ``nanite_on_skinned`` lifts the Nanite check."""
@@ -163,6 +192,11 @@ class PerfChecksTest(unittest.TestCase):
         self.assertEqual(perf.TIERS, ("T1", "T2", "T3"))
 
 
+def no_network(*_args: object, **_kwargs: object) -> Any:
+    """Stands in for every HTTP request: a test must never reach a critic worker running on this machine."""
+    raise AssertionError("the test reached the network (a critic worker?)")
+
+
 def cast_any(value: object) -> Any:
     """``value`` typed as anything, for a refusal test."""
     return value
@@ -193,14 +227,22 @@ class ReportRunTest(unittest.TestCase):
         def no_build(_project: Path) -> None:
             return None
 
+        asked: list[dict[str, Any] | None] = []
+
+        def unload_critic() -> None:
+            asked.append(gpu.holder())
+
         with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(folder / "labels")}), \
                 mock.patch.object(ue, "run_script", fake_run), mock.patch.object(ue, "make_project", fake_project), \
-                mock.patch.object(gym, "_build", no_build):
+                mock.patch.object(gym, "_build", no_build), mock.patch.object(gym, "_unload_critic", unload_critic), \
+                mock.patch.object(urllib.request.OpenerDirector, "open", no_network):
             with self.assertRaisesRegex(ValueError, "tier"):
                 _ = perf.report(str(manifest), tier="T9", project=folder / "Project")
             self.assertEqual(calls, [])
             found = perf.report(str(manifest), tier="T2", project=folder / "Project")
         self.assertEqual(len(calls), 1)
+        self.assertEqual(len(asked), 1)  # the critic asked to unload once, with the GPU held
+        self.assertEqual((asked[0] or {}).get("owner"), "unreal")
         self.assertEqual(calls[0]["script"].name, "perf_ue.py")
         self.assertIs(calls[0]["render"], True)
         self.assertEqual(calls[0]["args"]["script"], str(folder / "import_Hero.py"))
@@ -237,9 +279,109 @@ class ReportRunTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(folder / "labels")}), \
                 mock.patch.object(ue, "run_script", fake_run), mock.patch.object(ue, "make_project", fake_project), \
-                mock.patch.object(gym, "_build", no_build), self.assertRaisesRegex(RuntimeError, "no StaticMesh"):
+                mock.patch.object(gym, "_build", no_build), mock.patch.object(gym, "_unload_critic", lambda: None), \
+                mock.patch.object(urllib.request.OpenerDirector, "open", no_network), \
+                self.assertRaisesRegex(RuntimeError, "no StaticMesh"):
             _ = perf.report(str(manifest), tier="T3", project=folder / "Project")
         self.assertFalse((folder / perf.PERF_FILE).exists())
+
+
+
+class Asset:
+    """A stand-in Unreal object with a path and editor properties."""
+
+    path: str
+    properties: dict[str, Any]
+    asked: list[str]
+
+    def __init__(self, path: str, **properties: Any) -> None:
+        self.path = path
+        self.properties = properties
+        self.asked = []
+
+    def get_path_name(self) -> str:
+        return self.path
+
+    def get_editor_property(self, name: str) -> Any:
+        self.asked.append(name)
+        if name not in self.properties:
+            raise AttributeError(f"no property {name}")  # as unreal does, with its own exception
+        return self.properties[name]
+
+
+def perf_ue_with(**members: Any) -> Any:
+    """perf_ue's definitions (it measures once loaded: everything before that), against a stand-in
+    ``unreal`` holding ``members``."""
+    fake: Any = types.ModuleType("unreal")
+    fake.MaterialEditingLibrary = types.SimpleNamespace()
+    for name, value in members.items():
+        setattr(fake, name, value)
+    path = Path(__file__).resolve().parent / "perf_ue.py"
+    source = path.read_text(encoding="utf-8")
+    namespace: dict[str, Any] = {"__name__": "perf_ue", "__file__": str(path)}
+    with mock.patch.dict(sys.modules, {"unreal": fake}):
+        exec(compile(source[:source.index('\n_out = argument("out")')], str(path), "exec"), namespace)  # noqa: S102 (this checkout's perf_ue.py)
+    return types.SimpleNamespace(**namespace)
+
+
+class PerfUeTest(unittest.TestCase):
+    def test_levels_take_the_plugins_slots(self) -> None:
+        """Each level's slots are the plugin's, the material slot of each section the engine draws
+        (resolved as the renderer resolves it), for both mesh kinds."""
+        levels = [Asset("", triangles=120, slots=[0, 2]), Asset("", triangles=60, slots=[0])]
+
+        def get_levels(_mesh: object) -> list[Asset]:
+            return levels
+
+        side = perf_ue_with(AgentReadbackLibrary=types.SimpleNamespace(get_levels=get_levels))
+        for kind in ("static", "skeletal"):
+            with self.subTest(kind=kind):
+                self.assertEqual(side.read_levels(Asset("/Game/A/M.M"), kind),
+                                 [{"lod": 0, "triangles": 120, "slots": [0, 2]}, {"lod": 1, "triangles": 60, "slots": [0]}])
+
+    def test_mesh_overlay(self) -> None:
+        """A static mesh has no overlay of its own in 5.9 (nothing is asked); a skeletal mesh's is
+        its getter's, and a failure to read it is raised, not taken for none."""
+        side = perf_ue_with()
+        static = Asset("/Game/A/SM_A.SM_A")
+        self.assertIsNone(side.mesh_overlay(static, "static"))
+        self.assertEqual(static.asked, [])
+        ink = Asset("/Game/A/MI_Ink.MI_Ink")
+        skinned = types.SimpleNamespace(get_overlay_material=lambda: ink)
+        self.assertEqual(side.mesh_overlay(skinned, "skeletal"), "/Game/A/MI_Ink.MI_Ink")
+
+        def fails() -> object:
+            raise RuntimeError("async build")
+
+        with self.assertRaisesRegex(RuntimeError, "async build"):
+            _ = side.mesh_overlay(types.SimpleNamespace(get_overlay_material=fails), "skeletal")
+
+    def test_hlod_is_unreals_own_answer(self) -> None:
+        """An actor of the mesh is placed, asked whether Unreal's HLOD builds take it (the plugin's
+        IsHLODRelevant: false for any skinned mesh) and for its layer, then removed."""
+        placed = Asset("/Game/Map.Map:PersistentLevel.Lyra", hlod_layer=None)
+        removed: list[object] = []
+        relevant: dict[str, bool] = {"/Game/Map.Map:PersistentLevel.Lyra": False}
+
+        def spawn(_mesh: object, _where: object) -> Asset:
+            return placed
+
+        actors = types.SimpleNamespace(spawn_actor_from_object=spawn, destroy_actor=removed.append)
+
+        def subsystem(_cls: object) -> object:
+            return actors
+
+        def vector(*_xyz: float) -> None:
+            return None
+
+        def is_hlod_relevant(actor: Asset) -> bool:
+            return relevant[actor.get_path_name()]
+
+        side = perf_ue_with(get_editor_subsystem=subsystem, EditorActorSubsystem=object, Vector=vector,
+                            AgentReadbackLibrary=types.SimpleNamespace(is_hlod_relevant=is_hlod_relevant))
+        self.assertEqual(side.read_hlod(Asset("/Game/Lyra/SK_Lyra.SK_Lyra")),
+                         {"included": False, "layer": None, "error": None})
+        self.assertEqual(removed, [placed])
 
 
 if __name__ == "__main__":

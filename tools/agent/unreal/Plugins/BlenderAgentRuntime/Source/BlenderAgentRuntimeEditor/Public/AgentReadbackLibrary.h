@@ -9,6 +9,7 @@
 
 #include "AgentReadbackLibrary.generated.h"
 
+class AActor;
 class UPhysicsAsset;
 class USkeletalMesh;
 class UStaticMesh;
@@ -85,6 +86,13 @@ struct BLENDERAGENTRUNTIMEEDITOR_API FAgentLevelReadback
 	 * 0 after an Interchange import with custom LODs; kept as evidence, not compared. */
 	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
 	float RenderScreenSize = 0.0f;
+
+	/** The material slot of each section the engine draws on this level, in order, as its scene proxy resolves
+	 * it: a static mesh's render sections' slots; a skeletal mesh's render sections' through the LOD's material
+	 * map (an entry that is no slot, INDEX_NONE among them, keeps the section's own). Disabled and empty
+	 * sections are left out, as the renderer skips them; empty without render data. */
+	UPROPERTY(BlueprintReadOnly, Category = "BlenderAgent|Readback")
+	TArray<int32> Slots;
 };
 
 /** One bone of a skeletal mesh's reference skeleton and its parent (None for a root). */
@@ -120,7 +128,8 @@ struct BLENDERAGENTRUNTIMEEDITOR_API FAgentSocketReadback
 /** What an imported mesh holds, for BlenderAgent's engine round-trip (tools/agent/unreal/roundtrip.py) and
  * performance report (perf.py): the engine's Python reads neither a skeletal mesh's levels and their screen sizes
  * nor which levels a morph target has data on, nor a physics asset's bodies, nor a static mesh's collision by
- * shape or its sockets, nor a texture's size with all its mips. */
+ * shape or its sockets, nor a texture's size with all its mips, nor how the renderer resolves a section's
+ * slot, nor whether an actor goes into HLODs. */
 UCLASS()
 class BLENDERAGENTRUNTIMEEDITOR_API UAgentReadbackLibrary : public UBlueprintFunctionLibrary
 {
@@ -154,8 +163,15 @@ public:
 	static TArray<FAgentBoneReadback> GetBones(USkeletalMesh* Mesh);
 
 	/** The bytes Texture takes with every mip loaded, for the running platform's format (5.9's Python reads only
-	 * the mips resident now, which streaming decides). Finishes the texture's compilation first; 0 for a virtual
-	 * texture (Unreal counts its pool elsewhere); -1, with a warning, for None. */
+	 * the mips resident now, which streaming decides). Finishes the texture's compilation first. A virtual 2D
+	 * texture counts its whole size too (Unreal's own count gives it 0, its pages being in a shared pool); 0 is
+	 * Unreal's answer for a size it cannot work out; -1, with a warning, for None. */
 	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|Readback")
 	static int64 GetTextureMemory(UTexture* Texture);
+
+	/** Whether Unreal's HLOD builds take Actor (AActor::IsHLODRelevant, not reachable from 5.9's Python): never a
+	 * skinned mesh's actor; a static mesh's unless it or its component is excluded or movable. False, with a
+	 * warning, for None. */
+	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|Readback")
+	static bool IsHLODRelevant(AActor* Actor);
 };
