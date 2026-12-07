@@ -11,8 +11,10 @@ the eye size, and the base measures its height."""
 import os
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar, cast, override
+from unittest import mock
 
 import bpy
 import numpy as np
@@ -118,7 +120,53 @@ class HeroFitTest(unittest.TestCase):
         self.assertEqual(len({tuple(sorted(c["values"].items())) for c in candidates}), 4)
         history = cast(list[dict[str, Any]], result["history"])
         self.assertLessEqual(history[-1]["renders"], 300)
-        self.assertEqual(max(float(step["score"]) for step in history), scores[0])
+        # The tries since the yaw last changed (a start entry, key None) are the candidates' pool; a
+        # try within the least gain of the best may score a hair higher without being kept.
+        last = max(k for k, step in enumerate(history) if step["key"] is None)
+        self.assertAlmostEqual(max(float(step["score"]) for step in history[last:]), scores[0], delta=1e-6)
+
+    def counted(self, renders: list[int]) -> tuple[Callable[..., Any], Callable[..., Any]]:
+        """Wrappers of reference's and fit's silhouette render that count into ``renders``."""
+        def counting(original: Callable[..., Any]) -> Callable[..., Any]:
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                renders[0] += 1
+                return original(*args, **kwargs)
+            return wrapper
+        # The render align calls, and the same function as fit imported it for the search: the
+        # count is taken where the renders are made, not as to_concept reports it.
+        render = cast(Callable[..., Any], reference._buffer)  # pyright: ignore[reportPrivateUsage]
+        return counting(render), counting(render)
+
+    def test_budget_counts_every_render(self) -> None:
+        """A small budget is kept to, counting align's renders and the search's as they are made."""
+        concept = self.concept({"head_size": 0.6, "leg_length": -0.5})
+        renders = [0]
+        aligned, searched = self.counted(renders)
+        with mock.patch.object(reference, "_buffer", aligned), mock.patch.object(fit, "_buffer", searched):
+            result = fit.to_concept(self.obj, cast(Any, concept), origin="TOP", keys=["head_size", "leg_length"],
+                                    budget=60)
+        self.assertLessEqual(renders[0], 60)
+        self.assertGreaterEqual(renders[0], cast(list[dict[str, Any]], result["history"])[-1]["renders"])
+
+    def test_error_restores_sliders(self) -> None:
+        """A render failing mid-search leaves the hero's sliders as they were."""
+        concept = self.concept({"head_size": 0.6})
+        _ = sliders.set(self.obj, {"leg_length": 0.25})
+        try:
+            before = dict(sliders.get(self.obj))
+            renders = [0]
+            _aligned, searched = self.counted(renders)
+
+            def failing(*args: Any, **kwargs: Any) -> Any:
+                if renders[0] >= 5:
+                    raise RuntimeError("render failed")
+                return searched(*args, **kwargs)
+
+            with mock.patch.object(fit, "_buffer", failing), self.assertRaisesRegex(RuntimeError, "render failed"):
+                _ = fit.to_concept(self.obj, cast(Any, concept), origin="TOP", keys=["head_size"], budget=80)
+            self.assertEqual(dict(sliders.get(self.obj)), before)
+        finally:
+            _ = sliders.set(self.obj, {"leg_length": 0.0})
 
     def test_regions_improve_face_keys(self) -> None:
         """With eye boxes marked on the concept, eye_size is recovered within 15 % of its range."""

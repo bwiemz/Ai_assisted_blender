@@ -15,6 +15,7 @@ import unittest
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar, cast, override
+from unittest import mock
 
 import bmesh
 import bpy
@@ -149,16 +150,84 @@ class HeroOutfitTest(unittest.TestCase):
         for obj in (self.made("skirt"), self.made("belt"), hair):
             with self.subTest(obj=obj.name):
                 self.assertEqual(sorted(set(parts.names(obj).values())), self.result["parts"][obj.name])
-                modifiers = [m for m in obj.modifiers if isinstance(m, bpy.types.ArmatureModifier)]
-                self.assertEqual([m.object for m in modifiers], [self.rig])
-                self.assertIs(obj.parent, self.rig)
-                groups = {g.index for g in obj.vertex_groups if g.name in bones}
-                mesh = cast(bpy.types.Mesh, obj.data)
-                totals = np.array([sum(e.weight for e in v.groups if e.group in groups) for v in mesh.vertices])
-                np.testing.assert_allclose(totals, 1.0, atol=1e-3)
+                self.bound(obj)
         self.assertIn("buckle", self.result["parts"][self.made("belt").name])
         chains = [name for name in bones if name.startswith("hair")]
         self.assertGreaterEqual(len(chains), 16)
+
+    def bound(self, obj: bpy.types.Object) -> None:
+        """``obj`` is deformed by the hero's rig, parented to it, every vertex weighted to its bones."""
+        bones = {bone.name for bone in cast(bpy.types.Armature, self.rig.data).bones if bone.use_deform}
+        modifiers = [m for m in obj.modifiers if isinstance(m, bpy.types.ArmatureModifier)]
+        self.assertEqual([m.object for m in modifiers], [self.rig])
+        self.assertIs(obj.parent, self.rig)
+        groups = {g.index for g in obj.vertex_groups if g.name in bones}
+        mesh = cast(bpy.types.Mesh, obj.data)
+        totals = np.array([sum(e.weight for e in v.groups if e.group in groups) for v in mesh.vertices])
+        np.testing.assert_allclose(totals, 1.0, atol=1e-3)
+
+    def test_leaves_no_stand_in(self) -> None:
+        """The stand-in body is gone after dressing, and the hero's outline is shown again."""
+        self.assertEqual([o.name for o in bpy.data.objects if o.name.startswith("_agent_outfit")], [])
+        self.assertEqual([m.name for m in bpy.data.meshes if m.name.startswith("_agent_outfit")], [])
+        outline = self.body.modifiers.get("AgentOutline")
+        self.assertIsNotNone(outline)
+        assert outline is not None
+        self.assertTrue(outline.show_viewport)
+
+    def test_pants_top_and_details(self) -> None:
+        """Pants (each leg's panels on its leg, fronts in front) under a cropped top with a belt
+        round it, a bow on the body, buttons on the top, and two accessories: every object bound,
+        each detail to what it is on, the accessory with a bone wholly to that bone."""
+        for name, height in (("Hat", 1.7), ("Charm", 0.9)):
+            cube = bpy.data.objects.new(name, bpy.data.meshes.new(name))
+            bm = bmesh.new()
+            _ = bmesh.ops.create_cube(bm, size=0.04)
+            bm.to_mesh(cast(bpy.types.Mesh, cube.data))
+            bm.free()
+            cube.location = (0.16 if name == "Charm" else 0.0, -0.05, height)
+            cast(bpy.types.Scene, bpy.context.scene).collection.objects.link(cube)
+        spec = {"garments": [{"template": "pants"}, {"template": "top", "name": "Crop", "length": 0.2}],
+                "details": [{"generator": "belt", "on": "Crop"},
+                            {"generator": "bow", "location": (0.0, -0.17, 1.02)},
+                            {"generator": "buttons", "on": "Crop", "points": [(0.0, -0.2, 1.25), (0.0, -0.2, 1.2)]}],
+                "accessories": [{"object": "Hat", "bone": "head"}, {"object": "Charm"}]}
+        bound: list[tuple[str, str]] = []
+        original = garment.bind_to_avatar
+
+        def spy(obj: bpy.types.Object, avatar: bpy.types.Object, armature: bpy.types.Object) -> dict[str, int]:
+            bound.append((obj.name, avatar.name))
+            return original(obj, avatar, armature)
+
+        with mock.patch.object(outfit, "bind_to_avatar", spy):
+            result = outfit.fit(self.body, spec)
+        made: list[bpy.types.Object] = [bpy.data.objects[n] for n in cast(list[str], result["objects"])]
+        pants, crop, belt, bow, buttons, hat, charm = made
+        made_parts = cast(dict[str, list[str]], result["parts"])
+        self.assertEqual((pants.name, crop.name, hat.name, charm.name), ("Pants", "Crop", "Hat", "Charm"))
+        self.assertEqual(dict(bound), {"Pants": "_agent_outfit_torso", "Crop": "_agent_outfit_torso",
+                                       belt.name: "Crop", bow.name: "_agent_outfit_torso", buttons.name: "Crop",
+                                       "Charm": "_agent_outfit_torso"})
+        co = world(pants)
+        groups = {g.name: g.index for g in pants.vertex_groups}
+
+        def middle(panel: str) -> Floats:
+            members = [v.index for v in cast(bpy.types.Mesh, pants.data).vertices
+                       if any(e.group == groups[panel] for e in v.groups)]
+            return co[members].mean(axis=0)
+
+        for side, sign in (("r", -1.0), ("l", 1.0)):
+            self.assertGreater(sign * float(middle(f"front_{side}")[0]), 0.03, side)
+            self.assertLess(float(middle(f"front_{side}")[1]), float(middle(f"back_{side}")[1]), side)
+        for obj in (pants, crop, belt, bow, buttons, hat, charm):
+            with self.subTest(obj=obj.name):
+                self.bound(obj)
+                self.assertTrue(made_parts[obj.name])
+        bones = {bone.name for bone in cast(bpy.types.Armature, self.rig.data).bones}
+        names = {g.index: g.name for g in hat.vertex_groups if g.name in bones}
+        weights = {tuple((names[e.group], round(e.weight, 6)) for e in v.groups if e.group in names)
+                   for v in cast(bpy.types.Mesh, hat.data).vertices}
+        self.assertEqual(weights, {(("head", 1.0),)})
 
     def test_refuses(self) -> None:
         """Bad specs are refused naming what is wrong, before anything is made; a generator that
@@ -175,12 +244,30 @@ class HeroOutfitTest(unittest.TestCase):
             ({"details": [{"generator": "belt", "on": "Cape"}]}, ValueError, "Cape"),
             ({"details": [{"generator": "ruffle_on_edge"}]}, ValueError, "ruffle_on_edge"),
             ({"accessories": [{"object": "Nowhere"}]}, ValueError, "Nowhere"),
-            ({"accessories": [{"object": self.body.name, "bone": "tail_01"}]}, ValueError, "tail_01"),
+            ({"accessories": [{"object": "Belt", "bone": "tail_01"}]}, ValueError, "tail_01"),
+            ({"accessories": [{"object": self.body.name}]}, ValueError, "the hero's body"),
+            ({"accessories": [{"object": "Belt"}, {"object": "Belt"}]}, ValueError, "twice"),
+            ({"accessories": [{"object": "Belt", "bone": "root"}]}, ValueError, "deform"),
+            ({"garments": [{"template": "skirt", "drape": None}]}, TypeError, "drape"),
+            ({"garments": [{"template": "skirt", "drape": {"layer": 2}}]}, ValueError, "layer"),
+            ({"garments": [{"template": "skirt", "clearance": "x"}]}, TypeError, "clearance"),
+            ({"garments": [{"template": "skirt", "edge_length": 0.0}]}, ValueError, "edge_length"),
+            ({"details": [{"generator": "belt", "width": None}]}, TypeError, "width"),
+            ({"hair": {"guides": [[[0, 0, 1.6], [0, 0, 1.5]]], "bone": "hat"}}, ValueError, "hat"),
+            ({"hair": {"guides": [[[0, 0, 1.6], [0, 0, 1.5]]], "bones_per_chain": 0}}, ValueError, "bones_per_chain"),
+            ({"hair": {"guides": [[[0, 0, 1.6], [0, 0, 1.5]]], "prefix": ""}}, ValueError, "prefix"),
         ]
         before = sorted(o.name for o in bpy.data.objects)
-        for spec, error, pattern in cases:
-            with self.subTest(spec=repr(spec)), self.assertRaisesRegex(error, pattern):
-                _ = outfit.fit(self.body, cast(Any, spec))
+        meshes = sorted(m.name for m in bpy.data.meshes)
+        root = cast(bpy.types.Armature, self.rig.data).bones["root"]
+        deforms = root.use_deform
+        root.use_deform = False
+        try:
+            for spec, error, pattern in cases:
+                with self.subTest(spec=repr(spec)), self.assertRaisesRegex(error, pattern):
+                    _ = outfit.fit(self.body, cast(Any, spec))
+        finally:
+            cast(bpy.types.Armature, self.rig.data).bones["root"].use_deform = deforms
         with self.assertRaisesRegex(TypeError, "body"):
             _ = outfit.fit(cast(Any, "Hero"), {})
         refused: Callable[[], object] = lambda: outfit.fit(self.body, {"garments": [{"template": "skirt",
@@ -188,6 +275,7 @@ class HeroOutfitTest(unittest.TestCase):
         with self.assertRaises(checkpoint.RolledBack):
             _ = refused()
         self.assertEqual(sorted(o.name for o in bpy.data.objects), before)
+        self.assertEqual(sorted(m.name for m in bpy.data.meshes), meshes)
 
 
 if __name__ == "__main__":

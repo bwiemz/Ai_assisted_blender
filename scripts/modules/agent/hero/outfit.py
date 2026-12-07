@@ -35,7 +35,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 
-from .._numbers import shown
+from .._numbers import number, shown, whole
 from .._outline import outline_off
 from .._result import returns
 from ..checkpoint import transaction
@@ -132,7 +132,39 @@ def _choice(call: Mapping[str, object], key: str, where: str, options: Sequence[
     return value
 
 
-def _validate(spec: object, armature: bpy.types.Object) -> dict[str, Any]:
+def _hair_options(hair: Mapping[str, object], armature: bpy.types.Object) -> None:
+    """The chain options ``fit`` reads from ``spec["hair"]`` itself (``strands`` checks the rest)."""
+    bones = cast(bpy.types.Armature, armature.data).bones
+    bone = hair.get("bone", "head")
+    if not isinstance(bone, str) or bone not in bones:
+        hint = suggest(bone, [b.name for b in bones]) if isinstance(bone, str) else ""
+        raise ValueError(f"spec: hair.bone: {armature.name!r} has no bone {shown(bone)}{hint}")
+    _ = whole(hair.get("bones_per_chain", 4), "spec: hair.bones_per_chain", low=1)
+    prefix = hair.get("prefix", "hair")
+    if not isinstance(prefix, str):
+        raise TypeError(f"spec: hair.prefix must be a string, not {shown(prefix)}")
+    if not prefix:
+        raise ValueError("spec: hair.prefix must not be empty")
+
+
+def _garment_options(call: Mapping[str, object], where: str) -> None:
+    """The options ``fit`` reads from a garment call itself (the template checks the rest)."""
+    if "clearance" in call:
+        _ = number(call["clearance"], f"spec: {where}.clearance", low=0.0)
+    if "edge_length" in call:
+        _ = number(call["edge_length"], f"spec: {where}.edge_length", low=0.0, above=True)
+    settle = call.get("drape", {})
+    if not isinstance(settle, Mapping):
+        raise TypeError(f"spec: {where}.drape must be a mapping of agent.garment.drape arguments, not {shown(settle)}")
+    for key in cast(Mapping[object, object], settle):
+        if not isinstance(key, str):
+            raise TypeError(f"spec: {where}.drape's keys must be argument names, not {shown(key)}")
+        if key in ("colliders", "layer"):
+            raise ValueError(f"spec: {where}.drape: {key} is fit's to set (the garments before this one, and its "
+                             "place among them)")
+
+
+def _validate(spec: object, body: bpy.types.Object, armature: bpy.types.Object) -> dict[str, Any]:
     """The spec checked, every call's shape and every name it refers to, before anything is made."""
     if not isinstance(spec, Mapping):
         raise TypeError(f"spec must be a mapping of hair, garments, details and accessories, not {shown(spec)}")
@@ -149,6 +181,7 @@ def _validate(spec: object, armature: bpy.types.Object) -> dict[str, Any]:
         if "guides" not in hair:
             raise ValueError("spec: hair needs guides (a hair curves object or point lists, as agent.hair.guides "
                              "takes them)")
+        _hair_options(cast(Mapping[str, object], hair), armature)
     garments = _section(sections, "garments")
     names: list[str] = []
     for index, call in enumerate(garments):
@@ -157,6 +190,7 @@ def _validate(spec: object, armature: bpy.types.Object) -> dict[str, Any]:
             raise ValueError(f"spec: garments[{index}]: sleeves are not fitted here: agent.garment.arrange wraps a "
                              "straight tube, which the base's bent arms and shoulder caps keep off the arm")
         template = _choice(call, "template", f"garments[{index}]", tuple(TEMPLATES))
+        _garment_options(call, f"garments[{index}]")
         name = _garment_name(call, template)
         if name in names:
             raise ValueError(f"spec: garments[{index}]: two garments named {name!r}; name them apart (name=...)")
@@ -173,17 +207,31 @@ def _validate(spec: object, armature: bpy.types.Object) -> dict[str, Any]:
         if generator == "buttons" and call.get("mode", "SEPARATE") != "SEPARATE":
             raise ValueError(f"spec: details[{index}]: buttons are made SEPARATE, to be bound, not "
                              f"{shown(call.get('mode'))}")
+        if generator == "belt":
+            # fit reads these itself, for the belt's default height.
+            _ = number(call.get("width", 0.04), f"spec: details[{index}].width", low=0.0, above=True)
+            if "height" in call:
+                _ = number(call["height"], f"spec: details[{index}].height")
     accessories = _section(sections, "accessories")
     bones = cast(bpy.types.Armature, armature.data).bones
+    taken: list[str] = []
     for index, call in enumerate(accessories):
         name = call.get("object")
         found = bpy.data.objects.get(name) if isinstance(name, str) else None
         if found is None or found.type != 'MESH':
             raise ValueError(f"spec: accessories[{index}] needs object, a mesh object's name, not {shown(name)}")
+        if found == body:
+            raise ValueError(f"spec: accessories[{index}]: {found.name!r} is the hero's body, not an accessory")
+        if found.name in taken:
+            raise ValueError(f"spec: accessories[{index}]: {found.name!r} is given twice")
+        taken.append(found.name)
         bone = call.get("bone")
         if bone is not None and (not isinstance(bone, str) or bone not in bones):
             hint = suggest(bone, [b.name for b in bones]) if isinstance(bone, str) else ""
             raise ValueError(f"spec: accessories[{index}]: {armature.name!r} has no bone {shown(bone)}{hint}")
+        if bone is not None and not bones[bone].use_deform:
+            raise ValueError(f"spec: accessories[{index}]: bone {bone!r} does not deform, so nothing weighted to it "
+                             "would move")
         if call.get("part") is not None:
             _ = check_name(call.get("part"), f"accessories[{index}].part")
     return {"hair": cast(Mapping[str, object] | None, hair), "garments": garments, "details": details,
@@ -352,9 +400,13 @@ def _detail(call: Mapping[str, object], hero: _Hero, torso: bpy.types.Object,
     target = torso if on == "body" else garments[cast(str, on)]
     options = cast(dict[str, Any], {key: value for key, value in call.items() if key not in ("generator", "on")})
     if generator == "belt":
-        width = cast(float, options.get("width", 0.04))
-        tops = _positions(target) @ np.array(hero.up)
-        options.setdefault("height", min(hero.height("waist_L", "waist_R"), float(tops.max()) - width / 2.0))
+        if "height" not in options:
+            # The waist, kept within what the belt goes round (a cropped top stops above it).
+            width = float(cast(float, options.get("width", 0.04)))
+            heights = _positions(target) @ np.array(hero.up)
+            low, high = float(heights.min()) + width / 2.0, float(heights.max()) - width / 2.0
+            waist = hero.height("waist_L", "waist_R")
+            options["height"] = min(max(waist, low), high) if low <= high else (low + high) / 2.0
         options.setdefault("forward", hero.front.to_tuple())
         obj = belt(target, **options)
     elif generator == "buttons":
@@ -404,10 +456,10 @@ def fit(body: bpy.types.Object, spec: Mapping[str, Any]) -> dict[str, Any]:
       straight tube, which the base's bent arms and shoulder caps keep off the arm.
     - ``details``: a list of ``{"generator": one of DETAILS, "on": "body" or a garment's name,
       ...}``: the generator's arguments; each is bound to what it is on. A belt's height defaults
-      to the waist, or below the top of the garment it is on, its front to the hero's;
+      to the waist's, kept within what it goes round (a cropped top's), its front to the hero's;
       ``buttons`` go on the garment or body (``target``) as their own object.
-    - ``accessories``: a list of ``{"object": a mesh object's name, "bone": a bone or None,
-      "part": a part or None}``: objects the agent made, weighted wholly to ``bone``, else
+    - ``accessories``: a list of ``{"object": a mesh object's name, "bone": a deform bone or None,
+      "part": a part or None}``: objects the agent made (each once, not the body), weighted wholly to ``bone``, else
       skinned from the body, and put in ``part`` (else, without parts, the part their name makes).
 
     :param body: The hero's mesh object (:func:`agent.hero.base_character`), with its rig.
@@ -428,7 +480,7 @@ def fit(body: bpy.types.Object, spec: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(f"body: {hero_obj.name!r} has no Armature modifier with a rig; build the hero with "
                          "agent.hero.base_character")
     marks = _landmarks_of(hero_obj, _NEEDED, "body")
-    calls = _validate(spec, armature)
+    calls = _validate(spec, hero_obj, armature)
     measured = measure(hero_obj)
     made: list[bpy.types.Object] = []
     with transaction(), ExitStack() as cleanup:
