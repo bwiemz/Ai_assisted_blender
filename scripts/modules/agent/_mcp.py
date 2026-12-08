@@ -267,10 +267,12 @@ def critique_packet(
     concept: str | None = None,
     lookdev: str | Sequence[Mapping[str, str]] | None = None,
     size: int = 256,
+    asset_id: str | None = None,
 ) -> dict[str, Any]:
     """
     ``agent.critique.packet`` of ``objects`` (names), kept in the label store's ``critiques``,
     with its sheet as base64 PNG. Picture paths (``concept``, ``lookdev``) are absolute.
+    ``asset_id``: the id the critique is recorded under (None: the asset's, as ``packet`` says).
 
     :return: The packet's keys ("sheet", "questions", "schema", "parts", "asset_id", "packet",
         "skipped") and "png_base64".
@@ -284,7 +286,7 @@ def critique_packet(
     _check_int_range("size", size, 32, 512)
     resolved = [resolve_object(name) for name in objects]
     found = dict(_critique.packet(resolved, questions=questions, part=part, concept=concept, lookdev=lookdev,
-                                  size=size))
+                                  size=size, asset_id=asset_id))
     png = Path(found["sheet"]["path"]).read_bytes()
     if _png_pixels(png) > _MAX_SHEET_PIXELS:
         shutil.rmtree(Path(found["packet"]).parent, ignore_errors=True)

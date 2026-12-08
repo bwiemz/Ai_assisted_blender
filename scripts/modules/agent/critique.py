@@ -36,12 +36,14 @@ __all__ = (
     "tournament_packets",
 )
 
+import contextlib
 import json
 import math
 import os
+import shutil
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -255,6 +257,36 @@ def _lookdev(value: object) -> list[tuple[str, str]]:
     return given
 
 
+def _new_folders(target: Path) -> Path | None:
+    """The outermost of ``target`` and its parents that does not exist yet (None: ``target`` exists)."""
+    top = None
+    for folder in (target, *target.parents):
+        if folder.exists():
+            break
+        top = folder
+    return top
+
+
+@contextlib.contextmanager
+def _made(target: Path) -> Generator[None]:
+    """Make ``target`` (with its parents); a failure in the block removes the folders it made."""
+    top = _new_folders(target)
+    target.mkdir(parents=True, exist_ok=True)
+    try:
+        yield
+    except BaseException:
+        if top is not None:
+            shutil.rmtree(top, ignore_errors=True)
+        raise
+
+
+def _write_json(path: Path, record: Mapping[str, Any]) -> None:
+    """``record`` as ``path``, replaced whole (a reader never sees half a file)."""
+    staging = path.with_name(f".{path.name}.tmp")
+    _ = staging.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+    os.replace(staging, path)
+
+
 def _out_dir(out_dir: object, kind: str) -> Path:
     if out_dir is None:
         return agent_labels.labels_dir() / kind / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -382,39 +414,47 @@ def packet(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *
             for view, path in renders:
                 if not question.views or _faces_as(view, views):
                     tied.append(panel(("lookdev", view, path), {"image": path}, f"lookdev {view}"))
-        asked.append((question, tied))
+        asked.append((question, list(dict.fromkeys(tied))))  # a close-up of the part framed on is drawn once
     if not asked:
         raise ValueError("no question left to ask: " + "; ".join(f"{s['id']}: {s['reason']}" for s in skipped))
-    target.mkdir(parents=True, exist_ok=True)
-    drawn = draw_sheet(panels, size=cell, filepath=str(target / "sheet.png"))
-    sheet = {"path": str(drawn["filepath"]), "width": drawn["width"], "height": drawn["height"],
-             "panels": list(drawn["panels"])}
     ids = [question.id for question, _tied in asked]
     schema = _schema(ids, names)
     asset = asset_id or asset_of(given)
     listed = [{"id": q.id, "text": q.text, "defect": q.defect, "panels": tied} for q, tied in asked]
-    record = {"format": _PACKET_FORMAT, "version": 1, "asset_id": asset, "objects": [obj.name for obj in given],
-              "sheet": sheet, "questions": [{**entry, "views": list(q.views), "passing": q.passing}
-                                            for entry, (q, _tied) in zip(listed, asked, strict=True)],
-              "parts": names, "schema": schema, "skipped": skipped}
     path = target / "packet.json"
-    _ = path.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+    with _made(target):  # a sheet that cannot be drawn or written leaves no folder
+        drawn = draw_sheet(panels, size=cell, filepath=str(target / "sheet.png"))
+        sheet = {"path": str(drawn["filepath"]), "width": drawn["width"], "height": drawn["height"],
+                 "panels": list(drawn["panels"])}
+        record = {"format": _PACKET_FORMAT, "version": 1, "asset_id": asset, "objects": [obj.name for obj in given],
+                  "sheet": sheet, "questions": [{**entry, "views": list(q.views), "passing": q.passing}
+                                                for entry, (q, _tied) in zip(listed, asked, strict=True)],
+                  "parts": names, "schema": schema, "skipped": skipped}
+        _write_json(path, record)
     return {"sheet": sheet, "questions": listed, "schema": schema, "parts": names, "asset_id": asset,
             "packet": str(path), "skipped": skipped}
 
 
+def _file(value: object, what: str, file_format: str) -> str:
+    """A packet's or pair's file: the dict as returned names it, or ``value`` is its path."""
+    named = value
+    if isinstance(value, Mapping):
+        named = cast(Mapping[str, object], value).get("packet" if file_format == _PACKET_FORMAT else "path")
+    if not isinstance(named, str) or not named:
+        maker = "packet" if file_format == _PACKET_FORMAT else "pair"
+        raise TypeError(f"{what} must be what {maker}() returned or its file's path, not {shown(cast(object, value))}")
+    return named
+
+
 def _read(value: object, what: str, file_format: str) -> dict[str, Any]:
     """A packet or pair: the dict as returned (read again from its file), or that file's path."""
-    if isinstance(value, Mapping):
-        value = cast(Mapping[str, object], value).get("packet" if file_format == _PACKET_FORMAT else "path")
-    if not isinstance(value, str) or not value:
-        raise TypeError(f"{what} must be what {what}() returned or its file's path, not {shown(value)}")
+    path = _file(value, what, file_format)
     try:
-        held = cast(object, json.loads(Path(value).read_text(encoding="utf-8")))
+        held = cast(object, json.loads(Path(path).read_text(encoding="utf-8")))
     except (OSError, ValueError) as error:
-        raise ValueError(f"{what}: cannot read {value}: {error}") from None
+        raise ValueError(f"{what}: cannot read {path}: {error}") from None
     if not isinstance(held, dict) or cast(dict[str, object], held).get("format") != file_format:
-        raise ValueError(f"{what}: {value} is not a {file_format} file")
+        raise ValueError(f"{what}: {path} is not a {file_format} file")
     return cast(dict[str, Any], held)
 
 
@@ -433,7 +473,8 @@ def submit(packet: Mapping[str, Any] | str, answer: Mapping[str, Any]) -> dict[s
     """
     Check the critic's ``answer`` to ``packet`` and record it: a ``gate_results`` row per question
     (gate ``G3``, ``passed`` when the answer is a sound asset's) and one for the flaw, if any
-    (``critique.<defect>`` on its part, ``value`` its severity); every row advisory.
+    (``critique.<defect>`` on its part, ``value`` its severity); every row advisory. The packet's
+    file keeps the rows' ids (``recorded``): answering the same packet again replaces its rows.
 
     :param packet: What :func:`packet` returned, or its ``packet.json``.
     :param answer: ``{"answers": {question id: "yes" | "no"}, "critique": [{"part", "defect",
@@ -445,6 +486,7 @@ def submit(packet: Mapping[str, Any] | str, answer: Mapping[str, Any]) -> dict[s
         severity at fault; nothing is recorded then.
     """
     held = _read(packet, "packet", _PACKET_FORMAT)
+    where = Path(_file(packet, "packet", _PACKET_FORMAT))
     questions = cast(list[dict[str, Any]], held["questions"])
     if not isinstance(cast(object, answer), Mapping):
         raise TypeError(f"answer must be {{'answers', 'critique'}}, not {shown(answer)}")
@@ -492,16 +534,31 @@ def submit(packet: Mapping[str, Any] | str, answer: Mapping[str, Any]) -> dict[s
               "value": float(flaw["severity"]), "threshold": None, "passed": False, "advisory": True}
              for flaw in checked]
     asset = str(held["asset_id"])
+    listed_rows = cast(object, held.get("recorded"))
+    earlier = [i for i in cast(list[object], listed_rows) if isinstance(i, int) and not isinstance(i, bool)] \
+        if isinstance(listed_rows, list) else []
+    original = where.read_text(encoding="utf-8")
+    rewritten = False
     conn = agent_labels.connect()
     try:
         _ = conn.execute("BEGIN IMMEDIATE")
+        if earlier:  # this packet's answer before: replaced, not added to
+            _ = conn.execute(f"DELETE FROM gate_results WHERE asset_id = ? AND gate = ? AND id IN "
+                             f"({', '.join('?' * len(earlier))})", (asset, _GATE, *earlier))
         if conn.execute("SELECT 1 FROM assets WHERE asset_id = ?", (asset,)).fetchone() is None:
             _ = agent_labels.add_asset(conn, asset, name=", ".join(cast(list[str], held["objects"])), source="blender")
+        last = int(conn.execute("SELECT coalesce(max(id), 0) FROM gate_results").fetchone()[0])
         _ = agent_labels.add_gate_results(conn, asset, rows)
+        recorded = [int(row[0]) for row in conn.execute("SELECT id FROM gate_results WHERE id > ? ORDER BY id",
+                                                         (last,))]  # the write lock is held: these are ours
+        _write_json(where, {**held, "recorded": recorded})
+        rewritten = True
         _ = conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
             _ = conn.execute("ROLLBACK")
+        if rewritten:
+            _ = where.write_text(original, encoding="utf-8")
         raise
     finally:
         conn.close()
@@ -550,26 +607,29 @@ def pair(a: str, b: str, question: str, *, out_dir: str | None = None) -> dict[s
     first, second = _picture(a, "a"), _picture(b, "b")
     if os.path.realpath(first) == os.path.realpath(second):
         raise ValueError(f"a and b are the same picture ({first}); a pair needs two")
-    if not isinstance(cast(object, question), str) or not question.strip():
+    if not isinstance(cast(object, question), str):
         raise TypeError(f"question must be a non-empty string, not {shown(question)}")
+    if not question.strip():
+        raise ValueError(f"question must say what the judge decides, not {shown(question)}")
     target = _out_dir(out_dir, "pairs")
     pictures = {first: _rgba(first), second: _rgba(second)}
     height = max(p.shape[0] for p in pictures.values())
     width = max(p.shape[1] for p in pictures.values())
     schema = {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "required": ["winner"],
               "additionalProperties": False, "properties": {"winner": {"enum": list(_WINNERS)}}}
-    target.mkdir(parents=True, exist_ok=True)
-    packets: list[dict[str, Any]] = []
-    for order, left, right in (("AB", first, second), ("BA", second, first)):
-        side_by_side = image_grid([_fitted(pictures[left], height, width), _fitted(pictures[right], height, width)],
-                                   columns=2, origin="TOP", labels=["LEFT", "RIGHT"], background=_PAIR_BACKGROUND)
-        written = write_image(target / f"{order}.png", side_by_side, origin="TOP")
-        packets.append({"order": order, "left": left, "right": right, "image": str(written), "question": question,
-                        "schema": schema})
+    orders = [(order, left, right,
+               image_grid([_fitted(pictures[left], height, width), _fitted(pictures[right], height, width)],
+                          columns=2, origin="TOP", labels=["LEFT", "RIGHT"], background=_PAIR_BACKGROUND))
+              for order, left, right in (("AB", first, second), ("BA", second, first))]
     path = target / "pair.json"
-    record = {"a": first, "b": second, "question": question, "packets": packets, "path": str(path)}
-    _ = path.write_text(json.dumps({"format": _PAIR_FORMAT, "version": 1, **record}, indent=1) + "\n",
-                        encoding="utf-8")
+    packets: list[dict[str, Any]] = []
+    with _made(target):  # pictures that cannot be written leave no folder
+        for order, left, right, side_by_side in orders:
+            written = write_image(target / f"{order}.png", side_by_side, origin="TOP")
+            packets.append({"order": order, "left": left, "right": right, "image": str(written),
+                            "question": question, "schema": schema})
+        record = {"a": first, "b": second, "question": question, "packets": packets, "path": str(path)}
+        _write_json(path, {"format": _PAIR_FORMAT, "version": 1, **record})
     return record
 
 
@@ -610,15 +670,19 @@ def tournament_packets(candidates: Sequence[str], *, question: str = PAIR_QUESTI
     both orders, in ``out_dir/<i>_<j>`` (None: the label store's ``pairs`` folder).
 
     :raises TypeError: For candidates that are not a list of paths.
-    :raises ValueError: For fewer than two candidates, one given twice, or one that is not a file.
+    :raises ValueError: For fewer than two candidates, one given twice (also under another
+        spelling of its path), or one that is not a file; no pair is written then.
     """
     if isinstance(candidates, str) or not isinstance(cast(object, candidates), (list, tuple)):
         raise TypeError(f"candidates must be a list of pictures' paths, not {shown(candidates)}")
     given = [_picture(item, f"candidates[{i}]") for i, item in enumerate(cast(Sequence[object], candidates))]
     if len(given) < 2:
         raise ValueError(f"candidates: a round robin needs at least two, not {len(given)}")
-    if len(set(given)) != len(given):
-        raise ValueError("candidates: a picture is given twice")
+    seen: dict[str, int] = {}
+    for index, item in enumerate(given):
+        first = seen.setdefault(os.path.realpath(item), index)
+        if first != index:
+            raise ValueError(f"candidates[{index}] is candidates[{first}] again ({item}); give each picture once")
     root = _out_dir(out_dir, "pairs")
     return [pair(given[i], given[j], question, out_dir=str(root / f"{i}_{j}"))
             for i in range(len(given)) for j in range(i + 1, len(given))]
@@ -632,30 +696,40 @@ def rank(packets: Sequence[Mapping[str, Any]], answers: Sequence[Sequence[Mappin
     candidates get a small prior of pseudo-wins each way, so a candidate that never won still has a
     finite strength.
 
+    :param packets: Each pair as :func:`pair` returned it, or its ``pair.json``: its ``a`` and
+        ``b`` are read from the file.
     :param answers: For each pair, in ``packets``' order, ``[answer_ab, answer_ba]``.
     :return: ``ranking`` (the candidates, strongest first; ties in the order first seen) and
         ``wins`` ({candidate: consistent wins}).
-    :raises TypeError: For packets or answers of the wrong type.
-    :raises ValueError: For answers not one pair per packet, or a bad answer (as :func:`resolve`).
+    :raises TypeError: For packets or answers of the wrong type, or a packet that is no pair
+        (naming ``packets[i]``).
+    :raises ValueError: For no packets, answers not one pair per packet, a pair file that cannot
+        be read (naming ``packets[i]``), or a bad answer (as :func:`resolve`).
     """
     if isinstance(packets, (str, Mapping)) or not isinstance(cast(object, packets), (list, tuple)):
         raise TypeError(f"packets must be the list tournament_packets returned, not {shown(packets)}")
+    if not packets:
+        raise ValueError("packets: a ranking needs at least one pair")
     if isinstance(answers, (str, Mapping)) or not isinstance(cast(object, answers), (list, tuple)) \
             or len(answers) != len(packets):
         raise ValueError(f"answers must give [answer_ab, answer_ba] for each of the {len(packets)} pairs")
+    held = [_read(each, f"packets[{number}]", _PAIR_FORMAT) for number, each in enumerate(packets)]
+    for number, record in enumerate(held):
+        if not all(isinstance(record.get(key), str) for key in ("a", "b")):
+            raise ValueError(f"packets[{number}]: its pair file names no a and b")
     order: list[str] = []
-    for each in packets:
+    for record in held:
         for key in ("a", "b"):
-            if each[key] not in order:
-                order.append(str(each[key]))
+            if record[key] not in order:
+                order.append(str(record[key]))
     index = {name: i for i, name in enumerate(order)}
     won = np.zeros((len(order), len(order)), dtype=np.float64)
-    for number, (each, given) in enumerate(zip(packets, answers, strict=True)):
+    for number, (each, record, given) in enumerate(zip(packets, held, answers, strict=True)):
         if isinstance(given, (str, Mapping)) or not isinstance(cast(object, given), (list, tuple)) or len(given) != 2:
             raise ValueError(f"answers[{number}] must be [answer_ab, answer_ba]")
         found = resolve(each, given[0], given[1])
         if found["winner"] is not None:
-            winner, loser = (each["a"], each["b"]) if found["winner"] == "A" else (each["b"], each["a"])
+            winner, loser = (record["a"], record["b"]) if found["winner"] == "A" else (record["b"], record["a"])
             won[index[str(winner)], index[str(loser)]] += 1.0
     wins = {name: int(won[i].sum()) for i, name in enumerate(order)}
     prior = won + _PRIOR * (1.0 - np.eye(len(order)))

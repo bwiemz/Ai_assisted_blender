@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, cast, override
+from unittest import mock
 
 import agent._mcp as mcp_api
 import agent_labels
@@ -193,11 +194,11 @@ class CritiqueTest(unittest.TestCase):
                                        ("crit01", "G3", "topology", None, None, 0, 1),
                                        ("crit01", "G3", "critique.bad_topology", "face", 2.0, 0, 1)])
         _ = critique.submit(found, {"answers": good["answers"], "critique": []})  # no flaw is an answer too
-        self.assertEqual(len(self.rows()), 5)
+        self.assertEqual(len(self.rows()), 2)  # the packet's answer again: it replaces the first (D22)
         whole = critique.submit(found, {**good, "critique": [{**flaw, "severity": 2.0}]})  # JSON Schema's integer
         self.assertEqual(whole["critique"], [{**flaw, "severity": 2}])
         self.assertIsInstance(whole["critique"][0]["severity"], int)
-        self.assertEqual(len(self.rows()), 8)
+        self.assertEqual(len(self.rows()), 3)
 
     def test_resolve_orders(self) -> None:
         a, b = self.picture("a.png"), self.picture("b.png", (0.2, 0.7, 0.2))
@@ -238,6 +239,88 @@ class CritiqueTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "answers"):
             _ = critique.rank(packets, [judged(p) for p in packets][:2])
 
+    def test_pair_refuses_an_empty_question(self) -> None:
+        """A question of only spaces is a ValueError, one that is not text a TypeError; both name it (D17)."""
+        a, b = self.picture("a.png"), self.picture("b.png", (0.2, 0.7, 0.2))
+        with self.assertRaisesRegex(ValueError, "question"):
+            _ = critique.pair(a, b, "  ", out_dir=str(self.folder / "blank"))
+        with self.assertRaisesRegex(TypeError, "question"):
+            _ = critique.pair(a, b, cast(Any, 3), out_dir=str(self.folder / "number"))
+
+    def test_rank_reads_the_pair_files(self) -> None:
+        """
+        rank takes each pair's a and b from its file (a pair.json path stands for the pair), and
+        names the packet at fault: not a pair, or none at all (D18).
+        """
+        a, b = self.picture("a.png"), self.picture("b.png", (0.2, 0.7, 0.2))
+        packets = critique.tournament_packets([a, b], out_dir=str(self.folder / "round"))
+        ab = [{"winner": "right"}, {"winner": "left"}]  # b both times
+        self.assertEqual(critique.rank([packets[0]["path"]], [ab])["ranking"], [b, a])
+        swapped = {**packets[0], "a": b, "b": a}  # the caller's copy says otherwise: the file holds
+        self.assertEqual(critique.rank([swapped], [ab])["wins"], {a: 0, b: 1})
+        with self.assertRaisesRegex(ValueError, "packets"):
+            _ = critique.rank([], [])
+        for bad, error in ((3, TypeError), ({"a": a, "b": b}, TypeError), (str(self.folder / "none.json"), ValueError)):
+            with self.subTest(packet=bad), self.assertRaisesRegex(error, r"packets\[1\]"):
+                _ = critique.rank([packets[0], cast(Any, bad)], [ab, ab])
+
+    def test_tournament_compares_resolved_paths(self) -> None:
+        """A candidate given twice under two spellings is refused before any pair is written (D19)."""
+        a, b = self.picture("a.png"), self.picture("b.png", (0.2, 0.7, 0.2))
+        again = str(self.folder / ".." / self.folder.name / "a.png")
+        out = self.folder / "round"
+        with self.assertRaisesRegex(ValueError, "candidates"):
+            _ = critique.tournament_packets([a, b, again], out_dir=str(out))
+        self.assertFalse(out.exists())
+
+    def test_close_up_panels_listed_once(self) -> None:
+        """A packet framed on the face lists face_shading's close-up panels once each (D20)."""
+        found = critique.packet([asset()], questions=["face_shading"], part="face", out_dir=str(self.folder / "p"),
+                                size=64)
+        shown = found["questions"][0]["panels"]
+        self.assertEqual(len(shown), len(set(shown)), shown)
+        self.assertEqual(len(shown), len(found["sheet"]["panels"]))
+
+    def test_failed_packet_or_pair_leaves_no_folder(self) -> None:
+        """A packet or pair that fails while drawing or writing leaves no folder behind (D21)."""
+        obj = asset()
+        out = self.folder / "made" / "packet"
+        with mock.patch.object(critique, "draw_sheet", side_effect=RuntimeError("no GPU")), \
+                self.assertRaisesRegex(RuntimeError, "GPU"):
+            _ = critique.packet([obj], questions=["topology"], out_dir=str(out), size=64)
+        self.assertFalse((self.folder / "made").exists())
+        with mock.patch.object(critique, "draw_sheet", side_effect=RuntimeError("no GPU")), \
+                self.assertRaisesRegex(RuntimeError, "GPU"):
+            _ = critique.packet([obj], questions=["topology"], size=64)  # into the label store
+        critiques = self.folder / "labels" / "critiques"
+        self.assertEqual(list(critiques.iterdir()) if critiques.is_dir() else [], [])
+        a, b = self.picture("a.png"), self.picture("b.png", (0.2, 0.7, 0.2))
+        with mock.patch.object(critique, "write_image", side_effect=OSError("disk full")), \
+                self.assertRaisesRegex(OSError, "disk"):
+            _ = critique.pair(a, b, "Which?", out_dir=str(self.folder / "made" / "pair"))
+        self.assertFalse((self.folder / "made").exists())
+
+    def test_resubmitted_packet_replaces_its_rows(self) -> None:
+        """Answering a packet again replaces its rows; another packet of the asset keeps its own (D22)."""
+        obj = asset()
+        first = critique.packet([obj], questions=["topology"], out_dir=str(self.folder / "one"), size=64,
+                                asset_id="hero-2")
+        second = critique.packet([obj], questions=["topology"], out_dir=str(self.folder / "two"), size=64,
+                                 asset_id="hero-2")
+        _ = critique.submit(first, {"answers": {"topology": "yes"}, "critique": []})
+        _ = critique.submit(second, {"answers": {"topology": "yes"}, "critique": []})
+        _ = critique.submit(first["packet"], {"answers": {"topology": "no"},
+                                              "critique": [{"part": "face", "defect": "bad_topology", "severity": 1}]})
+        self.assertEqual(sorted(self.rows()), sorted([("hero-2", "G3", "topology", None, None, 0, 1),  # second's
+                                                      ("hero-2", "G3", "topology", None, None, 1, 1),  # first's, again
+                                                      ("hero-2", "G3", "critique.bad_topology", "face", 1.0, 0, 1)]))
+        with mock.patch.object(agent_labels, "add_gate_results", side_effect=sqlite3.OperationalError("locked")), \
+                self.assertRaises(sqlite3.OperationalError):
+            _ = critique.submit(first, {"answers": {"topology": "yes"}, "critique": []})
+        self.assertEqual(len(self.rows()), 3)  # a failed submit changes nothing
+        _ = critique.submit(first, {"answers": {"topology": "yes"}, "critique": []})
+        self.assertEqual(len(self.rows()), 2)  # and the packet still knows its rows
+
     def test_mcp_entry_points(self) -> None:
         obj = asset()
         critiques = self.folder / "labels" / "critiques"
@@ -246,7 +329,8 @@ class CritiqueTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pixels"):
             _ = mcp_api.critique_packet([obj.name], size=512)  # 18 panels of 512 px: over 4 Mpixel
         self.assertEqual(list(critiques.iterdir()) if critiques.is_dir() else [], [])  # the refused sheet is gone
-        found = mcp_api.critique_packet([obj.name], questions=["melted_edges"], size=64)
+        found = mcp_api.critique_packet([obj.name], questions=["melted_edges"], size=64, asset_id="hero-9")
+        self.assertEqual(found["asset_id"], "hero-9")  # D51
         self.assertTrue(base64.b64decode(found["png_base64"]).startswith(b"\x89PNG"))
         self.assertTrue(Path(found["packet"]).is_relative_to(critiques))  # kept in the label store
         sent = mcp_api.critique_submit(found["packet"], {"answers": {"melted_edges": "no"}, "critique": []})

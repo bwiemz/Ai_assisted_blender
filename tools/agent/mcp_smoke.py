@@ -180,7 +180,7 @@ def g3_rows(labels: str) -> list[tuple[Any, ...]]:
 
 async def check_critique(session: ClientSession, checks: Checks, labels: str) -> None:
     """Gate 3's harness: a rubric packet of the cube, its answer recorded, and an A/B pair in both orders."""
-    made = await session.call_tool("agent_critique_packet", {"objects": ["Cube"],
+    made = await session.call_tool("agent_critique_packet", {"objects": ["Cube"], "asset_id": "smoke-cube",
                                                              "questions": ["melted_edges", "topology"], "size": 64})
     pictures = [c for c in made.content if isinstance(c, ImageContent)]
     texts = [json.loads(c.text) for c in made.content if isinstance(c, TextContent) and c.text.startswith("{")]
@@ -189,7 +189,8 @@ async def check_critique(session: ClientSession, checks: Checks, labels: str) ->
     packet = str(found.get("packet"))
     checks.check(not made.isError and len(pictures) == 1 and asked == ["melted_edges", "topology"]
                  and found.get("parts") == ["Cube"] and found.get("schema", {}).get("properties", {})
-                 .get("answers", {}).get("required") == asked and Path(packet).is_relative_to(Path(labels) / "critiques"),
+                 .get("answers", {}).get("required") == asked and Path(packet).is_relative_to(Path(labels) / "critiques")
+                 and found.get("asset_id") == "smoke-cube",
                  f"agent_critique_packet gives the sheet, its questions and schema (got {text_of(made)[:300]})")
     answer = {"answers": {"melted_edges": "no", "topology": "yes"},
               "critique": [{"part": "Cube", "defect": "bad_topology", "severity": 1}]}

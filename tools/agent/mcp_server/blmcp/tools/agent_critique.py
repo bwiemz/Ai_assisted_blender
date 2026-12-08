@@ -39,6 +39,7 @@ def register(mcp: FastMCP) -> None:
         concept: str | None = None,
         lookdev: str | list[dict[str, str]] | None = None,
         size: int = 256,
+        asset_id: str | None = None,
     ) -> list[Image | str]:
         """
         A Gate 3 rubric packet (CPU render, no window needed): one labelled sheet of the asset
@@ -54,7 +55,9 @@ def register(mcp: FastMCP) -> None:
         that part). ``part``: frame every panel of the asset on that agent.parts part.
         ``concept``: the concept picture. ``lookdev``: lookdev renders, a lookdev gym's
         gym.json or a list of {"path", "view"}. Paths are absolute. ``size``: pixels per panel
-        (32 to 512; the sheet is at most 4 Mpixel).
+        (32 to 512; the sheet is at most 4 Mpixel). ``asset_id``: the id the critique is recorded
+        under; default the asset's own (an untagged asset in an unsaved file gets a new one each
+        time, so give one to gather several critiques of one asset).
 
         The JSON: ``questions`` (id, text, defect, and panels: the labels of the panels it is
         about), ``schema`` (the answer's JSON Schema), ``parts`` (what a critique may name),
@@ -63,7 +66,7 @@ def register(mcp: FastMCP) -> None:
         in the label store's ``critiques`` folder.
         """
         args: dict[str, object] = {"objects": objects, "questions": questions, "part": part, "concept": concept,
-                                   "lookdev": lookdev, "size": size}
+                                   "lookdev": lookdev, "size": size, "asset_id": asset_id}
         result = _as_dict(call_agent("critique_packet", args))
         png = base64.b64decode(str(result.pop("png_base64")))
         return [Image(data=png, format="png"), json.dumps(result)]
