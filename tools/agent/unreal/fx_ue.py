@@ -34,7 +34,10 @@ stays inactive and draws nothing.
 The level's directional lights are replaced by the preset's sun, and an unbound post-process
 volume holds its settings, as the gym stages. For each shot a fresh component of the system is
 placed at the origin, advanced to the shot's time in steps of ``SEEK`` seconds and paused there
-(``Poser``). Seeking one component to each time (its age update mode ``DESIRED_AGE``) did not put
+(``Poser``). The system is posed once before the wait, so Niagara precaches its pipeline states
+(PSOs) while the shaders compile: until they compile, a component of it gets no scene proxy and
+draws nothing (a flipbook's first shot, posed only after the wait, once drew nothing). Seeking one
+component to each time (its age update mode ``DESIRED_AGE``) did not put
 its particles at the age asked: a VAT showed frames later than its times, drifting from shot to
 shot. Resetting one component between shots left the last shot's particle drawn beside the new.
 The camera is orthographic, on the view's direction at twice the radius from the centre, seeing
@@ -398,6 +401,9 @@ class Shots:
         self.queue = [(kind, index) for kind in kinds for index in range(len(self.times))]
         self.masking, self.pending, self.files = False, None, {}
         self.ready_at = time.monotonic() + wait
+        if self.times:
+            # Niagara precaches the system's PSOs as a component of it first appears: during the wait.
+            self.pose(self.times[0])
         # The -ExecutePythonScript runner quits the editor on the tick after the script returns,
         # unless it is kept alive; done() lets it quit.
         unreal.EditorPythonScripting.set_keep_python_script_alive(True)

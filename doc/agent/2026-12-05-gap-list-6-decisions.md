@@ -398,7 +398,7 @@ Findings:
   - The component keeps the simulation protected (`VehicleSimulationPT`, with no getter). The plugin reaches it through a pointer to the member, formed in a derived class.
   - `BlenderAgent.Vehicle.Apply` reads the simulated wheels in a game world, the only place Chaos makes vehicles.
   - A game's own subclass of `UAgentVehicleWheel` (for steering or brakes) is kept, and so is a setup's offset.
-- **The centre of mass override is in the root body's frame.** Chaos applies `CenterOfMassOverride` as the local centre of mass of the body it moves: the root body of the skeletal mesh (`FindRootBodyIndex`, the first bone in bone order with a body). The file's centre of mass is in the mesh's component space, so `ApplyTo` moves it into that bone's rest frame.
+- **The centre of mass override is in the root body's frame.** Chaos applies `CenterOfMassOverride` as the local centre of mass of the body it moves: the root body of the skeletal mesh (`FindRootBodyIndex`, the first bone in bone order with a body). The file's centre of mass is in the mesh's component space, so `ApplyTo` moves it into that bone's rest frame. The frame is the bone's place and turn, not its scale (the Phase D review): Chaos moves bodies unscaled, and Unreal's import scales a Blender rig's root 100 times, so dividing by the bone's scale put a car's mass near its floor.
 - **Chaos drives along +X.** A vehicle moves along its component's +X.
   - `vehicle.rig`'s default forward, Blender's -Y, is Unreal's +Y: such a car would drive sideways.
   - `ApplyTo` sets it up all the same and warns. The check's car is rigged facing +X.
@@ -408,3 +408,8 @@ Findings:
   - `NonInstanced` is deprecated since 5.5, so the stubs are `InstancedPerActor`.
   - `UGameplayAbility::ActivateAbility` runs a Blueprint subclass's `ActivateAbility` event only if no C++ class overrides it. The stubs therefore hand over to it themselves, once a target is found, with `LastTarget` set.
 - **Gap list 5 wrote no district gameplay export.** The gameplay check makes one: the district's middle block, as Task 162 builds it.
+
+### Task 166: Phase D closed
+
+- **Niagara draws nothing until its PSOs compile.** `UNiagaraComponent::CreateSceneProxy` returns no proxy while the system's pipeline states are still compiling (`r.PSOPrecache.ProxyCreationStrategy` 1, the default; the variable is read-only, set only at startup). Precaching starts when a component of the system first appears. So the first component spawned after a system is made can be invisible for a few slow frames. `fx_ue.Shots` therefore poses the system once at the start of its wait for shaders.
+- **UBT can crash in UBA's trace.** One plugin build of the run segfaulted (exit code 139) in `libUbaHost.so` `Trace_TaskEnd`, on a .NET thread-pool worker. The build keeps UBA; `-NoUBA` (`BuildConfiguration.bAllowUBAExecutor`) turns it off should the crash recur.

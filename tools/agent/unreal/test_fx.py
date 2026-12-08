@@ -17,6 +17,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import types
 import unittest
 import urllib.request
 import zlib
@@ -589,6 +590,52 @@ class BuildRunTest(unittest.TestCase):
         self.assertIs(again["passed"], False)
         self.assertEqual(failed(again), ["silhouette.1"])
         self.assertLess(again["silhouettes"][1]["iou"], fx.VAT_IOU)
+
+
+def fx_ue_with(fake: Any) -> types.SimpleNamespace:
+    """``fx_ue.py``'s functions and classes, defined with ``fake`` as its ``unreal``."""
+    path = Path(__file__).resolve().parent / "fx_ue.py"
+    source = path.read_text(encoding="utf-8")
+    namespace: dict[str, Any] = {"__name__": "fx_ue", "__file__": str(path)}
+    with mock.patch.dict(sys.modules, {"unreal": fake}):
+        exec(compile(source[:source.index('\n_out = argument("out")')], str(path), "exec"), namespace)  # noqa: S102 (this checkout's fx_ue.py)
+    return types.SimpleNamespace(**namespace)
+
+
+class ShotsTest(unittest.TestCase):
+    def test_shots_pose_the_system_during_the_wait(self) -> None:
+        """``Shots`` poses the system once as it starts, so Niagara precaches the system's pipeline
+        states while the shaders compile: a component whose PSOs still compile gets no scene proxy
+        and draws nothing. Nothing else happens in the wait; the first shot poses afresh."""
+        posed: list[float] = []
+        shot: list[str] = []
+
+        def keep_alive(_alive: bool) -> None:
+            pass
+
+        def on_tick(_tick: object) -> str:
+            return "handle"
+
+        def screenshot(_width: int, _height: int, file: str, _lens: object, *, delay: float) -> None:
+            self.assertGreater(delay, 0.0)
+            shot.append(Path(file).name)
+
+        fake: Any = types.ModuleType("unreal")
+        fake.EditorPythonScripting = types.SimpleNamespace(set_keep_python_script_alive=keep_alive)
+        fake.register_slate_post_tick_callback = on_tick
+        fake.AutomationLibrary = types.SimpleNamespace(take_high_res_screenshot=screenshot)
+        fx_ue = fx_ue_with(fake)
+        clock = [100.0]
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(fx_ue.time, "monotonic", lambda: clock[0]):
+            shots = fx_ue.Shots(posed.append, "lens", [0.05, 0.15], None, {}, folder, 64, 90.0,
+                                str(Path(folder) / "fx.json"))
+            self.assertEqual(posed, [0.05])
+            shots.step()
+            self.assertEqual((posed, shot), ([0.05], []))
+            clock[0] = 190.0
+            shots.step()
+        self.assertEqual(posed, [0.05, 0.05])
+        self.assertEqual(shot, ["lit_00.png"])
 
 
 if __name__ == "__main__":

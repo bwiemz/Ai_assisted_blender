@@ -316,7 +316,8 @@ FVector UAgentVehicleData::InRootBodyFrame(const USkeletalMeshComponent* Mesh, c
 	{
 		return Point;
 	}
-	return FAnimationRuntime::GetComponentSpaceTransformRefPose(Skeleton, Bone).InverseTransformPosition(Point);
+	// Chaos moves the body unscaled (a Blender rig's bones carry Unreal's import scale of 100): its place and turn.
+	return FAnimationRuntime::GetComponentSpaceTransformRefPose(Skeleton, Bone).InverseTransformPositionNoScale(Point);
 }
 
 void UAgentVehicleWheel::Init(UChaosWheeledVehicleMovementComponent* InVehicleSim, int32 InWheelIndex)

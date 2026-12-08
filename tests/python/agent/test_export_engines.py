@@ -1206,12 +1206,33 @@ class ExportEnginesTest(unittest.TestCase):
     def test_ue_script_makes_the_post_process_blueprint(self) -> None:
         """With springs and BlenderAgent's plugin, the script has AgentAnimGraphLibrary make
         ABP_<name>_Post with the springs, sets it as the mesh's post-process Anim Blueprint (the
-        plugin does) and saves it; nothing without springs or the plugin; a refusal is an error."""
+        plugin does) and saves it; nothing without springs or the plugin; a refusal is an error.
+        Another Anim Blueprint that uses the springs (a Spring Bones node wired by hand, gap list
+        5's way) is named in a warning: with the post-process one the springs would run twice."""
         manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
         text = (self.folder / "ue" / manifest["script"]).read_text()
         made: list[tuple[object, object]] = []
         saved: list[object] = []
         said: dict[str, list[str]] = {"log": [], "log_warning": [], "log_error": []}
+
+        class Asset:
+            def __init__(self, package: str) -> None:
+                self.package: str = package
+
+            def get_path_name(self) -> str:
+                return f"{self.package}.{self.package.rsplit('/', 1)[1]}"
+
+        post, springs_asset = Asset("/Game/Hero/ABP_Hero_Post"), Asset("/Game/Hero/DA_Hero_Springs")
+        referencers: dict[str, list[str]] = {springs_asset.package: [post.package]}
+        classes = {post.package: "AnimBlueprint", "/Game/Hero/ABP_Hero": "AnimBlueprint",
+                   "/Game/Hero/BP_Hero": "Blueprint"}
+
+        class Registry:
+            def get_referencers(self, package: object, _options: object) -> list[str] | None:
+                return referencers.get(str(package))  # None, as Unreal's Python gives, when there are none
+
+            def get_assets_by_package_name(self, package: object) -> list[object]:
+                return [SimpleNamespace(asset_class_path=SimpleNamespace(asset_name=classes[str(package)]))]
 
         class Library:
             refuses: bool = False
@@ -1219,13 +1240,15 @@ class ExportEnginesTest(unittest.TestCase):
             @classmethod
             def make_post_process_blueprint(cls, mesh: object, springs: object) -> object:
                 made.append((mesh, springs))
-                return None if cls.refuses else "ABP_Hero_Post"
+                return None if cls.refuses else post
 
-        def run(*, plugin: bool, springs: object = "DA_Hero_Springs") -> object:
+        def run(*, plugin: bool, springs: object = springs_asset) -> object:
             for kept in said.values():
                 kept.clear()
-            scope = script_functions(text, "make_post_process")
+            scope = script_functions(text, "make_post_process", "springs_elsewhere")
             unreal = SimpleNamespace(EditorAssetLibrary=SimpleNamespace(save_loaded_asset=saved.append),
+                                     AssetRegistryHelpers=SimpleNamespace(get_asset_registry=Registry),
+                                     AssetRegistryDependencyOptions=SimpleNamespace,
                                      log=said["log"].append, log_warning=said["log_warning"].append,
                                      log_error=said["log_error"].append)
             if plugin:
@@ -1233,9 +1256,18 @@ class ExportEnginesTest(unittest.TestCase):
             scope.update(unreal=unreal, MANIFEST={"name": "Hero"})
             return scope["make_post_process"]("SK_Hero", springs)
 
-        self.assertEqual(run(plugin=True), "ABP_Hero_Post")
-        self.assertEqual(made, [("SK_Hero", "DA_Hero_Springs")])
-        self.assertEqual(saved, ["ABP_Hero_Post", "SK_Hero"])
+        self.assertIs(run(plugin=True), post)
+        self.assertEqual(made, [("SK_Hero", springs_asset)])
+        self.assertEqual(saved, [post, "SK_Hero"])
+        self.assertEqual(said["log_warning"], [])
+        referencers[springs_asset.package] = [post.package, "/Game/Hero/ABP_Hero", "/Game/Hero/BP_Hero"]
+        self.assertIs(run(plugin=True), post)
+        self.assertEqual(len(said["log_warning"]), 1, said["log_warning"])
+        self.assertIn("/Game/Hero/ABP_Hero ", said["log_warning"][0])
+        self.assertIn("twice", said["log_warning"][0])
+        self.assertNotIn("/Game/Hero/BP_Hero", said["log_warning"][0])  # a Blueprint, not an Anim Blueprint
+        referencers[springs_asset.package] = [post.package]
+        _ = made.pop()  # the second run's: the checks below count the first
         self.assertIsNone(run(plugin=True, springs=None))
         self.assertIsNone(run(plugin=False))  # import_springs has said the plugin is missing
         self.assertEqual((len(made), said["log_warning"], said["log_error"]), (1, [], []))

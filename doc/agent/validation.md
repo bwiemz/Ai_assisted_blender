@@ -2769,3 +2769,68 @@ The first run to pass, on 2026-12-07, passed every step:
 | `car_vehicle.json` | 4 wheels (radius 33 cm), forward +X, 1405.4 kg | `AgentVehicleData`, the same; after `ApplyTo` 4 `AgentVehicleWheel` setups on `wheel_FL` to `wheel_RR`, mass 1405.4456 (a float), the centre of mass override on at (0, 0, 88.19) |
 
 An earlier run on the same day stopped at the car: `WheeledVehiclePawn` is abstract and cannot be spawned. The check now makes a Blueprint of it, as a game makes its car.
+
+## Phase D closed: every check, alone (Task 166)
+
+```bash
+python3 tools/agent/validate_gap6_ue.py --only perf --only roundtrip --only cloth --only anim --only fx \
+    --only world --only pcg --only lighting --only gameplay --out ~/BlenderAgent/bench-out/gap6_ue_phaseD
+```
+
+Every Phase D check ran in one validation, on 2026-12-07, alone on the machine. The checks cover:
+
+- performance budgets;
+- the exact physics asset;
+- cloth and the springs' post-process Anim Blueprint;
+- IK rigs, retargeting and the Control Rig;
+- the locomotion Anim Blueprint and motion matching;
+- Niagara;
+- the landscape, World Partition and HLOD;
+- PCG;
+- the toon rigs;
+- gameplay.
+
+The run took 1538 s (25.6 min). 33 of its 35 steps passed. No engine file and no Blender config file was written.
+
+| Check | Steps (seconds) | Result |
+|---|---|---|
+| perf | export 0.7, lyra **failed** 7.2, kit 25.6 | lyra: the plugin build crashed (see below). The kit wall (T2): 2 draw calls (limit 4), 0.13 MB of textures (limit 32), 710 pixel instructions against 300, recorded (the toon master's, Task 156) |
+| roundtrip | build 5.6, tests 14.8, lyra 44.7 | SK_Lyra's physics asset: 12 bodies and 11 joints, as the manifest says |
+| cloth | build 5.9, tests 16.0, lyra 57.8 | 34,139 cloth points, 3,561 free, in one section; `ABP_Lyra_Post` runs the springs; the hair tips moved 7.6 to 84.7 cm in 2 s of the slash, as in Task 158 |
+| anim | export 2.7, build 6.0, tests 17.6, setup 31.9 | all 34 checks: the clips retargeted (pelvis paths within 2e-6), the Control Rig's IK within 5e-7 cm, the locomotion states and transitions, 149 poses matched |
+| fx | build 6.0, tests 15.5, export 147.4, vat (in the export), trail 138.4, flipbook **failed** 144.8, smear 36.8 | VAT IoU 0.9966, 0.9961, 0.9970; the flipbook's first shot drew nothing (see below) |
+| world | build 8.2, tests 21.3, export 3.3, world 112.8 | the District level: 505 × 505 landscape, heights and layers as exported, 19 placements, both HLOD layers built |
+| pcg | build 8.5, tests 16.3, export 1.2, pcg 35.5 | all three graphs generated their planned meshes |
+| lighting | post_outline 24.7, then three gym runs (about 9 min) | `M_AgentPostOutline` 46 instructions. IoU at least 0.979 under every rig. toon_day's shares within 0.031 of Blender's; dusk's 0.20 to 0.34 (its shadow and ink) and interior's within 0.056, recorded |
+| gameplay | build 8.1, tests 18.7, export 5.3, gameplay 14.3 | 22 of 22 plugin tests; the district's 1706 ledges, 730 vaults and 19 grapple points read back; 12 of 12 queries answered as the file answers them |
+
+### What the run found and what changed
+
+**The flipbook's first shot drew nothing.** Task 161's two runs drew 4818 and 4816 pixels there, at 0.056 s. 5.9's Niagara gives a component no scene proxy while its system's pipeline states (PSOs) still compile (`UNiagaraComponent::CreateSceneProxy`, under `r.PSOPrecache.ProxyCreationStrategy` 1).
+
+The PSOs began compiling only when the first shot posed the system, after the 90 s wait for shaders. That shot's frames ran at 0.27 s each, against 0.025 s for the later shots, and the screenshot came before the PSOs were ready. Earlier runs had won that race.
+
+`fx_ue.Shots` now poses the system once as it starts, so the PSOs compile during the wait (`test_fx` `ShotsTest`).
+
+**perf.lyra's plugin build crashed (exit code 139).** UnrealBuildTool's dotnet segfaulted inside Unreal Build Accelerator's own trace code (`libUbaHost.so`, `Trace_TaskEnd`, on a .NET thread-pool worker). The plugin was already up to date. Every other build of the run, and of the gap list, succeeded.
+
+The build keeps UBA. If the crash comes back, `build_command` can pass `-NoUBA` (5.9's UBT takes it), which builds with the Parallel executor instead.
+
+**The phase review's four fixes, made before the re-run:**
+
+- **The vehicle's centre of mass.** It went into the root body's frame with the bone's scale. Unreal's import scales a Blender rig's root 100 times, so the mass sat near the floor. The frame is now the bone's place and turn, unscaled, as Chaos moves the body (`Vehicle.Apply`, a root scaled 100).
+- **Gap list 5's combat and roundtrip cases.** They required exactly their 8 plugin tests, so the later tests failed them. They now require theirs to run, and every test that ran to pass.
+- **`roundtrip.run` and the GPU.** It ran Unreal without holding the GPU. It holds it now, and first asks the critic to unload. The lock is re-entrant within a thread, so a check that holds it already goes straight on.
+- **Springs running twice.** Springs wired by hand into a user's own Anim Blueprint ran twice beside the post-process one. The import script now names each such Anim Blueprint in a warning, found through the asset registry.
+
+### The re-run
+
+perf, roundtrip, cloth, fx and gameplay ran again after the fixes, alone. All 20 steps passed, in 775 s. No engine file and no Blender config file was written.
+
+| Step | Result |
+|---|---|
+| perf.lyra (54.7 s) | T1 skeletal: 3 LODs (68,404, 34,202 and 17,100 triangles), 2 draw calls (limit 8), 8.0 MB of textures (limit 64), no Nanite; 710 pixel instructions against 400, recorded |
+| fx.flipbook (132.0 s) | shots 4824, 36115 and 70080 pixels at 0.056, 0.167 and 0.278 s |
+| fx.vat, fx.trail | VAT IoU 0.9966, 0.9960, 0.9968; trail shots 20263 to 20659 pixels |
+| roundtrip.lyra, cloth.lyra | as in the first run; `roundtrip.run` held the GPU inside the checks that hold it, and the springs check named no other Anim Blueprint |
+| gameplay | 22 of 22 plugin tests, the scaled-root centre of mass among them; every query and the car as in the first run |

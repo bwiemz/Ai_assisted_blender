@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -87,6 +88,37 @@ class OutsideBlenderTest(unittest.TestCase):
                 child.wait(5.0)
             if child.stdout is not None:
                 child.stdout.close()
+
+
+    def test_gpu_lock_is_reentrant_in_its_thread(self) -> None:
+        """A holder taking the GPU again (an Unreal run inside a check that holds it) goes straight
+        on and keeps the outer record; another thread still waits for it."""
+        with gpu.lock("outer", timeout=1.0):
+            start = time.monotonic()
+            with gpu.lock("inner", timeout=0.5):
+                holder = gpu.holder()
+                assert holder is not None
+                self.assertEqual(holder["owner"], "outer")
+            self.assertLess(time.monotonic() - start, 0.5)
+            holder = gpu.holder()
+            assert holder is not None
+            self.assertEqual(holder["owner"], "outer")  # the inner block left the outer's hold
+            waited: list[BaseException] = []
+
+            def other() -> None:
+                try:
+                    with gpu.lock("other", timeout=0.3):
+                        pass
+                except TimeoutError as error:
+                    waited.append(error)
+
+            thread = threading.Thread(target=other)
+            thread.start()
+            thread.join(5.0)
+            self.assertEqual(len(waited), 1)
+        self.assertIsNone(gpu.holder())
+        with gpu.lock("after", timeout=0.5):  # released for good, the depth back to none
+            pass
 
 
 if __name__ == "__main__":

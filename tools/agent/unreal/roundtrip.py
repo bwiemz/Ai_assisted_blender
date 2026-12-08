@@ -70,10 +70,14 @@ from pathlib import Path
 from typing import Any, cast
 
 HERE = Path(__file__).resolve().parent
+MODULES = HERE.parents[2] / "scripts" / "modules"
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+if str(MODULES) not in sys.path:  # agent_labels, when Blender's own modules do not have it first
+    sys.path.append(str(MODULES))
 
 import ue  # beside this file
+from agent_labels import gpu  # scripts/modules
 
 __all__ = ("DEFAULT_PROJECT", "ROUNDTRIP_FILE", "compare", "expected", "run", "slot_key")
 
@@ -799,7 +803,9 @@ def run(manifest_path: str, *, project: Path | None = None, render: bool = False
     the readback and pictures beside the manifest as they were.
 
     A toon export runs with a renderer (offscreen), as its masters compile only with one; when
-    the project lacks them, the run builds them first (``build_toon_master.py``).
+    the project lacks them, the run builds them first (``build_toon_master.py``). The run holds
+    the GPU (``agent_labels.gpu.lock("unreal")``) for the build and the editor, first asking the
+    critic worker to unload, as ``gym.run`` does.
 
     :param project: The Unreal project's folder; None: ``DEFAULT_PROJECT``.
     :param render: Also take a front screenshot (HighResShot, after the shaders compile) and,
@@ -820,6 +826,16 @@ def run(manifest_path: str, *, project: Path | None = None, render: bool = False
     want = expected(manifest_path)
     path = Path(manifest_path).expanduser().resolve()
     manifest = _read(path.parent, path.name, "the manifest")
+    with gpu.lock("unreal"):
+        import gym  # beside this file; imported here, as gym imports this module
+
+        gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (the gym's courtesy to the critic, the same worker)
+        return _run(manifest, path, want, project, render)
+
+
+def _run(manifest: dict[str, Any], path: Path, want: dict[str, Any], project: Path | None,
+         render: bool) -> dict[str, Any]:
+    """``run``'s build, editor run and verdict, the GPU held."""
     folder = path.parent
     project_file = ue.make_project(Path(project or DEFAULT_PROJECT).expanduser(), plugins=(PLUGIN,))
     _build(project_file)

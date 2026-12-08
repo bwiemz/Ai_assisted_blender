@@ -15,6 +15,7 @@ import fcntl
 import json
 import os
 import sys
+import threading
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -26,6 +27,8 @@ from .store import labels_dir
 __all__ = ("holder", "lock")
 
 _POLL = 0.05
+#: How deep this thread's holds go (``depth``): 0 or absent when it holds no lock.
+_held = threading.local()
 
 
 def _path() -> str:
@@ -60,12 +63,23 @@ def lock(owner: str, *, timeout: float = 3600.0) -> Generator[None]:
     """
     Hold the GPU for the ``with`` block, waiting for another holder to finish.
 
+    A thread that holds it already (an Unreal run inside a check that holds it) goes straight on,
+    and the record stays the outer holder's; another thread, or process, waits.
+
     :param owner: Who holds it (``unreal``, ``critic``, …), recorded for :func:`holder`.
     :param timeout: Seconds to wait before giving up.
     :raises TimeoutError: When the GPU stays taken for ``timeout`` seconds; the message names the
         holder.
     """
     _check(owner, timeout)
+    depth = cast(int, getattr(_held, "depth", 0))
+    if depth:
+        _held.depth = depth + 1
+        try:
+            yield
+        finally:
+            _held.depth = depth
+        return
     fd = os.open(_path(), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         deadline = time.monotonic() + timeout
@@ -80,9 +94,11 @@ def lock(owner: str, *, timeout: float = 3600.0) -> Generator[None]:
         record = {"owner": owner, "pid": os.getpid(), "since": datetime.now(UTC).isoformat(timespec="seconds")}
         os.ftruncate(fd, 0)
         os.pwrite(fd, json.dumps(record).encode("utf-8"), 0)
+        _held.depth = 1
         try:
             yield
         finally:
+            _held.depth = 0
             os.ftruncate(fd, 0)
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:

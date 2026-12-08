@@ -673,7 +673,27 @@ def make_post_process(mesh, springs):
     unreal.EditorAssetLibrary.save_loaded_asset(mesh)
     unreal.log("%s: the springs run in the mesh's post-process Anim Blueprint ABP_%s_Post"
                % (MANIFEST["name"], MANIFEST["name"]))
+    for other in springs_elsewhere(springs, blueprint):
+        unreal.log_warning("%s: %s also runs these springs (a Spring Bones node wired by hand, gap list 5's way): "
+                           "with ABP_%s_Post they run twice, so take the node out of %s"
+                           % (MANIFEST["name"], other, MANIFEST["name"], other))
     return blueprint
+
+
+def springs_elsewhere(springs, blueprint):
+    """The packages of the Anim Blueprints besides ``blueprint`` that reference ``springs`` (a
+    Spring Bones node wired by hand, gap list 5's way), sorted: with the post-process Anim
+    Blueprint they would run the springs twice."""
+    registry = unreal.AssetRegistryHelpers.get_asset_registry()
+    own = blueprint.get_path_name().split(".")[0]
+    found = []
+    package = springs.get_path_name().split(".")[0]
+    for name in registry.get_referencers(package, unreal.AssetRegistryDependencyOptions()) or []:
+        name = str(name)
+        if name != own and any(str(data.asset_class_path.asset_name) == "AnimBlueprint"
+                               for data in registry.get_assets_by_package_name(name) or []):
+            found.append(name)
+    return sorted(found)
 
 
 def apply_cloth(mesh):

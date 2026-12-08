@@ -18,6 +18,7 @@
 #include "Misc/Paths.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
+#include "ReferenceSkeleton.h"
 #include "Tests/AutomationCommon.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -221,6 +222,26 @@ bool FAgentVehicleApplyTest::RunTest(const FString& Parameters)
 		FVector(0.0, 5.0, -90.0));
 	TestEqual(TEXT("no mesh: as given"), UAgentVehicleData::InRootBodyFrame(nullptr, FVector(1.0, 2.0, 3.0)),
 		FVector(1.0, 2.0, 3.0));
+	// Unreal's import scales a Blender rig 100 times on its root bone (a UE5 export without unit bones): hair_01 is
+	// then 1.5 units up a root scaled 100, still 150 cm up. Chaos moves the body unscaled: the frame is the bone's
+	// place and turn, not its scale.
+	USkeletalMesh* ScaledMesh = AgentTest::MakeSkinnedMesh(TEXT("AgentVehicleTestScaled"));
+	if (!TestNotNull(TEXT("a mesh to scale"), ScaledMesh))
+	{
+		return false;
+	}
+	{
+		FReferenceSkeletonModifier Rescaled(ScaledMesh->GetRefSkeleton(), ScaledMesh->GetSkeleton());
+		Rescaled.UpdateRefPoseTransform(ScaledMesh->GetRefSkeleton().FindBoneIndex(TEXT("root")),
+			FTransform(FQuat::Identity, FVector::ZeroVector, FVector(100.0)));
+		Rescaled.UpdateRefPoseTransform(ScaledMesh->GetRefSkeleton().FindBoneIndex(TEXT("hair_01")),
+			FTransform(FVector(0.0, 0.0, 1.5)));
+	}
+	ScaledMesh->SetPhysicsAsset(Physics);
+	USkeletalMeshComponent* ScaledBody = NewObject<USkeletalMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
+	ScaledBody->SetSkeletalMeshAsset(ScaledMesh);
+	TestEqual(TEXT("in hair_01's frame, unscaled, under a root scaled 100"),
+		UAgentVehicleData::InRootBodyFrame(ScaledBody, FVector(0.0, 5.0, 60.0)), FVector(0.0, 5.0, -90.0));
 	Component->UpdatedComponent = Moved;
 	Component->UpdatedPrimitive = Moved;
 	TestTrue(TEXT("applied to a vehicle with a mesh"), Data->ApplyTo(Component));

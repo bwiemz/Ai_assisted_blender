@@ -11,11 +11,14 @@ no Blender or Unreal. Run with any Python 3.11+ that has numpy::
 
 import copy
 import re
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import numpy as np
+import validate_gap5_ue as gap5  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
 from validate_gap5_ue import Step  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
 from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
     ANIM_ACTION,
@@ -49,6 +52,7 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     judge_ragdoll,
     judge_smear,
     judge_world,
+    ue,  # pyright: ignore[reportPrivateLocalImportUsage] (as anim)
 )
 
 
@@ -897,6 +901,40 @@ class PluginTestsTest(unittest.TestCase):
                                            source.read_text(encoding="utf-8"))}
         self.assertTrue(declared)
         self.assertEqual(sorted(PLUGIN_TESTS), sorted(declared))
+
+    def test_gap5_cases_take_the_later_tests(self) -> None:
+        """Gap list 5's combat and roundtrip cases run every test the plugin declares: the later gap
+        lists' tests, running and passing beside theirs, fail neither; one of theirs missing does."""
+        folder = Path(tempfile.mkdtemp())
+        log = folder / "tests.log"
+        _ = log.write_text("", encoding="utf-8")
+        every = {f"BlenderAgent.{name}": "Success" for name in PLUGIN_TESTS}
+        past = RuntimeError("past the tests")
+
+        def onward(*_args: object, **_kwargs: object) -> None:
+            raise past
+
+        def run(case: str, results: dict[str, str]) -> list[Step]:
+            with mock.patch.object(ue, "make_project", return_value=folder / "P.uproject"), \
+                    mock.patch.object(ue, "build_plugins", return_value=ue.UERun(0, log, [], [], 1.0)), \
+                    mock.patch.object(ue, "run_automation", return_value=ue.UERun(0, log, [], [], 1.0)), \
+                    mock.patch.object(ue, "automation_results", return_value=results), \
+                    mock.patch.object(gap5, "export_combat", return_value={"script": "import_Hero.py"}), \
+                    mock.patch.object(ue, "run_script", onward), mock.patch.object(gap5, "roundtrip_case", onward):
+                return gap5.combat(folder, folder / "P", False) if case == "combat" else \
+                    gap5.roundtrip(folder, folder / "P", False)
+
+        for case in ("combat", "roundtrip"):
+            with self.subTest(case=case):
+                with self.assertRaises(RuntimeError) as raised:  # on to the case's own steps
+                    _ = run(case, every)
+                self.assertIs(raised.exception, past)
+                missing = {name: result for name, result in every.items() if name != "BlenderAgent.Montage.Sections"}
+                problems = [p for step in run(case, missing) for p in step.problems]
+                self.assertTrue(any("Montage.Sections" in p for p in problems), problems)
+                failing = {**every, "BlenderAgent.Gameplay.Query": "Fail"}
+                problems = [p for step in run(case, failing) for p in step.problems]
+                self.assertTrue(any("Gameplay.Query" in p for p in problems), problems)
 
 
 class AnimChecksTest(unittest.TestCase):

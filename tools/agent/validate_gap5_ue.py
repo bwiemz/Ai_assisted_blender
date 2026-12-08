@@ -653,9 +653,12 @@ SPRING_TESTS = "BlenderAgent.Springs"
 SPRING_TEST_NAMES = ("Settle", "Collide", "Pose", "Json", "Import")
 
 
-def build_and_test(project: Path, tests: str, names: Sequence[str]) -> tuple[list[Step], Path | None]:
+def build_and_test(project: Path, tests: str, names: Sequence[str], *,
+                   exact: bool = True) -> tuple[list[Step], Path | None]:
     """Make the project with the plugin, build it, then run its automation tests whose names start
-    with ``tests`` (no renderer): the steps, and the project when every test ran and passed."""
+    with ``tests`` (no renderer): the steps, and the project when every test ran and passed. With
+    ``exact``, the tests that ran must be ``names``; without, they must include them (the plugin's
+    later tests, which run beside them, must pass as well)."""
     project_file = ue.make_project(project, plugins=(PLUGIN,))
     steps = [Step("build")]
     try:
@@ -678,7 +681,10 @@ def build_and_test(project: Path, tests: str, names: Sequence[str]) -> tuple[lis
     step.found.update({"log": str(run.log), "returncode": run.returncode, "ue_seconds": round(run.seconds, 1),
                        "results": results, "tips": [line.strip() for line in lines if "cm apart" in line][:4]})
     expected = {f"{tests}.{name}" for name in names}
-    _ = step.need(set(results) == expected, f"tests that ran: {sorted(results)}, not {sorted(expected)}")
+    if exact:
+        _ = step.need(set(results) == expected, f"tests that ran: {sorted(results)}, not {sorted(expected)}")
+    else:
+        _ = step.need(expected <= set(results), f"tests that did not run: {sorted(expected - set(results))}")
     failed = sorted(name for name, result in results.items() if result != "Success")
     _ = step.need(not failed, f"failed: {failed} (see {run.log})")
     _ = step.need(run.returncode == 0, f"Unreal exited with {run.returncode} (log {run.log})")
@@ -781,7 +787,8 @@ def combat(out: Path, project: Path, render: bool) -> list[Step]:
     step.end()
     if exported is None:
         return [step]
-    built, project_file = build_and_test(project, "BlenderAgent", PLUGIN_TEST_NAMES)
+    # The plugin's later gap lists' tests run beside these, and must pass too.
+    built, project_file = build_and_test(project, "BlenderAgent", PLUGIN_TEST_NAMES, exact=False)
     steps = [step, *built]
     if project_file is None:
         return steps
@@ -1118,7 +1125,8 @@ def roundtrip(out: Path, project: Path, render: bool) -> list[Step]:
     del render  # The character's sheet is the case's own output; the verdict reads no pixels.
     folder = out / "roundtrip"
     folder.mkdir(parents=True, exist_ok=True)
-    steps, project_file = build_and_test(project, "BlenderAgent", PLUGIN_TEST_NAMES)
+    # The plugin's later gap lists' tests run beside these, and must pass too.
+    steps, project_file = build_and_test(project, "BlenderAgent", PLUGIN_TEST_NAMES, exact=False)
     if project_file is None:
         return steps
     for case in ("prop", "character"):

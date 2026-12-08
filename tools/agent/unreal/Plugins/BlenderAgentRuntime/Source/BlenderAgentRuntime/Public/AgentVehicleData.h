@@ -117,8 +117,9 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|Vehicle")
 	bool ApplyTo(UChaosWheeledVehicleMovementComponent* Component) const;
 
-	/** Point (component space) in the rest frame of Mesh's root physics body; Point itself when Mesh is null or has
-	 * no skeletal mesh, physics asset or body. */
+	/** Point (component space) in the rest frame of Mesh's root physics body: its bone's place and turn at rest,
+	 * not its scale (Chaos moves bodies unscaled; Unreal's import scales a Blender rig's bones 100 times). Point
+	 * itself when Mesh is null or has no skeletal mesh, physics asset or body. */
 	static FVector InRootBodyFrame(const USkeletalMeshComponent* Mesh, const FVector& Point);
 };
 
