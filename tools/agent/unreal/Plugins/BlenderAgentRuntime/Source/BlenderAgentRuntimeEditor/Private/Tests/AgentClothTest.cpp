@@ -336,7 +336,13 @@ bool FAgentClothFailTest::RunTest(const FString& Parameters)
 	{
 		const FString Kind = Failure == EFailure::Factory ? TEXT("no clothing made") : TEXT("the bind refused");
 		AgentClothTesting::NextFailure = Failure;
-		TestFalse(FString::Printf(TEXT("%s: refused"), *Kind), MakeSkirtAgain(Mesh, TEXT("coat")));
+		{
+			// The places as this library leaves them, before Unreal's mesh build binds every clothing asset anew (held
+			// off by this outer scope): the hair's section, after the skirt's place, names the hair again.
+			FScopedSkeletalMeshPostEditChange Unbuilt(Mesh);
+			TestFalse(FString::Printf(TEXT("%s: refused"), *Kind), MakeSkirtAgain(Mesh, TEXT("coat")));
+			ExpectNamed(*this, *Mesh, Kind + TEXT(" (before the build)"), 2);
+		}
 		TestTrue(FString::Printf(TEXT("%s: met"), *Kind), AgentClothTesting::NextFailure == EFailure::None);
 		TestTrue(FString::Printf(TEXT("%s: the same clothing assets, in the same places"), *Kind),
 			Mesh->GetMeshClothingAssets() == Listed);
@@ -359,7 +365,11 @@ bool FAgentClothFailTest::RunTest(const FString& Parameters)
 	}
 
 	// Asked again with nothing failing: made, nothing the failures left in its way.
-	TestTrue(TEXT("made after the failures"), MakeSkirtAgain(Mesh, TEXT("coat")));
+	{
+		FScopedSkeletalMeshPostEditChange Unbuilt(Mesh);
+		TestTrue(TEXT("made after the failures"), MakeSkirtAgain(Mesh, TEXT("coat")));
+		ExpectNamed(*this, *Mesh, TEXT("made (before the build)"), 2);
+	}
 	TestEqual(TEXT("clothing assets the mesh holds then"), Held(*Mesh), 2);
 	const TArray<FAgentClothReadback> Made = UAgentReadbackLibrary::GetCloth(Mesh);
 	const FAgentClothReadback* Skirt =

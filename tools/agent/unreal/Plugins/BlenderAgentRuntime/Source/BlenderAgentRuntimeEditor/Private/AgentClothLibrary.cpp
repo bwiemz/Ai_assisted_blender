@@ -261,8 +261,9 @@ void RestoreCloth(USkeletalMesh& Mesh, int32 Lod, int32 Section, const FRemovedC
 	{
 		const bool bNameFree = StaticFindObjectFast(nullptr, &Mesh, Removed.Name) == nullptr;
 		Removed.Asset->Rename(bNameFree ? *Removed.Name.ToString() : nullptr, &Mesh);
+		// RemoveCloth moved the places after it down one, to Place and on: those move back up.
+		MoveClothPlaces(Mesh, Removed.Place, 1);
 		Mesh.GetMeshClothingAssets().Insert(Removed.Asset, Removed.Place);
-		MoveClothPlaces(Mesh, Removed.Place + 1, 1);
 	}
 	FString Error;
 	if (!FSkeletalMeshClothingSystemUtilities::AssignClothingToSection(&Mesh, Removed.Asset, Lod, Section, Removed.AssetLod,
