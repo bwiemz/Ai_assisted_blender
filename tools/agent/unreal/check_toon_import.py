@@ -223,7 +223,10 @@ class Shots:
         self.taken_at = time.monotonic()
 
     def tick(self, _delta):
-        """Each editor tick: ``step``; if it raises, the error reported and the run finished."""
+        """Each editor tick until finished: ``step``; if it raises, the error reported and the run
+        finished."""
+        if self.handle is None:  # done: a tick Unreal has not let go of yet
+            return
         try:
             self.step()
         except Exception as ex:  # noqa: BLE001 (a tick that raises must still report and quit the editor)
@@ -261,9 +264,13 @@ class Shots:
             self.finish()
 
     def finish(self):
-        """The tick unregistered and the editor let quit."""
-        unreal.unregister_slate_post_tick_callback(self.handle)
-        unreal.EditorPythonScripting.set_keep_python_script_alive(False)
+        """The tick unregistered and the editor let quit, whatever unregistering raised."""
+        handle, self.handle = self.handle, None
+        try:
+            if handle is not None:
+                unreal.unregister_slate_post_tick_callback(handle)
+        finally:
+            unreal.EditorPythonScripting.set_keep_python_script_alive(False)
 
 
 def main():

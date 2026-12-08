@@ -33,10 +33,15 @@ springs); ``cloth`` (skeletal: each clothing asset's ``name``, ``lod``, ``sectio
 ``vertices``, its masks and Chaos settings, ``read_cloth``'s); ``post_process`` (with springs:
 ``blueprint``, ``animation``, ``motion``, ``read_post_process``'); ``render`` (``file``, ``error``). A failure writes ``error`` instead, and raises: the
 runner quits with exit code 1.
+
+Reports through ``AGENT_UE {json}`` log lines (``ue.results``): ``roundtrip`` (ok once the readback
+is written, False with the failure's ``error``) and, with ``shot``, ``render`` (``file``, ``error``;
+ok unless the screenshot failed).
 """
 
 # pyright: basic
 
+import contextlib
 import json
 import math
 import os
@@ -431,7 +436,9 @@ class Shot:
         return camera
 
     def tick(self, _delta):
-        """Each editor tick: ``step``; if it raises, ``done`` with no file and the error."""
+        """Each editor tick until done: ``step``; if it raises, ``done`` with no file and the error."""
+        if self.handle is None:  # done: a tick Unreal has not let go of yet
+            return
         try:
             self.step()
         except Exception as ex:  # noqa: BLE001 (a tick that raises must still write the readback and quit)
@@ -454,13 +461,18 @@ class Shot:
                             f"(task done: {finished})")
 
     def done(self, file, error):
-        """The tick unregistered, the readback written with its ``render`` (``file`` and ``error``), the
-        ``roundtrip`` step reported and the editor let quit."""
-        unreal.unregister_slate_post_tick_callback(self.handle)
-        self.record["render"] = {"file": file, "error": error}
-        write(self.out, self.record)
-        report(step="roundtrip", ok=True, render=self.record["render"])
-        unreal.EditorPythonScripting.set_keep_python_script_alive(False)
+        """The readback written with its ``render`` (``file`` and ``error``), the ``roundtrip`` step
+        reported (ok: the readback is written) and the ``render`` step (ok unless ``error``), then the
+        tick unregistered and the editor let quit, each whatever the one before raised."""
+        handle, self.handle = self.handle, None
+        with contextlib.ExitStack() as last:
+            last.callback(unreal.EditorPythonScripting.set_keep_python_script_alive, False)
+            if handle is not None:
+                last.callback(unreal.unregister_slate_post_tick_callback, handle)
+            self.record["render"] = {"file": file, "error": error}
+            write(self.out, self.record)
+            report(step="roundtrip", ok=True, render=self.record["render"])
+            report(step="render", ok=not error, file=file, error=error)
 
 
 def main(out):

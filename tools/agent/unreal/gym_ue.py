@@ -62,6 +62,7 @@ lit shot is taken, its camera locked, and recorded as the shot's.
 
 # pyright: basic
 
+import contextlib
 import hashlib
 import json
 import os
@@ -428,7 +429,9 @@ class Shots:
         self.handle = unreal.register_slate_post_tick_callback(self.tick)
 
     def tick(self, _delta):
-        """Each editor tick: ``step``; if it raises, ``done`` with the error."""
+        """Each editor tick until done: ``step``; if it raises, ``done`` with the error."""
+        if self.handle is None:  # done: a tick Unreal has not let go of yet
+            return
         try:
             self.step()
         except Exception as ex:  # noqa: BLE001 (a tick that raises must still write the record and quit)
@@ -489,15 +492,19 @@ class Shots:
             raise RuntimeError(f"no offscreen device: {shot['file'].name} was not written in {SHOT_TIMEOUT:.0f} s")
 
     def done(self, error):
-        """The tick unregistered, the record written (its shots, none on an ``error``, and the lighting
-        read back), the ``gym`` step reported and the editor let quit."""
-        unreal.unregister_slate_post_tick_callback(self.handle)
-        shots = [] if error else [{"view": job["view"], "time": job["time"], "lit": self.files[("lit", index)],
-                                   "mask": self.files[("mask", index)]} for index, job in enumerate(self.jobs)]
-        write(self.out, {"format": "AGENT_GYM_UE", "version": 1, "shots": shots, "error": error,
-                         "lighting": self.rig.staged})
-        report(step="gym", ok=not error, error=error, shots=len(shots))
-        unreal.EditorPythonScripting.set_keep_python_script_alive(False)
+        """The record written (its shots, none on an ``error``, and the lighting read back) and the
+        ``gym`` step reported, then the tick unregistered and the editor let quit, each whatever the
+        one before raised."""
+        handle, self.handle = self.handle, None
+        with contextlib.ExitStack() as last:
+            last.callback(unreal.EditorPythonScripting.set_keep_python_script_alive, False)
+            if handle is not None:
+                last.callback(unreal.unregister_slate_post_tick_callback, handle)
+            shots = [] if error else [{"view": job["view"], "time": job["time"], "lit": self.files[("lit", index)],
+                                       "mask": self.files[("mask", index)]} for index, job in enumerate(self.jobs)]
+            write(self.out, {"format": "AGENT_GYM_UE", "version": 1, "shots": shots, "error": error,
+                             "lighting": self.rig.staged})
+            report(step="gym", ok=not error, error=error, shots=len(shots))
 
 
 def main(out):

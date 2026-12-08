@@ -23,6 +23,7 @@ Reports through ``AGENT_UE {json}`` log lines (``ue.results``):
   Static Mesh component, its mesh's package path, its instance count, its ``mobility`` and, for
   ``probe_mesh``, where each instance puts the probe in the world (``MathLibrary.transform_location``
   of the instance's world transform: Unreal's own reading of the rotation).
+- ``error``: what raised, when the run did (``ok`` False).
 
 The editor quits when it is done (``-ExecutePythonScript``'s runner quits once the script returns,
 with exit code 1 when it raised).
@@ -114,4 +115,9 @@ def main():
     report(step="layout", actors=read_layout(argument("name"), probe, argument("probe_mesh")))
 
 
-main()
+try:
+    main()
+except Exception as ex:  # reported; raised again, the runner quits with exit code 1
+    unreal.log_error(f"check_layout_import failed: {type(ex).__name__}: {ex}")
+    report(step="error", ok=False, error=f"{type(ex).__name__}: {ex}")
+    raise
