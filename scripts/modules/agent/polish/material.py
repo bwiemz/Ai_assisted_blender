@@ -16,7 +16,13 @@ parameters in the object's ``RECORD_KEY`` record; and show them:
   engine's material instance does (``agent.export`` bakes the attributes to ``PolishMask``);
 - on each Principled BSDF in its materials, nodes put in once mix them into Base Color (wear
   toward white, the AO tint, the value gradient) and Roughness (the breakup). A mesh without the
-  attributes reads 0 there, so a material shared with other objects shades them as before.
+  attributes reads 0 there, so a material shared with other objects shades them as before; the
+  AO tint colour is read from the object (its ``agent_polish_tint`` property), so objects
+  sharing a material each keep their own.
+
+An object with neither (no toon material, no Principled BSDF) is refused: nothing would show the
+polish. The record and tint go on every object using the mesh (linked duplicates show what it
+holds).
 
 The masks come from ``bake_masks`` (``mask_curvature``, ``mask_ao``), which runs first, with its
 defaults, when the mesh lacks them.
@@ -37,8 +43,9 @@ from __future__ import annotations
 
 __all__ = ("GRADIENT_ATTRIBUTE", "MASK_ATTRIBUTE", "RECORD_KEY")
 
+import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any, cast
 
 import bpy
@@ -61,6 +68,10 @@ RECORD_KEY = POLISH_KEY
 _MASKS = ("mask_curvature", "mask_cavity", "mask_ao")
 #: Prefix of the nodes put in a Principled material.
 _NODE = "agent_polish"
+#: The object's custom property holding its AO tint colour (RGB), which the Principled nodes read.
+_TINT_PROPERTY = "agent_polish_tint"
+#: The most bytes a node's name holds in Blender.
+_NAME_BYTES = 63
 #: The share of the curvature above edge wear's threshold over which the wear ramps up.
 _RAMP = 0.25
 _WHITE = (1.0, 1.0, 1.0, 1.0)
@@ -72,8 +83,18 @@ def _point_floats(mesh: bpy.types.Mesh, name: str) -> Floats:
     return found
 
 
-def _need_masks(obj: bpy.types.Object, region: Region) -> None:
-    """Run ``bake_masks`` (its defaults) when a mask is missing or not a point float."""
+def _principled(material: bpy.types.Material | None) -> bool:
+    """Whether ``material`` has a Principled BSDF."""
+    tree = material.node_tree if material is not None else None
+    return tree is not None and any(node.bl_idname == "ShaderNodeBsdfPrincipled" for node in tree.nodes)
+
+
+def _need_masks(obj: bpy.types.Object, region: Region, op: str) -> None:
+    """Refuse an object nothing would show the polish on; run ``bake_masks`` (its defaults) when a
+    mask is missing or not a point float."""
+    if settings_of(obj) is None and not any(_principled(slot.material) for slot in obj.material_slots):
+        raise ValueError(f"{op}: {obj.name!r} has no toon material (agent.toon.setup) and no Principled BSDF in its "
+                         "materials, so nothing would show the polish: give it one first")
     mesh = region.mesh
     if all((found := mesh.attributes.get(name)) is not None and found.domain == 'POINT' and found.data_type == 'FLOAT'
            for name in _MASKS):
@@ -96,8 +117,11 @@ def _attribute(mesh: bpy.types.Mesh, name: str, data_type: str) -> Any:
 def _write(region: Region, channel: int, values: Floats) -> None:
     """Put ``values`` (one per vertex) on the part's corners: the mask vector's ``channel`` (0-2), or the gradient (3)."""
     mesh = region.mesh
-    vector = _attribute(mesh, MASK_ATTRIBUTE, 'FLOAT_VECTOR')
-    gradient = _attribute(mesh, GRADIENT_ATTRIBUTE, 'FLOAT')
+    _ = _attribute(mesh, MASK_ATTRIBUTE, 'FLOAT_VECTOR')
+    _ = _attribute(mesh, GRADIENT_ATTRIBUTE, 'FLOAT')
+    # Looked up once both exist: adding an attribute may move the others' layers.
+    vector: Any = mesh.attributes[MASK_ATTRIBUTE]
+    gradient: Any = mesh.attributes[GRADIENT_ATTRIBUTE]
     ours = region.in_part[region.corner_faces]
     if channel < 3:
         current = np.zeros(len(mesh.loops) * 3)
@@ -113,16 +137,26 @@ def _write(region: Region, channel: int, values: Floats) -> None:
     mesh.update()
 
 
-def _record(obj: bpy.types.Object, part: str, op: str, params: Mapping[str, Any]) -> list[float]:
-    """Store ``params`` as ``op``'s on ``part`` in the object's record; the AO tint colour now (white without one)."""
+def _stored(obj: bpy.types.Object) -> dict[str, Any]:
+    """The object's record (empty without one, or for one that is not a JSON object)."""
     stored = obj.get(RECORD_KEY)
     try:
         record = json.loads(stored) if isinstance(stored, str) else {}
     except json.JSONDecodeError:
         record = {}
-    if not isinstance(record, dict):
-        record = {}
-    record = cast(dict[str, Any], record)
+    return cast(dict[str, Any], record) if isinstance(record, dict) else {}
+
+
+def _tint_of(record: Mapping[str, Any]) -> list[float]:
+    """The AO tint colour ``record`` holds (white without one)."""
+    tint = record.get("tint")
+    return [float(c) for c in cast(list[float], tint)] if isinstance(tint, list) and len(cast(list[Any], tint)) == 3 \
+        else list(_WHITE[:3])
+
+
+def _record(obj: bpy.types.Object, part: str, op: str, params: Mapping[str, Any]) -> list[float]:
+    """Store ``params`` as ``op``'s on ``part`` in the object's record; the AO tint colour now (white without one)."""
+    record = _stored(obj)
     found = record.get("parts")
     parts = cast(dict[str, Any], found) if isinstance(found, dict) else {}
     own = parts.get(part)
@@ -133,9 +167,7 @@ def _record(obj: bpy.types.Object, part: str, op: str, params: Mapping[str, Any]
     if op == "shadow_tint_from_ao":
         record["tint"] = [float(params["tint_r"]), float(params["tint_g"]), float(params["tint_b"])]
     obj[RECORD_KEY] = json.dumps(record)
-    tint = record.get("tint")
-    return [float(c) for c in cast(list[float], tint)] if isinstance(tint, list) and len(cast(list[Any], tint)) == 3 \
-        else list(_WHITE[:3])
+    return _tint_of(record)
 
 
 def _input(node: bpy.types.Node, identifier: str) -> bpy.types.NodeSocket:
@@ -156,8 +188,41 @@ def _feed(tree: bpy.types.NodeTree, socket: bpy.types.NodeSocket, target: bpy.ty
         cast(Any, target).default_value = cast(Any, socket).default_value
 
 
-def _insert(tree: bpy.types.NodeTree, bsdf: bpy.types.Node, key: str) -> bpy.types.Node:
-    """Put the polish nodes before ``bsdf``'s Base Color and Roughness; the tint colour node."""
+def _key(bsdf: bpy.types.Node) -> str:
+    """The prefix of the polish nodes' names for ``bsdf``: shortened (a digest of its name) when its
+    tint node's name would pass Blender's 63 bytes, so the nodes are found again."""
+    key = f"{_NODE} {bsdf.name}"
+    if len(f"{key} tint".encode()) <= _NAME_BYTES:
+        return key
+    return f"{_NODE} {hashlib.sha1(bsdf.name.encode()).hexdigest()[:16]}"
+
+
+def _tint(tree: bpy.types.NodeTree, name: str, location: tuple[float, float]) -> bpy.types.Node:
+    """The node reading the object's AO tint colour (``_TINT_PROPERTY``)."""
+    node = tree.nodes.new("ShaderNodeAttribute")
+    node.name = node.label = name
+    node.location = location
+    cast(Any, node).attribute_type = 'OBJECT'
+    cast(Any, node).attribute_name = _TINT_PROPERTY
+    return node
+
+
+def _retint(material: bpy.types.Material, tree: bpy.types.NodeTree, old: bpy.types.Node) -> None:
+    """Put the object's tint (``_tint``) where ``old``, a colour node of an earlier polish, was;
+    each object using ``material`` without a tint of its own gets the one its record holds."""
+    name, location = old.name, (float(old.location.x), float(old.location.y))
+    targets: list[bpy.types.NodeSocket] = [link.to_socket for link in cast(Any, old.outputs[0]).links]
+    tree.nodes.remove(old)
+    node = _tint(tree, name, location)
+    for socket in targets:
+        _ = tree.links.new(_output(node, "Color"), socket)
+    for user in bpy.data.objects:
+        if _TINT_PROPERTY not in user and any(slot.material == material for slot in user.material_slots):
+            user[_TINT_PROPERTY] = _tint_of(_stored(user))
+
+
+def _insert(tree: bpy.types.NodeTree, bsdf: bpy.types.Node, key: str) -> None:
+    """Put the polish nodes before ``bsdf``'s Base Color and Roughness."""
     nodes, links = tree.nodes, tree.links
     x, y = bsdf.location.x - 1000.0, bsdf.location.y
 
@@ -179,11 +244,11 @@ def _insert(tree: bpy.types.NodeTree, bsdf: bpy.types.Node, key: str) -> bpy.typ
     _feed(tree, base, _input(worn, "A_Color"))
     cast(Any, _input(worn, "B_Color")).default_value = _WHITE
     _ = links.new(split.outputs["X"], _input(worn, "Factor_Float"))
-    tint = new("ShaderNodeRGB", "tint", 400.0, -250.0)
+    tint = _tint(tree, f"{key} tint", (x + 400.0, y - 250.0))
     ao_colour = new("ShaderNodeMix", "ao colour", 600.0, -150.0, data_type='RGBA', blend_type='MULTIPLY')
     cast(Any, _input(ao_colour, "Factor_Float")).default_value = 1.0
     _ = links.new(_output(worn, "Result_Color"), _input(ao_colour, "A_Color"))
-    _ = links.new(tint.outputs[0], _input(ao_colour, "B_Color"))
+    _ = links.new(_output(tint, "Color"), _input(ao_colour, "B_Color"))
     occluded = new("ShaderNodeMix", "ao", 800.0, 0.0, data_type='RGBA')
     _ = links.new(split.outputs["Y"], _input(occluded, "Factor_Float"))
     _ = links.new(_output(worn, "Result_Color"), _input(occluded, "A_Color"))
@@ -200,37 +265,41 @@ def _insert(tree: bpy.types.NodeTree, bsdf: bpy.types.Node, key: str) -> bpy.typ
     _feed(tree, roughness, breakup.inputs[0])
     _ = links.new(split.outputs["Z"], breakup.inputs[1])
     _ = links.new(breakup.outputs[0], roughness)
-    return tint
 
 
-def _show_principled(material: bpy.types.Material, tint: Sequence[float]) -> None:
-    """Mix the polish into each Principled BSDF of ``material`` (nodes put in once), with AO tint ``tint``."""
+def _show_principled(material: bpy.types.Material) -> None:
+    """Mix the polish into each Principled BSDF of ``material`` (nodes put in once)."""
     tree = material.node_tree
     if tree is None:
         return
     for bsdf in [node for node in tree.nodes if node.bl_idname == "ShaderNodeBsdfPrincipled"]:
-        key = f"{_NODE} {bsdf.name}"
-        colour = tree.nodes.get(f"{key} tint")
-        if colour is None:
-            colour = _insert(tree, bsdf, key)
-        cast(Any, colour.outputs[0]).default_value = (*[float(c) for c in tint[:3]], 1.0)
+        key = _key(bsdf)
+        found = tree.nodes.get(f"{key} tint")
+        if found is None:
+            _insert(tree, bsdf, key)
+        elif found.bl_idname != "ShaderNodeAttribute":  # an earlier polish's one colour for every object
+            _retint(material, tree, found)
 
 
 def _apply(obj: bpy.types.Object, region: Region, op: str, channel: int, values: Floats,
            params: Mapping[str, Any]) -> None:
-    """Write ``values``, record ``params`` and show the result in the object's materials."""
+    """Write ``values``, record ``params`` on every object using the mesh, and show the result in
+    their materials."""
     _write(region, channel, values)
-    tint = _record(obj, region.part, op, params)
+    users = [obj, *(other for other in bpy.data.objects if other.data == obj.data and other != obj)]
+    for user in users:
+        user[_TINT_PROPERTY] = _record(user, region.part, op, params)
     settings = settings_of(obj)
     if settings is not None:  # the toon material reads the record's scalars: make it again
         _ = setup(obj, settings)
-    for slot in obj.material_slots:
-        if slot.material is not None:
-            _show_principled(slot.material, tint)
+    for user in users:
+        for slot in user.material_slots:
+            if slot.material is not None:
+                _show_principled(slot.material)
 
 
 def _edge_wear(obj: bpy.types.Object, region: Region, params: Mapping[str, Any]) -> None:
-    _need_masks(obj, region)
+    _need_masks(obj, region, "edge_wear")
     curvature = _point_floats(region.mesh, "mask_curvature")
     width = float(params["width"])
     threshold = max(0.5, float(np.quantile(curvature[region.verts], 1.0 - width)))
@@ -242,13 +311,13 @@ def _edge_wear(obj: bpy.types.Object, region: Region, params: Mapping[str, Any])
 
 
 def _ao_tint(obj: bpy.types.Object, region: Region, params: Mapping[str, Any]) -> None:
-    _need_masks(obj, region)
+    _need_masks(obj, region, "shadow_tint_from_ao")
     occlusion = 1.0 - np.clip(_point_floats(region.mesh, "mask_ao"), 0.0, 1.0)
     _apply(obj, region, "shadow_tint_from_ao", 1, float(params["strength"]) * occlusion, params)
 
 
 def _breakup(obj: bpy.types.Object, region: Region, params: Mapping[str, Any]) -> None:
-    _need_masks(obj, region)
+    _need_masks(obj, region, "roughness_breakup")
     cell = float(params["scale"]) * max(region.size, 1e-6)
     found = np.zeros(len(region.co))
     for vertex in np.flatnonzero(region.verts).tolist():
@@ -257,7 +326,7 @@ def _breakup(obj: bpy.types.Object, region: Region, params: Mapping[str, Any]) -
 
 
 def _gradient(obj: bpy.types.Object, region: Region, params: Mapping[str, Any]) -> None:
-    _need_masks(obj, region)
+    _need_masks(obj, region, "top_down_gradient")
     matrix = np.array(obj.matrix_world, dtype=np.float64)
     height = region.co @ matrix[2, :3] + matrix[2, 3]
     ours = height[region.verts]

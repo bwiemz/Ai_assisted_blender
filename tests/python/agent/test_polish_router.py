@@ -137,6 +137,56 @@ class PolishRouterTest(unittest.TestCase):
         self.assertEqual(again, [{"op": router.REGENERATE, "params": {}, "part": "lid", "attempt": router.REGENERATE}])
         self.assertIsNone(router.next_attempt(flaw("melted_subpart"), [router.REGENERATE]))
 
+    def test_tried_names_attempts(self) -> None:
+        """An attempt in ``tried`` that is not one of the defect's (a misspelling, or another
+        defect's operator) is refused by name, with the nearest, rather than ignored (D40); every
+        attempt and operator name of the defect, and REGENERATE where it routes there, is taken."""
+        with self.assertRaisesRegex(ValueError, "smooth_lump'.*smooth_lumps"):
+            _ = router.route(flaw("lumpy"), tried=["smooth_lump"])
+        with self.assertRaisesRegex(ValueError, "part_scale:\\+"):
+            _ = router.route(flaw("lumpy"), tried=["part_scale:+"])
+        with self.assertRaisesRegex(ValueError, "REGENERATE"):
+            _ = router.route(flaw("lumpy"), tried=[router.REGENERATE])
+        self.assertEqual([s["attempt"] for s in router.route(
+            flaw("proportion_drift"), tried=["adjust_proportion_lattice", "part_scale:+"])], ["part_scale:-"])
+        self.assertEqual(router.route(flaw("melted_subpart"), tried=[router.REGENERATE]), [])
+        self.assertEqual([s["op"] for s in router.route(flaw("lumpy"), tried=["recalc_weighted_normals"],
+                                                         keep_normals=True)], ["smooth_lumps"])
+
+    def test_route_reach(self) -> None:
+        """At severity 3 clean_part_topology welds within 0.3 mm, fills holes of up to 16 sides and
+        bakes AO at 64 samples: those parameters' ``reach``, not their bounds (D41); severity 1
+        and 2 move a third and two thirds of the way there."""
+        for severity, distance, sides, samples in ((1, 1e-4 + 2e-4 / 3, 11, 43), (2, 1e-4 + 4e-4 / 3, 13, 53),
+                                                   (3, 3e-4, 16, 64)):
+            with self.subTest(severity=severity):
+                steps = router.route(flaw("bad_topology", severity), tried=["relax_topology"])
+                self.assertEqual(steps[0]["op"], "clean_part_topology")
+                params = steps[0]["params"]
+                self.assertAlmostEqual(params["distance"], distance)
+                self.assertEqual(params["max_sides"], sides)
+                self.assertEqual(params["ao_samples"], samples)
+
+        def run(obj: Any, region: Any, params: Any) -> None:
+            _ = obj, region, params
+
+        for bad in (polish.Param("x", 0.0, 1.0, 0.5, "fraction", reach=0.4),
+                    polish.Param("x", 0.0, 1.0, 0.5, "fraction", reach=1.5),
+                    polish.Param("x", 0.0, 1.0, 0.5, "fraction", stronger="low", reach=0.6),
+                    polish.Param("x", 0.0, 1.0, 0.5, "fraction", stronger="both", reach=0.8),
+                    polish.Param("x", 0.0, 0.0, "A", "choice", ("A", "B"), stronger="none", reach=0.0)):
+            with self.subTest(param=bad), self.assertRaisesRegex(ValueError, "reach"):
+                _ = polish.register(polish.Operator("probe_reach", ("lumpy",), (bad,), "GEOMETRY", run))
+        self.assertNotIn("probe_reach", polish.OPERATORS)
+
+    def test_count_moves_at_least_one(self) -> None:
+        """A count the router strengthens moves at least one step from its default at any
+        severity: bevel_hard_edges' segments are 3 at severity 1, not 2.33 rounded back to its
+        default 2 (D42); counts that move further round as before."""
+        bevel = next(s for s in router.route(flaw("melted_edges", 1)) if s["op"] == "bevel_hard_edges")
+        self.assertEqual(bevel["params"]["segments"], 3)
+        self.assertEqual(router.route(flaw("lumpy", 2))[0]["params"]["iterations"], 14)
+
     def test_unknown_defect_named(self) -> None:
         """An unknown defect, a severity other than 1 to 3, an unknown direction or a malformed
         critique or ``tried`` is refused by name."""

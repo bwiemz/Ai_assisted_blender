@@ -249,6 +249,15 @@ def _flat_sides(region: Region, flat: Bools, normal: Floats) -> Ints:
     return found
 
 
+def _ranges(starts: Ints, counts: Ints) -> Ints:
+    """The indices ``start .. start + count - 1`` of each (start, count), one after another."""
+    total = int(counts.sum())
+    if not total:
+        return np.zeros(0, dtype=np.int64)
+    shift = np.repeat(starts - np.r_[0, np.cumsum(counts)[:-1]], counts)
+    return (shift + np.arange(total, dtype=np.int64)).astype(np.int64)
+
+
 def _onto(point: Floats, normals: Floats, offsets: Floats) -> Floats:
     """The point nearest ``point`` on every plane ``normals[i] . x = offsets[i]`` (a plane, line or point)."""
     return point - normals.T @ np.linalg.solve(normals @ normals.T, normals @ point - offsets)
@@ -300,43 +309,57 @@ def _sharpen_creases(obj: bpy.types.Object, region: Region, params: Mapping[str,
                       axis=0)
     offsets = np.bincount(pairs[:, 0], weights=np.einsum("ij,ij->i", planes[pairs[:, 0]], co[pairs[:, 1]]),
                           minlength=sides) / np.bincount(pairs[:, 0], minlength=sides)
-    # Each connected stretch of the band is fitted to the flat sides bordering it.
+    # Each connected stretch of the band is fitted to the flat sides bordering it. Kept sparse, as
+    # (vertex, side) and (stretch, side) pairs: a vertex lies on a few sides and a stretch borders
+    # a few, where vertices x sides would be hundreds of MiB on a plate of studs.
     local = np.flatnonzero(region.verts)
     where = np.full(len(co), -1, dtype=np.int64)
     where[local] = np.arange(len(local))
     links = where[region.part_edges]
     in_band = band[local]
     stretch = _components(len(local), links[in_band[links[:, 0]] & in_band[links[:, 1]]])
-    member = np.zeros((len(local), sides), dtype=np.bool_)
-    member[where[pairs[:, 1]], pairs[:, 0]] = True
-    borders = np.zeros((int(stretch.max()) + 1, sides), dtype=np.bool_)
+    member = pairs[np.lexsort((pairs[:, 0], where[pairs[:, 1]]))]  # (side, vertex) by local vertex, then side
+    member_start = np.searchsorted(where[member[:, 1]], np.arange(len(local) + 1))
+    bordering: list[Ints] = [np.zeros((0, 2), dtype=np.int64)]
     for inside, outside in ((links[:, 0], links[:, 1]), (links[:, 1], links[:, 0])):
         crossing = in_band[inside] & ~in_band[outside]
-        np.logical_or.at(borders, stretch[inside[crossing]], member[outside[crossing]])
-    reach = borders[stretch] & in_band[:, None]
+        out, held = outside[crossing], stretch[inside[crossing]]
+        counts = member_start[out + 1] - member_start[out]
+        bordering.append(np.stack([np.repeat(held, counts), member[_ranges(member_start[out], counts), 0]], axis=1))
+    borders = np.unique(np.concatenate(bordering), axis=0)  # (stretch, side), by stretch then side
+    border_start = np.searchsorted(borders[:, 0], np.arange(int(stretch.max()) + 2))
     spacing = float(np.linalg.norm(co[local[links[:, 0]]] - co[local[links[:, 1]]], axis=1).mean())
-    distance = np.where(reach, np.abs(co[local] @ planes.T - offsets), np.inf)
-    cosines = planes @ planes.T
-    crease = (cosines <= limit) & (cosines >= math.cos(math.radians(_OPPOSITE)))
+    movers = np.flatnonzero(in_band & region.movable[local])
+    counts = border_start[stretch[movers] + 1] - border_start[stretch[movers]]
+    near_sides = borders[_ranges(border_start[stretch[movers]], counts), 1]
+    gap = np.abs(np.einsum("ij,ij->i", co[local[np.repeat(movers, counts)]], planes[near_sides]) - offsets[near_sides])
+    first = np.r_[0, np.cumsum(counts)].astype(np.int64)
+    opposite = math.cos(math.radians(_OPPOSITE))
     targets: dict[int, Floats] = {}
     chosen: dict[int, frozenset[int]] = {}
-    for at in np.flatnonzero(band[local] & region.movable[local]):
-        row = distance[at]
-        order = [int(s) for s in np.argsort(row) if np.isfinite(row[s])]
-        if len(order) < 2 or not crease[np.ix_(order, order)].any():
+    for k, at in enumerate(movers.tolist()):
+        begin, end = int(first[k]), int(first[k + 1])
+        if end - begin < 2:
+            continue
+        rank = np.argsort(gap[begin:end], kind="stable")
+        order, row = near_sides[begin:end][rank], gap[begin:end][rank]
+        cosines = planes[order] @ planes[order].T
+        crease = (cosines <= limit) & (cosines >= opposite)
+        if not crease.any():
             continue  # between sides bent less than ``angle`` (or near opposite): not a crease
-        picked = [order[0]]
-        for candidate in order[1:]:
+        picked = [0]
+        for candidate in range(1, len(order)):
             if len(picked) == 3:
                 break
             near = row[candidate] - row[picked[0]] <= _LINE_RATIO * row[candidate]
             if near and all(crease[candidate, p] for p in picked) \
-                    and (len(picked) < 2 or abs(float(np.linalg.det(planes[[*picked, candidate]]))) > _CORNER):
+                    and (len(picked) < 2 or abs(float(np.linalg.det(planes[order[[*picked, candidate]]]))) > _CORNER):
                 picked.append(candidate)
-        target = _onto(co[local[at]], planes[picked], offsets[picked])
+        on = order[picked]
+        target = _onto(co[local[at]], planes[on], offsets[on])
         if float(np.linalg.norm(target - co[local[at]])) <= _MOST_MOVE * spacing:
-            targets[int(at)] = target
-            chosen[int(at)] = frozenset(picked)
+            targets[at] = target
+            chosen[at] = frozenset(int(side) for side in on)
     if not targets:
         raise ValueError(nothing)
     for at, target in targets.items():

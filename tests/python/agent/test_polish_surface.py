@@ -520,9 +520,9 @@ class PolishSurfaceTest(unittest.TestCase):
 
     def test_place_seams_makes_room(self) -> None:
         """
-        With no free room in the UV square, place_seams packs the whole map again (each island
-        keeping its density), unless a material draws an image through the UVs: then it refuses,
-        changing nothing.
+        With no free room in the UV square place_seams refuses, changing nothing, whether or not
+        a material draws an image through the UVs: it never moves another part's islands (D34).
+        clean_part_topology still runs there, leaving the part's seams and UVs as they were.
         """
         obj = tube_by_wall()
         mesh = mesh_of(obj)
@@ -532,6 +532,7 @@ class PolishSurfaceTest(unittest.TestCase):
             start = mesh.polygons[face].loop_start
             full[start:start + 4] = square * 0.99 + 0.001 * k
         cast(Any, mesh.uv_layers.active).uv.foreach_set("vector", full.ravel())
+        seams = seams_of(obj).copy()
         material = bpy.data.materials.new("Painted")
         material.use_nodes = True
         tree = material.node_tree
@@ -539,15 +540,21 @@ class PolishSurfaceTest(unittest.TestCase):
         image = tree.nodes.new("ShaderNodeTexImage")
         cast(Any, image).image = bpy.data.images.new("Paint", 8, 8)
         mesh.materials.append(material)
-        with self.assertRaises(ValueError) as caught:
-            _ = polish.apply(obj, "place_seams", "tube")
-        self.assertIn("image", str(caught.exception))
+        for painted in (True, False):
+            with self.subTest(painted=painted):
+                if not painted:
+                    mesh_of(bpy.data.objects["TubeByWall"]).materials.clear()
+                with self.assertRaisesRegex(ValueError, "no free room"):
+                    _ = polish.apply(bpy.data.objects["TubeByWall"], "place_seams", "tube")
+                obj = bpy.data.objects["TubeByWall"]
+                np.testing.assert_allclose(uvs_of(mesh_of(obj)), full, atol=1e-6)
+                np.testing.assert_array_equal(seams_of(obj), seams)
+        _ = polish.apply(obj, "clean_part_topology", "tube")
         obj = bpy.data.objects["TubeByWall"]
         np.testing.assert_allclose(uvs_of(mesh_of(obj)), full, atol=1e-6)
-        mesh_of(obj).materials.clear()
-        _ = polish.apply(obj, "place_seams", "tube")
-        self.assertEqual(uv.overlaps(obj)["overlapping_faces"], 0)
-        self.assertEqual(uv.overlaps(obj)["out_of_bounds_faces"], 0)
+        np.testing.assert_array_equal(seams_of(obj), seams)
+        for name in MASKS:
+            self.assertIn(name, mesh_of(obj).attributes)
 
     def test_bake_masks_ranges(self) -> None:
         """

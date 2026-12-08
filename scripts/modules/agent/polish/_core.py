@@ -80,6 +80,9 @@ class Param:
     :ivar unit: One of :data:`UNITS`.
     :ivar choices: A ``choice`` parameter's names.
     :ivar stronger: One of :data:`STRONGER`: which way the defect router strengthens it.
+    :ivar reach: How far the defect router moves it at severity 3, when that is short of its
+        bound (None: the bound): past its default towards the bound it is strengthened to
+        (``stronger`` ``high`` or ``low``), at most that bound.
     """
 
     name: str
@@ -89,6 +92,7 @@ class Param:
     unit: str
     choices: tuple[str, ...] = ()
     stronger: str = "high"
+    reach: float | None = None
 
     def check(self, value: object) -> float | int | str:
         """``value`` as this parameter takes it, else an error naming the parameter."""
@@ -134,7 +138,7 @@ def register(operator: Operator) -> Operator:
     Add ``operator`` to :data:`OPERATORS`, after checking it is well formed.
 
     :raises ValueError: For a name already taken, an unknown defect or domain, or a parameter
-        whose bounds, default, unit, choices or ``stronger`` do not agree.
+        whose bounds, default, unit, choices, ``stronger`` or ``reach`` do not agree.
     """
     if operator.name in OPERATORS:
         raise ValueError(f"an operator called {operator.name!r} is registered already")
@@ -160,6 +164,12 @@ def register(operator: Operator) -> Operator:
         elif not (param.low < param.high and isinstance(param.default, int | float)
                   and param.low <= param.default <= param.high):
             raise ValueError(f"{where}: needs low < high and the default between them")
+        if param.reach is not None:
+            bound = param.high if param.stronger == "high" else param.low
+            if param.stronger not in ("high", "low") or isinstance(param.default, str) or param.reach == param.default \
+                    or not min(param.default, bound) <= param.reach <= max(param.default, bound):
+                raise ValueError(f"{where}: reach must lie past the default towards the bound it is strengthened to "
+                                 f"(stronger {param.stronger!r}), not {param.reach!r}")
     OPERATORS[operator.name] = operator
     return operator
 

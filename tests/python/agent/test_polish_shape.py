@@ -7,6 +7,7 @@
 """Geometry polish operators (agent.polish): the framework, the masks and the shape operators."""
 
 import math
+import tracemalloc
 import unittest
 from collections.abc import Mapping
 from typing import Any, cast, override
@@ -349,6 +350,49 @@ class PolishShapeTest(unittest.TestCase):
                 self.assertEqual(face_state(box, others), kept)
                 if op != "symmetrize_part":  # the box is symmetric already
                     self.assertGreater(found["changed_faces"], 0)
+
+    def test_degenerate_face_bends_nothing(self) -> None:
+        """A face with no area (its corners on one line) has no normal to bend from: the flat
+        quad beside it reads 0 degrees at the edge they share, not 90 (D33)."""
+        mesh = bpy.data.meshes.new("Sliver")
+        mesh.from_pydata([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0), (0.5, 0.0, 0.0)], [],
+                         [(0, 1, 2, 3), (1, 0, 4)])
+        sliver = bpy.data.objects.new("Sliver", mesh)
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.collection.objects.link(sliver)
+        self.assertEqual(len(mesh.polygons), 2)
+        np.testing.assert_array_equal(_masks.dihedral(sliver), 0.0)
+
+    def test_sharpen_creases_memory(self) -> None:
+        """
+        sharpen_creases on a plate of 100 studs (about 600 flat sides) needs memory for its band's
+        few sides per vertex, not for every vertex times every side (D35: 563 MiB on a 23k vertex
+        plate): its peak stays under 16 MiB, and each stud's 12 edges (3 segments each) are marked
+        sharp. (A melt is sized to the whole plate, so it would flatten the studs.)
+        """
+        bm = bmesh.new()
+        _ = bmesh.ops.create_grid(bm, x_segments=60, y_segments=60, size=6.0)
+        for i in range(10):
+            for j in range(10):
+                made = bmesh.ops.create_cube(bm, size=0.3)
+                verts = made["verts"]
+                _ = bmesh.ops.translate(bm, verts=verts, vec=(-2.7 + 0.6 * i, -2.7 + 0.6 * j, 0.5))
+                edges = list({e for v in verts for e in v.link_edges})
+                _ = bmesh.ops.subdivide_edges(bm, edges=edges, cuts=2, use_grid_fill=True)
+        plate = link("Studs", bm)
+        _ = parts.assign(plate, ["studs"] * len(mesh_of(plate).polygons))
+        tracemalloc.start()
+        try:
+            _ = polish.apply(plate, "sharpen_creases", "studs", angle=30.0)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 16 * 2**20, f"peak {peak / 2**20:.1f} MiB")
+        mesh = mesh_of(bpy.data.objects["Studs"])
+        sharp = np.zeros(len(mesh.edges), dtype=np.bool_)
+        cast(Any, mesh.attributes["sharp_edge"]).data.foreach_get("value", sharp)
+        self.assertEqual(int(sharp.sum()), 100 * 12 * 3)
 
     def test_masks_measure_known_shapes(self) -> None:
         """

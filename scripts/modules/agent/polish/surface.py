@@ -23,12 +23,15 @@ UV.
   sides triangulated).
 - ``place_seams``: cuts the part's seams again (``agent.uv.auto_seams``) where the whole model
   hides them, and lays its new islands into the UV map's free room at the rest of the asset's
-  texel density.
+  texel density (down to half of it); with no room it refuses, changing nothing: other parts'
+  islands never move, as a texture may be painted through them. (In a UV map it makes, the
+  mesh having none, every island is packed instead: no one's islands are there yet.)
 - ``bake_masks``: writes the point attributes ``mask_curvature`` (0.5 flat, towards 1 on convex
   edges, towards 0 in concave ones), ``mask_cavity`` (towards 1 deep in a recess) and ``mask_ao``
   (1 open), each 0 to 1.
 - ``clean_part_topology``: ``weld_seams``, ``fill_holes``, ``fix_normals``, ``place_seams`` and
-  ``bake_masks`` in turn, as one transaction; a step with nothing to do is passed over.
+  ``bake_masks`` in turn, as one transaction; a step with nothing to do is passed over, and so
+  is ``place_seams`` with no room (the part keeps its seams and UVs).
 
 The shading operators shade the part smooth (a flat face shows no custom normal), marking sharp
 the edges where one of its flat faces met another part's, so the crease there stays.
@@ -38,6 +41,7 @@ from __future__ import annotations
 
 __all__ = ()
 
+import contextlib
 import math
 import zlib
 from collections.abc import Mapping
@@ -517,22 +521,8 @@ def _lay_out(shapes: list[Floats], taken: Ints) -> list[Floats] | None:
     return [p for p in placed if p is not None]
 
 
-def _draws_images(obj: bpy.types.Object) -> bool:
-    """Whether a material of ``obj`` has an Image Texture node with an image (in its groups too)."""
-    seen: set[int] = set()
-
-    def draws(tree: bpy.types.NodeTree | None) -> bool:
-        if tree is None or tree.as_pointer() in seen:
-            return False
-        seen.add(tree.as_pointer())
-        for node in tree.nodes:
-            if node.type == 'TEX_IMAGE' and cast(Any, node).image is not None:
-                return True
-            if node.type == 'GROUP' and draws(cast(Any, node).node_tree):
-                return True
-        return False
-
-    return any(slot.material is not None and draws(slot.material.node_tree) for slot in obj.material_slots)
+class _NoRoom(ValueError):
+    """``place_seams`` found no free room in the UV map for the part's islands; it changed nothing."""
 
 
 def _place_seams(obj: bpy.types.Object, region: Region, params: Mapping[str, Any]) -> None:
@@ -556,23 +546,15 @@ def _place_seams(obj: bpy.types.Object, region: Region, params: Mapping[str, Any
         bpy.data.objects.remove(piece)
         bpy.data.meshes.remove(piece_mesh)
 
-    # Seams: the part's edges as cut, and its border with other parts (its islands end there now).
-    inside = region.in_part[region.corner_faces]
-    ours, theirs = _edges_of(region, inside), _edges_of(region, ~inside)
-    seams = np.zeros(len(mesh.edges), dtype=np.bool_)
-    mesh.edges.foreach_get("use_seam", seams)
-    seams[ours & ~theirs] = False
-    seams[edge_of] = cut
-    seams[ours & theirs] = True
-    mesh.edges.foreach_set("use_seam", seams)
-
     # Each corner of the piece is one of obj's: the same face, the same place in it.
     starts = np.r_[0, np.cumsum(region.face_sizes)[:-1]]
     offset = np.arange(len(piece_uvs)) - np.repeat(piece_starts, piece_sizes)
     corner_of = starts[np.repeat(face_of, piece_sizes)] + offset
-    if mesh.uv_layers.get(uv_map) is None:
+    made = mesh.uv_layers.get(uv_map) is None  # Blender starts it a square per face: no islands of anyone's yet
+    if made:
         _ = mesh.uv_layers.new(name=uv_map)
     uvs = _uvs(mesh, uv_map)
+    repack = False
     uv_area, world_area = _face_areas(region, uvs)
     rest = ~region.in_part & (uv_area > 1e-12)
     density = math.sqrt(float(uv_area[rest].sum()) / float(world_area[rest].sum())) if rest.any() else 0.0
@@ -584,17 +566,26 @@ def _place_seams(obj: bpy.types.Object, region: Region, params: Mapping[str, Any
         taken = _occupied(uvs, region, ~region.in_part)
         laid = next((found for share in _SHRINK if (found := _lay_out([s * share for s in sized], taken)) is not None),
                     None)
-        if laid is None and _draws_images(obj):
-            raise ValueError(f"place_seams: the UV map {uv_map!r} has no free room for part {region.part!r}'s islands "
-                             f"at half the asset's texel density or more, and a material of {obj.name!r} draws an image "
-                             "through it, so its other islands stay where they are: make room first (agent.uv.pack)")
+        if laid is None and not made:  # other parts' islands never move: a texture may be painted through them
+            raise _NoRoom(f"place_seams: the UV map {uv_map!r} has no free room for part {region.part!r}'s islands at "
+                          "half the asset's texel density or more, and the other parts' islands stay where they are: "
+                          "make room first (agent.uv.pack)")
         for (corners, _area, _world), points in zip(islands, laid if laid is not None else sized, strict=True):
             uvs[corner_of[corners]] = points
-        mesh.uv_layers[uv_map].uv.foreach_set("vector", uvs.astype(np.float32).ravel())
-        if laid is None:  # every island packed again, each keeping its texel density
-            _ = pack([obj], uv_map, keep_density=True)
-            return
+        repack = laid is None
+
+    # Seams: the part's edges as cut, and its border with other parts (its islands end there now).
+    inside = region.in_part[region.corner_faces]
+    ours, theirs = _edges_of(region, inside), _edges_of(region, ~inside)
+    seams = np.zeros(len(mesh.edges), dtype=np.bool_)
+    mesh.edges.foreach_get("use_seam", seams)
+    seams[ours & ~theirs] = False
+    seams[edge_of] = cut
+    seams[ours & theirs] = True
+    mesh.edges.foreach_set("use_seam", seams)
     mesh.uv_layers[uv_map].uv.foreach_set("vector", uvs.astype(np.float32).ravel())
+    if repack:  # in a map made here: every island packed, each keeping its texel density
+        _ = pack([obj], uv_map, keep_density=True)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -638,7 +629,8 @@ def _clean(obj: bpy.types.Object, region: Region, params: Mapping[str, Any]) -> 
     _ = _weld_seams(obj, region, float(params["distance"]))
     _ = _fill_holes(Region(obj, part), int(params["max_sides"]))
     _ = _fix_normals(Region(obj, part))
-    _place_seams(obj, Region(obj, part), params)
+    with contextlib.suppress(_NoRoom):  # no room for its islands: the part keeps its seams and UVs
+        _place_seams(obj, Region(obj, part), params)
     _bake(obj, Region(obj, part), params)
 
 
@@ -649,12 +641,12 @@ _PROXY = Param("proxy", 0.0, 0.0, "ELLIPSOID", "choice", ("ELLIPSOID", "SPHERE",
 _STRENGTH = Param("strength", 0.0, 1.0, 0.5, "fraction")
 _WEIGHT = Param("weight", 1, 100, 50, "count")
 _THRESHOLD = Param("threshold", 0.001, 0.1, 0.01, "fraction", stronger="none")
-_DISTANCE = Param("distance", 1e-5, 1e-3, 1e-4, "m")
-_MAX_SIDES = Param("max_sides", 3, 64, 8, "count")
+_DISTANCE = Param("distance", 1e-5, 1e-3, 1e-4, "m", reach=3e-4)
+_MAX_SIDES = Param("max_sides", 3, 64, 8, "count", reach=16)
 _HARD_ANGLE = Param("hard_angle", 30.0, 90.0, 60.0, "deg", stronger="low")
 _MAX_STRETCH = Param("max_stretch", 0.02, 0.2, 0.08, "fraction", stronger="low")
 _HIDE = Param("hide", 0.0, 0.0, "ON", "choice", ("ON", "OFF"), stronger="none")
-_AO_SAMPLES = Param("ao_samples", 8, 128, 32, "count")
+_AO_SAMPLES = Param("ao_samples", 8, 128, 32, "count", reach=64)
 
 _ = register(Operator("bevel_hard_edges", ("melted_edges",), (_ANGLE, _WIDTH, _SEGMENTS), "GEOMETRY", _bevel))
 _ = register(Operator("transfer_normal_cage", ("lumpy", "face_artifact"), (_PROXY, _STRENGTH), "GEOMETRY", _cage))

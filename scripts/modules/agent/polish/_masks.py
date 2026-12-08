@@ -130,7 +130,8 @@ def concavity(co: Floats, edges: Ints, normals: Floats) -> Floats:
 def bends(co: Floats, face_sizes: Ints, corner_verts: Ints, corner_edges: Ints, edge_count: int) -> Floats:
     """
     Each vertex's sharpest bend, in degrees: the angle between the normals of the two faces of
-    any of its edges (an edge with one face, or more than two, does not count).
+    any of its edges (an edge with one face, or more than two, or with a face of no area, which
+    has no normal, does not count).
     """
     faces = np.repeat(np.arange(len(face_sizes), dtype=np.int64), face_sizes)
     starts = np.r_[0, np.cumsum(face_sizes)[:-1]]
@@ -146,6 +147,7 @@ def bends(co: Floats, face_sizes: Ints, corner_verts: Ints, corner_edges: Ints, 
     first = np.flatnonzero(np.r_[True, edges[1:] != edges[:-1]])
     uses = np.diff(np.r_[first, len(edges)])
     two = first[uses == 2]
+    two = two[(length[by_edge[two]] > 0.0) & (length[by_edge[two + 1]] > 0.0)]
     cosine = np.clip(np.einsum("ij,ij->i", normal[by_edge[two]], normal[by_edge[two + 1]]), -1.0, 1.0)
     edge_bend = np.zeros(edge_count)
     edge_bend[edges[two]] = np.degrees(np.arccos(cosine))

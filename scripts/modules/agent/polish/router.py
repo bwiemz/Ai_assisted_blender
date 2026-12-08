@@ -12,9 +12,10 @@ in ``tried``, each ``{"op", "params", "part", "attempt"}``: ``agent.polish.apply
 **params)`` runs it, and ``attempt`` is what to add to ``tried`` once it has been tried.
 
 - **Strength:** severity 1, 2 and 3 move each parameter the router strengthens (``Param.stronger``)
-  a third, two thirds and all the way from its default to its bound: ``high`` towards ``high``,
-  ``low`` towards ``low``; a count is rounded, and ``none`` parameters and choices keep their
-  defaults.
+  a third, two thirds and all the way from its default to its bound (or to its ``Param.reach``,
+  where all the way would be too hard: a weld of 1 mm, holes of 64 sides): ``high`` towards
+  ``high``, ``low`` towards ``low``; a count is rounded, though at least one step from its
+  default, and ``none`` parameters and choices keep their defaults.
 - **Direction:** an operator with signed parameters (``both``: scales, offsets, angles, bulge)
   moves only those, all one way: ``direction="larger"`` towards ``high``, ``"smaller"`` towards
   ``low``. The critique's fixed JSON carries no direction, so the caller gives it (the loop
@@ -24,7 +25,8 @@ in ``tried``, each ``{"op", "params", "part", "attempt"}``: ``agent.polish.apply
   a part scale overshoots, and the pair could not tell which helped). Any other operator is one
   attempt, ``"<op>"``; an operator's own name in ``tried`` marks all of its attempts tried.
   ``tried`` holds one flaw's attempts: keep it per part and defect, as operators recur across
-  defects.
+  defects. A name in it that is no attempt at the defect (a misspelling, another defect's) is
+  refused, not ignored.
 - **REGENERATE:** a defect no bounded edit fixes (``inconsistent_back``, ``melted_subpart``) routes
   to ``REGENERATE`` alone: the loop's answer is a new generation, not an operator.
 - **Authored normals:** ``keep_normals=True`` leaves out ``SETS_NORMALS``, the operators that
@@ -100,13 +102,25 @@ def _flaw(critique: object) -> tuple[str, str, int]:
     return part, defect, int(value)
 
 
-def _tried(tried: object) -> set[str]:
+def _names(defect: str) -> list[str]:
+    """Every name ``tried`` may hold for ``defect``: its operators' own and their attempts'."""
+    names: list[str] = []
+    for op in TABLE[defect]:
+        names += [op, f"{op}:+", f"{op}:-"] if _signed(op) else [op]
+    return names
+
+
+def _tried(tried: object, defect: str) -> set[str]:
     if isinstance(tried, (str, bytes)) or not isinstance(tried, Sequence):
         raise TypeError(f"tried must be a list of attempts ('<op>', '<op>:+', '<op>:-'), not {shown(tried)}")
     items = list(tried)
+    known = _names(defect)
     for item in items:
         if not isinstance(item, str):
             raise TypeError(f"tried must hold attempts' names, not {shown(item)}")
+        if item not in known:
+            raise ValueError(f"tried: {item!r} is no attempt at {defect}{suggest(item, known)}; its attempts: "
+                             f"{', '.join(known)} (keep tried per part and defect)")
     return cast(set[str], set(items))
 
 
@@ -119,12 +133,25 @@ def _direction(direction: object) -> str | None:
 
 
 def _value(param: Param, towards: float, share: float) -> float | int | str:
-    """``param`` moved ``share`` of the way from its default to ``towards``, rounded for a count."""
+    """``param`` moved ``share`` of the way from its default to ``towards``; a count rounded, though
+    one step from its default at least (severity 1 would round bevel segments 2.33 back to 2)."""
     default = param.default
     if isinstance(default, str):
         return default
     moved = default + share * (towards - default)
-    return round(moved) if param.unit == "count" else moved
+    if param.unit != "count":
+        return moved
+    counted = round(moved)
+    if counted == default and towards != default:
+        counted += 1 if towards > default else -1
+    return counted
+
+
+def _far(param: Param) -> float:
+    """Where severity 3 takes a parameter the router strengthens: its ``reach``, else its bound."""
+    if param.reach is not None:
+        return param.reach
+    return param.high if param.stronger == "high" else param.low
 
 
 def _params(op: str, sign: int, share: float) -> dict[str, Any]:
@@ -137,7 +164,7 @@ def _params(op: str, sign: int, share: float) -> dict[str, Any]:
         if p.stronger == "both":
             values[p.name] = _value(p, p.high if sign > 0 else p.low, share)
         elif p.stronger in ("high", "low") and not signed:
-            values[p.name] = _value(p, p.high if p.stronger == "high" else p.low, share)
+            values[p.name] = _value(p, _far(p), share)
         else:
             values[p.name] = p.default
     return values
@@ -170,15 +197,16 @@ def route(critique: Mapping[str, Any], *, tried: Sequence[str] = (), direction: 
 
     :param critique: ``{"part", "defect", "severity"}``: the defect one of ``TABLE``'s, severity
         1 to 3.
-    :param tried: Attempts already tried (their ``attempt``, or an operator's name for all of its).
+    :param tried: Attempts already tried (their ``attempt``, or an operator's name for all of its),
+        each one of the defect's.
     :param direction: ``"larger"`` or ``"smaller"`` for signed parameters; None: each way in turn.
     :param keep_normals: Leave out ``SETS_NORMALS``: the part's custom normals are made on purpose.
     :raises TypeError: For a critique, ``tried``, field or ``keep_normals`` of the wrong type.
     :raises ValueError: For an unknown defect or key, a missing key, a severity other than 1 to 3,
-        or an unknown direction.
+        an unknown direction, or a name in ``tried`` that is no attempt at the defect.
     """
     part, defect, severity = _flaw(cast(object, critique))
-    done = _tried(cast(object, tried))
+    done = _tried(cast(object, tried), defect)
     way = _direction(cast(object, direction))
     if not isinstance(cast(object, keep_normals), bool):  # MCP callers send any JSON type
         raise TypeError(f"keep_normals must be True or False, not {shown(keep_normals)}")

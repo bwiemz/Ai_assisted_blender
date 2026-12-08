@@ -277,9 +277,114 @@ class PolishMaterialTest(unittest.TestCase):
         self.assertGreaterEqual(float((baked - unpolished)[convex].max()), 0.05)
         np.testing.assert_allclose(baked_base_colour(bpy.data.objects["Twin"])[:, :3], unpolished, atol=2e-3)
 
+    def test_shared_material_tints_each_object(self) -> None:
+        """
+        Two objects sharing one Principled material, each given its own AO tint, are each shaded
+        with their own: the tint is read from the object, not one node of the material (D36). A
+        material polished before, with a fixed tint colour node, takes the object's tint too, and
+        each object using it gets the tint its record holds.
+        """
+        red, blue = lidded_box("Red", recess=0.2), lidded_box("Blue", recess=0.2)
+        material = principled(red, (0.8, 0.8, 0.8, 1.0))
+        mesh_of(blue).materials.append(material)
+        _ = polish.apply(red, "shadow_tint_from_ao", "lid", strength=1.0, tint_r=1.0, tint_g=0.0, tint_b=0.0)
+        _ = polish.apply(bpy.data.objects["Blue"], "shadow_tint_from_ao", "lid", strength=1.0, tint_r=0.0,
+                         tint_g=0.0, tint_b=1.0)
+
+        def check() -> None:
+            for name, more, less in (("Red", 0, 2), ("Blue", 2, 0)):
+                obj = bpy.data.objects[name]
+                tinted = polish_mask(obj)[:, 1] > 0.1
+                self.assertTrue(tinted.any(), name)
+                baked = baked_base_colour(obj)[tinted]
+                self.assertGreater(float((baked[:, more] - baked[:, less]).min()), 0.05, name)
+
+        check()
+        tree = bpy.data.materials["RedMaterial"].node_tree
+        assert tree is not None
+        nodes = len(tree.nodes)
+        tint = tree.nodes["agent_polish Principled BSDF tint"]
+        self.assertEqual(tint.bl_idname, "ShaderNodeAttribute")
+        old = tree.nodes.new("ShaderNodeRGB")  # as polish made it before: one colour for every object
+        cast(Any, old.outputs[0]).default_value = (0.0, 1.0, 0.0, 1.0)
+        for link in list(cast(Any, tint.outputs[0]).links):
+            _ = tree.links.new(old.outputs[0], link.to_socket)
+        tree.nodes.remove(tint)
+        old.name = old.label = "agent_polish Principled BSDF tint"
+        del bpy.data.objects["Blue"]["agent_polish_tint"]  # Blue polished before the tint was the object's
+        _ = polish.apply(bpy.data.objects["Red"], "edge_wear", "lid", amount=0.1)
+        tree = bpy.data.materials["RedMaterial"].node_tree
+        assert tree is not None
+        self.assertEqual(len(tree.nodes), nodes)
+        self.assertEqual(tree.nodes["agent_polish Principled BSDF tint"].bl_idname, "ShaderNodeAttribute")
+        check()
+
+    def test_refuses_what_nothing_shows(self) -> None:
+        """
+        A material operator on an object with no toon material and no Principled BSDF (no
+        material at all, or one that only emits) is refused by name, changing nothing: nothing
+        would show its polish (D37).
+        """
+        bare = lidded_box("Bare")
+        glow = bpy.data.materials.new("Glow")
+        tree = glow.node_tree
+        assert tree is not None
+        tree.nodes.remove(tree.nodes["Principled BSDF"])
+        emit = tree.nodes.new("ShaderNodeEmission")
+        _ = tree.links.new(emit.outputs[0], tree.nodes["Material Output"].inputs["Surface"])
+        for material in (None, "Glow"):
+            with self.subTest(material=material):
+                if material is not None:  # by name: the refusal restored the file
+                    mesh_of(bpy.data.objects["Bare"]).materials.append(bpy.data.materials[material])
+                with self.assertRaisesRegex(ValueError, "Bare.*Principled"):
+                    _ = polish.apply(bpy.data.objects["Bare"], "edge_wear", "lid", amount=0.5)
+                bare = bpy.data.objects["Bare"]
+                self.assertIsNone(mesh_of(bare).attributes.get(polish.MASK_ATTRIBUTE))
+                self.assertIsNone(mesh_of(bare).attributes.get("mask_ao"))
+                self.assertNotIn(polish.RECORD_KEY, bare.keys())
+
+    def test_linked_duplicates_recorded(self) -> None:
+        """A polish on a mesh other objects use too is recorded on each of them, its tint
+        included: they show its nodes, so their record says what they show (D37)."""
+        box = lidded_box("Original")
+        _ = principled(box, (0.5, 0.5, 0.5, 1.0))
+        twin = box.copy()
+        assert twin is not None
+        scene = bpy.context.scene
+        assert scene is not None
+        scene.collection.objects.link(twin)
+        twin_name = twin.name
+        params = {"strength": 0.7, "tint_r": 0.2, "tint_g": 0.3, "tint_b": 0.4}
+        _ = polish.apply(box, "shadow_tint_from_ao", "lid", **params)
+        for name in ("Original", twin_name):
+            with self.subTest(name=name):
+                record = json.loads(str(bpy.data.objects[name][polish.RECORD_KEY]))
+                self.assertEqual(record["parts"]["lid"]["shadow_tint_from_ao"], params)
+                self.assertEqual(record["tint"], [0.2, 0.3, 0.4])
+
+    def test_long_bsdf_name_polished_once(self) -> None:
+        """A Principled BSDF whose name leaves no room in Blender's 63 bytes for the polish nodes'
+        suffixes gets its polish nodes once, however many operators run (D38)."""
+        box = lidded_box()
+        material = principled(box, (0.5, 0.5, 0.5, 1.0))
+        tree = material.node_tree
+        assert tree is not None
+        cast(Any, tree.nodes["Principled BSDF"]).name = "P" * 60
+        _ = polish.apply(box, "edge_wear", "lid", amount=0.5)
+        tree = bpy.data.materials["BoxMaterial"].node_tree
+        assert tree is not None
+        nodes = len(tree.nodes)
+        self.assertGreater(nodes, 2)
+        for op in ("shadow_tint_from_ao", "roughness_breakup", "edge_wear"):
+            _ = polish.apply(bpy.data.objects["Box"], op, "lid")
+        tree = bpy.data.materials["BoxMaterial"].node_tree
+        assert tree is not None
+        self.assertEqual(len(tree.nodes), nodes)
+
     def test_masks_baked_when_missing(self) -> None:
         """A material operator on a mesh without masks bakes them first (``bake_masks``)."""
         box = lidded_box()
+        _ = principled(box, (0.5, 0.5, 0.5, 1.0))
         self.assertIsNone(mesh_of(box).attributes.get("mask_curvature"))
         _ = polish.apply(box, "shadow_tint_from_ao", "lid", strength=0.6)
         box = bpy.data.objects["Box"]
@@ -299,6 +404,7 @@ class PolishMaterialTest(unittest.TestCase):
             with self.subTest(op=op):
                 _ = bpy.ops.wm.read_factory_settings(use_empty=True)
                 box = lidded_box(recess=0.2)
+                _ = principled(box, (0.5, 0.5, 0.5, 1.0))
                 co_before = np.zeros(len(mesh_of(box).vertices) * 3)
                 mesh_of(box).vertices.foreach_get("co", co_before)
                 _ = polish.apply(box, op, "lid", **params)
@@ -319,6 +425,7 @@ class PolishMaterialTest(unittest.TestCase):
     def test_gradient_runs_bottom_to_top(self) -> None:
         """top_down_gradient's value multiplier runs from ``bottom`` at the part's lowest corners to ``top`` at its highest."""
         box = lidded_box()
+        _ = principled(box, (0.5, 0.5, 0.5, 1.0))
         _ = polish.apply(box, "top_down_gradient", "box", top=1.2, bottom=0.8, falloff=1.0)
         box = bpy.data.objects["Box"]
         mesh = mesh_of(box)
