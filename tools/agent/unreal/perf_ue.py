@@ -14,8 +14,10 @@ counted would otherwise be an older master's.
 
 ``out`` gets (format ``AGENT_PERF``): ``name``, ``kind``, ``mesh``; ``levels`` (each ``lod``,
 ``triangles`` and ``slots``, both ``AgentReadbackLibrary.get_levels``': the material slot of each
-section the engine draws, in order, as the renderer resolves it); ``slots`` (each ``slot``, ``material``, ``overlay``); ``mesh_overlay``
-(a skeletal mesh's own overlay material, or None); ``materials`` (each slot material and overlay, once:
+section the engine draws, in order, as the renderer resolves it); ``slots`` (each ``slot``, ``material``, ``overlay``,
+``overlay_dropped``: the renderer drops it, ``overlay_dropped``); ``mesh_overlay`` (a skeletal mesh's own
+overlay material, or None) and ``mesh_overlay_dropped``; ``materials`` (each slot material and overlay the
+renderer keeps, once:
 ``name``, ``path``, ``pixel_instructions``, ``vertex_instructions``, ``samplers``,
 ``texture_samples`` (the pixel shader's, as the translator estimates them) and ``error``:
 what ``MaterialEditingLibrary.get_statistics`` raised, the counts then None); ``textures`` (each
@@ -48,6 +50,7 @@ def report(**values):
 
 
 def argument(name, default=None):
+    """The run's argument ``name`` (``AGENT_UE_ARG_<NAME>``, as ``ue.run_script`` passes it), or ``default``."""
     return os.environ.get("AGENT_UE_ARG_" + name.upper(), default)
 
 
@@ -60,6 +63,8 @@ def run_file(path):
 
 
 def find_mesh(destination, kind):
+    """The first static or skeletal mesh (``kind``, the manifest's) in the folder ``destination``;
+    RuntimeError if there is none."""
     cls = unreal.StaticMesh if kind == "static" else unreal.SkeletalMesh
     for path in unreal.EditorAssetLibrary.list_assets(destination, recursive=False):
         asset = unreal.load_asset(path)
@@ -105,11 +110,29 @@ def read_levels(mesh, kind):
             for index, level in enumerate(_readback().get_levels(mesh))]
 
 
+def overlay_dropped(material, kind):
+    """Whether Unreal's renderer drops ``material`` as an overlay on a ``kind`` mesh: a skeletal
+    mesh's without the skeletal mesh usage (the flags it carries, an instance's own or its
+    parent's) is left undrawn (``FSkeletalMeshSceneProxy``), as a cooked game leaves it; the editor
+    would set the usage itself where the material lets it. A static mesh's never is (a material
+    without its usage is drawn as the default material); no overlay is not."""
+    if material is None or kind == "static":
+        return False
+    return not LIBRARY.has_material_usage(material, unreal.MaterialUsage.MATUSAGE_SKELETAL_MESH)
+
+
 def read_slots(mesh, kind):
+    """Each material slot of the mesh (``kind``, the manifest's): its name, material and overlay
+    material (paths, or None), and whether the renderer drops that overlay (``overlay_dropped``),
+    read before an actor of the mesh is placed: placing one has the editor set a missing usage."""
     slots = list(mesh.get_editor_property("static_materials" if kind == "static" else "materials"))
-    return [{"slot": str(slot.get_editor_property("material_slot_name")),
-             "material": _path(slot.get_editor_property("material_interface")),
-             "overlay": _path(slot.get_editor_property("overlay_material_interface"))} for slot in slots]
+    read = []
+    for slot in slots:
+        overlay = slot.get_editor_property("overlay_material_interface")
+        read.append({"slot": str(slot.get_editor_property("material_slot_name")),
+                     "material": _path(slot.get_editor_property("material_interface")),
+                     "overlay": _path(overlay), "overlay_dropped": overlay_dropped(overlay, kind)})
+    return read
 
 
 def mesh_overlay(mesh, kind):
@@ -134,10 +157,12 @@ def read_material(material):
             "texture_samples": stats.get_editor_property("num_pixel_texture_samples"), "error": None}
 
 
-def drawn_materials(slots, overlay):
-    """Each material the mesh draws with (slot materials, then their overlays, then the mesh's), once."""
+def drawn_materials(slots, overlay, mesh_dropped=False):
+    """Each material the mesh draws with (slot materials, then the overlays the renderer keeps of
+    theirs, then the mesh's own ``overlay`` unless ``mesh_dropped``), once."""
+    kept = [s["overlay"] for s in slots if not s.get("overlay_dropped")]
     paths = []
-    for path in [s["material"] for s in slots] + [s["overlay"] for s in slots] + [overlay]:
+    for path in [s["material"] for s in slots] + kept + [None if mesh_dropped else overlay]:
         if path is not None and path not in paths:
             paths.append(path)
     return [unreal.load_asset(path) for path in paths]
@@ -176,23 +201,29 @@ def read_hlod(mesh):
 
 
 def read(manifest, destination):
+    """The record (module notes) of the mesh the export's script imported into ``destination``,
+    the script's ``MANIFEST`` saying what it is."""
     kind, name = manifest["kind"], manifest["name"]
     mesh = find_mesh(destination, kind)
     slots = read_slots(mesh, kind)
     overlay = mesh_overlay(mesh, kind)
-    materials = drawn_materials(slots, overlay)
+    dropped = overlay is not None and overlay_dropped(unreal.load_asset(overlay), kind)
+    materials = drawn_materials(slots, overlay, mesh_dropped=dropped)
     return {"format": "AGENT_PERF", "version": 1, "name": name, "kind": kind, "mesh": mesh.get_path_name(),
-            "levels": read_levels(mesh, kind), "slots": slots, "mesh_overlay": overlay,
+            "levels": read_levels(mesh, kind), "slots": slots, "mesh_overlay": overlay, "mesh_overlay_dropped": dropped,
             "materials": [read_material(m) for m in materials], "textures": read_textures(materials, destination),
             "nanite": bool(mesh.get_editor_property("nanite_settings").get_editor_property("enabled")),
             "hlod": read_hlod(mesh)}
 
 
 def write(out, record):
+    """``record`` as JSON in the file ``out``."""
     Path(out).write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
 
 
 def main(out):
+    """Import the export (``script``, ``manifest``; the toon masters first if ``M_AgentToon`` lacks
+    the export's contract), then write what its mesh costs to draw to ``out``."""
     script, manifest_file = argument("script"), argument("manifest")
     if not script or not manifest_file:
         raise RuntimeError("pass the export's import_<name>.py and manifest.json as AGENT_UE_ARG_SCRIPT and "

@@ -22,6 +22,12 @@ What is measured (the gap list 6 decisions document, Task 156's discovery, says 
   (the sections the engine draws, each on its slot as the renderer resolves it): one draw per
   section, and one more for each section an overlay material (its slot's, or a skeletal mesh's
   own) draws again. The base pass only: shadow, depth and velocity passes are not counted.
+- ``dropped_overlays``: the overlays Unreal's renderer drops, not counted above nor among the
+  materials: a skeletal mesh's overlay without the skeletal mesh usage (``perf_ue.py`` reads the
+  usage the material carries, before an actor of the mesh is placed). A cooked game never draws
+  one; the editor sets the usage itself where the material lets it, and asks for the material to
+  be saved. The outline it was for will not show. A slot whose overlay is dropped is drawn again
+  by the mesh's own, if that one is kept.
 - ``materials``: every material a slot or overlay draws with, once each: the most pixel and
   vertex shader instructions over its representative shaders, its samplers and the texture
   samples its pixel shader takes, as the material translator estimates them
@@ -110,11 +116,15 @@ def load_budgets(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
 
     :param path: The file; None: ``BUDGETS_FILE``.
     :return: Per tier in ``TIERS``, each budget it sets (``BUDGET_KEYS``).
-    :raises ValueError: If the file lacks a tier or holds an unknown budget or a bad value.
+    :raises ValueError: If the file cannot be read or holds no JSON, lacks a tier, or holds an
+        unknown budget or a bad value.
     :raises TypeError: For a value of the wrong type.
     """
     file = Path(path).expanduser() if path is not None else BUDGETS_FILE
-    data = cast(object, json.loads(file.read_text(encoding="utf-8")))
+    try:
+        data = cast(object, json.loads(file.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as ex:  # missing, a folder, unreadable, not UTF-8, not JSON
+        raise ValueError(f"{file}: no budgets could be read: {type(ex).__name__}: {ex}") from ex
     if not isinstance(data, dict):
         raise TypeError(f"{file} must map tiers to budgets, not hold {type(data).__name__}")
     tiers = cast(dict[object, object], data)
@@ -163,8 +173,8 @@ def _levels(readback: Mapping[str, Any]) -> list[dict[str, Any]]:
     a level with no section drawn or a section on a slot the mesh does not list: whether an
     overlay draws it again is then unknown."""
     slots = cast(list[dict[str, Any]], readback.get("slots") or [])
-    redrawn = [slot.get("overlay") is not None for slot in slots]
-    every = readback.get("mesh_overlay") is not None
+    redrawn = [slot.get("overlay") is not None and not slot.get("overlay_dropped") for slot in slots]
+    every = readback.get("mesh_overlay") is not None and not readback.get("mesh_overlay_dropped")
     levels: list[dict[str, Any]] = []
     for level in cast(list[dict[str, Any]], readback.get("levels") or []):
         used = [int(s) for s in cast(list[int], level.get("slots") or [])]
@@ -173,6 +183,15 @@ def _levels(readback: Mapping[str, Any]) -> list[dict[str, Any]]:
         levels.append({"lod": int(level["lod"]), "triangles": _count(level.get("triangles")), "sections": len(used),
                        "draw_calls": len(used) + again if known else None})
     return levels
+
+
+def _dropped(readback: Mapping[str, Any]) -> list[str]:
+    """The overlays Unreal drops (module notes), each once: the slots', then the mesh's own."""
+    slots = cast(list[dict[str, Any]], readback.get("slots") or [])
+    paths = [str(slot["overlay"]) for slot in slots if slot.get("overlay") is not None and slot.get("overlay_dropped")]
+    if readback.get("mesh_overlay") is not None and readback.get("mesh_overlay_dropped"):
+        paths.append(str(readback["mesh_overlay"]))
+    return list(dict.fromkeys(paths))
 
 
 def _texture_memory(textures: Sequence[Mapping[str, Any]] | None) -> float | None:
@@ -201,11 +220,12 @@ def evaluate(readback: Mapping[str, Any], *, tier: str, budgets: Mapping[str, An
     :return: ``passed`` (every check passed), ``tier``, ``kind``, ``levels`` (each ``lod``,
         ``triangles``, ``sections``, ``draw_calls``), ``materials`` (each ``name``,
         ``pixel_instructions``, ``vertex_instructions``, ``samplers``, ``texture_samples``; None
-        where Unreal could not measure one), ``texture_memory_mb``, ``textures`` (each ``path``, ``mb``, ``shared``),
+        where Unreal could not measure one), ``dropped_overlays`` (the overlays Unreal drops,
+        module notes), ``texture_memory_mb``, ``textures`` (each ``path``, ``mb``, ``shared``),
         ``nanite``, ``hlod`` and ``checks`` (each ``name``, ``passed``, ``value``, ``limit``).
     :raises TypeError: For a readback that is no mapping, or a tier or budget of the wrong type.
-    :raises ValueError: For a readback that is not ``perf_ue.py``'s, an unknown tier or budget,
-        or a budget under 0.
+    :raises ValueError: For a readback that is not ``perf_ue.py``'s (another format, or a value
+        missing or of the wrong kind), an unknown tier or budget, or a budget under 0.
     :raises RuntimeError: For a readback that carries Unreal's error.
     """
     limits = _limits(tier, budgets)
@@ -216,15 +236,20 @@ def evaluate(readback: Mapping[str, Any], *, tier: str, budgets: Mapping[str, An
                          f"not {PERF_FORMAT!r}")
     if readback.get("error"):
         raise RuntimeError(f"the performance readback failed in Unreal: {readback['error']}")
-    levels = _levels(readback)
-    materials = [{"name": str(m["name"]), "pixel_instructions": _count(m.get("pixel_instructions"), least=1),
-                  "vertex_instructions": _count(m.get("vertex_instructions"), least=1),
-                  "samplers": _count(m.get("samplers")),
-                  "texture_samples": _count(m.get("texture_samples"))}
-                 for m in cast(list[dict[str, Any]], readback.get("materials") or [])]
-    listed = cast(list[dict[str, Any]] | None, readback.get("textures"))
-    textures = listed or []
-    memory = _texture_memory(listed)
+    try:
+        levels = _levels(readback)
+        materials = [{"name": str(m["name"]), "pixel_instructions": _count(m.get("pixel_instructions"), least=1),
+                      "vertex_instructions": _count(m.get("vertex_instructions"), least=1),
+                      "samplers": _count(m.get("samplers")),
+                      "texture_samples": _count(m.get("texture_samples"))}
+                     for m in cast(list[dict[str, Any]], readback.get("materials") or [])]
+        listed = cast(list[dict[str, Any]] | None, readback.get("textures"))
+        memory = _texture_memory(listed)
+        textures = [{"path": t.get("path"), "mb": None if _count(t.get("bytes")) is None
+                     else round(int(t["bytes"]) / MIB, 3), "shared": bool(t.get("shared"))} for t in listed or []]
+        dropped = _dropped(readback)
+    except (AttributeError, KeyError, TypeError, ValueError) as ex:  # a value missing, or of the wrong kind
+        raise ValueError(f"readback is not perf_ue.py's record: {type(ex).__name__}: {ex}") from ex
     nanite = readback.get("nanite")
     kind = str(readback.get("kind"))
     draw_calls = levels[0]["draw_calls"] if levels else None
@@ -241,9 +266,7 @@ def evaluate(readback: Mapping[str, Any], *, tier: str, budgets: Mapping[str, An
     if limits.get("nanite_on_skinned") is False and kind == "skeletal":
         checks.append(_check("nanite", nanite, False, nanite is False))
     return {"passed": all(c["passed"] for c in checks), "tier": tier, "kind": kind, "levels": levels,
-            "materials": materials, "texture_memory_mb": memory,
-            "textures": [{"path": t.get("path"), "mb": None if _count(t.get("bytes")) is None
-                          else round(int(t["bytes"]) / MIB, 3), "shared": bool(t.get("shared"))} for t in textures],
+            "materials": materials, "dropped_overlays": dropped, "texture_memory_mb": memory, "textures": textures,
             "nanite": nanite, "hlod": readback.get("hlod"), "checks": checks}
 
 
@@ -254,7 +277,10 @@ def _manifest(manifest_path: object) -> tuple[Path, dict[str, Any]]:
     path = Path(manifest_path).expanduser().resolve()
     if not path.is_file():
         raise ValueError(f"manifest_path: no file at {path}")
-    data = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    try:
+        data = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as ex:  # unreadable, not UTF-8, not JSON
+        raise ValueError(f"manifest_path: {path} could not be read as JSON: {type(ex).__name__}: {ex}") from ex
     if not isinstance(data, dict):
         raise TypeError(f"manifest_path: {path} holds {type(data).__name__}, not an export manifest")
     manifest = cast(dict[str, Any], data)
@@ -279,9 +305,10 @@ def report(manifest_path: str, *, tier: str, budgets: Mapping[str, Any] | None =
     :param project: The Unreal project's folder; None: ``roundtrip.DEFAULT_PROJECT``.
     :return: ``evaluate``'s report, with ``path`` (``perf.json``) and ``log`` (the editor's).
     :raises TypeError: For arguments of the wrong type, or a manifest that holds no JSON object.
-    :raises ValueError: For a file that is no UE5 export's manifest, an unknown tier or budget.
+    :raises ValueError: For a file that is no UE5 export's manifest (or no JSON), an unknown tier
+        or budget.
     :raises RuntimeError: If the engine's own Zen server is not running, the plugin does not
-        build, or Unreal reads nothing back or fails.
+        build, or Unreal reads nothing back (or no JSON) or fails.
     """
     limits = _limits(tier, budgets)
     if project is not None and not isinstance(cast(object, project), (str, Path)):
@@ -302,7 +329,11 @@ def report(manifest_path: str, *, tier: str, budgets: Mapping[str, Any] | None =
         if not read.is_file():
             raise RuntimeError(f"Unreal read nothing back (exit code {editor.returncode}, log {editor.log}): "
                                f"{'; '.join(editor.errors[:3])}")
-        got = cast(object, json.loads(read.read_text(encoding="utf-8")))
+        try:
+            got = cast(object, json.loads(read.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as ex:  # a readback cut short, or not UTF-8
+            raise RuntimeError(f"Unreal's readback is not JSON (exit code {editor.returncode}, log {editor.log}): "
+                               f"{type(ex).__name__}: {ex}") from ex
         record = cast(dict[str, Any], got) if isinstance(got, dict) else {"error": f"it wrote {type(got).__name__}"}
         if record.get("error"):
             raise RuntimeError(f"the performance readback failed in Unreal: {record['error']} (log {editor.log})")

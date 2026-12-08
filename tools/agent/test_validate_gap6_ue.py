@@ -197,7 +197,6 @@ class PolishInstanceTest(unittest.TestCase):
         self.assertEqual(len(step.problems), 1, step.problems)
 
 
-
 def perf_report(tier: str = "T1", passed: bool = True, **changes: Any) -> dict[str, Any]:
     """``perf.report``'s result for a toon hero, measured in full (``changes`` replacing some)."""
     found: dict[str, Any] = {
@@ -206,7 +205,8 @@ def perf_report(tier: str = "T1", passed: bool = True, **changes: Any) -> dict[s
                    {"lod": 1, "triangles": 12000, "sections": 3, "draw_calls": 6}],
         "materials": [{"name": "MI_Lyra", "pixel_instructions": 310, "vertex_instructions": 180, "samplers": 7},
                       {"name": "MI_Lyra_Outline", "pixel_instructions": 60, "vertex_instructions": 150, "samplers": 1}],
-        "texture_memory_mb": 21.3, "textures": [], "nanite": False, "hlod": {"included": False, "layer": None, "error": None},
+        "dropped_overlays": [], "texture_memory_mb": 21.3, "textures": [], "nanite": False,
+        "hlod": {"included": False, "layer": None, "error": None},
         "checks": [{"name": "draw_calls", "passed": True, "value": 6, "limit": 8},
                    {"name": "pixel_instructions", "passed": passed, "value": 310, "limit": 400 if passed else 300},
                    {"name": "texture_memory_mb", "passed": True, "value": 21.3, "limit": 64.0}],
@@ -264,12 +264,23 @@ class PerfTest(unittest.TestCase):
         judge_perf(kit, perf_report("T2", kind="static", hlod={"included": True, "layer": None, "error": None}), "T2")
         self.assertEqual(kit.problems, [])
 
+    def test_dropped_overlay_is_a_problem(self) -> None:
+        """An overlay Unreal drops (no skeletal mesh usage) is a problem, named: the export's toon
+        masters set that usage, so its outline must be drawn; so is a report with no such reading."""
+        outline = "/Game/Lyra/MI_Lyra_Outline.MI_Lyra_Outline"
+        for dropped, named in (([outline], "MI_Lyra_Outline"), (None, "None")):
+            with self.subTest(dropped=dropped):
+                step = Step("lyra")
+                judge_perf(step, perf_report(dropped_overlays=dropped), "T1")
+                self.assertEqual(len(step.problems), 1, step.problems)
+                self.assertIn(named, step.problems[0])
+                self.assertEqual(step.found["dropped_overlays"], dropped)
+
     def test_wrong_tier(self) -> None:
         """A report for another tier than asked is a problem."""
         step = Step("kit")
         judge_perf(step, perf_report("T1"), "T2")
         self.assertEqual(len(step.problems), 1, step.problems)
-
 
 
 def ragdoll_case(bodies: int = 12, joints: int = 11, **result: Any) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:

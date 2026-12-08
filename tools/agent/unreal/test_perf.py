@@ -103,6 +103,57 @@ class PerfChecksTest(unittest.TestCase):
         found = perf.evaluate(readback(mesh_overlay="/Game/Hero/MI_Ink.MI_Ink"), tier="T1")
         self.assertEqual([level["draw_calls"] for level in found["levels"]], [6, 4])
 
+    def test_dropped_overlay_is_not_counted(self) -> None:
+        """An overlay Unreal drops (a skeletal mesh's without the skeletal mesh usage) draws nothing
+        again and is listed; a slot's dropped overlay leaves its sections to the mesh's own."""
+        self.assertEqual(perf.evaluate(readback(), tier="T1")["dropped_overlays"], [])
+        outline = "/Game/Hero/MI_Body_Outline.MI_Body_Outline"
+        ink = "/Game/Hero/MI_Ink.MI_Ink"
+        slots = [{**slot, "overlay_dropped": slot["overlay"] is not None} for slot in readback()["slots"]]
+        found = perf.evaluate(readback(slots=slots), tier="T1")
+        self.assertEqual([level["draw_calls"] for level in found["levels"]], [3, 2])
+        self.assertEqual(found["dropped_overlays"], [outline])
+        own = perf.evaluate(readback(mesh_overlay=ink, mesh_overlay_dropped=True), tier="T1")
+        self.assertEqual([level["draw_calls"] for level in own["levels"]], [5, 4])
+        self.assertEqual(own["dropped_overlays"], [ink])
+        kept = perf.evaluate(readback(slots=slots, mesh_overlay=ink, mesh_overlay_dropped=False), tier="T1")
+        self.assertEqual([level["draw_calls"] for level in kept["levels"]], [6, 4])
+        self.assertEqual(kept["dropped_overlays"], [outline])
+
+    def test_own_texture_without_bytes_is_unmeasured(self) -> None:
+        """An own texture whose size Unreal could not work out (bytes None) leaves the texture
+        memory unmeasured, its check failed; a shared one's is not counted either way."""
+        textures = readback()["textures"]
+        textures[0] = {**textures[0], "bytes": None}
+        found = perf.evaluate(readback(textures=textures), tier="T1")
+        self.assertIsNone(found["texture_memory_mb"])
+        self.assertEqual(by_name(found)["texture_memory_mb"], {"name": "texture_memory_mb", "passed": False,
+                                                               "value": None, "limit": 64.0})
+        self.assertIsNone(found["textures"][0]["mb"])
+        shared = readback()["textures"]
+        shared[3] = {**shared[3], "bytes": None}
+        self.assertEqual(perf.evaluate(readback(textures=shared), tier="T1")["texture_memory_mb"], 28.0)
+
+    def test_broken_readback_is_refused_naming_it(self) -> None:
+        """A readback missing what perf_ue.py writes, or holding the wrong kind of value, is refused
+        as a ValueError naming the readback, not a bare KeyError, TypeError or AttributeError."""
+        good = readback()
+        broken: list[dict[str, Any]] = [
+            readback(levels=[{"triangles": 3, "slots": [0]}]),
+            readback(levels="LOD0"),
+            readback(levels=[{"lod": 0, "triangles": 3, "slots": ["a"]}]),
+            readback(slots=["Body"]),
+            readback(materials=[{"path": "/Game/Hero/MI_Body.MI_Body"}]),
+            readback(materials=[7]),
+            readback(textures=["/Game/Hero/T_Hero_BC.T_Hero_BC"]),
+        ]
+        for index, record in enumerate(broken):
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "readback"):
+                _ = perf.evaluate(record, tier="T1")
+        # A value of the wrong kind where a count belongs is unmeasured, not refused (``_count``).
+        text = perf.evaluate(readback(textures=[{**good["textures"][0], "bytes": "16"}]), tier="T1")
+        self.assertIsNone(text["texture_memory_mb"])
+
     def test_nanite_on_a_skinned_hero_fails_t1(self) -> None:
         """T1 wants Nanite off on a skinned mesh; a static T1 mesh with Nanite on is not checked for it."""
         skinned = by_name(perf.evaluate(readback(nanite=True), tier="T1"))
@@ -182,6 +233,17 @@ class PerfChecksTest(unittest.TestCase):
             _ = perf.evaluate({"format": "AGENT_ROUNDTRIP"}, tier="T1")
         with self.assertRaisesRegex(TypeError, "readback"):
             _ = perf.evaluate(cast_any([1, 2]), tier="T1")
+
+    def test_broken_budgets_file_is_named(self) -> None:
+        """A budgets file that is missing, unreadable or not JSON is refused as a ValueError naming it."""
+        folder = Path(tempfile.mkdtemp())
+        bad = folder / "budgets.json"
+        _ = bad.write_text("{", encoding="utf-8")
+        binary = folder / "binary.json"
+        _ = binary.write_bytes(b"\xff\xfe{")
+        for file in (folder / "missing.json", bad, binary, folder):
+            with self.subTest(file=file.name), self.assertRaisesRegex(ValueError, str(file)):
+                _ = perf.load_budgets(file)
 
     def test_budgets_file_holds_the_spec_table(self) -> None:
         """``budgets.json``: the plan's table per tier."""
@@ -285,6 +347,56 @@ class ReportRunTest(unittest.TestCase):
             _ = perf.report(str(manifest), tier="T3", project=folder / "Project")
         self.assertFalse((folder / perf.PERF_FILE).exists())
 
+    def run_failing(self, folder: Path, readback_text: str | None) -> None:
+        """``report`` on a static export whose Unreal run writes ``readback_text`` (None: nothing)."""
+        manifest = folder / "manifest.json"
+        _ = manifest.write_text(json.dumps({"format": "agent.export/1", "target": "UE5", "name": "Hero",
+                                            "kind": "static", "script": "import_Hero.py", "files": []}),
+                                encoding="utf-8")
+
+        def fake_run(_project: Path, _script: Path, **kwargs: Any) -> ue.UERun:
+            if readback_text is not None:
+                _ = Path(dict(kwargs["args"])["out"]).write_text(readback_text, encoding="utf-8")
+            return ue.UERun(1, folder / "editor.log", ["boom"], [], 1.0)
+
+        def fake_project(path: Path, *, plugins: tuple[str, ...] = ()) -> Path:
+            return Path(path) / f"Project{len(plugins)}.uproject"
+
+        def no_build(_project: Path) -> None:
+            return None
+
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(folder / "labels")}), \
+                mock.patch.object(ue, "run_script", fake_run), mock.patch.object(ue, "make_project", fake_project), \
+                mock.patch.object(gym, "_build", no_build), mock.patch.object(gym, "_unload_critic", lambda: None), \
+                mock.patch.object(urllib.request.OpenerDirector, "open", no_network):
+            _ = perf.report(str(manifest), tier="T3", project=folder / "Project")
+
+    def test_failed_run_keeps_the_old_report(self) -> None:
+        """A run that fails (Unreal's error, nothing read back, a readback that is not JSON) leaves
+        an existing ``perf.json`` as it was; the one that is not JSON is Unreal's failure, named."""
+        error = json.dumps({"format": perf.PERF_FORMAT, "version": 1, "error": "RuntimeError: no StaticMesh"})
+        for text, named in ((error, "no StaticMesh"), (None, "read nothing back"), ("{", "not JSON")):
+            folder = Path(tempfile.mkdtemp())
+            old = folder / perf.PERF_FILE
+            _ = old.write_text('{"passed": true}\n', encoding="utf-8")
+            with self.subTest(named=named), self.assertRaisesRegex(RuntimeError, named):
+                self.run_failing(folder, text)
+            self.assertEqual(old.read_text(encoding="utf-8"), '{"passed": true}\n')
+
+    def test_broken_manifest_is_named(self) -> None:
+        """A manifest that is not JSON is refused as a ValueError naming it, before Unreal starts."""
+        folder = Path(tempfile.mkdtemp())
+        manifest = folder / "manifest.json"
+        _ = manifest.write_text("{", encoding="utf-8")
+        started: list[object] = []
+
+        def fake_run(*args: object, **kwargs: object) -> object:
+            started.append((args, kwargs))
+            raise AssertionError("Unreal started")
+
+        with mock.patch.object(ue, "run_script", fake_run), self.assertRaisesRegex(ValueError, "manifest_path"):
+            _ = perf.report(str(manifest), tier="T1", project=folder / "Project")
+        self.assertEqual(started, [])
 
 
 class Asset:
@@ -355,6 +467,40 @@ class PerfUeTest(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "async build"):
             _ = side.mesh_overlay(types.SimpleNamespace(get_overlay_material=fails), "skeletal")
+
+    def test_skeletal_overlay_without_usage_is_dropped(self) -> None:
+        """A skeletal mesh's overlay without the skeletal mesh usage is marked dropped, as the
+        renderer drops it, and is not among the materials drawn; a static mesh's never is (nothing
+        is asked), nor is a slot with no overlay."""
+        usage: dict[str, bool] = {"/Game/A/MI_Ink.MI_Ink": True, "/Game/A/MI_Plain.MI_Plain": False}
+        asked: list[tuple[str, object]] = []
+
+        def has_material_usage(material: Asset, flag: object) -> bool:
+            asked.append((material.get_path_name(), flag))
+            return usage[material.get_path_name()]
+
+        assets = {path: Asset(path) for path in ("/Game/A/MI_A.MI_A", *usage)}
+        side = perf_ue_with(MaterialEditingLibrary=types.SimpleNamespace(has_material_usage=has_material_usage),
+                            MaterialUsage=types.SimpleNamespace(MATUSAGE_SKELETAL_MESH="skeletal usage"),
+                            load_asset=assets.__getitem__)
+        slots = [Asset("", material_slot_name="Body", material_interface=assets["/Game/A/MI_A.MI_A"],
+                       overlay_material_interface=assets["/Game/A/MI_Ink.MI_Ink"]),
+                 Asset("", material_slot_name="Hair", material_interface=assets["/Game/A/MI_A.MI_A"],
+                       overlay_material_interface=assets["/Game/A/MI_Plain.MI_Plain"]),
+                 Asset("", material_slot_name="Eyes", material_interface=assets["/Game/A/MI_A.MI_A"],
+                       overlay_material_interface=None)]
+        skinned = Asset("/Game/A/SK_A.SK_A", materials=slots)
+        read = side.read_slots(skinned, "skeletal")
+        self.assertEqual([slot["overlay_dropped"] for slot in read], [False, True, False])
+        self.assertEqual(asked, [("/Game/A/MI_Ink.MI_Ink", "skeletal usage"), ("/Game/A/MI_Plain.MI_Plain", "skeletal usage")])
+        drawn = side.drawn_materials(read, "/Game/A/MI_Plain.MI_Plain", mesh_dropped=True)
+        self.assertEqual([m.get_path_name() for m in drawn], ["/Game/A/MI_A.MI_A", "/Game/A/MI_Ink.MI_Ink"])
+        asked.clear()
+        static = side.read_slots(Asset("/Game/A/SM_A.SM_A", static_materials=slots), "static")
+        self.assertEqual([slot["overlay_dropped"] for slot in static], [False, False, False])
+        self.assertEqual(asked, [])
+        self.assertIs(side.overlay_dropped(assets["/Game/A/MI_Plain.MI_Plain"], "skeletal"), True)
+        self.assertIs(side.overlay_dropped(None, "skeletal"), False)
 
     def test_hlod_is_unreals_own_answer(self) -> None:
         """An actor of the mesh is placed, asked whether Unreal's HLOD builds take it (the plugin's

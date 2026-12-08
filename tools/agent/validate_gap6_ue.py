@@ -44,8 +44,9 @@ its import script written afresh as for the strip) at tier T1, and a kit piece a
 installed build makes a ``WALL_WINDOW`` (``agent.kit``), toon-shaded with a striped base colour
 texture, and exports it for UE5 with one more LOD (``verify`` must pass). ``perf.report`` measures
 each in Unreal; every value must be measured (each check's, every material's shader instructions,
-a level with sections, its own texture memory, the HLOD reading). Whether each is within its
-tier's budgets is recorded with the numbers: it judges the asset, not the run.
+a level with sections, its own texture memory, the HLOD reading), and no overlay dropped (the
+toon masters carry the skeletal mesh usage, so Lyra's outline must be drawn). Whether each is
+within its tier's budgets is recorded with the numbers: it judges the asset, not the run.
 
 ``roundtrip`` (Task 157): the plugins built and every automation test of them run
 (``PLUGIN_TESTS``, through ``plugin_tests``), then gap list 5's Lyra export (``STRIP_SOURCE``, copied to
@@ -683,10 +684,13 @@ print("AGENT_PERF_CASES " + json.dumps({"kit": made["manifest_path"], "verify_ok
 def judge_perf(step: gap5.Step, found: Mapping[str, Any], tier: str) -> None:
     """``perf.report``'s result: for ``tier``, every value measured (each check's, every
     material's shader instructions, a level with sections, the export's own texture memory, the
-    HLOD reading, never "included" for a skeletal mesh); its numbers and verdict recorded (over
-    budget is a finding about the asset)."""
-    for key in ("passed", "tier", "kind", "levels", "materials", "texture_memory_mb", "nanite", "hlod", "checks", "path"):
+    HLOD reading, never "included" for a skeletal mesh), no overlay dropped; its numbers and
+    verdict recorded (over budget is a finding about the asset)."""
+    for key in ("passed", "tier", "kind", "levels", "materials", "dropped_overlays", "texture_memory_mb", "nanite",
+                "hlod", "checks", "path"):
         step.found[key] = found.get(key)
+    dropped = found.get("dropped_overlays")
+    _ = step.need(dropped == [], f"overlays Unreal drops for want of the skeletal mesh usage: {dropped}")
     _ = step.need(found.get("tier") == tier, f"the report is for {found.get('tier')}, not {tier}")
     for check in cast(list[dict[str, Any]], found.get("checks") or []):
         _ = step.need(check.get("value") is not None, f"{check.get('name')}: Unreal measured no value")
