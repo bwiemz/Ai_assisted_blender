@@ -628,7 +628,8 @@ class LoopTest(unittest.TestCase):
 
     def test_rebase_failure_keeps_old_base(self) -> None:
         """A take_regeneration that fails changes nothing: the regenerated scene stays, the loop
-        still waits for it, and abandoning goes back to the base it had (G57 review)."""
+        still waits for it, and its base is the one it had: the regeneration rolled back goes
+        back to it (G57 review; abandon would keep the paid regeneration, D45)."""
         _ = dome()
         began = self.begin("Ball", "dome")
         held = state("Ball")
@@ -641,8 +642,10 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(state("Ball"), regenerated)
         with self.assertRaisesRegex(ValueError, "take_regeneration"):
             _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 1)))
-        _ = loop.abandon(began["loop"])
+        _ = loop.take_regeneration(began["loop"])
+        _ = loop.decide(began["loop"], {"winner": "tie"}, {"winner": "tie"})  # rolled back to the base
         self.assertEqual(state("Ball"), held)
+        _ = loop.abandon(began["loop"])
 
     def test_decide_failure_changes_nothing(self) -> None:
         """A decision that fails part way changes nothing: the step still waits, no row or label
@@ -737,6 +740,173 @@ class LoopTest(unittest.TestCase):
                 attempts = [applied["attempt"] for applied in stepped["applied"]]
                 self.assertTrue(attempts and all(a.endswith(f":{way}") for a in attempts), attempts)
                 _ = loop.abandon(began["loop"])
+
+    def test_judging_failure_is_a_try(self) -> None:
+        """A try whose after cannot be judged (Gate 1, the close-ups or the pair raising) is rolled
+        back and counted, spending the attempts that ran: a failure that recurs no longer stops
+        the loop where it is (D43)."""
+        ball = dome()
+        began = self.begin(ball, "dome")
+        held = state("Ball")
+        real = loop._close_ups  # pyright: ignore[reportPrivateUsage]  (made to fail for the after alone)
+
+        def failing(at: Any, name: str) -> str:
+            if name.endswith("_after"):
+                raise RuntimeError("no close-ups")
+            return real(at, name)
+
+        with operators(nudge), mock.patch.object(loop, "_close_ups", failing):
+            stepped = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+            self.assertEqual((stepped["applied"], stepped["pair"], stepped["done"]), ([], None, False))
+            self.assertIn("no close-ups", stepped["reason"])
+            self.assertEqual(state("Ball"), held)
+            self.assertEqual(self.rows("SELECT tries FROM loops"), [(1,)])
+            again = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+            self.assertIn("no close-ups", again["reason"])
+        ops = [[each["op"] for each in json.loads(row[0])] for row in self.rows("SELECT ops FROM loop_steps ORDER BY id")]
+        self.assertEqual(ops, [["smooth_lumps", "recalc_weighted_normals"], ["transfer_normal_cage"]])
+        self.assertEqual(self.rows("SELECT tries FROM loops"), [(2,)])
+        _ = loop.abandon(began["loop"])
+
+    def test_store_failure_changes_no_state(self) -> None:
+        """A step whose store write fails leaves the loop as it was: still open, its checkpoint
+        kept, no try or paid regeneration counted; the same step then goes through (D44)."""
+        _ = dome()
+        began = self.begin("Ball", "dome")
+        failing = mock.patch.object(agent_labels, "update_loop", mock.Mock(side_effect=RuntimeError("disk full")))
+        with failing, self.assertRaisesRegex(RuntimeError, "disk full"):
+            _ = loop.step(began["loop"], answer(began["packet"]))
+        self.assertIn(f"loop:{began['loop']}:base", self.loop_checkpoints(began["loop"]))
+        with failing, self.assertRaisesRegex(RuntimeError, "disk full"):
+            _ = loop.step(began["loop"], answer(began["packet"], ("dome", "inconsistent_back", 3)))
+        asked = loop.step(began["loop"], answer(began["packet"], ("dome", "inconsistent_back", 3)))
+        self.assertEqual(asked["reason"], "regenerate")
+        self.assertEqual(self.rows("SELECT paid, tries, status FROM loops"), [(1, 1, "open")])
+        _ = loop.abandon(began["loop"])
+        began = self.begin("Ball", "dome")
+        with failing, self.assertRaisesRegex(RuntimeError, "disk full"):
+            _ = loop.step(began["loop"], answer(began["packet"]))
+        clean = loop.step(began["loop"], answer(began["packet"]))
+        self.assertEqual((clean["reason"], clean["done"]), ("clean", True))
+
+    def test_abandon_keeps_a_paid_regeneration(self) -> None:
+        """Abandoning a loop whose paid regeneration waits (asked for, or taken in and waiting for
+        decide) leaves the scene as it is, the regeneration in it, and says so (D45); otherwise the
+        base comes back."""
+        _ = dome()
+        began = self.begin("Ball", "dome")
+        _ = loop.step(began["loop"], answer(began["packet"], ("dome", "inconsistent_back", 3)))
+        swell("Ball")
+        swollen = state("Ball")
+        ended = loop.abandon(began["loop"])
+        self.assertEqual((ended["status"], ended["restored"]), ("abandoned", False))
+        self.assertEqual(state("Ball"), swollen)
+        self.assertEqual(self.loop_checkpoints(began["loop"]), [])
+        began = self.begin("Ball", "dome")
+        _ = loop.step(began["loop"], answer(began["packet"], ("dome", "inconsistent_back", 3)))
+        swell("Ball")
+        twice = state("Ball")
+        _ = loop.take_regeneration(began["loop"])
+        self.assertFalse(loop.abandon(began["loop"])["restored"])
+        self.assertEqual(state("Ball"), twice)
+        began = self.begin("Ball", "dome")
+        with operators(nudge):
+            _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 1)))
+        self.assertTrue(loop.abandon(began["loop"])["restored"])
+        self.assertEqual(state("Ball"), twice)
+
+    def test_direction_at_gate_alignment(self) -> None:
+        """The router's direction compares the asset drawn at Gate 1's aligned turn, not at yaw 0:
+        an asset turned 10 degrees from its own concept is its concept's size, so no direction
+        (drawn at yaw 0 its turned box looks wider: 'smaller') (D46). concept_masks takes the turn."""
+        shape = box("Concept", width=1.6)
+        concept = gate.concept_masks(shape)
+        bpy.data.objects.remove(shape)
+        turned = box(width=1.6)
+        turned.rotation_euler.z = np.radians(10.0)
+        view_layer = bpy.context.view_layer
+        assert view_layer is not None
+        view_layer.update()
+        extent = loop._extent  # pyright: ignore[reportPrivateUsage]  (the measure the direction compares)
+        straight = gate.concept_masks(turned, yaws={"front": -10.0, "right": -10.0, "back": -10.0})
+        skewed = gate.concept_masks(turned)
+        for view in ("front", "right", "back"):
+            theirs = extent(concept[view]["all"], concept[view]["all"])
+            self.assertAlmostEqual(extent(straight[view]["all"], straight[view]["all"]) / theirs, 1.0, delta=0.02,
+                                   msg=view)
+            self.assertGreater(extent(skewed[view]["all"], skewed[view]["all"]) / theirs, 1.05, view)
+        began = self.begin(turned, "lid", concept=concept, origin="TOP")
+        held = loop._LOOPS[began["loop"]]  # pyright: ignore[reportPrivateUsage]  (the loop's own state, to ask its direction)
+        self.assertIsNone(loop._direction(held, "proportion_drift"))  # pyright: ignore[reportPrivateUsage]
+        _ = loop.abandon(began["loop"])
+        with self.assertRaisesRegex(ValueError, "yaws"):
+            _ = gate.concept_masks(bpy.data.objects["Box"], yaws={"front": float("nan")})
+
+    def test_mcp_missing_picture_after_the_step(self) -> None:
+        """A picture the MCP layer cannot send once the loop has moved on is reported in place of
+        its base64 (``png_error``), not raised: the step was taken, and the result names its
+        files (D47)."""
+        _ = dome()
+
+        def gone(path: object, what: str) -> str:
+            raise FileNotFoundError(f"{what}: {path} is gone")
+
+        with mock.patch.object(agent_mcp, "_png", gone):
+            began = agent_mcp.loop_begin(["Ball"], "dome", size=64)
+        self.assertNotIn("png_base64", began)
+        self.assertIn("is gone", began["png_error"])
+        self.assertIn("is gone", began["closeups_png_error"])
+        with mock.patch.object(agent_mcp, "_png", gone):
+            stepped = agent_mcp.loop_step(began["loop"], answer(began["packet"], ("dome", "lumpy", 1)))
+        for packet in stepped["pair"]["packets"]:
+            self.assertNotIn("png_base64", packet)
+            self.assertIn("is gone", packet["png_error"])
+        with mock.patch.object(agent_mcp, "_png", gone):
+            decided = agent_mcp.loop_decide(began["loop"], *AFTER)  # the step waited: it had been taken
+        self.assertTrue(decided["kept"])
+        self.assertIn("is gone", decided["png_error"])
+        _ = agent_mcp.loop_abandon(began["loop"])
+
+    def test_edit_mode_refused_before_a_try(self) -> None:
+        """A step while one of the loop's meshes is in Edit mode is refused by name before the
+        critique is recorded: no try or attempt is spent (D48)."""
+        ball = dome()
+        began = self.begin(ball, "dome")
+        view_layer = bpy.context.view_layer
+        assert view_layer is not None
+        view_layer.objects.active = ball
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        with self.assertRaisesRegex(ValueError, "'Ball'.*Edit mode"):
+            _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+        _ = bpy.ops.object.mode_set(mode='OBJECT')
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM loop_steps"), [(0,)])
+        self.assertEqual(self.rows("SELECT tries FROM loops"), [(0,)])
+        with operators(nudge):
+            stepped = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+        self.assertEqual([each["attempt"] for each in stepped["applied"]], ["smooth_lumps", "recalc_weighted_normals"])
+        _ = loop.abandon(began["loop"])
+
+    def test_abandon_logs_a_waiting_step(self) -> None:
+        """A step waiting for decide when its loop is abandoned, or dropped as stale, is logged in
+        loop_steps (not kept) and counted (D49)."""
+        _ = dome()
+        began = self.begin("Ball", "dome")
+        with operators(nudge):
+            _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 1)))
+        ended = loop.abandon(began["loop"])
+        self.assertEqual(ended["tries"], 1)
+        self.assertEqual(self.rows("SELECT try, kept, reason FROM loop_steps WHERE loop_id=?", began["loop"]),
+                         [(1, 0, "abandoned before it was decided")])
+        self.assertEqual(self.rows("SELECT tries, status FROM loops WHERE loop_id=?", began["loop"]), [(1, "abandoned")])
+        began = self.begin("Ball", "dome")
+        with operators(nudge):
+            _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 1)))
+        checkpoint.clear()  # as a file reload does
+        with self.assertRaisesRegex(ValueError, "lost its checkpoint"):
+            _ = loop.decide(began["loop"], *AFTER)
+        self.assertEqual(self.rows("SELECT try, kept, reason FROM loop_steps WHERE loop_id=?", began["loop"]),
+                         [(1, 0, "abandoned before it was decided: the loop lost its checkpoint")])
+        self.assertEqual(self.rows("SELECT tries, status FROM loops WHERE loop_id=?", began["loop"]), [(1, "abandoned")])
 
 
 if __name__ == "__main__":

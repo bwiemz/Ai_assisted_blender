@@ -41,7 +41,8 @@ initial_instructions: |
     3. A step that answers `regenerate` needs the loop's one paid call: crop with
        `agent.regen.request`, reserve, call, download, record (below), take it in with
        `agent.regen.integrate`, then `agent_loop_take_regeneration` and `agent_loop_decide`.
-    `agent_loop_abandon` ends a loop and restores its base.
+    `agent_loop_abandon` ends a loop and restores its base (a paid regeneration waiting to be
+    judged stays in the scene).
   Paid generation (Meshy, Tripo) only with a reservation:
     * Call `agent_spend_reserve` before every generation, with the exact inputs you will
       send; the spend hook denies a call without one. After downloading the result, call

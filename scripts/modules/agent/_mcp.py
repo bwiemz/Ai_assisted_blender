@@ -362,14 +362,26 @@ def _lookdev_files(lookdev: object) -> None:
                 _ = _absolute(f"lookdev[{index}].path", cast("Mapping[str, object]", item)["path"])
 
 
+def _encoded(target: dict[str, Any], key: str, path: object, what: str) -> None:
+    """Put the PNG at ``path`` in ``target[key]`` as base64; one that cannot be sent (gone, or too
+    large) is named in ``key`` with ``_error`` for ``_base64`` instead. A loop's pictures are drawn
+    by the call that changes its state, so they are read after it: a picture failing then must not
+    hide that the call was made (its result names the files)."""
+    try:
+        target[key] = _png(path, what)
+    except (OSError, ValueError) as error:
+        target[key.removesuffix("_base64") + "_error"] = str(error)
+
+
 def _with_sheets(found: Mapping[str, Any]) -> dict[str, Any]:
-    """A loop's result with its close-ups and its packet's sheet as base64 PNG."""
+    """A loop's result with its close-ups and its packet's sheet as base64 PNG ("closeups_png_error"
+    and "png_error" in their place when one cannot be sent)."""
     result = dict(found)
     if result.get("closeups"):
-        result["closeups_png_base64"] = _png(result["closeups"], "the close-ups")
+        _encoded(result, "closeups_png_base64", result["closeups"], "the close-ups")
     packet = result.get("packet")
     if isinstance(packet, Mapping):
-        result["png_base64"] = _png(cast("Mapping[str, Any]", packet)["sheet"]["path"], "the packet's sheet")
+        _encoded(result, "png_base64", cast("Mapping[str, Any]", packet)["sheet"]["path"], "the packet's sheet")
     return result
 
 
@@ -389,7 +401,8 @@ def loop_begin(
     ``loops``. Concept and lookdev paths are absolute.
 
     :return: {"loop", "packet", "checkpoint", "closeups", "closeups_png_base64", "png_base64"}
-        (the packet's sheet).
+        (the packet's sheet); a picture that cannot be sent gives "closeups_png_error" or
+        "png_error" in place of its base64, as the loop has begun.
     """
     names = _names("objects", objects)
     if not names:
@@ -407,17 +420,21 @@ def loop_step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
     ``agent.loop.step``: one try at the flaw ``critique`` (the answer to the loop's packet) names.
 
     :return: {"applied", "pair", "gates", "regenerate", "done", "reason"}; the pair's packets each
-        with "png_base64".
+        with "png_base64" ("png_error" when it cannot be sent: the step was taken and waits).
     """
     return _with_pair(dict(_loop.step(loop, critique)))
 
 
 def _with_pair(found: dict[str, Any]) -> dict[str, Any]:
-    """A step's result with its pair's packets each carrying "png_base64"."""
+    """A step's result with its pair's packets each carrying "png_base64" ("png_error" when it cannot
+    be sent)."""
     pair = found.get("pair")
     if isinstance(pair, Mapping):
-        packets = [{**each, "png_base64": _png(each["image"], f"the pair's {each['order']} image")}
-                   for each in cast("list[dict[str, Any]]", cast("Mapping[str, Any]", pair)["packets"])]
+        packets: list[dict[str, Any]] = []
+        for each in cast("list[dict[str, Any]]", cast("Mapping[str, Any]", pair)["packets"]):
+            packet = dict(each)
+            _encoded(packet, "png_base64", each["image"], f"the pair's {each['order']} image")
+            packets.append(packet)
         found["pair"] = {**pair, "packets": packets}
     return found
 
@@ -437,7 +454,7 @@ def loop_decide(loop: str, answer_ab: Mapping[str, Any], answer_ba: Mapping[str,
     ``agent.loop.decide``: keep or roll back the loop's waiting step.
 
     :return: {"kept", "reason", "tries", "done", "packet"}, and "png_base64" (the next packet's
-        sheet) unless done.
+        sheet; "png_error" when it cannot be sent, as the step was decided) unless done.
     """
     return _with_sheets(_loop.decide(loop, answer_ab, answer_ba))
 
@@ -454,9 +471,10 @@ def loop_rebase(loop: str) -> dict[str, Any]:
 
 def loop_abandon(loop: str) -> dict[str, Any]:
     """
-    ``agent.loop.abandon``: restore the loop's base and end it.
+    ``agent.loop.abandon``: restore the loop's base (unless a paid regeneration waits to be
+    judged: that stays in the scene) and end it.
 
-    :return: {"loop", "status", "tries"}.
+    :return: {"loop", "status", "tries", "restored"}.
     """
     return dict(_loop.abandon(loop))
 

@@ -911,7 +911,8 @@ def calibrate(reports: Sequence[Mapping[str, Any]], *, quantile: float = 0.05, m
 
 @returns(dynamic=True)  # view names, then region names
 def concept_masks(objects: bpy.types.Object | Sequence[bpy.types.Object],
-                  views: Sequence[str] = ("front", "right", "back")) -> dict[str, dict[str, Mask]]:
+                  views: Sequence[str] = ("front", "right", "back"), *,
+                  yaws: Mapping[str, float] | None = None) -> dict[str, dict[str, Mask]]:
     """
     The asset's own silhouettes as a concept for :func:`check`: per view, each region's pixels
     (:data:`REGIONS`), top row first (``origin="TOP"``), drawn as the silhouette check draws them.
@@ -919,7 +920,13 @@ def concept_masks(objects: bpy.types.Object | Sequence[bpy.types.Object],
     not changed.
 
     :param views: The views (``"side"`` means ``"right"``).
-    :raises ValueError: For an unknown view, or objects holding no mesh with faces.
+    :param yaws: A turn about the up axis per view, in degrees (-180 to 180), to draw that view
+        at; a view not named is drawn at 0. :func:`check` draws each view at the turn that fits
+        the concept best, its silhouette checks' ``detail["yaw"]``: given those, the asset is
+        drawn as the check compared it.
+    :raises TypeError: For ``views`` or ``yaws`` of the wrong type.
+    :raises ValueError: For an unknown view, a yaw for a view not drawn or out of range, or
+        objects holding no mesh with faces.
     """
     every, _roots = _asset_objects(objects)
     meshes = [obj for obj in _meshes(every) if isinstance(obj.data, bpy.types.Mesh) and len(obj.data.polygons)]
@@ -927,13 +934,22 @@ def concept_masks(objects: bpy.types.Object | Sequence[bpy.types.Object],
         raise ValueError(f"objects: {', '.join(repr(o.name) for o in every)} have no faces to draw")
     if isinstance(views, str) or not isinstance(cast(object, views), Sequence):
         raise TypeError(f"views must be a list of view names, not {shown(views)}")
+    names = [_view_name(view) for view in views]
+    turns: dict[str, float] = {}
+    if yaws is not None:
+        if not isinstance(cast(object, yaws), Mapping):
+            raise TypeError(f"yaws must map view names to degrees, not {shown(yaws)}")
+        for key, value in cast(Mapping[object, object], yaws).items():
+            name = _view_name(key)
+            if name not in names:
+                raise ValueError(f"yaws: view {key!r} is not drawn; views: {', '.join(names)}")
+            turns[name] = number(value, f"yaws[{key!r}]", low=-180.0, high=180.0)
     found: dict[str, dict[str, Mask]] = {}
     with ExitStack() as cleanup:
         for obj in meshes:
             _ = outline_off(obj, cleanup)
-        for view in views:
-            name = _view_name(view)
-            found[name] = _regions(_buffer(meshes, name, 0.0, _SILHOUETTE_SIZE, (PART_ATTRIBUTE,)))
+        for name in names:
+            found[name] = _regions(_buffer(meshes, name, turns.get(name, 0.0), _SILHOUETTE_SIZE, (PART_ATTRIBUTE,)))
     return found
 
 

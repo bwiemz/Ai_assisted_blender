@@ -204,6 +204,30 @@ class ValidateGap6LoopTest(unittest.TestCase):
         self.assertEqual(sorted(parts.names(ball).values()), ["base", "dome"])
         self.assertEqual(vloop.own_part([ball, other], ball, "dome"), "dome")
 
+    def test_replay_checks_each_question(self) -> None:
+        """Each waiting question carries its identity (``asked``: its kind, questions and pictures);
+        an answer replayed onto a question other than the one it answered is refused by name,
+        while answers from rounds written before identities replay unchecked (D50)."""
+        first = self.run_case("lumpy", [])["waiting"]
+        self.assertEqual(first["asked"], self.run_case("lumpy", [])["waiting"]["asked"])  # the same question again
+        flaw = critique(first, ("dome", "lumpy", 2))
+        paired = self.run_case("lumpy", [flaw])["waiting"]
+        self.assertNotEqual(paired["asked"], first["asked"])
+        kept = vloop.run_case(vloop.Case("c01", "Ball", "lumpy"), dome, [flaw, AFTER], self.out / "cases" / "c01",
+                              max_tries=3, size=64, compare_size=64, asked=[first["asked"], paired["asked"]])
+        self.assertEqual(kept["waiting"]["kind"], "critique")
+        with self.assertRaisesRegex(ValueError, "c01.*answer 2.*another question"):
+            _ = vloop.run_case(vloop.Case("c01", "Ball", "lumpy"), dome, [flaw, AFTER], self.out / "cases" / "c01",
+                               max_tries=3, size=64, compare_size=64, asked=[first["asked"], first["asked"]])
+        unchecked = vloop.run_case(vloop.Case("c01", "Ball", "lumpy"), dome, [flaw, AFTER], self.out / "cases" / "c01",
+                                   max_tries=3, size=64, compare_size=64, asked=[None, None])
+        self.assertEqual(unchecked["waiting"]["kind"], "critique")
+        # A round's identities come back beside its answers, in the same order.
+        folder = vloop.write_round(self.out, 1, [first])
+        _ = (folder / "answers.json").write_text(json.dumps({"c01": flaw}))
+        self.assertEqual(vloop.asked_so_far(self.out), {"c01": [first["asked"]]})
+        self.assertEqual(vloop.answers_so_far(self.out), {"c01": [flaw]})
+
     def test_write_round_copies_pictures(self) -> None:
         """A round's items name pictures in its own folder only, each under its case's id."""
         waiting = self.run_case("lumpy", [])["waiting"]

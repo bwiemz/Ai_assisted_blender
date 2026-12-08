@@ -21,8 +21,12 @@ measurably helps.
 
 Every try is logged in ``loop_steps``. A try whose operator raises is rolled back at once and
 counted, and only the attempt that raised is spent: the operators applied before it were rolled
-back unjudged, and one routed after it never ran, so both are tried later. Each defect's
-operators are tried in the router's order, each attempt once. A part with weight in vertex group
+back unjudged, and one routed after it never ran, so both are tried later. A try whose after
+cannot be judged (Gate 1, the close-ups or the pair raising) is rolled back and counted too, and
+spends every attempt it applied: a failure that recurs moves the loop on, not round. Each
+defect's operators are tried in the router's order, each attempt once. A step is refused, and
+nothing recorded, while one of the asset's meshes is in Edit mode. The loop's state changes only
+once the label store has the change: a failed write leaves the loop as it was. A part with weight in vertex group
 ``face_normals`` (``agent.hero.FACE_NORMALS_GROUP``: a hero face, shaded by its proxy's normals) is
 never given an operator that replaces its custom normals (the router's ``keep_normals``).
 
@@ -31,7 +35,9 @@ The loop ends, and its checkpoint is dropped, when:
 - it has made ``max_tries`` tries (``done``), or every attempt at the critic's flaw has been
   tried (``exhausted``): its asset then waits in triage as ``cap_hit``;
 - the critic names no flaw (``clean``);
-- it is abandoned (:func:`abandon`, which restores the base).
+- it is abandoned (:func:`abandon`, which restores the base, unless a paid regeneration waits
+  to be judged: that stays in the scene). A step waiting for :func:`decide` is then logged, not
+  kept, and counted; so it is when a loop whose checkpoint is gone is dropped.
 
 A flaw no bounded edit fixes (``inconsistent_back``, ``melted_subpart``) routes to
 ``REGENERATE``: the step applies nothing and returns ``regenerate`` (``{"part", "defect"}``) for
@@ -48,7 +54,8 @@ loop's kept steps.
 
 With a concept, the router's signed operators (scales, offsets) go one way: ``"smaller"`` when
 the part's silhouette region (``hair`` for a hair part, else ``body``) covers more of the figure
-than the concept's does, else ``"larger"``.
+than the concept's does, else ``"larger"``. The asset is drawn for that at the turn Gate 1 fitted
+it to each view (its silhouette checks' ``yaw``), as Gate 1 compared it.
 
 A loop lives in this Blender session, as checkpoints do: its id stays valid until Blender quits.
 
@@ -123,6 +130,8 @@ _SAME_SIZE = 0.02
 _PACKET_KEYS = ("sheet", "questions", "schema", "parts", "asset_id", "packet", "skipped")
 _PAIR_KEYS = ("a", "b", "question", "packets", "path")
 _STEP_KEYS = ("applied", "pair", "gates", "regenerate", "done", "reason")
+#: The statuses that queue the loop's asset in triage as ``cap_hit``.
+_TRIAGED = frozenset({"done", "exhausted"})
 
 
 @dataclass
@@ -175,11 +184,14 @@ def _stale(state: _Loop) -> bool:
 
 
 def _drop_stale(state: _Loop) -> None:
-    """Close a stale loop as abandoned, restoring nothing (its base is gone)."""
+    """Close a stale loop as abandoned, restoring nothing (its base is gone); a step waiting for
+    :func:`decide` is logged, not kept."""
     try:
-        _end(state, "abandoned", triage=False)
+        tries = _abandoned(state, "abandoned before it was decided: the loop lost its checkpoint")
     except ValueError:  # recorded in another label store than today's ($BLENDER_AGENT_LABELS changed)
-        state.status = "abandoned"
+        tries = state.tries
+    state.tries = tries
+    _end(state, "abandoned", written=True)
 
 
 def _open(state: _Loop) -> None:
@@ -305,12 +317,25 @@ def _extent(region: npt.NDArray[np.bool_], figure: npt.NDArray[np.bool_]) -> flo
     return float(region.sum()) / height ** 2 if height else 0.0
 
 
+def _yaws(gates: Mapping[str, Any]) -> dict[str, float]:
+    """The turn Gate 1 fitted the asset to each concept view at (its silhouette checks')."""
+    found: dict[str, float] = {}
+    for check in cast(list[dict[str, Any]], gates.get("checks") or []):
+        yaw = cast(Mapping[str, Any], check.get("detail") or {}).get("yaw")
+        if check.get("name") == "silhouette" and yaw is not None:
+            found.setdefault(str(check["view"]), float(yaw))
+    return found
+
+
 def _direction(state: _Loop, defect: str) -> str | None:
-    """The way the concept says the part should go, for a defect with signed operators."""
+    """The way the concept says the part should go, for a defect with signed operators: the asset
+    drawn at the turn Gate 1 fitted it to each view, as Gate 1 compared it."""
     if state.concept is None or not _signed(defect):
         return None
     concepts = _concepts(state.concept, state.origin)
-    model = concept_masks(_live(state), views=list(concepts))
+    turns = _yaws(state.gates)
+    model = concept_masks(_live(state), views=list(concepts),
+                          yaws={view: turn for view, turn in turns.items() if view in concepts})
     region = "hair" if _named(state.part, ("hair",)) else "body"
     ours = theirs = 0.0
     for view, masks in concepts.items():
@@ -322,37 +347,22 @@ def _direction(state: _Loop, defect: str) -> str | None:
     return "smaller" if ours > theirs else "larger"
 
 
-def _record(state: _Loop, flaw: Mapping[str, Any] | None, ops: Sequence[Mapping[str, Any]], *, kept: bool,
-            reason: str, try_number: int | None = None, tries: int | None = None) -> None:
-    """Log a step and bring the loop's row up to date (``tries``: the count to write, default the
-    loop's), in one transaction."""
+def _write(state: _Loop, *, tries: int | None = None, paid: int | None = None, status: str | None = None,
+           triage: bool = False, step: Mapping[str, Any] | None = None) -> None:
+    """Bring the loop's row up to date (``tries``, ``paid``, ``status``: the values to write,
+    default the loop's), with ``step`` logged (``add_loop_step``'s ``try_number``, ``critique``,
+    ``ops``, ``kept`` and ``reason``) and the asset queued in triage as ``cap_hit`` when
+    ``triage``, in one transaction. The caller changes the loop's state after: a failed write
+    leaves it as it was."""
     count = state.tries if tries is None else tries
     conn = agent_labels.connect()
     try:
         _ = conn.execute("BEGIN IMMEDIATE")
-        _ = agent_labels.add_loop_step(conn, state.id, count if try_number is None else try_number,
-                                       None if flaw is None else dict(flaw), [dict(op) for op in ops], kept=kept,
-                                       reason=reason)
-        agent_labels.update_loop(conn, state.id, tries=count, paid=state.paid, status=state.status)
-        _ = conn.execute("COMMIT")
-    except BaseException:
-        if conn.in_transaction:
-            _ = conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
-
-
-def _end(state: _Loop, status: str, *, triage: bool) -> None:
-    """Close the loop: drop its checkpoint, record its status, and queue its asset as ``cap_hit``."""
-    state.status = status
-    state.pending = None
-    if any(name == state.base for name, _size in _checkpoints()):
-        _drop(state.base)
-    conn = agent_labels.connect()
-    try:
-        _ = conn.execute("BEGIN IMMEDIATE")
-        agent_labels.update_loop(conn, state.id, tries=state.tries, paid=state.paid, status=status)
+        if step is not None:
+            _ = agent_labels.add_loop_step(conn, state.id, step["try_number"], step["critique"], step["ops"],
+                                           kept=step["kept"], reason=step["reason"])
+        agent_labels.update_loop(conn, state.id, tries=count, paid=state.paid if paid is None else paid,
+                                 status=state.status if status is None else status)
         if triage:
             _ = agent_labels.enqueue(conn, state.asset, "cap_hit")
         _ = conn.execute("COMMIT")
@@ -364,16 +374,65 @@ def _end(state: _Loop, status: str, *, triage: bool) -> None:
         conn.close()
 
 
-def _at_most(state: _Loop) -> bool:
-    """End the loop when its tries are spent; whether it ended."""
-    if state.tries < state.max_tries:
-        return False
-    _end(state, "done", triage=True)
-    return True
+def _record(state: _Loop, flaw: Mapping[str, Any] | None, ops: Sequence[Mapping[str, Any]], *, kept: bool,
+            reason: str, try_number: int | None = None, tries: int | None = None, paid: int | None = None,
+            status: str | None = None) -> None:
+    """Log a step and bring the loop's row up to date (``tries``, ``paid``, ``status``: the values
+    to write, default the loop's; a status that ends the loop at its tries, ``done``, also queues
+    its asset as ``cap_hit``), in one transaction (:func:`_write`)."""
+    count = state.tries if tries is None else tries
+    step = {"try_number": count if try_number is None else try_number, "critique": None if flaw is None else dict(flaw),
+            "ops": [dict(op) for op in ops], "kept": kept, "reason": reason}
+    _write(state, tries=count, paid=paid, status=status, triage=status in _TRIAGED, step=step)
+
+
+def _end(state: _Loop, status: str, *, written: bool = False) -> None:
+    """Close the loop: record its status and queue its asset as ``cap_hit`` when it ran out
+    (unless ``written``: :func:`_record` wrote both with its step), then drop its checkpoint."""
+    if not written:
+        _write(state, status=status, triage=status in _TRIAGED)
+    state.status = status
+    state.pending = None
+    if any(name == state.base for name, _size in _checkpoints()):
+        _drop(state.base)
+
+
+def _spent(state: _Loop, tries: int) -> str | None:
+    """``done`` when ``tries`` reaches the loop's ``max_tries`` (the status to write with the try
+    that spent it), else None."""
+    return "done" if tries >= state.max_tries else None
+
+
+def _abandoned(state: _Loop, reason: str) -> int:
+    """Record the loop abandoned, logging a step that waits for :func:`decide` with ``reason`` (not
+    kept; a try, unless it is a regeneration its step counted) in the same write; the tries made."""
+    pending = state.pending
+    if pending is None:
+        _write(state, status="abandoned")
+        return state.tries
+    tries = state.tries if pending.get("regenerated") else state.tries + 1
+    _record(state, cast(dict[str, Any], pending["flaw"]), cast(list[dict[str, Any]], pending["steps"]), kept=False,
+            reason=reason, tries=tries, status="abandoned")
+    return tries
 
 
 def _logged(step: Mapping[str, Any]) -> dict[str, Any]:
     return {"op": step["op"], "params": step["params"], "attempt": step["attempt"]}
+
+
+def _failed(state: _Loop, flaw: Mapping[str, Any], steps: Sequence[Mapping[str, Any]], spent: Sequence[str],
+            reason: str) -> dict[str, Any]:
+    """Log and count a try whose operators or judging failed (the scene restored already), spending
+    the attempts ``spent``; the loop ends when that was its last try. :func:`step`'s result."""
+    tries = state.tries + 1
+    ending = _spent(state, tries)
+    _record(state, flaw, [_logged(each) for each in steps], kept=False, reason=reason, tries=tries, status=ending)
+    state.tried.setdefault(str(flaw["defect"]), []).extend(spent)
+    state.tries = tries
+    if ending is not None:
+        _end(state, ending, written=True)
+    return {"applied": [], "pair": None, "gates": None, "regenerate": None, "done": ending is not None,
+            "reason": reason}
 
 
 def _on_part(state: _Loop, answer: object) -> None:
@@ -497,11 +556,13 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
         ended) and ``reason`` (why nothing waits for a decision: ``clean``, ``regenerate``,
         ``paid_cap``, ``no_tries_left`` (a regeneration on the last try is not offered),
         ``not_regenerable: <why>`` (nor one for a part ``agent.regen.integrate`` refuses), an
-        operator's failure, or every attempt tried; None when ``pair`` waits).
+        operator's failure or the after's failing to be judged (``failed: ...``), or every
+        attempt tried; None when ``pair`` waits).
     :raises TypeError: For an argument of the wrong type.
     :raises ValueError: For an unknown loop, a loop that ended, one waiting for :func:`decide` or
-        :func:`take_regeneration`, or a critique ``agent.critique.submit`` refuses or that names
-        another part (naming the field at fault); nothing changes then.
+        :func:`take_regeneration`, one of the asset's meshes in Edit mode, or a critique
+        ``agent.critique.submit`` refuses or that names another part (naming the field at fault);
+        nothing changes then.
     """
     state = _loop(cast(object, loop))
     _open(state)
@@ -510,14 +571,17 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
     if state.regenerating:
         raise ValueError(f"loop {state.id!r} asked for a regeneration: judge it with take_regeneration (without "
                          "one taken in, its pair shows the part twice and a tie goes on from the base)")
+    for obj in _meshes(_live(state)):
+        if obj.mode == 'EDIT':
+            raise ValueError(f"loop {state.id!r}: {obj.name!r} is in Edit mode, where the operators cannot change it "
+                             "(its mesh is in the edit buffer): leave Edit mode first; nothing was recorded")
     _on_part(state, cast(object, critique))
     said = _submit(state.packet["packet"], critique)
     flaws = cast(list[dict[str, Any]], said["critique"])
     none: dict[str, Any] = {"applied": None, "pair": None, "gates": None, "regenerate": None}
     if not flaws:
-        state.status = "clean"
-        _record(state, None, [], kept=False, reason="clean", try_number=state.tries + 1)
-        _end(state, "clean", triage=False)
+        _record(state, None, [], kept=False, reason="clean", try_number=state.tries + 1, status="clean")
+        _end(state, "clean", written=True)
         return {**none, "done": True, "reason": "clean"}
     flaw = flaws[0]
     defect = str(flaw["defect"])
@@ -529,27 +593,30 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
         if authored and any(op in router.SETS_NORMALS for op in router.TABLE[defect]):
             reason += (f" (those replacing custom normals are left out: the part's come from its proxy, vertex group "
                        f"{FACE_NORMALS_GROUP!r})")
-        state.status = "exhausted"
-        _record(state, flaw, [], kept=False, reason=reason, try_number=state.tries + 1)
-        _end(state, "exhausted", triage=True)
+        _record(state, flaw, [], kept=False, reason=reason, try_number=state.tries + 1, status="exhausted")
+        _end(state, "exhausted", written=True)
         return {**none, "done": True, "reason": reason}
+    tries = state.tries + 1
+    ending = _spent(state, tries)
     if steps[0]["op"] == router.REGENERATE:
-        tried.append(router.REGENERATE)
-        state.tries += 1
-        regenerate = None
+        regenerate, paid, asked = None, state.paid, None
         refused = _refusal(_holder(state), state.part)
         if state.paid:
             reason = "paid_cap"
-        elif state.tries >= state.max_tries:
+        elif ending is not None:
             reason = "no_tries_left"  # nothing would be left to take the regeneration in and judge it
         elif refused is not None:
             reason = f"not_regenerable: {refused}"
         else:
-            state.paid, state.regenerating, reason = 1, True, "regenerate"
-            state.asked = {"flaw": flaw, "step": _logged(steps[0])}
+            paid, reason = 1, "regenerate"
+            asked = {"flaw": flaw, "step": _logged(steps[0])}
             regenerate = {"part": state.part, "defect": defect}
-        _record(state, flaw, [_logged(steps[0])], kept=False, reason=reason)
-        return {**none, "regenerate": regenerate, "done": _at_most(state), "reason": reason}
+        _record(state, flaw, [_logged(steps[0])], kept=False, reason=reason, tries=tries, paid=paid, status=ending)
+        tried.append(router.REGENERATE)
+        state.tries, state.paid, state.regenerating, state.asked = tries, paid, asked is not None, asked
+        if ending is not None:
+            _end(state, ending, written=True)
+        return {**none, "regenerate": regenerate, "done": ending is not None, "reason": reason}
     applied: list[dict[str, Any]] = []
     try:
         for each in steps:
@@ -560,17 +627,18 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
         # Only the attempt that raised is spent. Those applied before it were rolled back unjudged,
         # and one routed after it never ran: both stay to be tried (a melted part's sharpen_creases
         # raises; its bevel is not spent).
-        tried.append(steps[len(applied)]["attempt"])
-        state.tries += 1
-        reason = f"failed: {type(error).__name__}: {error}"
-        _record(state, flaw, [_logged(each) for each in steps], kept=False, reason=reason)
-        return {**none, "applied": [], "done": _at_most(state), "reason": reason}
+        return _failed(state, flaw, steps, [steps[len(applied)]["attempt"]], f"failed: {type(error).__name__}: {error}")
     try:
         after_gates = _gate(state)
-        after = _close_ups(state, f"closeups_{state.tries + 1}_after")
+        after = _close_ups(state, f"closeups_{tries}_after")
         question = f"Which shows the part {state.part!r} better, with less {defect.replace('_', ' ')}?"
-        made = _pair(state.before, after, question, out_dir=str(state.out / f"pair_{state.tries + 1}"))
+        made = _pair(state.before, after, question, out_dir=str(state.out / f"pair_{tries}"))
         pair = {key: made[key] for key in _PAIR_KEYS}
+    except Exception as error:  # noqa: BLE001 (judging the after failing, of any kind, is a failed try: rolled back, logged)
+        _restore(state.base)
+        # Every attempt applied is spent: they ran, and a failure that recurs must move the loop on.
+        return _failed(state, flaw, steps, [str(each["attempt"]) for each in steps],
+                       f"failed: judging the after: {type(error).__name__}: {error}")
     except BaseException:
         _restore(state.base)
         raise
@@ -632,7 +700,8 @@ def decide(loop: str, answer_ab: Mapping[str, str], answer_ba: Mapping[str, str]
         _ = record_implicit(version, "polish_win", pair=state.version)
     else:
         _restore(state.base)
-    _record(state, flaw, steps, kept=kept, reason=reason, tries=tries)
+    ending = _spent(state, tries)
+    _record(state, flaw, steps, kept=kept, reason=reason, tries=tries, status=ending)
     if kept:
         _ = _push(state.base, summary=False)
         state.versions, state.version, state.packet = versions, version, packet
@@ -641,9 +710,10 @@ def decide(loop: str, answer_ab: Mapping[str, str], answer_ba: Mapping[str, str]
     if not regenerated:  # step marked the regeneration tried when it asked for it
         state.tried.setdefault(str(flaw["defect"]), []).extend(str(each["attempt"]) for each in steps)
     state.tries = tries
-    done = _at_most(state)
-    return {"kept": kept, "reason": reason, "tries": state.tries, "done": done,
-            "packet": None if done else state.packet}
+    if ending is not None:
+        _end(state, ending, written=True)
+    return {"kept": kept, "reason": reason, "tries": state.tries, "done": ending is not None,
+            "packet": None if ending is not None else state.packet}
 
 
 @returns(*_STEP_KEYS, nested={"pair": _PAIR_KEYS, "gates": ("before", "after", "regressed"),
@@ -715,17 +785,26 @@ def rebase(loop: str) -> dict[str, Any]:
     return {"loop": state.id, "packet": state.packet, "checkpoint": state.base, "closeups": state.before}
 
 
-@returns("loop", "status", "tries")
+@returns("loop", "status", "tries", "restored")
 def abandon(loop: str) -> dict[str, Any]:
     """
-    End loop ``loop``: restore its base (undoing a step waiting for :func:`decide`) and drop its
-    checkpoint.
+    End loop ``loop``: restore its base, undoing a step waiting for :func:`decide`, and drop its
+    checkpoint. A paid regeneration waiting to be judged (asked for by :func:`step`, or taken in by
+    :func:`take_regeneration`) is not undone: the scene stays as it is, the regeneration in it. A
+    step waiting for decide is logged in ``loop_steps``, not kept, and counted (a regeneration's
+    try was counted when it was asked for).
 
-    :return: ``loop``, ``status`` (``abandoned``) and ``tries``.
-    :raises ValueError: For an unknown loop, or one that ended.
+    :return: ``loop``, ``status`` (``abandoned``), ``tries`` and ``restored`` (whether the base
+        came back; False when a paid regeneration was kept in the scene).
+    :raises ValueError: For an unknown loop, or one that ended. When it raises, nothing has
+        changed.
     """
     state = _loop(cast(object, loop))
     _open(state)
-    _restore(state.base)
-    _end(state, "abandoned", triage=False)
-    return {"loop": state.id, "status": state.status, "tries": state.tries}
+    keep = state.regenerating or bool(state.pending is not None and state.pending.get("regenerated"))
+    tries = _abandoned(state, "abandoned before it was decided")
+    if not keep:
+        _restore(state.base)
+    state.tries = tries
+    _end(state, "abandoned", written=True)
+    return {"loop": state.id, "status": state.status, "tries": state.tries, "restored": not keep}

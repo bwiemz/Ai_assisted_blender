@@ -80,14 +80,16 @@ def register(mcp: FastMCP) -> None:
         call agent_loop_decide.
 
         No pair comes back when nothing waits for a decision (``reason`` says why): ``clean``
-        (no flaw named: the loop ends), an operator's failure (rolled back, counted as a try),
+        (no flaw named: the loop ends), an operator's failure or the after's failing to be
+        judged (rolled back, counted as a try),
         every attempt at the flaw tried (the loop ends, the asset goes to triage), ``regenerate``
         (``regenerate`` gives {"part", "defect"}: the loop's one paid part regeneration; reserve
         it with agent_spend_reserve and loop=<id>, take the result in with agent.regen.integrate,
         then agent_loop_take_regeneration), ``paid_cap`` (a second regeneration, skipped) or
         ``not_regenerable: ...`` (a part integrate refuses: none offered). ``gates``: Gate 1
         passed before and after, and the checks that regressed (a regression is rolled back
-        whatever the judgement).
+        whatever the judgement). Refused, recording nothing, while one of the asset's meshes is
+        in Edit mode. A picture that cannot be sent is named in its packet's ``png_error``.
         """
         result = _as_dict(call_agent("loop_step", {"loop": loop, "critique": critique}))
         pair = result.get("pair")
@@ -146,6 +148,8 @@ def register(mcp: FastMCP) -> None:
     def agent_loop_abandon(loop: str) -> dict[str, Any]:
         """
         End the loop: the file goes back to its base (a step waiting for agent_loop_decide is
-        undone) and its checkpoint is freed. Returns ``loop``, ``status`` and ``tries``.
+        undone, and logged as not kept) and its checkpoint is freed. A paid regeneration waiting to
+        be judged stays in the scene. Returns ``loop``, ``status``, ``tries`` and ``restored``
+        (whether the base came back).
         """
         return _as_dict(call_agent("loop_abandon", {"loop": loop}))

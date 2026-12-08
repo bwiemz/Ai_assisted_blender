@@ -31,7 +31,10 @@ deterministic) and stops it at its first question not yet answered:
 2. The critic, shown that folder alone, writes ``answers.json`` there: ``{case id: answer}``, a
    critique as ``agent.loop.step`` takes it, a pair as ``{"ab": {"winner"}, "ba": {"winner"}}``.
 3. The next run reads every round's answers in order. A case whose answer the loop refuses is
-   asked again, with the refusal.
+   asked again, with the refusal. Each question carries its identity (``asked``: a digest of its
+   kind, part, questions and pictures), and an answer is replayed only onto the question it
+   answered: a case whose replay reaches another question (the code, the assets or the renderer
+   changed since) fails by name. Rounds written before identities replay unchecked.
 
 When no case waits, the run measures each case and writes ``results.json`` and ``report.md``.
 A seeded defect is fixed when the loop undid at least half of what the defect changed in renders
@@ -47,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import hashlib
 import json
 import os
 import random
@@ -158,6 +162,31 @@ def _rounds(out: Path) -> list[Path]:
     return sorted(path for path in folder.iterdir() if path.is_dir() and path.name.isdigit()) if folder.is_dir() else []
 
 
+def _replayed(out: Path) -> tuple[dict[str, list[Any]], dict[str, list[str | None]]]:
+    """Each case's answers and the identities of the questions they answered (None for a round
+    written before identities), in the order of the rounds that asked it."""
+    found: dict[str, list[Any]] = {}
+    identities: dict[str, list[str | None]] = {}
+    for folder in _rounds(out):
+        given = folder / "answers.json"
+        if not given.is_file():
+            raise ValueError(f"round {folder.name} has no answers.json: answer {folder} first")
+        answers = cast(object, json.loads(given.read_text(encoding="utf-8")))
+        if not isinstance(answers, dict):
+            raise TypeError(f"{given} must map case ids to answers")
+        items = cast(list[dict[str, Any]], json.loads((folder / "items.json").read_text(encoding="utf-8"))["items"])
+        asked = [str(item["id"]) for item in items]
+        unknown = sorted(set(cast(dict[str, Any], answers)) - set(asked))
+        if unknown:
+            raise ValueError(f"{given} answers {', '.join(unknown)}, which round {folder.name} did not ask")
+        for case_id, item in zip(asked, items, strict=True):
+            if case_id in answers:
+                found.setdefault(case_id, []).append(cast(dict[str, Any], answers)[case_id])
+                identity = item.get("asked")
+                identities.setdefault(case_id, []).append(None if identity is None else str(identity))
+    return found, identities
+
+
 def answers_so_far(out: Path) -> dict[str, list[Any]]:
     """
     Each case's answers, in the order of the rounds that asked it (a round that left it unanswered
@@ -166,22 +195,18 @@ def answers_so_far(out: Path) -> dict[str, list[Any]]:
     :raises TypeError: For answers that are not a JSON object.
     :raises ValueError: For a round without ``answers.json``, or answers to a case it did not ask.
     """
-    found: dict[str, list[Any]] = {}
-    for folder in _rounds(out):
-        given = folder / "answers.json"
-        if not given.is_file():
-            raise ValueError(f"round {folder.name} has no answers.json: answer {folder} first")
-        answers = cast(object, json.loads(given.read_text(encoding="utf-8")))
-        if not isinstance(answers, dict):
-            raise TypeError(f"{given} must map case ids to answers")
-        asked = [str(item["id"]) for item in json.loads((folder / "items.json").read_text(encoding="utf-8"))["items"]]
-        unknown = sorted(set(cast(dict[str, Any], answers)) - set(asked))
-        if unknown:
-            raise ValueError(f"{given} answers {', '.join(unknown)}, which round {folder.name} did not ask")
-        for case_id in asked:
-            if case_id in answers:
-                found.setdefault(case_id, []).append(cast(dict[str, Any], answers)[case_id])
-    return found
+    return _replayed(out)[0]
+
+
+def asked_so_far(out: Path) -> dict[str, list[str | None]]:
+    """
+    The identity (``asked``) of the question each of :func:`answers_so_far`'s answers answered, in
+    the same order: None for one from a round written before identities.
+
+    :raises TypeError: As :func:`answers_so_far`.
+    :raises ValueError: As :func:`answers_so_far`.
+    """
+    return _replayed(out)[1]
 
 
 def residual(good: np.ndarray, broken: np.ndarray, final: np.ndarray) -> dict[str, Any]:
@@ -337,18 +362,32 @@ def _loop_row(loop_id: str) -> dict[str, Any]:
     return {"tries": int(row[0]), "paid": int(row[1]), "status": str(row[2])}
 
 
+def _identified(item: dict[str, Any]) -> dict[str, Any]:
+    """``item`` with its identity, ``asked``: a digest of what it asks and shows (everything but its
+    case id and refusal: a refused answer's question is asked again, the same), its pictures by
+    their bytes."""
+    digest = hashlib.sha256()
+    asks = {key: value for key, value in item.items() if key not in ("id", "pictures", "refused")}
+    digest.update(json.dumps(asks, sort_keys=True, default=str).encode())
+    for role, picture in sorted(cast(Mapping[str, str], item["pictures"]).items()):
+        digest.update(role.encode())
+        digest.update(Path(picture).read_bytes())
+    return {**item, "asked": digest.hexdigest()[:16]}
+
+
 def _critique_item(case: Case, target: Target, packet: Mapping[str, Any], refused: str | None) -> dict[str, Any]:
     sheet = cast(Mapping[str, Any], packet["sheet"])
-    return {"id": case.id, "kind": "critique", "part": target.part, "pictures": {"sheet": str(sheet["path"])},
-            "panels": list(cast(list[str], sheet["panels"])),
-            "questions": [{key: q[key] for key in ("id", "text", "panels")}
-                          for q in cast(list[Mapping[str, Any]], packet["questions"])],
-            "skipped": packet["skipped"], "refused": refused}
+    return _identified({"id": case.id, "kind": "critique", "part": target.part,
+                        "pictures": {"sheet": str(sheet["path"])}, "panels": list(cast(list[str], sheet["panels"])),
+                        "questions": [{key: q[key] for key in ("id", "text", "panels")}
+                                      for q in cast(list[Mapping[str, Any]], packet["questions"])],
+                        "skipped": packet["skipped"], "refused": refused})
 
 
 def _pair_item(case: Case, pair: Mapping[str, Any], refused: str | None) -> dict[str, Any]:
     pictures = {str(p["order"]).lower(): str(p["image"]) for p in cast(list[Mapping[str, Any]], pair["packets"])}
-    return {"id": case.id, "kind": "pair", "question": pair["question"], "pictures": pictures, "refused": refused}
+    return _identified({"id": case.id, "kind": "pair", "question": pair["question"], "pictures": pictures,
+                        "refused": refused})
 
 
 def _pair_answer(answer: object) -> tuple[Mapping[str, str], Mapping[str, str]]:
@@ -359,16 +398,21 @@ def _pair_answer(answer: object) -> tuple[Mapping[str, str], Mapping[str, str]]:
 
 
 def run_case(case: Case, target_of: Callable[[], Target], answers: Sequence[object], folder: Path, *,
-             max_tries: int = MAX_TRIES, size: int = SIZE, compare_size: int = COMPARE_SIZE) -> dict[str, Any]:
+             max_tries: int = MAX_TRIES, size: int = SIZE, compare_size: int = COMPARE_SIZE,
+             asked: Sequence[str | None] = ()) -> dict[str, Any]:
     """
     Replay ``case`` from the start: open its asset (``target_of``), measure the good copy, break it,
     begin its loop and give it ``answers`` in order, until the loop ends or waits for an answer not
-    yet given (its loop is then abandoned: one loop is open at a time).
+    yet given (its loop is then abandoned: one loop is open at a time). ``asked``: the identity of
+    the question each answer answered (:func:`asked_so_far`); an answer is given only to that
+    question (None, or none given: unchecked).
 
     :return: ``id``, ``asset``, ``defect``, ``part``, ``object``, ``state`` (``waiting`` or
         ``done``), ``waiting`` (the question, as :func:`write_round` takes it, when waiting),
         ``log`` (each answer given and what the loop did with it) and ``outcome`` (when done).
     :raises Skipped: When the defect cannot be made on the part (``agent.defects.inject`` refuses).
+    :raises ValueError: When an answer would be given to another question than the one it
+        answered.
     """
     target = target_of()
     objects = [bpy.data.objects[name] for name in target.objects]
@@ -395,14 +439,22 @@ def run_case(case: Case, target_of: Callable[[], Target], answers: Sequence[obje
     refused: str | None = None
     regenerations = 0
     given = iter(answers)
+    count = 0
     done = False
     try:
         while not done:
             answer = next(given, _NONE)
-            if answer is _NONE:
-                record["waiting"] = (_critique_item(case, target, packet, refused) if pair is None
-                                     else _pair_item(case, pair, refused))
-                return record
+            if answer is _NONE or (count < len(asked) and asked[count] is not None):
+                waiting = (_critique_item(case, target, packet, refused) if pair is None
+                           else _pair_item(case, pair, refused))
+                if answer is _NONE:
+                    record["waiting"] = waiting
+                    return record
+                if waiting["asked"] != asked[count]:
+                    raise ValueError(f"case {case.id}: answer {count + 1} was given to another question than the "
+                                     f"{waiting['kind']} it would answer now (the code, the assets or the renderer "
+                                     "changed since): start a fresh out_dir")
+            count += 1
             kind = "critique" if pair is None else "pair"
             try:
                 result = (loop.step(loop_id, cast(Mapping[str, Any], answer)) if pair is None
@@ -574,6 +626,7 @@ def main(argv: Sequence[str]) -> int:
     out = cast(Path, args.out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     given = answers_so_far(out)
+    identities = asked_so_far(out)
     number = len(_rounds(out)) + 1
     run_dir = out / "runs" / f"{number:02d}"
     if run_dir.exists():
@@ -588,7 +641,8 @@ def main(argv: Sequence[str]) -> int:
     for case in all_cases:
         with rec.step(f"case:{case.id}") as entry:
             entry.update(run_case(case, functools.partial(open_target, case.asset, assets, out), given.get(case.id, []),
-                                  out / "cases" / case.id, max_tries=cast(int, args.max_tries), size=cast(int, args.size)))
+                                  out / "cases" / case.id, max_tries=cast(int, args.max_tries), size=cast(int, args.size),
+                                  asked=identities.get(case.id, [])))
     records = {name.removeprefix("case:"): step for name, step in rec.steps.items()}
     waiting = [cast(Mapping[str, Any], r["waiting"]) for r in records.values() if r.get("waiting") is not None]
     header: dict[str, Any] = {"assets_dir": str(assets), "labels": str(labels), "blender": bpy.app.version_string,
