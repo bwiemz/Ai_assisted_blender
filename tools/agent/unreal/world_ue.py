@@ -20,8 +20,10 @@ and ``AGENT_UE_ARG_MODE``:
   ``mean``), ``placements`` (each placement actor's ``label``, ``hlod_layer``, ``meshes``:
   instances per mesh package, ``transforms``: per mesh package each instance's world ``location``,
   ``rotation``, a quaternion x, y, z, w, and ``scale``, ``mobility`` and ``bounds``: ``min`` and
-  ``max``), ``setups`` (``read_hlod_setups``'s) and ``hlod_actors`` (each HLOD actor's ``label``,
-  ``folder`` and ``bounds``, from its descriptor; ``loaded``, and what the loaded actor holds:
+  ``max``, its instanced components'), ``setups`` (``read_hlod_setups``'s) and ``hlod_actors``
+  (each HLOD actor's ``label``, ``folder`` and ``bounds``, from its descriptor; ``loaded``, as the
+  editor loaded it or else from its package (the editor loads no Instancing layer's spatially
+  loaded HLOD actor), and what the loaded actor holds:
   ``meshes``, its static mesh components showing a mesh, and ``instances``, an instanced
   component's instances or 1 for each other).
 
@@ -274,10 +276,17 @@ def placed(component, index):
             "scale": vector(moved.scale3d)}
 
 
-def bounds(actor):
-    """An actor's bounds, all its components': ``min`` and ``max``."""
-    origin, extent = actor.get_actor_bounds(False)
-    return {"min": vector(origin - extent), "max": vector(origin + extent)}
+def bounds(components):
+    """The bounds of a placement actor's instanced ``components``, its instances: ``min`` and ``max``.
+    Not ``get_actor_bounds``, which counts the editor-only sprite its root shows at the actor's
+    origin, a cell's corner, far from the instances an HLOD actor covers."""
+    low = high = None
+    for component in components:
+        origin, extent, _ = unreal.SystemLibrary.get_component_bounds(component)
+        first, last = vector(origin - extent), vector(origin + extent)
+        low = first if low is None else [min(a, b) for a, b in zip(low, first)]
+        high = last if high is None else [max(a, b) for a, b in zip(high, last)]
+    return {"min": low, "max": high}
 
 
 def read_landscape():
@@ -323,7 +332,7 @@ def read_placements():
         layer = actor.get_editor_property("hlod_layer")
         found.append({"label": label, "hlod_layer": layer.get_path_name() if layer is not None else None,
                       "meshes": meshes, "transforms": transforms, "mobility": sorted(mobility),
-                      "bounds": bounds(actor)})
+                      "bounds": bounds(components)})
     record["placements"] = sorted(found, key=lambda item: item["label"])
 
 
@@ -340,9 +349,17 @@ def held(actor):
     return meshes, instances
 
 
+def unloaded(desc):
+    """The HLOD actor ``desc`` describes, from its package, or None: the editor loads no spatially
+    loaded HLOD actor of an Instancing layer (the layers' default editor loading behaviour), so what
+    one holds is read from its package, loaded here and never saved."""
+    unreal.load_package(str(desc.get_editor_property("actor_package")))
+    return unreal.find_object(None, str(desc.get_editor_property("actor_path")))
+
+
 def read_hlods():
     """The level's HLOD setups (``AgentWorldLibrary.read_hlod_setups``) and each HLOD actor (from its
-    descriptor, and what it holds when loaded) read back into the record's ``setups`` and
+    descriptor, and what it holds: as the editor loaded it, else from its package) read back into the record's ``setups`` and
     ``hlod_actors`` (module notes)."""
     record["setups"] = json.loads(unreal.AgentWorldLibrary.read_hlod_setups(editor_world()))
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
@@ -353,7 +370,7 @@ def read_hlods():
         if class_of(desc) != "WorldPartitionHLOD":
             continue
         label, box = str(desc.get_editor_property("label")), desc.get_editor_property("bounds")
-        actor = loaded.get(label)
+        actor = loaded.get(label) or unloaded(desc)
         meshes, instances = held(actor) if actor is not None else (None, None)
         found.append({"label": label, "folder": str(desc.get_editor_property("folder_path")),
                       "bounds": {"min": vector(box.min), "max": vector(box.max)}, "loaded": actor is not None,

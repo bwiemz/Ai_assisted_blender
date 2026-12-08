@@ -19,6 +19,7 @@ import struct
 import sys
 import tempfile
 import time
+import types
 import unittest
 import urllib.request
 import zlib
@@ -612,6 +613,203 @@ class BuildRunTest(unittest.TestCase):
         self.assertEqual(found["logs"], {"make": str(folder / "world" / "District" / "make.log"), "hlods": None,
                                          "read": None})
         self.assertTrue((folder / "world" / "District" / world.WORLD_FILE).is_file())
+
+
+class Vec:
+    """A stand-in ``unreal.Vector``: x, y and z, added and subtracted."""
+
+    x: float
+    y: float
+    z: float
+
+    def __init__(self, x: float, y: float, z: float) -> None:
+        self.x, self.y, self.z = x, y, z
+
+    def __add__(self, other: "Vec") -> "Vec":
+        return Vec(self.x + other.x, self.y + other.y, self.z + other.z)
+
+    def __sub__(self, other: "Vec") -> "Vec":
+        return Vec(self.x - other.x, self.y - other.y, self.z - other.z)
+
+
+class FakeStaticMesh:
+    """A stand-in ``unreal.StaticMeshComponent``: its mesh, and its bounds (``low``, ``high``)."""
+
+    mesh: str | None
+    low: list[float]
+    high: list[float]
+
+    def __init__(self, mesh: str | None, low: Sequence[float], high: Sequence[float]) -> None:
+        self.mesh, self.low, self.high = mesh, list(low), list(high)
+
+    def get_editor_property(self, name: str) -> Any:
+        if name == "static_mesh":
+            return None if self.mesh is None else types.SimpleNamespace(get_path_name=lambda: self.mesh)
+        if name == "mobility":
+            return types.SimpleNamespace(name="STATIC")
+        raise KeyError(name)
+
+
+class FakeInstanced(FakeStaticMesh):
+    """A stand-in instanced static mesh component, an instance at each of ``locations``."""
+
+    locations: list[list[float]]
+
+    def __init__(self, mesh: str, locations: Sequence[Sequence[float]], low: Sequence[float],
+                 high: Sequence[float]) -> None:
+        super().__init__(mesh, low, high)
+        self.locations = [list(location) for location in locations]
+
+    def get_instance_count(self) -> int:
+        return len(self.locations)
+
+    def get_instance_transform(self, index: int, _world: bool) -> Any:
+        return types.SimpleNamespace(translation=Vec(*self.locations[index]), scale3d=Vec(1.0, 1.0, 1.0),
+                                     rotation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0))
+
+
+class FakeHierarchical(FakeInstanced):
+    """A stand-in ``unreal.HierarchicalInstancedStaticMeshComponent``."""
+
+
+class FakeActor:
+    """A stand-in actor of class ``kind``: its label and components, and the editor-only sprite its
+    root shows at ``origin``, which ``get_actor_bounds`` counts as Unreal's does."""
+
+    label: str
+    kind: str
+    components: list[FakeStaticMesh]
+    origin: list[float]
+
+    def __init__(self, label: str, kind: str, components: Sequence[FakeStaticMesh],
+                 origin: Sequence[float] = (0.0, 0.0, 0.0)) -> None:
+        self.label, self.kind, self.components, self.origin = label, kind, list(components), list(origin)
+
+    def get_actor_label(self) -> str:
+        return self.label
+
+    def get_class(self) -> Any:
+        return types.SimpleNamespace(get_name=lambda: self.kind)
+
+    def get_components_by_class(self, kind: type) -> list[FakeStaticMesh]:
+        return [component for component in self.components if isinstance(component, kind)]
+
+    def get_actor_bounds(self, _only_colliding: bool) -> tuple[Vec, Vec]:
+        lows = [component.low for component in self.components] + [[v - 16.0 for v in self.origin]]
+        highs = [component.high for component in self.components] + [[v + 16.0 for v in self.origin]]
+        low, high = [min(v) for v in zip(*lows, strict=True)], [max(v) for v in zip(*highs, strict=True)]
+        centre = Vec(*((a + b) / 2.0 for a, b in zip(low, high, strict=True)))
+        return centre, Vec(*((b - a) / 2.0 for a, b in zip(low, high, strict=True)))
+
+    def get_editor_property(self, name: str) -> Any:
+        if name == "hlod_layer":
+            return types.SimpleNamespace(get_path_name=lambda: "/Game/World/District/HL_Instanced.HL_Instanced")
+        raise KeyError(name)
+
+
+def component_bounds(component: FakeStaticMesh) -> tuple[Vec, Vec, float]:
+    """``unreal.SystemLibrary.get_component_bounds`` for a stand-in component."""
+    low, high = component.low, component.high
+    return (Vec(*((a + b) / 2.0 for a, b in zip(low, high, strict=True))),
+            Vec(*((b - a) / 2.0 for a, b in zip(low, high, strict=True))), 0.0)
+
+
+def fake_level(actors: Sequence[FakeActor], descs: Sequence[Any] = (),
+               packages: dict[str, FakeActor] | None = None) -> tuple[Any, list[str]]:
+    """A stand-in ``unreal`` with ``actors`` in the open level, ``descs`` its actor descriptors and
+    ``packages`` the actors each package holds (found by path once loaded); and the packages loaded."""
+    fake: Any = types.ModuleType("unreal")
+    loaded: list[str] = []
+    found: dict[str, FakeActor] = {}
+    subsystems = {"actors": types.SimpleNamespace(get_all_level_actors=lambda: list(actors)),
+                  "editor": types.SimpleNamespace(get_editor_world=lambda: "world")}
+    fake.EditorActorSubsystem, fake.UnrealEditorSubsystem = "actors", "editor"
+
+    def get_editor_subsystem(kind: str) -> object:
+        return subsystems[kind]
+
+    def read_hlod_setups(_world: object) -> str:
+        return "{}"
+
+    def find_object(_outer: object, path: str) -> FakeActor | None:
+        return found.get(path)
+
+    fake.get_editor_subsystem = get_editor_subsystem
+    fake.EditorAssetLibrary = types.SimpleNamespace()
+    fake.StaticMeshComponent, fake.InstancedStaticMeshComponent = FakeStaticMesh, FakeInstanced
+    fake.HierarchicalInstancedStaticMeshComponent = FakeHierarchical
+    fake.SystemLibrary = types.SimpleNamespace(get_component_bounds=component_bounds)
+    fake.AgentWorldLibrary = types.SimpleNamespace(read_hlod_setups=read_hlod_setups)
+    fake.WorldPartitionBlueprintLibrary = types.SimpleNamespace(get_actor_descs=lambda: list(descs))
+
+    def load_package(name: str) -> object:
+        loaded.append(name)
+        for path, actor in (packages or {}).items():
+            if path.startswith(f"{name}."):
+                found[path] = actor
+        return object()
+
+    fake.load_package = load_package
+    fake.find_object = find_object
+    return fake, loaded
+
+
+def hlod_desc(label: str, path: str) -> Any:
+    """A stand-in descriptor of an HLOD actor ``label`` at ``path`` (its package, the part before the dot)."""
+    values = {"native_class": types.SimpleNamespace(get_name=lambda: "WorldPartitionHLOD"), "label": label,
+              "folder_path": f"HLOD/{label.split('/')[0]}", "actor_path": path, "actor_package": path.split(".")[0],
+              "bounds": types.SimpleNamespace(min=Vec(0.0, 0.0, 0.0), max=Vec(100.0, 100.0, 100.0))}
+    return types.SimpleNamespace(get_editor_property=values.__getitem__)
+
+
+def world_ue_with(fake: Any, folder: Path) -> types.SimpleNamespace:
+    """``world_ue.py``'s functions in its ``read`` mode, defined with ``fake`` as its ``unreal`` (its ticks left out)."""
+    path = Path(__file__).resolve().parent / "world_ue.py"
+    source = path.read_text(encoding="utf-8")
+    spec = folder / "spec.json"
+    _ = spec.write_text(json.dumps({"name": "District"}), encoding="utf-8")
+    namespace: dict[str, Any] = {"__name__": "world_ue", "__file__": str(path)}
+    env = {"AGENT_UE_ARG_SPEC": str(spec), "AGENT_UE_ARG_OUT": str(folder / "read.json"), "AGENT_UE_ARG_MODE": "read"}
+    with mock.patch.dict(sys.modules, {"unreal": fake}), mock.patch.dict(os.environ, env):
+        exec(compile(source[:source.index("\n# The ticks")], str(path), "exec"), namespace)  # noqa: S102 (this checkout's world_ue.py)
+    return types.SimpleNamespace(**namespace)
+
+
+class ReadTest(unittest.TestCase):
+    """``world_ue.py``'s readback, with Unreal stubbed."""
+
+    def test_placement_bounds_are_its_instances(self) -> None:
+        """A placement actor's ``bounds`` are its instanced components': the editor-only sprite its
+        root shows at the actor's origin, a cell's corner far from its instances, is left out (the
+        HLOD coverage check judges the bounds' centre)."""
+        lamps = FakeHierarchical("/Game/Lamp/SM_Lamp.SM_Lamp", [[-5900.0, 1997.0, 740.0], [-560.0, 1257.0, 623.0]],
+                                 [-6730.0, 1245.0, 623.0], [-470.0, 2087.0, 1190.0])
+        actor = FakeActor("District_-1_-1_Instanced", "Actor", [lamps], origin=(-12800.0, 12800.0, 0.0))
+        fake, _ = fake_level([actor])
+        world_ue = world_ue_with(fake, scratch(self))
+        world_ue.read_placements()
+        (placement,) = world_ue.record["placements"]
+        self.assertEqual(placement["bounds"], {"min": [-6730.0, 1245.0, 623.0], "max": [-470.0, 2087.0, 1190.0]})
+        self.assertEqual(placement["meshes"], {"/Game/Lamp/SM_Lamp": 2})
+
+    def test_unloaded_hlod_actor_read_from_its_package(self) -> None:
+        """An HLOD actor the editor leaves unloaded (an Instancing layer's, by the editor's default) is
+        read from its package; one the editor loaded is read as it is, its package left alone; one
+        whose package does not hold it stays not loaded."""
+        merged = FakeActor("HL_Merged/Cell", "WorldPartitionHLOD", [FakeStaticMesh("/Game/M.M", [0, 0, 0], [1, 1, 1])])
+        instanced = FakeActor("HL_Instanced/Cell", "WorldPartitionHLOD",
+                              [FakeInstanced("/Game/Lamp/SM_Lamp.SM_Lamp", [[0, 0, 0]] * 4, [0, 0, 0], [1, 1, 1])])
+        descs = [hlod_desc("HL_Merged/Cell", "/Game/A/MERGED.HL_Merged_1"),
+                 hlod_desc("HL_Instanced/Cell", "/Game/A/INSTANCED.HL_Instanced_1"),
+                 hlod_desc("HL_Instanced/Gone", "/Game/A/GONE.HL_Instanced_2")]
+        fake, loaded = fake_level([merged], descs, {"/Game/A/INSTANCED.HL_Instanced_1": instanced})
+        world_ue = world_ue_with(fake, scratch(self))
+        world_ue.read_hlods()
+        by_label = {item["label"]: item for item in world_ue.record["hlod_actors"]}
+        self.assertEqual([(by_label[label]["loaded"], by_label[label]["meshes"], by_label[label]["instances"])
+                          for label in ("HL_Merged/Cell", "HL_Instanced/Cell", "HL_Instanced/Gone")],
+                         [(True, 1, 1), (True, 1, 4), (False, None, None)])
+        self.assertEqual(loaded, ["/Game/A/INSTANCED", "/Game/A/GONE"])
 
 
 if __name__ == "__main__":
