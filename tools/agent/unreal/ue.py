@@ -51,6 +51,8 @@ CONTENT_FOLDER = "BlenderAgent"
 ZEN_PORT = int(os.environ.get("BLENDER_AGENT_UE_ZEN_PORT", "8559"))
 #: The most memory an Unreal run may take.
 MEMORY_MAX = "20G"
+#: UBT's exit codes when its dotnet segfaults: the shell's 128 + SIGSEGV, or the signal itself.
+UBT_CRASHED = (128 + signal.SIGSEGV, -signal.SIGSEGV)
 #: The code plugins ``make_project`` can copy into a project (``Plugins/<name>`` beside this file).
 PLUGINS = Path(__file__).resolve().parent / "Plugins"
 #: What of a plugin is source, and copied: the rest (Binaries, Intermediate) is built in the project.
@@ -523,6 +525,11 @@ def build_plugins(project: Path, *, jobs: int = 8, timeout: float = 3600.0) -> U
     second dry run finds the header tool's output up to date, and it lists only what the build
     really needs.
 
+    A dry run or build whose UBT crashed (``UBT_CRASHED``) runs once more. UBT's dotnet can
+    segfault in the Build Accelerator's trace code (``libUbaHost.so``, ``Trace_TaskEnd``); 5.9
+    runs every action through that executor (``-NoUBA`` only turns its detouring off), and the
+    crash comes and goes. A second crash is returned as it is.
+
     :return: The build; its log (UBT's output) is ``Saved/Logs/agent_build.log`` in the project,
         UBT's own ``Saved/Logs/agent_ubt.log``. A failed dry run is returned as it is.
     :raises RuntimeError: Without ``bwrap``, when the build would make or remake engine files, or
@@ -534,8 +541,8 @@ def build_plugins(project: Path, *, jobs: int = 8, timeout: float = 3600.0) -> U
     changes: list[str] = []
     for _ in range(2):
         listing.unlink(missing_ok=True)
-        dry = _run(capped(build_command(project, log=log.with_name("agent_ubt_dry.log"), jobs=jobs, outdated=listing)),
-                   log.with_name("agent_build_dry.log"), timeout, dict(os.environ))
+        dry = _ubt(build_command(project, log=log.with_name("agent_ubt_dry.log"), jobs=jobs, outdated=listing),
+                   log.with_name("agent_build_dry.log"), timeout)
         if dry.returncode != 0:
             return dry
         if not listing.is_file():
@@ -547,8 +554,15 @@ def build_plugins(project: Path, *, jobs: int = 8, timeout: float = 3600.0) -> U
     if changes:
         raise RuntimeError(f"the build would make or remake {len(changes)} files in the engine, so it was not run "
                            f"(see {listing}): {', '.join(changes[:5])}")
-    return _run(capped(build_command(project, log=log.with_name("agent_ubt.log"), jobs=jobs)), log, timeout,
-                dict(os.environ))
+    return _ubt(build_command(project, log=log.with_name("agent_ubt.log"), jobs=jobs), log, timeout)
+
+
+def _ubt(line: list[str], log: Path, timeout: float) -> UERun:
+    """UBT's ``line`` run capped, and once more if it crashed (``build_plugins``)."""
+    run = _run(capped(line), log, timeout, dict(os.environ))
+    if run.returncode in UBT_CRASHED:
+        run = _run(capped(line), log, timeout, dict(os.environ))
+    return run
 
 
 def _need_zen() -> None:

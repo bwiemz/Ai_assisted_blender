@@ -402,6 +402,43 @@ class UERunnerTest(unittest.TestCase):
                 self.assertFalse(any(a.startswith("-WriteOutdatedActions=") for a in settled.calls[2]))
                 self.assertEqual(run.log.name, "agent_build.log")
 
+    def test_a_crashed_ubt_runs_once_more(self) -> None:
+        """UBT's dotnet can segfault in the Build Accelerator's trace code (exit code 139, or -11 when
+        the signal reaches the runner): that dry run or build runs once more, and a second crash is
+        returned as it is. Other failures are not retried."""
+        with tempfile.TemporaryDirectory() as root:
+            project = ue.make_project(Path(root) / "AgentCheck")
+            engine = Path(root) / "UE"
+
+            def fake(*codes: int) -> mock.Mock:
+                """A run ending, call by call, with ``codes``; a dry run lists one plugin file."""
+                def run(line: list[str], log: Path, _timeout: float, _env: object) -> ue.UERun:
+                    dry = next((a for a in line if a.startswith("-WriteOutdatedActions=")), None)
+                    if dry is not None:
+                        Path(dry.split("=", 1)[1]).write_text(json.dumps(
+                            {"Actions": [{"ProducedItems": [str(project.parent / "y.o")]}]}))
+                    return ue.UERun(codes[run_mock.call_count - 1], log, [], [], 1.0)
+
+                run_mock = mock.Mock(side_effect=run)
+                return run_mock
+
+            with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_ROOT": str(engine)}), \
+                    mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+                for crash in (139, -11):
+                    with self.subTest(crash=crash):
+                        both = fake(crash, 0, crash, 0)  # the dry run crashes, then the build
+                        with mock.patch.object(ue, "_run", both):
+                            self.assertEqual(ue.build_plugins(project).returncode, 0)
+                        self.assertEqual(both.call_count, 4)
+                        twice = fake(0, crash, crash)
+                        with mock.patch.object(ue, "_run", twice):
+                            self.assertEqual(ue.build_plugins(project).returncode, crash)
+                        self.assertEqual(twice.call_count, 3)
+                failed = fake(0, 6)
+                with mock.patch.object(ue, "_run", failed):
+                    self.assertEqual(ue.build_plugins(project).returncode, 6)
+                self.assertEqual(failed.call_count, 2)
+
     def test_automation_command_and_results(self) -> None:
         line = ue.automation_command(Path("/ue/UnrealEditor"), Path("/p/AgentCheck.uproject"), "BlenderAgent.Springs")
         self.assertEqual(line[:2], ["/ue/UnrealEditor", "/p/AgentCheck.uproject"])
