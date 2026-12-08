@@ -7,7 +7,6 @@
 """Toon look-dev: settings, the EEVEE toon material, the outline shell and the shared light."""
 
 import dataclasses
-import hashlib
 import importlib
 import inspect
 import json
@@ -18,12 +17,14 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any, cast, override
 from unittest import mock
 
 import agent
 import bpy
 import numpy as np
+from agent import image as agent_image
 from mathutils import Vector
 
 
@@ -580,20 +581,27 @@ class ToonAntiAliasTest(unittest.TestCase):
 
     def test_toon_aa_default_unchanged(self) -> None:
         """aa is 1 by default in the Python API, where it changes nothing (``style.check``'s numbers
-        stay put): ``toon.shade`` and the TOON view at aa=1 draw this scene to the digests pinned
-        here. A deliberate change to toon shading, or a GPU driver that rasterises differently,
-        re-pins them after a look at the pictures. The MCP toon snapshot defaults to 2."""
+        stay put): ``toon.shade`` and the TOON view at aa=1 draw this scene alike, and as the picture
+        kept in ``data/toon_aa1.png`` within a rasteriser's noise (at most 0.5 % of the pixels off
+        by over 2 levels of 255, the mean at most one level). A deliberate change to toon shading
+        re-pins it after a look at the pictures: run this file with ``AGENT_REPIN_TOON=1``. The MCP
+        toon snapshot defaults to 2."""
         obj = sphere(32, 16)
         bpy.ops.object.shade_smooth()
         _ = agent.toon.setup(obj, shadow_softness=0.0)
         buffer = agent.snapshot.gbuffer([obj], "three_quarter", size=96)
-        drawn = {
-            "shade": agent.toon.shade(buffer, aa=1),
-            "view_pixels": agent.snapshot.view_pixels([obj], "three_quarter", "TOON", size=96, aa=1),
-        }
-        digests = {name: hashlib.sha256(np.ascontiguousarray(px).tobytes()).hexdigest()[:16]
-                   for name, px in drawn.items()}
-        self.assertEqual(digests, {"shade": "8f7bb1d6371040a0", "view_pixels": "8f7bb1d6371040a0"})
+        shade = agent.toon.shade(buffer, aa=1)
+        np.testing.assert_array_equal(
+            agent.snapshot.view_pixels([obj], "three_quarter", "TOON", size=96, aa=1), shade)
+        kept = Path(__file__).with_name("data") / "toon_aa1.png"
+        if os.environ.get("AGENT_REPIN_TOON"):
+            _ = agent_image.write(kept, shade / 255.0, origin="BOTTOM")
+            self.skipTest(f"re-pinned {kept}")
+        want = np.round(agent_image.read(kept, origin="BOTTOM") * 255.0)
+        off = np.abs(shade.astype(np.float64) - want).max(axis=-1)  # shade is 8-bit
+        self.assertEqual(off.shape, (96, 96))
+        self.assertLessEqual(int((off > 2.0).sum()), int(0.005 * off.size), "pixels off by over 2 levels")
+        self.assertLessEqual(float(off.mean()), 1.0)
         for function in (agent.toon.shade, agent.snapshot.view_pixels, agent.snapshot.multiview, agent.snapshot.sheet,
                          agent.snapshot.diagnostic_sheet):
             self.assertEqual(inspect.signature(function).parameters["aa"].default, 1, function.__name__)
