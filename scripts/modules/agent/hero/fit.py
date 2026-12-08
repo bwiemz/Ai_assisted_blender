@@ -30,7 +30,7 @@ Typical use::
 
 from __future__ import annotations
 
-__all__ = ("REGIONS", "measure", "to_concept")
+__all__ = ("DEFAULT_KEYS", "REGIONS", "measure", "to_concept")
 
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
@@ -40,6 +40,7 @@ from typing import Any, cast
 import bpy
 import numpy as np
 import numpy.typing as npt
+from mathutils import Matrix
 
 from .._numbers import number, real, shown, whole
 from .._outline import outline_off
@@ -88,6 +89,12 @@ REGIONS: dict[str, tuple[str, tuple[str, ...]]] = {
     "feet": ("parts", ("foot_L", "foot_R")),
 }
 
+#: The sliders :func:`to_concept` fits when it is given no keys: the proportions a concept sheet
+#: shows in silhouette (head, neck, shoulders, torso, limbs, hands, chest, waist and hips) and the
+#: eyes, which a marked eye box fits. Few enough for the default budget to settle; the library's
+#: other sliders (the face's shapes, the build blends) want their keys named.
+DEFAULT_KEYS: tuple[str, ...] = ("head_size", "neck_length", "shoulder_width", "torso_length", "arm_length",
+                                 "hand_size", "leg_length", "chest", "waist", "hips", "eye_size")
 #: Pixels per side of the silhouette renders (as gate.check's).
 _SIZE = 512
 #: Turns ``reference.align`` tries per view, each a render.
@@ -145,26 +152,58 @@ def _hull_perimeter(points: Floats) -> float:
 
 
 def _girth(co: Floats, edges: Ints, height: float) -> float:
-    """The tape-measure girth (convex hull perimeter) of ``edges``' crossings of plane z = ``height``."""
-    a, b = co[edges[:, 0]], co[edges[:, 1]]
-    crossing = (a[:, 2] - height) * (b[:, 2] - height) < 0.0
+    """
+    The tape-measure girth (convex hull perimeter) of ``edges`` cut by plane z = ``height``: where
+    they cross it, and their ends that lie on it (a plane through a ring of vertices measures the
+    ring); 0 for a plane that misses them.
+    """
+    side = co[:, 2] - height
+    a, b = edges[:, 0], edges[:, 1]
+    crossing = side[a] * side[b] < 0.0
     a, b = a[crossing], b[crossing]
-    t = (height - a[:, 2]) / (b[:, 2] - a[:, 2])
-    return _hull_perimeter(a[:, :2] + (b[:, :2] - a[:, :2]) * t[:, None])
+    t = side[a] / (side[a] - side[b])
+    cut = co[a, :2] + (co[b, :2] - co[a, :2]) * t[:, None]
+    on = np.unique(edges[side[edges] == 0.0])
+    return _hull_perimeter(np.concatenate([cut, co[on, :2]]))
+
+
+def _at_rest(obj: bpy.types.Object, cleanup: ExitStack) -> None:
+    """
+    Set aside the pose of the rigs that deform ``obj`` (its Armature modifiers') until ``cleanup``
+    closes: each rig at its rest position, and each pose bone's own transform cleared, which the
+    pose correctives' drivers read. Both are restored after.
+    """
+    identity = Matrix.Identity(4)
+    for modifier in obj.modifiers:
+        rig = modifier.object if isinstance(modifier, bpy.types.ArmatureModifier) else None
+        if rig is None or rig.type != 'ARMATURE' or rig.pose is None:
+            continue
+        armature = cast(bpy.types.Armature, rig.data)
+        if armature.pose_position != 'REST':
+            cleanup.callback(setattr, armature, "pose_position", armature.pose_position)
+            armature.pose_position = 'REST'
+        for bone in rig.pose.bones:
+            if bone.matrix_basis != identity:
+                cleanup.callback(setattr, bone, "matrix_basis", bone.matrix_basis.copy())
+                bone.matrix_basis = identity
 
 
 @returns("height", "head_height", "heads_tall", "chest", "waist", "hip", "shoulder_width", "arm_length",
          "leg_length")
 def measure(obj: bpy.types.Object) -> dict[str, Any]:
     """
-    Measure a hero (:func:`agent.hero.base_character`, shaped by its sliders), in metres as
-    evaluated (at rest).
+    Measure a hero (:func:`agent.hero.base_character`, shaped by its sliders), in metres, at rest
+    and along its own axes: its rig's pose (and the correctives it drives) is set aside for the
+    measuring and restored, and heights run along the hero's own up (its local +Z), whatever its
+    turn.
 
     :param obj: The hero's mesh object, with its landmarks (``agent_landmarks``) and parts.
     :returns: ``height`` (lowest to highest point), ``head_height`` (chin to crown),
         ``heads_tall`` (height over head height), the girths ``chest``, ``waist`` and ``hip``
         (a tape around the body without the arms, level at the mean height of the ``_L`` and
-        ``_R`` landmarks: the convex hull of the cross-section), ``shoulder_width`` (shoulder to
+        ``_R`` landmarks: the convex hull of the cross-section; on the base the chest line runs
+        just above the armpit, so ``arm_length`` moves the chest a few millimetres),
+        ``shoulder_width`` (shoulder to
         shoulder landmark), ``arm_length`` (shoulder to elbow to wrist) and ``leg_length`` (hip to
         knee to ankle), the limbs' the mean of both sides.
     :raises TypeError: For an ``obj`` that is not a mesh object.
@@ -179,7 +218,9 @@ def measure(obj: bpy.types.Object) -> dict[str, Any]:
         limbs[faces_of(obj, name)] = True
     with ExitStack() as cleanup:
         _ = outline_off(obj, cleanup)
-        co = _positions(obj)
+        _at_rest(obj, cleanup)
+        # The hero's own axes, so its height and cut planes follow its up as it is turned.
+        co = _positions(obj) @ np.array(cast(Any, obj.matrix_world.to_3x3().normalized()), dtype=np.float64)
     starts = np.zeros(len(mesh.polygons), dtype=np.int64)
     mesh.polygons.foreach_get("loop_start", starts)
     totals = np.zeros(len(mesh.polygons), dtype=np.int64)
@@ -404,7 +445,7 @@ def _set_values(obj: bpy.types.Object, values: Mapping[str, float]) -> None:
 
 
 @returns("values", "iou", "region_iou", "candidates", "history", "yaws")
-def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequence[str] = ("front", "right"),
+def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequence[str] | None = None,
                regions: Mapping[str, Mapping[str, Any]] | None = None, keys: Sequence[str] | None = None,
                budget: int = 300, seed: int = 0, top_k: int = 4, origin: str | None = None,
                yaw_range: float = 15.0) -> dict[str, Any]:
@@ -423,13 +464,13 @@ def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequ
     :param obj: The hero's mesh object with its sliders (:func:`agent.hero.sliders.build`).
     :param concept: The concept's views, as ``agent.gate.check`` takes them: ``{view: mask}`` or
         ``{view: {region: mask}}`` (only the whole silhouette, ``"all"``, is fitted).
-    :param views: The concept's views to fit ("side" means "right").
+    :param views: The concept's views to fit ("side" means "right"); None: every view it gives.
     :param regions: Boxes the agent marked on the concept: ``{view: {region: box or mask}}``, a
         region one of :data:`REGIONS`, a box ``[left, top, right, bottom]`` in the view's pixels
         (top row first), a mask (as a concept's) taken as its bounds.
-    :param keys: The sliders to fit, best those the concept differs in; None: every slider that
-        moves the silhouette by a framed row over its range, or a marked region by a render pixel
-        (35 on the base, more than the default budget settles).
+    :param keys: The sliders to fit, best those the concept differs in; None: those of
+        :data:`DEFAULT_KEYS` that move the silhouette by a framed row over their range, or a
+        marked region by a render pixel.
     :param budget: The most renders: ``align`` takes 15 per view each time (one with ``yaw_range``
         0), each try one per view.
     :param seed: Picks which way each key is tried first.
@@ -455,7 +496,7 @@ def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequ
     concepts = _concepts(concept, origin)
     if not concepts:
         raise ValueError("concept must give at least one view's silhouette")
-    fitted = _views(views, concepts)
+    fitted = _views(list(concepts) if views is None else views, concepts)
     boxes = _boxes(regions, fitted, concepts, origin)
     names = _keys(keys, limits)
     turn = number(yaw_range, "yaw_range", low=0.0, high=180.0)
@@ -473,7 +514,7 @@ def to_concept(obj: bpy.types.Object, concept: Mapping[str, Any], *, views: Sequ
         _ = outline_off(obj, cleanup)
         yaws = {view: float(align([obj], concepts[view]["all"], view, yaw_range=turn, steps=steps, size=_SIZE,
                                   origin="TOP")["yaw"]) for view in fitted}
-        reach = _sensitivity(obj, names or list(limits), fitted, yaws, points)
+        reach = _sensitivity(obj, names or list(DEFAULT_KEYS), fitted, yaws, points)
         order = sorted(names or [name for name, (rows, pixels) in reach.items() if rows >= 1.0 or pixels >= 1.0],
                        key=lambda name: -max(reach[name]))
         score = _Scorer(obj, fitted, concepts, boxes, points, yaws)

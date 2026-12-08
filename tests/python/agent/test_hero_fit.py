@@ -21,6 +21,9 @@ import numpy as np
 import numpy.typing as npt
 from agent import hero, reference, snapshot
 from agent.hero import fit, sliders
+from agent.hero.fit import _girth as girth  # pyright: ignore[reportPrivateUsage]  (its edge cases)
+from agent.hero.fit import _hull_perimeter as perimeter  # pyright: ignore[reportPrivateUsage]  (its edge cases)
+from mathutils import Matrix
 
 Floats = npt.NDArray[np.float64]
 Mask = npt.NDArray[np.bool_]
@@ -196,6 +199,26 @@ class HeroFitTest(unittest.TestCase):
         for side in ("L", "R"):
             self.assertGreater(result["region_iou"]["front"][f"eye_{side}"], 0.9)
 
+    def test_views_default_to_the_concept(self) -> None:
+        """Without views, every view the concept gives is fitted: a front-only sheet on its front."""
+        concept = {"front": self.concept({"head_size": 0.6})["front"]}
+        result = fit.to_concept(self.obj, cast(Any, concept), origin="TOP", keys=["head_size"], budget=24,
+                                yaw_range=0)
+        self.assertEqual(sorted(result["iou"]), ["front"])
+        self.assertEqual(sorted(result["yaws"]), ["front"])
+
+    def test_default_keys_are_curated(self) -> None:
+        """Without keys, only the curated proportions (DEFAULT_KEYS) are searched: few enough for the
+        default budget to settle, every one in the library."""
+        concept = self.concept({"head_size": 0.6})
+        result = fit.to_concept(self.obj, cast(Any, concept), origin="TOP", budget=80, yaw_range=0)
+        values = cast(dict[str, float], result["values"])
+        self.assertLessEqual(len(values), 12, sorted(values))
+        self.assertIn("head_size", values)
+        self.assertLessEqual(set(values), set(fit.DEFAULT_KEYS))
+        self.assertLessEqual(set(fit.DEFAULT_KEYS), set(sliders.ranges()))
+        self.assertLessEqual(len(fit.DEFAULT_KEYS), 12)
+
     def test_refuses(self) -> None:
         """Bad arguments are refused naming what is wrong, and the sliders are left as they were."""
         concept = cast(Any, self.concept({}))
@@ -269,6 +292,80 @@ class HeroMeasureTest(unittest.TestCase):
             _ = sliders.set(self.obj, {"build_weight": 0.0})
         self.assertGreater(heavier["waist"], found["waist"] + 0.01)
         self.assertEqual(hero.measure(self.obj), found)
+
+    def test_measure_in_the_body_frame_at_rest(self) -> None:
+        """A turned, moved and posed hero measures as it stands at rest: along its own up, its pose (and
+        the correctives it drives) set aside; the pose and the turn are kept."""
+        found = hero.measure(self.obj)
+        top = self.obj
+        while top.parent is not None:
+            top = top.parent
+        rig = next(m.object for m in self.obj.modifiers if isinstance(m, bpy.types.ArmatureModifier))
+        assert rig is not None and rig.pose is not None
+        placed = top.matrix_world.copy()
+        posed = {"upperarm_l": Matrix.Rotation(1.1, 4, "X"), "lowerarm_r": Matrix.Rotation(-0.9, 4, "Z"),
+                 "spine_03": Matrix.Rotation(0.5, 4, "X"), "thigh_r": Matrix.Rotation(-1.0, 4, "X"),
+                 "neck_01": Matrix.Rotation(0.6, 4, "Z")}
+        try:
+            top.matrix_world = Matrix.Translation((1.0, -2.0, 0.5)) @ Matrix.Rotation(1.2, 4, "X") @ placed
+            for name, matrix in posed.items():
+                rig.pose.bones[name].matrix_basis = matrix
+            bpy.context.view_layer.update()
+            turned = hero.measure(self.obj)
+            for name, matrix in posed.items():
+                kept = np.array(cast(Any, rig.pose.bones[name].matrix_basis)) - np.array(cast(Any, matrix))
+                self.assertLess(float(np.abs(kept).max()), 1e-6, name)
+        finally:
+            top.matrix_world = placed
+            for name in posed:
+                rig.pose.bones[name].matrix_basis = Matrix.Identity(4)
+            bpy.context.view_layer.update()
+        for key, value in found.items():
+            self.assertAlmostEqual(turned[key], value, delta=1e-4, msg=key)
+        self.assertEqual(hero.measure(self.obj), found)
+
+    def test_arm_sliders_leave_the_girths(self) -> None:
+        """The girths are taken without the arms: the arm sliders leave the waist and hip alone, and
+        the chest but for the armpit. The chest line runs 8 mm above the armpit's lowest point on the
+        base, and arm_length moves that seam, so the tape there follows it by a few millimetres."""
+        found = hero.measure(self.obj)
+        for name, chest in (("arm_thickness", 1e-4), ("hand_size", 1e-4), ("arm_length", 0.005)):
+            for value in (-1.0, 1.0):
+                _ = sliders.set(self.obj, {name: value})
+                try:
+                    moved = hero.measure(self.obj)
+                finally:
+                    _ = sliders.set(self.obj, {name: 0.0})
+                with self.subTest(slider=name, value=value):
+                    self.assertAlmostEqual(moved["waist"], found["waist"], delta=1e-4)
+                    self.assertAlmostEqual(moved["hip"], found["hip"], delta=1e-4)
+                    self.assertAlmostEqual(moved["chest"], found["chest"], delta=chest)
+                    if name == "arm_length":
+                        self.assertGreater(abs(moved["arm_length"] - found["arm_length"]), 0.01)
+
+    def test_hull_perimeter(self) -> None:
+        """A tape around 2D points: a square's four sides whatever lies inside it or repeats, a flat
+        section twice its width, fewer than three points none."""
+        square = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.5, 0.5], [0.2, 0.7], [1.0, 0.0],
+                           [0.5, 0.0]])
+        self.assertAlmostEqual(perimeter(square), 4.0, places=9)
+        self.assertAlmostEqual(perimeter(square[::-1] * 2.0 + 3.0), 8.0, places=9)
+        self.assertAlmostEqual(perimeter(np.array([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]])), 2.0 * np.sqrt(8.0),
+                               places=9)
+        self.assertEqual(perimeter(np.array([[0.0, 0.0], [1.0, 1.0]])), 0.0)
+        self.assertEqual(perimeter(np.zeros((0, 2))), 0.0)
+
+    def test_girth_cut_planes(self) -> None:
+        """A plane through a ring of vertices measures the ring; one that misses the mesh measures 0."""
+        ring = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        co = np.array([[x, y, 0.0] for x, y in ring] + [[x, y, 1.0] for x, y in ring])
+        edges = np.array([[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4],
+                          [0, 4], [1, 5], [2, 6], [3, 7]])
+        self.assertAlmostEqual(girth(co, edges, 0.5), 4.0, places=9)
+        self.assertAlmostEqual(girth(co, edges, 0.0), 4.0, places=9)
+        self.assertAlmostEqual(girth(co, edges, 1.0), 4.0, places=9)
+        self.assertEqual(girth(co, edges, 2.0), 0.0)
+        self.assertEqual(girth(co, edges, -0.5), 0.0)
 
     def test_measure_refuses(self) -> None:
         """A mesh without the base's landmarks, or something that is not a mesh object, is refused."""
