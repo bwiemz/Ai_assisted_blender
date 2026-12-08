@@ -143,6 +143,9 @@ class GymTest(unittest.TestCase):
         # Unreal's tone curve off, so the toon master's colours show as authored (Blender's TOON has none).
         self.assertEqual({key: preset["post"][key] for key in ("tone_curve_amount", "expand_gamut", "blue_correction")},
                          {"tone_curve_amount": 0.0, "expand_gamut": 0.0, "blue_correction": 0.0})
+        # No screen-space AO: without Lumen, Unreal's lit composite multiplies the scene colour, the
+        # toon master's emissive with it, by the AO, darkening every crease Blender's TOON leaves lit.
+        self.assertEqual(preset["post"]["ambient_occlusion_intensity"], 0.0)
         self.assertIn("toon_default", gym.lighting_presets())
         with self.assertRaisesRegex(ValueError, "toon_defualt"):
             _ = gym.lighting_preset("toon_defualt")

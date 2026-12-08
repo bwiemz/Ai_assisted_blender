@@ -1,5 +1,5 @@
 {
- "description": "Gap list 5's round-trip light: one movable sun toward (1, 0.3, 0.4) in Unreal's axes, at an intensity whose view colour is 1, with fixed exposure, the tone curve off (the toon master's colours as authored, as Blender's TOON shows them) and no bloom, vignette or motion blur.",
+ "description": "Gap list 5's round-trip light: one movable sun toward (1, 0.3, 0.4) in Unreal's axes, at an intensity whose view colour is 1, with fixed exposure, the tone curve off (the toon master's colours as authored, as Blender's TOON shows them), no screen-space ambient occlusion (without Lumen, Unreal's lit composite multiplies the scene colour, the toon master's emissive with it, by the AO) and no bloom, vignette or motion blur.",
  "sun": [
   1.0,
   0.3,
@@ -15,6 +15,7 @@
   "motion_blur_amount": 0.0,
   "tone_curve_amount": 0.0,
   "expand_gamut": 0.0,
-  "blue_correction": 0.0
+  "blue_correction": 0.0,
+  "ambient_occlusion_intensity": 0.0
  }
 }
