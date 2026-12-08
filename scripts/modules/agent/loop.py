@@ -95,10 +95,10 @@ from .gate import (
     KINDS,
     TIERS,
     _concepts,  # pyright: ignore[reportPrivateUsage]  (the concept as gate.check reads it)
+    _implicit,  # pyright: ignore[reportPrivateUsage]  (record_implicit in the step's own transaction)
     _named,  # pyright: ignore[reportPrivateUsage]  (gate's own test of a hair part's name)
     asset_of,
     concept_masks,
-    record_implicit,
 )
 from .gate import check as _gate_check
 from .hero.character import FACE_NORMALS_GROUP
@@ -348,12 +348,14 @@ def _direction(state: _Loop, defect: str) -> str | None:
 
 
 def _write(state: _Loop, *, tries: int | None = None, paid: int | None = None, status: str | None = None,
-           triage: bool = False, step: Mapping[str, Any] | None = None) -> None:
+           triage: bool = False, step: Mapping[str, Any] | None = None,
+           implicit: Sequence[tuple[str, str, str | None]] = ()) -> None:
     """Bring the loop's row up to date (``tries``, ``paid``, ``status``: the values to write,
     default the loop's), with ``step`` logged (``add_loop_step``'s ``try_number``, ``critique``,
-    ``ops``, ``kept`` and ``reason``) and the asset queued in triage as ``cap_hit`` when
-    ``triage``, in one transaction. The caller changes the loop's state after: a failed write
-    leaves it as it was."""
+    ``ops``, ``kept`` and ``reason``), the asset queued in triage as ``cap_hit`` when ``triage``,
+    and the implicit labels ``implicit`` (``agent.gate.record_implicit``'s ``asset_id``,
+    ``event`` and ``pair``), in one transaction. The caller changes the loop's state after: a
+    failed write leaves it as it was."""
     count = state.tries if tries is None else tries
     conn = agent_labels.connect()
     try:
@@ -365,6 +367,8 @@ def _write(state: _Loop, *, tries: int | None = None, paid: int | None = None, s
                                  status=state.status if status is None else status)
         if triage:
             _ = agent_labels.enqueue(conn, state.asset, "cap_hit")
+        for asset_id, event, pair in implicit:
+            _ = _implicit(conn, asset_id, event, pair=pair)
         _ = conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
@@ -376,14 +380,14 @@ def _write(state: _Loop, *, tries: int | None = None, paid: int | None = None, s
 
 def _record(state: _Loop, flaw: Mapping[str, Any] | None, ops: Sequence[Mapping[str, Any]], *, kept: bool,
             reason: str, try_number: int | None = None, tries: int | None = None, paid: int | None = None,
-            status: str | None = None) -> None:
+            status: str | None = None, implicit: Sequence[tuple[str, str, str | None]] = ()) -> None:
     """Log a step and bring the loop's row up to date (``tries``, ``paid``, ``status``: the values
     to write, default the loop's; a status that ends the loop at its tries, ``done``, also queues
-    its asset as ``cap_hit``), in one transaction (:func:`_write`)."""
+    its asset as ``cap_hit``), with its implicit labels, in one transaction (:func:`_write`)."""
     count = state.tries if tries is None else tries
     step = {"try_number": count if try_number is None else try_number, "critique": None if flaw is None else dict(flaw),
             "ops": [dict(op) for op in ops], "kept": kept, "reason": reason}
-    _write(state, tries=count, paid=paid, status=status, triage=status in _TRIAGED, step=step)
+    _write(state, tries=count, paid=paid, status=status, triage=status in _TRIAGED, step=step, implicit=implicit)
 
 
 def _end(state: _Loop, status: str, *, written: bool = False) -> None:
@@ -690,18 +694,21 @@ def decide(loop: str, answer_ab: Mapping[str, str], answer_ba: Mapping[str, str]
     tries = state.tries if regenerated else state.tries + 1
     # What can fail comes first: until it has all worked, the step still waits and the loop is as it was.
     versions, version, packet = state.versions, state.version, state.packet
+    implicit: list[tuple[str, str, str | None]] = []
     if kept:
         versions += 1
         version = f"{state.asset}@{state.id}.{versions}"
         if tries < state.max_tries:
             packet = _packet(state, versions)  # the scene holds the after
         if regenerated:
-            _ = record_implicit(state.version, "regenerated")
-        _ = record_implicit(version, "polish_win", pair=state.version)
-    else:
-        _restore(state.base)
+            implicit.append((state.version, "regenerated", None))
+        implicit.append((version, "polish_win", state.version))
     ending = _spent(state, tries)
-    _record(state, flaw, steps, kept=kept, reason=reason, tries=tries, status=ending)
+    # The implicit labels go with the step: a failed write leaves neither, and the decision made again
+    # records each once. A step rolled back is restored once that is written, so it still waits then.
+    _record(state, flaw, steps, kept=kept, reason=reason, tries=tries, status=ending, implicit=implicit)
+    if not kept:
+        _restore(state.base)
     if kept:
         _ = _push(state.base, summary=False)
         state.versions, state.version, state.packet = versions, version, packet

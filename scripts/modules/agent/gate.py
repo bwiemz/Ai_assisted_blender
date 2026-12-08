@@ -1025,6 +1025,16 @@ def record_implicit(asset_id: str, event: str, *, pair: str | None = None) -> di
     :return: ``asset_id``, ``event``, ``table`` (``labels`` or ``pairs``), the row's ``id`` and
         its ``weight``.
     """
+    conn = agent_labels.connect()
+    try:
+        return _implicit(conn, asset_id, event, pair=pair)
+    finally:
+        conn.close()
+
+
+def _implicit(conn: Any, asset_id: str, event: str, *, pair: str | None = None) -> dict[str, Any]:
+    """:func:`record_implicit` on connection ``conn``, in its transaction when one is open (a
+    refinement loop writes a kept step's labels with the step)."""
     if not isinstance(cast(object, asset_id), str) or not asset_id:
         raise TypeError(f"asset_id must be a non-empty string, not {shown(asset_id)}")
     happened = _choice(event, "event", tuple(agent_labels.IMPLICIT_WEIGHT))
@@ -1035,18 +1045,14 @@ def record_implicit(asset_id: str, event: str, *, pair: str | None = None) -> di
             raise ValueError(f"pair must be another version than asset_id {asset_id!r}")
     elif pair is not None:
         raise ValueError(f"pair is only for polish_win, not {happened}")
-    conn = agent_labels.connect()
-    try:
-        if happened == "polish_win":
-            table = "pairs"
-            row = agent_labels.add_pair(conn, asset_id, cast(str, pair), "A", consistent=True, source="implicit",
-                                        event=happened)
-        else:
-            table = "labels"
-            row = agent_labels.add_label(conn, asset_id, _IMPLICIT_VERDICTS[happened], source="implicit",
-                                         event=happened)
-    finally:
-        conn.close()
+    if happened == "polish_win":
+        table = "pairs"
+        row = agent_labels.add_pair(conn, asset_id, cast(str, pair), "A", consistent=True, source="implicit",
+                                    event=happened)
+    else:
+        table = "labels"
+        row = agent_labels.add_label(conn, asset_id, _IMPLICIT_VERDICTS[happened], source="implicit",
+                                     event=happened)
     return {"asset_id": asset_id, "event": happened, "table": table, "id": row,
             "weight": agent_labels.IMPLICIT_WEIGHT[happened]}
 

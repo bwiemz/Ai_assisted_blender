@@ -909,6 +909,38 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(self.rows("SELECT tries, status FROM loops WHERE loop_id=?", began["loop"]), [(1, "abandoned")])
 
 
+    def test_mcp_truncated_picture_after_the_step(self) -> None:
+        """A picture cut short (a full disk while drawing) is reported in place of its base64 too,
+        not raised after the loop moved on (D47; Tasks 177-182 review)."""
+        _ = dome()
+        empty = self.folder / "empty.png"
+        _ = empty.write_bytes(b"")
+        def cut_short(_at: object, _name: str) -> str:
+            return str(empty)
+
+        with mock.patch.object(loop, "_close_ups", cut_short):
+            began = agent_mcp.loop_begin(["Ball"], "dome", size=64)
+        self.assertIn("not a PNG", began["closeups_png_error"])
+        self.assertIn("png_base64", began)
+        _ = agent_mcp.loop_abandon(began["loop"])
+
+    def test_decide_store_failure_writes_no_label(self) -> None:
+        """A kept decision whose step cannot be written leaves no implicit label behind: the labels
+        are written with the step, so the decision made again records them once (Tasks 177-182
+        review)."""
+        ball = dome()
+        _ = defects.inject(ball, "lumpy", part="dome", strength=1.0, seed=3)
+        began = self.begin("Ball", "dome")
+        _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+        pairs = self.rows("SELECT COUNT(*) FROM pairs")[0][0]
+        failing = mock.patch.object(agent_labels, "update_loop", mock.Mock(side_effect=RuntimeError("disk full")))
+        with failing, self.assertRaisesRegex(RuntimeError, "disk full"):
+            _ = loop.decide(began["loop"], *AFTER)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM pairs"), [(pairs,)])
+        self.assertTrue(loop.decide(began["loop"], *AFTER)["kept"])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM pairs"), [(pairs + 1,)])
+        _ = loop.abandon(began["loop"])
+
 if __name__ == "__main__":
     import sys
 

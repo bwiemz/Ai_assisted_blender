@@ -89,8 +89,14 @@ def _absolute(what: str, value: object) -> str:
     return value
 
 
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
 def _png_pixels(png: bytes) -> int:
-    """Width x height of a PNG, from its header."""
+    """Width x height of a PNG, from its header; a ValueError for bytes that are not one (empty, or
+    cut short before the header)."""
+    if len(png) < 24 or not png.startswith(_PNG_SIGNATURE):
+        raise ValueError(f"not a PNG ({len(png)} bytes)")
     width, height = struct.unpack(">II", png[16:24])
     return int(width) * int(height)
 
@@ -336,7 +342,11 @@ def pairwise_resolve(pair: str, answer_ab: Mapping[str, Any], answer_ba: Mapping
 def _png(path: object, what: str) -> str:
     """The PNG at ``path`` as base64, refused when it is larger than a client should be sent."""
     png = Path(str(path)).read_bytes()
-    if _png_pixels(png) > _MAX_SHEET_PIXELS:
+    try:
+        pixels = _png_pixels(png)
+    except ValueError as error:
+        raise ValueError(f"{what}: {path} is {error}") from None
+    if pixels > _MAX_SHEET_PIXELS:
         raise ValueError(f"{what} exceeds {_MAX_SHEET_PIXELS} pixels; lower size")
     return base64.b64encode(png).decode("ascii")
 
