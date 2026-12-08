@@ -709,7 +709,10 @@ def apply_cloth(mesh):
     and backstops painted from the file's points and its preset applied, by BlenderAgent's
     BlenderAgentRuntime plugin (AgentClothLibrary: 5.9's Python cannot make cloth); the mesh saved.
     How many were bound: a cloth the plugin refuses is an error (its reason is in LogAgentCloth);
-    without the plugin the script says the file was not applied."""
+    without the plugin the script says the file was not applied. A file that cannot be read, or a
+    cloth in it the export would never write (a point not of 3 numbers, a value missing), is an
+    error naming it, and the import goes on without it: the other cloths, the toon instances and
+    the final save are still made."""
     relative = MANIFEST.get("cloth")
     if not relative:
         return 0
@@ -718,18 +721,38 @@ def apply_cloth(mesh):
         unreal.log_warning("%s: %s was not applied: enable BlenderAgent's BlenderAgentRuntime plugin "
                            "(tools/agent/unreal/Plugins) to make its cloth" % (MANIFEST["name"], relative))
         return 0
-    with open(_path(relative), encoding="utf-8") as handle:
-        data = json.load(handle)
+    try:
+        with open(_path(relative), encoding="utf-8") as handle:
+            cloths = json.load(handle)["cloths"]
+        if not isinstance(cloths, list):
+            raise ValueError("its cloths are %s, not a list" % type(cloths).__name__)
+    except Exception as ex:  # noqa: BLE001 (missing, no JSON, no cloths: the import goes on without cloth)
+        unreal.log_error("%s: %s could not be read, so no cloth was made: %s: %s"
+                         % (MANIFEST["name"], relative, type(ex).__name__, ex))
+        return 0
     slots = {}
     for slot in mesh.get_editor_property("materials"):
         name = slot.get_editor_property("material_slot_name")
         slots.setdefault(_slot_key(name), name)
     bound = 0
-    for cloth in data["cloths"]:
-        points = [unreal.Vector(*point) for point in cloth["points"]]
-        material = slots.get(_slot_key(cloth["material"]), cloth["material"])
-        if library.create_cloth_from_mask(mesh, cloth["lod"], material, points, cloth["max_distance"],
-                                          cloth["backstop"], cloth["preset"]):
+    for index, cloth in enumerate(cloths):
+        try:
+            points = []
+            for point in cloth["points"]:
+                if len(point) != 3:
+                    raise ValueError("a point holds %d numbers, not 3" % len(point))
+                points.append(unreal.Vector(*[float(c) for c in point]))
+            lod = cloth["lod"]
+            if isinstance(lod, bool) or not isinstance(lod, int) or lod < 0:
+                raise ValueError("its lod %r is not a whole number 0 or above" % (lod,))
+            arguments = (lod, slots.get(_slot_key(cloth["material"]), cloth["material"]), points,
+                         [float(v) for v in cloth["max_distance"]], [float(v) for v in cloth["backstop"]],
+                         str(cloth["preset"]))
+        except Exception as ex:  # noqa: BLE001 (a cloth the export would never write: the others are still made)
+            unreal.log_error("%s: cloths[%d] of %s was not made, the export would never write it: %s: %s"
+                             % (MANIFEST["name"], index, relative, type(ex).__name__, ex))
+            continue
+        if library.create_cloth_from_mask(mesh, *arguments):
             bound += 1
         else:
             unreal.log_error("%s: the BlenderAgentRuntime plugin refused the cloth of %s in %s (the reason is in "

@@ -238,14 +238,50 @@ def _triple(value: object, what: str, file: str = "the physics file") -> list[fl
     return [float(c) for c in cast(list[float], value)]
 
 
+def _entries(data: Mapping[str, Any], key: str, file: str, *, needed: bool) -> list[dict[str, Any]]:
+    """``data[key]``, a list of objects in ``file`` (none: [], unless ``needed``); a ValueError
+    naming them otherwise."""
+    value = cast(object, data.get(key))
+    if value is None and not needed:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"{file}: {key} must be a list of objects, not {type(value).__name__}")  # noqa: TRY004 (a bad file, not a bad argument)
+    for index, entry in enumerate(cast(list[object], value)):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{file}: {key}[{index}] must be an object, not {entry!r}")  # noqa: TRY004 (a bad file, not a bad argument)
+    return cast(list[dict[str, Any]], value)
+
+
+def _named(entry: Mapping[str, Any], key: str, where: str, file: str) -> str:
+    """``entry[key]``, a name (``where`` in ``file``); a ValueError naming them otherwise."""
+    value = cast(object, entry.get(key))
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{file}: {where} must name its {key}, not {value!r}")
+    return value
+
+
+def _finite(entry: Mapping[str, Any], key: str, where: str, file: str) -> float:
+    """``entry[key]``, a finite number (``where`` in ``file``); a ValueError naming them otherwise."""
+    value = cast(object, entry.get(key))
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{file}: {where} must have a finite number {key}, not {value!r}")
+    return float(value)
+
+
 def _cloth(data: Mapping[str, Any]) -> list[dict[str, Any]]:
     """What the plugin binds from a cloth file (``agent.rig.export_cloth``'s JSON): each entry's
-    slot, LOD, points and values, and its preset's Chaos settings."""
+    slot, LOD (0 when it names none), points and values, and its preset's Chaos settings. A file
+    the export would never write is a ValueError naming it."""
+    file = "the cloth file"
     if data.get("format") != "agent.cloth":
-        raise ValueError(f"the cloth file is in format {data.get('format')!r}, not agent.cloth")
+        raise ValueError(f"{file} is in format {data.get('format')!r}, not agent.cloth")
     out: list[dict[str, Any]] = []
-    for index, entry in enumerate(cast(list[dict[str, Any]], data.get("cloths") or [])):
+    for index, entry in enumerate(_entries(data, "cloths", file, needed=False)):
         where = f"cloths[{index}]"
+        material = _named(entry, "material", where, file)
+        lod = cast(object, entry.get("lod", 0))
+        if isinstance(lod, bool) or not isinstance(lod, int) or lod < 0:
+            raise ValueError(f"{file}: {where}.lod must be a whole number 0 or above, not {lod!r}")
         preset = entry.get("preset")
         if preset not in CLOTH_PRESETS:
             raise ValueError(f"the cloth file: {where} has preset {preset!r}, not one of {', '.join(CLOTH_PRESETS)}")
@@ -259,7 +295,7 @@ def _cloth(data: Mapping[str, Any]) -> list[dict[str, Any]]:
                 raise ValueError(f"the cloth file: {where}.{key} must hold a number 0 or above for each of its "
                                  f"{len(points)} points")
             values[key] = cast(list[float], number)
-        out.append({"material": str(entry.get("material")), "preset": str(preset), "lod": int(entry.get("lod") or 0),
+        out.append({"material": material, "preset": str(preset), "lod": lod,
                     "points": points, **values, "settings": dict(CLOTH_PRESETS[str(preset)])})
     return out
 
@@ -267,26 +303,31 @@ def _cloth(data: Mapping[str, Any]) -> list[dict[str, Any]]:
 def _ragdoll(data: Mapping[str, Any]) -> dict[str, Any]:
     """What the plugin builds from a ragdoll file (``agent.rig.export_physics``' JSON): each body's
     bone, shape, size, mass, centre and axis (its ``y``), each joint's bones, kind, limits, position
-    and axes."""
+    and axes. A file the export would never write is a ValueError naming it."""
+    file = "the physics file"
     bodies: list[dict[str, Any]] = []
-    for body in cast(list[dict[str, Any]], data["bodies"]):
-        where = f"body of {body.get('bone')!r}"
+    for index, body in enumerate(_entries(data, "bodies", file, needed=True)):
+        bone = _named(body, "bone", f"bodies[{index}]", file)
+        where = f"bodies[{index}] (the body of {bone!r})"
         if body.get("shape") not in RAGDOLL_SHAPES:
-            raise ValueError(f"the physics file: {where} has shape {body.get('shape')!r}, not one of "
+            raise ValueError(f"{file}: {where} has shape {body.get('shape')!r}, not one of "
                              f"{', '.join(RAGDOLL_SHAPES)}")
-        axes = cast(dict[str, Any], body.get("axes") or {})
-        bodies.append({"bone": str(body["bone"]), "shape": str(body["shape"]), "radius": float(body["radius"]),
-                       "length": float(body["length"]), "mass": float(body["mass"]),
+        axes = cast(object, body.get("axes") or {})
+        if not isinstance(axes, dict):
+            raise ValueError(f"{file}: {where} must have its axes as an object, not {axes!r}")  # noqa: TRY004 (a bad file, not a bad argument)
+        bodies.append({"bone": bone, "shape": str(body["shape"]), "radius": _finite(body, "radius", where, file),
+                       "length": _finite(body, "length", where, file), "mass": _finite(body, "mass", where, file),
                        "center": _triple(body.get("center"), f"{where}: center"),
-                       "axis": _unit(_triple(axes.get("y"), f"{where}: axes.y"))})
+                       "axis": _unit(_triple(cast(dict[str, Any], axes).get("y"), f"{where}: axes.y"))})
     joints: list[dict[str, Any]] = []
-    for joint in cast(list[dict[str, Any]], data.get("joints") or []):
-        where = f"joint of {joint.get('bone')!r}"
+    for index, joint in enumerate(_entries(data, "joints", file, needed=False)):
+        bone = _named(joint, "bone", f"joints[{index}]", file)
+        where = f"joints[{index}] (the joint of {bone!r})"
         if joint.get("kind") not in JOINT_KINDS:
-            raise ValueError(f"the physics file: {where} has kind {joint.get('kind')!r}, not one of "
+            raise ValueError(f"{file}: {where} has kind {joint.get('kind')!r}, not one of "
                              f"{', '.join(JOINT_KINDS)}")
-        joints.append({"bone": str(joint["bone"]), "parent": str(joint["parent"]), "kind": str(joint["kind"]),
-                       **{angle: float(joint[angle]) for angle in ANGLES},
+        joints.append({"bone": bone, "parent": _named(joint, "parent", where, file), "kind": str(joint["kind"]),
+                       **{angle: _finite(joint, angle, where, file) for angle in ANGLES},
                        "position": _triple(joint.get("position"), f"{where}: position"),
                        "twist_axis": _unit(_triple(joint.get("twist_axis"), f"{where}: twist_axis")),
                        "swing1_axis": _unit(_triple(joint.get("swing1_axis"), f"{where}: swing1_axis"))})

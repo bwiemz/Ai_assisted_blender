@@ -993,6 +993,16 @@ def _write_vat(source: _VatSource, target: str, stem: str, staging: Path) -> dic
     return files
 
 
+def _cloth_data(meshes: list[bpy.types.Object], cloth: Mapping[str, str]) -> dict[str, Any]:
+    """``export_cloth``'s data for ``export_asset``'s ``cloth``, its refusals naming ``cloth`` (the
+    argument they are about), not ``cloths`` (``export_cloth``'s own)."""
+    try:
+        return cast(dict[str, Any], _physics_module().export_cloth(meshes, None, cloths=cloth))
+    except (TypeError, ValueError) as ex:
+        said = str(ex)
+        raise type(ex)("cloth" + said.removeprefix("cloths") if said.startswith("cloths") else f"cloth: {said}") from ex
+
+
 def _chains_module() -> Any:
     """``agent.rig.chains``, imported when used, as ``_physics_module``."""
     return importlib.import_module("..rig.chains", __package__)
@@ -1812,8 +1822,8 @@ def export_asset(
         no glTF extension), Godot as the ``VRMC_springBone`` extension in the main ``.glb``. The
         springs' bones are written as deform bones (in the files, not in the scene), so the
         files keep their tips.
-    :param cloth: UE5 only: write the cloths of the meshes' materials it names, each with its
-        preset (``agent.rig.physics.CLOTH_PRESETS``), as ``<name>.cloth.json``
+    :param cloth: UE5 and a skeletal asset only: write the cloths of the meshes' materials it
+        names, each with its preset (``agent.rig.physics.CLOTH_PRESETS``), as ``<name>.cloth.json``
         (``agent.rig.physics.export_cloth``: each vertex of the material's faces with its
         ``cloth_mask`` max distance). The script binds a cloth to the material's section at LOD 0
         through BlenderAgent's BlenderAgentRuntime plugin (5.9's Python cannot make cloth);
@@ -1886,6 +1896,9 @@ def export_asset(
     _unit_settings(bpy.context.scene)
     asset = _gather(objects)
     vat_source = _vat_source(asset) if vat else None
+    if cloth is not None and asset.armature is None:
+        raise ValueError("cloth: a static asset has no skeletal mesh for the script to bind cloth to; export the "
+                         "meshes with the armature that deforms them")
     if chains and asset.armature is None:
         raise ValueError("chains: a static asset has no skeleton; export the meshes with the armature that deforms them")
     if unit_bones:
@@ -1917,7 +1930,7 @@ def export_asset(
         raise ValueError("the engine would show these broken (agent.export.fix mends influences; "
                          "check_first=False exports anyway): " + "; ".join(i.message for i in blocking))
     physics_text = _checked_physics(asset, ragdoll, target)
-    cloth_data = None if cloth is None else _physics_module().export_cloth(asset.meshes, None, cloths=cloth)
+    cloth_data = None if cloth is None else _cloth_data(asset.meshes, cloth)
     chains_data = (None if not chains or asset.armature is None
                    else _chains_module().export_chains(asset.armature, springs=springs))
     _check_events(actions)

@@ -451,6 +451,21 @@ class ClothExportTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Nowhere"):  # refused before the LOD levels are made
                 _ = export.export_asset([body], target="UE5", out_dir=folder, lods=[1.0, 0.5], cloth={"Nowhere": "coat"})
             self.assertEqual(sorted(o.name for o in bpy.data.objects), before)
+            # Its refusals name the argument, cloth, not export_cloth's cloths.
+            for given, kind, words in (({"Nowhere": "coat"}, ValueError, "cloth: no face"),
+                                       ({"Coat": "cape"}, ValueError, "cloth: 'Coat''s preset"),
+                                       ({}, ValueError, "cloth must name at least one material"),
+                                       ({"Coat": 3}, TypeError, "cloth must map material names")):
+                with self.subTest(cloth=given), self.assertRaisesRegex(kind, f"^{words}"):
+                    _ = export.export_asset([body], target="UE5", out_dir=folder, lods=False, cloth=cast(Any, given))
+            # A static asset has no skeletal mesh for the script to bind cloth to.
+            crate = bpy.data.objects.new("Crate", bpy.data.meshes.new("Crate"))
+            cast(bpy.types.Mesh, crate.data).from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+            bpy.context.scene.collection.objects.link(crate)
+            with_material(crate, "Coat")
+            with self.assertRaisesRegex(ValueError, "^cloth: .*static"):
+                _ = export.export_asset([crate], target="UE5", out_dir=folder, lods=False, cloth={"Coat": "coat"})
+            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), [])
             manifest = export.export_asset([body], target="UE5", out_dir=folder, lods=False, cloth={"Coat": "coat"})
             self.assertEqual(manifest["cloth"], f"{manifest['name']}.cloth.json")
             data = json.loads((Path(folder) / manifest["cloth"]).read_text())

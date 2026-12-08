@@ -142,6 +142,23 @@ CLOTH: dict[str, Any] = {"format": "agent.cloth", "version": 1, "target": "UE5",
                                                 [10.0, 0.0, 90.0]],
                                      "max_distance": [0.0, 0.0, 5.0, 7.5], "backstop": [0.0, 0.0, 5.0, 7.5]}]}
 
+#: ``changed``'s value for an item taken out.
+DROP = object()
+
+
+def changed(data: dict[str, Any], where: tuple[str | int, ...], value: object) -> dict[str, Any]:
+    """A deep copy of ``data`` with the item at ``where`` set to ``value`` (taken out for ``DROP``)."""
+    out = copy.deepcopy(data)
+    holder: Any = out
+    for step in where[:-1]:
+        holder = holder[step]
+    if value is DROP:
+        del holder[where[-1]]
+    else:
+        holder[where[-1]] = value
+    return out
+
+
 _GAME = "/Game/Hero/"
 
 
@@ -720,6 +737,41 @@ class RoundtripCompareTest(unittest.TestCase):
                     _ = roundtrip.expected(str(self.folder / "manifest.json"))
         with self.assertRaises(TypeError):
             _ = roundtrip.expected(3)  # pyright: ignore[reportArgumentType] (MCP callers send any JSON type)
+
+    def test_broken_ragdoll_and_cloth_files_are_named(self) -> None:
+        """A ragdoll or cloth file the export would never write is refused as a ValueError naming
+        the file and what is wrong in it, not a bare KeyError, TypeError or AttributeError, nor
+        taken in (a LOD of 1.7 as 1, a LOD of -1, a missing material as "None"). A cloth with no
+        LOD is at LOD 0."""
+        physics: list[tuple[tuple[str | int, ...], object, str]] = [
+            (("bodies",), DROP, "bodies"), (("bodies",), "pelvis", "bodies"), (("joints",), [7], r"joints\[0\]"),
+            (("bodies", 1), "spine", r"bodies\[1\]"),
+            *((("bodies", 0, key), DROP, key) for key in ("bone", "radius", "length", "mass")),
+            (("bodies", 0, "radius"), "x", "radius"), (("bodies", 0, "mass"), True, "mass"),
+            *((("joints", 0, key), DROP, key) for key in ("bone", "parent", "swing1", "twist")),
+            (("joints", 1, "twist"), None, "twist"),
+        ]
+        for where, value, named in physics:
+            with self.subTest(physics=where, value=value):
+                _ = self.skeletal()
+                _ = self.write("Hero.physics.json", changed(PHYSICS, where, value))
+                with self.assertRaisesRegex(ValueError, rf"the physics file.*{named}"):
+                    _ = roundtrip.expected(str(self.folder / "manifest.json"))
+        cloth: list[tuple[tuple[str | int, ...], object, str]] = [
+            (("cloths",), "Skin", "cloths"), (("cloths",), {"material": "Skin"}, "cloths"),
+            (("cloths", 0), 7, r"cloths\[0\]"),
+            *((("cloths", 0, "lod"), lod, "lod") for lod in ("x", 1.7, -1, True, None)),
+            *((("cloths", 0, "material"), material, "material") for material in (DROP, "", 3)),
+        ]
+        for where, value, named in cloth:
+            with self.subTest(cloth=where, value=value):
+                _ = self.skeletal()
+                _ = self.write("Hero.cloth.json", changed(CLOTH, where, value))
+                with self.assertRaisesRegex(ValueError, rf"the cloth file.*{named}"):
+                    _ = roundtrip.expected(str(self.folder / "manifest.json"))
+        _ = self.skeletal()
+        _ = self.write("Hero.cloth.json", changed(CLOTH, ("cloths", 0, "lod"), DROP))
+        self.assertEqual(roundtrip.expected(str(self.folder / "manifest.json"))["cloth"][0]["lod"], 0)
 
 
 #: A stand-in for tools/agent/unreal/roundtrip.py: what ``run`` was given, and a fixed result.

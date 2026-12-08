@@ -1204,6 +1204,35 @@ class ExportEnginesTest(unittest.TestCase):
         self.assertIn("BlenderAgentRuntime", said["log_warning"][0])
         self.assertEqual(run(plugin=True, relative=None), 0)  # no cloth: nothing to say
         self.assertEqual((said["log_warning"], said["log_error"], len(calls)), ([], [], 4))
+        # A cloth file that cannot be read is an error naming it, and the import goes on (its toon
+        # instances, its final save) without cloth; a cloth in it the export would never write is
+        # an error naming it, and the others are still made.
+        Library.refuses = set()
+        (self.folder / "Broken.cloth.json").write_text("{")
+        (self.folder / "Flat.cloth.json").write_text(json.dumps({**cloth, "cloths": "Coat.001"}))
+        for relative in ("Broken.cloth.json", "Missing.cloth.json", "Flat.cloth.json"):
+            with self.subTest(relative=relative):
+                self.assertEqual(run(plugin=True, relative=relative), 0)
+                self.assertEqual(len(said["log_error"]), 1, said["log_error"])
+                self.assertIn(relative, said["log_error"][0])
+        self.assertEqual(len(calls), 4)
+        broken: list[tuple[int, str, object]] = [(0, "points", [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0, 6.0]]),
+                                                 (0, "points", [[0.0, 1.0], [3.0, 4.0, 5.0]]),
+                                                 (1, "backstop", None), (1, "lod", "x")]
+        for index, key, value in broken:
+            with self.subTest(cloth=index, key=key):
+                bad = json.loads(json.dumps(cloth))
+                if value is None:
+                    del bad["cloths"][index][key]
+                else:
+                    bad["cloths"][index][key] = value
+                (self.folder / "Bad.cloth.json").write_text(json.dumps(bad))
+                made = len(calls)
+                self.assertEqual(run(plugin=True, relative="Bad.cloth.json"), 1)
+                self.assertEqual(len(said["log_error"]), 1, said["log_error"])
+                self.assertIn(f"cloths[{index}]", said["log_error"][0])
+                self.assertIn("Bad.cloth.json", said["log_error"][0])
+                self.assertEqual([c[2] for c in calls[made:]], ["Scarf" if index == 0 else "Coat_001"])
 
     def test_ue_script_makes_the_post_process_blueprint(self) -> None:
         """With springs and BlenderAgent's plugin, the script has AgentAnimGraphLibrary make
