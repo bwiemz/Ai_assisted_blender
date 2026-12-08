@@ -323,9 +323,6 @@ class UERunnerTest(unittest.TestCase):
                 self.assertIn(flag, line)
             # Not -NoEngineChanges: Unreal 5.9's patch then regroups the engine's unity files.
             self.assertNotIn("-NoEngineChanges", line)
-            # No Unreal Build Accelerator: its trace code crashed UBT's dotnet twice (exit code 139).
-            self.assertIn("-NoUBA", line)
-            self.assertIn("-NoUBA", dry)
             self.assertFalse(any(arg.startswith("-WriteOutdatedActions") for arg in line))
             self.assertIn("-WriteOutdatedActions=/p/outdated.json", dry)
             with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_ROOT": str(engine)}), \

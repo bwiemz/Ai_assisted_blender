@@ -357,9 +357,7 @@ def build_command(project: Path, *, log: Path, jobs: int = 8, outdated: Path | N
     whose writes (UBT's action history, logs and traces) go to a throwaway tmpfs: the engine is
     never written. Not ``-NoEngineChanges``: Unreal 5.9's patch then leaves engine files out of the
     adaptive unity working set, which regroups the unity files of engine modules the shared engine
-    built otherwise. ``build_plugins`` checks with a dry run instead. ``-NoUBA``: the Unreal Build
-    Accelerator's trace code (``libUbaHost.so``, ``Trace_TaskEnd``) crashed UBT's dotnet in two
-    validations (exit code 139), so the actions run on UBT's Parallel executor.
+    built otherwise. ``build_plugins`` checks with a dry run instead.
 
     :param outdated: Only list the actions the build would run, as JSON in this file (UBT's
         ``-WriteOutdatedActions``), and build nothing.
@@ -367,7 +365,7 @@ def build_command(project: Path, *, log: Path, jobs: int = 8, outdated: Path | N
     """
     script = engine_root().resolve() / "Engine" / "Build" / "BatchFiles" / "Linux" / "Build.sh"
     line = [str(script), f"{project.stem}Editor", "Linux", "Development", f"-Project={project}", f"-Log={log}",
-            f"-MaxParallelActions={jobs}", "-WaitMutex", "-NoUBA"]
+            f"-MaxParallelActions={jobs}", "-WaitMutex"]
     if outdated is not None:
         line.append(f"-WriteOutdatedActions={outdated}")
     return sandboxed(line)
