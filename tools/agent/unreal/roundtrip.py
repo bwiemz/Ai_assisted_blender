@@ -271,7 +271,8 @@ def _finite(entry: Mapping[str, Any], key: str, where: str, file: str) -> float:
 
 def _cloth(data: Mapping[str, Any]) -> list[dict[str, Any]]:
     """What the plugin binds from a cloth file (``agent.rig.export_cloth``'s JSON): each entry's
-    slot, LOD (0 when it names none), points and values, and its preset's Chaos settings. A file
+    slot, LOD (0 when it names none or null; a whole number written as a float, ``1.0``, counts,
+    as JSON Schema's integers do), points and values, and its preset's Chaos settings. A file
     the export would never write is a ValueError naming it."""
     file = "the cloth file"
     if data.get("format") != "agent.cloth":
@@ -280,9 +281,12 @@ def _cloth(data: Mapping[str, Any]) -> list[dict[str, Any]]:
     for index, entry in enumerate(_entries(data, "cloths", file, needed=False)):
         where = f"cloths[{index}]"
         material = _named(entry, "material", where, file)
-        lod = cast(object, entry.get("lod", 0))
+        given = cast(object, entry.get("lod"))
+        lod = 0 if given is None else given
+        if isinstance(lod, float) and lod.is_integer():
+            lod = int(lod)
         if isinstance(lod, bool) or not isinstance(lod, int) or lod < 0:
-            raise ValueError(f"{file}: {where}.lod must be a whole number 0 or above, not {lod!r}")
+            raise ValueError(f"{file}: {where}.lod must be a whole number 0 or above, not {given!r}")
         preset = entry.get("preset")
         if preset not in CLOTH_PRESETS:
             raise ValueError(f"the cloth file: {where} has preset {preset!r}, not one of {', '.join(CLOTH_PRESETS)}")

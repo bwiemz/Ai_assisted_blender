@@ -776,9 +776,13 @@ def apply_cloth(mesh):
                 if len(point) != 3:
                     raise ValueError("a point holds %d numbers, not 3" % len(point))
                 points.append(unreal.Vector(*[float(c) for c in point]))
-            lod = cloth["lod"]
+            # As roundtrip.expected reads it: no LOD or null is 0, a whole number written as a float is it.
+            lod = cloth.get("lod")
+            lod = 0 if lod is None else lod
+            if isinstance(lod, float) and lod.is_integer():
+                lod = int(lod)
             if isinstance(lod, bool) or not isinstance(lod, int) or lod < 0:
-                raise ValueError("its lod %r is not a whole number 0 or above" % (lod,))
+                raise ValueError("its lod %r is not a whole number 0 or above" % (cloth.get("lod"),))
             arguments = (lod, slots.get(_slot_key(cloth["material"]), cloth["material"]), points,
                          [float(v) for v in cloth["max_distance"]], [float(v) for v in cloth["backstop"]],
                          str(cloth["preset"]))

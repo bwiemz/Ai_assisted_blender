@@ -755,7 +755,8 @@ class RoundtripCompareTest(unittest.TestCase):
         """A ragdoll or cloth file the export would never write is refused as a ValueError naming
         the file and what is wrong in it, not a bare KeyError, TypeError or AttributeError, nor
         taken in (a LOD of 1.7 as 1, a LOD of -1, a missing material as "None"). A cloth with no
-        LOD is at LOD 0."""
+        LOD, or a null one, is at LOD 0; a whole number written as a float (1.0) is that LOD, as
+        JSON Schema's integers are."""
         physics: list[tuple[tuple[str | int, ...], object, str]] = [
             (("bodies",), DROP, "bodies"), (("bodies",), "pelvis", "bodies"), (("joints",), [7], r"joints\[0\]"),
             (("bodies", 1), "spine", r"bodies\[1\]"),
@@ -773,7 +774,7 @@ class RoundtripCompareTest(unittest.TestCase):
         cloth: list[tuple[tuple[str | int, ...], object, str]] = [
             (("cloths",), "Skin", "cloths"), (("cloths",), {"material": "Skin"}, "cloths"),
             (("cloths", 0), 7, r"cloths\[0\]"),
-            *((("cloths", 0, "lod"), lod, "lod") for lod in ("x", 1.7, -1, True, None)),
+            *((("cloths", 0, "lod"), lod, "lod") for lod in ("x", 1.7, -1, -1.0, True)),
             *((("cloths", 0, "material"), material, "material") for material in (DROP, "", 3)),
         ]
         for where, value, named in cloth:
@@ -782,9 +783,12 @@ class RoundtripCompareTest(unittest.TestCase):
                 _ = self.write("Hero.cloth.json", changed(CLOTH, where, value))
                 with self.assertRaisesRegex(ValueError, rf"the cloth file.*{named}"):
                     _ = roundtrip.expected(str(self.folder / "manifest.json"))
-        _ = self.skeletal()
-        _ = self.write("Hero.cloth.json", changed(CLOTH, ("cloths", 0, "lod"), DROP))
-        self.assertEqual(roundtrip.expected(str(self.folder / "manifest.json"))["cloth"][0]["lod"], 0)
+        for given, lod in ((DROP, 0), (None, 0), (1.0, 1), (0.0, 0)):
+            with self.subTest(lod=given):
+                _ = self.skeletal()
+                _ = self.write("Hero.cloth.json", changed(CLOTH, ("cloths", 0, "lod"), given))
+                read = roundtrip.expected(str(self.folder / "manifest.json"))["cloth"][0]["lod"]
+                self.assertEqual((read, type(read)), (lod, int))
 
 
 #: A stand-in for tools/agent/unreal/roundtrip.py: what ``run`` was given, and a fixed result.

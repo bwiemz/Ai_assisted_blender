@@ -159,6 +159,9 @@ def checks_of(report: dict[str, Any], file: str, name: str) -> dict[str, Any]:
     return found[0]
 
 
+#: A key left out of a file (``None`` is JSON's null).
+DROPPED = object()
+
 class Settings:
     """A stand-in for Unreal's static mesh LOD build settings (and, below, the mesh)."""
 
@@ -1254,7 +1257,8 @@ class ExportEnginesTest(unittest.TestCase):
         self.assertEqual(len(calls), 4)
         broken: list[tuple[int, str, object]] = [(0, "points", [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0, 6.0]]),
                                                  (0, "points", [[0.0, 1.0], [3.0, 4.0, 5.0]]),
-                                                 (1, "backstop", None), (1, "lod", "x")]
+                                                 (1, "backstop", None), (1, "lod", "x"), (1, "lod", 1.7),
+                                                 (1, "lod", -1.0)]
         for index, key, value in broken:
             with self.subTest(cloth=index, key=key):
                 bad = json.loads(json.dumps(cloth))
@@ -1270,6 +1274,19 @@ class ExportEnginesTest(unittest.TestCase):
                 self.assertIn("Bad.cloth.json", said["log_error"][0])
                 self.assertEqual(removals, [(mesh, ["Coat_001", "Scarf"])])  # its slot is still the file's
                 self.assertEqual([c[2] for c in calls[made:]], ["Scarf" if index == 0 else "Coat_001"])
+        # A LOD read as roundtrip.expected reads it: none or null is 0, a whole number as a float is it.
+        for given, lod in ((DROPPED, 0), (None, 0), (1.0, 1), (0.0, 0)):
+            with self.subTest(lod=given):
+                good = json.loads(json.dumps(cloth))
+                if given is DROPPED:
+                    del good["cloths"][1]["lod"]
+                else:
+                    good["cloths"][1]["lod"] = given
+                (self.folder / "Lods.cloth.json").write_text(json.dumps(good))
+                made = len(calls)
+                self.assertEqual(run(plugin=True, relative="Lods.cloth.json"), 2)
+                self.assertEqual(said["log_error"], [])
+                self.assertEqual((calls[made + 1][1], type(calls[made + 1][1])), (lod, int))
 
     def test_ue_script_makes_the_post_process_blueprint(self) -> None:
         """With springs and BlenderAgent's plugin, the script has AgentAnimGraphLibrary make
