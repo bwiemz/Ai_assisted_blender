@@ -414,7 +414,10 @@ def _expected(manifest: Mapping[str, Any], folder: Path) -> dict[str, Any]:
     post_process = None
     if kind == "skeletal" and springs is not None:
         chains = [chain["bones"] for chain in cast(list[dict[str, Any]], springs["springs"]) if chain["bones"]]
-        post_process = {"blueprint": f"ABP_{name}_Post", "tips": [bones[-1] for bones in chains],
+        # The plugin names it after the mesh, which Unreal names after its file: the manifest's
+        # own name only while the export's (a manifest renamed afterwards keeps its files' names).
+        mesh = Path(str(main["path"])).stem.removeprefix("SK_")
+        post_process = {"blueprint": f"ABP_{mesh}_Post", "tips": [bones[-1] for bones in chains],
                         "chain_roots": [bones[0] for bones in chains]}
     return {"name": name, "kind": kind, "destination": f"/Game/{name}", "lods": lods, "bones": bones,
             "sockets": sockets, "materials": materials, "collision": collision, "physics": physics,

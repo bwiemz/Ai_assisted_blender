@@ -353,6 +353,19 @@ class RoundtripCompareTest(unittest.TestCase):
                 change(got)
                 self.assertIn(field, fields(roundtrip.compare(expected, got)))
 
+    def test_post_process_named_after_the_mesh(self) -> None:
+        """The plugin names the post-process Anim Blueprint after the mesh (ABP_<mesh>_Post, its
+        SK_ taken off), and the mesh after its file: a manifest renamed after the export (the
+        cloth case's LyraCloth, its files still SK_Lyra) expects the mesh's name, not its own."""
+        path = self.skeletal()
+        renamed = {**json.loads(path.read_text(encoding="utf-8")), "name": "HeroCloth"}
+        _ = path.write_text(json.dumps(renamed), encoding="utf-8")
+        expected = roundtrip.expected(str(path))
+        self.assertEqual(expected["post_process"]["blueprint"], "ABP_Hero_Post")
+        self.assertEqual(expected["springs"]["asset"], "DA_HeroCloth_Springs")
+        got = copy.deepcopy(SKELETAL_GOT)
+        self.assertNotIn("post_process.blueprint", fields(roundtrip.compare(expected, got)))
+
     def test_cloth_and_post_process_compare(self) -> None:
         """G64: a clothing asset bound at the file's LOD is the slot's; one bound elsewhere, or with
         masks of the wrong length, is a mismatch; a play in which no spring's tip moved is a note."""
