@@ -445,4 +445,42 @@ bool FAgentClothDropTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAgentClothDropAllTest, "BlenderAgent.Cloth.DropAll",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FAgentClothDropAllTest::RunTest(const FString& Parameters)
+{
+	// Every cloth taken off in one call rebuilds the mesh once, not once a section. Made in both orders, so that one
+	// mesh takes off first the clothing listed first, moving the other's place before it is taken off.
+	for (const bool bSkirtFirst : {true, false})
+	{
+		const FString Order = bSkirtFirst ? TEXT("skirt first") : TEXT("hair first");
+		USkeletalMesh* Mesh = AgentTest::MakeSkinnedMesh(bSkirtFirst ? TEXT("SK_ClothDropAllA") : TEXT("SK_ClothDropAllB"));
+		if (!TestNotNull(TEXT("the fixture mesh"), Mesh))
+		{
+			return false;
+		}
+		const TArray<float> HairMax = {0.0f, 0.0f, 0.0f, 4.0f, 4.0f, 4.0f};
+		const bool bHair = bSkirtFirst || UAgentClothLibrary::CreateClothFromMask(Mesh, 0, TEXT("Hair"),
+			AgentTest::HairPoints(), HairMax, HairMax, TEXT("scarf"));
+		const bool bMade = bSkirtFirst ? MakeSkirtAndHair(*this, Mesh) : bHair && MakeSkirtAgain(Mesh, TEXT("skirt"));
+		if (!TestTrue(FString::Printf(TEXT("%s: both cloths made"), *Order), bMade)
+			|| !TestEqual(FString::Printf(TEXT("%s: two clothing assets"), *Order), Mesh->GetMeshClothingAssets().Num(), 2))
+		{
+			return false;
+		}
+		int32 Rebuilds = 0;
+		const FDelegateHandle Counting = Mesh->GetOnMeshChanged().AddLambda([&Rebuilds]() { ++Rebuilds; });
+		const int32 Removed = UAgentClothLibrary::RemoveClothExcept(Mesh, {});
+		Mesh->GetOnMeshChanged().Remove(Counting);
+		TestEqual(FString::Printf(TEXT("%s: both sections cleared"), *Order), Removed, 2);
+		TestEqual(FString::Printf(TEXT("%s: one rebuild"), *Order), Rebuilds, 1);
+		TestEqual(FString::Printf(TEXT("%s: no cloth left"), *Order), UAgentReadbackLibrary::GetCloth(Mesh).Num(), 0);
+		TestEqual(FString::Printf(TEXT("%s: no clothing asset listed"), *Order), Mesh->GetMeshClothingAssets().Num(), 0);
+		TestEqual(FString::Printf(TEXT("%s: none held"), *Order), Held(*Mesh), 0);
+		ExpectNamed(*this, *Mesh, Order, 0);
+	}
+	return true;
+}
+
 #endif

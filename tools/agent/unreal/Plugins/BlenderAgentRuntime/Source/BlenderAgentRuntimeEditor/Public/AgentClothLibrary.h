@@ -52,8 +52,9 @@ public:
 	 * The clothing CreateClothFromMask made on Mesh taken off each section, at every LOD, whose material slot Keep
 	 * does not name: a re-import whose cloth file no longer has a cloth needs it (Unreal's import puts back the
 	 * bindings a mesh had). Clothing BlenderAgent did not make (Unreal's editor's own) stays. An asset no section
-	 * uses then leaves the mesh, as Unreal's own Delete removes one. How many sections lost their clothing; -1, with
-	 * a warning (LogAgentCloth), for a mesh that is None or has no imported model. The caller saves the mesh.
+	 * uses then leaves the mesh, as Unreal's own Delete removes one; the mesh is rebuilt once, after all of them. How
+	 * many sections lost their clothing; -1, with a warning (LogAgentCloth), for a mesh that is None or has no
+	 * imported model. The caller saves the mesh.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|Cloth")
 	static int32 RemoveClothExcept(USkeletalMesh* Mesh, const TArray<FName>& Keep);

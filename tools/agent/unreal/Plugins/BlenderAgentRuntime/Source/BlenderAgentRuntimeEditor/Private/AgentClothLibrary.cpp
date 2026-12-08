@@ -205,16 +205,30 @@ struct FRemovedCloth
 	FName Name;
 };
 
+/** The clothing asset Mesh's LOD Lod's section Section is bound to in the imported model, or null. Unlike
+ * GetSectionClothingAsset, which reads the render data, this holds inside a rebuild scope that has changed the model. */
+UClothingAssetBase* SectionClothing(const USkeletalMesh& Mesh, int32 Lod, int32 Section)
+{
+	const FSkeletalMeshModel* Model = Mesh.GetImportedModel();
+	if (!Model || !Model->LODModels.IsValidIndex(Lod) || !Model->LODModels[Lod].Sections.IsValidIndex(Section))
+	{
+		return nullptr;
+	}
+	return Mesh.GetClothingAsset(Model->LODModels[Lod].Sections[Section].ClothingData.AssetGuid);
+}
+
 /**
  * Mesh's clothing on LOD Lod's section Section, if any, unbound; its asset removed when no section uses it now, as
  * Unreal's own Delete removes one (SClothAssetSelector): out of the mesh's list and renamed out of its package (so a
  * new one can take its name), each section whose clothing came after it in the list moved down one place. What was
- * taken off, to put back (RestoreCloth).
+ * taken off, to put back (RestoreCloth). Inside a caller's FScopedSkeletalMeshPostEditChange, the mesh is rebuilt
+ * once that ends; Unreal's RemoveClothingFromSection still finds the section's asset by the render data's GUID then,
+ * which is right for a section not yet taken off: its asset stays listed while the section uses it.
  */
 FRemovedCloth RemoveCloth(USkeletalMesh& Mesh, int32 Lod, int32 Section)
 {
 	FRemovedCloth Removed;
-	Removed.Asset = Mesh.GetSectionClothingAsset(Lod, Section);
+	Removed.Asset = SectionClothing(Mesh, Lod, Section);
 	if (!Removed.Asset)
 	{
 		return Removed;
@@ -482,23 +496,31 @@ int32 UAgentClothLibrary::RemoveClothExcept(USkeletalMesh* Mesh, const TArray<FN
 		UE_LOG(LogAgentCloth, Warning, TEXT("RemoveClothExcept: %s has no imported model"), *Mesh->GetName());
 		return -1;
 	}
-	int32 Removed = 0;
+	// The sections to clear, all chosen before any is cleared; then one rebuild for all of them.
+	TArray<TPair<int32, int32>> Clear;
 	for (int32 Lod = 0; Lod < Model->LODModels.Num(); ++Lod)
 	{
 		for (int32 Index = 0; Index < Model->LODModels[Lod].Sections.Num(); ++Index)
 		{
-			const UClothingAssetBase* Asset = Mesh->GetSectionClothingAsset(Lod, Index);
+			const UClothingAssetBase* Asset = SectionClothing(*Mesh, Lod, Index);
 			if (Asset && MadeHere(*Asset) && !Keep.Contains(SectionSlot(*Mesh, Lod, Index, Model->LODModels[Lod].Sections[Index])))
 			{
-				RemoveCloth(*Mesh, Lod, Index);
-				++Removed;
+				Clear.Emplace(Lod, Index);
 			}
 		}
 	}
-	if (Removed > 0)
+	if (Clear.IsEmpty())
 	{
-		UE_LOG(LogAgentCloth, Display, TEXT("RemoveClothExcept: %s: the clothing of %d section(s) removed"), *Mesh->GetName(),
-			Removed);
+		return 0;
 	}
-	return Removed;
+	{
+		FScopedSkeletalMeshPostEditChange Rebuild(Mesh);
+		for (const TPair<int32, int32>& Each : Clear)
+		{
+			RemoveCloth(*Mesh, Each.Key, Each.Value);
+		}
+	}
+	UE_LOG(LogAgentCloth, Display, TEXT("RemoveClothExcept: %s: the clothing of %d section(s) removed"), *Mesh->GetName(),
+		Clear.Num());
+	return Clear.Num();
 }
