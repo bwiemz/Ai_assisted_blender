@@ -30,6 +30,7 @@ from validate_gap5_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     judge_roundtrip,
     lyra,
     note_errors,
+    ue,  # pyright: ignore[reportPrivateLocalImportUsage] (beside it, as the validator imports it)
 )
 
 CONTRACT: dict[str, dict[str, object]] = {"scalars": {"Rim": 0.3}, "vectors": {"ShadowTint": [1.0, 1.0, 1.0, 1.0]},
@@ -317,6 +318,22 @@ class VerdictTest(unittest.TestCase):
             (step,) = lyra(out, out, True, export=out)
             self.assertTrue(any("lyra.blend" in p for p in step.problems), step.problems)
             self.assertFalse((out / "lyra" / "lyra_roundtrip.log").exists())
+
+
+class BuildAndTestTest(unittest.TestCase):
+    def test_the_build_step_records_a_retry(self) -> None:
+        """A build UBT had to run twice (it crashed) says so in its step, so that a crash that keeps
+        coming back shows in the results."""
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "agent_build.log"
+            for retried in (True, False):
+                built = ue.UERun(6, log, [], [], 2.0, retried=retried)
+                with self.subTest(retried=retried), \
+                        mock.patch.object(ue, "make_project", return_value=Path(folder) / "P.uproject"), \
+                        mock.patch.object(ue, "build_plugins", return_value=built):
+                    steps, project = gap5.build_and_test(Path(folder), "BlenderAgent", ["Springs"])
+                    self.assertIsNone(project)
+                    self.assertIs(steps[0].found["retried"], retried)
 
 
 class MainTest(unittest.TestCase):

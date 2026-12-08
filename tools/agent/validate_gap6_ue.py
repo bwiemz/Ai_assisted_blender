@@ -59,8 +59,9 @@ then Lyra's copy
 (``<out>/cloth/lyra``) with her coat as cloth: the installed build opens its ``lyra.blend``, pins
 every vertex of her mesh no coat spring bone weighs (``CLOTH_GROUPS``), makes the coat's mask
 (``agent.rig.cloth_mask``, ``CLOTH_MAX_DISTANCE``) and writes her cloth JSON (``export_cloth``:
-her one slot, ``CLOTH_MATERIAL``, at ``CLOTH_PRESET``), names it in the manifest and writes the
-import script afresh: it binds the cloth and gives her mesh the post-process Anim Blueprint that
+her one slot, ``CLOTH_MATERIAL``, at ``CLOTH_PRESET``), names it in the manifest, renames her
+``CLOTH_NAME`` (her own folder, ``/Game/LyraCloth``: no other case re-imports Lyra over a mesh
+carrying cloth) and writes the import script afresh: it binds the cloth and gives her mesh the post-process Anim Blueprint that
 runs her springs. Through ``roundtrip.run`` it must find no mismatch (each vertex's max distance
 and backstop within 1e-3 of the JSON's), the cloth must be bound to her slot's section at LOD 0
 with vertices free to move, the post-process Anim Blueprint set, and in a 2 s play of her slash
@@ -862,6 +863,9 @@ def roundtrip_check(out: Path, project: Path) -> list[gap5.Step]:
 #: Lyra's coat as cloth: the vertex groups (by prefix: her coat's spring bones) whose vertices
 #: are free, every other vertex of her mesh pinned; her one slot, the cloth's; its preset; and the
 #: max distance at the coat's tails (metres).
+#: The name Lyra's copy is imported as in the cloth case: ``/Game/LyraCloth``, apart from the
+#: other cases' ``/Game/Lyra``, so that none of them re-imports Lyra over a mesh carrying cloth.
+CLOTH_NAME = "LyraCloth"
 CLOTH_GROUPS = "coat_"
 CLOTH_MATERIAL = "AgentToon_SK_Lyra"
 CLOTH_PRESET = "coat"
@@ -891,6 +895,7 @@ lyra.vertex_groups.new(name="cloth_pinned").add(held, 1.0, "REPLACE")
 physics.cloth_mask(lyra, pinned_group="cloth_pinned", max_distance=@MAX_DISTANCE@)
 cloth = physics.export_cloth([lyra], str(folder / "Lyra.cloth.json"), cloths={@MATERIAL@: @PRESET@})
 data["cloth"] = "Lyra.cloth.json"
+data["name"] = @NAME@
 manifest.write_text(json.dumps(data, indent=1), encoding="utf-8")
 contract = json.loads((folder / data["toon"]).read_text(encoding="utf-8")) if data.get("toon") else None
 events = {a["events"]: json.loads((folder / a["events"]).read_text(encoding="utf-8"))
@@ -950,6 +955,13 @@ def judge_cloth(step: gap5.Step, result: Mapping[str, Any], record: Mapping[str,
             _ = step.need(moved > HAIR_MOTION, f"{tip} moved {moved:.3f} cm in the play, not over {HAIR_MOTION} cm")
 
 
+def cloth_main() -> str:
+    """The cloth case's Blender script (``_CLOTH_MAIN`` with its values)."""
+    return (_CLOTH_MAIN.replace("@GROUPS@", repr(CLOTH_GROUPS)).replace("@MAX_DISTANCE@", repr(CLOTH_MAX_DISTANCE))
+            .replace("@MATERIAL@", repr(CLOTH_MATERIAL)).replace("@PRESET@", repr(CLOTH_PRESET))
+            .replace("@NAME@", repr(CLOTH_NAME)))
+
+
 def cloth_check(out: Path, project: Path) -> list[gap5.Step]:
     """The plugin's automation tests, then Lyra's copy with her coat as cloth through
     ``roundtrip.run`` (module notes)."""
@@ -960,9 +972,7 @@ def cloth_check(out: Path, project: Path) -> list[gap5.Step]:
             return steps
         step = gap5.Step("lyra")
         steps.append(step)
-        main = (_CLOTH_MAIN.replace("@GROUPS@", repr(CLOTH_GROUPS)).replace("@MAX_DISTANCE@", repr(CLOTH_MAX_DISTANCE))
-                .replace("@MATERIAL@", repr(CLOTH_MATERIAL)).replace("@PRESET@", repr(CLOTH_PRESET)))
-        lyra, printed, log, code = _lyra_case(out / "cloth", main, "AGENT_CLOTH ", blend=True)
+        lyra, printed, log, code = _lyra_case(out / "cloth", cloth_main(), "AGENT_CLOTH ", blend=True)
         if not step.need(code == 0 and len(printed) == 1 and bool(printed[0].get("springs")),
                          f"her cloth JSON or import script was not written, or she has no springs (see {log})"):
             step.end()
@@ -1912,6 +1922,13 @@ CHECKS: dict[str, Callable[[Path, Path], list[gap5.Step]]] = {"anim": anim_check
                                                               "world": world_check}
 
 
+def _write_results(out: Path, results: Mapping[str, Any], *, finished: bool) -> None:
+    """``results_ue.json``: the checks done so far; ``ok`` only once the run has ``finished``."""
+    ok = finished and all(step["ok"] for check in results.values() for step in check.values())
+    _ = (out / "results_ue.json").write_text(json.dumps({"ok": ok, "finished": finished, "checks": results}, indent=1)
+                                             + "\n", encoding="utf-8")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0] if __doc__ else None)
     _ = parser.add_argument("--only", choices=sorted(CHECKS), action="append", help="checks to run (default all)")
@@ -1920,6 +1937,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     options = parser.parse_args(argv)
     out = cast(Path, options.out).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
+    _write_results(out, {}, finished=False)  # never the last run's results for this one's
     if not ue.zen_listening():
         print(f"the engine's own Zen server is not running on port {ue.ZEN_PORT}: start it first", file=sys.stderr)
         return 2
@@ -1930,9 +1948,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         except Exception as ex:  # noqa: BLE001 - recorded as the check's failure; the others still run
             steps = [gap5.crashed(ex)]
         results[name] = {step.name: step.record() for step in steps}
+        _write_results(out, results, finished=False)
     ok = all(step["ok"] for check in results.values() for step in check.values())
-    _ = (out / "results_ue.json").write_text(json.dumps({"ok": ok, "checks": results}, indent=1) + "\n",
-                                             encoding="utf-8")
+    _write_results(out, results, finished=True)
     for name, check in results.items():
         for step_name, step in check.items():
             state = "skip" if step["skipped"] else ("ok" if step["ok"] else "FAIL")

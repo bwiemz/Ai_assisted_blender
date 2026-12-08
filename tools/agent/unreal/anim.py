@@ -65,7 +65,8 @@ The checks:
   end to it, within ``IK_TOLERANCE``).
 - With ``locomotion`` (asked for, or in the record): ``locomotion.compiled``;
   ``locomotion.states`` (the machine and its states, in order); ``locomotion.clips`` (each state
-  plays its action's clip: the retargeted copy the record lists, else the target's own import);
+  plays its action's clip: the retargeted copy the record lists, else the target's own import,
+  which the report then lists in ``shadowed``);
   ``locomotion.transitions`` (the four rules, ``Speed > 10`` and so on, each with its cross-fade);
   ``locomotion.play`` (played from rest for a second at each of a few speeds, which reach every
   state, it settles in ``state_at``'s state); ``motion.schema`` (its channels as above);
@@ -98,8 +99,10 @@ import roundtrip  # beside this file
 import ue  # beside this file
 from agent_labels import gpu  # scripts/modules
 
-__all__ = ("ANIM_FILE", "ANIM_FORMAT", "CHAINS_FORMAT", "FK_MOVE", "IK_TOLERANCE", "MIN_EXTENT", "MIN_SCALE",
-           "MIN_SEGMENT", "PATH_TOLERANCE", "REST_TOLERANCE", "evaluate", "setup")
+__all__ = ("ANIM_FILE", "ANIM_FORMAT", "BLEND_TOLERANCE", "CHAINS_FORMAT", "FK_MOVE", "IK_TOLERANCE",
+           "LOCOMOTION_BLEND", "LOCOMOTION_MACHINE", "LOCOMOTION_STATES", "MATCH_TOLERANCE", "MIN_EXTENT",
+           "MIN_SCALE", "MIN_SEGMENT", "MOTION_PLUGIN", "PATH_TOLERANCE", "PELVIS_OFFSETS", "REST_TOLERANCE",
+           "RUN_SPEED", "WALK_SPEED", "evaluate", "setup", "state_at")
 
 #: The record ``anim_ue.py`` writes.
 ANIM_FORMAT = "AGENT_ANIM"
@@ -328,17 +331,30 @@ _TRANSITIONS = (("Idle", "Walk", ">", WALK_SPEED), ("Walk", "Idle", "<", WALK_SP
                 ("Walk", "Run", ">", RUN_SPEED), ("Run", "Walk", "<", RUN_SPEED))
 
 
-def _expected_clips(readback: Mapping[str, Any], actions: Mapping[str, Any]) -> dict[str, object]:
-    """Each state's clip, as ``anim_ue.locomotion_clips`` picks it from ``actions`` (state to
-    action): the action's retargeted copy the record lists, else the target's own import (None
-    for neither)."""
+def _sources(readback: Mapping[str, Any]) -> tuple[dict[object, object], Mapping[str, Any]]:
+    """The retargeted copies the record lists, by action, and the target's own imports, by action."""
     copies: dict[object, object] = {}
     for item in cast(Sequence[object], readback.get("clips") or []):
         clip = _mapping(item)
         if clip.get("path"):
             copies[clip.get("action")] = clip.get("path")
-    imported = _mapping(_mapping(readback.get("locomotion")).get("imported"))
+    return copies, _mapping(_mapping(readback.get("locomotion")).get("imported"))
+
+
+def _expected_clips(readback: Mapping[str, Any], actions: Mapping[str, Any]) -> dict[str, object]:
+    """Each state's clip, as ``anim_ue.locomotion_clips`` picks it from ``actions`` (state to
+    action): the action's retargeted copy the record lists, else the target's own import (None
+    for neither)."""
+    copies, imported = _sources(readback)
     return {str(state): copies.get(action) or imported.get(str(action)) for state, action in actions.items()}
+
+
+def _shadowed(readback: Mapping[str, Any], actions: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Each state whose action the target imported itself and has a retargeted copy of too: its
+    ``state``, ``action``, the ``copy`` it plays and the ``import`` that copy shadows."""
+    copies, imported = _sources(readback)
+    return [{"state": str(state), "action": str(action), "copy": copies[action], "import": imported[str(action)]}
+            for state, action in actions.items() if copies.get(action) and imported.get(str(action))]
 
 
 def _locomotion(value: object, clips_wanted: Mapping[str, object]) -> list[dict[str, Any]]:
@@ -431,8 +447,9 @@ def evaluate(readback: Mapping[str, Any], *, locomotion: Mapping[str, str] | Non
         name, or None), ``clips`` (each ``action``, ``path``, ``status``, ``reason``; a
         retargeted one also ``frames``, ``source_frames``, ``scale`` (target leg length over
         source's), ``pelvis`` (``error`` and ``extent`` in cm, and their ``share``) and ``feet``
-        (the first problems found)) and ``checks`` (each ``name``, ``passed``, ``value``,
-        ``limit``).
+        (the first problems found)), ``shadowed`` (each state whose action the target imported
+        itself and has a retargeted copy of: ``state``, ``action``, the ``copy`` it plays, the
+        ``import`` it does not) and ``checks`` (each ``name``, ``passed``, ``value``, ``limit``).
     :raises TypeError: For a readback or ``locomotion`` that is no mapping.
     :raises ValueError: For a readback that is not ``anim_ue.py``'s.
     :raises RuntimeError: For a readback that carries Unreal's error.
@@ -459,13 +476,15 @@ def evaluate(readback: Mapping[str, Any], *, locomotion: Mapping[str, str] | Non
             clips.append(summary)
             checks += more
     checks += _control_rig(readback.get("control_rig"))
+    shadowed: list[dict[str, Any]] = []
     if locomotion is not None or readback.get("locomotion") is not None or readback.get("motion") is not None:
         actions = locomotion if locomotion is not None else _mapping(_mapping(readback.get("locomotion")).get("actions"))
         expected = _expected_clips(readback, actions)
+        shadowed = _shadowed(readback, actions)
         checks += _locomotion(readback.get("locomotion"), expected)
         checks += _motion(readback.get("motion"), expected)
     return {"passed": all(c["passed"] for c in checks), "name": readback.get("name"),
-            "source": readback.get("source"), "clips": clips, "checks": checks}
+            "source": readback.get("source"), "clips": clips, "shadowed": shadowed, "checks": checks}
 
 
 def _export(value: object, what: str) -> tuple[Path, dict[str, Any], Path]:

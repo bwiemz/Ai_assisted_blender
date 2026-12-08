@@ -35,7 +35,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -76,6 +76,9 @@ class UERun:
     seconds: float
     #: Whether the runner killed it at its timeout (-9 then), not something else (the OOM killer).
     timed_out: bool = False
+    #: Whether UBT crashed (``UBT_CRASHED``) and this is its second run; the crashed run's log is
+    #: kept beside ``log`` as ``<name>.crashed<suffix>``.
+    retried: bool = False
 
 
 def engine_root() -> Path:
@@ -125,13 +128,23 @@ def _same(a: Path, b: Path) -> bool:
     return b.is_file() and a.stat().st_size == b.stat().st_size and a.read_bytes() == b.read_bytes()
 
 
+def _descriptor(folder: Path) -> Path:
+    """The plugin's descriptor in ``folder``: its ``.uplugin`` (the first by name, as
+    ``_engine_plugins`` finds it), named after the plugin whatever the folder is called."""
+    found = sorted(folder.glob("*.uplugin"))
+    if not found:
+        raise FileNotFoundError(f"no .uplugin in {folder}")
+    return found[0]
+
+
 def _copy_plugin(source: Path, destination: Path) -> None:
     """Bring ``destination``'s copy of plugin ``source`` up to date: its descriptor and source
     folders, files rewritten only when they differ, files gone from the source removed. The built
     folders are left as they are. A rewritten file gets the current time, not its source's: UBT
     rebuilds what is newer than its build, and a worktree's file can be older than the last build
     from another one."""
-    wanted: dict[Path, Path] = {Path(f"{source.name}.uplugin"): source / f"{source.name}.uplugin"}
+    descriptor = _descriptor(source)
+    wanted: dict[Path, Path] = {Path(descriptor.name): descriptor}
     for part in _PLUGIN_PARTS:
         if (source / part).is_dir():
             wanted.update({f.relative_to(source): f for f in (source / part).rglob("*") if f.is_file()})
@@ -177,7 +190,7 @@ def _engine_plugins() -> dict[str, Path]:
     """The engine's plugins by name: each one's folder (the first ``.uplugin`` on each branch)."""
     found: dict[str, Path] = {}
     for folder, dirs, files in os.walk(engine_root() / "Engine" / "Plugins"):
-        named = [f for f in files if f.endswith(".uplugin")]
+        named = sorted(f for f in files if f.endswith(".uplugin"))
         if named:
             _ = found.setdefault(named[0][: -len(".uplugin")], Path(folder))
             dirs.clear()
@@ -211,9 +224,15 @@ def stale_engine_plugins(plugins: Sequence[str]) -> list[Path]:
     return stale
 
 
+#: The file ``_link_plugins`` leaves in its copy of an engine plugin: the engine's folder of it.
+_ENGINE_COPY = ".blender_agent_engine_copy"
+
+
 def _link_plugins(project: Path, plugins: Sequence[str]) -> None:
     """Copy ``plugins`` into ``project``, with the engine plugins they need that the engine has not
-    built (``stale_engine_plugins``), enable them in it and give it an editor target to build them."""
+    built (``stale_engine_plugins``), each under its descriptor's name; take out the copies of
+    engine plugins it made before that the engine has built since (they would shadow the engine's);
+    enable ``plugins`` and give the project an editor target to build them."""
     name = project.stem
     if not name.isidentifier():
         raise ValueError(f"plugins: the project name {name!r} must be a C# name to build plugins (its target class)")
@@ -222,8 +241,14 @@ def _link_plugins(project: Path, plugins: Sequence[str]) -> None:
         raise ValueError(f"plugins: no plugin {missing[0]!r} in {PLUGINS}")
     for plugin in plugins:
         _copy_plugin(PLUGINS / plugin, project.parent / "Plugins" / plugin)
-    for folder in stale_engine_plugins(plugins):
-        _copy_plugin(folder, project.parent / "Plugins" / folder.name)
+    copies = project.parent / "Plugins"
+    stale = {_descriptor(folder).stem: folder for folder in stale_engine_plugins(plugins)}
+    for name, folder in stale.items():
+        _copy_plugin(folder, copies / name)
+        _ = (copies / name / _ENGINE_COPY).write_text(f"{folder}\n", encoding="utf-8")
+    for copy in sorted(copies.iterdir()) if copies.is_dir() else []:
+        if (copy / _ENGINE_COPY).is_file() and copy.name not in stale and copy.name not in plugins:
+            shutil.rmtree(copy)
     descriptor = cast(dict[str, object], json.loads(project.read_text(encoding="utf-8")))
     entries = cast(list[dict[str, object]], descriptor.setdefault("Plugins", []))
     changed = False
@@ -254,7 +279,9 @@ def make_project(path: Path, *, plugins: Sequence[str] = ()) -> Path:
         ``Plugins`` (brought up to date on every call: a copy, so their build products stay in
         the project) and enable, with an editor target ``<name>Editor`` to build them
         (``build_plugins``). The engine plugins they need whose binaries are not of the engine's
-        build are copied in too, to be built there (``stale_engine_plugins``).
+        build are copied in too, under their descriptors' names, to be built there
+        (``stale_engine_plugins``); such a copy is taken out again once the engine's own is of
+        its build, so that it no longer shadows it.
     :return: The ``.uproject`` file.
     :raises ValueError: For an unknown plugin, or with plugins a project name that is not a C# name.
     """
@@ -528,7 +555,8 @@ def build_plugins(project: Path, *, jobs: int = 8, timeout: float = 3600.0) -> U
     A dry run or build whose UBT crashed (``UBT_CRASHED``) runs once more. UBT's dotnet can
     segfault in the Build Accelerator's trace code (``libUbaHost.so``, ``Trace_TaskEnd``); 5.9
     runs every action through that executor (``-NoUBA`` only turns its detouring off), and the
-    crash comes and goes. A second crash is returned as it is.
+    crash comes and goes. A second crash is returned as it is. The build that ran twice says so
+    (``retried``), its crashed run's log kept as ``agent_build.crashed.log``.
 
     :return: The build; its log (UBT's output) is ``Saved/Logs/agent_build.log`` in the project,
         UBT's own ``Saved/Logs/agent_ubt.log``. A failed dry run is returned as it is.
@@ -558,10 +586,16 @@ def build_plugins(project: Path, *, jobs: int = 8, timeout: float = 3600.0) -> U
 
 
 def _ubt(line: list[str], log: Path, timeout: float) -> UERun:
-    """UBT's ``line`` run capped, and once more if it crashed (``build_plugins``)."""
+    """UBT's ``line`` run capped, and once more if it crashed (``build_plugins``): the crashed
+    run's log kept beside ``log`` (``<name>.crashed<suffix>``, an earlier run's removed first),
+    the second run marked ``retried``."""
+    crashed = log.with_name(f"{log.stem}.crashed{log.suffix}")
+    crashed.unlink(missing_ok=True)
     run = _run(capped(line), log, timeout, dict(os.environ))
     if run.returncode in UBT_CRASHED:
-        run = _run(capped(line), log, timeout, dict(os.environ))
+        if log.is_file():
+            _ = log.replace(crashed)
+        run = replace(_run(capped(line), log, timeout, dict(os.environ)), retried=True)
     return run
 
 

@@ -265,6 +265,41 @@ class UERunnerTest(unittest.TestCase):
                   mock.patch.object(ue, "engine_root", return_value=Path(root) / "Nowhere")):
                 self.assertEqual(ue.stale_engine_plugins(("Springy",)), [])  # no engine there: none
 
+    def test_engine_plugin_copies_follow_the_engine(self) -> None:
+        """An engine plugin is copied under its descriptor's name, whatever its folder is called; a
+        copy whose engine plugin is now of the engine's build is taken out of the project, so that
+        it no longer shadows the engine's (nor holds old source after an engine update); a project
+        plugin BlenderAgent did not copy there is left alone."""
+        with tempfile.TemporaryDirectory() as root:
+            engine = Path(root) / "UE" / "Engine"
+
+            def plugin(folder: Path, name: str, needs: tuple[str, ...], build: str | None) -> None:
+                (folder / "Source" / name).mkdir(parents=True, exist_ok=True)
+                (folder / "Source" / name / f"{name}.cpp").write_text("int x;")
+                (folder / f"{name}.uplugin").write_text(json.dumps({"Plugins": [{"Name": n, "Enabled": True}
+                                                                                 for n in needs]}))
+                if build is not None:
+                    (folder / "Binaries" / "Linux").mkdir(parents=True, exist_ok=True)
+                    (folder / "Binaries" / "Linux" / "UnrealEditor.modules").write_text(json.dumps({"BuildId": build}))
+
+            (engine / "Binaries" / "Linux").mkdir(parents=True)
+            (engine / "Binaries" / "Linux" / "UnrealEditor.modules").write_text(json.dumps({"BuildId": "now"}))
+            plugin(engine / "Plugins" / "Animation" / "PoseSearchFolder", "Posey", ("Choosy",), "old")
+            plugin(engine / "Plugins" / "Choosy", "Choosy", (), "old")
+            plugin(Path(root) / "Plugins" / "Springy", "Springy", ("Posey",), None)
+            with (mock.patch.object(ue, "PLUGINS", Path(root) / "Plugins"),
+                  mock.patch.object(ue, "engine_root", return_value=engine.parent)):
+                project = ue.make_project(Path(root) / "AgentCheck", plugins=("Springy",))
+                copies = project.parent / "Plugins"
+                self.assertEqual(sorted(p.name for p in copies.iterdir()), ["Choosy", "Posey", "Springy"])
+                self.assertEqual((copies / "Posey" / "Source" / "Posey" / "Posey.cpp").read_text(), "int x;")
+                self.assertTrue((copies / "Posey" / "Posey.uplugin").is_file())
+                (copies / "Choosy" / "Binaries").mkdir()  # built in the project
+                plugin(copies / "Handmade", "Handmade", (), None)
+                plugin(engine / "Plugins" / "Choosy", "Choosy", (), "now")  # the engine's own rebuilt
+                _ = ue.make_project(project.parent, plugins=("Springy",))
+                self.assertEqual(sorted(p.name for p in copies.iterdir()), ["Handmade", "Posey", "Springy"])
+
     def test_a_changed_plugin_file_is_newer_than_the_last_build(self) -> None:
         # UBT rebuilds what is newer than its build: a changed file copied in from a worktree made
         # before that build must not keep the worktree's older time.
@@ -438,6 +473,28 @@ class UERunnerTest(unittest.TestCase):
                 with mock.patch.object(ue, "_run", failed):
                     self.assertEqual(ue.build_plugins(project).returncode, 6)
                 self.assertEqual(failed.call_count, 2)
+
+    def test_a_crashed_ubt_keeps_its_log(self) -> None:
+        """The crashed attempt's log is kept beside the retry's (``<name>.crashed.log``) and the run
+        says it was retried, so a crash that keeps coming back is seen; a run that did not crash
+        says not, and leaves no crashed log of an earlier run beside its own."""
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "agent_build.log"
+            codes: list[int] = [139, 0, 0]
+
+            def run(_line: list[str], log_path: Path, _timeout: float, _env: object) -> ue.UERun:
+                code = codes.pop(0)
+                _ = log_path.write_text(f"exit {code}\n")
+                return ue.UERun(code, log_path, [], [], 1.0)
+
+            with mock.patch.object(ue, "_run", run):
+                again = ue._ubt(["ubt"], log, 10.0)  # pyright: ignore[reportPrivateUsage] (the retry under test)
+                self.assertEqual((again.returncode, again.retried), (0, True))
+                self.assertEqual(log.read_text(), "exit 0\n")
+                self.assertEqual(log.with_name("agent_build.crashed.log").read_text(), "exit 139\n")
+                once = ue._ubt(["ubt"], log, 10.0)  # pyright: ignore[reportPrivateUsage] (the retry under test)
+                self.assertEqual((once.returncode, once.retried), (0, False))
+                self.assertFalse(log.with_name("agent_build.crashed.log").exists())
 
     def test_automation_command_and_results(self) -> None:
         line = ue.automation_command(Path("/ue/UnrealEditor"), Path("/p/AgentCheck.uproject"), "BlenderAgent.Springs")

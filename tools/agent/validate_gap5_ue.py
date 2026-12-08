@@ -669,7 +669,7 @@ def build_and_test(project: Path, tests: str, names: Sequence[str], *,
         steps[0].end()
         return steps, None
     steps[0].found.update({"log": str(built.log), "returncode": built.returncode, "build_seconds": round(built.seconds, 1),
-                           "errors": built.errors[:20]})
+                           "retried": built.retried, "errors": built.errors[:20]})
     ok = steps[0].need(built.returncode == 0, f"the build failed with {built.returncode} (see {built.log})")
     steps[0].end()
     if not ok:

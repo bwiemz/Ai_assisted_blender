@@ -1046,6 +1046,14 @@ class LightingTest(unittest.TestCase):
         self.assertIn("Unreal shot nothing", " ".join(step.problems))
 
 
+class ClothCaseTest(unittest.TestCase):
+    def test_cloth_case_imports_apart(self) -> None:
+        """The cloth case imports Lyra's copy as ``CLOTH_NAME``, into a folder of its own, so that no
+        later case re-imports Lyra over a mesh carrying its cloth."""
+        self.assertNotEqual(gap6.CLOTH_NAME, "Lyra")
+        self.assertIn(f'data["name"] = {gap6.CLOTH_NAME!r}', gap6.cloth_main())
+
+
 class MainTest(unittest.TestCase):
     def test_a_check_that_raises_is_recorded_and_the_rest_run(self) -> None:
         def crashing(_out: Path, _project: Path) -> list[Step]:
@@ -1065,6 +1073,36 @@ class MainTest(unittest.TestCase):
         self.assertFalse(results["ok"])
         self.assertEqual(results["checks"]["anim"]["crashed"]["problems"], ["RuntimeError: the editor crashed"])
         self.assertTrue(results["checks"]["cloth"]["made"]["ok"])
+
+    def test_a_run_that_ends_early_says_so(self) -> None:
+        """The last run's results never pass for this one's: a run that stops early (no Zen) or is
+        cut short (a check raising past the runner) leaves results that say it did not finish, with
+        the checks done by then; a run that ends says it finished."""
+        def passing(_out: Path, _project: Path) -> list[Step]:
+            step = Step("made")
+            step.end()
+            return [step]
+
+        def interrupted(_out: Path, _project: Path) -> list[Step]:
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            results = Path(folder) / "results_ue.json"
+            _ = results.write_text(json.dumps({"ok": True, "checks": {"old": {}}}), encoding="utf-8")
+            with mock.patch("ue.zen_listening", return_value=False):
+                self.assertEqual(gap6.main(["--out", folder]), 2)
+            self.assertEqual(json.loads(results.read_text(encoding="utf-8")), {"ok": False, "finished": False, "checks": {}})
+            with mock.patch("ue.zen_listening", return_value=True), \
+                    mock.patch.dict(gap6.CHECKS, {"anim": passing, "cloth": interrupted}), \
+                    self.assertRaises(KeyboardInterrupt):
+                _ = gap6.main(["--only", "anim", "--only", "cloth", "--out", folder])
+            cut = json.loads(results.read_text(encoding="utf-8"))
+            self.assertEqual((cut["ok"], cut["finished"], sorted(cut["checks"])), (False, False, ["anim"]))
+            with mock.patch("ue.zen_listening", return_value=True), mock.patch.dict(gap6.CHECKS, {"anim": passing}):
+                self.assertEqual(gap6.main(["--only", "anim", "--out", folder]), 0)
+            done = json.loads(results.read_text(encoding="utf-8"))
+            self.assertEqual((done["ok"], done["finished"]), (True, True))
 
 
 if __name__ == "__main__":

@@ -309,6 +309,24 @@ class EvaluateTest(unittest.TestCase):
         found = anim.evaluate(good, locomotion={**STATES, "Run": "Walk"})
         self.assertEqual(failed(found), ["locomotion.clips", "motion.database", "motion.match.Run"])
 
+    def test_a_retarget_shadowing_an_import_is_reported(self) -> None:
+        """A state whose action the target imported itself, and has a retargeted copy of, plays the
+        copy: the import it shadows is reported (``shadowed``), not passed over in silence."""
+        found = anim.evaluate(record(locomotion=locomotion(), motion=motion()))
+        self.assertEqual(failed(found), [])
+        self.assertEqual(found["shadowed"], [{"state": "Walk", "action": "Walk", "copy": CLIPS["Walk"],
+                                              "import": IMPORTED["Walk"]}])
+        self.assertEqual(anim.evaluate(record())["shadowed"], [])
+        run = anim.evaluate(record(locomotion=locomotion(), motion=motion()), locomotion={**STATES, "Walk": "Run"})
+        self.assertEqual(run["shadowed"], [])
+
+    def test_public_names_are_exported(self) -> None:
+        """Every public value and function of the module is in ``__all__`` (but ``HERE``, this
+        file's folder, and ``MANIFEST_FORMAT``, ``agent.export``'s, repeated here)."""
+        own = {name for name, value in vars(anim).items() if not name.startswith("_")
+               and (name.isupper() or (callable(value) and getattr(value, "__module__", None) == anim.__name__))}
+        self.assertEqual(sorted(own - {"HERE", "MANIFEST_FORMAT"} - set(anim.__all__)), [])
+
     def test_state_at_each_speed(self) -> None:
         """From rest, the thresholds pick Idle up to 10 cm/s, Walk up to 300 and Run above."""
         for speed, state in ((0.0, "Idle"), (10.0, "Idle"), (10.5, "Walk"), (300.0, "Walk"), (300.5, "Run")):
