@@ -771,6 +771,19 @@ def _actor(name: object, manifest: object, first: int, convert: np.ndarray) -> d
 
 
 @returns("path", "script", "files", "shots", "actors")
+def _sequence_name(path: Path) -> str | None:
+    """The name of the sequence whose file ``path`` is, or None (no such file, or not a sequence's)."""
+    try:
+        data = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    record = cast(dict[str, object], data)
+    name = record.get("name")
+    return name if record.get("format") == _FORMAT and isinstance(name, str) else None
+
+
 def export_sequence(sequence: Mapping[str, Any], out_dir: str | Path, *, target: str = "UE5",
                     actors: Mapping[str, str] | None = None) -> dict[str, Any]:
     """
@@ -782,13 +795,15 @@ def export_sequence(sequence: Mapping[str, Any], out_dir: str | Path, *, target:
       ``frames``, and per shot its camera, frames, file, ``focal_length`` and ``sensor`` (width
       and height, mm, of the area the render frame shows) and ``keys``: ``[frame, x, y, z,
       forward (3), up (3)]`` in the engine's axes and units (``agent.export.to_engine``), every
-      frame for a moving camera, once for a still one; and per actor (``actors``) where its
+      frame for a camera that moves (by its own keys, a parent, a constraint or a driver), once
+      for one that stays put; and per actor (``actors``) where its
       character's assets are and what it plays;
     * for UE5, ``import_<name>_sequence.py``: run in Unreal Editor after the characters' own
       import scripts, it builds the Level Sequence ``/Game/Cinematics/LS_<name>`` (any character
       of the name but a letter, digit or ``_`` becomes ``_``, as in the file names): a spawnable
       CineCameraActor per shot (its focal length and filmback, keyed from ``keys``), a camera cut
-      per shot, and per actor a spawnable SkeletalMeshActor with its skeletal mesh, placed, and a
+      per shot (on through a gap to the next shot's, as Blender keeps the earlier camera), and per
+      actor a spawnable SkeletalMeshActor with its skeletal mesh, placed, and a
       skeletal animation section per action.
 
     :param out_dir: The folder (made if missing).
@@ -803,7 +818,9 @@ def export_sequence(sequence: Mapping[str, Any], out_dir: str | Path, *, target:
         lacks, two cameras whose files would have one name, a shot longer than
         ``agent.mocap._pose.MAX_FRAMES`` frames or shots longer than that in all, an unknown
         target, or an actor that is not an armature, has no readable skinned character's
-        manifest, or plays an action the manifest lacks. Nothing is written then, and a call
+        manifest, or plays an action the manifest lacks, or for ``out_dir`` holding another
+        sequence's file of this one's file name (two names that clean to one: "A B", "A_B").
+        Nothing is written then, and a call
         that fails while writing leaves ``out_dir`` as it was (the files are written aside and
         moved in at the end).
     """
@@ -833,18 +850,26 @@ def export_sequence(sequence: Mapping[str, Any], out_dir: str | Path, *, target:
     cast_list = [_actor(name, manifest, first, convert) for name, manifest in (actors or {}).items()]
     folder = Path(out_dir)
     stem = bpy.path.clean_name(label)
+    sequence_file = folder / f"{stem}.sequence.json"
+    other = _sequence_name(sequence_file)
+    if other is not None and other != label:
+        raise ValueError(f"name: sequence {label!r} would be written over sequence {other!r}'s files in {folder} "
+                         f"({sequence_file.name}): rename one, or export it to another folder")
     entries: list[dict[str, Any]] = []
     folder.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{stem}_", dir=folder))  # moved in once all is written
     session = engines._Session()  # pyright: ignore[reportPrivateUsage] (the package's own exporter)
     try:
         for item, camera in zip(shots, cameras, strict=True):
-            moving = camera.animation_data is not None and camera.animation_data.action is not None
-            frames = list(range(item.start, item.end + 1)) if moving else [item.start]
             keys: list[list[float]] = []
-            for frame in frames:
+            for frame in range(item.start, item.end + 1):
                 session.scene.frame_set(frame)
                 keys.append([frame, *_axes(convert, camera.matrix_world, Vector((0.0, 0.0, -1.0)), Vector((0.0, 1.0, 0.0)))])
+            # Moved by its own keys, a parent, a constraint or a driver, a camera moves: it is still
+            # only when every frame of its shot shows it in one place.
+            moving = any(not np.allclose(key[1:], keys[0][1:], rtol=0.0, atol=1e-6) for key in keys[1:])
+            if not moving:
+                keys = keys[:1]
             camera_data = camera.data
             assert isinstance(camera_data, bpy.types.Camera)
             path = staging / f"{bpy.path.clean_name(camera.name)}{extension}"
@@ -854,7 +879,6 @@ def export_sequence(sequence: Mapping[str, Any], out_dir: str | Path, *, target:
                             "focal_length": camera_data.lens, "sensor": list(_sensor(camera_data)), "keys": keys})
         data = {"format": _FORMAT, "version": 1, "name": label, "target": target, "fps": fps, "rate": _rate(fps),
                 "frames": [first, last], "shots": entries, "actors": cast_list}
-        sequence_file = folder / f"{stem}.sequence.json"
         _ = (staging / sequence_file.name).write_text(json.dumps(data, indent=1), encoding="utf-8")
         script: Path | None = None
         if target == "UE5":

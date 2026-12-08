@@ -780,5 +780,35 @@ class SmearTrailComboTest(unittest.TestCase):
             self.assertIn("AM_Fighter", plugin[0])
 
 
+class CombatMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors for combat timing (G38)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_hitstop_keeps_auto_handled_keys(self) -> None:
+        """A hold between two keys whose handles are AUTO leaves the curve before it as it was, and
+        after it as it was, three frames later: the keys beside the new ones keep their handles."""
+        obj = bpy.data.objects.new("Probe", None)
+        bpy.context.scene.collection.objects.link(obj)
+        for frame, value in ((0, 0.0), (10, 1.0), (20, -1.0), (30, 0.5), (40, 0.0)):
+            obj.location.x = value
+            _ = obj.keyframe_insert("location", index=0, frame=frame)
+        data = obj.animation_data
+        assert data is not None and data.action is not None
+        action = data.action
+        curve = next(iter(combat._curves(action)))  # pyright: ignore[reportPrivateUsage] (the curve the hold changes)
+        for point in curve.keyframe_points:
+            point.handle_left_type = point.handle_right_type = 'AUTO'
+        curve.update()
+        before = [curve.evaluate(k / 4) for k in range(161)]
+        combat._hold(action, 15, 3)  # pyright: ignore[reportPrivateUsage] (attack's hit-stop, on a curve of its own)
+        early = max(abs(curve.evaluate(k / 4) - before[k]) for k in range(60))  # frames 0 to 14.75
+        late = max(abs(curve.evaluate(k / 4 + 3.0) - before[k]) for k in range(61, 161))  # 15.25 to 40, 3 later
+        self.assertLess(early, 1e-4)
+        self.assertLess(late, 1e-4)
+
+
 if __name__ == "__main__":
     unittest.main()

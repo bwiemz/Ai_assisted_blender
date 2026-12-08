@@ -371,6 +371,28 @@ class DialogueTest(unittest.TestCase):
         self.assertAlmostEqual(by_frame[900].co[1], -0.5)
         self.assertEqual(by_frame[1].interpolation, 'CONSTANT')
 
+    def test_dialogue_with_an_empty_listener(self) -> None:
+        """An Empty, with no bounds of its own, can be a line's listener: the speaker looks at it."""
+        aki, ren = self.heads
+        marker = bpy.data.objects.new("Marker", None)
+        bpy.context.scene.collection.objects.link(marker)
+        bpy.context.scene.frame_set(12)  # the eyes placed where the scene shows them
+        marker.location = cinematic._gaze_point(ren)  # pyright: ignore[reportPrivateUsage] (where Ren is looked at)
+        _ = cinematic.dialogue([{"head": aki, "text": "We should go before the rain comes back", "start": 12,
+                                 "listener": marker}], seed=1)
+        bpy.context.scene.frame_set(14)
+        for eye in [o for o in bpy.data.objects if o.parent == aki and "agent_eye" in o]:
+            self.assertGreater(float(eye["look_x"]), 0.2, eye.name)
+
+    def test_empty_subject_is_refused_by_name(self) -> None:
+        """An Empty as a shot's subject is refused naming it (it has no height to frame), the scene unchanged."""
+        marker = bpy.data.objects.new("Marker", None)
+        bpy.context.scene.collection.objects.link(marker)
+        count = len(bpy.data.objects)
+        with self.assertRaisesRegex(ValueError, "subject: 'Marker'"):
+            _ = cinematic.shot(marker, start=1, end=10)
+        self.assertEqual(len(bpy.data.objects), count)
+
 
 class ExportSequenceTest(unittest.TestCase):
     @override
@@ -519,6 +541,54 @@ class ExportSequenceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Cam A.*Cam_A|Cam_A.*Cam A"):
                 _ = cinematic.export_sequence(cinematic.sequence(clash, name="Clash"), folder)
             self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_still_camera_on_a_moving_parent_is_keyed(self) -> None:
+        """A STATIC shot's camera parented to something that moves is keyed on every frame of its
+        shot, where the scene shows it; one that stays put keeps its single key."""
+        dolly = bpy.data.objects.new("Dolly", None)
+        bpy.context.scene.collection.objects.link(dolly)
+        _ = dolly.keyframe_insert("location", frame=1)
+        dolly.location.x = 2.0
+        _ = dolly.keyframe_insert("location", frame=10)
+        riding = cinematic.shot(column(), name="Riding", start=1, end=10)
+        riding.parent = dolly
+        standing = cinematic.shot(column(name="Other"), name="Standing", start=11, end=20)
+        made = cinematic.sequence([riding, standing], name="Moving")
+        with tempfile.TemporaryDirectory() as folder:
+            written = cinematic.export_sequence(made, folder)
+            data = json.loads(Path(written["path"]).read_text(encoding="utf-8"))
+        ride, stand = data["shots"]
+        self.assertEqual([k[0] for k in ride["keys"]], list(range(1, 11)))
+        self.assertGreater(abs(ride["keys"][-1][1] - ride["keys"][0][1]) + abs(ride["keys"][-1][2] - ride["keys"][0][2]),
+                           1.0)
+        self.assertEqual(len(stand["keys"]), 1)
+
+    def test_camera_cuts_hold_through_a_gap(self) -> None:
+        """In Unreal, as in Blender, the earlier camera stays on through a gap between two shots:
+        each camera cut runs to the next shot's first frame, the last to the frame after its end."""
+        text = sequence_script("Intro", "Intro.sequence.json", "/tmp")
+        kept: list[ast.stmt] = [n for n in ast.parse(text).body if isinstance(n, ast.FunctionDef) and n.name == "cut_ranges"]
+        scope: dict[str, Any] = {}
+        exec(compile(ast.Module(body=kept, type_ignores=[]), "sequence.py", "exec"), scope)  # noqa: S102
+        self.assertIn("cut_ranges", scope)
+        shots = [{"start": 1, "end": 10}, {"start": 15, "end": 20}, {"start": 21, "end": 30}]
+        self.assertEqual(scope["cut_ranges"](shots), [(1, 15), (15, 21), (21, 31)])
+        self.assertIn("cut_ranges(data[\"shots\"])", text)
+
+    def test_export_keeps_another_sequences_files(self) -> None:
+        """Two sequences whose names clean to one file name ("A B", "A_B") do not overwrite each
+        other in one folder: the second is refused naming the first. The same sequence again
+        replaces its own files."""
+        camera = cinematic.shot(column(), name="Cam", start=1, end=5)
+        first = cinematic.sequence([camera], name="A B")
+        with tempfile.TemporaryDirectory() as folder:
+            _ = cinematic.export_sequence(first, folder)
+            _ = cinematic.export_sequence(first, folder)
+            before = {p.name: p.read_bytes() for p in Path(folder).iterdir()}
+            second = cinematic.sequence([camera], name="A_B")
+            with self.assertRaisesRegex(ValueError, "'A B'"):
+                _ = cinematic.export_sequence(second, folder)
+            self.assertEqual({p.name: p.read_bytes() for p in Path(folder).iterdir()}, before)
 
 
 if __name__ == "__main__":

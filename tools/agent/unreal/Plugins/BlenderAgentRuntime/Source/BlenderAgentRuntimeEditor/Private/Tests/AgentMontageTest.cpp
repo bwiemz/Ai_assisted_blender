@@ -139,4 +139,28 @@ bool FAgentMontageSectionsTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAgentMontageLongerSlotTest, "BlenderAgent.Montage.LongerSlot",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FAgentMontageLongerSlotTest::RunTest(const FString& Parameters)
+{
+	USkeleton* Skeleton = MakeSkeleton();
+	UAnimSequence* Slash = MakeSequence(Skeleton, 26);
+	UAnimSequence* Long = MakeSequence(Skeleton, 90);
+	UAnimMontage* Montage = NewObject<UAnimMontage>(GetTransientPackage(), NAME_None, RF_Transient);
+	Montage->SetSkeleton(Skeleton);
+	// A slot track made by hand in the montage editor (after the default slot a montage is made
+	// with), longer than the steps laid out on the first.
+	FAnimSegment Segment;
+	Segment.SetAnimReference(Long, true);
+	Montage->AddSlot(TEXT("UpperBody")).AnimTrack.AnimSegments.Add(Segment);
+
+	TestTrue(TEXT("laid out"), UAgentMontageLibrary::SetSections(Montage, {Slash}, {TEXT("Slash_H")}));
+	TestEqual(TEXT("the hand-made track keeps its segment"), Montage->SlotAnimTracks[1].AnimTrack.AnimSegments.Num(), 1);
+	TestEqual(TEXT("the montage's length covers the longer track"), Montage->GetPlayLength(), Long->GetPlayLength(),
+		1e-3f);
+	TestEqual(TEXT("one section, at 0"), Montage->CompositeSections.Num(), 1);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

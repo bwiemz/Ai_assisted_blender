@@ -11,6 +11,7 @@ import time
 import unittest
 from collections.abc import Callable, Sequence
 from typing import Any, override
+from unittest import mock
 
 import _agent
 import bmesh
@@ -682,6 +683,41 @@ class LightmapTest(UVTestCase):
         bare_mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0)], [], [(0, 1, 2)])
         with self.assertRaisesRegex(ValueError, "no UV map"):
             _ = uv.lightmap(bare)
+
+    def test_lightmap_failure_after_packing_keeps_uv_maps(self) -> None:
+        """A failure after the pack (the gap or overlap report, or the record) leaves the UV maps
+        and the record as they were."""
+        obj = self.blocks()
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        before = {layer.name: self.values(mesh, layer.name) for layer in mesh.uv_layers}
+        with mock.patch.object(uv, "overlaps", side_effect=RuntimeError("report")), \
+                self.assertRaisesRegex(RuntimeError, "report"):
+            _ = uv.lightmap(obj)
+        self.assertEqual(mesh.uv_layers.keys(), list(before))
+        for name, values in before.items():
+            np.testing.assert_array_equal(self.values(mesh, name), values)
+        self.assertIsNone(mesh.get("agent_lightmap"))
+
+    def test_lightmap_restore_failure_keeps_the_cause(self) -> None:
+        """When putting the UV maps back fails too, the error raised is the one that stopped the
+        lightmap, with a note naming the failed restore."""
+        obj = self.blocks()
+        real = uv._set_uv_maps  # pyright: ignore[reportPrivateUsage] (the restore, made to fail)
+        calls: list[int] = []
+
+        def flaky(*args: Any, **kwargs: Any) -> None:
+            calls.append(1)
+            if len(calls) > 1:
+                raise OSError("restore")
+            real(*args, **kwargs)
+
+        with mock.patch.object(uv, "_set_uv_maps", side_effect=flaky), \
+                mock.patch.object(uv, "pack", side_effect=RuntimeError("pack")), \
+                self.assertRaisesRegex(RuntimeError, "pack") as caught:
+            _ = uv.lightmap(obj)
+        notes: list[str] = getattr(caught.exception, "__notes__", [])
+        self.assertTrue(any("restore" in note for note in notes), notes)
 
 
 if __name__ == "__main__":

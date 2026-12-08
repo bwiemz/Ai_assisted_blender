@@ -22,7 +22,6 @@ from __future__ import annotations
 import colorsys
 import json
 import math
-import os
 import shutil
 import tempfile
 from collections.abc import Generator, Mapping, Sequence
@@ -37,6 +36,8 @@ from mathutils import Vector
 
 from ._numbers import number, shown, whole
 from ._result import returns
+from ._staged import missing_folders as _missing_folders
+from ._staged import move_in as _move_in
 from .checkpoint import RolledBack, transaction
 from .export import lod_record, make_lods
 from .image import read as read_image
@@ -204,8 +205,16 @@ def _limit_influences(obj: bpy.types.Object, most: int) -> None:
 
 
 def _joined(copies: list[bpy.types.Object], name: str) -> bpy.types.Object:
-    """``copies`` (in the scene) joined into the first: shape keys by name, vertex groups by name."""
+    """``copies`` (in the scene) joined into the first: shape keys by name (each with the value and
+    slider range it had on the first part that has it), vertex groups by name."""
     first = copies[0]
+    held: dict[str, tuple[float, float, float]] = {}
+    for obj in copies:
+        own_keys = cast(bpy.types.Mesh, obj.data).shape_keys
+        if own_keys is not None:
+            for block in own_keys.key_blocks:
+                if block != own_keys.reference_key:
+                    _ = held.setdefault(block.name, (block.value, block.slider_min, block.slider_max))
     for obj in copies:
         mesh = obj.data
         assert isinstance(mesh, bpy.types.Mesh)
@@ -225,6 +234,17 @@ def _joined(copies: list[bpy.types.Object], name: str) -> bpy.types.Object:
                 _ = first.shape_key_add(name=key, from_mix=False)  # the others' keys survive the join
     if len(copies) > 1:
         _ = join_parts(copies, name=name)  # Blender's join, keeping each part's agent.parts apart
+    joined_keys = cast(bpy.types.Mesh, first.data).shape_keys
+    if joined_keys is not None:  # the join takes the first part's values: each key gets its own back
+        for key, (value, low, high) in held.items():
+            block = joined_keys.key_blocks.get(key)
+            if block is None:
+                continue
+            if low < block.slider_max:  # in an order the range always allows
+                block.slider_min, block.slider_max = low, high
+            else:
+                block.slider_max, block.slider_min = high, low
+            block.value = value
     first.name = name
     _limit_influences(first, _MOST_INFLUENCES)
     return first
@@ -260,7 +280,7 @@ class _GuideColours:
             base = _Base(source)
             pixels = base.texels() if base.usable else None
             self.bases[source.name] = None if pixels is None else (
-                base, pixels, _lab(pixels[..., :3].reshape(-1, 3)).mean(axis=0))
+                base, pixels, _mean(_lab(pixels[..., :3].reshape(-1, 3)), pixels[..., 3].ravel()))
         entry = self.bases[source.name]
         if entry is None:
             return None
@@ -394,11 +414,39 @@ def _fit(lab: F64) -> F64:
     return fitted
 
 
-def _recolour(srgb: F64, target: F64) -> F64:
-    """``srgb`` colours (n, 3) moved in a* and b* so their mean is ``target``'s, keeping each one's L*."""
+def _mean(lab: F64, alpha: F64) -> F64:
+    """The mean of ``lab`` colours (n, 3), each weighted by its ``alpha``: a texel not drawn (an
+    atlas's transparent padding) counts for nothing; a plain mean when none is drawn."""
+    total = float(alpha.sum())
+    return lab.mean(axis=0) if total <= 0.0 else (lab * alpha[:, None]).sum(axis=0) / total
+
+
+def _recolour(srgb: F64, target: F64, alpha: F64) -> F64:
+    """``srgb`` colours (n, 3) moved in a* and b* so their mean (weighted by ``alpha``, ``_mean``)
+    is ``target``'s, keeping each one's L*."""
     lab = _lab(srgb)
-    lab[:, 1:] += target[1:] - lab[:, 1:].mean(axis=0)
+    lab[:, 1:] += target[1:] - _mean(lab, alpha)[1:]
     return _srgb(_fit(lab))
+
+
+#: Byte images' colour spaces whose values are linear (Blender keeps a byte image's values as the
+#: file has them; a float image's are scene-linear).
+_LINEAR_BYTES = frozenset({"Linear Rec.709", "scene_linear", "Non-Color"})
+
+
+def _linear(image: bpy.types.Image) -> bool:
+    """Whether ``image``'s pixels hold linear values (a float image, or a byte image in a linear
+    space), not sRGB-encoded ones; an error naming any other colour space."""
+    if image.is_float:
+        return True
+    settings = image.colorspace_settings
+    space = "sRGB" if settings is None else str(settings.name)
+    if space == "sRGB":
+        return False
+    if space in _LINEAR_BYTES:
+        return True
+    raise ValueError(f"image {image.name!r} is in {space!r}: recolouring reads byte images in sRGB, Linear "
+                     "Rec.709 or Non-Color")
 
 
 class _Base:
@@ -445,10 +493,11 @@ class _Base:
             raise ValueError(f"{self.material.name!r}'s base colour image {image.name!r} is {width} x {height}: at "
                              f"most {_MOST_TEXELS} texels")
         try:
+            linear = _linear(image)
             pixels = read_image(image, origin="BOTTOM").astype(np.float64)
         except ValueError as ex:
             raise ValueError(f"{self.material.name!r}'s base colour: {ex}") from None
-        if image.is_float:  # scene-linear
+        if linear:
             pixels[..., :3] = _encode(pixels[..., :3])
         return pixels
 
@@ -572,7 +621,7 @@ def _store(base: _Base, pixels: F64, name: str) -> bpy.types.Image:
     settings.name = source.name
     made.alpha_mode = image.alpha_mode
     out = pixels.copy()
-    if image.is_float:
+    if _linear(image):
         out[..., :3] = _decode(out[..., :3])
     made.pixels.foreach_set(cast(Sequence[float], cast(object, out.astype(np.float32).ravel())))
     made.pack()
@@ -584,19 +633,20 @@ def _apply(base: _Base, pixels: F64, palette: Mapping[str, F64], labels: npt.NDA
     """A copy of ``base``'s material, its base colour ``pixels`` (``_Base.texels``) recoloured by
     ``palette`` (None when it names none of it)."""
     flat = pixels[..., :3].reshape(-1, 3)
+    alpha = pixels[..., 3].ravel()
     out = flat.copy()
     changed = False
     if labels is None:
         target = palette.get(base.material.name)
         if target is not None:
-            out = _recolour(flat, target)
+            out = _recolour(flat, target, alpha)
             changed = True
     else:
         assert ids is not None
         for name, target in palette.items():
             chosen = labels.ravel() == ids[name]
             if chosen.any():
-                out[chosen] = _recolour(flat[chosen], target)
+                out[chosen] = _recolour(flat[chosen], target, alpha[chosen])
                 changed = True
     if not changed:
         return None
@@ -651,7 +701,8 @@ def palette_variants(obj: bpy.types.Object, palettes: Sequence[Mapping[str, Sequ
     :raises ValueError: For an unknown regions, no palettes or more than 64, a region a palette
         names that ``obj`` (or the ID map) lacks, a colour that is not 3 numbers from 0 to 1, a
         negative seed, ``regions="ID"`` without an ID map, or a base colour image with no
-        pixels. Nothing is made then.
+        pixels, or a byte image in a colour space but sRGB, Linear Rec.709 or Non-Color.
+        Nothing is made then.
     """
     if not isinstance(obj, bpy.types.Object) or obj.type != 'MESH':  # pyright: ignore[reportUnnecessaryIsInstance] (MCP callers send any JSON type)
         raise TypeError(f"obj must be a mesh object, not {shown(obj)}")
@@ -682,13 +733,14 @@ def palette_variants(obj: bpy.types.Object, palettes: Sequence[Mapping[str, Sequ
     if isinstance(checked, int):
         means: dict[str, F64] = {}
         if ids is None:
-            means = {name: _lab(pixels[..., :3].reshape(-1, 3)).mean(axis=0) for name, pixels in texels.items()}
+            means = {name: _mean(_lab(pixels[..., :3].reshape(-1, 3)), pixels[..., 3].ravel())
+                     for name, pixels in texels.items()}
         else:
             for name in names:
-                chosen = [pixels[..., :3][labels[m] == ids[name]] for m, pixels in texels.items()]
-                found = np.concatenate([c.reshape(-1, 3) for c in chosen]) if chosen else np.zeros((0, 3))
+                chosen = [pixels[labels[m] == ids[name]] for m, pixels in texels.items()]
+                found = np.concatenate([c.reshape(-1, 4) for c in chosen]) if chosen else np.zeros((0, 4))
                 if len(found):
-                    means[name] = _lab(found).mean(axis=0)
+                    means[name] = _mean(_lab(found[:, :3]), found[:, 3])
         checked = _generated(checked, means, guide, chance)
     made: list[bpy.types.Material] = []
     try:
@@ -1000,44 +1052,10 @@ def _rig_of(obj: bpy.types.Object) -> bpy.types.Object | None:
     return None
 
 
-def _missing_folders(folder: Path) -> list[Path]:
-    """The folders ``folder.mkdir(parents=True)`` would make, deepest first."""
-    missing: list[Path] = []
-    probe = folder
-    while not probe.exists() and probe != probe.parent:
-        missing.append(probe)
-        probe = probe.parent
-    return missing
-
-
-def _move_in(staging: Path, folder: Path) -> None:
-    """``staging``'s files into ``folder``; if a move fails, those moved are taken out again and the
-    files they replaced put back."""
-    kept = staging / ".replaced"
-    kept.mkdir()
-    replaced: list[str] = []
-    moved: list[str] = []
-    try:
-        for path in sorted(p for p in staging.iterdir() if p.is_file()):
-            target = folder / path.name
-            if target.exists():
-                os.replace(target, kept / path.name)
-                replaced.append(path.name)
-            os.replace(path, target)
-            moved.append(path.name)
-    except BaseException:
-        for name in moved:
-            with suppress(OSError):
-                (folder / name).unlink()
-        for name in replaced:
-            with suppress(OSError):
-                os.replace(kept / name, folder / name)
-        raise
-
-
 def _check_crowd(meshes: object, actions: object) -> tuple[bpy.types.Object, list[bpy.types.Object],
-                                                            list[bpy.types.Action]]:
-    """The shared armature, the meshes and the actions of ``vat_crowd``, checked."""
+                                                            list[tuple[bpy.types.Action, bpy.types.ActionSlot]]]:
+    """The shared armature, the meshes and the actions of ``vat_crowd``, checked: each action with
+    the slot of it that animates the armature (the one it plays now, for its current action)."""
     if isinstance(meshes, (str, bytes)) or not isinstance(meshes, Sequence) or not meshes:
         raise ValueError(f"variant_meshes must list mesh objects skinned to one armature, not {shown(meshes)}")
     if isinstance(actions, (str, bytes)) or not isinstance(actions, Sequence) or not actions:
@@ -1070,19 +1088,32 @@ def _check_crowd(meshes: object, actions: object) -> tuple[bpy.types.Object, lis
     if len({a.name for a in clips}) != len(clips):
         raise ValueError("actions lists an action twice")
     rig = next(iter(found.values()))
+    slots: list[bpy.types.ActionSlot] = []
     for k, action in enumerate(clips):
         try:
-            _ = _pose.action_slot(action, rig)
+            slots.append(_pose.action_slot(action, rig))
         except ValueError as ex:
             raise ValueError(f"actions[{k}]: {ex}") from None
-    return rig, objects, clips
+    return rig, objects, list(zip(clips, slots, strict=True))
+
+
+def _slot_range(action: bpy.types.Action, slot: bpy.types.ActionSlot) -> tuple[float, float]:
+    """The frames ``slot`` of ``action`` keys (the action's manual frame range when it has one)."""
+    if action.use_frame_range:
+        return float(action.frame_start), float(action.frame_end)
+    bag = _pose.channelbag(action, slot)
+    ranges = [tuple(curve.range()) for curve in (bag.fcurves if bag is not None else []) if len(curve.keyframe_points)]
+    if not ranges:
+        low, high = action.frame_range
+        return float(low), float(high)
+    return float(min(r[0] for r in ranges)), float(max(r[1] for r in ranges))
 
 
 @contextmanager
-def _clips_laid_out(rig: bpy.types.Object, actions: Sequence[bpy.types.Action], scale: float
-                    ) -> Generator[list[tuple[int, int]]]:
+def _clips_laid_out(rig: bpy.types.Object, actions: Sequence[tuple[bpy.types.Action, bpy.types.ActionSlot]],
+                    scale: float) -> Generator[list[tuple[int, int]]]:
     """
-    ``actions`` one after another on ``rig`` from ``_FIRST_FRAME`` (NLA strips, each over its own
+    ``actions`` (each with its slot) one after another on ``rig`` from ``_FIRST_FRAME`` (NLA strips, each over its own
     frames, stretched by ``scale``), over the pose ``rig`` holds now: a base track keys every
     bone's transform at it, so what an action does not key stays there in every clip rather than
     keeping what the clip before left. Yields each clip's first frame and frame count; ``rig``'s
@@ -1122,9 +1153,15 @@ def _clips_laid_out(rig: bpy.types.Object, actions: Sequence[bpy.types.Action], 
         top.name = "AgentCrowdClips"
         laid: list[tuple[int, int]] = []
         start = _FIRST_FRAME
-        for action in actions:
+        for action, slot in actions:
             strip = top.strips.new(action.name, start, action)
-            strip.action_slot = _pose.action_slot(action, rig)
+            if strip.action_slot != slot:  # an action of several slots is laid out with none, over no frames
+                strip.action_slot = slot
+                low, high = _slot_range(action, slot)
+                if low <= strip.action_frame_end:  # in an order the strip's range always allows
+                    strip.action_frame_start, strip.action_frame_end = low, high
+                else:
+                    strip.action_frame_end, strip.action_frame_start = high, low
             strip.use_auto_blend = False
             strip.blend_in = strip.blend_out = 0.0
             strip.blend_type = 'REPLACE'
@@ -1222,7 +1259,7 @@ def vat_crowd(variant_meshes: Sequence[bpy.types.Object], actions: Sequence[bpy.
                                  "takes more than one): bake them in separate calls")
             per_frame = next(iter(rows.values()))
             table = {action.name: {"start_frame": start - _FIRST_FRAME, "start_row": (start - _FIRST_FRAME) * per_frame,
-                                   "frames": frames} for action, (start, frames) in zip(clips, laid, strict=True)}
+                                   "frames": frames} for (action, _), (start, frames) in zip(clips, laid, strict=True)}
             manifest_path = staging / f"{bpy.path.clean_name(rig.name)}_crowd.json"
             record = {"format": _CROWD, "version": 1, "armature": rig.name, "fps": rate, "frame_count": total,
                       "clips": table, "files": {name: Path(made["manifest"]).name for name, made in files.items()}}

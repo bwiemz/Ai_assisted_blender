@@ -8,12 +8,14 @@
 """``agent.export.impostor``: octahedral impostor atlases of an object, and their card."""
 
 import math
+import os
 import shutil
 import tempfile
 import unittest
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, cast, override
+from unittest import mock
 
 import bmesh
 import bpy
@@ -181,6 +183,44 @@ class ImpostorTest(unittest.TestCase):
                 _ = impostor.octahedral(arguments.pop("objects"), **arguments)
             self.assertFalse(out.exists())
             self.assertEqual(sorted(o.name for o in bpy.data.objects), ["Box", "Cone"])
+
+    def test_failed_move_keeps_out_dir(self) -> None:
+        """A move into out_dir failing part way (the depth map's) puts back what the earlier moves
+        replaced and takes out what they added: out_dir is as it was, and no card is left."""
+        objects = subject()
+        out = self.folder / "kept"
+        out.mkdir()
+        (out / "Prop_BaseColor.png").write_bytes(b"old")
+        count = len(bpy.data.objects)
+
+        def failing(real: Callable[..., Any]) -> Callable[..., Any]:
+            def call(source: Any, target: Any, *rest: Any) -> Any:
+                if Path(target).parent == out and Path(target).name == "Prop_Depth.png":
+                    raise OSError("disk full")
+                return real(source, target, *rest)
+            return call
+
+        with mock.patch("os.replace", side_effect=failing(os.replace)), \
+                mock.patch("shutil.move", side_effect=failing(shutil.move)), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            _ = impostor.octahedral(objects, frames=8, size=256, out_dir=str(out), name="Prop")
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["Prop_BaseColor.png"])
+        self.assertEqual((out / "Prop_BaseColor.png").read_bytes(), b"old")
+        self.assertEqual(len(bpy.data.objects), count)
+
+    def test_a_folder_in_the_way_is_refused(self) -> None:
+        """A folder where a map's file goes is refused, naming it, before any file moves: the
+        folder and what it holds stay, and no card is left."""
+        objects = subject()
+        out = self.folder / "blocked"
+        (out / "Prop_Normal.png").mkdir(parents=True)
+        (out / "Prop_Normal.png" / "keep.txt").write_text("mine", encoding="utf-8")
+        count = len(bpy.data.objects)
+        with self.assertRaisesRegex(IsADirectoryError, "Prop_Normal.png"):
+            _ = impostor.octahedral(objects, frames=8, size=256, out_dir=str(out), name="Prop")
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["Prop_Normal.png"])
+        self.assertEqual((out / "Prop_Normal.png" / "keep.txt").read_text(encoding="utf-8"), "mine")
+        self.assertEqual(len(bpy.data.objects), count)
 
 
 if __name__ == "__main__":

@@ -647,5 +647,101 @@ class CrowdTest(unittest.TestCase):
             _ = variants.crowd_lods(cast(Any, body))
 
 
+class VariantMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors for crowds and variants (G40)."""
+
+    rig: bpy.types.Object
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.rig = build("Rig", ue, Body())
+        self.folder = Path(tempfile.mkdtemp(prefix="agent_variant_minors_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def shirt(self, base: bpy.types.Image) -> bpy.types.Object:
+        """A quad whose one material, Cloth, takes its base colour from ``base``."""
+        mesh = bpy.data.meshes.new("Shirt")
+        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+        obj = bpy.data.objects.new("Shirt", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        mesh.materials.append(material("Cloth", base))
+        return obj
+
+    def test_crowd_bakes_the_slot_the_rig_plays(self) -> None:
+        """A rig playing a two-slot action through a slot not named after it bakes that slot, as
+        the check before the bake took it; the rig plays it as before afterwards."""
+        shirt = part("Shirt", self.rig, ["spine_01"], z=1.2, size=0.4)
+        key_rotation(self.rig, "spine_01", 1, Quaternion())
+        key_rotation(self.rig, "spine_01", 12, Quaternion((1.0, 0.0, 0.0), 0.5))
+        animation = self.rig.animation_data
+        assert animation is not None and animation.action is not None
+        bend = animation.action
+        bend.name = "Bend"
+        hero = animation.action_slot
+        assert hero is not None
+        hero.name_display = "Hero"
+        _ = bend.slots.new(id_type='OBJECT', name="Prop")
+        animation.action_slot = hero
+        made = variants.vat_crowd([shirt], [bend], out_dir=str(self.folder))
+        self.assertEqual(made["clips"]["Bend"]["frames"], 14)
+        self.assertEqual((animation.action, animation.action_slot), (bend, hero))
+
+    def test_recolour_ignores_transparent_texels(self) -> None:
+        """Texels with no alpha (an atlas's padding) do not pull the region's mean: the drawn texels'
+        mean lands on the palette's colour."""
+        rng = np.random.default_rng(1)
+        pixels = np.zeros((16, 16, 4))
+        pixels[:, :8, :3] = np.array((0.2, 0.3, 0.7)) + 0.03 * rng.standard_normal((16, 8, 3))
+        pixels[:, :8, 3] = 1.0  # the right half: transparent black padding
+        obj = self.shirt(image("Padded", pixels))
+        target = (0.3, 0.45, 0.6)
+        (made,) = variants.palette_variants(obj, [{"Cloth": target}])
+        drawn = lab(read(base_of(made))[:, :8, :3].reshape(-1, 3))
+        np.testing.assert_allclose(drawn[:, 1:].mean(axis=0), lab(np.array(target))[1:], atol=1.0)
+
+    def test_recolour_reads_a_linear_byte_image(self) -> None:
+        """A byte image in Linear Rec.709 holds linear values: recoloured to its own colour, it comes
+        back as it was, in its colour space. A colour space recolouring cannot read is refused."""
+        colour = np.array((0.2, 0.3, 0.7))
+        linear = np.where(colour <= 0.04045, colour / 12.92, ((colour + 0.055) / 1.055) ** 2.4)
+        made_image = bpy.data.images.new("LinearColour", 4, 4, alpha=True)
+        settings = made_image.colorspace_settings
+        assert settings is not None
+        settings.name = 'Linear Rec.709'  # pyright: ignore[reportAttributeAccessIssue] (an enum the stubs type as a literal set)
+        pixels = np.ones((4, 4, 4))
+        pixels[..., :3] = linear
+        made_image.pixels.foreach_set(cast(Sequence[float], cast(object, pixels.astype(np.float32).ravel())))
+        obj = self.shirt(made_image)
+        (made,) = variants.palette_variants(obj, [{"Cloth": tuple(colour)}])
+        back = base_of(made)
+        np.testing.assert_allclose(read(back)[..., :3], pixels[..., :3], atol=2.0 / 255.0)
+        self.assertEqual(back.colorspace_settings.name, "Linear Rec.709")
+        settings.name = 'Filmic Log'  # pyright: ignore[reportAttributeAccessIssue]
+        with self.assertRaisesRegex(ValueError, "Filmic Log"):
+            _ = variants.palette_variants(obj, [{"Cloth": tuple(colour)}])
+
+    def test_join_keeps_each_parts_shape_key_values(self) -> None:
+        """Joined, a variant's shape keys hold the values (and slider ranges) they had on their
+        parts, not only the first part's."""
+        bones = [b.name for b in cast(bpy.types.Armature, self.rig.data).bones][:4]
+        body = part("Body", self.rig, bones[:2], z=1.0, size=0.5)
+        top = part("Top", self.rig, bones[2:4], z=1.3)
+        for obj, key, value in ((body, "Smile", 0.3), (top, "Frown", 1.5)):
+            _ = obj.shape_key_add(name="Basis", from_mix=False)
+            block = obj.shape_key_add(name=key, from_mix=False)
+            block.slider_max = 2.0
+            block.value = value
+        outfits = variants.outfit_set(self.rig, {"body": [body], "top": [top]})
+        (collection,) = variants.generate(1, outfits, seed=0, join=True)
+        (joined,) = [o for o in collection.objects if o.type == 'MESH']
+        keys = cast(bpy.types.Mesh, joined.data).shape_keys
+        assert keys is not None
+        self.assertAlmostEqual(keys.key_blocks["Smile"].value, 0.3, places=5)
+        self.assertAlmostEqual(keys.key_blocks["Frown"].value, 1.5, places=5)
+        self.assertAlmostEqual(keys.key_blocks["Frown"].slider_max, 2.0, places=5)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -591,7 +591,8 @@ def _hold_curve(curve: bpy.types.FCurve, frame: float, count: float) -> None:
             k[name][:, 0] += count
         _put(curve, k)
         return
-    if not found.size:
+    split = not found.size
+    if split:
         k = _split(curve, k, at, frame)
     held = {name: array[at].copy() for name, array in k.items()}  # the key ending the hold
     held["co"][0] += count
@@ -603,7 +604,13 @@ def _hold_curve(curve: bpy.types.FCurve, frame: float, count: float) -> None:
     later = np.arange(len(k["co"])) > at
     for name in ("co", "handle_left", "handle_right"):
         k[name][later, 0] += count
-    _put(curve, {name: np.insert(array, at + 1, held[name], axis=0) for name, array in k.items()})
+    keys = {name: np.insert(array, at + 1, held[name], axis=0) for name, array in k.items()}
+    # The keys beside the new ones keep the handles they have: AUTO or VECTOR handles would be
+    # worked out again from their new neighbours, changing the curve away from the hold.
+    for j in (at - 1 if split else at, at + 2):
+        if 0 <= j < len(keys["co"]):
+            keys["handle_left_type"][j] = keys["handle_right_type"][j] = _FREE
+    _put(curve, keys)
 
 
 def _hold(action: bpy.types.Action, frame: int, count: int) -> None:

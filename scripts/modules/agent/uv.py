@@ -1018,7 +1018,8 @@ def lightmap(obj: bpy.types.Object, *, uv_map: str = "Lightmap", resolution: int
     :return: {"uv_map", "islands", "min_gap_texels": the least distance between two islands in
         texels at ``resolution`` (None with one island), "utilization": UV area covered (0..1)},
         and "warning" when faces still overlap (an island of ``source`` folded over itself).
-    A call that raises leaves the UV maps as they were.
+    A call that raises leaves the UV maps and the record as they were (if putting the maps back
+    fails too, the error raised is still the first, with a note saying so).
 
     :raises TypeError: For a non-mesh object.
     :raises ValueError: For bad options, a missing ``source`` (or no UV map), ``source`` the same
@@ -1054,18 +1055,21 @@ def lightmap(obj: bpy.types.Object, *, uv_map: str = "Lightmap", resolution: int
     try:
         _set_uv_maps(obj, mesh, [others[0], (uv_map, copied), *others[1:]], active, render)
         packed = pack([obj], uv_map, texture_size=size, margin_px=margin, keep_density=False)
-    except BaseException:
-        _set_uv_maps(obj, mesh, before, active, render)
+        gap = _smallest_gap(_load(obj, uv_map))
+        result: dict[str, Any] = {"uv_map": uv_map, "islands": packed["islands"],
+                                  "min_gap_texels": None if gap is None else gap * size,
+                                  "utilization": float(packed["utilization"])}
+        overlapping = int(overlaps(obj, uv_map)["overlapping_faces"])
+        if overlapping:
+            result["warning"] = (f"{overlapping} faces of {uv_map!r} overlap: an island of {source!r} folds over "
+                                 f"itself; cut it (uv.unwrap) and run again")
+        mesh[LIGHTMAP_RECORD] = {"uv_map": uv_map, "resolution": size}
+    except BaseException as failure:
+        try:
+            _set_uv_maps(obj, mesh, before, active, render)
+        except Exception as restoring:  # noqa: BLE001 (whatever stops the restore, the first error is the one raised)
+            failure.add_note(f"uv.lightmap: putting {obj.name!r}'s UV maps back failed too: {restoring!r}")
         raise
-    gap = _smallest_gap(_load(obj, uv_map))
-    result: dict[str, Any] = {"uv_map": uv_map, "islands": packed["islands"],
-                              "min_gap_texels": None if gap is None else gap * size,
-                              "utilization": float(packed["utilization"])}
-    overlapping = int(overlaps(obj, uv_map)["overlapping_faces"])
-    if overlapping:
-        result["warning"] = (f"{overlapping} faces of {uv_map!r} overlap: an island of {source!r} folds over "
-                             f"itself; cut it (uv.unwrap) and run again")
-    mesh[LIGHTMAP_RECORD] = {"uv_map": uv_map, "resolution": size}
     return result
 
 

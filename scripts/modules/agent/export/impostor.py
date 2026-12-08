@@ -17,6 +17,7 @@ import importlib
 import shutil
 import tempfile
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ import numpy.typing as npt
 
 from .._numbers import shown, whole
 from .._result import returns
+from .._staged import missing_folders, move_in
 from ..checkpoint import RolledBack, transaction
 from ..snapshot import GBuffer, bounds, gbuffer
 from ..texture._png import write_png
@@ -232,6 +234,7 @@ def octahedral(objects: Sequence[bpy.types.Object], *, frames: int = 8, size: in
 
     :raises TypeError: For objects that are not a list of objects, or options of the wrong type.
     :raises ValueError: For no objects with geometry, or options out of range.
+    :raises IsADirectoryError: For a folder in ``out_dir`` where one of the files goes.
     """
     sources = _objects(objects)
     count, pixels, stem = _check(frames, size, hemisphere, name, out_dir)
@@ -255,7 +258,10 @@ def octahedral(objects: Sequence[bpy.types.Object], *, frames: int = 8, size: in
         atlases["Depth"][rows, columns] = depth
 
     files = {key: str(folder / f"{stem}_{key}.png") for key in MAPS}
-    staging = Path(tempfile.mkdtemp(prefix="agent_impostor_"))
+    made_folders = missing_folders(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{stem}_impostor_", dir=folder))  # moved in once all is made
+    done = False
     try:
         for key, bits in (("BaseColor", 8), ("Normal", 8), ("Depth", 16)):
             _ = write_png(staging / Path(files[key]).name, atlases[key], bit_depth=bits)
@@ -266,13 +272,16 @@ def octahedral(objects: Sequence[bpy.types.Object], *, frames: int = 8, size: in
             card[IMPOSTOR_RECORD] = {"frames": count, "hemisphere": hemisphere, "radius": radius,
                                      "centre": centre.tolist(), "size": pixels, "files": files,
                                      "sources": [obj.name for obj in sources]}
-            folder.mkdir(parents=True, exist_ok=True)
-            for key in MAPS:  # last: nothing is moved unless all was made
-                _ = shutil.move(staging / Path(files[key]).name, files[key])
+            move_in(staging, folder)  # last, all or nothing: a failing move puts back what the others replaced
+        done = True
     except RolledBack as rolled:
         raise rolled.original from None
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+        if not done:  # out_dir as it was: the folders this call made go too
+            for made_folder in made_folders:
+                with suppress(OSError):
+                    made_folder.rmdir()
     return {"files": files, "frames": count, "card": card, "hemisphere": hemisphere, "radius": radius,
             "centre": centre.tolist(),
             "views": [{"cell": [column, row], "direction": towards.tolist()} for column, row, towards in views]}

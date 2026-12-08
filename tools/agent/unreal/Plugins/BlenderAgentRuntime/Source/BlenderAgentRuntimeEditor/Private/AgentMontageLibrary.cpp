@@ -84,7 +84,8 @@ bool UAgentMontageLibrary::SetSections(UAnimMontage* Montage, const TArray<UAnim
 		Position += Segment.GetLength();
 		Track.AnimSegments.Add(Segment);
 	}
-	Montage->SetCompositeLength(Position);
+	// The longest slot track's length: a track made by hand in the montage editor may run past the steps.
+	Montage->SetCompositeLength(Montage->CalculateSequenceLength());
 
 	Montage->CompositeSections.Reset();
 	for (int32 Index = 0; Index < Names.Num(); ++Index)

@@ -920,6 +920,14 @@ def add_actor(sequence, actor, first, last):
     return binding
 
 
+def cut_ranges(shots):
+    """Each shot's camera cut: from its first frame to the next shot's first (through a gap the
+    earlier camera stays on, as Blender's camera markers keep it), the last to the frame after its
+    end."""
+    return [(shot["start"], shots[k + 1]["start"] if k + 1 < len(shots) else shot["end"] + 1)
+            for k, shot in enumerate(shots)]
+
+
 def main():
     data = load()
     sequence = level_sequence()
@@ -928,10 +936,10 @@ def main():
     sequence.set_playback_start(first)
     sequence.set_playback_end(last + 1)
     cuts = sequence.add_track(unreal.MovieSceneCameraCutTrack)
-    for shot in data["shots"]:
+    for shot, (start, end) in zip(data["shots"], cut_ranges(data["shots"])):
         binding = add_camera(sequence, shot)
         cut = cuts.add_section()
-        cut.set_range(shot["start"], shot["end"] + 1)
+        cut.set_range(start, end)
         cut.set_camera_binding_id(sequence.get_binding_id(binding))
     actors = [actor for actor in data["actors"] if add_actor(sequence, actor, first, last) is not None]
     unreal.EditorAssetLibrary.save_loaded_asset(sequence)
