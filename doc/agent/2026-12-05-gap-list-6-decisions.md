@@ -412,4 +412,34 @@ Findings:
 ### Task 166: Phase D closed
 
 - **Niagara draws nothing until its PSOs compile.** `UNiagaraComponent::CreateSceneProxy` returns no proxy while the system's pipeline states are still compiling (`r.PSOPrecache.ProxyCreationStrategy` 1, the default; the variable is read-only, set only at startup). Precaching starts when a component of the system first appears. So the first component spawned after a system is made can be invisible for a few slow frames. `fx_ue.Shots` therefore poses the system once at the start of its wait for shaders.
-- **UBT can crash in UBA's trace.** One plugin build of the run segfaulted (exit code 139) in `libUbaHost.so` `Trace_TaskEnd`, on a .NET thread-pool worker. The build keeps UBA; `-NoUBA` (`BuildConfiguration.bAllowUBAExecutor`) turns it off should the crash recur.
+- **UBT can crash in UBA's trace.** One plugin build of the run segfaulted (exit code 139) in `libUbaHost.so` `Trace_TaskEnd`, on a .NET thread-pool worker. The build keeps UBA. Task 166 named `-NoUBA` (`BuildConfiguration.bAllowUBAExecutor`) to turn it off should the crash recur; in 5.9 that flag only turns detouring off (see Phase E's close).
+
+### Phase E closed: the Unreal checks again
+
+- **Screen-space AO darkens the toon master in the Lit view.** Task 164 put the gym in the Lit view mode. Without
+  Lumen's screen-probe gather (AgentCheck sets no global illumination method), Unreal's indirect-lighting
+  composite (`DiffuseIndirectComposite.usf`) computes `lerp(1, MaterialAO x SSAO, AmbientOcclusionStaticFraction)`
+  and multiplies the whole scene colour by it, the base pass's emissive included. The toon master's colour is
+  its emissive (its Substrate Toon BSDF's base, metallic and specular are black), so every crease went darker
+  than Blender's TOON draws it: by up to a quarter in the three-quarter view, at the engine's default AO
+  intensity of 0.5 and static fraction of 1. The Unlit view skips the composite. Unlit materials (`M_AgentMask`)
+  fail its `IsValid` test and are untouched, so the mask shots never changed. With Lumen the composite leaves
+  scene colour alone ("Lumen handles material AO internally").
+  - `toon_default` now sets `ambient_occlusion_intensity` 0. The lookdev rigs keep the default; the README
+    lists the limit.
+- **How it was found.** `polish.gym` failed: 41 and 92 of Unreal's pixels worn against Blender's 107 and 251.
+  The polished hero's inputs matched Task 154's passing run exactly (the mask's texels, the FBX, the texture).
+  - Bisecting with the tools at older commits, copied into scratch by `git archive`: f5fabeb1's parent passed
+    (61 and 235), f239ac8b failed.
+  - Four probes on 2026-12-08 shot the same staged hero, front and three-quarter, alone: Unlit 63 and 211; Lit
+    41 and 92; Lit with local exposure neutral 40 and 90; Lit with the AO off 71 and 193. Lit over Unlit, per
+    pixel in linear light, ran from 0.73 to 1.0, darkest at creases; with the AO off it was 1.0 at the quartiles.
+- **No flag keeps the Build Accelerator out of a 5.9 build.** UBT's dotnet segfaulted in UBA's trace code
+  (`libUbaHost.so`, `Trace_TaskEnd`) a second time, in the polish re-run's plugin build. Task 166 named `-NoUBA`
+  for that, but `ExecutorFactory.GetUBAExecutor` always returns the UBA executor and `-NoUBA`
+  (`bAllowUBAExecutor` false) only turns detouring off: the build log still read "Using Unreal Build Accelerator
+  local executor". `ue.build_plugins` instead runs a dry run or build whose UBT crashed (139, or -11) once more.
+- **The editor can crash before startup.** perf.lyra's editor segfaulted (exit code 139) in
+  `FLLMAllocator::Clear`, under `FLLMGlobals::ProcessCommandLineInner` in
+  `FEngineLoop::PreInitPreStartupScreen`, before any script ran. The kit's editor in the same check started,
+  and the re-run passed. The validator reports it as the step's failure.

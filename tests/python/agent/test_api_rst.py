@@ -15,12 +15,27 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType
-from typing import ClassVar, override
+from typing import ClassVar, cast, override
 
 import _agent
 import agent
 
 _SCRIPT = Path(__file__).resolve().parents[3] / "tools" / "agent" / "agent_api_rst.py"
+
+
+def _documented() -> dict[str, ModuleType]:
+    """Every module the reference gives a page: ``agent.SUBMODULES`` and their public submodules
+    (``agent.hero.fit``, ``agent.polish.router``), by page name."""
+    found: dict[str, ModuleType] = {}
+    todo = [cast(ModuleType, getattr(agent, name)) for name in agent.SUBMODULES]
+    while todo:
+        module = todo.pop(0)
+        found[module.__name__] = module
+        for member in getattr(module, "__all__", ()):
+            value = getattr(module, member, None)
+            if isinstance(value, ModuleType) and value.__name__.startswith(f"{module.__name__}."):
+                todo.append(value)
+    return found
 
 
 def _load_script() -> ModuleType:
@@ -50,15 +65,14 @@ class ApiRstTest(unittest.TestCase):
         cls._tmp.cleanup()
 
     def test_one_page_per_module(self) -> None:
-        expected = {"agent", "_agent"} | {f"agent.{name}" for name in agent.SUBMODULES}
+        expected = {"agent", "_agent"} | set(_documented())
         self.assertEqual(set(self.pages), expected)
         for stem, text in self.pages.items():
             self.assertIn(f"\n.. module:: {stem}\n", text, stem)
 
     def test_every_public_function_and_class_is_listed(self) -> None:
-        for name in agent.SUBMODULES:
-            module = getattr(agent, name)
-            text = self.pages[f"agent.{name}"]
+        for name, module in _documented().items():
+            text = self.pages[name]
             for member, value in vars(module).items():
                 if member not in getattr(module, "__all__", ()):
                     continue
@@ -69,6 +83,18 @@ class ApiRstTest(unittest.TestCase):
                 directive = "class" if inspect.isclass(value) else "function"
                 with self.subTest(module=name, member=member):
                     self.assertRegex(text, rf"\n\.\. {directive}:: {re.escape(member)}\(")
+
+    def test_subpackages_have_pages_of_their_own(self) -> None:
+        """A package's public submodules are searchable: the hero's fit and sliders, the polish
+        router, the rig's builders, each on a page of its own."""
+        for stem, function in (("agent.hero.fit", "to_concept"), ("agent.hero.sliders", "build"),
+                               ("agent.hero.base", "join_neck"), ("agent.polish.router", "route"),
+                               ("agent.rig.springbone", None)):
+            with self.subTest(page=stem):
+                self.assertIn(stem, self.pages)
+                self.assertIn(f"\n.. module:: {stem}\n", self.pages[stem])
+                if function is not None:
+                    self.assertRegex(self.pages[stem], rf"\n\.\. function:: {function}\(")
 
     def test_native_functions_are_listed(self) -> None:
         text = self.pages["_agent"]

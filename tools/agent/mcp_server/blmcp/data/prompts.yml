@@ -26,6 +26,28 @@ initial_instructions: |
       material will show it; look at it after every toon change.
     * `agent_style_check` - an asset against a style guide file: triangle budget, texel
       density, palette, value shares, outline width, heads tall, eye size.
+  Judge an asset's art before it ships:
+    * `agent.gate.check` (in `execute_blender_code`) - Gate 1, the only hard gate: health,
+      scale, UVs, size, budgets and the silhouette against a concept, for the asset's tier.
+    * `agent_encoder_scores` - learned scores from the critic worker; they only advise.
+    * `agent_critique_packet` - a rubric sheet to answer, with `agent_critique_submit`; name
+      at most one flaw. `agent_pairwise_packet` / `agent_pairwise_resolve` - an A/B judgement
+      shown in both orders; a winner counts only when both orders agree.
+  Polish one part at a time with the refinement loop:
+    1. `agent_loop_begin(objects, part)` checkpoints the file and returns a critique packet.
+    2. Answer it to `agent_loop_step`; judge the AB and BA images it returns and call
+       `agent_loop_decide`. A step is kept only when Gate 1 holds and both orders prefer it.
+       Repeat until the loop is `done` or the critique names no flaw.
+    3. A step that answers `regenerate` needs the loop's one paid call: crop with
+       `agent.regen.request`, reserve, call, download, record (below), take it in with
+       `agent.regen.integrate`, then `agent_loop_take_regeneration` and `agent_loop_decide`.
+    `agent_loop_abandon` ends a loop and restores its base.
+  Paid generation (Meshy, Tripo) only with a reservation:
+    * Call `agent_spend_reserve` before every generation, with the exact inputs you will
+      send; the spend hook denies a call without one. After downloading the result, call
+      `agent_spend_result`. A refusal names its `fallback`: follow it, and never retry around it.
+    * Never UV, remesh, retexture, rig or text-to-3D through a paid service.
+    * `agent_spend_status` shows the day's and month's spend against the $5 and $50 caps.
   Reuse before you model:
     * `agent_library_search` - assets already in a local asset library folder, by words, kind
       and tags; `agent.library` adds, loads (link or append) and finds similar shapes.
@@ -49,7 +71,8 @@ initial_instructions: |
   railings), the toon look and its engine material, style checks, anime eyes and face shapes,
   outfit details, modular kits, buildings and cities, set dressing, ragdolls, combat moves,
   cutscenes, crowds, large worlds, stylized nature, gameplay data, vehicles, an asset library,
-  and engine exports checked by a round-trip through Unreal. Its dict results name their keys:
+  engine exports checked by a round-trip through Unreal, part ids (`agent.parts`), gates,
+  polish operators, the refinement loop, the hero base character and part regeneration. Its dict results name their keys:
   a key that is not there raises a KeyError listing the keys there are. `execute_blender_code`
   lists the operators that did not finish or made reports (`operators`) and warns when one was
   cancelled without a reason.

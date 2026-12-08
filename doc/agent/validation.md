@@ -2814,7 +2814,7 @@ The PSOs began compiling only when the first shot posed the system, after the 90
 
 **perf.lyra's plugin build crashed (exit code 139).** UnrealBuildTool's dotnet segfaulted inside Unreal Build Accelerator's own trace code (`libUbaHost.so`, `Trace_TaskEnd`, on a .NET thread-pool worker). The plugin was already up to date. Every other build of the run, and of the gap list, succeeded.
 
-The build keeps UBA. If the crash comes back, `build_command` can pass `-NoUBA` (5.9's UBT takes it), which builds with the Parallel executor instead.
+The build keeps UBA. The crash came back in Phase E's close, and `-NoUBA` proved no answer: in 5.9 it only turns UBA's detouring off. A crashed UBT now runs once more (below).
 
 **The phase review's four fixes, made before the re-run:**
 
@@ -2834,3 +2834,185 @@ perf, roundtrip, cloth, fx and gameplay ran again after the fixes, alone. All 20
 | fx.vat, fx.trail | VAT IoU 0.9966, 0.9960, 0.9968; trail shots 20263 to 20659 pixels |
 | roundtrip.lyra, cloth.lyra | as in the first run; `roundtrip.run` held the GPU inside the checks that hold it, and the springs check named no other Anim Blueprint |
 | gameplay | 22 of 22 plugin tests, the scaled-root centre of mass among them; every query and the car as in the first run |
+
+# The sixth gap list's range and debt (Phase E)
+
+Phase E (Tasks 167-174) widened the generators and paid gap list 5's debt:
+
+- three more facade styles: EAST_ASIAN, GOTHIC and INDUSTRIAL;
+- ORGANIC road networks;
+- anti-aliasing in the TOON view (`aa`, 2 by default in `agent_toon_snapshot`);
+- G71: gap list 5's 149 deferred minors, each fixed under a test or ruled on.
+
+Its own checks are the suite's tests; none needs a real-asset run in Blender. The close ran every Unreal check of the gap list again, alone, to see that the debt work broke nothing there.
+
+## Phase E closed: every Unreal check, alone
+
+```bash
+python3 tools/agent/validate_gap6_ue.py --out ~/BlenderAgent/bench-out/gap6_ue_phaseE
+```
+
+The run was on 2026-12-08, at 6bcdfaaf, alone on the machine under a 20 GB memory cap. It took 2121 s (35.4 min), and 39 of its 41 steps passed. No engine file and no Blender config file was written.
+
+| Check | Result |
+|---|---|
+| perf | lyra **failed**: the editor crashed as it started (below). The kit wall (T2): 2 draw calls (limit 4), 0.13 MB of textures (limit 32), 710 pixel instructions against 300, recorded |
+| roundtrip | SK_Lyra's physics asset: 12 bodies and 11 joints, as the manifest says |
+| cloth | 34,139 cloth points, 3,561 free; `ABP_Lyra_Post` runs the springs; the hair tips moved 7.6 to 84.7 cm in 2 s of the slash, as in Phase D |
+| anim | all 34 checks |
+| fx | VAT IoU 0.9966, 0.9962 and 0.9973; trail shots of 20,520 to 20,522 pixels; the flipbook's 4,816, 36,214 and 70,065: its first shot drew, as Phase D's PSO fix intends |
+| world | the District level: a 505 × 505 landscape, 19 placements, both HLOD layers built |
+| pcg | all three graphs generated their planned meshes |
+| gym | `gym.character` IoU at least 0.980, shares within 0.028 of Blender's; the strip's IoU 0.969 to 0.984 |
+| lighting | `M_AgentPostOutline` 46 instructions; IoU at least 0.980 under every rig; toon_day's shares within 0.033, dusk's 0.20 to 0.34 and interior's within 0.048, recorded |
+| gameplay | 23 of 23 plugin tests (Task 173 added `Montage.LongerSlot`); 1706 ledges, 784 vaults, 18 grapple points and 44 climbable walls read back; 12 of 12 queries answered as the file answers them |
+| polish | the export and the instance passed; the gym **failed**: the wear showed in too few of Unreal's pixels (below) |
+
+The district's 784 vaults and 18 grapple points differ from Phase D's 730 and 19. Task 174's fix to G43's float edges did that: a vault now counts within 0.1 mm of its heights, and a regular octagon's 45° turns no longer make corners.
+
+### What the run found and what changed
+
+**perf.lyra: the editor crashed as it started** (exit code 139). It segfaulted in `FLLMAllocator::Clear` as it read its command line, before any script of ours ran. The same check's kit editor started normally a minute later. The re-run's perf.lyra passed in 233.4 s:
+
+- 3 LODs (68,404, 34,202 and 17,100 triangles);
+- 2 draw calls (limit 8);
+- 8.0 MB of textures (limit 64);
+- no Nanite;
+- 710 pixel instructions against 400, recorded.
+
+The crash is the engine's, and the validator reports it as the step's failure.
+
+**polish.gym: the wear did not show in Unreal.** Blender's shots had 107 worn pixels in the front view and 251 in the three-quarter view. Unreal's had 41 and 92, under the half the check needs. The inputs matched Task 154's passing run exactly: the mask's texels, the FBX and the texture. Bisecting put the change in Phase D: f5fabeb1's parent passed (61 and 235), and f239ac8b failed.
+
+Four probes shot the same staged hero:
+
+| View mode and volume | Worn, front | Worn, three-quarter |
+|---|---|---|
+| Unlit, as before Task 164 | 63 | 211 |
+| Lit, as since Task 164 | 41 | 92 |
+| Lit, local exposure neutral | 40 | 90 |
+| Lit, ambient occlusion off | 71 | 193 |
+
+Task 164 put the gym in the Lit view mode, and AgentCheck has no Lumen. Without Lumen's screen-probe gather, Unreal's indirect-lighting composite multiplies the whole scene colour by the screen-space AO. The toon master's colour is its emissive, so it is darkened too.
+
+- Every crease came out darker than in Blender's TOON, by up to a quarter in the three-quarter view.
+- The worn edges at the shoulder fell under the check's level.
+- The Unlit view skips the composite.
+- With the AO off, the Lit shots match the Unlit ones: the linear ratio is 1.0 at the quartiles.
+
+The decisions doc gives the shader's line.
+
+`toon_default` is the round-trip light, which shows the toon master's colours as authored. It now turns the AO off (`ambient_occlusion_intensity` 0, 85f47017). The lookdev rigs keep Unreal's default, and the README lists the limit.
+
+**The plugin build crashed in the Build Accelerator again.** The first re-run's polish export stopped: UBT's dotnet segfaulted in UBA's trace code (`libUbaHost.so`, `Trace_TaskEnd`), as it had once in Phase D.
+
+Phase D kept UBA and named `-NoUBA` as the answer if the crash came back. It did not work:
+- in 5.9, UBT runs every action through the UBA executor, and `-NoUBA` only turns its detouring off (`ExecutorFactory.GetUBAExecutor`);
+- the build log still read "Using Unreal Build Accelerator local executor".
+
+So no flag keeps the trace code from running. The flag was reverted. Instead, `ue.build_plugins` runs a dry run or build whose UBT crashed (exit code 139, or -11) once more, and returns a second crash as it is (0b2a96e9). The build is idempotent: an up-to-date plugin runs 0 actions.
+
+### The re-runs
+
+After the AO fix, polish, gym and fx ran again, alone (`--only polish --only gym --only fx`):
+
+- gym and fx passed whole;
+- `gym.character` kept IoU of at least 0.980, with shares within 0.019 of Blender's (0.028 with the AO);
+- the strip's IoU was 0.969 to 0.985;
+- VAT IoU was 0.9966 to 0.9972, the trail 20,521 to 20,537 pixels, and the flipbook 4,819, 36,217 and 70,065;
+- polish's export stopped at the UBA crash.
+
+Then polish ran again alone, and all three of its steps passed:
+
+| Step | Result |
+|---|---|
+| export (260.2 s) | the four polish operators on `arm_01_L`; the mask's texels as before (wear 8873, AO 14539, breakup 16325, gradient 20268) |
+| gym | IoU 0.981 to 0.990, share deltas at most 0.018; worn pixels 56 of Blender's 107 (front) and 210 of 251 (three-quarter) |
+| instance | `MI_Hero` holds the polish's five values and `PolishMask` |
+
+The front view's margin is thin: it needs 54, and runs have given 56 to 71. Task 154's passing run gave 61.
+
+No run wrote an engine file or a Blender config file.
+
+**Gap list 5's Unreal checks** ran alone:
+
+```bash
+python3 tools/agent/validate_gap5_ue.py --only toon --only springs --only combat --only cinematic --only roundtrip --only layout
+```
+
+All 18 steps passed, in 454 s: toon (the head's master, import and render), springs, combat, cinematic, roundtrip (the prop and the character) and layout. The cinematic import logs one engine error that fails nothing.
+
+- `CreatePhysicsAsset` makes no physics asset for the cinematic Walker.
+- Since G46, every skeletal import asks Unreal for one (`make_physics_asset`), and the Walker's bones give Unreal nothing to build from.
+- The script warns, and the sequence check needs no physics asset.
+- No cinematic run had happened between G46 and this one.
+
+Lyra's gap list 5 check is left out. Gap list 6's cloth, anim, roundtrip and perf checks import and run her through the same plugin and project.
+
+# The sixth gap list, closed (Task 175)
+
+Gap list 6 built five things, one per phase:
+
+- the art-QA gates (Phase A);
+- the refinement loop (Phase B);
+- the hero core with paid part regeneration (Phase C);
+- the engine-side assembly in Unreal 5.9 (Phase D);
+- the range and debt work (Phase E).
+
+Each phase's section above has its runs, findings and numbers. This is the summary the spec asks for.
+
+**Each gate's catch rate and false-reject rate** come from Phase A's defect benchmark: 7 good assets, 140 broken copies.
+
+| Gate | Catch rate | False-reject rate | Note |
+|---|---|---|---|
+| G1, deterministic (hard) | 15 % | 43 % | 60 copies left out, their good asset failing G1 itself; the false rejects are real faults in Lyra, Solstice and the block |
+| G2c, the encoders (advisory) | 11 % | 0 % | thresholds set so that no good asset is flagged |
+| G3, the critique packet (advisory) | 55 % | 0 % | a blind sample of 24 sheets; an upper bound |
+| G4, the taste critic | — | — | not trained: it needs 80 triage labels |
+
+No gate sees `plastic`.
+
+**The loop's fixed share** comes from Phase B's 20 seeded defects. It fixed 2, both proportion drift: 11 %, with no Gate 1 regression kept. Two tries that regressed Gate 1 were rolled back.
+
+**The hero's fit** comes from Phase C, on Lyra's front concept. At Gate 1's turn, the front silhouette IoU was:
+
+- 0.412 fitted;
+- 0.505 dressed;
+- 0.509 final.
+
+The fit's own IoU was 0.408, against the cut mask straight on.
+
+**The Unreal assembly** covers Phases D and E. Every check of `validate_gap6_ue.py` has passed alone, the last of them after the fixes above:
+
+- budgets and the physics asset;
+- cloth and springs;
+- IK and retargeting;
+- locomotion and motion matching;
+- Niagara;
+- World Partition and HLOD;
+- PCG;
+- the toon rigs;
+- gameplay data;
+- the polished hero.
+
+The toon master's 710 pixel instructions stay over every tier's budget, and are recorded.
+
+**Credits spent against every cap**, from the spend ledger, read with `spend.py status` on 2026-12-08:
+
+| What it counts | Used | Cap |
+|---|---|---|
+| Today | $0.00 | $5 |
+| This month | $0.60 | $50 |
+| The hero's T1 part calls | 1 | 3 |
+| A loop's paid regeneration | 1 (the skirt's) | 1 |
+| T2 generations | 0 | 2 |
+| T3 generations | 0 | 1 |
+
+The whole gap list spent $0.60, on one Meshy image-to-3D call in Phase C. The breaker never tripped.
+
+**Reproducing it:**
+
+- `tools/agent/validate_gap6.py`: the gates and the benchmark (Phase A);
+- `tools/agent/validate_gap6_loop.py`: the loop (Phase B);
+- `tools/agent/validate_gap6_hero.py`: the hero (Phase C);
+- `tools/agent/validate_gap6_ue.py`: Unreal (Phases A, C, D and E), alone.

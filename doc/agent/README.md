@@ -7,7 +7,9 @@ added the rest of a game's assets: garments, procedural textures, terrain and fo
 motion capture, engine export, USD, and meshes and scenes too big for Edit mode. The third
 brought tools from Maya, 3ds Max and ZBrush. The fourth made the build easier for an agent to
 drive, and added meshes from image-to-3D services, anime hair, animation from intent, lip sync
-and shape builders.
+and shape builders. The fifth took anime characters and places into Unreal with their toon look.
+The sixth added gates that judge an asset's art, polish that fixes one part at a time, a hero
+character shaped from one base, and the assembly of the exports inside Unreal.
 
 It adds the three parts below, and the stock install is untouched. Outside those parts, Blender
 itself changes in only two places:
@@ -84,6 +86,14 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `gameplay` | Gameplay metadata for a level: ledges, climbable surfaces, grapple points and vaults, tags, written for an engine in its axes and units |
 | `vehicle` | Wheeled vehicles: wheels found on a model, a rig with a bone per wheel and door, and the numbers an engine's vehicle setup asks for |
 | `library` | A local asset library: assets added with tags, catalogs and TOON thumbnails, searched by text, kind, tags or shape (`agent_library_search`), and brought into a file |
+| `parts` | Part ids: named regions of a mesh (`hair_bangs`, `pauldron_L`) that gates, critics and polish address, kept through joins, LODs, proxies and remeshes; stamped by the generators, found on imported meshes |
+| `gate` | Gate 1, the hard checks per tier (T1 heroes, T2 set pieces, T3 filler) and kind: manifold, normals, scale, UV overlap, texel spread, size, triangles, the hero's topology, and the silhouette against a concept, per view and region |
+| `critique` | Gate 3: labelled rubric packets a vision critic answers, checked and recorded as advisory, and A/B judgements shown in both orders |
+| `defects` | Deliberate defects (lumpy, melted edges, proportion drift, inconsistent back, plastic) on one part, for measuring what each gate catches |
+| `polish` | Bounded operators that fix one part (shape, surface and topology, material), undone when they fail or touch another part, and the router from a critique's flaw to them |
+| `loop` | The refinement loop: critique a part, polish it, and keep the step only when Gate 1 holds and an A/B judgement in both orders prefers it |
+| `hero` | The hero character core: a CC0 base (MPFB2's body, a Human Base Meshes head), a rigged and skinned base character, 50-100 shape-key sliders, a fit to a concept, and dressing |
+| `regen` | Part regeneration: a concept crop for one paid image-to-3D call, and its result integrated in the part's place |
 
 The conventions:
 
@@ -104,6 +114,15 @@ The MCP server adds these tools to the stock set:
 - `agent_toon_snapshot` (the toon look as the engine material shows it, as a PNG) and `agent_style_check` (an asset
   against a style guide file)
 - `agent_library_search` (assets in a local asset library folder, by words, kind and tags)
+- `agent_diagnostic_sheet` (one labelled sheet to judge an asset by, every part numbered)
+- `agent_encoder_scores` (learned scores from the critic worker, advisory)
+- `agent_critique_packet` and `agent_critique_submit` (a rubric sheet for a vision critic, and its
+  checked answer), `agent_pairwise_packet` and `agent_pairwise_resolve` (an A/B judgement in both
+  orders)
+- `agent_loop_begin`, `agent_loop_step`, `agent_loop_decide`, `agent_loop_take_regeneration`,
+  `agent_loop_rebase` and `agent_loop_abandon`: the refinement loop (see below)
+- `agent_spend_reserve`, `agent_spend_result` and `agent_spend_status`: paid generation, reserved
+  first (see below)
 - `agent_node_schema`, `agent_rna_schema` and `agent_build_node_tree`
 - `agent_checkpoint`
 - `agent_api_reference`
@@ -134,6 +153,9 @@ The bridge runs any code it is sent, so it is locked down in two ways:
 | Config | `~/BlenderAgent/install/blender-5.3-agent/portable/`. The stock 5.3's `~/.config/blender/5.3` is never read. |
 | Launcher | `~/.local/bin/blender-agent` |
 | MCP server | `~/BlenderAgent/install/mcp_server`. Its command is `.venv/bin/blender-agent-mcp`. |
+| Critic worker, triage app | `~/BlenderAgent/install/critic`, `~/BlenderAgent/install/triage` |
+| Spend gate | `~/BlenderAgent/install/spend` |
+| Label store | `~/BlenderAgent/labels` |
 
 The two builds run side by side:
 
@@ -282,6 +304,130 @@ point the tooling at things:
 alone) reproduce [validation.md](validation.md)'s numbers: a shipped character through every
 character tool and into Unreal, a district and an interior, and each engine path checked
 against what Unreal holds after its own import.
+
+## The sixth gap list
+
+All twenty-five gaps are built. They judge an asset's art before it ships, polish it one part at
+a time and keep only what measurably helps, shape heroes from one base character, and assemble
+what the exports carry inside Unreal 5.9. The plan is
+[2026-12-05-gap-list-6-plan.md](2026-12-05-gap-list-6-plan.md), and the decisions made while
+building it, with what each costs if wrong, are in
+[2026-12-05-gap-list-6-decisions.md](2026-12-05-gap-list-6-decisions.md). What the gates catch,
+what the loop fixes and how close the hero's fit comes are measured in [validation.md](validation.md).
+
+| Gap | Where |
+|---|---|
+| G47 Part ids | `parts`: stamped by the generators, found on imported meshes by `parts.auto` |
+| G48 Gate 1, deterministic checks | `gate.check` |
+| G49 Gate 2a, the diagnostic sheet | `snapshot.diagnostic_sheet`, `agent_diagnostic_sheet` |
+| G50 Gate 2b, the Unreal lookdev gym | `tools/agent/unreal/gym.py` |
+| G51 Gate 2c, encoder scores | the critic worker (`tools/agent/critic`), `agent_encoder_scores` |
+| G52 Gate 3, the critic harness | `critique`, `agent_critique_packet`, `agent_critique_submit`, `agent_pairwise_packet`, `agent_pairwise_resolve` |
+| G53 Gate 4, taste and labelling | the taste critic (`tools/agent/critic/taste.py`), the triage app (`tools/agent/triage`), the label store (`agent_labels`) |
+| G54 Geometry polish | `polish` (its `shape` and `surface` operators) |
+| G55 Material polish | `polish` (its `material` operators) |
+| G56 The defect router | `polish.router` |
+| G57 The refinement loop | `loop`, `agent_loop_begin` and the other `agent_loop_*` tools |
+| G58 The base character | `hero.base`, `hero.base_character` |
+| G59 The shape-key library | `hero.sliders` |
+| G60 Fitting the concept | `hero.fit`, `hero.outfit` |
+| G61 Part regeneration | `regen`, `agent_spend_reserve` and the spend gate |
+| G62 Performance budgets per tier | `tools/agent/unreal/perf.py` |
+| G63 Physics bodies from the ragdoll | the `BlenderAgentRuntime` plugin, checked by `roundtrip.py` |
+| G64 Cloth and springs in Unreal | the export's `<name>.cloth.json`, the plugin's post-process Anim Blueprint |
+| G65 IK rigs, retargeting, Control Rig, locomotion, motion matching | `tools/agent/unreal/anim.py` |
+| G66 Niagara from VAT, flipbook and trail exports | `tools/agent/unreal/fx.py`, `motion.combat.export_trail` |
+| G67 Landscape, World Partition, HLOD and PCG | `tools/agent/unreal/world.py`, `pcg.py`, `terrain.export_points` |
+| G68 Toon lighting rigs, the post-process outline, exposure | `tools/agent/unreal/lighting/` |
+| G69 Gameplay data, traversal queries, abilities, vehicles | the plugin, `gameplay`, `vehicle` |
+| G70 Generator range | `building` (EAST_ASIAN, GOTHIC and INDUSTRIAL facades), `city` (organic roads), `snapshot` (anti-aliased TOON views) |
+| G71 Gap list 5's deferred minors | fixed, or ruled on in the decisions document |
+
+### The label store
+
+What the gates, the critics and people decide about an asset goes into one SQLite store in
+`~/BlenderAgent/labels` (`BLENDER_AGENT_LABELS` moves it), never under a Blender configuration
+folder. Blender, the MCP server, the critic worker and the triage app share it through
+`agent_labels`, which needs only the standard library. It holds:
+
+- assets and the sheets they were judged by;
+- gate results: Gate 1's checks, and the advisory encoder scores and critic answers;
+- labels: explicit ones from the triage app (Accept, Needs Polish, Reject, with tags), and
+  implicit ones, weighted less, from what the pipeline did (a polish kept, an asset promoted or
+  regenerated);
+- A/B pairs, loops and their steps, calibrated thresholds, and the triage queue.
+
+It also holds the GPU lock (`agent_labels.gpu`, a `gpu.lock` file there): one GPU job at a time,
+so the critic worker and Unreal never run together. Unreal runs ask the critic to unload its
+models first.
+
+### The services
+
+Two local services sit beside Blender and the MCP server. `install.sh` copies each to
+`~/BlenderAgent/install` with a venv of its own. Each listens on 127.0.0.1 only, and refuses a
+request that names another host.
+
+| Service | Start | Port | What |
+|---|---|---|---|
+| The critic worker | `python3 ~/BlenderAgent/install/critic/launch.py start` (`stop` stops it); `agent_encoder_scores` starts one when none runs | 9891 (`BLENDER_AGENT_CRITIC_PORT`) | Learned scores (DINOv2, SigLIP 2, ImageReward, Reward3D, and the taste critic once trained) from local weights only. It runs under a RAM cap of 6-8 GB (`BLENDER_AGENT_CRITIC_MEMORY`, 8G by default), and will not start when less than 16 GiB would stay free |
+| The triage app | `~/BlenderAgent/install/triage/.venv/bin/python ~/BlenderAgent/install/triage/app.py` | 9892 (`--port`) | One page for labelling assets by their sheets: Accept, Needs Polish or Reject, with tags. Its queue comes most urgent first: the first assets, until enough are labelled; those the spend gate sent for review; borderline gate values; a random audit |
+
+Learned scores only advise: no encoder, critic answer or taste score fails an asset by itself.
+Gate 1 is the only hard gate.
+
+### The spend gate
+
+Paid image-to-3D calls (Meshy, Tripo) go through a gate that Claude Code runs before every Meshy
+or Tripo tool call: a PreToolUse hook on `mcp__meshy__*` and `mcp__tripo__*`, installed in
+`~/BlenderAgent/install/spend` and registered in `~/.claude/settings.json`.
+
+- **Reserve first.** A generation goes through only when it matches a live reservation from
+  `agent_spend_reserve`. The reservation checks each input picture's framing, refuses an input
+  already paid for (and gives where its result was saved), and checks the caps. It allows one
+  call and expires after an hour. After downloading the result, `agent_spend_result` records
+  where it is.
+- **The caps.** Tier 3 (filler props): 1 generation, with no paid retries. Tier 2 (modular and
+  midground): at most 2 per asset. Tier 1 (hero parts): at most 3 part calls per hero. One paid
+  regeneration per polish loop. $5 a day and $50 a month.
+- **A refused reservation names its fallback:** `LOCAL_OR_TRIAGE` (Tier 3: use the local
+  generator; the asset is queued for triage), `FREEZE_BEST_SEED` (Tier 2: keep the best
+  generation and polish it locally) or `MANUAL_REVIEW` (Tier 1: queued for review in the triage
+  app).
+- **The breaker.** A call that would pass the day's or the month's cap trips it, and every paid
+  call is then refused (`BLOCKED_UNTIL_UNLOCK`) until it is unlocked from a terminal:
+  `python3 ~/BlenderAgent/install/spend/spend.py unlock --reason "checked the day's calls"`.
+  `spend.py status` and `spend.py history` show the spend. `unlock` refuses to run without a
+  terminal, so an agent's shell cannot unlock it.
+- **It fails closed.** Free calls (balances, task status, downloads) pass. Every other tool of the
+  two services is denied, and so is every fault, such as a missing or corrupt ledger. UV, remeshing,
+  retexturing, rigging and text-to-3D never go through a paid service.
+- **Updating it.** `install.sh` installs the gate once. After that, replacing it needs a
+  terminal: `python3 tools/agent/spend/spend.py install`, from the source tree.
+
+### The refinement loop
+
+The loop polishes one part (an `agent.parts` part) of an asset at a time:
+
+1. `agent_loop_begin` checkpoints the file, runs Gate 1, and returns the part's close-ups and a
+   critique packet framed on it.
+2. Answer the packet, naming at most one flaw, and pass the answer to `agent_loop_step`. The
+   defect router picks one or two polish operators for the flaw and applies them, and Gate 1 runs
+   again. The step returns the before and after as a pair, shown in both orders.
+3. Judge both images and call `agent_loop_decide`. The step is kept only when no Gate 1 check
+   regressed and both orders pick the after; otherwise the part goes back to how it was. Repeat
+   until the critique names no flaw or the tries run out (3 to 5); the asset then goes to triage.
+4. When a step answers `regenerate`, local polish cannot fix the part. `agent.regen.request`
+   crops the concept to the part. Reserve the call with `agent_spend_reserve` (tier 1, the hero,
+   the part and `loop`), make it, download the result and record it with `agent_spend_result`.
+   Then take it in with `agent.regen.integrate`, and judge it with
+   `agent_loop_take_regeneration` and `agent_loop_decide`.
+
+`agent_loop_rebase` takes a person's own edit as the new base, and `agent_loop_abandon` ends a
+loop and puts the file back.
+
+`tools/agent/validate_gap6.py` (the gates on real assets), `validate_gap6_loop.py` (the loop on
+seeded defects), `validate_gap6_hero.py` (the hero core on Lyra) and `validate_gap6_ue.py`
+(Unreal, run alone) reproduce [validation.md](validation.md)'s numbers.
 
 ## Building, testing, installing
 
@@ -438,10 +584,9 @@ Add-ons and extensions installed into the stock config do not come across with i
   `style.check` measures `heads_tall` to the chin only when there is a `face` vertex group.
   Otherwise it measures to the head bone's joint, which rigs put anywhere from the neck to the
   eyes: on Meshy's rig, Lyra's sits at her eyes, so she read 8.2 heads tall instead of 5.9.
-- **Physics in Unreal.** 5.9's Python cannot shape physics bodies, so the import keeps the physics
-  asset the editor makes from the bones. For Lyra that is 4 bodies (pelvis, two spine, head)
-  against the ragdoll's 12. `<name>.physics.json` holds the whole ragdoll for a C++ or
-  editor-utility importer. The round-trip notes the difference and does not fail on it.
+- **Physics in Unreal.** 5.9's Python cannot shape physics bodies, so the `BlenderAgentRuntime`
+  plugin builds them from `<name>.physics.json`. Without the plugin, the import keeps the physics
+  asset the editor makes from the bones (4 bodies for Lyra, against the ragdoll's 12).
 - **Combat events in Unreal** are Montage Notifies (`AnimNotify_PlayMontageNotify`, named by
   `notify_name`) on `BlenderAgent` tracks. 5.9's Python cannot make named skeleton notifies.
   - An Anim Blueprint playing the sequence outside a montage does not hear them by name. The
@@ -454,3 +599,20 @@ Add-ons and extensions installed into the stock config do not come across with i
   and the skeletal LOD screen sizes (set through the `BlenderAgentRuntime` plugin). A static
   mesh's in-editor screen sizes read 0 after the import, so the round-trip reads its source
   models' instead.
+- **Learned gates only advise, and are weak so far.** With 7 good assets to calibrate on, the
+  encoders caught 11 % of seeded defects at no false rejects; the critic's rubric caught 55 %, an
+  upper bound. The taste critic scores nothing until it has been trained on labelled assets.
+  Nothing sees a `plastic` material change in the panels.
+- **The loop fixes little on its own.** On 20 seeded defects it fixed 11 % (proportion drift) with
+  no regressions. Lumps and melted edges were not fixed by the operators the router tried.
+- **The hero's fit is a start, not a match.** On Lyra's concept the fitted base reached a front
+  silhouette IoU of 0.41, and 0.51 once dressed.
+- **The toon master costs 710 pixel instructions,** over every tier's budget (T1 400, T2 300,
+  T3 200). `perf.py` reports it on every toon asset.
+- **Screen-space AO darkens the toon master's creases in a lit view without Lumen.** Unreal's
+  indirect-lighting composite multiplies the scene colour, emissive included, by the AO, and the
+  toon master's colour is its emissive. The gym's round-trip light (`toon_default`) turns the AO
+  off. The lookdev rigs and a game's own post-process volume keep it unless they set
+  `ambient_occlusion_intensity` to 0 or use Lumen, whose composite leaves emissive alone.
+- **The critic and Unreal never run together.** Each takes the GPU lock, and Unreal asks the critic
+  to unload first; a score waits while Unreal runs.

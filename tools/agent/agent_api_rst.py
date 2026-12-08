@@ -13,7 +13,8 @@ Usage::
     blender -b --factory-startup --python tools/agent/agent_api_rst.py -- <out_dir>
 
 Writes ``agent.rst`` (the overview and ``agent.docs``), one ``agent.<submodule>.rst`` per
-submodule in ``agent.SUBMODULES`` and ``_agent.rst`` (the native core). The text is the
+submodule in ``agent.SUBMODULES`` and per public submodule of those (``agent.hero.fit.rst``,
+``agent.polish.router.rst``), and ``_agent.rst`` (the native core). The text is the
 docstrings, unchanged: they are the reference.
 """
 
@@ -125,6 +126,16 @@ def _public_names(module: ModuleType) -> list[str]:
     return list(names)
 
 
+def submodules(module: ModuleType) -> list[ModuleType]:
+    """``module``'s public submodules, those its ``__all__`` names (``agent.hero``'s ``fit``)."""
+    found: list[ModuleType] = []
+    for name in _public_names(module):
+        value = getattr(module, name, None)
+        if isinstance(value, ModuleType) and value.__name__.startswith(f"{module.__name__}."):
+            found.append(value)
+    return found
+
+
 def module_rst(module: ModuleType, title: str) -> str:
     """One module's page: its docstring, then its functions, classes and constants in ``__all__`` order."""
     parts = [f"{title}\n{'=' * len(title)}\n", f".. module:: {module.__name__}\n", _doc(module) + "\n"]
@@ -167,9 +178,11 @@ def write(out_dir: Path) -> list[Path]:
         _entry("data", "core_version", "Version string of the native core (``_agent.__version__``)."),
     ])
     pages = {"agent": overview, "_agent": native_rst()}
-    for name in agent.SUBMODULES:
-        module = getattr(agent, name)
-        pages[f"agent.{name}"] = module_rst(module, f"agent submodule (agent.{name})")
+    todo: list[ModuleType] = [getattr(agent, name) for name in agent.SUBMODULES]
+    while todo:  # each submodule, then the public submodules of a package among them
+        module = todo.pop(0)
+        pages[module.__name__] = module_rst(module, f"agent submodule ({module.__name__})")
+        todo += submodules(module)
     written: list[Path] = []
     for stem, text in pages.items():
         path = out_dir / f"{stem}.rst"
