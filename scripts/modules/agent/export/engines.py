@@ -2276,8 +2276,8 @@ def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
     (the same names as LOD0's, else ``MORPH_MISMATCH``); the bone count and root bone, the
     armature node and its scale (``armature_scale``: the unit scale times the rig's, which the
     UE5 import script gives the animations), and with ``unit_bones`` every bone at scale 1; action
-    files hold no mesh but the ones whose shape keys they play, a curve for each of their
-    ``morph_curves``, and their frame count.
+    files hold no mesh but the ones whose shape keys they play, a curve that changes for each of
+    their ``morph_curves`` (a flat one would never show the smear), and their frame count.
     For UE5, FBX files must be in centimetres
     (UnitScaleFactor 1), which Unreal reads the same with or without "Convert Scene Unit".
 
@@ -2412,8 +2412,11 @@ def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
                 else:
                     add(relative, "no mesh", not meshes, [], meshes)
                 for name in animated.get(relative, {}).get("morph_curves", []):
-                    add(relative, f"morph curve {name}", name in scene.morph_curves, True, name in scene.morph_curves,
-                        "the action's curve for the morph target, which Unreal reads into the sequence")
+                    values = [value for _, value in scene.morph_curves.get(name, [])]
+                    held = "none" if not values else "flat" if max(values) - min(values) <= 1e-6 else "changes"
+                    add(relative, f"morph curve {name}", held == "changes", "changes", held,
+                        "the action's curve for the morph target, which Unreal reads into the sequence: a flat "
+                        "one never shows it")
                 if not scene.animations:
                     add(relative, "frames", False, item["frames"], 0, "no animation in the file")
                 else:

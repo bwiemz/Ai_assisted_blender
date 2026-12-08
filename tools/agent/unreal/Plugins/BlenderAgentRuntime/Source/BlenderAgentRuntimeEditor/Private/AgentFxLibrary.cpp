@@ -519,6 +519,14 @@ FString UAgentFxLibrary::ReadFxSystem(UNiagaraSystem* System)
 			Scripts->SetArrayField(Stack->ScriptName.ToString(), StackJson(System, Emitter.EmitterName, *Stack, Context));
 		}
 		EmitterJson->SetObjectField(TEXT("scripts"), Scripts);
+		FNiagaraExt_EmitterData EmitterData;
+		UNiagaraExternalEditUtilities::GetEmitterData(Ref, EmitterData, Context);
+		TSharedPtr<FJsonObject> EmitterProperties;
+		const TSharedRef<TJsonReader<>> EmitterReader = TJsonReaderFactory<>::Create(EmitterData.PropertyValues);
+		if (FJsonSerializer::Deserialize(EmitterReader, EmitterProperties) && EmitterProperties.IsValid())
+		{
+			EmitterJson->SetObjectField(TEXT("properties"), EmitterProperties);
+		}
 		TArray<TSharedPtr<FJsonValue>> Renderers;
 		for (const FNiagaraExt_RendererRef& Renderer : Topology.Renderers)
 		{

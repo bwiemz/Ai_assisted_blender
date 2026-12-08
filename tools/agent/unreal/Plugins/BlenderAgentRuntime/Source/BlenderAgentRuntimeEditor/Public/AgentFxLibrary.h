@@ -54,12 +54,13 @@ public:
 	 * "sim_target", "scripts" (each stack's modules, in order: "module", "enabled", "set_parameters" and "inputs",
 	 * each "name", "type", "visible", "editable", "dynamic", "static_switch", "value": the value's "kind" (its
 	 * struct's name, such as NiagaraFloat or NiagaraExt_StackInputData_Linked) and "data", its fields, and for a
-	 * dynamic input "chain": its own inputs, each read the same way, with a "chain" of its own if dynamic too) and
-	 * "renderers"
-	 * (each "index", "class" and "properties")), and "compile" (the last compile's: "status" (worst of the scripts':
+	 * dynamic input "chain": its own inputs, each read the same way, with a "chain" of its own if dynamic too),
+	 * "properties" (the emitter's own, as an "emitter" edit sets them: FVersionedNiagaraEmitterData's, such as
+	 * CalculateBoundsMode and FixedBounds, and Name and bIsEnabled) and "renderers"
+	 * (each "index", "class" and "properties")), "compile" (the last compile's: "status" (worst of the scripts':
 	 * Unknown, Dirty, Error, UpToDate, BeingCreated, UpToDateWithWarnings or ComputeUpToDateWithWarnings), "compiling",
 	 * "errors", "warnings" and "scripts", each "emitter", "script", "status", "error" and "events" (each "severity"
-	 * and "message")). An empty string for a null system. */
+	 * and "message")) and "errors" (what could not be read). An empty string for a null system. */
 	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|Fx")
 	static FString ReadFxSystem(UNiagaraSystem* System);
 

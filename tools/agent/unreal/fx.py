@@ -16,8 +16,11 @@ effect files, shot at a few times and judged, in a report that reads like ``perf
   (``build_toon_master.py``), plays them: its frame count, layout, index UV channel and the
   matrices taking the textures' offsets and normals into Unreal's axes and units, from the file.
   The system: one particle at the system's origin for the VAT's length (``frame_count / fps``),
-  the emitter looping that length, drawn by a mesh renderer of the mesh with the instance; the
-  material picks the frame from the particle's age, so the VAT plays again each loop.
+  the emitter looping that length, its bounds fixed to the box the VAT reaches (the mesh at rest
+  grown by its offsets' box: bounds from the mesh at rest would let Unreal cull it as the offsets
+  carry it out of them), drawn by a mesh renderer of the mesh (``find_mesh``: the static mesh named
+  after the export's FBX file) with the instance; the material picks the frame from the particle's
+  age, so the VAT plays again each loop.
 - ``FLIPBOOK``: ``agent.vfx.render_flipbook``'s ``<sheet>.flipbook.json`` and its sheet. The
   sheet comes in as ``T_<name>_Flipbook`` (no mips: a cell's edge must not bleed into its
   neighbour's), ``MI_<name>_Flipbook`` is an instance of ``FLIPBOOK_MASTER`` on it, and the
@@ -39,25 +42,30 @@ the last one is deleted first, and the new one is saved only once it compiles wi
 failed build leaves no ``NS_<name>``. A VAT's system is in its mesh's folder (the import
 script's), the others in ``FX_FOLDER/<name>``.
 
-Then the system is shot at ``SHOTS`` times (``plan``'s ``times``), its age set to each, from one
+Then the system is shot at ``SHOTS`` times (``plan``'s ``times``; a VAT of fewer than three frames
+shows a frame more than once), its age set to each (in steps of ``plan``'s ``seek``: at most
+``SEEK`` and a quarter of the effect's frame; an effect lasts at most ``MAX_SECONDS``), from one
 view (``VIEW``) with an orthographic camera framing it (``plan``'s ``framing``), under a lighting
 preset, as ``gym.run`` shoots: the VAT's also as a mask (its instance's ``Mask`` at 1: unlit
 white on black). Inside Blender, with the file the VAT came from open, each mask is compared with
 Blender's drawing of ``agent.vfx.decode_vat``'s positions at the same frame: the silhouettes' IoU
 must be at least ``VAT_IOU``.
 
-The checks: ``built`` (a system, and no error in Unreal); ``compiled`` (Niagara compiled every
-script, with no error); ``emitter`` (one, by the kind's name, enabled); ``renderer`` (one, of the
-kind's class); for a VAT ``mesh`` and ``material`` (the renderer draws the imported mesh with the
-instance) and ``parameters`` (the instance's parent, values and textures as planned); for a
-flipbook ``material`` and ``parameters`` likewise and ``sub_images`` (the renderer's grid, the
-sheet's columns and rows); for a trail ``points`` (each of its three arrays holds every point);
+The checks: ``built`` (a system of the planned kind, named and placed as planned, and no error in
+Unreal); ``readback`` (Unreal read the system back with no error); ``compiled`` (Niagara compiled
+the system's scripts, at least one, up to date, with no error); ``emitter`` (one, by the kind's
+name, enabled); ``renderer`` (one, of the kind's class); for a VAT ``mesh`` and ``material`` (the
+renderer draws the imported mesh, by the plan's name, with the instance, by its name, in the
+mesh's folder), ``parameters`` (the instance's parent, values and textures as planned) and
+``bounds`` (the emitter's bounds fixed to the planned box); for a flipbook ``material`` (in the
+plan's folder) and ``parameters`` likewise and ``sub_images`` (the renderer's grid, the sheet's
+columns and rows); for a trail ``points`` (each of its three arrays holds every point);
 ``inputs`` (every module input the plan sets reads back as planned: a value's fields, an enum's
 entry, a dynamic input's script, a data interface's arrays; an input that cannot be read back,
 such as an HLSL expression, fails); ``shots`` (one a time) and ``shot.<i>`` (each lit shot draws at least ``MIN_COVERED`` pixels:
 pixels whose lightness is more than ``LIT_LEVEL`` from the background's, the median of the shot's
-border, since the stage's empty background is a grey, not black);
-and inside Blender a VAT's ``silhouette.<i>``.
+border, since the stage's empty background is a grey, not black); a VAT's ``mask.<i>`` (each
+mask shot draws at least ``MIN_COVERED`` pixels too); and inside Blender a VAT's ``silhouette.<i>``.
 
 ``build`` holds the GPU (``agent_labels.gpu.lock("unreal")``) for the run, first asking the critic
 worker to unload its models, as ``gym.run`` does. Unreal runs as ``ue.run_script`` runs it:
@@ -71,6 +79,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import shutil
 import struct
@@ -93,8 +102,9 @@ import roundtrip  # beside this file
 import ue  # beside this file
 from agent_labels import gpu  # scripts/modules
 
-__all__ = ("FLIPBOOK_MASTER", "FX_FILE", "FX_FOLDER", "FX_FORMAT", "KINDS", "MIN_COVERED", "RIBBON_MATERIAL", "SHOTS",
-           "SPRITE_SIZE", "TEMPLATES", "VAT_IOU", "VAT_MASTER", "VIEW", "build", "evaluate", "plan")
+__all__ = ("FLIPBOOK_MASTER", "FX_FILE", "FX_FOLDER", "FX_FORMAT", "KINDS", "MAX_SECONDS", "MIN_COVERED",
+           "RIBBON_MATERIAL", "SEEK", "SHOTS", "SPRITE_SIZE", "TEMPLATES", "VAT_IOU", "VAT_MASTER", "VIEW", "build",
+           "evaluate", "plan")
 
 #: What ``build`` makes.
 KINDS = ("VAT", "FLIPBOOK", "TRAIL")
@@ -128,6 +138,16 @@ _ARRAYS = "/Niagara/DynamicInputs/Arrays/"
 _EXEC_INDEX = "/Niagara/DynamicInputs/Execution/ReturnExecIndex.ReturnExecIndex"
 #: Times each system is shot at.
 SHOTS = 3
+#: The longest step, in seconds, ``fx_ue.py`` advances a system by on its way to a shot's time: the
+#: plan's ``seek`` is this, or a quarter of the effect's frame when that is shorter, so a particle
+#: born at a loop's start is the age its time says.
+SEEK = 1.0 / 240.0
+#: The longest effect ``plan`` takes, in seconds: each shot advances its system to its time step by step.
+MAX_SECONDS = 60.0
+#: ``ReadFxSystem``'s compile states of a system Niagara compiled.
+_COMPILED = ("UpToDate", "UpToDateWithWarnings", "ComputeUpToDateWithWarnings")
+#: What Unreal turns to "_" in the name of an asset it imports from a file (its file's name).
+_UNSAFE = re.compile(r"""[ "',/.:|&!~\n\r\t@#(){}\[\]=;^%$`]""")
 #: A VAT's silhouette in Unreal against Blender's ``decode_vat`` at the same frame: the least IoU.
 VAT_IOU = 0.9
 #: A flipbook's sprite, cm a side.
@@ -230,6 +250,24 @@ def _point(value: object, what: str) -> F64:
     return _matrix([value], 1, what)[0]
 
 
+def _seek(seconds: float, fps: float, what: str) -> float:
+    """The plan's ``seek`` for an effect of ``seconds`` at ``fps`` frames a second (``SEEK``),
+    refused (naming ``what``) when the effect is longer than ``MAX_SECONDS``."""
+    if seconds > MAX_SECONDS:
+        raise ValueError(f"manifest: {what} lasts {seconds:.6g} s, over MAX_SECONDS ({MAX_SECONDS:g} s): each shot "
+                         "advances its system to its time step by step")
+    return min(SEEK, 0.25 / fps)
+
+
+def _xyz(values: F64) -> dict[str, float]:
+    return {"X": float(values[0]), "Y": float(values[1]), "Z": float(values[2])}
+
+
+def _asset(path: str) -> str:
+    """An object path's asset name (``/Game/Fx/NS_A.NS_A``: ``NS_A``)."""
+    return path.rsplit("/", 1)[-1].split(".")[0]
+
+
 def _sphere(low: F64, high: F64) -> dict[str, Any]:
     """The sphere round a box, as ``gym.framing`` frames one: its centre and half its diagonal."""
     return {"centre": [float(v) for v in (low + high) * 0.5], "radius": max(float(np.linalg.norm(high - low)) * 0.5, 1e-6)}
@@ -296,13 +334,20 @@ def _vat_plan(path: Path, manifest: Mapping[str, Any]) -> dict[str, Any]:
              if mesh.get("bounds")]
     if not boxes:
         raise ValueError(f"manifest: {path}'s mesh lists no bounds to frame")
+    mesh_files = [str(_mapping(item).get("path") or "") for item in _list(manifest.get("files"))
+                  if _mapping(item).get("role") == "mesh"]
+    if not mesh_files or not mesh_files[0]:
+        raise ValueError(f"manifest: {path} lists no mesh file (its path) for the import script to make the static "
+                         "mesh from")
     rest_low = np.min([box[0] for box in boxes], axis=0)
     rest_high = np.max([box[1] for box in boxes], axis=0)
     corners = np.array([[reach[i][0], reach[j][1], reach[k][2]] for i in (0, 1) for j in (0, 1) for k in (0, 1)])
     moved = corners @ offsets.T
+    low, high = rest_low + moved.min(axis=0), rest_high + moved.max(axis=0)
     name = str(manifest.get("name") or path.parent.name)
     seconds = frames / fps
-    shot = sorted({0, frames // 2, frames - 1})
+    seek = _seek(seconds, fps, what)
+    shot = [0, frames // 2, frames - 1]  # fewer than three frames: a frame shown more than once
     emitter = EMITTERS["VAT"]
     update = ("EmitterUpdateScript", "EmitterState")
     edits = [*_start("VAT"),
@@ -311,6 +356,11 @@ def _vat_plan(path: Path, manifest: Mapping[str, Any]) -> dict[str, Any]:
              # as a placed system plays on its own (and Once went inactive while an age was sought).
              _input(emitter, *update, ["Loop Behavior"], value="Infinite"),
              _input(emitter, *update, ["Loop Duration"], value={"Value": seconds}),
+             # Bounds fixed to the box the VAT reaches: Unreal's own come from the mesh at rest, and
+             # would cull it as the offsets carry it out of them.
+             {"op": "emitter", "emitter": emitter,
+              "properties": {"CalculateBoundsMode": "Fixed",
+                             "FixedBounds": {"Min": _xyz(low), "Max": _xyz(high), "IsValid": True}}},
              {"op": "remove_renderer", "emitter": emitter, "index": 0},
              {"op": "add_renderer", "emitter": emitter, "class": RENDERERS["VAT"]},
              # The material override is gated by bOverrideMaterials: Unreal sets a gated property only
@@ -322,8 +372,11 @@ def _vat_plan(path: Path, manifest: Mapping[str, Any]) -> dict[str, Any]:
     vectors = {f"{prefix}{axis}": [*(float(v) for v in matrix[row]), 0.0]
                for prefix, matrix in (("Offset", offsets), ("Normal", normals)) for row, axis in enumerate("XYZ")}
     return {"name": name, "folder": None, "frames": shot, "times": [(f + 0.5) / fps for f in shot],
-            "seconds": seconds, "fps": fps, "edits": edits,
-            "framing": _sphere(rest_low + moved.min(axis=0), rest_high + moved.max(axis=0)),
+            "seconds": seconds, "fps": fps, "seek": seek, "edits": edits,
+            # The import's static mesh: its meshes combined, named after the file (as Unreal names it).
+            "mesh": _UNSAFE.sub("_", Path(mesh_files[0]).stem),
+            "bounds": {"min": [float(v) for v in low], "max": [float(v) for v in high]},
+            "framing": _sphere(low, high),
             "import": {"script": str(script), "manifest": str(path)},
             "material": {"parent": VAT_MASTER, "name": f"MI_{name}_VAT",
                          "scalars": {"FrameCount": frames, "Height": height, "RowsPerFrame": rows, "VATUV": channel,
@@ -340,7 +393,7 @@ def _flipbook_plan(path: Path, data: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(f"manifest: {what}'s sheet {image!r} is not beside it")
     columns, rows = _count(data, "columns", what), _count(data, "rows", what)
     seconds = _positive(data, "seconds", what)
-    _ = _positive(data, "fps", what)
+    seek = _seek(seconds, _positive(data, "fps", what), what)
     emitter = EMITTERS["FLIPBOOK"]
     spawn = ("ParticleSpawnScript", "InitializeParticle")
     edits = [*_start("FLIPBOOK"),
@@ -351,7 +404,7 @@ def _flipbook_plan(path: Path, data: Mapping[str, Any]) -> dict[str, Any]:
               "properties": {"Material": {"refPath": "@MATERIAL@"}, "SubImageSize": {"X": columns, "Y": rows},
                              "bSubImageBlend": False}}]
     name = Path(image).stem
-    return {"name": name, "folder": None, "columns": columns, "rows": rows, "seconds": seconds,
+    return {"name": name, "folder": None, "columns": columns, "rows": rows, "seconds": seconds, "seek": seek,
             "times": [seconds * (k + 0.5) / SHOTS for k in range(SHOTS)], "edits": edits,
             "framing": {"centre": [0.0, 0.0, 0.0], "radius": SPRITE_SIZE / math.sqrt(2.0)},
             "material": {"parent": FLIPBOOK_MASTER, "name": "", "scalars": {}, "vectors": {},
@@ -378,6 +431,7 @@ def _trail_plan(path: Path, data: Mapping[str, Any]) -> dict[str, Any]:
     centres = (base + tip) * 0.5
     count = len(bases)
     seconds = count / fps
+    seek = _seek(seconds, fps, f"the trail {path.name}")
     emitter = EMITTERS["TRAIL"]
     update = ("EmitterUpdateScript", "EmitterState")
     spawn = ("ParticleSpawnScript", "InitializeParticle")
@@ -413,7 +467,7 @@ def _trail_plan(path: Path, data: Mapping[str, Any]) -> dict[str, Any]:
     stem = path.name.removesuffix(".json").removesuffix(".trail")
     points = np.concatenate([base, tip])
     times = [seconds * (k + 0.5) / SHOTS for k in range(SHOTS)]
-    return {"name": stem, "folder": None, "points": count, "seconds": seconds, "fps": fps, "times": times,
+    return {"name": stem, "folder": None, "points": count, "seconds": seconds, "fps": fps, "seek": seek, "times": times,
             "edits": edits, "framing": _sphere(points.min(axis=0), points.max(axis=0)), "material": None}
 
 
@@ -431,14 +485,16 @@ def plan(kind: str, manifest: str | Path, *, name: str | None = None) -> dict[st
         ``template``, ``renderer`` (its class), ``edits`` (``UAgentFxLibrary.EditFxSystem``'s
         operations; ``@MESH@`` and ``@MATERIAL@`` stand for what Unreal makes), ``material``
         (the instance: ``parent``, ``name``, ``scalars``, ``vectors`` and ``textures``, each
-        ``file``, ``asset`` and ``vat`` (a VAT's float texture); None for a trail), ``seconds`` (the system's length), ``times`` (the shots'),
-        ``framing`` (``centre`` and ``radius``) and ``view`` (``view``, ``direction`` and ``up`` in
-        Unreal's axes); a VAT's ``import`` (``script`` and ``manifest``), ``frames`` (the frame
-        each time shows) and ``fps``; a flipbook's ``columns`` and ``rows``; a trail's ``points``
-        and ``fps``.
+        ``file``, ``asset`` and ``vat`` (a VAT's float texture); None for a trail), ``seconds`` (the
+        system's length), ``seek`` (the longest step ``fx_ue.py`` advances the system by: ``SEEK``),
+        ``times`` (the shots'), ``framing`` (``centre`` and ``radius``) and ``view`` (``view``,
+        ``direction`` and ``up`` in Unreal's axes); a VAT's ``import`` (``script`` and
+        ``manifest``), ``mesh`` (the name of the static mesh its import makes), ``bounds`` (``min``
+        and ``max``: the emitter's fixed bounds), ``frames`` (the frame each time shows) and
+        ``fps``; a flipbook's ``columns`` and ``rows``; a trail's ``points`` and ``fps``.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For an unknown kind, a file that is not the kind's (naming what it lacks),
-        or a name that is no asset's.
+        an effect longer than ``MAX_SECONDS``, or a name that is no asset's.
     """
     if not isinstance(cast(object, kind), str):
         raise TypeError(f"kind must be a string, not {type(kind).__name__}")
@@ -582,7 +638,11 @@ def _material_checks(record: Mapping[str, Any], planned: Mapping[str, Any], draw
     made = _mapping(record.get("material"))
     spec = _mapping(planned.get("material"))
     path = str(made.get("path") or "")
-    found: list[dict[str, Any]] = [_check("material", drawn, path, bool(path) and drawn == path)]
+    # A VAT's instance is made in its mesh's folder (the import script's), the others' in the plan's.
+    folder = planned.get("folder") or str(record.get("mesh") or "").rsplit("/", 1)[0]
+    placed = _asset(path) == spec.get("name") and path.startswith(f"{folder}/")
+    found: list[dict[str, Any]] = [_check("material", drawn, f"{folder}/{spec.get('name')}",
+                                          bool(path) and drawn == path and placed)]
     wrong: list[str] = []
     if made.get("parent") != spec.get("parent") and str(made.get("parent", "")).split(".")[0] != spec.get("parent"):
         wrong.append(f"parent {made.get('parent')}")
@@ -603,6 +663,19 @@ def _material_checks(record: Mapping[str, Any], planned: Mapping[str, Any], draw
     return found
 
 
+def _bounds_check(planned: Mapping[str, Any], emitter: Mapping[str, Any]) -> dict[str, Any]:
+    """A VAT emitter's bounds fixed to the planned box (the emitter's own properties, read back)."""
+    properties = _mapping(emitter.get("properties"))
+    mode = str(_field(properties, "CalculateBoundsMode") or "").rsplit("::", 1)[-1]
+    box = _field(properties, "FixedBounds")
+    valid = _field(box, "IsValid") is True
+    got = [[_number(_field(_field(box, end), axis)) for axis in "XYZ"] for end in ("Min", "Max")]
+    bounds = _mapping(planned.get("bounds"))
+    want = [_list(bounds.get("min")), _list(bounds.get("max"))]
+    return _check("bounds", {"mode": mode or None, "box": got if valid else None}, {"mode": "Fixed", "box": want},
+                  mode == "Fixed" and valid and _same(got, want))
+
+
 def _kind_checks(record: Mapping[str, Any], planned: Mapping[str, Any], emitter: Mapping[str, Any],
                  properties: Mapping[str, Any]) -> list[dict[str, Any]]:
     kind = planned.get("kind")
@@ -614,7 +687,9 @@ def _kind_checks(record: Mapping[str, Any], planned: Mapping[str, Any], emitter:
         if _field(properties, "bOverrideMaterials") is not True:
             drawn = ""
         want = str(record.get("mesh") or "")
-        return [_check("mesh", mesh, want, bool(want) and mesh == want), *_material_checks(record, planned, drawn)]
+        named = _asset(want) == planned.get("mesh")
+        return [_check("mesh", mesh, planned.get("mesh"), bool(want) and mesh == want and named),
+                *_material_checks(record, planned, drawn), _bounds_check(planned, emitter)]
     if kind == "FLIPBOOK":
         grid = _field(properties, "SubImageSize")
         got = [_number(_field(grid, "X")), _number(_field(grid, "Y"))]
@@ -717,11 +792,22 @@ def evaluate(record: Mapping[str, Any], planned: Mapping[str, Any]) -> dict[str,
     """
     checks: list[dict[str, Any]] = []
     error, system = str(record.get("error") or ""), str(record.get("system") or "")
-    checks.append(_check("built", system or error, "a system", bool(system) and not error))
+    kind, folder = planned.get("kind"), planned.get("folder")
+    made = system or error
+    placed = (record.get("kind") == kind and _asset(system) == planned.get("system")
+              and (folder is None or system.startswith(f"{folder}/")))
+    checks.append(_check("built", made if record.get("kind") == kind else f"a {record.get('kind')}: {made}",
+                         f"{kind} {planned.get('system')}" + (f" in {folder}" if folder else ""),
+                         bool(system) and not error and placed))
     readback = _mapping(record.get("readback"))
+    unread = [str(e) for e in _list(readback.get("errors"))]
+    checks.append(_check("readback", unread or ("no error" if readback else "nothing read"), "no error",
+                         bool(readback) and not unread))
     state = _mapping(readback.get("compile"))
-    checks.append(_check("compiled", state.get("status"), "no error",
-                         record.get("compiled") is True and state.get("errors") is False))
+    scripts = _list(state.get("scripts"))
+    checks.append(_check("compiled", f"{state.get('status')}, {len(scripts)} scripts", "UpToDate, no error",
+                         record.get("compiled") is True and state.get("errors") is False
+                         and state.get("status") in _COMPILED and bool(scripts)))
     emitters = [_mapping(e) for e in _list(readback.get("emitters"))]
     names = [e.get("name") for e in emitters]
     checks.append(_check("emitter", names, [planned.get("emitter")],
@@ -739,6 +825,10 @@ def evaluate(record: Mapping[str, Any], planned: Mapping[str, Any]) -> dict[str,
         light = _light(shot.get("lit"))
         covered = 0 if light is None else _covered(light)
         checks.append(_check(f"shot.{index}", covered, MIN_COVERED, covered >= MIN_COVERED))
+    for index, shot in enumerate(shots if kind == "VAT" else []):
+        mask = _light(shot.get("mask"))
+        covered = 0 if mask is None else _covered(mask)
+        checks.append(_check(f"mask.{index}", covered, MIN_COVERED, covered >= MIN_COVERED))
     return {"passed": all(check["passed"] for check in checks), "checks": checks}
 
 
@@ -754,6 +844,35 @@ def _in_blender() -> bool:
     return True
 
 
+def _vat_mesh(manifest: Mapping[str, Any]) -> Any:
+    """The open file's mesh ``export_vat`` made (its object holds the VAT, ``agent_vat``), the one
+    the export ``manifest`` lists; RuntimeError when the open file lacks it."""
+    import bpy
+
+    names = [str(mesh.get("object")) for item in _list(manifest.get("files")) if _mapping(item).get("role") == "mesh"
+             for mesh in map(_mapping, _list(_mapping(item).get("meshes"))) if mesh.get("object")]
+    obj = bpy.data.objects.get(names[0]) if names else None
+    reference = cast(object, obj.get("agent_vat")) if obj is not None else None
+    if obj is None or not isinstance(reference, str):
+        raise RuntimeError(f"the open file lacks the VAT mesh {names[:1]} export_vat made: open the file the export "
+                           "came from")
+    return obj
+
+
+def _can_make(folder: Path) -> None:
+    """Refuses (naming ``out``) a folder that could not be made or written in: a file there or above
+    it, or a folder above it that cannot be written in. Nothing is made."""
+    if folder.exists() and not folder.is_dir():
+        raise ValueError(f"out: {folder} is a file, not a folder")
+    above = folder
+    while not above.exists():
+        above = above.parent
+    if not above.is_dir():
+        raise ValueError(f"out: {above} is a file, so no folder {folder} can be made")
+    if not os.access(above, os.W_OK | os.X_OK):
+        raise ValueError(f"out: {above} cannot be written in, so {folder} cannot be made or written")
+
+
 def _vat_drawings(manifest: Mapping[str, Any], frames: Sequence[int], planned: Mapping[str, Any]) -> list[Mask]:
     """
     Blender's silhouettes of the export's VAT mesh at each of ``frames``: its vertices where
@@ -764,14 +883,8 @@ def _vat_drawings(manifest: Mapping[str, Any], frames: Sequence[int], planned: M
     import bpy
     from agent import snapshot, vfx
 
-    names = [str(mesh.get("object")) for item in _list(manifest.get("files")) if _mapping(item).get("role") == "mesh"
-             for mesh in map(_mapping, _list(_mapping(item).get("meshes"))) if mesh.get("object")]
-    obj = bpy.data.objects.get(names[0]) if names else None
-    reference = cast(object, obj.get("agent_vat")) if obj is not None else None
-    if obj is None or not isinstance(reference, str):
-        raise RuntimeError(f"the open file lacks the VAT mesh {names[:1]} export_vat made: open the file the export "
-                           "came from")
-    positions = vfx.decode_vat(reference)
+    obj = _vat_mesh(manifest)
+    positions = vfx.decode_vat(str(obj["agent_vat"]))
     per_meter = float(_mapping(manifest.get("units")).get("per_meter", 100.0))
     framing = _mapping(planned.get("framing"))
     centre = (gym.UE_AXES.T @ np.array(framing["centre"], dtype=np.float64)) / per_meter
@@ -840,9 +953,11 @@ def build(kind: str, manifest: str | Path, *, name: str | None = None, project: 
         ``silhouettes`` (a VAT's inside Blender: per time ``time``, ``frame``, ``iou`` and
         ``passed``; else None), ``log`` (the editor's) and ``path`` (``fx.json``).
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: As ``plan``, or for an unknown lighting preset or a toon rig.
+    :raises ValueError: As ``plan``, or for an unknown lighting preset, a toon rig, or an ``out``
+        that cannot be made or written in (a file there or above it). Nothing is made then.
     :raises RuntimeError: If the engine's own Zen server is not running, the plugin does not
-        build, Unreal writes nothing back, or (a VAT inside Blender) the open file lacks its mesh.
+        build, Unreal writes nothing back, or (a VAT inside Blender, before Unreal starts) the open
+        file lacks its mesh.
     """
     planned = plan(kind, manifest, name=name)
     for label, value in (("project", project), ("out", out)):
@@ -856,7 +971,10 @@ def build(kind: str, manifest: str | Path, *, name: str | None = None, project: 
                          f"({', '.join(name for name in gym.lighting_presets() if gym.lighting_preset(name)['key']['rotation'] is None)})")
     source = Path(str(planned["source"]))
     folder = Path(out).expanduser().resolve() if out is not None else source.parent / "fx" / str(planned["name"])
+    _can_make(folder)
     compare = planned["kind"] == "VAT" and _in_blender()
+    if compare:
+        _ = _vat_mesh(_load(source)[1])  # the silhouettes need it after the run: refused before it
     scratch = Path(tempfile.mkdtemp(prefix="agent_fx_"))
     try:
         spec, listing, shot_folder = scratch / "spec.json", scratch / "fx_ue.json", scratch / "shots"

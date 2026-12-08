@@ -19,22 +19,24 @@ for the PNGs); ``size`` (pixels a side); ``lighting`` (the preset, JSON, as
 compile).
 
 The masters (``build_toon_master.py``) are built first when the plan's master is missing. A VAT's
-export is imported with its own script; its mesh is rebuilt with full-precision UVs (its index
-channel addresses texels: half floats cannot past about a thousand of them). Textures are
-imported as the plan says: a VAT's EXRs unfiltered, uncompressed float, no mips, never streamed;
-a flipbook's sheet sRGB with no mips. ``NS_<name>`` is made afresh each run, on editor ticks
+export is imported with its own script; its mesh (the plan's ``mesh``, by name) is rebuilt with
+full-precision UVs (its index channel addresses texels: half floats cannot past about a thousand
+of them). Textures are imported as the plan says: a VAT's EXRs unfiltered, uncompressed float (half
+float, said in the log, where Unreal has no full float), no mips, never streamed; a flipbook's
+sheet sRGB with no mips. ``NS_<name>`` is made afresh each run, on editor ticks
 after the script returns: the last one is deleted first, before any Niagara editing in the run,
 then the plan's edits make the system from nothing (``@MESH@`` and ``@MATERIAL@`` stand for the
 mesh's and the instance's object paths), and it is saved once it compiles with no error; a failed
 build is not saved, so it leaves no ``NS_<name>``. Unreal decides the order: an asset deleted within
 the script's own call, or just after it loads, keeps its file and its registry entry, so its name
-stays taken (``Afresh``); and a saved system edited again in place compiles, but its component
+stays taken (``Afresh``); and whatever ending a run raises, the record is written and the editor
+let quit; and a saved system edited again in place compiles, but its component
 stays inactive and draws nothing.
 
 The level's directional lights are replaced by the preset's sun, and an unbound post-process
 volume holds its settings, as the gym stages. For each shot a fresh component of the system is
-placed at the origin, advanced to the shot's time in steps of ``SEEK`` seconds and paused there
-(``Poser``). The system is posed once before the wait, so Niagara precaches its pipeline states
+placed at the origin, advanced to the shot's time in steps of the plan's ``seek`` seconds and
+paused there (``Poser``). The system is posed once before the wait, so Niagara precaches its pipeline states
 (PSOs) while the shaders compile: until they compile, a component of it gets no scene proxy and
 draws nothing (a flipbook's first shot, posed only after the wait, once drew nothing). Seeking one
 component to each time (its age update mode ``DESIRED_AGE``) did not put
@@ -46,6 +48,7 @@ The camera is orthographic, on the view's direction at twice the radius from the
 
 # pyright: basic
 
+import contextlib
 import json
 import os
 import time
@@ -55,8 +58,8 @@ import unreal
 
 HERE = Path(__file__).resolve().parent
 #: Seconds from loading the last ``NS_<name>`` to deleting it (deleted within the script's own call
-#: or just after it loads, its file and registry entry stay), from deleting it to looking again, and
-#: the most in all.
+#: or just after it loads, its file and registry entry stay; with no last one, nothing waits), from
+#: deleting it to looking again, and the most in all.
 FREE_DELAY = 5.0
 FREE_RETRY = 1.0
 FREE_TIMEOUT = 60.0
@@ -70,9 +73,6 @@ MASK_WAIT = 3.0
 SETTLE = 1.0
 #: Seconds a written file must keep its size before it counts as done.
 STEADY = 0.5
-#: Seconds per step when a system is advanced to an age: well under half a frame of any frame rate the
-#: effects use, so a particle born at a loop's start is the age its time says.
-SEEK = 1.0 / 240.0
 
 
 def report(**values):
@@ -91,7 +91,7 @@ def needed(name):
     return value
 
 
-# run_file and find_mesh are gym_ue.py's (roundtrip_ue.py's): those files run when loaded.
+# run_file is gym_ue.py's (roundtrip_ue.py's): those files run when loaded.
 def run_file(path):
     """Run a Python file as the editor's console would; its globals."""
     namespace = {"__file__": str(path), "__name__": "__agent_import__"}
@@ -99,12 +99,16 @@ def run_file(path):
     return namespace
 
 
-def find_mesh(destination):
-    for path in unreal.EditorAssetLibrary.list_assets(destination, recursive=False):
-        asset = unreal.load_asset(path)
-        if isinstance(asset, unreal.StaticMesh):
-            return asset
-    raise RuntimeError(f"no StaticMesh in {destination}")
+def find_mesh(destination, name):
+    """The static mesh ``<destination>/<name>`` the import made (the plan's ``mesh``: named after
+    the export's FBX file), not just the folder's first."""
+    path = f"{destination}/{name}"
+    asset = unreal.load_asset(path) if unreal.EditorAssetLibrary.does_asset_exist(path) else None
+    if not isinstance(asset, unreal.StaticMesh):
+        held = [found.rsplit("/", 1)[-1].split(".")[0]
+                for found in unreal.EditorAssetLibrary.list_assets(destination, recursive=False)]
+        raise RuntimeError(f"no StaticMesh {name} in {destination} (it holds {', '.join(held) or 'nothing'})")  # noqa: TRY004 (Unreal's state, not an argument)
+    return asset
 
 
 def write(out, record):
@@ -140,6 +144,17 @@ def full_precision_uvs(mesh):
     save(mesh)
 
 
+def hdr_compression():
+    """A VAT texture's compression: full float (``TC_HDR_F32``) where this Unreal has it, else half
+    float (``TC_HDR``), said in the log (a half float holds the offsets more coarsely)."""
+    settings = unreal.TextureCompressionSettings
+    if hasattr(settings, "TC_HDR_F32"):
+        return settings.TC_HDR_F32
+    unreal.log_warning("fx: this Unreal has no TC_HDR_F32, so the VAT's textures are half float (TC_HDR): its "
+                       "offsets are held more coarsely")
+    return settings.TC_HDR
+
+
 def texture(spec, folder):
     """``spec``'s file imported as ``<folder>/<asset>``: a VAT's float texture read texel by texel, or
     a flipbook's sRGB sheet; no mips either way."""
@@ -157,8 +172,7 @@ def texture(spec, folder):
         raise RuntimeError(f"Unreal did not import {spec['file']} as a texture at {path}")  # noqa: TRY004 (Unreal failed, not the caller)
     made.set_editor_property("mip_gen_settings", unreal.TextureMipGenSettings.TMGS_NO_MIPMAPS)
     if spec["vat"]:
-        settings = unreal.TextureCompressionSettings
-        made.set_editor_property("compression_settings", getattr(settings, "TC_HDR_F32", settings.TC_HDR))
+        made.set_editor_property("compression_settings", hdr_compression())
         made.set_editor_property("srgb", False)
         made.set_editor_property("filter", unreal.TextureFilter.TF_NEAREST)
         made.set_editor_property("never_stream", True)
@@ -269,17 +283,19 @@ class Afresh:
     """``NS_<name>`` made afresh on editor ticks. The last one is loaded when the script runs and
     deleted ``FREE_DELAY`` seconds later, once the script has returned (an asset deleted within the
     script's own call, or just after it loads, keeps its file and registry entry, so its name stays
-    taken); if Unreal still holds its name, it is loaded and deleted again so, until
-    ``FREE_TIMEOUT``. Then ``make_system``, and if it built, ``then(system)``, its result kept. The
-    record gets what ``make_system`` reports, or the error, written and the editor let quit when
-    there is nothing to shoot."""
+    taken), or with no last one at once; if Unreal still holds its name, garbage is collected, and
+    if it still does, the system is loaded and deleted again so, until ``FREE_TIMEOUT``. Then
+    ``make_system``, and if it built, ``then(system)``, its result kept. The record gets what
+    ``make_system`` reports, or the error, written and the editor let quit when there is nothing to
+    shoot."""
 
     def __init__(self, spec, folder, tokens, then, record, out):
         self.spec, self.folder, self.tokens, self.then, self.record, self.out = spec, folder, tokens, then, record, out
         self.target = f"{folder}/{spec['system']}"
         self.last = self.load() if unreal.EditorAssetLibrary.does_asset_exist(self.target) else None
         now = time.monotonic()
-        self.next_at, self.until, self.result = now + FREE_DELAY, now + FREE_TIMEOUT, None
+        self.next_at = now + FREE_DELAY if self.last is not None else now
+        self.until, self.result = now + FREE_TIMEOUT, None
         unreal.EditorPythonScripting.set_keep_python_script_alive(True)
         self.handle = unreal.register_slate_post_tick_callback(self.tick)
 
@@ -292,22 +308,32 @@ class Afresh:
         return last
 
     def tick(self, _delta):
+        if self.handle is None:  # ended or handed on: a tick Unreal has not let go of yet
+            return
         try:
             self.step()
         except Exception as ex:  # noqa: BLE001 (a tick that raises must still write the record and quit)
             self.end(f"{type(ex).__name__}: {ex}")
 
     def end(self, error):
-        unreal.unregister_slate_post_tick_callback(self.handle)
-        if error:
-            self.record.update(system="", error=error)
-        finish(self.out, self.record)
-        unreal.EditorPythonScripting.set_keep_python_script_alive(False)
+        """The record written (with ``error``, if any), the tick unregistered and the editor let
+        quit, each whatever the one before raised."""
+        handle, self.handle = self.handle, None
+        with contextlib.ExitStack() as last:
+            last.callback(unreal.EditorPythonScripting.set_keep_python_script_alive, False)
+            if handle is not None:
+                last.callback(unreal.unregister_slate_post_tick_callback, handle)
+            if error:
+                self.record.update(system="", error=error)
+            finish(self.out, self.record)
 
     def step(self):
         now = time.monotonic()
         if now < self.next_at:
             return
+        if self.last is None and not gone(self.target):
+            # Deleted, still held: Unreal may let go of it only at the next collection.
+            unreal.SystemLibrary.collect_garbage()
         if not gone(self.target):
             if now > self.until:
                 raise RuntimeError(f"Unreal still held {self.target} {FREE_TIMEOUT:.0f} s after deleting it")
@@ -323,7 +349,8 @@ class Afresh:
         if system is None:
             self.end("")
             return
-        unreal.unregister_slate_post_tick_callback(self.handle)
+        handle, self.handle = self.handle, None
+        unreal.unregister_slate_post_tick_callback(handle)
         self.result = self.then(system)
 
 
@@ -352,11 +379,11 @@ def stage(preset):
 
 class Poser:
     """Puts ``system`` at the origin at an age: each call a fresh actor (the last one removed),
-    activated, advanced to the age in steps of ``SEEK`` seconds and paused there, so it draws
-    that age until the next call."""
+    activated, advanced to the age in steps of ``seek`` seconds (the plan's) and paused there, so
+    it draws that age until the next call."""
 
-    def __init__(self, system):
-        self.system, self.shown = system, None
+    def __init__(self, system, seek):
+        self.system, self.seek, self.shown = system, seek, None
         self.actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
 
     def __call__(self, age):
@@ -369,7 +396,7 @@ class Poser:
             raise RuntimeError(f"no Niagara component on the actor of {self.system.get_path_name()}")
         component.set_age_update_mode(unreal.NiagaraAgeUpdateMode.TICK_DELTA_TIME)
         component.activate(True)
-        component.advance_simulation_by_time(float(age), SEEK)
+        component.advance_simulation_by_time(float(age), self.seek)
         component.set_paused(True)
 
 
@@ -410,6 +437,8 @@ class Shots:
         self.handle = unreal.register_slate_post_tick_callback(self.tick)
 
     def tick(self, _delta):
+        if self.handle is None:  # done: a tick Unreal has not let go of yet
+            return
         try:
             self.step()
         except Exception as ex:  # noqa: BLE001 (a tick that raises must still write the record and quit)
@@ -459,13 +488,19 @@ class Shots:
             raise RuntimeError(f"no offscreen device: {shot['file'].name} was not written in {SHOT_TIMEOUT:.0f} s")
 
     def done(self, error):
-        unreal.unregister_slate_post_tick_callback(self.handle)
-        if self.masking:
-            self.mask(0.0)
-        shots = [] if error else [{"time": at, "lit": self.files[("lit", index)],
-                                   "mask": self.files.get(("mask", index))} for index, at in enumerate(self.times)]
-        finish(self.out, {**self.record, "shots": shots, "error": error})
-        unreal.EditorPythonScripting.set_keep_python_script_alive(False)
+        """The mask taken off, the record written (its shots; none on an ``error``), the tick
+        unregistered and the editor let quit, each whatever the one before raised."""
+        handle, self.handle = self.handle, None
+        with contextlib.ExitStack() as last:
+            last.callback(unreal.EditorPythonScripting.set_keep_python_script_alive, False)
+            if handle is not None:
+                last.callback(unreal.unregister_slate_post_tick_callback, handle)
+            shots = [] if error else [{"time": at, "lit": self.files.get(("lit", index)),
+                                       "mask": self.files.get(("mask", index))} for index, at in enumerate(self.times)]
+            last.callback(finish, self.out, {**self.record, "shots": shots, "error": error})
+            if self.masking:
+                self.masking = False
+                self.mask(0.0)
 
 
 def finish(out, record):
@@ -488,7 +523,7 @@ def main(out):
     if spec["kind"] == "VAT":
         namespace = run_file(spec["import"]["script"])
         folder = namespace["DESTINATION"]
-        mesh = find_mesh(folder)
+        mesh = find_mesh(folder, spec["mesh"])
         full_precision_uvs(mesh)
         record["mesh"] = tokens["@MESH@"] = mesh.get_path_name()
     else:
@@ -501,7 +536,7 @@ def main(out):
 
     def shoot(system):
         stage(preset)
-        pose = Poser(system)
+        pose = Poser(system, float(spec["seek"]))
         framing = spec["framing"]
         lens = camera(spec["view"], _vector(framing["centre"]), float(framing["radius"]))
         return Shots(pose, lens, spec["times"], made if spec["kind"] == "VAT" else None, record,

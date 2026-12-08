@@ -21,6 +21,7 @@ import types
 import unittest
 import urllib.request
 import zlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast, override
 from unittest import mock
@@ -88,7 +89,7 @@ def vat_export(folder: Path, name: str = "Flag", **changes: Any) -> Path:
         "format": "agent.export/1", "target": "UE5", "name": stem, "kind": "static", "script": f"import_{name}.py",
         "fps": 24.0, "units": {"per_meter": 100.0},
         "axes": {"front": [0.0, 1.0, 0.0], "up": [0.0, 0.0, 1.0]},
-        "files": [{"role": "mesh", "file": f"{stem}.fbx",
+        "files": [{"role": "mesh", "path": f"{stem}.fbx",
                    "meshes": [{"object": stem, "bounds": [[-50.0, -10.0, 0.0], [50.0, 10.0, 100.0]]}]}],
         "vat": {"file": f"{stem}.vat.json", "position": vat["position"], "normal": vat["normal"]}, **changes}
     path = where / "manifest.json"
@@ -192,11 +193,22 @@ def record(planned: dict[str, Any], folder: Path, **changes: Any) -> dict[str, A
     elif kind == "FLIPBOOK":
         renderer["properties"] = {"Material": {"refPath": f"{material_path}.x"},
                                   "SubImageSize": {"x": planned["columns"], "y": planned["rows"]}}
+    # The emitter's own properties as 5.9 reads them: top-level names as declared, nested in camel case.
+    properties: dict[str, Any] = {"Name": emitter, "bIsEnabled": True, "CalculateBoundsMode": "Dynamic"}
+    if kind == "VAT":
+        box = planned["bounds"]
+        properties.update(CalculateBoundsMode="Fixed", FixedBounds={
+            "min": dict(zip("xyz", box["min"], strict=True)), "max": dict(zip("xyz", box["max"], strict=True)),
+            "isValid": True})
+    compiled: list[dict[str, Any]] = [
+        {"emitter": emitter, "script": script, "status": "UpToDate", "error": "", "events": []}
+        for script in ("ParticleSpawnScript", "ParticleUpdateScript")]
     readback: dict[str, Any] = {"name": planned["system"], "user": [],
                 "emitters": [{"name": emitter, "enabled": True, "sim_target": "CPU",
-                              "scripts": read_scripts(planned),
+                              "scripts": read_scripts(planned), "properties": properties,
                               "renderers": [renderer]}],
-                "compile": {"status": "UpToDate", "compiling": False, "errors": False, "warnings": False, "scripts": []},
+                "compile": {"status": "UpToDate", "compiling": False, "errors": False, "warnings": False,
+                            "scripts": compiled},
                 "errors": []}
     material = None
     if planned["material"]:
@@ -278,6 +290,42 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(renderers, [{"Meshes": [{"Mesh": {"refPath": "@MESH@"}}], "bOverrideMaterials": True},
                                      {"OverrideMaterials": [{"ExplicitMat": {"refPath": "@MATERIAL@"}}]}])
         self.assertEqual(fx.plan("VAT", str(path), name="Cape")["system"], "NS_Cape")
+        # The static mesh the import script makes: named after its FBX file (its meshes combined).
+        self.assertEqual(planned["mesh"], "Flag_VAT")
+        self.assertEqual(planned["seek"], fx.SEEK)  # 24 fps: a quarter frame is longer than SEEK
+        # The emitter's bounds fixed to the box the VAT reaches (the framing's), so Unreal never
+        # culls the mesh as the offsets carry it past its rest bounds.
+        self.assertEqual(planned["bounds"], {"min": [-60.0, -30.0, 0.0], "max": [60.0, 30.0, 150.0]})
+        fixed = [e for e in planned["edits"] if e["op"] == "emitter"]
+        self.assertEqual(fixed, [{"op": "emitter", "emitter": "VAT", "properties": {
+            "CalculateBoundsMode": "Fixed", "FixedBounds": {"Min": {"X": -60.0, "Y": -30.0, "Z": 0.0},
+                                                            "Max": {"X": 60.0, "Y": 30.0, "Z": 150.0},
+                                                            "IsValid": True}}}])
+
+    def test_short_vat_is_shot_every_time(self) -> None:
+        """A VAT of one or two frames is still shot ``SHOTS`` times (a frame more than once), so a
+        good short VAT has every shot and silhouette a long one has."""
+        folder = scratch(self)
+        for frames, shown in ((1, [0, 0, 0]), (2, [0, 1, 1]), (3, [0, 1, 2])):
+            with self.subTest(frames=frames):
+                path = vat_export(folder, f"Short{frames}",
+                                  vat_changes={"frame_count": frames, "height": frames, "frame_end": frames})
+                planned = fx.plan("VAT", str(path))
+                self.assertEqual(planned["frames"], shown)
+                self.assertEqual(len(planned["times"]), fx.SHOTS)
+
+    def test_seek_follows_the_frame_rate(self) -> None:
+        """Each kind is advanced to a shot's time in steps of at most ``SEEK``, and at most a
+        quarter of its frame: a fast effect's shot is not a frame off."""
+        folder = scratch(self)
+        cases = [("VAT", vat_export(folder, "Fast", vat_changes={"fps": 120.0}), 0.25 / 120.0),
+                 ("VAT", vat_export(folder), fx.SEEK),
+                 ("FLIPBOOK", flipbook_file(folder / "flip", fps=200.0, seconds=0.5), 0.25 / 200.0),
+                 ("FLIPBOOK", flipbook_file(folder / "flip24"), fx.SEEK),
+                 ("TRAIL", trail_file(folder / "trail", fps=240.0), 0.25 / 240.0)]
+        for kind, path, seek in cases:
+            with self.subTest(kind=kind, path=path.name):
+                self.assertAlmostEqual(fx.plan(kind, str(path))["seek"], seek)
 
     def test_flipbook_plan(self) -> None:
         folder = scratch(self)
@@ -391,6 +439,14 @@ class PlanTest(unittest.TestCase):
             (("TRAIL", str(trail_file(folder / "t5", fps=0))), {}, ValueError, "fps"),
             (("TRAIL", str(trail_file(folder / "t6", base=[[0.0, 0.0, "x"]] * TRAIL_POINTS))), {}, ValueError, "base"),
             (("TRAIL", str(trail)), {"name": 5}, TypeError, "name"),
+            # Longer than MAX_SECONDS: each shot advances the system to its time step by step.
+            (("VAT", str(vat_export(folder, "Long", vat_changes={"fps": 0.05}))), {}, ValueError, "MAX_SECONDS"),
+            (("FLIPBOOK", str(flipbook_file(folder / "f5", seconds=fx.MAX_SECONDS + 1.0))), {}, ValueError,
+             "MAX_SECONDS"),
+            (("TRAIL", str(trail_file(folder / "t7", fps=0.05))), {}, ValueError, "MAX_SECONDS"),
+            (("VAT", str(vat_export(folder, "Meshless", files=[{"role": "mesh", "meshes": [
+                {"object": "Meshless_VAT", "bounds": [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]}]}]))), {}, ValueError,
+             "mesh file"),
             (("TRAIL", str(trail)), {"name": "a/b"}, ValueError, "name"),
         ]
         for (kind, path), kwargs, error, words in cases:
@@ -416,8 +472,11 @@ class EvaluateTest(unittest.TestCase):
                 self.assertEqual(failed(report), [])
                 self.assertIs(report["passed"], True)
                 names = [check["name"] for check in report["checks"]]
-                for name in ("built", "compiled", "emitter", "renderer", "inputs", "shot.0", "shot.1", "shot.2"):
+                for name in ("built", "readback", "compiled", "emitter", "renderer", "inputs", "shot.0", "shot.1",
+                             "shot.2"):
                     self.assertIn(name, names)
+                for name in ("bounds", "mask.0", "mask.1", "mask.2"):
+                    self.assertEqual(name in names, kind == "VAT", name)
                 self.assertIn({"VAT": "parameters", "FLIPBOOK": "sub_images", "TRAIL": "points"}[kind], names)
 
     def test_faults_fail(self) -> None:
@@ -484,6 +543,57 @@ class EvaluateTest(unittest.TestCase):
         self.assertIn("built", failed(report))
 
 
+    def test_the_record_is_checked_against_the_plan(self) -> None:
+        """Each is a failed check: a compile Unreal did not finish (no error, but not up to date) or
+        that compiled no script; an error reading the system back; a record of another kind, or a
+        system named or placed otherwise; a mesh or an instance of another name (the renderer
+        drawing the record's own is not enough); a VAT mask that draws nothing; a VAT emitter whose
+        bounds are not fixed to the planned box."""
+        vat, trail, flip = self.plans["VAT"], self.plans["TRAIL"], self.plans["FLIPBOOK"]
+        bad = record(vat, self.folder)
+        bad["readback"]["compile"]["status"] = "Dirty"
+        self.assertEqual(failed(fx.evaluate(bad, vat)), ["compiled"])
+        bad = record(vat, self.folder)
+        bad["readback"]["compile"]["scripts"] = []
+        self.assertEqual(failed(fx.evaluate(bad, vat)), ["compiled"])
+        bad = record(trail, self.folder)
+        bad["readback"]["errors"] = ["Emitter with ID 'x' not found"]
+        self.assertEqual(failed(fx.evaluate(bad, trail)), ["readback"])
+        bad = record(trail, self.folder, kind="FLIPBOOK")
+        self.assertEqual(failed(fx.evaluate(bad, trail)), ["built"])
+        bad = record(trail, self.folder, system="/Game/Fx/Slash/NS_Other.NS_Other")
+        self.assertEqual(failed(fx.evaluate(bad, trail)), ["built"])
+        bad = record(trail, self.folder, system="/Game/Elsewhere/NS_Slash.NS_Slash")
+        self.assertEqual(failed(fx.evaluate(bad, trail)), ["built"])
+        bad = record(vat, self.folder, mesh="/Game/Flag/Other.Other")
+        bad["readback"]["emitters"][0]["renderers"][0]["properties"]["Meshes"][0]["mesh"]["refPath"] = bad["mesh"]
+        self.assertEqual(failed(fx.evaluate(bad, vat)), ["mesh"])
+        bad = record(flip, self.folder)
+        bad["material"]["path"] = "/Game/Fx/Burst/MI_Other.MI_Other"
+        bad["readback"]["emitters"][0]["renderers"][0]["properties"]["Material"]["refPath"] = bad["material"]["path"]
+        self.assertEqual(failed(fx.evaluate(bad, flip)), ["material"])
+        bad = record(flip, self.folder)
+        bad["material"]["path"] = "/Game/Elsewhere/MI_Burst_Flipbook.MI_Burst_Flipbook"
+        bad["readback"]["emitters"][0]["renderers"][0]["properties"]["Material"]["refPath"] = bad["material"]["path"]
+        self.assertEqual(failed(fx.evaluate(bad, flip)), ["material"])
+        bad = record(vat, self.folder)
+        bad["shots"][1]["mask"] = str(square(self.folder / "no_mask.png", lit=False))
+        self.assertEqual(failed(fx.evaluate(bad, vat)), ["mask.1"])
+        bad["shots"][1]["mask"] = None
+        self.assertEqual(failed(fx.evaluate(bad, vat)), ["mask.1"])
+        properties = record(vat, self.folder)["readback"]["emitters"][0]["properties"]
+        box = properties["FixedBounds"]
+        for change in ({"CalculateBoundsMode": "Dynamic"}, {"FixedBounds": dict(box, isValid=False)},
+                       {"FixedBounds": dict(box, max={"x": 60.0, "y": 30.0, "z": 100.0})}, {"FixedBounds": None}):
+            with self.subTest(change=change):
+                bad = record(vat, self.folder)
+                bad["readback"]["emitters"][0]["properties"].update(change)
+                self.assertEqual(failed(fx.evaluate(bad, vat)), ["bounds"])
+        bad = record(vat, self.folder)
+        del bad["readback"]["emitters"][0]["properties"]
+        self.assertEqual(failed(fx.evaluate(bad, vat)), ["bounds"])
+
+
 def no_build(_project: Path) -> None:
     """Stands in for building the plugin."""
 
@@ -509,9 +619,36 @@ class BuildRunTest(unittest.TestCase):
             for kwargs, error, words in (({"kind": "SMOKE"}, ValueError, "kind"), ({"project": 5}, TypeError, "project"),
                                          ({"out": 5}, TypeError, "out"), ({"lighting": "noon"}, ValueError, "noon"),
                                          ({"lighting": "toon_day"}, ValueError, "toon rig"),
-                                         ({"name": "a b"}, ValueError, "name")):
+                                         ({"name": "a b"}, ValueError, "name"),
+                                         ({"out": trail}, ValueError, "out: .* is a file"),
+                                         ({"out": trail / "fx"}, ValueError, "out: .* is a file")):
                 with self.subTest(words=words), self.assertRaisesRegex(error, words):
                     _ = fx.build(str(kwargs.pop("kind", "TRAIL")), str(trail), **kwargs)  # pyright: ignore[reportArgumentType]
+
+    def test_build_checks_the_open_file_before_unreal_starts(self) -> None:
+        """Inside Blender, a VAT whose mesh the open file lacks is refused before Unreal starts;
+        and the out folder is only made once Unreal has written its record."""
+        folder = scratch(self)
+        path = vat_export(folder)
+        started = AssertionError("Unreal started")
+        with (mock.patch.object(gym, "_unload_critic", side_effect=started),
+              mock.patch.object(ue, "make_project", side_effect=started),
+              mock.patch.object(ue, "run_script", side_effect=started),
+              mock.patch.object(fx, "_in_blender", lambda: True),
+              mock.patch.object(fx, "_vat_mesh", side_effect=RuntimeError("the open file lacks the VAT mesh")),
+              self.assertRaisesRegex(RuntimeError, "lacks the VAT mesh")):
+            _ = fx.build("VAT", str(path), out=folder / "fresh")
+        self.assertFalse((folder / "fresh").exists())
+
+        def nothing(_project: Path, _script: Path, **_kwargs: Any) -> ue.UERun:
+            return ue.UERun(1, folder / "editor.log", ["it crashed"], [], 1.0)
+
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(folder / "labels")}), \
+                mock.patch.object(ue, "run_script", nothing), mock.patch.object(ue, "make_project", any_project), \
+                mock.patch.object(gym, "_build", no_build), mock.patch.object(gym, "_unload_critic", no_critic), \
+                self.assertRaisesRegex(RuntimeError, "wrote nothing back"):
+            _ = fx.build("TRAIL", str(trail_file(folder / "trail")), out=folder / "fresh")
+        self.assertFalse((folder / "fresh").exists())
 
     def test_build_runs_unreal_once_under_the_gpu_lock(self) -> None:
         """``build`` runs ``fx_ue.py`` once, with a renderer, holding the GPU, on the plan; moves
@@ -567,6 +704,9 @@ class BuildRunTest(unittest.TestCase):
             _ = Path(args["out"]).write_text(json.dumps(record(planned, Path(args["shots"]))), encoding="utf-8")
             return ue.UERun(0, folder / "editor.log", [], [], 1.0)
 
+        def vat_mesh(_manifest: object) -> str:
+            return "the VAT mesh"
+
         size = 64
         good = np.zeros((size, size), dtype=np.bool_)
         good[size // 4:3 * size // 4, size // 4:3 * size // 4] = True
@@ -581,7 +721,8 @@ class BuildRunTest(unittest.TestCase):
                 mock.patch.object(ue, "run_script", fake_run), \
                 mock.patch.object(ue, "make_project", any_project), \
                 mock.patch.object(gym, "_build", no_build), mock.patch.object(gym, "_unload_critic", no_critic), \
-                mock.patch.object(fx, "_vat_drawings", fake_drawings), mock.patch.object(fx, "_in_blender", lambda: True):
+                mock.patch.object(fx, "_vat_drawings", fake_drawings), mock.patch.object(fx, "_in_blender", lambda: True), \
+                mock.patch.object(fx, "_vat_mesh", vat_mesh):
             found = fx.build("VAT", str(path), project=folder / "Project")
             self.assertIs(found["passed"], True)
             self.assertEqual([entry["iou"] for entry in found["silhouettes"]], [1.0, 1.0, 1.0])
@@ -636,6 +777,244 @@ class ShotsTest(unittest.TestCase):
             shots.step()
         self.assertEqual(posed, [0.05, 0.05])
         self.assertEqual(shot, ["lit_00.png"])
+
+
+def editor(calls: list[tuple[str, object]]) -> Any:
+    """A stand-in ``unreal`` recording, in ``calls``, the editor kept alive or let quit, ticks
+    registered and unregistered, messages and garbage collections."""
+    fake: Any = types.ModuleType("unreal")
+
+    def keep_alive(alive: bool) -> None:
+        calls.append(("alive", alive))
+
+    def on_tick(_tick: object) -> str:
+        calls.append(("register", None))
+        return "handle"
+
+    def off_tick(handle: object) -> None:
+        calls.append(("unregister", handle))
+
+    def collect() -> None:
+        calls.append(("gc", None))
+
+    fake.EditorPythonScripting = types.SimpleNamespace(set_keep_python_script_alive=keep_alive)
+    fake.register_slate_post_tick_callback = on_tick
+    fake.unregister_slate_post_tick_callback = off_tick
+    fake.SystemLibrary = types.SimpleNamespace(collect_garbage=collect)
+    def logger(kind: str) -> Callable[[object], None]:
+        def log(text: object) -> None:
+            calls.append((kind, text))
+
+        return log
+
+    fake.log, fake.log_warning, fake.log_error = logger("log"), logger("warning"), logger("error")
+    fake.NiagaraSystem = type("NiagaraSystem", (), {})
+    fake.StaticMesh = type("StaticMesh", (), {})
+    return fake
+
+
+def returning(value: object) -> Callable[..., object]:
+    """A stand-in for a function of any arguments returning ``value``."""
+
+    def call(*_args: object, **_kwargs: object) -> object:
+        return value
+
+    return call
+
+
+class FxUeTest(unittest.TestCase):
+    """``fx_ue.py``'s steps on editor ticks, with a stand-in ``unreal``."""
+
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        self.folder = scratch(self)
+
+    def test_ending_lets_the_editor_quit_whatever_raises(self) -> None:
+        """``Afresh.end`` and ``Shots.done`` let the editor quit, and unregister their tick, even
+        when writing the record, unregistering or restoring the mask raises; a tick after the end
+        does nothing."""
+        calls: list[tuple[str, object]] = []
+        fake = editor(calls)
+
+        def refuse(handle: object) -> None:
+            calls.append(("unregister", handle))
+            raise RuntimeError("no such tick")
+
+        fake.unregister_slate_post_tick_callback = refuse
+        fake.EditorAssetLibrary = types.SimpleNamespace(does_asset_exist=returning(False))
+        fx_ue = fx_ue_with(fake)
+        unwritable = str(self.folder / "missing" / "fx.json")  # its folder is missing: writing raises
+        afresh = fx_ue.Afresh({"system": "NS_X"}, "/Game/Fx/X", {}, None, {"system": "", "error": ""}, unwritable)
+        with self.assertRaises((OSError, RuntimeError)):
+            afresh.end("RuntimeError: boom")
+        self.assertIn(("unregister", "handle"), calls)
+        self.assertEqual(calls[-1], ("alive", False))
+        done = len(calls)
+        afresh.tick(0.0)
+        self.assertEqual(len(calls), done)
+
+        def no_mask(*_args: object) -> None:
+            raise RuntimeError("no Mask parameter")
+
+        calls.clear()
+        fake.unregister_slate_post_tick_callback = editor(calls).unregister_slate_post_tick_callback
+        fake.MaterialEditingLibrary = types.SimpleNamespace(set_material_instance_scalar_parameter_value=no_mask,
+                                                            update_material_instance=no_mask)
+        out = self.folder / "fx.json"
+        shots = fx_ue.Shots(returning(None), "lens", [], "instance", {"system": "S", "error": ""}, self.folder, 64,
+                            0.0, str(out))
+        shots.masking = True
+        with self.assertRaisesRegex(RuntimeError, "no Mask"):
+            shots.done("")
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["system"], "S")  # the record written
+        self.assertIn(("unregister", "handle"), calls)
+        self.assertEqual(calls[-1], ("alive", False))
+        done = len(calls)
+        shots.tick(0.0)
+        self.assertEqual(len(calls), done)
+
+    def afresh(self, fake: Any, made: list[str]) -> Any:
+        """``fx_ue.py`` on ``fake``, its ``make_system`` recording the folder it makes in."""
+        fx_ue = fx_ue_with(fake)
+
+        def make_system(_spec: object, folder: str, _tokens: object) -> tuple[dict[str, Any], None]:
+            made.append(folder)
+            return {"system": "", "error": "stopped here"}, None
+
+        fx_ue.Afresh.step.__globals__["make_system"] = make_system
+        return fx_ue
+
+    def test_a_retry_collects_garbage_before_looking_again(self) -> None:
+        """Unreal may hold a deleted system until garbage is collected again: a retry collects it
+        before looking, so the system is made then, not loaded and deleted again until the timeout."""
+        calls: list[tuple[str, object]] = []
+        fake = editor(calls)
+        system = fake.NiagaraSystem()
+        state = {"exists": True, "held": True}
+
+        def collect() -> None:
+            calls.append(("gc", None))
+            if sum(1 for call in calls if call[0] == "gc") >= 2:
+                state["held"] = False  # let go of at the second collection
+
+        def delete(path: str) -> bool:
+            calls.append(("delete", path))
+            state["exists"] = False
+            return True
+
+        def load(path: str) -> object:
+            calls.append(("load", path))
+            return system
+
+        def exists(_path: str) -> bool:
+            return state["exists"]
+
+        def held(_outer: object, _name: str) -> object:
+            return system if state["held"] else None
+
+        fake.SystemLibrary = types.SimpleNamespace(collect_garbage=collect)
+        fake.EditorAssetLibrary = types.SimpleNamespace(does_asset_exist=exists, delete_asset=delete)
+        fake.load_asset = load
+        fake.find_object = held
+        made: list[str] = []
+        fx_ue = self.afresh(fake, made)
+        clock = [100.0]
+        with mock.patch.object(fx_ue.time, "monotonic", lambda: clock[0]):
+            afresh = fx_ue.Afresh({"system": "NS_X"}, "/Game/Fx/X", {}, None, {"system": "", "error": ""},
+                                  str(self.folder / "fx.json"))
+            clock[0] += fx_ue.FREE_DELAY
+            afresh.tick(0.0)  # deleted, collected once: still held
+            self.assertEqual(made, [])
+            clock[0] += fx_ue.FREE_RETRY
+            afresh.tick(0.0)  # collected again before looking: let go of, made
+        self.assertEqual(made, ["/Game/Fx/X"])
+        self.assertEqual([call for call in calls if call[0] == "load"], [("load", "/Game/Fx/X/NS_X")])
+
+    def test_no_last_system_is_made_at_once(self) -> None:
+        """With no last ``NS_<name>`` to let go of, nothing waits ``FREE_DELAY``: the first tick makes it."""
+        calls: list[tuple[str, object]] = []
+        fake = editor(calls)
+        fake.EditorAssetLibrary = types.SimpleNamespace(does_asset_exist=returning(False))
+        fake.find_object = returning(None)
+        made: list[str] = []
+        fx_ue = self.afresh(fake, made)
+        with mock.patch.object(fx_ue.time, "monotonic", lambda: 100.0):
+            afresh = fx_ue.Afresh({"system": "NS_X"}, "/Game/Fx/X", {}, None, {"system": "", "error": ""},
+                                  str(self.folder / "fx.json"))
+            afresh.tick(0.0)
+        self.assertEqual(made, ["/Game/Fx/X"])
+
+    def test_the_vat_mesh_is_found_by_name(self) -> None:
+        """The import's static mesh by the name the plan gives it, not the folder's first one."""
+        fake = editor([])
+        meshes = {"/Game/Flag/Another": fake.StaticMesh(), "/Game/Flag/Flag_VAT": fake.StaticMesh()}
+        def exists(path: str) -> bool:
+            return path in meshes
+
+        def load(path: str) -> object:
+            return meshes[path.split(".")[0]]
+
+        fake.EditorAssetLibrary = types.SimpleNamespace(does_asset_exist=exists, list_assets=returning(list(meshes)))
+        fake.load_asset = load
+        fx_ue = fx_ue_with(fake)
+        self.assertIs(fx_ue.find_mesh("/Game/Flag", "Flag_VAT"), meshes["/Game/Flag/Flag_VAT"])
+        with self.assertRaisesRegex(RuntimeError, "no StaticMesh Missing in /Game/Flag"):
+            _ = fx_ue.find_mesh("/Game/Flag", "Missing")
+
+    def test_the_hdr_fallback_is_logged(self) -> None:
+        """A VAT texture's compression: full float where Unreal has it, else half float, said in the log."""
+        calls: list[tuple[str, object]] = []
+        fake = editor(calls)
+        fake.TextureCompressionSettings = types.SimpleNamespace(TC_HDR="half", TC_HDR_F32="full")
+        fx_ue = fx_ue_with(fake)
+        self.assertEqual(fx_ue.hdr_compression(), "full")
+        self.assertEqual([call for call in calls if call[0] == "warning"], [])
+        fake.TextureCompressionSettings = types.SimpleNamespace(TC_HDR="half")
+        self.assertEqual(fx_ue.hdr_compression(), "half")
+        warnings = [str(call[1]) for call in calls if call[0] == "warning"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("TC_HDR_F32", warnings[0])
+
+    def test_poser_seeks_in_the_plans_steps(self) -> None:
+        """``Poser`` advances a system to an age in the plan's ``seek`` steps."""
+        advanced: list[tuple[float, float]] = []
+
+        def advance(age: float, step: float) -> None:
+            advanced.append((age, step))
+
+        def nothing(*_args: object) -> None:
+            pass
+
+        component = types.SimpleNamespace(set_age_update_mode=nothing, activate=nothing, set_paused=nothing,
+                                          advance_simulation_by_time=advance)
+
+        def component_of(_class: object) -> object:
+            return component
+
+        actor = types.SimpleNamespace(get_component_by_class=component_of)
+
+        def spawn(_system: object, _at: object) -> object:
+            return actor
+
+        actors = types.SimpleNamespace(spawn_actor_from_object=spawn, destroy_actor=nothing)
+
+        def subsystem(_class: object) -> object:
+            return actors
+
+        def vector(x: float, y: float, z: float) -> tuple[float, float, float]:
+            return (x, y, z)
+
+        fake = editor([])
+        fake.get_editor_subsystem = subsystem
+        fake.EditorActorSubsystem = fake.NiagaraComponent = object
+        fake.Vector = vector
+        fake.NiagaraAgeUpdateMode = types.SimpleNamespace(TICK_DELTA_TIME="tick")
+        fx_ue = fx_ue_with(fake)
+        pose = fx_ue.Poser("system", 1.0 / 480.0)
+        pose(0.5)
+        self.assertEqual(advanced, [(0.5, 1.0 / 480.0)])
 
 
 if __name__ == "__main__":

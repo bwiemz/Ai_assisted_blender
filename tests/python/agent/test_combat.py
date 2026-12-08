@@ -555,6 +555,16 @@ class SmearTrailComboTest(unittest.TestCase):
         unmarked = bpy.data.actions.new("Unmarked")
         with self.assertRaisesRegex(ValueError, "frames"):
             _ = combat.smear(box, self.obj, unmarked)
+        # In Edit Mode the mesh's vertices are not the ones being edited: refused, nothing changed.
+        bpy.context.view_layer.objects.active = box
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            with self.assertRaisesRegex(ValueError, "Edit Mode"):
+                _ = combat.smear(box, self.obj, self.action)
+        finally:
+            _ = bpy.ops.object.mode_set(mode='OBJECT')
+        self.assertEqual(len(keys.key_blocks), 4)
+        self.assertEqual(len(self.action.slots), slots)
 
     def test_smear_frames_bounded(self) -> None:
         """Keys only on the frames the smear shows on and their neighbours, however far apart; no
@@ -675,6 +685,7 @@ class SmearTrailComboTest(unittest.TestCase):
             ({"filepath": folder / "missing" / "t.json"}, ValueError, "folder"),
             ({"filepath": 3}, TypeError, "filepath"),
             ({"target": "UE4"}, ValueError, "target"),
+            ({"target": 5}, TypeError, "target"),
             ({"frames": [4]}, ValueError, "frames"),
         ]
         for change, error, word in cases:

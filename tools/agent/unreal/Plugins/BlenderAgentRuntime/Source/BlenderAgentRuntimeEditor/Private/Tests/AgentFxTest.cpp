@@ -156,6 +156,28 @@ bool FAgentFxEditTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("its name"), Emitter->GetStringField(TEXT("name")), FString(TEXT("Probe")));
 	TestTrue(TEXT("its renderers"), Emitter->GetArrayField(TEXT("renderers")).Num() >= 1);
 
+	// The emitter's own properties: its bounds fixed (as a VAT's are), then read back.
+	const FString Bounds = UAgentFxLibrary::EditFxSystem(System, TEXT("[{\"op\": \"emitter\", \"emitter\": \"Probe\", "
+		"\"properties\": {\"CalculateBoundsMode\": \"Fixed\", \"FixedBounds\": {\"Min\": {\"X\": -1, \"Y\": -2, \"Z\": -3}, "
+		"\"Max\": {\"X\": 4, \"Y\": 5, \"Z\": 6}, \"IsValid\": true}}}]"));
+	TestTrue(FString::Printf(TEXT("the bounds are fixed: %s"), *Bounds), Ok(Bounds));
+	const FVersionedNiagaraEmitterData* Versioned = System->GetEmitterHandles()[0].GetEmitterData();
+	TestTrue(TEXT("the emitter holds them"), Versioned != nullptr
+		&& Versioned->CalculateBoundsMode == ENiagaraEmitterCalculateBoundMode::Fixed
+		&& Versioned->FixedBounds.Min.Equals(FVector(-1.0, -2.0, -3.0)) && Versioned->FixedBounds.Max.Equals(FVector(4.0, 5.0, 6.0)));
+	Read = Parse(UAgentFxLibrary::ReadFxSystem(System));
+	const TArray<TSharedPtr<FJsonValue>>* Emitters = nullptr;
+	const TSharedPtr<FJsonObject>* Properties = nullptr;
+	const TSharedPtr<FJsonObject>* Box = nullptr;
+	const TSharedPtr<FJsonObject>* Max = nullptr;
+	FString Mode;
+	double MaxZ = 0.0;
+	TestTrue(TEXT("they read back"), Read.IsValid() && Read->TryGetArrayField(TEXT("emitters"), Emitters)
+		&& Emitters->Num() == 1 && (*Emitters)[0]->AsObject()->TryGetObjectField(TEXT("properties"), Properties)
+		&& (*Properties)->TryGetStringField(TEXT("CalculateBoundsMode"), Mode) && Mode.EndsWith(TEXT("Fixed"))
+		&& (*Properties)->TryGetObjectField(TEXT("FixedBounds"), Box) && (*Box)->TryGetObjectField(TEXT("Max"), Max)
+		&& (*Max)->TryGetNumberField(TEXT("Z"), MaxZ) && FMath::IsNearlyEqual(MaxZ, 6.0));
+
 	FString Script, Module, Input;
 	if (!TestTrue(TEXT("a float input to set"), FirstFloatInput(Read, Script, Module, Input)))
 	{

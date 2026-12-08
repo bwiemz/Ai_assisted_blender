@@ -939,12 +939,15 @@ def smear(mesh_obj: bpy.types.Object, armature: bpy.types.Object, action: bpy.ty
     :return: The shape key's name.
     :raises TypeError: For a non-mesh ``mesh_obj``, a non-armature, a non-action, or a frame or
         stretch of the wrong type.
-    :raises ValueError: For a mesh the armature does not deform, no frames (or none to take: an
-        action without a move), too many frames or a frame out of Blender's, a stretch of 0 or
-        less, or an empty name.
+    :raises ValueError: For a mesh in Edit Mode or one the armature does not deform, no frames (or
+        none to take: an action without a move), too many frames or a frame out of Blender's, a
+        stretch of 0 or less, or an empty name.
     """
     if not isinstance(cast(object, mesh_obj), bpy.types.Object) or not isinstance(mesh_obj.data, bpy.types.Mesh):
         raise TypeError(f"mesh_obj must be a mesh object, not {shown(mesh_obj)}")
+    if mesh_obj.mode == 'EDIT':
+        raise ValueError(f"mesh_obj: {mesh_obj.name!r} is in Edit Mode, whose edits its mesh does not hold yet; "
+                         "leave it first")
     obj = _pose.armature(armature, "armature")
     source = _pose.check_action(action)
     factor = number(stretch, "stretch", low=0.0, above=True)
@@ -1132,7 +1135,7 @@ def export_trail(armature: bpy.types.Object, action: bpy.types.Action, *, bone: 
     :param target: ``UE5``, ``UNITY`` or ``GODOT``.
     :return: ``path``, ``frames`` (how many), ``seconds`` (from its first frame to its last) and
         ``target``.
-    :raises TypeError: As ``weapon_trail``, or for a path of the wrong type.
+    :raises TypeError: As ``weapon_trail``, or for a path or target of the wrong type.
     :raises ValueError: As ``weapon_trail``, or for a path not ending in ``.json``, a folder that
         does not exist, or another target. Nothing is written then.
     """
@@ -1143,7 +1146,9 @@ def export_trail(armature: bpy.types.Object, action: bpy.types.Action, *, bone: 
         raise ValueError(f"filepath must end in .json (<name>.trail.json), not {str(path)!r}")
     if not path.parent.is_dir():
         raise ValueError(f"filepath's folder {str(path.parent)!r} does not exist")
-    if not isinstance(cast(object, target), str) or target not in TARGETS:
+    if not isinstance(cast(object, target), str):
+        raise TypeError(f"target must be a string, not {shown(target)}")
+    if target not in TARGETS:
         raise ValueError(f"target must be one of {', '.join(TARGETS)}, not {target!r}")
     obj, source, low, high, window = _sweep(armature, action, bone, base, tip, frames)
     engine = to_engine(target)

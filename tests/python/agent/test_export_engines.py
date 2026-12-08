@@ -8,6 +8,7 @@
 """Engine exports: ``agent.export.export_asset``, ``verify`` and ``export_materialx``."""
 
 import ast
+import dataclasses
 import json
 import os
 import shutil
@@ -582,6 +583,16 @@ class ExportEnginesTest(unittest.TestCase):
         self.assertTrue(report["ok"], report["failed"])
         self.assertTrue(checks_of(report, "A_Slash.fbx", "meshes")["ok"])
         self.assertTrue(checks_of(report, "A_Slash.fbx", "morph curve smear")["ok"])
+        # A flat curve shows the smear never (a constant curve was once written): a failed check.
+        def flattened(file: str) -> Any:
+            scene = read_file(file)  # the same reader verify uses
+            return dataclasses.replace(scene, morph_curves={name: [(t, 0.0) for t, _ in keys]
+                                                            for name, keys in scene.morph_curves.items()})
+
+        with mock.patch.object(engines, "read_file", flattened):
+            flat = export.verify(manifest["manifest_path"])
+        self.assertFalse(checks_of(flat, "A_Slash.fbx", "morph curve smear")["ok"])
+        self.assertFalse(flat["ok"])
         self.assertTrue(checks_of(report, "A_Walk.fbx", "no mesh")["ok"])
         scene = read_file(out / "A_Slash.fbx")
         self.assertEqual(scene.morph_curves.keys(), {"smear"})
