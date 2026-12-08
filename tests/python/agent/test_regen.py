@@ -10,8 +10,11 @@
 integrating its result into the mesh in place of the part. No service is called: a local mesh
 stands in for the generation."""
 
+import itertools
 import math
 import tempfile
+import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from typing import Any, cast, override
@@ -204,6 +207,21 @@ def opening_points(obj: bpy.types.Object, part: str) -> Floats:
     return co[shared]
 
 
+def without_faces(obj: bpy.types.Object, part: str) -> None:
+    """Delete ``part``'s faces, leaving it named in ``obj``'s part table (as a deletion in Edit mode does)."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    doomed = set(parts.faces_of(obj, part).tolist())
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.faces.ensure_lookup_table()
+        _ = bmesh.ops.delete(bm, geom=[bm.faces[i] for i in sorted(doomed)], context='FACES')
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    assert part in parts.names(obj).values()
+
+
 class RegenRequest(unittest.TestCase):
     folder: Path
 
@@ -302,6 +320,32 @@ class RegenRequest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "2 loops"):
             _ = regen.request(obj, "band", path, out=str(out))
         self.assertFalse(out.exists())
+
+    def test_request_draws_objects_without_parts(self) -> None:
+        """An asset with a curve among its drawn objects (a ribbon, hair curves) is cropped: an object
+        that cannot hold parts shows none (Phase C final M2)."""
+        obj = head()
+        path, _box, _height = self.concept(obj)
+        data = bpy.data.curves.new("Ribbon", 'CURVE')
+        data.dimensions = '3D'
+        data.bevel_depth = 0.005
+        spline = data.splines.new('POLY')
+        spline.points.add(1)
+        spline.points[0].co = (0.08, 0.0, -0.05, 1.0)
+        spline.points[1].co = (0.08, 0.0, 0.05, 1.0)
+        ribbon = bpy.data.objects.new("Ribbon", data)
+        cast(bpy.types.Scene, bpy.context.scene).collection.objects.link(ribbon)
+        result = regen.request([obj, ribbon], "eye_L", str(path), out=str(self.folder / "eye.png"))
+        self.assertTrue(Path(result["crop"]).is_file())
+        self.assertEqual(result["part"], "eye_L")
+
+    def test_request_names_an_empty_part(self) -> None:
+        """A part its table names but no face holds is refused naming it (not numpy's zero-size error)."""
+        obj = head()
+        path, _box, _height = self.concept(obj)
+        without_faces(obj, "eye_L")
+        with self.assertRaisesRegex(ValueError, "'eye_L'.*no faces"):
+            _ = regen.request(obj, "eye_L", str(path), out=str(self.folder / "eye.png"))
 
     def test_request_holds_the_view_straight(self) -> None:
         """yaw_range 0 holds the concept view straight on, at one align render (Phase C review: a
@@ -470,6 +514,35 @@ class RegenIntegrate(unittest.TestCase):
         result = regen.integrate(obj, "head", str(finned), out_dir=str(self.folder))
         self.assertGreater(result["faces_after"], 0)
         self.assertEqual(result["faces_after"], len(parts.faces_of(obj, "head")))
+        # An island has no seam to measure: None, not a 0 that reads as welded (Phase C final M1).
+        self.assertIsNone(result["seam_gap"])
+        self.assertIsNone(result["max_normal_angle"])
+
+    def test_integrate_names_an_empty_part(self) -> None:
+        """A part its table names but no face holds is refused naming it, before anything changes."""
+        obj = head()
+        without_faces(obj, "eye_L")
+        before = faces_data(obj, "eye_L")
+        with self.assertRaises(ValueError) as caught:
+            _ = regen.integrate(obj, "eye_L", str(self.mesh_path), out_dir=str(self.folder))
+        self.assertIs(type(caught.exception), ValueError)
+        self.assertRegex(str(caught.exception), "'eye_L'.*no faces")
+        self.assertEqual(faces_data(obj, "eye_L"), before)
+
+    def test_integrate_names_bad_part_ids(self) -> None:
+        """A part table whose ids (agent_part) are not an integer face attribute is refused naming the
+        attribute, before anything changes (Phase C final M3)."""
+        obj = head()
+        mesh = cast(bpy.types.Mesh, obj.data)
+        mesh.attributes.remove(mesh.attributes[parts.PART_ATTRIBUTE])
+        _ = mesh.attributes.new(parts.PART_ATTRIBUTE, 'FLOAT', 'FACE')
+        self.assertIn("eye_L", parts.names(obj).values())
+        faces = len(mesh.polygons)
+        with self.assertRaises(ValueError) as caught:
+            _ = regen.integrate(obj, "eye_L", str(self.mesh_path), out_dir=str(self.folder))
+        self.assertIs(type(caught.exception), ValueError)
+        self.assertIn(parts.PART_ATTRIBUTE, str(caught.exception))
+        self.assertEqual(len(cast(bpy.types.Mesh, bpy.data.objects["Head"].data).polygons), faces)
 
     def test_integrate_refuses_a_hero_mesh(self) -> None:
         """A hero's own mesh is refused before anything changes: replacing a part would move its
@@ -521,6 +594,94 @@ class RegenIntegrate(unittest.TestCase):
                 self.assertRaises(checkpoint.RolledBack):
             _ = regen.integrate(bpy.data.objects["Head"], "eye_L", str(self.mesh_path), out_dir=str(self.folder))
         self.assertEqual(state(), before)
+
+
+class RegenHelpers(unittest.TestCase):
+    """The integration's own steps, on small inputs."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_monotone_pairs_least_cost_and_scales(self) -> None:
+        """_monotone's pairs are the least-cost strictly increasing ones (row 0 with column 0), as a
+        brute force finds them; a rim and opening of thousands of vertices pair in well under a second,
+        in under 100 MB."""
+        monotone = regen._monotone  # pyright: ignore[reportPrivateUsage]  (the pairing integrate's rim match uses)
+        rng = np.random.default_rng(3)
+        for rows, columns in ((1, 1), (1, 4), (3, 3), (3, 6), (4, 7), (5, 8)):
+            cost = rng.random((rows, columns))
+            ties = np.round(cost * 4.0) / 4.0  # ties: the first of equal paths, as before
+            for matrix in (cost, ties):
+                best = min((sum(matrix[i, j] for i, j in enumerate((0, *rest))), (0, *rest))
+                           for rest in itertools.combinations(range(1, columns), rows - 1))
+                pick = monotone(matrix)
+                self.assertEqual(pick[0], 0)
+                self.assertTrue(all(a < b for a, b in itertools.pairwise(pick)), pick)
+                self.assertAlmostEqual(sum(matrix[i, j] for i, j in enumerate(pick)), best[0], places=12)
+        large = rng.random((3000, 6000))
+        started = time.perf_counter()
+        pick = monotone(large)
+        self.assertLess(time.perf_counter() - started, 0.75)
+        self.assertEqual(len(pick), 3000)
+        tracemalloc.start()
+        try:
+            _ = monotone(large)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 100 * 2 ** 20)
+
+    def test_trim_crowded_keeps_surfaces_closed(self) -> None:
+        """Two closed boxes welded along an edge (four faces on it): the trim keeps two faces there and
+        closes the holes it opens, so each surface stays closed (Phase C final M1)."""
+        bm = bmesh.new()
+        try:
+            for offset in ((-0.5, 0.0, -0.5), (0.5, 0.0, 0.5)):
+                made = bmesh.ops.create_cube(bm, size=1.0)
+                _ = bmesh.ops.translate(bm, vec=offset, verts=made["verts"])
+            _ = bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=1e-6)
+            self.assertEqual(sum(1 for e in bm.edges if len(e.link_faces) == 4), 1)
+            mesh = bpy.data.meshes.new("Boxes")
+            bm.to_mesh(mesh)
+        finally:
+            bm.free()
+        regen._trim_crowded(mesh)  # pyright: ignore[reportPrivateUsage]  (the step that trims the weld's crowded edges)
+        corner_edges = np.zeros(len(mesh.loops), dtype=np.int64)
+        mesh.loops.foreach_get("edge_index", corner_edges)
+        counts = np.bincount(corner_edges, minlength=len(mesh.edges))
+        self.assertEqual(int((counts > 2).sum()), 0)
+        self.assertEqual(int((counts == 1).sum()), 0, "a hole was left open")
+        self.assertEqual(int((counts == 0).sum()), 0)
+
+    def test_remove_deletes_every_orphaned_image(self) -> None:
+        """A work object's material and every image only it used are deleted (its normal and
+        roughness maps too); an image another material uses stays."""
+        mesh = bpy.data.meshes.new("Work")
+        obj = bpy.data.objects.new("Work", mesh)
+        material = bpy.data.materials.new("WorkMaterial")
+        material.use_nodes = True
+        keeper = bpy.data.materials.new("Keeper")
+        keeper.use_nodes = True
+        keeper.use_fake_user = True
+        shared = bpy.data.images.new("Shared", 4, 4)
+        for owner, names in ((material, ("Colour", "Normal", "Rough", "Shared")), (keeper, ("Shared",))):
+            tree = owner.node_tree
+            assert tree is not None
+            for name in names:
+                node = cast(bpy.types.ShaderNodeTexImage, tree.nodes.new("ShaderNodeTexImage"))
+                node.image = shared if name == "Shared" else bpy.data.images.new(name, 4, 4)
+                if name == "Colour":
+                    inputs = tree.nodes["Principled BSDF"].inputs
+                    assert inputs is not None and node.outputs is not None
+                    _ = tree.links.new(node.outputs["Color"], inputs["Base Color"])
+        mesh.materials.append(material)
+        regen._remove(obj)  # pyright: ignore[reportPrivateUsage]  (integrate's clean-up of its work objects)
+        self.assertNotIn("Work", bpy.data.objects)
+        self.assertNotIn("WorkMaterial", bpy.data.materials)
+        self.assertEqual(sorted(i.name for i in bpy.data.images if i.name in ("Colour", "Normal", "Rough", "Shared")),
+                         ["Shared"])
+        self.assertIs(bpy.data.images["Shared"], shared)
 
 
 if __name__ == "__main__":

@@ -389,7 +389,7 @@ def stage_dress(fitted: Mapping[str, Any], winner: Mapping[str, float], concept:
 
 
 def _holder(objects: Sequence[bpy.types.Object], part: str) -> bpy.types.Object | None:
-    return next((o for o in objects if part in parts.names(o).values()), None)
+    return next((o for o in objects if o.type == 'MESH' and part in parts.names(o).values()), None)
 
 
 def _critique_item(part: str, packet: Mapping[str, Any], refused: str | None) -> dict[str, Any]:
@@ -419,13 +419,20 @@ def run_loop(part: str, objects: Sequence[bpy.types.Object], answers: Sequence[o
     """
     folder = out / "loops" / part
     folder.mkdir(parents=True, exist_ok=True)
+    # By name each time: a try rolled back within the loop restores the file, and every object is
+    # a new one after it.
+    called = [o.name for o in objects]
+
+    def current() -> list[bpy.types.Object]:
+        return [bpy.data.objects[name] for name in called]
+
     holder = _holder(objects, part)
     record: dict[str, Any] = {"part": part, "object": None if holder is None else holder.name, "state": "waiting",
                               "waiting": None, "log": [], "regeneration": None, "outcome": None}
     if holder is None:
         raise gap5.Skipped(f"no hero mesh has part {part!r}")
     log = cast(list[dict[str, Any]], record["log"])
-    began = loop.begin(list(objects), part, max_tries=max_tries, concept={"front": concept}, tier=TIER, kind=KIND,
+    began = loop.begin(current(), part, max_tries=max_tries, concept={"front": concept}, tier=TIER, kind=KIND,
                        size=size, out_dir=str(folder / "loop"))
     loop_id = str(began["loop"])
     record["loop"] = loop_id
@@ -459,7 +466,7 @@ def run_loop(part: str, objects: Sequence[bpy.types.Object], answers: Sequence[o
                 if not done and result["regenerate"] is not None:
                     asked = cast(Mapping[str, Any], result["regenerate"])
                     target = str(asked["part"])
-                    crop = dict(regen.request(list(objects), target, concept, view="front", yaw_range=0.0,
+                    crop = dict(regen.request(current(), target, concept, view="front", yaw_range=0.0,
                                               out=str(out / "regen" / f"{target}.png")))
                     made = list(generated)
                     record["regeneration"] = {"part": target, "loop": loop_id, "asset": asset, "request": crop,
@@ -471,7 +478,7 @@ def run_loop(part: str, objects: Sequence[bpy.types.Object], answers: Sequence[o
                                              "refused": None}
                         return record
                     mesh_path = str(cast(Mapping[str, Any], made[-1])["mesh"])
-                    owner = _holder(objects, target)
+                    owner = _holder(current(), target)
                     assert owner is not None
                     try:
                         integrated = dict(regen.integrate(owner, target, mesh_path,

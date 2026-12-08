@@ -49,6 +49,7 @@ from .ingest._colors import base_color, display_pixels, sample, uv_layer
 from .ingest.prep import FORMATS, clean, import_mesh
 from .ingest.texture import transfer
 from .parts import GROUP_PREFIX, PART_ATTRIBUTE, check_name, names, stamp
+from .parts import _ids as _part_ids  # pyright: ignore[reportPrivateUsage]  (parts' checked read of the face ids)
 from .reference import (
     _foreground,  # pyright: ignore[reportPrivateUsage] (keys the concept's background as align does)
     _objects,  # pyright: ignore[reportPrivateUsage] (objects or names, as align takes them)
@@ -116,6 +117,23 @@ def _part_id(obj: bpy.types.Object, part: str) -> int | None:
     return next((pid for pid, name in names(obj).items() if name == part), None)
 
 
+def _part_faces(obj: bpy.types.Object, part: str) -> Ints:
+    """
+    The faces of mesh object ``obj`` in ``part`` (none when its table does not name it).
+
+    :raises ValueError: For part ids (``agent_part``) that are not an integer face attribute.
+    """
+    pid = _part_id(obj, part)
+    if pid is None:
+        return np.zeros(0, dtype=np.int64)
+    return np.flatnonzero(_part_ids(cast(bpy.types.Mesh, obj.data)) == pid).astype(np.int64)
+
+
+def _faceless(part: str, objs: Sequence[bpy.types.Object]) -> str:
+    return (f"part {part!r} holds no faces on {', '.join(repr(o.name) for o in objs)}: its part table names it, "
+            "but no face is stamped with it")
+
+
 def _png_path(out: object, part: str) -> Path:
     if out is None:
         return Path(bpy.app.tempdir or ".") / f"regen_{part}.png"
@@ -171,7 +189,8 @@ def _part_mask(drawn: Sequence[bpy.types.Object], depsgraph: bpy.types.Depsgraph
     buffer = _draw_gbuffer(drawn, depsgraph, view_matrix, projection, size, (PART_ATTRIBUTE,))
     mask = np.zeros((size, size), dtype=np.bool_)
     for index, name in enumerate(buffer.names):
-        pid = _part_id(bpy.data.objects[name], part)
+        drawn_obj = bpy.data.objects[name]  # a curve or text is drawn too, and holds no parts
+        pid = _part_id(drawn_obj, part) if drawn_obj.type == 'MESH' else None
         values = buffer.attribute(index, PART_ATTRIBUTE) if pid is not None else None
         if values is not None:
             mask |= np.nan_to_num(values, nan=-1.0) == pid
@@ -239,15 +258,19 @@ def request(objects: bpy.types.Object | Iterable[bpy.types.Object | str], part: 
         ``tier`` (:data:`TIER`, to reserve the call under); ``part``; ``yaw`` and ``iou`` (the
         alignment's turn and its silhouette IoU: a poor one crops other parts of the concept in).
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For a part none of the objects has, one :func:`integrate` would refuse, a
-        bad margin, view, ``out``, ``yaw_range`` or ``steps``, a concept that cannot be read, or a
-        part too small to see on it.
+    :raises ValueError: For a part none of the objects has (or holds no faces on), one
+        :func:`integrate` would refuse, a bad margin, view, ``out``, ``yaw_range`` or ``steps``, a
+        concept that cannot be read, or a part too small to see on it.
     """
     objs = _objects(cast(Any, objects))
     label = check_name(part)
     holders = [obj for obj in objs if obj.type == 'MESH' and _part_id(obj, label) is not None]
     if not holders:
         raise ValueError(f"part {label!r} is on none of {', '.join(repr(o.name) for o in objs)}")
+    named = holders
+    holders = [obj for obj in named if len(_part_faces(obj, label))]
+    if not holders:
+        raise ValueError(_faceless(label, named))
     for holder in holders:
         why = _refusal(holder, label)
         if why is not None:
@@ -452,12 +475,7 @@ def _refusal(obj: bpy.types.Object, part: str) -> str | None:
 
 
 def _read_old(obj: bpy.types.Object, mesh: bpy.types.Mesh, part: str) -> _Old:
-    pid = _part_id(obj, part)
-    ids = np.zeros(len(mesh.polygons), dtype=np.int32)
-    found = mesh.attributes.get(PART_ATTRIBUTE)
-    assert isinstance(found, bpy.types.IntAttribute)
-    found.data.foreach_get("value", ids)
-    in_part = ids == pid
+    in_part = _part_ids(mesh) == _part_id(obj, part)
     faces = np.flatnonzero(in_part).astype(np.int64)
     bm = bmesh.new()
     try:
@@ -671,7 +689,8 @@ def _trim_crowded(mesh: bpy.types.Mesh) -> None:
     """
     At each of ``mesh``'s edges with more than two faces, keep the two that continue each other
     best (wound opposite ways along it, then the closest normals) and delete the others, with
-    the edges and vertices only they used.
+    the edges and vertices only they used; the holes that opens in a closed surface (two
+    surfaces welded along a line, a strap along a garment's edge) are filled again.
     """
     corner_edges = np.zeros(len(mesh.loops), dtype=np.int64)
     mesh.loops.foreach_get("edge_index", corner_edges)
@@ -689,8 +708,12 @@ def _trim_crowded(mesh: bpy.types.Mesh) -> None:
             pairs = [(a, b) for i, a in enumerate(loops) for b in loops[i + 1:]]
             first, second = max(pairs, key=lambda p: (p[0].vert != p[1].vert, p[0].face.normal.dot(p[1].face.normal)))
             doomed.update(loop.face for loop in loops if loop.face not in (first.face, second.face))
+        exposed = {edge for face in doomed for edge in face.edges}
         geom: list[bmesh.types.BMVert | bmesh.types.BMEdge | bmesh.types.BMFace] = list(doomed)
         _ = bmesh.ops.delete(bm, geom=geom, context='FACES')
+        opened = [edge for edge in exposed if edge.is_valid and edge.is_boundary]
+        if opened:
+            _ = bmesh.ops.holes_fill(bm, edges=opened, sides=0)
         bm.to_mesh(mesh)
     finally:
         bm.free()
@@ -754,21 +777,21 @@ def _monotone(cost: Floats) -> list[int]:
     increasing, row 0 with column 0, the pairs' total cost least.
     """
     rows, columns = cost.shape
-    best = np.full((rows, columns), np.inf)
-    came = np.zeros((rows, columns), dtype=np.int64)
-    best[0, 0] = cost[0, 0]
+    best = np.full(columns, np.inf)
+    best[0] = cost[0, 0]
+    came = np.zeros((rows, columns), dtype=np.int32)
+    every = np.arange(columns, dtype=np.int32)
+    fresh = np.zeros(columns, dtype=np.bool_)
+    fresh[0] = True
     for i in range(1, rows):
-        before = best[i - 1]
-        lowest = np.minimum.accumulate(before)
-        where = np.zeros(columns, dtype=np.int64)
-        running = 0
-        for j in range(columns):
-            if before[j] < before[running]:
-                running = j
-            where[j] = running
-        best[i, 1:] = cost[i, 1:] + lowest[:-1]
+        lowest = np.minimum.accumulate(best)
+        # Where each prefix of the row before is least: the first column of its lowest cost.
+        fresh[1:] = best[1:] < lowest[:-1]
+        where = np.maximum.accumulate(np.where(fresh, every, 0))
+        best = np.full(columns, np.inf)
+        best[1:] = cost[i, 1:] + lowest[:-1]
         came[i, 1:] = where[:-1]
-    pick = [int(np.argmin(best[rows - 1]))]
+    pick = [int(np.argmin(best))]
     for i in range(rows - 1, 0, -1):
         pick.append(int(came[i, pick[-1]]))
     return pick[::-1]
@@ -1131,7 +1154,7 @@ def _seam_gap(mesh: bpy.types.Mesh, old: _Old, placed: _Placed) -> float:
 
 
 def _remove(obj: bpy.types.Object | None) -> None:
-    """Delete a work object, its mesh, and the materials and images only it used."""
+    """Delete a work object, its mesh, and the materials and images (every map) only it used."""
     if obj is None or obj.name not in bpy.data.objects:
         return
     mesh = cast(bpy.types.Mesh, obj.data)
@@ -1141,10 +1164,23 @@ def _remove(obj: bpy.types.Object | None) -> None:
         bpy.data.meshes.remove(mesh)
     for material in materials:
         if material.users == 0:
-            found = base_color(material)
+            images = _images_of(material)
             bpy.data.materials.remove(material)
-            if found.image is not None and found.image.users == 0:
-                bpy.data.images.remove(found.image)
+            for image in images:
+                if image.users == 0:
+                    bpy.data.images.remove(image)
+
+
+def _images_of(material: bpy.types.Material) -> list[bpy.types.Image]:
+    """The images ``material``'s image texture nodes read (its base colour's among them), each once."""
+    found: list[bpy.types.Image] = []
+    tree = material.node_tree
+    nodes = [] if tree is None else list(tree.nodes)
+    for image in (base_color(material).image,
+                  *(n.image for n in nodes if isinstance(n, bpy.types.ShaderNodeTexImage))):
+        if image is not None and image not in found:
+            found.append(image)
+    return found
 
 
 def _mesh_path(value: object) -> Path:
@@ -1210,12 +1246,13 @@ def integrate(obj: bpy.types.Object, part: str, mesh_path: str | Path, *, target
         temporary folder and packs it into the file.
     :return: ``faces_before`` and ``faces_after`` (the part's); ``texel_density`` (the new
         part's, px per metre at its image's size); ``seam_gap`` (the largest distance from an
-        opening vertex to the new faces: 0 when welded all round; 0 for an island);
-        ``max_normal_angle`` (degrees: the largest angle between the shading normals of two
-        joined vertices about the seam; 0 for an island).
+        opening vertex to the new faces: 0 when welded all round; None for an island, which has
+        no seam); ``max_normal_angle`` (degrees: the largest angle between the shading normals of
+        two joined vertices about the seam; None for an island).
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For a part ``obj`` lacks, a hero's own mesh (``obj["agent_hero"]``), a
-        part meeting the rest along more than one loop, a missing or unreadable ``mesh_path``, bad
+    :raises ValueError: For a part ``obj`` lacks or holds no faces of, part ids (``agent_part``)
+        that are not an integer face attribute, a hero's own mesh (``obj["agent_hero"]``), a part
+        meeting the rest along more than one loop, a missing or unreadable ``mesh_path``, bad
         numbers, ``obj`` without a UV map, a mesh other objects share, or outside Object Mode.
     :raises agent.checkpoint.RolledBack: When a step fails (a regeneration that does not reach
         the opening, a retopology QuadriFlow cannot make...): the file is as it was.
@@ -1226,6 +1263,8 @@ def integrate(obj: bpy.types.Object, part: str, mesh_path: str | Path, *, target
     label = check_name(part)
     if _part_id(obj, label) is None:
         raise ValueError(f"part {label!r} is not on {obj.name!r}; its parts: {', '.join(names(obj).values()) or 'none'}")
+    if not len(_part_faces(obj, label)):
+        raise ValueError(_faceless(label, [obj]))
     why = _refusal(obj, label)
     if why is not None:
         raise ValueError(why)
@@ -1279,8 +1318,8 @@ def _integrate(obj: bpy.types.Object, mesh: bpy.types.Mesh, part: str, path: Pat
     if temporary:
         image.pack()
     placed = _replace(obj, mesh, old, patch, fitted, cast(bpy.types.Material, baked["material"]), uv_name)
-    angle = 0.0 if fitted is None else _seam_normals(mesh, old, fitted, placed, rings)
+    angle = None if fitted is None else _seam_normals(mesh, old, fitted, placed, rings)
     _ = stamp(obj, part, placed.faces)
     return {"faces_before": len(old.faces), "faces_after": len(placed.faces),
-            "texel_density": float(baked["density"]), "seam_gap": _seam_gap(mesh, old, placed),
-            "max_normal_angle": angle}
+            "texel_density": float(baked["density"]),
+            "seam_gap": None if old.opening is None else _seam_gap(mesh, old, placed), "max_normal_angle": angle}
