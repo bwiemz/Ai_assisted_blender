@@ -865,6 +865,22 @@ class ToonCharacterMinorsTest(unittest.TestCase):
         self.assertIs(second.material_slots[0].material, bpy.data.materials[name])
         self.assertFalse(bpy.data.materials[name].use_fake_user)
 
+    def test_shared_original_of_an_older_file_kept_for_its_last_object(self) -> None:
+        """A file saved before the fake user was counted marks a material two set-up objects
+        replaced with True (one): the first remove still leaves its fake user for the second, and
+        only the second's takes it away."""
+        first, second = diagonal_card(), diagonal_card()
+        shared = image_material(first, bpy.data.images.new("Skin", 4, 4))
+        cast(bpy.types.Mesh, second.data).materials.append(shared)
+        for obj in (first, second):
+            _ = agent.toon.setup(obj)
+        shared["agent_toon_kept"] = True  # as an older build wrote it
+        agent.toon.remove(first)
+        self.assertTrue(shared.use_fake_user)
+        agent.toon.remove(second)
+        self.assertFalse(shared.use_fake_user)
+        self.assertIsNone(shared.get("agent_toon_kept"))
+
     def test_setup_keeps_a_data_map_painted_in_memory(self) -> None:
         """An ILM map made and painted in this session, never saved, keeps its pixels when it is
         set to Non-Color (Blender would otherwise make the generated image again, blank)."""

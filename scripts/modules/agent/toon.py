@@ -1195,7 +1195,10 @@ def remove(obj: bpy.types.Object) -> None:
     for material in originals:  # back on the object: setup's fake user goes with the last object needing it
         if material is None or _KEPT_KEY not in material:
             continue
-        left = int(material[_KEPT_KEY]) - 1
+        # Counted afresh from the set-up objects still recording it, not from the stored count: an
+        # older file stored True for any number of them.
+        left = sum(1 for other in bpy.data.objects
+                   if _ORIGINAL_KEY in other and material in _original_materials(other))
         if left > 0:
             material[_KEPT_KEY] = left
         else:
