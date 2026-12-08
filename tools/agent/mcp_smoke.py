@@ -793,10 +793,10 @@ def unit_prune_keeps_other_servers_jobs(checks: Checks) -> None:
                 os.utime(path / entry, (when, when))
             os.utime(path, (when, when))
         # Each job's folder name is logged as it finishes; a job whose code says SLOW sleeps first.
-        blender = fake_blender(root, "code=$(printf '%s\\n' \"$*\" | grep -o \"[^']*/code[.]py\" | head -n 1)\n"
-                                     "if grep -q SLOW \"$code\"; then sleep 4; fi\n"
-                                     f"echo '{RESULT_PREFIX}{{}}'\n"
-                                     f"basename \"$(dirname \"$code\")\" >> {shlex.quote(str(root / 'finished'))}\n")
+        blender = fake_blender(root, ("code=$(printf '%s\\n' \"$*\" | grep -o \"[^']*/code[.]py\" | head -n 1)\n"
+                                      "if grep -q SLOW \"$code\"; then sleep 4; fi\n"
+                                      f"echo '{RESULT_PREFIX}{{}}'\n"
+                                      f"basename \"$(dirname \"$code\")\" >> {shlex.quote(str(root / 'finished'))}\n"))
         try:
             with mock.patch.dict(os.environ, {"BLENDER_PATH": blender, "BLENDER_AGENT_JOBS_DIR": folder,
                                               "BLENDER_AGENT_MAX_JOBS": "2"}):
@@ -818,8 +818,8 @@ def unit_prune_keeps_other_servers_jobs(checks: Checks) -> None:
         ours = remaining & set(started)
         removed = sorted(set(started) - ours)
         checks.check(len(finished) == 21 and len(ours) == 20 and removed == finished[:1],
-                     f"this server keeps its last 20 jobs to finish ({len(ours)} kept; removed {removed}, the "
-                     f"first to finish {finished[:1]}, the first started {started[0]})")
+                     (f"this server keeps its last 20 jobs to finish ({len(ours)} kept; removed {removed}, the "
+                      f"first to finish {finished[:1]}, the first started {started[0]})"))
         checks.check("job_0000000a" in remaining, "a live server's finished job folder is kept")
         checks.check("job_0000000c" in remaining, "an ended server's folder is kept for a day")
         checks.check("job_0000000b" not in remaining, "an ended server's folder is removed after a day")
