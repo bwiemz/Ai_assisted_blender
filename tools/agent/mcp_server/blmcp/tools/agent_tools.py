@@ -200,6 +200,7 @@ def register(mcp: FastMCP) -> None:
         views: list[View] | None = None,
         size: int = 320,
         light: list[float] | None = None,
+        aa: int = 2,
     ) -> list[Image | str]:
         """
         The objects as the toon material shades them (``agent.toon.shade`` on the CPU: cel
@@ -210,8 +211,12 @@ def register(mcp: FastMCP) -> None:
         (``agent.toon.light``) or (0.4, -0.6, 0.7). Objects without toon settings are shaded with
         the defaults and their first material's base colour. Look at it after ``agent.toon.setup``
         or a change of toon settings; ``agent_style_check`` measures it against a style guide.
+
+        ``aa``: anti-aliasing, 1 to 4: shaded at ``aa`` times the size and averaged down, so edges
+        do not step (``size`` times ``aa`` at most 4096). 1 shades pixel for pixel, as
+        ``agent_style_check`` measures.
         """
-        args: dict[str, object] = {"objects": objects, "size": size, "light": light}
+        args: dict[str, object] = {"objects": objects, "size": size, "light": light, "aa": aa}
         if views:
             args["views"] = list(views)
         result = _as_dict(call_agent("toon_snapshot", args))

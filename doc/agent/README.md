@@ -431,8 +431,6 @@ Add-ons and extensions installed into the stock config do not come across with i
   straight, but where sections differ in size its density does not hold: on a vase whose neck
   is 0.4 of its belly's width, the checker comes out about 1.5 times finer on the neck. An open
   sheet faces the way its input order turns it (see `loft` and `sweep`).
-- **The TOON view has no anti-aliasing.** `toon.shade` (and `agent_toon_snapshot`) shades one
-  sample per pixel, so edges step. Render it larger and scale down when edges matter.
 - **Facades come in five styles**, VICTORIAN, MODERN, EAST_ASIAN, GOTHIC and INDUSTRIAL, plus styles you write
   yourself.
 - **A palette read off concept art takes the backdrop as a colour.** `style.palette_from_images` reads

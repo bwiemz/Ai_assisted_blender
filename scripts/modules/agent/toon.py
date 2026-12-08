@@ -1329,6 +1329,37 @@ def _to_srgb8(linear: npt.NDArray[np.float64]) -> npt.NDArray[np.uint8]:
     return np.round(encoded * 255.0).astype(np.uint8)
 
 
+def _from_srgb(encoded: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """sRGB colours (0 to 1) to linear."""
+    return np.where(encoded <= 0.04045, encoded / 12.92, np.power((encoded + 0.055) / 1.055, 2.4))
+
+
+def _box_filter(linear: npt.NDArray[np.float64], covered: npt.NDArray[np.bool_],
+                factor: int) -> npt.NDArray[np.uint8]:
+    """
+    The picture ``linear`` (linear colours where ``covered``; it is overwritten with the background
+    elsewhere) a ``factor`` times smaller, as 8-bit sRGB: each block of ``factor`` x ``factor``
+    pixels averaged in linear light.
+    """
+    linear[~covered] = _from_srgb(np.array(BACKGROUND[:3], dtype=np.float64))
+    total = np.zeros((linear.shape[0] // factor, linear.shape[1] // factor, 3))
+    for row in range(factor):
+        for column in range(factor):
+            total += linear[row::factor, column::factor]
+    out = np.empty((*total.shape[:2], 4), dtype=np.uint8)
+    out[..., :3] = _to_srgb8(total / (factor * factor))
+    if BACKGROUND[3] == 1.0:
+        out[..., 3] = 255
+    else:  # a block's alpha: its covered share opaque, the rest the background's
+        coverage = np.zeros(total.shape[:2])
+        for row in range(factor):
+            for column in range(factor):
+                coverage += covered[row::factor, column::factor]
+        coverage /= factor * factor
+        out[..., 3] = np.round(255.0 * (coverage + (1.0 - coverage) * BACKGROUND[3])).astype(np.uint8)
+    return out
+
+
 def _unit(vectors: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
     length = np.linalg.norm(vectors, axis=-1, keepdims=True)
     return vectors / np.where(length > 1e-12, length, 1.0)
@@ -1644,7 +1675,8 @@ def _draw_over_hair(gbuffer: GBuffer, settings: Sequence[ToonSettings], linear: 
         linear[picked] = 0.5 * linear[picked] + 0.5 * hidden[picked]
 
 
-def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: bool = True) -> npt.NDArray[np.uint8]:
+def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: bool = True,
+          aa: int = 1) -> npt.NDArray[np.uint8]:
     """
     Shade a visibility buffer (``snapshot.gbuffer``) as the toon material does in EEVEE (the
     formulas in this module's docstring), each object from ``settings_of`` or, when it is not
@@ -1667,10 +1699,19 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: b
 
     :param light: Toward the light, in world space. Default: toward the sun the toon materials
         follow (``light``), else ``(0.4, -0.6, 0.7)``.
-    :return: (H, W, 4) 8-bit sRGB, rows bottom first, ``snapshot.BACKGROUND`` where nothing is drawn.
+    :param aa: Anti-aliasing, 1 to 4: the buffer is drawn at ``aa`` times the picture's size,
+        shaded at that size (outlines as wide in metres) and each ``aa`` x ``aa`` block averaged
+        in linear light into one pixel. 1, the default, shades pixel for pixel, as ever.
+    :return: (H / aa, W / aa, 4) 8-bit sRGB, rows bottom first, ``snapshot.BACKGROUND`` where
+        nothing is drawn.
+    :raises ValueError: For an ``aa`` out of range, or one the buffer's sides are not a multiple of.
     """
     if not isinstance(cast(object, outlines), bool):  # MCP callers send any JSON type
         raise TypeError(f"outlines must be true or false, not {shown(outlines)}")
+    factor = whole(aa, "aa", low=1, high=4)
+    if gbuffer.tri.shape[0] % factor or gbuffer.tri.shape[1] % factor:
+        raise ValueError(f"aa: a {gbuffer.tri.shape[1]} x {gbuffer.tri.shape[0]} buffer does not split into "
+                         f"{factor} x {factor} blocks; draw it at a multiple of {factor}")
     light_dir = _unit(np.array(_vec3(_toon_light_direction() if light is None else light, "light"), dtype=np.float64))
     height, width = gbuffer.tri.shape
     # The camera's +Z, toward the viewer, in world space.
@@ -1714,6 +1755,8 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: b
             lines = grown & mask
         linear[lines] = own.outline_color[:3]
 
+    if factor > 1:
+        return _box_filter(linear, covered, factor)
     out = np.empty((height, width, 4), dtype=np.uint8)
     out[..., :3] = _to_srgb8(linear)
     out[..., 3] = 255

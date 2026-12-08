@@ -538,10 +538,11 @@ def reference_match(objects: Sequence[str], reference_path: str, views: Sequence
 
 
 def toon_snapshot(objects: Sequence[str], *, views: Sequence[str] = _snapshot.DEFAULT_VIEWS, size: int = 384,
-                  light: Sequence[float] | None = None) -> dict[str, Any]:
+                  light: Sequence[float] | None = None, aa: int = 2) -> dict[str, Any]:
     """
     ``agent.toon.shade``'s TOON view of ``objects`` (one column per view, outlines drawn, lit
-    toward ``light`` or the toon sun) as base64 PNG.
+    toward ``light`` or the toon sun) as base64 PNG, anti-aliased ``aa`` times (1 to 4; 2 by
+    default here, 1 in ``agent.snapshot``).
 
     :return: {"png_base64", "width", "height", "cells": [[view, "TOON"], ...]}.
     """
@@ -559,7 +560,7 @@ def toon_snapshot(objects: Sequence[str], *, views: Sequence[str] = _snapshot.DE
     path = Path(name)
     try:
         info = _snapshot.multiview(resolved, views=views, modes=("TOON",), size=size, wire=False,
-                                   filepath=str(path), light=light)
+                                   filepath=str(path), light=light, aa=aa)
         png = path.read_bytes()
     finally:
         path.unlink(missing_ok=True)

@@ -7,12 +7,15 @@
 """Toon look-dev: settings, the EEVEE toon material, the outline shell and the shared light."""
 
 import dataclasses
+import importlib
+import inspect
 import json
 import math
 import os
 import tempfile
+import time
 import unittest
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, cast, override
 
 import agent
@@ -489,3 +492,131 @@ class ToonSharingTest(unittest.TestCase):
         assert group.animation_data is not None
         targets = {d.driver.variables[0].targets[0].id for d in group.animation_data.drivers if d.driver}
         self.assertEqual(targets, {key})
+
+
+def diagonal_card() -> bpy.types.Object:
+    """A 2 m square card facing the front view, turned 30 degrees about the view axis: its edges
+    run across the pixels on the slant."""
+    _ = bpy.ops.mesh.primitive_plane_add(size=2.0, rotation=(math.pi / 2.0, math.radians(30.0), 0.0))
+    obj = bpy.context.active_object
+    assert obj is not None and isinstance(obj.data, bpy.types.Mesh)
+    return obj
+
+
+def saved_pixels(filepath: str) -> np.ndarray:
+    """The RGBA pixels of the image file at ``filepath``, rows bottom first."""
+    image = bpy.data.images.load(filepath)
+    try:
+        size = np.zeros(2, dtype=np.int32)
+        image.size.foreach_get(size)
+        pixels = np.empty(int(size[0]) * int(size[1]) * 4, dtype=np.float32)
+        image.pixels.foreach_get(pixels)
+    finally:
+        bpy.data.images.remove(image)
+    return pixels.reshape(int(size[1]), int(size[0]), 4)
+
+
+def colours(px: np.ndarray) -> int:
+    return len(np.unique(px.reshape(-1, px.shape[-1]), axis=0))
+
+
+class ToonAntiAliasTest(unittest.TestCase):
+    """``aa``: the TOON view shaded at ``aa`` times the size and box-filtered down."""
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_toon_aa_edges(self) -> None:
+        """With aa=2 a pixel the card's slanted edge crosses (its 2 x 2 block part covered) comes out
+        between the card's colour and the background on at least 80 % of them; with aa=1 none
+        does. The view, ``multiview``, ``sheet`` and ``diagnostic_sheet`` take it too."""
+        card = diagonal_card()
+        _ = agent.toon.setup(card, shadow_softness=0.0)
+        light = (0.0, -1.0, 0.0)
+        sharp = agent.toon.shade(agent.snapshot.gbuffer([card], "front", size=128), light=light, outlines=False)
+        self.assertEqual(colours(sharp), 2)  # the card, lit, and the background
+        covered = np.any(sharp != BACKGROUND, axis=2)
+        card_colour = sharp[covered][0]
+
+        def between(px: np.ndarray) -> np.ndarray:
+            return np.any(px != card_colour, axis=2) & np.any(px != BACKGROUND, axis=2)
+
+        self.assertFalse(between(sharp).any())
+        fine = agent.snapshot.gbuffer([card], "front", size=256)
+        smooth = agent.toon.shade(fine, light=light, outlines=False, aa=2)
+        self.assertEqual(smooth.shape, (128, 128, 4))
+        coverage = fine.mask(0).reshape(128, 2, 128, 2).sum(axis=(1, 3))
+        crossed = (coverage > 0) & (coverage < 4)
+        self.assertGreater(int(crossed.sum()), 100)
+        self.assertGreaterEqual(float(between(smooth)[crossed].mean()), 0.8)
+        self.assertFalse(between(smooth)[(coverage == 0) | (coverage == 4)].any())  # only the edge blends
+
+        view = agent.snapshot.view_pixels([card], "front", "TOON", size=128, light=light, aa=2)
+        plain = agent.snapshot.view_pixels([card], "front", "TOON", size=128, light=light)
+        self.assertEqual(view.shape, (128, 128, 4))
+        self.assertGreaterEqual(colours(view), colours(plain) + 3)  # a 2 x 2 block is 1/4, 1/2 or 3/4 covered
+        sheets: dict[str, Callable[[int], dict[str, Any]]] = {
+            "multiview": lambda aa: agent.snapshot.multiview([card], views=["front"], modes=["TOON"], size=96,
+                                                             light=light, aa=aa),
+            "sheet": lambda aa: agent.snapshot.sheet([{"objects": [card], "mode": "TOON", "light": light}], size=96,
+                                                     aa=aa),
+            "diagnostic_sheet": lambda aa: agent.snapshot.diagnostic_sheet([card], views=["front"], passes=["TOON"],
+                                                                           size=96, aa=aa),
+        }
+        for name, make in sheets.items():
+            with self.subTest(name=name):
+                one, two = make(1), make(2)
+                self.assertEqual((two["width"], two["height"]), (one["width"], one["height"]))
+                pixels = [saved_pixels(made["filepath"]) for made in (one, two)]
+                self.assertGreater(colours(np.round(pixels[1] * 255.0)), colours(np.round(pixels[0] * 255.0)))
+
+    def test_toon_aa_default_unchanged(self) -> None:
+        """aa is 1 by default in the Python API, where it changes nothing (``style.check``'s numbers
+        stay put); the MCP toon snapshot defaults to 2."""
+        obj = sphere(32, 16)
+        bpy.ops.object.shade_smooth()
+        _ = agent.toon.setup(obj, shadow_softness=0.0)
+        buffer = agent.snapshot.gbuffer([obj], "three_quarter", size=96)
+        np.testing.assert_array_equal(agent.toon.shade(buffer, aa=1), agent.toon.shade(buffer))
+        np.testing.assert_array_equal(agent.snapshot.view_pixels([obj], "three_quarter", "TOON", size=96, aa=1),
+                                      agent.snapshot.view_pixels([obj], "three_quarter", "TOON", size=96))
+        for function in (agent.toon.shade, agent.snapshot.view_pixels, agent.snapshot.multiview, agent.snapshot.sheet,
+                         agent.snapshot.diagnostic_sheet):
+            self.assertEqual(inspect.signature(function).parameters["aa"].default, 1, function.__name__)
+        mcp = importlib.import_module("agent._mcp")  # the MCP layer, which defaults to 2
+        self.assertEqual(inspect.signature(mcp.toon_snapshot).parameters["aa"].default, 2)
+
+    def test_toon_aa_time(self) -> None:
+        """aa=2 at 256 px costs at most 4.5 times aa=1."""
+        obj = sphere(32, 16)
+        bpy.ops.object.shade_smooth()
+        _ = agent.toon.setup(obj)
+
+        def best(aa: int) -> float:
+            _ = agent.snapshot.view_pixels([obj], "three_quarter", "TOON", size=256, aa=aa)  # warm
+            took: list[float] = []
+            for _try in range(3):
+                started = time.perf_counter()
+                _ = agent.snapshot.view_pixels([obj], "three_quarter", "TOON", size=256, aa=aa)
+                took.append(time.perf_counter() - started)
+            return min(took)
+
+        one, two = best(1), best(2)
+        self.assertLessEqual(two, 4.5 * one, f"aa=1 {one:.3f} s, aa=2 {two:.3f} s")
+
+    def test_toon_aa_errors(self) -> None:
+        card = diagonal_card()
+        buffer = agent.snapshot.gbuffer([card], "front", size=101)
+        with self.assertRaisesRegex(ValueError, "aa"):  # 101 px do not split into 2 x 2 blocks
+            _ = agent.toon.shade(buffer, aa=2)
+        for wrong in (0, 5):
+            with self.subTest(aa=wrong), self.assertRaisesRegex(ValueError, "aa"):
+                _ = agent.snapshot.view_pixels([card], "front", "TOON", size=64, aa=wrong)
+        for wrong in ("2", True, 1.5):
+            with self.subTest(aa=wrong), self.assertRaisesRegex(TypeError, "aa"):
+                _ = agent.snapshot.view_pixels([card], "front", "TOON", size=64, aa=cast(Any, wrong))
+        with self.assertRaisesRegex(ValueError, "aa"):  # 2048 x 4 = 8192 px a side, over 4096
+            _ = agent.snapshot.view_pixels([card], "front", "TOON", size=2048, aa=4)
+        with self.assertRaisesRegex(ValueError, "aa"):
+            _ = agent.snapshot.multiview([card], views=["front"], modes=["TOON"], size=64, aa=7)

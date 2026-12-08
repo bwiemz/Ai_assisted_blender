@@ -368,6 +368,7 @@ def view_pixels(
     light: Sequence[float] | None = None,
     matcap: str = "CLAY",
     bounds: tuple[Sequence[float], float] | None = None,
+    aa: int = 1,
 ) -> np.ndarray:
     """
     Render one view of the evaluated objects.
@@ -381,12 +382,15 @@ def view_pixels(
     :param matcap: For MATCAP: one of :data:`MATCAPS`.
     :param bounds: ``(centre, radius)``, a world-space sphere to frame instead of the objects'
         bounds (another renderer's view of the same sphere then lines up pixel for pixel).
+    :param aa: TOON's anti-aliasing, 1 to 4 (``size`` times it at most 4096): shaded at ``aa``
+        times the size and box-filtered down (``agent.toon.shade``). The other modes draw as ever.
     :return: uint8 array of shape (size, size, 4), rows bottom first (Blender pixel order).
         SILHOUETTE is white and opaque where the objects are, black and clear elsewhere; the other
         diagnostic passes (WIREFRAME, MATCAP, PARTS) and TOON draw no wire.
     """
+    factor = _check_aa(aa, size)
     return _render(objects, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map, light=light,
-                   matcap=matcap, bounds=None if bounds is None else _check_bounds(bounds))[0]
+                   matcap=matcap, bounds=None if bounds is None else _check_bounds(bounds), aa=factor)[0]
 
 
 def _check_bounds(value: object) -> tuple[Vector, float]:
@@ -435,6 +439,7 @@ def _render(
     matcap: str = "CLAY",
     bounds: tuple[Vector, float] | None = None,
     notes: _SheetNotes | None = None,
+    aa: int = 1,
 ) -> tuple[np.ndarray, dict[str, float | None]]:
     """
     ``view_pixels``, and the objects whose wire was too dense to draw: name -> the median edge
@@ -444,6 +449,7 @@ def _render(
     the depth where the objects cover a pixel and stays inf elsewhere. ``bounds``: frame this
     (centre, radius) instead. ``notes``: gather here what the view could not show as asked, and
     draw on where a mode cannot instead of raising (UV_CHECKER draws a mesh without UVs in CLAY).
+    ``aa``: TOON's anti-aliasing (checked by the caller).
     """
     _ = _check_name("mode", mode, MODES, "mode")
     _ = _check_name("matcap", matcap, MATCAPS, "matcap")
@@ -455,9 +461,10 @@ def _render(
     if mode == "TOON":
         # agent.toon builds on this module, so it is loaded when first needed, not imported.
         toon = importlib.import_module(".toon", __package__)
-        buffer = _draw_gbuffer(objs, depsgraph, view_matrix, projection, size, toon.gbuffer_attributes(objs))
-        np.minimum(depth, buffer.depth.ravel(), out=depth)
-        shaded: np.ndarray = toon.shade(buffer) if light is None else toon.shade(buffer, light=light)
+        buffer = _draw_gbuffer(objs, depsgraph, view_matrix, projection, size * aa, toon.gbuffer_attributes(objs))
+        near = buffer.depth if aa == 1 else buffer.depth.reshape(size, aa, size, aa).min(axis=(1, 3))
+        np.minimum(depth, near.ravel(), out=depth)
+        shaded: np.ndarray = toon.shade(buffer, aa=aa) if light is None else toon.shade(buffer, light=light, aa=aa)
         return shaded, {}
     if mode in _BUFFER_MODES:
         numbers = _part_numbers(objs)[1] if mode == "PARTS" else None
@@ -872,6 +879,7 @@ def multiview(
     filepath: str | None = None,
     light: Sequence[float] | None = None,
     matcap: str = "CLAY",
+    aa: int = 1,
 ) -> dict[str, Any]:
     """
     Render a contact sheet: one row per mode, one column per view, each cell ``size`` pixels.
@@ -886,6 +894,7 @@ def multiview(
     :param light: For TOON: the direction toward the light, as ``view_pixels`` takes it.
     :param matcap: For MATCAP: one of :data:`MATCAPS`.
     :param filepath: PNG path; default ``<bpy.app.tempdir>/agent_snapshot_<n>.png``.
+    :param aa: TOON's anti-aliasing, as ``view_pixels`` takes it.
     :return: {"filepath", "width", "height", "cells": [[view, mode], ...], "wire_skipped": [names],
         "wire_notes": {name: {"median_edge_px", "views_skipped": [views]}}} with cells in reading
         order (first row left to right, then the next row), and the objects drawn without their
@@ -898,6 +907,7 @@ def multiview(
     rows, cols = len(modes), len(views)
     if rows == 0 or cols == 0:
         raise ValueError("need at least one view and one mode")
+    factor = _check_aa(aa, size)
     sheet = np.zeros((rows * size, cols * size, 4), dtype=np.uint8)
     cells: list[list[str]] = []
     wire_skipped: list[str] = []
@@ -905,7 +915,8 @@ def multiview(
     for r, mode in enumerate(modes):
         for c, view in enumerate(views):
             cell, skipped = _render(
-                objs, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map, light=light, matcap=matcap)
+                objs, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map, light=light, matcap=matcap,
+                aa=factor)
             for name, median in skipped.items():
                 if name not in wire_skipped:
                     wire_skipped.append(name)
@@ -1063,6 +1074,15 @@ def _positive_int(name: str, value: object) -> int:
     return value
 
 
+def _check_aa(aa: object, size: int) -> int:
+    """``aa`` (TOON's anti-aliasing, 1 to 4), checked: ``size`` times it at most ``_MOST_SIZE``."""
+    factor = whole(aa, "aa", low=1, high=4)
+    if size * factor > _MOST_SIZE:
+        raise ValueError(f"aa: {size} px at aa {factor} shades {size * factor} px a side, over the {_MOST_SIZE} a "
+                         "view may; lower size or aa")
+    return factor
+
+
 def _check_size(size: object) -> int:
     if isinstance(size, bool) or not isinstance(size, int):
         raise TypeError(f"size must be an int, not {type(size).__name__}")
@@ -1075,7 +1095,7 @@ def _check_size(size: object) -> int:
 
 @returns("filepath", "width", "height", "panels")
 def sheet(panels: Sequence[Mapping[str, Any]], *, columns: int | None = None, size: int = 384,
-          title: str | None = None, filepath: str | None = None) -> dict[str, Any]:
+          title: str | None = None, filepath: str | None = None, aa: int = 1) -> dict[str, Any]:
     """
     A labelled QA sheet: one cell per panel, each its own view of its own objects, in any pose,
     or a picture made elsewhere (an engine's screenshot) beside them.
@@ -1103,6 +1123,7 @@ def sheet(panels: Sequence[Mapping[str, Any]], *, columns: int | None = None, si
     :param size: Pixels per cell side.
     :param title: A row of text above the cells.
     :param filepath: PNG path; default ``<bpy.app.tempdir>/agent_sheet_<n>.png``.
+    :param aa: TOON panels' anti-aliasing, as ``view_pixels`` takes it.
     :return: {"filepath", "width", "height", "panels": [labels]}, panels in reading order.
     :raises ValueError: No panels, a panel without objects or image, or an unknown key, view, mode,
         object, bone, pose or shape key, or an image that is not a readable file (each names the
@@ -1114,13 +1135,14 @@ def sheet(panels: Sequence[Mapping[str, Any]], *, columns: int | None = None, si
         raise ValueError("sheet needs at least one panel")
     cell_size = _check_size(size)
     per_row = _positive_int("columns", columns) if columns is not None else math.ceil(math.sqrt(len(panels)))
-    cells, labels = _render_panels(panels, cell_size, None)
+    cells, labels = _render_panels(panels, cell_size, None, _check_aa(aa, cell_size))
     return _assemble(cells, min(per_row, len(cells)), cell_size, title, filepath, labels)
 
 
-def _render_panels(panels: Sequence[Mapping[str, Any]], cell_size: int, framing: Sequence[bpy.types.Object] | None
-                   ) -> tuple[list[npt.NDArray[np.float32]], list[str]]:
-    """Each panel rendered and labelled, top row first; ``framing``: frame all on these objects."""
+def _render_panels(panels: Sequence[Mapping[str, Any]], cell_size: int, framing: Sequence[bpy.types.Object] | None,
+                   aa: int = 1) -> tuple[list[npt.NDArray[np.float32]], list[str]]:
+    """Each panel rendered and labelled, top row first; ``framing``: frame all on these objects; ``aa``: TOON's
+    anti-aliasing."""
     cells: list[npt.NDArray[np.float32]] = []
     labels: list[str] = []
     for index, panel in enumerate(panels):
@@ -1147,7 +1169,7 @@ def _render_panels(panels: Sequence[Mapping[str, Any]], cell_size: int, framing:
             pixels, _skipped = _render(objs, view, mode, size=cell_size, wire=bool(panel.get("wire", False)),
                                        attribute=panel.get("attribute"), uv_map=panel.get("uv_map"),
                                        framing=framing, light=panel.get("light"),
-                                       matcap=panel.get("matcap", "CLAY"), bounds=close_up)
+                                       matcap=panel.get("matcap", "CLAY"), bounds=close_up, aa=aa)
         cells.append(_label_cell(_opaque(pixels), label, cell_size))
         labels.append(label)
     return cells, labels
@@ -1550,7 +1572,7 @@ def _part_bounds(objs: Sequence[bpy.types.Object], part: object) -> tuple[Vector
 def diagnostic_sheet(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *,
                      views: str | Sequence[str] = "TURNTABLE_8", passes: Sequence[str] = DIAGNOSTIC_PASSES,
                      size: int = 256, part: str | None = None, matcap: str = "CLAY",
-                     filepath: str | None = None) -> dict[str, Any]:
+                     filepath: str | None = None, aa: int = 1) -> dict[str, Any]:
     """
     The sheet a critic reads: one row per pass, one column per view, each cell labelled
     ``"<view> <pass>"``, with the PARTS legend above when PARTS is drawn. The scene is not changed.
@@ -1564,6 +1586,7 @@ def diagnostic_sheet(objects: bpy.types.Object | str | Sequence[bpy.types.Object
     :param part: A part's name: every cell is framed on that part's faces (a close-up).
     :param matcap: The MATCAP picture: one of :data:`MATCAPS`.
     :param filepath: PNG path; default ``<bpy.app.tempdir>/agent_sheet_<n>.png``.
+    :param aa: A TOON pass's anti-aliasing, as ``view_pixels`` takes it.
     :return: ``filepath``, ``width``, ``height``, ``views`` and ``passes`` (as drawn, presets
         expanded), ``legend`` ({number: part name}, the numbers PARTS tags its parts with) and
         ``notes``: what a row could not show as asked. With PARTS, the objects drawn without
@@ -1585,6 +1608,7 @@ def diagnostic_sheet(objects: bpy.types.Object | str | Sequence[bpy.types.Object
     if "ATTRIBUTE" in rows:
         raise ValueError("passes: ATTRIBUTE needs an attribute to draw; draw it with multiview(attribute=...)")
     cell = _check_size(size)
+    factor = _check_aa(aa, cell)
     look = _check_name("matcap", matcap, MATCAPS, "matcap")
     framed = None if part is None else _part_bounds(objs, part)
     drawn_parts = "PARTS" in rows
@@ -1595,7 +1619,7 @@ def diagnostic_sheet(objects: bpy.types.Object | str | Sequence[bpy.types.Object
     for mode in rows:
         for view in names:
             pixels, _skipped = _render(objs, view, mode, size=cell, wire=False, attribute=None, uv_map=None,
-                                       matcap=look, bounds=framed, notes=gathered)
+                                       matcap=look, bounds=framed, notes=gathered, aa=factor)
             label = f"{view} {mode}"
             cells.append(_label_cell(_opaque(pixels), label, cell))
             labels.append(label)

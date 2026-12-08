@@ -419,6 +419,12 @@ class McpTest(unittest.TestCase):
         self.assertEqual(result["cells"], [["front", "TOON"], ["right", "TOON"]])
         with self.assertRaisesRegex(TypeError, "light"):  # toon's contract for a light that is not 3 numbers
             _ = agent._mcp.toon_snapshot([cube.name], light=[1.0, 0.0])
+        sharp = agent._mcp.toon_snapshot([cube.name], views=["front"], size=64, light=[1.0, 0.0, 0.0], aa=1)
+        smooth = agent._mcp.toon_snapshot([cube.name], views=["front"], size=64, light=[1.0, 0.0, 0.0])  # aa=2
+        self.assertEqual((sharp["width"], smooth["width"]), (64, 64))
+        self.assertNotEqual(sharp["png_base64"], smooth["png_base64"])
+        with self.assertRaisesRegex(ValueError, "aa"):
+            _ = agent._mcp.toon_snapshot([cube.name], aa=9)
 
     def test_style_check(self) -> None:
         cube = toon_cube(off_face=False)
