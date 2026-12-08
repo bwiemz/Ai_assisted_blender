@@ -222,6 +222,30 @@ def without_faces(obj: bpy.types.Object, part: str) -> None:
     assert part in parts.names(obj).values()
 
 
+
+def scanned(cost: npt.NDArray[np.float64]) -> list[int]:
+    """The pairing regen._monotone made before it was vectorised (gap list 6's debt, Task 183): a
+    reference for which of equal-cost paths it picks."""
+    rows, columns = cost.shape
+    best = np.full((rows, columns), np.inf)
+    came = np.zeros((rows, columns), dtype=np.int64)
+    best[0, 0] = cost[0, 0]
+    for i in range(1, rows):
+        before = best[i - 1]
+        lowest = np.minimum.accumulate(before)
+        where = np.zeros(columns, dtype=np.int64)
+        running = 0
+        for j in range(columns):
+            if before[j] < before[running]:
+                running = j
+            where[j] = running
+        best[i, 1:] = cost[i, 1:] + lowest[:-1]
+        came[i, 1:] = where[:-1]
+    pick = [int(np.argmin(best[rows - 1]))]
+    for i in range(rows - 1, 0, -1):
+        pick.append(int(came[i, pick[-1]]))
+    return pick[::-1]
+
 class RegenRequest(unittest.TestCase):
     folder: Path
 
@@ -602,6 +626,17 @@ class RegenHelpers(unittest.TestCase):
     @override
     def setUp(self) -> None:
         _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_monotone_picks_as_the_scan_before_it(self) -> None:
+        """Of equal-cost pairings, _monotone picks the one the per-column scan it replaced picked
+        (each row from the first column of the least cost before it), pair for pair."""
+        monotone = regen._monotone  # pyright: ignore[reportPrivateUsage]  (the pairing integrate's rim match uses)
+        rng = np.random.default_rng(5)
+        for rows, columns in ((1, 1), (2, 2), (2, 5), (3, 6), (4, 9), (6, 12), (8, 20)):
+            for levels in (2.0, 4.0):
+                for _ in range(20):
+                    ties = np.round(rng.random((rows, columns)) * levels) / levels
+                    self.assertEqual(monotone(ties), scanned(ties), ties)
 
     def test_monotone_pairs_least_cost_and_scales(self) -> None:
         """_monotone's pairs are the least-cost strictly increasing ones (row 0 with column 0), as a
