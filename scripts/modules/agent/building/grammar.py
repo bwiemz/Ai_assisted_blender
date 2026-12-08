@@ -34,13 +34,12 @@ from __future__ import annotations
 __all__ = ("SPLITS", "TERMINALS", "Cell", "evaluate")
 
 import math
-import random
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
-from .._numbers import number, shown, whole
+from .._numbers import number, seeded, shown
 from ..schema import suggest
 
 #: The parts a grammar ends in, each a mesh piece ``building.facade`` builds.
@@ -232,6 +231,19 @@ def _compiled(rules: object) -> dict[str, _Split | _Choice]:
     return found
 
 
+def _given_args(rules: object) -> list[tuple[str, str, Mapping[str, Any]]]:  # pyright: ignore[reportUnusedFunction] (facade checks the args with it)
+    """
+    Every terminal the rules give ``args`` to, on each part and option whether a seed would pick
+    it or not: (``<rule>/<terminal>``, the terminal, its args).
+    """
+    found: list[tuple[str, str, Mapping[str, Any]]] = []
+    for name, rule in _compiled(rules).items():
+        given = ([(target, part.args) for part in rule.parts for target in part.rules] if isinstance(rule, _Split)
+                 else [(target, args) for target, _weight, args in rule.options])
+        found.extend((f"{name}/{target}", target, args) for target, args in given if args)
+    return found
+
+
 def _sizes(split: _Split, extent: float, name: str) -> list[tuple[_Part, int, float]]:
     """Each part's slices along the split: (part, repeat index, size)."""
     fixed = sum(part.amount for part in split.parts if part.kind == "m")
@@ -285,7 +297,7 @@ def evaluate(rules: Mapping[str, Mapping[str, Any]], start: str, width: float, h
         raise ValueError(f"start: unknown rule {start!r}{suggest(str(start), known)}")
     wide = number(width, "width", low=0.0, high=_MOST_SIZE, above=True)
     tall = number(height, "height", low=0.0, high=_MOST_SIZE, above=True)
-    chance = random.Random(whole(seed, "seed", low=-(2**63), high=2**63 - 1))
+    chance = seeded(seed)
     cells: list[Cell] = []
 
     def apply(name: str, x: float, y: float, w: float, h: float, path: str, args: Mapping[str, Any],

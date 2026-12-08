@@ -27,7 +27,7 @@ from typing import Any, cast
 import numpy as np
 import numpy.typing as npt
 
-from .._numbers import number, shown, whole
+from .._numbers import number, seeded, shown, whole
 from .._result import returns
 from ..shapes.core import choice, points
 from ..terrain import Heightfield
@@ -712,7 +712,7 @@ def road_network(bounds: tuple[float, float, float, float], *, kind: str = "GRID
     every = whole(main_every, "main_every", low=1)
     sizes = _widths(widths)
     shift = number(jitter, "jitter", low=0.0, high=_MOST_JITTER)
-    chance = random.Random(whole(seed, "seed", low=-(2**63), high=2**63 - 1))
+    chance = seeded(seed)
     if heightfield is not None and not isinstance(cast(object, heightfield), Heightfield):
         raise TypeError(f"heightfield must be a terrain.Heightfield or None, not {shown(heightfield)}")
     if heightfield is not None and shape != "ORGANIC":

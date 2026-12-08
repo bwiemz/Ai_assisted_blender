@@ -24,9 +24,9 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
-from .._numbers import number, shown, whole
+from .._numbers import number, seeded, shown, whole
 from ..shapes.core import name_arg
-from ._plan import SLOTS, Faces, Floats, inset, materials
+from ._plan import SLOTS, Faces, Floats, inset, materials, named
 from ._plan import footprint as outline_of
 from .facade import CELL_ATTRIBUTE, RECORD
 
@@ -80,13 +80,29 @@ def _glass(obj: bpy.types.Object) -> dict[int, tuple[float, float, float, float,
                    float(co[ids, 1].max())) for cell, ids in corners.items()}
 
 
+def _record(obj: bpy.types.Object) -> dict[str, Any]:
+    """A facade's record, else an error naming the facade."""
+    try:
+        found = cast(object, json.loads(str(obj[RECORD])))
+    except ValueError as error:
+        raise ValueError(f"building: {obj.name!r}'s {RECORD!r} record is not JSON ({error})") from None
+    record = cast(dict[str, object], found) if isinstance(found, dict) else {"cells": None}
+    cells = record.get("cells", [])
+    if not isinstance(cells, list) or not all(isinstance(cell, dict) for cell in cast(list[object], cells)):
+        raise ValueError(f"building: {obj.name!r}'s {RECORD!r} record is not a facade's (an object with a list of "
+                         "cells)")
+    return cast(dict[str, Any], record)
+
+
 def interior_cards(building: bpy.types.Collection, *, depth: float = 3.0, atlas_cells: int = 8,
                    seed: int = 0) -> bpy.types.Object:
     """
     Put a card behind each glazed window of a building, for an interior-mapping shader: one quad
     per facade cell in ``GLAZED`` that has glass, as wide and tall as its glass, ``depth`` metres
     behind its innermost glass (in the facade's own depth, whatever its scale), looking out
-    through it.
+    through it. Which cells are windows comes from each facade's record (``agent_facade``), the
+    glass from its mesh: a facade edited by hand keeps its record's cells, and a cell with no glass
+    left gets no card.
 
     :param building: A collection holding facades (``building.mass``, or ``facade`` objects you
         placed), searched with its child collections.
@@ -104,7 +120,7 @@ def interior_cards(building: bpy.types.Collection, *, depth: float = 3.0, atlas_
         raise TypeError(f"building must be a collection, not {shown(building)}")
     deep = number(depth, "depth", low=0.0, above=True)
     count = whole(atlas_cells, "atlas_cells", low=1, high=_MOST_CELLS)
-    rooms = random.Random(whole(seed, "seed", low=-(2**63), high=2**63 - 1))
+    rooms = seeded(seed)
     facades = sorted((obj for obj in building.all_objects if obj.type == 'MESH' and RECORD in obj), key=lambda o: o.name)
     if not facades:
         raise ValueError(f"building: {building.name!r} holds no facades (objects with {RECORD!r})")
@@ -115,7 +131,7 @@ def interior_cards(building: bpy.types.Collection, *, depth: float = 3.0, atlas_
         room = faces.bm.faces.layers.int.new(CARD_ATTRIBUTE)
         placed: list[dict[str, Any]] = []
         for obj in facades:
-            record = cast(dict[str, Any], json.loads(str(obj[RECORD])))
+            record = _record(obj)
             glass = _glass(obj)
             matrix = obj.matrix_world.copy()
             scale = max((matrix.to_3x3() @ Vector((0.0, 1.0, 0.0))).length, 1e-12)
@@ -141,7 +157,7 @@ def interior_cards(building: bpy.types.Collection, *, depth: float = 3.0, atlas_
     created: list[bpy.types.Material] = []
     card_material = materials([("AgentInterior", _CARD_COLOUR)], created)
     try:
-        obj = faces.finish(f"{building.name}_interiors", card_material, building, uvs=False)
+        obj = faces.finish(named(building.name, "_interiors"), card_material, building, uvs=False)
     except BaseException:
         for material in created:
             bpy.data.materials.remove(material)
@@ -245,7 +261,7 @@ def floor_plan(footprint: Sequence[Sequence[float]], *, rooms: int, min_room: fl
     if count > most:
         raise ValueError(f"rooms: at most {most} rooms at least {least:g} m across fit in {wide:g} x {deep:g} m, "
                          f"not {count}")
-    base = whole(seed, "seed", low=-(2**63), high=2**63 - 1)
+    base = whole(seed, "seed", low=-(2**63), high=2**63 - 1) % 2**64  # Random seeds an int by its absolute value
     label = name_arg(name)
     for attempt in range(_TRIES):
         layout = _layout(wide, deep, count, least, gap + 2.0 * thick, random.Random(base * _TRIES + attempt))

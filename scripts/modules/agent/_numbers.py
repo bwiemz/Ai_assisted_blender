@@ -10,10 +10,11 @@ argument, where ``math.isfinite`` and ``float`` would raise ``OverflowError``.
 
 from __future__ import annotations
 
-__all__ = ("MOST_INT", "as_float", "finite", "number", "real", "shown", "whole")
+__all__ = ("MOST_INT", "as_float", "finite", "number", "real", "seeded", "shown", "whole")
 
 import math
 import numbers
+import random
 from typing import SupportsFloat, SupportsIndex, TypeGuard
 
 import numpy as np
@@ -100,3 +101,12 @@ def whole(value: object, arg: str, *, low: int, high: int | None = None) -> int:
     if result > most:
         raise ValueError(f"{arg} must be at most {most}, not {shown(result)}")
     return result
+
+
+def seeded(value: object, arg: str = "seed") -> random.Random:
+    """
+    A ``random.Random`` for a seed, a whole number from -2**63 to 2**63 - 1, else an error naming
+    ``arg``. A negative seed is taken modulo 2**64 (one of 0 or more as it is): ``random.Random``
+    seeds an int by its absolute value, which would give a seed and its negative the same numbers.
+    """
+    return random.Random(whole(value, arg, low=-(2**63), high=2**63 - 1) % 2**64)

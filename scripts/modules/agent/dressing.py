@@ -32,7 +32,7 @@ import numpy.typing as npt
 from mathutils import Matrix, Vector, kdtree
 from mathutils.bvhtree import BVHTree
 
-from ._numbers import number, shown, whole
+from ._numbers import number, real, shown, whole
 from ._seams import components as _components
 from ._surface import world_matrix
 from .shapes.core import choice, flag
@@ -77,6 +77,9 @@ _RAYS = 12  # occlusion rays per vertex
 _LIFT = 1e-4  # metres: rays start this far off the surface
 _CREVICE = 1.0  # metres: the farthest MOSS, DIRT and WET look for crevices unless told
 _ON = 1e-4  # metres: a point this little behind a face is on it (the BVH's float32 points)
+_SLACK = 0.01  # metres a ray back to a FLOOR_WALL candidate's wall looks past its wall_distance
+_LEAST_NOISE = 1e-4  # metres: blend_mask's least noise feature (0 is none)
+_VECTORS = ("position", "normal", "tangent")
 _ACROSS = 0.25  # metres: rays at most this far apart look for the wall behind a prop backed against it
 _MOST_ACROSS = 32  # and at most this many
 _INSET = 0.02  # metres: from this far inside the prop's back
@@ -91,7 +94,10 @@ class Candidate:
     out of the surface, ``tangent`` along it (along the wall for walls and the floor beside them,
     such that normal x tangent points up a wall or away from it), of ``kind`` (one of ``KINDS``).
     ``area`` is the surface area in square metres it stands for: the area searched, shared among
-    the candidates found on it (``place``'s densities count by it).
+    the candidates found on it (``place``'s densities count by it). ``wall_distance``, on
+    FLOOR_WALL and CORNER candidates from ``candidates``, is how near a wall they were found: on a
+    FLOOR_WALL one ``place`` looks back for the wall that far (None: past the prop's reach and
+    10 m more).
     """
 
     position: tuple[float, float, float]
@@ -100,6 +106,7 @@ class Candidate:
     object: str
     kind: str
     area: float = 0.0
+    wall_distance: float | None = None
 
 
 # -- Gathering surfaces ----------------------------------------------------------------------------
@@ -307,7 +314,9 @@ def candidates(objects: bpy.types.Object | bpy.types.Collection | Sequence[bpy.t
     no two nearer than ``spacing``. Faces count as up within 25 degrees of +Z, down within 25 of
     -Z and as walls within 6 degrees of vertical; faces of a kind joined by edges make a surface,
     and surfaces under ``min_area`` (walls under 1 m tall) are left out. The floor is at
-    ``floor_z``, else the lowest upward face. By ``kind``:
+    ``floor_z``, else the lowest upward face. Only mesh objects are read: collection instances
+    (``kit.assemble``'s cells) are not, so make them real first
+    (``bpy.ops.object.duplicates_make_real``). By ``kind``:
 
     - ``TOP``: upward faces over the floor with 0.3 m free above.
     - ``FLOOR_WALL``: the floor within ``wall_distance`` of a wall; the tangent runs along the
@@ -403,8 +412,10 @@ def candidates(objects: bpy.types.Object | bpy.types.Collection | Sequence[bpy.t
     passed = np.flatnonzero(keep)
     spaced = passed[_spaced(points[passed], step)]
     share = searched * (len(passed) / thrown) / len(spaced) if len(spaced) else 0.0
+    backing = reach if look in _BACKED else None
     return [Candidate(position=_triple(points[k]), normal=_triple(normals[k]), tangent=_triple(tangents[k]),
-                      object=found.names[int(found.owner[which[k]])], kind=look, area=share) for k in spaced]
+                      object=found.names[int(found.owner[which[k]])], kind=look, area=share,
+                      wall_distance=backing) for k in spaced]
 
 
 def _darts_for(amount: float, spacing: float, power: int) -> int:
@@ -549,10 +560,38 @@ def _spots(value: object) -> list[Candidate]:
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
         raise TypeError(f"candidates must be a list of Candidate, not {shown(value)}")
     spots = list(value)
-    for spot in spots:
+    for k, spot in enumerate(spots):
         if not isinstance(spot, Candidate):
             raise TypeError(f"candidates must hold Candidate (from candidates()), not {shown(spot)}")
-    return cast(list[Candidate], spots)
+        for name in _VECTORS:
+            given = cast(object, getattr(spot, name))
+            if isinstance(given, (str, bytes)) or not isinstance(given, (Sequence, np.ndarray)) or len(given) != 3 \
+                    or not all(real(item) for item in cast(Sequence[object], given)):
+                raise TypeError(f"candidates[{k}].{name} must be 3 numbers, not {shown(given)}")
+        if not real(spot.area) or (spot.wall_distance is not None and not real(spot.wall_distance)):
+            raise TypeError(f"candidates[{k}]: area and wall_distance must be numbers")
+        if spot.kind not in KINDS:
+            raise ValueError(f"candidates[{k}].kind must be one of {', '.join(KINDS)}, not {shown(spot.kind)}")
+    found = cast(list[Candidate], spots)
+    try:
+        values = np.array([(*spot.position, *spot.normal, *spot.tangent) for spot in found],
+                          dtype=np.float64).reshape(-1, 9)
+        sizes = np.array([(spot.area, 1.0 if spot.wall_distance is None else spot.wall_distance) for spot in found],
+                         dtype=np.float64).reshape(-1, 2)
+    except OverflowError:
+        raise ValueError("candidates: a number is too large for a float") from None
+    bad = np.argwhere(~(np.abs(values) <= _MOST_SIZE))  # nan fails every comparison
+    if len(bad):
+        k, j = (int(i) for i in bad[0])
+        raise ValueError(f"candidates[{k}].{_VECTORS[j // 3]} must be finite and within {_MOST_SIZE:g} m, not "
+                         f"{shown(getattr(found[k], _VECTORS[j // 3]))}")
+    wrong = np.flatnonzero(~((sizes[:, 0] >= 0.0) & (sizes[:, 0] <= _MOST_SIZE**2) & (sizes[:, 1] > 0.0)
+                             & (sizes[:, 1] <= _MOST_REACH)))
+    if len(wrong):
+        k = int(wrong[0])
+        raise ValueError(f"candidates[{k}]: area must be from 0 to {_MOST_SIZE**2:g} and wall_distance over 0 and at "
+                         f"most {_MOST_REACH:g}, not {shown(found[k].area)} and {shown(found[k].wall_distance)}")
+    return found
 
 
 @dataclass(frozen=True)
@@ -719,8 +758,10 @@ def _against(scene: _Scene, box: _Box, offsets: Floats, spot: Candidate, check: 
     """
     The move (a world vector along normal x tangent, out of the wall or corner) that stands a prop
     on a FLOOR_WALL or CORNER candidate against what is behind it, as a ray from the candidate
-    (``_LOOK`` over it, or half the prop's height if less) back past the prop's own reach plus
-    ``_MOST_REACH`` finds it; none where nothing is. With ``check``, a prop that still meets the
+    (``_LOOK`` over it, or half the prop's height if less) back finds it: on a FLOOR_WALL candidate
+    with a ``wall_distance``, that far (and ``_SLACK``), None when nothing is there (an opening is
+    behind it, not its wall); else past the prop's own reach plus ``_MOST_REACH``, no move when
+    nothing is. With ``check``, a prop that still meets the
     scene there (a corner's other wall) moves out further (``_out``). None when no step clears it,
     when the ray meets a face's back (the candidate is inside a wall), or when the wall (on a
     CORNER, either wall) does not run behind the prop's whole width (``_backed``): it would stand
@@ -735,10 +776,11 @@ def _against(scene: _Scene, box: _Box, offsets: Floats, spot: Candidate, check: 
     behind = float((offsets @ -away).max())
     lift = min(_LOOK, float(np.ptp(offsets @ normal)) / 2.0)
     start = Vector((np.array(spot.position) + normal * lift).tolist())
-    hit, facing, _index, distance = scene.tree.ray_cast(start, Vector((-away).tolist()),
-                                                        max(behind, 0.0) + _MOST_REACH)
+    wall = spot.wall_distance if spot.kind == "FLOOR_WALL" else None
+    reach = max(behind, 0.0) + _MOST_REACH if wall is None else wall + _SLACK
+    hit, facing, _index, distance = scene.tree.ray_cast(start, Vector((-away).tolist()), reach)
     if hit is None or facing is None or distance is None:
-        return np.zeros(3)
+        return np.zeros(3) if wall is None else None
     if float(np.dot(np.array(facing), away)) < 0.0:  # met a face's back: the candidate is inside a wall
         return None
     shift = behind - distance + 2.0 * _GAP  # its back 4 mm off the wall: _out's test box stands 2 mm off
@@ -859,7 +901,9 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
 
     On FLOOR_WALL and CORNER candidates a prop then slides along normal x tangent (out of its
     wall or corner) to stand against what is behind it: a ray from the candidate, 5 cm over it,
-    finds that within the prop's reach and 10 m more (nothing found: it stays on the candidate).
+    finds that within a FLOOR_WALL candidate's ``wall_distance`` (nothing found: an opening is
+    behind it, and it places nothing), else within the prop's reach and 10 m more (nothing found:
+    it stays on the candidate).
     Against a wall it needs the wall behind its whole width, and in a corner both walls (rays at
     most 25 cm apart across it, each meeting a wall within 10 cm behind it), so none stands in or
     over a doorway or past a wall's end; a candidate whose ray meets the back of a face (inside a
@@ -876,12 +920,14 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
 
     :param props: Names to objects (any type; bounds from ``bound_box``, or for an empty showing a
         collection, from the collection's objects). A copy keeps the prop's world rotation and
-        scale (a parent's included).
+        scale (a parent's included), and shares its animation: a prop whose transform is animated
+        takes every copy back to the prop's own place on playback.
     :param candidates: Candidates from ``candidates``.
     :param rules: The rules, as above.
     :param seed: Random seed: the same seed, scene and arguments give the same layout.
     :param avoid_overlap: Refuse placements that overlap.
-    :param collection: Where the props go; None is the active collection.
+    :param collection: Where the props go, not one linked from a library; None is the active
+        collection.
     :return: The new objects, in the order placed.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For a rule naming an unknown prop, kind or align, with both or neither of
@@ -900,6 +946,9 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
     if given_collection is not None and not isinstance(given_collection, bpy.types.Collection):
         raise TypeError(f"collection must be a collection or None, not {shown(given_collection)}")
     target = given_collection if given_collection is not None else bpy.context.collection
+    if target.library is not None:
+        raise ValueError(f"collection: {target.name!r} is linked from {target.library.filepath!r} and cannot take "
+                         "objects; give a collection of this file")
     eligible = [np.array([spot.kind in plan.kinds for spot in spots], dtype=np.bool_) for plan in plans]
     wanted: list[int] = []
     for k, (plan, ok) in enumerate(zip(plans, eligible, strict=True)):
@@ -974,12 +1023,12 @@ def place(props: Mapping[str, bpy.types.Object], candidates: Sequence[Candidate]
                 if avoid and scene is not None and (boxes.hits(box) or scene.hits(box)):
                     continue
                 obj = cast(bpy.types.Object, proto.copy())
+                placed.append(obj)  # taken away again if anything after fails
                 obj.parent = None
                 full = np.eye(4)
                 full[:3, :3], full[:3, 3] = linear, origin
                 obj.matrix_world = Matrix(full.tolist())
                 target.objects.link(obj)
-                placed.append(obj)
                 boxes.add(box)
                 used[index] = True
                 made += 1
@@ -1078,7 +1127,7 @@ def blend_mask(obj: bpy.types.Object, kind: str, *, attribute: str | None = None
         nearly) to 2 (any face not straight down).
     :param ao: Use ambient occlusion (12 rays a vertex) for crevices and shelter.
     :param curvature: Use curvature: hollows for DIRT and WET, less on sharp ridges for MOSS.
-    :param noise_scale: Noise feature size in metres; 0 is none.
+    :param noise_scale: Noise feature size in metres, at least 0.1 mm; 0 is none.
     :param ao_distance: How far occlusion looks, in metres. None is a quarter of the bounding
         box's diagonal, at most 1 m for MOSS, DIRT and WET, whose crevices are near (dirt gathers
         along a room's walls, not across its floor); SNOW's shelter looks the whole quarter.
@@ -1104,6 +1153,8 @@ def blend_mask(obj: bpy.types.Object, kind: str, *, attribute: str | None = None
     occlusion = flag(ao, "ao")
     bends = flag(curvature, "curvature")
     feature = number(noise_scale, "noise_scale", low=0.0, high=_MOST_SIZE)
+    if 0.0 < feature < _LEAST_NOISE:
+        raise ValueError(f"noise_scale must be 0 (none) or at least {_LEAST_NOISE:g} m, not {feature:g}")
     look_at = None if ao_distance is None else number(ao_distance, "ao_distance", low=0.0, high=_MOST_SIZE, above=True)
     noise_seed = whole(seed, "seed", low=0)
     if not len(mesh.vertices):

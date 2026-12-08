@@ -9,6 +9,7 @@
 import math
 import unittest
 from typing import Any, override
+from unittest import mock
 
 import bmesh
 import bpy
@@ -335,6 +336,72 @@ class KitTest(unittest.TestCase):
                 pieces = [kit.piece(kind, spec) for kind in kit.KINDS]
                 self.assertEqual(kit.check(pieces, spec)["issues"], [])
 
+
+
+class KitMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors for the modular kit (G33)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_degenerate_specs_are_refused(self) -> None:
+        """Sizes too small to build (a hair-thin wall, a wall as thick as it is long, a pin-hole
+        opening, a trim row under a pixel) are refused by the spec, naming the field."""
+        with self.assertRaisesRegex(ValueError, "thickness"):
+            _ = kit.KitSpec(thickness=1e-7)
+        with self.assertRaisesRegex(ValueError, "thickness"):
+            _ = kit.KitSpec(length=0.5, snap=0.5, thickness=0.5)
+        with self.assertRaisesRegex(ValueError, "door_width"):
+            _ = kit.KitSpec(opening=kit.Opening(door_width=1e-9))
+        with self.assertRaisesRegex(ValueError, "trim_rows"):
+            _ = kit.KitSpec(trim_rows=[uv.TrimRow("a", 0.5, 0.5 + 1e-7), uv.TrimRow("b", 0.6, 1.0)])
+        _ = kit.KitSpec(thickness=0.001, opening=kit.Opening(window_width=0.01, window_height=0.01))  # the least
+
+    def test_inside_out_piece_is_reported(self) -> None:
+        """A closed piece with every face flipped (its winding consistent, so manifold) is
+        INSIDE_OUT; the piece as made is not."""
+        spec = kit.KitSpec()
+        wall = kit.piece("WALL", spec)
+        self.assertNotIn("INSIDE_OUT", codes(kit.check([wall], spec)))
+        bm = bmesh.new()
+        bm.from_mesh(mesh_of(wall))
+        _ = bmesh.ops.reverse_faces(bm, faces=list(bm.faces))
+        bm.to_mesh(mesh_of(wall))
+        bm.free()
+        self.assertIn("INSIDE_OUT", codes(kit.check([wall], spec)))
+
+    def test_failed_piece_leaves_no_mesh(self) -> None:
+        """A piece failing as its trims are laid, or as its parts are stamped, leaves no object
+        and no mesh behind."""
+        spec = kit.KitSpec(trim_rows=[uv.TrimRow("frame", 0.0, 0.25), uv.TrimRow("trim", 0.25, 0.5)])
+        counts = (len(bpy.data.objects), len(bpy.data.meshes))
+        with mock.patch.object(kit, "trim_align", side_effect=RuntimeError("trims")), \
+                self.assertRaisesRegex(RuntimeError, "trims"):
+            _ = kit.piece("WALL_WINDOW", spec)
+        with mock.patch.object(kit, "assign", side_effect=RuntimeError("parts")), \
+                self.assertRaisesRegex(RuntimeError, "parts"):
+            _ = kit.piece("WALL_WINDOW", spec)
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes)), counts)
+
+    def test_failed_assemble_leaves_nothing(self) -> None:
+        """An assembly failing at its second cell leaves no collection and no empty behind."""
+        spec = kit.KitSpec()
+        wall = kit.piece("WALL", spec)
+        counts = (len(bpy.data.objects), len(bpy.data.collections))
+        real = kit._cell_matrix  # pyright: ignore[reportPrivateUsage] (the step made to fail)
+        calls: list[int] = []
+
+        def second_fails(cell: tuple[int, int, int], turns: int, given: kit.KitSpec) -> Matrix:
+            calls.append(turns)
+            if len(calls) == 2:
+                raise RuntimeError("cell")
+            return real(cell, turns, given)
+
+        with mock.patch.object(kit, "_cell_matrix", side_effect=second_fails), \
+                self.assertRaisesRegex(RuntimeError, "cell"):
+            _ = kit.assemble({(0, 0, 0): ("WALL", 0), (1, 0, 0): ("WALL", 0)}, {"WALL": wall}, spec=spec)
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.collections)), counts)
 
 if __name__ == "__main__":
     _ = unittest.main()

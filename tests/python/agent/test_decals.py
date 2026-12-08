@@ -322,3 +322,32 @@ class ScatterTest(unittest.TestCase):
         print(f"one decal in {one:.3f} s, 60 scattered in {many:.3f} s")
         self.assertEqual(len(made), 60)
         self.assertLess(many / one, 15.0)  # the target is read once for the call, not once a decal
+
+
+class DecalMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors for decals (G36)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def atlas(self) -> tuple[npt.NDArray[np.float32], dict[str, tuple[int, int]]]:
+        cells = {kind.lower(): decals.textures(kind, 32, seed=k) for k, kind in enumerate(decals.DECAL_KINDS)}
+        return image.atlas(cells, columns=3, cell_size=32, origin="BOTTOM")
+
+    def test_scatter_passes_other_errors_on(self) -> None:
+        """Only a decal that finds no faces is tried elsewhere: any other ValueError is raised."""
+        building = block("Building", (-5.0, -3.0, 0.0), (5.0, 3.0, 8.0))
+        with mock.patch.object(decals, "_project", side_effect=ValueError("broken")), \
+                self.assertRaisesRegex(ValueError, "broken"):
+            _ = decals.scatter(building, self.atlas(), rules=[{"kind": "grime", "count": 2, "where": "WALLS"}])
+
+    def test_scatter_landing_nothing_leaves_nothing(self) -> None:
+        """When no decal lands, the atlas image and material the call made are taken away."""
+        building = block("Building", (-5.0, -3.0, 0.0), (5.0, 3.0, 8.0))
+        before = (len(bpy.data.objects), len(bpy.data.materials), len(bpy.data.images))
+        missed = getattr(decals, "_NoSurface", ValueError)
+        with mock.patch.object(decals, "_project", side_effect=missed("no faces")):
+            made = decals.scatter(building, self.atlas(), rules=[{"kind": "grime", "count": 2, "where": "WALLS"}])
+        self.assertEqual(made, [])
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.materials), len(bpy.data.images)), before)

@@ -20,7 +20,6 @@ import heapq
 import itertools
 import json
 import math
-import random
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
@@ -28,7 +27,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
-from .._numbers import number, shown, whole
+from .._numbers import number, seeded, shown, whole
 from ..building._plan import Colour, Faces, footprint, materials
 from ..building.mass import mass
 from ..building.styles import resolve
@@ -624,7 +623,7 @@ def furniture(graph: RoadGraph, props: Mapping[str, bpy.types.Object], *,
     wanted = _rules(rules, props)
     sample = _sampler(_field(heightfield, "heightfield"))
     rise = number(curb, "curb", low=0.0, high=100.0)
-    chance = random.Random(whole(seed, "seed", low=-(2**63), high=2**63 - 1))
+    chance = seeded(seed)
     label = name_arg(name)
     lined = {(corners[k], corners[(k + 1) % len(corners)]) for corners, _sides, _block in faced_blocks(nodes, roads)
              for k in range(len(corners))}  # a crossing pair with a block on its left
@@ -698,10 +697,20 @@ def furniture(graph: RoadGraph, props: Mapping[str, bpy.types.Object], *,
 # -- Bridges and railways ------------------------------------------------------------------------
 
 
+_STEEPEST = 60.0  # degrees: the most a bridge's or a rail's path may rise in a segment
+
+
 def _open_path(path: object) -> Floats:
     line, cyclic = path_points(path)
     if cyclic:
         raise ValueError("path: it must run between two ends, not round a loop")
+    steps = np.diff(line, axis=0)
+    rises = np.degrees(np.arctan2(np.abs(steps[:, 2]), np.linalg.norm(steps[:, :2], axis=1)))
+    steep = np.flatnonzero(rises > _STEEPEST)
+    if len(steep):
+        k = int(steep[0])
+        raise ValueError(f"path: segment {k} rises {float(rises[k]):.3g} degrees, over the {_STEEPEST:g} a deck or "
+                         "track can follow (a steeper one would twist its sweep)")
     return line
 
 
@@ -771,8 +780,8 @@ def bridge(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float =
     :param part: Put every face in this one part instead.
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For a path that loops or has two points in one place, sizes not over 0,
-        or over 200,000 piers or (with ``railing``) railing posts a side, one every 1.2 m.
+    :raises ValueError: For a path that loops, has two points in one place or a segment rising
+        over 60 degrees, sizes not over 0, or over 200,000 piers or (with ``railing``) railing posts a side, one every 1.2 m.
     """
     line = _open_path(path)
     wide = number(width, "width", low=0.0, high=1000.0, above=True)
@@ -858,8 +867,8 @@ def rail(path: Sequence[Sequence[float]] | bpy.types.Object, *, gauge: float = 1
         and ``ballast``, by material slot.
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For a path that loops or has two points in one place, a gauge or spacing
-        not over 0, over 200,000 sleepers, or (with ``ballast``) over 500,000 places the bed is
+    :raises ValueError: For a path that loops, has two points in one place or a segment rising
+        over 60 degrees, a gauge or spacing not over 0, over 200,000 sleepers, or (with ``ballast``) over 500,000 places the bed is
         sampled at (every ``ground`` cell, or every 2 m without one).
     """
     line = _open_path(path)
@@ -1032,8 +1041,8 @@ def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str |
     :return: A new collection, in the active collection, with a child collection per building and
         ``CITY_RECORD``: ``{"lots": count, "built": [lot index, ...], "skipped": [{"lot", "reason"}]}``.
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For a lot that crosses itself or encloses nothing (naming it), over 50,000
-        lots, buildings whose facades would make over 4,000,000 m^2 in all (each lot's perimeter
+    :raises ValueError: For a lot that crosses itself or encloses nothing (naming it), a style
+        without a floor height, over 50,000 lots, buildings whose facades would make over 4,000,000 m^2 in all (each lot's perimeter
         times its floors' height), floors out of order or range, or an unknown style.
     """
     if isinstance(lots, str | bytes) or not isinstance(cast(object, lots), Sequence | np.ndarray):
@@ -1050,8 +1059,10 @@ def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str |
     fewest, most = (whole(value, f"floors[{k}]", low=1, high=200) for k, value in enumerate(floors))
     if fewest > most:
         raise ValueError(f"floors: the fewest ({fewest}) must not be over the most ({most})")
-    storey = resolve(style).floor_height or 0.0  # a style without one: mass skips every lot
-    chance = random.Random(whole(seed, "seed", low=-(2**63), high=2**63 - 1))
+    storey = resolve(style).floor_height
+    if storey is None:
+        raise ValueError("style: it gives no floor_height, which populate builds every lot's floors with")
+    chance = seeded(seed)
     draws = [(chance.randint(fewest, most), chance.randrange(2**31)) for _ in outlines]  # floors, facade seed
     wall = sum(float(np.linalg.norm(np.roll(outline, -1, axis=0) - outline, axis=1).sum()) * count * storey
                for outline, (count, _facades) in zip(outlines, draws, strict=True))

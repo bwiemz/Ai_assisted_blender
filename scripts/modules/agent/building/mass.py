@@ -15,7 +15,6 @@ __all__ = ("BUILDING_RECORD", "ROOF_KINDS", "mass")
 
 import json
 import math
-import random
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
@@ -24,7 +23,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix
 
-from .._numbers import number, whole
+from .._numbers import number, seeded, whole
 from ..parts import check_name, stamp
 from ..shapes import roof as shapes_roof
 from ..shapes.core import choice, name_arg
@@ -35,6 +34,7 @@ from ._plan import (
     Floats,
     inset,
     materials,
+    named,
     slot_materials,
 )
 from ._plan import footprint as outline_of
@@ -226,7 +226,8 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
         have none), GABLE (with its end walls filled), HIP or MANSARD.
     :param seed: Seeds each side's facade (each side gets its own).
     :param name: The collection's name; Blender adds ``.001`` if it is taken. Its objects are
-        ``<collection>_facade_<side>``, ``<collection>_roof`` and ``<collection>_corners``.
+        ``<collection>_facade_<side>``, ``<collection>_roof`` and ``<collection>_corners`` (the
+        collection's name cut where they would pass Blender's 255 bytes).
     :param part: One part (``agent.parts``) for every face of every object; by default the
         facades' own parts, ``roof`` on the roof and ``trim`` on the corners.
     :return: A new collection, in the active collection, holding the building's objects, with
@@ -249,7 +250,7 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
         storey = chosen.floor_height
     else:
         storey = number(floor_height, "floor_height", low=0.0, above=True)
-    seeds = random.Random(whole(seed, "seed", low=-(2**63), high=2**63 - 1))
+    seeds = seeded(seed)
     label = name_arg(name)
     rules = chosen.rules
     if chosen.floor_height is not None and abs(storey - chosen.floor_height) > 1e-9:
@@ -288,19 +289,19 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
             except BaseException:
                 faces.free()
                 raise
-            deck = faces.finish(f"{prefix}_roof", [*slot_materials(made_materials)[:2], *roofing], collection)
+            deck = faces.finish(named(prefix, "_roof"), [*slot_materials(made_materials)[:2], *roofing], collection)
             created.append(deck)
             _ = stamp(deck, own_part or "roof")
         else:
             outline = [(float(x), float(y), level + top) for x, y in corners]
-            covering = adopt(shapes_roof(outline, kind=kind, overhang=_OVERHANG[kind], name=f"{prefix}_roof",
+            covering = adopt(shapes_roof(outline, kind=kind, overhang=_OVERHANG[kind], name=named(prefix, "_roof"),
                                          uv_scale=TEXEL_DENSITY / TEXTURE_SIZE, part=own_part or "roof"))
             cast(bpy.types.Mesh, covering.data).materials.append(roofing[0])
         placed: list[bpy.types.Object] = []
         for k in range(len(corners)):
             a, b = corners[k], corners[(k + 1) % len(corners)]
             side = adopt(facade(float(np.linalg.norm(b - a)), top + cap, style=sides, seed=seeds.randrange(2**31),
-                                name=f"{prefix}_facade_{k}", part=own_part))
+                                name=named(prefix, f"_facade_{k}"), part=own_part))
             side.matrix_world = _placed(a, b, level)
             placed.append(side)
         dressing = Faces()
@@ -313,7 +314,7 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
             dressing.free()
             raise
         if len(dressing.bm.faces):
-            dressed = dressing.finish(f"{prefix}_corners", slot_materials(made_materials)[:2], collection)
+            dressed = dressing.finish(named(prefix, "_corners"), slot_materials(made_materials)[:2], collection)
             created.append(dressed)
             _ = stamp(dressed, own_part or "trim")
         else:

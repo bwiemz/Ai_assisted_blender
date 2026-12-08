@@ -40,7 +40,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector, geometry
 
-from .._numbers import number, real, whole
+from .._numbers import number, real, shown, whole
 from ..parts import GROUP_PREFIX, check_name, stamp
 
 Array = npt.NDArray[np.float64]
@@ -84,8 +84,11 @@ def points(value: object, arg: str, dims: int, *, least: int) -> Array:
     """A list of ``dims``-D points (at least ``least``) as an array, else an error naming ``arg``."""
     if isinstance(value, (str, bytes)) or not isinstance(value, (Sequence, np.ndarray)):
         raise TypeError(f"{arg} must be a list of {dims}D points, not {type(value).__name__}")
+    _no_text(value, arg)
     try:
         array = np.array(value, dtype=np.float64)
+    except OverflowError:
+        raise ValueError(f"{arg} has a coordinate too large for a float") from None
     except (TypeError, ValueError) as error:
         raise ValueError(f"{arg} must be a list of {dims}D points (numbers): {error}") from error
     if array.ndim != 2 or array.shape[1] != dims:
@@ -95,6 +98,19 @@ def points(value: object, arg: str, dims: int, *, least: int) -> Array:
     if not np.isfinite(array).all():
         raise ValueError(f"{arg} has a coordinate that is not finite")
     return array
+
+
+def _no_text(value: Sequence[object] | np.ndarray, arg: str) -> None:
+    """Refuse strings and bools among points' coordinates, which numpy would take as numbers."""
+    rows = [value] if isinstance(value, np.ndarray) else list(value)
+    for k, row in enumerate(rows):
+        if isinstance(row, np.ndarray):
+            if row.dtype.kind in "bUS":
+                raise TypeError(f"{arg} must hold numbers, not an array of {row.dtype}")
+        elif isinstance(row, Sequence) and not isinstance(row, (str, bytes)):
+            for item in row:
+                if isinstance(item, (str, bytes, bool, np.bool_)):
+                    raise TypeError(f"{arg}[{k}] must be numbers, not {shown(item)}")
 
 
 def unrepeated(array: Array, least: int) -> Array:

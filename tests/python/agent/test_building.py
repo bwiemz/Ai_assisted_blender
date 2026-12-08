@@ -13,6 +13,7 @@ import importlib
 import json
 import math
 import os
+import re
 import tempfile
 import time
 import unittest
@@ -554,6 +555,142 @@ class MassTest(unittest.TestCase):
             building.floor_plan(footprint, rooms=40)
         with self.assertRaisesRegex(ValueError, "rooms"):
             building.floor_plan(footprint, rooms=0)
+
+
+PLAIN = {"start": "floor", "floor_height": 3.0, "floor_rules": ["floor"],
+         "rules": {"floor": {"split": "X", "parts": [{"size": "1r", "rule": "WALL"}]}}}
+
+
+class BuildingMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors for buildings (G34) and the shared point lists (Phase C)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def facades(self, made: bpy.types.Collection) -> list[bpy.types.Object]:
+        found = [obj for obj in made.objects if building.RECORD in obj]
+        return sorted(found, key=lambda obj: int(obj.name.rsplit("_", 1)[1]))
+
+    def test_unpicked_options_args_are_checked(self) -> None:
+        """A terminal's arguments are checked on every part and option, not only those a seed
+        picked: an option of weight 0 with a bad argument is refused."""
+        for terminal, args, error in (("WINDOW", {"shutters": True}, ValueError),
+                                      ("LATTICE_WINDOW", {"lattice": "fine"}, TypeError)):
+            style = {"start": "row", "rules": {
+                "row": {"split": "X", "parts": [{"size": "1r", "rule": "pick"}]},
+                "pick": {"choose": [{"rule": "WALL", "weight": 1.0}, {"rule": terminal, "weight": 0.0, "args": args}]}}}
+            with self.subTest(terminal=terminal), self.assertRaisesRegex(error, f"{terminal}.*{next(iter(args))}"):
+                _ = building.facade(4.0, 3.0, style=style)
+
+    def test_negative_seeds_differ(self) -> None:
+        """A seed and its negative give different results: random.Random seeds an int by its
+        absolute value, so the tools take a negative seed modulo 2**64."""
+        rules = {"row": {"split": "X", "parts": [{"size": "~1m", "rule": "pick"}]},
+                 "pick": {"choose": [{"rule": "WALL"}, {"rule": "WINDOW"}]}}
+
+        def picks(seed: int) -> list[str]:
+            return [cell.rule for cell in grammar.evaluate(rules, "row", 40.0, 3.0, seed=seed)]
+
+        self.assertEqual(picks(5), picks(5))
+        self.assertNotEqual(picks(5), picks(-5))
+        footprint = [(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]
+        rooms = [json.loads(str(building.floor_plan(footprint, rooms=5, seed=s)[building.PLAN_RECORD]))["rooms"]
+                 for s in (2, -2)]
+        self.assertNotEqual(rooms[0], rooms[1])
+
+    def test_pinched_footprints_are_refused(self) -> None:
+        """A footprint whose corner touches another of its sides (no proper crossing) is refused."""
+        counts = (len(bpy.data.objects), len(bpy.data.collections))
+        for outline in ([(0, 0), (4, 0), (4, 4), (8, 4), (8, 8), (4, 8), (4, 4), (0, 4)],  # two squares at a corner
+                        [(0, 0), (8, 0), (8, 8), (4, 0), (0, 8)]):  # a corner on the first side
+            with self.subTest(outline=outline), self.assertRaisesRegex(ValueError, "footprint.*touches"):
+                _ = building.mass(outline, floors=1, style="MODERN")
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.collections)), counts)
+
+    def test_narrow_footprint_is_refused(self) -> None:
+        """A FLAT roof's parapet, 0.25 m thick, on a footprint 0.4 m wide would turn inside out:
+        refused, naming the footprint."""
+        with self.assertRaisesRegex(ValueError, "footprint.*narrow"):
+            _ = building.mass([(0.0, 0.0), (10.0, 0.0), (10.0, 0.4), (0.0, 0.4)], floors=1, style=PLAIN)
+        _ = building.mass([(0.0, 0.0), (10.0, 0.0), (10.0, 0.8), (0.0, 0.8)], floors=1, style=PLAIN)  # its coping ring 0.2 m wide
+
+    def test_interior_cards_name_a_corrupt_record(self) -> None:
+        """A facade whose record is not JSON is named in the error, not left to json's message."""
+        made = building.mass(RECT, floors=1)
+        facade = self.facades(made)[0]
+        facade[building.RECORD] = "{broken"
+        with self.assertRaisesRegex(ValueError, re.escape(facade.name)):
+            _ = building.interior_cards(made)
+
+    def test_mirrored_facade_keeps_cards_behind_its_glass(self) -> None:
+        """A facade mirrored by a negative Y scale gets its cards behind its glass, in its own
+        depth, looking out as its wall does."""
+        made = building.mass(RECT, floors=2)
+        facade = self.facades(made)[0]
+        facade.scale.y = -1.0
+        bpy.context.view_layer.update()
+        cards = building.interior_cards(made, depth=3.0)
+        placed = json.loads(str(cards[building.CARDS_RECORD]))["cards"]
+        mesh, own = mesh_of(cards), mesh_of(facade)
+        world = world_co(cards)
+        m = np.array(facade.matrix_world.inverted())
+        out = np.array(facade.matrix_world.to_3x3() @ Vector((0.0, -1.0, 0.0)))
+        glass = building.SLOTS.index("glass")
+        checked = 0
+        for k, (ring, card) in enumerate(zip(face_vertices(mesh), placed, strict=True)):
+            if card["facade"] != facade.name:
+                continue
+            mine = (cells_of(own) == card["cell"]) & (slots(own) == glass)
+            corners = sorted({v for j, face in enumerate(face_vertices(own)) if mine[j] for v in face})
+            glass_y = float(co_of(own)[corners, 1].max())
+            local = world[ring] @ m[:3, :3].T + m[:3, 3]
+            np.testing.assert_allclose(local[:, 1], glass_y + 3.0, atol=1e-4)
+            self.assertGreater(float(np.dot(np.array(mesh.polygons[k].normal), out)), 0.0)
+            checked += 1
+        self.assertGreater(checked, 0)
+
+    def test_long_names_keep_their_suffixes(self) -> None:
+        """A building named near Blender's 255-byte limit keeps each object's suffix, its name
+        cut instead."""
+        made = building.mass(RECT, floors=1, name="b" * 250)
+        names = [obj.name for obj in made.objects]
+        for k in range(4):
+            self.assertTrue(any(name.endswith(f"_facade_{k}") for name in names), names)
+        self.assertTrue(any(name.endswith("_roof") for name in names), names)
+        self.assertTrue(building.interior_cards(made).name.endswith("_interiors"))
+
+    def test_clockwise_footprint_facades_face_out(self) -> None:
+        """Every facade of a clockwise footprint looks out of the building."""
+        made = building.mass(RECT[::-1], floors=1)
+        centre = np.mean(np.array(RECT), axis=0)
+        facades = self.facades(made)
+        self.assertEqual(len(facades), 4)
+        for obj in facades:
+            out = np.array(obj.matrix_world.to_3x3() @ Vector((0.0, -1.0, 0.0)))[:2]
+            middle = np.array(obj.matrix_world @ Vector((record(obj)["width"] / 2.0, 0.0, 0.0)))[:2]
+            self.assertGreater(float(np.dot(out, middle - centre)), 0.0, obj.name)
+
+    def test_failed_mass_keeps_existing_materials(self) -> None:
+        """A failed building takes away only the materials it made: one already there stays."""
+        _ = bpy.data.materials.new("AgentFacade_wall")
+        module = importlib.import_module("agent.building.mass")
+        counts = (len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials), len(bpy.data.collections))
+        with mock.patch.object(module, "_corners", side_effect=RuntimeError("late")), \
+                self.assertRaisesRegex(RuntimeError, "late"):
+            _ = building.mass(RECT, floors=1)
+        self.assertIn("AgentFacade_wall", bpy.data.materials)
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials),
+                          len(bpy.data.collections)), counts)
+
+    def test_points_refuse_bools_strings_and_overflow(self) -> None:
+        """A point list (shapes.core.points) takes numbers only: a string or a bool is a
+        TypeError naming it, an int too large for a float a ValueError."""
+        for label, bad, error in (("string", [(0, 0), (10, 0), (10, "8"), (0, 8)], TypeError),
+                                  ("bool", [(0, 0), (10, 0), (10, True), (0, 8)], TypeError),
+                                  ("overflow", [(0, 0), (10, 0), (10, 10**400), (0, 8)], ValueError)):
+            with self.subTest(label), self.assertRaisesRegex(error, "footprint"):
+                _ = building.mass(bad, floors=1)  # pyright: ignore[reportArgumentType] (MCP callers send any JSON type)
 
 if __name__ == "__main__":
     _ = unittest.main()

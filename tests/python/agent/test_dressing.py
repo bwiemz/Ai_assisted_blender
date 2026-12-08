@@ -6,10 +6,14 @@
 
 """Set dressing: ``agent.dressing``'s placement candidates, prop placement and blend masks."""
 
+import dataclasses
 import json
 import math
+import shutil
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from typing import Any, cast, override
 
 import bmesh
@@ -668,3 +672,71 @@ class BlendMaskTest(unittest.TestCase):
         self.assertEqual([a.name for a in mesh_of(cube).color_attributes], ["blend_moss"])  # left as it was
         with self.assertRaisesRegex(TypeError, "obj"):
             _ = dressing.blend_mask(bpy.data.objects.new("Empty", None), "MOSS")
+
+
+class DressingMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors for dressing (G36, Phase C)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_place_refuses_a_linked_collection(self) -> None:
+        """A collection linked from a library cannot take objects: refused up front, leaving no
+        copy behind."""
+        folder = Path(tempfile.mkdtemp(prefix="agent_place_library_"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        shelf = bpy.data.collections.new("Shelf")
+        library = folder / "shelf.blend"
+        bpy.data.libraries.write(str(library), {shelf})
+        bpy.data.collections.remove(shelf)
+        libraries: Any = bpy.data.libraries  # The type stubs give `load` no context-manager type.
+        with libraries.load(str(library), link=True) as (_source, target):
+            target.collections = ["Shelf"]
+        # The load swaps the names it was given for the linked collections.
+        linked = cast(bpy.types.Collection, cast(object, target.collections[0]))
+        self.assertIsNotNone(linked.library)
+        walls = room()
+        spots = dressing.candidates([walls], "FLOOR_WALL", spacing=0.5)
+        box_ = crate(0.3)
+        objects = len(bpy.data.objects)
+        with self.assertRaisesRegex(ValueError, "collection.*Shelf"):
+            _ = dressing.place({"crate": box_}, spots, [{"prop": "crate", "count": 1}], collection=linked)
+        self.assertEqual(len(bpy.data.objects), objects)
+
+    def test_place_refuses_bad_candidates(self) -> None:
+        """A candidate's numbers are checked where place takes them: inf, nan and strings are
+        named errors."""
+        box_ = crate(0.3)
+        for value, error in ((math.inf, ValueError), (math.nan, ValueError), ("1", TypeError)):
+            spot = dressing.Candidate(position=cast(Any, (value, 0.0, 0.0)), normal=(0.0, 0.0, 1.0),
+                                      tangent=(1.0, 0.0, 0.0), object="Room", kind="TOP", area=1.0)
+            with self.subTest(value=value), self.assertRaisesRegex(error, r"candidates\[0\]\.position"):
+                _ = dressing.place({"crate": box_}, [spot], [{"prop": "crate", "count": 1}])
+
+    def test_slide_stays_within_the_wall_distance(self) -> None:
+        """A FLOOR_WALL candidate whose wall has an opening straight behind it does not slide
+        through it to a wall beyond: the ray back reaches only its wall_distance, and finding
+        nothing there it places nothing."""
+        walls = doorway(0.0)
+        _x, y, z = ROOM
+        bm = bmesh.new()
+        box(bm, (-2.0, -y / 2 - 2.2, 0.0), (2.0, -y / 2 - 2.0, z))  # a wall 2 m past the doorway
+        _ = mesh_object("Far", bm)
+        found = dressing.candidates([walls], "FLOOR_WALL", spacing=0.15)
+        south = [c for c in found if float(np.cross(c.normal, c.tangent)[1]) > 0.99]  # away from the south wall
+        self.assertTrue(south)
+        spot = dataclasses.replace(south[0], position=(0.0, -y / 2 + 0.1 + 0.26, 0.0))  # in the doorway's middle
+        placed = dressing.place({"crate": crate(0.2)}, [spot], [{"prop": "crate", "count": 1, "align": "WALL"}])
+        for obj in placed:
+            self.assertGreater(float(footprint(obj)[:, 1].min()), -y / 2 - 0.1 - 1e-3, "slid out of the room")
+        self.assertEqual(placed, [])
+
+    def test_noise_scale_has_a_floor(self) -> None:
+        """A noise feature size near 0 (but not 0) is refused: it gives garbage noise."""
+        bm = bmesh.new()
+        box(bm, (-1.0, -1.0, 0.0), (1.0, 1.0, 2.0))
+        cube = mesh_object("Cube", bm)
+        with self.assertRaisesRegex(ValueError, "noise_scale"):
+            _ = dressing.blend_mask(cube, "MOSS", noise_scale=1e-300)
+        self.assertEqual(dressing.blend_mask(cube, "MOSS", noise_scale=0.0), "blend_moss")

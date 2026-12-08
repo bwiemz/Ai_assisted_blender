@@ -20,7 +20,7 @@ from collections.abc import Sequence
 import numpy as np
 import numpy.typing as npt
 
-from .._numbers import number, whole
+from .._numbers import number, seeded
 from ..building._plan import footprint
 from ._near import near_pairs, turns
 from .roads import Road, RoadGraph, checked
@@ -146,7 +146,7 @@ def blocks(graph: RoadGraph, *, sidewalk: float = 0.0) -> list[Floats]:
 
     :param graph: A ``RoadGraph`` (``road_network``'s or ``RoadGraph.from_dict``'s).
     :param sidewalk: Move each block in this many metres more: the land behind ``road_mesh``'s
-        sidewalks of this width (3 m unless given otherwise), for ``lots`` whose buildings keep
+        sidewalks of this width (``road_mesh`` makes them 3 m by default), for ``lots`` whose buildings keep
         off the pavement. A block with no room left is left out.
     :return: The blocks, in metres.
     :raises TypeError: For a graph, crossing or road of the wrong type.
@@ -339,7 +339,7 @@ def lots(block: Floats | Sequence[Sequence[float]], *, frontage: float = 12.0, d
     corners, _level = footprint(block, "block")
     wide = number(frontage, "frontage", low=0.0, high=_MOST_SIZE, above=True)
     given = None if depth is None else number(depth, "depth", low=0.0, high=_MOST_SIZE, above=True)
-    chance = random.Random(whole(seed, "seed", low=-(2**63), high=2**63 - 1))
+    chance = seeded(seed)
     first, second = _box(corners)
     deep = min(first[2] - first[1], second[2] - second[1]) / 2.0 if given is None else given
     if _area(corners) / wide / deep > _MOST_LOTS:  # one at a time: a hair by a hair is 0 m2

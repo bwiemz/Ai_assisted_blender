@@ -36,7 +36,7 @@ from ..schema import suggest
 from ..shapes import arch, railing
 from ..shapes.core import Grid, Layout, add_grid, name_arg
 from ._plan import SLOTS, TEXEL_DENSITY, TEXTURE_SIZE, slot_materials
-from .grammar import Cell, evaluate
+from .grammar import Cell, _given_args, evaluate  # pyright: ignore[reportPrivateUsage] (the package's own rules)
 from .styles import resolve
 
 #: The face attribute holding each face's cell: its index in ``obj["agent_facade"]["cells"]``.
@@ -79,6 +79,8 @@ _TERMINAL_ARGS: dict[str, tuple[str, ...]] = {"WALL": ("rusticated",), "ARCH_WIN
                                               "SHOPFRONT": ("riser",), "CURTAIN_WALL": ("mullion",),
                                               "EAVE": ("tiles",), "LATTICE_WINDOW": ("lattice",),
                                               "STEEL_WINDOW": ("pane",)}
+
+_FLAGS = ("rusticated", "keystone")  # terminal arguments that are true or false; the others are numbers
 
 _OUT = Vector((0.0, -1.0, 0.0))
 _IN = Vector((0.0, 1.0, 0.0))
@@ -559,6 +561,22 @@ _TERMINALS: dict[str, Callable[[_Builder, Cell], None]] = {
     "STEEL_WINDOW": _steel_window, "ROLLER_DOOR": _roller_door}
 
 
+def _check_args(rules: Mapping[str, Any]) -> None:
+    """Every terminal argument the rules give, on each part and option, picked by the seed or not."""
+    for where, terminal, args in _given_args(rules):
+        known = _TERMINAL_ARGS.get(terminal, ())
+        unknown = sorted(str(key) for key in set(args) - set(known))
+        if unknown:
+            raise ValueError(f"{where}: {terminal} takes no argument {unknown[0]!r}{suggest(unknown[0], known)}; "
+                             f"it takes: {', '.join(known) or 'none'}")
+        for key, value in args.items():
+            if key in _FLAGS:
+                if not isinstance(value, bool):
+                    raise TypeError(f"{where}: args[{key!r}] must be true or false, not {shown(value)}")
+            else:
+                _ = number(value, f"{where}: args[{key!r}]")
+
+
 def _floors(cells: Sequence[Cell], floor_rules: Sequence[str]) -> int:
     """How many floor-rule applications the cells came from."""
     found: set[str] = set()
@@ -613,8 +631,8 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
     :param part: One part (``agent.parts``) for every face instead of the parts by terminal.
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For an unknown style, rule or terminal argument, sizes the rules cannot
-        fit, or a cell too small for its terminal or with over 10,000 mullions, courses, bars, tile
+    :raises ValueError: For an unknown style or rule, an unknown terminal argument on any part or
+        option (picked by the seed or not), sizes the rules cannot fit, or a cell too small for its terminal or with over 10,000 mullions, courses, bars, tile
         rows or slats (naming its path).
     """
     wide = number(width, "width", low=0.0, above=True)
@@ -623,13 +641,8 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
     style_name, rules, start, floor_rules = chosen.name, chosen.rules, chosen.start, chosen.floor_rules
     label = name_arg(name)
     own_part = None if part is None else check_name(part)
+    _check_args(rules)
     cells = evaluate(rules, start, wide, tall, seed=seed)
-    for cell in cells:
-        unknown = sorted(set(cell.args) - set(_TERMINAL_ARGS.get(cell.rule, ())))
-        if unknown:
-            known = _TERMINAL_ARGS.get(cell.rule, ())
-            raise ValueError(f"{cell.path}: {cell.rule} takes no argument {unknown[0]!r}"
-                             f"{suggest(unknown[0], known)}; it takes: {', '.join(known) or 'none'}")
     builder = _Builder()
     try:
         for index, cell in enumerate(cells):

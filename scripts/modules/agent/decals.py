@@ -485,6 +485,10 @@ def _near(tree: BVHTree | None, mesh: tuple[Floats, Ints, Floats], centre: Float
     return points[used], renumbered.reshape(-1, 3), normals[chosen]
 
 
+class _NoSurface(ValueError):
+    """A decal box holding no faces that face the decal: ``scatter`` tries elsewhere."""
+
+
 def _project(obj: bpy.types.Object, mesh: tuple[Floats, Ints, Floats], centre: Floats, facing: Floats,
              size: tuple[float, float], turn: float, image: bpy.types.Image | str | np.ndarray | None,
              cell: tuple[int, int, int, int] | None, lift: float, widest: float, label: str, part: str,
@@ -496,7 +500,7 @@ def _project(obj: bpy.types.Object, mesh: tuple[Floats, Ints, Floats], centre: F
     points, tris, normals = mesh
     pieces = _pieces(points, tris, normals, centre, axes, half, lift, widest)
     if not pieces:
-        raise ValueError(f"the decal box at {centre.round(4).tolist()} holds no faces of {obj.name!r} facing within "
+        raise _NoSurface(f"the decal box at {centre.round(4).tolist()} holds no faces of {obj.name!r} facing within "
                          f"{widest:g} degrees of {facing.round(4).tolist()}")
     created: list[bpy.types.ID] = []
     try:
@@ -710,7 +714,8 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
     2,000,000 of the target's triangles in all (each decal those within its reach): rules asking
     for more, by the target's mean triangle, are refused before any is made.
 
-    :param target: The mesh object.
+    :param target: The mesh object (a collection instance, as ``kit.assemble``'s cells are, is
+        not one: make it real first).
     :param atlas: (sheet, layout) as ``image.atlas(..., origin="BOTTOM")`` gives it: an H x W x 4
         array, row 0 the bottom, and cell name -> (column, row), row 0 the top row.
     :param rules: The rules.
@@ -721,7 +726,7 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
     :raises ValueError: For a rule naming no cell of the atlas or an unknown place, values out of
         range, over 10,000 decals in all, decals meeting over 2,000,000 triangles in all (named
         by the rule whose sizes ask the most), or a target with no faces of a rule's place. A
-        failure leaves the scene as it was.
+        failure leaves the scene as it was, and so does a call that lands no decal (it returns []).
     """
     obj = _target(target)
     own_part = "decal" if part is None else check_name(part)
@@ -811,7 +816,7 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
                                          faces_normal[pick] / length, (side, side), turn, picture,
                                          (columns, rows, column, row), _OFFSET, _ANGLE, f"{obj.name}_decal",
                                          own_part)
-                    except ValueError:
+                    except _NoSurface:
                         continue
                     made.append(decal)
                     record = dict(decal[DECAL_RECORD])
@@ -827,4 +832,7 @@ def scatter(target: bpy.types.Object, atlas: tuple[np.ndarray, Mapping[str, tupl
         for item in reversed(created):
             _remove(item)
         raise
+    if not made:  # no decal landed: the image and material this call made go too
+        for item in reversed(created):
+            _remove(item)
     return made

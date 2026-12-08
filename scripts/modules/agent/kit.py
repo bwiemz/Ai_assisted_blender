@@ -114,6 +114,8 @@ _WELD = 1e-6  # metres: corners of one shell this close are one vertex
 _LEAST_SNAP = 0.01  # metres
 _MOST_SNAPS = 10_000  # a size's most grid steps
 _LEAST_WALL = 0.05  # metres of wall an opening leaves on every side
+_LEAST_THICKNESS = 0.001  # metres: a wall or slab any thinner is too thin to build
+_LEAST_OPENING = 0.01  # metres: an opening's least size each way
 _MOST_TEXTURE = 65536  # pixels
 _MOST_PLACEMENTS = 100_000
 _EDGE_RISE = (0.1, 0.15)  # metres: the default coping's height at its outer face and at its inner one
@@ -135,7 +137,7 @@ class Opening:
     :param window_height: The window's height.
     :param sill: The window's bottom, above the floor.
     :raises TypeError: For a value that is not a number.
-    :raises ValueError: For a value that is not over 0.
+    :raises ValueError: For a value under 1 cm.
     """
 
     door_width: float = 1.2
@@ -146,8 +148,8 @@ class Opening:
 
     def __post_init__(self) -> None:
         for field in fields(self):
-            object.__setattr__(self, field.name, number(getattr(self, field.name), f"opening.{field.name}", low=0.0,
-                                                        above=True))
+            object.__setattr__(self, field.name, number(getattr(self, field.name), f"opening.{field.name}",
+                                                        low=_LEAST_OPENING))
 
 
 def _on_grid(value: float, snap: float) -> bool:
@@ -162,7 +164,8 @@ class KitSpec:
 
     :param length: A wall's length and a cell's width, a whole number of ``snap``.
     :param height: A wall's height and a storey's, a whole number of ``snap``.
-    :param thickness: A wall's and a slab's thickness, over 0 and at most ``snap``.
+    :param thickness: A wall's and a slab's thickness, at least 1 mm, at most ``snap`` and under
+        ``length``.
     :param snap: The grid step, at least 0.01. Every piece's bounds and pivot lie on it, a side
         thinner than it with one face on it.
     :param pivot: Where a piece's origin is (``PIVOTS``): ``CORNER``, its least x, y and z.
@@ -174,7 +177,7 @@ class KitSpec:
         (and the trim sheet's height).
     :raises TypeError: For a value of the wrong type.
     :raises ValueError: For a size off the grid, an opening that leaves under 5 cm of wall on a
-        side, or another bad value.
+        side, a trim row under a pixel tall at ``texture_size``, or another bad value.
     """
 
     length: float = 4.0
@@ -197,7 +200,9 @@ class KitSpec:
             if round(value / snap) > _MOST_SNAPS:
                 raise ValueError(f"{arg}: {value:g} m is over {_MOST_SNAPS} snaps of {snap:g} m; is it in metres?")
             sizes[arg] = round(value / snap) * snap
-        thickness = number(self.thickness, "thickness", low=0.0, above=True, high=snap)
+        thickness = number(self.thickness, "thickness", low=_LEAST_THICKNESS, high=snap)
+        if thickness >= sizes["length"]:
+            raise ValueError(f"thickness: {thickness:g} m must be under length ({sizes['length']:g} m)")
         pivot = cast(str, choice(self.pivot, "pivot", PIVOTS))
         density = number(self.texel_density, "texel_density", low=0.0, above=True)
         size = whole(self.texture_size, "texture_size", low=1, high=_MOST_TEXTURE)
@@ -232,6 +237,11 @@ def _trim_rows(value: object, size: int) -> tuple[TrimRow, ...]:
     if not value:
         return ()
     sheet = TrimSheet("kit", size, list(cast(Sequence[Any], value)))  # checks each row and their names
+    for row in sheet.rows:
+        tall = (row.v1 - row.v0) * size
+        if tall < 1.0:
+            raise ValueError(f"trim_rows: row {row.name!r} is {tall:.3g} px tall at texture_size {size}; a row needs "
+                             "at least 1 px")
     return tuple(TrimRow(**asdict(row)) for row in sheet.rows)  # copies: the spec is frozen
 
 
@@ -668,6 +678,15 @@ def _trim_mask(mesh: bpy.types.Mesh) -> npt.NDArray[np.bool_]:
     return values != 0
 
 
+def _volume(mesh: bpy.types.Mesh) -> float:
+    """The signed volume of a closed mesh in its own space: negative when its faces look inward."""
+    mesh.calc_loop_triangles()
+    tris = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get("vertices", tris)
+    corners = _co(mesh)[tris.reshape(-1, 3)]
+    return float(np.einsum("ij,ij->i", corners[:, 0], np.cross(corners[:, 1], corners[:, 2])).sum()) / 6.0
+
+
 def _issues(obj: bpy.types.Object, spec: KitSpec) -> list[dict[str, Any]]:
     mesh = _mesh(obj, "pieces")
     found: list[dict[str, Any]] = []
@@ -713,6 +732,10 @@ def _issues(obj: bpy.types.Object, spec: KitSpec) -> list[dict[str, Any]]:
                                                 "inconsistent_winding_edges")}
     if any(counts.values()):
         add("NON_MANIFOLD", ", ".join(f"{value} {key.replace('_', ' ')}" for key, value in counts.items() if value))
+    else:
+        volume = _volume(mesh)
+        if volume < 0.0:
+            add("INSIDE_OUT", f"its faces look inward: a closed mesh of signed volume {volume:.4g} m^3 (its own units)")
     if not mesh.uv_layers:
         add("TEXEL_DENSITY", "it has no UV map")
         return found
@@ -770,6 +793,8 @@ def check(pieces: Iterable[bpy.types.Object] | Mapping[str, bpy.types.Object],
     - ``TEXEL_DENSITY``: UV islands over 10 % off ``texel_density``, or no UV map; with
       ``trim_rows``, trims are left to the next code.
     - ``NON_MANIFOLD``: boundary, non-manifold, wire or inconsistently wound edges, or no mesh.
+    - ``INSIDE_OUT``: a closed piece (no NON_MANIFOLD) whose faces all look inward: its signed
+      volume, in its own space, is negative.
     - ``UV_OUT_OF_TRIM``: with ``trim_rows``, a trim island (``agent_kit_trim``) not within one row.
 
     :param pieces: Mesh objects, or a dict whose values are.
@@ -860,7 +885,9 @@ def assemble(layout: Mapping[tuple[int, int, int], tuple[str, int]], pieces: Map
     in the cell: a WALL at turn 0 stands on the cell's -Y edge, at 1 on its +X edge, at 2 on +Y and
     at 3 on -X, its outer face out. A piece is placed as it is in its own space times its object's
     scale (lengths in world units, as ``check`` reads them), whatever its location and rotation. Each piece's collection (``<piece>_kit``, in no scene) is made once and
-    shared by later assemblies.
+    shared by later assemblies. The cells are collection instances: ``dressing.place`` sees them
+    as obstacles, but ``dressing.candidates`` and ``decals.scatter`` read mesh objects only, so make
+    the instances real (``bpy.ops.object.duplicates_make_real``) to dress them or put decals on them.
 
     :param layout: Cell (ix, iy, iz) -> (kind, quarter turns). A cell may also be a string such as
         ``"1,0,0"`` (JSON object keys are strings).

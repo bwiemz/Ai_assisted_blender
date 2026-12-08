@@ -40,6 +40,13 @@ SLOT_COLOURS: dict[str, Colour] = {
 WELD = 1e-5  # metres: vertices this close become one
 _MOST_CORNERS = 256
 _SHARPEST = math.radians(170.0)  # the most an outline may turn at a corner
+_MOST_NAME = 255  # bytes: the most a name holds in this build
+
+
+def named(prefix: str, suffix: str) -> str:
+    """``prefix`` and ``suffix``, ``prefix`` cut (at a character) so the name fits Blender's 255 bytes whole."""
+    room = max(_MOST_NAME - len(suffix.encode()), 0)
+    return prefix.encode()[:room].decode(errors="ignore") + suffix
 
 
 def _crosses(a: Floats, b: Floats, c: Floats, d: Floats) -> bool:
@@ -85,6 +92,14 @@ def footprint(value: object, arg: str = "footprint") -> tuple[Floats, float]:
         for j in range(i + 2, count - (1 if i == 0 else 0)):
             if _crosses(corners[i], corners[(i + 1) % count], corners[j], corners[(j + 1) % count]):
                 raise ValueError(f"{arg}: its sides {i} and {j} cross")
+    for k in range(count):  # a corner on a side not its own pinches the outline (no proper crossing)
+        along = np.clip(np.sum((corners[k] - corners) * edges, axis=1) / lengths**2, 0.0, 1.0)
+        gaps = np.linalg.norm(corners + along[:, None] * edges - corners[k], axis=1)
+        gaps[[k, (k - 1) % count]] = np.inf
+        side = int(np.argmin(gaps))
+        if float(gaps[side]) < WELD:
+            raise ValueError(f"{arg}: its corner {k} touches its side {side} (from corner {side} to "
+                             f"{(side + 1) % count}): an outline must not pinch")
     unit = edges / lengths[:, None]
     before = np.roll(unit, 1, axis=0)
     turns = np.arctan2(before[:, 0] * unit[:, 1] - before[:, 1] * unit[:, 0], np.sum(before * unit, axis=1))
@@ -95,12 +110,21 @@ def footprint(value: object, arg: str = "footprint") -> tuple[Floats, float]:
 
 
 def inset(corners: Floats, d: float) -> Floats:
-    """A counter-clockwise outline moved ``d`` inward (outward for d < 0), its corners mitred."""
+    """
+    A counter-clockwise outline moved ``d`` inward (outward for d < 0), its corners mitred; an
+    error naming the footprint when a side would turn back (an outline too narrow, or a side too
+    short, for the move).
+    """
     edges = np.roll(corners, -1, axis=0) - corners
     unit = edges / np.linalg.norm(edges, axis=1)[:, None]
     inward = np.column_stack([-unit[:, 1], unit[:, 0]])  # left of each side: inside a counter-clockwise outline
     before = np.roll(inward, 1, axis=0)
-    return corners + d * (before + inward) / (1.0 + np.sum(before * inward, axis=1))[:, None]
+    moved = corners + d * (before + inward) / (1.0 + np.sum(before * inward, axis=1))[:, None]
+    turned = np.flatnonzero(np.sum((np.roll(moved, -1, axis=0) - moved) * edges, axis=1) <= 0.0)
+    if len(turned):
+        raise ValueError(f"footprint: moved {abs(d):g} m {'in' if d > 0.0 else 'out'}, its side {int(turned[0])} "
+                         "turns back: it is too narrow there (or the side too short)")
+    return moved
 
 
 def slot_materials(created: list[bpy.types.Material]) -> list[bpy.types.Material]:

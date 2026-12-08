@@ -760,5 +760,40 @@ class MeshTest(unittest.TestCase):
             city.conform_terrain(hf, graph, margin=5000.0)
         self.assertLess(time.perf_counter() - started, 5.0)
 
+
+class CityMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors for the city tools (G35, and G34's seeds)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_negative_seeds_differ(self) -> None:
+        """Lots cut with a seed and with its negative differ."""
+        rectangle = np.array([(8.0, 8.0), (75.0, 8.0), (75.0, 55.0), (8.0, 55.0)])
+        self.assertNotEqual([lot.tolist() for lot in city.lots(rectangle, seed=5)],
+                            [lot.tolist() for lot in city.lots(rectangle, seed=-5)])
+
+    def test_populate_needs_a_floor_height(self) -> None:
+        """A style without a floor height is one error, not a skip on every lot."""
+        style = {"start": "floor", "floor_rules": ["floor"],
+                 "rules": {"floor": {"split": "X", "parts": [{"size": "1r", "rule": "WALL"}]}}}
+        counts = (len(bpy.data.objects), len(bpy.data.collections))
+        with self.assertRaisesRegex(ValueError, "floor_height"):
+            _ = city.populate([[(0, 0), (10, 0), (10, 10), (0, 10)]] * 3, style=style, floors=(1, 1))
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.collections)), counts)
+
+    def test_steep_path_segments_are_refused(self) -> None:
+        """A bridge's or a rail's path rising over 60 degrees in a segment (a vertical one would
+        twist the sweep) is refused, naming the path."""
+        steep = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 0.0, 10.0), (20.0, 0.0, 10.0)]
+        counts = (len(bpy.data.objects), len(bpy.data.meshes))
+        with self.assertRaisesRegex(ValueError, "path.*segment 1"):
+            _ = city.bridge(steep)
+        with self.assertRaisesRegex(ValueError, "path.*segment 1"):
+            _ = city.rail(steep)
+        self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes)), counts)
+        _ = city.rail([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (20.0, 0.0, 3.6)])  # about 20 degrees
+
 if __name__ == "__main__":
     _ = unittest.main()
