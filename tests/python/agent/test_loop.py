@@ -347,6 +347,24 @@ class LoopTest(unittest.TestCase):
             self.assertIn(why, decided["reason"])
             self.assertEqual(state("Ball"), held)
 
+    def test_retry_replaces_the_critique_rows(self) -> None:
+        """A try after one not kept answers the same packet (the part is as it was): its critique
+        replaces the earlier try's G3 rows, and each try's flaw stays in loop_steps."""
+        ball = dome()
+        _ = defects.inject(ball, "lumpy", part="dome", strength=1.0, seed=3)
+        began = self.begin(ball, "dome")
+        _ = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+        self.assertFalse(loop.decide(began["loop"], *BEFORE)["kept"])
+        with operators(nudge):
+            _ = loop.step(began["loop"], answer(began["packet"], ("dome", "melted_edges", 1)))
+        flaws = self.rows("""SELECT "check", value FROM gate_results WHERE gate='G3' AND "check" LIKE 'critique.%'""")
+        self.assertEqual(flaws, [("critique.melted_edges", 1.0)])
+        logged = [json.loads(row[0])["defect"] for row in self.rows("SELECT critique FROM loop_steps ORDER BY try")]
+        self.assertEqual(logged, ["lumpy"])  # the second try waits for decide, logged then
+        _ = loop.decide(began["loop"], *BEFORE)
+        logged = [json.loads(row[0])["defect"] for row in self.rows("SELECT critique FROM loop_steps ORDER BY try")]
+        self.assertEqual(logged, ["lumpy", "melted_edges"])
+
     def test_gate_regression_rolls_back(self) -> None:
         """An operator that opens a hole fails Gate 1's manifold check: rolled back, even when
         the pairwise judgement prefers it."""

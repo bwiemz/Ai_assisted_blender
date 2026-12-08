@@ -17,7 +17,10 @@ measurably helps.
 3. :func:`decide` keeps the step only when no Gate 1 check that passed now fails and both orders
    pick the after (``agent.critique.resolve``); otherwise the file goes back to the checkpoint.
    A kept step becomes the new base and an implicit label (``agent.gate.record_implicit``,
-   ``polish_win``: the new version over the one it came from).
+   ``polish_win``: the new version over the one it came from), and the next critique answers a
+   packet of it. After a step not kept the part is as it was, so the next try answers the same
+   packet again, and its critique replaces the earlier try's ``G3`` rows (``agent.critique.submit``):
+   the labels hold the last critique of each version, ``loop_steps`` every try's.
 
 Every try is logged in ``loop_steps``. A try whose operator raises is rolled back at once and
 counted, and only the attempt that raised is spent: the operators applied before it were rolled
@@ -549,7 +552,8 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
     """
     One try of loop ``loop`` (module notes) at the flaw ``critique`` names: the critic's answer
     to the loop's packet, ``{"answers": {question id: "yes" | "no"}, "critique": [{"part",
-    "defect", "severity"}]}`` (``agent.critique.submit``, which records it).
+    "defect", "severity"}]}`` (``agent.critique.submit``, which records it; after a step not
+    kept the packet is the same, and the answer replaces the earlier try's ``G3`` rows).
 
     :return: ``applied`` (each operator's ``agent.polish.apply`` result with its ``attempt``;
         empty when an operator failed and the try was rolled back; None when none ran),
