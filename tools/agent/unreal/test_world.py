@@ -792,6 +792,23 @@ class ReadTest(unittest.TestCase):
         self.assertEqual(placement["bounds"], {"min": [-6730.0, 1245.0, 623.0], "max": [-470.0, 2087.0, 1190.0]})
         self.assertEqual(placement["meshes"], {"/Game/Lamp/SM_Lamp": 2})
 
+    def test_placement_bounds_pass_over_an_empty_component(self) -> None:
+        """An instanced component that holds no instance adds nothing to the bounds (Unreal gives it
+        a point at its origin, the cell's corner); with none holding one, the bounds are None."""
+        lamps = FakeHierarchical("/Game/Lamp/SM_Lamp.SM_Lamp", [[-5900.0, 1997.0, 740.0]],
+                                 [-6730.0, 1245.0, 623.0], [-470.0, 2087.0, 1190.0])
+        empty = FakeHierarchical("/Game/Crate/SM_Crate.SM_Crate", [], [-12800.0, 12800.0, 0.0],
+                                 [-12800.0, 12800.0, 0.0])
+        for components, bounds in (([lamps, empty], {"min": [-6730.0, 1245.0, 623.0], "max": [-470.0, 2087.0, 1190.0]}),
+                                   ([empty], {"min": None, "max": None})):
+            with self.subTest(components=len(components)):
+                actor = FakeActor("District_-1_-1_Instanced", "Actor", components, origin=(-12800.0, 12800.0, 0.0))
+                fake, _ = fake_level([actor])
+                world_ue = world_ue_with(fake, scratch(self))
+                world_ue.read_placements()
+                (placement,) = world_ue.record["placements"]
+                self.assertEqual(placement["bounds"], bounds)
+
     def test_unloaded_hlod_actor_read_from_its_package(self) -> None:
         """An HLOD actor the editor leaves unloaded (an Instancing layer's, by the editor's default) is
         read from its package; one the editor loaded is read as it is, its package left alone; one

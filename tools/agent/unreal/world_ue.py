@@ -277,11 +277,14 @@ def placed(component, index):
 
 
 def bounds(components):
-    """The bounds of a placement actor's instanced ``components``, its instances: ``min`` and ``max``.
-    Not ``get_actor_bounds``, which counts the editor-only sprite its root shows at the actor's
-    origin, a cell's corner, far from the instances an HLOD actor covers."""
+    """The bounds of a placement actor's instanced ``components``, its instances: ``min`` and ``max``
+    (None when none holds one). Not ``get_actor_bounds``, which counts the editor-only sprite its
+    root shows at the actor's origin, a cell's corner, far from the instances an HLOD actor covers;
+    nor a component holding no instance, whose bounds Unreal gives as that point too."""
     low = high = None
     for component in components:
+        if component.get_instance_count() == 0:
+            continue
         origin, extent, _ = unreal.SystemLibrary.get_component_bounds(component)
         first, last = vector(origin - extent), vector(origin + extent)
         low = first if low is None else [min(a, b) for a, b in zip(low, first)]
