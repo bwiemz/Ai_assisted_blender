@@ -328,6 +328,52 @@ class NewStylesTest(unittest.TestCase):
                 self.assertTrue(doors)
                 self.assertTrue(all(c["passed"] is True for c in doors), doors)
 
+    def test_facades_are_not_see_through(self) -> None:
+        """No line of sight passes through a facade of any style (the gate's manifold check, which
+        facades fail by construction, would otherwise be the one to see a hole): every ray straight
+        across it meets a face, glass in a window, a leaf in a door."""
+        for style in building.STYLES:
+            with self.subTest(style=style):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                obj = building.facade(12.0, 15.0, style=style)
+                tree = BVHTree.FromObject(obj, bpy.context.evaluated_depsgraph_get())
+                misses = [(round(float(x), 2), round(float(z), 2)) for x in np.arange(0.01, 12.0, 0.02)
+                          for z in np.arange(0.05, 15.0, 0.1)
+                          if tree.ray_cast(Vector((x, -2.0, z)), Vector((0.0, 1.0, 0.0)), 4.0)[0] is None]
+                self.assertEqual(misses[:5], [], f"{len(misses)} rays pass through")
+
+    def test_eaves_turn_corners(self) -> None:
+        """EAST_ASIAN's eaves go round the building's corners as cornices do, leaving no bite out of
+        the eave line where two facades meet."""
+        made = building.mass([(0.0, 0.0), (12.0, 0.0), (12.0, 15.0), (0.0, 15.0)], floors=2, style="EAST_ASIAN",
+                             roof="GABLE", name="eaves")
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        trees = [BVHTree.FromObject(obj, depsgraph) for obj in made.objects if obj.type == 'MESH']
+        probes = 0
+        for side in made.objects:
+            if "agent_facade" not in side:
+                continue
+            for cell in json.loads(str(side["agent_facade"]))["cells"]:
+                if cell["rule"] != "EAVE" or abs(float(cell["x"])) > 1e-6:
+                    continue
+                # Before the facade's start and out from it: the corner square both eaves must cover.
+                top = side.matrix_world @ Vector((-0.25, -0.25, float(cell["y"]) + float(cell["h"]) + 0.01))
+                hits = [tree.ray_cast(top, Vector((0.0, 0.0, -1.0)), float(cell["h"]) + 0.02)[0] for tree in trees]
+                self.assertTrue(any(hit is not None for hit in hits), (side.name, cell["y"]))
+                probes += 1
+        self.assertEqual(probes, 8)  # 4 corners, 2 floors
+
+    def test_narrow_facades_have_a_door(self) -> None:
+        """A ground floor of one bay is the door's: a narrow building of a new style has a door."""
+        doors = {"EAST_ASIAN": "DOOR", "GOTHIC": "POINTED_DOOR", "INDUSTRIAL": "ROLLER_DOOR"}
+        for style, door in doors.items():
+            for width in (5.0, 6.0):
+                with self.subTest(style=style, width=width):
+                    _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                    height = 2.0 * float(building.STYLES[style]["floor_height"]) + 1.0
+                    found = record(building.facade(width, height, style=style))
+                    self.assertIn(door, {cell["rule"] for cell in found["cells"]})
+
     def test_style_parts(self) -> None:
         """Each new style's floors carry its pieces, and each stamps its own parts: EAST_ASIAN a
         tiled eave per floor and timber posts, GOTHIC buttresses, tracery windows and a pointed

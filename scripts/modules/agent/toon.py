@@ -1747,7 +1747,7 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: b
             continue
         mask = gbuffer.mask(index)
         lines = edge & mask
-        for _ in range(max(1, round(own.outline_width / pixel_size)) - 1):
+        for _ in range(max(factor, round(own.outline_width / pixel_size)) - 1):  # at least a pixel of the picture
             grown = lines.copy()
             for dr in (-1, 0, 1):
                 for dc in (-1, 0, 1):

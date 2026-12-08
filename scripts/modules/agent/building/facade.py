@@ -357,7 +357,7 @@ def _eave(b: _Builder, cell: Cell) -> None:
     fascia, soffit, rise = _EAVE
     out, edge, under = MOST_PROJECTION - rise, min(fascia, 0.3 * h), soffit * h
     b.front(x0, x1, z0, z0 + under, 0.0, "wall")  # the wall under the soffit
-    profile = ((0.0, under), (-out, 0.0), (-out, edge), (0.0, h))  # soffit, fascia, the tiled slope, the wall
+    profile = eave_profile(h)  # soffit, fascia, the tiled slope, the wall (mass.py turns it round corners)
     rows = [[(x, y, z0 + z) for y, z in profile] for x in (x0, x1)]
     b.grid(Grid(np.array(rows, dtype=np.float64), closed_profile=True, closed_path=False, cap="NGON"), "trim")
     count = max(1, round(cell.w / pitch))
@@ -390,6 +390,7 @@ def _post(b: _Builder, cell: Cell) -> None:
     x0, x1, z0, z1 = cell.x, cell.x + cell.w, cell.y, cell.y + cell.h
     plinth, side = min(base, 0.2 * cell.h), min(inset, cell.w / 6.0)
     b.box(x0, x1, -min(out + 0.05, MOST_PROJECTION), 0.0, z0, z0 + plinth, "trim")  # its stone base
+    b.front(x0, x1, z0 + plinth, z1, 0.0, "wall")  # the wall behind it, seen beside the inset timber
     b.box(x0 + side, x1 - side, -out, 0.0, z0 + plinth, z1, "frame")  # the timber
 
 
@@ -426,6 +427,15 @@ def _roller_door(b: _Builder, cell: Cell) -> None:
     b.reveal(*inner, _DOOR_REVEAL, "wall", bottom=False)
     _courses(b, cell, x0 + rail, x1 - rail, z0, top, _DOOR_REVEAL, _SLAT, "frame",
              f"shutter slats ({_SLAT:g} m each)", closed=False)
+
+
+def eave_profile(height: float) -> tuple[tuple[float, float], ...]:
+    """A tiled eave's body ``height`` tall, as ``cornice_profile`` gives a cornice's: as (y, z), out
+    toward -Y, clockwise from the wall under the soffit: the soffit out and down, the fascia,
+    the tiled slope back up to the wall (the tiles' ridges lie on that slope)."""
+    fascia, soffit, rise = _EAVE
+    out, edge, under = MOST_PROJECTION - rise, min(fascia, 0.3 * height), soffit * height
+    return ((0.0, under), (-out, 0.0), (-out, edge), (0.0, height))
 
 
 def cornice_profile(height: float) -> tuple[tuple[float, float], ...]:

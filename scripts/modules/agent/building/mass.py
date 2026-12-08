@@ -38,7 +38,7 @@ from ._plan import (
     slot_materials,
 )
 from ._plan import footprint as outline_of
-from .facade import RECORD, cornice_profile, facade
+from .facade import RECORD, cornice_profile, eave_profile, facade
 from .styles import Style, resolve
 
 #: The roofs ``mass`` puts on: flat (a deck, and a parapet unless the facades end in one), or a
@@ -137,30 +137,34 @@ def _corners(faces: Faces, corners: Floats, level: float, height: float, dressin
                           level + row * step + joint / 2.0, level + (row + 1) * step - joint / 2.0)
 
 
+#: The bands turned round a building's convex corners: terminal -> its profile (as (y, z), clockwise).
+_TURNED = {"CORNICE": cornice_profile, "EAVE": eave_profile}
+
+
 def _cornice_corners(faces: Faces, corners: Floats, sides: Sequence[bpy.types.Object], level: float) -> None:
     """
-    At each convex corner, the cornices both facades end in there turned round it: their profile
-    swept from one facade's end to the other's start through the mitre.
+    At each convex corner, the cornices and eaves both facades end in there turned round it:
+    their profile swept from one facade's end to the other's start through the mitre.
     """
     count = len(corners)
     edges = np.roll(corners, -1, axis=0) - corners
     lengths = np.linalg.norm(edges, axis=1)
     unit = edges / lengths[:, None]
-    bands: list[set[tuple[float, float]]] = []
-    for k, side in enumerate(sides):  # each facade's cornices at its start (x = 0) and end (x = its length)
+    bands: list[set[tuple[str, float, float]]] = []
+    for k, side in enumerate(sides):  # each facade's bands at its start (x = 0) and end (x = its length)
         cells = cast(list[dict[str, Any]], json.loads(str(side[RECORD]))["cells"])
-        bands.append({(round(float(c["y"]), 6), round(float(c["h"]), 6)) for c in cells if c["rule"] == "CORNICE"
-                      and abs(float(c["x"])) < 1e-6})
-        bands.append({(round(float(c["y"]), 6), round(float(c["h"]), 6)) for c in cells if c["rule"] == "CORNICE"
-                      and abs(float(c["x"]) + float(c["w"]) - float(lengths[k])) < 1e-6})
+        bands.append({(str(c["rule"]), round(float(c["y"]), 6), round(float(c["h"]), 6)) for c in cells
+                      if c["rule"] in _TURNED and abs(float(c["x"])) < 1e-6})
+        bands.append({(str(c["rule"]), round(float(c["y"]), 6), round(float(c["h"]), 6)) for c in cells
+                      if c["rule"] in _TURNED and abs(float(c["x"]) + float(c["w"]) - float(lengths[k])) < 1e-6})
     for k in range(count):
         back, ahead = unit[k - 1], unit[k]
         if back[0] * ahead[1] - back[1] * ahead[0] <= 1e-9:
             continue  # at a concave corner the cornices run into each other, a mitre of their own
         n1, n2 = np.array([back[1], -back[0]]), np.array([ahead[1], -ahead[0]])
         directions = (n1, (n1 + n2) / (1.0 + float(np.dot(n1, n2))), n2)  # out of the side before, the mitre, the side after
-        for y, h in sorted(bands[2 * ((k - 1) % count) + 1] & bands[2 * k]):
-            profile = cornice_profile(h)
+        for rule, y, h in sorted(bands[2 * ((k - 1) % count) + 1] & bands[2 * k]):
+            profile = _TURNED[rule](h)
             rows = [[(*(corners[k] - d * p), level + y + z) for p, z in profile] for d in directions]
             for r in range(2):
                 for j in range(len(profile)):

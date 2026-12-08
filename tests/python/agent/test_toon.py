@@ -605,6 +605,34 @@ class ToonAntiAliasTest(unittest.TestCase):
         one, two = best(1), best(2)
         self.assertLessEqual(two, 4.5 * one, f"aa=1 {one:.3f} s, aa=2 {two:.3f} s")
 
+    def test_toon_aa_keeps_outline_weight(self) -> None:
+        """At aa > 1 an outline under a pixel wide still draws a pixel's worth, as at aa=1: the
+        least is one output pixel, not one sub-pixel."""
+        _ = bpy.ops.mesh.primitive_plane_add(size=2.0, rotation=(math.pi / 2.0, 0.0, 0.0))
+        card = bpy.context.active_object
+        assert card is not None
+        grey = ((46.0 / 255.0 + 0.055) / 1.055) ** 2.4  # the background's own colour: blending into it shows nothing
+        _ = agent.toon.setup(card, shadow_softness=0.0, base_color=(grey, grey, grey, 1.0))
+        weight: list[float] = []
+        for aa in (1, 2):
+            px = agent.snapshot.view_pixels([card], "front", "TOON", size=64, light=(0.0, -1.0, 0.0), aa=aa)
+            away = np.abs(px[..., :3].astype(np.float64).mean(axis=2) - 46.0)
+            weight.append(float(np.clip(away - 3.0, 0.0, None).sum()))
+        self.assertGreater(weight[0], 0.0)
+        self.assertGreaterEqual(weight[1], 0.8 * weight[0], weight)
+
+    def test_toon_aa_caps_only_toon(self) -> None:
+        """size x aa is held to 4096 only where TOON is shaded at aa > 1: other modes ignore aa, and
+        aa=1 adds no limit of its own."""
+        card = diagonal_card()
+        folder = tempfile.mkdtemp(prefix="agent_toon_aa_")
+        sheet = agent.snapshot.multiview([card], views=["front"], modes=["CLAY"], size=1500, aa=4,
+                                         filepath=os.path.join(folder, "clay.png"))
+        self.assertEqual(sheet["width"], 1500)
+        self.assertEqual(agent.snapshot._check_aa(1, 5000, True), 1)  # pyright: ignore[reportPrivateUsage] (the cap under test)
+        with self.assertRaisesRegex(ValueError, "aa"):
+            _ = agent.snapshot._check_aa(2, 2500, True)  # pyright: ignore[reportPrivateUsage] (the cap under test)
+
     def test_toon_aa_errors(self) -> None:
         card = diagonal_card()
         buffer = agent.snapshot.gbuffer([card], "front", size=101)

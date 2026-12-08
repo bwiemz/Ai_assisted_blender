@@ -119,7 +119,7 @@ _EAST_ASIAN: dict[str, Any] = {
     "rules": {
         "facade": {"split": "Y", "parts": [{"size": "3.3m", "rule": "ground"}, {"size": "~3.3m", "rule": "upper_floor"}]},
         "ground": {"split": "Y", "parts": [{"size": "1r", "rule": "ground_bays"}, {"size": "0.6m", "rule": "EAVE"}]},
-        "ground_bays": {"split": "X", "parts": [{"size": "~3m", "rule": ["lattice_bay", "door_bay"]},
+        "ground_bays": {"split": "X", "parts": [{"size": "~3m", "rule": ["door_bay", "lattice_bay"]},
                                                 {"size": "0.25m", "rule": "POST"}]},
         "lattice_bay": {"split": "X", "parts": [
             {"size": "0.25m", "rule": "POST"},
@@ -158,7 +158,7 @@ _GOTHIC: dict[str, Any] = {
     "rules": {
         "facade": {"split": "Y", "parts": [{"size": "4.0m", "rule": "ground"}, {"size": "~4.0m", "rule": "upper_floor"}]},
         "ground": {"split": "Y", "parts": [{"size": "1r", "rule": "ground_bays"}, {"size": "0.3m", "rule": "CORNICE"}]},
-        "ground_bays": {"split": "X", "parts": [{"size": "~3.2m", "rule": ["window_bay", "door_bay", "window_bay"]},
+        "ground_bays": {"split": "X", "parts": [{"size": "~3.2m", "rule": ["door_bay", "window_bay", "window_bay"]},
                                                 {"size": "0.5m", "rule": "BUTTRESS"}]},
         "window_bay": {"split": "X", "parts": [
             {"size": "0.5m", "rule": "BUTTRESS"},
@@ -201,7 +201,7 @@ _INDUSTRIAL: dict[str, Any] = {
             {"size": "~4.0m", "rule": "upper_floor"},
             {"size": "0.8m", "rule": "parapet"}]},
         "ground": {"split": "Y", "parts": [{"size": "1r", "rule": "ground_bays"}, {"size": "0.3m", "rule": "CORNICE"}]},
-        "ground_bays": {"split": "X", "parts": [{"size": "~3.6m", "rule": ["window_bay", "door_bay"]},
+        "ground_bays": {"split": "X", "parts": [{"size": "~3.6m", "rule": ["door_bay", "window_bay"]},
                                                 {"size": "0.5m", "rule": "PIER"}]},
         "window_bay": {"split": "X", "parts": [
             {"size": "0.5m", "rule": "PIER"},

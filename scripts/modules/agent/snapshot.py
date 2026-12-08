@@ -388,7 +388,7 @@ def view_pixels(
         SILHOUETTE is white and opaque where the objects are, black and clear elsewhere; the other
         diagnostic passes (WIREFRAME, MATCAP, PARTS) and TOON draw no wire.
     """
-    factor = _check_aa(aa, size)
+    factor = _check_aa(aa, size, mode == "TOON")
     return _render(objects, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map, light=light,
                    matcap=matcap, bounds=None if bounds is None else _check_bounds(bounds), aa=factor)[0]
 
@@ -907,7 +907,7 @@ def multiview(
     rows, cols = len(modes), len(views)
     if rows == 0 or cols == 0:
         raise ValueError("need at least one view and one mode")
-    factor = _check_aa(aa, size)
+    factor = _check_aa(aa, size, "TOON" in modes)
     sheet = np.zeros((rows * size, cols * size, 4), dtype=np.uint8)
     cells: list[list[str]] = []
     wire_skipped: list[str] = []
@@ -1074,10 +1074,11 @@ def _positive_int(name: str, value: object) -> int:
     return value
 
 
-def _check_aa(aa: object, size: int) -> int:
-    """``aa`` (TOON's anti-aliasing, 1 to 4), checked: ``size`` times it at most ``_MOST_SIZE``."""
+def _check_aa(aa: object, size: int, toon: bool) -> int:
+    """``aa`` (TOON's anti-aliasing, 1 to 4), checked: with ``toon`` (a TOON view is drawn) and
+    ``aa`` over 1, ``size`` times it at most ``_MOST_SIZE``. aa=1 and the other modes add no limit."""
     factor = whole(aa, "aa", low=1, high=4)
-    if size * factor > _MOST_SIZE:
+    if toon and factor > 1 and size * factor > _MOST_SIZE:
         raise ValueError(f"aa: {size} px at aa {factor} shades {size * factor} px a side, over the {_MOST_SIZE} a "
                          "view may; lower size or aa")
     return factor
@@ -1135,7 +1136,8 @@ def sheet(panels: Sequence[Mapping[str, Any]], *, columns: int | None = None, si
         raise ValueError("sheet needs at least one panel")
     cell_size = _check_size(size)
     per_row = _positive_int("columns", columns) if columns is not None else math.ceil(math.sqrt(len(panels)))
-    cells, labels = _render_panels(panels, cell_size, None, _check_aa(aa, cell_size))
+    toon = any(isinstance(panel, Mapping) and panel.get("mode") == "TOON" for panel in cast(Sequence[object], panels))
+    cells, labels = _render_panels(panels, cell_size, None, _check_aa(aa, cell_size, toon))
     return _assemble(cells, min(per_row, len(cells)), cell_size, title, filepath, labels)
 
 
@@ -1608,7 +1610,7 @@ def diagnostic_sheet(objects: bpy.types.Object | str | Sequence[bpy.types.Object
     if "ATTRIBUTE" in rows:
         raise ValueError("passes: ATTRIBUTE needs an attribute to draw; draw it with multiview(attribute=...)")
     cell = _check_size(size)
-    factor = _check_aa(aa, cell)
+    factor = _check_aa(aa, cell, "TOON" in rows)
     look = _check_name("matcap", matcap, MATCAPS, "matcap")
     framed = None if part is None else _part_bounds(objs, part)
     drawn_parts = "PARTS" in rows
