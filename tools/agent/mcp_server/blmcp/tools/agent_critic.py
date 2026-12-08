@@ -111,12 +111,13 @@ def _plan(models: list[str], passes: list[str] | None, views: list[str] | str,
           lookdev: bool) -> tuple[list[str], list[str]]:
     """
     The passes and views to draw for ``models``: ``passes`` (default CLAY and SILHOUETTE), with
-    TOON added for ``reward3d``, and for ``siglip``, ``aesthetic`` and ``taste`` without
-    ``lookdev`` renders, and CLAY for ``taste``; ``views``, with ``reward3d``'s four added where
-    missing (Blender draws a view named twice once).
+    TOON added for ``reward3d`` and ``taste`` (trained on TOON panels, lookdev or not), and for
+    ``siglip`` and ``aesthetic`` without ``lookdev`` renders, and CLAY for ``taste``; ``views``,
+    with ``reward3d``'s four added where missing (Blender draws a view named twice once).
     """
     drawn = list(passes) if passes else ["CLAY", "SILHOUETTE"]
-    if ("reward3d" in models or (_LOOKDEV_MODELS.intersection(models) and not lookdev)) and "TOON" not in drawn:
+    toon = "reward3d" in models or "taste" in models or (_LOOKDEV_MODELS.intersection(models) and not lookdev)
+    if toon and "TOON" not in drawn:
         drawn.append("TOON")
     if "taste" in models and "CLAY" not in drawn:
         drawn.append("CLAY")
@@ -151,16 +152,17 @@ def register(mcp: FastMCP) -> None:
         panels (added to ``passes``). ``reward3d``: Reward3D's one score for the asset (higher is
         better; always advisory) from TOON panels of four views, front, right, back and left at
         10 degrees up (added to ``views`` and ``passes``), against ``text``. ``taste``: the taste
-        critic's P(Accept) for the asset (lower is worse), from the CLAY panels and the lookdev
-        renders (else TOON panels; both added to ``passes``), once the critic's ``taste.py
-        train`` has trained it on labelled assets. ``passes`` default CLAY and SILHOUETTE; views as
+        critic's P(Accept) for the asset (lower is worse), from the CLAY and TOON panels (both
+        added to ``passes``; the TOON panels it is trained on, not lookdev renders), once the
+        critic's ``taste.py train`` has trained it on labelled assets. ``passes`` default CLAY and SILHOUETTE; views as
         for agent_snapshot.
 
         Returns ``available``, ``scores`` ({model: {view: value}}; reward3d's only key is
         ``turntable``, taste's ``asset``), ``worst`` ({model: view}),
         ``advisory`` ({model: true}: a learned score only advises until calibrated; never a gate
-        by itself) and ``sheet`` (the panels' folder); ``error`` for a request the worker
-        refused, or ``available: false`` with ``reason`` when no worker can run.
+        by itself), ``errors`` ({model: reason}) when some models refused or failed while others
+        scored, and ``sheet`` (the panels' folder); ``error`` for a request the worker refused
+        (every model refused), or ``available: false`` with ``reason`` when no worker can run.
         """
         launch = _launch()
         chosen = list(models) if models else ["dino"]

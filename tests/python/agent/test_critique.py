@@ -114,6 +114,23 @@ class CritiqueTest(unittest.TestCase):
         self.assertEqual(found["skipped"], [])
         self.assertEqual(json.loads(Path(found["packet"]).read_text(encoding="utf-8"))["asset_id"], found["asset_id"])
 
+    def test_lookdev_at_orbit_views(self) -> None:
+        """
+        Lookdev renders shot at orbit views (a gym's TURNTABLE_8, 10 degrees up) are shown with
+        back_matches_front when they face its front and back, and not when they face aside (D29).
+        """
+        obj = asset()
+        lookdev = [{"path": self.picture("lit_az0.png"), "view": "az0el10"},
+                   {"path": self.picture("lit_az180.png", (0.3, 0.3, 0.8)), "view": "az180el10"},
+                   {"path": self.picture("lit_az90.png", (0.3, 0.8, 0.3)), "view": "az90el10"},
+                   {"path": self.picture("lit_high.png", (0.8, 0.8, 0.3)), "view": "az0el70"}]
+        found = critique.packet([obj], questions=["back_matches_front", "plastic"], lookdev=lookdev,
+                                out_dir=str(self.folder), size=64)
+        questions = {q["id"]: q for q in found["questions"]}
+        shown = [label for label in questions["back_matches_front"]["panels"] if "lookdev" in label]
+        self.assertEqual(sorted(label.split("lookdev ", 1)[1] for label in shown), ["az0el10", "az180el10"])
+        self.assertEqual(len(questions["plastic"]["panels"]), 4)  # plastic still shows every render
+
     def test_packet_without_concept_or_lookdev(self) -> None:
         obj = asset()
         found = critique.packet([obj], out_dir=str(self.folder), size=64)

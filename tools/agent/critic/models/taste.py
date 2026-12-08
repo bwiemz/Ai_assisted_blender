@@ -9,8 +9,9 @@ the asset, not per view). Lower is worse. Advisory until the ``calibration`` tab
 it.
 
 An asset's features (:func:`panel_features`) are the mean DINOv2 CLS embedding of its CLAY panels
-followed by the mean SigLIP 2 image embedding of its lookdev renders (``LOOKDEV`` renders when it
-has any, else Blender's ``TOON`` panels); a missing half is zeros. The probe and the ranker are
+followed by the mean SigLIP 2 image embedding of its look: Blender's ``TOON`` panels, which every
+recorded sheet holds and the critic is trained on, else ``LOOKDEV`` renders; a missing half is
+zeros. The probe and the ranker are
 read from the newest ``labels_dir()/taste/<date>.pt`` (:func:`latest`), whose encoder revisions
 must be the pinned ones.
 """
@@ -139,10 +140,10 @@ def panel_features(panels: Sequence[Mapping[str, str]], held: Mapping[str, Any])
     from . import dino, siglip
 
     clay = [panel["path"] for panel in panels if panel["pass"] == "CLAY"]
-    looks = [panel["path"] for panel in panels if panel["pass"] == "LOOKDEV"] or \
-        [panel["path"] for panel in panels if panel["pass"] == "TOON"]
+    looks = [panel["path"] for panel in panels if panel["pass"] == "TOON"] or \
+        [panel["path"] for panel in panels if panel["pass"] == "LOOKDEV"]  # as trained: TOON first
     if not clay and not looks:
-        raise ValueError("taste reads CLAY and LOOKDEV or TOON panels; none were sent")
+        raise ValueError("taste reads CLAY and TOON or LOOKDEV panels; none were sent")
     shape = np.zeros(DIMS["dino"], np.float32) if not clay else dino.embed(clay, held["dino"]).mean(axis=0)
     look = np.zeros(DIMS["siglip"], np.float32) if not looks else siglip.embed_images(looks, held["siglip"]).mean(axis=0)
     return np.concatenate([shape, look]).astype(np.float32)

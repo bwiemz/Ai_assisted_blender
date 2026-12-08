@@ -26,7 +26,8 @@ The gates:
   flagged when it fails. Nothing is recorded in the label store.
 - **G2c**, the encoder scores (``dino``, and with ``text`` ``siglip``, ``aesthetic`` and
   ``reward3d``) and **G4**, ``taste``: scored by the critic worker when it is up (it is not
-  started here), each model's threshold picked by ``defects.pick_threshold`` (the most broken
+  started here; a PER_ASSET worker, which exits after each score, is started again before each
+  copy with the installed critic's ``launch.py``), each model's threshold picked by ``defects.pick_threshold`` (the most broken
   copies caught with at most 5 % of good assets flagged). G2c flags an asset when any of its
   models does. ``--calibrate`` writes those thresholds as ``calibration`` rows, which end the
   models' advisory status (Reward3D's stays advisory); without it they are only reported.
@@ -41,7 +42,9 @@ It writes ``bench_defects.json`` (everything, with each copy's record) and ``ben
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import os
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -91,19 +94,77 @@ def _assets(path: Path) -> list[dict[str, Any]]:
     return found
 
 
-def critic_client(port: int | None) -> tuple[Any, str | None]:
-    """The critic client (the critic's stdlib ``client`` module) and the worker's port, or None and why not."""
-    if port == NO_CRITIC:
-        return None, "no critic worker asked for"
+def _critic_client() -> Any:
     sys.path.insert(0, str(HERE / "critic"))
     try:
         import client  # pyright: ignore[reportMissingImports] (the critic's stdlib client, from its folder)
     finally:
         sys.path.remove(str(HERE / "critic"))
-    found = client.health(port=port)
+    return client
+
+
+def _critic_launch() -> Any:
+    """
+    The installed critic's ``launch`` module (its worker runs in the critic venv beside it), else
+    the source tree's; ``sys.path`` is left as it was.
+    """
+    root = Path(os.environ.get("BLENDER_AGENT_ROOT") or Path.home() / "BlenderAgent").expanduser()
+    installed = root / "install" / "critic" / "launch.py"
+    source = installed if installed.is_file() else HERE / "critic" / "launch.py"
+    name = "_agent_bench_critic_launch"
+    loaded = sys.modules.get(name)
+    if loaded is not None:
+        return loaded
+    spec = importlib.util.spec_from_file_location(name, source)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {source}")
+    module = importlib.util.module_from_spec(spec)
+    held = list(sys.path)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        del sys.modules[name]
+        raise
+    finally:
+        sys.path[:] = held
+    return module
+
+
+class _Restarting:
+    """A PER_ASSET worker's client: the worker exits after each score, so each one starts it first."""
+
+    def __init__(self, client: Any, launch: Any) -> None:
+        self.client: Any = client
+        self.launch: Any = launch
+
+    def score(self, images: Sequence[Mapping[str, str]], models: Sequence[str], text: str | None = None, *,
+              port: int | None = None) -> dict[str, Any]:
+        """``client.score``, once ``launch.start`` has a PER_ASSET worker answering on ``port``."""
+        started = cast(dict[str, Any], self.launch.start(port=port, mode="PER_ASSET"))
+        if not started.get("started") and not started.get("running"):
+            return {"available": False, "reason": str(started.get("reason"))}
+        return cast(dict[str, Any], self.client.score(images, models, text, port=port))
+
+
+def critic_client(port: int | None, *, client: Any = None, launch: Any = None) -> tuple[Any, str | None]:
+    """
+    The critic client and the worker's port, or None and why not. For a PER_ASSET worker, which
+    exits after each score, the client starts it again before each one.
+
+    :param client: The critic's stdlib ``client`` module; None imports it from ``critic/``.
+    :param launch: The critic's ``launch`` module, for a PER_ASSET worker; None loads the
+        installed one (else the source tree's).
+    """
+    if port == NO_CRITIC:
+        return None, "no critic worker asked for"
+    talk = _critic_client() if client is None else client
+    found = cast(dict[str, Any], talk.health(port=port))
     if not found.get("available"):
         return None, f"the critic worker is not up: {found.get('reason')}"
-    return (client, port), None
+    if found.get("mode") == "PER_ASSET":
+        return (_Restarting(talk, _critic_launch() if launch is None else launch), port), None
+    return (talk, port), None
 
 
 def _meshes(names: Sequence[str] | None) -> list[bpy.types.Object]:
@@ -139,22 +200,25 @@ def encoder_scores(critic: tuple[Any, int | None], objects: Sequence[bpy.types.O
     """
     Each critic model's score of ``objects`` (its worst view's, or its one value), or why it has
     none: their panels (CLAY, SILHOUETTE and TOON, round them and, with ``text``, Reward3D's
-    views) drawn into ``folder`` and sent to the worker ``critic`` (:func:`critic_client`'s).
-    The image-text models run only with ``text``.
+    views) drawn into ``folder`` and sent to the worker ``critic`` (:func:`critic_client`'s) in
+    one request, so a PER_ASSET worker loads each model once per copy. The image-text models
+    run only with ``text``.
     """
     client, port = critic
     models = [name for name in _MODELS if text or name not in _TEXT_MODELS]
     drawn = snapshot.panels(list(objects), views=list(ENCODER_VIEWS) if text else "TURNTABLE_8",
                             passes=["CLAY", "SILHOUETTE", "TOON"], folder=str(folder))
     images = [{"path": p["path"], "view": p["view"], "pass": p["pass"]} for p in drawn["panels"]]
+    answer = cast(dict[str, Any], client.score(images, models, text, port=port))
+    if not answer.get("available") or "error" in answer:
+        return {model: str(answer.get("error") or answer.get("reason")) for model in models}
+    errors = cast(dict[str, str], answer.get("errors") or {})
     found: dict[str, float | str] = {}
     for model in models:
-        answer = client.score(images, [model], text, port=port)
-        if not answer.get("available") or "error" in answer:
-            found[model] = str(answer.get("error") or answer.get("reason"))
-            continue
-        worst = answer["worst"][model]
-        found[model] = float(answer["scores"][model][worst])
+        if model in answer["scores"]:
+            found[model] = float(answer["scores"][model][answer["worst"][model]])
+        else:
+            found[model] = str(errors.get(model, "no score"))
     return found
 
 

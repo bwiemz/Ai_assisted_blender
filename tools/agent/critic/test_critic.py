@@ -29,7 +29,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from typing import Any, override
+from typing import Any, cast, override
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -617,6 +617,211 @@ class CriticTest(unittest.TestCase):
         self.assertEqual(list(scored["cube"]["scores"]["taste"]), ["asset"], scored)  # one value for the asset
         self.assertGreater(scored["cube"]["scores"]["taste"]["asset"], scored["tree"]["scores"]["taste"]["asset"])
         self.assertIs(scored["cube"]["advisory"]["taste"], True)  # until calibrated
+
+    def test_load_refusal_is_a_4xx_and_keeps_the_others(self) -> None:
+        """
+        A model that cannot load (no taste critic trained here) is refused by name, a 400 the
+        client reports as an error; asked with another model, that one's scores still come back,
+        with the refusal beside them. A PER_ASSET worker that scored nothing waits for the next
+        request; once it has scored it is done (D15, D27).
+        """
+        worker = self.worker("--mode", "PER_ASSET", "--idle", "30")
+        front = [{"path": png(self.folder, "front.png", b"front"), "view": "front", "pass": "CLAY"}]
+        refused = client.score(front, ["taste"], port=worker.port)
+        self.assertTrue(refused["available"], refused)
+        self.assertIn("taste", refused["error"])
+        self.assertIn("trained", refused["error"])
+        self.assertIsNone(worker.process.poll())
+        found = client.score(front, ["fake", "taste"], port=worker.port)
+        self.assertTrue(found["available"], found)
+        self.assertEqual(set(found["scores"]), {"fake"})
+        self.assertEqual(set(found["advisory"]), {"fake"})
+        self.assertIn("trained", found["errors"]["taste"])
+        self.assertEqual(worker.process.wait(10), 0)
+
+    def test_one_model_failing_keeps_the_others(self) -> None:
+        """A model that fails while scoring costs only its own scores; alone, it is the worker's failure as before (D27)."""
+        import models
+        import worker
+
+        broken = mock.Mock(ALWAYS_ADVISORY=False, WORST="min", PASSES=("CLAY",))
+        broken.score.side_effect = RuntimeError("CUDA error: out of memory")
+        real = models.backend
+
+        def backend(name: str) -> Any:
+            return broken if name == "broken" else real(name)
+
+        critic = worker.Critic("RESIDENT", 30.0, None)
+        images = [{"path": png(self.folder, "front.png", b"front"), "view": "front", "pass": "CLAY"}]
+        with mock.patch.object(models, "backend", side_effect=backend):
+            found = critic.score({"images": images, "models": ["fake", "broken"]})
+            self.assertEqual(set(found["scores"]), {"fake"})
+            self.assertIn("out of memory", found["errors"]["broken"])
+            with self.assertRaisesRegex(RuntimeError, "out of memory"):
+                _ = critic.score({"images": images, "models": ["broken"]})
+
+    def test_other_service_is_no_worker(self) -> None:
+        """Another HTTP service on the critic's port is not taken for a worker, and launch.start does not start one there (D30)."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        import launch
+
+        class Other(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = b'{"status": "ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                _ = self.wfile.write(body)
+
+            @override
+            def log_message(self, format: str, *args: Any) -> None:
+                del format, args
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Other)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        at = int(server.server_address[1])
+        state = client.health(port=at)
+        self.assertFalse(state["available"], state)
+        self.assertIn("not as", state["reason"])
+        plenty = f"MemTotal: {60 * GIB // 1024} kB\nMemAvailable: {40 * GIB // 1024} kB\n"
+        with mock.patch.object(launch, "_meminfo", return_value=plenty), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            found = launch.start(port=at)
+        self.assertFalse(found["started"], found)
+        self.assertIn(str(at), found["reason"])
+        popen.assert_not_called()
+
+    def test_launch_waits_for_its_own_worker(self) -> None:
+        """
+        start counts only the worker it started (by its pid) as up, not another answering the
+        port; and a start that times out reaps the process it killed (D16).
+        """
+        import launch
+
+        if shutil.which("systemd-run") is None or shutil.which("systemctl") is None:
+            self.skipTest("no systemd user session")
+        at = free_port()
+        self.addCleanup(launch.stop, port=at)
+        made: list[subprocess.Popen[Any]] = []
+        real = subprocess.Popen
+
+        def recording(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+            process = real(*args, **kwargs)
+            if cast(list[str], args[0])[0] == "systemd-run":  # the worker, not a systemctl query
+                made.append(process)
+            return process
+
+        stale: dict[str, Any] = {"available": True, "service": client.SERVICE, "mode": "RESIDENT", "loaded": [],
+                                 "pid": 1}
+
+        def health(**_kwargs: Any) -> dict[str, Any]:  # nothing before the start, then always another worker
+            return stale if made else {"available": False, "reason": "nothing yet"}
+
+        plenty = f"MemTotal: {60 * GIB // 1024} kB\nMemAvailable: {40 * GIB // 1024} kB\n"
+        with mock.patch.object(launch, "_meminfo", return_value=plenty), \
+                mock.patch.object(subprocess, "Popen", side_effect=recording), \
+                mock.patch.object(client, "health", side_effect=health):
+            found = launch.start(port=at, mode="RESIDENT", wait=3.0)
+        self.assertFalse(found["started"], found)
+        self.assertIn("did not answer", found["reason"])
+        self.assertEqual(len(made), 1)
+        self.assertIsNotNone(made[0].returncode)  # killed and waited on: no zombie
+
+    def test_per_asset_worker_starts_again(self) -> None:
+        """A PER_ASSET worker closes once it has scored: health says so at once, and the next start runs a new one (D16, D31)."""
+        import launch
+
+        if shutil.which("systemd-run") is None or shutil.which("systemctl") is None:
+            self.skipTest("no systemd user session")
+        at = free_port()
+        self.addCleanup(launch.stop, port=at)
+        front = [{"path": png(self.folder, "front.png", b"front"), "view": "front", "pass": "CLAY"}]
+        plenty = f"MemTotal: {60 * GIB // 1024} kB\nMemAvailable: {40 * GIB // 1024} kB\n"
+        with mock.patch.object(launch, "_meminfo", return_value=plenty):
+            first = launch.start(port=at, mode="PER_ASSET")
+            self.assertTrue(first["started"], first)
+            self.assertTrue(client.score(front, ["fake"], port=at)["available"])
+            self.assertFalse(client.health(port=at)["available"])  # closing or gone, never still up
+            second = launch.start(port=at, mode="PER_ASSET")
+        self.assertTrue(second["started"], second)
+        self.assertNotEqual(second["pid"], first["pid"])
+        self.assertTrue(client.score(front, ["fake"], port=at)["available"])
+
+    @unittest.skipUnless(have_torch(), "needs torch (the critic venv)")
+    def test_train_without_held_out_rows(self) -> None:
+        """One asset carrying both verdicts leaves cross-validation no training rows: no AUC, and the notes say why (D24)."""
+        import numpy as np
+        import taste
+        from agent_labels import add_label, connect
+
+        conn = connect()
+        try:
+            _ = add_label(conn, "only", "ACCEPT", source="panel")
+            _ = add_label(conn, "only", "REJECT", source="panel")
+        finally:
+            conn.close()
+        trained = taste.train(min_labels=0, features={"only": np.ones(8, np.float32)})
+        self.assertTrue(trained["trained"], trained)
+        self.assertIsNone(trained["auc"])
+        self.assertTrue(any("cross-validat" in note for note in trained["notes"]), trained["notes"])
+
+    def test_feature_cache_follows_the_panels(self) -> None:
+        """A sheet's features are made again when a panel's image changes, its listing untouched (D25)."""
+        import numpy as np
+        import taste
+        from agent_labels import add_sheet, connect
+
+        folder = self.labels / "sheets" / "one"
+        folder.mkdir(parents=True)
+        picture = folder / "front.png"
+        _ = picture.write_bytes(b"first")
+        listing = folder / "panels.json"
+        _ = listing.write_text(json.dumps({"panels": [{"path": "front.png", "view": "front", "pass": "CLAY"}]}),
+                               encoding="utf-8")
+        made: list[str] = []
+
+        def features(panels: list[dict[str, str]], _held: object) -> Any:
+            made.append(Path(panels[0]["path"]).read_bytes().decode())
+            return np.full(4, len(made), np.float32)
+
+        conn = connect()
+        try:
+            _ = add_sheet(conn, "one", str(folder), kind="panels")
+            with mock.patch.object(taste, "encoders", return_value={}), \
+                    mock.patch.object(taste, "panel_features", side_effect=features):
+                first, _notes = taste.sheet_features(conn)
+                again, _notes = taste.sheet_features(conn)
+                stamp = listing.stat().st_mtime_ns
+                _ = picture.write_bytes(b"second")
+                os.utime(listing, ns=(stamp, stamp))
+                changed, _notes = taste.sheet_features(conn)
+        finally:
+            conn.close()
+        self.assertEqual(made, ["first", "second"])
+        self.assertEqual(float(again["one"][0]), float(first["one"][0]))
+        self.assertEqual(float(changed["one"][0]), 2.0)
+
+    def test_taste_reads_the_toon_panels(self) -> None:
+        """taste's features read the TOON panels it is trained on, also beside lookdev renders (D28)."""
+        import numpy as np
+        from models import dino, siglip
+        from models import taste as model
+
+        def embedded(width: int) -> Any:
+            return np.zeros((1, width), np.float32)
+
+        panels = [{"path": "clay.png", "view": "front", "pass": "CLAY"},
+                  {"path": "toon.png", "view": "front", "pass": "TOON"},
+                  {"path": "lit.png", "view": "front", "pass": "LOOKDEV"}]
+        for given, read in ((panels, ["toon.png"]), ([panels[0], panels[2]], ["lit.png"])):
+            with mock.patch.object(dino, "embed", return_value=embedded(model.DIMS["dino"])), \
+                    mock.patch.object(siglip, "embed_images", return_value=embedded(model.DIMS["siglip"])) as images:
+                _ = model.panel_features(given, {"dino": None, "siglip": None})
+            self.assertEqual(images.call_args.args[0], read)
 
     def test_binds_localhost_only(self) -> None:
         worker = self.worker("--mode", "RESIDENT")

@@ -324,6 +324,54 @@ class DefectsTest(unittest.TestCase):
                          (0.5, 0.5, 2, 2, 2))
         self.assertEqual(found["by_defect"], {"lumpy": 1.0, "plastic": 0.0})
 
+    def test_per_asset_worker_scores_every_copy(self) -> None:
+        """A PER_ASSET worker, gone after each answer, is started again before each copy is scored."""
+        sys.path.insert(0, str(TOOLS))
+        try:
+            import bench_defects  # pyright: ignore[reportMissingImports] (tools/agent, put on the path above)
+        finally:
+            sys.path.remove(str(TOOLS))
+        calls: list[str] = []
+
+        class Worker:
+            """The critic client and its launcher at once: down after each answer, up after each start."""
+
+            up: bool = True
+
+            def health(self, *, port: int | None = None) -> dict[str, object]:
+                del port
+                return {"available": True, "service": "agent-critic", "mode": "PER_ASSET", "pid": 7}
+
+            def start(self, *, port: int | None = None, mode: str | None = None) -> dict[str, object]:
+                calls.append(f"start {port} {mode}")
+                self.up = True
+                return {"started": True, "port": port, "pid": 7}
+
+            def score(self, images: list[dict[str, str]], models: list[str], text: str | None = None, *,
+                      port: int | None = None) -> dict[str, object]:
+                del images, text, port
+                if not self.up:
+                    return {"available": False, "reason": "nothing answers"}
+                calls.append(f"score {','.join(models)}")
+                self.up = False
+                scored = [name for name in models if name != "taste"]
+                return {"available": True, "scores": {name: {"az0el10": 0.25} for name in scored},
+                        "worst": {name: "az0el10" for name in scored}, "advisory": scored,
+                        "errors": {"taste": "taste is not trained"}}
+
+        worker = Worker()
+        critic, why = bench_defects.critic_client(9895, client=worker, launch=worker)
+        self.assertIsNone(why)
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        _ = bpy.ops.mesh.primitive_cube_add()
+        cube = bpy.context.active_object
+        assert cube is not None
+        for copy in range(2):
+            with self.subTest(copy=copy):
+                found = bench_defects.encoder_scores(critic, [cube], None, self.folder / f"copy{copy}")
+                self.assertEqual(found, {"dino": 0.25, "taste": "taste is not trained"})
+        self.assertEqual(calls, ["start 9895 PER_ASSET", "score dino,taste"] * 2)
+
     def test_benchmark_small(self) -> None:
         sys.path.insert(0, str(TOOLS))
         try:

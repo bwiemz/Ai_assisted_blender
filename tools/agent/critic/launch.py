@@ -12,7 +12,10 @@ scope is collected even when it fails, so a worker killed at the cap can be star
 refuses to start when the machine's available memory less the cap would leave under 16 GiB
 (``policy.memory_ok``). The worker runs with the install's venv (``.venv`` beside this file), or
 this Python when there is none; it logs to ``labels_dir()/critic/worker-<port>.log`` and finds the
-weights in ``HF_HOME`` (``fetch.MODELS_DIR`` unless set).
+weights in ``HF_HOME`` (``fetch.MODELS_DIR`` unless set). It never starts one on a port another
+program answers, waits (``_STOP_WAIT``) for a closing worker to let go of the port and for its
+scope to unload, counts only the worker it started (by its pid) as up, and reaps one it had to
+kill.
 
     launch.py start [--port P] [--mode RESIDENT|PER_ASSET]
     launch.py stop [--port P]
@@ -24,6 +27,7 @@ import argparse
 import contextlib
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -63,6 +67,39 @@ def _python() -> str:
     return str(venv) if venv.is_file() else sys.executable
 
 
+def _free(port: int, wait: float) -> bool:
+    """Whether 127.0.0.1:``port`` can be bound (as the worker binds it) within ``wait`` seconds."""
+    deadline = time.monotonic() + wait
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # as http.server does
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                pass
+            else:
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def _unloaded(port: int, wait: float) -> bool:
+    """Whether the worker scope for ``port`` is gone (a closing worker's goes with it) within ``wait`` seconds."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            found = subprocess.run(["systemctl", "--user", "show", "--property=LoadState", "--value",
+                                    f"{unit(port)}.scope"], capture_output=True, text=True, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return True  # no systemctl to ask: systemd-run says what is wrong, if anything
+        if found.stdout.strip() in ("", "not-found"):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
 def unit(port: int) -> str:
     """The worker's systemd scope for ``port``."""
     return f"agent-critic-{port}"
@@ -89,7 +126,8 @@ def start(*, port: int | None = None, mode: str | None = None, wait: float = STA
     :param wait: Seconds to wait for it to answer.
     :returns: ``{"started": True, "port", "pid", "mode", "unit", "log"}``;
         ``{"started": False, "running": True, "port", "mode"}`` when one already answers;
-        ``{"started": False, "reason"}`` when it may not or did not start.
+        ``{"started": False, "reason"}`` when it may not or did not start (another program
+        answers or holds the port, too little memory, or the worker exited or never answered).
     :raises TypeError: For a ``port`` or ``wait`` of the wrong type.
     :raises ValueError: For a port, mode or wait out of range, or a cap outside 6G-8G.
     """
@@ -103,10 +141,18 @@ def start(*, port: int | None = None, mode: str | None = None, wait: float = STA
     running = client.health(port=at)
     if running["available"]:
         return {"started": False, "running": True, "port": at, "mode": running.get("mode")}
+    if running.get("foreign"):
+        return {"started": False, "reason": f"the critic worker was not started: {running['reason']}"}
     cap = policy.memory_cap()
     ok, reason = policy.memory_ok(policy.read_meminfo(_meminfo()), cap)
     if not ok:
         return {"started": False, "reason": f"the critic worker was not started: {reason}"}
+    if not _free(at, _STOP_WAIT):  # a closing worker lets go of it in a moment; anything else keeps it
+        return {"started": False, "reason": f"the critic worker was not started: port {at} is still held by "
+                                            "another process"}
+    if not _unloaded(at, _STOP_WAIT):
+        return {"started": False, "reason": f"the critic worker was not started: its scope {unit(at)} is still "
+                                            f"loaded (systemctl --user stop {unit(at)}.scope ends it)"}
     folder = labels_dir() / "critic"
     folder.mkdir(mode=0o700, exist_ok=True)
     log = folder / f"worker-{at}.log"
@@ -124,7 +170,7 @@ def start(*, port: int | None = None, mode: str | None = None, wait: float = STA
     deadline = time.monotonic() + float(wait)
     while time.monotonic() < deadline:
         state = client.health(port=at, timeout=1.0)
-        if state["available"]:
+        if state["available"] and state.get("pid") == process.pid:  # its own worker, not another on the port
             _STARTED[at] = process
             return {"started": True, "port": at, "pid": process.pid, "mode": state.get("mode"), "unit": unit(at),
                     "log": str(log)}
@@ -133,6 +179,8 @@ def start(*, port: int | None = None, mode: str | None = None, wait: float = STA
             return {"started": False, "reason": f"the critic worker exited with code {code}; see {log}"}
         time.sleep(0.1)
     process.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        _ = process.wait(_STOP_WAIT)  # reaped, not left a zombie
     return {"started": False, "reason": f"the critic worker did not answer within {wait:g} s; see {log}"}
 
 
@@ -146,7 +194,12 @@ def stop(*, port: int | None = None) -> dict[str, Any]:
     at = _port(port)
     _ = client.shutdown(port=at)
     deadline = time.monotonic() + _STOP_WAIT
-    while client.health(port=at, timeout=0.5)["available"] and time.monotonic() < deadline:
+
+    def there() -> bool:  # still answering, if only to say it is closing
+        state = client.health(port=at, timeout=0.5)
+        return bool(state["available"] or state.get("closing"))
+
+    while there() and time.monotonic() < deadline:
         time.sleep(0.1)
     if client.health(port=at, timeout=0.5)["available"]:
         _ = subprocess.run(["systemctl", "--user", "stop", f"{unit(at)}.scope"], capture_output=True, check=False,

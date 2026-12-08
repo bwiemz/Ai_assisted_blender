@@ -6,13 +6,15 @@
 The critic worker: learned models scoring rendered panels, in a process and venv of its own,
 never in Blender's Python or the agent package. It speaks HTTP on 127.0.0.1 only (``client.py``):
 
-- ``GET /health`` -> ``{"mode", "loaded", "vram", "pid"}``;
+- ``GET /health`` -> ``{"service": client.SERVICE, "mode", "loaded", "vram", "pid", "closing"}``;
 - ``POST /score {"images": [{"path", "view", "pass"}], "models": [...], "text"?, "bible"?}`` ->
   ``{"scores": {model: {view: value}}, "worst": {model: view}, "advisory": {model: bool}}``;
   each model reads the panels of its passes (``models``); ``advisory`` is true for a model that
-  only ever advises, or until the label store's ``calibration`` table has a row for it;
-  400 ``{"error"}`` for a request it refuses (an unknown model, an image it cannot read), 503
-  when the GPU stays taken, 500 when a model fails;
+  only ever advises, or until the label store's ``calibration`` table has a row for it. A model
+  that refuses (it cannot load, as an untrained taste critic, or cannot read an image) or fails
+  costs only its own scores: ``"errors": {model: reason}`` says why, beside the others. When no
+  model scored, the answer is 400 ``{"error"}`` if every one refused (or the request itself is
+  refused: an unknown model, a missing image), 500 if one failed; 503 when the GPU stays taken;
 - ``POST /unload`` -> ``{"loaded": []}``;
 - ``POST /shutdown`` -> ``{"stopping": true}``.
 
@@ -23,8 +25,9 @@ rebinding.
 Every score holds the GPU (``agent_labels.gpu.lock("critic")``) and waits at most ``GPU_WAIT``
 for it. ``RESIDENT`` keeps its models loaded between scores and unloads them after ``--idle``
 seconds without one. ``PER_ASSET`` loads one model at a time and drops it, with torch's CUDA
-cache, before the next, then exits once it has answered a score (or after ``--idle`` seconds
-without one). The mode is ``policy.mode`` of the GPU's memory unless ``--mode`` says.
+cache, before the next, then exits once it has answered a score that ran (200 or 500; not a
+refusal or a GPU timeout), or after ``--idle`` seconds without one; from that answer on,
+``/health`` says ``closing``. The mode is ``policy.mode`` of the GPU's memory unless ``--mode`` says.
 
 Weights are local only: the worker sets ``HF_HUB_OFFLINE`` and never downloads (``fetch.py`` does,
 once a licence is confirmed).
@@ -189,11 +192,12 @@ class Critic:
         self.state = threading.Lock()  # guards busy and last
         self.busy = 0  # scores in flight, waiting for the GPU or running
         self.last = time.monotonic()  # the last score's end (or the start)
+        self.closing = False  # set once the worker is on its way out: /health says so
 
     def health(self) -> dict[str, Any]:
-        """``{"mode", "loaded", "vram": {"total", "allocated"}, "pid"}``."""
-        return {"mode": self.mode, "loaded": list(self.loaded), "pid": os.getpid(),
-                "vram": {"total": self.vram, "allocated": _cuda_allocated()}}
+        """``{"service": client.SERVICE, "mode", "loaded", "vram": {"total", "allocated"}, "pid", "closing"}``."""
+        return {"service": client.SERVICE, "mode": self.mode, "loaded": list(self.loaded), "pid": os.getpid(),
+                "vram": {"total": self.vram, "allocated": _cuda_allocated()}, "closing": self.closing}
 
     def _drop(self, name: str) -> None:
         backend = self.loaded.pop(name, None)
@@ -208,45 +212,64 @@ class Critic:
                 self._drop(name)
         return {"loaded": list(self.loaded)}
 
+    def _one(self, name: str, backend: models.Backend, images: list[dict[str, str]],
+             context: dict[str, Any]) -> dict[str, float]:
+        """One model's values; a model that fails to load gives back what reached the GPU."""
+        if name not in self.loaded:
+            try:
+                backend.load()
+            except BaseException:
+                backend.unload()  # what reached the GPU before the failure, never in loaded
+                _free_cuda()
+                raise
+            self.loaded[name] = backend
+        try:
+            return _values(name, backend.score(images, context))
+        finally:
+            if self.mode == policy.PER_ASSET:
+                self._drop(name)
+
     def score(self, body: object) -> dict[str, Any]:
         """
-        The scores for a request (module notes).
+        The scores for a request (module notes): each model's, and ``errors`` for those that
+        refused or failed while another scored.
 
-        :raises Refused: For a request it will not run.
+        :raises Refused: For a request it will not run, or when every model refused.
         :raises TimeoutError: When the GPU stays taken for ``GPU_WAIT`` seconds.
-        :raises RuntimeError: When a model gives no value or a non-finite one.
+        :raises Exception: The first model's failure (a RuntimeError when it gives no value or a
+            non-finite one), when no model scored.
         """
         images, backends, context = _request(body)
         scores: dict[str, dict[str, float]] = {}
+        errors: dict[str, str] = {}
+        failures: list[Exception] = []
         with self.state:
             self.busy += 1
         try:
             with gpu.lock("critic", timeout=GPU_WAIT), self.work:
                 for name, backend in backends.items():
-                    if name not in self.loaded:
-                        try:
-                            backend.load()
-                        except BaseException:
-                            backend.unload()  # what reached the GPU before the failure, never in loaded
-                            _free_cuda()
-                            raise
-                        self.loaded[name] = backend
                     try:
-                        found = backend.score(images, context)
-                    except ValueError as error:  # an image the model cannot read
-                        raise Refused(f"{name}: {error}") from None
-                    finally:
-                        if self.mode == policy.PER_ASSET:
-                            self._drop(name)
-                    scores[name] = _values(name, found)
+                        scores[name] = self._one(name, backend, images, context)
+                    except ValueError as error:  # it cannot load here (untrained) or cannot read an image
+                        errors[name] = str(error)
+                    except Exception as error:  # noqa: BLE001 (one model's failure costs only its own scores)
+                        errors[name] = f"{type(error).__name__}: {error}"
+                        failures.append(error)
         finally:
             with self.state:
                 self.busy -= 1
                 self.last = time.monotonic()
+        if not scores:
+            if failures:
+                raise failures[0]
+            raise Refused("; ".join(f"{name}: {reason}" for name, reason in errors.items()))
         worst = {name: (min if backends[name].WORST == "min" else max)(values, key=values.__getitem__)
                  for name, values in scores.items()}
         advisory = {name: bool(backends[name].ALWAYS_ADVISORY) or not calibrated(name) for name in scores}
-        return {"scores": scores, "worst": worst, "advisory": advisory}
+        found: dict[str, Any] = {"scores": scores, "worst": worst, "advisory": advisory}
+        if errors:
+            found["errors"] = errors
+        return found
 
     def watch(self, server: Server, stop: threading.Event) -> None:
         """
@@ -259,6 +282,7 @@ class Critic:
             if not quiet:
                 continue
             if self.mode == policy.PER_ASSET:
+                self.closing = True
                 server.shutdown()
                 return
             if self.loaded and self.work.acquire(blocking=False):  # never in the middle of a score
@@ -347,18 +371,23 @@ class Handler(BaseHTTPRequestHandler):
         critic = self._critic()
         if self.path == "/score":
             try:
-                self._send(200, critic.score(body))
+                status, answer = 200, critic.score(body)
             except Refused as error:
-                self._send(400, {"error": str(error)})
+                status, answer = 400, {"error": str(error)}
             except TimeoutError as error:
-                self._send(503, {"error": str(error)})
+                status, answer = 503, {"error": str(error)}
             except Exception as error:  # noqa: BLE001 (a model's failure goes back to the client as a 500)
-                self._send(500, {"error": f"{type(error).__name__}: {error}"})
-            if critic.mode == policy.PER_ASSET:  # answered: this asset's worker is done
+                status, answer = 500, {"error": f"{type(error).__name__}: {error}"}
+            done = critic.mode == policy.PER_ASSET and status in (200, 500)  # a score ran: this asset's worker is done
+            if done:
+                critic.closing = True  # before the answer, so the client's next /health already says so
+            self._send(status, answer)
+            if done:
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
         elif self.path == "/unload":
             self._send(200, critic.unload())
         elif self.path == "/shutdown":
+            critic.closing = True
             self._send(200, {"stopping": True})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
         else:

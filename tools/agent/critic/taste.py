@@ -8,16 +8,18 @@ from the label store's verdicts and pairs. The worker's ``taste`` model (``model
 with what it saves.
 
 - **Features**, per asset: those of ``models.taste.panel_features`` (mean DINOv2 CLS of the CLAY
-  panels, then mean SigLIP 2 image embedding of the lookdev renders), from the asset's newest
+  panels, then mean SigLIP 2 image embedding of the TOON panels), from the asset's newest
   ``panels`` sheet: a ``panels.json`` listing (or a folder holding one, as
   ``agent_encoder_scores`` writes) recorded with ``agent_labels.add_sheet(..., kind="panels")``.
   Each sheet's features are cached in ``labels_dir()/taste/features/<sheet id>.npz`` until the
-  listing or the encoder revisions change.
+  listing, a panel it lists (by content, not time) or the encoder revisions change; a sheet whose
+  listing or panels cannot be read is noted and left out.
 - **The probe**: L2-regularised logistic regression of Accept (1) against Reject (0), each label
   a sample weighted by its weight (explicit 1.0, implicit less: ``agent_labels.IMPLICIT_WEIGHT``);
   Needs Polish is a target of 0.5 at half its weight. The penalty does not scale with the
   weights, so less weighted evidence moves the probe less. Its score is the cross-validated AUC
-  (folds of assets, Accept against Reject).
+  (folds of assets, Accept against Reject); a fold with no other assets to train on is left out
+  of it, and the notes say so (with a single asset there is no AUC).
 - **The ranker**: a Bradley-Terry MLP (one hidden layer of ``HIDDEN`` units) fitted to the
   ``pairs`` table's winners, weighted by the pairs' weights. Its score is the cross-validated
   pair accuracy; with fewer pairs than folds there is no ranker.
@@ -36,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import sqlite3
@@ -83,11 +86,24 @@ def _count(value: object, name: str, low: int) -> int:
     return value
 
 
-def _cached(path: Path, listing: Path, pinned: Mapping[str, str]) -> npt.NDArray[np.float32] | None:
-    """A sheet's cached features, when they were made from this listing by these encoders."""
+def _digest(listing: Path, panels: Sequence[Mapping[str, str]]) -> str:
+    """
+    The sha256 of a sheet's listing and of each panel it lists, in order.
+
+    :raises OSError: When the listing or a panel cannot be read.
+    """
+    found = hashlib.sha256(listing.read_bytes())
+    for panel in panels:
+        found.update(b"\0" + panel["path"].encode("utf-8") + b"\0")
+        found.update(Path(panel["path"]).read_bytes())
+    return found.hexdigest()
+
+
+def _cached(path: Path, digest: str, pinned: Mapping[str, str]) -> npt.NDArray[np.float32] | None:
+    """A sheet's cached features, when they were made from these panels by these encoders."""
     try:
         with np.load(path) as held:
-            same = (int(held["mtime_ns"]) == listing.stat().st_mtime_ns
+            same = (str(held["digest"]) == digest
                     and json.loads(str(held["revisions"])) == dict(pinned))
             return np.asarray(held["features"], np.float32) if same else None
     except (OSError, KeyError, ValueError):
@@ -107,29 +123,31 @@ def sheet_features(conn: sqlite3.Connection) -> tuple[dict[str, npt.NDArray[np.f
     pinned = revisions()
     found: dict[str, npt.NDArray[np.float32]] = {}
     notes: list[str] = []
-    todo: list[tuple[int, str, Path, list[dict[str, str]]]] = []
+    todo: list[tuple[int, str, str, list[dict[str, str]]]] = []
     for sheet, asset, path in rows:
         listing = Path(path) / "panels.json" if Path(path).is_dir() else Path(path)
-        cached = _cached(cache / f"{sheet}.npz", listing, pinned)
+        try:
+            panels = panels_of(listing)
+            digest = _digest(listing, panels)
+        except (OSError, ValueError) as error:
+            notes.append(f"sheet {sheet} of {asset}: {error}")
+            continue
+        cached = _cached(cache / f"{sheet}.npz", digest, pinned)
         if cached is not None:
             found[asset] = cached
             continue
-        try:
-            todo.append((int(sheet), str(asset), listing, panels_of(listing)))
-        except ValueError as error:
-            notes.append(f"sheet {sheet} of {asset}: {error}")
+        todo.append((int(sheet), str(asset), digest, panels))
     if todo:
         cache.mkdir(parents=True, exist_ok=True)
         with gpu.lock("critic", timeout=_GPU_WAIT):
             held = encoders()
-            for sheet, asset, listing, panels in todo:
+            for sheet, asset, digest, panels in todo:
                 try:
                     vector = panel_features(panels, held)
                 except ValueError as error:
                     notes.append(f"sheet {sheet} of {asset}: {error}")
                     continue
-                np.savez(cache / f"{sheet}.npz", features=vector, mtime_ns=listing.stat().st_mtime_ns,
-                         revisions=json.dumps(pinned))
+                np.savez(cache / f"{sheet}.npz", features=vector, digest=digest, revisions=json.dumps(pinned))
                 found[asset] = vector
             del held
     return found, notes
@@ -298,12 +316,17 @@ def train(*, min_labels: int = MIN_LABELS, folds: int = 5, seed: int = 0,
 
     # The probe, cross-validated over folds of assets (an asset's labels stay in one fold).
     asset_fold = _folds(len(names), min(k, len(names)), seed)
-    held_out = np.empty(len(labels), np.float64)
+    held_out = np.full(len(labels), np.nan)
     for fold in range(min(k, len(names))):
         test = asset_fold[rows] == fold
+        if test.all():  # no other asset's labels to fit to: this fold scores nothing
+            continue
         weight, bias = _fit_probe(x[rows[~test]], y[~test], w[~test])
         held_out[test] = x[rows[test]] @ weight + bias
-    hard = y != 0.5
+    unscored = int(np.isnan(held_out).sum())
+    if unscored:
+        notes.append(f"no cross-validation for {unscored} label(s): their fold has no other assets to train on")
+    hard = (y != 0.5) & ~np.isnan(held_out)
     auc = _auc(held_out[hard], y[hard] == 1.0)
     weight, bias = _fit_probe(x[rows], y, w)
 

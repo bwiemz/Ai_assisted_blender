@@ -13,10 +13,12 @@
 
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, override
+from unittest import mock
 
 import addon_utils
 import agent_labels
@@ -123,6 +125,19 @@ class LabelsPanelTest(unittest.TestCase):
         self.assertEqual(self.labels(), [(asset, "REJECT", "ST", "melted rim", "panel", 1.0),
                                          (asset, "REJECT", "", "", "panel", 1.0)])
         self.assertEqual(sword["agent_tier"], "T1")  # a tagged asset keeps its tier and kind
+
+    def test_failed_label_leaves_the_root_untagged(self) -> None:
+        """A verdict whose label cannot be written leaves an untagged asset's root as it was (D23)."""
+        lamp = cube("Lamp")
+        lamp["agent_tier"] = "T3"  # a tier from before, but no asset id: not tagged
+        make_active(lamp)
+        with mock.patch.object(agent_labels, "add_label", side_effect=sqlite3.OperationalError("database is locked")), \
+                self.assertRaisesRegex(RuntimeError, "locked"):
+            _ = bpy.ops.agent_bridge.reject_defect(tier="T2", kind="prop")
+        self.assertIsNone(lamp.get("agent_asset_id"))
+        self.assertEqual(lamp.get("agent_tier"), "T3")
+        self.assertIsNone(lamp.get("agent_kind"))
+        self.assertEqual(self.labels(), [])
 
     def test_implicit_weights(self) -> None:
         promoted = gate.record_implicit("asset01", "promoted")

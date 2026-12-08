@@ -8,7 +8,9 @@ The critic worker's client (stdlib only, so Blender's Python and the tools can u
 Every call has a timeout and never raises for the worker: absent, killed, refusing or slow, the
 result is ``{"available": False, "reason"}`` (hard gates still decide; learned scores only
 advise). A request the worker understands but refuses (a bad image path, an unknown model) comes
-back as ``{"available": True, "error"}``. The worker listens on 127.0.0.1 at
+back as ``{"available": True, "error"}``. ``health`` counts only BlenderAgent's own worker (its
+``SERVICE``) as available: another program answering the port, or a worker that is closing, is
+``{"available": False, "reason"}`` with ``"foreign": True`` or ``"closing": True``. The worker listens on 127.0.0.1 at
 ``BLENDER_AGENT_CRITIC_PORT`` (``DEFAULT_PORT``). Proxies are never used for it. A port in
 ``RESERVED_PORTS`` is refused with ValueError before anything is sent.
 """
@@ -23,8 +25,8 @@ import urllib.request
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
-__all__ = ("DEFAULT_PORT", "HEALTH_TIMEOUT", "PORT_VARIABLE", "SCORE_TIMEOUT", "UNLOAD_TIMEOUT", "health", "port",
-           "score", "shutdown", "unload")
+__all__ = ("DEFAULT_PORT", "HEALTH_TIMEOUT", "PORT_VARIABLE", "SCORE_TIMEOUT", "SERVICE", "UNLOAD_TIMEOUT", "health",
+           "port", "score", "shutdown", "unload")
 
 DEFAULT_PORT = 9891
 PORT_VARIABLE = "BLENDER_AGENT_CRITIC_PORT"
@@ -33,6 +35,8 @@ SCORE_TIMEOUT = 600.0
 UNLOAD_TIMEOUT = 30.0
 #: Ports never spoken to: the Blender MCP bridges' (9876 stock, 9877 BlenderAgent) and Zen's (8558, 8559).
 RESERVED_PORTS = frozenset({8558, 8559, 9876, 9877})
+#: What the worker's ``/health`` says it is, so another service on the port is not taken for it.
+SERVICE = "agent-critic"
 
 # Straight to localhost: an http_proxy in the environment must not carry the request away.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -63,8 +67,12 @@ def _timeout(value: object, name: str) -> float:
     return float(value)
 
 
+def _where(at: int | None) -> int:
+    return port() if at is None else at
+
+
 def _call(method: str, path: str, body: Mapping[str, Any] | None, timeout: float, at: int | None) -> dict[str, Any]:
-    where = port() if at is None else at
+    where = _where(at)
     if where in RESERVED_PORTS:
         raise ValueError(f"port {where} is reserved (the Blender MCP bridges' or Zen's): the critic never uses it")
     data = None if body is None else json.dumps(body).encode("utf-8")
@@ -94,9 +102,21 @@ def health(*, port: int | None = None, timeout: float = HEALTH_TIMEOUT) -> dict[
     """
     The worker's state.
 
-    :returns: ``{"available": True, "mode", "loaded", "vram"}``, or ``{"available": False, "reason"}``.
+    :returns: ``{"available": True, "service", "mode", "loaded", "vram", "pid", "closing": False}``, or
+        ``{"available": False, "reason"}``, with ``"foreign": True`` when something else answers the
+        port and ``"closing": True`` when the worker there is on its way out.
     """
-    return _call("GET", "/health", None, _timeout(timeout, "timeout"), port)
+    found = _call("GET", "/health", None, _timeout(timeout, "timeout"), port)
+    if not found["available"]:
+        return found
+    where = _where(port)
+    if found.get("service") != SERVICE:
+        said = found.get("error") or json.dumps({k: v for k, v in found.items() if k != "available"})[:200]
+        return {"available": False, "foreign": True,
+                "reason": f"port {where} answers, but not as BlenderAgent's critic worker: {said}"}
+    if found.get("closing"):
+        return {"available": False, "closing": True, "reason": f"the critic worker on port {where} is closing"}
+    return found
 
 
 def score(images: Sequence[Mapping[str, str]], models: Sequence[str], text: str | None = None, *,

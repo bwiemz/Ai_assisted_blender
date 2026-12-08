@@ -14,8 +14,10 @@ asset, written to BlenderAgent's label store (``agent_labels``) with source ``pa
 
 The asset is the active object's topmost parent with all its descendants, under the root's
 ``agent_asset_id``; an untagged asset is tagged (``agent.gate.tag_asset``) on its first verdict,
-with the tier and kind the operator is given. Baked maps for the export are the root's
-``agent_textures``: a JSON object of channel to PNG file, as ``bake_channels`` returns.
+with the tier and kind the operator is given, and its root is left as it was when the label
+cannot be written (the store keeps the asset, as ``tag_asset`` alone would). Baked maps for the
+export are the root's ``agent_textures``: a JSON object of channel to PNG file, as
+``bake_channels`` returns.
 """
 
 # No ``from __future__ import annotations``: Blender reads the operators' property annotations
@@ -133,6 +135,31 @@ def _label(asset: str, verdict: str, *, tags: str = "", note: str = "") -> None:
         conn.close()
 
 
+_TAGS = ("agent_tier", "agent_kind", "agent_asset_id")
+
+
+def _verdict(root: bpy.types.Object, tier: str, kind: str, verdict: str, *, tags: str = "", note: str = "") -> str:
+    """
+    Label the root's asset with ``verdict`` (:func:`_asset` tags it first when it has no id); a
+    label that cannot be written gives an untagged root back its properties as they were.
+
+    :return: The asset's id.
+    """
+    held = {key: cast(object, root[key]) for key in _TAGS if key in root}
+    asset = _asset(root, tier, kind)
+    try:
+        _label(asset, verdict, tags=tags, note=note)
+    except BaseException:
+        if "agent_asset_id" not in held:  # tagged just now: undo it on the root
+            for key in _TAGS:
+                if key in held:
+                    root[key] = held[key]
+                elif key in root:
+                    del root[key]
+        raise
+    return asset
+
+
 def _export_dir(context: bpy.types.Context) -> str | None:
     """
     The preference's export folder, or None when it is unset or relative (a preference belongs
@@ -213,8 +240,7 @@ class AGENT_BRIDGE_OT_approve_export(bpy.types.Operator):  # type: ignore[misc]
         if not objects:
             self.report({'ERROR'}, f"{root.name!r} has no mesh or armature to export")
             return {'CANCELLED'}
-        asset = _asset(root, self.tier, self.kind)
-        _label(asset, "ACCEPT")
+        _ = _verdict(root, self.tier, self.kind, "ACCEPT")
         from agent import export  # noqa: PLC0415 (the agent package is loaded on first use, not with the add-on)
 
         textures = _textures(root)
@@ -273,8 +299,7 @@ class AGENT_BRIDGE_OT_reject_defect(bpy.types.Operator):  # type: ignore[misc]
     def execute(self, context: bpy.types.Context) -> set[str]:
         root = _root(context.active_object)
         tags = "".join(letter for prop, letter, _name in _DEFECTS if getattr(self, prop))
-        asset = _asset(root, self.tier, self.kind)
-        _label(asset, "REJECT", tags=tags, note=self.note)
+        _ = _verdict(root, self.tier, self.kind, "REJECT", tags=tags, note=self.note)
         self.report({'INFO'}, f"Rejected {root.name}" + (f" ({tags})" if tags else ""))
         return {'FINISHED'}
 

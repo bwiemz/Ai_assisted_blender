@@ -37,6 +37,7 @@ __all__ = (
 )
 
 import json
+import math
 import os
 import time
 import uuid
@@ -59,7 +60,7 @@ from .image import write as write_image
 from .parts import has_parts
 from .parts import names as parts_of
 from .schema import suggest
-from .snapshot import resolve_views
+from .snapshot import resolve_views, view_vectors
 from .snapshot import sheet as draw_sheet
 
 #: Each fine defect a critique may name, with its triage tag (S silhouette, P proportions,
@@ -93,8 +94,8 @@ class Question:
     """
     A yes/no rubric question tied to panels: ``views`` (names or turntable presets) in each of
     ``passes``. ``passing`` is the answer of a sound asset; ``defect`` what a failing one shows.
-    ``lookdev``: lookdev renders of those views are shown too (with no views: all of them, and
-    the question needs them). ``concept``: the concept is shown, and the question needs it.
+    ``lookdev``: lookdev renders facing as those views do are shown too (:func:`_faces_as`; with
+    no views: all of them, and the question needs them). ``concept``: the concept is shown, and the question needs it.
     ``close_up``: the views are drawn again framed on that part, when the asset has it (and the
     question needs it).
     """
@@ -172,6 +173,48 @@ def _picture(value: object, what: str) -> str:
     if not os.path.isfile(value):
         raise ValueError(f"{what}: {value!r} is not a file")
     return value
+
+
+#: How far a lookdev render's heading and elevation may be from a question's view to show it.
+_SAME_HEADING = 0.5
+_NEAR_ELEVATION = 30.0
+_POLE = 89.5
+
+
+def _facing(view: str) -> tuple[float, float] | None:
+    """A view's heading round from the front and its elevation, in degrees; None for a name snapshot does not know."""
+    try:
+        direction, _up = view_vectors(view)
+    except ValueError:
+        return None
+    x, y, z = direction.normalized()
+    return math.degrees(math.atan2(x, -y)) % 360.0, math.degrees(math.asin(max(-1.0, min(1.0, z))))
+
+
+def _faces_as(render: str, views: Sequence[str]) -> bool:
+    """
+    Whether a lookdev render of the view ``render`` shows the side one of ``views`` does: the
+    same name, or the same heading (within half a degree) at an elevation within 30 degrees, as
+    a gym's az0el10 shows the front. Straight up or down there is no heading: only the same
+    pole counts.
+    """
+    if render in views:
+        return True
+    shot = _facing(render)
+    if shot is None:
+        return False
+    for view in views:
+        asked = _facing(view)
+        if asked is None:
+            continue
+        if abs(shot[1]) > _POLE or abs(asked[1]) > _POLE:
+            if abs(shot[1]) > _POLE and abs(asked[1]) > _POLE and (shot[1] > 0) == (asked[1] > 0):
+                return True
+            continue
+        turn = abs((shot[0] - asked[0] + 180.0) % 360.0 - 180.0)
+        if turn <= _SAME_HEADING and abs(shot[1] - asked[1]) <= _NEAR_ELEVATION:
+            return True
+    return False
 
 
 def _lookdev(value: object) -> list[tuple[str, str]]:
@@ -337,7 +380,7 @@ def packet(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *
             tied.append(panel(("concept",), {"image": picture}, "concept"))
         if question.lookdev:
             for view, path in renders:
-                if not question.views or view in views:
+                if not question.views or _faces_as(view, views):
                     tied.append(panel(("lookdev", view, path), {"image": path}, f"lookdev {view}"))
         asked.append((question, tied))
     if not asked:
