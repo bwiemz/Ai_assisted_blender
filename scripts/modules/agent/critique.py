@@ -278,17 +278,20 @@ def _made(target: Path, files: Sequence[str]) -> Generator[None]:
     top = _new_folders(target)
     target.mkdir(parents=True, exist_ok=True)
     aside: list[tuple[Path, Path]] = []
+    began = False  # the block ran: every earlier file is set aside, so each of files there is the block's
     try:
         for name in files:
             if (target / name).exists():
-                aside.append((target / name, target / f".{name}.{uuid.uuid4().hex[:8]}.aside"))
-                os.replace(*aside[-1])
+                spare = target / f".{name}.{uuid.uuid4().hex[:8]}.aside"
+                os.replace(target / name, spare)
+                aside.append((target / name, spare))
+        began = True
         yield
     except BaseException:
         if top is not None:
             shutil.rmtree(top, ignore_errors=True)
         else:
-            for name in files:
+            for name in files if began else ():
                 (target / name).unlink(missing_ok=True)
             for path, spare in aside:
                 os.replace(spare, path)
@@ -300,8 +303,12 @@ def _made(target: Path, files: Sequence[str]) -> Generator[None]:
 def _write_json(path: Path, record: Mapping[str, Any]) -> None:
     """``record`` as ``path``, replaced whole (a reader never sees half a file)."""
     staging = path.with_name(f".{path.name}.tmp")
-    _ = staging.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
-    os.replace(staging, path)
+    try:
+        _ = staging.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+        os.replace(staging, path)
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
 
 
 def _out_dir(out_dir: object, kind: str) -> Path:

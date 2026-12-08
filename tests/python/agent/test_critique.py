@@ -337,6 +337,39 @@ class CritiqueTest(unittest.TestCase):
         self.assertEqual({path.name: path.read_bytes() for path in pairs.iterdir()}, held)
         self.assertEqual(calls["n"], 2)
 
+    def test_failed_set_aside_or_staging_changes_no_file(self) -> None:
+        """A packet whose earlier files cannot all be set aside, or whose record's staging file
+        cannot be put in place, leaves the earlier packet whole and no file of its own."""
+        obj = asset()
+        out = self.folder / "aside"
+        _ = critique.packet([obj], questions=["topology"], out_dir=str(out), size=64)
+        held = {path.name: path.read_bytes() for path in out.iterdir()}
+        replace = os.replace
+        calls = {"aside": 0}
+
+        def second_aside_fails(src: Any, dst: Any) -> None:
+            if Path(dst).name.endswith(".aside"):
+                calls["aside"] += 1
+                if calls["aside"] == 2:
+                    raise PermissionError("read-only")
+            replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=second_aside_fails), \
+                self.assertRaisesRegex(OSError, "read-only"):
+            _ = critique.packet([obj], questions=["topology"], out_dir=str(out), size=64)
+        self.assertEqual(calls["aside"], 2)
+        self.assertEqual({path.name: path.read_bytes() for path in out.iterdir()}, held)
+
+        def staging_fails(src: Any, dst: Any) -> None:
+            if Path(src).name.endswith(".tmp"):
+                raise OSError("disk full")
+            replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=staging_fails), \
+                self.assertRaisesRegex(OSError, "disk"):
+            _ = critique.packet([obj], questions=["topology"], out_dir=str(out), size=64)
+        self.assertEqual({path.name: path.read_bytes() for path in out.iterdir()}, held)
+
     def test_resubmitted_packet_replaces_its_rows(self) -> None:
         """Answering a packet again replaces its rows; another packet of the asset keeps its own (D22)."""
         obj = asset()
