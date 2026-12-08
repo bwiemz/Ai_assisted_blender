@@ -9,7 +9,10 @@ no Blender or Unreal. Run with any Python 3.11+ that has numpy::
     python3 tools/agent/test_validate_gap6_ue.py
 """
 
+import contextlib
 import copy
+import io
+import json
 import re
 import tempfile
 import unittest
@@ -19,6 +22,7 @@ from unittest import mock
 
 import numpy as np
 import validate_gap5_ue as gap5  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
+import validate_gap6_ue as gap6  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
 from validate_gap5_ue import Step  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
 from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] (run as a script beside it)
     ANIM_ACTION,
@@ -1029,6 +1033,27 @@ class LightingTest(unittest.TestCase):
         judge_lighting(step, {"preset": "toon_interior", "error": "RuntimeError: Unreal shot nothing"}, judged=False,
                        log_lines=[])
         self.assertIn("Unreal shot nothing", " ".join(step.problems))
+
+
+class MainTest(unittest.TestCase):
+    def test_a_check_that_raises_is_recorded_and_the_rest_run(self) -> None:
+        def crashing(_out: Path, _project: Path) -> list[Step]:
+            raise RuntimeError("the editor crashed")
+
+        def passing(_out: Path, _project: Path) -> list[Step]:
+            step = Step("made")
+            step.end()
+            return [step]
+
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch("ue.zen_listening", return_value=True), \
+                mock.patch.dict(gap6.CHECKS, {"anim": crashing, "cloth": passing}):
+            code = gap6.main(["--only", "anim", "--only", "cloth", "--out", folder])
+            results = json.loads((Path(folder) / "results_ue.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, 1)
+        self.assertFalse(results["ok"])
+        self.assertEqual(results["checks"]["anim"]["crashed"]["problems"], ["RuntimeError: the editor crashed"])
+        self.assertTrue(results["checks"]["cloth"]["made"]["ok"])
 
 
 if __name__ == "__main__":

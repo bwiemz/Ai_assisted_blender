@@ -11,6 +11,7 @@ import ast
 import importlib
 import json
 import math
+import os
 import tempfile
 import unittest
 from itertools import pairwise
@@ -589,6 +590,77 @@ class ExportSequenceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "'A B'"):
                 _ = cinematic.export_sequence(second, folder)
             self.assertEqual({p.name: p.read_bytes() for p in Path(folder).iterdir()}, before)
+
+
+def swaying() -> tuple[bpy.types.Object, bpy.types.Object, dict[str, Any]]:
+    """test_export_sequence's scene: a rig swaying over frames 1-40 ("Sway"), its body, and a
+    two-shot sequence."""
+    rig = build("Rig", ue, Body())
+    body = column()
+    group = body.vertex_groups.new(name="pelvis")
+    group.add(list(range(8)), 1.0, 'REPLACE')
+    modifier = body.modifiers.new("Armature", 'ARMATURE')
+    assert isinstance(modifier, bpy.types.ArmatureModifier)
+    modifier.object = rig
+    pose = pose_bone(rig, "pelvis")
+    pose.location = (0.0, 0.0, 0.0)
+    _ = pose.keyframe_insert("location", frame=1)
+    pose.location = (0.0, 0.1, 0.0)
+    _ = pose.keyframe_insert("location", frame=40)
+    assert rig.animation_data is not None and rig.animation_data.action is not None
+    rig.animation_data.action.name = "Sway"
+    cameras = [cinematic.shot(rig, bone="head", framing="MCU", start=1, end=20),
+               cinematic.shot(rig, bone="head", framing="CU", move="ORBIT", start=21, end=40)]
+    return rig, body, cinematic.sequence(cameras, name="Intro")
+
+
+class ExportSequenceMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred export_sequence minor (Phase D review)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.context.scene.render.fps = 24
+
+    def test_out_dir_and_target_taken_as_blender_takes_them(self) -> None:
+        _, _, made = swaying()
+        here = os.getcwd()
+        with tempfile.TemporaryDirectory() as folder:
+            os.chdir(folder)
+            try:
+                with self.assertRaisesRegex(ValueError, "out_dir"):
+                    _ = cinematic.export_sequence(made, "")
+                self.assertEqual(list(Path(folder).iterdir()), [])
+            finally:
+                os.chdir(here)
+            (Path(folder) / "shots").mkdir()
+            _ = bpy.ops.wm.save_as_mainfile(filepath=str(Path(folder) / "shots" / "intro.blend"))
+            written = cinematic.export_sequence(made, "//cuts", target="ue5")
+            self.assertEqual(Path(written["path"]).parent, Path(folder) / "shots" / "cuts")
+            self.assertIsNotNone(written["script"])
+
+    def test_an_actor_needs_an_export_for_the_target(self) -> None:
+        _, body, made = swaying()
+        with tempfile.TemporaryDirectory() as folder:
+            unity = export.export_asset([body], target="UNITY", out_dir=str(Path(folder) / "Rig"), lods=False,
+                                        animations=["Sway"])
+            with self.assertRaisesRegex(ValueError, r"UNITY.*UE5|UE5.*UNITY"):
+                _ = cinematic.export_sequence(made, folder, actors={"Rig": unity["manifest_path"]})
+            self.assertFalse(list(Path(folder).glob("Intro*")))
+
+    def test_an_actor_plays_the_frames_it_was_exported_with(self) -> None:
+        rig, body, made = swaying()
+        with tempfile.TemporaryDirectory() as folder:
+            character = export.export_asset([body], target="UE5", out_dir=str(Path(folder) / "Rig"), lods=False,
+                                            animations=["Sway"])
+            pose = pose_bone(rig, "pelvis")
+            pose.location = (0.0, 0.2, 0.0)
+            _ = pose.keyframe_insert("location", frame=60)  # keyed after the export: not in its file
+            written = cinematic.export_sequence(made, folder, actors={"Rig": character["manifest_path"]})
+            data = json.loads(Path(written["path"]).read_text(encoding="utf-8"))
+        (actor,) = data["actors"]
+        self.assertEqual([(a["action"], a["file"], a["start"], a["end"]) for a in actor["animations"]],
+                         [("Sway", "A_Sway", 1, 40)])
 
 
 if __name__ == "__main__":

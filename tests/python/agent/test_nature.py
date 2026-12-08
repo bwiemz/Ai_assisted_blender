@@ -9,6 +9,7 @@
 (``agent.rocks``), terraces and flow maps (``agent.terrain``) and rivers (``agent.water``)."""
 
 import math
+import os
 import shutil
 import tempfile
 import time
@@ -16,7 +17,9 @@ import unittest
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, override
+from unittest import mock
 
+import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
@@ -339,6 +342,80 @@ class NatureTest(unittest.TestCase):
                 _ = water.river(hf, **given)
             self.assertEqual(sorted(o.name for o in bpy.data.objects), before)
             self.assertFalse((self.folder / "bad").exists())
+
+
+class NatureMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred river and rock minors (G42)."""
+
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = Path(tempfile.mkdtemp(prefix="agent_nature_test_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def test_river_failed_move_keeps_both_old_textures(self) -> None:
+        # The second texture's move fails (and shutil.move's copy after a failed rename): the
+        # first, already moved in, is taken out again.
+        (self.folder / "River_flow.png").write_bytes(b"old flow")
+        (self.folder / "River_shore.png").write_bytes(b"old shore")
+        arrivals = 0
+
+        def failing(move: Any) -> Any:
+            def moved(source: Any, target: Any, *args: Any, **kwargs: Any) -> Any:
+                nonlocal arrivals
+                if Path(target).parent == self.folder and Path(source).parent.name.startswith(".agent_river_"):
+                    arrivals += 1
+                    if arrivals >= 2:
+                        raise OSError("no space left on the disk")
+                return move(source, target, *args, **kwargs)
+            return moved
+
+        before = sorted(o.name for o in bpy.data.objects)
+        with mock.patch("os.replace", failing(os.replace)), mock.patch("os.rename", failing(os.rename)), \
+                mock.patch("shutil.copyfile", failing(shutil.copyfile)), self.assertRaisesRegex(OSError, "no space"):
+            _ = water.river(valley(), threshold=0.6, width=6.0, depth=0.5, out_dir=str(self.folder))
+        self.assertGreaterEqual(arrivals, 2)
+        self.assertEqual((self.folder / "River_flow.png").read_bytes(), b"old flow")
+        self.assertEqual((self.folder / "River_shore.png").read_bytes(), b"old shore")
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["River_flow.png", "River_shore.png"])
+        self.assertEqual(sorted(o.name for o in bpy.data.objects), before)
+
+    def test_rock_size_bounded(self) -> None:
+        before = sorted(o.name for o in bpy.data.objects)
+        for size in ((1.0, 1.0, 1e30), (10_000.5, 1.0, 1.0)):
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, "size"):
+                _ = rocks.rock(size=size)
+            self.assertEqual(sorted(o.name for o in bpy.data.objects), before)
+        made = rocks.rock("SLAB", size=(10_000.0, 2.0, 2.0))  # 10 km is the most
+        np.testing.assert_allclose(made.dimensions[:], (10_000.0, 2.0, 2.0), rtol=1e-5)
+
+    def test_rock_failed_mesh_leaves_no_mesh(self) -> None:
+        class Failing:
+            """A BMesh whose to_mesh fails."""
+
+            bm: bmesh.types.BMesh
+
+            def __init__(self, bm: bmesh.types.BMesh) -> None:
+                self.bm = bm
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self.bm, name)
+
+            def to_mesh(self, mesh: bpy.types.Mesh) -> None:
+                raise RuntimeError(f"to_mesh failed for {mesh.name}")
+
+        shape = rocks._shape  # pyright: ignore[reportPrivateUsage] (wrapped to fail)
+        meshes, objects = sorted(m.name for m in bpy.data.meshes), sorted(o.name for o in bpy.data.objects)
+        def failing(*args: Any) -> Failing:
+            return Failing(shape(*args))
+
+        with mock.patch.object(rocks, "_shape", failing), \
+                self.assertRaisesRegex(RuntimeError, "to_mesh failed"):
+            _ = rocks.rock()
+        self.assertEqual(sorted(m.name for m in bpy.data.meshes), meshes)
+        self.assertEqual(sorted(o.name for o in bpy.data.objects), objects)
 
 
 if __name__ == "__main__":

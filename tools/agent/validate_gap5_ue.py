@@ -129,6 +129,7 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -1449,6 +1450,16 @@ CHECKS: dict[str, Callable[[Path, Path, bool], list[Step]]] = {"toon": toon, "sp
                                                                "layout": layout, "lyra": lyra}
 
 
+def crashed(error: BaseException) -> Step:
+    """The step recording a check that raised ``error`` (with its traceback): the checks after it
+    still run, and the results are written."""
+    step = Step("crashed")
+    _ = step.need(False, f"{type(error).__name__}: {error}")
+    step.found["traceback"] = "".join(traceback.format_exception(error))
+    step.end()
+    return step
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0] if __doc__ else None)
     _ = parser.add_argument("--only", choices=sorted(CHECKS), action="append", help="checks to run (default all)")
@@ -1465,8 +1476,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     results: dict[str, Any] = {}
     for name in cast(list[str] | None, options.only) or sorted(CHECKS):
-        results[name] = {step.name: step.record() for step in checks[name](out, cast(Path, options.project),
-                                                                           not options.no_render)}
+        try:
+            steps = checks[name](out, cast(Path, options.project), not options.no_render)
+        except Exception as ex:  # noqa: BLE001 - recorded as the check's failure; the others still run
+            steps = [crashed(ex)]
+        results[name] = {step.name: step.record() for step in steps}
     ok = all(step["ok"] for check in results.values() for step in check.values())
     _ = (out / "results_ue.json").write_text(json.dumps({"ok": ok, "checks": results}, indent=1) + "\n",
                                              encoding="utf-8")

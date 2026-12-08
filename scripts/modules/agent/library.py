@@ -28,7 +28,7 @@ import sys
 import tempfile
 import uuid
 from collections import Counter
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -65,6 +65,9 @@ _LOCK = ".lock"  # held while adding or removing
 _GEOMETRY = frozenset({'MESH', 'CURVE', 'SURFACE', 'META', 'FONT'})  # objects with a mesh to measure
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]*")  # an asset name is also its file name
+_LONGEST = 200  # characters in a new asset's name: its files' temporary names add about 20
+_NO_CATALOG = "00000000-0000-0000-0000-000000000000"  # Blender's catalog_id for none
+_LINKED: dict[str, tuple[int, int]] = {}  # an asset file linked this session: its (mtime_ns, size) then
 _THUMB = 256  # thumbnail pixels
 _SHAPE_VIEWS = ("front", "right", "top")
 _SHAPE_SIZE = 128  # silhouette pixels for the shape signature
@@ -92,7 +95,7 @@ def _text(value: object, arg: str, *, empty: bool = True) -> str:
 
 
 def _tags(value: object) -> list[str]:
-    if isinstance(value, str | bytes) or not isinstance(value, Iterable):
+    if isinstance(value, str | bytes | Mapping) or not isinstance(value, Iterable):
         raise TypeError(f"tags must be a list of words, not {shown(value)}")
     tags: list[str] = []
     for tag in value:
@@ -109,8 +112,10 @@ def _catalog(value: object) -> str | None:
     if not isinstance(value, str):
         raise TypeError(f"catalog must be a path such as 'props/street', not {shown(value)}")
     parts = value.split("/")
-    if not value or any(not part.strip() or part != part.strip() for part in parts) or re.search(r"[:\\]", value):
-        raise ValueError(f"catalog must be a path such as 'props/street' (no empty parts, ':' or '\\'), not {value!r}")
+    if not value or any(not part.strip() or part != part.strip() or part in (".", "..") for part in parts) \
+            or re.search(r"[:\\\x00-\x1f\x7f]", value):
+        raise ValueError(f"catalog must be a path such as 'props/street' (no empty, '.' or '..' parts, ':', '\\' "
+                         f"or control characters), not {value!r}")
     return value
 
 
@@ -134,7 +139,7 @@ def _objects(value: object) -> tuple[list[bpy.types.Object], bpy.types.Collectio
             obj = item
         else:
             raise TypeError(f"objects_or_collection must hold objects or their names, not {shown(item)}")
-        _ = found.setdefault(obj.name, obj)
+        _ = found.setdefault(obj.name_full, obj)  # a linked object may share a name with one of the file's own
     return list(found.values()), None
 
 
@@ -248,29 +253,45 @@ def _shape(objects: Sequence[bpy.types.Object], size: Floats) -> list[float]:
 
 
 def _images(objects: Sequence[bpy.types.Object]) -> list[str]:
-    """The images the objects' materials use (file paths, or names of packed or made ones); an
-    error naming one whose pixels are not saved anywhere."""
+    """The images the objects' materials and geometry-node modifiers use (file paths, or names
+    of packed or made ones); an error naming one whose pixels are not saved anywhere."""
     found: set[str] = set()
-    seen: set[str] = set()
+    seen: set[int] = set()  # trees by pointer: every material's own tree has the same name
+
+    def take(image: object) -> None:
+        if not isinstance(image, bpy.types.Image):
+            return
+        if image.is_dirty and image.packed_file is None:
+            raise ValueError(f"objects_or_collection uses the image {image.name!r}, whose pixels are only in "
+                             f"memory (painted, baked or made, not saved): save or pack it first, or the asset "
+                             f"would hold it blank")
+        found.add(bpy.path.abspath(image.filepath) if image.filepath and not image.packed_file else image.name)
 
     def walk(tree: bpy.types.NodeTree | None) -> None:
-        if tree is None or tree.name in seen:
+        if tree is None or tree.as_pointer() in seen:
             return
-        seen.add(tree.name)
+        seen.add(tree.as_pointer())
         for node in tree.nodes:
-            image = getattr(node, "image", None)
-            if isinstance(image, bpy.types.Image):
-                if image.is_dirty and image.packed_file is None:
-                    raise ValueError(f"objects_or_collection uses the image {image.name!r}, whose pixels are only in "
-                                     f"memory (painted, baked or made, not saved): save or pack it first, or the asset "
-                                     f"would hold it blank")
-                found.add(bpy.path.abspath(image.filepath) if image.filepath and not image.packed_file else image.name)
+            take(getattr(node, "image", None))
+            for socket in node.inputs:
+                if socket.type == 'IMAGE':  # geometry nodes take their images on sockets
+                    take(getattr(socket, "default_value", None))
             group = getattr(node, "node_tree", None)
             if isinstance(group, bpy.types.NodeTree):
                 walk(group)
 
     for material in _materials(objects):
         walk(material.node_tree)
+    for obj in objects:
+        for modifier in obj.modifiers:
+            if isinstance(modifier, bpy.types.NodesModifier):
+                walk(modifier.node_group)
+                # The group's inputs, an image among them (Blender 5.3 keeps them here, not as ID
+                # properties).
+                inputs = cast(Any, modifier).properties.inputs
+                for each in inputs.bl_rna.properties:
+                    if each.type == 'POINTER' and each.identifier != "rna_type":
+                        take(getattr(getattr(inputs, each.identifier), "value", None))
     return sorted(found)
 
 
@@ -402,9 +423,10 @@ class Library:
     """
     A local asset library in the folder ``root`` (made on the first ``add``).
 
-    :param root: The library's folder.
+    :param root: The library's folder (``//`` is the saved .blend file's folder).
     :raises TypeError: For a root that is not text.
-    :raises ValueError: For an empty root, a file in its place or an index this module did not write.
+    :raises ValueError: For an empty root, a file in its place, an index this module did not
+        write, or a root starting ``//`` while the .blend file is not saved.
     """
 
     def __init__(self, root: str) -> None:
@@ -412,6 +434,9 @@ class Library:
             raise TypeError(f"root must be a folder's path, not {shown(root)}")
         if not root.strip():
             raise ValueError("root must name a folder, not ''")
+        if root.startswith("//") and not bpy.data.filepath:
+            raise ValueError(f"root {root!r} is relative to the .blend file, which is not saved: save it first or "
+                             f"give a full path")
         self.root: Path = Path(bpy.path.abspath(root)).expanduser()
         if self.root.exists() and not self.root.is_dir():
             raise ValueError(f"root {root!r} is a file, not a folder")
@@ -452,7 +477,7 @@ class Library:
         for line in lines:
             if line and not line.startswith("#") and not line.startswith("VERSION") and line.count(":") >= 2:
                 identifier, catalog, _simple = line.split(":", 2)
-                found[catalog] = identifier
+                _ = found.setdefault(catalog, identifier)  # a path listed twice: its first catalog
         return lines, found
 
     def _catalog_lines(self, catalog: str) -> tuple[str, list[str] | None]:
@@ -493,7 +518,7 @@ class Library:
 
     @returns(*_ENTRY, nested={"bounds": ("min", "max", "size")})
     def add(self, objects_or_collection: object, *, name: str, kind: str, tags: Sequence[str] = (),
-            description: str = "", catalog: str | None = None) -> dict[str, Any]:
+            description: str = "", catalog: str | None = None, duplicate: bool = False) -> dict[str, Any]:
         """
         Add an asset: write its objects (a collection, or objects made into a collection named
         ``name``) to ``assets/<name>.blend`` as a Blender asset (kind, tags and description as
@@ -503,12 +528,15 @@ class Library:
         :param objects_or_collection: A collection, an object, or a list of objects (or names).
             Geometry gives its facts (evaluated, world space, outline shells left out), wherever
             the objects are: a collection in no scene, excluded or hidden counts the same.
-        :param name: The asset's name and file name: letters, digits, space, ``_``, ``-``, ``.``;
-            new in the library.
+        :param name: The asset's name and file name: letters, digits, space, ``_``, ``-``, ``.``,
+            not ending in a space or ``.``, at most 200 characters; new in the library.
         :param kind: What it is (``prop``, ``building``, ``foliage``...), for ``search``.
         :param tags: Words for ``search``.
         :param description: A sentence for ``search``.
-        :param catalog: A catalog path such as ``props/street`` (made with its parents if new).
+        :param catalog: A catalog path such as ``props/street`` (made with its parents if new);
+            with none the asset is in no catalog, whatever catalog a collection given had.
+        :param duplicate: Add geometry the library already holds (a recoloured variant): the
+            geometry hash is not checked.
         :return: The entry: "name", "kind", "tags", "description", "catalog", "catalog_id",
             "collection" (the collection's name in the asset file), "file", "thumbnail" (paths
             from ``root``), "triangles", "bounds" ({"min", "max", "size"}, world metres),
@@ -517,13 +545,21 @@ class Library:
         :raises TypeError: For arguments of the wrong kind.
         :raises ValueError: For a bad or taken name, empty kind, bad tags or catalog, no mesh, a
             vertex that is no finite number, an image whose pixels are not saved, a file already
-            where the asset's would go, or geometry already in the library (naming that asset).
+            where the asset's would go, or geometry already in the library (naming that asset;
+            unless ``duplicate``).
             On any failure the library's folder is left as it was.
         """
         label = _text(name, "name", empty=False)
         if not _NAME.fullmatch(label):
             raise ValueError(f"name must be letters, digits, space, '_', '-' or '.', starting with a letter or digit "
                              f"(it is also a file name), not {label!r}")
+        if label[-1] in " .":
+            raise ValueError(f"name must not end in a space or '.' (it is also a file name), not {label!r}")
+        if len(label) > _LONGEST:
+            raise ValueError(f"name must be at most {_LONGEST} characters (it is also a file name), not "
+                             f"{len(label)}")
+        if not isinstance(cast(object, duplicate), bool):
+            raise TypeError(f"duplicate must be True or False, not {shown(duplicate)}")
         what = _text(kind, "kind", empty=False).strip()
         words = _tags(tags)
         about = _text(description, "description")
@@ -541,7 +577,7 @@ class Library:
                                  f"{shown(objects_or_collection)}")
             low, high = points.min(axis=0), points.max(axis=0)
             fingerprint = _fingerprint(pieces, low)
-            self._taken(self._index(), label, fingerprint)
+            self._taken(self._index(), label, None if duplicate else fingerprint)
             entry: dict[str, Any] = {
                 "name": label, "kind": what, "tags": words, "description": about, "catalog": where,
                 "catalog_id": None, "collection": "", "file": f"assets/{label}.blend",
@@ -560,7 +596,7 @@ class Library:
         made = _folders([self.root / "assets", self.root / "thumbs"])
         try:
             with _locked(self.root):
-                return self._commit(entry, objects, group, picture)
+                return self._commit(entry, objects, group, picture, duplicate)
         except BaseException:
             if lock_made:
                 (self.root / _LOCK).unlink(missing_ok=True)
@@ -570,12 +606,12 @@ class Library:
             raise
 
     def _commit(self, entry: dict[str, Any], objects: Sequence[bpy.types.Object], group: bpy.types.Collection | None,
-                picture: bytes) -> dict[str, Any]:
+                picture: bytes, duplicate: bool) -> dict[str, Any]:
         """Write the asset's file, thumbnail, catalogs and index entry, under the lock; on any
         failure every file as it was."""
         label = cast(str, entry["name"])
         index = self._index()
-        self._taken(index, label, cast(str, entry["hash"]))
+        self._taken(index, label, None if duplicate else cast(str, entry["hash"]))
         blend, thumb = self.root / entry["file"], self.root / entry["thumbnail"]
         for path in (blend, thumb):
             if path.exists():
@@ -612,6 +648,11 @@ class Library:
         """Write the asset's collection (``group``, or a new one holding ``objects``) to ``path``,
         marked as an asset; the file's data as it was afterwards. The collection's name."""
         made = group is None
+        # The made collection takes ``label`` itself: a collection of the file's own named so steps
+        # aside meanwhile.
+        aside = next((c for c in bpy.data.collections if c.library is None and c.name == label), None) if made else None
+        if aside is not None:
+            aside.name = f"{label}.aside"
         collection = bpy.data.collections.new(label) if group is None else group
         before = None if collection.asset_data is None else (
             collection.asset_data.catalog_id, collection.asset_data.description,
@@ -624,8 +665,7 @@ class Library:
             if collection.asset_data is None:
                 collection.asset_mark()
             data = cast(bpy.types.AssetMetaData, collection.asset_data)
-            if entry["catalog_id"]:
-                data.catalog_id = entry["catalog_id"]
+            data.catalog_id = entry["catalog_id"] or _NO_CATALOG
             data.description = entry["description"]
             while data.tags:
                 data.tags.remove(data.tags[0])
@@ -643,6 +683,8 @@ class Library:
         finally:
             if made:
                 bpy.data.collections.remove(collection)
+                if aside is not None:
+                    aside.name = label
             elif before is None:
                 collection.asset_clear()
                 collection.use_fake_user = fake_user
@@ -671,7 +713,8 @@ class Library:
         :param size: Only assets whose largest extent lies in (lowest, highest) metres.
         :param limit: At most this many, 1 to 1000.
         :return: Entries as ``add`` gives them, each with "score" (0 to 1; 0 without a query),
-            best first. Assets matching none of the query's words are left out.
+            best first. Assets matching none of the query's words are left out; a query of no
+            words (only punctuation) finds none.
         :raises TypeError: For arguments of the wrong kind.
         :raises ValueError: For bad values.
         """
@@ -690,6 +733,8 @@ class Library:
         entries = self.entries
         documents = [Counter(_words(" ".join([e["name"], *e["tags"], e["description"]]))) for e in entries]
         terms = Counter(_words(text))
+        if text.strip() and not terms:
+            return []
         scores = [0.0] * len(entries)
         if terms:
             frequency = Counter(word for document in documents for word in document)
@@ -770,13 +815,26 @@ class Library:
         :param name: The asset's name.
         :param link: Link rather than append.
         :return: The collection.
+        :raises TypeError: For a ``link`` that is not a bool.
         :raises ValueError: For an unknown asset or a missing file.
         """
+        if not isinstance(cast(object, link), bool):
+            raise TypeError(f"link must be True or False, not {shown(link)}")
         entry = self._entry(name)
         path = self.root / "assets" / f"{entry['name']}.blend"
         if not path.is_file():
             raise ValueError(f"asset {name!r}'s file {str(path)!r} is missing")
+        key = str(path.resolve())
+        status = path.stat()
+        stamp = (status.st_mtime_ns, status.st_size)
         if link:
+            # A library linked before (this session or saved in the file) whose file has changed
+            # since (the asset removed and added again) is read again first.
+            held = next((lib for lib in bpy.data.libraries
+                         if Path(bpy.path.abspath(lib.filepath)).resolve() == path.resolve()), None)
+            if held is not None and _LINKED.get(key) != stamp:
+                held.reload()
+                _LINKED[key] = stamp
             for collection in bpy.data.collections:
                 library = collection.library
                 if library is not None and collection.name == entry["collection"] and \
@@ -788,7 +846,9 @@ class Library:
         loaded = cast("list[bpy.types.Collection | None]", target.collections)[0]  # Names in, collections out.
         if loaded is None:
             raise ValueError(f"asset {name!r}'s file holds no collection {entry['collection']!r}")
-        if not link:
+        if link:
+            _LINKED[key] = stamp
+        else:
             loaded.asset_clear()
             loaded.use_fake_user = False
         return loaded

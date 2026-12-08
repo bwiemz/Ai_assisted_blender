@@ -1921,7 +1921,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     results: dict[str, Any] = {}
     for name in cast(list[str] | None, options.only) or sorted(CHECKS):
-        results[name] = {step.name: step.record() for step in CHECKS[name](out, cast(Path, options.project))}
+        try:
+            steps = CHECKS[name](out, cast(Path, options.project))
+        except Exception as ex:  # noqa: BLE001 - recorded as the check's failure; the others still run
+            steps = [gap5.crashed(ex)]
+        results[name] = {step.name: step.record() for step in steps}
     ok = all(step["ok"] for check in results.values() for step in check.values())
     _ = (out / "results_ue.json").write_text(json.dumps({"ok": ok, "checks": results}, indent=1) + "\n",
                                              encoding="utf-8")

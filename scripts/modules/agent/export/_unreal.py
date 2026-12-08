@@ -289,16 +289,22 @@ def owned_track(name):
 def notify_tracks(events):
     """The events file's notifies (name, time, None) and windows (name, time, duration), each with
     the track it goes on: NOTIFY_TRACK, or NOTIFY_TRACK 2, 3 ... for one that starts when an earlier
-    one does. Unreal moves a notify off a track that holds one at its time, onto a track named by
-    number, which a re-import could not tell from the user's own."""
-    starts = {}
+    one does. Unreal moves a notify off a track that holds one at its time (within 1e-8 s), onto a
+    track named by number, which a re-import could not tell from the user's own; here two starts
+    under 1e-5 s apart are one time."""
+    tracks = []
     placed = []
     entries = [(name, time, None) for name, time in events["notifies"]]
     entries += [(name, time, duration) for name, time, duration in events["windows"]]
     for name, time, duration in entries:
-        key = round(float(time), 5)
-        starts[key] = starts.get(key, 0) + 1
-        track = NOTIFY_TRACK if starts[key] == 1 else "%s %d" % (NOTIFY_TRACK, starts[key])
+        start = float(time)
+        number = 0
+        while number < len(tracks) and any(abs(start - other) < 1e-5 for other in tracks[number]):
+            number += 1
+        if number == len(tracks):
+            tracks.append([])
+        tracks[number].append(start)
+        track = NOTIFY_TRACK if number == 0 else "%s %d" % (NOTIFY_TRACK, number + 1)
         placed.append((name, time, duration, track))
     return placed
 

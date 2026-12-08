@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import shutil
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -25,6 +24,7 @@ import numpy.typing as npt
 
 from .._numbers import number, shown
 from .._result import returns
+from .._staged import move_in
 from ._records import armature_of, record
 from ._unreal import layout_script
 from .checks import TARGETS
@@ -173,31 +173,30 @@ def _cell(world: Floats, size: float) -> list[int]:
 
 
 def _write(files: Sequence[tuple[Path, str]]) -> None:
-    """Each (path, text) of ``files`` written whole, or none: every text goes to a temporary file
-    beside its path first, then each is renamed into place, the last named last (the layout
-    after its script). Folders made for them are removed again on failure."""
+    """Each (path, text) of ``files`` (paths in one folder) written whole, or none: every text
+    goes to a staging folder beside them first, then all are moved in, in their order (the layout
+    after its script); if a move fails, those moved are taken out again and the files they
+    replaced put back (``_staged.move_in``). Folders made for them are removed again on failure."""
     folder = files[0][0].parent
     made: Path | None = None  # the outermost folder this call makes
     for candidate in (folder, *folder.parents):
         if candidate.exists():
             break
         made = candidate
-    temporaries: list[Path] = []
+    staging: Path | None = None
     try:
         folder.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".agent_layout_", dir=folder))
         for path, text in files:
-            handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-            temporaries.append(Path(temporary))
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                _ = stream.write(text)
-        for (path, _text), temporary in zip(files, temporaries, strict=True):
-            os.replace(temporary, path)
+            _ = (staging / path.name).write_text(text, encoding="utf-8")
+        move_in(staging, folder, order=[path.name for path, _text in files])
     except BaseException:
-        for temporary in temporaries:
-            temporary.unlink(missing_ok=True)
         if made is not None:
             shutil.rmtree(made, ignore_errors=True)
         raise
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 @returns("format", "target", "units", "cell_size", "assets", "placements", "cells", "skipped", "filepath",

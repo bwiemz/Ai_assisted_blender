@@ -238,6 +238,23 @@ class RagdollTest(unittest.TestCase):
             _ = compile(script, manifest["script"], "exec")
 
 
+    def test_physics_file_kept_in_step_with_the_manifest(self) -> None:
+        arm, body = mannequin()
+        _ = physics.ragdoll(arm, body)
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = export.export_asset([body], target="UE5", out_dir=folder, lods=False, physics=True)
+            sidecar = Path(folder) / manifest["physics"]
+            sidecar.unlink()
+            report = export.verify(manifest["manifest_path"])
+            self.assertEqual([c["file"] for c in report["failed"]], [manifest["physics"]])
+            _ = export.export_asset([body], target="UE5", out_dir=folder, lods=False, physics=True)
+            self.assertTrue(sidecar.is_file())
+            again = export.export_asset([body], target="UE5", out_dir=folder, lods=False)  # without physics now
+            self.assertNotIn("physics", again)
+            self.assertFalse(sidecar.exists())
+            report = export.verify(again["manifest_path"])
+            self.assertTrue(report["ok"], report["failed"])
+
     def test_export_asset_bad_ragdoll_makes_nothing(self) -> None:
         """A stored ragdoll naming a bone the rig no longer has is refused before the export makes
         the LOD levels it asked for: the scene is as it was."""

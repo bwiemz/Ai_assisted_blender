@@ -728,8 +728,9 @@ def _axes(convert: np.ndarray, matrix: Matrix, ahead: Vector, up: Vector) -> lis
     return [float(v) for part in values for v in part]
 
 
-def _actor(name: object, manifest: object, first: int, convert: np.ndarray) -> dict[str, Any]:
-    """An ``actors`` entry: the armature, where its character was imported, and what it plays."""
+def _actor(name: object, manifest: object, first: int, convert: np.ndarray, target: str) -> dict[str, Any]:
+    """An ``actors`` entry: the armature, where its character was imported (its export for
+    ``target``), and what it plays: its action, over the frames its manifest gives."""
     if not isinstance(name, str):
         raise TypeError(f"actors' keys must be armature names, not {shown(name)}")
     armature = cast('bpy.types.Object | None', bpy.data.objects.get(name))  # the stubs type get(name) as None
@@ -752,6 +753,9 @@ def _actor(name: object, manifest: object, first: int, convert: np.ndarray) -> d
     mesh = next((f for f in entries("files") if f.get("role") == "mesh"), None)
     if fields.get("kind") != "skeletal" or mesh is None or not isinstance(fields.get("name"), str):
         raise ValueError(f"actors[{name!r}]: {str(manifest)!r} is not a skinned character's export manifest")
+    if fields.get("target") != target:
+        raise ValueError(f"actors[{name!r}]: {str(manifest)!r} is the {fields.get('target')} export of the "
+                         f"character, and the sequence is for {target}: export the character for {target}")
     animations: list[dict[str, Any]] = []
     action = armature.animation_data.action if armature.animation_data is not None else None
     if action is not None:
@@ -759,9 +763,12 @@ def _actor(name: object, manifest: object, first: int, convert: np.ndarray) -> d
         if entry is None:
             raise ValueError(f"actors[{name!r}]: its action {action.name!r} is not among the manifest's animations: "
                              "export it with animations=[...]")
-        low, high = action.frame_range
+        start, end = entry.get("start"), entry.get("end")
+        if not all(isinstance(f, int) and not isinstance(f, bool) for f in (start, end)):
+            low, high = action.frame_range  # a manifest written before animations held their frames
+            start, end = math.floor(low + 1e-6), math.ceil(high - 1e-6)
         animations.append({"action": action.name, "file": Path(str(entry["file"])).stem,
-                           "start": math.floor(low + 1e-6), "end": math.ceil(high - 1e-6)})
+                           "start": start, "end": end})
     with _frame_kept() as scene:
         scene.frame_set(first)
         place = armature.matrix_world.copy()
@@ -806,29 +813,37 @@ def export_sequence(sequence: Mapping[str, Any], out_dir: str | Path, *, target:
       actor a spawnable SkeletalMeshActor with its skeletal mesh, placed, and a
       skeletal animation section per action.
 
-    :param out_dir: The folder (made if missing).
-    :param target: ``UE5``, ``UNITY`` or ``GODOT``.
-    :param actors: Armature names to the export manifest of the character each one drives
-        (``agent.export.export_asset``'s ``manifest_path``); the armature's action at export
-        (it must be among the manifest's animations) plays over its own frames.
+    :param out_dir: The folder (made if missing); ``//`` starts it at the .blend file's folder.
+    :param target: ``UE5``, ``UNITY`` or ``GODOT`` (any case).
+    :param actors: Armature names to the export manifest for ``target`` of the character each one
+        drives (``agent.export.export_asset``'s ``manifest_path``); the armature's action at
+        export (it must be among the manifest's animations) plays over the frames its file
+        holds (the manifest's ``start`` and ``end``).
     :return: ``path`` (the sequence file), ``script`` (Unreal's, or None), ``files`` (the
         cameras', names in ``out_dir``), and the counts of ``shots`` and ``actors``.
     :raises TypeError: For a sequence, out_dir or actors of the wrong type.
     :raises ValueError: For a sequence that is not ``sequence``'s or names a camera this file
         lacks, two cameras whose files would have one name, a shot longer than
         ``agent.mocap._pose.MAX_FRAMES`` frames or shots longer than that in all, an unknown
-        target, or an actor that is not an armature, has no readable skinned character's
-        manifest, or plays an action the manifest lacks, or for ``out_dir`` holding another
+        target, an empty ``out_dir`` or one starting ``//`` in a file never saved, or an actor
+        that is not an armature, has no readable skinned character's manifest for ``target``, or
+        plays an action the manifest lacks, or for ``out_dir`` holding another
         sequence's file of this one's file name (two names that clean to one: "A B", "A_B").
         Nothing is written then, and a call
         that fails while writing leaves ``out_dir`` as it was (the files are written aside and
         moved in at the end).
     """
     label, fps, shots = _checked_sequence(sequence)
-    if not isinstance(cast(object, target), str) or target not in engines.EXPORT_SETTINGS:
+    if not isinstance(cast(object, target), str) or target.upper() not in engines.EXPORT_SETTINGS:
         raise ValueError(f"target must be one of {', '.join(engines.EXPORT_SETTINGS)}, not {shown(target)}")
+    target = target.upper()
     if not isinstance(cast(object, out_dir), (str, Path)):
         raise TypeError(f"out_dir must be a folder's path, not {shown(out_dir)}")
+    if not str(out_dir).strip():
+        raise ValueError("out_dir must name a folder, not be empty (the working directory)")
+    if str(out_dir).startswith("//") and not bpy.data.filepath:
+        raise ValueError(f"out_dir {str(out_dir)!r} starts at the .blend file's folder, and this file was "
+                         "never saved: save it, or give a full path")
     cameras: list[bpy.types.Object] = []
     for item in shots:
         camera = bpy.data.objects.get(item.camera)
@@ -847,8 +862,8 @@ def export_sequence(sequence: Mapping[str, Any], out_dir: str | Path, *, target:
                              f"would both be written to {file}: rename one camera")
     convert = engines.to_engine(target)
     first, last = shots[0].start, max(s.end for s in shots)
-    cast_list = [_actor(name, manifest, first, convert) for name, manifest in (actors or {}).items()]
-    folder = Path(out_dir)
+    cast_list = [_actor(name, manifest, first, convert, target) for name, manifest in (actors or {}).items()]
+    folder = Path(bpy.path.abspath(str(out_dir)))
     stem = bpy.path.clean_name(label)
     sequence_file = folder / f"{stem}.sequence.json"
     other = _sequence_name(sequence_file)

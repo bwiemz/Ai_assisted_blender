@@ -615,10 +615,10 @@ def library_search(root: str, query: str = "", kind: str | None = None, tags: Se
     """
     if not isinstance(root, str) or not root:  # pyright: ignore[reportUnnecessaryIsInstance] (clients send any JSON)
         raise ValueError(f"root must be the path of an asset library folder, not {root!r}")
-    folder = Path(root).expanduser()
-    if not folder.is_dir():
+    library = _library.Library(root)  # it resolves a path relative to the .blend file (//)
+    if not library.root.is_dir():
         raise ValueError(f"root {root!r} is not a folder")
-    found = _library.Library(str(folder)).search(query, kind=kind, tags=() if tags is None else tags, limit=limit)
+    found = library.search(query, kind=kind, tags=() if tags is None else tags, limit=limit)
     return {"results": [{key: value for key, value in entry.items() if key != "shape"} for entry in found]}
 
 

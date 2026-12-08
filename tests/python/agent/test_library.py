@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, ClassVar, cast, override
 from unittest import mock
 
+import agent._mcp
 import bmesh
 import bpy
 import numpy as np
@@ -172,7 +173,7 @@ class LibraryTest(unittest.TestCase):
         ]
         for value, options, message in cases:
             with self.subTest(options=options), self.assertRaisesRegex((TypeError, ValueError), message):
-                _ = shelf.add(value, **{"name": "Spare", "kind": "prop", **options})
+                _ = shelf.add(value, **cast(dict[str, Any], {"name": "Spare", "kind": "prop", **options}))
         self.assertEqual((self.root / "index.json").read_text(encoding="utf-8"), before)
         self.assertFalse((self.root / "assets" / "Spare.blend").exists())
         searches: list[tuple[dict[str, Any], str]] = [
@@ -477,6 +478,257 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual(catalogs(self.root), {**merged, "props/street/boxes": catalogs(self.root)["props/street/boxes"]})
         self.assertEqual(json.loads((self.root / "index.json").read_text(encoding="utf-8"))["format"],
                          library.LIBRARY_FORMAT)
+
+
+def saved_image(name: str, path: Path) -> bpy.types.Image:
+    """A small image saved at ``path``."""
+    image = bpy.data.images.new(name, 4, 4)
+    image.filepath_raw = str(path)
+    image.file_format = 'PNG'
+    image.save()
+    return image
+
+
+def textured(name: str, image: bpy.types.Image, at: tuple[float, float, float] = (0.0, 0.0, 0.0)
+             ) -> bpy.types.Object:
+    """A box with its own material showing ``image``."""
+    box = cube(name, (1.0, 1.0, 1.0), at)
+    material = bpy.data.materials.new(f"{name}Material")
+    material.use_nodes = True
+    tree = material.node_tree
+    assert tree is not None
+    texture = tree.nodes.new("ShaderNodeTexImage")
+    assert isinstance(texture, bpy.types.ShaderNodeTexImage)
+    texture.image = image
+    cast(bpy.types.Mesh, box.data).materials.append(material)
+    return box
+
+
+def passthrough(name: str) -> bpy.types.NodeTree:
+    """A geometry node group that passes its geometry through."""
+    group: Any = bpy.data.node_groups.new(name, "GeometryNodeTree")  # the stubs' new_socket takes 'DEFAULT' only
+    _ = group.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    _ = group.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    entry = group.nodes.new("NodeGroupInput")
+    leave = group.nodes.new("NodeGroupOutput")
+    _ = group.links.new(entry.outputs[0], leave.inputs[0])
+    return group
+
+
+class LibraryMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred library minors (G45, the Phase D review)."""
+
+    root: ClassVar[Path]  # set per test in setUp
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        type(self).root = Path(tempfile.mkdtemp(prefix="agent_library_test_")) / "lib"
+        self.addCleanup(shutil.rmtree, self.root.parent, True)
+
+    def test_every_materials_images_are_listed(self) -> None:
+        # Every material's own node tree is named "Shader Nodetree": each is walked.
+        shelf = library.Library(str(self.root))
+        wood = saved_image("Wood", self.root.parent / "wood.png")
+        rust = saved_image("Rust", self.root.parent / "rust.png")
+        entry = shelf.add([textured("Crate", wood), textured("Barrel", rust, (3.0, 0.0, 0.0))], name="Crates",
+                          kind="prop")
+        self.assertEqual(entry["images"], sorted([str(self.root.parent / "rust.png"),
+                                                  str(self.root.parent / "wood.png")]))
+
+    def test_relative_and_node_group_images_are_listed(self) -> None:
+        _ = bpy.ops.wm.save_as_mainfile(filepath=str(self.root.parent / "scene.blend"))
+        shelf = library.Library(str(self.root))
+        wood = saved_image("Wood", self.root.parent / "wood.png")
+        wood.filepath = "//wood.png"
+        box = textured("Crate", wood)
+        grime = saved_image("Grime", self.root.parent / "grime.png")
+        group = cast(bpy.types.ShaderNodeTree, bpy.data.node_groups.new("Grime", "ShaderNodeTree"))
+        texture = group.nodes.new("ShaderNodeTexImage")
+        assert isinstance(texture, bpy.types.ShaderNodeTexImage)
+        texture.image = grime
+        material = box.material_slots[0].material
+        assert material is not None and material.node_tree is not None
+        holder = material.node_tree.nodes.new("ShaderNodeGroup")
+        assert isinstance(holder, bpy.types.ShaderNodeGroup)
+        holder.node_tree = group
+        entry = shelf.add([box], name="Crate", kind="prop")
+        self.assertEqual(entry["images"], sorted([str(self.root.parent / "grime.png"),
+                                                  str(self.root.parent / "wood.png")]))
+
+    def test_geometry_node_images_are_listed(self) -> None:
+        shelf = library.Library(str(self.root))
+        box = cube("Crate", (1.0, 1.0, 1.0))
+        decal = saved_image("Decal", self.root.parent / "decal.png")
+        group = passthrough("Decals")
+        texture = group.nodes.new("GeometryNodeImageTexture")
+        cast(Any, texture.inputs["Image"]).default_value = decal
+        modifier = box.modifiers.new("Decals", 'NODES')
+        assert isinstance(modifier, bpy.types.NodesModifier)
+        modifier.node_group = group
+        entry = shelf.add([box], name="Crate", kind="prop")
+        self.assertEqual(entry["images"], [str(self.root.parent / "decal.png")])
+
+    def test_geometry_node_input_image_unsaved_refused(self) -> None:
+        shelf = library.Library(str(self.root))
+        box = cube("Crate", (1.0, 1.0, 1.0))
+        painted = bpy.data.images.new("Painted", 8, 8)
+        painted.pixels.foreach_set(np.full(8 * 8 * 4, 0.5, dtype=np.float32))  # pyright: ignore[reportArgumentType] (takes any buffer)
+        self.assertTrue(painted.is_dirty)
+        group: Any = passthrough("Decals")  # the stubs' new_socket takes 'DEFAULT' only
+        socket = group.interface.new_socket("Picture", in_out='INPUT', socket_type='NodeSocketImage')
+        modifier = box.modifiers.new("Decals", 'NODES')
+        assert isinstance(modifier, bpy.types.NodesModifier)
+        modifier.node_group = group
+        getattr(cast(Any, modifier).properties.inputs, socket.identifier).value = painted  # its input's value
+        with self.assertRaisesRegex(ValueError, "Painted"):
+            _ = shelf.add([box], name="Crate", kind="prop")
+        self.assertEqual(listing(self.root), {})
+
+    def test_long_names_and_names_ending_in_a_space_or_dot_refused(self) -> None:
+        shelf = library.Library(str(self.root))
+        box = cube("Crate", (1.0, 1.0, 1.0))
+        for name in ("A" * 201, "Crate.", "Crate "):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "^name must"):
+                _ = shelf.add([box], name=name, kind="prop")
+        self.assertEqual(listing(self.root), {})
+        self.assertEqual(shelf.add([box], name="A" * 200, kind="prop")["name"], "A" * 200)
+
+    def test_catalog_dot_parts_and_control_characters_refused(self) -> None:
+        shelf = library.Library(str(self.root))
+        box = cube("Crate", (1.0, 1.0, 1.0))
+        for catalog in ("props/../street", "./props", "props/.", "props\nstreet", "props/st\treet"):
+            with self.subTest(catalog=catalog), self.assertRaisesRegex(ValueError, "^catalog must"):
+                _ = shelf.add([box], name="Crate", kind="prop", catalog=catalog)
+        self.assertEqual(listing(self.root), {})
+
+    def test_a_catalog_path_listed_twice_takes_its_first_uuid(self) -> None:
+        self.root.mkdir(parents=True)
+        first, second = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+        (self.root / library.CATALOGS).write_text(
+            f"# made elsewhere\nVERSION 1\n\n{first}:props:props\n{second}:props:props-again\n", encoding="utf-8")
+        entry = library.Library(str(self.root)).add([cube("Crate", (1.0, 1.0, 1.0))], name="Crate", kind="prop",
+                                                    catalog="props")
+        self.assertEqual(entry["catalog_id"], first)
+
+    def test_asset_in_no_catalog_leaves_its_groups_catalog_behind(self) -> None:
+        shelf = library.Library(str(self.root))
+        group = bpy.data.collections.new("Crates")
+        bpy.context.scene.collection.children.link(group)
+        group.objects.link(cube("Crate", (1.0, 1.0, 1.0)))
+        group.asset_mark()
+        data = group.asset_data
+        assert data is not None
+        data.catalog_id = "33333333-3333-4333-8333-333333333333"
+        data.description = "the file's own"
+        before = stored(group)
+        entry = shelf.add(group, name="Crates", kind="prop")
+        self.assertIsNone(entry["catalog_id"])
+        self.assertEqual(stored(group), before)  # the file's own mark, as it was
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        linked = shelf.load("Crates").asset_data
+        assert linked is not None
+        self.assertEqual(linked.catalog_id, "00000000-0000-0000-0000-000000000000")
+
+    def test_made_collection_takes_its_name_beside_one_of_the_files(self) -> None:
+        shelf = library.Library(str(self.root))
+        own = bpy.data.collections.new("Crate")
+        bpy.context.scene.collection.children.link(own)
+        pointer = own.as_pointer()
+        entry = shelf.add([cube("CrateBox", (1.0, 1.0, 1.0))], name="Crate", kind="prop")
+        self.assertEqual(entry["collection"], "Crate")
+        self.assertEqual(bpy.data.collections["Crate"].as_pointer(), pointer)  # the file's own keeps its name
+        self.assertEqual(sorted(c.name for c in bpy.data.collections), ["Crate"])
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.assertEqual(shelf.load("Crate").name, "Crate")
+
+    def test_tags_given_as_a_mapping_refused(self) -> None:
+        shelf = library.Library(str(self.root))
+        with self.assertRaisesRegex(TypeError, "tags"):
+            _ = shelf.add([cube("Crate", (1.0, 1.0, 1.0))], name="Crate", kind="prop", tags=cast(Any, {"wood": 1}))
+        with self.assertRaisesRegex(TypeError, "tags"):
+            _ = shelf.search(tags=cast(Any, {"wood": 1}))
+
+    def test_a_linked_and_a_local_object_of_one_name_both_count(self) -> None:
+        shelf = library.Library(str(self.root))
+        _ = shelf.add([cube("Crate", (1.0, 1.0, 1.0))], name="Crate", kind="prop")
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        linked = shelf.load("Crate").all_objects[0]
+        local = cube("Crate", (2.0, 1.0, 1.0), (5.0, 0.0, 0.0))
+        self.assertEqual(local.name, linked.name)
+        self.assertEqual(shelf.add([linked, local], name="TwoCrates", kind="prop")["triangles"], 24)
+
+    def test_load_after_remove_and_add_again_gives_the_new_asset(self) -> None:
+        shelf = library.Library(str(self.root))
+        _ = shelf.add([cube("Crate", (1.0, 1.0, 1.0))], name="Crate", kind="prop")
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.assertEqual([o.name for o in shelf.load("Crate").all_objects], ["Crate"])
+        shelf.remove("Crate")
+        _ = shelf.add([cube("Barrel", (1.0, 1.0, 2.0)), cube("Lid", (1.0, 1.0, 0.1), (0.0, 0.0, 1.2))],
+                      name="Crate", kind="prop")
+        again = shelf.load("Crate")
+        self.assertEqual(sorted(o.name for o in again.all_objects), ["Barrel", "Lid"])
+        self.assertEqual(len(bpy.data.libraries), 1)
+        self.assertIs(shelf.load("Crate"), again)  # loaded once while the file is the same
+
+    def test_load_again_after_the_file_is_saved_and_opened(self) -> None:
+        shelf = library.Library(str(self.root))
+        _ = shelf.add([cube("Crate", (1.0, 1.0, 1.0))], name="Crate", kind="prop")
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.context.scene.collection.children.link(shelf.load("Crate"))
+        scene = self.root.parent / "scene.blend"
+        _ = bpy.ops.wm.save_as_mainfile(filepath=str(scene))
+        _ = bpy.ops.wm.open_mainfile(filepath=str(scene))
+        again = shelf.load("Crate")
+        self.assertEqual(len(bpy.data.libraries), 1)
+        self.assertEqual([c.as_pointer() for c in bpy.context.scene.collection.children], [again.as_pointer()])
+        self.assertEqual([o.name for o in again.all_objects], ["Crate"])
+
+    def test_load_link_must_be_a_bool(self) -> None:
+        shelf = library.Library(str(self.root))
+        _ = shelf.add([cube("Crate", (1.0, 1.0, 1.0))], name="Crate", kind="prop")
+        with self.assertRaisesRegex(TypeError, "link"):
+            _ = shelf.load("Crate", link=cast(Any, "no"))
+        self.assertEqual(len(bpy.data.libraries), 0)
+
+    def test_a_query_of_no_words_finds_nothing(self) -> None:
+        shelf = library.Library(str(self.root))
+        _ = shelf.add([cube("Crate", (1.0, 1.0, 1.0))], name="Crate", kind="prop")
+        self.assertEqual(shelf.search("?!"), [])
+        self.assertEqual([e["name"] for e in shelf.search("")], ["Crate"])  # no query: every asset
+
+    def test_a_duplicate_added_on_purpose(self) -> None:
+        shelf = library.Library(str(self.root))
+        crate = cube("Crate", (1.0, 1.0, 1.0))
+        first = shelf.add([crate], name="Crate", kind="prop")
+        with self.assertRaisesRegex(ValueError, "Crate"):
+            _ = shelf.add([crate], name="RedCrate", kind="prop")
+        second = shelf.add([crate], name="RedCrate", kind="prop", duplicate=True)
+        self.assertEqual(second["hash"], first["hash"])
+        self.assertEqual([e["name"] for e in shelf.entries], ["Crate", "RedCrate"])
+        with self.assertRaisesRegex(TypeError, "duplicate"):
+            _ = shelf.add([crate], name="BlueCrate", kind="prop", duplicate=cast(Any, "yes"))
+
+    def test_a_root_relative_to_an_unsaved_file_refused(self) -> None:
+        self.assertEqual(bpy.data.filepath, "")
+        with self.assertRaisesRegex(ValueError, "saved"):
+            _ = library.Library("//lib")
+
+    def test_mcp_search_takes_a_root_relative_to_the_file(self) -> None:
+        _ = bpy.ops.wm.save_as_mainfile(filepath=str(self.root.parent / "scene.blend"))
+        shelf = library.Library("//shelf")  # not //lib: /lib is a folder on many systems
+        self.assertEqual(shelf.root, self.root.parent / "shelf")
+        _ = shelf.add([cube("Crate", (1.0, 1.0, 1.0))], name="Crate", kind="prop", tags=["wood"])
+        found = agent._mcp.library_search("//shelf", "crate")
+        self.assertEqual([e["name"] for e in found["results"]], ["Crate"])
+        with self.assertRaisesRegex(ValueError, "not a folder"):
+            _ = agent._mcp.library_search("//nowhere")
+        with self.assertRaisesRegex(TypeError, "tags"):
+            _ = agent._mcp.library_search("//shelf", tags=cast(Any, {"wood": 1}))
+
+    def test_similar_in_an_empty_library_is_empty(self) -> None:
+        shelf = library.Library(str(self.root))
+        self.assertEqual(shelf.similar([cube("Crate", (1.0, 1.0, 1.0))]), [])
 
 
 if __name__ == "__main__":

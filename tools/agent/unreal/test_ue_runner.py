@@ -324,6 +324,28 @@ class UERunnerTest(unittest.TestCase):
                          ["/ue/Engine/Binaries/Linux/libUnrealEditor-Engine.so", "/ue/Engine/Plugins/Y/Intermediate/b.o"])
         self.assertEqual(ue.engine_outputs({"Actions": []}, Path("/ue")), [])
 
+    def test_a_dry_run_without_its_listing_is_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            project = ue.make_project(Path(root) / "AgentCheck")
+            engine = Path(root) / "UE"
+            with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_ROOT": str(engine)}), \
+                    mock.patch("shutil.which", return_value="/usr/bin/bwrap"):
+                def answering(code: int) -> mock.Mock:
+                    """A run that writes nothing and ends with ``code``."""
+                    def run(_line: list[str], log: Path, _timeout: float, _env: object) -> ue.UERun:
+                        return ue.UERun(code, log, [], [], 1.0)
+
+                    return mock.Mock(side_effect=run)
+
+                quiet = answering(0)
+                with mock.patch.object(ue, "_run", quiet), self.assertRaisesRegex(RuntimeError, "listing"):
+                    _ = ue.build_plugins(project)
+                self.assertEqual(quiet.call_count, 1)  # no build after it
+                failed = answering(6)
+                with mock.patch.object(ue, "_run", failed):
+                    self.assertEqual(ue.build_plugins(project).returncode, 6)  # a failed dry run, as it is
+                self.assertEqual(failed.call_count, 1)
+
     def test_build_refuses_to_change_the_engine(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             project = ue.make_project(Path(root) / "AgentCheck")

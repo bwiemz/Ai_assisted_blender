@@ -525,7 +525,8 @@ def build_plugins(project: Path, *, jobs: int = 8, timeout: float = 3600.0) -> U
 
     :return: The build; its log (UBT's output) is ``Saved/Logs/agent_build.log`` in the project,
         UBT's own ``Saved/Logs/agent_ubt.log``. A failed dry run is returned as it is.
-    :raises RuntimeError: Without ``bwrap``, or when the build would make or remake engine files.
+    :raises RuntimeError: Without ``bwrap``, when the build would make or remake engine files, or
+        when a dry run ends well but writes no listing of what the build would do.
     """
     project = project.resolve()
     log = _log(project, "agent_build.log")
@@ -535,8 +536,11 @@ def build_plugins(project: Path, *, jobs: int = 8, timeout: float = 3600.0) -> U
         listing.unlink(missing_ok=True)
         dry = _run(capped(build_command(project, log=log.with_name("agent_ubt_dry.log"), jobs=jobs, outdated=listing)),
                    log.with_name("agent_build_dry.log"), timeout, dict(os.environ))
-        if dry.returncode != 0 or not listing.is_file():
+        if dry.returncode != 0:
             return dry
+        if not listing.is_file():
+            raise RuntimeError(f"UBT's dry run ended well but wrote no listing of what the build would do "
+                               f"({listing}): see {dry.log}")
         changes = engine_outputs(json.loads(listing.read_text(encoding="utf-8")), engine_root().resolve())
         if not changes:
             break

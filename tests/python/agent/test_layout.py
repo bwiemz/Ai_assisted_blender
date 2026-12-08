@@ -10,11 +10,13 @@
 import ast
 import json
 import math
+import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, cast, override
+from unittest import mock
 
 import bmesh
 import bpy
@@ -210,6 +212,41 @@ class LayoutTest(unittest.TestCase):
             with self.subTest(options=options), self.assertRaisesRegex((TypeError, ValueError), message):
                 _ = layout.export_layout(arguments.pop("objects"), arguments.pop("filepath"), **arguments)
             self.assertFalse((self.folder / "bad").exists())
+
+
+class LayoutMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred layout minor (Phase D review)."""
+
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = Path(tempfile.mkdtemp(prefix="agent_layout_test_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def test_layout_failed_move_keeps_both_old_files(self) -> None:
+        # The layout's move fails after its script's: the new script is taken out again and the old
+        # one put back, so the folder never holds a new script beside an old layout.
+        objects = level()
+        (self.folder / "Level.json").write_bytes(b"old layout")
+        (self.folder / "import_Level.py").write_bytes(b"old script")
+        arrived: list[str] = []
+        replace = os.replace
+
+        def failing(source: Any, target: Any, *args: Any, **kwargs: Any) -> None:
+            if Path(target).parent == self.folder and Path(source).parent.name != ".replaced":
+                arrived.append(Path(target).name)
+                if len(arrived) >= 2:
+                    raise OSError("no space left on the disk")
+            replace(source, target, *args, **kwargs)
+
+        with mock.patch("os.replace", failing), self.assertRaisesRegex(OSError, "no space"):
+            _ = layout.export_layout(objects, str(self.folder / "Level.json"))
+        self.assertEqual(arrived, ["import_Level.py", "Level.json"])  # the layout last
+        self.assertEqual((self.folder / "Level.json").read_bytes(), b"old layout")
+        self.assertEqual((self.folder / "import_Level.py").read_bytes(), b"old script")
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["Level.json", "import_Level.py"])
 
 
 if __name__ == "__main__":

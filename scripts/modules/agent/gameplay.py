@@ -66,16 +66,24 @@ _WALKABLE = math.cos(math.radians(35.0))  # a face whose normal is this close to
 _LEVEL = math.sin(math.radians(10.0))  # an edge rising less than this per metre is level
 _BEND = math.cos(math.radians(20.0))  # rim edges turning less than this from one to the next continue it
 _BOW = 0.03  # metres a straight run of rim edges may stray from the rim (a curve is cut into runs)
-_TURN = math.cos(math.radians(45.0))  # rims meeting at a sharper turn than this make a corner
+# Rims meeting at a sharper turn than 45° make a corner; a regular octagon's turns of 45° exactly do not,
+# whichever way the float noise of its 32-bit vertices falls.
+_TURN = math.cos(math.radians(45.0)) - 1e-6
 _STEP = 0.5  # metres between ray tests along an edge
 _REACH = 30.0  # metres round a grapple point its ground points are drawn from
+#: Metres: a vault's height this near either end of its range meets it (32-bit vertices' noise: a
+#: 1.3 m wall on a 0.7 m deck rises 1.3000001).
+_EVEN = 1e-4
 _POLE_WIDTH = 1.0  # a piece at most this wide (metres) ...
 _POLE_HEIGHT = 2.0  # ... and at least this tall is a pole
+#: Level directions a degree apart, in which a pole's width is measured.
+_ACROSS = np.stack((np.cos(np.radians(np.arange(180.0))), np.sin(np.radians(np.arange(180.0)))))
 _VAULT_WIDTH = 0.4  # a vault is at least this wide (metres)
 _NESTING = 8  # collection instances followed this deep
 _THROUGH = 64  # steep surfaces a ray down passes through looking for the ground
 _RESERVED = ("sharp_face",)  # Blender's own face booleans (and every name starting with ".")
 _DEPTH = 8  # nesting of a tag's data
+_KEY_BYTES = 63  # the longest name Blender keeps for a custom property
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -553,6 +561,26 @@ def _corners(piece: _Piece, rims: Sequence[_Rim]) -> list[tuple[Floats, Floats]]
     return found
 
 
+def _pole(co: Floats) -> tuple[Floats, Floats] | None:
+    """If ``co`` is a pole (at least 2 m tall, and at most 1 m across each way in its smallest
+    level box, its turn found to a degree: a thin plank turned on the ground is still as long),
+    the centre of its top and the point beside it its drop is measured from."""
+    low, high = co.min(axis=0), co.max(axis=0)
+    if float(high[2] - low[2]) < _POLE_HEIGHT or float((high - low)[:2].max()) > math.sqrt(2.0) * _POLE_WIDTH:
+        return None  # no box of it fits: a 1 m square turned 45° spans 1.41 m
+    along = co[:, :2] @ _ACROSS
+    first, last = along.min(axis=0), along.max(axis=0)
+    extent = last - first
+    best = int(np.argmin(extent[:90] * extent[90:]))  # its smallest box
+    if float(max(extent[best], extent[best + 90])) > _POLE_WIDTH + 1e-6:
+        return None
+    ahead, side = _ACROSS[:, best], _ACROSS[:, best + 90]
+    centre = ahead * 0.5 * float(first[best] + last[best]) + side * 0.5 * float(first[best + 90] + last[best + 90])
+    beside = centre + ahead * (0.5 * float(extent[best]) + 0.05)
+    return (np.array((centre[0], centre[1], high[2])),
+            np.array((beside[0], beside[1], float(high[2]) - 0.01)))
+
+
 def _candidates(level: _Level, spacing: float) -> list[tuple[Floats, Floats, Floats]]:
     """Grapple candidates in order of preference: pole tops, roof corners, then points along
     roof edges every half ``spacing``; each (position, normal, where to measure its height)."""
@@ -562,11 +590,9 @@ def _candidates(level: _Level, spacing: float) -> list[tuple[Floats, Floats, Flo
     for piece in level.pieces:
         if not len(piece.co):
             continue
-        low, high = piece.co.min(axis=0), piece.co.max(axis=0)
-        if float(max(high[0] - low[0], high[1] - low[1])) <= _POLE_WIDTH and float(high[2] - low[2]) >= _POLE_HEIGHT:
-            top = np.array((0.5 * (low[0] + high[0]), 0.5 * (low[1] + high[1]), high[2]))
-            beside = np.array((high[0] + 0.05, top[1], high[2] - 0.01))
-            poles.append((top, _UP.copy(), beside))
+        pole = _pole(piece.co)
+        if pole is not None:
+            poles.append((pole[0], _UP.copy(), pole[1]))
             continue
         rims = _rims(piece)
         for point, out in _corners(piece, rims):
@@ -584,7 +610,8 @@ def _candidates(level: _Level, spacing: float) -> list[tuple[Floats, Floats, Flo
 def grapple_points(objects: object, *, min_height: float = 4.0, spacing: float = 8.0, from_ground: float = 1.7,
                    samples: int = 64, seed: int = 0) -> list[dict[str, Any]]:
     """
-    Grapple anchors: the tops of poles (pieces at most 1 m wide and 2 m tall), roof corners (two
+    Grapple anchors: the tops of poles (pieces at least 2 m tall and at most 1 m across each way,
+    measured in their own smallest level box), roof corners (two
     roof edges meeting at a turn over 45°) and points along roof edges (``ledges``' edges,
     without its clearance or drop rules), each at least ``min_height`` metres above the first
     walkable surface below it, at least ``spacing`` metres apart (taken in that order, so corners win over edge
@@ -677,7 +704,7 @@ def _vaults(level: _Level, low: float, high: float, depth: float) -> list[dict[s
                 beyond = level.drop(p - rim.out * (thick + 0.05) - _UP * 0.01) + 0.01 if thick <= depth else 0.0
                 rises.append(rise)
                 depths.append(thick)
-                passed.append(low <= rise <= high and thick <= depth and beyond >= low)
+                passed.append(low - _EVEN <= rise <= high + _EVEN and thick <= depth and beyond >= low - _EVEN)
             for first, last in _runs(passed):
                 start, end = points[first], points[last]
                 if float(np.linalg.norm(end - start)) >= _VAULT_WIDTH:
@@ -696,7 +723,8 @@ def vaults(objects: object, *, heights: Sequence[float] = (0.5, 1.3), max_depth:
     under 0.4 m wide are left out. Tested every 0.5 m along each edge.
 
     :param objects: The level, as ``ledges`` takes it.
-    :param heights: The obstacle's height range (metres, 0 or more, rising).
+    :param heights: The obstacle's height range (metres, 0 or more, rising); a height within
+        0.1 mm of either end is in it.
     :param max_depth: The most depth to vault over (metres, over 0).
     :return: One dict per vault: "start", "end" (world [x, y, z] along the top's edge, as
         ``ledges``), "normal" (level, unit, toward the side it is vaulted from), "height" and
@@ -727,6 +755,8 @@ def _plain(value: object, path: str, depth: int) -> Any:
             raise ValueError(f"data {path!r} must be a finite number, not {shown(value)}")
         return float(value)
     if isinstance(value, str):
+        if "\x00" in value:
+            raise ValueError(f"data {path!r} holds a NUL character (an engine's string ends there)")
         return value
     if isinstance(value, Mapping):
         items = cast(Mapping[object, object], value)
@@ -734,6 +764,7 @@ def _plain(value: object, path: str, depth: int) -> Any:
         for key, item in items.items():
             if not isinstance(key, str):
                 raise TypeError(f"data {path!r} has a key {shown(key)}: keys must be text")
+            _key(key, f" in {path!r}")
             out[key] = _plain(item, f"{path}.{key}", depth + 1)
         return out
     if isinstance(value, list | tuple):
@@ -746,6 +777,15 @@ def _plain(value: object, path: str, depth: int) -> Any:
     raise ValueError(f"data {path!r} must be text, a number, True/False, a list or a dict, not {shown(value)}")
 
 
+def _key(key: str, where: str) -> None:
+    """An error for a data key Blender cannot keep (over 63 bytes) or that holds a NUL."""
+    if len(key.encode("utf-8")) > _KEY_BYTES:
+        raise ValueError(f"data key {shown(key)}{where} is over {_KEY_BYTES} bytes, the longest name Blender "
+                         f"keeps")
+    if "\x00" in key:
+        raise ValueError(f"data key {shown(key)}{where} holds a NUL character (an engine's string ends there)")
+
+
 def tag(obj: bpy.types.Object, kind: str, **data: Any) -> None:
     """
     Tag ``obj`` for game code: ``obj["agent_gameplay"]`` = {"kind", "data"}, replacing an
@@ -754,7 +794,8 @@ def tag(obj: bpy.types.Object, kind: str, **data: Any) -> None:
     :param obj: Any object (a mesh, an empty marking a spawn point or trigger volume, ...).
     :param kind: ``INTERACTABLE``, ``NAV_BLOCKER``, ``COVER``, ``SPAWN`` or ``TRIGGER``.
     :param data: Anything game code needs (text, numbers, True/False, lists of one kind, dicts
-        with text keys; 32-bit whole numbers, finite floats).
+        with text keys; 32-bit whole numbers, finite floats). Keys are at most 63 bytes (UTF-8),
+        and no key or text holds a NUL character.
     :raises TypeError: If ``obj`` is not an object.
     :raises ValueError: For an unknown kind or data an object cannot keep; the old tag stays.
     """
@@ -762,6 +803,8 @@ def tag(obj: bpy.types.Object, kind: str, **data: Any) -> None:
         raise TypeError(f"obj must be an object, not {shown(obj)}")
     if not isinstance(cast(object, kind), str) or kind.upper() not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}, not {shown(kind)}")
+    for key in data:
+        _key(key, "")
     clean = {key: _plain(value, key, 1) for key, value in data.items()}
     try:
         obj[RECORD] = {"kind": kind.upper(), "data": clean}
@@ -803,16 +846,29 @@ def _shown(obj: bpy.types.Object) -> Floats:
 
 
 def _tags(objects: Sequence[bpy.types.Object], target: str, engine: Floats) -> list[dict[str, Any]]:
+    """Each tagged object of ``objects``, and each placement of a tagged object inside a placed
+    collection (a kit piece), named ``<instance>/<object>``."""
     found: list[dict[str, Any]] = []
-    for obj in objects:
+    _ = bpy.context.evaluated_depsgraph_get()  # brings every matrix_world up to date, a kit's too
+
+    def visit(obj: bpy.types.Object, outer: Floats | None, name: str, depth: int) -> None:
+        own = np.array(obj.matrix_world, dtype=np.float64)
+        world = own if outer is None else outer @ own
         kept = record(obj, RECORD)
-        if kept is None:
-            continue
-        world = np.array(obj.matrix_world, dtype=np.float64)
-        corners = (_shown(obj) @ world[:3, :3].T + world[:3, 3]) @ engine.T
-        found.append({"object": obj.name, "kind": str(kept.get("kind", "")), "data": dict(kept.get("data", {})),
-                      **_transform(world, target), "min": corners.min(axis=0).tolist(),
-                      "max": corners.max(axis=0).tolist()})
+        if kept is not None:
+            corners = (_shown(obj) @ world[:3, :3].T + world[:3, 3]) @ engine.T
+            found.append({"object": name, "kind": str(kept.get("kind", "")), "data": dict(kept.get("data", {})),
+                          **_transform(world, target), "min": corners.min(axis=0).tolist(),
+                          "max": corners.max(axis=0).tolist()})
+        collection = obj.instance_collection
+        if obj.instance_type == 'COLLECTION' and collection is not None and depth < _NESTING:
+            offset = np.identity(4)
+            offset[:3, 3] = -np.array(collection.instance_offset, dtype=np.float64)
+            for child in sorted(collection.all_objects, key=lambda o: o.name):
+                visit(child, world @ offset, f"{name}/{child.name}", depth + 1)
+
+    for obj in objects:
+        visit(obj, None, obj.name, 0)
     return found
 
 
@@ -829,17 +885,25 @@ def export_gameplay(objects: object, filepath: str, *, target: str = "UE5") -> d
 
     - "format": ``"AGENT_GAMEPLAY"``; "target": ``UE5``, ``UNITY`` or ``GODOT``; "units":
       {"per_meter"} (engine units in a metre; every position, height and depth is in them).
-    - "ledges": ``ledges(objects)`` with defaults: {"object", "start", "end", "normal"}.
+    - "ledges": ``ledges(objects)`` with defaults: {"object", "start", "end", "normal"}. Start to
+      end runs counterclockwise round a roof seen from above in Blender's axes (the drop on the
+      right) and in Godot's; UE5's and Unity's axes are left-handed, so there the converted
+      points run clockwise (the drop on the left).
     - "vaults": ``vaults(objects)``: {"object", "start", "end", "normal", "height", "depth"}.
     - "grapple_points": ``grapple_points(objects)``: {"position", "normal", "visible_from"}.
     - "climbable": per placed mesh with faces ``climbable`` marked (run it first):
       {"object", "faces" (the count), "min", "max" (their bounds)}.
-    - "tags": per object of ``objects`` that ``tag`` marked: {"object", "kind", "data",
-      "location", "rotation" (x, y, z, w), "scale", "min", "max" (its bounds: for an empty,
-      such as a trigger volume, the box it shows, its display size each way)}.
+    - "tags": per object of ``objects`` that ``tag`` marked, and per placement of a marked object
+      inside a collection that objects place (a kit piece's door, by each instance: its "object"
+      is ``<instance>/<object>``, nested instances joined by ``/`` too, and its transform where
+      that placement puts it): {"object", "kind", "data", "location", "rotation" (x, y, z,
+      w), "scale", "min", "max" (its bounds: for an empty, such as a trigger volume, the box it
+      shows, its display size each way)}.
     - "filepath": where it was written.
 
     Positions and bounds are converted points, "normal"s unit directions in the engine's axes.
+    Unlike ``ledges`` and the rest, a level without a mesh (only tagged empties) is no error: its
+    "ledges", "vaults", "grapple_points" and "climbable" are empty lists.
 
     :param objects: The level, as ``ledges`` takes it (tagged empties and other objects too).
     :param filepath: The ``.json`` file to write (its folder is made; a file there is replaced;
@@ -847,7 +911,9 @@ def export_gameplay(objects: object, filepath: str, *, target: str = "UE5") -> d
     :param target: ``UE5``, ``UNITY`` or ``GODOT``.
     :return: What was written.
     :raises TypeError: As ``ledges`` for ``objects``.
-    :raises ValueError: For a bad target or file path.
+    :raises ValueError: For a bad target or file path (a folder of that name too), or a tagged
+        object's transform that is not finite (NaN or infinite: JSON cannot hold it). Nothing is
+        written then.
     """
     if not isinstance(cast(object, target), str) or target.upper() not in TARGETS:
         raise ValueError(f"target must be one of {', '.join(TARGETS)}, not {shown(target)}")
@@ -857,6 +923,8 @@ def export_gameplay(objects: object, filepath: str, *, target: str = "UE5") -> d
     path = Path(bpy.path.abspath(filepath))
     if path.suffix.lower() != ".json":
         raise ValueError(f"filepath must name a .json file, not {filepath!r}")
+    if path.is_dir():
+        raise ValueError(f"filepath {filepath!r} is a folder: name a .json file")
     chosen = _objects(objects)
     level = _Level(chosen)
     engine = to_engine(target)
@@ -882,5 +950,10 @@ def export_gameplay(objects: object, filepath: str, *, target: str = "UE5") -> d
         "tags": _tags(chosen, target, engine),
         "filepath": str(path),
     }
-    _write([(path, json.dumps(result, indent=2))])
+    try:
+        text = json.dumps(result, indent=2, allow_nan=False)
+    except ValueError:
+        raise ValueError("the level holds a number that is not finite (NaN or infinite), which JSON cannot "
+                         "hold: check the tagged objects' transforms") from None
+    _write([(path, text)])
     return result

@@ -18,12 +18,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast, final, override
+from unittest import mock
 
 import bmesh
 import bpy
 import MaterialX as mx  # pyright: ignore[reportMissingImports]
 import numpy as np
 from agent import anim_layers, export, scene_scale, uv, vfx
+from agent.export import engines
 from agent.export._read import read as read_file
 from agent.motion import combat
 from agent.texgraph.package import validate_materialx
@@ -1427,6 +1429,103 @@ class ExportEnginesTest(unittest.TestCase):
         self.assertTrue(validate_materialx(path)[0])
         with self.assertRaisesRegex(ValueError, "unknown texture key"):
             _ = export.export_materialx({"albedo": "x.png"}, str(self.folder / "bad.mtlx"))
+
+
+class ExportMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred export minors (G46, the Phase D and final reviews)."""
+
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = Path(tempfile.mkdtemp(prefix="agent_export_test_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def test_ue_script_tracks_notifies_unreal_sees_as_together(self) -> None:
+        """Unreal takes two notifies under 1e-8 s apart for one time: two such times that round
+        apart at 5 decimals still get tracks of their own."""
+        manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
+        text = (self.folder / "ue" / manifest["script"]).read_text()
+        scope = script_functions(text, "notify_tracks")
+        scope["NOTIFY_TRACK"] = "BlenderAgent"
+        events = {"notifies": [["a", 4.9999999e-6], ["b", 5.0000001e-6], ["c", 0.5]], "windows": []}
+        self.assertEqual([placed[3] for placed in scope["notify_tracks"](events)],
+                         ["BlenderAgent", "BlenderAgent 2", "BlenderAgent"])
+
+    def test_animation_export_keeps_quaternion_and_axis_angle_poses(self) -> None:
+        rig, body = rig_and_body()
+        data = rig.animation_data or rig.animation_data_create()
+        assert data is not None and rig.pose is not None
+        action = bpy.data.actions.new("Turn")
+        action.use_fake_user = True
+        data.action = action
+        spine = rig.pose.bones["spine"]
+        arm: Any = rig.pose.bones["arm"]  # the stubs type rotation_axis_angle as a bare bpy_prop_array
+        spine.rotation_mode, arm.rotation_mode = 'QUATERNION', 'AXIS_ANGLE'
+        for frame, angle in ((1, 0.0), (21, 0.8)):
+            spine.rotation_quaternion = (float(np.cos(angle / 2)), float(np.sin(angle / 2)), 0.0, 0.0)
+            arm.rotation_axis_angle = (angle, 0.0, 0.0, 1.0)
+            _ = spine.keyframe_insert("rotation_quaternion", frame=frame)
+            _ = arm.keyframe_insert("rotation_axis_angle", frame=frame)
+        data.action = None
+        turned = (float(np.cos(0.15)), 0.0, float(np.sin(0.15)), 0.0)
+        spine.rotation_quaternion = turned
+        arm.rotation_axis_angle = (0.4, 0.0, 1.0, 0.0)
+        before = {bone.name: np.array(bone.matrix_basis) for bone in rig.pose.bones}
+        _ = export.export_asset([body], target="UE5", out_dir=str(self.folder / "turned"), animations=["Turn"])
+        np.testing.assert_allclose(spine.rotation_quaternion[:], turned, atol=1e-6)
+        np.testing.assert_allclose(arm.rotation_axis_angle[:], (0.4, 0.0, 1.0, 0.0), atol=1e-6)
+        for bone in rig.pose.bones:
+            np.testing.assert_allclose(np.array(bone.matrix_basis), before[bone.name], atol=1e-6, err_msg=bone.name)
+
+    def test_failed_animation_export_keeps_the_pose(self) -> None:
+        rig, body = rig_and_body()
+        _ = key_action(rig, "Walk", "spine", 31)
+        _ = key_action(rig, "Wave", "arm", 21)
+        assert rig.pose is not None and rig.animation_data is not None
+        rig.pose.bones["arm"].rotation_euler = (0.3, 0.2, 0.1)
+        rig.pose.bones["spine"].rotation_euler = (0.1, 0.0, 0.2)
+        before = {bone.name: np.array(bone.matrix_basis) for bone in rig.pose.bones}
+        write = engines._write  # pyright: ignore[reportPrivateUsage] (wrapped to fail)
+
+        def failing(*args: Any, **kwargs: Any) -> Any:
+            if Path(args[2]).name.startswith("A_Wave"):  # after Walk's file, with Wave playing
+                raise RuntimeError("the exporter failed on A_Wave")
+            return write(*args, **kwargs)
+
+        with mock.patch.object(engines, "_write", failing), self.assertRaisesRegex(RuntimeError, "A_Wave"):
+            _ = export.export_asset([body], target="UE5", out_dir=str(self.folder / "failed"),
+                                    animations=["Walk", "Wave"])
+        self.assertIsNone(rig.animation_data.action)
+        for bone in rig.pose.bones:
+            np.testing.assert_allclose(np.array(bone.matrix_basis), before[bone.name], atol=1e-6, err_msg=bone.name)
+
+    def test_animation_export_keeps_the_channels_its_actions_animate(self) -> None:
+        """An action may key more than bone transforms: a bone's custom property, its B-Bone values,
+        the armature object's own place. What the export played on them is taken off again."""
+        rig, body = rig_and_body()
+        data = rig.animation_data or rig.animation_data_create()
+        assert data is not None and rig.pose is not None
+        arm = rig.pose.bones["arm"]
+        action = bpy.data.actions.new("Grip")
+        action.use_fake_user = True
+        data.action = action
+        for frame, value in ((1, 0.0), (21, 1.0)):
+            arm["grip"] = value
+            arm.bbone_curveinx = value
+            rig.location = (value, 0.0, 0.0)
+            _ = arm.keyframe_insert('["grip"]', frame=frame)
+            _ = arm.keyframe_insert("bbone_curveinx", frame=frame)
+            _ = rig.keyframe_insert("location", index=0, frame=frame)
+        data.action = None
+        arm["grip"] = 0.25
+        arm.bbone_curveinx = 0.5
+        rig.location = (-0.5, 0.2, 0.0)
+        _ = export.export_asset([body], target="UE5", out_dir=str(self.folder / "grip"), animations=["Grip"])
+        self.assertAlmostEqual(float(cast(float, arm["grip"])), 0.25, places=6)
+        self.assertAlmostEqual(arm.bbone_curveinx, 0.5, places=6)
+        np.testing.assert_allclose(rig.location[:], (-0.5, 0.2, 0.0), atol=1e-6)
 
 
 if __name__ == "__main__":

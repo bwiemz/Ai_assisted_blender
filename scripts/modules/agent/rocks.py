@@ -40,6 +40,9 @@ _REACH = 1.1  # a cut reaches this share of the angle to the nearest other cut: 
 
 Floats = npt.NDArray[np.float64]
 
+#: The largest size each way (metres): far below where the mesh's 32-bit floats overflow.
+_LARGEST = 10_000.0
+
 
 def _kind(value: object) -> str:
     if not isinstance(value, str) or value.upper() not in KINDS:
@@ -50,7 +53,7 @@ def _kind(value: object) -> str:
 def _size(value: object) -> Floats:
     if isinstance(value, str | bytes) or not isinstance(value, Sequence) or len(value) != 3:
         raise ValueError(f"size must be 3 positive numbers (x, y, z metres), not {shown(value)}")
-    return np.array([number(v, "size", low=0.0, above=True) for v in value], dtype=np.float64)
+    return np.array([number(v, "size", low=0.0, above=True, high=_LARGEST) for v in value], dtype=np.float64)
 
 
 def _name(value: object) -> str:
@@ -184,7 +187,7 @@ def rock(kind: str = "BOULDER", *, size: Sequence[float] = (1.0, 1.0, 0.8), face
     textures.
 
     :param kind: ``BOULDER``, ``CLIFF`` or ``SLAB``.
-    :param size: The rock's bounding box in metres (x, y, z).
+    :param size: The rock's bounding box in metres (x, y, z), each over 0 and at most 10 km.
     :param facets: Planar cuts, 4 to 256 (later cuts can take earlier facets away).
     :param chisel: 0 (the hull alone) to 1 (deep cuts).
     :param seed: Random seed, 0 or more; the same seed makes the same rock.
@@ -192,8 +195,10 @@ def rock(kind: str = "BOULDER", *, size: Sequence[float] = (1.0, 1.0, 0.8), face
     :param part: The part (``agent.parts``) every face is in.
     :return: A new mesh object in the active collection, its origin at the middle of its base,
         with ``obj["agent_rock"]`` = {"kind", "size", "facets", "chisel", "seed"}.
-    :raises ValueError: For an unknown kind, a size that is not 3 positive numbers, ``facets``,
-        ``chisel`` or ``seed`` out of range, an empty name, or a part name that is not one.
+    :raises TypeError: For a size, ``facets``, ``chisel`` or ``seed`` that is not a number.
+    :raises ValueError: For an unknown kind, a size that is not 3 positive numbers up to 10 km,
+        ``facets``, ``chisel`` or ``seed`` out of range, an empty name, or a part name that is not
+        one. Nothing is made then, nor when making the mesh fails.
     """
     shape = _kind(kind)
     extent = _size(size)
@@ -203,13 +208,20 @@ def rock(kind: str = "BOULDER", *, size: Sequence[float] = (1.0, 1.0, 0.8), face
     label = _name(name)
     own_part = check_name(part)
     bm = _shape(shape, cuts, depth, start)
+    made: bpy.types.Mesh | None = None
     try:
         _fit(bm, extent)
         _box_uvs(bm)
-        mesh = bpy.data.meshes.new(label)
-        bm.to_mesh(mesh)
+        made = bpy.data.meshes.new(label)
+        bm.to_mesh(made)
+    except BaseException:
+        if made is not None:
+            bpy.data.meshes.remove(made)
+        raise
     finally:
         bm.free()
+    assert made is not None  # the try made it or raised
+    mesh = made
     obj: bpy.types.Object | None = None
     try:
         mesh.shade_smooth()

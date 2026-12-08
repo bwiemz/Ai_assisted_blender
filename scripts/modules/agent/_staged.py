@@ -10,6 +10,7 @@ moved in together, the files they replace put back if a move fails.
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 
@@ -26,15 +27,17 @@ def missing_folders(folder: Path) -> list[Path]:
     return missing
 
 
-def move_in(staging: Path, folder: Path) -> None:
+def move_in(staging: Path, folder: Path, order: Sequence[str] = ()) -> None:
     """
     ``staging``'s files into ``folder`` (on one file system: the moves are renames), each
-    replacing a file of its name. A folder where one of them goes is refused before anything
-    moves. If a move fails, the files moved are taken out again and those they replaced put back.
+    replacing a file of its name: those ``order`` names first, in its order, then the rest by
+    name. A folder where one of them goes is refused before anything moves. If a move fails, the
+    files moved are taken out again and those they replaced put back.
 
     :raises IsADirectoryError: For a folder in ``folder`` named as one of the files.
     """
-    files = sorted(p for p in staging.iterdir() if p.is_file())
+    rank = {name: place for place, name in enumerate(order)}
+    files = sorted((p for p in staging.iterdir() if p.is_file()), key=lambda p: (rank.get(p.name, len(rank)), p.name))
     for path in files:
         target = folder / path.name
         if target.is_dir() and not target.is_symlink():

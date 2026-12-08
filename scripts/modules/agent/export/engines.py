@@ -20,6 +20,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import tempfile
@@ -551,9 +552,49 @@ def _layer_objects(view_layer: bpy.types.ViewLayer) -> list[bpy.types.Object]:
     return [obj for obj in cast(Iterable[bpy.types.Object | None], view_layer.objects) if obj is not None]
 
 
+#: An F-Curve data path ending in a custom property: ``pose.bones["arm"]["grip"]``.
+_ITEM_PATH = re.compile(r'(.*)\["((?:[^"\\]|\\.)*)"\]')
+
+
+def _channel(owner: bpy.types.ID, path: str) -> tuple[Any, str, bool]:
+    """Where the F-Curve data path ``path`` on ``owner`` leads: the struct holding the value, the
+    property's name (or the custom property's key), and whether it is a custom property."""
+    found = _ITEM_PATH.fullmatch(path)
+    if found is not None:
+        head, name, item = found.group(1), bpy.utils.unescape_identifier(found.group(2)), True
+    else:
+        head, _, name = path.rpartition(".")
+        item = False
+    return (owner.path_resolve(head) if head else owner), name, item
+
+
+def _is_array(value: object) -> bool:
+    """Whether a property's ``value`` is an array (a vector, a colour, an array custom property)."""
+    return not isinstance(value, str) and hasattr(value, "__len__") and hasattr(value, "__setitem__")
+
+
+def _channel_value(owner: bpy.types.ID, path: str, index: int) -> object:
+    """The value the F-Curve of ``path`` and ``index`` animates on ``owner``."""
+    holder, name, item = _channel(owner, path)
+    value = cast(object, holder[name] if item else getattr(holder, name))
+    return cast(Sequence[object], value)[index] if _is_array(value) else value
+
+
+def _set_channel(owner: bpy.types.ID, path: str, index: int, value: object) -> None:
+    """Set what the F-Curve of ``path`` and ``index`` animates on ``owner`` to ``value``."""
+    holder, name, item = _channel(owner, path)
+    current = cast(object, holder[name] if item else getattr(holder, name))
+    if _is_array(current):
+        cast(Any, current)[index] = value
+    elif item:
+        holder[name] = value
+    else:
+        setattr(holder, name, value)
+
+
 class _Session:
     """Scene state an export changes for a while (selection, visibility, names, the frame range,
-    the armature's action and pose), put back by ``restore``."""
+    the armature's action and pose, the channels its actions animate), put back by ``restore``."""
 
     def __init__(self) -> None:
         self.scene: bpy.types.Scene = bpy.context.scene
@@ -569,6 +610,10 @@ class _Session:
         #: its last evaluated pose on the bones.
         self.pose: dict[str, tuple[Any, Any, Any, Any]] = {}
         self.axis_angles: npt.NDArray[np.float32] | None = None
+        #: The armature's channels the actions played animate (data path, index) and their values
+        #: before the first action animating each played: a bone's custom property, its B-Bone
+        #: values, the armature object's own transform.
+        self.channels: dict[tuple[str, int], object] = {}
         #: Steps putting back what the export changed on its own (``later``), run last first.
         self.undo: list[Callable[[], object]] = []
         #: A toon export: FBX colours as stored, the active one first (the outline normals).
@@ -630,6 +675,14 @@ class _Session:
                                          bone.rotation_euler.copy(), bone.scale.copy()) for bone in pose.bones}
                 self.axis_angles = np.zeros(len(pose.bones) * 4, dtype=np.float32)
                 pose.bones.foreach_get("rotation_axis_angle", self.axis_angles)
+        bag = anim_utils.action_get_channelbag_for_slot(action, slot)
+        for curve in bag.fcurves if bag is not None else ():
+            key = (curve.data_path, curve.array_index)
+            if key not in self.channels:
+                try:
+                    self.channels[key] = _channel_value(armature, *key)
+                except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                    continue  # a path that leads nowhere: the action animates nothing there
         data = armature.animation_data or armature.animation_data_create()
         assert data is not None
         data.use_nla = False
@@ -681,6 +734,10 @@ class _Session:
 
         for step in reversed(self.undo):
             attempt(step)
+        if self.animation is not None:  # before the pose, which is put back from its own copy
+            for (path, index), value in self.channels.items():
+                attempt(lambda path=path, index=index, value=value: _set_channel(
+                    cast(Any, self.animation)[0], path, index, value))
         attempt(self._restore_animation)
         attempt(lambda: setattr(self.scene, "frame_start", self.frames[0]))
         attempt(lambda: setattr(self.scene, "frame_end", self.frames[1]))
@@ -942,8 +999,9 @@ def _chains_module() -> Any:
 
 
 def _spring_bones(asset: _Asset) -> list[str]:
-    """The bones of the skeleton's springs, for ``export_asset(springs=True)``, its springs and
-    colliders checked."""
+    """The bones of the skeleton's springs and of its colliders, which deform in the files of
+    ``export_asset(springs=True)`` (an engine reads a collider off its bone's node), its springs
+    and colliders checked."""
     if asset.armature is None:
         raise ValueError("springs: a static asset has no springs; export the meshes with the armature that "
                          "deforms them")
@@ -951,8 +1009,10 @@ def _spring_bones(asset: _Asset) -> list[str]:
     springs = cast(list[dict[str, Any]], springbone._springs(asset.armature))  # the package's own reader
     if not springs:
         raise ValueError(f"springs: {asset.armature.name!r} has no springs; add them with agent.rig.set_spring")
-    springbone._check_collider_bones(asset.armature, springbone._capsules(asset.armature))
-    return list(dict.fromkeys(str(bone) for spring in springs for bone in spring["joints"]))
+    capsules = springbone._capsules(asset.armature)
+    springbone._check_collider_bones(asset.armature, capsules)
+    return list(dict.fromkeys([*(str(bone) for spring in springs for bone in spring["joints"]),
+                               *(str(capsule.bone) for capsule in capsules)]))
 
 
 def _write_springs(asset: _Asset, target: str, stem: str, staging: Path, manifest: dict[str, Any]) -> None:
@@ -1611,7 +1671,8 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
         listed = [*(str(f.get("path", "")) for f in previous.get("files", []) if isinstance(f, dict)),
                   *(str(t) for t in cast(dict[str, Any], previous.get("textures") or {}).values()),
                   str(previous.get("script") or ""), str(previous.get("toon") or ""),
-                  str(previous.get("chains") or ""),
+                  str(previous.get("chains") or ""), str(previous.get("physics") or ""),
+                  str(previous.get("springs") or ""), str(previous.get("cloth") or ""),
                   *(str(v) for v in cast(dict[str, Any], previous.get("vat") or {}).values()),
                   *(str(a.get("events") or "") for a in previous.get("animations", []) if isinstance(a, dict))]
         for name in listed:
@@ -1701,7 +1762,9 @@ def export_asset(
     ``out_dir`` only when all were written, ``manifest.json`` last; files an earlier export of the
     same asset listed and this one does not are removed. One asset per folder: a folder holding
     another asset's export is refused. The scene's selection, names, visibility, frame range and
-    actions are as before afterwards; LOD levels, collision and sockets the call asked for stay
+    actions, the armature's pose and every channel its actions animate (custom properties,
+    B-Bone values, the armature object's own transform) are as before afterwards, whether the
+    export ends well or not; LOD levels, collision and sockets the call asked for stay
     made (every argument is checked before any is). The scene's units must be metric or imperial
     with Unit Scale 1: the engines take one Blender unit as a metre.
 
@@ -2205,7 +2268,8 @@ def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
     For UE5, FBX files must be in centimetres
     (UnitScaleFactor 1), which Unreal reads the same with or without "Convert Scene Unit".
 
-    A toon export's contract (``toon``) must be readable, and every texture it names present.
+    A toon export's contract (``toon``) must be readable, and every texture it names present;
+    the physics, springs, cloth, chains and VAT files the manifest names must be there.
 
     With ``unreal``, a UE5 export is then imported into Unreal Editor with its own script and
     what the engine holds read back (``tools/agent/unreal/roundtrip.py``'s ``run``, one headless
@@ -2362,6 +2426,13 @@ def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
         raise ValueError(f"{str(path)!r} is a malformed manifest: its lods ({type(ex).__name__}: {ex})") from ex
     for key, relative in manifest.get("textures", {}).items():
         add(str(relative), f"texture {key}", (folder / str(relative)).is_file())
+    for key in ("physics", "springs", "cloth", "chains"):
+        if manifest.get(key):
+            add(str(manifest[key]), key, (folder / str(manifest[key])).is_file(),
+                message=f"the manifest's {key} file is missing")
+    for key, relative in cast(dict[str, Any], manifest.get("vat") or {}).items():
+        add(str(relative), f"vat {key}", (folder / str(relative)).is_file(),
+            message=f"the VAT's {key} file is missing")
     for animation in manifest.get("animations", []):
         if animation.get("events"):
             add(str(animation["events"]), "events", _events_file(folder / str(animation["events"])),

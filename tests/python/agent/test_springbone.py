@@ -536,6 +536,28 @@ class EngineSpringTest(unittest.TestCase):
             self.assertEqual({k: v for k, v in again.items() if k not in ("extensions", "extensionsUsed")},
                              {k: v for k, v in doc.items() if k not in ("extensions", "extensionsUsed")})
 
+    def test_collider_bones_deform_in_the_export(self) -> None:
+        # A capsule on a bone that deforms nothing: the bone is in the files all the same (UE5's
+        # skeleton, Godot's nodes), and the scene's bone is left as it was.
+        rig.set_colliders(self.arm, [BODY_CAPSULE, SHOULDER_CAPSULE])
+        data = self.arm.data
+        assert isinstance(data, bpy.types.Armature)
+        data.bones["shoulder"].use_deform = False
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = export.export_asset([self.mesh], target="UE5", out_dir=str(Path(folder) / "ue"), lods=False,
+                                           springs=True)
+            main = next(f for f in manifest["files"] if f["role"] == "mesh")
+            self.assertEqual(main["bones"], {"count": 8, "roots": ["root"]})
+            report = export.verify(manifest["manifest_path"])
+            self.assertTrue(report["ok"], report["failed"])
+            godot = export.export_asset([self.mesh], target="GODOT", out_dir=str(Path(folder) / "godot"), lods=False,
+                                        springs=True)
+            doc, _ = glb_chunks(Path(folder) / "godot" / godot["springs"])
+            names = [node.get("name") for node in doc["nodes"]]
+            extension = doc["extensions"]["VRMC_springBone"]
+            self.assertEqual([names[c["node"]] for c in extension["colliders"]], ["body", "shoulder"])
+        self.assertFalse(data.bones["shoulder"].use_deform)
+
     def test_springs_json_for_ue(self) -> None:
         with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as other:
             manifest = export.export_asset([self.mesh], target="UE5", out_dir=folder, lods=False, springs=True)

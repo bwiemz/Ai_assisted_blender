@@ -38,10 +38,10 @@ refuse_protected() {
     exit 1
   fi
   for protected in "${HOME}/Downloads/blender-5.3.0-linux-x64" "${HOME}/.config/blender" \
-      "${HOME}/.config/Claude/Claude Extensions" "${HOME}/.local/bin/blender"; do
+      "${HOME}/.config/Claude/Claude Extensions" "${HOME}/.local/bin/blender" "${HOME}/UE5.9-src"; do
     protected="$(realpath -m "${protected}")"
     if [[ "${path}" == "${protected}" || "${path}" == "${protected}/"* ]]; then
-      echo "refusing $2: ${path} is inside ${protected}, which belongs to the stock Blender setup" >&2
+      echo "refusing $2: ${path} is inside ${protected}, which belongs to the stock Blender setup or the engine source" >&2
       exit 1
     fi
   done

@@ -25,6 +25,7 @@ import numpy as np
 import numpy.typing as npt
 
 from ._numbers import number, shown
+from ._staged import move_in
 from .checkpoint import RolledBack, transaction
 from .parts import check_name, stamp
 from .terrain import Heightfield, flow_map, masks
@@ -273,13 +274,17 @@ def river(hf: Heightfield, *, threshold: float = 0.6, width: float = 6.0, depth:
     :param depth: The water's depth over the ground along the course, metres, 0 or more.
     :param name: The object's and mesh's name; Blender adds ``.001`` and so on when taken.
     :param out_dir: The textures' folder (made if missing); default Blender's temporary folder.
+        Files of their names there are replaced, both or neither: when one cannot be moved in,
+        the other is taken out again and the file it replaced put back.
     :param part: The part (``agent.parts``) every face is in.
     :return: The new object in the active collection (``obj["agent_river"]`` = {"width",
         "depth", "threshold", "flow", "shore", "course": [x, y, z] per point}) and {"flow":
         path, "shore": path}.
-    :raises TypeError: If ``hf`` is not a ``terrain.Heightfield``.
+    :raises TypeError: If ``hf`` is not a ``terrain.Heightfield``, or a setting is not a number.
     :raises ValueError: For settings out of range, an empty name or out_dir, a part name that is
         not one, or no river (no course falling over 3 cells or more).
+    :raises IsADirectoryError: For a folder in ``out_dir`` named as a texture. Nothing is made then,
+        nor when writing the textures fails.
     """
     if not isinstance(cast(object, hf), Heightfield):
         raise TypeError(f"hf must be a Heightfield, not {shown(hf)}")
@@ -313,13 +318,12 @@ def river(hf: Heightfield, *, threshold: float = 0.6, width: float = 6.0, depth:
             files = {"flow": folder / f"{stem}_flow.png", "shore": folder / f"{stem}_shore.png"}
             _ = write_png(staging / files["flow"].name, rgb, bit_depth=8)
             _ = write_png(staging / files["shore"].name, shore, bit_depth=8)
-            for path in files.values():
-                _ = shutil.move(str(staging / path.name), str(path))
             record: dict[str, Any] = {"width": across, "depth": deep, "threshold": level,
                                       "flow": str(files["flow"]), "shore": str(files["shore"]),
                                       "course": [[float(x), float(y), float(z)] for (x, y), z in zip(course, surface,
                                                                                                     strict=True)]}
             obj[RECORD] = record
+            move_in(staging, folder)  # both or neither: a texture replaced is put back if a move fails
     except RolledBack as rolled:
         if made is not None:
             shutil.rmtree(made, ignore_errors=True)

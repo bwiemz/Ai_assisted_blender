@@ -127,7 +127,10 @@ def _meshes(objects: Sequence[bpy.types.Object]) -> list[bpy.types.Object]:
 
 
 def _world(obj: bpy.types.Object) -> Floats:
-    """``obj``'s mesh vertices in world space (the mesh itself: modifiers are not applied)."""
+    """``obj``'s mesh vertices in world space (the mesh itself: modifiers are not applied; in Edit
+    Mode, as edited)."""
+    if obj.mode == 'EDIT':
+        _ = obj.update_from_editmode()
     mesh = cast(bpy.types.Mesh, obj.data)
     co = np.zeros(len(mesh.vertices) * 3)
     mesh.vertices.foreach_get("co", co)
@@ -182,11 +185,23 @@ def _cylinder(part: _Part) -> _Wheel | None:
     return _Wheel(part.name, center, radius, thin, axle / float(np.linalg.norm(axle)))
 
 
+def _three(value: object) -> list[object] | None:
+    """``value``'s items if it is 3 of them (a list, a tuple, a mathutils.Vector, a numpy array),
+    else None."""
+    if isinstance(value, str | bytes | Mapping):
+        return None
+    try:  # a Vector iterates by index, not as an Iterable
+        items = list(cast(Iterable[object], value))
+    except TypeError:
+        return None
+    return items if len(items) == 3 else None
+
+
 def _forward(value: object) -> Floats:
     """``forward`` as a unit level direction."""
-    if isinstance(value, str | bytes) or not isinstance(value, Sequence) or len(value) != 3:
+    items = _three(value)
+    if items is None:
         raise ValueError(f"forward must be 3 numbers (a direction), not {shown(value)}")
-    items = value
     if not all(real(v) and finite(v) for v in items):
         raise ValueError(f"forward must be 3 finite numbers, not {shown(value)}")
     level = np.array([float(cast(float, items[0])), float(cast(float, items[1])), 0.0])
@@ -202,7 +217,10 @@ def _frame(axles: Sequence[Floats], given: Floats) -> tuple[Floats, Floats]:
     first = axles[0]
     total = np.sum([axle if float(axle @ first) >= 0.0 else -axle for axle in axles], axis=0)
     total[2] = 0.0
-    right = total / max(float(np.linalg.norm(total)), 1e-12)
+    if float(np.linalg.norm(total)) <= 1e-6:
+        raise ValueError("wheels: their axles stand upright, but a wheel's axle runs across the vehicle, near "
+                         "level")
+    right = total / float(np.linalg.norm(total))
     ahead = np.cross(_UP, right)
     lined = float(ahead @ given)
     if abs(lined) < _ACROSS:
@@ -228,8 +246,8 @@ def _slotted(wheels: list[_Wheel], given: Floats) -> list[_Wheel]:
     paired = all(len(a) == 2 and float((a[0].center - a[1].center) @ right) != 0.0 for a in axles)
     if len(axles) not in (2, 3) or not paired:
         where = ", ".join(f"{w.part} at {w.center.round(3).tolist()}" for w in wheels)
-        raise ValueError(f"found {len(wheels)} wheels in {len(axles)} axles ({where}); slots need 2 or 3 axles of a "
-                         f"left and a right wheel: pass wheels yourself")
+        raise ValueError(f"found {_count(len(wheels), 'wheel')} in {_count(len(axles), 'axle')} ({where}); slots "
+                         f"need 2 or 3 axles of a left and a right wheel: pass wheels yourself")
     names = ("F", "R") if len(axles) == 2 else ("F", "M", "R")
     for letter, pair in zip(names, axles, strict=True):
         for wheel in pair:
@@ -238,6 +256,11 @@ def _slotted(wheels: list[_Wheel], given: Floats) -> list[_Wheel]:
         if pair[0].slot == pair[1].slot:
             raise ValueError(f"found two wheels on one side of the {letter} axle: pass wheels yourself")
     return sorted(wheels, key=lambda w: SLOTS.index(w.slot))
+
+
+def _count(number: int, noun: str) -> str:
+    """``number`` and ``noun``, plural unless it is 1."""
+    return f"{number} {noun}{'' if number == 1 else 's'}"
 
 
 def _across(wheels: list[_Wheel]) -> list[_Wheel]:
@@ -277,7 +300,8 @@ def _found(objects: Sequence[bpy.types.Object], loose: Mapping[str, list[_Part]]
     return kept
 
 
-def find_wheels(obj_or_parts: object, *, forward: Sequence[float] = (0.0, -1.0, 0.0)) -> list[dict[str, Any]]:
+def find_wheels(obj_or_parts: object, *,
+                forward: Sequence[float] | Vector | Floats = (0.0, -1.0, 0.0)) -> list[dict[str, Any]]:
     """
     Find a vehicle's wheels: loose parts or objects shaped like a wheel (a near-cylinder: two
     principal extents within 10 % of each other and round between them, the third, its width,
@@ -289,12 +313,13 @@ def find_wheels(obj_or_parts: object, *, forward: Sequence[float] = (0.0, -1.0, 
     Front and rear come from the vehicle itself: its axles fix the line it drives along, and
     ``forward`` only says which way along it is ahead, so a car turned on the ground keeps its
     slots. Meshes are read as they are (modifiers not applied: a wheel a Mirror modifier makes
-    is not seen).
+    is not seen); a mesh in Edit Mode is read as edited.
 
     :param obj_or_parts: The vehicle: a mesh of loose parts, or its objects (a list of objects
         or their names, or a collection); other objects are ignored.
     :param forward: The way the vehicle faces, roughly (world space; Blender's convention for
-        a vehicle is -Y). It must lie within 60° of the vehicle's line.
+        a vehicle is -Y): 3 numbers (a list, a tuple, a ``mathutils.Vector`` or a numpy array).
+        It must lie within 60° of the vehicle's line.
     :return: One dict per wheel, in slot order: "part" (its object's name, or ``Name[i]`` for
         loose part i of an object), "center" (world [x, y, z]), "radius", "width" (metres),
         "axle" (unit, toward the vehicle's right) and "slot". Empty if there are no wheels.
@@ -323,12 +348,13 @@ def _wheels(value: object, given: Floats) -> list[_Wheel]:
         points: dict[str, Floats] = {}
         for key in ("center", "axle"):
             raw = entry.get(key)
-            if isinstance(raw, str | bytes) or not isinstance(raw, Sequence) or len(raw) != 3:
+            items = _three(raw)
+            if items is None:
                 raise ValueError(f"{where}['{key}'] must be 3 numbers, not {shown(raw)}")
-            for v in raw:
+            for v in items:
                 if not (real(v) and finite(v)):
                     raise ValueError(f"{where}['{key}'] must be 3 finite numbers, not {shown(raw)}")
-            points[key] = np.array([float(cast(float, v)) for v in raw])
+            points[key] = np.array([float(cast(float, v)) for v in items])
         size = float(np.linalg.norm(points["axle"]))
         if size <= 1e-9:
             raise ValueError(f"{where}['axle'] must be a direction, not zero")
@@ -363,7 +389,7 @@ def _hinge(door: bpy.types.Object, ahead: Floats, right: Floats, middle: float) 
 
 
 def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, doors: Sequence[bpy.types.Object] = (),
-        forward: Sequence[float] = (0.0, -1.0, 0.0), name: str | None = None,
+        forward: Sequence[float] | Vector | Floats = (0.0, -1.0, 0.0), name: str | None = None,
         part: str | None = None) -> bpy.types.Object:
     """
     Rig a vehicle for an engine's wheeled-vehicle setup: an armature with ``root`` on the ground
@@ -393,7 +419,7 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
     :raises TypeError: For ``body``, ``wheels`` or ``doors`` of the wrong kind.
     :raises ValueError: For an unknown name, no mesh, no wheels found (pass ``wheels=[]`` for a
         vehicle without), a wheel holding no loose part, bad wheel values, a door that is a wheel,
-        a bad ``forward``, ``name`` or ``part``. Nothing is changed then.
+        a part in Edit Mode, a bad ``forward``, ``name`` or ``part``. Nothing is changed then.
     """
     own_part = None if part is None else check_name(part)
     parts = _meshes(_objects(body, "body"))
@@ -402,6 +428,10 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
     if not any(len(cast(bpy.types.Mesh, obj.data).vertices) for obj in parts):
         raise ValueError(f"body holds only empty meshes: give the vehicle's mesh or parts, not {shown(body)}")
     gates = _objects(doors, "doors")
+    for obj in [*parts, *gates]:
+        if obj.mode == 'EDIT':
+            raise ValueError(f"body: {obj.name!r} is in Edit Mode, which would drop the weights rig gives its "
+                             f"mesh when it leaves: leave Edit Mode first")
     for door in gates:
         if door.type != 'MESH':
             raise ValueError(f"doors must be mesh objects, not {door.name!r} ({door.type})")
@@ -421,8 +451,9 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
     else:
         rolling = _wheels(wheels, given)
     for door in gates:
-        if any(wheel.holds(_world(door)) for wheel in rolling):
-            raise ValueError(f"doors holds {door.name!r}, which is a wheel")
+        inside = next((wheel for wheel in rolling if wheel.holds(_world(door))), None)
+        if inside is not None:
+            raise ValueError(f"doors: {door.name!r} is a wheel (it lies inside the {inside.slot} wheel), not a door")
     # Each object's vertices to their bones.
     names = {door.name: f"door_{i}" for i, door in enumerate(gates)}
     groups: dict[str, dict[str, list[int]]] = {}
@@ -456,13 +487,12 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
     root = ahead * middle[0] + right * middle[1] + _UP * low[2]
     turn = math.atan2(float(ahead[1]), float(ahead[0])) - math.atan2(float(given[1]), float(given[0]))
     placed = Matrix.Translation(root.tolist()) @ Matrix.Rotation(turn, 4, 'Z')
-    inverse = np.array(placed.inverted(), dtype=np.float64)
+    inverse = np.array(placed.inverted(), dtype=np.float64)  # the armature's own matrix, once it has one
 
     def local(point: Floats) -> Vector:
         return Vector((inverse[:3, :3] @ point + inverse[:3, 3]).tolist())
 
     length = max(0.25 * float(high[0] - low[0]), 0.1)
-    heading = Vector(given.tolist())
     wheel_only = {o.name for o in everything if groups[o.name] and all(n.startswith("wheel_") for n in groups[o.name])}
     rest = [o for o in everything if o.name not in names and o.name not in wheel_only]
 
@@ -487,21 +517,36 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
             collection.objects.link(armature)
             armature.parent = parent
             armature.matrix_world = placed
+            # Under a parent scaled unevenly and turned, ``placed`` would need a shear, which an
+            # object's location, rotation and scale cannot hold: the bones go where the matrix
+            # Blender keeps puts them.
+            outer = np.identity(4) if parent is None else np.array(parent.matrix_world, dtype=np.float64)
+            held = outer @ np.array(armature.matrix_parent_inverse, dtype=np.float64) @ np.array(
+                armature.matrix_basis, dtype=np.float64)
+            inverse = np.linalg.inv(held)
+            record["scale"] = abs(float(np.linalg.det(held[:3, :3]))) ** (1.0 / 3.0)
+            turn_back = inverse[:3, :3]
+            upward = Vector((turn_back @ _UP).tolist())
+            heading = Vector((turn_back @ ahead).tolist()) * length
+            own_forward = turn_back @ ahead
+            own_forward[2] = 0.0
+            record["forward"] = (own_forward / max(float(np.linalg.norm(own_forward)), 1e-12)).tolist()
             with _object_mode(), _editing(armature) as editing:
                 base = editing.edit_bones.new("root")
-                base.head, base.tail = Vector((0.0, 0.0, 0.0)), heading * length
-                base.align_roll(Vector((0.0, 0.0, 1.0)))
+                base.head = local(root)
+                base.tail = base.head + heading
+                base.align_roll(upward)
                 hull = editing.edit_bones.new("body")
                 centre = local(ahead * middle[0] + right * middle[1] + _UP * middle[2])
-                hull.head, hull.tail = centre, centre + heading * length
-                hull.align_roll(Vector((0.0, 0.0, 1.0)))
+                hull.head, hull.tail = centre, centre + heading
+                hull.align_roll(upward)
                 hull.parent = base
-                turn_back = np.array(placed.to_3x3().inverted(), dtype=np.float64)
                 for wheel in rolling:
                     bone = editing.edit_bones.new(f"wheel_{wheel.slot}")
                     head = local(wheel.center)
-                    bone.head, bone.tail = head, head + Vector((turn_back @ wheel.axle).tolist()) * max(wheel.radius, 0.05)
-                    bone.align_roll(Vector((0.0, 0.0, 1.0)))
+                    bone.head = head
+                    bone.tail = head + Vector((turn_back @ wheel.axle).tolist()) * max(wheel.radius, 0.05)
+                    bone.align_roll(upward)
                     bone.parent = base
                 for i, door in enumerate(gates):
                     bottom, top = _hinge(door, ahead, right, float(middle[1]))
@@ -641,6 +686,18 @@ def _record(armature: bpy.types.Object) -> tuple[Floats, list[tuple[str, float, 
     return ahead / size, wheels, cast(list[str], names)
 
 
+def _grown(armature: bpy.types.Object) -> float:
+    """How many times larger ``armature`` stands than when ``rig`` made it: the cube root of its
+    volume scale over the one its record kept (1 for a record from before one was kept)."""
+    loaded = cast(dict[str, object], json.loads(cast(str, armature[RECORD])))
+    kept = loaded.get("scale", 1.0)
+    if not (real(kept) and finite(kept)) or float(kept) <= 0.0:
+        raise ValueError(f"armature {armature.name!r} has a damaged vehicle.rig record (its scale): rig the "
+                         f"vehicle again")
+    now = abs(float(np.linalg.det(np.array(armature.matrix_world, dtype=np.float64)[:3, :3]))) ** (1.0 / 3.0)
+    return now / float(kept)
+
+
 @returns("wheelbase", "track_front", "track_rear", "wheel_radius", "wheel_width", "mass", "center_of_mass")
 def report(armature: bpy.types.Object, *, density: float = 150.0) -> dict[str, Any]:
     """
@@ -649,7 +706,9 @@ def report(armature: bpy.types.Object, *, density: float = 150.0) -> dict[str, A
     tracks (between the left and right wheels' centres, across), the wheels' mean radius and
     width, the mass (every part's volume times ``density``: each loose part measured from its own
     middle, so an open one, a body without an underside, weighs the same wherever it stands, if
-    less than closed) and the centre of mass. Write it next to the vehicle's export.
+    less than closed) and the centre of mass. Write it next to the vehicle's export. All are of
+    the vehicle as it stands: an armature scaled since ``rig`` scales the lengths with it (a
+    wheel's radius and width by the cube root of its volume scale) and the mass with the parts.
 
     :param armature: An armature ``rig`` made.
     :param density: Kilograms per cubic metre, over 0 (150 is a car's mass over its volume).
@@ -664,7 +723,6 @@ def report(armature: bpy.types.Object, *, density: float = 150.0) -> dict[str, A
         raise TypeError(f"armature must be an object, not {shown(armature)}")
     weight = number(density, "density", low=0.0, above=True)
     ahead, wheels, names = _record(armature)
-    right = np.cross(ahead, _UP)
     bones = cast(bpy.types.Armature, armature.data).bones
     heads: dict[str, Floats] = {}
     for slot, _radius, _width in wheels:
@@ -673,9 +731,17 @@ def report(armature: bpy.types.Object, *, density: float = 150.0) -> dict[str, A
             raise ValueError(f"armature {armature.name!r} has lost its bone 'wheel_{slot}': rig the vehicle again")
         heads[slot] = np.array(bone.head_local, dtype=np.float64)
     world = np.array(armature.matrix_world, dtype=np.float64)
-    if abs(float(np.linalg.det(world[:3, :3]))) <= 1e-12:
+    volume_scale = abs(float(np.linalg.det(world[:3, :3])))
+    if volume_scale <= 1e-12:
         raise ValueError(f"armature {armature.name!r} is scaled to nothing (its scale is "
                          f"{[round(s, 6) for s in armature.scale]}): its own space has no size")
+    # Lengths where the vehicle stands: the armature's forward and right, and its bones, in the world.
+    ahead = world[:3, :3] @ ahead
+    ahead /= float(np.linalg.norm(ahead))
+    right = np.cross(ahead, world[:3, :3] @ _UP)
+    right /= max(float(np.linalg.norm(right)), 1e-12)
+    heads = {slot: world[:3, :3] @ head + world[:3, 3] for slot, head in heads.items()}
+    scale = _grown(armature)
 
     def axle(letter: str) -> Floats | None:
         found = [heads[s] for s in (letter + "L", letter + "R") if s in heads]
@@ -700,8 +766,8 @@ def report(armature: bpy.types.Object, *, density: float = 150.0) -> dict[str, A
     inverse = np.linalg.inv(world)
     return {
         "wheelbase": wheelbase, "track_front": track("F"), "track_rear": track("R"),
-        "wheel_radius": float(np.mean([radius for _slot, radius, _width in wheels])) if wheels else 0.0,
-        "wheel_width": float(np.mean([width for _slot, _radius, width in wheels])) if wheels else 0.0,
+        "wheel_radius": scale * float(np.mean([radius for _slot, radius, _width in wheels])) if wheels else 0.0,
+        "wheel_width": scale * float(np.mean([width for _slot, _radius, width in wheels])) if wheels else 0.0,
         "mass": total * weight, "center_of_mass": (inverse[:3, :3] @ centre + inverse[:3, 3]).tolist(),
     }
 
@@ -733,7 +799,8 @@ def export_vehicle(armature: bpy.types.Object, filepath: str, *, target: str = "
     Positions are in the armature's own space (from its origin, where ``rig`` put the root bone on
     the ground under the vehicle's middle), converted as points: the space of the vehicle's
     skeletal mesh when it is exported standing at the origin. So the file is the same wherever the
-    vehicle stands.
+    vehicle stands; an armature scaled since ``rig`` scales its positions and lengths with it, as
+    ``report``'s.
 
     :param armature: An armature ``rig`` made.
     :param filepath: The ``.json`` file to write (its folder is made; a file there is replaced; on
@@ -766,6 +833,7 @@ def export_vehicle(armature: bpy.types.Object, filepath: str, *, target: str = "
     engine = to_engine(target)
     per_meter = float(EXPORT_SETTINGS[target]["per_meter"])
     bones = cast(bpy.types.Armature, armature.data).bones
+    grown = _grown(armature)
 
     def point(value: Sequence[float]) -> list[float]:
         return (engine @ np.array(value, dtype=np.float64)).tolist()
@@ -773,11 +841,13 @@ def export_vehicle(armature: bpy.types.Object, filepath: str, *, target: str = "
     result: dict[str, Any] = {
         "format": VEHICLE_FORMAT, "target": target, "units": {"per_meter": per_meter}, "armature": armature.name,
         "forward": ((engine / per_meter) @ ahead).tolist(),
-        "wheels": [{"slot": slot, "bone": f"wheel_{slot}", "position": point(bones[f"wheel_{slot}"].head_local[:]),
-                    "radius": radius * per_meter, "width": width * per_meter} for slot, radius, width in wheels],
+        "wheels": [{"slot": slot, "bone": f"wheel_{slot}",
+                    "position": point([grown * v for v in bones[f"wheel_{slot}"].head_local]),
+                    "radius": grown * radius * per_meter, "width": grown * width * per_meter}
+                   for slot, radius, width in wheels],
         "wheelbase": numbers["wheelbase"] * per_meter, "track_front": numbers["track_front"] * per_meter,
         "track_rear": numbers["track_rear"] * per_meter, "mass": numbers["mass"],
-        "center_of_mass": point(numbers["center_of_mass"]), "filepath": str(path),
+        "center_of_mass": point([grown * v for v in numbers["center_of_mass"]]), "filepath": str(path),
     }
     _write([(path, json.dumps(result, indent=2))])
     return result

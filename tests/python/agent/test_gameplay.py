@@ -505,5 +505,125 @@ class GameplayTest(unittest.TestCase):
                 np.testing.assert_allclose(tagged["max"], converted.max(axis=0), atol=1e-4 * scale)
 
 
+def octagon(name: str, radius: float, height: float, turn: float) -> bpy.types.Object:
+    """A closed regular octagonal block standing on the origin, turned ``turn`` degrees."""
+    outline = [(radius * math.cos(math.radians(turn + 45.0 * i)), radius * math.sin(math.radians(turn + 45.0 * i)))
+               for i in range(8)]
+    return solid(name, [(x, y, 0.0) for x, y in outline], [(x, y, height) for x, y in outline])
+
+
+class GameplayMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred gameplay minors (G43)."""
+
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = Path(tempfile.mkdtemp(prefix="agent_gameplay_test_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def test_tag_long_keys_and_nul_refused(self) -> None:
+        crate = box("Crate", (1.0, 1.0, 1.0))
+        gameplay.tag(crate, "COVER")
+        cases: list[dict[str, Any]] = [
+            {"k" * 64: 1}, {"\u00e9" * 32: 1}, {"spot": {"k" * 64: 1}}, {"name": "a\x00b"}, {"spot": {"a\x00": 1}},
+            {"a\x00": 1}, {"loot": ["coin", "g\x00m"]},
+        ]
+        for data in cases:
+            with self.subTest(keys=[len(k) for k in data]), self.assertRaisesRegex(ValueError, "data"):
+                gameplay.tag(crate, "COVER", **data)
+            self.assertEqual(crate["agent_gameplay"].to_dict(), {"kind": "COVER", "data": {}})
+        gameplay.tag(crate, "COVER", **{"k" * 63: 1}, spot={"j" * 63: 2})  # 63 bytes is the most
+        self.assertEqual(crate["agent_gameplay"].to_dict()["data"], {"k" * 63: 1, "spot": {"j" * 63: 2}})
+
+    def test_poles_measured_in_their_own_box(self) -> None:
+        # A thin plank turned 45° fits a 1 m box on the world's axes but is 1.3 m long: no pole. A
+        # 0.9 m square post turned 45° spans 1.27 m on the world's axes but is a pole.
+        floor = ground()
+        plank = box("Plank", (1.3, 0.1, 5.0), (10.0, 0.0, 0.0))
+        post = box("Post", (0.9, 0.9, 5.0), (-10.0, 0.0, 0.0))
+        for obj in (plank, post):
+            obj.rotation_euler = (0.0, 0.0, math.radians(45.0))
+        bpy.context.view_layer.update()
+        found = gameplay.grapple_points([plank, post, floor], spacing=4.0, seed=1)
+        tops = [point for point in found if point["normal"][2] > 0.99]
+        self.assertEqual(len(tops), 1, found)
+        np.testing.assert_allclose(tops[0]["position"], (-10.0, 0.0, 5.0), atol=1e-4)
+
+    def test_octagon_turns_are_no_corners(self) -> None:
+        # A regular octagon turns 45° exactly at each vertex: never a corner, whatever its float noise.
+        floor = ground()
+        for turn in (0.0, 7.0, 13.0, 22.5, 31.0):
+            with self.subTest(turn=turn):
+                block = octagon("Tower", 6.0, 10.0, turn)
+                vertices = np.array([v.co[:] for v in mesh_of(block).vertices], dtype=np.float64)
+                found = gameplay.grapple_points([block, floor], spacing=1.0, seed=1)
+                self.assertTrue(found)
+                positions = np.array([point["position"] for point in found])
+                gaps = np.linalg.norm(positions[:, None] - vertices[None], axis=2)
+                self.assertGreater(float(gaps.min()), 1e-3)
+                bpy.data.objects.remove(block)
+
+    def test_vault_at_the_top_of_its_heights(self) -> None:
+        # A wall 1.3 m tall, the highest vault, is one wherever it stands.
+        _ = ground()
+        _ = box("Wall", (4.0, 0.3, 1.3))
+        _ = solid("Deck", [(x, y, 0.0) for x, y in ((16.0, -4.0), (24.0, -4.0), (24.0, 4.0), (16.0, 4.0))],
+                       [(x, y, 0.7) for x, y in ((16.0, -4.0), (24.0, -4.0), (24.0, 4.0), (16.0, 4.0))])
+        _ = box("High", (4.0, 0.3, 1.3), (20.0, 0.0, 0.7))
+        found = gameplay.vaults([*bpy.data.objects])
+        self.assertEqual(sorted(v["object"] for v in found), ["High", "High", "Wall", "Wall"])
+        for vault in found:
+            self.assertAlmostEqual(vault["height"], 1.3, places=3)
+
+    def test_export_refuses_a_folder_and_numbers_json_cannot_hold(self) -> None:
+        floor = ground()
+        folder = self.folder / "level.json"
+        folder.mkdir()
+        with self.assertRaisesRegex(ValueError, "folder"):
+            _ = gameplay.export_gameplay([floor], str(folder))
+        trigger = bpy.data.objects.new("Trigger", None)
+        bpy.context.collection.objects.link(trigger)
+        gameplay.tag(trigger, "TRIGGER")
+        trigger.location = (math.nan, 0.0, 0.0)
+        bpy.context.view_layer.update()
+        path = self.folder / "nan.json"
+        with self.assertRaisesRegex(ValueError, "not finite"):
+            _ = gameplay.export_gameplay([floor, trigger], str(path))
+        self.assertFalse(path.exists())
+
+    def test_tags_in_placed_collections_export_per_placement(self) -> None:
+        floor = ground()
+        kit = bpy.data.collections.new("Kit")
+        door = box("Door", (1.0, 0.1, 2.0), (1.0, 0.0, 0.0), link=False)
+        kit.objects.link(door)
+        gameplay.tag(door, "INTERACTABLE", prompt="Open")
+        houses: list[bpy.types.Object] = []
+        for i, x in enumerate((10.0, 20.0)):
+            house = bpy.data.objects.new(f"House{i}", None)
+            house.instance_type = 'COLLECTION'
+            house.instance_collection = kit
+            house.location = (x, 0.0, 0.0)
+            bpy.context.collection.objects.link(house)
+            houses.append(house)
+        bpy.context.view_layer.update()
+        result = gameplay.export_gameplay([floor, *houses], str(self.folder / "kit.json"), target="GODOT")
+        self.assertEqual(sorted(t["object"] for t in result["tags"]), ["House0/Door", "House1/Door"])
+        engine = to_engine("GODOT")
+        for tagged in result["tags"]:
+            x = 10.0 if tagged["object"].startswith("House0") else 20.0
+            self.assertEqual((tagged["kind"], tagged["data"]), ("INTERACTABLE", {"prompt": "Open"}))
+            np.testing.assert_allclose(tagged["location"], engine @ np.array((x + 1.0, 0.0, 0.0)), atol=1e-4)
+
+    def test_export_without_a_mesh_gives_empty_lists(self) -> None:
+        trigger = bpy.data.objects.new("Trigger", None)
+        bpy.context.collection.objects.link(trigger)
+        gameplay.tag(trigger, "TRIGGER", event="ambush")
+        result = gameplay.export_gameplay([trigger], str(self.folder / "empty.json"))
+        self.assertEqual([result[key] for key in ("ledges", "vaults", "grapple_points", "climbable")], [[], [], [], []])
+        self.assertEqual([t["object"] for t in result["tags"]], ["Trigger"])
+
+
 if __name__ == "__main__":
     unittest.main()
