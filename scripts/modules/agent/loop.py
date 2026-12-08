@@ -631,7 +631,8 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
         # Only the attempt that raised is spent. Those applied before it were rolled back unjudged,
         # and one routed after it never ran: both stay to be tried (a melted part's sharpen_creases
         # raises; its bevel is not spent).
-        return _failed(state, flaw, steps, [steps[len(applied)]["attempt"]], f"failed: {type(error).__name__}: {error}")
+        return _failed(state, flaw, steps, [str(steps[len(applied)]["attempt"])],
+                       f"failed: {type(error).__name__}: {error}")
     try:
         after_gates = _gate(state)
         after = _close_ups(state, f"closeups_{tries}_after")

@@ -19,6 +19,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from agent import export, parts, polish, snapshot, toon
+from agent.polish import material as polish_material
 
 Floats = npt.NDArray[np.float64]
 
@@ -379,6 +380,39 @@ class PolishMaterialTest(unittest.TestCase):
             _ = polish.apply(bpy.data.objects["Box"], op, "lid")
         tree = bpy.data.materials["BoxMaterial"].node_tree
         assert tree is not None
+        self.assertEqual(len(tree.nodes), nodes)
+
+    def test_polish_node_names_whole_and_unique(self) -> None:
+        """Every polish node keeps the name it is given, whole: no two share one (Blender would add
+        ``.001``) and none passes Blender's 63 bytes (it would be cut), whatever the BSDF's name. A
+        material polished before the names were checked this way is found again, not polished twice."""
+        suffixes = ("mask", "gradient", "split", "wear", "tint", "ao colour", "ao", "value", "graded", "breakup")
+        for length in (15, 44, 60):  # the default name's; room for "tint" but not "ao colour"; room for neither
+            with self.subTest(length=length):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                box = lidded_box()
+                material = principled(box, (0.5, 0.5, 0.5, 1.0))
+                tree = material.node_tree
+                assert tree is not None
+                cast(Any, tree.nodes["Principled BSDF"]).name = "P" * length
+                _ = polish.apply(box, "edge_wear", "lid", amount=0.5)
+                made = [node for node in tree.nodes if node.label.startswith("agent_polish")]
+                self.assertEqual(len(made), len(suffixes))
+                for node in made:
+                    self.assertEqual(node.name, node.label)
+                    self.assertTrue(any(node.name.endswith(f" {suffix}") for suffix in suffixes), node.name)
+                self.assertEqual({s for node in made for s in suffixes if node.name.endswith(f" {s}")}, set(suffixes))
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        box = lidded_box()
+        material = principled(box, (0.5, 0.5, 0.5, 1.0))
+        tree = material.node_tree
+        assert tree is not None
+        bsdf = tree.nodes["Principled BSDF"]
+        bsdf.name = "P" * 44
+        insert = polish_material._insert  # pyright: ignore[reportPrivateUsage]  (a polish as an older build made it)
+        insert(tree, bsdf, f"agent_polish {bsdf.name}")
+        nodes = len(tree.nodes)
+        _ = polish.apply(box, "edge_wear", "lid", amount=0.5)
         self.assertEqual(len(tree.nodes), nodes)
 
     def test_masks_baked_when_missing(self) -> None:

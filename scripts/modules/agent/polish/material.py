@@ -188,13 +188,24 @@ def _feed(tree: bpy.types.NodeTree, socket: bpy.types.NodeSocket, target: bpy.ty
         cast(Any, target).default_value = cast(Any, socket).default_value
 
 
+#: The longest of the polish nodes' name suffixes (``_insert``'s).
+_LONGEST_SUFFIX = "ao colour"
+
+
 def _key(bsdf: bpy.types.Node) -> str:
-    """The prefix of the polish nodes' names for ``bsdf``: shortened (a digest of its name) when its
-    tint node's name would pass Blender's 63 bytes, so the nodes are found again."""
+    """The prefix of the polish nodes' names for ``bsdf``: shortened (a digest of its name) when
+    the longest of their names would pass Blender's 63 bytes, so each is kept whole."""
     key = f"{_NODE} {bsdf.name}"
-    if len(f"{key} tint".encode()) <= _NAME_BYTES:
+    if len(f"{key} {_LONGEST_SUFFIX}".encode()) <= _NAME_BYTES:
         return key
     return f"{_NODE} {hashlib.sha1(bsdf.name.encode()).hexdigest()[:16]}"
+
+
+def _tint_node(tree: bpy.types.NodeTree, bsdf: bpy.types.Node) -> bpy.types.Node | None:
+    """The tint node of ``bsdf``'s polish, if it has one: under ``_key``, or under the BSDF's own
+    name where an older build kept that whole name for a name with room only for ``tint``."""
+    found = tree.nodes.get(f"{_key(bsdf)} tint")
+    return found if found is not None else tree.nodes.get(f"{_NODE} {bsdf.name} tint")
 
 
 def _tint(tree: bpy.types.NodeTree, name: str, location: tuple[float, float]) -> bpy.types.Node:
@@ -256,7 +267,7 @@ def _insert(tree: bpy.types.NodeTree, bsdf: bpy.types.Node, key: str) -> None:
     multiplier = new("ShaderNodeMath", "value", 600.0, -550.0, operation='ADD')
     _ = links.new(_output(gradient, "Fac"), multiplier.inputs[0])
     cast(Any, multiplier.inputs[1]).default_value = 1.0
-    graded = new("ShaderNodeVectorMath", "gradient", 1000.0, 0.0, operation='SCALE')
+    graded = new("ShaderNodeVectorMath", "graded", 1000.0, 0.0, operation='SCALE')
     _ = links.new(_output(occluded, "Result_Color"), _input(graded, "Vector"))
     _ = links.new(multiplier.outputs[0], _input(graded, "Scale"))
     _ = links.new(_output(graded, "Vector"), base)
@@ -273,10 +284,9 @@ def _show_principled(material: bpy.types.Material) -> None:
     if tree is None:
         return
     for bsdf in [node for node in tree.nodes if node.bl_idname == "ShaderNodeBsdfPrincipled"]:
-        key = _key(bsdf)
-        found = tree.nodes.get(f"{key} tint")
+        found = _tint_node(tree, bsdf)
         if found is None:
-            _insert(tree, bsdf, key)
+            _insert(tree, bsdf, _key(bsdf))
         elif found.bl_idname != "ShaderNodeAttribute":  # an earlier polish's one colour for every object
             _retint(material, tree, found)
 

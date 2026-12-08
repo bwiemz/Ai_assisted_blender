@@ -300,6 +300,43 @@ class CritiqueTest(unittest.TestCase):
             _ = critique.pair(a, b, "Which?", out_dir=str(self.folder / "made" / "pair"))
         self.assertFalse((self.folder / "made").exists())
 
+    def test_failed_packet_or_pair_in_a_used_folder(self) -> None:
+        """In a folder an earlier packet or pair used, a failure leaves the earlier one whole, both
+        before the call writes anything and after it has begun (a new sheet beside the earlier
+        record would not be the sheet that record names)."""
+        obj = asset()
+        out = self.folder / "again"
+        first = critique.packet([obj], questions=["topology"], out_dir=str(out), size=64)
+        held = {path.name: path.read_bytes() for path in out.iterdir()}
+        with mock.patch.object(critique, "draw_sheet", side_effect=RuntimeError("no GPU")), \
+                self.assertRaisesRegex(RuntimeError, "GPU"):
+            _ = critique.packet([obj], questions=["topology"], out_dir=str(out), size=64)
+        self.assertEqual({path.name: path.read_bytes() for path in out.iterdir()}, held)
+        _ = critique.submit(first, {"answers": {"topology": "yes"}, "critique": []})  # still answerable
+        held = {path.name: path.read_bytes() for path in out.iterdir()}  # the rows' ids recorded in it
+        with mock.patch.object(critique, "_write_json", side_effect=OSError("disk full")), \
+                self.assertRaisesRegex(OSError, "disk"):
+            _ = critique.packet([obj], questions=["topology"], out_dir=str(out), size=64)
+        self.assertEqual({path.name: path.read_bytes() for path in out.iterdir()}, held)
+        a, b = self.picture("a.png"), self.picture("b.png", (0.2, 0.7, 0.2))
+        pairs = self.folder / "pairs"
+        _ = critique.pair(a, b, "Which?", out_dir=str(pairs))
+        held = {path.name: path.read_bytes() for path in pairs.iterdir()}
+        written = image.write  # what critique writes its pictures with
+        calls = {"n": 0}
+
+        def second_fails(*args: Any, **kwargs: Any) -> Any:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("disk full")
+            return written(*args, **kwargs)
+
+        with mock.patch.object(critique, "write_image", side_effect=second_fails), \
+                self.assertRaisesRegex(OSError, "disk"):
+            _ = critique.pair(a, b, "Which?", out_dir=str(pairs))
+        self.assertEqual({path.name: path.read_bytes() for path in pairs.iterdir()}, held)
+        self.assertEqual(calls["n"], 2)
+
     def test_resubmitted_packet_replaces_its_rows(self) -> None:
         """Answering a packet again replaces its rows; another packet of the asset keeps its own (D22)."""
         obj = asset()

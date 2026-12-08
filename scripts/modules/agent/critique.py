@@ -268,16 +268,33 @@ def _new_folders(target: Path) -> Path | None:
 
 
 @contextlib.contextmanager
-def _made(target: Path) -> Generator[None]:
-    """Make ``target`` (with its parents); a failure in the block removes the folders it made."""
+def _made(target: Path, files: Sequence[str]) -> Generator[None]:
+    """
+    Make ``target`` (with its parents), where the block writes ``files``. A failure in the block
+    leaves the folders as they were: it removes the folders it made, and in a folder that was
+    there it removes what the block wrote of ``files`` and puts back those an earlier call wrote
+    (set aside meanwhile).
+    """
     top = _new_folders(target)
     target.mkdir(parents=True, exist_ok=True)
+    aside: list[tuple[Path, Path]] = []
     try:
+        for name in files:
+            if (target / name).exists():
+                aside.append((target / name, target / f".{name}.{uuid.uuid4().hex[:8]}.aside"))
+                os.replace(*aside[-1])
         yield
     except BaseException:
         if top is not None:
             shutil.rmtree(top, ignore_errors=True)
+        else:
+            for name in files:
+                (target / name).unlink(missing_ok=True)
+            for path, spare in aside:
+                os.replace(spare, path)
         raise
+    for _path, spare in aside:
+        spare.unlink(missing_ok=True)
 
 
 def _write_json(path: Path, record: Mapping[str, Any]) -> None:
@@ -422,7 +439,7 @@ def packet(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *
     asset = asset_id or asset_of(given)
     listed = [{"id": q.id, "text": q.text, "defect": q.defect, "panels": tied} for q, tied in asked]
     path = target / "packet.json"
-    with _made(target):  # a sheet that cannot be drawn or written leaves no folder
+    with _made(target, ("sheet.png", path.name)):  # a sheet that cannot be drawn or written changes no file
         drawn = draw_sheet(panels, size=cell, filepath=str(target / "sheet.png"))
         sheet = {"path": str(drawn["filepath"]), "width": drawn["width"], "height": drawn["height"],
                  "panels": list(drawn["panels"])}
@@ -623,7 +640,7 @@ def pair(a: str, b: str, question: str, *, out_dir: str | None = None) -> dict[s
               for order, left, right in (("AB", first, second), ("BA", second, first))]
     path = target / "pair.json"
     packets: list[dict[str, Any]] = []
-    with _made(target):  # pictures that cannot be written leave no folder
+    with _made(target, ("AB.png", "BA.png", path.name)):  # pictures that cannot be written change no file
         for order, left, right, side_by_side in orders:
             written = write_image(target / f"{order}.png", side_by_side, origin="TOP")
             packets.append({"order": order, "left": left, "right": right, "image": str(written),
