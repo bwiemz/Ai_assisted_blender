@@ -13,6 +13,17 @@ each, counted as floors), ``corner`` (how ``building.mass`` dresses a building's
   floors 3.6 m; quoins at the corners.
 - ``MODERN``: a glazed ground floor under a sign band; upper floors of curtain wall, mullions
   every 1.5 m above a spandrel; a parapet with a coping; floors 3.4 m; a pilaster at each corner.
+- ``EAST_ASIAN``: bays between timber posts on stone bases, lattice windows, a door every other
+  bay on the ground floor; a tiled eave over every floor; floors 3.3 m; a pilaster at each
+  corner.
+- ``GOTHIC``: bays between buttresses, tracery windows in pointed arches, a pointed-arch door in
+  the ground floor's second bay of every three; a string course per floor; floors 4 m; quoins at
+  the corners.
+- ``INDUSTRIAL``: bays between brick piers, steel-framed windows of many panes, roller doors in
+  every other ground-floor bay under a string course; a parapet with a coping; floors 4 m; a
+  pilaster at each corner.
+
+The three later styles give every bay its part in turn, so the seed does not change them.
 
 A custom style is a dict of the same keys: ``start`` and ``rules`` are needed, the others
 optional (``corner`` defaults to ``PILLAR``, ``name`` to ``custom``).
@@ -100,8 +111,130 @@ _MODERN: dict[str, Any] = {
     },
 }
 
+_EAST_ASIAN: dict[str, Any] = {
+    "start": "facade",
+    "floor_height": 3.3,
+    "floor_rules": ["ground", "upper_floor"],
+    "corner": "PILLAR",
+    "rules": {
+        "facade": {"split": "Y", "parts": [{"size": "3.3m", "rule": "ground"}, {"size": "~3.3m", "rule": "upper_floor"}]},
+        "ground": {"split": "Y", "parts": [{"size": "1r", "rule": "ground_bays"}, {"size": "0.6m", "rule": "EAVE"}]},
+        "ground_bays": {"split": "X", "parts": [{"size": "~3m", "rule": ["lattice_bay", "door_bay"]},
+                                                {"size": "0.25m", "rule": "POST"}]},
+        "lattice_bay": {"split": "X", "parts": [
+            {"size": "0.25m", "rule": "POST"},
+            {"size": "1r", "rule": "WALL"},
+            {"size": "1.6m", "rule": "ground_window"},
+            {"size": "1r", "rule": "WALL"}]},
+        "ground_window": {"split": "Y", "parts": [
+            {"size": "0.7m", "rule": "WALL"},
+            {"size": "1.6m", "rule": "LATTICE_WINDOW"},
+            {"size": "1r", "rule": "WALL"}]},
+        "door_bay": {"split": "X", "parts": [
+            {"size": "0.25m", "rule": "POST"},
+            {"size": "1r", "rule": "WALL"},
+            {"size": "1.4m", "rule": "door_column"},
+            {"size": "1r", "rule": "WALL"}]},
+        "door_column": {"split": "Y", "parts": [{"size": "2.5m", "rule": "DOOR"}, {"size": "1r", "rule": "WALL"}]},
+        "upper_floor": {"split": "Y", "parts": [{"size": "1r", "rule": "upper_bays"}, {"size": "0.6m", "rule": "EAVE"}]},
+        "upper_bays": {"split": "X", "parts": [{"size": "~3m", "rule": "window_bay"}, {"size": "0.25m", "rule": "POST"}]},
+        "window_bay": {"split": "X", "parts": [
+            {"size": "0.25m", "rule": "POST"},
+            {"size": "1r", "rule": "WALL"},
+            {"size": "1.6m", "rule": "upper_window"},
+            {"size": "1r", "rule": "WALL"}]},
+        "upper_window": {"split": "Y", "parts": [
+            {"size": "0.8m", "rule": "WALL"},
+            {"size": "1.3m", "rule": "LATTICE_WINDOW"},
+            {"size": "1r", "rule": "WALL"}]},
+    },
+}
+
+_GOTHIC: dict[str, Any] = {
+    "start": "facade",
+    "floor_height": 4.0,
+    "floor_rules": ["ground", "upper_floor"],
+    "corner": "QUOINS",
+    "rules": {
+        "facade": {"split": "Y", "parts": [{"size": "4.0m", "rule": "ground"}, {"size": "~4.0m", "rule": "upper_floor"}]},
+        "ground": {"split": "Y", "parts": [{"size": "1r", "rule": "ground_bays"}, {"size": "0.3m", "rule": "CORNICE"}]},
+        "ground_bays": {"split": "X", "parts": [{"size": "~3.2m", "rule": ["window_bay", "door_bay", "window_bay"]},
+                                                {"size": "0.5m", "rule": "BUTTRESS"}]},
+        "window_bay": {"split": "X", "parts": [
+            {"size": "0.5m", "rule": "BUTTRESS"},
+            {"size": "1r", "rule": "WALL"},
+            {"size": "1.4m", "rule": "ground_window"},
+            {"size": "1r", "rule": "WALL"}]},
+        "ground_window": {"split": "Y", "parts": [
+            {"size": "0.9m", "rule": "WALL"},
+            {"size": "2.4m", "rule": "TRACERY_WINDOW"},
+            {"size": "1r", "rule": "WALL"}]},
+        "door_bay": {"split": "X", "parts": [
+            {"size": "0.5m", "rule": "BUTTRESS"},
+            {"size": "1r", "rule": "WALL"},
+            {"size": "1.8m", "rule": "door_column"},
+            {"size": "1r", "rule": "WALL"}]},
+        "door_column": {"split": "Y", "parts": [{"size": "3.4m", "rule": "POINTED_DOOR"}, {"size": "1r", "rule": "WALL"}]},
+        "upper_floor": {"split": "Y", "parts": [{"size": "1r", "rule": "upper_bays"}, {"size": "0.3m", "rule": "CORNICE"}]},
+        "upper_bays": {"split": "X", "parts": [{"size": "~3.2m", "rule": "upper_bay"},
+                                               {"size": "0.5m", "rule": "BUTTRESS"}]},
+        "upper_bay": {"split": "X", "parts": [
+            {"size": "0.5m", "rule": "BUTTRESS"},
+            {"size": "1r", "rule": "WALL"},
+            {"size": "1.4m", "rule": "upper_window"},
+            {"size": "1r", "rule": "WALL"}]},
+        "upper_window": {"split": "Y", "parts": [
+            {"size": "0.6m", "rule": "WALL"},
+            {"size": "2.4m", "rule": "TRACERY_WINDOW"},
+            {"size": "1r", "rule": "WALL"}]},
+    },
+}
+
+_INDUSTRIAL: dict[str, Any] = {
+    "start": "facade",
+    "floor_height": 4.0,
+    "floor_rules": ["ground", "upper_floor"],
+    "corner": "PILLAR",
+    "rules": {
+        "facade": {"split": "Y", "parts": [
+            {"size": "4.0m", "rule": "ground"},
+            {"size": "~4.0m", "rule": "upper_floor"},
+            {"size": "0.8m", "rule": "parapet"}]},
+        "ground": {"split": "Y", "parts": [{"size": "1r", "rule": "ground_bays"}, {"size": "0.3m", "rule": "CORNICE"}]},
+        "ground_bays": {"split": "X", "parts": [{"size": "~3.6m", "rule": ["window_bay", "door_bay"]},
+                                                {"size": "0.5m", "rule": "PIER"}]},
+        "window_bay": {"split": "X", "parts": [
+            {"size": "0.5m", "rule": "PIER"},
+            {"size": "1r", "rule": "WALL"},
+            {"size": "2.4m", "rule": "ground_window"},
+            {"size": "1r", "rule": "WALL"}]},
+        "ground_window": {"split": "Y", "parts": [
+            {"size": "1.0m", "rule": "WALL"},
+            {"size": "2.2m", "rule": "STEEL_WINDOW"},
+            {"size": "1r", "rule": "WALL"}]},
+        "door_bay": {"split": "X", "parts": [
+            {"size": "0.5m", "rule": "PIER"},
+            {"size": "0.2m", "rule": "WALL"},
+            {"size": "1r", "rule": "door_column"},
+            {"size": "0.2m", "rule": "WALL"}]},
+        "door_column": {"split": "Y", "parts": [{"size": "3.3m", "rule": "ROLLER_DOOR"}, {"size": "1r", "rule": "WALL"}]},
+        "upper_floor": {"split": "X", "parts": [{"size": "~3.6m", "rule": "upper_bay"}, {"size": "0.5m", "rule": "PIER"}]},
+        "upper_bay": {"split": "X", "parts": [
+            {"size": "0.5m", "rule": "PIER"},
+            {"size": "1r", "rule": "WALL"},
+            {"size": "2.4m", "rule": "upper_window"},
+            {"size": "1r", "rule": "WALL"}]},
+        "upper_window": {"split": "Y", "parts": [
+            {"size": "0.9m", "rule": "WALL"},
+            {"size": "2.4m", "rule": "STEEL_WINDOW"},
+            {"size": "1r", "rule": "WALL"}]},
+        "parapet": {"split": "Y", "parts": [{"size": "1r", "rule": "WALL"}, {"size": "0.15m", "rule": "CORNICE"}]},
+    },
+}
+
 #: The built-in facade styles, by name.
-STYLES: dict[str, dict[str, Any]] = {"VICTORIAN": _VICTORIAN, "MODERN": _MODERN}
+STYLES: dict[str, dict[str, Any]] = {"VICTORIAN": _VICTORIAN, "MODERN": _MODERN, "EAST_ASIAN": _EAST_ASIAN,
+                                     "GOTHIC": _GOTHIC, "INDUSTRIAL": _INDUSTRIAL}
 
 
 @dataclass(frozen=True)

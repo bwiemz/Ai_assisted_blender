@@ -2,7 +2,9 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+# (NewStylesTest's tmp and old are set in setUp, as unittest does)
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# pyright: reportUninitializedInstanceVariable=false
 
 """Facades: ``agent.building``'s split grammar, its styles and the facade meshes built from them."""
 
@@ -10,15 +12,18 @@ import hashlib
 import importlib
 import json
 import math
+import os
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from typing import Any, override
 from unittest import mock
 
 import bpy
 import numpy as np
 import numpy.typing as npt
-from agent import building
+from agent import building, gate, parts
 from agent.building import grammar
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -91,6 +96,23 @@ def face_ints(mesh: bpy.types.Mesh, name: str) -> Ints:
 
 RECT = [(0.0, 0.0), (10.0, 0.0), (10.0, 8.0), (0.0, 8.0)]
 L_SHAPE = [(0.0, 0.0), (12.0, 0.0), (12.0, 6.0), (6.0, 6.0), (6.0, 12.0), (0.0, 12.0)]
+
+
+def floor_cells(cells: list[dict[str, Any]], floor_rules: list[str]) -> dict[str, list[str]]:
+    """The terminals of each floor, by the path of the floor rule's application (as the record's
+    ``floors`` counts them)."""
+    found: dict[str, list[str]] = {}
+    for cell in cells:
+        steps = str(cell["path"]).split("/")
+        for k, step in enumerate(steps):
+            if step.split("#")[0] in floor_rules:
+                found.setdefault("/".join(steps[:k + 1]), []).append(str(cell["rule"]))
+                break
+    return found
+
+
+#: The styles Task 167 adds.
+NEW_STYLES = ("EAST_ASIAN", "GOTHIC", "INDUSTRIAL")
 
 
 def mesh_hash(obj: bpy.types.Object) -> str:
@@ -194,7 +216,8 @@ class FacadeTest(unittest.TestCase):
         self.assertEqual(len(bpy.data.materials), len(building.SLOTS))  # made once, shared
 
     def test_bounds(self) -> None:
-        for style, width, height in (("VICTORIAN", 12.0, 14.4), ("MODERN", 10.0, 11.2)):
+        for style, width, height in (("VICTORIAN", 12.0, 14.4), ("MODERN", 10.0, 11.2), ("EAST_ASIAN", 12.0, 15.0),
+                                     ("GOTHIC", 12.0, 15.0), ("INDUSTRIAL", 12.0, 15.0)):
             with self.subTest(style=style):
                 co = co_of(mesh_of(building.facade(width, height, style=style)))
                 low, high = co.min(axis=0), co.max(axis=0)
@@ -222,11 +245,21 @@ class FacadeTest(unittest.TestCase):
             {"size": "1r", "rule": "WALL", "args": {"rusticated": True}}]}}}
         with self.assertRaisesRegex(ValueError, "col/WALL"):  # 13,000 courses
             building.facade(2.0, 4000.0, style=tall)
+        for terminal, args, width, height in (("LATTICE_WINDOW", {"lattice": 0.06}, 1000.0, 3.0),  # 16,600 bars
+                                              ("STEEL_WINDOW", {"pane": 0.06}, 1000.0, 3.0),
+                                              ("EAVE", {"tiles": 0.06}, 1000.0, 0.6),  # 16,600 tile rows
+                                              ("ROLLER_DOOR", {}, 2.0, 4000.0),  # 40,000 slats
+                                              ("PIER", {}, 1.0, 4000.0)):  # 13,000 courses
+            with self.subTest(terminal=terminal):
+                one = {"start": "row", "rules": {"row": {"split": "X", "parts": [
+                    {"size": "1r", "rule": terminal, "args": args}]}}}
+                with self.assertRaisesRegex(ValueError, f"row/{terminal}"):
+                    building.facade(width, height, style=one)
 
     def test_facade_errors(self) -> None:
         counts = (len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials))
-        with self.assertRaisesRegex(ValueError, "GOTHIC"):
-            building.facade(10.0, 10.0, style="GOTHIC")
+        with self.assertRaisesRegex(ValueError, "BAROQUE"):
+            building.facade(10.0, 10.0, style="BAROQUE")
         with self.assertRaisesRegex(TypeError, "width"):
             building.facade("10", 10.0)  # pyright: ignore[reportArgumentType] (MCP callers send any JSON type)
         with self.assertRaisesRegex(ValueError, "height"):
@@ -239,7 +272,86 @@ class FacadeTest(unittest.TestCase):
             {"size": "1r", "rule": "WALL"}, {"size": "0.1m", "rule": "ARCH_WINDOW"}]}}}
         with self.assertRaisesRegex(ValueError, "row/ARCH_WINDOW"):  # too small: refused, not a broken mesh
             building.facade(4.0, 0.12, style=tiny)
+        for terminal in ("TRACERY_WINDOW", "POINTED_DOOR", "LATTICE_WINDOW", "STEEL_WINDOW", "EAVE", "ROLLER_DOOR"):
+            small = {"start": "row", "rules": {"row": {"split": "X", "parts": [
+                {"size": "1r", "rule": "WALL"}, {"size": "0.1m", "rule": terminal}]}}}
+            with self.subTest(terminal=terminal), self.assertRaisesRegex(ValueError, f"row/{terminal}"):
+                building.facade(4.0, 0.12, style=small)
+        typed = {"start": "row", "rules": {"row": {"split": "X", "parts": [
+            {"size": "1r", "rule": "LATTICE_WINDOW", "args": {"lattice": "fine"}}]}}}
+        with self.assertRaisesRegex(TypeError, "row/LATTICE_WINDOW.*lattice"):
+            building.facade(2.0, 3.0, style=typed)
         self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials)), counts)
+
+
+class NewStylesTest(unittest.TestCase):
+    tmp: tempfile.TemporaryDirectory[str]
+    old: str | None
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old = os.environ.get("BLENDER_AGENT_LABELS")
+        os.environ["BLENDER_AGENT_LABELS"] = str(Path(self.tmp.name) / "labels")
+
+    @override
+    def tearDown(self) -> None:
+        if self.old is None:
+            os.environ.pop("BLENDER_AGENT_LABELS", None)
+        else:
+            os.environ["BLENDER_AGENT_LABELS"] = self.old
+        self.tmp.cleanup()
+
+    def test_new_styles(self) -> None:
+        """EAST_ASIAN, GOTHIC and INDUSTRIAL each build at 12 x 15 m with glazing on every floor. As
+        a 12 x 15 m building of four floors under a gable, each passes Gate 1 (T2 building) but for
+        ``manifold``, which every facade style fails by construction (its facades are open shells,
+        Task 141), and its doors let a character through."""
+        footprint = [(0.0, 0.0), (12.0, 0.0), (12.0, 15.0), (0.0, 15.0)]
+        for style in NEW_STYLES:
+            with self.subTest(style=style):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                found = record(building.facade(12.0, 15.0, style=style))
+                self.assertEqual(found["style"], style)
+                floors = floor_cells(found["cells"], building.STYLES[style]["floor_rules"])
+                self.assertEqual(len(floors), found["floors"])
+                self.assertGreaterEqual(found["floors"], 3)
+                for path, rules in floors.items():
+                    self.assertTrue(set(rules) & set(building.GLAZED), (path, rules))
+                made = building.mass(footprint, floors=4, style=style, roof="GABLE", name=style)
+                result = gate.check(list(made.objects), "T2", "building", record=False)
+                failed = [(c["name"], c["view"], c["value"]) for c in result["checks"]
+                          if c["passed"] is False and c["name"] != "manifold"]
+                self.assertEqual(failed, [])
+                doors = [c for c in result["checks"] if c["name"] == "size" and c["region"] == "door"]
+                self.assertTrue(doors)
+                self.assertTrue(all(c["passed"] is True for c in doors), doors)
+
+    def test_style_parts(self) -> None:
+        """Each new style's floors carry its pieces, and each stamps its own parts: EAST_ASIAN a
+        tiled eave per floor and timber posts, GOTHIC buttresses, tracery windows and a pointed
+        door, INDUSTRIAL brick piers, steel windows and roller doors (doors, by the gate)."""
+        per_floor = {"EAST_ASIAN": {"EAVE", "POST", "LATTICE_WINDOW"},
+                     "GOTHIC": {"BUTTRESS", "TRACERY_WINDOW"},
+                     "INDUSTRIAL": {"PIER", "STEEL_WINDOW"}}
+        on_ground = {"EAST_ASIAN": "DOOR", "GOTHIC": "POINTED_DOOR", "INDUSTRIAL": "ROLLER_DOOR"}
+        named = {"EAST_ASIAN": {"eave", "post", "window", "door", "wall"},
+                 "GOTHIC": {"buttress", "window", "door", "cornice", "wall"},
+                 "INDUSTRIAL": {"pier", "window", "door", "cornice", "wall"}}
+        for style in NEW_STYLES:
+            with self.subTest(style=style):
+                obj = building.facade(12.0, 15.0, style=style, name=style)
+                found = record(obj)
+                floors = floor_cells(found["cells"], building.STYLES[style]["floor_rules"])
+                for path, rules in floors.items():
+                    self.assertLessEqual(per_floor[style], set(rules), path)
+                ground = [rules for path, rules in floors.items() if path.split("/")[-1].startswith("ground")]
+                self.assertEqual(len(ground), 1)
+                self.assertIn(on_ground[style], ground[0])
+                self.assertLessEqual(named[style], {p["name"] for p in parts.summary(obj)["parts"]})
+        east = building.facade(12.0, 15.0, style="EAST_ASIAN", name="East")
+        self.assertIn("eave", {p["name"] for p in parts.summary(east)["parts"]})
 
 
 class MassTest(unittest.TestCase):

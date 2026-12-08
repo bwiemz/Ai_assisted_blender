@@ -31,7 +31,8 @@ from ._plan import footprint as outline_of
 from .facade import CELL_ATTRIBUTE, RECORD
 
 #: The terminals whose glass gets an interior card.
-GLAZED: tuple[str, ...] = ("WINDOW", "ARCH_WINDOW", "BAY_WINDOW", "SHOPFRONT", "CURTAIN_WALL")
+GLAZED: tuple[str, ...] = ("WINDOW", "ARCH_WINDOW", "BAY_WINDOW", "SHOPFRONT", "CURTAIN_WALL", "LATTICE_WINDOW",
+                           "TRACERY_WINDOW", "STEEL_WINDOW")
 #: The cards' face int attribute: each card's cell in the interior atlas.
 CARD_ATTRIBUTE = "room_cell"
 #: The custom property on the cards' object: their depth, atlas size, seed and each card's facade and cell (JSON).

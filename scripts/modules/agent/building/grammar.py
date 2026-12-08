@@ -45,7 +45,8 @@ from ..schema import suggest
 
 #: The parts a grammar ends in, each a mesh piece ``building.facade`` builds.
 TERMINALS: tuple[str, ...] = ("WALL", "WINDOW", "DOOR", "ARCH_WINDOW", "BAY_WINDOW", "CORNICE", "BALCONY",
-                              "SHOPFRONT", "PILLAR", "SIGN", "CURTAIN_WALL")
+                              "SHOPFRONT", "PILLAR", "SIGN", "CURTAIN_WALL", "EAVE", "LATTICE_WINDOW", "POST",
+                              "TRACERY_WINDOW", "POINTED_DOOR", "BUTTRESS", "PIER", "STEEL_WINDOW", "ROLLER_DOOR")
 #: The ways a rule splits: across the width (X) or up the height (Y).
 SPLITS: tuple[str, ...] = ("X", "Y")
 

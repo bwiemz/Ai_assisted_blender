@@ -73,7 +73,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `eyes` | Anime eyes: an eye texture (iris, pupil, limbal ring, lid shadow, highlights), eye surfaces that close a head's eye holes, gaze, and highlight cards |
 | `expressions` | Expressions drawn as textures: eye expression cells in an atlas the toon material shows one at a time, and overlays a shape key brings on (blush, gloom lines, a sweat drop, an anger mark, tears) |
 | `kit` | Modular building kits made to one grid: walls, openings, floors, stairs and pillars with their pivots and world-aligned UVs, checked against the grid and assembled cell by cell |
-| `building` | Facades from a split grammar in a style (VICTORIAN, MODERN or your own), whole buildings on a footprint with interior cards behind their windows, and floor plans of rooms and doors |
+| `building` | Facades from a split grammar in a style (VICTORIAN, MODERN, EAST_ASIAN, GOTHIC, INDUSTRIAL or your own), whole buildings on a footprint with interior cards behind their windows, and floor plans of rooms and doors |
 | `city` | Road networks (a grid, rings and spokes, or an organic grid), blocks and lots, terrain levelled for the roads, road, sidewalk and marking meshes, street furniture, bridges and railways, and a building on every lot |
 | `dressing` | Set dressing: where props can go (table tops, along walls, corners, walls at hand height, ceilings), props placed there by rules without overlaps, and moss, dirt, wet and snow masks |
 | `decals` | Decal pictures (grime, cracks, puddles, posters, graffiti), decals projected onto a mesh, and decals scattered by rules (convex edges, wall bases, walls, ground) |
@@ -433,7 +433,8 @@ Add-ons and extensions installed into the stock config do not come across with i
   sheet faces the way its input order turns it (see `loft` and `sweep`).
 - **The TOON view has no anti-aliasing.** `toon.shade` (and `agent_toon_snapshot`) shades one
   sample per pixel, so edges step. Render it larger and scale down when edges matter.
-- **Facades come in two styles**, VICTORIAN and MODERN, plus styles you write yourself.
+- **Facades come in five styles**, VICTORIAN, MODERN, EAST_ASIAN, GOTHIC and INDUSTRIAL, plus styles you write
+  yourself.
   **Organic road networks** are grids with their crossings moved, not grown street patterns.
 - **A palette read off concept art takes the backdrop as a colour.** `style.palette_from_images` reads
   every opaque pixel; mask the background first. On Lyra's concept it was 73 % of the picture.
