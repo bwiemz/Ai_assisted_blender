@@ -246,6 +246,11 @@ class HeroFitTest(unittest.TestCase):
         self.assertEqual(dict(sliders.get(self.obj)), before)
 
 
+def held(*values: float) -> tuple[float, ...]:
+    """``values`` as a float32 channel holds them."""
+    return tuple(float(np.float32(value)) for value in values)
+
+
 class HeroMeasureTest(unittest.TestCase):
     """The base character's measurements."""
 
@@ -323,6 +328,30 @@ class HeroMeasureTest(unittest.TestCase):
         for key, value in found.items():
             self.assertAlmostEqual(turned[key], value, delta=1e-4, msg=key)
         self.assertEqual(hero.measure(self.obj), found)
+
+    def test_measure_gives_the_pose_back_as_it_was_written(self) -> None:
+        """Measuring at rest gives each bone back its own values, not an equivalent rotation: an Euler
+        angle past pi stays past pi, a quaternion with w below 0 keeps its sign (Task 183 review)."""
+        rig = next(m.object for m in self.obj.modifiers if isinstance(m, bpy.types.ArmatureModifier))
+        assert rig is not None and rig.pose is not None
+        turned, spun = rig.pose.bones["lowerarm_r"], rig.pose.bones["upperarm_l"]
+        modes = (turned.rotation_mode, spun.rotation_mode)
+        try:
+            turned.rotation_mode, spun.rotation_mode = 'XYZ', 'QUATERNION'
+            turned.rotation_euler = (0.0, 3.5, 0.0)
+            spun.rotation_quaternion = (-0.8, 0.6, 0.0, 0.0)
+            spun.location = (0.01, 0.0, 0.0)
+            bpy.context.view_layer.update()
+            _ = hero.measure(self.obj)
+            self.assertEqual(turned.rotation_euler[:], held(0.0, 3.5, 0.0))
+            self.assertEqual(spun.rotation_quaternion[:], held(-0.8, 0.6, 0.0, 0.0))
+            self.assertEqual(spun.location[:], held(0.01, 0.0, 0.0))
+        finally:
+            turned.rotation_euler = (0.0, 0.0, 0.0)
+            spun.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+            spun.location = (0.0, 0.0, 0.0)
+            turned.rotation_mode, spun.rotation_mode = modes
+            bpy.context.view_layer.update()
 
     def test_arm_sliders_leave_the_girths(self) -> None:
         """The girths are taken without the arms: the arm sliders leave the waist and hip alone, and

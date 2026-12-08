@@ -167,11 +167,18 @@ def _girth(co: Floats, edges: Ints, height: float) -> float:
     return _hull_perimeter(np.concatenate([cut, co[on, :2]]))
 
 
+#: A pose bone's own transform, as its channels hold it, cleared: (channel, its rest value).
+_REST_CHANNELS: tuple[tuple[str, tuple[float, ...]], ...] = (
+    ("location", (0.0, 0.0, 0.0)), ("rotation_quaternion", (1.0, 0.0, 0.0, 0.0)),
+    ("rotation_euler", (0.0, 0.0, 0.0)), ("rotation_axis_angle", (0.0, 0.0, 1.0, 0.0)), ("scale", (1.0, 1.0, 1.0)))
+
+
 def _at_rest(obj: bpy.types.Object, cleanup: ExitStack) -> None:
     """
     Set aside the pose of the rigs that deform ``obj`` (its Armature modifiers') until ``cleanup``
     closes: each rig at its rest position, and each pose bone's own transform cleared, which the
-    pose correctives' drivers read. Both are restored after.
+    pose correctives' drivers read. Both are restored after, each channel to the very values it
+    held (not an equivalent rotation, as setting ``matrix_basis`` back would give).
     """
     identity = Matrix.Identity(4)
     for modifier in obj.modifiers:
@@ -183,9 +190,11 @@ def _at_rest(obj: bpy.types.Object, cleanup: ExitStack) -> None:
             cleanup.callback(setattr, armature, "pose_position", armature.pose_position)
             armature.pose_position = 'REST'
         for bone in rig.pose.bones:
-            if bone.matrix_basis != identity:
-                cleanup.callback(setattr, bone, "matrix_basis", bone.matrix_basis.copy())
-                bone.matrix_basis = identity
+            if bone.matrix_basis == identity:
+                continue
+            for channel, rest in _REST_CHANNELS:
+                cleanup.callback(setattr, bone, channel, tuple(getattr(bone, channel)))
+                setattr(bone, channel, rest)
 
 
 @returns("height", "head_height", "heads_tall", "chest", "waist", "hip", "shoulder_width", "arm_length",
