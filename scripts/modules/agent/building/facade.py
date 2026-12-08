@@ -9,25 +9,26 @@ Facades from a split grammar: ``facade`` evaluates a style's rules over a width 
 builds every terminal cell as mesh.
 
 The facade stands in the XZ plane, its bottom-left corner at the origin, x along its width and z
-up, its wall face at y = 0 looking toward -Y. Projections (cornices, bay windows, balconies,
-sills, pilasters, signs, mullions) come out toward -Y by at most 0.4 m; openings are set back
-toward +Y (windows 0.15 m, doors 0.2 m, shop fronts 0.1 m).
+up, its wall face at y = 0 looking toward -Y and its back at y = ``WALL_DEPTH``. Projections
+(cornices, bay windows, balconies, sills, pilasters, signs, mullions) come out toward -Y by at
+most 0.4 m; openings go through the wall, their glass and leaves set back toward +Y (windows
+0.15 m, doors 0.2 m, shop fronts 0.1 m). Every piece is a closed solid.
 """
 
 from __future__ import annotations
 
-__all__ = ("CELL_ATTRIBUTE", "MOST_PROJECTION", "RECORD", "SLOTS", "TEXEL_DENSITY", "TEXTURE_SIZE", "facade")
+__all__ = ("CELL_ATTRIBUTE", "MOST_PROJECTION", "RECORD", "SLOTS", "TEXEL_DENSITY", "TEXTURE_SIZE", "WALL_DEPTH",
+           "facade")
 
-import itertools
+import bisect
 import json
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, cast
 
 import bmesh
 import bpy
 import numpy as np
-from mathutils import Vector
 
 from .._numbers import number, shown
 from .._uvproject import world_aligned
@@ -45,6 +46,8 @@ CELL_ATTRIBUTE = "facade_cell"
 RECORD = "agent_facade"
 #: How far anything comes out of the wall face, in metres.
 MOST_PROJECTION = 0.4
+#: The wall's thickness, in metres: it runs from its face (y = 0) back to y = WALL_DEPTH.
+WALL_DEPTH = 0.3
 
 _WINDOW_REVEAL = 0.15
 _DOOR_REVEAL = 0.2
@@ -73,7 +76,15 @@ _PIER = 0.25  # how far a brick pier comes out
 _SLAT = 0.1  # a roller shutter's slat
 _HOUSING = (0.45, 0.3, 0.1)  # a roller door's coil housing: height (at most) and how far out; its guide rails' width
 _TRACERY = (0.05, 16)  # a tracery bar's width; the steps round its ring
-_WELD = 1e-5  # metres: vertices this close become one
+_WELD = 1e-5  # metres: a box thinner than this is not built
+_PANE = 0.01  # a pane's thickness: glass, a door's leaf
+_SHUTTER = 0.04  # a roller shutter's thickness (its grooves go 0.015 m into it)
+_MOST_END = 4.0  # metres: the most ``ends`` may move the wall's back at either end
+_END_SHARE = 0.45  # an end's mitre moves the wall's back at most this share of its first (or last) column
+_SNAP = 1e-6  # metres: cells' edges this close are one line
+#: The terminals that go through the wall: the wall slab has a hole where each is, which it fills.
+_HOLES = frozenset({"WINDOW", "ARCH_WINDOW", "DOOR", "SHOPFRONT", "CURTAIN_WALL", "LATTICE_WINDOW", "TRACERY_WINDOW",
+                    "POINTED_DOOR", "STEEL_WINDOW", "ROLLER_DOOR"})
 _MOST_PIECES = 10_000  # mullions, courses, bars, tile rows or slats in one cell
 _TERMINAL_ARGS: dict[str, tuple[str, ...]] = {"WALL": ("rusticated",), "ARCH_WINDOW": ("keystone",),
                                               "SHOPFRONT": ("riser",), "CURTAIN_WALL": ("mullion",),
@@ -82,18 +93,14 @@ _TERMINAL_ARGS: dict[str, tuple[str, ...]] = {"WALL": ("rusticated",), "ARCH_WIN
 
 _FLAGS = ("rusticated", "keystone")  # terminal arguments that are true or false; the others are numbers
 
-_OUT = Vector((0.0, -1.0, 0.0))
-_IN = Vector((0.0, 1.0, 0.0))
-_LEFT = Vector((-1.0, 0.0, 0.0))
-_RIGHT = Vector((1.0, 0.0, 0.0))
-_UP = Vector((0.0, 0.0, 1.0))
-_DOWN = Vector((0.0, 0.0, -1.0))
-
 Point = tuple[float, float, float]
 
 
 class _Builder:
-    """A facade's bmesh: faces wound to look a given way, each with its material slot and cell."""
+    """
+    A facade's bmesh, built of closed solids: each solid's faces share its own vertices (welded
+    with nothing else) and look out of it, each face in its material slot and cell.
+    """
 
     def __init__(self) -> None:
         self.bm: bmesh.types.BMesh = bmesh.new()
@@ -101,52 +108,80 @@ class _Builder:
         self.cell: int = 0
         self.layout: Layout = Layout()
 
-    def face(self, corners: Sequence[Point], slot: str, facing: Vector) -> None:
-        made = self.bm.faces.new([self.bm.verts.new(c) for c in corners])
-        made.normal_update()
-        if made.normal.dot(facing) < 0.0:
-            made.normal_flip()
-        self._own(made, slot)
-
-    def _own(self, made: bmesh.types.BMFace, slot: str) -> None:
+    def _own(self, made: bmesh.types.BMFace, slot: str, cell: int | None = None) -> None:
         made.material_index = SLOTS.index(slot)
-        made[self.cells] = self.cell
+        made[self.cells] = self.cell if cell is None else cell
         made.tag = True
 
-    def front(self, x0: float, x1: float, z0: float, z1: float, y: float, slot: str) -> None:
-        """A rectangle in the plane at depth ``y``, looking out."""
-        if x1 - x0 > _WELD and z1 - z0 > _WELD:
-            self.face(((x0, y, z0), (x1, y, z0), (x1, y, z1), (x0, y, z1)), slot, _OUT)
+    def solid(self, points: Sequence[Point], polygons: Sequence[Sequence[int]], slots: Sequence[str],
+              cells: Sequence[int] | None = None) -> None:
+        """A closed solid: ``points`` shared by its ``polygons``, each in its slot (and cell, else the current one)."""
+        verts = [self.bm.verts.new(point) for point in points]
+        made: list[bmesh.types.BMFace] = []
+        for k, (polygon, slot) in enumerate(zip(polygons, slots, strict=True)):
+            face = self.bm.faces.new([verts[i] for i in polygon])
+            self._own(face, slot, None if cells is None else cells[k])
+            made.append(face)
+        _ = bmesh.ops.recalc_face_normals(self.bm, faces=made)
+
+    def loft(self, rings: Sequence[Sequence[Point]], slots: Sequence[str | Sequence[str]], caps: tuple[str, str]) -> None:
+        """
+        A solid through ``rings`` (one polygon moved along, point for point): the sides from ring k
+        to ring k + 1 in ``slots[k]`` (one slot, or one for each side), the first ring's cap in
+        ``caps[0]`` and the last's in ``caps[1]``.
+        """
+        count = len(rings[0])
+        points = [point for ring in rings for point in ring]
+        polygons: list[list[int]] = [list(range(count)), list(range(len(points) - count, len(points)))]
+        faces: list[str] = list(caps)
+        for k, slot in enumerate(slots):
+            for j in range(count):
+                j1 = (j + 1) % count
+                polygons.append([k * count + j, k * count + j1, (k + 1) * count + j1, (k + 1) * count + j])
+                faces.append(slot if isinstance(slot, str) else slot[j])
+        self.solid(points, polygons, faces)
 
     def box(self, x0: float, x1: float, y0: float, y1: float, z0: float, z1: float, slot: str, *,
-            back: bool = False) -> None:
-        """A box from y0 (its front) to y1; its back only with ``back``."""
-        self.front(x0, x1, z0, z1, y0, slot)
-        self.face(((x0, y0, z0), (x0, y1, z0), (x0, y1, z1), (x0, y0, z1)), slot, _LEFT)
-        self.face(((x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)), slot, _RIGHT)
-        self.face(((x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)), slot, _UP)
-        self.face(((x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0)), slot, _DOWN)
-        if back:
-            self.face(((x0, y1, z0), (x1, y1, z0), (x1, y1, z1), (x0, y1, z1)), slot, _IN)
+            front: str | None = None) -> None:
+        """A box from y0 (its front, in ``front``'s slot when given) back to y1; none when it is flat."""
+        if x1 - x0 > _WELD and y1 - y0 > _WELD and z1 - z0 > _WELD:
+            rings = [[(x0, y, z0), (x1, y, z0), (x1, y, z1), (x0, y, z1)] for y in (y0, y1)]
+            self.loft(rings, [slot], (front or slot, slot))
 
-    def reveal(self, x0: float, x1: float, z0: float, z1: float, depth: float, slot: str, *,
-               bottom: bool = True) -> None:
-        """An opening's sides, from the wall face back to ``depth``, looking into it."""
-        self.face(((x0, 0.0, z0), (x0, depth, z0), (x0, depth, z1), (x0, 0.0, z1)), slot, _RIGHT)
-        self.face(((x1, 0.0, z0), (x1, depth, z0), (x1, depth, z1), (x1, 0.0, z1)), slot, _LEFT)
-        self.face(((x0, 0.0, z1), (x1, 0.0, z1), (x1, depth, z1), (x0, depth, z1)), slot, _DOWN)
-        if bottom:
-            self.face(((x0, 0.0, z0), (x1, 0.0, z0), (x1, depth, z0), (x0, depth, z0)), slot, _UP)
+    def bands(self, x0: float, x1: float, y0: float, y1: float, levels: Sequence[float], slots: Sequence[str]) -> None:
+        """A box from y0 to y1 cut across at ``levels`` (rising), the band from level k to k + 1 in ``slots[k]``."""
+        rings = [[(x0, y0, z), (x1, y0, z), (x1, y1, z), (x0, y1, z)] for z in levels]
+        self.loft(rings, slots, (slots[0], slots[-1]))
 
-    def ring(self, outer: tuple[float, float, float, float], inner: tuple[float, float, float, float], y: float,
-             slot: str) -> None:
-        """The border between two rectangles (x0, x1, z0, z1), ``inner`` inside ``outer``, at depth ``y``."""
-        ox0, ox1, oz0, oz1 = outer
-        ix0, ix1, iz0, iz1 = inner
-        self.front(ox0, ix0, oz0, oz1, y, slot)
-        self.front(ix1, ox1, oz0, oz1, y, slot)
-        self.front(ix0, ix1, oz0, iz0, y, slot)
-        self.front(ix0, ix1, iz1, oz1, y, slot)
+    def glazing(self, x0: float, x1: float, z0: float, z1: float, y: float, slot: str) -> None:
+        """
+        Glass in a frame (in ``slot``) round it, one pane thick from depth ``y``: front and back each
+        the frame's ring (mitred at the corners) round the glass.
+        """
+        frame = min(_FRAME, (x1 - x0) / 4.0, (z1 - z0) / 4.0)
+        outer = ((x0, z0), (x1, z0), (x1, z1), (x0, z1))
+        inner = ((x0 + frame, z0 + frame), (x1 - frame, z0 + frame), (x1 - frame, z1 - frame), (x0 + frame, z1 - frame))
+        points = [(x, depth, z) for depth in (y, y + _PANE) for x, z in (*outer, *inner)]
+        polygons: list[list[int]] = []
+        slots: list[str] = []
+        for face in (0, 8):  # the front and the back: the ring, then the glass
+            polygons += [[face + j, face + (j + 1) % 4, face + 4 + (j + 1) % 4, face + 4 + j] for j in range(4)]
+            polygons.append([face + 4, face + 5, face + 6, face + 7])
+            slots += [slot] * 4 + ["glass"]
+        polygons += [[j, (j + 1) % 4, 8 + (j + 1) % 4, 8 + j] for j in range(4)]
+        self.solid(points, polygons, slots + [slot] * 4)
+
+    def annulus(self, outer: Sequence[tuple[float, float]], inner: Sequence[tuple[float, float]], y0: float, y1: float,
+                slot: str) -> None:
+        """The ring between two polygons in (x, z), ``inner`` inside ``outer`` point for point, from y0 to y1."""
+        count = len(outer)
+        points = [(x, y, z) for y in (y0, y1) for x, z in (*outer, *inner)]
+        polygons: list[list[int]] = []
+        for j in range(count):
+            j1 = (j + 1) % count
+            for a, b in ((0, count), (2 * count, 3 * count), (0, 2 * count), (count, 3 * count)):  # front, back, out, in
+                polygons.append([a + j, a + j1, b + j1, b + j])
+        self.solid(points, polygons, [slot] * len(polygons))
 
     def _adopt_new(self, slot: str) -> list[bmesh.types.BMFace]:
         made = [face for face in self.bm.faces if not face.tag]
@@ -155,12 +190,12 @@ class _Builder:
         return made
 
     def grid(self, grid: Grid, slot: str) -> None:
-        """A swept shell (``shapes``' grid), wound out."""
+        """A swept solid (``shapes``' grid, its profile closed and its ends capped), wound out."""
         add_grid(self.bm, grid, self.layout, 1.0, 30.0)
         _ = bmesh.ops.recalc_face_normals(self.bm, faces=self._adopt_new(slot))
 
     def adopt(self, obj: bpy.types.Object, offset: Point, slot: str) -> None:
-        """A ``shapes`` object's mesh, moved by ``offset``; the object and its mesh are removed."""
+        """A ``shapes`` object's mesh (a closed solid), moved by ``offset``; the object and its mesh are removed."""
         mesh = cast(bpy.types.Mesh, obj.data)
         try:
             self.bm.from_mesh(mesh)
@@ -185,33 +220,38 @@ def _too_many(cell: Cell, count: int, what: str) -> ValueError:
                       f"over the {_MOST_PIECES} a cell may have")
 
 
-def _courses(b: _Builder, cell: Cell, x0: float, x1: float, z0: float, z1: float, y: float, course: float | None,
-             slot: str, what: str, *, closed: bool) -> None:
-    """A front at depth ``y`` from ``z0`` to ``z1`` in courses about ``course`` tall (one with None), a V
-    groove going in between each two; its ends closed with ``closed``."""
-    courses = max(1, round((z1 - z0) / course)) if course is not None else 1
+def _courses(b: _Builder, cell: Cell, x0: float, x1: float, z0: float, z1: float, y0: float, y1: float, course: float,
+             slot: str, what: str) -> None:
+    """
+    Courses about ``course`` tall from ``z0`` to ``z1``, each a solid from its face at depth ``y0``
+    back to ``y1``, their edges chamfered where two meet: a V groove going in between each two.
+    """
+    courses = max(1, round((z1 - z0) / course))
     if courses > _MOST_PIECES:
         raise _too_many(cell, courses, what)
     step = (z1 - z0) / courses
     half, deep = _GROOVE[0] / 2.0, _GROOVE[1]
     for k in range(courses):
         bottom, top = z0 + k * step, z0 + (k + 1) * step
-        b.front(x0, x1, bottom + (half if k else 0.0), top - (half if k < courses - 1 else 0.0), y, slot)
-        if k < courses - 1:  # a V groove above this course
-            low, high = top - half, top + half
-            b.face(((x0, y, low), (x1, y, low), (x1, y + deep, top), (x0, y + deep, top)), slot, Vector((0.0, -1.0, 1.0)))
-            b.face(((x0, y + deep, top), (x1, y + deep, top), (x1, y, high), (x0, y, high)), slot, Vector((0.0, -1.0, -1.0)))
-            if closed:
-                b.face(((x0, y, low), (x0, y + deep, top), (x0, y, high)), slot, _RIGHT)
-                b.face(((x1, y, low), (x1, y + deep, top), (x1, y, high)), slot, _LEFT)
+        profile = [(y1, bottom)]  # (y, z), round the course's end: its back, bottom, face and top
+        profile += [(y0 + deep, bottom), (y0, bottom + half)] if k else [(y0, bottom)]
+        profile += [(y0, top - half), (y0 + deep, top)] if k < courses - 1 else [(y0, top)]
+        profile.append((y1, top))
+        b.loft([[(x, y, z) for y, z in profile] for x in (x0, x1)], [slot], (slot, slot))
+
+
+def _hole(cell: Cell) -> bool:
+    """Whether the cell goes through the wall: an opening's, or a rusticated wall's (its courses are the wall)."""
+    return cell.rule in _HOLES or (cell.rule == "WALL" and cell.args.get("rusticated") is True)
 
 
 def _wall(b: _Builder, cell: Cell) -> None:
     rusticated = cell.args.get("rusticated", False)
     if not isinstance(rusticated, bool):
         raise TypeError(f"{cell.path}: args['rusticated'] must be true or false, not {shown(rusticated)}")
-    _courses(b, cell, cell.x, cell.x + cell.w, cell.y, cell.y + cell.h, 0.0, _COURSE if rusticated else None, "wall",
-             f"rusticated courses ({_COURSE:g} m each)", closed=True)
+    if rusticated:  # a plain wall is the slab's
+        _courses(b, cell, cell.x, cell.x + cell.w, cell.y, cell.y + cell.h, 0.0, WALL_DEPTH, _COURSE, "wall",
+                 f"rusticated courses ({_COURSE:g} m each)")
 
 
 def _bars(b: _Builder, cell: Cell, x0: float, x1: float, z0: float, z1: float, y: float, pitch: float,
@@ -230,20 +270,12 @@ def _bars(b: _Builder, cell: Cell, x0: float, x1: float, z0: float, z1: float, y
         b.box(x0, x1, y, y + deep, middle - width / 2.0, middle + width / 2.0, slot)
 
 
-def _glazing(b: _Builder, x0: float, x1: float, z0: float, z1: float, depth: float) -> None:
-    """A frame round an opening and the glass inside it, at ``depth``."""
-    frame = min(_FRAME, (x1 - x0) / 4.0, (z1 - z0) / 4.0)
-    b.ring((x0, x1, z0, z1), (x0 + frame, x1 - frame, z0 + frame, z1 - frame), depth, "frame")
-    b.front(x0 + frame, x1 - frame, z0 + frame, z1 - frame, depth, "glass")
-
-
 def _window(b: _Builder, cell: Cell) -> None:
     x0, x1, z0, z1 = cell.x, cell.x + cell.w, cell.y, cell.y + cell.h
     if cell.h <= 2.0 * _SILL or cell.w <= 2.0 * _FRAME:
         raise _too_small(cell, f"over {2.0 * _SILL:g} m each way")
-    b.box(x0, x1, -_SILL, _WINDOW_REVEAL, z0, z0 + _SILL, "trim")  # the sill, its top the opening's bottom
-    b.reveal(x0, x1, z0 + _SILL, z1, _WINDOW_REVEAL, "wall", bottom=False)
-    _glazing(b, x0, x1, z0 + _SILL, z1, _WINDOW_REVEAL)
+    b.box(x0, x1, -_SILL, WALL_DEPTH, z0, z0 + _SILL, "trim")  # the sill, through the wall under the opening
+    b.glazing(x0, x1, z0 + _SILL, z1, _WINDOW_REVEAL, "frame")
 
 
 def _arch_window(b: _Builder, cell: Cell) -> None:
@@ -258,8 +290,9 @@ def _arch_window(b: _Builder, cell: Cell) -> None:
     middle, z0 = cell.x + cell.w / 2.0, cell.y
     made = arch(wide, tall, _WINDOW_REVEAL, kind="ROUND", wall=(cell.w, cell.h), name="_facade_arch")
     b.adopt(made, (middle, _WINDOW_REVEAL / 2.0, z0), "wall")
-    # The glass, a rectangle behind the opening: the arch's back hides it outside.
-    b.front(middle - wide / 2.0, middle + wide / 2.0, z0 + _SILL, z0 + tall, _WINDOW_REVEAL + 0.001, "glass")
+    # The glass, a pane behind the opening: the arch's back hides its corners outside.
+    b.box(middle - wide / 2.0, middle + wide / 2.0, _WINDOW_REVEAL + 0.001, _WINDOW_REVEAL + 0.001 + _PANE, z0 + _SILL,
+          z0 + tall, "glass")
     b.box(middle - wide / 2.0, middle + wide / 2.0, -_SILL, _WINDOW_REVEAL, z0, z0 + _SILL, "trim")
     if keystone:
         width, height, out = _KEYSTONE
@@ -273,13 +306,9 @@ def _bay_window(b: _Builder, cell: Cell) -> None:
     out = min(MOST_PROJECTION, cell.w / 2.0)
     lower, upper = min(0.6, 0.25 * cell.h), min(0.3, 0.12 * cell.h)
     plan = ((x0, 0.0), (middle - _BAY_FRONT * cell.w, -out), (middle + _BAY_FRONT * cell.w, -out), (x1, 0.0))
-    b.front(x0, x1, z0, z1, 0.0, "wall")  # the wall behind, seen through the glass
-    for (ax, ay), (bx, by) in itertools.pairwise(plan):
-        facing = Vector((by - ay, -(bx - ax), 0.0))  # the side's outward normal in plan
-        for bottom, top, slot in ((z0, z0 + lower, "trim"), (z0 + lower, z1 - upper, "glass"), (z1 - upper, z1, "trim")):
-            b.face(((ax, ay, bottom), (bx, by, bottom), (bx, by, top), (ax, ay, top)), slot, facing)
-    b.face([(x, y, z1) for x, y in plan], "trim", _UP)
-    b.face([(x, y, z0) for x, y in plan], "trim", _DOWN)
+    rings = [[(x, y, z) for x, y in plan] for z in (z0, z0 + lower, z1 - upper, z1)]
+    glazed = ["glass"] * 3 + ["trim"]  # its three sides glazed; its back, against the wall, not
+    b.loft(rings, ["trim", glazed, "trim"], ("trim", "trim"))
 
 
 def _lattice_window(b: _Builder, cell: Cell) -> None:
@@ -298,9 +327,8 @@ def _steel_window(b: _Builder, cell: Cell) -> None:
     if cell.h <= 2.0 * _SILL or cell.w <= 2.0 * _FRAME:
         raise _too_small(cell, f"over {2.0 * _SILL:g} m each way")
     width, deep, reveal = _STEEL
-    b.box(x0, x1, -_SILL, reveal, z0, z0 + _SILL, "trim")  # a concrete sill
-    b.reveal(x0, x1, z0 + _SILL, z1, reveal, "wall", bottom=False)
-    _glazing(b, x0, x1, z0 + _SILL, z1, reveal)
+    b.box(x0, x1, -_SILL, WALL_DEPTH, z0, z0 + _SILL, "trim")  # a concrete sill, through the wall
+    b.glazing(x0, x1, z0 + _SILL, z1, reveal, "frame")
     frame = min(_FRAME, (x1 - x0) / 4.0, (z1 - z0 - _SILL) / 4.0)
     _bars(b, cell, x0 + frame, x1 - frame, z0 + _SILL + frame, z1 - frame, reveal - deep, pitch, (width, deep), "frame",
           f"glazing bars (a pane every {pitch:g} m); give a wider 'pane'")
@@ -323,8 +351,9 @@ def _tracery_window(b: _Builder, cell: Cell) -> None:
     middle, z0 = cell.x + cell.w / 2.0, cell.y
     made = arch(wide, tall, _WINDOW_REVEAL, kind="POINTED", wall=(cell.w, cell.h), name="_facade_arch")
     b.adopt(made, (middle, _WINDOW_REVEAL / 2.0, z0), "wall")
-    # The glass, a rectangle behind the opening: the arch's back hides it outside.
-    b.front(middle - wide / 2.0, middle + wide / 2.0, z0 + _SILL, z0 + tall, _WINDOW_REVEAL + 0.001, "glass")
+    # The glass, a pane behind the opening: the arch's back hides its corners outside.
+    b.box(middle - wide / 2.0, middle + wide / 2.0, _WINDOW_REVEAL + 0.001, _WINDOW_REVEAL + 0.001 + _PANE, z0 + _SILL,
+          z0 + tall, "glass")
     b.box(middle - wide / 2.0, middle + wide / 2.0, -_SILL, _WINDOW_REVEAL, z0, z0 + _SILL, "trim")
     # The tracery: a ring in the head (inside the arch's curves) on a mullion from the sill.
     bar, steps = _TRACERY
@@ -333,11 +362,9 @@ def _tracery_window(b: _Builder, cell: Cell) -> None:
     inner = outer - min(bar, outer / 3.0)
     y = _WINDOW_REVEAL - 0.03
     b.box(middle - bar / 2.0, middle + bar / 2.0, y, y + 0.02, z0 + _SILL, centre - inner, "trim")
-    for k in range(steps):
-        turns = [2.0 * math.pi * (k + j) / steps for j in (0, 1)]
-        ring = [(middle + radius * math.cos(t), y, centre + radius * math.sin(t))
-                for radius, order in ((outer, turns), (inner, turns[::-1])) for t in order]
-        b.face(ring, "trim", _OUT)
+    turns = [2.0 * math.pi * k / steps for k in range(steps)]
+    b.annulus([(middle + outer * math.cos(t), centre + outer * math.sin(t)) for t in turns],
+              [(middle + inner * math.cos(t), centre + inner * math.sin(t)) for t in turns], y, y + 0.02, "trim")
 
 
 def _pointed_door(b: _Builder, cell: Cell) -> None:
@@ -346,7 +373,8 @@ def _pointed_door(b: _Builder, cell: Cell) -> None:
     made = arch(wide, tall, _DOOR_REVEAL, kind="POINTED", wall=(cell.w, cell.h), name="_facade_arch")
     b.adopt(made, (middle, _DOOR_REVEAL / 2.0, z0), "wall")
     # The leaves, behind the opening: the arch's back hides their corners outside.
-    b.front(middle - wide / 2.0, middle + wide / 2.0, z0, z0 + tall, _DOOR_REVEAL + 0.001, "frame")
+    b.box(middle - wide / 2.0, middle + wide / 2.0, _DOOR_REVEAL + 0.001, _DOOR_REVEAL + 0.001 + _PANE, z0, z0 + tall,
+          "frame")
     stile = min(_FRAME, wide / 8.0)
     b.box(middle - stile / 2.0, middle + stile / 2.0, _DOOR_REVEAL - 0.02, _DOOR_REVEAL, z0, z0 + tall - rise, "trim")
 
@@ -356,9 +384,8 @@ def _eave(b: _Builder, cell: Cell) -> None:
     x0, x1, z0, h = cell.x, cell.x + cell.w, cell.y, cell.h
     if h < 0.2 or cell.w < 0.2:
         raise _too_small(cell, "0.2 m each way for its slope, fascia and soffit")
-    fascia, soffit, rise = _EAVE
-    out, edge, under = MOST_PROJECTION - rise, min(fascia, 0.3 * h), soffit * h
-    b.front(x0, x1, z0, z0 + under, 0.0, "wall")  # the wall under the soffit
+    fascia, _soffit, rise = _EAVE
+    out, edge = MOST_PROJECTION - rise, min(fascia, 0.3 * h)
     profile = eave_profile(h)  # soffit, fascia, the tiled slope, the wall (mass.py turns it round corners)
     rows = [[(x, y, z0 + z) for y, z in profile] for x in (x0, x1)]
     b.grid(Grid(np.array(rows, dtype=np.float64), closed_profile=True, closed_path=False, cap="NGON"), "trim")
@@ -373,18 +400,10 @@ def _eave(b: _Builder, cell: Cell) -> None:
     half = min(_TILE, cell.w / count / 3.0)
     feet = [(-out + t * out, z0 + edge + t * climb) for t in (0.0, end)]
     crests = [(y + ny * rise, z + nz * rise) for y, z in feet]
-    down, up = Vector((0.0, -out, -climb)), Vector((0.0, out, climb))
     for k in range(count):
         middle = x0 + (k + 0.5) * cell.w / count
-        (fy0, fz0), (fy1, fz1) = feet
-        (cy0, cz0), (cy1, cz1) = crests
-        left, right = middle - half, middle + half
-        b.face(((left, fy0, fz0), (left, fy1, fz1), (middle, cy1, cz1), (middle, cy0, cz0)), "trim",
-               Vector((-1.0, ny, nz)))
-        b.face(((middle, cy0, cz0), (middle, cy1, cz1), (right, fy1, fz1), (right, fy0, fz0)), "trim",
-               Vector((1.0, ny, nz)))
-        b.face(((left, fy0, fz0), (middle, cy0, cz0), (right, fy0, fz0)), "trim", down)
-        b.face(((left, fy1, fz1), (middle, cy1, cz1), (right, fy1, fz1)), "trim", up)
+        b.loft([[(middle - half, fy, fz), (middle, cy, cz), (middle + half, fy, fz)]
+                for (fy, fz), (cy, cz) in zip(feet, crests, strict=True)], ["trim"], ("trim", "trim"))
 
 
 def _post(b: _Builder, cell: Cell) -> None:
@@ -392,7 +411,6 @@ def _post(b: _Builder, cell: Cell) -> None:
     x0, x1, z0, z1 = cell.x, cell.x + cell.w, cell.y, cell.y + cell.h
     plinth, side = min(base, 0.2 * cell.h), min(inset, cell.w / 6.0)
     b.box(x0, x1, -min(out + 0.05, MOST_PROJECTION), 0.0, z0, z0 + plinth, "trim")  # its stone base
-    b.front(x0, x1, z0 + plinth, z1, 0.0, "wall")  # the wall behind it, seen beside the inset timber
     b.box(x0 + side, x1 - side, -out, 0.0, z0 + plinth, z1, "frame")  # the timber
 
 
@@ -408,12 +426,8 @@ def _buttress(b: _Builder, cell: Cell) -> None:
 
 def _pier(b: _Builder, cell: Cell) -> None:
     out = min(_PIER, MOST_PROJECTION)
-    x0, x1, z0, z1 = cell.x, cell.x + cell.w, cell.y, cell.y + cell.h
-    b.face(((x0, -out, z0), (x0, 0.0, z0), (x0, 0.0, z1), (x0, -out, z1)), "trim", _LEFT)
-    b.face(((x1, -out, z0), (x1, 0.0, z0), (x1, 0.0, z1), (x1, -out, z1)), "trim", _RIGHT)
-    b.face(((x0, -out, z1), (x1, -out, z1), (x1, 0.0, z1), (x0, 0.0, z1)), "trim", _UP)
-    b.face(((x0, -out, z0), (x1, -out, z0), (x1, 0.0, z0), (x0, 0.0, z0)), "trim", _DOWN)
-    _courses(b, cell, x0, x1, z0, z1, -out, _COURSE, "trim", f"brick courses ({_COURSE:g} m each)", closed=False)
+    _courses(b, cell, cell.x, cell.x + cell.w, cell.y, cell.y + cell.h, -out, 0.0, _COURSE, "trim",
+             f"brick courses ({_COURSE:g} m each)")
 
 
 def _roller_door(b: _Builder, cell: Cell) -> None:
@@ -424,11 +438,11 @@ def _roller_door(b: _Builder, cell: Cell) -> None:
     if top - z0 <= 2.0 * _SLAT:
         raise _too_small(cell, f"over {2.0 * _SLAT:g} m under its coil housing for the shutter's slats")
     b.box(x0, x1, -out, 0.0, top, z1, "frame")  # the coil housing
-    inner = (x0 + rail, x1 - rail, z0, top)
-    b.ring((x0, x1, z0, top), inner, 0.0, "frame")  # the guide rails
-    b.reveal(*inner, _DOOR_REVEAL, "wall", bottom=False)
-    _courses(b, cell, x0 + rail, x1 - rail, z0, top, _DOOR_REVEAL, _SLAT, "frame",
-             f"shutter slats ({_SLAT:g} m each)", closed=False)
+    b.box(x0, x1, 0.0, WALL_DEPTH, top, z1, "wall")  # the wall behind it, over the opening
+    for left, right in ((x0, x0 + rail), (x1 - rail, x1)):  # the guide rails, the opening's sides
+        b.box(left, right, 0.0, WALL_DEPTH, z0, top, "wall", front="frame")
+    _courses(b, cell, x0 + rail, x1 - rail, z0, top, _DOOR_REVEAL, _DOOR_REVEAL + _SHUTTER, _SLAT, "frame",
+             f"shutter slats ({_SLAT:g} m each)")
 
 
 def eave_profile(height: float) -> tuple[tuple[float, float], ...]:
@@ -458,7 +472,6 @@ def _balcony(b: _Builder, cell: Cell) -> None:
     rail = min(_RAIL, cell.h - _SLAB - 0.01)
     if rail < 0.3 or cell.w < 0.3:
         raise _too_small(cell, f"{_SLAB + 0.31:g} m of height and 0.3 m of width for its slab and railing")
-    b.front(x0, x1, z0, z0 + cell.h, 0.0, "wall")
     b.box(x0, x1, -out, 0.0, z0, z0 + _SLAB, "trim")
     edge = 0.05
     made = railing([(x0 + edge, -out + edge, z0 + _SLAB), (x1 - edge, -out + edge, z0 + _SLAB)], height=rail,
@@ -472,27 +485,23 @@ def _shopfront(b: _Builder, cell: Cell) -> None:
     border = min(_FRAME * 2.0, cell.w / 6.0)
     if cell.w <= 3.0 * border or cell.h - riser <= 3.0 * border:
         raise _too_small(cell, "room for its glass above the riser")
-    b.front(x0, x1, z0, z0 + riser, 0.0, "trim")  # the stall riser
-    inner = (x0 + border, x1 - border, z0 + riser, z1 - border)
-    b.ring((x0, x1, z0 + riser, z1), inner, 0.0, "frame")
-    b.reveal(*inner, _SHOP_REVEAL, "frame")
-    ix0, ix1, iz0, iz1 = inner
+    b.box(x0, x1, 0.0, WALL_DEPTH, z0, z0 + riser, "trim")  # the stall riser
+    ix0, ix1, iz0, iz1 = x0 + border, x1 - border, z0 + riser, z1 - border
+    for left, right, bottom in ((x0, ix0, iz0), (ix1, x1, iz0), (ix0, ix1, iz1)):  # the frame, through the wall
+        b.box(left, right, 0.0, WALL_DEPTH, bottom, z1, "frame")
     transom = iz0 + 0.75 * (iz1 - iz0)
-    b.front(ix0, ix1, iz0, transom - _TRANSOM / 2.0, _SHOP_REVEAL, "glass")
-    b.front(ix0, ix1, transom - _TRANSOM / 2.0, transom + _TRANSOM / 2.0, _SHOP_REVEAL, "frame")
-    b.front(ix0, ix1, transom + _TRANSOM / 2.0, iz1, _SHOP_REVEAL, "glass")
+    b.bands(ix0, ix1, _SHOP_REVEAL, _SHOP_REVEAL + _PANE, (iz0, transom - _TRANSOM / 2.0, transom + _TRANSOM / 2.0, iz1),
+            ("glass", "frame", "glass"))
 
 
 def _door(b: _Builder, cell: Cell) -> None:
     x0, x1, z0, z1 = cell.x, cell.x + cell.w, cell.y, cell.y + cell.h
     border = min(_FRAME * 1.5, cell.w / 6.0, cell.h / 6.0)
-    inner = (x0 + border, x1 - border, z0, z1 - border)
-    b.ring((x0, x1, z0, z1), inner, 0.0, "frame")
-    b.reveal(*inner, _DOOR_REVEAL, "wall", bottom=False)
-    ix0, ix1, iz0, iz1 = inner
-    light = iz0 + 0.8 * (iz1 - iz0)
-    b.front(ix0, ix1, iz0, light, _DOOR_REVEAL, "frame")  # the leaf
-    b.front(ix0, ix1, light, iz1, _DOOR_REVEAL, "glass")  # the fanlight
+    ix0, ix1, iz1 = x0 + border, x1 - border, z1 - border
+    for left, right, bottom in ((x0, ix0, z0), (ix1, x1, z0), (ix0, ix1, iz1)):  # the frame; the opening's sides
+        b.box(left, right, 0.0, WALL_DEPTH, bottom, z1, "wall", front="frame")
+    light = z0 + 0.8 * (iz1 - z0)
+    b.bands(ix0, ix1, _DOOR_REVEAL, _DOOR_REVEAL + _PANE, (z0, light, iz1), ("frame", "glass"))  # the leaf, a fanlight
 
 
 def _pillar(b: _Builder, cell: Cell) -> None:
@@ -502,7 +511,6 @@ def _pillar(b: _Builder, cell: Cell) -> None:
 def _sign(b: _Builder, cell: Cell) -> None:
     x0, x1, z0, z1 = cell.x, cell.x + cell.w, cell.y, cell.y + cell.h
     out, side, rim = _SIGN
-    b.front(x0, x1, z0, z1, 0.0, "wall")
     if cell.w > 2.0 * side and cell.h > 2.0 * rim:
         b.box(x0 + side, x1 - side, -out, 0.0, z0 + rim, z1 - rim, "sign")
 
@@ -519,13 +527,94 @@ def _curtain_wall(b: _Builder, cell: Cell) -> None:
     centres = sorted({x0, x1, *(k * pitch for k in range(first, last + 1))})  # on the facade's grid of ``pitch``
     for k, centre in enumerate(centres):
         left, right = max(x0, centre - width / 2.0), min(x1, centre + width / 2.0)
-        b.box(left, right, -out, 0.0, z0, z1, "frame")
+        b.box(left, right, -out, WALL_DEPTH, z0, z1, "frame")  # a mullion, through the wall
         if k + 1 < len(centres):
             pane0, pane1 = right, min(x1, centres[k + 1] - width / 2.0)
             if pane1 - pane0 > _WELD:
-                b.box(pane0, pane1, -out / 2.0, 0.0, z0, z0 + _TRANSOM, "frame")
-                b.box(pane0, pane1, -out / 2.0, 0.0, z1 - _TRANSOM, z1, "frame")
-                b.front(pane0, pane1, z0 + _TRANSOM, z1 - _TRANSOM, 0.0, "glass")
+                b.box(pane0, pane1, -out / 2.0, WALL_DEPTH, z0, z0 + _TRANSOM, "frame")
+                b.box(pane0, pane1, -out / 2.0, WALL_DEPTH, z1 - _TRANSOM, z1, "frame")
+                b.box(pane0, pane1, 0.0, _PANE, z0 + _TRANSOM, z1 - _TRANSOM, "glass")
+
+
+def _lines(values: Iterable[float]) -> list[float]:
+    """The distinct values, rising, each within ``_SNAP`` of the one before taken as that one."""
+    found: list[float] = []
+    for value in sorted(values):
+        if not found or value - found[-1] > _SNAP:
+            found.append(value)
+    return found
+
+
+def _slab(b: _Builder, cells: Sequence[Cell], ends: tuple[float, float]) -> None:
+    """
+    The wall: one solid from its face (y = 0) back to ``WALL_DEPTH``, a hole through it at every
+    cell ``_hole`` names, its faces in the wall slot, each in the cell it covers (a hole's sides
+    in the hole's). Its back starts ``ends[0]`` in from x = 0 and stops ``ends[1]`` short of the
+    far end (a mitre; negative runs past), each at most ``_END_SHARE`` of its first or last column.
+    """
+    xs = _lines(v for c in cells for v in (c.x, c.x + c.w))
+    zs = _lines(v for c in cells for v in (c.y, c.y + c.h))
+    spans = [(bisect.bisect_left(xs, c.x - _SNAP), bisect.bisect_left(xs, c.x + c.w - _SNAP),
+              bisect.bisect_left(zs, c.y - _SNAP), bisect.bisect_left(zs, c.y + c.h - _SNAP)) for c in cells]
+    owner = np.full((len(xs) - 1, len(zs) - 1), -1, dtype=np.int64)  # the cell on each square of the lines' grid
+    for k, (i0, i1, j0, j1) in enumerate(spans):
+        owner[i0:i1, j0:j1] = k
+    solid = [not _hole(c) for c in cells]
+
+    def wall(i: int, j: int) -> int | None:
+        """The cell on square (i, j) when it is wall, else None (a hole, or outside the facade)."""
+        k = int(owner[i, j]) if 0 <= i < owner.shape[0] and 0 <= j < owner.shape[1] else -1
+        return k if k >= 0 and solid[k] else None
+
+    on_x: dict[int, set[int]] = {}  # each vertical line's corners (z indices), and each horizontal line's
+    on_z: dict[int, set[int]] = {}
+    for i0, i1, j0, j1 in spans:
+        for i in (i0, i1):
+            on_x.setdefault(i, set()).update((j0, j1))
+        for j in (j0, j1):
+            on_z.setdefault(j, set()).update((i0, i1))
+    last = len(xs) - 1
+    start, end = ends
+    start = min(start, _END_SHARE * (xs[1] - xs[0])) if start > 0.0 else start
+    end = min(end, _END_SHARE * (xs[last] - xs[last - 1])) if end > 0.0 else end
+    points: list[Point] = []
+    numbered: dict[tuple[int, int, int, bool], int] = {}
+
+    def vertex(i: int, j: int, k: int, back: bool) -> int:
+        """Corner (i, j) of cell k's faces, at the front or the back; two copies where only the two
+        squares diagonally across it are wall (a pinch), one for each side's cells."""
+        ne, nw, sw, se = (wall(i, j) is not None, wall(i - 1, j) is not None, wall(i - 1, j - 1) is not None,
+                          wall(i, j - 1) is not None)
+        side = int(spans[k][0] >= i) if ne == sw and nw == se and ne != nw else 0
+        key = (i, j, side, back)
+        if key not in numbered:
+            x = xs[i] + (start if back and i == 0 else 0.0) - (end if back and i == last else 0.0)
+            numbered[key] = len(points)
+            points.append((x, WALL_DEPTH if back else 0.0, zs[j]))
+        return numbered[key]
+
+    polygons: list[list[int]] = []
+    owners: list[int] = []
+    for k, (i0, i1, j0, j1) in enumerate(spans):
+        if not solid[k] or i0 == i1 or j0 == j1:  # a hole, or a cell thinner than the lines tell apart
+            continue
+        # Round the cell's rectangle through every corner on its sides, noting the square across each step.
+        loop = ([((i, j0), (i, j0 - 1)) for i in sorted(on_z[j0]) if i0 <= i < i1]
+                + [((i1, j), (i1, j)) for j in sorted(on_x[i1]) if j0 <= j < j1]
+                + [((i, j1), (i - 1, j1)) for i in sorted(on_z[j1], reverse=True) if i0 < i <= i1]
+                + [((i0, j), (i0 - 1, j - 1)) for j in sorted(on_x[i0], reverse=True) if j0 < j <= j1])
+        front = [vertex(i, j, k, False) for (i, j), _ in loop]
+        back = [vertex(i, j, k, True) for (i, j), _ in loop]
+        polygons += [front, back[::-1]]
+        owners += [k, k]
+        for m, (_, (si, sj)) in enumerate(loop):
+            if wall(si, sj) is None:  # a hole's side (the hole's), or the facade's rim
+                m1 = (m + 1) % len(loop)
+                polygons.append([front[m], front[m1], back[m1], back[m]])
+                across = int(owner[si, sj]) if 0 <= si < owner.shape[0] and 0 <= sj < owner.shape[1] else -1
+                owners.append(across if across >= 0 else k)
+    if polygons:
+        b.solid(points, polygons, ["wall"] * len(polygons), owners)
 
 
 #: The part (``agent.parts``) of a terminal's faces that are not wall: the rest are ``trim``.
@@ -589,16 +678,30 @@ def _floors(cells: Sequence[Cell], floor_rules: Sequence[str]) -> int:
     return len(found)
 
 
+def _ends(value: object) -> tuple[float, float]:
+    """``facade``'s ``ends``: two numbers, each at most ``_MOST_END`` either way, else an error naming it."""
+    if isinstance(value, str | bytes) or not isinstance(value, Sequence):
+        raise TypeError(f"ends must be two numbers (start, end), not {shown(value)}")
+    if len(value) != 2:
+        raise ValueError(f"ends must be two numbers (start, end), not {len(value)} of them")
+    start, end = (number(v, f"ends[{k}]", low=-_MOST_END, high=_MOST_END) for k, v in enumerate(value))
+    return start, end
+
+
 def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VICTORIAN", seed: int = 0,
-           name: str = "Facade", part: str | None = None) -> bpy.types.Object:
+           name: str = "Facade", part: str | None = None, ends: Sequence[float] = (0.0, 0.0)) -> bpy.types.Object:
     """
     Build a facade: ``style``'s rules evaluated over ``width`` x ``height`` (``building.evaluate``),
     every terminal cell built as mesh. The object stands in the XZ plane, its bottom-left corner
     at the origin and its wall face at y = 0 looking toward -Y; projections come out at most 0.4 m,
     openings are set back.
 
-    Terminals: WALL (``args``: ``rusticated``, grooved courses 0.3 m tall), WINDOW (sill, reveal,
-    frame, glass), DOOR (frame, reveal, leaf and fanlight), ARCH_WINDOW (a round arch through the
+    The wall is a slab ``WALL_DEPTH`` (0.3 m) thick, its back at y = 0.3, and every opening goes
+    through it. Every piece is a closed solid (no edge one face uses, none three do; pieces touch
+    and overlap, unwelded), as Gate 1's ``manifold`` check asks.
+
+    Terminals: WALL (``args``: ``rusticated``, grooved courses 0.3 m tall), WINDOW (sill, frame,
+    glass), DOOR (frame, leaf and fanlight), ARCH_WINDOW (a round arch through the
     wall, ``shapes.arch``; ``keystone``), BAY_WINDOW (a three-sided oriel 0.4 m out, glazed),
     CORNICE (a molding swept across the cell), BALCONY (a slab with a ``shapes.railing``),
     SHOPFRONT (stall riser of ``riser`` m, framed glass with a transom), PILLAR (a pilaster), SIGN
@@ -629,14 +732,20 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
     :param seed: Picks the rules' ``choose`` options.
     :param name: The object's name; Blender adds ``.001`` if it is taken.
     :param part: One part (``agent.parts``) for every face instead of the parts by terminal.
+    :param ends: How far the wall's back starts in from x = 0 and stops short of the far end, in
+        metres (each at most 4 either way; negative runs past the end): a mitre, so the walls of a
+        building's sides meet at its corners (``mass`` gives them). Each is held to 45% of the
+        wall's first (or last) column, so the back never crosses itself.
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For an unknown style or rule, an unknown terminal argument on any part or
-        option (picked by the seed or not), sizes the rules cannot fit, or a cell too small for its terminal or with over 10,000 mullions, courses, bars, tile
-        rows or slats (naming its path).
+        option (picked by the seed or not), sizes the rules cannot fit, a cell too small for its
+        terminal or with over 10,000 mullions, courses, bars, tile rows or slats (naming its
+        path), or ``ends`` not two numbers within 4 m.
     """
     wide = number(width, "width", low=0.0, above=True)
     tall = number(height, "height", low=0.0, above=True)
+    mitres = _ends(ends)
     chosen = resolve(style)
     style_name, rules, start, floor_rules = chosen.name, chosen.rules, chosen.start, chosen.floor_rules
     label = name_arg(name)
@@ -648,7 +757,7 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
         for index, cell in enumerate(cells):
             builder.cell = index
             _TERMINALS[cell.rule](builder, cell)
-        _ = bmesh.ops.remove_doubles(builder.bm, verts=list(builder.bm.verts), dist=_WELD)
+        _slab(builder, cells, mitres)
         for face in builder.bm.faces:
             face.smooth = False
         world_aligned(builder.bm, TEXEL_DENSITY / TEXTURE_SIZE)

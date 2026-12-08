@@ -38,7 +38,7 @@ from ._plan import (
     slot_materials,
 )
 from ._plan import footprint as outline_of
-from .facade import RECORD, cornice_profile, eave_profile, facade
+from .facade import RECORD, WALL_DEPTH, cornice_profile, eave_profile, facade
 from .styles import Style, resolve
 
 #: The roofs ``mass`` puts on: flat (a deck, and a parapet unless the facades end in one), or a
@@ -51,9 +51,9 @@ _MOST_FLOORS = 200
 _MOST_WALL = 4_000_000.0  # square metres of facade one call builds (about 50 million triangles)
 _OVERHANG = {"GABLE": 0.3, "HIP": 0.3, "MANSARD": 0.1}  # metres: a MANSARD's eaves run on down its steep slope
 _PITCH = 35.0  # GABLE and HIP roofs' pitch (``shapes.roof``'s default)
-_PARAPET = (0.25, 0.9)  # a FLAT roof's parapet: thickness, height
-_LINING = 0.2  # how thick a FLAT roof makes the facades' own parapet, lining its inside
+_PARAPET = 0.9  # a FLAT roof's parapet's height (it is as thick as the walls)
 _COPING = (0.05, 0.1)  # its coping: how far it comes out each side, its height
+_DECK = 0.1  # a FLAT roof's deck's thickness
 _QUOIN = (0.45, 0.25, 0.3, 0.03, 0.04)  # a long and a short block, a course's height, the joint, how far out
 _PILLAR = (0.3, 0.12)  # a corner pilaster's width along each side, how far out
 _ROOF_COLOUR = (0.24, 0.25, 0.28, 1.0)
@@ -165,43 +165,58 @@ def _cornice_corners(faces: Faces, corners: Floats, sides: Sequence[bpy.types.Ob
         directions = (n1, (n1 + n2) / (1.0 + float(np.dot(n1, n2))), n2)  # out of the side before, the mitre, the side after
         for rule, y, h in sorted(bands[2 * ((k - 1) % count) + 1] & bands[2 * k]):
             profile = _TURNED[rule](h)
-            rows = [[(*(corners[k] - d * p), level + y + z) for p, z in profile] for d in directions]
+            points: list[tuple[float, float, float]] = []
+            rows: list[list[int]] = [[], [], []]  # each row's point for each of the profile's
+            for p, z in profile:
+                if p == 0.0:  # on the wall: the corner itself, one point for all three rows
+                    points.append((float(corners[k][0]), float(corners[k][1]), level + y + z))
+                    for row in rows:
+                        row.append(len(points) - 1)
+                    continue
+                for row, d in zip(rows, directions, strict=True):
+                    out = corners[k] - d * p
+                    row.append(len(points))
+                    points.append((float(out[0]), float(out[1]), level + y + z))
+            polygons = [rows[0], rows[2]]  # the ends, against each facade's own band
             for r in range(2):
                 for j in range(len(profile)):
                     j1 = (j + 1) % len(profile)
-                    (y0, z0), (y1, z1) = profile[j], profile[j1]
-                    across = (-(z1 - z0), y1 - y0)  # the profile side's outward normal in (y, z): it runs clockwise
-                    out = -(directions[r] + directions[r + 1]) / 2.0 * across[0]
-                    faces.add((rows[r][j], rows[r + 1][j], rows[r + 1][j1], rows[r][j1]), 1,
-                              (float(out[0]), float(out[1]), float(across[1])))
+                    corner = list(dict.fromkeys((rows[r][j], rows[r + 1][j], rows[r + 1][j1], rows[r][j1])))
+                    if len(corner) >= 3:  # a side on the wall has none: the band turns on the corner
+                        polygons.append(corner)
+            faces.solid(points, polygons, 1)
 
 
 def _gables(faces: Faces, corners: Floats, base: float) -> None:
-    """The triangles filling a GABLE roof's ends, on the rectangle's shorter sides (``shapes.roof`` puts the ridge along its length)."""
+    """
+    The walls filling a GABLE roof's ends, on the rectangle's shorter sides (``shapes.roof`` puts
+    the ridge along its length): triangles as thick as the walls under them.
+    """
     lengths = np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
     ends = (1, 3) if lengths[0] + lengths[2] >= lengths[1] + lengths[3] else (0, 2)
     half = 0.25 * float(lengths[ends[0]] + lengths[ends[1]])
     rise = half * math.tan(math.radians(_PITCH))
     for k in ends:
         a, b = corners[k], corners[(k + 1) % 4]
-        middle = (a + b) / 2.0
-        facing = (float(b[1] - a[1]), -float(b[0] - a[0]), 0.0)
-        faces.add(((a[0], a[1], base), (b[0], b[1], base), (middle[0], middle[1], base + rise)), 0, facing)
+        inward = np.array((a[1] - b[1], b[0] - a[0])) / float(lengths[k]) * WALL_DEPTH  # left of a counter-clockwise side
+        triangle = [(a, base), (b, base), ((a + b) / 2.0, base + rise)]
+        points = [(*map(float, at + shift), z) for shift in (np.zeros(2), inward) for at, z in triangle]
+        faces.solid(points, [[0, 1, 2], [3, 4, 5], [0, 1, 4, 3], [1, 2, 5, 4], [2, 0, 3, 5]], 0)
 
 
 def _flat(faces: Faces, corners: Floats, base: float, cap: float) -> None:
     """
-    A FLAT roof: a deck at ``base``; a parapet ring with a coping when the facades end at the
-    deck (``cap`` 0), else a lining inside their own ``cap`` metres above it.
+    A FLAT roof: a deck from ``base`` up, inside the facades' walls; when the facades end at the
+    deck (``cap`` 0, else they are their own parapet), a parapet as thick as the walls under a
+    coping. Each a closed solid.
     """
-    faces.add([(float(x), float(y), base) for x, y in corners], 2, (0.0, 0.0, 1.0))
-    if cap > 0.0:
-        faces.prism(corners, base, base + cap, 0, hole=inset(corners, _LINING), bottom=False, outer=False)
-    else:
-        thick, tall = _PARAPET
-        out, cap = _COPING
-        faces.prism(corners, base, base + tall, 0, hole=inset(corners, thick), bottom=False)
-        faces.prism(inset(corners, -out), base + tall, base + tall + cap, 1, hole=inset(corners, thick + out))
+    inner = inset(corners, WALL_DEPTH)
+    faces.prism(inner, base, base + _DECK, 2)
+    if cap == 0.0:
+        out, height = _COPING
+        faces.prism(corners, base, base + _PARAPET, 0, hole=inner)
+        faces.prism(inset(corners, -out), base + _PARAPET, base + _PARAPET + height, 1,
+                    hole=inset(corners, WALL_DEPTH + out))
 
 
 def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: float | None = None,
@@ -209,8 +224,9 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
          name: str = "Building", part: str | None = None) -> bpy.types.Collection:
     """
     Build a building on a footprint: a ``facade`` on each side (its x along the side, its face
-    out), the sides' ends meeting at the footprint's corners; the style's corner dressing (quoins
-    or a pilaster) round each convex corner; a roof at the top of the floors.
+    out), the sides' ends meeting at the footprint's corners, their walls' backs mitred to meet
+    there too; the style's corner dressing (quoins or a pilaster) round each convex corner; a
+    roof at the top of the floors. Every object is closed (Gate 1's ``manifold``).
 
     The facades are ``floors`` x ``floor_height`` tall plus whatever their start rule has above
     the floors (MODERN's parapet). A ``floor_height`` other than the style's resizes the rules'
@@ -222,8 +238,8 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
     :param floors: How many floors, 1 to 200.
     :param floor_height: A floor's height in metres; None takes the style's.
     :param style: A name in ``STYLES`` or a style dict (see ``facade``).
-    :param roof: One of ``ROOF_KINDS``: FLAT (a deck, with a parapet and coping when the facades
-        have none), GABLE (with its end walls filled), HIP or MANSARD.
+    :param roof: One of ``ROOF_KINDS``: FLAT (a deck inside the walls, with a parapet and
+        coping when the facades have none), GABLE (with its end walls filled), HIP or MANSARD.
     :param seed: Seeds each side's facade (each side gets its own).
     :param name: The collection's name; Blender adds ``.001`` if it is taken. Its objects are
         ``<collection>_facade_<side>``, ``<collection>_roof`` and ``<collection>_corners`` (the
@@ -289,7 +305,8 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
             except BaseException:
                 faces.free()
                 raise
-            deck = faces.finish(named(prefix, "_roof"), [*slot_materials(made_materials)[:2], *roofing], collection)
+            deck = faces.finish(named(prefix, "_roof"), [*slot_materials(made_materials)[:2], *roofing], collection,
+                                weld=False)
             created.append(deck)
             _ = stamp(deck, own_part or "roof")
         else:
@@ -297,11 +314,18 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
             covering = adopt(shapes_roof(outline, kind=kind, overhang=_OVERHANG[kind], name=named(prefix, "_roof"),
                                          uv_scale=TEXEL_DENSITY / TEXTURE_SIZE, part=own_part or "roof"))
             cast(bpy.types.Mesh, covering.data).materials.append(roofing[0])
+        # Each corner's mitre: how far the walls' backs stop short of it (convex) or run past it (concave).
+        unit = np.roll(corners, -1, axis=0) - corners
+        unit /= np.linalg.norm(unit, axis=1)[:, None]
+        before = np.roll(unit, 1, axis=0)
+        mitres = WALL_DEPTH * np.tan(np.arctan2(before[:, 0] * unit[:, 1] - before[:, 1] * unit[:, 0],
+                                                np.sum(before * unit, axis=1)) / 2.0)
         placed: list[bpy.types.Object] = []
         for k in range(len(corners)):
             a, b = corners[k], corners[(k + 1) % len(corners)]
             side = adopt(facade(float(np.linalg.norm(b - a)), top + cap, style=sides, seed=seeds.randrange(2**31),
-                                name=named(prefix, f"_facade_{k}"), part=own_part))
+                                name=named(prefix, f"_facade_{k}"), part=own_part,
+                                ends=(float(mitres[k]), float(mitres[(k + 1) % len(corners)]))))
             side.matrix_world = _placed(a, b, level)
             placed.append(side)
         dressing = Faces()
@@ -314,7 +338,8 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
             dressing.free()
             raise
         if len(dressing.bm.faces):
-            dressed = dressing.finish(named(prefix, "_corners"), slot_materials(made_materials)[:2], collection)
+            dressed = dressing.finish(named(prefix, "_corners"), slot_materials(made_materials)[:2], collection,
+                                      weld=False)
             created.append(dressed)
             _ = stamp(dressed, own_part or "trim")
         else:

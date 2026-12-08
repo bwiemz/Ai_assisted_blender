@@ -25,6 +25,7 @@ from .facade import (
     SLOTS,
     TEXEL_DENSITY,
     TEXTURE_SIZE,
+    WALL_DEPTH,
     facade,
 )
 from .grammar import SPLITS, TERMINALS, Cell, evaluate
@@ -61,6 +62,7 @@ __all__ = (
     "TERMINALS",
     "TEXEL_DENSITY",
     "TEXTURE_SIZE",
+    "WALL_DEPTH",
     "WALL_HEIGHT",
     "Cell",
     "evaluate",

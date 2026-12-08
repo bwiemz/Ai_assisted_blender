@@ -87,6 +87,21 @@ def world_co(obj: bpy.types.Object) -> Floats:
     return co_of(mesh_of(obj)) @ m[:3, :3].T + m[:3, 3]
 
 
+def open_edges(obj: bpy.types.Object) -> tuple[int, int]:
+    """The edges of ``obj``'s evaluated mesh that only one face uses, and those three or more do
+    (Gate 1's ``manifold`` counts both)."""
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    assert mesh is not None
+    try:
+        corners = np.zeros(len(mesh.loops), dtype=np.int64)
+        mesh.loops.foreach_get("edge_index", corners)
+        uses = np.bincount(corners, minlength=len(mesh.edges))
+        return int((uses == 1).sum()), int((uses > 2).sum())
+    finally:
+        evaluated.to_mesh_clear()
+
+
 def face_ints(mesh: bpy.types.Mesh, name: str) -> Ints:
     found = mesh.attributes.get(name)
     assert isinstance(found, bpy.types.IntAttribute) and found.domain == 'FACE'
@@ -225,7 +240,7 @@ class FacadeTest(unittest.TestCase):
                 np.testing.assert_allclose((low[0], low[2], high[0], high[2]), (0.0, 0.0, width, height), atol=1e-5)
                 self.assertGreaterEqual(float(low[1]), -building.MOST_PROJECTION - 1e-6)  # out toward -Y
                 self.assertLess(float(low[1]), -0.1)  # cornices, oriels and mullions do come out
-                self.assertLessEqual(float(high[1]), 0.25)  # openings set back
+                self.assertAlmostEqual(float(high[1]), building.WALL_DEPTH, delta=1e-6)  # the wall's back
 
     def test_every_terminal_builds(self) -> None:
         parts = [{"size": "2m", "rule": terminal} for terminal in grammar.TERMINALS]
@@ -306,9 +321,9 @@ class NewStylesTest(unittest.TestCase):
 
     def test_new_styles(self) -> None:
         """EAST_ASIAN, GOTHIC and INDUSTRIAL each build at 12 x 15 m with glazing on every floor. As
-        a 12 x 15 m building of four floors under a gable, each passes Gate 1 (T2 building) but for
-        ``manifold``, which every facade style fails by construction (its facades are open shells,
-        Task 141), and its doors let a character through."""
+        a 12 x 15 m building of four floors under a gable, each passes Gate 1 (T2 building) whole,
+        ``manifold`` included (its facades are closed solids, Task 176), and its doors let a
+        character through."""
         footprint = [(0.0, 0.0), (12.0, 0.0), (12.0, 15.0), (0.0, 15.0)]
         for style in NEW_STYLES:
             with self.subTest(style=style):
@@ -322,8 +337,7 @@ class NewStylesTest(unittest.TestCase):
                     self.assertTrue(set(rules) & set(building.GLAZED), (path, rules))
                 made = building.mass(footprint, floors=4, style=style, roof="GABLE", name=style)
                 result = gate.check(list(made.objects), "T2", "building", record=False)
-                failed = [(c["name"], c["view"], c["value"]) for c in result["checks"]
-                          if c["passed"] is False and c["name"] != "manifold"]
+                failed = [(c["name"], c["view"], c["value"]) for c in result["checks"] if c["passed"] is False]
                 self.assertEqual(failed, [])
                 doors = [c for c in result["checks"] if c["name"] == "size" and c["region"] == "door"]
                 self.assertTrue(doors)
@@ -437,9 +451,9 @@ class MassTest(unittest.TestCase):
                         for z in (0.0, height):
                             gap = float(np.linalg.norm(co - (x, y, z), axis=1).min())
                             self.assertLess(gap, 1e-4, f"{obj.name} at corner {k}, z {z}")
-                front = world_co(facades[0])  # along y = 0: out is -Y, openings set back into the building
+                front = world_co(facades[0])  # along y = 0: out is -Y, the wall's back in the building
                 self.assertLess(float(front[:, 1].min()), -0.1)
-                self.assertLessEqual(float(front[:, 1].max()), 0.25)
+                self.assertLessEqual(float(front[:, 1].max()), building.WALL_DEPTH + 1e-6)
                 (roof,) = [obj for obj in made.objects if obj.name.endswith("_roof")]
                 co = world_co(roof)
                 inside = co[(co[:, 0] > -1e-6) & (co[:, 0] < 10.0 + 1e-6) & (co[:, 1] > -1e-6) & (co[:, 1] < 8.0 + 1e-6)]
@@ -462,8 +476,20 @@ class MassTest(unittest.TestCase):
         co = np.concatenate([world_co(obj) for obj in made.objects])
         self.assertAlmostEqual(float(co[:, 2].max()), 2 * 3.4 + 1.0, delta=0.05)  # MODERN's own parapet
         (roof,) = [obj for obj in made.objects if obj.name.endswith("_roof")]
-        lining = world_co(roof)  # the facades' parapet is lined inside: from the roof its back is never seen
-        self.assertAlmostEqual(float(lining[:, 2].max()), 2 * 3.4 + 1.0, delta=1e-4)
+        self.assertAlmostEqual(float(world_co(roof)[:, 2].min()), 2 * 3.4, delta=1e-4)  # the deck, on the floors
+        # The facades' own parapet, seen from the deck, is the back of their walls: every ray across
+        # the deck at the parapet's height meets a face looking back at it, never a back face.
+        trees = [(obj, BVHTree.FromPolygons(world_co(obj).tolist(), face_vertices(mesh_of(obj)))) for obj in facades]
+        for x, y, way in ((3.0, 3.0, (-1.0, 0.0)), (3.0, 3.0, (0.0, -1.0)), (9.0, 3.0, (1.0, 0.0)), (3.0, 9.0, (0.0, 1.0))):
+            origin, direction = Vector((x, y, 2 * 3.4 + 0.5)), Vector((*way, 0.0))
+            hits: list[tuple[float, Vector]] = []
+            for _, tree in trees:
+                location, normal, _index, distance = tree.ray_cast(origin, direction, 50.0)
+                if location is not None and normal is not None and distance is not None:
+                    hits.append((distance, normal))
+            self.assertTrue(hits, (x, y, way))
+            distance, normal = min(hits, key=lambda h: h[0])
+            self.assertLess(normal.dot(direction), 0.0, (x, y, way, distance))
         tall = building.mass(RECT, floors=4, floor_height=4.0, name="Tall")  # floors kept at another floor height
         self.assertEqual({record(obj)["floors"] for obj in self.facades(tall)}, {4})
         self.assertAlmostEqual(float(world_co(self.facades(tall)[0])[:, 2].max()), 16.0, delta=1e-4)
@@ -559,6 +585,103 @@ class MassTest(unittest.TestCase):
 
 PLAIN = {"start": "floor", "floor_height": 3.0, "floor_rules": ["floor"],
          "rules": {"floor": {"split": "X", "parts": [{"size": "1r", "rule": "WALL"}]}}}
+HEXAGON = [(8.0 * math.cos(a), 8.0 * math.sin(a)) for a in np.linspace(0.0, 2.0 * math.pi, 6, endpoint=False)]
+#: Every terminal, the flags both ways, in one row (for the closed-terminal test).
+SAMPLER = {"start": "row", "rules": {"row": {"split": "X", "parts": [
+    *({"size": "2m", "rule": terminal} for terminal in grammar.TERMINALS),
+    {"size": "2m", "rule": "WALL", "args": {"rusticated": True}},
+    {"size": "2m", "rule": "ARCH_WINDOW", "args": {"keystone": True}}]}}}
+
+
+class ClosedTest(unittest.TestCase):
+    """Task 176: facades and buildings are closed solids, as Gate 1's ``manifold`` check asks."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def facades(self, made: bpy.types.Collection) -> list[bpy.types.Object]:
+        found = [obj for obj in made.objects if building.RECORD in obj]
+        return sorted(found, key=lambda obj: int(obj.name.rsplit("_", 1)[1]))
+
+    def test_facades_are_closed(self) -> None:
+        """Every style's facade, large and small, at several seeds, has no edge one face uses and
+        none three faces do."""
+        sizes = ((12.0, 15.0, 0), (12.0, 15.0, 1), (12.0, 15.0, 2), (12.0, 15.0, 3), (7.3, 9.1, 5), (5.0, 6.0, 0),
+                 (3.0, 4.0, 0))
+        for style in building.STYLES:
+            built = 0
+            for width, height, seed in sizes:
+                with self.subTest(style=style, size=(width, height), seed=seed):
+                    _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                    try:
+                        obj = building.facade(width, height, style=style, seed=seed)
+                    except ValueError:  # a size the style's rules cannot fit
+                        continue
+                    built += 1
+                    self.assertEqual(open_edges(obj), (0, 0))
+            self.assertGreaterEqual(built, 5, style)
+
+    def test_every_terminal_is_closed(self) -> None:
+        """Each terminal, rusticated walls and keystones too, builds closed: one row of them all,
+        and each alone between walls."""
+        self.assertEqual(open_edges(building.facade(2.0 * (len(grammar.TERMINALS) + 2), 4.0, style=SAMPLER)), (0, 0))
+        for terminal in grammar.TERMINALS:
+            with self.subTest(terminal=terminal):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                alone = {"start": "row", "rules": {"row": {"split": "X", "parts": [
+                    {"size": "1m", "rule": "WALL"}, {"size": "2m", "rule": terminal}, {"size": "1m", "rule": "WALL"}]}}}
+                self.assertEqual(open_edges(building.facade(4.0, 4.0, style=alone)), (0, 0))
+
+    def test_buildings_are_closed(self) -> None:
+        """Every style's building, on a rectangle, an L and a hexagon, under every roof its
+        footprint takes, is closed object by object: facades, roof and corners."""
+        rectangle = [(0.0, 0.0), (12.0, 0.0), (12.0, 15.0), (0.0, 15.0)]
+        for style in building.STYLES:
+            for footprint, roofs in ((rectangle, building.ROOF_KINDS), (L_SHAPE, ("FLAT",)),
+                                     (HEXAGON, ("FLAT", "HIP", "MANSARD"))):
+                for roof in roofs:
+                    with self.subTest(style=style, corners=len(footprint), roof=roof):
+                        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                        made = building.mass(footprint, floors=2, style=style, roof=roof)
+                        for obj in made.objects:
+                            self.assertEqual(open_edges(obj), (0, 0), obj.name)
+
+    def test_walls_are_mitred(self) -> None:
+        """Where two facades meet, their walls meet on the corner's mitre: at a convex right angle
+        each wall's back stops the wall's depth short of the corner, at a concave one it runs that
+        far past it, and on a hexagon by the depth times tan(30 degrees)."""
+        depth = building.WALL_DEPTH
+        for footprint in (L_SHAPE, HEXAGON):
+            with self.subTest(corners=len(footprint)):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                made = building.mass(footprint, floors=1, style=PLAIN)
+                corners = np.array(footprint)
+                unit = np.roll(corners, -1, axis=0) - corners
+                unit /= np.linalg.norm(unit, axis=1)[:, None]
+                before = np.roll(unit, 1, axis=0)
+                turns = np.arctan2(before[:, 0] * unit[:, 1] - before[:, 1] * unit[:, 0], np.sum(before * unit, axis=1))
+                mitres = depth * np.tan(turns / 2.0)
+                facades = self.facades(made)
+                self.assertEqual(len(facades), len(footprint))
+                for k, obj in enumerate(facades):
+                    co = co_of(mesh_of(obj))
+                    back = co[np.abs(co[:, 1] - depth) < 1e-6]
+                    width = float(record(obj)["width"])
+                    np.testing.assert_allclose((back[:, 0].min(), back[:, 0].max()),
+                                               (mitres[k], width - mitres[(k + 1) % len(footprint)]), atol=1e-6)
+
+    def test_ends_are_checked(self) -> None:
+        """``ends`` is two numbers, each at most 4 m either way; anything else is refused by name."""
+        for bad, error in ((0.3, TypeError), ((0.3, "x"), TypeError), ((0.1, 0.2, 0.3), ValueError),
+                           ((0.3, float("nan")), ValueError), ((5.0, 0.0), ValueError)):
+            with self.subTest(ends=bad), self.assertRaisesRegex(error, "ends"):
+                building.facade(4.0, 3.0, ends=bad)  # pyright: ignore[reportArgumentType] (MCP callers send any JSON)
+        self.assertEqual(len(bpy.data.objects), 0)
+
+    def test_closed_facade_cost(self) -> None:
+        """Closing a facade at most doubles its faces: 12 x 15 m of VICTORIAN had 1,237 open."""
+        self.assertLessEqual(len(mesh_of(building.facade(12.0, 15.0)).polygons), 2 * 1237)
 
 
 class BuildingMinorsTest(unittest.TestCase):

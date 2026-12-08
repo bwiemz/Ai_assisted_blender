@@ -152,49 +152,74 @@ class Faces:
         self.bm: bmesh.types.BMesh = bmesh.new()
 
     def add(self, corners: Sequence[Sequence[float]], material: int, facing: Sequence[float]) -> bmesh.types.BMFace:
-        made = self.bm.faces.new([self.bm.verts.new(c) for c in corners])
+        return self._face([self.bm.verts.new(c) for c in corners], material, facing)
+
+    def _face(self, verts: Sequence[bmesh.types.BMVert], material: int, facing: Sequence[float]) -> bmesh.types.BMFace:
+        made = self.bm.faces.new(verts)
         made.normal_update()
         if made.normal.dot(Vector(facing)) < 0.0:
             made.normal_flip()
         made.material_index = material
         return made
 
+    def solid(self, points: Sequence[Sequence[float]], polygons: Sequence[Sequence[int]], material: int) -> None:
+        """A closed solid: ``points`` shared by its ``polygons`` (welded with nothing else), wound to look out."""
+        verts = [self.bm.verts.new(point) for point in points]
+        made = [self.bm.faces.new([verts[i] for i in polygon]) for polygon in polygons]
+        for face in made:
+            face.material_index = material
+        _ = bmesh.ops.recalc_face_normals(self.bm, faces=made)
+
     def prism(self, outline: Floats, z0: float, z1: float, material: int, *, hole: Floats | None = None,
               bottom: bool = True, outer: bool = True) -> None:
         """
-        A prism on a counter-clockwise outline from ``z0`` up to ``z1``; with ``hole`` (the
-        outline moved inward, corner for corner) a ring round it. ``bottom=False`` leaves it open
-        below, ``outer=False`` a ring without its outer sides (a lining).
+        A prism on a counter-clockwise outline from ``z0`` up to ``z1``, its faces sharing their
+        corners (a closed solid unless left open); with ``hole`` (the outline moved inward, corner
+        for corner) a ring round it. ``bottom=False`` leaves it open below, ``outer=False`` a ring
+        without its outer sides (a lining).
         """
         count = len(outline)
-        rings = ([(outline, 1.0)] if outer or hole is None else []) + ([] if hole is None else [(hole, -1.0)])
+        made: dict[tuple[int, int, int], bmesh.types.BMVert] = {}
+
+        def vert(ring: int, k: int, level: int) -> bmesh.types.BMVert:
+            key = (ring, k % count, level)
+            if key not in made:
+                point = (outline if ring == 0 else cast(Floats, hole))[k % count]
+                made[key] = self.bm.verts.new((float(point[0]), float(point[1]), (z0, z1)[level]))
+            return made[key]
+
+        rings = ([(0, 1.0)] if outer or hole is None else []) + ([] if hole is None else [(1, -1.0)])
         for ring, sign in rings:  # the outer sides look out, the hole's look into it
+            points = outline if ring == 0 else cast(Floats, hole)
             for k in range(count):
-                a, b = ring[k], ring[(k + 1) % count]
+                a, b = points[k], points[(k + 1) % count]
                 normal = (sign * float(b[1] - a[1]), -sign * float(b[0] - a[0]), 0.0)
-                self.add(((a[0], a[1], z0), (b[0], b[1], z0), (b[0], b[1], z1), (a[0], a[1], z1)), material, normal)
-        for z, facing, wanted in ((z1, 1.0, True), (z0, -1.0, bottom)):
+                _ = self._face((vert(ring, k, 0), vert(ring, k + 1, 0), vert(ring, k + 1, 1), vert(ring, k, 1)), material,
+                               normal)
+        for level, facing, wanted in ((1, 1.0, True), (0, -1.0, bottom)):
             if not wanted:
                 continue
             if hole is None:
-                self.add([(float(x), float(y), z) for x, y in outline], material, (0.0, 0.0, facing))
+                _ = self._face([vert(0, k, level) for k in range(count)], material, (0.0, 0.0, facing))
                 continue
             for k in range(count):
-                a, b, c, d = outline[k], outline[(k + 1) % count], hole[(k + 1) % count], hole[k]
-                self.add([(float(p[0]), float(p[1]), z) for p in (a, b, c, d)], material, (0.0, 0.0, facing))
+                corners = (vert(0, k, level), vert(0, k + 1, level), vert(1, k + 1, level), vert(1, k, level))
+                _ = self._face(corners, material, (0.0, 0.0, facing))
 
     def free(self) -> None:
         self.bm.free()
 
     def finish(self, name: str, slots: Sequence[bpy.types.Material], collection: bpy.types.Collection, *,
-               uvs: bool = True) -> bpy.types.Object:
+               uvs: bool = True, weld: bool = True) -> bpy.types.Object:
         """
-        The faces welded, flat, with world-aligned UVs (unless ``uvs`` is False: the caller laid
-        its own), as a new object named ``name`` in ``collection``; nothing is left behind if
-        that fails. Frees the bmesh.
+        The faces welded (unless ``weld`` is False: each piece is a closed solid of its own, and
+        welding would join those that touch), flat, with world-aligned UVs (unless ``uvs`` is
+        False: the caller laid its own), as a new object named ``name`` in ``collection``;
+        nothing is left behind if that fails. Frees the bmesh.
         """
         try:
-            _ = bmesh.ops.remove_doubles(self.bm, verts=list(self.bm.verts), dist=WELD)
+            if weld:
+                _ = bmesh.ops.remove_doubles(self.bm, verts=list(self.bm.verts), dist=WELD)
             for face in self.bm.faces:
                 face.smooth = False
             if uvs:
