@@ -493,8 +493,8 @@ class Shots:
 
     def done(self, error):
         """The record written (its shots, none on an ``error``, and the lighting read back) and the
-        ``gym`` step reported, then the tick unregistered and the editor let quit, each whatever the
-        one before raised."""
+        ``gym`` step reported (not when writing raised); then, whatever those raised, the tick
+        unregistered and the editor let quit, last."""
         handle, self.handle = self.handle, None
         with contextlib.ExitStack() as last:
             last.callback(unreal.EditorPythonScripting.set_keep_python_script_alive, False)

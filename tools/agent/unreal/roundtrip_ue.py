@@ -462,8 +462,9 @@ class Shot:
 
     def done(self, file, error):
         """The readback written with its ``render`` (``file`` and ``error``), the ``roundtrip`` step
-        reported (ok: the readback is written) and the ``render`` step (ok unless ``error``), then the
-        tick unregistered and the editor let quit, each whatever the one before raised."""
+        reported (ok: the readback is written) and the ``render`` step (ok unless ``error``; neither
+        when writing raised); then, whatever those raised, the tick unregistered and the editor let
+        quit, last."""
         handle, self.handle = self.handle, None
         with contextlib.ExitStack() as last:
             last.callback(unreal.EditorPythonScripting.set_keep_python_script_alive, False)
