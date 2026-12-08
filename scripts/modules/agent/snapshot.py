@@ -300,16 +300,24 @@ def resolve_views(views: str | Sequence[str]) -> list[str]:
     return found
 
 
-def _view_projection(view: str, centre: Vector, radius: float) -> tuple[Matrix, Matrix]:
+#: The near and far planes' distances from the camera, in radii of the framed sphere (the camera
+#: stands two radii from its centre): the sphere with half a radius to spare either way.
+_CLIP = (0.5, 3.5)
+
+
+def _view_projection(view: str, centre: Vector, radius: float, clip: tuple[float, float] = _CLIP
+                     ) -> tuple[Matrix, Matrix]:
     """View matrix (world to camera, camera looks down -Z) and orthographic projection."""
     direction, up_hint = view_vectors(view)
-    return _look(direction, up_hint, centre, radius)
+    return _look(direction, up_hint, centre, radius, clip)
 
 
-def _look(direction: Vector, up_hint: Vector, centre: Vector, radius: float) -> tuple[Matrix, Matrix]:
+def _look(direction: Vector, up_hint: Vector, centre: Vector, radius: float, clip: tuple[float, float] = _CLIP
+          ) -> tuple[Matrix, Matrix]:
     """
     ``_view_projection`` for any direction: the camera on ``direction`` from ``centre`` (not
-    parallel to ``up_hint``), framing a sphere of ``radius``.
+    parallel to ``up_hint``), framing a sphere of ``radius``, its near and far planes ``clip``
+    radii from the camera.
     """
     to_camera = direction.normalized()
     up = up_hint.normalized()
@@ -326,7 +334,7 @@ def _look(direction: Vector, up_hint: Vector, centre: Vector, radius: float) -> 
     view_matrix = rotation.to_4x4()
     view_matrix.translation = -(rotation @ eye)
 
-    near, far = radius * 0.5, radius * 3.5
+    near, far = radius * clip[0], radius * clip[1]
     s = 1.0 / (radius * 1.05)
     projection = Matrix((
         (s, 0.0, 0.0, 0.0),
@@ -404,6 +412,16 @@ def _check_bounds(value: object) -> tuple[Vector, float]:
         raise TypeError(f"bounds: the centre must be 3 numbers (x, y, z), not {shown(centre)}")
     point = Vector([number(v, f"bounds centre[{i}]") for i, v in enumerate(centre)])
     return point, number(radius, "bounds radius", low=0.0, above=True)
+
+
+def _check_clip(value: object) -> tuple[float, float]:
+    """``gbuffer``'s ``clip``: (near, far) in radii from the camera, 0 <= near < far, checked."""
+    if isinstance(value, str) or not isinstance(value, Sequence) or len(value) != 2:
+        raise TypeError(f"clip must be (near, far) in radii from the camera, not {shown(value)}")
+    near, far = (number(v, f"clip[{i}]", low=0.0) for i, v in enumerate(value))
+    if far <= near:
+        raise ValueError(f"clip: the far plane ({far:g}) must lie beyond the near one ({near:g})")
+    return near, far
 
 
 @dataclass
@@ -533,16 +551,16 @@ def _render(
 
 
 def _frame(objects: Iterable[bpy.types.Object | str], view: str, framing: Sequence[bpy.types.Object] | None,
-           bounds: tuple[Vector, float] | None = None
+           bounds: tuple[Vector, float] | None = None, clip: tuple[float, float] = _CLIP
            ) -> tuple[list[bpy.types.Object], bpy.types.Depsgraph, Matrix, Matrix]:
     """
     The objects with geometry, the evaluated depsgraph, and the view and projection framing them
-    (or ``framing``'s objects, or the sphere ``bounds``: (centre, radius)).
+    (or ``framing``'s objects, or the sphere ``bounds``: (centre, radius)), clipped at ``clip``.
     """
     objs = _resolve(objects)
     depsgraph = bpy.context.evaluated_depsgraph_get()
     centre, radius = bounds if bounds is not None else _world_bounds(list(framing) if framing else objs, depsgraph)
-    view_matrix, projection = _view_projection(view, centre, radius)
+    view_matrix, projection = _view_projection(view, centre, radius, clip)
     return objs, depsgraph, view_matrix, projection
 
 
@@ -771,7 +789,8 @@ class GBuffer:
 
 def gbuffer(objects: Iterable[bpy.types.Object | str], view: str = "front", *, size: int = 384,
             attributes: Sequence[str] = (), direction: Sequence[float] | None = None,
-            bounds: tuple[Sequence[float], float] | None = None) -> GBuffer:
+            bounds: tuple[Sequence[float], float] | None = None,
+            clip: tuple[float, float] | None = None) -> GBuffer:
     """
     The visibility buffer of one view of the evaluated objects, framed as ``view_pixels`` frames
     them, for shading on the CPU (``toon.shade``) or reading mesh values per pixel. The scene is
@@ -786,8 +805,12 @@ def gbuffer(objects: Iterable[bpy.types.Object | str], view: str = "front", *, s
         (-Y), as the named views have it: ``(0, -1, 0)`` draws as ``"front"`` does.
     :param bounds: ``(centre, radius)``: frame this world-space sphere instead of the objects'
         bounds, as ``view_pixels`` does.
+    :param clip: ``(near, far)``: the near and far planes' distances from the camera, in radii of
+        the framed sphere (the camera stands two radii from its centre); None: (0.5, 3.5). Unreal's
+        orthographic shots (the lookdev gym's) clip at (0, 4).
     :raises ValueError: For an attribute ``GBuffer.attribute`` cannot read (an edge domain, a
-        matrix, ...), or a direction of length 0.
+        matrix, ...), a direction of length 0, or a ``clip`` whose far plane is not beyond its near
+        one or whose near plane is behind the camera.
     """
     size = _check_size(size)
     names = cast(object, attributes)  # callers send any JSON
@@ -795,14 +818,15 @@ def gbuffer(objects: Iterable[bpy.types.Object | str], view: str = "front", *, s
             not all(isinstance(n, str) for n in names):
         raise TypeError(f"attributes must be a list of attribute names, not {attributes!r}")
     sphere = None if bounds is None else _check_bounds(bounds)
+    planes = _CLIP if clip is None else _check_clip(clip)
     if direction is None:
-        objs, depsgraph, view_matrix, projection = _frame(objects, view, None, sphere)
+        objs, depsgraph, view_matrix, projection = _frame(objects, view, None, sphere, planes)
     else:
         towards = _direction(direction)
         objs = _resolve(objects)
         depsgraph = bpy.context.evaluated_depsgraph_get()
         centre, radius = sphere if sphere is not None else _world_bounds(objs, depsgraph)
-        view_matrix, projection = _look(towards, _up_for(towards), centre, radius)
+        view_matrix, projection = _look(towards, _up_for(towards), centre, radius, planes)
     return _draw_gbuffer(objs, depsgraph, view_matrix, projection, size, attributes)
 
 

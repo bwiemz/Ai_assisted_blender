@@ -476,6 +476,15 @@ class GymTest(unittest.TestCase):
             return None
 
         asked: list[object] = []
+        checked: list[str] = []
+
+        def no_objects(_manifest: object) -> list[object]:
+            return []
+
+        def played(_objs: object, action: str) -> tuple[object, ...]:
+            checked.append(action)  # Blender's side, checked before Unreal runs
+            self.assertIsNone(gpu.holder())
+            return (None, None, None, None)
 
         def fake_views(_manifest: object, views: object) -> list[gym.View]:
             asked.append(views)  # a preset is its views: TURNTABLE_8 is 8
@@ -484,7 +493,8 @@ class GymTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(folder / "labels")}), \
                 mock.patch.object(ue, "run_script", fake_run), mock.patch.object(ue, "make_project", fake_project), \
-                mock.patch.object(gym, "_build", no_build), mock.patch.object(gym, "_blender_views", fake_views):
+                mock.patch.object(gym, "_build", no_build), mock.patch.object(gym, "_blender_views", fake_views), \
+                mock.patch.object(gym, "_blender_objects", no_objects), mock.patch.object(gym, "_played", played):
             with self.assertRaises(Stop):
                 _ = gym.strip(str(path), "Hero_Slash", project=folder / "Project")
             self.assertIsNone(gpu.holder())
@@ -499,6 +509,7 @@ class GymTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "frames"):
                 _ = gym.strip(str(path), "Hero_Slash", frames=0, project=folder / "Project")
         self.assertEqual(len(calls), 1)
+        self.assertEqual(checked[0], "Hero_Slash")
         self.assertEqual(asked[0], ["three_quarter"])
         holder = held[0]
         assert holder is not None

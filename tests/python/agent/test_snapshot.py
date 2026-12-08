@@ -297,6 +297,22 @@ class GBufferTest(unittest.TestCase):
         points = gb.point_values(0, np.arange(4, dtype=np.float64))
         self.assertTrue(np.all((points[drawn] >= 0.0) & (points[drawn] <= 3.0)))
 
+    def test_gbuffer_clip_planes(self) -> None:
+        """clip sets the near and far planes in radii from the camera (twice the radius from the
+        centre): by default (0.5, 3.5) a plane 1.8 radii toward the camera is clipped; with
+        (0, 4) it is drawn. A bad clip is refused naming it."""
+        bpy.ops.mesh.primitive_plane_add(size=0.4, location=(0.0, -0.9, 0.0), rotation=(math.radians(90.0), 0.0, 0.0))
+        near = bpy.context.active_object
+        assert near is not None
+        bounds = ((0.0, 0.0, 0.0), 0.5)
+        self.assertEqual(int((agent.snapshot.gbuffer([near], "front", size=64, bounds=bounds).tri >= 0).sum()), 0)
+        wide = agent.snapshot.gbuffer([near], "front", size=64, bounds=bounds, clip=(0.0, 4.0))
+        self.assertGreater(int((wide.tri >= 0).sum()), 100)
+        for bad, error in (((1.0, 0.5), ValueError), ((-0.1, 2.0), ValueError), ((0.0,), TypeError),
+                           ("near", TypeError), ((0.0, float("nan")), ValueError)):
+            with self.subTest(clip=bad), self.assertRaisesRegex(error, "clip"):
+                _ = agent.snapshot.gbuffer([near], "front", size=64, bounds=bounds, clip=bad)  # pyright: ignore[reportArgumentType]
+
     def test_gbuffer_two_objects(self) -> None:
         far, _mesh = add_cube(size=2.0)
         near, _mesh = add_cube(size=1.0, location=(0.5, -2.0, 0.0))  # nearer the front camera at -Y

@@ -73,6 +73,10 @@ STRIP_SHEET_FILE = "strip_sheet.png"
 STRIP_FORMAT = "AGENT_GYM_STRIP"
 #: Pixels a side of each shot, in both programs.
 SIZE = 512
+#: The near and far planes of Unreal's orthographic shots (``gym_ue.camera``), in radii of the
+#: framed sphere from the camera: Blender draws with the same, so a pose reaching past the sphere
+#: (a lunge toward the camera) is drawn by both or neither.
+UE_CLIP = (0.0, 4.0)
 #: Pixels a side of each cell of the sheet.
 SHEET_CELL = 256
 PASS_IOU = 0.95
@@ -531,6 +535,13 @@ def _object_names(manifest: Mapping[str, Any]) -> list[str]:
     return [str(mesh["object"]) for mesh in _mesh_entries(manifest) if mesh.get("object")]
 
 
+def _blender_objects(manifest: Mapping[str, Any]) -> list[Any]:
+    """The export's objects in the open file (``_blender_views`` checked they are there)."""
+    import bpy
+
+    return [bpy.data.objects[name] for name in _object_names(manifest)]
+
+
 def _blender_views(manifest: Mapping[str, Any], views: str | Sequence[str]) -> list[View]:
     """
     Blender's side, before Unreal runs: the export's objects are in the open file, and each view's
@@ -587,36 +598,61 @@ def _at_rest(objs: Sequence[Any]) -> Generator[None, None, None]:
         bpy.context.view_layer.update()
 
 
-@contextlib.contextmanager
-def _playing(objs: Sequence[Any], action_name: str) -> Generator[Callable[[float], None], None, None]:
+def _played(objs: Sequence[Any], action_name: str) -> tuple[Any, Any, Any, Any]:
     """
-    The one armature deforming ``objs`` playing the action ``action_name`` (with the slot the
-    export plays it with, no NLA, in Pose Position): yields ``at(frame)``, which shows that frame
-    (fractions too). Afterwards the armature's action, slot, NLA use, pose channels, pose position
-    and every other property of it the slot keys (``_keyed``), and the scene's frame, are as they
-    were.
+    What the strip plays, resolved as ``agent.export`` resolves it: the armature deforming
+    ``objs`` (each one's first Armature modifier with a rig, else its armature parent:
+    ``armature_of``), the action ``action_name`` and the slot of it that animates that armature's
+    bones (``engines._bone_slot``), and the scene. Read only; ``strip`` checks it before Unreal
+    runs.
 
-    :raises RuntimeError: Unless exactly one armature deforms ``objs``, for an action the open
-        file lacks, or an armature in NLA tweak mode.
+    :raises RuntimeError: Unless exactly one armature deforms ``objs``, for an action the open file
+        lacks or one that animates none of its bones, an armature in NLA tweak mode, or no scene.
     """
     import bpy
-    from agent.mocap import _pose  # the slot export picks to play an action with
+    from agent.export._records import armature_of  # the export's own rig
+    from agent.export.engines import _bone_slot  # pyright: ignore[reportPrivateUsage]  (the slot the export plays)
 
-    rigs = _rigs(objs)
+    rigs: dict[str, Any] = {}
+    for obj in objs:
+        rig = obj if obj.type == 'ARMATURE' else armature_of(obj)
+        if rig is not None:
+            rigs.setdefault(rig.name, rig)
     if len(rigs) != 1:
         raise RuntimeError(f"the strip plays one armature's action, and {len(rigs)} armatures deform "
                            f"{[obj.name for obj in objs]}")
-    rig = rigs[0]
+    rig = next(iter(rigs.values()))
     action = bpy.data.actions.get(action_name)
     if action is None:
         raise RuntimeError(f"the open file has no action {action_name!r}: open the file the export came from")
-    slot = _pose.action_slot(action, rig)
+    slot = _bone_slot(action, rig)
+    if slot is None:
+        raise RuntimeError(f"action {action_name!r} animates no bone of {rig.name!r}: open the file the export "
+                           "came from")
     data = rig.animation_data
     if data is not None and data.use_tweak_mode:
         raise RuntimeError(f"{rig.name!r} is in NLA tweak mode: leave it for the strip to play {action_name!r}")
     scene = bpy.context.scene
     if scene is None:
         raise RuntimeError("the strip plays the action in a scene, and there is none")
+    return rig, action, slot, scene
+
+
+@contextlib.contextmanager
+def _playing(objs: Sequence[Any], action_name: str) -> Generator[Callable[[float], None], None, None]:
+    """
+    The armature deforming ``objs`` playing the action ``action_name`` (``_played``: with the slot
+    the export plays it with, no NLA, in Pose Position): yields ``at(frame)``, which shows that
+    frame (fractions too). Afterwards the armature's action, slot, NLA use, pose channels, pose
+    position and every other property of it the slot keys (``_keyed``), and the scene's frame, are
+    as they were.
+
+    :raises RuntimeError: As ``_played``.
+    """
+    import bpy
+
+    rig, action, slot, scene = _played(objs, action_name)
+    data = rig.animation_data
     frame = (scene.frame_current, scene.frame_subframe)
     kept = None if data is None else (data.action, data.action_slot, data.use_nla)
     pose = rig.pose
@@ -700,9 +736,7 @@ def _blender_terms(manifest: Mapping[str, Any], sphere: tuple[list[float], float
                    ) -> tuple[list[Any], tuple[list[float], float], list[float]]:
     """The export's objects in the open file, the sphere both programs frame and the preset's sun,
     in Blender's axes and units."""
-    import bpy
-
-    objs = [bpy.data.objects[name] for name in _object_names(manifest)]
+    objs = _blender_objects(manifest)
     per_meter = float(cast(Mapping[str, Any], manifest["units"])["per_meter"])
     centre = (UE_AXES.T @ np.array(sphere[0])) / per_meter
     bounds = ([float(v) for v in centre], sphere[1] / per_meter)
@@ -715,7 +749,7 @@ def _draw(objs: Sequence[Any], name: str, bounds: tuple[list[float], float], sun
     outlines, and where it covers: rows top first, as Unreal's shots are read."""
     from agent import snapshot, toon
 
-    buffer = snapshot.gbuffer(objs, name, size=SIZE, attributes=attributes, bounds=bounds)
+    buffer = snapshot.gbuffer(objs, name, size=SIZE, attributes=attributes, bounds=bounds, clip=UE_CLIP)
     return toon.shade(buffer, light=sun, outlines=False)[::-1], (buffer.tri >= 0)[::-1]
 
 
@@ -954,8 +988,9 @@ def strip(manifest_path: str, animation: str, *, frames: int = 8, view: str = "t
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: For an action the export lacks (naming those it has), a ``view`` that is
         not one view, ``frames`` out of range, an export without its frame rate, or as ``run``.
-    :raises RuntimeError: As ``run``; unless one armature deforms the export's objects, or if the
-        open file lacks the action.
+    :raises RuntimeError: As ``run``; unless one armature deforms the export's objects, for an
+        action the open file lacks or one animating none of its bones, or an armature in NLA tweak
+        mode (``_played``): all checked before Unreal runs.
     """
     if not isinstance(cast(object, animation), str):
         raise TypeError(f"animation must be an action's name, not {type(animation).__name__}")
@@ -980,6 +1015,7 @@ def strip(manifest_path: str, animation: str, *, frames: int = 8, view: str = "t
     shot_views = _blender_views(manifest, [view])
     if len(shot_views) != 1:
         raise ValueError(f"view must be one view, not {view!r} ({len(shot_views)} views)")
+    _ = _played(_blender_objects(manifest), animation)  # Blender's side, before Unreal spends a run
     folder = Path(out).expanduser().resolve() if out is not None else path.parent / "gym"
     with gpu.lock("unreal"):
         _unload_critic()
