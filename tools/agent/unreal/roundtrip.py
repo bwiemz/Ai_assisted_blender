@@ -59,6 +59,8 @@ What is compared (``expected`` gives each, ``roundtrip_ue.py`` reads each back t
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
 import json
 import math
 import os
@@ -79,7 +81,7 @@ if str(MODULES) not in sys.path:  # agent_labels, when Blender's own modules do 
 import ue  # beside this file
 from agent_labels import gpu  # scripts/modules
 
-__all__ = ("DEFAULT_PROJECT", "ROUNDTRIP_FILE", "compare", "expected", "run", "slot_key")
+__all__ = ("DEFAULT_PROJECT", "ROUNDTRIP_FILE", "compare", "expected", "run", "slot_key", "unload_critic")
 
 #: What an export's manifest says it is (``agent.export.MANIFEST_FORMAT``).
 MANIFEST_FORMAT = "agent.export/1"
@@ -93,6 +95,8 @@ SHEET_FILE = "roundtrip_sheet.png"
 DEFAULT_PROJECT = Path(os.environ.get("BLENDER_AGENT_UE_PROJECT", "~/BlenderAgent/ue/AgentCheck"))
 #: The code plugin the round-trip needs (``tools/agent/unreal/Plugins``).
 PLUGIN = "BlenderAgentRuntime"
+#: The critic worker's client, beside this folder in the source tree and in the install.
+CRITIC_CLIENT = HERE.parent / "critic" / "client.py"
 #: Centimetres a bound or a socket may be off (Unreal keeps positions as 32-bit floats).
 PLACE_TOLERANCE = 0.01
 #: And, of a bound, this share of the level's size.
@@ -827,10 +831,25 @@ def run(manifest_path: str, *, project: Path | None = None, render: bool = False
     path = Path(manifest_path).expanduser().resolve()
     manifest = _read(path.parent, path.name, "the manifest")
     with gpu.lock("unreal"):
-        import gym  # beside this file; imported here, as gym imports this module
-
-        gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (the gym's courtesy to the critic, the same worker)
+        unload_critic()
         return _run(manifest, path, want, project, render)
+
+
+def unload_critic() -> None:
+    """
+    Ask the critic worker, if one runs, to unload its models, freeing their VRAM for Unreal. Called
+    with the GPU lock held, so no score can load them again before Unreal is done. Best effort: no
+    client, no worker or a bad ``BLENDER_AGENT_CRITIC_PORT`` lets Unreal go ahead.
+    """
+    if not CRITIC_CLIENT.is_file():
+        return
+    spec = importlib.util.spec_from_file_location("agent_critic_client", CRITIC_CLIENT)
+    if spec is None or spec.loader is None:
+        return
+    critic = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(critic)
+    with contextlib.suppress(ValueError):  # a port variable that is not a port: no worker to reach
+        _ = critic.unload()
 
 
 def _run(manifest: dict[str, Any], path: Path, want: dict[str, Any], project: Path | None,

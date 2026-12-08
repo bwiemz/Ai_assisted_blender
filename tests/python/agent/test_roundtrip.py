@@ -652,7 +652,6 @@ class RoundtripCompareTest(unittest.TestCase):
     def test_run_holds_the_gpu(self) -> None:
         """``run`` holds the GPU (``agent_labels.gpu.lock("unreal")``) while Unreal builds and runs,
         first asking the critic to unload; inside a check that holds it already, it goes straight on."""
-        import gym  # beside roundtrip.py: its _unload_critic is the courtesy run asks of the critic
         from agent_labels import gpu
         bpy.ops.wm.read_factory_settings(use_empty=True)
         manifest = self.write("manifest.json", STATIC)
@@ -670,7 +669,7 @@ class RoundtripCompareTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"BLENDER_AGENT_LABELS": str(self.folder / "labels")}), \
                 mock.patch.object(ue, "make_project", return_value=Path("Project.uproject")), \
                 mock.patch.object(ue, "build_plugins", build), mock.patch.object(ue, "run_script", run_script), \
-                mock.patch.object(gym, "_unload_critic", lambda: held.append(gpu.holder())):
+                mock.patch.object(roundtrip, "unload_critic", lambda: held.append(gpu.holder())):
             self.assertTrue(roundtrip.run(str(manifest))["passed"])
             self.assertEqual([cast(dict[str, Any], h)["owner"] if h else None for h in held], ["unreal"] * 3)
             self.assertIsNone(gpu.holder())

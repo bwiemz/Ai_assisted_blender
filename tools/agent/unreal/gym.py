@@ -37,7 +37,6 @@ Lighting presets are ``lighting/<name>.json`` beside this file (``lighting_prese
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import json
 import math
 import re
@@ -109,7 +108,7 @@ STAGED_COLOUR = 0.01
 #: How far other numbers read back may be from the preset's, relative (absolute below 1).
 STAGED_TOLERANCE = 1e-4
 #: The critic worker's client, beside this folder in the source tree and in the install.
-CRITIC_CLIENT = HERE.parent / "critic" / "client.py"
+CRITIC_CLIENT = roundtrip.CRITIC_CLIENT
 #: Seconds the editor waits before the first shot, for the shaders the import brings to compile.
 SHADER_WAIT = 90.0
 #: Unreal's axes for Blender's, as ``agent.export`` writes a UE5 export (its ``blender_to_engine``);
@@ -878,20 +877,8 @@ def _shoot(path: Path, manifest: Mapping[str, Any], shot_views: Sequence[View], 
 
 
 def _unload_critic() -> None:
-    """
-    Ask the critic worker, if one runs, to unload its models, freeing their VRAM for Unreal. Called
-    with the GPU lock held, so no score can load them again before Unreal is done. Best effort: no
-    client, no worker or a bad ``BLENDER_AGENT_CRITIC_PORT`` lets Unreal go ahead.
-    """
-    if not CRITIC_CLIENT.is_file():
-        return
-    spec = importlib.util.spec_from_file_location("agent_critic_client", CRITIC_CLIENT)
-    if spec is None or spec.loader is None:
-        return
-    critic = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(critic)
-    with contextlib.suppress(ValueError):  # a port variable that is not a port: no worker to reach
-        _ = critic.unload()
+    """``roundtrip.unload_critic``: the critic unloads its models before Unreal runs (best effort)."""
+    roundtrip.unload_critic()
 
 
 def run(manifest_path: str, *, views: str | Sequence[str] = "TURNTABLE_8", lighting: str = "toon_default",

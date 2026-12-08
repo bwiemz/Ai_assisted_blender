@@ -42,10 +42,10 @@ from ..texture._png import write_png
 from ..texture.layers import CHANNELS
 from ..texture.pack import export_texture_set, pack
 from ..uv import LIGHTMAP_RECORD
-from . import _unit_bones
 from ._read import FileScene
 from ._read import read as read_file
 from ._records import armature_of, owned, record
+from ._unit_bones import scaled as unit_bones_scaled
 from ._unreal import unreal_script
 from .checks import (
     FILE_FORMAT,
@@ -815,7 +815,7 @@ def _write(session: _Session, target: str, path: Path, objects: Sequence[bpy.typ
         options["use_triangles"] = False
     types = cast(Any, {obj.type for obj in objects})  # the operator's enum set: object types
     unit = session.unit_bones if session.unit_bones is not None and session.unit_bones[0] in objects else None
-    with contextlib.nullcontext() if unit is None else _unit_bones.scaled(*unit):
+    with contextlib.nullcontext() if unit is None else unit_bones_scaled(*unit):
         _wrote(bpy.ops.export_scene.fbx(filepath=str(path), use_selection=True, object_types=types,
                                         bake_anim=animate, bake_anim_use_all_bones=True,
                                         bake_anim_use_nla_strips=False, bake_anim_use_all_actions=False,
