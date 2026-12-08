@@ -12,7 +12,7 @@ Cities: road networks (``road_network``: a grid, rings and spokes, or an organic
 
 Typical use::
 
-    graph = agent.city.road_network((0, 0, 800, 600), kind="ORGANIC", jitter=0.2, seed=4)
+    graph = agent.city.road_network((0, 0, 800, 600), kind="ORGANIC", seed=4)
     for k, block in enumerate(agent.city.blocks(graph)):
         for lot in agent.city.lots(block, frontage=12.0, seed=k):
             ...  # a building's footprint, for agent.building.mass(lot, floors=4)

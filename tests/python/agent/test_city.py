@@ -7,6 +7,7 @@
 """Cities: ``agent.city``'s road networks, the blocks between their roads and the lots in a block."""
 
 import importlib
+import itertools
 import json
 import math
 import time
@@ -20,6 +21,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from agent import building, city, terrain
+from agent.city import layout
 from mathutils import Vector
 
 Floats = npt.NDArray[np.float64]
@@ -50,6 +52,40 @@ def connected(graph: city.RoadGraph) -> bool:
     return len(seen) == len(graph.nodes)
 
 
+def least_angles(graph: city.RoadGraph) -> Floats:
+    """Each crossing's least angle (radians) between two of its roads; 2 pi for a dead end."""
+    nodes = np.asarray(graph.nodes, dtype=np.float64)
+    headings: dict[int, list[float]] = {k: [] for k in range(len(nodes))}
+    for road in graph.edges:
+        dx, dy = (nodes[road.b] - nodes[road.a]).tolist()
+        headings[road.a].append(math.atan2(dy, dx))
+        headings[road.b].append(math.atan2(-dy, -dx))
+    least = np.full(len(nodes), 2.0 * math.pi)
+    for k, found in headings.items():
+        if len(found) > 1:
+            turns = sorted(found)
+            least[k] = min([b - a for a, b in itertools.pairwise(turns)] + [2.0 * math.pi + turns[0] - turns[-1]])
+    return least
+
+
+def degrees(graph: city.RoadGraph) -> npt.NDArray[np.int64]:
+    counts = np.zeros(len(graph.nodes), dtype=np.int64)
+    for road in graph.edges:
+        counts[road.a] += 1
+        counts[road.b] += 1
+    return counts
+
+
+def gentle_share(graph: city.RoadGraph, rise: float) -> float:
+    """The share of the roads' length that climbs under 8 % on the plane z = rise * x."""
+    nodes = np.asarray(graph.nodes, dtype=np.float64)
+    ends = np.array([(road.a, road.b) for road in graph.edges])
+    along = nodes[ends[:, 1]] - nodes[ends[:, 0]]
+    length = np.linalg.norm(along, axis=1)
+    gentle = rise * np.abs(along[:, 0]) / length < 0.08
+    return float(length[gentle].sum() / length.sum())
+
+
 def on_boundary(lot: Floats, block: Floats) -> bool:
     """Whether one of the lot's edges lies along the block's boundary."""
     mids = (lot + np.roll(lot, -1, axis=0)) / 2.0
@@ -78,15 +114,13 @@ class RoadTest(unittest.TestCase):
 
     def test_graph_connected_organic(self) -> None:
         grid = city.road_network((0.0, 0.0, 640.0, 480.0), kind="GRID", jitter=0.2, seed=3)
-        organic = city.road_network((0.0, 0.0, 640.0, 480.0), kind="ORGANIC", jitter=0.2, seed=3)
-        self.assertLess(len(organic.edges), len(grid.edges))  # some roads taken out
+        self.assertTrue(connected(grid))
+        organic = city.road_network((0.0, 0.0, 640.0, 480.0), kind="ORGANIC", seed=3)
         self.assertTrue(connected(organic))
         found = city.blocks(organic)
-        self.assertLess(len(found), len(city.blocks(grid)))  # their blocks merged
-        total = sum(area(block) for block in found)
-        self.assertGreater(total, sum(area(block) for block in city.blocks(grid)))  # a removed road's ground joins its blocks
-        self.assertLess(total, 640.0 * 480.0)
-        again = city.road_network((0.0, 0.0, 640.0, 480.0), kind="ORGANIC", jitter=0.2, seed=3)
+        self.assertTrue(found)
+        self.assertLess(sum(area(block) for block in found), 640.0 * 480.0)
+        again = city.road_network((0.0, 0.0, 640.0, 480.0), kind="ORGANIC", seed=3)
         self.assertEqual(again.to_dict(), organic.to_dict())  # the same seed, the same city
         radial = city.road_network((0.0, 0.0, 500.0, 500.0), kind="RADIAL", block=(80.0, 60.0))
         self.assertTrue(connected(radial))
@@ -136,6 +170,15 @@ class RoadTest(unittest.TestCase):
             city.lots([(0, 0), (40, 0)])
         with self.assertRaisesRegex(TypeError, "graph"):
             city.blocks({"nodes": []})  # pyright: ignore[reportArgumentType]
+        with self.assertRaisesRegex(ValueError, "bounds"):  # no room for an ORGANIC network's first steps
+            city.road_network((0.0, 0.0, 30.0, 400.0), kind="ORGANIC")
+        flat = terrain.Heightfield(np.zeros((5, 5), dtype=np.float32), cell_size=100.0)
+        with self.assertRaisesRegex(ValueError, "heightfield"):  # only ORGANIC roads follow the ground
+            city.road_network((0.0, 0.0, 400.0, 300.0), kind="GRID", heightfield=flat)
+        with self.assertRaisesRegex(TypeError, "heightfield"):
+            city.road_network((0.0, 0.0, 400.0, 300.0), kind="ORGANIC", heightfield=np.zeros((5, 5)))  # pyright: ignore[reportArgumentType] (MCP callers send any JSON type)
+        with self.assertRaisesRegex(ValueError, "bounds"):  # 100 km a side would grow some 10**6 crossings
+            city.road_network((0.0, 0.0, 1e5, 1e5), kind="ORGANIC")
 
 
     def test_block_beside_close_crossing(self) -> None:
@@ -205,6 +248,86 @@ class RoadTest(unittest.TestCase):
                 city.road_network((0.0, 0.0, 400.0, 300.0), kind=kind, block=(1e-200, 1e-200))
         with self.assertRaisesRegex(ValueError, "frontage"):
             city.lots([(0, 0), (40, 0), (40, 30), (0, 30)], frontage=1e-200, depth=1e-200)
+
+
+class OrganicTest(unittest.TestCase):
+    """ORGANIC networks grow: streets extend from seed roads in 20 to 40 m steps, branch and join."""
+
+    BOUNDS: tuple[float, float, float, float] = (0.0, 0.0, 1200.0, 900.0)
+
+    def test_organic_connected(self) -> None:
+        """One connected graph, the same for a seed, grown in steps (a road 10 m long at least, and at
+        most a step and a snap), over most of the bounds and inside them, MAIN from the seeds and
+        STREET on its branches."""
+        made: list[dict[str, Any]] = []
+        for seed in range(3):
+            with self.subTest(seed=seed):
+                graph = city.road_network(self.BOUNDS, kind="ORGANIC", seed=seed)
+                self.assertTrue(connected(graph))
+                self.assertEqual(graph.to_dict(), city.road_network(self.BOUNDS, kind="ORGANIC", seed=seed).to_dict())
+                made.append(graph.to_dict())
+                nodes = np.asarray(graph.nodes)
+                ends = np.array([(road.a, road.b) for road in graph.edges])
+                lengths = np.linalg.norm(nodes[ends[:, 1]] - nodes[ends[:, 0]], axis=1)
+                self.assertGreaterEqual(float(lengths.min()), 10.0 - 1e-6)
+                self.assertLessEqual(float(lengths.max()), 40.0 + 15.0 + 1e-6)
+                self.assertTrue((nodes >= (0.0, 0.0)).all() and (nodes <= (1200.0, 900.0)).all())
+                spread = nodes.max(axis=0) - nodes.min(axis=0)
+                self.assertGreater(spread[0], 0.9 * 1200.0)
+                self.assertGreater(spread[1], 0.9 * 900.0)
+                self.assertEqual({road.klass for road in graph.edges}, {"MAIN", "STREET"})
+                self.assertEqual({road.width for road in graph.edges if road.klass == "MAIN"}, {16.0})
+        self.assertNotEqual(made[0], made[1])
+
+    def test_organic_angles(self) -> None:
+        """No two roads meet at a crossing at under 30 degrees; a crossing joins at most four (an X)."""
+        for seed in range(3):
+            with self.subTest(seed=seed):
+                graph = city.road_network(self.BOUNDS, kind="ORGANIC", seed=seed)
+                self.assertGreaterEqual(float(least_angles(graph).min()), math.radians(30.0) - 1e-9)
+                self.assertLessEqual(int(degrees(graph).max()), 4)
+                self.assertGreater(int((degrees(graph) >= 3).sum()), 10)  # it branches and joins
+
+    def test_organic_no_overlap(self) -> None:
+        """Roads meet only at crossings (``RoadGraph.from_dict`` checks), every block the growth closes
+        is 1,500 m2 or more, and ``blocks`` and ``lots`` work on the network unchanged."""
+        for seed in range(3):
+            with self.subTest(seed=seed):
+                graph = city.road_network(self.BOUNDS, kind="ORGANIC", seed=seed)
+                again = city.RoadGraph.from_dict(json.loads(json.dumps(graph.to_dict())))
+                faces = layout.faced_blocks(np.asarray(again.nodes), again.edges)
+                self.assertGreater(len(faces), 5)
+                least = min(area(np.asarray(again.nodes)[corners]) for corners, _sides, _block in faces)
+                self.assertGreaterEqual(least, 1500.0)
+                found = city.blocks(graph, sidewalk=3.0)
+                self.assertTrue(found)
+                self.assertTrue(any(city.lots(block, frontage=12.0, seed=k) for k, block in enumerate(found)))
+
+    def test_organic_terrain(self) -> None:
+        """Given a heightfield, roads prefer slopes under 8 %: on a 15 % plane more of their length
+        runs gently, across the slope, than without it."""
+        rise, cell = 0.15, 4.0
+        xs = np.arange(301, dtype=np.float64) * cell - 600.0
+        hf = terrain.Heightfield(np.tile(rise * xs, (226, 1)).astype(np.float32), cell_size=cell)  # z = 0.15 x
+        bounds = (-600.0, -450.0, 600.0, 450.0)
+        for seed in range(2):
+            with self.subTest(seed=seed):
+                plain = city.road_network(bounds, kind="ORGANIC", seed=seed)
+                steered = city.road_network(bounds, kind="ORGANIC", seed=seed, heightfield=hf)
+                self.assertTrue(connected(steered))
+                self.assertGreater(gentle_share(steered, rise), 0.6)
+                self.assertGreater(gentle_share(steered, rise), gentle_share(plain, rise) + 0.15)
+                self.assertGreaterEqual(float(least_angles(steered).min()), math.radians(30.0) - 1e-9)
+                _ = city.RoadGraph.from_dict(steered.to_dict())
+
+    def test_organic_scale(self) -> None:
+        """A 2 km x 2 km ORGANIC network grows in under 10 s."""
+        started = time.perf_counter()
+        graph = city.road_network((0.0, 0.0, 2000.0, 2000.0), kind="ORGANIC", seed=7)
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 10.0, f"{len(graph.nodes)} crossings in {elapsed:.1f} s")
+        self.assertTrue(connected(graph))
+        self.assertGreater(len(city.blocks(graph)), 40)
 
 
 class LotTest(unittest.TestCase):

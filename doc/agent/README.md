@@ -74,7 +74,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `expressions` | Expressions drawn as textures: eye expression cells in an atlas the toon material shows one at a time, and overlays a shape key brings on (blush, gloom lines, a sweat drop, an anger mark, tears) |
 | `kit` | Modular building kits made to one grid: walls, openings, floors, stairs and pillars with their pivots and world-aligned UVs, checked against the grid and assembled cell by cell |
 | `building` | Facades from a split grammar in a style (VICTORIAN, MODERN, EAST_ASIAN, GOTHIC, INDUSTRIAL or your own), whole buildings on a footprint with interior cards behind their windows, and floor plans of rooms and doors |
-| `city` | Road networks (a grid, rings and spokes, or an organic grid), blocks and lots, terrain levelled for the roads, road, sidewalk and marking meshes, street furniture, bridges and railways, and a building on every lot |
+| `city` | Road networks (a grid, rings and spokes, or organic streets grown over the terrain), blocks and lots, terrain levelled for the roads, road, sidewalk and marking meshes, street furniture, bridges and railways, and a building on every lot |
 | `dressing` | Set dressing: where props can go (table tops, along walls, corners, walls at hand height, ceilings), props placed there by rules without overlaps, and moss, dirt, wet and snow masks |
 | `decals` | Decal pictures (grime, cracks, puddles, posters, graffiti), decals projected onto a mesh, and decals scattered by rules (convex edges, wall bases, walls, ground) |
 | `cinematic` | Cutscenes: shots framed on a head by shot size with a camera move, a timeline of shots, dialogue keyed on heads, and their export as OpenTimelineIO and as an Unreal Level Sequence |
@@ -435,7 +435,6 @@ Add-ons and extensions installed into the stock config do not come across with i
   sample per pixel, so edges step. Render it larger and scale down when edges matter.
 - **Facades come in five styles**, VICTORIAN, MODERN, EAST_ASIAN, GOTHIC and INDUSTRIAL, plus styles you write
   yourself.
-  **Organic road networks** are grids with their crossings moved, not grown street patterns.
 - **A palette read off concept art takes the backdrop as a colour.** `style.palette_from_images` reads
   every opaque pixel; mask the background first. On Lyra's concept it was 73 % of the picture.
   `style.check` measures `heads_tall` to the chin only when there is a `face` vertex group.
