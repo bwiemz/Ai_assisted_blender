@@ -591,6 +591,33 @@ class ExportSequenceTest(unittest.TestCase):
                 _ = cinematic.export_sequence(second, folder)
             self.assertEqual({p.name: p.read_bytes() for p in Path(folder).iterdir()}, before)
 
+    def test_failed_move_keeps_the_old_export(self) -> None:
+        """A move that fails part-way through an export over an earlier one (the disk full) takes
+        the files moved in out again and puts the earlier ones back: all or nothing."""
+        camera = cinematic.shot(column(), name="Cam", start=1, end=5)
+        sequence = cinematic.sequence([camera], name="Intro")
+        with tempfile.TemporaryDirectory() as folder:
+            _ = cinematic.export_sequence(sequence, folder)
+            for path in Path(folder).iterdir():
+                _ = path.write_bytes(f"old {path.name}".encode())
+            before = {p.name: p.read_bytes() for p in Path(folder).iterdir()}
+            self.assertEqual(len(before), 3)  # the camera, the sequence and its import script
+            arrivals = 0
+
+            def moved(source: Any, target: Any) -> None:
+                nonlocal arrivals
+                if Path(target).parent == Path(folder) and Path(source).parent.name.startswith(".Intro_"):
+                    arrivals += 1
+                    if arrivals >= 2:
+                        raise OSError("no space left on the disk")
+                replace(source, target)
+
+            replace = os.replace
+            with mock.patch("os.replace", moved), self.assertRaisesRegex(OSError, "no space"):
+                _ = cinematic.export_sequence(sequence, folder)
+            self.assertEqual(arrivals, 2)
+            self.assertEqual({p.name: p.read_bytes() for p in Path(folder).iterdir()}, before)
+
 
 def swaying() -> tuple[bpy.types.Object, bpy.types.Object, dict[str, Any]]:
     """test_export_sequence's scene: a rig swaying over frames 1-40 ("Sway"), its body, and a

@@ -88,10 +88,13 @@ def master_lacks(manifest_path, manifest):
 
 
 def _path(obj):
+    """``obj``'s path name, or None for no object."""
     return None if obj is None else obj.get_path_name()
 
 
 def _readback():
+    """The plugin's ``unreal.AgentReadbackLibrary``; RuntimeError, saying to build and enable the
+    BlenderAgentRuntime plugin, when this project lacks it."""
     library = getattr(unreal, "AgentReadbackLibrary", None)
     if library is None:
         raise RuntimeError("unreal.AgentReadbackLibrary is missing: build and enable BlenderAgent's "

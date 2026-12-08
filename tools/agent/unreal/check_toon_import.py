@@ -53,6 +53,7 @@ def report(**values):
 
 
 def argument(name, default=None):
+    """The run's argument ``name`` (``AGENT_UE_ARG_<NAME>``, as ``ue.run_script`` passes it), or ``default``."""
     return os.environ.get("AGENT_UE_ARG_" + name.upper(), default)
 
 
@@ -64,6 +65,8 @@ def run_import(script):
 
 
 def find_mesh(destination, kind):
+    """The first static or skeletal mesh (``kind``, the manifest's) in the folder ``destination``;
+    RuntimeError if there is none."""
     cls = unreal.StaticMesh if kind == "static" else unreal.SkeletalMesh
     for path in unreal.EditorAssetLibrary.list_assets(destination, recursive=False):
         asset = unreal.load_asset(path)
@@ -73,10 +76,13 @@ def find_mesh(destination, kind):
 
 
 def _name(obj):
+    """``obj``'s path name, or None for no object."""
     return None if obj is None else obj.get_path_name()
 
 
 def read_instance(instance, toon):
+    """The value ``instance`` holds of each of the toon contract ``toon``'s scalars, vectors, textures
+    and flags, and its parameter names by kind."""
     values = {
         "scalars": {k: LIBRARY.get_material_instance_scalar_parameter_value(instance, k) for k in toon["scalars"]},
         "vectors": {}, "textures": {}, "flags": {},
@@ -94,6 +100,9 @@ def read_instance(instance, toon):
 
 
 def read_mesh(mesh, kind):
+    """``mesh``'s path, its slots' materials, its overlays (a skeletal mesh's one) and each slot's name,
+    material and overlay; for a static mesh (``kind``), its UV channel count, lightmap channel and
+    the channels its LODs generate lightmap UVs into (``uv``; empty for a skeletal mesh)."""
     if kind == "static":
         slots = list(mesh.get_editor_property("static_materials"))
         editor = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
@@ -204,6 +213,8 @@ class Shots:
             return False
 
     def shoot(self, label):
+        """A screenshot ``lit_<label>.png`` through the camera started, in the folder (an older one
+        removed first), and noted as pending."""
         path = self.folder / f"lit_{label}.png"
         if path.exists():
             path.unlink()
@@ -212,6 +223,7 @@ class Shots:
         self.taken_at = time.monotonic()
 
     def tick(self, _delta):
+        """Each editor tick: ``step``; if it raises, the error reported and the run finished."""
         try:
             self.step()
         except Exception as ex:  # noqa: BLE001 (a tick that raises must still report and quit the editor)
@@ -219,6 +231,9 @@ class Shots:
             self.finish()
 
     def step(self):
+        """The next thing due: the pending shot waited for (given up on after ``SHOT_TIMEOUT``); the left
+        shots ``wait`` seconds in and ``GAP`` after; the sun turned toward ``light_right`` and the
+        right shot ``TURN_WAIT`` after; with all three, the files reported and the run finished."""
         now = time.monotonic()
         if self.files and not self.files[-1].exists():
             if now - self.taken_at > SHOT_TIMEOUT:
@@ -246,11 +261,14 @@ class Shots:
             self.finish()
 
     def finish(self):
+        """The tick unregistered and the editor let quit."""
         unreal.unregister_slate_post_tick_callback(self.handle)
         unreal.EditorPythonScripting.set_keep_python_script_alive(False)
 
 
 def main():
+    """The export imported by its own ``script`` and its instances and mesh reported (module notes);
+    with ``shots``, the screenshots started (the ``Shots``), else None."""
     script = argument("script")
     if not script:
         raise RuntimeError("no script: pass the export's import_<name>.py as AGENT_UE_ARG_SCRIPT")

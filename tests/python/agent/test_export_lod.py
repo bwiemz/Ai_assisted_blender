@@ -22,7 +22,7 @@ import agent
 import bpy
 import numpy as np
 import numpy.typing as npt
-from agent import export, skin, snapshot, toon
+from agent import export, eyes, skin, snapshot, toon
 from agent.export import lod as lod_module
 from agent.retopo import anime_head
 from agent.rig import face_shapes, rbf
@@ -391,6 +391,23 @@ class LodMinorsTest(unittest.TestCase):
         assert outline is not None
         self.assertNotIn(outline.name, found[0].message)
         self.assertTrue(outline.show_viewport)
+
+    def test_gltf_check_sees_past_the_eyes_gaze(self) -> None:
+        """The eyes' gaze, which the export leaves out of its files (``engines._pause_gaze``) and
+        whose geometry nodes drop the keys, neither hides a deforming modifier's lost movement on a
+        keyed eye nor is named itself, and is left as it was."""
+        eye = eyes.build(anime_head(subdivisions=1), depth=0.004)[0]
+        gaze = [m for m in eye.modifiers
+                if m.type == 'NODES' and str(getattr(getattr(m, "node_group", None), "name", "")) == "AgentGaze"]
+        self.assertEqual(len(gaze), 1)
+        _ = eye.shape_key_add(name="Basis")
+        _ = eye.shape_key_add(name="Wide")
+        _ = eye.modifiers.new("Wobble", 'DISPLACE')
+        found = [issue for issue in export.check([eye], target="GODOT") if issue.code == "KEYED_DEFORM_DROPPED"]
+        self.assertEqual(len(found), 1)
+        self.assertIn("Wobble", found[0].message)
+        self.assertNotIn(gaze[0].name, found[0].message)
+        self.assertTrue(gaze[0].show_viewport)
 
     def test_to_engine_names_the_target(self) -> None:
         with self.assertRaisesRegex(ValueError, "target.*UE4"):

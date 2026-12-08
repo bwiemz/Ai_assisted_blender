@@ -98,6 +98,7 @@ def report(**values):
 
 
 def argument(name, default=None):
+    """The run's argument ``name`` (``AGENT_UE_ARG_<NAME>``, as ``ue.run_script`` passes it), or ``default``."""
     return os.environ.get("AGENT_UE_ARG_" + name.upper(), default)
 
 
@@ -110,6 +111,7 @@ def run_file(path):
 
 
 def find_mesh(destination):
+    """The first skeletal mesh in the folder ``destination``; RuntimeError if there is none."""
     for path in unreal.EditorAssetLibrary.list_assets(destination, recursive=False):
         asset = unreal.load_asset(path)
         if isinstance(asset, unreal.SkeletalMesh):
@@ -153,6 +155,7 @@ def asset(path, cls, factory):
 
 
 def save(*assets):
+    """Each of ``assets`` saved, dirty or not; RuntimeError for one Unreal does not save."""
     for item in assets:
         if not unreal.EditorAssetLibrary.save_loaded_asset(item, False):
             raise RuntimeError(f"Unreal did not save {item.get_path_name()}")
@@ -293,6 +296,7 @@ def make_retargeter(destination, source_name, name, rigs, meshes, chains):
 
 
 def _vector(v):
+    """A vector's components as a list: [x, y, z]."""
     return [v.x, v.y, v.z]
 
 
@@ -369,10 +373,12 @@ def retarget_clips(source, target, rtg, bones):
 
 
 def _key(kind, name):
+    """The rig element key of ``kind`` named ``name``."""
     return unreal.RigElementKey(kind, name)
 
 
 def _depth(hierarchy, key):
+    """How many parents ``key`` has above it in ``hierarchy`` (0 for a root)."""
     depth = 0
     parent = hierarchy.get_first_parent(key)
     while parent.name != "None" and str(parent.name):
@@ -382,6 +388,7 @@ def _depth(hierarchy, key):
 
 
 def _identity():
+    """A Euler transform control value at rest: no move, no turn, scale 1."""
     return unreal.RigHierarchy.make_control_value_from_euler_transform(
         unreal.EulerTransform(unreal.Vector(0, 0, 0), unreal.Rotator(0, 0, 0), unreal.Vector(1, 1, 1)))
 
@@ -407,11 +414,13 @@ def _control(hc, hierarchy, name, parent, kind, offset, value):
 
 
 def _unit(v):
+    """``v`` scaled to length 1, or None when it has (next to) no length."""
     size = math.sqrt(sum(c * c for c in v))
     return [c / size for c in v] if size > 1e-9 else None
 
 
 def _sub(a, b):
+    """``a`` minus ``b``, component by component."""
     return [x - y for x, y in zip(a, b, strict=True)]
 
 
@@ -430,10 +439,12 @@ def _pole(start, mid, end, fallback):
 
 
 def _vec_text(v):
+    """A vector as a pin's default value text: ``(X=...,Y=...,Z=...)``."""
     return f"(X={v[0]:.9g},Y={v[1]:.9g},Z={v[2]:.9g})"
 
 
 def _item_text(kind, name):
+    """A rig element key as a pin's default value text: ``(Type=<kind>,Name="<name>")``."""
     return f'(Type={kind},Name="{name}")'
 
 
@@ -498,6 +509,8 @@ def make_control_rig(destination, name, mesh, chains, front):
     nodes = []
 
     def unit(kind, node_name, x, y):
+        """A ``kind`` unit node (``UNITS``) named ``node_name`` at (``x``, ``y``) in the graph, its name noted
+        in ``nodes``; RuntimeError if Unreal makes none."""
         made = vm.add_unit_node_from_struct_path(UNITS[kind], "Execute", unreal.Vector2D(x, y), node_name)
         if made is None:
             raise RuntimeError(f"Control Rig: Unreal made no {kind} node")
@@ -505,10 +518,12 @@ def make_control_rig(destination, name, mesh, chains, front):
         return made
 
     def pin(path_, value):
+        """Pin ``path_``'s default set to ``value``; RuntimeError if Unreal refuses it."""
         if not vm.set_pin_default_value(path_, value, True, False, False, False):
             raise RuntimeError(f"Control Rig: pin {path_} refused {value[:80]!r}")
 
     def link(a, b):
+        """A link from pin ``a`` to pin ``b``; RuntimeError if Unreal makes none."""
         if not vm.add_link(a, b, False, False):
             raise RuntimeError(f"Control Rig: no link from {a} to {b}")
 
@@ -571,6 +586,8 @@ def _instance(bp):
 
 
 def _place(hierarchy, kind, name, initial=False):
+    """Where the ``kind`` element ``name`` is in ``hierarchy``, in global space: now, or with ``initial``
+    at its initial transform."""
     return _vector(hierarchy.get_global_transform(_key(kind, name), initial).translation)
 
 
@@ -709,6 +726,9 @@ def chain_bones(chains):
 
 
 def main(out):
+    """The setup (module notes): the export imported, its IK rig and Control Rig made; with a source,
+    the source's IK rig, the retargeter and the retargeted clips; with ``locomotion``, the Anim
+    Blueprint and the motion database. The record written to ``out``."""
     script, manifest_file, chains_file = argument("script"), argument("manifest"), argument("chains")
     if not script or not manifest_file or not chains_file:
         raise RuntimeError("pass the export's import_<name>.py, manifest.json and <name>.chains.json as "

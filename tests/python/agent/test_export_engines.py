@@ -1584,6 +1584,32 @@ class ExportMinorsTest(unittest.TestCase):
         self.assertEqual([placed[3] for placed in scope["notify_tracks"](events)],
                          ["BlenderAgent", "BlenderAgent 2", "BlenderAgent"])
 
+    def test_failed_move_keeps_the_old_export(self) -> None:
+        """A move that fails part-way through publishing over an earlier export (the disk full)
+        takes the files moved in out again and puts the earlier ones back: all or nothing."""
+        out, made = self.folder / "ue", crate()
+        _ = export.export_asset([made], target="UE5", out_dir=str(out), lods=False)
+        for path in out.iterdir():
+            if path.name != "manifest.json":  # read again by the next export
+                _ = path.write_bytes(f"old {path.name}".encode())
+        before = {p.name: p.read_bytes() for p in out.iterdir()}
+        self.assertGreaterEqual(len(before), 3)  # the mesh, the import script and the manifest
+        arrivals = 0
+        replace = os.replace
+
+        def moved(source: Any, target: Any) -> None:
+            nonlocal arrivals
+            if Path(target).parent == out and Path(source).parent.name.startswith(".agent_export_"):
+                arrivals += 1
+                if arrivals >= 2:
+                    raise OSError("no space left on the disk")
+            replace(source, target)
+
+        with mock.patch("os.replace", moved), self.assertRaisesRegex(OSError, "no space"):
+            _ = export.export_asset([made], target="UE5", out_dir=str(out), lods=False)
+        self.assertEqual(arrivals, 2)
+        self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
+
     def test_animation_export_keeps_quaternion_and_axis_angle_poses(self) -> None:
         rig, body = rig_and_body()
         data = rig.animation_data or rig.animation_data_create()

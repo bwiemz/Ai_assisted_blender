@@ -62,6 +62,7 @@ def report(**values):
 
 
 def argument(name, default=None):
+    """The run's argument ``name`` (``AGENT_UE_ARG_<NAME>``, as ``ue.run_script`` passes it), or ``default``."""
     return os.environ.get("AGENT_UE_ARG_" + name.upper(), default)
 
 
@@ -73,14 +74,18 @@ def run_file(path):
 
 
 def _path(obj):
+    """``obj``'s path name, or None for no object."""
     return None if obj is None else obj.get_path_name()
 
 
 def _vector(value):
+    """A vector's components as a list: [x, y, z]."""
     return [value.x, value.y, value.z]
 
 
 def _readback():
+    """The plugin's ``unreal.AgentReadbackLibrary``; RuntimeError, saying to build and enable the
+    BlenderAgentRuntime plugin, when this project lacks it."""
     library = getattr(unreal, "AgentReadbackLibrary", None)
     if library is None:
         raise RuntimeError("unreal.AgentReadbackLibrary is missing: build and enable BlenderAgent's "
@@ -89,6 +94,8 @@ def _readback():
 
 
 def find_mesh(destination, kind):
+    """The first static or skeletal mesh (``kind``, the manifest's) in the folder ``destination``;
+    RuntimeError if there is none."""
     cls = unreal.StaticMesh if kind == "static" else unreal.SkeletalMesh
     for path in unreal.EditorAssetLibrary.list_assets(destination, recursive=False):
         asset = unreal.load_asset(path)
@@ -113,6 +120,8 @@ def read_levels(mesh):
 
 
 def read_bones(mesh):
+    """The mesh's bones (the plugin's ``get_bones``): their ``count``, the ``roots``, the ``names`` in
+    order and each one's parent (None at a root)."""
     bones = [(str(b.get_editor_property("name")), str(b.get_editor_property("parent")))
              for b in _readback().get_bones(mesh)]
     return {"count": len(bones), "roots": sorted(name for name, parent in bones if parent == "None"),
@@ -150,6 +159,8 @@ def read_instance(instance):
 
 
 def read_materials(mesh, kind, destination):
+    """``mesh``'s slots (each ``slot``, ``material`` and ``overlay``; ``kind`` the manifest's) and every
+    material instance in ``destination`` by name (``read_instance``'s)."""
     slots = list(mesh.get_editor_property("static_materials" if kind == "static" else "materials"))
     each = [{"slot": str(slot.get_editor_property("material_slot_name")),
              "material": _path(slot.get_editor_property("material_interface")),
@@ -163,6 +174,7 @@ def read_materials(mesh, kind, destination):
 
 
 def _shapes(counts):
+    """Shape counts (a body's, or a static mesh's collision) by kind: BOX, SPHERE, CAPSULE and CONVEX."""
     return {"BOX": counts.get_editor_property("boxes"), "SPHERE": counts.get_editor_property("spheres"),
             "CAPSULE": counts.get_editor_property("capsules"), "CONVEX": counts.get_editor_property("convexes")}
 
@@ -220,6 +232,7 @@ def read_notifies(sequence):
 
 
 def _notify(library, event, track):
+    """One notify ``event`` of ``track``: its class, name, trigger time, duration and track."""
     notify = event.get_editor_property("notify") or event.get_editor_property("notify_state_class")
     name = notify.get_editor_property("notify_name") if notify is not None and hasattr(notify, "notify_name") else None
     return {"class": notify.get_class().get_name() if notify is not None else None,
@@ -281,6 +294,8 @@ def read_animations(destination, manifest):
 
 
 def read_lightmap(mesh):
+    """A static mesh's lightmap UV channel (``uv_index``) and ``resolution``, and the levels that
+    generate lightmap UVs (``generated``)."""
     subsystem = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
     generated = [level for level in range(subsystem.get_lod_count(mesh))
                  if subsystem.get_lod_build_settings(mesh, level).get_editor_property("generate_lightmap_u_vs")]
@@ -289,6 +304,8 @@ def read_lightmap(mesh):
 
 
 def read_springs(destination, name):
+    """The springs asset ``<destination>/DA_<name>_Springs``: each spring's name, bones and settings,
+    and each collider's bone, radius, head and tail; None and no springs when it is not there."""
     path = f"{destination}/DA_{name}_Springs"
     asset = unreal.load_asset(path) if unreal.EditorAssetLibrary.does_asset_exist(path) else None
     if asset is None:
@@ -337,6 +354,8 @@ def read_post_process(mesh, animations):
 
 
 def read_back(manifest, destination):
+    """The readback of the export ``manifest`` names, imported into ``destination`` (module notes), its
+    ``render`` None as yet; a part its kind or manifest lacks is None."""
     kind, name = manifest["kind"], manifest["name"]
     mesh = find_mesh(destination, kind)
     static = kind == "static"
@@ -355,6 +374,7 @@ def read_back(manifest, destination):
 
 
 def write(out, record):
+    """``record`` written to the JSON file ``out``."""
     Path(out).write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
 
 
@@ -411,12 +431,15 @@ class Shot:
         return camera
 
     def tick(self, _delta):
+        """Each editor tick: ``step``; if it raises, ``done`` with no file and the error."""
         try:
             self.step()
         except Exception as ex:  # noqa: BLE001 (a tick that raises must still write the readback and quit)
             self.done(None, f"{type(ex).__name__}: {ex}")
 
     def step(self):
+        """The screenshot taken once ``wait`` has passed; then ``done`` once its file is there, or with an
+        error after ``SHOT_TIMEOUT``."""
         now = time.monotonic()
         if self.taken_at is None:
             if now - self.start >= self.wait:
@@ -431,6 +454,8 @@ class Shot:
                             f"(task done: {finished})")
 
     def done(self, file, error):
+        """The tick unregistered, the readback written with its ``render`` (``file`` and ``error``), the
+        ``roundtrip`` step reported and the editor let quit."""
         unreal.unregister_slate_post_tick_callback(self.handle)
         self.record["render"] = {"file": file, "error": error}
         write(self.out, self.record)
@@ -439,6 +464,9 @@ class Shot:
 
 
 def main(out):
+    """The export imported by its own ``script`` (the toon masters built first when it needs them and
+    they are missing) and read back: written to ``out`` at once (None), or with ``shot`` after the
+    screenshot (the ``Shot``)."""
     script, manifest_file = argument("script"), argument("manifest")
     if not script or not manifest_file:
         raise RuntimeError("pass the export's import_<name>.py and manifest.json as AGENT_UE_ARG_SCRIPT and "

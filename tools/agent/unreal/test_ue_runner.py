@@ -9,6 +9,7 @@ Blender::
     python3 tools/agent/unreal/test_ue_runner.py
 """
 
+import ast
 import fcntl
 import json
 import os
@@ -564,6 +565,27 @@ class UERunnerTest(unittest.TestCase):
                         _ = ue._run(["true"], Path(root) / "run.log", 5.0, os.environ)  # pyright: ignore[reportPrivateUsage]
                 done = ue._run(["true"], Path(root) / "run.log", 5.0, os.environ)  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(done.returncode, 0)
+
+
+class UEScriptTest(unittest.TestCase):
+    """The scripts the runner hands Unreal (every module here that imports ``unreal``)."""
+
+    def test_scripts_unreal_runs_have_docstrings(self) -> None:
+        """Every function, method and class in them has a docstring, as the toolkit's do; a dunder
+        method is covered by its class's."""
+        here = Path(__file__).resolve().parent
+        scripts = [path for path in sorted(here.glob("*.py"))
+                   if any(isinstance(node, ast.Import) and any(alias.name == "unreal" for alias in node.names)
+                          for node in ast.parse(path.read_text(encoding="utf-8")).body)]
+        self.assertGreaterEqual(len(scripts), 13, [path.name for path in scripts])
+        missing: list[str] = []
+        for path in scripts:
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                        and not (node.name.startswith("__") and node.name.endswith("__"))
+                        and ast.get_docstring(node) is None):
+                    missing.append(f"{path.name}:{node.lineno} {node.name}")
+        self.assertEqual(missing, [])
 
 
 if __name__ == "__main__":

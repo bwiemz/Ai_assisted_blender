@@ -99,10 +99,12 @@ def report(**values):
 
 
 def argument(name, default=None):
+    """The run's argument ``name`` (``AGENT_UE_ARG_<NAME>``, as ``ue.run_script`` passes it), or ``default``."""
     return os.environ.get("AGENT_UE_ARG_" + name.upper(), default)
 
 
 def needed(name):
+    """The run's argument ``name``; RuntimeError when it is missing or empty."""
     value = argument(name)
     if not value:
         raise RuntimeError(f"pass {name} as AGENT_UE_ARG_{name.upper()}")
@@ -145,6 +147,8 @@ def run_file(path):
 
 
 def find_mesh(destination, kind):
+    """The first static or skeletal mesh (``kind``, the manifest's) in the folder ``destination``;
+    RuntimeError if there is none."""
     cls = unreal.StaticMesh if kind == "static" else unreal.SkeletalMesh
     for path in unreal.EditorAssetLibrary.list_assets(destination, recursive=False):
         asset = unreal.load_asset(path)
@@ -154,20 +158,24 @@ def find_mesh(destination, kind):
 
 
 def write(out, record):
+    """``record`` written to the JSON file ``out``."""
     Path(out).write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
 
 
 def _vector(values):
+    """The first three of ``values`` as a ``Vector``."""
     return unreal.Vector(float(values[0]), float(values[1]), float(values[2]))
 
 
 def _colour(values):
+    """The first three of ``values`` as an opaque ``LinearColor``."""
     return unreal.LinearColor(float(values[0]), float(values[1]), float(values[2]), 1.0)
 
 
 def _linear(colour):
     """An 8-bit sRGB ``Color`` (a light's) as linear RGB."""
     def channel(value):
+        """An 8-bit sRGB channel ``value`` as linear, 0 to 1."""
         c = value / 255.0
         return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
     return [channel(colour.r), channel(colour.g), channel(colour.b)]
@@ -255,6 +263,8 @@ class Rig:
         self.rim_at = time.monotonic() + RIM_AFTER
 
     def finish(self):
+        """The rim added when the preset has one (specular only: module notes), then the staged lighting
+        read back into ``staged``."""
         if self.preset.get("rim"):
             self.rim = directional(self.preset["rim"], 0)
             component = self.rim.get_component_by_class(unreal.DirectionalLightComponent)
@@ -264,6 +274,8 @@ class Rig:
         self.staged = self.read()
 
     def light(self, actor, kind, aimed):
+        """The intensity and linear colour of ``actor``'s ``kind`` light, and, ``aimed``, the direction
+        toward it."""
         component = actor.get_component_by_class(kind)
         found = {"intensity": component.get_editor_property("intensity"),
                  "color": _linear(component.get_editor_property("light_color"))}
@@ -273,6 +285,7 @@ class Rig:
         return found
 
     def read(self):
+        """The staged lights and volume read back: the record's ``lighting`` (module notes)."""
         actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
         settings = self.volume.get_editor_property("settings")
         found = {"view_mode": self.view_mode,
@@ -383,6 +396,7 @@ def posed_at(shown, sequence, time):
     instance with the new position only when the mode changes, so a component already in
     single-node mode would keep its first time: each pose leaves that mode first."""
     def pose():
+        """``shown``'s skeletal meshes posed: out of single-node mode, then ``sequence`` at ``time`` seconds."""
         for component in shown.get_components_by_class(unreal.SkeletalMeshComponent):
             component.set_animation_mode(unreal.AnimationMode.ANIMATION_BLUEPRINT)
             component.override_animation_data(sequence, False, False, float(time), 0.0)
@@ -414,12 +428,17 @@ class Shots:
         self.handle = unreal.register_slate_post_tick_callback(self.tick)
 
     def tick(self, _delta):
+        """Each editor tick: ``step``; if it raises, ``done`` with the error."""
         try:
             self.step()
         except Exception as ex:  # noqa: BLE001 (a tick that raises must still write the record and quit)
             self.done(f"{type(ex).__name__}: {ex}")
 
     def step(self):
+        """The next thing due: the rim added and the lighting read back once ``rim_at`` is reached; the
+        pending shot checked; once ready, the queue's next job posed and shot (the mask put on, the
+        volume made neutral and ``MASK_WAIT`` waited before the first masked one); with none left,
+        ``done``."""
         now = time.monotonic()
         if self.rig.staged is None:  # the rim after the key, then the lighting read back
             if now >= self.rig.rim_at:
@@ -470,6 +489,8 @@ class Shots:
             raise RuntimeError(f"no offscreen device: {shot['file'].name} was not written in {SHOT_TIMEOUT:.0f} s")
 
     def done(self, error):
+        """The tick unregistered, the record written (its shots, none on an ``error``, and the lighting
+        read back), the ``gym`` step reported and the editor let quit."""
         unreal.unregister_slate_post_tick_callback(self.handle)
         shots = [] if error else [{"view": job["view"], "time": job["time"], "lit": self.files[("lit", index)],
                                    "mask": self.files[("mask", index)]} for index, job in enumerate(self.jobs)]
@@ -480,6 +501,9 @@ class Shots:
 
 
 def main(out):
+    """The masters built when stale or lacking the export's toon parameters, the export imported by
+    its own script and staged, and a job made per view (for a strip, per time of the one view):
+    the ``Shots`` taking them."""
     manifest_path = needed("manifest")
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     views = json.loads(needed("views"))

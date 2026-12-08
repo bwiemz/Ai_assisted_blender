@@ -651,15 +651,15 @@ class Library:
         # The made collection takes ``label`` itself: a collection of the file's own named so steps
         # aside meanwhile.
         aside = next((c for c in bpy.data.collections if c.library is None and c.name == label), None) if made else None
-        if aside is not None:
-            aside.name = f"{label}.aside"
-        collection = bpy.data.collections.new(label) if group is None else group
-        before = None if collection.asset_data is None else (
-            collection.asset_data.catalog_id, collection.asset_data.description,
-            [t.name for t in collection.asset_data.tags])
-        fake_user = collection.use_fake_user  # asset_mark sets one and asset_clear takes it away
+        before = None if group is None or group.asset_data is None else (
+            group.asset_data.catalog_id, group.asset_data.description, [t.name for t in group.asset_data.tags])
+        fake_user = group is not None and group.use_fake_user  # asset_mark sets one and asset_clear takes it away
+        collection = group
         try:
-            if made:
+            if aside is not None:
+                aside.name = f"{label}.aside"
+            if collection is None:
+                collection = bpy.data.collections.new(label)
                 for obj in objects:
                     collection.objects.link(obj)
             if collection.asset_data is None:
@@ -681,15 +681,16 @@ class Library:
                 Path(temporary).unlink(missing_ok=True)
             return collection.name
         finally:
-            if made:
-                bpy.data.collections.remove(collection)
+            if group is None:
+                if collection is not None:
+                    bpy.data.collections.remove(collection)
                 if aside is not None:
                     aside.name = label
             elif before is None:
-                collection.asset_clear()
-                collection.use_fake_user = fake_user
+                group.asset_clear()
+                group.use_fake_user = fake_user
             else:
-                data = cast(bpy.types.AssetMetaData, collection.asset_data)
+                data = cast(bpy.types.AssetMetaData, group.asset_data)
                 data.catalog_id, data.description = before[0], before[1]
                 while data.tags:
                     data.tags.remove(data.tags[0])

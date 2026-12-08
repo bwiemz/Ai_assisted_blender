@@ -43,6 +43,7 @@ def report(**values):
 
 
 def argument(name, default=None):
+    """The run's argument ``name`` (``AGENT_UE_ARG_<NAME>``, as ``ue.run_script`` passes it), or ``default``."""
     return os.environ.get("AGENT_UE_ARG_" + name.upper(), default)
 
 
@@ -54,10 +55,13 @@ def run_import(script):
 
 
 def vector(value):
+    """A vector's components as a list: [x, y, z]."""
     return [value.x, value.y, value.z]
 
 
 def read_asset(namespace):
+    """The ``assets`` record of an asset whose import script left ``namespace``: its name, its static
+    mesh's package path and whether it loads, and per texture of its manifest whether it is there."""
     manifest = namespace["MANIFEST"]
     destination = namespace["DESTINATION"]
     mesh = f"{destination}/SM_{manifest['name']}"
@@ -75,6 +79,9 @@ def mobility(component):
 
 
 def read_layout(name, probe, probe_mesh):
+    """Each actor labelled ``<name>_*``, sorted by label: its location, its root's mobility and its
+    Hierarchical Instanced Static Mesh components, with where each instance of ``probe_mesh`` puts
+    ``probe`` (module notes)."""
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
     found = []
     for actor in actors:
@@ -97,6 +104,8 @@ def read_layout(name, probe, probe_mesh):
 
 
 def main():
+    """The assets' scripts run and their records reported, then the layout's script run and its
+    actors reported (module notes)."""
     scripts = [s for s in argument("assets", "").split(os.pathsep) if s]
     assets = [read_asset(run_import(script)) for script in scripts]
     report(step="assets", assets=assets)

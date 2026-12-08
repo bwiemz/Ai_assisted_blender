@@ -59,6 +59,8 @@ def report(**values):
 
 
 def argument(name):
+    """The run's argument ``name`` (``AGENT_UE_ARG_<NAME>``, as ``ue.run_script`` passes it);
+    RuntimeError when it is missing or empty."""
     value = os.environ.get("AGENT_UE_ARG_" + name.upper())
     if not value:
         raise RuntimeError(f"no {name}: pass it as AGENT_UE_ARG_{name.upper()}")
@@ -66,6 +68,7 @@ def argument(name):
 
 
 def vector(value):
+    """A vector's components as a list: [x, y, z]."""
     return [value.x, value.y, value.z]
 
 
@@ -81,12 +84,15 @@ def imported(filename, folder):
 
 
 def asset_record(asset):
+    """``asset``'s package path and class name (both None for no asset)."""
     if asset is None:
         return {"path": None, "class": None}
     return {"path": asset.get_path_name().split(".")[0], "class": asset.get_class().get_name()}
 
 
 def read_gameplay(data):
+    """The ``imported`` record of the gameplay data (module notes): ``asset_record``'s, and the count of
+    each of its lists when it is ``AgentGameplayData``."""
     found = asset_record(data)
     if isinstance(data, unreal.AgentGameplayData):
         found.update({key: len(data.get_editor_property(key))
@@ -95,6 +101,8 @@ def read_gameplay(data):
 
 
 def read_vehicle(data):
+    """The ``imported`` record of the vehicle data (module notes): ``asset_record``'s, and its wheels,
+    forward, mass and centre of mass when it is ``AgentVehicleData``."""
     found = asset_record(data)
     if isinstance(data, unreal.AgentVehicleData):
         found.update({
@@ -195,6 +203,8 @@ def set_up_vehicle(data, folder):
 
 
 def main():
+    """Both files imported into ``folder`` and reported; then, of what imported as the plugin's data,
+    the queries asked, the sight pairs looked along and the car set up, each reported (module notes)."""
     folder = argument("folder")
     gameplay = imported(argument("gameplay"), folder)
     vehicle = imported(argument("vehicle"), folder)

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import shutil
 import tempfile
 from collections.abc import Generator, Mapping, Sequence
@@ -32,6 +31,7 @@ from mathutils import Euler, Matrix, Vector
 
 from ._numbers import finite, number, shown, whole
 from ._result import returns
+from ._staged import move_in
 from .checkpoint import RolledBack, transaction
 from .export import engines
 from .export._unreal import sequence_script
@@ -900,8 +900,9 @@ def export_sequence(sequence: Mapping[str, Any], out_dir: str | Path, *, target:
             script = folder / f"import_{stem}_sequence.py"
             _ = (staging / script.name).write_text(sequence_script(label, sequence_file.name, str(folder)),
                                                    encoding="utf-8")
-        for made in staging.iterdir():
-            os.replace(made, folder / made.name)
+        # The shots' files, the script, then the sequence: all or nothing, a sequence never newer than its files.
+        move_in(staging, folder, [*(e["file"] for e in entries), *([] if script is None else [script.name]),
+                                  sequence_file.name])
     finally:
         session.restore()
         shutil.rmtree(staging, ignore_errors=True)

@@ -275,6 +275,7 @@ def report(**values):
 def _png(path, rgba, size=4):
     """A ``size``² PNG of one RGBA colour, written with zlib alone."""
     def chunk(tag, data):
+        """A PNG chunk: its data's length, ``tag``, ``data`` and the CRC-32 of the two."""
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
     rows = b"".join(b"\x00" + bytes(rgba) * size for _ in range(size))
     header = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
@@ -341,6 +342,7 @@ class Graph:
         self.rows = {}
 
     def node(self, cls, column, **properties):
+        """A new ``cls`` expression in ``column``, a row below the last one there, its ``properties`` set."""
         row = self.rows.get(column, 0)
         self.rows[column] = row + 1
         expression = LIBRARY.create_material_expression(self.material, cls, -400 * column, 160 * row)
@@ -362,11 +364,15 @@ class Graph:
         return node
 
     def connect(self, source, out, target, pin):
+        """``source``'s output ``out`` connected to ``target``'s input ``pin``; RuntimeError, naming the
+        target's inputs, if Unreal refuses."""
         if not LIBRARY.connect_material_expressions(source, out, target, pin):
             raise RuntimeError(f"cannot connect {source.get_name()}.{out!r} to {target.get_name()}.{pin!r} "
                                f"(its inputs: {LIBRARY.get_material_expression_input_names(target)})")
 
     def output(self, source, out, prop):
+        """``source``'s output ``out`` connected to the material's ``prop`` (a ``MaterialProperty`` name);
+        RuntimeError if Unreal refuses."""
         if not LIBRARY.connect_material_property(source, out, getattr(unreal.MaterialProperty, prop)):
             raise RuntimeError(f"cannot connect {source.get_name()}.{out!r} to the material's {prop}")
 
@@ -379,18 +385,22 @@ class Graph:
         return node
 
     def constant(self, column, value):
+        """A constant ``value`` in ``column``."""
         return self.node(unreal.MaterialExpressionConstant, column, r=value)
 
     def scalar(self, column, name):
+        """Scalar parameter ``name`` in ``column``, its default from ``SCALARS``."""
         return self.node(unreal.MaterialExpressionScalarParameter, column, parameter_name=name,
                          default_value=SCALARS[name])
 
     def vector(self, column, name):
+        """Vector parameter ``name`` in ``column``, its default from ``VECTORS``."""
         return self.node(unreal.MaterialExpressionVectorParameter, column, parameter_name=name,
                          default_value=unreal.LinearColor(*VECTORS[name]))
 
 
 def usages(material):
+    """``material`` flagged for skeletal meshes, morph targets, clothing and static lighting (module notes)."""
     for usage in ("MATUSAGE_SKELETAL_MESH", "MATUSAGE_MORPH_TARGETS", "MATUSAGE_CLOTHING", "MATUSAGE_STATIC_LIGHTING"):
         LIBRARY.set_material_usage(material, getattr(unreal.MaterialUsage, usage))
 
@@ -402,12 +412,16 @@ def uv_channels(g, column):
            for i in range(MASK_CHANNELS)}
 
     def channel(scalar, what):
+        """A Custom HLSL node giving UV channel ``scalar`` (``what``, in its description) of the texture
+        coordinate nodes made once."""
         return g.custom(column, f"UV channel ({what})", _CHANNEL, dict(uvs, Channel=(scalar, "")),
                         output="CMOT_FLOAT2")
     return channel
 
 
 def build_toon(textures, profile):
+    """M_AgentToon (module notes), its graph made anew: ``textures`` its texture parameters' defaults,
+    ``profile`` its ToonProfile's."""
     material = empty_material(TOON)
     material.set_editor_property("two_sided", True)  # back faces shade from the side seen, as toon.shade's
     usages(material)
@@ -470,6 +484,8 @@ def build_toon(textures, profile):
 
 
 def build_outline(textures):
+    """M_AgentOutline (module notes), its graph made anew: the inverted hull as a masked, unlit
+    overlay, the BaseColor of ``textures`` its BaseColor's default."""
     material = empty_material(OUTLINE)
     material.set_editor_property("blend_mode", unreal.BlendMode.BLEND_MASKED)
     material.set_editor_property("two_sided", True)
@@ -510,6 +526,7 @@ def build_outline(textures):
 
 
 def build_mask():
+    """M_AgentMask (module notes), its graph made anew: unlit emissive white, two-sided."""
     material = empty_material(MASK)
     material.set_editor_property("two_sided", True)
     usages(material)
@@ -543,6 +560,7 @@ def build_vat(textures):
         "RowsPerFrame": (scalar["RowsPerFrame"], ""), "Height": (scalar["Height"], "")}, output="CMOT_FLOAT2")
 
     def world(source, column):
+        """A Transform node in ``column`` taking ``source`` from the mesh's local space to the world's."""
         node = g.node(unreal.MaterialExpressionTransform, column,
                       transform_source_type=unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_LOCAL,
                       transform_type=unreal.MaterialVectorCoordTransform.TRANSFORM_WORLD)
@@ -603,6 +621,7 @@ def build_post_outline():
                  default_value=unreal.LinearColor(*POST_OUTLINE_COLOR))
 
     def scene(texture):
+        """A Scene Texture node in column 2 reading ``texture`` (a ``SceneTextureId`` name)."""
         return g.node(unreal.MaterialExpressionSceneTexture, 2, scene_texture_id=getattr(unreal.SceneTextureId, texture))
 
     # The scene textures go in as inputs (the centre's), so the shader binds them for the lookups.
@@ -623,6 +642,9 @@ BUILDER_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
 
 
 def compile_and_save(material):
+    """``material`` recompiled, its errors logged and reported with its parameter names and pixel
+    shader instruction count, stamped with ``BUILDER_DIGEST`` and saved: whether it compiled
+    with no error."""
     errors = [str(e) for e in LIBRARY.recompile_material(material)]
     for error in errors:
         unreal.log_error(f"{material.get_name()}: {error}")
@@ -637,6 +659,8 @@ def compile_and_save(material):
 
 
 def main():
+    """Every master built (their default textures and the toon profile first), compiled and saved;
+    the ``done`` step reported, ``ok`` only when each compiled with no error."""
     textures = default_textures()
     profile = toon_profile()
     ok = compile_and_save(build_toon(textures, profile))

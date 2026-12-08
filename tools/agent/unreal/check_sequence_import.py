@@ -43,6 +43,7 @@ def report(**values):
 
 
 def argument(name, default=None):
+    """The run's argument ``name`` (``AGENT_UE_ARG_<NAME>``, as ``ue.run_script`` passes it), or ``default``."""
     return os.environ.get("AGENT_UE_ARG_" + name.upper(), default)
 
 
@@ -54,6 +55,7 @@ def run_import(script):
 
 
 def vector(value):
+    """A vector's components as a list: [x, y, z]."""
     return [value.x, value.y, value.z]
 
 
@@ -77,6 +79,7 @@ def read_transform(section):
 
 
 def asset_path(asset):
+    """``asset``'s package path (its object path without the object's name), or None for no asset."""
     return asset.get_path_name().split(".")[0] if asset is not None else None
 
 
@@ -125,6 +128,8 @@ def read_sequence(path):
 
 
 def main():
+    """The character's script run and its destination reported, then the sequence's run twice and
+    the Level Sequence it names reported (module notes)."""
     character, script = argument("character"), argument("sequence")
     if not character or not script:
         raise RuntimeError("pass the character's and the sequence's import scripts as AGENT_UE_ARG_CHARACTER "

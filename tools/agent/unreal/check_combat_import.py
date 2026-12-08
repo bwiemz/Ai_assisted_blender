@@ -45,6 +45,7 @@ def report(**values):
 
 
 def argument(name, default=None):
+    """The run's argument ``name`` (``AGENT_UE_ARG_<NAME>``, as ``ue.run_script`` passes it), or ``default``."""
     return os.environ.get("AGENT_UE_ARG_" + name.upper(), default)
 
 
@@ -129,6 +130,8 @@ def read_montages(destination, combos):
 
 
 def main():
+    """The export imported by its own ``script``, then its sequences, morph targets and montages
+    reported (module notes)."""
     script = argument("script")
     if not script:
         raise RuntimeError("no script: pass the export's import_<name>.py as AGENT_UE_ARG_SCRIPT")

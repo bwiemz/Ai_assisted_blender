@@ -741,6 +741,49 @@ class LibraryMinorsTest(unittest.TestCase):
         shelf = library.Library(str(self.root))
         self.assertEqual(shelf.similar([cube("Crate", (1.0, 1.0, 1.0))]), [])
 
+    def test_failed_collection_keeps_the_files_own_name(self) -> None:
+        """The file's own collection of the asset's name steps aside while the asset's collection is
+        made: when that fails (here the new collection is refused), it has its name back."""
+        own = bpy.data.collections.new("Crate")
+        bpy.context.scene.collection.children.link(own)
+        shelf = library.Library(str(self.root))
+        crate = cube("Crate", (1.0, 1.0, 1.0))
+
+        class Collections:
+            """``bpy.data.collections``, refusing a new collection named "Crate"."""
+
+            def __iter__(self) -> Any:
+                return iter(bpy.data.collections)
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(bpy.data.collections, name)
+
+            def new(self, name: str) -> Any:
+                if name == "Crate":
+                    raise RuntimeError("no new collection")
+                return bpy.data.collections.new(name)
+
+        class Data:
+            """``bpy.data`` with those collections."""
+
+            collections: Collections = Collections()
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(bpy.data, name)
+
+        class Bpy:
+            """``bpy`` as the library sees it, with that data."""
+
+            data: Data = Data()
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(bpy, name)
+
+        with mock.patch.object(library, "bpy", Bpy()), self.assertRaisesRegex(RuntimeError, "no new collection"):
+            _ = shelf.add([crate], name="Crate", kind="prop")
+        self.assertEqual(own.name, "Crate")
+        self.assertEqual([c.name for c in bpy.data.collections if c.name.startswith("Crate")], ["Crate"])
+
 
 if __name__ == "__main__":
     _ = unittest.main()

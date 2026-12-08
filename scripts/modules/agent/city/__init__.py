@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """
-Cities: road networks (``road_network``: a grid, rings and spokes, or an organic grid, as a
-``RoadGraph`` kept as JSON by ``to_dict`` and ``from_dict``), the blocks between their roads
+Cities: road networks (``road_network``: a grid, rings and spokes, or streets grown from the
+centre, as a ``RoadGraph`` kept as JSON by ``to_dict`` and ``from_dict``), the blocks between their roads
 (``blocks``) and the lots a block is cut into (``lots``); terrain levelled for the roads
 (``conform_terrain``), road, sidewalk and marking meshes (``road_mesh``), street furniture
 (``furniture``), bridges and railways (``bridge``, ``rail``) and a building on every lot

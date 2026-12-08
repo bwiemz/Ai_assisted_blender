@@ -7,6 +7,7 @@
 """Expression textures and overlays (``agent.expressions``), ``agent.image.atlas``, and
 ``agent.toon.shade`` drawing objects and slots over hair."""
 
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -571,6 +572,7 @@ class ExpressionMinorsTest(unittest.TestCase):
     def test_atlas_keeps_float_files_linear(self) -> None:
         """With srgb=True a float file's cell (EXR, HDR: linear values) is not decoded from sRGB."""
         folder = Path(tempfile.mkdtemp(prefix="agent_atlas_exr_"))
+        self.addCleanup(shutil.rmtree, folder, True)
         made = bpy.data.images.new("half", 4, 4, float_buffer=True)
         settings = made.colorspace_settings
         assert settings is not None

@@ -9,6 +9,7 @@
 import contextlib
 import io
 import math
+import shutil
 import tempfile
 import unittest
 from collections import deque
@@ -1072,7 +1073,9 @@ class HairMinorsTest(unittest.TestCase):
     def test_highlight_texture_saves_into_a_new_folder(self) -> None:
         """filepath in a folder that does not exist yet is written (the folder made), holding the
         texture's values as they are."""
-        path = Path(tempfile.mkdtemp(prefix="agent_ring_")) / "new" / "ring.png"
+        folder = tempfile.mkdtemp(prefix="agent_ring_")
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = Path(folder) / "new" / "ring.png"
         texture = agent.hair.highlight_texture(16, filepath=str(path))
         self.assertTrue(path.is_file())
         saved = agent.image.read(str(path), origin="BOTTOM")
@@ -1083,7 +1086,9 @@ class HairMinorsTest(unittest.TestCase):
         head, hair = scalp(), fringe()
         image = agent.hair.shadow_mask(head, hair, size=64, light=(0.0, -1.0, 1.0))
         before = red(image).copy()
-        path = Path(tempfile.mkdtemp(prefix="agent_shadow_")) / "shadow.png"
+        folder = tempfile.mkdtemp(prefix="agent_shadow_")
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = Path(folder) / "shadow.png"
         with mock.patch.object(agent.hair, "write_png", side_effect=OSError("disk full")), self.assertRaises(OSError):
             _ = agent.hair.shadow_mask(head, hair, size=32, light=(0.0, -1.0, -1.0), filepath=str(path))
         np.testing.assert_array_equal(red(image), before)

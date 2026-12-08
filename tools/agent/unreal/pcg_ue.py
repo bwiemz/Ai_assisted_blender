@@ -45,6 +45,7 @@ state = {"volumes": {}, "done": {}}
 
 
 def say(message):
+    """``message`` logged after ``pcg_ue:``."""
     unreal.log(f"pcg_ue: {message}")
 
 
@@ -54,6 +55,7 @@ def package(path):
 
 
 def vector(value):
+    """A vector's components as a list: [x, y, z]."""
     return [value.x, value.y, value.z]
 
 
@@ -66,6 +68,8 @@ def placed(component, index):
 
 
 def delete_old():
+    """The plan's level and graphs deleted where the editor still finds them; RuntimeError for one
+    that stays."""
     for path in [SPEC["map"]] + [graph["path"] for graph in SPEC["graphs"]]:
         if assets.does_asset_exist(path):
             if not assets.delete_asset(path) or assets.does_asset_exist(path):
@@ -74,6 +78,7 @@ def delete_old():
 
 
 def make_level():
+    """The plan's ``map`` made a new level (not partitioned); RuntimeError if Unreal makes none."""
     levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
     if not levels.new_level(SPEC["map"], False):
         raise RuntimeError(f"no level made at {SPEC['map']}")
@@ -87,12 +92,14 @@ def run_file(script):
 
 
 def import_assets():
+    """Each asset export's import script run; their count in the record's ``imported``."""
     for item in SPEC["assets"]:
         run_file(item["script"])
     record["imported"] = len(SPEC["assets"])
 
 
 def check_meshes():
+    """RuntimeError naming each mesh a graph spawns (its ``expected``) that is not in the project."""
     missing = sorted({mesh for graph in SPEC["graphs"] for mesh in graph["expected"] if not assets.does_asset_exist(mesh)})
     if missing:
         raise RuntimeError(f"no static mesh at {', '.join(missing)}: pass its export in assets, or import it first")
@@ -143,6 +150,8 @@ def spawner(graph, branch):
 
 
 def make_graph(planned):
+    """The graph asset ``planned`` names, made and saved: an Agent JSON node reading its file, then per
+    branch a Kind filter and a Static Mesh Spawner into the graph's output (module notes)."""
     tools = unreal.AssetToolsHelpers.get_asset_tools()
     graph = tools.create_asset(planned["name"], SPEC["folder"], unreal.PCGGraph, unreal.PCGGraphFactory())
     if graph is None:
@@ -162,6 +171,8 @@ def make_graph(planned):
 
 
 def make_graphs():
+    """Each planned graph made, with a PCG volume holding it (placed, scaled and labelled as planned,
+    generated on demand), noted in ``state``."""
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     for planned in SPEC["graphs"]:
         graph = make_graph(planned)
@@ -176,6 +187,8 @@ def make_graphs():
 
 
 def generate():
+    """Every volume's generation started (``AgentPCGLibrary.generate``) and the time noted;
+    RuntimeError for one that does not start."""
     for name, (_volume, component) in state["volumes"].items():
         if not pcg_library.generate(component, True):
             raise RuntimeError(f"{name}: its generation did not start")
@@ -183,6 +196,7 @@ def generate():
 
 
 def done(component):
+    """Whether ``component`` has generated and is not generating now."""
     return bool(component.get_editor_property("generated")) and not pcg_library.is_generating(component)
 
 
@@ -201,6 +215,8 @@ def generated():
 
 
 def count():
+    """Each volume's record (module notes): whether it generated, its instances and their transforms
+    per mesh package, the seconds it took and its brush's bounds."""
     for name, (volume, component) in state["volumes"].items():
         meshes, transforms = {}, {}
         for instanced in volume.get_components_by_class(unreal.InstancedStaticMeshComponent):
@@ -218,6 +234,8 @@ def count():
 
 
 def save():
+    """Every dirty package (the level and its graphs) saved, and the record's ``map`` set;
+    RuntimeError if not all were saved."""
     if not unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True):
         raise RuntimeError("the level and its graphs were not all saved")
     record["map"] = SPEC["map"]
@@ -233,6 +251,8 @@ due = [SETTLE]
 
 
 def finish():
+    """The tick unregistered, the record written to ``OUT`` (its ``map`` None after any error) and the
+    editor let quit."""
     unreal.unregister_slate_post_tick_callback(handle)
     if record["errors"]:
         record["map"] = None
@@ -241,6 +261,9 @@ def finish():
 
 
 def tick(_delta):
+    """Each editor tick once ``due``: the first group of ``STEPS`` run in order (a step that returns
+    False runs again ``POLL`` seconds on), the next group due ``SETTLE`` seconds after; an error is
+    recorded and ends the steps; with none left, ``finish``."""
     if time.monotonic() - start < due[0]:
         return
     try:

@@ -36,6 +36,7 @@ import numpy.typing as npt
 from bpy_extras import anim_utils
 
 from .._result import returns
+from .._staged import move_in
 from ..anim_layers import BASE, layer_of, unmerged
 from ..normals import smooth_normals_to_attribute
 from ..texture._png import write_png
@@ -52,6 +53,7 @@ from .checks import (
     TARGETS,
     UE_ROOT,
     Issue,
+    _gaze_modifiers,  # pyright: ignore[reportPrivateUsage] (one finder for the export and its check)
     check,
     file_roots,
     kept_bones,
@@ -1207,19 +1209,12 @@ def _pause_outlines(session: _Session, objects: Sequence[bpy.types.Object]) -> N
                 setattr(modifier, flag, False)
 
 
-#: The node group of ``agent.eyes``' gaze modifier (``eyes._GAZE``), by name prefix.
-_GAZE_GROUP = "AgentGaze"
-
-
 def _pause_gaze(session: _Session, objects: Sequence[bpy.types.Object]) -> None:
     """Leave eyes' gaze (``agent.eyes.look``: a modifier moving their UVs) out of the files, as
     the outline: an eye is written looking ahead, its UVs as made, not with the look of the
     moment baked in. Off for render too, for the FBX exporter."""
     for obj in objects:
-        for modifier in obj.modifiers:
-            group = getattr(modifier, "node_group", None)
-            if modifier.type != 'NODES' or group is None or not str(group.name).startswith(_GAZE_GROUP):
-                continue
+        for modifier in _gaze_modifiers(obj):
             for flag in ("show_viewport", "show_render"):
                 if getattr(modifier, flag):
                     session.later(lambda modifier=modifier, flag=flag: setattr(modifier, flag, True))
@@ -1660,7 +1655,8 @@ def _unit_settings(scene: bpy.types.Scene) -> None:
 def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
     """
     Move the staged files into ``folder``: the asset's files, then the import script, then
-    ``manifest.json``, so a manifest is never newer than its files. Files the asset's previous
+    ``manifest.json``, so a manifest is never newer than its files; a move that fails takes the
+    files moved out again and puts back those they replaced. Files the asset's previous
     manifest listed and this one does not (a dropped LOD level, a renamed action) are removed. A
     folder holding another asset's export is refused: one asset per folder.
     """
@@ -1692,8 +1688,7 @@ def _publish(staging: Path, folder: Path, manifest: dict[str, Any]) -> None:
     for item in staged:
         if (folder / item.name).is_dir():
             raise ValueError(f"{str(folder / item.name)!r} is a folder: the export would write a file there")
-    for item in staged:
-        os.replace(item, folder / item.name)
+    move_in(staging, folder, [item.name for item in staged])  # all or nothing: a failed move puts the old back
     for path in stale:
         path.unlink(missing_ok=True)
 

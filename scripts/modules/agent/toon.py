@@ -1119,12 +1119,18 @@ def setup(obj: bpy.types.Object, settings: ToonSettings | Mapping[str, Any] | No
 
 
 def _keep_originals(materials: Iterable[bpy.types.Material | None]) -> None:
-    """Give the materials ``setup`` replaced a fake user (marked ``_KEPT_KEY``), so a save keeps
-    them for ``remove`` to bring back; one that already had a fake user is left as it is."""
+    """Give the materials ``setup`` replaced a fake user, so a save keeps them for ``remove`` to
+    bring back: ``_KEPT_KEY`` counts the set-up objects that need it (two objects may share one),
+    and ``remove`` takes the fake user away with the last. One that had a fake user of its own is
+    left as it is."""
     for material in materials:
-        if material is not None and not material.use_fake_user:
+        if material is None:
+            continue
+        if _KEPT_KEY in material:
+            material[_KEPT_KEY] = int(material[_KEPT_KEY]) + 1  # an older file's True counts one
+        elif not material.use_fake_user:
             material.use_fake_user = True
-            material[_KEPT_KEY] = True
+            material[_KEPT_KEY] = 1
 
 
 def _as_data(name: str | None) -> None:
@@ -1186,8 +1192,13 @@ def remove(obj: bpy.types.Object) -> None:
     for key in (_SETTINGS_KEY, _ORIGINAL_KEY):
         if key in obj:
             del obj[key]
-    for material in originals:  # back on the object: setup's fake user goes
-        if material is not None and material.get(_KEPT_KEY):
+    for material in originals:  # back on the object: setup's fake user goes with the last object needing it
+        if material is None or _KEPT_KEY not in material:
+            continue
+        left = int(material[_KEPT_KEY]) - 1
+        if left > 0:
+            material[_KEPT_KEY] = left
+        else:
             material.use_fake_user = False
             del material[_KEPT_KEY]
     for material in toon_materials:

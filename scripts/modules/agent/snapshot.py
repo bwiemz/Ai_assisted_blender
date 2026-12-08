@@ -1104,9 +1104,12 @@ def _positive_int(name: str, value: object) -> int:
     return value
 
 
-def _check_aa(aa: object, size: int, toon: bool) -> int:
+def _check_aa(aa: object, size: object, toon: bool) -> int:
     """``aa`` (TOON's anti-aliasing, 1 to 4), checked: with ``toon`` (a TOON view is drawn) and
-    ``aa`` over 1, ``size`` times it at most ``_MOST_SIZE``. aa=1 and the other modes add no limit."""
+    ``aa`` over 1, ``size`` times it at most ``_MOST_SIZE``. aa=1 and the other modes add no limit.
+    ``size`` must be an int first (a TypeError naming it), as the callers that do not check it pass it."""
+    if isinstance(size, bool) or not isinstance(size, int):
+        raise TypeError(f"size must be an int, not {type(size).__name__}")
     factor = whole(aa, "aa", low=1, high=4)
     if toon and factor > 1 and size * factor > _MOST_SIZE:
         raise ValueError(f"aa: {size} px at aa {factor} shades {size * factor} px a side, over the {_MOST_SIZE} a "

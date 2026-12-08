@@ -216,23 +216,36 @@ def _influences(obj: bpy.types.Object, armature_obj: bpy.types.Object) -> tuple[
     return counts, max(counts, default=0)
 
 
+#: The node group of ``agent.eyes``' gaze modifier (``eyes._GAZE``), by name prefix.
+_GAZE_GROUP = "AgentGaze"
+
+
+def _gaze_modifiers(obj: bpy.types.Object) -> list[bpy.types.Modifier]:
+    """``obj``'s eye gaze modifiers (``agent.eyes.look``: geometry nodes moving its UVs), which the
+    export leaves out of its files (``engines._pause_gaze``)."""
+    return [m for m in obj.modifiers
+            if m.type == 'NODES' and str(getattr(getattr(m, "node_group", None), "name", "")).startswith(_GAZE_GROUP)]
+
+
 def _dropped_deformers(obj: bpy.types.Object) -> list[str]:
     """The shown modifiers besides Armature whose movement glTF leaves out of a keyed mesh: it
     keeps the keys (and writes the stored basis) when the evaluated mesh still has them, which
-    deforming modifiers allow and generating ones do not. A toon outline is judged as the export
-    writes the mesh, without it (``engines._pause_outlines``). Empty for a mesh without keys."""
+    deforming modifiers allow and generating ones do not. A toon outline and an eye's gaze are
+    judged as the export writes the mesh, without them (``engines._pause_outlines``,
+    ``engines._pause_gaze``). Empty for a mesh without keys."""
     mesh = obj.data
     if not isinstance(mesh, bpy.types.Mesh) or mesh.shape_keys is None:
         return []
     outline = cast(bpy.types.Modifier | None,
                    importlib.import_module("..toon", __package__).outline_modifier(obj))  # it imports export
-    left_out = outline.name if outline is not None else None
-    moving = [m.name for m in obj.modifiers if m.type != 'ARMATURE' and m.show_viewport and m.name != left_out]
+    left_out = [*([] if outline is None else [outline]), *_gaze_modifiers(obj)]
+    names = {m.name for m in left_out}
+    moving = [m.name for m in obj.modifiers if m.type != 'ARMATURE' and m.show_viewport and m.name not in names]
     if not moving:
         return []
-    paused = outline is not None and outline.show_viewport
-    if outline is not None and paused:
-        outline.show_viewport = False
+    paused = [m for m in left_out if m.show_viewport]
+    for modifier in paused:
+        modifier.show_viewport = False
     try:
         depsgraph = bpy.context.evaluated_depsgraph_get()
         evaluated = obj.evaluated_get(depsgraph)
@@ -242,8 +255,8 @@ def _dropped_deformers(obj: bpy.types.Object) -> list[str]:
         finally:
             evaluated.to_mesh_clear()
     finally:
-        if outline is not None and paused:
-            outline.show_viewport = True
+        for modifier in paused:
+            modifier.show_viewport = True
     return moving if keeps else []
 
 

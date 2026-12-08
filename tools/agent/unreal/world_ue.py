@@ -49,19 +49,23 @@ state = {}
 
 
 def say(message):
+    """``message`` logged after ``world_ue:``."""
     unreal.log(f"world_ue: {message}")
 
 
 def editor_world():
+    """The editor's world: the level open in it."""
     return unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
 
 
 def descs():
+    """The open level's World Partition actor descriptors: each actor it holds, loaded or not."""
     got = unreal.WorldPartitionBlueprintLibrary.get_actor_descs()
     return list(got[1] if isinstance(got, tuple) else got)
 
 
 def class_of(desc):
+    """The name of the native class of the actor ``desc`` describes."""
     return str(desc.get_editor_property("native_class").get_name())
 
 
@@ -82,6 +86,7 @@ def package(path):
 
 
 def delete_old():
+    """The level at the plan's ``map`` deleted, if there is one; RuntimeError if it stays."""
     level = SPEC["map"]
     if assets.does_asset_exist(level):
         if not assets.delete_asset(level) or assets.does_asset_exist(level):
@@ -90,6 +95,9 @@ def delete_old():
 
 
 def make_level():
+    """The plan's ``map`` made again from its ``template``, every actor loaded, and the template's
+    landscape and HLOD actors deleted; RuntimeError if Unreal makes no level, or the new one holds
+    an earlier build's placements."""
     levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
     if not levels.new_level_from_template(SPEC["map"], SPEC["template"]):
         raise RuntimeError(f"no level made at {SPEC['map']} from {SPEC['template']}")
@@ -109,6 +117,9 @@ def make_level():
 
 
 def make_landscape():
+    """The plan's landscape made from its heightmap and labelled ``<name>_Landscape``, and each layer
+    painted from its weightmap with its layer info (an earlier build's, else a new one, saved): the
+    record's ``landscape`` and ``layers``."""
     lands = unreal.get_editor_subsystem(unreal.LandscapeEditorSubsystem)
     land = SPEC["landscape"]
     landscape = lands.create_landscape(unreal.Vector(*land["centre"]), unreal.Rotator(0.0, 0.0, 0.0),
@@ -139,12 +150,16 @@ def run_file(script):
 
 
 def import_assets():
+    """Each asset export's import script run; their count in the record's ``imported``."""
     for item in SPEC["assets"]:
         run_file(item["script"])
     record["imported"] = len(SPEC["assets"])
 
 
 def hlod_layers():
+    """The plan's HLOD layers (an earlier build's, else new) typed and saved, then put in the level's
+    HLOD setup (``AgentWorldLibrary.set_hlod_layers``, whose answer is the record's ``setups``) and
+    noted in ``state``; RuntimeError when it took them into none."""
     tools = unreal.AssetToolsHelpers.get_asset_tools()
     made = {}
     for layer in SPEC["hlod_layers"]:
@@ -183,12 +198,17 @@ def _component(subsystem, root, mesh):
 
 
 def _transform(moved):
+    """A planned instance's ``Transform``: its ``location``, ``rotation`` (a quaternion x, y, z, w) and
+    ``scale``."""
     x, y, z, w = moved["rotation"]
     return unreal.Transform(location=unreal.Vector(*moved["location"]), rotation=unreal.Quat(x, y, z, w).rotator(),
                             scale=unreal.Vector(*moved["scale"]))
 
 
 def place():
+    """Each planned actor placed: labelled at its origin, its root Static, an instanced component per
+    mesh holding that mesh's planned instances, in its HLOD layer; the record's ``actors`` and
+    ``placed``. RuntimeError, with nothing placed, naming each mesh that is not in the project."""
     meshes = {}
     for actor in SPEC["actors"]:
         for path in actor["meshes"]:
@@ -220,6 +240,8 @@ def place():
 
 
 def save():
+    """Every dirty package (the level and its actors) saved, and the record's ``map`` set;
+    RuntimeError if not all were saved."""
     if not unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True):
         raise RuntimeError("the level and its actors were not all saved")
     record["map"] = SPEC["map"]
@@ -230,6 +252,8 @@ def save():
 
 
 def open_level():
+    """The plan's ``map`` opened and every actor loaded: the record's ``map``, and ``partitioned``
+    (whether it has actor descriptors). RuntimeError if it does not open."""
     levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
     if not levels.load_level(SPEC["map"]):
         raise RuntimeError(f"the level {SPEC['map']} did not open")
@@ -238,6 +262,7 @@ def open_level():
 
 
 def vector(value):
+    """A vector's components as a list: [x, y, z]."""
     return [value.x, value.y, value.z]
 
 
@@ -256,6 +281,8 @@ def bounds(actor):
 
 
 def read_landscape():
+    """The level's landscape read back into the record's ``landscape`` (module notes); RuntimeError
+    unless the level holds exactly one."""
     lands = unreal.get_editor_subsystem(unreal.LandscapeEditorSubsystem)
     found = list(lands.get_landscapes())
     if len(found) != 1:
@@ -275,6 +302,8 @@ def read_landscape():
 
 
 def read_placements():
+    """Each placement actor (an ``Actor`` labelled ``<name>_*`` with instanced components) read back
+    into the record's ``placements``, by label (module notes)."""
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     found = []
     for actor in actors.get_all_level_actors():
@@ -312,6 +341,9 @@ def held(actor):
 
 
 def read_hlods():
+    """The level's HLOD setups (``AgentWorldLibrary.read_hlod_setups``) and each HLOD actor (from its
+    descriptor, and what it holds when loaded) read back into the record's ``setups`` and
+    ``hlod_actors`` (module notes)."""
     record["setups"] = json.loads(unreal.AgentWorldLibrary.read_hlod_setups(editor_world()))
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     loaded = {actor.get_actor_label(): actor for actor in actors.get_all_level_actors()
@@ -340,6 +372,8 @@ due = [SETTLE]
 
 
 def finish():
+    """The tick unregistered, the record written to ``OUT`` (in ``make``, its ``map`` None after any
+    error) and the editor let quit."""
     unreal.unregister_slate_post_tick_callback(handle)
     if record["errors"] and MODE == "make":
         record["map"] = None
@@ -348,6 +382,8 @@ def finish():
 
 
 def tick(_delta):
+    """Each editor tick once ``due``: the next group of ``STEPS`` run, the one after it due ``SETTLE``
+    seconds on; an error is recorded and ends the steps; with none left, ``finish``."""
     if time.monotonic() - start < due[0]:
         return
     try:

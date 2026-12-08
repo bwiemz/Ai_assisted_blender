@@ -81,10 +81,12 @@ def report(**values):
 
 
 def argument(name, default=None):
+    """The run's argument ``name`` (``AGENT_UE_ARG_<NAME>``, as ``ue.run_script`` passes it), or ``default``."""
     return os.environ.get("AGENT_UE_ARG_" + name.upper(), default)
 
 
 def needed(name):
+    """The run's argument ``name``; RuntimeError when it is missing or empty."""
     value = argument(name)
     if not value:
         raise RuntimeError(f"pass {name} as AGENT_UE_ARG_{name.upper()}")
@@ -112,14 +114,17 @@ def find_mesh(destination, name):
 
 
 def write(out, record):
+    """``record`` written to the JSON file ``out``."""
     Path(out).write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
 
 
 def _vector(values):
+    """The first three of ``values`` as a ``Vector``."""
     return unreal.Vector(float(values[0]), float(values[1]), float(values[2]))
 
 
 def save(*assets):
+    """Each of ``assets`` saved, dirty or not; RuntimeError for one Unreal does not save."""
     for item in assets:
         if not unreal.EditorAssetLibrary.save_loaded_asset(item, False):
             raise RuntimeError(f"Unreal did not save {item.get_path_name()}")
@@ -206,6 +211,7 @@ def instance(spec, folder):
     save(made)
 
     def colour(key):
+        """The value of ``made``'s vector parameter ``key``, as [r, g, b, a]."""
         found = library.get_material_instance_vector_parameter_value(made, key)
         return [found.r, found.g, found.b, found.a]
 
@@ -219,6 +225,7 @@ def instance(spec, folder):
 
 
 def _resolved(value, tokens):
+    """``value`` with each string that is a key of ``tokens`` replaced by its value, in lists and dicts too."""
     if isinstance(value, str):
         return tokens.get(value, value)
     if isinstance(value, list):
@@ -308,6 +315,7 @@ class Afresh:
         return last
 
     def tick(self, _delta):
+        """Each editor tick until ended or handed on: ``step``; if it raises, ``end`` with the error."""
         if self.handle is None:  # ended or handed on: a tick Unreal has not let go of yet
             return
         try:
@@ -328,6 +336,10 @@ class Afresh:
             finish(self.out, self.record)
 
     def step(self):
+        """The next move, once ``next_at`` is reached (class notes): while Unreal holds the name, the last
+        system deleted, or garbage collected and the system loaded again to be deleted ``FREE_DELAY``
+        on (RuntimeError past ``FREE_TIMEOUT``); once it is gone, ``make_system``, then ``end`` if it
+        did not build, else the tick unregistered and ``then(system)``'s result kept."""
         now = time.monotonic()
         if now < self.next_at:
             return
@@ -437,6 +449,7 @@ class Shots:
         self.handle = unreal.register_slate_post_tick_callback(self.tick)
 
     def tick(self, _delta):
+        """Each editor tick until done: ``step``; if it raises, ``done`` with the error."""
         if self.handle is None:  # done: a tick Unreal has not let go of yet
             return
         try:
@@ -445,6 +458,9 @@ class Shots:
             self.done(f"{type(ex).__name__}: {ex}")
 
     def step(self):
+        """The next thing due: the pending shot checked; once ready, the queue's next shot posed and
+        taken (the mask put on, and ``MASK_WAIT`` waited, before the first masked one); with none left,
+        ``done``."""
         now = time.monotonic()
         if self.pending is not None:
             self.check(now)
@@ -504,12 +520,16 @@ class Shots:
 
 
 def finish(out, record):
+    """``record`` written to ``out`` (format ``AGENT_FX_UE``) and the ``fx`` step reported."""
     write(out, {"format": "AGENT_FX_UE", "version": 1, **record})
     report(step="fx", ok=not record["error"], error=record["error"], system=record.get("system"),
            shots=len(record.get("shots", [])))
 
 
 def main(out):
+    """The plan's assets made (the masters built first when its master is missing; a VAT's export
+    imported, its mesh given full-precision UVs; the material instance), then ``NS_<name>`` made
+    afresh and shot on editor ticks: the ``Afresh``."""
     spec = json.loads(Path(needed("spec")).read_text(encoding="utf-8"))
     preset = json.loads(needed("lighting"))
     assets = unreal.EditorAssetLibrary
@@ -535,6 +555,7 @@ def main(out):
         tokens["@MATERIAL@"] = made.get_path_name()
 
     def shoot(system):
+        """The preset staged, and a ``Poser`` of ``system`` and the camera made: the ``Shots`` taking it."""
         stage(preset)
         pose = Poser(system, float(spec["seek"]))
         framing = spec["framing"]

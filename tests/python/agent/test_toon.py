@@ -7,11 +7,13 @@
 """Toon look-dev: settings, the EEVEE toon material, the outline shell and the shared light."""
 
 import dataclasses
+import hashlib
 import importlib
 import inspect
 import json
 import math
 import os
+import shutil
 import tempfile
 import time
 import unittest
@@ -398,8 +400,10 @@ class ToonViewTest(unittest.TestCase):
                 except ValueError as ex:
                     outcomes.append(type(ex))
             self.assertEqual(outcomes[0], outcomes[1], [o.name for o in objects])
+        folder = tempfile.mkdtemp(prefix="agent_toon_view_")
+        self.addCleanup(shutil.rmtree, folder, True)
         info = agent.snapshot.multiview(everything, views=("front", "top"), modes=("TOON",), size=64,
-                                        filepath=os.path.join(tempfile.mkdtemp(), "m.png"), light=(0.0, -1.0, 0.0))
+                                        filepath=os.path.join(folder, "m.png"), light=(0.0, -1.0, 0.0))
         self.assertEqual(info["cells"], [["front", "TOON"], ["top", "TOON"]])
 
     def test_snapshots_skip_the_outline_shell(self) -> None:
@@ -411,7 +415,9 @@ class ToonViewTest(unittest.TestCase):
     def test_light_sweep_sheet(self) -> None:
         obj = sphere()
         _ = agent.toon.setup(obj)
-        info = agent.toon.light_sweep([obj], size=64, filepath=os.path.join(tempfile.mkdtemp(), "sweep.png"))
+        folder = tempfile.mkdtemp(prefix="agent_toon_sweep_")
+        self.addCleanup(shutil.rmtree, folder, True)
+        info = agent.toon.light_sweep([obj], size=64, filepath=os.path.join(folder, "sweep.png"))
         self.assertEqual(info["panels"], ["light -90°", "light -45°", "light 0°", "light 45°", "light 90°"])
         self.assertTrue(os.path.exists(info["filepath"]))
         with self.assertRaises(ValueError):
@@ -574,14 +580,20 @@ class ToonAntiAliasTest(unittest.TestCase):
 
     def test_toon_aa_default_unchanged(self) -> None:
         """aa is 1 by default in the Python API, where it changes nothing (``style.check``'s numbers
-        stay put); the MCP toon snapshot defaults to 2."""
+        stay put): ``toon.shade`` and the TOON view at aa=1 draw this scene to the digests pinned
+        here. A deliberate change to toon shading, or a GPU driver that rasterises differently,
+        re-pins them after a look at the pictures. The MCP toon snapshot defaults to 2."""
         obj = sphere(32, 16)
         bpy.ops.object.shade_smooth()
         _ = agent.toon.setup(obj, shadow_softness=0.0)
         buffer = agent.snapshot.gbuffer([obj], "three_quarter", size=96)
-        np.testing.assert_array_equal(agent.toon.shade(buffer, aa=1), agent.toon.shade(buffer))
-        np.testing.assert_array_equal(agent.snapshot.view_pixels([obj], "three_quarter", "TOON", size=96, aa=1),
-                                      agent.snapshot.view_pixels([obj], "three_quarter", "TOON", size=96))
+        drawn = {
+            "shade": agent.toon.shade(buffer, aa=1),
+            "view_pixels": agent.snapshot.view_pixels([obj], "three_quarter", "TOON", size=96, aa=1),
+        }
+        digests = {name: hashlib.sha256(np.ascontiguousarray(px).tobytes()).hexdigest()[:16]
+                   for name, px in drawn.items()}
+        self.assertEqual(digests, {"shade": "8f7bb1d6371040a0", "view_pixels": "8f7bb1d6371040a0"})
         for function in (agent.toon.shade, agent.snapshot.view_pixels, agent.snapshot.multiview, agent.snapshot.sheet,
                          agent.snapshot.diagnostic_sheet):
             self.assertEqual(inspect.signature(function).parameters["aa"].default, 1, function.__name__)
@@ -627,6 +639,7 @@ class ToonAntiAliasTest(unittest.TestCase):
         aa=1 adds no limit of its own."""
         card = diagonal_card()
         folder = tempfile.mkdtemp(prefix="agent_toon_aa_")
+        self.addCleanup(shutil.rmtree, folder, True)
         sheet = agent.snapshot.multiview([card], views=["front"], modes=["CLAY"], size=1500, aa=4,
                                          filepath=os.path.join(folder, "clay.png"))
         self.assertEqual(sheet["width"], 1500)
@@ -649,6 +662,11 @@ class ToonAntiAliasTest(unittest.TestCase):
             _ = agent.snapshot.view_pixels([card], "front", "TOON", size=2048, aa=4)
         with self.assertRaisesRegex(ValueError, "aa"):
             _ = agent.snapshot.multiview([card], views=["front"], modes=["TOON"], size=64, aa=7)
+        for wrong in ("64", None, 64.0):  # size is checked before aa multiplies it
+            with self.subTest(size=wrong), self.assertRaisesRegex(TypeError, "size"):
+                _ = agent.snapshot.view_pixels([card], "front", "TOON", size=cast(Any, wrong), aa=2)
+            with self.subTest(size=wrong, sheet="multiview"), self.assertRaisesRegex(TypeError, "size"):
+                _ = agent.snapshot.multiview([card], views=["front"], modes=["TOON"], size=cast(Any, wrong), aa=2)
 
 
 class ToonMinorsTest(unittest.TestCase):
@@ -827,6 +845,25 @@ class ToonCharacterMinorsTest(unittest.TestCase):
         self.assertIs(card.material_slots[0].material, original)
         self.assertFalse(original.use_fake_user)
         self.assertTrue(kept.use_fake_user)
+
+    def test_shared_original_kept_until_its_last_object_is_removed(self) -> None:
+        """A material two set-up objects replaced keeps its fake user while either is set up: the
+        first removed and deleted and the file purged (as a save would), the second's remove still
+        brings it back, and only then does the fake user go."""
+        first, second = diagonal_card(), diagonal_card()
+        shared = image_material(first, bpy.data.images.new("Skin", 4, 4))
+        cast(bpy.types.Mesh, second.data).materials.append(shared)
+        name = shared.name
+        for obj in (first, second):
+            _ = agent.toon.setup(obj)
+        agent.toon.remove(first)
+        self.assertTrue(shared.use_fake_user)
+        bpy.data.objects.remove(first)
+        _ = bpy.data.orphans_purge(do_recursive=True)
+        self.assertIn(name, bpy.data.materials)
+        agent.toon.remove(second)
+        self.assertIs(second.material_slots[0].material, bpy.data.materials[name])
+        self.assertFalse(bpy.data.materials[name].use_fake_user)
 
     def test_setup_keeps_a_data_map_painted_in_memory(self) -> None:
         """An ILM map made and painted in this session, never saved, keeps its pixels when it is
