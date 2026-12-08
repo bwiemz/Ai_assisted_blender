@@ -363,9 +363,11 @@ def _lighting_script(project: Path) -> str:
             .replace("@PRESETS@", repr(list(LIGHTING_PRESETS))))
 
 
-def judge_post_outline(step: gap5.Step, reports: Sequence[Mapping[str, Any]]) -> None:
+def judge_post_outline(step: gap5.Step, reports: Sequence[Mapping[str, Any]], log_lines: Sequence[str] = ()) -> None:
     """build_toon_master's verdict on ``M_AgentPostOutline``: the run finished, and the material
-    compiled with no errors, declaring ``POST_OUTLINE_PARAMETERS``."""
+    compiled with no errors, into a pixel shader of some instructions, declaring
+    ``POST_OUTLINE_PARAMETERS``, with no shader compiler error naming it in the build's log
+    (``log_lines``: recompile_material reports the material's own errors, not its shaders')."""
     nothing: Mapping[str, Any] = {}
     done = next((item for item in reversed(reports) if item.get("step") == "done"), nothing)
     _ = step.need(bool(done.get("ok")), f"build_toon_master did not finish: {done.get('error', 'no report')}")
@@ -375,6 +377,12 @@ def judge_post_outline(step: gap5.Step, reports: Sequence[Mapping[str, Any]]) ->
         return
     assert material is not None
     _ = step.need(not material["errors"], f"M_AgentPostOutline does not compile: {material['errors']}")
+    instructions = material.get("pixel_instructions")
+    _ = step.need(isinstance(instructions, int) and instructions > 0,
+                  f"M_AgentPostOutline has no pixel shader instructions ({instructions!r}): it compiled to nothing")
+    errors, _warnings = ue.parse_log(log_lines)
+    shaders = [e for e in errors if "M_AgentPostOutline" in e and any(name in e for name in gap5.SHADER_LOGS)]
+    _ = step.need(not shaders, f"M_AgentPostOutline's shaders do not compile: {shaders[:3]}")
     names = cast(Mapping[str, Sequence[str]], material["parameters"])
     missing = [name for kind, wanted in POST_OUTLINE_PARAMETERS.items() for name in wanted
                if name not in names.get(kind, ())]
@@ -422,7 +430,9 @@ def lighting_check(out: Path, project: Path) -> list[gap5.Step]:
     with gpu.lock("unreal"):
         gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (the gym's courtesy to the critic, the same worker)
         reports = gap5.run_in_ue(built, project_file, "build_toon_master.py")
-    judge_post_outline(built, reports)
+    build_log = Path(str(built.found.get("log")))
+    judge_post_outline(built, reports, build_log.read_text(encoding="utf-8", errors="replace").splitlines()
+                       if build_log.is_file() else [])
     built.end()
     folder = out / "lighting"
     folder.mkdir(parents=True, exist_ok=True)

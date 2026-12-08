@@ -80,7 +80,9 @@ def staged(preset: dict[str, Any]) -> dict[str, Any]:
                                                      "contrast": [1.0, 1.0, 1.0, grading["contrast"]]},
             "outline": None if outline is None or not outline["enabled"] else {
                 "weight": 1.0, **{part: outline[part] for part in ("width", "color", "depth_threshold",
-                                                                    "normal_threshold")}}}
+                                                                    "normal_threshold")}},
+            "blendables": [] if outline is None or not outline["enabled"] else [
+                {"name": "/Engine/Transient.MaterialInstanceDynamic_0", "weight": 1.0, "outline": True}]}
 
 
 class Stop(Exception):
@@ -227,11 +229,21 @@ class GymTest(unittest.TestCase):
             (lambda d: d["grading"].update(saturation=-1.0), "saturation"),
             (lambda d: d.update(sun=[1.0, 0.0, 1.0]), "sun"),
             (lambda d: d.update(rimm={}), "rimm"),
+            # Unreal keeps a light's colour as 8-bit sRGB: above 1 it would be clamped (D109).
+            (lambda d: d["key"].update(color=[1.2, 1.0, 1.0]), r"key\.color must be 3 finite numbers from 0 to 1"),
+            (lambda d: d["fill"].update(color=[0.5, 1.5, 0.9]), r"fill\.color"),
+            (lambda d: d["rim"].update(color=[1.0, 1.0, 2.0]), r"rim\.color"),
+            # A JSON number too large for a float is refused naming its field (D115).
+            (lambda d: d["key"].update(intensity=10**400), r"key\.intensity"),
+            (lambda d: d.update(exposure_ev100=-(10**400)), "exposure_ev100"),
         ]
         with tempfile.TemporaryDirectory() as name, mock.patch.object(gym, "LIGHTING", Path(name)):
             folder = Path(name)
             _ = (folder / "rig.json").write_text(json.dumps(good), encoding="utf-8")
             self.assertEqual(gym.lighting_preset("rig")["exposure_ev100"], 0.0)
+            # A key pitched 45 degrees down from a yaw of -150: the light is above, toward +X+Y.
+            for got, want in zip(gym.lighting_preset("rig")["sun"], (0.612, 0.354, 0.707), strict=True):
+                self.assertAlmostEqual(got, want, places=3)
             for index, (change, words) in enumerate(cases):
                 with self.subTest(index=index, words=words):
                     _ = (folder / "rig.json").write_text(json.dumps(broken(change)), encoding="utf-8")
@@ -290,19 +302,40 @@ class GymTest(unittest.TestCase):
             (lambda got: got["post"].update(auto_exposure_method=None), "auto_exposure_method"),
             (lambda got: got["grading"].update(saturation=[1.0, 1.0, 1.0, 1.0]), "saturation"),
             (lambda got: got.update(outline={"weight": 1.0}), "outline"),
+            (lambda got: got["rim"].update(direction=[0.0, 0.0, 1.0]), "rim direction"),
+            (lambda got: got["rim"].update(color=[0.2, 0.2, 0.2]), "rim color"),
+            # A blendable in the volume under an outline that is off (D108), or a readback without the list.
+            (lambda got: got.update(blendables=[{"name": "/Game/Stray.Stray", "weight": 1.0, "outline": False}]),
+             "/Game/Stray.Stray"),
+            (lambda got: got.pop("blendables"), "blendables"),
         ]
         dusk = gym.lighting_preset("toon_dusk")
         inked: list[tuple[Callable[[dict[str, Any]], object], str]] = [
             (lambda got: got.update(outline=None), "outline"),
             (lambda got: got["outline"].update(width=4.0), "outline width"),
+            (lambda got: got["outline"].update(color=[1.0, 1.0, 1.0]), "outline color"),
+            (lambda got: got["outline"].update(depth_threshold=0.5), "outline depth_threshold"),
+            (lambda got: got["outline"].update(normal_threshold=0.1), "outline normal_threshold"),
+            (lambda got: got["outline"].update(weight=0.5), "outline weight"),
+            (lambda got: got["blendables"].append({"name": "/Game/Stray.Stray", "weight": 0.5, "outline": False}),
+             "/Game/Stray.Stray"),
         ]
-        for index, (rig, (change, words)) in enumerate([(day, case) for case in cases] + [(dusk, case) for case in inked]):
+        sun = gym.lighting_preset("toon_default")
+        plain: list[tuple[Callable[[dict[str, Any]], object], str]] = [
+            (lambda got: got.update(fill={"intensity": 1.0, "color": [1.0, 1.0, 1.0]}), "fill"),
+        ]
+        for index, (rig, (change, words)) in enumerate([(day, case) for case in cases] + [(dusk, case) for case in inked]
+                                                       + [(sun, case) for case in plain]):
             with self.subTest(index=index, words=words):
                 got = json.loads(json.dumps(staged(rig)))
                 _ = change(got)
                 self.assertIn(words, " ".join(gym.applied(rig, got)))
         got = json.loads(json.dumps(staged(day)))
         near(got)
+        self.assertEqual(gym.applied(day, got), [])
+        # A blendable weighing nothing changes no pixel.
+        got = json.loads(json.dumps(staged(day)))
+        got["blendables"] = [{"name": "/Game/Stray.Stray", "weight": 0.0, "outline": False}]
         self.assertEqual(gym.applied(day, got), [])
         self.assertEqual(gym.applied(day, None), ["Unreal read back no lighting"])
 
@@ -550,16 +583,21 @@ class GymTest(unittest.TestCase):
         self.assertIn("-dpcvars=r.Streaming.PoolSize=2048", lines[0])
 
 
-def gym_ue_with(declared: dict[str, list[str]] | None) -> Any:
+def gym_ue_with(declared: dict[str, list[str]] | None, stamps: dict[str, str] | None = None, **more: Any) -> Any:
     """gym_ue's definitions (it runs its shots once loaded: everything before that), against a
-    stand-in ``unreal`` whose M_AgentToon declares ``declared`` (by kind), or none at all when None."""
+    stand-in ``unreal`` whose M_AgentToon declares ``declared`` (by kind), or none at all when None;
+    with ``stamps``, the masters there are those it names, each with that builder stamp; ``more``
+    adds to the stand-in."""
     import types
 
-    def exists(_path: str) -> bool:
-        return declared is not None
+    def exists(path: str) -> bool:
+        return path in stamps if stamps is not None else declared is not None
 
-    def load(_path: str) -> object:
-        return object()
+    def load(path: str) -> object:
+        return types.SimpleNamespace(path=path)
+
+    def tag(asset: Any, name: str) -> str:
+        return (stamps or {}).get(asset.path, "") if name == "BlenderAgentBuilder" else ""
 
     def lister(kind: str) -> Callable[[object], list[str]]:
         def names(_material: object) -> list[str]:
@@ -567,10 +605,12 @@ def gym_ue_with(declared: dict[str, list[str]] | None) -> Any:
         return names
 
     fake: Any = types.ModuleType("unreal")
-    fake.EditorAssetLibrary = types.SimpleNamespace(does_asset_exist=exists)
+    fake.EditorAssetLibrary = types.SimpleNamespace(does_asset_exist=exists, get_metadata_tag=tag)
     fake.load_asset = load
     fake.MaterialEditingLibrary = types.SimpleNamespace(**{
         f"get_{kind}_parameter_names": lister(kind) for kind in ("scalar", "vector", "texture", "static_switch")})
+    for name, value in more.items():
+        setattr(fake, name, value)
     path = Path(__file__).resolve().parent / "gym_ue.py"
     source = path.read_text(encoding="utf-8")
     namespace: dict[str, Any] = {"__name__": "gym_ue", "__file__": str(path)}
@@ -598,6 +638,57 @@ class MasterTest(unittest.TestCase):
                              ["AOTintColor", "EdgeWear", "PolishMask"])
             self.assertEqual(gym_ue_with(current).master_lacks(manifest_path, manifest), [])
             self.assertEqual(gym_ue_with(older).master_lacks(manifest_path, {"toon": None}), [])
+
+    def test_view_mode_read_at_the_first_lit_shot(self) -> None:
+        """The view mode recorded is the viewport's while the first lit shot is taken, its camera
+        locked, not only the one read while piloting before the shots (D114)."""
+        import types
+        modes = ["VMI_UNLIT"]
+        taken: list[str] = []
+
+        def shoot(_width: int, _height: int, file: str, _camera: object, delay: float) -> None:
+            del delay
+            taken.append(file)
+
+        library = types.SimpleNamespace(take_high_res_screenshot=shoot,
+                                        get_editor_active_viewport_view_mode=lambda: types.SimpleNamespace(name=modes[0]))
+        def keep(_alive: bool) -> None:
+            """Stands in for keeping the script alive."""
+
+        def register(_tick: object) -> str:
+            return "handle"
+
+        scripting = types.SimpleNamespace(set_keep_python_script_alive=keep)
+        module = gym_ue_with(None, AutomationLibrary=library, EditorPythonScripting=scripting,
+                             register_slate_post_tick_callback=register)
+        rig = types.SimpleNamespace(staged={"view_mode": "VMI_LIT"}, rim_at=0.0)
+        with tempfile.TemporaryDirectory() as folder:
+            shots = module.Shots(object(), [{"view": "front", "time": None, "camera": object(), "pose": None}],
+                                 folder, 64, 0.0, str(Path(folder) / "out.json"), rig)
+            shots.step()  # asks for the first lit shot
+            self.assertEqual(len(taken), 1)
+            self.assertEqual(rig.staged["view_mode"], "VMI_LIT")
+            shots.step()  # its first check: the camera is locked to the viewport now
+            self.assertEqual(rig.staged["view_mode"], "VMI_UNLIT")
+            modes[0] = "VMI_LIT"
+            shots.step()  # read once
+            self.assertEqual(rig.staged["view_mode"], "VMI_UNLIT")
+
+    def test_stale_masters(self) -> None:
+        """A master is rebuilt when it is missing or was built by another build_toon_master.py than
+        the one beside gym_ue.py: each carries its builder's digest as a metadata tag (D111)."""
+        import hashlib
+        builder = Path(__file__).resolve().parent / "build_toon_master.py"
+        digest = hashlib.sha256(builder.read_bytes()).hexdigest()[:16]
+        names = ("/Game/BlenderAgent/M_AgentToon", "/Game/BlenderAgent/M_AgentMask", "/Game/BlenderAgent/M_AgentPostOutline")
+        current: dict[str, str] = dict.fromkeys(names, digest)
+        self.assertEqual(gym_ue_with(None, current).stale_masters(), [])
+        older = {**current, names[2]: "0123456789abcdef"}
+        self.assertEqual(gym_ue_with(None, older).stale_masters(), ["M_AgentPostOutline"])
+        unstamped = {**current, names[0]: ""}
+        self.assertEqual(gym_ue_with(None, unstamped).stale_masters(), ["M_AgentToon"])
+        missing = {name: digest for name in names if name != names[1]}
+        self.assertEqual(gym_ue_with(None, missing).stale_masters(), ["M_AgentMask"])
 
 
 if __name__ == "__main__":

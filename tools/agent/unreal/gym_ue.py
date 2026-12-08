@@ -22,9 +22,12 @@ For a contact strip (``gym.strip``), also ``animation`` (the manifest's action) 
 (JSON, seconds): the one view is shot at each time of the action's sequence, played on the
 skeletal mesh actor in single-node mode, not playing, at that position.
 
-The masters (``build_toon_master.py``) are built first when ``M_AgentMask`` is missing or, for a
-toon export, ``M_AgentToon`` is missing or declares no parameter of the export's toon contract
-(a master built before the parameter existed: the instance's value would do nothing).
+The masters (``build_toon_master.py``) are built first when ``M_AgentToon``, ``M_AgentMask`` or
+``M_AgentPostOutline`` is missing or was built by another ``build_toon_master.py`` than the one
+beside this file (``stale_masters``: each master carries its builder's digest as the asset
+metadata tag ``BlenderAgentBuilder``; an older one's HLSL or parameters would be kept), or, for a
+toon export, ``M_AgentToon`` declares no parameter of the export's toon contract (a master built
+before the parameter existed: the instance's value would do nothing).
 
 The level's directional lights are replaced by the preset's key (its sun), with forward-shading
 priority 1; an unbound post-process volume holds the preset's settings. A toon rig also replaces
@@ -38,8 +41,9 @@ scene, and never chooses again when one is removed, so the key must be in place,
 Then the lights and the volume are read back into the record's ``lighting`` (``gym.applied``
 judges it): ``directional_lights`` (in the level), ``key``, ``fill`` and ``rim`` (``direction``
 toward an aimed light, ``intensity``, ``color`` linear, the rim's ``diffuse_scale`` and
-``specular_scale``), ``post`` (each preset setting, None unless overridden), ``grading`` and
-``outline`` (its ``weight`` in the volume and parameters), and ``view_mode``. Before the mask
+``specular_scale``), ``post`` (each preset setting, None unless overridden), ``grading``,
+``outline`` (its ``weight`` in the volume and parameters), ``blendables`` (every blendable in the
+volume: its ``name``, ``weight`` and whether it is the ``outline``), and ``view_mode``. Before the mask
 shots the volume goes neutral: exposure 2^0 (an unlit white at 1), no grading, no outline. The
 meshes show their first LOD whatever their size on screen, as Blender draws the export's
 full-detail objects, and posed by the animation alone, as Blender shoots the skinned mesh: no
@@ -51,11 +55,14 @@ The shots are taken in the Lit view mode. A level viewport locked to an orthogra
 default; Unlit turns the Lighting show flag off, and then Unreal ignores the volume's exposure (2^0
 whatever its bias) and draws no light but the view's main one, which the toon master reads itself.
 So the first camera is piloted, the viewport's view mode set to Lit (its orthographic one, as the
-viewport is then orthographic) and read back into ``view_mode``, and the pilot ejected.
+viewport is then orthographic) and read back into ``view_mode``, and the pilot ejected; the
+shots lock each camera to the viewport again, so ``view_mode`` is read once more while the first
+lit shot is taken, its camera locked, and recorded as the shot's.
 """
 
 # pyright: basic
 
+import hashlib
 import json
 import os
 import time
@@ -67,6 +74,9 @@ HERE = Path(__file__).resolve().parent
 TOON_MATERIAL = "/Game/BlenderAgent/M_AgentToon"
 MASK_MATERIAL = "/Game/BlenderAgent/M_AgentMask"
 POST_OUTLINE = "/Game/BlenderAgent/M_AgentPostOutline"
+#: The masters' builder, and the metadata tag it stamps each master with: its own digest.
+BUILDER = HERE / "build_toon_master.py"
+BUILDER_TAG = "BlenderAgentBuilder"
 #: The fill's sky: an engine cubemap, tinted by the fill's colour.
 FILL_CUBEMAP = "/Engine/MapTemplates/Sky/DaylightAmbientCubemap"
 #: Seconds after the key before the rim is added (several frames: the key's render state settles).
@@ -115,6 +125,15 @@ def master_lacks(manifest_path, manifest):
         names = {kind: {str(n) for n in getattr(unreal.MaterialEditingLibrary, f"get_{kind}_parameter_names")(material)}
                  for kind in _KINDS.values()}
     return sorted(key for group, kind in _KINDS.items() for key in contract.get(group, {}) if key not in names.get(kind, ()))
+
+
+def stale_masters():
+    """The masters this script uses (by name) that are missing or were not built by ``BUILDER`` as
+    it is now (their ``BUILDER_TAG`` is not its digest: the first 16 hex digits of its SHA-256)."""
+    digest = hashlib.sha256(BUILDER.read_bytes()).hexdigest()[:16]
+    assets = unreal.EditorAssetLibrary
+    return [path.rsplit("/", 1)[-1] for path in (TOON_MATERIAL, MASK_MATERIAL, POST_OUTLINE)
+            if not assets.does_asset_exist(path) or assets.get_metadata_tag(unreal.load_asset(path), BUILDER_TAG) != digest]
 
 
 # run_file, find_mesh and named_after are roundtrip_ue.py's: that file runs its round-trip when loaded.
@@ -260,7 +279,7 @@ class Rig:
                  "directional_lights": sum(isinstance(a, unreal.DirectionalLight) for a in actors.get_all_level_actors()),
                  "key": self.light(self.key, unreal.DirectionalLightComponent, True),
                  "fill": self.light(self.fill, unreal.SkyLightComponent, False) if self.fill is not None else None,
-                 "rim": None, "grading": None, "outline": None,
+                 "rim": None, "grading": None, "outline": None, "blendables": [],
                  "post": {name: _plain(settings.get_editor_property(name))
                           if settings.get_editor_property("override_" + name) else None
                           for name in self.preset["post"]}}
@@ -275,7 +294,10 @@ class Rig:
                                 for v in [settings.get_editor_property(name)]}
         for entry in settings.get_editor_property("weighted_blendables").get_editor_property("array"):
             held = entry.get_editor_property("object")
-            if self.outline is not None and held == self.outline:
+            mine = self.outline is not None and held == self.outline
+            found["blendables"].append({"name": held.get_path_name() if held is not None else None,
+                                        "weight": entry.get_editor_property("weight"), "outline": mine})
+            if mine:
                 ink = held.get_vector_parameter_value("Color")
                 found["outline"] = {"weight": entry.get_editor_property("weight"),
                                     "width": held.get_scalar_parameter_value("Width"),
@@ -384,7 +406,7 @@ class Shots:
         self.shown, self.jobs, self.rig = shown, jobs, rig
         self.folder, self.size, self.out = Path(folder), size, out
         self.queue = [("lit", index) for index in range(len(jobs))] + [("mask", index) for index in range(len(jobs))]
-        self.masked, self.pending, self.files = False, None, {}
+        self.masked, self.pending, self.files, self.seen_mode = False, None, {}, False
         self.ready_at = time.monotonic() + wait
         # The -ExecutePythonScript runner quits the editor on the tick after the script returns,
         # unless it is kept alive; done() lets it quit.
@@ -428,8 +450,13 @@ class Shots:
         self.pending = {"kind": kind, "index": index, "file": file, "since": now, "size": -1, "steady": None}
 
     def check(self, now):
-        """Done with the pending shot once its file keeps its size for ``STEADY`` seconds."""
+        """Done with the pending shot once its file keeps its size for ``STEADY`` seconds. While
+        the first lit shot is taken, its camera locked to the viewport, the view mode is read
+        into the record's ``view_mode`` (module notes)."""
         shot = self.pending
+        if shot["kind"] == "lit" and not self.seen_mode:
+            self.rig.staged["view_mode"] = _plain(unreal.AutomationLibrary.get_editor_active_viewport_view_mode())
+            self.seen_mode = True
         size = shot["file"].stat().st_size if shot["file"].exists() else 0
         if size > 0 and size == shot["size"]:
             if shot["steady"] is not None and now - shot["steady"] >= STEADY:
@@ -460,12 +487,12 @@ def main(out):
         raise RuntimeError("no views to shoot")
     centre, radius = _vector(json.loads(needed("centre"))), float(needed("radius"))
     preset = json.loads(needed("lighting"))
-    assets = unreal.EditorAssetLibrary
-    lacking = master_lacks(manifest_path, manifest)
-    if not assets.does_asset_exist(MASK_MATERIAL) or not assets.does_asset_exist(POST_OUTLINE) or lacking:
-        if lacking:
-            unreal.log(f"gym: building the masters: M_AgentToon declares no {lacking}")
-        _ = run_file(HERE / "build_toon_master.py")
+    lacking, stale = master_lacks(manifest_path, manifest), stale_masters()
+    if lacking or stale:
+        reasons = ([f"{', '.join(stale)} missing or built by another build_toon_master.py"] if stale else []) \
+            + ([f"M_AgentToon declares no {lacking}"] if lacking else [])
+        unreal.log(f"gym: building the masters: {'; '.join(reasons)}")
+        _ = run_file(BUILDER)
     namespace = run_file(needed("script"))
     shown, rig = stage(find_mesh(namespace["DESTINATION"], manifest["kind"]), preset)
     action = argument("animation")

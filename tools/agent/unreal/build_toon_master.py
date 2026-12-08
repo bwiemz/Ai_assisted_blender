@@ -84,6 +84,7 @@ it returns (with exit code 1 when it raised).
 
 # pyright: basic
 
+import hashlib
 import json
 import struct
 import zlib
@@ -615,6 +616,12 @@ def build_post_outline():
     return material
 
 
+#: The metadata tag each master is stamped with: this file's digest (the first 16 hex digits of its
+#: SHA-256), by which ``gym_ue.stale_masters`` tells a master built by an older one.
+BUILDER_TAG = "BlenderAgentBuilder"
+BUILDER_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
+
+
 def compile_and_save(material):
     errors = [str(e) for e in LIBRARY.recompile_material(material)]
     for error in errors:
@@ -624,6 +631,7 @@ def compile_and_save(material):
     stats = LIBRARY.get_statistics(material)
     report(step="material", name=material.get_name(), path=material.get_path_name(), errors=errors,
            parameters=names, pixel_instructions=int(stats.get_editor_property("num_pixel_shader_instructions")))
+    unreal.EditorAssetLibrary.set_metadata_tag(material, BUILDER_TAG, BUILDER_DIGEST)
     unreal.EditorAssetLibrary.save_loaded_asset(material)
     return not errors
 

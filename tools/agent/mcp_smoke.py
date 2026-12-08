@@ -774,7 +774,8 @@ def unit_script_error_lines_are_read(checks: Checks) -> None:
 
 
 def unit_prune_keeps_other_servers_jobs(checks: Checks) -> None:
-    """Pruning keeps 20 of this server's jobs and never touches a live server's folders."""
+    """Pruning keeps this server's last 20 jobs to finish (by when they finished, not when they
+    started) and never touches a live server's folders."""
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         other = subprocess.Popen(["sleep", "60"])
@@ -791,19 +792,34 @@ def unit_prune_keeps_other_servers_jobs(checks: Checks) -> None:
                 _ = (path / entry).write_text(f"{owner} {boot}" if entry == "owner" else "{}", encoding="utf-8")
                 os.utime(path / entry, (when, when))
             os.utime(path, (when, when))
-        blender = fake_blender(root, f"echo '{RESULT_PREFIX}{{}}'\n")
+        # Each job's folder name is logged as it finishes; a job whose code says SLOW sleeps first.
+        blender = fake_blender(root, "code=$(printf '%s\\n' \"$*\" | grep -o \"[^']*/code[.]py\" | head -n 1)\n"
+                                     "if grep -q SLOW \"$code\"; then sleep 4; fi\n"
+                                     f"echo '{RESULT_PREFIX}{{}}'\n"
+                                     f"basename \"$(dirname \"$code\")\" >> {shlex.quote(str(root / 'finished'))}\n")
         try:
-            with mock.patch.dict(os.environ, {"BLENDER_PATH": blender, "BLENDER_AGENT_JOBS_DIR": folder}):
-                started = [jobs.start("result = {}", from_live=False)["job_id"] for _ in range(21)]
-                for job_id in started:
-                    _ = settle(job_id)
+            with mock.patch.dict(os.environ, {"BLENDER_PATH": blender, "BLENDER_AGENT_JOBS_DIR": folder,
+                                              "BLENDER_AGENT_MAX_JOBS": "2"}):
+                # The first job started is slow: the 20 quick ones run one by one beside it and
+                # finish before it, so the first to finish is not the first started.
+                started = [jobs.start("result = {}  # SLOW", from_live=False)["job_id"]]
+                started += [jobs.start("result = {}", from_live=False)["job_id"] for _ in range(20)]
+                deadline = time.monotonic() + 30.0
+                while time.monotonic() < deadline:  # a pruned job is no longer listed: it finished
+                    states = {entry["job_id"]: entry["state"] for entry in jobs.status()["jobs"]}
+                    if all(states.get(job_id) not in {"QUEUED", "RUNNING"} for job_id in started):
+                        break
+                    time.sleep(0.02)
             remaining = {p.name for p in root.iterdir() if p.name.startswith("job_")}
+            finished = (root / "finished").read_text(encoding="utf-8").split()
         finally:
             other.kill()
             _ = other.wait()
         ours = remaining & set(started)
-        checks.check(len(ours) == 20 and started[0] not in ours,
-                     f"this server keeps its last 20 finished jobs ({len(ours)} kept)")
+        removed = sorted(set(started) - ours)
+        checks.check(len(finished) == 21 and len(ours) == 20 and removed == finished[:1],
+                     f"this server keeps its last 20 jobs to finish ({len(ours)} kept; removed {removed}, the "
+                     f"first to finish {finished[:1]}, the first started {started[0]})")
         checks.check("job_0000000a" in remaining, "a live server's finished job folder is kept")
         checks.check("job_0000000c" in remaining, "an ended server's folder is kept for a day")
         checks.check("job_0000000b" not in remaining, "an ended server's folder is removed after a day")

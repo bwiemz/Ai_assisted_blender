@@ -1119,10 +1119,11 @@ class AnimChecksTest(unittest.TestCase):
 
 
 def outline_reports(errors: tuple[str, ...] = (), scalars: tuple[str, ...] = ("DepthThreshold", "NormalThreshold", "Width"),
-                    built: bool = True, done: bool = True) -> list[dict[str, Any]]:
-    """build_toon_master's reports: M_AgentPostOutline with ``errors`` and its ``scalars``."""
+                    built: bool = True, done: bool = True, pixel_instructions: int = 140) -> list[dict[str, Any]]:
+    """build_toon_master's reports: M_AgentPostOutline with ``errors``, its ``scalars`` and its
+    count of pixel shader instructions."""
     material = {"step": "material", "name": "M_AgentPostOutline", "path": "/Game/BlenderAgent/M_AgentPostOutline",
-                "errors": list(errors), "pixel_instructions": 140,
+                "errors": list(errors), "pixel_instructions": pixel_instructions,
                 "parameters": {"scalar": list(scalars), "vector": ["Color"], "texture": [], "static_switch": []}}
     return [*([material] if built else []), {"step": "done", "ok": done}]
 
@@ -1158,11 +1159,26 @@ class LightingTest(unittest.TestCase):
         for reports, words in ((outline_reports(errors=("[SM6] error X3004: undeclared identifier 'Ink'",)), "compile"),
                                (outline_reports(scalars=("Width",)), "DepthThreshold"),
                                (outline_reports(built=False), "not built"),
-                               (outline_reports(done=False), "did not finish")):
+                               (outline_reports(done=False), "did not finish"),
+                               (outline_reports(pixel_instructions=0), "no pixel shader")):
             with self.subTest(words=words):
                 step = Step("post_outline")
                 judge_post_outline(step, reports)
                 self.assertIn(words, " ".join(step.problems))
+
+    def test_post_outline_shaders_in_the_log(self) -> None:
+        """A shader compiler error naming M_AgentPostOutline in the build's log fails it, though
+        recompile_material reported none (D110); one about another material is not its own."""
+        ours = ("[2026.12.08-10.00.00:000][  0]LogShaderCompilers: Error: Errors compiling global shader "
+                "/Game/BlenderAgent/M_AgentPostOutline: error X3004: undeclared identifier 'Ink'")
+        theirs = "[2026.12.08-10.00.00:000][  0]LogShaderCompilers: Error: /Game/Other/M_Other: error X3000"
+        step = Step("post_outline")
+        judge_post_outline(step, outline_reports(), log_lines=["LogInit: Display: fine", ours])
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("compile", step.problems[0])
+        step = Step("post_outline")
+        judge_post_outline(step, outline_reports(), log_lines=[theirs])
+        self.assertEqual(step.problems, [])
 
     def test_day_passes(self) -> None:
         step = Step("toon_day")

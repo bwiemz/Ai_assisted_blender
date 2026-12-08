@@ -125,7 +125,13 @@ View = tuple[str, tuple[float, float, float], tuple[float, float, float]]
 
 
 def _real(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and bool(np.isfinite(value))
+    """Whether ``value`` is a finite number (not a bool; an integer too large for a float is not)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def lighting_presets() -> list[str]:
@@ -144,7 +150,8 @@ def lighting_preset(name: str) -> dict[str, Any]:
 
     A toon rig holds ``key`` (a directional light: ``rotation``, its ``pitch`` (-90 to 90) and
     ``yaw`` in degrees, as Unreal's rotator gives them; ``intensity`` in lux, above 0; ``color``,
-    linear RGB), ``fill`` (a sky light: ``intensity``, at least 0, a scale; ``color``), ``rim`` (a
+    linear RGB from 0 to 1, as Unreal keeps a light's colour in 8-bit sRGB), ``fill`` (a sky
+    light: ``intensity``, at least 0, a scale; ``color``), ``rim`` (a
     second directional light, lighting specular only: ``rotation``, ``intensity``, ``color``),
     ``exposure_ev100`` (manual exposure, no physical camera: the image is scaled by
     2^-EV100, so the toon master's colours show as authored at log2(key intensity / pi)),
@@ -272,8 +279,9 @@ def _light(value: object, where: str, *, aimed: bool) -> dict[str, Any]:
     """A rig's light: its ``intensity`` and ``color``, and for a directional light (``aimed``)
     its ``rotation`` and the ``direction`` toward the light that rotation gives, in Unreal's axes."""
     held = _fields(value, where, ("rotation", "intensity", "color") if aimed else ("intensity", "color"))
+    # Unreal keeps a light's colour as 8-bit sRGB: above 1 would be clamped, and fail ``applied``.
     light: dict[str, Any] = {"intensity": _amount(held["intensity"], f"{where}.intensity", zero=not aimed),
-                             "color": _colour(held["color"], f"{where}.color")}
+                             "color": _colour(held["color"], f"{where}.color", most=1.0)}
     if aimed:
         rotation = _fields(held["rotation"], f"{where}.rotation", ("pitch", "yaw"))
         pitch, yaw = rotation["pitch"], rotation["yaw"]
@@ -307,7 +315,9 @@ def applied(preset: Mapping[str, Any], staged: object) -> list[str]:
     colour (within ``STAGED_COLOUR``), the count of directional lights (the key, and the rim when
     there is one), the rim lighting specular only, each ``post`` setting overridden at its value,
     the grading's saturation and contrast, and the outline's material in the post-process volume
-    with its parameters (none when it is off). Numbers within ``STAGED_TOLERANCE``.
+    with its parameters (none when it is off), and no other blendable weighing in the volume
+    (``blendables``: each one's ``name``, ``weight`` and whether it is the ``outline``). Numbers
+    within ``STAGED_TOLERANCE``.
 
     :return: One line per difference; empty when Unreal staged the preset as asked.
     """
@@ -368,6 +378,19 @@ def applied(preset: Mapping[str, Any], staged: object) -> list[str]:
                 problems.append(f"outline color is {held_parts.get('color')!r}, not {outline['color']}")
     elif isinstance(held_outline, dict) and not _near(cast(dict[str, Any], held_outline).get("weight"), 0.0):
         problems.append("the outline is off, but M_AgentPostOutline weighs in the post-process volume")
+    blendables = got.get("blendables")
+    if not isinstance(blendables, list):
+        problems.append("Unreal read back no list of the post-process volume's blendables")
+    else:
+        inked = outline is not None and bool(outline["enabled"])
+        stray: list[str] = []
+        for item in cast(list[object], blendables):
+            entry = cast(dict[str, Any], item) if isinstance(item, dict) else {"name": repr(item)}
+            if (inked and entry.get("outline") is True) or _near(entry.get("weight"), 0.0):
+                continue  # the rig's own outline, or a blendable that changes no pixel
+            stray.append(str(entry.get("name")))
+        if stray:
+            problems.append(f"the post-process volume blends {stray}, which the preset does not have")
     return problems
 
 
