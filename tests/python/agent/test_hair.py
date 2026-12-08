@@ -14,6 +14,7 @@ import unittest
 from collections import deque
 from pathlib import Path
 from typing import override
+from unittest import mock
 
 import agent
 import bpy
@@ -1059,6 +1060,42 @@ class ChainsTest(unittest.TestCase):
             rig.chains_from_strips(arm, hair, "head", root_hint=(0.0, 0.0, 1.7), root_attribute="hair_root_distance")
         chains = rig.chains_from_strips(arm, hair, "head", root_attribute="hair_root_distance", bones_per_chain=3)
         self.assertEqual(len(chains), 2)
+
+
+class HairMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors for hair's textures (G31)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_highlight_texture_saves_into_a_new_folder(self) -> None:
+        """filepath in a folder that does not exist yet is written (the folder made), holding the
+        texture's values as they are."""
+        path = Path(tempfile.mkdtemp(prefix="agent_ring_")) / "new" / "ring.png"
+        texture = agent.hair.highlight_texture(16, filepath=str(path))
+        self.assertTrue(path.is_file())
+        saved = agent.image.read(str(path), origin="BOTTOM")
+        np.testing.assert_allclose(saved[..., 0], texture[..., 0], atol=0.5 / 255.0 + 1e-6)
+
+    def test_failed_shadow_file_keeps_the_image(self) -> None:
+        """A shadow mask whose file cannot be written leaves the image of that name as it was."""
+        head, hair = scalp(), fringe()
+        image = agent.hair.shadow_mask(head, hair, size=64, light=(0.0, -1.0, 1.0))
+        before = red(image).copy()
+        path = Path(tempfile.mkdtemp(prefix="agent_shadow_")) / "shadow.png"
+        with mock.patch.object(agent.hair, "write_png", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            _ = agent.hair.shadow_mask(head, hair, size=32, light=(0.0, -1.0, -1.0), filepath=str(path))
+        np.testing.assert_array_equal(red(image), before)
+
+    def test_shadow_mask_refuses_a_shared_mesh(self) -> None:
+        """Hair that is the head's own mesh under another object is refused, as the head itself is."""
+        head = scalp()
+        twin = head.copy()
+        assert twin is not None
+        bpy.context.scene.collection.objects.link(twin)
+        with self.assertRaisesRegex(ValueError, "mesh"):
+            _ = agent.hair.shadow_mask(head, twin, size=32)
 
 
 if __name__ == "__main__":

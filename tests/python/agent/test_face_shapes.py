@@ -15,6 +15,7 @@ import agent
 import bpy
 import numpy as np
 import numpy.typing as npt
+from agent import _result
 from bpy_extras import anim_utils
 from mathutils import Matrix, Vector, kdtree
 from test_rbf import ELBOW_POSES
@@ -766,6 +767,16 @@ class ViewCorrectivesTest(unittest.TestCase):
             recipes["viewNoseProfile"] = real
         self.assertIsNone(mesh_of(head).shape_keys)
         self.assertIsNone(head.get(agent.rig.face_shapes.VIEW_RECORD))
+
+
+class ViewCorrectiveMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minor for the view table's declaration (G30)."""
+
+    def test_view_table_declares_its_entries(self) -> None:
+        """view_corrective_table declares each entry's keys (yaw, side), as the contract does."""
+        described = _result.describe(agent.rig.view_corrective_table)
+        self.assertIn("yaw", described)
+        self.assertIn("side", described)
 
 
 if __name__ == "__main__":

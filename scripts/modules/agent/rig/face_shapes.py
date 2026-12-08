@@ -980,8 +980,9 @@ def drive_view_correctives(head_obj: bpy.types.Object, *, camera: bpy.types.Obje
     at 120°, either side (``view_corrective_table``).
 
     The drivers are simple expressions of the camera's and head's world transforms, so they run
-    without Auto Run Python Scripts; a second call replaces them. A camera looking straight
-    down at the head has no yaw: the keys then follow its roll.
+    without Auto Run Python Scripts. Each replaces any driver already on its key's value: a
+    second call's replace the first's, and another tool's driver on a ``view*`` key is lost. A
+    camera looking straight down at the head has no yaw: the keys then follow its roll.
 
     :param camera: The camera (any object whose -Z axis is the view direction); None for the
         scene's camera at the time of the call.
@@ -1039,7 +1040,7 @@ def drive_view_correctives(head_obj: bpy.types.Object, *, camera: bpy.types.Obje
     head_obj.update_tag()
 
 
-@returns(dynamic=True)
+@returns(dynamic=True, nested={"*": ("yaw", "side")})
 def view_corrective_table(head_obj: bpy.types.Object) -> dict[str, dict[str, Any]]:
     """
     The view correctives the head has (``add_view_correctives``), each with the ramp

@@ -396,5 +396,26 @@ class LodMinorsTest(unittest.TestCase):
             _ = export.verify(str(path))
 
 
+class LodToonRecordsTest(unittest.TestCase):
+    """Gap list 5's deferred minor for LOD levels' toon records (G30)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_levels_keep_view_correctives_and_expressions(self) -> None:
+        """A level's toon contract names the view correctives and expression atlas its source's
+        does: the levels keep those records."""
+        head = keyed_head(subdivisions=1)  # the view correctives need the template's painted groups
+        _ = agent.rig.add_view_correctives(head)
+        atlas = bpy.data.images.new("Atlas", 8, 4)
+        _ = toon.setup(head, base_color=atlas.name)
+        agent.expressions.texture_swap(head, {"A": (0, 0), "B": (1, 0)}, columns=2, rows=1)
+        chain = export.make_lods(head, ratios=(1.0, 0.5))
+        source, level = toon.contract(chain[0]), toon.contract(chain[1])
+        for key in ("view_correctives", "expressions"):
+            self.assertEqual(level.get(key), source[key], key)
+
+
 if __name__ == "__main__":
     _ = unittest.main()

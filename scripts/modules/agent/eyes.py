@@ -31,6 +31,7 @@ from ._images import keep
 from ._numbers import number, shown, whole
 from .mocap import characterize
 from .parts import check_name, stamp
+from .toon import _is_overlay  # pyright: ignore[reportPrivateUsage] (an expression overlay's material, as expressions tells it)
 from .toon import setup as toon_setup
 
 __all__ = (
@@ -189,11 +190,19 @@ _texture = texture  # ``build``'s ``texture`` argument hides the function there
 
 def _boundary_ring(head: bpy.types.Object, side: str) -> npt.NDArray[np.float64]:
     """The longest closed loop of the head's open edges in vertex group ``eye_ring_<side>``, in
-    order (object space). ValueError when there is none."""
+    order (object space), leaving out expression overlays' pieces (their borders are open loops
+    too). ValueError when there is none."""
     mesh = cast(bpy.types.Mesh, head.data)
     group = head.vertex_groups[f"eye_ring_{side}"].index
     edge_of_loop = np.empty(len(mesh.loops), dtype=np.int64)
     mesh.loops.foreach_get("edge_index", edge_of_loop)
+    overlays = [k for k, slot in enumerate(head.material_slots) if _is_overlay(slot.material)]
+    if overlays:
+        sides = np.empty(len(mesh.polygons), dtype=np.int64)
+        mesh.polygons.foreach_get("loop_total", sides)
+        material = np.empty(len(mesh.polygons), dtype=np.int64)
+        mesh.polygons.foreach_get("material_index", material)
+        edge_of_loop = edge_of_loop[~np.repeat(np.isin(material, overlays), sides)]
     uses = np.bincount(edge_of_loop, minlength=len(mesh.edges))
     ends = np.empty(len(mesh.edges) * 2, dtype=np.int64)
     mesh.edges.foreach_get("vertices", ends)

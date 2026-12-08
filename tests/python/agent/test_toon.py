@@ -769,3 +769,73 @@ class ToonMinorsTest(unittest.TestCase):
         expected = ((px[y0i, x0i] * (1.0 - fx) + px[y0i, x1i] * fx) * (1.0 - fy)
                     + (px[y1i, x0i] * (1.0 - fx) + px[y1i, x1i] * fx) * fy)
         np.testing.assert_array_equal(sampled, expected)
+
+
+class ToonCharacterMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors for the toon look of characters (G30, G31, the Phase B review)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_contract_skips_a_malformed_view_ramp(self) -> None:
+        """A hand-edited view corrective ramp holding a non-number is left out of the contract,
+        not raised out of float()."""
+        head = agent.retopo.anime_head(subdivisions=1)  # the view correctives need its painted groups
+        _ = agent.rig.add_view_correctives(head)
+        _ = agent.toon.setup(head)
+        record = json.loads(str(head["agent_view_correctives"]))
+        first = next(iter(record))
+        record[first]["yaw"] = ["a", 1, 2, 3]
+        head["agent_view_correctives"] = json.dumps(record)
+        views = agent.toon.contract(head)["view_correctives"]
+        self.assertNotIn(first, views)
+        self.assertEqual(len(views), len(record) - 1)
+
+    def test_new_group_follows_an_outdated_groups_sun(self) -> None:
+        """After a version bump the new AgentToon group follows the sun the file's older group
+        followed, though that sun is neither named AgentToonLight nor marked by light()."""
+        first = diagonal_card()
+        _ = agent.toon.setup(first)
+        sun = agent.toon.light((0.0, -1.0, 1.0), name="Key")
+        del sun["agent_toon_light"]
+        old = next(t for t in bpy.data.node_groups if t.bl_idname == "ShaderNodeTree" and t.name.startswith("AgentToon")
+                   and t.get("agent_toon") is not None)
+        old["agent_toon"] = 3  # as a file from before the bump has it
+        second = diagonal_card()
+        _ = agent.toon.setup(second)
+        new = next(t for t in bpy.data.node_groups if t.bl_idname == "ShaderNodeTree" and t.name.startswith("AgentToon")
+                   and t.get("agent_toon") not in (None, 3))
+        data = new.animation_data
+        drivers = list(data.drivers) if data is not None else []
+        targets = {curve.driver.variables[0].targets[0].id for curve in drivers if curve.driver is not None}
+        self.assertEqual(targets, {sun})
+
+    def test_setup_keeps_the_materials_it_replaces(self) -> None:
+        """The materials setup replaces stay in the file (a fake user) while it is set up, so
+        remove can bring them back after a save; remove lets them go again, and a fake user the
+        material had already stays."""
+        card, other = diagonal_card(), diagonal_card()
+        original = image_material(card, bpy.data.images.new("Skin", 4, 4))
+        kept = image_material(other, bpy.data.images.new("Cloth", 4, 4))
+        kept.use_fake_user = True
+        for obj in (card, other):
+            _ = agent.toon.setup(obj)
+        self.assertTrue(original.use_fake_user)
+        for obj in (card, other):
+            agent.toon.remove(obj)
+        self.assertIs(card.material_slots[0].material, original)
+        self.assertFalse(original.use_fake_user)
+        self.assertTrue(kept.use_fake_user)
+
+    def test_setup_reads_data_maps_as_data(self) -> None:
+        """ILM and highlight images loaded as sRGB colour are set to Non-Color: they are data, as
+        the engine reads them (the contract marks them linear)."""
+        card = diagonal_card()
+        _ = cast(bpy.types.Mesh, card.data).uv_layers.new(name="HighlightUV")
+        ilm, ring = bpy.data.images.new("ILM", 4, 4), bpy.data.images.new("Ring", 4, 4)
+        _ = agent.toon.setup(card, ilm=ilm.name, highlight=ring.name)
+        for image in (ilm, ring):
+            settings = image.colorspace_settings
+            assert settings is not None
+            self.assertEqual(settings.name, "Non-Color", image.name)

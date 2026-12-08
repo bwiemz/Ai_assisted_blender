@@ -281,7 +281,9 @@ def texture_swap(obj: bpy.types.Object, layout: Mapping[str, tuple[int, int]], *
     :param property: The custom property's name, a Python identifier.
     :raises TypeError: If ``obj`` is not a mesh object, or for an argument of the wrong type.
     :raises ValueError: For an empty or oversized layout, a cell outside the atlas, a bad
-        property name, or an object without a base colour image. Nothing is changed then.
+        property name, an object without a base colour image, or a material another object
+        uses too (its Mapping node follows one object: give it a material of its own; LOD
+        levels of ``obj`` may share it). Nothing is changed then.
     """
     obj = _mesh_object(obj, "obj")
     columns = whole(columns, "columns", low=1, high=64)
@@ -290,13 +292,23 @@ def texture_swap(obj: bpy.types.Object, layout: Mapping[str, tuple[int, int]], *
     if not isinstance(cast(object, property), str) or not property.isidentifier():
         raise ValueError(f"property must be a Python identifier, not {shown(property)}")
     record = {"property": property, "columns": columns, "rows": rows, "layout": cells, "image": _atlas_image(obj)}
+    for material in {slot.material for slot in obj.material_slots
+                     if slot.material is not None and not _is_overlay(slot.material)}:
+        sharing = sorted(o.name for o in bpy.data.objects if o is not obj and not _level_of(o, obj)
+                         and any(s.material is material for s in o.material_slots))
+        if sharing:
+            raise ValueError(f"obj: {obj.name!r}'s material {material.name!r} is used by "
+                             f"{', '.join(map(repr, sharing))} too: its Mapping node can follow one object; "
+                             "give it a material of its own")
     settings = settings_of(obj)
     old_record, old_value = obj.get(EXPRESSIONS_KEY), obj.get(property)
     obj[EXPRESSIONS_KEY] = json.dumps(record)
     obj[property] = 0
+    rebuilt = False
     try:
         if settings is not None:
             _ = toon_setup(obj, settings)
+            rebuilt = True
         for slot in obj.material_slots:
             if slot.material is not None and not _is_overlay(slot.material):
                 _map_material(slot.material, obj, record)
@@ -306,12 +318,20 @@ def texture_swap(obj: bpy.types.Object, layout: Mapping[str, tuple[int, int]], *
                 del obj[key]
             else:
                 obj[key] = value
+        if rebuilt:  # the toon material again as it was, without this swap's Mapping node
+            _ = toon_setup(obj, settings)
         raise
     ui = obj.id_properties_ui(property)
     assert ui is not None
     ui.update(min=0, max=len(cells) - 1, soft_min=0, soft_max=len(cells) - 1,
               description=f"Expression cell: {', '.join(f'{k} {name}' for k, name in enumerate(cells))}")
     obj.update_tag()
+
+
+def _level_of(other: bpy.types.Object, obj: bpy.types.Object) -> bool:
+    """Whether ``other`` is an LOD level of ``obj`` (``agent.export.make_lods``: it shares its look)."""
+    record = other.get("agent_lod")
+    return record is not None and hasattr(record, "get") and record.get("of") == obj.name
 
 
 def show(obj: bpy.types.Object, cell: str) -> None:
@@ -567,12 +587,14 @@ def overlay(head_obj: bpy.types.Object, kind: str, *, image: str | np.ndarray | 
     lying 0.5 mm off the surface, in a new material slot ``AgentOverlay_<head>_<kind>``: the
     image in UV map ``OVERLAY_UV``, flat and see-through where its alpha is under 0.5, drawn
     over hair (``agent.toon.DRAW_OVER_KEY``); ``agent.toon.setup`` leaves the slot alone. A head
-    with no material slot first gets an empty one for its own faces. Their
-    corners in the head's other UV maps take the surface's UVs beneath them, and their vertices
-    the nearest vertex's weights, so they follow the head's bones. In the basis, and in every
-    other shape key, each piece is collapsed to its centre (no area); the key ``ovl_<kind>``
-    grows it to full size, one morph target for an engine. A head without shape keys gets a
-    ``Basis`` first.
+    with no material slot first gets an empty one for its own faces, and a head with no UV map
+    an empty ``UVMap``, so ``OVERLAY_UV`` is not the map its textures (or a later unwrap) use.
+    Their corners in the head's other UV maps take the surface's UVs beneath them, and their
+    vertices the nearest vertex's weights, so they follow the head's bones. In the basis each
+    piece is collapsed to its centre (no area); in every other shape key it stays collapsed and
+    moves as that key moves the surface under its centre, so a blush rides a cheek squint (keys
+    added later leave it where it is). The key ``ovl_<kind>`` grows it to full size, one morph
+    target for an engine. A head without shape keys gets a ``Basis`` first.
 
     :param image: The overlay's picture: an image's name, pixels (H x W x 3 or 4, linear RGBA,
         bottom row first) or None for the kind's own (a 256 px drawing); pixels become an image
@@ -581,11 +603,13 @@ def overlay(head_obj: bpy.types.Object, kind: str, *, image: str | np.ndarray | 
     :return: The shape key's name, ``ovl_<kind>``.
     :raises TypeError: If ``head_obj`` is not a mesh object, or for an argument of the wrong type.
     :raises ValueError: For an unknown kind, a head without the landmarks the kind needs
-        (naming ``agent_landmarks``), a kind the head already has, or a bad image or scale.
-        Nothing is changed then.
+        (naming ``agent_landmarks``), a kind the head already has, a head in Edit mode, or a bad
+        image or scale. Nothing is changed then.
     """
     head = _mesh_object(head_obj, "head_obj")
     mesh = cast(bpy.types.Mesh, head.data)
+    if head.mode == 'EDIT' or mesh.is_editmode:
+        raise ValueError(f"head_obj: {head.name!r} is in Edit mode: leave it first (the overlay is added to its mesh)")
     if not isinstance(cast(object, kind), str) or kind.upper() not in OVERLAY_KINDS:
         raise ValueError(f"kind must be one of {', '.join(OVERLAY_KINDS)}, not {shown(kind)}")
     kind = kind.upper()
@@ -606,11 +630,15 @@ def overlay(head_obj: bpy.types.Object, kind: str, *, image: str | np.ndarray | 
     overlay_slots = {k for k, slot in enumerate(head.material_slots) if _is_overlay(slot.material)}
     surface = _Surface(mesh, overlay_slots)
 
-    # Every piece's grid, placed on the surface: positions, normals, nearest triangles.
-    placed: list[tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], list[int]]] = []
+    # Every piece's grid, placed on the surface: positions, normals, nearest triangles, and how
+    # far each other shape key moves the surface under its centre.
+    placed: list[_Piece] = []
+    shifts = _key_shifts(mesh)
     steps = np.linspace(-0.5, 0.5, _GRID + 1)
     for hint, width, height in _pieces(kind, at, size):
-        middle, normal, _ = surface.place(hint)
+        middle, normal, centre = surface.place(hint)
+        weights = surface.weights(centre, middle)
+        moves = {name: weights @ shift[surface.verts[centre]] for name, shift in shifts.items()}
         right, up = _frame(normal)
         middle = middle + normal * _OFFSET
         points, triangles = [], []
@@ -619,7 +647,7 @@ def overlay(head_obj: bpy.types.Object, kind: str, *, image: str | np.ndarray | 
                 location, face_normal, triangle = surface.place(middle + right * (a * width) + up * (b * height))
                 points.append(location + face_normal * _OFFSET)
                 triangles.append(triangle)
-        placed.append((middle, np.array(points), triangles))
+        placed.append((middle, np.array(points), triangles, moves))
 
     images_before, materials_before = set(bpy.data.images), set(bpy.data.materials)
     slots_before = list(mesh.materials)
@@ -641,7 +669,7 @@ def overlay(head_obj: bpy.types.Object, kind: str, *, image: str | np.ndarray | 
         grown = np.empty(len(key.data) * 3, dtype=np.float64)
         key.data.foreach_get("co", grown)
         grown = grown.reshape(-1, 3)
-        grown[count:] = np.vstack([points for _, points, _ in placed])
+        grown[count:] = np.vstack([points for _, points, _, _ in placed])
         key.data.foreach_set("co", grown.ravel())
         key.value = 0.0
     except BaseException:
@@ -656,28 +684,51 @@ def overlay(head_obj: bpy.types.Object, kind: str, *, image: str | np.ndarray | 
     return key_name
 
 
-def _add_pieces(head: bpy.types.Object, mesh: bpy.types.Mesh, surface: _Surface,
-                placed: Sequence[tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], list[int]]],
+#: An overlay piece placed on the head: its centre, its grid's points, the triangle under each,
+#: and each other shape key's move of the surface under the centre (key name -> xyz).
+_Piece = tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], list[int], dict[str, npt.NDArray[np.float64]]]
+
+
+def _key_shifts(mesh: bpy.types.Mesh) -> dict[str, npt.NDArray[np.float64]]:
+    """Each shape key's points minus its reference key's (V, 3), by key name; empty without keys."""
+    keys = mesh.shape_keys
+    if keys is None:
+        return {}
+
+    def points(block: bpy.types.ShapeKey) -> npt.NDArray[np.float64]:
+        co = np.empty(len(block.data) * 3, dtype=np.float64)
+        block.data.foreach_get("co", co)
+        return co.reshape(-1, 3)
+
+    reference = keys.reference_key
+    base = points(reference)
+    return {block.name: points(block) - base for block in keys.key_blocks if block != reference}
+
+
+def _add_pieces(head: bpy.types.Object, mesh: bpy.types.Mesh, surface: _Surface, placed: Sequence[_Piece],
                 slot: int) -> None:
-    """The pieces' grids as faces in ``slot``, collapsed to their centres in every shape key."""
+    """The pieces' grids as faces in ``slot``, collapsed to their centres in every shape key and
+    moved there as each key moves the surface under them."""
     bm = bmesh.new()
     try:
         bm.from_mesh(mesh)
-        shapes = list(bm.verts.layers.shape.values())
+        shapes = list(bm.verts.layers.shape.items())
         deform = bm.verts.layers.deform.verify() if head.vertex_groups else None
+        if not bm.loops.layers.uv.keys():  # the head's own faces keep a map of their own, first and active
+            _ = bm.loops.layers.uv.new("UVMap")
         overlay_uv = bm.loops.layers.uv.get(OVERLAY_UV) or bm.loops.layers.uv.new(OVERLAY_UV)
         # The head's own UV maps: an overlay's corners take the UVs of the surface beneath.
         others = [(name, layer) for name, layer in bm.loops.layers.uv.items()
                   if name != OVERLAY_UV and name in surface.uv_maps]
         weights_of: dict[int, list[tuple[int, float]]] = {}
         side = _GRID + 1
-        for middle, points, triangles in placed:
+        for middle, points, triangles, moves in placed:
             verts: list[bmesh.types.BMVert] = []
             corner_uvs: list[dict[str, npt.NDArray[np.float64]]] = []
             for point, triangle in zip(points, triangles, strict=True):
                 vert = bm.verts.new(tuple(middle))
-                for layer in shapes:
-                    vert[layer] = tuple(middle)
+                for key_name, layer in shapes:
+                    vert[layer] = tuple(middle + moves[key_name]) if key_name in moves else tuple(middle)
                 weights = surface.weights(triangle, point)
                 corners = surface.loops[triangle]
                 corner_uvs.append({name: weights @ surface.uv_maps[name][corners] for name, _ in others})

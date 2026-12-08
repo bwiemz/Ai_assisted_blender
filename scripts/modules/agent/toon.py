@@ -134,6 +134,8 @@ _MODIFIER = OUTLINE_MODIFIER
 _LIGHT_NODE = "Light"
 _SETTINGS_KEY = "agent_toon"
 _ORIGINAL_KEY = "agent_toon_original"
+#: On a material ``setup`` replaced and gave a fake user (``remove`` takes it away again).
+_KEPT_KEY = "agent_toon_kept"
 #: On suns ``light`` made: the toon light a new ``AgentToon`` group follows.
 _LIGHT_KEY = "agent_toon_light"
 #: Point attribute the outline modifier writes from ``face_group``, read by the toon material.
@@ -779,15 +781,19 @@ def _made_sun() -> bpy.types.Object | None:
 
 
 def _toon_sun() -> bpy.types.Object | None:
-    """The sun the toon materials follow: the one the ``AgentToon`` group's drivers read, else
+    """The sun the toon materials follow: the one the ``AgentToon`` group's drivers read (the
+    current group's, else an outdated one's, as a file from before a version bump has it), else
     one ``light`` made, or None."""
-    group = _ours(_GROUP, "ShaderNodeTree")
-    data = group.animation_data if group is not None else None
-    for curve in data.drivers if data is not None else ():
-        driver = curve.driver
-        target = driver.variables[0].targets[0].id if driver is not None and len(driver.variables) else None
-        if isinstance(target, bpy.types.Object) and _is_sun(target):
-            return target
+    groups = [tree for tree in bpy.data.node_groups
+              if tree.bl_idname == "ShaderNodeTree" and tree.name.startswith(_GROUP) and tree.get(_SETTINGS_KEY) is not None]
+    groups.sort(key=lambda tree: tree.get(_SETTINGS_KEY) != _GROUP_VERSION)  # the current group first
+    for group in groups:
+        data = group.animation_data
+        for curve in data.drivers if data is not None else ():
+            driver = curve.driver
+            target = driver.variables[0].targets[0].id if driver is not None and len(driver.variables) else None
+            if isinstance(target, bpy.types.Object) and _is_sun(target):
+                return target
     return _made_sun()
 
 
@@ -805,7 +811,7 @@ def _toon_group(created: list[bpy.types.ID]) -> bpy.types.NodeTree:
     group = _ours(_GROUP, "ShaderNodeTree")
     if group is not None:
         return group
-    sun = _made_sun()
+    sun = _toon_sun()  # an outdated group's, else a made one's
     group = _new_group(_GROUP, "ShaderNodeTree", _TOON_SOCKETS)
     created.append(group)
     _ = build_node_tree(group, _toon_spec())
@@ -992,14 +998,27 @@ def _outline_material(obj: bpy.types.Object, settings: ToonSettings,
     g = _Graph()
     _ = g.add("emit", "ShaderNodeEmission", inputs={"Color": settings.outline_color, "Strength": 1.0})
     base_alpha = None
+    record = _json_record(obj, EXPRESSIONS_KEY)
+    swapped = record is not None and record.get("image") == settings.base_color
     if settings.alpha_from_base_color and isinstance(settings.base_color, str):  # cut where the surface is
         _ = g.add("uv", "ShaderNodeUVMap", {"uv_map": settings.uv_map or ""})
+        vector = "uv.UV"
+        if record is not None and swapped:  # the cell shown, as the surface samples it
+            _ = g.add(MAPPING_NODE, "ShaderNodeMapping", {"vector_type": 'POINT'},
+                      {"Vector": "uv.UV", "Scale": (1.0 / int(record["columns"]), 1.0 / int(record["rows"]), 1.0)})
+            vector = f"{MAPPING_NODE}.Vector"
         _ = g.add("base_color", "ShaderNodeTexImage", {"image": _image(settings.base_color, "base_color")},
-                  {"Vector": "uv.UV"})
+                  {"Vector": vector})
         base_alpha = "base_color.Alpha"
     _ = g.add("output", "ShaderNodeOutputMaterial",
               inputs={"Surface": _alpha_cut(g, settings, "emit.Emission", base_alpha)})
+    tree = material.node_tree
+    if tree is not None:
+        _clear_expression_drivers(tree)
     _ = build_node_tree(material, g.spec())
+    tree = material.node_tree
+    if record is not None and swapped and base_alpha is not None and tree is not None:
+        _drive_expression(tree, obj, record)
     return material
 
 
@@ -1026,9 +1045,12 @@ def setup(obj: bpy.types.Object, settings: ToonSettings | Mapping[str, Any] | No
     modifier, an inverted hull in material ``AgentOutline_<obj>`` (emission, back faces
     culled). Calling it again updates the look; the original materials are kept for ``remove``.
 
-    The settings are stored on the object (``settings_of`` reads them). ILM and SDF images
-    should be non-colour data. The hull moves points along normals smoothed across split
-    vertices, so it does not tear at UV seams or hard edges.
+    The settings are stored on the object (``settings_of`` reads them). The ILM, SDF, highlight
+    and hair shadow images are data: an 8-bit one in a colour space is set to Non-Color, as the
+    contract has the engine read them. The materials replaced get a fake user while the object
+    is set up (``remove`` brings them back, after a save too, and takes it away). The hull moves
+    points along normals smoothed across split vertices, so it does not tear at UV seams or
+    hard edges.
 
     :param settings: ``ToonSettings``, a mapping of its fields, or None: the defaults, with the
         base colour taken from the first material's Principled Base Color (its image, else
@@ -1067,7 +1089,8 @@ def setup(obj: bpy.types.Object, settings: ToonSettings | Mapping[str, Any] | No
         for socket, value in (("Width", resolved.outline_width), ("Attribute", resolved.outline_attribute or ""),
                               ("Face Group", resolved.face_group or ""), ("Material", outline_material)):
             _modifier_input(found, ids[socket]).value = value
-        if _ORIGINAL_KEY not in obj:
+        recorded = _ORIGINAL_KEY not in obj
+        if recorded:
             obj[_ORIGINAL_KEY] = [m.name if m is not None else "" for m in before]
         if not obj.material_slots:
             mesh.materials.append(toon_material)
@@ -1088,7 +1111,30 @@ def setup(obj: bpy.types.Object, settings: ToonSettings | Mapping[str, Any] | No
             elif isinstance(datablock, bpy.types.NodeTree):
                 bpy.data.node_groups.remove(datablock)
         raise
+    if recorded:
+        _keep_originals(before)
+    for image_name in (resolved.ilm, resolved.sdf, resolved.highlight, resolved.hair_shadow):
+        _as_data(image_name)
     return resolved
+
+
+def _keep_originals(materials: Iterable[bpy.types.Material | None]) -> None:
+    """Give the materials ``setup`` replaced a fake user (marked ``_KEPT_KEY``), so a save keeps
+    them for ``remove`` to bring back; one that already had a fake user is left as it is."""
+    for material in materials:
+        if material is not None and not material.use_fake_user:
+            material.use_fake_user = True
+            material[_KEPT_KEY] = True
+
+
+def _as_data(name: str | None) -> None:
+    """Image ``name`` (a data map: ILM, SDF, highlight, hair shadow) in the Non-Color colour
+    space, as the toon contract has the engine read it; one already data is left alone."""
+    image = bpy.data.images.get(name) if name is not None else None
+    settings = image.colorspace_settings if image is not None else None
+    if image is None or settings is None or image.is_float or settings.is_data:
+        return
+    settings.name = 'Non-Color'
 
 
 def settings_of(obj: bpy.types.Object) -> ToonSettings | None:
@@ -1132,6 +1178,10 @@ def remove(obj: bpy.types.Object) -> None:
     for key in (_SETTINGS_KEY, _ORIGINAL_KEY):
         if key in obj:
             del obj[key]
+    for material in originals:  # back on the object: setup's fake user goes
+        if material is not None and material.get(_KEPT_KEY):
+            material.use_fake_user = False
+            del material[_KEPT_KEY]
     for material in toon_materials:
         if material.users == 0:
             bpy.data.materials.remove(material)
@@ -1340,7 +1390,8 @@ def _view_correctives(obj: bpy.types.Object) -> dict[str, dict[str, Any]]:
         if name in keys.key_blocks and isinstance(entry, dict):
             fields = cast(dict[str, Any], entry)
             ramp, side = fields.get("yaw"), fields.get("side")
-            if isinstance(ramp, list) and len(cast(list[object], ramp)) == 4 and side in ("L", "R", "BOTH"):
+            if isinstance(ramp, list) and len(cast(list[object], ramp)) == 4 and side in ("L", "R", "BOTH") \
+                    and all(isinstance(a, (int, float)) and not isinstance(a, bool) for a in cast(list[object], ramp)):
                 views[str(name)] = {"yaw": [float(a) for a in cast(list[float], ramp)], "side": str(side)}
     return views
 

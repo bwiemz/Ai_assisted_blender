@@ -500,5 +500,49 @@ class OutfitDetailTest(unittest.TestCase):
         self.assertEqual((counts(), len(bpy.data.images), len(bpy.data.materials)), before)
 
 
+class DetailMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors for outfit details (G32)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_bow_names_the_least_width(self) -> None:
+        """A bow too narrow for its ribbon names the width its guard asks for, thickness over
+        (1 - 2 knot), and one just over it is made."""
+        with self.assertRaisesRegex(ValueError, r"width must be over 0\.025 m"):
+            _ = details.bow((0.0, 0.0, 1.0), width=0.024, loop_height=0.05, thickness=0.02)
+        self.assertEqual(details.bow((0.0, 0.0, 1.0), width=0.026, loop_height=0.05, thickness=0.02).type, 'MESH')
+
+    def test_grown_corners_are_bounded(self) -> None:
+        """A sliver corner of a hull grows by at most twice the gap (a mitre limit), not a spike,
+        and the grown polygon still goes round every corner."""
+        polygon = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 0.02]])
+        grown = details._grown(polygon, 0.01)  # pyright: ignore[reportPrivateUsage] (the belt's hull offset under test)
+        self.assertLessEqual(float(np.linalg.norm(grown - polygon, axis=1).max()), 0.02 + 1e-12)
+        ahead = np.roll(grown, -1, axis=0) - grown
+        for point in polygon:
+            towards = point - grown
+            self.assertTrue(np.all(ahead[:, 0] * towards[:, 1] - ahead[:, 1] * towards[:, 0] >= -1e-12), point)
+
+    def test_buttons_refuse_a_long_name_before_building(self) -> None:
+        """A SEPARATE name over 63 characters is refused before anything is built: no rollback,
+        so references to the file's objects stay good."""
+        bpy.ops.mesh.primitive_uv_sphere_add(radius=0.2)
+        body = bpy.context.active_object
+        assert body is not None
+        with self.assertRaisesRegex(ValueError, "63"):
+            _ = details.buttons(body, [(0.0, -0.3, 0.0)], mode="SEPARATE", name="b" * 64)
+        self.assertEqual(body.name, "Sphere")
+
+    def test_separate_buttons_mesh_is_named(self) -> None:
+        """The SEPARATE object's mesh takes its name, not the temporary _agent_button."""
+        bpy.ops.mesh.primitive_uv_sphere_add(radius=0.2)
+        body = bpy.context.active_object
+        assert body is not None
+        held = details.buttons(body, [(0.0, -0.3, 0.0), (0.0, -0.3, 0.05)], mode="SEPARATE", name="Studs")
+        self.assertEqual(held.data.name if held.data is not None else None, held.name)
+
+
 if __name__ == "__main__":
     unittest.main()

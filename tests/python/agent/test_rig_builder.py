@@ -10,13 +10,16 @@
 import itertools
 import math
 import unittest
-from typing import override
+from typing import Any, cast, override
 from unittest import mock
 
 import bmesh
 import bpy
-from agent import rig, sculpt
+from agent import rig, sculpt, toon
+from agent.retopo import anime_head
+from agent.rig import markers
 from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
 
 #: UE5 mannequin (Manny / Quinn) deform bones, written out independently of the builder's spec.
 UE_DEFORM = (
@@ -547,6 +550,26 @@ class AddChainTest(unittest.TestCase):
             rig.add_chain(self.arm, "x", p, "head")
         with self.assertRaises(TypeError):
             rig.add_chain(bpy.data.objects["Body"], "x", p, "head")
+
+
+class MarkerMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minor for marker sampling (the Phase B review)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_surface_samples_skip_the_toon_outline(self) -> None:
+        """Marker samples lie on the mesh, not on the toon outline's shell around it."""
+        head = anime_head(subdivisions=1)
+        _ = toon.setup(head, outline_width=0.01)
+        mesh = head.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        co = [(head.matrix_world @ v.co)[:] for v in mesh.vertices]
+        surface = BVHTree.FromPolygons(co, [list(cast(Any, p.vertices)) for p in mesh.polygons])
+        samples = markers._surface_samples(head, 500, 0)  # pyright: ignore[reportPrivateUsage] (the sampler under test)
+        far = max(float(surface.find_nearest(Vector(point))[3] or 0.0) for point in samples.tolist())
+        self.assertLess(far, 1e-3)  # the shell lies 1 cm out; a bent quad split the other way, well under 1 mm
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, cast, override
+from unittest import mock
 
 import bpy
 import numpy as np
@@ -19,6 +20,7 @@ from agent import expressions, eyes, image, snapshot, toon
 from agent.retopo import anime_head
 from mathutils.bvhtree import BVHTree
 from test_hair import image_values, reloaded_pixels
+from test_toon import image_material
 
 LUMA = np.array([0.2126, 0.7152, 0.0722])
 
@@ -442,6 +444,130 @@ class DrawOverHairTest(unittest.TestCase):
         assert toon_material is not None
         toon_material["agent_draw_over"] = True
         np.testing.assert_allclose(shaded()[covered], np.tile(blend, (int(covered.sum()), 1)), atol=1.0)
+
+
+class ExpressionMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors for overlays and texture swaps (G29, the Phase B review)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_overlay_keeps_the_heads_uv_map_active(self) -> None:
+        """A head without a UV map gets an empty one for its own faces first: OVERLAY_UV is not
+        the map its textures, and a later unwrap, use."""
+        head = anime_head(subdivisions=0)
+        mesh = cast(bpy.types.Mesh, head.data)
+        while mesh.uv_layers:
+            mesh.uv_layers.remove(mesh.uv_layers[0])
+        _ = expressions.overlay(head, "BLUSH")
+        active = mesh.uv_layers.active
+        assert active is not None
+        self.assertNotEqual(active.name, expressions.OVERLAY_UV)
+        self.assertFalse(mesh.uv_layers[expressions.OVERLAY_UV].active_render)
+
+    def test_failed_texture_swap_rebuilds_the_toon_material(self) -> None:
+        """A texture swap that fails after the toon material was rebuilt for it builds it again
+        as it was: no Mapping node driven by a property that is gone."""
+        sheet, layout = image.atlas(expressions.eye_cells(32), columns=4, cell_size=32, origin="BOTTOM")
+        left, _ = eyes.build(anime_head(subdivisions=1), texture=sheet)
+        with mock.patch.object(expressions, "_map_material", side_effect=RuntimeError("late")), \
+                self.assertRaises(RuntimeError):
+            expressions.texture_swap(left, layout, columns=4, rows=2)
+        self.assertNotIn("expr_eye", left.keys())
+        material = left.material_slots[0].material
+        assert material is not None and material.node_tree is not None
+        self.assertNotIn(expressions.MAPPING_NODE, material.node_tree.nodes)
+
+    def test_texture_swap_refuses_a_shared_material(self) -> None:
+        """A material another object uses too is refused (its Mapping node could follow only one
+        of them), and nothing is changed."""
+        atlas = bpy.data.images.new("Atlas", 8, 4)
+        first, second = plane("First", (0.0, 0.0, 0.0), 1.0, 1.0), plane("Second", (2.0, 0.0, 0.0), 1.0, 1.0)
+        material = image_material(first, atlas)
+        cast(bpy.types.Mesh, second.data).materials.append(material)
+        with self.assertRaisesRegex(ValueError, "Second"):
+            expressions.texture_swap(first, {"A": (0, 0), "B": (1, 0)}, columns=2, rows=1)
+        assert material.node_tree is not None
+        self.assertNotIn(expressions.MAPPING_NODE, material.node_tree.nodes)
+        self.assertNotIn("expr_eye", first.keys())
+
+    def test_overlay_refuses_edit_mode(self) -> None:
+        """A head in Edit mode is refused: bmesh would read stale data and leaving Edit mode would
+        write over the overlay."""
+        head = anime_head(subdivisions=0)
+        view_layer = bpy.context.view_layer
+        assert view_layer is not None
+        view_layer.objects.active = head
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            with self.assertRaisesRegex(ValueError, "Edit mode"):
+                _ = expressions.overlay(head, "BLUSH")
+        finally:
+            _ = bpy.ops.object.mode_set(mode='OBJECT')
+        self.assertIsNone(cast(bpy.types.Mesh, head.data).shape_keys)
+
+    def test_eye_hole_ignores_overlay_pieces(self) -> None:
+        """An overlay's pieces, even weighted to the eye ring, are not taken for the eye's hole
+        (a piece's border is a loop of open edges longer than a coarse head's eye ring)."""
+        head = anime_head(subdivisions=0)
+        ring = eyes._boundary_ring(head, "L")  # pyright: ignore[reportPrivateUsage] (the hole finder under test)
+        count = len(cast(bpy.types.Mesh, head.data).vertices)
+        _ = expressions.overlay(head, "TEARS")
+        added = list(range(count, len(cast(bpy.types.Mesh, head.data).vertices)))
+        head.vertex_groups["eye_ring_L"].add(added, 1.0, 'REPLACE')
+        np.testing.assert_array_equal(eyes._boundary_ring(head, "L"), ring)  # pyright: ignore[reportPrivateUsage] (as above)
+
+    def test_overlay_follows_other_keys(self) -> None:
+        """In another key each piece stays collapsed but moves as that key moves the face under
+        its centre, so a blush rides a cheek squint."""
+        head = anime_head(subdivisions=0)
+        mesh = cast(bpy.types.Mesh, head.data)
+        _ = head.shape_key_add(name="Basis", from_mix=False)
+        lift = head.shape_key_add(name="Lift", from_mix=False)
+        raised = key_positions(lift)
+        raised[:, 2] += 0.003
+        lift.data.foreach_set("co", raised.ravel())
+        count = len(mesh.vertices)
+        name = expressions.overlay(head, "BLUSH")
+        keys = mesh.shape_keys
+        assert keys is not None
+        moved = key_positions(keys.key_blocks["Lift"])[count:] - key_positions(keys.key_blocks["Basis"])[count:]
+        np.testing.assert_allclose(moved, np.tile([0.0, 0.0, 0.003], (len(moved), 1)), atol=1e-7)
+        self.assertGreater(len(moved), 8)
+        self.assertIn(name, keys.key_blocks)
+
+    def test_outline_cut_follows_the_cell(self) -> None:
+        """With alpha_from_base_color the outline is cut by the cell shown, as the surface is: its
+        base colour image is sampled through the driven Mapping node too."""
+        card = plane("Card", (0.0, 0.0, 0.0), 1.0, 1.0)
+        atlas = bpy.data.images.new("Atlas", 8, 4, alpha=True)
+        _ = toon.setup(card, base_color=atlas.name, alpha_from_base_color=True)
+        expressions.texture_swap(card, {"A": (0, 0), "B": (1, 0)}, columns=2, rows=1)
+        tree = bpy.data.materials[f"AgentOutline_{card.name}"].node_tree
+        assert tree is not None
+        mapping = tree.nodes.get(expressions.MAPPING_NODE)
+        self.assertIsNotNone(mapping)
+        texture = next(node for node in tree.nodes if node.bl_idname == "ShaderNodeTexImage")
+        links = cast(Any, texture).inputs["Vector"].links
+        self.assertEqual(links[0].from_node.name, expressions.MAPPING_NODE)
+        self.assertGreater(len(tree.animation_data.drivers) if tree.animation_data is not None else 0, 0)
+
+    def test_atlas_keeps_float_files_linear(self) -> None:
+        """With srgb=True a float file's cell (EXR, HDR: linear values) is not decoded from sRGB."""
+        folder = Path(tempfile.mkdtemp(prefix="agent_atlas_exr_"))
+        made = bpy.data.images.new("half", 4, 4, float_buffer=True)
+        settings = made.colorspace_settings
+        assert settings is not None
+        # Saved as it is, so the file holds linear 0.5; set first, as a change clears the pixels.
+        settings.name = 'Non-Color'  # pyright: ignore[reportAttributeAccessIssue] (the stub's enum lists only the default)
+        made.pixels.foreach_set(cast(Any, np.full(64, 0.5, dtype=np.float32)))
+        made.filepath_raw = str(folder / "half.exr")
+        made.file_format = 'OPEN_EXR'
+        made.save()
+        bpy.data.images.remove(made)
+        sheet, _ = image.atlas({"half": str(folder / "half.exr")}, columns=1, cell_size=4, origin="TOP", srgb=True)
+        np.testing.assert_allclose(sheet[..., :3], 0.5, atol=1e-3)
 
 
 if __name__ == "__main__":

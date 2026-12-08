@@ -264,6 +264,7 @@ def set_lightmap_channel(mesh):
                            "generated (light it as a movable mesh)"
                            % (mesh.get_name(), free, LIGHTMASS_UV_CHANNELS - 1))
 
+
 def add_bone_sockets(mesh):
     for socket in MANIFEST.get("sockets", []):
         if not socket.get("bone"):

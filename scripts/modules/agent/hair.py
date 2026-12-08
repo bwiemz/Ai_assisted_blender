@@ -1123,13 +1123,16 @@ def shadow_mask(
     :raises TypeError: If ``head_obj`` or ``hair_obj`` is not a mesh object, or for an argument of
         the wrong type.
     :raises ValueError: For a missing UV map or one that covers no texel (naming ``uv_map``), a
-        head or hair without faces, the same object twice, or a value out of range (naming it).
-        No image is made then.
+        head or hair without faces, the same object or mesh twice, or a value out of range
+        (naming it). No image is made or changed then, nor when the file cannot be written.
     """
     head = _mesh_object(head_obj, "head_obj")
     hair = _mesh_object(hair_obj, "hair_obj")
     if head == hair:
         raise ValueError("hair_obj is head_obj: the hair must be an object of its own")
+    if head.data is hair.data:
+        raise ValueError(f"hair_obj: {hair.name!r} shares head_obj's mesh {cast(bpy.types.Mesh, head.data).name!r}: the hair must be "
+                         "a mesh of its own")
     pixels = whole(size, "size", low=8, high=4096)
     toward = _vector("light", light)
     length = float(np.linalg.norm(toward))
@@ -1176,11 +1179,12 @@ def shadow_mask(
 
     out = np.ones((pixels, pixels, 4), dtype=np.float32)
     out[..., :3] = mask[..., None]
+    # The file first: an image of that name is replaced only once it is written.
+    path = None if filepath is None else write_png(bpy.path.abspath(filepath), mask, bit_depth=8)
     image = data_image(name, pixels, pixels)
     image.pixels.foreach_set(cast(Sequence[float], cast(object, out.ravel())))
     image.update()
-    if filepath is not None:
-        path = write_png(bpy.path.abspath(filepath), mask, bit_depth=8)
+    if path is not None:
         image.source = 'FILE'
         image.filepath = str(path)  # frees the buffer: it loads from the file
     else:

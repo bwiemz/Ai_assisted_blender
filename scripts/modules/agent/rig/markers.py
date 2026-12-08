@@ -18,6 +18,7 @@ come from human proportions, refined to the centre of the limb there.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import final
 
@@ -26,6 +27,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 
+from .._outline import outline_off
 from .._result import returns
 
 __all__ = (
@@ -74,20 +76,23 @@ class _Piece:
 
 
 def _surface_samples(obj: bpy.types.Object, count: int, seed: int) -> Array:
-    """World-space points spread evenly over the evaluated surface, and its vertices."""
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    evaluated = obj.evaluated_get(depsgraph)
-    mesh = evaluated.to_mesh()
-    try:
-        if mesh is None or len(mesh.polygons) == 0:
-            raise ValueError(f"{obj.name!r} has no faces")
-        mesh.calc_loop_triangles()
-        co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
-        mesh.vertices.foreach_get("co", co)
-        tris = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
-        mesh.loop_triangles.foreach_get("vertices", tris)
-    finally:
-        evaluated.to_mesh_clear()
+    """World-space points spread evenly over the evaluated surface (its toon outline set aside),
+    and its vertices."""
+    with ExitStack() as cleanup:
+        _ = outline_off(obj, cleanup)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        try:
+            if mesh is None or len(mesh.polygons) == 0:
+                raise ValueError(f"{obj.name!r} has no faces")
+            mesh.calc_loop_triangles()
+            co = np.zeros(len(mesh.vertices) * 3, dtype=np.float64)
+            mesh.vertices.foreach_get("co", co)
+            tris = np.zeros(len(mesh.loop_triangles) * 3, dtype=np.int32)
+            mesh.loop_triangles.foreach_get("vertices", tris)
+        finally:
+            evaluated.to_mesh_clear()
     m = np.array(obj.matrix_world)
     co = co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
     a, b, c = (co[tris.reshape(-1, 3)[:, k]] for k in range(3))

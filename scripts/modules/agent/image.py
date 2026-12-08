@@ -501,6 +501,10 @@ def _from_srgb(encoded: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
     return np.where(c <= 0.04045, c / 12.92, np.power((c + 0.055) / 1.055, 2.4)).astype(np.float32)
 
 
+#: File types holding linear (scene-referred) values: ``atlas`` does not decode them from sRGB.
+_LINEAR_FILES = frozenset((".exr", ".hdr"))
+
+
 def atlas(cells: Mapping[str, npt.ArrayLike | str], *, columns: int = 4, cell_size: int = 256, origin: str,
           filepath: str | Path | None = None, srgb: bool = False
           ) -> tuple[npt.NDArray[np.float32], dict[str, tuple[int, int]]]:
@@ -518,8 +522,9 @@ def atlas(cells: Mapping[str, npt.ArrayLike | str], *, columns: int = 4, cell_si
         ``"TOP"`` or ``"BOTTOM"`` (as ``Image.pixels`` and ``agent.eyes.texture``). Required.
     :param filepath: Also write the sheet here (an 8-bit PNG, values as they are unless ``srgb``).
     :param srgb: The cells are colours in linear RGB, as ``agent.eyes.texture`` and
-        ``agent.expressions.eye_cells`` give them: a cell given as a file, or as an 8-bit image
-        in the sRGB colour space, is decoded from sRGB to linear, and ``filepath`` gets the
+        ``agent.expressions.eye_cells`` give them: a cell given as a file (not an EXR or HDR,
+        which hold linear values), or as an 8-bit image in the sRGB colour space, is decoded
+        from sRGB to linear, and ``filepath`` gets the
         sheet's RGB encoded as sRGB (alpha as it is), as a colour texture's file holds it, so
         Blender and Unreal, which read the file as sRGB, get the sheet's colours back. False
         (the default) takes and writes every value as it is, for data (masks, normals).
@@ -558,8 +563,11 @@ def atlas(cells: Mapping[str, npt.ArrayLike | str], *, columns: int = 4, cell_si
             if found is None and not Path(cell).expanduser().is_file():
                 raise ValueError(f"cells[{name!r}]: {cell!r} is no file and no image")
             pixels = read(found if found is not None else cell, origin="TOP")
-            # A file and an 8-bit image hold sRGB-encoded values; a float image holds linear ones.
-            if srgb and (found is None or (not found.is_float and found.colorspace_settings.name == "sRGB")):
+            # An 8-bit file and image hold sRGB-encoded values; a float image, an EXR or an HDR
+            # file linear ones.
+            encoded = Path(cell).suffix.lower() not in _LINEAR_FILES if found is None else (
+                not found.is_float and found.colorspace_settings.name == "sRGB")
+            if srgb and encoded:
                 pixels[..., :3] = _from_srgb(pixels[..., :3])
         else:
             try:

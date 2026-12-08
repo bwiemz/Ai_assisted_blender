@@ -43,10 +43,11 @@ _SLIVER = 1e-10
 #: nearest one facing its way within this many times that distance, plus ``_TOUCHING`` of the
 #: mesh's size for surfaces that touch.
 _FACING_REACH, _TOUCHING = 4.0, 1e-4
-#: Records a level keeps from its source: its own ``agent_lod``, and ``agent.toon``'s settings and
-#: original materials (the level shares its source's look). Other ``agent_*`` records (collision,
-#: sockets) are LOD0's own.
-_KEPT_RECORDS = ("agent_lod", "agent_toon", "agent_toon_original")
+#: Records a level keeps from its source: its own ``agent_lod``, and ``agent.toon``'s settings,
+#: original materials, expression atlas and view correctives (the level shares its source's look:
+#: ``toon.contract`` of a level gives what its source's does). Other ``agent_*`` records
+#: (collision, sockets) are LOD0's own.
+_KEPT_RECORDS = ("agent_lod", "agent_toon", "agent_toon_original", "agent_expressions", "agent_view_correctives")
 
 
 def triangle_count(mesh: bpy.types.Mesh) -> int:

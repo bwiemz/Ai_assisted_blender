@@ -76,6 +76,7 @@ _MOST_WAVES = 100_000
 _FRILL_ARGS = ("waves", "amplitude", "gather", "rows", "name", "part")
 _SMOOTH = 30.0  # degrees: a ribbon's profile corners turn more, so they are sharp
 _KNOT = 0.1  # a bow's knot half-width, as a share of its width
+_MITRE_LIMIT = 2.0  # a belt's hull corner moves out at most this many times its gap
 _TEARDROP = 4.0 / (3.0 * math.sqrt(3.0))  # the largest value of sin(t) sin(t / 2)
 _TAIL_ANGLES = (18.0,), (10.0, 26.0)  # degrees from straight down: one tail a side, two
 _BUTTON_LIFT = 0.001  # metres a button's base sits off the surface
@@ -691,7 +692,7 @@ def bow(location: Sequence[float], *, width: float = 0.08, loop_height: float = 
     knot = _KNOT * span
     near, far = 0.5 * knot, 0.5 * (span - thick)
     if far <= 2.0 * near:
-        raise ValueError(f"width must be over {thick / (1.0 - 4.0 * _KNOT):g} m for a ribbon {thick:g} m thick, "
+        raise ValueError(f"width must be over {thick / (1.0 - 2.0 * _KNOT):g} m for a ribbon {thick:g} m thick, "
                          f"not {shown(width)}")
     front = _vector(normal, "normal")
     front /= np.linalg.norm(front)
@@ -870,14 +871,19 @@ def buttons(target: bpy.types.Object, points: Sequence[Sequence[float]], *, radi
     :param mode: As ``agent.insert`` takes it: ``JOIN`` and ``UNION`` add the buttons to the
         target (each its own insert id in the face attribute ``agent_insert``); ``SEPARATE`` makes
         one new object of them all, named ``name`` and parented to the target.
-    :param name: The ``SEPARATE`` object's name (other modes do not use it).
+    :param name: The ``SEPARATE`` object's name, at most 63 characters (``agent.insert.place``'s
+        limit; other modes do not use it); Blender adds ``.001`` and on when an object has it
+        already, and its mesh takes the name the object gets.
     :param part: The part (``agent.parts``) the buttons' faces are in, in the target or the
         ``SEPARATE`` object; None is ``button``.
     :return: The object now holding the buttons: the target, or the new ``SEPARATE`` object.
     :raises TypeError: If ``target`` is not a mesh object or an argument has the wrong type.
     :raises ValueError: If ``points`` is empty or a point is not three finite numbers,
         ``radius`` is not a finite number over 0, ``holes`` is 1 or outside 0 to 8, ``mode`` is not
-        in ``agent.insert.MODES``, ``name`` is empty, or the insert refuses (a target in edit mode).
+        in ``agent.insert.MODES``, ``name`` is empty or over 63 characters, the target is not in
+        object mode, or the insert refuses. A failure once building has begun rolls the file
+        back (``agent.checkpoint.transaction``): references to its objects held from before the
+        call, ``target`` too, must then be looked up again by name.
     """
     surface = _mesh_object(target, "target")
     spots = _points(points, "points")
@@ -889,6 +895,8 @@ def buttons(target: bpy.types.Object, points: Sequence[Sequence[float]], *, radi
         raise ValueError("holes must be 0 or 2 to 8, not 1: a single hole would run down the button's axis")
     how = _choice(mode, "mode", INSERT_MODES)
     label = _name(name)
+    if how == "SEPARATE" and len(label) > 63:
+        raise ValueError(f"name must be at most 63 characters (agent.insert.place's limit), not {len(label)}")
     own_part = _part(part, "button")
     if surface.mode != 'OBJECT':
         raise ValueError(f"target: {surface.name!r} is in {surface.mode.lower()} mode: leave it first")
@@ -905,6 +913,8 @@ def buttons(target: bpy.types.Object, points: Sequence[Sequence[float]], *, radi
                 return surface
             made = [bpy.data.objects[holder] for holder in held]
             _join(made)
+            if made[0].data is not None:
+                made[0].data.name = made[0].name  # not the temporary _agent_button
             return made[0]
     except RolledBack as rolled:
         raise rolled.original from None
@@ -1013,11 +1023,16 @@ def _hull(points: Floats) -> Floats:
 
 
 def _grown(polygon: Floats, gap: float) -> Floats:
-    """A convex counter-clockwise polygon with every edge moved ``gap`` outward."""
+    """A convex counter-clockwise polygon with every edge moved ``gap`` outward; a corner sharper
+    than a right angle moves at most ``_MITRE_LIMIT`` times ``gap`` along its bisector (a mitre
+    limit: no spike round a sliver), still outside both its edges."""
     ahead = np.roll(polygon, -1, axis=0) - polygon
     out = np.column_stack([ahead[:, 1], -ahead[:, 0]]) / np.linalg.norm(ahead, axis=1, keepdims=True)
     before = np.roll(out, 1, axis=0)
-    return polygon + gap * (out + before) / (1.0 + np.einsum("ij,ij->i", out, before))[:, None]
+    offset = gap * (out + before) / np.maximum(1.0 + np.einsum("ij,ij->i", out, before), 1e-12)[:, None]
+    reach = np.linalg.norm(offset, axis=1)
+    offset *= np.minimum(1.0, _MITRE_LIMIT * gap / np.maximum(reach, 1e-300))[:, None]
+    return polygon + offset
 
 
 def _divided(polygon: Floats, step: float) -> Floats:

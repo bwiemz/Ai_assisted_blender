@@ -83,6 +83,47 @@ class ToonExportTest(unittest.TestCase):
                              ramp_tints=((1.0, 0.9, 0.9, 1.0), (0.8, 0.8, 1.0, 1.0)))
         return head, {"base_color": str(maps / "skin.png"), "face_sdf": str(maps / "sdf.png")}
 
+    def test_gaze_is_not_baked_into_the_file(self) -> None:
+        """An eye looking aside is written looking ahead: the AgentGaze modifier is paused for the
+        file, as the outline is, not applied into its UVs."""
+        head, maps = self.head()
+        left, _ = agent.eyes.build(head)
+        for image in bpy.data.images:  # the eyes' textures, made in memory: a toon export takes files
+            if image.type == 'IMAGE' and not image.filepath_raw:
+                image.filepath_raw = str(self.folder / f"{image.name}.png")
+                image.file_format = 'PNG'
+                image.save()
+        mesh = cast(bpy.types.Mesh, left.data)
+        rest = np.empty(len(mesh.loops) * 2, dtype=np.float64)
+        mesh.uv_layers[0].uv.foreach_get("vector", rest)
+        agent.eyes.look(left, 1.0, 0.0)
+        out = self.folder / "gaze"
+        manifest = export.export_asset([head, left], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                       toon=True, lods=False)
+        _ = bpy.ops.import_scene.fbx(filepath=str(out / manifest["files"][0]["path"]))
+        imported = next(o for o in bpy.context.selected_objects if o.type == 'MESH' and o.name.startswith(left.name))
+        data_in = cast(bpy.types.Mesh, imported.data)
+        written = np.empty(len(data_in.loops) * 2, dtype=np.float64)
+        data_in.uv_layers[0].uv.foreach_get("vector", written)
+        # Looking aside moves the iris's u by about 0.1; the file's own rounding is under 1e-3.
+        self.assertAlmostEqual(float(written[0::2].mean()), float(rest[0::2].mean()), delta=1e-3)
+
+    def test_twins_sharing_a_mesh_export(self) -> None:
+        """Two toon objects sharing one mesh (a linked duplicate) export: the mesh gets its alpha
+        map once, not an IndexError the second time."""
+        head, maps = self.head()
+        hair = agent.hair.strands([np.array([[x, 0.0, 0.3], [x, -0.05, 0.2], [x, -0.05, 0.1]]) for x in (-0.03, 0.0, 0.03)])
+        _ = agent.hair.tip_alpha(hair)
+        _ = agent.toon.setup(hair, base_color=(0.1, 0.1, 0.1, 1.0), alpha_attribute="hair_alpha")
+        twin = cast(bpy.types.Object, hair.copy())
+        bpy.context.scene.collection.objects.link(twin)
+        twin.location.x += 0.2
+        out = self.folder / "twins"
+        manifest = export.export_asset([head, hair, twin], target="UE5", out_dir=str(out), name="Head", textures=maps,
+                                       toon=True, lods=False)
+        report = export.verify(manifest["manifest_path"])
+        self.assertTrue(report["ok"], report["failed"])
+
     def test_contract_keys(self) -> None:
         head, _ = self.head()
         settings = agent.toon.settings_of(head)

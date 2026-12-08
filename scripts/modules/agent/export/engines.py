@@ -1137,6 +1137,25 @@ def _pause_outlines(session: _Session, objects: Sequence[bpy.types.Object]) -> N
                 setattr(modifier, flag, False)
 
 
+#: The node group of ``agent.eyes``' gaze modifier (``eyes._GAZE``), by name prefix.
+_GAZE_GROUP = "AgentGaze"
+
+
+def _pause_gaze(session: _Session, objects: Sequence[bpy.types.Object]) -> None:
+    """Leave eyes' gaze (``agent.eyes.look``: a modifier moving their UVs) out of the files, as
+    the outline: an eye is written looking ahead, its UVs as made, not with the look of the
+    moment baked in. Off for render too, for the FBX exporter."""
+    for obj in objects:
+        for modifier in obj.modifiers:
+            group = getattr(modifier, "node_group", None)
+            if modifier.type != 'NODES' or group is None or not str(group.name).startswith(_GAZE_GROUP):
+                continue
+            for flag in ("show_viewport", "show_render"):
+                if getattr(modifier, flag):
+                    session.later(lambda modifier=modifier, flag=flag: setattr(modifier, flag, True))
+                    setattr(modifier, flag, False)
+
+
 def _bake_outline_normals(session: _Session, obj: bpy.types.Object, settings: Any) -> None:
     """Smooth outline normals in the colour attribute the settings name (``OutlineNormal``
     without one), made the active colour so the file carries it first; put back afterwards."""
@@ -1238,6 +1257,8 @@ def _put_uv(session: _Session, obj: bpy.types.Object, index: int, name: str, u: 
             layers[render].active_render = True
 
     session.later(put_back)
+    if len(layers) > index and layers[index].name == name:
+        return  # an object sharing this mesh was given the map already: the same mesh, the same values
     while len(layers) <= index:
         made = layers.new(name=f"{name}Pad" if len(layers) < index else name, do_init=False)
         if made is None:
@@ -1919,6 +1940,7 @@ def _export(asset: _Asset, target: str, stem: str, staging: Path, levels: list[d
         pairs = [*((m, m) for m in asset.meshes),
                  *((obj, m) for level in levels for m, obj in zip(asset.meshes, level["objects"], strict=True))]
         _pause_outlines(session, [obj for obj, _ in pairs])
+        _pause_gaze(session, [obj for obj, _ in pairs])
         if toon is not None:
             _prepare_toon(session, toon, pairs)
         names: dict[bpy.types.Object, str] = {}
