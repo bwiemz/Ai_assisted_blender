@@ -231,8 +231,9 @@ _ENGINE_COPY = ".blender_agent_engine_copy"
 def _link_plugins(project: Path, plugins: Sequence[str]) -> None:
     """Copy ``plugins`` into ``project``, with the engine plugins they need that the engine has not
     built (``stale_engine_plugins``), each under its descriptor's name; take out the copies of
-    engine plugins it made before that the engine has built since (they would shadow the engine's);
-    enable ``plugins`` and give the project an editor target to build them."""
+    engine plugins it made before that the engine has built since (they would shadow the engine's),
+    and an older build's unmarked copy of one under its engine folder's name; enable ``plugins`` and
+    give the project an editor target to build them."""
     name = project.stem
     if not name.isidentifier():
         raise ValueError(f"plugins: the project name {name!r} must be a C# name to build plugins (its target class)")
@@ -246,6 +247,12 @@ def _link_plugins(project: Path, plugins: Sequence[str]) -> None:
     for plugin, folder in stale.items():
         _copy_plugin(folder, copies / plugin)
         _ = (copies / plugin / _ENGINE_COPY).write_text(f"{folder}\n", encoding="utf-8")
+        # An older build copied it unmarked under its engine folder's name: that copy is the same
+        # plugin, which Unreal would find twice.
+        legacy = copies / folder.name
+        if (folder.name != plugin and folder.name not in plugins and not (legacy / _ENGINE_COPY).exists()
+                and (legacy / f"{plugin}.uplugin").is_file()):
+            shutil.rmtree(legacy)
     # Only a copy whose engine plugin is now of the engine's build goes: one this call's plugins do not
     # need may be another enabled plugin's (a project made with fewer plugins than it holds).
     engine = _build_id(engine_root() / "Engine")
