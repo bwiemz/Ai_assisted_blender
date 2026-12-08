@@ -4,7 +4,7 @@
 
 #include "AgentGameplayData.h"
 #include "AgentTraversalAbility.h"
-#include "Tests/AgentTestAbility.h"
+#include "AgentTestAbility.h"
 
 #include "AbilitySystemComponent.h"
 #include "Components/SceneComponent.h"
@@ -89,16 +89,39 @@ bool FAgentAbilityTargetTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	UWorld* World = Wrapper.GetTestWorld();
-	// Each ability finds its target near its avatar in the owner's data, says so, and ends.
-	Expect(*this, Activated(*this, Character(World, FVector(100.0, -50.0, 120.0), Data),
-		UAgentAbility_LedgeGrab::StaticClass()), TEXT("ledge on Wall"));
-	Expect(*this, Activated(*this, Character(World, FVector(50.0, 350.0, 0.0), Data),
-		UAgentAbility_Vault::StaticClass()), TEXT("vault on Crate"));
-	Expect(*this, Activated(*this, Character(World, FVector(480.0, 50.0, 600.0), Data),
-		UAgentAbility_Grapple::StaticClass()), TEXT("grapple point at (500, 0, 600)"));
-	// Nothing near: it says so and ends.
-	Expect(*this, Activated(*this, Character(World, FVector(5000.0, 0.0, 0.0), Data),
-		UAgentAbility_LedgeGrab::StaticClass()), TEXT("no ledge within 200 cm"));
+	// Each ability finds its target near its avatar in the owner's data, says so, keeps it, and ends.
+	const UAgentTraversalAbility* Grabbed = Activated(*this, Character(World, FVector(100.0, -50.0, 120.0), Data),
+		UAgentAbility_LedgeGrab::StaticClass());
+	Expect(*this, Grabbed, TEXT("ledge on Wall"));
+	if (const UAgentAbility_LedgeGrab* Grab = Cast<UAgentAbility_LedgeGrab>(Grabbed))
+	{
+		TestEqual(TEXT("the ledge kept"), Grab->Ledge.Object, FString(TEXT("Wall")));
+		TestEqual(TEXT("its start kept"), Grab->Ledge.Start, Wall.Start);
+		TestEqual(TEXT("its end kept"), Grab->Ledge.End, Wall.End);
+	}
+	const UAgentTraversalAbility* Vaulted = Activated(*this, Character(World, FVector(50.0, 350.0, 0.0), Data),
+		UAgentAbility_Vault::StaticClass());
+	Expect(*this, Vaulted, TEXT("vault on Crate"));
+	if (const UAgentAbility_Vault* Vault = Cast<UAgentAbility_Vault>(Vaulted))
+	{
+		TestEqual(TEXT("the vault kept"), Vault->Vault.Object, FString(TEXT("Crate")));
+		TestEqual(TEXT("its height kept"), Vault->Vault.Height, 80.0);
+	}
+	const UAgentTraversalAbility* Grappled = Activated(*this, Character(World, FVector(480.0, 50.0, 600.0), Data),
+		UAgentAbility_Grapple::StaticClass());
+	Expect(*this, Grappled, TEXT("grapple point at (500, 0, 600)"));
+	if (const UAgentAbility_Grapple* Grapple = Cast<UAgentAbility_Grapple>(Grappled))
+	{
+		TestEqual(TEXT("the grapple point kept"), Grapple->GrapplePoint.Position, Anchor.Position);
+	}
+	// Nothing near: it says so, keeps none, and ends.
+	const UAgentTraversalAbility* Missed = Activated(*this, Character(World, FVector(5000.0, 0.0, 0.0), Data),
+		UAgentAbility_LedgeGrab::StaticClass());
+	Expect(*this, Missed, TEXT("no ledge within 200 cm"));
+	if (const UAgentAbility_LedgeGrab* Grab = Cast<UAgentAbility_LedgeGrab>(Missed))
+	{
+		TestTrue(TEXT("no ledge kept"), Grab->Ledge.Object.IsEmpty());
+	}
 	// The data from the avatar when the owner holds none.
 	AActor* Player = Character(World, FVector(5000.0, 5000.0, 0.0), nullptr);
 	Expect(*this, Activated(*this, Character(World, FVector(100.0, -50.0, 120.0), Data, Player),
@@ -116,13 +139,23 @@ bool FAgentAbilityTargetTest::RunTest(const FString& Parameters)
 	if (TestNotNull(TEXT("its spec"), Spec))
 	{
 		TestTrue(TEXT("its Blueprint has it: still active"), Spec->IsActive());
-		Expect(*this, Cast<UAgentTraversalAbility>(Spec->GetPrimaryInstance()), TEXT("ledge on Wall"));
+		const UAgentAbility_LedgeGrab* Scripted = Cast<UAgentAbility_LedgeGrab>(Spec->GetPrimaryInstance());
+		Expect(*this, Scripted, TEXT("ledge on Wall"));
+		// Its ActivateAbility event reads the ledge itself, not only LastTarget's words.
+		if (Scripted != nullptr)
+		{
+			TestEqual(TEXT("the event's ledge"), Scripted->Ledge.Object, FString(TEXT("Wall")));
+			TestEqual(TEXT("the event's ledge's end"), Scripted->Ledge.End, Wall.End);
+		}
 	}
 	Abilities->CancelAllAbilities();
 	Expect(*this, Activated(*this, Character(World, FVector(5000.0, 0.0, 0.0), Data),
 		UAgentTestScriptedLedgeGrab::StaticClass()), TEXT("no ledge within 200 cm"));
 	Wrapper.EndPlayInTestWorld();
 	Wrapper.DestroyTestWorld(false);
+	// The test ability is the editor module's: a packaged game, which has no editor modules, does not carry it.
+	TestEqual(TEXT("the test ability's module"), UAgentTestScriptedLedgeGrab::StaticClass()->GetOutermost()->GetName(),
+		FString(TEXT("/Script/BlenderAgentRuntimeEditor")));
 	return true;
 }
 

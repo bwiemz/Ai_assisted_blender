@@ -41,7 +41,9 @@ public:
 	 * - a file that cannot be read, or that is not such a ragdoll;
 	 * - a bone the mesh lacks, or one scaled unevenly (or mirrored) at rest;
 	 * - a shape, joint kind, size, mass, axis or limit out of range;
-	 * - two bodies or joints on one bone, or a joint whose bone or parent has no body.
+	 * - two bodies or joints on one bone, or a joint whose bone or parent has no body;
+	 * - joints, in an editor whose asset class permission list denies physics constraints
+	 *   (FPhysicsAssetUtils::CanCreateConstraints).
 	 */
 	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|Physics")
 	static UPhysicsAsset* BuildPhysicsAsset(USkeletalMesh* Mesh, const FString& JsonPath);

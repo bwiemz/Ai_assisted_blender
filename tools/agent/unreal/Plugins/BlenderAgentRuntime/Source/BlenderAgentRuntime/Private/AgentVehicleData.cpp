@@ -274,8 +274,13 @@ bool UAgentVehicleData::ApplyTo(UChaosWheeledVehicleMovementComponent* Component
 	Component->Modify();
 	if (Sizes == nullptr)
 	{
-		Sizes = NewObject<UAgentVehicleWheelSizes>(Component);
+		Sizes = NewObject<UAgentVehicleWheelSizes>(Component, NAME_None, RF_Transactional);
 		Component->AddAssetUserData(Sizes);
+	}
+	else
+	{
+		Sizes->SetFlags(RF_Transactional);  // one an earlier build recorded without it
+		Sizes->Modify();
 	}
 	Sizes->Wheels = Wheels;
 	Component->WheelSetups = MoveTemp(Setups);

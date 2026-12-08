@@ -4,10 +4,12 @@
 
 #include "AgentPhysicsLibrary.h"
 #include "AgentReadbackLibrary.h"
+#include "AssetToolsModule.h"
 #include "Engine/SkeletalMesh.h"
 #include "HAL/FileManager.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
+#include "Misc/NamePermissionList.h"
 #include "Misc/Paths.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/PhysicsConstraintTemplate.h"
@@ -253,6 +255,42 @@ bool FAgentPhysicsBuildTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("bodies once"), Asset->SkeletalBodySetups.Num(), 3);
 	TestEqual(TEXT("constraints once"), Asset->ConstraintSetup.Num(), 2);
 	IFileManager::Get().DeleteDirectory(*FPaths::Combine(FPaths::AutomationTransientDir(), TEXT("BlenderAgent")), false, true);
+	return true;
+}
+
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAgentPhysicsDeniedTest, "BlenderAgent.Physics.Denied",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FAgentPhysicsDeniedTest::RunTest(const FString& Parameters)
+{
+	// An editor whose asset class permission list denies physics constraints (Unreal's own check,
+	// FPhysicsAssetUtils::CanCreateConstraints): a ragdoll with joints is refused before anything goes, the
+	// mesh's physics asset as Unreal made it.
+	USkeletalMesh* Mesh = MakeMesh();
+	UPhysicsAsset* Asset = Mesh->GetPhysicsAsset();
+	const FString Path = WriteRagdoll(TEXT("Denied.physics.json"), Ragdoll);
+	const FName Owner(TEXT("BlenderAgentPhysicsDeniedTest"));
+	const TSharedRef<FPathPermissionList>& Permissions =
+		FAssetToolsModule::GetModule().Get().GetAssetClassPathPermissionList(EAssetClassAction::CreateAsset);
+	ON_SCOPE_EXIT
+	{
+		Permissions->UnregisterOwner(Owner);
+		IFileManager::Get().DeleteDirectory(*FPaths::Combine(FPaths::AutomationTransientDir(), TEXT("BlenderAgent")), false, true);
+	};
+	Permissions->AddDenyListItem(Owner, UPhysicsConstraintTemplate::StaticClass()->GetPathName());
+	AddExpectedMessagePlain(TEXT("may not create physics constraints"), ELogVerbosity::Warning,
+		EAutomationExpectedMessageFlags::Contains, 1);
+	TestNull(TEXT("refused"), UAgentPhysicsLibrary::BuildPhysicsAsset(Mesh, Path));
+	TestEqual(TEXT("the body Unreal made kept"), Asset->SkeletalBodySetups.Num(), 1);
+	TestEqual(TEXT("the constraint Unreal made kept"), Asset->ConstraintSetup.Num(), 1);
+	TestEqual(TEXT("its body still on the head"), Asset->SkeletalBodySetups[0]->BoneName, FName(TEXT("head")));
+
+	// Allowed again: built.
+	Permissions->UnregisterOwner(Owner);
+	TestTrue(TEXT("built once allowed"), UAgentPhysicsLibrary::BuildPhysicsAsset(Mesh, Path) == Asset);
+	TestEqual(TEXT("bodies"), Asset->SkeletalBodySetups.Num(), 3);
+	TestEqual(TEXT("constraints"), Asset->ConstraintSetup.Num(), 2);
 	return true;
 }
 

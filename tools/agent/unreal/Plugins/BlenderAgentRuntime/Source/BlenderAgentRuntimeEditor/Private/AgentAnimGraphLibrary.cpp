@@ -539,6 +539,15 @@ TArray<FName> UAgentAnimGraphLibrary::PlayLocomotion(USkeletalMesh* Mesh, UAnimB
 		UE_LOG(LogAgentAnimGraph, Warning, TEXT("PlayLocomotion: the seconds must be above 0 and at most 60, not %f"), Seconds);
 		return States;
 	}
+	for (int32 Index = 0; Index < Speeds.Num(); ++Index)
+	{
+		if (!FMath::IsFinite(Speeds[Index]))
+		{
+			UE_LOG(LogAgentAnimGraph, Warning, TEXT("PlayLocomotion: speed %d is not a finite number (%f)"), Index,
+				Speeds[Index]);
+			return States;
+		}
+	}
 	FPreviewScene Scene(FPreviewScene::ConstructionValues().SetEditor(true).ShouldSimulatePhysics(false));
 	const int32 Updates = FMath::Max(1, FMath::RoundToInt32(Seconds * 60.0f));
 	for (const float Value : Speeds)

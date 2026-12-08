@@ -39,6 +39,11 @@ public:
 	static bool FindGrapplePoint(const UObject* WorldContextObject, const UAgentGameplayData* Data, FVector Location,
 		float MaxDistance, FVector VisibleFrom, FAgentGrapplePoint& Out);
 
+	/** Location's distance to the segment from Start to End, centimetres (to Start when the two meet): how
+	 * FindNearestLedge and FindVault measure a ledge or vault. */
+	UFUNCTION(BlueprintPure, Category = "BlenderAgent|Traversal")
+	static double SegmentDistance(FVector Location, FVector Start, FVector End);
+
 	/** How far short of a grapple point (cm) a hit still lets FindGrapplePoint see it. */
 	static constexpr double VISIBILITY_SLACK = 10.0;
 };

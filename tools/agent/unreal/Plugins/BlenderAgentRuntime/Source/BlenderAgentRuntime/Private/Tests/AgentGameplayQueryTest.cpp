@@ -153,6 +153,15 @@ bool FAgentGameplayQueryTest::RunTest(const FString& Parameters)
 		Data, Location, 1000.0f, Eyes, Point));
 	TestEqual(TEXT("Near, past the looker's own component"), Point.Position, FVector(500.0, 0.0, 600.0));
 	Wrapper.DestroyTestWorld(false);
+
+	// The distance to a segment the queries measure by, and the abilities report.
+	const FVector Start(0.0, 0.0, 100.0);
+	const FVector End(200.0, 0.0, 100.0);
+	TestEqual(TEXT("beside a segment"), UAgentTraversalLibrary::SegmentDistance(FVector(100.0, -50.0, 100.0), Start, End), 50.0);
+	TestEqual(TEXT("past its end"), UAgentTraversalLibrary::SegmentDistance(FVector(203.0, 4.0, 100.0), Start, End), 5.0);
+	TestEqual(TEXT("before its start"), UAgentTraversalLibrary::SegmentDistance(FVector(-6.0, 0.0, 108.0), Start, End), 10.0);
+	TestEqual(TEXT("a segment that is a point"), UAgentTraversalLibrary::SegmentDistance(FVector(3.0, 4.0, 0.0),
+		FVector::ZeroVector, FVector::ZeroVector), 5.0);
 	return true;
 }
 

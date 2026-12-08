@@ -39,13 +39,13 @@
 			"LoadingPhase": "PreDefault"
 		},
 		{
-			"Name": "BlenderAgentRuntimeEditor",
-			"Type": "Editor",
+			"Name": "BlenderAgentAbilities",
+			"Type": "Runtime",
 			"LoadingPhase": "Default"
 		},
 		{
-			"Name": "BlenderAgentAbilities",
-			"Type": "Runtime",
+			"Name": "BlenderAgentRuntimeEditor",
+			"Type": "Editor",
 			"LoadingPhase": "Default"
 		}
 	]

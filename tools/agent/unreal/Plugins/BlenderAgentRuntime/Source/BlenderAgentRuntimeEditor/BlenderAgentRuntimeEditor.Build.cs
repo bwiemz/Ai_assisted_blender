@@ -17,6 +17,8 @@ public class BlenderAgentRuntimeEditor : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"BlueprintGraph", "UnrealEd", "MeshDescription", "StaticMeshDescription", "Json", "PhysicsUtilities",
+			// The physics test's asset class permission list (FPhysicsAssetUtils::CanCreateConstraints reads it).
+			"AssetTools",
 			// Cloth from BlenderAgent's masks (AgentClothLibrary) and its readback.
 			"ClothingSystemRuntimeCommon", "ClothingSystemRuntimeInterface", "ClothingSystemEditorInterface",
 			"SkeletalMeshEditor", "ChaosCloth",
@@ -29,6 +31,8 @@ public class BlenderAgentRuntimeEditor : ModuleRules
 			"PCG",
 			// The gameplay and vehicle factories, and the vehicle test's Chaos component.
 			"ChaosVehicles",
+			// The abilities test and its test ability (here, an editor module, so that a packaged game has neither).
+			"BlenderAgentAbilities", "GameplayAbilities", "GameplayTags", "GameplayTasks",
 		});
 	}
 }

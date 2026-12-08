@@ -3,16 +3,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "AgentClothLibrary.h"
+#include "AgentClothTesting.h"
 #include "AgentReadbackLibrary.h"
 #include "AgentTestMesh.h"
 #include "Algo/Reverse.h"
 #include "ClothingAssetBase.h"
+#include "ClothingAssetFactoryInterface.h"
+#include "ClothingSystemEditorInterfaceModule.h"
 #include "Engine/SkeletalMesh.h"
 #include "Misc/AutomationTest.h"
+#include "Modules/ModuleManager.h"
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Rendering/SkeletalMeshModel.h"
 #include "Rendering/SkeletalMeshRenderData.h"
+#include "SkeletalMeshClothingSystemUtilities.h"
 #include "UObject/UObjectHash.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -42,6 +47,61 @@ int32 SkirtIndex(const FVector& Vertex)
 {
 	const TArray<FVector> Points = AgentTest::SkirtPoints();
 	return Points.IndexOfByPredicate([&Vertex](const FVector& Point) { return Point.Equals(Vertex, 1e-3); });
+}
+
+/** How many clothing assets Mesh holds (listed or not). */
+int32 Held(USkeletalMesh& Mesh)
+{
+	int32 Total = 0;
+	ForEachObjectWithOuter(
+		&Mesh, [&Total](UObject* Object) { Total += Object->IsA<UClothingAssetBase>() ? 1 : 0; }, EGetObjectsFlags::None);
+	return Total;
+}
+
+/** That each clothed section of Mesh's LOD 0, in the model and its build data, names its own clothing asset (Kind
+ * says when), and that Clothed sections are. */
+void ExpectNamed(FAutomationTestBase& Test, const USkeletalMesh& Mesh, const FString& Kind, int32 Clothed)
+{
+	const FSkeletalMeshLODModel& Model = Mesh.GetImportedModel()->LODModels[0];
+	int32 Found = 0;
+	for (int32 Index = 0; Index < Model.Sections.Num(); ++Index)
+	{
+		const FSkelMeshSection& Section = Model.Sections[Index];
+		if (!Section.ClothingData.IsValid())
+		{
+			continue;
+		}
+		++Found;
+		Test.TestTrue(FString::Printf(TEXT("%s: section %d names its clothing"), *Kind, Index),
+			IsAsset(Mesh, Section.CorrespondClothAssetIndex, Section.ClothingData.AssetGuid));
+		const FSkelMeshSourceSectionUserData* User = Model.UserSectionsData.Find(Section.OriginalDataSectionIndex);
+		Test.TestTrue(FString::Printf(TEXT("%s: section %d's build data names its clothing"), *Kind, Index),
+			User && IsAsset(Mesh, User->CorrespondClothAssetIndex, User->ClothingData.AssetGuid));
+	}
+	Test.TestEqual(FString::Printf(TEXT("%s: clothed sections"), *Kind), Found, Clothed);
+}
+
+/** The Skirt and Hair cloths made on Mesh as BlenderAgent.Cloth.Rebuild makes them; false if either is refused. */
+bool MakeSkirtAndHair(FAutomationTestBase& Test, USkeletalMesh* Mesh)
+{
+	TArray<float> SkirtMax;
+	TArray<float> SkirtBackstop;
+	SkirtMasks(SkirtMax, SkirtBackstop);
+	const TArray<float> HairMax = {0.0f, 0.0f, 0.0f, 4.0f, 4.0f, 4.0f};
+	return Test.TestTrue(TEXT("the skirt"), UAgentClothLibrary::CreateClothFromMask(Mesh, 0, TEXT("Skirt"),
+			   AgentTest::SkirtPoints(), SkirtMax, SkirtBackstop, TEXT("skirt")))
+		&& Test.TestTrue(TEXT("the hair"), UAgentClothLibrary::CreateClothFromMask(Mesh, 0, TEXT("Hair"), AgentTest::HairPoints(),
+			   HairMax, HairMax, TEXT("scarf")));
+}
+
+/** The Skirt cloth made again on Mesh with Preset. */
+bool MakeSkirtAgain(USkeletalMesh* Mesh, const TCHAR* Preset)
+{
+	TArray<float> SkirtMax;
+	TArray<float> SkirtBackstop;
+	SkirtMasks(SkirtMax, SkirtBackstop);
+	return UAgentClothLibrary::CreateClothFromMask(Mesh, 0, TEXT("Skirt"), AgentTest::SkirtPoints(), SkirtMax, SkirtBackstop,
+		Preset);
 }
 } // namespace
 
@@ -246,6 +306,132 @@ bool FAgentClothRebuildTest::RunTest(const FString& Parameters)
 				IsAsset(*Mesh, Section.CorrespondClothAssetIndex, Section.ClothingData.AssetGuid));
 		}
 	}
+	return true;
+}
+
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAgentClothFailTest, "BlenderAgent.Cloth.Fail",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FAgentClothFailTest::RunTest(const FString& Parameters)
+{
+	using AgentClothTesting::EFailure;
+	USkeletalMesh* Mesh = AgentTest::MakeSkinnedMesh(TEXT("SK_ClothFail"));
+	if (!TestNotNull(TEXT("the fixture mesh"), Mesh) || !MakeSkirtAndHair(*this, Mesh))
+	{
+		return false;
+	}
+	const TArray<UClothingAssetBase*> Listed = Mesh->GetMeshClothingAssets();
+	const TArray<FAgentClothReadback> Before = UAgentReadbackLibrary::GetCloth(Mesh);
+	ON_SCOPE_EXIT
+	{
+		AgentClothTesting::NextFailure = EFailure::None;
+	};
+	// Unreal making no clothing from the section, or refusing to bind it: false with an error, the section keeps the
+	// clothing it had (the first cloth's place in the list too, which the second's section names), and the mesh holds
+	// no new asset.
+	AddExpectedMessagePlain(TEXT("keeps the clothing it had"), ELogVerbosity::Error, EAutomationExpectedMessageFlags::Contains, 2);
+	AddExpectedMessagePlain(TEXT("as LOD1 does not exist"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+	for (const EFailure Failure : {EFailure::Factory, EFailure::Bind})
+	{
+		const FString Kind = Failure == EFailure::Factory ? TEXT("no clothing made") : TEXT("the bind refused");
+		AgentClothTesting::NextFailure = Failure;
+		TestFalse(FString::Printf(TEXT("%s: refused"), *Kind), MakeSkirtAgain(Mesh, TEXT("coat")));
+		TestTrue(FString::Printf(TEXT("%s: met"), *Kind), AgentClothTesting::NextFailure == EFailure::None);
+		TestTrue(FString::Printf(TEXT("%s: the same clothing assets, in the same places"), *Kind),
+			Mesh->GetMeshClothingAssets() == Listed);
+		TestEqual(FString::Printf(TEXT("%s: clothing assets the mesh holds"), *Kind), Held(*Mesh), 2);
+		const TArray<FAgentClothReadback> After = UAgentReadbackLibrary::GetCloth(Mesh);
+		if (TestEqual(FString::Printf(TEXT("%s: cloths read back"), *Kind), After.Num(), Before.Num()))
+		{
+			for (int32 Index = 0; Index < After.Num(); ++Index)
+			{
+				TestEqual(FString::Printf(TEXT("%s: cloth %d's name"), *Kind, Index), After[Index].Name, Before[Index].Name);
+				TestEqual(FString::Printf(TEXT("%s: cloth %d's section"), *Kind, Index), After[Index].Section,
+					Before[Index].Section);
+				TestEqual(FString::Printf(TEXT("%s: cloth %d's slot"), *Kind, Index), After[Index].Material,
+					Before[Index].Material);
+				TestNearlyEqual(FString::Printf(TEXT("%s: cloth %d's bending stiffness (its preset kept)"), *Kind, Index),
+					After[Index].BendingStiffness, Before[Index].BendingStiffness, 1e-6f);
+			}
+		}
+		ExpectNamed(*this, *Mesh, Kind, 2);
+	}
+
+	// Asked again with nothing failing: made, nothing the failures left in its way.
+	TestTrue(TEXT("made after the failures"), MakeSkirtAgain(Mesh, TEXT("coat")));
+	TestEqual(TEXT("clothing assets the mesh holds then"), Held(*Mesh), 2);
+	const TArray<FAgentClothReadback> Made = UAgentReadbackLibrary::GetCloth(Mesh);
+	const FAgentClothReadback* Skirt =
+		Made.FindByPredicate([](const FAgentClothReadback& Item) { return Item.Material == FName(TEXT("Skirt")); });
+	if (TestNotNull(TEXT("the skirt's clothing"), Skirt))
+	{
+		TestNearlyEqual(TEXT("the skirt a coat now"), Skirt->BendingStiffness, 0.8f, 1e-6f);
+	}
+	ExpectNamed(*this, *Mesh, TEXT("made"), 2);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAgentClothDropTest, "BlenderAgent.Cloth.Drop",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FAgentClothDropTest::RunTest(const FString& Parameters)
+{
+	USkeletalMesh* Mesh = AgentTest::MakeSkinnedMesh(TEXT("SK_ClothDrop"));
+	if (!TestNotNull(TEXT("the fixture mesh"), Mesh) || !MakeSkirtAndHair(*this, Mesh))
+	{
+		return false;
+	}
+	const TArray<FAgentClothReadback> Before = UAgentReadbackLibrary::GetCloth(Mesh);
+	const FAgentClothReadback* FirstSkirt =
+		Before.FindByPredicate([](const FAgentClothReadback& Item) { return Item.Material == FName(TEXT("Skirt")); });
+	if (!TestNotNull(TEXT("the skirt's clothing"), FirstSkirt))
+	{
+		return false;
+	}
+	const int32 SkirtSection = FirstSkirt->Section;
+
+	// A cloth file without the skirt (a re-export that dropped it): the skirt's clothing removed, the hair's kept.
+	TestEqual(TEXT("the skirt's section cleared"), UAgentClothLibrary::RemoveClothExcept(Mesh, {TEXT("Hair")}), 1);
+	TArray<FAgentClothReadback> After = UAgentReadbackLibrary::GetCloth(Mesh);
+	if (TestEqual(TEXT("cloths left"), After.Num(), 1))
+	{
+		TestEqual(TEXT("the hair's"), After[0].Material, FName(TEXT("Hair")));
+	}
+	TestEqual(TEXT("clothing assets listed"), Mesh->GetMeshClothingAssets().Num(), 1);
+	TestEqual(TEXT("clothing assets the mesh holds"), Held(*Mesh), 1);
+	ExpectNamed(*this, *Mesh, TEXT("the skirt dropped"), 1);
+	TestEqual(TEXT("nothing more to drop"), UAgentClothLibrary::RemoveClothExcept(Mesh, {TEXT("Hair")}), 0);
+
+	// Clothing BlenderAgent did not make (Unreal's editor makes it with the same factory) is left alone: with no cloth
+	// file at all, only the hair's goes.
+	UClothingAssetFactoryBase* Factory =
+		FModuleManager::LoadModuleChecked<FClothingSystemEditorInterfaceModule>(TEXT("ClothingSystemEditorInterface"))
+			.GetClothingAssetFactory();
+	FSkeletalMeshClothBuildParams Params;
+	Params.LodIndex = 0;
+	Params.SourceSection = SkirtSection;
+	Params.AssetName = TEXT("HandMade");
+	Params.bRemoveFromMesh = false;
+	UClothingAssetBase* HandMade = Factory != nullptr ? Factory->CreateFromSkeletalMesh(Mesh, Params) : nullptr;
+	if (!TestNotNull(TEXT("clothing made by hand"), HandMade))
+	{
+		return false;
+	}
+	Mesh->AddClothingAsset(HandMade);
+	TestTrue(TEXT("bound by hand"),
+		FSkeletalMeshClothingSystemUtilities::AssignClothingToSection(Mesh, HandMade, 0, SkirtSection, 0, nullptr));
+	TestEqual(TEXT("no cloth file: the hair's section cleared"), UAgentClothLibrary::RemoveClothExcept(Mesh, {}), 1);
+	After = UAgentReadbackLibrary::GetCloth(Mesh);
+	if (TestEqual(TEXT("cloths left then"), After.Num(), 1))
+	{
+		TestEqual(TEXT("the one made by hand"), After[0].Name, HandMade->GetName());
+	}
+	ExpectNamed(*this, *Mesh, TEXT("the hair dropped"), 1);
+
+	AddExpectedMessagePlain(TEXT("RemoveClothExcept: the mesh is None"), ELogVerbosity::Warning,
+		EAutomationExpectedMessageFlags::Contains, 1);
+	TestEqual(TEXT("no mesh"), UAgentClothLibrary::RemoveClothExcept(nullptr, {}), -1);
 	return true;
 }
 

@@ -19,12 +19,6 @@ static FString Point(const FVector& Point)
 {
 	return FString::Printf(TEXT("(%.0f, %.0f, %.0f)"), Point.X + 0.0, Point.Y + 0.0, Point.Z + 0.0);
 }
-
-/** Location's distance to the segment Start to End. */
-static double Away(const FVector& Location, const FVector& Start, const FVector& End)
-{
-	return FVector::Dist(Location, FMath::ClosestPointOnSegment(Location, Start, End));
-}
 } // namespace AgentAbilityText
 
 UAgentTraversalAbility::UAgentTraversalAbility()
@@ -75,14 +69,16 @@ bool UAgentAbility_LedgeGrab::FindTarget(const UObject* WorldContext, const UAge
 	const FVector& Location, const FVector& Eyes, FString& OutTarget) const
 {
 	using namespace AgentAbilityText;
-	FAgentLedge Ledge;
-	if (!UAgentTraversalLibrary::FindNearestLedge(Data, Location, MaxDistance, Ledge))
+	FAgentLedge Found;
+	if (!UAgentTraversalLibrary::FindNearestLedge(Data, Location, MaxDistance, Found))
 	{
+		Ledge = FAgentLedge();
 		OutTarget = FString::Printf(TEXT("no ledge within %.0f cm"), MaxDistance);
 		return false;
 	}
-	OutTarget = FString::Printf(TEXT("ledge on %s from %s to %s, %.0f cm away"), *Ledge.Object, *Point(Ledge.Start),
-		*Point(Ledge.End), Away(Location, Ledge.Start, Ledge.End));
+	Ledge = Found;
+	OutTarget = FString::Printf(TEXT("ledge on %s from %s to %s, %.0f cm away"), *Found.Object, *Point(Found.Start),
+		*Point(Found.End), UAgentTraversalLibrary::SegmentDistance(Location, Found.Start, Found.End));
 	return true;
 }
 
@@ -95,14 +91,17 @@ bool UAgentAbility_Vault::FindTarget(const UObject* WorldContext, const UAgentGa
 	const FVector& Location, const FVector& Eyes, FString& OutTarget) const
 {
 	using namespace AgentAbilityText;
-	FAgentVault Vault;
-	if (!UAgentTraversalLibrary::FindVault(Data, Location, MaxDistance, Vault))
+	FAgentVault Found;
+	if (!UAgentTraversalLibrary::FindVault(Data, Location, MaxDistance, Found))
 	{
+		Vault = FAgentVault();
 		OutTarget = FString::Printf(TEXT("no vault within %.0f cm"), MaxDistance);
 		return false;
 	}
-	OutTarget = FString::Printf(TEXT("vault on %s from %s to %s, %.0f cm high, %.0f cm away"), *Vault.Object,
-		*Point(Vault.Start), *Point(Vault.End), Vault.Height, Away(Location, Vault.Start, Vault.End));
+	Vault = Found;
+	OutTarget = FString::Printf(TEXT("vault on %s from %s to %s, %.0f cm high, %.0f cm away"), *Found.Object,
+		*Point(Found.Start), *Point(Found.End), Found.Height,
+		UAgentTraversalLibrary::SegmentDistance(Location, Found.Start, Found.End));
 	return true;
 }
 
@@ -118,9 +117,11 @@ bool UAgentAbility_Grapple::FindTarget(const UObject* WorldContext, const UAgent
 	FAgentGrapplePoint Grapple;
 	if (!UAgentTraversalLibrary::FindGrapplePoint(WorldContext, Data, Location, MaxDistance, Eyes, Grapple))
 	{
+		GrapplePoint = FAgentGrapplePoint();
 		OutTarget = FString::Printf(TEXT("no grapple point in sight within %.0f cm"), MaxDistance);
 		return false;
 	}
+	GrapplePoint = Grapple;
 	OutTarget = FString::Printf(TEXT("grapple point at %s, %.0f cm away"), *Point(Grapple.Position),
 		FVector::Dist(Location, Grapple.Position));
 	return true;

@@ -27,8 +27,8 @@ public:
 	 * beside the layers it holds already; with none, an HLOD setup "HLOD0" is added first. A layer in another
 	 * setup of the partition moves to this one. Returns a JSON object: "ok", "errors" (strings), "partition" and
 	 * "setup" (the names used). A null world or layer, a world without World Partition, or one whose runtime hash
-	 * is not the hash set (UWorldPartitionRuntimeHashSet) changes nothing. Undoable; the world is marked dirty, not
-	 * saved. */
+	 * is not the hash set (UWorldPartitionRuntimeHashSet) changes nothing. One editor undo takes it back, the setup it
+	 * added too; the world is marked dirty, not saved. */
 	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|World")
 	static FString SetHLODLayers(UWorld* World, const TArray<UHLODLayer*>& Layers);
 

@@ -1149,7 +1149,9 @@ class ExportEnginesTest(unittest.TestCase):
         """With the cloth JSON and BlenderAgent's plugin, the script has AgentClothLibrary bind
         each cloth to its material's section (points as vectors, its max distances, backstops and
         preset) and saves the mesh; a refusal is an error, a missing plugin a warning. A material
-        is found by its slot as Unreal names it (Unreal rewrites a '.' in an FBX name)."""
+        is found by its slot as Unreal names it (Unreal rewrites a '.' in an FBX name). The
+        clothing an earlier import made on a slot the file no longer names (or, with no cloth file,
+        on any slot) is removed first (Unreal's import puts old bindings back)."""
         manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
         text = (self.folder / "ue" / manifest["script"]).read_text()
         cloth = {"format": "agent.cloth", "version": 1, "target": "UE5",
@@ -1159,16 +1161,23 @@ class ExportEnginesTest(unittest.TestCase):
                              "max_distance": [5.0], "backstop": [5.0]}]}
         (self.folder / "Hero.cloth.json").write_text(json.dumps(cloth))
         calls: list[tuple[Any, ...]] = []
+        removals: list[tuple[Any, ...]] = []
         saved: list[object] = []
         said: dict[str, list[str]] = {"log": [], "log_warning": [], "log_error": []}
 
         class Library:
             refuses: ClassVar[set[str]] = set()
+            removes: ClassVar[int] = 0
 
             @classmethod
             def create_cloth_from_mask(cls, *args: Any) -> bool:
                 calls.append(args)
                 return args[2] not in cls.refuses
+
+            @classmethod
+            def remove_cloth_except(cls, *args: Any) -> int:
+                removals.append(args)
+                return cls.removes
 
         class Slot:
             name: str
@@ -1186,7 +1195,7 @@ class ExportEnginesTest(unittest.TestCase):
         mesh = Mesh()
 
         def run(*, plugin: bool, relative: str | None = "Hero.cloth.json") -> int:
-            for kept in said.values():
+            for kept in (*said.values(), removals, saved):
                 kept.clear()
             scope = script_functions(text, "apply_cloth", "_path", "_slot_key")
             unreal = SimpleNamespace(EditorAssetLibrary=SimpleNamespace(save_loaded_asset=saved.append),
@@ -1205,16 +1214,31 @@ class ExportEnginesTest(unittest.TestCase):
         self.assertEqual(calls[1][2:], ("Scarf", [("V", 6.0, 7.0, 8.0)], [5.0], [5.0], "scarf"))
         self.assertEqual(saved, [mesh])
         self.assertEqual((said["log_warning"], said["log_error"]), ([], []))
+        # The clothing on any slot but the file's (by Unreal's names) removed, before the binding.
+        self.assertEqual(removals, [(mesh, ["Coat_001", "Scarf"])])
         Library.refuses = {"Scarf"}
         self.assertEqual(run(plugin=True), 1)
         self.assertEqual(len(said["log_error"]), 1)
         self.assertIn("Scarf", said["log_error"][0])
         self.assertIn("LogAgentCloth", said["log_error"][0])
+        self.assertEqual(removals, [(mesh, ["Coat_001", "Scarf"])])  # a refused cloth is still the file's
         self.assertEqual(run(plugin=False), 0)
         self.assertEqual(len(calls), 4)
         self.assertIn("BlenderAgentRuntime", said["log_warning"][0])
-        self.assertEqual(run(plugin=True, relative=None), 0)  # no cloth: nothing to say
-        self.assertEqual((said["log_warning"], said["log_error"], len(calls)), ([], [], 4))
+        self.assertEqual(removals, [])
+        self.assertEqual(run(plugin=True, relative=None), 0)  # no cloth, none made before: nothing to say
+        self.assertEqual((said["log"], said["log_warning"], said["log_error"], len(calls)), ([], [], [], 4))
+        self.assertEqual((removals, saved), ([(mesh, [])], []))
+        # No cloth now, some made before (a re-export without cloth=): removed, said, the mesh saved.
+        Library.removes = 2
+        self.assertEqual(run(plugin=True, relative=None), 0)
+        self.assertEqual((removals, saved), ([(mesh, [])], [mesh]))
+        self.assertEqual(len(said["log"]), 1, said["log"])
+        self.assertIn("2 section(s)", said["log"][0])
+        self.assertEqual((said["log_warning"], said["log_error"]), ([], []))
+        self.assertEqual(run(plugin=False, relative=None), 0)  # without the plugin there is none to remove
+        self.assertEqual((removals, said["log_warning"]), ([], []))
+        Library.removes = 0
         # A cloth file that cannot be read is an error naming it, and the import goes on (its toon
         # instances, its final save) without cloth; a cloth in it the export would never write is
         # an error naming it, and the others are still made.
@@ -1226,6 +1250,7 @@ class ExportEnginesTest(unittest.TestCase):
                 self.assertEqual(run(plugin=True, relative=relative), 0)
                 self.assertEqual(len(said["log_error"]), 1, said["log_error"])
                 self.assertIn(relative, said["log_error"][0])
+                self.assertEqual(removals, [])  # what the file keeps is not known: nothing removed
         self.assertEqual(len(calls), 4)
         broken: list[tuple[int, str, object]] = [(0, "points", [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0, 6.0]]),
                                                  (0, "points", [[0.0, 1.0], [3.0, 4.0, 5.0]]),
@@ -1243,6 +1268,7 @@ class ExportEnginesTest(unittest.TestCase):
                 self.assertEqual(len(said["log_error"]), 1, said["log_error"])
                 self.assertIn(f"cloths[{index}]", said["log_error"][0])
                 self.assertIn("Bad.cloth.json", said["log_error"][0])
+                self.assertEqual(removals, [(mesh, ["Coat_001", "Scarf"])])  # its slot is still the file's
                 self.assertEqual([c[2] for c in calls[made:]], ["Scarf" if index == 0 else "Coat_001"])
 
     def test_ue_script_makes_the_post_process_blueprint(self) -> None:
@@ -1295,7 +1321,7 @@ class ExportEnginesTest(unittest.TestCase):
                                      log_error=said["log_error"].append)
             if plugin:
                 unreal.AgentAnimGraphLibrary = Library
-            scope.update(unreal=unreal, MANIFEST={"name": "Hero"})
+            scope.update(unreal=unreal, MANIFEST={"name": "Hero", "springs": "Hero.springs.json"})
             return scope["make_post_process"]("SK_Hero", springs)
 
         self.assertIs(run(plugin=True), post)
@@ -1310,7 +1336,7 @@ class ExportEnginesTest(unittest.TestCase):
         self.assertNotIn("/Game/Hero/BP_Hero", said["log_warning"][0])  # a Blueprint, not an Anim Blueprint
         referencers[springs_asset.package] = [post.package]
         _ = made.pop()  # the second run's: the checks below count the first
-        self.assertIsNone(run(plugin=True, springs=None))
+        self.assertIsNone(run(plugin=True, springs=None))  # the file named springs, but none were imported
         self.assertIsNone(run(plugin=False))  # import_springs has said the plugin is missing
         self.assertEqual((len(made), said["log_warning"], said["log_error"]), (1, [], []))
         Library.refuses = True
@@ -1324,6 +1350,71 @@ class ExportEnginesTest(unittest.TestCase):
         self.assertTrue(isinstance(springs, ast.Call) and isinstance(springs.func, ast.Name)
                         and springs.func.id == "import_springs")
         self.assertIn("apply_cloth", calls)
+
+    def test_ue_script_drops_the_post_process_blueprint(self) -> None:
+        """With no springs in the manifest (a re-export without springs=), the script takes the
+        springs' own post-process Anim Blueprint off the mesh (ABP_<name>_Post, named after the mesh
+        without its SK_, as the plugin names it), says so and saves the mesh, plugin or not. Another
+        Anim Blueprint there stays; with springs named but not imported, nothing changes."""
+        manifest = export.export_asset([crate()], target="UE5", out_dir=str(self.folder / "ue"), lods=False)
+        text = (self.folder / "ue" / manifest["script"]).read_text()
+        saved: list[object] = []
+        said: dict[str, list[str]] = {"log": [], "log_warning": [], "log_error": []}
+
+        class Generated:
+            def __init__(self, name: str) -> None:
+                self.name: str = name
+
+            def get_name(self) -> str:
+                return self.name
+
+        class Mesh:
+            def __init__(self, name: str, post: Generated | None) -> None:
+                self.name: str = name
+                self.post: Generated | None = post
+
+            def get_name(self) -> str:
+                return self.name
+
+            def get_editor_property(self, key: str) -> object:
+                return {"post_process_anim_blueprint": self.post}[key]
+
+            def set_editor_property(self, key: str, value: Generated | None) -> None:
+                if key != "post_process_anim_blueprint":
+                    raise KeyError(key)
+                self.post = value
+
+        def run(mesh: Mesh, *, plugin: bool = True, springs: str | None = None) -> object:
+            for kept in (*said.values(), saved):
+                kept.clear()
+            scope = script_functions(text, "make_post_process", "springs_elsewhere", "drop_post_process")
+            unreal = SimpleNamespace(EditorAssetLibrary=SimpleNamespace(save_loaded_asset=saved.append),
+                                     log=said["log"].append, log_warning=said["log_warning"].append,
+                                     log_error=said["log_error"].append)
+            if plugin:
+                unreal.AgentAnimGraphLibrary = SimpleNamespace()
+            scope.update(unreal=unreal, MANIFEST={"name": "Hero", "springs": springs})
+            return scope["make_post_process"](mesh, None)
+
+        for name, plugin in (("SK_Hero", True), ("Hero", True), ("SK_Hero", False)):
+            with self.subTest(mesh=name, plugin=plugin):
+                ours = Mesh(name, Generated("ABP_Hero_Post_C"))
+                self.assertIsNone(run(ours, plugin=plugin))
+                self.assertIsNone(ours.post)
+                self.assertEqual(saved, [ours])
+                self.assertEqual(len(said["log"]), 1, said["log"])
+                self.assertIn("ABP_Hero_Post", said["log"][0])
+                self.assertEqual((said["log_warning"], said["log_error"]), ([], []))
+        theirs = Generated("ABP_Game_C")
+        for mesh in (Mesh("SK_Hero", theirs), Mesh("SK_Hero", None), Mesh("SK_Other", Generated("ABP_Hero_Post_C"))):
+            with self.subTest(mesh=mesh.name, post=mesh.post and mesh.post.name):
+                kept = mesh.post
+                self.assertIsNone(run(mesh))
+                self.assertIs(mesh.post, kept)
+                self.assertEqual((saved, said["log"], said["log_warning"], said["log_error"]), ([], [], [], []))
+        named = Mesh("SK_Hero", Generated("ABP_Hero_Post_C"))
+        self.assertIsNone(run(named, springs="Hero.springs.json"))  # named, not imported: left as it is
+        self.assertEqual((named.post.name if named.post else None, saved), ("ABP_Hero_Post_C", []))
 
     def test_ue_script_keeps_simultaneous_notifies(self) -> None:
         """Unreal moves a notify off a track that holds one at its time. The script gives events

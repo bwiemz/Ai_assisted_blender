@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "AgentClothLibrary.h"
+#include "AgentClothTesting.h"
 
 #include "Algo/Find.h"
 #include "ChaosCloth/ChaosClothConfig.h"
@@ -15,11 +16,17 @@
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "Rendering/SkeletalMeshModel.h"
+#include "UObject/MetaData.h"
 #include "SkeletalMeshClothingSystemUtilities.h"
 #include "SkeletalMeshTypes.h"
 #include "UObject/Package.h"
+#include "UObject/UObjectHash.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogAgentCloth, Log, All);
+
+#if WITH_DEV_AUTOMATION_TESTS
+AgentClothTesting::EFailure AgentClothTesting::NextFailure = AgentClothTesting::EFailure::None;
+#endif
 
 namespace
 {
@@ -41,6 +48,9 @@ const FClothPreset Presets[] = {
 
 /** How far a section vertex may be from the point it takes its values from, centimetres. */
 constexpr double Reach = 0.5;
+
+/** The package metadata key marking the clothing assets CreateClothFromMask made (its value, the slot). */
+const TCHAR* const MadeBy = TEXT("BlenderAgentCloth");
 
 /** The material slot Mesh renders section Index of LOD Lod with: its LOD info's material map's, else its own. */
 FName SectionSlot(const USkeletalMesh& Mesh, int32 Lod, int32 Index, const FSkelMeshSection& Section)
@@ -161,54 +171,143 @@ void Paint(UClothingAssetCommon& Asset, const FPointGrid& Grid, const TArray<flo
 	Asset.ApplyParameterMasks(/*bUpdateFixedVertData=*/false, /*bInvalidateDerivedDataCache=*/true);
 }
 
-/**
- * Mesh's clothing on LOD Lod's section Section, if any, unbound; its asset removed when no section uses it now, as
- * Unreal's own Delete removes one (SClothAssetSelector): out of the mesh's list and renamed out of its package (so a
- * new one can take its name), and each section whose clothing came after it in the list moved down one place, its
- * build data too. A section names its clothing by that place, and the renderer finds its simulation by it.
- */
-void RemoveCloth(USkeletalMesh& Mesh, int32 Lod, int32 Section)
+/** Each section of Mesh whose clothing is at place From or later in the mesh's list of clothing assets moved By
+ * places, its build data too. A section names its clothing by that place, and the renderer finds its simulation by
+ * it. */
+void MoveClothPlaces(USkeletalMesh& Mesh, int32 From, int32 By)
 {
-	UClothingAssetBase* Old = Mesh.GetSectionClothingAsset(Lod, Section);
-	if (!Old)
-	{
-		return;
-	}
-	FScopedSkeletalMeshPostEditChange Rebuild(&Mesh);  // one rebuild, once the places are right
-	FSkeletalMeshClothingSystemUtilities::RemoveClothingFromSection(&Mesh, Lod, Section, nullptr);
-	// Whether another section still uses it is read from the imported model, which the unbind has just changed:
-	// GetClothingAssetsInUse reads the render data, which the rebuild above refreshes only when this returns.
-	const FGuid& Guid = Old->GetAssetGuid();
-	for (const FSkeletalMeshLODModel& Model : Mesh.GetImportedModel()->LODModels)
-	{
-		for (const FSkelMeshSection& Each : Model.Sections)
-		{
-			if (Each.ClothingData.AssetGuid == Guid)
-			{
-				return;
-			}
-		}
-	}
-	int32 Removed = INDEX_NONE;
-	if (!Mesh.GetMeshClothingAssets().Find(Old, Removed))
-	{
-		return;
-	}
-	Mesh.GetMeshClothingAssets().RemoveAt(Removed);
-	Old->Rename(nullptr, GetTransientPackage());
 	for (FSkeletalMeshLODModel& Model : Mesh.GetImportedModel()->LODModels)
 	{
 		for (FSkelMeshSection& Each : Model.Sections)
 		{
-			if (Each.CorrespondClothAssetIndex > Removed)
+			if (Each.CorrespondClothAssetIndex >= From)
 			{
-				--Each.CorrespondClothAssetIndex;
+				Each.CorrespondClothAssetIndex += By;
 				FSkelMeshSourceSectionUserData& User = Model.UserSectionsData.FindOrAdd(Each.OriginalDataSectionIndex);
 				User.CorrespondClothAssetIndex = Each.CorrespondClothAssetIndex;
 				User.ClothingData = Each.ClothingData;
 			}
 		}
 	}
+}
+
+/** A section's clothing as RemoveCloth took it off, for RestoreCloth to put back. */
+struct FRemovedCloth
+{
+	/** The section's clothing asset; null when it had none. */
+	UClothingAssetBase* Asset = nullptr;
+	/** The asset's LOD the section was bound to. */
+	int32 AssetLod = INDEX_NONE;
+	/** Its place in the mesh's list when RemoveCloth took it out of the list (no section used it then), else
+	 * INDEX_NONE. */
+	int32 Place = INDEX_NONE;
+	/** Its name in the mesh. */
+	FName Name;
+};
+
+/**
+ * Mesh's clothing on LOD Lod's section Section, if any, unbound; its asset removed when no section uses it now, as
+ * Unreal's own Delete removes one (SClothAssetSelector): out of the mesh's list and renamed out of its package (so a
+ * new one can take its name), each section whose clothing came after it in the list moved down one place. What was
+ * taken off, to put back (RestoreCloth).
+ */
+FRemovedCloth RemoveCloth(USkeletalMesh& Mesh, int32 Lod, int32 Section)
+{
+	FRemovedCloth Removed;
+	Removed.Asset = Mesh.GetSectionClothingAsset(Lod, Section);
+	if (!Removed.Asset)
+	{
+		return Removed;
+	}
+	Removed.AssetLod = Mesh.GetImportedModel()->LODModels[Lod].Sections[Section].ClothingData.AssetLodIndex;
+	Removed.Name = Removed.Asset->GetFName();
+	FScopedSkeletalMeshPostEditChange Rebuild(&Mesh);  // one rebuild, once the places are right
+	FSkeletalMeshClothingSystemUtilities::RemoveClothingFromSection(&Mesh, Lod, Section, nullptr);
+	// Whether another section still uses it is read from the imported model, which the unbind has just changed:
+	// GetClothingAssetsInUse reads the render data, which the rebuild above refreshes only when this returns.
+	const FGuid& Guid = Removed.Asset->GetAssetGuid();
+	for (const FSkeletalMeshLODModel& Model : Mesh.GetImportedModel()->LODModels)
+	{
+		for (const FSkelMeshSection& Each : Model.Sections)
+		{
+			if (Each.ClothingData.AssetGuid == Guid)
+			{
+				return Removed;
+			}
+		}
+	}
+	if (!Mesh.GetMeshClothingAssets().Find(Removed.Asset, Removed.Place))
+	{
+		Removed.Place = INDEX_NONE;
+		return Removed;
+	}
+	Mesh.GetMeshClothingAssets().RemoveAt(Removed.Place);
+	Removed.Asset->Rename(nullptr, GetTransientPackage());
+	MoveClothPlaces(Mesh, Removed.Place + 1, -1);
+	return Removed;
+}
+
+/** Removed put back on Mesh's LOD Lod's section Section: its asset back in the mesh (under its name, when no other
+ * has taken it) at its place in the list (each section whose clothing is there or later moved up one place again),
+ * and bound to the section at its LOD. */
+void RestoreCloth(USkeletalMesh& Mesh, int32 Lod, int32 Section, const FRemovedCloth& Removed)
+{
+	if (!Removed.Asset)
+	{
+		return;
+	}
+	FScopedSkeletalMeshPostEditChange Rebuild(&Mesh);
+	if (Removed.Place != INDEX_NONE)
+	{
+		const bool bNameFree = StaticFindObjectFast(nullptr, &Mesh, Removed.Name) == nullptr;
+		Removed.Asset->Rename(bNameFree ? *Removed.Name.ToString() : nullptr, &Mesh);
+		Mesh.GetMeshClothingAssets().Insert(Removed.Asset, Removed.Place);
+		MoveClothPlaces(Mesh, Removed.Place + 1, 1);
+	}
+	FString Error;
+	if (!FSkeletalMeshClothingSystemUtilities::AssignClothingToSection(&Mesh, Removed.Asset, Lod, Section, Removed.AssetLod,
+			&Error))
+	{
+		UE_LOG(LogAgentCloth, Error, TEXT("CreateClothFromMask: %s: its old clothing %s could not be bound to section %d "
+			"again: %s"), *Mesh.GetName(), *Removed.Name.ToString(), Section, *Error);
+	}
+}
+
+/** The clothing assets Mesh holds that its list does not (one Unreal's factory began and gave up on), renamed out of
+ * it. */
+void DropUnlisted(USkeletalMesh& Mesh)
+{
+	TArray<UObject*> Held;
+	GetObjectsWithOuter(&Mesh, Held, EGetObjectsFlags::None, RF_NoFlags, EInternalObjectFlags::Garbage);  // not nested
+	for (UObject* Each : Held)
+	{
+		UClothingAssetBase* Asset = Cast<UClothingAssetBase>(Each);
+		if (Asset && !Mesh.GetMeshClothingAssets().Contains(Asset))
+		{
+			Asset->Rename(nullptr, GetTransientPackage());
+		}
+	}
+}
+
+/** Unreal's clothing from Mesh's section as Params say (its factory's), or null, an asset it began perhaps left in
+ * Mesh. */
+UClothingAssetCommon* MakeClothing(UClothingAssetFactoryBase& Factory, USkeletalMesh& Mesh,
+	FSkeletalMeshClothBuildParams& Params)
+{
+	if (AgentClothTesting::Take(AgentClothTesting::EFailure::Factory))
+	{
+		// As a failed ImportToLodInternal leaves it: begun in the mesh, not listed.
+		NewObject<UClothingAssetCommon>(&Mesh, MakeUniqueObjectName(&Mesh, UClothingAssetCommon::StaticClass(),
+			FName(*Params.AssetName)));
+		return nullptr;
+	}
+	return Cast<UClothingAssetCommon>(Factory.CreateFromSkeletalMesh(&Mesh, Params));
+}
+
+/** Whether CreateClothFromMask made Asset (its package's metadata says so). */
+bool MadeHere(const UClothingAssetBase& Asset)
+{
+	return Asset.GetPackage()->GetMetaData().HasValue(&Asset, MadeBy);
 }
 } // namespace
 
@@ -327,33 +426,78 @@ bool UAgentClothLibrary::CreateClothFromMask(USkeletalMesh* Mesh, int32 Lod, FNa
 
 	for (const int32 Index : Sections)
 	{
-		RemoveCloth(*Mesh, Lod, Index);
+		const FRemovedCloth Removed = RemoveCloth(*Mesh, Lod, Index);
 		FSkeletalMeshClothBuildParams Params;
 		Params.LodIndex = Lod;
 		Params.SourceSection = Index;
 		Params.AssetName = FString::Printf(TEXT("%s_Cloth_%d"), *Material.ToString(), Index);
 		Params.PhysicsAsset = Mesh->GetPhysicsAsset();
 		Params.bRemoveFromMesh = false;
-		UClothingAssetCommon* Asset = Cast<UClothingAssetCommon>(Factory->CreateFromSkeletalMesh(Mesh, Params));
+		UClothingAssetCommon* Asset = MakeClothing(*Factory, *Mesh, Params);
 		if (!Asset || Asset->LodData.IsEmpty())
 		{
+			DropUnlisted(*Mesh);
+			RestoreCloth(*Mesh, Lod, Index, Removed);
 			UE_LOG(LogAgentCloth, Error,
-				TEXT("CreateClothFromMask: %s: Unreal made no clothing from section %d (see LogClothingAsset); the sections "
-					 "before it have theirs"),
+				TEXT("CreateClothFromMask: %s: Unreal made no clothing from section %d (see LogClothingAsset), which keeps "
+					 "the clothing it had; the sections before it have their new clothing"),
 				*Mesh->GetName(), Index);
 			return false;
 		}
 		Mesh->AddClothingAsset(Asset);
 		Paint(*Asset, Grid, MaxDistance, Backstop, *Settings);
+		// The asset's LOD 0, its only one; for BlenderAgent.Cloth.Fail a LOD it lacks, which Unreal's bind refuses.
+		const int32 AssetLod = AgentClothTesting::Take(AgentClothTesting::EFailure::Bind) ? 1 : 0;
 		FString Error;
-		if (!FSkeletalMeshClothingSystemUtilities::AssignClothingToSection(Mesh, Asset, Lod, Index, 0, &Error))
+		if (!FSkeletalMeshClothingSystemUtilities::AssignClothingToSection(Mesh, Asset, Lod, Index, AssetLod, &Error))
 		{
-			UE_LOG(LogAgentCloth, Error, TEXT("CreateClothFromMask: %s: %s; the sections before it have their clothing"),
-				*Mesh->GetName(), *Error);
+			// Listed last and bound to nothing: no section's place moves when it goes.
+			Mesh->GetMeshClothingAssets().Remove(Asset);
+			Asset->Rename(nullptr, GetTransientPackage());
+			RestoreCloth(*Mesh, Lod, Index, Removed);
+			UE_LOG(LogAgentCloth, Error,
+				TEXT("CreateClothFromMask: %s: %s; section %d keeps the clothing it had, and the sections before it have "
+					 "their new clothing"),
+				*Mesh->GetName(), *Error, Index);
 			return false;
 		}
+		Asset->GetPackage()->GetMetaData().SetValue(Asset, MadeBy, *Material.ToString());
 	}
 	UE_LOG(LogAgentCloth, Display, TEXT("CreateClothFromMask: %s: %d section(s) of slot '%s' at LOD %d have %s cloth"),
 		*Mesh->GetName(), Sections.Num(), *Material.ToString(), Lod, Settings->Name);
 	return true;
+}
+
+int32 UAgentClothLibrary::RemoveClothExcept(USkeletalMesh* Mesh, const TArray<FName>& Keep)
+{
+	if (!Mesh)
+	{
+		UE_LOG(LogAgentCloth, Warning, TEXT("RemoveClothExcept: the mesh is None"));
+		return -1;
+	}
+	FSkeletalMeshModel* Model = Mesh->GetImportedModel();
+	if (!Model)
+	{
+		UE_LOG(LogAgentCloth, Warning, TEXT("RemoveClothExcept: %s has no imported model"), *Mesh->GetName());
+		return -1;
+	}
+	int32 Removed = 0;
+	for (int32 Lod = 0; Lod < Model->LODModels.Num(); ++Lod)
+	{
+		for (int32 Index = 0; Index < Model->LODModels[Lod].Sections.Num(); ++Index)
+		{
+			const UClothingAssetBase* Asset = Mesh->GetSectionClothingAsset(Lod, Index);
+			if (Asset && MadeHere(*Asset) && !Keep.Contains(SectionSlot(*Mesh, Lod, Index, Model->LODModels[Lod].Sections[Index])))
+			{
+				RemoveCloth(*Mesh, Lod, Index);
+				++Removed;
+			}
+		}
+	}
+	if (Removed > 0)
+	{
+		UE_LOG(LogAgentCloth, Display, TEXT("RemoveClothExcept: %s: the clothing of %d section(s) removed"), *Mesh->GetName(),
+			Removed);
+	}
+	return Removed;
 }

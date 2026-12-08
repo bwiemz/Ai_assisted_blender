@@ -7,6 +7,7 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Engine/World.h"
+#include "ScopedTransaction.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "WorldPartition/HLOD/HLODLayer.h"
@@ -87,6 +88,10 @@ FString UAgentWorldLibrary::SetHLODLayers(UWorld* World, const TArray<UHLODLayer
 		Errors.Add(FString::Printf(TEXT("%s's runtime hash set has no runtime partition"), *World->GetName()));
 		return AgentWorldJson::Result(Out, Errors);
 	}
+	// One undo step: the engine makes each of its edits (adding a setup, setting its layers) a transaction of its own,
+	// which nests in this one.
+	const FScopedTransaction Transaction(NSLOCTEXT("AgentWorldLibrary", "SetHLODLayers", "Set HLOD Layers"));
+	Hash->Modify();
 	// The non-spatially loaded setup is named None and comes last: the first other one is the first spatially loaded.
 	FName SetupName = NAME_None;
 	for (const FName Name : Hash->GetHLODSetupNames(PartitionName))

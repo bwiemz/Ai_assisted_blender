@@ -118,7 +118,8 @@ public:
 	 * The state Blueprint's Locomotion machine is in after Seconds of play from the start at each speed of Speeds
 	 * (cm/s): for each, a new component of Mesh in an editor preview scene, its Speed set, ticked at 60 Hz. Empty,
 	 * with a warning, for: a mesh or blueprint that is None; a blueprint of another skeleton than Mesh's, not
-	 * compiled, or with no Speed variable or Locomotion machine; or seconds not above 0 and at most 60.
+	 * compiled, or with no Speed variable or Locomotion machine; seconds not above 0 and at most 60; or a speed
+	 * that is not a finite number.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|AnimGraph")
 	static TArray<FName> PlayLocomotion(USkeletalMesh* Mesh, UAnimBlueprint* Blueprint, const TArray<float>& Speeds,

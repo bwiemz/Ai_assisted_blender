@@ -246,8 +246,13 @@ def _link_plugins(project: Path, plugins: Sequence[str]) -> None:
     for plugin, folder in stale.items():
         _copy_plugin(folder, copies / plugin)
         _ = (copies / plugin / _ENGINE_COPY).write_text(f"{folder}\n", encoding="utf-8")
+    # Only a copy whose engine plugin is now of the engine's build goes: one this call's plugins do not
+    # need may be another enabled plugin's (a project made with fewer plugins than it holds).
+    engine = _build_id(engine_root() / "Engine")
     for copy in sorted(copies.iterdir()) if copies.is_dir() else []:
-        if (copy / _ENGINE_COPY).is_file() and copy.name not in stale and copy.name not in plugins:
+        marker = copy / _ENGINE_COPY
+        if (marker.is_file() and copy.name not in stale and engine is not None
+                and _build_id(Path(marker.read_text(encoding="utf-8").strip())) == engine):
             shutil.rmtree(copy)
     descriptor = cast(dict[str, object], json.loads(project.read_text(encoding="utf-8")))
     entries = cast(list[dict[str, object]], descriptor.setdefault("Plugins", []))

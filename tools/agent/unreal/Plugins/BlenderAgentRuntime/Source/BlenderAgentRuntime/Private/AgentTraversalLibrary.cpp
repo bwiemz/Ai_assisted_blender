@@ -14,12 +14,6 @@
 
 namespace AgentTraversal
 {
-/** Location's distance to the segment Start to End (to Start when the two meet). */
-static double SegmentDistance(const FVector& Location, const FVector& Start, const FVector& End)
-{
-	return FVector::Dist(Location, FMath::ClosestPointOnSegment(Location, Start, End));
-}
-
 /** The index of the item of Items nearest Location by Distance within MaxDistance that Usable takes (the first of
  * a tie), or INDEX_NONE. */
 template <typename T, typename D, typename U>
@@ -118,4 +112,9 @@ bool UAgentTraversalLibrary::FindGrapplePoint(const UObject* WorldContextObject,
 	}
 	Out = Data->GrapplePoints[Found];
 	return true;
+}
+
+double UAgentTraversalLibrary::SegmentDistance(FVector Location, FVector Start, FVector End)
+{
+	return FVector::Dist(Location, FMath::ClosestPointOnSegment(Location, Start, End));
 }

@@ -16,6 +16,8 @@
 #include "EdGraphSchema_K2.h"
 #include "Engine/SkeletalMesh.h"
 #include "Misc/AutomationTest.h"
+
+#include <limits>
 #include "Misc/PackageName.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -205,6 +207,13 @@ bool FAgentLocomotionTest::RunTest(const FString& Parameters)
 	// Played from rest for 1 s at each speed: the state the thresholds pick.
 	const TArray<FName> States = UAgentAnimGraphLibrary::PlayLocomotion(Mesh, Blueprint, {0.0f, 9.0f, 11.0f, 299.0f, 301.0f, 1000.0f}, 1.0f);
 	TestEqual(TEXT("the states at 0, 9, 11, 299, 301 and 1000 cm/s"), Joined(States), FString(TEXT("Idle, Idle, Walk, Walk, Run, Run")));
+	// A speed that is not a finite number: refused, nothing played.
+	AddExpectedMessagePlain(TEXT("PlayLocomotion: speed 1 is not a finite number"), ELogVerbosity::Warning,
+		EAutomationExpectedMessageFlags::Contains, 2);
+	TestEqual(TEXT("a NaN speed refused"),
+		UAgentAnimGraphLibrary::PlayLocomotion(Mesh, Blueprint, {0.0f, std::numeric_limits<float>::quiet_NaN()}, 1.0f).Num(), 0);
+	TestEqual(TEXT("an infinite speed refused"),
+		UAgentAnimGraphLibrary::PlayLocomotion(Mesh, Blueprint, {0.0f, std::numeric_limits<float>::infinity()}, 1.0f).Num(), 0);
 
 	// Made again: the same blueprint rebuilt, one state machine of 3 states still.
 	TestTrue(TEXT("the same blueprint"), UAgentAnimGraphLibrary::MakeLocomotionBlueprint(Skeleton, Clips) == Blueprint);

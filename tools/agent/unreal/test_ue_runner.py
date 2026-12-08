@@ -303,6 +303,31 @@ class UERunnerTest(unittest.TestCase):
                 _ = ue.make_project(project.parent, plugins=("Springy",))
                 self.assertEqual(sorted(p.name for p in copies.iterdir()), ["Handmade", "Posey", "Springy"])
 
+    def test_engine_plugin_copies_stay_for_the_project_s_other_plugins(self) -> None:
+        """A project made with two plugins, then again with one of them (validate_gap6_ue's
+        plugin_tests, then build_and_test): the engine plugin copies the other one needs stay while
+        the engine has not built its own, or Unreal skips their old binaries and will not start."""
+        with tempfile.TemporaryDirectory() as root:
+            engine = Path(root) / "UE" / "Engine"
+            (engine / "Binaries" / "Linux").mkdir(parents=True)
+            (engine / "Binaries" / "Linux" / "UnrealEditor.modules").write_text(json.dumps({"BuildId": "now"}))
+            for folder, name, needs, build in ((engine / "Plugins" / "Choosy", "Choosy", (), "old"),
+                                               (Path(root) / "Plugins" / "Springy", "Springy", (), None),
+                                               (Path(root) / "Plugins" / "Movey", "Movey", ("Choosy",), None)):
+                (folder / "Source" / name).mkdir(parents=True)
+                (folder / f"{name}.uplugin").write_text(json.dumps({"Plugins": [{"Name": n, "Enabled": True}
+                                                                                 for n in needs]}))
+                if build is not None:
+                    (folder / "Binaries" / "Linux").mkdir(parents=True)
+                    (folder / "Binaries" / "Linux" / "UnrealEditor.modules").write_text(json.dumps({"BuildId": build}))
+            with (mock.patch.object(ue, "PLUGINS", Path(root) / "Plugins"),
+                  mock.patch.object(ue, "engine_root", return_value=engine.parent)):
+                project = ue.make_project(Path(root) / "AgentCheck", plugins=("Springy", "Movey"))
+                copies = project.parent / "Plugins"
+                self.assertEqual(sorted(p.name for p in copies.iterdir()), ["Choosy", "Movey", "Springy"])
+                _ = ue.make_project(project.parent, plugins=("Springy",))
+                self.assertEqual(sorted(p.name for p in copies.iterdir()), ["Choosy", "Movey", "Springy"])
+
     def test_a_changed_plugin_file_is_newer_than_the_last_build(self) -> None:
         # UBT rebuilds what is newer than its build: a changed file copied in from a worktree made
         # before that build must not keep the worktree's older time.

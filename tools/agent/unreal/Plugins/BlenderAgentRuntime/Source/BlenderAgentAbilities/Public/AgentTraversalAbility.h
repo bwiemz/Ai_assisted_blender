@@ -6,10 +6,9 @@
 
 #include "CoreMinimal.h"
 #include "Abilities/GameplayAbility.h"
+#include "AgentGameplayData.h"
 
 #include "AgentTraversalAbility.generated.h"
-
-class UAgentGameplayData;
 
 BLENDERAGENTABILITIES_API DECLARE_LOG_CATEGORY_EXTERN(LogAgentAbilities, Log, All);
 
@@ -19,8 +18,9 @@ BLENDERAGENTABILITIES_API DECLARE_LOG_CATEGORY_EXTERN(LogAgentAbilities, Log, Al
  * avatar (FindTarget: from the avatar's location, its eyes the visibility position), puts what it found or why it
  * found nothing in LastTarget and the log, and ends the ability (cancelled when it found nothing). It commits
  * nothing (no cost or cooldown is spent). The movement itself is game code: a Blueprint subclass's ActivateAbility
- * event runs once a target is found (LastTarget set; the ability is then the event's to commit and end), and a C++
- * subclass overrides ActivateAbility.
+ * event runs once a target is found (LastTarget set, and the target itself in the subclass's own property: Ledge,
+ * Vault or GrapplePoint; the ability is then the event's to commit and end), and a C++ subclass overrides
+ * ActivateAbility.
  */
 UCLASS(Abstract)
 class BLENDERAGENTABILITIES_API UAgentTraversalAbility : public UGameplayAbility
@@ -56,6 +56,11 @@ class BLENDERAGENTABILITIES_API UAgentAbility_LedgeGrab : public UAgentTraversal
 public:
 	UAgentAbility_LedgeGrab();
 
+	/** The ledge the last activation found (cleared when it found none), for a Blueprint subclass's ActivateAbility
+	 * event: FindTarget keeps it here (mutable, as FindTarget is const). */
+	UPROPERTY(BlueprintReadOnly, Transient, Category = "Traversal")
+	mutable FAgentLedge Ledge;
+
 	virtual bool FindTarget(const UObject* WorldContext, const UAgentGameplayData* Data, const FVector& Location,
 		const FVector& Eyes, FString& OutTarget) const override;
 };
@@ -68,6 +73,11 @@ class BLENDERAGENTABILITIES_API UAgentAbility_Vault : public UAgentTraversalAbil
 
 public:
 	UAgentAbility_Vault();
+
+	/** The vault the last activation found (cleared when it found none), for a Blueprint subclass's ActivateAbility
+	 * event: FindTarget keeps it here (mutable, as FindTarget is const). */
+	UPROPERTY(BlueprintReadOnly, Transient, Category = "Traversal")
+	mutable FAgentVault Vault;
 
 	virtual bool FindTarget(const UObject* WorldContext, const UAgentGameplayData* Data, const FVector& Location,
 		const FVector& Eyes, FString& OutTarget) const override;
@@ -82,6 +92,11 @@ class BLENDERAGENTABILITIES_API UAgentAbility_Grapple : public UAgentTraversalAb
 
 public:
 	UAgentAbility_Grapple();
+
+	/** The grapple point the last activation found (cleared when it found none), for a Blueprint subclass's ActivateAbility
+	 * event: FindTarget keeps it here (mutable, as FindTarget is const). */
+	UPROPERTY(BlueprintReadOnly, Transient, Category = "Traversal")
+	mutable FAgentGrapplePoint GrapplePoint;
 
 	virtual bool FindTarget(const UObject* WorldContext, const UAgentGameplayData* Data, const FVector& Location,
 		const FVector& Eyes, FString& OutTarget) const override;

@@ -11,11 +11,13 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/CollisionProfile.h"
 #include "Engine/SkeletalMesh.h"
+#include "Editor.h"
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "ScopedTransaction.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
 #include "ReferenceSkeleton.h"
@@ -193,6 +195,35 @@ bool FAgentVehicleApplyTest::RunTest(const FString& Parameters)
 		TEXT("\"radius\": 40.0")), Error));
 	TestTrue(TEXT("applied again"), Data->ApplyTo(Component));
 	TestEqual(TEXT("the made wheel resized"), static_cast<double>(Component->Wheels[0]->WheelRadius), 40.0);
+
+	// An editor undo of ApplyTo takes the wheel sizes it recorded back with the setups: the wheels Chaos makes then
+	// take the old radius.
+	UChaosWheeledVehicleMovementComponent* Edited = NewObject<UChaosWheeledVehicleMovementComponent>(
+		GetTransientPackage(), NAME_None, RF_Transient | RF_Transactional);
+	TestTrue(TEXT("the small car"), Data->LoadJson(VehicleJson, Error));
+	TestTrue(TEXT("applied to the edited component"), Data->ApplyTo(Edited));
+	TestTrue(TEXT("the big car"), Data->LoadJson(FString(VehicleJson).Replace(TEXT("\"radius\": 33.0"),
+		TEXT("\"radius\": 40.0")), Error));
+	if (TestNotNull(TEXT("an editor that can undo"), GEditor))
+	{
+		{
+			const FScopedTransaction Transaction(FText::FromString(TEXT("BlenderAgent.Vehicle.Apply")));
+			TestTrue(TEXT("applied in a transaction"), Data->ApplyTo(Edited));
+		}
+		const UAgentVehicleWheelSizes* Recorded = Edited->GetAssetUserData<UAgentVehicleWheelSizes>();
+		if (TestNotNull(TEXT("sizes recorded"), Recorded) && TestEqual(TEXT("four recorded"), Recorded->Wheels.Num(), 4))
+		{
+			TestEqual(TEXT("FL's new size recorded"), Recorded->Wheels[0].Radius, 40.0);
+		}
+		TestTrue(TEXT("undone"), GEditor->UndoTransaction());
+		Recorded = Edited->GetAssetUserData<UAgentVehicleWheelSizes>();
+		if (TestNotNull(TEXT("sizes still recorded"), Recorded) && TestEqual(TEXT("four still"), Recorded->Wheels.Num(), 4))
+		{
+			TestEqual(TEXT("FL's old size back"), Recorded->Wheels[0].Radius, 33.0);
+		}
+		MakeWheels(Edited);
+		TestEqual(TEXT("the wheel made after the undo is the old size"), static_cast<double>(Edited->Wheels[0]->WheelRadius), 33.0);
+	}
 
 	// A car rigged facing another way (vehicle.rig's default, Blender's -Y, is Unreal's +Y): set up all the same, with
 	// a warning that Chaos will drive it along +X, sideways.

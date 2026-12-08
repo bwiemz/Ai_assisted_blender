@@ -123,7 +123,8 @@ public:
 	static FVector InRootBodyFrame(const USkeletalMeshComponent* Mesh, const FVector& Point);
 };
 
-/** The wheels UAgentVehicleData::ApplyTo last gave a vehicle movement component, kept on it for its wheels. */
+/** The wheels UAgentVehicleData::ApplyTo last gave a vehicle movement component, kept on it for its wheels (an
+ * editor undo of ApplyTo takes them back with the setups). */
 UCLASS()
 class BLENDERAGENTRUNTIME_API UAgentVehicleWheelSizes : public UAssetUserData
 {

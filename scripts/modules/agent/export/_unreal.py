@@ -667,7 +667,11 @@ def make_post_process(mesh, springs):
     BlenderAgentRuntime plugin (AgentAnimGraphLibrary: 5.9's Python cannot add AnimGraph nodes),
     so the springs run on every instance of the mesh without wiring; both saved. None without
     springs or the plugin (``import_springs`` says which), or when the plugin refuses (an error:
-    its reason is in LogAgentAnimGraph)."""
+    its reason is in LogAgentAnimGraph). With no springs in the export at all, the one an earlier
+    import set is taken off the mesh (``drop_post_process``)."""
+    if not MANIFEST.get("springs"):
+        drop_post_process(mesh)
+        return None
     library = getattr(unreal, "AgentAnimGraphLibrary", None)
     if springs is None or library is None:
         return None
@@ -685,6 +689,23 @@ def make_post_process(mesh, springs):
                            "with ABP_%s_Post they run twice, so take the node out of %s"
                            % (MANIFEST["name"], other, MANIFEST["name"], other))
     return blueprint
+
+
+def drop_post_process(mesh):
+    """The springs' post-process Anim Blueprint an earlier import set on ``mesh`` taken off it, and
+    the mesh saved: a re-export without springs would leave them running, as Unreal's import keeps
+    the mesh's settings. It is ``ABP_<name>_Post``, ``<name>`` the mesh's name without a leading SK_
+    (as BlenderAgent's plugin names it); the blueprint itself stays, and another one on the mesh is
+    the game's own, left as it is."""
+    name = mesh.get_name()
+    if name.startswith("SK_"):
+        name = name[len("SK_"):]
+    current = mesh.get_editor_property("post_process_anim_blueprint")
+    if current is None or current.get_name() != "ABP_%s_Post_C" % name:
+        return
+    mesh.set_editor_property("post_process_anim_blueprint", None)
+    unreal.EditorAssetLibrary.save_loaded_asset(mesh)
+    unreal.log("%s: no springs, so the mesh no longer runs ABP_%s_Post (the blueprint is kept)" % (MANIFEST["name"], name))
 
 
 def springs_elsewhere(springs, blueprint):
@@ -712,11 +733,18 @@ def apply_cloth(mesh):
     without the plugin the script says the file was not applied. A file that cannot be read, or a
     cloth in it the export would never write (a point not of 3 numbers, a value missing), is an
     error naming it, and the import goes on without it: the other cloths, the toon instances and
-    the final save are still made."""
+    the final save are still made. The clothing an earlier import made on a slot the file does not
+    name (with no cloth file, on any slot) is removed first, as Unreal's import keeps a mesh's old
+    bindings; with a file that cannot be read, nothing is."""
     relative = MANIFEST.get("cloth")
-    if not relative:
-        return 0
     library = getattr(unreal, "AgentClothLibrary", None)
+    if not relative:
+        removed = library.remove_cloth_except(mesh, []) if library is not None else 0
+        if removed > 0:
+            unreal.EditorAssetLibrary.save_loaded_asset(mesh)
+            unreal.log("%s: no cloth: the clothing an earlier import made on %d section(s) was removed"
+                       % (MANIFEST["name"], removed))
+        return 0
     if library is None:
         unreal.log_warning("%s: %s was not applied: enable BlenderAgent's BlenderAgentRuntime plugin "
                            "(tools/agent/unreal/Plugins) to make its cloth" % (MANIFEST["name"], relative))
@@ -734,6 +762,12 @@ def apply_cloth(mesh):
     for slot in mesh.get_editor_property("materials"):
         name = slot.get_editor_property("material_slot_name")
         slots.setdefault(_slot_key(name), name)
+    kept = [slots.get(_slot_key(cloth["material"]), cloth["material"]) for cloth in cloths
+            if isinstance(cloth, dict) and isinstance(cloth.get("material"), str)]
+    removed = max(library.remove_cloth_except(mesh, kept), 0)
+    if removed:
+        unreal.log("%s: the clothing an earlier import made on %d section(s) %s does not name was removed"
+                   % (MANIFEST["name"], removed, relative))
     bound = 0
     for index, cloth in enumerate(cloths):
         try:
@@ -757,8 +791,9 @@ def apply_cloth(mesh):
         else:
             unreal.log_error("%s: the BlenderAgentRuntime plugin refused the cloth of %s in %s (the reason is in "
                              "LogAgentCloth)" % (MANIFEST["name"], cloth["material"], relative))
-    if bound:
+    if bound or removed:
         unreal.EditorAssetLibrary.save_loaded_asset(mesh)
+    if bound:
         unreal.log("%s: %d cloth(s) of %s bound" % (MANIFEST["name"], bound, relative))
     return bound
 

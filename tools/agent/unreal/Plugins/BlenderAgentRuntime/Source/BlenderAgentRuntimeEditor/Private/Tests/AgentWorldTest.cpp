@@ -5,6 +5,7 @@
 #include "AgentWorldLibrary.h"
 #include "Dom/JsonObject.h"
 #include "Engine/World.h"
+#include "Editor.h"
 #include "Misc/AutomationTest.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -137,6 +138,29 @@ bool FAgentWorldHLODSetupTest::RunTest(const FString& Parameters)
 	const FString Missing = UAgentWorldLibrary::SetHLODLayers(World, {Instanced, nullptr});
 	TestFalse(FString::Printf(TEXT("a missing layer: refused: %s"), *Missing), AgentWorldTestJson::Ok(Missing));
 	TestTrue(TEXT("... the setups unchanged"), AgentWorldTestJson::Same(AgentWorldTestJson::Setups(UAgentWorldLibrary::ReadHLODSetups(World)), After));
+
+	// One editor undo takes a call back whole, the setup it had to add included (each of the engine's edits is an undo
+	// step of its own). The partition's spatially loaded setups removed first, so that the call adds one.
+	UWorldPartitionRuntimeHashSet* Hash = Cast<UWorldPartitionRuntimeHashSet>(World->GetWorldPartition()->RuntimeHash);
+	if (!TestNotNull(TEXT("the hash set"), Hash) || !TestNotNull(TEXT("an editor that can undo"), GEditor))
+	{
+		return false;
+	}
+	const FName Partition = Hash->GetDefaultGrid();
+	for (const FName Setup : Hash->GetHLODSetupNames(Partition))
+	{
+		if (!Setup.IsNone())
+		{
+			TestTrue(FString::Printf(TEXT("setup %s removed"), *Setup.ToString()), Hash->RemoveHLODSetup(Partition, Setup));
+		}
+	}
+	const TMap<FString, TArray<FString>> Bare = AgentWorldTestJson::Setups(UAgentWorldLibrary::ReadHLODSetups(World));
+	const FString Added = UAgentWorldLibrary::SetHLODLayers(World, {Merged});
+	TestTrue(FString::Printf(TEXT("set on a partition with no spatially loaded setup: %s"), *Added), AgentWorldTestJson::Ok(Added));
+	TestTrue(TEXT("... adding one"), Added.Contains(TEXT("HLOD0")));
+	TestTrue(TEXT("undone"), GEditor->UndoTransaction());
+	TestTrue(TEXT("one undo takes the call back whole"),
+		AgentWorldTestJson::Same(AgentWorldTestJson::Setups(UAgentWorldLibrary::ReadHLODSetups(World)), Bare));
 	return true;
 }
 

@@ -377,6 +377,14 @@ UPhysicsAsset* UAgentPhysicsLibrary::BuildPhysicsAsset(USkeletalMesh* Mesh, cons
 		return nullptr;
 	}
 
+	// Asked before anything goes: denied, CreateNewConstraint would fail with the old bodies gone.
+	if (!Joints.IsEmpty() && !FPhysicsAssetUtils::CanCreateConstraints())
+	{
+		UE_LOG(LogAgentPhysics, Warning, TEXT("BuildPhysicsAsset: this editor may not create physics constraints (its asset "
+			"class permission list denies them); %s is unchanged"), *Asset->GetName());
+		return nullptr;
+	}
+
 	// Every body and constraint Unreal made goes (their collision pairs with them), then the file's.
 	Asset->Modify();
 	while (Asset->ConstraintSetup.Num() > 0)
