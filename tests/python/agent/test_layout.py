@@ -15,7 +15,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, cast, override
+from typing import Any, cast, final, override
 from unittest import mock
 
 import bmesh
@@ -39,6 +39,121 @@ def rock_mesh() -> bpy.types.Mesh:
     bm.to_mesh(mesh)
     bm.free()
     return mesh
+
+
+@final
+class FakeComponent:
+    """A scene component of the stand-in for Unreal: its mobility, and its parent's when it was
+    made Static (a Static component is not attached under a Movable one)."""
+
+    def __init__(self, fake: "FakeUnreal", parent: "FakeComponent | None") -> None:
+        self.fake, self.parent, self.mobility = fake, parent, "MOVABLE"
+        self.instanced_as: str | None = None
+
+    def set_mobility(self, mobility: str) -> None:
+        if mobility == "STATIC" and self.parent is not None and self.parent.mobility != "STATIC":
+            self.fake.errors.append("a Static component under a Movable parent")
+        self.mobility = mobility
+
+    def set_static_mesh(self, _mesh: object) -> None:
+        """Stands in for showing a mesh."""
+
+    def add_instances(self, _transforms: object, _return: bool, _world: bool) -> None:
+        self.instanced_as = self.mobility
+
+
+@final
+class FakeActor:
+    def __init__(self, fake: "FakeUnreal") -> None:
+        self.root_component = FakeComponent(fake, None)  # the spawned actor's DefaultSceneRoot
+        self.components: list[FakeComponent] = []
+        self.label = ""
+
+    def set_actor_label(self, label: str) -> None:
+        self.label = label
+
+    def set_actor_location(self, *_args: object) -> None:
+        """Stands in for moving the actor."""
+
+
+@final
+class FakeUnreal:
+    """The little of Unreal's Python a layout script uses, recording what it makes."""
+
+    @final
+    class ComponentMobility:
+        STATIC, STATIONARY, MOVABLE = "STATIC", "STATIONARY", "MOVABLE"
+
+    class EditorAssetLibrary:
+        @staticmethod
+        def load_asset(path: str) -> str:
+            return path
+
+    class SubobjectDataBlueprintFunctionLibrary:
+        @staticmethod
+        def is_handle_valid(handle: object) -> bool:
+            return handle is not None
+
+        @staticmethod
+        def get_data(handle: object) -> object:
+            return handle
+
+        @staticmethod
+        def get_object(data: object) -> object:
+            return data
+
+    @final
+    class AddNewSubobjectParams:
+        def __init__(self, parent_handle: object, new_class: object) -> None:
+            self.parent_handle, self.new_class = parent_handle, new_class
+
+    EditorActorSubsystem = SubobjectDataSubsystem = Actor = HierarchicalInstancedStaticMeshComponent = object
+
+    def __init__(self) -> None:
+        self.actors: list[FakeActor] = []
+        self.errors: list[str] = []
+
+    def get_editor_subsystem(self, _kind: object) -> "FakeUnreal":
+        return self
+
+    def get_engine_subsystem(self, _kind: object) -> "FakeUnreal":
+        return self
+
+    def spawn_actor_from_class(self, _kind: object, _where: object) -> FakeActor:
+        self.actors.append(FakeActor(self))
+        return self.actors[-1]
+
+    def k2_gather_subobject_data_for_instance(self, actor: FakeActor) -> list[FakeComponent]:
+        return [actor.root_component]
+
+    def add_new_subobject(self, params: "FakeUnreal.AddNewSubobjectParams") -> tuple[FakeComponent, str]:
+        parent = cast(FakeComponent, params.parent_handle)
+        made = FakeComponent(self, parent)
+        next(actor for actor in self.actors if actor.root_component is parent).components.append(made)
+        return made, ""
+
+    @staticmethod
+    def Vector(*values: float) -> tuple[float, ...]:
+        return values
+
+    @final
+    class Quat:
+        def __init__(self, *values: float) -> None:
+            self.values = values
+
+        def rotator(self) -> tuple[float, ...]:
+            return self.values
+
+    @staticmethod
+    def Transform(**parts: object) -> dict[str, object]:
+        return parts
+
+    @staticmethod
+    def log(_message: str) -> None:
+        """Stands in for Unreal's log."""
+
+    def log_warning(self, message: str) -> None:
+        self.errors.append(message)
 
 
 def level() -> list[bpy.types.Object]:
@@ -167,6 +282,25 @@ class LayoutTest(unittest.TestCase):
                                             "Tree": "/Game/Tree/SM_Tree"})
         unity = layout.export_layout(objects, str(self.folder / "unity" / "Level.json"), target="UNITY")
         self.assertNotIn("script", unity)
+
+    def test_layout_script_places_static_instances(self) -> None:
+        """The layout's script, run against a stand-in for Unreal's Python, makes each actor's root
+        Static before it adds a component, and each instanced component Static: a Movable component,
+        or one under a Movable root, is no HLOD source (the gap list 6 decisions document, Task 162)."""
+        objects = level()
+        result = layout.export_layout(objects, str(self.folder / "Level.json"))
+        fake = FakeUnreal()
+        with mock.patch.dict("sys.modules", {"unreal": fake}):
+            exec(compile(Path(result["script"]).read_text(), "import_Level.py", "exec"),  # noqa: S102 (the script under test)
+                 {"__name__": "__agent_import__"})
+        self.assertTrue(fake.actors)
+        self.assertTrue(all(actor.label.startswith("Level_") for actor in fake.actors))
+        components = [component for actor in fake.actors for component in actor.components]
+        self.assertTrue(components)
+        self.assertEqual({actor.root_component.mobility for actor in fake.actors}, {"STATIC"})
+        self.assertEqual({component.mobility for component in components}, {"STATIC"})
+        self.assertEqual({component.instanced_as for component in components}, {"STATIC"})
+        self.assertEqual(fake.errors, [])
 
     def test_layout_file_name_stays_text(self) -> None:
         """A file name that would end the script's docstring and run code is written as text."""

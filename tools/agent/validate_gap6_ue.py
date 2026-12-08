@@ -144,16 +144,21 @@ traversal queries', vehicle data's and traversal abilities' among them), then th
 makes gap list 5's district middle block (as ``world``: hills, the road grid conformed into them,
 the block's buildings) and writes into ``<out>/gameplay`` its gameplay markers
 (``agent.gameplay.export_gameplay`` for UE5, its climbable walls marked and a spawn point tagged:
-``gameplay/district_gameplay.json``; gap list 5 wrote none), which must hold ledges and grapple
-points, and a car (``GAMEPLAY_CAR``: a box body on four tube wheels) rigged (``agent.vehicle.rig``)
-and exported (``export_vehicle``: ``vehicle/car_vehicle.json``). ``gameplay_queries`` puts queries
-to the markers (``queries.json``, each with the file's own answer), and ``check_gameplay_import.py``
-imports both files into ``GAMEPLAY_FOLDER`` (not saved) through the plugin's factories, asks its
-traversal library the queries and sets a spawned car's movement component up with the vehicle (the
-car a Blueprint of ``WheeledVehiclePawn``, as a game's is): each file must come in as the plugin's
-data asset holding what it says, each query be
-answered with the file's nearest marker (``GAMEPLAY_TOLERANCE``), and the vehicle's wheel setups,
-mass and centre of mass be the file's.
+``gameplay/district_gameplay.json``; gap list 5 wrote none), which must hold markers of every kind
+(ledges, vaults, grapple points, climbable walls and a tag), the block's buildings as one static
+asset (``export_asset``: ``district/``) with ``sight_pairs`` picked against them in Unreal's space
+(a grapple point seen from an eye, another hidden), and a car (``GAMEPLAY_CAR``: a box body on four
+tube wheels) rigged (``agent.vehicle.rig``) and exported (``export_vehicle``:
+``vehicle/car_vehicle.json``). ``gameplay_queries`` puts queries to the markers (``queries.json``,
+each with the file's own answer), and ``check_gameplay_import.py`` imports both files into
+``GAMEPLAY_FOLDER`` (not saved) through the plugin's factories, asks its traversal library the
+queries, stands the district at the editor level's origin and asks the library, in that level,
+whether each sight pair's eye sees its grapple point (``sight.json``), and sets a spawned car's
+movement component up with the vehicle (the car a Blueprint of ``WheeledVehiclePawn``, as a game's
+is): each file must come in as the plugin's data asset holding what it says, each query be
+answered with the file's nearest marker (``GAMEPLAY_TOLERANCE``), the district stand where Blender
+has it and each sight pair be answered as Blender sees it, and the vehicle's wheel setups, mass and
+centre of mass be the file's.
 """
 
 from __future__ import annotations
@@ -169,6 +174,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
+import numpy.typing as npt
 
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
@@ -1647,8 +1653,30 @@ GAMEPLAY_STANDOFF = 40.0
 GAMEPLAY_TOLERANCE = 0.01
 #: The content folder ``gameplay`` imports into (not saved).
 GAMEPLAY_FOLDER = "/Game/GameplayCheck"
-#: Seconds the Blender side of ``gameplay`` may take: the district block, its markers and the car.
+#: Seconds the Blender side of ``gameplay`` may take: the district block, its markers, its export
+#: and sight pairs, and the car.
 GAMEPLAY_BLENDER_TIMEOUT = 900
+#: Grapple sight on the district (D117): how far (cm) each eye stands from its grapple point, on a
+#: ring of ``GAMEPLAY_SIGHT_AZIMUTHS`` directions at each of ``GAMEPLAY_SIGHT_ELEVATIONS`` (degrees
+#: above level).
+GAMEPLAY_SIGHT_DISTANCE = 2000.0
+GAMEPLAY_SIGHT_AZIMUTHS = 12
+GAMEPLAY_SIGHT_ELEVATIONS = (0.0, 20.0, 40.0)
+#: How far (cm) an eye is moved along each axis to try it: a pair's answer must not change within it.
+GAMEPLAY_SIGHT_JITTER = 5.0
+#: The traversal library's sight slack (cm, ``VISIBILITY_SLACK``): a point counts as seen when the
+#: first thing its sight line meets is within it of the point. Blender's pairs keep half of it.
+GAMEPLAY_SIGHT_SLACK = 10.0
+#: How far (cm) before a hidden point the sight line must meet the district.
+GAMEPLAY_SIGHT_MARGIN = 100.0
+#: Centimetres within which the district's bounds in Unreal agree with Blender's.
+GAMEPLAY_DISTRICT_TOLERANCE = 1.0
+#: A ray caster in Unreal's space (cm): from ``origin`` along the unit ``direction`` within
+#: ``distance``, the first face met (its distance, and whether it was met from behind) or None.
+Trace = Callable[[Sequence[float], Sequence[float], float], tuple[float, bool] | None]
+_AXES = tuple(tuple(float(value) for value in np.eye(3)[axis] * sign) for axis in range(3) for sign in (1.0, -1.0))
+#: How far (cm) the rays testing whether an eye is inside a solid reach.
+_INSIDE_REACH = 1.0e7
 
 #: Blender side of ``gameplay``, in an empty file (module notes). Its folder is the argument after --.
 _GAMEPLAY_MAIN = """
@@ -1660,8 +1688,11 @@ for _name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
     del sys.modules[_name]
 import bpy
 import numpy as np
-from agent import city, gameplay, shapes, terrain, vehicle
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+from agent import city, export, gameplay, shapes, terrain, vehicle
 import validate_gap5 as gap5
+import validate_gap6_ue as v6
 folder = Path(sys.argv[sys.argv.index("--") + 1])
 bpy.ops.wm.read_factory_settings(use_empty=True)
 size, cell, heights = gap5._GROUND
@@ -1679,6 +1710,35 @@ spawn.location = (float(blocks[middle].mean(axis=0)[0]), float(blocks[middle].me
 bpy.context.scene.collection.objects.link(spawn)
 gameplay.tag(spawn, "spawn", team=1)
 markers = gameplay.export_gameplay([*level, spawn], str(folder / "gameplay" / "district_gameplay.json"))
+# The district as one static asset, to stand at Unreal's origin where Blender has it, and the sight
+# pairs its grapple points are asked about there: picked against the district in Unreal's space.
+district = export.export_asset(level, target="UE5", out_dir=str(folder / "district"), name="District", lods=False)
+to_ue = export.to_engine("UE5")
+depsgraph = bpy.context.evaluated_depsgraph_get()
+vertices, polygons = [], []
+for obj in level:
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    points = np.empty(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", points)
+    matrix = np.array(evaluated.matrix_world)
+    start = len(vertices)
+    vertices.extend(((points.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]) @ to_ue.T).tolist())
+    flip = np.linalg.det(to_ue) * np.linalg.det(matrix[:3, :3]) < 0.0  # outward normals in Unreal's space
+    for polygon in mesh.polygons:
+        indices = [start + index for index in polygon.vertices]
+        polygons.append(indices[::-1] if flip else indices)
+    evaluated.to_mesh_clear()
+tree = BVHTree.FromPolygons(vertices, polygons)
+def trace(origin, direction, distance):
+    along = Vector(direction)
+    location, normal, _index, far = tree.ray_cast(Vector(origin), along, distance)
+    return None if location is None else (far, normal.dot(along) > 0.0)
+low, high = np.min(vertices, axis=0), np.max(vertices, axis=0)
+sight = {"script": str(Path(district["manifest_path"]).parent / district["script"]),
+         "mesh": f"/Game/{district['name']}/SM_{district['name']}",
+         "bounds": {"min": low.tolist(), "max": high.tolist()},
+         "pairs": v6.sight_pairs(markers["grapple_points"], trace)}
 radius, width, wheels = @CAR@
 def section(z):
     return [(-2.1, -0.9, z), (2.1, -0.9, z), (2.1, 0.9, z), (-2.1, 0.9, z)]
@@ -1689,7 +1749,7 @@ written = vehicle.export_vehicle(vehicle.rig(car, forward=(1.0, 0.0, 0.0)), str(
 print("AGENT_GAMEPLAY " + json.dumps({
     "gameplay": markers["filepath"], "vehicle": written["filepath"], "buildings": len(level),
     **{key: len(markers[key]) for key in ("ledges", "vaults", "grapple_points", "climbable", "tags")},
-    "wheels": len(written["wheels"]), "forward": written["forward"], "mass": written["mass"]}))
+    "wheels": len(written["wheels"]), "forward": written["forward"], "mass": written["mass"], "district": sight}))
 """
 
 
@@ -1745,6 +1805,110 @@ def gameplay_queries(markers: Mapping[str, Any]) -> list[dict[str, Any]]:
     return queries
 
 
+def _sight(trace: Trace, eye: npt.NDArray[np.float64], point: npt.NDArray[np.float64]) -> bool | None:
+    """Whether ``point`` is seen from ``eye`` (True: nothing on the way to it until within half the
+    library's slack of it), hidden (False: a face met from the front ``GAMEPLAY_SIGHT_MARGIN`` or
+    more before it) or neither (None: in between, or the eye inside a solid, which some ray along
+    an axis leaves through a face met from behind)."""
+    for axis in _AXES:
+        hit = trace(eye.tolist(), axis, _INSIDE_REACH)
+        if hit is not None and hit[1]:
+            return None
+    distance = float(np.linalg.norm(point - eye))
+    if distance == 0.0:
+        return None
+    hit = trace(eye.tolist(), ((point - eye) / distance).tolist(), distance)
+    if hit is None or hit[0] >= distance - 0.5 * GAMEPLAY_SIGHT_SLACK:
+        return True
+    if not hit[1] and hit[0] <= distance - GAMEPLAY_SIGHT_MARGIN:
+        return False
+    return None
+
+
+def sight_pairs(points: Sequence[Mapping[str, Any]], trace: Trace, count: int = GAMEPLAY_QUERIES) -> list[dict[str, Any]]:
+    """
+    Grapple points (an AGENT_GAMEPLAY file's ``grapple_points``) and eyes to ask Unreal's traversal
+    library about, each seen or hidden from its eye as ``trace`` (the district's) has it: up to
+    ``count`` of each, at most one of each per point, in the points' order. A point's eyes stand
+    ``GAMEPLAY_SIGHT_DISTANCE`` from it on a ring of directions (``GAMEPLAY_SIGHT_AZIMUTHS`` at each
+    of ``GAMEPLAY_SIGHT_ELEVATIONS``), those nearest its normal tried first; an eye is taken only
+    where it, and the eye moved ``GAMEPLAY_SIGHT_JITTER`` along each axis, all see the point or all
+    have it hidden (``_sight``), so that rounding cannot change Unreal's answer.
+
+    :return: Per pair its ``point`` (the grapple point's position), ``eye`` and ``seen``.
+    """
+    directions = [np.array((np.cos(up) * np.cos(around), np.cos(up) * np.sin(around), np.sin(up)))
+                  for up in np.radians(GAMEPLAY_SIGHT_ELEVATIONS)
+                  for around in np.linspace(0.0, 2.0 * np.pi, GAMEPLAY_SIGHT_AZIMUTHS, endpoint=False)]
+    jitters = [np.zeros(3), *(GAMEPLAY_SIGHT_JITTER * np.asarray(axis) for axis in _AXES)]
+    wanted = {True: count, False: count}
+    pairs: list[dict[str, Any]] = []
+    for item in points:
+        if not any(wanted.values()):
+            break
+        position = [float(value) for value in cast(Sequence[float], item["position"])]
+        point = np.asarray(position, dtype=np.float64)
+        normal = np.asarray(item.get("normal") or (0.0, 0.0, 0.0), dtype=np.float64)
+        taken: set[bool] = set()
+        for direction in sorted(directions, key=lambda along: -float(along @ normal)):
+            eye = point + GAMEPLAY_SIGHT_DISTANCE * direction
+            seen = _sight(trace, eye, point)
+            if seen is None or seen in taken or wanted[seen] == 0:
+                continue
+            if any(_sight(trace, eye + jitter, point) is not seen for jitter in jitters[1:]):
+                continue
+            taken.add(seen)
+            wanted[seen] -= 1
+            pairs.append({"point": position, "eye": eye.tolist(), "seen": seen})
+            if all(kind in taken or wanted[kind] == 0 for kind in (True, False)):
+                break
+    return pairs
+
+
+def judge_district(step: gap5.Step, made: Mapping[str, Any]) -> None:
+    """The gameplay case's record (``_GAMEPLAY_MAIN``'s): the district holds markers of every kind
+    (ledges, vaults, grapple points, climbable walls and a tag), the car its wheels, facing +X, and
+    the district was exported with sight pairs of both kinds (a grapple point seen from an eye, one
+    hidden), recorded as ``sight_pairs``."""
+    for key in ("ledges", "vaults", "grapple_points", "climbable", "tags"):
+        _ = step.need(int(made.get(key) or 0) > 0, f"{made.get(key)} {key}: the district needs at least one")
+    _ = step.need(int(made.get("wheels") or 0) == len(GAMEPLAY_CAR[2]),
+                  f"the car has {made.get('wheels')} wheels, not {len(GAMEPLAY_CAR[2])}")
+    _ = step.need(_close(made.get("forward"), (1.0, 0.0, 0.0), 1e-9),
+                  f"the car faces {made.get('forward')} in Unreal, not +X, along which Chaos drives")
+    district = made.get("district")
+    if not step.need(isinstance(district, Mapping), "the district was not exported: no grapple sight to judge"):
+        return
+    pairs = cast(list[Mapping[str, Any]], cast(Mapping[str, Any], district).get("pairs") or [])
+    seen = sum(1 for pair in pairs if pair.get("seen") is True)
+    hidden = sum(1 for pair in pairs if pair.get("seen") is False)
+    step.found["sight_pairs"] = {"seen": seen, "hidden": hidden}
+    _ = step.need(seen > 0, "no grapple point seen from any eye Blender tried: Unreal's sight is not judged")
+    _ = step.need(hidden > 0, "no grapple point hidden from any eye Blender tried: Unreal's sight is not judged")
+
+
+def _judge_sight(step: gap5.Step, sight: Mapping[str, Any], district: Mapping[str, Any]) -> None:
+    """``check_gameplay_import``'s ``sight`` report: the district standing where Blender has it
+    (its bounds, ``GAMEPLAY_DISTRICT_TOLERANCE``) and each sight pair answered as Blender sees it:
+    the grapple point found from a seen pair's eye, nothing from a hidden one's."""
+    pairs = cast(list[Mapping[str, Any]], district.get("pairs") or [])
+    step.found["sight"] = len(pairs)
+    want, got = cast(Mapping[str, Any], district.get("bounds") or {}), cast(Mapping[str, Any], sight.get("bounds") or {})
+    _ = step.need(all(_close(got.get(end), want.get(end), GAMEPLAY_DISTRICT_TOLERANCE) for end in ("min", "max")),
+                  f"the district stands within {got.get('min')}..{got.get('max')} in Unreal, not where Blender has "
+                  f"it, {want.get('min')}..{want.get('max')} (within {GAMEPLAY_DISTRICT_TOLERANCE} cm)")
+    answers = cast(list[object], sight.get("answers") or [])
+    if not step.need(len(answers) == len(pairs), f"{len(answers)} answers to {len(pairs)} sight pairs"):
+        return
+    for index, (pair, answer) in enumerate(zip(pairs, answers, strict=True)):
+        where = f"sight pair {index} (the grapple point at {pair.get('point')}, from {pair.get('eye')})"
+        if pair.get("seen") is True:
+            position = cast(Mapping[str, Any], answer).get("position") if isinstance(answer, Mapping) else None
+            _ = step.need(_close(position, pair.get("point")), f"{where}: Blender sees it, Unreal found {answer}")
+        else:
+            _ = step.need(answer is None, f"{where}: Blender has it hidden, Unreal found {answer}")
+
+
 def _close(found: object, wanted: object, tolerance: float = GAMEPLAY_TOLERANCE) -> bool:
     """Whether ``found`` and ``wanted`` are numbers, or lists of them, of one shape, within ``tolerance``."""
     try:
@@ -1780,7 +1944,8 @@ def _judge_answer(step: gap5.Step, index: int, query: Mapping[str, Any], answer:
 
 
 def judge_gameplay(step: gap5.Step, reports: Sequence[Mapping[str, Any]], markers: Mapping[str, Any],
-                   vehicle: Mapping[str, Any], queries: Sequence[Mapping[str, Any]]) -> None:
+                   vehicle: Mapping[str, Any], queries: Sequence[Mapping[str, Any]],
+                   district: Mapping[str, Any] | None = None) -> None:
     """``check_gameplay_import``'s reports on the gameplay file (``markers``) and the vehicle file
     (``vehicle``), both their JSON: each imported by the plugin's factory as its data asset, holding
     what the file says (the gameplay data's count of each list; the vehicle data's wheels, unit
@@ -1788,7 +1953,9 @@ def judge_gameplay(step: gap5.Step, reports: Sequence[Mapping[str, Any]], marker
     answers it (``GAMEPLAY_TOLERANCE``); the vehicle's movement component set up (``apply_to`` true)
     with a setup per wheel on its bone, in order, each a UAgentVehicleWheel, the file's mass (as a
     float) and its centre of mass override on at the file's (the pawn has no skeletal mesh, so as
-    given). The counts, assets, number of queries and setups recorded."""
+    given); with the ``district`` (the case's record of it), its sight pairs answered in it as
+    Blender sees them (``_judge_sight``). The counts, assets, number of queries, of sight pairs and
+    setups recorded."""
     by_step = {str(report.get("step")): report for report in reports}
     failed = by_step.get("import")
     if failed is not None:
@@ -1831,7 +1998,8 @@ def judge_gameplay(step: gap5.Step, reports: Sequence[Mapping[str, Any]], marker
         _ = step.need(_close(car.get("center_of_mass"), vehicle.get("center_of_mass")),
                       f"the vehicle data's center_of_mass: {car.get('center_of_mass')}, the file's "
                       f"{vehicle.get('center_of_mass')}")
-    missing = [name for name, made in (("queries", gameplay_ok), ("vehicle", vehicle_ok)) if made and name not in by_step]
+    missing = [name for name, made in (("queries", gameplay_ok), ("vehicle", vehicle_ok),
+                                        ("sight", gameplay_ok and district is not None)) if made and name not in by_step]
     _ = step.need(not missing, f"the check reported {sorted(by_step)}: no {' or '.join(missing)}")
     answered = by_step.get("queries")
     if answered is not None:
@@ -1840,6 +2008,9 @@ def judge_gameplay(step: gap5.Step, reports: Sequence[Mapping[str, Any]], marker
         if step.need(len(answers) == len(queries), f"{len(answers)} answers to {len(queries)} queries"):
             for index, (query, answer) in enumerate(zip(queries, answers, strict=True)):
                 _judge_answer(step, index, query, answer, markers)
+    sight = by_step.get("sight")
+    if district is not None and sight is not None:
+        _judge_sight(step, sight, district)
     setup = by_step.get("vehicle")
     if setup is not None:
         setups = cast(list[Mapping[str, Any]], setup.get("setups") or [])
@@ -1887,29 +2058,27 @@ def gameplay_check(out: Path, project: Path) -> list[gap5.Step]:
     made = printed[0]
     step.found.update({key: made.get(key) for key in ("buildings", "ledges", "vaults", "grapple_points", "climbable",
                                                       "tags", "wheels", "forward", "mass", "gameplay", "vehicle")})
-    _ = step.need(int(made["ledges"]) > 0 and int(made["grapple_points"]) > 0 and int(made["tags"]) > 0,
-                  f"{made['ledges']} ledges, {made['grapple_points']} grapple points and {made['tags']} tags: the "
-                  "district needs each")
-    _ = step.need(int(made["wheels"]) == len(GAMEPLAY_CAR[2]), f"the car has {made['wheels']} wheels, not "
-                                                                f"{len(GAMEPLAY_CAR[2])}")
-    _ = step.need(_close(made.get("forward"), (1.0, 0.0, 0.0), 1e-9),
-                  f"the car faces {made.get('forward')} in Unreal, not +X, along which Chaos drives")
+    district = cast(dict[str, Any] | None, made.get("district"))
+    step.found["district"] = None if district is None else district.get("mesh")
+    judge_district(step, made)
     step.end()
     markers = cast(dict[str, Any], json.loads(Path(str(made["gameplay"])).read_text(encoding="utf-8")))
     vehicle = cast(dict[str, Any], json.loads(Path(str(made["vehicle"])).read_text(encoding="utf-8")))
     queries = gameplay_queries(markers)
     asked = folder / "queries.json"
     _ = asked.write_text(json.dumps(queries, indent=1) + "\n", encoding="utf-8")
+    seen = folder / "sight.json"
+    _ = seen.write_text(json.dumps(district, indent=1) + "\n", encoding="utf-8")
     read = gap5.Step("gameplay")
     with gpu.lock("unreal"):
         gym._unload_critic()  # pyright: ignore[reportPrivateUsage]  (as above)
         run = ue.run_script(project_file, TOOLS / "unreal" / "check_gameplay_import.py",
                             args={"gameplay": str(made["gameplay"]), "vehicle": str(made["vehicle"]),
-                                  "queries": str(asked), "folder": GAMEPLAY_FOLDER})
+                                  "queries": str(asked), "sight": str(seen), "folder": GAMEPLAY_FOLDER})
     read.found.update({"log": str(run.log), "returncode": run.returncode})
     _ = read.need(run.returncode == 0, f"Unreal exited with {run.returncode} (log {run.log})")
     reports = cast(list[dict[str, Any]], ue.results(run.log.read_text(encoding="utf-8", errors="replace").splitlines()))
-    judge_gameplay(read, reports, markers, vehicle, queries)
+    judge_gameplay(read, reports, markers, vehicle, queries, district)
     read.end()
     return [*tests, step, read]
 

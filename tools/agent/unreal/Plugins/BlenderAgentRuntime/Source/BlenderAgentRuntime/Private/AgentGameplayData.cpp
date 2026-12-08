@@ -205,7 +205,14 @@ static bool TaggedObject(const FObject& Object, const FString& Where, FAgentTagg
 	{
 		return false;
 	}
+	// As the Agent JSON PCG node reads a rotation: a zero quaternion is refused, any other one
+	// normalised (a quaternion written by hand, or rounded, need not be of length 1).
 	Out.Rotation = FQuat(Rotation[0], Rotation[1], Rotation[2], Rotation[3]);
+	if (Out.Rotation.SizeSquared() < UE_SMALL_NUMBER)
+	{
+		return Fail(OutError, FString::Printf(TEXT("%s.rotation: a zero quaternion is no rotation"), *Where));
+	}
+	Out.Rotation.Normalize();
 	const FObject* Data = nullptr;
 	if (!Object->TryGetObjectField(TEXT("data"), Data))
 	{

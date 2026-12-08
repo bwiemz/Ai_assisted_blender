@@ -18,6 +18,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import urllib.request
 import zlib
@@ -100,16 +101,19 @@ def placement(asset: str, cell: tuple[int, int], x: float) -> dict[str, Any]:
             "transform": {"location": [x, 100.0, 250.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]}}
 
 
-def layout(folder: Path, placements: Sequence[dict[str, Any]] | None = None, **changes: Any) -> Path:
+def layout(folder: Path, placements: Sequence[object] | None = None, **changes: Any) -> Path:
     """An ``AGENT_LAYOUT`` file, as ``agent.export.export_layout`` writes it for UE5: three lamps
     (two in cell 0, 0), a house in cell 0, 0 and a shed in cell 1, 0 by default."""
     placed = list(placements) if placements is not None else [
         placement("Lamp", (0, 0), 100.0), placement("Lamp", (0, 0), 900.0), placement("House", (0, 0), 5000.0),
         placement("Lamp", (1, 0), 13000.0), placement("Shed", (1, 0), 14000.0)]
+    # Malformed placements (for refusals) are written as given, counted in no asset and no cell.
+    whole = [cast(dict[str, Any], item) for item in placed if isinstance(item, dict)]
     assets: dict[str, int] = {}
-    for item in placed:
-        assets[item["asset"]] = assets.get(item["asset"], 0) + 1
-    cells = sorted({tuple(item["cell"]) for item in placed})
+    for item in whole:
+        if isinstance(item.get("asset"), str):
+            assets[item["asset"]] = assets.get(item["asset"], 0) + 1
+    cells = sorted({tuple(item["cell"]) for item in whole if len(item.get("cell", ())) == 2})
     data: dict[str, Any] = {
         "format": "AGENT_LAYOUT", "target": "UE5", "units": {"per_meter": 100.0}, "cell_size": 128.0,
         "assets": assets, "placements": placed,
@@ -135,6 +139,50 @@ def asset(folder: Path, name: str, **changes: Any) -> Path:
     return path
 
 
+def turned(rotation: Sequence[float], axis: Sequence[float], degrees: float) -> list[float]:
+    """``rotation`` (a quaternion, x, y, z, w) turned further by ``degrees`` about ``axis`` (world)."""
+    half = np.radians(degrees) / 2.0
+    ax, ay, az = np.asarray(axis, dtype=np.float64) / np.linalg.norm(axis) * np.sin(half)
+    aw = np.cos(half)
+    bx, by, bz, bw = rotation
+    return [float(aw * bx + ax * bw + ay * bz - az * by), float(aw * by - ax * bz + ay * bw + az * bx),
+            float(aw * bz + ax * by - ay * bx + az * bw), float(aw * bw - ax * bx - ay * by - az * bz)]
+
+
+def arc(start: Sequence[float], end: Sequence[float]) -> list[float]:
+    """The shortest turn taking the direction ``start`` to the direction ``end``, as (x, y, z, w)."""
+    a = np.asarray(start, dtype=np.float64) / np.linalg.norm(start)
+    b = np.asarray(end, dtype=np.float64) / np.linalg.norm(end)
+    if float(a @ b) < -1.0 + 1e-12:  # opposite: half a turn about any axis across them
+        across = np.cross(a, (0.0, 0.0, 1.0) if abs(a[2]) < 0.9 else (1.0, 0.0, 0.0))
+        return [*(across / np.linalg.norm(across)).tolist(), 0.0]
+    quaternion = np.array([*np.cross(a, b), 1.0 + float(a @ b)])
+    return (quaternion / np.linalg.norm(quaternion)).tolist()
+
+
+def read_back(instance: dict[str, Any]) -> dict[str, Any]:
+    """An instance as Unreal reads it back, where its plan puts it: a marker planned by an axis
+    turned by the shortest turn taking X (``x_axis``) or Z (``z_axis``) along it."""
+    if "x_axis" in instance:
+        rotation = arc((1.0, 0.0, 0.0), instance["x_axis"])
+    elif "z_axis" in instance:
+        rotation = arc((0.0, 0.0, 1.0), instance["z_axis"])
+    else:
+        rotation = list(instance["rotation"])
+    return {"location": list(instance["location"]), "rotation": rotation, "scale": list(instance["scale"])}
+
+
+def still(item: dict[str, Any]) -> dict[str, Any]:
+    """``item`` (a placement) with a zero quaternion for its rotation, which is no rotation."""
+    return {**item, "transform": {**item["transform"], "rotation": [0.0, 0.0, 0.0, 0.0]}}
+
+
+def box(locations: Sequence[Sequence[float]], margin: float = 50.0) -> dict[str, list[float]]:
+    """The box around ``locations``, ``margin`` beyond them."""
+    found = np.asarray(locations, dtype=np.float64)
+    return {"min": (found.min(axis=0) - margin).tolist(), "max": (found.max(axis=0) + margin).tolist()}
+
+
 def full_plan(folder: Path) -> dict[str, Any]:
     """A plan with every part: a 505 heightmap, two masks (one to resample), the default layout and
     its three assets."""
@@ -150,13 +198,22 @@ def record(planned: dict[str, Any]) -> dict[str, Any]:
     high = [low[0] + land["extent_cm"][0], low[1] + land["extent_cm"][1], 1000.0]
     layers = {layer["name"]: {"info": True, "mean": layer["mean"]} for layer in planned["layers"]}
     placements = [{"label": actor["label"], "hlod_layer": actor["layer_path"],
-                   "meshes": {path: len(moved) for path, moved in actor["meshes"].items()}}
+                   "meshes": {path: len(moved) for path, moved in actor["meshes"].items()},
+                   "transforms": {path: [read_back(item) for item in moved] for path, moved in actor["meshes"].items()},
+                   "bounds": box([item["location"] for moved in actor["meshes"].values() for item in moved]),
+                   "mobility": ["STATIC"]}
                   for actor in planned["actors"]]
     paths = [layer["path"] for layer in planned["hlod_layers"]]
     setups: dict[str, Any] = {"ok": True, "errors": [], "hash": "WorldPartitionRuntimeHashSet",
               "partitions": [{"name": "MainGrid", "setups": [{"name": "HLOD0", "layers": paths},
                                                              {"name": "None", "layers": []}]}]}
-    hlods = [{"label": f"{layer['name']}/District_MainGrid_L0_X0_Y0_Z0", "folder": f"HLOD/{layer['name']}"}
+    # An HLOD actor per layer around its layer's placements: one merged mesh, or an instance each.
+    hlods = [{"label": f"{layer['name']}/District_MainGrid_L0_X0_Y0_Z0", "folder": f"HLOD/{layer['name']}",
+              "bounds": box([item["location"] for actor in planned["actors"] if actor["layer_path"] == layer["path"]
+                             for moved in actor["meshes"].values() for item in moved], 60.0),
+              "loaded": True, "meshes": 1,
+              "instances": sum(len(moved) for actor in planned["actors"] if actor["layer_path"] == layer["path"]
+                               for moved in actor["meshes"].values()) if layer["type"] == "INSTANCING" else 1}
              for layer in planned["hlod_layers"]]
     return {"made": {"map": planned["map"], "errors": [], "setups": setups, "imported": len(planned["assets"])},
             "hlods": {"returncode": 0, "errors": [], "seconds": 200.0},
@@ -242,6 +299,26 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([Path(item["script"]).name for item in planned["assets"]],
                          ["import_House.py", "import_Lamp.py", "import_Shed.py"])
 
+    def test_rotations_normalised(self) -> None:
+        """A placement's rotation is planned normalised, as the Agent JSON node and Unreal take it."""
+        folder = scratch(self)
+        lamp = placement("Lamp", (0, 0), 100.0)
+        lamp["transform"]["rotation"] = [0.0, 0.0, 3.0, 4.0]
+        planned = world.plan(heightmap(folder), layout=layout(folder, [lamp]))
+        moved = planned["actors"][0]["meshes"]["/Game/Lamp/SM_Lamp"][0]
+        np.testing.assert_allclose(moved["rotation"], [0.0, 0.0, 0.6, 0.8])
+
+    def test_many_placements_in_one_pass(self) -> None:
+        """Planning counts each asset's placements in one pass: 50000 placements of seven assets in
+        well under the seconds a scan per placement takes (D102)."""
+        folder = scratch(self)
+        placed = [placement(f"Asset{index % 7}", (0, 0), float(index)) for index in range(50000)]
+        lay, land = layout(folder, placed), heightmap(folder)
+        started = time.perf_counter()
+        planned = world.plan(land, layout=lay)
+        self.assertLess(time.perf_counter() - started, 3.0)
+        self.assertEqual(planned["placements"], 50000)
+
     def test_own_hlod_layer_names(self) -> None:
         folder = scratch(self)
         planned = world.plan(heightmap(folder), layout=layout(folder), hlod_layers=("Far", "Baked"))
@@ -284,6 +361,11 @@ class PlanTest(unittest.TestCase):
             (lambda: world.plan(good, layout=layout(folder / "e", [])), ValueError, "placements"),
             (lambda: world.plan(good, layout=layout(folder / "x", [placement("Lamp", (5, 5), 0.0)], cells=[])),
              ValueError, "cell"),
+            (lambda: world.plan(good, layout=layout(folder / "o", [5])), ValueError, r"placements\[0\]: expected an object"),
+            (lambda: world.plan(good, layout=layout(folder / "n", [{**placement("Lamp", (0, 0), 0.0), "asset": 5}])),
+             ValueError, r"placements\[0\]\.asset"),
+            (lambda: world.plan(good, layout=layout(folder / "z", [still(placement("Lamp", (0, 0), 0.0))])),
+             ValueError, "zero quaternion"),
             (lambda: world.plan(good, layout=lay, hlod_layers=("One",)), ValueError, "hlod_layers"),
             (lambda: world.plan(good, layout=lay, hlod_layers=("Same", "Same")), ValueError, "hlod_layers"),
             (lambda: world.plan(good, layout=lay, hlod_layers=("A b", "C")), ValueError, "hlod_layers"),
@@ -315,7 +397,11 @@ class EvaluateTest(unittest.TestCase):
         self.assertIs(report["passed"], True)
         names = [check["name"] for check in report["checks"]]
         self.assertEqual(names, ["made", "hlod_build", "read", "resolution", "extent", "location", "heights", "layers",
-                                 "placements", "assigned", "hlod_setups", "hlod.HL_Instanced", "hlod.HL_Merged"])
+                                 "placements", "assigned", "transforms", "hlod_setups", "hlod.HL_Instanced",
+                                 "hlod.HL_Merged"])
+        by_name = {check["name"]: check for check in report["checks"]}
+        self.assertEqual(by_name["transforms"]["value"], {"unmatched": 0, "first": None})
+        self.assertEqual(by_name["hlod.HL_Merged"]["value"], {"actors": 1, "uncovered": [], "empty": []})
 
     def test_within_tolerance_passes(self) -> None:
         """Extent, location and heights within 1 % pass; layer weights within ``WEIGHT_TOLERANCE``."""
@@ -363,10 +449,33 @@ class EvaluateTest(unittest.TestCase):
         def no_merged(got: dict[str, Any]) -> None:
             got["read"]["hlod_actors"].pop()
 
+        def moved(got: dict[str, Any]) -> None:
+            """One lamp a centimetre from where the layout has it."""
+            got["read"]["placements"][0]["transforms"]["/Game/Lamp/SM_Lamp"][1]["location"][1] += 1.0
+
+        def turned_house(got: dict[str, Any]) -> None:
+            house = got["read"]["placements"][1]["transforms"]["/Game/House/SM_House"][0]
+            house["rotation"] = turned(house["rotation"], (0.0, 0.0, 1.0), 1.0)
+
+        def no_transforms(got: dict[str, Any]) -> None:
+            del got["read"]["placements"][2]["transforms"]
+
+        def empty_merged(got: dict[str, Any]) -> None:
+            """The merged layer's HLOD actor holds no mesh: built, but empty."""
+            got["read"]["hlod_actors"][1].update(meshes=0, instances=0)
+
+        def unloaded(got: dict[str, Any]) -> None:
+            got["read"]["hlod_actors"][1].update(loaded=False, meshes=None, instances=None)
+
+        def short_hlod(got: dict[str, Any]) -> None:
+            """The instancing layer's HLOD actor reaches only the first cell's lamps."""
+            got["read"]["hlod_actors"][0]["bounds"]["max"][0] = 2000.0
+
         cases: list[tuple[Callable[[dict[str, Any]], object], list[str]]] = [
             (lambda got: got["made"]["errors"].append("no landscape"), ["made"]),
             (lambda got: got["made"].update(map=None), ["made"]),
             (lambda got: got["hlods"].update(returncode=1), ["hlod_build"]),
+            (lambda got: got["hlods"]["errors"].append("LogWorldPartition: Error: no HLOD built"), ["hlod_build"]),
             (lambda got: got["read"]["errors"].append("no map"), ["read"]),
             (lambda got: got["read"].update(partitioned=False), ["read"]),
             (lambda got: got["read"]["landscape"].update(resolution=[1009, 505]), ["resolution"]),
@@ -377,10 +486,16 @@ class EvaluateTest(unittest.TestCase):
             (lambda got: got["read"]["landscape"]["layers"]["flow"].update(mean=0.6), ["layers"]),
             (lambda got: got["read"]["landscape"]["layers"]["flow"].update(info=False), ["layers"]),
             (one_less, ["placements"]),
-            (lost_actor, ["placements", "assigned"]),
+            (lost_actor, ["placements", "assigned", "transforms"]),
             (wrong_layer, ["assigned"]),
             (no_setup, ["hlod_setups"]),
             (no_merged, ["hlod.HL_Merged"]),
+            (moved, ["transforms"]),
+            (turned_house, ["transforms"]),
+            (no_transforms, ["transforms"]),
+            (empty_merged, ["hlod.HL_Merged"]),
+            (unloaded, ["hlod.HL_Merged"]),
+            (short_hlod, ["hlod.HL_Instanced"]),
         ]
         for index, (change, names) in enumerate(cases):
             with self.subTest(index=index, names=names):

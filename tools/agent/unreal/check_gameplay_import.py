@@ -13,6 +13,9 @@ inside the editor, with the plugin built and enabled, with these arguments
 - ``vehicle``: an ``AGENT_VEHICLE`` file for UE5 (``agent.vehicle.export_vehicle``), absolute.
 - ``queries``: a JSON file of queries (``validate_gap6_ue.gameplay_queries``): each one's ``kind``
   (``ledge``, ``vault`` or ``grapple``), ``location`` and ``reach`` (cm).
+- ``sight``: a JSON file: the district (``script``, its asset's import script, written by
+  ``agent.export.export_asset``) and its sight ``pairs`` (``validate_gap6_ue.sight_pairs``: each
+  one's ``point`` and ``eye``), or null for none.
 - ``folder``: the content folder the two are imported into (not saved).
 
 Each file is imported by an automated ``AssetImportTask`` naming no factory: the editor picks the
@@ -25,8 +28,12 @@ Reports through ``AGENT_UE {json}`` log lines (``ue.results``):
   ``position``, ``radius``, ``width``), ``forward``, ``mass`` and ``center_of_mass``.
 - ``queries``: per query, in order, what ``unreal.AgentTraversalLibrary`` answered: None, or the
   ledge's or vault's ``object``, ``start`` and ``end``, or the grapple point's ``position``.
-  Grapple points are asked with no world, so every point counts as seen (the plugin's automation
-  test ``BlenderAgent.Gameplay.Query`` traces sight in a world).
+  Grapple points are asked here with no world, so every point counts as seen.
+- ``sight``: the district imported with its own script and stood at the editor level's origin (a
+  Static Mesh Actor), its ``bounds`` there (``min``, ``max``), and per sight pair, in order, what
+  the library answered asked for a grapple point within 1 cm of the pair's point, seen from its
+  eye, with the editor's world as the world context: None, or the grapple point's ``position``.
+  The actor is destroyed after.
 - ``vehicle``: a car spawned in the editor's level, its movement component set up by the vehicle
   data's ``apply_to`` (``applied``), then read back: its wheel setups (each one's ``bone`` and
   wheel ``class``), ``mass``, ``override`` (the centre of mass override's switch) and
@@ -120,6 +127,37 @@ def ask(data, query):
             "end": vector(found.get_editor_property("end"))}
 
 
+def run_import(script):
+    """Run an asset's import script as the editor's console would; its globals."""
+    namespace = {"__file__": script, "__name__": "__agent_import__"}
+    exec(compile(Path(script).read_text(encoding="utf-8"), script, "exec"), namespace)  # noqa: S102 (the export's own script)
+    return namespace
+
+
+def look(data, sight):
+    """The district stood at the origin, its bounds and the library's answer to each sight pair."""
+    namespace = run_import(sight["script"])
+    path = f"{namespace['DESTINATION']}/SM_{namespace['MANIFEST']['name']}"
+    mesh = unreal.load_asset(path)
+    if mesh is None:
+        raise RuntimeError(f"the district's mesh {path} did not import")
+    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    district = actors.spawn_actor_from_object(mesh, unreal.Vector(0.0, 0.0, 0.0))
+    if district is None:
+        raise RuntimeError(f"no actor of {path} spawned")
+    try:
+        world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+        middle, extent = district.get_actor_bounds(False)
+        answers = []
+        for pair in sight["pairs"]:
+            found = unreal.AgentTraversalLibrary.find_grapple_point(
+                world, data, unreal.Vector(*pair["point"]), 1.0, unreal.Vector(*pair["eye"]))
+            answers.append(None if found is None else {"position": vector(found.get_editor_property("position"))})
+        return {"bounds": {"min": vector(middle - extent), "max": vector(middle + extent)}, "answers": answers}
+    finally:
+        actors.destroy_actor(district)
+
+
 def car_class(folder):
     """A Blueprint of WheeledVehiclePawn (abstract in C++) made in ``folder``: its generated class."""
     factory = unreal.BlueprintFactory()
@@ -162,8 +200,11 @@ def main():
     vehicle = imported(argument("vehicle"), folder)
     report(step="imported", gameplay=read_gameplay(gameplay), vehicle=read_vehicle(vehicle))
     queries = json.loads(Path(argument("queries")).read_text(encoding="utf-8"))
+    sight = json.loads(Path(argument("sight")).read_text(encoding="utf-8"))
     if isinstance(gameplay, unreal.AgentGameplayData):
         report(step="queries", answers=[ask(gameplay, query) for query in queries])
+        if sight is not None:
+            report(step="sight", **look(gameplay, sight))
     if isinstance(vehicle, unreal.AgentVehicleData):
         report(step="vehicle", **set_up_vehicle(vehicle, folder))
 

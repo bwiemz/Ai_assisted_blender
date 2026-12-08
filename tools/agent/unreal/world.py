@@ -38,7 +38,8 @@ rendering offscreen) builds the level's HLOD actors, and a last editor run (mode
 level, loads every actor and reads back the landscape, its layers, the placements, the HLOD setups
 and the HLOD actors. A make that fails skips both.
 
-The checks: ``made`` (the level, with no error); ``hlod_build`` (the builder ran to the end);
+The checks: ``made`` (the level, with no error); ``hlod_build`` (the builder ran to the end, its
+log holding no error);
 ``read`` (the level read back, partitioned, with no error); ``resolution`` (the landscape's, the
 heightmap's); ``extent`` (its size, the sidecar's extent within ``TOLERANCE`` of it);
 ``location`` (its lower corner, the sidecar's centre less half its extent, within ``TOLERANCE`` of
@@ -46,9 +47,17 @@ the extent); ``heights`` (its lowest and highest heights, the sidecar's within `
 range); ``layers`` (each mask's layer, with its layer info, its mean weight within
 ``WEIGHT_TOLERANCE`` of the mask's); ``placements`` (every planned actor, no other, each with its
 meshes' instance counts: in all the layout's placement count); ``assigned`` (each actor in its
-planned HLOD layer);
-``hlod_setups`` (both layers in an HLOD setup of the level's main partition); and per HLOD layer
-holding actors, ``hlod.<layer>`` (at least one HLOD actor of it, labelled ``<layer>/<cell>``).
+planned HLOD layer); ``transforms`` (every planned instance held where the layout places it: within
+``PLACE_TOLERANCE`` of its location, ``ANGLE_TOLERANCE`` of its turn and ``SCALE_TOLERANCE`` of its
+scale, in any order); ``hlod_setups`` (both layers in an HLOD setup of the level's main partition);
+and per HLOD layer holding actors, ``hlod.<layer>`` (at least one HLOD actor of it, labelled
+``<layer>/<cell>``; the centre of each placement actor of the layer within one of their bounds; each
+of them loaded, holding a mesh).
+
+A layout is read as Unreal's Agent JSON PCG node reads it (``pcg.py``'s graphs read the same
+files): a placement that is not an object, an asset that is no string, a transform without its
+location, rotation (a quaternion, not zero, planned normalised) and scale, or a cell that is not two
+numbers is refused, naming where it is in the file.
 
 ``build`` holds the GPU (``agent_labels.gpu.lock("unreal")``) for the three runs, first asking the
 critic worker to unload its models, as ``gym.run`` does. Unreal runs as ``ue.run_script`` runs it:
@@ -60,6 +69,7 @@ Distances are in Unreal's centimetres.
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
@@ -67,6 +77,7 @@ import shutil
 import struct
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -81,8 +92,9 @@ import roundtrip  # beside this file
 import ue  # beside this file
 from agent_labels import gpu  # scripts/modules
 
-__all__ = ("EDIT_LAYER", "HLOD_BUILDER", "HLOD_COMMANDLET", "LAYOUTS", "MAX_COMPONENTS", "PROXY_GRID", "TEMPLATE",
-           "TOLERANCE", "WEIGHT_TOLERANCE", "WORLD_FILE", "WORLD_FOLDER", "WORLD_FORMAT", "build", "evaluate", "plan")
+__all__ = ("ANGLE_TOLERANCE", "EDIT_LAYER", "HLOD_BUILDER", "HLOD_COMMANDLET", "LAYOUTS", "MAX_COMPONENTS",
+           "PLACE_TOLERANCE", "PROXY_GRID", "SCALE_TOLERANCE", "TEMPLATE", "TOLERANCE", "WEIGHT_TOLERANCE", "WORLD_FILE",
+           "WORLD_FOLDER", "WORLD_FORMAT", "build", "evaluate", "plan")
 
 #: Where the levels go: ``<WORLD_FOLDER>/<name>/<name>``, with their HLOD layers and layer infos.
 WORLD_FOLDER = "/Game/World"
@@ -96,6 +108,12 @@ WORLD_FILE = "world.json"
 TOLERANCE = 0.01
 #: How far a layer's mean weight may be from its mask's (0..1).
 WEIGHT_TOLERANCE = 0.05
+#: How far (cm) an instance Unreal holds may be from where the plan puts it.
+PLACE_TOLERANCE = 0.1
+#: How far (degrees) an instance's turn, or the axis a marker turns along, may be from the plan's.
+ANGLE_TOLERANCE = 0.1
+#: How far an instance's scale may be from the plan's, as a fraction (of at least 1).
+SCALE_TOLERANCE = 1e-3
 #: The most components a side of a World Partition landscape made by ``LandscapeEditorSubsystem``.
 MAX_COMPONENTS = 16
 #: Components a side per landscape streaming proxy.
@@ -113,6 +131,14 @@ _LAYOUT_FORMAT = "AGENT_LAYOUT"
 _MANIFEST_FORMAT = "agent.export/1"
 _NAME = re.compile(r"^[A-Za-z0-9_]+$")
 _PNG = b"\x89PNG\r\n\x1a\n"
+#: A quaternion whose squared length is under this is no rotation (Unreal's UE_SMALL_NUMBER).
+_ZERO_TURN = 1e-8
+#: The side (cm) of the cells instances are matched in: more than ``PLACE_TOLERANCE``.
+_MATCH_CELL = 1.0
+#: How far (cm) a placement actor's centre may lie outside its HLOD actor's bounds.
+_COVER_SLACK = 1.0
+#: No turn.
+_IDENTITY = (0.0, 0.0, 0.0, 1.0)
 
 
 def _check(name: str, value: object, limit: object, passed: bool) -> dict[str, Any]:
@@ -137,6 +163,147 @@ def _numbers(value: object, count: int) -> list[float] | None:
     """``value`` as ``count`` finite numbers, or None."""
     found = [_number(item) for item in _list(value)]
     return [item for item in found if item is not None] if len(found) == count and None not in found else None
+
+
+class _Reader:
+    """
+    A file's values read as Unreal's Agent JSON PCG node reads them (``PCGAgentJsonSettings.cpp``):
+    one validation for both sides, so that a file the tools take the node takes too. A bad value is
+    a ValueError naming the argument, the file and where in it (as ``placements[3].transform``), in
+    the node's words.
+    """
+
+    def __init__(self, argument: str, path: Path) -> None:
+        self.argument: str = argument
+        self.path: Path = path
+
+    def fail(self, where: str, message: str) -> ValueError:
+        """The error for a bad value at ``where``."""
+        return ValueError(f"{self.argument}: {self.path.name}: {where}: {message}")
+
+    def list(self, data: Mapping[str, Any], key: str, *, required: bool) -> list[Any]:
+        """``data``'s list ``key`` (absent: empty, unless ``required``)."""
+        if key not in data and not required:
+            return []
+        value = data.get(key)
+        if not isinstance(value, list):
+            raise self.fail(key, "expected a list")
+        return cast(list[Any], value)
+
+    def object(self, value: object, where: str) -> Mapping[str, Any]:
+        if not isinstance(value, Mapping):
+            raise self.fail(where, "expected an object")
+        return cast(Mapping[str, Any], value)
+
+    def string(self, item: Mapping[str, Any], key: str, where: str) -> str:
+        value = item.get(key)
+        if not isinstance(value, str):
+            raise self.fail(f"{where}.{key}", "expected a string")
+        return value
+
+    def number(self, item: Mapping[str, Any], key: str, where: str) -> float:
+        value = _number(item.get(key))
+        if value is None:
+            raise self.fail(f"{where}.{key}", "expected a finite number")
+        return value
+
+    def numbers(self, value: object, count: int, where: str) -> list[float]:
+        found = _numbers(value, count)
+        if found is None:
+            raise self.fail(where, f"expected {count} numbers")
+        return found
+
+    def vector(self, item: Mapping[str, Any], key: str, where: str) -> list[float]:
+        return self.numbers(item.get(key), 3, f"{where}.{key}")
+
+    def rotation(self, item: Mapping[str, Any], key: str, where: str) -> list[float]:
+        """A quaternion written (x, y, z, w), normalised; a zero one is refused."""
+        found = self.numbers(item.get(key), 4, f"{where}.{key}")
+        size = sum(value * value for value in found)
+        if size < _ZERO_TURN:
+            raise self.fail(f"{where}.{key}", "a zero quaternion is no rotation")
+        return [value / math.sqrt(size) for value in found]
+
+    def transform(self, item: Mapping[str, Any], where: str) -> dict[str, list[float]]:
+        """``item``'s transform: its ``location``, normalised ``rotation`` and ``scale``."""
+        here = f"{where}.transform"
+        moved = self.object(item.get("transform"), here)
+        return {"location": self.vector(moved, "location", here), "rotation": self.rotation(moved, "rotation", here),
+                "scale": self.vector(moved, "scale", here)}
+
+
+def _unit(values: Sequence[float] | None) -> list[float] | None:
+    """``values`` scaled to length 1, or None for none or no length."""
+    if values is None:
+        return None
+    size = math.sqrt(sum(value * value for value in values))
+    return None if size == 0.0 else [value / size for value in values]
+
+
+def _turn(rotation: Sequence[float], vector: Sequence[float]) -> list[float]:
+    """``vector`` turned by the unit quaternion ``rotation`` (x, y, z, w)."""
+    x, y, z, w = rotation
+    tx, ty, tz = 2.0 * (y * vector[2] - z * vector[1]), 2.0 * (z * vector[0] - x * vector[2]), 2.0 * (x * vector[1] - y * vector[0])
+    return [vector[0] + w * tx + y * tz - z * ty, vector[1] + w * ty + z * tx - x * tz,
+            vector[2] + w * tz + x * ty - y * tx]
+
+
+def _degrees(a: Sequence[float], b: Sequence[float]) -> float:
+    """The angle (degrees) between unit vectors ``a`` and ``b``."""
+    return math.degrees(math.acos(max(-1.0, min(1.0, sum(p * q for p, q in zip(a, b, strict=True))))))
+
+
+def _fits(want: Mapping[str, Any], got: Mapping[str, Any]) -> bool:
+    """Whether an instance Unreal read back (``got``: its ``location``, ``rotation`` and ``scale``)
+    is where the plan puts one (``want``: its ``location``, ``scale`` and ``rotation``, or the axis a
+    marker turns X or Z along, ``x_axis`` or ``z_axis``), within the tolerances."""
+    place, at = _numbers(want.get("location"), 3), _numbers(got.get("location"), 3)
+    if place is None or at is None or math.dist(place, at) > PLACE_TOLERANCE:
+        return False
+    scale, sized = _numbers(want.get("scale"), 3), _numbers(got.get("scale"), 3)
+    if scale is None or sized is None or any(abs(a - b) > SCALE_TOLERANCE * max(1.0, abs(a))
+                                             for a, b in zip(scale, sized, strict=True)):
+        return False
+    turn = _unit(_numbers(got.get("rotation"), 4))
+    if turn is None:
+        return False
+    if "rotation" in want:
+        planned = _unit(_numbers(want.get("rotation"), 4))
+        if planned is None:
+            return False
+        dot = min(1.0, abs(sum(p * q for p, q in zip(planned, turn, strict=True))))
+        return math.degrees(2.0 * math.acos(dot)) <= ANGLE_TOLERANCE
+    for key, axis in (("x_axis", (1.0, 0.0, 0.0)), ("z_axis", (0.0, 0.0, 1.0))):
+        if key in want:
+            along = _unit(_numbers(want.get(key), 3))
+            return along is not None and _degrees(along, _turn(turn, axis)) <= ANGLE_TOLERANCE
+    return False
+
+
+def _unmatched(wanted: Sequence[object], found: Sequence[object]) -> list[Mapping[str, Any]]:
+    """The planned instances (``wanted``) no instance Unreal read back (``found``) fits
+    (``_fits``), each read-back instance fitting one at most: in any order, matched within cells of
+    ``_MATCH_CELL`` (one pass, not a scan per instance)."""
+    def cell(at: Sequence[float]) -> tuple[int, ...]:
+        return tuple(math.floor(value / _MATCH_CELL) for value in at)
+
+    cells: dict[tuple[int, ...], list[int]] = {}
+    for index, item in enumerate(found):
+        at = _numbers(_mapping(item).get("location"), 3)
+        if at is not None:
+            cells.setdefault(cell(at), []).append(index)
+    used: set[int] = set()
+    left: list[Mapping[str, Any]] = []
+    for item in map(_mapping, wanted):
+        at = _numbers(item.get("location"), 3)
+        near = [] if at is None else [index for step in itertools.product((-1, 0, 1), repeat=3)
+                                      for index in cells.get(tuple(c + d for c, d in zip(cell(at), step, strict=True)), ())]
+        match = next((index for index in near if index not in used and _fits(item, _mapping(found[index]))), None)
+        if match is None:
+            left.append(item)
+        else:
+            used.add(match)
+    return left
 
 
 # --------------------------------------------------------------------------------------------
@@ -280,15 +447,6 @@ def _layers(masks: object, resolution: list[int], folder: str) -> list[dict[str,
     return layers
 
 
-def _transform(value: object, where: str) -> dict[str, list[float]]:
-    moved = _mapping(value)
-    parts = {key: _numbers(moved.get(key), count) for key, count in (("location", 3), ("rotation", 4), ("scale", 3))}
-    if any(part is None for part in parts.values()):
-        raise ValueError(f"layout: {where}'s transform must have a location (3 numbers), rotation (a quaternion, 4) "
-                         "and scale (3)")
-    return cast(dict[str, list[float]], parts)
-
-
 def _placements(value: object, name: str, hlod: Sequence[Mapping[str, Any]]) -> tuple[Path, list[dict[str, Any]], int]:
     """The layout's actors (per cell and HLOD layer) and its placement count."""
     path, data = _load(value, "layout")
@@ -296,7 +454,9 @@ def _placements(value: object, name: str, hlod: Sequence[Mapping[str, Any]]) -> 
         raise ValueError(f"layout: {path} is no {_LAYOUT_FORMAT} file (agent.export.export_layout)")
     if data.get("target") != "UE5":
         raise ValueError(f"layout: {path} places for {data.get('target')!r}, not UE5")
-    placements = [_mapping(item) for item in _list(data.get("placements"))]
+    read = _Reader("layout", path)
+    placements = [read.object(item, f"placements[{index}]")
+                  for index, item in enumerate(read.list(data, "placements", required=True))]
     if not placements:
         raise ValueError(f"layout: {path} has no placements")
     content = _mapping(data.get("content"))
@@ -305,11 +465,11 @@ def _placements(value: object, name: str, hlod: Sequence[Mapping[str, Any]]) -> 
         origin = _numbers(cell.get("origin"), 3)
         if origin is not None:
             origins[tuple(int(v) for v in _list(cell.get("cell")) if isinstance(v, int))] = origin
-    assets = [str(item.get("asset")) for item in placements]
+    assets = [read.string(item, "asset", f"placements[{index}]") for index, item in enumerate(placements)]
     missing = sorted({asset for asset in assets if not isinstance(content.get(asset), str)})
     if missing:
         raise ValueError(f"layout: {path}'s content names no static mesh for {', '.join(missing)}")
-    counts = {asset: assets.count(asset) for asset in assets}
+    counts = Counter(assets)  # one pass, not a count per placement
     groups: dict[tuple[tuple[int, ...], int], dict[str, list[dict[str, list[float]]]]] = {}
     for index, item in enumerate(placements):
         cell = tuple(v for v in _list(item.get("cell")) if isinstance(v, int) and not isinstance(v, bool))
@@ -317,8 +477,7 @@ def _placements(value: object, name: str, hlod: Sequence[Mapping[str, Any]]) -> 
             raise ValueError(f"layout: placement {index}'s cell {item.get('cell')!r} is not among its cells")
         layer = 0 if counts[assets[index]] > 1 else 1
         mesh = str(content[assets[index]])
-        groups.setdefault((cell, layer), {}).setdefault(mesh, []).append(_transform(item.get("transform"),
-                                                                                    f"placement {index}"))
+        groups.setdefault((cell, layer), {}).setdefault(mesh, []).append(read.transform(item, f"placements[{index}]"))
     actors: list[dict[str, Any]] = []
     for (cell, layer), meshes in sorted(groups.items()):
         short = str(hlod[layer]["name"]).removeprefix("HL_")
@@ -445,8 +604,23 @@ def _placement_checks(read: Mapping[str, Any], planned: Mapping[str, Any]) -> li
         == {mesh: len(_list(moved)) for mesh, moved in _mapping(actor.get("meshes")).items()} for actor in actors)
     wrong = [str(actor.get("label")) for actor in actors
              if _mapping(found.get(str(actor.get("label")))).get("hlod_layer") != actor.get("layer_path")]
+    unmatched: list[dict[str, Any]] = []
+    for actor in actors:
+        moved = _mapping(_mapping(found.get(str(actor.get("label")))).get("transforms"))
+        for mesh, wanted in _mapping(actor.get("meshes")).items():
+            unmatched += [{"actor": actor.get("label"), "mesh": mesh, **item}
+                          for item in _unmatched(_list(wanted), _list(moved.get(mesh)))]
     return [_check("placements", total, planned.get("placements"), have and same and total == planned.get("placements")),
-            _check("assigned", wrong, [], have and not wrong)]
+            _check("assigned", wrong, [], have and not wrong),
+            _check("transforms", {"unmatched": len(unmatched), "first": unmatched[0] if unmatched else None},
+                   {"unmatched": 0}, have and not unmatched)]
+
+
+def _box(value: object) -> tuple[list[float], list[float]] | None:
+    """A readback's ``bounds`` (``min`` and ``max``), or None."""
+    bounds = _mapping(value)
+    low, high = _numbers(bounds.get("min"), 3), _numbers(bounds.get("max"), 3)
+    return None if low is None or high is None else (low, high)
 
 
 def _hlod_checks(read: Mapping[str, Any], planned: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -457,12 +631,29 @@ def _hlod_checks(read: Mapping[str, Any], planned: Mapping[str, Any]) -> list[di
     layers = [_mapping(layer) for layer in _list(planned.get("hlod_layers"))]
     missing = [str(layer.get("path")) for layer in layers if layer.get("path") not in held]
     checks = [_check("hlod_setups", missing, [], setups.get("ok") is True and not missing)]
-    labels = [str(_mapping(actor).get("label")) for actor in _list(read.get("hlod_actors"))]
+    hlods = [_mapping(actor) for actor in _list(read.get("hlod_actors"))]
+    placed = [_mapping(item) for item in _list(read.get("placements"))]
     used = {_mapping(actor).get("hlod_layer") for actor in _list(planned.get("actors"))}
     for layer in layers:
-        if layer.get("name") in used:
-            count = sum(label.startswith(f"{layer.get('name')}/") for label in labels)
-            checks.append(_check(f"hlod.{layer.get('name')}", count, 1, count >= 1))
+        if layer.get("name") not in used:
+            continue
+        mine = [hlod for hlod in hlods if str(hlod.get("label")).startswith(f"{layer.get('name')}/")]
+        boxes = [box for box in (_box(hlod.get("bounds")) for hlod in mine) if box is not None]
+        uncovered: list[str] = []
+        for item in placed:
+            if item.get("hlod_layer") != layer.get("path"):
+                continue
+            box = _box(item.get("bounds"))
+            centre = None if box is None else [(a + b) / 2.0 for a, b in zip(*box, strict=True)]
+            if centre is None or not any(all(low[i] - _COVER_SLACK <= centre[i] <= high[i] + _COVER_SLACK
+                                              for i in range(3)) for low, high in boxes):
+                uncovered.append(str(item.get("label")))
+        empty = [str(hlod.get("label")) for hlod in mine
+                 if hlod.get("loaded") is not True or isinstance(hlod.get("meshes"), bool)
+                 or not isinstance(hlod.get("meshes"), int) or int(hlod.get("meshes") or 0) < 1]
+        checks.append(_check(f"hlod.{layer.get('name')}", {"actors": len(mine), "uncovered": uncovered, "empty": empty},
+                             {"actors": "at least 1", "uncovered": [], "empty": []},
+                             bool(mine) and not uncovered and not empty))
     return checks
 
 
@@ -470,13 +661,18 @@ def evaluate(record: Mapping[str, Any], planned: Mapping[str, Any]) -> dict[str,
     """
     The record of a ``build`` run (``made`` and ``read``, ``world_ue.py``'s, and ``hlods``, the
     HLOD builder's ``returncode``, ``errors`` and ``seconds``) of a level ``plan`` planned, judged
-    (module notes): ``passed`` and ``checks``. Needs neither Unreal nor Blender.
+    (module notes): ``passed`` and ``checks``. Needs neither Unreal nor Blender. ``transforms``'
+    value is the count of planned instances ``unmatched`` and the ``first`` of them (its actor, mesh
+    and planned transform); an ``hlod.<layer>`` check's, its HLOD ``actors``, the placement actors
+    they leave ``uncovered`` and those of them ``empty`` (not loaded, or holding no mesh).
     """
     made, hlods, read = (_mapping(record.get(key)) for key in ("made", "hlods", "read"))
     made_errors = _list(made.get("errors"))
+    built_errors = _list(hlods.get("errors"))
     checks = [_check("made", made_errors or made.get("map"), planned.get("map"),
                      made.get("map") == planned.get("map") and not made_errors),
-              _check("hlod_build", hlods.get("returncode"), 0, bool(hlods) and hlods.get("returncode") == 0)]
+              _check("hlod_build", built_errors or hlods.get("returncode"), "exit code 0, with no error",
+                     bool(hlods) and hlods.get("returncode") == 0 and not built_errors)]
     read_errors = _list(read.get("errors"))
     checks.append(_check("read", read_errors or read.get("partitioned"), "a partitioned level, with no error",
                          bool(read) and not read_errors and read.get("partitioned") is True))

@@ -758,18 +758,25 @@ def export_points(points: npt.ArrayLike, filepath: str, *, target: str = "UE5",
     :param target: ``UE5``, ``UNITY`` or ``GODOT``.
     :param attributes: Values by attribute name (letters, digits and ``_``, not starting with a
         digit): each N numbers or N strings. Unreal's node gives every point a ``Kind``
-        (``"point"`` unless the attributes name one), which its graphs filter on.
+        (``"point"`` unless the attributes name one, which must then be strings), which its
+        graphs filter on.
     :return: What was written.
     :raises TypeError: For ``attributes`` that is not a mapping, or an attribute's values that
         are not a list.
-    :raises ValueError: For points that are not N x 3 finite numbers, a bad target or file path,
-        a bad attribute name, or an attribute with the wrong number or kind of values.
+    :raises ValueError: For points that are not N x 3 finite numbers (numbers written as text
+        are refused, as Unreal's node refuses them; no points is an empty list or 0 x 3), a bad
+        target or file path, a bad attribute name, an attribute with the wrong number or kind of
+        values, or a ``Kind`` of numbers.
     """
     try:
-        array = np.asarray(points, dtype=np.float64)
+        given = np.asarray(points)
     except (TypeError, ValueError) as error:
         raise ValueError(f"points must be N x 3 numbers, not {shown(points)}") from error
-    if array.size == 0:
+    if given.dtype.kind not in "iuf":
+        # Text, even text of numbers, and booleans are refused: the node reads numbers only.
+        raise ValueError(f"points must be N x 3 numbers, not {shown(points)}")
+    array = given.astype(np.float64)
+    if array.ndim == 1 and array.size == 0:
         array = array.reshape(0, 3)
     if array.ndim != 2 or array.shape[1] != 3:
         raise ValueError(f"points must be N x 3 numbers, not shape {array.shape}")
@@ -792,6 +799,9 @@ def export_points(points: npt.ArrayLike, filepath: str, *, target: str = "UE5",
             if not isinstance(cast(object, name), str) or not _ATTRIBUTE_NAME.fullmatch(name):
                 raise ValueError(f"attribute name {name!r} must be letters, digits and _, not starting with a digit")
             columns[name] = _column(name, values, count)
+    kinds = columns.get("Kind")
+    if kinds and not isinstance(kinds[0], str):
+        raise ValueError("attribute Kind must be strings (Unreal's Agent JSON node filters on Kind)")
     result: dict[str, Any] = {
         "format": POINTS_FORMAT, "target": target,
         "units": {"per_meter": float(EXPORT_SETTINGS[target]["per_meter"])},

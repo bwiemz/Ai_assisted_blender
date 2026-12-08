@@ -17,9 +17,13 @@ and ``AGENT_UE_ARG_MODE``:
 - ``read``: open the level, load every actor and read it back. Record: ``map``, ``errors``,
   ``partitioned``, ``landscape`` (``resolution``, ``bounds``, ``heights``: ``min`` and ``max``,
   and ``layers``: per target layer ``info`` (its layer info is in the level's folder) and
-  ``mean``), ``placements`` (each placement actor's ``label``, ``hlod_layer`` and ``meshes``:
-  instances per mesh package), ``setups`` (``read_hlod_setups``'s) and ``hlod_actors`` (each
-  HLOD actor's ``label`` and ``folder``).
+  ``mean``), ``placements`` (each placement actor's ``label``, ``hlod_layer``, ``meshes``:
+  instances per mesh package, ``transforms``: per mesh package each instance's world ``location``,
+  ``rotation``, a quaternion x, y, z, w, and ``scale``, ``mobility`` and ``bounds``: ``min`` and
+  ``max``), ``setups`` (``read_hlod_setups``'s) and ``hlod_actors`` (each HLOD actor's ``label``,
+  ``folder`` and ``bounds``, from its descriptor; ``loaded``, and what the loaded actor holds:
+  ``meshes``, its static mesh components showing a mesh, and ``instances``, an instanced
+  component's instances or 1 for each other).
 
 The steps run on editor ticks: a level is deleted a few seconds after the editor starts, and
 made again on a later tick. The record is written once, at the end, also after an error.
@@ -237,6 +241,20 @@ def vector(value):
     return [value.x, value.y, value.z]
 
 
+def placed(component, index):
+    """An instance's world transform: ``location``, ``rotation`` (x, y, z, w) and ``scale``."""
+    moved = component.get_instance_transform(index, True)
+    turn = moved.rotation
+    return {"location": vector(moved.translation), "rotation": [turn.x, turn.y, turn.z, turn.w],
+            "scale": vector(moved.scale3d)}
+
+
+def bounds(actor):
+    """An actor's bounds, all its components': ``min`` and ``max``."""
+    origin, extent = actor.get_actor_bounds(False)
+    return {"min": vector(origin - extent), "max": vector(origin + extent)}
+
+
 def read_landscape():
     lands = unreal.get_editor_subsystem(unreal.LandscapeEditorSubsystem)
     found = list(lands.get_landscapes())
@@ -264,25 +282,51 @@ def read_placements():
         components = actor.get_components_by_class(unreal.HierarchicalInstancedStaticMeshComponent)
         if actor.get_class().get_name() != "Actor" or not components or not label.startswith(f"{SPEC['name']}_"):
             continue
-        meshes = {}
+        meshes, transforms = {}, {}
         mobility = set()
         for component in components:
             mesh = component.get_editor_property("static_mesh")
             key = package(mesh.get_path_name()) if mesh is not None else "None"
             meshes[key] = meshes.get(key, 0) + component.get_instance_count()
+            transforms.setdefault(key, []).extend(placed(component, index)
+                                                  for index in range(component.get_instance_count()))
             mobility.add(str(component.get_editor_property("mobility").name))
         layer = actor.get_editor_property("hlod_layer")
         found.append({"label": label, "hlod_layer": layer.get_path_name() if layer is not None else None,
-                      "meshes": meshes, "mobility": sorted(mobility)})
+                      "meshes": meshes, "transforms": transforms, "mobility": sorted(mobility),
+                      "bounds": bounds(actor)})
     record["placements"] = sorted(found, key=lambda item: item["label"])
+
+
+def held(actor):
+    """What an HLOD actor holds: its static mesh components showing a mesh, and their instances (an
+    instanced component's, else 1 each)."""
+    meshes = instances = 0
+    for component in actor.get_components_by_class(unreal.StaticMeshComponent):
+        if component.get_editor_property("static_mesh") is None:
+            continue
+        meshes += 1
+        instances += (component.get_instance_count()
+                      if isinstance(component, unreal.InstancedStaticMeshComponent) else 1)
+    return meshes, instances
 
 
 def read_hlods():
     record["setups"] = json.loads(unreal.AgentWorldLibrary.read_hlod_setups(editor_world()))
-    record["hlod_actors"] = sorted(({"label": str(desc.get_editor_property("label")),
-                                     "folder": str(desc.get_editor_property("folder_path"))}
-                                    for desc in descs() if class_of(desc) == "WorldPartitionHLOD"),
-                                   key=lambda item: item["label"])
+    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    loaded = {actor.get_actor_label(): actor for actor in actors.get_all_level_actors()
+              if actor.get_class().get_name() == "WorldPartitionHLOD"}
+    found = []
+    for desc in descs():
+        if class_of(desc) != "WorldPartitionHLOD":
+            continue
+        label, box = str(desc.get_editor_property("label")), desc.get_editor_property("bounds")
+        actor = loaded.get(label)
+        meshes, instances = held(actor) if actor is not None else (None, None)
+        found.append({"label": label, "folder": str(desc.get_editor_property("folder_path")),
+                      "bounds": {"min": vector(box.min), "max": vector(box.max)}, "loaded": actor is not None,
+                      "meshes": meshes, "instances": instances})
+    record["hlod_actors"] = sorted(found, key=lambda item: item["label"])
 
 
 # --------------------------------------------------------------------------------------------

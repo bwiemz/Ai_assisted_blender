@@ -115,6 +115,8 @@ bool FAgentGameplayImportTest::RunTest(const FString& Parameters)
 		{Changed(*this, TEXT("\"data\": {"), TEXT("\"data\": [], \"was\": {")), TEXT("tags[0].data")},
 		{Changed(*this, TEXT("0.7071067811865476, 0.7071067811865476]"), TEXT("0.7071067811865476]")),
 			TEXT("tags[0].rotation")},
+		{Changed(*this, TEXT("[0.0, 0.0, 0.7071067811865476, 0.7071067811865476]"), TEXT("[0.0, 0.0, 0.0, 0.0]")),
+			TEXT("tags[0].rotation: a zero quaternion")},
 		{Changed(*this, TEXT("\"climbable\": ["), TEXT("\"climbing\": [")), TEXT("climbable")},
 		{TEXT("[1, 2]"), TEXT("not a JSON object")},
 	};
@@ -131,6 +133,19 @@ bool FAgentGameplayImportTest::RunTest(const FString& Parameters)
 	}
 	TestNull(TEXT("the factory makes nothing of a bad file"), Imported(Factory, UAgentGameplayData::StaticClass(),
 		Refused[3].Key));
+
+	// A tag's rotation is kept normalised, as the Agent JSON node takes it (D116).
+	FAgentGameplayContents Scaled;
+	FString ScaledError;
+	if (TestTrue(TEXT("reads a tag turned by a quaternion of length 2"), UAgentGameplayData::ParseJson(
+			Changed(*this, TEXT("[0.0, 0.0, 0.7071067811865476, 0.7071067811865476]"), TEXT("[0.0, 0.0, 1.4142135623730951, 1.4142135623730951]")),
+			Scaled, ScaledError))
+		&& TestEqual(TEXT("one tag"), Scaled.Tagged.Num(), 1))
+	{
+		TestTrue(TEXT("its rotation normalised"), Scaled.Tagged[0].Rotation.Equals(
+			FQuat(0.0, 0.0, 0.7071067811865476, 0.7071067811865476), 1e-9));
+		TestTrue(TEXT("of length 1"), Scaled.Tagged[0].Rotation.IsNormalized());
+	}
 	return true;
 }
 

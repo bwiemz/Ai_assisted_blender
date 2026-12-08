@@ -1001,6 +1001,9 @@ the layout's "content" names, where that asset's own import script (beside its m
 by Blender's agent.export.export_asset) puts it: import the assets first. Written by Blender's
 agent.export.layout.export_layout. Run it in the Unreal Editor (Python Editor Script Plugin
 enabled): py "<this file>". Run again, it places them again: delete the earlier actors first.
+
+The actors and their components are Static, as level geometry is: the HLOD builder merges only
+Static components, and a Static component cannot sit under the Movable root a spawned actor has.
 """
 
 import unreal
@@ -1018,6 +1021,7 @@ def _component(subsystem, root, mesh):
     if not library.is_handle_valid(handle):
         raise RuntimeError("%s: no component added for %s (%s)" % (NAME, mesh.get_name(), reason))
     component = library.get_object(library.get_data(handle))
+    component.set_mobility(unreal.ComponentMobility.STATIC)  # its root was made Static first
     component.set_static_mesh(mesh)
     return component
 
@@ -1049,9 +1053,10 @@ def main():
         origin = unreal.Vector(*origins[cell])
         actor = actors.spawn_actor_from_class(unreal.Actor, origin)
         actor.set_actor_label("%s_%d_%d" % (NAME, cell[0], cell[1]))
+        actor.root_component.set_mobility(unreal.ComponentMobility.STATIC)
         root = subsystem.k2_gather_subobject_data_for_instance(actor)[0]
         components = {asset: _component(subsystem, root, meshes[asset]) for asset in sorted(cells[cell])}
-        actor.set_actor_location(origin, False, False)  # the first component became its root
+        actor.set_actor_location(origin, False, False)  # its root at the cell's corner
         for asset, component in components.items():
             component.add_instances(cells[cell][asset], False, True)  # world-space transforms
             placed += len(cells[cell][asset])

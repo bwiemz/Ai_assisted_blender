@@ -16,9 +16,11 @@ wait until each has generated, or the plan's ``timeout`` has passed; count each 
 per static mesh; save the level and graphs.
 
 Record: ``map`` (None unless all of it was done), ``errors``, ``imported`` and ``graphs``: per
-graph name its ``generated``, ``meshes`` (instances per mesh package), ``seconds`` (from the start
-of the generation until it was seen done; None if it never was) and ``brush`` (its volume's brush
-bounds: ``origin`` and ``extent``). The record is written once, at the end, also after an error.
+graph name its ``generated``, ``meshes`` (instances per mesh package), ``transforms`` (per mesh
+package each instance's world ``location``, ``rotation``, a quaternion x, y, z, w, and ``scale``),
+``seconds`` (from the start of the generation until it was seen done; None if it never was) and
+``brush`` (its volume's brush bounds: ``origin`` and ``extent``). The record is written once, at the
+end, also after an error.
 """
 
 import json
@@ -53,6 +55,14 @@ def package(path):
 
 def vector(value):
     return [value.x, value.y, value.z]
+
+
+def placed(component, index):
+    """An instance's world transform: ``location``, ``rotation`` (x, y, z, w) and ``scale``."""
+    moved = component.get_instance_transform(index, True)
+    turn = moved.rotation
+    return {"location": vector(moved.translation), "rotation": [turn.x, turn.y, turn.z, turn.w],
+            "scale": vector(moved.scale3d)}
 
 
 def delete_old():
@@ -192,14 +202,17 @@ def generated():
 
 def count():
     for name, (volume, component) in state["volumes"].items():
-        meshes = {}
+        meshes, transforms = {}, {}
         for instanced in volume.get_components_by_class(unreal.InstancedStaticMeshComponent):
             mesh = instanced.get_editor_property("static_mesh")
             key = package(mesh.get_path_name()) if mesh is not None else "None"
             meshes[key] = meshes.get(key, 0) + instanced.get_instance_count()
+            transforms.setdefault(key, []).extend(placed(instanced, index)
+                                                  for index in range(instanced.get_instance_count()))
         brush = volume.get_component_by_class(unreal.BrushComponent)
         bounds = unreal.SystemLibrary.get_component_bounds(brush) if brush is not None else None
-        record["graphs"][name] = {"generated": done(component), "meshes": meshes, "seconds": state["done"].get(name),
+        record["graphs"][name] = {"generated": done(component), "meshes": meshes, "transforms": transforms,
+                                  "seconds": state["done"].get(name),
                                   "brush": {"origin": vector(bounds[0]), "extent": vector(bounds[1])} if bounds else None}
         say(f"{name}: {meshes}")
 

@@ -16,6 +16,7 @@ import json
 import re
 import tempfile
 import unittest
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -28,6 +29,10 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     ANIM_ACTION,
     ANIM_CHECKS,
     GAMEPLAY_KINDS,
+    GAMEPLAY_QUERIES,
+    GAMEPLAY_SIGHT_JITTER,
+    GAMEPLAY_SIGHT_MARGIN,
+    GAMEPLAY_SIGHT_SLACK,
     GAMEPLAY_STANDOFF,
     HAIR_MOTION,
     LIGHTING_JUDGED,
@@ -44,6 +49,7 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     gameplay_queries,
     judge_anim,
     judge_cloth,
+    judge_district,
     judge_fx,
     judge_gameplay,
     judge_lighting,
@@ -56,6 +62,7 @@ from validate_gap6_ue import (  # pyright: ignore[reportImplicitRelativeImport] 
     judge_ragdoll,
     judge_smear,
     judge_world,
+    sight_pairs,
     ue,  # pyright: ignore[reportPrivateLocalImportUsage] (as anim)
 )
 
@@ -808,11 +815,159 @@ class GameplayQueriesTest(unittest.TestCase):
         self.assertIsNone(vaults[0]["nearest"])
 
 
+#: The district's export and its sight pairs, as the Blender side prints them: a grapple point seen
+#: from one eye, another hidden from its eye.
+DISTRICT: dict[str, Any] = {
+    "script": "/out/gameplay/district/import_District.py", "mesh": "/Game/District/SM_District",
+    "bounds": {"min": [-100.0, -200.0, 0.0], "max": [900.0, 800.0, 1500.0]},
+    "pairs": [{"point": [500.0, 0.0, 600.0], "eye": [500.0, -2000.0, 0.0], "seen": True},
+              {"point": [500.0, 400.0, 600.0], "eye": [2500.0, 400.0, 600.0], "seen": False}]}
+
+#: ``check_gameplay_import``'s sight report on ``DISTRICT``, all as Blender sees it.
+SIGHT: dict[str, Any] = {"step": "sight", "bounds": DISTRICT["bounds"], "answers": [{"position": [500.0, 0.0, 600.0]},
+                                                                                   None]}
+
+
+def district_made(**changes: Any) -> dict[str, Any]:
+    """The gameplay case's printed record: the district's markers, the car and the district's sight
+    pairs (``changes`` replacing some)."""
+    made: dict[str, Any] = {"gameplay": "/out/gameplay/gameplay/district_gameplay.json",
+                            "vehicle": "/out/gameplay/vehicle/car_vehicle.json", "buildings": 66, "ledges": 1469,
+                            "vaults": 1119, "grapple_points": 16, "climbable": 44, "tags": 1, "wheels": 4,
+                            "forward": [1.0, 0.0, 0.0], "mass": 1405.4, "district": copy.deepcopy(DISTRICT)}
+    made.update(changes)
+    return made
+
+
+class DistrictTest(unittest.TestCase):
+    def test_passes(self) -> None:
+        step = Step("export")
+        judge_district(step, district_made())
+        self.assertEqual(step.problems, [])
+        self.assertEqual(step.found["sight_pairs"], {"seen": 1, "hidden": 1})
+
+    def test_every_marker_kind_is_needed(self) -> None:
+        """The district must hold ledges, vaults, grapple points, climbable walls and a tag (D117)."""
+        for key in ("ledges", "vaults", "grapple_points", "climbable", "tags"):
+            with self.subTest(key=key):
+                step = Step("export")
+                judge_district(step, district_made(**{key: 0}))
+                self.assertEqual(len(step.problems), 1, step.problems)
+                self.assertIn(f"0 {key}", step.problems[0])
+
+    def test_the_car(self) -> None:
+        step = Step("export")
+        judge_district(step, district_made(wheels=3, forward=[0.0, 1.0, 0.0]))
+        self.assertEqual(len(step.problems), 2, step.problems)
+        self.assertIn("3 wheels", step.problems[0])
+        self.assertIn("+X", step.problems[1])
+
+    def test_sight_pairs_of_both_kinds_are_needed(self) -> None:
+        """Grapple sight is judged on the district only with an eye that sees a point and one that
+        does not."""
+        for kept, words in ((0, "no grapple point hidden"), (1, "no grapple point seen")):
+            with self.subTest(words=words):
+                district = {**DISTRICT, "pairs": [DISTRICT["pairs"][kept]]}
+                step = Step("export")
+                judge_district(step, district_made(district=district))
+                self.assertEqual(len(step.problems), 1, step.problems)
+                self.assertIn(words, step.problems[0])
+        step = Step("export")
+        judge_district(step, district_made(district=None))
+        self.assertEqual(len(step.problems), 1, step.problems)
+        self.assertIn("district", step.problems[0])
+
+
+def boxes_cast(boxes: Sequence[tuple[Sequence[float], Sequence[float]]]) -> Callable[
+        [Sequence[float], Sequence[float], float], tuple[float, bool] | None]:
+    """A ray caster over solid boxes (each its lowest and highest corner): the nearest face a ray
+    meets within ``distance``, and whether it meets it from inside (a back face)."""
+    def cast(origin: Sequence[float], direction: Sequence[float], distance: float) -> tuple[float, bool] | None:
+        best: tuple[float, bool] | None = None
+        start, along = np.asarray(origin, dtype=np.float64), np.asarray(direction, dtype=np.float64)
+        for low, high in boxes:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                near = (np.asarray(low) - start) / along
+                far = (np.asarray(high) - start) / along
+            enter = float(np.max(np.where(np.isnan(np.minimum(near, far)), -np.inf, np.minimum(near, far))))
+            leave = float(np.min(np.where(np.isnan(np.maximum(near, far)), np.inf, np.maximum(near, far))))
+            if leave < max(enter, 0.0):
+                continue
+            hit, back = (enter, False) if enter >= 0.0 else (leave, True)
+            if hit <= distance and (best is None or hit < best[0]):
+                best = (hit, back)
+        return best
+    return cast
+
+
+class SightPairsTest(unittest.TestCase):
+    #: A building 10 m a side and a tall wall 9 to 11 m west of it.
+    BUILDING: tuple[tuple[float, ...], tuple[float, ...]] = ((0.0, 0.0, 0.0), (1000.0, 1000.0, 1000.0))
+    WALL: tuple[tuple[float, ...], tuple[float, ...]] = ((-1100.0, -2000.0, -2000.0), (-900.0, 3000.0, 4000.0))
+
+    def test_pairs_agree_with_the_world(self) -> None:
+        """Each pair's eye is outside every solid, and the point is seen from it (nothing in the way
+        until within the library's slack of it) or hidden (a front face well before it), the same
+        from every eye ``GAMEPLAY_SIGHT_JITTER`` away; at most one of each per point, at most
+        ``GAMEPLAY_QUERIES`` of each in all, at least one of each here."""
+        cast = boxes_cast([self.BUILDING, self.WALL])
+        points = [{"position": [1000.0, 500.0, 1000.0], "normal": [0.7071, 0.0, 0.7071], "visible_from": 1},
+                  {"position": [0.0, 500.0, 1000.0], "normal": [-0.7071, 0.0, 0.7071], "visible_from": 1},
+                  {"position": [500.0, 1000.0, 1000.0], "normal": [0.0, 0.7071, 0.7071], "visible_from": 1},
+                  {"position": [500.0, 0.0, 1000.0], "normal": [0.0, -0.7071, 0.7071], "visible_from": 1}]
+        pairs = sight_pairs(points, cast)
+        seen = [pair for pair in pairs if pair["seen"]]
+        hidden = [pair for pair in pairs if not pair["seen"]]
+        self.assertTrue(1 <= len(seen) <= GAMEPLAY_QUERIES, pairs)
+        self.assertTrue(1 <= len(hidden) <= GAMEPLAY_QUERIES, pairs)
+        for kind in (seen, hidden):
+            at = [tuple(pair["point"]) for pair in kind]
+            self.assertEqual(len(at), len(set(at)), "two pairs of a kind at one point")
+        axes = [np.eye(3)[axis] * sign for axis in range(3) for sign in (1.0, -1.0)]
+        for pair in pairs:
+            point = np.asarray(pair["point"], dtype=np.float64)
+            self.assertIn(pair["point"], [item["position"] for item in points])
+            for offset in [np.zeros(3), *(GAMEPLAY_SIGHT_JITTER * axis for axis in axes)]:
+                eye = np.asarray(pair["eye"], dtype=np.float64) + offset
+                for axis in axes:  # outside: no ray from it meets a solid from inside
+                    hit = cast(eye.tolist(), axis.tolist(), 1e7)
+                    self.assertFalse(hit is not None and hit[1], f"{pair}: the eye is inside a solid")
+                distance = float(np.linalg.norm(point - eye))
+                hit = cast(eye.tolist(), ((point - eye) / distance).tolist(), distance)
+                if pair["seen"]:
+                    self.assertTrue(hit is None or hit[0] >= distance - GAMEPLAY_SIGHT_SLACK, (pair, hit))
+                else:
+                    self.assertTrue(hit is not None and not hit[1] and hit[0] <= distance - GAMEPLAY_SIGHT_MARGIN,
+                                    (pair, hit))
+
+    def test_no_points_no_pairs(self) -> None:
+        self.assertEqual(sight_pairs([], boxes_cast([self.BUILDING])), [])
+
+
 class GameplayTest(unittest.TestCase):
-    def judged(self, reports: list[dict[str, Any]]) -> Step:
+    def judged(self, reports: list[dict[str, Any]], district: dict[str, Any] | None = None) -> Step:
         step = Step("gameplay")
-        judge_gameplay(step, reports, GAMEPLAY_FILE, VEHICLE_FILE, gameplay_queries(GAMEPLAY_FILE))
+        judge_gameplay(step, reports, GAMEPLAY_FILE, VEHICLE_FILE, gameplay_queries(GAMEPLAY_FILE), district)
         return step
+
+    def test_sight_on_the_district(self) -> None:
+        """With the district given, Unreal's traversal library must answer each sight pair as Blender
+        sees it, in the level where the district's mesh stands where Blender has it (D117)."""
+        step = self.judged(gameplay_reports(sight=SIGHT), DISTRICT)
+        self.assertEqual(step.problems, [])
+        self.assertEqual(step.found["sight"], 2)
+        cases: list[tuple[dict[str, Any] | None, str]] = [
+            ({**SIGHT, "answers": [None, None]}, "sight pair 0"),
+            ({**SIGHT, "answers": [SIGHT["answers"][0], {"position": [500.0, 400.0, 600.0]}]}, "sight pair 1"),
+            ({**SIGHT, "answers": [SIGHT["answers"][0]]}, "1 answers to 2 sight pairs"),
+            ({**SIGHT, "bounds": {"min": [-100.0, -200.0, 0.0], "max": [900.0, 805.0, 1500.0]}}, "the district stands"),
+            (None, "no sight"),
+        ]
+        for report, words in cases:
+            with self.subTest(words=words):
+                step = self.judged(gameplay_reports(sight=report), DISTRICT)
+                self.assertEqual(len(step.problems), 1, step.problems)
+                self.assertIn(words, step.problems[0])
 
     def test_passes(self) -> None:
         """Both files imported by the plugin's factories holding what they say, every query answered

@@ -18,10 +18,11 @@ Reports through ``AGENT_UE {json}`` log lines (``ue.results``):
 
 - ``assets``: per asset script, its static mesh's package path, whether it loads, and each texture
   of its manifest with whether the texture asset is in its destination.
-- ``layout``: each actor labelled ``<name>_*``: its label, location and, per Hierarchical Instanced
-  Static Mesh component, its mesh's package path, its instance count and, for ``probe_mesh``, where each
-  instance puts the probe in the world (``MathLibrary.transform_location`` of the instance's
-  world transform: Unreal's own reading of the rotation).
+- ``layout``: each actor labelled ``<name>_*``: its label, location, its root's ``mobility``
+  (``STATIC``, ``STATIONARY`` or ``MOVABLE``; None without a root) and, per Hierarchical Instanced
+  Static Mesh component, its mesh's package path, its instance count, its ``mobility`` and, for
+  ``probe_mesh``, where each instance puts the probe in the world (``MathLibrary.transform_location``
+  of the instance's world transform: Unreal's own reading of the rotation).
 
 The editor quits when it is done (``-ExecutePythonScript``'s runner quits once the script returns,
 with exit code 1 when it raised).
@@ -68,6 +69,11 @@ def read_asset(namespace):
             "textures": textures}
 
 
+def mobility(component):
+    """``component``'s mobility by name (``STATIC``, ``STATIONARY`` or ``MOVABLE``); None for no component."""
+    return None if component is None else component.get_editor_property("mobility").name
+
+
 def read_layout(name, probe, probe_mesh):
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
     found = []
@@ -79,13 +85,14 @@ def read_layout(name, probe, probe_mesh):
         for component in actor.get_components_by_class(unreal.HierarchicalInstancedStaticMeshComponent):
             mesh = component.get_editor_property("static_mesh")
             path = mesh.get_path_name().split(".")[0] if mesh is not None else None  # its package
-            entry = {"mesh": path, "count": component.get_instance_count()}
+            entry = {"mesh": path, "count": component.get_instance_count(), "mobility": mobility(component)}
             if path == probe_mesh:
                 entry["probes"] = [
                     vector(unreal.MathLibrary.transform_location(component.get_instance_transform(i, True), probe))
                     for i in range(entry["count"])]
             components.append(entry)
-        found.append({"label": label, "location": vector(actor.get_actor_location()), "components": components})
+        found.append({"label": label, "location": vector(actor.get_actor_location()),
+                      "mobility": mobility(actor.root_component), "components": components})
     return sorted(found, key=lambda actor: actor["label"])
 
 

@@ -11,7 +11,9 @@ with Unreal stubbed, with no Unreal or Blender::
     python3 tools/agent/unreal/test_pcg.py
 """
 
+import copy
 import json
+import math
 import os
 import sys
 import unittest
@@ -21,11 +23,14 @@ from pathlib import Path
 from typing import Any, cast, override
 from unittest import mock
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gym
 import pcg
 import ue
+import world
 from agent_labels import gpu  # gym puts scripts/modules on the path
 from test_world import (
     asset,
@@ -35,7 +40,9 @@ from test_world import (
     no_critic,
     no_network,
     placement,
+    read_back,
     scratch,
+    turned,
 )
 
 CUBE, SPHERE = "/Engine/BasicShapes/Cube", "/Engine/BasicShapes/Sphere"
@@ -92,9 +99,12 @@ def full_plan(folder: Path) -> dict[str, Any]:
 
 
 def record(planned: dict[str, Any]) -> dict[str, Any]:
-    """What ``pcg_ue.py`` would give back for ``planned`` done right."""
+    """What ``pcg_ue.py`` would give back for ``planned`` done right: each instance where its plan
+    puts it (a marker turned by the shortest turn taking X, or Z, along its axis)."""
     return {"map": planned["map"], "errors": [], "imported": len(planned["assets"]),
-            "graphs": {graph["name"]: {"generated": True, "meshes": dict(graph["expected"]), "seconds": 1.5}
+            "graphs": {graph["name"]: {"generated": True, "meshes": dict(graph["expected"]), "seconds": 1.5,
+                                       "transforms": {mesh: [read_back(instance) for instance in instances]
+                                                      for mesh, instances in graph["instances"].items()}}
                        for graph in planned["graphs"]}}
 
 
@@ -171,6 +181,50 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([branch["kind"] for branch in more["branches"]], ["grapple", "ledge", "tag", "vault"])
         self.assertEqual((more["count"], more["expected"]), (7, {CUBE: 3, CYLINDER: 1, SPHERE: 3}))
 
+    def test_instances_where_the_node_puts_its_points(self) -> None:
+        """Each graph plans its instances' transforms as the Agent JSON node makes its points: a
+        placement's own (its rotation normalised), a scattered point's position (no turn, scale 1),
+        a ledge or vault at its middle turned X along it, a grapple point turned Z along its normal,
+        a climbable wall at its box's centre and a tag's own (its rotation normalised)."""
+        folder = scratch(self)
+        lamp = placement("Lamp", (0, 0), 100.0)
+        lamp["transform"] = {**lamp["transform"], "rotation": [0.0, 0.0, 2.0, 2.0], "scale": [2.0, 2.0, 3.0]}
+        graph = pcg.plan(layout=layout(folder / "one", [lamp]))["graphs"][0]
+        self.assertEqual(list(graph["instances"]), ["/Game/Lamp/SM_Lamp"])
+        made = graph["instances"]["/Game/Lamp/SM_Lamp"]
+        self.assertEqual(len(made), 1)
+        self.assertEqual((made[0]["location"], made[0]["scale"]), ([100.0, 100.0, 250.0], [2.0, 2.0, 3.0]))
+        np.testing.assert_allclose(made[0]["rotation"], [0.0, 0.0, math.sqrt(0.5), math.sqrt(0.5)])
+        points = pcg.plan(points=points_file(folder))["graphs"][0]["instances"]
+        self.assertEqual(sorted(points), [CONE, CYLINDER])
+        self.assertEqual(points[CYLINDER], [  # the props: points 1 and 4
+            {"location": [250.0, -100.0, 50.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+            {"location": [1000.0, -400.0, 50.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]}])
+        self.assertEqual(len(points[CONE]), 4)
+        tag: dict[str, Any] = {"object": "Spawn", "kind": "spawn", "data": {}, "location": [5.0, 6.0, 7.0],
+               "rotation": [0.0, 0.0, 0.0, 2.0], "scale": [1.0, 2.0, 1.0]}
+        markers = pcg.plan(gameplay=gameplay_file(folder, tags=[tag]),
+                           meshes={"vault": CYLINDER, "climbable": CONE, "tag": "/Game/Debug/SM_Tag"})
+        found = markers["graphs"][0]["instances"]
+        self.assertEqual(found[CUBE], [{"location": [100.0, 0.0, 300.0], "x_axis": [1.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0]},
+                                       {"location": [500.0, 0.0, 300.0], "x_axis": [1.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0]}])
+        self.assertEqual(found[SPHERE][1], {"location": [600.0, 1000.0, 900.0], "z_axis": [0.0, 0.0, 1.0],
+                                            "scale": [1.0, 1.0, 1.0]})
+        self.assertEqual(found[CYLINDER], [{"location": [50.0, 500.0, 90.0], "x_axis": [1.0, 0.0, 0.0],
+                                            "scale": [1.0, 1.0, 1.0]}])
+        self.assertEqual(found[CONE], [{"location": [200.0, 10.0, 150.0], "rotation": [0.0, 0.0, 0.0, 1.0],
+                                        "scale": [1.0, 1.0, 1.0]}])
+        self.assertEqual(found["/Game/Debug/SM_Tag"], [{"location": [5.0, 6.0, 7.0], "rotation": [0.0, 0.0, 0.0, 1.0],
+                                                        "scale": [1.0, 2.0, 1.0]}])
+        # A ledge of no length is not turned; a grapple point with no normal neither.
+        still = pcg.plan(gameplay=gameplay_file(
+            folder / "still", ledges=[{"object": "Post", "start": [1.0, 2.0, 3.0], "end": [1.0, 2.0, 3.0],
+                                       "normal": [0.0, -1.0, 0.0]}],
+            grapple_points=[{"position": [0.0, 0.0, 900.0], "normal": [0.0, 0.0, 0.0], "visible_from": 1}]))
+        found = still["graphs"][0]["instances"]
+        self.assertEqual(found[CUBE][0]["rotation"], [0.0, 0.0, 0.0, 1.0])
+        self.assertEqual(found[SPHERE][0]["rotation"], [0.0, 0.0, 0.0, 1.0])
+
     def test_every_graph_and_the_assets(self) -> None:
         folder = scratch(self)
         planned = full_plan(folder)
@@ -221,7 +275,35 @@ class PlanTest(unittest.TestCase):
             ({"gameplay": bad(gameplay_file, target="UNITY")}, ValueError, "UE5"),
             ({"gameplay": bad(gameplay_file, ledge_count=0, grapple_count=0)}, ValueError, "ledge"),
             ({"gameplay": bad(gameplay_file, ledges=[{"start": [0.0, 0.0, 0.0], "end": [1.0]}])}, ValueError, "ledges"),
+            # What the Agent JSON node refuses, plan refuses: naming where, as the node does.
+            ({"layout": bad(layout, placements=[5])}, ValueError, r"placements\[0\]: expected an object"),
+            ({"layout": bad(layout, placements=[{**lamp, "asset": 5}])}, ValueError, r"placements\[0\]\.asset"),
+            ({"layout": bad(layout, placements=[{**lamp, "transform": {**lamp["transform"], "rotation": [0.0] * 4}}])},
+             ValueError, "zero quaternion"),
+            ({"layout": bad(layout, placements=[{**lamp, "cell": [0]}])}, ValueError, r"placements\[0\]\.cell"),
+            ({"points": bad(points_file, None, points={"x": 1})}, ValueError, "points: expected a list"),
+            ({"points": bad(points_file, None, attributes=None)}, ValueError, "attributes"),
+            ({"points": bad(points_file, None, attributes={"1st": [1.0, 2.0, 3.0]})}, ValueError, "1st"),
+            ({"points": bad(points_file, None, attributes={"Mixed": ["a", 1.0, "b"]})}, ValueError, r"Mixed\[1\]"),
+            ({"points": bad(points_file, None, attributes={"Mixed": [1.0, "a", 2.0]})}, ValueError, r"Mixed\[1\]"),
+            ({"points": bad(points_file, None, attributes={"Lit": [True, False, True]})}, ValueError, r"Lit\[0\]"),
+            ({"gameplay": bad(gameplay_file, ledges={"object": "Wall"})}, ValueError, "ledges: expected a list"),
+            ({"gameplay": bad(gameplay_file, vaults=[{"object": "Crate", "start": [0.0, 0.0, 0.0],
+                                                      "end": [1.0, 0.0, 0.0], "normal": [0.0, 1.0, 0.0],
+                                                      "height": 1.0}])}, ValueError, r"vaults\[0\]\.depth"),
+            ({"gameplay": bad(gameplay_file, grapple_points=[{"position": [0.0, 0.0, 0.0],
+                                                              "normal": [0.0, 0.0, 1.0]}])},
+             ValueError, r"grapple_points\[0\]\.visible_from"),
+            ({"gameplay": bad(gameplay_file, climbable=[{"object": "Wall", "faces": "4", "min": [0.0, 0.0, 0.0],
+                                                         "max": [1.0, 1.0, 1.0]}])}, ValueError, r"climbable\[0\]\.faces"),
+            ({"gameplay": bad(gameplay_file, tags=[{"object": "Spawn", "kind": 1, "location": [0.0, 0.0, 0.0],
+                                                    "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]}])},
+             ValueError, r"tags\[0\]\.kind"),
+            ({"gameplay": bad(gameplay_file, tags=[{"object": "Spawn", "kind": "spawn", "location": [0.0, 0.0, 0.0],
+                                                    "rotation": [0.0, 0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0]}])},
+             ValueError, r"tags\[0\]\.rotation: a zero quaternion"),
             ({"meshes": ["Cube"]}, TypeError, "meshes"),
+            ({"meshes": {"prop": CUBE + "\n"}}, ValueError, "meshes"),
             ({"meshes": {"prop": "Cube"}}, ValueError, "meshes"),
             ({"meshes": {"prop": "/Engine/BasicShapes/Cube.Cube"}}, ValueError, "meshes"),
             ({"meshes": {"": CUBE}}, ValueError, "meshes"),
@@ -233,9 +315,8 @@ class PlanTest(unittest.TestCase):
         ]
         for change, error, words in cases:
             arguments: dict[str, Any] = {"points": good, **change}
-            with self.subTest(change=change), self.assertRaises(error) as caught:
+            with self.subTest(change=change), self.assertRaisesRegex(error, words):
                 _ = pcg.plan(**arguments)
-            self.assertIn(words, str(caught.exception), change)
 
 
 class EvaluateTest(unittest.TestCase):
@@ -251,7 +332,9 @@ class EvaluateTest(unittest.TestCase):
         report = pcg.evaluate(record(self.planned), self.planned)
         self.assertIs(report["passed"], True, failed(report))
         self.assertEqual([check["name"] for check in report["checks"]],
-                         ["made", "graph.layout", "graph.points", "graph.gameplay"])
+                         ["made", "graph.layout", "transforms.layout", "graph.points", "transforms.points",
+                          "graph.gameplay", "transforms.gameplay"])
+        self.assertEqual(report["checks"][2]["value"], {"unmatched": 0, "first": None})
         layout_check = report["checks"][1]
         self.assertEqual(layout_check["limit"], self.planned["graphs"][0]["expected"])
         self.assertEqual(layout_check["value"], {"generated": True, "meshes": self.planned["graphs"][0]["expected"]})
@@ -266,8 +349,21 @@ class EvaluateTest(unittest.TestCase):
             (lambda got: got["graphs"][names[1]].update(meshes={CONE: 4, CYLINDER: 1}), ["graph.points"]),
             (lambda got: got["graphs"][names[2]].update(meshes={**cube_and_sphere, CONE: 1}), ["graph.gameplay"]),
             (lambda got: got["graphs"][names[2]].update(meshes={CUBE: 2}), ["graph.gameplay"]),
-            (lambda got: got["graphs"].pop(names[1]), ["graph.points"]),
-            (lambda got: got.update(graphs=None), ["graph.layout", "graph.points", "graph.gameplay"]),
+            (lambda got: got["graphs"].pop(names[1]), ["graph.points", "transforms.points"]),
+            (lambda got: got.update(graphs=None), ["graph.layout", "transforms.layout", "graph.points",
+                                                   "transforms.points", "graph.gameplay", "transforms.gameplay"]),
+            (lambda got: got["graphs"][names[1]]["transforms"][CONE][2]["location"].__setitem__(0, 751.0),
+             ["transforms.points"]),
+            (lambda got: got["graphs"][names[0]]["transforms"]["/Game/Lamp/SM_Lamp"][1].update(
+                rotation=turned([0.0, 0.0, 0.0, 1.0], (0.0, 0.0, 1.0), 1.0)), ["transforms.layout"]),
+            (lambda got: got["graphs"][names[0]]["transforms"]["/Game/House/SM_House"][0].update(
+                scale=[1.0, 1.0, 1.01]), ["transforms.layout"]),
+            (lambda got: got["graphs"][names[2]]["transforms"][CUBE][0].update(
+                rotation=turned([0.0, 0.0, 0.0, 1.0], (0.0, 0.0, 1.0), 5.0)), ["transforms.gameplay"]),
+            (lambda got: got["graphs"][names[2]]["transforms"][SPHERE][0].update(
+                rotation=turned([0.0, 0.0, 0.0, 1.0], (1.0, 0.0, 0.0), 5.0)), ["transforms.gameplay"]),
+            (lambda got: got["graphs"][names[2]].pop("transforms"), ["transforms.gameplay"]),
+            (lambda got: got["graphs"][names[1]]["transforms"][CONE].pop(), ["transforms.points"]),
         ]
         for change, expected in faults:
             got = json.loads(json.dumps(record(self.planned)))
@@ -276,6 +372,24 @@ class EvaluateTest(unittest.TestCase):
                 report = pcg.evaluate(got, self.planned)
                 self.assertIs(report["passed"], False)
                 self.assertEqual(failed(report), expected)
+
+    def test_transforms_within_tolerance_pass(self) -> None:
+        """An instance within ``world.PLACE_TOLERANCE`` and ``world.ANGLE_TOLERANCE`` of its plan
+        passes, in any order; a quaternion and its negative are one turn; a marker turned about its
+        own axis (the node's choice of roll) is where it should be."""
+        got = copy.deepcopy(record(self.planned))
+        names = [graph["name"] for graph in self.planned["graphs"]]
+        lamps = got["graphs"][names[0]]["transforms"]["/Game/Lamp/SM_Lamp"]
+        lamps.reverse()
+        lamps[0]["location"][2] += world.PLACE_TOLERANCE / 2.0
+        lamps[1]["rotation"] = [-value for value in turned(lamps[1]["rotation"], (0.0, 0.0, 1.0),
+                                                            world.ANGLE_TOLERANCE / 2.0)]
+        ledge = got["graphs"][names[2]]["transforms"][CUBE][0]
+        ledge["rotation"] = turned(ledge["rotation"], (1.0, 0.0, 0.0), 90.0)
+        grapple = got["graphs"][names[2]]["transforms"][SPHERE][0]
+        grapple["rotation"] = turned(grapple["rotation"], (0.0, 0.0, 1.0), 30.0)
+        report = pcg.evaluate(got, self.planned)
+        self.assertEqual(failed(report), [])
 
     def test_nothing_made_fails_everything(self) -> None:
         report = pcg.evaluate({"map": None, "errors": ["Unreal wrote nothing back"]}, self.planned)
@@ -416,7 +530,8 @@ class BuildRunTest(unittest.TestCase):
         planned = full_plan(folder)
         found, _calls = self._run(folder, planned, write=False)
         self.assertIs(found["passed"], False)
-        self.assertEqual(failed(found), ["made", "graph.layout", "graph.points", "graph.gameplay"])
+        self.assertEqual(failed(found), ["made", "graph.layout", "transforms.layout", "graph.points", "transforms.points",
+                                         "graph.gameplay", "transforms.gameplay"])
         self.assertIn("Python stopped", str(found["checks"][0]["value"]))
         self.assertTrue((folder / "pcg" / "District" / pcg.PCG_FILE).is_file())
 

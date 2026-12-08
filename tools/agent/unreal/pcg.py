@@ -37,7 +37,15 @@ graphs are saved.
 
 The checks: ``made`` (the level, with no error) and per graph ``graph.<kind>`` (generated, within
 ``GENERATE_TIMEOUT``, with as many instances of each mesh as the file has points of the kinds that
-spawn it: in all, the graph's ``count``).
+spawn it: in all, the graph's ``count``) and ``transforms.<kind>`` (each planned instance held where
+the node puts its point, as ``world`` judges a placement: within ``world.PLACE_TOLERANCE`` of its
+location and ``world.SCALE_TOLERANCE`` of its scale; within ``world.ANGLE_TOLERANCE`` of its turn,
+or for a ledge or vault of the turn taking X along it and for a grapple point of the turn taking Z
+along its normal, the node's choice of roll about them left free).
+
+Each file is read as the Agent JSON node reads it (``PCGAgentJsonSettings.cpp``; ``world`` reads a
+layout the same way), every marker kind of a gameplay file too, spawned or not: a value the node
+refuses is refused here, naming where it is in the file, in the node's words.
 
 ``build`` holds the GPU (``agent_labels.gpu.lock("unreal")``) for the run, first asking the critic
 worker to unload its models, as ``gym.run`` does. Unreal runs as ``ue.run_script`` runs it:
@@ -69,15 +77,18 @@ import roundtrip  # beside this file
 import ue  # beside this file
 from agent_labels import gpu  # scripts/modules
 from world import (  # world.py's own: the same files, the same checks, the same run's readback
+    _IDENTITY,  # pyright: ignore[reportPrivateUsage]
     _assets,  # pyright: ignore[reportPrivateUsage]
     _check,  # pyright: ignore[reportPrivateUsage]
     _list,  # pyright: ignore[reportPrivateUsage]
     _load,  # pyright: ignore[reportPrivateUsage]
     _mapping,  # pyright: ignore[reportPrivateUsage]
     _name,  # pyright: ignore[reportPrivateUsage]
-    _numbers,  # pyright: ignore[reportPrivateUsage]
+    _number,  # pyright: ignore[reportPrivateUsage]
     _readback,  # pyright: ignore[reportPrivateUsage]
-    _transform,  # pyright: ignore[reportPrivateUsage]
+    _Reader,  # pyright: ignore[reportPrivateUsage]
+    _unit,  # pyright: ignore[reportPrivateUsage]
+    _unmatched,  # pyright: ignore[reportPrivateUsage]
 )
 
 __all__ = ("DEFAULT_MESHES", "FALLBACK_MESH", "GENERATE_TIMEOUT", "PCG_FILE", "PCG_FOLDER", "PCG_FORMAT",
@@ -107,13 +118,16 @@ VOLUME_EXTENT = 100.0
 _SOURCES = {"layout": ("AGENT_LAYOUT", "agent.export.export_layout", "Layout"),
             "points": ("AGENT_POINTS", "agent.terrain.export_points", "Points"),
             "gameplay": ("AGENT_GAMEPLAY", "agent.gameplay.export_gameplay", "Gameplay")}
-#: Per gameplay marker kind: its list in the file, and the entries (3 numbers each) whose mean is
-#: where the Agent JSON node puts its point.
-_MARKERS = {"climbable": ("climbable", ("min", "max")), "grapple": ("grapple_points", ("position",)),
-            "ledge": ("ledges", ("start", "end")), "tag": ("tags", ("location",)),
-            "vault": ("vaults", ("start", "end"))}
+#: The gameplay marker kinds, each with its list in the file, in the order the Agent JSON node reads them.
+_MARKERS = {"ledge": "ledges", "vault": "vaults", "grapple": "grapple_points", "climbable": "climbable", "tag": "tags"}
 #: A static mesh's package path, such as ``/Engine/BasicShapes/Cube``.
-_MESH = re.compile(r"^(/[A-Za-z0-9_]+){2,}$")
+_MESH = re.compile(r"(/[A-Za-z0-9_]+){2,}")
+#: A name PCG reads as an attribute: letters, digits and _, not starting with a digit.
+_ATTRIBUTE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+#: A direction no component of which is over this is none (Unreal's FVector::IsNearlyZero).
+_NEARLY_ZERO = 1e-4
+#: An instance's scale where the node gives its point none.
+_UNIT_SCALE = (1.0, 1.0, 1.0)
 
 
 # --------------------------------------------------------------------------------------------
@@ -134,7 +148,7 @@ def _meshes(value: object) -> dict[str, str]:
             raise TypeError(f"meshes: {kind!r}'s mesh must be a string, not {type(mesh).__name__}")
         if not kind:
             raise ValueError("meshes: a kind must not be empty")
-        if not _MESH.match(mesh):
+        if not _MESH.fullmatch(mesh):
             raise ValueError(f"meshes: {kind!r}'s mesh must be a static mesh's package path, such as "
                              f"{FALLBACK_MESH}, not {mesh!r}")
         found[kind] = mesh
@@ -168,75 +182,153 @@ def _expected(branches: Sequence[Mapping[str, Any]], counts: Mapping[str, int]) 
     return dict(sorted(found.items()))
 
 
+def _instances(branches: Sequence[Mapping[str, Any]], placed: Mapping[str, Sequence[dict[str, Any]]]) -> dict[
+        str, list[dict[str, Any]]]:
+    """Instances per mesh: each branch's kind's points (``placed``), where they put its mesh."""
+    found: dict[str, list[dict[str, Any]]] = {}
+    for branch in branches:
+        found.setdefault(str(branch["mesh"]), []).extend(placed[str(branch["kind"])])
+    return dict(sorted(found.items()))
+
+
+def _still(location: Sequence[float], rotation: Sequence[float] = _IDENTITY,
+           scale: Sequence[float] = _UNIT_SCALE) -> dict[str, Any]:
+    """A point the node makes at ``location``, turned by ``rotation`` and scaled by ``scale``."""
+    return {"location": list(location), "rotation": list(rotation), "scale": list(scale)}
+
+
+def _along(location: Sequence[float], key: str, direction: Sequence[float]) -> dict[str, Any]:
+    """A point the node makes at ``location`` turned so that its X (``key`` ``x_axis``) or Z
+    (``z_axis``) runs along ``direction``; not turned for a direction of no length."""
+    unit = _unit(direction)
+    if unit is None or all(abs(value) <= _NEARLY_ZERO for value in direction):
+        return _still(location)
+    return {"location": list(location), key: unit, "scale": list(_UNIT_SCALE)}
+
+
 def _layout_graph(value: object) -> tuple[Path, dict[str, Any]]:
     path, data = _source(value, "layout")
-    placements = [_mapping(item) for item in _list(data.get("placements"))]
+    read = _Reader("layout", path)
+    placements = read.list(data, "placements", required=True)
     if not placements:
         raise ValueError(f"layout: {path} has no placements")
-    content = _mapping(data.get("content"))
-    assets = [str(item.get("asset")) for item in placements]
-    missing = sorted({asset for asset in assets if not isinstance(content.get(asset), str) or not content.get(asset)})
-    if missing:
-        raise ValueError(f"layout: {path}'s content names no static mesh for {', '.join(missing)}")
-    positions: list[list[float]] = []
+    content = data.get("content")
+    if not isinstance(content, Mapping):
+        raise read.fail("content", "expected each asset's static mesh (a layout exported for UE5)")
+    meshes = cast(Mapping[str, object], content)
+    instances: dict[str, list[dict[str, Any]]] = {}
     for index, item in enumerate(placements):
-        positions.append(_transform(item.get("transform"), f"placement {index}")["location"])
-        if _numbers(item.get("cell"), 2) is None:
-            raise ValueError(f"layout: placement {index}'s cell must be 2 numbers, not {item.get('cell')!r}")
-    expected = Counter(str(content[asset]).split(".")[0] for asset in assets)
+        where = f"placements[{index}]"
+        placement = read.object(item, where)
+        asset = read.string(placement, "asset", where)
+        moved = read.transform(placement, where)
+        _ = read.numbers(placement.get("cell"), 2, f"{where}.cell")
+        mesh = meshes.get(asset)
+        if not isinstance(mesh, str) or not mesh:
+            raise read.fail(where, f"the asset {asset} has no static mesh in content")
+        instances.setdefault(mesh.split(".")[0], []).append(_still(moved["location"], moved["rotation"], moved["scale"]))
+    positions = [instance["location"] for listed in instances.values() for instance in listed]
     return path, {"count": len(placements), "branches": [{"kind": "placement", "attribute": "Mesh"}],
-                  "expected": dict(sorted(expected.items())), "volume": _volume(positions)}
+                  "expected": {mesh: len(listed) for mesh, listed in sorted(instances.items())},
+                  "instances": dict(sorted(instances.items())), "volume": _volume(positions)}
+
+
+def _columns(read: _Reader, data: Mapping[str, Any], count: int) -> dict[str, list[Any]]:
+    """A points file's attributes, read as the node reads them: each a list of ``count`` strings
+    (as its first value is), or of ``count`` finite numbers; ``Kind`` strings."""
+    if "attributes" not in data:
+        return {}
+    attributes = data["attributes"]
+    if not isinstance(attributes, Mapping):
+        raise read.fail("attributes", "expected an object of lists")
+    columns: dict[str, list[Any]] = {}
+    for name, values in cast(Mapping[object, object], attributes).items():
+        if not isinstance(name, str) or not _ATTRIBUTE.fullmatch(name):
+            raise read.fail("attributes", f"{name} is not an attribute name (letters, digits and _, not starting with "
+                                          "a digit)")
+        if not isinstance(values, list) or len(cast(list[object], values)) != count:
+            raise read.fail(f"attributes.{name}", f"expected {count} values, one per point")
+        listed = cast(list[object], values)
+        strings = not listed or isinstance(listed[0], str)
+        if name == "Kind" and not strings:
+            raise read.fail("attributes.Kind", "expected strings")
+        for index, item in enumerate(listed):
+            if strings and not isinstance(item, str):
+                raise read.fail(f"attributes.{name}[{index}]", "expected a string, as the values before it")
+            if not strings and _number(item) is None:
+                raise read.fail(f"attributes.{name}[{index}]", "expected a finite number (only numbers or only strings)")
+        columns[name] = cast(list[Any], listed)
+    return columns
 
 
 def _points_graph(value: object, meshes: Mapping[str, str]) -> tuple[Path, dict[str, Any]]:
     path, data = _source(value, "points")
-    rows = _list(data.get("points"))
+    read = _Reader("points", path)
+    rows = read.list(data, "points", required=True)
     if not rows:
         raise ValueError(f"points: {path} has no points")
-    positions: list[list[float]] = []
-    for index, row in enumerate(rows):
-        position = _numbers(row, 3)
-        if position is None:
-            raise ValueError(f"points: {path}'s point {index} must be 3 numbers, not {row!r}")
-        positions.append(position)
-    attributes = data.get("attributes", {})
-    if not isinstance(attributes, Mapping):
-        raise ValueError(f"points: {path}'s attributes must be an object of lists, not {type(attributes).__name__}")  # noqa: TRY004  (a bad file, not a bad argument)
-    columns = cast(Mapping[str, object], attributes)
-    for column, values in columns.items():
-        if not isinstance(values, list) or len(cast(list[object], values)) != len(rows):
-            raise ValueError(f"points: {path}'s attribute {column} must hold {len(rows)} values, one per point")
-    kinds = _list(columns.get("Kind", ["point"] * len(rows)))
-    if not all(isinstance(kind, str) for kind in kinds):
-        raise ValueError(f"points: {path}'s Kind must be a string per point")
-    counts = Counter(str(kind) for kind in kinds)
+    positions = [read.numbers(row, 3, f"points[{index}]") for index, row in enumerate(rows)]
+    kinds = [str(kind) for kind in _columns(read, data, len(rows)).get("Kind", ["point"] * len(rows))]
+    placed: dict[str, list[dict[str, Any]]] = {}
+    for kind, position in zip(kinds, positions, strict=True):
+        placed.setdefault(kind, []).append(_still(position))
+    counts = {kind: len(listed) for kind, listed in placed.items()}
     branches = [{"kind": kind, "mesh": meshes.get(kind, FALLBACK_MESH)} for kind in sorted(counts)]
     return path, {"count": len(rows), "branches": branches, "expected": _expected(branches, counts),
-                  "volume": _volume(positions)}
+                  "instances": _instances(branches, placed), "volume": _volume(positions)}
+
+
+def _markers(read: _Reader, data: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Every gameplay marker, read as the node reads them (all kinds, spawned or not, in its order),
+    as the point it makes, per kind: a ledge or vault at its middle turned X along it, a grapple point
+    turned Z along its normal, a climbable wall at its box's centre, a tag as it is placed."""
+    found: dict[str, list[dict[str, Any]]] = {kind: [] for kind in _MARKERS}
+    for kind in ("ledge", "vault"):
+        key = _MARKERS[kind]
+        for index, item in enumerate(read.list(data, key, required=False)):
+            where = f"{key}[{index}]"
+            marker = read.object(item, where)
+            _ = read.string(marker, "object", where)
+            start, end = read.vector(marker, "start", where), read.vector(marker, "end", where)
+            _ = read.vector(marker, "normal", where)
+            if kind == "vault":
+                _ = (read.number(marker, "height", where), read.number(marker, "depth", where))
+            middle = [(a + b) / 2.0 for a, b in zip(start, end, strict=True)]
+            found[kind].append(_along(middle, "x_axis", [b - a for a, b in zip(start, end, strict=True)]))
+    for index, item in enumerate(read.list(data, "grapple_points", required=False)):
+        where = f"grapple_points[{index}]"
+        marker = read.object(item, where)
+        position, normal = read.vector(marker, "position", where), read.vector(marker, "normal", where)
+        _ = read.number(marker, "visible_from", where)
+        found["grapple"].append(_along(position, "z_axis", normal))
+    for index, item in enumerate(read.list(data, "climbable", required=False)):
+        where = f"climbable[{index}]"
+        marker = read.object(item, where)
+        _ = (read.string(marker, "object", where), read.number(marker, "faces", where))
+        low, high = read.vector(marker, "min", where), read.vector(marker, "max", where)
+        found["climbable"].append(_still([(a + b) / 2.0 for a, b in zip(low, high, strict=True)]))
+    for index, item in enumerate(read.list(data, "tags", required=False)):
+        where = f"tags[{index}]"
+        marker = read.object(item, where)
+        _ = (read.string(marker, "object", where), read.string(marker, "kind", where))
+        location = read.vector(marker, "location", where)
+        rotation = read.rotation(marker, "rotation", where)
+        found["tag"].append(_still(location, rotation, read.vector(marker, "scale", where)))
+    return found
 
 
 def _gameplay_graph(value: object, meshes: Mapping[str, str]) -> tuple[Path, dict[str, Any]]:
     path, data = _source(value, "gameplay")
+    placed = _markers(_Reader("gameplay", path), data)
     spawned = [kind for kind in sorted(_MARKERS) if kind in meshes]
-    positions: list[list[float]] = []
-    counts: dict[str, int] = {}
-    for kind in spawned:
-        key, ends = _MARKERS[kind]
-        markers = _list(data.get(key))
-        for index, marker in enumerate(markers):
-            found = [_numbers(_mapping(marker).get(end), 3) for end in ends]
-            points = [point for point in found if point is not None]
-            if len(points) != len(ends):
-                raise ValueError(f"gameplay: {path}'s {key}[{index}] must have {' and '.join(ends)}, 3 numbers each")
-            positions.append([sum(point[axis] for point in points) / len(points) for axis in range(3)])
-        if markers:
-            counts[kind] = len(markers)
+    counts = {kind: len(placed[kind]) for kind in spawned if placed[kind]}
+    positions = [point["location"] for kind in counts for point in placed[kind]]
     if not counts:
         raise ValueError(f"gameplay: {path} has no markers of the kinds with a mesh ({', '.join(spawned)}); "
                          "meshes gives the others theirs")
     branches = [{"kind": kind, "mesh": meshes[kind]} for kind in sorted(counts)]
     return path, {"count": sum(counts.values()), "branches": branches, "expected": _expected(branches, counts),
-                  "volume": _volume(positions)}
+                  "instances": _instances(branches, placed), "volume": _volume(positions)}
 
 
 def plan(*, layout: str | Path | None = None, points: str | Path | None = None, gameplay: str | Path | None = None,
@@ -259,7 +351,10 @@ def plan(*, layout: str | Path | None = None, points: str | Path | None = None, 
         order layout, points, gameplay, its ``kind``, ``name``, ``path`` (the graph's package),
         ``label`` (its volume's), ``file``, ``format``, ``count`` (the points it spawns at),
         ``branches`` (each one's ``kind`` and its ``mesh``, or the ``attribute`` holding each point's),
-        ``expected`` (instances per mesh package) and ``volume`` (``location`` and ``scale``).
+        ``expected`` (instances per mesh package), ``instances`` (per mesh package each instance's
+        ``location``, ``scale`` and ``rotation``, normalised, or for a ledge or vault ``x_axis`` and
+        for a grapple point ``z_axis``: the unit direction the node turns X or Z along) and
+        ``volume`` (``location`` and ``scale``).
     :raises TypeError: For arguments of the wrong type.
     :raises ValueError: If no file is given, or for a file that is missing, of another format or
         engine, holding nothing to spawn or malformed; for a bad name, mesh or asset export.
@@ -297,8 +392,10 @@ def plan(*, layout: str | Path | None = None, points: str | Path | None = None, 
 def evaluate(record: Mapping[str, Any], planned: Mapping[str, Any]) -> dict[str, Any]:
     """
     The record of a ``build`` run (``pcg_ue.py``'s: ``map``, ``errors`` and per graph name its
-    ``generated`` and ``meshes``, instances per mesh package) of what ``plan`` planned, judged
-    (module notes): ``passed`` and ``checks``. Needs neither Unreal nor Blender.
+    ``generated``, ``meshes``, instances per mesh package, and ``transforms``, each instance's per
+    mesh package) of what ``plan`` planned, judged (module notes): ``passed`` and ``checks``, a
+    ``transforms.<kind>`` check's value the count of planned instances ``unmatched`` and the
+    ``first`` of them. Needs neither Unreal nor Blender.
     """
     errors = _list(record.get("errors"))
     checks = [_check("made", errors or record.get("map"), planned.get("map"),
@@ -310,6 +407,12 @@ def evaluate(record: Mapping[str, Any], planned: Mapping[str, Any]) -> dict[str,
         meshes = dict(_mapping(got.get("meshes")))
         checks.append(_check(f"graph.{graph.get('kind')}", {"generated": got.get("generated"), "meshes": meshes}
                              if got else None, expected, got.get("generated") is True and meshes == expected))
+        moved = _mapping(got.get("transforms"))
+        unmatched = [{"mesh": mesh, **item} for mesh, wanted in _mapping(graph.get("instances")).items()
+                     for item in _unmatched(_list(wanted), _list(moved.get(mesh)))]
+        checks.append(_check(f"transforms.{graph.get('kind')}",
+                             {"unmatched": len(unmatched), "first": unmatched[0] if unmatched else None},
+                             {"unmatched": 0}, bool(got) and "transforms" in got and not unmatched))
     return {"passed": all(check["passed"] for check in checks), "checks": checks}
 
 

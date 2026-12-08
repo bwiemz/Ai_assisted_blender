@@ -115,6 +115,7 @@ struct BLENDERAGENTRUNTIME_API FAgentTaggedObject
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gameplay")
 	FVector Location = FVector::ZeroVector;
 
+	/** Normalised as it is read; a zero quaternion in the file is refused. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gameplay")
 	FQuat Rotation = FQuat::Identity;
 

@@ -1319,7 +1319,8 @@ def export_layout_case(out: Path, step: Step) -> dict[str, Any] | None:
 
 def check_layout(step: Step, reports: list[dict[str, Any]], exported: Mapping[str, Any],
                  layout: Mapping[str, Any]) -> None:
-    """``layout`` step 2: the assets imported, an actor per cell at its corner, every placement an
+    """``layout`` step 2: the assets imported, an actor per cell at its corner, Static (its root and
+    its instanced components: the HLOD builder merges only Static ones), every placement an
     instance, and each block's corner where Blender has it."""
     by_step = {str(r.get("step")): r for r in reports}
     if not step.need("assets" in by_step and "layout" in by_step, f"the check reported {sorted(by_step)}"):
@@ -1341,7 +1342,12 @@ def check_layout(step: Step, reports: list[dict[str, Any]], exported: Mapping[st
         corner = cells[str(actor["label"])]
         _ = step.need(bool(np.allclose(actor["location"], corner, atol=LAYOUT_TOLERANCE)),
                       f"{actor['label']} stands at {actor['location']}, not at its cell's corner {corner}")
+        _ = step.need(actor.get("mobility") == "STATIC",
+                      f"{actor['label']}'s root is {actor.get('mobility')}, not STATIC")
         for component in cast(list[dict[str, Any]], actor["components"]):
+            _ = step.need(component.get("mobility") == "STATIC",
+                          f"{actor['label']}'s {component['mesh']} instances are {component.get('mobility')}, "
+                          "not STATIC: no HLOD source")
             counts[str(component["mesh"])] = counts.get(str(component["mesh"]), 0) + int(component["count"])
             probes.extend(cast(list[list[float]], component.get("probes", [])))
     content = cast(dict[str, str], layout["content"])

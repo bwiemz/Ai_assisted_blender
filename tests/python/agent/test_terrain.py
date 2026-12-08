@@ -331,6 +331,12 @@ class ExportTest(unittest.TestCase):
             ({"attributes": {"Scale": [1.0, math.inf]}}, ValueError, "Scale"),
             ({"attributes": {"Flag": [True, False]}}, ValueError, "Flag"),
             ({"attributes": {"Kind": [None, None]}}, ValueError, "Kind"),
+            # What Unreal's Agent JSON node refuses (D103): a Kind of numbers (its graphs filter on
+            # Kind strings), numbers written as text, and no points of the wrong width.
+            ({"attributes": {"Kind": [1.0, 2.0]}}, ValueError, "Kind must be strings"),
+            ({"points": [["0", "0", "0"], ["1", "2", "3"]]}, ValueError, "numbers"),
+            ({"points": [[0.0, 0.0, "0.5"], [1.0, 2.0, 3.0]]}, ValueError, "numbers"),
+            ({"points": np.zeros((0, 5))}, ValueError, "N x 3"),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             for change, error, words in cases:

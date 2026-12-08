@@ -273,14 +273,16 @@ class VerdictTest(unittest.TestCase):
         exported: dict[str, Any] = {"name": "Level", "tips": [[50.0, 30.0, 80.0], [450.0, 330.0, 80.0]]}
 
         def reports(probes: list[list[float]], labels: tuple[str, str] = ("Level_0_0", "Level_1_-1"),
-                    loads: bool = True) -> list[dict[str, Any]]:
+                    loads: bool = True, root: str | None = "STATIC", kit: str | None = "STATIC") -> list[dict[str, Any]]:
             assets: list[dict[str, Any]] = [{"name": "Block", "mesh": "/Game/Block/SM_Block", "loads": loads, "textures": {}},
                       {"name": "HLOD_Kit", "mesh": "/Game/HLOD_Kit/SM_HLOD_Kit", "loads": True, "textures": {"BC": True}}]
-            first = {"label": labels[0], "location": [0.0, 0.0, 0.0],
-                     "components": [{"mesh": "/Game/Block/SM_Block", "count": 1, "probes": probes[:1]},
-                                    {"mesh": "/Game/HLOD_Kit/SM_HLOD_Kit", "count": 1}]}
-            second = {"label": labels[1], "location": [400.0, 400.0, 0.0],
-                      "components": [{"mesh": "/Game/Block/SM_Block", "count": 1, "probes": probes[1:]}]}
+            first = {"label": labels[0], "location": [0.0, 0.0, 0.0], "mobility": root,
+                     "components": [{"mesh": "/Game/Block/SM_Block", "count": 1, "probes": probes[:1],
+                                     "mobility": "STATIC"},
+                                    {"mesh": "/Game/HLOD_Kit/SM_HLOD_Kit", "count": 1, "mobility": kit}]}
+            second = {"label": labels[1], "location": [400.0, 400.0, 0.0], "mobility": "STATIC",
+                      "components": [{"mesh": "/Game/Block/SM_Block", "count": 1, "probes": probes[1:],
+                                      "mobility": "STATIC"}]}
             return [{"step": "assets", "assets": assets}, {"step": "layout", "actors": [first, second]}]
 
         step = Step("import")
@@ -307,6 +309,16 @@ class VerdictTest(unittest.TestCase):
         step = Step("import")
         check_layout(step, reports([[50.0, 30.0, 80.0]]), exported, {**layout, "assets": {"Block": 3, "HLOD_Kit": 1}})
         self.assertTrue(any("instances by mesh" in p for p in step.problems), step.problems)
+        # Movable instanced components, or a Movable root, are no HLOD source (Task 162): each must be Static.
+        for root, kit, words in (("STATIC", "MOVABLE", "Level_0_0's /Game/HLOD_Kit/SM_HLOD_Kit instances are MOVABLE"),
+                                 ("MOVABLE", "STATIC", "Level_0_0's root is MOVABLE"),
+                                 ("STATIC", None, "Level_0_0's /Game/HLOD_Kit/SM_HLOD_Kit instances are None")):
+            with self.subTest(root=root, kit=kit):
+                step = Step("import")
+                check_layout(step, reports([[50.0, 30.0, 80.0], [450.0, 330.0, 80.0]], root=root, kit=kit), exported,
+                             layout)
+                self.assertEqual(len(step.problems), 1, step.problems)
+                self.assertIn(words, step.problems[0])
 
     def test_lyra_needs_her_export(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
