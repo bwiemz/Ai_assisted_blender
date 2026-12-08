@@ -770,7 +770,6 @@ def _actor(name: object, manifest: object, first: int, convert: np.ndarray) -> d
             "location": transform[:3], "forward": transform[3:6], "up": transform[6:], "animations": animations}
 
 
-@returns("path", "script", "files", "shots", "actors")
 def _sequence_name(path: Path) -> str | None:
     """The name of the sequence whose file ``path`` is, or None (no such file, or not a sequence's)."""
     try:
@@ -784,6 +783,7 @@ def _sequence_name(path: Path) -> str | None:
     return name if record.get("format") == _FORMAT and isinstance(name, str) else None
 
 
+@returns("path", "script", "files", "shots", "actors")
 def export_sequence(sequence: Mapping[str, Any], out_dir: str | Path, *, target: str = "UE5",
                     actors: Mapping[str, str] | None = None) -> dict[str, Any]:
     """

@@ -755,7 +755,7 @@ def perf_check(out: Path, project: Path) -> list[gap5.Step]:
 PLUGIN_TESTS = (*gap5.PLUGIN_TEST_NAMES, "Physics.Build", "Cloth.Build", "Cloth.Rebuild", "AnimGraph.PostProcess",
                 "AnimGraph.Locomotion", "MotionMatching.Database", "Fx.Edit", "Fx.Compile",
                 "World.HLODSetup", "PCG.Json", "Gameplay.Import", "Gameplay.Query", "Vehicle.Apply",
-                "Abilities.Target")
+                "Abilities.Target", "Montage.LongerSlot")
 #: Seconds the Blender side of ``roundtrip`` may take (an import script written).
 ROUNDTRIP_BLENDER_TIMEOUT = 600
 
