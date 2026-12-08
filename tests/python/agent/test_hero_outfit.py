@@ -7,6 +7,7 @@
 """Dressing the hero (agent.hero.outfit.fit): garments sized from its measurements, and hair, a
 skirt and a belt each stamped with parts and bound to the hero's rig."""
 
+import contextlib
 import inspect
 import math
 import os
@@ -22,7 +23,9 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from agent import checkpoint, garment, hero, parts
+from agent._outline import outline_off
 from agent.hero import outfit
+from agent.hero.fit import _positions as hero_positions  # pyright: ignore[reportPrivateUsage]  (the positions fit reads)
 
 Floats = npt.NDArray[np.float64]
 
@@ -165,6 +168,42 @@ class HeroOutfitTest(unittest.TestCase):
         mesh = cast(bpy.types.Mesh, obj.data)
         totals = np.array([sum(e.weight for e in v.groups if e.group in groups) for v in mesh.vertices])
         np.testing.assert_allclose(totals, 1.0, atol=1e-3)
+
+    def test_posed_hero_dressed_at_rest(self) -> None:
+        """A posed hero is dressed at rest, where measure sizes the garments: the landmarks the
+        garments are placed round are the rest pose's, and the pose is as it was after."""
+        pose = self.rig.pose
+        assert pose is not None
+        root = next(bone for bone in pose.bones if bone.parent is None)
+        seen: list[Floats] = []
+
+        def positions() -> Floats:
+            """The body's positions as fit reads them (its outline off)."""
+            with contextlib.ExitStack() as cleanup:
+                _ = outline_off(self.body, cleanup)
+                return hero_positions(self.body)
+
+        rest = positions()
+
+        def dress(hero_at: Any, *_args: object) -> list[bpy.types.Object]:
+            seen.append(np.array(hero_at.co))
+            return []
+
+        root.location = (0.0, 0.0, 0.2)
+        posed = root.location.copy()
+        try:
+            with mock.patch.object(outfit, "_dress", dress):
+                _ = outfit.fit(self.body, {"garments": [{"template": "skirt", "name": "Posed"}]})
+            self.assertEqual(root.location, posed)
+        finally:
+            root.location = (0.0, 0.0, 0.0)
+        self.assertEqual(len(seen), 1)
+        root.location = (0.0, 0.0, 0.2)
+        try:
+            self.assertGreater(float(np.abs(positions() - rest).max()), 0.1)  # the pose does move the landmarks
+        finally:
+            root.location = (0.0, 0.0, 0.0)
+        np.testing.assert_allclose(seen[0], rest, atol=1e-5)
 
     def test_leaves_no_stand_in(self) -> None:
         """The stand-in body is gone after dressing, and the hero's outline is shown again."""

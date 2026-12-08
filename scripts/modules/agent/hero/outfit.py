@@ -61,7 +61,8 @@ from .base import (
     _landmarks_of,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one landmark reader)
     _mesh_object,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one mesh-object check)
 )
-from .fit import (  # the hero's positions, as fit reads them
+from .fit import (  # the hero's positions and rest pose, as fit reads them
+    _at_rest,  # pyright: ignore[reportPrivateUsage]
     _positions,  # pyright: ignore[reportPrivateUsage]
     measure,
 )
@@ -439,7 +440,8 @@ def fit(body: bpy.types.Object, spec: Mapping[str, Any]) -> dict[str, Any]:
     Dress the hero with the existing generators, from the inside out: hair, then garments in
     the order given (each draped over those before it, one layer up), then details, then
     accessories. Every object is stamped with parts and bound to the hero's rig (an Armature
-    modifier, parented to the rig).
+    modifier, parented to the rig). A posed hero is dressed at rest, where :func:`agent.hero.measure`
+    measures it, and its pose is put back after: what is made follows the pose through the rig.
 
     ``spec`` names the calls:
 
@@ -487,6 +489,7 @@ def fit(body: bpy.types.Object, spec: Mapping[str, Any]) -> dict[str, Any]:
     made: list[bpy.types.Object] = []
     with transaction(), ExitStack() as cleanup:
         _ = outline_off(hero_obj, cleanup)
+        _at_rest(hero_obj, cleanup)  # the landmarks where measure sized the garments
         hero = _Hero(hero_obj, armature, marks)
         torso = _stand_in(hero, ~_beyond(hero), "_agent_outfit_torso")
         cleanup.callback(_remove, torso)
