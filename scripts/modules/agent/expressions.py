@@ -230,18 +230,21 @@ def _atlas_image(obj: bpy.types.Object) -> str:
     raise ValueError(f"obj: {obj.name!r} has no base colour image to swap cells of: give its material the atlas")
 
 
+def _atlas_nodes(material: bpy.types.Material, image_name: str) -> list[bpy.types.Node]:
+    """The image nodes of ``material`` that sample the atlas ``image_name``."""
+    tree = material.node_tree
+    if tree is None:
+        return []
+    return [node for node in tree.nodes if node.bl_idname == "ShaderNodeTexImage"
+            and isinstance(image := getattr(node, "image", None), bpy.types.Image) and image.name == image_name]
+
+
 def _map_material(material: bpy.types.Material, obj: bpy.types.Object, record: Mapping[str, Any]) -> None:
     """A Mapping node (``MAPPING_NODE``, driven to the picked cell) in front of the material's
     image nodes that sample the atlas."""
     tree = material.node_tree
-    if tree is None:
-        return
-    targets: list[bpy.types.Node] = []
-    for node in tree.nodes:
-        image = getattr(node, "image", None) if node.bl_idname == "ShaderNodeTexImage" else None
-        if isinstance(image, bpy.types.Image) and image.name == record["image"]:
-            targets.append(node)
-    if not targets:
+    targets = _atlas_nodes(material, str(record["image"]))
+    if tree is None or not targets:
         return
     mapping = tree.nodes.get(MAPPING_NODE)
     if mapping is None:
@@ -281,9 +284,10 @@ def texture_swap(obj: bpy.types.Object, layout: Mapping[str, tuple[int, int]], *
     :param property: The custom property's name, a Python identifier.
     :raises TypeError: If ``obj`` is not a mesh object, or for an argument of the wrong type.
     :raises ValueError: For an empty or oversized layout, a cell outside the atlas, a bad
-        property name, an object without a base colour image, or a material another object
-        uses too (its Mapping node follows one object: give it a material of its own; LOD
-        levels of ``obj`` may share it). Nothing is changed then.
+        property name, an object without a base colour image, or a material sampling the atlas
+        that another object uses too (its Mapping node follows one object: give it a material of
+        its own; LOD levels of ``obj`` may share it; materials the swap leaves alone may be
+        shared). Nothing is changed then.
     """
     obj = _mesh_object(obj, "obj")
     columns = whole(columns, "columns", low=1, high=64)
@@ -293,7 +297,8 @@ def texture_swap(obj: bpy.types.Object, layout: Mapping[str, tuple[int, int]], *
         raise ValueError(f"property must be a Python identifier, not {shown(property)}")
     record = {"property": property, "columns": columns, "rows": rows, "layout": cells, "image": _atlas_image(obj)}
     for material in {slot.material for slot in obj.material_slots
-                     if slot.material is not None and not _is_overlay(slot.material)}:
+                     if slot.material is not None and not _is_overlay(slot.material)
+                     and _atlas_nodes(slot.material, str(record["image"]))}:
         sharing = sorted(o.name for o in bpy.data.objects if o is not obj and not _level_of(o, obj)
                          and any(s.material is material for s in o.material_slots))
         if sharing:

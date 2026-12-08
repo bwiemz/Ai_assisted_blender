@@ -1129,12 +1129,20 @@ def _keep_originals(materials: Iterable[bpy.types.Material | None]) -> None:
 
 def _as_data(name: str | None) -> None:
     """Image ``name`` (a data map: ILM, SDF, highlight, hair shadow) in the Non-Color colour
-    space, as the toon contract has the engine read it; one already data is left alone."""
+    space, as the toon contract has the engine read it; one already data is left alone. Pixels
+    painted in memory and not saved are kept (the switch reads the image again: a generated
+    one blank, a file as saved)."""
     image = bpy.data.images.get(name) if name is not None else None
     settings = image.colorspace_settings if image is not None else None
     if image is None or settings is None or image.is_float or settings.is_data:
         return
+    kept: npt.NDArray[np.float32] | None = None
+    if image.is_dirty:
+        kept = np.empty(len(image.pixels), dtype=np.float32)
+        image.pixels.foreach_get(kept)
     settings.name = 'Non-Color'
+    if kept is not None:
+        image.pixels.foreach_set(kept)
 
 
 def settings_of(obj: bpy.types.Object) -> ToonSettings | None:

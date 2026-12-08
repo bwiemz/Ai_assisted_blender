@@ -11,6 +11,7 @@ warn about, found before the export instead of after it, with the safe ones fixe
 
 from __future__ import annotations
 
+import importlib
 import math
 import re
 from collections.abc import Generator, Iterable, Sequence
@@ -218,20 +219,31 @@ def _influences(obj: bpy.types.Object, armature_obj: bpy.types.Object) -> tuple[
 def _dropped_deformers(obj: bpy.types.Object) -> list[str]:
     """The shown modifiers besides Armature whose movement glTF leaves out of a keyed mesh: it
     keeps the keys (and writes the stored basis) when the evaluated mesh still has them, which
-    deforming modifiers allow and generating ones do not. Empty for a mesh without keys."""
+    deforming modifiers allow and generating ones do not. A toon outline is judged as the export
+    writes the mesh, without it (``engines._pause_outlines``). Empty for a mesh without keys."""
     mesh = obj.data
     if not isinstance(mesh, bpy.types.Mesh) or mesh.shape_keys is None:
         return []
-    moving = [m.name for m in obj.modifiers if m.type != 'ARMATURE' and m.show_viewport]
+    outline = cast(bpy.types.Modifier | None,
+                   importlib.import_module("..toon", __package__).outline_modifier(obj))  # it imports export
+    left_out = outline.name if outline is not None else None
+    moving = [m.name for m in obj.modifiers if m.type != 'ARMATURE' and m.show_viewport and m.name != left_out]
     if not moving:
         return []
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    evaluated = obj.evaluated_get(depsgraph)
-    shown = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+    paused = outline is not None and outline.show_viewport
+    if outline is not None and paused:
+        outline.show_viewport = False
     try:
-        keeps = shown is not None and shown.shape_keys is not None
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        evaluated = obj.evaluated_get(depsgraph)
+        shown = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+        try:
+            keeps = shown is not None and shown.shape_keys is not None
+        finally:
+            evaluated.to_mesh_clear()
     finally:
-        evaluated.to_mesh_clear()
+        if outline is not None and paused:
+            outline.show_viewport = True
     return moving if keeps else []
 
 

@@ -378,6 +378,20 @@ class LodMinorsTest(unittest.TestCase):
         _ = head.modifiers.new("Smooth", 'SUBSURF')  # generates: the keys are dropped instead
         self.assertNotIn("KEYED_DEFORM_DROPPED", {issue.code for issue in export.check([head], target="GODOT")})
 
+    def test_gltf_check_sees_past_the_toon_outline(self) -> None:
+        """The toon outline, which the export leaves out of its files, does not hide a deforming
+        modifier's lost movement from the glTF check, and is left as it was."""
+        head = keyed_head(subdivisions=0)
+        _ = toon.setup(head)
+        _ = head.modifiers.new("Wobble", 'DISPLACE')
+        found = [issue for issue in export.check([head], target="GODOT") if issue.code == "KEYED_DEFORM_DROPPED"]
+        self.assertEqual(len(found), 1)
+        self.assertIn("Wobble", found[0].message)
+        outline = toon.outline_modifier(head)
+        assert outline is not None
+        self.assertNotIn(outline.name, found[0].message)
+        self.assertTrue(outline.show_viewport)
+
     def test_to_engine_names_the_target(self) -> None:
         with self.assertRaisesRegex(ValueError, "target.*UE4"):
             _ = export.to_engine("UE4")

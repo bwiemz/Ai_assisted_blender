@@ -691,11 +691,22 @@ class LibraryMinorsTest(unittest.TestCase):
             _ = shelf.load("Crate", link=cast(Any, "no"))
         self.assertEqual(len(bpy.data.libraries), 0)
 
-    def test_a_query_of_no_words_finds_nothing(self) -> None:
+    def test_a_query_of_no_words_refused(self) -> None:
+        # "*" meaning everything would otherwise find nothing, and a caller would take the
+        # library for empty.
         shelf = library.Library(str(self.root))
         _ = shelf.add([cube("Crate", (1.0, 1.0, 1.0))], name="Crate", kind="prop")
-        self.assertEqual(shelf.search("?!"), [])
+        for query in ("?!", "*"):
+            with self.subTest(query=query), self.assertRaisesRegex(ValueError, "query.*''"):
+                _ = shelf.search(query)
         self.assertEqual([e["name"] for e in shelf.search("")], ["Crate"])  # no query: every asset
+
+    def test_a_geometry_nodes_modifier_without_a_group(self) -> None:
+        shelf = library.Library(str(self.root))
+        crate = cube("Crate", (1.0, 1.0, 1.0))
+        _ = crate.modifiers.new("Empty", 'NODES')  # no node group yet: no inputs either
+        entry = shelf.add([crate], name="Crate", kind="prop")
+        self.assertEqual(entry["images"], [])
 
     def test_a_duplicate_added_on_purpose(self) -> None:
         shelf = library.Library(str(self.root))

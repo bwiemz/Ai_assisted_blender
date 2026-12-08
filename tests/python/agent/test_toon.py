@@ -828,6 +828,22 @@ class ToonCharacterMinorsTest(unittest.TestCase):
         self.assertFalse(original.use_fake_user)
         self.assertTrue(kept.use_fake_user)
 
+    def test_setup_keeps_a_data_map_painted_in_memory(self) -> None:
+        """An ILM map made and painted in this session, never saved, keeps its pixels when it is
+        set to Non-Color (Blender would otherwise make the generated image again, blank)."""
+        card = diagonal_card()
+        ilm = bpy.data.images.new("ILM", 4, 4)
+        ilm.pixels.foreach_set(np.linspace(0.0, 1.0, 64, dtype=np.float32))  # pyright: ignore[reportArgumentType] (takes any buffer)
+        before = np.empty(64, dtype=np.float32)
+        ilm.pixels.foreach_get(before)
+        _ = agent.toon.setup(card, ilm=ilm.name)
+        after = np.empty(64, dtype=np.float32)
+        ilm.pixels.foreach_get(after)
+        settings = ilm.colorspace_settings
+        assert settings is not None
+        self.assertEqual(settings.name, "Non-Color")
+        np.testing.assert_allclose(after, before, atol=1e-6)
+
     def test_setup_reads_data_maps_as_data(self) -> None:
         """ILM and highlight images loaded as sRGB colour are set to Non-Color: they are data, as
         the engine reads them (the contract marks them linear)."""

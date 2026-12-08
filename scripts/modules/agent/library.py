@@ -288,8 +288,8 @@ def _images(objects: Sequence[bpy.types.Object]) -> list[str]:
                 walk(modifier.node_group)
                 # The group's inputs, an image among them (Blender 5.3 keeps them here, not as ID
                 # properties).
-                inputs = cast(Any, modifier).properties.inputs
-                for each in inputs.bl_rna.properties:
+                inputs = getattr(cast(Any, modifier).properties, "inputs", None)  # None without a group
+                for each in inputs.bl_rna.properties if inputs is not None else ():
                     if each.type == 'POINTER' and each.identifier != "rna_type":
                         take(getattr(getattr(inputs, each.identifier), "value", None))
     return sorted(found)
@@ -713,10 +713,10 @@ class Library:
         :param size: Only assets whose largest extent lies in (lowest, highest) metres.
         :param limit: At most this many, 1 to 1000.
         :return: Entries as ``add`` gives them, each with "score" (0 to 1; 0 without a query),
-            best first. Assets matching none of the query's words are left out; a query of no
-            words (only punctuation) finds none.
+            best first. Assets matching none of the query's words are left out.
         :raises TypeError: For arguments of the wrong kind.
-        :raises ValueError: For bad values.
+        :raises ValueError: For bad values, a query of no words among them (only punctuation,
+            such as "*": give "" for every asset).
         """
         text = _text(query, "query")
         wanted = None if kind is None else _text(kind, "kind", empty=False).strip().lower()
@@ -734,7 +734,7 @@ class Library:
         documents = [Counter(_words(" ".join([e["name"], *e["tags"], e["description"]]))) for e in entries]
         terms = Counter(_words(text))
         if text.strip() and not terms:
-            return []
+            raise ValueError(f"query {text!r} has no words to look for: give '' for every asset")
         scores = [0.0] * len(entries)
         if terms:
             frequency = Counter(word for document in documents for word in document)

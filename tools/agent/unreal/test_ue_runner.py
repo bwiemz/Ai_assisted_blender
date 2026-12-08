@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import override
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -43,6 +44,20 @@ def _alive(pid: int) -> bool:
 
 
 class UERunnerTest(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        # Runs here take a lock of their own: the machine's would stop, or be stopped by, a real
+        # Unreal run of another session.
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        lock = mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_LOCK": str(Path(folder.name) / "ue.lock")})
+        _ = lock.start()
+        self.addCleanup(lock.stop)
+
+    def test_runs_never_take_the_machines_lock(self) -> None:
+        machines = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / "blender_agent_ue.lock"
+        self.assertNotEqual(ue._lock_path(), machines)  # pyright: ignore[reportPrivateUsage] (the lock under test)
+
     def test_command_line(self) -> None:
         editor, project, script = Path("/ue/UnrealEditor"), Path("/p/AgentCheck.uproject"), Path("/s/x.py")
         line = ue.command(editor, project, script)

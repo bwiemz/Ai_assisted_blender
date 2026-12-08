@@ -492,6 +492,21 @@ class ExpressionMinorsTest(unittest.TestCase):
         self.assertNotIn(expressions.MAPPING_NODE, material.node_tree.nodes)
         self.assertNotIn("expr_eye", first.keys())
 
+    def test_texture_swap_leaves_a_shared_material_it_does_not_change(self) -> None:
+        """A face material that does not sample the atlas (a skin the body uses too) is not touched
+        by the swap, so sharing it is no reason to refuse."""
+        atlas = bpy.data.images.new("Atlas", 8, 4)
+        face, body = plane("Face", (0.0, 0.0, 0.0), 1.0, 1.0), plane("Body", (2.0, 0.0, 0.0), 1.0, 1.0)
+        material = image_material(face, atlas)
+        skin = bpy.data.materials.new("Skin")
+        for obj in (face, body):
+            cast(bpy.types.Mesh, obj.data).materials.append(skin)
+        expressions.texture_swap(face, {"A": (0, 0), "B": (1, 0)}, columns=2, rows=1)
+        assert material.node_tree is not None
+        self.assertIn(expressions.MAPPING_NODE, material.node_tree.nodes)
+        self.assertTrue(skin.node_tree is None or expressions.MAPPING_NODE not in skin.node_tree.nodes)
+        self.assertEqual(face["expr_eye"], 0)
+
     def test_overlay_refuses_edit_mode(self) -> None:
         """A head in Edit mode is refused: bmesh would read stale data and leaving Edit mode would
         write over the overlay."""
