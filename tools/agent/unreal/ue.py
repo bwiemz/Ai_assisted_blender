@@ -243,9 +243,9 @@ def _link_plugins(project: Path, plugins: Sequence[str]) -> None:
         _copy_plugin(PLUGINS / plugin, project.parent / "Plugins" / plugin)
     copies = project.parent / "Plugins"
     stale = {_descriptor(folder).stem: folder for folder in stale_engine_plugins(plugins)}
-    for name, folder in stale.items():
-        _copy_plugin(folder, copies / name)
-        _ = (copies / name / _ENGINE_COPY).write_text(f"{folder}\n", encoding="utf-8")
+    for plugin, folder in stale.items():
+        _copy_plugin(folder, copies / plugin)
+        _ = (copies / plugin / _ENGINE_COPY).write_text(f"{folder}\n", encoding="utf-8")
     for copy in sorted(copies.iterdir()) if copies.is_dir() else []:
         if (copy / _ENGINE_COPY).is_file() and copy.name not in stale and copy.name not in plugins:
             shutil.rmtree(copy)

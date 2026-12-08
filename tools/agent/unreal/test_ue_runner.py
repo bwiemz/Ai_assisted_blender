@@ -292,6 +292,9 @@ class UERunnerTest(unittest.TestCase):
                 project = ue.make_project(Path(root) / "AgentCheck", plugins=("Springy",))
                 copies = project.parent / "Plugins"
                 self.assertEqual(sorted(p.name for p in copies.iterdir()), ["Choosy", "Posey", "Springy"])
+                # The editor target is the project's, whatever engine plugins were copied.
+                self.assertEqual([p.name for p in (project.parent / "Source").iterdir()], ["AgentCheckEditor.Target.cs"])
+                self.assertIn("class AgentCheckEditorTarget", (project.parent / "Source" / "AgentCheckEditor.Target.cs").read_text())
                 self.assertEqual((copies / "Posey" / "Source" / "Posey" / "Posey.cpp").read_text(), "int x;")
                 self.assertTrue((copies / "Posey" / "Posey.uplugin").is_file())
                 (copies / "Choosy" / "Binaries").mkdir()  # built in the project
