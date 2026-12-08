@@ -671,6 +671,19 @@ class ClosedTest(unittest.TestCase):
                     np.testing.assert_allclose((back[:, 0].min(), back[:, 0].max()),
                                                (mitres[k], width - mitres[(k + 1) % len(footprint)]), atol=1e-6)
 
+    def test_mitres_clamp_near_the_ends(self) -> None:
+        """Beside openings near the ends, a mitre longer than the wall's first column is held to 45%
+        of it (the back never crosses itself), one running past the far end stays as given, and the
+        facade stays closed."""
+        row = {"start": "row", "rules": {"row": {"split": "X", "parts": [
+            {"size": "0.2m", "rule": "WALL"}, {"size": "1.2m", "rule": "WINDOW"}, {"size": "1r", "rule": "WALL"},
+            {"size": "1.2m", "rule": "WINDOW"}, {"size": "0.3m", "rule": "WALL"}]}}}
+        obj = building.facade(4.0, 3.0, style=row, ends=(1.0, -1.0))
+        self.assertEqual(open_edges(obj), (0, 0))
+        co = co_of(mesh_of(obj))
+        back = co[np.abs(co[:, 1] - building.WALL_DEPTH) < 1e-6]
+        np.testing.assert_allclose((back[:, 0].min(), back[:, 0].max()), (0.45 * 0.2, 5.0), atol=1e-6)
+
     def test_ends_are_checked(self) -> None:
         """``ends`` is two numbers, each at most 4 m either way; anything else is refused by name."""
         for bad, error in ((0.3, TypeError), ((0.3, "x"), TypeError), ((0.1, 0.2, 0.3), ValueError),
@@ -678,6 +691,31 @@ class ClosedTest(unittest.TestCase):
             with self.subTest(ends=bad), self.assertRaisesRegex(error, "ends"):
                 building.facade(4.0, 3.0, ends=bad)  # pyright: ignore[reportArgumentType] (MCP callers send any JSON)
         self.assertEqual(len(bpy.data.objects), 0)
+
+    def test_bands_show_from_the_front(self) -> None:
+        """A door's fanlight and a shop front's transom are seen from the street: the faces looking
+        out at the leaf's depth (0.2 m) are its frame-slot leaf under glass, and at the shop
+        front's glazing (0.1 m) glass, a frame band, glass."""
+        row = {"start": "row", "rules": {"row": {"split": "X", "parts": [
+            {"size": "1m", "rule": "WALL"}, {"size": "2m", "rule": "DOOR"}, {"size": "3m", "rule": "SHOPFRONT"},
+            {"size": "1m", "rule": "WALL"}]}}}
+        mesh = mesh_of(building.facade(7.0, 4.0, style=row))
+        normals, centres, owners, face_slots = per_face(mesh, "normal", 3), per_face(mesh, "center", 3), cells_of(mesh), \
+            slots(mesh)
+        for cell, depth, wanted in ((1, 0.2, ["frame", "glass"]), (2, 0.1, ["glass", "frame", "glass"])):
+            with self.subTest(cell=cell):
+                mine = (normals[:, 1] < -0.99) & (owners == cell) & (np.abs(centres[:, 1] - depth) < 1e-6)
+                order = np.argsort(centres[mine, 2])
+                self.assertEqual([building.SLOTS[s] for s in face_slots[mine][order].tolist()], wanted)
+
+    def test_facade_with_no_cells_is_empty(self) -> None:
+        """A facade so narrow the grammar keeps none of its cells builds an empty object, as it did
+        before the wall became a slab, mitred or not."""
+        for ends in ((0.0, 0.0), (0.3, 0.3)):
+            with self.subTest(ends=ends):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                obj = building.facade(1e-7, 3.0, ends=ends)
+                self.assertEqual((len(mesh_of(obj).polygons), record(obj)["cells"]), (0, []))
 
     def test_closed_facade_cost(self) -> None:
         """Closing a facade at most doubles its faces: 12 x 15 m of VICTORIAN had 1,237 open."""

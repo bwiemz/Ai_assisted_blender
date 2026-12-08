@@ -554,6 +554,8 @@ def _slab(b: _Builder, cells: Sequence[Cell], ends: tuple[float, float]) -> None
     """
     xs = _lines(v for c in cells for v in (c.x, c.x + c.w))
     zs = _lines(v for c in cells for v in (c.y, c.y + c.h))
+    if len(xs) < 2 or len(zs) < 2:  # no cells, or none wider or taller than the lines tell apart: no wall
+        return
     spans = [(bisect.bisect_left(xs, c.x - _SNAP), bisect.bisect_left(xs, c.x + c.w - _SNAP),
               bisect.bisect_left(zs, c.y - _SNAP), bisect.bisect_left(zs, c.y + c.h - _SNAP)) for c in cells]
     owner = np.full((len(xs) - 1, len(zs) - 1), -1, dtype=np.int64)  # the cell on each square of the lines' grid
