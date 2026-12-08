@@ -51,7 +51,8 @@ What is compared (``expected`` gives each, ``roundtrip_ue.py`` reads each back t
   within ``CLOTH_TOLERANCE`` cm (the nearest; the lowest of equals); its Chaos settings are its
   preset's (``CLOTH_PRESETS``).
 - ``post_process``, for an export with springs: the mesh's post-process Anim Blueprint is
-  ``ABP_<name>_Post``. How far it moved each bone in a play of the first animation is read back:
+  ``ABP_<mesh>_Post``, ``<mesh>`` the mesh file's stem without SK_ (the plugin names it after the
+  mesh, which Unreal names after its file). How far it moved each bone in a play of the first animation is read back:
   a bone not below a spring chain's first bone that moved more than ``MOTION_THRESHOLD`` cm is a
   mismatch (the blueprint did not pass on the pose it was given); that no spring's tip moved is a
   note (an animation that does not move their parents, and no gravity, moves none).

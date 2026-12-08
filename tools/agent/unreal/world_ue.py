@@ -358,9 +358,10 @@ def unloaded(desc):
 
 
 def read_hlods():
-    """The level's HLOD setups (``AgentWorldLibrary.read_hlod_setups``) and each HLOD actor (from its
-    descriptor, and what it holds: as the editor loaded it, else from its package) read back into the record's ``setups`` and
-    ``hlod_actors`` (module notes)."""
+    """The level's HLOD setups (``AgentWorldLibrary.read_hlod_setups``) and each HLOD actor read back
+    into the record's ``setups`` and ``hlod_actors`` (module notes). An actor's label, folder and
+    bounds come from its descriptor; what it holds, from the actor as the editor loaded it, or else
+    from its package (``unloaded``)."""
     record["setups"] = json.loads(unreal.AgentWorldLibrary.read_hlod_setups(editor_world()))
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     loaded = {actor.get_actor_label(): actor for actor in actors.get_all_level_actors()
