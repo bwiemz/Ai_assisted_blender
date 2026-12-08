@@ -8,6 +8,7 @@
 """Gameplay metadata (``agent.gameplay``): ledges, climbable walls, grapple points, vaults, tags,
 and their export in engine axes and units."""
 
+import collections
 import json
 import math
 import shutil
@@ -21,7 +22,7 @@ import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
-from agent import gameplay
+from agent import building, gameplay
 from agent.export import EXPORT_SETTINGS, TARGETS, hlod, to_engine
 from mathutils import Vector
 from mathutils.kdtree import KDTree
@@ -564,6 +565,38 @@ class GameplayMinorsTest(unittest.TestCase):
                 gaps = np.linalg.norm(positions[:, None] - vertices[None], axis=2)
                 self.assertGreater(float(gaps.min()), 1e-3)
                 bpy.data.objects.remove(block)
+
+    def test_generated_buildings_markers_pinned(self) -> None:
+        """Each style's closed building (Task 176) on an 8 x 6 m footprint, two floors and a FLAT
+        roof, gives the ledges, vaults, climbable faces and grapple points pinned here, its ledges
+        at the heights pinned (to the centimetre): its sills, string courses, cornices and coping.
+        A deliberate change to those parts re-pins them after a look at what moved."""
+        pinned: dict[str, dict[str, Any]] = {
+            "VICTORIAN": {"counts": (55, 71, 640, 1),
+                          "ledge_heights": [(3.25, 24), (3.6, 10), (4.4, 8), (7.2, 12), (7.3, 1)]},
+            "MODERN": {"counts": (58, 31, 376, 2),
+                       "ledge_heights": [(2.6, 8), (3.32, 4), (4.06, 26), (6.9, 8), (7.8, 12)]},
+            "EAST_ASIAN": {"counts": (31, 49, 368, 2),
+                           "ledge_heights": [(2.3, 4), (2.5, 8), (4.16, 12), (6.7, 3), (7.6, 4)]},
+            "GOTHIC": {"counts": (49, 37, 956, 2),
+                       "ledge_heights": [(3.3, 8), (3.4, 8), (4.0, 12), (4.6, 6), (8.0, 12), (8.1, 3)]},
+            "INDUSTRIAL": {"counts": (102, 160, 496, 2),
+                           "ledge_heights": [(1.52, 4), (1.53, 4), (1.62, 4), (1.63, 4), (1.72, 4), (1.73, 4),
+                                             (1.83, 4), (2.65, 1), (3.2, 4), (3.3, 8), (4.0, 10), (4.96, 6),
+                                             (6.7, 3), (7.3, 12), (8.0, 10), (8.1, 4), (8.8, 16)]},
+        }
+        self.assertEqual(sorted(pinned), sorted(building.STYLES))
+        for style, want in pinned.items():
+            with self.subTest(style=style):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                made = building.mass([(0.0, 0.0), (8.0, 0.0), (8.0, 6.0), (0.0, 6.0)], floors=2, style=style,
+                                     roof="FLAT", seed=0)
+                level = [*made.all_objects, ground()]
+                found = gameplay.ledges(level)
+                counts = (len(found), len(gameplay.vaults(level)), gameplay.climbable(level),
+                          len(gameplay.grapple_points(level)))
+                heights = collections.Counter(round(float(ledge["start"][2]), 2) for ledge in found)
+                self.assertEqual({"counts": counts, "ledge_heights": sorted(heights.items())}, want)
 
     def test_vault_at_the_top_of_its_heights(self) -> None:
         # A wall 1.3 m tall, the highest vault, is one wherever it stands.
