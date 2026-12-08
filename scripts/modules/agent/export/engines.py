@@ -493,9 +493,14 @@ def to_engine(target: str) -> np.ndarray:
     written for an engine converts through it.
 
     :param target: ``UE5``, ``UNITY`` or ``GODOT``.
-    :raises KeyError: For another target.
+    :raises TypeError: If ``target`` is not a string.
+    :raises ValueError: For another target (named, with the targets there are).
     """
-    settings = EXPORT_SETTINGS[target]
+    if not isinstance(cast(object, target), str):
+        raise TypeError(f"target must be one of {', '.join(EXPORT_SETTINGS)}, not {type(target).__name__}")
+    settings = EXPORT_SETTINGS.get(target)
+    if settings is None:
+        raise ValueError(f"target must be one of {', '.join(EXPORT_SETTINGS)}, not {target!r}")
     return np.array(settings["blender_to_engine"], dtype=np.float64) * float(settings["per_meter"])
 
 
@@ -2320,16 +2325,19 @@ def verify(manifest_path: str, *, unreal: bool = False) -> dict[str, Any]:
     except (KeyError, TypeError, IndexError) as ex:
         raise ValueError(f"{str(path)!r} is a malformed manifest ({type(ex).__name__}: {ex})") from ex
     lods = manifest.get("lods", [])
-    if lods:
-        if EXPORT_SETTINGS[target]["lod_files"]:
-            found_levels = len(lod_levels) + 1
-        else:  # Unity: <mesh>_LOD<n> nodes in the main file
-            found_levels = len({n.rsplit("_LOD", 1)[1] for n in main_nodes
-                                if "_LOD" in n and n.rsplit("_LOD", 1)[1].isdigit()})
-        add("", "lod count", found_levels == len(lods), len(lods), found_levels)
-        listed = lods[0].get("morph_targets")
-        if listed is not None:  # manifests written before levels listed their morph targets have none
-            _verify_morphs(lods, sorted(set(listed)), level_morphs, add)
+    try:  # a hand-edited lods list is a malformed manifest too
+        if lods:
+            if EXPORT_SETTINGS[target]["lod_files"]:
+                found_levels = len(lod_levels) + 1
+            else:  # Unity: <mesh>_LOD<n> nodes in the main file
+                found_levels = len({n.rsplit("_LOD", 1)[1] for n in main_nodes
+                                    if "_LOD" in n and n.rsplit("_LOD", 1)[1].isdigit()})
+            add("", "lod count", found_levels == len(lods), len(lods), found_levels)
+            listed = lods[0].get("morph_targets")
+            if listed is not None:  # manifests written before levels listed their morph targets have none
+                _verify_morphs(lods, sorted(set(listed)), level_morphs, add)
+    except (AttributeError, KeyError, TypeError, IndexError, ValueError) as ex:
+        raise ValueError(f"{str(path)!r} is a malformed manifest: its lods ({type(ex).__name__}: {ex})") from ex
     for key, relative in manifest.get("textures", {}).items():
         add(str(relative), f"texture {key}", (folder / str(relative)).is_file())
     for animation in manifest.get("animations", []):

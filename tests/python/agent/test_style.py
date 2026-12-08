@@ -9,6 +9,7 @@
 
 import base64
 import json
+import os
 import shutil
 import tempfile
 import tracemalloc
@@ -16,6 +17,7 @@ import unittest
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast, override
+from unittest import mock
 
 import agent
 import agent._mcp
@@ -437,6 +439,101 @@ class McpTest(unittest.TestCase):
             _ = agent._mcp.style_check([cube.name], str(self.folder / "missing.json"), "prop")
         with self.assertRaisesRegex(ValueError, "asset_class"):
             _ = agent._mcp.style_check([cube.name], str(path), "hero")
+
+
+class StyleMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors in ``agent.style`` (G27 and the Phase A review)."""
+
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = Path(tempfile.mkdtemp(prefix="agent_style_minor_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def test_save_mode_link_and_folder(self) -> None:
+        """save writes a file anyone may read (as open() would), writes through a link to its
+        target, and names a folder given as the path."""
+        made = style.Guide(name="g", palette=(SKIN,))
+        path = self.folder / "guide.json"
+        style.save(made, str(path))
+        mask = os.umask(0)
+        _ = os.umask(mask)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o666 & ~mask)
+        target = self.folder / "real.json"
+        style.save(made, str(target))
+        link = self.folder / "link.json"
+        link.symlink_to(target)
+        style.save(style.Guide(name="h", palette=(SKIN,)), str(link))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(json.loads(target.read_text())["name"], "h")
+        with self.assertRaisesRegex(ValueError, "path"):
+            style.save(made, str(self.folder))
+
+    def test_load_names_the_file_and_class(self) -> None:
+        path = self.folder / "bad.json"
+        _ = path.write_text(json.dumps({"name": "x", "palette": [[1, 0, 0]],
+                                        "classes": {"hero": {"triangles": ["a", 5]}}}))
+        with self.assertRaisesRegex(ValueError, r"bad\.json.*hero.*triangles"):
+            _ = style.load(str(path))
+        _ = path.write_text(json.dumps({"name": "x", "palette": [[1, 0, 0]], "palette_share": "most"}))
+        with self.assertRaisesRegex(ValueError, r"bad\.json.*palette_share"):
+            _ = style.load(str(path))
+
+    def test_mcp_size_and_relative_guide(self) -> None:
+        cube = toon_cube(off_face=False)
+        for wrong in ("64", None, 64.5):
+            with self.subTest(size=wrong), self.assertRaisesRegex(TypeError, "size"):
+                _ = agent._mcp.toon_snapshot([cube.name], size=cast(Any, wrong))
+        style.save(guide(), str(self.folder / "guide.json"))
+        _ = bpy.ops.wm.save_as_mainfile(filepath=str(self.folder / "scene.blend"))
+        result = agent._mcp.style_check([cube.name], "//guide.json", "prop")  # beside the .blend, as style.load reads it
+        self.assertIn("passed", result)
+
+    def test_bad_pictures_and_landmarks_are_named(self) -> None:
+        with self.assertRaisesRegex(ValueError, r"images\[0\]"):
+            _ = style.palette_from_images([np.full((4, 4, 3), np.nan)], origin="TOP")
+        with self.assertRaisesRegex(ValueError, r"images\[1\]"):
+            _ = style.palette_from_images([np.zeros((4, 4, 3)), np.full((4, 4, 3), np.inf)], origin="TOP")
+        cube = toon_cube(off_face=False)
+        cube["agent_landmarks"] = "not a table"
+        with self.assertRaisesRegex(ValueError, "agent_landmarks"):
+            _ = style.check([cube], guide(eye_height_ratio=(0.1, 0.3)), "prop")
+
+    def test_palette_has_no_empty_colour(self) -> None:
+        """A cluster k-means leaves empty is not returned as a colour with no share."""
+        points = np.array([[0.2, 0.2, 0.2], [0.8, 0.8, 0.8]])
+
+        def lopsided(found: np.ndarray, _k: int, _rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+            return np.array([[50.0, 0.0, 0.0], [90.0, 0.0, 0.0]]), np.zeros(len(found), dtype=np.int64)
+
+        with mock.patch.object(style, "_kmeans", lopsided):
+            centres, shares = style._palette(points, 2, np.random.default_rng(0))  # pyright: ignore[reportPrivateUsage] (the clustering step under test)
+        self.assertEqual(len(centres), 1)
+        self.assertTrue(bool((shares > 0.0).all()))
+
+    def test_palette_k_has_a_ceiling(self) -> None:
+        with self.assertRaisesRegex(ValueError, "k"):
+            _ = style.palette_from_images([np.zeros((4, 4, 3))], k=1000, origin="TOP")
+
+    def test_heads_tall_measures_the_posed_chin(self) -> None:
+        """The chin is taken where the mesh is, as the top and bottom are: a shape key that lowers
+        the head lowers both."""
+        mesh = bpy.data.meshes.new("figure")
+        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 0, 0.8), (1, 0, 0.8), (0, 0, 1), (1, 0, 1)], [],
+                         [(0, 1, 3, 2), (2, 3, 5, 4)])
+        obj = bpy.data.objects.new("figure", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        face = obj.vertex_groups.new(name="face")
+        face.add([2, 3, 4, 5], 1.0, 'REPLACE')
+        _ = obj.shape_key_add(name="Basis")
+        down = obj.shape_key_add(name="Down", from_mix=False)
+        for index in (2, 3, 4, 5):
+            cast(bpy.types.ShapeKeyPoint, cast(object, down.data[index])).co.z -= 0.1
+        down.value = 1.0
+        result = checks(style.check([obj], guide(heads_tall=(1.0, 10.0)), "prop"))["heads_tall"]
+        self.assertAlmostEqual(result["value"], 0.9 / 0.2, places=2)  # rest chin: 0.9 / 0.1
 
 
 if __name__ == "__main__":

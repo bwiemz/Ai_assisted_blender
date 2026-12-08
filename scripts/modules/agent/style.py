@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
@@ -41,7 +42,7 @@ from .reference import _fill_holes  # pyright: ignore[reportPrivateUsage] (the s
 from .reference import match as _reference_match
 from .schema import suggest
 from .snapshot import SKIP_ATTRIBUTE, VIEWS, bounds, gbuffer
-from .toon import gbuffer_attributes, settings_of, shade
+from .toon import gbuffer_attributes, outline_modifier, settings_of, shade
 from .uv import texel_density
 
 __all__ = (
@@ -65,6 +66,8 @@ CHECKS: tuple[str, ...] = ("triangles", "texel_density", "palette", "value_share
 _BANDS = (0.33, 0.66)
 #: Most pixels ``palette_from_images`` and ``compare`` cluster (a seeded sample of more).
 _MOST_SAMPLES = 20000
+#: The most colours ``palette_from_images`` gives.
+_MOST_COLOURS = 64
 #: How far (largest channel difference, 0-1) a concept pixel may be from the corner colour and
 #: still be background.
 _KEY_TOLERANCE = 0.08
@@ -255,9 +258,15 @@ def _guide_from(data: object, where: str) -> Guide:
         if not isinstance(entry, dict):
             raise ValueError(f"{where}: classes[{name!r}] must be a JSON object, not {type(entry).__name__}")  # noqa: TRY004 (a guide file's content: ValueError, as for every bad value load reports)
         _unknown(cast(dict[str, Any], entry), _RULE_KEYS, f"{where}: classes[{name!r}]")
-        rules[name] = ClassRules(**cast(dict[str, Any], entry))
+        try:
+            rules[name] = ClassRules(**cast(dict[str, Any], entry))
+        except (TypeError, ValueError) as ex:  # a value the rules refuse, named with the file and class
+            raise ValueError(f"{where}: classes[{name!r}]: {ex}") from ex
     arguments: dict[str, Any] = {**found, "classes": rules}
-    return Guide(**arguments)
+    try:
+        return Guide(**arguments)
+    except (TypeError, ValueError) as ex:
+        raise ValueError(f"{where}: {ex}") from ex
 
 
 def _file(path: object, name: str = "path") -> Path:
@@ -287,16 +296,27 @@ def load(path: str) -> Guide:
 def save(guide: Guide, path: str) -> None:
     """
     Write ``guide`` as JSON at ``path`` (a range as a two-item list, null for an open end),
-    replacing any file there.
+    replacing any file there (keeping its permissions; a new file gets those ``open`` would give
+    it) or, through a link, the file the link names.
 
     :raises TypeError: If ``guide`` is not a ``Guide``.
-    :raises ValueError: If ``path``'s folder does not exist.
+    :raises ValueError: If ``path`` is a folder or its folder does not exist.
     """
     if not isinstance(cast(object, guide), Guide):
         raise TypeError(f"guide must be a style.Guide, not {type(guide).__name__}")
     file = _file(path)
+    if file.is_dir():
+        raise ValueError(f"path {str(path)!r} is a folder; give the guide's file name")
+    if file.is_symlink():
+        file = file.resolve()  # replace the file the link names, not the link
     if not file.parent.is_dir():
         raise ValueError(f"path {str(path)!r}: no folder {str(file.parent)!r}")
+    if file.is_file():
+        mode = stat.S_IMODE(file.stat().st_mode)
+    else:
+        mask = os.umask(0)
+        _ = os.umask(mask)
+        mode = 0o666 & ~mask
     data = {"name": guide.name, "palette": [list(c) for c in guide.palette],
             "palette_tolerance": guide.palette_tolerance, "palette_share": guide.palette_share,
             "classes": {name: {key: list(value) if isinstance(value, tuple) else value
@@ -306,6 +326,7 @@ def save(guide: Guide, path: str) -> None:
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as out:
             _ = out.write(json.dumps(data, indent=2) + "\n")
+        os.chmod(temporary, mode)  # mkstemp's file is the owner's alone
         os.replace(temporary, file)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
@@ -336,6 +357,8 @@ def _picture(image: object, what: str, origin: str | None) -> npt.NDArray[np.flo
         values = np.repeat(values[:, :, None], 3, axis=2)
     if values.ndim != 3 or values.shape[2] not in (3, 4) or values.shape[0] < 1 or values.shape[1] < 1:
         raise ValueError(f"{what} must be H x W, H x W x 3 or H x W x 4, not shape {values.shape}")
+    if not np.isfinite(values).all():
+        raise ValueError(f"{what} holds NaN or infinite values; give colours in 0-1")
     if values.shape[2] == 3:
         values = np.concatenate((values, np.ones((*values.shape[:2], 1))), axis=2)
     return values if origin == "TOP" else values[::-1]
@@ -378,14 +401,15 @@ def palette_from_images(images: Sequence[str | npt.NDArray[Any]], k: int = 8, *,
         convention); needed when any image is an array.
     :return: sRGB colours, 0-1.
     :raises TypeError: If ``images`` is not a list, or holds something else than files and arrays.
-    :raises ValueError: For an empty list, a ``k`` under 1, a missing ``origin``, a file that is
+    :raises ValueError: For an empty list, a ``k`` under 1 or over 64, a missing ``origin``, NaN or
+        infinite values in an array, a file that is
         not an image, or no opaque pixel.
     """
     if isinstance(images, (str, bytes)) or not isinstance(cast(object, images), Sequence):
         raise TypeError(f"images must be a list of image files or arrays, not {type(images).__name__}")
     if not images:
         raise ValueError("images is empty")
-    count = whole(k, "k", low=1)
+    count = whole(k, "k", low=1, high=_MOST_COLOURS)
     rng = np.random.default_rng(whole(seed, "seed", low=0))
     rows = np.concatenate([_picture(image, f"images[{i}]", origin).reshape(-1, 4) for i, image in enumerate(images)])
     opaque = rows[rows[:, 3] >= 0.5, :3]
@@ -405,6 +429,8 @@ def _palette(srgb: npt.NDArray[np.float64], k: int, rng: np.random.Generator
     count = min(k, len(np.unique(np.round(points, 3), axis=0)))
     centres, labels = _kmeans(points, count, rng)
     shares = np.bincount(labels, minlength=len(centres)) / len(points)
+    kept = shares > 0.0  # a cluster Lloyd's iterations emptied stands for no pixel: not a colour
+    centres, shares = centres[kept], shares[kept]
     order = np.argsort(-shares, kind="stable")
     return centres[order], shares[order]
 
@@ -612,10 +638,40 @@ def _world(obj: bpy.types.Object, indices: npt.NDArray[np.int64] | None = None) 
     return points @ matrix[:3, :3].T + matrix[:3, 3]
 
 
+def _shown(obj: bpy.types.Object, indices: npt.NDArray[np.int64]) -> tuple[npt.NDArray[np.float64], bool]:
+    """
+    World positions of the mesh's vertices ``indices`` as the object is shown (shape keys,
+    armature and other deforming modifiers; its toon outline set aside), and True; as stored,
+    and False, when a modifier changes its points (the shown mesh no longer has them one for one).
+    """
+    outline = outline_modifier(obj)
+    paused = outline is not None and outline.show_viewport
+    if outline is not None and paused:
+        outline.show_viewport = False
+    try:
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        try:
+            count = len(cast(bpy.types.Mesh, obj.data).vertices)
+            if mesh is None or len(mesh.vertices) != count:
+                return _world(obj, indices), False
+            local = np.empty(count * 3, dtype=np.float64)
+            mesh.vertices.foreach_get("co", local)
+        finally:
+            evaluated.to_mesh_clear()
+        matrix = np.array(evaluated.matrix_world, dtype=np.float64)
+    finally:
+        if outline is not None and paused:
+            outline.show_viewport = True
+    return local.reshape(-1, 3)[indices] @ matrix[:3, :3].T + matrix[:3, 3], True
+
+
 def _head_bottom(objs: Sequence[bpy.types.Object], meshes: Sequence[bpy.types.Object]) -> tuple[float | None, str]:
     """Where the head starts (world z): the ``face`` vertex group's lowest point (the chin), else
     the head bone's head (where most rigs put the neck joint, not the chin)."""
     lows: list[float] = []
+    at_rest = False
     for obj in meshes:
         group = obj.vertex_groups.get("face")
         if group is None:
@@ -624,9 +680,12 @@ def _head_bottom(objs: Sequence[bpy.types.Object], meshes: Sequence[bpy.types.Ob
         members = [v.index for v in mesh.vertices
                    if any(g.group == group.index and g.weight >= 0.5 for g in v.groups)]
         if members:
-            lows.append(float(_world(obj, np.array(members, dtype=np.int64))[:, 2].min()))
+            points, posed = _shown(obj, np.array(members, dtype=np.int64))
+            lows.append(float(points[:, 2].min()))
+            at_rest = at_rest or not posed
     if lows:
-        return min(lows), "head from the 'face' vertex group's lowest point (the chin)"
+        return min(lows), ("head from the 'face' vertex group's lowest point (the chin)" +
+                           (", at rest: a modifier changes the mesh's points" if at_rest else ""))
     armature = _armature(objs)
     note = ""
     if armature is not None:
@@ -664,7 +723,11 @@ def _check_eyes(meshes: Sequence[bpy.types.Object], rule: Range | None) -> dict[
         raw = obj.get(_LANDMARKS_KEY)
         if raw is None:
             continue
-        marks = {str(k): int(v) for k, v in cast(Mapping[str, Any], raw).items()}
+        try:
+            marks = {str(k): int(v) for k, v in cast(Mapping[str, Any], raw).items()}
+        except (AttributeError, TypeError, ValueError) as ex:
+            raise ValueError(f"{obj.name!r}: {_LANDMARKS_KEY} must map landmark names to vertex indices, not "
+                             f"{shown(raw)}") from ex
         sides = [pair for pair in _EYES if all(name in marks for name in pair)]
         count = len(cast(bpy.types.Mesh, obj.data).vertices)
         if not sides or "crown" not in marks or "chin" not in marks or \
@@ -694,7 +757,9 @@ def check(objects: Iterable[bpy.types.Object | str], guide: Guide, asset_class: 
     Each check reports ``passed`` (None when its rule is not set or there is nothing to measure),
     ``value``, ``expected`` (the rule) and ``detail``:
 
-    - ``triangles``: the evaluated triangles, outline shells left out, against the range.
+    - ``triangles``: the evaluated triangles, outline shells left out, against the range: as the
+      viewport evaluates them (subdivision at its viewport levels, instances not made real), which
+      can differ from what an export writes.
     - ``texel_density``: each mesh's median px/m (``uv.texel_density``, on the toon UV map when
       it names one) at the side of the square with its toon base colour image's area (a
       2048 x 1024 image counts as 1448), else its largest material image's; meshes without a UV
@@ -705,11 +770,12 @@ def check(objects: Iterable[bpy.types.Object | str], guide: Guide, asset_class: 
     - ``value_shares``: the light, mid and dark shares of the same pixels.
     - ``outline_width``: each toon mesh's outline width.
     - ``heads_tall``: the meshes' height over the head's: from the top of the meshes down to
-      the ``face`` vertex group's lowest point (the chin), else to the head bone's head (from
+      the ``face`` vertex group's lowest point (the chin, as posed), else to the head bone's head (from
       ``characterize``, when there is an armature among the objects or parenting or deforming
       them), which most rigs put at the neck joint rather than the chin.
     - ``eye_height_ratio``: from the first mesh with ``agent_landmarks`` (eye tops and bottoms,
-      crown and chin).
+      crown and chin), at their stored (rest) positions: a pose or shape key that closes the eyes
+      does not change it.
 
     :param objects: The asset's objects or their names (an armature among them is used for the
         head bone; objects without geometry draw nothing).
@@ -720,9 +786,11 @@ def check(objects: Iterable[bpy.types.Object | str], guide: Guide, asset_class: 
         the checks whose rule is set but which had nothing to measure (no head bone or ``face``
         group, no landmarks, no UV map and texture, no toon mesh, nothing drawn), which fail the
         asset too: a guide's rule is not met by an asset it could not look at.
-    :raises TypeError: If ``guide`` is not a ``Guide``.
+    :raises TypeError: If ``guide`` is not a ``Guide``, ``objects`` is not a list of objects or
+        names, or ``size`` is not a whole number.
     :raises ValueError: For a class the guide does not have, no objects or an unknown name, an
-        object in Edit mode, or an unknown view.
+        object in Edit mode, an unknown view, or a mesh whose ``agent_landmarks`` is not a table
+        of vertex indices.
     """
     if not isinstance(cast(object, guide), Guide):
         raise TypeError(f"guide must be a style.Guide (style.load reads one), not {type(guide).__name__}")
@@ -874,7 +942,8 @@ def compare(objects: Iterable[bpy.types.Object | str], concept: str | npt.NDArra
         detail holds both palettes (sRGB), ``palette_delta_e``, both value shares, the
         ``band_width_error``, ``iou`` and ``mirrored`` of ``reference.match``, and both line
         shares.
-    :raises TypeError: If ``concept`` is not a file or an array.
+    :raises TypeError: If ``concept`` is not a file or an array, ``objects`` is not a list of
+        objects or names, or ``size`` is not a whole number.
     :raises ValueError: For an unknown view, a missing ``origin`` for an array, a concept with
         no figure, one whose keyed figure is most of the picture (a background that is not flat),
         under 8 pixels tall or over 4 times ``size`` wide at the model's height, an object in Edit

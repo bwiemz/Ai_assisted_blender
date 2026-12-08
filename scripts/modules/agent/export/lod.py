@@ -253,9 +253,10 @@ def _copy_animation(source: bpy.types.Key, key: bpy.types.Key) -> None:
 
 def _lost_attributes(source: bpy.types.Mesh, reduced: bpy.types.Mesh) -> list[str]:
     """The attributes of ``source`` (UV maps, colours, generic ones; not Blender's internal ``.``
-    ones) that ``reduced`` does not have."""
-    kept = {attribute.name for attribute in reduced.attributes}
-    return sorted(a.name for a in source.attributes if not a.name.startswith(".") and a.name not in kept)
+    ones) that ``reduced`` does not have, or has on another domain or of another type."""
+    kept = {(a.name, a.domain, a.data_type) for a in reduced.attributes}
+    return sorted(a.name for a in source.attributes
+                  if not a.name.startswith(".") and (a.name, a.domain, a.data_type) not in kept)
 
 
 def _numbers(name: str, values: object, count: int | None = None) -> list[float]:
@@ -273,10 +274,10 @@ def _numbers(name: str, values: object, count: int | None = None) -> list[float]
     return out
 
 
-def _remove_old(obj: bpy.types.Object) -> None:
-    """Remove the LOD levels an earlier ``make_lods`` made of ``obj``."""
+def _remove_old(obj: bpy.types.Object, new: Sequence[bpy.types.Object]) -> None:
+    """Remove the LOD levels an earlier ``make_lods`` made of ``obj`` (not ``new``, this one's)."""
     for other in owned(obj.name, "agent_lod"):
-        if other is obj:
+        if other is obj or any(other is level for level in new):
             continue
         mesh = other.data
         bpy.data.objects.remove(other)
@@ -340,14 +341,13 @@ def make_lods(
     base = triangle_count(mesh)
     if base == 0:
         raise ValueError(f"{obj.name!r} has no faces to decimate")
-    _remove_old(obj)
     seams = _seam_vertices(mesh)
     carry = shape_keys and mesh.shape_keys is not None
     with_parts = has_parts(obj)
-    surface = _Surface(mesh) if carry else None
     chain = [obj]
     made: list[bpy.types.Object] = []
-    try:
+    try:  # the old levels stay until the new chain is made: a failure leaves them as they were
+        surface = _Surface(mesh) if carry else None
         for level, (ratio, size) in enumerate(zip(shares, sizes, strict=True)):
             if level == 0:
                 continue
@@ -389,6 +389,10 @@ def make_lods(
             if isinstance(data, bpy.types.Mesh) and data.users == 0:
                 bpy.data.meshes.remove(data)
         raise
+    _remove_old(obj, made)
+    for level, lod in enumerate(made, start=1):  # their own names, now the old levels' are free
+        lod.name = f"{obj.name}_LOD{level}"
+        cast(bpy.types.Mesh, lod.data).name = f"{obj.name}_LOD{level}"
     obj["agent_lod"] = {"of": obj.name, "level": 0, "triangles": base, "ratio": 1.0, "screen_size": sizes[0],
                         "seams": "kept", "lost_attributes": []}
     return chain

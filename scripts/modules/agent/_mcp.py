@@ -36,6 +36,7 @@ from . import schema as _schema
 from . import skin as _skin
 from . import snapshot as _snapshot
 from . import style as _style
+from ._numbers import whole
 
 __all__ = (
     "api_reference",
@@ -549,8 +550,7 @@ def toon_snapshot(objects: Sequence[str], *, views: Sequence[str] = _snapshot.DE
     objects, views = _names("objects", objects), _names("views", views)
     if not objects:
         raise ValueError("objects is empty; give at least one object name")
-    if size < 32:
-        raise ValueError(f"size {size} is too small (minimum 32)")
+    size = whole(size, "size", low=32)
     if max(1, len(views)) * size * size > _MAX_SHEET_PIXELS:
         raise ValueError(f"{len(views)} views at {size} px exceeds {_MAX_SHEET_PIXELS} pixels; lower size or ask "
                          "for fewer views")
@@ -580,10 +580,10 @@ def style_check(objects: Sequence[str], guide_path: str, asset_class: str) -> di
         raise ValueError("objects is empty; give at least one object name")
     if not isinstance(guide_path, str) or not guide_path:  # pyright: ignore[reportUnnecessaryIsInstance] (clients send any JSON)
         raise ValueError(f"guide_path must be the path of a style guide file, not {guide_path!r}")
-    file = Path(guide_path).expanduser()
-    if not file.is_file():
-        raise ValueError(f"guide_path {guide_path!r} is not a file")
-    guide = _style.load(str(file))
+    try:  # as style.load reads it: ~ and a //path beside the .blend
+        guide = _style.load(guide_path)
+    except ValueError as ex:
+        raise ValueError(f"guide_path: {ex}") from ex
     resolved = [resolve_object(name) for name in objects]
     return _style.check(resolved, guide, asset_class)
 

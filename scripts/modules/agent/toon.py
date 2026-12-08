@@ -127,6 +127,8 @@ Vec3 = tuple[float, float, float]
 MOST_RAMP_TINTS = 4
 
 _GROUP = "AgentToon"
+#: The mark on the materials ``setup`` makes (``remove`` deletes only those).
+_MATERIAL_KEY = "agent_toon_material"
 _OUTLINE_GROUP = "AgentOutline"
 _MODIFIER = OUTLINE_MODIFIER
 _LIGHT_NODE = "Light"
@@ -494,7 +496,8 @@ def _mirror_u(obj: bpy.types.Object, settings: ToonSettings) -> float:
     when there are none.
     """
     mesh = cast(bpy.types.Mesh, obj.data)
-    layer = mesh.uv_layers.get(settings.uv_map) if settings.uv_map else mesh.uv_layers.active
+    layer = (mesh.uv_layers.get(settings.uv_map) if settings.uv_map
+             else next((uv for uv in mesh.uv_layers if uv.active_render), None))  # as the material's UV node reads
     group = obj.vertex_groups.get(settings.face_group) if settings.face_group else None
     if layer is None or group is None or not mesh.vertices:
         return 0.5
@@ -517,7 +520,11 @@ def _mirror_u(obj: bpy.types.Object, settings: ToonSettings) -> float:
 
 
 def outline_modifier(obj: bpy.types.Object) -> bpy.types.Modifier | None:
-    """The outline modifier ``setup`` gave ``obj`` (``AgentOutline``), or None."""
+    """
+    The outline modifier ``setup`` gave ``obj`` (``AgentOutline``), or None. It also writes the
+    face group's weight the face shadow (``sdf``) reads, so hiding it hides that shadow as well:
+    to draw no outline, set ``outline_width`` to 0 instead.
+    """
     return next((m for m in obj.modifiers if m.name == _MODIFIER), None)
 
 
@@ -871,12 +878,20 @@ def _outline_group(created: list[bpy.types.ID]) -> bpy.types.NodeTree:
 
 
 def _material(name: str, created: list[bpy.types.ID]) -> bpy.types.Material:
-    """Material ``name``, emptied, made when missing."""
+    """Material ``name``, emptied, made when missing, and marked as ``setup``'s (``remove`` deletes
+    only those)."""
     material = bpy.data.materials.get(name)
     if material is None:
         material = bpy.data.materials.new(name)
         created.append(material)
+    material[_MATERIAL_KEY] = True
     return material
+
+
+def _setup_made(material: bpy.types.Material, obj: bpy.types.Object) -> bool:
+    """Whether ``setup`` made ``material`` for ``obj``: marked so, or (in a file older than the
+    mark) named as ``setup`` names its materials."""
+    return bool(material.get(_MATERIAL_KEY)) or material.name in (f"{_GROUP}_{obj.name}", f"{_OUTLINE_GROUP}_{obj.name}")
 
 
 def _alpha_cut(g: _Graph, settings: ToonSettings, shader: str, base_alpha: str | None = None) -> str:
@@ -1098,7 +1113,7 @@ def remove(obj: bpy.types.Object) -> None:
         return
     mesh = cast(bpy.types.Mesh, obj.data)
     originals = _original_materials(obj)
-    toon_materials = {m for m in _materials(obj) if m is not None and m.name.startswith(_GROUP)}
+    toon_materials = {m for m in _materials(obj) if m is not None and _setup_made(m, obj)}
     if not originals:
         # setup added the one slot. (clear, not pop: pop leaves the object's slot count stale.)
         if any(_is_overlay(slot.material) for slot in obj.material_slots):
@@ -1112,7 +1127,7 @@ def remove(obj: bpy.types.Object) -> None:
         ids = _socket_ids(outline.node_group) if outline.node_group is not None else {}
         material = _modifier_input(outline, ids["Material"]).value if "Material" in ids else None
         obj.modifiers.remove(outline)
-        if isinstance(material, bpy.types.Material):
+        if isinstance(material, bpy.types.Material) and _setup_made(material, obj):
             toon_materials.add(material)
     for key in (_SETTINGS_KEY, _ORIGINAL_KEY):
         if key in obj:
@@ -1138,16 +1153,38 @@ def light(direction: Sequence[float] = _DEFAULT_LIGHT, *, name: str = "AgentToon
     sun = bpy.data.objects.get(name)
     if sun is not None and not _is_sun(sun):
         raise ValueError(f"name: object {name!r} exists and is not a sun light")
+    made = sun is None
     if sun is None:
         data = bpy.data.lights.new(name, 'SUN')
         sun = bpy.data.objects.new(name, data)
         scene = bpy.context.scene
         assert scene is not None
         scene.collection.objects.link(sun)
-    sun[_LIGHT_KEY] = True
-    sun.rotation_mode = 'XYZ'
-    sun.rotation_euler = aim.to_track_quat('Z', 'Y').to_euler()
-    _drive(_toon_group([]), sun)
+    mode, turn, marked = sun.rotation_mode, sun.rotation_euler.copy(), sun.get(_LIGHT_KEY)
+    created: list[bpy.types.ID] = []
+    try:
+        sun[_LIGHT_KEY] = True
+        sun.rotation_mode = 'XYZ'
+        sun.rotation_euler = aim.to_track_quat('Z', 'Y').to_euler()
+        _drive(_toon_group(created), sun)
+    except BaseException:  # leave the file as it was: no new sun or group, an old sun as it was
+        if made:
+            data = sun.data
+            bpy.data.objects.remove(sun)
+            if isinstance(data, bpy.types.Light) and data.users == 0:
+                bpy.data.lights.remove(data)
+        else:
+            sun.rotation_mode = mode
+            sun.rotation_euler = turn
+            if marked is None:
+                if _LIGHT_KEY in sun:
+                    del sun[_LIGHT_KEY]
+            else:
+                sun[_LIGHT_KEY] = marked
+        for datablock in reversed(created):
+            if isinstance(datablock, bpy.types.NodeTree):
+                bpy.data.node_groups.remove(datablock)
+        raise
     return sun
 
 
@@ -1366,14 +1403,19 @@ def _unit(vectors: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
 
 
 class _Images:
-    """Images as linear float arrays, read once per ``shade``; bilinear, repeating samples."""
+    """
+    Images as Blender stores them (float32; sRGB-encoded where the image is sRGB colour), read
+    once per ``shade``; bilinear, repeating samples in linear float64, each texel decoded before
+    the blend, as decoding the whole image first would (at half its memory: a 4K map is 268 MB,
+    not 537).
+    """
 
     def __init__(self) -> None:
-        self._cache: dict[str, npt.NDArray[np.float64] | None] = {}
+        self._cache: dict[str, tuple[npt.NDArray[np.float32], bool] | None] = {}
 
-    def pixels(self, name: str | None) -> npt.NDArray[np.float64] | None:
-        if name is None:
-            return None
+    def _read(self, name: str) -> tuple[npt.NDArray[np.float32], bool] | None:
+        """The image's pixels (H, W, 4) as stored and whether they are sRGB-encoded; None for no
+        image or one without pixels."""
         if name not in self._cache:
             image = bpy.data.images.get(name)
             width, height = (int(image.size[0]), int(image.size[1])) if image is not None else (0, 0)
@@ -1382,18 +1424,22 @@ class _Images:
             else:
                 buffer = np.empty(width * height * 4, dtype=np.float32)
                 image.pixels.foreach_get(buffer)
-                px = buffer.reshape(height, width, 4).astype(np.float64)
-                if not image.is_float and image.colorspace_settings.name == 'sRGB':
-                    rgb = px[..., :3]
-                    px[..., :3] = np.where(rgb <= 0.04045, rgb / 12.92, np.power((rgb + 0.055) / 1.055, 2.4))
-                self._cache[name] = px
+                srgb = not image.is_float and image.colorspace_settings.name == 'sRGB'
+                self._cache[name] = (buffer.reshape(height, width, 4), srgb)
         return self._cache[name]
 
+    def pixels(self, name: str | None) -> npt.NDArray[np.float32] | None:
+        """The image's pixels (H, W, 4) as Blender stores them; None for no image (or one without
+        pixels)."""
+        found = None if name is None else self._read(name)
+        return None if found is None else found[0]
+
     def sample(self, name: str | None, uv: npt.NDArray[np.float64]) -> npt.NDArray[np.float64] | None:
-        """RGBA at each UV, (n, 4); None for no image (or one without pixels)."""
-        px = self.pixels(name)
-        if px is None:
+        """Linear RGBA at each UV, (n, 4); None for no image (or one without pixels)."""
+        found = None if name is None else self._read(name)
+        if found is None:
             return None
+        px, srgb = found
         height, width = px.shape[:2]
         x = uv[:, 0] * width - 0.5
         y = uv[:, 1] * height - 0.5
@@ -1401,8 +1447,18 @@ class _Images:
         fx, fy = (x - x0)[:, None], (y - y0)[:, None]
         x0i, y0i = x0.astype(np.int64) % width, y0.astype(np.int64) % height
         x1i, y1i = (x0i + 1) % width, (y0i + 1) % height
-        return ((px[y0i, x0i] * (1.0 - fx) + px[y0i, x1i] * fx) * (1.0 - fy)
-                + (px[y1i, x0i] * (1.0 - fx) + px[y1i, x1i] * fx) * fy)
+        c00, c01, c10, c11 = (_linear_texels(px[rows, columns], srgb)
+                              for rows, columns in ((y0i, x0i), (y0i, x1i), (y1i, x0i), (y1i, x1i)))
+        return (c00 * (1.0 - fx) + c01 * fx) * (1.0 - fy) + (c10 * (1.0 - fx) + c11 * fx) * fy
+
+
+def _linear_texels(texels: npt.NDArray[np.float32], srgb: bool) -> npt.NDArray[np.float64]:
+    """Texels (n, 4) as stored, in linear float64: sRGB-decoded colour when ``srgb``, alpha as is."""
+    out = texels.astype(np.float64)
+    if srgb:
+        rgb = out[:, :3]
+        out[:, :3] = np.where(rgb <= 0.04045, rgb / 12.92, np.power((rgb + 0.055) / 1.055, 2.4))
+    return out
 
 
 def _settings_for(name: str) -> ToonSettings:
@@ -1430,6 +1486,20 @@ def _shift(a: npt.NDArray[Any], dr: int, dc: int, fill: Any) -> npt.NDArray[Any]
     return out
 
 
+def _back_facing(buffer: GBuffer, index: int, mask: npt.NDArray[np.bool_], normal_matrix: npt.NDArray[np.float64],
+                 view_dir: npt.NDArray[np.float64]) -> npt.NDArray[np.bool_]:
+    """
+    Which of object ``index``'s pixels (``mask``) show a triangle's back, its winding turned from
+    the viewer: EEVEE turns the normal toward the viewer there and only there, so a front face
+    whose smooth or custom normal points away keeps it.
+    """
+    tables = buffer.meshes[index]
+    shown, inverse = np.unique(buffer.tri[mask], return_inverse=True)
+    points = tables.positions[tables.corner_verts[tables.corner_tris[shown]]].astype(np.float64)  # (n, 3, 3)
+    winding = np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]) @ normal_matrix.T
+    return ((winding @ view_dir) < 0.0)[inverse.ravel()]
+
+
 def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _Images, light_dir: npt.NDArray[np.float64],
                   view_dir: npt.NDArray[np.float64]
                   ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.bool_]]:
@@ -1446,10 +1516,10 @@ def _shade_object(buffer: GBuffer, index: int, settings: ToonSettings, images: _
     if len(tables.corner_normals):
         normal_matrix = np.linalg.pinv(rotation).T
         normals = _unit(buffer.corner_values(index, tables.corner_normals)[mask] @ normal_matrix.T)
+        normals[_back_facing(buffer, index, mask, normal_matrix, view_dir)] *= -1.0  # shaded from the side seen
     else:
         normals = np.tile(view_dir, (count, 1))
-    normals[(normals @ view_dir) < 0.0] *= -1.0  # back faces shade from the side seen, as EEVEE's do
-    uv_name = settings.uv_map if settings.uv_map in tables.uv_maps else tables.active_uv
+    uv_name = settings.uv_map if settings.uv_map in tables.uv_maps else tables.render_uv
     uv = (buffer.corner_values(index, tables.uv_maps[uv_name])[mask] if uv_name is not None
           else np.zeros((count, 2)))
 
@@ -1580,7 +1650,7 @@ def _object_alpha(buffer: GBuffer, index: int, own: ToonSettings, images: _Image
             alpha = values
     if own.alpha_from_base_color and isinstance(own.base_color, str):
         tables, mask = buffer.meshes[index], buffer.mask(index)
-        uv_name = own.uv_map if own.uv_map in tables.uv_maps else tables.active_uv
+        uv_name = own.uv_map if own.uv_map in tables.uv_maps else tables.render_uv
         if uv_name is not None and mask.any():
             uv = buffer.corner_values(index, tables.uv_maps[uv_name])[mask]
             sampled = images.sample(own.base_color, _base_uv(_object_named(tables.name), own.base_color, uv))
@@ -1782,6 +1852,7 @@ def light_sweep(objects: Iterable[bpy.types.Object | str], *, azimuths: Sequence
         positive toward the character's left (+X); at most 24.
     :param elevation: Light angle above the horizon, in degrees (-90 to 90).
     :return: As ``snapshot.sheet``; labels read ``"light <azimuth>°"``.
+    :raises TypeError: If ``objects`` is a name rather than a list of them.
     :raises ValueError: For no azimuths or more than 24, or a value out of range.
     """
     if isinstance(azimuths, str) or not isinstance(azimuths, Sequence):  # pyright: ignore[reportUnnecessaryIsInstance] (callers send any JSON)
@@ -1790,6 +1861,8 @@ def light_sweep(objects: Iterable[bpy.types.Object | str], *, azimuths: Sequence
     if not 1 <= len(angles) <= 24:
         raise ValueError(f"azimuths must have 1 to 24 angles, not {len(angles)}")
     up = number(elevation, "elevation", low=-90.0, high=90.0)
+    if isinstance(objects, (str, bytes)) or not isinstance(objects, Iterable):  # pyright: ignore[reportUnnecessaryIsInstance] (callers send any JSON)
+        raise TypeError(f"objects must be a list of objects or names, not {shown(objects)}")
     objs = list(objects)
     panels = [{"objects": objs, "view": view, "mode": "TOON", "light": _direction(a, up), "label": f"light {a:g}°"}
               for a in angles]
@@ -1838,28 +1911,29 @@ def render_eevee(objects: Iterable[bpy.types.Object | str], *, view: str = "fron
     sun = _toon_sun()
     group = _ours(_GROUP, "ShaderNodeTree")
     restore: list[tuple[Any, str, Any]] = []
-    if aim is not None and sun is not None:
-        restore += [(sun, "rotation_mode", sun.rotation_mode), (sun, "rotation_euler", sun.rotation_euler.copy())]
-        sun.rotation_mode = 'XYZ'
-        sun.rotation_euler = aim.to_track_quat('Z', 'Y').to_euler()
-    elif aim is not None and group is not None:
-        node = group.nodes[_LIGHT_NODE]
-        for k, axis in enumerate("XYZ"):
-            socket = node.inputs[axis]
-            restore.append((socket, "default_value", getattr(socket, "default_value")))  # noqa: B009 (per subclass)
-            setattr(socket, "default_value", aim[k])  # noqa: B010
-
     images_before = set(bpy.data.images.keys())
-    scene = bpy.data.scenes.new("AgentToonRender")
-    camera_data = bpy.data.cameras.new("AgentToonRender")
-    camera = bpy.data.objects.new("AgentToonRender", camera_data)
+    scene: bpy.types.Scene | None = None
+    camera: bpy.types.Object | None = None
+    camera_data: bpy.types.Camera | None = None
     own_file = filepath is None
-    if filepath is None:
-        handle, path = tempfile.mkstemp(suffix=".png", prefix="agent_toon_")
-        os.close(handle)
-    else:
-        path = filepath
-    try:
+    path = "" if filepath is None else filepath
+    try:  # whatever fails, the finally turns the light back and removes what was made
+        if aim is not None and sun is not None:
+            restore += [(sun, "rotation_mode", sun.rotation_mode), (sun, "rotation_euler", sun.rotation_euler.copy())]
+            sun.rotation_mode = 'XYZ'
+            sun.rotation_euler = aim.to_track_quat('Z', 'Y').to_euler()
+        elif aim is not None and group is not None:
+            node = group.nodes[_LIGHT_NODE]
+            for k, axis in enumerate("XYZ"):
+                socket = node.inputs[axis]
+                restore.append((socket, "default_value", getattr(socket, "default_value")))  # noqa: B009 (per subclass)
+                setattr(socket, "default_value", aim[k])  # noqa: B010
+        if filepath is None:
+            handle, path = tempfile.mkstemp(suffix=".png", prefix="agent_toon_")
+            os.close(handle)
+        scene = bpy.data.scenes.new("AgentToonRender")
+        camera_data = bpy.data.cameras.new("AgentToonRender")
+        camera = bpy.data.objects.new("AgentToonRender", camera_data)
         scene.collection.objects.link(camera)
         for obj in objs:
             scene.collection.objects.link(obj)
@@ -1901,14 +1975,17 @@ def render_eevee(objects: Iterable[bpy.types.Object | str], *, view: str = "fron
             bpy.data.images.remove(loaded)
         return np.round(buffer.reshape(pixels, pixels, 4) * 255.0).astype(np.uint8)
     finally:
-        bpy.data.scenes.remove(scene)
-        bpy.data.objects.remove(camera)
-        bpy.data.cameras.remove(camera_data)
+        if scene is not None:
+            bpy.data.scenes.remove(scene)
+        if camera is not None:
+            bpy.data.objects.remove(camera)
+        if camera_data is not None:
+            bpy.data.cameras.remove(camera_data)
         for target, attr, value in restore:
             setattr(target, attr, value)
         for name in set(bpy.data.images.keys()) - images_before:
             image = bpy.data.images.get(name)
             if image is not None and image.type == 'RENDER_RESULT':
                 bpy.data.images.remove(image)
-        if own_file and os.path.exists(path):
+        if own_file and path and os.path.exists(path):
             os.remove(path)

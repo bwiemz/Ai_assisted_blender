@@ -9,6 +9,7 @@ Blender::
     python3 tools/agent/unreal/test_ue_runner.py
 """
 
+import fcntl
 import json
 import os
 import sys
@@ -381,6 +382,29 @@ class UERunnerTest(unittest.TestCase):
                                                       "BlenderAgent.Springs.Json": "Fail"})
         with self.assertRaisesRegex(ValueError, "tests"):
             _ = ue.automation_command(Path("/ue/UnrealEditor"), Path("/p/A.uproject"), "A;Quit")
+
+
+    def test_a_timeout_is_told_from_a_kill(self) -> None:
+        """A run killed from outside (as the OOM killer's -9) is not reported as timed out."""
+        with tempfile.TemporaryDirectory() as root:
+            killed = ue._run(["sh", "-c", "kill -9 $$"], Path(root) / "killed.log", 30.0, os.environ)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(killed.returncode, -9)
+            self.assertFalse(killed.timed_out)
+            slow = ue._run(["sleep", "30"], Path(root) / "slow.log", 0.5, os.environ)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(slow.returncode, -9)
+            self.assertTrue(slow.timed_out)
+
+    def test_unreal_runs_alone(self) -> None:
+        """A run while another holds the lock is refused, naming the lock."""
+        with tempfile.TemporaryDirectory() as root:
+            lock = Path(root) / "ue.lock"
+            with mock.patch.dict(os.environ, {"BLENDER_AGENT_UE_LOCK": str(lock)}):
+                with lock.open("w") as held:
+                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with self.assertRaisesRegex(RuntimeError, "ue.lock"):
+                        _ = ue._run(["true"], Path(root) / "run.log", 5.0, os.environ)  # pyright: ignore[reportPrivateUsage]
+                done = ue._run(["true"], Path(root) / "run.log", 5.0, os.environ)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(done.returncode, 0)
 
 
 if __name__ == "__main__":

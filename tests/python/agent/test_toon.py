@@ -17,6 +17,7 @@ import time
 import unittest
 from collections.abc import Callable, Sequence
 from typing import Any, cast, override
+from unittest import mock
 
 import agent
 import bpy
@@ -648,3 +649,123 @@ class ToonAntiAliasTest(unittest.TestCase):
             _ = agent.snapshot.view_pixels([card], "front", "TOON", size=2048, aa=4)
         with self.assertRaisesRegex(ValueError, "aa"):
             _ = agent.snapshot.multiview([card], views=["front"], modes=["TOON"], size=64, aa=7)
+
+
+class ToonMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors in ``agent.toon`` (G25 and the Phase A review)."""
+
+    @override
+    def setUp(self) -> None:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_render_eevee_leaves_nothing_on_failure(self) -> None:
+        """A render that fails before EEVEE runs turns the sun back and leaves no scene or camera."""
+        obj = sphere()
+        _ = agent.toon.setup(obj)
+        sun = agent.toon.light((0.0, -1.0, 1.0))
+        before = tuple(sun.rotation_euler[:])
+        scenes, cameras, objects = set(bpy.data.scenes.keys()), set(bpy.data.cameras.keys()), set(bpy.data.objects.keys())
+        with mock.patch("tempfile.mkstemp", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            _ = agent.toon.render_eevee([obj], size=32, light=(1.0, 0.0, 0.0))
+        self.assertEqual(tuple(sun.rotation_euler[:]), before)
+        self.assertEqual(set(bpy.data.scenes.keys()), scenes)
+        self.assertEqual(set(bpy.data.cameras.keys()), cameras)
+        self.assertEqual(set(bpy.data.objects.keys()), objects)
+
+    def test_cpu_turns_only_back_faces(self) -> None:
+        """EEVEE turns a normal toward the viewer on back faces only: on a front face whose (custom)
+        normals point away, the CPU view shades the side they point to, so toward and away differ."""
+        tones: list[np.ndarray] = []
+        for sign in (-1.0, 1.0):  # the card faces the front view (-Y); its normals toward it, then away
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            _ = bpy.ops.mesh.primitive_plane_add(size=2.0, rotation=(math.pi / 2.0, 0.0, 0.0))
+            card = bpy.context.active_object
+            assert card is not None and isinstance(card.data, bpy.types.Mesh)
+            card.data.normals_split_custom_set([(0.0, sign, 0.0)] * len(card.data.loops))
+            _ = agent.toon.setup(card, shadow_softness=0.0)
+            buffer = agent.snapshot.gbuffer([card], "front", size=32)
+            tones.append(agent.toon.shade(buffer, light=(0.0, -1.0, 0.0), outlines=False)[16, 16].copy())
+        self.assertFalse(np.array_equal(tones[0], tones[1]), f"toward and away both shade {tones[0]}")
+
+    def test_cpu_samples_the_render_uv_map(self) -> None:
+        """With no uv_map set, the CPU view samples the UV map that renders (as the material's UV
+        node does in EEVEE), not the one active for editing."""
+        _ = bpy.ops.mesh.primitive_plane_add(size=2.0, rotation=(math.pi / 2.0, 0.0, 0.0))
+        card = bpy.context.active_object
+        assert card is not None and isinstance(card.data, bpy.types.Mesh)
+        mesh = card.data
+        for name, u in (("Edit", 0.25), ("Render", 0.75)):
+            layer = mesh.uv_layers.new(name=name)
+            assert layer is not None
+            layer.uv.foreach_set("vector", [u, 0.5] * len(mesh.loops))
+        mesh.uv_layers.active = mesh.uv_layers["Edit"]
+        mesh.uv_layers["Render"].active_render = True
+        image = bpy.data.images.new("halves", 2, 1)
+        image.pixels.foreach_set([1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0])  # red, then blue
+        _ = agent.toon.setup(card, shadow_softness=0.0, base_color="halves")
+        px = agent.toon.shade(agent.snapshot.gbuffer([card], "front", size=32), light=(0.0, -1.0, 0.0), outlines=False)
+        red, blue = int(px[16, 16, 0]), int(px[16, 16, 2])
+        self.assertGreater(blue, red, "the CPU view sampled the edit map, not the render map")
+
+    def test_light_leaves_nothing_on_failure(self) -> None:
+        """A sun whose drivers fail is not left made, and an existing one is not left turned."""
+        with mock.patch.object(agent.toon, "_drive", side_effect=RuntimeError("driver")), \
+                self.assertRaises(RuntimeError):
+            _ = agent.toon.light((1.0, 0.0, 0.0))
+        self.assertNotIn("AgentToonLight", bpy.data.objects)
+        self.assertNotIn("AgentToonLight", bpy.data.lights)
+        sun = agent.toon.light((1.0, 0.0, 0.0))
+        before = tuple(sun.rotation_euler[:])
+        with mock.patch.object(agent.toon, "_drive", side_effect=RuntimeError("driver")), \
+                self.assertRaises(RuntimeError):
+            _ = agent.toon.light((0.0, 1.0, 0.0))
+        self.assertEqual(tuple(sun.rotation_euler[:]), before)
+
+    def test_remove_deletes_only_its_own_materials(self) -> None:
+        """remove deletes the materials setup made, not another one whose name starts AgentToon."""
+        obj = sphere()
+        original = bpy.data.materials.new("Skin")
+        cast(bpy.types.Mesh, obj.data).materials.append(original)
+        _ = agent.toon.setup(obj)
+        mine = bpy.data.materials.new("AgentToonMine")
+        obj.material_slots[0].material = mine  # the user's own, named like toon's, in toon's slot
+        agent.toon.remove(obj)
+        self.assertIs(obj.material_slots[0].material, original)
+        self.assertIn("AgentToonMine", bpy.data.materials)
+        other = sphere()
+        _ = agent.toon.setup(other)
+        made = other.material_slots[0].material
+        assert made is not None
+        made_name = made.name
+        agent.toon.remove(other)
+        self.assertNotIn(made_name, bpy.data.materials)  # setup's own, unused: deleted
+
+    def test_light_sweep_refuses_a_bare_name(self) -> None:
+        obj = sphere()
+        with self.assertRaisesRegex(TypeError, "objects"):
+            _ = agent.toon.light_sweep(cast(Any, obj.name), size=32)
+
+    def test_images_are_kept_as_float32(self) -> None:
+        """A texture is held as the float32 Blender stores (half float64's memory), and samples
+        decode sRGB exactly as decoding the whole texture first did."""
+        image = bpy.data.images.new("tex", 4, 4)
+        values = np.linspace(0.0, 1.0, 64, dtype=np.float32)
+        image.pixels.foreach_set(cast(Any, values))
+        images = agent.toon._Images()  # pyright: ignore[reportPrivateUsage] (the texture cache under test)
+        stored = images.pixels("tex")
+        assert stored is not None
+        self.assertEqual(stored.dtype, np.float32)
+        uv = np.array([[0.125, 0.125], [0.3, 0.7], [0.9, 0.55], [-0.2, 1.3]])
+        sampled = images.sample("tex", uv)
+        assert sampled is not None
+        px = stored.astype(np.float64)  # an 8-bit image keeps the values rounded to 1/255
+        rgb = px[..., :3]
+        px[..., :3] = np.where(rgb <= 0.04045, rgb / 12.92, np.power((rgb + 0.055) / 1.055, 2.4))
+        x, y = uv[:, 0] * 4 - 0.5, uv[:, 1] * 4 - 0.5
+        x0, y0 = np.floor(x), np.floor(y)
+        fx, fy = (x - x0)[:, None], (y - y0)[:, None]
+        x0i, y0i = x0.astype(np.int64) % 4, y0.astype(np.int64) % 4
+        x1i, y1i = (x0i + 1) % 4, (y0i + 1) % 4
+        expected = ((px[y0i, x0i] * (1.0 - fx) + px[y0i, x1i] * fx) * (1.0 - fy)
+                    + (px[y1i, x0i] * (1.0 - fx) + px[y1i, x1i] * fx) * fy)
+        np.testing.assert_array_equal(sampled, expected)

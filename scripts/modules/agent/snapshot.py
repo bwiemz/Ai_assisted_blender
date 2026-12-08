@@ -571,6 +571,9 @@ class MeshTables:
     uv_maps: Mapping[str, npt.NDArray[np.float32]]
     #: The active UV map, None without UV maps.
     active_uv: str | None = None
+    #: The UV map that renders (``active_render``: the one a material's UV node with no map name
+    #: reads), None without UV maps.
+    render_uv: str | None = None
     #: Attributes ``gbuffer`` was asked for: name -> (domain, values), one row per element of
     #: the domain ('POINT', 'CORNER' or 'FACE').
     attributes: Mapping[str, tuple[str, npt.NDArray[np.float64]]] = field(default_factory=dict[str, Any])
@@ -635,6 +638,7 @@ def _mesh_tables(name: str, matrix_world: Matrix, mesh: bpy.types.Mesh | None,
         material_indices=ints(len(mesh.polygons), mesh.polygons, "material_index"),
         uv_maps={layer.name: floats(corners, layer.uv, "vector", 2) for layer in mesh.uv_layers},
         active_uv=mesh.uv_layers.active.name if mesh.uv_layers.active is not None else None,
+        render_uv=next((layer.name for layer in mesh.uv_layers if layer.active_render), None),
         attributes={n: read for n in attributes if (read := _read_attribute(mesh, n)) is not None},
     )
 

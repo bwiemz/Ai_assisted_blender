@@ -215,6 +215,26 @@ def _influences(obj: bpy.types.Object, armature_obj: bpy.types.Object) -> tuple[
     return counts, max(counts, default=0)
 
 
+def _dropped_deformers(obj: bpy.types.Object) -> list[str]:
+    """The shown modifiers besides Armature whose movement glTF leaves out of a keyed mesh: it
+    keeps the keys (and writes the stored basis) when the evaluated mesh still has them, which
+    deforming modifiers allow and generating ones do not. Empty for a mesh without keys."""
+    mesh = obj.data
+    if not isinstance(mesh, bpy.types.Mesh) or mesh.shape_keys is None:
+        return []
+    moving = [m.name for m in obj.modifiers if m.type != 'ARMATURE' and m.show_viewport]
+    if not moving:
+        return []
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    evaluated = obj.evaluated_get(depsgraph)
+    shown = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+    try:
+        keeps = shown is not None and shown.shape_keys is not None
+    finally:
+        evaluated.to_mesh_clear()
+    return moving if keeps else []
+
+
 def _mesh_issues(obj: bpy.types.Object, target: str) -> list[Issue]:
     issues: list[Issue] = []
     mesh = obj.data
@@ -229,6 +249,13 @@ def _mesh_issues(obj: bpy.types.Object, target: str) -> list[Issue]:
         issues.append(Issue("NGONS", obj.name, f"mesh {obj.name!r} has {ngons} faces of more than 4 sides: the "
                             "engine triangulates them its own way, which can fold or shade badly", "triangulate them",
                             {"target": target, "count": ngons}))
+    moving = _dropped_deformers(obj) if FILE_FORMAT[target] == "GLTF" else []
+    if moving:
+        issues.append(Issue("KEYED_DEFORM_DROPPED", obj.name,
+                            f"glTF writes {obj.name!r} as its stored shape-key basis with its keys, leaving "
+                            f"{', '.join(map(repr, moving))} out of the file; apply them (keys go with them) or "
+                            "remove them if the shape they make matters", None,
+                            {"target": target, "modifiers": moving}))
     armature_obj = armature_of(obj)
     if armature_obj is not None:
         counts, most = _influences(obj, armature_obj)
@@ -296,7 +323,10 @@ def check(objects: Sequence[bpy.types.Object] | bpy.types.Object, *, target: str
     - ``UNWEIGHTED_VERTICES`` on a skinned mesh, ``NO_UVS``: need a person;
     - ``NGONS``: fixable (triangulated);
     - ``NAMING`` (Unreal's SM_, SK_, M_, T_ prefixes; UE5 only): fixable (renamed);
-    - ``TEXTURE_NOT_POWER_OF_TWO``: needs a person.
+    - ``TEXTURE_NOT_POWER_OF_TWO``: needs a person;
+    - ``KEYED_DEFORM_DROPPED`` (glTF): a mesh with shape keys and shown deforming modifiers
+      (besides Armature) is written as its stored basis with its keys, those modifiers' movement
+      left out; needs a person.
 
     :param target: ``UE5``, ``UNITY`` or ``GODOT``.
     :param socket_bones: Bones that objects not among ``objects`` will ride in the file (the

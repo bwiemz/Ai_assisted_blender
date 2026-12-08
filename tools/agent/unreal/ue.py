@@ -24,6 +24,7 @@ to its own Zen server on ``ZEN_PORT``, which must already run (``run_script`` re
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -31,6 +32,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -70,6 +72,8 @@ class UERun:
     errors: list[str]
     warnings: list[str]
     seconds: float
+    #: Whether the runner killed it at its timeout (-9 then), not something else (the OOM killer).
+    timed_out: bool = False
 
 
 def engine_root() -> Path:
@@ -555,18 +559,34 @@ def _log(project: Path, name: str) -> Path:
     return logs / name
 
 
+def _lock_path() -> Path:
+    """The lock every Unreal run holds: ``BLENDER_AGENT_UE_LOCK``, else one in the user's runtime
+    folder (or the temporary folder)."""
+    named = os.environ.get("BLENDER_AGENT_UE_LOCK")
+    if named:
+        return Path(named)
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / "blender_agent_ue.lock"
+
+
 def _run(line: Sequence[str], log: Path, timeout: float, env: Mapping[str, str]) -> UERun:
     start = time.monotonic()
-    with log.open("w", encoding="utf-8", errors="replace") as out:
-        # Its own process group, so that a timeout kills what it started too (UBT's dotnet, the
-        # editor under bwrap), not only the first process.
-        process = subprocess.Popen(list(line), stdout=out, stderr=subprocess.STDOUT, env=dict(env),
-                                   start_new_session=True)
-        try:
-            returncode = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            returncode = -9
-            _ = process.wait()
+    lock_path = _lock_path()
+    with lock_path.open("a") as lock:
+        try:  # Unreal runs alone: it takes 10-20 GB, and two editors on one project collide
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as ex:
+            raise RuntimeError(f"another Unreal run holds {lock_path}: Unreal runs alone; wait for it to end") from ex
+        timed_out = False
+        with log.open("w", encoding="utf-8", errors="replace") as out:
+            # Its own process group, so that a timeout kills what it started too (UBT's dotnet, the
+            # editor under bwrap), not only the first process.
+            process = subprocess.Popen(list(line), stdout=out, stderr=subprocess.STDOUT, env=dict(env),
+                                       start_new_session=True)
+            try:
+                returncode = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                returncode, timed_out = -9, True
+                _ = process.wait()
     errors, warnings = parse_log(log.read_text(encoding="utf-8", errors="replace").splitlines())
-    return UERun(returncode, log, errors, warnings, time.monotonic() - start)
+    return UERun(returncode, log, errors, warnings, time.monotonic() - start, timed_out)

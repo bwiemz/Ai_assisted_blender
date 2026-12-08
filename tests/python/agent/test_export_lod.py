@@ -8,6 +8,7 @@
 """LOD levels that keep their source's shape keys, shape-key drivers and attributes
 (``agent.export.make_lods``), and the morph targets export manifests list per level."""
 
+import json
 import math
 import shutil
 import tempfile
@@ -15,6 +16,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import cast, override
+from unittest import mock
 
 import agent
 import bpy
@@ -299,6 +301,99 @@ class ManifestMorphTest(unittest.TestCase):
         failed = [c for c in export.verify(manifest["manifest_path"])["failed"] if c["check"] == "morph targets"]
         self.assertEqual(len(failed), 1, failed)
         self.assertIn("MORPH_MISMATCH", failed[0]["message"])
+
+
+class LodMinorsTest(unittest.TestCase):
+    """Gap list 5's deferred minors in ``make_lods`` and the export checks (G28, Phase A)."""
+
+    folder: Path
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.folder = Path(tempfile.mkdtemp(prefix="agent_lod_minor_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def test_levels_keep_the_active_key(self) -> None:
+        """A level shows the key its source shows (a middle one here: a new object's default is
+        the first), not the last one it was given."""
+        head = keyed_head(subdivisions=0)
+        head.active_shape_key_index = 20
+        head.show_only_shape_key = True
+        chain = export.make_lods(head, ratios=(1.0, 0.5))
+        self.assertEqual(chain[1].active_shape_key_index, 20)
+
+    def test_failed_rerun_keeps_the_old_levels(self) -> None:
+        """make_lods run again keeps the levels it made before until the new ones are made."""
+        head = keyed_head(subdivisions=0)
+        first = export.make_lods(head, ratios=(1.0, 0.5))
+        name = first[1].name
+        record = lod_module.lod_record(first[1])
+        assert record is not None
+        before = sorted(bpy.data.objects.keys())
+        for broken in ("_Surface", "_lost_attributes"):
+            with self.subTest(broken=broken), mock.patch.object(lod_module, broken, side_effect=RuntimeError(broken)), \
+                    self.assertRaises(RuntimeError):
+                _ = export.make_lods(head, ratios=(1.0, 0.25))
+            self.assertEqual(sorted(bpy.data.objects.keys()), before)
+            kept = lod_module.lod_record(bpy.data.objects[name])
+            assert kept is not None
+            self.assertEqual(kept["triangles"], record["triangles"])
+        again = export.make_lods(head, ratios=(1.0, 0.25))
+        self.assertEqual([lod.name for lod in again[1:]], [name])
+        self.assertEqual(sorted(bpy.data.objects.keys()), before)
+
+    def test_lost_attributes_see_a_changed_type(self) -> None:
+        source, reduced = bpy.data.meshes.new("source"), bpy.data.meshes.new("reduced")
+        _ = source.attributes.new("mask", 'FLOAT', 'POINT')
+        _ = reduced.attributes.new("mask", 'INT', 'FACE')
+        self.assertEqual(lod_module._lost_attributes(source, reduced), ["mask"])  # pyright: ignore[reportPrivateUsage] (the comparison under test)
+
+    def test_absolute_keys_and_a_moved_basis(self) -> None:
+        """Absolute keys stay absolute, and a level is made from the basis key, not from stored
+        positions that differ from it."""
+        head = keyed_head(subdivisions=0)
+        key_of(head).use_relative = False
+        mesh = cast(bpy.types.Mesh, head.data)
+        co = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
+        mesh.vertices.foreach_get("co", co)
+        basis_centre = co.reshape(-1, 3).mean(axis=0)
+        mesh.vertices.foreach_set("co", co + 0.05)
+        chain = export.make_lods(head, ratios=(1.0, 0.5))
+        self.assertFalse(key_of(chain[1]).use_relative)
+        level = cast(bpy.types.Mesh, chain[1].data)
+        moved = np.empty(len(level.vertices) * 3, dtype=np.float64)
+        level.vertices.foreach_get("co", moved)
+        self.assertLess(float(np.abs(moved.reshape(-1, 3).mean(axis=0) - basis_centre).max()), 0.02)
+
+    def test_gltf_check_warns_of_dropped_deformation(self) -> None:
+        """glTF writes a keyed mesh's basis with its keys and leaves a deforming modifier's movement
+        out: check says so for GODOT, and the manifest's issues carry it."""
+        head = keyed_head(subdivisions=0)
+        _ = head.modifiers.new("Wobble", 'DISPLACE')
+        found = [issue for issue in export.check([head], target="GODOT") if issue.code == "KEYED_DEFORM_DROPPED"]
+        self.assertEqual(len(found), 1)
+        self.assertIn("Wobble", found[0].message)
+        self.assertNotIn("KEYED_DEFORM_DROPPED", {issue.code for issue in export.check([head], target="UE5")})
+        _ = head.modifiers.new("Smooth", 'SUBSURF')  # generates: the keys are dropped instead
+        self.assertNotIn("KEYED_DEFORM_DROPPED", {issue.code for issue in export.check([head], target="GODOT")})
+
+    def test_to_engine_names_the_target(self) -> None:
+        with self.assertRaisesRegex(ValueError, "target.*UE4"):
+            _ = export.to_engine("UE4")
+        with self.assertRaisesRegex(TypeError, "target"):
+            _ = export.to_engine(cast(str, cast(object, 5)))
+
+    def test_verify_names_a_malformed_lod_list(self) -> None:
+        head = keyed_head(subdivisions=0)
+        _ = export.make_lods(head, ratios=(1.0, 0.5))
+        manifest = export.export_asset([head], target="UE5", out_dir=str(self.folder))
+        path = Path(manifest["manifest_path"])
+        written = json.loads(path.read_text())
+        written["lods"][1]["level"] = "one"
+        _ = path.write_text(json.dumps(written))
+        with self.assertRaisesRegex(ValueError, "malformed"):
+            _ = export.verify(str(path))
 
 
 if __name__ == "__main__":
