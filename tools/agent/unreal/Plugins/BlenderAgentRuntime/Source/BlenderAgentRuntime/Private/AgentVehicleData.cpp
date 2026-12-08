@@ -99,6 +99,22 @@ static bool Wheel(const FObject& Object, const FString& Where, FAgentWheel& Out,
 }
 } // namespace AgentVehicleJson
 
+namespace AgentVehicleSimulation
+{
+/**
+ * Reaches Chaos's simulation of a vehicle, which UChaosVehicleMovementComponent keeps protected with no getter: a
+ * pointer to the member, formed in a class derived from it (as C++ allows), reads it on any component. Never made.
+ */
+struct FReach final : UChaosVehicleMovementComponent
+{
+	/** Component's simulation; null before Chaos makes its vehicle. */
+	static UChaosVehicleSimulation* Of(UChaosVehicleMovementComponent& Component)
+	{
+		return (Component.*(&FReach::VehicleSimulationPT)).Get();
+	}
+};
+} // namespace AgentVehicleSimulation
+
 bool UAgentVehicleData::ParseJson(const FString& Text, FAgentVehicleContents& Out, FString& OutError)
 {
 	using namespace AgentVehicleJson;
@@ -155,6 +171,26 @@ bool UAgentVehicleData::ParseJson(const FString& Text, FAgentVehicleContents& Ou
 		{
 			return false;
 		}
+		// One wheel twice would get one size, or two setups on one bone.
+		const FAgentWheel& Parsed = Read.Wheels.Last();
+		for (int32 Earlier = 0; Earlier < Index; ++Earlier)
+		{
+			if (Read.Wheels[Earlier].Bone == Parsed.Bone)
+			{
+				return Fail(OutError, FString::Printf(TEXT("%sbone: %s is wheels[%d]'s bone too"), *Where,
+					*Parsed.Bone.ToString(), Earlier));
+			}
+			if (Read.Wheels[Earlier].Slot == Parsed.Slot)
+			{
+				return Fail(OutError, FString::Printf(TEXT("%sslot: %s is wheels[%d]'s slot too"), *Where,
+					*Parsed.Slot.ToString(), Earlier));
+			}
+		}
+	}
+	if (Read.Wheels.IsEmpty())
+	{
+		// ApplyTo would leave the vehicle no wheels.
+		return Fail(OutError, TEXT("wheels: expected at least one wheel"));
 	}
 	if (!Number(Root, FString(), TEXT("wheelbase"), Read.Wheelbase, OutError)
 		|| !Number(Root, FString(), TEXT("track_front"), Read.TrackFront, OutError)
@@ -285,12 +321,33 @@ FVector UAgentVehicleData::InRootBodyFrame(const USkeletalMeshComponent* Mesh, c
 
 void UAgentVehicleWheel::Init(UChaosWheeledVehicleMovementComponent* InVehicleSim, int32 InWheelIndex)
 {
+	bool bResized = false;
 	if (InVehicleSim != nullptr && InVehicleSim->WheelSetups.IsValidIndex(InWheelIndex))
 	{
-		Resize(this, InVehicleSim->GetAssetUserData<UAgentVehicleWheelSizes>(),
+		bResized = Resize(this, InVehicleSim->GetAssetUserData<UAgentVehicleWheelSizes>(),
 			InVehicleSim->WheelSetups[InWheelIndex].BoneName);
 	}
 	Super::Init(InVehicleSim, InWheelIndex);
+	if (bResized)
+	{
+		SimulateOwnSize(*InVehicleSim, InWheelIndex);
+	}
+}
+
+void UAgentVehicleWheel::SimulateOwnSize(UChaosWheeledVehicleMovementComponent& Vehicle, int32 Index)
+{
+	UChaosVehicleSimulation* Simulation = AgentVehicleSimulation::FReach::Of(Vehicle);
+	if (Simulation == nullptr || !Simulation->PVehicle.IsValid() || !Simulation->PVehicle->Wheels.IsValidIndex(Index))
+	{
+		return;  // No vehicle made (outside a game world's physics): nothing simulates the wheel yet.
+	}
+	// Chaos made the simulated wheel from the class default's setup (SetupVehicle), then gave it its drive; it makes
+	// the wheels (CreateWheels) before it adds the vehicle to its manager, so the physics thread does not run it yet.
+	Chaos::FSimpleWheelSim& Simulated = Simulation->PVehicle->Wheels[Index];
+	SimulatedConfig = Simulated.Setup();
+	SimulatedConfig.WheelRadius = WheelRadius;
+	SimulatedConfig.WheelWidth = WheelWidth;
+	Simulation->InitializeWheel(Index, &SimulatedConfig);
 }
 
 bool UAgentVehicleWheel::Resize(UChaosVehicleWheel* Wheel, const UAgentVehicleWheelSizes* Sizes, FName Bone)

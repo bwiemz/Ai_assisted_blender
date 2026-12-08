@@ -31,8 +31,9 @@ public:
 	/**
 	 * The grapple point nearest Location within MaxDistance that can be seen from VisibleFrom (a character's eyes):
 	 * in WorldContextObject's world, a line trace on the Visibility channel from VisibleFrom toward it hits nothing
-	 * closer than VISIBILITY_SLACK cm short of it (the surface it is on is allowed). Without a world every point can be
-	 * seen. As FindNearestLedge otherwise.
+	 * closer than VISIBILITY_SLACK cm short of it (the surface it is on is allowed). The trace ignores the looker:
+	 * WorldContextObject if it is an actor, else the actor it belongs to (so a character's own body hides nothing from
+	 * its eyes). Without a world every point can be seen. As FindNearestLedge otherwise.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "BlenderAgent|Traversal", meta = (WorldContext = "WorldContextObject"))
 	static bool FindGrapplePoint(const UObject* WorldContextObject, const UAgentGameplayData* Data, FVector Location,

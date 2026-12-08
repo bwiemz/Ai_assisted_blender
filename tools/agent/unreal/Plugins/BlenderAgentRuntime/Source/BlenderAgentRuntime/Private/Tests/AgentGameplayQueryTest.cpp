@@ -61,12 +61,13 @@ UAgentGameplayData* MakeData()
 }
 
 /** A static Cube (100 cm a side) at Centre, scaled by Scale, in World. */
-void Box(UWorld* World, const FVector& Centre, const FVector& Scale)
+AStaticMeshActor* Box(UWorld* World, const FVector& Centre, const FVector& Scale)
 {
 	UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
 	AStaticMeshActor* Actor = World->SpawnActor<AStaticMeshActor>(Centre, FRotator::ZeroRotator);
 	Actor->GetStaticMeshComponent()->SetStaticMesh(Cube);
 	Actor->SetActorScale3D(Scale);
+	return Actor;
 }
 } // namespace AgentGameplayQueryTest
 
@@ -132,7 +133,7 @@ bool FAgentGameplayQueryTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	UWorld* World = Wrapper.GetTestWorld();
-	Box(World, FVector(250.0, 100.0, 800.0), FVector(0.5, 0.5, 4.0));
+	AStaticMeshActor* Pillar = Box(World, FVector(250.0, 100.0, 800.0), FVector(0.5, 0.5, 4.0));
 	Box(World, FVector(500.0, 400.0, 550.0), FVector(1.0, 1.0, 1.0));
 	Wrapper.TickTestWorld();
 	TestTrue(TEXT("a grapple point the eyes see"), UAgentTraversalLibrary::FindGrapplePoint(World, Data, Location,
@@ -143,6 +144,14 @@ bool FAgentGameplayQueryTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Near, seen from elsewhere"), Point.Position, FVector(500.0, 0.0, 600.0));
 	TestFalse(TEXT("Far is beyond 299 cm"), UAgentTraversalLibrary::FindGrapplePoint(World, Data, Location, 299.0f,
 		Eyes, Point));
+	// The looker's own body hides nothing from its eyes: the pillar, as the looker (the world context, or a component
+	// of it, as an ability or a character's Blueprint passes), does not hide Near.
+	TestTrue(TEXT("the looker's own body hides nothing"), UAgentTraversalLibrary::FindGrapplePoint(Pillar, Data,
+		Location, 1000.0f, Eyes, Point));
+	TestEqual(TEXT("Near, past the looker's own body"), Point.Position, FVector(500.0, 0.0, 600.0));
+	TestTrue(TEXT("nor a component of it"), UAgentTraversalLibrary::FindGrapplePoint(Pillar->GetStaticMeshComponent(),
+		Data, Location, 1000.0f, Eyes, Point));
+	TestEqual(TEXT("Near, past the looker's own component"), Point.Position, FVector(500.0, 0.0, 600.0));
 	Wrapper.DestroyTestWorld(false);
 	return true;
 }

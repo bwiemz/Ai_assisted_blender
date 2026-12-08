@@ -91,8 +91,9 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Vehicle")
 	FVector CenterOfMass = FVector::ZeroVector;
 
-	/** Read an AGENT_VEHICLE file written for UE5. On bad input, returns false and says why in OutError (naming the
-	 * field, such as "wheels[0].radius"); Out is then unchanged. */
+	/** Read an AGENT_VEHICLE file written for UE5: at least one wheel, no two on one bone or in one slot. On bad
+	 * input, returns false and says why in OutError (naming the field, such as "wheels[0].radius"); Out is then
+	 * unchanged. */
 	static bool ParseJson(const FString& Text, FAgentVehicleContents& Out, FString& OutError);
 
 	/** Replace the vehicle with the JSON's (ParseJson); on bad input the asset is unchanged. */
@@ -133,8 +134,10 @@ public:
 };
 
 /** A Chaos wheel sized by BlenderAgent: when the vehicle makes it, it takes the radius and width that
- * UAgentVehicleData::ApplyTo recorded for its setup's bone. Subclass it for steering, brakes and the rest (as
- * Unreal's vehicle template has front and rear wheel classes); ApplyTo keeps such a subclass. */
+ * UAgentVehicleData::ApplyTo recorded for its setup's bone, and Chaos simulates it at them (Chaos builds a simulated
+ * wheel from its class default's setup, so the wheel gives the simulation a setup of its own: Chaos's, with its drive,
+ * at this radius and width). Subclass it for steering, brakes and the rest (as Unreal's vehicle template has front
+ * and rear wheel classes); ApplyTo keeps such a subclass. */
 UCLASS(BlueprintType, Blueprintable)
 class BLENDERAGENTRUNTIME_API UAgentVehicleWheel : public UChaosVehicleWheel
 {
@@ -145,4 +148,11 @@ public:
 
 	/** Set Wheel's radius and width from Sizes' wheel on Bone, if it has one; false otherwise. */
 	static bool Resize(UChaosVehicleWheel* Wheel, const UAgentVehicleWheelSizes* Sizes, FName Bone);
+
+private:
+	/** Point the wheel Vehicle simulates at Index at SimulatedConfig: its setup, at this wheel's radius and width. */
+	void SimulateOwnSize(UChaosWheeledVehicleMovementComponent& Vehicle, int32 Index);
+
+	/** What the vehicle's simulation reads for this wheel once it is sized (see SimulateOwnSize). */
+	Chaos::FSimpleWheelConfig SimulatedConfig;
 };

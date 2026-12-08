@@ -726,7 +726,8 @@ def export_vehicle(armature: bpy.types.Object, filepath: str, *, target: str = "
       (``wheel_<slot>``, where the engine's wheel setup attaches it), "position" (its centre),
       "radius", "width"}.
     - "wheelbase", "track_front", "track_rear": as ``report`` gives them, in engine units.
-    - "mass": kilograms (``report``'s, at its default density); "center_of_mass": a position.
+    - "mass": kilograms (``report``'s, at its default density), over 0; "center_of_mass": a
+      position.
     - "filepath": where it was written.
 
     Positions are in the armature's own space (from its origin, where ``rig`` put the root bone on
@@ -740,7 +741,9 @@ def export_vehicle(armature: bpy.types.Object, filepath: str, *, target: str = "
     :param target: ``UE5``, ``UNITY`` or ``GODOT``.
     :return: What was written.
     :raises TypeError: If ``armature`` is not an object.
-    :raises ValueError: As ``report`` for ``armature``, or for a bad target or file path.
+    :raises ValueError: As ``report`` for ``armature``; for a vehicle without wheels, or of no
+        mass (its parts without volume), which an engine's wheeled vehicle cannot be; or for a bad
+        target or file path.
     """
     if not isinstance(cast(object, armature), bpy.types.Object):
         raise TypeError(f"armature must be an object, not {shown(armature)}")
@@ -754,6 +757,12 @@ def export_vehicle(armature: bpy.types.Object, filepath: str, *, target: str = "
         raise ValueError(f"filepath must name a .json file, not {filepath!r}")
     numbers = report(armature)
     ahead, wheels, _names = _record(armature)
+    if not wheels:
+        raise ValueError(f"armature {armature.name!r} has no wheels: an engine's wheeled vehicle needs one "
+                         "(report gives a vehicle's numbers without)")
+    if numbers["mass"] <= 0.0:
+        raise ValueError(f"armature {armature.name!r} has no mass (its parts have no volume): an engine's vehicle "
+                         "needs a mass over 0")
     engine = to_engine(target)
     per_meter = float(EXPORT_SETTINGS[target]["per_meter"])
     bones = cast(bpy.types.Armature, armature.data).bones

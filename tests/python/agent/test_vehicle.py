@@ -527,5 +527,21 @@ class VehicleTest(unittest.TestCase):
                     _ = vehicle.export_vehicle(cast(bpy.types.Object, target), **{"filepath": where, **options})
                 self.assertFalse((Path(name) / "refused").exists())
 
+    def test_export_vehicle_unfit(self) -> None:
+        """No file for a vehicle an engine's wheeled-vehicle setup refuses: one of no mass (its parts'
+        triangles gone) or one without wheels."""
+        armature = vehicle.rig(car())
+        boat = vehicle.rig([car()[0]], wheels=[])
+        for part in armature.children:
+            if part.type == 'MESH':
+                mesh_of(part).clear_geometry()
+        self.assertEqual(vehicle.report(armature)["mass"], 0.0)
+        with tempfile.TemporaryDirectory() as name:
+            for rigged, message in ((armature, "mass"), (boat, "wheels")):
+                path = Path(name) / f"{rigged.name}.json"
+                with self.subTest(armature=rigged.name), self.assertRaisesRegex(ValueError, message):
+                    _ = vehicle.export_vehicle(rigged, str(path))
+                self.assertFalse(path.exists())
+
 if __name__ == "__main__":
     _ = unittest.main()

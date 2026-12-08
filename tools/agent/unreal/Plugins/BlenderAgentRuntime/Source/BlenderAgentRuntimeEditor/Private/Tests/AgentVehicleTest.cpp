@@ -9,12 +9,16 @@
 
 #include "ChaosWheeledVehicleMovementComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Engine/CollisionProfile.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/World.h"
+#include "GameFramework/Pawn.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
+#include "Tests/AutomationCommon.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -103,8 +107,17 @@ bool FAgentVehicleApplyTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("its forward"), Data->Forward, FVector(1.0, 0.0, 0.0));
 	TestEqual(TEXT("its centre of mass"), Data->CenterOfMass, FVector(0.0, 5.0, 60.0));
 
+	// No wheels at all: ApplyTo would leave the vehicle none.
+	const int32 WheelsStart = Text.Find(TEXT("\"wheels\": ["));
+	const int32 WheelsEnd = Text.Find(TEXT("\"wheelbase\""));
+	TestTrue(TEXT("the fixture lists its wheels"), WheelsStart != INDEX_NONE && WheelsEnd > WheelsStart);
+	const FString NoWheels = Text.Left(WheelsStart) + TEXT("\"wheels\": [],\n") + Text.Mid(WheelsEnd);
 	const TPair<FString, FString> Refused[] = {
 		{Changed(*this, TEXT("\"target\": \"UE5\""), TEXT("\"target\": \"GODOT\"")), TEXT("target")},
+		{NoWheels, TEXT("wheels: expected at least one wheel")},
+		// Two wheels on one bone (or in one slot) would be one wheel twice.
+		{Changed(*this, TEXT("\"bone\": \"wheel_FR\""), TEXT("\"bone\": \"wheel_FL\"")), TEXT("wheels[1].bone")},
+		{Changed(*this, TEXT("\"slot\": \"FR\""), TEXT("\"slot\": \"FL\"")), TEXT("wheels[1].slot")},
 		{Changed(*this, TEXT("\"radius\": 33.0"), TEXT("\"radius\": 0.0")), TEXT("wheels[0].radius")},
 		{Changed(*this, TEXT("\"slot\": \"FR\""), TEXT("\"slot\": \"XX\"")), TEXT("wheels[1].slot")},
 		{Changed(*this, TEXT("\"bone\": \"wheel_RL\""), TEXT("\"bone\": \"\"")), TEXT("wheels[2].bone")},
@@ -212,6 +225,68 @@ bool FAgentVehicleApplyTest::RunTest(const FString& Parameters)
 	Component->UpdatedPrimitive = Moved;
 	TestTrue(TEXT("applied to a vehicle with a mesh"), Data->ApplyTo(Component));
 	TestEqual(TEXT("the centre of mass in the body's frame"), Component->CenterOfMassOverride, FVector(0.0, 5.0, -90.0));
+
+	// In a game world, Chaos makes the vehicle when its physics starts, building each simulated wheel from its class's
+	// default (32 cm): each simulates at the file's radius and width all the same, with the drive Chaos set up (an
+	// all-wheel drive powers the front axle's wheel).
+	FTestWorldWrapper Wrapper;
+	if (!TestTrue(TEXT("a game world"), Wrapper.CreateTestWorld(EWorldType::Game)))
+	{
+		return false;
+	}
+	USkeletalMesh* CarMesh = AgentTest::MakeSkinnedMesh(TEXT("AgentVehicleTestCar"));
+	if (!TestNotNull(TEXT("a car mesh"), CarMesh))
+	{
+		Wrapper.DestroyTestWorld(false);
+		return false;
+	}
+	UPhysicsAsset* CarPhysics = NewObject<UPhysicsAsset>(GetTransientPackage(), NAME_None, RF_Transient);
+	USkeletalBodySetup* Chassis = NewObject<USkeletalBodySetup>(CarPhysics);
+	Chassis->BoneName = TEXT("root");
+	Chassis->AggGeom.BoxElems.Add(FKBoxElem(400.0f, 180.0f, 100.0f));
+	CarPhysics->SkeletalBodySetups.Add(Chassis);
+	CarPhysics->UpdateBodySetupIndexMap();
+	CarMesh->SetPhysicsAsset(CarPhysics);
+	APawn* Car = Wrapper.GetTestWorld()->SpawnActor<APawn>();
+	USkeletalMeshComponent* CarBody = NewObject<USkeletalMeshComponent>(Car, TEXT("Body"));
+	CarBody->SetSkeletalMeshAsset(CarMesh);
+	CarBody->SetCollisionProfileName(UCollisionProfile::PhysicsActor_ProfileName);
+	CarBody->SetSimulatePhysics(true);
+	Car->SetRootComponent(CarBody);
+	CarBody->RegisterComponent();
+	UAgentTestVehicleMovement* Driven = NewObject<UAgentTestVehicleMovement>(Car, TEXT("Movement"));
+	Driven->SetUpdatedComponent(CarBody);
+	// The test mesh has no wheel bones: the offsets place the wheels.
+	Driven->WheelSetups = {Setup(UAgentTestFrontWheel::StaticClass(), TEXT("wheel_FL"), FVector(135.0, -85.0, 33.0)),
+		Setup(UAgentVehicleWheel::StaticClass(), TEXT("wheel_FR"), FVector(135.0, 85.0, 33.0)),
+		Setup(UAgentVehicleWheel::StaticClass(), TEXT("wheel_RL"), FVector(-135.0, -85.0, 33.0)),
+		Setup(UAgentVehicleWheel::StaticClass(), TEXT("wheel_RR"), FVector(-135.0, 85.0, 33.0))};
+	Driven->EngineSetup.TorqueCurve.GetRichCurve()->AddKey(0.0f, 400.0f);
+	Driven->DifferentialSetup.DifferentialType = EVehicleDifferential::AllWheelDrive;
+	TestTrue(TEXT("applied to a vehicle in a game world"), Data->ApplyTo(Driven));
+	Driven->RegisterComponent();
+	for (int32 Index = 0; Index < 4; ++Index)
+	{
+		const Chaos::FSimpleWheelSim* Simulated = Driven->SimulatedWheel(Index);
+		if (!TestNotNull(FString::Printf(TEXT("Chaos simulates wheel %d"), Index), Simulated))
+		{
+			break;
+		}
+		TestEqual(FString::Printf(TEXT("wheel %d simulated at its radius"), Index),
+			static_cast<double>(Simulated->Setup().WheelRadius), Radii[Index]);
+		TestEqual(FString::Printf(TEXT("wheel %d rolling at its radius"), Index),
+			static_cast<double>(Simulated->GetEffectiveRadius()), Radii[Index]);
+		TestEqual(FString::Printf(TEXT("wheel %d simulated at its width"), Index),
+			static_cast<double>(Simulated->Setup().WheelWidth), Widths[Index]);
+	}
+	if (const Chaos::FSimpleWheelSim* Front = Driven->SimulatedWheel(0))
+	{
+		TestTrue(TEXT("the drive powers the front wheel"), Front->Setup().EngineEnabled);
+		TestTrue(TEXT("with a share of the torque"), Front->Setup().TorqueRatio > 0.0f);
+	}
+	TestEqual(TEXT("the class default still 32 cm"),
+		static_cast<double>(GetDefault<UAgentVehicleWheel>()->WheelRadius), 32.0);
+	Wrapper.DestroyTestWorld(false);
 	return true;
 }
 

@@ -8,6 +8,7 @@
 #include "Engine/Engine.h"
 #include "Engine/HitResult.h"
 #include "Engine/World.h"
+#include "GameFramework/Actor.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(AgentTraversalLibrary)
 
@@ -88,14 +89,21 @@ bool UAgentTraversalLibrary::FindGrapplePoint(const UObject* WorldContextObject,
 	const UWorld* World = WorldContextObject != nullptr && GEngine != nullptr
 		? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull)
 		: nullptr;
-	const auto Seen = [World, &VisibleFrom](const FAgentGrapplePoint& Point)
+	// The looker: the world context if an actor, else the actor it belongs to (an ability's or a component's).
+	const AActor* Looker = Cast<AActor>(WorldContextObject);
+	if (Looker == nullptr && WorldContextObject != nullptr)
+	{
+		Looker = WorldContextObject->GetTypedOuter<AActor>();
+	}
+	const auto Seen = [World, Looker, &VisibleFrom](const FAgentGrapplePoint& Point)
 	{
 		if (World == nullptr)
 		{
 			return true;
 		}
 		FHitResult Hit;
-		const FCollisionQueryParams Params(SCENE_QUERY_STAT(AgentGrappleSight), /*bTraceComplex=*/true);
+		FCollisionQueryParams Params(SCENE_QUERY_STAT(AgentGrappleSight), /*bTraceComplex=*/true);
+		Params.AddIgnoredActor(Looker);  // its own body hides nothing from its eyes
 		if (!World->LineTraceSingleByChannel(Hit, VisibleFrom, Point.Position, ECC_Visibility, Params))
 		{
 			return true;

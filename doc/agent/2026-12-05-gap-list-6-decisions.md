@@ -388,11 +388,16 @@ Discovery (the Unreal 5.9 source, 2026-12-07). Python cannot define the runtime 
 | Reading it back | yes | `get_editor_property` on the component and the data assets. |
 
 Findings:
-- **A wheel's radius lives on its wheel class.**
+- **Chaos simulates a wheel from its class default, not from the wheel object.** (Corrected after the G69 review. As first written, this finding had the wheel objects' size reaching the simulation. It does not.)
   - `FChaosWheelSetup` holds only the class, the bone and an offset.
-  - Chaos makes each wheel when physics starts (`CreateWheels`: `NewObject(WheelClass)`, then `Init`). `GetPhysicsWheelConfig` copies that wheel's `WheelRadius` and `WheelWidth`, which default to 32 and 20 cm. `SetWheelRadius` changes only a running vehicle.
-  - So `ApplyTo` records the sizes on the component (`UAgentVehicleWheelSizes`, asset user data) and makes each setup's class `UAgentVehicleWheel`. Its `Init` takes its size from that record, by its bone.
-  - A game's own subclass of it (for steering or brakes) is kept, and so is a setup's offset.
+  - When physics starts, Chaos builds the simulated vehicle first (`SetupVehicle`). Each simulated wheel points at its class default's setup (`WheelClass.GetDefaultObject()->GetPhysicsWheelConfig()`: 32 cm radius and 20 cm width unless the class says otherwise). Chaos then writes the drive (`EngineEnabled`, `TorqueRatio`) into that shared setup.
+  - Only then does Chaos make the wheel objects (`CreateWheels`: `NewObject(WheelClass)`, then `Init`). A wheel object's own size never reaches the simulation by itself.
+  - So `ApplyTo` records the sizes on the component (`UAgentVehicleWheelSizes`, asset user data) and makes each setup's class `UAgentVehicleWheel`.
+  - Its `Init` takes its size from that record, by its bone. It then points the simulated wheel at a setup of its own: a copy of Chaos's (which keeps the drive) at that radius and width. It does this with `UChaosVehicleSimulation::InitializeWheel`, which Chaos's own `SetWheelClass` uses. Chaos has not yet handed the vehicle to the physics thread when it makes the wheels.
+  - `SetWheelClass` would not do: it also points the suspension at a fresh setup, which loses the damping and resting force Chaos computed from the sprung masses. `SetWheelRadius` sets only the rolling radius; the suspension still reads the setup's.
+  - The component keeps the simulation protected (`VehicleSimulationPT`, with no getter). The plugin reaches it through a pointer to the member, formed in a derived class.
+  - `BlenderAgent.Vehicle.Apply` reads the simulated wheels in a game world, the only place Chaos makes vehicles.
+  - A game's own subclass of `UAgentVehicleWheel` (for steering or brakes) is kept, and so is a setup's offset.
 - **The centre of mass override is in the root body's frame.** Chaos applies `CenterOfMassOverride` as the local centre of mass of the body it moves: the root body of the skeletal mesh (`FindRootBodyIndex`, the first bone in bone order with a body). The file's centre of mass is in the mesh's component space, so `ApplyTo` moves it into that bone's rest frame.
 - **Chaos drives along +X.** A vehicle moves along its component's +X.
   - `vehicle.rig`'s default forward, Blender's -Y, is Unreal's +Y: such a car would drive sideways.
