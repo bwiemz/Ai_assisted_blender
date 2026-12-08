@@ -6,11 +6,14 @@
 #include "Dom/JsonObject.h"
 #include "Engine/World.h"
 #include "Editor.h"
+#include "Editor/Transactor.h"
 #include "Misc/AutomationTest.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "UObject/Package.h"
+#include "UObject/UnrealType.h"
 #include "WorldPartition/HLOD/HLODLayer.h"
+#include "WorldPartition/RuntimeHashSet/RuntimePartition.h"
 #include "WorldPartition/RuntimeHashSet/WorldPartitionRuntimeHashSet.h"
 #include "WorldPartition/WorldPartition.h"
 
@@ -160,6 +163,29 @@ bool FAgentWorldHLODSetupTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("... adding one"), Added.Contains(TEXT("HLOD0")));
 	TestTrue(TEXT("undone"), GEditor->UndoTransaction());
 	TestTrue(TEXT("one undo takes the call back whole"),
+		AgentWorldTestJson::Same(AgentWorldTestJson::Setups(UAgentWorldLibrary::ReadHLODSetups(World)), Bare));
+
+	// A refusal changes nothing: no undo step, the level not dirtied, the setups as they were. Here the first partition
+	// cannot hold HLODs (a persistent one: the engine refuses to add one as a main partition, so it is put in place
+	// through the partitions' property), so it has no spatially loaded setup and none can be added.
+	UClass* PersistentClass = FindObject<UClass>(nullptr, TEXT("/Script/Engine.RuntimePartitionPersistent"));
+	const FArrayProperty* PartitionsProperty =
+		FindFProperty<FArrayProperty>(UWorldPartitionRuntimeHashSet::StaticClass(), TEXT("RuntimePartitions"));
+	if (!TestNotNull(TEXT("the persistent partition class"), PersistentClass)
+		|| !TestNotNull(TEXT("the hash set's partitions"), PartitionsProperty))
+	{
+		return false;
+	}
+	TArray<FRuntimePartitionDesc>& Partitions = *PartitionsProperty->ContainerPtrToValuePtr<TArray<FRuntimePartitionDesc>>(Hash);
+	Partitions[0].MainLayer = NewObject<URuntimePartition>(Hash, PersistentClass);
+	World->GetPackage()->SetDirtyFlag(false);
+	const int32 Undoable = GEditor->Trans->GetQueueLength() - GEditor->Trans->GetUndoCount();
+	const FString Refused = UAgentWorldLibrary::SetHLODLayers(World, {Merged});
+	TestFalse(FString::Printf(TEXT("a partition that cannot hold HLODs: refused: %s"), *Refused), AgentWorldTestJson::Ok(Refused));
+	TestTrue(TEXT("... saying why"), Refused.Contains(TEXT("support HLODs")));
+	TestEqual(TEXT("... leaving no undo step"), GEditor->Trans->GetQueueLength() - GEditor->Trans->GetUndoCount(), Undoable);
+	TestFalse(TEXT("... the level not dirtied"), World->GetPackage()->IsDirty());
+	TestTrue(TEXT("... the setups unchanged"),
 		AgentWorldTestJson::Same(AgentWorldTestJson::Setups(UAgentWorldLibrary::ReadHLODSetups(World)), Bare));
 	return true;
 }

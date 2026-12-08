@@ -88,10 +88,6 @@ FString UAgentWorldLibrary::SetHLODLayers(UWorld* World, const TArray<UHLODLayer
 		Errors.Add(FString::Printf(TEXT("%s's runtime hash set has no runtime partition"), *World->GetName()));
 		return AgentWorldJson::Result(Out, Errors);
 	}
-	// One undo step: the engine makes each of its edits (adding a setup, setting its layers) a transaction of its own,
-	// which nests in this one.
-	const FScopedTransaction Transaction(NSLOCTEXT("AgentWorldLibrary", "SetHLODLayers", "Set HLOD Layers"));
-	Hash->Modify();
 	// The non-spatially loaded setup is named None and comes last: the first other one is the first spatially loaded.
 	FName SetupName = NAME_None;
 	for (const FName Name : Hash->GetHLODSetupNames(PartitionName))
@@ -102,16 +98,29 @@ FString UAgentWorldLibrary::SetHLODLayers(UWorld* World, const TArray<UHLODLayer
 			break;
 		}
 	}
-	if (SetupName.IsNone())
+	// Refused before the transaction below, whose Modify would dirty the level: a refusal leaves it as it was.
+	const bool bAdd = SetupName.IsNone();
+	if (bAdd)
 	{
 		FText Reason;
-		if (!Hash->CanAddHLODSetup(PartitionName, AgentWorldJson::FirstSetup, Reason) || !Hash->AddHLODSetup(PartitionName, AgentWorldJson::FirstSetup))
+		if (!Hash->CanAddHLODSetup(PartitionName, AgentWorldJson::FirstSetup, Reason))
 		{
 			Errors.Add(FString::Printf(TEXT("partition %s has no spatially loaded HLOD setup, and none could be added: %s"),
 				*PartitionName.ToString(), *Reason.ToString()));
 			return AgentWorldJson::Result(Out, Errors);
 		}
 		SetupName = AgentWorldJson::FirstSetup;
+	}
+	// One undo step: the engine makes each of its edits (adding a setup, setting its layers) a transaction of its own,
+	// which nests in this one. AddHLODSetup asks CanAddHLODSetup again and SetHLODSetupLayers refuses only a setup
+	// that is not there, so neither refuses here; were one to, this undo step would take back what came before it.
+	const FScopedTransaction Transaction(NSLOCTEXT("AgentWorldLibrary", "SetHLODLayers", "Set HLOD Layers"));
+	Hash->Modify();
+	if (bAdd && !Hash->AddHLODSetup(PartitionName, SetupName))
+	{
+		Errors.Add(FString::Printf(TEXT("partition %s has no spatially loaded HLOD setup, and %s could not be added"),
+			*PartitionName.ToString(), *SetupName.ToString()));
+		return AgentWorldJson::Result(Out, Errors);
 	}
 	TArray<const UHLODLayer*> Wanted = Hash->GetHLODSetupLayers(PartitionName, SetupName);
 	for (const UHLODLayer* Layer : Layers)
