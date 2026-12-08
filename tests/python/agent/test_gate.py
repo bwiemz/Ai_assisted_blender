@@ -10,16 +10,20 @@
 import json
 import math
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, override
+from unittest import mock
 
 import agent_labels
 import bmesh
 import bpy
-from agent import gate, kit, parts
+import numpy as np
+from agent import _outline, gate, kit, parts
 from mathutils import Matrix
+from mathutils.bvhtree import BVHTree
 
 
 def linked(name: str, bm: bmesh.types.BMesh) -> bpy.types.Object:
@@ -407,6 +411,120 @@ class GateTest(unittest.TestCase):
                          [("diagnostic", found["diagnostic"]), ("panels", found["panels"])])
         self.assertEqual(found["sheets"], {"diagnostic": rows[0][0], "panels": rows[1][0]})
         self.assertEqual(sorted(obj.name for obj in bpy.data.objects), names)  # the scene is unchanged
+
+    def assets(self) -> list[str]:
+        """The label store's asset ids."""
+        conn = agent_labels.connect()
+        try:
+            return [str(row[0]) for row in conn.execute("SELECT asset_id FROM assets ORDER BY asset_id")]
+        finally:
+            conn.close()
+
+    def test_check_writes_the_store_in_one_transaction(self) -> None:
+        """
+        check tags the roots, then writes the asset and its results in one transaction: when the
+        results fail to write, neither the asset's row nor the roots' tag is left (D6).
+        """
+        cube = box()
+        before = self.assets()
+        seen: list[object] = []
+
+        def failing(*_args: object, **_kwargs: object) -> int:
+            seen.append(cube.get("agent_asset_id"))
+            raise sqlite3.OperationalError("disk I/O error")
+
+        with mock.patch.object(agent_labels, "add_gate_results", side_effect=failing), \
+                self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O"):
+            _ = gate.check(cube, "T3", "prop")
+        self.assertEqual(len(seen), 1)
+        self.assertRegex(str(seen[0]), "^[0-9a-f]{16}$")  # tagged before the store was written
+        self.assertEqual(self.assets(), before)
+        self.assertIsNone(cube.get("agent_asset_id"))
+        result = gate.check(cube, "T3", "prop")  # and then it works
+        self.assertEqual(self.assets(), sorted([*before, result["asset_id"]]))
+
+    def test_tag_asset_tags_the_roots_before_the_store(self) -> None:
+        """tag_asset writes the roots' properties, then the store, and puts the properties back when the store fails (D6)."""
+        cube = box()
+        cube["agent_tier"] = "T3"
+        seen: list[object] = []
+
+        def failing(*_args: object, **_kwargs: object) -> str:
+            seen.append(cube.get("agent_tier"))
+            raise sqlite3.OperationalError("database is locked")
+
+        with mock.patch.object(agent_labels, "add_asset", side_effect=failing), \
+                self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+            _ = gate.tag_asset([cube], tier="T1", kind="prop")
+        self.assertEqual(seen, ["T1"])
+        self.assertEqual(cube.get("agent_tier"), "T3")
+        self.assertIsNone(cube.get("agent_kind"))
+        self.assertIsNone(cube.get("agent_asset_id"))
+
+    def test_cast_counts_past_64_cards(self) -> None:
+        """A ray through more than 64 stacked faces it ignores still finds the face behind them (D7)."""
+        cards = 70
+        verts: list[tuple[float, float, float]] = []
+        polys: list[tuple[int, int, int]] = []
+        for k in range(cards + 1):
+            y = 0.1 + 0.01 * k if k < cards else 2.0
+            polys.append((len(verts), len(verts) + 1, len(verts) + 2))
+            verts += [(-1.0, y, -1.0), (1.0, y, -1.0), (1.0, y, 1.0)]
+        tree = BVHTree.FromPolygons(verts, polys)
+        skip = np.array([True] * cards + [False])
+        hit = gate._cast(tree, np.array([0.5, 0.0, -0.5]), np.array([0.0, 1.0, 0.0]), 10.0, skip,  # pyright: ignore[reportPrivateUsage] (the ray walk itself)
+                         fronts_only=False)
+        assert hit is not None
+        self.assertAlmostEqual(hit[0], 2.0, places=4)
+        self.assertEqual(hit[1], cards)
+        self.assertIsNone(gate._cast(tree, np.array([0.5, 0.0, -0.5]), np.array([0.0, 1.0, 0.0]), 1.5, skip,  # pyright: ignore[reportPrivateUsage] (the ray walk itself)
+                                     fronts_only=False))
+
+    def test_turned_door(self) -> None:
+        """A door turned about Z measures as the unturned one (D8)."""
+        for degrees in (90.0, 37.0):
+            with self.subTest(degrees=degrees):
+                door = kit.piece("WALL_DOOR")
+                door.rotation_euler.z = math.radians(degrees)
+                bpy.context.view_layer.update()
+                (entry,) = found(gate.check(door, "T2", "modular", record=False), "size", "door")
+                self.assertTrue(entry["passed"], entry)
+                self.assertAlmostEqual(entry["value"], 2.34, delta=0.01)
+                self.assertAlmostEqual(entry["detail"]["width"], 1.08, delta=0.01)
+
+    def test_outline_comes_back_when_check_raises(self) -> None:
+        """check turns a toon outline off while it measures, and on again when it fails (D8)."""
+        cube = box()
+        outline = cube.modifiers.new(_outline.OUTLINE_MODIFIER, 'SOLIDIFY')
+        assert outline is not None
+        with mock.patch.object(gate, "_silhouettes", side_effect=RuntimeError("drawing failed")), \
+                self.assertRaisesRegex(RuntimeError, "drawing failed"):
+            _ = gate.check(cube, "T3", "prop")
+        self.assertTrue(outline.show_viewport)
+
+    def test_material_index_past_the_slots(self) -> None:
+        """
+        Faces whose material index is past the mesh's slots are drawn with its last slot: they are
+        counted with that slot's faces and named for its material (D26).
+        """
+        bm = bmesh.new()
+        for x in (-1.0, 1.0):
+            cut_cube(bm, matrix=Matrix.Translation((x, 0.0, 0.0)))
+        layer = bm.loops.layers.uv.active
+        assert layer is not None
+        for face in bm.faces:
+            if face.calc_center_median().x > 0.0:
+                face.material_index = 5
+                for loop in face.loops:
+                    loop[layer].uv = (loop[layer].uv.x * 4.0 + 1.0, loop[layer].uv.y * 4.0)
+        obj = linked("Past", bm)
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        for n in range(2):
+            mesh.materials.append(bpy.data.materials.new(f"Past{n}"))
+        (entry,) = found(gate.check(obj, "T3", "prop", record=False), "uv_overlap")
+        self.assertEqual(entry["detail"]["tiling"], ["Past1"])
+        self.assertIs(entry["passed"], True, entry)
 
     def test_check_refuses_bad_input(self) -> None:
         cube = box()

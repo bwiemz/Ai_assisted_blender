@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any, override
@@ -19,6 +20,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 from agent import image, parts, reference, snapshot
+from mathutils import Matrix
 
 Bytes = npt.NDArray[np.uint8]
 
@@ -315,6 +317,149 @@ class DiagnosticTest(unittest.TestCase):
         self.assertTrue((along.tri >= 0).any())
         with self.assertRaisesRegex(TypeError, "bounds"):
             _ = snapshot.gbuffer([obj], "front", size=64, bounds=(1.0, 2.0))  # pyright: ignore[reportArgumentType]
+
+    def test_part_numbers_follow_names_across_objects(self) -> None:
+        """Objects whose tables give a name different ids share its number and colour, in either order (D9)."""
+        first = stamped("First")  # top 1, sides 2
+        second = cube("Second")
+        _ = parts.stamp(second, "sides")
+        _ = parts.stamp(second, "top", [0])  # its top face: sides 1, top 2
+        self.assertEqual(parts.names(second), {1: "sides", 2: "top"})
+        first.location.x, second.location.x = -1.5, 1.5
+        bpy.context.view_layer.update()
+        for order, numbers in (([first, second], {"top": 1, "sides": 2}), ([second, first], {"sides": 1, "top": 2})):
+            with self.subTest(first=order[0].name):
+                sheet = snapshot.diagnostic_sheet(order, views=["top"], passes=["PARTS"], size=128)
+                self.assertEqual(sheet["legend"], {n: name for name, n in numbers.items()})
+                top = snapshot.view_pixels(order, "top", "PARTS", size=128)[::-1]
+                for half in (slice(0, 64), slice(64, 128)):
+                    seen = top[:, half, :3].reshape(-1, 3)
+                    self.assertGreater(int((seen == palette(numbers["top"])[:3]).all(axis=1).sum()), 300)
+                    self.assertEqual(int((seen == palette(numbers["sides"])[:3]).all(axis=1).sum()), 0)
+
+    def test_wireframe_draws_only_seen_edges(self) -> None:
+        """WIREFRAME draws the edges the camera sees: a face's inner edges, but none of a cube hidden behind (D9)."""
+        big = cube("Big")
+        small = cube("Small")
+        small.scale = (0.3, 0.3, 0.3)
+        small.location = (0.2, 3.0, 0.1)  # behind the big cube from the front
+        bpy.context.view_layer.update()
+        sphere = ((0.0, 1.5, 0.0), 3.0)
+
+        def wire(objs: list[bpy.types.Object], view: str) -> Bytes:
+            return snapshot.view_pixels(objs, view, "WIREFRAME", size=128, bounds=sphere)
+
+        self.assertTrue(np.array_equal(wire([big, small], "front"), wire([big], "front")))
+        self.assertFalse(np.array_equal(wire([big, small], "back"), wire([big], "back")))
+        bm = bmesh.new()
+        _ = bmesh.ops.create_cube(bm, size=2.0)
+        _ = bmesh.ops.bisect_plane(bm, geom=[*bm.verts, *bm.edges, *bm.faces], plane_co=(0.0, 0.0, 0.0),
+                                   plane_no=(1.0, 0.0, 0.0))
+        split = linked("Split", bm)
+        top = snapshot.view_pixels([split], "front", "WIREFRAME", size=128)[::-1]
+        lit = top[..., :3].min(axis=2) > 200
+        rows = np.nonzero(reference.silhouette([split], "front", origin="TOP", size=128).any(axis=1))[0]
+        middle = lit[rows.min() + 8:rows.max() - 8, 60:68]
+        self.assertTrue(middle.any(axis=1).all())  # the cut down the front face's middle, its whole height
+
+    def test_matcap_under_negative_scale(self) -> None:
+        """A mirrored object (negative scale) is shaded as the same shape mirrored in its mesh (D9)."""
+        def lopsided(name: str, mirror: bool) -> bpy.types.Object:
+            bm = bmesh.new()
+            _ = bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=1.0)
+            for vert in bm.verts:
+                if vert.co.x > 0.3:
+                    vert.co.x *= 1.8
+            if mirror:
+                _ = bmesh.ops.transform(bm, matrix=Matrix.Scale(-1.0, 4, (1.0, 0.0, 0.0)), verts=list(bm.verts))
+                _ = bmesh.ops.reverse_faces(bm, faces=list(bm.faces))
+            for face in bm.faces:
+                face.smooth = True
+            return linked(name, bm)
+
+        scaled = lopsided("Scaled", False)
+        scaled.scale = (-1.0, 1.0, 1.0)
+        bpy.context.view_layer.update()
+        mirrored = lopsided("Mirrored", True)
+        for view in ("front", "az30el20", "top"):
+            with self.subTest(view=view):
+                self.assertTrue(np.array_equal(snapshot.view_pixels([scaled], view, "MATCAP", size=96),
+                                               snapshot.view_pixels([mirrored], view, "MATCAP", size=96)))
+
+    def test_elevation_sign_and_poles(self) -> None:
+        """A positive elevation looks down from above; at either pole the azimuth no longer matters (D9)."""
+        self.assertGreater(snapshot.view_vectors("az0el30")[0].z, 0.0)
+        self.assertLess(snapshot.view_vectors("az0el-30")[0].z, 0.0)
+        for view, named in (("az0el90", "top"), ("az123el90", "top"), ("az0el-90", "bottom"), ("az250el-90", "bottom")):
+            with self.subTest(view=view):
+                given, expected = snapshot.view_vectors(view), snapshot.view_vectors(named)
+                self.assertEqual([v.to_tuple() for v in given], [v.to_tuple() for v in expected])
+        obj = stamped()
+        self.assertTrue(np.array_equal(snapshot.view_pixels([obj], "az40el90", "CLAY", size=64),
+                                       snapshot.view_pixels([obj], "top", "CLAY", size=64)))
+        self.assertTrue(np.array_equal(snapshot.view_pixels([obj], "az720el0", "CLAY", size=64),
+                                       snapshot.view_pixels([obj], "front", "CLAY", size=64)))
+        huge = "az" + "9" * 400 + "el0"  # past what a float holds
+        with self.assertRaisesRegex(ValueError, "azimuth") as caught:
+            _ = snapshot.view_vectors(huge)
+        self.assertIn(huge, str(caught.exception))
+
+    def test_sheet_refuses_bad_input(self) -> None:
+        """diagnostic_sheet names what it refuses (D9), an empty part name among them (D11)."""
+        obj = stamped()
+        cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+            ({"views": []}, ValueError, "views"), ({"views": "front"}, TypeError, "views"),
+            ({"views": ["frnot"]}, ValueError, "frnot"), ({"passes": "CLAY"}, TypeError, "passes"),
+            ({"passes": []}, ValueError, "passes"), ({"passes": ["ATTRIBUTE"]}, ValueError, "ATTRIBUTE"),
+            ({"passes": ["NOPE"]}, ValueError, "NOPE"), ({"size": 8}, ValueError, "size"),
+            ({"size": 64.0}, TypeError, "size"), ({"matcap": "CHROME"}, ValueError, "matcap"),
+            ({"part": 3}, TypeError, "part"), ({"part": ""}, ValueError, "part")]
+        for kwargs, kind, word in cases:
+            with self.subTest(**{k: repr(v) for k, v in kwargs.items()}), self.assertRaisesRegex(kind, word):
+                _ = snapshot.diagnostic_sheet([obj], **kwargs)
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            _ = snapshot.diagnostic_sheet(["Missing"], views=["front"], size=64)
+
+    def test_part_tags_are_found_within_their_part(self) -> None:
+        """
+        A part's number goes where the whole frame's scan puts it, found within the part's bounds,
+        so a big frame of many small parts is quick (D10).
+        """
+        rng = np.random.default_rng(7)
+        for trial in range(40):
+            mask = np.zeros((48, 64), dtype=np.bool_)
+            height, width = (int(v) for v in rng.integers(1, 40, 2))
+            row = int(rng.integers(0, 48 - min(height, 47)))
+            col = int(rng.integers(0, 64 - width))
+            mask[row:row + height, col:col + width] = rng.random((min(height, 48 - row), width)) < 0.75
+            if trial % 4 == 0:
+                mask[:, 0] = True  # touching the frame's edge
+            if not mask.any():
+                continue
+            with self.subTest(trial=trial):
+                self.assertEqual(snapshot._tag_spot(mask), snapshot._deepest(snapshot._largest_region(mask)))  # pyright: ignore[reportPrivateUsage] (the tag's place)
+        frame = np.zeros((1024, 1024), dtype=np.int64)
+        count = 0
+        for row in range(20, 1004, 120):
+            for col in range(20, 1004, 120):
+                count += 1
+                frame[row:row + 12, col:col + 12] = count
+        start = time.perf_counter()
+        spots = [snapshot._tag_spot(frame == each) for each in range(1, count + 1)]  # pyright: ignore[reportPrivateUsage] (the tag's place)
+        self.assertLess(time.perf_counter() - start, 0.5)
+        self.assertEqual(spots[0], (25, 25))
+
+    def test_part_without_faces_has_no_number(self) -> None:
+        """A part its table names but no face carries gets no number in the legend (D11)."""
+        obj = stamped()
+        mesh = obj.data
+        assert isinstance(mesh, bpy.types.Mesh)
+        table = dict(cast_any(mesh[parts.TABLE_PROPERTY]).to_dict())
+        table["3"] = {"name": "spare", "kind": ""}
+        mesh[parts.TABLE_PROPERTY] = table
+        self.assertEqual(parts.names(obj), {1: "top", 2: "sides", 3: "spare"})
+        sheet = snapshot.diagnostic_sheet([obj], views=["front"], passes=["PARTS"], size=64)
+        self.assertEqual(sheet["legend"], {1: "top", 2: "sides"})
 
     def test_dense_wireframe_is_noted(self) -> None:
         bm = bmesh.new()

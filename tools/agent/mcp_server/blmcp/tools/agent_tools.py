@@ -120,6 +120,7 @@ def register(mcp: FastMCP) -> None:
         passes: list[Mode] | None = None,
         size: int = 256,
         part: str | None = None,
+        matcap: Matcap = "CLAY",
     ) -> list[Image | str]:
         """
         The sheet to judge an asset by (CPU render, no window needed), then its numbers as JSON.
@@ -129,9 +130,10 @@ def register(mcp: FastMCP) -> None:
         "<view> <pass>". PARTS colours each agent.parts part and writes its number where most of it
         shows; the JSON's ``legend`` maps those numbers to part names, so a critique can name the
         exact part, and ``notes`` lists objects drawn without parts. ``part``: frame every cell on
-        that part (a close-up). Views as for agent_snapshot. At most 4 Mpixel in total.
+        that part (a close-up). ``matcap``: the MATCAP row's picture (CLAY, SOFT_GREY or METAL).
+        Views as for agent_snapshot. At most 4 Mpixel in total.
         """
-        args: dict[str, object] = {"objects": objects, "size": size, "part": part}
+        args: dict[str, object] = {"objects": objects, "size": size, "part": part, "matcap": matcap}
         if views:
             args["views"] = list(views)
         if passes:

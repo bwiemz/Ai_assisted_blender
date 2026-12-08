@@ -234,9 +234,11 @@ def _orbit(view: str, what: str) -> tuple[float, float] | None:
     if found is None:
         return None
     azimuth, elevation = float(found.group(1)), float(found.group(2))
+    if not finite(azimuth):
+        raise ValueError(f"{what}: view {view!r}: the azimuth must be a number of degrees a float holds")
     if not -90.0 <= elevation <= 90.0:
         raise ValueError(f"{what}: view {view!r}: the elevation must be from -90 to 90 degrees")
-    return azimuth, elevation
+    return azimuth % 360.0, elevation
 
 
 def _check_view(value: object, what: str) -> str:
@@ -1443,6 +1445,35 @@ def _part_numbers(objs: Sequence[bpy.types.Object]) -> tuple[dict[str, int], lis
     return legend, numbers, notes
 
 
+def _carried_names(objs: Sequence[bpy.types.Object]) -> set[str]:
+    """The part names some face of the objects carries, as drawn (their evaluated meshes)."""
+    parts = _parts_module()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    found: set[str] = set()
+    for obj in objs:
+        if obj.type != 'MESH':
+            continue
+        try:
+            table: dict[int, str] = parts.names(obj)
+        except (TypeError, ValueError):  # _part_numbers notes it
+            continue
+        if not table:
+            continue
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        if mesh is None:
+            continue
+        try:
+            attribute = cast(object, mesh.attributes.get(parts.PART_ATTRIBUTE))
+            if isinstance(attribute, bpy.types.IntAttribute) and attribute.domain == 'FACE':
+                ids = np.zeros(len(mesh.polygons), dtype=np.int32)
+                attribute.data.foreach_get("value", ids)
+                found.update(table[pid] for pid in np.unique(ids).tolist() if pid in table)
+        finally:
+            evaluated.to_mesh_clear()
+    return found
+
+
 def _largest_region(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
     """The largest 4-connected region of ``mask``: each pixel takes the least index around it, jumping on, until still."""
     height, width = mask.shape
@@ -1481,6 +1512,18 @@ def _deepest(region: npt.NDArray[np.bool_]) -> tuple[int, int]:
     rows, cols = np.nonzero(core)
     nearest = int(np.argmin((rows - rows.mean()) ** 2 + (cols - cols.mean()) ** 2))
     return int(rows[nearest]), int(cols[nearest])
+
+
+def _tag_spot(mask: npt.NDArray[np.bool_]) -> tuple[int, int]:
+    """
+    Where a part's number goes: the (row, column) ``_deepest`` gives in ``_largest_region`` of
+    ``mask`` (which must hold a pixel), both found within the mask's bounds, not the whole frame.
+    """
+    rows = np.flatnonzero(mask.any(axis=1))
+    cols = np.flatnonzero(mask.any(axis=0))
+    top, left = int(rows[0]), int(cols[0])
+    row, col = _deepest(_largest_region(mask[top:int(rows[-1]) + 1, left:int(cols[-1]) + 1]))
+    return row + top, col + left
 
 
 def _tag(cell: npt.NDArray[np.float32], label: str, row: int, col: int, size_px: int) -> npt.NDArray[np.float32]:
@@ -1529,15 +1572,17 @@ def _shade_parts(buffer: GBuffer, numbers: Sequence[Mapping[int, int]], size: in
     size_px = max(9, round(size / 16))
     for each in range(1, most + 1):
         if (top == each).any():
-            row, col = _deepest(_largest_region(top == each))
+            row, col = _tag_spot(top == each)
             cell = _tag(cell, str(each), row, col, size_px)
     return np.round(np.clip(cell, 0.0, 1.0) * 255.0).astype(np.uint8)[::-1].copy()
 
 
 def _part_bounds(objs: Sequence[bpy.types.Object], part: object) -> tuple[Vector, float]:
     """The sphere round the evaluated faces of the part named ``part`` on any of the objects."""
-    if not isinstance(part, str) or not part:
+    if not isinstance(part, str):
         raise TypeError(f"part must be a part's name, not {shown(part)}")
+    if not part:
+        raise ValueError("part must be a part's name, not an empty string")
     parts = _parts_module()
     depsgraph = bpy.context.evaluated_depsgraph_get()
     points: list[npt.NDArray[np.float64]] = []
@@ -1594,7 +1639,8 @@ def diagnostic_sheet(objects: bpy.types.Object | str | Sequence[bpy.types.Object
     :param filepath: PNG path; default ``<bpy.app.tempdir>/agent_sheet_<n>.png``.
     :param aa: A TOON pass's anti-aliasing, as ``view_pixels`` takes it.
     :return: ``filepath``, ``width``, ``height``, ``views`` and ``passes`` (as drawn, presets
-        expanded), ``legend`` ({number: part name}, the numbers PARTS tags its parts with) and
+        expanded), ``legend`` ({number: part name}, the numbers PARTS tags its parts with; a part
+        no face carries is left out) and
         ``notes``: what a row could not show as asked. With PARTS, the objects drawn without
         parts and faces whose part ids their table does not name (both in the unassigned
         colour); with UV_CHECKER, the objects without a UV map (drawn in CLAY); with WIREFRAME,
@@ -1619,6 +1665,9 @@ def diagnostic_sheet(objects: bpy.types.Object | str | Sequence[bpy.types.Object
     framed = None if part is None else _part_bounds(objs, part)
     drawn_parts = "PARTS" in rows
     legend, _numbers, part_notes = _part_numbers(objs) if drawn_parts else ({}, [], [])
+    if legend:  # a part no face carries keeps its number (the colours stay) but is not listed
+        carried = _carried_names(objs)
+        legend = {name: n for name, n in legend.items() if name in carried}
     gathered = _SheetNotes()
     cells: list[npt.NDArray[np.float32]] = []
     labels: list[str] = []

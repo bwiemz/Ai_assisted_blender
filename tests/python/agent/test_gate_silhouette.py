@@ -9,10 +9,12 @@
 
 import math
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, override
+from unittest import mock
 
 import agent_labels
 import bmesh
@@ -60,6 +62,14 @@ def own_masks(objects: list[bpy.types.Object], view: str) -> dict[str, Mask]:
     hair = buffer.object == buffer.names.index("Hair")
     covered = buffer.tri >= 0
     return {"all": covered[::-1].copy(), "hair": hair[::-1].copy(), "body": (covered & ~hair)[::-1].copy()}
+
+
+def accepted(value: float) -> dict[str, Any]:
+    """An accepted asset's report: a front silhouette scoring ``value`` whole and 0.1 less on the hair."""
+    entry = {"gate": "G1", "passed": True, "threshold": 0.85, "detail": {}}
+    return {"passed": True, "tier": "T1", "kind": "character", "advisory": [], "checks": [
+        {**entry, "name": "silhouette", "view": "front", "region": "all", "value": value},
+        {**entry, "name": "silhouette", "view": "front", "region": "hair", "value": value - 0.1}]}
 
 
 def silhouettes(result: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
@@ -164,6 +174,74 @@ class GateSilhouetteTest(unittest.TestCase):
             _ = reference.align([body, hair], masks["all"], "front", origin="TOP", yaw_range=-1.0)
         with self.assertRaisesRegex(ValueError, "steps"):
             _ = reference.align([body, hair], masks["all"], "front", origin="TOP", steps=0)
+
+    def test_align_offset_follows_the_concept(self) -> None:
+        """A concept drawn further right (down) puts the model's pixels further right (down) (D8)."""
+        objs = figure(arm=True)
+        concept = reference.silhouette(objs, "front", origin="TOP", size=512)
+        margin = 40
+        for dx, dy in ((40, 0), (-40, 0), (0, 30), (0, -30)):
+            with self.subTest(dx=dx, dy=dy):
+                moved = np.zeros((512 + 2 * margin, 512 + 2 * margin), dtype=np.bool_)
+                moved[margin + dy:margin + dy + 512, margin + dx:margin + dx + 512] = concept
+                fit = reference.align(objs, moved, "front", origin="TOP", yaw_range=0.0, steps=1)
+                self.assertAlmostEqual(fit["scale"], 1.0, delta=0.02)
+                self.assertAlmostEqual(fit["offset"][0] - margin, dx, delta=3.0)
+                self.assertAlmostEqual(fit["offset"][1] - margin, dy, delta=3.0)
+
+    def test_mirrored_side_concept(self) -> None:
+        """A side concept drawn facing the other way is matched mirrored at gate level, and the entry says so (D8)."""
+        objs = figure(arm=True)
+        masks = own_masks(objs, "right")
+        flipped = {region: np.ascontiguousarray(mask[:, ::-1]) for region, mask in masks.items()}
+        self.assertFalse(np.array_equal(masks["all"], flipped["all"]))  # the arm makes the side view lopsided
+        for concept, mirrored in ((masks, False), (flipped, True)):
+            found = silhouettes(gate.check(objs, "T3", "prop", concept={"side": concept}, origin="TOP"))
+            for region in ("all", "hair", "body"):
+                with self.subTest(mirrored=mirrored, region=region):
+                    entry = found[("right", region)]
+                    self.assertIs(entry["passed"], True, entry)
+                    self.assertIs(entry["detail"]["mirrored"], mirrored, entry)
+
+    def test_gate_entry_gives_the_turn(self) -> None:
+        """A model turned from its concept is turned back before it is scored, and the entry gives the turn (D8)."""
+        objs = figure(arm=True)
+        for obj in objs:
+            obj.rotation_euler.z = math.radians(8.0)
+        bpy.context.view_layer.update()
+        concept = {"front": own_masks(objs, "front")}
+        for obj in objs:
+            obj.rotation_euler.z = 0.0
+        bpy.context.view_layer.update()
+        found = silhouettes(gate.check(objs, "T3", "prop", concept=concept, origin="TOP"))
+        for region in ("all", "hair", "body"):
+            entry = found[("front", region)]
+            self.assertAlmostEqual(entry["detail"]["yaw"], 8.0, delta=1.0, msg=region)
+            self.assertIs(entry["passed"], True, entry)
+
+    def test_calibrate_rolls_back(self) -> None:
+        """A threshold that fails to write leaves none of calibrate's thresholds stored (D8)."""
+        reports = [accepted(v) for v in (0.80, 0.84, 0.88, 0.92, 0.96)]
+        real = agent_labels.set_threshold
+        calls: list[int] = []
+
+        def failing(*args: Any, **kwargs: Any) -> None:
+            calls.append(1)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("disk I/O error")
+            real(*args, **kwargs)
+
+        with mock.patch.object(agent_labels, "set_threshold", side_effect=failing), \
+                self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O"):
+            _ = gate.calibrate(reports)
+        self.assertEqual(len(calls), 2)
+        conn = agent_labels.connect()
+        try:
+            stored = [agent_labels.threshold(conn, "G1", "silhouette", tier="T1", kind="character", view="front",
+                                             region=region) for region in ("all", "hair")]
+        finally:
+            conn.close()
+        self.assertEqual(stored, [None, None])
 
     def test_calibrate_from_accepted(self) -> None:
         values = [0.80, 0.82, 0.84, 0.86, 0.88, 0.90, 0.92, 0.94, 0.96, 0.98]

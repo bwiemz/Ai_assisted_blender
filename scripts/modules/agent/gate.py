@@ -360,7 +360,7 @@ def _cast(tree: BVHTree, origin: Floats, direction: Floats, reach: float, skip: 
     """
     point, travelled = Vector(origin.tolist()), 0.0
     way = Vector(direction.tolist())
-    for _ in range(64):
+    while travelled < reach:  # each step goes at least _NUDGE further: through any number of faces it ignores
         hit, normal, index, distance = tree.ray_cast(point, way, reach - travelled)
         if hit is None or index is None or normal is None or distance is None:
             return None
@@ -376,8 +376,6 @@ def _cast(tree: BVHTree, origin: Floats, direction: Floats, reach: float, skip: 
         if not skip[index] and not (fronts_only and back):
             return travelled - _NUDGE, index, back
         point = hit + way * _NUDGE
-        if travelled >= reach:
-            return None
     return None
 
 
@@ -557,10 +555,14 @@ _UV_EPS = 1e-5
 
 
 def _uv_faces(mesh: bpy.types.Mesh, uv_map: str) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.bool_]]:
-    """Each face's material index, and whether any of its UVs leaves the 0-1 square."""
+    """
+    Each face's material slot as Blender draws it (an index past the last slot is the last), and
+    whether any of its UVs leaves the 0-1 square.
+    """
     count = len(mesh.polygons)
     index = np.zeros(count, np.int64)
     mesh.polygons.foreach_get("material_index", index)
+    index = np.clip(index, 0, _last_slot(mesh))
     starts = np.zeros(count, np.int64)
     mesh.polygons.foreach_get("loop_start", starts)
     uv = np.zeros(len(mesh.loops) * 2, np.float32)
@@ -570,13 +572,20 @@ def _uv_faces(mesh: bpy.types.Mesh, uv_map: str) -> tuple[npt.NDArray[np.int64],
     return index, (np.logical_or.reduceat(outside, starts) if count else np.zeros(0, np.bool_))
 
 
+def _last_slot(mesh: bpy.types.Mesh) -> int:
+    """The last material slot of ``mesh`` (0 when it has none): where Blender draws a face whose index is past it."""
+    return max(len(mesh.materials) - 1, 0)
+
+
 def _material_overlap(mesh: bpy.types.Mesh, material: int, uv_map: str) -> int:
-    """How many faces of ``material`` have UVs overlapping another face of it."""
+    """How many faces drawn with slot ``material`` (as ``_uv_faces`` gives it) have UVs overlapping another such face."""
     bm = bmesh.new()
     temp = bpy.data.meshes.new("agent_gate_uv")
+    last = _last_slot(mesh)
     try:
         bm.from_mesh(mesh)
-        _ = bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.material_index != material], context='FACES')
+        _ = bmesh.ops.delete(bm, geom=[f for f in bm.faces if min(max(f.material_index, 0), last) != material],
+                             context='FACES')
         bm.to_mesh(temp)
         found = _agent.mesh_health(temp, uv_map=uv_map, texture_size=1024, self_intersections=False, max_pairs=0)
         return int(found["uv"]["overlapping_faces"])
@@ -801,16 +810,25 @@ def check(objects: bpy.types.Object | Sequence[bpy.types.Object], tier: str, kin
         checks += outlines
         if record:
             asset: str | None = _asset_for(roots)
-            _ = agent_labels.add_asset(conn, asset, name=", ".join(r.name for r in roots), source="blender", tier=level,
-                                       kind=sort)
-            _ = agent_labels.add_gate_results(conn, asset, [_store_row(c) for c in checks])
+            tagging = [root for root in roots if not root.get("agent_asset_id") and root.library is None]  # a linked object keeps no property
+            for root in tagging:  # the roots first: a store row no object names could not be found again
+                root["agent_asset_id"] = asset
+            try:
+                _ = conn.execute("BEGIN IMMEDIATE")
+                _ = agent_labels.add_asset(conn, asset, name=", ".join(r.name for r in roots), source="blender",
+                                           tier=level, kind=sort)
+                _ = agent_labels.add_gate_results(conn, asset, [_store_row(c) for c in checks])
+                _ = conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    _ = conn.execute("ROLLBACK")
+                for root in tagging:
+                    del root["agent_asset_id"]
+                raise
         else:
             asset = _tagged(roots)
     finally:
         conn.close()
-    for root in roots if record else ():
-        if not root.get("agent_asset_id") and root.library is None:  # a linked object takes no property
-            root["agent_asset_id"] = asset
     return {"passed": all(c["passed"] is not False for c in checks), "tier": level, "kind": sort, "checks": checks,
             "advisory": [], "asset_id": asset}
 
@@ -950,16 +968,27 @@ def tag_asset(objects: bpy.types.Object | Sequence[bpy.types.Object], *, tier: s
     if asset_id is not None and (not isinstance(cast(object, asset_id), str) or not asset_id):
         raise TypeError(f"asset_id must be a non-empty string or None, not {shown(asset_id)}")
     asset = asset_id or _asset_for(roots)
-    conn = agent_labels.connect()
+    keys = ("agent_tier", "agent_kind", "agent_asset_id")
+    held = [{key: root[key] for key in keys if key in root} for root in roots]
     try:
-        _ = agent_labels.add_asset(conn, asset, name=", ".join(r.name for r in roots), source="blender", tier=level,
-                                   kind=sort)
-    finally:
-        conn.close()
-    for root in roots:
-        root["agent_tier"] = level
-        root["agent_kind"] = sort
-        root["agent_asset_id"] = asset
+        for root in roots:  # the roots first: a store row no object names could not be found again
+            root["agent_tier"] = level
+            root["agent_kind"] = sort
+            root["agent_asset_id"] = asset
+        conn = agent_labels.connect()
+        try:
+            _ = agent_labels.add_asset(conn, asset, name=", ".join(r.name for r in roots), source="blender",
+                                       tier=level, kind=sort)
+        finally:
+            conn.close()
+    except BaseException:
+        for root, had in zip(roots, held, strict=True):
+            for key in keys:
+                if key in had:
+                    root[key] = had[key]
+                elif key in root:
+                    del root[key]
+        raise
     return asset
 
 

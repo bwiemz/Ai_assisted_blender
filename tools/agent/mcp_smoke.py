@@ -372,7 +372,8 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
             "_ = agent.parts.assign(stamp, ['top' if p.normal.z > 0.5 else 'sides' for p in stamp.data.polygons])\n"
             "result = {}")}))
         diagnostic = await session.call_tool("agent_diagnostic_sheet", {
-            "objects": ["SmokeParts"], "views": ["front", "az45el30"], "passes": ["CLAY", "PARTS"], "size": 64})
+            "objects": ["SmokeParts"], "views": ["front", "az45el30"], "passes": ["CLAY", "PARTS"], "size": 64,
+            "matcap": "METAL"})
         sheet_images = [c for c in diagnostic.content if isinstance(c, ImageContent)]
         sheet_size = struct.unpack(">II", base64.b64decode(sheet_images[0].data)[16:24]) if sheet_images else None
         sheet_notes = [json.loads(c.text) for c in diagnostic.content
