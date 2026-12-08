@@ -1403,3 +1403,9 @@ All 15 above were fixed under a test that failed first, or ruled on, one commit 
 - Final (world_ue.bounds): fixed in 78e2b103 — an instanced component with no instance is skipped, and a placement with none at all has no bounds.
 
 Unreal verified the plugin changes: the 27 BlenderAgent automation tests all passed in AgentCheck, with the engine marker at 0.
+
+The branch's review (feature-dev:code-reviewer) found nothing at high confidence. Its lower findings:
+
+- Review: fixed in 37127e35 — critique._made recorded a set-aside before its rename and unlinked every listed name on failure, so a rename failing on the second file deleted the user's earlier packet.json (still in place). Set-asides are now recorded once made, names are unlinked only once the block has run, and _write_json removes its staging file on failure (no .packet.json.tmp left). test_failed_set_aside_or_staging_changes_no_file failed first on the old code; undoing only the staging cleanup fails it too.
+- Review: Ruling: Shots.done (gym_ue) and Shot.done (roundtrip_ue) entered again by the tick's handler, after a write that worked and a report that raised, rewrite the record with the error. This stands: report is unreal.log, which does not raise in practice, and fx_ue's ending has the same shape. The docstrings now say that a failed write skips the report (75dd9c91) — cost if wrong: a good record replaced by an error record, the run reported failed.
+- Review: Ruling: check_toon_import reports render ok and then, if unregistering its tick raises, a render failure, which check_render (the last report) reads as failed. This stands: it predates the branch, unregistering a registered tick does not raise in practice, and the editor now quits either way — cost if wrong: a run that took its shots is reported failed once.
