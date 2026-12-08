@@ -1074,6 +1074,7 @@ reviewer set aside.
 - Final: Ruling: the G70 deferral of the city docstring stands, against the reviewer — a docstring, deferred with the minors above, not a correctness fix — cost if wrong: a reader of city/__init__ expects a grid from ORGANIC
 - Final: Ruling: test_ue_runner stays out of run_tests.sh, against the reviewer's partial disagreement — it runs by hand with every ue.py change (22/22 at 0b2a96e9), and its child-process and lock-timing tests race under load; splitting it is follow-up work — cost if wrong: a later ue.py change breaks a runner test nobody runs
 - Final: Ruling: the generated buildings' manifold exemption (Task 167, with G70's see-through ray test) is raised with Brandon in the handover, not added to the README here — whether to close the facades or allow boundaries for buildings is his open call from Phase A (validation.md) — cost if wrong: an agent reading "Gate 1 is the only hard gate" expects generated buildings to be manifold
+- Task 175: Ruling: test_mesh_maps' speed failure is the machine's load from other sessions, not the code — unchanged code, 7.1 s alone against 20 s — cost if wrong: none found; task-done's suite run decides the task
 
 ## Deferred minors
 
