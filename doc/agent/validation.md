@@ -3016,3 +3016,66 @@ The whole gap list spent $0.60, on one Meshy image-to-3D call in Phase C. The br
 - `tools/agent/validate_gap6_loop.py`: the loop (Phase B);
 - `tools/agent/validate_gap6_hero.py`: the hero (Phase C);
 - `tools/agent/validate_gap6_ue.py`: Unreal (Phases A, C, D and E), alone.
+
+# Gap list 6's debt, closed (Task 191)
+
+The debt plan (`doc/agent/2026-12-08-gap6-debt-plan.md`, Tasks 176-191) closed the generated buildings for Gate 1 and every deferred minor of gap list 6, D1-D135. This section is the close: the suite, install, a fresh whole-branch review and both lists' Unreal checks, alone.
+
+**The suite.** `tools/agent/run_tests.sh`, all 132 files, passed in 1227 s. The critic's 40 tests and the full `mcp_smoke` passed after `install.sh`. ruff and the whole-project typecheck read 0 errors and 0 warnings. The typecheck found two warnings that per-file runs had missed: implicit string concatenations in `mcp_smoke.py` (ba897b5f).
+
+**Gap list 5's Unreal checks** ran alone:
+
+```bash
+python3 tools/agent/validate_gap5_ue.py --only toon --only springs --only combat --only cinematic --only roundtrip --only layout
+```
+
+All 18 steps passed, in 353 s.
+
+**Gap list 6's Unreal checks** ran alone, at ba897b5f:
+
+```bash
+python3 tools/agent/validate_gap6_ue.py --out ~/BlenderAgent/bench-out/gap6_debt
+```
+
+The run took 1908 s, and 39 of its 41 steps passed. `cloth.lyra` and `world.world` failed (below), were fixed, and passed when re-run alone at 20817bc5 (`--only cloth --only world`, `--out ~/BlenderAgent/bench-out/gap6_debt_rerun`). No run wrote an engine file or a Blender config file.
+
+| Check | Result |
+|---|---|
+| anim | all 34 checks; 35 chains |
+| roundtrip | SK_Lyra's physics asset: 12 bodies and 11 joints, as the manifest says |
+| cloth | 34,139 cloth points, 3,561 free, bound at LOD 0; **failed** on the blueprint's name (below); re-run: `ABP_Lyra_Post` runs the springs, and the hair tips moved 7.6 to 84.7 cm, as in Phase E |
+| fx | VAT IoU 0.9967, 1.0 and 1.0, its mesh found under the FBX's stem (D97); trail shots of 20,522 to 20,530 pixels; the flipbook's 4,817, 36,221 and 70,065; the smear's morphs |
+| world | the District level: a 505 × 505 landscape, 19 placements and their transforms as planned; **failed** the HLOD checks D105 added (below); re-run: both layers' 2 HLOD actors cover every placement and hold their meshes |
+| pcg | all three graphs generated their planned meshes |
+| gym | `gym.character` IoU at least 0.980, shares within 0.019 of Blender's; the strip's IoU 0.969 to 0.985 |
+| lighting | `M_AgentPostOutline` 46 instructions; IoU at least 0.980 under every rig; toon_day's shares within 0.034, dusk's 0.20 to 0.35 and interior's within 0.048, recorded |
+| gameplay | 26 of 26 plugin tests; 1469 ledges, 1119 vaults, 16 grapple points and 44 climbable walls read back; 12 of 12 queries and 6 sight traces as the file answers them |
+| perf | Lyra: 3 LODs, 2 draw calls (limit 8), 8.0 MB of textures (limit 64), no Nanite; the kit wall: 2 draw calls (limit 4), 0.13 MB (limit 32); 710 pixel instructions against 400 and 300, recorded |
+| polish | IoU 0.981 to 0.990; worn pixels 63 of Blender's 107 (front) and 211 of 251 (three-quarter); `MI_Hero` holds the polish's five values and `PolishMask` |
+
+The district's markers differ from Phase E's 1706 ledges, 784 vaults and 18 grapple points. Task 176 closed the generated buildings, so sills and copings now have tops. Every marker the file holds reads back in Unreal, and the queries agree.
+
+The VAT's IoU at frames 6 and 11 rose from Phase E's 0.9962 and 0.9973 to 1.0. The likeliest cause is Task 186's fixed emitter bounds, which stop Unreal culling the flag at its edges.
+
+### What the run found and what changed
+
+**cloth.lyra: the post-process blueprint's name.** The check expected `ABP_LyraCloth_Post`; Unreal made `ABP_Lyra_Post`.
+
+- D121 (Task 185) moved the cloth case to `/Game/LyraCloth` by renaming the manifest, not the export: her files stayed `SK_Lyra*`.
+- The plugin names the blueprint after the mesh, and Unreal names the mesh after its file.
+- `roundtrip` built the name from the manifest's name, which the export always keeps equal to the files'.
+
+`roundtrip` now expects `ABP_<the mesh file's stem, without SK_>_Post`, the plugin's rule (50c61b0d).
+
+**world.world: the HLOD coverage checks.** D105 (Task 187) added two checks, written without Unreal: every placement's centre inside one of its layer's HLOD actors, and every HLOD actor loaded and holding a mesh. Their first run failed both layers. Probes in AgentCheck found two causes:
+
+| Readback | What Unreal gave | Why |
+|---|---|---|
+| A placement's bounds | out to its cell's corner, e.g. (-12816, 12816, -16) | `get_actor_bounds` counts the editor-only billboard on the actor's root, at its origin, the cell's corner |
+| HL_Instanced's HLOD actors | not loaded | the editor never loads an Instancing layer's spatially loaded HLOD actors (the layer's default editor loading behaviour) |
+
+A placement's bounds now come from its instanced components. An HLOD actor the editor leaves unloaded is read from its package, which the read loads and never saves. Each HL_Instanced actor holds one instanced component with 4 lamps (20817bc5).
+
+Setting the layer's editor loading behaviour in memory before the level opened was also tried. It hung the editor at `load_level`, most likely on a save prompt for the changed layer. Nothing was saved.
+
+**The masters were not rebuilt again.** D124's docstrings changed `build_toon_master.py`, so its digest changed and the masters were due one rebuild. The run's last gym run, polish's, after gym and lighting, logged no rebuild.
