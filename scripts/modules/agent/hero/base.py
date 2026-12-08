@@ -26,6 +26,7 @@ Each object holds ``agent_provenance``: ``{"source", "version", "licence", "url"
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -148,6 +149,34 @@ def _mesh_object(value: object, arg: str) -> bpy.types.Object:
         raise ValueError(f"{arg}: {value.name!r} is in Edit mode, whose changes live in a separate copy; switch "
                          "to Object mode")
     return value
+
+
+def _landmarks_of(  # pyright: ignore[reportUnusedFunction]  (the other hero modules' landmark reader)
+        obj: bpy.types.Object, needed: Iterable[str], arg: str = "obj") -> dict[str, int]:
+    """
+    ``obj``'s ``agent_landmarks`` (landmark name -> vertex index), each of ``needed`` a vertex of its
+    mesh; a landmark given as True or False is no vertex. The hero modules' one reader of them.
+
+    :raises ValueError: For ``agent_landmarks`` that is not a mapping, or a landmark of ``needed``
+        missing or not a vertex (naming them).
+    """
+    raw: object = obj.get("agent_landmarks")
+    found: dict[str, int] = {}
+    if raw is not None:
+        if hasattr(raw, "to_dict"):
+            items = cast(dict[object, object], cast(Any, raw).to_dict())
+        elif isinstance(raw, Mapping):
+            items = dict(cast(Mapping[object, object], raw))
+        else:
+            raise ValueError(f"{arg}: {obj.name!r}'s agent_landmarks must map landmark names to vertex indices, "
+                             f"not {shown(raw)}")
+        found = {str(k): v for k, v in items.items() if isinstance(v, int) and not isinstance(v, bool)}
+    count = len(cast(bpy.types.Mesh, obj.data).vertices)
+    missing = sorted({name for name in needed if not 0 <= found.get(name, -1) < count})
+    if missing:
+        raise ValueError(f"{arg}: {obj.name!r} lacks agent_landmarks {', '.join(missing)} (vertex indices), as "
+                         "agent.hero.base_character gives the hero")
+    return found
 
 
 def _alive(block: bpy.types.ID) -> bool:

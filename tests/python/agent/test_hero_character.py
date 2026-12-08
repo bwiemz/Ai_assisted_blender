@@ -14,12 +14,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, ClassVar, cast, override
+from unittest import mock
 
 import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
 from agent import gate, hero, parts, skin, toon
+from agent.hero import character
 from agent.retopo.templates import LANDMARKS as FACE_LANDMARKS
 
 Floats = npt.NDArray[np.float64]
@@ -266,6 +268,35 @@ class HeroCharacterTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "obj"):
             _ = hero.face_loops(cast(Any, "Hero"))
 
+    def test_face_loops_names_bad_landmarks(self) -> None:
+        """agent_landmarks that is not a mapping of names to vertex indices is refused by name, and
+        a landmark given as True or False is no vertex (D52)."""
+        copy = copy_of(self.obj)
+        marks = cast(dict[str, int], self.built["landmarks"])
+        try:
+            for bad in ("chin", [1, 2], 7):
+                copy["agent_landmarks"] = bad
+                with self.subTest(landmarks=repr(bad)), self.assertRaisesRegex(ValueError, "agent_landmarks"):
+                    _ = hero.face_loops(copy)
+            copy["agent_landmarks"] = {**marks, "eye_inner_L": True}
+            with self.assertRaisesRegex(ValueError, "eye_inner_L"):
+                _ = hero.face_loops(copy)
+        finally:
+            bpy.data.objects.remove(copy)
+
+    def test_closed_loops_list_each_vertex_once(self) -> None:
+        """Each closed edge loop lists its vertices once (the first is not repeated at the end, which
+        biased the mean distance picking the outermost loop) (D54)."""
+        bm = bmesh.new()
+        try:
+            _ = bmesh.ops.create_uvsphere(bm, u_segments=12, v_segments=8, radius=1.0)
+            found = character._closed_loops(bm)  # pyright: ignore[reportPrivateUsage]  (face_loops' own walk)
+            self.assertEqual(len(found), 7)  # the latitude rings; meridians end at the poles
+            for loop in found:
+                self.assertEqual((len(loop), len(set(loop))), (12, 12))
+        finally:
+            bm.free()
+
     def test_topology_lock(self) -> None:
         """Sliding a key keeps the hash; deleting a face changes it, and gate.check fails
         hero_topology for a T1 character (only one carrying agent_hero is checked)."""
@@ -358,6 +389,48 @@ class HeroNamesTest(unittest.TestCase):
         np.testing.assert_array_equal(kept, pixels)
         self.assertTrue(materials.isdisjoint(m.name for m in mesh_of(new).materials if m is not None))
         self.assertEqual({m.name for m in mesh_of(alice).materials if m is not None}, materials)
+
+
+class HeroSeamTest(unittest.TestCase):
+    """The neck seam's shading, on a base built here."""
+
+    @override
+    def setUp(self) -> None:
+        labels = tempfile.TemporaryDirectory()
+        self.addCleanup(labels.cleanup)
+        old = os.environ.get("BLENDER_AGENT_LABELS")
+        self.addCleanup(lambda: os.environ.__setitem__("BLENDER_AGENT_LABELS", old) if old is not None
+                        else os.environ.pop("BLENDER_AGENT_LABELS", None))
+        os.environ["BLENDER_AGENT_LABELS"] = str(Path(labels.name) / "labels")
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_neck_seam_keeps_the_join_shading(self) -> None:
+        """The neck bridge's shading normals are those join_neck set: the head is shaded smooth
+        before the join, so nothing after it reinterprets the seam's custom normals (D73)."""
+        seen: dict[str, Any] = {}
+        real = character.join_neck  # pyright: ignore[reportPrivateLocalImportUsage]  (the join base_character makes, wrapped)
+
+        def join(body: bpy.types.Object, head: bpy.types.Object, **kwargs: Any) -> dict[str, Any]:
+            result = dict(real(body, head, **kwargs))
+            mesh = mesh_of(bpy.data.objects[cast(str, result["object"])])
+            obj = bpy.data.objects[cast(str, result["object"])]
+            totals = np.zeros(len(mesh.polygons), dtype=np.int64)
+            mesh.polygons.foreach_get("loop_total", totals)
+            face_of = np.repeat(np.arange(len(totals)), totals)
+            seen["corners"] = np.flatnonzero(np.isin(face_of, parts.faces_of(obj, "neck")))
+            normals = np.zeros(len(mesh.loops) * 3)
+            mesh.corner_normals.foreach_get("vector", normals)
+            seen["normals"] = normals.reshape(-1, 3)[seen["corners"]]
+            return result
+
+        with mock.patch.object(character, "join_neck", join):
+            built = hero.base_character(name="Seam")
+        mesh = mesh_of(bpy.data.objects[cast(str, built["mesh"])])
+        normals = np.zeros(len(mesh.loops) * 3)
+        mesh.corner_normals.foreach_get("vector", normals)
+        now = normals.reshape(-1, 3)[seen["corners"]]
+        cosines = np.clip((now * cast(Floats, seen["normals"])).sum(axis=1), -1.0, 1.0)
+        self.assertLess(float(np.degrees(np.arccos(cosines)).max()), 1.0)
 
 
 if __name__ == "__main__":

@@ -57,9 +57,11 @@ from ..parts import mask as _part_mask
 from ..parts import names as _part_names
 from ..schema import suggest
 from ..skin import attach
-from .fit import (  # the hero's landmarks and positions, as fit reads them
-    _landmarks_of,  # pyright: ignore[reportPrivateUsage]
-    _mesh_object,  # pyright: ignore[reportPrivateUsage]
+from .base import (
+    _landmarks_of,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one landmark reader)
+    _mesh_object,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one mesh-object check)
+)
+from .fit import (  # the hero's positions, as fit reads them
     _positions,  # pyright: ignore[reportPrivateUsage]
     measure,
 )

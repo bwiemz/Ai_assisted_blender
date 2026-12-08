@@ -58,6 +58,10 @@ from ..reference import (  # the silhouette framing gate.check uses
     align,
 )
 from ..snapshot import _look, _world_bounds  # pyright: ignore[reportPrivateUsage]  # the silhouette's camera
+from .base import (
+    _landmarks_of,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one landmark reader)
+    _mesh_object,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one mesh-object check)
+)
 from .sliders import get as _slider_values
 from .sliders import ranges as _slider_ranges
 
@@ -101,30 +105,6 @@ _MEASURE_LANDMARKS = ("crown", "chin", "shoulder_L", "shoulder_R", "elbow_L", "e
                       "waist_R")
 #: Parts left out of the girths' cross-sections (the arms hang beside the torso).
 _LIMBS = ("arm_L", "arm_R", "hand_L", "hand_R")
-
-
-def _mesh_object(value: object, arg: str) -> bpy.types.Object:
-    if not isinstance(value, bpy.types.Object) or not isinstance(value.data, bpy.types.Mesh):
-        shown_as = repr(value.name) if isinstance(value, bpy.types.ID) else shown(value)
-        raise TypeError(f"{arg} must be a mesh object, not {shown_as}")
-    if value.mode == 'EDIT':
-        raise ValueError(f"{arg}: {value.name!r} is in Edit mode, whose changes live in a separate copy; switch "
-                         "to Object mode")
-    return value
-
-
-def _landmarks_of(obj: bpy.types.Object, needed: Sequence[str], arg: str = "obj") -> dict[str, int]:
-    raw = obj.get("agent_landmarks")
-    found: dict[str, int] = {}
-    if raw is not None and hasattr(raw, "items"):
-        items = cast(dict[Any, Any], raw.to_dict() if hasattr(raw, "to_dict") else raw)
-        found = {str(k): v for k, v in items.items() if isinstance(v, int) and not isinstance(v, bool)}
-    count = len(cast(bpy.types.Mesh, obj.data).vertices)
-    missing = sorted({name for name in needed if not 0 <= found.get(name, -1) < count})
-    if missing:
-        raise ValueError(f"{arg}: {obj.name!r} lacks agent_landmarks {', '.join(missing)} (vertex indices), as "
-                         "agent.hero.base_character gives the hero")
-    return found
 
 
 def _positions(obj: bpy.types.Object) -> Floats:

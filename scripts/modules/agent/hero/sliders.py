@@ -85,6 +85,10 @@ from .._numbers import number, shown
 from .._result import returns
 from ..checkpoint import transaction
 from ..parts import mask as _part_mask
+from .base import (
+    _landmarks_of,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one landmark reader)
+    _mesh_object,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one mesh-object check)
+)
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -114,6 +118,10 @@ _MIRROR = np.array((-1.0, 1.0, 1.0))
 _RECORD = "agent_sliders"
 #: How many times ``normal_offset``'s normals are averaged with their edge neighbours'.
 _NORMAL_ROUNDS = 4
+#: Blender's shape key slider limits: each end within these, the range at least this wide.
+_SLIDER_LIMITS, _SLIDER_WIDTH = (-10.0, 10.0), 0.001
+#: The most bytes of a Blender name.
+_NAME_BYTES = 63
 
 
 @dataclass(frozen=True)
@@ -163,13 +171,20 @@ def _numbers(value: object, where: str, count: int) -> list[float]:
 
 def _check_region(region: object, where: str) -> dict[str, Any]:
     kinds = [kind for kind in _REGION_FIELDS if isinstance(region, dict) and kind in region]
-    if len(kinds) != 1 or any(field not in _REGION_FIELDS[kinds[0]] for field in cast(dict[str, Any], region)):
+    if len(kinds) != 1:
         raise ValueError(f"{where}: region must have one of landmarks, parts or between (see agent.hero.sliders), "
                          f"not {shown(cast(object, region))}")
     found = cast(dict[str, Any], region)
+    extra = sorted(str(field) for field in found if field not in _REGION_FIELDS[kinds[0]])
+    if extra:
+        raise ValueError(f"{where}: region field {', '.join(extra)} is none a {kinds[0]} region takes "
+                         f"({', '.join(_REGION_FIELDS[kinds[0]])})")
     if kinds[0] == "between":
-        for ends in _names_lists(found["between"], f"{where}: region between"):
-            _ = _names(ends, f"{where}: region between")
+        ends = [_names(names, f"{where}: region between")
+                for names in _names_lists(found["between"], f"{where}: region between")]
+        if {*ends[0]} == {*ends[1]}:  # (this module's set is the slider setter)
+            raise ValueError(f"{where}: region between's ends are the same landmarks {shown(ends[0])}: they must "
+                             "be two places")
     else:
         _ = _names(found[kinds[0]], f"{where}: region {kinds[0]}")
         inner, outer = _numbers(found.get("radius"), f"{where}: region radius", 2)
@@ -195,7 +210,9 @@ def _check_move(op: str, vector: object, pivot: object, where: str) -> None:
         if sorted(along) != ["along", "length"]:
             raise ValueError(f"{where}: vector must be [x, y, z] or {{along, length}}, not "
                              f"{shown(cast(object, vector))}")
-        _ = _names(along["along"], f"{where}: vector along", 2)
+        ends = _names(along["along"], f"{where}: vector along", 2)
+        if ends[0] == ends[1]:
+            raise ValueError(f"{where}: vector along names {ends[0]!r} twice: it runs between two landmarks")
         if number(along["length"], f"{where}: vector length") == 0.0:
             raise ValueError(f"{where}: vector length must not be 0")
     else:
@@ -222,9 +239,16 @@ def _entry(item: object, index: int) -> _Entry:
     for field, allowed in (("group", GROUPS), ("op", OPS), ("symmetry", SYMMETRIES)):
         if data[field] not in allowed:
             raise ValueError(f"{where}: {field} must be one of {', '.join(allowed)}, not {shown(data[field])}")
+    longest = len(name.encode()) + (2 if data["symmetry"] == "PAIR" else 0)
+    if longest > _NAME_BYTES:
+        raise ValueError(f"{where}: name must fit Blender's {_NAME_BYTES} bytes (with _L or _R for a PAIR), not "
+                         f"{longest} bytes")
     low, high = _numbers(data["range"], f"{where}: range", 2)
     if not low < high:
         raise ValueError(f"{where}: range must be [min, max] with min < max, not {shown(data['range'])}")
+    if low < _SLIDER_LIMITS[0] or high > _SLIDER_LIMITS[1] or high - low < _SLIDER_WIDTH:
+        raise ValueError(f"{where}: range must lie within [{_SLIDER_LIMITS[0]:g}, {_SLIDER_LIMITS[1]:g}] and be at "
+                         f"least {_SLIDER_WIDTH:g} wide (Blender's slider limits), not {shown(data['range'])}")
     op = cast(str, data["op"])
     region: dict[str, Any] | None = None
     if op == "stored":
@@ -258,30 +282,6 @@ def _library() -> tuple[_Entry, ...]:
 def ranges() -> dict[str, tuple[float, float]]:
     """Every slider of the library (a ``PAIR`` key as its ``_L`` and ``_R``) with its range, in order."""
     return {name: (entry.low, entry.high) for entry in _library() for name in entry.keys}
-
-
-def _mesh_object(value: object, arg: str) -> bpy.types.Object:
-    if not isinstance(value, bpy.types.Object) or not isinstance(value.data, bpy.types.Mesh):
-        shown_as = repr(value.name) if isinstance(value, bpy.types.ID) else shown(value)
-        raise TypeError(f"{arg} must be a mesh object, not {shown_as}")
-    if value.mode == 'EDIT':
-        raise ValueError(f"{arg}: {value.name!r} is in Edit mode, whose changes live in a separate copy; switch "
-                         "to Object mode")
-    return value
-
-
-def _landmarks_of(obj: bpy.types.Object, needed: list[str]) -> dict[str, int]:
-    raw = obj.get("agent_landmarks")
-    found: dict[str, int] = {}
-    if raw is not None:
-        items = cast(dict[Any, Any], raw.to_dict() if hasattr(raw, "to_dict") else raw)
-        found = {str(k): v for k, v in items.items() if isinstance(v, int) and not isinstance(v, bool)}
-    count = len(cast(bpy.types.Mesh, obj.data).vertices)
-    missing = sorted({name for name in needed if not 0 <= found.get(name, -1) < count})
-    if missing:
-        raise ValueError(f"obj: {obj.name!r} lacks agent_landmarks {', '.join(missing)} (vertex indices), as "
-                         "agent.hero.base_character gives the hero")
-    return found
 
 
 def _normals(mesh: bpy.types.Mesh, co: Floats) -> Floats:
@@ -388,6 +388,9 @@ def _weights(entry: _Entry, body: _Body) -> Floats:
     if "between" in region:
         start, end = (body.point(names) for names in cast(list[list[str]], region["between"]))
         axis = end - start
+        if not float(np.linalg.norm(axis)) > _MIRROR_GAP * body.scale:
+            raise ValueError(f"{KEYS_FILE.name} {entry.name}: region between's ends meet on {body.obj.name!r}: its "
+                             "landmarks are at one place")
         ramp: Floats = np.clip((body.co - start) @ axis / float(axis @ axis), 0.0, 1.0)
     else:
         if "parts" in region:
@@ -426,6 +429,9 @@ def _deltas(entry: _Entry, body: _Body) -> dict[str, Floats]:
     if entry.op == "translate" and isinstance(entry.vector, dict):
         along = cast(dict[str, Any], entry.vector)
         start, end = (body.point([name]) for name in cast(list[str], along["along"]))
+        if not float(np.linalg.norm(end - start)) > _MIRROR_GAP * body.scale:
+            raise ValueError(f"{KEYS_FILE.name} {entry.name}: vector along's landmarks meet on {body.obj.name!r}: it "
+                             "has no direction")
         move: Floats = (end - start) / float(np.linalg.norm(end - start)) * float(along["length"]) * body.scale
     elif entry.op == "translate":
         move = np.array(entry.vector, dtype=np.float64) * body.scale
@@ -449,8 +455,19 @@ def _key_blocks(mesh: bpy.types.Mesh) -> dict[str, bpy.types.ShapeKey]:
 
 
 def _recorded(mesh: bpy.types.Mesh) -> list[str]:
-    raw = mesh.get(_RECORD)
-    return [str(name) for name in list(raw)] if raw is not None else []
+    raw: object = mesh.get(_RECORD)
+    if raw is None:
+        return []
+    names = cast(list[object], raw) if isinstance(raw, list) else None
+    if names is None or not all(isinstance(name, str) for name in names):
+        raise ValueError(f"mesh: {mesh.name!r}'s {_RECORD} must list the keys sliders.build made, not {shown(cast(object, raw))}; "
+                         "delete it to have build take the keys it names as someone else's")
+    return [str(name) for name in names]
+
+
+def _held(value: float) -> float:
+    """``value`` as a key holds it (a float32), at the shortest decimal that is that float32."""
+    return float(str(np.float32(value)))
 
 
 def _limit(block: bpy.types.ShapeKey, low: float, high: float) -> None:
@@ -533,26 +550,27 @@ def _library_blocks(obj: bpy.types.Object) -> dict[str, bpy.types.ShapeKey]:
 @returns(dynamic=True)
 def get(obj: bpy.types.Object) -> dict[str, float]:
     """
-    Every slider's value on ``obj``, by name in the library's order.
+    Every slider's value on ``obj``, by name in the library's order, as its key holds it (a value
+    :func:`set` gave reads back as given, within float32).
 
     :raises TypeError: For an ``obj`` that is not a mesh object.
     :raises ValueError: For an ``obj`` without the library's keys (see :func:`build`).
     """
     obj = _mesh_object(obj, "obj")
     blocks = _library_blocks(obj)
-    return {name: float(blocks[name].value) for name in ranges()}
+    return {name: _held(blocks[name].value) for name in ranges()}
 
 
 @returns("applied", "clamped")
 def set(obj: bpy.types.Object, values: Mapping[str, float]) -> dict[str, Any]:
     """
-    Set sliders of ``obj`` to ``values``, each clamped to its range (:func:`ranges`); sliders not
-    named keep their values.
+    Set sliders of ``obj`` to ``values``, each clamped to its key's slider range (:func:`ranges`, as
+    :func:`build` gave it, unless someone has changed it since); sliders not named keep their values.
 
     :param obj: A mesh object with the library's keys (see :func:`build`).
     :param values: ``{slider name: value}``.
-    :returns: ``applied``, ``{name: the value set}``, and ``clamped``, ``{name: the value asked
-        for}`` for the values outside their range.
+    :returns: ``applied``, ``{name: the value its key holds}`` (as :func:`get` reads it), and
+        ``clamped``, ``{name: the value asked for}`` for the values outside their key's range.
     :raises TypeError: For an ``obj`` that is not a mesh object, ``values`` that is not a mapping
         of names, or a value that is not a number.
     :raises ValueError: For names not in the library (naming them all), a value that is not
@@ -572,8 +590,10 @@ def set(obj: bpy.types.Object, values: Mapping[str, float]) -> dict[str, Any]:
         raise ValueError(f"values: no sliders named {', '.join(unknown)}; agent.hero.sliders.ranges() lists them")
     asked = {cast(str, name): number(value, f"values[{name!r}]") for name, value in items}
     blocks = _library_blocks(obj)
-    applied = {name: min(max(value, limits[name][0]), limits[name][1]) for name, value in asked.items()}
-    for name, value in applied.items():
+    kept = {name: min(max(value, float(blocks[name].slider_min)), float(blocks[name].slider_max))
+            for name, value in asked.items()}
+    for name, value in kept.items():
         blocks[name].value = value
-    return {"applied": applied, "clamped": {name: asked[name] for name in asked if applied[name] != asked[name]}}
+    return {"applied": {name: _held(blocks[name].value) for name in kept},
+            "clamped": {name: asked[name] for name in asked if kept[name] != asked[name]}}
 

@@ -302,6 +302,137 @@ class HeroSlidersTest(unittest.TestCase):
             _ = sliders.build(other)
         self.assertEqual([b.name for b in keys.key_blocks], before)
 
+    def item(self, name: str) -> dict[str, Any]:
+        """A fresh copy of the library's entry ``name``."""
+        return cast(dict[str, Any], json.loads(json.dumps(next(e for e in entries() if e["name"] == name))))
+
+    def test_library_refuses_degenerate_moves(self) -> None:
+        """A key whose 'along' names one landmark twice, or whose between region's ends are the same
+        landmarks, is refused by name when the library is read; one whose landmarks meet on the
+        mesh is refused when its move is made, before any key changes (D56)."""
+        entry = sliders._entry  # pyright: ignore[reportPrivateUsage]  (the library's own reader)
+        along = self.item("arm_length")
+        along["vector"]["along"] = ["wrist_L", "wrist_L"]
+        with self.assertRaisesRegex(ValueError, "arm_length.*along"):
+            _ = entry(along, 0)
+        between = self.item("neck_length")
+        between["region"]["between"] = [["chin", "neck_front"], ["neck_front", "chin"]]
+        with self.assertRaisesRegex(ValueError, "neck_length.*between"):
+            _ = entry(between, 0)
+        marks = dict(cast(dict[str, int], self.built["landmarks"]))
+        marks["shoulder_L"] = marks["wrist_L"]
+        body = sliders._Body(self.obj, self.basis, marks)  # pyright: ignore[reportPrivateUsage]  (build's own measure)
+        with self.assertRaisesRegex(ValueError, "arm_length"):
+            _ = sliders._deltas(entry(self.item("arm_length"), 0), body)  # pyright: ignore[reportPrivateUsage]
+
+    def test_library_refuses_what_blender_would_clamp(self) -> None:
+        """A range outside [-10, 10] or narrower than 0.001, a key name past 63 bytes (with its _L
+        or _R for a PAIR), and a region field no region takes are refused by name (D57)."""
+        entry = sliders._entry  # pyright: ignore[reportPrivateUsage]  (the library's own reader)
+        for low, high in ((-20.0, 1.0), (0.0, 11.0), (0.5, 0.5005)):
+            item = self.item("eye_size")
+            item["range"] = [low, high]
+            with self.subTest(range=(low, high)), self.assertRaisesRegex(ValueError, "eye_size: range"):
+                _ = entry(item, 0)
+        long = self.item("eye_size")
+        long["name"] = "e" * 64
+        with self.assertRaisesRegex(ValueError, "63 bytes"):
+            _ = entry(long, 0)
+        paired = next(e["name"] for e in entries() if e["symmetry"] == "PAIR")
+        pair = self.item(paired)
+        pair["name"] = "p" * 62
+        with self.assertRaisesRegex(ValueError, "63 bytes"):
+            _ = entry(pair, 0)
+        pair["name"] = "p" * 61
+        _ = entry(pair, 0)
+        typo = self.item("eye_size")
+        typo["region"]["radios"] = [0.0, 0.1]
+        with self.assertRaisesRegex(ValueError, "region field.*radios"):
+            _ = entry(typo, 0)
+
+    def test_set_reports_what_the_key_holds(self) -> None:
+        """set clamps to the key's own slider range (one edited by hand too) and reports the value
+        the key holds; get reads a value back as it was set, without float32 noise (D58)."""
+        obj = self.obj
+        keys = mesh_of(obj).shape_keys
+        assert keys is not None
+        block = keys.key_blocks["eye_size"]
+        try:
+            self.assertEqual(sliders.set(obj, {"nose_length": 0.6})["applied"], {"nose_length": 0.6})
+            self.assertEqual(sliders.get(obj)["nose_length"], 0.6)
+            block.slider_max = 0.5
+            result = sliders.set(obj, {"eye_size": 0.8})
+            self.assertEqual((result["applied"], result["clamped"]), ({"eye_size": 0.5}, {"eye_size": 0.8}))
+            self.assertEqual(sliders.get(obj)["eye_size"], 0.5)
+        finally:
+            block.slider_max = 1.0
+            _ = sliders.set(obj, dict.fromkeys(sliders.ranges(), 0.0))
+
+    def test_rebuild_keeps_values_and_edit_mode_is_refused(self) -> None:
+        """build made again keeps the sliders' values; build, get and set refuse a mesh in Edit
+        mode (D59)."""
+        obj = self.obj
+        view_layer = bpy.context.view_layer
+        assert view_layer is not None
+        try:
+            _ = sliders.set(obj, {"eye_size": 0.5, "nose_length": -0.25})
+            _ = sliders.build(obj)
+            values = sliders.get(obj)
+            self.assertEqual((values["eye_size"], values["nose_length"]), (0.5, -0.25))
+            view_layer.objects.active = obj
+            _ = bpy.ops.object.mode_set(mode='EDIT')
+            for name, call in (("build", lambda: sliders.build(obj)), ("get", lambda: sliders.get(obj)),
+                               ("set", lambda: sliders.set(obj, {"eye_size": 0.1}))):
+                with self.subTest(call=name), self.assertRaisesRegex(ValueError, "Edit mode"):
+                    _ = call()
+        finally:
+            if obj.mode == 'EDIT':
+                _ = bpy.ops.object.mode_set(mode='OBJECT')
+            _ = sliders.set(obj, dict.fromkeys(sliders.ranges(), 0.0))
+
+    def test_keys_move_their_way_at_any_height(self) -> None:
+        """neck_length at 1 lifts the chin by its vector and arm_length moves the wrist along shoulder
+        to wrist by its length, both scaled by the base's height: on a 1.8 m base too (D59)."""
+        tall = bpy.data.objects[cast(str, hero.base_character(name="Tall", height=1.8)["mesh"])]
+        _ = sliders.build(tall)
+        try:
+            for obj in (self.obj, tall):
+                marks = {name: int(index) for name, index in cast(Any, obj["agent_landmarks"]).to_dict().items()}
+                rest = positions(obj, "Basis")
+                scale = float(np.ptp(rest[:, 2])) / sliders.BASE_HEIGHT
+                along: Floats = rest[marks["wrist_L"]] - rest[marks["shoulder_L"]]
+                cases: list[tuple[str, str, Floats]] = [
+                    ("neck_length", "chin", np.array((0.0, 0.0, 0.012)) * scale),
+                    ("arm_length", "wrist_L", along / float(np.linalg.norm(along)) * 0.025 * scale)]
+                for key, mark, expected in cases:
+                    with self.subTest(base=obj.name, key=key):
+                        moved = positions(obj, key)[marks[mark]] - rest[marks[mark]]
+                        np.testing.assert_allclose(moved, expected, atol=2e-5)
+            self.assertAlmostEqual(float(np.ptp(positions(tall, "Basis")[:, 2])), 1.8, places=4)
+        finally:
+            bpy.data.objects.remove(tall)
+
+    def test_malformed_records_named(self) -> None:
+        """agent_landmarks that is not a mapping, or agent_sliders that is not the list of keys build
+        made, is refused by name rather than failing in Python (D60)."""
+        obj = self.obj
+        mesh = mesh_of(obj)
+        marks = dict(cast(dict[str, int], self.built["landmarks"]))
+        recorded = [str(name) for name in cast(Any, mesh["agent_sliders"])]
+        try:
+            for bad in ("eye_inner_L", [1, 2], 3):
+                obj["agent_landmarks"] = bad
+                with self.subTest(landmarks=repr(bad)), self.assertRaisesRegex(ValueError, "agent_landmarks"):
+                    _ = sliders.build(obj)
+            obj["agent_landmarks"] = marks
+            for bad in ("eye_size", 5):
+                mesh["agent_sliders"] = bad
+                with self.subTest(sliders=repr(bad)), self.assertRaisesRegex(ValueError, "agent_sliders"):
+                    _ = sliders.build(obj)
+        finally:
+            obj["agent_landmarks"] = marks
+            mesh["agent_sliders"] = recorded
+
 
 if __name__ == "__main__":
     _ = unittest.main()

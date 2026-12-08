@@ -62,7 +62,12 @@ from ..skin import (
 )
 from ..toon import setup as _toon_setup
 from ..uv import pack as _pack_uvs
-from .base import join_neck, load
+from .base import (
+    _landmarks_of,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one landmark reader)
+    _mesh_object,  # pyright: ignore[reportPrivateUsage]  (the hero modules' one mesh-object check)
+    join_neck,
+    load,
+)
 
 Floats = npt.NDArray[np.float64]
 
@@ -109,16 +114,6 @@ _BIND_INFLUENCES = 4  # ``agent.skin.bind``'s bones per vertex, kept
 _UV_MAP = "UVMap"  # the body's and the head's own UVs (:func:`_unwrap`)
 
 
-def _mesh_object(value: object, arg: str) -> bpy.types.Object:
-    if not isinstance(value, bpy.types.Object) or not isinstance(value.data, bpy.types.Mesh):
-        shown_as = repr(value.name) if isinstance(value, bpy.types.ID) else shown(value)
-        raise TypeError(f"{arg} must be a mesh object, not {shown_as}")
-    if value.mode == 'EDIT':
-        raise ValueError(f"{arg}: {value.name!r} is in Edit mode, whose changes live in a separate copy; switch "
-                         "to Object mode")
-    return value
-
-
 def _co(mesh: bpy.types.Mesh) -> Floats:
     co = np.zeros(len(mesh.vertices) * 3)
     mesh.vertices.foreach_get("co", co)
@@ -146,45 +141,32 @@ def topology_hash(obj: bpy.types.Object) -> str:
     return digest.hexdigest()
 
 
-def _landmarks_of(obj: bpy.types.Object, needed: tuple[str, ...]) -> dict[str, int]:
-    raw = obj.get("agent_landmarks")
-    found: dict[str, int] = {}
-    if raw is not None:
-        items = cast(dict[Any, Any], raw.to_dict() if hasattr(raw, "to_dict") else raw)
-        found = {str(k): v for k, v in items.items() if isinstance(v, int)}
-    count = len(cast(bpy.types.Mesh, obj.data).vertices)
-    missing = [name for name in needed if not 0 <= found.get(name, -1) < count]
-    if missing:
-        raise ValueError(f"obj: {obj.name!r} lacks agent_landmarks {', '.join(missing)} (vertex indices), as "
-                         "base_character gives the hero")
-    return found
-
-
 def _closed_loops(bm: bmesh.types.BMesh) -> list[list[int]]:
-    """Every closed edge loop through vertices of four edges: each loop's vertices in order."""
+    """Every closed edge loop through inner vertices of four edges and four faces, along inner edges:
+    each loop's vertices in order, each once."""
     loops: list[list[int]] = []
     used: set[int] = set()
     for first in bm.edges:
         if first.index in used or first.is_boundary:
             continue
-        verts, edges = [first.verts[0].index], [first.index]
+        verts, edges = [first.verts[0].index], {first.index}
         edge, vert = first, first.verts[1]
         while True:
-            if len(vert.link_edges) != 4:
+            if len(vert.link_edges) != 4 or len(vert.link_faces) != 4:
                 break
             faces = set(edge.link_faces)
             ahead = [e for e in vert.link_edges if e != edge and not faces & set(e.link_faces)]
-            if len(ahead) != 1:
+            if len(ahead) != 1 or ahead[0].is_boundary:
                 break
-            verts.append(vert.index)
             edge = ahead[0]
-            if edge.index == first.index:
+            if edge.index == first.index:  # back at the first vertex, listed already
                 used.update(edges)
                 loops.append(verts)
                 break
             if edge.index in edges:
                 break
-            edges.append(edge.index)
+            verts.append(vert.index)
+            edges.add(edge.index)
             vert = edge.other_vert(vert)
     return loops
 
@@ -323,6 +305,12 @@ def base_character(*, name: str = "Hero", height: float = 1.65) -> dict[str, Any
     recorded, marks = _read_landmarks()
     with transaction():
         body, head = load("BODY"), load("HEAD")
+        # The bundled head is shaded flat, the body smooth: shaded smooth before the join, as the
+        # seam's custom normals the join sets are read in the faces' smooth fans (smoothing after it
+        # would read them again in other fans, and crease the neck).
+        for part in (body, head):
+            data = cast(bpy.types.Mesh, part.data)
+            data.polygons.foreach_set("use_smooth", np.ones(len(data.polygons), dtype=bool))
         obj = bpy.data.objects[cast(str, join_neck(body, head, name=_free_name(name))["object"])]
         for part in (body, head):
             data = part.data
@@ -337,8 +325,7 @@ def base_character(*, name: str = "Hero", height: float = 1.65) -> dict[str, Any
         co = _co(mesh)
         low, high = float(co[:, 2].min()), float(co[:, 2].max())
         mesh.transform(Matrix.Scale(tall / (high - low), 4) @ Matrix.Translation((0.0, 0.0, -low)), shape_keys=True)
-        # The bundled head is shaded flat, the body smooth: the head's faces would show as facets
-        # wherever the face's normals do not reach.
+        # Every face smooth, the join's bridge too (smooth already: this changes nothing it set).
         mesh.polygons.foreach_set("use_smooth", np.ones(len(mesh.polygons), dtype=bool))
         _unwrap(obj, faces_of(obj, "neck"))  # join_neck's part "neck" is the bridge, until the bones' parts
         obj["agent_landmarks"] = marks
