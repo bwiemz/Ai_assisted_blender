@@ -774,7 +774,7 @@ def perf_check(out: Path, project: Path) -> list[gap5.Step]:
 #: ``anim``, ``fx``, ``world``, ``pcg`` and ``gameplay`` cases each build both plugins and run them
 #: all (``plugin_tests``): Unreal runs every test the plugins declare, so each case expects them all.
 PLUGIN_TESTS = (*gap5.PLUGIN_TEST_NAMES, "Physics.Build", "Physics.Denied", "Cloth.Build", "Cloth.Rebuild",
-                "Cloth.Fail", "Cloth.Drop", "AnimGraph.PostProcess", "AnimGraph.Locomotion",
+                "Cloth.Fail", "Cloth.Drop", "Cloth.DropAll", "AnimGraph.PostProcess", "AnimGraph.Locomotion",
                 "MotionMatching.Database", "Fx.Edit", "Fx.Compile", "World.HLODSetup", "PCG.Json",
                 "Gameplay.Import", "Gameplay.Query", "Vehicle.Apply", "Abilities.Target", "Montage.LongerSlot")
 #: Seconds the Blender side of ``roundtrip`` may take (an import script written).
