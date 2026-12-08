@@ -12,6 +12,7 @@ import math
 import tempfile
 import time
 import unittest
+import warnings
 from pathlib import Path
 from typing import Any, cast, override
 from unittest import mock
@@ -674,6 +675,19 @@ class VehicleMinorsTest(unittest.TestCase):
         self.assertEqual([m.type for m in body.modifiers].count('SUBSURF'), 1)
         self.assertEqual([m.type for m in body.modifiers].count('ARMATURE'), 1)
         self.assertIs(body.parent, again)
+
+    def test_rig_warns_when_it_replaces_hand_stamped_parts(self) -> None:
+        """Rigging puts every face in its bone's part: a part stamped by hand is replaced, with a
+        warning naming the object and the part; rigging again (its own parts) does not warn (D4)."""
+        made = car()
+        body = made[0]
+        _ = part_ids.stamp(body, "chassis")
+        with self.assertWarnsRegex(UserWarning, "'Body'.*chassis"):
+            _ = vehicle.rig(made)
+        self.assertNotIn("chassis", part_ids.labels(body))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            _ = vehicle.rig(made)
 
     def test_rig_three_axles(self) -> None:
         armature = vehicle.rig(car(CENTRES | MIDDLE))

@@ -394,55 +394,62 @@ def build_pattern(panels: Sequence[Panel], seams: Sequence[Seam] = (), *, edge_l
     flat = np.concatenate(positions)
     faces = np.concatenate(tris)
     mesh = bpy.data.meshes.new(name)
-    verts3 = np.zeros((len(flat), 3), dtype=np.float32)
-    verts3[:, :2] = flat
-    mesh.vertices.add(len(flat))
-    mesh.vertices.foreach_set("co", verts3.ravel())
-    mesh.loops.add(len(faces) * 3)
-    mesh.loops.foreach_set("vertex_index", faces.ravel())
-    mesh.polygons.add(len(faces))
-    mesh.polygons.foreach_set("loop_start", np.arange(0, len(faces) * 3, 3, dtype=np.int32))
-    mesh.update(calc_edges=True)
+    obj: bpy.types.Object | None = None
+    try:
+        verts3 = np.zeros((len(flat), 3), dtype=np.float32)
+        verts3[:, :2] = flat
+        mesh.vertices.add(len(flat))
+        mesh.vertices.foreach_set("co", verts3.ravel())
+        mesh.loops.add(len(faces) * 3)
+        mesh.loops.foreach_set("vertex_index", faces.ravel())
+        mesh.polygons.add(len(faces))
+        mesh.polygons.foreach_set("loop_start", np.arange(0, len(faces) * 3, 3, dtype=np.int32))
+        mesh.update(calc_edges=True)
 
-    co_attr = mesh.attributes.new("pattern_co", 'FLOAT2', 'POINT')
-    assert isinstance(co_attr, bpy.types.Float2Attribute)
-    co_attr.data.foreach_set("vector", np.concatenate(pattern_co).astype(np.float32).ravel())
-    panel_attr = mesh.attributes.new("panel", 'INT', 'POINT')
-    assert isinstance(panel_attr, bpy.types.IntAttribute)
-    panel_attr.data.foreach_set("value", np.concatenate(panel_ids))
-    scale = 1.0 / max(float(np.ptp(flat[:, 0])), float(np.ptp(flat[:, 1])), 1e-9)
-    uv = mesh.uv_layers.new(name=PATTERN_UV)
-    assert uv is not None
-    uv.data.foreach_set("uv", ((flat - flat.min(axis=0)) * scale)[faces.ravel()].astype(np.float32).ravel())
+        co_attr = mesh.attributes.new("pattern_co", 'FLOAT2', 'POINT')
+        assert isinstance(co_attr, bpy.types.Float2Attribute)
+        co_attr.data.foreach_set("vector", np.concatenate(pattern_co).astype(np.float32).ravel())
+        panel_attr = mesh.attributes.new("panel", 'INT', 'POINT')
+        assert isinstance(panel_attr, bpy.types.IntAttribute)
+        panel_attr.data.foreach_set("value", np.concatenate(panel_ids))
+        scale = 1.0 / max(float(np.ptp(flat[:, 0])), float(np.ptp(flat[:, 1])), 1e-9)
+        uv = mesh.uv_layers.new(name=PATTERN_UV)
+        assert uv is not None
+        uv.data.foreach_set("uv", ((flat - flat.min(axis=0)) * scale)[faces.ravel()].astype(np.float32).ravel())
 
-    obj = bpy.data.objects.new(name, mesh)
-    bpy.context.collection.objects.link(obj)
-    _ = stamp(obj, own_part)
-    all_ids = np.concatenate(panel_ids)
-    for index, panel in enumerate(panels):
-        group = obj.vertex_groups.new(name=panel.name)
-        group.add(np.flatnonzero(all_ids == index).tolist(), 1.0, 'REPLACE')
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.collection.objects.link(obj)
+        _ = stamp(obj, own_part)
+        all_ids = np.concatenate(panel_ids)
+        for index, panel in enumerate(panels):
+            group = obj.vertex_groups.new(name=panel.name)
+            group.add(np.flatnonzero(all_ids == index).tolist(), 1.0, 'REPLACE')
 
-    pairs: list[int] = []
-    pair_seam: list[int] = []
-    for index, seam in enumerate(seams):
-        a, b = sides[(index, "a")], sides[(index, "b")]
-        if seam.reverse:
-            b = b[::-1]
-        for va, vb in zip(a, b, strict=True):
-            if va != vb:
-                pairs += [va, vb]
-                pair_seam.append(index)
-    obj["agent_seams"] = pairs
-    obj["agent_seam_index"] = pair_seam
-    obj["agent_pattern_vertices"] = len(mesh.vertices)
-    obj["agent_pattern"] = json.dumps({
-        "panels": [{"name": p.name, "outline": [list(pt) for pt in p.outline], "grain": p.grain,
-                    "fabric": p.fabric} for p in panels],
-        "seams": [{"a": s.a, "a_edge": list(s.a_edge), "b": s.b, "b_edge": list(s.b_edge),
-                   "reverse": s.reverse} for s in seams],
-        "edge_length": edge_length,
-    })
+        pairs: list[int] = []
+        pair_seam: list[int] = []
+        for index, seam in enumerate(seams):
+            a, b = sides[(index, "a")], sides[(index, "b")]
+            if seam.reverse:
+                b = b[::-1]
+            for va, vb in zip(a, b, strict=True):
+                if va != vb:
+                    pairs += [va, vb]
+                    pair_seam.append(index)
+        obj["agent_seams"] = pairs
+        obj["agent_seam_index"] = pair_seam
+        obj["agent_pattern_vertices"] = len(mesh.vertices)
+        obj["agent_pattern"] = json.dumps({
+            "panels": [{"name": p.name, "outline": [list(pt) for pt in p.outline], "grain": p.grain,
+                        "fabric": p.fabric} for p in panels],
+            "seams": [{"a": s.a, "a_edge": list(s.a_edge), "b": s.b, "b_edge": list(s.b_edge),
+                       "reverse": s.reverse} for s in seams],
+            "edge_length": edge_length,
+        })
+    except BaseException:
+        if obj is not None:
+            bpy.data.objects.remove(obj)
+        bpy.data.meshes.remove(mesh)
+        raise
     return obj
 
 

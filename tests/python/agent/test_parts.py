@@ -12,7 +12,18 @@ from typing import Any, cast, override
 import bmesh
 import bpy
 import numpy as np
-from agent import building, city, foliage, kit, parts, rocks, shapes, terrain, vehicle
+from agent import (
+    building,
+    city,
+    foliage,
+    insert,
+    kit,
+    parts,
+    rocks,
+    shapes,
+    terrain,
+    vehicle,
+)
 from agent.export import hlod, lod
 
 
@@ -245,6 +256,54 @@ class PartsTest(unittest.TestCase):
             bpy.data.meshes.remove(copy)
         proxy = hlod.merge_proxy([a], ratio=0.5, bake_size=64)
         self.assertIn("wall", by_name(proxy))
+
+
+class PartsDebtTest(unittest.TestCase):
+    """Gap list 6's deferred minors D1 and D3 (Task 177)."""
+
+    @override
+    def setUp(self) -> None:
+        _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def scene(self) -> tuple[list[str], list[str], list[str]]:
+        return sorted(bpy.data.objects.keys()), sorted(bpy.data.meshes.keys()), sorted(bpy.data.materials.keys())
+
+    def test_insert_refuses_ids_its_part_does_not_name(self) -> None:
+        """A part whose Boolean brings in another parted mesh's faces holds ids its own table does
+        not name: ``insert`` refuses it before the target changes, in every mode (D1)."""
+        target = cube("Target", cuts=2)
+        _ = parts.stamp(target, "hull")
+        part = cube("Part", scale=(0.2, 0.2, 0.2), cuts=1)
+        _ = parts.stamp(part, "bolt")
+        operand = cube("Operand", location=(0.2, 0.0, 0.2), scale=(0.15, 0.15, 0.15), cuts=1)
+        _ = parts.stamp(operand, "nut")
+        _ = parts.stamp(operand, "washer", facing_up(operand))  # ids 1 and 2: Part's table names only 1
+        modifier = part.modifiers.new("Cut", 'BOOLEAN')
+        assert isinstance(modifier, bpy.types.BooleanModifier)
+        modifier.object = operand
+        modifier.operation = 'UNION'
+        operand.hide_set(True)
+        before = (len(mesh_of(target).polygons), parts.labels(target), self.scene())
+        for mode in ("JOIN", "UNION", "SEPARATE"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, "'Part'"):
+                    _ = insert.place(target, part, (0.0, 0.0, 1.0), mode=mode, name="Bolt" if mode == "SEPARATE" else None)
+                self.assertEqual((len(mesh_of(target).polygons), parts.labels(target), self.scene()), before)
+
+    def test_part_names_fit_their_groups(self) -> None:
+        """A part's vertex group is ``part:`` and its name, at most 63 bytes: a name is at most 58
+        characters, and a longer one is refused by name, nothing changed (D3)."""
+        obj = cube("Box")
+        longest = "a" * 58
+        self.assertEqual(parts.check_name(longest), longest)
+        _ = parts.stamp(obj, longest)
+        self.assertIn(parts.GROUP_PREFIX + longest, obj.vertex_groups)
+        for name in ("a" * 59, "a" * 57 + "_L"):
+            with self.subTest(length=len(name)), self.assertRaisesRegex(ValueError, "part.*58"):
+                _ = parts.check_name(name)
+        with self.assertRaisesRegex(ValueError, "58"):
+            _ = parts.stamp(obj, "b" * 70)
+        self.assertEqual(parts.labels(obj), [longest] * len(mesh_of(obj).polygons))
 
 
 if __name__ == "__main__":

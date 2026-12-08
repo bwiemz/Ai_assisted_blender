@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import warnings
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -36,7 +37,7 @@ from ._seams import components as _components
 from .checkpoint import RolledBack, transaction
 from .export import EXPORT_SETTINGS, TARGETS, to_engine
 from .export.layout import _write  # pyright: ignore[reportPrivateUsage] (its all-or-nothing writes)
-from .parts import assign, check_name, stamp
+from .parts import assign, check_name, has_parts, labels, stamp
 from .rig.builder import (
     _editing,  # pyright: ignore[reportPrivateUsage] (the rig builder's Edit mode)
     _object_mode,  # pyright: ignore[reportPrivateUsage] (and its Object mode)
@@ -405,7 +406,8 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
     takes the parts' common parent and faces ``forward`` in its own space, so ``report`` gives
     the same numbers wherever the vehicle stands. Each face is put in a part (``agent.parts``,
     replacing the parts it had) named for its bone: ``body``, ``door_<i>``, and ``wheel_f_L``,
-    ``wheel_r_R`` and so on for ``wheel_FL``, ``wheel_RR`` (part names end in ``_L`` or ``_R``).
+    ``wheel_r_R`` and so on for ``wheel_FL``, ``wheel_RR`` (part names end in ``_L`` or ``_R``);
+    a UserWarning names the objects and parts stamped by hand that this replaced.
 
     :param body: The vehicle, as ``find_wheels`` takes it.
     :param wheels: As ``find_wheels`` gives them; found when None. ``[]`` rigs a vehicle without
@@ -510,6 +512,7 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
               "doors": [door.name for door in gates],
               "wheels": [{"slot": w.slot, "radius": w.radius, "width": w.width} for w in rolling]}
     armature: bpy.types.Object | None = None
+    replaced: dict[str, list[str]] = {}  # each object's parts, stamped by hand, that its bones' replaced
     try:
         with transaction():
             data = bpy.data.armatures.new(label)
@@ -571,7 +574,13 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
                 if own_part is not None:
                     _ = stamp(obj, own_part)
                 else:
-                    _ = assign(obj, _face_parts(obj, groups[obj.name]))
+                    wanted = _face_parts(obj, groups[obj.name])
+                    if has_parts(obj):
+                        had = labels(obj, strict=False)
+                        lost = sorted({old for old, new in zip(had, wanted, strict=True) if old is not None and old != new})
+                        if lost:
+                            replaced[obj.name] = lost
+                    _ = assign(obj, wanted)
                 modifier = next((m for m in obj.modifiers if m.type == 'ARMATURE' and m.name == _MODIFIER), None)
                 if modifier is None:
                     modifier = obj.modifiers.new(_MODIFIER, 'ARMATURE')
@@ -583,6 +592,9 @@ def rig(body: object, wheels: Sequence[Mapping[str, Any]] | None = None, *, door
     except RolledBack as rolled:
         raise rolled.original from None
     assert armature is not None
+    if replaced:
+        warnings.warn("rig put every face in its bone's part, replacing parts stamped by hand: "
+                      + "; ".join(f"{name!r} ({', '.join(lost)})" for name, lost in replaced.items()), stacklevel=2)
     return armature
 
 

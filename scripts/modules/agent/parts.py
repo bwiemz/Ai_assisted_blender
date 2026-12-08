@@ -77,6 +77,8 @@ GROUP_PREFIX = "part:"
 #: A part's name: lower case, digits and ``_``, with an optional ``_L`` or ``_R`` side.
 NAME_PATTERN = r"^[a-z][a-z0-9_]*(_[LR])?$"
 _NAME = re.compile(NAME_PATTERN)
+#: The longest part name: its vertex group, ``part:`` and the name, holds at most 63 bytes.
+LONGEST_NAME = 63 - len(GROUP_PREFIX)
 _DOMAINS = ("FACE", "POINT")
 
 Ints = npt.NDArray[np.int64]
@@ -90,6 +92,9 @@ def check_name(value: object, arg: str = "part") -> str:
     if _NAME.fullmatch(value) is None:
         raise ValueError(f"{arg} must be a part name: lower-case letters, digits and _, starting with a letter, "
                          f"with an optional _L or _R side (hair_bangs, pauldron_L), not {value!r}")
+    if len(value) > LONGEST_NAME:
+        raise ValueError(f"{arg} must be at most {LONGEST_NAME} characters (its vertex group, {GROUP_PREFIX}<name>, "
+                         f"holds 63), not {len(value)}: {value[:24]!r}...")
     return value
 
 

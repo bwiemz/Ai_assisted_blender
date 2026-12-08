@@ -204,6 +204,13 @@ class _Part:
         with ExitStack() as cleanup:
             _ = outline_off(part, cleanup)
             self.mesh = bpy.data.meshes.new_from_object(part.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+        try:  # its parts are carried over after the join: an id its table does not name would stop it there
+            _ = labels(part, mesh=self.mesh)
+        except ValueError as error:
+            self.free()
+            raise ValueError(f"part: {part.name!r} with its modifiers has faces whose part ids its own table does not "
+                             "name (a modifier such as a Boolean brings in another parted mesh's faces); apply the "
+                             "modifier, or give those faces parts, first") from error
         self.scale = np.diag([*np.array(part.scale, dtype=np.float64), 1.0])
         co = read_co(self.mesh.vertices, len(self.mesh.vertices)) * self.scale.diagonal()[:3]
         if not len(self.mesh.polygons):

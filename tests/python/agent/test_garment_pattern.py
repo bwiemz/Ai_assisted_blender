@@ -6,12 +6,14 @@
 
 """Garment patterns: ``agent.garment`` panels, seams, meshing, templates and SVG sheets."""
 
+import importlib
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, override
+from unittest import mock
 
 import bpy
 import numpy as np
@@ -75,6 +77,17 @@ class PatternTest(unittest.TestCase):
     @override
     def setUp(self) -> None:
         bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    def test_failed_pattern_leaves_nothing(self) -> None:
+        """A pattern that fails after its object is made (its parts, here) leaves no object or
+        mesh behind (D2)."""
+        panels, seams = garment.skirt()
+        before = (sorted(bpy.data.objects.keys()), sorted(bpy.data.meshes.keys()))
+        module = importlib.import_module("agent.garment.pattern")
+        with mock.patch.object(module, "stamp", side_effect=RuntimeError("stamp failed")), \
+                self.assertRaisesRegex(RuntimeError, "stamp failed"):
+            _ = garment.build_pattern(panels, seams, edge_length=0.05)
+        self.assertEqual((sorted(bpy.data.objects.keys()), sorted(bpy.data.meshes.keys())), before)
 
     def test_triangulation_area_matches_outline(self) -> None:
         panels, seams = garment.skirt()
