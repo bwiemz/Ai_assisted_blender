@@ -208,15 +208,19 @@ def _flat(faces: Faces, corners: Floats, base: float, cap: float) -> None:
     """
     A FLAT roof: a deck from ``base`` up, inside the facades' walls; when the facades end at the
     deck (``cap`` 0, else they are their own parapet), a parapet as thick as the walls under a
-    coping. Each a closed solid.
+    coping, which comes out past it each side (only outward on a footprint with no room inside).
+    Each a closed solid.
     """
     inner = inset(corners, WALL_DEPTH)
     faces.prism(inner, base, base + _DECK, 2)
     if cap == 0.0:
         out, height = _COPING
         faces.prism(corners, base, base + _PARAPET, 0, hole=inner)
-        faces.prism(inset(corners, -out), base + _PARAPET, base + _PARAPET + height, 1,
-                    hole=inset(corners, WALL_DEPTH + out))
+        try:
+            hole = inset(corners, WALL_DEPTH + out)
+        except ValueError:  # a footprint the deck fits but the coping's inner overhang does not
+            hole = inner
+        faces.prism(inset(corners, -out), base + _PARAPET, base + _PARAPET + height, 1, hole=hole)
 
 
 def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: float | None = None,

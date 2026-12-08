@@ -776,6 +776,23 @@ class BuildingMinorsTest(unittest.TestCase):
             _ = building.mass([(0.0, 0.0), (10.0, 0.0), (10.0, 0.4), (0.0, 0.4)], floors=1, style=PLAIN)
         _ = building.mass([(0.0, 0.0), (10.0, 0.0), (10.0, 0.8), (0.0, 0.8)], floors=1, style=PLAIN)  # its coping ring 0.2 m wide
 
+    def test_flat_roof_as_narrow_as_its_deck_allows(self) -> None:
+        """A FLAT roof takes any footprint its deck fits in (over twice the wall's depth): where
+        the coping cannot also come in past the parapet, it only comes out, and stays closed."""
+        for width in (0.62, 0.68):
+            with self.subTest(width=width):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                made = building.mass([(0.0, 0.0), (width, 0.0), (width, 3.0), (0.0, 3.0)], floors=1,
+                                     style="VICTORIAN", roof="FLAT")
+                for obj in made.objects:
+                    self.assertEqual(open_edges(obj), (0, 0), obj.name)
+                (roof,) = [obj for obj in made.objects if obj.name.endswith("_roof")]
+                co = world_co(roof)
+                top = co[:, 2].max()
+                coping = co[co[:, 2] > top - 1e-6]
+                self.assertAlmostEqual(float(coping[:, 0].min()), -0.05, places=5)  # out over the wall
+                self.assertAlmostEqual(float(coping[:, 0].max()), width + 0.05, places=5)
+
     def test_interior_cards_name_a_corrupt_record(self) -> None:
         """A facade whose record is not JSON is named in the error, not left to json's message."""
         made = building.mass(RECT, floors=1)
