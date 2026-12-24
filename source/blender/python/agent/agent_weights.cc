@@ -55,9 +55,10 @@ PyDoc_STRVAR(
     py_vertex_weights_doc,
     ".. function:: vertex_weights(mesh)\n"
     "\n"
-    "   Every vertex group weight of a mesh.\n"
+    "   Every vertex group weight of a mesh. (In edit mode, those from before it, as\n"
+    "   ``mesh.vertices`` gives them.)\n"
     "\n"
-    "   :arg mesh: The mesh, not in edit mode.\n"
+    "   :arg mesh: The mesh.\n"
     "   :type mesh: :class:`bpy.types.Mesh`\n"
     "   :return: ``(offsets, groups, weights)``: vertex ``i``'s entries are those from\n"
     "      ``offsets[i]`` to ``offsets[i + 1]`` (int32, a number more than vertices) of "
@@ -74,7 +75,7 @@ static PyObject *py_vertex_weights(PyObject * /*self*/, PyObject *args, PyObject
     return nullptr;
   }
   const Mesh *mesh = mesh_from_py(py_mesh, "mesh");
-  if (mesh == nullptr || !check_object_mode(*mesh)) {
+  if (mesh == nullptr) {
     return nullptr;
   }
   const Span<MDeformVert> verts = mesh->deform_verts();
