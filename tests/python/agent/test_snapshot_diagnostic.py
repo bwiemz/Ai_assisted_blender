@@ -241,20 +241,21 @@ class DiagnosticTest(unittest.TestCase):
             _ = snapshot.sheet([{"objects": [obj], "part": "tpo"}], size=64, filepath=os.path.join(folder, "x.png"))
 
     def test_sheet_panel_bounds(self) -> None:
-        """A panel framed on a sphere shows what is in it as large as a view of its own framed so."""
-        obj = cube()
+        """A panel framed on a smaller sphere shows what is in it larger, by the spheres' ratio."""
+        obj = stamped()
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder, True)
         sphere = ((0.0, 0.0, 0.0), 3.0)
 
-        def covered(bounds: object) -> int:
-            result = snapshot.sheet([cast_any({"objects": [obj], "view": "top", "mode": "MATCAP", "bounds": bounds})],
+        def width(bounds: object) -> int:
+            result = snapshot.sheet([cast_any({"objects": [obj], "view": "top", "mode": "PARTS", "bounds": bounds})],
                                     size=128, filepath=os.path.join(folder, "sheet.png"))
-            cell = image.read(result["filepath"], origin="TOP")[..., :3]
-            return int((np.abs(cell - cell[0, 0]).max(axis=2) > 0.02).sum())
+            cell = image.read(result["filepath"], origin="TOP")
+            colour = palette(1)[:3].astype(np.float32) / 255.0
+            cols = np.nonzero((np.abs(cell[..., :3] - colour) < 1.5 / 255.0).all(axis=2).any(axis=0))[0]
+            return int(cols.max()) - int(cols.min()) + 1
 
-        near, far = covered(((0.0, 0.0, 0.0), 2.0)), covered(sphere)
-        self.assertAlmostEqual(near / far, (3.0 / 2.0) ** 2, delta=0.25)
+        self.assertAlmostEqual(width(((0.0, 0.0, 0.0), 2.0)) / width(sphere), 3.0 / 2.0, delta=0.1)
         with self.assertRaisesRegex(ValueError, "part or bounds"):
             _ = snapshot.sheet([{"objects": [obj], "part": "top", "bounds": sphere}], size=64,
                                filepath=os.path.join(folder, "x.png"))

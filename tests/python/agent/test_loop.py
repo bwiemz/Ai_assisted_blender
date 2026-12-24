@@ -371,18 +371,19 @@ class LoopTest(unittest.TestCase):
         _ = loop.abandon(began["loop"])
 
     def test_runner_up_gets_the_next_try(self) -> None:
-        """When the best rival loses its pair, the runner-up is tried next."""
+        """When the best rival loses its pair, the runner-up is tried next, then the one after."""
         ball = dome()
         _ = defects.inject(ball, "lumpy", part="dome", strength=1.0, seed=3)
         began = self.begin(ball, "dome")
+        order: list[str] = []
         tried: list[str] = []
-        for _try in range(2):
+        for _try in range(3):
             stepped = loop.step(began["loop"], answer(began["packet"], ("dome", "lumpy", 2)))
+            order = order or [each["attempt"] for each in stepped["rivals"] if each["reason"] is None]
             tried += [each["attempt"] for each in stepped["applied"]]
-            waiting = [each["attempt"] for each in stepped["rivals"] if each["reason"] is None]
-            self.assertEqual(waiting[0], tried[-1])
             _ = loop.decide(began["loop"], *BEFORE)
-        self.assertEqual(sorted(tried), ["refit_sides:broad", "refit_sides:fine"])
+        self.assertEqual(sorted(order), ["refit_sides:broad", "refit_sides:fine", "smooth_lumps"])
+        self.assertEqual(tried, order)
         _ = loop.abandon(began["loop"])
 
     def test_missed_flaw_is_looked_at_again(self) -> None:
@@ -608,7 +609,8 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(self.loop_checkpoints(done["loop"]), [])
         held = state("Ball")
         left = self.begin("Ball", "dome")
-        _ = loop.step(left["loop"], answer(left["packet"], ("dome", "lumpy", 3)))
+        with operators(nudge):
+            _ = loop.step(left["loop"], answer(left["packet"], ("dome", "lumpy", 3)))
         self.assertNotEqual(state("Ball"), held)
         abandoned = loop.abandon(left["loop"])
         self.assertEqual(abandoned["status"], "abandoned")
@@ -864,7 +866,8 @@ class LoopTest(unittest.TestCase):
 
     def test_concept_gives_direction(self) -> None:
         """With a concept, proportion drift is fixed one way only: a part narrower than the
-        concept's is made larger, a wider one smaller."""
+        concept's is made larger, a wider one smaller. When all that do so measure worse, nothing is
+        applied, and the loop says what was dropped."""
         for width, way in ((1.6, "+"), (0.6, "-")):
             with self.subTest(width=width):
                 _ = bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -873,9 +876,31 @@ class LoopTest(unittest.TestCase):
                 bpy.data.objects.remove(shape)
                 lidded = box()
                 began = self.begin(lidded, "lid", concept=concept, origin="TOP")
-                stepped = loop.step(began["loop"], answer(began["packet"], ("lid", "proportion_drift", 1)))
+                with mock.patch.object(loop, "_compete", return_value=[]):  # none measured: the direction alone
+                    stepped = loop.step(began["loop"], answer(began["packet"], ("lid", "proportion_drift", 1)))
                 attempts = [applied["attempt"] for applied in stepped["applied"]]
                 self.assertTrue(attempts and all(a.endswith(f":{way}") for a in attempts), attempts)
+                _ = loop.abandon(began["loop"])
+        began = self.begin("Box", "lid", concept=concept, origin="TOP")  # the whole box is too wide, not its lid
+        stepped = loop.step(began["loop"], answer(began["packet"], ("lid", "proportion_drift", 1)))
+        self.assertEqual((stepped["done"], stepped["applied"]), (True, None))
+        self.assertIn("part_scale:- measures no better", stepped["reason"])
+
+    def test_other_way_when_the_concept_misleads(self) -> None:
+        """The direction the concept gives is a guess from areas: when no operator that way measures
+        better, those that resize the part the other way compete too, and one of them can win."""
+        shape = box("Concept")
+        concept = gate.concept_masks(shape)
+        bpy.data.objects.remove(shape)
+        grown = box()
+        _ = defects.inject(grown, "proportion_drift", part="lid", strength=1.0, seed=0)
+        for said in ("smaller", "larger"):  # right, then wrong: the lid has grown
+            with self.subTest(said=said), mock.patch.object(loop, "_direction", return_value=said):
+                began = self.begin("Box", "lid", concept=concept, origin="TOP")
+                stepped = loop.step(began["loop"], answer(began["packet"], ("lid", "proportion_drift", 2)))
+                self.assertIn(stepped["applied"][0]["attempt"], ("adjust_proportion_lattice:-", "part_scale:-"))
+                ways = {each["attempt"][-1] for each in stepped["rivals"]}
+                self.assertEqual(ways, {"-"} if said == "smaller" else {"-", "+"})
                 _ = loop.abandon(began["loop"])
 
     def test_judging_failure_is_a_try(self) -> None:

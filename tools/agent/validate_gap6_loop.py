@@ -278,8 +278,8 @@ def _kit_file(out: Path) -> Path:
 
 
 def _cut_fine(mesh: bpy.types.Mesh) -> None:
-    """Weld ``mesh`` and cut its faces into triangles no edge of which is longer than :data:`_FINE` of
-    its size, the shape as it was."""
+    """Weld ``mesh`` and cut its faces until no edge is longer than :data:`_FINE` of its size, then into
+    triangles (their diagonals a little longer), the shape as it was."""
     bm = bmesh.new()
     try:
         bm.from_mesh(mesh)

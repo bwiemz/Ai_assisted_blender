@@ -120,7 +120,7 @@ class ValidateGap6LoopTest(unittest.TestCase):
         mesh = cast(bpy.types.Mesh, obj.data)
         size = max(obj.dimensions[:])
         longest = max((mesh.vertices[a].co - mesh.vertices[b].co).length for a, b in (e.vertices for e in mesh.edges))
-        self.assertLessEqual(longest, 1.01 * vloop._FINE * size)  # pyright: ignore[reportPrivateUsage]
+        self.assertLessEqual(longest, 1.5 * vloop._FINE * size)  # pyright: ignore[reportPrivateUsage]
         made = (self.out / "made" / "RoofEdge.blend").stat().st_mtime_ns
         self.assertEqual(vloop.open_target("RoofEdge", self.out, self.out), target)
         self.assertEqual((self.out / "made" / "RoofEdge.blend").stat().st_mtime_ns, made)
@@ -211,7 +211,7 @@ class ValidateGap6LoopTest(unittest.TestCase):
         kept = self.run_case("lumpy", [flaw, AFTER])
         self.assertEqual(kept["waiting"]["kind"], "critique")
         self.assertIs(kept["log"][-1]["kept"], True)
-        done = self.run_case("lumpy", [flaw, AFTER, critique(first)])
+        done = self.run_case("lumpy", [flaw, AFTER, critique(first), critique(first)])  # the second: a closer look
         self.assertEqual((done["outcome"]["tries"], done["outcome"]["kept"]), (1, 1))
         self.assertTrue(done["outcome"]["named"])
         self.assertIsNotNone(done["outcome"]["residual"])
@@ -225,7 +225,7 @@ class ValidateGap6LoopTest(unittest.TestCase):
         waiting = self.run_case("inconsistent_back", [asked])
         self.assertEqual(waiting["waiting"]["kind"], "critique")
         self.assertIs(waiting["log"][-1]["went_on"], True)
-        done = self.run_case("inconsistent_back", [asked, critique(first)])["outcome"]
+        done = self.run_case("inconsistent_back", [asked, critique(first), critique(first)])["outcome"]
         self.assertEqual((done["regenerations"], done["paid_calls"], done["credits"]), (1, 0, 0.0))
 
     def test_own_part_renames_a_shared_part_after_its_mesh(self) -> None:

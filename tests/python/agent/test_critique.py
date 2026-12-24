@@ -291,12 +291,17 @@ class CritiqueTest(unittest.TestCase):
                                 out_dir=str(self.folder / "plain"), size=64)
         found = critique.packet([obj], questions=ids, concept=self.picture("concept.png"),
                                 out_dir=str(self.folder / "focus"), size=64, focus=[place, {**place, "view": "az30el20"}])
-        extra = [label for label in found["sheet"]["panels"] if label not in plain["sheet"]["panels"]]
-        self.assertTrue(extra)
-        self.assertTrue(all(label.endswith(("closer 1", "closer 2")) for label in extra), extra)
+
+        def named(labels: list[str]) -> list[str]:  # without the panel's number, which more panels move on
+            return [label.split(" ", 1)[1] for label in labels]
+
+        extra = [label for label in named(found["sheet"]["panels"]) if label not in named(plain["sheet"]["panels"])]
+        self.assertEqual(extra, ["front MATCAP closer 1", "az30el20 MATCAP closer 2", "front CLAY closer 1",
+                                 "az30el20 CLAY closer 2"], found["sheet"]["panels"])
         for before, after in zip(plain["questions"], found["questions"], strict=True):
             own = [label for label in after["panels"] if "closer" in label]
-            self.assertEqual([label for label in after["panels"] if "closer" not in label], before["panels"])
+            self.assertEqual([label for label in named(after["panels"]) if "closer" not in label],
+                             named(before["panels"]))
             self.assertEqual(bool(own), before["id"] != "proportions", before["id"])
         with self.assertRaisesRegex(TypeError, r"focus\[0\] must hold"):
             _ = critique.packet([obj], out_dir=str(self.folder / "bad"), size=64, focus=[{"object": "Hero"}])

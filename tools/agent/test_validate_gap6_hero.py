@@ -265,7 +265,8 @@ class RunLoopTest(unittest.TestCase):
             if rolled_back:  # The file restored: every object is a new one, under its old name.
                 bpy.data.objects.remove(bpy.data.objects["Ball"])
                 _ = ball()
-            return {"reason": "no gain", "applied": [], "gates": {}, "regenerate": {"part": "dome"}, "done": False}
+            return {"reason": "no gain", "applied": [], "gates": {}, "regenerate": {"part": "dome"}, "done": False,
+                    "rivals": None, "packet": None, "verdict": None}
 
         def request(objs: Sequence[bpy.types.Object], _part: str, *_args: object, **_kwargs: object
                     ) -> dict[str, Any]:

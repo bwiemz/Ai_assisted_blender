@@ -259,9 +259,10 @@ class PolishSurfaceTest(unittest.TestCase):
         _ = bpy.ops.wm.read_factory_settings(use_empty=True)
 
     def test_registry_count(self) -> None:
-        """Task 142's nine shape operators and these nine make 18 geometry operators, each bounded."""
+        """Task 142's nine shape operators, these nine and the two of ``polish.sides`` make 20 geometry
+        operators, each bounded."""
         geometry = sorted(name for name, op in polish.OPERATORS.items() if op.domain == "GEOMETRY")
-        self.assertEqual(len(geometry), 18)
+        self.assertEqual(len(geometry), 20)
         for name in SURFACE:
             self.assertIn(name, geometry)
         for name in geometry:

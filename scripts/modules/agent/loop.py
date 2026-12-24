@@ -27,7 +27,9 @@ measurably helps.
 measured (``agent.evidence.score``: a lumpy or melted part's unevenness, a drifted one's silhouette
 against the concept), the step applies each alone to the base, drops those that fail, regress Gate
 1 or measure no better than the base, and takes the best of the rest to the pair. Those dropped are
-spent; the runners-up stay for the next try. When none is better, or nothing can be measured, the
+spent (but one that leaves the outline as it was); the runners-up stay for the next try. Of a
+drifted part's rivals, those the way the concept says are tried first, and those that resize it the
+other way only when none of them is better. When none is better, or nothing can be measured, the
 router's next operators are applied as they come.
 
 **No flaw named.** A critic that names no flaw may have found the part sound or may have missed
@@ -157,6 +159,10 @@ _TRIAGED = {"done": "cap_hit", "exhausted": "cap_hit", "inconclusive": "borderli
 #: How much better than the base a repair must measure: this share of the base's unevenness, or this
 #: much more silhouette IoU; less is within what the measures vary by.
 _LESS_UNEVEN, _MORE_ALIKE = 0.1, 0.002
+#: Why a rival is not picked that leaves the outline as it was: it is not spent.
+_SAME = "measures the same"
+#: The operators that make a part larger or smaller.
+_RESIZE = ("adjust_proportion_lattice", "part_scale")
 #: The most pixels per panel of a second look.
 _CLOSER = 1024
 #: :func:`step`'s result, to be filled in.
@@ -486,7 +492,8 @@ def _compete(state: _Loop, defect: str, rivals: Sequence[Mapping[str, Any]]) -> 
             if regressed:
                 reason = f"Gate 1 regressed ({', '.join(regressed)})"
             elif score is None or score <= base + least:
-                reason = "measures no better"
+                # An outline need not show a small part, so the same outline speaks against no repair of one.
+                reason = _SAME if base > 0.0 and score is not None and score >= base - least else "measures no better"
         except Exception as error:  # noqa: BLE001 (an operator's failure of any kind drops it, as it would a try)
             reason = f"failed: {type(error).__name__}: {error}"
         finally:
@@ -691,12 +698,18 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
     tried = state.tried.setdefault(defect, [])
     authored = _authored_normals(state)
     direction = _direction(state, defect)
-    # Both ways of a signed operator compete: which is right is measured, not guessed from the areas.
-    measured = _compete(state, defect, router.rivals(flaw, tried=tried, keep_normals=authored))
-    lost = [str(each["attempt"]) for each in measured if each["reason"] is not None]
+    measured = _compete(state, defect, router.rivals(flaw, tried=tried, direction=direction, keep_normals=authored))
+    if direction is not None and measured and all(each["reason"] is not None for each in measured):
+        # The areas the direction is read from can mislead (a part that is most of the figure): ask the other way.
+        seen = {each["attempt"] for each in measured}
+        other = [step for step in router.rivals(flaw, tried=tried, keep_normals=authored)
+                 if step["op"] in _RESIZE and step["attempt"] not in seen]
+        measured = [*_compete(state, defect, other), *measured]
+    better = [each for each in measured if each["reason"] is None]
+    lost = [str(each["attempt"]) for each in measured if each["reason"] not in (None, _SAME)]
     rivals = [{key: each[key] for key in _RIVAL_KEYS} for each in measured] or None
-    if len(lost) < len(measured):
-        best = measured[0]
+    if better:
+        best = better[0]
         steps: list[dict[str, Any]] = [{**best["step"], "measured": {"base": best["base"], "score": best["score"], "rivals": rivals}}]
     else:
         steps = router.route(flaw, tried=[*tried, *lost], direction=direction, keep_normals=authored)
@@ -705,6 +718,8 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
         if authored and any(op in router.SETS_NORMALS for op in router.TABLE[defect]):
             reason += (f" (those replacing custom normals are left out: the part's come from its proxy, vertex group "
                        f"{FACE_NORMALS_GROUP!r})")
+        if measured:
+            reason += "; dropped just now: " + ", ".join(f"{each['attempt']} {each['reason']}" for each in measured)
         _record(state, flaw, [], kept=False, reason=reason, try_number=state.tries + 1, status="exhausted")
         _end(state, "exhausted", written=True)
         return {**_NOTHING, "done": True, "reason": reason, "rivals": rivals}
