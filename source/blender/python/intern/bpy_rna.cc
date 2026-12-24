@@ -5921,6 +5921,21 @@ static bool foreach_attr_type(BPy_PropertyRNA *self,
   *r_attr_signed = false;
   *r_is_empty = true;
 
+  /* From the type of the items, when all have the property. Going through the items instead would
+   * make a mesh the only user of its arrays, copying those it shares with others. */
+  if (self->ptr->type == RNA_Mesh) {
+    StructRNA *item_type = RNA_property_pointer_type(&self->ptr.value(), self->prop);
+    prop = RNA_struct_type_find_property(item_type, attr);
+    if (prop && RNA_property_collection_length(&self->ptr.value(), self->prop) > 0) {
+      PointerRNA itemptr = RNA_pointer_create_discrete(nullptr, item_type, nullptr);
+      *r_raw_type = RNA_property_raw_type(prop);
+      *r_attr_tot = RNA_property_array_length(&itemptr, prop);
+      *r_attr_signed = (RNA_property_subtype(prop) != PROP_UNSIGNED);
+      *r_is_empty = false;
+      return true;
+    }
+  }
+
   /* NOTE: this is fail with zero length lists, so don't let this get called in that case. */
   RNA_PROP_BEGIN (&self->ptr.value(), itemptr, self->prop) {
     prop = RNA_struct_find_property(&itemptr, attr);
@@ -6083,7 +6098,8 @@ static bool foreach_compat_buffer(RawPropertyType raw_type, int attr_signed, con
         return (f == 'i') ? true : false;
       }
       else {
-        return (f == 'I') ? true : false;
+        /* RNA has signed integers whatever the sub-type. */
+        return ELEM(f, 'i', 'I');
       }
     case PROP_RAW_BOOLEAN:
       return (f == '?') ? true : false;
@@ -6105,6 +6121,150 @@ static bool foreach_compat_buffer(RawPropertyType raw_type, int attr_signed, con
   }
 
   return false;
+}
+
+/**
+ * Whether \a value fits \a T as storing it through a Python object would allow.
+ */
+template<typename T, typename From> static bool foreach_fits(const From value)
+{
+  if constexpr (std::is_same_v<T, bool>) {
+    return value == From(0) || value == From(1);
+  }
+  else if constexpr (std::is_same_v<T, int>) {
+    return value >= From(INT_MIN) && value <= From(INT_MAX);
+  }
+  else {
+    return true;
+  }
+}
+
+/** The C type of a buffer's items, by its format, for \a fn (called with a null pointer to it). */
+template<typename Fn> static bool foreach_buffer_type(const Py_buffer &buf, const Fn &fn)
+{
+  if (buf.format == nullptr || buf.format[0] == '\0' || buf.format[1] != '\0') {
+    return false;
+  }
+  switch (buf.format[0]) {
+    case 'b':
+      return fn(static_cast<signed char *>(nullptr));
+    case 'h':
+      return fn(static_cast<short *>(nullptr));
+    case 'i':
+      return fn(static_cast<int *>(nullptr));
+    case 'l':
+      return fn(static_cast<long *>(nullptr));
+    case 'q':
+      return fn(static_cast<long long *>(nullptr));
+    case 'f':
+      return fn(static_cast<float *>(nullptr));
+    case 'd':
+      return fn(static_cast<double *>(nullptr));
+  }
+  return false;
+}
+
+/**
+ * Whether a buffer of \a To can take any value of \a T, in at least as many bytes, so that the
+ * values can be converted in the buffer itself.
+ */
+template<typename T, typename To>
+constexpr bool foreach_widens = sizeof(To) >= sizeof(T) &&
+                                (std::is_floating_point_v<To> || !std::is_floating_point_v<T>);
+
+/** Convert \a tot values of \a T at the end of a buffer to the buffer's own type. */
+template<typename T, typename To> static void foreach_widen_buffer(To *dst, const int tot)
+{
+  const T *src = reinterpret_cast<const T *>(dst + tot) - tot;
+  for (int i = 0; i < tot; i++) {
+    const T value = src[i];
+    dst[i] = To(value);
+  }
+}
+
+/** Copy \a tot values of a buffer of another type, unless one does not fit. */
+template<typename T>
+static bool foreach_values_from_buffer(T *dst, const Py_buffer &buf, const int tot)
+{
+  return foreach_buffer_type(buf, [&](auto *type) {
+    using From = std::remove_pointer_t<decltype(type)>;
+    if constexpr (!std::is_same_v<T, float> && std::is_floating_point_v<From>) {
+      return false;
+    }
+    else {
+      const From *src = static_cast<const From *>(buf.buf);
+      bool fits = true;
+      for (int i = 0; i < tot; i++) {
+        fits &= foreach_fits<T>(src[i]);
+      }
+      if (!fits) {
+        return false;
+      }
+      for (int i = 0; i < tot; i++) {
+        dst[i] = T(double(src[i]));
+      }
+      return true;
+    }
+  });
+}
+
+/**
+ * Get or set through a buffer of another type than the property's (64 bit numbers, mostly),
+ * without making a Python object of each value.
+ *
+ * \return Whether it was done, \a r_ok then tells if RNA accepted it. If not, the values are to be
+ * passed one by one, which converts what this does not and gives the errors.
+ */
+static bool foreach_convert_buffer(BPy_PropertyRNA *self,
+                                   const char *attr,
+                                   const Py_buffer &buf,
+                                   const RawPropertyType raw_type,
+                                   const int tot,
+                                   const bool set,
+                                   int *r_ok)
+{
+  if (buf.ndim != 1 || buf.shape == nullptr || buf.shape[0] != tot) {
+    return false;
+  }
+  const auto convert = [&](auto *type) {
+    using T = std::remove_pointer_t<decltype(type)>;
+    if (!set) {
+      return foreach_buffer_type(buf, [&](auto *buf_type) {
+        using To = std::remove_pointer_t<decltype(buf_type)>;
+        if constexpr (foreach_widens<T, To>) {
+          To *dst = static_cast<To *>(buf.buf);
+          T *values = reinterpret_cast<T *>(dst + tot) - tot;
+          *r_ok = RNA_property_collection_raw_get(
+              nullptr, &self->ptr.value(), self->prop, attr, values, raw_type, tot);
+          if (*r_ok) {
+            foreach_widen_buffer<T>(dst, tot);
+          }
+          return true;
+        }
+        else {
+          return false;
+        }
+      });
+    }
+    T *values = MEM_new_array_uninitialized<T>(size_t(tot), __func__);
+    const bool fits = foreach_values_from_buffer(values, buf, tot);
+    if (fits) {
+      *r_ok = RNA_property_collection_raw_set(
+          nullptr, &self->ptr.value(), self->prop, attr, values, raw_type, tot);
+    }
+    MEM_delete(values);
+    return fits;
+  };
+  switch (raw_type) {
+    case PROP_RAW_BOOLEAN:
+      return convert(static_cast<bool *>(nullptr));
+    case PROP_RAW_INT:
+      return convert(static_cast<int *>(nullptr));
+    case PROP_RAW_FLOAT:
+      return convert(static_cast<float *>(nullptr));
+    default:
+      return false;
+  }
 }
 
 static PyObject *foreach_getset(BPy_PropertyRNA *self, PyObject *args, int set)
@@ -6157,6 +6317,9 @@ static PyObject *foreach_getset(BPy_PropertyRNA *self, PyObject *args, int set)
         if (buffer_is_compat) {
           ok = RNA_property_collection_raw_set(
               nullptr, &self->ptr.value(), self->prop, attr, buf.buf, raw_type, tot);
+        }
+        else {
+          buffer_is_compat = foreach_convert_buffer(self, attr, buf, raw_type, tot, true, &ok);
         }
 
         PyBuffer_Release(&buf);
@@ -6234,6 +6397,9 @@ static PyObject *foreach_getset(BPy_PropertyRNA *self, PyObject *args, int set)
         if (buffer_is_compat) {
           ok = RNA_property_collection_raw_get(
               nullptr, &self->ptr.value(), self->prop, attr, buf.buf, raw_type, tot);
+        }
+        else {
+          buffer_is_compat = foreach_convert_buffer(self, attr, buf, raw_type, tot, false, &ok);
         }
 
         PyBuffer_Release(&buf);

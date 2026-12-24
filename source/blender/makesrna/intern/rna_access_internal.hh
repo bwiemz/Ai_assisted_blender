@@ -38,6 +38,16 @@ void rna_property_rna_or_id_get(PropertyRNA *prop,
                                 PointerRNA *ptr,
                                 PropertyRNAOrID *r_prop_rna_or_id);
 
+/**
+ * Get or set \a name of every item of a collection of mesh elements or shape key points, as whole
+ * arrays, which is much faster than an item at a time and gives the same result.
+ *
+ * \return False when it did nothing: the property has no such array, or \a array is of another
+ * type or length.
+ */
+bool rna_foreach_arrays(
+    PointerRNA *ptr, PropertyRNA *prop, const char *name, const RawArray &array, bool set);
+
 void rna_idproperty_touch(IDProperty *idprop);
 IDProperty *rna_idproperty_find(PointerRNA *ptr, const char *name);
 

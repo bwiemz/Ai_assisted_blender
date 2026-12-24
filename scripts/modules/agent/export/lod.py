@@ -32,6 +32,9 @@ __all__ = (
     "triangle_count",
 )
 
+#: Levels are decimated side by side while their source's triangles, one copy for each, are at most
+#: this many together: a mesh being decimated takes about 0.4 GB for a million.
+_TOGETHER = 6_000_000
 _LOCK_GROUP = "_agent_lod_lock"
 _TEMP_NAME = "_agent_lod_temp"
 #: A level more than this over its triangle budget is decimated again with its seams held less firmly.
@@ -91,43 +94,84 @@ def _co(points: bpy.types.bpy_prop_collection[Any], count: int) -> np.ndarray:
     return out.reshape(-1, 3)
 
 
-def _decimated(mesh: bpy.types.Mesh, ratio: float, seams: np.ndarray, hold: float, basis: bool) -> bpy.types.Mesh:
+def _decimated(mesh: bpy.types.Mesh, ratios: Sequence[float], seams: np.ndarray, hold: float,
+               basis: bool) -> list[bpy.types.Mesh]:
     """
-    A collapse-decimated copy of ``mesh`` with about ``ratio`` of its triangles. ``hold`` 1 locks
-    the ``seams`` vertices (no edge of theirs collapses), less only discourages collapsing them,
-    0 ignores them. With ``basis`` the copy is of the shape keys' basis, with no keys; without,
-    of the mix the keys' values make.
+    A collapse-decimated copy of ``mesh`` for each of ``ratios``, with about that share of its
+    triangles. ``hold`` 1 locks the ``seams`` vertices (no edge of theirs collapses), less only
+    discourages collapsing them, 0 ignores them. With ``basis`` the copies are of the shape keys'
+    basis, with no keys; without, of the mix the keys' values make.
     """
     copy = mesh.copy()
     assert copy is not None
-    temp = bpy.data.objects.new(_TEMP_NAME, copy)
     scene = bpy.context.scene
-    scene.collection.objects.link(temp)
+    temps: list[bpy.types.Object] = []
+    made: list[bpy.types.Mesh] = []
     try:
+        for ratio in ratios:
+            temp = bpy.data.objects.new(_TEMP_NAME, copy)
+            temps.append(temp)
+            scene.collection.objects.link(temp)
+            modifier = temp.modifiers.new("decimate", 'DECIMATE')
+            assert isinstance(modifier, bpy.types.DecimateModifier)
+            modifier.decimate_type = 'COLLAPSE'
+            modifier.ratio = ratio
         if basis and copy.shape_keys is not None:
-            reference = _co(copy.shape_keys.reference_key.data, len(copy.vertices))
-            temp.shape_key_clear()
+            reference = _co(copy.shape_keys.reference_key.points, len(copy.vertices))
+            temps[0].shape_key_clear()
             copy.vertices.foreach_set("co", reference.ravel())
-        modifier = temp.modifiers.new("decimate", 'DECIMATE')
-        assert isinstance(modifier, bpy.types.DecimateModifier)
-        modifier.decimate_type = 'COLLAPSE'
-        modifier.ratio = ratio
         if hold > 0.0 and seams.any():
-            group = temp.vertex_groups.new(name=_LOCK_GROUP)
+            group = temps[0].vertex_groups.new(name=_LOCK_GROUP)
             group.add(np.flatnonzero(seams).tolist(), hold, 'REPLACE')
             # Decimate's weights say how freely a vertex collapses: inverted, a seam vertex held
             # fully gets 0, which keeps its edges; held partly, a cost for collapsing them.
-            modifier.vertex_group = _LOCK_GROUP
-            modifier.invert_vertex_group = True
-            modifier.vertex_group_factor = 10.0
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-        depsgraph.update()
-        result = bpy.data.meshes.new_from_object(temp.evaluated_get(depsgraph), preserve_all_data_layers=True,
-                                                 depsgraph=depsgraph)
+            for temp in temps:
+                modifier = temp.modifiers["decimate"]
+                assert isinstance(modifier, bpy.types.DecimateModifier)
+                modifier.vertex_group = _LOCK_GROUP
+                modifier.invert_vertex_group = True
+                modifier.vertex_group_factor = 10.0
+        depsgraph = bpy.context.evaluated_depsgraph_get()  # evaluates the copies in parallel
+        for temp in temps:
+            made.append(bpy.data.meshes.new_from_object(temp.evaluated_get(depsgraph)))
+    except BaseException:
+        for reduced in made:
+            bpy.data.meshes.remove(reduced)
+        raise
     finally:
-        bpy.data.objects.remove(temp)
+        for temp in temps:
+            bpy.data.objects.remove(temp)
         bpy.data.meshes.remove(copy)
-    return result
+    return made
+
+
+def _reduced(mesh: bpy.types.Mesh, ratios: Sequence[float], base: int, basis: bool) -> list[tuple[bpy.types.Mesh, str]]:
+    """For each of ``ratios`` of ``mesh``'s ``base`` triangles, a decimated copy and how its seams
+    were kept: as firmly as its budget allows."""
+    seams = _seam_vertices(mesh)
+    found: dict[int, tuple[bpy.types.Mesh, str]] = {}
+    left = list(range(len(ratios)))
+    together = max(1, _TOGETHER // base)
+    try:
+        for hold, label in ((1.0, "kept"), (0.5, "eased"), (0.0, "moved")):
+            over: list[int] = []
+            for start in range(0, len(left), together):
+                some = left[start:start + together]
+                for index, made in zip(some, _decimated(mesh, [ratios[i] for i in some], seams, hold, basis), strict=True):
+                    old = found.get(index)
+                    found[index] = (made, label)
+                    if old is not None:
+                        bpy.data.meshes.remove(old[0])
+                    if triangle_count(made) > base * ratios[index] * (1.0 + _OVER):
+                        over.append(index)
+            left = over
+            if not left:
+                break
+    except BaseException:
+        for made, _ in found.values():
+            bpy.data.meshes.remove(made)
+        raise
+    return [found[i] for i in range(len(ratios))]
 
 
 class _Surface:
@@ -145,7 +189,7 @@ class _Surface:
         key = mesh.shape_keys
         assert key is not None
         self.key = key
-        self.basis = _co(key.reference_key.data, len(mesh.vertices))
+        self.basis = _co(key.reference_key.points, len(mesh.vertices))
         mesh.calc_loop_triangles()
         triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
         mesh.loop_triangles.foreach_get("vertices", triangles)
@@ -199,13 +243,15 @@ class _Surface:
         corners, weights = self.weights(points, normals.reshape(-1, 3))
         source = self.key
         reference = source.reference_key
+        at_rest = self.basis[corners]
+        shape = np.empty((len(self.basis), 3), dtype=np.float32)
         for block in source.key_blocks:
             made = lod.shape_key_add(name=block.name, from_mix=False)
             assert made is not None and made.name == block.name
             if block != reference:
-                moves = _co(block.data, len(self.basis)) - self.basis
-                move = (moves[corners] * weights[:, :, None]).sum(axis=1)
-                made.data.foreach_set("co", (points + move).ravel())
+                block.points.foreach_get("co", shape.ravel())  # a view, filled in place
+                moves = shape[corners] - at_rest
+                made.points.foreach_set("co", (points + np.einsum("nki,nk->ni", moves, weights)).ravel())
         key = mesh.shape_keys
         assert key is not None
         key.use_relative = source.use_relative
@@ -335,27 +381,16 @@ def make_lods(
     base = triangle_count(mesh)
     if base == 0:
         raise ValueError(f"{obj.name!r} has no faces to decimate")
-    seams = _seam_vertices(mesh)
     carry = shape_keys and mesh.shape_keys is not None
     with_parts = has_parts(obj)
     chain = [obj]
     made: list[bpy.types.Object] = []
+    meshes: list[tuple[bpy.types.Mesh, str]] = []
     try:  # the old levels stay until the new chain is made: a failure leaves them as they were
         surface = _Surface(mesh) if carry else None
-        for level, (ratio, size) in enumerate(zip(shares, sizes, strict=True)):
-            if level == 0:
-                continue
-            budget = base * ratio
-            reduced: bpy.types.Mesh | None = None
-            how = "kept"
-            for hold, label in ((1.0, "kept"), (0.5, "eased"), (0.0, "moved")):
-                if reduced is not None:
-                    bpy.data.meshes.remove(reduced)
-                reduced = _decimated(mesh, ratio, seams, hold, carry)
-                how = label
-                if triangle_count(reduced) <= budget * (1.0 + _OVER):
-                    break
-            assert reduced is not None
+        meshes = _reduced(mesh, shares[1:], base, carry)
+        for level, (ratio, size) in enumerate(zip(shares[1:], sizes[1:], strict=True), start=1):
+            reduced, how = meshes[level - 1]
             reduced.name = f"{obj.name}_LOD{level}"
             lod = obj.copy()
             assert lod is not None
@@ -378,10 +413,9 @@ def make_lods(
             chain.append(lod)
     except BaseException:
         for lod in made:
-            data = lod.data
             bpy.data.objects.remove(lod)
-            if isinstance(data, bpy.types.Mesh) and data.users == 0:
-                bpy.data.meshes.remove(data)
+        for reduced, _ in meshes:
+            bpy.data.meshes.remove(reduced)
         raise
     _remove_old(obj, made)
     for level, lod in enumerate(made, start=1):  # their own names, now the old levels' are free

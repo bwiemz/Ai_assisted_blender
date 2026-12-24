@@ -272,12 +272,14 @@ def _stamp(onto: F32, what: F32, x: float, y: float, turn: float, across: float,
     c, s = math.cos(turn), math.sin(turn)
     u, v = c * dx + s * dy + 0.5, -s * dx + c * dy + 0.5
     size = what.shape[0]
-    inside = (u >= 0.0) & (u < 1.0) & (v >= 0.0) & (v < 1.0)
-    picked = what[np.clip((v * size).astype(np.int64), 0, size - 1), np.clip((u * size).astype(np.int64), 0, size - 1)]
-    share = (picked[..., 3] * inside)[..., None]
-    here = onto[low:high, left:right]
-    here[..., :3] += (np.clip(picked[..., :3] * light, 0.0, 1.0) - here[..., :3]) * share
-    here[..., 3:] = np.maximum(here[..., 3:], share)
+    row, column = np.nonzero((u >= 0.0) & (u < 1.0) & (v >= 0.0) & (v < 1.0))
+    picked = what[(v[row, column] * size).astype(np.int64), (u[row, column] * size).astype(np.int64)]
+    seen = np.nonzero(picked[:, 3])[0]  # most of a bunch's picture is clear
+    row, column, picked = low + row[seen], left + column[seen], picked[seen]
+    here, share = onto[row, column], picked[:, 3:]
+    here[:, :3] += (np.clip(picked[:, :3] * light, 0.0, 1.0) - here[:, :3]) * share
+    here[:, 3:] = np.maximum(here[:, 3:], share)
+    onto[row, column] = here
 
 
 def _bark_material(name: str, color: Colour) -> bpy.types.Material:
