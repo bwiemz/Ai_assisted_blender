@@ -164,7 +164,7 @@ def wall_angle(copies: Sequence[Copy]) -> float:
         co = copy.positions(0.0)[copy.shape.tris]
         normal = np.cross(co[:, 1] - co[:, 0], co[:, 2] - co[:, 0])
         flat = np.hypot(normal[:, 0], normal[:, 1])
-        upright = np.abs(normal[:, 2]) < _WALL * np.maximum(flat, 1e-20)
+        upright = (flat > 0.0) & (np.abs(normal[:, 2]) < _WALL * flat)  # none of those without an area
         if upright.any():
             area = flat[upright]
             total += complex(np.sum(area * ((normal[upright, 0] + 1j * normal[upright, 1]) / area) ** 4))
@@ -621,8 +621,9 @@ def _rays(copies: Sequence[Copy], items: Sequence[Item], angle: float, low: Floa
 
 
 def build(copies: Sequence[Copy], items: Sequence[Item], angle: float, low: Floats, high: Floats, cell: float,
-          tall: float, *, ground: float | None = None) -> Grid:
-    """The grid of the box ``low`` to ``high`` of the frame. ``ground``: a floor nothing in the scene makes."""
+          tall: float, *, ground: float | None = None, afloat: bool = False) -> Grid:
+    """The grid of the box ``low`` to ``high`` of the frame. ``ground``: a floor nothing in the scene makes.
+    ``afloat``: water is a floor too."""
     dims = cast("tuple[int, int, int]", tuple(int(v) for v in np.maximum(
         np.ceil((high - low) / np.array((cell, cell, tall)) - 1e-6), 1)))
     if math.prod(dims) > _MOST_CELLS:
@@ -648,7 +649,8 @@ def build(copies: Sequence[Copy], items: Sequence[Item], angle: float, low: Floa
     keys, z, owners, looks_up = keys[order], z[order], owners[order], looks_up[order]
     columns = keys // nz
     ceiling = grid.above(columns, z)
-    keep = ceiling - z > 0.75 * tall
+    water = np.array([item.what == "WATER" for item in items] + [False], dtype=np.bool_)
+    keep = (ceiling - z > 0.75 * tall) & (afloat | ~water[owners])
     keys, columns, z, owners, ceiling = keys[keep], columns[keep], z[keep], owners[keep], ceiling[keep]
     looks_up = looks_up[keep]
     if not len(keys):
@@ -657,7 +659,6 @@ def build(copies: Sequence[Copy], items: Sequence[Item], angle: float, low: Floa
     # What looks out at the backs of faces, to at least three of five sides, is inside something solid;
     # so is what stands on the back of a face, with the back of another overhead.
     rooms = np.array([item.inside_out for item in items] + [False], dtype=np.bool_)
-    water = np.array([item.what == "WATER" for item in items] + [False], dtype=np.bool_)
     start = np.column_stack((grid.centres(columns), z + 0.6 * tall))
     backs = np.zeros(len(keys), dtype=np.int64)
     for way in ((0.0, 0.0, 1.0), *_ACROSS):

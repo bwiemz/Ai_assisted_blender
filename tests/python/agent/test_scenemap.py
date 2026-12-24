@@ -291,6 +291,16 @@ class FitTest(Empty):
             self.assertLess(spot["at"][1] + 2.5, -4.0)  # where it is level
         self.assertGreater(scenemap.fit((6.0, 5.0, 6.0), near=(0.0, 12.0), uneven=2.5)["spots"][0]["at"][1], 5.0)
 
+    def test_a_lake_is_no_ground_but_for_a_boat(self) -> None:
+        _ = boxes("Shore", [((-6, 0, -2), (8, 12, 2)), ((2, 0, -2), (8, 12, 0.5))])
+        lake = boxes("Lake", [((2, 0, 0), (8, 12, 0.0))])
+        lake.data.materials.append(bpy.data.materials.new("Clear Water"))  # pyright: ignore[reportAttributeAccessIssue, reportOptionalMemberAccess]
+        for spot in scenemap.fit((2.0, 2.0, 1.0), near=(1.0, 0.0))["spots"]:
+            self.assertEqual(spot["on"], "Shore")
+            self.assertLess(spot["at"][0], -2.9)
+        self.assertEqual({entry["on"] for entry in scenemap.survey(picture=False)["floors"]}, {"Shore"})
+        self.assertEqual(scenemap.fit((2.0, 1.0, 1.0), on="Lake")["spots"][0]["on"], "Lake")
+
     def test_bad_input(self) -> None:
         room()
         for call, message in ((lambda: scenemap.fit("Sofaa"), "Sofaa"), (lambda: scenemap.fit((1.0, 1.0)), "size"),

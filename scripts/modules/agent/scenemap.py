@@ -170,21 +170,25 @@ def _groundless(scene: _Scene, grid: Grid) -> float | None:
         columns, z, owners = (np.concatenate([getattr(floor, part) for floor in grid.floors]) for part in ("columns", "z", "owners"))
     else:
         columns, z, owners = grid.level
+    present = set(np.unique(grid.level[2]).tolist())
     ground, bare = 0.0, 0.0
     heights: list[float] = []
+    lakes = [item for item in scene.items if item.what == "WATER"]
     for index, item in enumerate(scene.items[:60]):
         inside = np.all(item.high[:2] > grid.low[:2]) and np.all(item.low[:2] < grid.low[:2] + np.array(grid.dims[:2]) * grid.cell)
-        if not inside or _touching(scene, grid, index) is not None:
+        if not inside or index not in present or _touching(scene, grid, index) is not None:
             continue
         size = item.high - item.low
         mine = owners == index
         low_ones = np.unique(columns[mine & (z <= item.low[2] + 0.35 * size[2] + grid.tall)])
         thin = size[2] <= 0.12 * float(max(size[:2]))
-        shared = np.minimum(item.high, grid.low + np.array(grid.dims) * grid.cell)[:2] - np.maximum(item.low, grid.low)[:2]
-        if (thin and mine.any()) or len(low_ones) * grid.cell ** 2 > 0.5 * float(np.prod(shared)) or item.lead.get("agent_landscape") is not None:
-            ground += item.plan
+        here = np.minimum(item.high, grid.low + np.array(grid.dims) * grid.cell)[:2] - np.maximum(item.low, grid.low)[:2]
+        shared = float(np.prod(here))
+        if (thin and mine.any()) or len(low_ones) * grid.cell ** 2 > 0.5 * shared or item.lead.get("agent_landscape") is not None \
+                or any(np.all(lake.low[:2] >= item.low[:2] - 1e-3) and np.all(lake.high[:2] <= item.high[:2] + 1e-3) for lake in lakes):
+            ground += shared
         else:
-            bare += item.plan
+            bare += shared
             heights.append(float(item.low[2]))
     if not heights or bare < 0.25 * ground:
         return None
@@ -193,7 +197,8 @@ def _groundless(scene: _Scene, grid: Grid) -> float | None:
     return 0.0 if abs(lowest) < 0.03 * size else lowest
 
 
-def _grid(scene: _Scene, low: Floats, high: Floats, cell: float, tall: float, ground: float | None) -> Grid:
+def _grid(scene: _Scene, low: Floats, high: Floats, cell: float, tall: float, ground: float | None, *,
+          afloat: bool = False) -> Grid:
     """The grid of a box, its cells made larger when there would be too many."""
     low = low - (0.0, 0.0, 1.5 * tall)
     high = high + (0.0, 0.0, 1.5 * tall)
@@ -207,7 +212,7 @@ def _grid(scene: _Scene, low: Floats, high: Floats, cell: float, tall: float, gr
     # A level floor should not lie on the edge between two layers.
     base = ground if ground is not None else 0.0
     low[2] = base + (math.floor((low[2] - base) / tall) - 0.37) * tall
-    return _space.build(scene.copies, scene.items, scene.angle, low, high, cell, tall, ground=ground)
+    return _space.build(scene.copies, scene.items, scene.angle, low, high, cell, tall, ground=ground, afloat=afloat)
 
 
 # -- What is where --------------------------------------------------------------------------------
@@ -338,10 +343,6 @@ def _needed(floor: Floor) -> float:
     return min(0.75 * _roof(floor), _STAND)
 
 
-def _what(scene: _Scene, floor: Floor) -> str:
-    return "GROUND" if floor.item < 0 else scene.items[floor.item].what
-
-
 def _steep(floor: Floor, grid: Grid) -> float:
     """How much most of a floor rises from cell to cell: a pitched roof is nothing to stand on."""
     z, _ceiling, _owners, _first = _space.whole(floor, grid)
@@ -364,7 +365,7 @@ def _ranked(scene: _Scene, grid: Grid, floors: Sequence[Floor], told: Sequence[_
                 held[id(floor)] += 1
                 break
     largest = max((len(floor.columns) for floor in floors), default=1)
-    kept = [floor for floor in floors if _roof(floor) > 2.5 * grid.tall and _what(scene, floor) != "WATER"
+    kept = [floor for floor in floors if _roof(floor) > 2.5 * grid.tall
             and (held[id(floor)] or len(floor.columns) > 0.5 * largest or _steep(floor, grid) < 0.25)]
     return sorted(kept, key=lambda floor: (held[id(floor)] == 0, -len(floor.columns)))
 
@@ -1187,7 +1188,8 @@ def _ready(scene: _Scene, thing: _Thing, low: Floats, high: Floats, parts: float
     finest = float(min(thing.size[:2])) / parts
     cell = max(finest, float((high - low)[:2].max()) / 520.0)
     tall = float(np.clip(thing.size[2] / 10.0, 0.25 * cell, cell))
-    grid = _grid(scene, low, high, cell, tall, ground)
+    afloat = on is not None and scene.items[on].what == "WATER"
+    grid = _grid(scene, low, high, cell, tall, ground, afloat=afloat)
     if ground is None:
         level = _groundless(scene, grid)
         if level is not None and on is None:
@@ -1204,7 +1206,6 @@ def _ready(scene: _Scene, thing: _Thing, low: Floats, high: Floats, parts: float
     ranked = _ranked(scene, grid, floors, told)
     main = ranked[0] if ranked else floors[0]
     base = float(np.median(main.z))
-    floors = [floor for floor in floors if _what(scene, floor) != "WATER"]
     first = [floor for floor in floors if floor is main or (abs(float(np.median(floor.z)) - base) <= max(0.3, 0.1 * float(thing.size[2]))
                                                             and floor.item == main.item)]
     # Under a roof, what is over that roof is out of doors.
