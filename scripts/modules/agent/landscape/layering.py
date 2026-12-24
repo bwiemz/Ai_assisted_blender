@@ -35,26 +35,28 @@ from ..terrain import Heightfield, _smoothstep, terrace
 from ._make import LANDSCAPE
 from ._own import LAYERS, kept_list, meant
 from ._stack import Stack, follow, read_floats
+from ._there import (
+    _away,
+    _covered,
+    _free,
+    _Land,
+    _terrain,
+    biomes_there,
+    read_land,
+    standing,
+)
 from .assemble import shape_of
 from .biomes import cover
 from .regions import (
     _FEWEST,
     _SHAPES,
     Area,
-    _away,
-    _biomes_there,
     _built_with,
-    _covered,
-    _free,
     _ground,
     _inside,
-    _Land,
     _mixed,
-    _read,
     _risen,
     _shapes,
-    _standing,
-    _terrain,
     locks,
 )
 from .roads import mean_about
@@ -278,7 +280,7 @@ def _shape(land: _Land, kind: str, shapes: Sequence[Mapping[str, Any]], height: 
     deep = float(inside.max())
     ease = max(3, round(0.35 * deep)) if edge is None else max(1, round(number(edge, "edge", low=0.0) / cell))
     ease = min(ease, max(3, round(0.5 * deep)))
-    held = land.held | _standing(land, [], 0).clear
+    held = land.held | standing(land, [], 0).clear
     for points in land.bridges.values():
         held = held | land.over(points, 2.0 * cell)
     if kind in _SHAPES:
@@ -315,7 +317,7 @@ def _open(home: bpy.types.Collection) -> tuple[Stack, _Land, npt.NDArray[np.floa
     layer = bpy.context.view_layer
     if layer is not None:
         layer.update()
-    land = _read(home)
+    land = read_land(home)
     stack, stood, clean = Stack.open(home, terrain)
     return stack, land, stood, clean
 
@@ -336,9 +338,9 @@ def _looks(stack: Stack, land: _Land, hf: Heightfield, looks: Mapping[str, F32],
     settings = _built_with(land.home, land.terrain, {})
     first = int(settings["seed"])
     climate = settings["climate"]
-    found = _biomes_there(land, first, None)
+    found = biomes_there(land, first, None)
     laid = cover(hf, land.waters, climate=climate if isinstance(climate, str) else (float(climate[0]), float(climate[1])),
-                 biomes=settings["biomes"], regions=found or None, worn=_standing(land, [], first).worn, seed=first)
+                 biomes=settings["biomes"], regions=found or None, worn=standing(land, [], first).worn, seed=first)
     return _mixed(looks, laid, land.cells(_places(stack)), share)
 
 

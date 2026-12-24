@@ -30,7 +30,7 @@ from typing import Any, cast
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Matrix, Vector
+from mathutils import Matrix
 
 from .._links import by_label, components
 from .._numbers import number, shown, whole
@@ -47,23 +47,33 @@ from ..terrain import (
     erode,
     generate,
 )
-from ._make import LANDSCAPE, all_or_nothing, keep, on_grid
-from ._own import ANEW, LAYERS, LOCKS, kept_list, meant, owned, terrain_of
+from ._make import LANDSCAPE, all_or_nothing, keep
+from ._own import ANEW, LAYERS, LOCKS, kept_list, meant
 from ._stack import Stack, looks_of
-from .assemble import MAPS, sculpted, shape_of, style_named
+from ._there import (
+    _away,
+    _co,
+    _covered,
+    _free,
+    _Land,
+    _overlay,
+    _terrain,
+    _wood,
+    biomes_there,
+    made_anew,
+    mouths,
+    read_land,
+    standing,
+)
+from .assemble import sculpted, shape_of, style_named
 from .biomes import BIOMES, Biome, Cover, Planting, _apart, cover, plant
-from .caves import RECORD as CAVE
 from .ground import COLOUR
 from .ground import crags as cragged
-from .painted import LEGEND, covers
-from .painted import read as read_map
-from .painted import regions as painted_regions
+from .painted import LEGEND
 from .plants import RECORD as PLANTED
 from .plants import drop_unused, place, replant
-from .rivers import LAKE, RIVER, SEA, Waters
-from .roads import House, Road, Village, Ways, _Layer, mean_about, settle
+from .roads import House, Road, Ways, _Layer, mean_about, settle
 from .roads import build as build_ways
-from .roads import read as read_road
 from .seasons import WARMTH
 
 __all__ = (
@@ -182,32 +192,6 @@ def _shapes(area: object, terrain: bpy.types.Object) -> list[dict[str, Any]]:
     return found
 
 
-def _covered(shapes: Sequence[Mapping[str, Any]], hf: Heightfield) -> Mask:
-    """The cells that any of the shapes covers."""
-    x = (np.arange(hf.width) - 0.5 * (hf.width - 1)) * hf.cell_size
-    y = (np.arange(hf.height) - 0.5 * (hf.height - 1)) * hf.cell_size
-    out = np.zeros(hf.data.shape, dtype=np.bool_)
-    for k, shape in enumerate(shapes):
-        out |= covers(shape, x[None, :].astype(np.float64), y[:, None].astype(np.float64), max(hf.extent), f"shape {k}", least=0.75 * hf.cell_size)
-    return out
-
-
-def _terrain(home: bpy.types.Collection) -> bpy.types.Object:
-    terrain = terrain_of(home)
-    if terrain is None or not isinstance(terrain.data, bpy.types.Mesh) or terrain.get("agent_field") is None:
-        raise ValueError(f"{home.name!r} has no ground any more")
-    return terrain
-
-
-def _field(terrain: bpy.types.Object) -> Heightfield:
-    """The ground as it is now."""
-    mesh, record = terrain.data, terrain["agent_field"]
-    assert isinstance(mesh, bpy.types.Mesh)
-    co = _co(mesh)
-    cell = float(record["cell_size"])
-    return Heightfield(on_grid(mesh, int(record["width"]), int(record["height"]), cell, co[:, 2].astype(np.float32)), cell)
-
-
 def locks(landscape: str | bpy.types.Collection | bpy.types.Object | None = None) -> list[dict[str, Any]]:
     """The locked areas of a landscape: each a ``name`` and its ``shapes``, in metres from the land's middle."""
     return kept_list(meant(landscape), LOCKS)
@@ -265,121 +249,7 @@ def unlock(name: str | None = None, *, landscape: str | bpy.types.Collection | b
     return left
 
 
-def made_anew(home: bpy.types.Collection) -> list[dict[str, Any]]:
-    """What ``regenerate`` has done to a landscape, the first first: each ``what``, ``seed``, ``shapes`` and the shapes
-    that were ``locked`` then."""
-    return kept_list(home, ANEW)
-
-
-# -- What stands on it ----------------------------------------------------------------------------
-
-
-def _co(mesh: bpy.types.Mesh) -> Floats:
-    co = np.empty(3 * len(mesh.vertices), dtype=np.float32)
-    mesh.vertices.foreach_get("co", co)
-    return co.reshape(-1, 3).astype(np.float64)
-
-
-@dataclass
-class _Land:
-    """A landscape read back from the file, every place in its terrain's own frame. ``held``: the cells whose
-    ground must stay as something lies in or on it: water, falls, caves."""
-
-    home: bpy.types.Collection
-    terrain: bpy.types.Object
-    hf: Heightfield
-    waters: Waters
-    held: Mask
-    roads: dict[bpy.types.Object, Road] = field(default_factory=dict[bpy.types.Object, Road])
-    bridges: dict[bpy.types.Object, Floats] = field(default_factory=dict[bpy.types.Object, Floats])
-    houses: dict[bpy.types.Object, House] = field(default_factory=dict[bpy.types.Object, House])
-    plants: dict[bpy.types.Object, Floats] = field(default_factory=dict[bpy.types.Object, Floats])
-    others: list[tuple[str, float, float]] = field(default_factory=list[tuple[str, float, float]])
-
-    def cells(self, points: Floats) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
-        """The rows and columns nearest to places, those off the land at its edge."""
-        hf = self.hf
-        column = np.clip(np.rint(points[:, 0] / hf.cell_size + 0.5 * (hf.width - 1)), 0, hf.width - 1).astype(np.int64)
-        row = np.clip(np.rint(points[:, 1] / hf.cell_size + 0.5 * (hf.height - 1)), 0, hf.height - 1).astype(np.int64)
-        return row, column
-
-    def over(self, points: Floats, reach: float) -> Mask:
-        """The cells within ``reach`` metres of places."""
-        there = np.zeros(self.hf.data.shape, dtype=np.bool_)
-        half = 0.5 * np.array(self.hf.extent) + self.hf.cell_size
-        there[self.cells(points[(np.abs(points[:, :2]) <= half).all(axis=1)])] = True
-        return _near(there, max(1.0, reach / self.hf.cell_size)) > 0.0 if there.any() else there
-
-
-def _read(home: bpy.types.Collection) -> _Land:
-    """Read a landscape: by what its parts are, not by what they are called."""
-    terrain = _terrain(home)
-    hf = _field(terrain)
-    shape = hf.data.shape
-    level, foam = np.full(shape, np.nan, np.float32), np.zeros(shape, np.float32)
-    flow = np.zeros((*shape, 2), np.float32)
-    wet = np.zeros(shape, dtype=np.bool_)
-    sea: float | None = None
-    land = _Land(home, terrain, hf, Waters((), (), (), None, level, np.zeros(shape, np.uint8), np.zeros(shape, np.float32),
-                                           flow, foam), np.zeros(shape, dtype=np.bool_))
-    into = terrain.matrix_world.inverted()
-    own, _ = owned(home)
-    for obj in own:
-        if obj == terrain or not isinstance(obj.data, bpy.types.Mesh):
-            continue
-        mesh, frame = obj.data, np.array(into @ obj.matrix_world)
-        points = _co(mesh) @ frame[:3, :3].T + frame[:3, 3]
-        if PLANTED in obj:
-            land.plants[obj] = points
-        elif "agent_falls" in obj:
-            land.held |= land.over(points, 3.0 * hf.cell_size)
-        elif CAVE in obj:
-            land.held |= land.over(points, 6.0 * hf.cell_size)
-        elif "water_depth" in mesh.attributes and WARMTH in mesh.attributes:
-            if np.abs(points[:, :2]).max() > max(hf.extent):  # it runs to the horizon
-                sea = float(np.median(points[:, 2]))
-                continue
-            row, column = land.cells(points)
-            values = {key: np.empty((len(points), size), np.float32) for key, size in (("water_depth", 1), ("foam", 1), ("flow", 3))}
-            for key, grid in values.items():
-                attribute: Any = mesh.attributes[key]
-                attribute.data.foreach_get("vector" if key == "flow" else "value", grid.ravel())
-            level[row, column] = points[:, 2]
-            wet[row, column] = values["water_depth"][:, 0] > 0.0
-            foam[row, column] = values["foam"][:, 0]
-            flow[row, column] = values["flow"][:, :2]
-        elif WARMTH in obj:
-            wide = np.array([obj.bound_box[0][:], obj.bound_box[6][:]])
-            facing = math.atan2(frame[1, 0], frame[0, 0])
-            land.houses[obj] = House((float(frame[0, 3]), float(frame[1, 3]), float(frame[2, 3])), facing,
-                                     float(np.ptp(wide[:, 0])), float(np.ptp(wide[:, 1])))
-        elif WARMTH in mesh.attributes and (road := read_road(points)) is not None:
-            land.roads[obj] = road
-        elif "density" not in mesh.attributes and "outside" not in mesh.attributes:  # not the mist, nor a cave's stones
-            land.bridges[obj] = points
-    kind = np.where(wet, np.where(np.abs(flow).sum(axis=2) > 0.0, RIVER, LAKE), 0).astype(np.uint8)
-    depth = np.where(wet, np.nan_to_num(level) - hf.data, 0.0)
-    if sea is not None:
-        under = (hf.data < sea) & ~wet
-        kind[under] = SEA
-        depth = np.where(under, sea - hf.data, depth)
-    land.waters = Waters((), (), (), sea, level, kind, np.maximum(depth, 0.0).astype(np.float32), flow, foam)
-    if (kind > 0).any():
-        land.held |= _near(kind > 0, 3.0) > 0.0
-    mine = set(own)
-    for obj in home.all_objects:
-        if obj not in mine and obj.type in ('MESH', 'CURVE', 'EMPTY', 'ARMATURE') and obj.parent is None:
-            at = (into @ obj.matrix_world).translation
-            land.others.append((obj.name, at.x, at.y))
-    return land
-
-
 # -- The ground -----------------------------------------------------------------------------------
-
-
-def _away(mask: Mask, most: int) -> F32:
-    """How far each cell is from the mask, in cells, up to ``most``."""
-    return (most * (1.0 - _near(mask, float(most)))) if mask.any() else np.full(mask.shape, float(most), np.float32)
 
 
 def _inside(free: Mask) -> F32:
@@ -485,52 +355,6 @@ def _ground(land: _Land, kind: str, shape: str | None, free: Mask, held: Mask, e
 # -- What lies and grows on it --------------------------------------------------------------------
 
 
-def _wood(free: Mask, edge: int, seed: int) -> F32:
-    """How much of each cell of an area a biome painted on it holds: its edge ragged, and all of it inside."""
-    side = max(free.shape)
-    ragged = _fbm(side, max(2, min(22, side // 8)), 5, seed + 981, roughness=0.6)[:free.shape[0], :free.shape[1]] - 0.5
-    inside = _away(~free, 2 * edge) / np.float32(edge)
-    return np.where(free, _smoothstep(0.1, 0.7, inside + 0.9 * ragged), 0.0).astype(np.float32)
-
-
-def _overlay(held: dict[str, F32], biome: str, share: F32) -> None:
-    """Lay a biome over those there are."""
-    for name, there in list(held.items()):
-        held[name] = (there * (1.0 - share)).astype(np.float32)
-    held[biome] = np.maximum(held[biome], share) if biome in held else share
-
-
-def _biomes_there(land: _Land, seed: int, given: Mapping[str, npt.ArrayLike] | None) -> dict[str, F32]:
-    """Where a biome lies whatever the climate says: what was painted, what was given, what was made anew since."""
-    found: dict[str, F32] = {}
-    if MAPS[1] in land.home:
-        found = painted_regions(read_map(tuple(land.home[key] for key in MAPS), max(land.hf.extent)), land.hf.width, seed)
-    for name, grid in (given or {}).items():
-        found[str(name).upper()] = np.clip(np.asarray(grid, dtype=np.float32), 0.0, 1.0)
-    for each in made_anew(land.home):
-        if each.get("biome"):
-            _overlay(found, str(each["biome"]), _wood(_free(each["shapes"], each["locked"], land.hf), int(each["edge"]), int(each["seed"])))
-    return found
-
-
-def _free(shapes: Sequence[Mapping[str, Any]], closed: Sequence[Mapping[str, Any]], hf: Heightfield) -> Mask:
-    """The cells of an area (of none, all) that no locked one covers."""
-    area = _covered(shapes, hf) if shapes else np.ones(hf.data.shape, dtype=np.bool_)
-    return area & ~_covered(closed, hf)
-
-
-def _mouths(land: _Land) -> Mask:
-    """The cells about the mouths of caves, for nothing to grow on."""
-    out = np.zeros(land.hf.data.shape, dtype=np.bool_)
-    for obj in land.home.all_objects:
-        if CAVE in obj:
-            into = land.terrain.matrix_world.inverted() @ obj.matrix_world
-            spots = [(into @ Vector(mouth["at"]))[:] for mouth in obj[CAVE]["mouths"]]
-            if spots:
-                out |= land.over(np.array(spots), max(6.0, 6.0 * land.hf.cell_size))
-    return out
-
-
 @dataclass
 class _Growth:
     """What becomes of the plants: new meshes for the objects there are, new objects for new kinds, and the counts."""
@@ -632,16 +456,6 @@ def _clusters(houses: Sequence[House], lying: Sequence[Road]) -> list[tuple[Floa
             middle = spots[int(np.argmin(gaps))]
         found.append((middle, reach, len(group)))
     return found
-
-
-def _standing(land: _Land, going: Sequence[bpy.types.Object], seed: int) -> Ways:
-    """The roads and houses that are not ``going``, with where they keep the ground clear and worn."""
-    houses = tuple(house for obj, house in land.houses.items() if obj not in going)
-    lying = tuple(road for obj, road in land.roads.items() if obj not in going)
-    none = np.zeros(land.hf.data.shape, dtype=np.bool_)
-    there = Ways(lying, (Village((0.0, 0.0, 0.0), 0.0, houses),), none, none.astype(np.float32))
-    _, ways = settle(land.hf, land.waters, villages=0, roads=0, there=there, seed=seed)
-    return Ways(lying, there.villages, ways.clear, ways.worn)
 
 
 def _leaving(land: _Land, free: Mask) -> list[bpy.types.Object]:
@@ -878,7 +692,7 @@ def regenerate(
     layer = bpy.context.view_layer
     if layer is not None:
         layer.update()
-    land = _read(home)
+    land = read_land(home)
     old, waters = land.hf, land.waters
     by_hand, owed, stack = sculpted(home), None, None
     if kept_list(home, LAYERS):
@@ -896,8 +710,8 @@ def regenerate(
     notes: list[str] = []
 
     going = _leaving(land, free) if wish.villages else []
-    were = _standing(land, [], first)
-    there = _standing(land, going, first) if going else were
+    were = standing(land, [], first)
+    there = standing(land, going, first) if going else were
     hf, talus = old, np.zeros(free.shape, np.float32)
     if wish.ground:
         held = land.held | there.clear
@@ -912,7 +726,7 @@ def regenerate(
         hf, ways = _resettled(land, hf, free, ease, there, going, wish.village, many, int(settings["houses"]), start, notes)
 
     # What lies and grows on it.
-    found = _biomes_there(land, first, regions)
+    found = biomes_there(land, first, regions)
     if wish.biome is not None:
         _overlay(found, wish.biome, _wood(free, ease, start))
     climate = settings["climate"]
@@ -946,7 +760,7 @@ def regenerate(
     # All plants of the area go and others come; or, about a village, those in its way, and some come where the old one was.
     regrown = free if wish.plants else free & were.clear & ~ways.clear
     cleared = free if wish.plants else free & (were.clear != ways.clear)
-    planted = plant(hf, laid, waters, density=thick, keep_clear=ways.clear | _mouths(land) | ~regrown,
+    planted = plant(hf, laid, waters, density=thick, keep_clear=ways.clear | mouths(land) | ~regrown,
                     most=int(settings["most_plants"]), seed=start) if regrown.any() else []
 
     with all_or_nothing():
@@ -971,10 +785,10 @@ def regenerate(
     home[ANEW] = json.dumps([*before, {"what": names, "seed": start, "shapes": shapes, "locked": closed, "edge": ease, "biome": wish.biome}])
     drop_unused()
     moved = np.abs(hf.data - old.data)
-    standing = [called for called, x, y in land.others if moved[land.cells(np.array([[x, y, 0.0]]))][0] > 0.05]
-    if standing:
-        notes.append(f"the ground moved under what others put there: {', '.join(standing[:8])}"
-                     + (f" and {len(standing) - 8} more" if len(standing) > 8 else ""))
+    tilted = [called for called, x, y in land.others if moved[land.cells(np.array([[x, y, 0.0]]))][0] > 0.05]
+    if tilted:
+        notes.append(f"the ground moved under what others put there: {', '.join(tilted[:8])}"
+                     + (f" and {len(tilted) - 8} more" if len(tilted) > 8 else ""))
     shares = {each: float(weight[free].mean()) for each, weight in laid.weights.items()}
     return {
         "collection": home.name, "what": names, "seed": start, "area": round(float(free.mean()), 4),
@@ -993,7 +807,7 @@ def _staying(land: _Land, free: Mask, going: Sequence[bpy.types.Object], locked:
     def any_in(points: Floats) -> bool:
         return bool(free[land.cells(points)].any())
 
-    found = {"water": bool((free & (land.waters.kind > 0)).any()), "caves": bool((free & _mouths(land)).any()),
+    found = {"water": bool((free & (land.waters.kind > 0)).any()), "caves": bool((free & mouths(land)).any()),
              "roads": any(any_in(road.course) for obj, road in land.roads.items() if obj not in going),
              "houses": any(any_in(np.array([house.at])) for obj, house in land.houses.items() if obj not in going),
              "locked areas": locked}

@@ -41,6 +41,7 @@ from ._own import (
     ANEW,
     LAYERS,
     LOCKS,
+    MAPS,
     bare,
     deleted,
     holders,
@@ -88,8 +89,6 @@ __all__ = (
 
 #: Cells a side at each level of detail.
 DETAIL = {"LOW": 257, "MEDIUM": 513, "HIGH": 1025, "ULTRA": 2049}
-#: The properties of a landscape's collection that hold the images of the map it was painted on.
-MAPS = ("agent_map_land", "agent_map_cover")
 _AT_SEA = ("ISLANDS", "COAST")
 
 

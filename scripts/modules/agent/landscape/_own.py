@@ -23,12 +23,14 @@ import bpy
 
 from ._make import LANDSCAPE, PARTS, parts
 
-__all__ = ("ANEW", "LAYERS", "LOCKS", "bare", "deleted", "holders", "kept_list", "landscapes", "meant", "move_out", "owned", "replaced",
+__all__ = ("ANEW", "LAYERS", "LOCKS", "MAPS", "bare", "deleted", "holders", "kept_list", "landscapes", "meant", "move_out", "owned", "replaced",
            "terrain_of")
 
 #: The properties of a landscape's collection that hold its locked areas, what was made anew in it (``regions``), and
 #: its ground's layers (``layering``).
 LOCKS, ANEW, LAYERS = "agent_locks", "agent_regions", "agent_layers"
+#: The properties that hold the images of the map it was painted from.
+MAPS = ("agent_map_land", "agent_map_cover")
 
 
 def bare(name: str) -> str:
