@@ -202,6 +202,7 @@ class AGENT_BRIDGE_OT_landscape(_Slow, bpy.types.Operator):  # type: ignore[misc
     bl_idname = "agent_bridge.landscape"
     bl_label = "Build Landscape"
     bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+    discard_edits: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})  # type: ignore[valid-type]
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -209,11 +210,15 @@ class AGENT_BRIDGE_OT_landscape(_Slow, bpy.types.Operator):  # type: ignore[misc
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
         given: Any = context.scene.agent_landscape
-        old = bpy.data.collections.get(given.name.strip() or "Landscape")
-        if given.replace and old is not None and _RECORD in old:
+        if given.replace and any(_RECORD in c for c in bpy.data.collections):
             from agent import landscape
 
-            if landscape.sculpted(old):
+            try:
+                old = landscape.replaced(given.name.strip() or "Landscape")
+            except ValueError:  # building it says so
+                old = None
+            if old is not None and landscape.sculpted(old):
+                self.discard_edits = True
                 return context.window_manager.invoke_confirm(
                     self, event, title="Build It Again?", icon='WARNING', confirm_text="Build",
                     message=f"The ground of {old.name} was changed by hand. Building it again undoes that")
@@ -240,7 +245,7 @@ class AGENT_BRIDGE_OT_landscape(_Slow, bpy.types.Operator):  # type: ignore[misc
                 villages=given.villages, houses=given.houses, roads=given.roads, house_style=given.house_style,
                 painted=drawn, season=given.month, hour=given.hour if given.sky else None,
                 density=given.density, seed=given.seed, sky=given.sky, name=given.name.strip() or "Landscape",
-                replace=given.replace)
+                replace=given.replace, discard_edits=self.discard_edits)
         except (MemoryError, RuntimeError, ValueError) as error:
             self.report({'ERROR'}, str(error) or "Not enough memory: less detail needs less")
             return {'CANCELLED'}

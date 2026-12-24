@@ -36,7 +36,8 @@ from ..terrain import (
     export_points,
     generate,
 )
-from ._make import LANDSCAPE, all_or_nothing, made_since, on_grid
+from ._make import LANDSCAPE, all_or_nothing, keep, made_since, on_grid
+from ._own import bare, deleted, holders, meant, move_out, owned, replaced, terrain_of
 from .biomes import Biome, Cover, Planting, cover, plant
 from .caves import dig
 from .ground import crags as cragged
@@ -64,6 +65,7 @@ __all__ = (
     "make_land",
     "read",
     "remove",
+    "replaced",
     "sculpted",
     "settings_of",
 )
@@ -210,7 +212,8 @@ def build(
     season: str | float | None = None,
     seed: int = 0,
     name: str = "Landscape",
-    replace: bool = False,
+    replace: bool | str | bpy.types.Collection = False,
+    discard_edits: bool = False,
     export_dir: str | Path | None = None,
     engine: str = "UE5",
 ) -> dict[str, Any]:
@@ -258,14 +261,17 @@ def build(
         (``season``); by default it stays as it is, at first summer.
     :param seed: Another number, another land.
     :param name: The name of its collection, and what its objects' names begin with.
-    :param replace: Take away the landscape of that name an earlier call made, once the new one is
-        whole. What anyone else put in its collection stays, moved to the scene's.
+    :param replace: Take away the landscape of that name an earlier call made (``replaced``), or the one given
+        here by its collection or name, once the new one is whole, which is put where it was. No other goes,
+        whatever its name, and what anyone else put in its collection stays, moved to the one that was in.
+    :param discard_edits: Replace it even if its terrain was sculpted since it was built, which this undoes.
     :param export_dir: Also write it for an engine there (``export``).
     :param engine: UE5, UNITY or RAW16.
     :return: What was made: object names, each biome's share of the land, rivers and falls with
         places and sizes, caves, plants by kind, files, and ``notes`` on what the land had no
         place for.
-    :raises ValueError: For a setting out of range. On an error nothing is made.
+    :raises ValueError: For a setting out of range, or when the landscape to replace is sculpted or not to be
+        told from others. On an error nothing is made, and nothing taken away.
     """
     settings: dict[str, Any] = {
         "kind": kind, "size": size, "detail": detail, "relief": relief, "erosion": erosion, "crags": crags, "rivers": rivers,
@@ -292,6 +298,7 @@ def build(
     scene = bpy.context.scene
     if scene is None:
         raise RuntimeError("there is no scene to build in")
+    old = _to_replace(replace, name, discard_edits)
     drawn = None if painted is None else read_map(painted, size)
     land = make_land(kind, size=size, cells=DETAIL[level], relief=relief, erosion=erosion, crags=crags, rivers=rivers,
                      lakes=lakes, waterfalls=waterfalls, sea_level=sea_level, climate=climate, biomes=biomes,
@@ -323,16 +330,9 @@ def build(
             _keep_map(home, painted, drawn, name)
         if export_dir is not None:
             files = export(land, export_dir, engine=engine, planted=planted)["files"]
-        _record(home, terrain, settings, missing)
-    if replace:
-        fresh = {block.session_uid for block in made_since(before)}
-        for old in [c for c in bpy.data.collections if LANDSCAPE in c and _bare(c.name) == name and c.library is None
-                    and c.session_uid not in fresh]:
-            remove(old)
-        for block in made_since(before):  # "Landscape Water.001" may now be "Landscape Water"
-            if block.name.startswith(name):
-                block.name = _bare(block.name)
-        _record(home, terrain, settings, missing)
+        _record(home, terrain, name, settings, missing)
+    if old is not None:
+        _take_place(old, home, name, made_since(before))
     if month is not None:
         _ = set_season(month)
     if lit:
@@ -358,10 +358,31 @@ def build(
     }
 
 
-def _bare(name: str) -> str:
-    """A name without the number Blender gives a second one of it."""
-    stem, dot, tail = name.rpartition(".")
-    return stem if dot and tail.isdigit() and len(tail) == 3 else name
+def _to_replace(replace: bool | str | bpy.types.Collection, name: str, discard_edits: bool) -> bpy.types.Collection | None:
+    """The landscape ``build`` is to take away, or None."""
+    if not replace:
+        return None
+    old = replaced(name) if isinstance(replace, bool) else meant(replace)
+    if old is not None and not discard_edits and sculpted(old):
+        raise ValueError(f"the terrain of {old.name!r} was changed by hand since it was built, and building it again would "
+                         "undo that; pass discard_edits=True to go on")
+    return old
+
+
+def _take_place(old: bpy.types.Collection, home: bpy.types.Collection, name: str, made: Sequence[bpy.types.ID]) -> None:
+    """Take a landscape away and put a new one, all of it in ``made``, where it was, under its name."""
+    called = old.name if name in (old.name, bare(old.name)) else name
+    places = holders(old)
+    if places:
+        for parent in holders(home):
+            parent.children.unlink(home)
+        for parent in places:
+            parent.children.link(home)
+    remove(old)
+    home.name = called
+    for block in made:  # "Landscape Water.001" may now be "Landscape Water"
+        if block != home and block.name.startswith(name):
+            block.name = bare(block.name)
 
 
 def _style(name: object) -> str:
@@ -417,6 +438,11 @@ def _dig(terrain: bpy.types.Object, land: Land, count: int, reach: float, seed: 
     return made, clear
 
 
+def _shape(terrain: bpy.types.Object) -> str:
+    """What a terrain's ground is now, to tell later whether it was changed by hand."""
+    return zlib.crc32(_co(terrain).tobytes()).to_bytes(4, "big").hex()
+
+
 def _co(terrain: bpy.types.Object) -> npt.NDArray[np.float32]:
     mesh = terrain.data
     assert isinstance(mesh, bpy.types.Mesh)
@@ -425,12 +451,12 @@ def _co(terrain: bpy.types.Object) -> npt.NDArray[np.float32]:
     return co
 
 
-def _record(home: bpy.types.Collection, terrain: bpy.types.Object, settings: Mapping[str, Any], missing: Sequence[str]
-            ) -> None:
+def _record(home: bpy.types.Collection, terrain: bpy.types.Object, name: str, settings: Mapping[str, Any],
+            missing: Sequence[str]) -> None:
     """Keep in a landscape's collection what it was made of and from, for ``remove`` and ``change``."""
-    home[LANDSCAPE] = {"objects": [obj.name for obj in home.all_objects], "seed": settings["seed"],
-                    "settings": json.dumps(settings, default=list), "missing": list(missing), "terrain": terrain.name,
-                    "shape": zlib.crc32(_co(terrain).tobytes()).to_bytes(4, "big").hex()}
+    home[LANDSCAPE] = {"name": name, "seed": settings["seed"], "settings": json.dumps(settings, default=list),
+                       "missing": list(missing), "shape": _shape(terrain)}
+    keep(home, *home.all_objects, *home.children_recursive)
 
 
 def _keep_map(home: bpy.types.Collection, painted: object, drawn: Map, name: str) -> None:
@@ -444,27 +470,6 @@ def _keep_map(home: bpy.types.Collection, painted: object, drawn: Map, name: str
         home[key] = image
 
 
-def _landscape(which: str | bpy.types.Collection | bpy.types.Object | None) -> bpy.types.Collection:
-    """The landscape meant: by its collection, its name, an object of it, or the only one there is."""
-    if which is None:
-        there = [c for c in bpy.data.collections if LANDSCAPE in c and c.library is None]
-        if len(there) != 1:
-            raise ValueError("the file has no landscape" if not there else
-                             f"which landscape? The file has {', '.join(repr(c.name) for c in there)}")
-        return there[0]
-    if isinstance(which, str) and which not in bpy.data.collections:
-        which = bpy.data.objects.get(which) or which
-    if isinstance(which, bpy.types.Object):
-        found = next((c for c in bpy.data.collections if LANDSCAPE in c and which.name in c.all_objects), None)
-        if found is None:
-            raise ValueError(f"{which.name!r} is not part of a landscape")
-        return found
-    home = bpy.data.collections.get(which) if isinstance(which, str) else which
-    if home is None or LANDSCAPE not in home:
-        raise ValueError(f"no landscape named {which!r}" if home is None else f"{home.name!r} is not a landscape")
-    return home
-
-
 @returns(dynamic=True)
 def settings_of(landscape: str | bpy.types.Collection | bpy.types.Object | None = None) -> dict[str, Any]:
     """
@@ -474,7 +479,7 @@ def settings_of(landscape: str | bpy.types.Collection | bpy.types.Object | None 
     :param landscape: Its collection, its name or an object of it; by default the only one there is.
     :raises ValueError: When there is none, or it was built before landscapes kept their settings.
     """
-    home = _landscape(landscape)
+    home = meant(landscape)
     raw = home[LANDSCAPE].get("settings")
     if raw is None:
         raise ValueError(f"{home.name!r} does not know its settings: it was built by an earlier version")
@@ -488,10 +493,13 @@ def settings_of(landscape: str | bpy.types.Collection | bpy.types.Object | None 
 
 def sculpted(landscape: str | bpy.types.Collection | bpy.types.Object | None = None) -> bool:
     """Whether a landscape's terrain has been changed by hand since it was built."""
-    record = _landscape(landscape)[LANDSCAPE]
-    terrain = bpy.data.objects.get(str(record.get("terrain", "")))
-    return (terrain is not None and terrain.type == 'MESH' and "shape" in record
-            and zlib.crc32(_co(terrain).tobytes()).to_bytes(4, "big").hex() != record["shape"])
+    home = meant(landscape)
+    record, terrain = home[LANDSCAPE], terrain_of(home)
+    if terrain is None or terrain.type != 'MESH' or "shape" not in record:
+        return False
+    if terrain.mode == 'EDIT':
+        terrain.update_from_editmode()
+    return _shape(terrain) != record["shape"]
 
 
 @returns(dynamic=True)
@@ -512,11 +520,11 @@ def change(landscape: str | bpy.types.Collection | bpy.types.Object | None = Non
     :raises ValueError: For an unknown setting or one out of range (nothing is changed then), a sculpted
         terrain, or a grid that must be given again.
     """
-    home = _landscape(landscape)
+    home = meant(landscape)
     repaint = "painted" in settings
     if "painted" not in settings and MAPS[0] in home:
         settings["painted"] = tuple(home[key] for key in MAPS)
-    known = [key for key in inspect.signature(build).parameters if key not in ("name", "replace")]
+    known = [key for key in inspect.signature(build).parameters if key not in ("name", "replace", "discard_edits")]
     for key in settings:
         if key not in known:
             raise ValueError(f"a landscape has no setting {key!r}{suggest(key, known)}; it has {', '.join(known)}")
@@ -534,38 +542,33 @@ def change(landscape: str | bpy.types.Collection | bpy.types.Object | None = Non
     if lost:
         raise ValueError(f"{home.name!r} was built with {' and '.join(lost)}, which it does not keep: "
                          f"give {'it' if len(lost) == 1 else 'them'} again")
-    if not discard_edits and sculpted(home):
-        raise ValueError(f"the terrain of {home.name!r} was changed by hand since it was built, and building it again would "
-                         "undo that; pass discard_edits=True to go on")
     if "sky" not in settings and "hour" not in was:
         was["sky"] = False
-    again: dict[str, Any] = {**was, **settings, "name": _bare(home.name), "replace": True}
-    return build(**again)
+    # Its objects' names begin as they did, unless its collection was renamed since.
+    name = home[LANDSCAPE].get("name", bare(home.name))
+    if home.name != name and bare(home.name) != name:
+        name = home.name
+    return build(**{**was, **settings}, name=name, replace=home, discard_edits=discard_edits)
 
 
 def remove(landscape: str | bpy.types.Collection) -> int:
     """
     Take a landscape ``build`` made out of the file, with the meshes, materials and plant models
-    nothing else uses. What others put in its collection moves to the scene's.
+    nothing else uses. What others put in its collection, objects or collections (another landscape's too),
+    moves to the one that was in.
 
     :return: How many objects were removed.
     :raises ValueError: For a collection that is not a landscape.
     """
-    home = _landscape(landscape)
-    record = home[LANDSCAPE]
-    listed = set(record["objects"])
-    inside = list(home.all_objects)
-    own = [obj for obj in inside if obj.name in listed]
-    groups = [home, *home.children_recursive]
-    parent = next((c for c in (*(s.collection for s in bpy.data.scenes), *bpy.data.collections)
-                   if home.name in c.children), None)
-    for obj in inside:
-        if obj.name not in listed and all(group in groups for group in obj.users_collection) and parent is not None:
-            parent.objects.link(obj)
-    data = {obj.data for obj in own if obj.data is not None}
+    home = meant(landscape)
+    own, groups = owned(home)
+    gone = deleted(home)
+    move_out(home, own, groups)
+    data = {obj.data for obj in (*own, *gone) if obj.data is not None}
     looks = {slot for each in data for slot in getattr(each, "materials", ()) if slot is not None}
     worlds = {world for obj in own if isinstance(world := obj.get("agent_world"), bpy.types.World)}
-    bpy.data.batch_remove([*own, *groups])
+    bpy.data.batch_remove([*own, home, *groups])
+    bpy.data.batch_remove([obj for obj in gone if obj.users == 0])
     bpy.data.batch_remove([world for world in worlds if world.users == 0])
     bpy.data.batch_remove([each for each in data if each.users == 0])
     bpy.data.batch_remove([look for look in looks if look.users == 0])
