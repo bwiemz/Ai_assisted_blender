@@ -581,7 +581,7 @@ def settle(
     while left:
         distance, parent = net.ways(np.array(joined))
         nearest = min(left, key=lambda cell: float(distance[cell]))
-        if math.isfinite(distance[nearest]):
+        if distance[nearest] < math.inf:
             builder.lay(net.back(parent, nearest), broad)
         else:  # no way to it inside the area: it is on its own
             net.used[nearest] = True
