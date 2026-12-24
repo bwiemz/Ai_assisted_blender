@@ -57,6 +57,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``reference``   concept turnarounds: split a sheet into views, match the model's silhouettes
 - ``ingest``      image-to-3D meshes: import, clean, stand upright, symmetry
 - ``generate``    pictures to 3D models on this computer's graphics card, in the background
+- ``hand``        modelling, sculpting and painting by hand, at the pixels of a picture that is looked at and drawn on
 - ``hair``        anime hair: ribbons and clumps from guides, a check against the head, bone chains
 - ``motion``      keyframes from intent: pose assets, mirroring, blocking with anticipation and overshoot,
                   walk and run cycles, ready-made actions, follow-through on spring bones
@@ -156,6 +157,7 @@ if TYPE_CHECKING:
     from . import gate as gate
     from . import generate as generate
     from . import hair as hair
+    from . import hand as hand
     from . import hardsurface as hardsurface
     from . import health as health
     from . import hero as hero
@@ -256,6 +258,7 @@ SUBMODULES: tuple[str, ...] = (
     "ingest",
     "generate",
     "hair",
+    "hand",
     "motion",
     "lipsync",
     "shapes",

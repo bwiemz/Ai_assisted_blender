@@ -1,0 +1,447 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+Working by hand: look at a picture of the scene, and sculpt, draw, cut and paint at its pixels.
+
+An AI model that can see works as an artist does: it looks, puts a stroke where it wants one, and looks again.
+``look`` gives a picture with pixel numbers along its edges and keeps the view; ``do`` takes a list of steps whose
+places are pixels of that picture, and gives the same view back with the work done::
+
+    from agent import hand
+    seen = hand.look(view="front", at=[0, 0, 0.8], across=1.8)            # an empty canvas, 1.8 m wide
+    hand.do([
+        {"do": "form", "outline": [[330, 90], [384, 60], [438, 90], [450, 170], [384, 250], [318, 170]], "name": "Head"},
+        {"do": "draw", "path": [[384, 240], [384, 300]], "width": [44, 60], "name": "Neck"},
+        {"do": "sculpt", "path": [[350, 160], [370, 164]], "brush": "CREASE", "width": 14, "on": "Head", "mirror": "X"},
+        {"do": "paint", "all": True, "on": "Head", "colour": "#f7d9c8"},
+    ])
+    hand.undo()                                                            # all of it, as if it had not been
+
+Pixels are [x, y] from the top left. Lengths (``width``, ``thick``, ``by``, ``lift``, ``nearer``) are pixels of the
+same picture, so nothing has to be worked out in metres. A call of ``do`` is all or nothing: when a step cannot be
+done, those before it are put back and the error names it. ``verbs()`` lists the steps and what each takes, and
+``guide()`` says how to go about a character, a prop or a landscape.
+"""
+
+from __future__ import annotations
+
+__all__ = ("BLENDS", "MODES", "VERBS", "do", "guide", "look", "undo", "verbs")
+
+import inspect
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any, cast
+
+import _agent
+import bpy
+import numpy as np
+from bpy.app.handlers import persistent
+
+from .. import image, snapshot
+from .._eye import see
+from .._numbers import number, shown, whole
+from .._result import returns
+from ..schema import suggest
+from . import _eyes, _faces, _form, _make, _paint, _place
+from ._compare import Reference, gaps, laid, over, reference_arg
+from ._eyes import Held
+from ._paint import BLENDS, keep_painted
+from ._picture import MODES, draw, line, rulers, skin
+from ._work import Journal, Work, history, symmetry
+
+_KEPT = 8  # calls of ``do`` that can be undone
+
+#: Each step ``do`` takes, by the name to give as "do".
+VERBS: dict[str, Callable[..., dict[str, Any]]] = {
+    "sculpt": _form.sculpt, "move": _form.move, "outline": _form.outline, "detail": _form.detail,
+    "draw": _make.draw, "form": _make.form, "block": _make.block, "revolve": _make.revolve, "add": _make.add,
+    "poly": _make.poly, "ridge": _make.ridge,
+    "faces": _faces.faces, "edges": _faces.edges, "slice": _faces.slice_, "surface": _faces.surface, "merge": _faces.merge,
+    "paint": _paint.paint, "gradient": _paint.gradient,
+    "place": _place.place, "scatter": _place.scatter, "remove": _place.remove,
+}
+#: Names a step may use for an argument that cannot, or need not, be spelled so in Python.
+_ALIASES = {"all": "everything", "from": "start", "with": "with_", "color": "colour", "colors": "colours"}
+
+
+# -- Looking --------------------------------------------------------------------------------------
+
+
+def _size(value: object, *, square: bool) -> tuple[int, int]:
+    if isinstance(value, (list, tuple)):
+        if len(value) != 2:
+            raise ValueError("size must be one number, or [width, height]")
+        width, height = (whole(v, "size", low=64, high=2048) for v in value)
+        if square and width != height:
+            raise ValueError("size: a view without perspective is square; give one number")
+        return width, height
+    longer = whole(value, "size", low=64, high=2048)
+    return (longer, longer) if square else (longer, max(64, round(longer * 9 / 16)))
+
+
+def _objects(value: object) -> list[bpy.types.Object] | None:
+    if value is None:
+        return None
+    names = [value] if isinstance(value, (str, bpy.types.Object)) else value
+    if not isinstance(names, (list, tuple)):
+        raise TypeError(f"objects must be names of objects, not {shown(value)}")
+    out: list[bpy.types.Object] = []
+    for name in names:
+        obj = name if isinstance(name, bpy.types.Object) else bpy.data.objects.get(name) if isinstance(name, str) else None
+        if obj is None:
+            raise ValueError(f"objects: there is no object {name!r}{suggest(str(name), bpy.data.objects.keys())}")
+        out.append(obj)
+    if not out:
+        raise ValueError("objects is empty: name some, or leave it out for all that shows")
+    return out
+
+
+def _place_arg(value: object, arg: str) -> Any:
+    """A place in the world: [x, y, z], or the middle of the object of that name."""
+    if isinstance(value, str):
+        obj = bpy.data.objects.get(value)
+        if obj is None:
+            raise ValueError(f"{arg}: there is no object {value!r}{suggest(value, bpy.data.objects.keys())}")
+        bounds = _eyes.scene_bounds([obj])
+        return np.array(obj.matrix_world.translation[:]) if bounds is None else 0.5 * (bounds[0] + bounds[1])
+    if not isinstance(value, (list, tuple, np.ndarray)) or len(value) != 3:
+        raise TypeError(f"{arg} must be a place, [x, y, z] in metres, or an object's name, not {shown(value)}")
+    return np.array([number(v, arg) for v in value])
+
+
+def _view_of(chosen: list[bpy.types.Object] | None, view: object, at: object, across: object, stand: object, toward: object,
+             lens: float, size: object) -> Held:
+    """A new view, or the one kept under a name."""
+    only = None if chosen is None else {obj.session_uid for obj in chosen}
+    everything = _eyes.visible()
+    centre = None if at is None else _place_arg(at, "at")
+    wide = None if across is None else number(across, "across", low=1e-6)
+    if stand is not None or toward is not None:
+        if stand is None:
+            raise ValueError("toward needs 'stand', where to look from")
+        eye = _place_arg(stand, "stand")
+        middle, _radius, _reach = _eyes.framed(chosen or everything, centre, wide)
+        target = middle if toward is None else _place_arg(toward, "toward")
+        width, height = _size(size, square=False)
+        return _eyes.hold(_eyes.free(eye, target, number(lens, "lens", low=1.0, high=1000.0), width, height), only, target)
+    if not isinstance(view, str):
+        raise TypeError(f"view must be a view's name, not {shown(view)}")
+    if view.upper() in {"CAMERA", "PERSON"}:
+        seen = _eyes.through(view.upper(), max(_size(size, square=False)))
+        bounds = _eyes.scene_bounds(chosen or everything)
+        away = 5.0 if bounds is None else max(float(np.linalg.norm(0.5 * (bounds[0] + bounds[1]) - seen.eye)), 0.1)
+        return _eyes.hold(seen, only, seen.eye + seen.direction * away)
+    name = snapshot._check_view(view, "look")  # pyright: ignore[reportPrivateUsage]
+    towards = np.array(snapshot.view_vectors(name)[0][:])
+    middle, radius, reach = _eyes.framed(chosen or everything, centre, wide)
+    return _eyes.hold(_eyes.direct(towards, middle, radius, _size(size, square=True)[0], reach=reach), only, middle, (middle, radius))
+
+
+@returns("view", "size", "metres_across", "shows", "notes", "picture", optional=("reference",),
+         nested={"shows": ("name", "box", "share"), "reference": ("overlap", "mean_px", "largest")})
+def look(objects: str | Sequence[str] | None = None, view: str = "three_quarter", *, at: Sequence[float] | str | None = None,
+         across: float | None = None, box: Sequence[float] | None = None, stand: Sequence[float] | None = None,
+         toward: Sequence[float] | str | None = None, lens: float = 50.0, size: int | Sequence[int] = 768, mode: str = "COLOUR",
+         wire: bool = False, grid: bool = True, light: Sequence[float] | None = None,
+         reference: str | Mapping[str, Any] | None = None, picture: str | None = None) -> dict[str, Any]:
+    """
+    A picture to work in: its view is kept, so that ``do`` knows what its pixels are.
+
+    :param objects: Show just these; the rest is hidden from this view only. None: all that is visible.
+    :param view: ``"front"``, ``"back"``, ``"left"``, ``"right"``, ``"top"``, ``"bottom"``, ``"three_quarter"`` or
+        ``"az30el20"`` (degrees round from the front, and up), all without perspective, so that a pixel is as long
+        everywhere; ``"camera"``, the scene's; ``"person"``, what the person at Blender sees; or the name of a view had
+        before (``"v3"``), to look from there again.
+    :param at: The middle of the view: a place [x, y, z] or an object's name. Default: the middle of what shows.
+    :param across: How many metres the picture is wide. With ``at``, an empty scene gives an empty canvas.
+    :param box: Look closer at a part of the view: [left, top, right, bottom], its pixels. A new view, for fine work.
+    :param stand: Look with perspective from this place (for landscapes, rooms and a camera's-eye check) ...
+    :param toward: ... to this one, or an object; default the middle of what shows.
+    :param size: Pixels, one number or (with perspective) [width, height]; 64 to 2048.
+    :param mode: ``"COLOUR"`` (materials' own colours, softly lit), ``"CLAY"`` (form alone), ``"FLAT"`` (colours alone, for
+        painting), ``"TOON"`` (as ``agent.toon`` shades it), ``"NORMAL"`` or ``"SILHOUETTE"``.
+    :param wire: Draw the mesh's faces.
+    :param grid: Pixel numbers along the edges and a small cross every 100 pixels.
+    :param light: Toward the light, in the world, for ``"CLAY"`` and ``"COLOUR"``: turn it to read a form.
+    :param reference: A picture to work from: its path, or {"path", "how": ``"OVER"`` | ``"OUTLINE"`` | ``"BESIDE"``,
+        "fit": ``"FRAME"`` (the picture fills the view) | ``"SUBJECT"`` (its figure is brought over what is modelled),
+        "opacity", "crop"}. The answer then says how well the two outlines agree and where they are furthest apart.
+    :param picture: Where to write the PNG; default a temporary file.
+    :return: ``view``, the name for ``do``; ``size``; ``metres_across``; ``shows``, what is in the picture with the ``box``
+        it takes up and its ``share`` of the picture; ``notes``; ``picture``; ``reference``.
+    """
+    chosen = _objects(objects)
+    if isinstance(cast(object, view), str) and view in _eyes.names():
+        held = _eyes.held(view)
+        if any(entry is not None for entry in (at, across, stand, toward)):
+            raise ValueError(f"view {view!r} is kept as it is: leave out at, across, stand and toward, or name another view")
+        if chosen is not None:
+            held.only = frozenset(obj.session_uid for obj in chosen)
+    else:
+        held = _view_of(chosen, view, at, across, stand, toward, lens, size)
+    if box is not None:
+        if isinstance(box, str) or not isinstance(cast(object, box), (Sequence, np.ndarray)) or len(box) != 4:
+            raise TypeError(f"box must be [left, top, right, bottom], not {shown(box)}")
+        left, top, right, bottom = (number(v, "box", low=-1e4, high=1e4) for v in box)
+        if right - left < 4.0 or bottom - top < 4.0:
+            raise ValueError("box must be at least 4 pixels wide and high, [left, top, right, bottom]")
+        closer = _eyes.inner(held.view, (left, top, right, bottom), max(_size(size, square=False)))
+        focus = _eyes.place_at(held.view, np.array([[0.5 * (left + right), 0.5 * (top + bottom)]]), held.focus_depth)[0]
+        held = _eyes.hold(closer, held.only, focus)
+    held.drawn = {"mode": _mode(mode), "wire": bool(wire), "grid": bool(grid), "light": None if light is None else _place_arg(light, "light"),
+                  "reference": reference_arg(reference)}
+    return _drawn(held, picture, [])
+
+
+def _mode(value: object) -> str:
+    if not isinstance(value, str) or value.upper() not in MODES:
+        raise ValueError(f"mode must be one of {', '.join(MODES)}, not {shown(value)}{suggest(str(value).upper(), MODES)}")
+    return value.upper()
+
+
+def _drawn(held: Held, picture: str | None, notes: list[str], marks: Sequence[Any] = ()) -> dict[str, Any]:
+    """Draw a view as it was asked for, and say what is in it."""
+    view, how = held.view, held.drawn
+    sight = see(view, only=held.only, extra=skin)
+    mode = how.get("mode", "COLOUR")
+    covered = sight.part >= 0
+    top = _toon(held, covered) if mode == "TOON" else draw(sight, mode, wire=how.get("wire", False), light=how.get("light"))
+    found: dict[str, Any] = {"view": held.name, "size": [view.width, view.height],
+                             "metres_across": float(f"{view.pixel_size(held.focus_depth) * view.width:.4g}")}
+    shows: dict[str, list[Any]] = {}
+    for k in np.unique(sight.part[covered]).tolist():
+        rows, columns = np.nonzero(sight.part == k)
+        name = sight.parts[k].owner.name
+        box = [int(columns.min()), int(rows.min()), int(columns.max()) + 1, int(rows.max()) + 1]
+        old = shows.get(name)
+        shows[name] = [box, len(rows)] if old is None else [
+            [min(old[0][0], box[0]), min(old[0][1], box[1]), max(old[0][2], box[2]), max(old[0][3], box[3])], old[1] + len(rows)]
+    order = sorted(shows, key=lambda name: -shows[name][1])
+    found["shows"] = [{"name": name, "box": shows[name][0], "share": round(shows[name][1] / covered.size, 4)} for name in order[:40]]
+    if len(order) > 40:
+        notes = [*notes, f"{len(order) - 40} smaller things show too"]
+    if not order:
+        notes = [*notes, "nothing shows in this view: it is an empty canvas to draw on"]
+    if sight.left_out:
+        notes = [*notes, f"{sight.left_out} things were left out: there are too many faces to draw"]
+    reference = cast("Reference | None", how.get("reference"))
+    if reference is not None:
+        other, mask = laid(reference, covered, view.width, view.height)
+        top = over(top, reference, other, mask)
+        compared = gaps(covered, mask)
+        if compared is not None:
+            found["reference"] = compared
+    for mark in marks:
+        line(top, mark, 1.5, (1.0, 0.55, 0.1), 0.7)
+    if how.get("grid", True):
+        top = rulers(top, every=100 if max(view.width, view.height) <= 1200 else 200)
+    path = Path(picture) if picture is not None else _folder() / f"{held.name}.png"
+    _ = image.write(path, top, origin="TOP")
+    found["notes"], found["picture"] = notes, str(path)
+    return found
+
+
+_temporary: tempfile.TemporaryDirectory[str] | None = None
+
+
+def _folder() -> Path:
+    global _temporary
+    if _temporary is None:
+        _temporary = tempfile.TemporaryDirectory(prefix="agent_hand_")
+    return Path(_temporary.name)
+
+
+def _toon(held: Held, covered: Any) -> Any:
+    """The view as the toon materials show it: drawn on a square that holds it."""
+    from mathutils import Matrix
+
+    from .. import toon
+
+    view = held.view
+    size = max(view.width, view.height)
+    clip = view.to_clip.copy()
+    clip[0] *= view.width / size
+    clip[1] *= view.height / size
+    objects = [obj for obj in _eyes.visible() if obj.type in {'MESH', 'CURVE', 'SURFACE', 'META', 'FONT'}
+               and (held.only is None or obj.session_uid in held.only)]
+    top = np.empty((view.height, view.width, 4), dtype=np.float32)
+    top[...] = (0.23, 0.24, 0.26, 1.0)
+    if not objects or not covered.any():
+        return top
+    buffer = snapshot._draw_gbuffer(  # pyright: ignore[reportPrivateUsage]
+        objects, bpy.context.evaluated_depsgraph_get(), Matrix(view.world_to_view.tolist()), Matrix(clip.tolist()), size,
+        toon.gbuffer_attributes(objects))
+    pixels = toon.shade(buffer)[::-1].astype(np.float32) / 255.0
+    left, low = (size - view.width) // 2, (size - view.height) // 2
+    return pixels[low:low + view.height, left:left + view.width].copy()
+
+
+# -- Doing ----------------------------------------------------------------------------------------
+
+
+def _arguments(verb: str, step: Mapping[str, Any]) -> dict[str, Any]:
+    """A step's arguments as its function takes them; ValueError for one it does not know."""
+    known = list(inspect.signature(VERBS[verb]).parameters)[1:]
+    out: dict[str, Any] = {}
+    for key, value in step.items():
+        if key == "do":
+            continue
+        name = _ALIASES.get(key, key)
+        if name not in known:
+            names = [_spelled(entry) for entry in known]
+            raise ValueError(f"{verb} has no {key!r}{suggest(str(key), names)}; it takes {', '.join(names)}")
+        if name in out:
+            raise ValueError(f"{key!r} is given twice")
+        out[name] = value
+    return out
+
+
+def _spelled(name: str) -> str:
+    return {"everything": "all", "with_": "with"}.get(name, name)
+
+
+@returns("view", "size", "metres_across", "shows", "notes", "picture", "steps", "changed", "undoable", optional=("reference",),
+         nested={"shows": ("name", "box", "share"), "reference": ("overlap", "mean_px", "largest")})
+def do(steps: Sequence[Mapping[str, Any]] | Mapping[str, Any], view: str | None = None, *, on: str | None = None,
+       mirror: str | None = None, marks: bool = False, draw: bool = True, picture: str | None = None) -> dict[str, Any]:
+    """
+    Do steps at the pixels of a view, in order, and look again from there. All or nothing: when one cannot be done, what
+    was done before it is put back.
+
+    :param steps: A list of ``{"do": verb, ...}``; ``verbs()`` lists the verbs and what each takes.
+    :param view: The view the pixels are of (``look``'s ``view``); default the latest.
+    :param on: The object to work on where a step does not say; default what is under its first pixel.
+    :param mirror: Do each step on the other side too, across these axes of the object (``"X"``); a step may say its own.
+    :param marks: Draw the lines the steps followed on the new picture.
+    :param draw: False: no new picture (``picture`` is then ``""``).
+    :return: As ``look``, with ``steps`` (what each did), ``changed`` (the names of what is new or different) and
+        ``undoable`` (how many calls ``undo`` can take back).
+    :raises ValueError: Naming the step that could not be done; nothing is changed then.
+    """
+    if isinstance(steps, Mapping):
+        steps = [steps]
+    if isinstance(steps, str) or not isinstance(cast(object, steps), Sequence) or not steps:
+        raise TypeError(f"steps must be a list of {{'do': ...}}, not {shown(steps)}")
+    held = _eyes.held(view)
+    journal = Journal(held.name)
+    work = Work(held, journal, on, symmetry(mirror))
+    only = held.only
+    told: list[dict[str, Any]] = []
+    if bpy.context.mode not in {'OBJECT', 'SCULPT'}:
+        raise ValueError("Blender is in " + bpy.context.mode.replace("_", " ").title() + " Mode: switch to Object Mode first")
+    history.append(journal)
+    for index, step in enumerate(steps):
+        verb: Any = step.get("do") if isinstance(cast(object, step), Mapping) else None
+        try:
+            if not isinstance(verb, str) or verb not in VERBS:
+                raise ValueError(f"'do' must be one of {', '.join(VERBS)}, not {shown(verb)}{suggest(str(verb), VERBS)}")
+            journal.steps.append(verb)
+            work.alone = None
+            told.append({"do": verb, **VERBS[verb](work, **_arguments(verb, step))})
+        except Exception as ex:
+            history.remove(journal)
+            _ = journal.put_back()
+            held.only = only
+            where = f"step {index + 1} of {len(steps)} ({verb})" if len(steps) > 1 else str(verb)
+            kind = ex if isinstance(ex, (ValueError, TypeError, RuntimeError)) else None
+            if kind is None:
+                raise
+            text = f"{where}: {ex}" + ("; nothing was changed" if len(steps) > 1 else "")
+            raise (TypeError if isinstance(ex, TypeError) else ValueError)(text) from ex
+    for mesh, _was, name in journal.meshes:
+        journal.left[name] = _agent.attribute_hashes(mesh)
+    while len(history) > _KEPT:
+        history.pop(0).let_go()
+    if draw:
+        found = _drawn(held, picture, work.notes, work.marks if marks else ())
+    else:
+        found = {"view": held.name, "size": [held.view.width, held.view.height],
+                 "metres_across": float(f"{held.view.pixel_size(held.focus_depth) * held.view.width:.4g}"), "shows": [],
+                 "notes": work.notes, "picture": ""}
+    return {**found, "steps": told, "changed": work.changed, "undoable": len(history)}
+
+
+@returns("undone", "left", "notes")
+def undo(count: int = 1, *, force: bool = False) -> dict[str, Any]:
+    """
+    Take back the last calls of ``do``, as if they had not been.
+
+    :param count: How many; the last 8 can be taken back.
+    :param force: Also when something else changed one of the meshes since (that change is lost too).
+    :return: ``undone``, the verbs of the steps taken back, by call; ``left``, how many calls can still be; ``notes``.
+    """
+    many = whole(count, "count", low=1, high=_KEPT)
+    if not history:
+        raise ValueError("there is nothing to undo")
+    if many > len(history):
+        raise ValueError(f"count: only {len(history)} calls of do can be undone")
+    undone: list[list[str]] = []
+    notes: list[str] = []
+    for _round in range(many):
+        journal = history[-1]
+        if not force:
+            for mesh, _was, name in journal.meshes:
+                try:
+                    same = _agent.attribute_hashes(mesh) == journal.left.get(name)
+                except ReferenceError:
+                    same = True
+                if not same:
+                    raise ValueError(f"mesh {name!r} was changed by something else since; force=True takes that back too"
+                                     + (f" ({len(undone)} calls were undone)" if undone else ""))
+        _ = history.pop()
+        lost = journal.put_back()
+        notes += [f"could not be put back: {what}" for what in lost]
+        undone.append(journal.steps)
+    bpy.context.view_layer.update()
+    return {"undone": undone, "left": len(history), "notes": notes}
+
+
+# -- Words ----------------------------------------------------------------------------------------
+
+
+def verbs(name: str | None = None) -> str:
+    """The steps ``do`` takes: all in short, or one in full."""
+    text = (Path(__file__).parent / "verbs.md").read_text(encoding="utf-8")
+    if name is None:
+        return text
+    if name not in VERBS:
+        raise ValueError(f"there is no step {name!r}{suggest(str(name), VERBS)}; steps: {', '.join(VERBS)}")
+    parts = text.split("\n## ")
+    return next(part for part in parts if part.split("\n", 1)[0].split()[0].strip("`") == name)
+
+
+def guide(topic: str | None = None) -> str:
+    """How to work by hand and get it to look right: the whole way of going about it, or one topic."""
+    text = (Path(__file__).parent / "guide.md").read_text(encoding="utf-8")
+    if topic is None:
+        return text
+    parts = {part.split("\n", 1)[0].strip().lower(): "## " + part for part in text.split("\n## ")[1:]}
+    if not isinstance(cast(object, topic), str) or topic.lower() not in parts:
+        raise ValueError(f"there is no topic {shown(topic)}{suggest(str(topic).lower(), parts)}; topics: {', '.join(parts)}")
+    return parts[topic.lower()]
+
+
+# -- With the file --------------------------------------------------------------------------------
+
+
+@persistent
+def _forget(*_unused: object) -> None:
+    """Another file, or Blender's own undo, replaces every data-block: what was kept is no longer about them."""
+    history.clear()
+    _eyes.forget()
+
+
+@persistent
+def _forget_history(*_unused: object) -> None:
+    history.clear()
+
+
+for _handlers, _handler in ((bpy.app.handlers.load_post, _forget), (bpy.app.handlers.undo_post, _forget_history),
+                            (bpy.app.handlers.redo_post, _forget_history), (bpy.app.handlers.save_pre, keep_painted)):
+    if _handler not in _handlers:
+        _handlers.append(_handler)

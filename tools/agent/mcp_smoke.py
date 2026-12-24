@@ -19,6 +19,7 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import shlex
 import signal
 import socket
@@ -281,6 +282,31 @@ async def check_spend(session: ClientSession, checks: Checks, folder: str) -> No
                  f"a processing tool cannot be reserved (got {text_of(remesh)[:200]})")
 
 
+async def check_hand(session: ClientSession, checks: Checks) -> None:
+    """Looking, drawing a form at the pixels looked at, a refused step, and taking it back."""
+    guide = text_of(await session.call_tool("agent_hand_guide", {"topic": "draw"}))
+    checks.check("path" in guide and "LOCK" in guide, f"agent_hand_guide tells of one step (got {guide[:200]!r})")
+    looked = await session.call_tool("agent_hand_look", {"view": "front", "at": [0, 0, 5], "across": 2, "size": 256})
+    seen = {} if looked.isError else json.loads(text_of(looked))
+    checks.check(any(isinstance(c, ImageContent) for c in looked.content) and looked.structuredContent is None
+                 and bool(seen.get("view")), f"agent_hand_look gives a picture and its view (got {text_of(looked)[:300]})")
+    step = {"do": "add", "kind": "BALL", "at": [128, 128], "size": 100, "name": "HandBall"}
+    done = await session.call_tool("agent_hand_do", {"view": seen.get("view"), "steps": [step]})
+    told = {} if done.isError else json.loads(text_of(done))
+    checks.check(any(isinstance(c, ImageContent) for c in done.content) and told.get("steps", [{}])[0].get("made") == "HandBall",
+                 f"agent_hand_do adds a ball at a pixel and shows it (got {text_of(done)[:300]})")
+    refused = await session.call_tool("agent_hand_do", {"view": seen.get("view"), "steps": [
+        {"do": "add", "kind": "BALL", "at": [40, 40], "size": 20, "name": "HandLost"}, {"do": "sculp", "path": [[1, 1]]}]})
+    names = result_of(json_of(await session.call_tool("execute_blender_code", {
+        "code": "import bpy\nresult = {'names': [o.name for o in bpy.data.objects]}"}))).get("names", [])
+    checks.check(refused.isError and "sculpt" in text_of(refused) and "HandLost" not in names and "HandBall" in names,
+                 f"a wrong step is named and nothing of its call stays (got {text_of(refused)[:300]}, {names})")
+    undone = json_of(await session.call_tool("agent_hand_undo", {}))
+    names = result_of(json_of(await session.call_tool("execute_blender_code", {
+        "code": "import bpy\nresult = {'names': [o.name for o in bpy.data.objects]}"}))).get("names", [])
+    checks.check("HandBall" not in names, f"agent_hand_undo takes the ball back (got {json.dumps(undone)[:300]}, {names})")
+
+
 async def run_session(port: int, checks: Checks, labels: str, critic: str) -> None:
     async with stdio_client(server_params(port, BLENDER_AGENT_LABELS=labels, BLENDER_AGENT_CRITIC_PORT=critic)) \
             as (read, write), \
@@ -299,8 +325,14 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_generate_cancel", "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
-                     "agent_furnish", "agent_light", "agent_shots", "agent_take_shot"):
+                     "agent_furnish", "agent_light", "agent_shots", "agent_take_shot",
+                     "agent_hand_look", "agent_hand_do", "agent_hand_undo", "agent_hand_guide"):
             checks.check(name in tools, f"tool {name} registered")
+        # What OpenAI's clients take: Codex shortens larger schemas, and passes structured results on
+        # without the pictures beside them.
+        unfit = [name for name, tool in tools.items() if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name)
+                 or len(json.dumps(tool.inputSchema, separators=(",", ":"))) > 5000]
+        checks.check(not unfit, f"every tool's name and schema suit OpenAI's clients (got {unfit})")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
 
@@ -465,6 +497,9 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         render_size = struct.unpack(">II", base64.b64decode(render_images[0].data)[16:24]) if render_images else None
         checks.check(not rendered.isError and render_size == (48, 48) and json.loads(text_of(rendered)).get("device") == "CPU",
                      f"agent_render draws the cube in Cycles (got {render_size}, {text_of(rendered)[:300]})")
+        await check_hand(session, checks)
+        checks.check(all(answer.structuredContent is None for answer in (snap, pointed, rendered)),
+                     "answers with a picture carry no structured result, for which Codex would drop the picture")
         placed = json_of(await session.call_tool("agent_contact", {"objects": ["RunPlane"]}))
         checks.check(placed.get("floating", [{}])[0].get("objects") == ["RunPlane"],
                      f"agent_contact finds the plane floating (got {json.dumps(placed)[:300]})")

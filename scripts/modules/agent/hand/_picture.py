@@ -1,0 +1,349 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+The pictures ``agent.hand`` shows: a view shaded so that its forms can be read, with the pixel numbers a
+model needs to point at it. Everything is drawn from the visibility buffer, on the CPU.
+"""
+
+from __future__ import annotations
+
+__all__ = ("MODES", "Paints", "base_socket", "disc", "draw", "encoded", "lay_over", "line", "outline_of", "paints_of",
+           "rulers", "skin")
+
+import itertools
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any, cast
+
+import bpy
+import numpy as np
+import numpy.typing as npt
+
+from .. import image
+from .._eye import Sight, by_part
+from ._pixels import read_part
+
+Floats = npt.NDArray[np.float64]
+Bools = npt.NDArray[np.bool_]
+Picture = npt.NDArray[np.float32]
+
+#: What ``look`` can draw: CLAY (form alone), COLOUR (the materials' own colours, softly lit), FLAT (the
+#: colours alone, as painted), TOON (as ``agent.toon`` shades), NORMAL, SILHOUETTE.
+MODES = ("CLAY", "COLOUR", "FLAT", "TOON", "NORMAL", "SILHOUETTE")
+
+BACKGROUND = (0.23, 0.24, 0.26)
+_PLAIN = np.array((0.8, 0.8, 0.8))
+
+
+# -- Colours of materials -------------------------------------------------------------------------
+
+
+@dataclass(eq=False)
+class Paints:
+    """Where the base colour of a material comes from."""
+
+    colour: Floats = field(default_factory=_PLAIN.copy)  # as displayed (sRGB)
+    image: bpy.types.Image | None = None
+    uv_map: str | None = None
+    attribute: str | None = None
+
+
+def encoded(linear: npt.ArrayLike) -> Floats:
+    """Linear colours as displayed (sRGB)."""
+    x = np.clip(np.asarray(linear, dtype=np.float64), 0.0, 1.0)
+    return np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.power(x, 1.0 / 2.4) - 0.055)
+
+
+def _behind(socket: Any, deep: int = 0) -> Any:
+    """The first node that gives a colour of its own behind a socket: an image, an attribute or a plain colour."""
+    if deep > 8 or not socket.is_linked:
+        return None
+    node = socket.links[0].from_node
+    if node.type in {'TEX_IMAGE', 'ATTRIBUTE', 'VERTEX_COLOR', 'RGB'}:
+        return node
+    ways = [entry for entry in node.inputs if entry.is_linked and entry.type in {'RGBA', 'VALUE', 'VECTOR'}]
+    ways.sort(key=lambda entry: entry.type != 'RGBA')
+    for entry in ways:
+        found = _behind(entry, deep + 1)
+        if found is not None:
+            return found
+    return None
+
+
+def base_socket(material: bpy.types.Material) -> Any:
+    """The socket a material's base colour goes into, if it has one that can be told."""
+    tree = material.node_tree
+    if tree is None:
+        return None
+    shaders = [node for node in tree.nodes if node.inputs.get("Base Color") is not None]
+    return shaders[0].inputs["Base Color"] if shaders else next(
+        (node.inputs["Color"] for node in tree.nodes if node.type in {'EMISSION', 'BSDF_DIFFUSE'}), None)
+
+
+def paints_of(material: bpy.types.Material | None) -> Paints:
+    """Where a material's base colour comes from, as far as can be told without rendering it."""
+    if material is None:
+        return Paints()
+    fallback = Paints(encoded(material.diffuse_color[:3]))
+    base = base_socket(material)
+    if base is None:
+        return fallback
+    if not base.is_linked:
+        return Paints(encoded(base.default_value[:3]))
+    node = _behind(base)
+    if node is None:
+        return fallback
+    if node.type == 'RGB':
+        return Paints(encoded(node.outputs[0].default_value[:3]))
+    if node.type == 'TEX_IMAGE':
+        way = node.inputs["Vector"]
+        source = way.links[0].from_node if way.is_linked else None
+        uv = source.uv_map if source is not None and source.type == 'UVMAP' and source.uv_map else None
+        return Paints(image=node.image, uv_map=uv) if node.image is not None else fallback
+    name = node.attribute_name if node.type == 'ATTRIBUTE' else node.layer_name
+    return Paints(attribute=name)
+
+
+@dataclass(eq=False)
+class _Skin:
+    """What a mesh's colours are looked up by."""
+
+    paints: list[Paints]
+    corners: npt.NDArray[np.int32]  # T x 3
+    uvs: dict[str, npt.NDArray[np.float32]]
+    attributes: dict[str, tuple[str, npt.NDArray[np.float32]]]
+
+
+def skin(mesh: bpy.types.Mesh) -> _Skin:
+    """Read what colours a mesh (``_eye.see``'s ``extra``)."""
+    paints = [paints_of(material) for material in mesh.materials] or [Paints()]
+    corners = np.empty(3 * len(mesh.loop_triangles), dtype=np.int32)
+    uvs: dict[str, npt.NDArray[np.float32]] = {}
+    attributes: dict[str, tuple[str, npt.NDArray[np.float32]]] = {}
+    if len(corners) and any(entry.image is not None or entry.attribute is not None for entry in paints):
+        mesh.loop_triangles.foreach_get("loops", corners)
+    default = next((layer.name for layer in mesh.uv_layers if layer.active_render), None)
+    for entry in paints:
+        if entry.image is not None:
+            entry.uv_map = entry.uv_map if entry.uv_map and mesh.uv_layers.get(entry.uv_map) is not None else default
+            layer = None if entry.uv_map is None else mesh.uv_layers.get(entry.uv_map)
+            if layer is not None and layer.name not in uvs:
+                out = np.empty(2 * len(mesh.loops), dtype=np.float32)
+                layer.uv.foreach_get("vector", out)
+                uvs[layer.name] = out.reshape(-1, 2)
+        elif entry.attribute is not None and entry.attribute not in attributes:
+            found = cast(Any, mesh.color_attributes.get(entry.attribute) if entry.attribute else mesh.color_attributes.active_color)
+            if found is not None:
+                out = np.empty(4 * len(found.data), dtype=np.float32)
+                found.data.foreach_get("color_srgb", out)
+                attributes[entry.attribute] = (found.domain, out.reshape(-1, 4))
+    return _Skin(paints, corners.reshape(-1, 3), uvs, attributes)
+
+
+def _texels(source: bpy.types.Image, uv: Floats) -> Floats | None:
+    """An image's colours at places, as displayed. Only the part of it that they take up is read."""
+    wide, tall = source.size
+    if wide * tall == 0:
+        return None
+    x, y = np.floor(uv[:, 0] * wide).astype(np.int64) % wide, np.floor(uv[:, 1] * tall).astype(np.int64) % tall
+    left, low = int(x.min()), int(y.min())
+    pixels = read_part(source, left, low, int(x.max()) + 1 - left, int(y.max()) + 1 - low)[y - low, x - left]
+    pixels = np.repeat(pixels[:, :1], 3, axis=1) if pixels.shape[1] < 3 else pixels[:, :3]
+    if pixels.dtype == np.uint8:
+        return pixels / 255.0
+    out = pixels.astype(np.float64)
+    return out if getattr(source.colorspace_settings, "name", "") == 'sRGB' else encoded(out)
+
+
+def _colours(sight: Sight, rows: Any, columns: Any, part: Any, face: Any) -> Floats:
+    """The base colour at pixels that show something, as displayed."""
+    out = np.tile(_PLAIN, (len(rows), 1))
+    for k, here in by_part(part):
+        table = sight.table(k)
+        own = cast(_Skin, table.extra)
+        slot = np.clip(table.materials[face[here]], 0, len(own.paints) - 1)
+        b = sight.weights[rows[here], columns[here]].astype(np.float64)
+        weights = np.column_stack([1.0 - b[:, 0] - b[:, 1], b])
+        triangle = sight.triangle[rows[here], columns[here]]
+        for index in np.unique(slot).tolist():
+            paint, at = own.paints[index], slot == index
+            colour: Any = paint.colour
+            if paint.image is not None and paint.uv_map in own.uvs:
+                uv = np.einsum("nk,nkj->nj", weights[at], own.uvs[paint.uv_map][own.corners[triangle[at]]])
+                found = _texels(paint.image, uv)
+                colour = paint.colour if found is None else found
+            elif paint.attribute in own.attributes:
+                domain, values = own.attributes[paint.attribute]
+                index_of = own.corners[triangle[at]] if domain == 'CORNER' else table.verts[triangle[at]]
+                colour = np.einsum("nk,nkj->nj", weights[at], values[index_of][..., :3])
+            out[here[at]] = colour
+    return np.clip(out, 0.0, 1.0)
+
+
+# -- Shading --------------------------------------------------------------------------------------
+
+
+def blurred(values: Floats, reach: int) -> Floats:
+    """The mean of a square of pixels round each."""
+    for axis in (0, 1):
+        moved = np.moveaxis(values, axis, 0)
+        padded = np.concatenate([np.repeat(moved[:1], reach + 1, axis=0), moved, np.repeat(moved[-1:], reach, axis=0)])
+        total = np.cumsum(padded, axis=0)
+        values = np.moveaxis((total[2 * reach + 1:] - total[:-2 * reach - 1]) / (2 * reach + 1), 0, axis)
+    return values
+
+
+def _hollows(sight: Sight, covered: Bools, pixel: float) -> Floats:
+    """How far each pixel lies behind what is round it, 0 to 1: folds and joints darken, as in soft light."""
+    depth = np.where(covered, sight.depth, 0.0)
+    count = covered.astype(np.float64)
+    dark = np.zeros(depth.shape)
+    size = max(depth.shape)
+    for reach in (max(2, size // 160), max(4, size // 48)):
+        near = blurred(count, reach)
+        mean = blurred(depth, reach) / np.maximum(near, 1e-9)
+        behind = (depth - mean) / (pixel * reach)
+        dark += np.clip(behind, 0.0, 1.0) * np.clip(1.6 * near - 0.6, 0.0, 1.0)
+    return np.where(covered, np.clip(0.5 * dark, 0.0, 1.0), 0.0)
+
+
+def _edges(sight: Sight, covered: Bools, pixel: float) -> Bools:
+    """Where one thing ends in front of another."""
+    ids = sight.part
+    depth = np.where(covered, sight.depth, 1e30)
+    found = np.zeros(ids.shape, dtype=np.bool_)
+    for axis in (0, 1):
+        a, b = np.moveaxis(ids, axis, 0), np.moveaxis(depth, axis, 0)
+        jump = (a[1:] != a[:-1]) | (np.abs(b[1:] - b[:-1]) > 14.0 * pixel)
+        nearer = b[1:] < b[:-1]
+        out = np.moveaxis(found, axis, 0)
+        out[1:] |= jump & nearer
+        out[:-1] |= jump & ~nearer
+    return found & covered
+
+
+def _wires(sight: Sight, faces: npt.NDArray[np.int32]) -> Bools:
+    """The borders between faces."""
+    found = np.zeros(faces.shape, dtype=np.bool_)
+    found[:, 1:] |= (faces[:, 1:] != faces[:, :-1]) & (sight.part[:, 1:] == sight.part[:, :-1])
+    found[1:] |= (faces[1:] != faces[:-1]) & (sight.part[1:] == sight.part[:-1])
+    return found & (sight.part >= 0)
+
+
+def draw(sight: Sight, mode: str, *, wire: bool, light: Sequence[float] | None = None) -> Picture:
+    """The view as a picture, top row first (all modes but TOON, which ``agent.toon`` draws)."""
+    view = sight.view
+    top = np.empty((view.height, view.width, 4), dtype=np.float32)
+    top[...] = (*BACKGROUND, 1.0)
+    covered = sight.part >= 0
+    if not covered.any():
+        return top
+    rows, columns = np.nonzero(covered)
+    part, face, _places, normals = sight.at(rows, columns)
+    pixel = view.pixel_size(float(np.median(sight.depth[covered])))
+    turn = view.view_to_world[:3, :3]
+    facing = np.where(np.einsum("nk,k->n", normals, turn[:, 2])[:, None] < -0.2, -normals, normals)
+    if mode == "SILHOUETTE":
+        top[rows, columns, :3] = 1.0
+        return top
+    if mode == "NORMAL":
+        top[rows, columns, :3] = np.clip(0.5 + 0.5 * (facing @ turn), 0.0, 1.0)
+        return top
+    colours = np.full((len(rows), 3), 0.72) if mode == "CLAY" else _colours(sight, rows, columns, part, face)
+    if mode != "FLAT":
+        main = turn @ np.array((-0.45, 0.6, 0.66)) if light is None else np.asarray(light, dtype=np.float64)
+        main = main / np.linalg.norm(main)
+        wrap = np.clip(0.5 + 0.5 * (facing @ main), 0.0, 1.0)
+        sky = np.clip(0.5 + 0.5 * facing[:, 2], 0.0, 1.0)
+        # Clay is lit to show its form; colours are to be seen, so their shadows are light.
+        shade = 0.2 + 0.62 * wrap ** 1.7 + 0.22 * sky if mode == "CLAY" else 0.42 + 0.5 * wrap ** 1.5 + 0.13 * sky
+        shade *= 1.0 - 0.55 * _hollows(sight, covered, pixel)[rows, columns]
+        colours = colours * np.clip(shade, 0.0, 1.15)[:, None]
+    top[rows, columns, :3] = np.clip(colours, 0.0, 1.0)
+    if mode != "FLAT":
+        top[_edges(sight, covered, pixel), :3] *= 0.4
+    if wire:
+        faces = np.full(covered.shape, -1, dtype=np.int32)
+        faces[rows, columns] = face
+        lines = _wires(sight, faces)
+        if lines.sum() < 0.45 * covered.sum():  # closer together than that they hide the form
+            top[lines, :3] = 0.55 * top[lines, :3] + 0.45 * np.array((0.05, 0.12, 0.3), dtype=np.float32)
+    return top
+
+
+# -- Numbers and marks ----------------------------------------------------------------------------
+
+
+def line(top: Picture, points: Floats, width: float, colour: Sequence[float], opacity: float = 1.0) -> None:
+    """Draw a line through pixels (x, y) on a picture, in place."""
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    points = points[np.isfinite(points).all(axis=1)]
+    if not len(points):
+        return
+    pieces = [points[:1]]
+    for a, b in itertools.pairwise(points):
+        steps = min(math.ceil(float(np.linalg.norm(b - a)) / max(0.35 * width, 0.7)), 4096)
+        pieces.append(a + (b - a) * (np.arange(1, steps + 1) / max(steps, 1))[:, None])
+    disc(top, np.concatenate(pieces), width, colour, opacity)
+
+
+def disc(top: Picture, spots: Floats, width: float, colour: Sequence[float], opacity: float = 1.0) -> None:
+    """Draw round dots on a picture, in place."""
+    reach = np.arange(-math.ceil(0.5 * width), math.ceil(0.5 * width) + 1)
+    x, y = (axis.ravel() for axis in np.meshgrid(reach, reach))
+    dot = np.column_stack([x, y])[x * x + y * y <= 0.25 * width * width + 0.3]
+    every = (np.floor(np.asarray(spots)).astype(np.int64)[:, None] + dot[None]).reshape(-1, 2)
+    within = (every >= 0).all(axis=1) & (every[:, 0] < top.shape[1]) & (every[:, 1] < top.shape[0])
+    every = np.unique(every[within], axis=0)
+    mixed = (1.0 - opacity) * top[every[:, 1], every[:, 0], :3] + opacity * np.asarray(colour[:3])
+    top[every[:, 1], every[:, 0], :3] = mixed.astype(np.float32)
+
+
+def rulers(top: Picture, *, every: int = 100) -> Picture:
+    """Pixel numbers along the top and left, and a small cross where their lines meet."""
+    height, width = top.shape[:2]
+    light, dark = np.array((1.0, 0.86, 0.35), dtype=np.float32), np.array((0.05, 0.05, 0.06), dtype=np.float32)
+    band = 15
+    top[:band, :, :3] = 0.25 * top[:band, :, :3] + 0.75 * dark
+    top[:, :band + 13, :3] = 0.25 * top[:, :band + 13, :3] + 0.75 * dark
+    for x in range(0, width, every // 10):
+        top[:(6 if x % every else band), x, :3] = light
+    for y in range(0, height, every // 10):
+        top[y, :(6 if y % every else band), :3] = light
+    for y in range(every, height, every):
+        for x in range(every, width, every):
+            for shade, reach in ((dark, 5), (light, 4)):
+                span = 1 if shade is dark else 0
+                rows, columns = slice(max(y - span, 0), y + span + 1), slice(max(x - reach, 0), x + reach + 1)
+                top[rows, columns, :3] = 0.55 * top[rows, columns, :3] + 0.45 * shade
+                rows, columns = slice(max(y - reach, 0), y + reach + 1), slice(max(x - span, 0), x + span + 1)
+                top[rows, columns, :3] = 0.55 * top[rows, columns, :3] + 0.45 * shade
+    for x in range(every, width - 12, every):
+        top = image.text(top, str(x), (x + 3, 0), origin="TOP", size_px=11, color=(*light.tolist(), 1.0))
+    for y in range(every, height - 12, every):
+        top = image.text(top, str(y), (2, y + 1), origin="TOP", size_px=11, color=(*light.tolist(), 1.0))
+    return top
+
+
+def outline_of(mask: Bools) -> Floats:
+    """The border pixels of a mask, as (x, y)."""
+    inner = mask.copy()
+    inner[1:] &= mask[:-1]
+    inner[:-1] &= mask[1:]
+    inner[:, 1:] &= mask[:, :-1]
+    inner[:, :-1] &= mask[:, 1:]
+    rows, columns = np.nonzero(mask & ~inner)
+    return np.column_stack([columns, rows]).astype(np.float64)
+
+
+def lay_over(top: Picture, other: Picture, opacity: float) -> Picture:
+    """A picture laid over another of the same size, its see-through parts left out."""
+    cover = opacity * other[..., 3:4]
+    out = top.copy()
+    out[..., :3] = (1.0 - cover) * top[..., :3] + cover * other[..., :3]
+    return out

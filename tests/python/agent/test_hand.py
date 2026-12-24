@@ -1,0 +1,624 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+# pyright: reportPrivateUsage=false, reportAttributeAccessIssue=false, reportOptionalMemberAccess=false
+# pyright: reportArgumentType=false
+
+"""
+``agent.hand``: a view's pixels mean the places they show, every step does what it says at the pixels it is
+given, a call that fails leaves nothing behind, and undo gives back exactly what was there.
+"""
+
+import math
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, override
+
+import _agent
+import bpy
+import numpy as np
+from agent import hand, image
+from agent.hand import _eyes
+
+SIZE = 400
+
+
+def empty() -> None:
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj)
+    for group in (bpy.data.meshes, bpy.data.materials, bpy.data.images):
+        for entry in list(group):
+            group.remove(entry)
+    hand.history.clear()
+    _eyes.forget()
+
+
+def ball(name: str = "Ball", at: tuple[float, float, float] = (0.0, 0.0, 0.0), radius: float = 1.0) -> bpy.types.Object:
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=32, radius=radius, location=at)
+    obj = bpy.context.object
+    obj.name = name
+    return obj
+
+
+def plane(name: str = "Ground", size: float = 20.0, cuts: int = 80) -> bpy.types.Object:
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=cuts, y_subdivisions=cuts, size=size)
+    obj = bpy.context.object
+    obj.name = name
+    return obj
+
+
+def places(obj: bpy.types.Object) -> Any:
+    """The vertices in the world."""
+    mesh = obj.data
+    flat = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.vertices.foreach_get("co", flat)
+    matrix = np.array(obj.matrix_world)
+    return flat.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]
+
+
+def state() -> dict[str, Any]:
+    """Everything of the file that a step may change."""
+    return {
+        "objects": {obj.name: (tuple(round(v, 6) for row in obj.matrix_world for v in row), [m.type for m in obj.modifiers],
+                               [s.material.name if s.material else None for s in obj.material_slots])
+                    for obj in bpy.data.objects},
+        "meshes": {mesh.name: _agent.attribute_hashes(mesh) for mesh in bpy.data.meshes if mesh.users},
+        "images": {entry.name: hash(np.array(entry.pixels).tobytes()) for entry in bpy.data.images if entry.source == 'GENERATED'}}
+
+
+def shown(told: dict[str, Any]) -> Any:
+    """The picture of an answer, rows from the top."""
+    return image.read(told["picture"], origin="TOP")
+
+
+class Case(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        empty()
+
+    def do(self, *steps: dict[str, Any], **options: Any) -> dict[str, Any]:
+        options.setdefault("draw", False)
+        return hand.do(list(steps), **options)
+
+    def canvas(self, across: float = 4.0, view: str = "front", at: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> str:
+        return str(hand.look(view=view, at=at, across=across, size=SIZE)["view"])
+
+
+class Looking(Case):
+    def test_pixels_are_places(self) -> None:
+        """A pixel of a front view is as many metres from the middle as the picture's scale says."""
+        _ = ball(at=(0.5, 0.0, 0.25), radius=0.25)
+        told = hand.look(view="front", at=(0, 0, 0), across=2.0, size=SIZE)
+        self.assertAlmostEqual(told["metres_across"], 2.0, places=2)
+        self.assertEqual([entry["name"] for entry in told["shows"]], ["Ball"])
+        left, top, right, bottom = told["shows"][0]["box"]
+        scale = SIZE / 2.0
+        for got, wanted in ((left, SIZE / 2 + 0.25 * scale), (right, SIZE / 2 + 0.75 * scale), (top, SIZE / 2 - 0.5 * scale), (bottom, SIZE / 2)):
+            self.assertLessEqual(abs(got - wanted), 2.0, told["shows"])
+
+    def test_modes_draw(self) -> None:
+        obj = ball()
+        obj.data.materials.append(bpy.data.materials.new("Red"))
+        obj.data.materials[0].node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (1.0, 0.0, 0.0, 1.0)
+        for mode in ("COLOUR", "CLAY", "FLAT", "TOON", "NORMAL", "SILHOUETTE"):
+            with self.subTest(mode=mode):
+                pixels = shown(hand.look(view="front", size=SIZE, mode=mode, grid=False))
+                middle, corner = pixels[SIZE // 2, SIZE // 2, :3], pixels[5, 5, :3]
+                self.assertGreater(float(np.abs(middle - corner).max()), 0.1)
+        flat = shown(hand.look(view="front", size=SIZE, mode="FLAT", grid=False))
+        np.testing.assert_allclose(flat[SIZE // 2, SIZE // 2, :3], (1.0, 0.0, 0.0), atol=0.02)
+
+    def test_only_named_things_show(self) -> None:
+        _ = ball("A"), ball("B", at=(3, 0, 0))
+        self.assertEqual([entry["name"] for entry in hand.look("A", "front")["shows"]], ["A"])
+
+    def test_closer_look_keeps_the_place(self) -> None:
+        """A point's pixel in a view and in a closer look at part of it stand for the same place."""
+        _ = ball()
+        wide = hand.look(view="front", size=SIZE)
+        near = hand.look(view=wide["view"], box=(50, 100, 150, 200), size=SIZE)
+        a, b = _eyes.held(wide["view"]).view, _eyes.held(near["view"]).view
+        place = _eyes.place_at(a, np.array([[100.0, 150.0]]), _eyes.held(wide["view"]).focus_depth)
+        np.testing.assert_allclose(b.project(place)[0][0], (SIZE / 2, SIZE / 2), atol=0.6)
+
+    def test_perspective(self) -> None:
+        _ = ball()
+        told = hand.look(stand=(0, -6, 0), toward="Ball", size=(640, 360))
+        self.assertEqual(told["size"], [640, 360])
+        left, top, right, bottom = told["shows"][0]["box"]
+        self.assertLess(abs(0.5 * (left + right) - 320), 3)
+        self.assertLess(abs(0.5 * (top + bottom) - 180), 3)
+
+    def test_empty_canvas(self) -> None:
+        told = hand.look(view="front", at=(0, 0, 0), across=2.0, size=SIZE)
+        self.assertEqual(told["shows"], [])
+        self.assertIn("empty canvas", " ".join(told["notes"]))
+
+    def test_wrong_words_are_named(self) -> None:
+        _ = ball()
+        with self.assertRaisesRegex(ValueError, "CLAY"):
+            _ = hand.look(mode="CLAI")
+        with self.assertRaisesRegex(ValueError, "Ball"):
+            _ = hand.look("Bal")
+        with self.assertRaisesRegex(ValueError, "v99"):
+            _ = hand.do([{"do": "add", "kind": "BALL"}], view="v99")
+
+    def test_looking_changes_nothing(self) -> None:
+        _ = ball()
+        before = state()
+        for mode in ("COLOUR", "TOON"):
+            _ = hand.look(mode=mode, wire=True)
+        self.assertEqual(state(), before)
+
+
+class Reference(Case):
+    def picture(self, radius: float, folder: str) -> str:
+        """A dark disc on white, in the middle."""
+        rows, columns = np.mgrid[0:SIZE, 0:SIZE]
+        pixels = np.ones((SIZE, SIZE, 4), dtype=np.float32)
+        pixels[np.hypot(columns + 0.5 - SIZE / 2, rows + 0.5 - SIZE / 2) < radius, :3] = 0.1
+        path = str(Path(folder) / "disc.png")
+        _ = image.write(path, pixels, origin="TOP")
+        return path
+
+    def test_gap_to_a_reference(self) -> None:
+        """A ball 100 pixels in radius against a drawn disc of 120: the outlines are 20 pixels apart."""
+        _ = ball()
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.picture(120.0, folder)
+            for how in ("OVER", "OUTLINE", "BESIDE"):
+                told = hand.look(view="front", at=(0, 0, 0), across=4.0, size=SIZE, reference={"path": path, "how": how})
+                self.assertAlmostEqual(told["reference"]["mean_px"], 20.0, delta=2.5)
+                self.assertAlmostEqual(told["reference"]["overlap"], (100 / 120) ** 2, delta=0.03)
+            fitted = hand.look(view="front", at=(0, 0, 0), across=4.0, size=SIZE, reference={"path": path, "fit": "SUBJECT"})
+            self.assertGreater(fitted["reference"]["overlap"], 0.97)
+
+
+class Forming(Case):
+    def test_sculpt_builds_up_where_it_is_told(self) -> None:
+        obj = ball()
+        view = self.canvas()
+        before = places(obj)
+        told = self.do({"do": "sculpt", "path": [[180, 200], [220, 200]], "width": 60, "strength": 1.0, "brush": "DRAW"}, view=view)
+        moved = np.linalg.norm(places(obj) - before, axis=1)
+        touched = before[moved > 1e-5]
+        self.assertGreater(len(touched), 20)
+        self.assertLess(float(touched[:, 1].max()), 0.0)  # the front alone
+        self.assertLess(float(np.abs(touched[:, 2]).max()), 0.45)
+        self.assertLess(float((places(obj) - before)[moved.argmax(), 1]), 0.0)  # outwards, to the viewer
+        self.assertEqual(told["changed"], ["Ball"])
+
+    def test_sculpt_mirrors(self) -> None:
+        obj = ball()
+        view = self.canvas()
+        before = places(obj)
+        _ = self.do({"do": "sculpt", "path": [[260, 180]], "width": 40, "strength": 1.0, "brush": "DRAW", "mirror": "X"}, view=view)
+        moved = before[np.linalg.norm(places(obj) - before, axis=1) > 1e-4]
+        self.assertGreater(int((moved[:, 0] > 0.3).sum()), 3)
+        self.assertAlmostEqual(int((moved[:, 0] > 0).sum()), int((moved[:, 0] < 0).sum()), delta=2)
+
+    def test_move_pulls_to_the_pixel(self) -> None:
+        """What is taken hold of ends at the pixel it is pulled to; the far side stays."""
+        obj = ball()
+        view = self.canvas()
+        before = places(obj)
+        _ = self.do({"do": "move", "from": [200, 101], "to": [200, 61], "width": 120}, view=view)
+        after = places(obj)
+        self.assertAlmostEqual(float(after[:, 2].max()), 1.4, delta=0.06)
+        self.assertLess(float(np.abs(after - before)[before[:, 2] < 0.0].max()), 1e-5)
+
+    def test_outline_brings_the_edge_to_the_line(self) -> None:
+        """The right half of a ball's edge brought out to a circle 20 pixels larger."""
+        obj = ball()
+        view = self.canvas()
+        turns = np.linspace(-1.0, 1.0, 30)
+        line = [[200 + 120 * math.cos(t), 200 + 120 * math.sin(t)] for t in turns]
+        told = self.do({"do": "outline", "path": line, "width": 100}, view=view)["steps"][0]
+        self.assertGreater(told["off_before_px"], 15.0)
+        self.assertLess(told["off_after_px"], 3.0)
+        self.assertAlmostEqual(float(places(obj)[:, 0].max()), 1.2, delta=0.04)
+        self.assertAlmostEqual(float(places(obj)[:, 0].min()), -1.0, delta=0.02)
+
+    def test_detail(self) -> None:
+        obj = ball()
+        view = self.canvas()
+        many = len(obj.data.polygons)
+        _ = self.do({"do": "detail", "how": "SUBDIVIDE", "on": "Ball"}, view=view)
+        self.assertGreater(len(obj.data.polygons), 3.5 * many)
+        _ = self.do({"do": "detail", "how": "REMESH", "size": 8, "on": "Ball"}, view=view)
+        self.assertAlmostEqual(float(places(obj)[:, 2].max()), 1.0, delta=0.05)
+        before = len(obj.data.vertices)
+        _ = self.do({"do": "detail", "how": "LOCAL", "at": [200, 200], "width": 60, "size": 3}, view=view)
+        self.assertGreater(len(obj.data.vertices), before)
+
+
+class Making(Case):
+    def test_draw_follows_the_line(self) -> None:
+        """A limb of 40 pixels, 0.4 m, along a vertical line of 200."""
+        view = self.canvas()
+        told = self.do({"do": "draw", "path": [[200, 100], [200, 300]], "width": 40, "ends": "FLAT", "name": "Limb"}, view=view)["steps"][0]
+        self.assertEqual(told["made"], "Limb")
+        obj = bpy.data.objects["Limb"]
+        low, high = places(obj).min(axis=0), places(obj).max(axis=0)
+        np.testing.assert_allclose(high - low, (0.4, 0.4, 2.0), atol=0.03)
+        np.testing.assert_allclose(0.5 * (high + low), (0.0, 0.0, 0.0), atol=0.02)
+        uv = np.empty(2 * len(obj.data.loops), dtype=np.float32)
+        obj.data.uv_layers[0].uv.foreach_get("vector", uv)
+        self.assertGreaterEqual(float(uv.min()), 0.0)
+        self.assertLessEqual(float(uv.max()), 1.0)
+
+    def closed(self, name: str) -> None:
+        """Nothing open, and the faces look outwards."""
+        import bmesh
+        graph = bmesh.new()
+        graph.from_mesh(bpy.data.objects[name].data)
+        open_ = [edge for edge in graph.edges if len(edge.link_faces) != 2]
+        volume = graph.calc_volume(signed=True)
+        graph.free()
+        self.assertEqual(len(open_), 0, name)
+        self.assertGreater(volume, 0.0, name)
+
+    def test_solids_are_closed_and_face_out(self) -> None:
+        view = self.canvas()
+        square = [[120, 120], [280, 120], [280, 280], [120, 280]]
+        _ = self.do(
+            {"do": "draw", "path": [[60, 100], [100, 200], [60, 300]], "width": [20, 40, 6], "name": "Round"},
+            {"do": "draw", "path": [[60, 100], [100, 200], [60, 300]], "width": [20, 40, 2], "section": "LOCK", "ends": ["ROUND", "POINT"], "name": "Lock"},
+            {"do": "draw", "path": [[60, 100], [100, 200], [60, 300]], "width": 30, "section": "FLAT", "ends": "FLAT", "name": "Strap"},
+            {"do": "draw", "path": [[60, 100], [100, 200], [60, 300]], "width": [30, 2], "section": "BLADE", "ends": ["FLAT", "POINT"], "name": "Blade"},
+            {"do": "form", "outline": square, "name": "Pillow"},
+            {"do": "form", "outline": square, "profile": "FLAT", "thick": 20, "name": "Plate", "smooth": False},
+            {"do": "surface", "op": "RELAX", "on": "Pillow"},
+            {"do": "revolve", "profile": [[200, 100], [260, 160], [230, 300], [200, 300]], "name": "Vase"},
+            *({"do": "add", "kind": kind, "at": [200, 200], "size": 80, "name": kind.title()} for kind in ("BALL", "BOX", "CYLINDER", "CONE", "RING")),
+            view=view)
+        for name in ("Round", "Lock", "Strap", "Blade", "Pillow", "Plate", "Vase", "Ball", "Box", "Cylinder", "Cone", "Ring"):
+            with self.subTest(name=name):
+                self.closed(name)
+
+    def test_block_matches_both_outlines(self) -> None:
+        """An egg 2 m wide, 1 m deep and 2.4 m high, by its outlines from the front and the right."""
+        def oval(wide: float, high: float, x: float = 200.0) -> list[list[float]]:
+            return [[x + wide * math.cos(t), 200 + high * math.sin(t)] for t in np.linspace(0, 2 * math.pi, 32, endpoint=False)]
+
+        for name, side_from, at in (("Right", "right", 0.2), ("Left", "left", -0.2)):
+            front, side = self.canvas(), self.canvas(view=side_from)
+            _ = self.do({"do": "block", "outline": oval(100, 120), "side": oval(50, 120, 220.0), "side_view": side, "name": name}, view=front)
+            low, high = places(bpy.data.objects[name]).min(axis=0), places(bpy.data.objects[name]).max(axis=0)
+            np.testing.assert_allclose(high - low, (2.0, 1.0, 2.4), atol=0.05)
+            np.testing.assert_allclose(0.5 * (high + low), (0.0, at, 0.0), atol=0.02)
+            self.closed(name)
+        with self.assertRaisesRegex(ValueError, "square to each other"):
+            _ = self.do({"do": "block", "outline": oval(100, 120), "side": oval(50, 120), "side_view": self.canvas(view="back")}, view=self.canvas())
+
+    def test_what_is_named_is_not_hidden(self) -> None:
+        """A line laid onto a named thing follows it where something else is in front."""
+        _ = ball("Skull")
+        _ = ball("Cap", at=(0.0, -0.5, 0.6), radius=0.7)
+        _ = self.do({"do": "draw", "path": [[200, 130], [200, 270]], "width": 6, "onto": "Skull", "lift": 0, "name": "Lock"}, view=self.canvas())
+        away = np.linalg.norm(places(bpy.data.objects["Lock"]), axis=1)
+        self.assertLess(float(np.abs(away - 1.0).max()), 0.06)
+
+    def test_a_ribbon_faces_the_viewer(self) -> None:
+        view = self.canvas()
+        for way in ([[60, 100], [60, 300]], [[300, 300], [100, 200]]):
+            _ = self.do({"do": "draw", "path": way, "width": 30, "section": "RIBBON", "name": "Ribbon"}, view=view)
+            obj = bpy.context.object
+            for face in obj.data.polygons:
+                self.assertLess(face.normal.y, -0.9)
+
+    def test_form_fills_its_outline(self) -> None:
+        view = self.canvas()
+        outline = [[200 + 100 * math.cos(t), 200 + 60 * math.sin(t)] for t in np.linspace(0, 2 * math.pi, 40, endpoint=False)]
+        _ = self.do({"do": "form", "outline": outline, "thick": 80, "name": "Egg"}, view=view)
+        box = np.ptp(places(bpy.data.objects["Egg"]), axis=0)
+        np.testing.assert_allclose(box, (2.0, 0.8, 1.2), atol=0.06)
+
+    def test_add_rests_on_what_shows(self) -> None:
+        _ = plane()
+        view = str(hand.look(view="az0el30", at=(0, 0, 0), across=6.0, size=SIZE)["view"])
+        _ = self.do({"do": "add", "kind": "BOX", "at": [250, 220], "metres": 1.0, "rest": True, "name": "Crate"}, view=view)
+        self.assertAlmostEqual(float(places(bpy.data.objects["Crate"])[:, 2].min()), 0.0, places=3)
+
+    def test_mirror_makes_both_sides(self) -> None:
+        obj = ball("Head")
+        _ = obj
+        view = self.canvas()
+        _ = self.do({"do": "draw", "path": [[260, 130], [320, 60]], "width": [30, 4], "name": "Horn", "mirror": "X", "onto": "Head"}, view=view)
+        horn = places(bpy.data.objects["Horn"])
+        self.assertAlmostEqual(float(horn[:, 0].max()), -float(horn[:, 0].min()), places=3)
+        self.assertGreater(float(horn[:, 0].max()), 1.0)
+
+    def test_poly_and_weld(self) -> None:
+        view = self.canvas()
+        _ = self.do({"do": "poly", "points": [[100, 100], [200, 100], [200, 200], [100, 200]], "name": "Quad"}, view=view)
+        obj = bpy.data.objects["Quad"]
+        self.assertEqual((len(obj.data.vertices), len(obj.data.polygons)), (4, 1))
+        _ = self.do({"do": "poly", "points": [[200, 100], [300, 100], [300, 200], [200, 200]], "on": "Quad"}, view=view)
+        self.assertEqual((len(obj.data.vertices), len(obj.data.polygons)), (6, 2))
+
+    def test_ridge_meets_its_skyline(self) -> None:
+        ground = plane(size=60.0, cuts=200)
+        told = hand.look(stand=(0, -20, 4), toward=(0, 0, 3), size=(640, 360))
+        view = _eyes.held(told["view"]).view
+        line = [[80, 190], [250, 120], [400, 150], [560, 190]]
+        _ = self.do({"do": "ridge", "skyline": line, "away": 25, "rough": 0.0, "on": "Ground"}, view=told["view"])
+        spots, _depths = view.project(places(ground))
+        near = np.abs(spots[:, 0] - 250) < 4
+        self.assertAlmostEqual(float(spots[near, 1].min()), 120.0, delta=8.0)
+
+
+class Faces(Case):
+    def test_extrude_what_is_pointed_at(self) -> None:
+        bpy.ops.mesh.primitive_cube_add(size=1.0)
+        view = self.canvas()
+        _ = self.do({"do": "faces", "op": "EXTRUDE", "at": [[200, 200]], "by": 50, "on": "Cube"}, view=view)
+        obj = bpy.data.objects["Cube"]
+        self.assertAlmostEqual(float(places(obj)[:, 1].min()), -1.0, places=2)
+        self.assertEqual(len(obj.data.polygons), 10)
+
+    def test_edges_and_slice(self) -> None:
+        bpy.ops.mesh.primitive_cube_add(size=2.0)
+        view = self.canvas()
+        obj = bpy.data.objects["Cube"]
+        _ = self.do({"do": "edges", "op": "BEVEL", "sharp": 30, "by": 10, "pieces": 2, "on": "Cube"}, view=view)
+        self.assertGreater(len(obj.data.polygons), 40)
+        _ = self.do({"do": "slice", "path": [[200, 10], [200, 390]], "keep": "LEFT", "close": True, "on": "Cube"}, view=view)
+        across = places(obj)[:, 0]
+        self.assertTrue(abs(float(across.max())) < 1e-3 or abs(float(across.min())) < 1e-3, (across.min(), across.max()))
+
+    def test_whole_things(self) -> None:
+        _ = ball("A"), ball("B", at=(0.8, 0, 0))
+        view = self.canvas()
+        obj = bpy.data.objects["A"]
+        _ = self.do({"do": "merge", "op": "FUSE", "on": "A", "with": ["B"], "cell": 6}, view=view)
+        self.assertNotIn("B", bpy.data.objects)
+        self.assertAlmostEqual(float(places(obj)[:, 0].max()), 1.8, delta=0.06)
+        told = self.do({"do": "surface", "op": "SUBSURF", "on": "A", "levels": 1}, {"do": "surface", "op": "APPLY", "on": "A"}, view=view)
+        self.assertGreater(told["steps"][1]["faces"], told["steps"][0]["faces"])
+        self.assertEqual(len(obj.modifiers), 0)
+
+
+class Painting(Case):
+    def test_mirrored_paint(self) -> None:
+        """A stroke is on both sides, and one across the middle goes on once."""
+        for into in ("TEXTURE", "VERTICES"):
+            with self.subTest(into=into):
+                empty()
+                _ = ball()
+                view = self.canvas()
+                _ = self.do({"do": "paint", "all": True, "colour": "#ffffff", "into": into},
+                            {"do": "paint", "path": [[250, 170], [260, 190]], "width": 24, "colour": "#ff0000"},
+                            {"do": "paint", "area": [[180, 230], [220, 230], [220, 260], [180, 260]], "colour": "#000000", "opacity": 0.5},
+                            on="Ball", mirror="X", view=view)
+                pixels = shown(hand.look(view=view, mode="FLAT", grid=False))
+                np.testing.assert_allclose(pixels[180, 255, :3], (1, 0, 0), atol=0.1)
+                np.testing.assert_allclose(pixels[180, 145, :3], (1, 0, 0), atol=0.1)
+                np.testing.assert_allclose(pixels[245, 200, :3], (0.5, 0.5, 0.5), atol=0.1)
+
+    def test_a_width_for_each_pixel(self) -> None:
+        _ = ball()
+        view = self.canvas()
+        _ = self.do({"do": "paint", "all": True, "colour": "#ffffff"},
+                    {"do": "paint", "path": [[150, 200], [170, 200], [250, 200]], "width": [4, 40, 4], "hardness": 1.0, "colour": "#000000"}, on="Ball", view=view)
+        dark = (shown(hand.look(view=view, mode="FLAT", grid=False))[..., :3].max(axis=2) < 0.2).sum(axis=0)
+        self.assertGreater(int(dark[170]), 32)
+        self.assertLess(int(dark[215]), 28)
+
+    def colour_at(self, view: str, x: int, y: int) -> Any:
+        return shown(hand.look(view=view, mode="FLAT", grid=False))[y, x, :3]
+
+    def test_stroke_lands_on_its_pixels(self) -> None:
+        for into in ("TEXTURE", "VERTICES"):
+            with self.subTest(into=into):
+                empty()
+                obj = ball()
+                if into == "VERTICES":
+                    self.dense(obj)
+                view = self.canvas()
+                told = self.do({"do": "paint", "path": [[150, 200], [250, 200]], "width": 30, "colour": "#2060c0", "hardness": 1.0,
+                                "into": into}, view=view)["steps"][0]
+                self.assertEqual(told["into"], {"TEXTURE": "Ball_paint", "VERTICES": "Paint"}[into])
+                np.testing.assert_allclose(self.colour_at(view, 200, 200), (0x20 / 255, 0x60 / 255, 0xc0 / 255), atol=0.03)
+                self.assertGreater(float(np.abs(self.colour_at(view, 200, 240) - (0x20 / 255, 0x60 / 255, 0xc0 / 255)).max()), 0.2)
+
+    def dense(self, obj: bpy.types.Object) -> None:
+        modifier = obj.modifiers.new("S", 'SUBSURF')
+        modifier.levels = 2
+        with bpy.context.temp_override(object=obj, active_object=obj):
+            bpy.ops.object.modifier_apply(modifier="S")
+
+    def test_only_what_shows_is_painted(self) -> None:
+        """The back of a ball keeps its colour under a stroke over the front, unless it is asked for."""
+        _ = ball()
+        view = self.canvas()
+        back = str(hand.look(view="back", at=(0, 0, 0), across=4.0, size=SIZE)["view"])
+        clean = self.colour_at(back, 200, 200)
+        _ = self.do({"do": "paint", "path": [[200, 200]], "width": 60, "colour": "#ff0000", "hardness": 1.0}, view=view)
+        np.testing.assert_allclose(self.colour_at(back, 200, 200), clean, atol=0.01)
+        _ = self.do({"do": "paint", "path": [[200, 200]], "width": 60, "colour": "#ff0000", "hardness": 1.0, "through": True}, view=view)
+        np.testing.assert_allclose(self.colour_at(back, 200, 200), (1.0, 0.0, 0.0), atol=0.03)
+
+    def test_area_and_gradient(self) -> None:
+        _ = ball()
+        view = self.canvas()
+        _ = self.do({"do": "gradient", "from": [200, 110], "to": [200, 290], "colours": ["#ffffff", "#000000"], "on": "Ball"}, view=view)
+        top, middle, low = (float(self.colour_at(view, 200, y).mean()) for y in (120, 200, 280))
+        self.assertGreater(top, middle + 0.2)
+        self.assertGreater(middle, low + 0.2)
+        _ = self.do({"do": "paint", "area": [[180, 180], [220, 180], [220, 220], [180, 220]], "colour": "#00ff00"}, view=view)
+        np.testing.assert_allclose(self.colour_at(view, 200, 200), (0.0, 1.0, 0.0), atol=0.03)
+        self.assertLess(float(self.colour_at(view, 150, 200)[1]), 0.9)
+
+    def test_another_things_material_is_left_alone(self) -> None:
+        """Painting one of two things that share a material gives the painted one its own."""
+        a, b = ball("A", at=(-1.0, 0, 0), radius=0.5), ball("B", at=(1.0, 0, 0), radius=0.5)
+        shared = bpy.data.materials.new("Shared")
+        a.data.materials.append(shared)
+        b.data.materials.append(shared)
+        view = self.canvas()
+        clean = self.colour_at(view, 300, 200)
+        _ = self.do({"do": "paint", "all": True, "colour": "#ff0000", "on": "A"}, view=view)
+        np.testing.assert_allclose(self.colour_at(view, 100, 200), (1.0, 0.0, 0.0), atol=0.03)
+        np.testing.assert_allclose(self.colour_at(view, 300, 200), clean, atol=0.01)
+
+    def test_paint_is_saved_with_the_file(self) -> None:
+        _ = ball()
+        view = self.canvas()
+        _ = self.do({"do": "paint", "all": True, "colour": "#ff0000", "into": "TEXTURE", "on": "Ball"}, view=view)
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "painted.blend")
+            _ = bpy.ops.wm.save_as_mainfile(filepath=path)
+            _ = bpy.ops.wm.open_mainfile(filepath=path)
+            view = self.canvas()
+            np.testing.assert_allclose(self.colour_at(view, 200, 200), (1.0, 0.0, 0.0), atol=0.03)
+
+
+class Placing(Case):
+    def test_place(self) -> None:
+        _ = ball("A", radius=0.2)
+        view = self.canvas()
+        _ = self.do({"do": "place", "on": "A", "to": [300, 100]}, view=view)
+        np.testing.assert_allclose(bpy.data.objects["A"].matrix_world.translation[:], (1.0, 0.0, 1.0), atol=0.02)
+        told = self.do({"do": "place", "on": "A", "metres": [0, 0, -1], "copy": True, "name": "Twin"}, view=view)
+        np.testing.assert_allclose(bpy.data.objects["Twin"].matrix_world.translation[:], (1.0, 0.0, 0.0), atol=0.02)
+        self.assertIn("Twin", told["changed"])
+
+    def test_scatter_stands_on_the_ground(self) -> None:
+        _ = plane()
+        _ = ball("Stone", at=(0, 0, 50), radius=0.1)
+        told = hand.look(view="az0el50", at=(0, 0, 0), across=12.0, size=SIZE)
+        got = self.do({"do": "scatter", "what": "Stone", "area": [[100, 100], [300, 100], [300, 300], [100, 300]], "count": 30,
+                       "seed": 1, "on": "Ground"}, view=told["view"])["steps"][0]
+        self.assertGreaterEqual(got["made"], 25)
+        made = bpy.data.collections[got["collection"]].objects
+        self.assertTrue(all(abs(obj.matrix_world.translation.z) < 0.15 for obj in made), [obj.matrix_world.translation.z for obj in made])
+
+    def test_remove(self) -> None:
+        _ = ball("A"), ball("B")
+        _ = self.do({"do": "remove", "on": ["A"]}, view=self.canvas())
+        self.assertEqual([obj.name for obj in _eyes.visible()], ["B"])
+
+
+#: One call of every step, on a ball, a box and a ground, in the front view.
+EVERY: dict[str, dict[str, Any]] = {
+    "sculpt": {"path": [[180, 200], [220, 210]], "on": "Ball"},
+    "move": {"from": [200, 110], "to": [200, 80], "on": "Ball"},
+    "outline": {"path": [[200, 90], [250, 100], [290, 140]], "on": "Ball"},
+    "detail": {"how": "REMESH", "size": 10, "on": "Ball"},
+    "draw": {"path": [[50, 50], [100, 90]], "width": 12},
+    "form": {"outline": [[40, 40], [120, 40], [80, 110]]},
+    "block": {"outline": [[40, 40], [120, 40], [110, 160], [50, 160]], "side": [[180, 40], [220, 40], [220, 160], [180, 160]],
+              "side_view": "set by view()"},
+    "revolve": {"profile": [[50, 50], [80, 80], [50, 120]]},
+    "add": {"kind": "CONE", "at": [60, 60], "size": 40},
+    "poly": {"points": [[40, 40], [90, 40], [60, 90]]},
+    "ridge": {"skyline": [[40, 300], [200, 280], [360, 300]], "away": 12, "on": "Ground"},
+    "faces": {"op": "INSET", "at": [[200, 200]], "by": 2, "on": "Ball"},
+    "edges": {"op": "SHARP", "sharp": 5, "on": "Ball"},
+    "slice": {"path": [[100, 200], [300, 210]], "on": "Ball"},
+    "surface": {"op": "SHELL", "thick": 4, "on": "Ball"},
+    "merge": {"op": "JOIN", "on": "Ball", "with": ["Box"]},
+    "paint": {"path": [[180, 200], [220, 200]], "colour": "#aa3322", "on": "Ball"},
+    "gradient": {"from": [200, 100], "to": [200, 300], "colours": ["#ffffff", "#000000"], "on": "Ball"},
+    "place": {"on": "Ball", "to": [120, 120], "turn": 30, "about": "Z"},
+    "scatter": {"what": "Box", "area": [[20, 180], [380, 180], [380, 380], [20, 380]], "count": 5, "on": "Ground"},
+    "remove": {"on": "Ball"},
+}
+
+
+class Together(Case):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = ball(), plane()
+        bpy.ops.mesh.primitive_cube_add(size=0.4, location=(1.4, 0, 0))
+        bpy.context.object.name = "Box"
+        bpy.data.objects["Ground"].location.z = -1.2
+        bpy.context.view_layer.update()
+
+    def view(self, verb: str) -> str:
+        if verb in {"ridge", "scatter"}:
+            return str(hand.look(view="az0el30", at=(0, 0, 0), across=10.0, size=SIZE)["view"])
+        if verb == "block":
+            EVERY["block"]["side_view"] = self.canvas(view="right")
+        return self.canvas()
+
+    def test_undo_gives_back_what_was_there(self) -> None:
+        self.assertEqual(set(EVERY), set(hand.VERBS))
+        for verb, arguments in EVERY.items():
+            with self.subTest(verb=verb):
+                view = self.view(verb)
+                before = state()
+                told = self.do({"do": verb, **arguments}, view=view)
+                self.assertTrue(told["steps"][0])
+                self.assertNotEqual(state(), before, "the step changed nothing")
+                self.assertEqual(bool(told["changed"]), verb != "remove")
+                self.assertEqual(hand.undo()["notes"], [])
+                self.assertEqual(state(), before)
+
+    def test_all_or_nothing(self) -> None:
+        """Every step, followed by one that cannot be done: nothing is left of it."""
+        for verb, arguments in EVERY.items():
+            with self.subTest(verb=verb):
+                view = self.view(verb)
+                before = state()
+                with self.assertRaisesRegex(ValueError, "step 2 of 2"):
+                    _ = self.do({"do": verb, **arguments}, {"do": "sculpt", "path": [[1, 1]], "brush": "NOPE"}, view=view)
+                self.assertEqual(state(), before)
+                self.assertEqual(len(hand.history), 0)
+
+    def test_undo_through_a_replaced_mesh(self) -> None:
+        """Steps on a mesh that a later step swapped for another are still taken back, in order."""
+        view = self.canvas()
+        states = [state()]
+        for step in ({"do": "sculpt", "path": [[200, 200]], "on": "Ball", "brush": "DRAW"}, {"do": "detail", "how": "REMESH", "size": 10, "on": "Ball"},
+                     {"do": "paint", "all": True, "colour": "#112233", "on": "Ball"}, {"do": "merge", "op": "FUSE", "on": "Ball", "with": ["Box"]}):
+            _ = self.do(step, view=view)
+            states.append(state())
+        for wanted in reversed(states[:-1]):
+            _ = hand.undo()
+            self.assertEqual(state(), wanted)
+
+    def test_somebody_elses_change_is_not_undone_unasked(self) -> None:
+        view = self.canvas()
+        _ = self.do({"do": "sculpt", "path": [[200, 200]], "on": "Ball"}, view=view)
+        bpy.data.objects["Ball"].data.vertices[0].co.x += 0.5
+        with self.assertRaisesRegex(ValueError, "changed by something else"):
+            _ = hand.undo()
+        _ = hand.undo(force=True)
+
+    def test_eight_calls_are_kept(self) -> None:
+        view = self.canvas()
+        for _k in range(10):
+            _ = self.do({"do": "sculpt", "path": [[200, 200]], "on": "Ball"}, view=view)
+        self.assertEqual(len(hand.history), 8)
+        with self.assertRaisesRegex(ValueError, "8"):
+            _ = hand.undo(9)
+
+    def test_steps_say_what_is_wrong(self) -> None:
+        view = self.canvas()
+        for step, words in (({"do": "scuplt"}, "sculpt"), ({"do": "sculpt", "pth": [[1, 1]]}, "path"), ({"do": "sculpt", "path": "x"}, "path"),
+                            ({"do": "sculpt", "path": [[5, 5]]}, "nothing|empty|shows"), ({"do": "paint", "path": [[200, 200]], "colour": "red-ish"}, "#"),
+                            ({"do": "remove", "on": "Bal"}, "Ball")):
+            with self.subTest(step=step), self.assertRaisesRegex((ValueError, TypeError), words):
+                _ = self.do(step, view=view)
+
+    def test_words(self) -> None:
+        """Every step and each argument it takes is in what the AI reads."""
+        import inspect
+        for verb, function in hand.VERBS.items():
+            text = hand.verbs(verb)
+            for name in list(inspect.signature(function).parameters)[1:]:
+                with self.subTest(verb=verb, argument=name):
+                    self.assertIn(f"`{ {'everything': 'all', 'with_': 'with', 'start': 'from'}.get(name, name)}", text)
+        self.assertGreater(len(hand.guide()), 1000)
+
+
+if __name__ == "__main__":
+    import sys
+    sys.argv = [__file__] + (sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
+    unittest.main()

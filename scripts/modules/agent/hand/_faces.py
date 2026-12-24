@@ -1,0 +1,767 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""Steps of ``agent.hand.do`` that work on the faces and edges the picture shows: pull out, set in, cut, round off,
+delete, give a thickness or a colour, and cut one form with another."""
+
+from __future__ import annotations
+
+__all__ = ("edges", "faces", "merge", "slice_", "surface")
+
+import math
+from collections.abc import Callable, Sequence
+from typing import Any, cast
+
+import bmesh
+import bpy
+import numpy as np
+import numpy.typing as npt
+
+from .. import sculpt as _sculpt
+from .. import uv
+from .._numbers import number, shown, whole
+from .._strokes import inside
+from ..schema import suggest
+from ._form import offset, take_over
+from ._paint import new_material, own_material, pixel_sizes, shows_at
+from ._picture import base_socket
+from ._place import taken_out
+from ._work import Work, check_colour, flips, linear, path_arg, resampled, symmetry
+
+Floats = npt.NDArray[np.float64]
+Bools = npt.NDArray[np.bool_]
+
+FACE_OPS = ("EXTRUDE", "INSET", "DELETE", "FLIP", "SMOOTH", "FLAT", "COLOUR", "SEPARATE", "DISSOLVE", "SUBDIVIDE", "SCALE")
+EDGE_OPS = ("BEVEL", "SHARP", "CREASE", "SEAM", "DISSOLVE", "LOOP", "FILL", "COLLAPSE", "CLEAR")
+SURFACE_OPS = ("SMOOTH", "FLAT", "SUBSURF", "SHELL", "MIRROR", "APPLY", "UNWRAP", "RELAX")
+MERGE_OPS = ("JOIN", "FUSE", "CUT", "INTERSECT")
+
+
+def _one_of(value: object, arg: str, options: Sequence[str]) -> str:
+    if not isinstance(value, str) or value.upper() not in options:
+        raise ValueError(f"{arg} must be one of {', '.join(options)}, not {shown(value)}{suggest(str(value).upper(), options)}")
+    return value.upper()
+
+
+# -- Choosing -------------------------------------------------------------------------------------
+
+
+def _chosen_faces(work: Work, obj: bpy.types.Object, at: object, area: object, path: object, width: float, *, through: bool) -> Bools:
+    """Which of an object's own faces pixels, an outline or a stroke are on."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    out = np.zeros(len(mesh.polygons), dtype=np.bool_)
+    if sum(entry is not None for entry in (at, area, path)) != 1:
+        raise ValueError("choose faces with one of 'at' (pixels), 'area' (an outline round them), 'path' (a stroke over them) or 'all': true")
+    sight = work.sight
+    if at is not None:
+        spots = path_arg(at, "at")
+        snapped = work.snapped(spots, obj, 6)
+        if not np.isfinite(snapped).all():
+            missed = spots[~np.isfinite(snapped).all(axis=1)][0]
+            raise ValueError(f"at: {obj.name!r} does not show at [{missed[0]:g}, {missed[1]:g}]")
+        rows, columns = np.floor(snapped[:, 1]).astype(np.int64), np.floor(snapped[:, 0]).astype(np.int64)
+        work.marks.append(spots)
+        return _own(work, rows, columns, out)
+    mesh_centres = np.empty(3 * len(mesh.polygons), dtype=np.float32)
+    mesh.polygons.foreach_get("center", cast(Any, mesh_centres))
+    matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+    centres = mesh_centres.reshape(-1, 3).astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
+    if area is not None:
+        line = path_arg(area, "area", least=3)
+        work.marks.append(np.concatenate([line, line[:1]]))
+
+        def within(spots: Floats) -> Bools:
+            return inside(spots, cast(Any, line))
+    else:
+        line, _along = resampled(path_arg(path, "path"), 2.0)
+        reach = 0.5 * number(width, "width", low=1.0, high=4000.0)
+        work.marks.append(line)
+
+        def within(spots: Floats) -> Bools:
+            away = np.full(len(spots), np.inf)
+            for point in line:
+                away = np.minimum(away, np.hypot(*(spots - point).T))
+            return away <= reach
+    if through:
+        spots, _depths = work.view.project(centres)
+        return within(np.nan_to_num(spots, nan=-1e9))
+    rows, columns = np.nonzero(work.parts_of(obj))
+    centres_ = cast(Any, np.column_stack([columns + 0.5, rows + 0.5]))
+    under = within(centres_)
+    if not under.any():
+        raise ValueError(f"nothing of {obj.name!r} shows there")
+    part = sight.part[rows, columns]
+    total, taken = np.zeros(len(out)), np.zeros(len(out))
+    for k in np.unique(part).tolist():
+        here = part == k
+        _p, face, places, _n = sight.at(rows[here], columns[here])
+        own = sight.own_faces(k, face, places)
+        good = own >= 0
+        total += np.bincount(own[good], minlength=len(out))
+        taken += np.bincount(own[good & under[here]], minlength=len(out))
+    # A face is meant when most of what shows of it is inside, or when it is so small that a stroke covers it.
+    return taken > (0.5 if area is not None else 0.25) * np.maximum(total, 1.0)
+
+
+def _own(work: Work, rows: npt.NDArray[np.int64], columns: npt.NDArray[np.int64], out: Bools) -> Bools:
+    part, face, places, _normals = work.sight.at(rows, columns)
+    for k in np.unique(part).tolist():
+        if k >= 0:
+            own = work.sight.own_faces(k, face[part == k], places[part == k])
+            out[own[own >= 0]] = True
+    return out
+
+
+def _grown(mesh: bpy.types.Mesh, chosen: Bools, grow: int, like: str | None) -> Bools:
+    """The faces round chosen ones too: ``grow`` rings, or all that are joined to them (ISLAND) or lie flat with them."""
+    if like is None and not grow:
+        return chosen
+    count = len(mesh.polygons)
+    totals, verts = np.empty(count, dtype=np.int32), np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", totals)
+    face = np.repeat(np.arange(count), totals)
+    if like is None:
+        mesh.loops.foreach_get("vertex_index", verts)
+        for _round in range(abs(grow)):
+            touched = np.zeros(len(mesh.vertices), dtype=np.bool_)
+            state = chosen if grow > 0 else ~chosen
+            touched[verts[state[face]]] = True
+            wider = np.zeros(count, dtype=np.bool_)
+            wider[face[touched[verts]]] = True
+            chosen = wider if grow > 0 else ~wider
+        return chosen
+    mesh.loops.foreach_get("edge_index", verts)
+    order = np.argsort(verts, kind="stable")
+    pair = verts[order[1:]] == verts[order[:-1]]
+    a, b = face[order[1:][pair]], face[order[:-1][pair]]
+    if like == "FLAT":
+        normals = np.empty(3 * count, dtype=np.float32)
+        mesh.polygons.foreach_get("normal", cast(Any, normals))
+        n = normals.reshape(-1, 3)
+        flat = np.einsum("nk,nk->n", n[a], n[b]) > math.cos(math.radians(8.0))
+        a, b = a[flat], b[flat]
+    chosen = chosen.copy()
+    while True:
+        more = chosen.copy()
+        more[b[chosen[a]]] = True
+        more[a[chosen[b]]] = True
+        if (more == chosen).all():
+            return chosen
+        chosen = more
+
+
+def _edges_near(work: Work, obj: bpy.types.Object, path: object, near: float, *, through: bool, loops: bool) -> Bools:
+    """Which of an object's own edges run along a line drawn on it."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    line, _along = resampled(path_arg(path, "path"), 2.0)
+    work.marks.append(line)
+    ends = np.empty(2 * len(mesh.edges), dtype=np.int32)
+    mesh.edges.foreach_get("vertices", ends)
+    ends = ends.reshape(-1, 2)
+    world = work.world(obj, mesh)
+    spots, depths = work.view.project(world)
+    a, b = np.nan_to_num(spots[ends[:, 0]], nan=1e9), np.nan_to_num(spots[ends[:, 1]], nan=1e9)
+    if through:
+        shows = np.ones(len(ends), dtype=np.bool_)
+    else:
+        slack = 4.0 * np.broadcast_to(np.asarray(pixel_sizes(work.view, depths)), depths.shape)
+        seen = shows_at(work, obj, spots, depths, slack)
+        shows = seen[ends[:, 0]] & seen[ends[:, 1]]
+    reach = number(near, "near", low=0.5, high=500.0)
+    middle, half = 0.5 * (a + b), 0.5 * np.linalg.norm(b - a, axis=1)
+    out = np.zeros(len(ends), dtype=np.bool_)
+    way = np.gradient(line, axis=0) if len(line) > 1 else np.zeros((1, 2))
+    for k in np.flatnonzero(shows & (half < 1e8)):
+        gap = np.linalg.norm(line - middle[k], axis=1)
+        if gap.min() > reach + half[k]:
+            continue
+        along = b[k] - a[k]
+        length = max(float(np.linalg.norm(along)), 1e-9)
+        t = np.clip(((line - a[k]) @ along) / length ** 2, 0.0, 1.0)
+        away = np.linalg.norm(line - a[k] - t[:, None] * along, axis=1)
+        nearest = int(away.argmin())
+        if away[nearest] > reach:
+            continue
+        drawn = way[nearest]
+        size = float(np.linalg.norm(drawn))
+        out[k] = size < 1e-9 or abs(float(drawn @ along)) > 0.75 * size * length
+    if not out.any():
+        raise ValueError(f"path: no edge of {obj.name!r} runs along it within {reach:g} pixels (wire: true in look shows them)")
+    if loops:
+        out = _whole_loops(mesh, out)
+    return out
+
+
+def _whole_loops(mesh: bpy.types.Mesh, chosen: Bools) -> Bools:
+    """The whole edge loops that chosen edges are part of."""
+    graph = bmesh.new()
+    try:
+        graph.from_mesh(mesh)
+        graph.edges.ensure_lookup_table()
+        out = chosen.copy()
+        for k in np.flatnonzero(chosen).tolist():
+            for end in graph.edges[k].verts:
+                edge, vert = graph.edges[k], end
+                while len(vert.link_edges) == 4:
+                    faces_ = set(edge.link_faces)
+                    onward = next((other for other in vert.link_edges if other is not edge and not faces_ & set(other.link_faces)), None)
+                    if onward is None or out[onward.index]:
+                        break
+                    out[onward.index] = True
+                    edge, vert = onward, onward.other_vert(vert)
+        return out
+    finally:
+        graph.free()
+
+
+# -- Changing -------------------------------------------------------------------------------------
+
+
+def _graph(work: Work, obj: bpy.types.Object, change: Callable[[bmesh.types.BMesh], None], *, topology: bool = True) -> None:
+    """Change a mesh in place through bmesh."""
+    mesh = work.editable(obj)
+    if topology and mesh.shape_keys is not None:
+        raise ValueError(f"{obj.name!r} has shape keys: its faces cannot be changed without breaking them")
+    graph = bmesh.new()
+    try:
+        graph.from_mesh(mesh)
+        graph.verts.ensure_lookup_table()
+        graph.edges.ensure_lookup_table()
+        graph.faces.ensure_lookup_table()
+        change(graph)
+        graph.normal_update()
+        graph.to_mesh(mesh)
+    finally:
+        graph.free()
+    mesh.update()
+    work.touch(obj)
+
+
+def _pixel(work: Work, obj: bpy.types.Object) -> float:
+    """How large a pixel is on an object, in its own units."""
+    rows, columns = np.nonzero(work.parts_of(obj))
+    far = float(np.median(work.sight.depth[rows, columns])) if len(rows) else work.held.focus_depth
+    matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)[:3, :3]
+    return float(work.view.pixel_size(far) / max(np.cbrt(abs(np.linalg.det(matrix))), 1e-12))
+
+
+def faces(work: Work, *, op: str, at: object = None, area: object = None, path: object = None, everything: bool = False,
+          width: float = 20, by: float | None = None, times: int = 1, scale: float | None = None, grow: int = 0,
+          like: str | None = None, through: bool = False, each: bool = False, to: object = None, colour: object = None,
+          name: str | None = None, on: str | None = None, mirror: object = None) -> dict[str, Any]:
+    """Work on faces: EXTRUDE, INSET, DELETE, SEPARATE, COLOUR and so on."""
+    kind = _one_of(op, "op", FACE_OPS)
+    group = None if like is None else _one_of(like, "like", ("ISLAND", "FLAT"))
+    first = at if at is not None else area if area is not None else path
+    obj = work.target(np.zeros((1, 2)) if first is None else _first(first), on)
+    mesh = cast(bpy.types.Mesh, obj.data)
+    if everything:
+        chosen = np.ones(len(mesh.polygons), dtype=np.bool_)
+    else:
+        chosen = _grown(mesh, _chosen_faces(work, obj, at, area, path, width, through=bool(through)), whole(grow, "grow", low=-50, high=50), group)
+    if not chosen.any():
+        raise ValueError(f"no face of {obj.name!r} is chosen there")
+    axes = work.mirror if mirror is None else symmetry(mirror)
+    if axes and not everything:
+        chosen = _mirrored(mesh, chosen, axes)
+    picked = np.flatnonzero(chosen).tolist()
+    pixel = _pixel(work, obj)
+    reach = None if by is None else number(by, "by", low=-1e5, high=1e5) * pixel
+    size = None if scale is None else number(scale, "scale", low=0.0, high=100.0)
+    turns = whole(times, "times", low=1, high=64)
+    result: dict[str, Any] = {"on": obj.name, "chosen": len(picked)}
+
+    if kind == "COLOUR":
+        if colour is None:
+            raise ValueError("colour: which colour?")
+        result["material"] = _coloured(work, obj, picked, check_colour(colour), whole_thing=len(picked) == len(mesh.polygons))
+        return result
+    if kind == "SEPARATE":
+        result["made"] = _separated(work, obj, picked, name)
+        return result
+
+    way: Any = None
+    if to is not None:
+        if kind != "EXTRUDE":
+            raise ValueError(f"to: only EXTRUDE goes to a pixel, not {kind}")
+        spots = path_arg(to, "to")
+        centre = np.mean([mesh.polygons[k].center[:] for k in picked], axis=0)
+        matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+        place = matrix[:3, :3] @ centre + matrix[:3, 3]
+        far = float(work.view.project(place[None])[1][0])
+        way = np.linalg.inv(matrix[:3, :3]) @ (work.on_plane(spots[:1], far)[0] - place)
+
+    def change(graph: bmesh.types.BMesh) -> None:
+        nonlocal picked
+        found: list[Any] = [graph.faces[k] for k in picked]
+        if kind == "DELETE":
+            _ = bmesh.ops.delete(graph, geom=found, context='FACES')
+        elif kind == "FLIP":
+            _ = bmesh.ops.reverse_faces(graph, faces=found)
+        elif kind in {"SMOOTH", "FLAT"}:
+            for face in found:
+                face.smooth = kind == "SMOOTH"
+        elif kind == "DISSOLVE":
+            _ = bmesh.ops.dissolve_faces(graph, faces=found, use_verts=True)
+        elif kind == "SUBDIVIDE":
+            border = list({edge for face in found for edge in face.edges})
+            _ = bmesh.ops.subdivide_edges(graph, edges=border, cuts=turns, use_grid_fill=True)
+        elif kind == "SCALE":
+            _scaled(found, 0.8 if size is None else size)
+        elif kind == "INSET":
+            deep = 4.0 * pixel if reach is None else abs(reach)
+            for _round in range(turns):
+                if each:
+                    _ = bmesh.ops.inset_individual(graph, faces=found, thickness=deep, use_even_offset=True)
+                else:
+                    _ = bmesh.ops.inset_region(graph, faces=found, thickness=deep, use_even_offset=True, use_boundary=True)
+        else:  # EXTRUDE
+            far = 20.0 * pixel if reach is None else reach
+            for _round in range(turns):
+                if each:
+                    made = bmesh.ops.extrude_discrete_faces(graph, faces=found)["faces"]
+                    for face in made:
+                        step = face.normal * (far / turns)
+                        for vert in face.verts:
+                            vert.co += step
+                    found = list(made)
+                else:
+                    normal: Any = sum((face.normal * face.calc_area() for face in found), start=found[0].normal * 0.0)
+                    normal = normal.normalized() if normal.length > 0.0 else found[0].normal.copy()
+                    made = bmesh.ops.extrude_face_region(graph, geom=found)["geom"]
+                    _ = bmesh.ops.delete(graph, geom=cast(Any, [face for face in found if face.is_valid]), context='FACES')
+                    found = [entry for entry in made if isinstance(entry, bmesh.types.BMFace)]
+                    step = normal * (far / turns) if way is None else type(normal)((way / turns).tolist())
+                    for vert in {vert for face in found for vert in face.verts}:
+                        vert.co += step
+                if size is not None:
+                    _scaled(found, size ** (1.0 / turns))
+
+    _graph(work, obj, change)
+    result["faces"] = len(cast(bpy.types.Mesh, obj.data).polygons)
+    return result
+
+
+def _first(value: object) -> Floats:
+    return path_arg(value, "at")
+
+
+def _mirrored(mesh: bpy.types.Mesh, chosen: Bools, axes: str) -> Bools:
+    """Chosen faces and their counterparts across an object's axes."""
+    centres = np.empty(3 * len(mesh.polygons), dtype=np.float32)
+    mesh.polygons.foreach_get("center", cast(Any, centres))
+    places = centres.reshape(-1, 3).astype(np.float64)
+    size = max(float(np.ptp(places, axis=0).max()), 1e-9)
+    keys = {tuple(entry): k for k, entry in enumerate(np.round(places / size * 2e4).astype(np.int64).tolist())}
+    out = chosen.copy()
+    for sign in flips(axes)[1:]:
+        for entry in np.round(places[chosen] * sign / size * 2e4).astype(np.int64).tolist():
+            found = keys.get(tuple(entry))
+            if found is None:
+                away = np.linalg.norm(places - np.array(entry) * size / 2e4, axis=1)
+                found = int(away.argmin()) if away.min() < 2e-3 * size else None
+            if found is not None:
+                out[found] = True
+    return out
+
+
+def _scaled(found: Sequence[Any], size: float) -> None:
+    verts = {vert for face in found for vert in face.verts}
+    middle = sum((vert.co for vert in verts), start=next(iter(verts)).co * 0.0) / len(verts)
+    for vert in verts:
+        vert.co = middle + (vert.co - middle) * size
+
+
+def _coloured(work: Work, obj: bpy.types.Object, picked: Sequence[int], colour: Floats, *, whole_thing: bool) -> str:
+    """Give faces a plain material of a colour."""
+    mesh = work.editable(obj)
+    value = (*linear(colour).tolist(), 1.0)
+    if whole_thing and len(obj.material_slots) <= 1:
+        material = own_material(work, obj, 0, colour)
+        base = base_socket(material)
+        if base is not None and not base.is_linked:
+            before = tuple(base.default_value)
+            shown_ = tuple(material.diffuse_color)
+
+            def back() -> None:
+                base.default_value = before
+                material.diffuse_color = shown_
+
+            work.journal.ways.append(back)
+            base.default_value = value
+            material.diffuse_color = value
+            work.touch(obj)
+            return material.name
+    if not len(mesh.materials):
+        _ = own_material(work, obj, 0)
+    name = "{} {:02x}{:02x}{:02x}".format(obj.name, *(round(255.0 * float(v)) for v in colour))
+    index = next((k for k, entry in enumerate(mesh.materials) if entry is not None and entry.name == name), None)
+    if index is None:
+        mesh.materials.append(new_material(work, name, colour))
+        index = len(mesh.materials) - 1
+    for k in picked:
+        mesh.polygons[k].material_index = index
+    mesh.update()
+    work.touch(obj)
+    return name
+
+
+def _separated(work: Work, obj: bpy.types.Object, picked: Sequence[int], name: str | None) -> str:
+    """Move faces to an object of their own."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    if len(picked) == len(mesh.polygons):
+        raise ValueError(f"these are all the faces of {obj.name!r}: there is nothing to separate them from")
+    made = cast(bpy.types.Mesh, mesh.copy())
+    made.name = name or f"{obj.name} part"
+    keep = set(picked)
+    for data, drop in ((made, [k for k in range(len(mesh.polygons)) if k not in keep]), (None, list(picked))):
+        if data is None:
+            _graph(work, obj, lambda graph, drop=drop: bmesh.ops.delete(graph, geom=[graph.faces[k] for k in drop], context='FACES'))
+            continue
+        graph = bmesh.new()
+        try:
+            graph.from_mesh(data)
+            graph.faces.ensure_lookup_table()
+            _ = bmesh.ops.delete(graph, geom=[graph.faces[k] for k in drop], context='FACES')
+            graph.to_mesh(data)
+        finally:
+            graph.free()
+    new = bpy.data.objects.new(made.name, made)
+    new.matrix_world = obj.matrix_world.copy()
+    collection = bpy.context.collection
+    assert collection is not None
+    collection.objects.link(new)
+    return work.made(new).name
+
+
+def edges(work: Work, *, op: str, path: object = None, sharp: float | None = None, everything: bool = False, near: float = 8,
+          loops: bool = False, by: float | None = None, pieces: int = 2, times: int = 1, amount: float = 1.0,
+          through: bool = False, on: str | None = None) -> dict[str, Any]:
+    """Work on edges: BEVEL, SHARP, CREASE, SEAM, DISSOLVE, FILL a hole, or a new LOOP across them."""
+    kind = _one_of(op, "op", EDGE_OPS)
+    obj = work.target(np.zeros((1, 2)) if path is None else path_arg(path, "path"), on)
+    mesh = cast(bpy.types.Mesh, obj.data)
+    if (path is not None) + (sharp is not None) + bool(everything) != 1:
+        raise ValueError("choose edges with one of 'path' (a line along them), 'sharp' (all that turn more than so many degrees) or 'all': true")
+    if path is not None:
+        chosen = _edges_near(work, obj, path, near, through=bool(through), loops=bool(loops))
+    elif sharp is not None:
+        limit = math.radians(number(sharp, "sharp", low=0.0, high=180.0))
+        graph = bmesh.new()
+        try:
+            graph.from_mesh(mesh)
+            chosen = np.array([len(edge.link_faces) == 2 and edge.calc_face_angle(0.0) > limit for edge in graph.edges], dtype=np.bool_)
+        finally:
+            graph.free()
+        if not chosen.any():
+            raise ValueError(f"sharp: no edge of {obj.name!r} turns more than {sharp:g} degrees")
+    else:
+        chosen = np.ones(len(mesh.edges), dtype=np.bool_)
+    picked = np.flatnonzero(chosen).tolist()
+    pixel = _pixel(work, obj)
+    turns = whole(times, "times", low=1, high=64)
+    share = number(amount, "amount", low=0.0, high=1.0)
+
+    def change(graph: bmesh.types.BMesh) -> None:
+        found: list[Any] = [graph.edges[k] for k in picked]
+        if kind == "BEVEL":
+            wide = (4.0 if by is None else number(by, "by", low=0.0, high=1e5)) * pixel
+            _ = bmesh.ops.bevel(graph, geom=found, offset=wide, offset_type='OFFSET', segments=whole(pieces, "pieces", low=1, high=32),
+                                profile=0.5, affect='EDGES', clamp_overlap=True, harden_normals=False)
+        elif kind in {"SHARP", "SEAM", "CLEAR"}:
+            for edge in found:
+                if kind != "SEAM":
+                    edge.smooth = kind == "CLEAR"
+                if kind != "SHARP":
+                    edge.seam = kind == "SEAM"
+        elif kind == "DISSOLVE":
+            _ = bmesh.ops.dissolve_edges(graph, edges=found, use_verts=True, use_face_split=False)
+        elif kind == "COLLAPSE":
+            _ = bmesh.ops.collapse(graph, edges=found, uvs=True)
+        elif kind == "FILL":
+            rim = _rims(graph, found)
+            if not rim:
+                raise ValueError(f"path: these edges of {obj.name!r} are not round a hole")
+            _ = bmesh.ops.holes_fill(graph, edges=rim, sides=0)
+        elif kind == "LOOP":
+            _ = bmesh.ops.subdivide_edgering(graph, edges=_ring(found[0]), cuts=turns, interp_mode='LINEAR', profile_shape='SMOOTH')
+
+    if kind == "CREASE":
+        _ = work.editable(obj)
+        layer: Any = mesh.attributes.get("crease_edge") or mesh.attributes.new("crease_edge", 'FLOAT', 'EDGE')
+        values = np.zeros(len(mesh.edges), dtype=np.float32)
+        layer.data.foreach_get("value", values)
+        values[picked] = share
+        layer.data.foreach_set("value", values)
+        work.touch(obj)
+    else:
+        _graph(work, obj, change, topology=kind not in {"SHARP", "SEAM", "CLEAR"})
+    return {"on": obj.name, "chosen": len(picked), "faces": len(cast(bpy.types.Mesh, obj.data).polygons)}
+
+
+def _rims(graph: bmesh.types.BMesh, found: Sequence[Any]) -> list[Any]:
+    """All the edges of the holes that edges are on."""
+    out: set[Any] = set()
+    waiting = [edge for edge in found if edge.is_boundary]
+    while waiting:
+        edge = waiting.pop()
+        if edge in out:
+            continue
+        out.add(edge)
+        waiting += [other for vert in edge.verts for other in vert.link_edges if other.is_boundary and other not in out]
+    del graph
+    return list(out)
+
+
+def _ring(edge: Any) -> list[Any]:
+    """The edges across a strip of quads from one."""
+    out = [edge]
+    seen = {edge}
+    for face in edge.link_faces:
+        here, at = edge, face
+        while len(at.edges) == 4:
+            loop = next(entry for entry in at.loops if entry.edge is here)
+            here = loop.link_loop_next.link_loop_next.edge
+            if here in seen:
+                break
+            seen.add(here)
+            out.append(here)
+            onward = [entry for entry in here.link_faces if entry is not at]
+            if len(onward) != 1:
+                break
+            at = onward[0]
+    return out
+
+
+def slice_(work: Work, *, path: object, keep: str = "BOTH", close: bool = True, on: str | None = None) -> dict[str, Any]:
+    """Cut a thing with a straight line across the picture, straight through; keep BOTH sides, or one."""
+    points = path_arg(path, "path", least=2)
+    if len(points) != 2:
+        raise ValueError("path: a slice is one straight line, two pixels; use merge CUT with a drawn form for other shapes")
+    side = _one_of(keep, "keep", ("BOTH", "LEFT", "RIGHT"))
+    obj = work.target(resampled(points, 4.0)[0], on)
+    mesh = cast(bpy.types.Mesh, obj.data)
+    far = work.depth_near(resampled(points, 8.0)[0], obj)
+    a, b = work.on_plane(points, far)
+    deeper = work.on_plane(points[:1], 1.5 * far)[0] - a
+    normal = np.cross(b - a, deeper)  # to the right of the line, as it is drawn
+    if float(normal @ work.step(np.array((-(points[1] - points[0])[1], (points[1] - points[0])[0])), far)[0]) < 0.0:
+        normal = -normal
+    normal /= np.linalg.norm(normal)
+    matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+    local = np.linalg.inv(matrix) @ np.append(a, 1.0)
+    turned = matrix[:3, :3].T @ normal
+    turned /= np.linalg.norm(turned)
+    before = len(mesh.polygons)
+
+    def change(graph: bmesh.types.BMesh) -> None:
+        cut = bmesh.ops.bisect_plane(graph, geom=[*graph.verts, *graph.edges, *graph.faces], plane_co=local[:3].tolist(),
+                                     plane_no=turned.tolist(), clear_outer=side == "LEFT", clear_inner=side == "RIGHT")["geom_cut"]
+        if close and side != "BOTH":
+            rim = [entry for entry in cut if isinstance(entry, bmesh.types.BMEdge)]
+            if rim:
+                _ = bmesh.ops.holes_fill(graph, edges=rim, sides=0)
+
+    _graph(work, obj, change)
+    work.marks.append(points)
+    return {"on": obj.name, "faces_before": before, "faces": len(cast(bpy.types.Mesh, obj.data).polygons)}
+
+
+# -- Whole things ---------------------------------------------------------------------------------
+
+
+def surface(work: Work, *, op: str, on: str | None = None, at: object = None, angle: float = 40, levels: int = 2, thick: float = 4,
+            axis: str = "X", texture: int = 2048, times: int = 5) -> dict[str, Any]:
+    """The surface of a whole thing: SMOOTH or FLAT shading, a live SUBSURF, a SHELL's thickness, a live MIRROR, APPLY
+    what is live, UNWRAP it, or RELAX it (its lumps evened out)."""
+    kind = _one_of(op, "op", SURFACE_OPS)
+    if on is None and at is None and work.on is None:
+        raise ValueError("surface needs 'on' (an object's name) or 'at' (a pixel on it)")
+    obj = work.target(np.zeros((1, 2)) if at is None else path_arg(at, "at"), on)
+    mesh = work.editable(obj)
+    if kind == "SMOOTH":
+        mesh.shade_smooth()
+        mesh.set_sharp_from_angle(angle=math.radians(number(angle, "angle", low=0.0, high=180.0)))
+    elif kind == "FLAT":
+        mesh.shade_flat()
+    elif kind == "RELAX":
+        world = work.world(obj, mesh)
+        _ = offset(work, obj, _evened(mesh, world, whole(times, "times", low=1, high=200)) - world)
+    elif kind == "UNWRAP":
+        if work.changed and obj.mode != 'OBJECT':
+            raise ValueError(f"{obj.name!r} must be in Object Mode to be unwrapped")
+        _ = uv.unwrap(obj, seams="AUTO", texture_size=whole(texture, "texture", low=64, high=8192))
+    elif kind == "APPLY":
+        if mesh.shape_keys is not None:
+            raise ValueError(f"{obj.name!r} has shape keys, which applying modifiers would lose")
+        live = [modifier.name for modifier in obj.modifiers if modifier.show_viewport]
+        if not live:
+            raise ValueError(f"{obj.name!r} has no modifiers to apply")
+        if any(modifier.type == 'ARMATURE' for modifier in obj.modifiers):
+            raise ValueError(f"{obj.name!r} is moved by an armature: applying that would freeze its pose")
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        made = bpy.data.meshes.new_from_object(obj.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph)
+        for name in live:
+            _take_off(work, obj, obj.modifiers[name])
+        take_over(work, mesh, made)
+    else:
+        label = {"SUBSURF": "Hand Subdivision", "SHELL": "Hand Shell", "MIRROR": "Hand Mirror"}[kind]
+        old = obj.modifiers.get(label)
+        if old is not None:
+            _take_off(work, obj, old)
+        added: Any = obj.modifiers.new(label, cast(Any, {"SUBSURF": 'SUBSURF', "SHELL": 'SOLIDIFY', "MIRROR": 'MIRROR'}[kind]))
+        if kind == "SUBSURF":
+            added.levels = added.render_levels = whole(levels, "levels", low=0, high=5)
+        elif kind == "SHELL":
+            added.thickness, added.offset = number(thick, "thick", low=0.0, high=1e4) * _pixel(work, obj), 0.0
+            added.use_even_offset = True
+        else:
+            chosen = symmetry(axis)
+            for k in range(3):
+                added.use_axis[k] = "XYZ"[k] in chosen
+            added.use_clip = True
+        work.journal.ways.append(lambda: _dropped(obj, label))
+    work.touch(obj)
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    return {"on": obj.name, "faces": len(cast(bpy.types.Mesh, obj.data).polygons), "faces_shown": len(cast(bpy.types.Mesh, evaluated.data).polygons)}
+
+
+def _dropped(obj: bpy.types.Object, name: str) -> None:
+    found = obj.modifiers.get(name)
+    if found is not None:
+        obj.modifiers.remove(found)
+
+
+def _take_off(work: Work, obj: bpy.types.Object, modifier: Any) -> None:
+    """Remove a modifier so that it can come back."""
+    name, kind, index = modifier.name, modifier.type, obj.modifiers.find(modifier.name)
+    values: dict[str, Any] = {}
+    for prop in modifier.bl_rna.properties:
+        if not prop.is_readonly and prop.identifier not in {"name", "type"}:
+            value = getattr(modifier, prop.identifier)
+            values[prop.identifier] = tuple(value) if getattr(prop, "is_array", False) else value
+
+    def back() -> None:
+        again = obj.modifiers.new(name, kind)
+        for key, value in values.items():
+            try:
+                setattr(again, key, value)
+            except (AttributeError, TypeError, ValueError):
+                pass
+        obj.modifiers.move(len(obj.modifiers) - 1, index)
+
+    if kind == 'NODES':
+        raise ValueError(f"{obj.name!r}'s modifier {name!r} is made of nodes and could not be put back: apply it in Blender")
+    work.journal.ways.append(back)
+    obj.modifiers.remove(modifier)
+
+
+def merge(work: Work, *, op: str, on: str, with_: object, cell: float | None = None, smooth: int = 0, keep: bool = False) -> dict[str, Any]:
+    """Put forms together: JOIN (one object), FUSE (one skin, by remeshing), CUT (take the others out), INTERSECT."""
+    kind = _one_of(op, "op", MERGE_OPS)
+    names = [with_] if isinstance(with_, str) else list(cast("Sequence[object]", with_))
+    others = [work.named(name) for name in names]
+    obj = work.named(on)
+    if not others or obj in others:
+        raise ValueError("with: name the other objects, not the one itself")
+    mesh = work.editable(obj)
+    for other in others:
+        if other.type != 'MESH':
+            raise TypeError(f"with: {other.name!r} is a {other.type.lower()}, not a mesh")
+    if mesh.shape_keys is not None:
+        raise ValueError(f"{obj.name!r} has shape keys, which a new mesh would lose")
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    if kind in {"JOIN", "FUSE"}:
+        graph = bmesh.new()
+        try:
+            graph.from_mesh(mesh)
+            for other in others:
+                part = bpy.data.meshes.new_from_object(other.evaluated_get(depsgraph), depsgraph=depsgraph)
+                try:
+                    part.transform(obj.matrix_world.inverted() @ other.matrix_world)
+                    if (obj.matrix_world.inverted() @ other.matrix_world).determinant() < 0.0:
+                        part.flip_normals()
+                    slots = np.zeros(len(part.polygons), dtype=np.int32)
+                    part.polygons.foreach_get("material_index", slots)
+                    table = []
+                    for material in part.materials:
+                        found = next((k for k, entry in enumerate(mesh.materials) if entry == material), None)
+                        if found is None:
+                            mesh.materials.append(material)
+                            found = len(mesh.materials) - 1
+                        table.append(found)
+                    if table:
+                        part.polygons.foreach_set("material_index", np.array(table, dtype=np.int32)[np.clip(slots, 0, len(table) - 1)])
+                    _same_uv_name(part, mesh)
+                    graph.from_mesh(part)
+                finally:
+                    bpy.data.meshes.remove(part)
+            graph.to_mesh(mesh)
+        finally:
+            graph.free()
+        mesh.update()
+        if kind == "FUSE":
+            edge = (5.0 if cell is None else number(cell, "cell", low=0.5, high=1000.0)) * _pixel(work, obj)
+            scale = float(np.cbrt(abs(obj.matrix_world.to_3x3().determinant())))
+            _sculpt.remesh(obj, edge * scale)
+            rounds = whole(smooth, "smooth", low=0, high=200)
+            if rounds:
+                skin = cast(bpy.types.Mesh, obj.data)
+                world = work.world(obj, skin)
+                _ = offset(work, obj, _evened(skin, world, rounds) - world)
+    else:
+        for other in others:
+            added = cast(bpy.types.BooleanModifier, obj.modifiers.new("Hand Cut", 'BOOLEAN'))
+            added.operation = 'DIFFERENCE' if kind == "CUT" else 'INTERSECT'
+            added.object = other
+            added.solver = 'EXACT'
+        live = [modifier for modifier in obj.modifiers if not modifier.name.startswith("Hand Cut")]
+        shown_ = [modifier.show_viewport for modifier in live]
+        try:
+            for modifier in live:
+                modifier.show_viewport = False
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            made = bpy.data.meshes.new_from_object(obj.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph)
+        finally:
+            for modifier, was in zip(live, shown_, strict=True):
+                modifier.show_viewport = was
+            for modifier in [entry for entry in obj.modifiers if entry.name.startswith("Hand Cut")]:
+                obj.modifiers.remove(modifier)
+        if not len(made.polygons):
+            bpy.data.meshes.remove(made)
+            raise ValueError(f"nothing of {obj.name!r} would be left")
+        take_over(work, mesh, made)
+    if not keep:
+        for other in others:
+            taken_out(work, other)
+    work.touch(obj)
+    return {"on": obj.name, "faces": len(cast(bpy.types.Mesh, obj.data).polygons), "with": [] if keep else names}
+
+
+def _same_uv_name(part: bpy.types.Mesh, mesh: bpy.types.Mesh) -> None:
+    if len(part.uv_layers) and len(mesh.uv_layers):
+        active, own = part.uv_layers.active, mesh.uv_layers.active
+        if active is not None and own is not None and active.name != own.name and part.uv_layers.get(own.name) is None:
+            active.name = own.name
+
+
+def _evened(mesh: bpy.types.Mesh, places: Floats, rounds: int) -> Floats:
+    """Where a mesh's vertices go when it is smoothed without shrinking (Taubin); its open edges stay."""
+    count = len(places)
+    ends = np.empty(2 * len(mesh.edges), dtype=np.int32)
+    mesh.edges.foreach_get("vertices", ends)
+    corners = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("edge_index", corners)
+    many = np.maximum(np.bincount(ends, minlength=count), 1)[:, None]
+    a, b = ends.reshape(-1, 2).T
+    free = np.ones((count, 1))
+    free[ends.reshape(-1, 2)[np.bincount(corners, minlength=len(mesh.edges)) < 2]] = 0.0
+    places = places.copy()
+    for _round in range(rounds):
+        for step in (0.5, -0.53):
+            near = np.column_stack([np.bincount(a, places[b, k], count) + np.bincount(b, places[a, k], count) for k in range(3)]) / many
+            places += step * free * (near - places)
+    return places

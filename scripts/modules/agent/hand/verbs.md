@@ -1,0 +1,99 @@
+# The steps of agent.hand.do
+
+A step is `{"do": verb, ...}`. Places are pixels `[x, y]` of the view, from its top left. Lengths are pixels of the same view.
+Where a step takes `on`, it is an object's name; left out, the step works on what is under its first pixel. `mirror: "X"` does
+it on the other side of the object too. What `on` or `onto` names is worked on as if it stood alone: things in front do not hide it. Colours are `"#rrggbb"` as seen on screen.
+
+## sculpt
+A brush stroke on a thing. `path` pixels; `brush` CLAY (build up), DRAW, INFLATE, SMOOTH, FLATTEN, SCRAPE, FILL, PINCH, CREASE, GRAB (drag from
+the first pixel to the last), SNAKE_HOOK, NUDGE, LAYER, MASK; `width` 60; `strength` 0.5; `pressure` one number per path pixel, 0 to 1;
+`invert` true digs in; `falloff`; `on`; `mirror`.
+
+## move
+Take hold of a place and pull it, what is round it following softly. `from`, `to` pixels; `width` 120, how much follows; `nearer`
+pixels towards the viewer as well; `through` true takes the back along too (for whole limbs and silhouettes); `on`; `mirror`.
+
+## outline
+Bring the edge of a thing to a line drawn beside it: the way to match a silhouette. `path` pixels where the edge should be;
+`width` 120, how far in the form follows; `strength` 1; `smooth` false keeps corners; `on`; `mirror`. Says how far off the edge was and is.
+
+## detail
+A finer mesh. `how` SUBDIVIDE (`times`), REMESH (even faces of `size` pixels, joins what overlaps, drops UVs), LOCAL (only within
+`width` of the pixel `at`, faces of `size` pixels); `on` or `at`.
+
+## draw
+A form swept along a line: limbs, locks of hair, horns, ribbons, branches, cables. `path` pixels `[x, y]` or `[x, y, nearer]`;
+`width` one number or several spread along it; `thick` towards the viewer, likewise (default from `section`); `section` ROUND, FLAT (a strap), LOCK
+(a lock of hair, full in front and hollow behind), BLADE, RIBBON (one sheet; `curl` bends it across); `ends` ROUND, POINT, FLAT or OPEN, or two
+of them; `onto` true or a name lays it on what shows there, `lift` off it; `lean` turns it about its line, in degrees, one or several;
+`depth` a name or a pixel to be as far off as; `steps`, `sides`; `smooth` false keeps corners; `name`; `colour`; `mirror`.
+
+## form
+A solid from its outline. `outline` pixels all round; `profile` ROUND (blown up like a cushion) or FLAT (a plate, `rim` pixels of
+rounding); `thick` pixels in all (default: as thick as it is wide); `back` 1 the same behind, 0 flat behind; `cell` size of its faces;
+`nearer`; `depth`; `smooth` false keeps corners; `name`; `colour`; `mirror`.
+
+## block
+A solid from its outlines in two views: how to start a head, a torso, a boot, a rock. `outline` pixels all round in this view (front);
+`side` pixels all round in `side_view` (the name of a view from the right or left, had with the same `at` and `across`); `square` 0 round
+to 1 boxy across; `rows` 24 and `around` 24 rings and columns of faces; `smooth` false keeps corners; `name`; `colour`; `mirror`.
+
+## revolve
+A form turned on an axis: vases, columns, domes, hats, wheels. `profile` pixels down one side; `axis` two pixels (default: straight down
+from the profile's innermost); `sides` 32; `deep` 0.6 squashes it front to back; `close` the ends; `smooth`; `nearer`; `depth`; `name`; `colour`; `mirror`.
+
+## add
+A simple solid, square to the world. `kind` BALL (even squares: good to sculpt), BOX, CYLINDER, CONE, PLANE, RING; `at` a pixel; `size` pixels,
+one number, `[width, height]` or `[width, depth, height]`, or `metres`; `rest` true stands it on what shows at the pixel; `cells` how fine; `nearer`; `depth`; `name`; `colour`; `mirror`.
+
+## poly
+Faces given corner by corner. `points` pixels `[x, y]` or `[x, y, nearer]`, or metres with `space` WORLD; `faces` lists of point numbers
+(default: one face of them all); `on` adds them to a mesh, welding points that meet its own; `onto` lays the points on what shows; `depth`; `smooth`; `name`; `colour`; `mirror`.
+
+## ridge
+Raise a ground mesh into hills or mountains whose top follows a line drawn in the picture. `skyline` pixels; `away` metres from the viewer, or a
+pixel of the ground to be as far as; `width` pixels from foot to foot; `sharp` 0 to 1; `rough` 0 to 1; `on` the ground; `seed`.
+
+## faces
+Work on faces. Choose them with `at` pixels, `area` an outline, `path` a stroke of `width` 20, or `all` true; then `grow` rings more
+(or fewer, below 0), or `like` FLAT (all that lie flat with them) or ISLAND (all joined to them); `through` takes the hidden ones too.
+`op` EXTRUDE (`by` pixels out, or `to` a pixel; `times`, `scale` of the new end; `each` face by itself), INSET (`by`), SCALE (`scale`), DELETE, SEPARATE (`name`),
+DISSOLVE, SUBDIVIDE (`times`), SMOOTH, FLAT, FLIP, COLOUR (`colour`); `on`; `mirror`.
+
+## edges
+Work on edges. Choose them with `path`, a line drawn along them (`near` 8 pixels; `loops` true takes their whole loops), `sharp` all that turn more than so
+many degrees, or `all` true; `through` the hidden ones too; `on`. `op` BEVEL (`by` pixels, `pieces`), LOOP (a new loop across the edge under the path, `times`), CREASE (`amount`), SHARP,
+SEAM, CLEAR, DISSOLVE, COLLAPSE, FILL (the hole they go round).
+
+## slice
+Cut a thing with one straight line, straight through. `path` two pixels; `keep` BOTH, LEFT or RIGHT of the line as it is drawn; `close` fills the cut; `on`.
+
+## surface
+The surface of a whole thing (`on`, or `at` a pixel). `op` SMOOTH (`angle` 40: sharper edges stay sharp), FLAT, SUBSURF (`levels` 2, live),
+SHELL (`thick` pixels, live), MIRROR (`axis`, live), APPLY (what is live), RELAX (evens out lumps, `times` 5 rounds, without shrinking),
+UNWRAP (`texture` 2048, the size it is laid out for).
+
+## merge
+Put forms together. `op` JOIN (one object), FUSE (one skin, faces of `cell` pixels, `smooth` rounds), CUT (take the others out of it), INTERSECT; `on`; `with` names;
+`keep` true leaves the others standing.
+
+## paint
+Colour on a surface, into its texture (made and unwrapped if there is none) or its vertices. One of `path` (a stroke), `area` (an outline to
+fill) or `all` true; `colour`; `width` 30, or one for each pixel of the path; `hardness` 0.7; `opacity` 1; `pressure`; `taper` true thins both ends; `softness` pixels an area's edge fades over;
+`blend` MIX, MULTIPLY, SCREEN, OVERLAY, ADD, BLUR; `grain` 0 to 1 breaks it up like a dry brush (`grain_size`); `where` UP, DOWN, SIDE, CAVITY or EDGE only;
+`through` paints what is hidden too; `into` AUTO, TEXTURE, VERTICES; `texture` 2048; `smooth` false keeps corners; `on`; `mirror`; `seed`.
+
+## gradient
+A run of colours over all of a thing, or an `area` of it. `from`, `to` pixels; `colours` two or more, or `[share, colour]` pairs; `round` true runs
+outwards from `from`; and `opacity`, `blend`, `grain`, `grain_size`, `where`, `through` (true here), `smooth`, `softness`, `into`, `texture`, `on`, `mirror`, `seed` as for paint.
+
+## place
+Move, turn and size things. `on` one name or several; `to` a pixel its middle goes to (or what is at `from` does); `rest` true stands it on what shows there,
+`tilt` true square to it; `nearer`; `metres` `[x, y, z]` to move by; `turn` degrees `about` X, Y, Z or VIEW; `scale` one number or `[x, y, z]`; `copy` true; `name`.
+
+## scatter
+Copies of things over the ground that shows. `what` names; `area` an outline or `path` a stroke of `width`; `count` 20; `apart` metres; `size` [0.8, 1.2];
+`turn` 180 at random; `tilt` 0 upright to 1 square to the ground; `sink` metres; `where` FLAT or STEEP; `on` the ground; `seed`. Near and far get as many per square metre.
+
+## remove
+Take things out of the scene. `on` one name or several.

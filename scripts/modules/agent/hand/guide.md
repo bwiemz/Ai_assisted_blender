@@ -1,0 +1,82 @@
+# Working by hand
+
+You draw on pictures. `look` gives one whose pixels are addresses; `do` works at those pixels and shows the result from the same
+place; `undo` takes a call back. What looks right comes from many small corrections, each judged with your own eyes, so:
+
+1. Look. Say to yourself the one thing that is most wrong: first in the silhouette, then in the big forms, then in the small.
+2. Read the pixels of that place off the picture, and correct it with a few steps.
+3. Look at what came back. Better? Go on. Worse? `undo`, do not patch it.
+
+Never do ten things unseen. Never add detail to a form that is still wrong. Go round: a form is right only when it is right from
+the front, the side, the back and three quarters. Topics, each with `guide(topic)`: order, character, hair, face, clothes, props,
+landscape, painting, judging.
+
+## order
+- Reference first: give `look` a drawing or photo as `reference` ("OVER" to trace, "OUTLINE" to compare). It measures where the outlines
+  part. Without one, decide in words before you start: height, heads tall, three colours, one motif, what is large, middle and small.
+- Block in with few simple forms (`add`, `form`, `draw`, `revolve`) at the right size and place. Clay only. Get the silhouette right
+  from two sides at right angles before anything else.
+- Join and shape: `merge` FUSE what is one skin, `outline` its edges to the drawing, `move` large parts, then `sculpt`.
+- Look closer with `box` for each part, and work there: a face or a hand needs a view of its own, 600 pixels or more across it.
+- Detail last: `faces`, `edges`, thin forms on top (`onto`), then paint.
+- Work on copies of the same thing once: `mirror: "X"` for a body, a face, armour. Break the symmetry at the end, with hair, a strap, a pose.
+
+## character
+- Heads tall: about 7 to 7.5 for an adult hero, 6 to 6.5 for a youth, 4.5 to 5 for a child. Legs are long: the crotch is at or
+  above the middle. Small hands and feet for a youth; a neck thinner than a real one; a waist well in from ribs and hips.
+- The figure reads in curves that never face each other: where one side bulges, the other is flatter or bulges elsewhere.
+- From the side it is an S: chest forward, belly back, thighs forward, calves back.
+- Body under clothes: model it only where it shows. Leave a gap of 5 to 10 mm between skin and cloth, or it shines through.
+
+## face
+- An egg, narrow at the chin, with the eye line at or just under the middle of the head. Eyes are wide, about a fifth of the
+  head's width each, one eye's width or a little more apart. Nose and mouth are small and low; the nose is a point, not a bridge.
+- From the side: brow, a dip at the eyes, the nose's point, lips behind it, a clear chin. The cheek runs flat from eye to chin at
+  three quarters; that line makes or breaks an anime face, so check it at az30 and az45 more often than from the front.
+- Keep it smooth: large SMOOTH strokes, no lumps under the light from the side (`light`). Eyes, brows and mouth are painted or thin
+  forms laid on, not carved.
+
+## hair
+- A cap a little larger than the skull, then locks on it, in this order: back, sides, fringe, then a few loose ones.
+- A lock is `draw` with section LOCK, wide in its upper third and pointed (`width` [30, 44, 26, 3]), its path an S or C and never
+  straight. Start it from the whorl or the parting. Neighbours overlap by a third.
+- Three sizes: a few large locks make the shape, middle ones break its edge, thin ones fall across. About 60 : 30 : 10. No two next to
+  each other alike in length, width or curve: a row of equal spikes is the commonest mistake.
+- The outline of the hair is what one sees. Look at it as SILHOUETTE.
+
+## clothes
+- Large quiet areas against small busy ones: detail belongs at collar, cuffs, belt, hem and one shoulder. Leave the rest plain.
+- Every edge has thickness: `surface` SHELL, or a trim drawn along it (section FLAT, `onto`). Trims, buckles and seams make it look made.
+- Cloth falls from where it is held (shoulder, elbow, belt): few folds, long and tapering, each a pair of a sharp ridge and a soft valley.
+- Repeat one motif in three sizes. Put one thing on one side only.
+
+## props
+- Overstate: thicker, more tapered, more curved than the real thing. Then bevel every edge (`edges` BEVEL with `sharp`), wide on large
+  pieces; no edge in such a game is a knife's.
+- Large, middle, small, as with hair. Rock and stone are flat facets with crisp edges and rounded corners, not noise: cut them with
+  `slice` and SCRAPE, then paint light edges and dark cracks.
+- Nothing floats and nothing only touches: push things a little into what they stand on.
+
+## landscape
+- Compose from a standing eye (`stand`, `toward`, 1.7 m up, lens 24 to 35), as a painter would, and work in that view; check from the top.
+- Three depths that differ in value: near and dark with crisp detail, the middle ground lit, where the eye goes, the far one pale and bluish with
+  hardly any detail. Then one landmark, off the middle, against the brightest part of the sky, and a path or river that leads to it.
+- Ground first (`ridge` far, middle and near, each with its own skyline: long slopes, one main peak, lower ones beside it, never even
+  waves), then cliffs (`draw`, `form`, `slice`), then trees and rocks (`scatter` in uneven groups: a big one, two middle, several small;
+  leave clear ground between groups), then paths, then paint (`paint` with `where` UP for grass and snow, SIDE for rock).
+- Trees are a few clear balls of leaf on a visible trunk, dark below and light on top, not a cloud of noise.
+
+## painting
+- Flat colours first, for the whole thing, and judge them together (`look` mode FLAT). Few hues: one leads, one supports, one small accent.
+  Skin and light colours warm; shadows shift to violet or blue, never to grey.
+- Then a `gradient` over each part, a tenth to a fifth lighter where it should be seen (face, chest) and darker and cooler at its ends (feet, hair roots, hem).
+- Then form: `paint` MULTIPLY with `where` CAVITY in a cool mid tone, `where` EDGE with SCREEN in a light warm one, both under 0.4 `opacity`.
+- Then lines and patterns by hand: seams, folds, a hair sheen as a broken band. Hard edges (`hardness` 1) for shapes, soft ones for blush.
+- `grain` 0.2 to 0.4 on stone, wood and ground takes the plastic look off. None on skin and metal.
+
+## judging
+- Shrink it: `look` at `size` 192. Can you tell what it is, and where to look first?
+- SILHOUETTE from four sides: interesting and readable without the inside?
+- CLAY with `light` from the side: lumps, dents, faceting?
+- FLAT: do light, middle and dark make three clear groups?
+- Then `agent.health.report`, `agent_render` with real light, and `agent.contact` for things that float. Say plainly what is still not right.

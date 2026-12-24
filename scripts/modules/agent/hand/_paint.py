@@ -1,0 +1,883 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+Painting a thing from a picture of it: strokes, filled areas and gradients drawn in the picture go onto the
+surface that shows there, into its texture (or its vertices, when it has too many faces to unwrap well).
+
+A stroke works on the part of the texture it reaches and nothing else: the triangles under it are drawn into
+the texture, each texel's place on the surface looked up in the picture, and only that rectangle of the image
+is read, kept for undoing and written (``_agent.image_read`` and ``image_write``).
+"""
+
+from __future__ import annotations
+
+__all__ = ("BLENDS", "filled", "gradient", "keep_painted", "new_material", "noise_at", "own_material", "paint", "pixel_sizes",
+           "shows_at")
+
+import math
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, cast
+
+import _agent
+import bpy
+import numpy as np
+import numpy.typing as npt
+from bpy.app.handlers import persistent
+
+from .. import uv as _uv
+from .._images import keep
+from .._numbers import number, shown, whole
+from ..schema import suggest
+from ._picture import Paints, base_socket, blurred, encoded, paints_of
+from ._pixels import PAINTED, read_part, write_part
+from ._work import (
+    Work,
+    check_colour,
+    flips,
+    linear,
+    path_arg,
+    point_arg,
+    resampled,
+    smoothed,
+    symmetry,
+)
+
+Floats = npt.NDArray[np.float64]
+Bools = npt.NDArray[np.bool_]
+Ints = npt.NDArray[np.int64]
+
+BLENDS = ("MIX", "MULTIPLY", "SCREEN", "OVERLAY", "ADD", "BLUR")
+WHERE = ("UP", "DOWN", "SIDE", "CAVITY", "EDGE")
+INTO = ("AUTO", "TEXTURE", "VERTICES")
+
+_TILE = 1024  # texels: how much of a texture is worked on at once
+_BLEED = 4  # texels: how far colour goes past the edge of an island, against dark seams
+_MOST_UNWRAPPED = 150_000  # faces: a finer mesh without UVs is painted by its vertices
+
+
+# -- Images ---------------------------------------------------------------------------------------
+
+
+@persistent
+def keep_painted(*_unused: object) -> None:
+    """Put painted pictures into the blend file before it is saved: Blender does not save their pixels itself."""
+    for image in bpy.data.images:
+        if image.get(PAINTED) and image.is_dirty and image.library is None and image.source != 'FILE':
+            _ = keep(image)
+            del image[PAINTED]
+
+
+# -- What is painted on ---------------------------------------------------------------------------
+
+
+@dataclass(eq=False)
+class _Slot:
+    """One of a mesh's materials, and where its colour is kept."""
+
+    index: int
+    image: bpy.types.Image | None
+    uv_map: str | None
+    attribute: str | None
+
+
+def new_material(work: Work, name: str, colour: Floats) -> bpy.types.Material:
+    material = bpy.data.materials.new(name)
+    work.journal.made.append(material)
+    tree = material.node_tree
+    assert tree is not None
+    shader = next((node for node in tree.nodes if node.type == 'BSDF_PRINCIPLED'), None)
+    if shader is None:
+        shader = tree.nodes.new("ShaderNodeBsdfPrincipled")
+        output = next((node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL'), None) or tree.nodes.new("ShaderNodeOutputMaterial")
+        _ = tree.links.new(shader.outputs[0], output.inputs[0])
+    values = (*linear(colour).tolist(), 1.0)
+    cast(Any, shader.inputs["Base Color"]).default_value = values
+    cast(Any, shader.inputs["Roughness"]).default_value = 0.85
+    material.diffuse_color = values
+    return material
+
+
+def own_material(work: Work, obj: bpy.types.Object, index: int, colour: Floats | None = None) -> bpy.types.Material:
+    """The material in a slot of an object that may be changed for this object alone: a new one where there is
+    none, a copy where others use it."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    if not len(obj.material_slots):
+        material = new_material(work, f"{obj.name} paint", np.array((0.8, 0.8, 0.8)) if colour is None else colour)
+        mesh.materials.append(material)
+        return material
+    slot = obj.material_slots[index]
+    material = slot.material
+    if material is None:
+        made = new_material(work, f"{obj.name} paint", np.array((0.8, 0.8, 0.8)) if colour is None else colour)
+    elif material.library is not None or _used_elsewhere(material, obj):
+        made = cast(bpy.types.Material, material.copy())
+        made.name = f"{obj.name} {material.name}"
+        work.journal.made.append(made)
+        work.note(f"{obj.name!r} got its own copy of material {material.name!r}, which other things use too")
+    else:
+        return material
+    if slot.link == 'OBJECT':
+        work.journal.ways.append(lambda: setattr(slot, "material", material))
+    slot.material = made
+    return made
+
+
+def _used_elsewhere(material: bpy.types.Material, obj: bpy.types.Object) -> bool:
+    for other in bpy.data.objects:
+        if other.data != obj.data and any(slot.material == material for slot in other.material_slots):
+            return True
+    return False
+
+
+def _linked(work: Work, material: bpy.types.Material, node: Any) -> None:
+    """Let a node give a material its base colour."""
+    tree = material.node_tree
+    assert tree is not None
+    base = base_socket(material)
+    if base is None:
+        tree.nodes.remove(node)
+        raise ValueError(f"material {material.name!r} has no base colour to paint; give the object a plain material first")
+    before = [link.from_socket for link in base.links]
+    node.location = (base.node.location[0] - 320.0, base.node.location[1])
+    _ = tree.links.new(node.outputs["Color"], base)
+
+    def back() -> None:
+        tree.nodes.remove(node)
+        for socket in before:
+            _ = tree.links.new(socket, base)
+
+    work.journal.ways.append(back)
+
+
+def _with_image(work: Work, obj: bpy.types.Object, index: int, paints: Paints, size: int, uv_map: str) -> bpy.types.Image:
+    material = own_material(work, obj, index)
+    tree = material.node_tree
+    assert tree is not None
+    image = bpy.data.images.new(f"{obj.name}_paint", size, size, alpha=False)
+    work.journal.made.append(image)
+    colour = np.array([*np.round(255.0 * paints.colour), 255.0]).astype(np.uint8)
+    write_part(image, 0, 0, np.broadcast_to(colour, (size, size, 4)))
+    node = tree.nodes.new("ShaderNodeTexImage")
+    cast(Any, node).image = image
+    if len(cast(bpy.types.Mesh, obj.data).uv_layers) > 1:
+        way = tree.nodes.new("ShaderNodeUVMap")
+        cast(Any, way).uv_map = uv_map
+        _ = tree.links.new(way.outputs["UV"], node.inputs["Vector"])
+    _linked(work, material, node)
+    return image
+
+
+def _with_vertices(work: Work, obj: bpy.types.Object, colours: list[Paints], name: str = "Paint") -> str:
+    """Give a mesh colours of its own per vertex, starting as its materials are."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    attribute = cast(Any, mesh.color_attributes.new(name, 'BYTE_COLOR', 'POINT'))
+    values = np.ones((len(mesh.vertices), 4), dtype=np.float32)
+    values[:, :3] = colours[0].colour
+    if len(colours) > 1:
+        slots = np.empty(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("material_index", slots)
+        totals = np.empty(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("loop_total", totals)
+        verts = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", verts)
+        table = np.array([entry.colour for entry in colours], dtype=np.float32)
+        values[verts, :3] = table[np.repeat(np.clip(slots, 0, len(colours) - 1), totals)]
+    attribute.data.foreach_set("color_srgb", values.ravel())
+    mesh.color_attributes.active_color = attribute
+    for index in range(max(len(obj.material_slots), 1)):
+        material = own_material(work, obj, index, colours[min(index, len(colours) - 1)].colour)
+        tree = material.node_tree
+        assert tree is not None
+        node = tree.nodes.new("ShaderNodeAttribute")
+        cast(Any, node).attribute_name = attribute.name
+        _linked(work, material, node)
+    return attribute.name
+
+
+def _slots(work: Work, obj: bpy.types.Object, into: str, size: int) -> list[_Slot]:
+    """Where each material of an object keeps its colour, made where there is no such place yet."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    paints = [paints_of(slot.material) for slot in obj.material_slots] or [Paints()]
+    pictured = [entry.image is not None and len(mesh.uv_layers) > 0 for entry in paints]
+    named = next((entry.attribute for entry in paints if entry.attribute is not None), None)
+    if into == "VERTICES" or (into == "AUTO" and not any(pictured) and (named is not None or (
+            not len(mesh.uv_layers) and len(mesh.polygons) > _MOST_UNWRAPPED))):
+        name = named
+        if name is None:
+            name = _with_vertices(work, obj, paints)
+            work.note(f"{obj.name!r} is painted by its vertices ('{name}'): finer strokes need a finer mesh, or 'into': 'TEXTURE'")
+        elif not name:
+            active = mesh.color_attributes.active_color
+            name = _with_vertices(work, obj, paints) if active is None else active.name
+        elif mesh.color_attributes.get(name) is None:
+            name = _with_vertices(work, obj, paints, name)
+        return [_Slot(index, None, None, name) for index in range(len(paints))]
+    if not len(mesh.uv_layers):
+        if mesh.shape_keys is None and len(mesh.polygons) > 4 * _MOST_UNWRAPPED:
+            raise ValueError(f"{obj.name!r} has {len(mesh.polygons):,} faces and no UVs: use 'into': 'VERTICES'")
+        _ = _uv.unwrap(obj, seams="AUTO", texture_size=size)
+        work.note(f"{obj.name!r} had no UVs: it was unwrapped by itself for a {size} pixel texture")
+    active = next((layer.name for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers[0].name)
+    out: list[_Slot] = []
+    for index, entry in enumerate(paints):
+        image, name = entry.image, entry.uv_map if entry.uv_map and mesh.uv_layers.get(entry.uv_map) is not None else active
+        if image is None:
+            image = _with_image(work, obj, index, entry, size, name)
+        elif image.library is not None:
+            raise ValueError(f"image {image.name!r} is linked from another file and cannot be painted")
+        out.append(_Slot(index, image, name, None))
+    return out
+
+
+# -- What is drawn, in pixels ---------------------------------------------------------------------
+
+
+@dataclass(eq=False)
+class _Cover:
+    """How strongly each place of the picture is painted: ``values`` over a box of it, ``scale`` to a pixel."""
+
+    values: npt.NDArray[np.float32]
+    left: float
+    top: float
+    scale: float
+
+    def at(self, spots: Floats) -> Floats:
+        """Between the values, 0 beyond them."""
+        tall, wide = self.values.shape
+        x, y = (spots[:, 0] - self.left) * self.scale - 0.5, (spots[:, 1] - self.top) * self.scale - 0.5
+        within = (x > -1.0) & (y > -1.0) & (x < wide) & (y < tall)
+        out = np.zeros(len(spots))
+        x, y = x[within], y[within]
+        c, r = np.floor(x).astype(np.int64), np.floor(y).astype(np.int64)
+        fx, fy = x - c, y - r
+        padded = np.pad(self.values, 1)
+        c, r = c + 1, r + 1
+        out[within] = ((1.0 - fy) * ((1.0 - fx) * padded[r, c] + fx * padded[r, c + 1])
+                       + fy * ((1.0 - fx) * padded[r + 1, c] + fx * padded[r + 1, c + 1]))
+        return out
+
+    @property
+    def box(self) -> tuple[float, float, float, float]:
+        return (self.left, self.top, self.left + self.values.shape[1] / self.scale, self.top + self.values.shape[0] / self.scale)
+
+
+def _eased(x: Any) -> Any:
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _stroke(points: Floats, radii: Floats, hardness: float, view: Any) -> _Cover:
+    """A brush stroke, as wide at each point as its radius."""
+    scale = min(max(2.0, 6.0 / float(radii.max())), 8.0)
+    low = np.maximum((points - radii[:, None]).min(axis=0) - 1.0, -2.0)
+    high = np.minimum((points + radii[:, None]).max(axis=0) + 1.0, (view.width + 2.0, view.height + 2.0))
+    if (high <= low).any():
+        raise ValueError("path: the stroke is outside the picture")
+    scale = min(scale, math.sqrt(9e6 / float(np.prod(high - low))))
+    wide, tall = np.maximum(np.ceil((high - low) * scale).astype(np.int64), 1)
+    share = np.full((tall, wide), np.inf, dtype=np.float32)
+    spots, reach = (points - low) * scale - 0.5, radii * scale
+    ends = range(1, len(points)) if len(points) > 1 else (0,)
+    for k in ends:
+        a, b, ra, rb = spots[max(k - 1, 0)], spots[k], reach[max(k - 1, 0)], reach[k]
+        most = max(ra, rb)
+        c0, r0 = np.maximum(np.floor(np.minimum(a, b) - most).astype(np.int64), 0)
+        c1, r1 = np.ceil(np.maximum(a, b) + most).astype(np.int64) + 1
+        part = share[r0:max(r1, 0), c0:max(c1, 0)]
+        if not part.size:
+            continue
+        y, x = np.ogrid[r0:r0 + part.shape[0], c0:c0 + part.shape[1]]
+        along = b - a
+        t = np.clip(((x - a[0]) * along[0] + (y - a[1]) * along[1]) / max(float(along @ along), 1e-12), 0.0, 1.0)
+        far = np.hypot(x - a[0] - t * along[0], y - a[1] - t * along[1])
+        np.minimum(part, far / np.maximum(ra + t * (rb - ra), 1e-6), out=part, casting="unsafe")
+    soft = max(1.0 - hardness, 1.0 / float(reach.max()))
+    return _Cover(_eased((1.0 - share) / soft).astype(np.float32), float(low[0]), float(low[1]), scale)
+
+
+def filled(outline: Floats, softness: float, view: Any) -> _Cover:
+    """The inside of a closed line, fading over ``softness`` pixels across it."""
+    margin = 0.5 * softness + 1.0
+    low = np.maximum(outline.min(axis=0) - margin, -2.0)
+    high = np.minimum(outline.max(axis=0) + margin, (view.width + 2.0, view.height + 2.0))
+    if (high <= low).any():
+        raise ValueError("area: it is outside the picture")
+    scale = min(2.0, math.sqrt(9e6 / float(np.prod(high - low))))
+    wide, tall = (int(v) for v in np.maximum(np.ceil((high - low) * scale), 1))
+    a = (outline - low) * scale - 0.5
+    b = np.roll(a, -1, axis=0)
+    turns = np.zeros((tall, wide + 1), dtype=np.int32)
+    rows = np.arange(tall)
+    for (ax, ay), (bx, by) in zip(a, b, strict=True):
+        if ay == by:
+            continue
+        here = rows[max(math.ceil(min(ay, by)), 0):max(math.ceil(max(ay, by)), 0)]
+        x = ax + (here - ay) * (bx - ax) / (by - ay)
+        turns[here, np.clip(np.ceil(x), 0, wide).astype(np.int64)] += 1
+    mask = (np.cumsum(turns, axis=1)[:, :wide] & 1).astype(np.uint8)
+    if not mask.any():
+        raise ValueError("area: it goes round nothing")
+    if mask.all():
+        return _Cover(np.ones((tall, wide), dtype=np.float32), float(low[0]), float(low[1]), scale)
+    away = np.frombuffer(_agent.distance_transform(mask, wide, tall), dtype=np.float32).reshape(tall, wide)
+    return _Cover(_eased(0.5 - away / max(softness * scale, 1.0)).astype(np.float32), float(low[0]), float(low[1]), scale)
+
+
+# -- Colour ---------------------------------------------------------------------------------------
+
+
+@dataclass(eq=False)
+class _Ink:
+    """What colour is laid on, where, and how."""
+
+    #: Colours as displayed at shares of the way along ``line`` (a single one: everywhere).
+    shares: Floats
+    colours: Floats
+    line: tuple[Floats, Floats] | None
+    round_: bool
+    opacity: float
+    blend: str
+    grain: float
+    grain_size: float  # metres
+    where: str | None
+    seed: int
+
+    def colour(self, spots: Floats) -> Floats:
+        if self.line is None:
+            return np.broadcast_to(self.colours[0], (len(spots), 3))
+        start, along = self.line[0], self.line[1] - self.line[0]
+        if self.round_:
+            share = np.linalg.norm(spots - start, axis=1) / max(float(np.linalg.norm(along)), 1e-9)
+        else:
+            share = (spots - start) @ along / max(float(along @ along), 1e-9)
+        return np.column_stack([np.interp(share, self.shares, self.colours[:, k]) for k in range(3)])
+
+    def share(self, places: Floats, normals: Floats, hollow: Floats | None) -> Floats | float:
+        """How much of it goes on at places of the surface."""
+        out: Any = self.opacity
+        if self.where in {"UP", "DOWN"}:
+            out = out * _eased((normals[:, 2] * (1.0 if self.where == "UP" else -1.0) - 0.15) / 0.6)
+        elif self.where == "SIDE":
+            out = out * _eased((1.0 - np.abs(normals[:, 2]) - 0.25) / 0.5)
+        elif hollow is not None:
+            out = out * _eased(hollow if self.where == "CAVITY" else -hollow)
+        if self.grain > 0.0:
+            noise = noise_at(places / self.grain_size, self.seed)
+            out = out * (1.0 - self.grain + self.grain * _eased((noise - 0.3) / 0.35))
+        return out
+
+
+def noise_at(places: Floats, seed: int) -> Floats:
+    """Smooth noise in space, 0 to 1: two layers, so that a stroke breaks up as dry paint does."""
+    total = np.zeros(len(places))
+    for layer, weight in ((0, 0.65), (1, 0.35)):
+        at = places * 2.3 ** layer + 17.0 * (seed + layer)
+        cell = np.floor(at)
+        f = at - cell
+        f = f * f * (3.0 - 2.0 * f)
+        base = cell.astype(np.int64)
+        for corner in range(8):
+            step = np.array((corner & 1, corner >> 1 & 1, corner >> 2))
+            key = ((base + step) * np.array((73856093, 19349663, 83492791))).sum(axis=1) & 0xFFFFFFFF
+            key = ((key ^ (key >> 15)) * 0x2C1B3C6D) & 0xFFFFFFFF
+            key = ((key ^ (key >> 12)) * 0x297A2D39) & 0xFFFFFFFF
+            value = ((key ^ (key >> 15)) & 0xFFFF) / 65535.0
+            total += weight * value * np.prod(np.where(step == 1, f, 1.0 - f), axis=1)
+    return total
+
+
+def _blended(under: Floats, colour: Floats, blend: str) -> Floats:
+    if blend == "MULTIPLY":
+        return under * colour
+    if blend == "SCREEN":
+        return 1.0 - (1.0 - under) * (1.0 - colour)
+    if blend == "OVERLAY":
+        return np.where(under < 0.5, 2.0 * under * colour, 1.0 - 2.0 * (1.0 - under) * (1.0 - colour))
+    if blend == "ADD":
+        return np.minimum(under + colour, 1.0)
+    return colour
+
+
+def _is_linear(image: bpy.types.Image) -> bool:
+    """Whether an image's stored values are linear light rather than as displayed."""
+    return image.is_float and getattr(image.colorspace_settings, "name", "") != 'sRGB'
+
+
+# -- Laying it on ---------------------------------------------------------------------------------
+
+
+@dataclass(eq=False)
+class _Side:
+    """A side that is painted: the one drawn on, or one that mirrors it, whose places are looked up where they mirror to."""
+
+    turn: Floats
+    shift: Floats
+    plain: bool
+
+    def seen(self, world: Floats) -> Floats:
+        return world if self.plain else world @ self.turn.T + self.shift
+
+    @property
+    def handed(self) -> float:
+        return 1.0 if self.plain else float(np.sign(np.linalg.det(self.turn)))
+
+    @property
+    def slack(self) -> float:
+        """How many pixels behind what shows a place may be: the two sides are never quite alike."""
+        return 1.0 if self.plain else 5.0
+
+
+def _sides(obj: bpy.types.Object, axes: str) -> list[_Side]:
+    matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+    out: list[_Side] = []
+    for sign in flips(axes):
+        turn = matrix[:3, :3] @ np.diag(sign) @ np.linalg.inv(matrix[:3, :3]) if (sign < 0.0).any() else np.eye(3)
+        out.append(_Side(turn, matrix[:3, 3] - turn @ matrix[:3, 3], not (sign < 0.0).any()))
+    return out
+
+
+@dataclass(eq=False)
+class _Surface:
+    """An object as it shows, for painting."""
+
+    world: Floats  # each vertex
+    normals: Floats
+    tris: npt.NDArray[np.int32]
+    loops: npt.NDArray[np.int32]
+    slots: npt.NDArray[np.int32]  # each triangle's material
+    uvs: dict[str, npt.NDArray[np.float32]]
+    hollow: Floats | None
+
+
+def _hollow(positions: Floats, normals: Floats, edges: npt.NDArray[np.int32]) -> Floats:
+    """How hollow (1) or ridged (-1) a mesh is at each vertex, evened out over its neighbours."""
+    a, b = edges[:, 0], edges[:, 1]
+    way = positions[b] - positions[a]
+    way /= np.maximum(np.linalg.norm(way, axis=1, keepdims=True), 1e-12)
+    count = np.maximum(np.bincount(np.concatenate([a, b]), minlength=len(positions)), 1)
+    lift = (np.bincount(a, np.einsum("nk,nk->n", normals[a], way), len(positions))
+            - np.bincount(b, np.einsum("nk,nk->n", normals[b], way), len(positions))) / count
+    for _round in range(3):
+        lift = 0.5 * lift + 0.5 * (np.bincount(a, lift[b], len(positions)) + np.bincount(b, lift[a], len(positions))) / count
+    spread = float(np.percentile(np.abs(lift), 92.0)) if len(lift) else 0.0
+    return np.clip(lift / max(spread, 0.02), -1.0, 1.0)
+
+
+def _surface(obj: bpy.types.Object, uv_maps: set[str], *, hollow: bool) -> _Surface:
+    """Read an object with its modifiers."""
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = cast(bpy.types.Mesh, evaluated.data)
+
+    def read(items: Any, prop: str, kind: Any, width: int) -> Any:
+        out = np.empty(len(items) * width, dtype=kind)
+        items.foreach_get(prop, out)
+        return out.reshape(-1, width) if width > 1 else out
+
+    mesh.calc_loop_triangles()
+    matrix = np.array(cast(Any, evaluated.matrix_world), dtype=np.float64)
+    local = read(mesh.vertices, "co", np.float32, 3).astype(np.float64)
+    normals = read(mesh.vertex_normals, "vector", np.float32, 3).astype(np.float64)
+    bent = _hollow(local, normals, read(mesh.edges, "vertices", np.int32, 2)) if hollow else None
+    world = local @ matrix[:3, :3].T + matrix[:3, 3]
+    turned = normals @ np.linalg.pinv(matrix[:3, :3])
+    turned /= np.maximum(np.linalg.norm(turned, axis=1, keepdims=True), 1e-12)
+    faces = read(mesh.loop_triangles, "polygon_index", np.int32, 1)
+    slots = read(mesh.polygons, "material_index", np.int32, 1)[faces]
+    uvs = {name: read(mesh.uv_layers[name].uv, "vector", np.float32, 2) for name in uv_maps}
+    return _Surface(world, turned, read(mesh.loop_triangles, "vertices", np.int32, 3),
+                    read(mesh.loop_triangles, "loops", np.int32, 3), slots, uvs, bent)
+
+
+def shows_at(work: Work, obj: bpy.types.Object, spots: Floats, depths: Floats, slack: Floats | float) -> Bools:
+    """Which places of an object, by where they are in the picture and how far off, are not hidden there."""
+    view = work.view
+    own = work.parts_of(obj)
+    farthest = np.where(own, work.sight.depth, -np.inf)
+    # Of the pixels round each: a texel at a thing's edge falls beside the last pixel that shows it.
+    for axis in (0, 1):
+        moved = np.moveaxis(farthest, axis, 0)
+        wider = moved.copy()
+        wider[1:] = np.maximum(wider[1:], moved[:-1])
+        wider[:-1] = np.maximum(wider[:-1], moved[1:])
+        farthest = np.moveaxis(wider, 0, axis)
+    good = np.isfinite(spots).all(axis=1)
+    at = np.floor(np.where(good[:, None], spots, 0.0)).astype(np.int64)
+    good &= (at[:, 0] >= -1) & (at[:, 0] <= view.width) & (at[:, 1] >= -1) & (at[:, 1] <= view.height)
+    rows, columns = np.clip(at[:, 1], 0, view.height - 1), np.clip(at[:, 0], 0, view.width - 1)
+    return good & (depths <= farthest[rows, columns] + slack)
+
+
+def _lay_on(work: Work, obj: bpy.types.Object, cover: _Cover | None, ink: _Ink, slots: list[_Slot], *, through: bool,
+            radius: float, axes: str) -> int:
+    """Paint what a cover (None: all of it) lies on; how many texels or vertices changed."""
+    sides = _sides(obj, axes if cover is not None else "")
+    if slots[0].attribute is not None:
+        return _on_vertices(work, obj, sides, cover, ink, slots[0].attribute, through=through)
+    surface = _surface(obj, {slot.uv_map for slot in slots if slot.uv_map is not None}, hollow=ink.where in {"CAVITY", "EDGE"})
+    chosen = np.full(len(surface.tris), cover is None)
+    for side in sides if cover is not None else ():
+        assert cover is not None
+        seen = side.seen(surface.world)
+        corners = work.view.project(seen)[0][surface.tris]
+        left, top, right, bottom = cover.box
+        low, high = corners.min(axis=1), corners.max(axis=1)
+        with np.errstate(invalid="ignore"):
+            here = (high[:, 0] >= left) & (low[:, 0] <= right) & (high[:, 1] >= top) & (low[:, 1] <= bottom)
+        if not through:
+            a, b, c = (seen[surface.tris[:, k]] for k in range(3))
+            square = side.handed * np.cross(b - a, c - a)
+            to_eye = work.view.eye - a if work.view.perspective else np.broadcast_to(-work.view.direction, a.shape)
+            here &= np.einsum("nk,nk->n", square, to_eye) > 0.0
+        chosen |= here
+    done = 0
+    for slot in slots:
+        assert slot.image is not None and slot.uv_map is not None
+        mine = (np.clip(surface.slots, 0, len(slots) - 1) == slot.index) if len(slots) > 1 else np.ones(len(chosen), np.bool_)
+        if (chosen & mine).any():
+            done += _on_image(work, obj, surface, sides, cover, ink, slot.image, surface.uvs[slot.uv_map], chosen & mine, mine,
+                              through=through, radius=radius)
+    return done
+
+
+def _uv_mesh(places: npt.NDArray[np.float32]) -> bpy.types.Mesh:
+    """A mesh of triangles lying flat where they are in the texture, to be drawn."""
+    count = len(places)
+    mesh = bpy.data.meshes.new(".hand_uv")
+    mesh.vertices.add(3 * count)
+    mesh.loops.add(3 * count)
+    mesh.polygons.add(count)
+    flat = np.zeros((3 * count, 3), dtype=np.float32)
+    flat[:, :2] = places.reshape(-1, 2)
+    mesh.vertices.foreach_set("co", cast(Any, flat.ravel()))
+    mesh.loops.foreach_set("vertex_index", np.arange(3 * count, dtype=np.int32))
+    mesh.polygons.foreach_set("loop_start", np.arange(0, 3 * count, 3, dtype=np.int32))
+    return mesh
+
+
+def _on_image(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_Side], cover: _Cover | None, ink: _Ink,
+              image: bpy.types.Image, uvs: npt.NDArray[np.float32], chosen: Bools, mine: Bools, *, through: bool, radius: float) -> int:
+    """Paint one image where the chosen triangles are in it."""
+    width, height = int(image.size[0]), int(image.size[1])
+    if not width or not height:
+        raise ValueError(f"image {image.name!r} has no pixels to paint (is its file missing?)")
+    places = uvs[surface.loops] * np.array((width, height), dtype=np.float32)
+    low, high = places.min(axis=1), places.max(axis=1)
+    first, last = low[chosen].min(axis=0), high[chosen].max(axis=0)
+    if (first < (-0.02 * width - 1.0, -0.02 * height - 1.0)).any() or (last > (1.02 * width + 1.0, 1.02 * height + 1.0)).any():
+        raise ValueError(f"{obj.name!r}'s UVs go beyond its texture (it repeats), so painting one place would paint others: "
+                         "use 'into': 'VERTICES' on a copy with a plain material, or unwrap it again (agent.uv.unwrap)")
+    x0, y0 = (max(int(v), 0) for v in np.floor(first) - _BLEED)
+    x1, y1 = min(math.ceil(last[0]) + _BLEED, width), min(math.ceil(last[1]) + _BLEED, height)
+    done = 0
+    for y in range(y0, y1, _TILE):
+        for x in range(x0, x1, _TILE):
+            tile = (x, y, min(x + _TILE, x1), min(y + _TILE, y1))
+            touching = mine & (high[:, 0] >= tile[0]) & (low[:, 0] <= tile[2]) & (high[:, 1] >= tile[1]) & (low[:, 1] <= tile[3])
+            here = np.flatnonzero(touching)
+            if chosen[here].any():
+                done += _on_tile(work, obj, surface, sides, cover, ink, image, places[here], here, chosen[here], tile,
+                                 through=through, radius=radius)
+    return done
+
+
+def _covered(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: _Cover | None, world: Floats, *, through: bool,
+             slack: float, facing: Callable[[_Side, Floats], Bools] | None = None) -> tuple[Floats, Floats]:
+    """How much paint gets to places of an object, and the pixel each has it from: its own, or that of the place it mirrors."""
+    amount, spots = np.zeros(len(world)), np.full((len(world), 2), np.nan)
+    for side in sides:
+        seen = side.seen(world)
+        at, depths = work.view.project(seen)
+        if cover is None:
+            return np.ones(len(world)), at
+        here = cover.at(np.where(np.isfinite(at), at, -1e6))
+        if not through:
+            if facing is not None:
+                here = np.where(facing(side, seen), here, 0.0)
+            near = np.flatnonzero(here > 1.0 / 512.0)
+            behind = slack * side.slack * pixel_sizes(work.view, depths[near])
+            here[near[~shows_at(work, obj, at[near], depths[near], behind)]] = 0.0
+        more = here > amount
+        amount[more], spots[more] = here[more], at[more]
+    return amount, spots
+
+
+def _on_tile(work: Work, obj: bpy.types.Object, surface: _Surface, sides: list[_Side], cover: _Cover | None, ink: _Ink,
+             image: bpy.types.Image, places: npt.NDArray[np.float32], here: Ints, chosen: Bools, tile: tuple[int, int, int, int], *, through: bool,
+             radius: float) -> int:
+    x0, y0, x1, y1 = tile
+    wide, tall = x1 - x0, y1 - y0
+    flat = _uv_mesh(places - np.array((x0, y0), dtype=np.float32))
+    triangle, weights = np.full(wide * tall, -1, dtype=np.int32), np.zeros(2 * wide * tall, dtype=np.float32)
+    depth = np.full(wide * tall, np.inf, dtype=np.float32)
+    try:
+        clip = np.diag((2.0 / wide, 2.0 / tall, 1.0, 1.0))
+        clip[0, 3] = clip[1, 3] = -1.0
+        _ = _agent.raster_view(flat, clip.ravel().tolist(), wide, tall, "BUFFERS", depth_buffer=depth, tri_buffer=triangle,
+                               bary_buffer=weights)
+    finally:
+        bpy.data.meshes.remove(flat)
+    del depth
+    texels = np.flatnonzero(triangle >= 0)
+    texels = texels[chosen[triangle[texels]]]
+    if not len(texels):
+        return 0
+    pair = weights[2 * texels[:, None] + np.arange(2)].astype(np.float64)
+    share = np.column_stack([1.0 - pair[:, 0] - pair[:, 1], pair])
+    verts = surface.tris[here[triangle[texels]]]
+    world: Floats = np.einsum("nk,nkj->nj", share, surface.world[verts])
+    amount, spots = _covered(work, obj, sides, cover, world, through=through, slack=2.5)
+    kept = amount > 1.0 / 512.0
+    if not kept.any():
+        return 0
+    if not kept.all():
+        texels, share, verts, world, spots, amount = texels[kept], share[kept], verts[kept], world[kept], spots[kept], amount[kept]
+    normals = np.einsum("nk,nkj->nj", share, surface.normals[verts])
+    hollow = None if surface.hollow is None else np.einsum("nk,nk->n", share, surface.hollow[verts])
+    amount = amount * ink.share(world, normals, hollow)
+
+    rows, columns = np.divmod(texels, wide)
+    r0, c0 = max(int(rows.min()) - _BLEED, 0), max(int(columns.min()) - _BLEED, 0)
+    r1, c1 = min(int(rows.max()) + _BLEED + 1, tall), min(int(columns.max()) + _BLEED + 1, wide)
+    was = read_part(image, x0 + c0, y0 + r0, c1 - c0, r1 - r0)
+    part = was.copy()
+    whole_ = 1.0 if part.dtype == np.float32 else 255.0
+    channels = min(part.shape[2], 3)
+    is_linear = _is_linear(image)
+    at = (rows - r0, columns - c0)
+    under = part[at][:, :channels].astype(np.float64) / whole_
+    under = encoded(under) if is_linear else under
+    if ink.blend == "BLUR":
+        source = part[..., :channels].astype(np.float64) / whole_
+        size = max(1, round(radius))
+        colour = _softened(encoded(source) if is_linear else source, (triangle >= 0).reshape(tall, wide)[r0:r1, c0:c1], size)[at]
+    else:
+        colour = _blended(under, ink.colour(spots)[:, :channels], ink.blend)
+    mixed = under + amount[:, None] * (colour - under)
+    mixed = linear(mixed) if is_linear else np.clip(mixed, 0.0, 1.0)
+    values = mixed * whole_
+    part[at[0], at[1], :channels] = values.astype(np.float32) if whole_ == 1.0 else np.round(values).astype(np.uint8)
+    painted = np.zeros(part.shape[:2], dtype=np.bool_)
+    painted[at] = True
+    free = (triangle < 0).reshape(tall, wide)[r0:r1, c0:c1]
+    _bleed(part, painted, free)
+    work.journal.pictures.append((image, x0 + c0, y0 + r0, was))
+    write_part(image, x0 + c0, y0 + r0, part)
+    return len(texels)
+
+
+def pixel_sizes(view: Any, depths: Floats) -> Floats | float:
+    """How large a pixel is at each depth."""
+    return depths * view.pixel_size(1.0) if view.perspective else view.pixel_size(1.0)
+
+
+def _bleed(part: npt.NDArray[Any], painted: Bools, free: Bools) -> None:
+    """Carry painted colour out over the empty texels beside it, in place."""
+    for _round in range(_BLEED):
+        for axis, step in ((0, 1), (0, -1), (1, 1), (1, -1)):
+            source, colours = np.roll(painted, step, axis=axis), np.roll(part, step, axis=axis)
+            edge = np.moveaxis(source, axis, 0)
+            edge[0 if step == 1 else -1] = False
+            take = source & free & ~painted
+            part[take] = colours[take]
+            painted |= take
+            free = free & ~take
+
+
+def _softened(values: Floats, covered: Bools, reach: int) -> Floats:
+    """Values evened out over ``reach`` texels, those of no surface left out."""
+    count = covered.astype(np.float64)[..., None]
+    total = np.where(covered[..., None], values, 0.0)
+    reach = min(reach, 64)
+    for _round in range(2):
+        total, count = blurred(total, reach), blurred(count, reach)
+    return total / np.maximum(count, 1e-9)
+
+
+def _on_vertices(work: Work, obj: bpy.types.Object, sides: list[_Side], cover: _Cover | None, ink: _Ink, name: str, *, through: bool) -> int:
+    """Paint a mesh's own colours."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    attribute = cast(Any, mesh.color_attributes[name])
+    world = work.world(obj, mesh)
+    matrix = np.array(cast(Any, obj.matrix_world), dtype=np.float64)
+    normals = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.vertex_normals.foreach_get("vector", cast(Any, normals))
+    local = normals.reshape(-1, 3).astype(np.float64)
+    turned = local @ np.linalg.pinv(matrix[:3, :3])
+    turned /= np.maximum(np.linalg.norm(turned, axis=1, keepdims=True), 1e-12)
+
+    def facing(side: _Side, seen: Floats) -> Bools:
+        to_eye = work.view.eye - seen if work.view.perspective else np.broadcast_to(-work.view.direction, seen.shape)
+        return np.einsum("nk,nk->n", turned @ side.turn.T, to_eye) > -0.1 * np.linalg.norm(to_eye, axis=1)
+
+    # A smoothed thing lies a little inside its own vertices.
+    amount, spots = _covered(work, obj, sides, cover, world, through=through, slack=4.0, facing=facing)
+    hollow = None
+    if ink.where in {"CAVITY", "EDGE"}:
+        edges = np.empty(2 * len(mesh.edges), dtype=np.int32)
+        mesh.edges.foreach_get("vertices", edges)
+        hollow = _hollow(world, turned, edges.reshape(-1, 2))
+    amount = amount * ink.share(world, turned, hollow)
+    at = np.flatnonzero(amount > 1.0 / 512.0)
+    if not len(at):
+        return 0
+    corners = attribute.domain == 'CORNER'
+    verts = np.arange(len(world))
+    if corners:
+        verts = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", verts)
+    values = np.empty(4 * len(attribute.data), dtype=np.float32)
+    attribute.data.foreach_get("color_srgb", values)
+    values = values.reshape(-1, 4)
+    here = np.flatnonzero(amount[verts] > 1.0 / 512.0)
+    under = values[here, :3].astype(np.float64)
+    if ink.blend == "BLUR":
+        edges = np.empty(2 * len(mesh.edges), dtype=np.int32)
+        mesh.edges.foreach_get("vertices", edges)
+        a, b = edges.reshape(-1, 2).T
+        each = np.zeros((len(world), 3))
+        each[verts] = values[:, :3]
+        count = np.maximum(np.bincount(edges, minlength=len(world)), 1)[:, None]
+        for _round in range(4):
+            near_ = np.column_stack([np.bincount(a, each[b, k], len(world)) + np.bincount(b, each[a, k], len(world)) for k in range(3)])
+            each = 0.4 * each + 0.6 * near_ / count
+        colour = each[verts[here]]
+    else:
+        colour = _blended(under, ink.colour(spots[verts[here]]), ink.blend)
+    values[here, :3] = under + amount[verts[here]][:, None] * (colour - under)
+    attribute.data.foreach_set("color_srgb", values.ravel())
+    return len(at)
+
+
+# -- The steps ------------------------------------------------------------------------------------
+
+
+def _one_of(value: object, arg: str, options: Sequence[str]) -> str:
+    if not isinstance(value, str) or value.upper() not in options:
+        raise ValueError(f"{arg} must be one of {', '.join(options)}, not {shown(value)}{suggest(str(value).upper(), options)}")
+    return value.upper()
+
+
+def _smallest(work: Work, points: Floats, obj: bpy.types.Object) -> float:
+    return work.view.pixel_size(work.depth_near(points[:: max(len(points) // 16, 1)], obj))
+
+
+def _paint(work: Work, obj: bpy.types.Object, cover: _Cover | None, ink: _Ink, *, axes: str, through: bool, into: str, texture: int,
+           radius: float) -> dict[str, Any]:
+    slots = _slots(work, obj, _one_of(into, "into", INTO), whole(texture, "texture", low=64, high=8192))
+    size = radius * _density(work, obj, slots[0]) if ink.blend == "BLUR" and slots[0].image is not None else 1.0
+    changed = _lay_on(work, obj, cover, ink, slots, through=through, radius=size, axes=axes)
+    if not changed:
+        raise ValueError(f"nothing of {obj.name!r} was painted: it does not show there"
+                         + ("" if ink.where is None else f", or nothing there is {ink.where.lower()}"))
+    work.touch(obj)
+    into_ = slots[0].attribute if slots[0].image is None else slots[0].image.name
+    return {"on": obj.name, "into": into_, "texels" if slots[0].image is not None else "vertices": changed}
+
+
+def _density(work: Work, obj: bpy.types.Object, slot: _Slot) -> float:
+    """Texels to a pixel of the picture, about: by the areas of the mesh and of its UVs."""
+    mesh = cast(bpy.types.Mesh, obj.data)
+    assert slot.image is not None and slot.uv_map is not None
+    found = _uv.texel_density(obj, int(max(slot.image.size[:])), slot.uv_map) if len(mesh.polygons) else {}
+    return float(found.get("median") or 0.0) * work.view.pixel_size(work.held.focus_depth) or 1.0
+
+
+def _inked(*, shares: Floats, colours: Floats, line: tuple[Floats, Floats] | None, round_: bool,
+          opacity: object, blend: object, grain: object, grain_size: float, where: object, seed: object) -> _Ink:
+    return _Ink(shares, colours, line, round_, number(opacity, "opacity", low=0.0, high=1.0), _one_of(blend, "blend", BLENDS),
+                number(grain, "grain", low=0.0, high=1.0), grain_size, None if where is None else _one_of(where, "where", WHERE),
+                whole(seed, "seed", low=0, high=1_000_000))
+
+
+def paint(work: Work, *, colour: object = None, path: object = None, area: object = None, everything: bool = False,
+          width: object = 30, hardness: float = 0.7, opacity: float = 1.0, pressure: object = None, taper: bool = False,
+          blend: str = "MIX", grain: float = 0.0, grain_size: float | None = None, where: str | None = None,
+          through: bool = False, smooth: bool = True, softness: float = 2.0, into: str = "AUTO", texture: int = 2048,
+          on: str | None = None, seed: int = 0, mirror: object = None) -> dict[str, Any]:
+    """Paint a stroke, an area or all of a thing in one colour."""
+    if sum(entry is not None for entry in (path, area)) + bool(everything) != 1:
+        raise ValueError("paint needs one of 'path' (a stroke), 'area' (an outline to fill) or 'all': true")
+    mode = _one_of(blend, "blend", BLENDS)
+    if colour is None and mode != "BLUR":
+        raise ValueError("colour: which colour, '#rrggbb' or [r, g, b]?")
+    tone = check_colour("#808080" if colour is None else colour)
+    listed = isinstance(width, (Sequence, np.ndarray)) and not isinstance(width, str)
+    widths = np.array([number(v, "width", low=0.0, high=4000.0) for v in cast("Sequence[object]", width)]) if listed else \
+        np.array([number(width, "width", low=0.5, high=4000.0)])
+    across = max(float(widths.max(initial=0.0)), 0.5)
+    cover: _Cover | None = None
+    if path is not None:
+        points = path_arg(path, "path")
+        obj = work.target(points, on)
+        soft = smoothed(points) if smooth else points
+        line, along = resampled(soft, max(0.12 * across, 1.0)) if len(soft) > 1 else (soft, np.zeros(1))
+        radii = np.full(len(line), 0.5 * across)
+        far = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(soft, axis=0), axis=1))))
+        knots = far[:: 8 if len(soft) > len(points) else 1] / max(float(far[-1]), 1e-9)  # how far along each pixel given is
+        weights = np.array([number(v, "pressure", low=0.0, high=4.0) for v in cast("Sequence[object]", pressure)]) if pressure is not None else None
+        for arg, given in (("width", widths / across if listed else None), ("pressure", weights)):
+            if given is not None:
+                if len(given) != len(points):
+                    raise ValueError(f"{arg} has {len(given)} values for a path of {len(points)} pixels: give one for each")
+                radii *= np.interp(along, knots, given)
+        if taper:
+            radii *= np.sqrt(np.clip(4.0 * along * (1.0 - along), 0.0, 1.0)) * 0.95 + 0.05
+        cover = _stroke(line, np.maximum(radii, 0.05), number(hardness, "hardness", low=0.0, high=1.0), work.view)
+        work.marks.append(line)
+    elif area is not None:
+        points = path_arg(area, "area", least=3)
+        middle = points.mean(axis=0, keepdims=True)
+        obj = work.target(np.concatenate([middle, points]), on)
+        outline_ = smoothed(points, closed=True) if smooth and len(points) > 4 else points
+        cover = filled(outline_, number(softness, "softness", low=0.0, high=2000.0), work.view)
+        work.marks.append(np.concatenate([outline_, outline_[:1]]))
+    else:
+        points = np.array([[0.5 * work.view.width, 0.5 * work.view.height]])
+        obj = work.target(points, on)
+    pixel = _smallest(work, points, obj)
+    grit = max(across, 6.0) / 5.0 * pixel if grain_size is None else number(grain_size, "grain_size", low=0.5, high=4000.0) * pixel
+    ink = _inked(shares=np.zeros(1), colours=tone[None], line=None, round_=False, opacity=opacity, blend=mode, grain=grain,
+                grain_size=grit, where=where, seed=seed)
+    return _paint(work, obj, cover, ink, axes=work.mirror if mirror is None else symmetry(mirror), through=bool(through), into=into, texture=texture, radius=0.25 * across)
+
+
+def gradient(work: Work, *, start: object, to: object, colours: object, area: object = None, round: bool = False,
+             opacity: float = 1.0, blend: str = "MIX", grain: float = 0.0, grain_size: float | None = None,
+             where: str | None = None, through: bool = True, smooth: bool = True, softness: float = 2.0, into: str = "AUTO",
+             texture: int = 2048, on: str | None = None, seed: int = 0, mirror: object = None) -> dict[str, Any]:
+    """Paint a run of colours from one pixel to another, over all of a thing or an area of it."""
+    first, last = point_arg(start, "start"), point_arg(to, "to")
+    if np.allclose(first, last):
+        raise ValueError("start and to are the same pixel: a gradient runs from one to the other")
+    if isinstance(colours, str) or not isinstance(colours, (Sequence, np.ndarray)) or len(colours) < 2:
+        raise TypeError(f"colours must be two or more colours, or [share, colour] pairs, not {shown(colours)}")
+    pairs = [entry for entry in colours if isinstance(entry, (list, tuple)) and len(entry) == 2]
+    if pairs and len(pairs) != len(colours):
+        raise ValueError("colours: give [share, colour] for each, or for none")
+    shares = np.array([number(entry[0], "colours", low=0.0, high=1.0) for entry in pairs]) if pairs else np.linspace(0.0, 1.0, len(colours))
+    if (np.diff(shares) < 0.0).any():
+        raise ValueError("colours: the shares must go up")
+    tones = np.array([check_colour(entry[1] if pairs else entry, "colours") for entry in cast("Sequence[Any]", colours)])
+    cover = None
+    if area is not None:
+        points = path_arg(area, "area", least=3)
+        obj = work.target(np.concatenate([points.mean(axis=0, keepdims=True), points]), on)
+        outline_ = smoothed(points, closed=True) if smooth and len(points) > 4 else points
+        cover = filled(outline_, number(softness, "softness", low=0.0, high=2000.0), work.view)
+        work.marks.append(np.concatenate([outline_, outline_[:1]]))
+    else:
+        points = np.array([first, 0.5 * (first + last), last])
+        obj = work.target(points, on)
+    pixel = _smallest(work, points, obj)
+    grit = 6.0 * pixel if grain_size is None else number(grain_size, "grain_size", low=0.5, high=4000.0) * pixel
+    ink = _inked(shares=shares, colours=tones, line=(first, last), round_=bool(round), opacity=opacity, blend=blend, grain=grain,
+                grain_size=grit, where=where, seed=seed)
+    if ink.blend == "BLUR":
+        raise ValueError("blend: a gradient cannot BLUR; paint with it")
+    work.marks.append(np.array([first, last]))
+    return _paint(work, obj, cover, ink, axes=work.mirror if mirror is None else symmetry(mirror), through=bool(through) and area is None, into=into, texture=texture, radius=1.0)

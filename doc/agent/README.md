@@ -884,6 +884,31 @@ build's defaults. To bring the stock settings across, copy `userpref.blend` from
 reapplies the agent settings (online access, Python auto-exec, the bridge) over the copied file.
 Add-ons and extensions installed into the stock config do not come across with it.
 
+### GPT, in Codex or the ChatGPT app
+
+The tools are plain MCP, so other models can use them too. Codex, its editor extension and the
+ChatGPT desktop app share one list of servers, `~/.codex/config.toml`. Add the server there:
+
+```toml
+[mcp_servers.blender-agent]
+command = "/home/you/BlenderAgent/install/mcp_server/.venv/bin/blender-agent-mcp"
+startup_timeout_sec = 30
+tool_timeout_sec = 600                    # the default, 60 s, cuts off landscapes, bakes and renders
+default_tools_approval_mode = "writes"    # ask before anything that changes the file
+
+[mcp_servers.blender-agent.tools.agent_hand_do]
+approval_mode = "approve"                 # but not for each stroke: agent_hand_undo takes them back
+```
+
+`codex mcp add blender-agent -- ~/BlenderAgent/install/mcp_server/.venv/bin/blender-agent-mcp` does
+the same without the settings. ChatGPT on the web reaches remote servers only, not this one.
+
+What the server does so that nothing is lost there: tools that answer with a picture give no
+structured result beside it (Codex would pass on that alone), names and schemas keep to OpenAI's
+limits (`mcp_smoke.py` checks both), and the instructions open with which tool is for what, in under
+512 characters. This was checked with Codex 0.180.0, which lists every tool; no GPT model has worked
+with them here yet.
+
 ## Known limits
 
 - **Guided retopology** does not match ZRemesher. It is QuadriFlow with loop guides and a
