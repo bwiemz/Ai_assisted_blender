@@ -91,8 +91,8 @@ def register(mcp: FastMCP) -> None:
         Each input image must pass ``agent.image.framing`` (checked here, in Blender), and an
         input generated before is refused with its ``cached`` result. Returns ``reservation``,
         ``expires_at`` (one hour; one call), ``est_usd``, ``input_hash`` and ``framing``; or
-        ``refused`` with ``fallback``: ``LOCAL_OR_TRIAGE`` (Tier 3: use the local generator; the
-        asset is queued for triage), ``FREEZE_BEST_SEED`` (Tier 2: keep the best generation and
+        ``refused`` with ``fallback``: ``LOCAL_OR_TRIAGE`` (Tier 3: use the local generator,
+        ``agent_generate_3d``; the asset is queued for triage), ``FREEZE_BEST_SEED`` (Tier 2: keep the best generation and
         polish locally), ``MANUAL_REVIEW`` (Tier 1: queued for Brandon's review) or
         ``BLOCKED_UNTIL_UNLOCK`` (the $5 a day / $50 a month breaker: nothing until Brandon
         unlocks it). Never UV, remesh, retexture, rig or text-to-3D through a paid service.

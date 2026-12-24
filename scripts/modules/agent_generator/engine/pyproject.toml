@@ -1,0 +1,47 @@
+# The picture-to-3D generator's own venv: what ComfyUI needs to run Pixal3D, and nothing of its
+# web page. agent_generator.setup syncs it in ~/BlenderAgent/generator; Blender's Python never
+# sees these packages. When changing the pinned ComfyUI (setup.COMFYUI_COMMIT), compare this list
+# with its requirements.txt, then run `uv lock` here.
+[project]
+name = "blender-agent-generator"
+version = "1.0.0"
+description = "BlenderAgent's picture-to-3D generator: ComfyUI, run on this computer"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "aiohttp>=3.11.8",
+    "alembic",
+    "av>=17.1.0",
+    "blake3",
+    "comfy-aimdo==0.6.2",
+    "comfy-angle",
+    "comfy-kitchen==0.2.45",
+    "einops",
+    "filelock",
+    "kornia>=0.7.1",
+    "numpy>=1.25.0",
+    "pillow>=10.1.0",
+    "psutil",
+    "pydantic~=2.0",
+    "pydantic-settings~=2.0",
+    "pyopengl>=3.1.8",
+    "pyyaml",
+    "requests",
+    "safetensors>=0.4.2",
+    "scipy",
+    "sentencepiece",
+    "simpleeval>=1.0.0",
+    "spandrel",
+    "sqlalchemy>=2.0.0",
+    "tokenizers>=0.22.2",
+    # PyPI's Linux wheels are CUDA 13 builds, which ComfyUI asks for on Nvidia cards.
+    "torch>=2.10",
+    "torchsde",
+    "torchvision",
+    "tqdm",
+    "transformers>=4.50.3",
+    "yarl>=1.18.0",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]

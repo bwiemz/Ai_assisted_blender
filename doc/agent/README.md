@@ -71,6 +71,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `image` | Images as numpy arrays with the row order always stated (`origin`): PNG read and write, image data-blocks, text drawn headless, labelled contact sheets |
 | `reference` | Concept turnarounds: split a sheet into its views, render the model's silhouettes, and score the match per view (IoU, proportions, width per height band) with a red/cyan overlay |
 | `ingest` | Meshes from image-to-3D services (Meshy, Tripo): imported as one object, cleaned, stood upright at a known height, mirrored to symmetry, split into parts by colour, retopologized with their colour baked across, painted-in lighting taken out, and on to rigging and skinning in one call |
+| `generate` | Pictures to textured 3D models on this computer's own graphics card, in the background (below, "Pictures to 3D") |
 | `hair` | Anime hair from guide curves: ribbons or clumps with the attributes a toon shader and a hair rig read, a check against the head, a bone chain per strand, and shading data: angel-ring UVs and texture, tip alpha and shadow masks |
 | `motion` | Keyframe animation from intent: pose assets (blended, mirrored), blocking with eases, anticipation, overshoot and holds, walk and run cycles and ready-made actions for any humanoid rig, follow-through on spring bones, and combat moves (attacks with startup, active and recovery frames, cancel windows and events, combos, root motion, animating on twos, smears and weapon trails) |
 | `lipsync` | Words to phonemes (no network), viseme tracks from a text-to-speech timing alignment or straight from a WAV file, keyed onto ARKit or viseme shape keys with the sound, and the inside of the mouth |
@@ -392,6 +393,56 @@ request that names another host.
 Learned scores only advise: no encoder, critic answer or taste score fails an asset by itself.
 Gate 1 is the only hard gate.
 
+### Pictures to 3D
+
+`agent.generate` makes a textured 3D model of a picture on this computer: no paid service, and the
+pictures never leave it. It runs [Pixal3D](https://huggingface.co/TencentARC/Pixal3D) in
+[ComfyUI](https://github.com/Comfy-Org/ComfyUI), as programs of their own beside Blender, started
+for a generation and gone after it, so Blender starts, runs and closes as it did.
+
+**Setting it up, once.** It needs 64-bit Linux, an Nvidia card with driver 580 or newer, `git`,
+`uv`, and about 13.4 GB to download (19 GB on the disk, in `~/BlenderAgent/generator`). In the 3D
+view's sidebar, Agent tab, open *Picture to 3D* and press *Set Up*; or in a terminal, from the
+source tree:
+
+```bash
+python3 scripts/modules/agent_generator setup
+```
+
+Either shows the licences to agree to before anything is downloaded: ComfyUI is GPL-3.0; the
+models are MIT, but for the one that reads the picture, DINOv3, which has
+[Meta's own licence](https://ai.meta.com/resources/models-and-libraries/dinov3-license/) (free,
+commercially too, but not for weapons, military, nuclear or espionage uses). An agent cannot
+agree for you. Add `--views` (5.6 GB more) to use pictures of several sides. A setup that was
+stopped goes on where it was; every file is pinned and checked by its sha256. `status` says what
+is there and `remove` deletes it.
+
+**Using it.** In the panel, pick a picture and press *Generate 3D Model*: the model appears at the
+3D cursor when it is done, and *Earlier Models* lists those made before, also after a restart. An
+agent calls `agent_generate_3d`, `agent_generate_status` and `agent_generate_load`
+(`agent_generate_cancel` stops one). From Python:
+
+```python
+job = agent.generate.start("/path/cup.png", height=0.12)["job"]
+agent.generate.status(job)["progress"]
+agent.generate.load(job)
+```
+
+- **The picture**: one whole object, seen straight on or a little from above. Its background is
+  cut away by itself, or by the picture's own transparency.
+- **What it cannot see it guesses.** Pictures of more sides (`{"front": ..., "back": ...}`) leave
+  less to guess. Another `seed` guesses otherwise.
+- **`finish`**: `RAW` is the dense triangles as made (up to 700,000, or 200,000 with `quality`
+  `DRAFT`); `GAME_READY` rebuilds them with clean quads, UVs and textures by `agent.ingest`, and
+  rigs a `CHARACTER`. The same picture and settings use the model made before, so finishing it
+  another way takes little time.
+- **Sharing the computer.** It waits for the graphics card while Unreal or the critic uses it, and
+  its memory is capped at what is free less 6 GB (`BLENDER_AGENT_GENERATOR_MEMORY` sets another
+  cap, in GB). `BLENDER_AGENT_GENERATOR_MODELS` names a folder of ComfyUI models to use, and add
+  to, instead of its own.
+- Each generation is a folder in `~/BlenderAgent/generated`, with the model as made (`model.glb`),
+  as finished (`model.blend`) and its logs.
+
 ### The spend gate
 
 Paid image-to-3D calls (Meshy, Tripo) go through a gate that Claude Code runs before every Meshy
@@ -407,7 +458,7 @@ or Tripo tool call: a PreToolUse hook on `mcp__meshy__*` and `mcp__tripo__*`, in
   midground): at most 2 per asset. Tier 1 (hero parts): at most 3 part calls per hero. One paid
   regeneration per polish loop. $5 a day and $50 a month.
 - **A refused reservation names its fallback:** `LOCAL_OR_TRIAGE` (Tier 3: use the local
-  generator; the asset is queued for triage), `FREEZE_BEST_SEED` (Tier 2: keep the best
+  generator, `agent_generate_3d`; the asset is queued for triage), `FREEZE_BEST_SEED` (Tier 2: keep the best
   generation and polish it locally) or `MANUAL_REVIEW` (Tier 1: queued for review in the triage
   app).
 - **The breaker.** A call that would pass the day's or the month's cap trips it, and every paid

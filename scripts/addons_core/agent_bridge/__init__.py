@@ -8,7 +8,8 @@ BlenderAgent MCP bridge: the socket server that BlenderAgent's MCP server talks 
 Forked from Blender Lab's MCP add-on. It listens on port 9877 (the stock add-on uses 9876) so
 the custom build and the stock Blender can both be connected at once, and it can roll a request
 back when the request asks for a checkpoint. Its Asset review panel (``labels_panel``) gives
-explicit verdicts on assets for BlenderAgent's label store.
+explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D panel
+(``generate_panel``) makes models of pictures on this computer.
 """
 
 bl_info = {
@@ -36,6 +37,7 @@ from bpy.props import (
 )  # pylint: disable=import-error
 
 from . import mcp_to_blender_server
+from . import generate_panel
 from . import labels_panel
 
 _PORT_MIN = 1024
@@ -342,12 +344,14 @@ _classes = (
     _AGENT_BRIDGE_OT_server_start,
     _AGENT_BRIDGE_OT_server_stop,
     *labels_panel.classes,
+    *generate_panel.classes,
 )
 
 
 def register() -> None:
     for cls in _classes:
         bpy.utils.register_class(cls)
+    generate_panel.register()
     _cli_commands.append(bpy.utils.register_cli_command("agent_bridge", _cli_execute_handler))
 
     # Defer auto-start so the server does not slow down Blender's startup.
@@ -377,5 +381,6 @@ def unregister() -> None:
     mcp_to_blender_server.stop()
     if bpy.app.timers.is_registered(execute_interactive.run):
         bpy.app.timers.unregister(execute_interactive.run)
+    generate_panel.unregister()
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)

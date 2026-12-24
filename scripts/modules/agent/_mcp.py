@@ -28,6 +28,7 @@ from . import checkpoint as _checkpoint
 from . import contact as _contact
 from . import critique as _critique
 from . import docs as _docs
+from . import generate as _generate
 from . import health as _health
 from . import image as _image
 from . import library as _library
@@ -50,14 +51,18 @@ __all__ = (
     "critique_submit",
     "diagnostic_sheet",
     "encoder_panels",
+    "generate_cancel",
+    "generate_load",
+    "generate_start",
+    "generate_status",
     "image_framing",
     "library_search",
+    "look",
     "loop_abandon",
     "loop_begin",
     "loop_decide",
     "loop_rebase",
     "loop_step",
-    "look",
     "loop_take_regeneration",
     "memory",
     "mesh_health",
@@ -639,6 +644,33 @@ def image_framing(path: str) -> dict[str, Any]:
     if not file.is_file():
         raise ValueError(f"path {path!r} is not a file")
     return dict(_image.framing(file))
+
+
+def generate_start(pictures: str | Mapping[str, str], options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.generate.start``: begin making a 3D model of the pictures, in the background."""
+    return dict(_generate.start(pictures, **options))
+
+
+def generate_status(job: str | None = None) -> dict[str, Any]:
+    """
+    ``agent.generate.status`` of ``job``.
+
+    :return: The status; without ``job``, {"ready", "reason", "views", "download_gb"} as
+        ``agent.generate.ready`` gives them, and "jobs", the latest generations' statuses.
+    """
+    if job is None:
+        return {**_generate.ready(), "jobs": _generate.jobs()}
+    return dict(_generate.status(job))
+
+
+def generate_load(job: str, location: Sequence[float] | None = None) -> dict[str, Any]:
+    """``agent.generate.load``: put a finished model into the open file."""
+    return dict(_generate.load(job, location=location))
+
+
+def generate_cancel(job: str) -> dict[str, Any]:
+    """``agent.generate.cancel``: stop a generation."""
+    return _generate.cancel(job)
 
 
 def library_search(root: str, query: str = "", kind: str | None = None, tags: Sequence[str] | None = None,
