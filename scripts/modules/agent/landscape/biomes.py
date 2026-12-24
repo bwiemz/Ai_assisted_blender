@@ -22,6 +22,7 @@ import numpy as np
 import numpy.typing as npt
 
 from .._numbers import number, shown, whole
+from .._result import returns
 from ..terrain import (
     Heightfield,
     _bilinear,
@@ -202,6 +203,7 @@ class Cover:
     colour: F32
     table: dict[str, Biome] = field(default_factory=dict[str, Biome])
 
+    @returns(dynamic=True)
     def shares(self) -> dict[str, float]:
         """How much of the land each biome holds, 0 to 1, the biggest first."""
         totals = {name: float(w.mean()) for name, w in self.weights.items()}

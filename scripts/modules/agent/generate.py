@@ -234,6 +234,8 @@ def jobs(limit: int = 20) -> list[dict[str, Any]]:
     return [_shown(state) for state in _jobs.recent(whole(limit, "limit", low=1))]
 
 
+@returns("job", "name", "state", "progress", "message", "seconds_left", "error", "warnings", "glb", "faces", "size",
+         "folder")
 def cancel(job: str) -> dict[str, Any]:
     """Stop a generation and return its ``status``; one that has ended is left as it is."""
     return _shown(_jobs.cancel(_jobs.find(job)))
