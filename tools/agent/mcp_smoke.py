@@ -13,6 +13,7 @@ Never touches port 9876 (stock Blender MCP) or 9877 (an interactive blender-agen
 ``--units`` runs only the in-process checks of the server's helpers (no Blender needed).
 """
 
+import ast
 import asyncio
 import base64
 import importlib.util
@@ -99,6 +100,8 @@ def json_of(result: CallToolResult) -> dict[str, Any]:
         # FastMCP wraps non-object return types as {"result": ...}.
         inner = content.get("result")
         return cast("dict[str, Any]", inner) if isinstance(inner, dict) and len(content) == 1 else content
+    if result.isError:
+        raise RuntimeError(f"the tool failed: {text_of(result)}")
     return cast("dict[str, Any]", json.loads(text_of(result)))
 
 
@@ -951,6 +954,26 @@ def unit_failed_spawn_keeps_job_limit(checks: Checks) -> None:
         checks.check(most == 1, f"at most one job runs with BLENDER_AGENT_MAX_JOBS=1 (got {most} at once)")
 
 
+def unit_tools_call_known_functions(checks: Checks) -> None:
+    """Every function of ``agent._mcp`` a tool calls is there, and may be called."""
+    import blmcp.tools
+    from blmcp.tools_helpers import agent_call
+
+    called: set[str] = set()
+    for path in Path(blmcp.tools.__path__[0]).glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "call_agent" \
+                    and node.args and isinstance(node.args[0], ast.Constant):
+                called.add(str(node.args[0].value))
+    bridge_side = Path(__file__).resolve().parents[2] / "scripts" / "modules" / "agent" / "_mcp.py"
+    there = {node.name for node in ast.parse(bridge_side.read_text(encoding="utf-8")).body
+             if isinstance(node, ast.FunctionDef)}
+    allowed = agent_call._FUNCTIONS  # pyright: ignore[reportPrivateUsage]
+    checks.check(bool(called) and called == allowed,
+                 f"the {len(called)} functions tools call are those allowed (differing: {sorted(called ^ allowed)})")
+    checks.check(called <= there, f"agent._mcp has them all (missing: {sorted(called - there)})")
+
+
 def unit_encoder_plan(checks: Checks) -> None:
     """agent_encoder_scores draws the panels each model reads, and Reward3D's four views."""
     from blmcp.tools import agent_critic
@@ -1016,7 +1039,8 @@ def unit_documentation_search(checks: Checks) -> None:
 
 
 def run_units(checks: Checks) -> None:
-    for unit in (unit_encoder_plan, unit_busy_bridge_is_kept, unit_job_result_survives_exit_code, unit_prune_keeps_other_servers_jobs,
+    for unit in (unit_tools_call_known_functions, unit_encoder_plan, unit_busy_bridge_is_kept,
+                 unit_job_result_survives_exit_code, unit_prune_keeps_other_servers_jobs,
                  unit_script_error_lines_are_read, unit_exit_stops_queued_jobs, unit_relative_jobs_dir,
                  unit_status_answers_while_bridge_starts, unit_failed_spawn_keeps_job_limit,
                  unit_documentation_search):

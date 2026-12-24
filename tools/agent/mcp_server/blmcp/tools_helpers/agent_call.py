@@ -26,6 +26,7 @@ _FUNCTIONS = frozenset((
     "api_reference",
     "build_node_tree",
     "checkpoint",
+    "contact",
     "critique_packet",
     "critique_submit",
     "diagnostic_sheet",
