@@ -409,6 +409,33 @@ class PolishSurfaceTest(unittest.TestCase):
         moved = np.linalg.norm(co_of(obj)[corner_verts(mesh)] - before, axis=1)
         self.assertLessEqual(float(moved.max()), 1e-4 + 1e-9)
 
+    def test_shading_keeps_a_parts_own_hard_edges(self) -> None:
+        """
+        A flat-shaded box, all one part, keeps its square edges: its sides shade as flat as they were. Its gentle
+        ones go smooth.
+        """
+        for op in ("recalc_weighted_normals", "transfer_normal_cage"):
+            with self.subTest(op=op):
+                _ = bpy.ops.wm.read_factory_settings(use_empty=True)
+                box = grid_cube("Box", 3)
+                mesh = mesh_of(box)
+                middle = int(np.argmin(np.linalg.norm(co_of(box) - [0.0, 0.0, 0.5], axis=1)))
+                mesh.vertices[middle].co.z += 0.03  # a gentle rise in the top: under 7 degrees
+                mesh.update()
+                _ = parts.assign(box, ["box"] * len(mesh.polygons))
+                square = np.array([sum(abs(abs(c) - 0.5) < 1e-6 for c in each) for each in co_of(box)]) >= 2
+                _ = polish.apply(box, op, "box")
+                sharp = np.zeros(len(mesh.edges), dtype=np.bool_)
+                cast(Any, mesh.attributes["sharp_edge"]).data.foreach_get("value", sharp)
+                ends = ints(mesh.edges, "vertices", len(mesh.edges) * 2).reshape(-1, 2)
+                np.testing.assert_array_equal(sharp, square[ends].all(axis=1))
+                self.assertFalse(any(face.use_smooth is False for face in mesh.polygons))
+                if op == "recalc_weighted_normals":
+                    sides = np.abs(centres(box)[corner_faces(mesh)][:, :2]).max(axis=1) > 0.5 - 1e-6
+                    flat = np.zeros((len(mesh.polygons), 3))
+                    mesh.polygons.foreach_get("normal", flat.ravel())
+                    self.assertLess(float(angles(corner_normals(mesh)[sides], flat[corner_faces(mesh)][sides]).max()), STORED)
+
     def test_shading_keeps_other_parts_automatic(self) -> None:
         """
         On a mesh without custom normals, the shading operators leave the other parts' normals

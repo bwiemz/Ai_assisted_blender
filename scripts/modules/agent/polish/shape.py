@@ -214,18 +214,9 @@ def _face_normals(region: Region) -> Floats:
     return found
 
 
-def _edge_faces(region: Region) -> tuple[Ints, Ints, Ints]:
-    """The edges two faces share: each one's index and its two faces."""
-    order = np.argsort(region.corner_edges, kind="stable")
-    edges, faces = region.corner_edges[order], region.corner_faces[order]
-    first = np.flatnonzero(np.r_[True, edges[1:] != edges[:-1]])
-    two = first[np.diff(np.r_[first, len(edges)]) == 2]
-    return edges[two], faces[two], faces[two + 1]
-
-
 def _flat_sides(region: Region, flat: Bools, normal: Floats) -> Ints:
     """Each flat face's side (faces joined across edges with normals within the flat limit), else -1."""
-    _edges, first, second = _edge_faces(region)
+    _edges, first, second = region.edge_faces()
     near = np.einsum("ij,ij->i", normal[first], normal[second]) >= math.cos(math.radians(_FLAT_DEGREES))
     joined = flat[first] & flat[second] & near
     label = components(len(flat), np.stack([first[joined], second[joined]], axis=1))

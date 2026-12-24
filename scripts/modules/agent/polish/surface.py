@@ -34,7 +34,8 @@ UV.
   is ``place_seams`` with no room (the part keeps its seams and UVs).
 
 The shading operators shade the part smooth (a flat face shows no custom normal), marking sharp
-the edges where one of its flat faces met another part's, so the crease there stays.
+the edges where one of its flat faces met another part's, and its own hard edges between flat faces,
+so the creases there stay.
 """
 
 from __future__ import annotations
@@ -76,6 +77,9 @@ _MASKS = ("mask_curvature", "mask_cavity", "mask_ao")
 _TURN = 1.0
 #: The concavity that reads 1 in ``mask_cavity``: neighbours rising at 30 degrees on average.
 _DEEP = 0.5
+#: How far apart two flat faces of a part turn, in degrees, for the edge between them to be one it is meant to
+#: have: it stays sharp when the part is shaded smooth. What ``agent.defects`` takes for a hard edge.
+_HARD_DEGREES = 40.0
 #: hardsurface.chamfer's longest name.
 _CHAMFER_NAME = 32
 #: The temporary vertex group of a part's own vertices.
@@ -148,8 +152,8 @@ def _corner_normals(mesh: bpy.types.Mesh) -> Floats:
 def _shade_smooth(region: Region) -> None:
     """
     Shade the part's faces smooth, first marking sharp each edge between one of its flat faces
-    and another part's face: the crease there stays, and the other part's corners keep their
-    normals.
+    and another part's face (the crease there stays, and the other part's corners keep their
+    normals), and each edge beside one of its flat faces where the part bends hard.
     """
     mesh = region.mesh
     flat = _bools(mesh, "sharp_face", 'FACE', len(mesh.polygons))
@@ -157,6 +161,10 @@ def _shade_smooth(region: Region) -> None:
     if not flat_part.any():
         return
     crease = _edges_of(region, flat_part[region.corner_faces]) & _edges_of(region, ~region.in_part[region.corner_faces])
+    normal = _floats("normal", mesh.polygons, 3)
+    edges, first, second = region.edge_faces()
+    hard = np.einsum("ij,ij->i", normal[first], normal[second]) < math.cos(math.radians(_HARD_DEGREES))
+    crease[edges[hard & (flat_part[first] | flat_part[second])]] = True
     if crease.any():
         _set_bools(mesh, "sharp_edge", 'EDGE', _bools(mesh, "sharp_edge", 'EDGE', len(mesh.edges)) | crease)
     flat[region.in_part] = False

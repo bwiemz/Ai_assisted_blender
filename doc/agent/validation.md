@@ -3082,3 +3082,51 @@ A placement's bounds now come from its instanced components. An HLOD actor the e
 Setting the layer's editor loading behaviour in memory before the level opened was also tried. It hung the editor at `load_level`, most likely on a save prompt for the changed layer. Nothing was saved.
 
 **The masters were not rebuilt again.** D124's docstrings changed `build_toon_master.py`, so its digest changed and the masters were due one rebuild. The run's last gym run, polish's, after gym and lighting, logged no rebuild.
+
+---
+
+# Measured defects: the loop on pieces made here
+
+The loop of Phase B fixed 11 % of its seeded defects. Since then it measures a part's surface and outline itself (`agent.evidence`), tries several repairs of a defect and keeps the one that measures best, and can rebuild a lumpy or melted part from the smooth sides it is made of (`refit_sides`, `recut_edges`). This is what it fixes now, on other assets than Phase B's.
+
+**The two numbers do not compare.** Phase B's assets are not in the repository, so they could not be run again. These cases are pieces this toolkit makes: a wall, an inner corner, a roof edge, two arches and a spiral stair, cut to at most 60,000 faces, about as dense as a generated model. All but the stair have large flat or evenly curved sides, which is what the two new operators look for. An oak or a face has none. The rate on Phase B's 20 cases is not known.
+
+There are 24 cases: each piece's part `base` (its lower 60 %) with each of `lumpy`, `melted_edges` and `proportion_drift`, at strength 1.0 and seed 0, and each piece once with nothing wrong. Each is one loop, at most 3 tries, as in Phase B, with the same measure of fixed: at most half of the render change left, and no Gate 1 check lost.
+
+The critic was a fresh subagent each round, shown only the round's folder. `tools/agent/validate_gap6_loop.py` with `made` for the assets reproduces the numbers from the answers. The run was on 2026-12-24, at 030fabce.
+
+```sh
+$B $V made <out>    # B and V as in Phase B; the critic answers <out>/rounds/<NN> between runs
+```
+
+## The numbers
+
+7 rounds, 96 critic answers, none refused, nothing spent.
+
+| Defect | Cases | Named by the first critique | Fixed | With a regression |
+|---|---|---|---|---|
+| lumpy | 6 | 6 | 4 | 0 |
+| melted_edges | 6 | 6 | 6 | 0 |
+| proportion_drift | 6 | 6 | 6 | 0 |
+| **overall** | 18 | 18 | **16 (89 %)** | 0 |
+| nothing wrong | 6 | 0 | all 6 left as they were | 0 |
+
+- **Not fixed:** the lumpy stair (c10, 53 % of the change left) and the lumpy roof edge (c17, 52 %). Both came close to the 50 % that counts, and the critic still named lumps at its last look.
+- **Only just fixed:** the melted stair (c20, 48 % left) and the inner corner's proportions (c19, 42 %). The other 14 have 0 to 35 % left.
+- **Nothing wrong:** five ended `clean`. The stair ended `inconclusive`: its faces lie 0.51 degrees off its sides, and a sound one's may lie 0.5.
+- **Tries per part:** mean 2.17, at most 3. The loops ended 3 `clean`, 10 `done` (out of tries) and 5 `exhausted` (nothing left to try), so most fixed parts were not declared clean by the loop itself.
+- **The pairs:** 39. 23 were kept, 9 lost to the before, 6 were ties and 1 was rolled back for a Gate 1 regression (`uv_overlap`).
+- **Time:** the last run replayed all 24 cases in 750 s on 4 cores.
+
+## What limits them
+
+- The operators and limits were worked out on these same pieces with the same defects, and no others were held back to test on. Take the rate as what the loop does where a part has clear sides, not as what it does on any asset.
+- The defects are seeded at full strength, and the critic named every one at its first look. Phase B's critic named 9 of 20.
+- The critic is a language model standing in for the agent. In a pair it sees both orders in one sitting, so its two answers are not independent.
+- `inconsistent_back` is left out: it routes to a paid regeneration. `plastic` still shows in no panel; `agent.evidence` measures it.
+
+## What the run found
+
+| Finding | What changed |
+|---|---|
+| The last try of six lumpy parts and a melted one, `recalc_weighted_normals` with `transfer_normal_cage`, lost all 7 times. Both shade the part smooth, and on a flat-shaded part they marked no edge sharp but those where it meets another, so its own hard edges went soft. | They now keep a flat-shaded part's own hard edges sharp (40 degrees and up). This came after the run: the numbers above are without it, and what it does to them was not measured. |

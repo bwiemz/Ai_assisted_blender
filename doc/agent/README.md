@@ -963,8 +963,10 @@ Add-ons and extensions installed into the stock config do not come across with i
   encoders caught 11 % of seeded defects at no false rejects; the critic's rubric caught 55 %, an
   upper bound. The taste critic scores nothing until it has been trained on labelled assets.
   Nothing sees a `plastic` material change in the panels.
-- **The loop fixes little on its own.** On 20 seeded defects it fixed 11 % (proportion drift) with
-  no regressions. Lumps and melted edges were not fixed by the operators the router tried.
+- **What the loop fixes on real assets is not known.** On 18 seeded defects of building pieces made
+  here, with clear flat or evenly curved sides, it fixed 16 with no regressions. On 20 of game assets,
+  before it measured parts and rebuilt their sides, it had fixed 11 %; those were not run again. A
+  part without such sides (a tree, a face) has only the older operators.
 - **The hero's fit is a start, not a match.** On Lyra's concept the fitted base reached a front
   silhouette IoU of 0.41, and 0.51 once dressed.
 - **The toon master costs 710 pixel instructions,** over every tier's budget (T1 400, T2 300,
