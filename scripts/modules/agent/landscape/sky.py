@@ -42,6 +42,8 @@ _LATITUDE = 45.0
 _CLOUDS = 0.3
 #: The property of a sun: what ``daylight`` set it to, as JSON.
 RECORD = "agent_daylight"
+#: The property of a scene lit by ``agent.lighting``.
+_MOOD = "agent_lighting"
 
 # By the sun's height in degrees: the light's strength and colour, the sky overhead, at the horizon and
 # below it, how strong the glow about the sun is and its colour, and how far the stars are out.
@@ -178,17 +180,29 @@ def _key(owner: Any, path: str, frame: int | None) -> None:
 
 def _set(sun: bpy.types.Object, hour: float, month: float, latitude: float, clouds: float, frame: int | None
          ) -> tuple[float, float]:
-    """Turn and colour a sun, its moon and its sky."""
+    """Turn and colour a sun, its moon and its sky for a time of the day."""
     height, bearing = sun_at(hour, month, latitude)
+    # The moon stands across from the sun, never under the horizon's haze.
+    moon = max(28.0, min(max(-height, 0.0) * 1.4, 70.0)), bearing + 160.0
+    stand(sun, height, bearing, clouds, moon, drift=0.05 * hour, frame=frame)
+    sun[RECORD] = json.dumps({"hour": hour, "month": month, "latitude": latitude, "clouds": clouds})
+    return height, bearing
+
+
+def stand(sun: bpy.types.Object, height: float, bearing: float, clouds: float, moonrise: tuple[float, float], *,
+          drift: float = 0.0, frame: int | None = None) -> None:
+    """
+    Turn and colour a sun of ``make``, its moon and its sky for the sun ``height`` degrees above the horizon at a
+    ``bearing`` clockwise from north, and the moon at the height and bearing of ``moonrise``.
+    """
     strength, light, overhead, horizon, below, glow, glow_colour, stars = _mixed(height)
     grey = 0.55 * clouds
     moon = sun.get("agent_moon")
-    # The moon stands across from the sun, never under the horizon's haze.
     rise = max(-height, 0.0)
     # An overcast sun is weaker, and what it lights is greyer.
     lamps: list[tuple[object, float, float, float, Colour]] = [
         (sun, height, bearing, strength * (1.0 - 0.75 * clouds ** 3), light),
-        (moon, max(28.0, min(rise * 1.4, 70.0)), bearing + 160.0, _MOONLIGHT * min(max(rise - 4.0, 0.0) / 6.0, 1.0),
+        (moon, *moonrise, _MOONLIGHT * min(max(rise - 4.0, 0.0) / 6.0, 1.0),
          (0.55, 0.7, 1.0))]
     for lamp, up, turn, energy, colour in lamps:
         if not isinstance(lamp, bpy.types.Object) or not isinstance(lamp.data, bpy.types.Light):
@@ -219,7 +233,7 @@ def _set(sun: bpy.types.Object, hour: float, month: float, latitude: float, clou
         inputs: dict[str, Any] = {
             "Overhead": (*dulled(overhead), 1.0), "Horizon": (*dulled(horizon), 1.0), "Below": (*below, 1.0),
             "Glow Colour": (*glow_colour, 1.0), "Glow": glow * (1.0 - 0.6 * clouds), "Stars": stars, "Clouds": clouds,
-            "Cloud Colour": (*white, 1.0), "Cloud Shade": (*shade, 1.0), "Cloud Drift": 0.05 * hour}
+            "Cloud Colour": (*white, 1.0), "Cloud Shade": (*shade, 1.0), "Cloud Drift": drift}
         for name, value in inputs.items():
             node = tree.nodes.get(name)
             if node is not None:
@@ -230,8 +244,6 @@ def _set(sun: bpy.types.Object, hour: float, month: float, latitude: float, clou
             for socket, value in zip(aimed.inputs, toward, strict=True):
                 cast("Any", socket).default_value = value
                 _key(socket, "default_value", frame)
-    sun[RECORD] = json.dumps({"hour": hour, "month": month, "latitude": latitude, "clouds": clouds})
-    return height, bearing
 
 
 def read(sun: bpy.types.Object) -> dict[str, float]:
@@ -307,6 +319,10 @@ def daylight(hour: float = HOUR, *, latitude: float | None = None, clouds: float
     scene = bpy.context.scene
     if scene is None:
         raise RuntimeError("there is no scene to light")
+    if _MOOD in scene:  # the last one asked has the say
+        from ..lighting import clear
+
+        _ = clear(scene)
     suns: Sequence[bpy.types.Object] = _suns(scene)
     if not suns:
         land = next((c for c in scene.collection.children_recursive if LANDSCAPE in c), None)

@@ -269,9 +269,30 @@ def _gather(built: bpy.types.Collection, root: bpy.types.Object, own: bpy.types.
     pieces = [obj for obj in built.all_objects if obj != own]
     for obj in pieces:
         obj[PIECE] = root
-        obj[_PLACE] = obj.location[:]  # not evaluated yet: where it is by its own channels
-        obj.matrix_world = place @ obj.matrix_basis
+        # Not evaluated yet: where it is by its own channels and those of what it stands on.
+        spot, holder = obj.matrix_basis, obj.parent
+        while holder is not None and holder != own:
+            spot, holder = holder.matrix_basis @ spot, holder.parent
+        obj[_PLACE] = spot.translation[:]
+        if obj.parent is None:
+            obj.matrix_world = place @ spot
+    if own != root:
+        for obj in pieces:
+            if obj.parent == own:
+                obj.parent = root
     return len(pieces)
+
+
+def _titled(thing: Thing, values: Mapping[str, Value]) -> str:
+    """What a thing is called when nobody says: some by a setting, as a room is a Tavern."""
+    return str(values[thing.named]).replace("_", " ").title() if thing.named else thing.label
+
+
+def _spill(built: bpy.types.Collection) -> None:
+    """Put a collection's objects in the active one instead."""
+    for obj in list(built.objects):
+        bpy.context.collection.objects.link(obj)
+    bpy.data.collections.remove(built)
 
 
 def _own(built: bpy.types.Collection) -> bpy.types.Object:
@@ -291,7 +312,7 @@ def make(kind: str, settings: Mapping[str, Any] | None = None, *, at: Sequence[f
         character is where that is.
     :param on: For what needs one, the curve it follows or the character it goes on. Without a curve
         a short bend is made at ``at``, to be edited (then ``change`` the thing to follow it).
-    :param name: The object's name; None is the thing's own.
+    :param name: The object's name; None is the thing's own (a room is called by its kind).
     :return: ``object`` (its name: a town's is its ground), ``kind``,
         ``settings``, ``on`` (the curve's or character's name, or None), ``objects`` (how many) and
         ``seconds``.
@@ -301,7 +322,7 @@ def make(kind: str, settings: Mapping[str, Any] | None = None, *, at: Sequence[f
     """
     kind, thing = _thing(kind)
     values = _filled(kind, thing, settings)
-    label = thing.label if name is None else name
+    label = _titled(thing, values) if name is None else name
     if not isinstance(cast(object, label), str) or not label:
         raise TypeError(f"name must be a non-empty string, not {shown(name)}")
     scene = bpy.context.scene
@@ -322,6 +343,8 @@ def make(kind: str, settings: Mapping[str, Any] | None = None, *, at: Sequence[f
             root = _own(built)
             root.name = label
             pieces = _gather(built, root, root, Matrix.Translation(place[:]))
+            if thing.loose:
+                _spill(built)
         else:
             root = built
         if thing.dress is not None:
@@ -365,8 +388,9 @@ def _take_mesh(root: bpy.types.Object, made: bpy.types.Object, record: Mapping[s
     new.name = name
 
 
-def _take_pieces(root: bpy.types.Object, fresh: bpy.types.Collection, record: Mapping[str, Any]) -> int:
-    """Give a thing of many the mesh and pieces of one made anew, where it stands. How many pieces."""
+def _take_pieces(root: bpy.types.Object, fresh: bpy.types.Collection, record: Mapping[str, Any], *, loose: bool) -> int:
+    """Give a thing of many the mesh and pieces of one made anew, where it stands. How many pieces. ``loose`` ones
+    are among other things in their collection."""
     home = next((c for c in root.users_collection if c.name in bpy.data.collections), bpy.context.collection)
     old = _pieces(root)
     data = [obj.data for obj in old]
@@ -388,7 +412,7 @@ def _take_pieces(root: bpy.types.Object, fresh: bpy.types.Collection, record: Ma
     for key, value in list(fresh.items()):
         home[key] = value
     bpy.data.collections.remove(fresh)
-    if before != after:
+    if before != after and not loose:
         meshes = {obj.data.session_uid: obj.data for obj in pieces if obj.data is not None}
         for block in (*pieces, *inner, *meshes.values()):
             if block.name.startswith(before):
@@ -418,7 +442,8 @@ def change(obj: bpy.types.Object, settings: Mapping[str, Any] | None = None, *, 
         unknown setting, or settings that do not go together. The thing is left as it was then.
     """
     root, record, kind, thing = _made(obj)
-    values = _filled(kind, thing, settings, _known(thing, record))
+    before = _known(thing, record)
+    values = _filled(kind, thing, settings, before)
     if thing.fixed:
         raise ValueError(f"obj: a {kind} is made once; its shape keys change it (agent.hero.sliders)")
     if root.mode != 'OBJECT':
@@ -445,13 +470,19 @@ def change(obj: bpy.types.Object, settings: Mapping[str, Any] | None = None, *, 
         raise
     pieces = 0
     if isinstance(built, bpy.types.Collection):
-        pieces = _take_pieces(root, built, record)
+        pieces = _take_pieces(root, built, record, loose=thing.loose)
     else:
         if GARMENT_MARK in built:
             root[GARMENT_MARK] = 1
         _take_mesh(root, built, record)
     if thing.dress is not None:
         thing.dress(root, values, base)
+    was = _titled(thing, _filled(kind, thing, None, before))
+    if thing.named and root.name.split(".")[0] == was:  # a Kitchen made a Tavern; one named by hand stays that
+        for home in root.users_collection:
+            if home.name.split(".")[0] == was:
+                home.name = _titled(thing, values)
+        root.name = _titled(thing, values)
     _remember(root, kind, values, base, time.perf_counter() - started, pieces)
     bpy.context.view_layer.update()
     return {"object": root.name, "kind": kind, "settings": dict(values), "on": None if base is None else base.name,

@@ -20,7 +20,7 @@ from typing import Any, override
 import addon_utils
 import bpy
 import numpy as np
-from agent import _mcp, building, city, create, garment
+from agent import _mcp, building, city, create, garment, interior
 from agent._things import THINGS
 from agent.landscape import plants
 
@@ -37,6 +37,9 @@ QUICK: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
     "BRIDGE": ({}, {"width": 5.0}),
     "TRACK": ({}, {"gauge": 1.0}),
     "TUBE": ({}, {"radius": 0.2}),
+    "ROOM": ({"kind": "BATHROOM"}, {"style": "RUSTIC"}),
+    "HOME": ({"bedrooms": 1, "width": 8.0, "depth": 7.0}, {"bedrooms": 2, "width": 11.0}),
+    "FURNITURE": ({"kind": "TABLE_LAMP"}, {"kind": "ARMCHAIR"}),
 }
 
 
@@ -74,6 +77,11 @@ class TableTest(unittest.TestCase):
         self.assertEqual(choices["ROOF"]["kind"], {"PAGODA", *building.ROOF_KINDS} - {"FLAT"})
         self.assertEqual(choices["TREE"]["kind"], set(plants.KINDS) - {"BOULDER"})
         self.assertEqual(choices["GARMENT"]["fabric"], set(garment.FABRICS))
+        self.assertEqual(choices["ROOM"]["kind"], set(interior.ROOMS))
+        self.assertEqual(choices["ROOM"]["style"], {"AUTO", *interior.STYLES})
+        self.assertEqual(choices["HOME"]["style"], set(interior.STYLES))
+        self.assertEqual(choices["FURNITURE"]["kind"], set(interior.PIECES))
+        self.assertEqual(choices["FURNITURE"]["style"], set(interior.STYLES))
 
     def test_settings_are_whole(self) -> None:
         icons = set(bpy.types.UILayout.bl_rna.functions["prop"].parameters["icon"].enum_items.keys())
@@ -121,7 +129,10 @@ class MakeTest(Clean):
                 self.assertEqual(again["settings"], {**made["settings"], **other})
                 self.assertEqual(create.settings(obj), again["settings"])
                 np.testing.assert_allclose(obj.matrix_world, place, atol=1e-6)
-                if kind != "TOWN":  # its ground may stay the same
+                if kind in {"ROOM", "HOME", "FURNITURE"}:  # other things are in it: those, and nothing of the last
+                    self.assertEqual(set(bpy.data.objects), set(create.pieces_of(obj)))
+                    self.assertTrue(all(mesh.users for mesh in [*bpy.data.meshes, *bpy.data.lights]))
+                elif kind != "TOWN":  # its ground may stay the same
                     self.assertNotEqual(create._mark(obj), mark)
                     self.assertEqual({k: len(v) for k, v in blocks().items() if k != "materials"},
                                      {k: len(v) for k, v in before.items() if k != "materials"})
