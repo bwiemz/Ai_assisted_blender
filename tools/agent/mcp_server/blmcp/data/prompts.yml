@@ -57,6 +57,11 @@ initial_instructions: |
   Reuse before you model:
     * `agent_library_search` - assets already in a local asset library folder, by words, kind
       and tags; `agent.library` adds, loads (link or append) and finds similar shapes.
+  Make big things in one call:
+    * `agent_generate_3d` - a picture to a textured 3D model on this computer, at no cost;
+      `agent_generate_status` follows it and `agent_generate_load` brings it in.
+    * `agent_landscape` - mountains, canyons, islands and more, with rivers, waterfalls, lakes,
+      caves and biomes full of plants; `agent_cave` digs a cave alone.
   Never guess Blender names:
     * `agent_node_schema` / `agent_rna_schema` - exact node types, sockets, properties and
       enum values of this build.
@@ -79,7 +84,7 @@ initial_instructions: |
   animation from intent, lip sync, shape builders (lofts, sweeps, arches, roofs, stairs,
   railings), the toon look and its engine material, style checks, anime eyes and face shapes,
   outfit details, modular kits, buildings and cities, set dressing, ragdolls, combat moves,
-  cutscenes, crowds, large worlds, stylized nature, gameplay data, vehicles, an asset library,
+  cutscenes, crowds, large worlds, landscapes and biomes, stylized nature, gameplay data, vehicles, an asset library,
   engine exports checked by a round-trip through Unreal, part ids (`agent.parts`), gates,
   polish operators, the refinement loop, the hero base character and part regeneration. Its dict results name their keys:
   a key that is not there raises a KeyError listing the keys there are. `execute_blender_code`

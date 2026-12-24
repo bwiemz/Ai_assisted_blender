@@ -330,6 +330,16 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      and ran_notes.get("health", {}).get("RunPlane", {}).get("boundary_edges") == 4
                      and ran_notes.get("result") == {"made": "RunPlane"},
                      f"agent_run answers with the result, the new object, its health and a picture (got {text_of(ran)[:400]})")
+        figures = await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nc = bpy.data.objects['Cube']\nc.location.z = 0.3\n"
+            "result = {'z': c.location.z, 'third': 1 / 3, 'text': '{ \"a\": 1 }'}\nc.location.z = 0.0")})
+        checks.check('"z":0.3,"third":0.3333333333333333,' in text_of(figures) and "\n" not in text_of(figures)
+                     and json.loads(text_of(figures)) == figures.structuredContent
+                     and result_of(json_of(figures)).get("text") == '{ "a": 1 }',
+                     f"answers are compact JSON, no digit lost (got {text_of(figures)[:200]})")
+        titles = [tool.name for tool in (await session.list_tools()).tools
+                  if '"title": "' in json.dumps(tool.inputSchema) + json.dumps(tool.outputSchema)]
+        checks.check(not titles, f"no schema repeats its arguments' names as titles (got {titles})")
         broke = await session.call_tool("agent_run", {"code": (
             "import bpy\nbpy.data.objects.remove(bpy.data.objects['RunPlane'])\nraise ValueError('half way')")})
         kept = result_of(json_of(await session.call_tool("execute_blender_code", {
@@ -352,7 +362,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
             "device": "CPU", "samples": 2})
         render_images = [c for c in rendered.content if isinstance(c, ImageContent)]
         render_size = struct.unpack(">II", base64.b64decode(render_images[0].data)[16:24]) if render_images else None
-        checks.check(not rendered.isError and render_size == (48, 48) and '"device": "CPU"' in text_of(rendered),
+        checks.check(not rendered.isError and render_size == (48, 48) and json.loads(text_of(rendered)).get("device") == "CPU",
                      f"agent_render draws the cube in Cycles (got {render_size}, {text_of(rendered)[:300]})")
         placed = json_of(await session.call_tool("agent_contact", {"objects": ["RunPlane"]}))
         checks.check(placed.get("floating", [{}])[0].get("objects") == ["RunPlane"],
