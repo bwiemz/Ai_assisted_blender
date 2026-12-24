@@ -48,9 +48,10 @@ import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Matrix, Vector
-from mathutils.bvhtree import BVHTree
+from mathutils import Matrix
 
+from . import _weights
+from ._nearest import Surface
 from ._numbers import as_float, finite, shown
 from ._result import returns
 from .garment.fabric import FABRICS, Fabric
@@ -557,12 +558,7 @@ class Sim:
         group = obj.vertex_groups.get(pin_group)
         if group is None:
             raise ValueError(f"{obj.name!r} has no vertex group {pin_group!r}")
-        pinned: list[int] = []
-        for vertex in _mesh(obj).vertices:
-            for element in vertex.groups:
-                if element.group == group.index and element.weight >= 0.5:
-                    pinned.append(vertex.index)
-        return np.array(pinned, dtype=np.int32)
+        return np.flatnonzero(_weights.of_group(_mesh(obj), group.index) >= 0.5).astype(np.int32)
 
     def add_softbody(self, obj: bpy.types.Object, *, pressure: float = 1.0, stiffness: float = 2000.0,
                      density: float = 500.0, friction: float = 0.5) -> str:
@@ -666,7 +662,7 @@ class Sim:
         tris = tris.reshape(-1, 3)
         if np.linalg.det(matrix[:3, :3]) < 0.0:  # a mirroring transform turns the faces inside out
             tris = tris[:, ::-1]
-        tree = BVHTree.FromPolygons(world.tolist(), tris.tolist())
+        surface = Surface(world, tris)
         low, high = world.min(axis=0), world.max(axis=0)
         step = 2.0 * radius
         # Count first: a tiny radius must not allocate the lattice before it is refused.
@@ -678,20 +674,13 @@ class Sim:
             raise ValueError(f"filling {obj.name!r} with grains of radius {radius} would test {cells} grid cells "
                              f"(at most {_MAX_GRAIN_CELLS}); use larger grains")
         axes = [lo + radius + step * np.arange(n) for lo, n in zip(low, counts, strict=True)]
-        inside: list[tuple[float, float, float]] = []
-        for x in axes[0]:
-            for y in axes[1]:
-                for z in axes[2]:
-                    point = Vector((x, y, z))
-                    location, normal, _, distance = tree.find_nearest(point)
-                    if location is None or normal is None or distance is None:
-                        continue
-                    # (a grain touching a wall is inside: allow the mesh's float32 rounding)
-                    if distance >= radius * (1.0 - 1e-5) and (point - location).dot(normal) < 0.0:
-                        inside.append((float(x), float(y), float(z)))
-        if not inside:
+        grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+        hits = surface.nearest(grid)
+        behind = np.einsum("ij,ij->i", grid - hits.location, surface.normals(hits.triangle)) < 0.0
+        # (a grain touching a wall is inside: allow the mesh's float32 rounding)
+        centres = grid[behind & (hits.distance >= radius * (1.0 - 1e-5))]
+        if not len(centres):
             raise ValueError(f"no grains of radius {radius} fit inside {obj.name!r} (is it closed?)")
-        centres = np.array(inside, dtype=np.float64)
         return centres + np.random.default_rng(seed).uniform(-jitter, jitter, centres.shape) * radius
 
     def add_strands(self, obj: bpy.types.Object, *, stiffness: float = 0.05, density: float = 0.01,

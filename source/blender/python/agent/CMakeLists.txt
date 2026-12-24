@@ -22,6 +22,7 @@ set(SRC
   agent_graph.cc
   agent_mesh_health.cc
   agent_mesh_maps.cc
+  agent_nearest.cc
   agent_py_module.cc
   agent_py_util.cc
   agent_raster_view.cc
@@ -33,6 +34,7 @@ set(SRC
   agent_voxel.cc
   agent_voxel_bind.cc
   agent_voxel_hull.cc
+  agent_weights.cc
   agent_tex2d.cc
   agent_terrain.cc
   agent_xpbd.cc

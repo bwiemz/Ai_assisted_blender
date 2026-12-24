@@ -36,6 +36,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import kdtree
 
+from .. import _weights
 from .._numbers import number
 from .._result import returns
 from ..retopo._common import edge_pairs, mesh_object, positions
@@ -261,13 +262,8 @@ class _Face:
         self.lateral = (self.co - self.origin) @ self.left  # + on the character's left
 
         self.groups: dict[str, Array] = {}
-        names = {g.index: g.name for g in obj.vertex_groups}
-        weights = {name: np.zeros(len(self.co)) for name in names.values()}
-        for v in mesh.vertices:
-            for g in v.groups:
-                name = names.get(g.group)
-                if name is not None:
-                    weights[name][v.index] = g.weight
+        painted = _weights.matrix(mesh, {g.index: g.index for g in obj.vertex_groups}, len(obj.vertex_groups))
+        weights = {g.name: painted[:, g.index].copy() for g in obj.vertex_groups}
         for name, w in weights.items():
             self.groups[name] = self._smooth(w)
         self.raw_groups: dict[str, Array] = weights  # as painted: shapes kept inside a group use these

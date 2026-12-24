@@ -21,6 +21,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Euler, Matrix, Vector
 
+from . import _weights
 from ._numbers import finite
 from ._posing import evaluated_positions, posing
 from ._result import returns
@@ -308,21 +309,15 @@ def bind(
         co = _positions(mesh) @ np.array(to_mesh.inverted().to_3x3()).T + np.array(to_mesh.inverted().translation)
         weights, all_names = _share_twist(weights, co, names, armature_obj, layout, limbs, max_influences)
 
-    for k, name in enumerate(all_names):
-        column = weights[:, k]
+    groups: dict[str, bpy.types.VertexGroup] = {}
+    for name, used in zip(all_names, weights.any(axis=0).tolist(), strict=True):
         group = mesh_obj.vertex_groups.get(name)
-        if group is None:
-            if not column.any():
-                continue
-            group = mesh_obj.vertex_groups.new(name=name)
-        else:
-            group.remove(list(range(len(mesh.vertices))))
-        for v in np.flatnonzero(column > 0.0).tolist():
-            group.add([v], float(column[v]), 'REPLACE')
-    for name in helpers:
-        group = mesh_obj.vertex_groups.get(name)
-        if group is not None:
-            group.remove(list(range(len(mesh.vertices))))
+        if group is not None or used:
+            groups[name] = group if group is not None else mesh_obj.vertex_groups.new(name=name)
+    kept = [k for k, name in enumerate(all_names) if name in groups]
+    emptied = [g for g in (mesh_obj.vertex_groups.get(name) for name in helpers if name not in groups) if g is not None]
+    _weights.assign(mesh_obj, [*groups.values(), *emptied],
+                    np.hstack((weights[:, kept], np.zeros((len(weights), len(emptied))))))
 
     attach(mesh_obj, armature_obj)
     return {
@@ -372,13 +367,7 @@ def _weight_matrix(mesh_obj: bpy.types.Object, names: Sequence[str]) -> Array:
     """Vertex x bone weights of the vertex groups named ``names`` (0 where absent)."""
     mesh = _mesh(mesh_obj)
     column = {g.index: names.index(g.name) for g in mesh_obj.vertex_groups if g.name in names}
-    weights = np.zeros((len(mesh.vertices), len(names)))
-    for v in mesh.vertices:
-        for element in v.groups:
-            k = column.get(element.group)
-            if k is not None:
-                weights[v.index, k] = element.weight
-    return weights
+    return _weights.matrix(mesh, column, len(names))
 
 
 @returns("unnormalized_verts", "over_influence_verts", "zero_weight_verts", "non_deform_groups",

@@ -31,6 +31,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Quaternion, Vector
 
+from .. import _weights
 from .._numbers import finite, number, shown, whole
 from .._result import returns
 from ..export.engines import EXPORT_SETTINGS, to_engine
@@ -204,12 +205,12 @@ def _part_weights(mesh_obj: bpy.types.Object, parts: Sequence[tuple[str, Sequenc
     for k, (_, weighing) in enumerate(parts):
         for name in weighing:
             columns.setdefault(name, []).append(k)
-    group_columns = {g.index: columns[g.name] for g in mesh_obj.vertex_groups if g.name in columns}
+    found = {g.index: columns[g.name] for g in mesh_obj.vertex_groups if g.name in columns}
+    each = _weights.matrix(mesh, {index: j for j, index in enumerate(found)}, len(found))
     weights = np.zeros((count, len(parts)))
-    for v in mesh.vertices:
-        for element in v.groups:
-            for k in group_columns.get(element.group, ()):
-                weights[v.index, k] += element.weight
+    for j, takers in enumerate(found.values()):
+        for k in takers:
+            weights[:, k] += each[:, j]
     return world, weights
 
 

@@ -28,6 +28,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 
+from .. import _weights
 from .._links import shortest
 from .._numbers import finite, number, shown
 from .._outline import OUTLINE_MODIFIER
@@ -562,13 +563,7 @@ def export_physics(
 
 
 def _point_weights(obj: bpy.types.Object, group: bpy.types.VertexGroup) -> Array:
-    mesh = cast(bpy.types.Mesh, obj.data)
-    weights = np.zeros(len(mesh.vertices))
-    for vertex in mesh.vertices:
-        for element in vertex.groups:
-            if element.group == group.index:
-                weights[vertex.index] = element.weight
-    return weights
+    return _weights.of_group(cast(bpy.types.Mesh, obj.data), group.index)
 
 
 def _attribute_slot(mesh: bpy.types.Mesh, name: str, data_type: str, arg: str) -> None:

@@ -44,6 +44,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Euler, Matrix
 
+from .. import _weights
 from .._numbers import number, shown
 from .._result import returns
 from ..checkpoint import transaction
@@ -424,12 +425,7 @@ def _rigid_head(obj: bpy.types.Object, armature: bpy.types.Object, marks: dict[s
     weakest = np.argsort(new, axis=1)[:, : max(len(names) - _BIND_INFLUENCES, 0)]
     np.put_along_axis(new, weakest, 0.0, axis=1)
     new /= new.sum(axis=1, keepdims=True)
-    vertices = taken.tolist()
-    for k, name in enumerate(names):
-        group = obj.vertex_groups[name]
-        group.remove(vertices)
-        for row in np.flatnonzero(new[:, k] > 0.0).tolist():
-            group.add([vertices[row]], float(new[row, k]), 'REPLACE')
+    _weights.assign(obj, [obj.vertex_groups[name] for name in names], new, taken)
 
 
 def _correctives(obj: bpy.types.Object, armature: bpy.types.Object) -> None:

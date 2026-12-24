@@ -19,8 +19,8 @@ from typing import Any, cast
 
 import bpy
 import numpy as np
-from mathutils.bvhtree import BVHTree
 
+from .._nearest import Surface
 from .._numbers import finite, shown
 from .._result import returns
 from ..parts import has_parts, transfer
@@ -138,7 +138,7 @@ class _Surface:
     key: bpy.types.Key
     basis: np.ndarray
     triangles: np.ndarray
-    tree: BVHTree
+    surface: Surface
     touching: float
 
     def __init__(self, mesh: bpy.types.Mesh) -> None:
@@ -150,7 +150,7 @@ class _Surface:
         triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
         mesh.loop_triangles.foreach_get("vertices", triangles)
         self.triangles = triangles.reshape(-1, 3)
-        self.tree = BVHTree.FromPolygons(self.basis.tolist(), self.triangles.tolist(), all_triangles=True)
+        self.surface = Surface(self.basis, self.triangles)
         size = float(np.max(self.basis.max(axis=0) - self.basis.min(axis=0))) if len(self.basis) else 0.0
         self.touching = _TOUCHING * size
 
@@ -160,22 +160,15 @@ class _Surface:
         (n x 3), a triangle facing away from its point's normal is passed over for the nearest
         facing its way close by, so a vertex of a closed upper lip never takes the lower lip's
         movement."""
-        nearest = np.empty_like(points)
-        found = np.empty(len(points), dtype=np.int64)
-        facing_ways = normals.tolist() if normals is not None else None
-        for i, point in enumerate(points.tolist()):
-            location, facing, index, distance = self.tree.find_nearest(point)
-            assert location is not None and facing is not None and index is not None and distance is not None  # the tree has triangles and no distance limit
-            if facing_ways is not None:
-                way = facing_ways[i]
-                if facing.dot(way) < 0.0:
-                    reach = _FACING_REACH * distance + self.touching
-                    better = [(d, loc, idx) for loc, n, idx, d in self.tree.find_nearest_range(point, reach)
-                              if n.dot(way) >= 0.0]
-                    if better:
-                        _, location, index = min(better, key=lambda item: item[0])
-            nearest[i] = location
-            found[i] = index
+        hits = self.surface.nearest(points)
+        nearest, found = hits.location, hits.triangle
+        if normals is not None:
+            away = np.flatnonzero(np.einsum("ij,ij->i", self.surface.normals(found), normals) < 0.0)
+            if len(away):
+                reach = _FACING_REACH * hits.distance[away] + self.touching
+                better = self.surface.nearest(points[away], reach=1.001 * float(reach.max()), ways=normals[away])
+                taken = better.distance <= reach
+                nearest[away[taken]], found[away[taken]] = better.location[taken], better.triangle[taken]
         corners = self.triangles[found]
         a, b, c = (self.basis[corners[:, k]] for k in range(3))
         v0, v1, v2 = b - a, c - a, nearest - a

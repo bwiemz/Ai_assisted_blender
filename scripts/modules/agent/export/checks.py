@@ -23,6 +23,7 @@ import bmesh
 import bpy
 import numpy as np
 
+from .. import _weights
 from .._result import returns
 from ._records import armature_of, follow_rename
 
@@ -199,7 +200,8 @@ def _weighted_groups(armature_obj: bpy.types.Object) -> set[str]:
             continue
         mesh = obj.data
         assert isinstance(mesh, bpy.types.Mesh)
-        used = {g.group for v in mesh.vertices for g in v.groups if g.weight > 0.0}
+        _verts, groups, weights = _weights.sparse(mesh)
+        used = np.unique(groups[weights > 0.0]).tolist()
         names |= {obj.vertex_groups[i].name for i in used if i < len(obj.vertex_groups)}
     return names
 
@@ -212,7 +214,9 @@ def _influences(obj: bpy.types.Object, armature_obj: bpy.types.Object) -> tuple[
     index_deform = {g.index for g in obj.vertex_groups if g.name in deform}
     mesh = obj.data
     assert isinstance(mesh, bpy.types.Mesh)
-    counts = [sum(1 for g in v.groups if g.group in index_deform and g.weight > 0.0) for v in mesh.vertices]
+    verts, groups, weights = _weights.sparse(mesh)
+    bearing = (weights > 0.0) & np.isin(groups, sorted(index_deform))
+    counts: list[int] = np.bincount(verts[bearing], minlength=len(mesh.vertices)).tolist()
     return counts, max(counts, default=0)
 
 
@@ -434,20 +438,16 @@ def _limit_influences(obj: bpy.types.Object, limit: int) -> None:
     data = armature_obj.data
     assert isinstance(data, bpy.types.Armature)
     deform = {b.name for b in data.bones if b.use_deform}
-    groups = {g.index: g for g in obj.vertex_groups if g.name in deform}
+    groups = [g for g in obj.vertex_groups if g.name in deform]
     mesh = obj.data
     assert isinstance(mesh, bpy.types.Mesh)
-    for vertex in mesh.vertices:
-        weights = sorted(((g.weight, g.group) for g in vertex.groups if g.group in groups and g.weight > 0.0),
-                         reverse=True)
-        if len(weights) <= limit:
-            continue
-        kept = weights[:limit]
-        total = sum(w for w, _ in kept)
-        for _, index in weights[limit:]:
-            groups[index].remove([vertex.index])
-        for weight, index in kept:
-            groups[index].add([vertex.index], weight / total, 'REPLACE')
+    weights = _weights.matrix(mesh, {g.index: k for k, g in enumerate(groups)}, len(groups))
+    over = np.flatnonzero(np.count_nonzero(weights > 0.0, axis=1) > limit)
+    if not len(over):
+        return
+    kept = weights[over]
+    np.put_along_axis(kept, np.argsort(kept, axis=1, kind="stable")[:, :-limit], 0.0, axis=1)
+    _weights.assign(obj, groups, kept / kept.sum(axis=1, keepdims=True), over)
 
 
 def _triangulate_ngons(obj: bpy.types.Object) -> None:

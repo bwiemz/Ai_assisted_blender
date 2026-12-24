@@ -77,6 +77,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 
+from . import _weights
 from ._numbers import number, shown, whole
 from ._outline import OUTLINE_MODIFIER
 from ._result import returns
@@ -511,7 +512,7 @@ def _mirror_u(obj: bpy.types.Object, settings: ToonSettings) -> float:
     offset = np.abs(co @ left)
     size = float(np.ptp(co, axis=0).max()) or 1.0
     index = group.index
-    in_face = np.array([any(g.group == index and g.weight > 0.5 for g in v.groups) for v in mesh.vertices])
+    in_face = _weights.of_group(mesh, index) > 0.5
     on_plane = in_face & (offset < 1e-4 * size)
     corner_verts = np.empty(len(mesh.loops), dtype=np.int32)
     mesh.loops.foreach_get("vertex_index", corner_verts)

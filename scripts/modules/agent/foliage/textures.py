@@ -126,34 +126,39 @@ def _cluster(kind: str, rng: np.random.Generator) -> list[_Shape]:
     return shapes
 
 
-def _distance(shape: _Shape, x: Floats, y: Floats) -> tuple[Floats, Floats]:
-    """The shape's signed distance (cell heights, negative inside) at points (x, y), and which
-    side of its axis each point is (+1, -1)."""
-    dx, dy = shape.direction
-    length, width = shape.length, shape.width
-    px, py = x - shape.anchor[0], y - shape.anchor[1]
-    s = px * dx + py * dy  # along the axis
-    b = px * dy - py * dx  # across it, positive to the axis's right
-    side = np.where(b >= 0.0, 1.0, -1.0)
-    if shape.kind in ("twig", "needle"):
-        t = np.clip(s, 0.0, length)
-        return np.hypot(s - t, b) - 0.5 * width, side
-    if shape.kind == "leaf":
-        share = np.clip(s / max(length, 1e-9), 0.0, 1.0)
+def _distance(kind: str, s: Floats, b: Floats, length: float | Floats, width: float | Floats) -> Floats:
+    """The signed distance (cell heights, negative inside) of shapes of one ``kind`` at points
+    ``s`` along their axes and ``b`` across them (positive to the right), from their anchors."""
+    if kind in ("twig", "needle"):
+        return np.hypot(s - np.clip(s, 0.0, length), b) - 0.5 * width
+    if kind == "leaf":
+        share = np.clip(s / np.maximum(length, 1e-9), 0.0, 1.0)
         half = 0.5 * width * np.sin(math.pi * share) ** 0.75
-        return np.maximum(np.maximum(np.abs(b) - half, -s), s - length), side
-    if shape.kind == "maple":
+        return np.maximum(np.maximum(np.abs(b) - half, -s), s - length)
+    if kind == "maple":
         radius = 0.5 * length
         cx, cy = s - 0.3 * radius, b  # about the leaf's centre (its notch on the stem), angle 0 along the axis
         angle = np.arctan2(cy, cx)
         # Five pointed lobes (a triangle wave in angle: corners at the tips), the back ones smaller.
         lobe = 1.0 - (2.0 / math.pi) * np.arccos(np.clip(np.abs(np.cos(2.5 * angle)), 0.0, 1.0))
         edge = radius * (0.42 + 0.58 * lobe ** 1.5) * (1.0 - 0.3 * np.abs(angle) / math.pi)
-        return np.hypot(cx, cy) - edge, side
-    if shape.kind == "petal":
-        cx, cy = s - length, b
-        return np.hypot(cx, cy) - 0.5 * width, side
-    return np.hypot(px, py) - 0.5 * width, side  # dot
+        return np.hypot(cx, cy) - edge
+    return np.hypot(s - (length if kind == "petal" else 0.0), b) - 0.5 * width  # petal, dot
+
+
+def _box(shape: _Shape) -> tuple[float, float, float, float]:
+    """A box round the shape about its anchor: x low, x high, y low, y high."""
+    dx, dy = shape.direction
+    if shape.kind in ("twig", "needle", "leaf"):
+        start, end, around = 0.0, shape.length, 0.5 * shape.width
+    elif shape.kind == "maple":
+        start = end = 0.15 * shape.length
+        around = 0.5 * shape.length
+    else:
+        start = end = shape.length if shape.kind == "petal" else 0.0
+        around = 0.5 * shape.width
+    return (min(start * dx, end * dx) - around, max(start * dx, end * dx) + around,
+            min(start * dy, end * dy) - around, max(start * dy, end * dy) + around)
 
 
 def _extents(shapes: Sequence[_Shape]) -> Floats:
@@ -165,14 +170,17 @@ def _extents(shapes: Sequence[_Shape]) -> Floats:
     extents = np.full((len(shapes), 4), np.nan)
     for index, shape in enumerate(shapes):
         reach = shape.length + shape.width + step
-        dx, dy = (np.asarray(grid, dtype=np.float64) for grid in np.meshgrid(
-            np.arange(-reach, reach + step, step), np.arange(-reach, reach + step, step)))
-        signed, _side = _distance(shape, shape.anchor[0] + dx, shape.anchor[1] + dy)
-        inside = signed < 0.0
+        steps = np.arange(-reach, reach + step, step, dtype=np.float64)
+        low_x, high_x, low_y, high_y = _box(shape)
+        dx = steps[(steps >= low_x - step) & (steps <= high_x + step)][None, :]
+        dy = steps[(steps >= low_y - step) & (steps <= high_y + step)][:, None]
+        ax, ay = shape.direction
+        inside = _distance(shape.kind, dx * ax + dy * ay, dx * ay - dy * ax, shape.length, shape.width) < 0.0
         if shape.kind == "twig":
             inside &= dy >= 0.0
         if inside.any():
-            extents[index] = (dx[inside].min(), dx[inside].max(), dy[inside].min(), dy[inside].max())
+            across, up = dx[0, inside.any(axis=0)], dy[inside.any(axis=1), 0]
+            extents[index] = (across[0], across[-1], up[0], up[-1])
     return extents
 
 
@@ -204,66 +212,93 @@ def _placed(shapes: Sequence[_Shape], extents: Floats, scale: float) -> list[_Sh
 def _footprint(signed: Floats, dx: float, dy: float) -> Floats:
     """How much ``signed`` changes across one pixel (``dx`` x ``dy`` of the cell): the width of its
     edge on screen, as a shader's fwidth, so a stretched cell's edges stay sharp both ways."""
-    return np.maximum(np.hypot(_step(signed, 1), _step(signed, 0)), min(dx, dy))
+    return np.maximum(np.hypot(_step(signed, -1), _step(signed, -2)), min(dx, dy))
 
 
 def _step(values: Floats, axis: int) -> Floats:
-    """The larger change to a neighbour along ``axis`` at each pixel: a central difference would
-    halve it on a thin shape's middle line, where the distance turns between two pixels."""
-    if values.shape[axis] < 2:
-        return np.zeros_like(values)
+    """The larger change to a neighbour along ``axis`` (-1 or -2) at each pixel: a central difference
+    would halve it on a thin shape's middle line, where the distance turns between two pixels."""
+    steps = np.zeros_like(values)
     change = np.abs(np.diff(values, axis=axis))
-    before = np.concatenate((np.take(change, [0], axis=axis), change), axis=axis)
-    after = np.concatenate((change, np.take(change, [-1], axis=axis)), axis=axis)
-    return np.maximum(before, after)
+    before, after = (steps[..., 1:], steps[..., :-1]) if axis == -1 else (steps[..., 1:, :], steps[..., :-1, :])
+    before[...] = change
+    _ = np.maximum(after, change, out=after)
+    return steps
 
 
-def _render(shapes: Sequence[_Shape], width: int, height: int, base: Floats, tip: Floats,
-            colour: bool) -> npt.NDArray[np.float32]:
-    """The cluster drawn into a cell of ``width`` x ``height`` pixels, bottom row first: RGBA, or
-    (``colour`` false) only its alpha in channel 3."""
+def _clear(x: Floats, y: Floats, dx: float, dy: float) -> Floats:
+    """How much of each pixel lies inside the cell's clear edge (a guard: ``_placed`` keeps the leaves inside it)."""
+    pad = _ATLAS_PADDING
+    inside = np.minimum(np.minimum(x + 0.5 - pad, 0.5 - pad - x) / dx, np.minimum(y - pad, 1.0 - pad - y) / dy)
+    return np.clip(0.5 + inside, 0.0, 1.0)
+
+
+def _render(shapes: Sequence[_Shape], width: int, height: int, base: Floats, tip: Floats) -> npt.NDArray[np.float32]:
+    """The cluster drawn into a cell of ``width`` x ``height`` pixels, bottom row first: RGBA."""
     dx, dy = 1.0 / width, 1.0 / height  # a pixel, in shares of the cell
     out = np.zeros((height, width, 4), dtype=np.float64)
-    columns = (np.arange(width) + 0.5) * dx - 0.5
-    rows = (np.arange(height) + 0.5) * dy
-    low_x, high_x = -0.5 + _ATLAS_PADDING, 0.5 - _ATLAS_PADDING
-    low_y, high_y = _ATLAS_PADDING, 1.0 - _ATLAS_PADDING
+    columns = (np.arange(width, dtype=np.float64) + 0.5) * dx - 0.5
+    rows = (np.arange(height, dtype=np.float64) + 0.5) * dy
     for shape in shapes:
-        reach = shape.length + shape.width
         x0, y0 = shape.anchor
-        span_x = np.flatnonzero(np.abs(columns - x0) <= reach + 2.0 * dx)
-        span_y = np.flatnonzero(np.abs(rows - y0) <= reach + 2.0 * dy)
+        low_x, high_x, low_y, high_y = _box(shape)
+        # Past 3 pixels from the shape its smoothed edge has ended.
+        span_x = np.flatnonzero((columns >= x0 + low_x - 3.0 * dx) & (columns <= x0 + high_x + 3.0 * dx))
+        span_y = np.flatnonzero((rows >= y0 + low_y - 3.0 * dy) & (rows <= y0 + high_y + 3.0 * dy))
         if not len(span_x) or not len(span_y):
             continue
-        x, y = (np.asarray(grid, dtype=np.float64) for grid in np.meshgrid(columns[span_x], rows[span_y]))
-        signed, side = _distance(shape, x, y)
+        x, y = columns[span_x][None, :], rows[span_y][:, None]
+        ax, ay = shape.direction
+        across = (x - x0) * ay - (y - y0) * ax  # positive to the axis's right
+        signed = _distance(shape.kind, (x - x0) * ax + (y - y0) * ay, across, shape.length, shape.width)
         edge = _footprint(signed, dx, dy)
-        # The clear edge stays clear (a guard: _placed keeps the leaves inside it), in pixels.
-        inside = np.minimum(np.minimum(x - low_x, high_x - x) / dx, np.minimum(y - low_y, high_y - y) / dy)
-        alpha = np.clip(0.5 - signed / edge, 0.0, 1.0) * np.clip(0.5 + inside, 0.0, 1.0)
+        alpha = np.clip(0.5 - signed / edge, 0.0, 1.0) * _clear(x, y, dx, dy)
         window = out[span_y[0]:span_y[-1] + 1, span_x[0]:span_x[-1] + 1]
-        if colour:
-            t = np.clip(y, 0.0, 1.0)[..., None]
-            paint = (base + (tip - base) * t) * shape.tone
-            if shape.kind == "petal":  # a pale flower, one tone (a darker half would read as a pie)
-                paint = np.broadcast_to((tip + (1.0 - tip) * _PALE) * shape.tone, paint.shape)
-            if shape.kind in ("leaf", "maple", "needle"):
-                paint = paint * np.where(side > 0.0, 0.84, 1.0)[..., None]  # the half away from the light
-            if shape.kind in ("leaf", "maple"):
-                ax, ay = shape.direction
-                across = math.hypot(ay * dx, ax * dy)  # a pixel's width across the leaf's axis
-                rib = np.abs((x - x0) * ay - (y - y0) * ax) < 0.8 * across + 0.004
-                paint = paint * np.where(rib, 0.82, 1.0)[..., None]
-            rim = (signed > -1.5 * edge)[..., None]
-            paint = np.where(rim, paint * 0.8, paint)
-            window[..., :3] = paint * alpha[..., None] + window[..., :3] * (1.0 - alpha[..., None])
+        if shape.kind == "petal":  # a pale flower, one tone (a darker half would read as a pie)
+            paint = np.broadcast_to((tip + (1.0 - tip) * _PALE) * shape.tone, (*signed.shape, 3))
+        else:
+            paint = np.broadcast_to((base + (tip - base) * np.clip(y, 0.0, 1.0)[..., None]) * shape.tone,
+                                    (*signed.shape, 3))
+        if shape.kind in ("leaf", "maple", "needle"):
+            paint = paint * np.where(across >= 0.0, 0.84, 1.0)[..., None]  # the half away from the light
+        if shape.kind in ("leaf", "maple"):
+            pixel = math.hypot(ay * dx, ax * dy)  # a pixel's width across the leaf's axis
+            paint = paint * np.where(np.abs(across) < 0.8 * pixel + 0.004, 0.82, 1.0)[..., None]
+        paint = np.where((signed > -1.5 * edge)[..., None], paint * 0.8, paint)  # the rim
+        window[..., :3] = paint * alpha[..., None] + window[..., :3] * (1.0 - alpha[..., None])
         window[..., 3] = alpha + window[..., 3] * (1.0 - alpha)
-    if colour:
-        # Straight colour; under no leaf, the gradient (so mipmaps do not bleed black into edges).
-        covered = out[..., 3:4]
-        behind = base + (tip - base) * np.clip(rows, 0.0, 1.0)[:, None, None]
-        out[..., :3] = np.where(covered > 0.0, out[..., :3] / np.maximum(covered, 1e-9), behind)
+    # Straight colour; under no leaf, the gradient (so mipmaps do not bleed black into edges).
+    covered = out[..., 3:4]
+    behind = base + (tip - base) * np.clip(rows, 0.0, 1.0)[:, None, None]
+    out[..., :3] = np.where(covered > 0.0, out[..., :3] / np.maximum(covered, 1e-9), behind)
     return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def _coverage(shapes: Sequence[_Shape]) -> float:
+    """The share of a square cell the cluster covers (alpha over 0.5), on ``_TRIAL`` pixels a side.
+    Alpha does not depend on the shapes' order, so each kind's are computed together."""
+    pixel = 1.0 / _TRIAL
+    centres = (np.arange(_TRIAL, dtype=np.float64) + 0.5) * pixel
+    clear = np.ones((_TRIAL, _TRIAL))  # what shows through
+    by_kind: dict[str, list[_Shape]] = {}
+    for shape in shapes:
+        by_kind.setdefault(shape.kind, []).append(shape)
+    for kind, group in by_kind.items():
+        boxes = np.array([_box(shape) for shape in group])
+        x0, y0, ax, ay, length, width = (np.array([(*g.anchor, *g.direction, g.length, g.width) for g in group]).T
+                                         [:, :, None, None])
+        # A window each, all of the largest's size, inside the cell; past 3 pixels a smoothed edge has ended.
+        across, up = (min(math.ceil(float((boxes[:, k + 1] - boxes[:, k]).max()) * _TRIAL) + 7, _TRIAL) for k in (0, 2))
+        left = np.clip(np.floor((x0[:, 0, 0] + 0.5 + boxes[:, 0]) * _TRIAL) - 3, 0, _TRIAL - across).astype(np.int64)
+        under = np.clip(np.floor((y0[:, 0, 0] + boxes[:, 2]) * _TRIAL) - 3, 0, _TRIAL - up).astype(np.int64)
+        x = centres[left[:, None] + np.arange(across)][:, None, :] - 0.5
+        y = centres[under[:, None] + np.arange(up)][:, :, None]
+        signed = _distance(kind, (x - x0) * ax + (y - y0) * ay, (x - x0) * ay - (y - y0) * ax, length, width)
+        through = 1.0 - (np.clip(0.5 - signed / _footprint(signed, pixel, pixel), 0.0, 1.0)
+                         * _clear(x, y, pixel, pixel))
+        for k, (i, j) in enumerate(zip(left.tolist(), under.tolist(), strict=True)):
+            clear[j:j + up, i:i + across] *= through[k]
+    return float((clear < 0.5).mean())
 
 
 def _sized(shapes: Sequence[_Shape]) -> list[_Shape]:
@@ -272,11 +307,9 @@ def _sized(shapes: Sequence[_Shape]) -> list[_Shape]:
     largest tried, 3, if none does."""
     extents = _extents(shapes)
     low, high = 0.2, 3.0
-    zero = np.zeros(3)
     for _ in range(14):
         middle = 0.5 * (low + high)
-        alpha = _render(_placed(shapes, extents, middle), _TRIAL, _TRIAL, zero, zero, False)[..., 3]
-        if float((alpha > 0.5).mean()) < _COVERAGE:
+        if _coverage(_placed(shapes, extents, middle)) < _COVERAGE:
             low = middle
         else:
             high = middle
@@ -346,8 +379,7 @@ def leaf_atlas(kind: str = "ROUND", cells: Sequence[int] = (2, 2), size: int = 1
         rng = np.random.default_rng((start, cell))
         shapes = _cluster(shape_kind, rng)
         placed = _sized(shapes)
-        atlas[edges_y[cy]:edges_y[cy + 1], edges_x[cx]:edges_x[cx + 1]] = _render(placed, width, height, low, high,
-                                                                                   True)
+        atlas[edges_y[cy]:edges_y[cy + 1], edges_x[cx]:edges_x[cx + 1]] = _render(placed, width, height, low, high)
     if filepath is not None:
         _ = write_png(bpy.path.abspath(filepath), atlas, bit_depth=8)
     return atlas

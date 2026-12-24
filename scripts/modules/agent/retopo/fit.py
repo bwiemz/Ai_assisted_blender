@@ -17,8 +17,9 @@ from collections.abc import Callable, Mapping, Sequence
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Vector, bvhtree, kdtree
+from mathutils import Vector, kdtree
 
+from .._nearest import Surface
 from .._result import returns
 from ._common import edge_pairs, mesh_object, positions, result_object, xyz
 from .templates import CROWN_Z, reference_head
@@ -144,16 +145,6 @@ def _smooth(field: Array, edges: npt.NDArray[np.int32], passes: int, fixed: Indi
         field = total / weight
         field[fixed] = fixed_values
     return field
-
-
-def _nearest(tree: bvhtree.BVHTree, points: Array) -> Array:
-    """The nearest surface point to each point (the point itself where none is found)."""
-    found = points.copy()
-    for i, p in enumerate(points.tolist()):
-        location = tree.find_nearest(p)[0]
-        if location is not None:
-            found[i] = xyz(location)
-    return found
 
 
 def _border_edges(mesh: bpy.types.Mesh) -> npt.NDArray[np.int32]:
@@ -292,7 +283,7 @@ def fit_template(
     evaluated = target_obj.evaluated_get(depsgraph)
     if not isinstance(evaluated.data, bpy.types.Mesh) or len(evaluated.data.polygons) == 0:
         raise ValueError(f"{target_obj.name!r} has no faces to fit onto")
-    tree = bvhtree.BVHTree.FromObject(target_obj, depsgraph)  # target object space
+    surface = Surface.of(evaluated.data)  # target object space
 
     # 1-2: landmarks onto the target (similarity, then the smoothest warp through them).
     scale, rotation, shift = _similarity(src, dst)
@@ -310,14 +301,14 @@ def fit_template(
             x = 0.5 * (x + _reflect(x[mirror], plane))
             pinned, targets = _pins(raw, mirror, plane)
         passes = round(_MAX_SMOOTHING - (_MAX_SMOOTHING - 1) * step / max(iterations - 1, 1))
-        pull = _smooth(_nearest(tree, x) - x, edges, passes, pinned, targets - x[pinned])
+        pull = _smooth(surface.nearest(x).location - x, edges, passes, pinned, targets - x[pinned])
         x += _STEP * pull
         x[pinned] = targets
 
     # 4: onto the surface, except the hole borders.
     free = np.ones(len(x), dtype=bool)
     free[_hole_border(template_obj, template_mesh)] = False
-    x[free] = _nearest(tree, x[free])
+    x[free] = surface.nearest(x[free]).location
 
     mesh = template_mesh.copy()
     assert mesh is not None
@@ -456,7 +447,7 @@ def guess_landmarks(
     evaluated = target_obj.evaluated_get(depsgraph)
     if not isinstance(evaluated.data, bpy.types.Mesh) or len(evaluated.data.polygons) == 0:
         raise ValueError(f"{target_obj.name!r} has no faces")
-    tree = bvhtree.BVHTree.FromObject(target_obj, depsgraph)
+    surface = Surface.of(evaluated.data)
     # Head frame coordinates: (left, forward, up) of world positions.
     head = (positions(evaluated.data) @ rotation_scale.T + translation) @ frame.T
 
@@ -465,7 +456,7 @@ def guess_landmarks(
 
     def nearest(points: Array) -> Array:
         local = (to_world(points) - translation) @ to_local.T
-        return (_nearest(tree, local) @ rotation_scale.T + translation) @ frame.T
+        return (surface.nearest(local).location @ rotation_scale.T + translation) @ frame.T
 
     left, front, height = head[:, 0], head[:, 1], head[:, 2]
     crown = head[int(np.argmax(height))]

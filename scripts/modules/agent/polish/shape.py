@@ -42,10 +42,10 @@ from typing import Any, cast
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Euler, Vector
-from mathutils.bvhtree import BVHTree
+from mathutils import Euler
 from mathutils.kdtree import KDTree
 
+from .._nearest import Surface
 from ._core import Operator, Param, Region, register
 from ._masks import mean_curvature
 
@@ -159,16 +159,13 @@ def _relax(obj: bpy.types.Object, region: Region, params: Mapping[str, Any]) -> 
     _ = obj
     moving = _moving(region, "relax_topology")
     surface = region.tris[region.in_part[region.tri_faces]]
-    tree = BVHTree.FromPolygons(region.co.tolist(), surface.tolist())
+    was = Surface(region.co, surface)
     for _pass in range(int(params["iterations"])):
         normals = region.normals()
         step = region.neighbour_mean() - region.co
         step -= np.einsum("ij,ij->i", step, normals)[:, None] * normals
         region.co[moving] += _RELAX * step[moving]
-        for vertex in moving:
-            nearest = tree.find_nearest(Vector(cast(Any, region.co[vertex])))[0]
-            if nearest is not None:
-                region.co[vertex] = (nearest[0], nearest[1], nearest[2])
+        region.co[moving] = was.nearest(region.co[moving]).location
     region.write()
 
 

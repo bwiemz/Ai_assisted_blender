@@ -33,6 +33,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from . import _weights
 from ._numbers import number, shown, whole
 from ._result import returns
 from .image import ORIGINS
@@ -677,10 +678,9 @@ def _head_bottom(objs: Sequence[bpy.types.Object], meshes: Sequence[bpy.types.Ob
         if group is None:
             continue
         mesh = cast(bpy.types.Mesh, obj.data)
-        members = [v.index for v in mesh.vertices
-                   if any(g.group == group.index and g.weight >= 0.5 for g in v.groups)]
-        if members:
-            points, posed = _shown(obj, np.array(members, dtype=np.int64))
+        members = np.flatnonzero(_weights.of_group(mesh, group.index) >= 0.5)
+        if len(members):
+            points, posed = _shown(obj, members)
             lows.append(float(points[:, 2].min()))
             at_rest = at_rest or not posed
     if lows:

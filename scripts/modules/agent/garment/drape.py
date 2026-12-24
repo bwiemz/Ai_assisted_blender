@@ -31,7 +31,9 @@ import numpy.typing as npt
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+from .. import _weights
 from .._links import components
+from .._nearest import Surface
 from .._numbers import finite, shown
 from .._result import returns
 from ..schema import suggest
@@ -535,37 +537,16 @@ def bind_to_avatar(garment: bpy.types.Object, avatar: bpy.types.Object, armature
     if not groups:
         raise ValueError(f"{avatar.name!r} has no vertex groups for {armature.name!r}'s deform bones")
     column = {g.index: k for k, g in enumerate(groups)}
-    weights = np.zeros((len(body.vertices), len(groups)))
-    for vertex in body.vertices:
-        for element in vertex.groups:
-            k = column.get(element.group)
-            if k is not None:
-                weights[vertex.index, k] = element.weight
+    weights = _weights.matrix(body, column, len(groups))
 
     depsgraph = bpy.context.evaluated_depsgraph_get()
     body_co, body_tris = _world_tris(avatar, depsgraph)
     if len(body_co) != len(body.vertices):
         raise ValueError(f"{avatar.name!r}'s modifiers change its vertex count; bind needs matching vertices")
-    tree = BVHTree.FromPolygons(body_co.tolist(), body_tris.tolist())
     world = _to_world(_positions(mesh), garment)
-    result = np.zeros((len(world), len(groups)))
-    for v, point in enumerate(world):
-        location, _normal, index, _distance = tree.find_nearest(Vector(point))
-        if location is None or index is None:
-            continue
-        corners = body_tris[index]
-        p0, p1, p2 = (body_co[k].astype(np.float64) for k in corners)
-        e0, e1, ep = p1 - p0, p2 - p0, np.array(location) - p0
-        d00, d01, d11 = e0 @ e0, e0 @ e1, e1 @ e1
-        d20, d21 = ep @ e0, ep @ e1
-        denom = d00 * d11 - d01 * d01
-        if abs(denom) < 1e-20:
-            bary = np.array([1.0, 0.0, 0.0])
-        else:
-            w1 = (d11 * d20 - d01 * d21) / denom
-            w2 = (d00 * d21 - d01 * d20) / denom
-            bary = np.clip(np.array([1.0 - w1 - w2, w1, w2]), 0.0, 1.0)
-        result[v] = bary @ weights[corners]
+    surface = Surface(body_co, body_tris)
+    corners, share = surface.weights(surface.nearest(world))  # each vertex takes the weights of the body's nearest point
+    result = np.einsum("ik,ikg->ig", share, weights[corners])
 
     edges = np.zeros(len(mesh.edges) * 2, dtype=np.int64)
     mesh.edges.foreach_get("vertices", edges)
@@ -583,16 +564,12 @@ def bind_to_avatar(garment: bpy.types.Object, avatar: bpy.types.Object, armature
     totals = result.sum(axis=1, keepdims=True)
     result = np.divide(result, totals, out=np.zeros_like(result), where=totals > 1e-12)
 
-    used = 0
-    for k, group in enumerate(groups):
-        weighted = np.flatnonzero(result[:, k] > 1e-4)
-        if len(weighted) == 0:
-            continue
-        target = garment.vertex_groups.get(group.name) or garment.vertex_groups.new(name=group.name)
-        target.remove(list(range(len(world))))
-        for v in weighted.tolist():
-            target.add([v], float(result[v, k]), 'REPLACE')
-        used += 1
+    result[result <= 1e-4] = 0.0
+    taken = np.flatnonzero(result.any(axis=0)).tolist()
+    names = [groups[k].name for k in taken]
+    _weights.assign(garment, [garment.vertex_groups.get(name) or garment.vertex_groups.new(name=name) for name in names],
+                    result[:, taken])
+    used = len(taken)
     modifier = next((m for m in garment.modifiers if m.type == 'ARMATURE'), None)
     if modifier is None:
         modifier = garment.modifiers.new("Armature", 'ARMATURE')

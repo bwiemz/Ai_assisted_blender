@@ -25,6 +25,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from .. import _weights
 from ..parts import assign, check_name, stamp
 
 __all__ = (
@@ -526,12 +527,7 @@ def _head_parts(obj: bpy.types.Object) -> list[str]:
     assert isinstance(mesh, bpy.types.Mesh)
     regions = ("ear_L", "ear_R", "face")
     index = {obj.vertex_groups[name].index: k for k, name in enumerate(regions)}
-    weights = np.zeros((len(regions), len(mesh.vertices)))
-    for vertex in mesh.vertices:
-        for element in vertex.groups:
-            k = index.get(element.group)
-            if k is not None:
-                weights[k, vertex.index] = element.weight
+    weights = _weights.matrix(mesh, index, len(regions)).T
     corners = np.zeros(len(mesh.loops), dtype=np.int64)
     mesh.loops.foreach_get("vertex_index", corners)
     totals = np.zeros(len(mesh.polygons), dtype=np.int64)

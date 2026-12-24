@@ -39,6 +39,8 @@ import numpy.typing as npt
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
+from . import _weights
+from ._nearest import Surface
 from ._numbers import number, shown, whole
 from ._outline import outline_off
 from ._result import returns
@@ -519,12 +521,12 @@ def _read_old(obj: bpy.types.Object, mesh: bpy.types.Mesh, part: str) -> _Old:
     mesh.polygons.foreach_get("use_smooth", smooth)
     part_verts = np.unique(triangles.reshape(-1, 3)[in_part[owners]])
     weights: dict[str, Floats] = {}
-    groups = {g.index: g.name for g in obj.vertex_groups if not g.name.startswith(GROUP_PREFIX)}
-    for index in part_verts.tolist():
-        for element in cast(Iterable[bpy.types.VertexGroupElement], mesh.vertices[index].groups):
-            name = groups.get(element.group)
-            if name is not None:
-                weights.setdefault(name, np.zeros(len(co)))[index] = element.weight
+    verts, entry_groups, values = _weights.sparse(mesh)
+    of_part = np.isin(verts, part_verts)
+    for group in obj.vertex_groups:
+        own = of_part & (entry_groups == group.index)
+        if own.any() and not group.name.startswith(GROUP_PREFIX):
+            weights[group.name] = np.bincount(verts[own], weights=values[own], minlength=len(co))
     keys: dict[str, Floats] = {}
     if mesh.shape_keys is not None:
         for block in mesh.shape_keys.key_blocks:
@@ -590,12 +592,11 @@ def _align(mesh: bpy.types.Mesh, target: Floats) -> None:
     if spread <= 0.0:
         raise ValueError("mesh_path: the mesh is a single point")
     co = (co - middle) * (float(np.linalg.norm(np.ptp(target, axis=0))) / spread) + target.mean(axis=0)
-    tree = BVHTree.FromPolygons(co.tolist(), _polygons(mesh))
+    surface = Surface.of(mesh, co)
     rotation, move = np.eye(3), np.zeros(3)
     for _round in range(_ICP_ROUNDS):
         local = (target - move) @ rotation  # the targets in the mesh's frame: R^T (p - t)
-        nearest = np.array([tree.find_nearest(point)[0] or point for point in local.tolist()], dtype=np.float64)
-        rotation, move = _kabsch(nearest, target)
+        rotation, move = _kabsch(surface.nearest(local).location, target)
     mesh.vertices.foreach_set("co", (co @ rotation.T + move).ravel())
     mesh.update()
 
@@ -969,22 +970,9 @@ def _blend_color(patch: bpy.types.Object, uv_name: str, baked: dict[str, Any], f
 
 def _nearest(old: _Old, points: Floats) -> tuple[Ints, Floats]:
     """For each point, the old part's triangle nearest it and the barycentric weights of the nearest point on it."""
-    tree = BVHTree.FromPolygons(old.co.tolist(), old.triangles.tolist())
-    bary = np.zeros((len(points), 3))
-    found = np.zeros(len(points), dtype=np.int64)
-    for i, point in enumerate(points.tolist()):
-        location, _normal, index, _distance = tree.find_nearest(point)
-        assert location is not None and index is not None
-        a, b, c = old.co[old.triangles[index]]
-        v0, v1, v2 = b - a, c - a, np.array(location[:]) - a
-        d00, d01, d11, d20, d21 = v0 @ v0, v0 @ v1, v1 @ v1, v2 @ v0, v2 @ v1
-        denominator = d00 * d11 - d01 * d01
-        v = (d11 * d20 - d01 * d21) / denominator if denominator else 0.0
-        w = (d00 * d21 - d01 * d20) / denominator if denominator else 0.0
-        weights = np.clip(np.array([1.0 - v - w, v, w]), 0.0, 1.0)
-        bary[i] = weights / max(float(weights.sum()), 1e-12)
-        found[i] = index
-    return found, bary
+    surface = Surface(old.co, old.triangles)
+    hits = surface.nearest(points)
+    return hits.triangle, surface.weights(hits)[1]
 
 
 def _carried(old: _Old, found: Ints, bary: Floats) -> tuple[dict[str, Floats], dict[str, Floats], dict[str, Floats]]:

@@ -20,13 +20,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import bmesh
 import bpy
 import numpy as np
 from mathutils import Color, Euler, Matrix, Quaternion, Vector
-from mathutils.bvhtree import BVHTree
 
 # Names, not modules: ``from .. import uv`` would import the agent package, which imports this one.
+from .._nearest import Surface
 from .._result import returns
 from ..checkpoint import RolledBack, transaction
 from ..health import report as health_report
@@ -144,14 +143,10 @@ def _carry_segments(source: bpy.types.Object, final: bpy.types.Object) -> None:
     mesh.polygons.foreach_get("center", centres)
     into = np.array(source.matrix_world.inverted() @ final.matrix_world)
     points = centres.reshape(-1, 3) @ into[:3, :3].T + into[:3, 3]
-    bm = bmesh.new()
-    try:
-        bm.from_mesh(high)
-        tree = BVHTree.FromBMesh(bm)
-        nearest = [tree.find_nearest(Vector(point))[2] for point in points.tolist()]
-    finally:
-        bm.free()
-    values = np.array([labels[index] if index is not None else 0 for index in nearest], dtype=np.int32)
+    if not len(labels):
+        return
+    surface = Surface.of(high)
+    values = labels[surface.faces[surface.nearest(points).triangle]]
     target = attribute(mesh, "segment")
     if target is not None:
         mesh.attributes.remove(target)

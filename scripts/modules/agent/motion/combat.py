@@ -44,6 +44,7 @@ import bpy
 import numpy as np
 from mathutils import Quaternion, Vector
 
+from .. import _weights
 from .._numbers import number, shown, whole
 from .._result import returns
 from ..export import EXPORT_SETTINGS, TARGETS, to_engine
@@ -857,12 +858,7 @@ def _skin(mesh_obj: bpy.types.Object, obj: bpy.types.Object) -> tuple[list[str],
         if bone is not None and bone.use_deform:
             columns[group.index] = len(names)
             names.append(group.name)
-    weights = np.zeros((count, len(names)))
-    for vertex in mesh.vertices:
-        for element in vertex.groups:
-            column = columns.get(element.group)
-            if column is not None:
-                weights[vertex.index, column] += element.weight
+    weights = _weights.matrix(mesh, columns, len(names))
     total = weights.sum(axis=1, keepdims=True)
     weights = np.divide(weights, total, out=np.zeros_like(weights), where=total > 0.0)
     if not weights.any():

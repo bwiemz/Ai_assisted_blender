@@ -35,6 +35,7 @@ import numpy as np
 import numpy.typing as npt
 from bpy_extras import anim_utils
 
+from .. import _weights
 from .._result import returns
 from .._staged import move_in
 from ..anim_layers import BASE, layer_of, unmerged
@@ -1260,17 +1261,8 @@ def _bake_outline_normals(session: _Session, obj: bpy.types.Object, settings: An
 def _group_weights(obj: bpy.types.Object, group_name: str | None) -> np.ndarray:
     """Each vertex's weight in vertex group ``group_name`` (0 outside it, or without it)."""
     mesh = cast(bpy.types.Mesh, obj.data)
-    weights = np.zeros(len(mesh.vertices), dtype=np.float64)
     group = obj.vertex_groups.get(group_name) if group_name else None
-    if group is None:
-        return weights
-    index = group.index
-    for vertex in mesh.vertices:
-        for element in vertex.groups:
-            if element.group == index:
-                weights[vertex.index] = element.weight
-                break
-    return weights
+    return np.zeros(len(mesh.vertices)) if group is None else _weights.of_group(mesh, group.index)
 
 
 def _bake_face_mask(session: _Session, obj: bpy.types.Object, settings: Any, index: int) -> None:

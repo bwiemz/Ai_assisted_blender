@@ -21,8 +21,9 @@ import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Matrix, Vector, bvhtree, kdtree
+from mathutils import Matrix, Vector, kdtree
 
+from .._nearest import Surface
 from ..sculpt import curve_points
 from ._common import edge_pairs, mesh_object, positions, result_object, xyz
 
@@ -387,15 +388,12 @@ def _transfer_materials(mesh: bpy.types.Mesh, source: bpy.types.Object) -> None:
     try:
         indices = np.zeros(len(evaluated_mesh.polygons), dtype=np.int32)
         evaluated_mesh.polygons.foreach_get("material_index", indices)
-        tree = bvhtree.BVHTree.FromObject(source, depsgraph)
         centers = np.zeros(len(mesh.polygons) * 3, dtype=np.float64)
         mesh.polygons.foreach_get("center", centers)
-        result = np.zeros(len(mesh.polygons), dtype=np.int32)
-        for i, center in enumerate(centers.reshape(-1, 3).tolist()):
-            _location, _normal, index, _distance = tree.find_nearest(center)
-            if index is not None and 0 <= index < len(indices):
-                result[i] = indices[index]
-        mesh.polygons.foreach_set("material_index", result)
+        if len(indices):
+            surface = Surface.of(evaluated_mesh)
+            nearest = surface.faces[surface.nearest(centers.reshape(-1, 3)).triangle]
+            mesh.polygons.foreach_set("material_index", indices[nearest])
     finally:
         evaluated.to_mesh_clear()
 
@@ -410,8 +408,9 @@ def _project_mesh(mesh: bpy.types.Mesh, target: bpy.types.Object, to_target: Mat
     :param offset: Distance along the surface normal, in ``target``'s object space.
     """
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    tree = bvhtree.BVHTree.FromObject(target, depsgraph)
-    from_target = to_target.inverted()
+    surface = Surface.evaluated(target, depsgraph)
+    if surface is None:
+        return
     keys = mesh.shape_keys
     if keys is not None:
         # In Object mode the shape comes from the key blocks: mesh.vertices alone is not shown.
@@ -420,12 +419,10 @@ def _project_mesh(mesh: bpy.types.Mesh, target: bpy.types.Object, to_target: Mat
         co = rest.reshape(-1, 3)
     else:
         co = positions(mesh)
-    before = co.copy()
-    for i, p in enumerate(co.tolist()):
-        location, normal, _index, _distance = tree.find_nearest(to_target @ Vector(p))
-        if location is None or normal is None:
-            continue
-        co[i] = xyz(from_target @ (location + normal * offset))
+    before = co
+    there, back = np.array(to_target), np.array(to_target.inverted())
+    hits = surface.nearest(co @ there[:3, :3].T + there[:3, 3])
+    co = (hits.location + surface.normals(hits.triangle) * offset) @ back[:3, :3].T + back[:3, 3]
     mesh.vertices.foreach_set("co", co.reshape(-1))
     if keys is not None:
         delta = co - before

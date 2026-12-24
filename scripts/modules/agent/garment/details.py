@@ -1011,15 +1011,19 @@ def _hull(points: Floats) -> Floats:
     if len(unique) < 3:
         return unique
 
-    def half(sequence: Floats) -> list[Floats]:
-        chain: list[Floats] = []
-        for point in sequence:
-            while len(chain) >= 2 and float(np.cross(chain[-1] - chain[-2], point - chain[-2])) <= 0.0:
+    def half(sequence: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        chain: list[tuple[float, float]] = []
+        for x, y in sequence:
+            while len(chain) >= 2:
+                (ax, ay), (bx, by) = chain[-2:]
+                if (bx - ax) * (y - ay) - (by - ay) * (x - ax) > 0.0:
+                    break
                 _ = chain.pop()
-            chain.append(point)
+            chain.append((x, y))
         return chain[:-1]
 
-    return np.array(half(unique) + half(unique[::-1])).reshape(-1, 2)
+    points_in_order: list[tuple[float, float]] = [(x, y) for x, y in unique.tolist()]
+    return np.array(half(points_in_order) + half(points_in_order[::-1])).reshape(-1, 2)
 
 
 def _grown(polygon: Floats, gap: float) -> Floats:

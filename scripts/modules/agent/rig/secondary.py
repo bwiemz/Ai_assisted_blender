@@ -20,6 +20,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector, geometry
 
+from .. import _weights
 from .._links import by_label, components, shortest
 from ..skin import attach
 from .builder import add_chain
@@ -211,17 +212,17 @@ def chains_from_strips(
     deform = {b.name for b in data.bones if b.use_deform}
     others = [g for g in mesh_obj.vertex_groups if g.name in deform]
     for chain, (island, t, _points) in zip(chains, plans, strict=True):
-        members = island.tolist()
-        for group in others:
-            group.remove(members)
         groups = [mesh_obj.vertex_groups.get(b) or mesh_obj.vertex_groups.new(name=b) for b in chain]
         # Hat functions centred on the bones' midpoints along the chain.
         s = np.clip(t * bones_per_chain - 0.5, 0.0, bones_per_chain - 1.0)
         lower = np.minimum(np.floor(s).astype(int), bones_per_chain - 1)
         frac = s - lower
-        for v, k, f in zip(members, lower.tolist(), frac.tolist(), strict=True):
-            groups[k].add([v], 1.0 - f, 'REPLACE')
-            if f > 0.0:
-                groups[k + 1].add([v], f, 'REPLACE')
+        own = {g.index for g in groups}
+        left = [g for g in others if g.index not in own]  # its vertices leave the armature's other bones
+        weights = np.zeros((len(island), len(groups) + 1 + len(left)))
+        rows = np.arange(len(island))
+        weights[rows, lower] = 1.0 - frac
+        weights[rows, lower + 1] += frac  # none past the last bone, where frac is 0
+        _weights.assign(mesh_obj, groups + left, np.delete(weights, len(groups), axis=1), island)
     attach(mesh_obj, armature_obj)
     return chains

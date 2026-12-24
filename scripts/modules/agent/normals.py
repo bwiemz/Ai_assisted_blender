@@ -18,8 +18,9 @@ from collections.abc import Mapping, Sequence
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import bvhtree
 
+from . import _weights
+from ._nearest import Surface
 from ._numbers import as_float, finite, number
 
 __all__ = (
@@ -92,12 +93,7 @@ def _group_weights(obj: bpy.types.Object, mesh: bpy.types.Mesh, name: str) -> Ar
     if group is None:
         names = ", ".join(g.name for g in obj.vertex_groups) or "none"
         raise ValueError(f"{obj.name!r} has no vertex group {name!r} (groups: {names})")
-    weights = np.zeros(len(mesh.vertices), dtype=np.float64)
-    for v in mesh.vertices:
-        for g in v.groups:
-            if g.group == group.index:
-                weights[v.index] = g.weight
-    return weights
+    return _weights.of_group(mesh, group.index)
 
 
 def _slerp(a: Array, b: Array, t: Array) -> Array:
@@ -145,21 +141,14 @@ def _proxy_object_normals(obj: bpy.types.Object, proxy: bpy.types.Object, points
         proxy_co = _positions(proxy_mesh) @ to_world[:3, :3].T + to_world[:3, 3]
         normal_matrix = np.linalg.inv(to_world[:3, :3]).T
         proxy_normals = _normalized(_corner_normals(proxy_mesh) @ normal_matrix.T)
-        tree = bvhtree.BVHTree.FromPolygons(proxy_co.tolist(), corner_vert[tris].tolist())
+        surface = Surface(proxy_co, corner_vert[tris])
     finally:
         evaluated.to_mesh_clear()
 
     m = np.array(obj.matrix_world)
     world = points @ m[:3, :3].T + m[:3, 3]
-    result = np.zeros_like(points)
-    for i, p in enumerate(world.tolist()):
-        location, normal, index, _distance = tree.find_nearest(p)
-        if location is None or index is None or normal is None:
-            continue
-        corners = tris[index]
-        a, b, c = proxy_co[corner_vert[corners]]
-        weights = _barycentric(np.array(location[:]), a, b, c)
-        result[i] = weights @ proxy_normals[corners]
+    hits = surface.nearest(world)
+    result = np.einsum("ik,ikj->ij", surface.weights(hits)[1], proxy_normals[tris[hits.triangle]])
     # World normals back into obj's space (normals take the inverse transpose).
     return _normalized(result @ m[:3, :3])
 
@@ -235,18 +224,6 @@ def _semi_axes(co: Array, centre: Array, weights: Array) -> Array:
         raise ValueError("the masked vertices all sit at the centre; pass radii")
     axes = np.array([1.0 / math.sqrt(k) if k > 0.0 else mean for k in coefficients])
     return np.clip(axes, 0.25 * mean, 4.0 * mean)
-
-
-def _barycentric(p: Array, a: Array, b: Array, c: Array) -> Array:
-    v0, v1, v2 = b - a, c - a, p - a
-    d00, d01, d11 = v0 @ v0, v0 @ v1, v1 @ v1
-    d20, d21 = v2 @ v0, v2 @ v1
-    denominator = d00 * d11 - d01 * d01
-    if abs(denominator) < 1e-30:
-        return np.array([1.0, 0.0, 0.0])
-    v = (d11 * d20 - d01 * d21) / denominator
-    w = (d00 * d21 - d01 * d20) / denominator
-    return np.clip(np.array([1.0 - v - w, v, w]), 0.0, 1.0)
 
 
 def from_proxy(

@@ -51,6 +51,7 @@ __all__ = (
     "transfer",
 )
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -58,13 +59,13 @@ from typing import TYPE_CHECKING, Any, cast
 import bpy
 import numpy as np
 import numpy.typing as npt
-from mathutils import Vector
-from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
 if TYPE_CHECKING:
     from ._seams import Graph
 
+from . import _weights
+from ._nearest import Surface
 from ._numbers import number, shown, whole
 from ._result import returns
 
@@ -620,27 +621,18 @@ def transfer(source: bpy.types.Object, target: bpy.types.Object, *, max_distance
     ids, table = _read(from_mesh)
     if not table:
         raise ValueError(f"source: {source.name!r} has no parts to transfer")
-    world = _world(source, from_mesh)
-    tree = BVHTree.FromPolygons(world.tolist(), _polygon_lists(from_mesh))
     centres = np.zeros(len(to_mesh.polygons) * 3, dtype=np.float64)
     to_mesh.polygons.foreach_get("center", centres)
     m = np.array(target.matrix_world, dtype=np.float64)
     points = centres.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
-    found = np.zeros(len(to_mesh.polygons), dtype=np.int64)
-    for face, point in enumerate(points.tolist()):
-        hit = tree.find_nearest(Vector(point)) if reach is None else tree.find_nearest(Vector(point), reach)
-        if hit[2] is not None:
-            found[face] = ids[hit[2]]
+    found = np.zeros(len(points), dtype=np.int64)
+    if len(from_mesh.polygons):
+        surface = Surface.of(from_mesh, _world(source, from_mesh))
+        near = surface.nearest(points, reach=math.inf if reach is None else reach).triangle
+        found[near >= 0] = ids[surface.faces[near[near >= 0]]]
     kept = _write(target, to_mesh, found, table)
     assigned = int((found > 0).sum())
     return {"parts": len(kept), "assigned": assigned, "unassigned": len(found) - assigned}
-
-
-def _polygon_lists(mesh: bpy.types.Mesh) -> list[list[int]]:
-    """Each face's vertices, for ``BVHTree.FromPolygons``."""
-    starts, totals = _ranges(mesh)
-    flat = _corners(mesh)[0].tolist()
-    return [flat[s:s + t] for s, t in zip(starts.tolist(), totals.tolist(), strict=True)]
 
 
 def _alive(block: bpy.types.ID) -> bool:
@@ -808,12 +800,7 @@ def _bones(obj: bpy.types.Object, mesh: bpy.types.Mesh, mesh_graph: Graph, rig: 
             if key not in keys:
                 keys.append(key)
             column[group.index] = keys.index(key)
-    weights = np.zeros((len(mesh.vertices), len(keys) + 1))  # the last column: no bone
-    for vertex in mesh.vertices:
-        for element in vertex.groups:
-            k = column.get(element.group)
-            if k is not None:
-                weights[vertex.index, k] += element.weight
+    weights = _weights.matrix(mesh, column, len(keys) + 1)  # the last column: no bone
     face_weights = np.zeros((len(mesh_graph.starts), len(keys) + 1))
     np.add.at(face_weights, mesh_graph.face_of, weights[mesh_graph.corner_verts])
     face_weights[:, -1] = np.where(face_weights[:, :-1].sum(axis=1) > 0.0, -1.0, 1.0)

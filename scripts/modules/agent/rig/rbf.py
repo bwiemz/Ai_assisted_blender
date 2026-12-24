@@ -29,6 +29,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Quaternion
 
+from .. import _weights
 from .._numbers import finite, shown
 from .._posing import evaluated_normals, evaluated_positions, posing
 from .._result import returns
@@ -586,15 +587,8 @@ def volume_fix(
     count = len(mesh.vertices)
     deform = [b.name for b in data.bones if b.use_deform]
     column = {g.index: deform.index(g.name) for g in mesh_obj.vertex_groups if g.name in deform}
-    skin = np.zeros((count, len(deform)))
-    region = np.zeros(count)
-    for v in mesh.vertices:
-        for element in v.groups:
-            if element.group == group.index:
-                region[v.index] = element.weight
-            k = column.get(element.group)
-            if k is not None:
-                skin[v.index, k] = element.weight
+    skin = _weights.matrix(mesh, column, len(deform))
+    region = _weights.of_group(mesh, group.index)
     total = skin.sum(axis=1, keepdims=True)
     skin = np.divide(skin, total, out=np.zeros_like(skin), where=total > 0.0)
 

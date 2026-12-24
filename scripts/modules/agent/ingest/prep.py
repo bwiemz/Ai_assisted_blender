@@ -36,6 +36,7 @@ from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
 from .._links import by_label, components
+from .._nearest import Surface
 from .._result import returns
 from ._args import choice, flag, mesh_object, number, single_user, with_faces
 
@@ -462,35 +463,31 @@ def _score(obj: bpy.types.Object, mesh: bpy.types.Mesh, samples: Floats, normal:
     return float((distances <= tolerance).mean())
 
 
-def _refine(tree: BVHTree, points: Floats, normal: Floats, offset: float, tolerance: float) -> tuple[Floats, float]:
+def _refine(surface: Surface, points: Floats, normal: Floats, offset: float, tolerance: float) -> tuple[Floats, float]:
     """
     Gauss-Newton on the mirror plane: each point's mirror image should lie on the surface
     (residual: its distance along the normal of the nearest surface point).
     """
     for _round in range(_FIT_ROUNDS):
         mirrored = _mirrored(points, normal, offset)
-        nearest = [tree.find_nearest(Vector(point)) for point in mirrored.tolist()]
-        found = np.array([hit[0] is not None for hit in nearest])
-        if found.sum() < 10:
+        if len(points) < 10:
             break
-        location = np.array([hit[0][:] for hit in nearest if hit[0] is not None])
-        surface = np.array([hit[1][:] for hit in nearest if hit[1] is not None])
-        near = mirrored[found]
-        source = points[found]
-        residual = np.einsum("ij,ij->i", surface, near - location)
-        gap = np.linalg.norm(near - location, axis=1)
+        hits = surface.nearest(mirrored)
+        facing = surface.normals(hits.triangle)
+        residual = np.einsum("ij,ij->i", facing, mirrored - hits.location)
+        gap = np.linalg.norm(mirrored - hits.location, axis=1)
         inliers = gap <= max(3.0 * tolerance, float(np.median(gap)))
         weight = np.where(np.abs(residual) <= tolerance, 1.0, tolerance / np.maximum(np.abs(residual), 1e-30))
         weight = np.sqrt(weight * inliers)
         tangent_a = np.cross(normal, (1.0, 0.0, 0.0) if abs(normal[0]) < 0.9 else (0.0, 1.0, 0.0))
         tangent_a /= np.linalg.norm(tangent_a)
         tangent_b = np.cross(normal, tangent_a)
-        side = source @ normal - offset
+        side = points @ normal - offset
         columns = []
         for tangent in (tangent_a, tangent_b):
-            change = -2.0 * (source @ tangent)[:, None] * normal - 2.0 * side[:, None] * tangent
-            columns.append(np.einsum("ij,ij->i", surface, change))
-        columns.append(2.0 * surface @ normal)
+            change = -2.0 * (points @ tangent)[:, None] * normal - 2.0 * side[:, None] * tangent
+            columns.append(np.einsum("ij,ij->i", facing, change))
+        columns.append(2.0 * facing @ normal)
         jacobian = np.column_stack(columns) * weight[:, None]
         step, *_rest = np.linalg.lstsq(jacobian, -residual * weight, rcond=None)
         normal = normal + step[0] * tangent_a + step[1] * tangent_b
@@ -511,11 +508,11 @@ def _symmetry(obj: bpy.types.Object, mesh: bpy.types.Mesh, world: Floats, tolera
     for normal in [vectors[:, i] for i in range(3)] + [np.eye(3)[i] for i in range(3)]:
         if all(abs(float(normal @ other)) < math.cos(math.radians(1.0)) for other in candidates):
             candidates.append(normal)
-    tree = BVHTree.FromPolygons(world.tolist(), tris.tolist())
+    surface = Surface(world, tris)
     fit = samples[:_FIT_SAMPLES]
     best: _Plane | None = None
     for start in candidates:
-        normal, offset = _refine(tree, fit, start, float(centre @ start), reach)
+        normal, offset = _refine(surface, fit, start, float(centre @ start), reach)
         score = _score(obj, mesh, samples, normal, offset, reach)
         if best is None or score > best.score:
             # Facing its largest component's way; the point nearest the samples' centre.

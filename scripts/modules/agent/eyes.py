@@ -27,6 +27,7 @@ import numpy.typing as npt
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
+from . import _weights
 from ._images import keep
 from ._numbers import number, shown, whole
 from .mocap import characterize
@@ -348,13 +349,10 @@ def _head_bone(head: bpy.types.Object) -> tuple[bpy.types.Object, str] | None:
         pass  # not a full humanoid: fall back to the weights
     rings = {g.index for g in head.vertex_groups if g.name.startswith("eye_ring_")}
     bones = {g.index: g.name for g in head.vertex_groups if g.name in data.bones}
-    totals: dict[str, float] = {}
-    for vertex in cast(bpy.types.Mesh, head.data).vertices:
-        if not any(g.group in rings for g in vertex.groups):
-            continue
-        for g in vertex.groups:
-            if g.group in bones:
-                totals[bones[g.group]] = totals.get(bones[g.group], 0.0) + g.weight
+    verts, groups, weights = _weights.sparse(cast(bpy.types.Mesh, head.data))
+    by_ring = np.isin(verts, verts[np.isin(groups, sorted(rings))])
+    totals = {name: float(weights[by_ring & (groups == index)].sum()) for index, name in bones.items()
+              if (by_ring & (groups == index)).any()}
     if not totals:
         return None
     return armature, max(totals, key=lambda bone: totals[bone])

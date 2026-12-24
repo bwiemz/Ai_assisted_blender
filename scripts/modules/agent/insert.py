@@ -32,10 +32,11 @@ import _agent
 import bmesh
 import bpy
 import numpy as np
+import numpy.typing as npt
 from mathutils import Matrix
-from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
+from ._nearest import Surface
 from ._outline import outline_off
 from ._result import returns
 from ._surface import Array, face_areas, frame, number, read_co, vector3, world_matrix
@@ -129,19 +130,6 @@ def _closed(mesh: bpy.types.Mesh) -> bool:
     return int(health["non_manifold_edges"]) == 0 and int(health["boundary_edges"]) == 0
 
 
-def _polygons(mesh: bpy.types.Mesh) -> list[list[int]]:
-    starts = np.zeros(len(mesh.polygons), dtype=np.int64)
-    mesh.polygons.foreach_get("loop_start", starts)
-    corner_verts = np.zeros(len(mesh.loops), dtype=np.int64)
-    mesh.loops.foreach_get("vertex_index", corner_verts)
-    order = np.argsort(starts)
-    pieces = np.split(corner_verts, starts[order][1:])
-    faces: list[list[int]] = [[] for _ in range(len(starts))]
-    for face, piece in zip(order.tolist(), pieces, strict=True):
-        faces[face] = piece.tolist()
-    return faces
-
-
 @final
 class _Surface:
     """The evaluated target in world space (without an ``agent.toon`` outline shell): closest
@@ -159,22 +147,25 @@ class _Surface:
                 world = world_matrix(target)
                 points = read_co(mesh.vertices, len(mesh.vertices)) @ world[:3, :3].T + world[:3, 3]
                 self.area, centres = face_areas(mesh, points, world[:3, :3])
-                faces = _polygons(mesh)
+                self.triangles = Surface.of(mesh, points) if len(mesh.polygons) else None
             finally:
                 evaluated.to_mesh_clear()
-        if not faces:
+        if self.triangles is None:
             raise ValueError(f"{target.name!r} has no faces to insert onto")
-        self.tree = BVHTree.FromPolygons(points.tolist(), faces)
         self.centres = KDTree(len(centres))
         for index, centre in enumerate(centres.tolist()):
             self.centres.insert(centre, index)
         self.centres.balance()
 
     def closest(self, point: Array) -> tuple[Array, int]:
-        location, _, face, _ = self.tree.find_nearest(point.tolist())
-        if location is None or face is None:
-            raise ValueError(f"found no surface on {self.name!r} near {point.tolist()}")
-        return np.array(location, dtype=np.float64), face
+        places, faces = self.closest_of(point[None])
+        return places[0], int(faces[0])
+
+    def closest_of(self, points: Array) -> tuple[Array, npt.NDArray[np.int64]]:
+        """The surface's point nearest each of ``points`` (n x 3) and the face it is on."""
+        assert self.triangles is not None
+        hits = self.triangles.nearest(points)
+        return hits.location, self.triangles.faces[hits.triangle]
 
     def normal(self, at: Array, radius: float, face: int) -> Array:
         """
@@ -189,8 +180,8 @@ class _Surface:
         return n / length
 
     def distance(self, points: Array) -> Array:
-        found = [self.tree.find_nearest(point)[3] for point in points.tolist()]
-        return np.array([math.inf if d is None else d for d in found], dtype=np.float64)
+        assert self.triangles is not None
+        return self.triangles.nearest(points).distance
 
 
 @final
@@ -435,7 +426,7 @@ class _Track:
         for a, b, length in zip(path[:-1], path[1:], lengths.tolist(), strict=True):
             cuts = max(1, math.ceil(length / h))
             samples.extend(a + (b - a) * (k / cuts) for k in range(1, cuts + 1))
-        points = np.array([surface.closest(p)[0] for p in samples])
+        points = surface.closest_of(np.asarray(samples, dtype=np.float64))[0]
         keep = np.concatenate(([True], np.linalg.norm(np.diff(points, axis=0), axis=1) > 1e-9))
         self.points = points[keep]
         self.s = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(self.points, axis=0), axis=1))))
@@ -525,14 +516,16 @@ def _chain(part: _Part, track: _Track, step: float, offset: float, ids: list[int
     start = float(local[:, 1].min())
     stretch = track.length / max(float(local[:, 1].max()) - start, 1e-12)
     frames: dict[float, tuple[Array, Array, Array, Array]] = {}
-    world = np.zeros_like(local)
-    for i, (x, y, z) in enumerate(local.tolist()):
+    beside = np.zeros_like(local)
+    for i, (x, y, _z) in enumerate(local.tolist()):
         s = (y - start) * stretch
         if s not in frames:
             frames[s] = track.frame(s, part.footprint)
         point, t, _, _ = frames[s]
-        ground, face = track.surface.closest(point + x * t)
-        world[i] = ground + (z + offset) * track.surface.normal(ground, part.footprint, face)
+        beside[i] = point + x * t
+    grounds, faces = track.surface.closest_of(beside)
+    world = np.array([ground + (z + offset) * track.surface.normal(ground, part.footprint, face)
+                      for ground, face, z in zip(grounds, faces.tolist(), local[:, 2].tolist(), strict=True)])
     base = world[local[:, 2] <= part.base + 1e-6 * max(1.0, float(np.abs(local).max()))]
     point, t, b, n = track.frame(0.0, part.footprint)
     basis = _placement(point, t, b, n, 1.0, offset)

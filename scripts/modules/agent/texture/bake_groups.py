@@ -28,6 +28,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix
 
+from .. import _weights
 from .._numbers import finite, shown
 from .._result import returns
 from ..snapshot import VIEWS, view_matrices
@@ -272,11 +273,7 @@ def _skew(low_obj: bpy.types.Object, low: bpy.types.Mesh, skew: float | str) -> 
     low.loops.foreach_get("vertex_index", corner_verts)
     group = low_obj.vertex_groups.get(skew)
     if group is not None:
-        weights = np.zeros(len(low.vertices), dtype=np.float32)
-        for vertex in low.vertices:
-            for element in vertex.groups:
-                if element.group == group.index:
-                    weights[vertex.index] = element.weight
+        weights = _weights.of_group(low, group.index).astype(np.float32)
         return np.clip(weights[corner_verts], 0.0, 1.0)
     # Not attributes.get(): fake-bpy-module types it as returning only the default.
     attribute = next((a for a in low.attributes if a.name == skew), None)

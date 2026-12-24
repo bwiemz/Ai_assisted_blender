@@ -34,6 +34,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 
+from . import _weights
 from ._numbers import number, shown, whole
 from ._result import returns
 from ._staged import missing_folders as _missing_folders
@@ -190,18 +191,11 @@ def _limit_influences(obj: bpy.types.Object, most: int) -> None:
     groups, no bone's, are left alone)."""
     mesh = obj.data
     assert isinstance(mesh, bpy.types.Mesh)
-    groups = obj.vertex_groups
-    deforming = {g.index for g in groups if not g.name.startswith(GROUP_PREFIX)}
-    for vertex in mesh.vertices:
-        weights = sorted(((g.group, g.weight) for g in vertex.groups if g.group in deforming),
-                         key=lambda gw: (-gw[1], gw[0]))
-        for group, _ in weights[most:]:
-            groups[group].remove([vertex.index])
-        kept = weights[:most]
-        total = sum(w for _, w in kept)
-        if total > 0.0:
-            for group, weight in kept:
-                groups[group].add([vertex.index], weight / total, 'REPLACE')
+    groups = [g for g in obj.vertex_groups if not g.name.startswith(GROUP_PREFIX)]
+    weights = _weights.matrix(mesh, {g.index: k for k, g in enumerate(groups)}, len(groups))
+    np.put_along_axis(weights, np.argsort(-weights, axis=1, kind="stable")[:, most:], 0.0, axis=1)
+    total = weights.sum(axis=1, keepdims=True)
+    _weights.assign(obj, groups, np.divide(weights, total, out=np.zeros_like(weights), where=total > 0.0))
 
 
 def _joined(copies: list[bpy.types.Object], name: str) -> bpy.types.Object:

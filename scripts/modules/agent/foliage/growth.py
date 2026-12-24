@@ -35,6 +35,8 @@ __all__ = (
 )
 
 F64 = npt.NDArray[np.float64]
+#: One vector, as plain floats: numpy costs microseconds a call, and a tree takes a million of these.
+_Vec = tuple[float, float, float]
 I64 = npt.NDArray[np.int64]
 
 #: Crown envelopes: how long the trunk's branches are by their height in the crown.
@@ -43,7 +45,8 @@ CROWN_SHAPES: tuple[str, ...] = ("CONE", "SPHERE", "CYLINDER", "FLAME", "INVERSE
 #: leaves (or blossom, or needles), near the twig tips: the anime-tree look.
 LEAF_KINDS: tuple[str, ...] = ("CARD", "CLUSTER")
 
-_UP: Final = np.array((0.0, 0.0, 1.0))
+_UP: Final[_Vec] = (0.0, 0.0, 1.0)
+_ACROSS: Final[_Vec] = (1.0, 0.0, 0.0)
 _MAX_BRANCHES = 50_000  # about 20 s of growth
 _MAX_LEAVES = 200_000  # about 8 s of placing
 
@@ -243,25 +246,38 @@ class Skeleton:
 # Helpers
 
 
-def _unit(v: F64) -> F64:
-    length = float(np.linalg.norm(v))
-    return v / length if length > 1e-12 else np.array((1.0, 0.0, 0.0))
+def _unit(x: float, y: float, z: float) -> _Vec:
+    length = math.sqrt(x * x + y * y + z * z)
+    return (x / length, y / length, z / length) if length > 1e-12 else _ACROSS
 
 
-def _perpendicular(direction: F64, reference: F64) -> F64:
+def _dot(a: _Vec, b: _Vec) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _cross(a: _Vec, b: _Vec) -> _Vec:
+    return a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]
+
+
+def _perpendicular(direction: _Vec, reference: _Vec) -> _Vec:
     """A unit vector perpendicular to ``direction``, as near ``reference`` as possible."""
-    side = reference - direction * float(direction @ reference)
-    if float(np.linalg.norm(side)) < 1e-6:
-        fallback = np.array((1.0, 0.0, 0.0)) if abs(direction[0]) < 0.9 else np.array((0.0, 1.0, 0.0))
-        side = fallback - direction * float(direction @ fallback)
-    return _unit(side)
+    dx, dy, dz = direction
+    along = _dot(direction, reference)
+    x, y, z = reference[0] - dx * along, reference[1] - dy * along, reference[2] - dz * along
+    if x * x + y * y + z * z < 1e-12:
+        fallback = _ACROSS if abs(dx) < 0.9 else (0.0, 1.0, 0.0)
+        along = _dot(direction, fallback)
+        x, y, z = fallback[0] - dx * along, fallback[1] - dy * along, fallback[2] - dz * along
+    return _unit(x, y, z)
 
 
-def _rotate(v: F64, axis: F64, degrees: float) -> F64:
+def _rotate(v: _Vec, axis: _Vec, degrees: float) -> _Vec:
     """``v`` turned about the unit ``axis`` (Rodrigues)."""
     angle = math.radians(degrees)
     c, s = math.cos(angle), math.sin(angle)
-    return v * c + np.cross(axis, v) * s + axis * float(axis @ v) * (1.0 - c)
+    along = _dot(axis, v) * (1.0 - c)
+    x, y, z = _cross(axis, v)
+    return v[0] * c + x * s + axis[0] * along, v[1] * c + y * s + axis[1] * along, v[2] * c + z * s + axis[2] * along
 
 
 def crown_ratio(shape: str, position: float) -> float:
@@ -281,20 +297,24 @@ def crown_ratio(shape: str, position: float) -> float:
     return 0.2 + 0.8 * p  # INVERSE_CONE
 
 
-def _sample(points: F64, t: float) -> tuple[F64, F64]:
+def _sample(points: list[_Vec], t: float) -> tuple[_Vec, _Vec]:
     """Position and unit tangent at ``t`` (0..1 by point index: the points are evenly spaced)."""
     segments = len(points) - 1
     x = min(max(t, 0.0), 1.0) * segments
     i = min(int(x), segments - 1)
     f = x - i
-    return points[i] * (1.0 - f) + points[i + 1] * f, _unit(points[i + 1] - points[i])
+    g = 1.0 - f
+    (ax, ay, az), (bx, by, bz) = points[i], points[i + 1]
+    return (ax * g + bx * f, ay * g + by * f, az * g + bz * f), _unit(bx - ax, by - ay, bz - az)
 
 
-def _truncate(points: F64, keep: float) -> F64:
+def _truncate(path: list[_Vec], keep: float) -> list[_Vec]:
     """The polyline cut to the first ``keep`` (0..1) of its length, resampled to as many points."""
+    points = np.array(path)
     lengths = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))))
     wanted = np.linspace(0.0, lengths[-1] * keep, len(points))
-    return np.stack([np.interp(wanted, lengths, points[:, axis]) for axis in range(3)], axis=1)
+    x, y, z = (np.interp(wanted, lengths, points[:, axis]).tolist() for axis in range(3))
+    return list(zip(x, y, z, strict=True))
 
 
 # --------------------------------------------------------------------------------------------
@@ -303,7 +323,7 @@ def _truncate(points: F64, keep: float) -> F64:
 
 @dataclass
 class _Growing:
-    points: F64
+    points: list[_Vec]
     level: int
     parent: int
     parent_t: float
@@ -324,38 +344,44 @@ class _Grower:
         ratio = crown_ratio(self.species.crown_shape, (z - self.crown_base) / span)
         return self.species.crown_width * self.height * max(ratio, 0.05)
 
-    def grow_branch(self, origin: F64, direction: F64, length: float, level: int) -> F64:
+    def vector(self) -> _Vec:
+        """Three normally distributed numbers."""
+        x, y, z = self.rng.normal(size=3).tolist()
+        return x, y, z
+
+    def grow_branch(self, origin: _Vec, direction: _Vec, length: float, level: int) -> list[_Vec]:
         settings = self.species.levels[level]
         step = length / settings.segments
+        rise, spread = self.species.gravitropism / settings.segments, self.species.phototropism / settings.segments
         points = [origin]
-        d = _unit(direction)
+        x, y, z = origin
+        d = _unit(*direction)
         for _ in range(settings.segments):
             if level > 0:
-                d = d + _UP * (self.species.gravitropism / settings.segments)
-                outward = np.array((points[-1][0], points[-1][1], 0.0))
-                if float(np.linalg.norm(outward)) > 1e-6:
-                    d = d + _unit(outward) * (self.species.phototropism / settings.segments)
-                d = _unit(d)
+                dx, dy, dz = d
+                out = math.hypot(x, y)
+                if out > 1e-6:
+                    dx, dy = dx + x / out * spread, dy + y / out * spread
+                d = _unit(dx, dy, dz + rise)
             if settings.wobble > 0.0:
-                axis = _perpendicular(d, self.rng.normal(size=3))
-                d = _unit(_rotate(d, axis, float(self.rng.normal()) * settings.wobble))
-            point = points[-1] + d * step
-            if point[2] < 0.0:  # branches rest on the ground rather than go into it
-                point[2] = 0.0
-                d = _unit(np.array((d[0], d[1], 0.0)))
-            points.append(point)
-        return np.array(points)
+                axis = _perpendicular(d, self.vector())
+                d = _unit(*_rotate(d, axis, float(self.rng.normal()) * settings.wobble))
+            x, y, z = x + d[0] * step, y + d[1] * step, z + d[2] * step
+            if z < 0.0:  # branches rest on the ground rather than go into it
+                z = 0.0
+                d = _unit(d[0], d[1], 0.0)
+            points.append((x, y, z))
+        return points
 
-    def prune(self, points: F64) -> F64:
+    def prune(self, points: list[_Vec]) -> list[_Vec]:
         """Cut a branch that leaves the crown envelope back toward it by ``Species.prune``."""
         if self.species.prune <= 0.0:
             return points
-        outside = [i for i, p in enumerate(points)
-                   if math.hypot(float(p[0]), float(p[1])) > self.envelope(float(p[2]))]
-        if not outside:
+        outside = next((i for i, (x, y, z) in enumerate(points) if math.hypot(x, y) > self.envelope(z)), None)
+        if outside is None:
             return points
         # A branch that starts outside (a child forking off a parent's overshooting tip) is cut too.
-        inside_share = max(outside[0] - 0.5, 0.0) / (len(points) - 1)
+        inside_share = max(outside - 0.5, 0.0) / (len(points) - 1)
         keep = 1.0 - self.species.prune * (1.0 - inside_share)
         return _truncate(points, max(keep, 0.15))
 
@@ -366,7 +392,7 @@ class _Grower:
         if parent.level + 1 >= len(levels) or settings.children == 0:
             return
         child = levels[parent.level + 1]
-        parent_length = float(np.linalg.norm(np.diff(parent.points, axis=0), axis=1).sum())
+        parent_length = sum(math.dist(a, b) for a, b in zip(parent.points, parent.points[1:], strict=False))
         phase = float(self.rng.uniform(0.0, 360.0))
         count = settings.children
         for k in range(count):
@@ -375,17 +401,17 @@ class _Grower:
             t = min(max(settings.children_start + span * (k + 0.5 + jitter) / count, settings.children_start), 0.97)
             position, tangent = _sample(parent.points, t)
             phase += self.species.phyllotaxis + float(self.rng.normal()) * 8.0
-            reference = _perpendicular(tangent, _UP if abs(float(tangent[2])) < 0.95 else np.array((1.0, 0.0, 0.0)))
+            reference = _perpendicular(tangent, _UP if abs(tangent[2]) < 0.95 else _ACROSS)
             around = _rotate(reference, tangent, phase)
             angle = child.angle + float(self.rng.normal()) * child.angle_random
-            axis = _unit(np.cross(tangent, around))
+            axis = _unit(*_cross(tangent, around))
             direction = _rotate(tangent, axis, angle)
             if parent.level == 0:
                 position_in_crown = (t - settings.children_start) / max(span, 1e-6)
                 length = parent_length * child.length * crown_ratio(self.species.crown_shape, position_in_crown)
             else:
                 length = parent_length * child.length * (1.0 - self.species.apical_dominance * t)
-            length *= float(np.clip(1.0 + 0.15 * self.rng.normal(), 0.6, 1.4))
+            length *= min(max(1.0 + 0.15 * float(self.rng.normal()), 0.6), 1.4)
             if length < 1e-3 * self.height:
                 continue
             points = self.prune(self.grow_branch(position, direction, length, parent.level + 1))
@@ -393,8 +419,8 @@ class _Grower:
 
     def grow(self) -> None:
         trunk = self.species.levels[0]
-        lean = _rotate(_UP, _perpendicular(_UP, self.rng.normal(size=3)), float(self.rng.normal()) * trunk.angle_random)
-        self.branches.append(_Growing(self.grow_branch(np.zeros(3), lean, self.height * trunk.length, 0), 0, -1, 0.0))
+        lean = _rotate(_UP, _perpendicular(_UP, self.vector()), float(self.rng.normal()) * trunk.angle_random)
+        self.branches.append(_Growing(self.grow_branch((0.0, 0.0, 0.0), lean, self.height * trunk.length, 0), 0, -1, 0.0))
         index = 0
         while index < len(self.branches):  # breadth first: parents before children
             self.grow_children(index)
@@ -416,19 +442,20 @@ def _radii(species: Species, grown: list[_Growing]) -> list[F64]:
     for i, b in enumerate(grown):
         if b.parent >= 0:
             children[b.parent].append(i)
+    places: dict[int, F64] = {}  # by point count: each point's place along its branch, 0 to 1
     for i in range(len(grown) - 1, -1, -1):  # children come after parents
         b = grown[i]
         n = len(b.points)
-        t = np.linspace(0.0, 1.0, n)
+        t = places.setdefault(n, np.linspace(0.0, 1.0, n))
         ribbon = species.levels[b.level].ribbon_width
         if ribbon > 0.0:
             radii[i] = 0.5 * ribbon * (1.0 - 0.85 * t)
             base_area[i] = float(radii[i][0] ** e)
             continue
         area = tip * (2.0 - t)
-        for c in children[i]:
-            # Every point up to the fork carries the child's pipes.
-            area = area + np.where(t <= grown[c].parent_t, base_area[c], 0.0)
+        if children[i]:  # every point up to the fork carries the child's pipes
+            forks = np.array([grown[c].parent_t for c in children[i]])
+            area = area + (t[:, None] <= forks) @ np.array([base_area[c] for c in children[i]])
         radii[i] = area ** (1.0 / e)
         base_area[i] = float(area[0])
     return radii
@@ -436,32 +463,40 @@ def _radii(species: Species, grown: list[_Growing]) -> list[F64]:
 
 def _leaves(species: Species, grower: _Grower, radii: list[F64], center: F64) -> Leaves:
     rng = grower.rng
-    rows: list[tuple[F64, F64, F64, float, float, int, float]] = []
+    rows: list[tuple[_Vec, _Vec, _Vec, float, float, int, float]] = []
+    cx, cy, cz = center.tolist()
     last = len(species.levels) - 1
     count = species.leaves_per_twig
     for index, b in enumerate(grower.branches):
         if b.level != last or count == 0 or species.levels[last].ribbon_width > 0.0:
             continue
         phase = float(rng.uniform(0.0, 360.0))
+        thickness: list[float] = radii[index].tolist()
         for k in range(count):
             if species.leaf_kind == "CLUSTER":
-                t = 1.0 if k == 0 else float(np.clip(1.0 - 0.45 * (k + rng.uniform(-0.3, 0.3)) / count, 0.4, 1.0))
+                t = 1.0 if k == 0 else min(max(1.0 - 0.45 * (k + float(rng.uniform(-0.3, 0.3))) / count, 0.4), 1.0)
             else:
-                t = float(np.clip(0.25 + 0.75 * (k + 0.5 + rng.uniform(-0.3, 0.3)) / count, 0.2, 1.0))
+                t = min(max(0.25 + 0.75 * (k + 0.5 + float(rng.uniform(-0.3, 0.3))) / count, 0.2), 1.0)
             position, tangent = _sample(b.points, t)
+            (x, y, z), (tx, ty, tz) = position, tangent
             phase += species.phyllotaxis
             side = _rotate(_perpendicular(tangent, _UP), tangent, phase)
-            size = species.leaf_size * float(np.clip(1.0 + 0.2 * rng.normal(), 0.6, 1.4))
+            sx, sy, sz = side
+            size = species.leaf_size * min(max(1.0 + 0.2 * float(rng.normal()), 0.6), 1.4)
             if species.leaf_kind == "CLUSTER":
                 # A clump centred on the twig, facing out of the crown.
-                axis = _unit(0.6 * _unit(position - center) + 0.4 * tangent + 0.3 * side)
-                base = position - axis * (0.5 * size)
+                ox, oy, oz = _unit(x - cx, y - cy, z - cz)
+                axis = _unit(0.6 * ox + 0.4 * tx + 0.3 * sx, 0.6 * oy + 0.4 * ty + 0.3 * sy, 0.6 * oz + 0.4 * tz + 0.3 * sz)
+                back = -0.5 * size
+                base = (x + axis[0] * back, y + axis[1] * back, z + axis[2] * back)
             else:
                 # A leaf on a short stalk, angled off the twig, drooping a little.
-                axis = _unit(side + 0.8 * tangent - 0.25 * _UP)
-                r = float(np.interp(t, np.linspace(0.0, 1.0, len(radii[index])), radii[index]))
-                base = position + side * r
-            normal = _perpendicular(axis, _UP if abs(float(axis[2])) < 0.97 else side)
+                axis = _unit(sx + 0.8 * tx, sy + 0.8 * ty, sz + 0.8 * tz - 0.25)
+                at = t * (len(thickness) - 1)
+                i = min(int(at), len(thickness) - 2)
+                r = thickness[i] + (thickness[i + 1] - thickness[i]) * (at - i)
+                base = (x + sx * r, y + sy * r, z + sz * r)
+            normal = _perpendicular(axis, _UP if abs(axis[2]) < 0.97 else side)
             rows.append((base, axis, normal, size, size * species.leaf_aspect, index, t))
     if not rows:
         empty = np.zeros((0, 3))
@@ -511,7 +546,7 @@ def grow(species: Species, *, height: float | None = None, seed: int = 0) -> Ske
     leaves = _leaves(species, grower, radii, center)
     cloud = leaves.positions if len(leaves) else tips
     low, high = cloud.min(axis=0), cloud.max(axis=0)
-    branches = tuple(Branch(points=b.points, radii=r, level=b.level, parent=b.parent, parent_t=b.parent_t,
+    branches = tuple(Branch(points=np.array(b.points), radii=r, level=b.level, parent=b.parent, parent_t=b.parent_t,
                             ribbon_width=species.levels[b.level].ribbon_width)
                      for b, r in zip(grower.branches, radii, strict=True))
     return Skeleton(species=species, height=height, seed=seed, branches=branches, leaves=leaves,

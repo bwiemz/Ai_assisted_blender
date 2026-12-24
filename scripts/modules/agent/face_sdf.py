@@ -27,6 +27,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from . import _weights
 from ._images import data_image
 from ._numbers import as_float
 
@@ -130,11 +131,7 @@ def _face_mask(obj: bpy.types.Object, mesh: bpy.types.Mesh, group_name: str) -> 
     if group is None:
         names = ", ".join(g.name for g in obj.vertex_groups) or "none"
         raise ValueError(f"{obj.name!r} has no vertex group {group_name!r} (groups: {names})")
-    weights = np.zeros(len(mesh.vertices), dtype=np.float64)
-    for v in mesh.vertices:
-        for g in v.groups:
-            if g.group == group.index:
-                weights[v.index] = g.weight
+    weights = _weights.of_group(mesh, group.index)
     verts = np.zeros(len(mesh.loops), dtype=np.int32)
     mesh.loops.foreach_get("vertex_index", verts)
     starts = np.zeros(len(mesh.polygons), dtype=np.int32)
