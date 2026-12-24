@@ -17,6 +17,7 @@ binds an OS-assigned private port, never 9876 or 9877).
 
 import json
 import os
+import select
 import socket
 import stat
 import tempfile
@@ -337,7 +338,8 @@ class BridgePollTest(unittest.TestCase):
             ticks += 1
             time.sleep(0.01)
         sender.join()
-        while server._state.clients and time.monotonic() < deadline:
+        # The sockets' buffers may have taken it all before the first poll: poll until it is answered.
+        while not select.select([self.client], [], [], 0.0)[0] and time.monotonic() < deadline:
             _ = server.poll()
         answer = b""
         while not answer.endswith(b"\0"):
