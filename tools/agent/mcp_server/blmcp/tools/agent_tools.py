@@ -20,7 +20,8 @@ from mcp.server.fastmcp import FastMCP, Image  # pylint: disable=import-error,no
 from mcp.types import ToolAnnotations  # pylint: disable=import-error,no-name-in-module
 
 from blmcp.tools_helpers import bridge_process
-from blmcp.tools_helpers.agent_call import call_agent
+from blmcp.tools_helpers.agent_call import AgentToolError, call_agent
+from blmcp.tools_helpers.connection import send_code
 from blmcp.tools_helpers.environment import get_connection_params
 
 #: A view: "front", "back", "right", "left", "top", "bottom", "three_quarter", or "az<deg>el<deg>"
@@ -30,6 +31,10 @@ View = str
 Mode = Literal["CLAY", "NORMAL", "ATTRIBUTE", "UV_CHECKER", "ISLANDS", "DEPTH", "SILHOUETTE", "WIREFRAME", "MATCAP",
                "PARTS"]
 Matcap = Literal["CLAY", "SOFT_GREY", "METAL"]
+Quality = Literal["PREVIEW", "DRAFT", "FINAL"]
+Engine = Literal["AUTO", "CYCLES", "BLENDER_EEVEE"]
+Device = Literal["AUTO", "GPU", "CPU"]
+Lighting = Literal["STUDIO", "SCENE"]
 TreeType = Literal["ShaderNodeTree", "GeometryNodeTree", "CompositorNodeTree", "TextureNodeTree"]
 
 
@@ -37,6 +42,12 @@ def _as_dict(value: object) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise TypeError(f"expected a dict from Blender, got {type(value).__name__}")
     return cast("dict[str, Any]", value)
+
+
+def _image_and_notes(result: dict[str, Any]) -> list[Image | str]:
+    """The sheet of a result with ``png_base64``, then the rest of it as JSON."""
+    image = Image(data=base64.b64decode(str(result.pop("png_base64"))), format="png")
+    return [image, json.dumps(result)]
 
 
 def register(mcp: FastMCP) -> None:
@@ -111,6 +122,97 @@ def register(mcp: FastMCP) -> None:
         if not result.get("wire_skipped"):
             return [image]
         return [image, json.dumps({"wire_skipped": result["wire_skipped"], "wire_notes": result.get("wire_notes")})]
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Run Code And Look", destructiveHint=True),
+              structured_output=False)
+    def agent_run(
+        code: str,
+        objects: list[str] | None = None,
+        views: list[View] | None = None,
+        modes: list[Mode] | None = None,
+        size: int = 320,
+        health: bool = True,
+    ) -> list[Image | str]:
+        """
+        Run Python in Blender and see the outcome: one call in place of execute_blender_code,
+        agent_mesh_health and agent_snapshot.
+
+        The code runs as in ``execute_blender_code`` with ``checkpoint`` true: if it raises, the
+        file goes back to what it was (``rolled_back``). When it succeeds, the answer is JSON
+        (``result``, ``changes``, ``operators``, ``warnings``, and per mesh in ``health`` its face
+        count and only the counts that are not zero: ngons, boundary and non-manifold edges,
+        self-intersecting pairs, bad UVs ...) and then a contact sheet, one row per mode and one
+        column per view.
+
+        ``objects``: what to show; by default the visible objects the code added or changed (up to
+        12, the rest in ``left_out``). ``views`` (default three_quarter, front, right) and
+        ``modes`` (default CLAY) as for agent_snapshot. For real materials use agent_render.
+        """
+        response = send_code(code, strict_json=False, checkpoint=True)
+        answer = {key: value for key, value in response.items() if value not in ("", [], {})}
+        if response.get("status") != "ok":
+            return [json.dumps(answer)]
+        args: dict[str, object] = {"objects": objects, "changes": response.get("changes"), "size": size, "health": health}
+        if views:
+            args["views"] = list(views)
+        if modes:
+            args["modes"] = list(modes)
+        try:
+            seen = _as_dict(call_agent("look", args))
+        except AgentToolError as error:
+            # The code ran and its changes stand: say so, whatever kept the picture from being drawn.
+            return [json.dumps({**answer, "look_error": str(error)})]
+        image = seen.pop("png_base64", None)
+        notes = {key: value for key, value in seen.items()
+                 if key in ("objects", "left_out", "health", "wire_skipped") and value}
+        text = json.dumps({**answer, **notes})
+        return [text] if image is None else [text, Image(data=base64.b64decode(str(image)), format="png")]
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Render", readOnlyHint=True), structured_output=False)
+    def agent_render(
+        objects: list[str] | None = None,
+        views: list[View] | None = None,
+        size: int = 512,
+        quality: Quality = "DRAFT",
+        engine: Engine = "AUTO",
+        device: Device = "AUTO",
+        samples: int | None = None,
+        lighting: Lighting = "STUDIO",
+        floor: bool = False,
+    ) -> list[Image | str]:
+        """
+        Render objects with their real materials and textures on a sheet, one cell per view
+        (agent_snapshot draws geometry only), then the engine, device, samples and seconds as JSON.
+
+        ``objects``: rendered alone, under studio lights that turn with the camera
+        (``lighting`` SCENE: the scene's own lights and world), on a grey ``floor`` if asked.
+        Without objects: the whole scene from its camera, ``size`` pixels on the longer side.
+        ``views`` as for agent_snapshot (default three_quarter; TURNTABLE_8 for all round).
+        ``quality``: PREVIEW to check a setup, DRAFT to judge an asset, FINAL to show it: Cycles
+        stops where the noise is low enough and denoises. AUTO takes the scene's engine and the
+        GPU when there is one. The scene's settings are left as they were.
+        At most 4 Mpixel in total. For renders that take minutes, and for animations, run
+        ``agent.render`` in an ``agent_job_start`` job.
+        """
+        args: dict[str, object] = {"objects": objects, "size": size, "quality": quality, "engine": engine,
+                                   "device": device, "samples": samples, "lighting": lighting, "floor": floor}
+        if views:
+            args["views"] = list(views)
+        return _image_and_notes(_as_dict(call_agent("render", args)))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Memory", destructiveHint=True))
+    def agent_memory(action: Literal["report", "slim"] = "report", top: int = 10) -> dict[str, Any]:
+        """
+        Where Blender's memory goes, and getting it back.
+
+        report: megabytes of the process, loaded images, meshes and checkpoints; the ``top``
+        heaviest data-blocks; copies and unused data by type; ``advice``. Changes nothing.
+        slim: merge images read from one file, untouched material copies (Wood, Wood.001) and
+        identical meshes; remove data-blocks nothing uses (saving would leave them out too); let
+        go of loaded pixels that are still in their file. Nothing looks or renders differently.
+        ``agent.memory.shrink_textures`` (in execute_blender_code) also gives up resolution.
+        """
+        return _as_dict(call_agent("memory", {"action": action, "top": top}))
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Diagnostic Sheet", readOnlyHint=True),
               structured_output=False)

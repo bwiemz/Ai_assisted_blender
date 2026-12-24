@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
+from agent_paths import BLENDER, ROOT
 from blmcp.tools_helpers import bridge_process, jobs
 from blmcp.tools_helpers.blender_cli import ERROR_PREFIX, RESULT_PREFIX, run_blender_cli
 from blmcp.tools_helpers.connection import token_path
@@ -39,8 +40,6 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import CallToolResult, ImageContent, TextContent
 
-ROOT = Path(os.environ.get("BLENDER_AGENT_ROOT", Path.home() / "BlenderAgent"))
-BLENDER = ROOT / "install" / "blender-5.3-agent" / "blender"
 SERVER = ROOT / "install" / "mcp_server" / ".venv" / "bin" / "blender-agent-mcp"
 CRITIC_WORKER = Path(__file__).resolve().parent / "critic" / "worker.py"
 RESERVED_PORTS = {9876, 9877}
@@ -288,7 +287,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_encoder_scores", "agent_critique_packet", "agent_critique_submit",
                      "agent_pairwise_packet", "agent_pairwise_resolve", "agent_loop_begin", "agent_loop_step",
                      "agent_loop_decide", "agent_loop_rebase", "agent_loop_take_regeneration",
-                     "agent_loop_abandon"):
+                     "agent_loop_abandon", "agent_run", "agent_render", "agent_memory"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -316,6 +315,34 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      f"a dense mesh's snapshot says its wire was left out (got {text_of(dense)[:300]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nbpy.data.objects.remove(bpy.data.objects['DenseBall'])\nresult = {}")}))
+
+        ran = await session.call_tool("agent_run", {"views": ["front"], "size": 64, "code": (
+            "import bpy\nbpy.ops.mesh.primitive_plane_add(location=(3, 0, 0))\n"
+            "bpy.context.active_object.name = 'RunPlane'\nresult = {'made': 'RunPlane'}")})
+        ran_notes = json.loads(text_of(ran)) if not ran.isError else {}
+        ran_images = [c for c in ran.content if isinstance(c, ImageContent)]
+        checks.check(ran_notes.get("objects") == ["RunPlane"] and len(ran_images) == 1
+                     and ran_notes.get("health", {}).get("RunPlane", {}).get("boundary_edges") == 4
+                     and ran_notes.get("result") == {"made": "RunPlane"},
+                     f"agent_run answers with the result, the new object, its health and a picture (got {text_of(ran)[:400]})")
+        broke = await session.call_tool("agent_run", {"code": (
+            "import bpy\nbpy.data.objects.remove(bpy.data.objects['RunPlane'])\nraise ValueError('half way')")})
+        kept = result_of(json_of(await session.call_tool("execute_blender_code", {
+            "code": "import bpy\nresult = {'kept': 'RunPlane' in bpy.data.objects}"})))
+        checks.check("half way" in text_of(broke) and json.loads(text_of(broke)).get("rolled_back") is True
+                     and kept.get("kept") is True, f"a failed agent_run is rolled back (got {text_of(broke)[:400]})")
+        rendered = await session.call_tool("agent_render", {
+            "objects": ["Cube"], "views": ["front"], "size": 48, "quality": "PREVIEW", "engine": "CYCLES",
+            "device": "CPU", "samples": 2})
+        render_images = [c for c in rendered.content if isinstance(c, ImageContent)]
+        render_size = struct.unpack(">II", base64.b64decode(render_images[0].data)[16:24]) if render_images else None
+        checks.check(not rendered.isError and render_size == (48, 48) and '"device": "CPU"' in text_of(rendered),
+                     f"agent_render draws the cube in Cycles (got {render_size}, {text_of(rendered)[:300]})")
+        memory = json_of(await session.call_tool("agent_memory", {}))
+        checks.check(memory.get("meshes_mb") is not None and "advice" in memory,
+                     f"agent_memory reports (got {json.dumps(memory)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nbpy.data.objects.remove(bpy.data.objects['RunPlane'])\nresult = {}")}))
 
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nbpy.ops.mesh.primitive_plane_add()\nface = bpy.context.active_object\n"

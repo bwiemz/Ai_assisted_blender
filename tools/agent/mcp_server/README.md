@@ -1,12 +1,12 @@
 # BlenderAgent MCP server
 
-Fork of Blender Lab's MCP server (`blmcp`) for the BlenderAgent build of Blender 5.3.
+Fork of Blender Lab's MCP server (`blmcp`) for the BlenderAgent build of Blender 5.4.
 
 * Talks to the **Agent MCP Bridge** add-on (bundled with the build) on port **9877**, so the
   stock Blender MCP setup (port 9876) keeps working beside it.
 * Command-line tools run `blender-agent`, never the stock `blender` (override with `BLENDER_PATH`).
-* Adds `agent_*` tools (mesh health, multi-view snapshots, node/RNA schema, checkpoints, toolkit
-  reference) and an optional `checkpoint` rollback on `execute_blender_code`.
+* Adds `agent_*` tools (code run with its result shown and checked, renders, mesh health,
+  multi-view snapshots, node/RNA schema, checkpoints, memory, toolkit reference) and an optional `checkpoint` rollback on `execute_blender_code`.
 * `data/api` is generated from the installed build by `tools/agent/install.sh`; `data/manual` is
   copied from the stock MCP extension when available.
 

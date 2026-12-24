@@ -12,6 +12,11 @@ initial_instructions: |
   # BlenderAgent Tools
 
   Check your work instead of assuming it:
+    * `agent_run` - runs code, rolls the file back if it raises, and answers with what changed,
+      what is wrong with the meshes and a contact sheet: one call for the usual edit-and-look.
+    * `agent_render` - objects with their real materials under studio lights, or the scene from
+      its camera, denoised, on the GPU when there is one; look at it after material and
+      texture work.
     * `agent_mesh_health` - topology, poles, intersections and UV problems in one report.
     * `agent_snapshot` - multi-view contact sheet (clay, normals, attributes, UV checker,
       islands, silhouette, wireframe, MatCap, parts; any "az<deg>el<deg>" view or a
@@ -60,6 +65,9 @@ initial_instructions: |
   Make risky edits reversible:
     * `agent_checkpoint` - named in-memory snapshots of the whole file.
     * `execute_blender_code(..., checkpoint=true)` - rolls the file back if the code raises.
+  Keep big files light:
+    * `agent_memory` - report: what holds the memory; slim: merge copies, drop unused data and
+      reloadable pixels, with nothing looking different.
   Run work that takes minutes (bakes, renders, caches, batch exports) as a job:
     * `agent_job_start` - runs code in a background Blender on a copy of the live file;
       `agent_job_status` / `agent_job_result` / `agent_job_cancel` follow it. In the job,

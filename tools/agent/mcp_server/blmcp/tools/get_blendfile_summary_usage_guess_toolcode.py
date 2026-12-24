@@ -71,7 +71,7 @@ def _usage_probability_for_rendering(data: Any, scene: Any) -> tuple[str, dict[s
     """
     del data
     signals: list[tuple[float, float]] = []
-    signals.append((float(scene.render.engine not in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE")), 0.5))
+    signals.append((float(scene.render.engine != "BLENDER_EEVEE"), 0.5))
     # Blender's default output paths, indicating no intentional render setup.
     default_paths = ("/tmp/", "/tmp\\", "")
     signals.append((float(scene.render.filepath not in default_paths), 0.8))
