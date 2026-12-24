@@ -23,7 +23,7 @@ import numpy.typing as npt
 
 from .._numbers import number, seeded
 from ..building._plan import footprint
-from ._near import near_pairs, turns
+from ._near import following, lengths_of, near_pairs, preceding, turns
 from .roads import Road, RoadGraph, checked
 
 Floats = npt.NDArray[np.float64]
@@ -39,7 +39,7 @@ _FEW = 64  # sides: up to here an outline's are all compared with each other
 
 def _area(poly: Floats) -> float:
     x, y = poly[:, 0], poly[:, 1]
-    return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    return 0.5 * float(np.sum(x * following(y) - following(x) * y))
 
 
 def _faces(nodes: Floats, roads: Sequence[Road]) -> list[tuple[list[int], list[int]]]:
@@ -89,12 +89,12 @@ def _pairs(count: int) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
 def _simple(poly: Floats) -> bool:
     """Whether no two sides of an outline cross (sides that share a corner are not compared); only sides near each other are tested."""
     count = len(poly)
-    after = np.roll(poly, -1, axis=0)
+    after = following(poly)
     if count <= _FEW:  # every pair at once is quicker than finding the near ones
         one, other = _pairs(count)
         a, b, c, d = poly[one], after[one], poly[other], after[other]
         return not ((turns(c, d, a) * turns(c, d, b) < 0.0) & (turns(a, b, c) * turns(a, b, d) < 0.0)).any()
-    size = max(float(np.median(np.linalg.norm(after - poly, axis=1))), 1e-6)
+    size = max(float(np.median(lengths_of(after - poly))), 1e-6)
     for one, other in near_pairs(np.minimum(poly, after), np.maximum(poly, after), size)[1]:
         apart = other - one
         keep = (apart > 1) & (apart < count - 1)
@@ -131,13 +131,13 @@ def _meet(poly: Floats, distances: Floats) -> _Met | None:
     side kept[p]) where the first ends, where the second starts and whether they differ (a step);
     None when under three sides are left.
     """
-    along = np.roll(poly, -1, axis=0) - poly
-    along /= np.linalg.norm(along, axis=1)[:, None]
+    along = following(poly) - poly
+    along /= lengths_of(along)[:, None]
     inward = np.column_stack([-along[:, 1], along[:, 0]])
     moved = poly + distances[:, None] * inward  # each side's start, moved in
     kept = np.arange(len(poly))
     while len(kept) >= 3:
-        before, after = np.roll(kept, 1), kept  # meeting p: side kept[p - 1] runs into side kept[p]
+        before, after = preceding(kept), kept  # meeting p: side kept[p - 1] runs into side kept[p]
         da, db = along[before], along[after]
         turn = da[:, 0] * db[:, 1] - da[:, 1] * db[:, 0]
         straight = np.abs(turn) < 1e-9  # straight on, or straight back round a dead end
@@ -148,11 +148,11 @@ def _meet(poly: Floats, distances: Floats) -> _Met | None:
         corner = first + reach[:, None] * da
         ends = np.where(straight[:, None], first, corner)  # where side kept[p - 1] ends
         starts = np.where(straight[:, None], second, corner)  # where side kept[p] starts
-        backward = np.einsum("ij,ij->i", np.roll(ends, -1, axis=0) - starts, db) <= 1e-9
+        backward = np.einsum("ij,ij->i", following(ends) - starts, db) <= 1e-9
         if backward.any():
             kept = kept[~backward]
             continue
-        return kept, ends, starts, straight & (np.linalg.norm(gap, axis=1) > 1e-9)
+        return kept, ends, starts, straight & (lengths_of(gap) > 1e-9)
     return None
 
 
@@ -237,8 +237,8 @@ def _hull(poly: Floats) -> Floats:
 def _box(poly: Floats) -> tuple[tuple[Floats, float, float], tuple[Floats, float, float]]:
     """An outline's smallest bounding rectangle: each of its two axes with the outline's extent along it."""
     hull = _hull(poly)
-    sides = np.roll(hull, -1, axis=0) - hull
-    lengths = np.linalg.norm(sides, axis=1)
+    sides = following(hull) - hull
+    lengths = lengths_of(sides)
     u = sides[lengths > 1e-12] / lengths[lengths > 1e-12, None]
     v = np.column_stack([-u[:, 1], u[:, 0]])
     on_u, on_v = hull @ u.T, hull @ v.T
@@ -308,7 +308,7 @@ def _cut(poly: Floats, kerb: Bools, axis: Floats, at: float) -> list[tuple[Float
 
 def _fronts(poly: Floats, kerb: Bools, frontage: float) -> bool:
     """Whether a piece keeps a stretch of kerb worth a lot: a quarter of the frontage."""
-    lengths = np.linalg.norm(np.roll(poly, -1, axis=0) - poly, axis=1)
+    lengths = lengths_of(following(poly) - poly)
     return float(lengths[kerb].sum()) >= 0.25 * frontage
 
 
@@ -320,7 +320,7 @@ def _split(poly: Floats, kerb: Bools, frontage: float, depth: float,
     halves on the kerb).
     """
     u, v = _box(poly)
-    sides = (np.roll(poly, -1, axis=0) - poly)[kerb]
+    sides = (following(poly) - poly)[kerb]
     facing = float(np.abs(sides @ u[0]).sum()) >= float(np.abs(sides @ v[0]).sum())
     along, back = (u, v) if facing else (v, u)  # along the kerb (cut to narrow the lot), and into the block
     sway = chance.uniform(-_SWAY, _SWAY)

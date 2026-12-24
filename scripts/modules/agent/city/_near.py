@@ -4,23 +4,48 @@
 
 """
 Segments that may touch, found through a grid of square cells: the road network's and the
-blocks' crossing tests, in memory and time near linear in the segments for a city's roads.
+blocks' crossing tests, in memory and time near linear in the segments for a city's roads. Also
+``numpy``'s rolls and lengths for the few rows of an outline, where its own spend their time on
+checks: a town asks for them hundreds of thousands of times.
 """
 
 from __future__ import annotations
 
-__all__ = ("near_pairs", "turns")
+__all__ = ("following", "length_of", "lengths_of", "near_pairs", "preceding", "turns")
 
+import math
 from collections.abc import Iterator
+from typing import Any, TypeVar
 
 import numpy as np
 import numpy.typing as npt
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
+_Item = TypeVar("_Item", bound="np.generic[Any]")
 
 _CHUNK = 1 << 20  # pairs handed out at a time
 _COVER = 16  # cells a box covers on average, at most, once the grid has grown to fit
+
+
+def following(items: npt.NDArray[_Item]) -> npt.NDArray[_Item]:
+    """Each row's next one round a loop: ``np.roll(items, -1, axis=0)``."""
+    return np.concatenate((items[1:], items[:1]))
+
+
+def preceding(items: npt.NDArray[_Item]) -> npt.NDArray[_Item]:
+    """Each row's last one round a loop: ``np.roll(items, 1, axis=0)``."""
+    return np.concatenate((items[-1:], items[:-1]))
+
+
+def lengths_of(vectors: Floats) -> Floats:
+    """The length of each row: ``np.linalg.norm(vectors, axis=1)`` to the last bit."""
+    return np.sqrt(np.add.reduce(vectors * vectors, axis=1))
+
+
+def length_of(vector: Floats) -> float:
+    """One vector's length: ``np.linalg.norm(vector)`` to the last bit."""
+    return math.sqrt(float(vector.dot(vector)))
 
 
 def turns(p: Floats, q: Floats, r: Floats) -> Floats:
