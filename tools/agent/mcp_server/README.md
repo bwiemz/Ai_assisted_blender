@@ -6,9 +6,12 @@ Fork of Blender Lab's MCP server (`blmcp`) for the BlenderAgent build of Blender
   stock Blender MCP setup (port 9876) keeps working beside it.
 * Command-line tools run `blender-agent`, never the stock `blender` (override with `BLENDER_PATH`).
 * Adds `agent_*` tools (code run with its result shown and checked, renders, mesh health,
-  multi-view snapshots, node/RNA schema, checkpoints, memory, toolkit reference) and an optional `checkpoint` rollback on `execute_blender_code`.
+  multi-view snapshots, placement checks, node/RNA schema, checkpoints, memory, toolkit reference)
+  and an optional `checkpoint` rollback on `execute_blender_code`.
 * `data/api` is generated from the installed build by `tools/agent/install.sh`; `data/manual` is
   copied from the stock MCP extension when available.
+* Documentation searches check for a word's letters before running a pattern, and parsed pages are
+  kept in `data/pages.sqlite`, which the installer fills: a search takes about 0.1 s, also the first.
 
 Install and register with `tools/agent/install.sh` (it copies this folder to
 `~/BlenderAgent/install/mcp_server` and runs `uv sync` there).

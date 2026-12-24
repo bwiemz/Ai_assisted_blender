@@ -972,10 +972,54 @@ def unit_encoder_plan(checks: Checks) -> None:
         checks.check(found == expected, f"{said} (got {found})")
 
 
+def unit_documentation_search(checks: Checks) -> None:
+    """Searches find words whatever their case, and parsed pages are kept between server starts."""
+    from blmcp.tools_helpers import rst_doc_search, rst_parse_docs
+
+    def paths_of(query: str) -> list[object]:
+        hits = rst_doc_search.search(query, "api", 20, 0)["hits"]
+        assert isinstance(hits, list)
+        return [hit["path"] for hit in hits]
+
+    with tempfile.TemporaryDirectory() as folder:
+        api = Path(folder, "api")
+        api.mkdir()
+        _ = Path(api, "bpy.types.Mesh.rst").write_text("Mesh\n====\n\nSmooths a MESH object.\n", encoding="utf-8")
+        page = Path(api, "bpy.ops.object.rst")
+        _ = page.write_text("Ops\n===\n\nBake to objects, not a mesh_thing.\n", encoding="utf-8")
+        parsed: list[str] = []
+        parse = rst_parse_docs._rst_to_doctree
+
+        def counted(text: str, filename: str = "<input>", *, strict: bool = False) -> object:
+            parsed.append(Path(filename).name)
+            return parse(text, filename, strict=strict)
+
+        with mock.patch.object(rst_parse_docs, "data_dir", return_value=folder), \
+                mock.patch.object(rst_doc_search, "data_dir", return_value=folder), \
+                mock.patch.object(rst_parse_docs, "_rst_to_doctree", counted):
+            checks.check(paths_of("Mesh") == ["api/bpy.types.Mesh.rst"], "a word is not found inside a longer one")
+            checks.check(paths_of("how to bake") == ["api/bpy.ops.object.rst"], "stop words are left out of a query")
+            checks.check(paths_of("OBJECT smooths") == ["api/bpy.types.Mesh.rst"], "any case, in any order")
+            first = list(parsed)
+            rst_parse_docs._PARAGRAPH_SECTION_CACHE.clear()  # What a new server starts with.
+            checks.check(paths_of("mesh") == ["api/bpy.types.Mesh.rst"] and parsed == first,
+                         f"parsed pages are kept on disk (parsed {parsed})")
+            _ = page.write_text("Ops\n===\n\nJoin a mesh.\n", encoding="utf-8")
+            os.utime(page, (1.0, 1.0))
+            checks.check("api/bpy.ops.object.rst" in paths_of("mesh"), "a changed page is parsed again")
+            Path(folder, "pages.sqlite").unlink()
+            rst_parse_docs._PAGES.__init__()
+            Path(folder, "pages.sqlite").mkdir()  # Cannot be opened.
+            rst_parse_docs._PARAGRAPH_SECTION_CACHE.clear()
+            checks.check(len(paths_of("mesh")) == 2, "searches work without the file")
+        rst_parse_docs._PAGES.__init__()
+
+
 def run_units(checks: Checks) -> None:
     for unit in (unit_encoder_plan, unit_busy_bridge_is_kept, unit_job_result_survives_exit_code, unit_prune_keeps_other_servers_jobs,
                  unit_script_error_lines_are_read, unit_exit_stops_queued_jobs, unit_relative_jobs_dir,
-                 unit_status_answers_while_bridge_starts, unit_failed_spawn_keeps_job_limit):
+                 unit_status_answers_while_bridge_starts, unit_failed_spawn_keeps_job_limit,
+                 unit_documentation_search):
         print(unit.__name__)
         unit(checks)
 

@@ -28,11 +28,15 @@ __all__ = (
     "split_paragraphs_from_text",
     "split_paragraphs_with_sections_for_path",
     "split_paragraphs_with_sections_from_text",
+    "store_pages",
 )
 
 import collections
 import io
+import json
 import os
+import sqlite3
+import threading
 from collections.abc import (
     Iterable,
     Iterator,
@@ -597,6 +601,102 @@ def _walk_paragraphs_with_sections(
         yield "\n\n".join(pending_titles), tuple(section_stack)
 
 
+# ---------------------------------------------------------------------------
+# Parsed pages kept on disk.
+#
+# Parsing takes some 15 ms per page, so the first broad query of every server
+# start ("material" matches hundreds of pages) spent seconds in docutils. The
+# paragraphs are kept in a file beside the docs instead, filled by the installer
+# (`store_pages`) and by whatever is parsed later. It is only a cache: without
+# it (a read-only folder, a damaged file) pages are parsed as before.
+
+# Raise it when the paragraphs of an unchanged page would come out differently.
+_PAGES_VERSION = 1
+
+
+class _Pages:
+    """Paragraphs with their sections by page, in ``data/pages.sqlite``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._path = ""
+        self._db: sqlite3.Connection | None = None
+
+    def _open(self) -> sqlite3.Connection | None:
+        path = os.path.join(data_dir(), "pages.sqlite")
+        if path == self._path:
+            return self._db
+        self._path, self._db = path, None
+        try:
+            db = sqlite3.connect(path, timeout=0.5, isolation_level=None, check_same_thread=False)
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            if db.execute("PRAGMA user_version").fetchone()[0] != _PAGES_VERSION:
+                db.execute("DROP TABLE IF EXISTS pages")
+                db.execute("PRAGMA user_version={:d}".format(_PAGES_VERSION))
+            db.execute("CREATE TABLE IF NOT EXISTS pages (path TEXT PRIMARY KEY, mtime REAL, paragraphs TEXT)")
+            self._db = db
+        except sqlite3.Error:
+            pass
+        return self._db
+
+    def get(self, key: tuple[str, float]) -> tuple[tuple[str, tuple[str, ...]], ...] | None:
+        with self._lock:
+            db = self._open()
+            if db is None:
+                return None
+            try:
+                row = db.execute("SELECT mtime, paragraphs FROM pages WHERE path=?", (self._name(key),)).fetchone()
+            except sqlite3.Error:
+                return None
+        if row is None or row[0] != key[1]:
+            return None
+        return tuple((text, tuple(sections)) for text, sections in json.loads(row[1]))
+
+    def put(self, entries: Iterable[tuple[tuple[str, float], tuple[tuple[str, tuple[str, ...]], ...]]]) -> None:
+        rows = [(self._name(key), key[1], json.dumps(value, ensure_ascii=False)) for key, value in entries]
+        with self._lock:
+            db = self._open()
+            if db is None:
+                return
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                db.executemany("INSERT OR REPLACE INTO pages VALUES (?, ?, ?)", rows)
+                db.execute("COMMIT")
+            except sqlite3.Error:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+
+    @staticmethod
+    def _name(key: tuple[str, float]) -> str:
+        # Relative, so the folder can be moved.
+        return os.path.relpath(key[0], data_dir())
+
+
+_PAGES = _Pages()
+
+
+def _sections_for_worker(path: str) -> tuple[tuple[str, float], tuple[tuple[str, tuple[str, ...]], ...]]:
+    mtime = os.stat(path).st_mtime
+    return (path, mtime), tuple(_walk_paragraphs_with_sections(_parse_one_for_worker(path)))
+
+
+def store_pages(paths: Iterable[str], *, jobs: int = 0) -> int:
+    """
+    Parse the pages that are not kept on disk yet, *jobs* at a time (``0``: one per CPU core), and
+    keep them. Returns how many were parsed.
+    """
+    # pylint: disable-next=import-outside-toplevel
+    from concurrent.futures import ProcessPoolExecutor
+    missing = [path for path in paths if _PAGES.get((path, os.stat(path).st_mtime)) is None]
+    if missing:
+        with ProcessPoolExecutor(max_workers=jobs or os.cpu_count() or 1) as pool:
+            _PAGES.put(pool.map(_sections_for_worker, missing, chunksize=8))
+    return len(missing)
+
+
+# Few: a page comes back from the disk in well under a millisecond.
+_PARAGRAPH_SECTION_CACHE_MAX = 1024
 _PARAGRAPH_SECTION_CACHE: collections.OrderedDict[
     tuple[str, float], tuple[tuple[str, tuple[str, ...]], ...]
 ] = collections.OrderedDict()
@@ -616,7 +716,7 @@ def _cache_sections_put(
         value: tuple[tuple[str, tuple[str, ...]], ...],
 ) -> None:
     _PARAGRAPH_SECTION_CACHE[key] = value
-    if len(_PARAGRAPH_SECTION_CACHE) > _PARAGRAPH_CACHE_MAX:
+    if len(_PARAGRAPH_SECTION_CACHE) > _PARAGRAPH_SECTION_CACHE_MAX:
         _PARAGRAPH_SECTION_CACHE.popitem(last=False)
 
 
@@ -630,12 +730,13 @@ def split_paragraphs_with_sections_from_text(
     views don't fight for space.
     """
     key = (path, mtime)
-    cached = _cache_sections_get(key)
-    if cached is not None:
-        return list(cached)
-    doctree = _rst_to_doctree(text, filename=path)
-    value = tuple(_walk_paragraphs_with_sections(doctree))
-    _cache_sections_put(key, value)
+    value = _cache_sections_get(key)
+    if value is None:
+        value = _PAGES.get(key)
+        if value is None:
+            value = tuple(_walk_paragraphs_with_sections(_rst_to_doctree(text, filename=path)))
+            _PAGES.put([(key, value)])
+        _cache_sections_put(key, value)
     return list(value)
 
 
@@ -647,16 +748,9 @@ def split_paragraphs_with_sections_for_path(
     cached by ``(path, mtime)``.
     """
     mtime = os.stat(path).st_mtime
-    key = (path, mtime)
-    cached = _cache_sections_get(key)
-    if cached is not None:
-        return list(cached)
     with open(path, encoding="utf-8", errors="replace") as fh:
         text = fh.read()
-    doctree = _rst_to_doctree(text, filename=path)
-    value = tuple(_walk_paragraphs_with_sections(doctree))
-    _cache_sections_put(key, value)
-    return list(value)
+    return split_paragraphs_with_sections_from_text(path, mtime, text)
 
 
 def _parse_one_for_worker(path: str, strict: bool = False) -> _DocTree:

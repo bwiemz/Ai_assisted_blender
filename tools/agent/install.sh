@@ -114,6 +114,9 @@ if [[ -d "${src_dir}/tools/agent/mcp_server" ]]; then
   fi
 
   (cd "${mcp_dst}" && uv sync --quiet)
+  # Parse the pages ahead, so the first search of a session does not wait for it.
+  (cd "${mcp_dst}" && uv run --quiet --no-sync python -m blmcp.tools_helpers.rst_doc_search) ||
+    echo "parsing the documentation ahead failed: the first searches will be slower" >&2
 fi
 
 # Unreal tools: the round-trip (roundtrip.py and the scripts it runs in the editor) and the

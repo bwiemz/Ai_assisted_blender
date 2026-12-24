@@ -79,6 +79,7 @@ from blmcp.tools_helpers.rst_parse_docs import (
     data_dir,
     split_paragraphs_with_sections_for_path,
     split_paragraphs_with_sections_from_text,
+    store_pages,
 )
 
 _SCOPE_SUBDIRS: dict[str, str] = {
@@ -154,6 +155,24 @@ def _compile_query_pattern(token: str) -> re.Pattern[str]:
     if token and re.search(r"\w$", token):
         pattern = pattern + r"\b"
     return re.compile(pattern, re.IGNORECASE)
+
+
+class _Token:
+    """
+    One query token: finds it as a word, whatever its case. A pattern that ignores case is slow over
+    megabytes of text (some 150 ms per token for the API reference), and most pages do not have the
+    letters at all, which a plain search in the lower-cased text tells in a few.
+    """
+
+    def __init__(self, token: str) -> None:
+        self.pattern = _compile_query_pattern(token)
+        self.lowered = token.lower()
+
+    def in_text(self, text: str, lowered: str) -> bool:
+        return self.lowered in lowered and self.pattern.search(text) is not None
+
+    def count(self, text: str, lowered: str) -> int:
+        return len(self.pattern.findall(text)) if self.lowered in lowered else 0
 
 
 def _rel_to_forward_slashes(rel: str) -> str:
@@ -264,7 +283,7 @@ def search(
     if not tokens:
         return {"hits": [], "truncated": False}
 
-    patterns = [_compile_query_pattern(t) for t in tokens]
+    patterns = [_Token(t) for t in tokens]
 
     # One walk: collect all matching paragraphs while accumulating
     # per-token document frequencies. Needed together because TF-IDF
@@ -297,8 +316,9 @@ def search(
         # Strip the `.rst` extension so a query of `rst` does
         # not trivially match every file.
         rel_no_ext = os.path.splitext(rel)[0]
-        body_present = [bool(p.search(text)) for p in patterns]
-        path_present = [bool(p.search(rel_no_ext)) for p in patterns]
+        text_lower, rel_lower = text.lower(), rel_no_ext.lower()
+        body_present = [p.in_text(text, text_lower) for p in patterns]
+        path_present = [p.in_text(rel_no_ext, rel_lower) for p in patterns]
         for i in range(len(patterns)):
             if body_present[i] or path_present[i]:
                 per_token_df[i] += 1
@@ -314,17 +334,19 @@ def search(
             full, mtime, text,
         )
         for idx, (para, sections) in enumerate(paragraphs):
-            per_tok_count = [len(p.findall(para)) for p in patterns]
+            para_lower = para.lower()
+            per_tok_count = [p.count(para, para_lower) for p in patterns]
             # A token satisfies the AND rule when it is in the
             # paragraph body (contributes to TF-IDF), in the file
             # path, or in one of the enclosing section titles.
             # The breadcrumb string is a cheap single surface to
             # search for per-paragraph title presence.
             title_surface = " > ".join(sections)
+            title_lower = title_surface.lower()
             if all(
                 per_tok_count[i] > 0
                 or path_present[i]
-                or patterns[i].search(title_surface)
+                or patterns[i].in_text(title_surface, title_lower)
                 for i in range(len(patterns))
             ):
                 pre_hits.append((rel, idx, paragraphs, per_tok_count))
@@ -501,3 +523,13 @@ def search(
     for hit in hits:
         hit.pop("_seed_idx", None)
     return {"hits": hits, "truncated": truncated}
+
+
+def main() -> None:
+    """Parse all bundled docs ahead of the first search (tools/agent/install.sh runs this)."""
+    paths = [path for scope in _SCOPE_SUBDIRS for path, _rel in iter_rst_paths(scope)]
+    print("parsed {:d} of {:d} documentation pages".format(store_pages(paths), len(paths)))
+
+
+if __name__ == "__main__":
+    main()
