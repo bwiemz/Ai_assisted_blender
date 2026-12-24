@@ -10,7 +10,8 @@ the custom build and the stock Blender can both be connected at once, and it can
 back when the request asks for a checkpoint. Its Asset review panel (``labels_panel``) gives
 explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D panel
 (``generate_panel``) makes models of pictures on this computer, one (``landscape_panel``) builds
-landscapes, the Create panel (``create_panel``) makes towns, buildings, characters and more, the
+landscapes, the Create panel (``create_panel``) makes towns, buildings, furnished rooms, characters and
+more, Light & Camera (``light_camera_panel``) lights the scene in a mood and suggests camera angles, the
 Recipes panel (``recipes_panel``) makes again what an agent made well, and in the Show the AI
 panel (``pointing_panel``) the person draws on the model to say which part they mean. The Chat tab
 (``chat_panel``) talks to the person's own Claude Code, which works in this Blender through the bridge.
@@ -43,7 +44,7 @@ from bpy.props import (
 
 from . import mcp_to_blender_server
 from . import animal_panel, create_panel, generate_panel, landscape_panel
-from . import chat_panel, labels_panel, pointing_panel, recipes_panel
+from . import chat_panel, labels_panel, light_camera_panel, pointing_panel, recipes_panel
 
 _PORT_MIN = 1024
 _PORT_MAX = 65535
@@ -378,6 +379,7 @@ _classes = (
     *labels_panel.classes,
     *create_panel.classes,
     *animal_panel.classes,
+    *light_camera_panel.classes,
     *pointing_panel.classes,
     *recipes_panel.classes,
     *generate_panel.classes,
@@ -391,6 +393,7 @@ def register() -> None:
     chat_panel.register()
     create_panel.register()
     animal_panel.register()
+    light_camera_panel.register()
     pointing_panel.register()
     recipes_panel.register()
     generate_panel.register()
@@ -428,6 +431,7 @@ def unregister() -> None:
     generate_panel.unregister()
     recipes_panel.unregister()
     pointing_panel.unregister()
+    light_camera_panel.unregister()
     animal_panel.unregister()
     create_panel.unregister()
     chat_panel.unregister()

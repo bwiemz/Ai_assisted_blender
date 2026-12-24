@@ -213,6 +213,8 @@ def _show(context: bpy.types.Context, obj: bpy.types.Object, *, framed: bool = F
         _select(context, [piece for piece in create.pieces_of(obj) if piece.visible_get()])
         if context.region is not None and bpy.ops.view3d.view_selected.poll():
             bpy.ops.view3d.view_selected()
+    if framed and record.get("settings", {}).get("see_in") and isinstance(space, bpy.types.SpaceView3D):
+        space.shading.show_backface_culling = True  # or its near walls hide what is in it
     _select(context, [obj])
 
 
