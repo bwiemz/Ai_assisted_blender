@@ -755,8 +755,8 @@ def _skeleton_slab(part: _Part, shape: _Footprint, *, gable: bool, overhang: flo
         part.strip(under[ring[:2]], upper[ring[:2]], f"fascia{side}")
         pieces = [ring] if len(ring) == 3 else [[ring[k] for k in piece] for piece in _quads(under[ring])]
         for piece in pieces:
-            part.face(under[piece], f"under{side}")
-            part.face(upper[piece], f"top{side}")
+            part.face(list(under[piece]), f"under{side}")
+            part.face(list(upper[piece]), f"top{side}")
 
 
 @builder

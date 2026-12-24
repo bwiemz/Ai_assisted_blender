@@ -192,7 +192,7 @@ def _gables(faces: Faces, corners: Floats, base: float) -> None:
     """
     The walls filling a GABLE roof's open ends: triangles as thick as the walls under them.
     """
-    for a, b in gable_ends(cast(Sequence[Sequence[float]], corners), _OVERHANG["GABLE"]):
+    for a, b in gable_ends(cast(list[list[float]], corners.tolist()), _OVERHANG["GABLE"]):
         length = float(np.linalg.norm(b - a))
         rise = 0.5 * length * math.tan(math.radians(_PITCH))
         inward = np.array((a[1] - b[1], b[0] - a[0])) / length * WALL_DEPTH  # left of a counter-clockwise side

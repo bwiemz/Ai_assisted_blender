@@ -15,6 +15,7 @@ from __future__ import annotations
 __all__ = ("Skeleton", "crosses", "offset", "skeleton", "squared")
 
 from dataclasses import dataclass
+from typing import final
 
 import numpy as np
 import numpy.typing as npt
@@ -116,7 +117,7 @@ def squared(outline: Array, within: float) -> Array:
     while left.any():  # the sides at about the longest one's angle, or square to it, take their mean angle
         lead = int(np.where(left, lengths, -1.0).argmax())
         turns = angles - angles[lead]
-        astray = turns - quarter * np.round(turns / quarter)
+        astray: Array = turns - quarter * np.round(turns / quarter)
         group = left & (np.abs(astray) <= within)
         mean = angles[lead] + float(np.average(astray[group], weights=lengths[group]))
         fit[group] = mean + quarter * np.round(turns[group] / quarter)
@@ -133,6 +134,7 @@ def squared(outline: Array, within: float) -> Array:
     return result if np.abs(result - outline).max() <= within * np.ptp(outline, axis=0).max() else outline
 
 
+@final
 class _Wavefront:
     def __init__(self, outline: Array) -> None:
         self.along, self.normals = _sides(outline)
@@ -198,7 +200,7 @@ class _Wavefront:
             nodes = [self.node(corner.place(self.level)) for corner in loop]
             for corner, node in zip(loop, nodes, strict=True):
                 self.end(corner, node)
-            self.arc(*nodes, loop[0].before, loop[0].after)
+            self.arc(nodes[0], nodes[1], loop[0].before, loop[0].after)
 
     def following(self, loop: list[_Corner]) -> tuple[float, int, int] | None:
         """
@@ -299,7 +301,7 @@ def skeleton(outline: Array, merge: float = 0.0) -> Skeleton:
     front = _Wavefront(np.asarray(outline, dtype=np.float64))
     front.run()
     count = len(outline)
-    points = np.array(front.points)
+    points: Array = np.array(front.points, dtype=np.float64)
     links: list[dict[int, list[int]]] = [{} for _ in range(count)]
     for a, b, before, after in front.arcs:
         for side in (before, after):
@@ -327,4 +329,4 @@ def skeleton(outline: Array, merge: float = 0.0) -> Skeleton:
         raise ValueError("could not work out the roof's ridges")
     if merge > 0.0:
         faces = _merged(points, faces, count, merge)
-    return Skeleton(points, np.array(front.inset), faces)
+    return Skeleton(points, np.array(front.inset, dtype=np.float64), faces)
