@@ -28,6 +28,8 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``garment``     2D pattern garments: panels, seams, sewing and draping onto a body
 - ``texgraph``    tiling texture graphs (Substance-style) to PBR maps, materials and engine packages
 - ``terrain``     heightfields, hydraulic/thermal erosion, terrain masks, engine heightmaps, scattering
+- ``landscape``   whole landscapes in a call: rivers, waterfalls, lakes, caves, biomes with their plants; any
+                  of them alone
 - ``foliage``     trees and plants from growth rules: bark, junctions, leaf cards, LODs, wind data
 - ``wrangle``     VEX-style attribute snippets compiled to Geometry Nodes modifiers
 - ``pdg``         batch task graphs: work items in parallel worker Blenders, cached by content
@@ -143,6 +145,7 @@ if TYPE_CHECKING:
     from . import insert as insert
     from . import job as job
     from . import kit as kit
+    from . import landscape as landscape
     from . import library as library
     from . import lipsync as lipsync
     from . import loop as loop

@@ -57,7 +57,8 @@ __all__ = (
 )
 
 #: Terrain shapes ``generate`` makes.
-KINDS: tuple[str, ...] = ("MOUNTAINS", "HILLS", "DUNES", "PLATEAU")
+KINDS: tuple[str, ...] = ("MOUNTAINS", "ALPINE", "HILLS", "DUNES", "PLATEAU", "CANYON", "BADLANDS", "VOLCANO",
+                          "ISLANDS", "COAST")
 #: Masks ``masks`` makes, in the order ``to_mesh`` packs them into colour attributes.
 MASKS: tuple[str, ...] = ("slope", "flow", "deposition", "erosion", "talus", "curvature", "aspect", "height")
 #: Heightmap targets of ``export_heightmap``.
@@ -67,9 +68,14 @@ UE_LANDSCAPE_SIZES: tuple[int, ...] = (505, 1009, 2017, 4033, 8129)
 #: Unity's heightmap resolutions (2^n + 1).
 UNITY_SIZES: tuple[int, ...] = (33, 65, 129, 257, 513, 1025, 2049, 4097)
 
-# Default relief of each kind, as a share of the field's longer side: median slopes near those of
-# real terrain of the kind (mountains about 28 degrees; dune slip faces about 31).
-_RELIEF = {"MOUNTAINS": 0.10, "HILLS": 0.06, "DUNES": 0.012, "PLATEAU": 0.08}
+# Default relief of each kind, as shares of the field's longer side (lowest, highest): median slopes
+# near those of real terrain of the kind (mountains about 28 degrees; dune slip faces about 31). A
+# kind with a sea starts below 0, its sea level.
+_RELIEF = {"MOUNTAINS": (0.0, 0.10), "ALPINE": (0.0, 0.20), "HILLS": (0.0, 0.06), "DUNES": (0.0, 0.012),
+           "PLATEAU": (0.0, 0.08), "CANYON": (0.0, 0.12), "BADLANDS": (0.0, 0.05), "VOLCANO": (0.0, 0.18),
+           "ISLANDS": (-0.03, 0.09), "COAST": (-0.025, 0.09)}
+#: The kinds with a sea: its shore is this share of the way up their shapes.
+_SHORE = {kind: -low / (high - low) for kind, (low, high) in _RELIEF.items() if low < 0.0}
 _MAX_SIDE = 16384
 _MAX_CELLS = 1 << 26  # as the native kernels: a float32 field of 256 MiB
 _MAX_GENERATE_SIDE = 8192  # generate() works on a square tile of the longer side
@@ -176,7 +182,7 @@ def _ridged(side: int, base: int, octaves: int, seed: int) -> F32:
     return total / np.float32(norm)
 
 
-def _smoothstep(edge0: float, edge1: float, x: F32) -> F32:
+def _smoothstep(edge0: float, edge1: float, x: npt.NDArray[np.floating[Any]]) -> F32:
     t = np.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
     return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
 
@@ -205,8 +211,113 @@ def _sample_wrapped(field: F32, x: F32, y: F32) -> F32:
     return (top * (1.0 - fy) + bottom * fy).astype(np.float32)
 
 
+def _unit_grid(side: int) -> tuple[F32, F32]:
+    """Each cell's x and y over the tile, 0 to 1."""
+    line = np.linspace(0.0, 1.0, side, dtype=np.float32)
+    return np.broadcast_to(line[None, :], (side, side)), np.broadcast_to(line[:, None], (side, side))
+
+
+def _shored(elevation: F32, kind: str) -> F32:
+    """A shape of land (``elevation`` above 0) and sea bed (below), its shore at ``_SHORE``."""
+    shore = np.float32(_SHORE[kind])
+    top, bottom = max(float(elevation.max()), 1e-6), max(float(-elevation.min()), 1e-6)
+    return np.where(elevation > 0.0, shore + elevation / np.float32(top) * (1.0 - shore),
+                    shore + elevation / np.float32(bottom) * shore).astype(np.float32)
+
+
+def _near(mask: npt.NDArray[np.bool_], reach: float) -> F32:
+    """How near each cell is to the mask: 1 on it, 0 from ``reach`` cells away."""
+    pad = math.ceil(reach) + 1  # the distance is measured across the image's edges as well
+    padded = np.pad(mask, pad).astype(np.float32)
+    height, width = padded.shape
+    distance = np.frombuffer(_agent.tex_distance(padded, width, height, max_distance=reach),
+                             dtype=np.float32).reshape(padded.shape)[pad:-pad, pad:-pad]
+    return np.clip(1.0 - distance / np.float32(reach), 0.0, 1.0)
+
+
+def _canyon(side: int, octaves: int, seed: int) -> F32:
+    """A tableland falling a little to the south, cut by the canyons its own drainage makes: a
+    trunk down to the floor in stepped walls, side canyons narrower and less deep."""
+    _, y = _unit_grid(side)
+    table = _normalised(_fbm(side, 2, octaves, seed, roughness=0.55))
+    drained = _agent.terrain_drainage(table * np.float32(0.35) + y, side, side)
+    area = np.frombuffer(drained["area"], dtype=np.float32).reshape(side, side) / np.float32(side * side)
+    # Winding rims, and walls less even than the distance to the water.
+    ragged = 0.55 + 0.9 * _normalised(_fbm(side, 6, octaves, seed + 21))
+    cut = np.zeros((side, side), dtype=np.float32)
+    for least, reach, depth in ((0.1, 0.075, 1.0), (0.03, 0.05, 0.75), (0.01, 0.03, 0.45)):
+        channel = area >= least
+        if channel.any():
+            near = np.clip(_near(channel, reach * side) * ragged * 1.25, 0.0, 1.0)
+            cut = np.maximum(cut, np.float32(depth) * _smoothstep(0.0, 0.85, near))
+    # Hard beds stand as cliffs, soft ones as slopes.
+    beds = 5.0
+    level = (1.0 - cut) * np.float32(beds)
+    whole_beds = np.floor(level)
+    stepped = (whole_beds + _smoothstep(0.35, 0.8, level - whole_beds)) / np.float32(beds)
+    walls = 0.35 * (1.0 - cut) + 0.65 * stepped
+    return _normalised(0.8 * walls + 0.1 * y + 0.08 * table + 0.02 * _fbm(side, 16, octaves, seed + 22))
+
+
+def _volcano(side: int, octaves: int, seed: int) -> F32:
+    """A cone in the middle, steeper toward its crater, its flanks cut by gullies running down."""
+    x, y = _unit_grid(side)
+    dx, dy = 2.0 * x - 1.0, 2.0 * y - 1.0
+    bent = 1.0 + 0.35 * (_fbm(side, 2, 4, seed) - 0.5)
+    radius = np.hypot(dx, dy) * bent
+    rim = 0.13
+    down = np.clip((radius - rim) / (0.97 - rim), 0.0, 1.0)
+    cone = (1.0 - down) ** 2.0
+    # The gullies' noise is drawn out down the slope: around the cone in one axis, down it in the other.
+    turn = np.arctan2(dy, dx) / np.float32(2.0 * math.pi)
+    streaks = _sample_wrapped(_ridged(side, 12, octaves, seed + 31), (turn * side).astype(np.float32),
+                              (radius * 0.12 * side).astype(np.float32))
+    gullies = streaks * down * (1.0 - down) ** 1.5
+    inside = np.clip(1.0 - radius / rim, 0.0, 1.0)
+    crater = 0.3 * (1.0 - (1.0 - inside) ** 2) * (0.85 + 0.3 * _fbm(side, 6, octaves, seed + 32))
+    plain = 0.07 * _normalised(_fbm(side, 3, octaves, seed + 33, roughness=0.45))
+    return _normalised(cone - 0.35 * gullies - crater + plain)
+
+
 def _shape(kind: str, side: int, octaves: int, seed: int) -> F32:
     """The terrain's shape in 0..1 on a ``side`` x ``side`` tile."""
+    if kind == "ALPINE":
+        # Ranges with sharp crests between broad glacial valleys: the lowest ground flattened,
+        # the walls steepening up from it, the detail growing with the height.
+        ranges = _normalised(_ridged(side, 2, octaves, seed) + 0.35 * _fbm(side, 2, octaves, seed + 1))
+        floor = 0.24
+        lifted = np.maximum(ranges - np.float32(floor), 0.0) / np.float32(1.0 - floor)
+        crags = _ridged(side, 6, octaves, seed + 41)
+        return _normalised(0.12 * np.minimum(ranges, np.float32(floor)) / np.float32(floor)
+                           + lifted ** 1.25 * (0.72 + 0.4 * crags))
+    if kind == "CANYON":
+        return _canyon(side, octaves, seed)
+    if kind == "VOLCANO":
+        return _volcano(side, octaves, seed)
+    if kind == "BADLANDS":
+        # Bare hills cut by gullies at every size, their beds showing as steps.
+        hills = _normalised(_fbm(side, 3, octaves, seed))
+        cut = _normalised(np.sqrt(np.abs(2.0 * _fbm(side, 7, octaves, seed + 51) - 1.0)))
+        body = _normalised(hills * (0.45 + 0.55 * cut))
+        level = body * np.float32(9.0)
+        beds = (np.floor(level) + _smoothstep(0.3, 0.9, level - np.floor(level))) / np.float32(9.0)
+        return _normalised(0.55 * body + 0.45 * beds)
+    if kind == "ISLANDS":
+        x, y = _unit_grid(side)
+        rim = _smoothstep(0.55, 1.0, np.maximum(np.abs(2.0 * x - 1.0), np.abs(2.0 * y - 1.0)))
+        broad = _normalised(0.8 * _fbm(side, 3, octaves, seed, roughness=0.45)
+                            + 0.2 * _ridged(side, 4, octaves, seed + 61))
+        elevation = broad - np.float32(max(float(np.percentile(broad, 62.0)), 0.3)) - 0.6 * rim
+        peaks = 0.45 + 0.55 * _ridged(side, 5, octaves, seed + 62)
+        return _shored(np.where(elevation > 0.0, np.maximum(elevation, 0.0) ** 1.35 * peaks, elevation), kind)
+    if kind == "COAST":
+        # The sea to the south; bays and headlands, cliffs along some of the shore, hills inland.
+        _, y = _unit_grid(side)
+        inland = y - 0.4 + 0.8 * (_fbm(side, 2, octaves, seed) - 0.5)
+        cliffs = _smoothstep(0.5, 0.62, _normalised(_fbm(side, 3, 3, seed + 71)))
+        hills = 0.35 + 0.65 * _normalised(_ridged(side, 3, octaves, seed + 72))
+        land = 1.1 * np.maximum(inland, 0.0) ** 1.3 * hills + 0.16 * cliffs * _smoothstep(0.0, 0.035, inland)
+        return _shored(np.where(inland > 0.0, land, inland), kind)
     if kind == "MOUNTAINS":
         return _normalised(0.75 * _ridged(side, 3, octaves, seed) + 0.25 * _fbm(side, 2, octaves, seed + 1))
     if kind == "HILLS":
@@ -240,17 +351,24 @@ def generate(
     seed: int = 0,
 ) -> Heightfield:
     """
-    A fractal heightfield. The shapes come from tiling noise, so a square field tiles too.
+    A fractal heightfield. The shapes come from tiling noise, so a square field tiles too
+    (``CANYON`` does not, and ``COAST`` only from west to east).
 
     :param size: Cells a side, or (west-east, south-north) cells.
     :param cell_size: Metres between cells.
-    :param kind: ``MOUNTAINS`` (ridged multifractal: sharp crests), ``HILLS`` (smooth fBm),
-        ``DUNES`` (asymmetric crests across a wind along +X) or ``PLATEAU`` (terraced mesas).
+    :param kind: ``MOUNTAINS`` (ridged multifractal: sharp crests), ``ALPINE`` (high ranges
+        between broad glacial valleys), ``HILLS`` (smooth fBm), ``DUNES`` (asymmetric crests
+        across a wind along +X), ``PLATEAU`` (terraced mesas), ``CANYON`` (a tableland cut by a
+        branching canyon that falls to the south, its walls in steps), ``BADLANDS`` (bare hills
+        cut by gullies), ``VOLCANO`` (a cone with a crater), ``ISLANDS`` (an archipelago, sea all
+        round) or ``COAST`` (bays, headlands and cliffs, the sea to the south).
     :param height_range: The lowest and highest height, in metres: the field spans exactly this.
         By default from 0 to a relief suited to the kind and the field's size, as a share of the
-        longer side: ``MOUNTAINS`` 10%, ``HILLS`` 6%, ``DUNES`` 1.2%, ``PLATEAU`` 8% (slopes like
-        real terrain of the kind). The shapes keep their proportions, so a higher relief at the
-        same size is steeper all over.
+        longer side: ``MOUNTAINS`` 10%, ``ALPINE`` 20%, ``HILLS`` 6%, ``DUNES`` 1.2%, ``PLATEAU``
+        8%, ``CANYON`` 12%, ``BADLANDS`` 5%, ``VOLCANO`` 18% (slopes like real terrain of the
+        kind); ``ISLANDS`` from -3% to 9% and ``COAST`` from -2.5% to 9%, their sea level at 0
+        (in any range with 0 inside it). The shapes keep their proportions, so a higher relief at
+        the same size is steeper all over.
     :param octaves: Detail layers, each at twice the frequency (1 to 12; fewer on small fields).
     :param warp: Domain warp, as a share of the field's size (0 to 0.5): bends the features
         like rock folded by tectonics.
@@ -266,7 +384,8 @@ def generate(
     if not (finite(cell_size) and cell_size > 0.0):
         raise ValueError(f"cell_size must be a positive number of metres, not {shown(cell_size)}")
     if height_range is None:
-        height_range = (0.0, _RELIEF[kind] * (max(width, height) - 1) * cell_size)
+        across = (max(width, height) - 1) * cell_size
+        height_range = (_RELIEF[kind][0] * across, _RELIEF[kind][1] * across)
     low, high = (as_float(v) for v in height_range)
     if not (finite(low) and finite(high) and high >= low):
         raise ValueError(f"height_range must be finite, lowest first, not {height_range}")
@@ -276,13 +395,23 @@ def generate(
         raise ValueError(f"warp must be 0 to 0.5, not {shown(warp)}")
     side = max(width, height)
     shape = _shape(kind, side, octaves, seed)
+    shore = _SHORE.get(kind)
     if warp > 0.0:
         grid_y, grid_x = np.mgrid[0:side, 0:side].astype(np.float32)
         amount = np.float32(warp * side * 2.0)
         dx = (_fbm(side, 2, 3, seed + 11) - 0.5) * amount
         dy = (_fbm(side, 2, 3, seed + 12) - 0.5) * amount
-        shape = _normalised(_sample_wrapped(shape, grid_x + dx, grid_y + dy))
-    shape = _normalised(shape[:height, :width])
+        shape = _sample_wrapped(shape, grid_x + dx, grid_y + dy)
+        if shore is None:
+            shape = _normalised(shape)
+    shape = shape[:height, :width]
+    if shore is not None and low < 0.0 < high and float(shape.min()) < shore < float(shape.max()):
+        # What the crop left of the land and of the sea bed, each over its own part of the range.
+        level = np.float32(-low / (high - low))
+        land = (shape - shore) / np.float32(float(shape.max()) - shore)
+        bed = (shape - shore) / np.float32(shore - float(shape.min()))
+        shape = np.where(shape > shore, level + land * (1.0 - level), level + bed * level).astype(np.float32)
+    shape = _normalised(shape)
     data = np.float32(low) + shape * np.float32(high - low)
     return Heightfield(data, cell_size)
 

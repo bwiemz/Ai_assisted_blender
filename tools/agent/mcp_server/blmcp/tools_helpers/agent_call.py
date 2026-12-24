@@ -36,6 +36,8 @@ _FUNCTIONS = frozenset((
     "generate_start",
     "generate_status",
     "image_framing",
+    "landscape_build",
+    "landscape_cave",
     "library_search",
     "look",
     "loop_abandon",

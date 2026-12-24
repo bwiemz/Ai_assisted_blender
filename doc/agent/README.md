@@ -87,6 +87,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `decals` | Decal pictures (grime, cracks, puddles, posters, graffiti), decals projected onto a mesh, and decals scattered by rules (convex edges, wall bases, walls, ground) |
 | `cinematic` | Cutscenes: shots framed on a head by shot size with a camera move, a timeline of shots, dialogue keyed on heads, and their export as OpenTimelineIO and as an Unreal Level Sequence |
 | `variants` | Character variants on one skeleton for crowds: outfit parts by slot, recoloured materials, body morphs, generated combinations, LOD chains that keep shape keys, and crowd VAT textures |
+| `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, and the biomes of a climate with their plants, and their files for an engine (below, "Landscapes") |
 | `rocks` | Faceted stylized rocks: chiselled hulls with soft normals and box-mapped UVs |
 | `water` | Rivers on a terrain heightfield: the course along its flow, a water surface that never rises downstream, and flow and shoreline-foam maps |
 | `gameplay` | Gameplay metadata for a level: ledges, climbable surfaces, grapple points and vaults, tags, written for an engine in its axes and units |
@@ -136,6 +137,9 @@ The MCP server adds these tools to the stock set:
   orders)
 - `agent_loop_begin`, `agent_loop_step`, `agent_loop_decide`, `agent_loop_take_regeneration`,
   `agent_loop_rebase` and `agent_loop_abandon`: the refinement loop (see below)
+- `agent_generate_3d`, `agent_generate_status`, `agent_generate_load` and `agent_generate_cancel`: pictures to
+  3D models on this computer (see below)
+- `agent_landscape` (a whole landscape) and `agent_cave` (see below)
 - `agent_spend_reserve`, `agent_spend_result` and `agent_spend_status`: paid generation, reserved
   first (see below)
 - `agent_node_schema`, `agent_rna_schema` and `agent_build_node_tree`
@@ -442,6 +446,42 @@ agent.generate.load(job)
   to, instead of its own.
 - Each generation is a folder in `~/BlenderAgent/generated`, with the model as made (`model.glb`),
   as finished (`model.blend`) and its logs.
+
+### Landscapes
+
+`agent.landscape` builds a landscape in one call, in seconds, with nothing to download: land of a
+kind (`MOUNTAINS`, `ALPINE`, `HILLS`, `DUNES`, `PLATEAU`, `CANYON`, `BADLANDS`, `VOLCANO`, `ISLANDS`,
+`COAST`), worn down by rain; rivers, lakes and waterfalls where it drains; caves in its hillsides;
+and the biomes of a climate, with their trees, plants and rocks. In the 3D view's sidebar, Agent
+tab, open *Landscape* and press *Build Landscape*; an agent calls `agent_landscape` (and `agent_cave`
+for a cave alone). From Python:
+
+```python
+made = agent.landscape.build("ALPINE", size=800, climate="BOREAL", rivers=4, waterfalls=3, caves=2, seed=7)
+made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
+```
+
+- **Places decide.** Counts are the most there may be: rivers run where the land drains, a fall is a
+  river's steepest run taken in one step, a cave's mouth needs a hillside. `notes` says what found no
+  place; another `seed` is another land.
+- **Climates and biomes.** A climate (`TEMPERATE`, `TROPICAL`, `SAVANNA`, `ARID`, `MEDITERRANEAN`,
+  `BOREAL`, `ARCTIC`, or a temperature and a moisture) lays its biomes by height, water and the lee of
+  the hills. `biomes=[...]` names them instead, sharing the land evenly, the fantastic ones among
+  them: `AUTUMN`, `BLOSSOM`, `MUSHROOM`, `CRYSTAL`, `VOLCANIC`, `BADLANDS`. `regions` puts a biome where
+  a painted grid says, and `table` takes biomes of your own (`landscape.Biome`, `landscape.Plant`).
+- **What it makes** is in a collection of its own: the terrain, one vertex to a cell, with its colours
+  in the `ground_colour` attribute; rivers and lakes in one mesh with depth, flow and foam; a sheet
+  and spray for each fall; a sea; the caves; and one object of instances for each kind of plant, whose
+  few models are shared by every landscape in the file. The water moves with the timeline.
+- **Detail**: `LOW` (257 x 257 vertices), `MEDIUM` (513), `HIGH` (1025) and `ULTRA` (2049). Here, on
+  four cores, `MEDIUM` takes about 6 seconds and `HIGH` about 17.
+- **For an engine**: `export_dir` writes a 16-bit heightmap with its manifest, a weight map for every
+  biome and for rock, sand, snow and water, and the plants as points with their kind and height
+  (`terrain.export_points`). The caves' and waters' meshes go as any other (`agent.export`).
+- **The steps are there alone**: `landscape.carve` puts rivers into any heightfield, `biomes.cover` and
+  `biomes.plant` lay and plant biomes, `landscape.dig` digs a cave alone or under a terrain,
+  `landscape.read` gives a terrain's heightfield back after it was sculpted, and
+  `landscape.remove` takes a landscape away.
 
 ### The spend gate
 

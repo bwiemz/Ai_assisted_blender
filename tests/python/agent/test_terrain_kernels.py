@@ -219,6 +219,34 @@ class FlowTest(unittest.TestCase):
 
 
 class ArgumentTest(unittest.TestCase):
+    def test_drainage_leads_every_cell_off_the_map(self) -> None:
+        heights = cone(65, noise=1.5, seed=3)
+        size = heights.shape[0]
+        found = _agent.terrain_drainage(heights, size, size, cell_size=2.0)
+        filled = floats(found["filled"], heights.shape)
+        receiver = np.frombuffer(found["receiver"], dtype=np.int32)
+        area = floats(found["area"], heights.shape)
+        self.assertTrue((filled >= heights - 1e-4).all(), "filling never digs")
+        flat = filled.reshape(-1)
+        rim = np.zeros(heights.shape, dtype=np.bool_)
+        rim[[0, -1]] = rim[:, [0, -1]] = True
+        leaving = receiver < 0
+        self.assertTrue(rim.reshape(-1)[leaving].all(), "water leaves at the map's edge only")
+        inside = np.flatnonzero(~leaving)
+        self.assertTrue((flat[receiver[inside]] <= flat[inside] + 1e-6).all(), "water never runs up")
+        at = np.arange(size * size)
+        for _ in range(size * size):  # follow it all down: no loops
+            onward = receiver[at]
+            if (onward < 0).all():
+                break
+            at = np.where(onward < 0, at, onward)
+        self.assertTrue(leaving[at].all())
+        self.assertAlmostEqual(float(area.reshape(-1)[leaving].sum()), size * size * 4.0, delta=1.0)
+        with self.assertRaises(ValueError):
+            _ = _agent.terrain_drainage(heights, size, size + 1)
+        with self.assertRaises(ValueError):
+            _ = _agent.terrain_drainage(heights, size, size, cell_size=0.0)
+
     def test_bad_arguments(self) -> None:
         good = np.zeros((8, 8), dtype=np.float32)
         hydraulic, thermal, flow = _agent.terrain_hydraulic, _agent.terrain_thermal, _agent.terrain_flow

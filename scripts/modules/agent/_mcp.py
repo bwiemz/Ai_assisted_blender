@@ -56,6 +56,8 @@ __all__ = (
     "generate_start",
     "generate_status",
     "image_framing",
+    "landscape_build",
+    "landscape_cave",
     "library_search",
     "look",
     "loop_abandon",
@@ -671,6 +673,29 @@ def generate_load(job: str, location: Sequence[float] | None = None) -> dict[str
 def generate_cancel(job: str) -> dict[str, Any]:
     """``agent.generate.cancel``: stop a generation."""
     return _generate.cancel(job)
+
+
+def landscape_build(kind: str, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.landscape.build``: a whole landscape in the open file."""
+    from . import landscape  # here, as it loads the plants and rocks too
+
+    return dict(landscape.build(kind, **options))
+
+
+def landscape_cave(under: str | None, options: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.landscape.dig``: a cave on its own, or under a landscape's terrain.
+
+    :param under: The terrain's object name (``landscape_build`` gives it), or None.
+    """
+    from . import landscape
+
+    if under is None:
+        return dict(landscape.dig(**options))
+    terrain = bpy.data.objects.get(under)
+    if terrain is None:
+        raise ValueError(f"no object named {under!r}")
+    return dict(landscape.dig(terrain, landscape.read(terrain), **options))
 
 
 def library_search(root: str, query: str = "", kind: str | None = None, tags: Sequence[str] | None = None,

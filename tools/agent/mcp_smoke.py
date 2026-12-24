@@ -292,7 +292,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_loop_decide", "agent_loop_rebase", "agent_loop_take_regeneration",
                      "agent_loop_abandon", "agent_run", "agent_render", "agent_memory", "agent_contact",
                      "agent_generate_3d", "agent_generate_status", "agent_generate_load",
-                     "agent_generate_cancel"):
+                     "agent_generate_cancel", "agent_landscape", "agent_cave"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -336,6 +336,17 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
             "code": "import bpy\nresult = {'kept': 'RunPlane' in bpy.data.objects}"})))
         checks.check("half way" in text_of(broke) and json.loads(text_of(broke)).get("rolled_back") is True
                      and kept.get("kept") is True, f"a failed agent_run is rolled back (got {text_of(broke)[:400]})")
+        land = json_of(await session.call_tool("agent_landscape", {
+            "kind": "HILLS", "size": 200, "detail": "LOW", "biomes": ["MEADOW"], "rivers": 1, "lakes": 0, "waterfalls": 0,
+            "density": 0.3, "name": "Smoke Land"}))
+        checks.check(land.get("terrain") == "Smoke Land Terrain" and land.get("biomes") == {"MEADOW": 1.0}
+                     and sum(land.get("plants", {}).values()) > 50, f"agent_landscape builds (got {json.dumps(land)[:300]})")
+        cave = json_of(await session.call_tool("agent_cave", {"size": 20, "chambers": 2, "tunnel": 1.5}))
+        checks.check(len(cave.get("mouths", [])) == 1, f"agent_cave digs (got {json.dumps(cave)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nfrom agent import landscape\nlandscape.remove('Smoke Land')\n"
+            "for o in [o for o in bpy.data.objects if o.name.startswith('Cave')]:\n    bpy.data.objects.remove(o)\n"
+            "result = {}")}))
         rendered = await session.call_tool("agent_render", {
             "objects": ["Cube"], "views": ["front"], "size": 48, "quality": "PREVIEW", "engine": "CYCLES",
             "device": "CPU", "samples": 2})
