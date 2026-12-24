@@ -24,9 +24,9 @@
 #include "BKE_callbacks.hh"
 #include "BKE_compositor.hh"
 #include "BKE_context.hh"
+#include "BKE_idtype.hh"
 #include "BKE_lib_query.hh"
 #include "BKE_main.hh"
-#include "BKE_node.hh"
 #include "BKE_object.hh"
 #include "BKE_scene.hh"
 #include "BKE_scene_runtime.hh"
@@ -37,7 +37,6 @@
 #include "DEG_depsgraph.hh"
 
 #include "DNA_action_types.h"
-#include "DNA_collection_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 
@@ -310,34 +309,21 @@ static bool restore_main(bContext *C, MemFileUndoData *target)
       }
     }
 
-    uint recalc_flags = id->recalc |
+    const uint recalc_flags = id->recalc |
                         ((id->tag & ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE) ? ID_RECALC_SYNC_TO_EVAL :
                                                                           IDRecalcFlag(0));
     if (recalc_flags != 0) {
       DEG_id_tag_update_ex(bmain, id, recalc_flags);
     }
-    bNodeTree *nodetree = bke::node_tree_from_id(id);
-    if (nodetree != nullptr) {
-      recalc_flags = nodetree->id.recalc;
-      if (id->tag & ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE) {
-        recalc_flags |= ID_RECALC_SYNC_TO_EVAL;
+    BKE_idtype_id_foreach_embedded_id(id, [&](ID &embedded_id) {
+      const uint embedded_recalc_flags = embedded_id.recalc |
+                                         ((id->tag & ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE) ?
+                                              ID_RECALC_SYNC_TO_EVAL :
+                                              IDRecalcFlag(0));
+      if (embedded_recalc_flags != 0) {
+        DEG_id_tag_update_ex(bmain, &embedded_id, embedded_recalc_flags);
       }
-      if (recalc_flags != 0) {
-        DEG_id_tag_update_ex(bmain, &nodetree->id, recalc_flags);
-      }
-    }
-    if (id->id_type() == ID_SCE) {
-      Scene *scene = id_cast<Scene *>(id);
-      if (scene->master_collection != nullptr) {
-        recalc_flags = scene->master_collection->id.recalc;
-        if (id->tag & ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE) {
-          recalc_flags |= ID_RECALC_SYNC_TO_EVAL;
-        }
-        if (recalc_flags != 0) {
-          DEG_id_tag_update_ex(bmain, &scene->master_collection->id, recalc_flags);
-        }
-      }
-    }
+    });
   }
   FOREACH_MAIN_ID_END;
 
@@ -347,16 +333,8 @@ static bool restore_main(bContext *C, MemFileUndoData *target)
     /* The tags set above belong to the restored state, not to edits made after it (a second
      * loop, as in `memfile_undosys_step_decode`, since tagging can reach other IDs). */
     id->recalc_after_undo_push = 0;
-    bNodeTree *nodetree = bke::node_tree_from_id(id);
-    if (nodetree != nullptr) {
-      nodetree->id.recalc_after_undo_push = 0;
-    }
-    if (id->id_type() == ID_SCE) {
-      Scene *scene = id_cast<Scene *>(id);
-      if (scene->master_collection != nullptr) {
-        scene->master_collection->id.recalc_after_undo_push = 0;
-      }
-    }
+    BKE_idtype_id_foreach_embedded_id(
+        id, [](ID &embedded_id) { embedded_id.recalc_after_undo_push = 0; });
   }
   FOREACH_MAIN_ID_END;
 

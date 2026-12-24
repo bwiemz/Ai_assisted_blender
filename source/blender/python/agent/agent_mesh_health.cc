@@ -26,6 +26,7 @@
 #include "BLI_map.hh"
 #include "BLI_math_geom_c.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_ranked_bit_span.hh"
 #include "BLI_set.hh"
 #include "BLI_task.hh"
 #include "BLI_vector.hh"
@@ -453,13 +454,13 @@ static Array<int> uv_island_ids(const Mesh &mesh, const Span<float2> uvs)
   const OffsetIndices<int> faces = mesh.faces();
   const Span<int> corner_verts = mesh.corner_verts();
   const Span<int> corner_edges = mesh.corner_edges();
-  const Span<int> corner_to_face = mesh.corner_to_face_map();
+  const RankedBitSpan corner_to_face = mesh.corner_to_face_map();
   constexpr float uv_eps = 1e-5f;
   Array<int> edge_offsets, edge_indices;
   const GroupedSpan<int> edge_to_corner = bke::mesh::build_edge_to_corner_map(
       corner_edges, mesh.edges_num, edge_offsets, edge_indices);
   auto next = [&](const int corner) {
-    const IndexRange face = faces[corner_to_face[corner]];
+    const IndexRange face = faces[corner_to_face.rank(corner)];
     return corner + 1 < face.one_after_last() ? corner + 1 : int(face.first());
   };
   DisjointSet<int> islands(faces.size());
@@ -474,7 +475,7 @@ static Array<int> uv_island_ids(const Mesh &mesh, const Span<float2> uvs)
       const float2 &b0 = same_dir ? uvs[c2] : uvs[n2];
       const float2 &b1 = same_dir ? uvs[n2] : uvs[c2];
       if (math::distance(a0, b0) < uv_eps && math::distance(a1, b1) < uv_eps) {
-        islands.join(corner_to_face[c1], corner_to_face[c2]);
+        islands.join(corner_to_face.rank(c1), corner_to_face.rank(c2));
       }
     }
   }

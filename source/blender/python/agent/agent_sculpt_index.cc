@@ -34,6 +34,7 @@
 #include "BKE_callbacks.hh"
 #include "BKE_global.hh"
 #include "BKE_key.hh"
+#include "BKE_list.hh"
 #include "BKE_main.hh"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_mapping.hh"
@@ -359,7 +360,7 @@ static const ImplicitSharingInfo *attribute_sharing_info(const Mesh &mesh, const
   if (attribute == nullptr) {
     return nullptr;
   }
-  const auto *array = std::get_if<bke::Attribute::ArrayData>(&attribute->data());
+  const auto *array = std::get_if<bke::GList::ArrayData>(&attribute->data().data());
   return array ? array->sharing_info.get() : nullptr;
 }
 

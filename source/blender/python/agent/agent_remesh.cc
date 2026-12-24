@@ -23,6 +23,7 @@
 
 #include "BKE_lib_id.hh"
 #include "BKE_mesh.hh"
+#include "BKE_mesh_edges.hh"
 
 #include "DNA_mesh_types.h"
 

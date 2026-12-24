@@ -50,6 +50,7 @@
 #include "BKE_lib_id.hh"
 #include "BKE_mesh.h"
 #include "BKE_mesh.hh"
+#include "BKE_mesh_edges.hh"
 #include "BKE_mesh_mapping.hh"
 #include "BKE_mesh_types.hh"
 

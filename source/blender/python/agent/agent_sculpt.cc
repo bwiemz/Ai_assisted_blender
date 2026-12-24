@@ -342,7 +342,7 @@ struct StrokeData {
   /** The mask being painted by the MASK brush. */
   MutableSpan<float> mask_write;
   /** Whole-mesh path: over the starting positions. */
-  const KDTreeNew<float3> *kdtree;
+  const KDTree<float3> *kdtree;
   /** Whole-mesh path: for snapping dab centres; null for brushes that follow the stroke. */
   const bke::BVHTreeFromMesh *bvh;
   GroupedSpan<int> vert_to_edge;
@@ -1009,7 +1009,7 @@ static StrokeResult run_stroke(const Mesh &mesh, const StrokeInput &input, Strok
         start, faces, corner_verts, mesh.vert_to_face_map(), face_normals, normals);
   }
 
-  const KDTreeNew<float3> kdtree(start.as_span());
+  const KDTree<float3> kdtree(start.as_span());
 
   std::optional<bke::BVHTreeFromMesh> bvh;
   if (!follows_stroke) {
