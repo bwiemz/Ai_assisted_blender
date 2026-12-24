@@ -48,6 +48,9 @@ def as_float(value: SupportsFloat | SupportsIndex) -> float:
 
 def real(value: object) -> TypeGuard[numbers.Real]:
     """A real number, Python's or numpy's (an array's items are numpy's), but not True or False."""
+    kind = type(value)
+    if kind is float or kind is int:  # nearly every one: without asking the abstract class
+        return True
     return isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_))
 
 

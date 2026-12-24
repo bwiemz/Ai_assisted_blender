@@ -537,7 +537,7 @@ struct Ray {
 };
 
 /** Which children's boxes the ray enters by \a reach, one bit each, and where (at least 0). */
-static int hit_boxes(const Ray &ray, const RayTree::Node &node, const float reach, F4 &r_enter)
+BLI_INLINE int hit_boxes(const Ray &ray, const RayTree::Node &node, const float reach, F4 &r_enter)
 {
   F4 enter = splat(0.0f);
   F4 leave = splat(reach);
@@ -553,10 +553,10 @@ static int hit_boxes(const Ray &ray, const RayTree::Node &node, const float reac
 }
 
 /** Which triangles the ray meets from 0 to under \a reach, one bit each, and how far along. */
-static int hit_triangles(const Ray &ray,
-                         const RayTree::Leaf &leaf,
-                         const float reach,
-                         F4 &r_distance)
+BLI_INLINE int hit_triangles(const Ray &ray,
+                             const RayTree::Leaf &leaf,
+                             const float reach,
+                             F4 &r_distance)
 {
   F4 x[3], y[3], z[3];
   for (int c = 0; c < 3; c++) {
@@ -581,12 +581,40 @@ static int hit_triangles(const Ray &ray,
   return sides & less_equal(zero, r_distance) & less(r_distance, splat(reach));
 }
 
-bool RayTree::blocked(const float3 &origin, const float3 &direction, const float reach) const
+/** Shorten \a r_hit to the closest triangle of \a leaf before it; whether there is one. */
+static bool closer_in_leaf(const Ray &ray, const RayTree::Leaf &leaf, RayHit &r_hit)
+{
+  F4 found;
+  int bits = hit_triangles(ray, leaf, r_hit.distance, found);
+  if (bits == 0) {
+    return false;
+  }
+  alignas(16) float distances[4];
+  store(distances, found);
+  for (; bits != 0; bits &= bits - 1) {
+    const int i = std::countr_zero(uint32_t(bits));
+    if (distances[i] < r_hit.distance) {
+      r_hit = {leaf.tri[i], distances[i]};
+    }
+  }
+  return true;
+}
+
+bool RayTree::blocked(const float3 &origin,
+                      const float3 &direction,
+                      const float reach,
+                      int &r_leaf) const
 {
   if (nodes_.is_empty()) {
     return false;
   }
   const Ray ray(origin, direction, low_, high_);
+  if (r_leaf >= 0) {
+    F4 distance;
+    if (hit_triangles(ray, leaves_[r_leaf], reach, distance)) {
+      return true;
+    }
+  }
   int stack[STACK_SIZE];
   int size = 0;
   int at = 0;
@@ -602,6 +630,7 @@ bool RayTree::blocked(const float3 &origin, const float3 &direction, const float
       if (child < 0) {
         F4 distance;
         if (hit_triangles(ray, leaves_[~child], reach, distance)) {
+          r_leaf = ~child;
           return true;
         }
       }
@@ -630,58 +659,94 @@ bool RayTree::closest(const float3 &origin,
                       RayHit &r_hit) const
 {
   r_hit = {-1, reach};
-  if (nodes_.is_empty()) {
-    return false;
+  int leaf = -1;
+  if (!nodes_.is_empty()) {
+    this->search(Ray(origin, direction, low_, high_), r_hit, leaf);
   }
-  const Ray ray(origin, direction, low_, high_);
+  return r_hit.tri != -1;
+}
+
+float RayTree::distance(const float3 &origin,
+                        const float3 &direction,
+                        const float reach,
+                        int &r_leaf) const
+{
+  RayHit hit = {-1, reach};
+  if (!nodes_.is_empty()) {
+    const Ray ray(origin, direction, low_, high_);
+    if (r_leaf >= 0 && !closer_in_leaf(ray, leaves_[r_leaf], hit)) {
+      r_leaf = -1;
+    }
+    this->search(ray, hit, r_leaf);
+  }
+  return hit.distance;
+}
+
+void RayTree::search(const Ray &ray, RayHit &r_hit, int &r_leaf) const
+{
   struct Entry {
     int child;
     float enter;
   };
   Entry stack[STACK_SIZE + 4];
   int size = 0;
-  stack[size++] = {0, 0.0f};
-  while (size > 0) {
-    const Entry entry = stack[--size];
-    if (entry.enter > r_hit.distance * (1.0f + 4.0f * FLT_EPSILON)) {
-      continue;
+  int at = 0;
+  while (true) {
+    if (at < 0) {
+      if (closer_in_leaf(ray, leaves_[~at], r_hit)) {
+        r_leaf = ~at;
+      }
     }
-    if (entry.child < 0) {
-      const Leaf &leaf = leaves_[~entry.child];
-      F4 found;
-      int bits = hit_triangles(ray, leaf, r_hit.distance, found);
+    else {
+      const Node &node = nodes_[at];
+      F4 enter;
+      int bits = hit_boxes(ray, node, r_hit.distance, enter);
       if (bits != 0) {
-        alignas(16) float distances[4];
-        store(distances, found);
-        for (; bits != 0; bits &= bits - 1) {
-          const int i = std::countr_zero(uint32_t(bits));
-          if (distances[i] < r_hit.distance) {
-            r_hit = {leaf.tri[i], distances[i]};
-          }
+        /* The nearest child next, the others left on the stack with the nearest on top (of two as
+         * near, the later one). Nearly always there are one or two: the general sort's branches,
+         * which a processor cannot foresee, would take longer than testing the boxes. */
+        const int i = std::countr_zero(uint32_t(bits));
+        bits &= bits - 1;
+        if (bits == 0) {
+          at = node.child[i];
+          continue;
         }
+        alignas(16) float enters[4];
+        store(enters, enter);
+        const int k = std::countr_zero(uint32_t(bits));
+        bits &= bits - 1;
+        const bool in_order = enters[i] < enters[k];
+        const int near = in_order ? i : k, far = in_order ? k : i;
+        if (bits == 0) {
+          stack[size++] = {node.child[far], enters[far]};
+          at = node.child[near];
+          continue;
+        }
+        const int base = size;
+        stack[size++] = {node.child[far], enters[far]};
+        stack[size++] = {node.child[near], enters[near]};
+        for (; bits != 0; bits &= bits - 1) {
+          const int n = std::countr_zero(uint32_t(bits));
+          int place = size++;
+          for (; place > base && stack[place - 1].enter < enters[n]; place--) {
+            stack[place] = stack[place - 1];
+          }
+          stack[place] = {node.child[n], enters[n]};
+        }
+        at = stack[--size].child;
+        continue;
       }
-      continue;
     }
-    const Node &node = nodes_[entry.child];
-    F4 enter;
-    int bits = hit_boxes(ray, node, r_hit.distance, enter);
-    if (bits == 0) {
-      continue;
-    }
-    alignas(16) float enters[4];
-    store(enters, enter);
-    /* The nearest on top. */
-    const int base = size;
-    for (; bits != 0; bits &= bits - 1) {
-      const int i = std::countr_zero(uint32_t(bits));
-      int place = size++;
-      for (; place > base && stack[place - 1].enter < enters[i]; place--) {
-        stack[place] = stack[place - 1];
+    /* What was left behind before the closest hit so far. */
+    const float limit = r_hit.distance * (1.0f + 4.0f * FLT_EPSILON);
+    do {
+      if (size == 0) {
+        return;
       }
-      stack[place] = {node.child[i], enters[i]};
-    }
+      size--;
+    } while (stack[size].enter > limit);
+    at = stack[size].child;
   }
-  return r_hit.tri != -1;
 }
 
 /** \} */

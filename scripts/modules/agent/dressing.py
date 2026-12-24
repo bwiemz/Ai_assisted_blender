@@ -389,10 +389,8 @@ def candidates(objects: bpy.types.Object | bpy.types.Collection | Sequence[bpy.t
         tree = found.tree()
         assert tree is not None
         ahead = np.tile([0.0, 0.0, 1.0], (thrown, 1)) if look == "TOP" else normals
-        for k in range(thrown):
-            start = Vector(points[k] + ahead[k] * _LIFT)
-            hit, *_rest = tree.ray_cast(start, Vector(ahead[k]), _ROOM)
-            keep[k] = hit is None
+        for k, (start, way) in enumerate(zip((points + ahead * _LIFT).tolist(), ahead.tolist(), strict=True)):
+            keep[k] = tree.ray_cast(start, way, _ROOM)[0] is None
         if look == "WALL":
             tangents = np.cross([0.0, 0.0, 1.0], normals)
             tangents /= np.maximum(np.linalg.norm(tangents, axis=1), 1e-12)[:, None]
