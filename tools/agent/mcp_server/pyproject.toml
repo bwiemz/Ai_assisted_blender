@@ -1,0 +1,71 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blender-agent-mcp"
+version = "1.0.0"
+description = "MCP server for the BlenderAgent build of Blender (bridge port 9877)"
+requires-python = ">=3.10"
+dependencies = [
+    "docutils",
+    "mcp[cli]>=1.2.0",
+    "pyyaml",
+]
+
+[project.scripts]
+blender-agent-mcp = "blmcp:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+
+[tool.setuptools.package-data]
+"blmcp" = [
+    # MCP prompt definitions.
+    "data/prompts.yml",
+    # Blender Python API reference.
+    "data/api/**/*.rst",
+    # Blender user manual.
+    "data/manual/**/*.rst",
+]
+
+[tool.mypy]
+mypy_path = "stubs"
+
+[[tool.mypy.overrides]]
+module = [
+    "blmcp", "blmcp.*",
+    "blender_mcp_addon", "blender_mcp_addon.*",
+]
+strict = true
+
+[[tool.mypy.overrides]]
+module = [
+    "bpy", "bpy.*",
+    "mcp", "mcp.*",
+]
+ignore_missing_imports = true
+
+[tool.ruff]
+extend-exclude = ["blmcp/data"]
+
+[tool.ruff.lint]
+# Forked from Blender Lab's blmcp: its upstream style is kept so upstream changes merge cleanly
+# (str.format, hand-ordered imports, typing aliases, nested ifs in templates, socket.timeout,
+# best-effort broad excepts in tool-code, class-level defaults and explicit int() casts). Code
+# written for BlenderAgent (agent_tools.py, agent_call.py) follows the full rule set.
+ignore = ["UP032", "I001", "UP035", "SIM102", "UP041", "S110", "BLE001", "RUF012", "RUF046"]
+
+[tool.pylint.format]
+max-line-length = 120
+
+[tool.autopep8]
+max_line_length = 120
+ignore = [
+    "E721",
+    "E722",
+    "E402",
+    "W690",
+]
+aggressive = 2
+

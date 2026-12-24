@@ -29,6 +29,8 @@ namespace blender {
 #define BLENDER_VERSION_CYCLE alpha
 /** Blender release type suffix. LTS or blank. */
 #define BLENDER_VERSION_SUFFIX
+/** BlenderAgent: name of this custom build, appended to the full version string. */
+#define BLENDER_VERSION_VARIANT Agent
 
 /* Blender file format version. */
 #define BLENDER_FILE_VERSION BLENDER_VERSION

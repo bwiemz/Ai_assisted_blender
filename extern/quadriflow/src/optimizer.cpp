@@ -144,7 +144,7 @@ void Optimizer::optimize_orientations(Hierarchy& mRes) {
 #endif
 }
 
-void Optimizer::optimize_scale(Hierarchy& mRes, VectorXd& rho, int adaptive) {
+void Optimizer::optimize_scale(Hierarchy& mRes, VectorXd& rho, int adaptive, int custom_density) {
     const MatrixXd& N = mRes.mN[0];
     MatrixXd& Q = mRes.mQ[0];
     MatrixXd& V = mRes.mV[0];
@@ -158,6 +158,10 @@ void Optimizer::optimize_scale(Hierarchy& mRes, VectorXd& rho, int adaptive) {
         lhsTriplets.reserve(F.cols() * 6);
         for (int i = 0; i < V.cols(); ++i) {
             for (int j = 0; j < 2; ++j) {
+                if (custom_density) {
+                    S(j, i) = rho[i];
+                    continue;
+                }
                 S(j, i) = 1.0;
                 double sc1 = std::max(0.75 * S(j, i), rho[i] * 1.0 / mRes.mScale);
                 S(j, i) = std::min(S(j, i), sc1);

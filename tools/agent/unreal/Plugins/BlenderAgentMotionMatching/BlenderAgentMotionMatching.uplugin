@@ -1,0 +1,26 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "BlenderAgent Motion Matching",
+	"Description": "Motion-matching databases from BlenderAgent's exported clips: a PoseSearch database's animations set, its index built and searched with a clip's pose. A plugin of its own, so a project needs PoseSearch only when it matches motion.",
+	"Category": "Animation",
+	"CreatedBy": "BlenderAgent",
+	"EnabledByDefault": false,
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Plugins": [
+		{
+			"Name": "PoseSearch",
+			"Enabled": true
+		}
+	],
+	"Modules": [
+		{
+			"Name": "BlenderAgentMotionMatchingEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		}
+	]
+}

@@ -1,0 +1,5 @@
+{
+ "T1": {"draw_calls": 8, "pixel_instructions": 400, "texture_memory_mb": 64.0, "nanite_on_skinned": false},
+ "T2": {"draw_calls": 4, "pixel_instructions": 300, "texture_memory_mb": 32.0},
+ "T3": {"draw_calls": 2, "pixel_instructions": 200, "texture_memory_mb": 8.0}
+}

@@ -1,0 +1,14 @@
+// The triage app and its tests, against the installed triage venv (FastAPI, uvicorn, httpx2):
+// the toolkit's typing venv has none of them. Run via tools/agent/typecheck.sh, which passes that venv.
+{
+  "include": ["."],
+  "exclude": [".venv", "**/__pycache__"],
+  // agent_labels (a symlink there), as installed beside the app.
+  "extraPaths": ["../typing"],
+  "pythonVersion": "3.13",
+  // JSON results are dynamically typed.
+  "reportAny": "none",
+  "reportExplicitAny": "none",
+  "reportImplicitStringConcatenation": "none",
+  "reportUnusedCallResult": "none"
+}

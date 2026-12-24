@@ -138,6 +138,7 @@ set(LIB
   PRIVATE bf::intern::guardedalloc
   PRIVATE bf::animrig
   bf_python_gpu
+  bf_python_agent
   PRIVATE bf::imbuf::opencolorio
   PRIVATE bf::nodes
   PRIVATE bf::windowmanager

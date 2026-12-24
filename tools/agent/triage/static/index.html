@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<!-- SPDX-FileCopyrightText: 2026 Blender Authors -->
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Triage · BlenderAgent</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #131417; --panel: #1c1e23; --line: #2d3038; --text: #e7e7e9; --dim: #989ca6;
+  --accept: #58b97f; --polish: #d6a645; --reject: #d9645f; --focus: #7aa7ff;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+header {
+  position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; align-items: baseline;
+  padding: .75rem 1.25rem; background: var(--panel); border-bottom: 1px solid var(--line);
+}
+h1 { margin: 0; font-size: 1rem; font-weight: 600; }
+#session, #bootstrap { font-variant-numeric: tabular-nums; color: var(--dim); }
+#session strong { color: var(--text); font-weight: 600; }
+#session.over strong { color: var(--polish); }
+.help { margin-left: auto; color: var(--dim); font-size: .85rem; }
+kbd {
+  display: inline-block; min-width: 1.3em; padding: 0 .3em; text-align: center; font: inherit; font-size: .8rem;
+  color: var(--text); background: var(--bg); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px;
+}
+main { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 1rem; padding: 1.25rem; }
+.item {
+  margin: 0; overflow: hidden; cursor: pointer; background: var(--panel);
+  border: 2px solid var(--line); border-radius: 8px;
+}
+.item.current { border-color: var(--focus); box-shadow: 0 0 0 3px rgb(122 167 255 / .18); }
+.item img { display: block; width: 100%; height: auto; background: #000; }
+.nosheet { display: grid; place-items: center; aspect-ratio: 4 / 3; color: var(--dim); background: #0d0e10; }
+figcaption { display: flex; gap: .6rem; align-items: center; padding: .55rem .75rem; }
+.name { overflow: hidden; font-weight: 600; white-space: nowrap; text-overflow: ellipsis; }
+.reason {
+  padding: .05rem .4rem; font-size: .72rem; letter-spacing: .04em; text-transform: uppercase;
+  color: var(--dim); border: 1px solid var(--line); border-radius: 4px;
+}
+.reason.manual_review, .reason.cap_hit { color: var(--polish); border-color: var(--polish); }
+.tier { color: var(--dim); font-size: .8rem; }
+.tags { display: flex; gap: .25rem; margin-left: auto; }
+.tag {
+  width: 1.5rem; font-size: .78rem; text-align: center; color: var(--dim);
+  border: 1px solid var(--line); border-radius: 4px;
+}
+.tag.on { color: #0b0c0e; background: var(--focus); border-color: var(--focus); }
+.empty { grid-column: 1 / -1; padding: 5rem 0; text-align: center; color: var(--dim); }
+#status {
+  position: fixed; right: 1.25rem; bottom: 1.25rem; max-width: 36rem; padding: .6rem .9rem; border-radius: 6px;
+  background: var(--panel); border: 1px solid var(--line); opacity: 0; transition: opacity .2s;
+}
+#status.shown { opacity: 1; }
+#status.ACCEPT { border-color: var(--accept); }
+#status.POLISH { border-color: var(--polish); }
+#status.REJECT, #status.error { border-color: var(--reject); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Triage</h1>
+  <span id="session" title="Today's 5-minute session: time spent on this page today, and labels given">
+    <strong id="spent">0:00</strong> of 5:00 today · <span id="today">0</span> labelled
+  </span>
+  <span id="bootstrap"></span>
+  <span class="help">
+    <kbd>1</kbd> Accept <kbd>2</kbd> Needs Polish <kbd>3</kbd> Reject ·
+    <kbd>S</kbd><kbd>P</kbd><kbd>T</kbd><kbd>M</kbd><kbd>F</kbd> tags ·
+    <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> move
+  </span>
+</header>
+<main id="grid" aria-live="polite"></main>
+<div id="status" role="status"></div>
+<!-- The hotkeys: a verdict, a tag to toggle, or a move. -->
+<script id="keys" type="application/json">
+{"1": "ACCEPT", "2": "POLISH", "3": "REJECT",
+ "s": "S", "p": "P", "t": "T", "m": "M", "f": "F",
+ "ArrowLeft": "previous", "ArrowRight": "next", "ArrowUp": "up", "ArrowDown": "down"}
+</script>
+<script>
+"use strict";
+const KEYS = JSON.parse(document.getElementById("keys").textContent);
+const VERDICTS = { ACCEPT: 1, POLISH: 2, REJECT: 3 };
+const VERDICT_NAMES = { ACCEPT: "Accept", POLISH: "Needs Polish", REJECT: "Reject" };
+const TAGS = { S: "silhouette", P: "proportions", T: "topology", M: "material", F: "face or normals" };
+const SESSION_SECONDS = 5 * 60;
+const grid = document.getElementById("grid");
+let items = [];
+let current = 0;
+let busy = false;
+const chosen = new Map();  // asset_id -> Set of tags
+
+function day() {
+  return new Date().toLocaleDateString("en-CA");  // YYYY-MM-DD, local
+}
+
+// Today's session: seconds this page was in front, kept per day in the browser.
+function spent() {
+  return Number(localStorage.getItem("triage-spent-" + day())) || 0;
+}
+function showSession() {
+  const seconds = spent();
+  document.getElementById("spent").textContent =
+    Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+  document.getElementById("session").classList.toggle("over", seconds >= SESSION_SECONDS);
+}
+setInterval(() => {
+  if (document.visibilityState === "visible" && document.hasFocus()) {
+    localStorage.setItem("triage-spent-" + day(), String(spent() + 1));
+    showSession();
+  }
+}, 1000);
+
+function say(text, kind) {
+  const status = document.getElementById("status");
+  status.textContent = text;
+  status.className = "shown " + (kind || "");
+  clearTimeout(say.timer);
+  say.timer = setTimeout(() => { status.className = ""; }, 2500);
+}
+
+function element(tag, className, text) {
+  const made = document.createElement(tag);
+  if (className) made.className = className;
+  if (text !== undefined) made.textContent = text;
+  return made;
+}
+
+function render() {
+  grid.replaceChildren();
+  if (!items.length) {
+    grid.append(element("p", "empty", "Nothing waiting. New sheets and borderline gate results queue themselves."));
+    return;
+  }
+  items.forEach((item, index) => {
+    const card = element("figure", "item" + (index === current ? " current" : ""));
+    card.addEventListener("click", () => { current = index; render(); });
+    if (item.sheet_url) {
+      const picture = element("img");
+      picture.src = item.sheet_url;
+      picture.alt = "Sheet of " + (item.name || item.asset_id);
+      picture.loading = "lazy";
+      card.append(picture);
+    } else {
+      card.append(element("div", "nosheet", "no sheet recorded"));
+    }
+    const caption = element("figcaption");
+    caption.append(element("span", "name", item.name || item.asset_id));
+    caption.append(element("span", "reason " + item.reason, item.reason.replace("_", " ")));
+    if (item.tier) caption.append(element("span", "tier", item.tier));
+    const tags = element("span", "tags");
+    const on = chosen.get(item.asset_id) || new Set();
+    for (const [letter, meaning] of Object.entries(TAGS)) {
+      const tag = element("span", "tag" + (on.has(letter) ? " on" : ""), letter);
+      tag.title = meaning;
+      tags.append(tag);
+    }
+    caption.append(tags);
+    card.append(caption);
+    grid.append(card);
+  });
+  const shown = grid.children[current];
+  if (shown) shown.scrollIntoView({ block: "nearest" });
+}
+
+async function load() {
+  const answer = await fetch("/api/queue?limit=30");
+  if (!answer.ok) { say("Could not read the queue: " + answer.status, "error"); return; }
+  const data = await answer.json();
+  items = data.items;
+  current = Math.min(current, Math.max(0, items.length - 1));
+  document.getElementById("today").textContent = data.today.labelled;
+  document.getElementById("bootstrap").textContent =
+    data.labelled < data.bootstrap ? "bootstrap " + data.labelled + " / " + data.bootstrap + " labelled" : "";
+  render();
+}
+
+async function label(verdict) {
+  const item = items[current];
+  if (!item || busy) return;
+  busy = true;
+  const tags = [...(chosen.get(item.asset_id) || [])].join("");
+  try {
+    const answer = await fetch("/api/label", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ asset_id: item.asset_id, verdict: VERDICTS[verdict], tags: tags }),
+    });
+    if (!answer.ok) {
+      const problem = await answer.json().catch(() => ({}));
+      say("Not labelled: " + (typeof problem.detail === "string" ? problem.detail : answer.status), "error");
+      return;
+    }
+    chosen.delete(item.asset_id);
+    say((item.name || item.asset_id) + ": " + VERDICT_NAMES[verdict] + (tags ? " · " + tags : ""), verdict);
+    await load();
+  } finally {
+    busy = false;
+  }
+}
+
+function toggle(letter) {
+  const item = items[current];
+  if (!item) return;
+  const on = chosen.get(item.asset_id) || new Set();
+  if (on.has(letter)) on.delete(letter); else on.add(letter);
+  chosen.set(item.asset_id, on);
+  render();
+}
+
+// Cards per row, for the up and down arrows.
+function columns() {
+  const cards = [...grid.querySelectorAll(".item")];
+  if (!cards.length) return 1;
+  const top = cards[0].offsetTop;
+  return Math.max(1, cards.filter((card) => card.offsetTop === top).length);
+}
+
+function move(action) {
+  if (!items.length) return;
+  const step = { previous: -1, next: 1, up: -columns(), down: columns() }[action];
+  current = Math.min(items.length - 1, Math.max(0, current + step));
+  render();
+}
+
+document.addEventListener("keydown", (event) => {
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  const action = KEYS[event.key.length === 1 ? event.key.toLowerCase() : event.key];
+  if (action === undefined) return;
+  event.preventDefault();
+  if (action in VERDICTS) label(action);
+  else if (action in TAGS) toggle(action);
+  else move(action);
+});
+
+showSession();
+load();
+</script>
+</body>
+</html>

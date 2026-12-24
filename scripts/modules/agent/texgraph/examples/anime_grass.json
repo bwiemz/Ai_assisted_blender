@@ -1,0 +1,38 @@
+{
+  "name": "anime_grass",
+  "doc": "Stylised grass ground for cel-shaded scenes: broad patches in three flat green bands, scattered blade strokes in a lighter green, a few yellow-green tufts, little relief and high roughness.",
+  "size": 1024,
+  "seed": 0,
+  "params": {
+    "blades": {"default": 28, "min": 8, "max": 64, "doc": "blade strokes across the tile"},
+    "hue": {"default": 0.0, "min": -0.2, "max": 0.2, "doc": "hue shift in turns (negative towards yellow)"},
+    "tufts": {"default": 0.3, "min": 0.0, "max": 1.0, "doc": "how many light tufts"}
+  },
+  "nodes": {
+    "patches": {"op": "noise", "scale": 3, "octaves": 3, "roughness": 0.45, "seed": 2},
+    "bands": {"op": "curve", "input": "patches", "points": [[0.0, 0.0], [0.4, 0.0], [0.44, 0.5], [0.58, 0.5], [0.62, 1.0], [1.0, 1.0]]},
+    "ground": {"op": "gradient_map", "input": "bands", "stops": [[0.0, 0.13, 0.33, 0.13], [0.5, 0.22, 0.47, 0.17], [1.0, 0.33, 0.58, 0.2]]},
+    "blade_shape": {"op": "shape", "shape": "blade", "size": 1.0, "aspect": 0.25},
+    "strokes": {"op": "tile_sampler", "pattern": "blade_shape", "x_count": "$blades", "y_count": "$blades", "scale": 1.3, "scale_random": 0.5, "rotation_random": 25.0, "position_random": 1.0, "mask_probability": 0.35, "luminance_random": 0.5, "seed": 4},
+    "stroke_mask": {"op": "histogram_scan", "input": "strokes", "position": 0.75, "contrast": 0.85},
+    "stroke_color": {"op": "hsl", "input": "ground", "lightness": 0.12, "saturation": 0.05},
+    "with_strokes": {"op": "blend", "a": "ground", "b": "stroke_color", "mask": "stroke_mask", "mode": "copy"},
+    "tuft_spots": {"op": "tiles", "shape": "blade", "aspect": 0.5, "x_count": 9, "y_count": 9, "scale": 0.6, "position_random": 1.0, "rotation_random": 20.0, "mask_probability": 0.5, "seed": 21},
+    "tuft_mask": {"op": "histogram_scan", "input": "tuft_spots", "position": "$tufts", "contrast": 0.9},
+    "tuft_color": {"op": "uniform", "value": [0.62, 0.76, 0.3]},
+    "with_tufts": {"op": "blend", "a": "with_strokes", "b": "tuft_color", "mask": "tuft_mask", "mode": "copy", "opacity": 0.9},
+    "basecolor": {"op": "hsl", "input": "with_tufts", "hue": "$hue"},
+    "relief": {"op": "blend", "a": "strokes", "b": "tuft_spots", "mode": "max"},
+    "height": {"op": "blur", "input": "relief", "radius": 0.001},
+    "normal": {"op": "height_to_normal", "input": "height", "depth": 0.004},
+    "roughness": {"op": "uniform", "value": [0.92]},
+    "metallic": {"op": "uniform", "value": [0.0]}
+  },
+  "outputs": {
+    "basecolor": "basecolor",
+    "normal": "normal",
+    "height": "height",
+    "roughness": "roughness",
+    "metallic": "metallic"
+  }
+}

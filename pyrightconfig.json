@@ -1,0 +1,61 @@
+// BlenderAgent: type checking for the agent toolkit only (the rest of Blender is not checked
+// here). Run tools/agent/typecheck.sh, which supplies a typing venv with fake-bpy-module stubs
+// for bpy, mathutils and bmesh.
+//
+// - tools/agent/typing holds symlinks to scripts/modules/agent and agent_labels, so 'agent' resolves without
+//   also exposing scripts/modules/bpy (untyped), which would shadow the bpy stubs.
+// - tools/agent/stubs holds the stub for the native _agent module.
+// - The forked Agent MCP Bridge add-on (scripts/addons_core/agent_bridge) and MCP server keep
+//   their upstream code as is and are not checked here; tools/agent/mcp_server/pyrightconfig.json
+//   checks BlenderAgent's own server files against the server's venv.
+// - The critic (tools/agent/critic) imports torch and transformers, and the triage app
+//   (tools/agent/triage) FastAPI: each has its own pyrightconfig.json, checked against its
+//   installed venv.
+// - Scripts that run inside Unreal Editor (build_toon_master.py, check_toon_import.py,
+//   check_combat_import.py, check_gameplay_import.py, check_sequence_import.py,
+//   check_layout_import.py, roundtrip_ue.py,
+//   gym_ue.py, perf_ue.py, anim_ue.py, fx_ue.py, world_ue.py, pcg_ue.py in tools/agent/unreal)
+//   import its `unreal` module, which has no stubs here: they are not checked.
+{
+  "include": [
+    "scripts/modules/agent",
+    "scripts/modules/agent_labels",
+    "tests/python/agent",
+    "tools/agent"
+  ],
+  "exclude": [
+    "tools/agent/typing",
+    "tools/agent/mcp_server",
+    "tools/agent/critic",
+    "tools/agent/triage",
+    "tools/agent/mcp_smoke.py",
+    "tools/agent/validate_gap4_mcp.py",
+    "tools/agent/test_validate_gap4_mcp.py",
+    "tools/agent/unreal/build_toon_master.py",
+    "tools/agent/unreal/check_toon_import.py",
+    "tools/agent/unreal/check_combat_import.py",
+    "tools/agent/unreal/check_gameplay_import.py",
+    "tools/agent/unreal/check_sequence_import.py",
+    "tools/agent/unreal/check_layout_import.py",
+    "tools/agent/unreal/roundtrip_ue.py",
+    "tools/agent/unreal/gym_ue.py",
+    "tools/agent/unreal/perf_ue.py",
+    "tools/agent/unreal/anim_ue.py",
+    "tools/agent/unreal/fx_ue.py",
+    "tools/agent/unreal/world_ue.py",
+    "tools/agent/unreal/pcg_ue.py"
+  ],
+  "extraPaths": ["tools/agent/typing", "scripts/addons_core", "tests/python/agent", "tools/agent/unreal"],
+  "stubPath": "tools/agent/stubs",
+  "pythonVersion": "3.13",
+
+  // _agent, bpy, mathutils and bmesh are compiled into Blender: only stubs exist.
+  "reportMissingModuleSource": "none",
+  // Results are JSON-shaped dicts for MCP clients; bpy property values are dynamically typed.
+  "reportAny": "none",
+  "reportExplicitAny": "none",
+  // Blender's style wraps long messages with implicit concatenation.
+  "reportImplicitStringConcatenation": "none",
+  // bpy.ops and many data-API calls return status sets or objects that scripts ignore by design.
+  "reportUnusedCallResult": "none"
+}
