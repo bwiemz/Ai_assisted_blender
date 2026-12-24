@@ -90,6 +90,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `create` | A town, building, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, character, animal, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
 | `pointing` | What the person at Blender means by "this": what they selected, their viewpoint, and what they circled or drew an arrow to (below, "Showing the AI what you mean") |
 | `animal` | Four-legged animals: a dog, cat, horse, cow, deer or bear to start from, a skeleton with controls for any model of one, and gaits that suit its size (below, "Animals") |
+| `recipes` | Sequences of steps that worked, kept under a name to be made again with other settings (below, "Recipes") |
 | `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
 | `filmstrip` | An animation in one picture, many frames over a floor that stays still, and measured: sliding feet, joints that jump or shake, a broken loop (below, "Checking an animation") |
 | `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, the biomes of a climate with their plants, roads and villages, after a painted map if you like, through the seasons and hours, and their files for an engine (below, "Landscapes") |
@@ -148,6 +149,7 @@ The MCP server adds these tools to the stock set:
   season and hour) and `agent_cave` (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
+- `agent_recipes`, `agent_recipe_save`, `agent_recipe_make`: what worked, kept and made again with other settings (see below)
 - `agent_scene_map`: the scene's things and its free places, listed and as a numbered plan (see below)
 - `agent_find_space`: where a thing fits (against a wall, on a table, near another), and puts it there (see below)
 - `agent_film_strip`: an animation as one picture of many frames, with its sliding feet and jumps measured (see below)
@@ -564,6 +566,35 @@ animal.gait(rig, "WALK", speed=0.8, in_place=False)  # going on over the ground
   Feet on the ground stay exactly where they are, the trunk sinks as far as the legs need, and the back bends as a
   cat's or a horse's does. Without `in_place=False` it stays in its place, for games: the action's `agent_speed` is the
   speed to move it at.
+
+### Recipes
+
+When something came out well, it can be kept: `agent_recipe_save` takes the numbers of the requests that made it (the
+bridge remembers what worked, so no code is sent twice), says which numbers in them are settings, and gives it a name.
+`agent_recipe_make` then makes it in one call, with other settings, in any file, and changes one that is there. A
+person has them in the **Recipes** panel (3D view sidebar, *Agent* tab), with a picture of each, and sliders for the
+one that is selected. In Python:
+
+```python
+from agent import recipes
+
+recipes.steps()                                   # what worked so far, numbered
+recipes.save("Market Stall", steps=[4, 5, 7], about="A stall with a striped awning",
+             settings={"width": {"low": 1, "high": 8}, "rows": {"default": 3, "low": 1, "high": 9}},
+             edits=[("range(3)", "range(rows)")])  # "width = 2.0" in the code is that setting's default
+made = recipes.make("Market Stall", {"width": 3.5}, at=(4, 0, 0))
+recipes.change(bpy.data.objects[made["object"]], {"rows": 5})   # made again where it stands
+```
+
+A recipe is **tried before it is kept**, in a separate Blender: in an empty file, twice over, beside something that is
+none of its business, and with each setting at the ends of its range. So one that needs something from the old file,
+clears the scene, reaches for `bpy.data.objects` as a whole or cannot be made twice is refused, with the line; and a
+setting that changes nothing, or fails at an end of its range, is told. Names of things already in the file do not
+get in a recipe's way.
+
+Each recipe is one Python file with its settings at the head, in `agent_recipes` in Blender's user data folder (or
+where `AGENT_RECIPES` in the environment says). Reading the list runs none of them, and a .blend holds only a
+recipe's name, never its code. Making one runs its code: put only recipes there that you trust.
 
 ### What is where, and what fits
 

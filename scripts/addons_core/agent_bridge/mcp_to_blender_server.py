@@ -476,7 +476,12 @@ def _execute_code_from_request(
 
     if use_log:
         print("request:\n{:s}".format(code), file=sys.stderr)
+    started = time.perf_counter()
     exec_result = _execute_code(code, strict_json=strict_json, checkpoint=checkpoint)
+    if exec_result.check_fn is None and exec_result.response.get("status") == "ok":
+        from agent import _ran
+
+        _ran.record(code, time.perf_counter() - started)  # for agent.recipes, to keep what worked
     if use_log:
         if exec_result.check_fn is not None:
             print("response: deferred", file=sys.stderr)

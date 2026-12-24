@@ -34,6 +34,7 @@ __all__ = (
     "Summary",
     "compare",
     "node_tree_fingerprint",
+    "object_fingerprint",
     "settings_fingerprint",
     "summarize",
 )
@@ -315,6 +316,26 @@ def settings_fingerprint(id_: bpy.types.ID) -> bytes:
     """A hash of a data-block's own settings and custom properties, its name left out."""
     _fields.clear()
     return _digest(_rna_values(id_), _id_properties(id_))
+
+
+def object_fingerprint(obj: bpy.types.Object, *, place: bool) -> bytes:
+    """A hash of an object's modifiers, materials and mesh, and with ``place`` of its own transform: what changes
+    when somebody works on it, and not when it is only animated, hidden or renamed."""
+    _fields.clear()
+    aspects: dict[str, bytes] = {}
+    _object(obj, aspects)
+    kept = [aspects["modifiers"], aspects["materials"]]
+    if place and obj.animation_data is None:
+        kept.append(aspects["transform"])
+    if isinstance(obj.data, bpy.types.Mesh):
+        aspects = {}
+        _mesh(obj.data, aspects)
+        kept += [aspects[name] for name in ("materials", "mesh.topology", "mesh.positions")]
+    elif isinstance(obj.data, bpy.types.Curve):
+        aspects = {}
+        _curve(obj.data, aspects)
+        kept += [aspects["data"], aspects["materials"]]
+    return _digest(*kept)
 
 
 def _object(obj: bpy.types.Object, aspects: dict[str, bytes]) -> None:

@@ -78,6 +78,9 @@ __all__ = (
     "pairwise_resolve",
     "pointed_at",
     "qa_sheet",
+    "recipe_make",
+    "recipe_save",
+    "recipes",
     "reference_match",
     "render",
     "resolve_object",
@@ -838,6 +841,42 @@ def find_space(thing: str | Sequence[float], options: Mapping[str, Any]) -> dict
     from . import scenemap
 
     return scenemap.fit(thing, **options)
+
+
+def recipes(name: str | None = None, query: str = "", steps: bool = False, step: int | None = None) -> dict[str, Any]:
+    """
+    ``agent.recipes``: one recipe by ``name`` (``read``), the requests that worked so far with ``steps`` or one
+    of them by number, else the recipes ``query`` finds.
+    """
+    from . import recipes as _recipes
+
+    if name is not None:
+        return dict(_recipes.read(name))
+    if steps or step is not None:
+        return {"steps": _recipes.steps(step)}
+    return dict(_recipes.find(query))
+
+
+def recipe_save(name: str, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.recipes.save``."""
+    from . import recipes as _recipes
+
+    return dict(_recipes.save(name, **options))
+
+
+def recipe_make(name: str | None = None, object_name: str | None = None, settings: Mapping[str, Any] | None = None,
+                at: Sequence[float] | None = None, turned: float = 0.0, force: bool = False) -> dict[str, Any]:
+    """``agent.recipes.make`` the recipe called ``name``, or ``change`` what one made."""
+    from . import recipes as _recipes
+
+    if (name is None) == (object_name is None):
+        raise ValueError("give either name, to make a recipe, or object_name, to change what one made")
+    if object_name is not None:
+        if at is not None or turned:
+            raise ValueError("at and turned are for a new one; one that is there stays where it is")
+        return dict(_recipes.change(resolve_object(object_name), settings, force=force))
+    assert name is not None
+    return dict(_recipes.make(name, settings, at=at, turned=turned))
 
 
 def landscape_cave(under: str | None, options: Mapping[str, Any]) -> dict[str, Any]:

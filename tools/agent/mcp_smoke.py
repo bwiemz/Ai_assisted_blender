@@ -294,7 +294,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_generate_3d", "agent_generate_status", "agent_generate_load",
                      "agent_generate_cancel", "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
-                     "agent_find_space", "agent_pointed_at"):
+                     "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -386,6 +386,20 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         beside = json_of(await session.call_tool("agent_find_space", {"size": [1, 1, 1], "near": "Cube"}))
         checks.check(bool(beside.get("spots")) and beside["spots"][0]["at"][:2] != [0.0, 0.0],
                      f"agent_find_space finds a place beside the cube (got {json.dumps(beside)[:300]})")
+        _ = await session.call_tool("execute_blender_code", {"code": (
+            "# A post\nimport bpy\nheight = 2.0\nbpy.ops.mesh.primitive_cylinder_add(radius=0.1, depth=height, "
+            "location=(0, 0, height / 2))\nbpy.context.object.name = 'Post'\nbpy.data.objects.remove(bpy.context.object)")})
+        ran = json_of(await session.call_tool("agent_recipes", {"steps": True}))["steps"]
+        checks.check(bool(ran) and ran[-1]["title"] == "A post", f"agent_recipes lists what was run (got {str(ran)[-300:]})")
+        kept = json_of(await session.call_tool("agent_recipe_save", {
+            "name": "Smoke Post", "about": "A post", "steps": [ran[-1]["step"]], "settings": {"height": {"low": 1, "high": 4}},
+            "edits": [["\nbpy.data.objects.remove(bpy.context.object)", ""]]}))
+        checks.check(kept.get("warnings") == [] and kept.get("makes", {}).get("objects") == 1,
+                     f"agent_recipe_save tries it and keeps it (got {str(kept)[:400]})")
+        post = json_of(await session.call_tool("agent_recipe_make", {"name": "Smoke Post", "settings": {"height": 3}, "at": [4, 4, 0]}))
+        lower = json_of(await session.call_tool("agent_recipe_make", {"object": "Post", "settings": {"height": 1.5}}))
+        checks.check(post.get("size", [0, 0, 0])[2] == 3.0 and lower.get("size", [0, 0, 0])[2] == 1.5,
+                     f"agent_recipe_make makes and changes it (got {str(post)[:200]} {str(lower)[:200]})")
         dog = json_of(await session.call_tool("agent_animal", {"kind": "DOG", "gait": "TROT", "at": [0, 9, 0]}))
         run = json_of(await session.call_tool("agent_animal", {"name": dog.get("mesh"), "gait": "GALLOP"}))
         checks.check(dog.get("unreached_vertices") == 0 and run.get("armature") == dog.get("armature")

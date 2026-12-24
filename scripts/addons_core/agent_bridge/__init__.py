@@ -10,8 +10,9 @@ the custom build and the stock Blender can both be connected at once, and it can
 back when the request asks for a checkpoint. Its Asset review panel (``labels_panel``) gives
 explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D panel
 (``generate_panel``) makes models of pictures on this computer, one (``landscape_panel``) builds
-landscapes, the Create panel (``create_panel``) makes towns, buildings, characters and more, and
-in the Show the AI panel (``pointing_panel``) the person draws on the model to say which part they mean.
+landscapes, the Create panel (``create_panel``) makes towns, buildings, characters and more, the
+Recipes panel (``recipes_panel``) makes again what an agent made well, and in the Show the AI
+panel (``pointing_panel``) the person draws on the model to say which part they mean.
 """
 
 bl_info = {
@@ -40,7 +41,7 @@ from bpy.props import (
 
 from . import mcp_to_blender_server
 from . import animal_panel, create_panel, generate_panel, landscape_panel
-from . import labels_panel, pointing_panel
+from . import labels_panel, pointing_panel, recipes_panel
 
 _PORT_MIN = 1024
 _PORT_MAX = 65535
@@ -349,6 +350,7 @@ _classes = (
     *create_panel.classes,
     *animal_panel.classes,
     *pointing_panel.classes,
+    *recipes_panel.classes,
     *generate_panel.classes,
     *landscape_panel.classes,
 )
@@ -360,6 +362,7 @@ def register() -> None:
     create_panel.register()
     animal_panel.register()
     pointing_panel.register()
+    recipes_panel.register()
     generate_panel.register()
     landscape_panel.register()
     _cli_commands.append(bpy.utils.register_cli_command("agent_bridge", _cli_execute_handler))
@@ -393,6 +396,7 @@ def unregister() -> None:
         bpy.app.timers.unregister(execute_interactive.run)
     landscape_panel.unregister()
     generate_panel.unregister()
+    recipes_panel.unregister()
     pointing_panel.unregister()
     animal_panel.unregister()
     create_panel.unregister()
