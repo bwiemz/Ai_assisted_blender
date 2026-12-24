@@ -56,11 +56,15 @@ def free_port() -> int:
 
 
 def start_bridge(port: int, labels: str) -> subprocess.Popen[bytes]:
-    """A headless bridge on ``port`` whose label store (G1 and G3 rows, critiques, pairs) is ``labels``."""
+    """
+    A headless bridge on ``port`` whose label store (G1 and G3 rows, critiques, pairs) is ``labels``. The
+    recipes saved through it go there too, never to the library of whoever runs this.
+    """
     proc = subprocess.Popen(
         [str(BLENDER), "--background", "--factory-startup", "--online-mode", "--addons", "agent_bridge",
          "--command", "agent_bridge", "--port", str(port)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "BLENDER_AGENT_LABELS": labels})
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env={**os.environ, "BLENDER_AGENT_LABELS": labels, "AGENT_RECIPES": str(Path(labels) / "recipes")})
     deadline = time.monotonic() + 60.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
