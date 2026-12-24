@@ -17,9 +17,7 @@ Bodies and joints live on the armature object, as JSON in ``armature["agent_ragd
 
 from __future__ import annotations
 
-import heapq
 import json
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -30,6 +28,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 
+from .._links import shortest
 from .._numbers import finite, number, shown
 from .._outline import OUTLINE_MODIFIER
 from .._result import returns
@@ -572,30 +571,6 @@ def _point_weights(obj: bpy.types.Object, group: bpy.types.VertexGroup) -> Array
     return weights
 
 
-def _geodesic(positions: Array, edges: npt.NDArray[np.int64], sources: npt.NDArray[np.int64]) -> Array:
-    """Each point's distance along the edges from the nearest source (inf where none reaches)."""
-    count = len(positions)
-    lengths = np.linalg.norm(positions[edges[:, 0]] - positions[edges[:, 1]], axis=1)
-    neighbours: list[list[tuple[int, float]]] = [[] for _ in range(count)]
-    for (a, b), length in zip(cast(list[list[int]], edges.tolist()), cast(list[float], lengths.tolist()), strict=True):
-        neighbours[a].append((b, length))
-        neighbours[b].append((a, length))
-    distance = np.full(count, math.inf)
-    distance[sources] = 0.0
-    queue = [(0.0, int(s)) for s in sources]
-    heapq.heapify(queue)
-    while queue:
-        here, point = heapq.heappop(queue)
-        if here > distance[point]:
-            continue
-        for other, length in neighbours[point]:
-            reach = here + length
-            if reach < distance[other]:
-                distance[other] = reach
-                heapq.heappush(queue, (reach, other))
-    return distance
-
-
 def _attribute_slot(mesh: bpy.types.Mesh, name: str, data_type: str, arg: str) -> None:
     """Refuse an existing attribute ``name`` of another domain or type: ``cloth_mask`` would
     replace someone else's data."""
@@ -654,7 +629,9 @@ def cloth_mask(
     positions = local.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]
     edges = np.zeros(len(data.edges) * 2, dtype=np.int64)
     data.edges.foreach_get("vertices", edges)
-    distance = _geodesic(positions, edges.reshape(-1, 2), pinned)
+    edges = edges.reshape(-1, 2)
+    distance = shortest(len(positions), edges, np.linalg.norm(positions[edges[:, 0]] - positions[edges[:, 1]], axis=1),
+                        pinned)[0]
     reached = np.isfinite(distance)
     furthest = float(distance[reached].max())
     values = np.full(count, limit)

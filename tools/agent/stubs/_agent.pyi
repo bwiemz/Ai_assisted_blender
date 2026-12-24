@@ -291,3 +291,28 @@ def dense_read(mesh: Mesh, name: str) -> tuple[bytes, str, int]: ...
 def dense_vertex_normals(mesh: Mesh) -> bytes: ...
 def make_dense(mesh: Mesh, faces: int, *, shape: str = ..., spatial_order: bool = ...) -> dict[str, Any]: ...
 def attribute_hashes(data: Mesh | Curves | PointCloud) -> dict[str, bytes]: ...
+def spring_simulate(
+    parents: Any,
+    colliders: Any,
+    chain_sizes: Any,
+    settings: Any,
+    relative: Any,
+    axes: Any,
+    lengths: Any,
+    external: Sequence[float],
+    *,
+    frames: int,
+    dt: float,
+) -> tuple[bytes, bytes, float, float]: ...
+def edge_paths(vertex_count: int, edges: Any, weights: Any, sources: Any, *, goal: int = -1) -> tuple[bytes, bytes]: ...
+def edge_components(count: int, pairs: Any) -> tuple[bytes, bytes]: ...
+def unwrap_trials(
+    positions: Any,
+    corner_verts: Any,
+    face_sizes: Any,
+    edges: Any,
+    seams: Any,
+    *,
+    method: str = "MINIMUM_STRETCH",
+    iterations: int = 10,
+) -> bytes: ...

@@ -30,9 +30,9 @@ import numpy.typing as npt
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+from ._links import components as _components
 from ._numbers import MOST_INT, finite, number, real, shown, whole
 from ._result import returns
-from ._seams import components as _components
 from .checkpoint import RolledBack, transaction
 from .dressing import _bounds  # pyright: ignore[reportPrivateUsage] (the package's bounds of what an object shows)
 from .export import EXPORT_SETTINGS, TARGETS, to_engine
@@ -518,7 +518,7 @@ def climbable(objects: object, *, min_height: float = 2.0, max_overhang: float =
         steep = (np.linalg.norm(piece.normals, axis=1) > 0.0) & (nz <= _WALKABLE) & (nz >= lowest_z)
         a, b = piece.edge_faces[:, 0], piece.edge_faces[:, 1]
         joined = (a >= 0) & steep[np.maximum(a, 0)] & steep[np.maximum(b, 0)]
-        labels = _components(len(steep), a[joined], b[joined])
+        labels = _components(len(steep), np.column_stack((a[joined], b[joined])))
         low = np.full(len(steep), np.inf)
         high = np.full(len(steep), -np.inf)
         np.minimum.at(low, labels, np.where(steep, piece.low, np.inf))

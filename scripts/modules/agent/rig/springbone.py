@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
@@ -33,6 +34,7 @@ from mathutils import Matrix, Quaternion, Vector
 from .._numbers import finite, number, shown, whole
 from .._result import returns
 from ..export.engines import EXPORT_SETTINGS, to_engine
+from ..mocap import _pose
 from .builder import _editing, _object_mode  # pyright: ignore[reportPrivateUsage]
 
 __all__ = (
@@ -52,6 +54,7 @@ Array = npt.NDArray[np.float64]
 _COLLIDERS = "agent_colliders"
 _SPRINGS = "agent_springs"
 _MAX_NAME = 63  # Bone names hold 63 bytes.
+_LINEAR = 1  # Keyframe.interpolation's value for 'LINEAR'
 # Blender (x, y, z) -> glTF (x, z, -y): the glTF exporter's +Y-up conversion. It conjugates every
 # node's transform by it, so vectors in a bone's local space convert the same way.
 _GLTF = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
@@ -532,174 +535,97 @@ def export_springbones(armature_obj: bpy.types.Object, filepath: str | Path | No
     return result
 
 
-def _closest_on_segment(p: Array, a: Array, b: Array) -> Array:
-    axis = b - a
-    length2 = float(axis @ axis)
-    t = 0.0 if length2 < 1e-18 else min(1.0, max(0.0, float((p - a) @ axis) / length2))
-    return a + t * axis
-
-
 def _rotation(m: Matrix) -> Quaternion:
     return m.to_quaternion().normalized()
 
 
-class _Chain:
-    """One spring's state through the simulation, in armature space."""
+class _Chains:
+    """Every spring's chain laid out for ``_agent.spring_simulate``."""
 
-    joints: list[str]
-    stiffness: float
-    drag: float
-    hit: float
-    gravity: Array
-    parent: str | None
-    relative: list[Matrix]
-    axis: list[Array]
-    length: list[float]
-    current: list[Array]
-    previous: list[Array]
-
-    def __init__(self, armature_obj: bpy.types.Object, spring: dict[str, Any]) -> None:
+    def __init__(self, armature_obj: bpy.types.Object, springs: Sequence[Mapping[str, Any]]) -> None:
         data = _armature(armature_obj)
-        self.joints = spring["joints"]
-        self.stiffness = spring["stiffness"]
-        self.drag = spring["drag"]
-        self.hit = spring["hit_radius"]
         to_armature = _rotation(armature_obj.matrix_world.to_3x3()).inverted()
-        self.gravity = np.array((to_armature @ Vector(spring["gravity_dir"])).to_tuple()) * spring["gravity_power"]
-        rest = [data.bones[j].matrix_local.copy() for j in self.joints]
-        parent = data.bones[self.joints[0]].parent
-        self.parent = parent.name if parent is not None else None
-        # Each joint's rest matrix relative to its parent's (the first: to its non-spring parent).
-        self.relative = [(parent.matrix_local.inverted() @ rest[0]) if parent is not None else rest[0]]
-        self.relative += [rest[i - 1].inverted() @ rest[i] for i in range(1, len(rest))]
-        # Each simulated joint's tail (the next joint's head) in its own rest space.
-        self.axis = []
-        self.length = []
-        for i in range(len(rest) - 1):
-            tail = np.array((rest[i].inverted() @ rest[i + 1].translation).to_tuple())
-            length = float(np.linalg.norm(tail))
-            if length < 1e-6:
-                raise ValueError(f"spring {spring['name']!r}: {self.joints[i + 1]!r} starts where "
-                                 f"{self.joints[i]!r} does")
-            self.length.append(length)
-            self.axis.append(tail / length)
-        self.current = []
-        self.previous = []
+        #: The bone each chain hangs from (None: the armature itself), and its simulated joints.
+        self.parents: list[str | None] = []
+        self.joints: list[list[str]] = []
+        relative: list[Array] = []
+        tails: list[list[float]] = []
+        settings: list[tuple[float, ...]] = []
+        for spring in springs:
+            joints = spring["joints"]
+            rest = [data.bones[j].matrix_local.copy() for j in joints]
+            parent = data.bones[joints[0]].parent
+            self.parents.append(parent.name if parent is not None else None)
+            self.joints.append(list(joints[:-1]))
+            # Each joint's rest matrix relative to its parent's (the first: to its non-spring parent).
+            relative.append(np.array((parent.matrix_local.inverted() @ rest[0]) if parent is not None else rest[0]))
+            relative += [np.array(rest[i - 1].inverted() @ rest[i]) for i in range(1, len(rest) - 1)]
+            # Each simulated joint's tail (the next joint's head) in its own rest space.
+            for i in range(len(rest) - 1):
+                tail = rest[i].inverted() @ rest[i + 1].translation
+                if tail.length < 1e-6:
+                    raise ValueError(f"spring {spring['name']!r}: {joints[i + 1]!r} starts where {joints[i]!r} does")
+                tails.append(list(tail))
+            gravity = (to_armature @ Vector(spring["gravity_dir"])) * spring["gravity_power"]
+            settings.append((spring["stiffness"], spring["drag"], spring["hit_radius"], *gravity))
+        self.relative: Array = np.array(relative, dtype=np.float64)
+        axes = np.array(tails, dtype=np.float64)
+        self.lengths: Array = np.linalg.norm(axes, axis=1)
+        self.axes: Array = axes / self.lengths[:, None]
+        self.settings: Array = np.array(settings, dtype=np.float64)
 
-    def step(self, pose: bpy.types.Pose, dt: float, external: Array,
-             colliders: Sequence[tuple[Array, Array, float]]) -> tuple[float, float, list[Quaternion]]:
-        """Advance one step; return the deepest penetration, the largest angle from rest
-        (radians) and each joint's local rotation."""
-        frame = (pose.bones[self.parent].matrix if self.parent is not None else Matrix.Identity(4)) @ self.relative[0]
-        first = not self.current
-        penetration = angle = 0.0
-        local: list[Quaternion] = []
-        for i, length in enumerate(self.length):
-            head = np.array(frame.translation.to_tuple())
-            rest_rotation = _rotation(frame.to_3x3())
-            rest_dir = np.array((rest_rotation @ Vector(self.axis[i].tolist())).to_tuple())
-            if first:
-                self.current.append(head + rest_dir * length)
-                self.previous.append(self.current[i].copy())
-            inertia = (self.current[i] - self.previous[i]) * (1.0 - self.drag)
-            tail = self.current[i] + inertia + rest_dir * self.stiffness * dt + (self.gravity * dt + external)
-            tail = self._constrain(head, tail, length, rest_dir, colliders)
-            for a, b, radius in colliders:
-                reach = radius + self.hit
-                penetration = max(penetration, reach - float(np.linalg.norm(tail - _closest_on_segment(tail, a, b))))
-            self.previous[i], self.current[i] = self.current[i], tail
-            direction = (tail - head) / length
-            turn = Vector(rest_dir.tolist()).rotation_difference(Vector(direction.tolist()))
-            # atan2 rather than acos of the dot product, which loses small angles to rounding.
-            angle = max(angle, math.atan2(float(np.linalg.norm(np.cross(rest_dir, direction))),
-                                          float(rest_dir @ direction)))
-            local.append(rest_rotation.inverted() @ turn @ rest_rotation)
-            posed = Matrix.LocRotScale(head.tolist(), turn @ rest_rotation, None)
-            if i + 1 < len(self.relative):
-                frame = posed @ self.relative[i + 1]
-        return penetration, angle, local
-
-    def _constrain(self, head: Array, tail: Array, length: float, rest_dir: Array,
-                   colliders: Sequence[tuple[Array, Array, float]]) -> Array:
-        """Keep the bone's length and its tail out of the colliders."""
-        def at_length(p: Array) -> Array:
-            offset = p - head
-            norm = float(np.linalg.norm(offset))
-            return head + (offset / norm if norm > 1e-12 else rest_dir) * length
-
-        tail = at_length(tail)
-        # A capsule's closest point moves as the tail does: a few rounds settle it.
-        for _ in range(4):
-            moved = False
-            for a, b, radius in colliders:
-                closest = _closest_on_segment(tail, a, b)
-                reach = radius + self.hit
-                if float(np.linalg.norm(tail - closest)) < reach - 1e-9:
-                    tail = _out_of_sphere(head, length, tail, closest, reach, rest_dir)
-                    moved = True
-            if not moved:
-                break
-        return tail
+    def simulate(self, parents: Array, colliders: Array, external: Sequence[float], *, frames: int,
+                 dt: float) -> tuple[Array, Array, float, float]:
+        """Every joint's local rotation at every step (frames, joints, wxyz), each chain's tip after
+        the last one, the deepest penetration and the largest angle from rest (radians)."""
+        sizes = np.array([len(joints) for joints in self.joints], dtype=np.int32)
+        rotations, tips, penetration, angle = _agent.spring_simulate(
+            np.ascontiguousarray(parents), np.ascontiguousarray(colliders), sizes, self.settings, self.relative,
+            self.axes, self.lengths, tuple(external), frames=frames, dt=dt)
+        return (np.frombuffer(rotations, dtype=np.float64).reshape(frames, -1, 4),
+                np.frombuffer(tips, dtype=np.float64).reshape(-1, 3), penetration, angle)
 
 
-def _out_of_sphere(head: Array, length: float, tail: Array, center: Array, reach: float, fallback: Array) -> Array:
-    """The point nearest ``tail`` that is ``length`` from ``head`` and ``reach`` from ``center``
-    (on the circle where the two spheres cut), or, if they do not cut, the tail pushed straight
-    out of the second and put back at its length."""
-    axis = center - head
-    distance = float(np.linalg.norm(axis))
-    if distance < 1e-12 or distance >= length + reach or distance <= abs(length - reach):
-        away = tail - center
-        norm = float(np.linalg.norm(away))
-        pushed = center + (away / norm if norm > 1e-12 else fallback) * reach
-        offset = pushed - head
-        norm = float(np.linalg.norm(offset))
-        return head + (offset / norm if norm > 1e-12 else fallback) * length
-    u = axis / distance
-    along = (distance**2 + length**2 - reach**2) / (2.0 * distance)
-    radius = math.sqrt(max(length**2 - along**2, 0.0))
-    side = (tail - head) - float((tail - head) @ u) * u
-    if float(np.linalg.norm(side)) < 1e-12:
-        side = fallback - float(fallback @ u) * u
-    if float(np.linalg.norm(side)) < 1e-12:
-        side = np.cross(u, (1.0, 0.0, 0.0) if abs(u[0]) < 0.9 else (0.0, 1.0, 0.0))
-    return head + u * along + side / float(np.linalg.norm(side)) * radius
-
-
-def _key_rotation(pose_bone: bpy.types.PoseBone, rotation: Quaternion, frame: float) -> None:
+def _key_rotation(pose_bone: bpy.types.PoseBone, bag: Any, rotations: Array, frames: Array) -> None:
+    """Key ``rotations`` (wxyz, one per frame) on ``pose_bone`` in its rotation mode, and pose it
+    as the last one does."""
     mode = pose_bone.rotation_mode
     if mode == 'QUATERNION':
-        pose_bone.rotation_quaternion = rotation
-        path = "rotation_quaternion"
+        values = rotations
+        pose_bone.rotation_quaternion = rotations[-1].tolist()
+        channel = "rotation_quaternion"
     elif mode == 'AXIS_ANGLE':
-        axis, angle = rotation.to_axis_angle()
-        pose_bone.rotation_axis_angle.foreach_set((angle, *axis.to_tuple()))
-        path = "rotation_axis_angle"
+        turns = [Quaternion(q).to_axis_angle() for q in rotations.tolist()]
+        values = np.array([(angle, *axis) for axis, angle in turns])
+        pose_bone.rotation_axis_angle.foreach_set(values[-1].tolist())
+        channel = "rotation_axis_angle"
     else:
-        pose_bone.rotation_euler = rotation.to_euler(mode, pose_bone.rotation_euler)
-        path = "rotation_euler"
-    pose_bone.keyframe_insert(path, frame=frame, group=pose_bone.name)
+        eulers = [pose_bone.rotation_euler]
+        for q in rotations.tolist():  # Each the turn nearest the one before, so curves do not jump.
+            eulers.append(Quaternion(q).to_euler(mode, eulers[-1]))
+        values = np.array([(e.x, e.y, e.z) for e in eulers[1:]])
+        pose_bone.rotation_euler = eulers[-1]
+        channel = "rotation_euler"
+    path = f'pose.bones["{bpy.utils.escape_identifier(pose_bone.name)}"].{channel}'
+    for index in range(values.shape[1]):
+        curve = bag.fcurves.new(path, index=index, group_name=pose_bone.name)
+        curve.keyframe_points.add(len(frames))
+        curve.keyframe_points.foreach_set("co", np.column_stack((frames, values[:, index])).ravel())
+        curve.keyframe_points.foreach_set("interpolation", np.full(len(frames), _LINEAR, dtype=np.int32))
+        curve.update()
 
 
-def _channelbag(animation: bpy.types.AnimData) -> Any:
-    """The active action's channels for this ID (Blender's layered actions), if any."""
-    from bpy_extras import anim_utils
-
-    if animation.action is None or animation.action_slot is None:
-        return None
-    return anim_utils.action_get_channelbag_for_slot(animation.action, animation.action_slot)
-
-
-def _bake(armature_obj: bpy.types.Object, keys: Sequence[tuple[float, str, Quaternion]], joints: set[str]) -> str:
+def _bake(armature_obj: bpy.types.Object, chains: _Chains, rotations: Array, frames: Array) -> str:
     """Key the spring joints' rotations into a new active action ``SpringBake``: a copy of the
     current action without the joints' rotation curves, so the body animation stays. On failure
     the armature's animation and pose are as before."""
     pose = armature_obj.pose
     assert pose is not None
+    joints = [j for chain in chains.joints for j in chain]
     created = armature_obj.animation_data is None
     animation = armature_obj.animation_data or armature_obj.animation_data_create()
     assert animation is not None
-    source = animation.action
+    source, source_slot = animation.action, animation.action_slot
     saved: dict[str, tuple[Quaternion, Any, list[float]]] = {}
     for j in joints:
         axis_angle = [0.0] * 4
@@ -710,16 +636,20 @@ def _bake(armature_obj: bpy.types.Object, keys: Sequence[tuple[float, str, Quate
     try:
         action.name = "SpringBake"
         animation.action = action
-        bag = _channelbag(animation)
-        if bag is not None:  # An earlier bake's keys would mix in.
-            paths = {f'pose.bones["{bpy.utils.escape_identifier(j)}"].{channel}' for j in joints
-                     for channel in ("rotation_quaternion", "rotation_euler", "rotation_axis_angle")}
-            for curve in [c for c in bag.fcurves if c.data_path in paths]:
-                bag.fcurves.remove(curve)
-        for frame, joint, q in keys:
-            _key_rotation(pose.bones[joint], q, frame)
+        if animation.action_slot is None:
+            animation.action_slot = action.slots.new(id_type='OBJECT', name=armature_obj.name)
+        bag = _pose.channelbag(action, animation.action_slot, create=True)
+        # An earlier bake's keys would mix in.
+        paths = {f'pose.bones["{bpy.utils.escape_identifier(j)}"].{channel}' for j in joints
+                 for channel in ("rotation_quaternion", "rotation_euler", "rotation_axis_angle")}
+        for curve in [c for c in bag.fcurves if c.data_path in paths]:
+            bag.fcurves.remove(curve)
+        for i, joint in enumerate(joints):
+            _key_rotation(pose.bones[joint], bag, rotations[:, i], frames)
     except Exception:
         animation.action = source
+        if source is not None and source_slot is not None:
+            animation.action_slot = source_slot
         bpy.data.actions.remove(action)
         if created:
             armature_obj.animation_data_clear()
@@ -728,6 +658,31 @@ def _bake(armature_obj: bpy.types.Object, keys: Sequence[tuple[float, str, Quate
             pose.bones[j].rotation_axis_angle.foreach_set(axis_angle)
         raise
     return action.name
+
+
+def _body_motion(armature_obj: bpy.types.Object, chains: _Chains, capsules: Sequence[Capsule],
+                 times: Sequence[float]) -> tuple[Array, Array]:
+    """The body sampled at ``times``: the matrix each chain hangs from (steps, chains, 4, 4) and the
+    colliders (steps, capsules, 7: head, tail and radius), in armature space."""
+    scene, pose = bpy.context.scene, armature_obj.pose
+    assert pose is not None
+    row = {bone.name: i for i, bone in enumerate(pose.bones)}
+    matrices = np.zeros((len(pose.bones), 4, 4), dtype=np.float32)
+    parent_rows = np.array([row[p] if p is not None else -1 for p in chains.parents], dtype=np.int64)
+    capsule_rows = np.array([row[c.bone] for c in capsules], dtype=np.int64)
+    ends = np.array([[(*c.head, 1.0), (*c.tail, 1.0)] for c in capsules], dtype=np.float64).reshape(-1, 2, 4)
+    parents = np.zeros((len(times), len(parent_rows), 4, 4), dtype=np.float64)
+    colliders = np.zeros((len(times), len(capsules), 7), dtype=np.float64)
+    colliders[:, :, 6] = [c.radius for c in capsules]
+    for step, frame in enumerate(times):
+        at = math.floor(frame + 1e-6)
+        scene.frame_set(at, subframe=max(frame - at, 0.0))
+        pose.bones.foreach_get("matrix", matrices.ravel())
+        placed = matrices.transpose(0, 2, 1).astype(np.float64)  # Stored column by column.
+        parents[step] = np.where((parent_rows >= 0)[:, None, None], placed[parent_rows], np.eye(4))
+        if capsules:
+            colliders[step, :, :6] = np.einsum("cij,cej->cei", placed[capsule_rows], ends)[:, :, :3].reshape(-1, 6)
+    return parents, colliders
 
 
 @returns("max_penetration", "max_angle_from_rest", "tips", "action")
@@ -778,41 +733,29 @@ def simulate_springs(
         raise ValueError(f"wind must be a finite 3D vector, not {tuple(wind)}")
     capsules = _capsules(armature_obj)
     _check_collider_bones(armature_obj, capsules)
-    chains = [_Chain(armature_obj, s) for s in springs]
+    chains = _Chains(armature_obj, springs)
     if armature_obj.pose is None:
         bpy.context.view_layer.update()
-    pose = armature_obj.pose
-    if pose is None:
+    if armature_obj.pose is None:
         raise ValueError(f"{armature_obj.name!r} has no pose (is it in the view layer?)")
 
     start, subframe = scene.frame_current, scene.frame_subframe
     dt = 1.0 / rate
     to_armature = _rotation(armature_obj.matrix_world.to_3x3()).inverted()
-    external = np.array((to_armature @ Vector(wind_vector.tolist())).to_tuple()) * dt
-    penetration = angle = 0.0
-    keys: list[tuple[float, str, Quaternion]] = []
+    external = (to_armature @ Vector(wind_vector.tolist())) * dt
+    times = [start + f * scene_fps / rate for f in range(frames)]
     try:
-        for f in range(frames):
-            frame = start + f * scene_fps / rate
-            at = math.floor(frame + 1e-6)
-            scene.frame_set(at, subframe=max(frame - at, 0.0))
-            colliders = []
-            for c in capsules:
-                m = np.array(pose.bones[c.bone].matrix)
-                colliders.append((_point(m, c.head), _point(m, c.tail), c.radius))
-            for chain in chains:
-                deepest, widest, local = chain.step(pose, dt, external, colliders)
-                penetration, angle = max(penetration, deepest), max(angle, widest)
-                keys += [(frame, joint, q) for joint, q in zip(chain.joints, local, strict=False)]
+        # Springs never move the body, so it is sampled through every step first.
+        parents, colliders = _body_motion(armature_obj, chains, capsules, times)
     finally:
         scene.frame_set(start, subframe=subframe)
+    rotations, ends, penetration, angle = chains.simulate(parents, colliders, _pose.xyz(external), frames=frames, dt=dt)
 
     to_world = armature_obj.matrix_world
-    tips = {s["name"]: list((to_world @ Vector(chain.current[-1].tolist())).to_tuple())
-            for s, chain in zip(springs, chains, strict=True)}
+    tips = {s["name"]: list((to_world @ Vector(end)).to_tuple()) for s, end in zip(springs, ends.tolist(), strict=True)}
     action_name = None
     if bake:
-        action_name = _bake(armature_obj, keys, {j for chain in chains for j in chain.joints[:-1]})
+        action_name = _bake(armature_obj, chains, rotations, np.array(times))
         scene.frame_set(start, subframe=subframe)
     return {"max_penetration": max(penetration, 0.0), "max_angle_from_rest": math.degrees(angle), "tips": tips,
             "action": action_name}

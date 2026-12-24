@@ -44,6 +44,7 @@ import numpy.typing as npt
 from mathutils.bvhtree import BVHTree
 
 from ._images import data_image, keep
+from ._links import components
 from ._numbers import finite, number, shown, whole
 from ._outline import outline_off
 from ._result import returns
@@ -751,28 +752,12 @@ def check(hair_obj: bpy.types.Object, head_obj: bpy.types.Object, *, min_offset:
     depth = limit - head.signed_distance(co)
     bad = depth > 0.0
     if strand is None:
-        strand = _pieces(len(co), edges)
+        strand = components(len(co), edges)
     return {
         "penetrating_vertices": int(bad.sum()),
         "worst_depth": round(float(depth[bad].max()), 6) if bad.any() else 0.0,
         "strands_affected": len(set(strand[bad].tolist())),
     }
-
-
-def _pieces(count: int, edges: npt.NDArray[np.int32]) -> npt.NDArray[np.int32]:
-    root = np.arange(count)
-
-    def find(v: int) -> int:
-        while root[v] != v:
-            root[v] = root[root[v]]
-            v = int(root[v])
-        return v
-
-    for a, b in edges.tolist():
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            root[max(ra, rb)] = min(ra, rb)
-    return np.array([find(v) for v in range(count)], dtype=np.int32)
 
 
 def chains(hair_obj: bpy.types.Object, armature_obj: bpy.types.Object, parent: str, *, bones_per_chain: int = 4,

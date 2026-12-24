@@ -12,7 +12,6 @@ Secondary chains for hair, cloth strips and tails: bone chains along curves
 
 from __future__ import annotations
 
-import heapq
 import itertools
 from collections.abc import Sequence
 
@@ -21,6 +20,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector, geometry
 
+from .._links import by_label, components, shortest
 from ..skin import attach
 from .builder import add_chain
 
@@ -111,38 +111,6 @@ def chains_from_curves(
             for name, line in zip(prefixes, clean, strict=True)]
 
 
-def _islands(count: int, edges: npt.NDArray[np.int32]) -> list[npt.NDArray[np.int64]]:
-    root = np.arange(count)
-
-    def find(v: int) -> int:
-        while root[v] != v:
-            root[v] = root[root[v]]
-            v = int(root[v])
-        return v
-
-    for a, b in edges.tolist():
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            root[max(ra, rb)] = min(ra, rb)
-    labels = np.array([find(v) for v in range(count)])
-    return [np.flatnonzero(labels == label) for label in np.unique(labels)]
-
-
-def _geodesic(source: int, co: Array, neighbours: dict[int, list[int]]) -> dict[int, float]:
-    dist = {source: 0.0}
-    heap = [(0.0, source)]
-    while heap:
-        d, v = heapq.heappop(heap)
-        if d > dist[v]:
-            continue
-        for n in neighbours[v]:
-            nd = d + float(np.linalg.norm(co[n] - co[v]))
-            if nd < dist.get(n, np.inf):
-                dist[n] = nd
-                heapq.heappush(heap, (nd, n))
-    return dist
-
-
 def chains_from_strips(
     armature_obj: bpy.types.Object,
     mesh_obj: bpy.types.Object,
@@ -206,25 +174,22 @@ def chains_from_strips(
     edges = np.zeros(len(mesh.edges) * 2, dtype=np.int32)
     mesh.edges.foreach_get("vertices", edges)
     edges = edges.reshape(-1, 2)
-    islands = [i for i in _islands(count, edges) if len(i) >= island_min_verts]
+    islands = [i for i in by_label(components(count, edges)) if len(i) >= island_min_verts]
     if not islands:
         raise ValueError(f"{mesh_obj.name!r} has no island of at least {island_min_verts} vertices")
     prefixes = _check_names(armature_obj, prefix, len(islands), bones_per_chain)
 
-    neighbours: dict[int, list[int]] = {v: [] for v in range(count)}
-    for a, b in edges.tolist():
-        neighbours[a].append(b)
-        neighbours[b].append(a)
+    # Each vertex's distance from its island's root (or its attribute): the roots searched from all
+    # at once, since no edge leads from one island to another.
+    along = values
+    if along is None:
+        assert hint is not None
+        roots = [int(island[np.argmin(np.linalg.norm(co[island] - hint, axis=1))]) for island in islands]
+        along = shortest(count, edges, np.linalg.norm(co[edges[:, 1]] - co[edges[:, 0]], axis=1), roots)[0]
     plans: list[tuple[npt.NDArray[np.int64], Array, list[Vector]]] = []
     steps = max(2 * bones_per_chain, 4)
     for island in islands:
-        if values is not None:
-            d = values[island] - values[island].min()
-        else:
-            assert hint is not None
-            root = int(island[np.argmin(np.linalg.norm(co[island] - hint, axis=1))])
-            dist = _geodesic(root, co, neighbours)
-            d = np.array([dist[int(v)] for v in island])
+        d = along[island] - along[island].min()
         if d.max() <= 1e-9:
             raise ValueError(f"an island of {mesh_obj.name!r} has no length")
         t = d / d.max()

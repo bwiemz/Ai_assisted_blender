@@ -18,6 +18,7 @@ set(SRC
   agent_checkpoint.cc
   agent_dense.cc
   agent_distance.cc
+  agent_graph.cc
   agent_mesh_health.cc
   agent_mesh_maps.cc
   agent_py_module.cc
@@ -26,6 +27,7 @@ set(SRC
   agent_remesh.cc
   agent_sculpt.cc
   agent_sculpt_index.cc
+  agent_spring.cc
   agent_uv_raster.cc
   agent_voxel.cc
   agent_voxel_bind.cc
@@ -68,6 +70,10 @@ if(WITH_QUADRIFLOW)
     bf_intern_quadriflow
   )
   add_definitions(-DWITH_QUADRIFLOW)
+endif()
+
+if(WITH_UV_SLIM)
+  add_definitions(-DWITH_UV_SLIM)
 endif()
 
 blender_add_lib(bf_python_agent "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")

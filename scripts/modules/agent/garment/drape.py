@@ -31,6 +31,7 @@ import numpy.typing as npt
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+from .._links import components
 from .._numbers import finite, shown
 from .._result import returns
 from ..schema import suggest
@@ -473,19 +474,7 @@ def weld_seams(garment: bpy.types.Object) -> int:
     """
     mesh = _mesh(garment, "garment")
     pairs = seam_pairs(garment)
-    parent = np.arange(len(mesh.vertices))
-
-    def find(v: int) -> int:
-        while parent[v] != v:
-            parent[v] = parent[parent[v]]
-            v = int(parent[v])
-        return v
-
-    for va, vb in pairs:
-        ra, rb = find(int(va)), find(int(vb))
-        if ra != rb:
-            parent[max(ra, rb)] = min(ra, rb)
-    roots = np.array([find(v) for v in range(len(parent))])
+    roots = components(len(mesh.vertices), pairs)
     bm = bmesh.new()
     try:
         bm.from_mesh(mesh)

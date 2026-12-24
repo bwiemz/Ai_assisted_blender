@@ -17,6 +17,9 @@
 #include <Eigen/Sparse>
 #include <Eigen/SparseCholesky>
 
+#include "BLI_index_range.hh"
+#include "BLI_task.hh"
+
 namespace slim {
 
 using namespace Eigen;
@@ -142,16 +145,22 @@ void MatrixTransfer::parametrize_live(MatrixTransferChart &chart,
 
 void MatrixTransfer::parametrize()
 {
-  for (MatrixTransferChart &chart : charts) {
-    setup_slim_data(chart);
+  /* The charts share nothing, so they are solved at the same time, each on one task: their sizes
+   * differ too much to group them. */
+  blender::threading::parallel_for(
+      blender::IndexRange(charts.size()), 1, [&](const blender::IndexRange range) {
+        for (const int64_t i : range) {
+          MatrixTransferChart &chart = charts[i];
+          setup_slim_data(chart);
 
-    chart.try_slim_solve(n_iterations);
+          chart.try_slim_solve(n_iterations);
 
-    correct_map_surface_area_if_necessary(*chart.data);
-    transfer_uvs_back_to_native_part(chart, chart.data->V_o);
+          correct_map_surface_area_if_necessary(*chart.data);
+          transfer_uvs_back_to_native_part(chart, chart.data->V_o);
 
-    chart.free_slim_data();
-  }
+          chart.free_slim_data();
+        }
+      });
 }
 
 }  // namespace slim

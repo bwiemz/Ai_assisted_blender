@@ -31,9 +31,9 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector
 
+from ._links import components as _components
 from ._numbers import as_float, finite, number, real, shown
 from ._result import returns
-from ._seams import components as _components
 from .checkpoint import RolledBack, transaction
 from .export import EXPORT_SETTINGS, TARGETS, to_engine
 from .export.layout import _write  # pyright: ignore[reportPrivateUsage] (its all-or-nothing writes)
@@ -149,7 +149,7 @@ def _loose(obj: bpy.types.Object) -> list[_Part]:
     edges = np.zeros(len(mesh.edges) * 2, dtype=np.int64)
     mesh.edges.foreach_get("vertices", edges)
     edges = edges.reshape(-1, 2)
-    labels = _components(len(co), edges[:, 0], edges[:, 1])  # each part's first vertex
+    labels = _components(len(co), edges)  # each part's first vertex
     order = np.argsort(labels, kind="stable")  # each part's vertices together, in index order
     ranked = labels[order]
     starts = np.flatnonzero(np.concatenate(([True], ranked[1:] != ranked[:-1])))
@@ -636,7 +636,7 @@ def _volume(obj: bpy.types.Object) -> tuple[float, Floats]:
     if not len(tris):
         return 0.0, co.mean(axis=0) if len(co) else world[:3, 3]
     tris = tris.reshape(-1, 3)
-    labels = _components(len(co), np.concatenate((tris[:, 0], tris[:, 1])), np.concatenate((tris[:, 1], tris[:, 2])))
+    labels = _components(len(co), np.concatenate((tris[:, :2], tris[:, 1:])))
     _, piece = np.unique(labels, return_inverse=True)
     count = int(piece.max()) + 1
     middles = np.column_stack([np.bincount(piece, weights=co[:, k], minlength=count) for k in range(3)])

@@ -744,11 +744,11 @@ def _centres(mesh_graph: Graph) -> npt.NDArray[np.float64]:
 
 def _loose(mesh_graph: Graph) -> Ints:
     """Each face's loose piece: faces joined through shared vertices."""
-    from ._seams import components
+    from ._links import components
 
     faces = len(mesh_graph.starts)
-    roots = components(faces + len(mesh_graph.positions), mesh_graph.face_of.astype(np.int64),
-                        faces + mesh_graph.corner_verts.astype(np.int64))
+    roots = components(faces + len(mesh_graph.positions),
+                       np.column_stack((mesh_graph.face_of, faces + mesh_graph.corner_verts)))
     return np.unique(roots[:faces], return_inverse=True)[1].ravel().astype(np.int64)
 
 

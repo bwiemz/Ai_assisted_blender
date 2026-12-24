@@ -7,7 +7,8 @@
 """
 The algorithm behind ``agent.uv.auto_seams``: a mesh's edge graph in world space, how visible each
 edge is, cut graphs that make every chart a disc (tree-cotree), ways to split an island in two,
-and unwrapping a world-space copy of the mesh (all of it, or some faces to try a cut).
+and unwrapping a world-space copy of the mesh, or one island cut in several ways to compare them.
+The searches along edges and the solves run in ``_agent``.
 
 Lengths and angles are world-space, so an object's scale changes nothing but the result's size.
 """
@@ -18,6 +19,7 @@ __all__ = (
     "FULL_ITERATIONS",
     "QUICK_ITERATIONS",
     "Graph",
+    "Part",
     "Unwrapper",
     "charts",
     "cut_to_discs",
@@ -25,15 +27,17 @@ __all__ = (
     "edge_visibility",
     "folded",
     "graph",
+    "island_p95",
     "lengthen",
     "mend",
+    "part",
     "prune_slits",
     "split_candidates",
+    "standing",
     "stretch",
-    "worst_stretch",
+    "unwrap_trials",
 )
 
-import heapq
 import math
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
@@ -47,6 +51,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Matrix, Vector
 
+from ._links import by_label, joined, shortest
 from ._stats import summary, weighted_percentiles
 from ._surface import world_matrix
 from .snapshot import _flatten, _look  # pyright: ignore[reportPrivateUsage]
@@ -171,6 +176,54 @@ def graph(obj: bpy.types.Object) -> Graph:
                  length * 0.5, materials.astype(np.int64), tri_corners.reshape(-1, 3).astype(np.int64))
 
 
+@dataclass
+class Part:
+    """Some faces of a graph as a graph of their own, and where its items are in the whole one."""
+
+    graph: Graph
+    faces: Ints
+    edges: Ints
+    corners: Ints
+
+
+def part(mesh_graph: Graph, faces: Ints) -> Part:
+    """
+    ``faces`` (ascending) of ``mesh_graph`` alone: an edge to a face outside is a border here, and
+    vertices, edges and corners keep their order, so ties break the same way in both.
+    """
+    local_face = np.full(len(mesh_graph.starts), -1, dtype=np.int64)
+    local_face[faces] = np.arange(len(faces))
+    corners = np.flatnonzero(local_face[mesh_graph.face_of] >= 0)
+    counts = mesh_graph.counts[faces]
+    used = np.zeros(len(mesh_graph.positions), dtype=np.bool_)
+    used[mesh_graph.corner_verts[corners]] = True
+    verts = np.flatnonzero(used)
+    used = np.zeros(len(mesh_graph.edges), dtype=np.bool_)
+    used[mesh_graph.corner_edges[corners]] = True
+    edges = np.flatnonzero(used)
+    local_vert = np.zeros(len(mesh_graph.positions), dtype=np.int64)
+    local_vert[verts] = np.arange(len(verts))
+    local_edge = np.zeros(len(mesh_graph.edges), dtype=np.int64)
+    local_edge[edges] = np.arange(len(edges))
+    local_corner = np.zeros(len(mesh_graph.corner_verts), dtype=np.int64)
+    local_corner[corners] = np.arange(len(corners))
+
+    beside = mesh_graph.edge_faces[edges]
+    edge_faces = np.where(beside >= 0, local_face[np.maximum(beside, 0)], -1)
+    swap = edge_faces[:, 0] < 0
+    edge_faces[swap] = edge_faces[swap][:, ::-1]
+    # An edge of three or more faces stays one, however many of them are here: always a border.
+    face_count = np.where(mesh_graph.face_count[edges] > 2, mesh_graph.face_count[edges],
+                          (edge_faces >= 0).sum(axis=1))
+    tris = mesh_graph.tris[local_face[mesh_graph.face_of[mesh_graph.tris[:, 0]]] >= 0]
+    return Part(Graph(mesh_graph.positions[verts], local_vert[mesh_graph.edges[edges]], mesh_graph.lengths[edges],
+                      local_vert[mesh_graph.corner_verts[corners]], local_edge[mesh_graph.corner_edges[corners]],
+                      np.cumsum(counts) - counts, counts, local_face[mesh_graph.face_of[corners]], edge_faces, face_count,
+                      mesh_graph.normals[faces], mesh_graph.areas[faces], mesh_graph.materials[faces],
+                      local_corner[tris]),
+                faces, edges, corners)
+
+
 # ---------------------------------------------------------------------------------------------
 # Visibility
 
@@ -240,67 +293,12 @@ def _visibility(mesh: bpy.types.Mesh, to_world: Matrix, mesh_graph: Graph, direc
 # Paths and cut graphs
 
 
-def _adjacency(mesh_graph: Graph, allowed: Bools) -> list[list[tuple[int, int]]]:
-    """Vertex -> [(neighbour, edge)] over the ``allowed`` edges."""
-    adjacency: list[list[tuple[int, int]]] = [[] for _ in range(len(mesh_graph.positions))]
-    for edge, (a, b) in zip(np.flatnonzero(allowed).tolist(), mesh_graph.edges[allowed].tolist(), strict=True):
-        adjacency[a].append((b, edge))
-        adjacency[b].append((a, edge))
-    for links in adjacency:
-        links.sort()  # ties go by vertex index, not edge order (which can differ for the same mesh)
-    return adjacency
-
-
-def _shortest(adjacency: list[list[tuple[int, int]]], weights: list[float], sources: list[int]
-              ) -> tuple[list[float], list[int]]:
-    """Dijkstra from ``sources``: per vertex its distance and the edge to its parent (-1 for none)."""
-    dist = [math.inf] * len(adjacency)
-    parent = [-1] * len(adjacency)
-    heap: list[tuple[float, int]] = []
-    for source in sources:
-        dist[source] = 0.0
-        heap.append((0.0, source))
-    heapq.heapify(heap)
-    while heap:
-        d, vertex = heapq.heappop(heap)
-        if d > dist[vertex]:
-            continue
-        for neighbour, edge in adjacency[vertex]:
-            candidate = d + weights[edge]
-            if candidate < dist[neighbour]:
-                dist[neighbour] = candidate
-                parent[neighbour] = edge
-                heapq.heappush(heap, (candidate, neighbour))
-    return dist, parent
-
-
-def _trace(mesh_graph: Graph, parent: list[int], vertex: int, into: Bools) -> None:
+def _trace(mesh_graph: Graph, parent: Ints, vertex: int, into: Bools) -> None:
     """Mark the parent edges from ``vertex`` back to its source in ``into``, stopping at marked ones."""
-    while (edge := parent[vertex]) >= 0 and not into[edge]:
+    while (edge := int(parent[vertex])) >= 0 and not into[edge]:
         into[edge] = True
         a, b = int(mesh_graph.edges[edge, 0]), int(mesh_graph.edges[edge, 1])
         vertex = a if b == vertex else b
-
-
-class _Sets:
-    """Union-find."""
-
-    def __init__(self, count: int) -> None:
-        self.parent: list[int] = list(range(count))
-
-    def root(self, i: int) -> int:
-        parent = self.parent
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    def join(self, a: int, b: int) -> bool:
-        ra, rb = self.root(a), self.root(b)
-        if ra == rb:
-            return False
-        self.parent[ra] = rb
-        return True
 
 
 def _cut_vertices(mesh_graph: Graph, seams: Bools) -> Bools:
@@ -354,54 +352,45 @@ def cut_to_discs(mesh_graph: Graph, seams: Bools, weights: Floats) -> Bools:
     greedy loops, Eppstein's tree-cotree).
     """
     seams = seams | (mesh_graph.face_count > 2)
-    weight_list = weights.tolist()
-    length_list = mesh_graph.lengths.tolist()
+    verts, faces = len(mesh_graph.positions), len(mesh_graph.starts)
     interior = mesh_graph.interior(seams)
     # A lone seam edge, touching no other cut, opens a slit of two sides that Blender's unwrap
     # cannot lay out: a chart cut only by such edges is closed.
-    cut_degree = np.bincount(mesh_graph.edges[seams | (mesh_graph.face_count != 2)].ravel(),
-                             minlength=len(mesh_graph.positions))
+    cut_degree = np.bincount(mesh_graph.edges[seams | (mesh_graph.face_count != 2)].ravel(), minlength=verts)
     lone = seams & (mesh_graph.face_count == 2) & (cut_degree[mesh_graph.edges].max(axis=1) == 1)
     on_cut = _cut_vertices(mesh_graph, seams & ~lone)
 
-    faces = len(mesh_graph.starts)
-    charts = _Sets(faces)
-    for f0, f1 in mesh_graph.edge_faces[interior].tolist():
-        _ = charts.join(f0, f1)
-    chart_of = np.array([charts.root(f) for f in range(faces)], dtype=np.int64)
+    chart_of, _links = joined(faces, mesh_graph.edge_faces[interior])
+    corner_chart = chart_of[mesh_graph.face_of]
     bounded = np.zeros(faces, dtype=np.bool_)
-    np.logical_or.at(bounded, chart_of[mesh_graph.face_of], on_cut[mesh_graph.corner_verts])
+    bounded[corner_chart[on_cut[mesh_graph.corner_verts]]] = True
     closed = [int(c) for c in np.unique(chart_of) if not bounded[c]]
     if closed:
-        adjacency = _adjacency(mesh_graph, interior)
         for chart in closed:
-            verts = np.unique(mesh_graph.corner_verts[chart_of[mesh_graph.face_of] == chart]).tolist()
+            among = np.unique(mesh_graph.corner_verts[corner_chart == chart])
             # The two most distant vertices by length (by weight, the most visible would be), then
             # the cheapest path between them.
-            dist, _parent = _shortest(adjacency, length_list, [verts[0]])
-            far = _furthest(dist, verts)
-            dist, _parent = _shortest(adjacency, length_list, [far])
-            other = _furthest(dist, verts)
-            _dist, parent = _shortest(adjacency, weight_list, [far])
+            dist, _parent = shortest(verts, mesh_graph.edges, mesh_graph.lengths, among[:1], allowed=interior)
+            far = _furthest(dist, among)
+            dist, _parent = shortest(verts, mesh_graph.edges, mesh_graph.lengths, [far], allowed=interior)
+            other = _furthest(dist, among)
+            _dist, parent = shortest(verts, mesh_graph.edges, weights, [far], allowed=interior, goal=other)
             _trace(mesh_graph, parent, other, seams)
         interior = mesh_graph.interior(seams)
     on_cut = _cut_vertices(mesh_graph, seams)
 
-    adjacency = _adjacency(mesh_graph, interior)
-    dist, parent = _shortest(adjacency, weight_list, np.flatnonzero(on_cut).tolist())
+    dist, parent = shortest(verts, mesh_graph.edges, weights, np.flatnonzero(on_cut), allowed=interior)
     tree = np.zeros(len(mesh_graph.edges), dtype=np.bool_)
-    tree[[edge for edge in parent if edge >= 0]] = True
+    tree[parent[parent >= 0]] = True
     candidates = np.flatnonzero(interior & ~tree)
-    distance = np.array([d if math.isfinite(d) else 1e30 for d in dist])
+    distance = np.where(np.isfinite(dist), dist, 1e30)
     loop = distance[mesh_graph.edges[candidates, 0]] + distance[mesh_graph.edges[candidates, 1]] + weights[candidates]
-    cotree = _Sets(faces)
-    marked = np.zeros(len(mesh_graph.edges), dtype=np.bool_)
     low = mesh_graph.edges[candidates].min(axis=1)
     high = mesh_graph.edges[candidates].max(axis=1)
-    for edge in candidates[np.lexsort((high, low, -loop))].tolist():
-        f0, f1 = int(mesh_graph.edge_faces[edge, 0]), int(mesh_graph.edge_faces[edge, 1])
-        if cotree.join(f0, f1):
-            continue
+    candidates = candidates[np.lexsort((high, low, -loop))]
+    _labels, in_cotree = joined(faces, mesh_graph.edge_faces[candidates])
+    marked = np.zeros(len(mesh_graph.edges), dtype=np.bool_)
+    for edge in candidates[~in_cotree].tolist():
         marked[edge] = True  # closes a loop: cut it and its tree paths to the root
         for vertex in mesh_graph.edges[edge].tolist():
             _trace(mesh_graph, parent, vertex, marked)
@@ -415,8 +404,10 @@ _BANDS = (0.1, 0.2, 0.4)
 _SHARES = (50.0, 25.0, 75.0)
 
 
-def _furthest(dist: list[float], among: Sequence[int]) -> int:
-    return max(among, key=lambda v: (dist[v] if math.isfinite(dist[v]) else -1.0, -v))
+def _furthest(dist: Floats, among: Ints) -> int:
+    """The one of ``among`` with the largest finite distance; the lowest index of equals."""
+    reached = np.where(np.isfinite(dist[among]), dist[among], -1.0)
+    return int(among[reached == reached.max()].min())
 
 
 @dataclass
@@ -430,41 +421,37 @@ class _Surface:
     uses: Ints  # sides: faces using it (1 on the boundary)
     side_edge: Ints  # sides -> mesh edge
     side_faces: Ints  # sides x 2: island faces (-1 for none)
-    every: list[list[tuple[int, int]]]  # point -> [(point, side)] over all sides
-    inner: list[list[tuple[int, int]]]  # the same over sides inside
-    lengths: list[float]  # sides
+    lengths: Floats  # sides
     rim: Bools  # points on the boundary
     ends: Bools  # boundary points a cut can start from (with a side inside)
+
+    def reach(self, sources: Ints | Sequence[int], *, inside: bool = False) -> Floats:
+        """Each point's distance from the nearest source over all sides, or those ``inside`` alone."""
+        return shortest(len(self.rim), self.sides, self.lengths, sources, allowed=self.uses == 2 if inside else None)[0]
 
 
 def _surface(mesh_graph: Graph, seams: Bools, faces: Ints) -> _Surface:
     counts = mesh_graph.counts[faces]
-    corner_ranges = [np.arange(start, start + count, dtype=np.int64)
-                     for start, count in zip(mesh_graph.starts[faces].tolist(), counts.tolist(), strict=True)]
-    corners = np.concatenate(corner_ranges)
-    following = np.concatenate([np.roll(r, -1) for r in corner_ranges])
+    total = int(counts.sum())
+    first = np.cumsum(counts) - counts
     local_face = np.repeat(np.arange(len(faces), dtype=np.int64), counts)
-    place = {int(c): i for i, c in enumerate(corners.tolist())}
+    corners = np.repeat(mesh_graph.starts[faces] - first, counts) + np.arange(total)
+    following = np.arange(total) + 1
+    following[first + counts - 1] = first
+    verts, edges = mesh_graph.corner_verts[corners], mesh_graph.corner_edges[corners]
     # Corners at one vertex are one point where an uncut edge inside the island joins their faces.
-    at = {(int(f), int(v)): place[int(c)]
-          for f, v, c in zip(mesh_graph.face_of[corners].tolist(), mesh_graph.corner_verts[corners].tolist(),
-                             corners.tolist(), strict=True)}
-    member = np.zeros(len(mesh_graph.starts), dtype=np.bool_)
-    member[faces] = True
-    joined = mesh_graph.interior(seams) & member[np.maximum(mesh_graph.edge_faces[:, 0], 0)] & \
-        member[np.maximum(mesh_graph.edge_faces[:, 1], 0)]
-    groups = _Sets(len(corners))
-    for (f0, f1), (v0, v1) in zip(mesh_graph.edge_faces[joined].tolist(), mesh_graph.edges[joined].tolist(),
-                                  strict=True):
-        _ = groups.join(at[f0, v0], at[f1, v0])
-        _ = groups.join(at[f0, v1], at[f1, v1])
-    _roots, point_of = np.unique([groups.root(i) for i in range(len(corners))], return_inverse=True)
-    point_of = point_of.ravel().astype(np.int64)
+    order = np.argsort(edges, kind="stable")
+    both = mesh_graph.interior(seams)[edges[order[1:]]] & (edges[order[1:]] == edges[order[:-1]])
+    c0, c1 = order[:-1][both], order[1:][both]
+    same_way = verts[c0] == verts[c1]
+    n0, n1 = following[c0], following[c1]
+    groups, _links = joined(total, np.concatenate((np.column_stack((c0, np.where(same_way, c1, n1))),
+                                                    np.column_stack((n0, np.where(same_way, n1, c1))))))
+    point_of = np.unique(groups, return_inverse=True)[1].ravel().astype(np.int64)
     # Number the points by vertex, then by their first face (faces in order of their sorted vertices):
     # ties then break the same way however the mesh orders its faces and corners.
-    verts = mesh_graph.corner_verts[corners].astype(np.int64)
     face_verts = np.full((len(faces), int(counts.max())), -1, dtype=np.int64)
-    face_verts[local_face, np.arange(len(corners)) - np.repeat(np.cumsum(counts) - counts, counts)] = verts
+    face_verts[local_face, np.arange(total) - np.repeat(first, counts)] = verts
     face_verts.sort(axis=1)
     face_rank = np.empty(len(faces), dtype=np.int64)
     face_rank[np.lexsort(face_verts.T[::-1])] = np.arange(len(faces))
@@ -476,43 +463,35 @@ def _surface(mesh_graph: Graph, seams: Bools, faces: Ints) -> _Surface:
     renumber = np.empty(points, dtype=np.int64)
     renumber[np.lexsort((point_face, point_vertex))] = np.arange(points)
     point_of = renumber[point_of]
-    ends = np.column_stack((point_of, point_of[[place[int(c)] for c in following.tolist()]]))
-    ends.sort(axis=1)
-    sides, side_of, uses = np.unique(ends, axis=0, return_inverse=True, return_counts=True)
+    ends = np.column_stack((point_of, point_of[following]))
+    keys, side_of, uses = np.unique(ends.min(axis=1) * points + ends.max(axis=1), return_inverse=True, return_counts=True)
+    sides = np.column_stack((keys // points, keys % points))
     side_of = side_of.ravel()
     side_edge = np.zeros(len(sides), dtype=np.int64)
-    side_edge[side_of] = mesh_graph.corner_edges[corners]
+    side_edge[side_of] = edges
     order = np.argsort(side_of, kind="stable")
-    first_use = np.searchsorted(side_of[order], np.arange(len(sides)))
+    first_use = np.cumsum(uses) - uses
     side_faces = np.full((len(sides), 2), -1, dtype=np.int64)
     side_faces[:, 0] = local_face[order[first_use]]
     two = uses == 2
     side_faces[two, 1] = local_face[order[first_use[two] + 1]]
-    every: list[list[tuple[int, int]]] = [[] for _ in range(points)]
-    inner: list[list[tuple[int, int]]] = [[] for _ in range(points)]
-    for side, (a, b) in enumerate(sides.tolist()):
-        every[a].append((b, side))
-        every[b].append((a, side))
-        if uses[side] == 2:
-            inner[a].append((b, side))
-            inner[b].append((a, side))
     rim = np.zeros(points, dtype=np.bool_)
     rim[sides[uses == 1].ravel()] = True
-    has_inner = np.array([len(links) > 0 for links in inner], dtype=np.bool_)
-    return _Surface(len(faces), local_face, point_of, sides, uses, side_edge, side_faces, every, inner,
-                    mesh_graph.lengths[side_edge].tolist(), rim, rim & has_inner)
+    has_inner = np.zeros(points, dtype=np.bool_)
+    has_inner[sides[two].ravel()] = True
+    return _Surface(len(faces), local_face, point_of, sides, uses, side_edge, side_faces, mesh_graph.lengths[side_edge],
+                    rim, rim & has_inner)
 
 
-def _route(surface: _Surface, start: int, goal: int, allowed: Bools, cost: list[float]) -> list[int] | None:
+def _route(surface: _Surface, start: int, goal: int, allowed: Bools, cost: Floats) -> list[int] | None:
     """The sides of the cheapest path over inner sides from ``goal`` back to ``start`` through ``allowed`` points."""
-    banded = [[(q, side) for q, side in links if allowed[q]] if allowed[p] else []
-              for p, links in enumerate(surface.inner)]
-    dist, parent = _shortest(banded, cost, [start])
+    dist, parent = shortest(len(surface.rim), surface.sides, cost, [start],
+                             allowed=(surface.uses == 2) & allowed[surface.sides].all(axis=1), goal=goal)
     if start == goal or not math.isfinite(dist[goal]):
         return None
     route: list[int] = []
     point = goal
-    while (side := parent[point]) >= 0:
+    while (side := int(parent[point])) >= 0:
         route.append(side)
         a, b = int(surface.sides[side, 0]), int(surface.sides[side, 1])
         point = a if b == point else b
@@ -523,10 +502,8 @@ def _smaller_piece(surface: _Surface, cut: list[int], face_areas: Floats) -> flo
     """The area of the smaller piece when ``cut`` (sides) parts the island in two, else 0."""
     keep = surface.uses == 2
     keep[cut] = False
-    sets = _Sets(surface.face_count)
-    for f0, f1 in surface.side_faces[keep].tolist():
-        _ = sets.join(f0, f1)
-    _roots, piece = np.unique([sets.root(f) for f in range(surface.face_count)], return_inverse=True)
+    labels, _links = joined(surface.face_count, surface.side_faces[keep])
+    _roots, piece = np.unique(labels, return_inverse=True)
     areas = np.bincount(piece.ravel(), weights=face_areas)
     return float(areas.min()) if len(areas) == 2 else 0.0
 
@@ -573,17 +550,17 @@ def _arcs(surface: _Surface, end_a: int, end_b: int) -> tuple[list[int], list[in
     return (arcs[0], arcs[1]) if arcs[0] and arcs[1] else None
 
 
-def _level_cut(mesh_graph: Graph, surface: _Surface, faces: Ints, dist_a: list[float], dist_b: list[float],
-               cost: list[float], share: float = 50.0) -> list[int] | None:
+def _level_cut(mesh_graph: Graph, surface: _Surface, faces: Ints, dist_a: Floats, dist_b: Floats,
+               cost: Floats, share: float = 50.0) -> list[int] | None:
     """
     Mesh edges parting the island where ``dist_a - dist_b`` crosses its area-weighted median
     (halves of equal area): the cheapest path within a band around that level between the two
     furthest boundary points it meets; where that touches the boundary on its way, the stretch
     between touches leaving the most even pieces. None when there is none.
     """
-    difference = np.array(dist_a) - np.array(dist_b)
-    if not np.isfinite(difference).all():
+    if not (np.isfinite(dist_a).all() and np.isfinite(dist_b).all()):
         return None
+    difference = dist_a - dist_b
     span = float(np.abs(difference).max())
     if span <= 0.0:
         return None
@@ -595,11 +572,12 @@ def _level_cut(mesh_graph: Graph, surface: _Surface, faces: Ints, dist_a: list[f
         (near_a[surface.side_faces[:, 0]] != near_a[np.maximum(surface.side_faces[:, 1], 0)])
     if not near_a.any() or near_a.all() or not level_cut.any():
         return None
-    crossing = [int(q) for q in np.unique(surface.sides[level_cut].ravel()).tolist() if surface.rim[q]]
+    crossing = np.unique(surface.sides[level_cut])
+    crossing = crossing[surface.rim[crossing]]
     if len(crossing) >= 2:
         # Where it meets the boundary more than twice (a ragged level), the two furthest apart.
-        start = _furthest(_shortest(surface.every, surface.lengths, [crossing[0]])[0], crossing)
-        goal = _furthest(_shortest(surface.every, surface.lengths, [start])[0], [q for q in crossing if q != start])
+        start = _furthest(surface.reach(crossing[:1]), crossing)
+        goal = _furthest(surface.reach([start]), crossing[crossing != start])
         off = np.abs(difference - level) / span
         for band in _BANDS:
             allowed = off <= band
@@ -626,27 +604,22 @@ def split_candidates(mesh_graph: Graph, seams: Bools, faces: Ints, weights: Floa
     if len(faces) < 2:
         return []
     surface = _surface(mesh_graph, seams, faces)
-    points = len(surface.every)
-    cost = weights[surface.side_edge].tolist()
+    points = np.arange(len(surface.rim))
+    cost = weights[surface.side_edge]
     found: list[list[int]] = []
-    ends = np.flatnonzero(surface.ends).tolist()
+    ends = np.flatnonzero(surface.ends)
     if len(ends) >= 2:
-        sweep = _shortest(surface.every, surface.lengths, [ends[0]])[0]
-        end_a = _furthest(sweep, ends)
-        from_a = _shortest(surface.every, surface.lengths, [end_a])[0]
-        end_b = _furthest(from_a, [e for e in ends if e != end_a])
+        end_a = _furthest(surface.reach(ends[:1]), ends)
+        end_b = _furthest(surface.reach([end_a]), ends[ends != end_a])
         arcs = _arcs(surface, end_a, end_b)
         if arcs is not None:
-            to_a = _shortest(surface.every, surface.lengths, arcs[0])[0]
-            to_b = _shortest(surface.every, surface.lengths, arcs[1])[0]
+            to_a, to_b = surface.reach(arcs[0]), surface.reach(arcs[1])
             for share in _SHARES:
                 along = _level_cut(mesh_graph, surface, faces, to_a, to_b, cost, share)
                 if along and along not in found:
                     found.append(along)
-    seed_a = _furthest(_shortest(surface.every, surface.lengths, [0])[0], range(points))
-    dist_a = _shortest(surface.every, surface.lengths, [seed_a])[0]
-    seed_b = _furthest(dist_a, range(points))
-    dist_b = _shortest(surface.every, surface.lengths, [seed_b])[0]
+    dist_a = surface.reach([_furthest(surface.reach([0]), points)])
+    dist_b = surface.reach([_furthest(dist_a, points)])
     for share in _SHARES:
         across = _level_cut(mesh_graph, surface, faces, dist_a, dist_b, cost, share)
         if across and across not in found:
@@ -665,37 +638,21 @@ def lengthen(mesh_graph: Graph, seams: Bools, faces: Ints, weights: Floats) -> l
     if len(faces) < 2:
         return None
     surface = _surface(mesh_graph, seams, faces)
-    starts = np.flatnonzero(surface.ends).tolist()
-    if not starts:
+    starts = np.flatnonzero(surface.ends)
+    if not len(starts):
         return None
-    reach = _shortest(surface.inner, surface.lengths, starts)[0]
-    tip = _furthest(reach, range(len(reach)))
+    reach = surface.reach(starts, inside=True)
+    tip = _furthest(reach, np.arange(len(reach)))
     if not math.isfinite(reach[tip]) or reach[tip] <= 0.0:
         return None
-    parent = _shortest(surface.inner, weights[surface.side_edge].tolist(), starts)[1]
+    parent = shortest(len(reach), surface.sides, weights[surface.side_edge], starts, allowed=surface.uses == 2)[1]
     path: set[int] = set()
     point = tip
-    while (side := parent[point]) >= 0:
+    while (side := int(parent[point])) >= 0:
         path.add(int(surface.side_edge[side]))
         a, b = int(surface.sides[side, 0]), int(surface.sides[side, 1])
         point = a if b == point else b
     return sorted(path)
-
-
-def components(count: int, a: Ints, b: Ints) -> Ints:
-    """Each of ``count`` items' label: the smallest item it is linked to through ``a[i]``-``b[i]`` links."""
-    parent = np.arange(count)
-    while True:
-        pa, pb = parent[a], parent[b]
-        differ = pa != pb
-        if not differ.any():
-            return parent
-        np.minimum.at(parent, np.maximum(pa, pb)[differ], np.minimum(pa, pb)[differ])  # hook roots onto roots
-        while True:  # point every item at its root
-            jumped = parent[parent]
-            if np.array_equal(jumped, parent):
-                break
-            parent = jumped
 
 
 def charts(mesh_graph: Graph, seams: Bools) -> Ints:
@@ -703,26 +660,12 @@ def charts(mesh_graph: Graph, seams: Bools) -> Ints:
     Each face's chart: faces joined across uncut edges, numbered from 0 in the order of each
     chart's lowest face.
     """
-    pairs = mesh_graph.edge_faces[mesh_graph.interior(seams)]
-    a, b = pairs[:, 0], pairs[:, 1]
-    label = np.arange(len(mesh_graph.starts), dtype=np.int64)
-    # Each chart's lowest face, by hooking each tree's root under the lower root across an
-    # uncut edge, then jumping pointers to the roots: a few rounds, all in numpy.
-    while True:
-        la, lb = label[a], label[b]
-        apart = la != lb
-        if not apart.any():
-            break
-        low = np.minimum(la[apart], lb[apart])
-        np.minimum.at(label, la[apart], low)
-        np.minimum.at(label, lb[apart], low)
-        while True:
-            jumped = label[label]
-            if np.array_equal(jumped, label):
-                break
-            label = jumped
-    _roots, labels = np.unique(label, return_inverse=True)
-    return labels.ravel().astype(np.int64)
+    labels, _links = joined(len(mesh_graph.starts), mesh_graph.edge_faces[mesh_graph.interior(seams)])
+    return np.unique(labels, return_inverse=True)[1].ravel().astype(np.int64)
+
+
+# ---------------------------------------------------------------------------------------------
+# Overlaps
 
 
 def _crossing_all(a: Floats, b: Floats) -> bool:
@@ -811,13 +754,11 @@ def folded(mesh_graph: Graph, uvs: Floats, labels: Ints, seams: Bools, which: Se
     result[tri_chart[signed < -_FLIP * mean[tri_chart]]] = True
     result &= tested
     border = seams | (mesh_graph.face_count != 2)
-    on_border = border[mesh_graph.corner_edges]
     chart_of = labels[mesh_graph.face_of]
-    for chart in np.flatnonzero(tested & ~result).tolist():
-        border_corners = np.flatnonzero(on_border & (chart_of == chart))
-        if len(border_corners) < 4:
-            continue
-        result[chart] = _crossing(uvs[border_corners], uvs[following[border_corners]])
+    corners = np.flatnonzero(border[mesh_graph.corner_edges] & (tested & ~result)[chart_of])
+    for border_corners in by_label(chart_of[corners], corners):
+        if len(border_corners) >= 4:
+            result[chart_of[border_corners[0]]] = _crossing(uvs[border_corners], uvs[following[border_corners]])
     return result
 
 
@@ -825,15 +766,22 @@ def _orient(p: Floats, q: Floats, r: Floats) -> Floats:
     return (q[..., 0] - p[..., 0]) * (r[..., 1] - p[..., 1]) - (q[..., 1] - p[..., 1]) * (r[..., 0] - p[..., 0])
 
 
-def worst_stretch(mesh_graph: Graph, uvs: Floats, labels: Ints, faces: Ints) -> float:
-    """The highest area-weighted 95th percentile of area distortion over the charts of ``faces``."""
+def standing(mesh_graph: Graph, uvs: Floats, labels: Ints, seams: Bools) -> tuple[Floats, Bools]:
+    """
+    How each chart (``labels``) lies in ``uvs``: the 95th percentile of its area distortion,
+    weighted by world area (0 without a face of area in both), and whether it is ``folded``.
+    """
     area, _angle, valid = distortion(mesh_graph, uvs, labels)
-    worst = 0.0
-    for chart in np.unique(labels[faces]).tolist():
-        chosen = valid & (labels == chart)
-        if chosen.any():
-            worst = max(worst, weighted_percentiles(area[chosen], mesh_graph.areas[chosen], (95.0,))[0])
-    return worst
+    return island_p95(mesh_graph, area, valid, labels), folded(mesh_graph, uvs, labels, seams)
+
+
+def island_p95(mesh_graph: Graph, area: Floats, valid: Bools, islands: Ints) -> Floats:
+    """Each island's 95th percentile of area distortion, weighted by world area (0 without valid faces)."""
+    p95 = np.zeros(int(islands.max()) + 1 if len(islands) else 0)
+    chosen = np.flatnonzero(valid)
+    for faces in by_label(islands[chosen], chosen):
+        p95[islands[faces[0]]] = weighted_percentiles(area[faces], mesh_graph.areas[faces], (95.0,))[0]
+    return p95
 
 
 # ---------------------------------------------------------------------------------------------
@@ -899,6 +847,23 @@ def stretch(obj: bpy.types.Object, uv_map: str | None = None) -> dict[str, float
 # Unwrapping
 
 
+def unwrap_trials(mesh_graph: Graph, trials: Sequence[Bools], method: str, iterations: int = FULL_ITERATIONS
+                  ) -> list[Floats]:
+    """
+    ``mesh_graph``'s faces unwrapped once per set of seams in ``trials`` (corners x 2 each), at the
+    same time on all cores: by the solver of ``Unwrapper``, without its mesh and Edit Mode, so for
+    trying cuts on one island (a ``part``). Charts lie over each other: they are not packed.
+    """
+    if not trials:
+        return []
+    # Near the origin: float32 keeps few digits of a small island far from it.
+    centred = mesh_graph.positions - mesh_graph.positions.mean(axis=0)
+    solved = _agent.unwrap_trials(centred.astype(np.float32), mesh_graph.corner_verts.astype(np.int32),
+                                  mesh_graph.counts.astype(np.int32), mesh_graph.edges.astype(np.int32),
+                                  np.stack(trials).astype(np.uint8), method=method, iterations=iterations)
+    return list(np.frombuffer(solved, dtype=np.float32).astype(np.float64).reshape(len(trials), -1, 2))
+
+
 @final
 class Unwrapper:
     """
@@ -960,31 +925,14 @@ class Unwrapper:
         bpy.data.meshes.remove(self._mesh)
         bpy.data.scenes.remove(self._scene)
 
-    def unwrap(self, seams: Bools, faces: Ints | None = None, iterations: int = FULL_ITERATIONS
-               ) -> tuple[Floats, Ints]:
+    def unwrap(self, seams: Bools, iterations: int = FULL_ITERATIONS) -> tuple[Floats, Ints]:
         """
-        Unwrap with these seams: the UVs (corners x 2) and each face's island. ``faces``: only
-        these (the rest keep their UVs, and the islands are then the copy's as they lie).
+        Unwrap every face with these seams, packed: the UVs (corners x 2) and each face's island.
         ``iterations``: Minimum Stretch's.
         """
         self._mesh.edges.foreach_set("use_seam", seams)
-        chosen = np.ones(len(self._mesh.polygons), dtype=np.bool_)
-        if faces is not None:
-            chosen[:] = False
-            chosen[faces] = True
-        corner_verts = np.zeros(len(self._mesh.loops), dtype=np.int32)
-        self._mesh.loops.foreach_get("vertex_index", corner_verts)
-        starts = np.zeros(len(self._mesh.polygons), dtype=np.int32)
-        self._mesh.polygons.foreach_get("loop_start", starts)
-        counts = np.zeros(len(self._mesh.polygons), dtype=np.int32)
-        self._mesh.polygons.foreach_get("loop_total", counts)
-        verts = np.zeros(len(self._mesh.vertices), dtype=np.bool_)
-        verts[corner_verts[np.repeat(chosen, counts)]] = True
-        self._mesh.polygons.foreach_set("select", chosen)
-        self._mesh.vertices.foreach_set("select", verts)
-        edge_verts = np.zeros(len(self._mesh.edges) * 2, dtype=np.int32)
-        self._mesh.edges.foreach_get("vertices", edge_verts)
-        self._mesh.edges.foreach_set("select", verts[edge_verts.reshape(-1, 2)].all(axis=1))
+        for items in (self._mesh.vertices, self._mesh.edges, self._mesh.polygons):
+            items.foreach_set("select", np.ones(len(items), dtype=np.bool_))
         with self._context():
             _ = bpy.ops.object.mode_set(mode='EDIT')
             try:

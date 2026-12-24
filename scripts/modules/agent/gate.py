@@ -78,10 +78,10 @@ import numpy.typing as npt
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+from ._links import components
 from ._numbers import number, shown, whole
 from ._outline import outline_off
 from ._result import returns
-from ._seams import components
 from .export.checks import check as export_check
 from .health import report as health_report
 from .parts import PART_ATTRIBUTE, has_parts, summary
@@ -427,7 +427,7 @@ def _clusters(scene: _Scene) -> list[Ints]:
         return []
     tris = scene.tris[measured]
     count = len(scene.positions)
-    roots = components(count, np.concatenate((tris[:, 0], tris[:, 1])), np.concatenate((tris[:, 1], tris[:, 2])))
+    roots = components(count, np.concatenate((tris[:, :2], tris[:, 1:])))
     labels = np.unique(roots[tris[:, 0]], return_inverse=True)[1].ravel()
     groups = [measured[labels == k] for k in range(int(labels.max()) + 1)]
     merged = True

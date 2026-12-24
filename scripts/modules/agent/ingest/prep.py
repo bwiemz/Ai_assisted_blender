@@ -35,6 +35,7 @@ import numpy.typing as npt
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
+from .._links import by_label, components
 from .._result import returns
 from ._args import choice, flag, mesh_object, number, single_user, with_faces
 
@@ -559,23 +560,9 @@ def symmetry(obj: bpy.types.Object, *, tolerance: float = 0.005) -> dict[str, An
 
 def _parts(edges: Ints, chosen: npt.NDArray[np.bool_]) -> list[Ints]:
     """The groups of ``chosen`` vertices joined by edges between them, largest first."""
+    labels = components(len(chosen), edges[chosen[edges].all(axis=1)])
     indices = np.flatnonzero(chosen)
-    parent = {int(i): int(i) for i in indices}
-
-    def root(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    for a, b in edges[chosen[edges[:, 0]] & chosen[edges[:, 1]]].tolist():
-        ra, rb = root(a), root(b)
-        if ra != rb:
-            parent[max(ra, rb)] = min(ra, rb)
-    groups: dict[int, list[int]] = {}
-    for i in indices.tolist():
-        groups.setdefault(root(i), []).append(i)
-    return sorted((np.array(group, dtype=np.int64) for group in groups.values()), key=len, reverse=True)
+    return sorted(by_label(labels[indices], indices), key=len, reverse=True)
 
 
 def _slice(heights: Floats, low: float, high: float) -> npt.NDArray[np.bool_]:

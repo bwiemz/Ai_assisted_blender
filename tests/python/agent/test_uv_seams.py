@@ -495,21 +495,21 @@ class UvSeamsTest(unittest.TestCase):
         # Once per pass: the full unwraps judge afresh what the quick ones gave up on.
         _ = bpy.ops.mesh.primitive_monkey_add()
         obj = active()
-        tried: list[tuple[int, tuple[int, ...], bytes]] = []
+        tried: list[tuple[int, bytes, bytes]] = []
         passes: list[int] = []
         original = agent._seams.split_candidates
         unwrap = agent._seams.Unwrapper.unwrap
 
-        def counting(unwrapper: agent._seams.Unwrapper, seams: np.ndarray, faces: np.ndarray | None = None,
+        def counting(unwrapper: agent._seams.Unwrapper, seams: np.ndarray,
                      iterations: int = agent._seams.FULL_ITERATIONS) -> tuple[np.ndarray, np.ndarray]:
-            if faces is None:
-                passes.append(iterations)
-            return unwrap(unwrapper, seams, faces, iterations)
+            passes.append(iterations)
+            return unwrap(unwrapper, seams, iterations)
 
         def recording(mesh_graph: agent._seams.Graph, seams: np.ndarray, faces: np.ndarray,
                       weights: np.ndarray) -> list[list[int]]:
-            near = np.isin(mesh_graph.edge_faces, faces).any(axis=1)
-            tried.append((len(passes), tuple(faces.tolist()), seams[near].tobytes()))
+            # The island alone, as a mesh of its own: where it is tells it from its mirror image.
+            self.assertEqual(len(faces), len(mesh_graph.starts))
+            tried.append((len(passes), mesh_graph.positions.tobytes(), seams.tobytes()))
             return original(mesh_graph, seams, faces, weights)
 
         with mock.patch.object(agent.uv, "split_candidates", recording), \

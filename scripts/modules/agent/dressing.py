@@ -32,8 +32,8 @@ import numpy.typing as npt
 from mathutils import Matrix, Vector, kdtree
 from mathutils.bvhtree import BVHTree
 
+from ._links import components as _components
 from ._numbers import number, real, shown, whole
-from ._seams import components as _components
 from ._surface import world_matrix
 from .shapes.core import choice, flag
 
@@ -195,7 +195,7 @@ def _surfaces(objs: Sequence[bpy.types.Object], min_area: float) -> _Surfaces:
         same = corner_edges[order][1:] == corner_edges[order][:-1]
         a, b = corner_faces[order][:-1][same], corner_faces[order][1:][same]
         joined = (facing[a] == facing[b]) & (facing[a] != 0)
-        labels = _components(polygons, a[joined], b[joined])
+        labels = _components(polygons, np.column_stack((a[joined], b[joined])))
         surface_area = np.bincount(labels, weights=face_areas, minlength=polygons)
         low, high = np.full(polygons, np.inf), np.full(polygons, -np.inf)
         np.minimum.at(low, labels[faces], corners[:, :, 2].min(axis=1))

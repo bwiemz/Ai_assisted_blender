@@ -856,9 +856,9 @@ class SimulateTest(unittest.TestCase):
         def failing(*args: Any) -> None:
             nonlocal calls
             calls += 1
-            if calls == 7:
-                raise RuntimeError("injected")
             original(*args)
+            if calls == 2:  # The second joint: posed and partly keyed by now.
+                raise RuntimeError("injected")
 
         with mock.patch.object(springbone, "_key_rotation", failing), self.assertRaisesRegex(RuntimeError, "injected"):
             rig.simulate_springs(self.arm, frames=5, bake=True)
