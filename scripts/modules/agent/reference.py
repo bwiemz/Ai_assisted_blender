@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+import _agent
 import bpy
 import numpy as np
 import numpy.typing as npt
@@ -229,40 +230,13 @@ def _crop(mask: Mask, what: str) -> Mask:
 def _fill_holes(mask: Mask) -> Mask:
     """
     ``mask`` with the background it encloses filled: the background the border's cannot reach
-    (4-connected), found by joining each row's runs of background to the overlapping runs above.
+    (4-connected).
     """
-    background = np.pad(~mask, 1, constant_values=True)  # the frame joins all the outside
-    change = np.diff(background.astype(np.int8), axis=1, prepend=0, append=0)
-    run_rows, starts = np.nonzero(change == 1)
-    ends = np.nonzero(change == -1)[1]
-    parent = list(range(len(starts)))
-
-    def root(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    rows = mask.shape[0] + 2  # with the frame
-    first = cast("list[int]", np.searchsorted(run_rows, np.arange(rows + 1, dtype=np.int64)).tolist())
-    begin, finish = starts.tolist(), ends.tolist()
-    for row in range(1, rows):
-        i, i_end, j, j_end = first[row - 1], first[row], first[row], first[row + 1]
-        while i < i_end and j < j_end:
-            if begin[i] < finish[j] and begin[j] < finish[i]:
-                parent[root(i)] = root(j)
-            if finish[i] < finish[j]:
-                i += 1
-            else:
-                j += 1
-    outside = root(0)  # the frame's top row is one run
-    hole = np.array([root(i) != outside for i in range(len(starts))], dtype=np.bool_)
-    if not hole.any():
+    height, width = mask.shape
+    if not mask.size:
         return mask
-    fill = np.zeros((rows, mask.shape[1] + 3), dtype=np.int32)
-    np.add.at(fill, (run_rows[hole], starts[hole]), 1)
-    np.add.at(fill, (run_rows[hole], ends[hole]), -1)
-    return mask | (np.cumsum(fill, axis=1)[1:-1, 1:-2] > 0)
+    filled = _agent.mask_fill_holes(np.ascontiguousarray(mask), width, height)
+    return np.frombuffer(filled, dtype=np.bool_).reshape(height, width)
 
 
 def _to_rows(mask: Mask, rows: int) -> Mask:

@@ -866,9 +866,8 @@ def _draw_gbuffer(objs: Sequence[bpy.types.Object], depsgraph: bpy.types.Depsgra
             continue
         try:
             object_to_view = view_matrix @ obj_eval.matrix_world
-            _ = _agent.raster_view(mesh, _flatten(projection @ object_to_view), size, size, "DEPTH",
-                                   view_matrix=_flatten(object_to_view), depth_buffer=depth, tri_buffer=tri,
-                                   bary_buffer=bary, object_buffer=ids, id_seed=index,
+            _ = _agent.raster_view(mesh, _flatten(projection @ object_to_view), size, size, "BUFFERS",
+                                   depth_buffer=depth, tri_buffer=tri, bary_buffer=bary, object_buffer=ids, id_seed=index,
                                    skip_attribute=SKIP_ATTRIBUTE)
             meshes.append(_mesh_tables(obj.name, obj_eval.matrix_world, mesh, attributes))
         finally:

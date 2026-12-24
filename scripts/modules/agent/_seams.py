@@ -280,7 +280,7 @@ def _visibility(mesh: bpy.types.Mesh, to_world: Matrix, mesh_graph: Graph, direc
         view, projection = _look(Vector(direction.tolist()), up, centre, radius)
         world_to_clip = np.array(projection @ view, dtype=np.float64)
         depth = np.full(size * size, np.inf, dtype=np.float32)
-        _ = _agent.raster_view(mesh, _flatten(projection @ view @ to_world), size, size, "DEPTH", depth_buffer=depth)
+        _ = _agent.raster_view(mesh, _flatten(projection @ view @ to_world), size, size, "BUFFERS", depth_buffer=depth)
         clip = middles @ world_to_clip[:3, :3].T + world_to_clip[:3, 3]  # orthographic: w is 1
         column = np.clip(np.floor((clip[:, 0] + 1.0) * 0.5 * size).astype(np.int64), 0, size - 1)
         row = np.clip(np.floor((clip[:, 1] + 1.0) * 0.5 * size).astype(np.int64), 0, size - 1)  # bottom first

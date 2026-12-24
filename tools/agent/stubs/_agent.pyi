@@ -215,6 +215,7 @@ def tex_flood_fill(
     seed: int = 0,
     offset: Sequence[float] = (0.0, 0.0),
 ) -> dict[str, Any]: ...
+def mask_fill_holes(mask: Any, width: int, height: int) -> bytes: ...
 def tex_slope_blur(
     image: Any,
     slope: Any,
