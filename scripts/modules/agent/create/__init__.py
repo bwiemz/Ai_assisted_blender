@@ -327,7 +327,7 @@ def make(kind: str, settings: Mapping[str, Any] | None = None, *, at: Sequence[f
         if thing.dress is not None:
             thing.dress(root, values, base)
         if not thing.needs:
-            carrier = root.parent if kind == "CHARACTER" and root.parent is not None else root
+            carrier = root.parent if thing.fixed and root.parent is not None else root
             carrier.location = place
         _remember(root, kind, values, base, time.perf_counter() - started, pieces)
         bpy.context.view_layer.update()

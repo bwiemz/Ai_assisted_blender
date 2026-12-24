@@ -18,6 +18,7 @@ import numpy.typing as npt
 from ..terrain import Heightfield, _bilinear  # pyright: ignore[reportPrivateUsage]
 from ._make import Nodes, add_object, grid_faces, grid_mesh, make_mesh, material
 from .rivers import Fall, Waters
+from .seasons import WARMTH, weather
 
 __all__ = (
     "build",
@@ -35,7 +36,8 @@ def water_material(name: str = "Water") -> bpy.types.Material:
     """
     Running water. It reads the mesh's attributes: ``water_depth`` (metres: clear at the edge, dark
     where deep, with a line of foam along the shore), ``foam`` (0 to 1) and ``flow`` (which way it
-    runs: the ripples and the foam drift along it as the scene's frames go by).
+    runs: the ripples and the foam drift along it as the scene's frames go by), and ``warmth``: where
+    the winter is hard (``seasons``) it freezes.
     """
     made, nodes, shader = material(name, (0.03, 0.14, 0.17), 0.06)
     depth = nodes.attribute("water_depth", "Fac")
@@ -68,10 +70,17 @@ def water_material(name: str = "Water") -> bpy.types.Material:
     body = nodes.mix(nodes.ramp(depth, 0.0, 2.5), (*_SHALLOW, 1.0), (*_DEEP, 1.0))
     color = nodes.mix(white, body, (*_WHITE, 1.0))
     alpha = nodes.math('MAXIMUM', nodes.ramp(depth, 0.0, 1.2, 0.35, 0.97), white)
-    bump = nodes.add("ShaderNodeBump", {"Height": blended(ripples), "Strength": 0.12, "Distance": 0.35})
+    ice = weather(nodes)["Ice"]
+    cracks = nodes.noise(place, 0.35, 6.0, Roughness=0.6)
+    color = nodes.mix(ice, color, nodes.mix(nodes.ramp(cracks, 0.4, 0.62), (0.42, 0.55, 0.62, 1.0), (0.78, 0.83, 0.88, 1.0)))
+    alpha = nodes.math('MAXIMUM', alpha, ice)
+    still = nodes.math('SUBTRACT', 1.0, nodes.math('MULTIPLY', ice, 0.85))
+    bump = nodes.add("ShaderNodeBump", {"Height": blended(ripples), "Strength": nodes.math('MULTIPLY', still, 0.12),
+                                        "Distance": 0.35})
+    rough = nodes.math('ADD', nodes.math('ADD', 0.05, nodes.math('MULTIPLY', white, 0.6)), nodes.math('MULTIPLY', ice, 0.35))
     links = nodes.tree.links
     for value, socket in ((color, "Base Color"), (alpha, "Alpha"), (bump.outputs[0], "Normal"),
-                          (nodes.math('ADD', 0.05, nodes.math('MULTIPLY', white, 0.6)), "Roughness")):
+                          (rough, "Roughness")):
         _ = links.new(value, shader.inputs[socket])
     shader.inputs["IOR"].default_value = 1.33
     return made
@@ -107,7 +116,7 @@ def fall_material(name: str = "Waterfall") -> bpy.types.Material:
 def _mist_material(name: str) -> bpy.types.Material:
     """Spray hanging in the air: dense in the middle of its box, gone at its sides."""
     made = bpy.data.materials.new(name)
-    made.diffuse_color = (*_WHITE, 0.2)  # pyright: ignore[reportAttributeAccessIssue]  # stub types it as a fixed-size array
+    made.diffuse_color = (*_WHITE, 0.2)
     tree = made.node_tree
     assert tree is not None
     tree.nodes.clear()
@@ -125,7 +134,7 @@ def _mist_material(name: str) -> bpy.types.Material:
     return made
 
 
-def _surface(name: str, waters: Waters, hf: Heightfield) -> bpy.types.Mesh | None:
+def _surface(name: str, waters: Waters, hf: Heightfield, warmth: npt.NDArray[np.float32]) -> bpy.types.Mesh | None:
     """The rivers and lakes as one mesh on the field's grid, open where a fall breaks it."""
     level = waters.level.astype(np.float64)
     corners = np.stack((level[:-1, :-1], level[:-1, 1:], level[1:, 1:], level[1:, :-1]))
@@ -143,7 +152,7 @@ def _surface(name: str, waters: Waters, hf: Heightfield) -> bpy.types.Mesh | Non
     y = (np.arange(hf.height) - 0.5 * (hf.height - 1)) * hf.cell_size
     flow = np.concatenate((waters.flow, np.zeros((*level.shape, 1), dtype=np.float32)), axis=2)
     return grid_mesh(name, kept, x, y, np.nan_to_num(level), {
-        "water_depth": np.nan_to_num(level - hf.data), "foam": waters.foam, "flow": flow})
+        "water_depth": np.nan_to_num(level - hf.data), "foam": waters.foam, "flow": flow, WARMTH: warmth})
 
 
 def _sheet(fall: Fall, cell: float, seed: int) -> tuple[Floats, npt.NDArray[np.int32], Floats, Floats]:
@@ -206,17 +215,18 @@ def _mist(name: str, fall: Fall, collection: bpy.types.Collection, look: bpy.typ
 
 
 def build(waters: Waters, hf: Heightfield, collection: bpy.types.Collection, *, name: str = "Landscape",
-          mist: bool = True, seed: int = 0) -> list[bpy.types.Object]:
+          mist: bool = True, warmth: npt.NDArray[np.float32] | None = None, seed: int = 0) -> list[bpy.types.Object]:
     """
     The waters' objects, in ``collection``: ``<name> Water`` (rivers and lakes), ``<name>
     Waterfalls`` with a ``<name> Mist`` each, and ``<name> Sea``, those there are.
 
     :param hf: The field ``rivers.carve`` returned with them.
     :param mist: Hang spray over the foot of each fall.
+    :param warmth: Each cell's mean temperature (``biomes.Cover.temperature``), for its ice; by default 10 degrees.
     """
     made: list[bpy.types.Object] = []
     look: bpy.types.Material | None = None
-    mesh = _surface(f"{name} Water", waters, hf)
+    mesh = _surface(f"{name} Water", waters, hf, np.full(hf.data.shape, 10.0, np.float32) if warmth is None else warmth)
     if mesh is not None:
         look = water_material(f"{name} Water")
         made.append(add_object(mesh.name, mesh, collection, part="water", materials=(look,)))
@@ -250,6 +260,7 @@ def build(waters: Waters, hf: Heightfield, collection: bpy.types.Collection, *, 
                          grid_faces(len(y), len(x)), uvs=np.column_stack((grid_x.ravel(), grid_y.ravel())),
                          attributes={"water_depth": np.where(edge > 0.5, deep, depth).ravel(),
                                      "foam": np.zeros(grid_x.size),
+                                     WARMTH: np.full(grid_x.size, 30.0),  # salt water does not freeze here
                                      "flow": np.tile((0.15, 0.08, 0.0), (grid_x.size, 1))})
         sea = add_object(mesh.name, mesh, collection, part="sea",
                          materials=(look if look is not None else water_material(f"{name} Water"),))

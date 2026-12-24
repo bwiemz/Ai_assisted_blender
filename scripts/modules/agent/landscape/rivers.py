@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
 """
 Rivers, lakes and waterfalls, worked into a heightfield.
 
@@ -142,10 +144,12 @@ class _Drainage:
 
 @dataclass
 class _Reach:
-    """A river being worked out: its cells, then its course and what it carries along it."""
+    """A river being worked out: its cells, then its course and what it carries along it. ``drawn``: its
+    width at each cell, where it was given and not found."""
 
     cells: list[int]
     into: int
+    drawn: Floats | None = None
     points: Floats = field(default_factory=lambda: np.zeros((0, 2)))
     along: Floats = field(default_factory=lambda: np.zeros(0))
     width: Floats = field(default_factory=lambda: np.zeros(0))
@@ -217,11 +221,58 @@ def _find_lakes(ground: F32, drainage: _Drainage, land: Mask, count: int, least:
     return ids
 
 
+def _given_lakes(ground: F32, basins: npt.ArrayLike | None, sea: Mask) -> tuple[npt.NDArray[np.int32], list[float]] | None:
+    """The lakes that were asked for by place, numbered again from 0, and how high each stands."""
+    if basins is None:
+        return None
+    grid = np.asarray(basins, dtype=np.int32)
+    if grid.shape != ground.shape:
+        raise ValueError(f"basins has shape {grid.shape}, not the field's {ground.shape}")
+    out = np.full(ground.shape, -1, dtype=np.int32)
+    levels: list[float] = []
+    for label in np.unique(grid[grid >= 0]).tolist():
+        own = (grid == label) & ~sea
+        shore = _grown(own, 1) & (grid < 0) & ~sea
+        if own.any() and shore.any():
+            out[own] = len(levels)
+            levels.append(float(ground[shore].min()))
+    return (out, levels) if levels else None
+
+
+def _given_rivers(courses: Sequence[npt.ArrayLike], into: Sequence[int], hf: Heightfield) -> list[_Reach]:
+    """The rivers that were asked for by place."""
+    made: list[_Reach] = []
+    middle = 0.5 * np.array((hf.width - 1, hf.height - 1))
+    places: list[int] = []  # which of ``made`` each course became
+    for k, course in enumerate(courses):
+        line = np.asarray(course, dtype=np.float64)
+        parent = int(into[k]) if k < len(into) else -1
+        if line.ndim != 2 or line.shape[1] != 3 or len(line) < 2 or not np.isfinite(line).all():
+            raise ValueError(f"courses[{k}] must be two or more points of x, y and width")
+        if parent >= k:
+            raise ValueError(f"into[{k}] must be the index of a course before it, or -1, not {parent}")
+        along = _lengths(line[:, :2])
+        at = np.linspace(0.0, along[-1], max(2, round(float(along[-1]) / hf.cell_size) + 1))
+        x, y, width = (np.interp(at, along, line[:, j]) for j in range(3))
+        columns = np.clip(np.rint(x / hf.cell_size + middle[0]), 0, hf.width - 1).astype(np.int64)
+        rows = np.clip(np.rint(y / hf.cell_size + middle[1]), 0, hf.height - 1).astype(np.int64)
+        cells = rows * hf.width + columns
+        kept = np.concatenate(([True], np.diff(cells) != 0))
+        if int(kept.sum()) < 4:
+            places.append(-1)
+            continue
+        places.append(len(made))
+        made.append(_Reach(cells[kept].tolist(), places[parent] if parent >= 0 else -1, width[kept]))
+    return made
+
+
 def _find_rivers(drainage: _Drainage, sea: Mask, shape: tuple[int, int], cell: float, count: int,
-                 shortest: float) -> list[_Reach]:
+                 shortest: float, before: int = 0) -> list[_Reach]:
     """
     The ``count`` biggest rivers: the widest-fed stream at each outlet followed up its biggest
     branch, the other branches waiting their turn by the area they drain.
+
+    :param before: How many rivers come before these where they are numbered.
     """
     height, width = shape
     receiver, area = drainage.receiver, drainage.area
@@ -242,7 +293,7 @@ def _find_rivers(drainage: _Drainage, sea: Mask, shape: tuple[int, int], cell: f
             if not feeding:
                 break
             feeding.sort(key=lambda n: -float(area[n]))
-            branches += [(-float(area[n]), n, len(found)) for n in feeding[1:]]
+            branches += [(-float(area[n]), n, before + len(found)) for n in feeding[1:]]
             cells.append(feeding[0])
         if len(cells) * cell < shortest:
             continue
@@ -289,8 +340,13 @@ def _lay_course(reach: _Reach, hf: Heightfield, ground: F32, drainage: _Drainage
     rows, columns = np.divmod(np.array(reach.cells, dtype=np.int64), hf.width)
     middle = 0.5 * np.array((hf.width - 1, hf.height - 1))
     points = (np.column_stack((columns, rows)) - middle) * cell
-    carried = np.maximum.accumulate(drainage.area[reach.cells].astype(np.float64))
-    share = np.clip(np.sqrt(carried / most), 0.3, 1.0)
+    if reach.drawn is None:
+        carried = np.maximum.accumulate(drainage.area[reach.cells].astype(np.float64))
+        share = np.clip(np.sqrt(carried / most), 0.3, 1.0)
+    else:  # it gathers its water in its first stretch
+        widest = max(float(reach.drawn.max()), _CELLS_ACROSS * cell)
+        deepest = widest / 7.0
+        share = reach.drawn / widest * np.clip(0.45 + 1.4 * np.linspace(0.0, 1.0, len(points)), 0.0, 1.0)
     window = max(5, round(1.5 * widest / cell) | 1)
     points = _smoothed(_smoothed(points, window), window)
     if parent is not None:
@@ -525,6 +581,9 @@ def carve(
     width: float | None = None,
     depth: float | None = None,
     sea_level: float | None = None,
+    courses: Sequence[npt.ArrayLike] = (),
+    into: Sequence[int] = (),
+    basins: npt.ArrayLike | None = None,
     seed: int = 0,
 ) -> tuple[Heightfield, Waters]:
     """
@@ -551,6 +610,11 @@ def carve(
         longer side. No channel is narrower than 2.6 cells.
     :param depth: Its depth there, metres; by default a seventh of its width.
     :param sea_level: The height of the sea, where the rivers end; None for no sea.
+    :param courses: Rivers of your own besides those found: each an N x 3 array of x, y and width from its
+        spring to its mouth. The land is cut so that they run down it, however it lies.
+    :param into: For each of them, the index of the one before it that it runs into, or -1.
+    :param basins: Lakes of your own besides those found: a grid of the field's shape with a lake's number,
+        from 0, in its cells and -1 elsewhere. Each is as high as the lowest of its shore.
     :param seed: Random seed, for the bends and the valley walls.
     :return: The field with the waters cut into it (``hf`` is unchanged), and the waters.
     :raises TypeError: If ``hf`` is not a ``Heightfield``.
@@ -572,12 +636,20 @@ def carve(
     shape = hf.data.shape
     sea = np.zeros(shape, dtype=np.bool_) if sea_height is None else hf.data < sea_height
 
-    ground, drainage = _open_basins(hf.data, cell) if river_count or lake_count else (hf.data, _drain(hf.data, cell))
-    lake_ids = _find_lakes(ground, drainage, ~sea, lake_count, (1.5 * widest / cell) ** 2)
+    given = _given_lakes(hf.data, basins, sea)
+    data = hf.data if given is None else np.where(given[0] >= 0, np.array([*given[1], 0.0], np.float32)[given[0]], hf.data)
+    ground, drainage = _open_basins(data, cell) if river_count or lake_count else (data, _drain(data, cell))
+    lake_ids = _find_lakes(ground, drainage, ~sea if given is None else ~sea & (given[0] < 0), lake_count,
+                           (1.5 * widest / cell) ** 2)
     levels = [float(drainage.filled[np.flatnonzero(lake_ids == i)[0]]) for i in range(int(lake_ids.max()) + 1)]
+    if given is not None:
+        own = given[0].ravel() >= 0
+        lake_ids[own] = given[0].ravel()[own] + len(levels)
+        levels += given[1]
     lake_grid = lake_ids.reshape(shape)
 
-    reaches = _find_rivers(drainage, sea, shape, cell, river_count, 6.0 * widest)
+    reaches = _given_rivers(courses, into, hf)
+    reaches += _find_rivers(drainage, sea, shape, cell, river_count, 6.0 * widest, len(reaches))
     rng = np.random.default_rng((start, 611))
     if reaches:
         most = max(float(drainage.area[r.cells].max()) for r in reaches)

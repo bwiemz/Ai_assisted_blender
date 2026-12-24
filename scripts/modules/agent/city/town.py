@@ -50,7 +50,7 @@ TOWN_LAYOUTS: tuple[str, ...] = ("GRID", "CROOKED", "RADIAL", "ORGANIC")
 #: The roofs a town's houses take, by style.
 TOWN_ROOFS: dict[str, tuple[str, ...]] = {
     "VICTORIAN": ("MANSARD", "HIP", "GABLE"), "MODERN": ("FLAT",), "EAST_ASIAN": ("HIP", "GABLE"),
-    "GOTHIC": ("GABLE", "HIP"), "INDUSTRIAL": ("FLAT",)}
+    "GOTHIC": ("GABLE", "HIP"), "INDUSTRIAL": ("FLAT",), "COTTAGE": ("GABLE",)}
 
 _SIDEWALK, _CURB = 3.0, 0.15
 _VERGE, _BELOW = 20.0, 0.03  # how far the land reaches past the roads, and how far under them it lies

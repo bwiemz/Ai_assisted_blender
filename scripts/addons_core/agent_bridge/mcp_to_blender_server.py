@@ -24,6 +24,7 @@ __all__ = (
     "is_running",
     "poll",
     "poll_blocking",
+    "port",
     "start",
     "stop",
     "timer_idle_interval",
@@ -441,7 +442,7 @@ def _execute_code_from_request(
             "status": "error",
             "message": (
                 "Refused: the request does not carry this bridge's session token "
-                "(the MCP server reads it from {:s})".format(str(token_path(_port_of_state())))
+                "(the MCP server reads it from {:s})".format(str(token_path(port())))
             ),
         }), False
 
@@ -476,7 +477,12 @@ def _execute_code_from_request(
 
     if use_log:
         print("request:\n{:s}".format(code), file=sys.stderr)
+    started = time.perf_counter()
     exec_result = _execute_code(code, strict_json=strict_json, checkpoint=checkpoint)
+    if exec_result.check_fn is None and exec_result.response.get("status") == "ok":
+        from agent import _ran
+
+        _ran.record(code, time.perf_counter() - started)  # for agent.recipes, to keep what worked
     if use_log:
         if exec_result.check_fn is not None:
             print("response: deferred", file=sys.stderr)
@@ -734,7 +740,8 @@ def token_path(port: int) -> Path:
     return base / "blender-agent-bridge-{:d}.token".format(port)
 
 
-def _port_of_state() -> int:
+def port() -> int:
+    """The port it listens on, or the usual one when it does not."""
     sock = _state.sock
     return int(sock.getsockname()[1]) if sock is not None else DEFAULT_PORT
 

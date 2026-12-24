@@ -217,8 +217,8 @@ def two_bone_ik(hip: Vector, knee: Vector, ankle: Vector, goal: Vector, forward:
                 ) -> tuple[Quaternion, Quaternion]:
     """
     Swings for the upper bone and (after it) the lower that put ``ankle`` at ``goal`` (as near as
-    the limb reaches), the middle joint bending the way it bends now, with a slight lean to
-    ``forward`` so a straight limb bends that way, not some arbitrary one.
+    the limb reaches), the middle joint bending the way it bends now (turned with the limb onto its
+    new line), with a slight lean to ``forward`` so a straight limb bends that way, not some arbitrary one.
     """
     upper, lower = (knee - hip).length, (ankle - knee).length
     reach = goal - hip
@@ -227,7 +227,13 @@ def two_bone_ik(hip: Vector, knee: Vector, ankle: Vector, goal: Vector, forward:
         return Quaternion(), Quaternion()
     axis = reach / distance
     distance = min(max(distance, abs(upper - lower) + 1e-6), upper + lower - 1e-6)
-    bend = (knee - hip) - axis * (knee - hip).dot(axis)
+    # The bend is off the limb's own line: off the new one, a straight leg put ahead would bend backwards.
+    line = ankle - hip
+    if line.length > 1e-6 * (upper + lower):
+        line.normalize()
+        bend = line.rotation_difference(axis) @ ((knee - hip) - line * (knee - hip).dot(line))
+    else:
+        bend = (knee - hip) - axis * (knee - hip).dot(axis)
     lean = forward - axis * forward.dot(axis)
     pole = bend + lean.normalized() * (0.05 * upper)
     if pole.length < 1e-9:

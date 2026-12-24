@@ -584,6 +584,8 @@ class GameplayMinorsTest(unittest.TestCase):
                            "ledge_heights": [(1.52, 4), (1.53, 4), (1.62, 4), (1.63, 4), (1.72, 4), (1.73, 4),
                                              (1.83, 4), (2.65, 1), (3.2, 4), (3.3, 8), (4.0, 10), (4.96, 6),
                                              (6.7, 3), (7.3, 12), (8.0, 10), (8.1, 4), (8.8, 16)]},
+            "COTTAGE": {"counts": (25, 50, 240, 2),
+                        "ledge_heights": [(2.1, 8), (3.66, 8), (5.5, 5), (6.4, 4)]},
         }
         self.assertEqual(sorted(pinned), sorted(building.STYLES))
         for style, want in pinned.items():

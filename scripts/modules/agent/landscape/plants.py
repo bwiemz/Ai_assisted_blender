@@ -15,10 +15,11 @@ of a few trees.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import bmesh
 import bpy
 import numpy as np
 import numpy.typing as npt
@@ -26,6 +27,7 @@ import numpy.typing as npt
 from .. import foliage, rocks
 from ..foliage import Level, Species
 from ._make import Nodes, add_object, make_mesh, material, set_attribute, shared
+from .seasons import CHANCE, MONTH, SPREAD, WARMTH, now, snowed, weather
 
 __all__ = (
     "KINDS",
@@ -34,7 +36,9 @@ __all__ = (
     "drop_unused",
     "models",
     "place",
+    "scatter_group",
     "stone",
+    "undress",
 )
 
 F32 = npt.NDArray[np.float32]
@@ -53,14 +57,16 @@ class Kind:
     :ivar follow: 0 to 1: how far it stands out from the slope rather than upright.
     :ivar sink: How deep it is set in the ground, as a share of its height.
     :ivar variants: How many models of it are made.
+    :ivar sheds: It loses its leaves for the winter: it has models half bare and bare as well.
     """
 
     tall: float
-    model: Callable[[str, int, bpy.types.Collection], bpy.types.Object]
+    model: Callable[..., bpy.types.Object]
     lean: float = 3.0
     follow: float = 0.0
     sink: float = 0.02
     variants: int = 3
+    sheds: bool = False
 
 
 def _species(name: str, levels: tuple[Level, ...], tall: float, **settings: Any) -> Species:
@@ -164,13 +170,45 @@ _LOOKS: dict[str, tuple[Colour, str, Colour, Colour]] = {
 }
 
 
+#: Which leaves turn in autumn, to what (one tree this, another that), and fall; the rest stay green.
+_TURNING: dict[str, tuple[Colour, Colour]] = {
+    "OAK": ((0.5, 0.17, 0.03), (0.55, 0.36, 0.07)),
+    "AUTUMN_OAK": ((0.62, 0.12, 0.03), (0.75, 0.36, 0.06)),
+    "BIRCH": ((0.78, 0.5, 0.06), (0.7, 0.56, 0.12)),
+    "AUTUMN_BIRCH": ((0.78, 0.46, 0.05), (0.75, 0.56, 0.12)),
+    "SAKURA": ((0.6, 0.15, 0.06), (0.7, 0.3, 0.08)),
+    "BUSH": ((0.42, 0.13, 0.05), (0.42, 0.3, 0.09)),
+}
+#: Low growth that dries where it stands instead.
+_DRYING = ("FERN", "GRASS", "REED", "DRY_GRASS", "DRY_BUSH")
+
+
 # --------------------------------------------------------------------------------------------
 # Models
 
 
+def _in_season(nodes: Nodes, look: str, color: Any, chance: Any) -> Any:
+    """A leaf's colour as the season has it."""
+    now = weather(nodes, instanced=True)
+    if look in _TURNING:
+        light = nodes.add("ShaderNodeRGBToBW", {"Color": color}).outputs[0]
+        shade = nodes.math('ADD', 0.45, nodes.math('MULTIPLY', light, 2.4))
+        one, other = _TURNING[look]
+        leaf = nodes.vector('SCALE', nodes.mix(nodes.math('FRACT', nodes.math('MULTIPLY', chance, 5.7)), (*one, 1.0),
+                                               (*other, 1.0)), scale=shade)
+        color = nodes.mix(nodes.math('MULTIPLY', now["Turn"], 0.92), color, leaf)
+        if look != "SAKURA":  # which flowers then
+            color = nodes.mix(nodes.math('MULTIPLY', now["Fresh"], 0.7), color,
+                              nodes.mix(1.0, color, (1.35, 1.5, 0.7, 1.0), 'MULTIPLY'))
+    elif look in _DRYING:
+        color = nodes.mix(nodes.math('MULTIPLY', now["Dry"], 0.85), color,
+                          nodes.mix(1.0, color, (2.3, 1.15, 0.9, 1.0), 'MULTIPLY'))
+    return snowed(nodes, color, now["Snow"], low=-0.25, high=0.45, most=0.9)
+
+
 def _leaf_material(name: str, look: str) -> bpy.types.Material:
     """Leaves cut out of a painted atlas, or a plain blade's colours up its length; each instance a
-    shade of its own."""
+    shade of its own, turning with the season (``seasons``)."""
     found = shared(name)
     if found is not None:
         return found
@@ -178,6 +216,7 @@ def _leaf_material(name: str, look: str) -> bpy.types.Material:
     made, nodes, shader = material(name, tuple(0.5 * (a + b) for a, b in zip(base, tip, strict=True)), 0.6)
     links = nodes.tree.links
     uv = nodes.add("ShaderNodeTexCoord").outputs["UV"]
+    shown: Any = 1.0
     if atlas:
         pixels = (foliage.leaf_atlas(atlas, (1, 1), 512, base=base, tip=tip, seed=3) if look in ("PALM", "FERN")
                   else _sprays(atlas, base, tip))
@@ -186,7 +225,7 @@ def _leaf_material(name: str, look: str) -> bpy.types.Material:
         image.pack()
         painted = nodes.add("ShaderNodeTexImage", {"Vector": uv}, image=image)
         color = painted.outputs["Color"]
-        _ = links.new(nodes.math('GREATER_THAN', painted.outputs["Alpha"], 0.5), shader.inputs["Alpha"])
+        shown = nodes.math('GREATER_THAN', painted.outputs["Alpha"], 0.5)
     else:
         height = nodes.add("ShaderNodeSeparateXYZ", {"Vector": uv}).outputs[1]
         color = nodes.mix(nodes.ramp(height, 0.0, 0.5), (*base, 1.0), (*tip, 1.0))
@@ -195,6 +234,7 @@ def _leaf_material(name: str, look: str) -> bpy.types.Material:
         "Color": color, "Hue": nodes.math('ADD', 0.482, nodes.math('MULTIPLY', chance, 0.036)),
         "Value": nodes.math('ADD', 0.72, nodes.math('MULTIPLY', nodes.math('FRACT', nodes.math('MULTIPLY', chance, 7.3)),
                                                     0.5))}).outputs["Color"]
+    color = _in_season(nodes, look, color, chance)
     _ = links.new(color, shader.inputs["Base Color"])
     shader.inputs["Specular IOR Level"].default_value = 0.25
     # Light shows through a leaf.
@@ -203,10 +243,7 @@ def _leaf_material(name: str, look: str) -> bpy.types.Material:
     end = next(node for node in nodes.tree.nodes if node.bl_idname == "ShaderNodeOutputMaterial")
     if atlas:  # cut out both alike
         clear = nodes.add("ShaderNodeBsdfTransparent")
-        shader.inputs["Alpha"].default_value = 1.0
-        link = shader.inputs["Alpha"].links[0]
-        both = nodes.add("ShaderNodeMixShader", {0: link.from_socket, 1: clear.outputs[0], 2: both.outputs[0]})
-        nodes.tree.links.remove(link)
+        both = nodes.add("ShaderNodeMixShader", {0: shown, 1: clear.outputs[0], 2: both.outputs[0]})
     _ = links.new(both.outputs[0], end.inputs["Surface"])
     return made
 
@@ -292,23 +329,26 @@ def _bark_material(name: str, color: Colour) -> bpy.types.Material:
     grain = nodes.noise(nodes.vector('MULTIPLY', nodes.add("ShaderNodeTexCoord").outputs["Object"], (7.0, 7.0, 1.2)), 1.0,
                         4.0)
     links = nodes.tree.links
-    _ = links.new(nodes.mix(nodes.ramp(grain, 0.3, 0.7), (*(c * 0.55 for c in color), 1.0),
-                            (*(min(1.0, c * 1.35) for c in color), 1.0)), shader.inputs["Base Color"])
+    bark = nodes.mix(nodes.ramp(grain, 0.3, 0.7), (*(c * 0.55 for c in color), 1.0),
+                     (*(min(1.0, c * 1.35) for c in color), 1.0))
+    _ = links.new(snowed(nodes, bark, weather(nodes, instanced=True)["Snow"]), shader.inputs["Base Color"])
     _ = links.new(nodes.add("ShaderNodeBump", {"Height": grain, "Strength": 0.4, "Distance": 0.04}).outputs[0],
                   shader.inputs["Normal"])
     return made
 
 
-def _grown(species: str, look: str | None = None) -> Callable[[str, int, bpy.types.Collection], bpy.types.Object]:
-    def model(name: str, seed: int, collection: bpy.types.Collection) -> bpy.types.Object:
+def _grown(species: str, look: str | None = None) -> Callable[..., bpy.types.Object]:
+    def model(name: str, seed: int, collection: bpy.types.Collection, bare: bool = False) -> bpy.types.Object:
         rules = _SPECIES[species]
         worn = look or species
         skeleton = foliage.grow(rules, seed=seed)
         woody = species not in ("GRASS", "REED", "FERN", "FLOWERS")
         single = worn == "FERN" or not _LOOKS[worn][1]
-        obj = foliage.build_tree(skeleton, name=name, ring_segments=6 if woody else 3,
-                                 leaf_atlas=(1, 1) if single else (2, 2),
-                                 max_level=min(1, len(rules.levels) - 1) if species != "DEAD_TREE" else None)
+        # Leaves hide the twigs that bear them; without leaves they are what there is to see.
+        every = bare or species == "DEAD_TREE"
+        obj = foliage.build_tree(skeleton, name=name, ring_segments=(4 if bare else 6) if woody else 3,
+                                 leaf_atlas=(1, 1) if single else (2, 2), leaves=not bare,
+                                 max_level=None if every else min(1, len(rules.levels) - 1))
         mesh = obj.data
         assert isinstance(mesh, bpy.types.Mesh)
         for used in obj.users_collection:
@@ -495,6 +535,7 @@ def stone() -> bpy.types.Material:
         color = nodes.mix(nodes.ramp(grain, 0.3, 0.7), (0.1, 0.095, 0.085, 1.0), (0.32, 0.305, 0.28, 1.0))
         color = nodes.mix(nodes.math('MULTIPLY', chance, 0.35), color, (0.26, 0.2, 0.14, 1.0))
         links = nodes.tree.links
+        color = snowed(nodes, color, weather(nodes, instanced=True)["Snow"], low=0.45, high=0.7)
         _ = links.new(color, shader.inputs["Base Color"])
         _ = links.new(nodes.add("ShaderNodeBump", {"Height": grain, "Strength": 0.5, "Distance": 0.08}).outputs[0],
                       shader.inputs["Normal"])
@@ -516,9 +557,10 @@ def _boulder(name: str, seed: int, collection: bpy.types.Collection) -> bpy.type
 
 #: Every kind there is to place, by name.
 KINDS: dict[str, Kind] = {
-    **{name: Kind(rules.default_height, _grown(name), sink=0.015) for name, rules in _SPECIES.items()},
-    "AUTUMN_OAK": Kind(9.0, _grown("OAK", "AUTUMN_OAK"), sink=0.015),
-    "AUTUMN_BIRCH": Kind(10.0, _grown("BIRCH", "AUTUMN_BIRCH"), sink=0.015),
+    **{name: Kind(rules.default_height, _grown(name), sink=0.015, sheds=name in _TURNING or name == "FLOWERS")
+       for name, rules in _SPECIES.items()},
+    "AUTUMN_OAK": Kind(9.0, _grown("OAK", "AUTUMN_OAK"), sink=0.015, sheds=True),
+    "AUTUMN_BIRCH": Kind(10.0, _grown("BIRCH", "AUTUMN_BIRCH"), sink=0.015, sheds=True),
     "SNOWY_PINE": Kind(13.0, _grown("PINE", "SNOWY_PINE"), sink=0.015),
     "DRY_BUSH": Kind(1.4, _grown("BUSH", "DRY_BUSH"), follow=0.3),
     "DRY_GRASS": Kind(0.5, _grown("GRASS", "DRY_GRASS"), follow=0.5),
@@ -537,15 +579,18 @@ TREES: tuple[str, ...] = ("OAK", "BIRCH", "PINE", "SAKURA", "ACACIA", "PALM", "J
 #: The collection every kind's models are in, one collection to a kind; the property that says which.
 MODELS = "Plant Models"
 _MODEL = "agent_plant_model"
+#: The property of a model: how many times its size as grown it is.
+_TIMES = "agent_times"
 
 
 def models(kind: str) -> bpy.types.Collection:
     """
     The models of a kind, in a collection of their own: made once in a file, and used by every
-    landscape in it. They are ``<Kind> 0`` on, the order ``place`` numbers them in.
+    landscape in it. They are ``<Kind> 0`` on, the order ``place`` numbers them in; those that shed their
+    leaves have as many again half bare, and bare, once a season needs them (``undress``).
     """
     for found in bpy.data.collections:
-        if found.get(_MODEL) == kind and found.library is None and len(found.objects) == KINDS[kind].variants:
+        if found.get(_MODEL) == kind and found.library is None and len(found.objects) >= KINDS[kind].variants:
             return found
     entry = KINDS[kind]
     scene = bpy.context.scene
@@ -566,10 +611,61 @@ def models(kind: str) -> bpy.types.Collection:
         assert isinstance(mesh, bpy.types.Mesh)
         co = np.empty(3 * len(mesh.vertices), dtype=np.float32)
         mesh.vertices.foreach_get("co", co)
-        mesh.vertices.foreach_set("co", co * (entry.tall / float(co[2::3].max())))
+        times = entry.tall / float(co[2::3].max())
+        mesh.vertices.foreach_set("co", co * times)
         mesh.update()
+        obj[_TIMES] = times
     home[_MODEL] = kind  # last: it is whole
+    undress(now(), [home])
     return home
+
+
+def undress(month: float, homes: Sequence[bpy.types.Collection] | None = None) -> None:
+    """Make the half bare and bare models a month needs, of all the kinds there are models of or those in
+    ``homes``, unless they are there."""
+    if 4.8 < month < 9.8:
+        return
+    for home in homes if homes is not None else [c for c in bpy.data.collections if c.get(_MODEL) in KINDS and c.library is None]:
+        kind = str(home[_MODEL])
+        entry = KINDS[kind]
+        full = sorted(home.objects, key=lambda obj: obj.name)
+        if not entry.sheds or len(full) != entry.variants:
+            continue
+        title = kind.title().replace("_", " ")
+        for i, whole in enumerate(full):
+            mesh = whole.data
+            assert isinstance(mesh, bpy.types.Mesh)
+            obj = bpy.data.objects.new(f"{title} {entry.variants + i}", _thinned(mesh, i))
+            home.objects.link(obj)
+            bare = entry.model(f"{title} {2 * entry.variants + i}", 31 * i + 1, home, bare=True)
+            twigs = bare.data
+            assert isinstance(twigs, bpy.types.Mesh)
+            if twigs.vertices:
+                co = np.empty(3 * len(twigs.vertices), dtype=np.float32)
+                twigs.vertices.foreach_get("co", co)
+                twigs.vertices.foreach_set("co", co * np.float32(whole.get(_TIMES, 1.0)))
+                twigs.update()
+
+
+def _thinned(mesh: bpy.types.Mesh, seed: int) -> bpy.types.Mesh:
+    """A plant's mesh with more than half of its leaves gone."""
+    thin = mesh.copy()
+    assert thin is not None
+    layer: Any = thin.attributes.get("leaf")
+    if layer is None or not len(layer.data):
+        return thin
+    leaf = np.empty(len(layer.data), dtype=np.int32)
+    layer.data.foreach_get("value", leaf)
+    gone = np.random.default_rng((seed, 23)).random(int(leaf.max()) + 2) > 0.42
+    going = np.flatnonzero((leaf >= 0) & gone[leaf])
+    if len(going):
+        work = bmesh.new()
+        work.from_mesh(thin)
+        work.verts.ensure_lookup_table()
+        bmesh.ops.delete(work, geom=[work.verts[i] for i in going.tolist()], context='VERTS')
+        work.to_mesh(thin)
+        work.free()
+    return thin
 
 
 def drop_unused() -> None:
@@ -598,14 +694,16 @@ RECORD = "agent_plants"
 
 def _scatter_group() -> bpy.types.GeometryNodeTree:
     """The node group that puts a collection's objects on the mesh's points, by the points'
-    ``variant``, ``rotation`` and ``scale`` attributes."""
-    found = bpy.data.node_groups.get(_GROUP)
-    if isinstance(found, bpy.types.GeometryNodeTree) and found.library is None:
+    ``variant``, ``rotation`` and ``scale`` attributes. Where the kind has them (``Variants`` over 0), the
+    half bare and bare ones as the month, the point's ``warmth`` and its ``chance`` have it."""
+    found = scatter_group()
+    if found is not None:
         return found
     tree: Any = bpy.data.node_groups.new(_GROUP, 'GeometryNodeTree')
     face: Any = tree.interface
     face.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
     face.new_socket("Models", in_out='INPUT', socket_type='NodeSocketCollection')
+    face.new_socket("Variants", in_out='INPUT', socket_type='NodeSocketInt')
     face.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
     nodes = Nodes(tree)
     start = nodes.add("NodeGroupInput")
@@ -615,21 +713,38 @@ def _scatter_group() -> bpy.types.GeometryNodeTree:
     def stored(name: str, kind: str) -> Any:
         return nodes.add("GeometryNodeInputNamedAttribute", {"Name": name}, data_type=kind).outputs[0]
 
+    # The same calendar as ``seasons``' shaders keep: when leaves fall, and come.
+    month = nodes.add("ShaderNodeValue", name=MONTH, label="Month (1 to 12)")
+    month.outputs[0].default_value = now()
+    own = nodes.math('ADD', month.outputs[0], nodes.math('MULTIPLY', nodes.math('SUBTRACT', stored(CHANCE, 'FLOAT'), 0.5), SPREAD))
+    stage = nodes.math('ADD', nodes.math('GREATER_THAN', own, 10.75), nodes.math('GREATER_THAN', own, 11.1))
+    stage = nodes.math('ADD', stage, nodes.math('LESS_THAN', own, 4.0))
+    stage = nodes.math('ADD', stage, nodes.math('LESS_THAN', own, 3.6))
+    stage = nodes.math('MULTIPLY', stage, nodes.math('LESS_THAN', stored(WARMTH, 'FLOAT'), 20.3))
+    picked = nodes.math('ADD', stored("variant", 'INT'), nodes.math('MULTIPLY', stage, start.outputs["Variants"]))
     placed = nodes.add("GeometryNodeInstanceOnPoints", {
         "Points": start.outputs["Geometry"], "Instance": models.outputs[0], "Pick Instance": True,
-        "Instance Index": stored("variant", 'INT'), "Rotation": stored("rotation", 'FLOAT_VECTOR'),
+        "Instance Index": picked, "Rotation": stored("rotation", 'FLOAT_VECTOR'),
         "Scale": stored("scale", 'FLOAT')})
     _ = nodes.add("NodeGroupOutput", {0: placed.outputs[0]})
+    tree[_GROUP] = 2
     return tree
 
 
+def scatter_group() -> bpy.types.GeometryNodeTree | None:
+    """The file's node group of ``place``, if it has one; its ``MONTH`` node's value is the month."""
+    return next((g for g in bpy.data.node_groups if isinstance(g, bpy.types.GeometryNodeTree) and g.get(_GROUP) == 2
+                 and g.library is None), None)
+
+
 def place(name: str, kind: str, points: Floats, heights: Floats, normals: Floats, collection: bpy.types.Collection,
-          seed: int = 0) -> bpy.types.Object:
+          seed: int = 0, warmth: Floats | None = None) -> bpy.types.Object:
     """
     Instances of a kind's models on N x 3 ``points``, each ``heights`` metres tall, turned every
     way, tilted and sunk as the kind is.
 
     :param normals: N x 3 unit normals of the ground there.
+    :param warmth: Each point's mean temperature, degrees Celsius, for the seasons; by default 10.
     :return: The object holding the points; the instances are its Geometry Nodes modifier's.
     """
     entry = KINDS[kind]
@@ -650,6 +765,8 @@ def place(name: str, kind: str, points: Floats, heights: Floats, normals: Floats
     mesh.vertices.foreach_set("co", sunk.astype(np.float32).ravel())
     set_attribute(mesh, "rotation", rotation)
     set_attribute(mesh, "scale", scale)
+    set_attribute(mesh, WARMTH, np.full(count, 10.0) if warmth is None else warmth)
+    set_attribute(mesh, CHANCE, rng.random(count))
     variant: Any = mesh.attributes.new("variant", 'INT', 'POINT')
     variant.data.foreach_set("value", rng.integers(0, entry.variants, count).astype(np.int32))
     mesh.update()
@@ -658,8 +775,10 @@ def place(name: str, kind: str, points: Floats, heights: Floats, normals: Floats
     modifier: Any = obj.modifiers.new("Scatter", 'NODES')
     group = _scatter_group()
     modifier.node_group = group
-    socket: Any = next(item for item in group.interface.items_tree if getattr(item, "name", "") == "Models")
-    getattr(modifier.properties.inputs, socket.identifier).value = models(kind)
+    sockets: dict[str, Any] = {str(getattr(item, "name", "")): item for item in group.interface.items_tree}
+    given = modifier.properties.inputs
+    getattr(given, sockets["Models"].identifier).value = models(kind)
+    getattr(given, sockets["Variants"].identifier).value = entry.variants if entry.sheds else 0
     obj[RECORD] = {"kind": kind, "count": count}
     return obj
 

@@ -23,6 +23,7 @@ from blmcp.tools_helpers.connection import send_code
 
 # Only these functions of `agent._mcp` may be called.
 _FUNCTIONS = frozenset((
+    "animal",
     "api_reference",
     "build_node_tree",
     "checkpoint",
@@ -32,6 +33,8 @@ _FUNCTIONS = frozenset((
     "critique_submit",
     "diagnostic_sheet",
     "encoder_panels",
+    "film_strip",
+    "find_space",
     "generate_cancel",
     "generate_load",
     "generate_start",
@@ -39,6 +42,7 @@ _FUNCTIONS = frozenset((
     "image_framing",
     "landscape_build",
     "landscape_cave",
+    "landscape_change",
     "library_search",
     "look",
     "loop_abandon",
@@ -54,9 +58,13 @@ _FUNCTIONS = frozenset((
     "pairwise_resolve",
     "pointed_at",
     "qa_sheet",
+    "recipe_make",
+    "recipe_save",
+    "recipes",
     "reference_match",
     "render",
     "rna_schema",
+    "scene_map",
     "snapshot",
     "style_check",
     "toon_snapshot",

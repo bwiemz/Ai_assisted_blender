@@ -56,11 +56,15 @@ def free_port() -> int:
 
 
 def start_bridge(port: int, labels: str) -> subprocess.Popen[bytes]:
-    """A headless bridge on ``port`` whose label store (G1 and G3 rows, critiques, pairs) is ``labels``."""
+    """
+    A headless bridge on ``port`` whose label store (G1 and G3 rows, critiques, pairs) is ``labels``. The
+    recipes saved through it go there too, never to the library of whoever runs this.
+    """
     proc = subprocess.Popen(
         [str(BLENDER), "--background", "--factory-startup", "--online-mode", "--addons", "agent_bridge",
          "--command", "agent_bridge", "--port", str(port)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "BLENDER_AGENT_LABELS": labels})
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env={**os.environ, "BLENDER_AGENT_LABELS": labels, "AGENT_RECIPES": str(Path(labels) / "recipes")})
     deadline = time.monotonic() + 60.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -292,8 +296,9 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_loop_decide", "agent_loop_rebase", "agent_loop_take_regeneration",
                      "agent_loop_abandon", "agent_run", "agent_render", "agent_memory", "agent_contact",
                      "agent_generate_3d", "agent_generate_status", "agent_generate_load",
-                     "agent_generate_cancel", "agent_landscape", "agent_cave", "agent_create",
-                     "agent_pointed_at"):
+                     "agent_generate_cancel", "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
+                     "agent_animal", "agent_film_strip", "agent_scene_map",
+                     "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -352,6 +357,14 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
             "density": 0.3, "name": "Smoke Land"}))
         checks.check(land.get("terrain") == "Smoke Land Terrain" and land.get("biomes") == {"MEADOW": 1.0}
                      and sum(land.get("plants", {}).values()) > 50, f"agent_landscape builds (got {json.dumps(land)[:300]})")
+        winter = json_of(await session.call_tool("agent_landscape_change", {
+            "name": "Smoke Land", "settings": {"season": "WINTER"}}))
+        again = json_of(await session.call_tool("agent_landscape_change", {
+            "name": "Smoke Land", "settings": {"density": 0.0, "map": [{"what": "LAKE", "at": [0, 0], "radius": 40}]}}))
+        known = json_of(await session.call_tool("agent_landscape_change", {"name": "Smoke Land"}))
+        checks.check(winter.get("season") == 1.0 and len(again.get("lakes", [])) == 1 and again.get("plants") == {}
+                     and known.get("biomes") == ["MEADOW"] and known.get("density") == 0.0,
+                     f"agent_landscape_change changes it (got {json.dumps([winter, again, known])[:400]})")
         cave = json_of(await session.call_tool("agent_cave", {"size": 20, "chambers": 2, "tunnel": 1.5}))
         checks.check(len(cave.get("mouths", [])) == 1, f"agent_cave digs (got {json.dumps(cave)[:300]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
@@ -369,6 +382,41 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      f"agent_create makes a rock and changes it (got {json.dumps(rock)[:300]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nbpy.data.objects.remove(bpy.data.objects['Smoke Rock'])\nresult = {}")}))
+        plan = await session.call_tool("agent_scene_map", {"size": 400})
+        where = {} if plan.isError else json.loads(text_of(plan))
+        cube = next((item for item in where.get("items", []) if item["name"] == "Cube"), {})
+        checks.check(any(isinstance(c, ImageContent) for c in plan.content) and cube.get("size") == [2.0, 2.0, 2.0]
+                     and bool(where.get("floors")), f"agent_scene_map shows and lists the cube (got {text_of(plan)[:300]})")
+        beside = json_of(await session.call_tool("agent_find_space", {"size": [1, 1, 1], "near": "Cube"}))
+        checks.check(bool(beside.get("spots")) and beside["spots"][0]["at"][:2] != [0.0, 0.0],
+                     f"agent_find_space finds a place beside the cube (got {json.dumps(beside)[:300]})")
+        _ = await session.call_tool("execute_blender_code", {"code": (
+            "# A post\nimport bpy\nheight = 2.0\nbpy.ops.mesh.primitive_cylinder_add(radius=0.1, depth=height, "
+            "location=(0, 0, height / 2))\nbpy.context.object.name = 'Post'\nbpy.data.objects.remove(bpy.context.object)")})
+        ran = json_of(await session.call_tool("agent_recipes", {"steps": True}))["steps"]
+        checks.check(bool(ran) and ran[-1]["title"] == "A post", f"agent_recipes lists what was run (got {str(ran)[-300:]})")
+        kept = json_of(await session.call_tool("agent_recipe_save", {
+            "name": "Smoke Post", "about": "A post", "steps": [ran[-1]["step"]], "settings": {"height": {"low": 1, "high": 4}},
+            "edits": [["\nbpy.data.objects.remove(bpy.context.object)", ""]]}))
+        checks.check(kept.get("warnings") == [] and kept.get("makes", {}).get("objects") == 1,
+                     f"agent_recipe_save tries it and keeps it (got {str(kept)[:400]})")
+        post = json_of(await session.call_tool("agent_recipe_make", {"name": "Smoke Post", "settings": {"height": 3}, "at": [4, 4, 0]}))
+        lower = json_of(await session.call_tool("agent_recipe_make", {"object": "Post", "settings": {"height": 1.5}}))
+        checks.check(post.get("size", [0, 0, 0])[2] == 3.0 and lower.get("size", [0, 0, 0])[2] == 1.5,
+                     f"agent_recipe_make makes and changes it (got {str(post)[:200]} {str(lower)[:200]})")
+        dog = json_of(await session.call_tool("agent_animal", {"kind": "DOG", "gait": "TROT", "at": [0, 9, 0]}))
+        run = json_of(await session.call_tool("agent_animal", {"name": dog.get("mesh"), "gait": "GALLOP"}))
+        checks.check(dog.get("unreached_vertices") == 0 and run.get("armature") == dog.get("armature")
+                     and run.get("speed", 0) > dog.get("speed", 0) > 1,
+                     f"agent_animal makes a dog that trots, then gallops (got {json.dumps([dog, run])[:400]})")
+        strip = await session.call_tool("agent_film_strip", {"objects": [str(dog.get("mesh"))], "frames": 6, "size": 128})
+        seen = json.loads(text_of(strip) or "{}")
+        checks.check(any(isinstance(c, ImageContent) for c in strip.content) and seen.get("ok") is True
+                     and len(seen.get("frames", [])) == 6 and seen.get("in_place") is True,
+                     f"agent_film_strip draws and measures the gallop (got {json.dumps(seen)[:400]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nfor o in [o for o in bpy.data.objects if o.name.startswith('Dog')]:\n"
+            "    bpy.data.objects.remove(o)\nresult = {}")}))
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nnotes = bpy.context.scene.annotation = bpy.data.annotations.new('Smoke')\n"
             "layer = notes.layers.new('Note')\nlayer.color = (1, 0, 0)\n"

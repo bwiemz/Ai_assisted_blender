@@ -8,8 +8,8 @@
 # pyright: reportAttributeAccessIssue=false
 
 """
-``agent.landscape``: rivers that run down, falls, lakes, biomes, plants, caves, whole landscapes with
-their files for an engine, and the Landscape panel.
+``agent.landscape``: rivers that run down, falls, lakes, biomes, plants, caves, roads and villages, painted
+maps, seasons and hours, whole landscapes, changing them, their files for an engine, and the Landscape panel.
 """
 
 import json
@@ -24,7 +24,18 @@ import addon_utils
 import bpy
 import numpy as np
 from agent import _mcp, landscape, terrain
-from agent.landscape import assemble, biomes, plants, rivers
+from agent.building import STYLES
+from agent.landscape import (
+    _make,
+    assemble,
+    biomes,
+    painted,
+    plants,
+    rivers,
+    roads,
+    seasons,
+    sky,
+)
 from agent.terrain import Heightfield
 
 
@@ -215,6 +226,25 @@ class PlantsTest(Clean):
                     self.assertTrue(all(slot is not None for slot in mesh.materials))
                 self.assertIs(plants.models(kind), home, "made once")
 
+    def test_trees_have_bare_models_once_a_month_needs_them(self) -> None:
+        oak, pine = plants.models("OAK"), plants.models("PINE")
+        plants.undress(7.0)
+        self.assertEqual(len(oak.objects), 3)
+        plants.undress(1.0)
+        plants.undress(1.0)
+        self.assertEqual((len(oak.objects), len(pine.objects)), (9, 3), "made once, and only for what sheds")
+        counts: list[int] = []
+        for i in (0, 3, 6):
+            mesh = oak.objects[f"Oak {i}"].data
+            assert isinstance(mesh, bpy.types.Mesh)
+            leaf: Any = mesh.attributes["leaf"]
+            of = np.empty(len(mesh.vertices), dtype=np.int32)
+            leaf.data.foreach_get("value", of)
+            counts.append(int((of >= 0).sum()))
+        self.assertLess(counts[1], 0.6 * counts[0])
+        self.assertEqual(counts[2], 0)
+        self.assertIs(plants.models("OAK"), oak)
+
     def test_instances_stand_where_they_are_put(self) -> None:
         scene = bpy.context.scene
         assert scene is not None
@@ -266,6 +296,193 @@ class CaveTest(Clean):
         with self.assertRaisesRegex(ValueError, "neither"):
             _ = landscape.dig(ground)
         self.assertEqual(blocks(), before)
+
+
+class RoadsTest(unittest.TestCase):
+    def test_roads_join_villages_on_land_made_level(self) -> None:
+        hf, waters = rivers.carve(land("HILLS"), rivers=2, lakes=1, seed=3)
+        after, ways = roads.settle(hf, waters, villages=2, roads=2, houses=10, seed=3)
+        self.assertEqual(len(ways.villages), 2)
+        self.assertGreater(sum(len(v.houses) for v in ways.villages), 6)
+        edge = 0.5 * hf.extent[0]
+        ends = np.array([p for road in ways.roads for p in (road.course[0][:2], road.course[-1][:2])])
+        self.assertGreaterEqual(int((np.abs(ends).max(axis=1) > edge - 3.0).sum()), 2, "two roads leave the land")
+        for road in ways.roads:
+            run = np.linalg.norm(np.diff(road.course[:, :2], axis=0), axis=1)
+            self.assertLess(float((np.abs(np.diff(road.course[:, 2])) / np.maximum(run, 1e-9)).max()), 0.45)
+            dry = np.ones(len(road.course), dtype=np.bool_)
+            for bridge in road.bridges:
+                dry[max(0, bridge[0] - 1):bridge[1] + 2] = False
+            self.assertLess(float(np.abs(sampled(after, road.course[dry]) - road.course[dry, 2]).max()), 0.8, "it lies on its bed")
+        for village in ways.villages:
+            for house in village.houses:
+                spot = np.array([house.at[:2]])
+                column, row = np.rint(spot[0] / hf.cell_size + 0.5 * (hf.width - 1)).astype(int)
+                self.assertEqual(waters.kind[row, column], 0, "no house stands in water")
+                self.assertLess(abs(float(sampled(after, spot)[0]) - house.at[2]), 0.3)
+        same, again = roads.settle(hf, waters, villages=2, roads=2, houses=10, seed=3)
+        np.testing.assert_array_equal(same.data, after.data)
+        self.assertEqual([len(v.houses) for v in again.villages], [len(v.houses) for v in ways.villages])
+
+    def test_none_asked_none_made_and_your_own_places(self) -> None:
+        hf, waters = rivers.carve(land("HILLS"), rivers=0, lakes=0)
+        same, none = roads.settle(hf, waters, villages=0, roads=0)
+        self.assertIs(same, hf)
+        self.assertEqual((none.roads, none.villages, bool(none.clear.any())), ((), (), False))
+        _, ways = roads.settle(hf, waters, villages=0, roads=0, places=[(40.0, -30.0, 40.0)],
+                               courses=[[(-200.0, -30.0), (200.0, -30.0)]])
+        self.assertLess(math.dist(ways.villages[0].middle[:2], (40.0, -30.0)), 40.0)
+        self.assertGreater(max(r.length for r in ways.roads), 180.0)
+
+
+#: A coast with mountains behind it, a river from them through a lake to the sea, a wood, a road and a village.
+PLAN: list[dict[str, Any]] = [
+    {"what": "SEA", "area": [(-256, -256), (256, -256), (256, -150), (-256, -170)]},
+    {"what": "MOUNTAINS", "at": (-110, 140), "radius": 95},
+    {"what": "LAKE", "at": (70, 40), "radius": 32},
+    {"what": "RIVER", "path": [(-60, 150), (70, 40), (90, -160)], "width": 9},
+    {"what": "FOREST", "at": (-60, -40), "radius": 60},
+    {"what": "ROAD", "path": [(-256, 0), (256, 20)], "width": 8},
+    {"what": "VILLAGE", "at": (160, 10), "radius": 40},
+]
+
+
+class PaintedTest(Clean):
+    def test_shapes_and_pictures_say_the_same(self) -> None:
+        drawn = painted.draw(PLAN, 512)
+        self.assertEqual(set(drawn.names()), {shape["what"] for shape in PLAN})
+        self.assertTrue(drawn.holds("SEA")[2, 256], "south is the first row")
+        self.assertTrue(drawn.holds("FOREST")[256 - 40, 256 - 60])
+        pair = painted.images(drawn)
+        back = painted.read(pair, 512)
+        # Reading a painting rubs out the odd pixels a brush leaves.
+        self.assertLess(int((back.land != drawn.land).sum() + (back.cover != drawn.cover).sum()), 20)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "map.png"
+            pair[0].filepath_raw, pair[0].file_format = str(path), 'PNG'
+            pair[0].save()
+            count = len(bpy.data.images)
+            self.assertEqual(set(painted.read(str(path), 512).names()), {"SEA", "MOUNTAINS", "LAKE", "RIVER"})
+            self.assertEqual(len(bpy.data.images), count)
+        more = painted.draw([{"what": "ERASE", "at": (-60, -40), "radius": 200}], 512, on=drawn)
+        self.assertFalse(more.has("FOREST"))
+        self.assertTrue(more.has("SEA", "FOREST"))
+
+    def test_every_colour_is_its_own_and_every_biome_is_there(self) -> None:
+        colours = np.array([mark.colour for mark in painted.LEGEND.values()])
+        gaps = np.linalg.norm(colours[:, None] - colours[None], axis=2) + np.eye(len(colours))
+        self.assertGreater(float(gaps.min()), 0.1)
+        covers = {name for name, mark in painted.LEGEND.items() if mark.layer == "COVER"}
+        self.assertEqual(covers - {"ROAD", "VILLAGE"}, set(biomes.BIOMES))
+
+    def test_the_land_is_what_was_painted(self) -> None:
+        made = landscape.make_land(painted=PLAN, size=512, cells=257, seed=1, houses=8)
+        hf, waters = made.hf, made.waters
+
+        def at(x: float, y: float) -> tuple[int, int]:
+            return round(y / 2.0) + 128, round(x / 2.0) + 128
+
+        self.assertLess(hf.data[at(0, -230)], -2.0)
+        self.assertEqual(waters.kind[at(0, -230)], rivers.SEA)
+        peak = np.unravel_index(int(np.argmax(hf.data)), hf.data.shape)
+        self.assertLess(math.dist(((peak[1] - 128) * 2.0, (peak[0] - 128) * 2.0), (-110, 140)), 95.0)
+        self.assertGreater(hf.height_range[1], 45.0)
+        self.assertEqual((len(waters.lakes), waters.kind[at(70, 40)]), (1, rivers.LAKE))
+        river = waters.rivers[0].course
+        self.assertLess(math.dist(river[0][:2], (-60, 150)), 40.0, "it springs in the mountains")
+        self.assertLess(river[-1][1], -120.0, "and ends at the sea")
+        self.assertTrue((np.diff(river[:, 2]) <= 1e-4).all(), "running down all the way")
+        self.assertEqual(len(made.ways.villages), 1)
+        self.assertGreater(len(made.ways.villages[0].houses), 2)
+        self.assertEqual(sum(len(road.bridges) for road in made.ways.roads), 1, "over the river")
+        self.assertGreater(made.cover.weights["FOREST"][at(-60, -40)], 0.9)
+
+    def test_what_no_map_can_be(self) -> None:
+        wrong: list[tuple[Any, str]] = [
+            ([{"what": "MOUNTAIN", "at": (0, 0)}], "MOUNTAINS"), ([{"what": "SEA"}], "has no place"),
+            ([{"what": "SEA", "at": (0, 0), "width": -1, "size": 3}], "unknown key 'size'"),
+            ([{"what": "RIVER", "path": [(0, 0)]}], "path must be 2 or more"),
+            ("/no/such/picture.png", "no picture"), (3, "painted must be")]
+        for source, message in wrong:
+            with self.subTest(source=str(source)), self.assertRaisesRegex(ValueError, message):
+                _ = painted.read(source, 512)
+        with self.assertRaisesRegex(ValueError, "not both"):
+            _ = landscape.make_land(painted=PLAN, field=land("HILLS"))
+
+
+class SeasonTest(Clean):
+    def test_the_sun_goes_round_and_the_scene_has_one(self) -> None:
+        noon, evening, night = (landscape.daylight(hour) for hour in (12, 19, 24))
+        self.assertGreater(noon["height"], evening["height"])
+        self.assertLess(night["height"], 0.0)
+        self.assertAlmostEqual(noon["bearing"], 180.0, delta=1.0)
+        self.assertAlmostEqual(landscape.daylight(12, latitude=-45)["bearing"] % 360.0, 0.0, delta=1.0)
+        self.assertEqual(sum(sky.RECORD in obj for obj in bpy.data.objects), 1)
+        with self.assertRaises(ValueError):
+            _ = landscape.daylight(25)
+
+    def test_months_have_names(self) -> None:
+        self.assertEqual(seasons.month_of("autumn"), seasons.SEASONS["AUTUMN"])
+        self.assertEqual(seasons.month_of(13), 1.0)
+        with self.assertRaisesRegex(ValueError, "WINTER"):
+            _ = seasons.month_of("WINTR")
+        with self.assertRaisesRegex(ValueError, "no landscape"):
+            _ = landscape.season("WINTER")
+
+
+class ChangeTest(Clean):
+    def test_change_a_landscape(self) -> None:
+        settings: dict[str, Any] = {"size": 200, "detail": "LOW", "density": 0.3, "rivers": 1, "lakes": 0, "waterfalls": 0}
+        first = _mcp.landscape_build("HILLS", {**settings, "seed": 1, "hour": 10})
+        self.assertIsNotNone(bpy.data.objects.get("Landscape Sun"))
+        ground = bpy.data.objects[first["terrain"]]
+        # The season and the hour change at once, in the land that is there.
+        quick = _mcp.landscape_change(None, {"season": "WINTER", "hour": 9}, False, 40)
+        self.assertEqual((quick["season"], quick["hour"]), (1.0, 9.0))
+        self.assertEqual(bpy.data.objects[first["terrain"]], ground)
+        self.assertEqual(seasons.now(), 1.0)
+        tree = seasons.group()
+        assert tree is not None
+        assert tree.animation_data is not None
+        self.assertIsNotNone(tree.animation_data.action)
+        bare = bpy.data.collections.get("Oak Models")
+        if bare is not None:
+            self.assertEqual(len(bare.objects), 9)
+        # Anything else builds it again in its place, the rest as it was.
+        second = _mcp.landscape_change(first["terrain"], {"villages": 1, "houses": 5}, False, None)
+        self.assertEqual(second["collection"], first["collection"])
+        self.assertEqual(second["relief"][1], first["relief"][1])
+        self.assertEqual(len(second["villages"]), 1)
+        was = _mcp.landscape_change(None, {}, False, None)
+        self.assertEqual((was["seed"], was["villages"], was["density"], was["hour"], was["season"]), (1, 1, 0.3, 9.0, 1.0))
+        self.assertEqual(sum(sky.RECORD in obj for obj in bpy.data.objects), 1)
+        wrong: list[tuple[dict[str, Any], str]] = [({"river": 3}, "rivers"), ({"climate": "MARS"}, "climate")]
+        for bad, message in wrong:
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, message):
+                _ = landscape.change(**bad)
+        with self.assertRaisesRegex(ValueError, "keyframed"):
+            _ = landscape.change(frame=3, seed=4)
+        # Sculpting is not undone unasked.
+        mesh = bpy.data.objects[second["terrain"]].data
+        assert isinstance(mesh, bpy.types.Mesh)
+        self.assertFalse(landscape.sculpted())
+        mesh.vertices[100].co.z += 3.0
+        self.assertTrue(landscape.sculpted())
+        with self.assertRaisesRegex(ValueError, "discard_edits"):
+            _ = landscape.change(seed=2)
+        self.assertEqual(landscape.change(seed=2, discard_edits=True)["collection"], "Landscape")
+
+    def test_a_painted_one_keeps_its_map(self) -> None:
+        first = landscape.build(painted=PLAN, size=512, detail="LOW", density=0.1, houses=4)
+        self.assertEqual(first["kind"], "PAINTED")
+        home = bpy.data.collections[first["collection"]]
+        land_map = home[assemble.MAPS[0]]
+        self.assertTrue(land_map.packed_file)
+        second = landscape.change(seed=3)
+        self.assertEqual((second["kind"], len(second["lakes"]), len(second["villages"])), ("PAINTED", 1, 1))
+        self.assertEqual(bpy.data.collections[second["collection"]][assemble.MAPS[0]], land_map)
+        third = landscape.change(painted=[{"what": "MOUNTAINS", "at": (0, 0), "radius": 100}], rivers=0, lakes=0)
+        self.assertEqual((third["lakes"], third["villages"], third["sea_level"]), ([], [], None))
 
 
 class BuildTest(Clean):
@@ -367,6 +584,8 @@ class PanelTest(Clean):
         self.assertEqual({name for name, _, _ in panel._CLIMATES}, set(biomes.CLIMATES))
         self.assertEqual({name for name, _, _ in panel._BIOMES}, set(biomes.BIOMES))
         self.assertEqual({name for name, _, _ in panel._DETAIL}, set(assemble.DETAIL))
+        self.assertEqual({name for name, _, _ in panel._HOUSES}, set(STYLES))
+        self.assertEqual((panel._RECORD, panel._SUN), (_make.LANDSCAPE, sky.RECORD))
         given = bpy.context.scene.agent_landscape
         given.kind, given.size, given.detail, given.density, given.caves = "HILLS", 200.0, "LOW", 0.3, 0
         given.choose, given.biomes = True, {"AUTUMN"}
@@ -374,11 +593,40 @@ class PanelTest(Clean):
         self.assertIn("Landscape Terrain", bpy.context.view_layer.objects)
         self.assertEqual(bpy.ops.agent_bridge.landscape(), {'FINISHED'})
         self.assertEqual([c.name for c in bpy.data.collections if "agent_landscape" in c], ["Landscape"])
+        # What it was built from comes back into the panel; the month and the hour act at once.
+        given.seed, given.density, given.month, given.hour = 7, 2.0, 1.0, 9.0
+        self.assertEqual((seasons.now(), landscape.settings_of()["hour"]), (1.0, 9.0))
+        self.assertEqual(bpy.ops.agent_bridge.landscape_settings(), {'FINISHED'})
+        self.assertEqual((given.seed, round(given.density, 3), given.source, set(given.biomes)), (0, 0.3, "KIND", {"AUTUMN"}))
+        self.assertEqual(bpy.ops.agent_bridge.landscape_key(), {'FINISHED'})
         given.biomes = set()
         with self.assertRaisesRegex(RuntimeError, "Pick a biome"):
             _ = bpy.ops.agent_bridge.landscape()
         self.assertEqual(bpy.ops.agent_bridge.cave(size=20, chambers=2, tunnel=1.5), {'FINISHED'})
         self.assertIn("Cave", bpy.context.view_layer.objects)
+
+    def test_a_map_is_painted_and_built_from(self) -> None:
+        _ = addon_utils.enable("agent_bridge")
+        self.addCleanup(addon_utils.disable, "agent_bridge")
+        given = bpy.context.scene.agent_landscape
+        given.size, given.detail, given.density, given.caves = 200.0, "LOW", 0.1, 0
+        given.source = 'MAP'
+        with self.assertRaisesRegex(RuntimeError, "no map"):
+            _ = bpy.ops.agent_bridge.landscape()
+        self.assertEqual(bpy.ops.agent_bridge.landscape_map(), {'FINISHED'})
+        self.assertEqual((bpy.context.mode, bpy.context.object), ('PAINT_TEXTURE', given.map_sheet))
+        self.assertEqual(tuple(given.map_sheet.dimensions[:2]), (200.0, 200.0))
+        drawn = painted.draw([{"what": "LAKE", "at": (0, 0), "radius": 30}], 200)
+        lake = painted.images(drawn)[0]
+        given.map_land.pixels.foreach_set(np.array(lake.pixels[:], dtype=np.float32))
+        self.assertEqual(bpy.ops.agent_bridge.landscape(), {'FINISHED'}, "it puts the sheet away itself")
+        self.assertEqual((bpy.context.mode, given.map_sheet), ('OBJECT', None))
+        self.assertNotIn("Landscape Map", bpy.data.objects)
+        home = bpy.data.collections["Landscape"]
+        self.assertEqual(home["agent_map_land"], given.map_land)
+        given.source = 'KIND'
+        self.assertEqual(bpy.ops.agent_bridge.landscape_settings(), {'FINISHED'})
+        self.assertEqual(given.source, 'MAP')
 
 
 if __name__ == "__main__":

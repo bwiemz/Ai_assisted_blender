@@ -101,7 +101,7 @@ class TableTest(unittest.TestCase):
 
 class MakeTest(Clean):
     def test_every_quick_kind_is_made_and_changed_in_place(self) -> None:
-        self.assertEqual(set(QUICK) | {"CHARACTER", "HAIR", "GARMENT"}, set(THINGS))
+        self.assertEqual(set(QUICK) | {"CHARACTER", "ANIMAL", "HAIR", "GARMENT"}, set(THINGS))
         for kind, (given, other) in QUICK.items():
             with self.subTest(kind=kind):
                 _ = bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)

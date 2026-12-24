@@ -43,6 +43,7 @@ from . import style as _style
 from ._numbers import whole
 
 __all__ = (
+    "animal",
     "api_reference",
     "build_node_tree",
     "checkpoint",
@@ -52,6 +53,8 @@ __all__ = (
     "critique_submit",
     "diagnostic_sheet",
     "encoder_panels",
+    "film_strip",
+    "find_space",
     "generate_cancel",
     "generate_load",
     "generate_start",
@@ -59,6 +62,7 @@ __all__ = (
     "image_framing",
     "landscape_build",
     "landscape_cave",
+    "landscape_change",
     "library_search",
     "look",
     "loop_abandon",
@@ -74,10 +78,14 @@ __all__ = (
     "pairwise_resolve",
     "pointed_at",
     "qa_sheet",
+    "recipe_make",
+    "recipe_save",
+    "recipes",
     "reference_match",
     "render",
     "resolve_object",
     "rna_schema",
+    "scene_map",
     "snapshot",
 )
 
@@ -722,6 +730,155 @@ def landscape_build(kind: str, options: Mapping[str, Any]) -> dict[str, Any]:
     return dict(landscape.build(kind, **options))
 
 
+def landscape_change(name: str | None, settings: Mapping[str, Any], discard_edits: bool, frame: int | None) -> dict[str, Any]:
+    """``agent.landscape.change``; with no ``settings``, what the landscape was built from."""
+    from . import landscape
+
+    if not settings:
+        return dict(landscape.settings_of(name))
+    return dict(landscape.change(name, discard_edits=discard_edits, frame=frame, **settings))
+
+
+def animal(kind: str | None, options: Mapping[str, Any], moving: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.animal``: make an animal, or give one's mesh a skeleton, and have it walk.
+
+    :param options: ``name``: the mesh to rig, or an animal rigged before (its mesh or armature), and which way it
+        faces (``forward``); without one a new animal of ``kind`` is made: ``height``, ``colour``, ``at``.
+    :param moving: What ``animal.gait`` takes; with no ``gait`` it is left standing.
+    """
+    from . import animal as animals
+
+    given = dict(options)
+    name = given.pop("name", None)
+    told: dict[str, Any] = {}
+    obj = None if name is None else bpy.data.objects.get(name)
+    if name is not None and obj is None:
+        raise ValueError(f"no object named {name!r}")
+    armature = next((o for o in (obj, obj.parent) if o is not None and animals.MARK in o), None) if obj is not None else None
+    if armature is None:
+        at = given.pop("at", None)
+        forward = given.pop("forward", None)
+        if obj is None:
+            obj = animals.body("DOG" if kind is None else kind, **given)
+            kind = kind or "DOG"
+            forward = (0.0, -1.0, 0.0)
+        elif given or at is not None:
+            raise ValueError(f"{', '.join([*given, *(['at'] if at is not None else [])])}: only for a new animal; leave out name")
+        told = dict(animals.rig(obj, kind, forward=forward))
+        bound = told.pop("bound")
+        told["unreached_vertices"] = bound["unreached_vertices"]
+        armature = bpy.data.objects[told["armature"]]
+        if at is not None:
+            armature.location = at
+    else:
+        told["armature"] = armature.name
+    if moving.get("gait") is not None:
+        action = animals.gait(armature, **moving)
+        told["action"] = action.name
+        told["frames"] = [round(v) for v in action.frame_range]
+        told["speed"] = round(float(action["agent_speed"]), 4)
+    bpy.context.view_layer.update()
+    return told
+
+
+_FILM_OPTIONS = ("frames", "action", "frame_range", "view", "mode", "size", "columns", "follow", "feet", "ground", "loop")
+
+
+def film_strip(objects: Sequence[str], options: Mapping[str, Any], *, picture: bool = True) -> dict[str, Any]:
+    """
+    ``agent.filmstrip``: an animation measured and (with ``picture``) drawn, many frames in one PNG.
+
+    :param options: What ``filmstrip.strip`` takes; without ``picture`` those for the drawing are not used.
+    :return: ``filmstrip.strip``'s answer with ``png_base64`` in place of its file.
+    """
+    from . import filmstrip
+
+    unknown = [key for key in options if key not in _FILM_OPTIONS]
+    if unknown:
+        raise ValueError(f"unknown option {unknown[0]!r}{_schema.suggest(unknown[0], _FILM_OPTIONS)}")
+    figures = [resolve_object(name) for name in _names("objects", objects)]
+    given = {key: value for key, value in options.items() if value is not None}
+    if not picture:
+        kept = ("action", "frame_range", "feet", "ground", "loop")
+        return dict(filmstrip.measure(figures, **{key: given[key] for key in kept if key in given}))
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_film_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        found = dict(filmstrip.strip(figures, filepath=str(path), **given))
+        found["png_base64"] = base64.b64encode(path.read_bytes()).decode("ascii")
+    finally:
+        path.unlink(missing_ok=True)
+    del found["filepath"]
+    return found
+
+
+def scene_map(options: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.scenemap.survey``: what is where and what is free, with a plan of it.
+
+    :param options: What ``survey`` takes but ``filepath``.
+    :return: Its answer, with the plan as ``png_base64`` in place of its file (unless ``picture`` is off).
+    """
+    from . import scenemap
+
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_plan_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        found = dict(scenemap.survey(filepath=str(path), **options))
+        if "filepath" in found:
+            found["png_base64"] = base64.b64encode(path.read_bytes()).decode("ascii")
+            del found["filepath"]
+    finally:
+        path.unlink(missing_ok=True)
+    return found
+
+
+def find_space(thing: str | Sequence[float], options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.scenemap.fit``: where a thing fits, and with ``place`` put there."""
+    from . import scenemap
+
+    return scenemap.fit(thing, **options)
+
+
+def recipes(name: str | None = None, query: str = "", steps: bool = False, step: int | None = None) -> dict[str, Any]:
+    """
+    ``agent.recipes``: one recipe by ``name`` (``read``), the requests that worked so far with ``steps`` or one
+    of them by number, else the recipes ``query`` finds.
+    """
+    from . import recipes as _recipes
+
+    if name is not None:
+        return dict(_recipes.read(name))
+    if steps or step is not None:
+        return {"steps": _recipes.steps(step)}
+    return dict(_recipes.find(query))
+
+
+def recipe_save(name: str, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.recipes.save``."""
+    from . import recipes as _recipes
+
+    return dict(_recipes.save(name, **options))
+
+
+def recipe_make(name: str | None = None, object_name: str | None = None, settings: Mapping[str, Any] | None = None,
+                at: Sequence[float] | None = None, turned: float = 0.0, force: bool = False) -> dict[str, Any]:
+    """``agent.recipes.make`` the recipe called ``name``, or ``change`` what one made."""
+    from . import recipes as _recipes
+
+    if (name is None) == (object_name is None):
+        raise ValueError("give either name, to make a recipe, or object_name, to change what one made")
+    if object_name is not None:
+        if at is not None or turned:
+            raise ValueError("at and turned are for a new one; one that is there stays where it is")
+        return dict(_recipes.change(resolve_object(object_name), settings, force=force))
+    assert name is not None
+    return dict(_recipes.make(name, settings, at=at, turned=turned))
+
+
 def landscape_cave(under: str | None, options: Mapping[str, Any]) -> dict[str, Any]:
     """
     ``agent.landscape.dig``: a cave on its own, or under a landscape's terrain.
@@ -849,7 +1006,10 @@ def checkpoint(
         else:
             (_checkpoint.restore if action == "restore" else _checkpoint.drop)(name)
     elif action == "clear":
-        _checkpoint.clear()
+        # Not the internal ones: the chat in Blender's window goes back by them, for the person.
+        for kept, _ in _checkpoint.list():
+            if not kept.startswith("__"):
+                _checkpoint.drop(kept)
     elif action != "list":
         raise ValueError(f"unknown action {action!r}; actions: push, restore, drop, list, clear, diff")
     listing = [{"name": n, "bytes": size} for n, size in _checkpoint.list()]

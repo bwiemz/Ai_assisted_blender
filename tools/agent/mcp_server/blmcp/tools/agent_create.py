@@ -18,7 +18,7 @@ from mcp.types import ToolAnnotations  # pylint: disable=import-error,no-name-in
 from blmcp.tools_helpers.agent_call import call_agent
 
 _Kind = Literal["TOWN", "BUILDING", "ROOF", "STAIRS", "ARCH", "TREE", "ROCK", "RAILING", "BRIDGE", "TRACK", "TUBE",
-                "CHARACTER", "HAIR", "GARMENT"]
+                "CHARACTER", "ANIMAL", "HAIR", "GARMENT"]
 
 
 def register(mcp: FastMCP) -> None:
@@ -35,7 +35,7 @@ def register(mcp: FastMCP) -> None:
         """
         Make a finished thing from a few settings, or change one made this way: a town with streets,
         houses, trees and lamps; a building, roof, stairs, arch, tree or plant, rock; a railing,
-        bridge, railway or pipe along a curve; a rigged character, and hair and clothes for it.
+        bridge, railway or pipe along a curve; a rigged character, and hair and clothes for it; a rigged animal (``agent_animal`` does more).
         The user has the same things, with the same settings, in the Create panel: either of you
         can change what the other made.
 
@@ -47,7 +47,7 @@ def register(mcp: FastMCP) -> None:
         ``object_name``: change that thing instead, giving only the settings that differ (none: make
         it again, along its edited curve). It keeps its name, place, modifiers and your materials. One
         whose mesh was edited by hand is refused unless ``force``, which loses the edits: ask
-        first. A CHARACTER is changed by its shape keys (``agent.hero.sliders``), not here.
+        first. A CHARACTER is changed by its shape keys (``agent.hero.sliders``), an ANIMAL by ``agent_animal``.
 
         Returns the object's name, its settings, what it is on and the seconds it took: under one for
         most, a few for a TOWN, CHARACTER or GARMENT.
