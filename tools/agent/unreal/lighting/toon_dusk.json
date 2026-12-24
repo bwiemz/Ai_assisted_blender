@@ -1,0 +1,59 @@
+{
+ "description": "Dusk toon rig: a low orange sun (6000 lux) from the side, a violet sky fill, an orange rim from behind, a one-pixel purple-black post-process outline, more saturation and contrast. Its EV100 is log2(6000 / pi).",
+ "key": {
+  "rotation": {
+   "pitch": -12.0,
+   "yaw": -110.0
+  },
+  "intensity": 6000.0,
+  "color": [
+   1.0,
+   0.6,
+   0.36
+  ]
+ },
+ "fill": {
+  "intensity": 0.5,
+  "color": [
+   0.42,
+   0.38,
+   0.75
+  ]
+ },
+ "rim": {
+  "rotation": {
+   "pitch": -8.0,
+   "yaw": 60.0
+  },
+  "intensity": 9000.0,
+  "color": [
+   1.0,
+   0.5,
+   0.3
+  ]
+ },
+ "exposure_ev100": 10.9,
+ "outline": {
+  "enabled": true,
+  "width": 1.0,
+  "color": [
+   0.08,
+   0.03,
+   0.1
+  ],
+  "depth_threshold": 0.1,
+  "normal_threshold": 1.5
+ },
+ "grading": {
+  "saturation": 1.15,
+  "contrast": 1.1
+ },
+ "post": {
+  "bloom_intensity": 0.0,
+  "vignette_intensity": 0.0,
+  "motion_blur_amount": 0.0,
+  "tone_curve_amount": 0.0,
+  "expand_gamut": 0.0,
+  "blue_correction": 0.0
+ }
+}

@@ -167,6 +167,9 @@ class Parametrizer {
     int flag_adaptive_scale = 0;
     int flag_aggresive_sat = 0;
     int flag_minimum_cost_flow = 0;
+    // Blender agent: `rho` is given per vertex before Initialize() as a target edge-length
+    // multiplier (1 = uniform), and drives subdivision and the scale field.
+    int flag_custom_density = 0;
 };
 
 extern void generate_adjacency_matrix_uniform(const MatrixXi& F, const VectorXi& V2E,

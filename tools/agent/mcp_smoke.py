@@ -1,0 +1,1143 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""
+End-to-end test of the installed BlenderAgent MCP stack: a headless blender-agent running the
+Agent MCP Bridge on a free port, and the installed MCP server driven over stdio by the official
+MCP client. Run with the server's venv after tools/agent/install.sh::
+
+    ~/BlenderAgent/install/mcp_server/.venv/bin/python tools/agent/mcp_smoke.py
+
+Never touches port 9876 (stock Blender MCP) or 9877 (an interactive blender-agent).
+``--units`` runs only the in-process checks of the server's helpers (no Blender needed).
+"""
+
+import ast
+import asyncio
+import base64
+import importlib.util
+import json
+import os
+import shlex
+import signal
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, cast
+from unittest import mock
+
+from agent_paths import BLENDER, ROOT
+from blmcp.tools_helpers import bridge_process, jobs
+from blmcp.tools_helpers.blender_cli import ERROR_PREFIX, RESULT_PREFIX, run_blender_cli
+from blmcp.tools_helpers.connection import token_path
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.types import CallToolResult, ImageContent, TextContent
+
+SERVER = ROOT / "install" / "mcp_server" / ".venv" / "bin" / "blender-agent-mcp"
+CRITIC_WORKER = Path(__file__).resolve().parent / "critic" / "worker.py"
+RESERVED_PORTS = {9876, 9877}
+
+
+def free_port() -> int:
+    while True:
+        with socket.socket() as sock:
+            sock.bind(("localhost", 0))
+            port = int(sock.getsockname()[1])
+        if port not in RESERVED_PORTS:
+            return port
+
+
+def start_bridge(port: int, labels: str) -> subprocess.Popen[bytes]:
+    """A headless bridge on ``port`` whose label store (G1 and G3 rows, critiques, pairs) is ``labels``."""
+    proc = subprocess.Popen(
+        [str(BLENDER), "--background", "--factory-startup", "--online-mode", "--addons", "agent_bridge",
+         "--command", "agent_bridge", "--port", str(port)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "BLENDER_AGENT_LABELS": labels})
+    deadline = time.monotonic() + 60.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"bridge exited with {proc.returncode}")
+        try:
+            with socket.create_connection(("localhost", port), timeout=0.5):
+                return proc
+        except OSError:
+            time.sleep(0.2)
+    proc.kill()
+    raise RuntimeError("bridge did not start listening within 60 s")
+
+
+class Checks:
+    def __init__(self) -> None:
+        self.failures: list[str] = []
+
+    def check(self, condition: bool, what: str) -> None:
+        print(("ok   " if condition else "FAIL ") + what)
+        if not condition:
+            self.failures.append(what)
+
+
+def result_of(answer: dict[str, Any]) -> dict[str, Any]:
+    """The ``result`` dict in a tool's answer, or an empty dict when there is none."""
+    inner = answer.get("result")
+    return cast("dict[str, Any]", inner) if isinstance(inner, dict) else {}
+
+
+def text_of(result: CallToolResult) -> str:
+    return "\n".join(c.text for c in result.content if isinstance(c, TextContent))
+
+
+def json_of(result: CallToolResult) -> dict[str, Any]:
+    if result.structuredContent is not None:
+        content = result.structuredContent
+        # FastMCP wraps non-object return types as {"result": ...}.
+        inner = content.get("result")
+        return cast("dict[str, Any]", inner) if isinstance(inner, dict) and len(content) == 1 else content
+    if result.isError:
+        raise RuntimeError(f"the tool failed: {text_of(result)}")
+    return cast("dict[str, Any]", json.loads(text_of(result)))
+
+
+def make_ledger(folder: str) -> None:
+    """
+    Create a throwaway spend ledger in ``folder``: the server's tools never create one, since
+    a recreated ledger would forget the breaker. The source tree's ledger code shares the
+    installed one's schema.
+    """
+    source = Path(__file__).resolve().parent / "spend" / "ledger.py"
+    spec = importlib.util.spec_from_file_location("smoke_spend_ledger", source)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {source}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # @dataclass looks its module up while the module runs
+    try:
+        spec.loader.exec_module(module)
+        module.Ledger(Path(folder) / "spend.sqlite", create=True)
+    finally:
+        del sys.modules[spec.name]
+
+
+def start_critic(labels: str) -> subprocess.Popen[str]:
+    """The critic worker with only its weightless fake model in use, on a private port, reading ``labels``."""
+    return subprocess.Popen([sys.executable, str(CRITIC_WORKER), "--port", "0", "--mode", "RESIDENT"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                            env={**os.environ, "BLENDER_AGENT_LABELS": labels})
+
+
+async def run(port: int, checks: Checks, labels: str) -> None:
+    # The spend tools write to a throwaway label store (``labels``, the bridge's too), never the
+    # real ledger; the critic worker (the weightless fake model, on a private port) reads the same one.
+    make_ledger(labels)
+    worker = start_critic(labels)
+    try:
+        assert worker.stdout is not None
+        ready = worker.stdout.readline()
+        checks.check(ready.startswith("AGENT_CRITIC_READY "), f"the critic worker starts (got {ready!r})")
+        critic = str(json.loads(ready.split(" ", 1)[1])["port"]) if ready.startswith("AGENT_CRITIC_READY ") else "0"
+        await run_session(port, checks, labels, critic)
+    finally:
+        worker.kill()
+        _ = worker.wait(10)
+        if worker.stdout is not None:
+            worker.stdout.close()
+
+
+async def check_encoder(session: ClientSession, checks: Checks, labels: str) -> None:
+    """agent_encoder_scores: the cube's panels drawn in Blender, scored by the fake model (no weights)."""
+    found = json_of(await session.call_tool("agent_encoder_scores", {
+        "objects": ["Cube"], "views": ["front", "back"], "models": ["fake"]}))
+    scores = cast("dict[str, dict[str, float]]", found.get("scores") or {})
+    checks.check(found.get("available") is True and set(scores.get("fake", {})) == {"front", "back"}
+                 and found.get("advisory") == {"fake": True} and found.get("worst", {}).get("fake") in ("front", "back"),
+                 f"agent_encoder_scores scores the cube's front and back (got {json.dumps(found)[:300]})")
+    sheet = Path(str(found.get("sheet")))
+    listing = sheet / "panels.json"
+    listed = cast("dict[str, list[object]]", json.loads(listing.read_text(encoding="utf-8")) if listing.is_file() else {})
+    checks.check(sheet.is_relative_to(Path(labels) / "sheets") and len(listed.get("panels", [])) == 4,
+                 f"its panels (2 views x CLAY, SILHOUETTE) are in the label store's sheets (got {sheet})")
+    unknown = json_of(await session.call_tool("agent_encoder_scores", {"objects": ["Cube"], "views": ["front"],
+                                                                      "models": ["nope"]}))
+    checks.check("unknown model" in str(unknown.get("error")), f"an unknown model is named (got {unknown})")
+
+
+def g3_rows(labels: str) -> list[tuple[Any, ...]]:
+    """The G3 rows in the throwaway label store ``labels``."""
+    store = Path(labels) / "labels.sqlite"
+    if not store.is_file():
+        return []
+    conn = sqlite3.connect(store)
+    try:
+        query = 'SELECT "check", region, value, passed, advisory FROM gate_results WHERE gate = ? ORDER BY id'
+        return conn.execute(query, ("G3",)).fetchall()
+    finally:
+        conn.close()
+
+
+async def check_critique(session: ClientSession, checks: Checks, labels: str) -> None:
+    """Gate 3's harness: a rubric packet of the cube, its answer recorded, and an A/B pair in both orders."""
+    made = await session.call_tool("agent_critique_packet", {"objects": ["Cube"], "asset_id": "smoke-cube",
+                                                             "questions": ["melted_edges", "topology"], "size": 64})
+    pictures = [c for c in made.content if isinstance(c, ImageContent)]
+    texts = [json.loads(c.text) for c in made.content if isinstance(c, TextContent) and c.text.startswith("{")]
+    found: dict[str, Any] = texts[0] if texts else {}
+    asked = [q.get("id") for q in cast("list[dict[str, Any]]", found.get("questions", []))]
+    packet = str(found.get("packet"))
+    checks.check(not made.isError and len(pictures) == 1 and asked == ["melted_edges", "topology"]
+                 and found.get("parts") == ["Cube"] and found.get("schema", {}).get("properties", {})
+                 .get("answers", {}).get("required") == asked and Path(packet).is_relative_to(Path(labels) / "critiques")
+                 and found.get("asset_id") == "smoke-cube",
+                 f"agent_critique_packet gives the sheet, its questions and schema (got {text_of(made)[:300]})")
+    answer = {"answers": {"melted_edges": "no", "topology": "yes"},
+              "critique": [{"part": "Cube", "defect": "bad_topology", "severity": 1}]}
+    wrong = await session.call_tool("agent_critique_submit", {"packet": packet, "answer": {
+        **answer, "critique": [{"part": "Cube", "defect": "wobbly", "severity": 1}]}})
+    checks.check(wrong.isError and "defect" in text_of(wrong) and g3_rows(labels) == [],
+                 f"an unknown defect is refused, naming defect, and nothing is recorded (got {text_of(wrong)[:200]})")
+    sent = json_of(await session.call_tool("agent_critique_submit", {"packet": packet, "answer": answer}))
+    checks.check(sent.get("answers") == answer["answers"]
+                 and g3_rows(labels) == [("melted_edges", None, None, 1, 1), ("topology", None, None, 0, 1),
+                                         ("critique.bad_topology", "Cube", 1.0, 0, 1)],
+                 f"agent_critique_submit records advisory G3 rows (got {sent}, {g3_rows(labels)})")
+    pictured = [f"{labels}/smoke_a.png", f"{labels}/smoke_b.png"]
+    _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+        "import numpy as np\nfrom agent import image\np = np.ones((48, 64, 4), np.float32)\n"
+        f"image.write({pictured[0]!r}, p, origin='TOP')\np[..., 1] = 0.2\n"
+        f"image.write({pictured[1]!r}, p, origin='TOP')\nresult = {{}}")}))
+    paired = await session.call_tool("agent_pairwise_packet", {"a": pictured[0], "b": pictured[1],
+                                                               "question": "Which reads better?"})
+    pair_images = [c for c in paired.content if isinstance(c, ImageContent)]
+    pair_texts = [json.loads(c.text) for c in paired.content if isinstance(c, TextContent) and c.text.startswith("{")]
+    pair: dict[str, Any] = pair_texts[0] if pair_texts else {}
+    orders = [(p.get("order"), p.get("left")) for p in cast("list[dict[str, Any]]", pair.get("packets", []))]
+    checks.check(not paired.isError and len(pair_images) == 2 and orders == [("AB", pictured[0]), ("BA", pictured[1])]
+                 and Path(str(pair.get("path"))).is_relative_to(Path(labels) / "pairs"),
+                 f"agent_pairwise_packet shows the pair in both orders (got {text_of(paired)[:300]})")
+    same = json_of(await session.call_tool("agent_pairwise_resolve", {
+        "pair": str(pair.get("path")), "answer_ab": {"winner": "left"}, "answer_ba": {"winner": "right"}}))
+    split = json_of(await session.call_tool("agent_pairwise_resolve", {
+        "pair": str(pair.get("path")), "answer_ab": {"winner": "left"}, "answer_ba": {"winner": "left"}}))
+    checks.check(same == {"winner": "A", "consistent": True} and split == {"winner": None, "consistent": False},
+                 f"agent_pairwise_resolve: a winner only when both orders agree (got {same}, {split})")
+    relative = await session.call_tool("agent_pairwise_packet", {"a": "smoke_a.png", "b": pictured[1],
+                                                                 "question": "Which reads better?"})
+    checks.check(relative.isError and "absolute" in text_of(relative),
+                 f"a relative picture path is refused (got {text_of(relative)[:200]})")
+
+
+async def check_spend(session: ClientSession, checks: Checks, folder: str) -> None:
+    """The reservation step of paid generation, against a throwaway ledger: no paid call."""
+    good, cut = f"{folder}/input.png", f"{folder}/cut.png"
+    _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+        "import numpy as np\nfrom agent import image\n"
+        "p = np.zeros((1024, 1024, 4), np.float32)\np[200:824, 300:724] = (0.8, 0.1, 0.1, 1.0)\n"
+        f"image.write({good!r}, p, origin='TOP')\n"
+        "p[:, :] = 0.0\np[300:700, 0:400] = (0.8, 0.1, 0.1, 1.0)\n"
+        f"image.write({cut!r}, p, origin='TOP')\nresult = {{}}")}))
+    lite = {"ai_model": "meshy-6-lite", "should_texture": False}
+    made = json_of(await session.call_tool("agent_spend_reserve", {
+        "service": "meshy", "tool": "meshy_image_to_3d", "inputs": {"file_path": good, **lite}, "tier": 3,
+        "asset": "smoke_prop"}))
+    framing = cast("list[dict[str, Any]]", made.get("framing", []))
+    checks.check(isinstance(made.get("reservation"), int) and made.get("est_usd") == 0.1
+                 and len(framing) == 1 and framing[0].get("ok") is True,
+                 f"agent_spend_reserve reserves a framed input at $0.10 (got {json.dumps(made)[:300]})")
+    again = json_of(await session.call_tool("agent_spend_reserve", {
+        "service": "meshy", "tool": "meshy_image_to_3d", "inputs": {"file_path": good, **lite}, "tier": 3,
+        "asset": "smoke_prop"}))
+    checks.check(again.get("fallback") == "LOCAL_OR_TRIAGE" and again.get("queued") == "cap_hit",
+                 f"a second Tier 3 generation is refused and queued for triage (got {json.dumps(again)[:300]})")
+    status = json_of(await session.call_tool("agent_spend_status", {}))
+    live = cast("list[dict[str, Any]]", status.get("live", []))
+    checks.check(status.get("day_usd") == 0 and len(live) == 1 and live[0].get("asset") == "smoke_prop",
+                 f"agent_spend_status lists the live reservation (got {json.dumps(status)[:300]})")
+    _ = json_of(await session.call_tool("agent_spend_result", {"input_hash": made.get("input_hash"),
+                                                              "path": f"{folder}/smoke.glb"}))
+    cached = json_of(await session.call_tool("agent_spend_reserve", {
+        "service": "meshy", "tool": "meshy_image_to_3d", "inputs": {"file_path": good, **lite}, "tier": 2,
+        "asset": "smoke_wall"}))
+    checks.check(cached.get("cached") == f"{folder}/smoke.glb",
+                 f"an input generated before is refused with its cached result (got {json.dumps(cached)[:300]})")
+    edge = json_of(await session.call_tool("agent_spend_reserve", {
+        "service": "meshy", "tool": "meshy_image_to_3d", "inputs": {"file_path": cut, **lite}, "tier": 2,
+        "asset": "smoke_edge"}))
+    edge_framing = cast("list[dict[str, Any]]", edge.get("framing", []))
+    checks.check("framing" in str(edge.get("refused")) and bool(edge_framing)
+                 and "touches_edge" in edge_framing[0].get("problems", []),
+                 f"an input cut at the edge is refused by the framing check (got {json.dumps(edge)[:300]})")
+    remesh = await session.call_tool("agent_spend_reserve", {
+        "service": "meshy", "tool": "meshy_remesh", "inputs": {"input_task_id": "t"}, "tier": 3, "asset": "x"})
+    checks.check(remesh.isError and "meshy_remesh" in text_of(remesh),
+                 f"a processing tool cannot be reserved (got {text_of(remesh)[:200]})")
+
+
+async def run_session(port: int, checks: Checks, labels: str, critic: str) -> None:
+    async with stdio_client(server_params(port, BLENDER_AGENT_LABELS=labels, BLENDER_AGENT_CRITIC_PORT=critic)) \
+            as (read, write), \
+            ClientSession(read, write) as session:
+        _ = await session.initialize()
+        tools = {t.name: t for t in (await session.list_tools()).tools}
+        for name in ("agent_mesh_health", "agent_snapshot", "agent_node_schema", "agent_rna_schema",
+                     "agent_build_node_tree", "agent_checkpoint", "agent_api_reference", "agent_qa_sheet",
+                     "agent_reference_match", "agent_toon_snapshot", "agent_style_check", "agent_library_search",
+                     "agent_spend_reserve", "agent_spend_result", "agent_spend_status", "agent_diagnostic_sheet",
+                     "agent_encoder_scores", "agent_critique_packet", "agent_critique_submit",
+                     "agent_pairwise_packet", "agent_pairwise_resolve", "agent_loop_begin", "agent_loop_step",
+                     "agent_loop_decide", "agent_loop_rebase", "agent_loop_take_regeneration",
+                     "agent_loop_abandon", "agent_run", "agent_render", "agent_memory", "agent_contact"):
+            checks.check(name in tools, f"tool {name} registered")
+        exec_props = tools["execute_blender_code"].inputSchema["properties"]
+        checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
+
+        health = json_of(await session.call_tool("agent_mesh_health", {"object_name": "Cube"}))
+        checks.check(health.get("faces") == 6 and health.get("object") == "Cube", "mesh health of the default cube")
+
+        bad = await session.call_tool("agent_mesh_health", {"object_name": "Cub"})
+        checks.check(bad.isError and "Cube" in text_of(bad), "unknown object is an error naming 'Cube'")
+
+        snap = await session.call_tool(
+            "agent_snapshot", {"objects": ["Cube"], "views": ["front", "three_quarter"], "size": 64})
+        images = [c for c in snap.content if isinstance(c, ImageContent)]
+        size = struct.unpack(">II", base64.b64decode(images[0].data)[16:24]) if images else None
+        checks.check(not snap.isError and size == (128, 64), f"snapshot is a 128x64 PNG (got {size})")
+        checks.check(not [c for c in snap.content if isinstance(c, TextContent)],
+                     f"a cube's snapshot has no wire note (got {text_of(snap)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nbpy.ops.mesh.primitive_ico_sphere_add(subdivisions=6, location=(5, 0, 0))\n"
+            "bpy.context.active_object.name = 'DenseBall'\nresult = {}")}))
+        dense = await session.call_tool("agent_snapshot", {"objects": ["DenseBall"], "views": ["front"], "size": 64})
+        notes = [json.loads(c.text) for c in dense.content if isinstance(c, TextContent) and c.text.startswith("{")]
+        checks.check(not dense.isError and bool(notes) and notes[0].get("wire_skipped") == ["DenseBall"]
+                     and notes[0]["wire_notes"]["DenseBall"]["views_skipped"] == ["front"],
+                     f"a dense mesh's snapshot says its wire was left out (got {text_of(dense)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nbpy.data.objects.remove(bpy.data.objects['DenseBall'])\nresult = {}")}))
+
+        ran = await session.call_tool("agent_run", {"views": ["front"], "size": 64, "code": (
+            "import bpy\nbpy.ops.mesh.primitive_plane_add(location=(3, 0, 0))\n"
+            "bpy.context.active_object.name = 'RunPlane'\nresult = {'made': 'RunPlane'}")})
+        ran_notes = json.loads(text_of(ran)) if not ran.isError else {}
+        ran_images = [c for c in ran.content if isinstance(c, ImageContent)]
+        checks.check(ran_notes.get("objects") == ["RunPlane"] and len(ran_images) == 1
+                     and ran_notes.get("health", {}).get("RunPlane", {}).get("boundary_edges") == 4
+                     and ran_notes.get("result") == {"made": "RunPlane"},
+                     f"agent_run answers with the result, the new object, its health and a picture (got {text_of(ran)[:400]})")
+        broke = await session.call_tool("agent_run", {"code": (
+            "import bpy\nbpy.data.objects.remove(bpy.data.objects['RunPlane'])\nraise ValueError('half way')")})
+        kept = result_of(json_of(await session.call_tool("execute_blender_code", {
+            "code": "import bpy\nresult = {'kept': 'RunPlane' in bpy.data.objects}"})))
+        checks.check("half way" in text_of(broke) and json.loads(text_of(broke)).get("rolled_back") is True
+                     and kept.get("kept") is True, f"a failed agent_run is rolled back (got {text_of(broke)[:400]})")
+        rendered = await session.call_tool("agent_render", {
+            "objects": ["Cube"], "views": ["front"], "size": 48, "quality": "PREVIEW", "engine": "CYCLES",
+            "device": "CPU", "samples": 2})
+        render_images = [c for c in rendered.content if isinstance(c, ImageContent)]
+        render_size = struct.unpack(">II", base64.b64decode(render_images[0].data)[16:24]) if render_images else None
+        checks.check(not rendered.isError and render_size == (48, 48) and '"device": "CPU"' in text_of(rendered),
+                     f"agent_render draws the cube in Cycles (got {render_size}, {text_of(rendered)[:300]})")
+        placed = json_of(await session.call_tool("agent_contact", {"objects": ["RunPlane"]}))
+        checks.check(placed.get("floating", [{}])[0].get("objects") == ["RunPlane"],
+                     f"agent_contact finds the plane floating (got {json.dumps(placed)[:300]})")
+        memory = json_of(await session.call_tool("agent_memory", {}))
+        checks.check(memory.get("meshes_mb") is not None and "advice" in memory,
+                     f"agent_memory reports (got {json.dumps(memory)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nbpy.data.objects.remove(bpy.data.objects['RunPlane'])\nresult = {}")}))
+
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nbpy.ops.mesh.primitive_plane_add()\nface = bpy.context.active_object\n"
+            "face.name = 'QaFace'\nface.shape_key_add(name='Basis')\n"
+            "for name in ('Smile', 'Blink'):\n    face.shape_key_add(name=name).data[0].co.z = 0.5\n"
+            "result = {}")}))
+        qa = await session.call_tool("agent_qa_sheet", {"kind": "expressions", "objects": ["QaFace"], "size": 64})
+        qa_images = [c for c in qa.content if isinstance(c, ImageContent)]
+        qa_texts = [json.loads(c.text) for c in qa.content if isinstance(c, TextContent) and c.text.startswith("{")]
+        checks.check(not qa.isError and len(qa_images) == 1 and bool(qa_texts)
+                     and qa_texts[0].get("panels") == ["Smile", "Blink"],
+                     f"agent_qa_sheet gives the expression sheet and its panels (got {text_of(qa)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {
+            "code": "import bpy\nbpy.data.objects.remove(bpy.data.objects['QaFace'])\nresult = {}"}))
+
+        made = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import agent, numpy, os, tempfile\n"
+            "mask = agent.reference.silhouette(['Cube'], 'front', origin='TOP', size=128)\n"
+            "sheet = numpy.ones((148, 148, 4), dtype=numpy.float32)\n"
+            "sheet[10:138, 10:138][mask] = (0.1, 0.1, 0.1, 1.0)\n"
+            "path = os.path.join(tempfile.mkdtemp(prefix='agent_smoke_'), 'turnaround.png')\n"
+            "result = {'path': str(agent.image.write(path, sheet, origin='TOP'))}")}))
+        sheet_path = str(result_of(made).get("path"))
+        checks.check(sheet_path.endswith("turnaround.png"), f"a turnaround sheet of the cube is written (got {made})")
+        matched = await session.call_tool("agent_reference_match", {
+            "objects": ["Cube"], "reference_path": sheet_path, "views": ["front"]})
+        match_images = [c for c in matched.content if isinstance(c, ImageContent)]
+        match_texts = [json.loads(c.text) for c in matched.content
+                       if isinstance(c, TextContent) and c.text.startswith("{")]
+        checks.check(not matched.isError and len(match_images) == 1 and bool(match_texts)
+                     and match_texts[0].get("mean_iou", 0) >= 0.97 and "front" in match_texts[0].get("views", {}),
+                     f"agent_reference_match matches the cube to its own silhouette (got {text_of(matched)[:200]})")
+        misnamed = await session.call_tool("agent_reference_match", {
+            "objects": ["Cube"], "reference_path": sheet_path, "views": ["frnt"]})
+        checks.check(misnamed.isError and "front" in text_of(misnamed),
+                     f"an unknown view is an error naming 'front' (got {text_of(misnamed)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            f"import shutil, os\nshutil.rmtree(os.path.dirname({sheet_path!r}))\nresult = {{}}")}))
+
+        toon = await session.call_tool("agent_toon_snapshot", {"objects": ["Cube"], "views": ["front"], "size": 64,
+                                                               "light": [1.0, -1.0, 1.0]})
+        toon_images = [c for c in toon.content if isinstance(c, ImageContent)]
+        checks.check(not toon.isError and len(toon_images) == 1 and len(base64.b64decode(toon_images[0].data)) > 100,
+                     f"agent_toon_snapshot draws the cube (got {text_of(toon)[:200]})")
+        orbit = await session.call_tool("agent_snapshot", {"objects": ["Cube"], "views": ["TURNTABLE_6"],
+                                                           "modes": ["SILHOUETTE"], "size": 32})
+        orbit_images = [c for c in orbit.content if isinstance(c, ImageContent)]
+        orbit_size = struct.unpack(">II", base64.b64decode(orbit_images[0].data)[16:24]) if orbit_images else None
+        checks.check(not orbit.isError and orbit_size == (192, 32),
+                     f"agent_snapshot takes a turntable preset and SILHOUETTE (got {orbit_size}, {text_of(orbit)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import agent, bpy\nsource = bpy.data.objects['Cube']\n"
+            "stamp = source.copy()\nstamp.data = source.data.copy()\nstamp.name = 'SmokeParts'\n"
+            "bpy.context.scene.collection.objects.link(stamp)\n"
+            "_ = agent.parts.assign(stamp, ['top' if p.normal.z > 0.5 else 'sides' for p in stamp.data.polygons])\n"
+            "result = {}")}))
+        diagnostic = await session.call_tool("agent_diagnostic_sheet", {
+            "objects": ["SmokeParts"], "views": ["front", "az45el30"], "passes": ["CLAY", "PARTS"], "size": 64,
+            "matcap": "METAL"})
+        sheet_images = [c for c in diagnostic.content if isinstance(c, ImageContent)]
+        sheet_size = struct.unpack(">II", base64.b64decode(sheet_images[0].data)[16:24]) if sheet_images else None
+        sheet_notes = [json.loads(c.text) for c in diagnostic.content
+                       if isinstance(c, TextContent) and c.text.startswith("{")]
+        legend = cast("dict[str, str]", sheet_notes[0].get("legend", {})) if sheet_notes else {}
+        checks.check(not diagnostic.isError and sheet_size == (128, 148) and sorted(legend.values()) == ["sides", "top"],
+                     "agent_diagnostic_sheet draws the stamped cube with its part legend "
+                     + f"(got {sheet_size}, {text_of(diagnostic)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nstamp = bpy.data.objects['SmokeParts']\nmesh = stamp.data\n"
+            "bpy.data.objects.remove(stamp)\nbpy.data.meshes.remove(mesh)\nresult = {}")}))
+        made_guide = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import agent, os, tempfile\n"
+            "path = os.path.join(tempfile.mkdtemp(prefix='agent_smoke_'), 'guide.json')\n"
+            "rules = agent.style.ClassRules(triangles=(1, 100))\n"
+            "agent.style.save(agent.style.Guide(name='smoke', palette=((0.8, 0.8, 0.8),), classes={'prop': rules}), path)\n"
+            "result = {'path': path}")}))
+        guide_path = str(result_of(made_guide).get("path"))
+        styled = json_of(await session.call_tool("agent_style_check", {
+            "objects": ["Cube"], "guide_path": guide_path, "asset_class": "prop"}))
+        style_checks = cast("list[dict[str, Any]]", styled.get("checks", []))
+        nothing: dict[str, Any] = {}
+        triangles = next((c for c in style_checks if c.get("name") == "triangles"), nothing)
+        checks.check(triangles.get("value") == 12 and triangles.get("passed") is True and "passed" in styled,
+                     f"agent_style_check counts the cube's 12 triangles (got {json.dumps(styled)[:300]})")
+        wrong_class = await session.call_tool("agent_style_check", {
+            "objects": ["Cube"], "guide_path": guide_path, "asset_class": "hero"})
+        checks.check(wrong_class.isError and "prop" in text_of(wrong_class),
+                     f"an unknown asset class is an error naming the guide's classes (got {text_of(wrong_class)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            f"import shutil, os\nshutil.rmtree(os.path.dirname({guide_path!r}))\nresult = {{}}")}))
+
+        made_library = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import agent, os, tempfile, bpy\n"
+            "root = os.path.join(tempfile.mkdtemp(prefix='agent_smoke_'), 'lib')\n"
+            "shelf = agent.library.Library(root)\n"
+            "shelf.add([bpy.data.objects['Cube']], name='SmokeCrate', kind='prop', tags=['crate'],\n"
+            "          description='a wooden crate', catalog='props/smoke')\n"
+            "result = {'root': root}")}))
+        library_root = str(result_of(made_library).get("root"))
+        searched = json_of(await session.call_tool("agent_library_search", {
+            "root": library_root, "query": "wooden crate", "kind": "PROP"}))
+        hits = cast("list[dict[str, Any]]", searched.get("results", []))
+        checks.check(len(hits) == 1 and hits[0].get("name") == "SmokeCrate" and hits[0].get("triangles") == 12
+                     and "shape" not in hits[0],
+                     f"agent_library_search finds the crate (got {json.dumps(searched)[:300]})")
+        bad_kind = await session.call_tool("agent_library_search", {"root": library_root, "kind": 3})
+        checks.check(bad_kind.isError and "kind" in text_of(bad_kind),
+                     f"a bad kind is an error naming it (got {text_of(bad_kind)[:200]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            f"import shutil, os\nshutil.rmtree(os.path.dirname({library_root!r}))\nresult = {{}}")}))
+
+        await check_spend(session, checks, labels)
+        await check_encoder(session, checks, labels)
+        await check_critique(session, checks, labels)
+
+        schema = json_of(await session.call_tool("agent_node_schema", {"search": "principled"}))
+        idnames = {n["bl_idname"] for n in schema.get("node_types", [])}
+        checks.check("ShaderNodeBsdfPrincipled" in idnames, "node schema search finds Principled BSDF")
+
+        broken = await session.call_tool("agent_build_node_tree", {
+            "material": "M_Smoke", "spec": {"nodes": {"b": {
+                "type": "ShaderNodeBsdfPrincipled", "inputs": {"Basecolor": [1, 0, 0, 1]}}}}})
+        checks.check(broken.isError and "Base Color" in text_of(broken),
+                     "invalid node spec is rejected with the closest socket name")
+
+        rollback = json_of(await session.call_tool("execute_blender_code", {
+            "checkpoint": True,
+            "code": "import bpy\nbpy.data.objects.remove(bpy.data.objects['Cube'])\nraise ValueError('boom')\n"}))
+        checks.check(rollback.get("status") == "error" and rollback.get("rolled_back") is True,
+                     "failing code with checkpoint reports rolled_back")
+        state = json_of(await session.call_tool("execute_blender_code", {
+            "code": "import bpy\nresult = {'cube': 'Cube' in bpy.data.objects, "
+                    + "'smoke': 'M_Smoke' in bpy.data.materials}"}))
+        checks.check(state.get("result") == {"cube": True, "smoke": False},
+                     f"file unchanged after both failures (got {state.get('result')})")
+
+        listing = json_of(await session.call_tool("agent_checkpoint", {"action": "push", "name": "smoke"}))
+        checks.check([c["name"] for c in listing.get("checkpoints", [])] == ["smoke"], "checkpoint push and list")
+        added = json_of(await session.call_tool("execute_blender_code", {
+            "checkpoint": True,
+            "code": ("import bpy\nbpy.ops.object.select_all(action='DESELECT')\n"
+                     "bpy.ops.mesh.primitive_plane_add()\nresult = {}")}))
+        checks.check(added.get("changes", {}).get("added", {}).get("OBJECT") == ["Plane"],
+                     f"execute with checkpoint reports the objects it added (got {added.get('changes')})")
+        checks.check(added.get("operators_total") == 2, f"execute counts operator calls (got {added})")
+        diff = json_of(await session.call_tool("agent_checkpoint", {"action": "diff", "name": "smoke"}))
+        checks.check(diff.get("changes", {}).get("added", {}).get("OBJECT") == ["Plane"],
+                     f"checkpoint diff lists what changed since a push (got {diff.get('changes')})")
+
+        reference = await session.call_tool("agent_api_reference", {"topic": "health"})
+        checks.check("report" in text_of(reference), "toolkit reference for agent.health")
+
+        # Review Focus 1: a bridge that already answers is used; nothing else is started.
+        checks.check("agent_bridge" in tools, "tool agent_bridge registered")
+        status = json_of(await session.call_tool("agent_bridge", {"action": "status"}))
+        checks.check(status.get("connected") is True and status.get("started_by_server") is False,
+                     f"autostart_reuses_running_bridge: status of a bridge started by hand (got {status})")
+        checks.check(len(bridge_pids(port)) == 1,
+                     f"autostart_reuses_running_bridge: one bridge process on the port (got {bridge_pids(port)})")
+        refused = await session.call_tool("agent_bridge", {"action": "start"})
+        checks.check(refused.isError and "already" in text_of(refused),
+                     "agent_bridge start refuses while a bridge answers")
+
+
+def bridge_pids(port: int) -> list[int]:
+    """The processes running an Agent MCP Bridge on ``port`` (by command line)."""
+    found = subprocess.run(["pgrep", "-f", f"agent_bridge.* --port {port:d}$"],
+                           capture_output=True, text=True, check=False)
+    return [int(pid) for pid in found.stdout.split()]
+
+
+def gone(pid: int, timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for ``pid`` to end (a zombie counts as ended)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            state = Path(f"/proc/{pid:d}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            return True
+        if state == "Z":
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def server_params(port: int, **env: str) -> StdioServerParameters:
+    return StdioServerParameters(command=str(SERVER), args=[], env={
+        **os.environ, "BLENDER_MCP_PORT": str(port), "BLENDER_PATH": str(BLENDER), **env})
+
+
+async def run_autostart(port: int, checks: Checks) -> None:
+    """No bridge on the port: the first call starts a headless one, which ends with the server."""
+    child = None
+    async with stdio_client(server_params(port)) as (read, write), ClientSession(read, write) as session:
+        _ = await session.initialize()
+        first = json_of(await session.call_tool(
+            "execute_blender_code", {"code": "import bpy\nresult = {'background': bpy.app.background}"}))
+        checks.check(first.get("result") == {"background": True},
+                     f"autostart: the call runs in a headless bridge (got {first})")
+        checks.check("headless" in str(first.get("notice", "")), "autostart: the first response carries the notice")
+        second = json_of(await session.call_tool("execute_blender_code", {"code": "result = {'n': 1}"}))
+        checks.check(second.get("result") == {"n": 1} and "notice" not in second,
+                     f"autostart: later responses carry no notice (got {second})")
+        status = json_of(await session.call_tool("agent_bridge", {"action": "status"}))
+        child = status.get("pid")
+        checks.check(status.get("started_by_server") is True and isinstance(child, int),
+                     f"autostart: status names the server's own bridge (got {status})")
+        checks.check(bridge_pids(port) == [child], f"autostart: exactly one bridge (got {bridge_pids(port)})")
+        shot = await session.call_tool("get_screenshot_of_window_as_image", {})
+        checks.check(shot.isError and "agent_snapshot" in text_of(shot),
+                     "headless_screenshot_error: the screenshot tool points to agent_snapshot")
+    checks.check(isinstance(child, int) and gone(child, 15.0),
+                 "child_exits_with_server: the bridge ends when the MCP session closes")
+    checks.check(not token_path(port).exists(), "child_exits_with_server: its token file is removed")
+
+
+async def run_autostart_kill9(port: int, checks: Checks) -> None:
+    """The server killed outright: its bridge still ends (parent-death signal)."""
+    child = None
+    try:
+        async with stdio_client(server_params(port)) as (read, write), ClientSession(read, write) as session:
+            _ = await session.initialize()
+            _ = await session.call_tool("execute_blender_code", {"code": "result = 1"})
+            status = json_of(await session.call_tool("agent_bridge", {"action": "status"}))
+            child = status.get("pid")
+            os.kill(int(status["server_pid"]), signal.SIGKILL)
+            await asyncio.sleep(0.5)
+    except Exception as ex:  # noqa: BLE001 (the session breaks when its server dies; that is the point)
+        print(f"     (session ended: {type(ex).__name__})")
+    checks.check(isinstance(child, int) and gone(child, 15.0),
+                 "child_exits_with_server: the bridge ends after kill -9 of the server")
+
+
+async def run_autostart_off(port: int, checks: Checks) -> None:
+    async with stdio_client(server_params(port, BLENDER_AGENT_AUTOSTART="0")) as (read, write), \
+            ClientSession(read, write) as session:
+        _ = await session.initialize()
+        failed = await session.call_tool("execute_blender_code", {"code": "result = 1"})
+        message = text_of(failed)
+        checks.check(failed.isError and "--command agent_bridge" in message and "_for_cli" in message,
+                     f"autostart_off: the error names the ways to start a bridge (got {message[:300]!r})")
+    checks.check(bridge_pids(port) == [], "autostart_off: no bridge was started")
+
+
+JOB_TOOLS = {"agent_job_start", "agent_job_status", "agent_job_result", "agent_job_cancel"}
+FINISHED = {"DONE", "FAILED", "CANCELLED", "TIMED_OUT"}
+
+
+async def job_status(session: ClientSession, job_id: str) -> dict[str, Any]:
+    return json_of(await session.call_tool("agent_job_status", {"job_id": job_id}))
+
+
+async def wait_for_job(session: ClientSession, job_id: str, states: set[str], timeout: float) -> dict[str, Any]:
+    """Poll ``job_id`` until its state is one of ``states``; the last status either way."""
+    deadline = time.monotonic() + timeout
+    status = await job_status(session, job_id)
+    while status.get("state") not in states and time.monotonic() < deadline:
+        await asyncio.sleep(0.2)
+        status = await job_status(session, job_id)
+    return status
+
+
+async def run_jobs(port: int, checks: Checks) -> None:
+    """Long jobs in background Blender processes, next to a live (autostarted) bridge."""
+    with tempfile.TemporaryDirectory() as jobs_dir:
+        async with stdio_client(server_params(port, BLENDER_AGENT_JOBS_DIR=jobs_dir)) as (read, write), \
+                ClientSession(read, write) as session:
+            _ = await session.initialize()
+            tools = {tool.name for tool in (await session.list_tools()).tools}
+            checks.check(JOB_TOOLS <= tools, f"job tools registered (missing {JOB_TOOLS - tools})")
+            _ = await session.call_tool("execute_blender_code", {
+                "code": ("import bpy\nbpy.ops.mesh.primitive_cube_add()\n"
+                         "bpy.context.active_object.name = 'LiveMade'\nresult = {}")})
+
+            steps = json_of(await session.call_tool("agent_job_start", {"label": "steps", "code": (
+                "import time, bpy, agent\nprint('hello from the job')\n"
+                "for i in range(5):\n    agent.job.progress(i / 5, f'step {i}')\n    time.sleep(0.3)\n"
+                "result = {'answer': 42, 'live': 'LiveMade' in bpy.data.objects}")}))
+            job = str(steps.get("job_id"))
+            progress: list[float] = []
+            status = await job_status(session, job)
+            while status.get("state") in {"QUEUED", "RUNNING"}:
+                if status.get("state") == "RUNNING" and isinstance(status.get("progress"), (int, float)):
+                    progress.append(float(status["progress"]))
+                await asyncio.sleep(0.1)
+                status = await job_status(session, job)
+            checks.check(bool(progress) and all(0.0 <= p <= 1.0 for p in progress),
+                         f"job_runs_and_reports_progress: progress while RUNNING (got {progress})")
+            checks.check("hello from the job" in "\n".join(status.get("log_tail", [])),
+                         f"job status carries the log tail (got {status.get('log_tail')})")
+            result = json_of(await session.call_tool("agent_job_result", {"job_id": job}))
+            checks.check(result.get("state") == "DONE" and result_of(result).get("answer") == 42,
+                         f"job_runs_and_reports_progress: DONE with the result (got {result})")
+            checks.check(result_of(result).get("live") is True,
+                         "job_from_live_sees_live_state: the job sees an object made live")
+
+            made = json_of(await session.call_tool("agent_job_start", {"code": (
+                "import bpy, agent\nmesh = bpy.data.meshes.new('JobMade')\n"
+                "mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])\n"
+                "obj = bpy.data.objects.new('JobMade', mesh)\nbpy.context.scene.collection.objects.link(obj)\n"
+                "result = {'path': agent.job.save([obj])}")}))
+            _ = await wait_for_job(session, str(made.get("job_id")), FINISHED, 60.0)
+            output = json_of(await session.call_tool("agent_job_result", {"job_id": made.get("job_id")}))
+            outputs = output.get("outputs", [])
+            checks.check(len(outputs) == 1 and result_of(output).get("path") == outputs[0],
+                         f"job_output_round_trip: the job lists its saved output (got {output})")
+            if outputs:
+                loaded = json_of(await session.call_tool("execute_blender_code", {
+                    "code": f"import agent\nresult = {{'names': agent.job.load({outputs[0]!r})}}"}))
+                checks.check(result_of(loaded).get("names") == ["JobMade"],
+                             f"job_output_round_trip: agent.job.load brings it into the live file (got {loaded})")
+
+            long = json_of(await session.call_tool("agent_job_start", {"code": "import time\ntime.sleep(30)\nresult = {}"}))
+            long_id = str(long.get("job_id"))
+            _ = await wait_for_job(session, long_id, {"RUNNING"} | FINISHED, 30.0)
+            _ = await session.call_tool("agent_job_cancel", {"job_id": long_id})
+            cancelled = await wait_for_job(session, long_id, FINISHED, 15.0)
+            checks.check(cancelled.get("state") == "CANCELLED", f"job_cancel: the job ends CANCELLED (got {cancelled})")
+
+            slow = json_of(await session.call_tool("agent_job_start", {
+                "code": "import time\ntime.sleep(10)\nresult = {}", "timeout": 2}))
+            timed = await wait_for_job(session, str(slow.get("job_id")), FINISHED, 20.0)
+            checks.check(timed.get("state") == "TIMED_OUT", f"job_timeout: a 10 s job with timeout=2 (got {timed})")
+
+            listing = json_of(await session.call_tool("agent_job_status", {}))
+            checks.check(len(listing.get("jobs", [])) == 4, f"job status without an id lists every job (got {listing})")
+            checks.check(not any(Path(jobs_dir).glob("*/input.blend")),
+                         "a finished job's snapshot of the live file is deleted")
+
+
+async def run_jobs_queue(port: int, checks: Checks) -> None:
+    """Review Focus 6: beyond BLENDER_AGENT_MAX_JOBS, jobs wait in order; no bridge, empty start."""
+    with tempfile.TemporaryDirectory() as jobs_dir:
+        params = server_params(port, BLENDER_AGENT_JOBS_DIR=jobs_dir, BLENDER_AGENT_MAX_JOBS="1",
+                               BLENDER_AGENT_AUTOSTART="0")
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            _ = await session.initialize()
+            first = json_of(await session.call_tool("agent_job_start", {"code": "import time\ntime.sleep(3)\nresult = {}"}))
+            second = json_of(await session.call_tool("agent_job_start", {
+                "code": "import bpy\nresult = {'objects': len(bpy.data.objects)}"}))
+            first_id, second_id = str(first.get("job_id")), str(second.get("job_id"))
+            overlap = False
+            a = await job_status(session, first_id)
+            while a.get("state") in {"QUEUED", "RUNNING"}:
+                # Both states from one listing: read one by one, the first can finish (and the
+                # second start) between the two reads, which looked like overlap.
+                listed = json_of(await session.call_tool("agent_job_status", {})).get("jobs", [])
+                states = {str(job.get("job_id")): job.get("state") for job in listed}
+                if states.get(first_id) == "RUNNING" and states.get(second_id) != "QUEUED":
+                    overlap = True
+                await asyncio.sleep(0.2)
+                a = await job_status(session, first_id)
+            done = await wait_for_job(session, second_id, FINISHED, 60.0)
+            checks.check(not overlap and a.get("state") == "DONE" and done.get("state") == "DONE",
+                         f"jobs_queue_beyond_limit: the second job waits for the first (got {a}, {done})")
+            result = json_of(await session.call_tool("agent_job_result", {"job_id": second_id}))
+            checks.check(result.get("result") == {"objects": 0},
+                         f"a job with no bridge to copy from starts from an empty file (got {result})")
+    checks.check(bridge_pids(port) == [], "jobs start no bridge")
+
+
+def fake_blender(folder: Path, script: str) -> str:
+    """An executable standing in for Blender: it runs ``script`` (sh) whatever it is passed."""
+    path = folder / "fake-blender"
+    _ = path.write_text("#!/bin/sh\n" + script, encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def settle(job_id: str, timeout: float = 20.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = jobs.status(job_id)
+        if state["state"] not in {"QUEUED", "RUNNING"}:
+            return state
+        time.sleep(0.02)
+    return jobs.status(job_id)
+
+
+def unit_busy_bridge_is_kept(checks: Checks) -> None:
+    """A bridge that is busy (its accept queue full) is neither replaced nor taken for no bridge."""
+    port = free_port()
+    with tempfile.TemporaryDirectory() as runtime, \
+            mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime, "BLENDER_MCP_PORT": str(port),
+                                         "BLENDER_PATH": "/nonexistent/blender-agent",
+                                         "BLENDER_AGENT_JOBS_DIR": runtime}), \
+            socket.socket() as listener:
+        listener.bind(("localhost", port))
+        listener.listen(0)  # Never accepted, as while the bridge's main thread runs long code.
+        queued: list[socket.socket] = []
+        for _ in range(64):
+            client = socket.socket()
+            client.settimeout(0.3)
+            try:
+                client.connect(("localhost", port))
+            except TimeoutError:
+                client.close()
+                break
+            queued.append(client)
+        _ = token_path(port).write_text("x", encoding="ascii")
+        sleeper = subprocess.Popen(["sleep", "60"])
+        bridge_process._child = bridge_process._Child(proc=sleeper, port=port, blend_file=None)  # pyright: ignore[reportPrivateUsage]
+        try:
+            try:
+                outcome: object = bridge_process.ensure_bridge("localhost", port, timeout=2.0)
+            except Exception as ex:  # noqa: BLE001 (the check reports whatever happened)
+                outcome = ex
+            checks.check(sleeper.poll() is None, f"a busy headless bridge is not stopped and replaced (got {outcome!r})")
+            checks.check(isinstance(outcome, dict) and outcome.get("busy") is True,
+                         f"ensure_bridge says the bridge is busy (got {outcome!r})")
+            try:
+                started: object = jobs.start("result = {}", from_live=True)
+            except Exception as ex:  # noqa: BLE001
+                started = ex
+            checks.check("busy" in str(started),
+                         f"a job cannot copy the live file of a busy bridge, and says so (got {started!r})")
+        finally:
+            bridge_process._child = None  # pyright: ignore[reportPrivateUsage]
+            sleeper.kill()
+            _ = sleeper.wait()
+            for client in queued:
+                client.close()
+
+
+def unit_job_result_survives_exit_code(checks: Checks) -> None:
+    """A job that printed its result is DONE even when Blender then exits non-zero."""
+    with tempfile.TemporaryDirectory() as folder:
+        blender = fake_blender(Path(folder), f"echo '{RESULT_PREFIX}{{\"ok\": true}}'\nexit 3\n")
+        with mock.patch.dict(os.environ, {"BLENDER_PATH": blender, "BLENDER_AGENT_JOBS_DIR": folder}):
+            job = jobs.start("result = {'ok': True}", from_live=False)
+            state = settle(job["job_id"])
+            result = jobs.result(job["job_id"])
+        checks.check(state["state"] == "DONE" and result["result"] == {"ok": True},
+                     f"a job with a result is DONE despite exit code 3 (got {result})")
+
+
+def unit_script_error_lines_are_read(checks: Checks) -> None:
+    """``agent.script.main``'s error line (JSON: message, traceback) reads as text, not a dict."""
+    line = ERROR_PREFIX + json.dumps({"message": "RuntimeError: no mesh named Body",
+                                      "traceback": "Traceback (most recent call last):"})
+    with tempfile.TemporaryDirectory() as folder:
+        blender = fake_blender(Path(folder), f"echo {shlex.quote(line)}\nexit 1\n")
+        with mock.patch.dict(os.environ, {"BLENDER_PATH": blender, "BLENDER_AGENT_JOBS_DIR": folder}):
+            try:
+                _ = run_blender_cli(str(Path(folder) / "none.blend"), "result = {}")
+                cli = "no error"
+            except Exception as ex:  # noqa: BLE001 (the check reports whatever was raised)
+                cli = f"{type(ex).__name__}: {ex}"
+            job = jobs.start("result = {}", from_live=False)
+            _ = settle(job["job_id"])
+            error = str(jobs.result(job["job_id"]).get("error"))
+    checks.check(cli.startswith("RuntimeError: Blender error: RuntimeError: no mesh named Body"),
+                 f"run_blender_cli reads a script's error line (got {cli[:200]})")
+    checks.check(error.startswith("RuntimeError: no mesh named Body") and "Traceback" in error,
+                 f"a job reads a script's error line as text (got {error[:200]})")
+
+
+def unit_prune_keeps_other_servers_jobs(checks: Checks) -> None:
+    """Pruning keeps this server's last 20 jobs to finish (by when they finished, not when they
+    started) and never touches a live server's folders."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        other = subprocess.Popen(["sleep", "60"])
+        dead = subprocess.Popen(["true"])
+        _ = dead.wait()
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        day_ago = time.time() - 2 * 86400
+        for name, owner, when in (("job_0000000a", other.pid, time.time() - 3600),
+                                  ("job_0000000b", dead.pid, day_ago),
+                                  ("job_0000000c", dead.pid, time.time() - 60)):
+            path = root / name
+            path.mkdir()
+            for entry in ("owner", "result.json"):
+                _ = (path / entry).write_text(f"{owner} {boot}" if entry == "owner" else "{}", encoding="utf-8")
+                os.utime(path / entry, (when, when))
+            os.utime(path, (when, when))
+        # Each job's folder name is logged as it finishes; a job whose code says SLOW sleeps first.
+        blender = fake_blender(root, ("code=$(printf '%s\\n' \"$*\" | grep -o \"[^']*/code[.]py\" | head -n 1)\n"
+                                      "if grep -q SLOW \"$code\"; then sleep 4; fi\n"
+                                      f"echo '{RESULT_PREFIX}{{}}'\n"
+                                      f"basename \"$(dirname \"$code\")\" >> {shlex.quote(str(root / 'finished'))}\n"))
+        try:
+            with mock.patch.dict(os.environ, {"BLENDER_PATH": blender, "BLENDER_AGENT_JOBS_DIR": folder,
+                                              "BLENDER_AGENT_MAX_JOBS": "2"}):
+                # The first job started is slow: the 20 quick ones run one by one beside it and
+                # finish before it, so the first to finish is not the first started.
+                started = [jobs.start("result = {}  # SLOW", from_live=False)["job_id"]]
+                started += [jobs.start("result = {}", from_live=False)["job_id"] for _ in range(20)]
+                deadline = time.monotonic() + 30.0
+                while time.monotonic() < deadline:  # a pruned job is no longer listed: it finished
+                    states = {entry["job_id"]: entry["state"] for entry in jobs.status()["jobs"]}
+                    if all(states.get(job_id) not in {"QUEUED", "RUNNING"} for job_id in started):
+                        break
+                    time.sleep(0.02)
+            remaining = {p.name for p in root.iterdir() if p.name.startswith("job_")}
+            finished = (root / "finished").read_text(encoding="utf-8").split()
+        finally:
+            other.kill()
+            _ = other.wait()
+        ours = remaining & set(started)
+        removed = sorted(set(started) - ours)
+        checks.check(len(finished) == 21 and len(ours) == 20 and removed == finished[:1],
+                     (f"this server keeps its last 20 jobs to finish ({len(ours)} kept; removed {removed}, the "
+                      f"first to finish {finished[:1]}, the first started {started[0]})"))
+        checks.check("job_0000000a" in remaining, "a live server's finished job folder is kept")
+        checks.check("job_0000000c" in remaining, "an ended server's folder is kept for a day")
+        checks.check("job_0000000b" not in remaining, "an ended server's folder is removed after a day")
+
+
+def unit_exit_stops_queued_jobs(checks: Checks) -> None:
+    """At exit, a job still waiting in the queue never starts once the running ones end."""
+    with tempfile.TemporaryDirectory() as folder:
+        started = Path(folder) / "started"
+        blender = fake_blender(Path(folder), f"echo x >> {shlex.quote(str(started))}\nexec sleep 30\n")
+        with mock.patch.dict(os.environ, {"BLENDER_PATH": blender, "BLENDER_AGENT_JOBS_DIR": folder,
+                                          "BLENDER_AGENT_MAX_JOBS": "1"}):
+            first = jobs.start("result = {}", from_live=False)["job_id"]
+            waiting = jobs.start("result = {}", from_live=False)["job_id"]
+            deadline = time.monotonic() + 5.0
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            jobs._stop_all()  # pyright: ignore[reportPrivateUsage]
+            ended = settle(first)
+            time.sleep(0.3)
+            queued = jobs.status(waiting)
+        runs = len(started.read_text(encoding="utf-8").split()) if started.exists() else 0
+        checks.check(ended["state"] == "CANCELLED" and queued["state"] == "CANCELLED" and runs == 1,
+                     f"at exit the queued job is cancelled, never started (first {ended['state']}, "
+                     + f"queued {queued['state']}, {runs} started)")
+        jobs._stopping = False  # pyright: ignore[reportPrivateUsage]
+
+
+def unit_relative_jobs_dir(checks: Checks) -> None:
+    """A relative BLENDER_AGENT_JOBS_DIR is taken from the server's folder, not each job's."""
+    with tempfile.TemporaryDirectory() as folder:
+        blender = fake_blender(Path(folder), f"[ -f \"$AGENT_JOB_DIR/code.py\" ] && echo '{RESULT_PREFIX}{{}}'\n")
+        here = Path.cwd()
+        os.chdir(folder)
+        try:
+            with mock.patch.dict(os.environ, {"BLENDER_PATH": blender, "BLENDER_AGENT_JOBS_DIR": "jobs"}):
+                job = jobs.start("result = {}", from_live=False)
+                state = settle(job["job_id"])
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": "cache"}):
+                _ = os.environ.pop("BLENDER_AGENT_JOBS_DIR", None)
+                root = jobs._root()  # pyright: ignore[reportPrivateUsage]
+        finally:
+            os.chdir(here)
+        checks.check(state["state"] == "DONE", f"a job under a relative BLENDER_AGENT_JOBS_DIR runs (got {state})")
+        checks.check(root.is_absolute() and "cache" not in root.parts,
+                     f"a relative XDG_CACHE_HOME is ignored, as the XDG spec says (got {root})")
+
+
+def unit_status_answers_while_bridge_starts(checks: Checks) -> None:
+    """agent_bridge(status) answers at once while another call waits for a new bridge."""
+    port = free_port()
+    with tempfile.TemporaryDirectory() as runtime, \
+            mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime, "BLENDER_MCP_PORT": str(port)}):
+        os.chmod(runtime, 0o700)
+        blender = fake_blender(Path(runtime), "exec sleep 30\n")
+        with mock.patch.dict(os.environ, {"BLENDER_PATH": blender}):
+            outcome: list[object] = []
+
+            def start() -> None:
+                try:
+                    outcome.append(bridge_process.ensure_bridge("localhost", port, timeout=2.0))
+                except Exception as ex:  # noqa: BLE001 (the check reports whatever happened)
+                    outcome.append(ex)
+
+            thread = threading.Thread(target=start)
+            thread.start()
+            time.sleep(0.3)
+            began = time.monotonic()
+            answer = bridge_process.status()
+            waited = time.monotonic() - began
+            thread.join()
+        checks.check(waited < 0.5 and answer["connected"] is False,
+                     f"status answers in {waited:.2f} s while a bridge starts (got {answer})")
+        checks.check(len(outcome) == 1 and isinstance(outcome[0], ConnectionError),
+                     f"the start still times out as before (got {outcome})")
+
+
+def unit_failed_spawn_keeps_job_limit(checks: Checks) -> None:
+    """A job that cannot start does not let more than BLENDER_AGENT_MAX_JOBS run."""
+    with tempfile.TemporaryDirectory() as folder:
+        log = Path(folder) / "running"
+        blocker = fake_blender(Path(folder), "sleep 0.5\n")
+        sleeper = str(Path(folder) / "sleeper")
+        _ = Path(sleeper).write_text(f"#!/bin/sh\necho start >> {shlex.quote(str(log))}\nsleep 1\n"
+                                     + f"echo end >> {shlex.quote(str(log))}\necho '{RESULT_PREFIX}{{}}'\n",
+                                     encoding="utf-8")
+        Path(sleeper).chmod(0o755)
+        with mock.patch.dict(os.environ, {"BLENDER_AGENT_JOBS_DIR": folder, "BLENDER_AGENT_MAX_JOBS": "1"}):
+            ids: list[str] = []
+            for path in (blocker, "/nonexistent/blender-agent", sleeper, sleeper):
+                os.environ["BLENDER_PATH"] = path
+                ids.append(jobs.start("result = {}", from_live=False)["job_id"])
+            for job_id in ids:
+                _ = settle(job_id)
+        depth = most = 0
+        for line in log.read_text(encoding="utf-8").split():
+            depth += 1 if line == "start" else -1
+            most = max(most, depth)
+        checks.check(most == 1, f"at most one job runs with BLENDER_AGENT_MAX_JOBS=1 (got {most} at once)")
+
+
+def unit_tools_call_known_functions(checks: Checks) -> None:
+    """Every function of ``agent._mcp`` a tool calls is there, and may be called."""
+    import blmcp.tools
+    from blmcp.tools_helpers import agent_call
+
+    called: set[str] = set()
+    for path in Path(blmcp.tools.__path__[0]).glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "call_agent" \
+                    and node.args and isinstance(node.args[0], ast.Constant):
+                called.add(str(node.args[0].value))
+    bridge_side = Path(__file__).resolve().parents[2] / "scripts" / "modules" / "agent" / "_mcp.py"
+    there = {node.name for node in ast.parse(bridge_side.read_text(encoding="utf-8")).body
+             if isinstance(node, ast.FunctionDef)}
+    allowed = agent_call._FUNCTIONS  # pyright: ignore[reportPrivateUsage]
+    checks.check(bool(called) and called == allowed,
+                 f"the {len(called)} functions tools call are those allowed (differing: {sorted(called ^ allowed)})")
+    checks.check(called <= there, f"agent._mcp has them all (missing: {sorted(called - there)})")
+
+
+def unit_encoder_plan(checks: Checks) -> None:
+    """agent_encoder_scores draws the panels each model reads, and Reward3D's four views."""
+    from blmcp.tools import agent_critic
+
+    plan = agent_critic._plan  # pyright: ignore[reportPrivateUsage]
+    turntable = ["az0el10", "az90el10", "az180el10", "az270el10"]
+    for models, passes, views, lookdev, expected in (
+            (["dino"], None, "TURNTABLE_8", False, (["CLAY", "SILHOUETTE"], ["TURNTABLE_8"])),
+            (["siglip"], None, ["front"], False, (["CLAY", "SILHOUETTE", "TOON"], ["front"])),
+            (["aesthetic"], ["CLAY"], ["front"], True, (["CLAY"], ["front"])),
+            (["reward3d"], ["CLAY"], ["front", "az90el10"], True,
+             (["CLAY", "TOON"], ["front", "az90el10", "az0el10", "az180el10", "az270el10"])),  # az90el10 once
+            (["reward3d", "siglip"], None, "TURNTABLE_6", False,
+             (["CLAY", "SILHOUETTE", "TOON"], ["TURNTABLE_6", *turntable])),
+            (["taste"], None, ["front"], True, (["CLAY", "SILHOUETTE", "TOON"], ["front"])),  # TOON, as trained
+            (["taste"], ["SILHOUETTE"], ["front"], False, (["SILHOUETTE", "TOON", "CLAY"], ["front"]))):  # CLAY too
+        found = plan(models, passes, views, lookdev)
+        said = f"encoder panels for {models} with {passes}, {views} and lookdev {lookdev}: {expected}"
+        checks.check(found == expected, f"{said} (got {found})")
+
+
+def unit_documentation_search(checks: Checks) -> None:
+    """Searches find words whatever their case, and parsed pages are kept between server starts."""
+    from blmcp.tools_helpers import rst_doc_search, rst_parse_docs
+
+    def paths_of(query: str) -> list[object]:
+        hits = rst_doc_search.search(query, "api", 20, 0)["hits"]
+        assert isinstance(hits, list)
+        return [hit["path"] for hit in hits]
+
+    with tempfile.TemporaryDirectory() as folder:
+        api = Path(folder, "api")
+        api.mkdir()
+        _ = Path(api, "bpy.types.Mesh.rst").write_text("Mesh\n====\n\nSmooths a MESH object.\n", encoding="utf-8")
+        page = Path(api, "bpy.ops.object.rst")
+        _ = page.write_text("Ops\n===\n\nBake to objects, not a mesh_thing.\n", encoding="utf-8")
+        parsed: list[str] = []
+        parse = rst_parse_docs._rst_to_doctree
+
+        def counted(text: str, filename: str = "<input>", *, strict: bool = False) -> object:
+            parsed.append(Path(filename).name)
+            return parse(text, filename, strict=strict)
+
+        with mock.patch.object(rst_parse_docs, "data_dir", return_value=folder), \
+                mock.patch.object(rst_doc_search, "data_dir", return_value=folder), \
+                mock.patch.object(rst_parse_docs, "_rst_to_doctree", counted):
+            checks.check(paths_of("Mesh") == ["api/bpy.types.Mesh.rst"], "a word is not found inside a longer one")
+            checks.check(paths_of("how to bake") == ["api/bpy.ops.object.rst"], "stop words are left out of a query")
+            checks.check(paths_of("OBJECT smooths") == ["api/bpy.types.Mesh.rst"], "any case, in any order")
+            first = list(parsed)
+            rst_parse_docs._PARAGRAPH_SECTION_CACHE.clear()  # What a new server starts with.
+            checks.check(paths_of("mesh") == ["api/bpy.types.Mesh.rst"] and parsed == first,
+                         f"parsed pages are kept on disk (parsed {parsed})")
+            _ = page.write_text("Ops\n===\n\nJoin a mesh.\n", encoding="utf-8")
+            os.utime(page, (1.0, 1.0))
+            checks.check("api/bpy.ops.object.rst" in paths_of("mesh"), "a changed page is parsed again")
+            Path(folder, "pages.sqlite").unlink()
+            rst_parse_docs._PAGES.__init__()
+            Path(folder, "pages.sqlite").mkdir()  # Cannot be opened.
+            rst_parse_docs._PARAGRAPH_SECTION_CACHE.clear()
+            checks.check(len(paths_of("mesh")) == 2, "searches work without the file")
+        rst_parse_docs._PAGES.__init__()
+
+
+def run_units(checks: Checks) -> None:
+    for unit in (unit_tools_call_known_functions, unit_encoder_plan, unit_busy_bridge_is_kept,
+                 unit_job_result_survives_exit_code, unit_prune_keeps_other_servers_jobs,
+                 unit_script_error_lines_are_read, unit_exit_stops_queued_jobs, unit_relative_jobs_dir,
+                 unit_status_answers_while_bridge_starts, unit_failed_spawn_keeps_job_limit,
+                 unit_documentation_search):
+        print(unit.__name__)
+        unit(checks)
+
+
+def save_empty_blend(path: str) -> None:
+    _ = subprocess.run([str(BLENDER), "--background", "--factory-startup", "--python-expr",
+                        f"import bpy\nbpy.ops.wm.save_as_mainfile(filepath={path!r})"],
+                       capture_output=True, check=True)
+
+
+async def run_for_cli_without_bridge(port: int, checks: Checks) -> None:
+    """The *_for_cli tools need no bridge, so they must not start one."""
+    with tempfile.TemporaryDirectory() as folder:
+        blend = str(Path(folder) / "cli.blend")
+        await asyncio.to_thread(save_empty_blend, blend)
+        async with stdio_client(server_params(port)) as (read, write), ClientSession(read, write) as session:
+            _ = await session.initialize()
+            ran = json_of(await session.call_tool("execute_blender_code_for_cli", {
+                "blend_file": blend, "code": "result = {'ok': True}"}))
+            checks.check(ran == {"ok": True}, f"for_cli: runs without a bridge (got {ran})")
+            checks.check(bridge_pids(port) == [], "for_cli: starts no bridge")
+
+
+def raw_request(port: int, request: dict[str, Any]) -> dict[str, Any]:
+    """One request straight to the bridge's socket, as any local process could send it."""
+    with socket.create_connection(("localhost", port), timeout=30.0) as sock:
+        sock.sendall(json.dumps(request).encode("utf-8") + b"\0")
+        buf = bytearray()
+        while b"\0" not in buf:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+    return cast("dict[str, Any]", json.loads(bytes(buf).partition(b"\0")[0]))
+
+
+def check_token(port: int, checks: Checks) -> None:
+    path = token_path(port)
+    mode = path.stat().st_mode & 0o777 if path.exists() else None
+    checks.check(mode == 0o600, f"the session token file is readable by this user only (mode {mode and oct(mode)})")
+    code = {"type": "execute", "code": "result = {'ran': True}", "strict_json": True}
+    for label, extra in (("no token", {}), ("a wrong token", {"token": "x" * 43})):
+        response = raw_request(port, {**code, **extra})
+        checks.check(response.get("status") == "error" and "Refused" in str(response.get("message")),
+                     f"a request with {label} is refused")
+    response = raw_request(port, {**code, "token": path.read_text(encoding="ascii")})
+    checks.check(response.get("result") == {"ran": True}, "a request with the session token runs")
+
+
+def stop_bridge(bridge: subprocess.Popen[bytes]) -> None:
+    """Ctrl+C, as a user stops it, so the bridge removes its token; kill it if that fails."""
+    bridge.send_signal(signal.SIGINT)
+    try:
+        _ = bridge.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        bridge.kill()
+        _ = bridge.wait(timeout=10)
+
+
+def main() -> int:
+    checks = Checks()
+    run_units(checks)
+    if sys.argv[1:] == ["--units"]:
+        print(f"{len(checks.failures)} failed" if checks.failures else "all passed")
+        return 1 if checks.failures else 0
+    for path in (BLENDER, SERVER):
+        if not path.exists():
+            print(f"missing {path}; run tools/agent/install.sh", file=sys.stderr)
+            return 2
+    port = free_port()
+    print(f"bridge on port {port}")
+    with tempfile.TemporaryDirectory() as labels:
+        bridge = start_bridge(port, labels)
+        try:
+            asyncio.run(run(port, checks, labels))
+            check_token(port, checks)
+        finally:
+            stop_bridge(bridge)
+    checks.check(not token_path(port).exists(), "the token file is removed when the bridge stops")
+    for scenario in (run_autostart, run_autostart_kill9, run_autostart_off, run_for_cli_without_bridge,
+                     run_jobs, run_jobs_queue):
+        port = free_port()
+        print(f"{scenario.__name__} on port {port}")
+        try:
+            asyncio.run(scenario(port, checks))
+        finally:
+            for pid in bridge_pids(port):  # Never leave a bridge behind, whatever failed.
+                os.kill(pid, signal.SIGKILL)
+    if checks.failures:
+        print(f"{len(checks.failures)} failed")
+        return 1
+    print("all passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

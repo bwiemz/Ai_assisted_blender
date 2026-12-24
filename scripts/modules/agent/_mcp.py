@@ -1,0 +1,941 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+"""
+Entry points for BlenderAgent's MCP server (``tools/agent/mcp_server``), called over the
+Agent MCP Bridge. Every function takes and returns JSON-compatible values and refers to data
+by name, so a tool call is one line of generated code; errors are raised as exceptions whose
+last traceback line is the message the client sees.
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import shutil
+import struct
+import tempfile
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, Literal, cast
+
+import bpy
+
+from . import checkpoint as _checkpoint
+from . import contact as _contact
+from . import critique as _critique
+from . import docs as _docs
+from . import health as _health
+from . import image as _image
+from . import library as _library
+from . import loop as _loop
+from . import memory as _memory
+from . import reference as _reference
+from . import render as _render
+from . import schema as _schema
+from . import skin as _skin
+from . import snapshot as _snapshot
+from . import style as _style
+from ._numbers import whole
+
+__all__ = (
+    "api_reference",
+    "build_node_tree",
+    "checkpoint",
+    "contact",
+    "critique_packet",
+    "critique_submit",
+    "diagnostic_sheet",
+    "encoder_panels",
+    "image_framing",
+    "library_search",
+    "loop_abandon",
+    "loop_begin",
+    "loop_decide",
+    "loop_rebase",
+    "loop_step",
+    "look",
+    "loop_take_regeneration",
+    "memory",
+    "mesh_health",
+    "node_schema",
+    "pairwise_packet",
+    "pairwise_resolve",
+    "qa_sheet",
+    "reference_match",
+    "render",
+    "resolve_object",
+    "rna_schema",
+    "snapshot",
+)
+
+#: Largest contact sheet returned to a client, in pixels (keeps MCP messages small).
+_MAX_SHEET_PIXELS = 4_000_000
+
+
+def _check_choice(name: str, value: object, choices: Sequence[str]) -> None:
+    """ValueError naming ``name`` unless ``value`` is one of ``choices`` (MCP callers send any JSON)."""
+    if value not in choices:
+        raise ValueError(f"{name} must be one of {', '.join(repr(c) for c in choices)}, not {value!r}")
+
+
+def _check_int_range(name: str, value: object, low: int, high: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ValueError(f"{name} must be an int from {low} to {high}, not {value!r}")
+
+
+def _absolute(what: str, value: object) -> str:
+    """``value`` if it is an absolute path, else a TypeError or ValueError naming ``what``."""
+    if not isinstance(value, str):
+        raise TypeError(f"{what} must be an absolute path, not {type(value).__name__}")
+    if not os.path.isabs(value):
+        raise ValueError(f"{what} must be an absolute path, not {value!r}")
+    return value
+
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def _png_pixels(png: bytes) -> int:
+    """Width x height of a PNG, from its header; a ValueError for bytes that are not one (empty, or
+    cut short before the header)."""
+    if len(png) < 24 or not png.startswith(_PNG_SIGNATURE):
+        raise ValueError(f"not a PNG ({len(png)} bytes)")
+    width, height = struct.unpack(">II", png[16:24])
+    return int(width) * int(height)
+
+
+def _names(what: str, value: object) -> list[str]:
+    """
+    A list of names from a client: one string stands for itself (not its letters); anything but
+    strings is a TypeError naming ``what``.
+    """
+    if isinstance(value, str):
+        return [value]
+    if not isinstance(value, (list, tuple)):
+        raise TypeError(f"{what} must be a list of names, not {type(value).__name__}")
+    items = list(cast("Sequence[object]", value))
+    for item in items:
+        if not isinstance(item, str):
+            raise TypeError(f"{what} must hold names (strings), not {type(item).__name__} {item!r}")
+    return cast("list[str]", items)
+
+
+def resolve_object(name: str) -> bpy.types.Object:
+    """The object called ``name``; ValueError listing close names when there is none."""
+    if not isinstance(cast(object, name), str):
+        raise TypeError(f"an object name must be a string, not {type(name).__name__} {name!r}")
+    obj = bpy.data.objects.get(name)
+    if obj is None:
+        names = list(bpy.data.objects.keys())
+        raise ValueError(f"no object named {name!r}{_schema.suggest(name, names)}")
+    return obj
+
+
+def mesh_health(
+    object_name: str,
+    *,
+    evaluated: bool = True,
+    uv_map: str | None = None,
+    check_uv: bool = True,
+    texture_size: int = 0,
+    self_intersections: bool = True,
+    max_pairs: int = 100,
+) -> dict[str, Any]:
+    """``agent.health.report`` for the object called ``object_name``."""
+    return _health.report(
+        resolve_object(object_name),
+        evaluated=evaluated,
+        uv_map=uv_map,
+        check_uv=check_uv,
+        texture_size=texture_size,
+        self_intersections=self_intersections,
+        max_pairs=max_pairs,
+    )
+
+
+def snapshot(
+    objects: Sequence[str],
+    *,
+    views: Sequence[str] = _snapshot.DEFAULT_VIEWS,
+    modes: Sequence[str] = ("CLAY",),
+    size: int = 384,
+    wire: bool = True,
+    attribute: str | None = None,
+    uv_map: str | None = None,
+    matcap: str = "CLAY",
+) -> dict[str, Any]:
+    """
+    A contact sheet (one row per mode, one column per view) as base64 PNG. Views are
+    ``agent.snapshot`` views (names or ``"az<deg>el<deg>"``) and turntable presets.
+
+    :return: {"png_base64", "width", "height", "cells": [[view, mode], ...], "wire_skipped",
+        "wire_notes"}: ``wire_skipped`` names the objects drawn without their wire in some view,
+        where it would cover them: their median edge is shorter than
+        ``agent.snapshot.WIRE_MIN_EDGE_PX`` on screen, or they have more edges than a cell has
+        pixels. ``wire_notes`` gives each one's ``median_edge_px`` (the shortest over those
+        views; None when not measured) and ``views_skipped``.
+    """
+    objects, modes = _names("objects", objects), _names("modes", modes)
+    views = _snapshot.resolve_views(_names("views", views))
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    if size < 32:
+        raise ValueError(f"size {size} is too small (minimum 32)")
+    cells = max(1, len(views)) * max(1, len(modes))
+    if cells * size * size > _MAX_SHEET_PIXELS:
+        raise ValueError(f"{len(modes)} modes x {len(views)} views at {size} px exceeds "
+                         f"{_MAX_SHEET_PIXELS} pixels; lower size or ask for fewer views")
+    resolved = [resolve_object(name) for name in objects]
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_snapshot_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        info = _snapshot.multiview(resolved, views=views, modes=modes, size=size, wire=wire,
+                                   attribute=attribute, uv_map=uv_map, filepath=str(path), matcap=matcap)
+        png = path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+    return {
+        "png_base64": base64.b64encode(png).decode("ascii"),
+        "width": info["width"],
+        "height": info["height"],
+        "cells": info["cells"],
+        "wire_skipped": info["wire_skipped"],
+        "wire_notes": info["wire_notes"],
+    }
+
+
+def diagnostic_sheet(
+    objects: Sequence[str],
+    *,
+    views: str | Sequence[str] = "TURNTABLE_8",
+    passes: Sequence[str] = _snapshot.DIAGNOSTIC_PASSES,
+    size: int = 256,
+    part: str | None = None,
+    matcap: str = "CLAY",
+) -> dict[str, Any]:
+    """
+    ``agent.snapshot.diagnostic_sheet`` of ``objects`` (one row per pass, one column per view,
+    labelled; part numbers in the PARTS row) as base64 PNG.
+
+    :return: {"png_base64", "width", "height", "views", "passes", "legend": {number: part name},
+        "notes"}.
+    """
+    objects, passes = _names("objects", objects), _names("passes", passes)
+    views = _snapshot.resolve_views(_names("views", views))
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    if size < 32:
+        raise ValueError(f"size {size} is too small (minimum 32)")
+    if max(1, len(views)) * max(1, len(passes)) * size * size > _MAX_SHEET_PIXELS:
+        raise ValueError(f"{len(passes)} passes x {len(views)} views at {size} px exceeds {_MAX_SHEET_PIXELS} "
+                         "pixels; lower size or ask for fewer views or passes")
+    resolved = [resolve_object(name) for name in objects]
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_diagnostic_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        info = _snapshot.diagnostic_sheet(resolved, views=views, passes=passes, size=size, part=part, matcap=matcap,
+                                          filepath=str(path))
+        png = path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+    return {"png_base64": base64.b64encode(png).decode("ascii"), "width": info["width"], "height": info["height"],
+            "views": info["views"], "passes": info["passes"], "legend": info["legend"], "notes": info["notes"]}
+
+
+def encoder_panels(
+    objects: Sequence[str],
+    *,
+    folder: str,
+    views: str | Sequence[str] = "TURNTABLE_8",
+    passes: Sequence[str] = _snapshot.ENCODER_PASSES,
+    size: int = 256,
+) -> dict[str, Any]:
+    """
+    ``agent.snapshot.panels`` of ``objects``: one unlabelled PNG per pass and view in ``folder``
+    (an absolute path), listed in its ``panels.json``, for the critic's encoders.
+
+    :return: {"folder", "listing", "panels": [{"path", "view", "pass"}], "views", "passes", "notes"}.
+    """
+    objects, passes = _names("objects", objects), _names("passes", passes)
+    views = _snapshot.resolve_views(_names("views", views))
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    _ = _absolute("folder", folder)
+    _check_int_range("size", size, 32, 1024)
+    resolved = [resolve_object(name) for name in objects]
+    return dict(_snapshot.panels(resolved, views=views, passes=passes, size=size, folder=folder))
+
+
+def critique_packet(
+    objects: Sequence[str],
+    *,
+    questions: Sequence[str] | None = None,
+    part: str | None = None,
+    concept: str | None = None,
+    lookdev: str | Sequence[Mapping[str, str]] | None = None,
+    size: int = 256,
+    asset_id: str | None = None,
+) -> dict[str, Any]:
+    """
+    ``agent.critique.packet`` of ``objects`` (names), kept in the label store's ``critiques``,
+    with its sheet as base64 PNG. Picture paths (``concept``, ``lookdev``) are absolute.
+    ``asset_id``: the id the critique is recorded under (None: the asset's, as ``packet`` says).
+
+    :return: The packet's keys ("sheet", "questions", "schema", "parts", "asset_id", "packet",
+        "skipped") and "png_base64".
+    """
+    objects = _names("objects", objects)
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    if concept is not None:
+        _ = _absolute("concept", concept)
+    _lookdev_files(lookdev)
+    _check_int_range("size", size, 32, 512)
+    resolved = [resolve_object(name) for name in objects]
+    found = dict(_critique.packet(resolved, questions=questions, part=part, concept=concept, lookdev=lookdev,
+                                  size=size, asset_id=asset_id))
+    png = Path(found["sheet"]["path"]).read_bytes()
+    if _png_pixels(png) > _MAX_SHEET_PIXELS:
+        shutil.rmtree(Path(found["packet"]).parent, ignore_errors=True)
+        raise ValueError(f"the sheet's {len(found['sheet']['panels'])} panels at {size} px exceed "
+                         f"{_MAX_SHEET_PIXELS} pixels; lower size or ask fewer questions")
+    return {**found, "png_base64": base64.b64encode(png).decode("ascii")}
+
+
+def critique_submit(packet: str, answer: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.critique.submit``: check ``answer`` against the packet at ``packet`` (its absolute
+    ``packet.json`` path) and record it in the label store.
+
+    :return: {"answers", "critique"}.
+    """
+    return dict(_critique.submit(_absolute("packet", packet), answer))
+
+
+def pairwise_packet(a: str, b: str, question: str) -> dict[str, Any]:
+    """
+    ``agent.critique.pair`` of the pictures at ``a`` and ``b`` (absolute paths), kept in the label
+    store's ``pairs``, each order's image as base64 PNG.
+
+    :return: {"a", "b", "question", "path", "packets": [{"order", "left", "right", "image",
+        "question", "schema", "png_base64"}]}.
+    """
+    found = dict(_critique.pair(_absolute("a", a), _absolute("b", b), question))
+    packets: list[dict[str, Any]] = []
+    for each in cast("list[dict[str, Any]]", found["packets"]):
+        png = Path(each["image"]).read_bytes()
+        if _png_pixels(png) > _MAX_SHEET_PIXELS:
+            shutil.rmtree(Path(found["path"]).parent, ignore_errors=True)
+            raise ValueError(f"the pair's images exceed {_MAX_SHEET_PIXELS} pixels; give smaller pictures")
+        packets.append({**each, "png_base64": base64.b64encode(png).decode("ascii")})
+    return {**found, "packets": packets}
+
+
+def pairwise_resolve(pair: str, answer_ab: Mapping[str, Any], answer_ba: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.critique.resolve`` of the pair at ``pair`` (its absolute ``pair.json`` path).
+
+    :return: {"winner": "A" | "B" | None, "consistent"}.
+    """
+    return dict(_critique.resolve(_absolute("pair", pair), answer_ab, answer_ba))
+
+
+def _png(path: object, what: str) -> str:
+    """The PNG at ``path`` as base64, refused when it is larger than a client should be sent."""
+    png = Path(str(path)).read_bytes()
+    try:
+        pixels = _png_pixels(png)
+    except ValueError as error:
+        raise ValueError(f"{what}: {path} is {error}") from None
+    if pixels > _MAX_SHEET_PIXELS:
+        raise ValueError(f"{what} exceeds {_MAX_SHEET_PIXELS} pixels; lower size")
+    return base64.b64encode(png).decode("ascii")
+
+
+def _concept_files(concept: object) -> None:
+    """A concept's views are files on this machine: their paths must be absolute."""
+    if not isinstance(concept, Mapping):
+        return
+    for view, value in cast("Mapping[str, object]", concept).items():
+        masks = cast("Mapping[str, object]", value) if isinstance(value, Mapping) else {"all": value}
+        for region, path in masks.items():
+            if isinstance(path, str):
+                _ = _absolute(f"concept[{view!r}][{region!r}]", path)
+
+
+def _lookdev_files(lookdev: object) -> None:
+    """Lookdev renders (a gym.json, or a list of {"path", "view"}) are files: their paths must be absolute."""
+    if isinstance(lookdev, str):
+        _ = _absolute("lookdev", lookdev)
+    elif isinstance(lookdev, (list, tuple)):
+        for index, item in enumerate(cast("Sequence[object]", lookdev)):
+            if isinstance(item, Mapping) and isinstance(cast("Mapping[str, object]", item).get("path"), str):
+                _ = _absolute(f"lookdev[{index}].path", cast("Mapping[str, object]", item)["path"])
+
+
+def _encoded(target: dict[str, Any], key: str, path: object, what: str) -> None:
+    """Put the PNG at ``path`` in ``target[key]`` as base64; one that cannot be sent (gone, or too
+    large) is named in ``key`` with ``_error`` for ``_base64`` instead. A loop's pictures are drawn
+    by the call that changes its state, so they are read after it: a picture failing then must not
+    hide that the call was made (its result names the files)."""
+    try:
+        target[key] = _png(path, what)
+    except (OSError, ValueError) as error:
+        target[key.removesuffix("_base64") + "_error"] = str(error)
+
+
+def _with_sheets(found: Mapping[str, Any]) -> dict[str, Any]:
+    """A loop's result with its close-ups and its packet's sheet as base64 PNG ("closeups_png_error"
+    and "png_error" in their place when one cannot be sent)."""
+    result = dict(found)
+    if result.get("closeups"):
+        _encoded(result, "closeups_png_base64", result["closeups"], "the close-ups")
+    packet = result.get("packet")
+    if isinstance(packet, Mapping):
+        _encoded(result, "png_base64", cast("Mapping[str, Any]", packet)["sheet"]["path"], "the packet's sheet")
+    return result
+
+
+def loop_begin(
+    objects: Sequence[str],
+    part: str,
+    *,
+    max_tries: int = 4,
+    concept: Mapping[str, Any] | None = None,
+    lookdev: str | Sequence[Mapping[str, str]] | None = None,
+    tier: str | None = None,
+    kind: str | None = None,
+    size: int = 192,
+) -> dict[str, Any]:
+    """
+    ``agent.loop.begin`` on ``part`` of ``objects`` (names), its pictures in the label store's
+    ``loops``. Concept and lookdev paths are absolute.
+
+    :return: {"loop", "packet", "checkpoint", "closeups", "closeups_png_base64", "png_base64"}
+        (the packet's sheet); a picture that cannot be sent gives "closeups_png_error" or
+        "png_error" in place of its base64, as the loop has begun.
+    """
+    names = _names("objects", objects)
+    if not names:
+        raise ValueError("objects is empty; give at least one object name")
+    _concept_files(concept)
+    _lookdev_files(lookdev)
+    _check_int_range("size", size, 32, 256)
+    resolved = [resolve_object(name) for name in names]
+    return _with_sheets(_loop.begin(resolved, part, max_tries=max_tries, concept=concept, lookdev=lookdev,
+                                    tier=tier, kind=kind, size=size))
+
+
+def loop_step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.loop.step``: one try at the flaw ``critique`` (the answer to the loop's packet) names.
+
+    :return: {"applied", "pair", "gates", "regenerate", "done", "reason"}; the pair's packets each
+        with "png_base64" ("png_error" when it cannot be sent: the step was taken and waits).
+    """
+    return _with_pair(dict(_loop.step(loop, critique)))
+
+
+def _with_pair(found: dict[str, Any]) -> dict[str, Any]:
+    """A step's result with its pair's packets each carrying "png_base64" ("png_error" when it cannot
+    be sent)."""
+    pair = found.get("pair")
+    if isinstance(pair, Mapping):
+        packets: list[dict[str, Any]] = []
+        for each in cast("list[dict[str, Any]]", cast("Mapping[str, Any]", pair)["packets"]):
+            packet = dict(each)
+            _encoded(packet, "png_base64", each["image"], f"the pair's {each['order']} image")
+            packets.append(packet)
+        found["pair"] = {**pair, "packets": packets}
+    return found
+
+
+def loop_take_regeneration(loop: str) -> dict[str, Any]:
+    """
+    ``agent.loop.take_regeneration``: judge the regeneration the loop's step asked for, as a pair
+    of the part as it was and as it is.
+
+    :return: As :func:`loop_step`.
+    """
+    return _with_pair(dict(_loop.take_regeneration(loop)))
+
+
+def loop_decide(loop: str, answer_ab: Mapping[str, Any], answer_ba: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.loop.decide``: keep or roll back the loop's waiting step.
+
+    :return: {"kept", "reason", "tries", "done", "packet"}, and "png_base64" (the next packet's
+        sheet; "png_error" when it cannot be sent, as the step was decided) unless done.
+    """
+    return _with_sheets(_loop.decide(loop, answer_ab, answer_ba))
+
+
+def loop_rebase(loop: str) -> dict[str, Any]:
+    """
+    ``agent.loop.rebase``: the scene as it is becomes the loop's base, unjudged (a person's own
+    edit); refused on a Gate 1 regression or while a regeneration waits.
+
+    :return: As :func:`loop_begin`.
+    """
+    return _with_sheets(_loop.rebase(loop))
+
+
+def loop_abandon(loop: str) -> dict[str, Any]:
+    """
+    ``agent.loop.abandon``: restore the loop's base (unless a paid regeneration waits to be
+    judged: that stays in the scene) and end it.
+
+    :return: {"loop", "status", "tries", "restored"}.
+    """
+    return dict(_loop.abandon(loop))
+
+
+def qa_sheet(
+    kind: Literal["poses", "expressions"],
+    objects: Sequence[str],
+    *,
+    armature: str | None = None,
+    size: int = 320,
+) -> dict[str, Any]:
+    """
+    A labelled QA sheet as base64 PNG: ``agent.snapshot.poses`` (every ``skin.ROM_HUMANOID`` pose
+    of the skinned ``objects`` on ``armature``) or ``agent.snapshot.expressions`` (each shape key
+    of ``objects[0]`` alone).
+
+    :return: {"png_base64", "width", "height", "panels"} (and "omitted" for expressions).
+    """
+    objects = _names("objects", objects)
+    if armature is not None and not isinstance(cast(object, armature), str):
+        raise TypeError(f"armature must be the name of the armature object, not {type(armature).__name__}")
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    _check_choice("kind", kind, ("poses", "expressions"))
+    _check_int_range("size", size, 32, 1024)
+    resolved = [resolve_object(name) for name in objects]
+    if kind == "poses":
+        if armature is None:
+            raise ValueError("kind 'poses' needs armature: the name of the armature object")
+        rig = resolve_object(armature)
+        cells = len(_skin.ROM_HUMANOID)
+    else:
+        rig = None
+        key = getattr(resolved[0].data, "shape_keys", None)
+        cells = min(24, max(0, len(key.key_blocks) - 1)) if isinstance(key, bpy.types.Key) else 0
+    if cells * size * size > _MAX_SHEET_PIXELS:
+        raise ValueError(f"{cells} cells at {size} px exceed {_MAX_SHEET_PIXELS} pixels; lower size")
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_qa_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        if rig is not None:
+            info = _snapshot.poses(resolved, rig, size=size, filepath=str(path))
+        else:
+            info = _snapshot.expressions(resolved[0], size=size, filepath=str(path))
+        png = path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+    numbers = {key: value for key, value in info.items() if key != "filepath"}
+    return {"png_base64": base64.b64encode(png).decode("ascii"), **numbers}
+
+
+def reference_match(objects: Sequence[str], reference_path: str, views: Sequence[str] | None = None
+                    ) -> dict[str, Any]:
+    """
+    ``agent.reference.match`` of ``objects`` against the turnaround sheet at ``reference_path``,
+    its overlay as base64 PNG.
+
+    :return: {"png_base64", "views", "mean_iou", "height_m"}.
+    """
+    objects = _names("objects", objects)
+    views = _names("views", views) if views is not None else None
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    if not isinstance(reference_path, str) or not reference_path:  # pyright: ignore[reportUnnecessaryIsInstance] (clients send any JSON)
+        raise ValueError(f"reference_path must be the path of an image file, not {reference_path!r}")
+    sheet = Path(reference_path).expanduser()
+    if not sheet.is_file():
+        raise ValueError(f"reference_path {reference_path!r} is not a file")
+    resolved = [resolve_object(name) for name in objects]
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_reference_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        info = _reference.match(resolved, str(sheet), views=tuple(views) if views else ("front", "right", "back"),
+                                filepath=str(path))
+        png = path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+    numbers = {key: value for key, value in info.items() if key != "filepath"}
+    return {"png_base64": base64.b64encode(png).decode("ascii"), **numbers}
+
+
+def toon_snapshot(objects: Sequence[str], *, views: Sequence[str] = _snapshot.DEFAULT_VIEWS, size: int = 384,
+                  light: Sequence[float] | None = None, aa: int = 2) -> dict[str, Any]:
+    """
+    ``agent.toon.shade``'s TOON view of ``objects`` (one column per view, outlines drawn, lit
+    toward ``light`` or the toon sun) as base64 PNG, anti-aliased ``aa`` times (1 to 4; 2 by
+    default here, 1 in ``agent.snapshot``).
+
+    :return: {"png_base64", "width", "height", "cells": [[view, "TOON"], ...]}.
+    """
+    objects, views = _names("objects", objects), _names("views", views)
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    size = whole(size, "size", low=32)
+    if max(1, len(views)) * size * size > _MAX_SHEET_PIXELS:
+        raise ValueError(f"{len(views)} views at {size} px exceeds {_MAX_SHEET_PIXELS} pixels; lower size or ask "
+                         "for fewer views")
+    resolved = [resolve_object(name) for name in objects]
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_toon_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        info = _snapshot.multiview(resolved, views=views, modes=("TOON",), size=size, wire=False,
+                                   filepath=str(path), light=light, aa=aa)
+        png = path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+    return {"png_base64": base64.b64encode(png).decode("ascii"), "width": info["width"], "height": info["height"],
+            "cells": info["cells"]}
+
+
+def style_check(objects: Sequence[str], guide_path: str, asset_class: str) -> dict[str, Any]:
+    """
+    ``agent.style.check`` of ``objects`` against the style guide at ``guide_path`` (the JSON
+    ``agent.style.save`` writes) for ``asset_class``.
+
+    :return: {"passed", "checks", "unmeasured"} as ``agent.style.check`` gives them.
+    """
+    objects = _names("objects", objects)
+    if not objects:
+        raise ValueError("objects is empty; give at least one object name")
+    if not isinstance(guide_path, str) or not guide_path:  # pyright: ignore[reportUnnecessaryIsInstance] (clients send any JSON)
+        raise ValueError(f"guide_path must be the path of a style guide file, not {guide_path!r}")
+    try:  # as style.load reads it: ~ and a //path beside the .blend
+        guide = _style.load(guide_path)
+    except ValueError as ex:
+        raise ValueError(f"guide_path: {ex}") from ex
+    resolved = [resolve_object(name) for name in objects]
+    return _style.check(resolved, guide, asset_class)
+
+
+def image_framing(path: str) -> dict[str, Any]:
+    """
+    ``agent.image.framing`` of the image file at ``path``: whether it is framed for a paid
+    image-to-3D generation (the spend gate's check).
+
+    :return: {"ok", "problems", "alpha", "bbox", "subject_share", "size"} as ``agent.image.framing``
+        gives them.
+    """
+    if not isinstance(path, str) or not path:  # pyright: ignore[reportUnnecessaryIsInstance] (clients send any JSON)
+        raise ValueError(f"path must be the path of an image file, not {path!r}")
+    file = Path(path).expanduser()
+    if not file.is_file():
+        raise ValueError(f"path {path!r} is not a file")
+    return dict(_image.framing(file))
+
+
+def library_search(root: str, query: str = "", kind: str | None = None, tags: Sequence[str] | None = None,
+                   limit: int = 20) -> dict[str, Any]:
+    """
+    ``agent.library.Library(root).search``: assets ranked by how well ``query`` matches their
+    name, tags and description, kept if of ``kind`` and holding every one of ``tags``.
+
+    :return: {"results": [entries as ``Library.add`` gives them, each with "score", without
+        their shape signature]}, best first.
+    """
+    if not isinstance(root, str) or not root:  # pyright: ignore[reportUnnecessaryIsInstance] (clients send any JSON)
+        raise ValueError(f"root must be the path of an asset library folder, not {root!r}")
+    library = _library.Library(root)  # it resolves a path relative to the .blend file (//)
+    if not library.root.is_dir():
+        raise ValueError(f"root {root!r} is not a folder")
+    found = library.search(query, kind=kind, tags=() if tags is None else tags, limit=limit)
+    return {"results": [{key: value for key, value in entry.items() if key != "shape"} for entry in found]}
+
+
+def node_schema(
+    tree_type: str = "ShaderNodeTree", node_type: str | None = None, search: str | None = None
+) -> dict[str, Any]:
+    """
+    Node types of a tree type, or the full schema of one node type.
+
+    :param node_type: When given, return its inputs, outputs and properties.
+    :param search: Without ``node_type``, keep only types whose idname or label contains this
+        text (case ignored).
+    """
+    types = _schema.node_types(tree_type)
+    if node_type is not None:
+        if node_type not in types:
+            raise _schema.SchemaError(f"unknown node type {node_type!r} for {tree_type}"
+                                      f"{_schema.suggest(node_type, types)}")
+        return types[node_type]
+    needle = (search or "").lower()
+    listing = [
+        {"bl_idname": idname, "name": info["name"]}
+        for idname, info in types.items()
+        if needle in idname.lower() or needle in str(info["name"]).lower()
+    ]
+    return {"tree_type": tree_type, "count": len(listing), "node_types": listing}
+
+
+def rna_schema(struct: str | None = None, enum_path: str | None = None) -> dict[str, Any]:
+    """Properties and functions of ``bpy.types.<struct>``, or the valid items of an enum."""
+    if (struct is None) == (enum_path is None):
+        raise ValueError("give exactly one of struct (e.g. 'Object') or enum_path (e.g. 'scene.render.engine')")
+    if enum_path is not None:
+        return {"enum_path": enum_path, "items": _schema.enum_items(enum_path)}
+    assert struct is not None
+    return _schema.rna_struct(struct)
+
+
+def build_node_tree(
+    spec: dict[str, Any],
+    *,
+    material: str | None = None,
+    node_group: str | None = None,
+    tree_type: str = "ShaderNodeTree",
+    clear: bool = True,
+) -> dict[str, Any]:
+    """
+    ``agent.schema.build_node_tree`` on a material or node group, created when missing.
+
+    The file is left unchanged when the spec is invalid (the build runs in a transaction).
+    """
+    if (material is None) == (node_group is None):
+        raise ValueError("give exactly one of material or node_group")
+    try:
+        with _checkpoint.transaction():
+            target: bpy.types.Material | bpy.types.NodeTree
+            if material is not None:
+                target = bpy.data.materials.get(material) or bpy.data.materials.new(material)
+            else:
+                assert node_group is not None
+                existing = bpy.data.node_groups.get(node_group)
+                if existing is None:
+                    if tree_type not in _schema.TREE_TYPES:
+                        raise _schema.SchemaError(f"unknown tree type {tree_type!r}"
+                                                  f"{_schema.suggest(tree_type, _schema.TREE_TYPES)}")
+                    created = bpy.data.node_groups.new(node_group, tree_type)
+                    if created is None:
+                        raise RuntimeError(f"could not create node group {node_group!r}")
+                    existing = created
+                target = existing
+            nodes = _schema.build_node_tree(target, spec, clear=clear)
+            result = {"target": target.name, "nodes": sorted(nodes)}
+    except _checkpoint.RolledBack as ex:
+        # Report the real problem; the rollback itself is the expected outcome.
+        raise ex.original from None
+    return result
+
+
+def checkpoint(
+    action: Literal["push", "restore", "drop", "list", "clear", "diff"], name: str | None = None
+) -> dict[str, Any]:
+    """
+    Push, restore, drop, list or clear in-memory checkpoints, or diff the file against one;
+    always returns the list. ``diff`` adds ``changes``: ``agent.checkpoint.diff(name)``.
+    """
+    changes: dict[str, Any] | None = None
+    if action == "push":
+        name = _checkpoint.push(name)
+    elif action in {"restore", "drop", "diff"}:
+        if not name:
+            raise ValueError(f"{action} needs a checkpoint name")
+        if action == "diff":
+            changes = _checkpoint.diff(name)
+        else:
+            (_checkpoint.restore if action == "restore" else _checkpoint.drop)(name)
+    elif action == "clear":
+        _checkpoint.clear()
+    elif action != "list":
+        raise ValueError(f"unknown action {action!r}; actions: push, restore, drop, list, clear, diff")
+    listing = [{"name": n, "bytes": size} for n, size in _checkpoint.list()]
+    answer: dict[str, Any] = {"action": action, "name": name, "checkpoints": listing}
+    if changes is not None:
+        answer["changes"] = changes
+    return answer
+
+
+def render(
+    objects: Sequence[str] | None = None,
+    *,
+    views: Sequence[str] = ("three_quarter",),
+    size: int = 512,
+    quality: str = "DRAFT",
+    engine: str = "AUTO",
+    device: str = "AUTO",
+    samples: int | None = None,
+    lighting: str = "STUDIO",
+    floor: bool = False,
+) -> dict[str, Any]:
+    """
+    ``agent.render.beauty`` of the named objects, or, without any, ``agent.render.still`` of the
+    scene from its camera (``views``, ``lighting`` and ``floor`` then have no part), as base64 PNG.
+    """
+    names = _names("objects", objects) if objects is not None else []
+    resolved = [resolve_object(name) for name in names]
+    wanted = _snapshot.resolve_views(_names("views", views))
+    _check_int_range("size", size, 32, 2048)
+    if size * size * (len(wanted) if resolved else 1) > _MAX_SHEET_PIXELS:
+        raise ValueError(f"{len(wanted)} views at {size} px exceed {_MAX_SHEET_PIXELS} pixels; lower size or ask for "
+                         "fewer views")
+    with tempfile.TemporaryDirectory(prefix="agent_render_") as folder:
+        path = Path(folder, "render.png")
+        if resolved:
+            info = _render.beauty(resolved, path, views=wanted, size=size, quality=quality, engine=engine, device=device,
+                                  samples=samples, lighting=lighting, floor=floor)
+        else:
+            info = _render.still(path, size=size, quality=quality, engine=engine, device=device, samples=samples)
+        png = path.read_bytes()
+    return {"png_base64": base64.b64encode(png).decode("ascii"), **{k: v for k, v in info.items() if k != "path"}}
+
+
+def memory(action: Literal["report", "slim"], *, top: int = 10) -> dict[str, Any]:
+    """``agent.memory.report`` or ``agent.memory.slim``."""
+    _check_choice("action", action, ("report", "slim"))
+    return dict(_memory.report(top=top) if action == "report" else _memory.slim())
+
+
+def contact(
+    action: Literal["report", "drop"],
+    objects: Sequence[str] | None = None,
+    *,
+    onto: Sequence[str] | None = None,
+    direction: Sequence[float] = (0.0, 0.0, -1.0),
+    gap: float = 0.0,
+    ground: float | None = None,
+    reach: float | None = None,
+    limit: int = 40,
+) -> dict[str, Any]:
+    """``agent.contact.report`` or ``agent.contact.drop``."""
+    _check_choice("action", action, ("report", "drop"))
+    names = _names("objects", objects) if objects is not None else None
+    if action == "report":
+        return dict(_contact.report(names, reach=reach, ground=ground, limit=limit))
+    if names is None:
+        raise ValueError("drop needs objects: the names of what to move")
+    return dict(_contact.drop(names, onto=None if onto is None else _names("onto", onto), direction=direction,
+                              gap=gap, ground=ground))
+
+
+#: The most objects ``look`` shows and checks.
+_LOOK_OBJECTS = 12
+#: Meshes over this many faces are checked without the pairwise tests (self-intersections, UVs).
+_LOOK_DENSE = 200_000
+#: Scenes over this many triangles are not checked for contacts, to keep ``look`` quick.
+_LOOK_CONTACT_TRIANGLES = 3_000_000
+#: The most contacts ``look`` lists of each kind.
+_LOOK_CONTACTS = 6
+
+
+def _changed_objects(changes: Mapping[str, Any]) -> list[bpy.types.Object]:
+    """The visible objects an edit's ``changes`` (``agent.checkpoint.diff``) touched, added ones first."""
+    added = changes.get("added", {})
+    names = [str(name) for name in added.get("OBJECT", ())]
+    meshes = {str(name) for name in added.get("MESH", ())}
+    looks = {str(name) for name in added.get("MATERIAL", ())}
+    for key in changes.get("changed", {}):
+        kind, _, name = str(key).partition(":")
+        if kind == "OBJECT":
+            names.append(name)
+        elif kind == "MESH":
+            meshes.add(name)
+        elif kind == "MATERIAL":
+            looks.add(name)
+    found: list[bpy.types.Object | None] = [bpy.data.objects.get(name) for name in names]
+    if meshes or looks:
+        found += [obj for obj in bpy.context.scene.objects
+                  if (obj.data is not None and obj.data.name_full in meshes)
+                  or any(slot.material is not None and slot.material.name_full in looks for slot in obj.material_slots)]
+    drawn = [obj for obj in dict.fromkeys(found) if obj is not None and obj.type in _GEOMETRY_TYPES
+             and obj.name in bpy.context.view_layer.objects and obj.visible_get()]
+    return drawn
+
+
+_GEOMETRY_TYPES = frozenset({"MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES", "POINTCLOUD"})
+
+
+def _problems(obj: bpy.types.Object) -> dict[str, Any]:
+    """The counts of ``agent.health.report`` that say how big a mesh is, and those that are not fine."""
+    dense = isinstance(obj.data, bpy.types.Mesh) and len(obj.data.polygons) > _LOOK_DENSE
+    found = _health.report(obj, check_uv=not dense, self_intersections=not dense, max_pairs=1)
+    summary: dict[str, Any] = {"faces": found["faces"], "tris": found["tris"]}
+    for key in ("ngons", "boundary_edges", "non_manifold_edges", "wire_edges", "loose_verts", "degenerate_faces",
+                "inconsistent_winding_edges"):
+        if found[key]:
+            summary[key] = found[key]
+    pairs = (found.get("self_intersections") or {}).get("pairs")
+    if pairs:
+        summary["self_intersecting_pairs"] = pairs
+    uv = found.get("uv") or {}
+    for key in ("flipped_faces", "overlapping_faces", "out_of_bounds_faces", "zero_area_faces"):
+        if uv.get(key):
+            summary["uv_" + key] = uv[key]
+    if dense:
+        summary["not_checked"] = "self-intersections and UVs (dense mesh: agent_mesh_health checks them)"
+    return summary
+
+
+def _placement(objects: Sequence[bpy.types.Object]) -> dict[str, Any]:
+    """What of ``agent.contact.report`` may be a mistake of placing ``objects``; empty when nothing is."""
+    if sum(_contact.triangle_counts(_contact.scene_objects()).values()) > _LOOK_CONTACT_TRIANGLES:
+        return {"not_checked": "contacts (large scene: agent_contact checks them)"}
+    with_surface = [obj for obj in objects if obj.type in _CONTACT_TYPES]
+    if not with_surface:
+        return {}
+    try:
+        found = _contact.report(with_surface, limit=1000)
+    except ValueError:  # One of them has no faces (loose edges, an empty mesh): its health says so.
+        return {}
+    problems = {"contacts": [entry for entry in found["contacts"] if entry["relation"] != "TOUCHING"],
+                "floating": found["floating"], "z_fighting": found["z_fighting"]}
+    summary: dict[str, Any] = {}
+    for key, entries in problems.items():
+        if entries:
+            summary[key] = entries[:_LOOK_CONTACTS]
+        if len(entries) > _LOOK_CONTACTS:
+            summary[f"more_{key}"] = len(entries) - _LOOK_CONTACTS
+    return summary
+
+
+_CONTACT_TYPES = frozenset({"MESH", "CURVE", "SURFACE", "META", "FONT"})
+
+
+def look(
+    objects: Sequence[str] | None = None,
+    *,
+    changes: Mapping[str, Any] | None = None,
+    views: Sequence[str] = ("three_quarter", "front", "right"),
+    modes: Sequence[str] = ("CLAY",),
+    size: int = 320,
+    health: bool = True,
+) -> dict[str, Any]:
+    """
+    A contact sheet of the named objects, what is wrong with their meshes, and where they float,
+    sink into or barely miss others; without names, of the objects ``changes``
+    (``agent.checkpoint.diff``) touched.
+
+    :return: ``{"objects", "left_out", "health", "placement", ...}`` and ``snapshot``'s keys;
+        without objects to show, only the first four.
+    """
+    chosen = ([resolve_object(name) for name in _names("objects", objects)] if objects
+              else _changed_objects(changes or {}))
+    shown, left_out = chosen[:_LOOK_OBJECTS], [obj.name for obj in chosen[_LOOK_OBJECTS:]]
+    answer: dict[str, Any] = {
+        "objects": [obj.name for obj in shown], "left_out": left_out,
+        "health": {obj.name: _problems(obj) for obj in shown if obj.type == 'MESH'} if health else {},
+        "placement": _placement(shown) if health and shown else {}}
+    if shown:
+        answer.update(snapshot([obj.name for obj in shown], views=views, modes=modes, size=size))
+    return answer
+
+
+def api_reference(topic: str | None = None) -> dict[str, str]:
+    """``agent.docs(topic)``: the toolkit overview, a module listing, or one function."""
+    return {"topic": topic or "", "text": _docs(topic)}

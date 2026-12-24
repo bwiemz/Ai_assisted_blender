@@ -18,6 +18,8 @@ set(SRC
 
   intern/area_compensation.cpp
   intern/area_compensation.h
+  intern/block_cholesky.cpp
+  intern/block_cholesky.h
   intern/cotmatrix.h
   intern/doublearea.h
   intern/edge_lengths.h

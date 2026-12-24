@@ -1,0 +1,19 @@
+# The triage app's own venv (tools/agent/install.sh: uv sync in ~/BlenderAgent/install/triage).
+[project]
+name = "blender-agent-triage"
+version = "1.0.0"
+description = "BlenderAgent's triage app: labelling assets by their sheets, on 127.0.0.1"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+]
+
+[dependency-groups]
+# FastAPI's TestClient, for test_app.py.
+dev = [
+    "httpx2",
+]
+
+[tool.uv]
+package = false

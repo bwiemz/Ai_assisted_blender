@@ -1,0 +1,67 @@
+{
+  "_about": "Credits per generation call, by tool, parameter and value. A tool, parameter or value with no entry is denied. Meshy: mesh + texture (by texture_resolution, when should_texture) + geometry (by geometry_resolution). Tripo image-to-model on H3.1 is priced textured (30), as tripo_make does not say whether it textures by default.",
+  "verified": "2026-12-05",
+  "sources": {
+    "meshy": ["https://docs.meshy.ai/en/api/pricing", "https://www.meshy.ai/pricing"],
+    "tripo": ["https://developers.tripo3d.ai/en/pricing", "https://developers.tripo3d.ai/en/docs/billing",
+              "https://developers.tripo3d.ai/en/docs/models-and-versions"]
+  },
+  "usd_per_credit": {"meshy": 0.02, "tripo": 0.01},
+  "tools": {
+    "mcp__meshy__meshy_image_to_3d": {
+      "service": "meshy",
+      "input": "file_path",
+      "multiple": false,
+      "suffixes": [".png", ".jpg", ".jpeg"],
+      "model_param": "ai_model",
+      "default_model": "latest",
+      "models": {
+        "latest": {"mesh": 20, "texture": {"2k": 10, "4k": 10, "8k": 15}, "geometry": {"standard": 0, "2k": 5, "4k": 5}},
+        "meshy-7.1": {"mesh": 20, "texture": {"2k": 10, "4k": 10, "8k": 15}, "geometry": {"standard": 0, "2k": 5, "4k": 5}},
+        "meshy-7": {"mesh": 20, "texture": {"2k": 10, "4k": 10, "8k": 15}, "geometry": {"standard": 0, "2k": 5, "4k": 5}},
+        "meshy-6": {"mesh": 20, "texture": {"2k": 10, "4k": 10, "8k": 15}, "geometry": {"standard": 0}},
+        "meshy-6-lite": {"mesh": 5, "texture": {"2k": 10}, "geometry": {"standard": 0}},
+        "meshy-t2": {"mesh": 5, "texture": {"2k": 10, "4k": 10, "8k": 15}, "geometry": {"standard": 0}}
+      },
+      "neutral": ["pose_mode", "topology", "target_polycount", "should_remesh", "decimation_mode", "symmetry_mode",
+                  "texture_prompt", "image_enhancement", "remove_lighting", "save_pre_remeshed_model",
+                  "response_format", "target_formats", "origin_at"],
+      "fixed": {"enable_pbr": [false], "model_type": ["standard", "smart-topology"], "ultra_mode": [false],
+                "auto_size": [false], "alpha_thumbnail": [false], "multi_view_thumbnails": [false]}
+    },
+    "mcp__meshy__meshy_multi_image_to_3d": {
+      "service": "meshy",
+      "input": "file_paths",
+      "multiple": true,
+      "suffixes": [".png", ".jpg", ".jpeg"],
+      "model_param": "ai_model",
+      "default_model": "latest",
+      "models": {
+        "latest": {"mesh": 20, "texture": {"2k": 10, "4k": 10, "8k": 15}, "geometry": {"standard": 0, "2k": 5}},
+        "meshy-7.1": {"mesh": 20, "texture": {"2k": 10, "4k": 10, "8k": 15}, "geometry": {"standard": 0, "2k": 5}},
+        "meshy-7": {"mesh": 20, "texture": {"2k": 10, "4k": 10, "8k": 15}, "geometry": {"standard": 0, "2k": 5}},
+        "meshy-6": {"mesh": 20, "texture": {"2k": 10, "4k": 10, "8k": 15}, "geometry": {"standard": 0}},
+        "meshy-6-lite": {"mesh": 5, "texture": {"2k": 10}, "geometry": {"standard": 0}}
+      },
+      "neutral": ["pose_mode", "topology", "target_polycount", "should_remesh", "decimation_mode", "symmetry_mode",
+                  "texture_prompt", "image_enhancement", "remove_lighting", "save_pre_remeshed_model",
+                  "response_format", "target_formats", "origin_at"],
+      "fixed": {"enable_pbr": [false], "model_type": ["standard"], "ultra_mode": [false], "auto_size": [false],
+                "alpha_thumbnail": [false], "multi_view_thumbnails": [false]}
+    },
+    "mcp__tripo__tripo_make": {
+      "service": "tripo",
+      "input": "input",
+      "multiple": false,
+      "suffixes": [".png", ".jpg", ".jpeg", ".webp"],
+      "model_param": "model",
+      "default_model": "tripo-v3.1",
+      "models": {
+        "tripo-v3.1": {"mesh": 30},
+        "v3.1-20260211": {"mesh": 30}
+      },
+      "neutral": ["output_dir"],
+      "fixed": {"then": [""]}
+    }
+  }
+}

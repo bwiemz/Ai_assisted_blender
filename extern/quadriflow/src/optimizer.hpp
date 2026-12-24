@@ -10,7 +10,8 @@ class Optimizer {
    public:
     Optimizer();
     static void optimize_orientations(Hierarchy& mRes);
-    static void optimize_scale(Hierarchy& mRes, VectorXd& rho, int adaptive);
+    // With custom_density (Blender agent), rho is the edge-length multiplier to start from.
+    static void optimize_scale(Hierarchy& mRes, VectorXd& rho, int adaptive, int custom_density = 0);
     static void optimize_positions(Hierarchy& mRes, int with_scale = 0);
     static void optimize_integer_constraints(Hierarchy& mRes, std::map<int, int>& singularities,
                                              bool use_minimum_cost_flow);
