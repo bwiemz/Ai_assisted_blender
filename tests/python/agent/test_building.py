@@ -468,6 +468,22 @@ class MassTest(unittest.TestCase):
                         assert down is not None
                         self.assertAlmostEqual(down, height, delta=1e-4)
 
+    def test_mass_gables_on_an_l(self) -> None:
+        for turn in (0.0, 0.5):
+            spin = np.array([[math.cos(turn), math.sin(turn)], [-math.sin(turn), math.cos(turn)]])
+            plan = np.array(L_SHAPE) @ spin
+            top = 2 * 3.6
+            made = building.mass(plan.tolist(), floors=2, roof="GABLE", name="L")
+            rise = 3.0 * math.tan(math.radians(35.0))
+            (dressing,) = [obj for obj in made.objects if obj.name.endswith("_corners")]
+            co = world_co(dressing)
+            for middle in ((12.0, 3.0), (3.0, 12.0)):  # both wings' ends are walled up to the ridge
+                peak = np.array([*(np.array(middle) @ spin), top + rise])
+                self.assertLess(float(np.linalg.norm(co - peak, axis=1).min()), 1e-3)
+            (roof,) = [obj for obj in made.objects if obj.name.endswith("_roof")]
+            self.assertAlmostEqual(float(world_co(roof)[:, 2].max()), top + rise + 0.12 / math.cos(math.radians(35.0)),
+                                   delta=1e-3)
+
     def test_mass_any_footprint(self) -> None:
         made = building.mass(L_SHAPE, floors=2, style="MODERN", seed=3)
         facades = self.facades(made)
@@ -505,8 +521,8 @@ class MassTest(unittest.TestCase):
             building.mass(RECT, floors=0)
         with self.assertRaisesRegex(ValueError, "DOME"):
             building.mass(RECT, floors=2, roof="DOME")
-        with self.assertRaisesRegex(ValueError, "footprint"):  # a hip roof needs a rectangle or regular polygon
-            building.mass(L_SHAPE, floors=2, roof="HIP")
+        with self.assertRaisesRegex(ValueError, "footprint"):  # a mansard needs a rectangle or regular polygon
+            building.mass(L_SHAPE, floors=2, roof="MANSARD")
         with self.assertRaisesRegex(ValueError, "footprint"):
             building.mass([(0.0, 0.0), (4.0, 4.0), (4.0, 0.0), (0.0, 4.0)], floors=1)  # crosses itself
         self.assertEqual((len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.materials),

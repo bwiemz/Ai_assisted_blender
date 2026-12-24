@@ -598,9 +598,10 @@ Add-ons and extensions installed into the stock config do not come across with i
   ordinary dialogue and 8 in 10 uncommon words come out right.
 - **Walk and run cycles** ride the hips as high as the legs reach, so the walk bobs about
   0.09 × the leg length: bouncier than a motion-captured walk.
-- **Roofs** go on rectangles (GABLE, HIP) and regular polygons (HIP, PAGODA) only; an L-shaped or
-  irregular footprint is refused. SPIRAL stairs are wedges one riser thick, held up only by
-  their stringers.
+- **Roofs** of kind GABLE and HIP go on any footprint that does not cross itself; MANSARD and
+  curved eaves need a rectangle or regular polygon, PAGODA a regular polygon. All slopes of one
+  roof have the same pitch. SPIRAL stairs are wedges one riser thick, held up only by their
+  stringers.
 - **Lofts, sweeps and lathes** lay their UVs in straight strips. A texture's grain runs
   straight, but where sections differ in size its density does not hold: on a vase whose neck
   is 0.4 of its belly's width, the checker comes out about 1.5 times finer on the neck. An open

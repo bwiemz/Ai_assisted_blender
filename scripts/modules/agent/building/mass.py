@@ -26,6 +26,7 @@ from mathutils import Matrix
 from .._numbers import number, seeded, whole
 from ..parts import check_name, stamp
 from ..shapes import roof as shapes_roof
+from ..shapes.architecture import gable_ends
 from ..shapes.core import choice, name_arg
 from ._plan import (
     TEXEL_DENSITY,
@@ -42,7 +43,7 @@ from .facade import RECORD, WALL_DEPTH, cornice_profile, eave_profile, facade
 from .styles import Style, resolve
 
 #: The roofs ``mass`` puts on: flat (a deck, and a parapet unless the facades end in one), or a
-#: ``shapes.roof`` of that kind (these need a rectangle or regular polygon).
+#: ``shapes.roof`` of that kind (GABLE and HIP take any footprint, MANSARD a rectangle or regular polygon).
 ROOF_KINDS: tuple[str, ...] = ("FLAT", "GABLE", "HIP", "MANSARD")
 #: The custom property on a building's collection: its footprint, floors, style, roof and parts (JSON).
 BUILDING_RECORD = "agent_building"
@@ -189,16 +190,12 @@ def _cornice_corners(faces: Faces, corners: Floats, sides: Sequence[bpy.types.Ob
 
 def _gables(faces: Faces, corners: Floats, base: float) -> None:
     """
-    The walls filling a GABLE roof's ends, on the rectangle's shorter sides (``shapes.roof`` puts
-    the ridge along its length): triangles as thick as the walls under them.
+    The walls filling a GABLE roof's open ends: triangles as thick as the walls under them.
     """
-    lengths = np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
-    ends = (1, 3) if lengths[0] + lengths[2] >= lengths[1] + lengths[3] else (0, 2)
-    half = 0.25 * float(lengths[ends[0]] + lengths[ends[1]])
-    rise = half * math.tan(math.radians(_PITCH))
-    for k in ends:
-        a, b = corners[k], corners[(k + 1) % 4]
-        inward = np.array((a[1] - b[1], b[0] - a[0])) / float(lengths[k]) * WALL_DEPTH  # left of a counter-clockwise side
+    for a, b in gable_ends(cast(Sequence[Sequence[float]], corners), _OVERHANG["GABLE"]):
+        length = float(np.linalg.norm(b - a))
+        rise = 0.5 * length * math.tan(math.radians(_PITCH))
+        inward = np.array((a[1] - b[1], b[0] - a[0])) / length * WALL_DEPTH  # left of a counter-clockwise side
         triangle = [(a, base), (b, base), ((a + b) / 2.0, base + rise)]
         points = [(*map(float, at + shift), z) for shift in (np.zeros(2), inward) for at, z in triangle]
         faces.solid(points, [[0, 1, 2], [3, 4, 5], [0, 1, 4, 3], [1, 2, 5, 4], [2, 0, 3, 5]], 0)
@@ -237,13 +234,15 @@ def mass(footprint: Sequence[Sequence[float]], *, floors: int, floor_height: flo
     parts sized exactly the style's floor height, so the facades keep ``floors`` floors.
 
     :param footprint: The outline, counter-clockwise or not, as (x, y) points or level
-        (x, y, z) points to set the ground's height. Any simple outline for FLAT; a rectangle or
-        regular polygon for the other roofs.
+        (x, y, z) points to set the ground's height. Any outline that does not cross itself
+        for FLAT and HIP; GABLE also needs an end between two parallel sides, and MANSARD a
+        rectangle or regular polygon.
     :param floors: How many floors, 1 to 200.
     :param floor_height: A floor's height in metres; None takes the style's.
     :param style: A name in ``STYLES`` or a style dict (see ``facade``).
     :param roof: One of ``ROOF_KINDS``: FLAT (a deck inside the walls, with a parapet and
-        coping when the facades have none), GABLE (with its end walls filled), HIP or MANSARD.
+        coping when the facades have none), GABLE (with its end walls filled; on an L or a T, one at each
+        end), HIP or MANSARD.
     :param seed: Seeds each side's facade (each side gets its own).
     :param name: The collection's name; Blender adds ``.001`` if it is taken. Its objects are
         ``<collection>_facade_<side>``, ``<collection>_roof`` and ``<collection>_corners`` (the

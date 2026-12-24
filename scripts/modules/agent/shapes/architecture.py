@@ -38,6 +38,7 @@ import numpy as np
 from mathutils import Vector, kdtree
 
 from .._numbers import number, whole
+from ._skeleton import Skeleton, crosses, offset, skeleton, squared
 from .core import (
     MOST_AROUND,
     Array,
@@ -70,6 +71,7 @@ _OGEE = (math.radians(70.0), math.radians(40.0))  # an ogee's lower arc turns in
 _TIER = 0.7  # a pagoda tier's size against the one below
 _MANSARD = (70.0, 20.0, 0.7)  # a mansard's lower and upper slopes (degrees), its curb's share of the roof's height
 _PITCH = 35.0  # roof's default pitch; a MANSARD takes no other
+_MOST_SIDES = 256  # a roof footprint's
 _SLOPE_ROWS = 8  # rows of quads from a roof's wall line to its top
 _STRING = 1.5  # a stringer's depth in risers
 _MOST_TIERS = 32  # a pagoda's most tiers (each 0.7 x the one below: the 32nd is 1e-5 of the first)
@@ -668,6 +670,95 @@ def _gable_slab(part: _Part, shape: _Footprint, along_count: int, *, overhang: f
     part.strip(under[-1], upper[-1], "end1")
 
 
+def _outline(shape: _Footprint) -> Array:
+    """The footprint's outline: its corners that turn, with sides square to each other made exactly so."""
+    if len(shape.corners) > _MOST_SIDES:
+        raise ValueError(f"footprint: a roof takes at most {_MOST_SIDES} sides, not {len(shape.corners)}")
+    if crosses(shape.corners):
+        raise ValueError("footprint: its sides cross each other")
+    return squared(shape.corners, _FIT)
+
+
+def _eave_skeleton(outline: Array, overhang: float) -> tuple[Array, Skeleton]:
+    """The outline ``overhang`` out from ``outline``, and its straight skeleton."""
+    wide = offset(outline, overhang)
+    before, after = np.roll(outline, -1, axis=0) - outline, np.roll(wide, -1, axis=0) - wide
+    if (np.sum(before * after, axis=1) <= 0.0).any() or crosses(wide):
+        raise ValueError(f"overhang: with {overhang:g} the eaves run into each other across a gap in the footprint")
+    try:
+        return wide, skeleton(wide, merge=_FIT * float(np.ptp(wide, axis=0).max()))
+    except ValueError as error:
+        raise ValueError(f"footprint: {error} (do its sides touch?)") from error
+
+
+def _gables(outline: Array, found: Skeleton) -> dict[int, int]:
+    """
+    The sides of ``outline`` a gable can stand on, between two parallel sides, and the node its
+    ridge ends in: where the hips from its two corners meet, and nothing else does but the ridge.
+    """
+    along = np.roll(outline, -1, axis=0) - outline
+    along /= np.linalg.norm(along, axis=1)[:, None]
+    met = np.bincount(np.concatenate([np.asarray(ring, dtype=np.int64) for ring in found.faces]))
+    count = len(outline)
+    return {k: ring[2] for k, ring in enumerate(found.faces) if len(ring) == 3 and met[ring[2]] == 3 and
+            float(along[k - 1] @ along[(k + 1) % count]) < _FIT**2 - 1.0}
+
+
+def gable_ends(footprint: Sequence[Sequence[float]], overhang: float) -> list[tuple[Array, Array]]:
+    """
+    The sides of ``footprint`` that a GABLE ``roof`` with ``overhang`` leaves open, each from its
+    first corner to its second, counter-clockwise: its ridge ends above their middle, half their
+    length x tan(pitch) up.
+    """
+    shape = _footprint(footprint)
+    if shape.rectangle:
+        ring = shape.inset(0.0)
+        return [(ring[1], ring[2]), (ring[3], ring[0])]
+    outline = _outline(shape)
+    wide, found = _eave_skeleton(outline, overhang)
+    return [(outline[k], outline[(k + 1) % len(outline)]) for k in _gables(wide, found)]
+
+
+def _quads(ring: Array) -> list[list[int]]:
+    """A flat face as convex quads and triangles between its corners (indices into ``ring``)."""
+    bm = bmesh.new()
+    try:
+        face = bm.faces.new([bm.verts.new(corner.tolist()) for corner in ring])
+        bm.verts.index_update()
+        faces = bmesh.ops.triangulate(bm, faces=[face])["faces"]
+        _ = bmesh.ops.join_triangles(bm, faces=faces, angle_face_threshold=math.pi, angle_shape_threshold=math.pi)
+        return [[vert.index for vert in face.verts] for face in bm.faces]
+    finally:
+        bm.free()
+
+
+def _skeleton_slab(part: _Part, shape: _Footprint, *, gable: bool, overhang: float, tan: float, rise: float) -> None:
+    """
+    A roof slab on an outline of any shape: a slope up from every side, meeting in the hips, valleys
+    and ridges of its straight skeleton. With ``gable`` the ridges run out to every end they can.
+    """
+    outline = _outline(shape)
+    wide, found = _eave_skeleton(outline, overhang)
+    under = np.column_stack([found.points, shape.level + (found.inset - overhang) * tan])
+    ends = _gables(wide, found) if gable else {}
+    if gable and not ends:
+        raise ValueError("footprint: a GABLE roof needs an end between two parallel sides, as a rectangle or an L has; "
+                         "HIP takes any footprint")
+    for side, node in ends.items():
+        under[node, :2] = 0.5 * (wide[side] + wide[(side + 1) % len(wide)])
+    upper = under + np.array([0.0, 0.0, rise])
+    for side, ring in enumerate(found.faces):
+        if side in ends:
+            rake = [ring[0], ring[2], ring[1]]  # up one slope's edge and down the other's
+            part.strip(under[rake], upper[rake], f"end{side}")
+            continue
+        part.strip(under[ring[:2]], upper[ring[:2]], f"fascia{side}")
+        pieces = [ring] if len(ring) == 3 else [[ring[k] for k in piece] for piece in _quads(under[ring])]
+        for piece in pieces:
+            part.face(under[piece], f"under{side}")
+            part.face(upper[piece], f"top{side}")
+
+
 @builder
 def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: float = _PITCH, overhang: float = 0.3,
          thickness: float = 0.12, eave_curve: float = 0.0, tiers: int = 1, tier_height: float | None = None,
@@ -681,8 +772,13 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
     A HIP roof's ridge is the rectangle's length less its width, half the width x tan(pitch)
     above the eaves line; on a square or regular polygon the hips meet at a point.
 
-    :param footprint: The outline the roof sits on: a rectangle (GABLE, HIP) or a regular polygon
-        (HIP, PAGODA), as (x, y) points, or level (x, y, z) points to set its height. Rounded
+    On any other outline (an L, a T, a courtyard's U, slanted sides) a slope rises from every side
+    and they meet in hips, valleys and ridges, each in one flat piece from eave to ridge. A GABLE
+    roof there runs its ridges out to every end between two parallel sides and hips the rest.
+
+    :param footprint: The outline the roof sits on, as (x, y) points, or level (x, y, z) points to
+        set its height: any that does not cross itself, of up to 256 sides, for GABLE and HIP; a
+        rectangle or regular polygon for MANSARD; a regular polygon for PAGODA. Rounded
         coordinates are fine: within 0.1 % of regular (or square) it is made exact.
     :param kind: "GABLE" (ridge along the rectangle's length, open ends), "HIP", "PAGODA" or
         "MANSARD" (hipped: a 70 degree slope from the eaves to a curb at 70 % of the roof's height,
@@ -692,7 +788,7 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
     :param overhang: How far the eaves reach past the footprint (and a gable's ends past its own).
     :param thickness: The slab's thickness, square to the slope.
     :param eave_curve: 0 to 1: lift the eaves' corners by eave_curve x overhang x 1.5, rising
-        quadratically from the middle of each eave.
+        quadratically from the middle of each eave. Rectangles and regular polygons only.
     :param tiers: PAGODA only, 1 to 32: hip roofs stacked, each 0.7 x the one below, all but the top one
         a skirt ending where the next tier's walls stand.
     :param tier_height: PAGODA only: the height from one tier's eaves line to the next; None
@@ -703,9 +799,9 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
         name.
     :return: The new object, in the active collection.
     :raises TypeError: For arguments of the wrong type.
-    :raises ValueError: For a footprint that is not a rectangle or regular polygon ("roof
-        footprints are rectangles or regular polygons") or not one ``kind`` takes, tiers on a
-        roof other than PAGODA, a tier_height so small the tiers would meet, or other bad values.
+    :raises ValueError: For a footprint that crosses itself or is not one ``kind`` takes, an
+        overhang that would run eaves into each other, tiers on a roof other than PAGODA, a
+        tier_height so small the tiers would meet, or other bad values.
     """
     shape = _footprint(footprint)
     form = cast(str, choice(kind, "kind", ROOFS))
@@ -717,13 +813,16 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
     spacing = None if tier_height is None else number(tier_height, "tier_height", low=0.0, above=True)
     label = name_arg(name)
     scale = number(uv_scale, "uv_scale", low=0.0, above=True)
-    if not (shape.rectangle or shape.regular):
-        raise ValueError(f"footprint: roof footprints are rectangles or regular polygons; this one is neither: its "
+    free = not (shape.rectangle or shape.regular)
+    if free and (form not in ("GABLE", "HIP") or curve > 0.0):
+        what = f"a {form} roof" if form not in ("GABLE", "HIP") else "eave_curve"
+        raise ValueError(f"footprint: {what} needs a rectangle or regular polygon; this one is neither: its "
                          f"sides differ by {100.0 * shape.spread:.2g} % and its corners by "
                          f"{math.degrees(shape.bend):.2g} degrees (each must be under {100.0 * _FIT:g} % and "
                          f"{math.degrees(_FIT):.2g} degrees, a rectangle's corners that near square)")
-    if form == "GABLE" and not shape.rectangle:
-        raise ValueError("footprint: a GABLE roof needs a rectangle (roof footprints are rectangles or regular polygons)")
+    if form == "GABLE" and shape.regular and not shape.rectangle:
+        raise ValueError("footprint: a GABLE roof needs an end between two parallel sides, as a rectangle or an L has; "
+                         "HIP takes any footprint")
     if form == "PAGODA" and not shape.regular:
         raise ValueError("footprint: a PAGODA roof needs a regular polygon")
     if form != "PAGODA" and (count != 1 or spacing is not None):
@@ -735,7 +834,11 @@ def roof(footprint: Sequence[Sequence[float]], *, kind: str = "GABLE", pitch: fl
     rise = thick / math.cos(math.radians(slope))
 
     parts: list[_Part] = []
-    if form == "GABLE":
+    if free:
+        piece = _Part()
+        _skeleton_slab(piece, shape, gable=form == "GABLE", overhang=out, tan=tan, rise=rise)
+        parts.append(piece)
+    elif form == "GABLE":
         piece = _Part()
         _gable_slab(piece, shape, _counts(shape.sides()[:1], curve > 0.0)[0], overhang=out, tan=tan, rise=rise,
                     lift=curve * out * 1.5)

@@ -14,9 +14,13 @@ from typing import Any, override
 import bpy
 import numpy as np
 from agent import health, shapes
+from agent.shapes import _skeleton
 from mathutils import Vector
 
 RECT = [(-4.0, -2.5), (4.0, -2.5), (4.0, 2.5), (-4.0, 2.5)]
+#: An L and a T, their wings 2 m wide.
+ELL = [(0.0, 0.0), (4.0, 0.0), (4.0, 2.0), (2.0, 2.0), (2.0, 4.0), (0.0, 4.0)]
+TEE = [(0.0, 0.0), (6.0, 0.0), (6.0, 2.0), (4.0, 2.0), (4.0, 6.0), (2.0, 6.0), (2.0, 2.0), (0.0, 2.0)]
 
 
 def hexagon(radius: float) -> list[tuple[float, float]]:
@@ -214,14 +218,67 @@ class ShapesArchitectureTest(unittest.TestCase):
         objects = len(bpy.data.objects)
         lopsided = hexagon(3.0)
         lopsided[0] = (3.3, 0.0)
-        with self.assertRaisesRegex(ValueError, "rectangles or regular polygons.*sides"):
-            shapes.roof(lopsided, kind="HIP")
-        ell = [(0.0, 0.0), (4.0, 0.0), (4.0, 2.0), (2.0, 2.0), (2.0, 4.0), (0.0, 4.0)]
-        with self.assertRaisesRegex(ValueError, "rectangles or regular polygons"):
-            shapes.roof(ell)
+        with self.assertRaisesRegex(ValueError, "MANSARD.*rectangle or regular polygon.*sides"):
+            shapes.roof(lopsided, kind="MANSARD")
+        with self.assertRaisesRegex(ValueError, "eave_curve.*rectangle or regular polygon"):
+            shapes.roof(ELL, eave_curve=0.5)
+        with self.assertRaisesRegex(ValueError, "GABLE.*two parallel sides"):
+            shapes.roof(lopsided, kind="GABLE")
+        with self.assertRaisesRegex(ValueError, "cross"):
+            shapes.roof([(0.0, 0.0), (4.0, 4.0), (4.0, 0.0), (0.0, 5.0)], kind="HIP")
+        with self.assertRaisesRegex(ValueError, "overhang"):  # across a U's 1 m gap
+            shapes.roof([(0.0, 0.0), (9.0, 0.0), (9.0, 6.0), (5.0, 6.0), (5.0, 3.0), (4.0, 3.0), (4.0, 6.0), (0.0, 6.0)],
+                        kind="HIP", overhang=0.6)
         with self.assertRaisesRegex(ValueError, "GABLE.*rectangle"):
             shapes.roof(hexagon(2.0), kind="GABLE")
         self.assertEqual(len(bpy.data.objects), objects)
+
+    def test_roof_any_outline(self) -> None:
+        tan = math.tan(math.radians(35.0))
+        rise = 0.12 / math.cos(math.radians(35.0))
+        for kind in ("HIP", "GABLE"):
+            for turn in (0.0, 0.4):
+                spin = np.array([[math.cos(turn), math.sin(turn)], [-math.sin(turn), math.cos(turn)]])
+                for outline, ends in ((ELL, 2), (TEE, 3), (list(reversed(ELL)), 2)):
+                    with self.subTest(kind=kind, turn=turn, sides=len(outline), ends=ends):
+                        plan = np.round(np.array(outline) @ spin, 3)  # typed coordinates are rounded
+                        made = shapes.roof([(x, y, 3.0) for x, y in plan.tolist()], kind=kind)
+                        found = health.report(made)
+                        self.assertEqual(found["non_manifold_edges"], 0)
+                        self.assertEqual(found["flipped_normals"], 0)
+                        self.assertEqual(len(shells(made)), 1)
+                        mesh = made.data
+                        assert isinstance(mesh, bpy.types.Mesh)
+                        self.assertLessEqual(max(len(face.vertices) for face in mesh.polygons), 4)
+                        co = coordinates(made)
+                        # Eaves 0.3 m out and down the slope; the ridge as high as the widest wing asks.
+                        self.assertAlmostEqual(float(co[:, 2].min()), 3.0 - 0.3 * tan, delta=0.002)
+                        self.assertAlmostEqual(float(co[:, 2].max()), 3.0 + tan + rise, delta=0.003)
+                        # Every face is a slope at the pitch, or upright (fascias and gables' ends).
+                        slopes = [abs(face.normal.z) for face in mesh.polygons]
+                        self.assertTrue(all(z < 1e-4 or abs(z - math.cos(math.radians(35.0))) < 2e-3 for z in slopes))
+                        upright = sum(z < 1e-4 for z in slopes)
+                        self.assertEqual(upright, len(outline) + (ends if kind == "GABLE" else 0))
+                        shapes.rebuild(made, pitch=35.0)
+                        again = coordinates(made)
+                        np.testing.assert_allclose(again, co, atol=1e-6)
+        bent = shapes.roof([(0.0, 0.0), (7.0, 1.0), (6.0, 5.0), (3.5, 3.0), (1.0, 6.0)], kind="HIP")
+        self.assertEqual(health.report(bent)["non_manifold_edges"], 0)
+
+    def test_skeleton_random(self) -> None:
+        rng = np.random.default_rng(5)
+        for _trial in range(150):
+            angles = np.sort(rng.random(int(rng.integers(3, 16)))) * 2.0 * math.pi
+            outline = np.column_stack([np.cos(angles), np.sin(angles)]) * rng.uniform(0.3, 1.0, len(angles))[:, None]
+            x, y = outline.T
+            if np.ptp(angles) < 3.5 or float((np.roll(angles, -1) - angles)[:-1].max()) > 3.0 or \
+                    float(np.min(x * np.roll(y, -1) - y * np.roll(x, -1))) < 1e-3:
+                continue  # it does not go round the middle, or has a sliver
+            found = _skeleton.skeleton(outline)  # (it checks that its faces cover the outline)
+            along = np.roll(outline, -1, axis=0) - outline
+            inward = np.column_stack([-along[:, 1], along[:, 0]]) / np.linalg.norm(along, axis=1)[:, None]
+            for side, ring in enumerate(found.faces):  # each face is flat: its nodes as far in as their inset
+                np.testing.assert_allclose((found.points[ring] - outline[side]) @ inward[side], found.inset[ring], atol=1e-6)
 
     def test_roof_mansard(self) -> None:
         # A steep lower slope (70 degrees) to a curb at 70 % of the height, then a low hip (20 degrees).
