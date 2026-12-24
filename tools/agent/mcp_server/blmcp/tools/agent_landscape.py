@@ -5,7 +5,7 @@
 """
 Landscapes in the connected Blender (``agent.landscape``): mountains to islands, with rivers,
 waterfalls, lakes, caves, biomes and plants, roads and villages, or after a map of yours; changed
-later, through the seasons and the hours.
+later, as a whole, one part at a time, or through the seasons and the hours.
 """
 
 __all__ = (
@@ -119,13 +119,67 @@ def register(mcp: FastMCP) -> None:
         ``settings``: tells what it was built from.
 
         ``name``: which landscape, by its collection or any object of it, if there are several.
-        ``discard_edits``: go on even if its ground was sculpted since, which is undone then.
+        ``discard_edits``: go on even if its ground was sculpted, or part of it locked or made anew since,
+        which is undone then. To change one part and keep the rest: ``agent_landscape_regenerate``.
         """
         given = dict(settings or {})
         if "map" in given:
             given["painted"] = given.pop("map")
         return _as_dict(call_agent("landscape_change", {
             "name": name, "settings": given, "discard_edits": discard_edits, "frame": frame}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Regenerate Part of a Landscape"))
+    def agent_landscape_regenerate(
+        what: str | list[str],
+        area: dict[str, Any] | list[dict[str, Any]] | str | None = None,
+        name: str | None = None,
+        seed: int | None = None,
+        edge: float | None = None,
+        relief: float | None = None,
+        density: float | None = None,
+        houses: int | None = None,
+        house_style: _Houses | None = None,
+    ) -> dict[str, Any]:
+        """
+        Make one part of a landscape anew and leave the rest exactly as it is, hand work too. Use it when the
+        person likes the landscape but for one mountain, wood or village.
+
+        ``what``: LAND (the same lie of the land with other ridges, and new plants on it), PLANTS (another wood on
+        the same ground), VILLAGES (their houses and lanes laid out another way); or what to turn the area into:
+        MOUNTAINS, HILLS, PLAINS, PLATEAU, a biome (FOREST, SNOW, AUTUMN ...), VILLAGE; or several, such as
+        ["PLAINS", "VILLAGE"].
+        ``area``: metres from the middle, x east, y north: {"at": [x, y], "radius": r}, {"area": [[x, y], ...]},
+        {"path": [[x, y], ...], "width": w}, a list of these, or the name of an object drawn round it. Without
+        one: all that is not locked.
+
+        Locked areas, waters, caves and the roads leading out of the area stay as they are, with the ground they
+        lie on. ``seed``: a new one each time unless given. ``edge``: metres over which the new ground eases into
+        the old. ``relief``: metres MOUNTAINS, HILLS or a PLATEAU rise. ``name``: which landscape, if there are
+        several. Returns what was removed, made and ``kept``, and ``notes``.
+        """
+        options = {"seed": seed, "edge": edge, "relief": relief, "density": density, "houses": houses, "house_style": house_style}
+        return _as_dict(call_agent("landscape_regenerate", {
+            "what": cast("list[object] | str", what), "area": cast("dict[str, object] | list[object] | str | None", area),
+            "name": name, "options": {key: value for key, value in options.items() if value is not None}}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Lock Part of a Landscape", destructiveHint=False))
+    def agent_landscape_lock(
+        area: dict[str, Any] | list[dict[str, Any]] | str | None = None,
+        area_name: str | None = None,
+        unlock: str | bool = False,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Lock what the person has approved in a landscape: ``agent_landscape_regenerate`` leaves it exactly as it is,
+        and building the landscape again is refused unless told to discard it.
+
+        ``area``: as ``agent_landscape_regenerate`` takes it; ``area_name``: what to call it. ``unlock``: the name of
+        a locked area to unlock, or true for all. ``name``: which landscape, if there are several. Returns the areas
+        ``locked`` then; with neither, only tells them.
+        """
+        return _as_dict(call_agent("landscape_lock", {
+            "area": cast("dict[str, object] | list[object] | str | None", area), "area_name": area_name, "unlock": unlock,
+            "name": name}))
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Cave", destructiveHint=False))
     def agent_cave(

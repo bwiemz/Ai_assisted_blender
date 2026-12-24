@@ -4,8 +4,8 @@
 
 """
 The Landscape panel (3D view sidebar, "Agent" tab): pick a kind of land, or paint a map of one, a climate
-and what is in it, and press Build (``agent.landscape``). The season and the hour change at once. Another
-button digs a cave on its own.
+and what is in it, and press Build (``agent.landscape``). The season and the hour change at once. In the
+panel under it one part of the land is made anew, or locked. Another button digs a cave on its own.
 """
 
 # No ``from __future__ import annotations``: Blender reads the operators' property annotations
@@ -17,6 +17,7 @@ __all__ = (
     "unregister",
 )
 
+import json
 from typing import Any
 
 import bpy
@@ -78,8 +79,22 @@ _HOUSES = (
     ("MODERN", "Modern", "Glass and flat roofs"),
     ("INDUSTRIAL", "Industrial", "Brick piers and roller doors"),
 )
+_PARTS = (
+    ("LAND", "The Ground, Again", "The same lie of the land, with other ridges and hollows, and new plants on it"),
+    ("PLANTS", "The Plants, Again", "Others on the same ground"),
+    ("VILLAGES", "The Villages, Again", "Their houses and lanes laid out another way"),
+    None,
+    ("MOUNTAINS", "Mountains", "Mountains there, on the lie of the land round them"),
+    ("HILLS", "Hills", "Rolling hills there"),
+    ("PLAINS", "Plains", "Nearly flat land there"),
+    ("PLATEAU", "Plateau", "A high, flat top there"),
+    ("VILLAGE", "A Village", "Houses and lanes there, if it is level enough"),
+    None,
+    *_BIOMES,
+)
 _RECORD = "agent_landscape"  # agent.landscape._make.LANDSCAPE, without importing the package
 _SUN = "agent_daylight"  # agent.landscape.sky.RECORD
+_LOCKS = "agent_locks"  # agent.landscape._own.LOCKS
 
 
 def _landscape(context: bpy.types.Context) -> "bpy.types.Collection | None":
@@ -109,6 +124,10 @@ def _hour_changed(self: "AGENT_BRIDGE_PG_landscape", context: bpy.types.Context)
         from agent import landscape
 
         landscape.daylight(self.hour)
+
+
+def _goes_round(_self: object, obj: bpy.types.Object) -> bool:
+    return obj.type in ('CURVE', 'MESH', 'EMPTY') and "agent_field" not in obj
 
 
 class AGENT_BRIDGE_PG_landscape(bpy.types.PropertyGroup):  # type: ignore[misc]
@@ -164,6 +183,13 @@ class AGENT_BRIDGE_PG_landscape(bpy.types.PropertyGroup):  # type: ignore[misc]
                                       "collection stays")
     name: StringProperty(name="Name", default="Landscape",  # type: ignore[valid-type]
                          description="The name of its collection")
+    part: EnumProperty(name="Make", items=_PARTS, default="PLANTS",  # type: ignore[valid-type]
+                       description="What to make anew in the area, or what to turn it into")
+    part_round: PointerProperty(name="Area", type=bpy.types.Object, poll=_goes_round,  # type: ignore[valid-type]
+                                description="A closed curve, a mesh or an empty whose outline from above is the area; "
+                                            "without one it is a circle round the 3D cursor")
+    part_radius: FloatProperty(name="Radius", default=60.0, min=5.0, max=10000.0, unit='LENGTH',  # type: ignore[valid-type]
+                               description="How far the area reaches round the 3D cursor")
 
 
 class _Slow:
@@ -217,11 +243,12 @@ class AGENT_BRIDGE_OT_landscape(_Slow, bpy.types.Operator):  # type: ignore[misc
                 old = landscape.replaced(given.name.strip() or "Landscape")
             except ValueError:  # building it says so
                 old = None
-            if old is not None and landscape.sculpted(old):
+            undone = [] if old is None else landscape.at_stake(old)
+            if old is not None and undone:
                 self.discard_edits = True
                 return context.window_manager.invoke_confirm(
                     self, event, title="Build It Again?", icon='WARNING', confirm_text="Build",
-                    message=f"The ground of {old.name} was changed by hand. Building it again undoes that")
+                    message=f"{old.name} was {' and '.join(undone)}. Building it again undoes that")
         return self.execute(context)
 
     def execute(self, context: bpy.types.Context) -> set[str]:
@@ -558,6 +585,96 @@ def _chip(name: str, colour: "tuple[float, float, float]") -> int:
     return icons[name].icon_id
 
 
+class _Part(_Slow):
+    """An operator on an area of the landscape."""
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        if not super().poll(context):
+            return False
+        if _landscape(context) is None:
+            cls.poll_message_set("Select something of the landscape that is meant")  # type: ignore[attr-defined]
+            return False
+        return True
+
+    @staticmethod
+    def _area(context: bpy.types.Context, home: bpy.types.Collection) -> Any:
+        """The object drawn round it, or a circle round the 3D cursor."""
+        given = context.scene.agent_landscape
+        if given.part_round is not None:
+            return given.part_round
+        terrain = next((obj for obj in home.all_objects if "agent_field" in obj), None)
+        cursor = context.scene.cursor.location
+        at = cursor if terrain is None else terrain.matrix_world.inverted() @ cursor
+        return {"at": (at.x, at.y), "radius": given.part_radius}
+
+
+class AGENT_BRIDGE_OT_landscape_part(_Part, bpy.types.Operator):  # type: ignore[misc]
+    """Make this area of the landscape anew, another way each time. The rest of it, what is locked, and the
+    waters and roads that run through stay exactly as they are"""
+
+    bl_idname = "agent_bridge.landscape_part"
+    bl_label = "Make the Area Anew"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import landscape
+
+        home = _landscape(context)
+        context.window.cursor_set('WAIT')
+        try:
+            made = landscape.regenerate(context.scene.agent_landscape.part, self._area(context, home), landscape=home)
+        except (MemoryError, RuntimeError, ValueError) as error:
+            self.report({'ERROR'}, str(error) or "Not enough memory")
+            return {'CANCELLED'}
+        finally:
+            context.window.cursor_set('DEFAULT')
+        for note in made["notes"]:
+            self.report({'INFO'}, note)
+        self.report({'INFO'}, f"Made {made['area']:.0%} of {made['collection']} anew in {made['seconds']:.0f} s")
+        return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_landscape_lock(_Part, bpy.types.Operator):  # type: ignore[misc]
+    """Lock this area of the landscape: making an area anew leaves it exactly as it is. You can still change it by
+    hand"""
+
+    bl_idname = "agent_bridge.landscape_lock"
+    bl_label = "Lock the Area"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import landscape
+
+        home, drawn = _landscape(context), context.scene.agent_landscape.part_round
+        try:
+            _ = landscape.lock(self._area(context, home), name=None if drawn is None else drawn.name, landscape=home)
+        except ValueError as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_landscape_unlock(bpy.types.Operator):  # type: ignore[misc]
+    """Unlock this area of the landscape"""
+
+    bl_idname = "agent_bridge.landscape_unlock"
+    bl_label = "Unlock"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    area: StringProperty(options={'HIDDEN'})  # type: ignore[valid-type]
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import landscape
+
+        try:
+            _ = landscape.unlock(self.area, landscape=_landscape(context))
+        except ValueError as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
 class AGENT_BRIDGE_OT_cave(_Slow, bpy.types.Operator):  # type: ignore[misc]
     """Dig a cave: chambers, tunnels, dripstones and a pool, on its own at the origin"""
 
@@ -680,6 +797,41 @@ class AGENT_BRIDGE_PT_landscape(bpy.types.Panel):  # type: ignore[misc]
         layout.operator(AGENT_BRIDGE_OT_landscape_done.bl_idname, icon='CHECKMARK')
 
 
+class AGENT_BRIDGE_PT_landscape_part(bpy.types.Panel):  # type: ignore[misc]
+    """One part of the landscape made anew, or locked"""
+
+    bl_idname = "AGENT_BRIDGE_PT_landscape_part"
+    bl_parent_id = "AGENT_BRIDGE_PT_landscape"
+    bl_label = "One Part of It"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Agent"
+    bl_options = {'DEFAULT_CLOSED'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _landscape(context) is not None and not _painting(context)
+
+    def draw(self, context: bpy.types.Context) -> None:
+        given = context.scene.agent_landscape
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        column = layout.column()
+        column.prop(given, "part_round")
+        if given.part_round is None:
+            column.prop(given, "part_radius")
+            column.label(text="Round the 3D cursor", icon='PIVOT_CURSOR')
+        layout.prop(given, "part")
+        column = layout.column(align=True)
+        column.operator(AGENT_BRIDGE_OT_landscape_part.bl_idname, icon='FILE_REFRESH')
+        column.operator(AGENT_BRIDGE_OT_landscape_lock.bl_idname, icon='LOCKED')
+        for each in json.loads(str(_landscape(context).get(_LOCKS, "[]"))):
+            row = layout.row()
+            row.label(text=each["name"], icon='LOCKED')
+            row.operator(AGENT_BRIDGE_OT_landscape_unlock.bl_idname, text="", icon='X', emboss=False).area = each["name"]
+
+
 classes = (
     AGENT_BRIDGE_PG_landscape,
     AGENT_BRIDGE_OT_landscape,
@@ -690,8 +842,12 @@ classes = (
     AGENT_BRIDGE_OT_landscape_layer,
     AGENT_BRIDGE_OT_landscape_done,
     AGENT_BRIDGE_OT_landscape_picture,
+    AGENT_BRIDGE_OT_landscape_part,
+    AGENT_BRIDGE_OT_landscape_lock,
+    AGENT_BRIDGE_OT_landscape_unlock,
     AGENT_BRIDGE_OT_cave,
     AGENT_BRIDGE_PT_landscape,
+    AGENT_BRIDGE_PT_landscape_part,
 )
 
 

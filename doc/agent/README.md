@@ -146,7 +146,8 @@ The MCP server adds these tools to the stock set:
 - `agent_generate_3d`, `agent_generate_status`, `agent_generate_load` and `agent_generate_cancel`: pictures to
   3D models on this computer (see below)
 - `agent_landscape` (a whole landscape, of a kind or after a map), `agent_landscape_change` (its settings,
-  season and hour) and `agent_cave` (see below)
+  season and hour), `agent_landscape_regenerate` (one part of it anew), `agent_landscape_lock` (what stays)
+  and `agent_cave` (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
 - `agent_recipes`, `agent_recipe_save`, `agent_recipe_make`: what worked, kept and made again with other settings (see below)
@@ -490,8 +491,17 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   roads between them and out to the edges, with beds cut into the slopes and bridges over the rivers;
   `house_style` is any of `building.STYLES`.
 - **Changing it.** `landscape.change(villages=2)` (`agent_landscape_change`) builds it again with the
-  rest as it was; what you added to its collection stays, and ground you sculpted is not undone unless
-  you say so. In the panel, *Take Settings of ...* brings a landscape's settings back to change.
+  rest as it was; what you added to its collection stays, and ground you sculpted, areas you locked and
+  parts made anew are not undone unless you say so. In the panel, *Take Settings of ...* brings a
+  landscape's settings back to change.
+- **One part of it.** `landscape.regenerate("LAND", {"at": (-120, 150), "radius": 95})`
+  (`agent_landscape_regenerate`) makes that mountain anew and leaves the rest bit for bit as it is, hand work
+  too. `LAND`, `PLANTS` and `VILLAGES` make again what is there; `MOUNTAINS`, `HILLS`, `PLAINS`, `PLATEAU`, a
+  biome or `VILLAGE` turn the area into that. The area is a shape as a map has them, or an object drawn round
+  it. What you approve, `landscape.lock(area, name="Old wood")` (`agent_landscape_lock`) keeps: without an area
+  `regenerate` then makes all but the locked areas anew. The waters, the caves and the roads leading out of the
+  area stay with the ground they lie on, so a river can hold much of a narrow valley as it is; no new river or
+  lake is made. In the panel: *One Part of It*, round the 3D cursor or an object.
 - **Replacing and removing** take one landscape and what it made, which its collection's record refers to,
   whatever anything is called: `build(replace=True)` that of the very name (not `Landscape.001` for
   `Landscape`), `replace="Landscape.001"` that one. Your own objects and collections in it, copies of its

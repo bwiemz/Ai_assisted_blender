@@ -37,7 +37,19 @@ from ..terrain import (
     generate,
 )
 from ._make import LANDSCAPE, all_or_nothing, keep, made_since, on_grid
-from ._own import bare, deleted, holders, meant, move_out, owned, replaced, terrain_of
+from ._own import (
+    ANEW,
+    LOCKS,
+    bare,
+    deleted,
+    holders,
+    kept_list,
+    meant,
+    move_out,
+    owned,
+    replaced,
+    terrain_of,
+)
 from .biomes import Biome, Cover, Planting, cover, plant
 from .caves import dig
 from .ground import crags as cragged
@@ -59,6 +71,7 @@ from .water import build as build_water
 __all__ = (
     "DETAIL",
     "Land",
+    "at_stake",
     "build",
     "change",
     "export",
@@ -68,6 +81,8 @@ __all__ = (
     "replaced",
     "sculpted",
     "settings_of",
+    "shape_of",
+    "style_named",
 )
 
 #: Cells a side at each level of detail.
@@ -264,14 +279,15 @@ def build(
     :param replace: Take away the landscape of that name an earlier call made (``replaced``), or the one given
         here by its collection or name, once the new one is whole, which is put where it was. No other goes,
         whatever its name, and what anyone else put in its collection stays, moved to the one that was in.
-    :param discard_edits: Replace it even if its terrain was sculpted since it was built, which this undoes.
+    :param discard_edits: Replace it even if its terrain was sculpted, or parts of it were locked or made anew
+        (``regenerate``) since it was built, which this undoes.
     :param export_dir: Also write it for an engine there (``export``).
     :param engine: UE5, UNITY or RAW16.
     :return: What was made: object names, each biome's share of the land, rivers and falls with
         places and sizes, caves, plants by kind, files, and ``notes`` on what the land had no
         place for.
-    :raises ValueError: For a setting out of range, or when the landscape to replace is sculpted or not to be
-        told from others. On an error nothing is made, and nothing taken away.
+    :raises ValueError: For a setting out of range, or when the landscape to replace is sculpted, locked or made anew
+        in part, or not to be told from others. On an error nothing is made, and nothing taken away.
     """
     settings: dict[str, Any] = {
         "kind": kind, "size": size, "detail": detail, "relief": relief, "erosion": erosion, "crags": crags, "rivers": rivers,
@@ -291,7 +307,7 @@ def build(
     most = whole(most_plants, "most_plants", low=0, high=5_000_000)
     if export_dir is not None and engine not in ("UE5", "UNITY", "RAW16"):
         raise ValueError(f"engine must be UE5, UNITY or RAW16, not {engine!r}")
-    style = _style(house_style)
+    style = style_named(house_style)
     month = None if season is None else month_of(season)
     at = HOUR if hour is None else number(hour, "hour", low=0.0, high=24.0)
     lit = sky or hour is not None
@@ -363,9 +379,10 @@ def _to_replace(replace: bool | str | bpy.types.Collection, name: str, discard_e
     if not replace:
         return None
     old = replaced(name) if isinstance(replace, bool) else meant(replace)
-    if old is not None and not discard_edits and sculpted(old):
-        raise ValueError(f"the terrain of {old.name!r} was changed by hand since it was built, and building it again would "
-                         "undo that; pass discard_edits=True to go on")
+    undone = [] if old is None or discard_edits else at_stake(old)
+    if old is not None and undone:
+        raise ValueError(f"{old.name!r} was {' and '.join(undone)} since it was built, and building it again would undo "
+                         "that; landscape.regenerate changes a part of it, or pass discard_edits=True to go on")
     return old
 
 
@@ -385,7 +402,7 @@ def _take_place(old: bpy.types.Collection, home: bpy.types.Collection, name: str
             block.name = bare(block.name)
 
 
-def _style(name: object) -> str:
+def style_named(name: object) -> str:
     """A name in ``building.STYLES``."""
     from ..building import STYLES
 
@@ -438,7 +455,7 @@ def _dig(terrain: bpy.types.Object, land: Land, count: int, reach: float, seed: 
     return made, clear
 
 
-def _shape(terrain: bpy.types.Object) -> str:
+def shape_of(terrain: bpy.types.Object) -> str:
     """What a terrain's ground is now, to tell later whether it was changed by hand."""
     return zlib.crc32(_co(terrain).tobytes()).to_bytes(4, "big").hex()
 
@@ -455,7 +472,7 @@ def _record(home: bpy.types.Collection, terrain: bpy.types.Object, name: str, se
             missing: Sequence[str]) -> None:
     """Keep in a landscape's collection what it was made of and from, for ``remove`` and ``change``."""
     home[LANDSCAPE] = {"name": name, "seed": settings["seed"], "settings": json.dumps(settings, default=list),
-                       "missing": list(missing), "shape": _shape(terrain)}
+                       "missing": list(missing), "shape": shape_of(terrain)}
     keep(home, *home.all_objects, *home.children_recursive)
 
 
@@ -499,7 +516,15 @@ def sculpted(landscape: str | bpy.types.Collection | bpy.types.Object | None = N
         return False
     if terrain.mode == 'EDIT':
         terrain.update_from_editmode()
-    return _shape(terrain) != record["shape"]
+    return shape_of(terrain) != record["shape"]
+
+
+def at_stake(landscape: str | bpy.types.Collection | bpy.types.Object | None = None) -> list[str]:
+    """What was done to a landscape since it was built that building it again undoes: ``changed by hand``, ``made anew in
+    part``, ``locked in part``."""
+    home = meant(landscape)
+    return [what for what, there in (("changed by hand", sculpted(home)), ("made anew in part", kept_list(home, ANEW)),
+                                     ("locked in part", kept_list(home, LOCKS))) if there]
 
 
 @returns(dynamic=True)
@@ -511,14 +536,15 @@ def change(landscape: str | bpy.types.Collection | bpy.types.Object | None = Non
     ``hour`` alone changes at once, without building.
 
     :param landscape: Its collection, its name or an object of it; by default the only one there is.
-    :param discard_edits: Go on even if its terrain was sculpted since it was built, which this undoes.
+    :param discard_edits: Go on even if its terrain was sculpted, or parts of it were locked or made anew
+        (``regenerate``) since it was built, which this undoes.
     :param frame: Keyframe the ``season`` and the ``hour`` there, for days and years to go by; only with no
         other setting.
     :param settings: Any of ``build``'s but ``name`` and ``replace``. What it was given as grids or
         tables (``regions``, ``table``, ``field``) is not kept with it, so must be given again.
     :return: What ``build`` returns; for a season or an hour alone ``{"collection", "season", "hour"}``.
-    :raises ValueError: For an unknown setting or one out of range (nothing is changed then), a sculpted
-        terrain, or a grid that must be given again.
+    :raises ValueError: For an unknown setting or one out of range (nothing is changed then), a terrain sculpted,
+        locked or made anew in part, or a grid that must be given again.
     """
     home = meant(landscape)
     repaint = "painted" in settings

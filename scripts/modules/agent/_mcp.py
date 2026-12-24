@@ -63,6 +63,8 @@ __all__ = (
     "landscape_build",
     "landscape_cave",
     "landscape_change",
+    "landscape_lock",
+    "landscape_regenerate",
     "library_search",
     "look",
     "loop_abandon",
@@ -737,6 +739,28 @@ def landscape_change(name: str | None, settings: Mapping[str, Any], discard_edit
     if not settings:
         return dict(landscape.settings_of(name))
     return dict(landscape.change(name, discard_edits=discard_edits, frame=frame, **settings))
+
+
+def landscape_regenerate(what: str | Sequence[str], area: Any, name: str | None, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.landscape.regenerate``: one part of a landscape made anew, the rest left as it is."""
+    from . import landscape
+
+    return dict(landscape.regenerate(what, area, landscape=name, **options))
+
+
+def landscape_lock(area: Any, area_name: str | None, unlock: str | bool, name: str | None) -> dict[str, Any]:
+    """
+    ``agent.landscape.lock``, ``unlock`` and ``locks``: the locked areas of a landscape there are after it.
+
+    :param unlock: The name of an area to unlock, or True for all of them.
+    """
+    from . import landscape
+
+    if unlock:
+        _ = landscape.unlock(None if unlock is True else unlock, landscape=name)
+    if area is not None:
+        _ = landscape.lock(area, name=area_name, landscape=name)
+    return {"locked": landscape.locks(name)}
 
 
 def animal(kind: str | None, options: Mapping[str, Any], moving: Mapping[str, Any]) -> dict[str, Any]:

@@ -16,6 +16,11 @@ or one after a map (``painted``), what is where as shapes or a picture::
                                    {"what": "RIVER", "path": [(-60, 150), (70, 40), (90, -130)]},
                                    {"what": "VILLAGE", "at": (110, -40), "radius": 40}])
 
+``regenerate`` makes one part of it anew and leaves the rest exactly as it is; what you ``lock`` stays too::
+
+    agent.landscape.lock({"at": (40, 60), "radius": 50}, name="Old wood")
+    agent.landscape.regenerate("MOUNTAINS", {"at": (-120, 150), "radius": 95})
+
 ``change`` builds it again with other settings; ``season`` and ``daylight`` set the time of the year and
 the day at once, and can be keyframed.
 
@@ -38,6 +43,7 @@ from . import (
     ground,
     painted,
     plants,
+    regions,
     rivers,
     roads,
     seasons,
@@ -47,6 +53,7 @@ from . import (
 from .assemble import (
     DETAIL,
     Land,
+    at_stake,
     build,
     change,
     export,
@@ -60,6 +67,7 @@ from .assemble import (
 from .biomes import BIOMES, CLIMATES, Biome, Plant
 from .caves import dig
 from .painted import LEGEND
+from .regions import lock, locks, regenerate, unlock
 from .rivers import carve
 from .roads import settle
 from .seasons import SEASONS
@@ -75,6 +83,7 @@ __all__ = (
     "Land",
     "Plant",
     "assemble",
+    "at_stake",
     "biomes",
     "build",
     "carve",
@@ -84,10 +93,14 @@ __all__ = (
     "dig",
     "export",
     "ground",
+    "lock",
+    "locks",
     "make_land",
     "painted",
     "plants",
     "read",
+    "regenerate",
+    "regions",
     "remove",
     "replaced",
     "rivers",
@@ -98,5 +111,6 @@ __all__ = (
     "settings_of",
     "settle",
     "sky",
+    "unlock",
     "water",
 )

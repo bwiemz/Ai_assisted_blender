@@ -62,6 +62,8 @@ initial_instructions: |
       `agent_generate_status` follows it and `agent_generate_load` brings it in.
     * `agent_landscape` - mountains, canyons, islands and more, with rivers, waterfalls, lakes,
       caves and biomes full of plants; `agent_cave` digs a cave alone.
+    * `agent_landscape_regenerate` - one mountain, wood or village of it anew, the rest untouched;
+      `agent_landscape_lock` keeps what the person has approved.
   Never guess Blender names:
     * `agent_node_schema` / `agent_rna_schema` - exact node types, sockets, properties and
       enum values of this build.

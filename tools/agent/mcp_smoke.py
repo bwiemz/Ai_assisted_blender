@@ -297,6 +297,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_loop_abandon", "agent_run", "agent_render", "agent_memory", "agent_contact",
                      "agent_generate_3d", "agent_generate_status", "agent_generate_load",
                      "agent_generate_cancel", "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
+                     "agent_landscape_regenerate", "agent_landscape_lock",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
                      "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at"):
             checks.check(name in tools, f"tool {name} registered")
@@ -357,10 +358,21 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
             "density": 0.3, "name": "Smoke Land"}))
         checks.check(land.get("terrain") == "Smoke Land Terrain" and land.get("biomes") == {"MEADOW": 1.0}
                      and sum(land.get("plants", {}).values()) > 50, f"agent_landscape builds (got {json.dumps(land)[:300]})")
+        locked = json_of(await session.call_tool("agent_landscape_lock", {
+            "area": {"at": [50, 50], "radius": 20}, "area_name": "Keep"}))
+        part = json_of(await session.call_tool("agent_landscape_regenerate", {
+            "what": ["MOUNTAINS", "SNOW"], "area": {"at": [30, 30], "radius": 50}, "relief": 30}))
+        refused = await session.call_tool("agent_landscape_change", {"settings": {"seed": 9}})
+        opened = json_of(await session.call_tool("agent_landscape_lock", {"unlock": True}))
+        checks.check([each["name"] for each in locked.get("locked", [])] == ["Keep"] and part.get("moved", 0.0) > 10.0
+                     and part.get("biomes", {}).get("SNOW", 0.0) > 0.3 and "locked areas" in part.get("kept", [])
+                     and refused.isError and "discard_edits" in text_of(refused) and opened == {"locked": []},
+                     f"agent_landscape_regenerate changes a part (got {json.dumps([locked, part, opened])[:500]})")
         winter = json_of(await session.call_tool("agent_landscape_change", {
             "name": "Smoke Land", "settings": {"season": "WINTER"}}))
         again = json_of(await session.call_tool("agent_landscape_change", {
-            "name": "Smoke Land", "settings": {"density": 0.0, "map": [{"what": "LAKE", "at": [0, 0], "radius": 40}]}}))
+            "name": "Smoke Land", "settings": {"density": 0.0, "map": [{"what": "LAKE", "at": [0, 0], "radius": 40}]},
+            "discard_edits": True}))
         known = json_of(await session.call_tool("agent_landscape_change", {"name": "Smoke Land"}))
         checks.check(winter.get("season") == 1.0 and len(again.get("lakes", [])) == 1 and again.get("plants") == {}
                      and known.get("biomes") == ["MEADOW"] and known.get("density") == 0.0,
