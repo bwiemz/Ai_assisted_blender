@@ -669,69 +669,6 @@ def charts(mesh_graph: Graph, seams: Bools) -> Ints:
 # Overlaps
 
 
-def _crossing_all(a: Floats, b: Floats) -> bool:
-    """``_crossing`` by testing every pair, in blocks of 512 segments."""
-    for low in range(0, len(a), 512):
-        p, q = a[low:low + 512, None], b[low:low + 512, None]
-        d1 = _orient(p, q, a[None]) * _orient(p, q, b[None])
-        d2 = _orient(a[None], b[None], p) * _orient(a[None], b[None], q)
-        if np.any((d1 < 0.0) & (d2 < 0.0)):
-            return True
-    return False
-
-
-#: ``_crossing`` tests every pair of a cell holding more segments than this (a collapsed island).
-_CROWDED = 512
-
-
-def _crossing(a: Floats, b: Floats) -> bool:
-    """
-    Whether two of the segments ``a[i]``-``b[i]`` cross (strictly: segments meeting at an end do
-    not). Only segments sharing a cell of a grid about as fine as they are long are tested, not
-    every pair: a long boundary costs about its length, not its length squared. Two segments that
-    cross share the cell where they do.
-    """
-    count = len(a)
-    if count < 2:
-        return False
-    low, high = np.minimum(a, b), np.maximum(a, b)
-    extent = float(np.ptp(np.vstack((low, high)), axis=0).max())
-    # Cells of the median segment's length, but no more than about the segment count of them.
-    cell = max(float(np.median(np.linalg.norm(b - a, axis=1))), extent / math.sqrt(count), 1e-12)
-    origin = low.min(axis=0)
-    first = np.floor((low - origin) / cell).astype(np.int64)
-    spans = np.floor((high - origin) / cell).astype(np.int64) - first + 1
-    per = spans[:, 0] * spans[:, 1]
-    if int(per.sum()) > 16 * count + 1024:  # Long segments over many cells: every pair is cheaper.
-        return _crossing_all(a, b)
-    segment = np.repeat(np.arange(count), per)
-    offset = np.arange(len(segment)) - np.repeat(np.cumsum(per) - per, per)
-    across = spans[segment, 0]
-    key = (first[segment, 0] + offset % across) * (int((first[:, 1] + spans[:, 1]).max()) + 1) + \
-        first[segment, 1] + offset // across
-    order = np.argsort(key, kind="stable")
-    key, segment = key[order], segment[order]
-    starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
-    sizes = np.diff(np.r_[starts, len(key)])
-    for start in starts[sizes > _CROWDED].tolist():
-        members = segment[start:start + int(sizes[starts == start][0])]
-        if _crossing_all(a[members], b[members]):
-            return True
-    # Every pair within each other cell, cells of one size at a time.
-    for size in np.unique(sizes[(sizes > 1) & (sizes <= _CROWDED)]).tolist():
-        i, j = np.triu_indices(size, k=1)
-        cells = starts[sizes == size]
-        for chunk in range(0, len(cells), max(1, (1 << 16) // len(i))):
-            block = cells[chunk:chunk + max(1, (1 << 16) // len(i)), None]
-            pi, qi = segment[block + i[None]].ravel(), segment[block + j[None]].ravel()
-            p, q, r, t = a[pi], b[pi], a[qi], b[qi]
-            d1 = _orient(p, q, r) * _orient(p, q, t)
-            d2 = _orient(r, t, p) * _orient(r, t, q)
-            if np.any((d1 < 0.0) & (d2 < 0.0)):
-                return True
-    return False
-
-
 def folded(mesh_graph: Graph, uvs: Floats, labels: Ints, seams: Bools, which: Sequence[int] | None = None) -> Bools:
     """
     Per chart (``labels``; only ``which`` are tested), whether its UVs overlap themselves: one of
@@ -757,9 +694,13 @@ def folded(mesh_graph: Graph, uvs: Floats, labels: Ints, seams: Bools, which: Se
     border = seams | (mesh_graph.face_count != 2)
     chart_of = labels[mesh_graph.face_of]
     corners = np.flatnonzero(border[mesh_graph.corner_edges] & (tested & ~result)[chart_of])
-    for border_corners in by_label(chart_of[corners], corners):
-        if len(border_corners) >= 4:
-            result[chart_of[border_corners[0]]] = _crossing(uvs[border_corners], uvs[following[border_corners]])
+    if len(corners):
+        corners = corners[np.argsort(chart_of[corners], kind="stable")]
+        starts = np.flatnonzero(np.diff(chart_of[corners], prepend=-1))
+        offsets = np.append(starts, len(corners)).astype(np.int32)
+        crossing = _agent.uv_borders_cross(np.ascontiguousarray(uvs[corners], dtype=np.float64),
+                                           np.ascontiguousarray(uvs[following[corners]], dtype=np.float64), offsets)
+        result[chart_of[corners[starts]]] = np.frombuffer(crossing, dtype=np.bool_)
     return result
 
 

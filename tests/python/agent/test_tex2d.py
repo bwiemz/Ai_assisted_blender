@@ -315,5 +315,46 @@ class BadInputTest(unittest.TestCase):
                 np.testing.assert_array_equal(image(_agent.tex_distance(one, w, h), w, h), 0.0)
 
 
+
+class MaskFillHolesTest(unittest.TestCase):
+    @staticmethod
+    def filled(mask: np.ndarray) -> np.ndarray:
+        height, width = mask.shape
+        return np.frombuffer(_agent.mask_fill_holes(np.ascontiguousarray(mask), width, height), np.bool_).reshape(mask.shape)
+
+    def test_fills_what_the_border_does_not_reach(self) -> None:
+        rows = ("#########", "#...#...#", "#.#.#.#..", "#...#...#", "#########")
+        mask = np.array([[c == "#" for c in row] for row in rows])
+        expected = np.ones_like(mask)
+        expected[1:4, 5:8] = mask[1:4, 5:8]  # the right ring is open at its side
+        expected[2, 8] = False
+        np.testing.assert_array_equal(self.filled(mask), expected)
+        diagonal = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]], np.bool_)
+        self.assertTrue(self.filled(diagonal)[1, 1])  # a corner is no way through
+
+    def test_matches_a_flood_from_outside(self) -> None:
+        rng = np.random.default_rng(3)
+        for _trial in range(60):
+            mask = rng.random(tuple(rng.integers(1, 30, 2))) < rng.choice([0.3, 0.5, 0.7])
+            outside = np.pad(np.zeros_like(mask), 1, constant_values=True)
+            free = np.pad(~mask, 1, constant_values=True)
+            while True:  # one step at a time
+                grown = outside.copy()
+                grown[1:] |= outside[:-1]
+                grown[:-1] |= outside[1:]
+                grown[:, 1:] |= outside[:, :-1]
+                grown[:, :-1] |= outside[:, 1:]
+                grown &= free
+                if np.array_equal(grown, outside):
+                    break
+                outside = grown
+            np.testing.assert_array_equal(self.filled(mask), ~outside[1:-1, 1:-1])
+
+    def test_refuses_bad_sizes(self) -> None:
+        for width, height in ((0, 4), (4, 0), (5, 4), (-4, -4)):
+            with self.assertRaises(ValueError):
+                _ = _agent.mask_fill_holes(np.zeros(16, np.bool_), width, height)
+
+
 if __name__ == "__main__":
     unittest.main()

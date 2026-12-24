@@ -594,7 +594,7 @@ def _strip_layout(data: _Data, island: Island, adjacency: dict[int, list[int]]) 
     elif island.uv_area > 0.0 and island.area_3d > 0.0:
         corners = island.corners
         points = data.uvs[corners]
-        angle = _upright(points)
+        angle = float(_uprights(points, np.array([0, len(points)]))[0])
         c, s = math.cos(angle), math.sin(angle)
         laid = points @ np.array([[c, s], [-s, c]]) * math.sqrt(island.area_3d / island.uv_area)
         straightened = False
@@ -688,100 +688,20 @@ def trim_align(obj: bpy.types.Object, trim: TrimSheet | Mapping[str, Any], *,
 # Packing
 
 
-def _hull(points: Floats) -> Floats:
-    """Convex hull (Andrew's monotone chain), counter-clockwise."""
-    unique = np.unique(points, axis=0)
-    if len(unique) < 3:
-        return unique
-    ordered = unique[np.lexsort((unique[:, 1], unique[:, 0]))]
-
-    def half(sequence: Floats) -> list[Floats]:
-        chain: list[Floats] = []
-        for p in sequence:
-            while len(chain) >= 2:
-                a, b = chain[-2], chain[-1]
-                if (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0.0:
-                    break
-                _ = chain.pop()
-            chain.append(p)
-        return chain
-
-    lower, upper = half(ordered), half(ordered[::-1])
-    return np.array(lower[:-1] + upper[:-1])
+def _uprights(points: Floats, offsets: Ints) -> Floats:
+    """
+    The rotation (radians) giving each group of points (``points[offsets[k]:offsets[k + 1]]``) its
+    smallest bounding rectangle, wider than tall.
+    """
+    angles = _agent.uv_upright(np.ascontiguousarray(points, dtype=np.float64), offsets.astype(np.int32))
+    return np.frombuffer(angles, dtype=np.float64)
 
 
-def _upright(points: Floats) -> float:
-    """The rotation (radians) giving ``points`` their smallest bounding rectangle, wider than tall."""
-    hull = _hull(points)
-    best_angle, best_area = 0.0, math.inf
-    angles = [0.0]
-    if len(hull) >= 3:
-        edges = np.roll(hull, -1, axis=0) - hull
-        angles += [-math.atan2(float(e[1]), float(e[0])) for e in edges]
-    for angle in angles:
-        c, s = math.cos(angle), math.sin(angle)
-        turned = hull @ np.array([[c, s], [-s, c]])
-        extent = turned.max(axis=0) - turned.min(axis=0)
-        area = float(extent[0] * extent[1])
-        if area < best_area - 1e-12:
-            best_angle, best_area = angle, area
-            if extent[1] > extent[0]:
-                best_angle += math.pi / 2
-    return best_angle
-
-
-def _skyline(sizes: Floats, order: list[int]) -> Floats | None:
+def _skyline(sizes: Floats, order: Ints) -> Floats | None:
     """Bottom-left skyline placement of rectangles (w, h) in the unit square, or None if they do
     not fit. Returns each rectangle's lower-left corner."""
-    # The skyline as segments from left to right, x their starts, no two neighbours at one height.
-    xs, ys, ws = [0.0], [0.0], [1.0]
-    placed = np.zeros((len(sizes), 2))
-    eps = 1e-12
-    widths, heights = sizes[:, 0].tolist(), sizes[:, 1].tolist()
-    for index in order:
-        w, h = widths[index], heights[index]
-        # The lowest place, leftmost among equals: what rests on the segments from each start.
-        best_y, best_x, best_start = math.inf, 0.0, -1
-        for start in range(len(xs)):
-            x = xs[start]
-            if x + w > 1.0 + eps:
-                break
-            y = ys[start]
-            if y >= best_y:  # resting at least this high, further right: no better
-                continue
-            reach, k = x + w - eps, start + 1
-            while k < len(xs) and xs[k] < reach:
-                if ys[k] > y:
-                    y = ys[k]
-                    if y >= best_y:
-                        break
-                k += 1
-            if y < best_y and y + h <= 1.0 + eps:
-                best_y, best_x, best_start = y, x, start
-        if best_start < 0:
-            return None
-        placed[index] = (best_x, best_y)
-        # Raise the segments under the new rectangle: they end at the first starting at its right
-        # side or after; the last of them may stick out past it.
-        right, end = best_x + w, best_start
-        while end < len(xs) and xs[end] < right - eps:
-            end += 1
-        segments = [(best_x, best_y + h, w)]
-        tail = xs[end - 1] + ws[end - 1]
-        if tail > right + eps:
-            segments.append((right, ys[end - 1], tail - right))
-        xs[best_start:end] = [segment[0] for segment in segments]
-        ys[best_start:end] = [segment[1] for segment in segments]
-        ws[best_start:end] = [segment[2] for segment in segments]
-        # Merge neighbours at one height around the change.
-        k = max(best_start - 1, 0)
-        while k + 1 < len(xs) and k <= best_start + len(segments):
-            if abs(ys[k] - ys[k + 1]) <= eps:
-                ws[k] += ws[k + 1]
-                del xs[k + 1], ys[k + 1], ws[k + 1]
-            else:
-                k += 1
-    return placed
+    placed = _agent.uv_skyline(np.ascontiguousarray(sizes, dtype=np.float64), order.astype(np.int32))
+    return None if placed is None else np.frombuffer(placed, dtype=np.float64).reshape(-1, 2)
 
 
 @returns("utilization", "scale", "islands", "texel_density")
@@ -815,27 +735,32 @@ def pack(objects: Sequence[bpy.types.Object], uv_map: str | None = None, *, text
             meshes[key] = _load(obj, uv_map)
     datas = list(meshes.values())
 
-    # Every island's corners, its points (turned and scaled to its own frame) and its rectangle.
-    entries: list[tuple[_Data, Ints, Floats]] = []
+    # Every island's corners in turn (island k's from offsets[k]), their points in the island's own
+    # frame (turned, scaled, its lower left corner at 0), and its rectangle.
     total_uv = sum(float(np.abs(d.uv_area).sum()) for d in datas)
     total_3d = sum(float(d.area_3d.sum()) for d in datas)
     ratio = total_uv / total_3d if total_3d > 0.0 else 0.0
-    for data in datas:
-        for island in _islands(data):
-            corners = island.corners
-            points = data.uvs[corners].copy()
-            if not keep_density and ratio > 0.0 and island.uv_area > 0.0 and island.area_3d > 0.0:
-                points *= math.sqrt(ratio / (island.uv_area / island.area_3d))
-            if rotate:
-                angle = _upright(points)
-                c, s = math.cos(angle), math.sin(angle)
-                points = points @ np.array([[c, s], [-s, c]])
-            entries.append((data, corners, points - points.min(axis=0)))
-    if not entries:
+    found = [_islands(data) for data in datas]
+    every = [island for each in found for island in each]
+    if not every:
         raise ValueError("no UV islands to pack")
-    extents = np.array([points.max(axis=0) for _data, _corners, points in entries])
+    corners = [np.concatenate([island.corners for island in each]) if each else np.zeros(0, np.int64) for each in found]
+    points = np.concatenate([data.uvs[of] for data, of in zip(datas, corners, strict=True)])
+    counts = np.array([len(island.corners) for island in every], dtype=np.int64)
+    offsets = np.concatenate(([0], np.cumsum(counts)))
+    owner = np.repeat(np.arange(len(every)), counts)
+    if not keep_density and ratio > 0.0:
+        points = points * np.array([math.sqrt(ratio / (island.uv_area / island.area_3d))
+                                    if island.uv_area > 0.0 and island.area_3d > 0.0 else 1.0
+                                    for island in every])[owner, None]
+    if rotate:
+        turns = [(math.cos(angle), math.sin(angle)) for angle in _uprights(points, offsets).tolist()]
+        c, s = np.array(turns)[owner].T
+        points = np.stack((points[:, 0] * c - points[:, 1] * s, points[:, 0] * s + points[:, 1] * c), axis=1)
+    points = points - np.minimum.reduceat(points, offsets[:-1], axis=0)[owner]
+    extents = np.maximum.reduceat(points, offsets[:-1], axis=0)
     margin = margin_px / size
-    order = sorted(range(len(entries)), key=lambda i: (-extents[i, 1], -extents[i, 0], i))
+    order = np.lexsort((-extents[:, 0], -extents[:, 1]))  # the tallest first, then the widest
 
     # The largest scale that fits (bisection on the skyline packing).
     area = float((extents[:, 0] * extents[:, 1]).sum())
@@ -854,15 +779,17 @@ def pack(objects: Sequence[bpy.types.Object], uv_map: str | None = None, *, text
             break
         scale = (low + high) * 0.5
     if best is None:
-        raise ValueError(f"{len(entries)} islands with {margin_px} px margins do not fit in a {size} px texture")
+        raise ValueError(f"{len(every)} islands with {margin_px} px margins do not fit in a {size} px texture")
     scale, placed = best
-    for (data, corners, points), corner in zip(entries, placed, strict=True):
-        data.uvs[corners] = points * scale + corner + margin * 0.5
-    for data in datas:
+    laid = points * scale + placed[owner] + margin * 0.5
+    start = 0
+    for data, of in zip(datas, corners, strict=True):
+        data.uvs[of] = laid[start:start + len(of)]
+        start += len(of)
         data.write()
     covered = sum(float(np.abs(d.uv_area).sum()) for d in (_load(d.obj, d.uv_map) for d in datas))
     density = math.sqrt(covered / total_3d) * size if total_3d > 0.0 else 0.0
-    return {"utilization": covered, "scale": scale, "islands": len(entries), "texel_density": density}
+    return {"utilization": covered, "scale": scale, "islands": len(every), "texel_density": density}
 
 
 # ---------------------------------------------------------------------------------------------

@@ -278,6 +278,33 @@ static void narrow_row(const ScreenVert &a,
   }
 }
 
+/**
+ * Whether a small triangle lies between the pixels' centres, so that it draws none (most of a
+ * dense mesh's do). \a xmin to \a ymax are its bounds.
+ */
+static bool between_pixels(const ScreenVert &a,
+                           const ScreenVert &b,
+                           const ScreenVert &c,
+                           const float xmin,
+                           const float xmax,
+                           const float ymin,
+                           const float ymax)
+{
+  if (xmax - xmin > 2.0f || ymax - ymin > 2.0f) {
+    return false;
+  }
+  /* Farther from a centre than the rasterizer's tolerance reaches. */
+  constexpr float margin = 0.01f;
+  if (std::floor(xmax + margin - 0.5f) >= xmin - margin - 0.5f &&
+      std::floor(ymax + margin - 0.5f) >= ymin - margin - 0.5f)
+  {
+    return false;
+  }
+  /* A sliver's weights are mostly rounding: leave those to the rasterizer. */
+  const float area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+  return std::abs(area) > 2e-3f;
+}
+
 static void rasterize(const Span<ScreenVert> sv,
                       const Span<int3> tris,
                       const Span<int> corner_verts,
@@ -325,6 +352,9 @@ static void rasterize(const Span<ScreenVert> sv,
     const float ymin = std::min({a.y, b.y, c.y}), ymax = std::max({a.y, b.y, c.y});
     const float xmin = std::min({a.x, b.x, c.x}), xmax = std::max({a.x, b.x, c.x});
     if (ymax < 0.0f || ymin >= vb.height || xmax < 0.0f || xmin >= vb.width) {
+      return false;
+    }
+    if (between_pixels(a, b, c, xmin, xmax, ymin, ymax)) {
       return false;
     }
     r_b0 = std::max(0, to_pixel_floor(ymin) / band_height);

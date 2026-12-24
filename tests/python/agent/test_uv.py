@@ -720,5 +720,64 @@ class LightmapTest(UVTestCase):
         self.assertTrue(any("restore" in note for note in notes), notes)
 
 
+
+class PackHelpersTest(unittest.TestCase):
+    """``_agent.uv_skyline`` and ``_agent.uv_upright``, which ``uv.pack`` stands on."""
+
+    @staticmethod
+    def skyline(sizes: list[tuple[float, float]], order: list[int]) -> np.ndarray | None:
+        found = _agent.uv_skyline(np.array(sizes, np.float64), np.array(order, np.int32))
+        return None if found is None else np.frombuffer(found, np.float64).reshape(-1, 2)
+
+    def test_skyline_places_lowest_then_leftmost(self) -> None:
+        placed = self.skyline([(0.5, 0.5), (0.5, 0.25), (0.5, 0.25), (1.0, 0.25)], [0, 1, 2, 3])
+        assert placed is not None
+        self.assertEqual(placed.tolist(), [[0.0, 0.0], [0.5, 0.0], [0.5, 0.25], [0.0, 0.5]])
+        self.assertIsNone(self.skyline([(0.6, 0.6), (0.6, 0.6)], [0, 1]))
+        self.assertIsNone(self.skyline([(1.1, 0.1)], [0]))
+        self.assertEqual(len(_agent.uv_skyline(np.zeros((0, 2)), np.zeros(0, np.int32)) or b""), 0)
+
+    def test_skyline_never_overlaps(self) -> None:
+        rng = np.random.default_rng(5)
+        for _trial in range(40):
+            sizes = rng.uniform(0.0, 0.16, (int(rng.integers(1, 60)), 2))
+            sizes[rng.random(len(sizes)) < 0.1, 0] = 0.0  # no width at all
+            placed = self.skyline(sizes.tolist(), np.argsort(-sizes[:, 1]).tolist())
+            if placed is None:
+                continue
+            self.assertGreaterEqual(placed.min(), 0.0)
+            self.assertLessEqual((placed + sizes).max(), 1.0 + 1e-9)
+            low, high = placed[:, None], (placed + sizes)[:, None]
+            shared = np.minimum(high, high.swapaxes(0, 1)) - np.maximum(low, low.swapaxes(0, 1))
+            shared[np.arange(len(sizes)), np.arange(len(sizes))] = 0.0
+            self.assertFalse((shared > 1e-9).all(axis=2).any())
+
+    def test_skyline_refuses_a_bad_order(self) -> None:
+        for order in ([0, 0], [0, 2], [-1, 0]):
+            with self.assertRaises(ValueError):
+                _ = self.skyline([(0.1, 0.1), (0.1, 0.1)], order)
+        with self.assertRaises(ValueError):
+            _ = self.skyline([(0.1, 0.1)], [0, 1])
+
+    def test_upright_turns_rectangles_level(self) -> None:
+        rng = np.random.default_rng(6)
+        groups: list[np.ndarray] = []
+        for _k in range(50):
+            inside = rng.uniform(-1.0, 1.0, (20, 2))
+            corners = np.array([[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]])
+            t = rng.uniform(0.0, 6.0)
+            turn = np.array([[math.cos(t), math.sin(t)], [-math.sin(t), math.cos(t)]])
+            groups.append(np.concatenate((inside, corners)) * (rng.uniform(2.0, 3.0), 1.0) @ turn)
+        groups += [np.zeros((3, 2)), np.array([[0.0, 0.0], [1.0, 1.0]]), np.full((4, 2), np.nan)]
+        offsets = np.cumsum([0, *map(len, groups)]).astype(np.int32)
+        angles = np.frombuffer(_agent.uv_upright(np.concatenate(groups), offsets), np.float64)
+        for points, angle in zip(groups[:50], angles[:50].tolist(), strict=True):
+            c, s = math.cos(angle), math.sin(angle)
+            extent = np.ptp(points @ np.array([[c, s], [-s, c]]), axis=0)
+            self.assertGreaterEqual(extent[0], 4.0 - 1e-9)  # lying flat
+            self.assertAlmostEqual(extent[1], 2.0, places=9)
+        self.assertEqual(angles[50:].tolist(), [0.0, 0.0, 0.0])
+
+
 if __name__ == "__main__":
     unittest.main()

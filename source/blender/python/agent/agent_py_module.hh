@@ -39,6 +39,7 @@ extern PyMethodDef graph_methods[];
 extern PyMethodDef contact_methods[];
 extern PyMethodDef weights_methods[];
 extern PyMethodDef nearest_methods[];
+extern PyMethodDef uv_pack_methods[];
 
 /** Register the checkpoint list's load and exit hooks (idempotent; called at module init). */
 void checkpoint_module_init();

@@ -31,6 +31,7 @@ set(SRC
   agent_sculpt.cc
   agent_sculpt_index.cc
   agent_spring.cc
+  agent_uv_pack.cc
   agent_uv_raster.cc
   agent_voxel.cc
   agent_voxel_bind.cc

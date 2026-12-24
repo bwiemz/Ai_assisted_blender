@@ -12,6 +12,7 @@ import unittest
 from typing import override
 from unittest import mock
 
+import _agent
 import agent
 import agent._seams
 import bmesh
@@ -155,11 +156,15 @@ def reference_charts(mesh_graph: agent._seams.Graph, seams: np.ndarray) -> np.nd
 
 
 def reference_crossing(a: np.ndarray, b: np.ndarray) -> bool:
-    """Every pair of segments tested: the oracle for the grid-pruned _crossing."""
+    """Every pair of segments tested: the oracle for the grid-pruned _agent.uv_borders_cross."""
     orient = agent._seams._orient
     d1 = orient(a[:, None], b[:, None], a[None]) * orient(a[:, None], b[:, None], b[None])
     d2 = orient(a[None], b[None], a[:, None]) * orient(a[None], b[None], b[:, None])
     return bool(np.any((d1 < 0.0) & (d2 < 0.0)))
+
+
+def crossing(a: np.ndarray, b: np.ndarray) -> bool:
+    return _agent.uv_borders_cross(a.astype(np.float64), b.astype(np.float64), np.array([0, len(a)], np.int32)) == b"\1"
 
 
 class ChartsAndCrossingsTest(unittest.TestCase):
@@ -178,7 +183,6 @@ class ChartsAndCrossingsTest(unittest.TestCase):
             self.assertEqual(lowest, sorted(lowest))  # numbered by each chart's lowest face
 
     def test_crossings_match_every_pair_tested(self) -> None:
-        crossing = agent._seams._crossing
         rng = np.random.default_rng(11)
         outcomes: list[bool] = []
         for _trial in range(300):
@@ -205,6 +209,14 @@ class ChartsAndCrossingsTest(unittest.TestCase):
         squeezed = rng.random((1500, 2)) * 1e-9
         self.assertEqual(crossing(squeezed, np.roll(squeezed, -1, axis=0)),
                          reference_crossing(squeezed, np.roll(squeezed, -1, axis=0)))
+        # Groups are told apart, an empty one among them.
+        a, b = np.concatenate((star, same[:9], crowded)), np.concatenate(
+            [np.roll(each, -1, axis=0) for each in (star, same[:9], crowded)])
+        ends = np.cumsum([0, len(star), 0, 9, len(crowded)]).astype(np.int32)
+        self.assertEqual(list(_agent.uv_borders_cross(a, b, ends)), [int(crossing(star, np.roll(star, -1, axis=0))), 0, 0, 1])
+        for offsets in ([0, 5], [1, len(a)], [0, 9, 5, len(a)], []):
+            with self.assertRaises(ValueError):
+                _ = _agent.uv_borders_cross(a, b, np.array(offsets, np.int32))
 
 
 class UvSeamsTest(unittest.TestCase):

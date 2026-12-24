@@ -460,6 +460,7 @@ def _render(
     bounds: tuple[Vector, float] | None = None,
     notes: _SheetNotes | None = None,
     aa: int = 1,
+    tables: _Tables | None = None,
 ) -> tuple[np.ndarray, dict[str, float | None]]:
     """
     ``view_pixels``, and the objects whose wire was too dense to draw: name -> the median edge
@@ -469,7 +470,8 @@ def _render(
     the depth where the objects cover a pixel and stays inf elsewhere. ``bounds``: frame this
     (centre, radius) instead. ``notes``: gather here what the view could not show as asked, and
     draw on where a mode cannot instead of raising (UV_CHECKER draws a mesh without UVs in CLAY).
-    ``aa``: TOON's anti-aliasing (checked by the caller).
+    ``aa``: TOON's anti-aliasing (checked by the caller). ``tables``: the mesh tables read for a
+    sheet's other views.
     """
     _ = _check_name("mode", mode, MODES, "mode")
     _ = _check_name("matcap", matcap, MATCAPS, "matcap")
@@ -481,7 +483,8 @@ def _render(
     if mode == "TOON":
         # agent.toon builds on this module, so it is loaded when first needed, not imported.
         toon = importlib.import_module(".toon", __package__)
-        buffer = _draw_gbuffer(objs, depsgraph, view_matrix, projection, size * aa, toon.gbuffer_attributes(objs))
+        buffer = _draw_gbuffer(objs, depsgraph, view_matrix, projection, size * aa, toon.gbuffer_attributes(objs),
+                               tables)
         near = buffer.depth if aa == 1 else buffer.depth.reshape(size, aa, size, aa).min(axis=(1, 3))
         np.minimum(depth, near.ravel(), out=depth)
         shaded: np.ndarray = toon.shade(buffer, aa=aa) if light is None else toon.shade(buffer, light=light, aa=aa)
@@ -489,7 +492,8 @@ def _render(
     if mode in _BUFFER_MODES:
         numbers = _part_numbers(objs)[1] if mode == "PARTS" else None
         buffer = _draw_gbuffer(objs, depsgraph, view_matrix, projection, size,
-                               (_parts_module().PART_ATTRIBUTE,) if numbers is not None else ())
+                               (_parts_module().PART_ATTRIBUTE,) if numbers is not None else (), tables,
+                               bare=mode == "SILHOUETTE")
         np.minimum(depth, buffer.depth.ravel(), out=depth)
         if mode == "SILHOUETTE":
             return _shade_silhouette(buffer), {}
@@ -693,15 +697,16 @@ class GBuffer:
         """The pixels object ``index`` is drawn on, (H, W)."""
         return self.object == self._index(index)
 
-    def corner_values(self, index: int, values: npt.ArrayLike) -> npt.NDArray[np.float64]:
+    def corner_values(self, index: int, values: npt.ArrayLike,
+                      matrix: npt.NDArray[np.float64] | None = None) -> npt.NDArray[np.float64]:
         """
         Per-corner ``values`` of object ``index`` (one row per corner of its evaluated mesh, such
         as UVs, custom normals or colours) interpolated to its pixels: (H, W) for (C,) values,
-        (H, W, k) for (C, k); NaN off the object.
+        (H, W, k) for (C, k); NaN off the object. ``matrix``: multiply each row by it first (k, k).
         """
         tables = self.meshes[self._index(index)]
         data = self._values(values, len(tables.corner_verts), "corner", tables.name)
-        return self._interpolate(index, data, lambda tri: tables.corner_tris[tri])
+        return self._interpolate(index, data, lambda tri: tables.corner_tris[tri], matrix)
 
     def point_values(self, index: int, values: npt.ArrayLike) -> npt.NDArray[np.float64]:
         """``corner_values`` for per-vertex ``values`` (one row per vertex of the evaluated mesh)."""
@@ -738,9 +743,13 @@ class GBuffer:
         """The world-space position drawn at each pixel, (H, W, 3); NaN where nothing is drawn."""
         out = np.full((*self.tri.shape, 3), np.nan)
         for index, tables in enumerate(self.meshes):
-            world = tables.positions.astype(np.float64) @ tables.matrix_world[:3, :3].T + tables.matrix_world[:3, 3]
             mask = self.mask(index)
-            out[mask] = self.point_values(index, world)[mask]
+            corners = tables.corner_verts[tables.corner_tris[self.tri[mask]]].ravel()
+            verts, back = np.unique(corners, return_inverse=True)  # only those drawn are moved
+            world = tables.positions[verts].astype(np.float64) @ tables.matrix_world[:3, :3].T + tables.matrix_world[:3, 3]
+            bary = self.bary[mask].astype(np.float64)
+            weights = np.column_stack((1.0 - bary[:, 0] - bary[:, 1], bary[:, 0], bary[:, 1]))
+            out[mask] = np.einsum("nk,nkj->nj", weights, world[back.reshape(-1, 3)])
         return out
 
     def without(self, names: Sequence[str]) -> GBuffer:
@@ -766,24 +775,33 @@ class GBuffer:
         return whole(index, "index", low=0, high=len(self.names) - 1)
 
     @staticmethod
-    def _values(values: npt.ArrayLike, count: int, what: str, name: str) -> npt.NDArray[np.float64]:
+    def _values(values: npt.ArrayLike, count: int, what: str, name: str) -> npt.NDArray[Any]:
+        """``values`` as an array, checked; ``_interpolate`` makes the rows it needs float64."""
         data = np.asarray(values)
         if data.dtype.kind not in "biuf":
             raise TypeError(f"values must be numbers, not an array of {data.dtype}")
         if data.ndim == 0 or len(data) != count:
             raise ValueError(f"values must have one row per {what} of {name!r}'s evaluated mesh ({count}), "
                              f"not shape {data.shape}")
-        return data.astype(np.float64)
+        return data
 
-    def _interpolate(self, index: int, data: npt.NDArray[np.float64],
-                     rows: Callable[[npt.NDArray[np.int32]], npt.NDArray[np.int32]]) -> npt.NDArray[np.float64]:
-        """``data`` rows ``rows(tri)`` (corners or vertices, (n, 3)) blended by each pixel's weights."""
+    def _interpolate(self, index: int, data: npt.NDArray[Any],
+                     rows: Callable[[npt.NDArray[np.int32]], npt.NDArray[np.int32]],
+                     matrix: npt.NDArray[np.float64] | None = None) -> npt.NDArray[np.float64]:
+        """
+        ``data`` rows ``rows(tri)`` (corners or vertices, (n, 3)) blended by each pixel's weights,
+        each row times ``matrix`` first when given. Only the rows drawn are read: a view shows few
+        of a dense mesh's.
+        """
         mask = self.mask(index)
         tri = self.tri[mask]
         bary = self.bary[mask].astype(np.float64)
         weights = np.column_stack((1.0 - bary[:, 0] - bary[:, 1], bary[:, 0], bary[:, 1]))
+        drawn = data[rows(tri)].astype(np.float64)
+        if matrix is not None:
+            drawn = (drawn.reshape(-1, data.shape[1]) @ matrix).reshape(drawn.shape)
         out = np.full(self.tri.shape + data.shape[1:], np.nan)
-        out[mask] = np.einsum("nk,nk...->n...", weights, data[rows(tri)])
+        out[mask] = np.einsum("nk,nk...->n...", weights, drawn)
         return out
 
 
@@ -849,9 +867,35 @@ def _up_for(towards: Vector) -> Vector:
     return Vector((0.0, 0.0, 1.0))
 
 
+class _Tables:
+    """
+    The mesh tables of the objects a sheet draws, read once for all its views (a dense mesh's take
+    longer to read than to draw). Only for as long as the scene stands still.
+    """
+
+    def __init__(self) -> None:
+        self._attributes: tuple[str, ...] = ()
+        self._found: dict[int, MeshTables] = {}
+
+    def of(self, obj: bpy.types.Object, matrix_world: Matrix, mesh: bpy.types.Mesh,
+           attributes: Sequence[str]) -> MeshTables:
+        if tuple(attributes) != self._attributes:  # another mode's: keep one set, they are large
+            self._attributes = tuple(attributes)
+            self._found.clear()
+        key = obj.session_uid
+        if key not in self._found:
+            self._found[key] = _mesh_tables(obj.name, matrix_world, mesh, attributes)
+        return self._found[key]
+
+
 def _draw_gbuffer(objs: Sequence[bpy.types.Object], depsgraph: bpy.types.Depsgraph, view_matrix: Matrix,
-                  projection: Matrix, size: int, attributes: Sequence[str] = ()) -> GBuffer:
-    """``gbuffer`` for objects already resolved and framed."""
+                  projection: Matrix, size: int, attributes: Sequence[str] = (), tables: _Tables | None = None,
+                  *, bare: bool = False) -> GBuffer:
+    """
+    ``gbuffer`` for objects already resolved and framed. ``tables``: where to keep the meshes'
+    tables for the next view. ``bare``: leave them empty, where only what is covered matters.
+    """
+    tables = _Tables() if tables is None else tables
     pixels = size * size
     tri = np.full(pixels, -1, dtype=np.int32)
     bary = np.zeros(pixels * 2, dtype=np.float32)
@@ -869,7 +913,8 @@ def _draw_gbuffer(objs: Sequence[bpy.types.Object], depsgraph: bpy.types.Depsgra
             _ = _agent.raster_view(mesh, _flatten(projection @ object_to_view), size, size, "BUFFERS",
                                    depth_buffer=depth, tri_buffer=tri, bary_buffer=bary, object_buffer=ids, id_seed=index,
                                    skip_attribute=SKIP_ATTRIBUTE)
-            meshes.append(_mesh_tables(obj.name, obj_eval.matrix_world, mesh, attributes))
+            meshes.append(_mesh_tables(obj.name, obj_eval.matrix_world, None) if bare
+                          else tables.of(obj, obj_eval.matrix_world, mesh, attributes))
         finally:
             obj_eval.to_mesh_clear()
     return GBuffer(tri=tri.reshape(size, size), bary=bary.reshape(size, size, 2), object=ids.reshape(size, size),
@@ -941,11 +986,12 @@ def multiview(
     cells: list[list[str]] = []
     wire_skipped: list[str] = []
     wire_notes: dict[str, dict[str, Any]] = {}
+    tables = _Tables()
     for r, mode in enumerate(modes):
         for c, view in enumerate(views):
             cell, skipped = _render(
                 objs, view, mode, size=size, wire=wire, attribute=attribute, uv_map=uv_map, light=light, matcap=matcap,
-                aa=factor)
+                aa=factor, tables=tables)
             for name, median in skipped.items():
                 if name not in wire_skipped:
                     wire_skipped.append(name)
@@ -1428,8 +1474,7 @@ def _shade_matcap(buffer: GBuffer, matcap: str) -> npt.NDArray[np.uint8]:
             to_world = np.linalg.inv(tables.matrix_world[:3, :3]).T  # normals turn by the inverse transpose
         except np.linalg.LinAlgError:
             continue  # a scale of 0 flattens it: no normal to show
-        corner = tables.corner_normals.astype(np.float64) @ (to_view @ to_world).T
-        normals[mask] = buffer.corner_values(index, corner)[mask]
+        normals[mask] = buffer.corner_values(index, tables.corner_normals, (to_view @ to_world).T)[mask]
     shown_at = np.isfinite(normals).all(axis=2)
     found = normals[shown_at]
     found /= np.maximum(np.linalg.norm(found, axis=1, keepdims=True), 1e-12)
@@ -1694,13 +1739,13 @@ def diagnostic_sheet(objects: bpy.types.Object | str | Sequence[bpy.types.Object
     if legend:  # a part no face carries keeps its number (the colours stay) but is not listed
         carried = _carried_names(objs)
         legend = {name: n for name, n in legend.items() if name in carried}
-    gathered = _SheetNotes()
+    gathered, tables = _SheetNotes(), _Tables()
     cells: list[npt.NDArray[np.float32]] = []
     labels: list[str] = []
     for mode in rows:
         for view in names:
             pixels, _skipped = _render(objs, view, mode, size=cell, wire=False, attribute=None, uv_map=None,
-                                       matcap=look, bounds=framed, notes=gathered, aa=factor)
+                                       matcap=look, bounds=framed, notes=gathered, aa=factor, tables=tables)
             label = f"{view} {mode}"
             cells.append(_label_cell(_opaque(pixels), label, cell))
             labels.append(label)
@@ -1755,12 +1800,12 @@ def panels(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], *
     cell = _check_size(size)
     target = os.path.abspath(folder)
     os.makedirs(target, exist_ok=True)
-    gathered = _SheetNotes()
+    gathered, tables = _SheetNotes(), _Tables()
     listed: list[dict[str, str]] = []
     for mode in rows:
         for view in names:
             pixels, _skipped = _render(objs, view, mode, size=cell, wire=False, attribute=None, uv_map=None,
-                                       notes=gathered)
+                                       notes=gathered, tables=tables)
             name = f"{re.sub(r'[^A-Za-z0-9_-]', '_', view)}_{mode}.png"
             _ = _image_write(os.path.join(target, name), pixels.astype(np.float32) / 255.0, origin="BOTTOM")
             listed.append({"path": name, "view": view, "pass": mode})

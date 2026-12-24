@@ -450,18 +450,18 @@ def _turned(view: str, yaw: float) -> tuple[Vector, Vector]:
 
 
 def _buffer(objects: Sequence[bpy.types.Object], view: str, yaw: float, size: int,
-            attributes: Sequence[str] = ()) -> GBuffer:
+            attributes: Sequence[str] = (), *, bare: bool = False) -> GBuffer:
     """
     The visibility buffer of ``view`` in ``snapshot``'s framing, with the objects turned ``yaw``
     degrees about +Z through the centre of their bounds (the camera is turned: the scene is not
-    changed).
+    changed). ``bare``: without the meshes' tables, for where they are only.
     """
     drawn = _resolve(objects)
     depsgraph = bpy.context.evaluated_depsgraph_get()
     centre, radius = _world_bounds(drawn, depsgraph)
     direction, up = _turned(view, yaw)
     view_matrix, projection = _look(direction, up, centre, radius)
-    return _draw_gbuffer(drawn, depsgraph, view_matrix, projection, size, attributes)
+    return _draw_gbuffer(drawn, depsgraph, view_matrix, projection, size, attributes, bare=bare)
 
 
 @dataclass(frozen=True)
@@ -576,7 +576,7 @@ def align(objects: Iterable[bpy.types.Object | str], mask: str | Path | npt.Arra
     yaws: list[float] = np.linspace(-turn, turn, count).tolist() if count > 1 else [0.0]
     best: tuple[float, float, bool, float, list[float]] | None = None
     for yaw in sorted(yaws, key=abs):
-        drawn = np.ascontiguousarray((_buffer(objs, name, yaw, pixels).tri >= 0)[::-1])
+        drawn = np.ascontiguousarray((_buffer(objs, name, yaw, pixels, bare=True).tri >= 0)[::-1])
         ious, mirrored, scale, offset = _fit({"all": drawn}, concept, name)
         iou = ious["all"] or 0.0
         if best is None or iou > best[1]:

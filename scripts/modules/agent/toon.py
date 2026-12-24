@@ -1472,7 +1472,11 @@ def _box_filter(linear: npt.NDArray[np.float64], covered: npt.NDArray[np.bool_],
 
 
 def _unit(vectors: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-    length = np.linalg.norm(vectors, axis=-1, keepdims=True)
+    squares = vectors * vectors
+    if vectors.ndim == 1 or vectors.shape[-1] != 3:
+        length = np.sqrt(squares.sum(axis=-1, keepdims=True))
+    else:  # numpy sums a short last axis row by row; three columns at once are several times faster
+        length = np.sqrt(squares[..., 0] + squares[..., 1] + squares[..., 2])[..., None]
     return vectors / np.where(length > 1e-12, length, 1.0)
 
 
@@ -1882,7 +1886,8 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: b
         same = other == gbuffer.object
         with np.errstate(invalid="ignore"):
             jump = np.abs(distance - other_distance) > 0.02 * np.minimum(distance, other_distance)
-        bend = (normals * _shift(normals, dr, dc, 0.0)).sum(axis=2) < 0.5
+        along = normals * _shift(normals, dr, dc, 0.0)
+        bend = along[..., 0] + along[..., 1] + along[..., 2] < 0.5
         edge |= ~same | (same & (jump | bend))
     edge &= covered
     pixel_size = 2.0 / (projection[0, 0] * width)
