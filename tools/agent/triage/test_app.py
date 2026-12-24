@@ -221,7 +221,8 @@ class TriageTest(unittest.TestCase):
             listening = [line.split() for line in Path("/proc/net/tcp").read_text(encoding="utf-8").splitlines()[1:]
                          if line.split()[3] == "0A" and int(line.split()[1].split(":")[1], 16) == port]
             self.assertEqual([fields[1].split(":")[0] for fields in listening], ["0100007F"])  # 127.0.0.1 only
-            self.assertFalse(Path("/proc/net/tcp6").read_text(encoding="utf-8").count(f":{port:04X} "))
+            over_ipv6 = Path("/proc/net/tcp6")  # not there on a machine without IPv6
+            self.assertFalse(over_ipv6.is_file() and over_ipv6.read_text(encoding="utf-8").count(f":{port:04X} "))
         finally:
             server.terminate()
             _ = server.wait(10)

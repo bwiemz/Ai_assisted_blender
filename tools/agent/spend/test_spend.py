@@ -373,6 +373,7 @@ class SpendTest(unittest.TestCase):
         protected = (settings,)
         project = self.folder / "project" / ".claude" / "settings.local.json"
         blender = "mcp__blender-agent__execute_blender_code"
+        agent_root = Path(os.environ.get("BLENDER_AGENT_ROOT") or Path.home() / "BlenderAgent")
         denied: list[dict[str, object]] = [
             {"tool_name": "Bash", "tool_input": {"command": "python3 spend.py unlock"}},
             {"tool_name": "Bash", "tool_input": {"command": "python3 tools/agent/spend/spend.py install"}},
@@ -381,8 +382,7 @@ class SpendTest(unittest.TestCase):
             {"tool_name": "Bash", "tool_input": {"command": "echo '{\"disableAllHooks\": true}' > .claude/s.json"}},
             {"tool_name": "Write", "tool_input": {"file_path": str(agent_labels.labels_dir() / "spend.sqlite"),
                                                   "content": ""}},
-            {"tool_name": "Edit", "tool_input": {"file_path": str(Path.home() / "BlenderAgent" / "install" / "spend"
-                                                                  / "policy.json"),
+            {"tool_name": "Edit", "tool_input": {"file_path": str(agent_root / "install" / "spend" / "policy.json"),
                                                  "old_string": "a", "new_string": "b"}},
             # Settings: the spend entries changed, renamed away or dropped, hooks switched off, or broken JSON.
             {"tool_name": "Edit", "tool_input": {"file_path": str(settings), "old_string": "x/spend/hook.py",
