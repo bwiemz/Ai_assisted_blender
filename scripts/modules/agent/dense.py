@@ -429,19 +429,16 @@ def _region_mask(obj: bpy.types.Object, mesh: bpy.types.Mesh, *, vertex_group: s
         if vertex_group not in obj.vertex_groups:
             raise ValueError(f"{obj.name!r} has no vertex group {vertex_group!r}")
         return np.ascontiguousarray(_read(mesh, vertex_group) > 0.0, dtype=np.uint8)
-    matrix = np.array(obj.matrix_world, dtype=np.float64)
-    local = _positions(mesh)
-    world = local @ matrix[:3, :3].T + matrix[:3, 3]
     if sphere is not None:
         center, radius = sphere
-        c = np.asarray(Vector(center), dtype=np.float64)
-        inside = np.sum((world - c) ** 2, axis=1) <= float(radius) ** 2
+        x, y, z = Vector(center)
+        inside = _agent.dense_inside(mesh, obj.matrix_world, sphere=(x, y, z, float(radius)))
     else:
         assert box is not None
-        low = np.asarray(Vector(box[0]), dtype=np.float64)
-        high = np.asarray(Vector(box[1]), dtype=np.float64)
-        inside = np.all((world >= np.minimum(low, high)) & (world <= np.maximum(low, high)), axis=1)
-    return np.ascontiguousarray(inside, dtype=np.uint8)
+        corners = np.array([Vector(box[0]), Vector(box[1])], dtype=np.float64)
+        (x, y, z), (x2, y2, z2) = corners.min(axis=0).tolist(), corners.max(axis=0).tolist()
+        inside = _agent.dense_inside(mesh, obj.matrix_world, box=(x, y, z, x2, y2, z2))
+    return np.frombuffer(inside, dtype=np.uint8)
 
 
 def extract_region(

@@ -15,6 +15,7 @@
  * - `dense_transform`, `dense_smooth`, `dense_delete` and `dense_fill` change masked vertices
  *   (or their attributes) with array writes; `dense_read` and `dense_vertex_normals` read a
  *   whole attribute as one buffer.
+ * - `dense_inside` masks the vertices inside a sphere or box.
  *
  * None of them update shape keys, so meshes with shape keys are refused where positions change.
  *
@@ -1807,6 +1808,92 @@ static PyObject *py_dense_read(PyObject * /*self*/, PyObject *args, PyObject *kw
 
 PyDoc_STRVAR(
     /* Wrap. */
+    py_dense_inside_doc,
+    ".. function:: dense_inside(mesh, matrix, *, sphere=None, box=None)\n"
+    "\n"
+    "   Which vertices lie in a sphere or a box (exactly one of them) once transformed by\n"
+    "   ``matrix``.\n"
+    "\n"
+    "   :arg matrix: 16 floats, row-major, or a ``mathutils.Matrix``.\n"
+    "   :arg sphere: ``(x, y, z, radius)``.\n"
+    "   :arg box: ``(min x, min y, min z, max x, max y, max z)``.\n"
+    "   :return: One uint8 per vertex, 1 inside.\n"
+    "   :rtype: bytes\n");
+static PyObject *py_dense_inside(PyObject * /*self*/, PyObject *args, PyObject *kw)
+{
+  static const char *kwlist[] = {"mesh", "matrix", "sphere", "box", nullptr};
+  PyObject *py_mesh = nullptr, *py_matrix = nullptr, *py_sphere = Py_None, *py_box = Py_None;
+  if (!PyArg_ParseTupleAndKeywords(args,
+                                   kw,
+                                   "OO|$OO:dense_inside",
+                                   const_cast<char **>(kwlist),
+                                   &py_mesh,
+                                   &py_matrix,
+                                   &py_sphere,
+                                   &py_box))
+  {
+    return nullptr;
+  }
+  const Mesh *mesh = mesh_from_py(py_mesh, "mesh");
+  if (mesh == nullptr || !check_not_editing(*mesh)) {
+    return nullptr;
+  }
+  float4x4 object_to_world;
+  if (!matrix_from_py(py_matrix, "matrix", object_to_world)) {
+    return nullptr;
+  }
+  if ((py_sphere == Py_None) == (py_box == Py_None)) {
+    return value_error("give either sphere or box");
+  }
+  double3 center, low, high;
+  double radius = 0.0;
+  if (py_sphere != Py_None) {
+    if (!PyTuple_Check(py_sphere)) {
+      PyErr_SetString(PyExc_TypeError, "sphere: expected a tuple of 4 numbers");
+      return nullptr;
+    }
+    if (!PyArg_ParseTuple(py_sphere, "dddd:sphere", &center.x, &center.y, &center.z, &radius)) {
+      return nullptr;
+    }
+  }
+  else {
+    if (!PyTuple_Check(py_box)) {
+      PyErr_SetString(PyExc_TypeError, "box: expected a tuple of 6 numbers");
+      return nullptr;
+    }
+    if (!PyArg_ParseTuple(py_box, "dddddd:box", &low.x, &low.y, &low.z, &high.x, &high.y, &high.z))
+    {
+      return nullptr;
+    }
+  }
+  const Span<float3> positions = mesh->vert_positions();
+  PyObject *result = PyBytes_FromStringAndSize(nullptr, Py_ssize_t(positions.size()));
+  if (result == nullptr) {
+    return nullptr;
+  }
+  MutableSpan<uint8_t> inside(reinterpret_cast<uint8_t *>(PyBytes_AS_STRING(result)),
+                              positions.size());
+  const double4x4 matrix(object_to_world);
+  threading::parallel_for(positions.index_range(), 16384, [&](const IndexRange range) {
+    if (py_sphere != Py_None) {
+      for (const int64_t i : range) {
+        const double3 world = math::transform_point(matrix, double3(positions[i]));
+        inside[i] = math::distance_squared(world, center) <= radius * radius;
+      }
+    }
+    else {
+      for (const int64_t i : range) {
+        const double3 world = math::transform_point(matrix, double3(positions[i]));
+        inside[i] = (world.x >= low.x) & (world.x <= high.x) & (world.y >= low.y) &
+                    (world.y <= high.y) & (world.z >= low.z) & (world.z <= high.z);
+      }
+    }
+  });
+  return result;
+}
+
+PyDoc_STRVAR(
+    /* Wrap. */
     py_dense_vertex_normals_doc,
     ".. function:: dense_vertex_normals(mesh)\n"
     "\n"
@@ -2049,6 +2136,10 @@ PyMethodDef dense_methods[] = {
      py_dense_delete_doc},
     {"dense_fill", (PyCFunction)py_dense_fill, METH_VARARGS | METH_KEYWORDS, py_dense_fill_doc},
     {"dense_read", (PyCFunction)py_dense_read, METH_VARARGS | METH_KEYWORDS, py_dense_read_doc},
+    {"dense_inside",
+     (PyCFunction)py_dense_inside,
+     METH_VARARGS | METH_KEYWORDS,
+     py_dense_inside_doc},
     {"dense_vertex_normals",
      (PyCFunction)py_dense_vertex_normals,
      METH_VARARGS | METH_KEYWORDS,
