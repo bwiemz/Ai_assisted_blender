@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from itertools import chain
 
 import bpy
 import numpy as np
@@ -54,7 +55,7 @@ class _Parts:
     leaf: list[I64] = field(default_factory=list)
     count: int = 0
 
-    def add_vertices(self, co: F64, branch: int, t: F64, level: int, leaf: int = -1) -> int:
+    def add_vertices(self, co: F64, branch: int | I64, t: F64, level: int, leaf: int | I64 = -1) -> int:
         start = self.count
         n = len(co)
         self.positions.append(co)
@@ -273,22 +274,30 @@ def _leaf_cards(parts: _Parts, skeleton: Skeleton, atlas: tuple[int, int], share
     grow = 1.0 / math.sqrt(share)
     crossed = skeleton.species.leaf_kind == "CLUSTER"
     level = len(skeleton.species.levels)
-    for i in np.flatnonzero(kept):
-        twig = int(leaves.branch[i])
-        axis, normal = leaves.axes[i], leaves.normals[i]
-        base = leaves.positions[i]
-        tip = base + axis * (leaves.sizes[i] * grow)
-        half = 0.5 * leaves.widths[i] * grow
-        sides = [np.cross(axis, normal)]
-        if crossed:
-            sides.append(normal)
-        u0, u1, v0, v1 = _cell_uvs(int(cells[i]), columns, rows)
-        for side in sides:
-            quad = np.array((base - side * half, base + side * half, tip + side * half, tip - side * half))
-            start = parts.add_vertices(quad, twig, np.full(4, leaves.t[i]), level, leaf=int(i))
-            parts.faces.append([start, start + 1, start + 2, start + 3])
-            parts.uvs.append([(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
-            parts.materials.append(1)
+    chosen = np.flatnonzero(kept)
+    if len(chosen) == 0:
+        return range(first, first)
+    axes, normals = leaves.axes[chosen], leaves.normals[chosen]
+    bases = leaves.positions[chosen]
+    tips = bases + axes * (leaves.sizes[chosen] * grow)[:, None]
+    halves = (0.5 * leaves.widths[chosen] * grow)[:, None]
+    quads: list[F64] = []
+    for side in (np.cross(axes, normals), normals) if crossed else (np.cross(axes, normals),):
+        out = side * halves
+        quads.append(np.stack((bases - out, bases + out, tips + out, tips - out), axis=1))
+    # Every leaf's one or two quads after each other.
+    corners = np.stack(quads, axis=1).reshape(-1, 3)
+    each = 4 * len(quads)
+    _ = parts.add_vertices(corners, np.repeat(leaves.branch[chosen], each), np.repeat(leaves.t[chosen], each), level,
+                           leaf=np.repeat(chosen, each))
+    count = len(corners) // 4
+    parts.faces.extend(np.arange(first, first + len(corners)).reshape(-1, 4).tolist())
+    cell_uvs: list[list[tuple[float, float]]] = []
+    for cell in range(columns * rows):
+        u0, u1, v0, v1 = _cell_uvs(cell, columns, rows)
+        cell_uvs.append([(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
+    parts.uvs.extend(cell_uvs[cell] for cell in np.repeat(cells[chosen], len(quads)).tolist())
+    parts.materials.extend([1] * count)
     return range(first, parts.count)
 
 
@@ -472,8 +481,8 @@ def build_tree(
         co = np.concatenate(parts.positions)
         mesh.vertices.add(len(co))
         mesh.vertices.foreach_set("co", co.astype(np.float32).reshape(-1))
-        sizes = np.array([len(f) for f in parts.faces], dtype=np.int32)
-        loops = np.concatenate([np.array(f, dtype=np.int32) for f in parts.faces])
+        sizes = np.fromiter(map(len, parts.faces), dtype=np.int32, count=len(parts.faces))
+        loops = np.fromiter(chain.from_iterable(parts.faces), dtype=np.int32, count=int(sizes.sum()))
         mesh.loops.add(len(loops))
         mesh.loops.foreach_set("vertex_index", loops)
         mesh.polygons.add(len(parts.faces))
@@ -482,8 +491,8 @@ def build_tree(
         mesh.update(calc_edges=True)
         uv_layer = mesh.uv_layers.new(name="UVMap")
         assert uv_layer is not None
-        uv = np.array([c for face in parts.uvs for c in face], dtype=np.float32)
-        uv_layer.uv.foreach_set("vector", uv.reshape(-1))
+        flat = chain.from_iterable(chain.from_iterable(parts.uvs))
+        uv_layer.uv.foreach_set("vector", np.fromiter(flat, dtype=np.float32, count=2 * len(loops)))
         for attribute_name, values in (("branch", parts.branch), ("level", parts.level), ("leaf", parts.leaf)):
             int_attribute = mesh.attributes.new(attribute_name, 'INT', 'POINT')
             assert isinstance(int_attribute, bpy.types.IntAttribute)
