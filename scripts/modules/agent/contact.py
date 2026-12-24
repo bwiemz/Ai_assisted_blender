@@ -16,7 +16,6 @@ wires or a box (boolean cutters, collision shapes), is left out unless it is ask
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -254,42 +253,33 @@ def _floating(solids: Sequence[_Solid], joined: Ints, low: Floats, level: float 
               checked: npt.NDArray[np.bool_]) -> list[dict[str, Any]]:
     """The groups of objects joined to each other but not, through any, to the ground; the largest gap first."""
     ground = float(low.min()) if level is None else level
+    groups = [group for group in by_label(components(len(solids), joined))
+              if float(low[group].min()) > ground + slack and checked[group].any()]
+    if not groups:
+        return []
+    labels = np.full(len(solids), -1, dtype=np.int32)
+    for k, group in enumerate(groups):
+        labels[group] = k
     found: list[dict[str, Any]] = []
-    for group in by_label(components(len(solids), joined)):
-        if float(low[group].min()) <= ground + slack or not checked[group].any():
-            continue
-        members = set(group.tolist())
-        rest = [k for k in range(len(solids)) if k not in members]
-        gap, under = _fall([solids[k] for k in members], [solids[k] for k in rest], Matrix.Identity(3), 0.0)
-        drop_to_ground = float(low[group].min()) - ground
-        above = solids[rest[under]].obj.name if under >= 0 else None
-        if drop_to_ground < gap:
-            gap, above = drop_to_ground, _GROUND
-        found.append({"objects": sorted(solids[k].obj.name for k in members), "above": above,
-                      "gap": round(gap, 6) if math.isfinite(gap) else None})
-    found.sort(key=lambda entry: (-(entry["gap"] or math.inf), entry["objects"]))
+    for group, (gap, under) in zip(groups, _falls(solids, labels, 0.0), strict=True):
+        above = solids[under].obj.name if under >= 0 else None
+        to_ground = float(low[group].min()) - ground
+        if to_ground < gap:
+            gap, above = to_ground, _GROUND
+        found.append({"objects": sorted(solids[k].obj.name for k in group), "above": above, "gap": round(gap, 6)})
+    found.sort(key=lambda entry: (-entry["gap"], entry["objects"]))
     return found
 
 
-def _fall(moving: Sequence[_Solid], still: Sequence[_Solid], turn: Matrix, allowed: float) -> tuple[float, int]:
+def _falls(solids: Sequence[_Solid], groups: Ints, allowed: float) -> list[tuple[float, int]]:
     """
-    How far the ``moving`` surfaces together go down the Z axis of ``turn`` until they land, and on
-    which of ``still`` (inf and -1: on none).
+    How far each of the ``groups`` (one label per solid, -1 for none) goes down Z until it lands,
+    and on which solid (inf and -1: on none).
     """
-    if not still:
-        return math.inf, -1
-    rotation = np.array(turn, dtype=np.float64)
-    firsts = np.cumsum([0, *(len(s.co) for s in moving)])
-    co = np.concatenate([s.co for s in moving]) @ rotation.T
-    tris = np.concatenate([s.tris + int(first) for s, first in zip(moving, firsts[:-1], strict=True)])
-    centre = (co.min(axis=0) + co.max(axis=0)) * 0.5
-    # A hair narrower, so it slides down a wall it stands flush against, not onto its trim.
-    co[:, :2] += (centre[:2] - co[:, :2]) * 1e-5
-    others = [_Solid(s.obj, s.co @ rotation.T, s.tris) for s in still]
-    falls = np.frombuffer(_agent.fall_distances(*_buffers([_Solid(moving[0].obj, co, tris), *others], centre), allowed),
-                          dtype=np.float64).reshape(-1, 4)
-    nearest = int(np.argmin(falls[:, 0]))
-    return (float(falls[nearest, 0]), nearest) if math.isfinite(falls[nearest, 0]) else (math.inf, -1)
+    centre = (np.min([s.co.min(axis=0) for s in solids], axis=0) + np.max([s.co.max(axis=0) for s in solids], axis=0)) * 0.5
+    falls = np.frombuffer(_agent.fall_distances(*_buffers(solids, centre), np.ascontiguousarray(groups, dtype=np.int32),
+                                                allowed), dtype=np.float64).reshape(-1, 5)
+    return [(float(row[0]), int(row[1])) for row in falls]
 
 
 @returns("moved", "onto")
@@ -330,11 +320,18 @@ def drop(objects: Iterable[bpy.types.Object | str] | bpy.types.Object | str, *,
     still = _solids(targets)
     if onto is not None and not still:
         raise ValueError(f"onto has no surface to land on: {', '.join(obj.name for obj in targets) or 'nothing left'}")
-    turn = way.to_track_quat('-Z', 'Y').to_matrix().inverted() if way.z > -1.0 + 1e-6 else Matrix.Identity(3)
     low = np.min([s.co.min(axis=0) for s in solids], axis=0)
     high = np.max([s.co.max(axis=0) for s in solids], axis=0)
-    distance, landed = _fall(solids, still, turn, 0.1 * float(np.linalg.norm(high - low)))
-    name = still[landed].obj.name if landed >= 0 else None
+    # Turned so that ``way`` is down. What moves is made a hair narrower, so that it slides down a
+    # wall it stands flush against and does not land on the edge of its trim.
+    turn = np.array(way.to_track_quat('-Z', 'Y').to_matrix() if way.z > -1.0 + 1e-6 else Matrix.Identity(3))
+    middle = ((low + high) * 0.5) @ turn
+    slim = np.array([1.0 - 1e-5, 1.0 - 1e-5, 1.0])
+    turned = ([_Solid(s.obj, middle + (s.co @ turn - middle) * slim, s.tris) for s in solids]
+              + [_Solid(s.obj, s.co @ turn, s.tris) for s in still])
+    groups = np.array([0] * len(solids) + [-1] * len(still), dtype=np.int32)
+    distance, landed = _falls(turned, groups, 0.1 * float(np.linalg.norm(high - low)))[0]
+    name = turned[landed].obj.name if landed >= 0 else None
     if level is not None and float(low[2]) - level < distance:
         distance, name = float(low[2]) - level, _GROUND
     if name is None:

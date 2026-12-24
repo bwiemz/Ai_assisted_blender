@@ -980,74 +980,101 @@ static void fall_of_triangles(const Triangle &a, const Triangle &b, const double
 PyDoc_STRVAR(
     /* Wrap. */
     py_fall_distances_doc,
-    ".. function:: fall_distances(positions, tris, vert_offsets, tri_offsets, allowed)\n"
+    ".. function:: fall_distances(positions, tris, vert_offsets, tri_offsets, groups, allowed)\n"
     "\n"
-    "   How far the first object can move down Z until it lands on each of the others.\n"
-    "   The first four arguments are as for :func:`contact_pairs`. ``allowed``: how deep it may\n"
-    "   be in a surface now and still land on it (deeper, it is taken to be under that surface).\n"
+    "   How far groups of objects can move down Z until they land on what is not in their group.\n"
+    "   The first four arguments are as for :func:`contact_pairs`.\n"
     "\n"
-    "   :return: float64, 4 per other object: the distance (inf: it falls past), and where it\n"
-    "      lands on it (3).\n"
+    "   :arg groups: int32 per object: the group it moves with (0, 1, ...), or -1.\n"
+    "   :arg allowed: How deep an object may be in a surface now and still land on it (deeper, "
+    "it\n"
+    "      is taken to be under that surface).\n"
+    "   :return: float64, 5 per group: the distance (inf: nothing is below), the index of the\n"
+    "      object it lands on (-1: none), and where (3).\n"
     "   :rtype: bytes\n");
 static PyObject *py_fall_distances(PyObject * /*self*/, PyObject *args)
 {
-  PyObject *py_positions, *py_tris, *py_vert_offsets, *py_tri_offsets;
+  PyObject *py_positions, *py_tris, *py_vert_offsets, *py_tri_offsets, *py_groups;
   double allowed;
   if (!PyArg_ParseTuple(args,
-                        "OOOOd:fall_distances",
+                        "OOOOOd:fall_distances",
                         &py_positions,
                         &py_tris,
                         &py_vert_offsets,
                         &py_tri_offsets,
+                        &py_groups,
                         &allowed))
   {
     return nullptr;
   }
   Objects objects;
-  if (!objects.acquire(py_positions, py_tris, py_vert_offsets, py_tri_offsets)) {
+  PyBuf groups_buf;
+  if (!objects.acquire(py_positions, py_tris, py_vert_offsets, py_tri_offsets) ||
+      !groups_buf.acquire(py_groups, 'i', objects.trees.size(), "groups"))
+  {
     return nullptr;
-  }
-  if (objects.trees.is_empty()) {
-    return value_error("there is no object to drop");
   }
   if (!(allowed >= 0.0)) {
     return value_error("allowed must be at least 0, got %g", allowed);
   }
-  Array<Fall> falls(objects.trees.size() - 1);
+  const Span<int> groups = groups_buf.span<int>().take_front(objects.trees.size());
+  const int groups_num = groups.is_empty() ?
+                             0 :
+                             std::max(0, 1 + *std::max_element(groups.begin(), groups.end()));
+  if (groups_num > objects.trees.size()) {
+    return value_error("groups must count from 0, got %d", groups_num - 1);
+  }
+  Array<Fall> falls(groups_num);
+  Array<int> landed(groups_num, -1);
   Py_BEGIN_ALLOW_THREADS;
   objects.build();
-  const Tree &a = objects.trees.first();
+  const Span<Tree> trees = objects.trees;
+  Array<Vector<int>> members(groups_num);
+  for (const int64_t i : groups.index_range()) {
+    if (groups[i] >= 0 && !trees[i].is_empty()) {
+      members[groups[i]].append(int(i));
+    }
+  }
   threading::parallel_for(falls.index_range(), 1, [&](const IndexRange range) {
-    for (const int64_t i : range) {
-      const Tree &b = objects.trees[i + 1];
-      if (a.is_empty() || b.is_empty()) {
-        continue;
+    for (const int64_t group : range) {
+      Fall &fall = falls[group];
+      for (const int mover : members[group]) {
+        for (const int64_t other : trees.index_range()) {
+          if (groups[other] == group || trees[other].is_empty()) {
+            continue;
+          }
+          const double before = fall.distance;
+          visit_pairs(
+              trees[mover],
+              trees[other],
+              trees[mover].root(),
+              trees[other].root(),
+              [&](const Box &x, const Box &y) {
+                return x.min.x <= y.max.x && y.min.x <= x.max.x && x.min.y <= y.max.y &&
+                       y.min.y <= x.max.y && x.max.z - y.min.z >= -allowed &&
+                       x.min.z - y.max.z < fall.distance;
+              },
+              [&](const Span<int> tris_a, const Span<int> tris_b) {
+                for (const int j : tris_a) {
+                  for (const int k : tris_b) {
+                    fall_of_triangles(
+                        trees[mover].triangle(j), trees[other].triangle(k), allowed, fall);
+                  }
+                }
+              },
+              [](const Box &x, const Box &y) { return x.min.z - y.max.z; });
+          if (fall.distance < before) {
+            landed[group] = int(other);
+          }
+        }
       }
-      Fall &fall = falls[i];
-      visit_pairs(
-          a,
-          b,
-          a.root(),
-          b.root(),
-          [&](const Box &x, const Box &y) {
-            return x.min.x <= y.max.x && y.min.x <= x.max.x && x.min.y <= y.max.y &&
-                   y.min.y <= x.max.y && x.max.z - y.min.z >= -allowed &&
-                   x.min.z - y.max.z < fall.distance;
-          },
-          [&](const Span<int> tris_a, const Span<int> tris_b) {
-            for (const int j : tris_a) {
-              for (const int k : tris_b) {
-                fall_of_triangles(a.triangle(j), b.triangle(k), allowed, fall);
-              }
-            }
-          },
-          [](const Box &x, const Box &y) { return x.min.z - y.max.z; });
     }
   });
   Py_END_ALLOW_THREADS;
   Vector<double> values;
-  for (const Fall &fall : falls) {
-    values.extend({fall.distance, fall.at.x, fall.at.y, fall.at.z});
+  for (const int64_t group : falls.index_range()) {
+    const Fall &fall = falls[group];
+    values.extend({fall.distance, double(landed[group]), fall.at.x, fall.at.y, fall.at.z});
   }
   return bytes_from(values.as_span());
 }
