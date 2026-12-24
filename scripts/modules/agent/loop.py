@@ -12,8 +12,9 @@ measurably helps.
    label store's ``loops``.
 2. :func:`step` takes the critic's answer to that packet (``agent.critique.submit``: at most one
    flaw, on the loop's part), routes the flaw (``agent.polish.router``) and applies its one or
-   two operators (``agent.polish.apply``), then runs Gate 1 and draws the close-ups again and
-   gives the before and after as a pair to judge in both orders (``agent.critique.pair``).
+   two operators (``agent.polish.apply``), or the best of its rivals (below), then runs Gate 1,
+   draws the close-ups again and gives the before and after as a pair to judge in both orders
+   (``agent.critique.pair``).
 3. :func:`decide` keeps the step only when no Gate 1 check that passed now fails and both orders
    pick the after (``agent.critique.resolve``); otherwise the file goes back to the checkpoint.
    A kept step becomes the new base and an implicit label (``agent.gate.record_implicit``,
@@ -21,6 +22,21 @@ measurably helps.
    packet of it. After a step not kept the part is as it was, so the next try answers the same
    packet again, and its critique replaces the earlier try's ``G3`` rows (``agent.critique.submit``):
    the labels hold the last critique of each version, ``loop_steps`` every try's.
+
+**Rivals.** Where several operators compete to fix a flaw (``router.rivals``) and the result can be
+measured (``agent.evidence.score``: a lumpy or melted part's unevenness, a drifted one's silhouette
+against the concept), the step applies each alone to the base, drops those that fail, regress Gate
+1 or measure no better than the base, and takes the best of the rest to the pair. Those dropped are
+spent; the runners-up stay for the next try. When none is better, or nothing can be measured, the
+router's next operators are applied as they come.
+
+**No flaw named.** A critic that names no flaw may have found the part sound or may have missed
+it, so what can be measured without a critic (``agent.evidence.measure``) is put beside the answers,
+for the surface, the silhouette and the material apart. Where the two disagree, or an answer is a
+flawed asset's, the step gives a second packet of the same part, twice the size and with close-ups
+of where it measures worst (``reason`` ``look again: ...``; no try is spent). If that names no flaw
+either, the loop ends ``inconclusive``, not ``clean``. The step's ``verdict`` says of each domain
+whether it is ``verified``, rests on the critic alone, or is open.
 
 Every try is logged in ``loop_steps``. A try whose operator raises is rolled back at once and
 counted, and only the attempt that raised is spent: the operators applied before it were rolled
@@ -37,7 +53,8 @@ The loop ends, and its checkpoint is dropped, when:
 
 - it has made ``max_tries`` tries (``done``), or every attempt at the critic's flaw has been
   tried (``exhausted``): its asset then waits in triage as ``cap_hit``;
-- the critic names no flaw (``clean``);
+- the critic names no flaw (``clean``), or names none though a measurement or its own answers say
+  there is one (``inconclusive``: its asset waits in triage as ``borderline``);
 - it is abandoned (:func:`abandon`, which restores the base, unless a paid regeneration waits
   to be judged: that stays in the scene). A step waiting for :func:`decide` is then logged, not
   kept, and counted; so it is when a loop whose checkpoint is gone is dropped.
@@ -83,6 +100,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
+from . import evidence
 from ._numbers import shown, whole
 from ._result import returns
 from .checkpoint import drop as _drop
@@ -131,10 +149,18 @@ TRIES: tuple[int, int] = (3, 5)
 _SAME_SIZE = 0.02
 
 _PACKET_KEYS = ("sheet", "questions", "schema", "parts", "asset_id", "packet", "skipped")
+_RIVAL_KEYS = ("attempt", "score", "reason")
 _PAIR_KEYS = ("a", "b", "question", "packets", "path")
-_STEP_KEYS = ("applied", "pair", "gates", "regenerate", "done", "reason")
-#: The statuses that queue the loop's asset in triage as ``cap_hit``.
-_TRIAGED = frozenset({"done", "exhausted"})
+_STEP_KEYS = ("applied", "pair", "gates", "regenerate", "done", "reason", "rivals", "packet", "verdict")
+#: The statuses that queue the loop's asset in triage, and as what.
+_TRIAGED = {"done": "cap_hit", "exhausted": "cap_hit", "inconclusive": "borderline"}
+#: How much better than the base a repair must measure: this share of the base's unevenness, or this
+#: much more silhouette IoU; less is within what the measures vary by.
+_LESS_UNEVEN, _MORE_ALIKE = 0.1, 0.002
+#: The most pixels per panel of a second look.
+_CLOSER = 1024
+#: :func:`step`'s result, to be filled in.
+_NOTHING: dict[str, Any] = dict.fromkeys(_STEP_KEYS)
 
 
 @dataclass
@@ -167,6 +193,8 @@ class _Loop:
     pending: dict[str, Any] | None = None  # a step waiting for decide
     regenerating: bool = False
     asked: dict[str, Any] | None = None  # the flaw and logged step that asked for the regeneration
+    evidence: dict[str, Any] = field(default_factory=dict[str, Any])  # what the base measures
+    looked: str | None = None  # the version a second look was asked for
 
 
 _LOOPS: dict[str, _Loop] = {}
@@ -283,14 +311,21 @@ def _close_ups(state: _Loop, name: str) -> str:
     return str(drawn["filepath"])
 
 
-def _packet(state: _Loop, versions: int) -> dict[str, Any]:
-    """The critique packet of the part as it is, the loop's version ``versions``. Lookdev renders
+def _measure(state: _Loop, gates: Mapping[str, Any]) -> dict[str, Any]:
+    """What the part as it is measures (``agent.evidence``), ``gates`` its Gate 1 result."""
+    return dict(evidence.measure(_holder(state), state.part, kind=state.kind, gates=gates))
+
+
+def _packet(state: _Loop, versions: int, *, closer: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The critique packet of the part as it is, the loop's version ``versions``; ``closer`` (what it
+    measures): a second look, twice the size, with close-ups of where it is worst. Lookdev renders
     show the first base only: the loop cannot render Unreal again after each step."""
     first = versions == 0 and state.tries == 0
+    size = state.size if closer is None else min(_CLOSER, 2 * state.size)
     made = _packet_of(_live(state), part=state.part, concept=state.picture,
                       lookdev=state.lookdev if first else None,
-                      out_dir=str(state.out / f"packet_{versions}_{state.tries}"), size=state.size,
-                      asset_id=state.asset)
+                      out_dir=str(state.out / f"packet_{versions}_{state.tries}{'' if closer is None else '_closer'}"),
+                      size=size, asset_id=state.asset, focus=[] if closer is None else closer["regions"])
     return {key: made[key] for key in _PACKET_KEYS}
 
 
@@ -351,11 +386,11 @@ def _direction(state: _Loop, defect: str) -> str | None:
 
 
 def _write(state: _Loop, *, tries: int | None = None, paid: int | None = None, status: str | None = None,
-           triage: bool = False, step: Mapping[str, Any] | None = None,
+           triage: str | None = None, step: Mapping[str, Any] | None = None,
            implicit: Sequence[tuple[str, str, str | None]] = ()) -> None:
     """Bring the loop's row up to date (``tries``, ``paid``, ``status``: the values to write,
     default the loop's), with ``step`` logged (``add_loop_step``'s ``try_number``, ``critique``,
-    ``ops``, ``kept`` and ``reason``), the asset queued in triage as ``cap_hit`` when ``triage``,
+    ``ops``, ``kept`` and ``reason``), the asset queued in triage as ``triage`` when given,
     and the implicit labels ``implicit`` (``agent.gate.record_implicit``'s ``asset_id``,
     ``event`` and ``pair``), in one transaction. The caller changes the loop's state after: a
     failed write leaves it as it was."""
@@ -368,8 +403,8 @@ def _write(state: _Loop, *, tries: int | None = None, paid: int | None = None, s
                                            kept=step["kept"], reason=step["reason"])
         agent_labels.update_loop(conn, state.id, tries=count, paid=state.paid if paid is None else paid,
                                  status=state.status if status is None else status)
-        if triage:
-            _ = agent_labels.enqueue(conn, state.asset, "cap_hit")
+        if triage is not None:
+            _ = agent_labels.enqueue(conn, state.asset, triage)
         for asset_id, event, pair in implicit:
             _ = _implicit(conn, asset_id, event, pair=pair)
         _ = conn.execute("COMMIT")
@@ -385,19 +420,20 @@ def _record(state: _Loop, flaw: Mapping[str, Any] | None, ops: Sequence[Mapping[
             reason: str, try_number: int | None = None, tries: int | None = None, paid: int | None = None,
             status: str | None = None, implicit: Sequence[tuple[str, str, str | None]] = ()) -> None:
     """Log a step and bring the loop's row up to date (``tries``, ``paid``, ``status``: the values
-    to write, default the loop's; a status that ends the loop at its tries, ``done``, also queues
-    its asset as ``cap_hit``), with its implicit labels, in one transaction (:func:`_write`)."""
+    to write, default the loop's; one of :data:`_TRIAGED` also queues its asset), with its implicit
+    labels, in one transaction (:func:`_write`)."""
     count = state.tries if tries is None else tries
     step = {"try_number": count if try_number is None else try_number, "critique": None if flaw is None else dict(flaw),
             "ops": [dict(op) for op in ops], "kept": kept, "reason": reason}
-    _write(state, tries=count, paid=paid, status=status, triage=status in _TRIAGED, step=step, implicit=implicit)
+    _write(state, tries=count, paid=paid, status=status, triage=None if status is None else _TRIAGED.get(status),
+           step=step, implicit=implicit)
 
 
 def _end(state: _Loop, status: str, *, written: bool = False) -> None:
-    """Close the loop: record its status and queue its asset as ``cap_hit`` when it ran out
+    """Close the loop: record its status and queue its asset when the status is one of :data:`_TRIAGED`
     (unless ``written``: :func:`_record` wrote both with its step), then drop its checkpoint."""
     if not written:
-        _write(state, status=status, triage=status in _TRIAGED)
+        _write(state, status=status, triage=_TRIAGED.get(status))
     state.status = status
     state.pending = None
     if any(name == state.base for name, _size in _checkpoints()):
@@ -424,7 +460,44 @@ def _abandoned(state: _Loop, reason: str) -> int:
 
 
 def _logged(step: Mapping[str, Any]) -> dict[str, Any]:
-    return {"op": step["op"], "params": step["params"], "attempt": step["attempt"]}
+    return {key: step[key] for key in ("op", "params", "attempt", "measured") if key in step}
+
+
+def _compete(state: _Loop, defect: str, rivals: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Each of ``rivals`` applied alone to the base and measured (module notes), best first, the scene
+    left as the base: ``{"attempt", "score", "base", "reason", "step"}``, ``reason`` None for one
+    that is better than the base, else why it is dropped. Those that measure as good as the best (by
+    less than what counts as better) stand in the router's order. Empty when ``defect`` cannot be
+    measured.
+    """
+    base = evidence.score(_holder(state), state.part, defect, state.gates) if rivals else None
+    if base is None:
+        return []
+    least = _MORE_ALIKE if base > 0.0 else _LESS_UNEVEN * -base
+    found: list[dict[str, Any]] = []
+    for step in rivals:
+        score, reason = None, None
+        try:
+            _ = _apply(_holder(state), step["op"], step["part"], **step["params"])
+            gates = _gate(state)
+            score = evidence.score(_holder(state), state.part, defect, gates)
+            regressed = _regressed(state.gates, gates)
+            if regressed:
+                reason = f"Gate 1 regressed ({', '.join(regressed)})"
+            elif score is None or score <= base + least:
+                reason = "measures no better"
+        except Exception as error:  # noqa: BLE001 (an operator's failure of any kind drops it, as it would a try)
+            reason = f"failed: {type(error).__name__}: {error}"
+        finally:
+            _restore(state.base)
+        found.append({"attempt": str(step["attempt"]), "score": score, "base": base, "reason": reason,
+                      "step": dict(step)})
+    kept = [each for each in found if each["reason"] is None]
+    top = max((float(each["score"]) for each in kept), default=0.0)
+    alike = [each for each in kept if float(each["score"]) >= top - least]
+    rest = sorted((each for each in kept if each not in alike), key=lambda each: -float(each["score"]))
+    return [*alike, *rest, *(each for each in found if each["reason"] is not None)]
 
 
 def _failed(state: _Loop, flaw: Mapping[str, Any], steps: Sequence[Mapping[str, Any]], spent: Sequence[str],
@@ -438,8 +511,27 @@ def _failed(state: _Loop, flaw: Mapping[str, Any], steps: Sequence[Mapping[str, 
     state.tries = tries
     if ending is not None:
         _end(state, ending, written=True)
-    return {"applied": [], "pair": None, "gates": None, "regenerate": None, "done": ending is not None,
-            "reason": reason}
+    return {**_NOTHING, "applied": [], "done": ending is not None, "reason": reason}
+
+
+def _unnamed(state: _Loop, answers: Mapping[str, str]) -> dict[str, Any]:
+    """:func:`step`'s result when the critic names no flaw (module notes): a closer look where the
+    measures or its answers say otherwise, else the loop's end."""
+    verdict = evidence.verdicts(state.evidence, answers)
+    doubts = "; ".join(f"{domain}: {each['why']}" for domain, each in verdict.items()
+                       if each["verdict"] == "inconclusive")
+    number = state.tries + 1
+    if doubts and state.looked != state.version:
+        packet = _packet(state, state.versions, closer=state.evidence)
+        reason = f"look again: {doubts}"
+        _record(state, None, [], kept=False, reason=reason, try_number=number)
+        state.packet, state.looked = packet, state.version
+        return {**_NOTHING, "done": False, "reason": reason, "packet": packet, "verdict": verdict}
+    status = "inconclusive" if doubts else "clean"
+    reason = f"{status}: {doubts}" if doubts else status
+    _record(state, None, [], kept=False, reason=reason, try_number=number, status=status)
+    _end(state, status, written=True)
+    return {**_NOTHING, "done": True, "reason": reason, "verdict": verdict}
 
 
 def _on_part(state: _Loop, answer: object) -> None:
@@ -532,6 +624,7 @@ def begin(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], pa
     _ = _push(state.base, summary=False)
     try:
         state.gates = _gate(state)
+        state.evidence = _measure(state, state.gates)
         state.before = _close_ups(state, "closeups_0")
         state.packet = _packet(state, state.versions)
         conn = agent_labels.connect()
@@ -547,7 +640,7 @@ def begin(objects: bpy.types.Object | str | Sequence[bpy.types.Object | str], pa
 
 
 @returns(*_STEP_KEYS, nested={"pair": _PAIR_KEYS, "gates": ("before", "after", "regressed"),
-                              "regenerate": ("part", "defect")})
+                              "regenerate": ("part", "defect"), "packet": _PACKET_KEYS})
 def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
     """
     One try of loop ``loop`` (module notes) at the flaw ``critique`` names: the critic's answer
@@ -564,8 +657,13 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
         ended) and ``reason`` (why nothing waits for a decision: ``clean``, ``regenerate``,
         ``paid_cap``, ``no_tries_left`` (a regeneration on the last try is not offered),
         ``not_regenerable: <why>`` (nor one for a part ``agent.regen.integrate`` refuses), an
-        operator's failure or the after's failing to be judged (``failed: ...``), or every
-        attempt tried; None when ``pair`` waits).
+        operator's failure or the after's failing to be judged (``failed: ...``), every attempt
+        tried, or, with no flaw named, ``look again: ...`` or ``inconclusive: ...`` (module notes);
+        None when ``pair`` waits), ``rivals`` (the operators that competed, best first, each its
+        ``attempt``, ``score`` and ``reason``: why it was dropped, None for the one applied and
+        its runners-up; None when none did), ``packet`` (after ``look again``: answer it to the
+        next :func:`step`) and ``verdict`` (with no flaw named: ``{domain: {"verdict", "why"}}``,
+        ``agent.evidence.verdicts``).
     :raises TypeError: For an argument of the wrong type.
     :raises ValueError: For an unknown loop, a loop that ended, one waiting for :func:`decide` or
         :func:`take_regeneration`, one of the asset's meshes in Edit mode, or a critique
@@ -586,16 +684,22 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
     _on_part(state, cast(object, critique))
     said = _submit(state.packet["packet"], critique)
     flaws = cast(list[dict[str, Any]], said["critique"])
-    none: dict[str, Any] = {"applied": None, "pair": None, "gates": None, "regenerate": None}
     if not flaws:
-        _record(state, None, [], kept=False, reason="clean", try_number=state.tries + 1, status="clean")
-        _end(state, "clean", written=True)
-        return {**none, "done": True, "reason": "clean"}
+        return _unnamed(state, cast(dict[str, str], said["answers"]))
     flaw = flaws[0]
     defect = str(flaw["defect"])
     tried = state.tried.setdefault(defect, [])
     authored = _authored_normals(state)
-    steps = router.route(flaw, tried=tried, direction=_direction(state, defect), keep_normals=authored)
+    direction = _direction(state, defect)
+    # Both ways of a signed operator compete: which is right is measured, not guessed from the areas.
+    measured = _compete(state, defect, router.rivals(flaw, tried=tried, keep_normals=authored))
+    lost = [str(each["attempt"]) for each in measured if each["reason"] is not None]
+    rivals = [{key: each[key] for key in _RIVAL_KEYS} for each in measured] or None
+    if len(lost) < len(measured):
+        best = measured[0]
+        steps: list[dict[str, Any]] = [{**best["step"], "measured": {"base": best["base"], "score": best["score"], "rivals": rivals}}]
+    else:
+        steps = router.route(flaw, tried=[*tried, *lost], direction=direction, keep_normals=authored)
     if not steps:
         reason = f"exhausted: every attempt at {defect} was tried"
         if authored and any(op in router.SETS_NORMALS for op in router.TABLE[defect]):
@@ -603,7 +707,7 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
                        f"{FACE_NORMALS_GROUP!r})")
         _record(state, flaw, [], kept=False, reason=reason, try_number=state.tries + 1, status="exhausted")
         _end(state, "exhausted", written=True)
-        return {**none, "done": True, "reason": reason}
+        return {**_NOTHING, "done": True, "reason": reason, "rivals": rivals}
     tries = state.tries + 1
     ending = _spent(state, tries)
     if steps[0]["op"] == router.REGENERATE:
@@ -624,7 +728,7 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
         state.tries, state.paid, state.regenerating, state.asked = tries, paid, asked is not None, asked
         if ending is not None:
             _end(state, ending, written=True)
-        return {**none, "regenerate": regenerate, "done": ending is not None, "reason": reason}
+        return {**_NOTHING, "regenerate": regenerate, "done": ending is not None, "reason": reason}
     applied: list[dict[str, Any]] = []
     try:
         for each in steps:
@@ -635,7 +739,7 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
         # Only the attempt that raised is spent. Those applied before it were rolled back unjudged,
         # and one routed after it never ran: both stay to be tried (a melted part's sharpen_creases
         # raises; its bevel is not spent).
-        return _failed(state, flaw, steps, [str(steps[len(applied)]["attempt"])],
+        return _failed(state, flaw, steps, [*lost, str(steps[len(applied)]["attempt"])],
                        f"failed: {type(error).__name__}: {error}")
     try:
         after_gates = _gate(state)
@@ -646,16 +750,16 @@ def step(loop: str, critique: Mapping[str, Any]) -> dict[str, Any]:
     except Exception as error:  # noqa: BLE001 (judging the after failing, of any kind, is a failed try: rolled back, logged)
         _restore(state.base)
         # Every attempt applied is spent: they ran, and a failure that recurs must move the loop on.
-        return _failed(state, flaw, steps, [str(each["attempt"]) for each in steps],
+        return _failed(state, flaw, steps, [*lost, *(str(each["attempt"]) for each in steps)],
                        f"failed: judging the after: {type(error).__name__}: {error}")
     except BaseException:
         _restore(state.base)
         raise
     regressed = _regressed(state.gates, after_gates)
     state.pending = {"flaw": flaw, "steps": [_logged(each) for each in steps], "gates": after_gates,
-                     "after": after, "pair": pair, "regressed": regressed}
+                     "after": after, "pair": pair, "regressed": regressed, "lost": lost}
     gates = {"before": state.gates["passed"], "after": after_gates["passed"], "regressed": regressed}
-    return {"applied": applied, "pair": pair, "gates": gates, "regenerate": None, "done": False, "reason": None}
+    return {**_NOTHING, "applied": applied, "pair": pair, "gates": gates, "done": False, "rivals": rivals}
 
 
 @returns("kept", "reason", "tries", "done", "packet", nested={"packet": _PACKET_KEYS})
@@ -698,13 +802,14 @@ def decide(loop: str, answer_ab: Mapping[str, str], answer_ba: Mapping[str, str]
     regenerated = bool(pending.get("regenerated"))
     tries = state.tries if regenerated else state.tries + 1
     # What can fail comes first: until it has all worked, the step still waits and the loop is as it was.
-    versions, version, packet = state.versions, state.version, state.packet
+    versions, version, packet, measured = state.versions, state.version, state.packet, state.evidence
     implicit: list[tuple[str, str, str | None]] = []
     if kept:
         versions += 1
         version = f"{state.asset}@{state.id}.{versions}"
         if tries < state.max_tries:
             packet = _packet(state, versions)  # the scene holds the after
+            measured = _measure(state, cast(dict[str, Any], pending["gates"]))
         if regenerated:
             implicit.append((state.version, "regenerated", None))
         implicit.append((version, "polish_win", state.version))
@@ -716,11 +821,12 @@ def decide(loop: str, answer_ab: Mapping[str, str], answer_ba: Mapping[str, str]
         _restore(state.base)
     if kept:
         _ = _push(state.base, summary=False)
-        state.versions, state.version, state.packet = versions, version, packet
+        state.versions, state.version, state.packet, state.evidence = versions, version, packet, measured
         state.before, state.gates = str(pending["after"]), cast(dict[str, Any], pending["gates"])
     state.pending = None
     if not regenerated:  # step marked the regeneration tried when it asked for it
-        state.tried.setdefault(str(flaw["defect"]), []).extend(str(each["attempt"]) for each in steps)
+        state.tried.setdefault(str(flaw["defect"]), []).extend(
+            [*cast(list[str], pending["lost"]), *(str(each["attempt"]) for each in steps)])
     state.tries = tries
     if ending is not None:
         _end(state, ending, written=True)
@@ -729,7 +835,7 @@ def decide(loop: str, answer_ab: Mapping[str, str], answer_ba: Mapping[str, str]
 
 
 @returns(*_STEP_KEYS, nested={"pair": _PAIR_KEYS, "gates": ("before", "after", "regressed"),
-                              "regenerate": ("part", "defect")})
+                              "regenerate": ("part", "defect"), "packet": _PACKET_KEYS})
 def take_regeneration(loop: str) -> dict[str, Any]:
     """
     Judge the paid regeneration loop ``loop``'s step asked for, as a step is judged: Gate 1 runs
@@ -760,7 +866,7 @@ def take_regeneration(loop: str) -> dict[str, Any]:
                      "pair": pair, "regressed": regressed, "regenerated": True}
     state.regenerating, state.asked = False, None
     gates = {"before": state.gates["passed"], "after": after_gates["passed"], "regressed": regressed}
-    return {"applied": None, "pair": pair, "gates": gates, "regenerate": None, "done": False, "reason": None}
+    return {**_NOTHING, "pair": pair, "gates": gates, "done": False}
 
 
 @returns("loop", "packet", "checkpoint", "closeups", nested={"packet": _PACKET_KEYS})
@@ -790,8 +896,9 @@ def rebase(loop: str) -> dict[str, Any]:
         raise ValueError(f"loop {state.id!r}: the scene fails Gate 1 checks its base passed ({', '.join(regressed)}); "
                          "a base must not regress: undo the edit, or abandon the loop")
     before = _close_ups(state, f"closeups_{state.tries}_rebased_{versions}")
-    packet = _packet(state, versions)
+    packet, measured = _packet(state, versions), _measure(state, gates)
     _ = _push(state.base, summary=False)
+    state.evidence = measured
     state.versions, state.version = versions, f"{state.asset}@{state.id}.{versions}"
     state.gates, state.before, state.packet = gates, before, packet
     return {"loop": state.id, "packet": state.packet, "checkpoint": state.base, "closeups": state.before}

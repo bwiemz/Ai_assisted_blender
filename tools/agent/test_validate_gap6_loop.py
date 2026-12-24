@@ -24,9 +24,12 @@ import bmesh
 import bpy
 import numpy as np
 import validate_gap6_loop as vloop  # pyright: ignore[reportImplicitRelativeImport] (run beside it: test_bootstrap puts tools/agent on sys.path)
+from agent import critique as rubric
 from agent import gate, parts
 
 AFTER = {"ab": {"winner": "right"}, "ba": {"winner": "left"}}
+#: Each question's answer for a sound part (a waiting critique does not tell its critic).
+PASSING = {question.id: question.passing for question in rubric.RUBRIC}
 
 
 def dome() -> vloop.Target:
@@ -51,8 +54,8 @@ def dome() -> vloop.Target:
 
 
 def critique(item: Mapping[str, Any], *flaw: tuple[str, str, int]) -> dict[str, Any]:
-    """An answer to a waiting critique: every question "yes", and the flaw given, if any."""
-    return {"answers": {q["id"]: "yes" for q in cast(list[dict[str, Any]], item["questions"])},
+    """An answer to a waiting critique: every question as for a sound part, and the flaw given, if any."""
+    return {"answers": {q["id"]: PASSING[q["id"]] for q in cast(list[dict[str, Any]], item["questions"])},
             "critique": [{"part": part, "defect": defect, "severity": severity} for part, defect, severity in flaw]}
 
 
@@ -103,6 +106,37 @@ class ValidateGap6LoopTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "c99"):
             _ = vloop.chosen("c02,c99")
 
+    def test_made_cases(self) -> None:
+        """``made``: every made piece broken every way and once not at all, shuffled; a piece is made
+        once, as fine as asked, of two parts, closed, and the same each time."""
+        found = vloop.cases(made=True)
+        expected = [(asset, defect) for asset in vloop.MADE for defect in (*vloop.DEFECTS, vloop.SOUND)]
+        self.assertEqual(sorted((case.asset, case.defect) for case in found), sorted(expected))
+        self.assertEqual(vloop.chosen("c03", made=True), [found[2]])
+        target = vloop.open_target("RoofEdge", self.out, self.out)
+        self.assertEqual((target.obj, target.part, target.kind), ("RoofEdge", "base", "modular"))
+        obj = bpy.data.objects["RoofEdge"]
+        self.assertEqual(set(parts.names(obj).values()), {"base", "top"})
+        mesh = cast(bpy.types.Mesh, obj.data)
+        size = max(obj.dimensions[:])
+        longest = max((mesh.vertices[a].co - mesh.vertices[b].co).length for a, b in (e.vertices for e in mesh.edges))
+        self.assertLessEqual(longest, 1.01 * vloop._FINE * size)  # pyright: ignore[reportPrivateUsage]
+        made = (self.out / "made" / "RoofEdge.blend").stat().st_mtime_ns
+        self.assertEqual(vloop.open_target("RoofEdge", self.out, self.out), target)
+        self.assertEqual((self.out / "made" / "RoofEdge.blend").stat().st_mtime_ns, made)
+
+    def test_sound_case(self) -> None:
+        """A sound case breaks nothing; found clean, its loop ends clean, and the summary counts it apart
+        from the defects."""
+        first = self.run_case(vloop.SOUND, [])["waiting"]
+        done = self.run_case(vloop.SOUND, [critique(first)])
+        outcome = done["outcome"]
+        self.assertEqual((outcome["loop_status"], outcome["kept"], outcome["changed"]), ("clean", 0, 0.0))
+        summary = vloop.summarize({"c01": done})
+        self.assertEqual(summary["sound"], {"cases": 1, "unchanged": 1, "clean": 1})
+        self.assertEqual(summary["overall"]["cases"], 0)
+        self.assertIn("Sound assets", vloop.report(summary, {"c01": done}))
+
     def test_answers_so_far_in_round_order(self) -> None:
         """Each case's answers come in its rounds' order; a round it was not answered in adds none."""
         def round_of(number: int, ids: list[str], answers: dict[str, Any] | None) -> None:
@@ -141,7 +175,8 @@ class ValidateGap6LoopTest(unittest.TestCase):
 
     def test_case_waits_then_ends_clean(self) -> None:
         """No answer: the case waits on the first packet; a refused answer is asked again, with the
-        refusal; a clean critique ends the loop, and the case is measured."""
+        refusal; a critique that finds the broken part sound is asked again, closer; the same answer
+        then ends the loop, inconclusive and not clean, and the case is measured."""
         first = self.run_case("lumpy", [])
         self.assertEqual(first["state"], "waiting")
         item = first["waiting"]
@@ -152,10 +187,14 @@ class ValidateGap6LoopTest(unittest.TestCase):
         again = self.run_case("lumpy", [off_part])
         self.assertEqual((again["state"], again["waiting"]["kind"]), ("waiting", "critique"))
         self.assertIn("part", again["waiting"]["refused"])
-        done = self.run_case("lumpy", [off_part, critique(item)])
+        closer = self.run_case("lumpy", [off_part, critique(item)])
+        self.assertEqual((closer["state"], closer["waiting"]["kind"]), ("waiting", "critique"))
+        self.assertNotEqual(closer["waiting"]["asked"], item["asked"])
+        done = self.run_case("lumpy", [off_part, critique(item), critique(closer["waiting"])])
         self.assertEqual(done["state"], "done")
         outcome = done["outcome"]
-        self.assertEqual((outcome["loop_status"], outcome["tries"], outcome["refused"]), ("clean", 0, 1))
+        self.assertEqual((outcome["loop_status"], outcome["tries"], outcome["refused"], outcome["looked_again"]),
+                         ("inconclusive", 0, 1, 1))
         self.assertTrue(outcome["visible"])
         self.assertEqual((outcome["residual"], outcome["fixed"], outcome["regressed"]), (1.0, False, []))
         self.assertGreaterEqual(outcome["silhouette_good"], 0.95)
@@ -174,6 +213,7 @@ class ValidateGap6LoopTest(unittest.TestCase):
         self.assertIs(kept["log"][-1]["kept"], True)
         done = self.run_case("lumpy", [flaw, AFTER, critique(first)])
         self.assertEqual((done["outcome"]["tries"], done["outcome"]["kept"]), (1, 1))
+        self.assertTrue(done["outcome"]["named"])
         self.assertIsNotNone(done["outcome"]["residual"])
 
     def test_regeneration_is_counted_not_made(self) -> None:

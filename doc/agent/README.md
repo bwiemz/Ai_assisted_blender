@@ -99,8 +99,9 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `gate` | Gate 1, the hard checks per tier (T1 heroes, T2 set pieces, T3 filler) and kind: manifold, normals, scale, UV overlap, texel spread, size, triangles, the hero's topology, and the silhouette against a concept, per view and region |
 | `critique` | Gate 3: labelled rubric packets a vision critic answers, checked and recorded as advisory, and A/B judgements shown in both orders |
 | `defects` | Deliberate defects (lumpy, melted edges, proportion drift, inconsistent back, plastic) on one part, for measuring what each gate catches |
+| `evidence` | What can be measured of a part's quality without a critic: how uneven its surface is and where, its outline against a concept, a plastic-looking material; and how far a critic's answers and those measures bear each other out |
 | `polish` | Bounded operators that fix one part (shape, surface and topology, material), undone when they fail or touch another part, and the router from a critique's flaw to them |
-| `loop` | The refinement loop: critique a part, polish it, and keep the step only when Gate 1 holds and an A/B judgement in both orders prefers it |
+| `loop` | The refinement loop: critique a part, polish it with the repair that measures best of several, and keep the step only when Gate 1 holds and an A/B judgement in both orders prefers it |
 | `hero` | The hero character core: a CC0 base (MPFB2's body, a Human Base Meshes head), a rigged and skinned base character, 50-100 shape-key sliders, a fit to a concept, and dressing |
 | `regen` | Part regeneration: a concept crop for one paid image-to-3D call, and its result integrated in the part's place |
 
@@ -574,13 +575,21 @@ The loop polishes one part (an `agent.parts` part) of an asset at a time:
 
 1. `agent_loop_begin` checkpoints the file, runs Gate 1, and returns the part's close-ups and a
    critique packet framed on it.
-2. Answer the packet, naming at most one flaw, and pass the answer to `agent_loop_step`. The
-   defect router picks one or two polish operators for the flaw and applies them, and Gate 1 runs
-   again. The step returns the before and after as a pair, shown in both orders.
+2. Answer the packet, naming at most one flaw, and pass the answer to `agent_loop_step`. For lumps,
+   melted edges and wrong proportions, several repairs are each tried alone and measured, and the
+   best that breaks no Gate 1 check is applied. For the other flaws, or when no repair measures
+   better, the defect router picks one or two polish operators. Gate 1 runs again, and the step
+   returns the before and after as a pair, shown in both orders.
 3. Judge both images and call `agent_loop_decide`. The step is kept only when no Gate 1 check
    regressed and both orders pick the after; otherwise the part goes back to how it was. Repeat
    until the critique names no flaw or the tries run out (3 to 5); the asset then goes to triage.
-4. When a step answers `regenerate`, local polish cannot fix the part. `agent.regen.request`
+4. When the critique names no flaw but the part measures badly, the step answers `look again` with
+   a second packet: the same part, larger, with close-ups of where it measures worst. Answer it to
+   the next `agent_loop_step`. If that names no flaw either, the loop ends `inconclusive`, not
+   `clean`, and the asset goes to triage. The step's `verdict` says of the surface, the silhouette
+   and the material apart whether each is `verified` (critic and measure agree), rests on the
+   critic alone, or is open.
+5. When a step answers `regenerate`, local polish cannot fix the part. `agent.regen.request`
    crops the concept to the part. Reserve the call with `agent_spend_reserve` (tier 1, the hero,
    the part and `loop`), make it, download the result and record it with `agent_spend_result`.
    Then take it in with `agent.regen.integrate`, and judge it with

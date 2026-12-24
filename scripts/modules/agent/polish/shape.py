@@ -48,6 +48,7 @@ from mathutils.kdtree import KDTree
 from .._nearest import Surface
 from ._core import Operator, Param, Region, register
 from ._masks import mean_curvature
+from ._sides import components, ranges
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -222,37 +223,15 @@ def _edge_faces(region: Region) -> tuple[Ints, Ints, Ints]:
     return edges[two], faces[two], faces[two + 1]
 
 
-def _components(count: int, links: Ints) -> Ints:
-    """Each of ``count`` items' connected component through ``links`` (pairs), numbered from 0."""
-    label = np.arange(count, dtype=np.int64)
-    while True:  # each item takes the least label it is linked to, until none changes
-        held = label.copy()
-        np.minimum.at(label, links[:, 0], label[links[:, 1]])
-        np.minimum.at(label, links[:, 1], label[links[:, 0]])
-        label = label[label]
-        if np.array_equal(label, held):
-            break
-    return np.unique(label, return_inverse=True)[1].astype(np.int64)
-
-
 def _flat_sides(region: Region, flat: Bools, normal: Floats) -> Ints:
     """Each flat face's side (faces joined across edges with normals within the flat limit), else -1."""
     _edges, first, second = _edge_faces(region)
     near = np.einsum("ij,ij->i", normal[first], normal[second]) >= math.cos(math.radians(_FLAT_DEGREES))
     joined = flat[first] & flat[second] & near
-    label = _components(len(flat), np.stack([first[joined], second[joined]], axis=1))
+    label = components(len(flat), np.stack([first[joined], second[joined]], axis=1))
     found = np.full(len(flat), -1, dtype=np.int64)
     found[flat] = np.unique(label[flat], return_inverse=True)[1]
     return found
-
-
-def _ranges(starts: Ints, counts: Ints) -> Ints:
-    """The indices ``start .. start + count - 1`` of each (start, count), one after another."""
-    total = int(counts.sum())
-    if not total:
-        return np.zeros(0, dtype=np.int64)
-    shift = np.repeat(starts - np.r_[0, np.cumsum(counts)[:-1]], counts)
-    return (shift + np.arange(total, dtype=np.int64)).astype(np.int64)
 
 
 def _onto(point: Floats, normals: Floats, offsets: Floats) -> Floats:
@@ -314,7 +293,7 @@ def _sharpen_creases(obj: bpy.types.Object, region: Region, params: Mapping[str,
     where[local] = np.arange(len(local))
     links = where[region.part_edges]
     in_band = band[local]
-    stretch = _components(len(local), links[in_band[links[:, 0]] & in_band[links[:, 1]]])
+    stretch = components(len(local), links[in_band[links[:, 0]] & in_band[links[:, 1]]])
     member = pairs[np.lexsort((pairs[:, 0], where[pairs[:, 1]]))]  # (side, vertex) by local vertex, then side
     member_start = np.searchsorted(where[member[:, 1]], np.arange(len(local) + 1))
     bordering: list[Ints] = [np.zeros((0, 2), dtype=np.int64)]
@@ -322,13 +301,13 @@ def _sharpen_creases(obj: bpy.types.Object, region: Region, params: Mapping[str,
         crossing = in_band[inside] & ~in_band[outside]
         out, held = outside[crossing], stretch[inside[crossing]]
         counts = member_start[out + 1] - member_start[out]
-        bordering.append(np.stack([np.repeat(held, counts), member[_ranges(member_start[out], counts), 0]], axis=1))
+        bordering.append(np.stack([np.repeat(held, counts), member[ranges(member_start[out], counts), 0]], axis=1))
     borders = np.unique(np.concatenate(bordering), axis=0)  # (stretch, side), by stretch then side
     border_start = np.searchsorted(borders[:, 0], np.arange(int(stretch.max()) + 2))
     spacing = float(np.linalg.norm(co[local[links[:, 0]]] - co[local[links[:, 1]]], axis=1).mean())
     movers = np.flatnonzero(in_band & region.movable[local])
     counts = border_start[stretch[movers] + 1] - border_start[stretch[movers]]
-    near_sides = borders[_ranges(border_start[stretch[movers]], counts), 1]
+    near_sides = borders[ranges(border_start[stretch[movers]], counts), 1]
     gap = np.abs(np.einsum("ij,ij->i", co[local[np.repeat(movers, counts)]], planes[near_sides]) - offsets[near_sides])
     first = np.r_[0, np.cumsum(counts)].astype(np.int64)
     opposite = math.cos(math.radians(_OPPOSITE))

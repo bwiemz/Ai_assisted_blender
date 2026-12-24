@@ -1017,7 +1017,7 @@ def multiview(
 
 #: The keys a ``sheet`` panel may have.
 PANEL_KEYS = ("objects", "view", "mode", "label", "armature", "pose", "shape_keys", "frame", "wire", "attribute",
-              "uv_map", "light", "image", "matcap", "part")
+              "uv_map", "light", "image", "matcap", "part", "bounds")
 #: Expression sheets show at most this many shape keys.
 _MAX_EXPRESSIONS = 24
 _LABEL_COLOR = (0.95, 0.95, 0.95, 1.0)
@@ -1194,7 +1194,8 @@ def sheet(panels: Sequence[Mapping[str, Any]], *, columns: int | None = None, si
     - ``shape_keys``: ``{name: value}`` on the panel's objects;
     - ``frame``: the scene frame;
     - ``wire`` (default False), ``attribute``, ``uv_map``, ``light`` and ``matcap``, as for ``multiview``;
-    - ``part``: an ``agent.parts`` part's name: the panel is framed on that part's faces (a close-up).
+    - ``part``: an ``agent.parts`` part's name: the panel is framed on that part's faces (a close-up);
+    - ``bounds``, instead of ``part``: ``(centre, radius)`` (world space): the panel is framed on that sphere.
 
     Pose, shape keys and frame are applied for their panel only and put back exactly afterwards.
 
@@ -1244,7 +1245,10 @@ def _render_panels(panels: Sequence[Mapping[str, Any]], cell_size: int, framing:
         view = _check_view(panel.get("view", "front"), what)
         mode = _check_name("mode", panel.get("mode", "CLAY"), MODES, what)
         label = str(panel.get("label", f"{view} {mode}"))
-        close_up = _part_bounds(objs, panel["part"]) if "part" in panel else None
+        if "part" in panel and "bounds" in panel:
+            raise ValueError(f"{what}: give part or bounds to frame it on, not both")
+        close_up = _part_bounds(objs, panel["part"]) if "part" in panel else \
+            _sphere(panel["bounds"], what) if "bounds" in panel else None
         with _panel_state(panel, objs, what):
             pixels, _skipped = _render(objs, view, mode, size=cell_size, wire=bool(panel.get("wire", False)),
                                        attribute=panel.get("attribute"), uv_map=panel.get("uv_map"),
@@ -1646,6 +1650,19 @@ def _shade_parts(buffer: GBuffer, numbers: Sequence[Mapping[int, int]], size: in
             row, col = _tag_spot(top == each)
             cell = _tag(cell, str(each), row, col, size_px)
     return np.round(np.clip(cell, 0.0, 1.0) * 255.0).astype(np.uint8)[::-1].copy()
+
+
+def _sphere(value: object, what: str) -> tuple[Vector, float]:
+    """A panel's ``bounds``, checked."""
+    try:
+        centre, radius = cast("tuple[Sequence[float], float]", value)
+        x, y, z = (float(v) for v in centre)
+        size = float(radius)
+    except (TypeError, ValueError):
+        raise TypeError(f"{what}: bounds must be ((x, y, z), radius), not {shown(value)}") from None
+    if not all(math.isfinite(v) for v in (x, y, z, size)) or size <= 0.0:
+        raise ValueError(f"{what}: bounds must be finite with a radius above 0, not {shown(value)}")
+    return Vector((x, y, z)), size
 
 
 def _part_bounds(objs: Sequence[bpy.types.Object], part: object) -> tuple[Vector, float]:

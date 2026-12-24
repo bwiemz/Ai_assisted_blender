@@ -13,11 +13,15 @@ spent against the caps.
 Usage::
 
     blender -b --factory-startup --python-exit-code 1 --python tools/agent/validate_gap6_loop.py -- \\
-        <assets_dir> <out_dir> [--max-tries 3] [--size 192] [--cases c02,c07]
+        <assets_dir>|made <out_dir> [--max-tries 3] [--size 192] [--cases c02,c07]
 
 ``assets_dir`` holds ``validate_gap6``'s asset files (its ``<out>/assets``, after its import,
 parts and gate steps): opened, never saved. The kit piece (``agent.kit``'s ``WALL_DOOR``) is
 made here, once, as ``<out_dir>/kit/Kit.blend``.
+
+``made`` in place of ``assets_dir`` needs no asset files: the cases are the pieces of :data:`MADE`,
+which this toolkit makes, as dense as a generated model, each broken every way of :data:`DEFECTS`
+and once not at all (:data:`SOUND`: what the loop does to an asset with nothing wrong).
 
 Each case is one asset broken one way (``agent.defects.inject`` at :data:`STRENGTH`, seed 0, on
 the part ``validate_gap6.inject_target`` picks) and one loop (``agent.loop``) on that part, with
@@ -75,10 +79,11 @@ import validate_gap5 as gap5  # pyright: ignore[reportImplicitRelativeImport]
 Skipped = gap5.Skipped
 
 import agent_labels
+import bmesh
 import bpy
 import numpy as np
 import validate_gap6 as gap6  # pyright: ignore[reportImplicitRelativeImport]
-from agent import critique, defects, gate, kit, loop, parts, snapshot
+from agent import create, critique, defects, gate, kit, loop, parts, snapshot
 from agent.texture._png import write_png
 
 #: The kit piece's asset name, kind, tier and description.
@@ -89,6 +94,24 @@ KIT_TIER, KIT_KIND, KIT_TEXT = "T3", "modular", "a modular castle wall piece wit
 ASSETS: tuple[str, ...] = ("House_A", "WallSegment", "AncientOak", "SupplyCrates", gap6.BLOCK, KIT)
 #: The defects every asset is given: those the router's bounded operators address.
 DEFECTS: tuple[str, ...] = ("lumpy", "melted_edges", "proportion_drift")
+#: A case nothing is broken in: the loop should find nothing, and change nothing.
+SOUND = "sound"
+#: ``made`` in place of the assets' folder, and the pieces it stands for: ``agent.kit``'s and
+#: ``agent.create``'s, by what makes them.
+MADE_HERE = "made"
+MADE: dict[str, tuple[str, dict[str, str]]] = {
+    "CornerIn": ("KIT", {"kind": "CORNER_IN"}),
+    "WallHalf": ("KIT", {"kind": "WALL_HALF"}),
+    "RoofEdge": ("KIT", {"kind": "ROOF_EDGE"}),
+    "ArchOgee": ("ARCH", {"kind": "OGEE"}),
+    "ArchPointed": ("ARCH", {"kind": "POINTED"}),
+    "StairsSpiral": ("STAIRS", {"kind": "SPIRAL"}),
+}
+#: The longest edge of a made piece, over its size, and the most faces it is cut into: about an
+#: image-to-3D model's.
+_FINE, _MOST_FACES = 0.012, 60_000
+#: The share of a made piece's height that is its part ``base``; the rest is ``top``.
+_BASE = 0.6
 #: The assets also given ``inconsistent_back``, which routes to the loop's one paid regeneration.
 REGENERATED: tuple[str, ...] = ("SupplyCrates", KIT)
 STRENGTH = 1.0
@@ -134,20 +157,20 @@ class Target:
     part: str
 
 
-def cases() -> list[Case]:
-    """Every case, numbered in a fixed shuffled order (module notes)."""
-    pairs = [(asset, defect) for asset in ASSETS for defect in DEFECTS]
-    pairs += [(asset, "inconsistent_back") for asset in REGENERATED]
+def cases(*, made: bool = False) -> list[Case]:
+    """Every case, numbered in a fixed shuffled order (module notes); ``made``: those of :data:`MADE`."""
+    pairs = [(asset, defect) for asset in (MADE if made else ASSETS) for defect in DEFECTS]
+    pairs += [(asset, SOUND) for asset in MADE] if made else [(asset, "inconsistent_back") for asset in REGENERATED]
     order = random.Random(_SHUFFLE).sample(pairs, len(pairs))  # a fixed shuffle: the same ids every run
     return [Case(f"c{n:02d}", asset, defect) for n, (asset, defect) in enumerate(order, 1)]
 
 
-def chosen(ids: str | None) -> list[Case]:
+def chosen(ids: str | None, *, made: bool = False) -> list[Case]:
     """The cases ``ids`` names (comma-separated, as ``--cases`` takes them), in id order; None: every case.
 
     :raises ValueError: For an id no case has.
     """
-    every = cases()
+    every = cases(made=made)
     if ids is None:
         return every
     wanted = {part.strip() for part in ids.split(",") if part.strip()}
@@ -254,6 +277,62 @@ def _kit_file(out: Path) -> Path:
     return path
 
 
+def _cut_fine(mesh: bpy.types.Mesh) -> None:
+    """Weld ``mesh`` and cut its faces into triangles no edge of which is longer than :data:`_FINE` of
+    its size, the shape as it was."""
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        _ = bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=1e-5)
+        co = np.array([vert.co[:] for vert in bm.verts])
+        size = float((co.max(axis=0) - co.min(axis=0)).max())
+        for longest in (0.12, 0.06, 0.03, _FINE):  # by halves, so the triangles stay near equal
+            for _cut in range(4):
+                _ = bmesh.ops.triangulate(bm, faces=[face for face in bm.faces if len(face.verts) > 4])
+                edges = [edge for edge in bm.edges if edge.calc_length() > longest * size]
+                if not edges or len(bm.faces) > _MOST_FACES:
+                    break
+                _ = bmesh.ops.subdivide_edges(bm, edges=edges, cuts=1, use_grid_fill=True)
+        _ = bmesh.ops.triangulate(bm, faces=list(bm.faces))
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    mesh.update()
+
+
+def _made_file(name: str, out: Path) -> Path:
+    """The made piece ``name``'s file, made once: its largest mesh, cut fine, in two parts, tagged as an asset."""
+    path = out / "made" / f"{name}.blend"
+    if path.is_file():
+        return path
+    _ = bpy.ops.wm.read_homefile(use_empty=True)
+    maker, settings = MADE[name]
+    if maker == "KIT":
+        obj = kit.piece(settings["kind"], name=name)
+    else:
+        _ = create.make(maker, settings)
+        obj = max((each for each in bpy.data.objects if each.type == 'MESH'),
+                  key=lambda each: len(cast(bpy.types.Mesh, each.data).polygons))
+        obj.name = name
+        for other in [each for each in bpy.data.objects if each is not obj]:
+            bpy.data.objects.remove(other)
+    mesh = cast(bpy.types.Mesh, obj.data)
+    _cut_fine(mesh)
+    centres = np.zeros(len(mesh.polygons) * 3)
+    mesh.polygons.foreach_get("center", centres)
+    height = centres[2::3]
+    split = height.min() + _BASE * (height.max() - height.min())
+    _ = parts.assign(obj, ["base" if z < split else "top" for z in height])  # two parts: one can drift from the other
+    _ = gate.tag_asset(obj, tier=KIT_TIER, kind=KIT_KIND)
+    scene = bpy.context.scene
+    assert scene is not None
+    scene[gap6.LISTING] = json.dumps([{"name": name, "objects": [obj.name], "tier": KIT_TIER, "kind": KIT_KIND,
+                                       "text": KIT_TEXT}])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ = bpy.ops.wm.save_as_mainfile(filepath=str(path))
+    return path
+
+
 def own_part(meshes: Sequence[bpy.types.Object], obj: bpy.types.Object, part: str) -> str:
     """
     ``part`` of ``obj`` under a name no other of ``meshes`` has: when one has it (``parts.auto``
@@ -270,7 +349,8 @@ def own_part(meshes: Sequence[bpy.types.Object], obj: bpy.types.Object, part: st
 
 def open_target(asset: str, assets: Path, out: Path) -> Target:
     """Open ``asset``'s file (the block's: its first building) and say where the case breaks it."""
-    listed = _open(_kit_file(out) if asset == KIT else assets / f"{asset}.blend")
+    path = _made_file(asset, out) if asset in MADE else _kit_file(out) if asset == KIT else assets / f"{asset}.blend"
+    listed = _open(path)
     entry = listed[0]
     where = gap6.inject_target(entry)
     if "part" not in where:
@@ -423,7 +503,8 @@ def run_case(case: Case, target_of: Callable[[], Target], answers: Sequence[obje
     vertices = _part_vertices(obj, target.part)
     good = _measure(objects, obj, target, concept, frame, compare_size)
     try:
-        injected = defects.inject(obj, case.defect, part=target.part, strength=STRENGTH, seed=SEED)
+        injected = ({} if case.defect == SOUND
+                    else defects.inject(obj, case.defect, part=target.part, strength=STRENGTH, seed=SEED))
     except ValueError as error:
         raise Skipped(f"{case.defect} cannot be made on {target.obj}'s {target.part}: {error}") from None
     broken = _measure(objects, obj, target, concept, frame, compare_size)
@@ -469,9 +550,12 @@ def run_case(case: Case, target_of: Callable[[], Target], answers: Sequence[obje
                 entry: dict[str, Any] = {"kind": kind, "answer": answer, "reason": stepped["reason"],
                                          "applied": [a["attempt"] for a in cast(list[dict[str, Any]], stepped["applied"] or [])],
                                          "gates": stepped["gates"], "regenerate": stepped["regenerate"],
+                                         "rivals": stepped["rivals"], "verdict": stepped["verdict"],
                                          "done": stepped["done"]}
                 log.append(entry)
                 done = bool(stepped["done"])
+                if stepped["packet"] is not None:  # the critic named no flaw where one measures: a closer look
+                    packet = cast(Mapping[str, Any], stepped["packet"])
                 if not done and stepped["regenerate"] is not None:
                     regenerations += 1  # counted against the loop's cap, not made (module notes)
                     _ = loop.take_regeneration(loop_id)
@@ -512,6 +596,7 @@ def run_case(case: Case, target_of: Callable[[], Target], answers: Sequence[obje
         "rolled_back": sum(1 for e in log if e.get("kept") is False),
         "failed_ops": sum(1 for e in log if str(e.get("reason") or "").startswith("failed")),
         "refused": sum(1 for e in log if "refused" in e),
+        "looked_again": sum(1 for e in log if str(e.get("reason") or "").startswith("look again")),
         "inconsistent": sum(1 for e in log if "disagree" in str(e.get("reason") or "")),
         "attempts": [attempt for e in log for attempt in cast(list[str], e.get("applied") or [])],
         "regenerations": regenerations, "paid_calls": 0, "credits": 0.0,
@@ -521,10 +606,18 @@ def run_case(case: Case, target_of: Callable[[], Target], answers: Sequence[obje
         "regressed": regressed,
         "regressed_from_good": _regressed(good["gate"], final["gate"]),
         "fixed": bool(pixels["fixed"]) and not regressed,
+        # Whether the first critique, or the closer look it led to, named the seeded defect.
+        "named": case.defect in [str(flaw["defect"]) for e in log[:2 if _looked(log) else 1]
+                                 for flaw in cast(list[dict[str, Any]], cast(dict[str, Any], e["answer"])["critique"])],
         "silhouette_good": min(silhouettes) if silhouettes else None,
         "compare": _compare_sheet(folder / "compare.png", good["pixels"], broken["pixels"], final["pixels"]),
     }
     return record
+
+
+def _looked(log: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether the first critique in ``log`` was answered with a closer look."""
+    return bool(log) and str(log[0].get("reason") or "").startswith("look again")
 
 
 def write_round(out: Path, number: int, items: Sequence[Mapping[str, Any]]) -> Path:
@@ -554,13 +647,17 @@ def write_round(out: Path, number: int, items: Sequence[Mapping[str, Any]]) -> P
 
 
 def summarize(records: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """Per defect and overall: the cases run, those whose defect showed, and those fixed; the tries per part; the spend."""
-    done = [r for r in records.values() if r.get("state") == "done"]
+    """Per defect and overall: the cases run, those whose defect showed, and those fixed; the sound
+    assets left as they were; the tries per part; the spend."""
+    ended = [r for r in records.values() if r.get("state") == "done"]
+    sound = [r for r in ended if r["defect"] == SOUND]
+    done = [r for r in ended if r["defect"] != SOUND]
 
     def shares(chosen: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         visible = [r for r in chosen if r["outcome"]["visible"]]
         fixed = [r for r in visible if r["outcome"]["fixed"]]
-        return {"cases": len(chosen), "visible": len(visible), "fixed": len(fixed),
+        return {"cases": len(chosen), "named": sum(1 for r in chosen if r["outcome"]["named"]),
+                "visible": len(visible), "fixed": len(fixed),
                 "share": round(len(fixed) / len(visible), 3) if visible else None,
                 "regressed": sum(1 for r in chosen if r["outcome"]["regressed"])}
 
@@ -571,6 +668,8 @@ def summarize(records: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
     return {
         "by_defect": {d: shares([r for r in done if r["defect"] == d]) for d in (*DEFECTS, "inconsistent_back")},
         "overall": shares(done),
+        "sound": {"cases": len(sound), "unchanged": sum(1 for r in sound if not r["outcome"]["kept"]),
+                  "clean": sum(1 for r in sound if r["outcome"]["loop_status"] == "clean")},
         "tries": {"per_part": {str(r["id"]): int(r["outcome"]["tries"]) for r in done},
                   "mean": round(sum(tries) / len(tries), 2) if tries else None, "most": max(tries, default=None)},
         "statuses": dict(sorted(statuses.items())),
@@ -587,10 +686,12 @@ def report(summary: Mapping[str, Any], records: Mapping[str, Mapping[str, Any]])
     lines = ["# Gap list 6 Phase B: the refinement loop on seeded defects", "",
              (f"A defect is fixed when at most {FIXED:.0%} of its render change is left and no Gate 1 check that "
               "passed on the broken copy fails on the final one."), "",
-             "| defect | cases | visible | fixed | share | with a regression |", "|---|---|---|---|---|---|"]
+             "| defect | cases | named | visible | fixed | share | with a regression |", "|---|---|---|---|---|---|---|"]
     by_defect = cast(Mapping[str, Mapping[str, Any]], summary["by_defect"])
     for name, row in [*by_defect.items(), ("overall", cast(Mapping[str, Any], summary["overall"]))]:
-        lines.append(f"| {name} | {row['cases']} | {row['visible']} | {row['fixed']} | {row['share']} | {row['regressed']} |")
+        lines.append(f"| {name} | {row['cases']} | {row['named']} | {row['visible']} | {row['fixed']} | {row['share']} | "
+                     f"{row['regressed']} |")
+    lines += ["", f"Sound assets: {summary['sound']}."] if summary["sound"]["cases"] else []
     lines += ["", (f"Tries per part: mean {summary['tries']['mean']}, most {summary['tries']['most']}; "
                    f"statuses {summary['statuses']}."), "",
               f"Spend: {summary['spend']}.", "",
@@ -611,7 +712,7 @@ def report(summary: Mapping[str, Any], records: Mapping[str, Mapping[str, Any]])
 
 def _arguments(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="validate_gap6_loop.py", description="Validate gap list 6's refinement loop.")
-    _ = parser.add_argument("assets_dir", type=Path, help="validate_gap6's <out>/assets")
+    _ = parser.add_argument("assets_dir", type=Path, help=f"validate_gap6's <out>/assets, or {MADE_HERE}")
     _ = parser.add_argument("out_dir", type=Path)
     _ = parser.add_argument("--max-tries", type=int, default=MAX_TRIES)
     _ = parser.add_argument("--size", type=int, default=SIZE)
@@ -634,7 +735,7 @@ def main(argv: Sequence[str]) -> int:
     labels = run_dir / "labels"
     os.environ["BLENDER_AGENT_LABELS"] = str(labels)
     os.environ.setdefault("AGENT_CHECK_RESULTS", "1")
-    all_cases = chosen(cast(str | None, args.cases))
+    all_cases = chosen(cast(str | None, args.cases), made=str(args.assets_dir) == MADE_HERE)
     _ = (out / "key.json").write_text(json.dumps([asdict(case) for case in all_cases], indent=1), encoding="utf-8")
     rec = gap5.Recorder(run_dir)
     started = time.perf_counter()
