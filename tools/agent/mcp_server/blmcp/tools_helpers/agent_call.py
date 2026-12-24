@@ -35,6 +35,7 @@ _FUNCTIONS = frozenset((
     "encoder_panels",
     "film_strip",
     "find_space",
+    "furnish",
     "generate_cancel",
     "generate_load",
     "generate_start",
@@ -47,6 +48,7 @@ _FUNCTIONS = frozenset((
     "landscape_lock",
     "landscape_regenerate",
     "library_search",
+    "light",
     "look",
     "loop_abandon",
     "loop_begin",
@@ -68,8 +70,10 @@ _FUNCTIONS = frozenset((
     "render",
     "rna_schema",
     "scene_map",
+    "shots",
     "snapshot",
     "style_check",
+    "take_shot",
     "toon_snapshot",
 ))
 

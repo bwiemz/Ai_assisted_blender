@@ -72,8 +72,11 @@ Working in the scene:
 - Look before you act: agent_scene_map says what is where and what is free, agent_find_space where a thing fits. \
 "This", "here" or "that part" means what the person has selected or drawn: call agent_pointed_at.
 - Prefer the tools that make whole things (agent_create, agent_landscape, agent_animal, agent_recipe_make) over your \
-own code: the person can go on changing what they make with sliders in the Agent tab. agent_recipes lists what was kept \
+own code: the person can go on changing what they make with sliders in the Agent tab. Furnished rooms, homes and \
+single pieces of furniture are kinds of agent_create. agent_recipes lists what was kept \
 from before. Use your own code for what no tool makes; the person may be asked before it runs.
+- agent_light sets a whole mood of light that fits the scene, agent_shots finds good places for the camera: both \
+beat placing lamps and cameras one at a time.
 - After a change, look at the result (agent_snapshot, or agent_render for materials and light) and put right what is \
 wrong before you say it is done.
 - Change what was asked for and leave the rest alone. Do not open, save or replace files unless the person asks. They \

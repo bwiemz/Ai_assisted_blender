@@ -66,6 +66,8 @@ class Thing:
     :ivar slow: Takes seconds, so sliders should not make it again as they move.
     :ivar fixed: Made once: its settings cannot be changed after.
     :ivar undoes: It restores the file itself when it fails.
+    :ivar named: The setting it is called by when it is given no name.
+    :ivar loose: Its objects go in the active collection, not one of their own.
     """
 
     label: str
@@ -79,6 +81,8 @@ class Thing:
     slow: bool = False
     fixed: bool = False
     undoes: bool = False
+    named: str = ""
+    loose: bool = False
 
 
 #: The custom property a thing remembers its kind and settings in, as JSON.
@@ -125,6 +129,9 @@ def thing_of(obj: bpy.types.Object | None) -> bpy.types.Object | None:
 
 
 _SEED = Setting("seed", "Seed", 0, 0, 2**31 - 1, note="Another number, another one of the kind")
+_ROOM_SETTINGS = (
+    Setting("lamps", "Lamps Lit", True, note="Lamps are real lights"),
+    Setting("see_in", "See In", True, note="Walls and ceiling that cannot be seen from outside"))
 # The builders' own lists, written out so as not to load them (``test_create`` holds them equal).
 _STYLES = ("VICTORIAN", "MODERN", "EAST_ASIAN", "GOTHIC", "INDUSTRIAL", "COTTAGE")
 _LAYOUTS = ("GRID", "CROOKED", "RADIAL", "ORGANIC")
@@ -133,6 +140,17 @@ _TREES = ("OAK", "BIRCH", "PINE", "SAKURA", "ACACIA", "PALM", "JUNGLE_TREE", "AU
           "DEAD_TREE")
 _PLANTS = (*_TREES, "BUSH", "DRY_BUSH", "FERN", "GRASS", "DRY_GRASS", "REED", "FLOWERS", "CACTUS", "MUSHROOM", "CRYSTAL")
 _ANIMALS = ("DOG", "CAT", "HORSE", "COW", "DEER", "BEAR")
+_ROOMS = ("LIVING_ROOM", "BEDROOM", "KITCHEN", "DINING_ROOM", "BATHROOM", "STUDY", "TAVERN", "LIBRARY", "CLASSROOM",
+          "SHOP", "HALL")
+_FURNISHINGS = ("MODERN", "CLASSIC", "RUSTIC", "INDUSTRIAL")
+_PIECES = ("CHAIR", "ARMCHAIR", "SOFA", "STOOL", "BAR_STOOL", "BENCH", "DESK_CHAIR", "TABLE", "ROUND_TABLE",
+           "COFFEE_TABLE", "BEDSIDE_TABLE", "DESK", "BAR", "BED", "BOOKCASE", "WARDROBE", "DRESSER", "SIDEBOARD",
+           "WALL_SHELF", "CHEST", "BARREL", "CRATE", "COUNTER", "WALL_CUPBOARD", "FRIDGE", "COOKER", "HOOD",
+           "TOILET", "WASHBASIN", "BATH", "SHOWER", "TOWEL_RAIL", "FLOOR_LAMP", "TABLE_LAMP", "HANGING_LAMP",
+           "CHANDELIER", "WALL_LAMP", "CANDLES", "FIREPLACE", "RUG", "PICTURE", "MIRROR", "CURTAINS", "PLANT",
+           "CLOCK", "BLACKBOARD", "BOOKS", "OPEN_BOOK", "PAPERS", "PLACE_SETTING", "MUG", "BOTTLES", "FRUIT_BOWL",
+           "VASE", "TELEVISION", "COMPUTER", "KETTLE", "POT", "BREAD_BOARD", "TOWELS", "SOAP", "SCHOOL_DESK",
+           "SHOP_SHELVES", "SHOP_COUNTER")
 _FABRICS = ("cotton", "denim", "silk", "chiffon", "leather", "wool", "knit")
 
 
@@ -156,6 +174,41 @@ def _town(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.
                 gap=values["gap"], setback=values["setback"], variety=values["variety"],
                 tree=None if values["tree"] == "NONE" else values["tree"], greenery=values["greenery"],
                 lamps=values["lamps"], seed=values["seed"], name=name)
+
+
+def _usual(value: float, least: float) -> float | None:
+    """A size, or None for a kind's usual one."""
+    return max(value, least) if value > 0.0 else None
+
+
+def _room(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Collection:
+    from .interior import make_room
+
+    made = make_room(values["kind"], values["style"], width=_usual(values["width"], 1.6),
+                     depth=_usual(values["depth"], 1.6), height=_usual(values["height"], 2.2),
+                     windows=values["windows"], things=values["things"], lamps=values["lamps"],
+                     see_in=values["see_in"], doors_open=values["doors_open"], seed=values["seed"], name=name)
+    bpy.context.collection.children.link(made)
+    return made
+
+
+def _home(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Collection:
+    from .interior import make_home
+
+    made = make_home(values["style"], width=values["width"], depth=values["depth"], height=values["height"],
+                     bedrooms=values["bedrooms"], dining=values["dining"], study=values["study"],
+                     things=values["things"], lamps=values["lamps"], see_in=values["see_in"],
+                     doors_open=values["doors_open"], seed=values["seed"], name=name)
+    bpy.context.collection.children.link(made)
+    return made
+
+
+def _furniture(values: Values, name: str, _on: bpy.types.Object | None) -> bpy.types.Collection:
+    from .interior import make_furniture
+
+    made = make_furniture(values["kind"], values["style"], lamps=values["lamps"], seed=values["seed"], name=name)
+    bpy.context.collection.children.link(made)
+    return made
 
 
 def _footprint(shape: str, x: float, y: float) -> list[tuple[float, float]]:
@@ -415,6 +468,29 @@ THINGS: dict[str, Thing] = {
         Setting("floors", "Floors", 3, 1, 100, 20),
         Setting("roof", "Roof", "HIP", choices=_ROOFS, note="A mansard needs a rectangle"), _SEED),
         _building),
+    "ROOM": Thing("Furnished Room", "A kitchen, tavern, bedroom and more, with its furniture and lamps", 'HOME', (
+        Setting("kind", "Room", "LIVING_ROOM", choices=_ROOMS),
+        Setting("style", "Style", "AUTO", choices=("AUTO", *_FURNISHINGS), note="Automatic is what suits the room"),
+        Setting("width", "Width", 0.0, 0.0, 40.0, 14.0, metres=True, note="Inside; 0 is the usual size of such a room"),
+        Setting("depth", "Depth", 0.0, 0.0, 40.0, 14.0, metres=True, note="Inside; 0 is the usual size of such a room"),
+        Setting("height", "Height", 0.0, 0.0, 12.0, 5.0, metres=True, note="To the ceiling; 0 is the usual height"),
+        Setting("windows", "Windows", 2, 0, 40, 8, note="As many of them as the walls have room for"),
+        Setting("things", "Things Lying About", 1.0, 0.0, 2.0), *_ROOM_SETTINGS,
+        Setting("doors_open", "Door Open", 0.0, 0.0, 170.0, 110.0, note="Degrees"), _SEED), _room, named="kind"),
+    "HOME": Thing("Furnished Home", "Living room, kitchen, bedrooms and bathroom round a hall", 'HOME', (
+        Setting("style", "Style", "MODERN", choices=_FURNISHINGS),
+        Setting("width", "Width", 12.0, 6.0, 60.0, 24.0, metres=True, note="Outside; more rooms need more of it"),
+        Setting("depth", "Depth", 9.5, 6.9, 40.0, 16.0, metres=True, note="Outside"),
+        Setting("height", "Height", 2.6, 2.3, 6.0, 4.0, metres=True, note="To the ceiling"),
+        Setting("bedrooms", "Bedrooms", 2, 1, 8, 5, note="More than three bring a second bathroom"),
+        Setting("dining", "Dining Room", False), Setting("study", "Study", False),
+        Setting("things", "Things Lying About", 1.0, 0.0, 2.0), *_ROOM_SETTINGS,
+        Setting("doors_open", "Doors Open", 45.0, 0.0, 170.0, 110.0, note="Degrees"), _SEED), _home, slow=True),
+    "FURNITURE": Thing("Furniture", "A sofa, a bed, a stove, a candle: one piece", 'ASSET_MANAGER', (
+        Setting("kind", "Piece", "ARMCHAIR", choices=_PIECES),
+        Setting("style", "Style", "MODERN", choices=_FURNISHINGS),
+        Setting("lamps", "Lamps Lit", True, note="Lamps are real lights"), _SEED), _furniture, named="kind",
+                       loose=True),
     "ROOF": Thing("Roof", "A roof to put on walls of your own", 'TRIA_UP', (
         Setting("kind", "Kind", "GABLE", choices=("GABLE", "HIP", "MANSARD", "PAGODA")),
         Setting("width", "Width", 8.0, 1.0, 200.0, 40.0, metres=True),

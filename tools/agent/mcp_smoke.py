@@ -299,7 +299,8 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_generate_cancel", "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
                      "agent_landscape_regenerate", "agent_landscape_lock", "agent_landscape_layer",
                      "agent_animal", "agent_film_strip", "agent_scene_map",
-                     "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at"):
+                     "agent_find_space", "agent_recipes", "agent_recipe_save", "agent_recipe_make", "agent_pointed_at",
+                     "agent_furnish", "agent_light", "agent_shots", "agent_take_shot"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -400,6 +401,30 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      f"agent_create makes a rock and changes it (got {json.dumps(rock)[:300]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nbpy.data.objects.remove(bpy.data.objects['Smoke Rock'])\nresult = {}")}))
+        moods = json_of(await session.call_tool("agent_light", {}))
+        checks.check("HORROR" in moods.get("moods", {}) and moods.get("current") is None,
+                     f"agent_light lists the moods (got {json.dumps(moods)[:200]})")
+        sheet = await session.call_tool("agent_shots", {"subject": "Cube", "count": 2})
+        found = {} if sheet.isError else json.loads(text_of(sheet))
+        checks.check(any(isinstance(c, ImageContent) for c in sheet.content) and len(found.get("shots", [])) == 2,
+                     f"agent_shots shows two angles of the cube (got {text_of(sheet)[:300]})")
+        taken = json_of(await session.call_tool("agent_take_shot", {"shot": 1}))
+        lit = await session.call_tool("agent_light", {"mood": "PRODUCT", "subject": "Cube"})
+        done = {} if lit.isError else json.loads(text_of(lit))
+        checks.check(bool(taken.get("camera")) and done.get("mood") == "PRODUCT"
+                     and any(isinstance(c, ImageContent) for c in lit.content),
+                     f"agent_light lights the shot that was taken (got {text_of(lit)[:300]})")
+        cleared = json_of(await session.call_tool("agent_light", {"mood": "NONE"}))
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            "import bpy\nfrom agent import building\nbuilding.floor_plan([(20, 0), (29, 0), (29, 7), (20, 7)], rooms=3, "
+            "name='Smoke Plan')\nresult = {}")}))
+        rooms = json_of(await session.call_tool("agent_furnish", {"plan": "Smoke Plan"}))
+        checks.check(cleared.get("cleared") is True and len(rooms.get("rooms", [])) == 3 and bool(rooms.get("things")),
+                     f"agent_furnish furnishes a floor plan (got {json.dumps(rooms)[:300]})")
+        _ = json_of(await session.call_tool("execute_blender_code", {"code": (
+            f"import bpy\nmade = bpy.data.collections[{rooms.get('collection')!r}]\n"
+            "bpy.data.batch_remove([*made.all_objects, made, bpy.data.objects['Smoke Plan'], "
+            f"bpy.data.objects[{taken.get('camera')!r}]])\nresult = {{}}")}))
         plan = await session.call_tool("agent_scene_map", {"size": 400})
         where = {} if plan.isError else json.loads(text_of(plan))
         cube = next((item for item in where.get("items", []) if item["name"] == "Cube"), {})

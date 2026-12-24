@@ -36,6 +36,10 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``terrain``     heightfields, hydraulic/thermal erosion, terrain masks, engine heightmaps, scattering
 - ``landscape``   whole landscapes in a call: rivers, waterfalls, lakes, caves, biomes with their plants; any
                   of them alone
+- ``interior``    furnished rooms and homes: a kitchen, a tavern, a house of rooms, one piece of furniture; or
+                  furniture for the walls there are
+- ``lighting``    a scene lit in a mood, fitted to it: golden hour, horror, a product shot; and back again
+- ``shots``       good camera angles of whatever the scene is, with pictures to choose from
 - ``pointing``    what the person at Blender means by "this": their selection, their viewpoint and what
                   they circled or drew an arrow to
 - ``create``      what the Create panel makes: towns, buildings, trees, characters, hair, clothes and more
@@ -161,6 +165,9 @@ if TYPE_CHECKING:
     from . import job as job
     from . import kit as kit
     from . import landscape as landscape
+    from . import interior as interior
+    from . import lighting as lighting
+    from . import shots as shots
     from . import library as library
     from . import lipsync as lipsync
     from . import loop as loop
@@ -264,6 +271,9 @@ SUBMODULES: tuple[str, ...] = (
     "cinematic",
     "variants",
     "landscape",
+    "interior",
+    "lighting",
+    "shots",
     "create",
     "pointing",
     "rocks",
