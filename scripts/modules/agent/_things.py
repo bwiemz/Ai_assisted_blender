@@ -126,7 +126,7 @@ def thing_of(obj: bpy.types.Object | None) -> bpy.types.Object | None:
 
 _SEED = Setting("seed", "Seed", 0, 0, 2**31 - 1, note="Another number, another one of the kind")
 # The builders' own lists, written out so as not to load them (``test_create`` holds them equal).
-_STYLES = ("VICTORIAN", "MODERN", "EAST_ASIAN", "GOTHIC", "INDUSTRIAL")
+_STYLES = ("VICTORIAN", "MODERN", "EAST_ASIAN", "GOTHIC", "INDUSTRIAL", "COTTAGE")
 _LAYOUTS = ("GRID", "CROOKED", "RADIAL", "ORGANIC")
 _ROOFS = ("FLAT", "GABLE", "HIP", "MANSARD")
 _TREES = ("OAK", "BIRCH", "PINE", "SAKURA", "ACACIA", "PALM", "JUNGLE_TREE", "AUTUMN_OAK", "AUTUMN_BIRCH", "SNOWY_PINE",

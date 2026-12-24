@@ -59,6 +59,7 @@ __all__ = (
     "image_framing",
     "landscape_build",
     "landscape_cave",
+    "landscape_change",
     "library_search",
     "look",
     "loop_abandon",
@@ -720,6 +721,15 @@ def landscape_build(kind: str, options: Mapping[str, Any]) -> dict[str, Any]:
     from . import landscape  # here, as it loads the plants and rocks too
 
     return dict(landscape.build(kind, **options))
+
+
+def landscape_change(name: str | None, settings: Mapping[str, Any], discard_edits: bool, frame: int | None) -> dict[str, Any]:
+    """``agent.landscape.change``; with no ``settings``, what the landscape was built from."""
+    from . import landscape
+
+    if not settings:
+        return dict(landscape.settings_of(name))
+    return dict(landscape.change(name, discard_edits=discard_edits, frame=frame, **settings))
 
 
 def landscape_cave(under: str | None, options: Mapping[str, Any]) -> dict[str, Any]:

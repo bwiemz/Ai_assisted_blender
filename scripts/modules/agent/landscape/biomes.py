@@ -180,6 +180,7 @@ CLIMATES: dict[str, tuple[float, float]] = {
 _SMALL = 1.25
 _SAND: Colour = (0.52, 0.42, 0.27)
 _PEBBLES: Colour = (0.14, 0.13, 0.11)
+_SOIL: Colour = (0.17, 0.13, 0.085)
 _SNOW: Colour = (0.78, 0.82, 0.88)
 
 
@@ -251,6 +252,7 @@ def cover(
     regions: Mapping[str, npt.ArrayLike] | None = None,
     table: Mapping[str, Biome] | None = None,
     talus: npt.ArrayLike | None = None,
+    worn: npt.ArrayLike | None = None,
     seed: int = 0,
 ) -> Cover:
     """
@@ -267,6 +269,7 @@ def cover(
     :param regions: Where a biome lies whatever the climate says: a grid of 0 to 1 by name.
     :param table: Biomes by name, in place of ``BIOMES``.
     :param talus: Where loose rock has slid to (``terrain.masks``' ``talus``).
+    :param worn: Where feet and wheels have trodden the ground bare, 0 to 1 (``roads.Ways.worn``).
     :param seed: Random seed, for the edges and the patches.
     :raises ValueError: For an unknown climate or biome, or a grid of another shape.
     """
@@ -325,7 +328,12 @@ def cover(
     layers = _layers(hf, waters, held, warmth, steep, talus, side, start)
     if named is not None and not {"SNOW", "TUNDRA", "TAIGA"} & set(held):
         layers["SNOW"][:] = 0.0  # only the biomes asked for, and those know no snow
-    colour = _colours(hf, waters, held, known, layers, start)
+    bare = None if worn is None else np.clip(np.asarray(worn, dtype=np.float32), 0.0, 1.0)
+    if bare is not None:
+        if bare.shape != shape:
+            raise ValueError(f"worn has shape {bare.shape}, not the field's {shape}")
+        layers["ROCK"] *= 1.0 - bare
+    colour = _colours(hf, waters, held, known, layers, bare, start)
     return Cover(held, layers, warmth, damp, colour, {name: known[name] for name in held})
 
 
@@ -363,7 +371,7 @@ def _layers(hf: Heightfield, waters: Waters | None, held: dict[str, F32], warmth
 
 
 def _colours(hf: Heightfield, waters: Waters | None, held: dict[str, F32], known: Mapping[str, Biome],
-             layers: dict[str, F32], seed: int) -> F32:
+             layers: dict[str, F32], worn: F32 | None, seed: int) -> F32:
     """The ground's colour everywhere."""
     shape = hf.data.shape
     side = max(shape)
@@ -395,6 +403,8 @@ def _colours(hf: Heightfield, waters: Waters | None, held: dict[str, F32], known
     dry = sum((held.get(name, np.float32(0.0)) for name in ("DESERT", "SAVANNA", "BADLANDS")), np.zeros(shape, np.float32))
     shore = over(shore, _SAND, np.asarray(dry, dtype=np.float32))
     out = over(out, shore, layers["SAND"])
+    if worn is not None:
+        out = over(out, _SOIL, 0.85 * worn)
     out = over(out, _SNOW, layers["SNOW"])
     out *= (0.8 + 0.4 * grain)[..., None]
     if waters is not None:
@@ -405,12 +415,13 @@ def _colours(hf: Heightfield, waters: Waters | None, held: dict[str, F32], known
 @dataclass(frozen=True, eq=False)
 class Planting:
     """One kind's places: N x 3 ``points`` on the ground, each ``heights`` metres tall, with the
-    ground's ``normals``."""
+    ground's ``normals`` and the ``warmth`` there."""
 
     kind: str
     points: Floats
     heights: Floats
     normals: Floats
+    warmth: Floats
 
 
 def plant(
@@ -498,7 +509,7 @@ def plant(
         normals = np.column_stack((-_bilinear(grad_x, column, row),
                                    -_bilinear(grad_y, column, row), np.ones(len(spots))))
         normals /= np.linalg.norm(normals, axis=1, keepdims=True)
-        made.append(Planting(kind, spots, np.concatenate(heights), normals))
+        made.append(Planting(kind, spots, np.concatenate(heights), normals, _bilinear(land.temperature, column, row)))
     return made
 
 

@@ -17,6 +17,7 @@ import numpy.typing as npt
 from ..terrain import Heightfield, _fbm, _smoothstep, to_mesh  # pyright: ignore[reportPrivateUsage]
 from ._make import Nodes, material, set_attribute
 from .biomes import Cover
+from .seasons import WARMTH, snowed, weather
 
 __all__ = (
     "COLOUR",
@@ -96,13 +97,27 @@ def grain(nodes: Nodes, place: Any, rock: Any) -> tuple[Any, Any]:
 
 def ground_material(name: str = "Ground") -> bpy.types.Material:
     """Ground in the colours of the mesh's ``ground_colour``, broken up by finer grain than its
-    vertices hold; where it is rock (the colour's alpha) rough and bedded."""
+    vertices hold; where it is rock (the colour's alpha) rough and bedded. It turns with the
+    season (``seasons``)."""
     made, nodes, shader = material(name, (0.12, 0.13, 0.06), 0.95)
     place = nodes.add("ShaderNodeTexCoord").outputs["Object"]
     colour = nodes.add("ShaderNodeAttribute", attribute_name=COLOUR)
     factor, height = grain(nodes, place, colour.outputs["Alpha"])
     links = nodes.tree.links
-    _ = links.new(nodes.vector('SCALE', colour.outputs["Color"], scale=factor), shader.inputs["Base Color"])
+    patches = nodes.noise(place, 0.09, 6.0, Roughness=0.62)
+    now = weather(nodes, chance=patches)
+    # What grows on it dries in autumn and comes back greener than it was; rock and sand do not.
+    channels = nodes.add("ShaderNodeSeparateColor", {"Color": colour.outputs["Color"]}).outputs
+    grown = nodes.ramp(nodes.math('SUBTRACT', channels["Green"], nodes.math('MULTIPLY', channels["Red"], 0.72)), 0.0, 0.03)
+    bare = colour.outputs["Color"]
+    tinted = nodes.mix(nodes.math('MULTIPLY', now["Dry"], 0.8), bare,
+                       nodes.mix(1.0, bare, (2.1, 1.12, 0.95, 1.0), 'MULTIPLY'))
+    tinted = nodes.mix(now["Fresh"], tinted, nodes.mix(1.0, bare, (0.95, 1.45, 0.8, 1.0), 'MULTIPLY'))
+    tinted = nodes.mix(grown, bare, tinted)
+    worn = nodes.vector('SCALE', tinted, scale=factor)
+    lying = nodes.math('MULTIPLY', now["Snow"], nodes.ramp(nodes.math('ADD', patches, nodes.math('MULTIPLY', now["Snow"], 0.6)),
+                                                           0.45, 0.75))
+    _ = links.new(snowed(nodes, worn, lying, low=0.62, high=0.8), shader.inputs["Base Color"])
     _ = links.new(nodes.add("ShaderNodeBump", {"Height": height, "Distance": 1.0, "Strength": 0.7}).outputs[0],
                   shader.inputs["Normal"])
     shader.inputs["Specular IOR Level"].default_value = 0.25
@@ -119,6 +134,7 @@ def mesh(hf: Heightfield, land: Cover, collection: bpy.types.Collection, name: s
     data = obj.data
     assert isinstance(data, bpy.types.Mesh)
     set_attribute(data, COLOUR, np.concatenate((land.colour, land.layers["ROCK"][..., None]), axis=2).reshape(-1, 4))
+    set_attribute(data, WARMTH, land.temperature.ravel())
     data.color_attributes.active_color_name = COLOUR
     data.materials.append(ground_material(name))
     return obj

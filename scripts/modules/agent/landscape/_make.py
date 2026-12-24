@@ -19,11 +19,13 @@ import numpy.typing as npt
 from ..parts import stamp
 
 __all__ = (
+    "LANDSCAPE",
     "Nodes",
     "add_object",
     "all_or_nothing",
     "grid_faces",
     "grid_mesh",
+    "keep",
     "make_mesh",
     "material",
     "on_grid",
@@ -33,6 +35,8 @@ __all__ = (
 
 Array = npt.NDArray[Any]
 
+#: The property of a landscape's collection that says what it was built from, and which objects are its own.
+LANDSCAPE = "agent_landscape"
 #: What the package makes, users before what they use.
 _KINDS = ("objects", "collections", "meshes", "curves", "lights", "materials", "node_groups", "images", "worlds")
 
@@ -257,3 +261,9 @@ def material(name: str, color: Sequence[float], roughness: float = 0.9) -> tuple
     output = nodes.add("ShaderNodeOutputMaterial", {"Surface": shader.outputs[0]})
     output.location = (2900.0, 0.0)
     return made, nodes, shader
+
+
+def keep(home: bpy.types.Collection, *objects: object) -> None:
+    """Count objects added to a landscape's collection as its own: ``remove`` takes them with it."""
+    record = home[LANDSCAPE]
+    record["objects"] = [*record["objects"], *(obj.name for obj in objects if isinstance(obj, bpy.types.Object))]

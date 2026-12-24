@@ -9,8 +9,10 @@
 
 from __future__ import annotations
 
-import math
+import inspect
+import json
 import time
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +24,7 @@ import numpy.typing as npt
 
 from .._numbers import number, shown, whole
 from .._result import returns
+from ..schema import suggest
 from ..terrain import (
     KINDS,
     Heightfield,
@@ -33,40 +36,54 @@ from ..terrain import (
     export_points,
     generate,
 )
-from ._make import Nodes, all_or_nothing, made_since, on_grid
+from ._make import LANDSCAPE, all_or_nothing, made_since, on_grid
 from .biomes import Biome, Cover, Planting, cover, plant
 from .caves import dig
 from .ground import crags as cragged
 from .ground import mesh as ground_mesh
+from .painted import Map, finish, images, sketch
+from .painted import read as read_map
 from .plants import drop_unused, place
 from .rivers import SEA, Waters, carve
+from .roads import Ways, settle
+from .roads import build as build_ways
+from .seasons import month_of, now
+from .sky import HOUR, daylight
+from .sky import RECORD as SUN
+from .sky import make as make_sky
+from .sky import read as read_sun
+from .sky import season as set_season
 from .water import build as build_water
 
 __all__ = (
     "DETAIL",
     "Land",
     "build",
+    "change",
     "export",
     "make_land",
     "read",
     "remove",
+    "sculpted",
+    "settings_of",
 )
 
 #: Cells a side at each level of detail.
 DETAIL = {"LOW": 257, "MEDIUM": 513, "HIGH": 1025, "ULTRA": 2049}
-#: The property of a landscape's collection: what ``build`` returned and what it made.
-RECORD = "agent_landscape"
+#: The properties of a landscape's collection that hold the images of the map it was painted on.
+MAPS = ("agent_map_land", "agent_map_cover")
 _AT_SEA = ("ISLANDS", "COAST")
 
 
 @dataclass(frozen=True, eq=False)
 class Land:
-    """A landscape as grids, before anything of it is in the file: its field with the waters cut in,
-    the waters, and the biomes on it."""
+    """A landscape as grids, before anything of it is in the file: its field with the waters and roads
+    cut in, the waters, the biomes on it, and its roads and villages."""
 
     hf: Heightfield
     waters: Waters
     cover: Cover
+    ways: Ways
 
 
 def make_land(
@@ -85,7 +102,11 @@ def make_land(
     biomes: Sequence[str] | None = None,
     regions: Mapping[str, npt.ArrayLike] | None = None,
     table: Mapping[str, Biome] | None = None,
+    villages: int = 0,
+    houses: int = 14,
+    roads: int = 0,
     field: Heightfield | None = None,
+    painted: object = None,
     seed: int = 0,
 ) -> Land:
     """
@@ -98,11 +119,20 @@ def make_land(
 
     The other settings are ``build``'s.
     """
+    if painted is not None and field is not None:
+        raise ValueError("give a painted map or a field, not both")
+    drawn, plan = Map(np.zeros((1, 1), np.uint8), np.zeros((1, 1), np.uint8)), None
     start = whole(seed, "seed", low=0)
     worn = number(erosion, "erosion", low=0.0, high=3.0)
     broken = number(crags, "crags", low=0.0, high=3.0)
     sea = None if sea_level is None else number(sea_level, "sea_level")
-    if field is None:
+    if painted is not None:
+        drawn = read_map(painted, size)
+        plan = sketch(drawn, size=size, cells=cells, relief=relief, seed=start)
+        hf = plan.hf
+        if plan.sea is not None and sea is None:
+            sea = 0.0
+    elif field is None:
         shape = str(kind).upper()
         if shape not in KINDS:
             raise ValueError(f"unknown kind {kind!r} (kinds: {', '.join(KINDS)})")
@@ -128,13 +158,26 @@ def make_land(
         laid = maps["talus"]
         talus = np.clip(laid / max(float(np.percentile(laid, 99)), 0.05 * hf.cell_size), 0.0, 1.0).astype(np.float32)
     hf = cragged(hf, broken, start)
-    hf, waters = carve(hf, rivers=rivers, lakes=lakes, waterfalls=waterfalls, sea_level=sea, seed=start)
-    land = cover(hf, waters, climate=climate, biomes=biomes, regions=regions, table=table, talus=talus, seed=start)
-    return Land(hf, waters, land)
+    if plan is None:
+        hf, waters = carve(hf, rivers=rivers, lakes=lakes, waterfalls=waterfalls, sea_level=sea, seed=start)
+        hf, ways = settle(hf, waters, villages=villages, roads=roads, houses=houses, seed=start)
+    else:  # what is painted, in place of what the land itself would have
+        if drawn.has("SEA", "LAKE", "RIVER"):
+            rivers = lakes = 0
+        if drawn.has("ROAD", "VILLAGE"):
+            villages = roads = 0
+        hf, waters = carve(finish(hf, plan), rivers=rivers, lakes=lakes, waterfalls=waterfalls, sea_level=sea,
+                           courses=plan.rivers, into=plan.into, basins=plan.lakes, seed=start)
+        hf, ways = settle(hf, waters, villages=villages, roads=roads, houses=houses,
+                          places=plan.places or None, courses=plan.roads, seed=start)
+        regions = {**plan.regions, **(regions or {})}
+    land = cover(hf, waters, climate=climate, biomes=biomes, regions=regions, table=table, talus=talus, worn=ways.worn,
+                 seed=start)
+    return Land(hf, waters, land, ways)
 
 
 @returns("name", "collection", "terrain", "objects", "kind", "size", "cells", "relief", "sea_level", "biomes", "rivers",
-         "lakes", "waterfalls", "caves", "plants", "files", "notes", "seconds",
+         "lakes", "waterfalls", "caves", "villages", "roads", "plants", "files", "notes", "seconds",
          nested={"biomes": ("*",), "plants": ("*",), "files": ("*",)})
 def build(
     kind: str = "ALPINE",
@@ -156,8 +199,15 @@ def build(
     cave_size: float | None = None,
     density: float = 1.0,
     most_plants: int = 60_000,
+    villages: int = 0,
+    houses: int = 14,
+    roads: int = 0,
+    house_style: str = "COTTAGE",
     field: Heightfield | None = None,
+    painted: object = None,
     sky: bool = False,
+    hour: float | None = None,
+    season: str | float | None = None,
     seed: int = 0,
     name: str = "Landscape",
     replace: bool = False,
@@ -191,8 +241,21 @@ def build(
     :param cave_size: How far each reaches, metres; by default 60, or an eighth of ``size`` if less.
     :param density: Times the biomes' own number of plants, 0 (none) to 10.
     :param most_plants: The most plants: over it the small ones are thinned first.
+    :param villages: How many villages at most (0 to 40), where the land is level and near water, roads
+        between them (``roads.settle``).
+    :param houses: How many houses a village has at most (0 to 200).
+    :param roads: How many roads lead out to the edge of the land (0 to 12); with no village, 1 runs
+        from edge to edge.
+    :param house_style: The houses' style, one of ``building.STYLES``.
     :param field: A heightfield of your own in place of ``kind``, ``size``, ``detail`` and ``relief``.
-    :param sky: Give the scene a sun and a new world with a sky.
+    :param painted: A map of the land (``painted``), in place of ``kind``: what is where, as shapes (``[{"what":
+        "MOUNTAINS", "at": (-100, 120), "radius": 90}, {"what": "RIVER", "path": [...]}, ...]``), a picture,
+        or images painted in Blender. Painted rivers, lakes, villages and roads take the place of the numbers
+        of them. The landscape keeps the map, to paint on and build again.
+    :param sky: Give the scene a sun and a new world with a sky (``sky.daylight``).
+    :param hour: The sun's hour, 0 to 24; giving it also gives a ``sky``.
+    :param season: SPRING, SUMMER, AUTUMN, WINTER or a month (1 to 12) to set the file's landscapes to
+        (``season``); by default it stays as it is, at first summer.
     :param seed: Another number, another land.
     :param name: The name of its collection, and what its objects' names begin with.
     :param replace: Take away the landscape of that name an earlier call made, once the new one is
@@ -204,6 +267,12 @@ def build(
         place for.
     :raises ValueError: For a setting out of range. On an error nothing is made.
     """
+    settings: dict[str, Any] = {
+        "kind": kind, "size": size, "detail": detail, "relief": relief, "erosion": erosion, "crags": crags, "rivers": rivers,
+        "lakes": lakes, "waterfalls": waterfalls, "sea_level": sea_level, "climate": climate, "biomes": biomes,
+        "caves": caves, "cave_size": cave_size, "density": density, "most_plants": most_plants, "villages": villages,
+        "houses": houses, "roads": roads, "house_style": house_style, "seed": seed}
+    missing = [key for key, value in (("regions", regions), ("table", table), ("field", field)) if value is not None]
     began = time.perf_counter()
     level = str(detail).upper()
     if level not in DETAIL:
@@ -216,15 +285,21 @@ def build(
     most = whole(most_plants, "most_plants", low=0, high=5_000_000)
     if export_dir is not None and engine not in ("UE5", "UNITY", "RAW16"):
         raise ValueError(f"engine must be UE5, UNITY or RAW16, not {engine!r}")
+    style = _style(house_style)
+    month = None if season is None else month_of(season)
+    at = HOUR if hour is None else number(hour, "hour", low=0.0, high=24.0)
+    lit = sky or hour is not None
     scene = bpy.context.scene
     if scene is None:
         raise RuntimeError("there is no scene to build in")
+    drawn = None if painted is None else read_map(painted, size)
     land = make_land(kind, size=size, cells=DETAIL[level], relief=relief, erosion=erosion, crags=crags, rivers=rivers,
                      lakes=lakes, waterfalls=waterfalls, sea_level=sea_level, climate=climate, biomes=biomes,
-                     regions=regions, table=table, field=field, seed=seed)
+                     regions=regions, table=table, villages=villages, houses=houses, roads=roads, field=field,
+                     painted=drawn, seed=seed)
     hf, waters = land.hf, land.waters
     across = max(hf.extent)
-    notes = _wanting(rivers, lakes, waterfalls, waters)
+    notes = _wanting(rivers, lakes, waterfalls, villages, land) if drawn is None else []
     files: dict[str, str] = {}
     with all_or_nothing() as before:
         home = bpy.data.collections.new(name)
@@ -232,34 +307,41 @@ def build(
         terrain = ground_mesh(hf, land.cover, home, f"{name} Terrain")
         terrain["agent_field"] = {"width": hf.width, "height": hf.height, "cell_size": hf.cell_size}
         dug, mouths = _dig(terrain, land, holes, min(60.0, across / 8.0) if deep is None else deep, seed, name, home, notes)
-        planted = plant(hf, land.cover, waters, density=thick, keep_clear=mouths, most=most, seed=seed)
+        planted = plant(hf, land.cover, waters, density=thick, keep_clear=mouths | land.ways.clear, most=most, seed=seed)
         if planted:
             grown = bpy.data.collections.new(f"{name} Plants")
             home.children.link(grown)
             for i, each in enumerate(planted):
                 title = each.kind.title().replace("_", " ")
-                _ = place(f"{name} {title}", each.kind, each.points, each.heights, each.normals, grown, seed + i)
-        _ = build_water(waters, hf, home, name=name, seed=seed)
-        if sky:
-            _sky(scene, home, name)
+                _ = place(f"{name} {title}", each.kind, each.points, each.heights, each.normals, grown, seed + i,
+                          each.warmth)
+        _ = build_water(waters, hf, home, name=name, warmth=land.cover.temperature, seed=seed)
+        _ = build_ways(land.ways, hf, home, name=name, style=style, warmth=land.cover.temperature, seed=seed)
+        if lit:
+            _ = make_sky(scene, home, name)
+        if drawn is not None:
+            _keep_map(home, painted, drawn, name)
         if export_dir is not None:
             files = export(land, export_dir, engine=engine, planted=planted)["files"]
-        made = [obj.name for obj in home.all_objects]
-        home[RECORD] = {"objects": made, "seed": seed}
+        _record(home, terrain, settings, missing)
     if replace:
         fresh = {block.session_uid for block in made_since(before)}
-        for old in [c for c in bpy.data.collections if RECORD in c and _bare(c.name) == name and c.library is None
+        for old in [c for c in bpy.data.collections if LANDSCAPE in c and _bare(c.name) == name and c.library is None
                     and c.session_uid not in fresh]:
             remove(old)
         for block in made_since(before):  # "Landscape Water.001" may now be "Landscape Water"
             if block.name.startswith(name):
                 block.name = _bare(block.name)
-        made = [obj.name for obj in home.all_objects]
-        home[RECORD] = {"objects": made, "seed": seed}
+        _record(home, terrain, settings, missing)
+    if month is not None:
+        _ = set_season(month)
+    if lit:
+        _ = daylight(at)
+    made = [obj.name for obj in home.all_objects]
     low, high = hf.height_range
     return {
         "name": name, "collection": home.name, "terrain": terrain.name, "objects": made,
-        "kind": "FIELD" if field is not None else str(kind).upper(), "size": list(hf.extent), "cells": [hf.width, hf.height],
+        "kind": "FIELD" if field is not None else "PAINTED" if drawn is not None else str(kind).upper(), "size": list(hf.extent), "cells": [hf.width, hf.height],
         "relief": [low, high], "sea_level": waters.sea_level,
         "biomes": {biome: round(share, 4) for biome, share in land.cover.shares().items() if share >= 0.001},
         "rivers": [{"length": r.length, "width": float(r.width.max()), "source": r.course[0].tolist(),
@@ -268,6 +350,9 @@ def build(
                   for lake in waters.lakes],
         "waterfalls": [{"top": list(f.top), "foot": list(f.foot), "drop": f.drop, "width": f.width} for f in waters.falls],
         "caves": dug,
+        "villages": [{"middle": list(v.middle), "radius": v.radius, "houses": len(v.houses)} for v in land.ways.villages],
+        "roads": [{"length": r.length, "width": r.width, "from": r.course[0].tolist(), "to": r.course[-1].tolist(),
+                   "bridges": len(r.bridges)} for r in land.ways.roads],
         "plants": {each.kind: len(each.points) for each in planted},
         "files": files, "notes": notes, "seconds": round(time.perf_counter() - began, 2),
     }
@@ -279,11 +364,23 @@ def _bare(name: str) -> str:
     return stem if dot and tail.isdigit() and len(tail) == 3 else name
 
 
-def _wanting(rivers: int, lakes: int, waterfalls: int, waters: Waters) -> list[str]:
+def _style(name: object) -> str:
+    """A name in ``building.STYLES``."""
+    from ..building import STYLES
+
+    style = str(name).upper()
+    if style not in STYLES:
+        raise ValueError(f"house_style must be one of {', '.join(STYLES)}, not {name!r}{suggest(style, STYLES)}")
+    return style
+
+
+def _wanting(rivers: int, lakes: int, waterfalls: int, villages: int, land: Land) -> list[str]:
     """What was asked for and the land had no place for."""
+    waters = land.waters
     return [f"{len(found)} of {asked} {what}: the land has no place for more; another seed or kind may"
             for what, asked, found in (("rivers", rivers, waters.rivers), ("lakes", lakes, waters.lakes),
-                                       ("waterfalls", waterfalls, waters.falls)) if len(found) < asked]
+                                       ("waterfalls", waterfalls, waters.falls), ("villages", villages, land.ways.villages))
+            if len(found) < asked]
 
 
 def _dig(terrain: bpy.types.Object, land: Land, count: int, reach: float, seed: int, name: str,
@@ -297,6 +394,7 @@ def _dig(terrain: bpy.types.Object, land: Land, count: int, reach: float, seed: 
     # A person can walk in, and the hole is more than a face or two of the terrain.
     half = min(max(2.2, 1.6 * hf.cell_size), 0.12 * reach)
     wet = land.waters.kind > 0
+    wet = wet | land.ways.clear
     avoid = (_near(wet, max(2.0, 4.0 * half / hf.cell_size)) > 0.0) if wet.any() else wet.copy()
     xs = (np.arange(hf.width) - 0.5 * (hf.width - 1)) * hf.cell_size
     ys = (np.arange(hf.height) - 0.5 * (hf.height - 1)) * hf.cell_size
@@ -319,27 +417,130 @@ def _dig(terrain: bpy.types.Object, land: Land, count: int, reach: float, seed: 
     return made, clear
 
 
-def _sky(scene: bpy.types.Scene, home: bpy.types.Collection, name: str) -> None:
-    """A low sun in the south-west and a sky that goes with it."""
-    height, turn = math.radians(34.0), math.radians(215.0)  # above the horizon; clockwise from north
-    lamp: Any = bpy.data.lights.new(f"{name} Sun", 'SUN')
-    lamp.energy = 5.0
-    lamp.color = (1.0, 0.93, 0.82)
-    lamp.angle = math.radians(0.7)
-    sun = bpy.data.objects.new(lamp.name, lamp)
-    sun.rotation_euler = (math.pi / 2.0 - height, 0.0, math.pi - turn)
-    home.objects.link(sun)
-    world = bpy.data.worlds.new(f"{name} Sky")
-    tree = world.node_tree
-    assert tree is not None
-    tree.nodes.clear()
-    nodes = Nodes(tree)
-    up = nodes.add("ShaderNodeSeparateXYZ", {"Vector": nodes.add("ShaderNodeTexCoord").outputs["Generated"]}).outputs[2]
-    color = nodes.mix(nodes.ramp(up, 0.0, 0.42), (0.62, 0.74, 0.86, 1.0), (0.13, 0.3, 0.66, 1.0))
-    color = nodes.mix(nodes.ramp(up, -0.2, 0.0), (0.3, 0.33, 0.33, 1.0), color)
-    shade = nodes.add("ShaderNodeBackground", {"Color": color, "Strength": 1.15})
-    _ = nodes.add("ShaderNodeOutputWorld", {"Surface": shade.outputs[0]})
-    scene.world = world
+def _co(terrain: bpy.types.Object) -> npt.NDArray[np.float32]:
+    mesh = terrain.data
+    assert isinstance(mesh, bpy.types.Mesh)
+    co = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    return co
+
+
+def _record(home: bpy.types.Collection, terrain: bpy.types.Object, settings: Mapping[str, Any], missing: Sequence[str]
+            ) -> None:
+    """Keep in a landscape's collection what it was made of and from, for ``remove`` and ``change``."""
+    home[LANDSCAPE] = {"objects": [obj.name for obj in home.all_objects], "seed": settings["seed"],
+                    "settings": json.dumps(settings, default=list), "missing": list(missing), "terrain": terrain.name,
+                    "shape": zlib.crc32(_co(terrain).tobytes()).to_bytes(4, "big").hex()}
+
+
+def _keep_map(home: bpy.types.Collection, painted: object, drawn: Map, name: str) -> None:
+    """Keep the map a landscape was built from with it: the images it was painted on, or new ones of it."""
+    own = [each for each in painted if isinstance(each, bpy.types.Image) and each.library is None] if isinstance(
+        painted, Sequence) else []
+    pair = own if len(own) == 2 else images(drawn, name=name)
+    for key, image in zip(MAPS, pair, strict=True):
+        if image.is_dirty or not image.packed_file:
+            image.pack()
+        home[key] = image
+
+
+def _landscape(which: str | bpy.types.Collection | bpy.types.Object | None) -> bpy.types.Collection:
+    """The landscape meant: by its collection, its name, an object of it, or the only one there is."""
+    if which is None:
+        there = [c for c in bpy.data.collections if LANDSCAPE in c and c.library is None]
+        if len(there) != 1:
+            raise ValueError("the file has no landscape" if not there else
+                             f"which landscape? The file has {', '.join(repr(c.name) for c in there)}")
+        return there[0]
+    if isinstance(which, str) and which not in bpy.data.collections:
+        which = bpy.data.objects.get(which) or which
+    if isinstance(which, bpy.types.Object):
+        found = next((c for c in bpy.data.collections if LANDSCAPE in c and which.name in c.all_objects), None)
+        if found is None:
+            raise ValueError(f"{which.name!r} is not part of a landscape")
+        return found
+    home = bpy.data.collections.get(which) if isinstance(which, str) else which
+    if home is None or LANDSCAPE not in home:
+        raise ValueError(f"no landscape named {which!r}" if home is None else f"{home.name!r} is not a landscape")
+    return home
+
+
+@returns(dynamic=True)
+def settings_of(landscape: str | bpy.types.Collection | bpy.types.Object | None = None) -> dict[str, Any]:
+    """
+    What a landscape was built from: ``build``'s settings by name, with the file's ``season`` (a month) and,
+    where it has a sun, the ``hour``.
+
+    :param landscape: Its collection, its name or an object of it; by default the only one there is.
+    :raises ValueError: When there is none, or it was built before landscapes kept their settings.
+    """
+    home = _landscape(landscape)
+    raw = home[LANDSCAPE].get("settings")
+    if raw is None:
+        raise ValueError(f"{home.name!r} does not know its settings: it was built by an earlier version")
+    found: dict[str, Any] = json.loads(raw)
+    found["season"] = now()
+    sun = next((obj for obj in home.all_objects if SUN in obj), None)
+    if sun is not None:
+        found["hour"] = read_sun(sun).get("hour", HOUR)
+    return found
+
+
+def sculpted(landscape: str | bpy.types.Collection | bpy.types.Object | None = None) -> bool:
+    """Whether a landscape's terrain has been changed by hand since it was built."""
+    record = _landscape(landscape)[LANDSCAPE]
+    terrain = bpy.data.objects.get(str(record.get("terrain", "")))
+    return (terrain is not None and terrain.type == 'MESH' and "shape" in record
+            and zlib.crc32(_co(terrain).tobytes()).to_bytes(4, "big").hex() != record["shape"])
+
+
+@returns(dynamic=True)
+def change(landscape: str | bpy.types.Collection | bpy.types.Object | None = None, *, discard_edits: bool = False,
+           frame: int | None = None, **settings: Any) -> dict[str, Any]:
+    """
+    Change a landscape: build it again with some of its settings changed, the others as they were, in the
+    place and under the name of the old one. What others put in its collection stays. A ``season`` or an
+    ``hour`` alone changes at once, without building.
+
+    :param landscape: Its collection, its name or an object of it; by default the only one there is.
+    :param discard_edits: Go on even if its terrain was sculpted since it was built, which this undoes.
+    :param frame: Keyframe the ``season`` and the ``hour`` there, for days and years to go by; only with no
+        other setting.
+    :param settings: Any of ``build``'s but ``name`` and ``replace``. What it was given as grids or
+        tables (``regions``, ``table``, ``field``) is not kept with it, so must be given again.
+    :return: What ``build`` returns; for a season or an hour alone ``{"collection", "season", "hour"}``.
+    :raises ValueError: For an unknown setting or one out of range (nothing is changed then), a sculpted
+        terrain, or a grid that must be given again.
+    """
+    home = _landscape(landscape)
+    repaint = "painted" in settings
+    if "painted" not in settings and MAPS[0] in home:
+        settings["painted"] = tuple(home[key] for key in MAPS)
+    known = [key for key in inspect.signature(build).parameters if key not in ("name", "replace")]
+    for key in settings:
+        if key not in known:
+            raise ValueError(f"a landscape has no setting {key!r}{suggest(key, known)}; it has {', '.join(known)}")
+    was = settings_of(home)
+    if set(settings) <= {"season", "hour", "painted"} and set(settings) & {"season", "hour"} and not repaint:
+        if settings.get("season") is not None:
+            _ = set_season(settings["season"], frame=frame)
+        hour = settings.get("hour")
+        if hour is not None:
+            _ = daylight(hour, frame=frame)
+        return {"collection": home.name, "season": now(), "hour": was.get("hour") if hour is None else float(hour)}
+    if frame is not None:
+        raise ValueError("only a season and an hour can be keyframed, without other settings")
+    lost = [key for key in home[LANDSCAPE].get("missing", ()) if key not in settings]
+    if lost:
+        raise ValueError(f"{home.name!r} was built with {' and '.join(lost)}, which it does not keep: "
+                         f"give {'it' if len(lost) == 1 else 'them'} again")
+    if not discard_edits and sculpted(home):
+        raise ValueError(f"the terrain of {home.name!r} was changed by hand since it was built, and building it again would "
+                         "undo that; pass discard_edits=True to go on")
+    if "sky" not in settings and "hour" not in was:
+        was["sky"] = False
+    again: dict[str, Any] = {**was, **settings, "name": _bare(home.name), "replace": True}
+    return build(**again)
 
 
 def remove(landscape: str | bpy.types.Collection) -> int:
@@ -350,10 +551,8 @@ def remove(landscape: str | bpy.types.Collection) -> int:
     :return: How many objects were removed.
     :raises ValueError: For a collection that is not a landscape.
     """
-    home = bpy.data.collections.get(landscape) if isinstance(landscape, str) else landscape
-    if home is None or RECORD not in home:
-        raise ValueError(f"no landscape named {landscape!r}" if home is None else f"{home.name!r} is not a landscape")
-    record = home[RECORD]
+    home = _landscape(landscape)
+    record = home[LANDSCAPE]
     listed = set(record["objects"])
     inside = list(home.all_objects)
     own = [obj for obj in inside if obj.name in listed]
@@ -365,7 +564,9 @@ def remove(landscape: str | bpy.types.Collection) -> int:
             parent.objects.link(obj)
     data = {obj.data for obj in own if obj.data is not None}
     looks = {slot for each in data for slot in getattr(each, "materials", ()) if slot is not None}
+    worlds = {world for obj in own if isinstance(world := obj.get("agent_world"), bpy.types.World)}
     bpy.data.batch_remove([*own, *groups])
+    bpy.data.batch_remove([world for world in worlds if world.users == 0])
     bpy.data.batch_remove([each for each in data if each.users == 0])
     bpy.data.batch_remove([look for look in looks if look.users == 0])
     drop_unused()

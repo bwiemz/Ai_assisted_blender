@@ -292,7 +292,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_loop_decide", "agent_loop_rebase", "agent_loop_take_regeneration",
                      "agent_loop_abandon", "agent_run", "agent_render", "agent_memory", "agent_contact",
                      "agent_generate_3d", "agent_generate_status", "agent_generate_load",
-                     "agent_generate_cancel", "agent_landscape", "agent_cave", "agent_create",
+                     "agent_generate_cancel", "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
                      "agent_pointed_at"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
@@ -352,6 +352,14 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
             "density": 0.3, "name": "Smoke Land"}))
         checks.check(land.get("terrain") == "Smoke Land Terrain" and land.get("biomes") == {"MEADOW": 1.0}
                      and sum(land.get("plants", {}).values()) > 50, f"agent_landscape builds (got {json.dumps(land)[:300]})")
+        winter = json_of(await session.call_tool("agent_landscape_change", {
+            "name": "Smoke Land", "settings": {"season": "WINTER"}}))
+        again = json_of(await session.call_tool("agent_landscape_change", {
+            "name": "Smoke Land", "settings": {"density": 0.0, "map": [{"what": "LAKE", "at": [0, 0], "radius": 40}]}}))
+        known = json_of(await session.call_tool("agent_landscape_change", {"name": "Smoke Land"}))
+        checks.check(winter.get("season") == 1.0 and len(again.get("lakes", [])) == 1 and again.get("plants") == {}
+                     and known.get("biomes") == ["MEADOW"] and known.get("density") == 0.0,
+                     f"agent_landscape_change changes it (got {json.dumps([winter, again, known])[:400]})")
         cave = json_of(await session.call_tool("agent_cave", {"size": 20, "chambers": 2, "tunnel": 1.5}))
         checks.check(len(cave.get("mouths", [])) == 1, f"agent_cave digs (got {json.dumps(cave)[:300]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (

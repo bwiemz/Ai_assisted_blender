@@ -81,7 +81,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `eyes` | Anime eyes: an eye texture (iris, pupil, limbal ring, lid shadow, highlights), eye surfaces that close a head's eye holes, gaze, and highlight cards |
 | `expressions` | Expressions drawn as textures: eye expression cells in an atlas the toon material shows one at a time, and overlays a shape key brings on (blush, gloom lines, a sweat drop, an anger mark, tears) |
 | `kit` | Modular building kits made to one grid: walls, openings, floors, stairs and pillars with their pivots and world-aligned UVs, checked against the grid and assembled cell by cell |
-| `building` | Facades from a split grammar in a style (VICTORIAN, MODERN, EAST_ASIAN, GOTHIC, INDUSTRIAL or your own), whole buildings on a footprint with interior cards behind their windows, and floor plans of rooms and doors |
+| `building` | Facades from a split grammar in a style (VICTORIAN, MODERN, EAST_ASIAN, GOTHIC, INDUSTRIAL, COTTAGE or your own), whole buildings on a footprint with interior cards behind their windows, and floor plans of rooms and doors |
 | `city` | Road networks (a grid, rings and spokes, or organic streets grown over the terrain), blocks and lots, terrain levelled for the roads, road, sidewalk and marking meshes, street furniture, bridges and railways, and a building on every lot |
 | `dressing` | Set dressing: where props can go (table tops, along walls, corners, walls at hand height, ceilings), props placed there by rules without overlaps, and moss, dirt, wet and snow masks |
 | `decals` | Decal pictures (grime, cracks, puddles, posters, graffiti), decals projected onto a mesh, and decals scattered by rules (convex edges, wall bases, walls, ground) |
@@ -89,7 +89,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `variants` | Character variants on one skeleton for crowds: outfit parts by slot, recoloured materials, body morphs, generated combinations, LOD chains that keep shape keys, and crowd VAT textures |
 | `create` | A town, building, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, character, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
 | `pointing` | What the person at Blender means by "this": what they selected, their viewpoint, and what they circled or drew an arrow to (below, "Showing the AI what you mean") |
-| `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, and the biomes of a climate with their plants, and their files for an engine (below, "Landscapes") |
+| `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, the biomes of a climate with their plants, roads and villages, after a painted map if you like, through the seasons and hours, and their files for an engine (below, "Landscapes") |
 | `rocks` | Faceted stylized rocks: chiselled hulls with soft normals and box-mapped UVs |
 | `water` | Rivers on a terrain heightfield: the course along its flow, a water surface that never rises downstream, and flow and shoreline-foam maps |
 | `gameplay` | Gameplay metadata for a level: ledges, climbable surfaces, grapple points and vaults, tags, written for an engine in its axes and units |
@@ -141,7 +141,8 @@ The MCP server adds these tools to the stock set:
   `agent_loop_rebase` and `agent_loop_abandon`: the refinement loop (see below)
 - `agent_generate_3d`, `agent_generate_status`, `agent_generate_load` and `agent_generate_cancel`: pictures to
   3D models on this computer (see below)
-- `agent_landscape` (a whole landscape) and `agent_cave` (see below)
+- `agent_landscape` (a whole landscape, of a kind or after a map), `agent_landscape_change` (its settings,
+  season and hour) and `agent_cave` (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
 - `agent_pointed_at`: what the person selected, sees and has drawn on the model, as a picture and in
   names and face indices (see below)
@@ -469,6 +470,22 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
 - **Places decide.** Counts are the most there may be: rivers run where the land drains, a fall is a
   river's steepest run taken in one step, a cave's mouth needs a hillside. `notes` says what found no
   place; another `seed` is another land.
+- **After a map.** `painted=[{"what": "MOUNTAINS", "at": (-100, 120), "radius": 90}, {"what": "RIVER",
+  "path": [...]}, ...]` puts seas, lakes, rivers, plains, hills, mountains, plateaus, biomes, roads and
+  villages where you say, in metres from the middle (`landscape.LEGEND` has the names); or give a picture
+  in the legend's colours. In the panel choose *A Painted Map* and *Paint a Map*: pick what to paint,
+  paint it on the sheet from above, press *Build Landscape*. The map stays with the landscape, to go on
+  painting and build again. What is left unpainted is gentle country.
+- **Roads and villages.** `villages`, `houses` and `roads` lay out villages on level ground near water,
+  roads between them and out to the edges, with beds cut into the slopes and bridges over the rivers;
+  `house_style` is any of `building.STYLES`.
+- **Changing it.** `landscape.change(villages=2)` (`agent_landscape_change`) builds it again with the
+  rest as it was; what you added to its collection stays, and ground you sculpted is not undone unless
+  you say so. In the panel, *Take Settings of ...* brings a landscape's settings back to change.
+- **Seasons and hours** change at once, without building: `landscape.season("AUTUMN")` (or a month, 1 to
+  12) turns the leaves, bares the trees, lays snow and freezes rivers as far as each place's climate has
+  it; `landscape.daylight(19.5)` moves the sun, and the moon and stars at night. With `frame=` they are
+  keyframed; in the panel, *Month*, *Hour* and *Keyframe Month and Hour*.
 - **Climates and biomes.** A climate (`TEMPERATE`, `TROPICAL`, `SAVANNA`, `ARID`, `MEDITERRANEAN`,
   `BOREAL`, `ARCTIC`, or a temperature and a moisture) lays its biomes by height, water and the lee of
   the hills. `biomes=[...]` names them instead, sharing the land evenly, the fantastic ones among
@@ -753,8 +770,8 @@ Add-ons and extensions installed into the stock config do not come across with i
   straight, but where sections differ in size its density does not hold: on a vase whose neck
   is 0.4 of its belly's width, the checker comes out about 1.5 times finer on the neck. An open
   sheet faces the way its input order turns it (see `loft` and `sweep`).
-- **Facades come in five styles**, VICTORIAN, MODERN, EAST_ASIAN, GOTHIC and INDUSTRIAL, plus styles you write
-  yourself.
+- **Facades come in six styles**, VICTORIAN, MODERN, EAST_ASIAN, GOTHIC, INDUSTRIAL and COTTAGE, plus styles you
+  write yourself.
 - **A palette read off concept art takes the backdrop as a colour.** `style.palette_from_images` reads
   every opaque pixel; mask the background first. On Lyra's concept it was 73 % of the picture.
   `style.check` measures `heads_tall` to the chin only when there is a `face` vertex group.

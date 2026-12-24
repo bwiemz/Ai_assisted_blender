@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """
-The Landscape panel (3D view sidebar, "Agent" tab): pick a land, a climate and what is in it, and
-press Build (``agent.landscape``). Another panel button digs a cave on its own.
+The Landscape panel (3D view sidebar, "Agent" tab): pick a kind of land, or paint a map of one, a climate
+and what is in it, and press Build (``agent.landscape``). The season and the hour change at once. Another
+button digs a cave on its own.
 """
 
 # No ``from __future__ import annotations``: Blender reads the operators' property annotations
@@ -69,9 +70,56 @@ _DETAIL = (
 )
 
 
+_HOUSES = (
+    ("COTTAGE", "Cottages", "Low, plain houses"),
+    ("VICTORIAN", "Victorian", "Tall windows and cornices"),
+    ("GOTHIC", "Gothic", "Pointed arches"),
+    ("EAST_ASIAN", "East Asian", "Timber posts and tiled eaves"),
+    ("MODERN", "Modern", "Glass and flat roofs"),
+    ("INDUSTRIAL", "Industrial", "Brick piers and roller doors"),
+)
+_RECORD = "agent_landscape"  # agent.landscape._make.LANDSCAPE, without importing the package
+_SUN = "agent_daylight"  # agent.landscape.sky.RECORD
+
+
+def _landscape(context: bpy.types.Context) -> "bpy.types.Collection | None":
+    """The landscape meant: the active object's, or the only one."""
+    there = [c for c in bpy.data.collections if _RECORD in c and c.library is None]
+    active = context.object
+    return next((c for c in there if active is not None and c.all_objects.get(active.name) == active),
+                there[0] if len(there) == 1 else None)
+
+
+def _month_changed(self: "AGENT_BRIDGE_PG_landscape", _context: bpy.types.Context) -> None:
+    if any(_RECORD in c for c in bpy.data.collections):
+        from agent import landscape
+
+        try:
+            landscape.season(self.month)
+        except ValueError:
+            pass  # one from before landscapes had seasons
+
+
+def _sun(scene: bpy.types.Scene) -> bool:
+    return any(_SUN in obj for obj in scene.objects if obj.type == 'LIGHT')
+
+
+def _hour_changed(self: "AGENT_BRIDGE_PG_landscape", context: bpy.types.Context) -> None:
+    if _sun(context.scene):
+        from agent import landscape
+
+        landscape.daylight(self.hour)
+
+
 class AGENT_BRIDGE_PG_landscape(bpy.types.PropertyGroup):  # type: ignore[misc]
     """What the panel asks for, kept in the scene"""
 
+    source: EnumProperty(name="From", default="KIND", items=(  # type: ignore[valid-type]
+        ("KIND", "A Kind of Land", "The land's shape is made up"),
+        ("MAP", "A Painted Map", "You paint where the mountains, rivers, forests and roads go")))
+    map_land: PointerProperty(type=bpy.types.Image)  # type: ignore[valid-type]
+    map_cover: PointerProperty(type=bpy.types.Image)  # type: ignore[valid-type]
+    map_sheet: PointerProperty(type=bpy.types.Object)  # type: ignore[valid-type]
     kind: EnumProperty(name="Land", items=_KINDS, default="ALPINE",  # type: ignore[valid-type]
                        description="The shape of the land")
     size: FloatProperty(name="Size", default=512.0, min=20.0, max=20000.0, soft_max=4000.0,  # type: ignore[valid-type]
@@ -94,6 +142,17 @@ class AGENT_BRIDGE_PG_landscape(bpy.types.PropertyGroup):  # type: ignore[misc]
                             description="At most: they fall where a river runs steepest")
     caves: IntProperty(name="Caves", default=1, min=0, max=8,  # type: ignore[valid-type]
                        description="At most: they open in the hillsides")
+    villages: IntProperty(name="Villages", default=0, min=0, max=40,  # type: ignore[valid-type]
+                          description="At most: they stand where the land is level and near water")
+    houses: IntProperty(name="Houses Each", default=14, min=0, max=200)  # type: ignore[valid-type]
+    roads: IntProperty(name="Roads Out", default=0, min=0, max=12,  # type: ignore[valid-type]
+                       description="How many roads lead out to the edge of the land")
+    house_style: EnumProperty(name="Houses", items=_HOUSES, default="COTTAGE")  # type: ignore[valid-type]
+    month: FloatProperty(name="Month", default=7.0, min=1.0, max=12.9, step=10, precision=1,  # type: ignore[valid-type]
+                         update=_month_changed, description="1: January, 7: July. It snows, leaves turn and fall, as "
+                                                            "far as the climate has seasons")
+    hour: FloatProperty(name="Hour", default=16.0, min=0.0, max=24.0, step=10, precision=1,  # type: ignore[valid-type]
+                        update=_hour_changed, description="Where the sun stands, and the moon at night")
     density: FloatProperty(name="Plants", default=1.0, min=0.0, max=10.0, soft_max=3.0,  # type: ignore[valid-type]
                            description="How thickly plants and rocks stand; 0: none")
     seed: IntProperty(name="Seed", default=0, min=0,  # type: ignore[valid-type]
@@ -144,6 +203,22 @@ class AGENT_BRIDGE_OT_landscape(_Slow, bpy.types.Operator):  # type: ignore[misc
     bl_label = "Build Landscape"
     bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
 
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _painting(context) or super().poll(context)
+
+    def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
+        given: Any = context.scene.agent_landscape
+        old = bpy.data.collections.get(given.name.strip() or "Landscape")
+        if given.replace and old is not None and _RECORD in old:
+            from agent import landscape
+
+            if landscape.sculpted(old):
+                return context.window_manager.invoke_confirm(
+                    self, event, title="Build It Again?", icon='WARNING', confirm_text="Build",
+                    message=f"The ground of {old.name} was changed by hand. Building it again undoes that")
+        return self.execute(context)
+
     def execute(self, context: bpy.types.Context) -> set[str]:
         from agent import landscape
 
@@ -151,12 +226,19 @@ class AGENT_BRIDGE_OT_landscape(_Slow, bpy.types.Operator):  # type: ignore[misc
         if given.choose and not given.biomes:
             self.report({'ERROR'}, "Pick a biome, or let the climate choose")
             return {'CANCELLED'}
+        drawn = _maps(given) if given.source == 'MAP' else None
+        if given.source == 'MAP' and drawn is None:
+            self.report({'ERROR'}, "There is no map yet: paint one, or read a picture")
+            return {'CANCELLED'}
+        _put_away(context)
         context.window.cursor_set('WAIT')
         try:
             made = landscape.build(
                 given.kind, size=given.size, detail=given.detail, relief=given.relief or None, climate=given.climate,
                 biomes=[name for name, _, _ in _BIOMES if name in given.biomes] if given.choose else None,
                 rivers=given.rivers, lakes=given.lakes, waterfalls=given.waterfalls, caves=given.caves,
+                villages=given.villages, houses=given.houses, roads=given.roads, house_style=given.house_style,
+                painted=drawn, season=given.month, hour=given.hour if given.sky else None,
                 density=given.density, seed=given.seed, sky=given.sky, name=given.name.strip() or "Landscape",
                 replace=given.replace)
         except (MemoryError, RuntimeError, ValueError) as error:
@@ -170,6 +252,305 @@ class AGENT_BRIDGE_OT_landscape(_Slow, bpy.types.Operator):  # type: ignore[misc
         self.report({'INFO'}, f"Built {made['collection']} in {made['seconds']:.0f} s: "
                               f"{sum(made['plants'].values()):,} plants and rocks")
         return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_landscape_settings(bpy.types.Operator):  # type: ignore[misc]
+    """Take over what this landscape was built from, to change it and build it again"""
+
+    bl_idname = "agent_bridge.landscape_settings"
+    bl_label = "Take Its Settings"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _landscape(context) is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import landscape
+
+        home = _landscape(context)
+        assert home is not None
+        try:
+            was = landscape.settings_of(home)
+        except ValueError as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        given: Any = context.scene.agent_landscape
+        given.name, given.replace = home.name, True
+        for key in ("kind", "size", "detail", "rivers", "lakes", "waterfalls", "caves", "density", "villages", "houses",
+                    "roads", "house_style", "seed", "hour"):
+            if key in was:
+                setattr(given, key, was[key])
+        given.month = max(1.0, was["season"])
+        given.relief = was["relief"] or 0.0
+        given.sky = "hour" in was
+        given.choose = was["biomes"] is not None
+        if given.choose:
+            given.biomes = set(was["biomes"]) & {name for name, _, _ in _BIOMES}
+        if isinstance(was["climate"], str):
+            given.climate = was["climate"].upper()
+        else:
+            self.report({'WARNING'}, "Its climate is one of its own, which the panel cannot show")
+        given.map_land, given.map_cover = home.get("agent_map_land"), home.get("agent_map_cover")
+        given.source = 'MAP' if given.map_land is not None else 'KIND'
+        return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_landscape_key(bpy.types.Operator):  # type: ignore[misc]
+    """Keyframe the month and the hour at the current frame, for days and years to go by"""
+
+    bl_idname = "agent_bridge.landscape_key"
+    bl_label = "Keyframe Month and Hour"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _landscape(context) is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import landscape
+
+        given: Any = context.scene.agent_landscape
+        frame = context.scene.frame_current
+        landscape.season(given.month, frame=frame)
+        if _sun(context.scene):
+            landscape.daylight(given.hour, frame=frame)
+        return {'FINISHED'}
+
+
+# -- Painting a map -------------------------------------------------------------------------------------------
+
+
+#: What a brush was set to before it painted a map.
+_brush_before: "dict[str, Any]" = {}
+#: Coloured squares for the buttons, made when first drawn.
+_chips: "dict[str, Any]" = {}
+
+
+def _maps(given: Any) -> "tuple[bpy.types.Image, bpy.types.Image] | None":
+    return (given.map_land, given.map_cover) if given.map_land is not None and given.map_cover is not None else None
+
+
+def _painting(context: bpy.types.Context) -> bool:
+    """Whether a map is being painted now."""
+    sheet = context.scene.agent_landscape.map_sheet
+    return sheet is not None and context.mode == 'PAINT_TEXTURE' and context.object == sheet
+
+
+def _put_away(context: bpy.types.Context) -> None:
+    """End painting: the sheet away, the brush and the view as they were."""
+    given: Any = context.scene.agent_landscape
+    sheet = given.map_sheet
+    if sheet is None:
+        return
+    if _painting(context):
+        bpy.ops.object.mode_set(mode='OBJECT')
+    brush = context.tool_settings.image_paint.brush
+    if brush is not None:
+        for key, value in _brush_before.items():
+            setattr(brush, key, value)
+    _brush_before.clear()
+    space = context.space_data
+    if isinstance(space, bpy.types.SpaceView3D):
+        if space.local_view is not None:
+            _in_window(context, bpy.ops.view3d.localview, frame_selected=False)
+        space.shading.type = str(sheet.get("agent_shading", 'SOLID'))
+    for image in _maps(given) or ():
+        if image.is_dirty:
+            image.pack()
+    mesh = sheet.data
+    looks = list(mesh.materials)
+    given.map_sheet = None
+    bpy.data.batch_remove([sheet, mesh, *looks])
+
+
+def _in_window(context: bpy.types.Context, operator: Any, **options: Any) -> None:
+    window = next((r for r in context.area.regions if r.type == 'WINDOW'), None)
+    if window is not None:
+        with context.temp_override(region=window):
+            operator(**options)
+
+
+def _take(context: bpy.types.Context, what: str) -> None:
+    """Set the brush to paint something of the legend, or to ERASE."""
+    from agent.landscape import LEGEND
+    from mathutils import Color
+
+    given: Any = context.scene.agent_landscape
+    paint: Any = context.tool_settings.image_paint
+    paint.mode = 'IMAGE'
+    if paint.brush is None:
+        bpy.ops.brush.asset_activate(
+            asset_library_type='ESSENTIALS',
+            relative_asset_identifier="brushes/essentials_brushes-mesh_texture.blend/Brush/Paint Hard")
+    brush = paint.brush
+    if brush is None:
+        raise RuntimeError("there is no brush to paint with")
+    if not _brush_before:
+        _brush_before.update({key: getattr(brush, key) for key in ("blend", "strength", "curve_distance_falloff_preset")})
+    brush.curve_distance_falloff_preset = 'CONSTANT'  # an edge between two colours is no third one
+    brush.strength = 1.0
+    unified = paint.unified_paint_settings
+    unified.strength = 1.0
+    if what == "ERASE":
+        brush.blend = 'ERASE_ALPHA'
+    else:
+        brush.blend = 'MIX'
+        paint.canvas = given.map_land if LEGEND[what].layer == "LAND" else given.map_cover
+        for owner in (brush, unified):
+            owner.color = Color(LEGEND[what].colour).from_srgb_to_scene_linear()
+    context.scene.agent_landscape["taken"] = what
+
+
+class AGENT_BRIDGE_OT_landscape_map(_Slow, bpy.types.Operator):  # type: ignore[misc]
+    """Paint, from above, where the mountains, rivers, forests, roads and villages go. What you leave
+    unpainted is gentle country"""
+
+    bl_idname = "agent_bridge.landscape_map"
+    bl_label = "Paint the Map"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    clean: BoolProperty(name="Start Clean", default=False, options={'SKIP_SAVE'})  # type: ignore[valid-type]
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent.landscape import painted
+
+        given: Any = context.scene.agent_landscape
+        _put_away(context)
+        pair = None if self.clean else _maps(given)
+        if pair is None:
+            pair = painted.images(name=given.name.strip() or "Landscape")
+            given.map_land, given.map_cover = pair
+        sheet = painted.sheet(pair, given.size, context.scene.collection)
+        given.map_sheet, given.source = sheet, 'MAP'
+        self._show(context, [sheet.name], given.size)
+        space = context.space_data
+        if isinstance(space, bpy.types.SpaceView3D):
+            sheet["agent_shading"] = space.shading.type
+            if space.local_view is None:
+                _in_window(context, bpy.ops.view3d.localview)  # the map alone
+            _in_window(context, bpy.ops.view3d.view_axis, type='TOP')
+            _in_window(context, bpy.ops.view3d.view_selected)
+            space.shading.type = 'MATERIAL'
+        bpy.ops.object.mode_set(mode='TEXTURE_PAINT')
+        try:
+            _take(context, "MOUNTAINS")
+        except RuntimeError as error:
+            self.report({'WARNING'}, str(error))
+        return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_landscape_take(bpy.types.Operator):  # type: ignore[misc]
+    """Paint this"""
+
+    bl_idname = "agent_bridge.landscape_take"
+    bl_label = "Paint This"
+    bl_options = {'INTERNAL'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    what: StringProperty(options={'SKIP_SAVE'})  # type: ignore[valid-type]
+
+    @classmethod
+    def description(cls, _context: bpy.types.Context, properties: Any) -> str:
+        from agent.landscape import LEGEND
+
+        mark = LEGEND.get(properties.what)
+        return "Rub out" if mark is None else mark.note
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _painting(context)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        try:
+            _take(context, self.what)
+        except (KeyError, RuntimeError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_landscape_layer(bpy.types.Operator):  # type: ignore[misc]
+    """Choose which layer the eraser rubs out: the land, or what covers it"""
+
+    bl_idname = "agent_bridge.landscape_layer"
+    bl_label = "Layer"
+    bl_options = {'INTERNAL'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    cover: BoolProperty(options={'SKIP_SAVE'})  # type: ignore[valid-type]
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _painting(context)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        given: Any = context.scene.agent_landscape
+        _take(context, "ERASE")
+        context.tool_settings.image_paint.canvas = given.map_cover if self.cover else given.map_land
+        return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_landscape_done(bpy.types.Operator):  # type: ignore[misc]
+    """Put the map away; it is kept, to go on with or to build from"""
+
+    bl_idname = "agent_bridge.landscape_done"
+    bl_label = "Stop Painting"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return context.scene.agent_landscape.map_sheet is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        _put_away(context)
+        return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_landscape_picture(_Slow, bpy.types.Operator):  # type: ignore[misc]
+    """Read a map from a picture in the legend's colours, made in any paint program. North is up"""
+
+    bl_idname = "agent_bridge.landscape_picture"
+    bl_label = "Read a Picture"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    filepath: StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})  # type: ignore[valid-type]
+    filter_image: BoolProperty(default=True, options={'HIDDEN', 'SKIP_SAVE'})  # type: ignore[valid-type]
+    filter_folder: BoolProperty(default=True, options={'HIDDEN', 'SKIP_SAVE'})  # type: ignore[valid-type]
+
+    def invoke(self, context: bpy.types.Context, _event: bpy.types.Event) -> set[str]:
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent.landscape import painted
+
+        given: Any = context.scene.agent_landscape
+        try:
+            drawn = painted.read(self.filepath, given.size)
+        except ValueError as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        names = drawn.names()
+        if not names:
+            self.report({'ERROR'}, "The picture has none of the legend's colours")
+            return {'CANCELLED'}
+        given.map_land, given.map_cover = painted.images(drawn, name=given.name.strip() or "Landscape")
+        given.source = 'MAP'
+        self.report({'INFO'}, f"Found {', '.join(name.lower() for name in names)}")
+        return {'FINISHED'}
+
+
+def _chip(name: str, colour: "tuple[float, float, float]") -> int:
+    """An icon of one colour."""
+    if "icons" not in _chips:
+        from bpy.utils import previews
+
+        _chips["icons"] = previews.new()
+    icons = _chips["icons"]
+    if name not in icons:
+        icon = icons.new(name)
+        icon.icon_size = (16, 16)
+        icon.icon_pixels_float = [*colour, 1.0] * 256
+    return icons[name].icon_id
 
 
 class AGENT_BRIDGE_OT_cave(_Slow, bpy.types.Operator):  # type: ignore[misc]
@@ -219,8 +600,17 @@ class AGENT_BRIDGE_PT_landscape(bpy.types.Panel):  # type: ignore[misc]
         layout = self.layout
         layout.use_property_split = True
         layout.use_property_decorate = False
+        home = _landscape(context)
+        if home is not None and not _painting(context):
+            layout.operator(AGENT_BRIDGE_OT_landscape_settings.bl_idname, text=f"Take Settings of {home.name}",
+                            icon='EYEDROPPER')
+        row = layout.row(align=True)
+        row.use_property_split = False
+        row.prop(given, "source", expand=True)
+        if given.source == 'MAP':
+            self._map(context, layout.column())
         column = layout.column()
-        for name in ("kind", "size", "relief", "detail"):
+        for name in ("size", "relief", "detail") if given.source == 'MAP' else ("kind", "size", "relief", "detail"):
             column.prop(given, name)
         column = layout.column()
         if not given.choose:
@@ -233,16 +623,68 @@ class AGENT_BRIDGE_PT_landscape(bpy.types.Panel):  # type: ignore[misc]
         column = layout.column(align=True)
         for name in ("rivers", "lakes", "waterfalls", "caves"):
             column.prop(given, name)
+        column = layout.column(align=True)
+        for name in ("villages", "roads", "houses", "house_style"):
+            column.prop(given, name)
         column = layout.column()
         for name in ("density", "seed", "name", "sky", "replace"):
             column.prop(given, name)
         layout.operator(AGENT_BRIDGE_OT_landscape.bl_idname, icon='WORLD_DATA')
+        column = layout.column(align=True)
+        column.prop(given, "month", slider=True)
+        row = column.row(align=True)
+        row.active = given.sky if home is None else _sun(context.scene)
+        row.prop(given, "hour", slider=True)
+        if home is not None:
+            column.operator(AGENT_BRIDGE_OT_landscape_key.bl_idname, icon='KEYFRAME')
         layout.operator(AGENT_BRIDGE_OT_cave.bl_idname, text="Dig a Separate Cave", icon='MESH_CIRCLE')
+
+    @staticmethod
+    def _map(context: bpy.types.Context, layout: bpy.types.UILayout) -> None:
+        given = context.scene.agent_landscape
+        layout.use_property_split = False
+        if not _painting(context):
+            row = layout.row(align=True)
+            text = "Go On Painting" if given.map_land is not None else "Paint a Map"
+            row.operator(AGENT_BRIDGE_OT_landscape_map.bl_idname, text=text, icon='BRUSH_DATA')
+            if given.map_land is not None:
+                row.operator(AGENT_BRIDGE_OT_landscape_map.bl_idname, text="", icon='FILE_NEW').clean = True
+            row.operator(AGENT_BRIDGE_OT_landscape_picture.bl_idname, text="", icon='FILE_IMAGE')
+            if given.map_sheet is not None:
+                layout.operator(AGENT_BRIDGE_OT_landscape_done.bl_idname, icon='X')
+            return
+        from agent.landscape import LEGEND
+
+        taken = given.get("taken", "")
+        for layer, title in (("LAND", "Land and Water"), ("COVER", "On the Land")):
+            layout.label(text=title)
+            grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+            for name, mark in LEGEND.items():
+                if mark.layer == layer:
+                    grid.operator(AGENT_BRIDGE_OT_landscape_take.bl_idname, text=name.replace("_", " ").title(),
+                                  icon_value=_chip(name, mark.colour), depress=name == taken).what = name
+        row = layout.row(align=True)
+        canvas = context.tool_settings.image_paint.canvas
+        for cover, text in ((False, "Erase Land"), (True, "Erase Cover")):
+            row.operator(AGENT_BRIDGE_OT_landscape_layer.bl_idname, text=text,
+                         depress=taken == "ERASE" and canvas == (given.map_cover if cover else given.map_land)).cover = cover
+        paint = context.tool_settings.image_paint
+        unified = paint.unified_paint_settings
+        if unified.use_unified_size or paint.brush is not None:
+            layout.prop(unified if unified.use_unified_size else paint.brush, "size", slider=True)
+        layout.operator(AGENT_BRIDGE_OT_landscape_done.bl_idname, icon='CHECKMARK')
 
 
 classes = (
     AGENT_BRIDGE_PG_landscape,
     AGENT_BRIDGE_OT_landscape,
+    AGENT_BRIDGE_OT_landscape_settings,
+    AGENT_BRIDGE_OT_landscape_key,
+    AGENT_BRIDGE_OT_landscape_map,
+    AGENT_BRIDGE_OT_landscape_take,
+    AGENT_BRIDGE_OT_landscape_layer,
+    AGENT_BRIDGE_OT_landscape_done,
+    AGENT_BRIDGE_OT_landscape_picture,
     AGENT_BRIDGE_OT_cave,
     AGENT_BRIDGE_PT_landscape,
 )
@@ -254,3 +696,7 @@ def register() -> None:
 
 def unregister() -> None:
     del bpy.types.Scene.agent_landscape
+    if "icons" in _chips:
+        from bpy.utils import previews
+
+        previews.remove(_chips.pop("icons"))
