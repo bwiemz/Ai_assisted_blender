@@ -25,7 +25,7 @@ import bpy
 import numpy as np
 import numpy.typing as npt
 
-from .._numbers import number, shown, whole
+from .._numbers import finite, number, shown, whole
 from .._result import returns
 from ..terrain import Heightfield, _bilinear  # pyright: ignore[reportPrivateUsage]
 from ._make import add_object, all_or_nothing, grid_mesh, make_mesh, material, on_grid
@@ -159,7 +159,7 @@ def _lay_rooms(mouths: list[_Mouth], hf: Heightfield | None, count: int, size: f
         way = mouths[0].inward
         middle = mouths[0].at + way * (first + 2.2 * tunnel)
         middle[2] = min(mouths[0].at[2] + 0.3 * tunnel, roof(middle[0], middle[1], first))
-        if not math.isfinite(middle[2]):
+        if not finite(middle[2]):
             middle[2] = mouths[0].at[2]
     else:
         way, middle = np.array((1.0, 0.0, 0.0)), np.zeros(3)
