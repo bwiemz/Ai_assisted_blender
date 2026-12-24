@@ -44,6 +44,7 @@ _FUNCTIONS = frozenset((
     "landscape_build",
     "landscape_cave",
     "landscape_change",
+    "landscape_extend",
     "landscape_layer",
     "landscape_lock",
     "landscape_regenerate",

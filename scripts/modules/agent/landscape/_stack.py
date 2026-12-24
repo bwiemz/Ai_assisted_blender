@@ -26,46 +26,20 @@ import numpy.typing as npt
 from ..terrain import Heightfield, _bilinear  # pyright: ignore[reportPrivateUsage]
 from ._make import LANDSCAPE, on_grid, set_attribute
 from ._own import LAYERS, kept_list
+from ._there import LOOKS, looks_of, read_floats
 from .assemble import sculpted, shape_of
-from .ground import COLOUR
-from .seasons import WARMTH
 
-__all__ = ("Stack", "follow", "looks_of", "read_floats")
+__all__ = ("Stack", "follow")
 
 F32 = npt.NDArray[np.float32]
 Floats = npt.NDArray[np.float64]
 Mask = npt.NDArray[np.bool_]
 
 _HEIGHT = "agent_base"
-#: The ground's colour and warmth without its layers, under these names.
-_LOOKS = {COLOUR: "agent_base_colour", WARMTH: "agent_base_warmth"}
 
 
 def _of(layer: Mapping[str, Any]) -> str:
     return f"agent_layer_{layer['id']}"
-
-
-def read_floats(mesh: bpy.types.Mesh, name: str) -> F32 | None:
-    """An attribute with a number or a colour for each vertex; None if there is no such."""
-    attribute: Any = mesh.attributes.get(name)
-    if attribute is None or attribute.domain != 'POINT' or attribute.data_type not in ('FLOAT', 'FLOAT_COLOR'):
-        return None
-    colour = attribute.data_type == 'FLOAT_COLOR'
-    values = np.empty((len(mesh.vertices), 4) if colour else len(mesh.vertices), dtype=np.float32)
-    attribute.data.foreach_get("color" if colour else "value", values.ravel())
-    return values
-
-
-def looks_of(mesh: bpy.types.Mesh, kept: bool = False) -> dict[str, F32]:
-    """The colour and the warmth a ground's mesh shows, by attribute, or what it ``kept`` of them without its layers;
-    without those that someone took away, or painted another way."""
-    found: dict[str, F32] = {}
-    for name, under in _LOOKS.items():
-        values = read_floats(mesh, under) if kept else None
-        values = read_floats(mesh, name) if values is None else values
-        if values is not None and values.ndim == (2 if name == COLOUR else 1):
-            found[name] = values
-    return found
 
 
 def follow(plants: Mapping[bpy.types.Object, Floats], hf: Heightfield, moved: F32) -> None:
@@ -191,7 +165,7 @@ class Stack:
     def write(self, looks: Mapping[str, F32]) -> None:
         """Keep it all in the file, but for what the mesh shows."""
         mesh = self.mesh
-        kept = {_HEIGHT: self.base, **{_LOOKS[name]: values for name, values in looks.items()},
+        kept = {_HEIGHT: self.base, **{LOOKS[name]: values for name, values in looks.items()},
                 **{_of(each): self.deltas[each["id"]] for each in self.layers}} if self.layers else {}
         for name in [a.name for a in mesh.attributes if a.name.startswith(("agent_base", "agent_layer_"))]:
             if name not in kept:

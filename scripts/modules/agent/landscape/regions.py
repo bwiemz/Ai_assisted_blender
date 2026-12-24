@@ -49,7 +49,7 @@ from ..terrain import (
 )
 from ._make import LANDSCAPE, all_or_nothing, keep
 from ._own import ANEW, LAYERS, LOCKS, kept_list, meant
-from ._stack import Stack, looks_of
+from ._stack import Stack
 from ._there import (
     _away,
     _co,
@@ -60,6 +60,7 @@ from ._there import (
     _terrain,
     _wood,
     biomes_there,
+    looks_of,
     made_anew,
     mouths,
     read_land,
@@ -701,6 +702,7 @@ def regenerate(
     shapes = [] if area is None else _shapes(area, terrain)
     closed = [each for area_ in locks(home) for each in area_["shapes"]]
     free = _free(shapes, closed, old)
+    free &= ~land.shared  # another landscape lies there, as high and in the same colours
     if int(free.sum()) < _FEWEST:
         raise ValueError(f"only {int(free.sum())} of the ground's vertices are in the area and not locked, too few to make "
                          "anything of: places are metres from the land's middle")

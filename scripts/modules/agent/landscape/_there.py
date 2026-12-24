@@ -22,7 +22,9 @@ from mathutils import Vector
 from ..terrain import Heightfield, _fbm, _near, _smoothstep
 from ._make import on_grid
 from ._own import ANEW, MAPS, kept_list, owned, terrain_of
+from ._tiles import shared
 from .caves import RECORD as CAVE
+from .ground import COLOUR
 from .painted import covers
 from .painted import read as read_map
 from .painted import regions as painted_regions
@@ -31,12 +33,39 @@ from .rivers import LAKE, RIVER, SEA, Waters
 from .roads import House, Road, Village, Ways, settle
 from .roads import read as read_road
 from .seasons import WARMTH
+from .water import SEA_OF
 
 __all__ = ()
 
 F32 = npt.NDArray[np.float32]
 Floats = npt.NDArray[np.float64]
 Mask = npt.NDArray[np.bool_]
+
+#: The ground's colour and warmth without its layers, under these names.
+LOOKS = {COLOUR: "agent_base_colour", WARMTH: "agent_base_warmth"}
+
+
+def read_floats(mesh: bpy.types.Mesh, name: str) -> F32 | None:
+    """An attribute with a number or a colour for each vertex; None if there is no such."""
+    attribute: Any = mesh.attributes.get(name)
+    if attribute is None or attribute.domain != 'POINT' or attribute.data_type not in ('FLOAT', 'FLOAT_COLOR'):
+        return None
+    colour = attribute.data_type == 'FLOAT_COLOR'
+    values = np.empty((len(mesh.vertices), 4) if colour else len(mesh.vertices), dtype=np.float32)
+    attribute.data.foreach_get("color" if colour else "value", values.ravel())
+    return values
+
+
+def looks_of(mesh: bpy.types.Mesh, kept: bool = False) -> dict[str, F32]:
+    """The colour and the warmth a ground's mesh shows, by attribute, or what it ``kept`` of them without its layers;
+    without those that someone took away, or painted another way."""
+    found: dict[str, F32] = {}
+    for name, under in LOOKS.items():
+        values = read_floats(mesh, under) if kept else None
+        values = read_floats(mesh, name) if values is None else values
+        if values is not None and values.ndim == (2 if name == COLOUR else 1):
+            found[name] = values
+    return found
 
 
 def _covered(shapes: Sequence[Mapping[str, Any]], hf: Heightfield) -> Mask:
@@ -80,13 +109,15 @@ def _co(mesh: bpy.types.Mesh) -> Floats:
 @dataclass
 class _Land:
     """A landscape read back from the file, every place in its terrain's own frame. ``held``: the cells whose
-    ground must stay as something lies in or on it: water, falls, caves."""
+    ground must stay as something lies in or on it: water, falls, caves. ``shared``: those along the edges that another
+    landscape lies at."""
 
     home: bpy.types.Collection
     terrain: bpy.types.Object
     hf: Heightfield
     waters: Waters
     held: Mask
+    shared: Mask
     roads: dict[bpy.types.Object, Road] = field(default_factory=dict[bpy.types.Object, Road])
     bridges: dict[bpy.types.Object, Floats] = field(default_factory=dict[bpy.types.Object, Floats])
     houses: dict[bpy.types.Object, House] = field(default_factory=dict[bpy.types.Object, House])
@@ -118,7 +149,7 @@ def read_land(home: bpy.types.Collection) -> _Land:
     wet = np.zeros(shape, dtype=np.bool_)
     sea: float | None = None
     land = _Land(home, terrain, hf, Waters((), (), (), None, level, np.zeros(shape, np.uint8), np.zeros(shape, np.float32),
-                                           flow, foam), np.zeros(shape, dtype=np.bool_))
+                                           flow, foam), np.zeros(shape, dtype=np.bool_), shared(home, (shape[0], shape[1])))
     into = terrain.matrix_world.inverted()
     own, _ = owned(home)
     for obj in own:
@@ -133,7 +164,7 @@ def read_land(home: bpy.types.Collection) -> _Land:
         elif CAVE in obj:
             land.held |= land.over(points, 6.0 * hf.cell_size)
         elif "water_depth" in mesh.attributes and WARMTH in mesh.attributes:
-            if np.abs(points[:, :2]).max() > max(hf.extent):  # it runs to the horizon
+            if SEA_OF in obj or np.abs(points[:, :2]).max() > max(hf.extent):  # it runs to the horizon
                 sea = float(np.median(points[:, 2]))
                 continue
             row, column = land.cells(points)

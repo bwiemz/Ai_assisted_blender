@@ -36,6 +36,7 @@ _KINDS = (
     ("ISLANDS", "Islands", "An archipelago, sea all round"),
     ("COAST", "Coast", "Bays, headlands and cliffs, the sea to the south"),
 )
+_KINDS_BESIDE = (("SAME", "The Same", "The kind of land it is itself"), None, *_KINDS)
 _CLIMATES = (
     ("TEMPERATE", "Temperate", "Broad-leaved forest, pines higher up"),
     ("TROPICAL", "Tropical", "Jungle and palms"),
@@ -105,6 +106,12 @@ _LAYERS_OF = (
     ("LOWER", "Lower", "The ground there lower"),
     ("SMOOTH", "Smooth", "The ground there smoother"),
     ("TERRACES", "Terraces", "The ground there cut into terraces"),
+)
+_SIDES = (
+    ("NORTH", "North", "Along Y"),
+    ("WEST", "West", "Against X"),
+    ("EAST", "East", "Along X"),
+    ("SOUTH", "South", "Against Y"),
 )
 _RECORD = "agent_landscape"  # agent.landscape._make.LANDSCAPE, without importing the package
 _SUN = "agent_daylight"  # agent.landscape.sky.RECORD
@@ -207,6 +214,8 @@ class AGENT_BRIDGE_PG_landscape(bpy.types.PropertyGroup):  # type: ignore[misc]
     part_round: PointerProperty(name="Area", type=bpy.types.Object, poll=_goes_round,  # type: ignore[valid-type]
                                 description="A closed curve, a mesh or an empty whose outline from above is the area; "
                                             "without one it is a circle round the 3D cursor")
+    beside: EnumProperty(name="Land", items=_KINDS_BESIDE, default="SAME",  # type: ignore[valid-type]
+                         description="The shape of the new land")
     layer: EnumProperty(name="Layer", items=_LAYERS_OF, default="RAISE",  # type: ignore[valid-type]
                         description="What to lay over the ground of the area")
     layer_height: FloatProperty(name="Height", default=0.0, min=0.0, max=1000.0, unit='LENGTH',  # type: ignore[valid-type]
@@ -783,6 +792,34 @@ class AGENT_BRIDGE_OT_landscape_layer_change(bpy.types.Operator):  # type: ignor
         return {'FINISHED'}
 
 
+class AGENT_BRIDGE_OT_landscape_extend(_Part, bpy.types.Operator):  # type: ignore[misc]
+    """Build another landscape at this side, that runs on from it: the ground, its colours, the rivers and roads that leave
+    there, one sea. The rest of its settings are the same. What is there stays exactly as it is"""
+
+    bl_idname = "agent_bridge.landscape_extend"
+    bl_label = "Extend the Landscape"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+    side: EnumProperty(name="Side", items=_SIDES)  # type: ignore[valid-type]
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import landscape
+
+        kind = context.scene.agent_landscape.beside
+        context.window.cursor_set('WAIT')
+        try:
+            made = landscape.extend(self.side, None if kind == "SAME" else kind, landscape=_landscape(context))
+        except (MemoryError, RuntimeError, ValueError) as error:
+            self.report({'ERROR'}, str(error) or "Not enough memory")
+            return {'CANCELLED'}
+        finally:
+            context.window.cursor_set('DEFAULT')
+        self._show(context, [made["terrain"]], bpy.data.objects[made["terrain"]].dimensions.x)
+        for note in made["notes"]:
+            self.report({'INFO'}, note)
+        self.report({'INFO'}, f"Built {made['collection']} in {made['seconds']:.0f} s")
+        return {'FINISHED'}
+
+
 class AGENT_BRIDGE_OT_cave(_Slow, bpy.types.Operator):  # type: ignore[misc]
     """Dig a cave: chambers, tunnels, dripstones and a pool, on its own at the origin"""
 
@@ -984,6 +1021,33 @@ class AGENT_BRIDGE_PT_landscape_part(bpy.types.Panel):  # type: ignore[misc]
             row.operator(AGENT_BRIDGE_OT_landscape_unlock.bl_idname, text="", icon='X', emboss=False).area = each["name"]
 
 
+class AGENT_BRIDGE_PT_landscape_extend(bpy.types.Panel):  # type: ignore[misc]
+    """More land at its sides"""
+
+    bl_idname = "AGENT_BRIDGE_PT_landscape_extend"
+    bl_parent_id = "AGENT_BRIDGE_PT_landscape"
+    bl_label = "More Land Beside It"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Agent"
+    bl_options = {'DEFAULT_CLOSED'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _landscape(context) is not None and not _painting(context)
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.prop(context.scene.agent_landscape, "beside")
+        column = layout.column(align=True)
+        for sides in (_SIDES[:1], _SIDES[1:3], _SIDES[3:]):  # as they lie, seen from above
+            row = column.row(align=True)
+            for side, text, _ in sides:
+                row.operator(AGENT_BRIDGE_OT_landscape_extend.bl_idname, text=text).side = side
+
+
 classes = (
     AGENT_BRIDGE_PG_landscape,
     AGENT_BRIDGE_OT_landscape,
@@ -999,10 +1063,12 @@ classes = (
     AGENT_BRIDGE_OT_landscape_unlock,
     AGENT_BRIDGE_OT_landscape_lay,
     AGENT_BRIDGE_OT_landscape_layer_change,
+    AGENT_BRIDGE_OT_landscape_extend,
     AGENT_BRIDGE_OT_cave,
     AGENT_BRIDGE_PT_landscape,
     AGENT_BRIDGE_PT_landscape_part,
     AGENT_BRIDGE_PT_landscape_layers,
+    AGENT_BRIDGE_PT_landscape_extend,
 )
 
 

@@ -150,7 +150,7 @@ The MCP server adds these tools to the stock set:
   3D models on this computer (see below)
 - `agent_landscape` (a whole landscape, of a kind or after a map), `agent_landscape_change` (its settings,
   season and hour), `agent_landscape_regenerate` (one part of it anew), `agent_landscape_lock` (what stays),
-  `agent_landscape_layer` (the ground in layers)
+  `agent_landscape_layer` (the ground in layers), `agent_landscape_extend` (another beside it, without a seam)
   and `agent_cave` (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
 - `agent_furnish`: furnishes the rooms of a floor plan (a whole room or home, or one piece of furniture, is made with
@@ -518,6 +518,14 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
   empty one: what you sculpt then goes into it. Plants follow the ground; waters, caves, roads, houses and locked
   areas keep theirs, so a layer stops short of them, but what you sculpt under a house does not lift the house.
   Only heights are in layers. In the panel: *Ground Layers*.
+- **More land beside it.** `landscape.extend("EAST", "HILLS")` (`agent_landscape_extend`) builds another landscape at
+  that side, which runs on from the first: the same heights, colours and warmth all along the edge, the rivers and roads
+  that leave there going on, one sea out to the horizon. The first stays exactly as it is, sculpted or not. Go on that way
+  as far as you like, a tile at a time, a tile between four others too; each is a landscape of its own, so it can be
+  exported, changed, made anew in part or removed alone, and its edges stay as those beside it have them.
+  `landscape.tiles()` says where each lies. They must be of one size and detail. A lake at the edge ends there with a
+  bank on the other side; and what you sculpt across an edge by hand moves one side only. In the panel: *More Land
+  Beside It*.
 - **Replacing and removing** take one landscape and what it made, which its collection's record refers to,
   whatever anything is called: `build(replace=True)` that of the very name (not `Landscape.001` for
   `Landscape`), `replace="Landscape.001"` that one. Your own objects and collections in it, copies of its

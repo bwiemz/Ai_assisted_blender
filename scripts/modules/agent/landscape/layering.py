@@ -34,7 +34,7 @@ from ..schema import suggest
 from ..terrain import Heightfield, _smoothstep, terrace
 from ._make import LANDSCAPE
 from ._own import LAYERS, kept_list, meant
-from ._stack import Stack, follow, read_floats
+from ._stack import Stack, follow
 from ._there import (
     _away,
     _covered,
@@ -42,6 +42,7 @@ from ._there import (
     _Land,
     _terrain,
     biomes_there,
+    read_floats,
     read_land,
     standing,
 )
@@ -269,7 +270,7 @@ def _shape(land: _Land, kind: str, shapes: Sequence[Mapping[str, Any]], height: 
            ) -> F32:
     """How far a layer of a kind moves each cell of the ground it is laid on."""
     old, cell = land.hf, land.hf.cell_size
-    free = _free(shapes, [each for area in locks(land.home) for each in area["shapes"]], old)
+    free = _free(shapes, [each for area in locks(land.home) for each in area["shapes"]], old) & ~land.shared
     if int(free.sum()) < _FEWEST:
         raise ValueError(f"only {int(free.sum())} of the ground's vertices are in the area and not locked, too few to make "
                          "anything of: places are metres from the land's middle")

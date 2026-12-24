@@ -64,6 +64,7 @@ __all__ = (
     "landscape_build",
     "landscape_cave",
     "landscape_change",
+    "landscape_extend",
     "landscape_layer",
     "landscape_lock",
     "landscape_regenerate",
@@ -744,6 +745,13 @@ def landscape_change(name: str | None, settings: Mapping[str, Any], discard_edit
     if not settings:
         return dict(landscape.settings_of(name))
     return dict(landscape.change(name, discard_edits=discard_edits, frame=frame, **settings))
+
+
+def landscape_extend(side: str, kind: str | None, name: str | None, settings: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.landscape.extend``: another landscape at a side of one there is, edge to edge with it."""
+    from . import landscape
+
+    return dict(landscape.extend(side, kind, landscape=name, **settings))
 
 
 def landscape_regenerate(what: str | Sequence[str], area: Any, name: str | None, options: Mapping[str, Any]) -> dict[str, Any]:

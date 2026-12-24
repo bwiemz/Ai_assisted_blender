@@ -5,7 +5,8 @@
 """
 Landscapes in the connected Blender (``agent.landscape``): mountains to islands, with rivers,
 waterfalls, lakes, caves, biomes and plants, roads and villages, or after a map of yours; changed
-later, as a whole, one part at a time, or through the seasons and the hours.
+later, as a whole, one part at a time, or through the seasons and the hours; and extended, one land
+beside the other.
 """
 
 __all__ = (
@@ -32,6 +33,11 @@ def _as_dict(value: object) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise TypeError(f"expected a dict from Blender, got {type(value).__name__}")
     return cast("dict[str, Any]", value)
+
+
+def _settings(given: dict[str, Any] | None) -> dict[str, Any]:
+    """The settings as ``agent.landscape`` has them: a map is ``painted`` there."""
+    return {"painted" if key == "map" else key: value for key, value in (given or {}).items()}
 
 
 def register(mcp: FastMCP) -> None:
@@ -123,11 +129,30 @@ def register(mcp: FastMCP) -> None:
         which is undone then. To change one part and keep the rest: ``agent_landscape_regenerate``,
         ``agent_landscape_layer``.
         """
-        given = dict(settings or {})
-        if "map" in given:
-            given["painted"] = given.pop("map")
         return _as_dict(call_agent("landscape_change", {
-            "name": name, "settings": given, "discard_edits": discard_edits, "frame": frame}))
+            "name": name, "settings": _settings(settings), "discard_edits": discard_edits, "frame": frame}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Extend Landscape", destructiveHint=False))
+    def agent_landscape_extend(
+        side: Literal["EAST", "WEST", "NORTH", "SOUTH"],
+        kind: _Kind | None = None,
+        name: str | None = None,
+        settings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Build another landscape at a side of one there is, edge to edge with it and running on from it without a seam:
+        the ground, its colours, the rivers and roads that leave there, one sea. What is there stays exactly as it is.
+        Use it for a world larger than one landscape can be, a tile at a time.
+
+        ``kind``: the new land's shape, by default the same. ``name``: which landscape to extend, if there are several.
+        ``settings``: any other of ``agent_landscape``'s but ``size`` and ``detail``, which must be the same; by default
+        those of the land beside it, with another ``seed``. Each tile is a landscape of its own to change, regenerate
+        or layer: its edges stay as the others have them.
+
+        Returns what ``agent_landscape`` does, where it lies (``at``) and what it ``joins``.
+        """
+        return _as_dict(call_agent("landscape_extend", {
+            "side": side, "kind": kind, "name": name, "settings": _settings(settings)}))
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Regenerate Part of a Landscape"))
     def agent_landscape_regenerate(

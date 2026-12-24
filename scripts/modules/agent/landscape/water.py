@@ -11,6 +11,8 @@ for each waterfall with mist at its foot, and the sea; and the shaders they wear
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import bpy
 import numpy as np
 import numpy.typing as npt
@@ -21,8 +23,10 @@ from .rivers import Fall, Waters
 from .seasons import WARMTH, weather
 
 __all__ = (
+    "SEA_OF",
     "build",
     "fall_material",
+    "sea_mesh",
     "water_material",
 )
 
@@ -30,9 +34,11 @@ Floats = npt.NDArray[np.float64]
 
 #: Water's colours: over a shallow bed, over a deep one, and churned white.
 _SHALLOW, _DEEP, _WHITE = (0.09, 0.26, 0.24), (0.006, 0.045, 0.075), (0.82, 0.88, 0.9)
+#: The property of a sea's object: how high it stands over the land's own height 0.
+SEA_OF = "agent_sea"
 
 
-def water_material(name: str = "Water") -> bpy.types.Material:
+def water_material(name: str = "Water", origin: Sequence[float] = (0.0, 0.0)) -> bpy.types.Material:
     """
     Running water. It reads the mesh's attributes: ``water_depth`` (metres: clear at the edge, dark
     where deep, with a line of foam along the shore), ``foam`` (0 to 1) and ``flow`` (which way it
@@ -42,7 +48,7 @@ def water_material(name: str = "Water") -> bpy.types.Material:
     made, nodes, shader = material(name, (0.03, 0.14, 0.17), 0.06)
     depth = nodes.attribute("water_depth", "Fac")
     flow = nodes.attribute("flow", "Vector")
-    place = nodes.add("ShaderNodeTexCoord").outputs["Object"]
+    place = nodes.place(origin)
     time = nodes.math('MULTIPLY', nodes.seconds(), 0.5)
     # Two copies of each pattern, each carried off by the flow and brought back while the other shows.
     ripples: list[object] = []
@@ -215,7 +221,8 @@ def _mist(name: str, fall: Fall, collection: bpy.types.Collection, look: bpy.typ
 
 
 def build(waters: Waters, hf: Heightfield, collection: bpy.types.Collection, *, name: str = "Landscape",
-          mist: bool = True, warmth: npt.NDArray[np.float32] | None = None, seed: int = 0) -> list[bpy.types.Object]:
+          mist: bool = True, warmth: npt.NDArray[np.float32] | None = None, origin: Sequence[float] = (0.0, 0.0),
+          seed: int = 0) -> list[bpy.types.Object]:
     """
     The waters' objects, in ``collection``: ``<name> Water`` (rivers and lakes), ``<name>
     Waterfalls`` with a ``<name> Mist`` each, and ``<name> Sea``, those there are.
@@ -223,12 +230,13 @@ def build(waters: Waters, hf: Heightfield, collection: bpy.types.Collection, *, 
     :param hf: The field ``rivers.carve`` returned with them.
     :param mist: Hang spray over the foot of each fall.
     :param warmth: Each cell's mean temperature (``biomes.Cover.temperature``), for its ice; by default 10 degrees.
+    :param origin: Where the ripples have the land's middle, for them to go on from the water beside it.
     """
     made: list[bpy.types.Object] = []
     look: bpy.types.Material | None = None
     mesh = _surface(f"{name} Water", waters, hf, np.full(hf.data.shape, 10.0, np.float32) if warmth is None else warmth)
     if mesh is not None:
-        look = water_material(f"{name} Water")
+        look = water_material(f"{name} Water", origin)
         made.append(add_object(mesh.name, mesh, collection, part="water", materials=(look,)))
     if waters.falls:
         mesh = _falls(f"{name} Waterfalls", waters, hf.cell_size, seed)
@@ -242,29 +250,69 @@ def build(waters: Waters, hf: Heightfield, collection: bpy.types.Collection, *, 
             spray = _mist_material(f"{name} Mist")
             made += [_mist(f"{name} Mist", fall, collection, spray) for fall in waters.falls]
     if waters.sea_level is not None:
-        # Out past the land, so it runs to a horizon; finer over the land's own water.
-        reach = 12.0 * max(hf.extent)
-        inner = np.linspace(-0.5, 0.5, 65)
-        far = np.array((-reach / max(hf.extent[0], 1e-9), reach / max(hf.extent[0], 1e-9)))
-        x = np.concatenate((far[:1], inner, far[1:])) * hf.extent[0]
-        y = np.concatenate((far[:1], inner, far[1:])) * hf.extent[1]
-        grid_x, grid_y = np.meshgrid(x, y)
-        half = np.array((hf.width - 1, hf.height - 1)) * 0.5
-        bed = _bilinear(hf.data, grid_x / hf.cell_size + half[0], grid_y / hf.cell_size + half[1])
-        depth = waters.sea_level - bed
-        # Toward the map's edge and past it the bed falls away, or its last row would run on for ever.
-        edge = np.maximum(np.abs(grid_x) / hf.extent[0], np.abs(grid_y) / hf.extent[1])
-        deep = max(float(depth.max()), 0.02 * max(hf.extent))
-        depth = np.maximum(depth, deep * np.clip((edge - 0.42) / 0.08, 0.0, 1.0) * (depth > 0.0))
-        mesh = make_mesh(f"{name} Sea", np.column_stack((grid_x.ravel(), grid_y.ravel(), np.zeros(grid_x.size))),
-                         grid_faces(len(y), len(x)), uvs=np.column_stack((grid_x.ravel(), grid_y.ravel())),
-                         attributes={"water_depth": np.where(edge > 0.5, deep, depth).ravel(),
-                                     "foam": np.zeros(grid_x.size),
-                                     WARMTH: np.full(grid_x.size, 30.0),  # salt water does not freeze here
-                                     "flow": np.tile((0.15, 0.08, 0.0), (grid_x.size, 1))})
+        mesh = sea_mesh(hf, waters.sea_level, f"{name} Sea")
         sea = add_object(mesh.name, mesh, collection, part="sea",
-                         materials=(look if look is not None else water_material(f"{name} Water"),))
+                         materials=(look if look is not None else water_material(f"{name} Water", origin),))
         sea.location = (0.0, 0.0, waters.sea_level)
+        sea[SEA_OF] = waters.sea_level
         made.append(sea)
     return made
 
+
+def sea_mesh(hf: Heightfield, level: float, name: str, *, seas: Sequence[tuple[int, int]] = ((0, 0),),
+             horizon: bool = True, deepest: float | None = None) -> bpy.types.Mesh:
+    """
+    The sea over a land, its surface at height 0.
+
+    :param level: How high it stands, metres.
+    :param seas: The lands that lie edge to edge with a sea of their own, this one among them: how many lands east and
+        north of this one each is.
+    :param horizon: Whether this is the one that has the sea past all of them, out to a horizon.
+    :param deepest: How deep it is out there, metres; by default as deep as over this land.
+    """
+    # Finer over the land's own water than out past it, where it is deep from a step off the land.
+    wide, deep_ = hf.extent
+    inner = np.linspace(-0.5, 0.5, 65)
+    reach = 12.0 * max(hf.extent)
+
+    def lines(size: float, places: Sequence[int]) -> Floats:
+        if not horizon:
+            return inner * size
+        found = np.unique(np.round(np.concatenate([inner + k for k in sorted(set(places))]), 9))
+        ends = found[0] * size, found[-1] * size
+        step = 2e-4 * size
+        return np.concatenate(((ends[0] + 0.5 * size - reach, ends[0] - step), found * size, (ends[1] + step, ends[1] - 0.5 * size + reach)))
+
+    x, y = lines(wide, [i for i, _ in seas]), lines(deep_, [j for _, j in seas])
+    grid_x, grid_y = np.meshgrid(x, y)
+    half = np.array((hf.width - 1, hf.height - 1)) * 0.5
+    bed = _bilinear(hf.data, grid_x / hf.cell_size + half[0], grid_y / hf.cell_size + half[1])
+    depth = level - bed
+    # Toward an edge no other sea joins and past it the bed falls away, or its last row would run on for ever.
+    away = [np.full_like(grid_x, -1.0)]
+    for (i, j), far in (((-1, 0), -grid_x / wide), ((1, 0), grid_x / wide), ((0, -1), -grid_y / deep_), ((0, 1), grid_y / deep_)):
+        if (i, j) not in seas:
+            away.append(far)
+    edge = np.max(away, axis=0)
+    beyond = np.maximum(np.abs(grid_x) / wide, np.abs(grid_y) / deep_) > 0.5 + 1e-9
+    deep = max(float(depth[~beyond].max()) if deepest is None else deepest, 0.02 * max(hf.extent))
+    depth = np.maximum(depth, deep * np.clip((edge - 0.42) / 0.08, 0.0, 1.0) * (depth > 0.0))
+    middle_x, middle_y = 0.5 * (x[1:] + x[:-1]), 0.5 * (y[1:] + y[:-1])
+    column, row = np.meshgrid(np.rint(middle_x / wide).astype(np.int64), np.rint(middle_y / deep_).astype(np.int64))
+    kept = np.ones(column.shape, dtype=np.bool_)
+    for i, j in seas:
+        if (i, j) != (0, 0):
+            kept &= (column != i) | (row != j)
+    flat = np.zeros(grid_x.shape)
+    made = grid_mesh(name, kept, x, y, flat, {
+        "water_depth": np.where(beyond, deep, depth), "foam": flat,
+        WARMTH: np.full(grid_x.shape, 30.0),  # salt water does not freeze here
+        "flow": np.broadcast_to(np.array((0.15, 0.08, 0.0)), (*grid_x.shape, 3)).copy()})
+    layer = made.uv_layers.active
+    if layer is not None:  # metres, whatever its size
+        corners = np.empty(len(made.loops), dtype=np.int32)
+        made.loops.foreach_get("vertex_index", corners)
+        co = np.empty(3 * len(made.vertices), dtype=np.float32)
+        made.vertices.foreach_get("co", co)
+        layer.uv.foreach_set("vector", co.reshape(-1, 3)[corners, :2].ravel())
+    return made
