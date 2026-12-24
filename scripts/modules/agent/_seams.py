@@ -69,11 +69,12 @@ _QUANTUM = 1e-7
 _FLIP = 1e-3
 #: Weight of view directions more than 30 degrees below the horizon ("GROUND").
 _UNDERSIDE = 0.25
-#: Minimum Stretch's iterations: its default of 10 leaves curved islands far from converged.
-FULL_ITERATIONS = 200
-#: Its iterations for a quick unwrap: a quarter of the time, and near enough to choose most cuts
-#: by (though some islands fold at one and not the other).
-QUICK_ITERATIONS = 50
+#: Minimum Stretch's iterations: its default of 10 leaves curved islands far from converged. From
+#: there on it takes steps of Newton's method, and stops by itself when the map no longer moves.
+FULL_ITERATIONS = 40
+#: Its iterations for a quick unwrap: half the time, and near enough to choose most cuts by (though
+#: some islands fold at one and not the other).
+QUICK_ITERATIONS = 20
 
 
 @dataclass

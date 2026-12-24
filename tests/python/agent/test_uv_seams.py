@@ -518,6 +518,48 @@ class UvSeamsTest(unittest.TestCase):
         self.assertEqual(passes[:2], [agent._seams.QUICK_ITERATIONS, agent._seams.FULL_ITERATIONS])
         self.assertEqual(len(tried), len(set(tried)), "an island no cut betters is tried again unchanged")
 
+    def test_hard_end_is_parted_from_the_rest(self) -> None:
+        # Every way to cut Suzanne's head leaves a worse end (an ear, an eye socket) than the whole
+        # was: a search that wants the worst piece better stops there, at a stretch of 0.25.
+        _ = bpy.ops.mesh.primitive_monkey_add()
+        obj = active()
+        _ = obj.modifiers.new("Subdivision", 'SUBSURF')
+        _ = bpy.ops.object.convert(target='MESH')
+        obj = active()
+        report = agent.uv.auto_seams(obj)
+        self.assertLess(report["stretch"]["p95"], 0.08)
+        self.assertEqual(agent.uv.overlaps(obj)["overlapping_faces"], 0)
+
+    def test_minimum_stretch_moves_with_its_pins(self) -> None:
+        # Five pins of a square laid out askew: Blender's solver once stopped far from the flattest
+        # map through them, stuck on how exactly a step met the pins.
+        _ = bpy.ops.mesh.primitive_grid_add(x_subdivisions=30, y_subdivisions=30)
+        obj = active()
+        mesh = mesh_of(obj)
+        corners = np.zeros(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", corners)
+        flat = positions(mesh)[corners, :2]
+        pinned = np.isin(corners, np.random.default_rng(1).choice(len(mesh.vertices), 5, replace=False))
+        # The pins on a turned, moved copy of the square; the other corners squashed and bent.
+        turn = np.array(((math.cos(0.4), -math.sin(0.4)), (math.sin(0.4), math.cos(0.4))))
+        goal = flat @ turn.T * 0.3 + 0.5
+        start = np.column_stack((flat[:, 0] * 0.25 + 0.05 * flat[:, 1] ** 2, flat[:, 1] * 0.4)) + 0.5
+        layer = mesh.uv_layers.active
+        assert layer is not None
+        layer.uv.foreach_set("vector", np.where(pinned[:, None], goal, start).astype(np.float32).ravel())
+        _ = layer.pin_ensure()
+        layer.pin.foreach_set("value", pinned)
+        _ = bpy.ops.object.mode_set(mode='EDIT')
+        _ = bpy.ops.mesh.select_all(action='SELECT')
+        _ = bpy.ops.uv.unwrap(method='MINIMUM_STRETCH', iterations=50, no_flip=False)
+        _ = bpy.ops.object.mode_set(mode='OBJECT')
+        layer = mesh.uv_layers.active
+        assert layer is not None
+        uvs = np.zeros(len(mesh.loops) * 2, dtype=np.float32)
+        layer.uv.foreach_get("vector", uvs)
+        np.testing.assert_allclose(uvs.reshape(-1, 2)[pinned], goal[pinned], atol=1e-6)
+        np.testing.assert_allclose(uvs.reshape(-1, 2), goal, atol=5e-6)
+
     def test_empty_mesh_and_errors_leave_uv_maps_alone(self) -> None:
         mesh = bpy.data.meshes.new("Empty")
         empty = bpy.data.objects.new("Empty", mesh)

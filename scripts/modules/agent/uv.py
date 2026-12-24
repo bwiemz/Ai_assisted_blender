@@ -1273,7 +1273,10 @@ def _best_cut(piece: Part, seams: npt.NDArray[np.bool_], keep: npt.NDArray[np.bo
               now: tuple[float, float], method: str, steps: int) -> _Cut | None:
     """
     The cut of one island (its ``seams`` now, those to ``keep``, and its edges' ``weights``) that
-    leaves the least of it overlapping, then the least stretch; None when none beats ``now``.
+    leaves the least of it overlapping, then the least stretch in its worst piece. When none beats
+    ``now``, the one with the least stretch over its pieces' area on average, if that does: it
+    parts the island's hard end from the rest, though that end alone is worse. An island
+    overlapping itself is split in any case: small enough pieces do not. Otherwise None.
     """
     faces = np.arange(len(piece.faces), dtype=np.int64)
     trials: list[tuple[npt.NDArray[np.bool_], int]] = []
@@ -1305,8 +1308,21 @@ def _best_cut(piece: Part, seams: npt.NDArray[np.bool_], keep: npt.NDArray[np.bo
     if steps != QUICK_ITERATIONS and len(ready) > _SHORTLIST and len(faces) > _QUICK_FACES:
         quick = tried(ready, QUICK_ITERATIONS)
         ready = [ready[k] for k in sorted(range(len(ready)), key=lambda k: quick[k][0])[:_SHORTLIST]]
-    score, cut = min(tried(ready, steps), key=lambda item: item[0], default=(now, None))
-    return cut if score < now else None
+    done = tried(ready, steps)
+    score, cut = min(done, key=lambda item: item[0], default=(now, None))
+    if score < now:
+        return cut
+
+    def mean(cut: _Cut) -> float:
+        area = np.bincount(charts(cut.piece.graph, cut.seams), weights=cut.piece.graph.areas)
+        return float(np.average(cut.p95, weights=area)) if area.sum() > 0.0 else np.inf
+
+    rest = sorted(((mean(cut), k) for k, (score, cut) in enumerate(done) if score[0] <= now[0]))
+    if now[0] > 0.0:
+        rest = [item for item in rest if len(done[item[1]][1].p95) > 1]
+    elif rest and rest[0][0] >= now[1]:
+        rest = []
+    return done[rest[0][1]][1] if rest else None
 
 
 @returns("islands", "seam_edges", "stretch", "angle", "seam_visibility_mean", "edge_visibility_mean", "iterations",
@@ -1336,11 +1352,12 @@ def auto_seams(obj: bpy.types.Object, *, max_stretch: float = 0.08, hard_angle: 
        area on one side, a slit from its boundary to the point furthest from it (a long part
        opened only at one end: an arm cut at the shoulder), and for one overlapping itself its
        seams that end inside it (a crease fading out) taken back, are each unwrapped on that
-       island alone; the one leaving the least of it overlapping, then the least stretch, is
-       kept if better than the island as it is. Islands of over 500 faces are first cut on
-       quick unwraps (50 Minimum Stretch iterations, a quarter of the time) until no cut betters
-       one, then every island on full ones (200) from there: some fold at one and lie flat at
-       the other.
+       island alone; the one leaving the least of it overlapping, then the least stretch in its
+       worst piece, is kept if better than the island as it is, or else the one with the least
+       stretch on average over its pieces' area (which parts an island's hard end from the
+       rest). Islands of over 500 faces are first cut on quick unwraps (20 Minimum Stretch
+       iterations) until no cut betters one, then every island on full ones (40) from there:
+       some fold at one and lie flat at the other.
 
     Routes cost their edges' world length, times 1 + 4 x visibility with ``hide``: where a cut
     has a choice of route (a slit opening a closed chart, a loop, a split's path near its

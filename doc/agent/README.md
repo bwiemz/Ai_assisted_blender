@@ -582,8 +582,9 @@ Add-ons and extensions installed into the stock config do not come across with i
     one-shoulder cape widened his chest past where his arms join. The error says to give
     `markers_from_mesh` the body mesh alone: delete the hair or cape from a copy to place the
     markers.
-- **Automatic seams** judge each candidate cut by unwrapping it, so they take minutes on dense
-  meshes: 2–3 minutes on a retopology of 10–12k quads, most of an ingest. Run them as a job.
+- **Automatic seams** judge each candidate cut by unwrapping it, so they take a while on dense
+  meshes: 4.5 seconds on 8k quads (111 before the Minimum Stretch solver was rewritten) and 17 on
+  26k triangles, on 4 cores. Run larger ones as a job.
   On generated assets the layout uses 0.17–0.31 of the texture, and a dressed character's thin
   cloth and hair can still overlap (16–21 % of Kaelen's and Lyra's faces when the seam search
   ends; the result warns).
