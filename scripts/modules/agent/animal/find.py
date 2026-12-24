@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import product
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import bpy
 import numpy as np
@@ -244,8 +244,9 @@ def _mapped(kind: Kind, trunk: _Trunk, at_kind: float, at: float) -> tuple[Float
 
 def guess(hock: float) -> str:
     """The kind whose legs are most like these, from the hock's height as a share of the hips'."""
-    return min(("DOG", "HORSE", "BEAR"), key=lambda name: abs(
-        KINDS[name].hind[2][2] / float(np.interp(KINDS[name].hind[0][0], *np.array(KINDS[name].trunk)[:, :2].T)) - hock))
+    # Where a leg stands out behind is a little under the joint.
+    return min(("DOG", "HORSE", "COW", "DEER", "BEAR"), key=lambda name: abs(
+        0.89 * KINDS[name].hind[2][2] / float(np.interp(KINDS[name].hind[0][0], *np.array(KINDS[name].trunk)[:, :2].T)) - hock))
 
 
 @returns(dynamic=True)
@@ -255,7 +256,7 @@ def find(mesh: bpy.types.Object, kind: str | None = None, *, forward: Sequence[f
     alone in its mesh, any size and facing any way.
 
     :param kind: DOG, CAT, HORSE, COW, DEER or BEAR, the most like it: how high its joints are where a skin
-        does not show them. By default told from its hocks: like a dog's, a horse's or a bear's.
+        does not show them. By default told from its hocks (a cat's are like a dog's).
     :param forward: The way it faces, if it is taken for the other.
     :return: World positions by joint, ``_l`` on its left: ``pelvis``, ``spine_1`` to ``spine_3``,
         ``neck_base``, ``neck_mid``, ``head_base``, ``nose``; ``belly_0`` to ``belly_3`` along its underside; ``scapula``, ``shoulder``, ``elbow``, ``carpus``,
@@ -271,6 +272,8 @@ def locate(mesh: bpy.types.Object, kind: str | None, forward: Sequence[float] | 
     """``find``, and the kind it went by."""
     if not isinstance(mesh, bpy.types.Object) or mesh.type != 'MESH':  # pyright: ignore[reportUnnecessaryIsInstance]
         raise TypeError(f"this needs a mesh object, not {shown(mesh)}")
+    if kind is None and mesh.data is not None:
+        kind = cast("str | None", mesh.data.get("agent_kind"))  # one made by ``body``
     model = None if kind is None else kind_of(kind)
     points = _surface_samples(mesh, _SAMPLES, 7)
     floor = float(points[:, 2].min())

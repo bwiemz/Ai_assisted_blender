@@ -53,6 +53,7 @@ __all__ = (
     "critique_submit",
     "diagnostic_sheet",
     "encoder_panels",
+    "film_strip",
     "generate_cancel",
     "generate_load",
     "generate_start",
@@ -774,6 +775,38 @@ def animal(kind: str | None, options: Mapping[str, Any], moving: Mapping[str, An
         told["speed"] = round(float(action["agent_speed"]), 4)
     bpy.context.view_layer.update()
     return told
+
+
+_FILM_OPTIONS = ("frames", "action", "frame_range", "view", "mode", "size", "columns", "follow", "feet", "ground", "loop")
+
+
+def film_strip(objects: Sequence[str], options: Mapping[str, Any], *, picture: bool = True) -> dict[str, Any]:
+    """
+    ``agent.filmstrip``: an animation measured and (with ``picture``) drawn, many frames in one PNG.
+
+    :param options: What ``filmstrip.strip`` takes; without ``picture`` those for the drawing are not used.
+    :return: ``filmstrip.strip``'s answer with ``png_base64`` in place of its file.
+    """
+    from . import filmstrip
+
+    unknown = [key for key in options if key not in _FILM_OPTIONS]
+    if unknown:
+        raise ValueError(f"unknown option {unknown[0]!r}{_schema.suggest(unknown[0], _FILM_OPTIONS)}")
+    figures = [resolve_object(name) for name in _names("objects", objects)]
+    given = {key: value for key, value in options.items() if value is not None}
+    if not picture:
+        kept = ("action", "frame_range", "feet", "ground", "loop")
+        return dict(filmstrip.measure(figures, **{key: given[key] for key in kept if key in given}))
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_film_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        found = dict(filmstrip.strip(figures, filepath=str(path), **given))
+        found["png_base64"] = base64.b64encode(path.read_bytes()).decode("ascii")
+    finally:
+        path.unlink(missing_ok=True)
+    del found["filepath"]
+    return found
 
 
 def landscape_cave(under: str | None, options: Mapping[str, Any]) -> dict[str, Any]:

@@ -90,6 +90,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `create` | A town, building, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, character, animal, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
 | `pointing` | What the person at Blender means by "this": what they selected, their viewpoint, and what they circled or drew an arrow to (below, "Showing the AI what you mean") |
 | `animal` | Four-legged animals: a dog, cat, horse, cow, deer or bear to start from, a skeleton with controls for any model of one, and gaits that suit its size (below, "Animals") |
+| `filmstrip` | An animation in one picture, many frames over a floor that stays still, and measured: sliding feet, joints that jump or shake, a broken loop (below, "Checking an animation") |
 | `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, the biomes of a climate with their plants, roads and villages, after a painted map if you like, through the seasons and hours, and their files for an engine (below, "Landscapes") |
 | `rocks` | Faceted stylized rocks: chiselled hulls with soft normals and box-mapped UVs |
 | `water` | Rivers on a terrain heightfield: the course along its flow, a water surface that never rises downstream, and flow and shoreline-foam maps |
@@ -146,6 +147,7 @@ The MCP server adds these tools to the stock set:
   season and hour) and `agent_cave` (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
+- `agent_film_strip`: an animation as one picture of many frames, with its sliding feet and jumps measured (see below)
 - `agent_pointed_at`: what the person selected, sees and has drawn on the model, as a picture and in
   names and face indices (see below)
 - `agent_spend_reserve`, `agent_spend_result` and `agent_spend_status`: paid generation, reserved
@@ -559,6 +561,30 @@ animal.gait(rig, "WALK", speed=0.8, in_place=False)  # going on over the ground
   Feet on the ground stay exactly where they are, the trunk sinks as far as the legs need, and the back bends as a
   cat's or a horse's does. Without `in_place=False` it stays in its place, for games: the action's `agent_speed` is the
   speed to move it at.
+
+### Checking an animation
+
+One screenshot does not show whether an animation is good. `agent_film_strip` draws many of its frames in one
+picture and measures every frame; in Python:
+
+```python
+from agent import filmstrip
+
+seen = filmstrip.strip("Hero")                  # seen["filepath"], seen["problems"]
+filmstrip.strip("Hero", frames=[14, 15, 16, 17])  # the frames of a problem, close together
+filmstrip.measure("Hero", action="Run")["ok"]   # only the numbers
+```
+
+- **The picture** has a cell for each frame. The floor's lines stay where they are in the scene (under a figure that
+  walks on the spot, they run by as the ground would), so a foot that stands stays by its line. A blue dot is a
+  foot that stands, an orange one a foot that slides, an orange ring a joint that jumps or shakes. The time line
+  under the cells shows when each foot stands, and when something goes wrong.
+- **`problems`**, the worst first, each says what, where, when and how much: `SLIDE` (`agent.mocap.foot_lock` holds a
+  foot still), `TWITCH` (one frame out of line), `JUMP` (from one frame to the next), `SHAKE` (`agent.mocap.smooth`
+  calms it), `STEPS` (the pose holds and jumps), `UNDER` (the ground) and `LOOP` (the last frame of a cycle is not its
+  first). What is too small to see for the figure's size is left out, and so is what is fast all along.
+- **Every frame is played** as the scene has it, so constraints, drivers, NLA strips and physics count. A humanoid's
+  and an `agent.animal`'s feet are known; name another rig's with `feet=[...]`.
 
 ### Showing the AI what you mean
 

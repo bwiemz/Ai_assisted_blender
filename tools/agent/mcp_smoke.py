@@ -293,7 +293,7 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_loop_abandon", "agent_run", "agent_render", "agent_memory", "agent_contact",
                      "agent_generate_3d", "agent_generate_status", "agent_generate_load",
                      "agent_generate_cancel", "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
-                     "agent_animal", "agent_pointed_at"):
+                     "agent_animal", "agent_film_strip", "agent_pointed_at"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -382,6 +382,11 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
         checks.check(dog.get("unreached_vertices") == 0 and run.get("armature") == dog.get("armature")
                      and run.get("speed", 0) > dog.get("speed", 0) > 1,
                      f"agent_animal makes a dog that trots, then gallops (got {json.dumps([dog, run])[:400]})")
+        strip = await session.call_tool("agent_film_strip", {"objects": [str(dog.get("mesh"))], "frames": 6, "size": 128})
+        seen = json.loads(text_of(strip) or "{}")
+        checks.check(any(isinstance(c, ImageContent) for c in strip.content) and seen.get("ok") is True
+                     and len(seen.get("frames", [])) == 6 and seen.get("in_place") is True,
+                     f"agent_film_strip draws and measures the gallop (got {json.dumps(seen)[:400]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nfor o in [o for o in bpy.data.objects if o.name.startswith('Dog')]:\n"
             "    bpy.data.objects.remove(o)\nresult = {}")}))

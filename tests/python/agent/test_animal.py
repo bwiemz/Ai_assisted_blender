@@ -20,7 +20,7 @@ from typing import Any, override
 import bpy
 import numpy as np
 import numpy.typing as npt
-from agent import _mcp, animal, create
+from agent import _mcp, animal, create, filmstrip
 from agent.animal.body import standing
 from agent.animal.find import error
 from agent.animal.gait import _FEET
@@ -214,6 +214,23 @@ class GaitTest(Clean):
                     np.testing.assert_allclose(tips[-1] - tips[0], np.broadcast_to(gone, (4, 3)), atol=1e-4)
                     fps = bpy.context.scene.render.fps
                     self.assertAlmostEqual(-float(gone[1]) * fps / count, action["agent_speed"], places=3)
+
+    def test_every_kind_moves_without_a_jolt(self) -> None:
+        bpy.context.scene.render.fps = 60
+        for kind in animal.KINDS:
+            made = animal.rig(animal.body(kind, detail=60))
+            self.assertEqual(made["kind"], kind)
+            for gait in ("WALK", "GALLOP"):
+                _ = animal.gait(bpy.data.objects[made["armature"]], gait)
+                seen = filmstrip.measure(made["armature"])
+                self.assertEqual([problem["says"] for problem in seen["problems"]], [], f"{kind} {gait}")
+                self.assertTrue(seen["in_place"])
+
+    def test_a_kind_is_told_from_its_legs(self) -> None:
+        for kind in ("DOG", "HORSE", "COW", "DEER", "BEAR"):
+            body = animal.body(kind, detail=60)
+            del body.data["agent_kind"]  # as any model comes
+            self.assertEqual(animal.rig(body)["kind"], kind)
 
     def test_it_goes_on_for_ever(self) -> None:
         _mesh, armature, _told = rigged("HORSE", bind=False)

@@ -38,9 +38,11 @@ Floats = npt.NDArray[np.float64]
 _GRAVITY = 9.81
 _REACH = 0.985  # how straight the upper two bones of a leg get
 _HEEL = 40  # how far a heel turns, degrees, for a leg to reach
-_PUSH = 0.8  # how far through its time on the ground a foot begins to roll over its toes
+_EASY = 12  # and how far before the trunk sinks instead
+_PUSH = 0.11  # how long a foot rolls over its toes before it leaves, in strides (half its time down at most)
 _ROLL = 38.0  # how far it has by the end, degrees
 _DEEPEST = 0.22  # how far the trunk may sink for the legs to reach, in hip heights
+_SOFT = 0.08  # how long the trunk takes to sink and rise again, in strides
 _FEET = ("hind_l", "fore_l", "hind_r", "fore_r")
 
 
@@ -110,6 +112,11 @@ class _Rig:
         for foot in _FEET:
             top, middle, low = (self.at(LEGS[foot][k]) for k in (1, 2, 3))
             self.limbs[foot] = (middle - top).length, (low - middle).length
+        #: How far a foot is one whose sole goes to its heel: 0 a dog's, 1 a bear's.
+        self.flat: dict[str, float] = {}
+        for foot in _FEET:
+            heel = self.ankles[foot] - balls[foot]
+            self.flat[foot] = min(1.0, max(0.0, (-heel.dot(self.forward) / max(heel.dot(self.up), 1e-9) - 0.75) / 0.2))
         self.reach: dict[str, float] = {foot: _REACH * sum(limb) for foot, limb in self.limbs.items()}
         #: The bones to key: the controls, and those turned themselves.
         solved = {bone for leg in LEGS.values() for bone in leg[1:]} | {name for name in self.rest if name.startswith("mch_")}
@@ -146,12 +153,14 @@ class _Paths:
     height: dict[str, Floats]
     down: dict[str, Floats]  # 0 in the air to 1 with the whole weight on it
     swing: dict[str, Floats]  # how far through the air, 0 to 1; 0 on the ground
+    near: dict[str, Floats]  # 1 on the ground, falling to 0 as it leaves and before it lands
     roll: dict[str, Floats]  # how far it has rolled over its toes, 0 to 1: up to 1 as it leaves, back through the air
 
 
 def _paths(model: _Gait, count: int, stance: float, lift: tuple[float, float], places: Mapping[str, float]) -> _Paths:
     phase = np.arange(count) / count
-    out = _Paths({}, {}, {}, {}, {})
+    push = min(0.5, _PUSH / model.duty)
+    out = _Paths({}, {}, {}, {}, {}, {})
     for foot, lands in zip(_FEET, model.down, strict=True):
         at = (phase - lands) % 1.0
         on = at < model.duty
@@ -168,16 +177,19 @@ def _paths(model: _Gait, count: int, stance: float, lift: tuple[float, float], p
         out.height[foot] = np.where(on, 0.0, rise * lift[0 if foot.startswith("hind") else 1])
         out.down[foot] = np.where(on, np.sin(np.pi * t), 0.0)
         out.swing[foot] = np.where(on, 0.0, u)
-        out.roll[foot] = np.where(on, np.clip((t - _PUSH) / (1.0 - _PUSH), 0.0, 1.0) ** 2, 1.0 - _ease(np.minimum(u / 0.85, 1.0)))
+        out.near[foot] = np.where(on, 1.0, _ease(np.clip(np.maximum(1.0 - u / 0.3, (u - 0.7) / 0.3), 0.0, 1.0)))
+        out.roll[foot] = np.where(on, np.clip((t - 1.0) / push + 1.0, 0.0, 1.0) ** 2, 1.0 - _ease(np.minimum(u / 0.85, 1.0)))
     return out
 
 
 class _Goal(NamedTuple):
-    """Where a foot goes: the ball's place, the toes' pitch and the cannon's turn (degrees, positive to the front)."""
+    """Where a foot goes: the ball's place, the toes' pitch and the cannon's turn (degrees, positive to the front), and
+    the ``least`` it may turn: under 0 the heel goes down, which a flat foot's on the ground does not."""
 
     ball: Vector
     pitch: float
     cannon: float
+    least: float = -90.0
 
 
 def _smooth(values: Floats, harmonics: int) -> Floats:
@@ -188,9 +200,21 @@ def _smooth(values: Floats, harmonics: int) -> Floats:
     return np.fft.irfft(waves, len(values))
 
 
-def _heel(ankle: Vector, ball: Vector, hip: Vector, want: float, left: Vector) -> tuple[float, float]:
+def _over(needs: Floats, reach: int) -> Floats:
+    """A smooth loop that is nowhere under ``needs``: the highest within ``reach`` frames, softened over as many."""
+    if reach < 1:
+        return needs
+    shifts = range(-reach, reach + 1)
+    wide = np.max([np.roll(needs, shift) for shift in shifts], axis=0)
+    weights = np.hanning(2 * reach + 3)[1:-1]
+    soft = np.sum([np.roll(wide, shift) * weight for shift, weight in zip(shifts, weights, strict=True)], axis=0)
+    return np.asarray(soft / weights.sum(), dtype=np.float64)
+
+
+def _heel(ankle: Vector, ball: Vector, hip: Vector, want: float, left: Vector, most: int = _HEEL, down: float = _HEEL
+          ) -> tuple[float, float]:
     """The least turn about the ball (degrees, positive towards the front) that brings the ankle within ``want`` of
-    the hip, and how far off it still is with the most it may turn."""
+    the hip, and how far off it still is with the ``most`` it may turn (``down`` with the heel to the ground)."""
 
     def off(degrees: float) -> float:
         return (ball + Quaternion(left, math.radians(degrees)) @ (ankle - ball) - hip).length - want
@@ -198,8 +222,10 @@ def _heel(ankle: Vector, ball: Vector, hip: Vector, want: float, left: Vector) -
     if off(0.0) <= 0.0:
         return 0.0, 0.0
     sign = 1.0 if off(0.5) < off(-0.5) else -1.0
+    if sign < 0.0:
+        most = min(most, max(0, int(down)))
     last = off(0.0)
-    for step in range(1, _HEEL + 1):
+    for step in range(1, most + 1):
         now = off(sign * step)
         if now <= 0.0:
             near, far = step - 1.0, float(step)
@@ -210,7 +236,7 @@ def _heel(ankle: Vector, ball: Vector, hip: Vector, want: float, left: Vector) -
         if now >= last:
             return sign * (step - 1.0), last
         last = now
-    return sign * _HEEL, last
+    return sign * most, last
 
 
 def _timed(model: _Gait, rig: _Rig, speed: float | None, stride: float | None, frames: int | None, fps: float
@@ -347,7 +373,8 @@ def _solved(rig: _Rig, turns: dict[str, Quaternion], heads: dict[str, Vector], g
         for foot, goal in goals.items():
             foot_bone, heel_bone = (f"ctrl_{foot[:4]}_{what}_{foot[-1]}" for what in ("foot", "heel"))
             hip = matrices[LEGS[foot][1]].to_translation()
-            more, short = _heel(_ankle(rig, foot, goal), goal.ball, hip, rig.reach[foot], rig.left)
+            more, short = _heel(_ankle(rig, foot, goal), goal.ball, hip, rig.reach[foot], rig.left,
+                                down=goal.cannon - goal.least)
             heads[foot_bone] = goal.ball + (hip - goal.ball).normalized() * short
             turns[foot_bone] = rig.lean(goal.pitch) @ rig.turn(foot_bone)
             turns[heel_bone] = rig.lean(goal.cannon + more) @ rig.turn(heel_bone)
@@ -365,7 +392,7 @@ def _sinking(rig: _Rig, foot: str, goal: _Goal, hip: Vector) -> float:
     ankle, reach, deepest = _ankle(rig, foot, goal), rig.reach[foot], _DEEPEST * rig.hips
 
     def reaches(down: float) -> bool:
-        return _heel(ankle, goal.ball, hip - rig.up * down, reach, rig.left)[1] <= 0.0
+        return _heel(ankle, goal.ball, hip - rig.up * down, reach, rig.left, _EASY, goal.cannon - goal.least)[1] <= 0.0
 
     if reaches(0.0):
         return 0.0
@@ -397,9 +424,8 @@ def _moving(rig: _Rig, model: _Gait, count: int, stride: float, travel: float, l
     beats = 1 if model.flex > 0.0 else 2
     lengths = {foot: (rig.at(LEGS[foot][1]) - rig.balls[foot]).length for foot in _FEET}
     identity = {name: Matrix.Identity(4) for name in rig.rest}
-    poses: list[tuple[dict[str, Quaternion], dict[str, Vector], dict[str, _Goal]]] = []
-    sink = 0.01 * tall
-    for i in range(count):
+
+    def pose(i: int) -> tuple[dict[str, Quaternion], dict[str, Vector], dict[str, _Goal]]:
         fore, hind = float(ends["fore"][i]), float(ends["hind"][i])
         pitch = -math.degrees(math.atan2(fore - hind, rig.trunk * 2.0))  # nose up is under 0
         swing = {foot: (float(paths.ahead[foot][i]) - places[foot]) / max(0.5 * stance, 1e-9) for foot in _FEET}
@@ -443,12 +469,38 @@ def _moving(rig: _Rig, model: _Gait, count: int, stride: float, travel: float, l
             tip = rig.lean(_ROLL * over) @ toe
             ball = rig.balls[foot] + rig.forward * ahead + (toe - tip)
             dropped = (rig.lean(curl) @ toe - tip).dot(rig.up)
-            goals[foot] = _Goal(ball + rig.up * max(height, -dropped), curl, cannon)
-        matrices, _ = rig.solver.solve(identity, turns, heads)
-        for foot, goal in goals.items():
-            if paths.swing[foot][i] == 0.0:
-                sink = max(sink, _sinking(rig, foot, goal, matrices[LEGS[foot][1]].to_translation()))
-        poses.append((turns, heads, goals))
+            least = -_HEEL * (1.0 - rig.flat[foot] * float(paths.near[foot][i]))
+            goals[foot] = _Goal(ball + rig.up * max(height, -dropped), curl, max(cannon, least), least)
+        return turns, heads, goals
+
+    def lacking(end: str) -> Floats:
+        """How far an end of the trunk must sink, frame by frame, for its legs to reach where they stand."""
+        needs = np.zeros(count)
+        for i in range(count):
+            turns, heads, goals = pose(i)
+            matrices, _ = rig.solver.solve(identity, turns, heads)
+            for foot in (f"{end}_l", f"{end}_r"):
+                if paths.swing[foot][i] == 0.0:
+                    needs[i] = max(needs[i], _sinking(rig, foot, goals[foot], matrices[LEGS[foot][1]].to_translation()))
+        return needs
+
+    # Each end sinks as its legs land and leave, and rises between; what is still lacking then, all along.
+    sinks = {end: _over(lacking(end), max(1, round(_SOFT * count))) for end in ("hind", "fore")}
+    ends = {end: ends[end] - sinks[end] for end in ends}
+    sink = max(0.01 * tall, *(float(lacking(end).max()) for end in ends))
+    poses = [pose(i) for i in range(count)]
+    # A heel turns for its leg to reach before it must, and back after.
+    for foot in _FEET:
+        turned = np.zeros(count)
+        for i, (turns, heads, goals) in enumerate(poses):
+            matrices, _ = rig.solver.solve(identity, turns, {"body": heads["body"] - rig.up * sink})
+            hip = matrices[LEGS[foot][1]].to_translation()
+            goal = goals[foot]
+            turned[i] = _heel(_ankle(rig, foot, goal), goal.ball, hip, rig.reach[foot], rig.left, down=goal.cannon - goal.least)[0]
+        soft = max(1, round(0.5 * _SOFT * count))
+        more = _over(np.maximum(turned, 0.0), soft) - _over(np.maximum(-turned, 0.0), soft)
+        for i, (_turns, _heads, goals) in enumerate(poses):
+            goals[foot] = goals[foot]._replace(cannon=max(goals[foot].cannon + float(more[i]), goals[foot].least))
     out: list[dict[str, Matrix]] = []
     for k in range(count + 1):
         turns, heads, goals = poses[k % count]

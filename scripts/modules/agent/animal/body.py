@@ -278,6 +278,7 @@ def body(kind: str = "DOG", *, height: float | None = None, detail: int = 90, na
     layer.data.foreach_set("color", paint.ravel())
     mesh.materials.append(_coat())
     mesh["agent_scale"] = scale
+    mesh["agent_kind"] = kind.upper()
     obj = bpy.data.objects.new(label, mesh)
     scene = bpy.context.scene
     if scene is None:

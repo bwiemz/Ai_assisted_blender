@@ -33,6 +33,7 @@ _FUNCTIONS = frozenset((
     "critique_submit",
     "diagnostic_sheet",
     "encoder_panels",
+    "film_strip",
     "generate_cancel",
     "generate_load",
     "generate_start",
