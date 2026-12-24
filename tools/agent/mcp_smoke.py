@@ -293,7 +293,8 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      "agent_loop_abandon", "agent_run", "agent_render", "agent_memory", "agent_contact",
                      "agent_generate_3d", "agent_generate_status", "agent_generate_load",
                      "agent_generate_cancel", "agent_landscape", "agent_landscape_change", "agent_cave", "agent_create",
-                     "agent_animal", "agent_film_strip", "agent_pointed_at"):
+                     "agent_animal", "agent_film_strip", "agent_scene_map",
+                     "agent_find_space", "agent_pointed_at"):
             checks.check(name in tools, f"tool {name} registered")
         exec_props = tools["execute_blender_code"].inputSchema["properties"]
         checks.check("checkpoint" in exec_props, "execute_blender_code has a checkpoint option")
@@ -377,6 +378,14 @@ async def run_session(port: int, checks: Checks, labels: str, critic: str) -> No
                      f"agent_create makes a rock and changes it (got {json.dumps(rock)[:300]})")
         _ = json_of(await session.call_tool("execute_blender_code", {"code": (
             "import bpy\nbpy.data.objects.remove(bpy.data.objects['Smoke Rock'])\nresult = {}")}))
+        plan = await session.call_tool("agent_scene_map", {"size": 400})
+        where = {} if plan.isError else json.loads(text_of(plan))
+        cube = next((item for item in where.get("items", []) if item["name"] == "Cube"), {})
+        checks.check(any(isinstance(c, ImageContent) for c in plan.content) and cube.get("size") == [2.0, 2.0, 2.0]
+                     and bool(where.get("floors")), f"agent_scene_map shows and lists the cube (got {text_of(plan)[:300]})")
+        beside = json_of(await session.call_tool("agent_find_space", {"size": [1, 1, 1], "near": "Cube"}))
+        checks.check(bool(beside.get("spots")) and beside["spots"][0]["at"][:2] != [0.0, 0.0],
+                     f"agent_find_space finds a place beside the cube (got {json.dumps(beside)[:300]})")
         dog = json_of(await session.call_tool("agent_animal", {"kind": "DOG", "gait": "TROT", "at": [0, 9, 0]}))
         run = json_of(await session.call_tool("agent_animal", {"name": dog.get("mesh"), "gait": "GALLOP"}))
         checks.check(dog.get("unreached_vertices") == 0 and run.get("armature") == dog.get("armature")

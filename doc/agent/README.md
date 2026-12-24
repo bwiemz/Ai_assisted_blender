@@ -90,6 +90,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `create` | A town, building, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, character, animal, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
 | `pointing` | What the person at Blender means by "this": what they selected, their viewpoint, and what they circled or drew an arrow to (below, "Showing the AI what you mean") |
 | `animal` | Four-legged animals: a dog, cat, horse, cow, deer or bear to start from, a skeleton with controls for any model of one, and gaits that suit its size (below, "Animals") |
+| `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
 | `filmstrip` | An animation in one picture, many frames over a floor that stays still, and measured: sliding feet, joints that jump or shake, a broken loop (below, "Checking an animation") |
 | `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, the biomes of a climate with their plants, roads and villages, after a painted map if you like, through the seasons and hours, and their files for an engine (below, "Landscapes") |
 | `rocks` | Faceted stylized rocks: chiselled hulls with soft normals and box-mapped UVs |
@@ -147,6 +148,8 @@ The MCP server adds these tools to the stock set:
   season and hour) and `agent_cave` (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
+- `agent_scene_map`: the scene's things and its free places, listed and as a numbered plan (see below)
+- `agent_find_space`: where a thing fits (against a wall, on a table, near another), and puts it there (see below)
 - `agent_film_strip`: an animation as one picture of many frames, with its sliding feet and jumps measured (see below)
 - `agent_pointed_at`: what the person selected, sees and has drawn on the model, as a picture and in
   names and face indices (see below)
@@ -561,6 +564,31 @@ animal.gait(rig, "WALK", speed=0.8, in_place=False)  # going on over the ground
   Feet on the ground stay exactly where they are, the trunk sinks as far as the legs need, and the back bends as a
   cat's or a horse's does. Without `in_place=False` it stays in its place, for games: the action's `agent_speed` is the
   speed to move it at.
+
+### What is where, and what fits
+
+An agent that places things by guessed numbers puts chairs into tables. `agent_scene_map` tells it in one answer what
+is where and what is free, and `agent_find_space` where a thing fits. In Python:
+
+```python
+from agent import scenemap
+
+seen = scenemap.survey()                              # seen["items"], seen["floors"], a plan at seen["filepath"]
+scenemap.survey(near="Table", reach=2.0)              # only what is around the table
+scenemap.fit("Sofa", against="WALL", place=True)      # its back to a wall, and put there
+scenemap.fit("Vase", on="Bookcase")["spots"]          # where on the shelves there is height for it
+scenemap.fit((1.2, 0.6, 2.2), against="WALL", front=0.7)  # a wardrobe's size, with room for its doors
+```
+
+- **`items`**: each thing with its place, its size along its own axes, what it stands on (or hangs from), and what is
+  next to it, how far off and which way. A rig with its figure, a made house or an imported chair's parts under an
+  Empty are one thing; four or more alike are one entry. The numbers are those on the plan.
+- **`floors`**: all that can be stood on, table tops and shelves too, with how much of it is free, how high, and the
+  largest empty rectangles. The inside of a solid thing, a wall or a lake is no free place.
+- **The plan** is seen from above, with metres along its sides, and cut open under a ceiling; free floor is blue.
+- **`fit`** looks for places square to the walls (whichever way the room is turned) that are level, clear on all
+  sides and high enough. It tells how far it is to what is on each side; when nothing fits, `why` tells the largest
+  place there is. A thing's front is its -Y side. Grass is not in a house's way; trees are.
 
 ### Checking an animation
 

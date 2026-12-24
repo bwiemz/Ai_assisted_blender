@@ -54,6 +54,7 @@ __all__ = (
     "diagnostic_sheet",
     "encoder_panels",
     "film_strip",
+    "find_space",
     "generate_cancel",
     "generate_load",
     "generate_start",
@@ -81,6 +82,7 @@ __all__ = (
     "render",
     "resolve_object",
     "rna_schema",
+    "scene_map",
     "snapshot",
 )
 
@@ -807,6 +809,35 @@ def film_strip(objects: Sequence[str], options: Mapping[str, Any], *, picture: b
         path.unlink(missing_ok=True)
     del found["filepath"]
     return found
+
+
+def scene_map(options: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.scenemap.survey``: what is where and what is free, with a plan of it.
+
+    :param options: What ``survey`` takes but ``filepath``.
+    :return: Its answer, with the plan as ``png_base64`` in place of its file (unless ``picture`` is off).
+    """
+    from . import scenemap
+
+    fd, name = tempfile.mkstemp(suffix=".png", prefix="agent_plan_")
+    os.close(fd)
+    path = Path(name)
+    try:
+        found = dict(scenemap.survey(filepath=str(path), **options))
+        if "filepath" in found:
+            found["png_base64"] = base64.b64encode(path.read_bytes()).decode("ascii")
+            del found["filepath"]
+    finally:
+        path.unlink(missing_ok=True)
+    return found
+
+
+def find_space(thing: str | Sequence[float], options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.scenemap.fit``: where a thing fits, and with ``place`` put there."""
+    from . import scenemap
+
+    return scenemap.fit(thing, **options)
 
 
 def landscape_cave(under: str | None, options: Mapping[str, Any]) -> dict[str, Any]:
