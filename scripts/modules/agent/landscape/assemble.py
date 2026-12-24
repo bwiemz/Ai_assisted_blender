@@ -39,6 +39,7 @@ from ..terrain import (
 from ._make import LANDSCAPE, all_or_nothing, keep, made_since, on_grid
 from ._own import (
     ANEW,
+    LAYERS,
     LOCKS,
     bare,
     deleted,
@@ -279,14 +280,14 @@ def build(
     :param replace: Take away the landscape of that name an earlier call made (``replaced``), or the one given
         here by its collection or name, once the new one is whole, which is put where it was. No other goes,
         whatever its name, and what anyone else put in its collection stays, moved to the one that was in.
-    :param discard_edits: Replace it even if its terrain was sculpted, or parts of it were locked or made anew
+    :param discard_edits: Replace it even if its terrain was sculpted or given layers, or parts of it were locked or made anew
         (``regenerate``) since it was built, which this undoes.
     :param export_dir: Also write it for an engine there (``export``).
     :param engine: UE5, UNITY or RAW16.
     :return: What was made: object names, each biome's share of the land, rivers and falls with
         places and sizes, caves, plants by kind, files, and ``notes`` on what the land had no
         place for.
-    :raises ValueError: For a setting out of range, or when the landscape to replace is sculpted, locked or made anew
+    :raises ValueError: For a setting out of range, or when the landscape to replace is sculpted, layered, locked or made anew
         in part, or not to be told from others. On an error nothing is made, and nothing taken away.
     """
     settings: dict[str, Any] = {
@@ -455,9 +456,10 @@ def _dig(terrain: bpy.types.Object, land: Land, count: int, reach: float, seed: 
     return made, clear
 
 
-def shape_of(terrain: bpy.types.Object) -> str:
-    """What a terrain's ground is now, to tell later whether it was changed by hand."""
-    return zlib.crc32(_co(terrain).tobytes()).to_bytes(4, "big").hex()
+def shape_of(terrain: bpy.types.Object | npt.NDArray[np.float32]) -> str:
+    """What a terrain's ground, or the places of its vertices, is now, to tell later whether it was changed by hand."""
+    co = terrain if isinstance(terrain, np.ndarray) else _co(terrain)
+    return zlib.crc32(co.tobytes()).to_bytes(4, "big").hex()
 
 
 def _co(terrain: bpy.types.Object) -> npt.NDArray[np.float32]:
@@ -521,10 +523,11 @@ def sculpted(landscape: str | bpy.types.Collection | bpy.types.Object | None = N
 
 def at_stake(landscape: str | bpy.types.Collection | bpy.types.Object | None = None) -> list[str]:
     """What was done to a landscape since it was built that building it again undoes: ``changed by hand``, ``made anew in
-    part``, ``locked in part``."""
+    part``, ``locked in part``, ``given layers``."""
     home = meant(landscape)
     return [what for what, there in (("changed by hand", sculpted(home)), ("made anew in part", kept_list(home, ANEW)),
-                                     ("locked in part", kept_list(home, LOCKS))) if there]
+                                     ("locked in part", kept_list(home, LOCKS)), ("given layers", kept_list(home, LAYERS)))
+            if there]
 
 
 @returns(dynamic=True)
@@ -536,7 +539,7 @@ def change(landscape: str | bpy.types.Collection | bpy.types.Object | None = Non
     ``hour`` alone changes at once, without building.
 
     :param landscape: Its collection, its name or an object of it; by default the only one there is.
-    :param discard_edits: Go on even if its terrain was sculpted, or parts of it were locked or made anew
+    :param discard_edits: Go on even if its terrain was sculpted or given layers, or parts of it were locked or made anew
         (``regenerate``) since it was built, which this undoes.
     :param frame: Keyframe the ``season`` and the ``hour`` there, for days and years to go by; only with no
         other setting.

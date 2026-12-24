@@ -48,7 +48,8 @@ from ..terrain import (
     generate,
 )
 from ._make import LANDSCAPE, all_or_nothing, keep, on_grid
-from ._own import ANEW, LOCKS, kept_list, meant, owned, terrain_of
+from ._own import ANEW, LAYERS, LOCKS, kept_list, meant, owned, terrain_of
+from ._stack import Stack, looks_of
 from .assemble import MAPS, sculpted, shape_of, style_named
 from .biomes import BIOMES, Biome, Cover, Planting, _apart, cover, plant
 from .caves import RECORD as CAVE
@@ -87,6 +88,8 @@ _SHAPES = ("MOUNTAINS", "HILLS", "PLAINS", "PLATEAU")
 _COVERS = tuple(name for name, mark in LEGEND.items() if mark.layer == "COVER" and name not in ("ROAD", "VILLAGE"))
 #: The kinds of land whose shape is one figure over the whole map: what stands in for their detail in a part of it.
 _DETAIL_OF = {"VOLCANO": "MOUNTAINS", "CANYON": "BADLANDS", "ISLANDS": "HILLS", "COAST": "HILLS"}
+#: How far a layer has to move the ground for it to look its new height and slope in full, metres.
+_SEEN = 0.5
 #: The fewest cells there is any sense in making anew.
 _FEWEST = 60
 
@@ -539,10 +542,10 @@ class _Growth:
 
 
 def _replant(land: _Land, hf: Heightfield, free: Mask, cleared: Mask, regrown: Mask, planted: Sequence[Planting],
-             table: Mapping[str, Biome], name: str, seed: int) -> _Growth:
+             table: Mapping[str, Biome], owed: F32 | None, name: str, seed: int) -> _Growth:
     """
     Take the plants off the ``cleared`` cells and put those of ``planted`` that stand on ``regrown`` ones there, clear of
-    those that stay, which rise and sink with the ground.
+    those that stay, which rise and sink with the ground. ``owed``: how far it has risen since they last did.
     """
     out = _Growth()
     rises = (hf.data - land.hf.data).astype(np.float32)
@@ -575,6 +578,8 @@ def _replant(land: _Land, hf: Heightfield, free: Mask, cleared: Mask, regrown: M
         more = new.pop(kinds[obj], None)
         at = land.cells(points)
         rise = np.where(free[at] & ~gone[obj], _at(rises, hf, points), 0.0)
+        if owed is not None:
+            rise += np.where(gone[obj], 0.0, _at(owed, hf, points))
         if more is None and not gone[obj].any() and not rise.any():
             continue
         if more is not None:  # in the object's own place, if it is not the ground's
@@ -686,8 +691,26 @@ def _resettled(land: _Land, hf: Heightfield, free: Mask, edge: int, there: Ways,
 # -- In the file ----------------------------------------------------------------------------------
 
 
-def _set_ground(land: _Land, hf: Heightfield, laid: Cover, share: F32) -> None:
-    """Move the ground's vertices to where they are now, and mix in the new colours by ``share``. What does not
+def _mixed(looks: Mapping[str, F32], laid: Cover, at: tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]], share: F32
+           ) -> dict[str, F32]:
+    """The colour and the warmth of the ground's vertices, by attribute, with those of a new cover mixed in by ``share``.
+    ``at``: the vertices' cells."""
+    grids = {COLOUR: np.concatenate((laid.colour, laid.layers["ROCK"][..., None]), axis=2), WARMTH: laid.temperature}
+    out: dict[str, F32] = {}
+    for key, values in looks.items():
+        on = share > 0.0
+        out[key] = values.copy()
+        out[key][on] += (grids[key][at][on] - values[on]) * (share[on, None] if values.ndim == 2 else share[on])
+    return out
+
+
+def _risen(rise: Floats) -> F32:
+    """How much of the look of its new height and slope each vertex takes on that the ground's layers move so far."""
+    return np.minimum(np.abs(rise) / _SEEN, 1.0).astype(np.float32)
+
+
+def _set_ground(land: _Land, hf: Heightfield, looks: Mapping[str, F32]) -> None:
+    """Move the ground's vertices to where they are now, and give them their new ``looks``, if any. What does not
     change is not written."""
     terrain = land.terrain
     if cast(bpy.types.Mesh, terrain.data).users > 1:
@@ -701,20 +724,23 @@ def _set_ground(land: _Land, hf: Heightfield, laid: Cover, share: F32) -> None:
     if moved.any():
         co[2::3][moved] = hf.data[at][moved]
         mesh.vertices.foreach_set("co", co)
-    mixed = share[at]
-    if mixed.any():
-        for key, grid in ((COLOUR, np.concatenate((laid.colour, laid.layers["ROCK"][..., None]), axis=2)),
-                          (WARMTH, laid.temperature[..., None])):
-            attribute: Any = mesh.attributes.get(key)
-            if attribute is None or len(attribute.data) != count:
-                continue  # taken away, or painted another way, by hand
-            values = np.empty((count, grid.shape[2]), dtype=np.float32)
-            what = "color" if grid.shape[2] == 4 else "value"
-            attribute.data.foreach_get(what, values.ravel())
-            on = mixed > 0.0
-            values[on] += (grid[at][on] - values[on]) * mixed[on, None]
-            attribute.data.foreach_set(what, values.ravel())
+    for key, values in looks.items():
+        attribute: Any = mesh.attributes[key]
+        attribute.data.foreach_set("color" if key == COLOUR else "value", values.ravel())
     mesh.update()
+
+
+def _set_under(stack: Stack, looks: Mapping[str, F32]) -> None:
+    """After ``_set_ground``: what it did is the ground under the layers', which lie on it as before."""
+    mesh = stack.mesh
+    co = np.empty(3 * len(stack.z), dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    z = stack.rebase(co[2::3].copy())
+    if (z != co[2::3]).any():
+        co[2::3] = z
+        mesh.vertices.foreach_set("co", co)
+        mesh.update()
+    stack.write(looks)
 
 
 def _swap(obj: bpy.types.Object, mesh: bpy.types.Mesh) -> None:
@@ -804,7 +830,8 @@ def regenerate(
     """
     Make one part of a landscape anew and leave the rest exactly as it is, sculpted and moved by hand or not: another
     mountain, wood or village where one was, or something else there. Locked areas (``lock``) in it stay too, and so do
-    its waters, its caves and the roads that lead out of it, with the ground they lie on.
+    its waters, its caves and the roads that lead out of it, with the ground they lie on. The ground's layers (``layering``)
+    stay, on other ground.
 
     :param what: What to make anew: LAND (the ground as it was in the large, with other ridges and hollows, and what
         grows on it), PLANTS (what grows, on the same ground) or VILLAGES (their houses and lanes, laid out another way); or
@@ -851,9 +878,12 @@ def regenerate(
     layer = bpy.context.view_layer
     if layer is not None:
         layer.update()
-    by_hand = sculpted(home)
     land = _read(home)
     old, waters = land.hf, land.waters
+    by_hand, owed, stack = sculpted(home), None, None
+    if kept_list(home, LAYERS):
+        stack, stood, clean = Stack.open(home, terrain)
+        by_hand, owed = not clean, stack.on_grid(stack.rise() - stood, old)
     shapes = [] if area is None else _shapes(area, terrain)
     closed = [each for area_ in locks(home) for each in area_["shapes"]]
     free = _free(shapes, closed, old)
@@ -886,8 +916,12 @@ def regenerate(
     if wish.biome is not None:
         _overlay(found, wish.biome, _wood(free, ease, start))
     climate = settings["climate"]
-    laid = cover(hf, waters, climate=climate if isinstance(climate, str) else (float(climate[0]), float(climate[1])),
-                 biomes=settings["biomes"], regions=found or None, table=table, talus=talus, worn=ways.worn, seed=first)
+
+    def covered(ground: Heightfield, loose: F32 | None) -> Cover:
+        return cover(ground, waters, climate=climate if isinstance(climate, str) else (float(climate[0]), float(climate[1])),
+                     biomes=settings["biomes"], regions=found or None, table=table, talus=loose, worn=ways.worn, seed=first)
+
+    laid = covered(hf, talus)
     share = np.zeros(free.shape, np.float32)
     if wish.ground or wish.biome is not None:
         share = _smoothstep(0.0, 1.0, _away(~free, ease) / np.float32(ease))
@@ -896,6 +930,19 @@ def regenerate(
         if trodden.any():
             share = np.maximum(share, _smoothstep(0.0, 1.0, _near(trodden, 4.0)))
     share = np.where(free, share, 0.0).astype(np.float32)
+    mesh = cast(bpy.types.Mesh, terrain.data)
+    at = land.cells(_co(mesh))
+    looks = _mixed(looks_of(mesh), laid, at, share[at]) if share.any() else {}
+    under: dict[str, F32] = {}
+    if stack is not None:  # the ground under the layers looks as it would without them
+        rise = stack.rise()
+        risen = stack.on_grid(rise, old)
+        lies = bool((risen[share > 0.0] != 0.0).any())
+        under = _mixed(stack.looks(), covered(Heightfield(hf.data - risen, old.cell_size), talus) if lies else laid, at, share[at])
+        if lies:  # and with them, as it does whenever they are turned on
+            new = _mixed(under, covered(hf, None), at, _risen(rise))
+            for key, values in looks.items():
+                values[share[at] > 0.0] = new[key][share[at] > 0.0]
     # All plants of the area go and others come; or, about a village, those in its way, and some come where the old one was.
     regrown = free if wish.plants else free & were.clear & ~ways.clear
     cleared = free if wish.plants else free & (were.clear != ways.clear)
@@ -907,13 +954,15 @@ def regenerate(
         added = build_ways(ways, hf, home, name=name, style=style, warmth=laid.temperature, seed=start) if ways is not there else []
         for obj in added:
             _beside(obj, terrain)
-        growth = _replant(land, hf, free, cleared, regrown, planted, laid.table, name, start)
+        growth = _replant(land, hf, free, cleared, regrown, planted, laid.table, owed, name, start)
         kept = _staying(land, free, going, bool(closed and shapes and (_covered(shapes, old) & ~free).any()))
     # Nothing can fail from here on.
     done = {"houses": sum(obj in land.houses for obj in going), "roads": sum(obj in land.roads for obj in going)}
-    _set_ground(land, hf, laid, share)
-    for obj, mesh in growth.meshes.items():
-        _swap(obj, mesh)
+    _set_ground(land, hf, looks)
+    if stack is not None:
+        _set_under(stack, under)
+    for obj, others in growth.meshes.items():
+        _swap(obj, others)
     _drop(going)
     keep(home, *added, *growth.added)
     if not by_hand:
@@ -922,10 +971,10 @@ def regenerate(
     home[ANEW] = json.dumps([*before, {"what": names, "seed": start, "shapes": shapes, "locked": closed, "edge": ease, "biome": wish.biome}])
     drop_unused()
     moved = np.abs(hf.data - old.data)
-    under = [called for called, x, y in land.others if moved[land.cells(np.array([[x, y, 0.0]]))][0] > 0.05]
-    if under:
-        notes.append(f"the ground moved under what others put there: {', '.join(under[:8])}"
-                     + (f" and {len(under) - 8} more" if len(under) > 8 else ""))
+    standing = [called for called, x, y in land.others if moved[land.cells(np.array([[x, y, 0.0]]))][0] > 0.05]
+    if standing:
+        notes.append(f"the ground moved under what others put there: {', '.join(standing[:8])}"
+                     + (f" and {len(standing) - 8} more" if len(standing) > 8 else ""))
     shares = {each: float(weight[free].mean()) for each, weight in laid.weights.items()}
     return {
         "collection": home.name, "what": names, "seed": start, "area": round(float(free.mean()), 4),

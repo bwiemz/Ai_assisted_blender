@@ -21,6 +21,11 @@ or one after a map (``painted``), what is where as shapes or a picture::
     agent.landscape.lock({"at": (40, 60), "radius": 50}, name="Old wood")
     agent.landscape.regenerate("MOUNTAINS", {"at": (-120, 150), "radius": 95})
 
+``layer`` lays hills, valleys or terraces over the ground, or what you sculpt, to turn off, weaken or take away later::
+
+    agent.landscape.layer("Crater", "LOWER", {"at": (60, 80), "radius": 45}, height=12)
+    agent.landscape.change_layer("Crater", strength=0.5)
+
 ``change`` builds it again with other settings; ``season`` and ``daylight`` set the time of the year and
 the day at once, and can be keyframed.
 
@@ -41,6 +46,7 @@ from . import (
     biomes,
     caves,
     ground,
+    layering,
     painted,
     plants,
     regions,
@@ -66,6 +72,7 @@ from .assemble import (
 )
 from .biomes import BIOMES, CLIMATES, Biome, Plant
 from .caves import dig
+from .layering import change_layer, layer, layers, remove_layer
 from .painted import LEGEND
 from .regions import lock, locks, regenerate, unlock
 from .rivers import carve
@@ -89,10 +96,14 @@ __all__ = (
     "carve",
     "caves",
     "change",
+    "change_layer",
     "daylight",
     "dig",
     "export",
     "ground",
+    "layer",
+    "layering",
+    "layers",
     "lock",
     "locks",
     "make_land",
@@ -102,6 +113,7 @@ __all__ = (
     "regenerate",
     "regions",
     "remove",
+    "remove_layer",
     "replaced",
     "rivers",
     "roads",

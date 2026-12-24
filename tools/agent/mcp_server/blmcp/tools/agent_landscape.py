@@ -119,8 +119,9 @@ def register(mcp: FastMCP) -> None:
         ``settings``: tells what it was built from.
 
         ``name``: which landscape, by its collection or any object of it, if there are several.
-        ``discard_edits``: go on even if its ground was sculpted, or part of it locked or made anew since,
-        which is undone then. To change one part and keep the rest: ``agent_landscape_regenerate``.
+        ``discard_edits``: go on even if its ground was sculpted or given layers, or part of it locked or made anew since,
+        which is undone then. To change one part and keep the rest: ``agent_landscape_regenerate``,
+        ``agent_landscape_layer``.
         """
         given = dict(settings or {})
         if "map" in given:
@@ -180,6 +181,41 @@ def register(mcp: FastMCP) -> None:
         return _as_dict(call_agent("landscape_lock", {
             "area": cast("dict[str, object] | list[object] | str | None", area), "area_name": area_name, "unlock": unlock,
             "name": name}))
+
+    @mcp.tool(annotations=ToolAnnotations(title="Agent: Landscape Layers", destructiveHint=False))
+    def agent_landscape_layer(
+        layer: str | None = None,
+        what: Literal["MOUNTAINS", "HILLS", "PLAINS", "PLATEAU", "RAISE", "LOWER", "SMOOTH", "TERRACES"] | None = None,
+        area: dict[str, Any] | list[dict[str, Any]] | str | None = None,
+        height: float | None = None,
+        edge: float | None = None,
+        seed: int | None = None,
+        strength: float | None = None,
+        on: bool | None = None,
+        active: bool | None = None,
+        rename: str | None = None,
+        remove: Literal["AWAY", "KEEP"] | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Shape a landscape's ground in layers that can be turned off, weakened or taken away at any time, with the ground
+        under them as it was. Prefer it to ``agent_landscape_regenerate`` while the person is still trying things out.
+
+        With ``what``: lays a layer called ``layer``, or shapes the one of that name anew, over an ``area`` (as
+        ``agent_landscape_regenerate`` takes it; by default where it was, or all): that kind of land, or the ground there
+        raised, lowered, smoothed or cut into terraces. ``height``: metres it rises, sinks, or each terrace is high;
+        ``edge``: metres it is eased in over. With a new name and no ``what``: an empty layer for the person to sculpt in.
+        Without ``what``, changes the layer: ``strength`` (0 to 3 times), ``on``, ``rename``, ``active`` (what the person
+        sculpts goes into it), or ``remove`` it (KEEP: its ground stays). With no ``layer``: tells the layers there are.
+
+        Waters, caves, roads, houses and locked areas keep their ground; plants follow it. ``name``: which landscape,
+        if there are several. Returns the ``layers`` then, how far the ground ``moved`` and ``notes``.
+        """
+        changes = {"strength": strength, "on": on, "active": active, "rename": rename}
+        return _as_dict(call_agent("landscape_layer", {
+            "layer": layer, "what": what, "area": cast("dict[str, object] | list[object] | str | None", area),
+            "shape": {key: value for key, value in (("height", height), ("edge", edge), ("seed", seed)) if value is not None},
+            "changes": {key: value for key, value in changes.items() if value is not None}, "remove": remove, "name": name}))
 
     @mcp.tool(annotations=ToolAnnotations(title="Agent: Cave", destructiveHint=False))
     def agent_cave(

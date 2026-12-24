@@ -23,11 +23,12 @@ import bpy
 
 from ._make import LANDSCAPE, PARTS, parts
 
-__all__ = ("ANEW", "LOCKS", "bare", "deleted", "holders", "kept_list", "landscapes", "meant", "move_out", "owned", "replaced",
+__all__ = ("ANEW", "LAYERS", "LOCKS", "bare", "deleted", "holders", "kept_list", "landscapes", "meant", "move_out", "owned", "replaced",
            "terrain_of")
 
-#: The properties of a landscape's collection that hold its locked areas, and what was made anew in it (``regions``).
-LOCKS, ANEW = "agent_locks", "agent_regions"
+#: The properties of a landscape's collection that hold its locked areas, what was made anew in it (``regions``), and
+#: its ground's layers (``layering``).
+LOCKS, ANEW, LAYERS = "agent_locks", "agent_regions", "agent_layers"
 
 
 def bare(name: str) -> str:
@@ -42,7 +43,7 @@ def landscapes() -> list[bpy.types.Collection]:
 
 
 def kept_list(home: bpy.types.Collection, key: str) -> list[dict[str, Any]]:
-    """What a landscape's collection holds under ``LOCKS`` or ``ANEW``, the first first."""
+    """What a landscape's collection holds under ``LOCKS``, ``ANEW`` or ``LAYERS``, the first first."""
     found = json.loads(str(home.get(key, "[]")))
     return found if isinstance(found, list) else []
 

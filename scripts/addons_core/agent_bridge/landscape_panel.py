@@ -5,7 +5,8 @@
 """
 The Landscape panel (3D view sidebar, "Agent" tab): pick a kind of land, or paint a map of one, a climate
 and what is in it, and press Build (``agent.landscape``). The season and the hour change at once. In the
-panel under it one part of the land is made anew, or locked. Another button digs a cave on its own.
+panels under it one part of the land is made anew or locked, and the ground is shaped in layers. Another
+button digs a cave on its own.
 """
 
 # No ``from __future__ import annotations``: Blender reads the operators' property annotations
@@ -92,9 +93,22 @@ _PARTS = (
     None,
     *_BIOMES,
 )
+_LAYERS_OF = (
+    ("SCULPTED", "To Sculpt In", "An empty layer: what you sculpt from now on goes into it"),
+    None,
+    ("MOUNTAINS", "Mountains", "Mountains there, on the lie of the land round them"),
+    ("HILLS", "Hills", "Rolling hills there"),
+    ("PLAINS", "Plains", "Nearly flat land there"),
+    ("PLATEAU", "Plateau", "A high, flat top there"),
+    None,
+    ("RAISE", "Raise", "The ground there higher"),
+    ("LOWER", "Lower", "The ground there lower"),
+    ("SMOOTH", "Smooth", "The ground there smoother"),
+    ("TERRACES", "Terraces", "The ground there cut into terraces"),
+)
 _RECORD = "agent_landscape"  # agent.landscape._make.LANDSCAPE, without importing the package
 _SUN = "agent_daylight"  # agent.landscape.sky.RECORD
-_LOCKS = "agent_locks"  # agent.landscape._own.LOCKS
+_LOCKS, _LAYERS = "agent_locks", "agent_layers"  # agent.landscape._own's
 
 
 def _landscape(context: bpy.types.Context) -> "bpy.types.Collection | None":
@@ -124,6 +138,11 @@ def _hour_changed(self: "AGENT_BRIDGE_PG_landscape", context: bpy.types.Context)
         from agent import landscape
 
         landscape.daylight(self.hour)
+
+
+def _kept(home: bpy.types.Collection | None, key: str) -> list[dict[str, Any]]:
+    """The locked areas or the layers a landscape's collection holds."""
+    return [] if home is None else json.loads(str(home.get(key, "[]")))
 
 
 def _goes_round(_self: object, obj: bpy.types.Object) -> bool:
@@ -188,6 +207,11 @@ class AGENT_BRIDGE_PG_landscape(bpy.types.PropertyGroup):  # type: ignore[misc]
     part_round: PointerProperty(name="Area", type=bpy.types.Object, poll=_goes_round,  # type: ignore[valid-type]
                                 description="A closed curve, a mesh or an empty whose outline from above is the area; "
                                             "without one it is a circle round the 3D cursor")
+    layer: EnumProperty(name="Layer", items=_LAYERS_OF, default="RAISE",  # type: ignore[valid-type]
+                        description="What to lay over the ground of the area")
+    layer_height: FloatProperty(name="Height", default=0.0, min=0.0, max=1000.0, unit='LENGTH',  # type: ignore[valid-type]
+                                description="How far it rises or sinks, or how high each terrace is; 0 for what suits "
+                                            "the size of the area")
     part_radius: FloatProperty(name="Radius", default=60.0, min=5.0, max=10000.0, unit='LENGTH',  # type: ignore[valid-type]
                                description="How far the area reaches round the 3D cursor")
 
@@ -675,6 +699,90 @@ class AGENT_BRIDGE_OT_landscape_unlock(bpy.types.Operator):  # type: ignore[misc
         return {'FINISHED'}
 
 
+class AGENT_BRIDGE_OT_landscape_lay(_Part, bpy.types.Operator):  # type: ignore[misc]
+    """Lay this over the ground of the area, as a layer to turn off, weaken or take away later. What is locked, and the
+    waters, roads and houses there, keep their ground"""
+
+    bl_idname = "agent_bridge.landscape_lay"
+    bl_label = "Add a Layer"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import landscape
+
+        home, given = _landscape(context), context.scene.agent_landscape
+        context.window.cursor_set('WAIT')
+        try:
+            made = landscape.layer(landscape=home) if given.layer == "SCULPTED" else landscape.layer(
+                None, given.layer, self._area(context, home), landscape=home,
+                height=given.layer_height if given.layer_height > 0.0 and given.layer != "SMOOTH" else None)
+        except (MemoryError, RuntimeError, ValueError) as error:
+            self.report({'ERROR'}, str(error) or "Not enough memory")
+            return {'CANCELLED'}
+        finally:
+            context.window.cursor_set('DEFAULT')
+        for note in made["notes"]:
+            self.report({'INFO'}, note)
+        return {'FINISHED'}
+
+
+class AGENT_BRIDGE_OT_landscape_layer_change(bpy.types.Operator):  # type: ignore[misc]
+    """Change this layer of the ground"""
+
+    bl_idname = "agent_bridge.landscape_layer_change"
+    bl_label = "Change the Layer"
+    bl_options = {'UNDO'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    layer: StringProperty(options={'HIDDEN'})  # type: ignore[valid-type]
+    do: EnumProperty(options={'HIDDEN'}, items=(  # type: ignore[valid-type]
+        ("SHOW", "Show", "Turn it on or off"), ("SCULPT", "Sculpt In", "What you sculpt from now on goes into it, or no longer"),
+        ("STRENGTH", "Strength", "Lay more or less of it"), ("KEEP", "Merge", "Make it part of the ground under the layers"),
+        ("REMOVE", "Remove", "Take it away; the ground is as it was before it")))
+    strength: FloatProperty(name="Strength", default=1.0, min=0.0, max=3.0, subtype='FACTOR',  # type: ignore[valid-type]
+                            description="How much of it to lay: 1 as it was made")
+
+    @classmethod
+    def description(cls, _context: bpy.types.Context, properties: Any) -> str:
+        return next(text for key, _, text in (
+            ("SHOW", "", "Turn it on or off"), ("SCULPT", "", "What you sculpt from now on goes into it, or no longer"),
+            ("STRENGTH", "", "Lay more or less of it"), ("KEEP", "", "Make it part of the ground under the layers"),
+            ("REMOVE", "", "Take it away; the ground is as it was before it")) if key == properties.do)
+
+    def _there(self, context: bpy.types.Context) -> dict[str, Any] | None:
+        home = _landscape(context)
+        return next((each for each in _kept(home, _LAYERS) if each["name"] == self.layer), None)
+
+    def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
+        there = self._there(context)
+        if self.do != "STRENGTH" or there is None:
+            return self.execute(context)
+        self.strength = there["strength"]
+        return context.window_manager.invoke_props_dialog(self, title=self.layer)
+
+    def draw(self, _context: bpy.types.Context) -> None:
+        self.layout.prop(self, "strength")
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from agent import landscape
+
+        home, there = _landscape(context), self._there(context)
+        try:
+            if there is None:
+                raise ValueError(f"There is no layer {self.layer!r}")
+            if self.do in ("KEEP", "REMOVE"):
+                made = landscape.remove_layer(self.layer, keep=self.do == "KEEP", landscape=home)
+            else:
+                changes = {"SHOW": {"on": not there["on"]}, "SCULPT": {"active": not there["active"]},
+                           "STRENGTH": {"strength": self.strength}}[self.do]
+                made = landscape.change_layer(self.layer, landscape=home, **changes)
+        except (MemoryError, RuntimeError, ValueError) as error:
+            self.report({'ERROR'}, str(error) or "Not enough memory")
+            return {'CANCELLED'}
+        for note in made["notes"]:
+            self.report({'INFO'}, note)
+        return {'FINISHED'}
+
+
 class AGENT_BRIDGE_OT_cave(_Slow, bpy.types.Operator):  # type: ignore[misc]
     """Dig a cave: chambers, tunnels, dripstones and a pool, on its own at the origin"""
 
@@ -797,6 +905,56 @@ class AGENT_BRIDGE_PT_landscape(bpy.types.Panel):  # type: ignore[misc]
         layout.operator(AGENT_BRIDGE_OT_landscape_done.bl_idname, icon='CHECKMARK')
 
 
+def _draw_area(layout: bpy.types.UILayout, given: Any) -> None:
+    layout.use_property_split = True
+    layout.use_property_decorate = False
+    column = layout.column()
+    column.prop(given, "part_round")
+    if given.part_round is None:
+        column.prop(given, "part_radius")
+        column.label(text="Round the 3D cursor", icon='PIVOT_CURSOR')
+
+
+class AGENT_BRIDGE_PT_landscape_layers(bpy.types.Panel):  # type: ignore[misc]
+    """The ground's layers"""
+
+    bl_idname = "AGENT_BRIDGE_PT_landscape_layers"
+    bl_parent_id = "AGENT_BRIDGE_PT_landscape"
+    bl_label = "Ground Layers"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Agent"
+    bl_options = {'DEFAULT_CLOSED'}  # noqa: RUF012 (Blender reads a plain set of option names)
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _landscape(context) is not None and not _painting(context)
+
+    def draw(self, context: bpy.types.Context) -> None:
+        given = context.scene.agent_landscape
+        layout = self.layout
+
+        def button(row: bpy.types.UILayout, name: str, do: str, **looks: Any) -> None:
+            made = row.operator(AGENT_BRIDGE_OT_landscape_layer_change.bl_idname, **looks)
+            made.layer, made.do = name, do
+
+        column = layout.column(align=True)
+        for each in reversed(_kept(_landscape(context), _LAYERS)):  # the newest on top
+            row, name = column.row(align=True), each["name"]
+            button(row, name, "SHOW", text="", icon='HIDE_OFF' if each["on"] else 'HIDE_ON', emboss=False)
+            button(row, name, "SCULPT", text="", icon='SCULPTMODE_HLT', emboss=False, depress=each["active"])
+            row.label(text=name, icon='GREASEPENCIL' if each["active"] else 'NONE')
+            button(row, name, "STRENGTH", text=f"{each['strength']:.0%}")
+            button(row, name, "KEEP", text="", icon='TRIA_DOWN_BAR', emboss=False)
+            button(row, name, "REMOVE", text="", icon='X', emboss=False)
+        layout.prop(given, "layer", text="")
+        if given.layer != "SCULPTED":
+            _draw_area(layout, given)
+            if given.layer != "SMOOTH":
+                layout.prop(given, "layer_height")
+        layout.operator(AGENT_BRIDGE_OT_landscape_lay.bl_idname, icon='ADD')
+
+
 class AGENT_BRIDGE_PT_landscape_part(bpy.types.Panel):  # type: ignore[misc]
     """One part of the landscape made anew, or locked"""
 
@@ -815,18 +973,12 @@ class AGENT_BRIDGE_PT_landscape_part(bpy.types.Panel):  # type: ignore[misc]
     def draw(self, context: bpy.types.Context) -> None:
         given = context.scene.agent_landscape
         layout = self.layout
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-        column = layout.column()
-        column.prop(given, "part_round")
-        if given.part_round is None:
-            column.prop(given, "part_radius")
-            column.label(text="Round the 3D cursor", icon='PIVOT_CURSOR')
+        _draw_area(layout, given)
         layout.prop(given, "part")
         column = layout.column(align=True)
         column.operator(AGENT_BRIDGE_OT_landscape_part.bl_idname, icon='FILE_REFRESH')
         column.operator(AGENT_BRIDGE_OT_landscape_lock.bl_idname, icon='LOCKED')
-        for each in json.loads(str(_landscape(context).get(_LOCKS, "[]"))):
+        for each in _kept(_landscape(context), _LOCKS):
             row = layout.row()
             row.label(text=each["name"], icon='LOCKED')
             row.operator(AGENT_BRIDGE_OT_landscape_unlock.bl_idname, text="", icon='X', emboss=False).area = each["name"]
@@ -845,9 +997,12 @@ classes = (
     AGENT_BRIDGE_OT_landscape_part,
     AGENT_BRIDGE_OT_landscape_lock,
     AGENT_BRIDGE_OT_landscape_unlock,
+    AGENT_BRIDGE_OT_landscape_lay,
+    AGENT_BRIDGE_OT_landscape_layer_change,
     AGENT_BRIDGE_OT_cave,
     AGENT_BRIDGE_PT_landscape,
     AGENT_BRIDGE_PT_landscape_part,
+    AGENT_BRIDGE_PT_landscape_layers,
 )
 
 
