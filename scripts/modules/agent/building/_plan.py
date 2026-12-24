@@ -11,6 +11,7 @@ way, the facade materials and finished objects.
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Sequence
 from typing import cast
@@ -21,7 +22,7 @@ import numpy as np
 import numpy.typing as npt
 from mathutils import Vector
 
-from .._uvproject import world_aligned
+from .._uvproject import world_align
 from ..shapes.core import points, unrepeated
 
 Floats = npt.NDArray[np.float64]
@@ -49,13 +50,24 @@ def named(prefix: str, suffix: str) -> str:
     return prefix.encode()[:room].decode(errors="ignore") + suffix
 
 
-def _crosses(a: Floats, b: Floats, c: Floats, d: Floats) -> bool:
-    """Whether segments ab and cd cross (touching ends do not count)."""
+def _crossing(corners: Floats, after: Floats) -> tuple[int, int] | None:
+    """The first two sides (corner to the one ``after`` it) of an outline that cross; touching ends do not count."""
+    first, second = _apart(len(corners))
+    a, b, c, d = corners[first], after[first], corners[second], after[second]
 
-    def side(p: Floats, q: Floats, r: Floats) -> float:
-        return float((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]))
+    def side(p: Floats, q: Floats, r: Floats) -> Floats:
+        return (q[:, 0] - p[:, 0]) * (r[:, 1] - p[:, 1]) - (q[:, 1] - p[:, 1]) * (r[:, 0] - p[:, 0])
 
-    return side(c, d, a) * side(c, d, b) < 0.0 and side(a, b, c) * side(a, b, d) < 0.0
+    found = np.flatnonzero((side(c, d, a) * side(c, d, b) < 0.0) & (side(a, b, c) * side(a, b, d) < 0.0))
+    return (int(first[found[0]]), int(second[found[0]])) if len(found) else None
+
+
+@functools.lru_cache(maxsize=64)
+def _apart(count: int) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """The pairs of an outline's ``count`` sides that share no corner."""
+    first, second = np.triu_indices(count, 2)
+    keep = second - first < count - 1
+    return first[keep], second[keep]
 
 
 def footprint(value: object, arg: str = "footprint") -> tuple[Floats, float]:
@@ -83,23 +95,26 @@ def footprint(value: object, arg: str = "footprint") -> tuple[Floats, float]:
         raise ValueError(f"{arg}: its points enclose no area")
     if area < 0.0:
         corners = corners[::-1].copy()
-    edges = np.roll(corners, -1, axis=0) - corners
+    after = np.concatenate([corners[1:], corners[:1]])
+    edges = after - corners
     lengths = np.linalg.norm(edges, axis=1)
     if float(lengths.min()) < 1e-6:
         raise ValueError(f"{arg}: two of its points are in the same place")
     count = len(corners)
-    for i in range(count):
-        for j in range(i + 2, count - (1 if i == 0 else 0)):
-            if _crosses(corners[i], corners[(i + 1) % count], corners[j], corners[(j + 1) % count]):
-                raise ValueError(f"{arg}: its sides {i} and {j} cross")
-    for k in range(count):  # a corner on a side not its own pinches the outline (no proper crossing)
-        along = np.clip(np.sum((corners[k] - corners) * edges, axis=1) / lengths**2, 0.0, 1.0)
-        gaps = np.linalg.norm(corners + along[:, None] * edges - corners[k], axis=1)
-        gaps[[k, (k - 1) % count]] = np.inf
-        side = int(np.argmin(gaps))
-        if float(gaps[side]) < WELD:
-            raise ValueError(f"{arg}: its corner {k} touches its side {side} (from corner {side} to "
-                             f"{(side + 1) % count}): an outline must not pinch")
+    if (crossing := _crossing(corners, after)) is not None:
+        raise ValueError(f"{arg}: its sides {crossing[0]} and {crossing[1]} cross")
+    # A corner (rows) on a side (columns) not its own pinches the outline (no proper crossing).
+    away = corners[:, None] - corners
+    along = np.minimum(np.maximum(np.einsum("ksi,si->ks", away, edges) / lengths**2, 0.0), 1.0)
+    gaps = np.linalg.norm(along[..., None] * edges - away, axis=2)
+    own = np.arange(count)
+    gaps[own, own] = gaps[own, own - 1] = np.inf
+    pinched = np.flatnonzero(gaps.min(axis=1) < WELD)
+    if len(pinched):
+        k = int(pinched[0])
+        side = int(np.argmin(gaps[k]))
+        raise ValueError(f"{arg}: its corner {k} touches its side {side} (from corner {side} to "
+                         f"{(side + 1) % count}): an outline must not pinch")
     unit = edges / lengths[:, None]
     before = np.roll(unit, 1, axis=0)
     turns = np.arctan2(before[:, 0] * unit[:, 1] - before[:, 1] * unit[:, 0], np.sum(before * unit, axis=1))
@@ -150,6 +165,7 @@ class Faces:
 
     def __init__(self) -> None:
         self.bm: bmesh.types.BMesh = bmesh.new()
+        self._unwound: list[int] = []  # solids' faces, which ``finish`` turns to look out
 
     def add(self, corners: Sequence[Sequence[float]], material: int, facing: Sequence[float]) -> bmesh.types.BMFace:
         return self._face([self.bm.verts.new(c) for c in corners], material, facing)
@@ -163,12 +179,11 @@ class Faces:
         return made
 
     def solid(self, points: Sequence[Sequence[float]], polygons: Sequence[Sequence[int]], material: int) -> None:
-        """A closed solid: ``points`` shared by its ``polygons`` (welded with nothing else), wound to look out."""
+        """A closed solid: ``points`` shared by its ``polygons`` (welded with nothing else), wound to look out by ``finish``."""
         verts = [self.bm.verts.new(point) for point in points]
-        made = [self.bm.faces.new([verts[i] for i in polygon]) for polygon in polygons]
-        for face in made:
-            face.material_index = material
-        _ = bmesh.ops.recalc_face_normals(self.bm, faces=made)
+        self._unwound += range(len(self.bm.faces), len(self.bm.faces) + len(polygons))
+        for polygon in polygons:
+            self.bm.faces.new([verts[i] for i in polygon]).material_index = material
 
     def prism(self, outline: Floats, z0: float, z1: float, material: int, *, hole: Floats | None = None,
               bottom: bool = True, outer: bool = True) -> None:
@@ -218,15 +233,17 @@ class Faces:
         nothing is left behind if that fails. Frees the bmesh.
         """
         try:
+            if self._unwound:  # once for all: an operator passes over the whole bmesh, however few faces it is given
+                self.bm.faces.ensure_lookup_table()
+                _ = bmesh.ops.recalc_face_normals(self.bm, faces=[self.bm.faces[k] for k in self._unwound])
             if weld:
                 _ = bmesh.ops.remove_doubles(self.bm, verts=list(self.bm.verts), dist=WELD)
-            for face in self.bm.faces:
-                face.smooth = False
-            if uvs:
-                world_aligned(self.bm, TEXEL_DENSITY / TEXTURE_SIZE)
             mesh = bpy.data.meshes.new(name)
             try:
                 self.bm.to_mesh(mesh)
+                mesh.polygons.foreach_set("use_smooth", np.zeros(len(mesh.polygons), dtype=np.bool_))
+                if uvs:
+                    world_align(mesh, TEXEL_DENSITY / TEXTURE_SIZE)
                 mesh.update()
                 for material in slots:
                     mesh.materials.append(material)

@@ -228,26 +228,28 @@ class _Part:
 
     def build(self, matrices: list[Array], ids: list[int]) -> bpy.types.Mesh:
         """A mesh holding one copy of the part per matrix (applied after the part's scale)."""
+        mirrored = [k for k, matrix in enumerate(matrices) if np.linalg.det((matrix @ self.scale)[:3, :3]) < 0]
+        # The copies are placed and numbered all at once at the end: an operator for each copy
+        # would pass over every copy before it, too.
+        placed = np.concatenate([self.co @ matrix[:3, :3].T + matrix[:3, 3] for matrix in matrices])
         bm = bmesh.new()
         try:
-            for matrix, insert_id in zip(matrices, ids, strict=True):
-                first_vert, first_face = len(bm.verts), len(bm.faces)
+            for _matrix in matrices:
                 bm.from_mesh(self.mesh)  # appends; it copies the mesh's layers only the first time
-                # A new layer reallocates the elements: make it before taking any.
-                layer = bm.faces.layers.int.get(_ID) or bm.faces.layers.int.new(_ID)
-                bm.verts.ensure_lookup_table()
+            _ = bm.faces.layers.int.get(_ID) or bm.faces.layers.int.new(_ID)
+            if mirrored:  # keep their faces facing out
                 bm.faces.ensure_lookup_table()
-                whole = matrix @ self.scale
-                _ = bmesh.ops.transform(bm, matrix=Matrix(whole.tolist()), verts=bm.verts[first_vert:])
-                faces = bm.faces[first_face:]
-                if np.linalg.det(whole[:3, :3]) < 0:  # a mirrored part: keep its faces facing out
-                    _ = bmesh.ops.reverse_faces(bm, faces=faces)
-                for face in faces:
-                    face[layer] = insert_id
+                count = len(self.mesh.polygons)
+                _ = bmesh.ops.reverse_faces(bm, faces=[bm.faces[k * count + face] for k in mirrored for face in range(count)])
             mesh = bpy.data.meshes.new(self.name)
             bm.to_mesh(mesh)
         finally:
             bm.free()
+        mesh.vertices.foreach_set("co", np.ascontiguousarray(placed, dtype=np.float32).ravel())
+        numbers = next(a for a in mesh.attributes if a.name == _ID)
+        assert isinstance(numbers, bpy.types.IntAttribute)
+        numbers.data.foreach_set("value", np.repeat(np.array(ids, dtype=np.int32), len(self.mesh.polygons)))
+        mesh.update()
         for material in self.mesh.materials:
             mesh.materials.append(material)
         return mesh
@@ -491,14 +493,17 @@ def _chain(part: _Part, track: _Track, step: float, offset: float, ids: list[int
     copies = max(1, round(track.length / step))
     tolerance = 1e-5 * max(step, part.footprint)
     spans: list[tuple[int, int]] = []
-    for k in range(copies):
-        first_vert, first_face = len(bm.verts), len(bm.faces)
-        bm.from_mesh(part.mesh)
-        bm.verts.ensure_lookup_table()
-        shift = np.eye(4)
-        shift[1, 3] = k * step
-        _ = bmesh.ops.transform(bm, matrix=Matrix((shift @ part.scale).tolist()), verts=bm.verts[first_vert:])
-        spans.append((first_face, len(bm.faces)))
+    kept = read_co(part.mesh.vertices, len(part.mesh.vertices))
+    try:
+        for k in range(copies):  # each moved before it is added: an operator would pass over all of ``bm``
+            first_face = len(bm.faces)
+            part.mesh.vertices.foreach_set("co", np.ascontiguousarray(part.co + (0.0, k * step, 0.0), dtype=np.float32).ravel())
+            part.mesh.update()
+            bm.from_mesh(part.mesh)
+            spans.append((first_face, len(bm.faces)))
+    finally:
+        part.mesh.vertices.foreach_set("co", np.ascontiguousarray(kept, dtype=np.float32).ravel())
+        part.mesh.update()
     bm.faces.ensure_lookup_table()
     if abs(step - part.length) <= tolerance:  # the copies meet end to end: open the walls between them
         walls: list[bmesh.types.BMVert | bmesh.types.BMEdge | bmesh.types.BMFace] = []

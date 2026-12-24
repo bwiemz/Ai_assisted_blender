@@ -29,9 +29,10 @@ from typing import Any, cast
 import bmesh
 import bpy
 import numpy as np
+from mathutils import Matrix
 
 from .._numbers import number, shown
-from .._uvproject import world_aligned
+from .._uvproject import world_align
 from ..parts import assign, check_name, stamp
 from ..schema import suggest
 from ..shapes import arch, railing
@@ -107,22 +108,20 @@ class _Builder:
         self.cells: bmesh.types.BMLayerItem[int] = self.bm.faces.layers.int.new(CELL_ATTRIBUTE)
         self.cell: int = 0
         self.layout: Layout = Layout()
+        self._unwound: list[int] = []  # the faces ``finish`` turns to look out
 
     def _own(self, made: bmesh.types.BMFace, slot: str, cell: int | None = None) -> None:
         made.material_index = SLOTS.index(slot)
         made[self.cells] = self.cell if cell is None else cell
-        made.tag = True
 
     def solid(self, points: Sequence[Point], polygons: Sequence[Sequence[int]], slots: Sequence[str],
               cells: Sequence[int] | None = None) -> None:
         """A closed solid: ``points`` shared by its ``polygons``, each in its slot (and cell, else the current one)."""
         verts = [self.bm.verts.new(point) for point in points]
-        made: list[bmesh.types.BMFace] = []
+        self._unwound += range(len(self.bm.faces), len(self.bm.faces) + len(polygons))
         for k, (polygon, slot) in enumerate(zip(polygons, slots, strict=True)):
             face = self.bm.faces.new([verts[i] for i in polygon])
             self._own(face, slot, None if cells is None else cells[k])
-            made.append(face)
-        _ = bmesh.ops.recalc_face_normals(self.bm, faces=made)
 
     def loft(self, rings: Sequence[Sequence[Point]], slots: Sequence[str | Sequence[str]], caps: tuple[str, str]) -> None:
         """
@@ -183,28 +182,43 @@ class _Builder:
                 polygons.append([a + j, a + j1, b + j1, b + j])
         self.solid(points, polygons, [slot] * len(polygons))
 
-    def _adopt_new(self, slot: str) -> list[bmesh.types.BMFace]:
-        made = [face for face in self.bm.faces if not face.tag]
-        for face in made:
-            self._own(face, slot)
-        return made
+    def _adopt_from(self, count: int, slot: str) -> None:
+        """Take the faces past the first ``count``, new ones (nothing is ever removed, so they are the last)."""
+        faces = self.bm.faces
+        faces.ensure_lookup_table()
+        for k in range(count, len(faces)):
+            self._own(faces[k], slot)
 
     def grid(self, grid: Grid, slot: str) -> None:
         """A swept solid (``shapes``' grid, its profile closed and its ends capped), wound out."""
+        before = len(self.bm.faces)
         add_grid(self.bm, grid, self.layout, 1.0, 30.0)
-        _ = bmesh.ops.recalc_face_normals(self.bm, faces=self._adopt_new(slot))
+        self._adopt_from(before, slot)
+        self._unwound += range(before, len(self.bm.faces))
 
     def adopt(self, obj: bpy.types.Object, offset: Point, slot: str) -> None:
         """A ``shapes`` object's mesh (a closed solid), moved by ``offset``; the object and its mesh are removed."""
         mesh = cast(bpy.types.Mesh, obj.data)
+        before = len(self.bm.faces)
         try:
+            mesh.transform(Matrix.Translation(offset))
             self.bm.from_mesh(mesh)
         finally:
             bpy.data.objects.remove(obj)
             bpy.data.meshes.remove(mesh)
-        made = self._adopt_new(slot)
-        verts = list({vert for face in made for vert in face.verts})
-        _ = bmesh.ops.translate(self.bm, vec=offset, verts=verts)
+        self._adopt_from(before, slot)
+
+    def finish(self, mesh: bpy.types.Mesh) -> None:
+        """
+        Every solid's faces turned to look out, written to ``mesh`` flat, with world-aligned UVs.
+        Once for all of them: an operator passes over the whole bmesh, however few faces it is given.
+        """
+        self.bm.faces.ensure_lookup_table()
+        _ = bmesh.ops.recalc_face_normals(self.bm, faces=[self.bm.faces[k] for k in self._unwound])
+        self.bm.to_mesh(mesh)
+        mesh.polygons.foreach_set("use_smooth", np.zeros(len(mesh.polygons), dtype=np.bool_))
+        world_align(mesh, TEXEL_DENSITY / TEXTURE_SIZE)
+        mesh.update()
 
 
 def _arg(cell: Cell, key: str, default: float, *, low: float, high: float | None = None) -> float:
@@ -760,9 +774,6 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
             builder.cell = index
             _TERMINALS[cell.rule](builder, cell)
         _slab(builder, cells, mitres)
-        for face in builder.bm.faces:
-            face.smooth = False
-        world_aligned(builder.bm, TEXEL_DENSITY / TEXTURE_SIZE)
         record = json.dumps({"style": style_name, "seed": seed, "width": wide, "height": tall,
                              "floors": _floors(cells, floor_rules),
                              "cells": [{"rule": c.rule, "x": c.x, "y": c.y, "w": c.w, "h": c.h, "path": c.path}
@@ -770,8 +781,7 @@ def facade(width: float, height: float, *, style: str | Mapping[str, Any] = "VIC
         mesh = bpy.data.meshes.new(label)
         created: list[bpy.types.Material] = []
         try:
-            builder.bm.to_mesh(mesh)
-            mesh.update()
+            builder.finish(mesh)
             for material in slot_materials(created):
                 mesh.materials.append(material)
             obj = bpy.data.objects.new(label, mesh)

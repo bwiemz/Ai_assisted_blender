@@ -13,6 +13,7 @@ from __future__ import annotations
 
 __all__ = ("blocks", "lots")
 
+import functools
 import math
 import random
 from collections.abc import Sequence
@@ -27,11 +28,13 @@ from .roads import Road, RoadGraph, checked
 
 Floats = npt.NDArray[np.float64]
 Bools = npt.NDArray[np.bool_]
+_Met = tuple[npt.NDArray[np.int64], Floats, Floats, Bools]  # what ``_meet`` gives
 
 _CUT = 1.5  # a lot over this many times its frontage (or depth) is cut in two
 _SWAY = 0.1  # a cut lands up to this share of the lot either side of its middle
 _MOST_LOTS = 100_000
 _MOST_SIZE = 100_000.0  # metres
+_FEW = 64  # sides: up to here an outline's are all compared with each other
 
 
 def _area(poly: Floats) -> float:
@@ -75,10 +78,22 @@ def _faces(nodes: Floats, roads: Sequence[Road]) -> list[tuple[list[int], list[i
     return found
 
 
+@functools.lru_cache(maxsize=_FEW + 1)
+def _pairs(count: int) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """The pairs of an outline's ``count`` sides that share no corner."""
+    one, other = np.triu_indices(count, 2)
+    keep = other - one < count - 1
+    return one[keep], other[keep]
+
+
 def _simple(poly: Floats) -> bool:
     """Whether no two sides of an outline cross (sides that share a corner are not compared); only sides near each other are tested."""
     count = len(poly)
     after = np.roll(poly, -1, axis=0)
+    if count <= _FEW:  # every pair at once is quicker than finding the near ones
+        one, other = _pairs(count)
+        a, b, c, d = poly[one], after[one], poly[other], after[other]
+        return not ((turns(c, d, a) * turns(c, d, b) < 0.0) & (turns(a, b, c) * turns(a, b, d) < 0.0)).any()
     size = max(float(np.median(np.linalg.norm(after - poly, axis=1))), 1e-6)
     for one, other in near_pairs(np.minimum(poly, after), np.maximum(poly, after), size)[1]:
         apart = other - one
@@ -98,8 +113,11 @@ def _inset(poly: Floats, distances: Floats) -> Floats | None:
     takes; None when under three sides are left, or what is left crosses itself or encloses nothing.
     """
     met = _meet(poly, distances)
-    if met is None:
-        return None
+    return None if met is None else _outline(met)
+
+
+def _outline(met: _Met) -> Floats | None:
+    """The outline ``_meet``'s sides run round; None when it crosses itself or encloses nothing."""
     _kept, ends, starts, step = met
     result = np.stack([ends, starts], axis=1)[np.column_stack([step, np.ones(len(step), dtype=np.bool_)])]
     if _area(result) <= 1e-9 or not _simple(result):
@@ -107,7 +125,7 @@ def _inset(poly: Floats, distances: Floats) -> Floats | None:
     return result
 
 
-def _meet(poly: Floats, distances: Floats) -> tuple[npt.NDArray[np.int64], Floats, Floats, Bools] | None:
+def _meet(poly: Floats, distances: Floats) -> _Met | None:
     """
     ``_inset``'s moved sides: the sides kept, and at each meeting p (side kept[p - 1] running into
     side kept[p]) where the first ends, where the second starts and whether they differ (a step);
@@ -188,9 +206,8 @@ def inner_sides(poly: Floats, distance: float) -> tuple[Floats, Floats] | None:
     neighbours meet at; None where ``inset`` gives None. Corner k of a step lies between side
     k - 1's end and side k's start.
     """
-    distances = np.full(len(poly), distance)
-    met = _meet(poly, distances)
-    if met is None or _inset(poly, distances) is None:
+    met = _meet(poly, np.full(len(poly), distance))
+    if met is None or _outline(met) is None:
         return None
     kept, ends, starts, _step = met
     count = len(kept)

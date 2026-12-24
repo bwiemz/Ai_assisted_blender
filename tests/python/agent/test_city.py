@@ -411,6 +411,12 @@ def slot_points(obj: bpy.types.Object, slot: int) -> Floats:
     return co_of(obj)[np.unique(corners[loops])]
 
 
+def shoelace(outline: npt.NDArray[np.float64]) -> float:
+    """A counter-clockwise outline's area."""
+    after = np.roll(outline, -1, axis=0)
+    return 0.5 * float((outline[:, 0] * after[:, 1] - outline[:, 1] * after[:, 0]).sum())
+
+
 def hit(obj: bpy.types.Object, xy: Floats) -> float | None:
     """The height of ``obj``'s surface straight under a point (its transform is the identity)."""
     found, where, _normal, _index = obj.ray_cast(Vector((float(xy[0]), float(xy[1]), 1e4)), Vector((0.0, 0.0, -1.0)))
@@ -652,7 +658,7 @@ class MeshTest(unittest.TestCase):
         tops = per_face(walks, "normal", 3)[:, 2] > 0.99
         area = float(per_face(walks, "area")[tops].sum())
         kerb, behind = city.blocks(graph)[0], land
-        ring = 0.5 * float(np.cross(kerb, np.roll(kerb, -1, axis=0)).sum() - np.cross(behind, np.roll(behind, -1, axis=0)).sum())
+        ring = shoelace(kerb) - shoelace(behind)
         self.assertAlmostEqual(area, ring, delta=1e-3 * ring)  # exactly the band between the kerb and the land
 
     def test_sidewalks_over_a_fill(self) -> None:
