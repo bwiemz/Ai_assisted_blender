@@ -17,6 +17,7 @@ are stored: reading them through RNA would un-share them from the checkpoint.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 from collections.abc import Callable
@@ -129,15 +130,24 @@ def _hash_array(array: np.ndarray) -> bytes:
     return b"".join(_hash_pool.map(_hash_piece, pieces))
 
 
+@functools.lru_cache(maxsize=4096)
+def _digest_text(text: str) -> bytes:
+    """The same for most objects of a scene: no parent, no modifiers, no action..."""
+    return hashlib.blake2b(text.encode(), digest_size=16).digest()
+
+
 def _digest(*parts: object) -> bytes:
     """16 bytes standing for ``parts``: arrays by their bytes, anything else by its repr."""
+    # repr, not equality: NaN compares unequal to itself but prints the same.
+    if not any(type(part) is np.ndarray for part in parts):
+        text = repr(parts)
+        return _digest_text(text) if len(text) < 256 else _digest_text.__wrapped__(text)
     h = hashlib.blake2b(digest_size=16)
     for part in parts:
         if isinstance(part, np.ndarray):
             h.update(_hash_array(part))
             h.update(repr((part.dtype.str, part.shape)).encode())
         else:
-            # repr, not equality: NaN compares unequal to itself but prints the same.
             h.update(repr(part).encode())
         h.update(b"\0")
     return h.digest()

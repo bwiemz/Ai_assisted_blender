@@ -8,7 +8,8 @@
  * `_agent.attribute_hashes`: a hash of every attribute array of a mesh, curves or point cloud,
  * read where it is stored. `agent.checkpoint` summarizes the file with these after each push.
  * Reading the same arrays through RNA asks for write access, which gives the data-block its own
- * copy of every array a checkpoint (or undo step) shares with it.
+ * copy of every array a checkpoint (or undo step) shares with it. An array that has not been
+ * written since it was last hashed is not read again.
  */
 
 #include <Python.h>
@@ -22,11 +23,14 @@
 #include "BLI_array.hh"
 #include "BLI_cpp_type.hh"
 #include "BLI_generic_virtual_array.hh"
+#include "BLI_implicit_sharing_ptr.hh"
+#include "BLI_map.hh"
 #include "BLI_span.hh"
 #include "BLI_utildefines.hh"
 
 #include "BKE_attribute.hh"
 #include "BKE_curves.hh"
+#include "BKE_mesh_types.hh"
 
 #include "DNA_curves_types.h"
 #include "DNA_mesh_types.h"
@@ -56,7 +60,8 @@ static void hash_values(XXH3_state_t &state, const GVArray &values)
   if (values.is_single()) {
     BUFFER_FOR_CPP_TYPE_VALUE(type, value);
     values.get_internal_single_to_uninitialized(value);
-    const int64_t per_chunk = std::max<int64_t>(1, REPEAT_CHUNK / type.size);
+    const int64_t per_chunk = std::clamp<int64_t>(
+        REPEAT_CHUNK / type.size, 1, std::max<int64_t>(1, values.size()));
     Array<char> chunk(per_chunk * type.size);
     for (int64_t i = 0; i < per_chunk; i++) {
       memcpy(chunk.data() + i * type.size, value, size_t(type.size));
@@ -72,10 +77,79 @@ static void hash_values(XXH3_state_t &state, const GVArray &values)
   XXH3_128bits_update(&state, span.data(), size_t(span.size_in_bytes()));
 }
 
-static PyObject *digest_as_bytes(XXH3_state_t &state)
+/** Arrays under this many bytes are hashed as fast as they are looked up. */
+static constexpr int64_t REMEMBER_BYTES = 4096;
+
+/** What an array is hashed as, besides its values. */
+struct Header {
+  int64_t domain, type, size;
+
+  friend bool operator==(const Header &a, const Header &b) = default;
+};
+
+/** The hash of an array as it was at one version. */
+struct Remembered {
+  /** Keeps the sharing info's address from being used again, not the array. */
+  WeakImplicitSharingPtr info;
+  int64_t version;
+  Header header;
+  XXH128_hash_t hash;
+};
+
+/**
+ * Hashes by the arrays' sharing info. Whoever writes to an array first raises its version
+ * (#ImplicitSharingInfo::tag_ensured_mutable), or copies it when it is shared, so an array of the
+ * same version holds the same values. Only used with the GIL held.
+ */
+static Map<const ImplicitSharingInfo *, Remembered> &remembered_hashes()
+{
+  static Map<const ImplicitSharingInfo *, Remembered> hashes;
+  return hashes;
+}
+
+/** Forget the arrays that are gone, now and then: when the map has doubled since the last time. */
+static void forget_expired()
+{
+  static int64_t next_size = 1024;
+  Map<const ImplicitSharingInfo *, Remembered> &hashes = remembered_hashes();
+  if (hashes.size() < next_size) {
+    return;
+  }
+  hashes.remove_if([](const auto &item) { return item.value.info->is_expired(); });
+  next_size = std::max<int64_t>(1024, hashes.size() * 2);
+}
+
+/** The hash of \a header and \a values, whose array \a info shares (null: not a shared array). */
+static XXH128_hash_t hash_array(XXH3_state_t &state,
+                                const Header &header,
+                                const GVArray &values,
+                                const ImplicitSharingInfo *info)
+{
+  const bool remember = info != nullptr && values.is_span() &&
+                        values.size() * values.type().size >= REMEMBER_BYTES;
+  if (remember) {
+    const Remembered *known = remembered_hashes().lookup_ptr(info);
+    if (known && known->version == info->version() && known->header == header) {
+      return known->hash;
+    }
+  }
+  XXH3_128bits_reset(&state);
+  XXH3_128bits_update(&state, &header, sizeof(header));
+  hash_values(state, values);
+  const XXH128_hash_t hash = XXH3_128bits_digest(&state);
+  if (remember) {
+    forget_expired();
+    info->add_weak_user();
+    remembered_hashes().add_overwrite(
+        info, {WeakImplicitSharingPtr(info), info->version(), header, hash});
+  }
+  return hash;
+}
+
+static PyObject *digest_as_bytes(const XXH128_hash_t &hash)
 {
   XXH128_canonical_t canonical;
-  XXH128_canonicalFromHash(&canonical, XXH3_128bits_digest(&state));
+  XXH128_canonicalFromHash(&canonical, hash);
   return PyBytes_FromStringAndSize(reinterpret_cast<const char *>(canonical.digest),
                                    sizeof(canonical.digest));
 }
@@ -110,6 +184,7 @@ static PyObject *py_attribute_hashes(PyObject * /*self*/, PyObject *value)
   const char *type_name = value ? Py_TYPE(value)->tp_name : "nothing";
   std::optional<bke::AttributeAccessor> attributes;
   std::optional<Span<int>> offsets;
+  const ImplicitSharingInfo *offsets_info = nullptr;
   if (STREQ(type_name, "Mesh")) {
     const Mesh *mesh = static_cast<const Mesh *>(PyC_RNA_AsPointer(value, "Mesh"));
     if (mesh == nullptr) {
@@ -117,6 +192,7 @@ static PyObject *py_attribute_hashes(PyObject * /*self*/, PyObject *value)
     }
     attributes.emplace(mesh->attributes());
     offsets = mesh->face_offsets();
+    offsets_info = mesh->runtime->face_offsets_sharing_info;
   }
   else if (STREQ(type_name, "Curves")) {
     const Curves *curves = static_cast<const Curves *>(PyC_RNA_AsPointer(value, "Curves"));
@@ -126,6 +202,7 @@ static PyObject *py_attribute_hashes(PyObject * /*self*/, PyObject *value)
     const bke::CurvesGeometry &geometry = curves->geometry.wrap();
     attributes.emplace(geometry.attributes());
     offsets = geometry.offsets();
+    offsets_info = geometry.runtime->curve_offsets_sharing_info;
   }
   else if (STREQ(type_name, "PointCloud")) {
     const PointCloud *points = static_cast<const PointCloud *>(
@@ -153,16 +230,17 @@ static PyObject *py_attribute_hashes(PyObject * /*self*/, PyObject *value)
     if (!reader) {
       return;
     }
-    XXH3_128bits_reset(state);
-    const int64_t header[3] = {int64_t(iter.domain), int64_t(iter.data_type), reader.varray.size()};
-    XXH3_128bits_update(state, header, sizeof(header));
-    hash_values(*state, reader.varray);
-    ok = set_item(result, iter.name.c_str(), digest_as_bytes(*state));
+    const Header header{int64_t(iter.domain), int64_t(iter.data_type), reader.varray.size()};
+    ok = set_item(result,
+                  iter.name.c_str(),
+                  digest_as_bytes(hash_array(*state, header, reader.varray, reader.sharing_info)));
   });
   if (ok && offsets) {
-    XXH3_128bits_reset(state);
-    XXH3_128bits_update(state, offsets->data(), size_t(offsets->size_in_bytes()));
-    ok = set_item(result, "__offsets", digest_as_bytes(*state));
+    const Header header{-1, -1, offsets->size()};
+    ok = set_item(
+        result,
+        "__offsets",
+        digest_as_bytes(hash_array(*state, header, GVArray::from_span(*offsets), offsets_info)));
   }
   XXH3_freeState(state);
   if (!ok) {
