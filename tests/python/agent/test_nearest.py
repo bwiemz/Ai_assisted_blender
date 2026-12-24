@@ -52,7 +52,7 @@ class NearestTest(unittest.TestCase):
             location, _normal, index, distance = self.tree.find_nearest(point)
             assert location is not None and index is not None and distance is not None
             self.assertEqual(int(hits.triangle[k]), index)
-            self.assertEqual(hits.location[k].tolist(), list(location))
+            self.assertEqual(hits.location[k].tolist(), list(location[:]))
             self.assertAlmostEqual(float(hits.distance[k]), distance, places=6)
 
     def test_reach(self) -> None:
