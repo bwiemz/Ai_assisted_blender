@@ -31,7 +31,7 @@ from .._numbers import number, seeded, shown, whole
 from .._result import returns
 from ..shapes.core import choice, points
 from ..terrain import Heightfield
-from ._near import near_pairs, turns
+from ._near import length_of, lengths_of, near_pairs, turns
 
 Floats = npt.NDArray[np.float64]
 Ints = npt.NDArray[np.int64]
@@ -153,7 +153,7 @@ def _distances(p: Floats, a: Floats, b: Floats) -> Floats:
     """Each point p's distance to its segment ab (rows)."""
     ab = b - a
     t = np.clip(np.einsum("ij,ij->i", p - a, ab) / np.einsum("ij,ij->i", ab, ab), 0.0, 1.0)
-    return np.linalg.norm(p - a - t[:, None] * ab, axis=1)
+    return lengths_of(p - a - t[:, None] * ab)
 
 
 def _meeting(nodes: Floats, ends: Ints, one: Ints, other: Ints) -> Bools:
@@ -180,7 +180,7 @@ def _first_meeting(nodes: Floats, roads: Sequence[Road], prefix: str) -> tuple[i
     """
     ends = np.array([(road.a, road.b) for road in roads], dtype=np.int64)
     ends_a, ends_b = nodes[ends[:, 0]], nodes[ends[:, 1]]
-    size = max(float(np.median(np.linalg.norm(ends_b - ends_a, axis=1))), 1e-3)
+    size = max(float(np.median(lengths_of(ends_b - ends_a))), 1e-3)
     total, batches = near_pairs(np.minimum(ends_a, ends_b) - _LEAST, np.maximum(ends_a, ends_b) + _LEAST, size)
     if total > _MOST_PAIRS:
         raise ValueError(f"{prefix}edges: the roads are too crowded to check: over {_MOST_PAIRS} pairs of them lie "
@@ -211,7 +211,7 @@ def checked(graph: object, prefix: str = "graph.") -> tuple[Floats, list[Road]]:
     for k, (kx, ky) in enumerate(np.floor(nodes / _LEAST).astype(np.int64).tolist()):
         for near in ((kx + dx, ky + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)):
             for other in places.get(near, ()):
-                if float(np.linalg.norm(nodes[k] - nodes[other])) < _LEAST:
+                if length_of(nodes[k] - nodes[other]) < _LEAST:
                     raise ValueError(f"{prefix}nodes: crossings {other} and {k} are in the same place")
         places.setdefault((kx, ky), []).append(k)
     given = cast(object, graph.edges)

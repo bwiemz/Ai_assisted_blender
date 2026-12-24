@@ -839,6 +839,88 @@ static PyObject *py_tex_flood_fill(PyObject * /*self*/, PyObject *args, PyObject
                        bytes_from(islands.size.as_span()));
 }
 
+/** Set \a mask where the image's border cannot be reached through pixels that are not set. */
+static void fill_holes(MutableSpan<uchar> mask, const int width, const int height)
+{
+  /* 0: not set, 1: set, 2: not set and joined to the border. Whole runs of a row are joined at
+   * once; a run is listed by one of its pixels. */
+  Vector<int2> stack;
+  const auto reach = [&](const int x, const int y) {
+    MutableSpan<uchar> row = mask.slice(int64_t(y) * width, width);
+    if (row[x] != 0) {
+      return;
+    }
+    int first = x, last = x;
+    while (first > 0 && row[first - 1] == 0) {
+      first--;
+    }
+    while (last + 1 < width && row[last + 1] == 0) {
+      last++;
+    }
+    row.slice(first, last - first + 1).fill(2);
+    stack.append({first, y});
+  };
+  for (const int x : IndexRange(width)) {
+    reach(x, 0);
+    reach(x, height - 1);
+  }
+  for (const int y : IndexRange(height)) {
+    reach(0, y);
+    reach(width - 1, y);
+  }
+  while (!stack.is_empty()) {
+    const int2 run = stack.pop_last();
+    const Span<uchar> row = mask.as_span().slice(int64_t(run.y) * width, width);
+    for (int x = run.x; x < width && row[x] == 2; x++) {
+      if (run.y > 0) {
+        reach(x, run.y - 1);
+      }
+      if (run.y + 1 < height) {
+        reach(x, run.y + 1);
+      }
+    }
+  }
+  for (uchar &pixel : mask) {
+    pixel = pixel != 2;
+  }
+}
+
+PyDoc_STRVAR(
+    /* Wrap. */
+    py_mask_fill_holes_doc,
+    ".. function:: mask_fill_holes(mask, width, height)\n"
+    "\n"
+    "   A mask with its holes filled: the pixels that are not set and that no path of such\n"
+    "   pixels, step by step across their sides, joins to the image's border.\n"
+    "\n"
+    "   :arg mask: ``width * height`` booleans (or bytes: set where not 0).\n"
+    "   :return: The filled mask, a byte per pixel, 0 or 1.\n"
+    "   :rtype: bytes\n");
+static PyObject *py_mask_fill_holes(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *py_mask = nullptr;
+  int width = 0, height = 0;
+  if (!PyArg_ParseTuple(args, "Oii:mask_fill_holes", &py_mask, &width, &height)) {
+    return nullptr;
+  }
+  if (width < 1 || height < 1) {
+    return value_error("width and height must be at least 1, got %d x %d", width, height);
+  }
+  PyBuf mask_buf;
+  if (!mask_buf.acquire(py_mask, 'B', int64_t(width) * height, "mask")) {
+    return nullptr;
+  }
+  Array<uchar> out(int64_t(width) * height);
+  const Span<uchar> mask = mask_buf.span<uchar>();
+  Py_BEGIN_ALLOW_THREADS;
+  for (const int64_t i : out.index_range()) {
+    out[i] = mask[i] != 0;
+  }
+  fill_holes(out, width, height);
+  Py_END_ALLOW_THREADS;
+  return bytes_from(out.as_span());
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -1173,6 +1255,7 @@ PyMethodDef tex2d_methods[] = {
      (PyCFunction)py_tex_flood_fill,
      METH_VARARGS | METH_KEYWORDS,
      py_tex_flood_fill_doc},
+    {"mask_fill_holes", (PyCFunction)py_mask_fill_holes, METH_VARARGS, py_mask_fill_holes_doc},
     {"tex_slope_blur",
      (PyCFunction)py_tex_slope_blur,
      METH_VARARGS | METH_KEYWORDS,

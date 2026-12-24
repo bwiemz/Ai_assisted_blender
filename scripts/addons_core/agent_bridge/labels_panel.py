@@ -312,6 +312,7 @@ class AGENT_BRIDGE_PT_asset_review(bpy.types.Panel):  # type: ignore[misc]
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "Agent"
+    bl_order = 5
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout

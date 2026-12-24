@@ -473,17 +473,26 @@ def _relaxer(mesh: bpy.types.Mesh, weights: Floats) -> Callable[[Floats], Floats
     tris = tris.reshape(-1, 3)
     degree = np.maximum(np.bincount(edges.ravel(), minlength=count), 1).astype(np.float64)[:, None]
     ends, starts = np.concatenate((edges[:, 0], edges[:, 1])), np.concatenate((edges[:, 1], edges[:, 0]))
-    step = _RELAX_RATE * weights[:, None]
+    # Only what the vertices that can move need, their rows numbered from 0; the last row takes the rest.
+    moved = np.nonzero(weights)[0]
+    row = np.full(count, len(moved))
+    row[moved] = np.arange(len(moved))
+    used = weights[ends] != 0.0
+    ends, starts = row[ends[used]], starts[used]
+    tris = tris[(weights[tris] != 0.0).any(axis=1)]
+    corners = row[tris.ravel()]
+    degree = degree[moved]
+    step = _RELAX_RATE * weights[moved, None]
 
     def relax(posed: Floats) -> Floats:
         co = np.array(posed, dtype=np.float64)
         for _ in range(_RELAX_STEPS):
-            pull = _scatter(ends, co[starts], count) / degree - co
+            pull = _scatter(ends, co[starts], len(moved)) / degree - co[moved]
             area = np.cross(co[tris[:, 1]] - co[tris[:, 0]], co[tris[:, 2]] - co[tris[:, 0]])
-            normal = _scatter(tris.ravel(), np.repeat(area, 3, axis=0), count)
+            normal = _scatter(corners, np.repeat(area, 3, axis=0), len(moved) + 1)[:-1]
             normal /= np.maximum(np.linalg.norm(normal, axis=1), 1e-12)[:, None]
             pull -= (pull * normal).sum(axis=1)[:, None] * normal
-            co += step * pull
+            co[moved] += step * pull
         return co
 
     return relax

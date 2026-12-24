@@ -423,35 +423,88 @@ static SurfacePoint surface_point(const Surface &s, const int tri, const float3 
   return p;
 }
 
-/** Fraction of \a rays from \a origin that meet nothing within \a distance. */
-static float open_share(const RayTree &tree,
-                        const float3 &origin,
-                        const HemisphereRays &rays,
-                        const float distance,
-                        const int samples)
-{
-  int open = 0;
-  for (int i = 0; i < samples; i++) {
-    open += tree.blocked(origin, rays[i], distance) ? 0 : 1;
-  }
-  return float(open) / float(samples);
-}
+/** A texel whose surroundings are measured: the surface it shows. */
+struct Viewpoint {
+  int64_t texel;
+  float3 position, normal, facing;
+};
 
-/** How far \a rays from \a origin go before they meet something, on average, as a fraction of
- * \a distance, the farthest that counts. */
-static float free_share(const RayTree &tree,
-                        const float3 &origin,
-                        const HemisphereRays &rays,
-                        const float distance,
-                        const int samples)
-{
-  float total = 0.0f;
-  RayHit hit;
-  for (int i = 0; i < samples; i++) {
-    total += tree.closest(origin, rays[i], distance, hit) ? hit.distance / distance : 1.0f;
+/** The rays of a batch of texels, in the order they are cast in. Rays that start near each other
+ * and go the same way meet the same boxes and triangles: cast one after another, they find them
+ * in the processor's cache, and each has little left to search after the triangles the last one
+ * ended at. */
+class RayBatch {
+ public:
+  /** Texels a batch takes at a time: enough rays for many to go each way. */
+  static int texels(const int samples)
+  {
+    return std::clamp(RAYS / samples, 1, 512);
   }
-  return total / float(samples);
-}
+
+  /** The rays of \a points' hemispheres: over the surface, or under it (\a inside). */
+  void aim(const Span<Viewpoint> points,
+           const HemispherePattern &pattern,
+           const uint32_t seed,
+           const bool inside)
+  {
+    const int samples = int(pattern.turns.size());
+    directions_.reinitialize(points.size() * samples);
+    cells_.reinitialize(directions_.size());
+    order_.reinitialize(directions_.size());
+    int starts[CELLS + 1] = {};
+    int ray = 0;
+    for (const Viewpoint &p : points) {
+      const uint32_t key = hash(uint32_t(p.texel) ^ hash(seed + 0x9e3779b9U));
+      const float2 shift(unit_float(hash(key)), unit_float(hash(key ^ 0x68bc21ebU)));
+      const HemisphereRays rays(
+          pattern, inside ? -p.normal : p.normal, inside ? -p.facing : p.facing, shift);
+      for (int i = 0; i < samples; i++, ray++) {
+        directions_[ray] = rays[i];
+        cells_[ray] = cell(directions_[ray]);
+        starts[cells_[ray] + 1]++;
+      }
+    }
+    for (int i = 0; i < CELLS; i++) {
+      starts[i + 1] += starts[i];
+    }
+    for (const int i : cells_.index_range()) {
+      order_[starts[cells_[i]]++] = i;
+    }
+  }
+
+  Span<float3> directions() const
+  {
+    return directions_;
+  }
+  Span<int> order() const
+  {
+    return order_;
+  }
+
+ private:
+  static constexpr int RAYS = 32768;
+  static constexpr int SIDE = 16;
+  static constexpr int CELLS = SIDE * SIDE;
+
+  Array<float3> directions_;
+  Array<uint8_t> cells_;
+  Array<int> order_;
+
+  /** Which of the CELLS ways \a direction goes (its place on an unfolded octahedron, in rows run
+   * to and fro so that one cell leads to its neighbour). */
+  static uint8_t cell(const float3 &direction)
+  {
+    const float size = std::abs(direction.x) + std::abs(direction.y) + std::abs(direction.z);
+    float2 at(direction.x / size, direction.y / size);
+    if (direction.z < 0.0f) {
+      at = float2(std::copysign(1.0f - std::abs(at.y), at.x),
+                  std::copysign(1.0f - std::abs(at.x), at.y));
+    }
+    const int x = std::clamp(int((at.x + 1.0f) * 0.5f * SIDE), 0, SIDE - 1);
+    const int y = std::clamp(int((at.y + 1.0f) * 0.5f * SIDE), 0, SIDE - 1);
+    return uint8_t(y * SIDE + (y & 1 ? SIDE - 1 - x : x));
+  }
+};
 
 static void write(MutableSpan<float> map, const int64_t texel, const float3 &rgb)
 {
@@ -536,19 +589,20 @@ static void cage_ray(const LowMesh &low,
 }
 
 /**
- * Bake one texel; false where the ray from the cage missed the high mesh. \a tree holds the
- * measured mesh, or nothing when no ray is needed (no high mesh, no AO and no thickness).
+ * Bake one texel's maps but AO and THICKNESS, and set \a r_view to where those are measured;
+ * false where the ray from the cage missed the high mesh. \a tree holds the measured mesh, or
+ * nothing when no ray is needed (no high mesh, no AO and no thickness).
  */
 static bool bake_texel(const LowMesh &low,
                        const Surface *high,
                        const RayTree &tree,
-                       const HemispherePattern &pattern,
                        const MeasuredAttributes &attributes,
                        const BakeSettings &settings,
                        const int64_t texel,
                        const int tri,
                        const float3 &weights,
-                       MutableSpan<MutableSpan<float>> maps)
+                       MutableSpan<MutableSpan<float>> maps,
+                       Viewpoint &r_view)
 {
   const SurfacePoint at_low = surface_point(low.surface, tri, weights);
   const Surface &measured = high != nullptr ? *high : low.surface;
@@ -636,28 +690,56 @@ static bool bake_texel(const LowMesh &low,
     write(
         maps[CURVATURE], texel, float3(0.5f + 0.5f * std::clamp(k / float(M_PI_2), -1.0f, 1.0f)));
   }
-  if (settings.maps[AO] || settings.maps[THICKNESS]) {
-    const float distance = settings.occlusion_distance > 0.0f ? settings.occlusion_distance :
-                                                                std::max(measured.diagonal, 1e-6f);
-    const float offset = std::max(measured.diagonal, 1e-3f) * 1e-4f;
-    const uint32_t key = hash(uint32_t(texel) ^ hash(settings.seed + 0x9e3779b9U));
-    const float2 shift(unit_float(hash(key)), unit_float(hash(key ^ 0x68bc21ebU)));
-    if (settings.maps[AO]) {
-      const HemisphereRays rays(pattern, at.normal, at.facing, shift);
-      write(maps[AO],
-            texel,
-            float3(open_share(
-                tree, at.position + at.facing * offset, rays, distance, settings.samples)));
+  r_view = {texel, at.position, at.normal, at.facing};
+  return true;
+}
+
+/** The AO and THICKNESS maps at \a points, at most \a RayBatch::texels of them. */
+static void bake_surroundings(const Surface &measured,
+                              const RayTree &tree,
+                              const HemispherePattern &pattern,
+                              const BakeSettings &settings,
+                              const Span<Viewpoint> points,
+                              RayBatch &batch,
+                              MutableSpan<MutableSpan<float>> maps)
+{
+  const int samples = settings.samples;
+  const float distance = settings.occlusion_distance > 0.0f ? settings.occlusion_distance :
+                                                              std::max(measured.diagonal, 1e-6f);
+  const float offset = std::max(measured.diagonal, 1e-3f) * 1e-4f;
+  if (settings.maps[AO]) {
+    /* The share of each texel's rays that meet nothing within `distance`. */
+    batch.aim(points, pattern, settings.seed, false);
+    Array<int, 512> open(points.size(), 0);
+    int leaf = -1;
+    for (const int ray : batch.order()) {
+      const Viewpoint &p = points[ray / samples];
+      const float3 origin = p.position + p.facing * offset;
+      open[ray / samples] += tree.blocked(origin, batch.directions()[ray], distance, leaf) ? 0 : 1;
     }
-    if (settings.maps[THICKNESS]) {
-      const HemisphereRays rays(pattern, -at.normal, -at.facing, shift);
-      write(maps[THICKNESS],
-            texel,
-            float3(free_share(
-                tree, at.position - at.facing * offset, rays, distance, settings.samples)));
+    for (const int i : points.index_range()) {
+      write(maps[AO], points[i].texel, float3(float(open[i]) / float(samples)));
     }
   }
-  return true;
+  if (settings.maps[THICKNESS]) {
+    /* How far each texel's rays go before they meet something, on average, as a fraction of
+     * `distance`, the farthest that counts. */
+    batch.aim(points, pattern, settings.seed, true);
+    Array<float> shares(points.size() * samples);
+    int leaf = -1;
+    for (const int ray : batch.order()) {
+      const Viewpoint &p = points[ray / samples];
+      const float3 origin = p.position - p.facing * offset;
+      shares[ray] = tree.distance(origin, batch.directions()[ray], distance, leaf) / distance;
+    }
+    for (const int i : points.index_range()) {
+      float total = 0.0f;
+      for (const float share : shares.as_span().slice(int64_t(i) * samples, samples)) {
+        total += share;
+      }
+      write(maps[THICKNESS], points[i].texel, float3(total / float(samples)));
+    }
+  }
 }
 
 /** \} */
@@ -1115,19 +1197,38 @@ static PyObject *py_bake_mesh_maps(PyObject * /*self*/, PyObject *args, PyObject
   /* Coverage: the texels a UV triangle covers, and of those the ones whose ray hit. MISSED has
    * a sample at every one of the first, the other maps only at the second. */
   Array<bool> in_layout(num), hit(num);
-  threading::parallel_for(IndexRange(num), 64, [&](const IndexRange range) {
+  const bool surroundings = settings.maps[AO] || settings.maps[THICKNESS];
+  const int batch_texels = RayBatch::texels(settings.samples);
+  threading::parallel_for(IndexRange(num), 512, [&](const IndexRange range) {
+    RayBatch batch;
+    Vector<Viewpoint> points;
+    points.reserve(batch_texels);
+    auto flush = [&]() {
+      bake_surroundings(measured, tree, pattern, settings, points, batch, maps);
+      points.clear();
+    };
     for (const int64_t texel : range) {
+      Viewpoint point;
       in_layout[texel] = texel_tri[texel] >= 0;
       hit[texel] = in_layout[texel] && bake_texel(low_mesh,
                                                   measured_high,
                                                   tree,
-                                                  pattern,
                                                   attributes,
                                                   settings,
                                                   texel,
                                                   texel_tri[texel],
                                                   texel_weights[texel],
-                                                  maps);
+                                                  maps,
+                                                  point);
+      if (hit[texel] && surroundings) {
+        points.append(point);
+        if (points.size() == batch_texels) {
+          flush();
+        }
+      }
+    }
+    if (!points.is_empty()) {
+      flush();
     }
   });
   for (const int m : IndexRange(MAP_TYPES)) {

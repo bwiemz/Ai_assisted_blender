@@ -35,6 +35,7 @@ from ..parts import assign, check_name, stamp
 from ..shapes.architecture import railing as make_railing
 from ..shapes.core import choice, flag, frames, name_arg, path_points, sweep_rows
 from ..terrain import Heightfield, _bilinear  # pyright: ignore[reportPrivateUsage]  # the terrain's own sampler
+from ._near import following, length_of, lengths_of
 from .layout import faced_blocks, inner_sides
 from .roads import Road, RoadGraph, checked
 
@@ -71,6 +72,7 @@ _STRIP = 1 << 22  # heightfield cells levelled at a time
 _MOST_BUILDINGS = 50_000  # lots one populate call builds on
 _MOST_WALL = 4_000_000.0  # square metres of facade one populate call builds, as building.mass allows one building
 _POSTS = 1.2  # metres between a bridge railing's posts, at most
+_GENTLE = math.cos(math.radians(45.0))  # a road turning less than this leads on
 _PROP_CLEAR = 0.5  # metres a prop stands past a crossing's surface (beyond its offset)
 _MOST_MARCH = 1024  # samples along a ballast slope looking for the ground
 _MOST_SAMPLES = 2_000_000  # ground samples per batch while looking
@@ -117,7 +119,7 @@ def _node_heights(ground: Floats, roads: Sequence[Road], nodes: Floats, grade: f
     """
     links: list[list[tuple[int, float]]] = [[] for _ in range(len(nodes))]
     for road in roads:
-        length = float(np.linalg.norm(nodes[road.b] - nodes[road.a]))
+        length = length_of(nodes[road.b] - nodes[road.a])
         links[road.a].append((road.b, length))
         links[road.b].append((road.a, length))
 
@@ -145,7 +147,7 @@ def _profile(sample: Sampler, a: Floats, b: Floats, za: float, zb: float, grade:
     A road's heights along it (distances, heights): the ground's, kept within ``grade`` of its
     ends' and of each other, as near the ground as that allows.
     """
-    length = float(np.linalg.norm(b - a))
+    length = length_of(b - a)
     s = _stations(0.0, length, step)
     ground = sample(a + (s / length)[:, None] * (b - a))
     low = np.maximum(za - grade * s, zb - grade * (length - s))
@@ -197,7 +199,7 @@ def conform_terrain(hf: Heightfield, graph: RoadGraph, *, margin: float = 4.0, m
     size = field.cell_size
     east, north = field.extent
     ends_a, ends_b = nodes[[road.a for road in roads]], nodes[[road.b for road in roads]]
-    if float(np.linalg.norm(ends_b - ends_a, axis=1).sum()) / (size / 2.0) > _MOST_STATIONS:
+    if float(lengths_of(ends_b - ends_a).sum()) / (size / 2.0) > _MOST_STATIONS:
         raise ValueError(f"hf: its {size:g} m cells sample the roads every half cell, at over {_MOST_STATIONS} places; "
                          "give a coarser heightfield")
     original = field.data.astype(np.float64)
@@ -251,7 +253,7 @@ def _junctions(nodes: Floats, roads: Sequence[Road]) -> tuple[Floats, list[tuple
     direction = np.zeros((len(roads), 2, 2))
     for k, road in enumerate(roads):
         d = nodes[road.b] - nodes[road.a]
-        d /= np.linalg.norm(d)
+        d /= length_of(d)
         direction[k, 0], direction[k, 1] = d, -d
         around[road.a].append((math.atan2(d[1], d[0]), k, 0))
         around[road.b].append((math.atan2(-d[1], -d[0]), k, 1))
@@ -283,11 +285,11 @@ def _junctions(nodes: Floats, roads: Sequence[Road]) -> tuple[Floats, list[tuple
                 meetings[node].append(("front", corner))
             elif gap < math.pi:  # behind one road's end (a wide road going on as a narrow one): kerb to kerb
                 meetings[node].append(None)
-            elif float(np.linalg.norm(corner - nodes[node])) <= 2.0 * max(width[ki], width[kj]):
+            elif length_of(corner - nodes[node]) <= 2.0 * max(width[ki], width[kj]):
                 meetings[node].append(("behind", corner))  # the outside of a bend or a corner of the network
             else:
                 meetings[node].append(("bevel", np.vstack([left_i, right_j])))
-    lengths = np.linalg.norm(nodes[[r.b for r in roads]] - nodes[[r.a for r in roads]], axis=1)
+    lengths = lengths_of(nodes[[r.b for r in roads]] - nodes[[r.a for r in roads]])
     over = setback.sum(axis=1) > 0.9 * lengths  # two crossings' surfaces would meet: share the road
     setback[over] *= (0.9 * lengths[over] / setback[over].sum(axis=1))[:, None]
     for node, place, ki, ei, kj, ej, t, u in fronts:  # a corner past a setback cut short: kerb to kerb
@@ -309,13 +311,13 @@ def _junctions(nodes: Floats, roads: Sequence[Road]) -> tuple[Floats, list[tuple
                 outline += list(meeting[1])
         kept = [outline[0]]
         for point in outline[1:]:
-            if float(np.linalg.norm(point - kept[-1])) > 1e-6:
+            if length_of(point - kept[-1]) > 1e-6:
                 kept.append(point)
-        if len(kept) > 2 and float(np.linalg.norm(kept[0] - kept[-1])) <= 1e-6:
+        if len(kept) > 2 and length_of(kept[0] - kept[-1]) <= 1e-6:
             kept.pop()
         poly = np.array(kept)
         if len(poly) >= 3:
-            area = 0.5 * float(np.sum(poly[:, 0] * np.roll(poly[:, 1], -1) - np.roll(poly[:, 0], -1) * poly[:, 1]))
+            area = 0.5 * float(np.sum(poly[:, 0] * following(poly[:, 1]) - following(poly[:, 0]) * poly[:, 1]))
             if area > 1e-6:
                 surfaces.append((node, poly))
     return setback, surfaces
@@ -323,7 +325,7 @@ def _junctions(nodes: Floats, roads: Sequence[Road]) -> tuple[Floats, list[tuple
 
 def _strip_points(a: Floats, b: Floats, start: float, end: float, step: float | None) -> tuple[Floats, Floats, Floats]:
     """Stations along a road from ``start`` to ``end`` metres: their distances, centreline points, and the left normal."""
-    length = float(np.linalg.norm(b - a))
+    length = length_of(b - a)
     unit = (b - a) / length
     s = _stations(start, end, step)
     return s, a + s[:, None] * unit, np.array([-unit[1], unit[0]])
@@ -366,7 +368,7 @@ def road_mesh(graph: RoadGraph, *, heightfield: Heightfield | None = None, sidew
     own_part = None if part is None else check_name(part)
     field = _field(heightfield, "heightfield")
     if field is not None:
-        lengths = np.linalg.norm(nodes[[road.b for road in roads]] - nodes[[road.a for road in roads]], axis=1)
+        lengths = lengths_of(nodes[[road.b for road in roads]] - nodes[[road.a for road in roads]])
         if float(lengths.sum()) / (field.cell_size / 2.0) > _MOST_STATIONS:
             raise ValueError(f"heightfield: its {field.cell_size:g} m cells sample the roads every half cell, at over "
                              f"{_MOST_STATIONS} places; give a coarser heightfield")
@@ -447,7 +449,7 @@ def _roads(faces: Faces, nodes: Floats, roads: Sequence[Road], setback: Floats, 
     uv = faces.bm.loops.layers.uv.new("UVMap")
     for k, road in enumerate(roads):
         a, b = nodes[road.a], nodes[road.b]
-        length = float(np.linalg.norm(b - a))
+        length = length_of(b - a)
         s, centre, left = _strip_points(a, b, float(setback[k, 0]), length - float(setback[k, 1]), step)
         z = sample(centre)
         half = left * road.width / 2.0
@@ -484,12 +486,12 @@ def _crossing_heights(nodes: Floats, roads: Sequence[Road], ends: Sequence[tuple
         road = roads[k]
         here, there = (road.a, road.b) if end == 0 else (road.b, road.a)
         d = nodes[there] - nodes[here]
-        d /= np.linalg.norm(d)
+        d /= length_of(d)
         reach = nodes[here] + d * setback[k, end]
         kerbs = reach + np.outer((-1.0, 1.0), np.array([-d[1], d[0]]) * road.width / 2.0)
         level = float(sample(reach[None])[0])
         for corner in kerbs:
-            heights[np.linalg.norm(outline - corner, axis=1) < 1e-6] = level
+            heights[lengths_of(outline - corner) < 1e-6] = level
     return heights
 
 
@@ -503,7 +505,7 @@ def _sidewalks(faces: Faces, nodes: Floats, roads: Sequence[Road], walk: float, 
             faces.add([(*p, h) for p, h in zip(block, z, strict=True)], 0, (0.0, 0.0, 1.0))
         for k in range(count):
             a, b = block[k], block[(k + 1) % count]
-            shares = _stations(0.0, 1.0, None if step is None else step / max(float(np.linalg.norm(b - a)), 1e-9))
+            shares = _stations(0.0, 1.0, None if step is None else step / max(length_of(b - a), 1e-9))
             outer = a + shares[:, None] * (b - a)
             ground = sample(outer)
             out = (float(b[1] - a[1]), -float(b[0] - a[0]), 0.0)  # right of a counter-clockwise side: toward the road
@@ -514,12 +516,12 @@ def _sidewalks(faces: Faces, nodes: Floats, roads: Sequence[Road], walk: float, 
                 continue
             c, d = inner[0][k], inner[1][k]
             gap = inner[1][k - 1]  # where the ring's inner edge left off, at this side's start
-            if float(np.linalg.norm(c - gap)) > 1e-9:  # a step between the sides: close it
+            if length_of(c - gap) > 1e-9:  # a step between the sides: close it
                 low = sample(np.array([a, gap, c]))
                 faces.add(((*a, low[0] + rise), (*gap, low[1] + rise), (*c, low[2] + rise)), 0, (0.0, 0.0, 1.0))
                 faces.add(((*gap, low[1] + rise), (*c, low[2] + rise), (*c, low[2]), (*gap, low[1])), 1,
                           (float(gap[1] - c[1]), float(c[0] - gap[0]), 0.0))
-            if float(np.linalg.norm(d - c)) < 1e-9:  # a side the ring closes over: down to the point its neighbours meet
+            if length_of(d - c) < 1e-9:  # a side the ring closes over: down to the point its neighbours meet
                 point = float(sample(c[None])[0]) + rise
                 for i in range(len(shares) - 1):
                     faces.add(((*outer[i], ground[i] + rise), (*outer[i + 1], ground[i + 1] + rise), (*c, point)), 0,
@@ -545,7 +547,7 @@ def _markings(faces: Faces, nodes: Floats, roads: Sequence[Road], setback: Float
         else:
             continue
         a, b = nodes[road.a], nodes[road.b]
-        length = float(np.linalg.norm(b - a))
+        length = length_of(b - a)
         start, end = float(setback[k, 0]), length - float(setback[k, 1])
         runs = [(start, end)] if pattern is None else [
             (s, min(s + pattern[0], end)) for s in np.arange(start + pattern[1] / 2.0, end, sum(pattern)).tolist()
@@ -591,6 +593,36 @@ def _to_segments(points: Floats, a: Floats, b: Floats) -> Floats:
     return np.linalg.norm(points[:, None, :] - (a[None] + t[..., None] * ab[None]), axis=2)
 
 
+def _runs(nodes: Floats, roads: Sequence[Road], touching: Sequence[set[int]]) -> list[list[tuple[int, bool]]]:
+    """The roads in the order they lead on through gentle bends, each with whether it is met from its end."""
+    def onward(road: int, node: int) -> int | None:
+        """The road that carries on from ``road`` past ``node``; None at a crossing, a sharp corner or an end."""
+        if len(touching[node]) != 2:
+            return None
+        other = next(iter(touching[node] - {road}))
+        ways = [nodes[roads[k].b if roads[k].a == node else roads[k].a] - nodes[node] for k in (road, other)]
+        turn = float(ways[0] @ ways[1]) / (length_of(ways[0]) * length_of(ways[1]))
+        return other if turn < -_GENTLE else None
+
+    runs: list[list[tuple[int, bool]]] = []
+    seen: set[int] = set()
+    for start in range(len(roads)):
+        if start in seen:
+            continue
+        first, node = start, roads[start].a  # back to where the run begins, or once round a ring
+        while (before := onward(first, node)) is not None and before != start:
+            first, node = before, roads[before].b if roads[before].a == node else roads[before].a
+        run: list[tuple[int, bool]] = []
+        at: int | None = first
+        while at is not None and at not in seen:
+            seen.add(at)
+            run.append((at, roads[at].b == node))
+            node = roads[at].a if roads[at].b == node else roads[at].b
+            at = onward(at, node)
+        runs.append(run)
+    return runs
+
+
 def furniture(graph: RoadGraph, props: Mapping[str, bpy.types.Object], *,
               rules: Mapping[str, Mapping[str, Any]] = FURNITURE_RULES, heightfield: Heightfield | None = None,
               curb: float = 0.15, seed: int = 0, name: str = "Furniture") -> bpy.types.Collection:
@@ -598,7 +630,7 @@ def furniture(graph: RoadGraph, props: Mapping[str, bpy.types.Object], *,
     Street furniture along ``graph``'s sidewalks: copies of ``props`` sharing their data (linked
     duplicates), each standing ``offset`` metres in from a road's kerb, ``spacing`` metres apart
     along it, on its left, right or both sides wherever a block (``blocks``) lines it: at least
-    ``max(widths)`` metres from every crossing and 0.5 m (plus ``offset``) past the end of its
+    ``max(widths)`` metres from every crossing (a bend of under 45 degrees is none: they run on round it) and 0.5 m (plus ``offset``) past the end of its
     surface, and never within ``offset`` of the kerb of another road at the road's crossings (a
     place that would be is left empty). Each faces the road: its local -Y points at it.
 
@@ -636,20 +668,31 @@ def furniture(graph: RoadGraph, props: Mapping[str, bpy.types.Object], *,
     starts, stops = nodes[[road.a for road in roads]], nodes[[road.b for road in roads]]
     halves = np.array([road.width for road in roads]) / 2.0
     places: list[tuple[bpy.types.Object, Floats, float]] = []
+    lengths: Floats = np.linalg.norm(stops - starts, axis=1).astype(np.float64)
+    runs = _runs(nodes, roads, touching)
     for prop_name, spacing, side, offset, fill in wanted:
-        for k, road in enumerate(roads):
-            a, b = nodes[road.a], nodes[road.b]
-            length = float(np.linalg.norm(b - a))
-            first = max(clear, float(setback[k, 0]) + offset + _PROP_CLEAR)
-            last = length - max(clear, float(setback[k, 1]) + offset + _PROP_CLEAR)
+        steps: dict[int, Floats] = {}  # road -> how far along it the places are
+        for run in runs:
+            ends = [max(clear, float(setback[k, int(which)]) + offset + _PROP_CLEAR)
+                    for (k, _backwards), which in ((run[0], run[0][1]), (run[-1], not run[-1][1]))]
+            first, last = ends[0], float(lengths[[k for k, _backwards in run]].sum()) - ends[1]
             if last < first:
                 continue
             count = math.floor((last - first) / spacing + 1e-9) + 1
             if count > _MOST_PIECES:  # before the places are made
                 raise ValueError(f"rules: over {_MOST_PIECES} props; give a wider spacing")
-            unit = (b - a) / length
+            along, passed = first + spacing * np.arange(count), 0.0
+            for k, backwards in run:
+                here = along[(along >= passed) & (along < passed + lengths[k])] - passed if len(run) > 1 else along
+                steps[k] = (lengths[k] - here if backwards else here).astype(np.float64)
+                passed += float(lengths[k])
+        for k, road in enumerate(roads):
+            along = steps.get(k)
+            if along is None or not len(along):
+                continue
+            a, b = nodes[road.a], nodes[road.b]
+            unit = (b - a) / lengths[k]
             left = np.array([-unit[1], unit[0]])
-            along = first + spacing * np.arange(count)
             others = sorted((touching[road.a] | touching[road.b]) - {k})  # the roads sharing its crossings
             for sign, pair in ((1.0, (road.a, road.b)), (-1.0, (road.b, road.a))):
                 if side != "BOTH" and (side == "LEFT") != (sign > 0.0):
@@ -705,7 +748,7 @@ def _open_path(path: object) -> Floats:
     if cyclic:
         raise ValueError("path: it must run between two ends, not round a loop")
     steps = np.diff(line, axis=0)
-    rises = np.degrees(np.arctan2(np.abs(steps[:, 2]), np.linalg.norm(steps[:, :2], axis=1)))
+    rises = np.degrees(np.arctan2(np.abs(steps[:, 2]), lengths_of(steps[:, :2])))
     steep = np.flatnonzero(rises > _STEEPEST)
     if len(steep):
         k = int(steep[0])
@@ -747,16 +790,16 @@ def _box(faces: Faces, centre: Floats, along: Floats, size: tuple[float, float],
 def _along(line: Floats, places: Floats) -> tuple[Floats, Floats]:
     """Points at ``places`` metres along a polyline, and the horizontal direction there."""
     steps = np.diff(line, axis=0)
-    arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(steps, axis=1))])
+    arc = np.concatenate([[0.0], np.cumsum(lengths_of(steps))])
     piece = np.clip(np.searchsorted(arc, places, side="right") - 1, 0, len(steps) - 1)
     share = (places - arc[piece]) / (arc[piece + 1] - arc[piece])
     points = line[piece] + share[:, None] * steps[piece]
     flat = steps[piece][:, :2]
-    return points, flat / np.maximum(np.linalg.norm(flat, axis=1), 1e-12)[:, None]
+    return points, flat / np.maximum(lengths_of(flat), 1e-12)[:, None]
 
 
 def _length(line: Floats) -> float:
-    return float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum())
+    return float(lengths_of(np.diff(line, axis=0)).sum())
 
 
 def bridge(path: Sequence[Sequence[float]] | bpy.types.Object, *, width: float = 10.0, deck: float = 0.6,
@@ -920,12 +963,12 @@ def _ballast(faces: Faces, line: Floats, field: Heightfield | None) -> None:
     step = _ballast_step(field)
     fine = [line[0]]
     for a, b in itertools.pairwise(line):
-        pieces = max(1, math.ceil(float(np.linalg.norm(b - a)) / step))
+        pieces = max(1, math.ceil(length_of(b - a) / step))
         fine += [a + (b - a) * (i / pieces) for i in range(1, pieces + 1)]
     top = sweep_rows(np.array([(-half, -below), (half, -below)]), np.array(fine), False, up=_Z)  # (stations, 2, 3)
     left, right = top[:, 0], top[:, 1]
     across = right[:, :2] - left[:, :2]
-    across /= np.maximum(np.linalg.norm(across, axis=1), 1e-12)[:, None]
+    across /= np.maximum(lengths_of(across), 1e-12)[:, None]
     sections = np.stack([_feet(field, left, -across, slope, depth), left, right,
                          _feet(field, right, across, slope, depth)], axis=1)  # (stations, 4, 3): foot, top, top, foot
     for k in range(len(sections) - 1):
@@ -989,14 +1032,14 @@ def _simplified(corners: Floats) -> Floats:
         straight = None
         for i in range(count):
             before, after = points[i] - points[i - 1], points[(i + 1) % count] - points[i]
-            sine = float(before[0] * after[1] - before[1] * after[0]) / float(np.linalg.norm(before) * np.linalg.norm(after))
+            sine = float(before[0] * after[1] - before[1] * after[0]) / (length_of(before) * length_of(after))
             if abs(sine) < math.sin(math.radians(2.0)) and float(before @ after) > 0.0:
                 straight = i
                 break
         if straight is not None:
             _ = points.pop(straight)
             continue
-        lengths = [float(np.linalg.norm(points[(i + 1) % count] - points[i])) for i in range(count)]
+        lengths = [length_of(points[(i + 1) % count] - points[i]) for i in range(count)]
         shortest = int(np.argmin(lengths))
         if lengths[shortest] >= _LEAST_SIDE:
             break
@@ -1008,7 +1051,7 @@ def _simplified(corners: Floats) -> Floats:
         for i in sorted(ends, key=lambda i: losses[ends.index(i)]):
             trial = points[:i] + points[i + 1:]
             poly = np.array(trial)
-            area = 0.5 * float(np.sum(poly[:, 0] * np.roll(poly[:, 1], -1) - np.roll(poly[:, 0], -1) * poly[:, 1]))
+            area = 0.5 * float(np.sum(poly[:, 0] * following(poly[:, 1]) - following(poly[:, 0]) * poly[:, 1]))
             if area > 0.0 and _simple(poly):
                 points = trial
                 dropped = True
@@ -1049,11 +1092,6 @@ def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str |
         raise TypeError(f"lots must be a list of outlines, not {shown(lots)}")
     if len(lots) > _MOST_BUILDINGS:
         raise ValueError(f"lots: {len(lots)} lots, over the {_MOST_BUILDINGS} one call builds on; populate them in parts")
-    parsed = [footprint(lot, f"lots[{k}]") for k, lot in enumerate(lots)]
-    outlines = [corners for corners, _level in parsed]
-    field = _field(heightfield, "heightfield")
-    levels = [level for _corners, level in parsed] if field is None else \
-        [float(_sampler(field)(corners).min()) for corners in outlines]
     if isinstance(floors, str | bytes) or not isinstance(cast(object, floors), Sequence) or len(floors) != 2:
         raise TypeError(f"floors must be (fewest, most), not {shown(floors)}")
     fewest, most = (whole(value, f"floors[{k}]", low=1, high=200) for k, value in enumerate(floors))
@@ -1063,12 +1101,21 @@ def populate(lots: Sequence[Floats | Sequence[Sequence[float]]], *, style: str |
     if storey is None:
         raise ValueError("style: it gives no floor_height, which populate builds every lot's floors with")
     chance = seeded(seed)
-    draws = [(chance.randint(fewest, most), chance.randrange(2**31)) for _ in outlines]  # floors, facade seed
-    wall = sum(float(np.linalg.norm(np.roll(outline, -1, axis=0) - outline, axis=1).sum()) * count * storey
-               for outline, (count, _facades) in zip(outlines, draws, strict=True))
-    if wall > _MOST_WALL:
-        raise ValueError(f"lots: buildings on these {len(outlines)} lots would have about {wall:.3g} m^2 of facade, over "
-                         f"the {_MOST_WALL:.0f} one call builds; populate them in parts or give fewer floors")
+    parsed: list[tuple[Floats, float]] = []
+    draws: list[tuple[int, int]] = []  # floors, facade seed
+    wall = 0.0
+    for k, lot in enumerate(lots):
+        parsed.append(footprint(lot, f"lots[{k}]"))
+        draws.append((chance.randint(fewest, most), chance.randrange(2**31)))
+        corners = cast("list[tuple[float, float]]", parsed[-1][0].tolist())
+        wall += sum(map(math.dist, corners, corners[1:] + corners[:1])) * draws[-1][0] * storey
+        if wall > _MOST_WALL:
+            raise ValueError(f"lots: buildings on the first {k + 1} of these {len(lots)} lots would already have {wall:.3g} m^2 "
+                             f"of facade, over the {_MOST_WALL:.0f} one call builds; populate them in parts or give fewer floors")
+    outlines = [corners for corners, _level in parsed]
+    field = _field(heightfield, "heightfield")
+    levels = [level for _corners, level in parsed] if field is None else \
+        [float(_sampler(field)(corners).min()) for corners in outlines]
     label = name_arg(name)
     known = set(bpy.data.materials)
     parent = bpy.data.collections.new(label)

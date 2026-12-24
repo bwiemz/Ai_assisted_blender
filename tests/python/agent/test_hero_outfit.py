@@ -268,6 +268,28 @@ class HeroOutfitTest(unittest.TestCase):
                    for v in cast(bpy.types.Mesh, hat.data).vertices}
         self.assertEqual(weights, {(("head", 1.0),)})
 
+    def test_length_scale_and_what_it_goes_over(self) -> None:
+        """Pants at half length keep their crotch and end at the knee; a garment put on later goes
+        over the ones it is told are worn."""
+        made: list[Floats] = []
+        for name, share in (("Long", 1.0), ("Short", 0.5)):
+            result = outfit.fit(self.body, {"garments": [{"template": "pants", "name": name, "length_scale": share}]})
+            made.append(world(bpy.data.objects[cast(list[str], result["objects"])[0]]))
+        long, short = made
+        self.assertAlmostEqual(float(long[:, 2].max()), float(short[:, 2].max()), delta=0.04)
+        self.assertAlmostEqual(float(np.ptp(short[:, 2]) / np.ptp(long[:, 2])), 0.5, delta=0.1)
+
+        layers: list[tuple[list[str], int]] = []
+        original = outfit.drape
+
+        def spy(obj: bpy.types.Object, avatar: bpy.types.Object, **settings: Any) -> Any:
+            layers.append(([worn.name for worn in settings["colliders"]], settings["layer"]))
+            return original(obj, avatar, **settings)
+
+        with mock.patch.object(outfit, "drape", spy):
+            _ = outfit.fit(self.body, {"garments": [{"template": "top", "name": "Over", "over": ["Short"]}]})
+        self.assertEqual(layers, [(["Short"], 1)])
+
     def test_refuses(self) -> None:
         """Bad specs are refused naming what is wrong, before anything is made; a generator that
         refuses its arguments rolls the file back."""
@@ -291,6 +313,9 @@ class HeroOutfitTest(unittest.TestCase):
             ({"garments": [{"template": "skirt", "drape": {"layer": 2}}]}, ValueError, "layer"),
             ({"garments": [{"template": "skirt", "clearance": "x"}]}, TypeError, "clearance"),
             ({"garments": [{"template": "skirt", "edge_length": 0.0}]}, ValueError, "edge_length"),
+            ({"garments": [{"template": "skirt", "length_scale": 0.0}]}, ValueError, "length_scale"),
+            ({"garments": [{"template": "skirt", "over": "Skirt"}]}, TypeError, "over"),
+            ({"garments": [{"template": "skirt", "over": ["Cape"]}]}, ValueError, "Cape"),
             ({"details": [{"generator": "belt", "width": None}]}, TypeError, "width"),
             ({"hair": {"guides": [[[0, 0, 1.6], [0, 0, 1.5]]], "bone": "hat"}}, ValueError, "hat"),
             ({"hair": {"guides": [[[0, 0, 1.6], [0, 0, 1.5]]], "bones_per_chain": 0}}, ValueError, "bones_per_chain"),

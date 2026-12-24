@@ -829,6 +829,33 @@ static Mesh *mesh_new_from_mesh(Object *object, const Mesh *mesh, const bool ens
   return mesh_result;
 }
 
+/**
+ * Whether the mesh an object was evaluated to is what evaluating it again for #CD_MASK_MESH gives:
+ * made with (at least) those layers and none that would not be there. That is the usual case, as
+ * the depsgraph asks for them too, and running all modifiers a second time is a waste.
+ *
+ * Not told for meshes with shape keys: the evaluated mesh is given their data-block also when its
+ * vertices are others, see #mesh_build_data.
+ */
+static bool mesh_evaluated_has_all_layers(const Depsgraph &depsgraph, const Object &object)
+{
+  const bke::ObjectRuntime &runtime = *object.runtime;
+  if (runtime.data_orig == nullptr || object.data == nullptr || object.data == runtime.data_orig ||
+      DEG_get_mode(&depsgraph) == DAG_EVAL_RENDER || object.mode != OB_MODE_OBJECT ||
+      runtime.last_need_mapping)
+  {
+    return false;
+  }
+  const Mesh &mesh_orig = *id_cast<const Mesh *>(runtime.data_orig);
+  if (mesh_orig.key != nullptr || mesh_orig.runtime->edit_mesh != nullptr) {
+    return false;
+  }
+  const CustomData_MeshMasks &mask = runtime.last_data_mask;
+  const eCustomDataMask extra = CD_MASK_ORIGINDEX | CD_MASK_ORCO | CD_MASK_CLOTH_ORCO;
+  return (CD_MASK_MESH.vmask & ~mask.vmask) == 0 && (CD_MASK_MESH.emask & ~mask.emask) == 0 &&
+         ((mask.vmask | mask.emask | mask.pmask) & extra) == 0;
+}
+
 static Mesh *mesh_new_from_mesh_object_with_layers(Depsgraph *depsgraph,
                                                    Object *object,
                                                    const bool preserve_origindex,
@@ -840,6 +867,10 @@ static Mesh *mesh_new_from_mesh_object_with_layers(Depsgraph *depsgraph,
 
   if (depsgraph == nullptr) {
     return nullptr;
+  }
+
+  if (!preserve_origindex && mesh_evaluated_has_all_layers(*depsgraph, *object)) {
+    return mesh_new_from_mesh(object, id_cast<Mesh *>(object->data), ensure_subdivision);
   }
 
   Object object_for_eval = dna::shallow_copy(*object);

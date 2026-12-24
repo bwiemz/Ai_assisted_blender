@@ -362,7 +362,7 @@ class _Scorer:
         co = _positions(self.obj) if self.boxes else None
         for view in self.views:
             yaw = self.yaws[view]
-            drawn = np.ascontiguousarray((_buffer([self.obj], view, yaw, _SIZE).tri >= 0)[::-1])
+            drawn = np.ascontiguousarray((_buffer([self.obj], view, yaw, _SIZE, bare=True).tri >= 0)[::-1])
             self.renders += 1
             found, mirrored, scale, offset = _fit({"all": drawn}, self.frames[view], view)
             ious[view] = float(found["all"] or 0.0)

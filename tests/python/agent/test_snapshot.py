@@ -13,7 +13,7 @@ import os
 import struct
 import tempfile
 import unittest
-from typing import Any, override
+from typing import Any, cast, override
 
 import _agent
 import agent
@@ -239,6 +239,38 @@ class RasterEdgeCaseTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             _ = _agent.raster_view(mesh, [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0],
                                    16, 16, "CLAY", depth_buffer=depth)
+
+    def test_buffers_mode_fills_the_same_buffers(self) -> None:
+        """'BUFFERS' draws straight into the caller's buffers: what 'DEPTH' copies there, over several meshes."""
+        _ = bpy.ops.mesh.primitive_monkey_add()
+        dense = bpy.context.object
+        assert dense is not None
+        subdivision = cast(bpy.types.SubsurfModifier, dense.modifiers.new("Subdivision", 'SUBSURF'))
+        subdivision.levels = 4  # many triangles between the pixels
+        _ = bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=1.2, location=(0.5, 0.0, 0.0))
+        sparse = bpy.context.object
+        assert sparse is not None
+        size = 96
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        found: list[list[bytes]] = []
+        for mode in ("DEPTH", "BUFFERS"):
+            depth = np.full(size * size, np.inf, np.float32)
+            tri, ids = np.full((2, size * size), -1, np.int32)
+            bary = np.zeros(size * size * 2, np.float32)
+            for index, obj in enumerate((dense, sparse)):
+                matrix = [0.5, 0, 0, obj.location.x / 2, 0, 0.1, 0.5, 0, 0, 0.3, 0.05, 0, 0, 0, 0, 1.0]
+                mesh = cast(bpy.types.Mesh, obj.evaluated_get(depsgraph).data)
+                made = _agent.raster_view(mesh, matrix, size, size, mode, depth_buffer=depth,
+                                          tri_buffer=tri, bary_buffer=bary, object_buffer=ids, id_seed=index)
+                self.assertEqual(made is None, mode == "BUFFERS")
+            self.assertEqual(set(ids.tolist()), {-1, 0, 1})
+            found.append([each.tobytes() for each in (depth, tri, bary, ids)])
+        self.assertEqual(found[0], found[1])
+        refused: tuple[dict[str, Any], ...] = ({"wire": True}, {"color_buffer": np.zeros(size * size * 4, np.uint8)})
+        for given in refused:
+            with self.assertRaisesRegex(ValueError, "BUFFERS"):
+                _ = _agent.raster_view(cast(bpy.types.Mesh, sparse.data), [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0],
+                                       size, size, "BUFFERS", **given)
 
 
 def flat(matrix: mathutils.Matrix) -> list[float]:

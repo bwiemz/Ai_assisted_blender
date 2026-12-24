@@ -290,6 +290,31 @@ static uint64_t cell_hash(const int3 &cell)
          (uint64_t(uint32_t(cell.z)) * 83492791u);
 }
 
+/** The particles sorted into a hashed grid of cells, kept between calls so they allocate nothing.
+ */
+struct ContactGrid {
+  Array<int3> cells;
+  Array<int> keys;
+  /** Where each bucket's particles start in the arrays below. */
+  Array<int> start;
+  Array<int> fill;
+  /** The particles by bucket and their positions and radii, next to each other in memory. */
+  Array<int> sorted;
+  Array<float3> x;
+  Array<float> radius;
+  Array<float3> delta;
+
+  ContactGrid(const int64_t n) : cells(n), keys(n), sorted(n), x(n), radius(n), delta(n)
+  {
+    int64_t table = n > 0 ? 1 : 0;
+    while (table < 2 * n) {
+      table *= 2;
+    }
+    start = Array<int>(table + 1);
+    fill = Array<int>(table);
+  }
+};
+
 /**
  * Pushes apart particles closer than the sum of their radii, except constraint neighbours, and
  * applies friction to their relative sliding (Jacobi: each particle sums its own corrections,
@@ -303,72 +328,83 @@ static void solve_contacts(MutableSpan<float3> x,
                            const Settings &s,
                            const Span<int64_t> ring_offsets,
                            const Span<int> ring,
-                           Array<float3> &delta)
+                           ContactGrid &grid)
 {
   const int64_t n = x.size();
   const float cell = 2.0f * s.max_radius;
   const float inv_cell = 1.0f / cell;
-  int64_t table = 1;
-  while (table < 2 * n) {
-    table *= 2;
-  }
-  Array<int3> cells(n);
-  Array<int64_t> keys(n);
+  const uint64_t mask = uint64_t(grid.fill.size() - 1);
+  MutableSpan<int3> cells = grid.cells;
+  MutableSpan<int> start = grid.start;
+  MutableSpan<float3> delta = grid.delta;
   threading::parallel_for(IndexRange(n), 4096, [&](const IndexRange range) {
     for (const int64_t i : range) {
       cells[i] = int3(math::floor(x[i] * inv_cell));
-      keys[i] = int64_t(cell_hash(cells[i]) & uint64_t(table - 1));
+      grid.keys[i] = int(cell_hash(cells[i]) & mask);
     }
   });
-  Array<int> start(table + 1, 0);
-  for (const int64_t i : IndexRange(n)) {
-    start[keys[i] + 1]++;
+  start.fill(0);
+  for (const int key : grid.keys) {
+    start[key + 1]++;
   }
-  for (int64_t k = 0; k < table; k++) {
+  for (const int64_t k : grid.fill.index_range()) {
     start[k + 1] += start[k];
   }
-  Array<int> fill(start.as_span().drop_back(1));
-  Array<int> sorted(n);
+  grid.fill.as_mutable_span().copy_from(start.drop_back(1));
   for (const int64_t i : IndexRange(n)) {
-    sorted[fill[keys[i]]++] = int(i);
+    const int slot = grid.fill[grid.keys[i]]++;
+    grid.sorted[slot] = int(i);
+    grid.x[slot] = x[i];
+    grid.radius[slot] = radius[i];
   }
-  threading::parallel_for(IndexRange(n), 512, [&](const IndexRange range) {
-    int64_t buckets[27];
-    for (const int64_t i : range) {
+  /* In the order of the grid, so that the particles of a cell use the same buckets. */
+  threading::parallel_for(IndexRange(n), 256, [&](const IndexRange range) {
+    int buckets[27];
+    int num_buckets = 0;
+    int3 buckets_cell(0);
+    bool has_buckets = false;
+    for (const int64_t at : range) {
+      const int i = grid.sorted[at];
       delta[i] = float3(0.0f);
       if (w[i] == 0.0f || radius[i] == 0.0f) {
         continue;
       }
       int count = 0;
-      int num_buckets = 0;
-      for (int dz = -1; dz <= 1; dz++) {
-        for (int dy = -1; dy <= 1; dy++) {
-          for (int dx = -1; dx <= 1; dx++) {
-            buckets[num_buckets++] = int64_t(cell_hash(cells[i] + int3(dx, dy, dz)) &
-                                             uint64_t(table - 1));
+      if (!has_buckets || buckets_cell != cells[i]) {
+        buckets_cell = cells[i];
+        has_buckets = true;
+        num_buckets = 0;
+        for (int dz = -1; dz <= 1; dz++) {
+          for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+              const int bucket = int(cell_hash(buckets_cell + int3(dx, dy, dz)) & mask);
+              if (start[bucket] != start[bucket + 1]) {
+                buckets[num_buckets++] = bucket;
+              }
+            }
           }
         }
+        std::sort(buckets, buckets + num_buckets);
+        num_buckets = int(std::unique(buckets, buckets + num_buckets) - buckets);
       }
-      std::sort(buckets, buckets + num_buckets);
-      num_buckets = int(std::unique(buckets, buckets + num_buckets) - buckets);
       const Span<int> excluded = ring.slice(ring_offsets[i],
                                             ring_offsets[i + 1] - ring_offsets[i]);
       float3 sum(0.0f);
       for (int b = 0; b < num_buckets; b++) {
         for (int slot = start[buckets[b]]; slot < start[buckets[b] + 1]; slot++) {
-          const int j = sorted[slot];
+          const float3 d = x[i] - grid.x[slot];
+          const float dist_sq = math::length_squared(d);
+          const float reach = radius[i] + grid.radius[slot];
+          if (dist_sq >= reach * reach) {
+            continue;
+          }
+          const int j = grid.sorted[slot];
           if (j == i || radius[j] == 0.0f) {
             continue;
           }
           const int3 diff = cells[j] - cells[i];
           if (std::abs(diff.x) > 1 || std::abs(diff.y) > 1 || std::abs(diff.z) > 1) {
             continue; /* Another cell that hashed to the same bucket. */
-          }
-          const float3 d = x[i] - x[j];
-          const float dist_sq = math::length_squared(d);
-          const float reach = radius[i] + radius[j];
-          if (dist_sq >= reach * reach) {
-            continue;
           }
           if (std::binary_search(excluded.begin(), excluded.end(), j)) {
             continue;
@@ -626,7 +662,7 @@ static Report solve(MutableSpan<float3> x,
   const float inv_h2 = 1.0f / (h * h);
   const float keep = std::max(0.0f, 1.0f - s.damping * h);
   Array<float3> prev(n);
-  Array<float3> delta(contacts ? n : 0);
+  ContactGrid grid(contacts ? n : 0);
   Array<float3> grad(volumes.is_empty() ? 0 : n);
 
   if (contacts) {
@@ -636,9 +672,9 @@ static Report solve(MutableSpan<float3> x,
     Settings still = s;
     still.contact_friction = 0.0f; /* Friction reads the previous positions: there are none. */
     for (int k = 0; k < PRESTABILIZE_ITERATIONS; k++) {
-      solve_contacts(x, x, w, radius, still, ring_offsets, ring, delta);
+      solve_contacts(x, x, w, radius, still, ring_offsets, ring, grid);
       float largest = 0.0f;
-      for (const float3 &d : delta) {
+      for (const float3 &d : grid.delta) {
         largest = std::max(largest, math::length_squared(d));
       }
       if (std::sqrt(largest) <= 1e-3f * s.max_radius) {
@@ -682,7 +718,7 @@ static Report solve(MutableSpan<float3> x,
         solve_volume(vol, x, w, inv_h2, grad);
       }
       for (int k = 0; contacts && k < s.contact_iterations; k++) {
-        solve_contacts(x, prev, w, radius, s, ring_offsets, ring, delta);
+        solve_contacts(x, prev, w, radius, s, ring_offsets, ring, grid);
       }
       if (!colliders.is_empty()) {
         threading::parallel_for(IndexRange(n), 256, [&](const IndexRange range) {

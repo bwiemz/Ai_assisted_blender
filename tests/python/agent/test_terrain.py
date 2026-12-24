@@ -65,6 +65,8 @@ class GenerateTest(unittest.TestCase):
                 self.assertEqual(first.data.dtype, np.float32)
                 # Tiling noise: the east edge runs on into the west one about as smoothly as
                 # neighbouring columns do (a field that did not tile jumps there).
+                if kind == "CANYON":  # it alone runs off its east and west edges
+                    continue
                 steps = float(np.abs(np.diff(first.data, axis=1)).mean())
                 seam = float(np.abs(first.data[:, -1] - first.data[:, 0]).mean())
                 self.assertLess(seam, 3.0 * steps + 1e-3)
@@ -84,6 +86,38 @@ class GenerateTest(unittest.TestCase):
         rises = np.diff(dunes, axis=1)
         self.assertGreater(float(np.abs(rises[rises < 0]).mean()), 1.5 * float(rises[rises > 0].mean()))
 
+    def test_landforms_have_their_shapes(self) -> None:
+        # A volcano's cone rises to a rim round a lower middle, high over its foot.
+        volcano = terrain.generate(193, kind="VOLCANO", height_range=(0.0, 1.0), seed=2).data
+        y, x = np.mgrid[0:193, 0:193] - 96.0
+        away = np.hypot(x, y)
+        rings = [float(volcano[(away >= r) & (away < r + 4)].mean()) for r in range(0, 92, 4)]
+        rim = int(np.argmax(rings))
+        self.assertGreater(rim, 0)
+        self.assertGreater(rings[rim], rings[0] + 0.05)
+        self.assertGreater(rings[rim], 3.0 * rings[-1])
+        # A canyon: most of the land is the tableland, with a floor far below it.
+        canyon = terrain.generate(193, kind="CANYON", height_range=(0.0, 1.0), seed=2).data
+        self.assertGreater(float(np.median(canyon)), 0.55)
+        self.assertLess(float(np.percentile(canyon, 3)), 0.35)
+        for kind in ("ISLANDS", "COAST"):
+            with self.subTest(kind=kind):
+                field = terrain.generate(193, kind=kind, seed=2)
+                low, high = field.height_range
+                self.assertLess(low, 0.0)
+                self.assertGreater(high, 0.0)
+                self.assertGreater(float((field.data > 0.0).mean()), 0.1)
+                self.assertGreater(float((field.data < 0.0).mean()), 0.2)
+        islands = terrain.generate(193, kind="ISLANDS", seed=2).data
+        edges = np.concatenate((islands[0], islands[-1], islands[:, 0], islands[:, -1]))
+        self.assertLess(float(edges.max()), 0.0, "sea all round")
+        coast = terrain.generate(193, kind="COAST", seed=2).data
+        self.assertLess(float(coast[0].max()), 0.0, "sea to the south")
+        self.assertGreater(float(coast[-1].min()), 0.0, "land to the north")
+        # In any range with 0 in it, the shore stays at 0.
+        raised = terrain.generate(193, kind="ISLANDS", height_range=(-50.0, 400.0), seed=2).data
+        np.testing.assert_array_equal(raised > 0.0, islands > 0.0)
+
     def test_non_square_warp_and_cell_size(self) -> None:
         field = terrain.generate((80, 40), cell_size=2.5, kind="HILLS", warp=0.2, seed=1)
         self.assertEqual((field.width, field.height), (80, 40))
@@ -100,7 +134,7 @@ class GenerateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = terrain.generate(1)
         with self.assertRaises(ValueError):
-            _ = terrain.generate(64, kind="CANYON")
+            _ = terrain.generate(64, kind="SWAMP")
         with self.assertRaises(ValueError):
             _ = terrain.generate(64, height_range=(10.0, 0.0))
         with self.assertRaises(ValueError):

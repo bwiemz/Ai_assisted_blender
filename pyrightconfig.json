@@ -2,8 +2,8 @@
 // here). Run tools/agent/typecheck.sh, which supplies a typing venv with fake-bpy-module stubs
 // for bpy, mathutils and bmesh.
 //
-// - tools/agent/typing holds symlinks to scripts/modules/agent and agent_labels, so 'agent' resolves without
-//   also exposing scripts/modules/bpy (untyped), which would shadow the bpy stubs.
+// - tools/agent/typing holds symlinks to scripts/modules/agent, agent_labels and agent_generator, so
+//   'agent' resolves without also exposing scripts/modules/bpy (untyped), which would shadow the bpy stubs.
 // - tools/agent/stubs holds the stub for the native _agent module.
 // - The forked Agent MCP Bridge add-on (scripts/addons_core/agent_bridge) and MCP server keep
 //   their upstream code as is and are not checked here; tools/agent/mcp_server/pyrightconfig.json
@@ -20,6 +20,7 @@
   "include": [
     "scripts/modules/agent",
     "scripts/modules/agent_labels",
+    "scripts/modules/agent_generator",
     "tests/python/agent",
     "tools/agent"
   ],

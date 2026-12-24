@@ -843,20 +843,16 @@ static void spread_downstream(const Span<double> filled,
 }
 
 /**
- * The area draining through each cell, in cells (itself included): depressions are filled with
- * Priority-Flood+epsilon (Barnes, Lehman and Mulla 2014) in double precision, so every cell has
- * a strictly lower neighbour on the way to the map's edge, then each cell drains to its steepest
- * lower neighbour (D8; or to all lower ones when ``exponent > 0``, see #spread_downstream) and
- * areas are summed downstream.
+ * The heights with their depressions filled (Priority-Flood+epsilon; Barnes, Lehman and Mulla
+ * 2014), in double precision, so every cell has a strictly lower neighbour on the way to the
+ * map's edge.
  */
-static void flow_accumulation(const Span<float> h,
-                              const int width,
-                              const int height,
-                              const double exponent,
-                              MutableSpan<double> r_area)
+static void fill_depressions(const Span<float> h,
+                             const int width,
+                             const int height,
+                             MutableSpan<double> filled)
 {
   const int64_t cells = int64_t(width) * height;
-  Array<double> filled(cells);
   Array<bool> closed(cells, false);
   using Entry = std::pair<double, int64_t>;
   std::priority_queue<Entry, std::vector<Entry>, std::greater<>> open;
@@ -903,13 +899,15 @@ static void flow_accumulation(const Span<float> h,
       }
     }
   }
+}
 
-  if (exponent > 0.0) {
-    spread_downstream(filled, width, height, exponent, r_area);
-    return;
-  }
-
-  Array<int64_t> receiver(cells, -1);
+/** Each cell's steepest lower neighbour of eight (D8), -1 for a cell that has none. */
+static void steepest_receivers(const Span<double> filled,
+                               const int width,
+                               const int height,
+                               MutableSpan<int64_t> r_receiver)
+{
+  r_receiver.fill(-1);
   threading::parallel_for(IndexRange(height), 64, [&](const IndexRange rows) {
     for (const int y : rows) {
       for (int x = 0; x < width; x++) {
@@ -924,15 +922,18 @@ static void flow_accumulation(const Span<float> h,
           const double slope = (filled[c] - filled[n]) / double(NEIGHBOUR_DISTANCE[k]);
           if (slope > steepest) {
             steepest = slope;
-            receiver[c] = n;
+            r_receiver[c] = n;
           }
         }
       }
     }
   });
+}
 
-  /* Sum areas downstream, each cell once all of its upstream cells are done. */
-  Array<int> upstream(cells, 0);
+/** Sum areas (in cells) downstream, each cell once all of its upstream cells are done. */
+static void sum_downstream(const Span<int64_t> receiver, MutableSpan<double> r_area)
+{
+  Array<int> upstream(receiver.size(), 0);
   for (const int64_t r : receiver) {
     if (r >= 0) {
       upstream[r]++;
@@ -940,7 +941,7 @@ static void flow_accumulation(const Span<float> h,
   }
   r_area.fill(1.0);
   Vector<int64_t> ready;
-  for (const int64_t c : IndexRange(cells)) {
+  for (const int64_t c : receiver.index_range()) {
     if (upstream[c] == 0) {
       ready.append(c);
     }
@@ -956,6 +957,28 @@ static void flow_accumulation(const Span<float> h,
       ready.append(r);
     }
   }
+}
+
+/**
+ * The area draining through each cell, in cells (itself included): depressions are filled
+ * (#fill_depressions), then each cell drains to its steepest lower neighbour (D8; or to all
+ * lower ones when ``exponent > 0``, see #spread_downstream) and areas are summed downstream.
+ */
+static void flow_accumulation(const Span<float> h,
+                              const int width,
+                              const int height,
+                              const double exponent,
+                              MutableSpan<double> r_area)
+{
+  Array<double> filled(h.size());
+  fill_depressions(h, width, height, filled);
+  if (exponent > 0.0) {
+    spread_downstream(filled, width, height, exponent, r_area);
+    return;
+  }
+  Array<int64_t> receiver(h.size());
+  steepest_receivers(filled, width, height, receiver);
+  sum_downstream(receiver, r_area);
 }
 
 PyDoc_STRVAR(
@@ -1019,6 +1042,75 @@ static PyObject *py_terrain_flow(PyObject * /*self*/, PyObject *args, PyObject *
   return float_bytes(result);
 }
 
+PyDoc_STRVAR(
+    /* Wrap. */
+    py_terrain_drainage_doc,
+    ".. function:: terrain_drainage(heights, width, height, *, cell_size=1.0)\n"
+    "\n"
+    "   How water leaves the map: the level it fills every depression to before it spills\n"
+    "   (Priority-Flood), the neighbour each cell drains to over that surface (D8) and the area\n"
+    "   draining through it. Lakes are the cells filled above their height; rivers follow the\n"
+    "   receivers down from cell to cell to the edge of the map.\n"
+    "\n"
+    "   :arg heights: ``width * height`` float32 heights in metres, row-major.\n"
+    "   :arg cell_size: Metres between cells.\n"
+    "   :return: {``filled``: float32 metres, ``receiver``: int32 cell indices (-1 where water\n"
+    "      leaves the map), ``area``: float32 square metres}, each ``width * height`` values.\n"
+    "   :rtype: dict[str, bytes]\n");
+static PyObject *py_terrain_drainage(PyObject * /*self*/, PyObject *args, PyObject *kw)
+{
+  PyObject *py_heights = nullptr;
+  int width = 0, height = 0;
+  double cell_size = 1.0;
+  static const char *kwlist[] = {"heights", "width", "height", "cell_size", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args,
+                                   kw,
+                                   "Oii|$d:terrain_drainage",
+                                   const_cast<char **>(kwlist),
+                                   &py_heights,
+                                   &width,
+                                   &height,
+                                   &cell_size))
+  {
+    return nullptr;
+  }
+  if (!check_size(width, height) || !finite_in(cell_size, 1e-6, 1e6, "cell_size")) {
+    return nullptr;
+  }
+  const int64_t cells = int64_t(width) * height;
+  PyBuf heights_buf;
+  if (!acquire_heights(heights_buf, py_heights, cells, false)) {
+    return nullptr;
+  }
+  const Span<float> heights = heights_buf.span<float>();
+  Array<float> r_filled(cells), r_area(cells);
+  Array<int> r_receiver(cells);
+  Py_BEGIN_ALLOW_THREADS;
+  Array<double> filled(cells);
+  fill_depressions(heights, width, height, filled);
+  Array<int64_t> receiver(cells);
+  steepest_receivers(filled, width, height, receiver);
+  for (const int64_t i : IndexRange(cells)) {
+    r_filled[i] = float(filled[i]);
+    r_receiver[i] = int(receiver[i]);
+  }
+  Array<double> &area = filled; /* The levels are copied out: the areas can use their memory. */
+  sum_downstream(receiver, area);
+  const double cell_area = cell_size * cell_size;
+  for (const int64_t i : IndexRange(cells)) {
+    r_area[i] = float(area[i] * cell_area);
+  }
+  Py_END_ALLOW_THREADS;
+  return Py_BuildValue("{sNsNsN}",
+                       "filled",
+                       float_bytes(r_filled),
+                       "receiver",
+                       PyBytes_FromStringAndSize(reinterpret_cast<const char *>(r_receiver.data()),
+                                                 Py_ssize_t(r_receiver.as_span().size_in_bytes())),
+                       "area",
+                       float_bytes(r_area));
+}
+
 /** \} */
 
 #ifdef __GNUC__
@@ -1039,6 +1131,10 @@ PyMethodDef terrain_methods[] = {
      (PyCFunction)py_terrain_flow,
      METH_VARARGS | METH_KEYWORDS,
      py_terrain_flow_doc},
+    {"terrain_drainage",
+     (PyCFunction)py_terrain_drainage,
+     METH_VARARGS | METH_KEYWORDS,
+     py_terrain_drainage_doc},
     {nullptr, nullptr, 0, nullptr},
 };
 

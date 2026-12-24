@@ -5564,6 +5564,10 @@ static int rna_raw_access(ReportList *reports,
   in.len = inlen;
   in.stride = 0;
 
+  if (rna_foreach_arrays(ptr, prop, propname, in, set)) {
+    return 1;
+  }
+
   ptype = RNA_property_pointer_type(ptr, prop);
 
   /* try to get item property pointer */

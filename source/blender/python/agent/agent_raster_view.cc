@@ -38,7 +38,7 @@
 
 namespace blender::agent {
 
-enum class ViewMode { Clay, Normal, Attribute, UVChecker, Islands, Depth };
+enum class ViewMode { Clay, Normal, Attribute, UVChecker, Islands, Depth, Buffers };
 
 static std::optional<ViewMode> parse_mode(const StringRef mode)
 {
@@ -59,6 +59,9 @@ static std::optional<ViewMode> parse_mode(const StringRef mode)
   }
   if (mode == "DEPTH") {
     return ViewMode::Depth;
+  }
+  if (mode == "BUFFERS") {
+    return ViewMode::Buffers;
   }
   return std::nullopt;
 }
@@ -125,7 +128,7 @@ struct ClippedTri {
  * results come out in triangle order however the threads run (the depth test keeps the first of
  * two triangles at exactly the same depth).
  */
-static constexpr int64_t TRI_CHUNK = 65536;
+static constexpr int64_t TRI_CHUNK = 8192;
 
 /** Append the clipped parts of the triangles in \a range to \a result, in order. */
 static void clip_triangle_range(const Span<float4> clip,
@@ -231,13 +234,76 @@ static Vector<ClippedTri> clip_triangles(const Span<float4> clip,
   return result;
 }
 
+/** What is drawn at each pixel. All but the depth may be empty: then they are not written. */
 struct VisBuffer {
   int width, height;
-  Array<float> depth;
-  Array<int> tri;
-  Array<float2> bary; /* Perspective-correct weights of corners 1 and 2. */
-  Array<bool> back;   /* Triangle seen from behind (clockwise on screen). */
+  MutableSpan<float> depth;
+  MutableSpan<int> tri;
+  MutableSpan<float2> bary; /* Perspective-correct weights of corners 1 and 2. */
+  MutableSpan<bool> back;   /* Triangle seen from behind (clockwise on screen). */
+  MutableSpan<int> object;  /* \a object_id. */
+  int object_id = 0;
 };
+
+/**
+ * Narrow the pixels [\a x0, \a x1] of a row to those that can lie inside a triangle whose doubled
+ * area is \a area, for a triangle's edge \a a -> \a b and the row's centre \a py. \a slack is how
+ * far (in doubled area) a pixel may be outside and still count: it covers the rasterizer's
+ * tolerance and its rounding, so no pixel that it would draw is left out.
+ */
+static void narrow_row(const ScreenVert &a,
+                       const ScreenVert &b,
+                       const float py,
+                       const float area,
+                       const double slack,
+                       int &x0,
+                       int &x1)
+{
+  /* Doubled area of (a, b, pixel) along the row, positive inside: `offset - px * slope`. */
+  const double sign = area < 0.0f ? -1.0 : 1.0;
+  const double ay = double(a.y) - py, by = double(b.y) - py;
+  const double slope = sign * (by - ay);
+  const double offset = sign * (a.x * by - b.x * ay);
+  if (slope == 0.0) {
+    return;
+  }
+  const double limit = (offset + slack) / slope - 0.5;
+  if (slope > 0.0) {
+    if (limit < double(x1) - 1.0) {
+      x1 = std::max(x0 - 1, int(std::floor(std::max(limit, -1.0))) + 1);
+    }
+  }
+  else if (limit > double(x0) + 1.0) {
+    x0 = std::min(x1 + 1, int(std::ceil(std::min(limit, double(x1) + 2.0))) - 1);
+  }
+}
+
+/**
+ * Whether a small triangle lies between the pixels' centres, so that it draws none (most of a
+ * dense mesh's do). \a xmin to \a ymax are its bounds.
+ */
+static bool between_pixels(const ScreenVert &a,
+                           const ScreenVert &b,
+                           const ScreenVert &c,
+                           const float xmin,
+                           const float xmax,
+                           const float ymin,
+                           const float ymax)
+{
+  if (xmax - xmin > 2.0f || ymax - ymin > 2.0f) {
+    return false;
+  }
+  /* Farther from a centre than the rasterizer's tolerance reaches. */
+  constexpr float margin = 0.01f;
+  if (std::floor(xmax + margin - 0.5f) >= xmin - margin - 0.5f &&
+      std::floor(ymax + margin - 0.5f) >= ymin - margin - 0.5f)
+  {
+    return false;
+  }
+  /* A sliver's weights are mostly rounding: leave those to the rasterizer. */
+  const float area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+  return std::abs(area) > 2e-3f;
+}
 
 static void rasterize(const Span<ScreenVert> sv,
                       const Span<int3> tris,
@@ -286,6 +352,9 @@ static void rasterize(const Span<ScreenVert> sv,
     const float ymin = std::min({a.y, b.y, c.y}), ymax = std::max({a.y, b.y, c.y});
     const float xmin = std::min({a.x, b.x, c.x}), xmax = std::max({a.x, b.x, c.x});
     if (ymax < 0.0f || ymin >= vb.height || xmax < 0.0f || xmin >= vb.width) {
+      return false;
+    }
+    if (between_pixels(a, b, c, xmin, xmax, ymin, ymax)) {
       return false;
     }
     r_b0 = std::max(0, to_pixel_floor(ymin) / band_height);
@@ -356,9 +425,24 @@ static void rasterize(const Span<ScreenVert> sv,
         const int x1 = std::min(vb.width - 1, to_pixel_ceil(std::max({a.x, b.x, c.x})));
         const int y0 = std::max(y_begin, to_pixel_floor(std::min({a.y, b.y, c.y})));
         const int y1 = std::min(y_end - 1, to_pixel_ceil(std::max({a.y, b.y, c.y})));
+        const bool narrow = x1 - x0 >= 8;
+        double slack = 0.0;
+        if (narrow) {
+          const double reach_x = double(std::max({a.x, b.x, c.x, float(x1 + 1)})) -
+                                 std::min({a.x, b.x, c.x, float(x0)});
+          const double reach_y = double(std::max({a.y, b.y, c.y, float(y1 + 1)})) -
+                                 std::min({a.y, b.y, c.y, float(y0)});
+          slack = 4e-6 * (std::abs(double(area)) + reach_x * reach_y);
+        }
         for (int y = y0; y <= y1; y++) {
           const float py = y + 0.5f;
-          for (int x = x0; x <= x1; x++) {
+          int row_x0 = x0, row_x1 = x1;
+          if (narrow) {
+            narrow_row(b, c, py, area, slack, row_x0, row_x1);
+            narrow_row(c, a, py, area, slack, row_x0, row_x1);
+            narrow_row(a, b, py, area, slack, row_x0, row_x1);
+          }
+          for (int x = row_x0; x <= row_x1; x++) {
             const float px = x + 0.5f;
             /* Screen-space barycentrics. */
             const float w0 = ((b.x - px) * (c.y - py) - (c.x - px) * (b.y - py)) / area;
@@ -378,9 +462,18 @@ static void rasterize(const Span<ScreenVert> sv,
             const float3 weights = (e.weights[0] * p0 + e.weights[1] * p1 + e.weights[2] * p2) /
                                    sum;
             vb.depth[i] = z;
-            vb.tri[i] = e.tri;
-            vb.bary[i] = float2(weights.y, weights.z);
-            vb.back[i] = back;
+            if (!vb.tri.is_empty()) {
+              vb.tri[i] = e.tri;
+            }
+            if (!vb.bary.is_empty()) {
+              vb.bary[i] = float2(weights.y, weights.z);
+            }
+            if (!vb.back.is_empty()) {
+              vb.back[i] = back;
+            }
+            if (!vb.object.is_empty()) {
+              vb.object[i] = vb.object_id;
+            }
           }
         }
       }
@@ -584,7 +677,8 @@ PyDoc_STRVAR(
     "a 4x4 matrix.\n"
     "   :arg mode: 'CLAY', 'NORMAL' (object normal * 0.5 + 0.5), 'ATTRIBUTE' (float on a "
     "blue-to-red ramp between its min and max, colours as stored), 'UV_CHECKER', 'ISLANDS', "
-    "'DEPTH'.\n"
+    "'DEPTH', or 'BUFFERS' (no picture: only fills the depth, triangle, weight and object "
+    "buffers given, faster).\n"
     "   :arg view_matrix: Object to view space, for lighting (defaults to ``matrix``).\n"
     "   :arg wire_color: Line colour; alpha is the line's opacity over the shaded surface.\n"
     "   :arg id_seed: Mixed into the ISLANDS colours; give each object of a composite a different "
@@ -604,7 +698,8 @@ PyDoc_STRVAR(
     "   :arg skip_attribute: A boolean point attribute: triangles and edges touching a point "
     "where it is true are not drawn (an outline shell, say). A mesh without it draws "
     "everything.\n"
-    "   :return: RGBA8 pixels, rows bottom first, or None when ``color_buffer`` is given.\n"
+    "   :return: RGBA8 pixels, rows bottom first, or None when ``color_buffer`` is given or "
+    "with 'BUFFERS'.\n"
     "   :rtype: bytes | None\n");
 static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *kw)
 {
@@ -672,8 +767,10 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
   }
   const std::optional<ViewMode> mode = parse_mode(mode_str);
   if (!mode) {
-    return value_error("unknown mode '%s' (CLAY, NORMAL, ATTRIBUTE, UV_CHECKER, ISLANDS, DEPTH)",
-                       mode_str);
+    return value_error(
+        "unknown mode '%s' (CLAY, NORMAL, ATTRIBUTE, UV_CHECKER, ISLANDS, DEPTH, "
+        "BUFFERS)",
+        mode_str);
   }
   float4x4 matrix, view_matrix;
   if (!matrix_from_py(py_matrix, "matrix", matrix)) {
@@ -758,7 +855,11 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
 
   const int64_t num_pixels = int64_t(width) * height;
   PyBuf color_buf, depth_buf;
+  const bool use_picture = *mode != ViewMode::Buffers;
   const bool use_color_buffer = py_color_buffer != Py_None;
+  if (!use_picture && (use_color_buffer || wire)) {
+    return value_error("mode 'BUFFERS' draws no picture: leave out color_buffer and wire");
+  }
   if (use_color_buffer &&
       !color_buf.acquire(py_color_buffer, 'B', num_pixels * 4, "color_buffer", true))
   {
@@ -785,7 +886,7 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
   {
     return nullptr;
   }
-  Array<uchar> own_pixels(use_color_buffer ? 0 : num_pixels * 4);
+  Array<uchar> own_pixels(use_picture && !use_color_buffer ? num_pixels * 4 : 0);
   MutableSpan<uchar> pixels = use_color_buffer ? color_buf.mutable_span<uchar>() :
                                                  own_pixels.as_mutable_span();
 
@@ -794,7 +895,11 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
     const Span<float3> positions = mesh->vert_positions();
     const Span<int> corner_verts = mesh->corner_verts();
     const Span<int3> tris = mesh->corner_tris();
-    const Span<float3> corner_normals = mesh->faces_num ? mesh->corner_normals() : Span<float3>();
+    /* Only asked for when they are drawn with: a new mesh has to compute them. */
+    const Span<float3> corner_normals = mesh->faces_num && use_picture &&
+                                                *mode != ViewMode::Depth ?
+                                            mesh->corner_normals() :
+                                            Span<float3>();
 
     Array<float4> clip(positions.size());
     Array<ScreenVert> sv(positions.size());
@@ -810,21 +915,39 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
     const Vector<ClippedTri> clipped = clip_triangles(
         clip, sv, tris, corner_verts, skip_points, width, height);
 
-    VisBuffer vb{width,
-                 height,
-                 Array<float>(num_pixels, std::numeric_limits<float>::infinity()),
-                 Array<int>(num_pixels, -1),
-                 Array<float2>(num_pixels),
-                 Array<bool>(num_pixels, false)};
-    if (depth_buf.size() > 0) {
-      vb.depth.as_mutable_span().copy_from(depth_buf.span<float>().take_front(num_pixels));
+    /* Without a picture this draws straight into the buffers given: a pixel of theirs is only
+     * written where this mesh passes the depth test, like the ones copied to them below. */
+    Array<float> own_depth(use_picture || depth_buf.size() == 0 ? num_pixels : 0,
+                           std::numeric_limits<float>::infinity());
+    Array<int> own_tri(use_picture ? num_pixels : 0, -1);
+    Array<float2> own_bary(use_picture ? num_pixels : 0);
+    Array<bool> own_back(use_picture ? num_pixels : 0, false);
+    VisBuffer vb{width, height, own_depth, own_tri, own_bary, own_back, {}, id_seed};
+    if (use_picture) {
+      if (depth_buf.size() > 0) {
+        vb.depth.copy_from(depth_buf.span<float>().take_front(num_pixels));
+      }
+    }
+    else {
+      if (depth_buf.size() > 0) {
+        vb.depth = depth_buf.mutable_span<float>().take_front(num_pixels);
+      }
+      if (tri_buf.size() > 0) {
+        vb.tri = tri_buf.mutable_span<int>().take_front(num_pixels);
+      }
+      if (bary_buf.size() > 0) {
+        vb.bary = bary_buf.mutable_span<float>().take_front(num_pixels * 2).cast<float2>();
+      }
+      if (object_buf.size() > 0) {
+        vb.object = object_buf.mutable_span<int>().take_front(num_pixels);
+      }
     }
     rasterize(sv, tris, corner_verts, clipped, vb);
-    if (depth_buf.size() > 0) {
+    if (use_picture && depth_buf.size() > 0) {
       depth_buf.mutable_span<float>().take_front(num_pixels).copy_from(vb.depth);
     }
     /* The visibility buffer: written where this mesh is drawn, as the colour is. */
-    if (tri_buf.size() > 0 || bary_buf.size() > 0 || object_buf.size() > 0) {
+    if (use_picture && (tri_buf.size() > 0 || bary_buf.size() > 0 || object_buf.size() > 0)) {
       MutableSpan<int> tri_out = tri_buf.size() > 0 ? tri_buf.mutable_span<int>() :
                                                       MutableSpan<int>();
       MutableSpan<float> bary_out = bary_buf.size() > 0 ? bary_buf.mutable_span<float>() :
@@ -884,7 +1007,8 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
     const float3x3 normal_matrix = math::transpose(math::invert(float3x3(view_matrix)));
     const float3 light = math::normalize(float3(-0.4f, 0.6f, 0.7f));
 
-    threading::parallel_for(IndexRange(num_pixels), 8192, [&](const IndexRange range) {
+    const IndexRange shaded(use_picture ? num_pixels : 0);
+    threading::parallel_for(shaded, 8192, [&](const IndexRange range) {
       for (const int64_t i : range) {
         uchar *out = &pixels[i * 4];
         const int t = vb.tri[i];
@@ -896,6 +1020,13 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
           out[1] = to_byte(background.y);
           out[2] = to_byte(background.z);
           out[3] = to_byte(background.w);
+          continue;
+        }
+        if (*mode == ViewMode::Depth) {
+          const float range_size = depth_max - depth_min;
+          const float d = range_size > 1e-12f ? (vb.depth[i] - depth_min) / range_size : 0.0f;
+          out[0] = out[1] = out[2] = to_byte(1.0f - d);
+          out[3] = 255;
           continue;
         }
         const int3 tri = tris[t];
@@ -949,12 +1080,10 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
                              uint32_t(id_seed) * 101U) *
                     (0.35f + 0.65f * diffuse);
             break;
-          case ViewMode::Depth: {
-            const float range_size = depth_max - depth_min;
-            const float d = range_size > 1e-12f ? (vb.depth[i] - depth_min) / range_size : 0.0f;
-            color = float3(1.0f - d);
+          case ViewMode::Depth:
+          case ViewMode::Buffers:
+            BLI_assert_unreachable(); /* Drawn above, or not at all. */
             break;
-          }
         }
         out[0] = to_byte(color.x);
         out[1] = to_byte(color.y);
@@ -969,7 +1098,7 @@ static PyObject *py_raster_view(PyObject * /*self*/, PyObject *args, PyObject *k
   }
   Py_END_ALLOW_THREADS;
 
-  if (use_color_buffer) {
+  if (use_color_buffer || !use_picture) {
     Py_RETURN_NONE;
   }
   return bytes_from(own_pixels.as_span());

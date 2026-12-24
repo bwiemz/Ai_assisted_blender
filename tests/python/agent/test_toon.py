@@ -171,6 +171,33 @@ class ToonSetupTest(unittest.TestCase):
         self.assertTrue(np.all((normals[shell] * centres[shell]).sum(axis=1) < 0.0))
         self.assertTrue(np.all((normals[:len(mesh.polygons)] * centres[:len(mesh.polygons)]).sum(axis=1) > 0.0))
 
+    def test_the_shell_does_not_hide_the_object_in_cycles(self) -> None:
+        """Cycles does not cull back faces, so the near side of the shell has to be see-through there."""
+        obj = sphere()
+        _ = agent.toon.setup(obj, base_color=(1.0, 1.0, 1.0, 1.0), outline_width=0.05)
+        scene = bpy.context.scene
+        assert scene is not None
+        camera = bpy.data.objects.new("Eye", bpy.data.cameras.new("Eye"))
+        scene.collection.objects.link(camera)
+        camera.location, camera.rotation_euler = (0.0, -5.0, 0.0), (math.pi / 2.0, 0.0, 0.0)
+        camera.data.type, camera.data.ortho_scale = 'ORTHO', 2.4 * max(obj.dimensions) / 2.0
+        scene.camera = camera
+        scene.render.engine = 'CYCLES'
+        scene.cycles.device, scene.cycles.samples, scene.cycles.use_denoising = 'CPU', 4, False
+        scene.render.resolution_x = scene.render.resolution_y = 48
+        scene.render.image_settings.file_format = 'PNG'
+        scene.view_settings.view_transform = 'Standard'
+        with tempfile.TemporaryDirectory() as folder:
+            scene.render.filepath = str(Path(folder) / "toon.png")
+            _ = bpy.ops.render.render(write_still=True)
+            image = bpy.data.images.load(scene.render.filepath)
+            pixels = np.empty(48 * 48 * 4, dtype=np.float32)
+            image.pixels.foreach_get(pixels)
+            bpy.data.images.remove(image)
+        bright = pixels.reshape(48, 48, 4)[:, :, :3].max(axis=2)
+        self.assertGreater(float(bright[18:30, 18:30].min()), 0.2)  # the sphere, lit or in its shade
+        self.assertLess(float(bright[24, :6].min()), 0.1)  # and the line about it
+
     def test_outline_width_is_in_world_metres(self) -> None:
         obj = sphere()
         obj.scale = (2.0, 2.0, 2.0)

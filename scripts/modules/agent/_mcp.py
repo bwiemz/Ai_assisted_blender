@@ -28,6 +28,7 @@ from . import checkpoint as _checkpoint
 from . import contact as _contact
 from . import critique as _critique
 from . import docs as _docs
+from . import generate as _generate
 from . import health as _health
 from . import image as _image
 from . import library as _library
@@ -46,24 +47,32 @@ __all__ = (
     "build_node_tree",
     "checkpoint",
     "contact",
+    "create",
     "critique_packet",
     "critique_submit",
     "diagnostic_sheet",
     "encoder_panels",
+    "generate_cancel",
+    "generate_load",
+    "generate_start",
+    "generate_status",
     "image_framing",
+    "landscape_build",
+    "landscape_cave",
     "library_search",
+    "look",
     "loop_abandon",
     "loop_begin",
     "loop_decide",
     "loop_rebase",
     "loop_step",
-    "look",
     "loop_take_regeneration",
     "memory",
     "mesh_health",
     "node_schema",
     "pairwise_packet",
     "pairwise_resolve",
+    "pointed_at",
     "qa_sheet",
     "reference_match",
     "render",
@@ -639,6 +648,94 @@ def image_framing(path: str) -> dict[str, Any]:
     if not file.is_file():
         raise ValueError(f"path {path!r} is not a file")
     return dict(_image.framing(file))
+
+
+def generate_start(pictures: str | Mapping[str, str], options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.generate.start``: begin making a 3D model of the pictures, in the background."""
+    return dict(_generate.start(pictures, **options))
+
+
+def generate_status(job: str | None = None) -> dict[str, Any]:
+    """
+    ``agent.generate.status`` of ``job``.
+
+    :return: The status; without ``job``, {"ready", "reason", "views", "download_gb"} as
+        ``agent.generate.ready`` gives them, and "jobs", the latest generations' statuses.
+    """
+    if job is None:
+        return {**_generate.ready(), "jobs": _generate.jobs()}
+    return dict(_generate.status(job))
+
+
+def generate_load(job: str, location: Sequence[float] | None = None) -> dict[str, Any]:
+    """``agent.generate.load``: put a finished model into the open file."""
+    return dict(_generate.load(job, location=location))
+
+
+def generate_cancel(job: str) -> dict[str, Any]:
+    """``agent.generate.cancel``: stop a generation."""
+    return _generate.cancel(job)
+
+
+def create(kind: str | None = None, object_name: str | None = None, settings: Mapping[str, Any] | None = None,
+           at: Sequence[float] | None = None, on: str | None = None, name: str | None = None,
+           force: bool = False) -> dict[str, Any]:
+    """``agent.create``: make a thing of ``kind``, change the one ``object_name`` is, or list the kinds."""
+    from . import create as things  # here, as it loads the rock and plant tools too
+
+    base = None if on is None else resolve_object(on)
+    if object_name is not None:
+        if kind is not None or at is not None or name is not None:
+            raise ValueError("object_name changes a thing where it stands; leave out kind, at and name")
+        obj = resolve_object(object_name)
+        if things.thing_of(obj) is None:
+            made = sorted(other.name for other in bpy.data.objects if things.RECORD in other)
+            raise ValueError(f"object_name: {object_name!r} was not made by agent_create; made by it: "
+                             f"{', '.join(made[:20]) or 'nothing yet'}")
+        return dict(things.change(obj, settings, on=base, force=force))
+    if kind is None:
+        if settings or at is not None or on is not None or name is not None:
+            raise ValueError("give a kind to make, or an object_name to change")
+        return dict(things.describe())
+    return dict(things.make(kind, settings, at=at, on=base, name=name))
+
+
+def pointed_at(picture: bool = True, size: int = 1024) -> dict[str, Any]:
+    """``agent.pointing.look``, its picture as "png_base64" (without ``picture``, none)."""
+    from . import pointing  # here, as most sessions never ask
+
+    if not picture:
+        found = dict(pointing.look(size=size))
+    else:
+        with tempfile.TemporaryDirectory(prefix="agent_pointing_") as folder:
+            path = Path(folder) / "view.png"
+            found = dict(pointing.look(path, size=size))
+            found["png_base64"] = base64.b64encode(path.read_bytes()).decode("ascii")
+    del found["picture"]
+    return found
+
+
+def landscape_build(kind: str, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.landscape.build``: a whole landscape in the open file."""
+    from . import landscape  # here, as it loads the plants and rocks too
+
+    return dict(landscape.build(kind, **options))
+
+
+def landscape_cave(under: str | None, options: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    ``agent.landscape.dig``: a cave on its own, or under a landscape's terrain.
+
+    :param under: The terrain's object name (``landscape_build`` gives it), or None.
+    """
+    from . import landscape
+
+    if under is None:
+        return dict(landscape.dig(**options))
+    terrain = bpy.data.objects.get(under)
+    if terrain is None:
+        raise ValueError(f"no object named {under!r}")
+    return dict(landscape.dig(terrain, landscape.read(terrain), **options))
 
 
 def library_search(root: str, query: str = "", kind: str | None = None, tags: Sequence[str] | None = None,

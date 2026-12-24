@@ -373,6 +373,16 @@ add_blender_test(
 )
 
 add_blender_test(
+  script_pyapi_foreach_mesh
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_pyapi_foreach_mesh.py
+)
+
+add_blender_test(
+  script_pyapi_mesh_from_object
+  --python ${CMAKE_CURRENT_LIST_DIR}/bl_pyapi_mesh_from_object.py
+)
+
+add_blender_test(
   script_pyapi_text
   --python ${CMAKE_CURRENT_LIST_DIR}/bl_pyapi_text.py
 )

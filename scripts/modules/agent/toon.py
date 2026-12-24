@@ -998,6 +998,11 @@ def _outline_material(obj: bpy.types.Object, settings: ToonSettings,
     material.use_backface_culling = True
     g = _Graph()
     _ = g.add("emit", "ShaderNodeEmission", inputs={"Color": settings.outline_color, "Strength": 1.0})
+    # Cycles does not cull back faces: there the near side of the hull is see-through instead.
+    _ = g.add("side", "ShaderNodeNewGeometry")
+    _ = g.add("near", "ShaderNodeBsdfTransparent")
+    _ = g.add("far_only", "ShaderNodeMixShader", inputs={"Fac": "side.Backfacing", "Shader": "emit.Emission",
+                                                           "Shader_001": "near.BSDF"})
     base_alpha = None
     record = _json_record(obj, EXPRESSIONS_KEY)
     swapped = record is not None and record.get("image") == settings.base_color
@@ -1012,7 +1017,7 @@ def _outline_material(obj: bpy.types.Object, settings: ToonSettings,
                   {"Vector": vector})
         base_alpha = "base_color.Alpha"
     _ = g.add("output", "ShaderNodeOutputMaterial",
-              inputs={"Surface": _alpha_cut(g, settings, "emit.Emission", base_alpha)})
+              inputs={"Surface": _alpha_cut(g, settings, "far_only.Shader", base_alpha)})
     tree = material.node_tree
     if tree is not None:
         _clear_expression_drivers(tree)
@@ -1472,7 +1477,11 @@ def _box_filter(linear: npt.NDArray[np.float64], covered: npt.NDArray[np.bool_],
 
 
 def _unit(vectors: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-    length = np.linalg.norm(vectors, axis=-1, keepdims=True)
+    squares = vectors * vectors
+    if vectors.ndim == 1 or vectors.shape[-1] != 3:
+        length = np.sqrt(squares.sum(axis=-1, keepdims=True))
+    else:  # numpy sums a short last axis row by row; three columns at once are several times faster
+        length = np.sqrt(squares[..., 0] + squares[..., 1] + squares[..., 2])[..., None]
     return vectors / np.where(length > 1e-12, length, 1.0)
 
 
@@ -1882,7 +1891,8 @@ def shade(gbuffer: GBuffer, *, light: Sequence[float] | None = None, outlines: b
         same = other == gbuffer.object
         with np.errstate(invalid="ignore"):
             jump = np.abs(distance - other_distance) > 0.02 * np.minimum(distance, other_distance)
-        bend = (normals * _shift(normals, dr, dc, 0.0)).sum(axis=2) < 0.5
+        along = normals * _shift(normals, dr, dc, 0.0)
+        bend = along[..., 0] + along[..., 1] + along[..., 2] < 0.5
         edge |= ~same | (same & (jump | bend))
     edge &= covered
     pixel_size = 2.0 / (projection[0, 0] * width)

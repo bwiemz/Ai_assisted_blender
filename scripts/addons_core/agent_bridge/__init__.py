@@ -8,7 +8,10 @@ BlenderAgent MCP bridge: the socket server that BlenderAgent's MCP server talks 
 Forked from Blender Lab's MCP add-on. It listens on port 9877 (the stock add-on uses 9876) so
 the custom build and the stock Blender can both be connected at once, and it can roll a request
 back when the request asks for a checkpoint. Its Asset review panel (``labels_panel``) gives
-explicit verdicts on assets for BlenderAgent's label store.
+explicit verdicts on assets for BlenderAgent's label store; its Picture to 3D panel
+(``generate_panel``) makes models of pictures on this computer, one (``landscape_panel``) builds
+landscapes, the Create panel (``create_panel``) makes towns, buildings, characters and more, and
+in the Show the AI panel (``pointing_panel``) the person draws on the model to say which part they mean.
 """
 
 bl_info = {
@@ -36,7 +39,8 @@ from bpy.props import (
 )  # pylint: disable=import-error
 
 from . import mcp_to_blender_server
-from . import labels_panel
+from . import create_panel, generate_panel, landscape_panel
+from . import labels_panel, pointing_panel
 
 _PORT_MIN = 1024
 _PORT_MAX = 65535
@@ -157,8 +161,8 @@ class _BlenderMCPPreferences(bpy.types.AddonPreferences):  # type: ignore[misc]
     timer_interval_active: FloatProperty(  # type: ignore[valid-type]
         name="Timer Interval",
         description="Seconds between queue polling ticks in interactive mode",
-        default=0.25,
-        min=0.05,
+        default=0.02,
+        min=0.01,
         max=5.0,
         step=1,
         precision=2,
@@ -174,8 +178,8 @@ class _BlenderMCPPreferences(bpy.types.AddonPreferences):  # type: ignore[misc]
     timer_interval_idle: FloatProperty(  # type: ignore[valid-type]
         name="Timer Interval Idle",
         description="Seconds between queue polling ticks while idle (no pending work)",
-        default=1.0,
-        min=0.1,
+        default=0.05,
+        min=0.01,
         max=10.0,
         step=10,
         precision=2,
@@ -342,12 +346,20 @@ _classes = (
     _AGENT_BRIDGE_OT_server_start,
     _AGENT_BRIDGE_OT_server_stop,
     *labels_panel.classes,
+    *create_panel.classes,
+    *pointing_panel.classes,
+    *generate_panel.classes,
+    *landscape_panel.classes,
 )
 
 
 def register() -> None:
     for cls in _classes:
         bpy.utils.register_class(cls)
+    create_panel.register()
+    pointing_panel.register()
+    generate_panel.register()
+    landscape_panel.register()
     _cli_commands.append(bpy.utils.register_cli_command("agent_bridge", _cli_execute_handler))
 
     # Defer auto-start so the server does not slow down Blender's startup.
@@ -377,5 +389,9 @@ def unregister() -> None:
     mcp_to_blender_server.stop()
     if bpy.app.timers.is_registered(execute_interactive.run):
         bpy.app.timers.unregister(execute_interactive.run)
+    landscape_panel.unregister()
+    generate_panel.unregister()
+    pointing_panel.unregister()
+    create_panel.unregister()
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)

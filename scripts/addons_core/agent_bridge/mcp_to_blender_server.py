@@ -43,6 +43,7 @@ from pathlib import Path
 import select
 import socket
 import sys
+import time
 import traceback
 from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple, cast
@@ -56,10 +57,11 @@ _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 # Not 9876: that is the stock Blender MCP add-on's port, and both may run at once.
 DEFAULT_PORT = 9877
 
-# Seconds between main-thread timer ticks.
-TIMER_INTERVAL_ACTIVE = 0.05
+# Seconds between main-thread timer ticks. A request waits for the next one, and a tick with
+# nothing to do takes microseconds, in a main loop that wakes 200 times a second anyway.
+TIMER_INTERVAL_ACTIVE = 0.02
 # Seconds between main-thread timer ticks while idle (no pending work).
-_TIMER_INTERVAL_IDLE = 1.0
+_TIMER_INTERVAL_IDLE = 0.05
 # Seconds of inactivity before switching to the idle interval.
 _TIMER_INTERVAL_IDLE_DELAY = 5.0
 
@@ -77,7 +79,6 @@ class _TimerState:
         "interval_idle_delay",
         "idle_countdown_reset",
         "idle_countdown",
-        "client_timeout_countdown",
     )
 
     def __init__(self) -> None:
@@ -88,8 +89,6 @@ class _TimerState:
         self.idle_countdown_reset: int = 0
         # Current countdown. When zero, `timer_idle_interval` returns idle.
         self.idle_countdown: int = 0
-        # Poll ticks before an idle client is evicted.
-        self.client_timeout_countdown: int = 2
 
 
 _timer = _TimerState()
@@ -116,7 +115,6 @@ def timer_internal_vars_calc(
     # Round up so the delay is never shorter than requested.
     _timer.idle_countdown_reset = math.ceil(_timer.interval_idle_delay / _timer.interval_active)
     _timer.idle_countdown = _timer.idle_countdown_reset
-    _timer.client_timeout_countdown = max(2, math.ceil(_CLIENT_TIMEOUT / _timer.interval_active))
 
 
 def timer_idle_reset() -> None:
@@ -145,7 +143,7 @@ use_log: bool = False
 _MAX_REQUEST_BYTES = 10 * 1024 * 1024  # 10 MiB.
 # Maximum number of queued incoming connections.
 _LISTEN_BACKLOG = 5
-_RECV_BUFFER_SIZE = 4096
+_RECV_BUFFER_SIZE = 65536
 # Seconds before a client that has not sent a complete request is closed.
 _CLIENT_TIMEOUT = 10.0
 # How often `poll_blocking` checks for shutdown.
@@ -174,15 +172,15 @@ class _Client:
     __slots__ = (
         "conn",
         "buffer",
-        "timeout",
+        "deadline",
     )
 
     def __init__(self, conn: socket.socket) -> None:
         self.conn: socket.socket = conn
         # Accumulates data until the null-byte delimiter is received.
         self.buffer: bytearray = bytearray()
-        # Poll ticks remaining before this client is evicted.
-        self.timeout: int = _timer.client_timeout_countdown
+        # When this client is evicted, if it has not sent a complete request.
+        self.deadline: float = time.monotonic() + _CLIENT_TIMEOUT
 
 
 # ---------------------------------------------------------------------------
@@ -531,9 +529,26 @@ def _service_clients() -> bool:
     did_work = False
     # Iterate over a copy since clients may be removed during the loop.
     for client in _state.clients[:]:
+        # Everything that has arrived, so a large request does not take a tick for each chunk.
+        chunk = None
+        try:
+            while b"\0" not in client.buffer[-_RECV_BUFFER_SIZE:] and len(client.buffer) <= _MAX_REQUEST_BYTES:
+                chunk = client.conn.recv(_RECV_BUFFER_SIZE)
+                if not chunk:
+                    break
+                client.buffer.extend(chunk)
+        except BlockingIOError:
+            pass
+        except OSError:
+            chunk = b""
+
+        if chunk is not None and not chunk:
+            # Client disconnected.
+            _close_client(client)
+            continue
+
         # Evict clients that have not sent a complete request in time.
-        client.timeout -= 1
-        if client.timeout <= 0:
+        if b"\0" not in client.buffer and time.monotonic() > client.deadline:
             try:
                 err: dict[str, object] = {
                     "status": "error",
@@ -544,22 +559,6 @@ def _service_clients() -> bool:
                 pass
             _close_client(client)
             continue
-
-        try:
-            chunk = client.conn.recv(_RECV_BUFFER_SIZE)
-        except BlockingIOError:
-            # No data available yet.
-            continue
-        except OSError:
-            _close_client(client)
-            continue
-
-        if not chunk:
-            # Client disconnected.
-            _close_client(client)
-            continue
-
-        client.buffer.extend(chunk)
 
         # Guard against unbounded input from a misbehaving client.
         if len(client.buffer) > _MAX_REQUEST_BYTES:
@@ -617,15 +616,15 @@ def poll() -> bool:
     Non-blocking poll: accept new connections, service existing clients,
     and check deferred responses.
 
-    Return ``True`` if work was done or deferred clients are pending.
+    Return ``True`` if work was done, a request is still arriving or deferred clients are pending.
     """
     from . import deferred_tool
     _accept_clients()
     did_work = _service_clients()
     if deferred_tool.poll():
         did_work = True
-    # Stay in active polling mode while deferred clients exist.
-    if deferred_tool.has_pending():
+    # Stay in active polling mode while deferred clients exist, or a request is still arriving.
+    if deferred_tool.has_pending() or _state.clients:
         did_work = True
     return did_work
 

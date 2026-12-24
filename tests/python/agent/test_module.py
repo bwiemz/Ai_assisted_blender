@@ -108,6 +108,19 @@ class ModuleTest(unittest.TestCase):
                 self.assertRegex(overview, rf"\n- ``{name}``\s+\S")
                 self.assertIn(f"    from . import {name} as {name}\n", source)
 
+    def test_every_public_module_is_a_submodule(self) -> None:
+        """A module left out of ``SUBMODULES`` cannot be reached as ``agent.<name>``, has no docs, and is
+        passed over by every test that looks at them all."""
+        import agent
+
+        folder = Path(agent.__file__).parent
+        public = {path.stem for path in folder.iterdir()
+                  if not path.name.startswith("_") and (path.suffix == ".py" or (path / "__init__.py").is_file())}
+        self.assertEqual(public, set(agent.SUBMODULES))
+        for name, function in (("generate", "start"), ("landscape", "build")):
+            with self.subTest(module=name):
+                self.assertIn(f"agent.{name}.{function}(", agent.docs(f"{name}.{function}"))
+
     def test_unknown_attribute(self) -> None:
         import agent
 

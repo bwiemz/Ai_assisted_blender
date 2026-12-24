@@ -52,14 +52,25 @@ class RayTree {
    */
   bool closest(const float3 &origin, const float3 &direction, float reach, RayHit &r_hit) const;
 
-  /** Whether \a closest would find a triangle: faster, as the first one met will do. */
-  bool blocked(const float3 &origin, const float3 &direction, float reach) const;
+  /**
+   * The distance \a closest would find, or \a reach where it finds nothing. \a r_leaf is tested
+   * first and set to the leaf the ray ended in (-1 for none): passed on from ray to ray, where
+   * each starts near the last one and goes much the same way, it leaves little to search.
+   */
+  float distance(const float3 &origin, const float3 &direction, float reach, int &r_leaf) const;
+
+  /** Whether \a closest would find a triangle: faster, as the first one met will do. \a r_leaf is
+   * as for \a distance. */
+  bool blocked(const float3 &origin, const float3 &direction, float reach, int &r_leaf) const;
 
  private:
   /** Around all the triangles. */
   float3 low_ = float3(0.0f), high_ = float3(0.0f);
   Array<Node> nodes_;
   Array<Leaf> leaves_;
+
+  /** The closest hit, and the leaf it is in, starting from what \a r_hit has. */
+  void search(const struct Ray &ray, RayHit &r_hit, int &r_leaf) const;
 };
 
 }  // namespace blender::agent

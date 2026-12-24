@@ -71,6 +71,7 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `image` | Images as numpy arrays with the row order always stated (`origin`): PNG read and write, image data-blocks, text drawn headless, labelled contact sheets |
 | `reference` | Concept turnarounds: split a sheet into its views, render the model's silhouettes, and score the match per view (IoU, proportions, width per height band) with a red/cyan overlay |
 | `ingest` | Meshes from image-to-3D services (Meshy, Tripo): imported as one object, cleaned, stood upright at a known height, mirrored to symmetry, split into parts by colour, retopologized with their colour baked across, painted-in lighting taken out, and on to rigging and skinning in one call |
+| `generate` | Pictures to textured 3D models on this computer's own graphics card, in the background (below, "Pictures to 3D") |
 | `hair` | Anime hair from guide curves: ribbons or clumps with the attributes a toon shader and a hair rig read, a check against the head, a bone chain per strand, and shading data: angel-ring UVs and texture, tip alpha and shadow masks |
 | `motion` | Keyframe animation from intent: pose assets (blended, mirrored), blocking with eases, anticipation, overshoot and holds, walk and run cycles and ready-made actions for any humanoid rig, follow-through on spring bones, and combat moves (attacks with startup, active and recovery frames, cancel windows and events, combos, root motion, animating on twos, smears and weapon trails) |
 | `lipsync` | Words to phonemes (no network), viseme tracks from a text-to-speech timing alignment or straight from a WAV file, keyed onto ARKit or viseme shape keys with the sound, and the inside of the mouth |
@@ -86,6 +87,9 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `decals` | Decal pictures (grime, cracks, puddles, posters, graffiti), decals projected onto a mesh, and decals scattered by rules (convex edges, wall bases, walls, ground) |
 | `cinematic` | Cutscenes: shots framed on a head by shot size with a camera move, a timeline of shots, dialogue keyed on heads, and their export as OpenTimelineIO and as an Unreal Level Sequence |
 | `variants` | Character variants on one skeleton for crowds: outfit parts by slot, recoloured materials, body morphs, generated combinations, LOD chains that keep shape keys, and crowd VAT textures |
+| `create` | A town, building, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, character, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
+| `pointing` | What the person at Blender means by "this": what they selected, their viewpoint, and what they circled or drew an arrow to (below, "Showing the AI what you mean") |
+| `landscape` | Whole landscapes in a call: mountains to islands with rivers, waterfalls, lakes, caves, and the biomes of a climate with their plants, and their files for an engine (below, "Landscapes") |
 | `rocks` | Faceted stylized rocks: chiselled hulls with soft normals and box-mapped UVs |
 | `water` | Rivers on a terrain heightfield: the course along its flow, a water surface that never rises downstream, and flow and shoreline-foam maps |
 | `gameplay` | Gameplay metadata for a level: ledges, climbable surfaces, grapple points and vaults, tags, written for an engine in its axes and units |
@@ -135,6 +139,12 @@ The MCP server adds these tools to the stock set:
   orders)
 - `agent_loop_begin`, `agent_loop_step`, `agent_loop_decide`, `agent_loop_take_regeneration`,
   `agent_loop_rebase` and `agent_loop_abandon`: the refinement loop (see below)
+- `agent_generate_3d`, `agent_generate_status`, `agent_generate_load` and `agent_generate_cancel`: pictures to
+  3D models on this computer (see below)
+- `agent_landscape` (a whole landscape) and `agent_cave` (see below)
+- `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
+- `agent_pointed_at`: what the person selected, sees and has drawn on the model, as a picture and in
+  names and face indices (see below)
 - `agent_spend_reserve`, `agent_spend_result` and `agent_spend_status`: paid generation, reserved
   first (see below)
 - `agent_node_schema`, `agent_rna_schema` and `agent_build_node_tree`
@@ -392,6 +402,143 @@ request that names another host.
 Learned scores only advise: no encoder, critic answer or taste score fails an asset by itself.
 Gate 1 is the only hard gate.
 
+### Pictures to 3D
+
+`agent.generate` makes a textured 3D model of a picture on this computer: no paid service, and the
+pictures never leave it. It runs [Pixal3D](https://huggingface.co/TencentARC/Pixal3D) in
+[ComfyUI](https://github.com/Comfy-Org/ComfyUI), as programs of their own beside Blender, started
+for a generation and gone after it, so Blender starts, runs and closes as it did.
+
+**Setting it up, once.** It needs 64-bit Linux, an Nvidia card with driver 580 or newer, `git`,
+`uv`, and about 13.4 GB to download (19 GB on the disk, in `~/BlenderAgent/generator`). In the 3D
+view's sidebar, Agent tab, open *Picture to 3D* and press *Set Up*; or in a terminal, from the
+source tree:
+
+```bash
+python3 scripts/modules/agent_generator setup
+```
+
+Either shows the licences to agree to before anything is downloaded: ComfyUI is GPL-3.0; the
+models are MIT, but for the one that reads the picture, DINOv3, which has
+[Meta's own licence](https://ai.meta.com/resources/models-and-libraries/dinov3-license/) (free,
+commercially too, but not for weapons, military, nuclear or espionage uses). An agent cannot
+agree for you. Add `--views` (5.6 GB more) to use pictures of several sides. A setup that was
+stopped goes on where it was; every file is pinned and checked by its sha256. `status` says what
+is there and `remove` deletes it.
+
+**Using it.** In the panel, pick a picture and press *Generate 3D Model*: the model appears at the
+3D cursor when it is done, and *Earlier Models* lists those made before, also after a restart. An
+agent calls `agent_generate_3d`, `agent_generate_status` and `agent_generate_load`
+(`agent_generate_cancel` stops one). From Python:
+
+```python
+job = agent.generate.start("/path/cup.png", height=0.12)["job"]
+agent.generate.status(job)["progress"]
+agent.generate.load(job)
+```
+
+- **The picture**: one whole object, seen straight on or a little from above. Its background is
+  cut away by itself, or by the picture's own transparency.
+- **What it cannot see it guesses.** Pictures of more sides (`{"front": ..., "back": ...}`) leave
+  less to guess. Another `seed` guesses otherwise.
+- **`finish`**: `RAW` is the dense triangles as made (up to 700,000, or 200,000 with `quality`
+  `DRAFT`); `GAME_READY` rebuilds them with clean quads, UVs and textures by `agent.ingest`, and
+  rigs a `CHARACTER`. The same picture and settings use the model made before, so finishing it
+  another way takes little time.
+- **Sharing the computer.** It waits for the graphics card while Unreal or the critic uses it, and
+  its memory is capped at what is free less 6 GB (`BLENDER_AGENT_GENERATOR_MEMORY` sets another
+  cap, in GB). `BLENDER_AGENT_GENERATOR_MODELS` names a folder of ComfyUI models to use, and add
+  to, instead of its own.
+- Each generation is a folder in `~/BlenderAgent/generated`, with the model as made (`model.glb`),
+  as finished (`model.blend`) and its logs.
+
+### Landscapes
+
+`agent.landscape` builds a landscape in one call, in seconds, with nothing to download: land of a
+kind (`MOUNTAINS`, `ALPINE`, `HILLS`, `DUNES`, `PLATEAU`, `CANYON`, `BADLANDS`, `VOLCANO`, `ISLANDS`,
+`COAST`), worn down by rain; rivers, lakes and waterfalls where it drains; caves in its hillsides;
+and the biomes of a climate, with their trees, plants and rocks. In the 3D view's sidebar, Agent
+tab, open *Landscape* and press *Build Landscape*; an agent calls `agent_landscape` (and `agent_cave`
+for a cave alone). From Python:
+
+```python
+made = agent.landscape.build("ALPINE", size=800, climate="BOREAL", rivers=4, waterfalls=3, caves=2, seed=7)
+made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
+```
+
+- **Places decide.** Counts are the most there may be: rivers run where the land drains, a fall is a
+  river's steepest run taken in one step, a cave's mouth needs a hillside. `notes` says what found no
+  place; another `seed` is another land.
+- **Climates and biomes.** A climate (`TEMPERATE`, `TROPICAL`, `SAVANNA`, `ARID`, `MEDITERRANEAN`,
+  `BOREAL`, `ARCTIC`, or a temperature and a moisture) lays its biomes by height, water and the lee of
+  the hills. `biomes=[...]` names them instead, sharing the land evenly, the fantastic ones among
+  them: `AUTUMN`, `BLOSSOM`, `MUSHROOM`, `CRYSTAL`, `VOLCANIC`, `BADLANDS`. `regions` puts a biome where
+  a painted grid says, and `table` takes biomes of your own (`landscape.Biome`, `landscape.Plant`).
+- **What it makes** is in a collection of its own: the terrain, one vertex to a cell, with its colours
+  in the `ground_colour` attribute; rivers and lakes in one mesh with depth, flow and foam; a sheet
+  and spray for each fall; a sea; the caves; and one object of instances for each kind of plant, whose
+  few models are shared by every landscape in the file. The water moves with the timeline.
+- **Detail**: `LOW` (257 x 257 vertices), `MEDIUM` (513), `HIGH` (1025) and `ULTRA` (2049). Here, on
+  four cores, `MEDIUM` takes 8 to 10 seconds and `HIGH` 15 to 19.
+- **For an engine**: `export_dir` writes a 16-bit heightmap with its manifest, a weight map for every
+  biome and for rock, sand, snow and water, and the plants as points with their kind and height
+  (`terrain.export_points`). The caves' and waters' meshes go as any other (`agent.export`).
+- **The steps are there alone**: `landscape.carve` puts rivers into any heightfield, `biomes.cover` and
+  `biomes.plant` lay and plant biomes, `landscape.dig` digs a cave alone or under a terrain,
+  `landscape.read` gives a terrain's heightfield back after it was sculpted, and
+  `landscape.remove` takes a landscape away.
+
+### The Create panel
+
+In the 3D view's sidebar, Agent tab, *Create* makes a town, building, roof, stairs, arch, plant,
+rock, railing, bridge, railway, pipe, rigged character, hair or clothes at the 3D cursor (*Add >
+Agent* has the same). Select what it made and the panel below, *Change ...*, has its settings:
+
+- Quick things change as you drag a slider. What takes longer than about half a second (a town, a
+  character, clothes) waits for *Update*, and *Discard* drops the change.
+- It stays the same object: its name, place, modifiers, children and the materials you put on it are
+  kept. If you edited its mesh by hand, the panel says so and asks before it makes it anew.
+- Railings, bridges, railways and pipes follow a curve: the selected one, or a new one to bend. Bend
+  it and press *Update*. Hair and clothes go on the selected character.
+- A town is one thing: move its ground and all of it moves, and a house that you moved or
+  replaced stays yours.
+
+An agent uses the same through `agent_create`, and Python through `agent.create`:
+
+```python
+house = agent.create.make("BUILDING", {"floors": 3, "roof": "GABLE"}, at=(10, 0, 0))
+agent.create.change(house["object"], {"floors": 5})
+```
+
+`agent.create.describe()` lists every kind's settings with their ranges and choices. Either of you can
+change what the other made.
+
+### Showing the AI what you mean
+
+"Make this part rounder" works when the agent can see which part. Select faces in Edit Mode, or press
+*Draw on the Model* in the Agent tab's *Show the AI* panel and circle a part, cross it out, draw an
+arrow to it or write by it (it is Blender's Annotate tool, set to draw on surfaces). Then ask.
+
+The agent calls `agent_pointed_at`, which gives it your 3D view as a picture, with the selection in
+orange and each drawing numbered, and what they mean in data: the objects and the faces inside a
+circle, what an arrow goes from and to, the part names, the place and the size. In Python:
+
+```python
+seen = agent.pointing.look(picture="/tmp/view.png")
+seen["summary"]                            # "Note 1: a red circle on Chair (31 faces)."
+for obj, faces in agent.pointing.target():  # the faces meant: indices into obj.data.polygons
+    ...
+agent.pointing.clear_notes()                # once it is done
+```
+
+- The faces are those of the object itself, before its modifiers, and a copy gives the faces of what
+  it is a copy of.
+- A drawing is read through the view it was drawn in, even after you turn the view (the add-on
+  remembers it for the session). In a file opened later, one that no longer shows is read square on.
+- A circle round a whole object means that object, not the ground or wall behind it.
+- Nothing is sent anywhere by drawing: the agent asks for it, and looking changes nothing.
+- Without a window it works from the view saved in the file, or from the camera.
+
 ### The spend gate
 
 Paid image-to-3D calls (Meshy, Tripo) go through a gate that Claude Code runs before every Meshy
@@ -407,7 +554,7 @@ or Tripo tool call: a PreToolUse hook on `mcp__meshy__*` and `mcp__tripo__*`, in
   midground): at most 2 per asset. Tier 1 (hero parts): at most 3 part calls per hero. One paid
   regeneration per polish loop. $5 a day and $50 a month.
 - **A refused reservation names its fallback:** `LOCAL_OR_TRIAGE` (Tier 3: use the local
-  generator; the asset is queued for triage), `FREEZE_BEST_SEED` (Tier 2: keep the best
+  generator, `agent_generate_3d`; the asset is queued for triage), `FREEZE_BEST_SEED` (Tier 2: keep the best
   generation and polish it locally) or `MANUAL_REVIEW` (Tier 1: queued for review in the triage
   app).
 - **The breaker.** A call that would pass the day's or the month's cap trips it, and every paid

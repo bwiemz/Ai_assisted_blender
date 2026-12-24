@@ -28,6 +28,12 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``garment``     2D pattern garments: panels, seams, sewing and draping onto a body
 - ``texgraph``    tiling texture graphs (Substance-style) to PBR maps, materials and engine packages
 - ``terrain``     heightfields, hydraulic/thermal erosion, terrain masks, engine heightmaps, scattering
+- ``landscape``   whole landscapes in a call: rivers, waterfalls, lakes, caves, biomes with their plants; any
+                  of them alone
+- ``pointing``    what the person at Blender means by "this": their selection, their viewpoint and what
+                  they circled or drew an arrow to
+- ``create``      what the Create panel makes: towns, buildings, trees, characters, hair, clothes and more
+                  from a few settings, changed after in place
 - ``foliage``     trees and plants from growth rules: bark, junctions, leaf cards, LODs, wind data
 - ``wrangle``     VEX-style attribute snippets compiled to Geometry Nodes modifiers
 - ``pdg``         batch task graphs: work items in parallel worker Blenders, cached by content
@@ -40,6 +46,7 @@ Submodules (imported on first use, e.g. ``agent.health.report(obj)``):
 - ``scene_scale`` massive scenes: audit, shared meshes, instancing, display budget, frozen rigs
 - ``reference``   concept turnarounds: split a sheet into views, match the model's silhouettes
 - ``ingest``      image-to-3D meshes: import, clean, stand upright, symmetry
+- ``generate``    pictures to 3D models on this computer's graphics card, in the background
 - ``hair``        anime hair: ribbons and clumps from guides, a check against the head, bone chains
 - ``motion``      keyframes from intent: pose assets, mirroring, blocking with anticipation and overshoot,
                   walk and run cycles, ready-made actions, follow-through on spring bones
@@ -119,6 +126,7 @@ if TYPE_CHECKING:
     from . import cinematic as cinematic
     from . import city as city
     from . import contact as contact
+    from . import create as create
     from . import critique as critique
     from . import decals as decals
     from . import defects as defects
@@ -132,6 +140,7 @@ if TYPE_CHECKING:
     from . import gameplay as gameplay
     from . import garment as garment
     from . import gate as gate
+    from . import generate as generate
     from . import hair as hair
     from . import hardsurface as hardsurface
     from . import health as health
@@ -141,6 +150,7 @@ if TYPE_CHECKING:
     from . import insert as insert
     from . import job as job
     from . import kit as kit
+    from . import landscape as landscape
     from . import library as library
     from . import lipsync as lipsync
     from . import loop as loop
@@ -151,6 +161,7 @@ if TYPE_CHECKING:
     from . import normals as normals
     from . import parts as parts
     from . import pdg as pdg
+    from . import pointing as pointing
     from . import polish as polish
     from . import reference as reference
     from . import regen as regen
@@ -222,6 +233,7 @@ SUBMODULES: tuple[str, ...] = (
     "image",
     "reference",
     "ingest",
+    "generate",
     "hair",
     "motion",
     "lipsync",
@@ -237,6 +249,9 @@ SUBMODULES: tuple[str, ...] = (
     "decals",
     "cinematic",
     "variants",
+    "landscape",
+    "create",
+    "pointing",
     "rocks",
     "water",
     "gameplay",
