@@ -7,7 +7,7 @@
 """In-memory checkpoints: restore, transactions, limits, references, edit mode."""
 
 import unittest
-from typing import Any, override
+from typing import Any, cast, override
 from unittest import mock
 
 import agent
@@ -107,6 +107,38 @@ class CheckpointTest(unittest.TestCase):
         names = [name for name, _size in agent.checkpoint.list()]
         self.assertIn("__internal", names)
         self.assertEqual(len([n for n in names if not n.startswith("__")]), 16)
+
+    def test_checkpoints_share_what_did_not_change(self) -> None:
+        """Each one stores only what changed since the one before it, and survives the others going."""
+        import _agent
+
+        for name in ("Big", "Small"):
+            mesh = bpy.data.meshes.new(name)
+            _ = _agent.make_dense(mesh, 60_000 if name == "Big" else 6)
+            bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, mesh))
+        big, small = bpy.data.objects["Big"], bpy.data.objects["Small"]
+        self.addCleanup(lambda: [bpy.data.objects.remove(bpy.data.objects[name]) for name in ("Big", "Small")])
+        for k in range(6):
+            small.location.x = float(k)
+            if k == 3:
+                big.location.y = 7.0
+            _ = agent.checkpoint.push(f"step{k}", summary=False)
+        sizes = dict(agent.checkpoint.list())
+        for k in range(1, 6):
+            self.assertLess(sizes[f"step{k}"], 0.5 * sizes["step0"], f"step{k} stores the scene again")
+        # The oldest, one in the middle and a replaced one go; what the rest shared with them stays.
+        agent.checkpoint.drop("step0")
+        agent.checkpoint.drop("step3")
+        small.location.x = 40.0
+        _ = agent.checkpoint.push("step1", summary=False)
+        agent.checkpoint.drop("step2")
+        for name, x, y in (("step5", 5.0, 7.0), ("step4", 4.0, 7.0), ("step1", 40.0, 7.0), ("step5", 5.0, 7.0)):
+            agent.checkpoint.restore(name)
+            self.assertEqual((bpy.data.objects["Small"].location.x, bpy.data.objects["Big"].location.y), (x, y))
+            mesh = bpy.data.objects["Big"].data
+            assert isinstance(mesh, bpy.types.Mesh)
+            self.assertGreaterEqual(len(mesh.polygons), 60_000)
+            self.assertFalse(mesh.validate())
 
     def test_references_after_restore(self) -> None:
         add_object("A")
@@ -255,6 +287,19 @@ class CheckpointDiffTest(unittest.TestCase):
         self.assertEqual(changed[f"OBJECT:{cube.name}"],
                          ["custom_properties", "parent", "visibility"])
         self.assertEqual(changed[f"MESH:{mesh.name}"], ["materials", "mesh.attributes"])
+
+    def test_diff_sees_node_outputs(self) -> None:
+        """A Value or RGB node keeps its number in its output socket."""
+        material = bpy.data.materials.new("Numbers")
+        self.addCleanup(lambda: bpy.data.materials.remove(bpy.data.materials["Numbers"]))
+        material.use_fake_user = True
+        for idname, value in (("ShaderNodeValue", 0.75), ("ShaderNodeRGB", (1.0, 0.0, 0.0, 1.0))):
+            with self.subTest(node=idname):
+                assert material.node_tree is not None
+                node = material.node_tree.nodes.new(idname)
+                _ = agent.checkpoint.push("before")
+                cast(Any, node.outputs[0]).default_value = value
+                self.assertIn("MATERIAL:Numbers", agent.checkpoint.diff("before")["changed"])
 
     def test_diff_sees_edit_mode_edits(self) -> None:
         cube = add_cube()

@@ -69,7 +69,10 @@ struct Checkpoint {
   }
 };
 
-/** Oldest first. */
+/**
+ * Oldest first, and each one written against the one before it, as undo steps are: a chunk that
+ * did not change since then shares the earlier checkpoint's buffer (see #drop_index).
+ */
 static Vector<Checkpoint> &checkpoints()
 {
   static Vector<Checkpoint> list;
@@ -90,14 +93,19 @@ static int64_t find_checkpoint(const char *name)
 static void drop_index(const int64_t index)
 {
   Vector<Checkpoint> &list = checkpoints();
+  if (index + 1 < list.size()) {
+    /* The next checkpoint takes over the buffers it shares with this one. */
+    BLO_memfile_merge(&list[index].data->memfile, &list[index + 1].data->memfile);
+  }
   BKE_memfile_undo_free(list[index].data);
   list.remove(index);
 }
 
 static void clear_all()
 {
+  /* Newest first: nothing shares its buffers, so none have to change owner. */
   while (!checkpoints().is_empty()) {
-    drop_index(0);
+    drop_index(checkpoints().size() - 1);
   }
 }
 
@@ -309,9 +317,9 @@ static bool restore_main(bContext *C, MemFileUndoData *target)
       }
     }
 
-    const uint recalc_flags = id->recalc |
-                        ((id->tag & ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE) ? ID_RECALC_SYNC_TO_EVAL :
-                                                                          IDRecalcFlag(0));
+    const uint recalc_flags = id->recalc | ((id->tag & ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE) ?
+                                                ID_RECALC_SYNC_TO_EVAL :
+                                                IDRecalcFlag(0));
     if (recalc_flags != 0) {
       DEG_id_tag_update_ex(bmain, id, recalc_flags);
     }
@@ -379,16 +387,19 @@ static PyObject *py_checkpoint_push(PyObject * /*self*/, PyObject *args)
     return nullptr;
   }
   Main *bmain = CTX_data_main(C);
-  MemFileUndoData *data = encode_main(bmain, nullptr);
+  /* Written against the newest checkpoint, so what did not change since then is stored once. */
+  MemFileUndoData *data = encode_main(
+      bmain, checkpoints().is_empty() ? nullptr : checkpoints().last().data);
   if (data == nullptr) {
     PyErr_SetString(PyExc_RuntimeError, "writing the checkpoint failed");
     return nullptr;
   }
+  /* Appended before the one it replaces is dropped, so that one's buffers can move on to it. */
   const int64_t existing = find_checkpoint(name);
+  checkpoints().append({name, data});
   if (existing != -1) {
     drop_index(existing);
   }
-  checkpoints().append({name, data});
   enforce_limits();
   /* The limits never drop the newest checkpoint, so it is still the last. */
   return PyLong_FromSize_t(held_bytes().last());
