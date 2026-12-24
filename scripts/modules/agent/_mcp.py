@@ -18,7 +18,7 @@ import os
 import shutil
 import struct
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -55,6 +55,7 @@ __all__ = (
     "encoder_panels",
     "film_strip",
     "find_space",
+    "furnish",
     "generate_cancel",
     "generate_load",
     "generate_start",
@@ -64,6 +65,7 @@ __all__ = (
     "landscape_cave",
     "landscape_change",
     "library_search",
+    "light",
     "look",
     "loop_abandon",
     "loop_begin",
@@ -86,7 +88,9 @@ __all__ = (
     "resolve_object",
     "rna_schema",
     "scene_map",
+    "shots",
     "snapshot",
+    "take_shot",
 )
 
 #: Largest contact sheet returned to a client, in pixels (keeps MCP messages small).
@@ -835,6 +839,75 @@ def scene_map(options: Mapping[str, Any]) -> dict[str, Any]:
     finally:
         path.unlink(missing_ok=True)
     return found
+
+
+def furnish(plan: str, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``agent.interior.furnish``: furniture in the rooms of a floor plan."""
+    from . import interior
+
+    return dict(interior.furnish(resolve_object(plan), **options))
+
+
+def light(mood: str | None = None, options: Mapping[str, Any] | None = None, picture: bool = True,
+          size: int = 640) -> dict[str, Any]:
+    """
+    ``agent.lighting.light``: light the scene in a mood.
+
+    :param mood: "NONE" takes the mood away; None changes nothing.
+    :param picture: Also render what the scene's camera sees, small, as ``png_base64``.
+    :return: What ``light`` says; without a mood the ``moods`` there are, and the ``current`` one.
+    """
+    from . import lighting
+
+    if mood is None:
+        if options:
+            raise ValueError("give a mood for these settings")
+        return {"moods": {key: one.note for key, one in lighting.MOODS.items()}, "current": lighting.current()}
+    if mood == "NONE":
+        return dict(lighting.clear())
+    found = dict(lighting.light(mood, **(options or {})))
+    scene = bpy.context.scene
+    if picture and (scene is None or scene.camera is None):
+        found["note"] = "no picture: the scene has no camera yet (agent_shots finds good places for one)"
+    elif picture:
+        from . import render as renders
+
+        found["png_base64"] = _drawn("agent_light_", lambda path: renders.still(
+            path, quality="DRAFT", size=size, samples=16))
+    return found
+
+
+def _drawn(prefix: str, draw: Callable[[Path], object]) -> str:
+    """What ``draw`` saves at the path it is given, as base64."""
+    fd, name = tempfile.mkstemp(suffix=".png", prefix=prefix)
+    os.close(fd)
+    path = Path(name)
+    try:
+        _ = draw(path)
+        return base64.b64encode(path.read_bytes()).decode("ascii")
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def shots(options: Mapping[str, Any] | None = None, picture: bool = True) -> dict[str, Any]:
+    """``agent.shots.suggest``: camera angles to choose from, side by side as ``png_base64``."""
+    from . import shots as angles
+
+    if not picture:
+        found = dict(angles.suggest(**(options or {})))
+        del found["sheet"]
+        return found
+    kept: dict[str, Any] = {}
+    drawn = _drawn("agent_shots_", lambda path: kept.update(angles.suggest(sheet=path, **(options or {}))))
+    del kept["sheet"]
+    return {**kept, "png_base64": drawn}
+
+
+def take_shot(shot: int | str = 1, new: bool = False, name: str | None = None) -> dict[str, Any]:
+    """``agent.shots.take``: the scene's camera at a suggested shot."""
+    from . import shots as angles
+
+    return dict(angles.take(shot, new=new, name=name))
 
 
 def find_space(thing: str | Sequence[float], options: Mapping[str, Any]) -> dict[str, Any]:

@@ -90,6 +90,9 @@ Call `agent.docs()` for the overview, `agent.docs("skin")` for one module's func
 | `create` | A town, building, roof, stairs, arch, plant, rock, railing, bridge, railway, pipe, character, animal, hair or clothes from a few settings, and changed in place later: what the Create panel makes (below, "The Create panel") |
 | `pointing` | What the person at Blender means by "this": what they selected, their viewpoint, and what they circled or drew an arrow to (below, "Showing the AI what you mean") |
 | `animal` | Four-legged animals: a dog, cat, horse, cow, deer or bear to start from, a skeleton with controls for any model of one, and gaits that suit its size (below, "Animals") |
+| `interior` | Furnished rooms and homes: eleven kinds of room, 64 pieces of furniture in four styles that stand as people place them, and the rooms of a floor plan furnished (below, "Furnished rooms") |
+| `lighting` | Twelve moods, from golden hour to horror and product shot, fitted to the subject, the room and the camera, and taken away again without a trace (below, "Light and camera") |
+| `shots` | Camera angles found for whatever the scene is about, as thumbnails to choose from (below, "Light and camera") |
 | `recipes` | Sequences of steps that worked, kept under a name to be made again with other settings (below, "Recipes") |
 | `scenemap` | Where everything is, which places on floors, tables and shelves are free, and where a thing fits (below, "What is where, and what fits") |
 | `filmstrip` | An animation in one picture, many frames over a floor that stays still, and measured: sliding feet, joints that jump or shake, a broken loop (below, "Checking an animation") |
@@ -149,6 +152,10 @@ The MCP server adds these tools to the stock set:
 - `agent_landscape` (a whole landscape, of a kind or after a map), `agent_landscape_change` (its settings,
   season and hour) and `agent_cave` (see below)
 - `agent_create`: makes and changes what the Create panel does, with the same settings (see below)
+- `agent_furnish`: furnishes the rooms of a floor plan (a whole room or home, or one piece of furniture, is made with
+  `agent_create`; see below)
+- `agent_light`: lights the scene in a mood; `agent_shots`: camera angles for it on one sheet, and `agent_take_shot`
+  takes one (see below)
 - `agent_animal`: gives a four-legged model a skeleton, or makes a new animal, and has it walk or run (see below)
 - `agent_recipes`, `agent_recipe_save`, `agent_recipe_make`: what worked, kept and made again with other settings (see below)
 - `agent_scene_map`: the scene's things and its free places, listed and as a numbered plan (see below)
@@ -523,7 +530,7 @@ made["waterfalls"][0]["foot"], made["caves"][0]["mouths"], made["notes"]
 
 ### The Create panel
 
-In the 3D view's sidebar, Agent tab, *Create* makes a town, building, roof, stairs, arch, plant,
+In the 3D view's sidebar, Agent tab, *Create* makes a furnished room or home, a town, building, roof, stairs, arch, plant,
 rock, railing, bridge, railway, pipe, rigged character, hair or clothes at the 3D cursor (*Add >
 Agent* has the same). Select what it made and the panel below, *Change ...*, has its settings:
 
@@ -545,6 +552,64 @@ agent.create.change(house["object"], {"floors": 5})
 
 `agent.create.describe()` lists every kind's settings with their ranges and choices. Either of you can
 change what the other made.
+
+### Furnished rooms
+
+*Create > Room* makes a living room, bedroom, kitchen, dining room, bathroom, study, tavern, library, classroom, shop
+or hall, *Home* a whole flat, and *Furniture* one piece, in one of four styles (modern, classic, rustic, industrial).
+Choose the size, how full it is and a seed; every seed is another arrangement.
+
+![Six rooms made and lit with one call each](img/rooms.png)
+
+```python
+from agent import building, interior
+
+interior.room("TAVERN", width=9, depth=7, seed=4)
+interior.home(width=12, depth=9.5, bedrooms=2, style="CLASSIC")
+interior.furniture("ARMCHAIR", style="RUSTIC", at=(2, 0, 0))
+
+plan = building.floor_plan([(0, 0), (12, 0), (12, 9), (0, 9)], rooms=5)
+interior.furnish(plan, ["LIVING_ROOM", "KITCHEN", "BEDROOM", "BATHROOM", "HALL"])   # or without: it chooses by size
+```
+
+- **It is laid out as people do it**: beds with their head to a wall, sofas facing the television or the fire, chairs
+  pushed in, the cooker beside the counter, the sink under the window. Doors can open, nothing stands in another thing,
+  and there is a way to walk to everything. What does not fit is left out, so a small room has less in it.
+- **Everything is a thing of its own**, hung on the room: move a chair and it moves, move the room and all of it moves.
+  Pieces that are alike share one mesh. A changed setting makes the room anew; when you moved something in it by hand,
+  the panel says so and asks first.
+- **You can see in.** The wall and ceiling towards you are not drawn, in renders and, with *See Into Rooms*, in the
+  viewport. Turn *See In* off for walls that are there from both sides.
+- **The lamps work**, and a mood dims them or turns them up.
+
+### Light and camera
+
+*Light & Camera*, in the same sidebar, lights the scene and finds angles for it.
+
+**Moods**: golden hour, bright day, overcast, misty, blue hour, moonlight, cozy, dramatic, horror, neon, product shot
+and portrait. Each is fitted to what the scene is about: its lights grow with the subject and stand as a photographer
+would put them to the camera's side; in a room the sun comes in at a window and the room's own lamps take part, and
+the exposure is measured. The sliders turn the light round, brighten, warm, add haze and set the lamps, at once.
+*Remove Mood* puts back the world, lamps and view settings that were there before. Your own loose lights are switched
+off meanwhile, not deleted.
+
+**Shots**: *Suggest Shots* shows thumbnails; click one and the camera is there. Which shots depends on the subject: a
+thing from its three-quarter view and from low down, a character from full figure to close-up, a room from its corners
+and opened like a dollhouse, a landscape from where there is a view and never past its edge. Something in front of
+the subject, or a wall, rules a place out. Your own camera is not moved: the shots have theirs.
+
+```python
+from agent import lighting, shots
+
+shots.suggest(sheet="/tmp/shots.png")["shots"]          # numbered on one picture; subject="Chair" for one thing
+shots.take(2)                                           # or by name: shots.take("Low Hero")
+lighting.light("GOLDEN_HOUR")                           # after the camera: it is lit for the camera
+lighting.light("GOLDEN_HOUR", direction=40, warmth=0.3, haze=0.2)
+lighting.clear()
+```
+
+The exposure indoors is measured with a very small Cycles render, up to two seconds the first time. EEVEE shows less of
+the light that walls throw back, so a room lit by its window alone is darker in it.
 
 ### Animals
 
